@@ -1,0 +1,97 @@
+{
+  "classification": "Scripted native decisions, normal GX admission, real local CPU provider and real SIGKILL",
+  "scientific_domain": "Public synthetic arithmetic control",
+  "method": "fixture-grid@1",
+  "started_utc": "2026-11-28T12:03:09.628637+00:00",
+  "finished_utc": "2026-11-28T12:03:18.857370+00:00",
+  "product_source_commit_at_capture": "98b63320158f3ab73b82d636f385af8cdb96f587",
+  "source_fixture": "gx-h/examples/p01_data/path_a.input.json",
+  "source_fixture_sha256": "473a05e987d9224d52cfc36f55c17a402142f6890ae3e89e8e296386319aef3a",
+  "input_adjustment": {
+    "delay_seconds": 5
+  },
+  "final_input_sha256": "d5da60fe9afbbc8bf9bb758cc1ad45bc295a65905c0a6002ac5377da4c281d66",
+  "fault_placement": "The retired driver killed only itself after the runner and tool both matched live /proc start ticks.",
+  "run_id": "gxr_01m8h0kdtt0ckkyb37",
+  "node_id": "node_77eb3e674925baa301cdb1ab98018a63",
+  "job_id": "gxj_01m8h0kf6t8w215gep",
+  "state_owner": "state/gx.db",
+  "exit_after_kill": -9,
+  "cold_exit": 0,
+  "job_state_after_kill": "SUBMITTING",
+  "held_job_reservations_after_kill": 1,
+  "provider": {
+    "accepted_before_crash": 1,
+    "executions_accepted_total": 1,
+    "launch_attempts_in_cold_driver": 0,
+    "model_inference_calls": 0,
+    "GPU_jobs": 0
+  },
+  "before_kill": {
+    "driver_pid": 3867759,
+    "job_dir": "state/jobs/gxj_01m8h0kf6t8w215gep",
+    "at": "2026-11-28T12:03:13.477Z",
+    "state": "running",
+    "job_id": "gxj_01m8h0kf6t8w215gep",
+    "runner_pid": 3867818,
+    "runner_started": "3018685614",
+    "tool_pid": 3867824,
+    "tool_started": "3018685619",
+    "runner_proc_start_ticks": "3018685614",
+    "tool_proc_start_ticks": "3018685619",
+    "observed_utc": "2026-11-28T12:03:13.492865+00:00"
+  },
+  "after_cold_recovery": {
+    "driver_pid": 3867825,
+    "at_cold_open": {
+      "at": "2026-11-28T12:03:13.477Z",
+      "state": "running",
+      "job_id": "gxj_01m8h0kf6t8w215gep",
+      "runner_pid": 3867818,
+      "runner_started": "3018685614",
+      "tool_pid": 3867824,
+      "tool_started": "3018685619",
+      "runner_proc_start_ticks": "3018685614",
+      "tool_proc_start_ticks": "3018685619",
+      "observed_utc": "2026-11-28T12:03:14.153561+00:00"
+    },
+    "cold_provider_launch_attempts": 0,
+    "accepted_job_rows": 1,
+    "settled_job_reservations": 1,
+    "final_node_status": "SUCCEEDED",
+    "settled_job_id": "gxj_01m8h0kf6t8w215gep",
+    "artifact_id": "gxa_01m8h0kmh0x280qp0d",
+    "artifact_sha256": "af586c21e1cebe575cd5e08f504032773583c8c4683375566b6c57a2877b50e4",
+    "first_job_artifact": {
+      "synthetic": true,
+      "scientific_claims": false,
+      "method_id": "fixture-grid",
+      "method_version": "1",
+      "operation_id": "public-grid-recovery",
+      "input_sha256": "d5da60fe9afbbc8bf9bb758cc1ad45bc295a65905c0a6002ac5377da4c281d66",
+      "observations": [
+        {
+          "candidate_id": "path_a-1",
+          "x": 1.5,
+          "score": -0.25
+        },
+        {
+          "candidate_id": "path_a-2",
+          "x": 2.0,
+          "score": -0.0
+        },
+        {
+          "candidate_id": "path_a-3",
+          "x": 2.5,
+          "score": -0.25
+        }
+      ]
+    },
+    "outcome_runner_pid": 3867818,
+    "outcome_runner_start_ticks": "3018685614",
+    "outcome_result": "exited",
+    "outcome_sha256": "e9e779f6b8ed3a133bb57846fe7aa7b7abb188782e07aeaa27a7753275bc0f58",
+    "final_recorded_tool_pid": 3867824,
+    "final_recorded_tool_start_ticks": "3018685619"
+  }
+}

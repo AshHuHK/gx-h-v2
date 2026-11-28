@@ -11,7 +11,7 @@ from .reference import sha
 # Only the data/research methods in the archival study may justify a zero-generation judgment.
 ARCHIVAL = set("""deposited-chain-geometry deposited-backbone-qc deposited-macrocycle-qc
 deposited-polymer-record-qc literature-query literature-original literature-page scholarly-search
-scholarly-fetch scholarly-page-search scholarly-page-fetch candidate-cohort""".split())
+scholarly-fetch scholarly-page-search scholarly-page-fetch candidate-cohort deposited-region-qc mapped-structure-agreement deposited-block-influence deposited-block-signed""".split())
 REF_KEYS = {"ref", "artifact_ref", "source_ref", "source_refs", "artifact_refs", "claim_refs",
             "evidence_refs", "evidence_ref", "data_refs", "metric_refs", "inputs", "sources",
             "report_ref", "target_claim_ref"}
@@ -94,6 +94,7 @@ class Study:
             LEFT JOIN v6_decision_tasks t ON t.run_id=r.run_id AND t.task_id=r.task_id
             LEFT JOIN p0_root_turn_usage u USING(thread_id,turn_id)
             WHERE d.run_id=? AND d.method='turn/start' AND d.state='acknowledged'""", (run_id,))}
+        self.region_selections = {}
         self.calls = []
         for r in self.db.execute("""
             SELECT c.rowid AS seq,c.*,n.request_json FROM p0_root_calls c
@@ -164,6 +165,10 @@ class Study:
                       and self.artifacts[ref]["job_id"] == ident)
                 if a_ok and c_ok and ok and row["status"] == "SUCCEEDED":
                     parents[ref] = inputs
+                    if (a.get("capability") or {}).get("id") == "deposited-region-qc":
+                        value = a.get("parameters", {}).get("selection")
+                        if isinstance(value, str):
+                            self.region_selections[ref] = json.loads(value)
                 outputs.append({"ref": ref, "sha256": item["sha256"], "kind": item.get("kind"), "verified": ok})
             method = a.get("capability", {}).get("id")
             jobs.append(dict(job=ident, method=method or row["capability_id"], status=row["status"],

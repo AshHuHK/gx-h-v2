@@ -14,6 +14,7 @@ if not __package__:
 from .audit import audit, field_rows, generation, grade
 from .quantities import measured_statements, recompute
 from .reference import coordinates, match_feature, sha
+from .region_read import check as check_region
 from .run_evidence import catalog
 
 
@@ -109,6 +110,22 @@ class EvidenceControls(unittest.TestCase):
         unknown = text.replace("using author numbering, ","")
         review = measured_statements([("end",[unknown],set(),8)],[],public,[],None)[0]
         self.assertNotIn("recomputed",review)
+
+    def test_region_claim_requires_the_actual_admitted_selection(self):
+        raw = gzip.decompress((FIXTURE_DIR/"sources/5XG0.cif.gz").read_bytes())
+        selection={"chain":"A","entry":"5XG0","region":[{"label_seq_id":138,"comp_id":"SER"}]}
+        other={**selection,"region":[{"label_seq_id":20,"comp_id":"ASP"}]}
+        report={"selection":selection,"model":1,"chain":"A","entry":"5XG0","input_sha256":sha(raw)}
+        self.assertEqual(check_region(raw,report,other)["state"],"MISMATCH")
+        record={"state":"VERIFIED","selection":selection,"summary":{"region_ca_b_median_A2":32.53}}
+        seal=sha(json.dumps(selection,sort_keys=True,separators=(",",":")).encode())
+        text="The specified 5XG0 region had median C-alpha B of 32.5 Å²."
+        stmt=[("end",[text],{"j"},10)]
+        read=[{"ref":"j","region":record,"public":"5XG0.cif","read":{"seq":3}}]
+        note={"adopted_ref":"end","passage":text,"value_index":0,"read_ref":"j","region_metric":"region_ca_b_median_A2",
+              "selection_sha256":seal}
+        self.assertEqual(measured_statements(stmt,[note],PUBLIC,read,None)[0]["status"],"VERIFIED")
+        self.assertEqual(measured_statements(stmt,[{**note,"selection_sha256":"wrong"}],PUBLIC,read,None)[0]["status"],"REVIEW")
 
     def test_unknown_or_missing_output_cannot_support_zero_generated(self):
         job={"job":"j","method":"literature-query","admission_verified":True,"completion_verified":True,

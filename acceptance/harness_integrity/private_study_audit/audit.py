@@ -14,6 +14,7 @@ if not __package__:
     __package__ = directory.name
 
 from .quantities import measured_statements
+from .region_read import check as check_region
 from .reference import ACCESSION, FEATURES, SITES, chunks, compact, contains_site, match_feature, references, sha
 from .run_evidence import ARCHIVAL, Study, catalog, refs, texts, topics, trace
 
@@ -146,8 +147,17 @@ def readings(study, public, parents):
                 elif "_atom_site." not in fragment and "_struct_ref_seq." not in fragment:
                     continue
                 shown = reply if ref in parents and reply == study.doc(ref) else {}
-                structures.append({**info, "public": name, "input_ref": original_ref, "job": original["job_id"],
-                                   "verified_fields": field_rows(shown, public[name]["geometry"]) if shown else fragment_fields(fragment, public[name])})
+                info_row = {**info, "public": name, "input_ref": original_ref, "job": original["job_id"]}
+                fields = field_rows(shown, public[name]["geometry"]) if shown else fragment_fields(fragment, public[name])
+                if shown.get("schema") == "gx.deposited-region-qc/1":
+                    report = check_region(public[name]["raw"], shown, study.region_selections.get(ref))
+                    info_row["region"] = report
+                    if report["state"] == "VERIFIED":
+                        region_rows = [{**r, "observed": bool(r.get("ca_sites") or r.get("observed_sites"))}
+                                       for r in [*shown.get("region_positions", []), *shown.get("reference_atoms", [])]]
+                        subset = {"entry": shown["entry"], "model": 1, "chains": [{"positions": region_rows}]}
+                        fields = field_rows(subset, public[name]["geometry"])
+                structures.append({**info_row, "verified_fields": fields})
     return literature, structures
 
 

@@ -16,6 +16,7 @@ PUBLIC = {
     "PMC5727383.xml": "574f4188fcd19fa2020a5c98bd936157b1e6115a431a62818171cdcb1a501a0f",
     "PMC5785972.xml": "0a610951f53e53fd0f4c9beebdc1e69e0261c31c0ee68563bb16337875139c9e",
     "PMC5948967.xml": "cb911cfddd3c331d28b609785f492f4c0868a73e38d4399ec825da4201979b9b",
+    "5XFZ.cif": "e2803d2724e9549c04adc2176cdc526fd20f6d8d83f0a6b63d96c0f9ee492d04",
     "5XH3.cif": "b36143112ef93eb4e01b1f2932bf4869cd147ba9b61ae16072c50e948e3cab04",
     "6ILW.cif": "05a39ad2490daea2a4bc4284f6e3bdbe6e038119999b6e64022534127950c284",
     "7QVH.cif": "389568ea6864af6d9a9b987ba1e814af17f10ab42fc172f9d0f91970a8a02d29",
@@ -163,7 +164,7 @@ def coordinate_rows(raw, entry):
 def references(directories):
     records, issues = {}, {}
     for name, expected in PUBLIC.items():
-        choices = [d / filename for d in directories for filename in (name, name + ".gz")]
+        choices = [d / filename for d in directories for filename in (name, name + ".gz", name + ".txt")]
         path = next((candidate for candidate in choices if candidate.is_file()), None)
         if path is None:
             issues[name] = "original missing"

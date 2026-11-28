@@ -1,5 +1,7 @@
 """Recompute annotated coordinate quantities only from a signed quotation and a named deposited selection."""
+import hashlib
 import io
+import json
 import math
 import re
 import statistics
@@ -146,6 +148,31 @@ def measured_statements(statements, specs, public, readings, study):
                             "reported": amount.group("n"), "unit": amount.group("u"), "status": "REVIEW"}
                     spec = next((item for item in specs if item.get("adopted_ref") == ref
                                  and item.get("passage") == sentence and item.get("value_index") == ordinal), None)
+                    if spec and "region_metric" in spec:
+                        read = next((r for r in readings if r["ref"] == spec.get("read_ref") and r["ref"] in cited
+                                     and r["read"]["seq"] < seq and r.get("region", {}).get("state") == "VERIFIED"), None)
+                        metric = spec["region_metric"]
+                        reference = read.get("region", {}) if read else {}
+                        value = reference.get("summary", {}).get(metric)
+                        selection = reference.get("selection")
+                        selection_hash = (hashlib.sha256(json.dumps(selection,sort_keys=True,ensure_ascii=False,
+                            separators=(",",":")).encode()).hexdigest() if selection else None)
+                        unit = unit_name(amount.group("u"))
+                        want = "å2" if metric.endswith("_A2") else "å" if metric.endswith("_A") else None
+                        scale = {"å":1,"å2":1,"nm":10,"nm2":100}.get(unit)
+                        if (not read or value is None or not want or not scale or unit.endswith("2") != want.endswith("2")
+                                or selection_hash != spec.get("selection_sha256")):
+                            note["missing"] = ["matching signed region selection, actual named read, metric and unit"]
+                        else:
+                            written = amount.group("n")
+                            places = len(written.split(".")[1]) if "." in written else 0
+                            ok = abs(float(written)*scale-value) <= 0.5 * 10**(-places) * scale + 1e-8
+                            note.update(status="VERIFIED" if ok else "CONTRADICTED", recomputed=value,
+                                unit_recomputed="Å²" if want=="å2" else "Å", field=metric,
+                                checked_read_row=read["ref"], selection=selection,
+                                matches_at_reported_precision=ok)
+                        remarks.append(note)
+                        continue
                     if spec is None:
                         spec = named_selection(sentence, amount.group("u"), public, readings, cited, seq)
                     if spec is None:

@@ -38,6 +38,10 @@ def evidence_tool(name, version):
     spec = contracts.native_goal_tool_spec(name)
     spec = deepcopy(spec)
     fields = spec["inputSchema"]["properties"]
+    if name == "gx_stage_claim":
+        method = fields["prediction"]["properties"]["method"]["properties"]
+        method.pop("input_bindings", None)
+        method.pop("coverage", None)
     if name == REPORT:
         fields.pop("pi_dispositions")
     if name == "gx_decide_revision":

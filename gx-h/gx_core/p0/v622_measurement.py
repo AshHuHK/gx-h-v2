@@ -10,10 +10,10 @@ from ..artifacts import ArtifactService
 from ..capabilities import manifest as capabilities, registry, shipped
 from ..domain import ids
 from ..errors import GxError, SchemaInvalid
-from . import manifest, v621_metrics, v62_maturity
+from . import manifest, measurement_inputs, v621_metrics, v62_maturity
 
 
-def pin(conn, run_id, prediction, *, applicability=None):
+def pin(conn, run_id, prediction, *, applicability=None, visible=None, scope="run", through=None):
     """Pin a scientific readout independently of the claim's threshold and proposed material."""
     method = prediction.get("method")
     if not method:
@@ -81,8 +81,14 @@ def pin(conn, run_id, prediction, *, applicability=None):
             tables.append({**table, "manifest_sha256": producer["manifest_sha256"]})
         endpoint["sufficient_outputs"] = tables
     from . import v621_policy
+    bound = "input_bindings" in method or "coverage" in method
+    if bound:
+        if not v621_policy.science_execution(conn, run_id):
+            raise SchemaInvalid("Bound model comparisons require the current measurement contract.")
+        measurement_inputs.freeze(conn, run_id, prediction, output, endpoint, visible=visible, scope=scope, through=through)
     if v621_policy.live_science(conn, run_id):
-        endpoint["schema"] = "gx.measurement-spec/2"
+        if not bound:
+            endpoint["schema"] = "gx.measurement-spec/2"
         definition = {k: v for k, v in endpoint.items() if k != "applicability"}
     else:
         definition = endpoint
@@ -104,7 +110,8 @@ def match(conn, registration, fact, *, chronology_only=False):
     if spec["missing_parameters"]:
         return "unregistered_method_parameters", None
     scopes = fact.get("applicability_scopes", [])
-    if not chronology_only and spec.get("applicability") and scopes and set(scopes) != {spec["applicability"]}:
+    bindings = spec.get("input_bindings")
+    if not bindings and not chronology_only and spec.get("applicability") and scopes and set(scopes) != {spec["applicability"]}:
         return "out_of_scientific_scope", None
     sealed = manifest.read_manifest(conn, fact["job_id"])
     adm = sealed["admission"]
@@ -116,7 +123,8 @@ def match(conn, registration, fact, *, chronology_only=False):
             named.get("metric_specs", {}).get(key) != spec["metric_definition"]):
         return "unregistered_metric_definition", None
     ref = fact["artifact_ref"]
-    metric = next((m for m in v621_metrics.from_output(conn, adm["run_id"], ref) if m["metric_id"] == key), None)
+    metrics = v621_metrics.from_output(conn, adm["run_id"], ref)
+    metric = next((m for m in metrics if m["metric_id"] == key), None)
     if not metric or metric["schema"] != v621_metrics.SCHEMA or metric["unit"] != spec["unit"]:
         return "unavailable_metric", None
     result_pointer = spec["result_pointer"]
@@ -140,7 +148,17 @@ def match(conn, registration, fact, *, chronology_only=False):
                 return "different_metric_value", None
     inputs = list(metric["inputs"])
     one = inputs if len(inputs) == 1 and inputs[0]["role"] == spec["input_role"] else []
-    return None, {"value": metric["value"], "raw_value": metric["raw_value"], "metric": document_schema,
+    eligibility = {}
+    if bindings:
+        if not measurement_inputs.same_versions(bindings, inputs, chronology=chronology_only):
+            return "different_registered_inputs", None
+        if not chronology_only and not measurement_inputs.at_admission(conn, spec, adm):
+            return "unqualified_registered_input", None
+        one = [p for p in inputs if p["role"] == spec["input_role"]]
+        eligibility["input_bindings"] = bindings
+        if rule := spec.get("coverage"):
+            eligibility["coverage"] = measurement_inputs.coverage_reading(rule, metrics, v621_metrics.SCHEMA)
+    return None, {**eligibility, "value": metric["value"], "raw_value": metric["raw_value"], "metric": document_schema,
                   "comparison_value": metric["raw_value"], "metric_ref": metric["metric_ref"],
                   "metric_id": key, "unit": metric["unit"], "metric_scope": metric["scope"],
                   "measurement_spec_sha256": method["measurement_spec_sha256"],

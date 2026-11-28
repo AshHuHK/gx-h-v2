@@ -13,7 +13,7 @@ from ..errors import SchemaInvalid, ScopeDenied, VersionImmutable
 from ..jobs.service import JobService
 from ..persistence import store
 from ..plugins import goal as goal_plugins
-from . import manifest, recipe_stages, v6_jobs, v62_outputs
+from . import manifest, recipe_holdout, recipe_stages, v6_jobs, v62_outputs
 
 SAVE = "gx_save_recipe"
 INSTANTIATE = "gx_instantiate_recipe"
@@ -211,7 +211,7 @@ def prepare(conn, run_id, arguments):
         definition[key] = arguments[key]
     if staged:
         recipe_stages.require_current(conn, run_id)
-        recipe_stages.capture(conn, definition, arguments, bindings, assets)
+        recipe_stages.capture(conn, definition, arguments, bindings, sources)
     return definition, sources
 
 
@@ -269,6 +269,8 @@ def settled_decision(conn, run_id, node, spec):
     point = decision_for(conn, spec, with_material_history=True)
     if point is None:
         return None  # A macro watches its joined evidence at the registered decision point.
+    if "evaluation_material" in point and (grade := recipe_holdout.admitted(conn, node["node_id"])):
+        point = dict(point, evaluation_classification=grade["classification"], evaluation_reasons=grade["reasons"])
     outputs = v62_outputs.published_outputs(conn, run_id, node["job_id"]) if node["result_ref"] else []
     evidence = next((out for out in outputs if out["output_name"] == point["output"]), None)
     if evidence:
@@ -356,7 +358,7 @@ def instantiate(conn, run_id, arguments, *, visible_refs=None):
             raise SchemaInvalid(f"Input {name} does not match the saved artifact kind and media type")
     staged = definition["schema"] == recipe_stages.SCHEMA
     if staged:
-        recipe_stages.validate_target(conn, run_id, definition, bindings, assets)
+        recipe_stages.validate_target(conn, run_id, definition, bindings)
     grants = json.loads(conn.execute("SELECT capabilities_json FROM v6_goals WHERE run_id=?", (run_id,)).fetchone()[0])
     target_providers = {g["capability_version"]: provider_pin(g) for g in goal_plugins.catalog(conn, run_id)}
     for cap, pin in definition.get("provider_pins", {}).items():
@@ -439,10 +441,15 @@ def instantiate(conn, run_id, arguments, *, visible_refs=None):
             "required_open_branch_fields": opening["required"], "minimum_budget_limits": dict(minimum)}
     if staged:
         answer.update({k:definition[k] for k in recipe_stages.FIELDS if k in definition})
-        if evaluation := definition.get("evaluation"):
-            answer["evaluation"] = dict(evaluation, material_history=recipe_stages.evaluation_material(
-                conn, definition, bindings[evaluation["holdout_input"]]))
         recipe_stages.bound_ops(conn, run_id, definition, row[0], arguments, answer)
+        if evaluation := definition.get("evaluation"):
+            evaluation_node = answer.get("bound_steps", {}).get(evaluation["step"])
+            grade = recipe_holdout.admitted(conn, evaluation_node) if evaluation_node else None
+            if grade is None:
+                grade = recipe_holdout.assessment(conn, run_id, definition, bindings[evaluation["holdout_input"]])
+            elif "material_history" not in grade:
+                grade["material_history"] = recipe_stages.evaluation_material(conn, definition, bindings[evaluation["holdout_input"]])
+            answer["evaluation"] = {**evaluation, **grade}
     if "macro" in definition:
         from . import harness_policy, v6_macro_recipes
         if not harness_policy.active(conn, run_id):

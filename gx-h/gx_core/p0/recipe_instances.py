@@ -113,15 +113,21 @@ def pending_adoptions(conn, rid, version, tool, args):
             if len(keys) != 1:
                 raise SchemaInvalid("Several previewed instances match this work. Use a distinct prefix or adopt one explicitly.")
         adopted_keys.update(keys)
-    return [prepare(conn, rid, version, selected[key]) for key in sorted(adopted_keys)]
+    return [prepare(conn, rid, version, selected[key], module_inputs=args["input_refs"] if tool == "gx_open_module" else ())
+            for key in sorted(adopted_keys)]
 
 
-def prepare(conn, rid, version, args):
+def prepare(conn, rid, version, args, *, module_inputs=()):
     row = conn.execute("SELECT definition_json FROM v6_saved_recipes WHERE reference=? AND digest=?",
                        (args["recipe"],args["digest"])).fetchone()
     if not row:
         raise SchemaInvalid("The recipe release does not match this instance")
     definition = json.loads(row[0])
+    if evaluation := definition.get("evaluation"):
+        from . import recipe_holdout, recipe_stages
+        recipe_holdout.check_ports(definition, evaluation)
+        material = recipe_stages.check_holdout(conn, evaluation, args["inputs"])
+        material.require_development(module_inputs)
     macro = definition.get("macro")
     if not macro:
         raise SchemaInvalid("Explicit logical Join adoption requires a macro recipe")

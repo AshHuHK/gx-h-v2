@@ -622,6 +622,9 @@ def commit_open(conn, plan):
                            (p["round"] == latest["round"] and ident["task_id"] != latest["parent_task_id"])):
                 raise StaleRevision("This module round has already been sealed")
         instance = "module_" + ids.sha256_of_obj([rid, p["operation_key"]])[:32]
+        if p["operation_key"].startswith("recipe-"):
+            from . import recipe_holdout
+            recipe_holdout.check_adopted_module(tx, rid, p["operation_key"], instance, plan.grant["input_refs"])
         scope, branch = "module:" + instance, "branch_" + ids.sha256_of_obj([rid, instance])[:32]
         account = v62_budget.open_child(tx, rid, instance, p["sub_budget"], ident["thread_id"])
         tx.execute(

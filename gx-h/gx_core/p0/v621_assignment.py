@@ -136,6 +136,8 @@ def _assign(conn, run_id, *, after_decision, actor, source, name, sha256, role, 
                                         subject_id=original.artifact_ref, payload=detail)
         grant = None
         if module is not None:
+            from . import recipe_holdout
+            recipe_holdout.check_adopted_module(conn, run_id, module["open_key"], module_instance, [original.artifact_ref])
             prior = v62_modules._task(conn, module)
             grant = store.append_event(conn, run_id=run_id, kind=GRANTED, actor=actor, subject_kind="module",
                 subject_id=module_instance, payload=dict(**detail, assignment_event_id=assignment, scope=module["scope"],

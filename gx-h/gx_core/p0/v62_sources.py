@@ -578,7 +578,7 @@ def call_tool(conn, tool, payload, *, run_id, task_id, lease_id, thread_id, turn
         module = None
         if scope.startswith('module:'):
             # authority already checked the active module, goal and material pins inside this writer.
-            module = conn.execute('SELECT module_instance_id,grant_json FROM v62_modules WHERE run_id=? AND scope=?',
+            module = conn.execute('SELECT module_instance_id,open_key,grant_json FROM v62_modules WHERE run_id=? AND scope=?',
                                   (run_id, scope)).fetchone()
             grant = json.loads(module['grant_json'])
             if tool not in grant['tools'] or tool not in packet['allowed_tools']:
@@ -603,6 +603,9 @@ def call_tool(conn, tool, payload, *, run_id, task_id, lease_id, thread_id, turn
             sref = payload['source_ref']
         if sref not in visible:
             raise ScopeDenied('The original source is outside the frozen inputs of this assignment')
+        if module:
+            from . import recipe_holdout
+            recipe_holdout.check_adopted_module(conn, run_id, module["open_key"], module["module_instance_id"], [sref])
         identity = dict(**native, call_id=call_id, scope=scope, context_ref=task['context_ref'])
         # Repeated delivery in a later turn of this same lease can use the same receipt.
         # A new lease always receives its own copy and cannot inherit another worker's read.

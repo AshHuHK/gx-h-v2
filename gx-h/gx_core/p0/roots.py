@@ -1204,7 +1204,14 @@ class Roots:
                     raise ScopeDenied("This local module has no native child delegation")
                 if tool not in {spec["name"] for spec in self._tools_for(parent)}:
                     raise ScopeDenied("the parent root does not expose this tool")
-                return self._read_artifact(parent, args)
+                answer = self._read_artifact(parent, args)
+                if self.mode.decision_root(parent) and harness_policy.current(self.conn, self.run_id):
+                    # This direct child has no Root call row. Preserve the material read
+                    # so a later evaluation can distinguish development exposure.
+                    store.append_event(self.conn, run_id=self.run_id, kind="v6.child.artifact_read", actor=tid,
+                                       subject_kind="artifact", subject_id=args["ref"],
+                                       payload={"thread_id": tid, "turn_id": turn, "call_id": call_id})
+                return answer
             if self.terminal_products:
                 failure = self.terminal_products.replayed_failure(tid, turn, call_id, digest)
                 if failure is not None:

@@ -308,8 +308,11 @@ def authorize_read(conn, row, packet, tool, turn, ref=None):
     grant_tool = "gx_task_context" if tool == research_handoff.HINT and packet.get("researcher_handoff") else tool
     if grant_tool not in set(packet["allowed_tools"]) or grant_tool not in set(grant["tools"]):
         raise ScopeDenied("Tool is outside the module grant")
-    if ref is not None and ref not in v62_modules.visible_refs(conn, instance):
-        raise ScopeDenied("Reference is outside this module's assigned inputs and results")
+    if ref is not None:
+        if ref not in v62_modules.visible_refs(conn, instance):
+            raise ScopeDenied("Reference is outside this module's assigned inputs and results")
+        from . import recipe_holdout
+        recipe_holdout.check_adopted_module(conn, row["run_id"], instance["open_key"], instance["module_instance_id"], [ref])
     return instance
 
 

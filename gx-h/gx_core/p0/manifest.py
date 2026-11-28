@@ -195,7 +195,9 @@ def admit(conn, job_id, *, launch, bundle, inputs, resources, prepared):
                    output_declarations=freeze_declarations(method["outputs"], frozen_inputs),
                    provenance_cursor=conn.execute("SELECT COALESCE(MAX(event_id),0) FROM events").fetchone()[0])
     if owner["kind"] == "graph_node":
-        from . import capability_views
+        from . import capability_views, recipe_holdout
+        if grade := recipe_holdout.at_admission(conn, run_id, owner["node_id"]):
+            doc["recipe_evaluation"] = grade
         revision = capability_views.latest(conn, run_id)
         if local:
             entry = local["descriptor"]

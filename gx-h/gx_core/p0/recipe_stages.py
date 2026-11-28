@@ -3,7 +3,7 @@ import json
 
 from ..domain import ids
 from ..errors import SchemaInvalid, ScopeDenied
-from . import harness_policy, v6_macro_recipes
+from . import harness_policy, recipe_holdout, v6_macro_recipes
 
 SCHEMA = "gx.research-recipe/4"
 FIELDS = ("decision_points", "evaluation", "children")
@@ -97,14 +97,14 @@ def _linked(conn, definition, child, points, evaluations):
         evaluations.append({"step":mapping[e["step"]],"holdout_input":inputs[e["holdout_input"]]})
 
 
-def check_holdout(evaluation, bindings, assets):
+def check_holdout(conn, evaluation, bindings):
     held = evaluation["holdout_input"]
-    digest = assets.describe(bindings[held])["sha256"]
-    if any(assets.describe(ref)["sha256"] == digest for key,ref in bindings.items() if key != held):
-        raise SchemaInvalid("The evaluation holdout must have distinct bytes from development materials")
+    material = recipe_holdout.Holdout(conn, bindings[held])
+    material.require_development(ref for key, ref in bindings.items() if key != held)
+    return material
 
 
-def capture(conn, definition, args, bindings, assets):
+def capture(conn, definition, args, bindings, sources):
     definition["schema"] = SCHEMA
     for module in definition.get("macro", {}).get("modules", []):
         module.pop("sub_budget", None)
@@ -122,11 +122,10 @@ def capture(conn, definition, args, bindings, assets):
         e, *other = evaluations
         if any(item != e for item in other):
             raise SchemaInvalid("Register independent evaluations as separate versioned recipes")
-        held, target = e["holdout_input"], e["step"]
-        consuming = {k for k,s in steps.items() if {"input":held} in s["inputs"]}
-        if held not in bindings or consuming != {target} or target not in steps or len(bindings) < 2:
-            raise SchemaInvalid("Keep the named holdout exclusive to its separate evaluation step")
-        check_holdout(e, bindings, assets)
+        recipe_holdout.check_ports(definition, e)
+        material = check_holdout(conn, e, bindings)
+        if "macro" in definition:
+            material.require_development(m["report_ref"] for m in sources["macro"]["modules"].values())
         definition["evaluation"] = e
     decisions = {}
     for p in points:
@@ -142,12 +141,13 @@ def capture(conn, definition, args, bindings, assets):
         definition["decision_points"] = list(decisions.values())
 
 
-def validate_target(conn, run_id, doc, bindings, assets):
+def validate_target(conn, run_id, doc, bindings):
     require_current(conn, run_id)
     for child in doc.get("children", []):
         _registered(conn, child["recipe"], child["digest"], {doc["reference"]})
     if "evaluation" in doc:
-        check_holdout(doc["evaluation"], bindings, assets)
+        recipe_holdout.check_ports(doc, doc["evaluation"])
+        check_holdout(conn, doc["evaluation"], bindings)
 
 
 def bound_ops(conn, run_id, doc, digest, args, answer):
@@ -175,6 +175,8 @@ def bound_ops(conn, run_id, doc, digest, args, answer):
 
 def verify_commission(conn, run_id, definition, spec, nodes):
     """A citation to an immutable recipe carries its actual procedure on native submission."""
+    if evaluation := definition.get("evaluation"):
+        recipe_holdout.check_ports(definition, evaluation)
     mark = spec["recipe_decision"]
     steps = {s["slot"]:s for s in definition["steps"]}
     step = steps[mark["step"]]
@@ -231,23 +233,31 @@ def verify_commission(conn, run_id, definition, spec, nodes):
                     raise SchemaInvalid("The adopted stages bind one material slot to different originals")
                 bindings[p["input"]] = participant["inputs"][i]
         work.extend(participant["depends_on"])
-    from ..artifacts import ArtifactService
-    check_holdout(evaluation, bindings, ArtifactService(conn))
+    check_holdout(conn, evaluation, bindings)
 
 
-def evaluation_material(conn, definition, ref):
-    """Describe reuse of the original evaluation bytes without granting access to its result."""
+def source_evaluation_ref(conn, definition):
+    """Resolve only the material pin from the performed source evaluation."""
     evaluation = definition["evaluation"]
     step = next(s for s in definition["steps"] if s["slot"] == evaluation["step"])
     index = step["inputs"].index({"input":evaluation["holdout_input"]})
     receipt = conn.execute("SELECT sources_json FROM v6_saved_recipes WHERE reference=?",
                            (definition["reference"],)).fetchone()
-    sources = json.loads(receipt[0])
+    sources = json.loads(receipt[0]) if receipt else {}
     if "macro" in definition:
-        sources = sources["steps"]
-    previous = conn.execute("""SELECT a.sha256 FROM v6_nodes n
-        JOIN artifacts a ON a.artifact_ref=json_extract(n.spec_json,?) WHERE n.node_id=?""",
-        (f"$.inputs[{index}]",sources[step["slot"]]["node_id"])).fetchone()
+        sources = sources.get("steps", {})
+    node = sources.get(step["slot"], {}).get("node_id")
+    if not node:
+        return None
+    previous = conn.execute("SELECT json_extract(spec_json,?) FROM v6_nodes WHERE node_id=?",
+                            (f"$.inputs[{index}]", node)).fetchone()
+    return previous[0] if previous else None
+
+
+def evaluation_material(conn, definition, ref):
+    """Describe reuse of the original evaluation bytes without granting access to its result."""
+    previous = conn.execute("SELECT sha256 FROM artifacts WHERE artifact_ref=?",
+                            (source_evaluation_ref(conn, definition),)).fetchone()
     current = conn.execute("SELECT sha256 FROM artifacts WHERE artifact_ref=?", (ref,)).fetchone()
     if not previous or not current:
         return "source_comparison_unknown"

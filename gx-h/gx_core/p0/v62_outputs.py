@@ -99,6 +99,8 @@ def recorded_outputs(conn, run_id, job_id, *, check_publications=False, record=N
                     or pub["sha256"] != output["sha256"] or pub["bytes"] != output["bytes"]):
                 raise SchemaInvalid("Published artifact differs from the completed Job output")
         entry = dict(output, nature=_frozen_nature(admission, output))
+        if "recipe_evaluation" in admission:
+            entry["recipe_evaluation"] = admission["recipe_evaluation"]
         if output.get("runner_sha256", output["sha256"]) != output["sha256"]:
             entry.update(nature="unclassified", reason="Output lacks a matching detached runner file receipt")
         scientific.append(entry)
@@ -108,7 +110,7 @@ def recorded_outputs(conn, run_id, job_id, *, check_publications=False, record=N
 def published_outputs(conn, run_id, job_id):
     """Short cards for an authorized settled Job. Byte verification occurs on scientific use."""
     receipt = recorded_outputs(conn, run_id, job_id, check_publications=True)
-    return [{k: item[k] for k in ("artifact_ref", "sha256", "output_name", "kind", "nature")}
+    return [{k: item[k] for k in ("artifact_ref", "sha256", "output_name", "kind", "nature", "recipe_evaluation") if k in item}
             for item in receipt[0]] if receipt else []
 
 

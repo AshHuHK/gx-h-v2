@@ -948,7 +948,7 @@
             },
             "evaluation": {
               "type": "object", "additionalProperties": false, "required": ["step", "holdout_input"],
-              "description": "Name the evaluation step and separate held-out material slot. Each target commissions a fresh evaluation.",
+              "description": "Name the independent evaluation step and its held-out material. Development computations and modules must keep that material and its derivatives out of their inputs and report handoffs. Read evaluation outputs at the final Lead decision or Join. A fresh evaluation with prior exposure is labelled exploratory.",
               "properties": {"step": {"type": "string"}, "holdout_input": {"type": "string"}}
             },
             "children": {

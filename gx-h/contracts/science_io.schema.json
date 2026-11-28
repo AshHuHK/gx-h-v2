@@ -1,0 +1,388 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "gx.science_io/1",
+  "title": "Cross-plugin scientific I/O contract",
+  "description": [
+    "Two shapes shared by every protein, peptide and enzyme plugin so that a generative",
+    "method, a sequence designer, a biophysical filter and a folding evaluator can be",
+    "composed by the Lead without a bespoke adapter per pair.",
+    "",
+    "TargetSpec names what is being designed against. CandidateCohort names what came back.",
+    "",
+    "Neither shape carries a host path to an environment, a weight bundle or a database.",
+    "A method manifest names an env_id; the site resolves it. This file is NOT part of the",
+    "frozen contract digest (gx_core/contracts._CONTRACT_FILES) and does not move it."
+  ],
+  "$defs": {
+    "sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+    "residue_ref": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["chain", "number"],
+      "description": "One residue, always in a stated numbering scheme. 'scheme' is required whenever the deposit's author and label numbers disagree.",
+      "properties": {
+        "chain": {"type": "string", "minLength": 1, "maxLength": 8},
+        "number": {"type": "integer"},
+        "insertion_code": {"type": "string", "maxLength": 4},
+        "scheme": {"enum": ["author", "label", "uniprot", "imgt"]},
+        "expected_residue": {
+          "type": "string",
+          "pattern": "^[A-Z]{1,3}$",
+          "description": "Optional assertion. A method that resolves this residue must refuse if the coordinate disagrees."
+        }
+      }
+    },
+    "numbering_offset": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["chain", "from_scheme", "to_scheme"],
+      "description": [
+        "Crosswalk for one chain between two numbering schemes. Measured on this host:",
+        "5XG0 model 1 author = label - 7, 5XJH author = label + 12, 6EQE the two agree.",
+        "A constant offset is only valid over the resolved positions it was measured on,",
+        "so 'valid_over' is required when the deposit has unobserved positions."
+      ],
+      "properties": {
+        "chain": {"type": "string", "minLength": 1, "maxLength": 8},
+        "from_scheme": {"enum": ["author", "label", "uniprot", "imgt"]},
+        "to_scheme": {"enum": ["author", "label", "uniprot", "imgt"]},
+        "offset": {"type": "integer", "description": "to_number = from_number + offset"},
+        "explicit_map": {
+          "type": "array",
+          "description": "Use instead of 'offset' when the relation is not a constant shift.",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["from", "to"],
+            "properties": {"from": {"type": "integer"}, "to": {"type": "integer"}}
+          }
+        },
+        "valid_over": {
+          "type": "array",
+          "description": "Inclusive ranges, in from_scheme, over which the crosswalk was actually established.",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["start", "end"],
+            "properties": {"start": {"type": "integer"}, "end": {"type": "integer"}}
+          }
+        }
+      }
+    },
+    "TargetSpec": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["schema", "target_id", "entities"],
+      "description": [
+        "A design or analysis target. Accepts any compliant target: a method that only",
+        "works for one accession or one sequence digest does not satisfy this contract.",
+        "Supply coordinates, sequence, or both. A method declares in its method card which",
+        "it needs and must refuse a TargetSpec that lacks it, naming the missing field."
+      ],
+      "properties": {
+        "schema": {"const": "gx.target_spec/1"},
+        "target_id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "description": "Caller's stable handle for this target within its Run. Not a database accession."
+        },
+        "entities": {
+          "type": "array",
+          "minItems": 1,
+          "description": "The chains or molecules that make up the target.",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["chain", "role"],
+            "properties": {
+              "chain": {"type": "string", "minLength": 1, "maxLength": 8},
+              "role": {
+                "enum": ["target", "binder", "scaffold", "cofactor", "ligand", "substrate", "nucleic_acid"],
+                "description": "'target' is designed against; 'binder' is designed; 'scaffold' is held fixed."
+              },
+              "molecule": {"enum": ["protein", "peptide", "dna", "rna", "ligand"]},
+              "sequence": {
+                "type": "string",
+                "pattern": "^[A-Za-z]+$",
+                "description": "One-letter sequence in the full-length (construct) frame unless 'sequence_scheme' says otherwise."
+              },
+              "sequence_scheme": {"enum": ["construct_full_length", "mature", "deposited_observed"]},
+              "label_asym_id": {"type": "string", "maxLength": 8}
+            }
+          }
+        },
+        "structure": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["artifact_ref", "format"],
+          "description": "Coordinates as a GX artifact. A plugin never reaches outside the Job's granted inputs.",
+          "properties": {
+            "artifact_ref": {"type": "string", "minLength": 1},
+            "format": {"enum": ["mmcif", "pdb", "mmcif_gz", "pdb_gz"]},
+            "sha256": {"$ref": "#/$defs/sha256"},
+            "model": {"type": "integer", "minimum": 1, "description": "Which model of a multi-model deposit. Default 1."},
+            "assembly": {
+              "enum": ["deposited_asymmetric_unit", "biological_assembly", "supplied_subset"],
+              "description": "RNApolis-class annotators change their answer between the whole parent assembly and a chain subset, so the choice is recorded rather than inferred."
+            }
+          }
+        },
+        "numbering": {
+          "type": "array",
+          "items": {"$ref": "#/$defs/numbering_offset"},
+          "description": "Scheme crosswalks. Required when hotspot or forbidden residues are given in a scheme other than the coordinate file's own."
+        },
+        "hotspot_residues": {
+          "type": "array",
+          "items": {"$ref": "#/$defs/residue_ref"},
+          "description": "Sites a designed molecule is allowed, or intended, to contact."
+        },
+        "forbidden_residues": {
+          "type": "array",
+          "items": {"$ref": "#/$defs/residue_ref"},
+          "description": [
+            "Sites a designed molecule must not occlude: catalytic residues, disulfide",
+            "partners, an active-site cleft. A filter that enforces this reports the measured",
+            "clearance, never a bare boolean, so the Lead can see how close a candidate came."
+          ]
+        },
+        "forbidden_clearance_angstrom": {
+          "type": "number",
+          "exclusiveMinimum": 0,
+          "description": "Minimum heavy-atom distance a candidate must keep from every forbidden residue. A filter that applies a default must state it."
+        },
+        "design_constraints": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "length_range": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["min", "max"],
+              "properties": {"min": {"type": "integer", "minimum": 1}, "max": {"type": "integer", "minimum": 1}}
+            },
+            "chemistry": {"$ref": "#/$defs/chemistry"},
+            "fixed_residues": {"type": "array", "items": {"$ref": "#/$defs/residue_ref"}},
+            "excluded_amino_acids": {"type": "string", "pattern": "^[A-Z]*$"}
+          }
+        },
+        "screening": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["decision", "owner"],
+          "description": [
+            "Receipt from the station's biosafety owner in gx_core/governance. A design",
+            "method must refuse a TargetSpec whose decision is not 'permitted'. The receipt",
+            "is recorded on the target, not asserted by the design plugin itself."
+          ],
+          "properties": {
+            "decision": {"enum": ["permitted", "refused", "referred"]},
+            "owner": {"type": "string", "minLength": 1},
+            "basis": {"type": "string"},
+            "event_id": {"type": "integer", "minimum": 1}
+          }
+        }
+      }
+    },
+    "chemistry": {
+      "enum": ["linear", "head_to_tail_amide", "disulfide", "sidechain_lactam"],
+      "description": [
+        "Topology of the designed molecule. 'linear' makes no closure claim.",
+        "A cyclic value is a CLAIM about covalent closure and must be backed by an explicit",
+        "connection record in the coordinates, not by endpoint proximity: the archived 6BEN",
+        "control keeps all 20 endpoint distances when its connection declaration is removed."
+      ]
+    },
+    "CandidateCohort": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["schema", "cohort_id", "target_id", "candidates"],
+      "description": [
+        "A batch of designed molecules with their lineage and per-stage scores. Every",
+        "generative, sequence-design and evaluation method consumes and returns this shape,",
+        "so a cohort can cross plugins without a pairwise adapter."
+      ],
+      "properties": {
+        "schema": {"const": "gx.candidate_cohort/1"},
+        "cohort_id": {"type": "string", "minLength": 1, "maxLength": 128},
+        "target_id": {"type": "string", "minLength": 1, "maxLength": 128},
+        "produced_by": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["capability", "env_id"],
+          "description": "The exact method that produced this cohort. GX binds the Job identity separately; this is the scientific identity.",
+          "properties": {
+            "capability": {"type": "string", "minLength": 1, "description": "capability_id@version"},
+            "env_id": {"type": "string", "minLength": 1},
+            "model_identity": {
+              "type": "object",
+              "description": "Whatever the model itself reports: checkpoint name, repository commit, seed, temperature.",
+              "additionalProperties": {"type": ["string", "number", "boolean", "null"]}
+            },
+            "randomness": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["mode"],
+              "description": "A cohort whose mode is 'unknown' is never reused across Jobs by GX.",
+              "properties": {
+                "mode": {"enum": ["deterministic", "seeded", "unknown"]},
+                "seed": {"type": ["integer", "null"]}
+              }
+            }
+          }
+        },
+        "candidates": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["candidate_id", "chemistry"],
+            "properties": {
+              "candidate_id": {"type": "string", "minLength": 1, "maxLength": 128},
+              "chemistry": {"$ref": "#/$defs/chemistry"},
+              "sequence": {"type": "string", "pattern": "^[A-Za-z]*$"},
+              "length": {"type": "integer", "minimum": 1},
+              "canonical_entity_key": {
+                "type": "string",
+                "minLength": 1,
+                "description": [
+                  "Deduplication key for the chemical entity. For a head-to-tail macrocycle it",
+                  "is the lexicographically smallest rotation of the sequence, so that two",
+                  "cyclic-shifted designs collapse to one entity. For a linear molecule it is",
+                  "the sequence itself. Two candidates sharing this key are one entity and must",
+                  "not be counted as independent support."
+                ]
+              },
+              "closure": {
+                "type": "object",
+                "additionalProperties": false,
+                "description": "Evidence for a cyclic chemistry claim.",
+                "properties": {
+                  "declared_connections": {"type": "integer", "minimum": 0},
+                  "bond_length_angstrom": {"type": "number"},
+                  "bond_length_in_range": {"type": "boolean"},
+                  "accepted_range_angstrom": {
+                    "type": "array",
+                    "minItems": 2,
+                    "maxItems": 2,
+                    "items": {"type": "number"},
+                    "description": "The range actually applied, so a moved threshold is visible in the product."
+                  }
+                }
+              },
+              "structure": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                  "artifact_ref": {"type": "string", "minLength": 1},
+                  "format": {"enum": ["mmcif", "pdb", "mmcif_gz", "pdb_gz"]},
+                  "sha256": {"$ref": "#/$defs/sha256"}
+                }
+              },
+              "provenance_routes": {
+                "type": "array",
+                "description": [
+                  "Every route that produced or transformed this candidate, in order. Repeated",
+                  "references to one computation stay one route: a candidate reached twice by",
+                  "the same method on the same input is not two independent lines of support."
+                ],
+                "items": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": ["stage", "capability"],
+                  "properties": {
+                    "stage": {
+                      "enum": ["generation", "sequence_design", "biophysical_filter",
+                               "fold_evaluation", "interface_evaluation", "dedup", "selection",
+                               "catalytic_geometry", "independent_recalculation"]
+                    },
+                    "capability": {"type": "string", "minLength": 1},
+                    "job_id": {"type": "string"},
+                    "input_candidate_id": {"type": "string"},
+                    "note": {"type": "string", "maxLength": 600}
+                  }
+                }
+              },
+              "scores": {
+                "type": "array",
+                "description": "Per-stage measurements. A score always names the method and metric that produced it; an absent score is absent, never zero.",
+                "items": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": ["metric", "value", "capability"],
+                  "properties": {
+                    "metric": {"type": "string", "minLength": 1,
+                               "description": "e.g. mpnn_score, seq_recovery, plddt, iptm, ipae, delta_sasa, catalytic_geometry_rmsd"},
+                    "value": {"type": ["number", "null"]},
+                    "unit": {"type": "string"},
+                    "capability": {"type": "string", "minLength": 1},
+                    "higher_is_better": {"type": "boolean"},
+                    "scope": {
+                      "type": "object",
+                      "description": "What the number is about: which chain, which residue range, which denominator.",
+                      "additionalProperties": {"type": ["string", "number", "boolean", "null"]}
+                    }
+                  }
+                }
+              },
+              "filters": {
+                "type": "array",
+                "description": "Pass/fail decisions with the threshold that was applied and the measured value it was applied to.",
+                "items": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": ["filter", "passed", "capability"],
+                  "properties": {
+                    "filter": {"type": "string", "minLength": 1},
+                    "passed": {"type": "boolean"},
+                    "capability": {"type": "string", "minLength": 1},
+                    "measured": {"type": ["number", "string", "null"]},
+                    "threshold": {"type": ["number", "string", "null"]},
+                    "reason": {"type": "string", "maxLength": 600}
+                  }
+                }
+              }
+            }
+          }
+        },
+        "denominators": {
+          "type": "object",
+          "additionalProperties": false,
+          "description": [
+            "How many candidates entered and survived each stage. Reported explicitly because",
+            "a surviving count without its denominator cannot be read: the archived targeted",
+            "macrocycle project computed 8 candidates and advanced 0."
+          ],
+          "properties": {
+            "generated": {"type": "integer", "minimum": 0},
+            "distinct_entities": {"type": "integer", "minimum": 0},
+            "evaluated": {"type": "integer", "minimum": 0},
+            "passed": {"type": "integer", "minimum": 0},
+            "stage_counts": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["stage", "entered", "survived"],
+                "properties": {
+                  "stage": {"type": "string", "minLength": 1},
+                  "entered": {"type": "integer", "minimum": 0},
+                  "survived": {"type": "integer", "minimum": 0}
+                }
+              }
+            }
+          }
+        },
+        "limitations": {
+          "type": "string",
+          "description": "What this cohort does not establish. A computational cohort never demonstrates measured binding, catalysis or stability."
+        }
+      }
+    }
+  },
+  "oneOf": [
+    {"$ref": "#/$defs/TargetSpec"},
+    {"$ref": "#/$defs/CandidateCohort"}
+  ]
+}

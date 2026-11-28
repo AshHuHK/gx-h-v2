@@ -1,0 +1,20 @@
+{
+  "id": "org.gx.seq-mpnn",
+  "version": "1.0.0",
+  "api_version": "1.0",
+  "kind": "bundle",
+  "entrypoint": "plugin:register",
+  "gx_compat": ">=3.0,<4.0",
+  "dependencies": [],
+  "labels": {
+    "gx_capability_collections": "sequence_design",
+    "gx_capability_tags": "sequence_design,protein_design,binder_design,macrocycle_design",
+    "gx_capability_tags_zh": "序列设计,逆折叠,蛋白设计,结合剂设计,环肽设计",
+    "gx_science_io": "gx.target_spec/1 -> gx.candidate_cohort/1"
+  },
+  "extensions": [
+    {"id": "mpnn-sequence-design", "contract": "capability", "version": "1.0"},
+    {"id": "mpnn-sequence-design-binding", "contract": "goal_method", "version": "1.0"}
+  ],
+  "description": "Design sequences for any supplied protein backbone with ProteinMPNN and return a versioned CandidateCohort carrying per-design scores, identity recovery and lineage."
+}

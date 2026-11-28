@@ -1,0 +1,194 @@
+{
+  "schema": "gx.science_environments/1",
+  "comment": [
+    "Site declaration of the scientific execution environments a method manifest may name",
+    "through env_id. The control plane stays stdlib-only; each model runs in its own",
+    "interpreter, resolved by absolute path and never by activation.",
+    "",
+    "Paths here are site tokens, not host paths, so this file is portable between the full",
+    "development checkout and the slim deployment. `bin/gx-p0 science-env register` resolves",
+    "the tokens from the environment and hands the result to the existing environment owner",
+    "(gx_core/capabilities/environments.register), which runs its own probe and writes the",
+    "observed status. Nothing in this file declares readiness.",
+    "",
+    "requirements list the distributions a method needs to be PRESENT. A version is pinned",
+    "only where there is a measured reason; otherwise '*' lets the probe report what is",
+    "installed instead of asserting a constraint nobody measured."
+  ],
+  "roots": {
+    "GX_CONDA_ROOT": {
+      "default": "${GX_ASH_PROJ_ROOT}/conda/envs",
+      "purpose": "Per-model conda environments and venvs"
+    },
+    "GX_WEIGHTS_ROOT": {
+      "default": "${GX_ASH_PROJ_ROOT}/GX-harness/models",
+      "purpose": "Model weight bundles"
+    },
+    "GX_DATA_ROOT": {
+      "default": "${GX_ASH_PROJ_ROOT}",
+      "purpose": "Curated databases, shared scientific data and upstream model repositories"
+    }
+  },
+  "mounts": [
+    {
+      "mount": "science-code/proteinmpnn",
+      "source": "${GX_DATA_ROOT}/code/ProteinMPNN",
+      "kind": "code",
+      "purpose": "ProteinMPNN inverse-folding entrypoints and the weight sets shipped inside the repository",
+      "expect": ["protein_mpnn_run.py", "helper_scripts/parse_multiple_chains.py", "vanilla_model_weights"]
+    },
+    {
+      "mount": "science-code/ligandmpnn",
+      "source": "${GX_DATA_ROOT}/code/LigandMPNN",
+      "kind": "code",
+      "purpose": "LigandMPNN inverse folding with ligand and cofactor context",
+      "expect": ["run.py"]
+    }
+  ],
+  "environments": [
+    {
+      "env_id": "gx-rfd4-proteina",
+      "kind": "CONDA",
+      "prefix": "${GX_CONDA_ROOT}/gx-rfd4-proteina",
+      "python_executable": "{env.prefix}/bin/python",
+      "requirements": {"torch": "*"},
+      "families": ["protein_design", "macrocycle_design"],
+      "limitations": "RFdiffusion4 / RFD4-Proteina backbone generation. Needs the weight bundle under GX_WEIGHTS_ROOT/rfdiffusion4 and a CUDA device."
+    },
+    {
+      "env_id": "gx-proteina-complexa",
+      "kind": "CONDA",
+      "prefix": "${GX_CONDA_ROOT}/gx-proteina-complexa",
+      "python_executable": "{env.prefix}/bin/python",
+      "requirements": {"torch": "*"},
+      "families": ["protein_design"],
+      "limitations": "Proteina-Complexa generation. Needs GX_WEIGHTS_ROOT/proteina_complexa and a CUDA device."
+    },
+    {
+      "env_id": "alphaprotein_novo",
+      "kind": "CONDA",
+      "prefix": "${GX_CONDA_ROOT}/alphaprotein_novo",
+      "python_executable": "{env.prefix}/bin/python",
+      "requirements": {"jax": "*", "dm-haiku": "*"},
+      "families": ["protein_design"],
+      "limitations": "AlphaProtein Novo seven-stage pipeline. Measured as a JAX/Haiku stack on this host, not PyTorch. Weight bundle is a packed archive under GX_WEIGHTS_ROOT/alphaprotein_novo."
+    },
+    {
+      "env_id": "gx-opendde",
+      "kind": "CONDA",
+      "prefix": "${GX_CONDA_ROOT}/gx-opendde",
+      "python_executable": "{env.prefix}/bin/python",
+      "requirements": {"torch": "*"},
+      "families": ["protein_design", "biophys_filter"],
+      "limitations": "OpenDDE design and gating. Needs GX_WEIGHTS_ROOT/opendde."
+    },
+    {
+      "env_id": "BindCraft",
+      "kind": "CONDA",
+      "prefix": "${GX_CONDA_ROOT}/BindCraft",
+      "python_executable": "{env.prefix}/bin/python",
+      "requirements": {"pyrosetta": "*"},
+      "families": ["binder_design", "biophys_filter"],
+      "limitations": "BindCraft end-to-end binder design. This environment is also the only CPython 3.10.12 on the host and carries PyRosetta, so it backs the two repaired venvs below."
+    },
+    {
+      "env_id": "BindCraft2",
+      "kind": "CONDA",
+      "prefix": "${GX_CONDA_ROOT}/BindCraft2",
+      "python_executable": "{env.prefix}/bin/python",
+      "requirements": {},
+      "families": ["binder_design", "macrocycle_design"],
+      "limitations": "BindCraft2 interface optimisation, including peptide and macrocycle binder modes."
+    },
+    {
+      "env_id": "gx-rfpeptides",
+      "kind": "CONDA",
+      "prefix": "${GX_CONDA_ROOT}/gx-rfpeptides",
+      "python_executable": "{env.prefix}/bin/python",
+      "requirements": {},
+      "families": ["macrocycle_design"],
+      "limitations": "RFpeptides macrocycle backbone generation. The repository entrypoint on this host has not yet been located; registration records the interpreter only."
+    },
+    {
+      "env_id": "ligandmpnn",
+      "kind": "CONDA",
+      "prefix": "${GX_CONDA_ROOT}/ligandmpnn",
+      "python_executable": "{env.prefix}/bin/python",
+      "requirements": {"torch": "*", "numpy": "*"},
+      "families": ["sequence_design"],
+      "limitations": "ProteinMPNN and LigandMPNN inverse folding. Weights ship inside the repositories under GX_ASH_PROJ_ROOT/code."
+    },
+    {
+      "env_id": "gx-protenix",
+      "kind": "CONDA",
+      "prefix": "${GX_CONDA_ROOT}/gx-protenix",
+      "python_executable": "{env.prefix}/bin/python",
+      "requirements": {"torch": "*"},
+      "families": ["fold_orthogonal"],
+      "limitations": "Protenix folding. MSA handling must follow the station's PROTENIX_MSA_POLICY; --use_msa false silently drops a supplied MSA."
+    },
+    {
+      "env_id": "boltz2_latest",
+      "kind": "CONDA",
+      "prefix": "${GX_CONDA_ROOT}/boltz2_latest",
+      "python_executable": "{env.prefix}/bin/python",
+      "requirements": {"torch": "*"},
+      "families": ["fold_orthogonal", "macrocycle_design"],
+      "limitations": "Boltz co-folding with covalent and ligand constraints. Needs GX_WEIGHTS_ROOT/boltz."
+    },
+    {
+      "env_id": "chai_latest",
+      "kind": "CONDA",
+      "prefix": "${GX_CONDA_ROOT}/chai_latest",
+      "python_executable": "{env.prefix}/bin/python",
+      "requirements": {"torch": "*"},
+      "families": ["fold_orthogonal"],
+      "limitations": "Chai-1 co-folding. Needs GX_WEIGHTS_ROOT/chai1."
+    },
+    {
+      "env_id": "gx-highfold3",
+      "kind": "CONDA",
+      "prefix": "${GX_CONDA_ROOT}/gx-highfold3",
+      "python_executable": "{env.prefix}/bin/python",
+      "requirements": {},
+      "families": ["fold_orthogonal", "macrocycle_design"],
+      "limitations": "HighFold macrocycle refolding that preserves a declared head-to-tail closure. An unconstrained standard AF3 run does not."
+    },
+    {
+      "env_id": "gx-esm",
+      "kind": "CONDA",
+      "prefix": "${GX_CONDA_ROOT}/gx-esm",
+      "python_executable": "{env.prefix}/bin/python",
+      "requirements": {"torch": "*", "fair-esm": "*"},
+      "families": ["fold_orthogonal"],
+      "limitations": "ESM / ESMFold single-sequence screening. Fast, lower accuracy; not an orthogonal check against a design produced by a related model. The similarly named gx-esmfold prefix on this host is an empty stub and is deliberately not declared."
+    },
+    {
+      "env_id": "auox8-af3-v14",
+      "kind": "CONDA",
+      "prefix": "${GX_CONDA_ROOT}/auox8-af3-v14",
+      "python_executable": "{env.prefix}/bin/python",
+      "requirements": {},
+      "families": ["fold_orthogonal"],
+      "limitations": "AlphaFold3. De novo refolding must use no_template and an empty MSA to avoid leaking the design's own template; native proteins use the full MSA path."
+    },
+    {
+      "env_id": "gx-rosetta-mcp",
+      "kind": "VENV",
+      "prefix": "${GX_CONDA_ROOT}/gx-rosetta-mcp",
+      "python_executable": "{env.prefix}/bin/python",
+      "requirements": {"pyrosetta": "*"},
+      "families": ["biophys_filter"],
+      "limitations": "PyRosetta relax and interface scoring. Repaired 2026-11-28: its inherited interpreter pointed into the sais-bio tenant, which is not mounted here. Now re-bound to the BindCraft CPython 3.10.12, from which it inherits PyRosetta through include-system-site-packages."
+    },
+    {
+      "env_id": "gx-clipzyme-mcp",
+      "kind": "VENV",
+      "prefix": "${GX_CONDA_ROOT}/gx-clipzyme-mcp",
+      "python_executable": "{env.prefix}/bin/python",
+      "requirements": {"torch": "*", "rdkit": "*"},
+      "families": ["enzyme_design"],
+      "limitations": "CLIPZyme reaction/structure encoding and enzyme-reaction screening. Repaired 2026-11-28: its inherited interpreter pointed at a cleaned run directory. Self-contained site-packages, now re-bound to the BindCraft CPython 3.10.12."
+    }
+  ]
+}

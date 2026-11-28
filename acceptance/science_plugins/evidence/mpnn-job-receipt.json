@@ -1,0 +1,57 @@
+{
+  "cases": [
+    {
+      "admission_sha256": "ef7490c5daecd0b82d7ab11f18f0b0c9cd6577bb5f445092eedde978c4fca137",
+      "best_mpnn_score": 0.845,
+      "completion_sha256": "89dfb16b1b246209e638dc46eaa935c0e7c2b04c230c0c0145f9470362beae1e",
+      "designs": 4,
+      "env_id": null,
+      "fixed_parsed_positions": [
+        8,
+        23
+      ],
+      "job_id": "gxj_01m8hf7zn4zqw854zv",
+      "label": "permitted",
+      "length": 92,
+      "method": {
+        "id": "mpnn-sequence-design",
+        "sha256": "2c7a222a2f5f47870b70c19d767d2dc48724062fe94f0b6210f753ad2a515a4f",
+        "version": "1"
+      },
+      "metric_refs": {
+        "designs_generated": "gxa_01m8hf85wbw3g0ynps#c0fced79b87a",
+        "distinct_entities": "gxa_01m8hf85wbw3g0ynps#ffd35e0ab9fb"
+      },
+      "node_id": "node_3339939e4367e48369b35d6f87d7e9dc",
+      "output_sha256": "f65ed33d5371be48c769460ab765170d9e40c3fea037e2756e91557cf35ce8d4",
+      "portable_method_sha256": "92599ca05c571b45827ea19ed3fdd01b02f6b644e1bf532fa05504acec451c95",
+      "run_id": "gxr_01m8hf7zbcqejcr4d0",
+      "status": "SUCCEEDED",
+      "structure_sha256": "d66b95ad11410ee8ff8b407abc3ea89c5401825170c9cc519556a382334c81bd"
+    },
+    {
+      "admission_sha256": "d35b135f53d85d13e9c6490722d5660b84a0aa8eeaf678bcea7aa850bbbf4755",
+      "completion_sha256": "289f13dfc082af08065b2814be46298308cf8f75cc2ade6729d5cb9053ee8826",
+      "env_id": null,
+      "failure": {
+        "failure_class": "adapter_or_protocol",
+        "observed": "nonzero_exit",
+        "summary": "the tool ended with exit code 2"
+      },
+      "job_id": "gxj_01m8hf87t54c7mthgt",
+      "label": "referred",
+      "method": {
+        "id": "mpnn-sequence-design",
+        "sha256": "2c831e1d5230279d992bbc4896bc31caa0e6f03ca369a7db0f85cf429eb4b6f9",
+        "version": "1"
+      },
+      "node_id": "node_575dfa8ee787c0845311cada044b0c41",
+      "portable_method_sha256": "92599ca05c571b45827ea19ed3fdd01b02f6b644e1bf532fa05504acec451c95",
+      "run_id": "gxr_01m8hf87kpe73p9y9r",
+      "status": "FAILED",
+      "stderr_sha256": "2c78582646f2c380f59b754a74cb089b79cf85883572f75f5159f50ad6bca802",
+      "structure_sha256": "d66b95ad11410ee8ff8b407abc3ea89c5401825170c9cc519556a382334c81bd"
+    }
+  ],
+  "package_sha256": "d86b1d46cdd8f4b449850b03d7d0384f29cc57a9c9c5f0458e98ffea80989538"
+}

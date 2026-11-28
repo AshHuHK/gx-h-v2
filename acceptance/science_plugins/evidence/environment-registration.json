@@ -1,0 +1,75 @@
+{
+  "schema": "gx.science_environment_registration/1",
+  "date_utc": "2026-11-28",
+  "observed_by": "gx_core.capabilities.environments probe, run by bin/gx-p0 science-env register",
+  "note": "Status is written by the environment owner from its own probe. Nothing here is a declared readiness.",
+  "environments": [
+    {
+      "env_id": "gx-rfd4-proteina",
+      "status": "HEALTHY"
+    },
+    {
+      "env_id": "gx-proteina-complexa",
+      "status": "HEALTHY"
+    },
+    {
+      "env_id": "alphaprotein_novo",
+      "status": "HEALTHY"
+    },
+    {
+      "env_id": "gx-opendde",
+      "status": "HEALTHY"
+    },
+    {
+      "env_id": "BindCraft",
+      "status": "HEALTHY"
+    },
+    {
+      "env_id": "BindCraft2",
+      "status": "HEALTHY"
+    },
+    {
+      "env_id": "gx-rfpeptides",
+      "status": "HEALTHY"
+    },
+    {
+      "env_id": "ligandmpnn",
+      "status": "HEALTHY"
+    },
+    {
+      "env_id": "gx-protenix",
+      "status": "HEALTHY"
+    },
+    {
+      "env_id": "boltz2_latest",
+      "status": "HEALTHY"
+    },
+    {
+      "env_id": "chai_latest",
+      "status": "HEALTHY"
+    },
+    {
+      "env_id": "gx-highfold3",
+      "status": "HEALTHY"
+    },
+    {
+      "env_id": "gx-esm",
+      "status": "HEALTHY"
+    },
+    {
+      "env_id": "auox8-af3-v14",
+      "status": "HEALTHY"
+    },
+    {
+      "env_id": "gx-rosetta-mcp",
+      "status": "HEALTHY"
+    },
+    {
+      "env_id": "gx-clipzyme-mcp",
+      "status": "HEALTHY"
+    }
+  ],
+  "summary": {
+    "HEALTHY": 16
+  }
+}

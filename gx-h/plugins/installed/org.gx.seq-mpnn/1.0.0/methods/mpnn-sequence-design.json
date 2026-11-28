@@ -1,0 +1,135 @@
+{
+  "manifest": {
+    "capability_id": "mpnn-sequence-design",
+    "version": "1",
+    "kind": "SCIENTIFIC_TOOL",
+    "env_id": "ligandmpnn",
+    "entry": {
+      "argv_template": [
+        "{env.python}",
+        "-I",
+        "-B",
+        "{entry_script}",
+        "--structure",
+        "{in.structure}",
+        "--target-spec",
+        "{in.target_spec}",
+        "--mpnn-run",
+        "{data.0}",
+        "--mpnn-parse",
+        "{data.1}",
+        "--mpnn-assign-chains",
+        "{data.2}",
+        "--mpnn-fixed-positions",
+        "{data.3}",
+        "--num-sequences",
+        "{param.num_sequences}",
+        "--sampling-temp",
+        "{param.sampling_temp}",
+        "--seed",
+        "{param.seed}",
+        "--weights",
+        "{param.weights}",
+        "--out",
+        "{out.dir}"
+      ]
+    },
+    "parameter_defaults": {
+      "num_sequences": 8,
+      "sampling_temp": 0.1,
+      "seed": 37,
+      "weights": "vanilla"
+    },
+    "method_card": {
+      "family": "inverse_folding_sequence_design",
+      "objective": "Given a protein backbone, propose amino-acid sequences compatible with it, and report each design's model score and identity recovery against the native sequence.",
+      "mechanism": "ProteinMPNN message-passing graph neural network over backbone N, CA, C and O coordinates, decoding residue identities autoregressively in a randomised order at a chosen sampling temperature. Runs the upstream entrypoints unchanged and reads their own receipts. Runs on the CPU the manifest reserves; no CUDA device is requested.",
+      "estimator": "Scores are the upstream negative log-likelihood per residue over the designed positions, lower being better. seq_recovery is the fraction of designed positions matching the native residue. The denominator is the designed chain set declared for the run.",
+      "training_data_lineage": "Upstream released weights trained on PDB assemblies; see the upstream repository and publication. This station pins the weight file digest and the upstream repository commit rather than retraining.",
+      "applicable_domain": {
+        "backbone": {
+          "accepts": "Any experimental or predicted protein backbone with N, CA, C and O coordinates, supplied as mmCIF or PDB. An mmCIF is converted before parsing.",
+          "randomness": {
+            "mode": "seeded",
+            "seed_parameter": "seed"
+          }
+        }
+      }
+    },
+    "source": {
+      "path": "{harness}/plugins/installed/org.gx.seq-mpnn/1.0.0/job-scripts/mpnn_design.py",
+      "sha256": "715d300d22fad3dad7c0fc1e97577ab4d60ffae52da093fc082612075b07c4c9"
+    },
+    "licence": "GX release source. ProteinMPNN is a runtime dependency, used through its own entrypoints.",
+    "licence_basis": "ProteinMPNN is distributed by the Baker laboratory under the MIT License. The weight files ship inside that repository. Public wwPDB archival coordinates are CC0.",
+    "resources": {
+      "cpu_threads": 2,
+      "wall_seconds": 600,
+      "memory_mib": 8192
+    },
+    "weights": [
+      {
+        "path": "{harness}/var/science-code/proteinmpnn/vanilla_model_weights/v_48_020.pt",
+        "sha256": "c9cb4a671d79604111231f8dbfc7c590e06f1197453b7a6854ac6661a642f5bd",
+        "bytes": 6681301,
+        "load_mode": "FULL_PICKLE",
+        "upstream_digest": "git-blob:66f81553eea491dfc1307582c679ef029511937b in https://github.com/dauparas/ProteinMPNN.git at commit 8907e6671bfbfc92303b5f79c4b5e6ce47cdef57"
+      }
+    ],
+    "required_data": [
+      "{harness}/var/science-code/proteinmpnn/protein_mpnn_run.py",
+      "{harness}/var/science-code/proteinmpnn/helper_scripts/parse_multiple_chains.py",
+      "{harness}/var/science-code/proteinmpnn/helper_scripts/assign_fixed_chains.py",
+      "{harness}/var/science-code/proteinmpnn/helper_scripts/make_fixed_positions_dict.py",
+      "{harness}/var/science-code/proteinmpnn/protein_mpnn_utils.py"
+    ],
+    "outputs": [
+      {
+        "name": "candidate-cohort.json",
+        "kind": "file:gx_candidate_cohort",
+        "required": true,
+        "nature": "model_prediction",
+        "source_roles": [
+          "structure"
+        ],
+        "metric_specs": {
+          "designs_generated": {
+            "reader": "json/1",
+            "op": "integer/1",
+            "pointer": "/denominators/generated",
+            "unit": "1",
+            "places": 0,
+            "scope": {
+              "cohort": "/cohort_id",
+              "target": "/target_id",
+              "capability": "/produced_by/capability"
+            }
+          },
+          "distinct_entities": {
+            "reader": "json/1",
+            "op": "integer/1",
+            "pointer": "/denominators/distinct_entities",
+            "unit": "1",
+            "places": 0,
+            "scope": {
+              "cohort": "/cohort_id",
+              "target": "/target_id",
+              "capability": "/produced_by/capability"
+            }
+          }
+        }
+      },
+      {
+        "name": "upstream-run.log",
+        "kind": "file:upstream_log",
+        "required": false,
+        "nature": "analysis",
+        "source_roles": [
+          "structure"
+        ]
+      }
+    ],
+    "limitations": "Inverse folding reports compatibility of a sequence with a supplied backbone. It is not a measurement of expression, folding, stability, binding or catalytic activity, and it does not evaluate the backbone itself. A fixed residue must be given in author numbering; the method refuses a position it cannot locate or that falls on a gap rather than shifting it. A cyclic chemistry declared on the target is carried through to the cohort as a property of the input, not as something this method verified. Nucleic acid and ligand context are out of scope for this capability. This version runs on CPU only: a GPU-backed variant needs GPU resources declared in its own manifest and the station's gpu_jobs switch."
+  },
+  "entry_script": "job-scripts/mpnn_design.py"
+}

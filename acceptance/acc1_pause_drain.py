@@ -63,7 +63,8 @@ def run(folder, report):
                     raise TimeoutError("the test operator did not release the final provider reply")
         return item, facts
     with e2e_responses.local_responses(folder/"requests.jsonl") as peer, patch.object(e2e_responses, "fixture_action", delayed_planner_reply):
-        binary = shutil.which("codex")
+        from gx_core.p0 import codex_runtime
+        binary = codex_runtime.resolve_text()
         env = fixture_env(folder, peer, binary)
         report["codex"] = subprocess.check_output([binary,"--version"],env=env,text=True).strip()
         assert report["codex"] == "codex-cli 0.169.0"

@@ -3,7 +3,6 @@ from contextlib import closing
 import json
 import os
 from pathlib import Path
-import shutil
 import sqlite3
 import subprocess
 import sys
@@ -74,13 +73,7 @@ class RunningGauge(FutureWater):
     def setUp(self):
         work = Path(self.enterContext(tempfile.TemporaryDirectory()))
         self.peer = self.enterContext(local_responses.responses(gauge_response))
-        # Resolved by the single owner, which never reads PATH: a machine-wide npm install
-        # of another version used to become the binary under test here, and the host
-        # upgrading it mid-session surfaced as the station's own version guard refusing a
-        # server nobody had chosen to start.
-        from gx_core.p0 import codex_runtime
-        binary = codex_runtime.resolve()
-        self.env = local_responses.environment(work, self.peer, binary)
+        self.env = local_responses.environment(work, self.peer)
         self.enterContext(patch.dict(os.environ, self.env))
         super().setUp()
 

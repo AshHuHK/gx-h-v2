@@ -29,7 +29,8 @@ def run(output):
             e2e_responses.local_responses(output / "requests.jsonl") as server:
         work = Path(temp)
         state = work / "state"
-        env = fixture_env(work, server, shutil.which("codex"))
+        from gx_core.p0 import codex_runtime
+        env = fixture_env(work, server, codex_runtime.resolve_text())
         def cli(*args):
             subprocess.run([str(PACKAGE/"bin/gx-p0"), *args, "--state", str(state)], env=env,
                            cwd=PACKAGE, capture_output=True, timeout=60, check=True)

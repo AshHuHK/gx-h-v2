@@ -85,9 +85,22 @@ def smoke(out, archive):
             if archive:
                 checked(archive, rebuilt["sha256"])
                 summary["bit_identical_to_supplied_attachment"] = True
+            pair = json.loads(run("offline-runtime", [sys.executable, "-B", "scripts/release_assets.py", "runtime",
+                                                     "--codex-archive", official]))["codex"]
+            expected = {
+                "official_codex": ROOT / "vendor/codex-runtime/package" / LOCK["linux_x64"]["binary"],
+                "model_catalog": ROOT / "vendor/codex" / LOCK["source"]["model_catalog"],
+            }
+            for name, path in expected.items():
+                if Path(pair[name]).resolve() != path:
+                    raise ValueError(f"Runtime-only install did not produce the release-local {name}")
+            checked(expected["official_codex"], LOCK["linux_x64"]["binary_sha256"])
+            checked(expected["model_catalog"], LOCK["source"]["model_catalog_sha256"])
             assets = run("offline-assets", [sys.executable, "-B", "scripts/release_assets.py", "all",
                                            "--codex-archive", official])
             summary["assets"] = json.loads(assets)
+            if any(summary["assets"]["codex"][key] != value for key, value in pair.items()):
+                raise ValueError("Completing the full installation changed the pinned Codex runtime pair")
             summary["operational_doc_links"] = operational_links()
             binary = summary["assets"]["codex"]["official_codex"]
             run("cli-help", ["bin/gx-p0", "--help"])

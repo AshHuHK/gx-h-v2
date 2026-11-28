@@ -40,7 +40,7 @@ The normal `gx-p0 research` process held the parked gauge Run across a full idle
 
 The same test runs from either the full or slim checkout. It starts a localhost Responses peer from this acceptance directory and reads the checkout’s own gauge fixture. [Frozen release red and green results](running-driver-portable.json)
 
-Set `GX_P0_CODEX` to the release’s `codex-cli 0.169.0` binary. The test writes its receipt when `GX_RUNNING_GAUGE_RECEIPT` is set.
+The fixture provisions its temporary deployment from the release’s installed `codex-cli 0.169.0` package. Set `GX_RUNNING_GAUGE_RECEIPT` to save the result.
 
 ```sh
 PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=.:gx-h:gx-h/tests:acceptance/v62a \

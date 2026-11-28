@@ -19,7 +19,7 @@ bin/gx-native --project hello-gx --state-dir ./state/hello-gx --init-store
 
 ## 用 Codex 派发真实任务
 
-本版的宿主适配针对 **Codex CLI 0.169.0** 的 App Server stdio 和原生子 agent 工具。请让 `codex` 在启动服务的 `PATH` 中可用，先在本机完成 Codex 登录，并确认账户可用所选模型。默认模型为 `gpt-6.1-sol`，新项目也可通过 `--model gpt-6.2-astra` 选择另一项已配置策略。原生运行的代理设置见下表。
+本版的宿主适配针对 **Codex CLI 0.169.0** 的 App Server stdio 和原生子 agent 工具。先安装本发布的 Codex 包，在本机完成登录，并确认账户可用所选模型。默认模型为 `gpt-6.1-sol`，新项目也可通过 `--model gpt-6.2-astra` 选择另一项已配置策略。[发布安装说明](../DEPLOYMENT.md)
 
 | 环境变量 | 本版默认值 |
 | --- | --- |

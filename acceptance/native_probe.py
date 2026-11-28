@@ -6,7 +6,6 @@ import hashlib
 import json
 import os
 from pathlib import Path
-import shutil
 import subprocess
 import sys
 import tempfile
@@ -15,6 +14,7 @@ import time
 import traceback
 
 from native_probe_peer import BRIEF, CHILD, DYNAMIC, STEER, Peer
+from release_runtime import binary_for_probe as find_binary
 
 PACKAGE = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(PACKAGE / "gx-h"))
@@ -29,25 +29,13 @@ DYN_SPEC = {
 INIT = {"clientInfo": {"name": "gx-acceptance", "version": "1"}, "capabilities": {"experimentalApi": True}}
 
 
-def find_binary():
-    """The pinned App Server from GX's own vendored package.
-
-    Delegates to the single owner rather than reading PATH. This used to resolve
-    shutil.which("codex"), which made a machine-wide npm install the binary under test; the
-    host upgrading that install then surfaced as the station's version guard refusing a
-    server nobody had chosen to run.
-    """
-    from gx_core.p0 import codex_runtime
-    return codex_runtime.resolve()
-
-
 def text(value):
     return [{"type": "text", "text": value}]
 
 
 class Probe:
     def __init__(self, directory, binary, peer, openai=False):
-        self.peer, self.directory, self.binary = peer, directory, binary
+        self.peer, self.directory, self.binary = peer, directory, find_binary(binary)
         directory.mkdir()
         self.home = directory / "codex-home"
         self.home.mkdir()
@@ -705,7 +693,7 @@ def main():
         if name not in CASES:
             parser.error(f"Unknown case {name}")
     _proxy_preflight()
-    binary = args.binary or find_binary()
+    binary = find_binary(args.binary)
     with binary.open("rb") as handle:
         binary_hash = hashlib.file_digest(handle, "sha256").hexdigest()
     args.out.mkdir(parents=True, exist_ok=True)

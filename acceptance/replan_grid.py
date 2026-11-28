@@ -4,9 +4,7 @@ from contextlib import closing, ExitStack
 from datetime import datetime, timezone
 import hashlib
 import json
-import os
 from pathlib import Path
-import shutil
 import sqlite3
 import subprocess
 import tempfile
@@ -17,6 +15,7 @@ from unittest.mock import patch
 import e2e_responses
 from e2e_audit import require, rows
 from e2e_grid import PACKAGE, fixture_env, save
+from release_runtime import binary_for_probe
 from gx_core.errors import ScopeDenied
 from gx_core.p0.roots import require_binding
 
@@ -207,6 +206,6 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--output",type=Path,required=True)
     parser.add_argument("--work",type=Path)
-    parser.add_argument("--codex",default=os.environ.get("GX_P0_CODEX","codex"))
+    parser.add_argument("--codex", type=Path, help="Path to this release's bundled Codex")
     args = parser.parse_args()
-    run(args.output.resolve(),shutil.which(args.codex),args.work)
+    run(args.output.resolve(), binary_for_probe(args.codex), args.work)

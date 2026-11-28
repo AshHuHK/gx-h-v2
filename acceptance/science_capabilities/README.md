@@ -4,7 +4,7 @@
 
 ## 开始或恢复
 
-GX 使用已配置的本机 Codex。默认从 PATH 查找 `codex`，也可通过 `GX_P0_CODEX` 指定可执行文件。以下命令使用现有 ChatGPT OAuth。Python 与插件宿主依赖、版本和接入步骤见[源码部署说明](https://github.com/AshHuHK/gx-h-v2/blob/release/science-capabilities/RELEASE.md)。
+以下命令使用当前发布目录中安装的官方 Codex 和现有 ChatGPT OAuth 账号。离线安装命令、Python 与插件宿主依赖见本版[部署说明](../../RELEASE.md)。
 
 在部署目录运行下列命令。当前机器使用既有官方 Codex 登录，网络经本机 Clash。命令用私有目录存放宿主会话，GX 从普通 research 入口建题并持续推进。需要本地酶库的示例依赖部署机的只读挂载。[发布依赖](../../RELEASE.md) · [能力迁移及挂载](MIGRATION.md)
 

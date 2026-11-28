@@ -267,7 +267,8 @@ def clash_env(*, check: bool = True, native_http: bool = False) -> dict[str, str
 
 
 def codex_executable() -> str:
-    return os.environ.get("GX_P0_CODEX") or "codex"
+    from . import codex_runtime
+    return codex_runtime.resolve_text()
 
 
 def codex_argv(*, test_mode: bool | None = None, provider: str | None = None) -> list[str]:

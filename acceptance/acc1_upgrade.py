@@ -17,10 +17,11 @@ from unittest.mock import patch
 import e2e_responses
 from e2e_audit import audit, check_native_charges
 from e2e_grid import fixture_env
+from release_runtime import provision_runtime
 
 PACKAGE = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(PACKAGE / "gx-h"))
-from gx_core.p0.profiles import codex_argv
+from gx_core.p0.codex_runtime import BUNDLED_BINARY
 BASE = "47165af6befa919a5fc444a7c823ea9160cfb22f"
 NOTE = "Supplement: The earlier control may have been contaminated."
 PREFERENCE = "Set the report preference to include the evaluation references."
@@ -61,6 +62,7 @@ def run(work, report):
             raise ValueError("Prior P0 runtime archive has a different commit")
         tar.extractall(install, filter="data")
     report["baseline_runtime_archive_sha256"] = pin["sha256"]
+    provision_runtime(PACKAGE, install)
     state = work/"project"
     runner = install/"bin/gx-p0"
     action = e2e_responses.fixture_action
@@ -74,9 +76,7 @@ def run(work, report):
         return result, facts
 
     with e2e_responses.local_responses(work/"requests.jsonl") as peer, patch.object(e2e_responses,"fixture_action",paced_next_job):
-        binary = shutil.which(codex_argv()[0])
-        if not binary:
-            raise FileNotFoundError("Install the pinned Codex runtime using scripts/release_assets.py codex")
+        binary = install / BUNDLED_BINARY
         env = fixture_env(work, peer, binary)
         report["codex"] = subprocess.check_output([binary,"--version"], env=env, text=True).strip()
         assert report["codex"] == "codex-cli 0.169.0"

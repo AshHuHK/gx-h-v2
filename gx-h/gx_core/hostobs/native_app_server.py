@@ -1517,7 +1517,9 @@ def run_session(prompt: str, *, state: NativeState, conn: sqlite3.Connection, pr
 
     if client_factory is None:
         _proxy_preflight()
-    argv = ["codex", "--disable", "apps", "--disable", "hooks", "--disable", "plugins",
+    from ..p0.profiles import codex_executable
+    binary = source_binary if source_host else codex_executable()
+    argv = [binary, "--disable", "apps", "--disable", "hooks", "--disable", "plugins",
             "--enable", "multi_agent_v2", "--enable", "multi_agent_v2_dynamic_tools",
             "-c", f"model={json.dumps(model)}",
             "-c", f"model_reasoning_effort={json.dumps(effort)}",

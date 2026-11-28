@@ -9,7 +9,6 @@ from datetime import datetime, timezone
 import json
 import os
 from pathlib import Path
-import shutil
 import subprocess
 import tempfile
 import time
@@ -17,6 +16,7 @@ import time
 from e2e_fault import interrupt, observed_state
 from e2e_audit import audit, check_native_charges, require
 from e2e_responses import local_responses
+from release_runtime import binary_for_probe
 
 PACKAGE = Path(__file__).resolve().parents[1]
 
@@ -25,7 +25,7 @@ def save(path, value):
     path.write_text(json.dumps(value, sort_keys=True, indent=2) + "\n")
 
 
-def fixture_env(work, server, codex):
+def fixture_env(work, server, codex=None):
     home = work / "codex"
     home.mkdir()
     url = f"http://127.0.0.1:{server.server_port}"
@@ -51,8 +51,11 @@ enabled = false
     env = {k: os.environ[k] for k in ("PATH", "LANG", "LC_ALL", "LD_LIBRARY_PATH") if k in os.environ}
     from gx_core.resource_profile import child_resource_environment
     env.update(child_resource_environment())
-    env.update(CODEX_HOME=str(home), HOME=str(work), GX_P0_CODEX=codex, GX_P0_TEST="1", GX_P0_TEST_PROVIDER="gx_loopback",
+    env.update(CODEX_HOME=str(home), HOME=str(work), GX_P0_TEST="1", GX_P0_TEST_PROVIDER="gx_loopback",
                PYTHONDONTWRITEBYTECODE="1", CODEX_APP_SERVER_CHATGPT_BASE_URL=url)
+    if codex is not None:
+        # Earlier release fixtures consume this explicit path from the child environment.
+        env["GX_P0_CODEX"] = os.fspath(codex)
     from gx_core.p0.profiles import clash_env
     env.update({k: v for k, v in clash_env().items()
                 if k.lower() in ("http_proxy", "https_proxy", "all_proxy", "no_proxy")})
@@ -74,9 +77,7 @@ def execute(args):
                 work = Path(resources.enter_context(tempfile.TemporaryDirectory(prefix="gx-p0-e2e-")))
             state = work / "state"
             server = resources.enter_context(local_responses(out / "requests.jsonl"))
-            codex = shutil.which(args.codex)
-            if not codex:
-                raise ValueError("pinned Codex was not found")
+            codex = binary_for_probe(args.codex)
             env = fixture_env(work, server, codex)
             version = subprocess.check_output([codex, "--version"], text=True, env=env).strip()
             require(version == "codex-cli 0.169.0", f"unexpected Codex version {version!r}")
@@ -182,6 +183,6 @@ if __name__ == "__main__":
     p.add_argument("--work", type=Path, help="New directory in which to preserve isolated state for diagnosis")
     p.add_argument("--interrupt-worker", action="store_true",
                    help="Kill the active app-server at R0 review, then resume the same state")
-    p.add_argument("--codex", default=os.environ.get("GX_P0_CODEX", "codex"))
+    p.add_argument("--codex", type=Path, help="Path to this release's bundled Codex")
     p.add_argument("--timeout", type=int, default=600)
     execute(p.parse_args())

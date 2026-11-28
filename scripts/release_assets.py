@@ -51,7 +51,14 @@ def official_archive(supplied=None):
     return checked(archive, pin["sha256"])
 
 
+def local_destination(path):
+    if not path.resolve().is_relative_to(ROOT):
+        raise ValueError(f"Codex installation path leaves this release: {path}")
+    return path
+
+
 def install_tar(archive, destination):
+    local_destination(destination)
     if destination.is_dir():
         return
     destination.parent.mkdir(parents=True, exist_ok=True)
@@ -61,6 +68,19 @@ def install_tar(archive, destination):
         with tarfile.open(archive) as source:
             source.extractall(tree, filter="data")
         tree.rename(destination)
+
+
+def install_member(archive, name, destination, expected):
+    local_destination(destination)
+    if destination.is_file():
+        return checked(destination, expected)
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=destination.parent) as stage:
+        staged = Path(stage) / destination.name
+        with tarfile.open(archive) as source, source.extractfile(name) as stream, staged.open("wb") as output:
+            shutil.copyfileobj(stream, output)
+        checked(staged, expected).replace(destination)
+    return destination
 
 
 def verify_source(tree, archive):
@@ -101,22 +121,41 @@ def verify_schema(tree):
     return len(files)
 
 
-def install_codex(supplied):
+def install_codex(supplied, *, runtime_only=False):
     source, schema = LOCK["source"], LOCK["experimental_schema"]
     source_archive = checked(ASSETS / source["file"], source["sha256"])
-    schema_archive = checked(ASSETS / schema["file"], schema["sha256"])
-    tree, schemas = ROOT / "vendor/codex", ROOT / "generated/codex-schema"
-    install_tar(source_archive, tree)
-    install_tar(schema_archive, schemas)
-    source_count = verify_source(tree, source_archive)
-    schema_count = verify_schema(schemas)
+    native_archive = official_archive(supplied)
+    tree = local_destination(ROOT / "vendor/codex")
+    catalog = local_destination(tree / source["model_catalog"])
+    report = {}
+    if runtime_only:
+        install_member(source_archive, source["model_catalog"], catalog, source["model_catalog_sha256"])
+    else:
+        # A runtime-only install already owns the catalog. Complete that tree without
+        # disturbing its active catalog. Publish LICENSE last so an interrupted upgrade retries.
+        if tree.is_dir() and not (tree / "LICENSE").exists():
+            install_member(source_archive, source["model_catalog"], catalog, source["model_catalog_sha256"])
+            with tarfile.open(source_archive) as upstream:
+                members = (m for m in upstream if m.name not in ("LICENSE", source["model_catalog"]))
+                upstream.extractall(tree, members=members, filter="data")
+            install_member(source_archive, "LICENSE", tree / "LICENSE", source["license_sha256"])
+        else:
+            install_tar(source_archive, tree)
+        schemas = ROOT / "generated/codex-schema"
+        schema_archive = checked(ASSETS / schema["file"], schema["sha256"])
+        install_tar(schema_archive, schemas)
+        report["source_files"] = verify_source(tree, source_archive)
+        report["experimental_schema_files"] = verify_schema(schemas)
+        checked(catalog, source["model_catalog_sha256"])
     runtime = ROOT / "vendor/codex-runtime"
-    install_tar(official_archive(supplied), runtime)
-    binary = checked(runtime / "package" / LOCK["linux_x64"]["binary"], LOCK["linux_x64"]["binary_sha256"])
+    install_tar(native_archive, runtime)
+    pin = LOCK["linux_x64"]
+    binary = checked(local_destination(runtime / "package" / pin["binary"]), pin["binary_sha256"])
     if not os.access(binary, os.X_OK):
         raise ValueError("Bundled Codex is missing its executable bit")
-    return {"source_commit": source["commit"], "source_files": source_count, "experimental_schema_files": schema_count,
-            "official_codex": str(binary), "binary_sha256": digest(binary)}
+    return {**report, "codex_version": LOCK["codex_version"], "source_commit": source["commit"],
+            "official_codex": str(binary), "binary_sha256": pin["binary_sha256"],
+            "model_catalog": str(catalog), "model_catalog_sha256": source["model_catalog_sha256"]}
 
 
 def install_cordis(*, manifest=None, archives=None, env=None, npm="npm"):
@@ -149,12 +188,13 @@ def install_cordis(*, manifest=None, archives=None, env=None, npm="npm"):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("component", choices=("codex", "cordis", "all"), nargs="?", default="all")
-    parser.add_argument("--codex-archive", type=Path)
+    parser.add_argument("component", choices=("runtime", "codex", "cordis", "all"), nargs="?", default="all",
+                        help="runtime installs the official Codex package and its matching model catalog")
+    parser.add_argument("--codex-archive", type=Path, help="local official Linux x64 npm tarball")
     args = parser.parse_args()
     report = {}
-    if args.component in ("codex", "all"):
-        report["codex"] = install_codex(args.codex_archive)
+    if args.component in ("runtime", "codex", "all"):
+        report["codex"] = install_codex(args.codex_archive, runtime_only=args.component == "runtime")
     if args.component in ("cordis", "all"):
         report["cordis"] = install_cordis()
     print(json.dumps(report, indent=2))

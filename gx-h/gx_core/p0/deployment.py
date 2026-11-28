@@ -36,7 +36,7 @@ def _login_state(env):
 def _login(args):
     env = clash_env(native_http=True)
     if _version(env) != CODEX_VERSION:
-        _print({"error": f"Select codex-cli {CODEX_VERSION} with GX_P0_CODEX."})
+        _print({"error": f"Install the bundled codex-cli {CODEX_VERSION} in this release."})
         return 1
     state = _login_state(env)
     if args.command == "login-status" or state in {"chatgpt", "unavailable"}:
@@ -148,7 +148,7 @@ def _doctor(args):
     report = {"codex_version": version, "expected_version": CODEX_VERSION, "provider": provider, "model": model,
               "http_proxy": env.get("HTTP_PROXY"), "socks_proxy": env.get("ALL_PROXY"), "no_proxy": env["NO_PROXY"]}
     if version != CODEX_VERSION:
-        _print({**report, "ready": False, "error": "Select the pinned official Codex CLI with GX_P0_CODEX."})
+        _print({**report, "ready": False, "error": f"Install the bundled codex-cli {CODEX_VERSION} in this release."})
         return 1
     with tempfile.TemporaryDirectory(prefix="gx-p0-doctor-") as cwd:
         with AppServerClient(app_server_argv(provider=provider), cwd=cwd, env=env, default_timeout=45) as client:
@@ -196,7 +196,7 @@ def _run(args):
     except (ConnectionError, ValueError) as exc:
         _print({"ready": False, "error": str(exc)})
     except FileNotFoundError:
-        _print({"ready": False, "error": "Codex executable missing. Set GX_P0_CODEX to codex-cli 0.169.0."})
+        _print({"ready": False, "error": f"Bundled codex-cli {CODEX_VERSION} is missing from this release."})
     except AppServerResponseError as exc:
         _print({"ready": False, "error": "Codex RPC failed", "rpc_code": exc.code})
     except (AppServerError, OSError, subprocess.TimeoutExpired) as exc:

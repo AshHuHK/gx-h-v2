@@ -3,12 +3,12 @@
 import argparse
 import json
 from pathlib import Path
-import shutil
 import sqlite3
 import subprocess
 import tempfile
 
 from e2e_grid import fixture_env
+from release_runtime import binary_for_probe
 from e2e_responses import local_responses
 from gx_core.p0.cli import demo_spec
 
@@ -116,11 +116,9 @@ def exercise(work, output, binary):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--output", required=True, type=Path)
-    parser.add_argument("--codex", default="codex")
+    parser.add_argument("--codex", type=Path, help="Path to this release's bundled Codex")
     args = parser.parse_args()
-    binary = shutil.which(args.codex)
-    if not binary:
-        raise RuntimeError("Select the pinned 0.169.0 Codex binary")
+    binary = binary_for_probe(args.codex)
     args.output.mkdir(parents=True, exist_ok=False)
     with tempfile.TemporaryDirectory(prefix="gx-role-profiles-") as work:
         result = exercise(Path(work), args.output, binary)

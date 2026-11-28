@@ -329,7 +329,7 @@ if __name__ == "__main__":
     args = parser.parse_args()
     _proxy_preflight()
     with tempfile.TemporaryDirectory(prefix="gx-child-access-") as tmp:
-        result = run(Path(tmp), args.binary or find_binary(), drop_spawn=args.drop_spawn)
+        result = run(Path(tmp), find_binary(args.binary), drop_spawn=args.drop_spawn)
     args.out.parent.mkdir(parents=True, exist_ok=True)
     args.out.write_text(json.dumps(result, indent=2, sort_keys=True, ensure_ascii=False) + "\n")
     print(json.dumps(result["checks"]))

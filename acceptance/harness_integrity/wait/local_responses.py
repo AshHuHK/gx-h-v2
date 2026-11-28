@@ -9,7 +9,7 @@ from gx_core.p0.profiles import clash_env
 from gx_core.resource_profile import child_resource_environment
 
 
-def environment(work, peer, binary):
+def environment(work, peer):
     url = f"http://127.0.0.1:{peer.server_port}"
     home = work / "codex"
     home.mkdir()
@@ -36,7 +36,7 @@ enabled = false
     env.update(child_resource_environment())
     env.update({k: v for k, v in clash_env().items() if k.lower() in
                 ("http_proxy", "https_proxy", "all_proxy", "no_proxy")})
-    return dict(env, CODEX_HOME=str(home), HOME=str(work), GX_P0_CODEX=binary, GX_P0_TEST="1",
+    return dict(env, CODEX_HOME=str(home), HOME=str(work), GX_P0_TEST="1",
                 GX_P0_TEST_PROVIDER="gx_loopback", PYTHONDONTWRITEBYTECODE="1", CODEX_APP_SERVER_CHATGPT_BASE_URL=url)
 
 

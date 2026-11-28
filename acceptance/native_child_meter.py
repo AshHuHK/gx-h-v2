@@ -80,7 +80,7 @@ if __name__ == "__main__":
     args = parser.parse_args()
     _proxy_preflight()
     with TemporaryDirectory(prefix="gx-child-meter-") as tmp:
-        verdict = measure(Path(tmp), args.binary or find_binary())
+        verdict = measure(Path(tmp), find_binary(args.binary))
     args.out.parent.mkdir(parents=True, exist_ok=True)
     args.out.write_text(json.dumps(verdict, indent=2, sort_keys=True) + "\n")
     print(json.dumps({"pass": verdict["pass"],"usage":verdict["responses_fixture"],"spent":verdict["ledger"]["spent"]}))

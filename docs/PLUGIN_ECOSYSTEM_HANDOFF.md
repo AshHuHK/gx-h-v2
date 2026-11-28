@@ -208,26 +208,8 @@ suites without that variable, so the fallback resolved the host's newly upgraded
 install. The test's own assertion message says to set it. One grep would have shown this,
 and I went looking at the state of the world instead of at the resolution order.
 
-### GX now starts only its own vendored package
+### Codex used by ordinary GX research
 
-Three helpers each resolved the executable differently, and the worst read
-`shutil.which("codex")` without consulting the operator's selection at all:
+`bin/gx-p0 research` opens the absolute executable under this release's `vendor/codex-runtime`. The installer checks the official binary against the release lock. The launcher checks package ownership and version before admitting or resuming research. A missing package produces an installation diagnostic. Exporting an already closed study reads its saved decision.
 
-| was | now |
-|---|---|
-| `acceptance/native_probe.py:find_binary` — `which("codex")`, PATH only | delegates |
-| `acceptance/harness_integrity/wait/test_running_driver.py` — `GX_P0_CODEX or which(...)` | delegates |
-| `acceptance/oauth_loopback.py` — `which(GX_P0_CODEX or "codex")` | delegates |
-
-`gx_core/p0/codex_runtime.py` is the single owner. Order: `GX_P0_CODEX`, then this release's
-own `vendor/codex-runtime`, then the package the site declares in
-`config/codex_runtime.json` (needed because `vendor/` is untracked and a worktree does not
-carry its own copy). **There is no PATH fallback**, and a candidate must report
-`profiles.CODEX_VERSION` — read from the station, not restated — so a vendored binary of the
-wrong version is refused here rather than starting and failing later as a scope denial that
-reads like a code fault.
-
-Measured with `GX_P0_CODEX` unset while PATH still offered 0.172.0: GX resolved its own
-vendored 0.169.0. `acceptance/science_plugins/test_codex_runtime.py` covers five cases
-including the one that matters — a decoy `codex` as the only one on PATH is refused, and the
-refusal does not even list it among what was tried.
+Researchers can update their interactive npm Codex independently. Installation and runtime selection use the release installer, the same resolver for probes and ordinary starts, and the existing native app-server handshake. [Installation](../DEPLOYMENT.md) · [Runtime selection](../gx-h/gx_core/p0/codex_runtime.py)

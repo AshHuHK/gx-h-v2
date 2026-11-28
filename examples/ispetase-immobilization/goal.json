@@ -88,6 +88,18 @@
       "acquisition": "materials/6EQE.source.json"
     },
     {
+      "role": "structure",
+      "path": "materials/5XFZ.cif.txt",
+      "sha256": "e2803d2724e9549c04adc2176cdc526fd20f6d8d83f0a6b63d96c0f9ee492d04",
+      "acquisition": "materials/5XFZ.source.json"
+    },
+    {
+      "role": "structure",
+      "path": "materials/5XH3.cif.txt",
+      "sha256": "b36143112ef93eb4e01b1f2932bf4869cd147ba9b61ae16072c50e948e3cab04",
+      "acquisition": "materials/5XH3.source.json"
+    },
+    {
       "role": "uniprot_record",
       "path": "materials/A0A0K8P6T7.txt",
       "sha256": "73f96c7ca9b049fec3513dc9b7d6d2268c235ed37b05d72869b0a8dbbc0252c9",

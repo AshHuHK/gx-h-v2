@@ -75,6 +75,14 @@ class CatalogSurvey(unittest.TestCase):
             study.roots.active_turns[initial.thread] = initial.turn
             with patch("gx_core.p0.v62_catalog.query", side_effect=AssertionError("duplicate work")):
                 self.assertEqual(study.call(initial, "gx_query_catalog", query, "reissued"), first_result)
+                # Earlier releases delivered the first quantity receipt without the extra version field.
+                historical = {**first_result, "pi_quantity_scope": dict(first_result["pi_quantity_scope"])}
+                historical["pi_quantity_scope"].pop("last_interpreted_goal_version")
+                with store.transaction(study.conn, transaction_owner="CatalogSurveyTest", operation="old_reply",
+                                       run_id=study.run_id):
+                    study.conn.execute("UPDATE p0_root_calls SET result_json=? WHERE thread_id=? AND call_id='survey'",
+                                       (json.dumps(historical), initial.thread))
+                self.assertEqual(study.call(initial, "gx_query_catalog", query, "old-reissued"), historical)
             keep_plan(study, initial)
             self.assertIsNone(v6_goal.ensure_task(study.conn, study.run_id))
             body = b'{"rain_mm":4}'

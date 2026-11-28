@@ -23,3 +23,14 @@ PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=gx-h:gx-h/tests:. python -m unittest -v \
   acceptance.harness_refactor.budget.test_admission \
   tests.test_v61_opening_budget tests.test_oauth_research_budget tests.test_p0_meter_recovery
 ```
+
+## Handoff when a researcher seat runs out of budget
+
+When GX closes an exhausted researcher seat, its `PARTIAL` report records the reason, child limits, booked usage and native token-receipt confidence. The Lead’s packet adds its expected deliverable, a confirmed source locator and read receipt, any saved extraction or review, an example Job output, and a visible topic hint when available. The Lead can select the report and remaining original inputs for a bounded successor. The successor’s material list carries progress only for original sources and outputs in its own grant.
+
+The public gauge case removes both input files after registration. A one-turn researcher reads paragraph `p2`, publishes a topic hint and runs one grid Job. Its successor opens the first report, verifies the same paragraph under its own receipt, reads the existing score and publishes a source-linked result. The scope control checks a confidential PI original and its hint. A researcher who signs a `PARTIAL` retains the findings, gaps and next steps they submitted. [Original reproduction and candidate receipts](partial-handoff.json)
+
+```sh
+PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=.:gx-h:gx-h/tests:acceptance/v62a \
+  python -B -m unittest -v acceptance.harness_integrity.delegation.test_partial_handoff
+```

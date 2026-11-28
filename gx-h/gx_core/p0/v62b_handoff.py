@@ -139,6 +139,7 @@ def select_materials(conn, task, frozen, requested, roles, *, published_only=Fal
 
     service = ArtifactService(conn)
     proofs = {}
+    partials = {}
     for report_ref in {anchors[ref] for ref in selected if ref in anchors}:
         receipt = reports[report_ref]
         original = service.read_json(report_ref)
@@ -147,6 +148,8 @@ def select_materials(conn, task, frozen, requested, roles, *, published_only=Fal
                 or set(sources) != set(receipt["source_refs"])
                 or service.describe(report_ref)["sha256"] != receipt["report_sha256"]):
             raise StaleRevision("The released report differs from its publication receipt")
+        if "partial_handoff" in original:
+            partials[report_ref] = original
         proofs[report_ref] = {**sources, report_ref: receipt["report_sha256"]}
 
     materials = []
@@ -176,6 +179,13 @@ def select_materials(conn, task, frozen, requested, roles, *, published_only=Fal
                 or ref in anchors and proofs[anchors[ref]][ref] != material["sha256"]):
             raise StaleRevision("The bytes behind a delegated material changed")
         materials.append(material)
+    if partials:
+        from . import v62_reports
+        granted = {item["artifact_ref"] for item in materials}
+        for item in materials:
+            partial = partials.get(item["artifact_ref"])
+            if partial and (progress := v62_reports.scoped_partial_progress(conn, partial, granted)):
+                item["partial_progress"] = progress
     return materials
 
 

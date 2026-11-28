@@ -149,7 +149,7 @@ class Report:
     manifest: delivery.PreparedManifest
 
 
-def _stage(conn, module, task, identity, payload, evidence, restricted_reads, *, attempt):
+def _stage(conn, module, task, identity, payload, evidence, restricted_reads, *, attempt, partial_handoff=None):
     binds = {"kind": "MODULE" if identity else "GX", "task_id": task["task_id"],
              "context_ref": task["context_ref"], **(identity or {})}
     sources = set(payload["artifact_refs"])
@@ -167,6 +167,8 @@ def _stage(conn, module, task, identity, payload, evidence, restricted_reads, *,
               "schema": SCHEMA, "version": 1, "author": binds, "base": json.loads(task["base_json"]),
               "status": payload["status"], "findings": payload["findings"], "sources": checked,
               "gaps": payload["gaps"], "artifact_refs": payload["artifact_refs"], "next_steps": payload["next_steps"]}
+    if partial_handoff is not None:
+        bundle["partial_handoff"] = partial_handoff
     from . import research_handoff, v621_metrics, v621_policy
     if research_handoff.active(conn, module["run_id"]):
         bundle["researcher_statement"] = research_handoff.author_statement(payload) if identity else {}
@@ -483,12 +485,60 @@ def partial(conn, module, reason):
                         "WHERE d.run_id=? AND d.scope=? ORDER BY d.rowid DESC LIMIT 1", (rid, module["scope"])).fetchone()
     if not task:
         raise SchemaInvalid("GX partial must reference the module's frozen decision task")
+    progress = {} if harness_policy.current(conn, rid) else None
     evidence, restricted_reads = _module_evidence(conn, module)
-    refs = sorted(evidence)
-    payload = dict(operation_key="gx.partial:" + mid, status="PARTIAL", findings=[], artifact_refs=refs,
-                   gaps=[reason], next_steps=[])
+    next_steps = []
+    if progress is not None:
+        from .. import budgets
+        account = budgets.state(conn, module["budget_ref"])
+        token_receipts = conn.execute("SELECT confidence,count(*) AS turns,sum(settled_tokens) AS tokens "
+            "FROM p0_meter_native_turns WHERE budget_ref=? GROUP BY confidence ORDER BY confidence", (module["budget_ref"],))
+        progress.update(reason=reason, budget={"limits": account["limits"], "charged": account["spent"],
+                                               "token_receipts": [dict(line) for line in token_receipts]})
+        next_steps.append("If work remains, pass this report_ref and any needed original inputs to gx_open_module "
+                          "with a bounded sub_budget. Reuse the saved source locators and completed outputs.")
+    payload = dict(operation_key="gx.partial:" + mid, status="PARTIAL", findings=[], artifact_refs=sorted(evidence),
+                   gaps=[reason], next_steps=next_steps)
     return commit_report(conn, _stage(conn, module, task, None, payload, evidence, restricted_reads,
-                                      attempt=task["attempt"]))
+                                      attempt=task["attempt"], partial_handoff=progress))
+
+
+def scoped_partial_progress(conn, bundle, visible, *, lead_event=None):
+    """Project saved progress only for original sources and Job outputs this recipient can read."""
+    from . import v62_native
+    sources = [source for source in bundle["sources"] if source["artifact_ref"] in visible]
+    if not sources:
+        return {}
+    progress = {}
+    read_keys = set()
+    for source in sources:
+        for proof in source["receipts"]:
+            if proof.get("tool") in ("gx_read_source", "gx_extract_evidence", "gx_review_evidence", "gx_read_artifact"):
+                read_keys.add(proof["operation_key"])
+            if proof.get("output_name") and "completed_output" not in progress:
+                progress["completed_output"] = {"artifact_ref": source["artifact_ref"], "job_id": proof["job_id"],
+                                                "output_name": proof["output_name"]}
+    rid = bundle["run_id"]
+    readable = {source["artifact_ref"] for source in sources}
+    operations = v62_native.operation_receipts(conn, rid, bundle["module_instance_id"]) if read_keys else ()
+    for op in reversed(operations):
+        refs = set(op.get("source_refs", ())) | set(op.get("artifact_refs", ()))
+        if op["operation_key"] not in read_keys or not refs <= readable:
+            continue
+        if op["tool"] == "gx_read_source" and op.get("receipt_id") and "last_source_read" not in progress:
+            progress["last_source_read"] = {"source_ref": op["source_refs"][0], "segment_id": op["segment_id"],
+                                            "receipt_id": op["receipt_id"]}
+        elif op["tool"] in ("gx_extract_evidence", "gx_review_evidence") and "last_evidence" not in progress:
+            progress["last_evidence"] = {"artifact_ref": op["artifact_refs"][0], "tool": op["tool"]}
+        elif op["tool"] == "gx_read_artifact" and "last_artifact_read" not in progress:
+            progress["last_artifact_read"] = {"artifact_ref": op["source_refs"][0]}
+    if lead_event is not None:
+        from . import research_topics
+        hints = research_topics.lead_preview(conn, rid, bundle["goal_version"], readable, before_event=lead_event)
+        hint = next((item for item in reversed(hints) if item.get("sender_scope") == bundle["scope"]), None)
+        if hint:
+            progress["shared_hint"] = {k: hint[k] for k in ("hint_id", "topic")}
+    return progress
 
 
 def _size(value):
@@ -573,6 +623,8 @@ def _preview(bundle, index, limit):
     for field in (*proof_fields, "qualitative_notes"):
         if bundle.get(field):
             full[field] = bundle[field]
+    if "partial_handoff" in index:
+        full["partial_handoff"] = index["partial_handoff"]
     if "researcher_message" in index:
         full["researcher_message"] = index["researcher_message"]
         full["gx_facts"] = index["gx_facts"]
@@ -600,6 +652,10 @@ def _preview(bundle, index, limit):
         room = limit - _size(preview) + _size(counter)
         if not _fit_string(counter, "text", text, room):
             return None
+    if "partial_handoff" in index:
+        preview["partial_handoff"] = index["partial_handoff"]
+        if _size(preview) > limit:
+            del preview["partial_handoff"]
     for field in proof_fields:
         if bundle.get(field):
             preview[field] = []
@@ -678,7 +734,7 @@ def released_evidence_refs(conn, run_id, through_cursor=None):
     return list(dict.fromkeys(refs))
 
 
-def report_views(conn, run_id, *, per_report_bytes=4096, total_bytes=16384, through_cursor=None):
+def report_views(conn, run_id, *, per_report_bytes=4096, total_bytes=16384, through_cursor=None, lead_refs=()):
     """A bounded projection plus a complete, source-linked index for the archived Lead context."""
     from .v62_modules import _assert_sources
     service = ArtifactService(conn)
@@ -698,6 +754,17 @@ def report_views(conn, run_id, *, per_report_bytes=4096, total_bytes=16384, thro
         except StaleRevision:
             bundle["applicability"] = "historical_revalidation_required"
         index = _index_entry(bundle, ref)
+        if "partial_handoff" in bundle:
+            # The Lead authored the commission. Its wording belongs on this scope's packet only.
+            index["partial_handoff"] = {**bundle["partial_handoff"], "expected_delivery": _excerpt(module["expected_delivery"]),
+                                       "next_step": bundle["next_steps"][0]}
+            released_refs = {s["artifact_ref"] for s in bundle["sources"]}
+            index["partial_handoff"].update(scoped_partial_progress(conn, bundle, set(lead_refs) | released_refs,
+                lead_event=store.loads(row, "receipt_json")["event_id"]))
+            originals = [ref for ref in store.loads(module, "grant_json")["input_refs"]
+                         if ref in lead_refs and ref not in released_refs]
+            if originals:
+                index["partial_handoff"].update(additional_original_inputs=originals[:4], additional_original_count=len(originals))
         if "commission" in bundle:
             # The commissioning Lead owns the instructions. Keep their wording out
             # of the broadly released artifact and other researchers' receipts.

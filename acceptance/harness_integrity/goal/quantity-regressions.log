@@ -1,0 +1,27 @@
+test_exact_pi_text_matches_same_core_source_as_goal (acceptance.harness_final.close.test_questions.CoreQuestions.test_exact_pi_text_matches_same_core_source_as_goal) ... ok
+test_unknown_text_cannot_remove_the_root_check (acceptance.harness_final.close.test_questions.CoreQuestions.test_unknown_text_cannot_remove_the_root_check) ... ok
+test_same_text_for_two_intents_requires_visible_identity (acceptance.harness_final.close.test_questions.CoreQuestions.test_same_text_for_two_intents_requires_visible_identity) ... ok
+test_revision_new_material_and_cold_restart_do_not_reset_run_notice (acceptance.harness_final.close.test_questions.CoreQuestions.test_revision_new_material_and_cold_restart_do_not_reset_run_notice) ... ok
+test_two_prepared_native_closes_receive_one_notice_then_a_fresh_close_commits (acceptance.harness_final.close.test_questions.CoreQuestions.test_two_prepared_native_closes_receive_one_notice_then_a_fresh_close_commits) ... ok
+test_unread_pi_designated_pair_prompted_once_even_after_restart (acceptance.harness_refactor.closing.test_closeout.Closeout.test_unread_pi_designated_pair_prompted_once_even_after_restart) ... ok
+test_read_material_and_other_question_do_not_prompt (acceptance.harness_refactor.closing.test_closeout.Closeout.test_read_material_and_other_question_do_not_prompt) ... ok
+test_scientific_completion_does_not_prompt_and_no_signature_is_inferred (acceptance.harness_refactor.closing.test_closeout.Closeout.test_scientific_completion_does_not_prompt_and_no_signature_is_inferred) ... ok
+test_equivalent_located_read_requires_same_publication_and_passage (acceptance.harness_refactor.closing.test_closeout.Closeout.test_equivalent_located_read_requires_same_publication_and_passage) ... ok
+test_trailing_bytes_do_not_clear_unread_flag (acceptance.harness_refactor.closing.test_closeout.Closeout.test_trailing_bytes_do_not_clear_unread_flag) ... ok
+test_branch_private_material_omits_body_and_does_not_refresh_lead (acceptance.harness_final.late_pi.test_late_feedback.LatePI.test_branch_private_material_omits_body_and_does_not_refresh_lead) ... ok
+test_disclosed_and_disposed_feedback_or_main_only_discussion_do_not_block_close (acceptance.harness_final.late_pi.test_late_feedback.LatePI.test_disclosed_and_disposed_feedback_or_main_only_discussion_do_not_block_close) ... ok
+test_earlier_lead_cannot_close_after_two_late_main_feedback_receipts (acceptance.harness_final.late_pi.test_late_feedback.LatePI.test_earlier_lead_cannot_close_after_two_late_main_feedback_receipts) ... ok
+test_previous_goal_feedback_cannot_block_or_enter_current_goal (acceptance.harness_final.late_pi.test_late_feedback.LatePI.test_previous_goal_feedback_cannot_block_or_enter_current_goal) ... ok
+test_exact_later_confirmation_for_relaxation_replacement_and_increase (test_p0_intent.IntentTests.test_exact_later_confirmation_for_relaxation_replacement_and_increase) ... ok
+test_human_ingress_only_and_payload_replay (test_p0_intent.IntentTests.test_human_ingress_only_and_payload_replay) ... ok
+test_item_impact_refresh_notify_interrupt (test_p0_intent.IntentTests.test_item_impact_refresh_notify_interrupt) ... ok
+test_machine_rules_and_removal (test_p0_intent.IntentTests.test_machine_rules_and_removal) ... ok
+test_notes_and_sources_preserve_versions (test_p0_intent.IntentTests.test_notes_and_sources_preserve_versions) ... ok
+test_only_never_used_main_can_be_replaced (test_p0_intent.IntentTests.test_only_never_used_main_can_be_replaced) ... ok
+test_stale_composite_confirmation_rolls_back_all_items_and_needs_new_preview (test_p0_intent.IntentTests.test_stale_composite_confirmation_rolls_back_all_items_and_needs_new_preview) ... ok
+test_unenforceable_provider_ceilings_reject_the_group_and_preserve_human_ingress (test_p0_intent.IntentTests.test_unenforceable_provider_ceilings_reject_the_group_and_preserve_human_ingress) ... ok
+
+----------------------------------------------------------------------
+Ran 22 tests in 35.954s
+
+OK

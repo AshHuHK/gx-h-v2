@@ -1,0 +1,58 @@
+{
+  "run_id": "gxr_01m8gx1566sx1z32xx",
+  "job_id": "gxj_01m8gx15e7fz8n152h",
+  "manifest_hash": "723f399113f16924d9dacb23db8a542cd8d44e02e32dec0d37699ec39fc29624",
+  "source_refs": [
+    "gxa_01m8gx156hk9x80f9c"
+  ],
+  "output": {
+    "artifact_ref": "gxa_01m8gx15sx63sqnch7",
+    "bytes": 389,
+    "declaration_name": "calibration.json",
+    "kind": "sensor_calibration",
+    "nature": "analysis",
+    "output_name": "calibration.json",
+    "runner_sha256": "c3ca7dad6382379ecc6749e74ef507341ea4e99d00fecdfd85a2a611137e4921",
+    "sha256": "c3ca7dad6382379ecc6749e74ef507341ea4e99d00fecdfd85a2a611137e4921",
+    "source_inputs": [
+      {
+        "artifact_ref": "gxa_01m8gx156hk9x80f9c",
+        "bytes": 55,
+        "role": "samples",
+        "sha256": "2b3cdfffa0ae03c0c3fbb178ce84cc4aef1ad2f8107dfdd0ac5d104e8871f07d"
+      }
+    ],
+    "validated": false
+  },
+  "close_advice": {
+    "question": "goal",
+    "question_id": "q_552abc9144dea02ed1c096a4b36fde01",
+    "goal_version": 1,
+    "quantitative_commitments": [
+      {
+        "id": "quantity_5ed45a49299064b3a97c647af3872b92",
+        "quote": "Count at least 3 paired voltage measurements from the target recording.",
+        "minimum": 3,
+        "observed": 2,
+        "measurement_status": "verified",
+        "unit": "pairs",
+        "metric_id": "paired_count",
+        "output_name": "calibration.json",
+        "capability": "sensor-calibration@1",
+        "evidence": [
+          "gxa_01m8gx15sx63sqnch7"
+        ],
+        "inputs": [
+          "gxa_01m8gx156hk9x80f9c"
+        ]
+      }
+    ],
+    "materials": [],
+    "outcome": "pi_commitments_available",
+    "material_count": 0,
+    "event_id": 52,
+    "commitment_count": 1,
+    "next": "Review the missing count and its evidence. Choose further work, or close with the scientific reason and remaining limitations."
+  },
+  "accepted_close": "gxa_8b0c99236bac19af87d5d997ab5f866540fb9075122a429865c8cbe2a760c5f7"
+}

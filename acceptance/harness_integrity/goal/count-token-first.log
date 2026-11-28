@@ -1,0 +1,43 @@
+test_quantity_token_must_match_the_pi_number_and_quote (acceptance.harness_integrity.goal.test_count_progress.CountProgress.test_quantity_token_must_match_the_pi_number_and_quote) ...
+  test_quantity_token_must_match_the_pi_number_and_quote (acceptance.harness_integrity.goal.test_count_progress.CountProgress.test_quantity_token_must_match_the_pi_number_and_quote) (words='Count at least 13 target pairs.') ... FAIL
+  test_quantity_token_must_match_the_pi_number_and_quote (acceptance.harness_integrity.goal.test_count_progress.CountProgress.test_quantity_token_must_match_the_pi_number_and_quote) (words='Count at least 30 control pairs.') ... FAIL
+  test_quantity_token_must_match_the_pi_number_and_quote (acceptance.harness_integrity.goal.test_count_progress.CountProgress.test_quantity_token_must_match_the_pi_number_and_quote) (words='Measure for at least 3.5 minutes.') ... FAIL
+test_quantity_token_must_match_the_pi_number_and_quote (acceptance.harness_integrity.goal.test_count_progress.CountProgress.test_quantity_token_must_match_the_pi_number_and_quote) ... ERROR
+
+======================================================================
+ERROR: test_quantity_token_must_match_the_pi_number_and_quote (acceptance.harness_integrity.goal.test_count_progress.CountProgress.test_quantity_token_must_match_the_pi_number_and_quote)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/tmp/gx-goal-integrity-706b50a/acceptance/harness_integrity/goal/test_count_progress.py", line 335, in test_quantity_token_must_match_the_pi_number_and_quote
+    requirement, = reply["quantitative_commitments"]
+    ^^^^^^^^^^^^
+ValueError: too many values to unpack (expected 1)
+
+======================================================================
+FAIL: test_quantity_token_must_match_the_pi_number_and_quote (acceptance.harness_integrity.goal.test_count_progress.CountProgress.test_quantity_token_must_match_the_pi_number_and_quote) (words='Count at least 13 target pairs.')
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/tmp/gx-goal-integrity-706b50a/acceptance/harness_integrity/goal/test_count_progress.py", line 331, in test_quantity_token_must_match_the_pi_number_and_quote
+    with self.subTest(words=words), self.assertRaises(GxError):
+AssertionError: GxError not raised
+
+======================================================================
+FAIL: test_quantity_token_must_match_the_pi_number_and_quote (acceptance.harness_integrity.goal.test_count_progress.CountProgress.test_quantity_token_must_match_the_pi_number_and_quote) (words='Count at least 30 control pairs.')
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/tmp/gx-goal-integrity-706b50a/acceptance/harness_integrity/goal/test_count_progress.py", line 331, in test_quantity_token_must_match_the_pi_number_and_quote
+    with self.subTest(words=words), self.assertRaises(GxError):
+AssertionError: GxError not raised
+
+======================================================================
+FAIL: test_quantity_token_must_match_the_pi_number_and_quote (acceptance.harness_integrity.goal.test_count_progress.CountProgress.test_quantity_token_must_match_the_pi_number_and_quote) (words='Measure for at least 3.5 minutes.')
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/tmp/gx-goal-integrity-706b50a/acceptance/harness_integrity/goal/test_count_progress.py", line 331, in test_quantity_token_must_match_the_pi_number_and_quote
+    with self.subTest(words=words), self.assertRaises(GxError):
+AssertionError: GxError not raised
+
+----------------------------------------------------------------------
+Ran 1 test in 2.314s
+
+FAILED (failures=3, errors=1)

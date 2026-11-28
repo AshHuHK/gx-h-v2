@@ -1,0 +1,29 @@
+test_fixture_real_job_has_declared_count (acceptance.harness_integrity.goal.test_count_progress.CountProgress.test_fixture_real_job_has_declared_count) ... ok
+test_fulfilled_exact_job_does_not_prompt (acceptance.harness_integrity.goal.test_count_progress.CountProgress.test_fulfilled_exact_job_does_not_prompt) ... ERROR
+
+======================================================================
+ERROR: test_fulfilled_exact_job_does_not_prompt (acceptance.harness_integrity.goal.test_count_progress.CountProgress.test_fulfilled_exact_job_does_not_prompt)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/tmp/gx-goal-integrity-706b50a/acceptance/harness_integrity/goal/test_count_progress.py", line 150, in test_fulfilled_exact_job_does_not_prompt
+    s.survey(s.binding())
+  File "/tmp/gx-goal-integrity-706b50a/acceptance/harness_integrity/goal/test_count_progress.py", line 71, in survey
+    return self.call(self.lead, "gx_query_catalog", args, key)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/tmp/gx-goal-integrity-706b50a/acceptance/v62a/interleavings_fixture.py", line 198, in call
+    reply = self.roots._call(payload)
+            ^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/tmp/gx-goal-integrity-706b50a/gx-h/gx_core/p0/roots.py", line 1166, in _call
+    return callback(self, p)
+           ^^^^^^^^^^^^^^^^^
+  File "/tmp/gx-goal-integrity-706b50a/gx-h/gx_core/p0/v6_native.py", line 379, in call
+    return _call(roots, p, original)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/tmp/gx-goal-integrity-706b50a/gx-h/gx_core/p0/v6_native.py", line 456, in _call
+    raise SchemaInvalid("Invalid arguments to " + tool + ": " + ", ".join(failures), details=details)
+gx_core.errors.SchemaInvalid: SCHEMA_INVALID: Invalid arguments to gx_query_catalog: $: property 'pi_quantities' is not allowed
+
+----------------------------------------------------------------------
+Ran 2 tests in 3.859s
+
+FAILED (errors=1)

@@ -634,11 +634,8 @@ def _call(roots, p, original=None):
                     original = answer.get("pi_quantity_scope", {})
                     if any(original.get(key) != quantity_scope[key] for key in ("status", "interpretation", "bindings")):
                         answer["pi_quantity_scope"] = quantity_scope
-                if (packet.get("scope") == "run" and
-                        answer.get("kind") == "method" and "execution_granted" in answer and args.get("reference")
-                        and answer.get("status") != "reference_only"):
-                    card = v62_catalog._public_card(answer["spec"], metric_contract=True)
-                    answer["source_ref"] = v62_native.publish_method_card(roots, row, card)
+                if packet.get("scope") == "run" and args.get("reference"):
+                    answer = v62_native.cite_catalog_result(roots, row, answer)
             elif tool == v62_native.PROPOSE_SKILL:
                 from . import knowledge_skills
                 v62_native.authorize_source(roots, row, p)

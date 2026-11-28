@@ -448,7 +448,7 @@ def decision_citations(conn, task, lease, thread, turn, candidates):
          EXTRACT, EXTRACTION, REVIEW, REVIEW_RECORD, ids.canonical_json(sorted(candidates))))
     from . import v62_catalog
     owned = {row[0] for row in rows}
-    return owned | v62_catalog._returned_method_citations(conn, task, lease, thread, turns, candidates - owned)
+    return owned | v62_catalog._returned_catalog_citations(conn, task, lease, thread, turns, candidates - owned)
 
 
 def _owned(conn, run_id, ref, *, cursor=None):

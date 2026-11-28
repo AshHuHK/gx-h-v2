@@ -1,0 +1,153 @@
+{
+  "fixture": "NumPy 1.26.4 percentiles and public pressure instrument documentation",
+  "full_base": "930bde11c477a75eb3dba582db2195552f288628",
+  "slim_base": "422399115a3d7c5089435bd13d8cbfa7bb912f7a",
+  "first_failure_log": "skill-read-baseline.log",
+  "tests": {
+    "full": {
+      "passed": 38,
+      "seconds": 16.47
+    },
+    "slim": {
+      "passed": 38,
+      "seconds": 15.899
+    },
+    "slim_test_inputs": "The 10 shipped instrument tests passed initially. Five full-only test modules were unavailable on the first combined invocation. We copied their test files into the temporary slim station for the 28 plugin and role regressions.",
+    "full_final_targeted_rerun": {
+      "passed": 10,
+      "seconds": 3.549
+    },
+    "slim_final_targeted_rerun": {
+      "passed": 10,
+      "seconds": 3.324
+    }
+  },
+  "full_research_callbacks": {
+    "transport": "controlled native callbacks",
+    "author_run": "gxr_01m8h0f01r314c2anq",
+    "author_scope": "module:module_0261210ed0c2efaf25bbca1e93c55db2",
+    "unreleased_run": "gxr_01m8h0f0bz91qdc0bd",
+    "successor_run": "gxr_01m8h0f0nzd8945gvw",
+    "source_ref": "gxa_01m8h0f023ne1s0fae",
+    "source_sha256": "0b2d5853cb8d43a1ee9d7daab09b233375e977d3aba846d3aeb2465bb5afef6e",
+    "segment_sha256": "fcad51c60ec186ec606def0f5157c4648bc4cc75c70473e4e3880d0763835bcf",
+    "author_source_read": "gxrc_01m8h0f06ahk9ve5t0",
+    "segment_id": "p4",
+    "quote": "If True, then allow the input array `a` to be modified",
+    "proposal": {
+      "proposal_ref": "gxa_01m8h0f06ftnf2nxe2",
+      "reference": "percentile-input-preservation@1",
+      "provider": "org.gx.knowledge.percentile-input-preservation@1.0.0",
+      "sha256": "a65909c3bd250a56d5035dd8cfbc8760e3fe1a39631cd4e4f52e0810b7f34645",
+      "visibility": "source_scoped",
+      "execution_granted": false
+    },
+    "installed": {
+      "id": "org.gx.knowledge.percentile-input-preservation",
+      "version": "1.0.0",
+      "path": "org.gx.knowledge.percentile-input-preservation/1.0.0",
+      "sha256": "a65909c3bd250a56d5035dd8cfbc8760e3fe1a39631cd4e4f52e0810b7f34645"
+    },
+    "successor_researcher_task": "gxt_01m8h0f0rkhypn90cq",
+    "successor_report_ref": "gxa_e5bddd1e5ba9bc1cd4eb0f88cfde79f593dbdfffcb4f61ad749d040c3e4e3601",
+    "lead_wake_event": 48,
+    "skill_source_ref": "gxa_01m8h0f0sf80mkwzmn",
+    "lead_decision_ref": "gxa_ccd905296568ffd22ace1bfcef823eba0b50fd561baff348de02c36d5ef0d01e",
+    "card_sha256": "6e91bddf4289944d4a51094498491dc1db992e6c5a792db49a436289b54355d3",
+    "card_read": {
+      "operation_key": "f77604691495e7ed84aeb475a8e967e41dcafde1230479a4e448d1d62dae243a",
+      "result_sha256": "60c86fa3bf0c39ebf4365092b168ab543332e1d358e270b65b1e4132cbd4ad68",
+      "source_sha256": "6e91bddf4289944d4a51094498491dc1db992e6c5a792db49a436289b54355d3",
+      "tool": "gx_query_catalog"
+    },
+    "lead_decision_status": "ACCEPTED",
+    "finding_source_refs": [
+      "gxa_01m8h0f0p9yjkfgnaa",
+      "gxa_01m8h0f0sf80mkwzmn"
+    ],
+    "followup_decision_ref": "gxa_b8ceed8d2fa5bb4a07b1df26e47d88dc36e4f80dff29c7b2373ef85c6371b276",
+    "followup_evidence_refs": [
+      "gxa_e5bddd1e5ba9bc1cd4eb0f88cfde79f593dbdfffcb4f61ad749d040c3e4e3601",
+      "gxa_01m8h0f0sf80mkwzmn"
+    ],
+    "followup_rationale": "The station retained only the processed array. Defer pressure reanalysis until an independent raw export is available.",
+    "successor_status": "available",
+    "execution_granted": false,
+    "jobs_by_run": [
+      0,
+      0,
+      0
+    ]
+  },
+  "slim_research_callbacks": {
+    "transport": "controlled native callbacks",
+    "author_run": "gxr_01m8h0f0120827g13h",
+    "author_scope": "module:module_fff3ca2442300dff84f5cf8c9057251a",
+    "unreleased_run": "gxr_01m8h0f0aemjz5k4ky",
+    "successor_run": "gxr_01m8h0f0kntst03d0r",
+    "source_ref": "gxa_01m8h0f01dcy2ey4hp",
+    "source_sha256": "0b2d5853cb8d43a1ee9d7daab09b233375e977d3aba846d3aeb2465bb5afef6e",
+    "segment_sha256": "fcad51c60ec186ec606def0f5157c4648bc4cc75c70473e4e3880d0763835bcf",
+    "author_source_read": "gxrc_01m8h0f05017sne9tq",
+    "segment_id": "p4",
+    "quote": "If True, then allow the input array `a` to be modified",
+    "proposal": {
+      "proposal_ref": "gxa_01m8h0f055t2p0wr9b",
+      "reference": "percentile-input-preservation@1",
+      "provider": "org.gx.knowledge.percentile-input-preservation@1.0.0",
+      "sha256": "a65909c3bd250a56d5035dd8cfbc8760e3fe1a39631cd4e4f52e0810b7f34645",
+      "visibility": "source_scoped",
+      "execution_granted": false
+    },
+    "installed": {
+      "id": "org.gx.knowledge.percentile-input-preservation",
+      "version": "1.0.0",
+      "path": "org.gx.knowledge.percentile-input-preservation/1.0.0",
+      "sha256": "a65909c3bd250a56d5035dd8cfbc8760e3fe1a39631cd4e4f52e0810b7f34645"
+    },
+    "successor_researcher_task": "gxt_01m8h0f0p21kfc2dg3",
+    "successor_report_ref": "gxa_896290d73aa0fa7cdbe8287639135f7c41609cba724e0fbf4db4ae4c925dfec7",
+    "lead_wake_event": 48,
+    "skill_source_ref": "gxa_01m8h0f0pg3zpgvejz",
+    "lead_decision_ref": "gxa_9a31a6a250adc5f94dc9699e144acdb2c72c0d1b4ff421dc455ed6d1efdcdf16",
+    "card_sha256": "6e91bddf4289944d4a51094498491dc1db992e6c5a792db49a436289b54355d3",
+    "card_read": {
+      "operation_key": "a21069228343bcb100ac823213df112442ec52d8ec6afcf432d97a68b0c579d4",
+      "result_sha256": "33f3386ab6a55cc664a67e052570af725ddd5aa9526db66d655952e8c2524d4a",
+      "source_sha256": "6e91bddf4289944d4a51094498491dc1db992e6c5a792db49a436289b54355d3",
+      "tool": "gx_query_catalog"
+    },
+    "lead_decision_status": "ACCEPTED",
+    "finding_source_refs": [
+      "gxa_01m8h0f0kyb581g137",
+      "gxa_01m8h0f0pg3zpgvejz"
+    ],
+    "followup_decision_ref": "gxa_ef7efea97f10fe5947ab0f6b7a0048ac1ba738ae87fe54bbb0a5b3f5f77f67e6",
+    "followup_evidence_refs": [
+      "gxa_896290d73aa0fa7cdbe8287639135f7c41609cba724e0fbf4db4ae4c925dfec7",
+      "gxa_01m8h0f0pg3zpgvejz"
+    ],
+    "followup_rationale": "The station retained only the processed array. Defer pressure reanalysis until an independent raw export is available.",
+    "successor_status": "available",
+    "execution_granted": false,
+    "jobs_by_run": [
+      0,
+      0,
+      0
+    ]
+  },
+  "same_path_cold_upgrade": {
+    "transport": "controlled native callbacks",
+    "run_id": "gxr_01m8h0b05ryvst27g1",
+    "exact_replay": true,
+    "historical_callback_sha256": "bd636b66281bf6611fb60e79c109173559582019f383fa03142bb326d936522d",
+    "historical_callback_has_source_ref": false,
+    "historical_decision_ref": "gxa_49fe7407e1b03aaed9749b739355d03284cabd516283a5625443f406f4f454a1",
+    "historical_decision_sha256": "5098fafbed11d5a377306d02826b7f226179a6404ea48f52486a11280a961493",
+    "fresh_source_ref": "gxa_01m8h0bzg7469njvpq",
+    "fresh_report_ref": "gxa_96291867a872646c12a948c4e3585badaf86feec0efba82583f48752c2dba724",
+    "package_sha256": "bf9feb474163e888a26c3565d199b5cfb585abec8a3ba5b871d648f0dd4f979c",
+    "jobs": 0
+  },
+  "model_inference": "Controlled native callback fixtures ran offline."
+}

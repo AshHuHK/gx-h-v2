@@ -12,6 +12,7 @@ from unittest.mock import patch
 
 from acceptance.harness_refactor.catalog import test_open_discovery
 from acceptance.harness_refactor.late_material.test_directed_delivery import route
+from acceptance.v62a.interleavings_fixture import draft
 from gx_core import config
 from gx_core.artifacts import ArtifactService
 from gx_core.errors import GxError
@@ -115,6 +116,7 @@ class Proposal(unittest.TestCase):
             self.assertEqual(detail["status"], "proposed")
             self.assertFalse(detail["execution_granted"])
             self.assertEqual(detail["spec"]["source"]["quote"], QUOTE)
+            self.assertEqual(ArtifactService(s.conn).read_json(detail["source_ref"]), detail["spec"])
         with self.assertRaises(GxError):
             s.call(lead, "gx_select_capability", {"action":"enable","revision":0,"method":REFERENCE}, "bind-skill")
         cold, cold_lead = self.study("Which raw records support another station's analysis?", material=None)
@@ -123,6 +125,8 @@ class Proposal(unittest.TestCase):
         selector = ["--proposal", result["proposal_ref"], "--state", str(s.state)]
         digest = self.operator("digest", *selector)["sha256"]
         self.assertEqual(digest, result["sha256"])
+        accepted = json.loads(Path(__file__).with_name("proposal-receipt.json").read_bytes())
+        self.assertEqual(digest, accepted["installed"]["sha256"])
         installed = self.operator("install", *selector, "--sha256", digest)
         self.assertEqual(installed["sha256"], digest)
         self.assertEqual(installed, self.operator("install", *selector, "--sha256", digest))
@@ -145,30 +149,93 @@ class Proposal(unittest.TestCase):
                                   "The archive contains only the processed array.")
         successor, new_lead = self.study("Can the original pressure readings be reused?", material=instrument_log)
         self.assertNotEqual(s.run_id, successor.run_id)
+        reviewer = self.worker(successor, "retention-reviewer", successor.materials)
+        used = self.exact(successor, reviewer, "inspect-new-instrument-procedure")
+        skill_ref = used["source_ref"]
+        self.assertEqual(used, self.exact(successor, reviewer, "inspect-new-instrument-procedure"))
+        self.assertEqual(ArtifactService(successor.conn).read_json(skill_ref), used["spec"])
+        self.assertEqual(used["spec"]["digest"], digest)
+        decision = dict(draft(evidence=[skill_ref]), rationale="Reanalysis requires preserved raw readings.")
+        with self.assertRaises(GxError):
+            successor.call(new_lead, "gx_decide_revision", {"decision":decision}, "unread-skill")
         reused = self.exact(successor, new_lead, "use-procedure")
+        self.assertEqual(reused["source_ref"], skill_ref)
         self.assertEqual(reused["status"], "available")
         self.assertFalse(reused["execution_granted"])
         self.assertEqual(reused["spec"]["source"], installed_card["source"])
         self.assertEqual(reused["spec"]["instructions"], arguments["instructions"])
-        reviewer = self.worker(successor, "retention-reviewer", successor.materials)
-        used = self.exact(successor, reviewer, "inspect-new-instrument-procedure")
         self.assertEqual(used["spec"]["source"], installed_card["source"])
+        chosen = successor.call(new_lead, "gx_decide_revision", {"decision":decision}, "request-original")
+        self.assertEqual(chosen["task_status"], "ACCEPTED")
+        original_decision = ArtifactService(successor.conn).read_json(chosen["decision_ref"])
+        self.assertIn(skill_ref, original_decision["evidence_refs"])
+        self.assertEqual(successor.call(new_lead, "gx_decide_revision", {"decision":decision}, "request-original"), chosen)
         own_log = successor.materials[0]
         successor.call(reviewer, "gx_read_artifact", {"ref":own_log}, "review-pressure-log")
-        report = successor.report(reviewer, own_log, text="The recorded call permitted changes to its input. "
-                                  "Reanalysis requires an independently retained copy of the raw pressure readings.")
+        finding = {"text":"The recorded call permitted changes to its input. Reanalysis requires an independently "
+                          "retained copy of the raw pressure readings.", "source_refs":[own_log, skill_ref]}
+        report = successor.report(reviewer, own_log, findings=[finding])
         self.assertIn(own_log, report["source_refs"])
+        self.assertIn(skill_ref, report["source_refs"])
+        bundle = ArtifactService(successor.conn).read_json(report["report_ref"])
+        cited = next(item for item in bundle["sources"] if item["artifact_ref"] == skill_ref)
+        self.assertEqual(cited["receipts"][0]["tool"], "gx_query_catalog")
+        self.assertEqual(cited["receipts"][0]["source_sha256"], cited["sha256"])
         self.assertGreater(report["wake_event_id"], 0)
+        next_lead = successor.next_actor("run")
+        delivered_refs = successor.brief(next_lead)["evidence_refs"]
+        self.assertIn(report["report_ref"], delivered_refs)
+        self.assertIn(skill_ref, delivered_refs)
+        followup = dict(draft(evidence=[report["report_ref"], skill_ref]), rationale="The station retained only the "
+                        "processed array. Defer pressure reanalysis until an independent raw export is available.")
+        reviewed = successor.call(next_lead, "gx_decide_revision", {"decision":followup}, "use-retention-report")
+        self.assertEqual(reviewed["task_status"], "ACCEPTED")
+        adopted = ArtifactService(successor.conn).read_json(reviewed["decision_ref"])
+        self.assertEqual(adopted["evidence_refs"], followup["evidence_refs"])
         counts = [study.conn.execute("SELECT COUNT(*) FROM jobs").fetchone()[0] for study in (s, cold, successor)]
         self.assertEqual(counts, [0, 0, 0])
         if receipt := os.getenv("GX_SKILL_PROPOSAL_RECEIPT"):
             Path(receipt).write_text(json.dumps({
                 "transport":"controlled native callbacks", "author_run":s.run_id, "author_scope":worker.scope,
                 "unreleased_run":cold.run_id, "successor_run":successor.run_id, "source_ref":source,
-                "segment_id":segment, "quote":QUOTE, "proposal":result, "installed":installed,
+                "source_sha256":stored["source_sha256"], "segment_sha256":stored["source_text_sha256"],
+                "author_source_read":stored["read_receipt"], "segment_id":segment, "quote":QUOTE,
+                "proposal":result, "installed":installed, "successor_researcher_task":reviewer.task_id,
                 "successor_report_ref":report["report_ref"], "lead_wake_event":report["wake_event_id"],
+                "skill_source_ref":skill_ref, "lead_decision_ref":chosen["decision_ref"],
+                "card_sha256":cited["sha256"], "card_read":cited["receipts"][0],
+                "lead_decision_status":chosen["task_status"], "finding_source_refs":finding["source_refs"],
+                "followup_decision_ref":reviewed["decision_ref"], "followup_evidence_refs":adopted["evidence_refs"],
+                "followup_rationale":adopted["rationale"],
                 "successor_status":reused["status"], "execution_granted":reused["execution_granted"],
                 "jobs_by_run":counts}, indent=2) + "\n")
+
+    def test_bilingual_draft_and_read_bound_to_the_researchers_decision(self):
+        s, lead = self.study()
+        source = s.materials[0]
+        author = self.worker(s, "author", [source])
+        reader = self.worker(s, "interpreter", [source])
+        segment, _ = self.read(s, author, source, "to save memory")
+        args = dict(self.args(source, segment), reference="percentile-input-preservation@2",
+                    aliases=["raw input retention", "原始讀數保留"])
+        proposal = s.call(author, "gx_propose_knowledge_skill", args, "publish-bilingual")
+        for label, query in (("zh", "壓力儀器的原始讀數保留方法"), ("en", "raw input retention")):
+            matches = s.call(reader, "gx_query_catalog", {"kind":"skill","query":query}, "find-" + label)
+            self.assertEqual(matches["items"][0]["digest"], proposal["sha256"])
+            self.assertNotIn("source_ref", matches["items"][0])
+        exact = {"kind":"skill", "reference":proposal["proposal_ref"]}
+        authors_card = s.call(author, "gx_query_catalog", exact, "author-read")
+        ref = authors_card["source_ref"]
+        decision = dict(draft(evidence=[ref]), rationale="Require the original gauge export for reanalysis.")
+        with self.assertRaises(GxError):
+            s.call(reader, "gx_decide_revision", {"decision":decision}, "search-only")
+        detail = s.call(reader, "gx_query_catalog", exact, "interpreter-read")
+        self.assertEqual(detail["source_ref"], ref)
+        self.assertEqual(detail["spec"]["source"]["quote"], QUOTE)
+        adopted = s.call(reader, "gx_decide_revision", {"decision":decision}, "interpret")
+        self.assertEqual(adopted["task_status"], "ACCEPTED")
+        original_decision = ArtifactService(s.conn).read_json(adopted["decision_ref"])
+        self.assertIn(ref, original_decision["evidence_refs"])
 
     def test_directed_material_keeps_knowledge_in_its_granted_scope(self):
         site = self.install_site()
@@ -184,7 +251,10 @@ class Proposal(unittest.TestCase):
                     purpose="Determine the time coverage of the observation.",
                     instructions=["Check the shift covered by the record before inferring daily coverage."])
         result = s.call(reader, "gx_propose_knowledge_skill", args, "propose-private")
-        self.assertEqual(self.exact(s, reader, "own-proposal")["status"], "proposed")
+        private = self.exact(s, reader, "own-proposal")
+        self.assertEqual(private["status"], "proposed")
+        with self.assertRaisesRegex(GxError, "branch-private"):
+            s.report(reader, private["source_ref"], key="cannot-release-private-skill")
         registry = site / "config/workflow_packages.json"
         before = registry.read_bytes()
         errors = io.StringIO()
@@ -227,6 +297,7 @@ class Proposal(unittest.TestCase):
             card = s.call(lead, "gx_query_catalog", {"kind":"skill", "reference":draft["proposal_ref"]},
                           "read-" + draft["proposal_ref"])
             self.assertEqual(card["spec"]["title"], expected["title"])
+            self.assertEqual(ArtifactService(s.conn).read_json(card["source_ref"]), card["spec"])
         with self.assertRaises(GxError):
             s.call(lead, "gx_query_catalog", {"kind":"skill", "reference":local["proposal_ref"]}, "guess-isolated")
 

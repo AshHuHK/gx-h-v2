@@ -157,4 +157,5 @@ def scoped_cards(conn, run_id, brief, installed, *, reference=None):
         seen.add(key)
         doc = ArtifactService(conn).read_json(row["subject_id"])
         yield {**doc["card"], "digest": key[2], "provider": key[1], "kind": "skill", "status": "proposed",
-               "use": "knowledge_only", "execution_granted": False, "proposal_ref": row["subject_id"]}
+               "use": "knowledge_only", "execution_granted": False, "proposal_ref": row["subject_id"],
+               **({"private_source_refs": provenance["private_source_refs"]} if provenance["private_source_refs"] else {})}

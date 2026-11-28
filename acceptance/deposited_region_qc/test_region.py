@@ -11,7 +11,7 @@ from acceptance.deposited_region_qc import reference
 ROOT = Path(__file__).resolve().parents[2]
 PLUGIN = ROOT / "examples/plugins/deposited-region-qc"
 READER = ROOT / "gx-h/plugins/installed/org.gx.polymer-record-qc/1.0.0/job-scripts/records.py"
-MEASURE = runpy.run_path(str(PLUGIN / "region.py"))["measure"]
+MEASURE = runpy.run_path(str(PLUGIN / "job-scripts/region.py"))["measure"]
 CALMODULIN = ROOT / "acceptance/science_assets/reuse/materials/1CLL.cif"
 
 
@@ -58,7 +58,7 @@ class TestRegion(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "deposited entry"):
             MEASURE(reference.STRUCTURE, selector, READER)
 
-    def test_deposited_alternate_and_explicit_noncorrespondence_of_author_and_label(self):
+    def test_deposited_alternate_atoms_and_distances(self):
         selector = {"entry": "1CLL", "chain": "A", "region": [{"label_seq_id": 118, "comp_id": "ASP"}],
                     "reference_atoms": [{"label_seq_id": 118, "comp_id": "ASP", "atom_id": "OD1"}]}
         fallback = json.loads(CALMODULIN.with_name("sources.json").read_bytes())["1CLL"]["sha256"]

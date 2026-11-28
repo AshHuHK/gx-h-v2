@@ -242,6 +242,34 @@ class CountProgress(unittest.TestCase):
         self.assertEqual((requirement["minimum"], requirement["unit"], requirement["observed"]), (3, "pairs", 0))
         self.assertEqual(result["goal_version"], 2)
 
+    def test_named_count_survives_retained_clause_and_stays_withdrawn_after_reinstatement(self):
+        s = self.start(2)
+        item = {"item_id": "target_count", "item_type": "quantitative_commitment", "expected_version": 0,
+                "value": QUOTE}
+        def edit(version, value):
+            with patch.object(test_goal_versions, "PRODUCT", self.release):
+                amend(s, version, f"Instrument report, revision {version}.",
+                      [{**item, "expected_version": version - 2, "value": value}])
+            s.next_actor("run")
+
+        edit(2, QUOTE)
+        clause = {**s.binding(), "item_id": item["item_id"]}
+        original, = s.survey(clause, key="count")["pi_quantity_scope"]["bindings"]
+        edit(3, QUOTE + " Present the numbers in a table.")
+        self.assertEqual(s.brief(s.lead)["pi_quantity_scope"]["bindings"], [original])
+        for index, replay in enumerate((clause, {**clause, "source_version": 1})):
+            retained = s.survey(replay, key=f"repeat-{index}")["pi_quantity_scope"]["bindings"]
+            self.assertEqual(retained, [original])
+        edit(4, None)
+        self.assertEqual(s.brief(s.lead)["pi_quantity_scope"]["bindings"], [])
+        edit(5, QUOTE)
+        self.assertEqual(s.brief(s.lead)["pi_quantity_scope"]["bindings"], [])
+        fresh, = s.survey(clause, key="renew")["pi_quantity_scope"]["bindings"]
+        self.assertNotEqual(fresh["id"], original["id"])
+        self.assertEqual(fresh["source_version"], 4)
+        edit(6, "Count at least 7 paired voltage measurements from the target recording.")
+        self.assertEqual(s.brief(s.lead)["pi_quantity_scope"]["bindings"], [])
+
     def test_missing_inputs_no_advisory(self):
         s = self.start(2)
         proposal = s.binding()

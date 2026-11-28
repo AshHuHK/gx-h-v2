@@ -21,6 +21,8 @@ Quantitative requirements already expressed in prose reach the Lead in the exact
 
 ## First-turn counts and the close decision
 
+For a named PI requirement, formatting edits preserve an existing count and its measurement when every intervening version retains the exact quoted clause. A withdrawal or replacement ends that binding. A later reinstatement can receive its own measurement and source version.
+
 Newly admitted public research Runs freeze `gx.pi-quantities/1`. The opening native Lead instructions ask Codex to register each explicit PI minimum through `pi_quantities` on its existing `gx_query_catalog(kind="all")` call. The native receipt identifies the PI Goal and version, the exact PI clause and selected quantity text, and the declaring task, turn, thread and call. If the Lead declares nothing, GX records `no_count_declared_by_lead`. The original PI text remains available.
 
 For a count with a known measurement, the Lead names the method version, ordered input refs, parameters, output name, integer metric and unit. A clause can be registered before its measurement is known. Once attached, the measurement keeps its input and output identity. A subsequent PI formatting amendment preserves it. The normal PI withdrawal edit removes the requirement from active counting.

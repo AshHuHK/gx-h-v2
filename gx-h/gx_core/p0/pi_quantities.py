@@ -45,7 +45,12 @@ def _current_bindings(conn, rid, row):
     for binding in json.loads(row["payload_json"])["bindings"]:
         key = binding.get("item_id")
         if key:
-            if key not in named or named[key]["version"] != binding["source_version"]:
+            if key not in named:
+                continue
+            if named[key]["version"] != binding["source_version"] and conn.execute("""
+                SELECT 1 FROM p0_intent_versions WHERE run_id=? AND item_id=? AND version>?
+                AND (status<>'active' OR instr(coalesce(json_extract(value_json,'$'),''),?)=0) LIMIT 1""",
+                (rid, key, binding["source_version"], binding["quote"])).fetchone():
                 continue
         else:
             source = intent.read_item(conn, rid, "objective", binding["source_version"])["value"]
@@ -101,11 +106,14 @@ def record(conn, task, identity, clauses):
         key = clause.get("item_id", "objective")
         current = intent.read_item(conn, rid, key)
         source_version = clause.get("source_version", current["version"])
+        quote, token, minimum = clause["quote"], clause["quantity_text"], clause["minimum"]
+        retained = next((b for b in bindings.values() if b.get("item_id") == key
+                         and b["quote"] == quote and b["quantity_text"] == token), None)
         if key != "objective" and (current["item_type"] != "quantitative_commitment" or
-                current["status"] != "active" or current["version"] != source_version):
+                current["status"] != "active" or (current["version"] != source_version and
+                (not retained or retained["source_version"] != source_version))):
             raise SchemaInvalid("Use the exact current named PI quantitative commitment.")
         item = intent.read_item(conn, rid, key, source_version)
-        quote, token, minimum = clause["quote"], clause["quantity_text"], clause["minimum"]
         if key == "objective" and source_version != version:
             source = next((p["text"] for p in snapshot.get("prior_pi_objectives", ())
                            if p["goal_version"] == source_version), "")
@@ -115,6 +123,8 @@ def record(conn, task, identity, clauses):
                 from .research_closeout import _remaining_text
                 source = _remaining_text(source, snapshot.get("withdrawn_goal_passages", ()))
         _check_quantity(source, quote, token, minimum)
+        if retained:
+            source_version = retained["source_version"]
         bind_id = "quantity_" + ids.sha256_of_obj([rid,key,source_version,quote,token])[:32]
         prior = bindings.get(bind_id)
         if prior and prior["minimum"] != minimum:

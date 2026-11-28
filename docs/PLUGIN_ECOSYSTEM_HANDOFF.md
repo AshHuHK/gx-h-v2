@@ -213,3 +213,58 @@ and I went looking at the state of the world instead of at the resolution order.
 `bin/gx-p0 research` opens the absolute executable under this release's `vendor/codex-runtime`. The installer checks the official binary against the release lock. The launcher checks package ownership and version before admitting or resuming research. A missing package produces an installation diagnostic. Exporting an already closed study reads its saved decision.
 
 Researchers can update their interactive npm Codex independently. Installation and runtime selection use the release installer, the same resolver for probes and ordinary starts, and the existing native app-server handshake. [Installation](../DEPLOYMENT.md) · [Runtime selection](../gx-h/gx_core/p0/codex_runtime.py)
+
+
+## Macrocycle line: both generators are blocked, so the gap gets an instrument instead
+
+Measured on 2026-11-28, before writing anything:
+
+| route | state | exact reason |
+|---|---|---|
+| RFpeptides via RFdiffusion1 | **ENV_BLOCKED** | source and all four checkpoints are on disk, but no environment on this host has `dgl` or `se3_transformer`. Upstream's `env/SE3nv.yml` declares python 3.9 + pytorch 1.9 + dglteam; the env the archive names, `gx-rfd2`, is a 0-byte stub. `modify_shared_conda_envs` and `network_downloads` are both off, so the environment cannot be built here either. |
+| cyclic generation via RFD4 | **not an exposed inference capability** | `configs/design_tasks/presets/cyclic_peptide_binder.yaml` is a training-time design-task preset (`frequency`, `p_sample_ppi_crop`), the three `tests/data/cyclic_peptides` fixtures are consumed only by `tests/pipeline/test_canonical_polymer_ordering.py`, a token-ordering test, and the docs mention cyclisation nowhere. Writing an inference recipe would be inventing a protocol. |
+
+So no macrocycle generator is deployed. What is deployed is the instrument the archive shows
+was missing.
+
+### org.gx.macrocycle-closure@1.0.0
+
+Digest `9f51f3659ceb4308d24d014bb14653727f1db8686a4aed3ae1148f9876e49af8`, installed against
+that reviewed digest, `plugin verify` with no failures.
+
+This station's archived cyclic run recorded, in its own words:
+
+    Seed0 terminal C-N 0.9941559233842545 angstrom; unvalidated_geometry,
+    needs_physical_assessment true, chemically_closed_molecule_validated false
+
+0.994 A is not a peptide bond. Measured in upstream's own head-to-tail fixture, the closing
+C-N is **1.346 A**, so that design sat 0.35 A short of a bond: a clash, not a cycle. The
+archive was honest about it, but nothing in the pipeline could decide the question, so
+"a cyclic peptide was requested" and "a cyclic peptide was produced" were one step apart with
+no instrument between them.
+
+Chemistries and endpoint conventions come from upstream's own test matrix, not from me:
+
+| chemistry | atoms | backbone linkage | reference, measured from | value |
+|---|---|---|---|---|
+| head_tail | C-N | yes | 4DJS | **1.346 A** |
+| disulfide | SG-SG | no | 7BOB | **2.030 A** |
+| isopeptide | NZ-CG | no | 6RLV | **1.350 A** |
+
+Each reference is a measurement of a real closed macrocycle, not a textbook number typed in.
+Tolerance is 0.15 A: it spans the three controls and still rejects 0.994 A by more than twice
+the margin.
+
+Validated in both directions, which is the point:
+
+| control | measured | verdict |
+|---|---|---|
+| upstream's real 4DJS macrocycle | 1.3465 A | **closed** |
+| the same structure with its terminal carbon moved to the archived 0.9942 A | 0.995 A | **not closed** |
+
+And the instrument checks itself: every run re-measures all three known-closed fixtures under
+its own criterion and refuses to emit a verdict if any fails. A criterion that rejected real
+cycles would otherwise report every design as open, and that reads like a finding rather than
+a fault. The closure chemistry is taken from the specification and never inferred from
+coordinates, because guessing it picks whichever atom pair happens to be closest and returns a
+confident verdict about a bond nobody asked about.

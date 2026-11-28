@@ -91,6 +91,17 @@
       "expect": [
         "libgfortran.so.5"
       ]
+    },
+    {
+      "mount": "science-data/cyclic-closure-controls",
+      "source": "${GX_DATA_ROOT}/GX-harness/external/scientific/rfd4-proteina/tests/data/cyclic_peptides",
+      "kind": "data",
+      "purpose": "Three known-closed macrocycles, one per closure chemistry, from upstream's test data: 4DJS head-to-tail, 7BOB disulfide, 6RLV isopeptide. The closure validator measures its reference distances from these and re-checks all three on every run, so a criterion that rejected a real cycle is caught instead of reporting every design as open.",
+      "expect": [
+        "cpsea_head_tail_4djs.cif.gz",
+        "cpsea_disulfide_7bob.cif.gz",
+        "cpsea_isopeptide_6rlv.cif.gz"
+      ]
     }
   ],
   "environments": [

@@ -151,6 +151,10 @@
     {
       "path": "org.gx.biophys-filter/1.0.0",
       "sha256": "a761927bea0ed671a48a5571eda77a3f290a4b7e7bfcc09cfba41eb71ce7887e"
+    },
+    {
+      "path": "org.gx.macrocycle-closure/1.0.0",
+      "sha256": "9f51f3659ceb4308d24d014bb14653727f1db8686a4aed3ae1148f9876e49af8"
     }
   ],
   "packages": [

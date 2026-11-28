@@ -400,12 +400,11 @@ def active_view(conn: sqlite3.Connection, view: dict[str, Any], *, run_id=None, 
     if view["status"] == "DRAFT":
         source = _governance_assets().get(conn, view["capability_id"], view["version"], kind=ASSET_KIND)["source"]
         shipped = admitted(view, source)
-        # An operator-installed package can be run on its verified, explicitly
-        # composed Goal. Its workspace-wide governance state stays unchanged.
+        # Both a Goal and a private operator fixture must hold the exact package and method receipts.
         if run_id and source.get("installed_package"):
             from ..plugins.runtime import recorded
             run = conn.execute("SELECT inputs_json FROM runs WHERE run_id=?", (run_id,)).fetchone()
-            package_admitted = bool(run and (recorded(run) or {}).get("kind") == "goal"
+            package_admitted = bool(run and (recorded(run) or {}).get("kind") in ("goal", "plugin_fixture")
                                     and participates(conn, run_id, capability_version, module_binding=module_binding))
     if shipped:
         view["admission"] = "SHIPPED"

@@ -1,0 +1,5 @@
+period,reading_mV,reference_mV
+positive,13,10
+positive,25,20
+balanced,9,10
+balanced,21,20

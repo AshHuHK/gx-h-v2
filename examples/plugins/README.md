@@ -16,6 +16,19 @@ imports the registered tool and prints its package identity and contributions.
 The tool accepts `{"name":"Ada"}` and returns `{"greeting":"Hello, Ada!"}`.
 Its greeting is imported from a nested plugin-local module on first use.
 
+## Admit a locally reviewed measurement package
+
+Give the operator the versioned GX package, its reviewed SHA-256 and a public fixture document with independently calculated reference values. Run the following commands from the installation.
+
+```sh
+bin/gx-p0 plugin admit "$PACKAGE" --sha256 "$REVIEWED_SHA256" --fixtures "$PUBLIC_CONTROLS"
+bin/gx-p0 plugin verify "$EXACT_PROVIDER"
+```
+
+The `gx.plugin-fixtures/1` document names one package contribution in `capability`. Each entry in `cases` has a distinct `id`, its `control` type, a mapping of input roles to local files in `inputs`, and optional method `parameters`. Relative filenames resolve from the fixture document's directory. Both a positive and a negative numerical reference are required. For each, name the method's JSON `output` and supply `checks` with a JSON `pointer`, finite numerical `expected` and optional nonnegative absolute tolerance `abs_tol` (default zero). An optional `error` case declares `expected_error.stderr_contains`, a distinctive substring of the terminating worker diagnostic. It must match the final nonempty stderr line of a worker that exits with an error.
+
+Admission loads the exact package and its installed dependencies into a temporary station and runs the cases through GX CPU Jobs. It supports utility and scientific-tool capabilities in the installed control-plane Python environment. A passing run publishes the same reviewed package bytes using the normal installer. The JSON receipt records the fixture digest, provider, measured values and diagnostics. A failed reference returns exit status 1 and the target catalog retains its prior entries. [Voltage example and public reference values](../v61-sensor-calibration/README.md)
+
 ## Goal-only methods in V6.1
 
 A Goal grant lists the exact capabilities required for a study. The operator can also select a package version when multiple installed packages offer the same capability. For example:

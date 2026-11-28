@@ -186,8 +186,8 @@ def participates(conn, run_id, capability, *, module_binding=None):
     binding = recorded(row)
     data = json.loads(row["inputs_json"] or "{}")
     inputs = data.get("inputs", {})
-    recorded_goal = binding is not None and binding.get("kind") == "goal"
-    catalog = inputs.get("capability_catalog") if recorded_goal else None
+    scoped_package = binding is not None and binding.get("kind") in ("goal", "plugin_fixture")
+    catalog = inputs.get("capability_catalog") if scoped_package else None
     if binding is None and inputs.get("p0") is True and "capability_catalog" in inputs:
         if conn.execute("SELECT 1 FROM v6_goals WHERE run_id=?", (run_id,)).fetchone():
             catalog = inputs["capability_catalog"]
@@ -218,7 +218,7 @@ def participates(conn, run_id, capability, *, module_binding=None):
         if (grant.get("content_artifact_ref") != asset["content_artifact_ref"] or
                 grant.get("manifest_sha256") != asset["content_sha256"]):
             return False
-        if recorded_goal and revision is None and module_binding is None:
+        if scoped_package and revision is None and module_binding is None:
             fields = ("capability_version", "portable_sha256", "manifest_sha256", "content_artifact_ref")
             receipt = {field: grant.get(field) for field in fields}
             if receipt not in binding["capabilities"] or (grant.get("plugin") and grant["plugin"] not in binding["packages"]):

@@ -1,0 +1,354 @@
+{
+  "accepted": {
+    "candidate": {
+      "id": "org.example.gx.sensor-calibration",
+      "version": "1.0.0",
+      "path": "org.example.gx.sensor-calibration/1.0.0",
+      "sha256": "e7bc883f9063053b6462d165460806e0c5ce1b8f52f340459fb2fedbd02df0a2"
+    },
+    "capability": "sensor-calibration@1",
+    "fixtures_sha256": "abbb542bf8d43beb1209b4857dc385c35b5c40d2f9cbd92f72e259d929ab4dbc",
+    "passed": true,
+    "run_id": "gxr_01m8h113xfgs845qy1",
+    "cases": [
+      {
+        "id": "positive-offset-and-balanced-errors",
+        "control": "positive",
+        "job_id": "gxj_01m8h113xw04v7zqyp",
+        "job_status": "SUCCEEDED",
+        "input_sha256": {
+          "samples": "6d87cd8ada83b2e7d4fd8be6ca2853651b453c2c738dad1b37dd4d6bb5fcd583"
+        },
+        "parameters": {},
+        "exit_code": 0,
+        "output": "calibration.json",
+        "output_sha256": "be2c25875341ff85a8b72939eb7ab5853c35d33288ae727a314e861a3d7ae53b",
+        "checks": [
+          {
+            "pointer": "/periods/0/n",
+            "expected": 2,
+            "observed": 2,
+            "passed": true
+          },
+          {
+            "pointer": "/periods/0/mean_error",
+            "expected": 4,
+            "observed": 4.0,
+            "passed": true
+          },
+          {
+            "pointer": "/periods/0/mean_absolute_error",
+            "expected": 4,
+            "observed": 4.0,
+            "passed": true
+          },
+          {
+            "pointer": "/periods/0/root_mean_square_error",
+            "expected": 4.123105625617661,
+            "abs_tol": 1e-12,
+            "observed": 4.123105625617661,
+            "passed": true
+          },
+          {
+            "pointer": "/periods/1/mean_error",
+            "expected": 0,
+            "observed": 0.0,
+            "passed": true
+          },
+          {
+            "pointer": "/periods/1/mean_absolute_error",
+            "expected": 1,
+            "observed": 1.0,
+            "passed": true
+          },
+          {
+            "pointer": "/periods/1/root_mean_square_error",
+            "expected": 1,
+            "abs_tol": 1e-12,
+            "observed": 1.0,
+            "passed": true
+          }
+        ],
+        "passed": true
+      },
+      {
+        "id": "negative-offset-and-zero-errors",
+        "control": "negative",
+        "job_id": "gxj_01m8h114erkq3652a3",
+        "job_status": "SUCCEEDED",
+        "input_sha256": {
+          "samples": "084dc7425b3f2c89caed08fde3a1e7dfe6ba5b72fc6ff0f267d4695b580ccc2c"
+        },
+        "parameters": {},
+        "exit_code": 0,
+        "output": "calibration.json",
+        "output_sha256": "2742cda3aa7408e47d520ce2243b78a864bfdaa27b70231bdead38a3e49fb3fd",
+        "checks": [
+          {
+            "pointer": "/periods/0/n",
+            "expected": 2,
+            "observed": 2,
+            "passed": true
+          },
+          {
+            "pointer": "/periods/0/mean_error",
+            "expected": -3,
+            "observed": -3.0,
+            "passed": true
+          },
+          {
+            "pointer": "/periods/0/mean_absolute_error",
+            "expected": 3,
+            "observed": 3.0,
+            "passed": true
+          },
+          {
+            "pointer": "/periods/0/root_mean_square_error",
+            "expected": 3.1622776601683795,
+            "abs_tol": 1e-12,
+            "observed": 3.162277660168379,
+            "passed": true
+          },
+          {
+            "pointer": "/periods/1/mean_error",
+            "expected": 0,
+            "observed": 0.0,
+            "passed": true
+          },
+          {
+            "pointer": "/periods/1/mean_absolute_error",
+            "expected": 0,
+            "observed": 0.0,
+            "passed": true
+          },
+          {
+            "pointer": "/periods/1/root_mean_square_error",
+            "expected": 0,
+            "observed": 0.0,
+            "passed": true
+          }
+        ],
+        "passed": true
+      },
+      {
+        "id": "missing-paired-reference",
+        "control": "error",
+        "job_id": "gxj_01m8h1151t3k8mgdwd",
+        "job_status": "FAILED",
+        "input_sha256": {
+          "samples": "2ff80a57aa93951910e57bb17089ae95353f77cfd8e6e16749600032e5208a35"
+        },
+        "parameters": {},
+        "exit_code": 1,
+        "passed": true,
+        "expected_error": "ValueError: Expected CSV header period,reading_mV,reference_mV",
+        "failure": {
+          "failure_class": "adapter_or_protocol",
+          "observed": "nonzero_exit",
+          "summary": "the tool ended with exit code 1"
+        },
+        "stderr_sha256": "29fece1a598e5b9b3f512d47fd5b6c1d731aa03df65b0e2329dc6af114f8723a",
+        "terminal_diagnostic": "ValueError: Expected CSV header period,reading_mV,reference_mV"
+      }
+    ],
+    "verified_provider": {
+      "id": "org.example.gx.sensor-calibration",
+      "version": "1.0.0",
+      "sha256": "e7bc883f9063053b6462d165460806e0c5ce1b8f52f340459fb2fedbd02df0a2"
+    },
+    "installed": {
+      "id": "org.example.gx.sensor-calibration",
+      "version": "1.0.0",
+      "path": "org.example.gx.sensor-calibration/1.0.0",
+      "sha256": "e7bc883f9063053b6462d165460806e0c5ce1b8f52f340459fb2fedbd02df0a2"
+    }
+  },
+  "repeated_run_id": "gxr_01m8h118775wz23fc0",
+  "repeated_output_sha256": [
+    "be2c25875341ff85a8b72939eb7ab5853c35d33288ae727a314e861a3d7ae53b",
+    "2742cda3aa7408e47d520ce2243b78a864bfdaa27b70231bdead38a3e49fb3fd"
+  ],
+  "discovery": {
+    "provider": "org.example.gx.sensor-calibration@1.0.0",
+    "reference": "sensor-calibration@1",
+    "status": "catalog_only",
+    "installation_status": "installed",
+    "execution_granted": false,
+    "run_id": "gxr_01m8h11gqxk6v9mb9a",
+    "query": "paired voltage"
+  },
+  "wrong_diagnostic": {
+    "id": "missing-paired-reference",
+    "control": "error",
+    "job_id": "gxj_01m8h111pwec77mvbs",
+    "job_status": "FAILED",
+    "input_sha256": {
+      "samples": "2ff80a57aa93951910e57bb17089ae95353f77cfd8e6e16749600032e5208a35"
+    },
+    "parameters": {},
+    "exit_code": 1,
+    "passed": false,
+    "expected_error": "electrode disconnected",
+    "failure": {
+      "failure_class": "adapter_or_protocol",
+      "observed": "nonzero_exit",
+      "summary": "the tool ended with exit code 1"
+    },
+    "stderr_sha256": "b7815eb8f85732b4e8e47a9f1ade927782dc9fb39bdf3da3f26e1e2d033e7531",
+    "terminal_diagnostic": "ValueError: Expected CSV header period,reading_mV,reference_mV"
+  },
+  "rejected": {
+    "candidate": {
+      "id": "org.example.gx.sensor-calibration",
+      "version": "1.0.1",
+      "path": "org.example.gx.sensor-calibration/1.0.1",
+      "sha256": "7a5e8ffc81b9cc7111e65902c2378c61df0b001e2b2522cb4ecf73bc4e31d0da"
+    },
+    "capability": "sensor-calibration@1",
+    "fixtures_sha256": "abbb542bf8d43beb1209b4857dc385c35b5c40d2f9cbd92f72e259d929ab4dbc",
+    "passed": false,
+    "run_id": "gxr_01m8h11c2xznnmz149",
+    "cases": [
+      {
+        "id": "positive-offset-and-balanced-errors",
+        "control": "positive",
+        "job_id": "gxj_01m8h11c3f65a0vc0c",
+        "job_status": "SUCCEEDED",
+        "input_sha256": {
+          "samples": "6d87cd8ada83b2e7d4fd8be6ca2853651b453c2c738dad1b37dd4d6bb5fcd583"
+        },
+        "parameters": {},
+        "exit_code": 0,
+        "output": "calibration.json",
+        "output_sha256": "5e87d373b3d629fd5665a7a05bcb96e83ecf52780fb4c48357cdfe13f9578c0d",
+        "checks": [
+          {
+            "pointer": "/periods/0/n",
+            "expected": 2,
+            "observed": 2,
+            "passed": true
+          },
+          {
+            "pointer": "/periods/0/mean_error",
+            "expected": 4,
+            "observed": 3.0,
+            "passed": false
+          },
+          {
+            "pointer": "/periods/0/mean_absolute_error",
+            "expected": 4,
+            "observed": 3.0,
+            "passed": false
+          },
+          {
+            "pointer": "/periods/0/root_mean_square_error",
+            "expected": 4.123105625617661,
+            "abs_tol": 1e-12,
+            "observed": 3.162277660168379,
+            "passed": false
+          },
+          {
+            "pointer": "/periods/1/mean_error",
+            "expected": 0,
+            "observed": 0.0,
+            "passed": true
+          },
+          {
+            "pointer": "/periods/1/mean_absolute_error",
+            "expected": 1,
+            "observed": 0.0,
+            "passed": false
+          },
+          {
+            "pointer": "/periods/1/root_mean_square_error",
+            "expected": 1,
+            "abs_tol": 1e-12,
+            "observed": 0.0,
+            "passed": false
+          }
+        ],
+        "passed": false
+      },
+      {
+        "id": "negative-offset-and-zero-errors",
+        "control": "negative",
+        "job_id": "gxj_01m8h11cpnra05dsmf",
+        "job_status": "SUCCEEDED",
+        "input_sha256": {
+          "samples": "084dc7425b3f2c89caed08fde3a1e7dfe6ba5b72fc6ff0f267d4695b580ccc2c"
+        },
+        "parameters": {},
+        "exit_code": 0,
+        "output": "calibration.json",
+        "output_sha256": "5e87d373b3d629fd5665a7a05bcb96e83ecf52780fb4c48357cdfe13f9578c0d",
+        "checks": [
+          {
+            "pointer": "/periods/0/n",
+            "expected": 2,
+            "observed": 2,
+            "passed": true
+          },
+          {
+            "pointer": "/periods/0/mean_error",
+            "expected": -3,
+            "observed": 3.0,
+            "passed": false
+          },
+          {
+            "pointer": "/periods/0/mean_absolute_error",
+            "expected": 3,
+            "observed": 3.0,
+            "passed": true
+          },
+          {
+            "pointer": "/periods/0/root_mean_square_error",
+            "expected": 3.1622776601683795,
+            "abs_tol": 1e-12,
+            "observed": 3.162277660168379,
+            "passed": true
+          },
+          {
+            "pointer": "/periods/1/mean_error",
+            "expected": 0,
+            "observed": 0.0,
+            "passed": true
+          },
+          {
+            "pointer": "/periods/1/mean_absolute_error",
+            "expected": 0,
+            "observed": 0.0,
+            "passed": true
+          },
+          {
+            "pointer": "/periods/1/root_mean_square_error",
+            "expected": 0,
+            "observed": 0.0,
+            "passed": true
+          }
+        ],
+        "passed": false
+      },
+      {
+        "id": "missing-paired-reference",
+        "control": "error",
+        "job_id": "gxj_01m8h11d9jbw1ek4a6",
+        "job_status": "SUCCEEDED",
+        "input_sha256": {
+          "samples": "2ff80a57aa93951910e57bb17089ae95353f77cfd8e6e16749600032e5208a35"
+        },
+        "parameters": {},
+        "exit_code": 0,
+        "passed": false,
+        "expected_error": "ValueError: Expected CSV header period,reading_mV,reference_mV",
+        "failure": {},
+        "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "terminal_diagnostic": ""
+      }
+    ],
+    "verified_provider": {
+      "id": "org.example.gx.sensor-calibration",
+      "version": "1.0.1",
+      "sha256": "7a5e8ffc81b9cc7111e65902c2378c61df0b001e2b2522cb4ecf73bc4e31d0da"
+    }
+  }
+}

@@ -22,6 +22,10 @@ def add_commands(commands: argparse._SubParsersAction) -> None:
         source.add_argument("--proposal", metavar="REF", help="Run-owned knowledge Skill proposal artifact")
         action.add_argument("--state", type=Path, help="Existing GX state directory for --proposal")
     install.add_argument("--sha256", required=True)
+    admit = actions.add_parser("admit", help="Install a reviewed local measurement package after its public controls pass")
+    admit.add_argument("source", type=Path, help="Local versioned GX package directory")
+    admit.add_argument("--sha256", required=True, help="Reviewed package digest")
+    admit.add_argument("--fixtures", type=Path, required=True, help="Public numerical controls (gx.plugin-fixtures/1)")
     actions.add_parser("list", help="List operator-approved install records")
     verify = actions.add_parser("verify", help="Load the exact versions and their dependencies")
     verify.add_argument("plugins", nargs="+", metavar="ID@VERSION")
@@ -122,6 +126,10 @@ def run(args):
         result = {"sha256": digest_files(_package_files(args))}
     elif args.action == "install":
         result = _install_files(_package_files(args), args.sha256, root, catalog)
+    elif args.action == "admit":
+        from .admission import admit
+        result = admit(args.source, args.sha256, args.fixtures, root, catalog)
+        failed = not result["passed"]
     elif args.action == "list":
         result = {"plugins": json.loads(catalog.read_bytes()).get("plugins", [])}
     else:

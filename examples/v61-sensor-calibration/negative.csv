@@ -1,0 +1,5 @@
+period,reading_mV,reference_mV
+negative,8,10
+negative,16,20
+zero,10,10
+zero,20,20

@@ -1,0 +1,35 @@
+{
+  "question_sha256": "6f1a00c3a557fdb3df82e47e4c6a59033de7594f171e79bb1fc0c3345cb86d14",
+  "coordinate_sources": [
+    {
+      "entry": "5XG0",
+      "revision": "1.4",
+      "sha256": "a5c0862be0d3b6305db7a493ca5b6cfa0f60c5c8042c8b918c250d0eb207a23f",
+      "coordinate_url": "https://files.rcsb.org/download/5XG0.cif",
+      "metadata_url": "https://data.rcsb.org/rest/v1/core/entry/5XG0",
+      "publication_doi": "10.1038/s41467-017-02255-z",
+      "retrieved_utc": "2026-11-28T10:49Z",
+      "title": "Crystal structure of a novel PET hydrolase from Ideonella sakaiensis 201-F6"
+    },
+    {
+      "entry": "5XJH",
+      "revision": "1.3",
+      "sha256": "4029b247f8e377c1e33176e722d6aaa8c1d146dbabaa09630da7087c486ea3f3",
+      "coordinate_url": "https://files.rcsb.org/download/5XJH.cif",
+      "metadata_url": "https://data.rcsb.org/rest/v1/core/entry/5XJH",
+      "publication_doi": "10.1038/s41467-018-02881-1",
+      "retrieved_utc": "2026-11-28T10:49Z",
+      "title": "Crystal structure of PETase from Ideonella sakaiensis"
+    },
+    {
+      "entry": "6EQE",
+      "revision": "1.4",
+      "sha256": "c7cbe5d225c3afed9e042b040adcc4514157f0ab4b9b2314783e68b6eded29ba",
+      "coordinate_url": "https://files.rcsb.org/download/6EQE.cif",
+      "metadata_url": "https://data.rcsb.org/rest/v1/core/entry/6EQE",
+      "publication_doi": "10.1073/pnas.1718804115",
+      "retrieved_utc": "2026-11-28T10:49Z",
+      "title": "High resolution crystal structure of a polyethylene terephthalate degrading hydrolase from Ideonella sakaiensis"
+    }
+  ]
+}

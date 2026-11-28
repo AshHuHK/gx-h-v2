@@ -1,0 +1,13 @@
+{
+  "baseline": "706b50a",
+  "entry": "gx-p0 research / controlled item/tool/call",
+  "run_id": "gxr_01m8gvs2hkqg8x0wq2",
+  "scope": "module:module_66a4c8d7e3bdcbe4f79f9180a78e737f",
+  "original_open_receipt_sha256": "1585f9bb68b96695587c2e6c45b5c5be2cc11cd852e13c30d333b9b229948995",
+  "upgraded_replay_sha256": "1585f9bb68b96695587c2e6c45b5c5be2cc11cd852e13c30d333b9b229948995",
+  "status": "PARTIAL",
+  "original_report": "gxa_20b8361fee5c8eb6ee0ca77a4749cf5c99a873c417ce7de864ea631b4968ee79",
+  "reports": 1,
+  "wakes": 1,
+  "child_roots": 0
+}

@@ -256,6 +256,32 @@
                       "type": "string",
                       "minLength": 1
                     },
+                    "input_bindings": {
+                      "description": "For a model comparison, register coverage and bind every source role on this output to a distinct visible artifact. The observed comparator is input_role and the sole data_ref. GX freezes content versions at registration.",
+                      "type": "array",
+                      "items": {
+                        "type": "object",
+                        "additionalProperties": false,
+                        "required": ["role", "artifact_ref", "kind"],
+                        "properties": {
+                          "role": {"type": "string"},
+                          "artifact_ref": {"type": "string"},
+                          "kind": {"enum": ["model", "observed", "auxiliary"]}
+                        }
+                      }
+                    },
+                    "coverage": {
+                      "description": "Eligibility of a bound comparison. Freeze the full population size and its scientific scope. Select a same-output count and the minimum fraction of that population required to judge the endpoint.",
+                      "type": "object",
+                      "additionalProperties": false,
+                      "required": ["count_metric_id", "denominator", "scope", "minimum"],
+                      "properties": {
+                        "count_metric_id": {"type": "string"},
+                        "denominator": {"type": "integer"},
+                        "scope": {"type": "string"},
+                        "minimum": {"type": "number"}
+                      }
+                    },
                     "input_role": {
                       "type": "string",
                       "minLength": 1
@@ -948,7 +974,7 @@
             },
             "evaluation": {
               "type": "object", "additionalProperties": false, "required": ["step", "holdout_input"],
-              "description": "Name the evaluation step and separate held-out material slot. Each target commissions a fresh evaluation.",
+              "description": "Name the independent evaluation step and its held-out material. Development computations and modules must keep that material and its derivatives out of their inputs and report handoffs. Read evaluation outputs at the final Lead decision or Join. A fresh evaluation with prior exposure is labelled exploratory.",
               "properties": {"step": {"type": "string"}, "holdout_input": {"type": "string"}}
             },
             "children": {

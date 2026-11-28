@@ -22,7 +22,7 @@ from ..scheduling import dispatch as scheduler, snapshot
 from ..teams import recovery
 from ..teams.service import TeamService, default_lease_seconds
 from . import compute
-from . import harness_policy, profiles, v6_native, v62_native, v621_policy
+from . import harness_policy, profiles, research_closeout, v6_native, v62_native, v621_policy
 from ..orchestration.service import hooks_for_run
 from . import activity, terminal_products, waits
 
@@ -580,6 +580,12 @@ class Roots:
                 params["developerInstructions"] = v62_native.module_instructions(packet)
             elif harness_policy.enabled(packet):
                 params["developerInstructions"] = v6_native.RESEARCH_INSTRUCTIONS
+                if (packet.get("prior_pi_objectives") or packet.get("prior_pi_objectives_count")
+                        or packet.get("withdrawn_goal_passages") or packet.get("withdrawn_goal_passages_count")):
+                    params["developerInstructions"] += (
+                        " Carry prior PI quantitative requirements through format and clarification edits. "
+                        "The full brief omits withdrawn passages from prior objectives and lists withdrawals from the current one. "
+                        "Use the current PI instructions to resolve revisions and report measurements or limitations.")
             else:
                 params["developerInstructions"] = (v6_native.COMPACT_INSTRUCTIONS
                     if packet.get("evidence_policy") == v621_policy.VERSION else v6_native.INSTRUCTIONS)
@@ -1094,7 +1100,7 @@ class Roots:
                     return NO_TOOL_RESPONSE
                 return {"success": False, "contentItems": [{"type": "inputText", "text": ids.canonical_json(out)}]}
             if (p.get("tool") == v6_native.DECIDE and isinstance(out, dict)
-                    and out.get("outcome") == "core_evidence_available"):
+                    and out.get("outcome") in research_closeout.REMINDERS):
                 return {"success": True, "contentItems": [{"type": "inputText", "text": ids.canonical_json(out)}]}
             if p.get("tool") in self.mode.decision_tools:
                 status = "ACCEPTED"
@@ -1122,6 +1128,10 @@ class Roots:
                 suppress = True
                 return NO_TOOL_RESPONSE
             out = {"error": str(exc)}
+            if (isinstance(exc, SchemaInvalid) and p.get("tool") == v62_native.OPEN
+                    and exc.details.get("reason") == "module_call_budget_missing"):
+                status = exc.code
+                out.update(code=exc.code, **exc.details)
             if (isinstance(exc, GxError) and p.get("tool") == v6_native.DECIDE
                     and v621_policy.science_execution(self.conn, self.run_id)):
                 status = exc.code
@@ -1194,7 +1204,14 @@ class Roots:
                     raise ScopeDenied("This local module has no native child delegation")
                 if tool not in {spec["name"] for spec in self._tools_for(parent)}:
                     raise ScopeDenied("the parent root does not expose this tool")
-                return self._read_artifact(parent, args)
+                answer = self._read_artifact(parent, args)
+                if self.mode.decision_root(parent) and harness_policy.current(self.conn, self.run_id):
+                    # This direct child has no Root call row. Preserve the material read
+                    # so a later evaluation can distinguish development exposure.
+                    store.append_event(self.conn, run_id=self.run_id, kind="v6.child.artifact_read", actor=tid,
+                                       subject_kind="artifact", subject_id=args["ref"],
+                                       payload={"thread_id": tid, "turn_id": turn, "call_id": call_id})
+                return answer
             if self.terminal_products:
                 failure = self.terminal_products.replayed_failure(tid, turn, call_id, digest)
                 if failure is not None:

@@ -240,6 +240,10 @@ def expand(conn, run_id, definition, digest, arguments, answer, *, visible_refs=
         reports = {r["module_instance_id"]:r["report_ref"] for r in conn.execute(
             "SELECT module_instance_id,report_ref FROM v62_module_reports WHERE run_id=?", (run_id,))
             if r["report_ref"] in released and (visible_refs is None or r["report_ref"] in visible_refs)}
+    held = None
+    if evaluation := definition.get("evaluation"):
+        from .recipe_holdout import Holdout
+        held = Holdout(conn, bindings[evaluation["holdout_input"]])
     calls, pending = [], []
     # Rounds display chronology; an existing commission is returned without a new open call.
     number = conn.execute("SELECT COALESCE(MAX(round),0)+1 FROM v62_modules WHERE run_id=?", (run_id,)).fetchone()[0]
@@ -268,6 +272,8 @@ def expand(conn, run_id, definition, digest, arguments, answer, *, visible_refs=
                     break
                 selected.append(output["artifact_ref"])
         else:
+            if held:
+                held.require_development(selected)
             if existing:
                 grant = json.loads(existing["grant_json"])
                 if grant.get("commission_inputs", grant["input_refs"]) != selected:

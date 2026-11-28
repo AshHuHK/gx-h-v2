@@ -1,0 +1,19 @@
+{
+  "plugins": [
+    {
+      "id": "org.gx.percentile-comparability",
+      "version": "1.0.0",
+      "sha256": "bf9feb474163e888a26c3565d199b5cfb585abec8a3ba5b871d648f0dd4f979c",
+      "namespace": null,
+      "contributions": {
+        "knowledge_skills": [
+          "percentile-comparability@1"
+        ],
+        "workflows": [],
+        "tools": [],
+        "capabilities": []
+      }
+    }
+  ],
+  "failures": {}
+}

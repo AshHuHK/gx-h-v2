@@ -274,6 +274,17 @@ def page(result):
     else:
         lines.extend([tr("No prospective scientific prediction was registered.", "本题未预先登记科学预测。"), ""])
 
+    evaluations = [job for job in result["jobs"] if job.get("recipe_evaluation")]
+    if evaluations:
+        lines.extend([tr("## Held-out evaluations", "## 留出评估"), ""])
+        for job in evaluations:
+            grade = job["recipe_evaluation"]
+            label = (tr("exploratory", "探索性") if grade["classification"] == "exploratory"
+                     else tr("confirmatory", "验证性"))
+            reasons = ", ".join(grade["reasons"])
+            lines.append(f"- {grade['step']} · {job['job_id']} · {label}" + (f" ({reasons})" if reasons else ""))
+        lines.append("")
+
     actions = result["post_read_actions"]
     if actions:
         lines.extend([tr("## Decisions after reading results", "## 读到结果后的决定"), ""])

@@ -288,6 +288,9 @@ def execute(args):
         from . import capability_views
         with closing(existing_db(directory, readonly=False)) as conn:
             rid = selected_run(conn)["run_id"]
+            if args.refresh:
+                from . import catalog_survey
+                return catalog_survey.sync_inventory(conn, rid, refresh_waits=True)
             if not (args.enable or args.disable):
                 return capability_views.current(conn, rid)
             if args.revision is None or not args.request_id:
@@ -432,6 +435,7 @@ def main(argv=None):
             selection = sub.add_mutually_exclusive_group()
             selection.add_argument("--enable", metavar="METHOD@VERSION")
             selection.add_argument("--disable", metavar="METHOD@VERSION")
+            selection.add_argument("--refresh", action="store_true", help="Deliver installed, authorized methods to matching parked routes")
             sub.add_argument("--provider", help="Installed plugin id@version")
             sub.add_argument("--sha256", help="Expected portable method digest")
             sub.add_argument("--revision", type=int, help="Base revision returned by capabilities")

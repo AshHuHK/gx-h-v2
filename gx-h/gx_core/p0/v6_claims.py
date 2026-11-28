@@ -338,6 +338,9 @@ def stage(conn, run_id, task_id, lease_id, context_ref, payload, *, allowed_refs
     enriched = v62_maturity.enrolled(conn, run_id)
     pins = method_pin = scope_feedback = None
     if 'prediction' in payload:
+        method = prediction.get('method') or {}
+        if ('input_bindings' in method or 'coverage' in method) and not v621_policy.science_execution(conn, run_id):
+            raise SchemaInvalid('Bound comparisons require the current evidence contract.')
         if 'external_endpoint' in payload['prediction']:
             if not v621_policy.live_science(conn, run_id) or payload['prediction'].get('method'):
                 raise SchemaInvalid('External endpoint qualifiers require a current supplied-observation prediction')
@@ -351,7 +354,8 @@ def stage(conn, run_id, task_id, lease_id, context_ref, payload, *, allowed_refs
             payload = {**payload, 'scope': scope_feedback['scope']}
         if v621_policy.current(conn, run_id):
             from . import v622_measurement
-            method_pin = v622_measurement.pin(conn, run_id, payload['prediction'], applicability=payload['scope'])
+            method_pin = v622_measurement.pin(conn, run_id, payload['prediction'], applicability=payload['scope'],
+                                               visible=visible, scope=task['scope'], through=task['event_cursor'])
         else:
             method_pin = v62_maturity.pin_method(conn, run_id, payload['prediction'])
     previous = payload.get('previous_claim_ref')
@@ -389,6 +393,11 @@ def stage(conn, run_id, task_id, lease_id, context_ref, payload, *, allowed_refs
             proposed['maturity_lineage'] = v62_maturity.continuing_lineage(proposed, prior, pins, method_pin)
             usable = any(v62_maturity.qualified_ground(s, proposed, require_acquisition=governed)
                          for s in sources)
+            if not usable and proposed['maturity_lineage']:
+                # The previous assessment already qualified this exact bound model
+                # comparison. Its observed comparator and model have distinct origins.
+                usable = any(r['artifact_ref'] in payload['evidence_refs'] and r.get('measurement', {}).get('input_bindings')
+                             for r in prior['maturity']['results'])
         else:
             usable = any(s['source_class'] in ('computed_result', 'supplied_measurement', 'retrospective_evaluation')
                          for s in sources)

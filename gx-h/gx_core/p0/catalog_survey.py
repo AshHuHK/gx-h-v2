@@ -25,7 +25,12 @@ INSTRUCTION = ("Before deciding, survey this research state with gx_query_catalo
 OPENING_INSTRUCTION = ("Take one overview with gx_query_catalog(kind=all) before your first decision. "
                        "An empty overview is sufficient. After opening_survey_event, choose freely whether "
                        "to search again or act directly on new evidence. Use the question, available inputs "
-                       "and outputs needed for any subsequent searches.")
+                       "and outputs needed for any subsequent searches. When a new question calls for a "
+                       "method, search for applicable Skills, databases, methods and recipes before designing "
+                       "an equivalent procedure. Inspect the exact card's scope, inputs, output_names, limitations "
+                       "and available prior results. Bind an existing recipe or method when it fits. A knowledge_only "
+                       "Skill guides interpretation. A reference_only entry supplies background. If a needed output "
+                       "is missing, identify the gap, then adapt a supported method or request the specific capability.")
 
 
 def _opening_event(conn, rid):
@@ -66,16 +71,23 @@ def inventory_changed(conn, rid):
     return inventory(conn) != _last_inventory(conn, rid)
 
 
-def sync_inventory(conn, rid):
+def sync_inventory(conn, rid, *, refresh_waits=False):
+    from . import capability_wait
     current = inventory(conn)
     previous = _last_inventory(conn, rid)
     if current == previous:
-        return
+        return capability_wait.refresh(conn, rid) if refresh_waits else None
+    # Prepare deployment bytes outside the writer. Record the inventory and its associated
+    # wake atomically so a cold driver cannot mistake a partial refresh for a completed one.
+    if capability_wait.pending(conn, rid):
+        from . import catalog_index
+        catalog_index.installed_methods()
     with store.transaction(conn, transaction_owner="ScientificLead", operation="catalog_update", run_id=rid):
         if _last_inventory(conn, rid) == previous:
             store.append_event(conn, kind=INVENTORY, actor="GX", run_id=rid,
                                subject_kind="research_catalog_inventory", subject_id=rid,
                                payload={"digest": current, "previous_digest": previous})
+        return capability_wait.refresh(conn, rid)
 
 
 def receipt(conn, state_key):

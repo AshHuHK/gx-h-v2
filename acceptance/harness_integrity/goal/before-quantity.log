@@ -1,0 +1,15 @@
+test_exact_pi_wording_survives_two_clarifications_and_selective_withdrawal (acceptance.harness_integrity.goal.test_pi_requirements.PIRequirements.test_exact_pi_wording_survives_two_clarifications_and_selective_withdrawal) ... ERROR
+
+======================================================================
+ERROR: test_exact_pi_wording_survives_two_clarifications_and_selective_withdrawal (acceptance.harness_integrity.goal.test_pi_requirements.PIRequirements.test_exact_pi_wording_survives_two_clarifications_and_selective_withdrawal)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/tmp/gx-goal-integrity-before-706b50a/acceptance/harness_integrity/goal/test_pi_requirements.py", line 77, in test_exact_pi_wording_survives_two_clarifications_and_selective_withdrawal
+    self.assertEqual(packet["prior_pi_objectives"][-1], {"goal_version": 2, "text": retained + " " + removed})
+                     ~~~~~~^^^^^^^^^^^^^^^^^^^^^^^
+KeyError: 'prior_pi_objectives'
+
+----------------------------------------------------------------------
+Ran 1 test in 4.787s
+
+FAILED (errors=1)

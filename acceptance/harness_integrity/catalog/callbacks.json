@@ -1,0 +1,59 @@
+{
+  "transport": "controlled native callbacks",
+  "runs": [
+    {
+      "question": "Are station temperature percentiles comparable across instruments?",
+      "run": "gxr_01m8gw6v7a235vbbpx",
+      "lead_task": "gxt_01m8gw6v9j5a4tpxth",
+      "module_task": "gxt_01m8gw6vd5b8jtq5wk",
+      "matched_by_kind": {
+        "database": 75,
+        "method": 56,
+        "module": 1,
+        "recipe": 3,
+        "research": 54,
+        "skill": 9
+      },
+      "package_sha256": "bf9feb474163e888a26c3565d199b5cfb585abec8a3ba5b871d648f0dd4f979c",
+      "source_sha256": "0b2d5853cb8d43a1ee9d7daab09b233375e977d3aba846d3aeb2465bb5afef6e",
+      "skill": "percentile-comparability@1",
+      "use": "knowledge_only",
+      "execution_granted": false,
+      "required_outputs_missing": [
+        "measured temperature"
+      ],
+      "historical_status": "reference_only",
+      "report_ref": "gxa_874b9eae3341e05d31e44f059afcf45c7ab120bbcfbed96f4339c063c3cd0fec",
+      "lead_wake_event": 38,
+      "finding": "The documented default pools observations across channels. A pooled percentile and each channel's percentile describe different groups. These definitions alone cannot establish a change in an individual sensor's temperature.",
+      "jobs": 0
+    },
+    {
+      "question": "Can pooled and per-channel pressure percentiles be compared?",
+      "run": "gxr_01m8gw6vk8t9v47kax",
+      "lead_task": "gxt_01m8gw6vm7vfm8n3qa",
+      "module_task": "gxt_01m8gw6vpzknvxewtk",
+      "matched_by_kind": {
+        "database": 75,
+        "method": 56,
+        "module": 1,
+        "recipe": 3,
+        "research": 54,
+        "skill": 9
+      },
+      "package_sha256": "bf9feb474163e888a26c3565d199b5cfb585abec8a3ba5b871d648f0dd4f979c",
+      "source_sha256": "0b2d5853cb8d43a1ee9d7daab09b233375e977d3aba846d3aeb2465bb5afef6e",
+      "skill": "percentile-comparability@1",
+      "use": "knowledge_only",
+      "execution_granted": false,
+      "required_outputs_missing": [
+        "measured pressure"
+      ],
+      "historical_status": "reference_only",
+      "report_ref": "gxa_e27dbecf530edae2938ab5513af15c806b4ddec7d8ce765f6d9106071d1be0a3",
+      "lead_wake_event": 38,
+      "finding": "The documented default pools observations across channels. A pooled percentile and each channel's percentile describe different groups. These definitions alone cannot establish a change in an individual sensor's pressure.",
+      "jobs": 0
+    }
+  ]
+}

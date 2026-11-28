@@ -1,0 +1,187 @@
+{
+  "transport": "controlled native callbacks, real local CPU Job",
+  "run_id": "gxr_01m8gvzkj1qq83jwj0",
+  "route": "intent_135400b152d7294dba0fdb53bacfee3e",
+  "before": {
+    "binding_state": "INTENT_UNBOUND",
+    "evidence_refs": [
+      "gxa_01m8gvzkjctvb7cb48"
+    ],
+    "goal_version": 1,
+    "intent": "intent_135400b152d7294dba0fdb53bacfee3e",
+    "last_context_ref": "gxcx_01m8gvzm0nmctx60dc",
+    "phase": "CONVERGED",
+    "question": "Which station is wetter?",
+    "revision": 2
+  },
+  "basis": {
+    "change_key": "1df6b6343e0da15bcc08a532e8348d29af99920da224fd6d91799183b3d1c404",
+    "change_reason": "Hill has 6/10 wet days and Bay has 8/20. Compare rates over the observed periods.",
+    "kind": "same_source_reinterpretation",
+    "locator": "lines 3-6",
+    "original_claim": "Bay has the higher wet-day frequency.",
+    "original_method": "Rank stations by the raw wet-day count.",
+    "prior_decision_ref": "gxa_05870467201ef883d04c958f9e93944bb007df76b1eaabfbf3e6fc400cf60335",
+    "prior_evidence_refs": [
+      "gxa_01m8gvzkjctvb7cb48"
+    ],
+    "prior_revision": 2,
+    "revised_claim": "Hill has the higher wet-day frequency over observed days.",
+    "revised_method": "Divide each wet-day count by its station's observed-day count.",
+    "segment_id": "p2",
+    "source_ref": "gxa_01m8gvzkjctvb7cb48",
+    "source_sha256": "7f17ec3ae1fff782e0e7d8e6777234716867ce534594e1e41dc23cd05d7fbea7",
+    "status": "exploratory",
+    "text_sha256": "b21b761e6a873efacc04833ccf3b427bbd292301852fd394cd90ff20522b2ed4"
+  },
+  "reopened_receipt": {
+    "run_id": "gxr_01m8gvzkj1qq83jwj0",
+    "task_id": "gxt_01m8gvzm7py0tjphzh",
+    "lease_id": "gxl_01m8gvzm7zsayyteb2",
+    "task_status": "ACCEPTED",
+    "decision_ref": "gxa_fe4e80da7745f2bcf3a899cab8c0dd07ce3c422cb285cc4aaa0099305799ff71",
+    "decision_id": "gxa_fe4e80da7745f2bcf3a899cab8c0dd07ce3c422cb285cc4aaa0099305799ff71",
+    "scope": "run",
+    "goal_version": 1,
+    "context_ref": "gxcx_01m8gvzm7p1sgc4xxk",
+    "base": {
+      "version": 2,
+      "sha256": "b237b1a66b65fce6a9327e6b690a1add0f4847fc7239902da95a0084b4e09784"
+    },
+    "result_head": {
+      "version": 3,
+      "sha256": "eec0ec53d7799e50cb240c78a436c3239d9db983b8cfb33796c3ce0a290c3380"
+    },
+    "outcome": "adopted",
+    "draft_sha256": "81af1bf438c944ec2f05ae9fe4940db1c260d4cb87995ef6136a89477129d36c",
+    "resolved_ops": [
+      {
+        "source_index": 0,
+        "op_digest": "478fe64c1f6516bf77d74358f8f8e7d30e2c9bc6be8cf426d5e42c2897f59474",
+        "spec": {
+          "evidence_refs": [
+            "gxa_01m8gvzkjctvb7cb48"
+          ],
+          "intent": "intent_135400b152d7294dba0fdb53bacfee3e",
+          "op": "reopen_intent",
+          "reinterpretation": {
+            "original_claim": "Bay has the higher wet-day frequency.",
+            "original_method": "Rank stations by the raw wet-day count.",
+            "revised_claim": "Hill has the higher wet-day frequency over observed days.",
+            "revised_method": "Divide each wet-day count by its station's observed-day count.",
+            "segment_id": "p2"
+          },
+          "revision": 2
+        },
+        "reopen_basis": {
+          "original_claim": "Bay has the higher wet-day frequency.",
+          "original_method": "Rank stations by the raw wet-day count.",
+          "revised_claim": "Hill has the higher wet-day frequency over observed days.",
+          "revised_method": "Divide each wet-day count by its station's observed-day count.",
+          "segment_id": "p2",
+          "source_ref": "gxa_01m8gvzkjctvb7cb48",
+          "source_sha256": "7f17ec3ae1fff782e0e7d8e6777234716867ce534594e1e41dc23cd05d7fbea7",
+          "locator": "lines 3-6",
+          "text_sha256": "b21b761e6a873efacc04833ccf3b427bbd292301852fd394cd90ff20522b2ed4",
+          "kind": "same_source_reinterpretation",
+          "status": "exploratory",
+          "change_key": "1df6b6343e0da15bcc08a532e8348d29af99920da224fd6d91799183b3d1c404",
+          "prior_revision": 2,
+          "prior_decision_ref": "gxa_05870467201ef883d04c958f9e93944bb007df76b1eaabfbf3e6fc400cf60335",
+          "prior_evidence_refs": [
+            "gxa_01m8gvzkjctvb7cb48"
+          ],
+          "change_reason": "Hill has 6/10 wet days and Bay has 8/20. Compare rates over the observed periods."
+        },
+        "needs_decision": true
+      }
+    ],
+    "aliases": {},
+    "reconsider_when": [
+      {
+        "event": "evidence_added",
+        "subject_ref": "run"
+      },
+      {
+        "event": "budget_changed",
+        "subject_ref": "run"
+      }
+    ],
+    "checkpoint_id": "gxc_01m8gvzm8myx8v7pbr",
+    "dispatches": [],
+    "submission_id": "gxsb_01m8gvzm8mztnrxm04",
+    "claim_revisions": [],
+    "consumed_event_cursor": 44,
+    "normalized_sha256": "1246a266ea95c4846b96af7ac9f586d02970d8cdab15fd09c19a531a13cf6e8d",
+    "event_id": 65
+  },
+  "resettled_receipt": {
+    "run_id": "gxr_01m8gvzkj1qq83jwj0",
+    "task_id": "gxt_01m8gvzm8t79ctt8pr",
+    "lease_id": "gxl_01m8gvzm8ywjj02fsg",
+    "task_status": "ACCEPTED",
+    "decision_ref": "gxa_939630cda65880079ef7acfdb6ca5f959e8d358f5ed3338555a9425088e0f402",
+    "decision_id": "gxa_939630cda65880079ef7acfdb6ca5f959e8d358f5ed3338555a9425088e0f402",
+    "scope": "run",
+    "goal_version": 1,
+    "context_ref": "gxcx_01m8gvzm8t274ej583",
+    "base": {
+      "version": 3,
+      "sha256": "eec0ec53d7799e50cb240c78a436c3239d9db983b8cfb33796c3ce0a290c3380"
+    },
+    "result_head": {
+      "version": 4,
+      "sha256": "a3ea02a22db9c422498e25690c6085cbb82d44a5732ba263e977ab59332e47f5"
+    },
+    "outcome": "adopted",
+    "draft_sha256": "a0769b4b9ab94a00f631e08167b22122e80f39393f771e87eb0c6875c8c01332",
+    "resolved_ops": [
+      {
+        "source_index": 0,
+        "op_digest": "7ce6975adf0d06d546633a030adda8984dfa8e831504c4d4a82ebc84f4d640fe",
+        "spec": {
+          "evidence_refs": [
+            "gxa_01m8gvzkjctvb7cb48"
+          ],
+          "intent": "intent_135400b152d7294dba0fdb53bacfee3e",
+          "op": "converge_intent",
+          "revision": 3
+        }
+      },
+      {
+        "source_index": 1,
+        "op_digest": "e04a9ca26f9b0430df18c604006278058f7875523ace2f59cd388d5103c0d543",
+        "spec": {
+          "intent": "intent_6b349a0388a1b7dcbf9e8232d858f1ba",
+          "op": "open_intent",
+          "question": "Is the seasonal coverage comparable?"
+        },
+        "needs_decision": true
+      }
+    ],
+    "aliases": {
+      "local:season": "intent_6b349a0388a1b7dcbf9e8232d858f1ba"
+    },
+    "reconsider_when": [
+      {
+        "event": "evidence_added",
+        "subject_ref": "run"
+      },
+      {
+        "event": "budget_changed",
+        "subject_ref": "run"
+      }
+    ],
+    "checkpoint_id": "gxc_01m8gvzm9b04pzh450",
+    "dispatches": [],
+    "submission_id": "gxsb_01m8gvzm9c0q2pe59h",
+    "claim_revisions": [],
+    "consumed_event_cursor": 60,
+    "normalized_sha256": "df2b9a4bb8518019046d9f3166896e8428226aede19dcb5fd75ec21ca3eb7d3f",
+    "event_id": 77
+  },
+  "unchanged_job": "gxj_01m8gvzm2eaxv6ha33",
+  "job_result": "gxa_01m8gvzna76mnxfy4h",
+  "reopen_events": 1,
+  "published_claims": []
+}

@@ -1,0 +1,98 @@
+{
+  "run_id": "gxr_01m8gw6h1p6gqrvwr4",
+  "route": "intent_a294d3a6eca074f4942bde2e95e66e1d",
+  "wait": {
+    "kind": "WAITING_CAPABILITY",
+    "intents": [
+      {
+        "intent": "intent_a294d3a6eca074f4942bde2e95e66e1d",
+        "revision": 2,
+        "goal_version": 1,
+        "capability": "instrument-series@1",
+        "pin": {
+          "digest": "35cde3f00476e186b0ca1acdccbbc4841bf001d0e4d8332cc6898dd8f57496d8",
+          "provider": "org.example.instrument-series@1.0.0",
+          "provider_digest": "e1accfd629853216d16084a580114f308c760bc9699117babd3b45e6bc7172e4"
+        },
+        "reason": "Need the versioned gauge summary."
+      }
+    ],
+    "decision_ref": "gxa_f3d9034e530e3d8525261c6e253d9b18a84a28705f3b983bc4e4ecd6cdaabc3e",
+    "continue_with": "gx-p0 capabilities --refresh after installing the requested method"
+  },
+  "idle_invocations": [
+    {
+      "jobs": 0,
+      "host_turns": 0
+    },
+    {
+      "jobs": 0,
+      "host_turns": 0
+    }
+  ],
+  "concurrent_refresh_counts": [
+    0,
+    1,
+    0
+  ],
+  "delivery": {
+    "intent": "intent_a294d3a6eca074f4942bde2e95e66e1d",
+    "revision": 2,
+    "goal_version": 1,
+    "capability": "instrument-series@1",
+    "pin": {
+      "digest": "35cde3f00476e186b0ca1acdccbbc4841bf001d0e4d8332cc6898dd8f57496d8",
+      "provider": "org.example.instrument-series@1.0.0",
+      "provider_digest": "e1accfd629853216d16084a580114f308c760bc9699117babd3b45e6bc7172e4"
+    },
+    "reason": "Need the versioned gauge summary.",
+    "digest": "35cde3f00476e186b0ca1acdccbbc4841bf001d0e4d8332cc6898dd8f57496d8",
+    "provider": "org.example.instrument-series@1.0.0",
+    "provider_digest": "e1accfd629853216d16084a580114f308c760bc9699117babd3b45e6bc7172e4",
+    "status": "selectable",
+    "event_id": 31
+  },
+  "lead_task": "gxt_01m8gw6q9syf45y1d2",
+  "lead_packet_sha256": "8b335320df733827e048591a704e06a378c2bdf4a0192e129c2eaf7885996fc9",
+  "lead_task_count": 2,
+  "jobs": 0,
+  "authorized_active_methods": {},
+  "transport": "scripted native responses, local CLI and package installer",
+  "events": [
+    {
+      "event_id": 14,
+      "kind": "research.catalog.updated",
+      "subject_id": "gxr_01m8gw6h1p6gqrvwr4"
+    },
+    {
+      "event_id": 22,
+      "kind": "v6.route.revised",
+      "subject_id": "intent_a294d3a6eca074f4942bde2e95e66e1d"
+    },
+    {
+      "event_id": 23,
+      "kind": "v6.route.revised",
+      "subject_id": "intent_a294d3a6eca074f4942bde2e95e66e1d"
+    },
+    {
+      "event_id": 29,
+      "kind": "research.catalog.updated",
+      "subject_id": "gxr_01m8gw6h1p6gqrvwr4"
+    },
+    {
+      "event_id": 30,
+      "kind": "research.catalog.updated",
+      "subject_id": "gxr_01m8gw6h1p6gqrvwr4"
+    },
+    {
+      "event_id": 31,
+      "kind": "research.capability.ready",
+      "subject_id": "intent_a294d3a6eca074f4942bde2e95e66e1d"
+    },
+    {
+      "event_id": 38,
+      "kind": "v6.route.revised",
+      "subject_id": "intent_a294d3a6eca074f4942bde2e95e66e1d"
+    }
+  ]
+}

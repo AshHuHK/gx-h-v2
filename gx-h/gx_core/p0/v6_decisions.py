@@ -216,9 +216,11 @@ def prepare(conn, *, run_id, task_id, lease_id, thread_id, turn_id, call_id, dec
             and task["scope"] == "run" and harness_policy.current(conn, run_id)):
         from . import research_closeout
         observed_prompt = research_closeout.observed_prompt(conn, run_id)
+    run_brief = {}
     if task["scope"] == "run":
         from . import catalog_survey
-        catalog_survey.required(conn, json.loads(task["snapshot_json"]))
+        run_brief = json.loads(task["snapshot_json"])
+        catalog_survey.required(conn, run_brief)
     from . import v621_policy, v623_endpoint_use
     execution = v621_policy.science_execution(conn, run_id)
     science = v621_policy.live_science(conn, run_id)
@@ -229,10 +231,12 @@ def prepare(conn, *, run_id, task_id, lease_id, thread_id, turn_id, call_id, dec
         wire = v62_native.evidence_tool(v6_native.DECIDE, v621_policy.VERSION)
         wire_body = wire["inputSchema"]["properties"]["decision"]
         updated = harness_policy.active(conn, run_id)
+        reinterpretation = run_brief.get("harness_policy") == harness_policy.VERSION
         if updated:
             decision = v624_operations.draft_fields(decision)
             from copy import deepcopy
-            wire_body = v6_routes.with_operations(wire_body) if task["scope"] == "run" else deepcopy(wire_body)
+            wire_body = (v6_routes.with_operations(wire_body, reinterpretation=reinterpretation)
+                         if task["scope"] == "run" else deepcopy(wire_body))
             harness_policy.inferable_fields(wire_body)
         issues = [] if updated else None
         try:
@@ -277,7 +281,8 @@ def prepare(conn, *, run_id, task_id, lease_id, thread_id, turn_id, call_id, dec
             delivered = v6_native.acknowledged_brief(conn, root, turn_id)
             decision = v624_comparison.normalize(conn, task, decision, metrics, received,
                                                  packet=delivered[0] if delivered else {}, precise=updated)
-        v6_graph.validate_body(decision, measurement_branch=implicit, lead_routes=updated and task["scope"] == "run")
+        v6_graph.validate_body(decision, measurement_branch=implicit, lead_routes=updated and task["scope"] == "run",
+                               reinterpretation=reinterpretation)
     else:
         v6_graph.validate_body(decision)
         if {"prediction", "reference_refs"}.intersection(decision.get("comparison_plan", {})):

@@ -323,7 +323,9 @@ def availability(conn, reg, through, *, bindings=None):
                     record["sufficient_job_launch_event_id"] = started
 
     if reg.get("method_pin"):
-        if verified and pred["target"] == "analysis":
+        spec = reg["method_pin"].get("measurement_spec", {})
+        bound = spec.get("input_bindings")
+        if not bound and verified and pred["target"] == "analysis":
             from . import v622_sources
             for original, event_id in v622_sources.screening_availability(conn, reg["method_pin"], pubs, bindings):
                 found(original, event_id)
@@ -337,20 +339,26 @@ def availability(conn, reg, through, *, bindings=None):
             AND json_extract(m.admission_json,'$.capability.sha256')=? ORDER BY available"""
         for row in conn.execute(sql, (reg["method_pin"]["output"], through, through, reg["method_pin"]["manifest_sha256"])):
             inputs = json.loads(row["source_inputs"] or "[]")
-            if not any(mats.key(pin["artifact_ref"]) in selected for pin in inputs):
+            if bound:
+                from . import measurement_inputs
+                if not measurement_inputs.same_versions(bound, inputs, chronology=True):
+                    continue
+            elif not any(mats.key(pin["artifact_ref"]) in selected for pin in inputs):
                 continue
             for fact in v62_maturity._historical_facts(conn, row["run_id"], row["ref"], through):
                 if fact["nature"] != v62_maturity.NATURE[pred["target"]] or fact["record_kind"] == "test_fixture":
                     continue
                 reason, reading = v622_measurement.match(conn, reg, fact, chronology_only=True)
                 if not reason and reading:
-                    for pin in reading["material_inputs"]:
-                        found(pin["artifact_ref"], row["available"])
+                    if bound:
+                        found(reg["data"][0]["artifact_ref"], row["available"])
+                    else:
+                        for pin in reading["material_inputs"]:
+                            found(pin["artifact_ref"], row["available"])
         # A complete producer table can determine the registered scalar before the
         # scalar reader runs or any report is delivered. Its bytes stay in their scope.
-        spec = reg["method_pin"].get("measurement_spec", {})
         from .v6_prospective import match_parameters
-        if not spec.get("sufficient_outputs"):
+        if bound or not spec.get("sufficient_outputs"):
             return records
         owner = conn.execute("SELECT run_id FROM events WHERE event_id=?", (reg["event_id"],)).fetchone()
         provider = goal_plugins.method(conn, owner[0], spec["capability"], historical=True) if owner else None

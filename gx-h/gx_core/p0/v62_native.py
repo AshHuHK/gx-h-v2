@@ -38,6 +38,10 @@ def evidence_tool(name, version):
     spec = contracts.native_goal_tool_spec(name)
     spec = deepcopy(spec)
     fields = spec["inputSchema"]["properties"]
+    if name == "gx_stage_claim":
+        method = fields["prediction"]["properties"]["method"]["properties"]
+        method.pop("input_bindings", None)
+        method.pop("coverage", None)
     if name == REPORT:
         fields.pop("pi_dispositions")
     if name == "gx_decide_revision":
@@ -115,6 +119,12 @@ def module_instructions(brief):
     if "gx_read_artifact" in tools:
         instructions.append("Inspect sources through gx_read_artifact. Use operation_key to reuse a completed inspection.")
     if QUERY in tools:
+        if brief.get("harness_policy") == harness_policy.VERSION:
+            instructions.append("For a new method choice, first search your scoped catalog for a reusable Skill, "
+                                "database, method or recipe. Inspect the exact inputs, outputs, limits and "
+                                "provider before adapting one. Cite the source of a knowledge_only procedure and "
+                                "identify missing outputs or reference_only resources in your report. Reuse "
+                                "applicable earlier results when the inputs and method are unchanged.")
         if brief.get("catalog_access") == "public_methods":
             instructions.append("Use gx_query_catalog to survey public method cards. An exact method query returns a citeable source_ref.")
         else:
@@ -207,6 +217,12 @@ def open_tool(brief):
     if not harness_policy.enabled(brief):
         return spec
     fields = dict(spec["inputSchema"]["properties"])
+    if brief.get("explicit_module_calls"):
+        fields["sub_budget"] = {**fields["sub_budget"], "properties": {
+            "api_calls": {"type": "integer", "minimum": 0, "description":
+                "Set the number of native researcher turns. Explicit zero requests a GX handback "
+                "with no researcher turn. A deterministic Job can run via add_node with zero model calls."}},
+            "description": "Include an explicit api_calls allocation in this module's resource ceilings."}
     if brief.get("ad_hoc_delegation"):
         fields["module_id"] = {**fields["module_id"], "description":
             "Installed module identity, or ad_hoc for a researcher with this focus and delivery (version 1)."}
@@ -302,8 +318,11 @@ def authorize_read(conn, row, packet, tool, turn, ref=None):
     grant_tool = "gx_task_context" if tool == research_handoff.HINT and packet.get("researcher_handoff") else tool
     if grant_tool not in set(packet["allowed_tools"]) or grant_tool not in set(grant["tools"]):
         raise ScopeDenied("Tool is outside the module grant")
-    if ref is not None and ref not in v62_modules.visible_refs(conn, instance):
-        raise ScopeDenied("Reference is outside this module's assigned inputs and results")
+    if ref is not None:
+        if ref not in v62_modules.visible_refs(conn, instance):
+            raise ScopeDenied("Reference is outside this module's assigned inputs and results")
+        from . import recipe_holdout
+        recipe_holdout.check_adopted_module(conn, row["run_id"], instance["open_key"], instance["module_instance_id"], [ref])
     return instance
 
 

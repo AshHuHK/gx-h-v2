@@ -1,0 +1,34 @@
+{
+  "schema": "gx.knowledge-skill/1",
+  "reference": "percentile-comparability@1",
+  "category": "quality_control",
+  "title": "Compare reported instrument percentiles",
+  "purpose": "Decide whether two instrument QC reports summarize the same percentile over comparable observations.",
+  "aliases": [
+    "percentile QC",
+    "传感器分位数",
+    "sensor quantiles"
+  ],
+  "inputs": [
+    "report A",
+    "report B",
+    "percentile definition"
+  ],
+  "outputs": [
+    "comparability assessment",
+    "missing metadata"
+  ],
+  "instructions": [
+    "Identify the percentile, measurement unit and observational unit in each report. Convert a quantile fraction to a percentage only when the report identifies the scale.",
+    "Record which observations or axes each summary pools. Flattening a channel-by-time array mixes channels; a separate time percentile for each channel answers a different question.",
+    "Identify the estimator and software version. In NumPy 1.26.4, percentile defaults to linear interpolation. Attribute this default only when the call and version are known; other implementations and explicit methods can differ.",
+    "Report which comparisons the recorded metadata support and which need a denominator, grouping rule, units or estimator. For example, a pooled p95 and a per-channel p95 cannot directly establish a change in an individual sensor."
+  ],
+  "limitations": "This procedure compares reporting conventions. Numerical recomputation needs original readings and an executable method. Device accuracy and acceptance thresholds need independent calibration evidence.",
+  "source": {
+    "origin": "https://github.com/numpy/numpy/blob/v1.26.4/numpy/lib/function_base.py#L3993-L4284",
+    "locator": "NumPy 1.26.4, numpy.percentile docstring, Parameters (q, axis, method) and See Also (quantile).",
+    "sha256": "0b2d5853cb8d43a1ee9d7daab09b233375e977d3aba846d3aeb2465bb5afef6e",
+    "quote": "The\n    default is to compute the percentile(s) along a flattened\n    version of the array."
+  }
+}

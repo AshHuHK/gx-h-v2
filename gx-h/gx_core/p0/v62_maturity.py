@@ -450,6 +450,8 @@ def _results(conn, run, claim, reg, through, *, require_acquisition=False, timel
     seen = set()
     original_facts = set()
     verified_materials = reg.get("material_identity") == "endpoint_verified"
+    spec = (reg.get("method_pin") or {}).get("measurement_spec", {})
+    bound_digests = {p["sha256"] for p in spec.get("input_bindings", ())}
     for eid, item, reason, observed_scope in _published(conn, run, claim["decision_scope"], through):
         if item.get("status") and item["status"] not in ("SUCCEEDED", "REUSED"):
             if _failure_matches(conn, item, data):
@@ -463,7 +465,8 @@ def _results(conn, run, claim, reg, through, *, require_acquisition=False, timel
         fact = v62_outputs.classify(conn, run, ref, scope=observed_scope, through_event=through)
         pins = {p["sha256"] for p in fact.get("data_refs", [])} | {fact["sha256"]}
         matches = sorted(data & pins)
-        if not matches and (bindings is None or not any(p["artifact_ref"] in bindings for p in [fact, *fact.get("data_refs", ())])):
+        if not matches and not bound_digests.intersection(pins) and (
+                bindings is None or not any(p["artifact_ref"] in bindings for p in [fact, *fact.get("data_refs", ())])):
             continue
         identity = ids.sha256_of_obj([fact["sha256"], fact["nature"], fact.get("capability"), fact.get("output_name"),
                                       fact.get("dependencies"), fact.get("unknown_dependencies"),
@@ -511,21 +514,23 @@ def _results(conn, run, claim, reg, through, *, require_acquisition=False, timel
         if fact.get("job_id"):
             launch = conn.execute("SELECT min(event_id) FROM events WHERE subject_id=? AND kind='job.transition' "
                                   "AND new_state='SUBMITTING'", (fact["job_id"],)).fetchone()[0]
+        bound_analysis = bool(reading and reading.get("input_bindings"))
+        insufficient_coverage = bound_analysis and not reading["coverage"]["eligible"]
         exclusion = None
         if fact.get("record_kind") == "test_fixture":
             exclusion = "test_fixture"
         elif (timeline is not None and not fact.get("job_id") and pred["target"] == "experimental_observation" and
               (not v623_chronology.sample_identified(item) or fact.get("record_kind") == "conflicting_acquisition")):
             exclusion = "unknown_first_production"
-        elif (require_acquisition and fact["nature"] in ("observed", "analysis")
+        elif (not bound_analysis and require_acquisition and fact["nature"] in ("observed", "analysis")
               and not fact.get("original_inputs_grounded")):
             exclusion = "missing_original_acquisition"
         elif fact["nature"] != NATURE[pred["target"]]:
             exclusion = "nature_mismatch"
         elif fact["nature"] == "observed" and "model_prediction" in fact.get("upstream_natures", []):
             exclusion = "prediction_ancestry"
-        elif ((require_acquisition and fact["nature"] in ("observed", "analysis") and not fact["applicability_scopes"])
-              or not _applies(fact, claim["scope"])):
+        elif not bound_analysis and ((require_acquisition and fact["nature"] in ("observed", "analysis")
+                                     and not fact["applicability_scopes"]) or not _applies(fact, claim["scope"])):
             exclusion = "out_of_scientific_scope"
         elif first is None:
             exclusion = "unknown_first_production"
@@ -537,6 +542,8 @@ def _results(conn, run, claim, reg, through, *, require_acquisition=False, timel
             exclusion = "unverified_production_order"
         elif fact.get("job_id") and (launch is None or launch <= reg["event_id"]):
             exclusion = "unverified_production_order"
+        elif insufficient_coverage:
+            exclusion = "insufficient_coverage"
         if exclusion:
             gap = {"kind": exclusion, "artifact_ref": ref, "event_id": eid, "nature": fact["nature"]}
             if reg.get("policy"):
@@ -548,7 +555,7 @@ def _results(conn, run, claim, reg, through, *, require_acquisition=False, timel
             if exclusion in ("already_available", "unverified_production_order"):
                 prior_availability = prior_availability or exclusion == "already_available"
                 gap.update(value=value, first_event_id=first, first_bytes_event_id=fact.get("first_event_id"),
-                           launch_event_id=launch, supports=passed)
+                           launch_event_id=launch, supports=None if insufficient_coverage else passed)
             gaps.append(gap)
             continue
         if reg.get("policy"):

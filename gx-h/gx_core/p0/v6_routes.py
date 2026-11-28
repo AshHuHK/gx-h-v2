@@ -6,10 +6,12 @@ on that node across subsequent intent revisions and external Job reconciliation.
 from copy import deepcopy
 import json
 
+from ..domain import ids
 from ..errors import SchemaInvalid, ScopeDenied, StaleRevision
 from ..persistence import store
+from . import capability_wait
 
-OPERATIONS = {"open_intent", "bind_intent", "resolve_intent", "converge_intent", "reopen_intent"}
+OPERATIONS = {"open_intent", "bind_intent", "resolve_intent", "converge_intent", "reopen_intent", "wait_capability"}
 TEXT = {"type": "string", "minLength": 1}
 LIST = {"type": "array", "items": TEXT, "uniqueItems": True, "minItems": 1}
 REVISION = {"type": "integer", "minimum": 1}
@@ -33,10 +35,24 @@ def with_operations(body, *, reinterpretation=False):
         ("reopen_intent", "Reopen this route on new cited evidence or a delivered PI feedback_id.",
          ["revision"], {"revision": REVISION, "evidence_refs": LIST, "feedback_id": TEXT}),
     ]
+    if reinterpretation:
+        specifications.append(("wait_capability", "Park this route until a matching versioned method becomes available "
+                               "within this Goal's method scope. Resume the same route after the catalog change.",
+                               ["revision", "capability", "reason"],
+                               {"revision": REVISION, "capability": TEXT, "reason": TEXT}))
     for op, description, required, fields in specifications:
         if op == "reopen_intent" and reinterpretation:
-            description += (" Or cite an already visible original that this route did not use and explain in "
-                            "the decision rationale which previous conclusion changes and why.")
+            description += (" Or cite a previously visible unused original and explain the changed conclusion. "
+                            "For a previously cited original, provide a passage-specific reinterpretation. "
+                            "The reopened route remains exploratory.")
+            changes = ("segment_id", "original_claim", "revised_claim", "original_method", "revised_method")
+            fields["reinterpretation"] = {
+                "type": "object", "additionalProperties": False, "required": list(changes),
+                "description": ("Identify the exact gx_read_source paragraph or table cell, what you first "
+                                "concluded and now conclude, and what changes in the analysis or comparison. "
+                                "GX infers source_ref when the operation cites one source."),
+                "properties": {"source_ref": TEXT, **{name: TEXT for name in changes}},
+            }
         variants.append({"type": "object", "description": description, "additionalProperties": False,
                          "required": ["op", "intent", *required],
                          "properties": {"op": {"const": op}, "intent": TEXT, **fields}})
@@ -65,6 +81,8 @@ def _module(conn, rid, goal_version, module, route_id):
 def recheck_bindings(conn, request, ops):
     for item in ops:
         spec = item["spec"]
+        if spec["op"] == "wait_capability":
+            capability_wait.prepare(conn, request["run_id"], spec)
         if spec["op"] == "bind_intent" and "module_instance_id" in spec:
             _module(conn, request["run_id"], request["goal_version"], spec["module_instance_id"], spec["intent"])
 
@@ -90,6 +108,38 @@ def _source_identities(conn, rid, refs):
         (json.dumps(sorted(refs)),rid,rid))}
 
 
+def _same_source_change(conn, rid, route, spec, previous_identities):
+    from . import v62_sources
+
+    change = spec["reinterpretation"]
+    references = spec.get("evidence_refs", [])
+    selected = change.get("source_ref")
+    if selected is None and len(references) == 1:
+        selected = references[0]
+    if selected not in references or not _source_identities(conn, rid, [selected]) & previous_identities:
+        raise SchemaInvalid("Identify one source in this reopen operation that the settled route already cited")
+    ref = _evidence_ref(conn, rid, selected)
+    passage = v62_sources.located_passage(conn, rid, ref, change["segment_id"])
+
+    def normalized(name):
+        return " ".join(change[name].split()).casefold().rstrip(" .!?。！？")
+
+    claims = [normalized(name) for name in ("original_claim", "revised_claim")]
+    if claims[0] == claims[1]:
+        raise SchemaInvalid("Describe how the prior claim changes on this passage")
+    methods = [normalized(name) for name in ("original_method", "revised_method")]
+    if methods[0] == methods[1]:
+        raise SchemaInvalid("Identify the change in method, comparison or interpretation of the measurement")
+    key = ids.sha256_of_obj([passage["source_sha256"], passage["segment_id"], passage["text_sha256"], claims, methods])
+    earlier = conn.execute("""SELECT json_extract(payload_json,'$.decision_ref') FROM events
+        WHERE run_id=? AND subject_kind='research_intent' AND subject_id=? AND kind='v6.route.revised'
+          AND json_extract(payload_json,'$.reopen_basis.change_key')=? LIMIT 1""", (rid, route["intent"], key)).fetchone()
+    if earlier:
+        raise SchemaInvalid("This route already reopened on that passage, claim revision and methodological change",
+                            details={"prior_reopen_decision": earlier[0]})
+    return {**change, **passage, "kind": "same_source_reinterpretation", "status": "exploratory", "change_key": key}
+
+
 def _new_basis(conn, request, route, spec):
     from . import harness_policy
     rid, basis = request["run_id"], route["last_context_ref"]
@@ -97,6 +147,8 @@ def _new_basis(conn, request, route, spec):
         raise SchemaInvalid("A reopened route needs evidence received after its settled revision")
     policy = harness_policy.current(conn, rid)
     if feedback := spec.get("feedback_id"):
+        if "reinterpretation" in spec:
+            raise SchemaInvalid("Choose the same-source reinterpretation or the PI feedback as the reopen basis")
         current = conn.execute("SELECT snapshot_json FROM research_contexts WHERE run_id=? AND context_ref=?",
                                (rid, request["context_ref"])).fetchone()
         delivered = next((entry for entry in json.loads(current[0]).get("pi_dialogue", ())
@@ -123,15 +175,17 @@ def _new_basis(conn, request, route, spec):
     cited = _source_identities(conn,rid,references)
     previous_sources = route.get("evidence_refs", [])
     reason = request["decision"]["rationale"]
-    if cited - _source_identities(conn,rid,seen):
-        kind = "new_evidence"
-    elif (cited - _source_identities(conn,rid,previous_sources)
-          and reason.split() != previous["rationale"].split()):
-        kind = "reinterpretation"
+    previous_identities = _source_identities(conn, rid, previous_sources)
+    if "reinterpretation" in spec:
+        basis = _same_source_change(conn, rid, route, spec, previous_identities)
+    elif cited - _source_identities(conn,rid,seen):
+        basis = {"kind": "new_evidence"}
+    elif cited - previous_identities and reason.split() != previous["rationale"].split():
+        basis = {"kind": "reinterpretation"}
     else:
-        raise SchemaInvalid("Cite new evidence or a previously visible source unused by this route, "
-                            "and explain how its interpretation changes the settled conclusion.")
-    return {"kind":kind, "prior_revision":route["revision"], "prior_decision_ref":prior["decision_ref"],
+        raise SchemaInvalid("Cite new evidence or a previously visible unused original with a changed rationale. "
+                            "For a previously cited original, supply a passage-specific reinterpretation.")
+    return {**basis, "prior_revision":route["revision"], "prior_decision_ref":prior["decision_ref"],
             "prior_evidence_refs":previous_sources, "change_reason":reason}
 
 
@@ -176,7 +230,13 @@ def compile_intents(conn, request, graph, ops, aliases):
         if op != "reopen_intent" and route["phase"] != "OPEN":
             raise SchemaInvalid("Reopen the settled route before changing it")
         rev = route["revision"] + 1
-        if op == "bind_intent":
+        if route.get("binding_state") == capability_wait.WAITING:
+            route.pop("capability_wait")
+            route["binding_state"] = "BOUND_EXECUTABLE" if route.get("binding") else "INTENT_UNBOUND"
+        if op == "wait_capability":
+            route["capability_wait"] = capability_wait.prepare(conn, request["run_id"], spec)
+            route["binding_state"] = capability_wait.WAITING
+        elif op == "bind_intent":
             if ("nodes" in spec) == ("module_instance_id" in spec):
                 raise SchemaInvalid("Select one module or a nonempty list of newly declared nodes")
             if "nodes" in spec:
@@ -241,7 +301,7 @@ def require_open(conn, rid, route_intent):
         (rid, route_intent)).fetchone()
     status = json.loads(row[0]) if row else {}
     if (status.get("goal_version") != v621_goal_scope.active(conn, rid)
-            or status.get("op") not in ("open_intent", "bind_intent", "reopen_intent")):
+            or status.get("op") not in ("open_intent", "bind_intent", "reopen_intent", "wait_capability")):
         raise ScopeDenied("This route is settled, absent or belongs to another Goal version")
 
 
@@ -260,7 +320,7 @@ def locally_bound_openings(conn, rid, operations):
             and nodes <= {node for route in routes for node in route.get("nodes", ())})
 
 
-def projection(conn, rid, head=None, *, version=None):
+def projection(conn, rid, head=None, *, version=None, through=None):
     if head is None:
         row = conn.execute("SELECT graph_json FROM v6_graph_versions WHERE run_id=? ORDER BY version DESC LIMIT 1",
                            (rid,)).fetchone()
@@ -275,6 +335,10 @@ def projection(conn, rid, head=None, *, version=None):
         return []
     for route in intents.values():
         route["executions"] = []
+        if route.get("binding_state") == capability_wait.WAITING:
+            if ready := capability_wait.receipt(conn, rid, route, through=through):
+                route["capability_ready"] = ready
+                route["binding_state"] = "CAPABILITY_AVAILABLE"
     # Jobs keep their original graph version and route pin after a rebind. Do not
     # include scoped workers' private Job results in the Run Lead's projection.
     for node in conn.execute("""SELECT node_id,version,job_id,status,result_ref,spec_json FROM v6_nodes

@@ -237,6 +237,9 @@ def change(conn, run_id, *, enable=None, disable=None, provider=None, expected_d
         store.append_event(conn, run_id=run_id, kind=EVENT, actor=actor, subject_kind="capability",
                            subject_id=ref, payload={**answer, "goal_version":status["goal_version"],
                            "enabled":enable, "disabled":disable, "catalog":prior})
+        if enable:
+            from . import capability_wait
+            capability_wait.refresh(conn, run_id)
         if disable:
             from . import v6_jobs
             # Same writer as JobService admission. An admitted Job already owns its ID;

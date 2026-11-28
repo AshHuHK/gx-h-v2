@@ -1,0 +1,42 @@
+usage: gx-p0 [-h]
+             {research,login,login-status,doctor,profiles,plugin,operator,start,status,run,resume,stop,message,conversation,team,observe,assign-material,capabilities}
+             ...
+gx-p0: error: unrecognized arguments: --refresh
+test_wait_install_cold_resume (acceptance.harness_integrity.wait.test_wait.WaterWait.test_wait_install_cold_resume) ... ERROR
+
+======================================================================
+ERROR: test_wait_install_cold_resume (acceptance.harness_integrity.wait.test_wait.WaterWait.test_wait_install_cold_resume)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/tmp/gx-wait-706b50a/acceptance/harness_integrity/wait/test_wait.py", line 79, in test_wait_install_cold_resume
+    route = self.park()
+            ^^^^^^^^^^^
+  File "/tmp/gx-wait-706b50a/acceptance/harness_integrity/wait/test_wait.py", line 68, in park
+    result = s.call(actor, "gx_decide_revision", {"decision": {
+             ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/tmp/gx-wait-706b50a/acceptance/v62a/interleavings_fixture.py", line 198, in call
+    reply = self.roots._call(payload)
+            ^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/tmp/gx-wait-706b50a/gx-h/gx_core/p0/roots.py", line 1160, in _call
+    return callback(self, p)
+           ^^^^^^^^^^^^^^^^^
+  File "/tmp/gx-wait-706b50a/gx-h/gx_core/p0/v6_native.py", line 379, in call
+    return _call(roots, p, original)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/tmp/gx-wait-706b50a/gx-h/gx_core/p0/v6_native.py", line 491, in _call
+    prepared = v6_decisions.prepare(roots.conn, **identity, decision=args["decision"])
+               ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/tmp/gx-wait-706b50a/gx-h/gx_core/p0/v6_decisions.py", line 239, in prepare
+    v6_graph._shape(decision, wire_body, budget_issues=issues)
+  File "/tmp/gx-wait-706b50a/gx-h/gx_core/p0/v6_graph.py", line 72, in _shape
+    _shape(value[name], child, measurement_branch=measurement_branch, path=f"{path}.{name}",
+  File "/tmp/gx-wait-706b50a/gx-h/gx_core/p0/v6_graph.py", line 54, in _shape
+    _shape(item, spec["items"], measurement_branch=measurement_branch, path=f"{path}[{i}]",
+  File "/tmp/gx-wait-706b50a/gx-h/gx_core/p0/v6_graph.py", line 63, in _shape
+    raise reject(f"Unknown graph operation {value.get('op')!r}", field=f"{path}.op")
+gx_core.errors.SchemaInvalid: SCHEMA_INVALID: $.ops[1].op: Unknown graph operation 'wait_capability'
+
+----------------------------------------------------------------------
+Ran 1 test in 1.953s
+
+FAILED (errors=1)

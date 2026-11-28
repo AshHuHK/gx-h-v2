@@ -12,7 +12,8 @@ from types import MappingProxyType
 from typing import Iterable, Mapping
 
 from .. import config
-from .author_api import Contributions, RegistrationContext
+from .author_api import Contributions, RegistrationContext, _copy_schema
+from .knowledge import read_skill
 from .catalog import Catalog, Key, Package, Pin
 from .imports import Source, VerifiedImports, compile_package, namespace_for
 from .manifest import Manifest
@@ -22,9 +23,10 @@ from .manifest import Manifest
 class LoadedPlugin:
     pin: Pin
     manifest: Manifest
-    namespace: str
+    namespace: str | None
     contributions: Contributions
     _files: Mapping[str, bytes]
+    knowledge_skill: Mapping | None = None
 
     def read_file(self, relative_path: str) -> bytes:
         """Access the verified package snapshot, including capability bundle documents."""
@@ -92,6 +94,11 @@ def _register(package: Package, sources: dict[str, Source]) -> LoadedPlugin:
     with _lock:
         if pin in _registered:
             return _registered[pin]
+        if package.manifest.kind == "knowledge":
+            skill = _copy_schema(read_skill(package.files), freeze=True)
+            loaded = LoadedPlugin(pin, package.manifest, None, RegistrationContext().freeze(), package.files, skill)
+            _registered[pin] = loaded
+            return loaded
         if any(name == namespace or name.startswith(prefix) for name in tuple(sys.modules)):
             raise ValueError(f"plugin import namespace {namespace} is already occupied")
         if _imports not in sys.meta_path:
@@ -160,7 +167,7 @@ class _Resolver:
                         raise ValueError(f"expected exact digest {sorted(expected)}, catalog has {pin.digest}")
                     with _lock:
                         accepted = _registered.get(pin)
-                    sources = {} if accepted else compile_package(package)
+                    sources = {} if accepted or package.manifest.kind == "knowledge" else compile_package(package)
                     self.verified[key] = package, sources
                 except Exception as exc:
                     chain = " -> ".join(map(_label, path))

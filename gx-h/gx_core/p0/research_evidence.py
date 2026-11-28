@@ -97,10 +97,14 @@ def _jobs(conn, rid):
                "id": row["capability_id"], "version": row["capability_version"]}),
                "parameters": adm.get("parameters"), "inputs": adm.get("inputs", []), "owner": adm.get("owner"),
                "manifest_sha256": (proof or {}).get("manifest_hash"), "outputs": []}
+        if "recipe_evaluation" in adm:
+            job["recipe_evaluation"] = adm["recipe_evaluation"]
         jobs.append(job)
         for output in completion.get("outputs", []):
             ref = output["artifact_ref"]
             item = _fields(output, "output_name artifact_ref sha256 bytes nature source_inputs")
+            if "recipe_evaluation" in adm:
+                item["recipe_evaluation"] = adm["recipe_evaluation"]
             meta = assets.describe(ref)
             item["location"] = {"namespace": meta["namespace"], "rel_path": meta["rel_path"]}
             metrics = v621_metrics.from_output(conn, rid, ref)
@@ -192,6 +196,11 @@ def evidence(conn, rid, *, through_event=None):
             for result in assessment.get("results", []):
                 observed = result.get("measurement") or external.get((
                     result["artifact_ref"], prediction["registration"].get("measurement_spec_sha256")), {})
+                grade = published.get(result["artifact_ref"], {}).get("recipe_evaluation")
+                if grade:
+                    result["recipe_evaluation"] = grade
+                    if grade["classification"] == "exploratory" and prediction["classification"] == "prospectively_tested":
+                        prediction["classification"] = "contains_retrospective_evidence"
                 result["lead_delivery_event_ids"] = sorted(lead.get(observed.get("metric_ref"), ()))
                 result["unit"] = observed.get("unit") or prediction["prediction"].get("external_endpoint", {}).get("unit")
                 counts = published.get(result["artifact_ref"], {}).get("denominators", {})

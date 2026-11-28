@@ -1,0 +1,46 @@
+{
+  "baseline": "706b50a86545ab3442a4b0459377db21f3ce69e3",
+  "candidate": "5516a626c6358efc134e7f1a92518848ef8c1c98",
+  "case": "acceptance.v623.test_policy_compat.PinnedEvidencePolicy.test_old_wire_contracts_match_pre_update_checkout",
+  "matched_failures": [
+    {
+      "policy": "gx.evidence/6.2",
+      "tool": "gx_decide_revision",
+      "observed_sha256": "4004b6d769ac654f50a6f96b29431c3984791e4d40a9f35012f05e574be0d8c9",
+      "historical_sha256": "56fdc213520d0905fd429223e805ce9414578be217b51ec185e138f553ac3787"
+    },
+    {
+      "policy": "gx.evidence/6.2",
+      "tool": "quick_decision",
+      "observed_sha256": "7f5d78de28530f5ff35908e7bfe9f965d9489d1e3ca45621904c6e2cc9412cba",
+      "historical_sha256": "64b332c69b3da408a2858f49f56877cc80744f6c758febe67e6b4781703c021c"
+    },
+    {
+      "policy": "gx.evidence/6.2.1",
+      "tool": "gx_decide_revision",
+      "observed_sha256": "4004b6d769ac654f50a6f96b29431c3984791e4d40a9f35012f05e574be0d8c9",
+      "historical_sha256": "56fdc213520d0905fd429223e805ce9414578be217b51ec185e138f553ac3787"
+    },
+    {
+      "policy": "gx.evidence/6.2.1",
+      "tool": "quick_decision",
+      "observed_sha256": "7f5d78de28530f5ff35908e7bfe9f965d9489d1e3ca45621904c6e2cc9412cba",
+      "historical_sha256": "64b332c69b3da408a2858f49f56877cc80744f6c758febe67e6b4781703c021c"
+    },
+    {
+      "policy": "gx.evidence/6.2.2",
+      "tool": "gx_decide_revision",
+      "observed_sha256": "4004b6d769ac654f50a6f96b29431c3984791e4d40a9f35012f05e574be0d8c9",
+      "historical_sha256": "56fdc213520d0905fd429223e805ce9414578be217b51ec185e138f553ac3787"
+    },
+    {
+      "policy": "gx.evidence/6.2.2",
+      "tool": "quick_decision",
+      "observed_sha256": "7f5d78de28530f5ff35908e7bfe9f965d9489d1e3ca45621904c6e2cc9412cba",
+      "historical_sha256": "64b332c69b3da408a2858f49f56877cc80744f6c758febe67e6b4781703c021c"
+    }
+  ],
+  "command": "PYTHONPATH=.:gx-h .venv/bin/python -B -m unittest -q acceptance.v623.test_policy_compat",
+  "total_methods_per_version": 3,
+  "failed_methods_per_version": 1
+}

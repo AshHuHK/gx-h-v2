@@ -4,18 +4,26 @@ from functools import lru_cache
 import json
 import re
 import unicodedata
+from typing import NamedTuple
 
 from .. import config
 from ..artifacts import ArtifactService
 from ..capabilities import input_domain, manifest, shipped
 from ..errors import GxError, SchemaInvalid, ScopeDenied
 from ..plugins import goal, loader
+from ..plugins.author_api import _copy_schema
 from . import capability_views, catalog_facts, catalog_resources, catalog_terms, harness_policy, intent, method_health, module_methods, v62_catalog
+
+
+class _InstalledCatalog(NamedTuple):
+    methods: tuple
+    unavailable: tuple
+    skills: tuple
 
 
 def installed_methods():
     """Return verified public method declarations. A changed install catalogue invalidates the snapshot."""
-    return _snapshot()[0]
+    return _snapshot().methods
 
 
 def _snapshot():
@@ -31,6 +39,7 @@ def _installed(root, directory, revisions):
     unavailable = ["@".join(key) for key in packages.failures]
     builtins = {c["capability_version"]: c for c in v62_catalog._release_method_cards(unavailable=unavailable, with_dependencies=True)}
     rows = []
+    skills = []
     provided = set()
     local_terms, translations = catalog_terms.declarations(packages.plugins.values(), unavailable)
     for package in packages.plugins.values():
@@ -39,6 +48,10 @@ def _installed(root, directory, revisions):
         aliases = [t.strip() for t in labels.get("gx_catalog_aliases", "").split(",") if t.strip()]
         declared_kind = labels.get("gx_catalog_kind")
         provider = package.pin.id + "@" + package.pin.version
+        if package.knowledge_skill:
+            card = _copy_schema(package.knowledge_skill, freeze=False)
+            skills.append(dict(card, provider=provider, digest=package.pin.digest, kind="skill",
+                               status="available", use="knowledge_only", execution_granted=False))
         for cap, ref in goal._methods(package).items():
             if cap == ref:
                 if cap not in builtins or (package.contributions.workflows and cap not in package.contributions.goal_methods):
@@ -67,7 +80,8 @@ def _installed(root, directory, revisions):
             provided.add(cap)
     rows.extend(dict(card, provider=None, collections=[], aliases=[])
                 for cap, card in builtins.items() if cap not in provided)
-    return tuple(sorted(rows, key=lambda row: (row["capability_version"], row["provider"] or ""))), tuple(unavailable)
+    methods = sorted(rows, key=lambda row: (row["capability_version"], row["provider"] or ""))
+    return _InstalledCatalog(tuple(methods), tuple(unavailable), tuple(skills))
 
 
 # Aliases describe concepts; they never select a method or confer an execution grant.
@@ -295,6 +309,8 @@ def query(conn, run_id, brief, args, inputs):
     if kind in ("all", "method", "research", "database"):
         rows.extend(row for row in _method_rows(conn, run_id, brief, inputs, active)
                     if kind == "all" or kind in row["_kinds"])
+    if kind in ("all", "skill") and inputs.get("harness_policy") == harness_policy.VERSION:
+        rows.extend(_snapshot().skills)
     for resource_kind in ("skill", "recipe", "research", "database"):
         if kind in ("all", resource_kind):
             records = catalog_resources.rows_for_kind(conn, run_id, brief, resource_kind,
@@ -379,7 +395,7 @@ def query(conn, run_id, brief, args, inputs):
         supplied = {_fold(v) for name, aliases in outputs.items() for v in (name, *aliases) if isinstance(v, str)}
         missing = [v for v in required if _fold(v) not in supplied]
         summary = {key: row[key] for key in ("reference", "kind", "category", "status", "digest", "provider",
-                    "capability_version", "cost_class", "module_id", "version", "canonical_method_id", "domain") if key in row}
+                    "capability_version", "cost_class", "module_id", "version", "canonical_method_id", "domain", "use") if key in row}
         summary.update(purpose=str(row.get("purpose", ""))[:210], input_roles=_input_roles(row),
                        output_names=list(outputs), execution_granted=row.get("execution_granted", row["status"] == "available"))
         summary["match_reason"] = ("exact reference" if exact else ", ".join(f"{term}: {field}" for term, field in matches.items())[:130]
@@ -413,10 +429,13 @@ def query(conn, run_id, brief, args, inputs):
                 item["capability_facts"] = catalog_facts.project(conn, row, seen, envs)
     response = {**revision, "kind": kind, "items": [item for _, item, _ in page], "total": len(results),
                 "next_offset": end if end < len(results) else None}
+    if kind == "all" and inputs.get("harness_policy") == harness_policy.VERSION:
+        counts = Counter(name for _, _, row in results for name in row.get("_kinds", (row["kind"],)))
+        response["matched_by_kind"] = {name: counts[name] for name in sorted(kinds - {"all"})}
     if unavailable_assets:
         response["unavailable_asset_metadata"] = unavailable_assets
-    if scope == "run" and kind in ("all", "method", "research", "database"):
-        unavailable = _snapshot()[1]
+    if scope == "run" and kind in ("all", "method", "research", "database", "skill"):
+        unavailable = _snapshot().unavailable
         if unavailable:
             response["unavailable_installed_metadata"] = list(unavailable)
     return response

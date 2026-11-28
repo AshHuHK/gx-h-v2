@@ -1,0 +1,17 @@
+test_existing_pi_subquestion_keeps_identity_when_a_route_reuses_its_name (__main__.GoalCarry.test_existing_pi_subquestion_keeps_identity_when_a_route_reuses_its_name) ... FAIL
+
+======================================================================
+FAIL: test_existing_pi_subquestion_keeps_identity_when_a_route_reuses_its_name (__main__.GoalCarry.test_existing_pi_subquestion_keeps_identity_when_a_route_reuses_its_name)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/tmp/gx-goal-integrity-706b50a/acceptance/harness_integrity/goal/test_goal_carry.py", line 108, in test_existing_pi_subquestion_keeps_identity_when_a_route_reuses_its_name
+    self.assertEqual(s.brief(lead)["core_materials"][0]["question_id"], declared)
+AssertionError: 'intent_cf53dc124f922dac20eaff0042e8efd9' != 'q_0ffd2d5198ae73c3330dc07cebc7e4a4'
+- intent_cf53dc124f922dac20eaff0042e8efd9
++ q_0ffd2d5198ae73c3330dc07cebc7e4a4
+
+
+----------------------------------------------------------------------
+Ran 1 test in 1.655s
+
+FAILED (failures=1)

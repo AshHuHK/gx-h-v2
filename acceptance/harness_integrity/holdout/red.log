@@ -1,0 +1,75 @@
+test_cold_read_history_and_source_byte_reuse (acceptance.harness_integrity.holdout.test_holdout.RainfallHoldout.test_cold_read_history_and_source_byte_reuse) ...
+  test_cold_read_history_and_source_byte_reuse (acceptance.harness_integrity.holdout.test_holdout.RainfallHoldout.test_cold_read_history_and_source_byte_reuse) (condition='clean') ... FAIL
+  test_cold_read_history_and_source_byte_reuse (acceptance.harness_integrity.holdout.test_holdout.RainfallHoldout.test_cold_read_history_and_source_byte_reuse) (condition='read') ... FAIL
+  test_cold_read_history_and_source_byte_reuse (acceptance.harness_integrity.holdout.test_holdout.RainfallHoldout.test_cold_read_history_and_source_byte_reuse) (condition='repeat') ... FAIL
+test_legacy_macro_is_validated_again_when_bound (acceptance.harness_integrity.holdout.test_holdout.RainfallHoldout.test_legacy_macro_is_validated_again_when_bound) ... FAIL
+test_save_rejects_external_report_citing_held_material (acceptance.harness_integrity.holdout.test_holdout.RainfallHoldout.test_save_rejects_external_report_citing_held_material) ... FAIL
+test_save_rejects_module_with_evaluation_output (acceptance.harness_integrity.holdout.test_holdout.RainfallHoldout.test_save_rejects_module_with_evaluation_output) ... FAIL
+test_save_rejects_module_with_held_input (acceptance.harness_integrity.holdout.test_holdout.RainfallHoldout.test_save_rejects_module_with_held_input) ... FAIL
+
+======================================================================
+FAIL: test_cold_read_history_and_source_byte_reuse (acceptance.harness_integrity.holdout.test_holdout.RainfallHoldout.test_cold_read_history_and_source_byte_reuse) (condition='clean')
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/tmp/gx-holdout-red-706b50a/acceptance/harness_integrity/holdout/test_holdout.py", line 170, in test_cold_read_history_and_source_byte_reuse
+    self.assertEqual(first["evaluation"].get("classification"), expected, first["evaluation"])
+AssertionError: None != 'confirmatory' : {'holdout_input': 'holdout', 'step': 'evaluate', 'material_history': 'differs_from_source_evaluation'}
+
+======================================================================
+FAIL: test_cold_read_history_and_source_byte_reuse (acceptance.harness_integrity.holdout.test_holdout.RainfallHoldout.test_cold_read_history_and_source_byte_reuse) (condition='read')
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/tmp/gx-holdout-red-706b50a/acceptance/harness_integrity/holdout/test_holdout.py", line 170, in test_cold_read_history_and_source_byte_reuse
+    self.assertEqual(first["evaluation"].get("classification"), expected, first["evaluation"])
+AssertionError: None != 'exploratory' : {'holdout_input': 'holdout', 'step': 'evaluate', 'material_history': 'differs_from_source_evaluation'}
+
+======================================================================
+FAIL: test_cold_read_history_and_source_byte_reuse (acceptance.harness_integrity.holdout.test_holdout.RainfallHoldout.test_cold_read_history_and_source_byte_reuse) (condition='repeat')
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/tmp/gx-holdout-red-706b50a/acceptance/harness_integrity/holdout/test_holdout.py", line 170, in test_cold_read_history_and_source_byte_reuse
+    self.assertEqual(first["evaluation"].get("classification"), expected, first["evaluation"])
+AssertionError: None != 'exploratory' : {'holdout_input': 'holdout', 'step': 'evaluate', 'material_history': 'same_as_source_evaluation'}
+
+======================================================================
+FAIL: test_legacy_macro_is_validated_again_when_bound (acceptance.harness_integrity.holdout.test_holdout.RainfallHoldout.test_legacy_macro_is_validated_again_when_bound)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/tmp/gx-holdout-red-706b50a/acceptance/harness_integrity/holdout/test_holdout.py", line 155, in test_legacy_macro_is_validated_again_when_bound
+    with self.assertRaisesRegex(SchemaInvalid, "(?i)holdout|held.out"):
+AssertionError: SchemaInvalid not raised
+
+======================================================================
+FAIL: test_save_rejects_external_report_citing_held_material (acceptance.harness_integrity.holdout.test_holdout.RainfallHoldout.test_save_rejects_external_report_citing_held_material)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/tmp/gx-holdout-red-706b50a/acceptance/harness_integrity/holdout/test_holdout.py", line 133, in test_save_rejects_external_report_citing_held_material
+    self.assert_rejected_save("cited-report")
+  File "/tmp/gx-holdout-red-706b50a/acceptance/harness_integrity/holdout/test_holdout.py", line 122, in assert_rejected_save
+    with self.assertRaisesRegex(SchemaInvalid, "(?i)holdout|held.out"):
+AssertionError: SchemaInvalid not raised
+
+======================================================================
+FAIL: test_save_rejects_module_with_evaluation_output (acceptance.harness_integrity.holdout.test_holdout.RainfallHoldout.test_save_rejects_module_with_evaluation_output)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/tmp/gx-holdout-red-706b50a/acceptance/harness_integrity/holdout/test_holdout.py", line 130, in test_save_rejects_module_with_evaluation_output
+    self.assert_rejected_save("evaluation-output")
+  File "/tmp/gx-holdout-red-706b50a/acceptance/harness_integrity/holdout/test_holdout.py", line 122, in assert_rejected_save
+    with self.assertRaisesRegex(SchemaInvalid, "(?i)holdout|held.out"):
+AssertionError: SchemaInvalid not raised
+
+======================================================================
+FAIL: test_save_rejects_module_with_held_input (acceptance.harness_integrity.holdout.test_holdout.RainfallHoldout.test_save_rejects_module_with_held_input)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/tmp/gx-holdout-red-706b50a/acceptance/harness_integrity/holdout/test_holdout.py", line 127, in test_save_rejects_module_with_held_input
+    self.assert_rejected_save("direct")
+  File "/tmp/gx-holdout-red-706b50a/acceptance/harness_integrity/holdout/test_holdout.py", line 122, in assert_rejected_save
+    with self.assertRaisesRegex(SchemaInvalid, "(?i)holdout|held.out"):
+AssertionError: SchemaInvalid not raised
+
+----------------------------------------------------------------------
+Ran 5 tests in 36.366s
+
+FAILED (failures=7)

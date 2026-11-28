@@ -9,10 +9,14 @@ def _key(brief, kind, value):
     return "q_" + ids.sha256_of_obj([brief["run_id"], brief["goal_version"], kind, value])[:32]
 
 
+def goal_question_id(rid, version):
+    return _key({"run_id": rid, "goal_version": version}, "goal", "goal")
+
+
 class Questions:
     def __init__(self, brief):
         self.brief = brief
-        self.root = _key(brief, "goal", "goal")
+        self.root = goal_question_id(brief["run_id"], brief["goal_version"])
         self.labels = {self.root: brief["goal"]}
         for route in brief.get("research_intents", ()):
             self.labels[route["intent"]] = route["question"]

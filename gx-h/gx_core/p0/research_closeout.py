@@ -4,14 +4,15 @@ import json
 from ..domain import ids
 from ..errors import SchemaInvalid, ScopeDenied
 from ..persistence import store
-from . import harness_policy
-from .research_questions import Questions
+from . import harness_policy, intent
+from .research_questions import Questions, goal_question_id
 
 
 LINK = "gx_link_core_material"
 LINKED = "research.close.material_linked"
 PROMPT = "research.close.material_prompt"
 SIGNED = "research.close.pi_signed"
+REMINDERS = {"core_evidence_available", "pi_commitments_available"}
 TEXT = {"type": "string", "minLength": 1}
 
 
@@ -119,7 +120,7 @@ def nominate(conn, task, actor, payload):
                             (rid, LINKED, key)).fetchone()
     answer = {key:payload[key] for key in ("question", "ref")}
     if "question_id" in payload:
-        answer.update(question_id=payload["question_id"], goal_version=payload["goal_version"])
+        answer.update(material_id="core_" + key, question_id=payload["question_id"], goal_version=payload["goal_version"])
     if recorded:
         return dict(answer, event_id=recorded[0])
     eid = store.append_event(conn, run_id=rid, kind=LINKED, actor=actor, subject_kind="core_material",
@@ -138,18 +139,115 @@ def _fetch_jobs(conn, rid, candidates_ref, identifiers):
                         (rid, candidates_ref, json.dumps(identifiers)))
 
 
-def _designated(conn, rid, version, visible, files, terms, *, through=None, viewer="run", questions=None):
+def _pi_materials(rid, files, terms):
+    for entry in terms.get("core_materials", ()):
+        for file in files:
+            if file.get("role") == entry["role"]:
+                item = {"question": "goal", **entry, "ref": file["artifact_ref"], "linked_by": "PI"}
+                yield {**item, "material_id": "core_" + ids.sha256_of_obj([rid, item])}
+
+
+def _withdrawals(conn, rid):
+    return [item["value"] for item in intent.active_items(conn, rid, "goal_withdrawal").values()]
+
+
+def validate_withdrawals(conn, rid, edits):
+    """Resolve each operator withdrawal to an actual declaration in this Run."""
+    changes = [edit["new_value"] for edit in edits
+               if edit["item_type"] == "goal_withdrawal" and edit["new_value"] is not None]
+    if not changes:
+        return
+    inputs = _inputs(conn, rid)
+    terms = inputs["inputs"]["p0_spec"].get("closing_terms", {})
+    materials = {m["material_id"] for m in _pi_materials(rid, inputs["files"], terms)}
+    materials.update("core_" + row[0] for row in conn.execute(
+        "SELECT subject_id FROM events WHERE run_id=? AND kind=?", (rid, LINKED)))
+    for change in changes:
+        if "material_id" in change:
+            if change["material_id"] not in materials:
+                raise SchemaInvalid("Select a core material_id from this Run.")
+        else:
+            current = conn.execute("SELECT goal_version FROM v6_goals WHERE run_id=?", (rid,)).fetchone()[0]
+            if not _opening_version(conn, rid, current) <= change["goal_version"] <= current:
+                raise SchemaInvalid("Select a PI objective revision from this Run.")
+            text = intent.read_item(conn, rid, "objective", change["goal_version"])["value"]
+            quote = change["quote"]
+            if quote not in text or text.find(quote) != text.rfind(quote):
+                raise SchemaInvalid("Quote one unique passage of the specified PI objective.")
+
+
+def _opening_version(conn, rid, version):
     if version == 1:
-        for item in terms.get("core_materials", []):
-            for file in files:
-                if file.get("role") == item["role"] and file.get("artifact_ref") in visible:
-                    yield {"question":"goal", **item, "ref":file["artifact_ref"], "linked_by":"PI"}
-    for row in _events(conn, rid, LINKED):
+        return 1
+    # Intent versions may have been inherited from the workspace at admission.
+    first = conn.execute("""SELECT json_extract(i.value,'$.version') FROM events e,
+        json_each(e.payload_json,'$.items') i WHERE e.run_id=? AND e.kind='v6.intent.changed'
+        AND json_extract(i.value,'$.item_id')='objective' ORDER BY e.event_id LIMIT 1""", (rid,)).fetchone()
+    return first[0] - 1 if first else version
+
+
+def _remaining_text(text, quotes):
+    """Remove the union of withdrawn passages while preserving the original wording between them."""
+    cursor = 0
+    remaining = []
+    for start, end in sorted((text.index(q), text.index(q) + len(q)) for q in quotes):
+        if start > cursor:
+            remaining.append(text[cursor:start])
+        cursor = max(cursor, end)
+    remaining.append(text[cursor:])
+    return " […] ".join(piece for piece in remaining if piece.strip())
+
+
+def _prior_instructions(conn, brief, opening_version, withdrawals):
+    """Keep verbatim PI instructions for the Lead; GX does not infer thresholds from numbers in prose."""
+    rid, version = brief["run_id"], brief["goal_version"]
+    if version <= 1:
+        return []
+    rows = conn.execute("""SELECT version,value_json FROM p0_intent_versions WHERE run_id=?
+        AND item_id='objective' AND version>=? AND version<? ORDER BY version""", (rid, opening_version, version))
+    history = []
+    for number, value in rows:
+        words = json.loads(value)
+        revoked = [w["quote"] for w in withdrawals if w.get("goal_version") == number]
+        if retained := _remaining_text(words, revoked):
+            history.append({"goal_version": number, "text": retained})
+    return history
+
+
+def _designated(conn, rid, version, visible, files, terms, *, through=None, viewer="run", questions=None,
+                origin=None, withdrawn=()):
+    carry = origin is not None
+    if version == 1 or carry:
+        for item in _pi_materials(rid, files, terms):
+            if item["ref"] not in visible or item["material_id"] in withdrawn:
+                continue
+            if carry and item["question"].strip() in ("goal", origin.brief["goal"].strip()):
+                item.update(question="goal", question_id=questions.root)
+            elif carry:
+                # A PI subquestion authored at admission cannot acquire a newly
+                # commissioned route solely because their display text coincides.
+                item = origin.designate(item)
+            if carry and origin.brief["goal_version"] < version:
+                item["origin_goal_version"] = origin.brief["goal_version"]
+            if not carry:
+                item.pop("material_id")
+            yield item
+    for row in conn.execute("SELECT event_id,subject_id,payload_json FROM events WHERE run_id=? AND kind=? "
+                            "ORDER BY event_id", (rid, LINKED)):
         if through is not None and row["event_id"] > through:
             break
         item = json.loads(row["payload_json"])
-        if item["goal_version"] != version:
+        linked_version = item["goal_version"]
+        if linked_version > version or (linked_version != version and not carry):
             continue
+        if carry:
+            item["material_id"] = "core_" + row["subject_id"]
+            if item["material_id"] in withdrawn:
+                continue
+            if linked_version != version:
+                item["origin_goal_version"] = linked_version
+                if item.get("question_id") == goal_question_id(rid, linked_version):
+                    item.update(question="goal", question_id=questions.root)
         if viewer != "run" and item["scope"] != viewer:
             if (item["scope"] != "run" or item["ref"] not in visible or questions is None
                     or item.get("question_id") not in questions.labels):
@@ -179,11 +277,21 @@ def _frozen(conn, task):
     return json.loads(row[0])
 
 
-def _collect(conn, brief, visible, files, terms, *, through=None):
+def _collect(conn, brief, visible, files, grant, *, origin=None, withdrawals=(), through=None):
     index = Questions(brief)
     rid, version = brief["run_id"], brief["goal_version"]
-    designated = _designated(conn, rid, version, visible, files, terms, through=through, viewer=brief["scope"], questions=index)
-    items = [index.designate(item) for item in designated]
+    withdrawn = {w["material_id"] for w in withdrawals if "material_id" in w}
+    designated = _designated(conn, rid, version, visible, files, grant.get("closing_terms", {}),
+                             through=through, viewer=brief["scope"], questions=index, origin=origin,
+                             withdrawn=withdrawn)
+    items = []
+    for item in designated:
+        if "origin_goal_version" in item:
+            outstanding = _state(conn, brief, item, visible)
+            if not outstanding:
+                continue
+            item["_outstanding"] = outstanding
+        items.append(index.designate(item))
     for join in brief.get("research_joins", ()):
         qid = index.joins[join["key"]]
         for port in (join.get("outcome") or {}).get("ports", ()):
@@ -194,17 +302,28 @@ def _collect(conn, brief, visible, files, terms, *, through=None):
     return index, items
 
 
+def _pi_scope(conn, brief, grant):
+    if brief.get("harness_policy") != harness_policy.VERSION:
+        return None, ()
+    rid = brief["run_id"]
+    origin = Questions({"run_id": rid, "goal_version": _opening_version(conn, rid, brief["goal_version"]),
+                        "goal": grant["objective"]})
+    return origin, _withdrawals(conn, rid)
+
+
 def _materials_for(conn, task, brief, visible):
     inputs = _inputs(conn, task["run_id"])
-    terms = inputs["inputs"]["p0_spec"].get("closing_terms", {})
-    return _collect(conn, brief, visible, inputs["files"], terms)
+    grant = inputs["inputs"]["p0_spec"]
+    origin, withdrawals = _pi_scope(conn, brief, grant)
+    return _collect(conn, brief, visible, inputs["files"], grant, origin=origin, withdrawals=withdrawals)
 
 
 def owned_materials(conn, task, visible):
     return _materials_for(conn, task, _frozen(conn, task), visible)[1]
 
 
-def attach(conn, brief, files, terms, cursor):
+def attach(conn, brief, files, grant, cursor):
+    terms = grant.get("closing_terms", {})
     visible = set(brief["evidence_refs"])
     if brief.get("harness_policy") != harness_policy.VERSION:
         items = _designated(conn, brief["run_id"], brief["goal_version"], visible, files, terms, through=cursor)
@@ -213,15 +332,25 @@ def attach(conn, brief, files, terms, cursor):
         if core:
             brief["core_materials"] = core
         return
-    index, items = _collect(conn, brief, visible, files, terms, through=cursor)
+    origin, withdrawals = _pi_scope(conn, brief, grant)
+    index, items = _collect(conn, brief, visible, files, grant, origin=origin, withdrawals=withdrawals, through=cursor)
+    current_withdrawals = [w["quote"] for w in withdrawals if w.get("goal_version") == brief["goal_version"]]
+    if current_withdrawals:
+        brief["withdrawn_goal_passages"] = current_withdrawals
+    if history := _prior_instructions(conn, brief, origin.brief["goal_version"], withdrawals):
+        brief["prior_pi_objectives"] = history
+    if commitments := intent.active_items(conn, brief["run_id"], "quantitative_commitment"):
+        brief["quantitative_commitments"] = [
+            {"item_id": key, "version": item["version"], "text": item["value"]}
+            for key, item in commitments.items()]
     for join in brief.get("research_joins", ()):
         join["question_id"] = index.joins[join["key"]]
     for item in items:
-        state = _state(conn, brief, item, visible)
+        state = item.get("_outstanding") or _state(conn, brief, item, visible)
         item["state"] = state[0] if state else "inspected"
     if items:
         brief["core_materials"] = [{k:item[k] for k in (
-            "question","question_id","goal_version","ref","role","reason","linked_by","segment_id","candidate_id","state","query_record")
+            "question","question_id","goal_version","origin_goal_version","material_id","ref","role","reason","linked_by","segment_id","candidate_id","state","query_record")
             if k in item} for item in items]
 
 
@@ -339,6 +468,12 @@ def observed_prompt(conn, rid):
 
 def _advice(payload, event_id):
     materials = payload["materials"]
+    commitments = payload.get("quantitative_commitments", [])
+    if commitments:
+        return {**payload, "outcome": "core_evidence_available" if materials else "pi_commitments_available",
+                "materials": materials[:6], "material_count": len(materials), "event_id": event_id,
+                "quantitative_commitments": commitments[:6], "commitment_count": len(commitments),
+                "next": "Address the PI's quantitative requests with the available evidence or explain the remaining limitations."}
     return {**payload, "outcome":"core_evidence_available", "materials":materials[:6],
             "material_count":len(materials), "event_id":event_id,
             "next":"Inspect a relevant original, use equivalent evidence, or submit your closing decision with the remaining limitation."}
@@ -353,7 +488,8 @@ def maybe_prompt(conn, task, decision, *, already_observed=None):
     question = decision["ops"][0].get("core_question", "goal")
     visible = set(json.loads(task["visible_refs_json"]))
     items = {}
-    index, nominations = _materials_for(conn, task, _frozen(conn, task), visible)
+    brief = _frozen(conn, task)
+    index, nominations = _materials_for(conn, task, brief, visible)
     current = harness_policy.current(conn, rid)
     qid = index.lookup(question) if current else None
     if existing:
@@ -368,12 +504,13 @@ def maybe_prompt(conn, task, decision, *, already_observed=None):
         if not current and item["question"] != question and not (
                 question == "goal" and item["linked_by"].startswith("join:") and item["question"] == index.brief["goal"]):
             continue
-        if result := _state(conn, task, item, visible):
+        if result := item.get("_outstanding") or _state(conn, task, item, visible):
             state, ref = result
             identity = (ref, item.get("segment_id"), item.get("candidate_id"))
             items[identity] = {"ref":ref, "state":state, "linked_by":item["linked_by"],
-                               **{k:item[k] for k in ("reason","segment_id","candidate_id","fetch_job","query_record") if k in item}}
-    if not items:
+                               **{k:item[k] for k in ("material_id","reason","segment_id","candidate_id","fetch_job","query_record") if k in item}}
+    commitments = brief.get("quantitative_commitments", []) if current and qid == index.root else []
+    if not items and not commitments:
         return None
     rank = {"report_delivered_unread":0, "acquired_unread":1, "fetch_failed":2, "query_incomplete":2,
             "upstream_claims_fetchable":3, "candidate_listed":4}
@@ -381,6 +518,8 @@ def maybe_prompt(conn, task, decision, *, already_observed=None):
     identity = {"question":question}
     if current:
         identity.update(question_id=qid, goal_version=task["goal_version"])
+    if commitments:
+        identity["quantitative_commitments"] = commitments
     eid = store.append_event(conn, run_id=rid, kind=PROMPT, actor="gx", subject_kind="run", subject_id=rid,
                              payload={**identity, "materials": materials})
     return _advice({**identity, "materials":materials}, eid)

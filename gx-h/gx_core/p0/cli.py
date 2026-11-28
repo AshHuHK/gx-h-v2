@@ -284,6 +284,11 @@ def execute(args):
             write_native_bytes(target, (json.dumps(output["result"], indent=2, ensure_ascii=False) + "\n").encode())
             return {"message_id": output["message_id"], "run_id": rid, "audit_file": str(args.output)}
         return output
+    if args.command == "cohort":
+        from . import candidate_cohort
+        with closing(existing_db(directory, readonly=True)) as conn:
+            return candidate_cohort.report(conn, selected_run(conn)["run_id"], stages=args.stage,
+                                           include_members=args.members)
     if args.command == "capabilities":
         from . import capability_views
         with closing(existing_db(directory, readonly=False)) as conn:
@@ -426,11 +431,15 @@ def main(argv=None):
     add_plugin_commands(commands)
     from .operator import add_commands
     add_commands(commands)
-    for name in ("start", "status", "run", "resume", "stop", "message", "conversation", "team", "observe", "assign-material", "capabilities"):
+    for name in ("start", "status", "run", "resume", "stop", "message", "conversation", "team", "observe", "assign-material", "capabilities", "cohort"):
         sub = commands.add_parser(name)
         sub.add_argument("--state", required=True, type=Path)
         if name != "start":
             sub.add_argument("--run-id", help="Select a run within this workspace")
+        if name == "cohort":
+            sub.add_argument("--stage", action="append", default=[],
+                             help="Count identities occurring in every named stage; repeat for an intersection")
+            sub.add_argument("--members", action="store_true", help="Include typed identities and row provenance")
         if name == "capabilities":
             selection = sub.add_mutually_exclusive_group()
             selection.add_argument("--enable", metavar="METHOD@VERSION")

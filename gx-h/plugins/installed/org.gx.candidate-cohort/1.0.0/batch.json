@@ -1,0 +1,26 @@
+{
+  "manifest": {
+    "capability_id": "candidate-cohort",
+    "version": "1",
+    "kind": "SCIENTIFIC_TOOL",
+    "env_id": "control-plane-python",
+    "entry": {"argv_template": ["{env.python}", "-I", "-B", "{entry_script}", "{in.records}", "{data.0}", "{data.1}", "{out.dir}"]},
+    "weights": [],
+    "required_data": ["{harness}/adapters/scientific/cohort_identity.py", "{harness}/adapters/scientific/cohort_records.py"],
+    "resources": {"cpu_threads": 1, "wall_seconds": 120},
+    "method_card": {
+      "family": "archival record accounting",
+      "objective": "How many distinct supplied identities occur in each reported route and stage?",
+      "mechanism": "Normalize the supplied batch descriptors and preserve every distinct record ID and its original status labels.",
+      "estimator": "Exact set membership using typed identity keys. The cohort report intersects the keys from selected stages.",
+      "training_data_lineage": "Deterministic record processing of one admitted archive."
+    },
+    "source": {"path": "{harness}/plugins/installed/org.gx.candidate-cohort/1.0.0/publish.py", "sha256": "662204bcda8db73b6f01a0d07e41ddc401e46320bf16467035e5b649bfc88806"},
+    "licence": "GX release source.",
+    "licence_basis": "Original GX implementation.",
+    "outputs": [{"name": "cohort-batch.json", "kind": "file:candidate_cohort", "nature": "analysis", "required": true,
+                 "source_roles": ["records"]}],
+    "limitations": "Coverage is restricted to supplied version-1 records and declared statuses. Chemical equivalence beyond the declared token and closure representation is outside the identity rule."
+  },
+  "entry_script": "publish.py"
+}

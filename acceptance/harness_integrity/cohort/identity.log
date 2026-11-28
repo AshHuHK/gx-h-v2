@@ -1,0 +1,9 @@
+test_direction_and_typed_attributes_distinguish_members (acceptance.harness_integrity.cohort.test_identity.DirectedRingIdentity.test_direction_and_typed_attributes_distinguish_members) ... ok
+test_rotations_agree_and_input_is_preserved (acceptance.harness_integrity.cohort.test_identity.DirectedRingIdentity.test_rotations_agree_and_input_is_preserved) ... ok
+test_side_endpoints_are_unsigned_with_anchored_positions (acceptance.harness_integrity.cohort.test_identity.DirectedRingIdentity.test_side_endpoints_are_unsigned_with_anchored_positions) ... ok
+test_unsupported_or_ambiguous_input_fails (acceptance.harness_integrity.cohort.test_identity.DirectedRingIdentity.test_unsupported_or_ambiguous_input_fails) ... ok
+
+----------------------------------------------------------------------
+Ran 4 tests in 0.024s
+
+OK

@@ -1,0 +1,21 @@
+test_identity (unittest.loader._FailedTest.test_identity) ... ERROR
+
+======================================================================
+ERROR: test_identity (unittest.loader._FailedTest.test_identity)
+----------------------------------------------------------------------
+ImportError: Failed to import test module: test_identity
+Traceback (most recent call last):
+  File "/opt/conda/lib/python3.11/unittest/loader.py", line 419, in _find_test_path
+    module = self._get_module_from_name(name)
+             ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/opt/conda/lib/python3.11/unittest/loader.py", line 362, in _get_module_from_name
+    __import__(name)
+  File "/tmp/gx-cohort-706b50a/acceptance/harness_integrity/cohort/test_identity.py", line 6, in <module>
+    from adapters.scientific.cohort_identity import canonical_member
+ModuleNotFoundError: No module named 'adapters.scientific.cohort_identity'
+
+
+----------------------------------------------------------------------
+Ran 1 test in 0.000s
+
+FAILED (errors=1)

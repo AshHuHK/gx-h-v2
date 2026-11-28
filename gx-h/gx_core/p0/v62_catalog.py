@@ -21,6 +21,8 @@ _MINIMUM = {"report_bytes": 512, "brief_bytes": 4096, "catalog_limit": 1, "catal
             "max_parallel": 0, "max_rounds": 0, "no_progress_rounds": 1}
 _COMMON = ("module_id", "version", "purpose", "output", "cost_class", "focuses")
 _QUICK = {"effort": "quick", **_DEFAULTS, "max_parallel": 0, "max_rounds": 0}
+METHOD_SPEC = "v62_public_method_spec"
+SKILL_SPEC = "research_knowledge_skill_card"
 
 
 def _policy(spec):
@@ -225,19 +227,20 @@ def _public_card(row, *, metric_contract=False):
     return card
 
 
-def _module_method_receipts(conn, run_id, scope, refs):
-    """The module owner pins the public card bytes and complete response on first delivery."""
+def _module_catalog_receipts(conn, run_id, scope, refs):
+    """The module owner pins delivered card bytes and the exact native response."""
     rows = conn.execute("""SELECT p.key,p.value,
             json_extract(e.payload_json,'$.arguments.reference'),json_extract(e.payload_json,'$.result_sha256')
         FROM v62_modules m JOIN events e ON e.run_id=m.run_id AND e.subject_id=m.module_instance_id
         JOIN json_each(e.payload_json,'$.artifact_sha256') p
-        WHERE m.run_id=? AND m.scope=? AND json_extract(m.grant_json,'$.catalog_access')='public_methods'
+        JOIN artifacts a ON a.run_id=m.run_id AND a.artifact_ref=p.key
+        WHERE m.run_id=? AND m.scope=? AND (a.kind=? OR json_extract(m.grant_json,'$.catalog_access')='public_methods')
         AND 'gx_query_catalog' IN (SELECT value FROM json_each(m.grant_json,'$.tools'))
         AND e.subject_kind='module' AND e.kind='v62.module.tool_completed'
         AND e.actor=json_extract(e.payload_json,'$.thread_id') AND m.scope=json_extract(e.payload_json,'$.scope')
         AND m.module_instance_id=json_extract(e.payload_json,'$.module_instance_id')
         AND json_extract(e.payload_json,'$.tool')='gx_query_catalog'
-        AND p.key IN (SELECT value FROM json_each(?))""", (run_id, scope, refs))
+        AND p.key IN (SELECT value FROM json_each(?))""", (run_id, scope, SKILL_SPEC, refs))
     return {tuple(row) for row in rows}
 
 
@@ -245,37 +248,45 @@ def method_citations(conn, task, lease, thread, turn, candidates):
     """Recognize this turn's exact method cards and cards on its confirmed resume chain."""
     from . import v62_sources
     turns = v62_sources.receipt_turns(conn, task["run_id"], thread, turn)
-    return _returned_method_citations(conn, task, lease, thread, turns, candidates)
+    return _returned_catalog_citations(conn, task, lease, thread, turns, candidates, kinds=(METHOD_SPEC,))
 
 
-def _returned_method_citations(conn, task, lease, thread, acknowledged_turns, candidates):
-    """The evidence owner can reuse the checked chain across source and method citations."""
+def _returned_catalog_citations(conn, task, lease, thread, acknowledged_turns, candidates, *, kinds=(METHOD_SPEC, SKILL_SPEC)):
+    """Recognize verified catalog cards returned to this assignment on its acknowledged turns."""
     scope = task["scope"]
     if not candidates or (scope != "run" and not scope.startswith("module:")):
         return set()
     from ..artifacts import ArtifactService
     refs = ids.canonical_json(sorted(candidates))
-    module_receipts = _module_method_receipts(conn, task["run_id"], scope, refs) if scope != "run" else None
-    cards = conn.execute("""SELECT DISTINCT a.artifact_ref,a.sha256,c.result_json
+    module_receipts = _module_catalog_receipts(conn, task["run_id"], scope, refs) if scope != "run" else None
+    cards = conn.execute("""SELECT DISTINCT a.artifact_ref,a.kind,a.sha256,c.result_json,
+            json_extract(n.request_json,'$.arguments.reference')
         FROM p0_root_calls c JOIN p0_v6_native_calls n USING(thread_id,call_id,turn_id)
         JOIN p0_roots r ON r.thread_id=c.thread_id
         JOIN v6_decision_tasks t ON t.task_id=r.task_id AND t.run_id=r.run_id AND t.scope=?
         JOIN artifacts a ON a.artifact_ref=json_extract(c.result_json,'$.source_ref')
         WHERE c.thread_id=? AND c.turn_id IN (SELECT value FROM json_each(?)) AND r.run_id=? AND r.task_id=? AND r.lease_id=?
-        AND a.run_id=r.run_id AND a.kind='v62_public_method_spec' AND a.published=1 AND a.origin='BACKEND'
+        AND a.run_id=r.run_id AND a.kind IN (SELECT value FROM json_each(?)) AND a.published=1 AND a.origin='BACKEND'
         AND json_extract(n.request_json,'$.tool')='gx_query_catalog'
-        AND json_extract(n.request_json,'$.arguments.reference')=json_extract(c.result_json,'$.reference')
-        AND json_extract(c.result_json,'$.reference')=json_extract(c.result_json,'$.spec.capability_version')
-        AND json_extract(c.result_json,'$.kind')='method'
         AND a.artifact_ref IN (SELECT value FROM json_each(?))""",
-        (scope, thread, ids.canonical_json(sorted(acknowledged_turns)), task["run_id"], task["task_id"], lease, refs))
+        (scope, thread, ids.canonical_json(sorted(acknowledged_turns)), task["run_id"], task["task_id"], lease,
+         ids.canonical_json(kinds), refs))
     valid = set()
-    for ref, sha, response in cards:
+    for ref, kind, sha, response, selector in cards:
         answer = json.loads(response)
         card = answer["spec"]
-        if module_receipts is None:
-            card = _public_card(card, metric_contract=True)
-        elif (ref, sha, answer["reference"], ids.sha256_of_obj(answer)) not in module_receipts:
+        if kind == SKILL_SPEC:
+            if (answer.get("kind") != "skill" or card.get("schema") != "gx.knowledge-skill/1"
+                    or card.get("reference") != answer["reference"] or not selector
+                    or selector not in (answer["reference"], card.get("proposal_ref"))):
+                continue
+        else:
+            if (answer.get("kind") != "method" or not selector or selector != answer["reference"]
+                    or selector != card.get("capability_version")):
+                continue
+            if module_receipts is None:
+                card = _public_card(card, metric_contract=True)
+        if module_receipts is not None and (ref, sha, selector, ids.sha256_of_obj(answer)) not in module_receipts:
             continue
         if ids.sha256_of_obj(card) == sha and ArtifactService(conn).verify(ref)["ok"]:
             valid.add(ref)

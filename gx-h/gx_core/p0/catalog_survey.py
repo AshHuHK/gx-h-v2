@@ -29,7 +29,8 @@ OPENING_INSTRUCTION = ("Take one overview with gx_query_catalog(kind=all) before
                        "method, search for applicable Skills, databases, methods and recipes before designing "
                        "an equivalent procedure. Inspect the exact card's scope, inputs, output_names, limitations "
                        "and available prior results. Bind an existing recipe or method when it fits. A knowledge_only "
-                       "Skill guides interpretation. A reference_only entry supplies background. If a needed output "
+                       "Skill guides interpretation. Cite its exact card's source_ref when it informs a decision. "
+                       "A reference_only entry supplies background. If a needed output "
                        "is missing, identify the gap, then adapt a supported method or request the specific capability.")
 
 

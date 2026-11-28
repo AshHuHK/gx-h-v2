@@ -124,7 +124,7 @@ def module_instructions(brief):
         if brief.get("harness_policy") == harness_policy.VERSION:
             instructions.append("For a new method choice, first search your scoped catalog for a reusable Skill, "
                                 "database, method or recipe. Inspect the exact inputs, outputs, limits and "
-                                "provider before adapting one. Cite the source of a knowledge_only procedure and "
+                                "provider before adapting one. Cite the exact knowledge_only card's source_ref and "
                                 "identify missing outputs or reference_only resources in your report. Reuse "
                                 "applicable earlier results when the inputs and method are unchanged.")
         if brief.get("catalog_access") == "public_methods":
@@ -352,11 +352,27 @@ def operation_receipts(conn, run_id, module_instance_id):
         "ORDER BY event_id", (run_id, module_instance_id))]
 
 
-def publish_method_card(roots, row, card):
-    from . import science
-    ref = science._publish(roots.conn, row["run_id"], "method-cards", "v62_public_method_spec", card)
+def cite_catalog_result(roots, row, answer, *, module_grant=None):
+    """Pin the exact card delivered by this catalog read for subsequent reports and decisions."""
+    from . import science, v62_catalog
+    card = answer.get("spec", {})
+    if answer.get("status") == "reference_only":
+        return answer
+    if answer.get("kind") == "skill" and card.get("schema") == "gx.knowledge-skill/1" and card.get("use") == "knowledge_only":
+        folder, kind = "skill-cards", v62_catalog.SKILL_SPEC
+    elif answer.get("kind") == "method":
+        if module_grant is None:
+            if "execution_granted" not in answer:
+                return answer
+            card = v62_catalog._public_card(card, metric_contract=True)
+        elif module_grant.get("catalog_access") != "public_methods":
+            return answer
+        folder, kind = "method-cards", v62_catalog.METHOD_SPEC
+    else:
+        return answer
+    ref = science._publish(roots.conn, row["run_id"], folder, kind, card)
     roots._allow_refs(row["root_key"], ref)
-    return ref
+    return {**answer, "source_ref": ref}
 
 
 def perform_read(roots, row, params, packet, execute):
@@ -428,14 +444,13 @@ def perform_read(roots, row, params, packet, execute):
     sources = [ref] if ref else []
     artifacts = list(sources)
     pins = {}
-    if (tool == QUERY and answer.get("kind") == "method" and args.get("reference")
-            and answer.get("status") != "reference_only"
-            and json.loads(instance["grant_json"]).get("catalog_access") == "public_methods"):
-        card = answer["spec"]
-        original = publish_method_card(roots, row, card)
-        answer = {**answer, "source_ref": original}
-        artifacts.append(original)
-        pins[original] = ids.sha256_of_obj(card)
+    if tool == QUERY and args.get("reference"):
+        answer = cite_catalog_result(roots, row, answer, module_grant=json.loads(instance["grant_json"]))
+        if original := answer.get("source_ref"):
+            artifacts.append(original)
+            pins[original] = ids.sha256_of_obj(answer["spec"])
+            # The report owner already tracks private sources and their derived artifacts.
+            sources.extend(answer["spec"].get("private_source_refs", ()))
     receipt = {"module_instance_id": module_id, "scope": packet["scope"], "operation_key": operation,
                "tool": tool, "arguments": args, "task_id": row["task_id"], "lease_id": row["lease_id"],
                "thread_id": params["threadId"], "turn_id": params["turnId"], "call_id": params["callId"],

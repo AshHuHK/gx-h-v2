@@ -1,0 +1,35 @@
+test_directed_material_keeps_knowledge_in_its_granted_scope (acceptance.harness_integrity.catalog.test_proposal.Proposal.test_directed_material_keeps_knowledge_in_its_granted_scope) ... ERROR
+test_isolated_reviewers_and_competing_source_visible_drafts (acceptance.harness_integrity.catalog.test_proposal.Proposal.test_isolated_reviewers_and_competing_source_visible_drafts) ... ERROR
+test_specialist_proposal_and_operator_release_to_successor (acceptance.harness_integrity.catalog.test_proposal.Proposal.test_specialist_proposal_and_operator_release_to_successor) ... ERROR
+
+======================================================================
+ERROR: test_directed_material_keeps_knowledge_in_its_granted_scope (acceptance.harness_integrity.catalog.test_proposal.Proposal.test_directed_material_keeps_knowledge_in_its_granted_scope)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/tmp/gx-paper2skill-read-930bde1/acceptance/harness_integrity/catalog/test_proposal.py", line 216, in test_directed_material_keeps_knowledge_in_its_granted_scope
+    s.report(reader, private["source_ref"], key="cannot-release-private-skill")
+                     ~~~~~~~^^^^^^^^^^^^^^
+KeyError: 'source_ref'
+
+======================================================================
+ERROR: test_isolated_reviewers_and_competing_source_visible_drafts (acceptance.harness_integrity.catalog.test_proposal.Proposal.test_isolated_reviewers_and_competing_source_visible_drafts)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/tmp/gx-paper2skill-read-930bde1/acceptance/harness_integrity/catalog/test_proposal.py", line 259, in test_isolated_reviewers_and_competing_source_visible_drafts
+    self.assertEqual(ArtifactService(s.conn).read_json(card["source_ref"]), card["spec"])
+                                                       ~~~~^^^^^^^^^^^^^^
+KeyError: 'source_ref'
+
+======================================================================
+ERROR: test_specialist_proposal_and_operator_release_to_successor (acceptance.harness_integrity.catalog.test_proposal.Proposal.test_specialist_proposal_and_operator_release_to_successor)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/tmp/gx-paper2skill-read-930bde1/acceptance/harness_integrity/catalog/test_proposal.py", line 120, in test_specialist_proposal_and_operator_release_to_successor
+    self.assertEqual(ArtifactService(s.conn).read_json(detail["source_ref"]), detail["spec"])
+                                                       ~~~~~~^^^^^^^^^^^^^^
+KeyError: 'source_ref'
+
+----------------------------------------------------------------------
+Ran 3 tests in 1.460s
+
+FAILED (errors=3)

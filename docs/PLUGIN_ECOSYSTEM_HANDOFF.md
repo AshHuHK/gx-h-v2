@@ -68,9 +68,53 @@
   [`biosafety-screen-observation.json`](../acceptance/science_plugins/evidence/biosafety-screen-observation.json)。
   待做：把已记录的筛查结果在准入处和设计类 Job 之前真正生效，而不是在插件里另造筛查。
 - **RFdiffusion2 本机无可用 env**（`gx-rfd2` 是 0 字节空壳）。RFD4 是可用的生成路线。
-- **GPU 方法**需要各自 manifest 声明 GPU 资源并开启本站 `gpu_jobs` 开关（现为关），
-  还要满足 `limits.json` 的 GPU 预检与 `max_concurrent_gpu_jobs: 1`。
-- **RFpeptides 的代码落点**尚未定位，其环境已注册且 HEALTHY。
+- **RFD4 的 AE checkpoint**：本地 HF bundle 只有 `config.json` + `model.safetensors`（1.74 GB，
+  config 自带 `weights_sha256`）。`inference.yaml` 另有 `autoencoder_ckpt_path`
+  指向 `${DATA_PATH}/ae_checkpoints/...`，本机**没有**该文件，也没有 `flow_checkpoints`。
+  是否必需取决于任务（AE 相关 preset 才用），实跑会点名。
+
+## 站点 GPU 授权（2026-11-28，PI 批准）
+
+按站点既有做法（`acceptance/harness_final/gpu/configure_site.py` 的形状）开启，**带作用域**：
+
+```
+switches.gpu_jobs = {"value": true, "scope": "generative_protein_design", "reason": "PI 授权…"}
+approvals.rules  += {"id": "generative-design-within-declared-gpu-budget", "action_kind": "gpu_job"}
+```
+
+实测仍然收口：`require_switch("gpu_jobs", scope="generative_protein_design")` 通过，
+换成别的 scope 仍抛 `ApprovalRequired`。GPU 段约束保持原样：`min_free_mib 24576`、
+`max_self_memory_mib 8192`、`max_concurrent_gpu_jobs 1`、`max_wall_minutes 20`。
+GPU 方法在自己的 manifest 里写 `resources.gpu = {"scope": "generative_protein_design", "memory_mib": N}`，
+模板见既有的 `org.gx.natural-food-fold@1.0.0`。
+
+PI 同时确认折叠评估可用**单链 MSA**，所以 20 分钟墙钟够用；该条件会写进各折叠方法的方法卡。
+
+## 权重保持 zstd 打包，不解压
+
+站点惯例是把大权重留在 `.zst` 里，由模型自己流式读，并以 `.zst` 的 sha256 入出处链：
+
+| 模型 | 证据 |
+|---|---|
+| AF3（既有 GPU 方法） | `predict.py` 把 `af3.bin.zst` 原样软链进 `parameters/`，交 `run_alphafold.py` 读；manifest 声明 `load_mode: NATIVE_FORMAT` |
+| AP.Novo | `run_generator.py` 的帮助写 `.bin.zst`；`model/params.py` 用 `zstandard.ZstdDecompressor().stream_reader`，支持单文件与分片；env 内装有 `zstandard 0.25.0` |
+
+解压会往共享树多写 1–2 GB、产出 CLI 不期待的文件名、并使已记录的权重摘要失效，因此不做。
+
+## 上游源码的落点
+
+`GX-harness/external/scientific/` 下有各大模型的源码树（editable 安装的目标）：
+`alphaprotein-novo`、`foundry`、`opendde`、`proteina-complexa`、`protenix`、
+`protenix-mcp-reference`、`rfd4-proteina`。RFdiffusion1 另在
+`GX-harness/runs/knowledge/cyclic-design-20261109/backends/discovery/references/sources/RFdiffusion`。
+
+## 不要凭猜设数据镜像环境变量
+
+RFD4 的 `atomworks` 在 `CCD_MIRROR_PATH` **已设时只用镜像、不再回退 Biotite**
+（`utils/ccd.py:_get_standard_ccd_codes_cached`）。镜像要求 `<root>/<首字母>/<CODE>/<CODE>.cif` 布局；
+本机 `Protein/data/Enzyme_Databases/PDB_CCD/releases/snapshot_20261030/raw` **不是**该布局。
+我按猜测设上后，标准残基 MET 反而取不到模板而整跑失败；不设时 Biotite 提供 49,195 个码（含 MET）。
+结论：这两个变量不设，除非确有合规布局的镜像。
 
 ## 本清册不声明什么
 

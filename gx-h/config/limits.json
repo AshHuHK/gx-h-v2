@@ -18,7 +18,9 @@
       "value": false
     },
     "gpu_jobs": {
-      "value": false
+      "value": true,
+      "scope": "generative_protein_design",
+      "reason": "PI authorised GPU work for generative protein and peptide design, 2026-11-28. Scoped so only methods declaring resources.gpu.scope=generative_protein_design may use it; every other GPU scope stays refused."
     },
     "network_downloads": {
       "value": false
@@ -74,7 +76,7 @@
     "max_concurrent_gpu_jobs": 1,
     "max_wall_minutes": 20,
     "queue_wait_seconds": 1800,
-    "queue_wait_seconds_note": "How long a GPU job may wait in the device's queue before it ends FAILED not_started (design r2.2a §7.1). Such a job is charged nothing; the wait counts against run_budget.resource_waits_per_path. A limits line since contract r5 so that a test can lower it in a relocated copy.",
+    "queue_wait_seconds_note": "How long a GPU job may wait in the device's queue before it ends FAILED not_started (design r2.2a \u00a77.1). Such a job is charged nothing; the wait counts against run_budget.resource_waits_per_path. A limits line since contract r5 so that a test can lower it in a relocated copy.",
     "abort_if_preflight_missing": true,
     "record_preflight_in_job": true
   },

@@ -1,0 +1,1687 @@
+{
+  "title": "GX site environment and read-only archive dependency inventory",
+  "capture_started_utc": "2026-11-28T12:02:31.499992+00:00",
+  "capture_completed_utc": "2026-11-28T12:02:32.840172+00:00",
+  "roots": {
+    "GX_AUTO": {
+      "observed_path": "/inspire/ssd/tenant_predefaa-9a1b-4522-bb10-8850f313be13/global_public/ash_proj/gx-auto",
+      "meaning": "GX workspace"
+    },
+    "ASH_PROJECT": {
+      "relation": "GX_AUTO parent",
+      "observed_path": "/inspire/ssd/tenant_predefaa-9a1b-4522-bb10-8850f313be13/global_public/ash_proj"
+    },
+    "SYSTEM_CONDA": {
+      "observed_path": "/opt/conda"
+    },
+    "USER_HOME": {
+      "observed_path": "/root"
+    },
+    "FULL_SITE": {
+      "relation": "operator-selected full release root",
+      "observed": {
+        "root": "GX_AUTO",
+        "relative": "gx-v-6/harness-capability-integration-20261128/full"
+      }
+    },
+    "SLIM_SITE": {
+      "relation": "operator-selected slim release root",
+      "observed": {
+        "root": "GX_AUTO",
+        "relative": "gx-v-6/harness-capability-integration-20261128/slim"
+      }
+    }
+  },
+  "path_resolution": "Resolve each {root, relative} against its site-selected root. observed_path and observed are values at capture. Shared Conda aliases stay within their environment mount.",
+  "release_identities": {
+    "full": {
+      "branch": "science/multi-workflow",
+      "commit": "930bde11c477a75eb3dba582db2195552f288628",
+      "tree": "411f0f19ad3dffe6a2b084f445845bcb01829833",
+      "product_subtrees": {
+        "bin": "9419e3afa56bf75a907b5eab3f2ad67054962081",
+        "gx-h": "4e6ecd1404d410d5c01dc149b2e01c4ae19540f7",
+        "release-assets": "96cdf8dfb909baf341f5c0b4e99662a12e52bffa"
+      }
+    },
+    "slim": {
+      "branch": "integration/science-assets",
+      "commit": "b4e637b494bd6160f0eb1c9209f8f10ad67f7c5d",
+      "tree": "33d41d194efd78450841b9660f86a829a1b254af",
+      "product_subtrees": {
+        "bin": "f163191a6c9dde571d2ec6f0df7c5c8b079567b9",
+        "gx-h": "9d3b738e3576da4763eb5bef5eb4e86566209373",
+        "release-assets": "83b795212662e609b615a9ba9241af1aae2956e1"
+      }
+    },
+    "staged_IsPETase_export": {
+      "commit": "ee191d75a232e3c5b53bda8bfc5904c22191f579",
+      "trees_at_export": {
+        "gx-h": "6d6af788482e63a89e9f78eb6c496e0ada5a9465",
+        "bin": "9419e3afa56bf75a907b5eab3f2ad67054962081",
+        "release-assets": "96cdf8dfb909baf341f5c0b4e99662a12e52bffa"
+      },
+      "manifest_trees_match_git_commit": true
+    }
+  },
+  "codex": {
+    "release_lock": {
+      "workspace_relative_file": "gx-v-6/product-multi-workflow/release-assets/lock.json",
+      "sha256": "d810209c9eca089075669a0ca49ab59dd553319b3c35609c0dde42fc45b8b726"
+    },
+    "version": "0.169.0",
+    "source_tag": "rust-v0.169.0",
+    "source_commit": "d32063f96c2dff1dc96af839b3952abb6acfeda4",
+    "actual_linux_x64_binary_bytes": 294277432,
+    "actual_linux_x64_binary_sha256": "b452ca20f838a8855a88a41050ee4a694033fff4ea3ecdad5633e6e0e8d13f2b",
+    "matches_lock": true,
+    "path_cli_reported_version": "codex-cli 0.169.0",
+    "path_cli_observation": "Local codex --version completed with exit 0 and a stale temporary-directory cleanup warning."
+  },
+  "compute": {
+    "sample_utc": "2026-11-28T11:53:39.851077+00:00",
+    "os": {
+      "VERSION_ID": "22.04",
+      "ID": "ubuntu"
+    },
+    "architecture": "x86_64",
+    "kernel_release": "5.15.0-41-generic",
+    "cpu": {
+      "model": "Intel(R) Xeon(R) Platinum 8480+",
+      "logical_cpus_visible_to_lscpu": 224,
+      "sockets": 2,
+      "cores_per_socket": 56,
+      "threads_per_core": 2,
+      "process_affinity_logical_cpus": 224,
+      "cgroup_v2_quota_microseconds_per_period": 2400000,
+      "cgroup_v2_period_microseconds": 100000,
+      "cgroup_v2_cpu_equivalents": 24.0,
+      "sources": [
+        "lscpu -J",
+        "sched_getaffinity(0)",
+        "/sys/fs/cgroup/cpu.max"
+      ]
+    },
+    "memory": {
+      "host_total_bytes": 2164129251328,
+      "host_available_bytes": 1815994785792,
+      "cgroup_limit_bytes": 241591910400,
+      "cgroup_current_bytes": 95044640768,
+      "sources": [
+        "/proc/meminfo",
+        "/sys/fs/cgroup/memory.max",
+        "/sys/fs/cgroup/memory.current"
+      ]
+    },
+    "gpu": {
+      "probe_argv": [
+        "nvidia-smi",
+        "--query-gpu=index,name,driver_version,memory.total,memory.used,memory.free,utilization.gpu,compute_mode",
+        "--format=csv,noheader,nounits"
+      ],
+      "observed_devices": [
+        {
+          "index": 0,
+          "model": "NVIDIA H800",
+          "driver": "550.144.03",
+          "total_memory_MiB": 81559,
+          "used_memory_MiB": 12152,
+          "free_memory_MiB": 68844,
+          "GPU_utilization_percent": 14,
+          "compute_mode": "Default"
+        }
+      ],
+      "device_count": 1,
+      "interpretation": "Point-in-time NVML query. Free memory and utilization can change between jobs. No GPU computation was submitted in this inventory."
+    }
+  },
+  "container_images": {
+    "runtime_or_client_on_path": {
+      "docker": false,
+      "dockerd": false,
+      "podman": false,
+      "apptainer": false,
+      "singularity": false,
+      "containerd": false,
+      "ctr": false,
+      "nerdctl": false,
+      "runc": false,
+      "crun": false,
+      "crictl": false,
+      "enroot": false,
+      "udocker": false,
+      "ch-run": false,
+      "nvidia-container-runtime": false,
+      "nvidia-container-cli": false,
+      "buildah": false,
+      "skopeo": false,
+      "systemd-nspawn": false
+    },
+    "support_utilities_on_path": {
+      "bwrap": true,
+      "nsenter": true
+    },
+    "standard_runtime_sockets_present": {
+      "/run/docker.sock": false,
+      "/run/containerd/containerd.sock": false,
+      "/run/k3s/containerd/containerd.sock": false,
+      "/run/crio/crio.sock": false,
+      "/run/podman/podman.sock": false
+    },
+    "standard_image_storage_or_cache_present": {
+      "/var/lib/docker": false,
+      "/var/lib/containerd": false,
+      "/var/lib/containers/storage": false,
+      "~/.local/share/containers/storage": false,
+      "~/.singularity/cache": false,
+      "~/.apptainer/cache": false
+    },
+    "daemon_or_cache_override_variables_set": [],
+    "image_files_or_oci_layout_matched": {
+      "code": 0,
+      "data": 0
+    },
+    "filename_patterns": [
+      "*.sif",
+      "*.simg",
+      "*.sqsh",
+      "*.sqfs",
+      "*.squashfs",
+      "oci-layout"
+    ],
+    "image_file_scan_scope": "Regular files in the shared code and data directories, maximum depth three, without following symlinked directory trees. Source-control, dependency-cache and test directories were excluded.",
+    "registered_image_count": null,
+    "registered_image_count_reason": "The checked runtime clients, local sockets and standard image stores are absent. Standalone file matching cannot enumerate a daemon image catalog or a remote site registry."
+  },
+  "scan_roots": [
+    {
+      "location": {
+        "root": "SYSTEM_CONDA",
+        "relative": "."
+      },
+      "scope": "system base conda-meta history, package metadata and Python"
+    },
+    {
+      "location": {
+        "root": "SYSTEM_CONDA",
+        "relative": "envs"
+      },
+      "scope": "immediate environment prefixes"
+    },
+    {
+      "location": {
+        "root": "ASH_PROJECT",
+        "relative": "conda/envs"
+      },
+      "scope": "immediate shared prefixes, local Python --version, package and history metadata"
+    },
+    {
+      "location": {
+        "root": "USER_HOME",
+        "relative": ".conda/environments.txt"
+      },
+      "scope": "registered prefix coverage"
+    },
+    {
+      "location": {
+        "root": "ASH_PROJECT",
+        "relative": "code"
+      },
+      "scope": "first-level shared source directory count and to depth three for image filenames"
+    },
+    {
+      "location": {
+        "root": "ASH_PROJECT",
+        "relative": "data"
+      },
+      "scope": "up to depth three for image filenames"
+    },
+    {
+      "location": {
+        "root": "GX_AUTO",
+        "relative": "gx-v-6/gx-science/historical-capabilities"
+      },
+      "scope": "seven TSVs, header-aware record counts and byte hashes"
+    },
+    {
+      "location": {
+        "root": "FULL_SITE",
+        "relative": "gx-h/plugins/installed"
+      },
+      "scope": "versioned installed plugin manifests"
+    },
+    {
+      "location": {
+        "root": "SLIM_SITE",
+        "relative": "gx-h/plugins/installed"
+      },
+      "scope": "versioned installed plugin manifests"
+    },
+    {
+      "location": {
+        "root": "FULL_SITE",
+        "relative": "gx-h/var/science-assets/yeast-archive"
+      },
+      "scope": "four registered SQLite files"
+    },
+    {
+      "location": {
+        "root": "SLIM_SITE",
+        "relative": "gx-h/var/science-assets/yeast-archive"
+      },
+      "scope": "four registered SQLite files"
+    }
+  ],
+  "conda": {
+    "cli_version": "conda 24.5.0",
+    "verified_distinct_prefixes_including_base": 60,
+    "sum_conda_package_records": 3430,
+    "prefixes_with_executable_bin_python": 59,
+    "prefixes_returning_python_version": 59,
+    "unverified_directory_candidates_without_conda_history": 7,
+    "prefixes": [
+      {
+        "prefix": {
+          "root": "SYSTEM_CONDA",
+          "relative": "."
+        },
+        "python": {
+          "root": "SYSTEM_CONDA",
+          "relative": "bin/python"
+        },
+        "python_executable_present": true,
+        "python_version_observed": "Python 3.11.9",
+        "python_version_probe_error": null,
+        "history_sha256": "63a8705355f6b3a0aa7e3e8937cec74b0ddb111a14fc1839bfb8622f216014ad",
+        "conda_package_records": 182,
+        "listed_in_user_registry": false
+      },
+      {
+        "prefix": {
+          "root": "ASH_PROJECT",
+          "relative": "conda/envs/BindCraft"
+        },
+        "python": {
+          "root": "ASH_PROJECT",
+          "relative": "conda/envs/BindCraft/bin/python"
+        },
+        "python_executable_present": true,
+        "python_version_observed": "Python 3.10.12",
+        "python_version_probe_error": null,
+        "history_sha256": "7d3a9bd068436f67ea0baf91dd72ad046497101a75fed5f70fe5f3fabc86b9e2",
+        "conda_package_records": 440,
+        "listed_in_user_registry": false
+      },
+      {
+        "prefix": {
+          "root": "ASH_PROJECT",
+          "relative": "conda/envs/BindCraft2"
+        },
+        "python": {
+          "root": "ASH_PROJECT",
+          "relative": "conda/envs/BindCraft2/bin/python"
+        },
+        "python_executable_present": true,
+        "python_version_observed": "Python 3.12.15",
+        "python_version_probe_error": null,
+        "history_sha256": "604ab6aabefcd4f5c62f81b5f97258023009d47df2bb5623384b9d4a04668922",
+        "conda_package_records": 31,
+        "listed_in_user_registry": false
+      },
+      {
+        "prefix": {
+          "root": "ASH_PROJECT",
+          "relative": "conda/envs/aido_env"
+        },
+        "python": {
+          "root": "ASH_PROJECT",
+          "relative": "conda/envs/aido_env/bin/python"
+        },
+        "python_executable_present": true,
+        "python_version_observed": "Python 3.11.14",
+        "python_version_probe_error": null,
+        "history_sha256": "da5d301a1467d7010ea04be9f6958c0b0e08a6475470d156750fd6c88d891e88",
+        "conda_package_records": 35,
+        "listed_in_user_registry": false
+      },
+      {
+        "prefix": {
+          "root": "ASH_PROJECT",
+          "relative": "conda/envs/alphaprotein_novo"
+        },
+        "python": {
+          "root": "ASH_PROJECT",
+          "relative": "conda/envs/alphaprotein_novo/bin/python"
+        },
+        "python_executable_present": true,
+        "python_version_observed": "Python 3.12.15",
+        "python_version_probe_error": null,
+        "history_sha256": "5ae3b22ebc13072c131210dcf71d3bd56f2ccb3857b415ed9fd1070b6d0d685b",
+        "conda_package_records": 31,
+        "listed_in_user_registry": false
+      },
+      {
+        "prefix": {
+          "root": "ASH_PROJECT",
+          "relative": "conda/envs/auox8-af2-v14"
+        },
+        "python": {
+          "root": "ASH_PROJECT",
+          "relative": "conda/envs/auox8-af2-v14/bin/python"
+        },
+        "python_executable_present": true,
+        "python_version_observed": "Python 3.10.21",
+        "python_version_probe_error": null,
+        "history_sha256": "ddfd99ea865dff3ab085520cb66006117070b7bbec4eeb40a9d558f801d3763f",
+        "conda_package_records": 49,
+        "listed_in_user_registry": false
+      },
+      {
+        "prefix": {
+          "root": "ASH_PROJECT",
+          "relative": "conda/envs/auox8-af3-v14"
+        },
+        "python": {
+          "root": "ASH_PROJECT",
+          "relative": "conda/envs/auox8-af3-v14/bin/python"
+        },
+        "python_executable_present": true,
+        "python_version_observed": "Python 3.12.14",
+        "python_version_probe_error": null,
+        "history_sha256": "77669f1bbf0049cc41d9e6fd4c542ccec330f255ed212db3438920abdf8341ba",
+        "conda_package_records": 42,
+        "listed_in_user_registry": false
+      },
+      {
+        "prefix": {
+          "root": "ASH_PROJECT",
+          "relative": "conda/envs/auox8-core-v14"
+        },
+        "python": {
+          "root": "ASH_PROJECT",
+          "relative": "conda/envs/auox8-core-v14/bin/python"
+        },
+        "python_executable_present": true,
+        "python_version_observed": "Python 3.11.16",
+        "python_version_probe_error": null,
+        "history_sha256": "6c8376f286cec16c7f0aa245891f941fc02efa55b61a99fd03922d94f29c1b5b",
+        "conda_package_records": 109,
+        "listed_in_user_registry": true
+      },
+      {
+        "prefix": {
+          "root": "ASH_PROJECT",
+          "relative": "conda/envs/auox8-graphec-v14"
+        },
+        "python": {
+          "root": "ASH_PROJECT",
+          "relative": "conda/envs/auox8-graphec-v14/bin/python"
+        },
+        "python_executable_present": true,
+        "python_version_observed": "Python 3.10.21",
+        "python_version_probe_error": null,
+        "history_sha256": "7859cbbb2e413521fd8329ee6b971c1f4d7d6cd9a40ca25cb81de58a8298bd9a",
+        "conda_package_records": 40,
+        "listed_in_user_registry": false
+      },
+      {
+        "prefix": {
+          "root": "ASH_PROJECT",
+          "relative": "conda/envs/auox8-mpnn-v14"
+        },
+        "python": {
+          "root": "ASH_PROJECT",
+          "relative": "conda/envs/auox8-mpnn-v14/bin/python"
+        },
+        "python_executable_present": true,
+        "python_version_observed": "Python 3.10.21",
+        "python_version_probe_error": null,
+        "history_sha256": "023beae046876d88af88b6dc4facc765962427ab6aed15bce541c50170b9d5cf",
+        "conda_package_records": 32,
+        "listed_in_user_registry": false
+      },
+      {
+        "prefix": {
+          "root": "ASH_PROJECT",
+          "relative": "conda/envs/auox8-ph-asphopt-v14"
+        },
+        "python": {
+          "root": "ASH_PROJECT",
+          "relative": "conda/envs/auox8-ph-asphopt-v14/bin/python"
+        },
+        "python_executable_present": true,
+        "python_version_observed": "Python 3.10.21",
+        "python_version_probe_error": null,
+        "history_sha256": "28066eaaa8ff0cedf97f9cb7d96265358e7050e9e2f189cfb732b4878659fab8",
+        "conda_package_records": 32,
+        "listed_in_user_registry": false
+      },
+      {
+        "prefix": {
+          "root": "ASH_PROJECT",
+          "relative": "conda/envs/auox8-ph-catopt-v14"
+        },
+        "python": {
+          "root": "ASH_PROJECT",
+          "relative": "conda/envs/auox8-ph-catopt-v14/bin/python"
+        },
+        "python_executable_present": true,
+        "python_version_observed": "Python 3.10.21",
+        "python_version_probe_error": null,
+        "history_sha256": "c2586bfd409db6ad845516fe11ed540e1ca268a1413090c75c59f63bf3c53e8d",
+        "conda_package_records": 32,
+        "listed_in_user_registry": true
+      },
+      {
+        "prefix": {
+          "root": "ASH_PROJECT",
+          "relative": "conda/envs/auox8-ph-ephod-v14"
+        },
+        "python": {
+          "root": "ASH_PROJECT",
+          "relative": "conda/envs/auox8-ph-ephod-v14/bin/python"
+        },
+        "python_executable_present": true,
+        "python_version_observed": "Python 3.10.21",
+        "python_version_probe_error": null,
+        "history_sha256": "186e96b1d9c1ba13cddb1d08aee8118ccf1890c4b57578e0f6be2c42580d6011",
+        "conda_package_records": 32,
+        "listed_in_user_registry": true
+      },
+      {
+        "prefix": {
+          "root": "ASH_PROJECT",
+          "relative": "conda/envs/auox8-structure-v14"
+        },
+        "python": {
+          "root": "ASH_PROJECT",
+          "relative": "conda/envs/auox8-structure-v14/bin/python"
+        },
+        "python_executable_present": true,
+        "python_version_observed": "Python 3.11.16",
+        "python_version_probe_error": null,
+        "history_sha256": "7a629794add853da15d4df1533aa7a9deff548e758c4dc77061b3ec0f707e67a",
+        "conda_package_records": 48,
+        "listed_in_user_registry": true
+      },
+      {
+        "prefix": {
+          "root": "ASH_PROJECT",
+          "relative": "conda/envs/auox8-venus-v14"
+        },
+        "python": {
+          "root": "ASH_PROJECT",
+          "relative": "conda/envs/auox8-venus-v14/bin/python"
+        },
+        "python_executable_present": true,
+        "python_version_observed": "Python 3.10.21",
+        "python_version_probe_error": null,
+        "history_sha256": "1f5535718714b18f6236de6d6aa4613116635f19692c457382b7b2c36b8aa423",
+        "conda_package_records": 32,
+        "listed_in_user_registry": false
+      },
+      {
+        "prefix": {
+          "root": "ASH_PROJECT",
+          "relative": "conda/envs/boltz2_latest"
+        },
+        "python": {
+          "root": "ASH_PROJECT",
+          "relative": "conda/envs/boltz2_latest/bin/python"
+        },
+        "python_executable_present": true,
+        "python_version_observed": "Python 3.11.15",
+        "python_version_probe_error": null,
+        "history_sha256": "23aee1fc0900cfff2b143e42f8fa21186d3f2a6bca3bd9b774df6ae8948840ac",
+        "conda_package_records": 26,
+        "listed_in_user_registry": false
+      },
+      {
+        "prefix": {
+          "root": "ASH_PROJECT",
+          "relative": "conda/envs/chai2_boltz2_latest"
+        },
+        "python": {
+          "root": "ASH_PROJECT",
+          "relative": "conda/envs/chai2_boltz2_latest/bin/python"
+        },
+        "python_executable_present": true,
+        "python_version_observed": "Python 3.11.15",
+        "python_version_probe_error": null,
+        "history_sha256": "0fcdfad15ce8078a1db5b5cf3eae478d77e6e361696b1de2f8261d4aaa967cff",
+        "conda_package_records": 26,
+        "listed_in_user_registry": false
+      },
+      {
+        "prefix": {
+          "root": "ASH_PROJECT",
+          "relative": "conda/envs/chai_latest"
+        },
+        "python": {
+          "root": "ASH_PROJECT",
+          "relative": "conda/envs/chai_latest/bin/python"
+        },
+        "python_executable_present": true,
+        "python_version_observed": "Python 3.11.15",
+        "python_version_probe_error": null,
+        "history_sha256": "9ff313104b54debfe3eb3882d7c978fa5b83d1bc2d4a8ff309d93a66db00cae7",
+        "conda_package_records": 26,
+        "listed_in_user_registry": false
+      },
+      {
+        "prefix": {
+          "root": "ASH_PROJECT",
+          "relative": "conda/envs/drfold2"
+        },
+        "python": {
+          "root": "ASH_PROJECT",
+          "relative": "conda/envs/drfold2/bin/python"
+        },
+        "python_executable_present": true,
+        "python_version_observed": "Python 3.11.14",
+        "python_version_probe_error": null,
+        "history_sha256": "f42b784469873e6d02159f35f90e13db4c35cc12aeea434dd972e077d4e7fd5d",
+        "conda_package_records": 35,
+        "listed_in_user_registry": false
+      },
+      {
+        "prefix": {
+          "root": "ASH_PROJECT",
+          "relative": "conda/envs/evo2"
+        },
+        "python": {
+          "root": "ASH_PROJECT",
+          "relative": "conda/envs/evo2/bin/python"
+        },
+        "python_executable_present": true,
+        "python_version_observed": "Python 3.12.13",
+        "python_version_probe_error": null,
+        "history_sha256": "36545e29ccd23079ae4697a7574aa6ce3cfd21ce633fb8868a9b597b187c0aa9",
+        "conda_package_records": 31,
+        "listed_in_user_registry": false
+      },
+      {
+        "prefix": {
+          "root": "ASH_PROJECT",
+          "relative": "conda/envs/foldbench"
+        },
+        "python": {
+          "root": "ASH_PROJECT",
+          "relative": "conda/envs/foldbench/bin/python"
+        },
+        "python_executable_present": true,
+        "python_version_observed": "Python 3.9.23",
+        "python_version_probe_error": null,
+        "history_sha256": "c2a6f4b1f7ab36f6fcde6f083ca727349751e4a8f43f1079ae37ba37edc788f9",
+        "conda_package_records": 56,
+        "listed_in_user_registry": false
+      },
+      {
+        "prefix": {
+          "root": "ASH_PROJECT",
+          "relative": "conda/envs/gx-boltzgen"
+        },
+        "python": {
+          "root": "ASH_PROJECT",
+          "relative": "conda/envs/gx-boltzgen/bin/python"
+        },
+        "python_executable_present": true,
+        "python_version_observed": "Python 3.12.16",
+        "python_version_probe_error": null,
+        "history_sha256": "bbd1d7bce63fed7f8dfa2526978b1a6896ac3ed26955433663acabf6d3705ecc",
+        "conda_package_records": 31,
+        "listed_in_user_registry": false
+      },
+      {
+        "prefix": {
+          "root": "ASH_PROJECT",
+          "relative": "conda/envs/gx-chemistry"
+        },
+        "python": {
+          "root": "ASH_PROJECT",
+          "relative": "conda/envs/gx-chemistry/bin/python"
+        },
+        "python_executable_present": true,
+        "python_version_observed": "Python 3.11.16",
+        "python_version_probe_error": null,
+        "history_sha256": "7c3dbcd6122e971dfd4dfdca5c8ca955a702e37dc983700819a6fa3cbbd2d239",
+        "conda_package_records": 28,
+        "listed_in_user_registry": false
+      },
+      {
+        "prefix": {
+          "root": "ASH_PROJECT",
+          "relative": "conda/envs/gx-cpmp"
+        },
+        "python": {
+          "root": "ASH_PROJECT",
+          "relative": "conda/envs/gx-cpmp/bin/python"
+        },
+        "python_executable_present": true,
+        "python_version_observed": "Python 3.11.18",
+        "python_version_probe_error": null,
+        "history_sha256": "fb3cf110f2e5d2bf811621fb6bafdc20ba29091fe15c8d97d44eff40cb82aebb",
+        "conda_package_records": 32,
+        "listed_in_user_registry": false
+      },
+      {
+        "prefix": {
+          "root": "ASH_PROJECT",
+          "relative": "conda/envs/gx-cycpeptmp"
+        },
+        "python": {
+          "root": "ASH_PROJECT",
+          "relative": "conda/envs/gx-cycpeptmp/bin/python"
+        },
+        "python_executable_present": true,
+        "python_version_observed": "Python 3.11.18",
+        "python_version_probe_error": null,
+        "history_sha256": "f62c36f923a248f8b7be05d8dcd65db729c81bcf7fce77ba5a9402911f4c3bce",
+        "conda_package_records": 32,
+        "listed_in_user_registry": false
+      },
+      {
+        "prefix": {
+          "root": "ASH_PROJECT",
+          "relative": "conda/envs/gx-esm"
+        },
+        "python": {
+          "root": "ASH_PROJECT",
+          "relative": "conda/envs/gx-esm/bin/python"
+        },
+        "python_executable_present": true,
+        "python_version_observed": "Python 3.11.18",
+        "python_version_probe_error": null,
+        "history_sha256": "3a4ab70708672bcbc6cd2aeb860127cca9f218e873f39566f5704a4c5fc5a587",
+        "conda_package_records": 32,
+        "listed_in_user_registry": false
+      },
+      {
+        "prefix": {
+          "root": "ASH_PROJECT",
+          "relative": "conda/envs/gx-esmfold"
+        },
+        "python": {
+          "root": "ASH_PROJECT",
+          "relative": "conda/envs/gx-esmfold/bin/python"
+        },
+        "python_executable_present": true,
+        "python_version_observed": "Python 3.10.22",
+        "python_version_probe_error": null,
+        "history_sha256": "865db21c63db580a1ba4b9217a790de800c80797155c97988c9b6292cc11a326",
+        "conda_package_records": 32,
+        "listed_in_user_registry": false
+      },
+      {
+        "prefix": {
+          "root": "ASH_PROJECT",
+          "relative": "conda/envs/gx-foundry"
+        },
+        "python": {
+          "root": "ASH_PROJECT",
+          "relative": "conda/envs/gx-foundry/bin/python"
+        },
+        "python_executable_present": true,
+        "python_version_observed": "Python 3.12.16",
+        "python_version_probe_error": null,
+        "history_sha256": "cf1d54f4f5df4f8adf6bbdf195adaa7736066cc4b7f6cfd14f1423b74bc215a2",
+        "conda_package_records": 26,
+        "listed_in_user_registry": false
+      },
+      {
+        "prefix": {
+          "root": "ASH_PROJECT",
+          "relative": "conda/envs/gx-haddock3"
+        },
+        "python": {
+          "root": "ASH_PROJECT",
+          "relative": "conda/envs/gx-haddock3/bin/python"
+        },
+        "python_executable_present": true,
+        "python_version_observed": "Python 3.11.18",
+        "python_version_probe_error": null,
+        "history_sha256": "3930c157ed857978917dfa01caa896dd8f79100d4cac44721d534bac56503cef",
+        "conda_package_records": 32,
+        "listed_in_user_registry": false
+      },
+      {
+        "prefix": {
+          "root": "ASH_PROJECT",
+          "relative": "conda/envs/gx-helm-gpt"
+        },
+        "python": {
+          "root": "ASH_PROJECT",
+          "relative": "conda/envs/gx-helm-gpt/bin/python"
+        },
+        "python_executable_present": true,
+        "python_version_observed": "Python 3.10.22",
+        "python_version_probe_error": null,
+        "history_sha256": "28d316c563dffae44f8dc81b32bd694bb5ff3cbd55eb6d879caf96519ec6f25b",
+        "conda_package_records": 32,
+        "listed_in_user_registry": false
+      },
+      {
+        "prefix": {
+          "root": "ASH_PROJECT",
+          "relative": "conda/envs/gx-highfold-med"
+        },
+        "python": {
+          "root": "ASH_PROJECT",
+          "relative": "conda/envs/gx-highfold-med/bin/python"
+        },
+        "python_executable_present": true,
+        "python_version_observed": "Python 3.10.22",
+        "python_version_probe_error": null,
+        "history_sha256": "cbbb12408c01e5fd9350b2799b27ad0bf84e0714f12f4f613cfbd7a5808693b4",
+        "conda_package_records": 32,
+        "listed_in_user_registry": false
+      },
+      {
+        "prefix": {
+          "root": "ASH_PROJECT",
+          "relative": "conda/envs/gx-highfold3"
+        },
+        "python": {
+          "root": "ASH_PROJECT",
+          "relative": "conda/envs/gx-highfold3/bin/python"
+        },
+        "python_executable_present": true,
+        "python_version_observed": "Python 3.12.16",
+        "python_version_probe_error": null,
+        "history_sha256": "a9c7a3e43fc38023a747e6d5137419394ceab3a0de2c86a41e51406ebbc0d05b",
+        "conda_package_records": 31,
+        "listed_in_user_registry": false
+      },
+      {
+        "prefix": {
+          "root": "ASH_PROJECT",
+          "relative": "conda/envs/gx-highplay"
+        },
+        "python": {
+          "root": "ASH_PROJECT",
+          "relative": "conda/envs/gx-highplay/bin/python"
+        },
+        "python_executable_present": true,
+        "python_version_observed": "Python 3.10.22",
+        "python_version_probe_error": null,
+        "history_sha256": "f07285f6bbce3e8db509815fbcd21221dd5fdd858f188af4b7af20168947860f",
+        "conda_package_records": 32,
+        "listed_in_user_registry": false
+      },
+      {
+        "prefix": {
+          "root": "ASH_PROJECT",
+          "relative": "conda/envs/gx-inspired"
+        },
+        "python": {
+          "root": "ASH_PROJECT",
+          "relative": "conda/envs/gx-inspired/bin/python"
+        },
+        "python_executable_present": true,
+        "python_version_observed": "Python 3.10.22",
+        "python_version_probe_error": null,
+        "history_sha256": "5422790e861fa91d8d72d40c8a2b5e318d7d1395bf48d86ffc427654d4455a20",
+        "conda_package_records": 32,
+        "listed_in_user_registry": false
+      },
+      {
+        "prefix": {
+          "root": "ASH_PROJECT",
+          "relative": "conda/envs/gx-macromnex-mcp"
+        },
+        "python": {
+          "root": "ASH_PROJECT",
+          "relative": "conda/envs/gx-macromnex-mcp/bin/python"
+        },
+        "python_executable_present": true,
+        "python_version_observed": "Python 3.11.18",
+        "python_version_probe_error": null,
+        "history_sha256": "155b36148cdaf025184eb4426ebf2fef53d0f3a635569aab8de702728c583336",
+        "conda_package_records": 26,
+        "listed_in_user_registry": false
+      },
+      {
+        "prefix": {
+          "root": "ASH_PROJECT",
+          "relative": "conda/envs/gx-multicycgt"
+        },
+        "python": {
+          "root": "ASH_PROJECT",
+          "relative": "conda/envs/gx-multicycgt/bin/python"
+        },
+        "python_executable_present": true,
+        "python_version_observed": "Python 3.10.22",
+        "python_version_probe_error": null,
+        "history_sha256": "c2e5717c197da9dd432e8510d590f98db65f661c02489d50e3d7248853766751",
+        "conda_package_records": 32,
+        "listed_in_user_registry": false
+      },
+      {
+        "prefix": {
+          "root": "ASH_PROJECT",
+          "relative": "conda/envs/gx-multicycpermea"
+        },
+        "python": {
+          "root": "ASH_PROJECT",
+          "relative": "conda/envs/gx-multicycpermea/bin/python"
+        },
+        "python_executable_present": true,
+        "python_version_observed": "Python 3.11.18",
+        "python_version_probe_error": null,
+        "history_sha256": "355dc577d3807334414ef329c01988f9a55ba1eac2d13720172c901f704f3565",
+        "conda_package_records": 32,
+        "listed_in_user_registry": false
+      },
+      {
+        "prefix": {
+          "root": "ASH_PROJECT",
+          "relative": "conda/envs/gx-mutcompute"
+        },
+        "python": {
+          "root": "ASH_PROJECT",
+          "relative": "conda/envs/gx-mutcompute/bin/python"
+        },
+        "python_executable_present": true,
+        "python_version_observed": "Python 3.10.22",
+        "python_version_probe_error": null,
+        "history_sha256": "7133a3faeb45633620884c6b1646787956638d436ea070523f1f0e5be708df2b",
+        "conda_package_records": 32,
+        "listed_in_user_registry": false
+      },
+      {
+        "prefix": {
+          "root": "ASH_PROJECT",
+          "relative": "conda/envs/gx-mutcomputex"
+        },
+        "python": {
+          "root": "ASH_PROJECT",
+          "relative": "conda/envs/gx-mutcomputex/bin/python"
+        },
+        "python_executable_present": true,
+        "python_version_observed": "Python 3.10.22",
+        "python_version_probe_error": null,
+        "history_sha256": "57cc06e1d0ad300377a0cd975ed064ea9d585fda2add720ae9ccf4b086cbe3c8",
+        "conda_package_records": 32,
+        "listed_in_user_registry": false
+      },
+      {
+        "prefix": {
+          "root": "ASH_PROJECT",
+          "relative": "conda/envs/gx-opendde"
+        },
+        "python": {
+          "root": "ASH_PROJECT",
+          "relative": "conda/envs/gx-opendde/bin/python"
+        },
+        "python_executable_present": true,
+        "python_version_observed": "Python 3.11.16",
+        "python_version_probe_error": null,
+        "history_sha256": "a49196d69b85dd26937acfc27156742a3d7df201f349542db7f71959292ccb4d",
+        "conda_package_records": 28,
+        "listed_in_user_registry": false
+      },
+      {
+        "prefix": {
+          "root": "ASH_PROJECT",
+          "relative": "conda/envs/gx-paper-graphkcat"
+        },
+        "python": {
+          "root": "ASH_PROJECT",
+          "relative": "conda/envs/gx-paper-graphkcat/bin/python"
+        },
+        "python_executable_present": true,
+        "python_version_observed": "Python 3.10.22",
+        "python_version_probe_error": null,
+        "history_sha256": "4ccd199583816e3e60dcb018f4f906ec2d9d324e5de1c2b4fbf92798772eb72f",
+        "conda_package_records": 142,
+        "listed_in_user_registry": false
+      },
+      {
+        "prefix": {
+          "root": "ASH_PROJECT",
+          "relative": "conda/envs/gx-pepflowww"
+        },
+        "python": {
+          "root": "ASH_PROJECT",
+          "relative": "conda/envs/gx-pepflowww/bin/python"
+        },
+        "python_executable_present": true,
+        "python_version_observed": "Python 3.11.18",
+        "python_version_probe_error": null,
+        "history_sha256": "4f87797fde151f84b859eac081dca408053410c0114b80b6b10619ae7ea8c2b5",
+        "conda_package_records": 32,
+        "listed_in_user_registry": false
+      },
+      {
+        "prefix": {
+          "root": "ASH_PROJECT",
+          "relative": "conda/envs/gx-proteina-complexa"
+        },
+        "python": {
+          "root": "ASH_PROJECT",
+          "relative": "conda/envs/gx-proteina-complexa/bin/python"
+        },
+        "python_executable_present": true,
+        "python_version_observed": "Python 3.12.16",
+        "python_version_probe_error": null,
+        "history_sha256": "aa64076355e554fae239a970b2e8505851f14d89d5a46623367e4c10d4114611",
+        "conda_package_records": 26,
+        "listed_in_user_registry": false
+      },
+      {
+        "prefix": {
+          "root": "ASH_PROJECT",
+          "relative": "conda/envs/gx-protenix"
+        },
+        "python": {
+          "root": "ASH_PROJECT",
+          "relative": "conda/envs/gx-protenix/bin/python"
+        },
+        "python_executable_present": true,
+        "python_version_observed": "Python 3.11.16",
+        "python_version_probe_error": null,
+        "history_sha256": "0aaa2783214acae821ac1e313fcaaf622ee486313395b4676ca44abc6f792a4e",
+        "conda_package_records": 28,
+        "listed_in_user_registry": false
+      },
+      {
+        "prefix": {
+          "root": "ASH_PROJECT",
+          "relative": "conda/envs/gx-rfd2"
+        },
+        "python": {
+          "root": "ASH_PROJECT",
+          "relative": "conda/envs/gx-rfd2/bin/python"
+        },
+        "python_executable_present": true,
+        "python_version_observed": "Python 3.11.18",
+        "python_version_probe_error": null,
+        "history_sha256": "4b01a7a19cb7a9662a082c7d61e82609dde381bd4864c780644e5e62b29f4e55",
+        "conda_package_records": 32,
+        "listed_in_user_registry": false
+      },
+      {
+        "prefix": {
+          "root": "ASH_PROJECT",
+          "relative": "conda/envs/gx-rfd4-proteina"
+        },
+        "python": {
+          "root": "ASH_PROJECT",
+          "relative": "conda/envs/gx-rfd4-proteina/bin/python"
+        },
+        "python_executable_present": true,
+        "python_version_observed": "Python 3.12.16",
+        "python_version_probe_error": null,
+        "history_sha256": "1ff31a7185bfb4bcf6d44dfc0ffaff5578e8108e76355c6f9908793528182bf8",
+        "conda_package_records": 26,
+        "listed_in_user_registry": false
+      },
+      {
+        "prefix": {
+          "root": "ASH_PROJECT",
+          "relative": "conda/envs/gx-rfpeptides"
+        },
+        "python": {
+          "root": "ASH_PROJECT",
+          "relative": "conda/envs/gx-rfpeptides/bin/python"
+        },
+        "python_executable_present": true,
+        "python_version_observed": "Python 3.9.25",
+        "python_version_probe_error": null,
+        "history_sha256": "d9be16a8e19ddb36af4552e78b02edf90ab6720e3d7bc89f9e6d9bb69bc73e4d",
+        "conda_package_records": 32,
+        "listed_in_user_registry": false
+      },
+      {
+        "prefix": {
+          "root": "ASH_PROJECT",
+          "relative": "conda/envs/horizyn"
+        },
+        "python": {
+          "root": "ASH_PROJECT",
+          "relative": "conda/envs/horizyn/bin/python"
+        },
+        "python_executable_present": true,
+        "python_version_observed": "Python 3.11.14",
+        "python_version_probe_error": null,
+        "history_sha256": "054267f8e473ee68cd31f1620f1df86e61deb31898341377a9a7a529d03097a6",
+        "conda_package_records": 221,
+        "listed_in_user_registry": true
+      },
+      {
+        "prefix": {
+          "root": "ASH_PROJECT",
+          "relative": "conda/envs/intfold_latest"
+        },
+        "python": {
+          "root": "ASH_PROJECT",
+          "relative": "conda/envs/intfold_latest/bin/python"
+        },
+        "python_executable_present": true,
+        "python_version_observed": "Python 3.11.9",
+        "python_version_probe_error": null,
+        "history_sha256": "b9a0f5234b0c8483254fd4144d8abf637d3da0ad1791728ac44f7cae6ccc0aca",
+        "conda_package_records": 54,
+        "listed_in_user_registry": false
+      },
+      {
+        "prefix": {
+          "root": "ASH_PROJECT",
+          "relative": "conda/envs/ligandmpnn"
+        },
+        "python": {
+          "root": "ASH_PROJECT",
+          "relative": "conda/envs/ligandmpnn/bin/python"
+        },
+        "python_executable_present": true,
+        "python_version_observed": "Python 3.11.17",
+        "python_version_probe_error": null,
+        "history_sha256": "b8f2c1aef5d5edc64ee859b3ed4ff72a8cfb0d198279b0775a4f7ab3acc99631",
+        "conda_package_records": 32,
+        "listed_in_user_registry": false
+      },
+      {
+        "prefix": {
+          "root": "ASH_PROJECT",
+          "relative": "conda/envs/mxfold2"
+        },
+        "python": {
+          "root": "ASH_PROJECT",
+          "relative": "conda/envs/mxfold2/bin/python"
+        },
+        "python_executable_present": true,
+        "python_version_observed": "Python 3.10.19",
+        "python_version_probe_error": null,
+        "history_sha256": "6b67522a30a81a86c81fe358fb69b270e6a15405540ea3ebbaf4b3f8d88cbc97",
+        "conda_package_records": 46,
+        "listed_in_user_registry": false
+      },
+      {
+        "prefix": {
+          "root": "ASH_PROJECT",
+          "relative": "conda/envs/openfold_latest"
+        },
+        "python": {
+          "root": "ASH_PROJECT",
+          "relative": "conda/envs/openfold_latest/bin/python"
+        },
+        "python_executable_present": true,
+        "python_version_observed": "Python 3.10.20",
+        "python_version_probe_error": null,
+        "history_sha256": "0a1f46e92cd1e3fba23ed2d81c9166a0b564a18fcab112d7227ab8ab0e1be558",
+        "conda_package_records": 223,
+        "listed_in_user_registry": false
+      },
+      {
+        "prefix": {
+          "root": "ASH_PROJECT",
+          "relative": "conda/envs/protenix"
+        },
+        "python": {
+          "root": "ASH_PROJECT",
+          "relative": "conda/envs/protenix/bin/python"
+        },
+        "python_executable_present": true,
+        "python_version_observed": "Python 3.11.5",
+        "python_version_probe_error": null,
+        "history_sha256": "bd9470b7efa810ac5255f763faf98aa7ec1e1aac5415ae8c2a4e5c7d454c1ac8",
+        "conda_package_records": 98,
+        "listed_in_user_registry": false
+      },
+      {
+        "prefix": {
+          "root": "ASH_PROJECT",
+          "relative": "conda/envs/pyfurnace"
+        },
+        "python": {
+          "root": "ASH_PROJECT",
+          "relative": "conda/envs/pyfurnace/bin/python"
+        },
+        "python_executable_present": true,
+        "python_version_observed": "Python 3.11.17",
+        "python_version_probe_error": null,
+        "history_sha256": "9e31289bd6f75ce72127a1876186309dd3fd60f018264240ffaf0c5101a1dec4",
+        "conda_package_records": 32,
+        "listed_in_user_registry": false
+      },
+      {
+        "prefix": {
+          "root": "ASH_PROJECT",
+          "relative": "conda/envs/r1126_rna"
+        },
+        "python": {
+          "root": "ASH_PROJECT",
+          "relative": "conda/envs/r1126_rna/bin/python"
+        },
+        "python_executable_present": true,
+        "python_version_observed": "Python 3.9.18",
+        "python_version_probe_error": null,
+        "history_sha256": "f12e2a33105c290b5f62df61bab49bb16b15ae4ee16eb4f89754c03335a22d90",
+        "conda_package_records": 110,
+        "listed_in_user_registry": false
+      },
+      {
+        "prefix": {
+          "root": "ASH_PROJECT",
+          "relative": "conda/envs/rmsa_env"
+        },
+        "python": {
+          "root": "ASH_PROJECT",
+          "relative": "conda/envs/rmsa_env/bin/python"
+        },
+        "python_executable_present": false,
+        "python_version_observed": null,
+        "python_version_probe_error": null,
+        "history_sha256": "f0c3687be5705bb0bda24367346b93dcbc23d6d845bc0bf43a015d7aa0927f3f",
+        "conda_package_records": 24,
+        "listed_in_user_registry": false
+      },
+      {
+        "prefix": {
+          "root": "ASH_PROJECT",
+          "relative": "conda/envs/rna2nd"
+        },
+        "python": {
+          "root": "ASH_PROJECT",
+          "relative": "conda/envs/rna2nd/bin/python"
+        },
+        "python_executable_present": true,
+        "python_version_observed": "Python 3.11.14",
+        "python_version_probe_error": null,
+        "history_sha256": "99157f38d4b0e49fb373d29e21b284063d5f46b23ec40d27f1a7bc6700311050",
+        "conda_package_records": 80,
+        "listed_in_user_registry": false
+      },
+      {
+        "prefix": {
+          "root": "ASH_PROJECT",
+          "relative": "conda/envs/rnafm"
+        },
+        "python": {
+          "root": "ASH_PROJECT",
+          "relative": "conda/envs/rnafm/bin/python"
+        },
+        "python_executable_present": true,
+        "python_version_observed": "Python 3.10.19",
+        "python_version_probe_error": null,
+        "history_sha256": "a5b7fa160abdd2ba17a176394caeb37673e76230f28f6e3cedc591c79389b40a",
+        "conda_package_records": 49,
+        "listed_in_user_registry": false
+      },
+      {
+        "prefix": {
+          "root": "ASH_PROJECT",
+          "relative": "conda/envs/tune_protenix"
+        },
+        "python": {
+          "root": "ASH_PROJECT",
+          "relative": "conda/envs/tune_protenix/bin/python"
+        },
+        "python_executable_present": true,
+        "python_version_observed": "Python 3.11.14",
+        "python_version_probe_error": null,
+        "history_sha256": "c48f353fd6c3245ee14ea775c3f697eb583e1bb93bdf48919196b9a3557920bf",
+        "conda_package_records": 158,
+        "listed_in_user_registry": false
+      },
+      {
+        "prefix": {
+          "root": "ASH_PROJECT",
+          "relative": "conda/envs/ufold"
+        },
+        "python": {
+          "root": "ASH_PROJECT",
+          "relative": "conda/envs/ufold/bin/python"
+        },
+        "python_executable_present": true,
+        "python_version_observed": "Python 3.11.18",
+        "python_version_probe_error": null,
+        "history_sha256": "cab744f3151c6fba771cdaafb8e23c6aedbe8ccb1440ff8acb812b0a7cd1234d",
+        "conda_package_records": 32,
+        "listed_in_user_registry": false
+      }
+    ]
+  },
+  "software_counts": {
+    "OS_installed_dpkg_binary_packages": 642,
+    "current_python": {
+      "python_version": "3.11.9",
+      "distribution_records": 122,
+      "unique_normalized_project_names": 121,
+      "selected_packages": {
+        "numpy": "1.26.4",
+        "biopython": "1.88",
+        "pip": "24.0"
+      }
+    },
+    "shared_code_immediate_visible_directories": 102,
+    "shared_code_distinct_resolved_directory_targets": 102,
+    "reference_cards": {
+      "count": 102,
+      "by_kind": {
+        "database": 61,
+        "method": 5,
+        "recipe": 2,
+        "research": 33,
+        "skill": 1
+      },
+      "inventory": {
+        "workspace_relative_file": "gx-v-6/product-multi-workflow/gx-h/config/science_asset_inventory.json",
+        "sha256": "c7ab69490666560829f7eb772958e5364d3cf3dd8d44a23eee8a3f764e6117c9"
+      }
+    },
+    "historical_index": {
+      "summary": {
+        "workspace_relative_file": "gx-v-6/product-multi-workflow/acceptance/science_assets/inventory/summary.json",
+        "sha256": "133335168847d659521bef32d7af3ee5778ae96a1494543d3e7266a9c95dc8c2"
+      },
+      "verified_tables": {
+        "data": {
+          "rows": 145,
+          "distinct_historical_keys_in_source_ledger": 145,
+          "sha256": "aa66ebbd59c505e6004bfeea7f57add5f1e800441b1085735e6795379f1ab70c"
+        },
+        "mcp-servers": {
+          "rows": 117,
+          "distinct_historical_keys_in_source_ledger": 117,
+          "sha256": "c8b92c70a1e1cdcd90c69a83372233e812d823e84b344522c94a4f22d7c41c31"
+        },
+        "mcp-tools": {
+          "rows": 958,
+          "distinct_historical_keys_in_source_ledger": 958,
+          "sha256": "b222055fb51c366bb721982c58987eda33c7d46f305b1a9a5ea99d4e998c34b9"
+        },
+        "methods": {
+          "rows": 164,
+          "distinct_historical_keys_in_source_ledger": 161,
+          "sha256": "68f92f1a30db2eab3eb8b9f69158fc1e92987405a08e76663e15e83fb6cbe196"
+        },
+        "research": {
+          "rows": 26,
+          "distinct_historical_keys_in_source_ledger": 26,
+          "sha256": "51b1bbe0023a290284e043da3d3d3eb9866142fd4f903b3ae1d6012cb67f90f2"
+        },
+        "skills": {
+          "rows": 554,
+          "distinct_historical_keys_in_source_ledger": 554,
+          "sha256": "94881337de66e904073e007f6aacb3cf1d04c4fd4b85cfd91663e6323c73dd4f"
+        },
+        "workflows": {
+          "rows": 192,
+          "distinct_historical_keys_in_source_ledger": 192,
+          "sha256": "6d9fe50589c16c522af9cc6f44f3865160c6ee6be242d2a7babac5b333521a26"
+        }
+      },
+      "total_rows": 2156,
+      "interpretation": "Row totals describe prior catalog coverage. A reference row or source directory alone does not establish installed or executable capability."
+    }
+  },
+  "paired_mounted_sites": {
+    "full": {
+      "probed_commit": "98b63320158f3ab73b82d636f385af8cdb96f587",
+      "python": {
+        "root": "FULL_SITE",
+        "relative": ".venv/bin/python"
+      },
+      "archived_QC_python_environment": {
+        "python": "3.11.9",
+        "package_records": 5,
+        "biopython": "1.88",
+        "numpy": "1.26.4"
+      },
+      "installed_plugin_manifest_count": 35,
+      "configured_plugin_refs": 35,
+      "configured_workflow_package_count": 8,
+      "site_workflow_packages_config_sha256": "206196c2c9a069afdd0545207abc669bfc1753e67fc80902117fa812172194c6",
+      "read_only_database_probe": "acceptance/harness_final/catalog/archive_snapshots.py",
+      "read_only_database_probe_exit": 0,
+      "databases": {
+        "reactions": {
+          "file": {
+            "root": "FULL_SITE",
+            "relative": "gx-h/var/science-assets/yeast-archive/indexes/reaction-names/rhea139-142.sqlite"
+          },
+          "configured_pin": "46efa03be146239b68bb7b2f3c1e5ec73c129c9e263e0658112de532eb7b429e",
+          "observed_sha256": "46efa03be146239b68bb7b2f3c1e5ec73c129c9e263e0658112de532eb7b429e",
+          "bytes": 37965824,
+          "read_only_verification": "matched_registered_bytes",
+          "site_file_is_symlink": true,
+          "local_persistent_source": {
+            "root": "GX_AUTO",
+            "relative": "gxdesign-harness/releases/science-native-v2/var/enzyme-assets/indexes/reaction-names/rhea139-142.sqlite"
+          }
+        },
+        "rhea": {
+          "file": {
+            "root": "FULL_SITE",
+            "relative": "gx-h/var/science-assets/yeast-archive/indexes/rhea142-sprot2026_03/lookup.sqlite"
+          },
+          "configured_pin": "76c4649d394422d7b168c74728c4c9cdefaa14fc3f8557014d144c8419d50eab",
+          "observed_sha256": "76c4649d394422d7b168c74728c4c9cdefaa14fc3f8557014d144c8419d50eab",
+          "bytes": 48123904,
+          "read_only_verification": "matched_registered_bytes",
+          "site_file_is_symlink": true,
+          "local_persistent_source": {
+            "root": "GX_AUTO",
+            "relative": "gxdesign-harness/releases/science-native-v2/var/enzyme-assets/indexes/rhea142-sprot2026_03/lookup.sqlite"
+          }
+        },
+        "enzyme": {
+          "file": {
+            "root": "FULL_SITE",
+            "relative": "gx-h/var/science-assets/yeast-archive/indexes/enzyme-food-20260128-sprot2026_03/lookup.sqlite"
+          },
+          "configured_pin": "59fdb6f554e756a19873e45bb3f1bde66fc2d86d4fa8c94bb144382b0e4aa09e",
+          "observed_sha256": "59fdb6f554e756a19873e45bb3f1bde66fc2d86d4fa8c94bb144382b0e4aa09e",
+          "bytes": 1667072,
+          "read_only_verification": "matched_registered_bytes",
+          "site_file_is_symlink": true,
+          "local_persistent_source": {
+            "root": "GX_AUTO",
+            "relative": "gxdesign-harness/releases/science-native-v2/var/enzyme-assets/indexes/enzyme-food-20260128-sprot2026_03/lookup.sqlite"
+          }
+        },
+        "kinetics": {
+          "file": {
+            "root": "FULL_SITE",
+            "relative": "gx-h/var/science-assets/yeast-archive/kinetics/brenda2026.1-sabio20260920-v1.sqlite"
+          },
+          "configured_pin": "1cac1d6d47925f227959a6c05274252b09f121801d73f931173c4b4be1c2aec3",
+          "observed_sha256": "1cac1d6d47925f227959a6c05274252b09f121801d73f931173c4b4be1c2aec3",
+          "bytes": 25427968,
+          "read_only_verification": "matched_registered_bytes",
+          "site_file_is_symlink": true,
+          "local_persistent_source": {
+            "root": "GX_AUTO",
+            "relative": "gxdesign-harness/releases/science-native-v2/var/enzyme-assets/kinetics/brenda2026.1-sabio20260920-v1.sqlite"
+          }
+        }
+      }
+    },
+    "slim": {
+      "probed_commit": "a49ef9dbb81e19bdf59bc629fbaadd33a0de8d42",
+      "python": {
+        "root": "SLIM_SITE",
+        "relative": ".venv/bin/python"
+      },
+      "archived_QC_python_environment": {
+        "python": "3.11.9",
+        "package_records": 5,
+        "biopython": "1.88",
+        "numpy": "1.26.4"
+      },
+      "installed_plugin_manifest_count": 36,
+      "configured_plugin_refs": 36,
+      "configured_workflow_package_count": 8,
+      "site_workflow_packages_config_sha256": "63533b73488ace9e6e2c5ea145724cc0095e75531dc2ce6bd291fada9c069e80",
+      "read_only_database_probe": "acceptance/harness_final/catalog/archive_snapshots.py",
+      "read_only_database_probe_exit": 0,
+      "databases": {
+        "reactions": {
+          "file": {
+            "root": "SLIM_SITE",
+            "relative": "gx-h/var/science-assets/yeast-archive/indexes/reaction-names/rhea139-142.sqlite"
+          },
+          "configured_pin": "46efa03be146239b68bb7b2f3c1e5ec73c129c9e263e0658112de532eb7b429e",
+          "observed_sha256": "46efa03be146239b68bb7b2f3c1e5ec73c129c9e263e0658112de532eb7b429e",
+          "bytes": 37965824,
+          "read_only_verification": "matched_registered_bytes",
+          "site_file_is_symlink": true,
+          "local_persistent_source": {
+            "root": "GX_AUTO",
+            "relative": "gxdesign-harness/releases/science-native-v2/var/enzyme-assets/indexes/reaction-names/rhea139-142.sqlite"
+          }
+        },
+        "rhea": {
+          "file": {
+            "root": "SLIM_SITE",
+            "relative": "gx-h/var/science-assets/yeast-archive/indexes/rhea142-sprot2026_03/lookup.sqlite"
+          },
+          "configured_pin": "76c4649d394422d7b168c74728c4c9cdefaa14fc3f8557014d144c8419d50eab",
+          "observed_sha256": "76c4649d394422d7b168c74728c4c9cdefaa14fc3f8557014d144c8419d50eab",
+          "bytes": 48123904,
+          "read_only_verification": "matched_registered_bytes",
+          "site_file_is_symlink": true,
+          "local_persistent_source": {
+            "root": "GX_AUTO",
+            "relative": "gxdesign-harness/releases/science-native-v2/var/enzyme-assets/indexes/rhea142-sprot2026_03/lookup.sqlite"
+          }
+        },
+        "enzyme": {
+          "file": {
+            "root": "SLIM_SITE",
+            "relative": "gx-h/var/science-assets/yeast-archive/indexes/enzyme-food-20260128-sprot2026_03/lookup.sqlite"
+          },
+          "configured_pin": "59fdb6f554e756a19873e45bb3f1bde66fc2d86d4fa8c94bb144382b0e4aa09e",
+          "observed_sha256": "59fdb6f554e756a19873e45bb3f1bde66fc2d86d4fa8c94bb144382b0e4aa09e",
+          "bytes": 1667072,
+          "read_only_verification": "matched_registered_bytes",
+          "site_file_is_symlink": true,
+          "local_persistent_source": {
+            "root": "GX_AUTO",
+            "relative": "gxdesign-harness/releases/science-native-v2/var/enzyme-assets/indexes/enzyme-food-20260128-sprot2026_03/lookup.sqlite"
+          }
+        },
+        "kinetics": {
+          "file": {
+            "root": "SLIM_SITE",
+            "relative": "gx-h/var/science-assets/yeast-archive/kinetics/brenda2026.1-sabio20260920-v1.sqlite"
+          },
+          "configured_pin": "1cac1d6d47925f227959a6c05274252b09f121801d73f931173c4b4be1c2aec3",
+          "observed_sha256": "1cac1d6d47925f227959a6c05274252b09f121801d73f931173c4b4be1c2aec3",
+          "bytes": 25427968,
+          "read_only_verification": "matched_registered_bytes",
+          "site_file_is_symlink": true,
+          "local_persistent_source": {
+            "root": "GX_AUTO",
+            "relative": "gxdesign-harness/releases/science-native-v2/var/enzyme-assets/kinetics/brenda2026.1-sabio20260920-v1.sqlite"
+          }
+        }
+      }
+    }
+  },
+  "shared_scientific_inputs": {
+    "public_coordinate_and_literature_files": [
+      {
+        "label": "wwPDB 5XG0",
+        "file": {
+          "root": "GX_AUTO",
+          "relative": "gx-v-6/ispetase-study-public-sources/5XG0.cif"
+        },
+        "bytes": 759856,
+        "sha256": "a5c0862be0d3b6305db7a493ca5b6cfa0f60c5c8042c8b918c250d0eb207a23f"
+      },
+      {
+        "label": "wwPDB 5XG0",
+        "file": {
+          "root": "GX_AUTO",
+          "relative": "gx-v-6/ispetase-study-public-sources/5XG0.json"
+        },
+        "bytes": 14386,
+        "sha256": "2025c47e337520037957907cf98887d6fb567cfca81f1b70d797ccdd49fc8e7d"
+      },
+      {
+        "label": "wwPDB 5XJH",
+        "file": {
+          "root": "GX_AUTO",
+          "relative": "gx-v-6/ispetase-study-public-sources/5XJH.cif"
+        },
+        "bytes": 269718,
+        "sha256": "4029b247f8e377c1e33176e722d6aaa8c1d146dbabaa09630da7087c486ea3f3"
+      },
+      {
+        "label": "wwPDB 5XJH",
+        "file": {
+          "root": "GX_AUTO",
+          "relative": "gx-v-6/ispetase-study-public-sources/5XJH.json"
+        },
+        "bytes": 13085,
+        "sha256": "99e22ba3d7c7caf0b627a5b55bbb7651b7d0d5ea8ca6390821f9aeb306907451"
+      },
+      {
+        "label": "wwPDB 6EQE",
+        "file": {
+          "root": "GX_AUTO",
+          "relative": "gx-v-6/ispetase-study-public-sources/6EQE.cif"
+        },
+        "bytes": 735682,
+        "sha256": "c7cbe5d225c3afed9e042b040adcc4514157f0ab4b9b2314783e68b6eded29ba"
+      },
+      {
+        "label": "wwPDB 6EQE",
+        "file": {
+          "root": "GX_AUTO",
+          "relative": "gx-v-6/ispetase-study-public-sources/6EQE.json"
+        },
+        "bytes": 14849,
+        "sha256": "32bf3ffcb332c852b8a011ebf4ba8815f1d625f6b1c842bc3fbd6db6612fce53"
+      },
+      {
+        "label": "PMC5727383",
+        "file": {
+          "root": "GX_AUTO",
+          "relative": "gx-v-6/ispetase-study-public-sources/PMC5727383.xml"
+        },
+        "bytes": 56092,
+        "sha256": "574f4188fcd19fa2020a5c98bd936157b1e6115a431a62818171cdcb1a501a0f"
+      },
+      {
+        "label": "PMC5785972",
+        "file": {
+          "root": "GX_AUTO",
+          "relative": "gx-v-6/ispetase-study-public-sources/PMC5785972.xml"
+        },
+        "bytes": 115488,
+        "sha256": "0a610951f53e53fd0f4c9beebdc1e69e0261c31c0ee68563bb16337875139c9e"
+      },
+      {
+        "label": "PMC5948967",
+        "file": {
+          "root": "GX_AUTO",
+          "relative": "gx-v-6/ispetase-study-public-sources/PMC5948967.xml"
+        },
+        "bytes": 118380,
+        "sha256": "cb911cfddd3c331d28b609785f492f4c0868a73e38d4399ec825da4201979b9b"
+      }
+    ],
+    "supplemental_historical_sources": [
+      {
+        "label": "wwPDB 5XH3",
+        "used_for": "historical public coordinate original",
+        "location": {
+          "root": "ASH_PROJECT",
+          "relative": "data/alphafold2/mmcif_files/5xh3.cif"
+        },
+        "exists": true,
+        "bytes": 457616,
+        "sha256": "b36143112ef93eb4e01b1f2932bf4869cd147ba9b61ae16072c50e948e3cab04"
+      },
+      {
+        "label": "wwPDB 6ILW",
+        "used_for": "historical public coordinate original",
+        "location": {
+          "root": "ASH_PROJECT",
+          "relative": "data/alphafold2/mmcif_files/6ilw.cif"
+        },
+        "exists": true,
+        "bytes": 468866,
+        "sha256": "05a39ad2490daea2a4bc4284f6e3bdbe6e038119999b6e64022534127950c284"
+      },
+      {
+        "label": "wwPDB 7QVH",
+        "used_for": "historical public coordinate original",
+        "location": {
+          "root": "ASH_PROJECT",
+          "relative": "data/alphafold2/mmcif_files/7qvh.cif"
+        },
+        "exists": true,
+        "bytes": 1312458,
+        "sha256": "389568ea6864af6d9a9b987ba1e814af17f10ab42fc172f9d0f91970a8a02d29"
+      },
+      {
+        "label": "OrganiZymeDB v1.1",
+        "used_for": "source of the historical archive reference",
+        "location": {
+          "root": "ASH_PROJECT",
+          "relative": "Protein/data/Enzyme_Databases/OrganiZymeDB/releases/zenodo_22903142/raw/files/OrganiZymeDB_v1.1.csv"
+        },
+        "exists": true,
+        "bytes": 43498735,
+        "sha256": "be31328da0b5eb1d9c54cb3fde11342bde1bb3aea1acd17b839dff22f9c7b61e"
+      },
+      {
+        "label": "PDBe SIFTS",
+        "used_for": "source of the historical archive reference",
+        "location": {
+          "root": "ASH_PROJECT",
+          "relative": "Protein/data/Enzyme_Databases/SIFTS/releases/snapshot_20261030/raw/pdb_chain_uniprot.tsv.gz"
+        },
+        "exists": true,
+        "bytes": 6306523,
+        "sha256": "59b99808af9881598fbc98f44b98b68fcd0f695cb29427c375908d5021ddf316"
+      },
+      {
+        "label": "SABIO-RK",
+        "used_for": "source of the historical archive reference",
+        "location": {
+          "root": "ASH_PROJECT",
+          "relative": "Protein/data/Systems_Biology/enzymes/SABIO_RK/full_export/pages/p00139.json"
+        },
+        "exists": true,
+        "bytes": 4341857,
+        "sha256": "5ee10a5b8a66167cb74159978e3477b6767453c2e9457f71b40c47dfccfcb5a2"
+      },
+      {
+        "label": "EpHod",
+        "used_for": "historical accession identity record",
+        "location": {
+          "root": "ASH_PROJECT",
+          "relative": "Protein/data/Enzyme_Databases/EpHod/releases/zenodo_14252615/raw/files/pHopt_data.csv"
+        },
+        "exists": true,
+        "bytes": 4841831,
+        "sha256": "6c2ce7f68e28e4130904a96fc071dbf7fe78e090bd1e408408038f01fa75a3e9"
+      },
+      {
+        "label": "EnzyBase12k",
+        "used_for": "historical accession identity record",
+        "location": {
+          "root": "ASH_PROJECT",
+          "relative": "Protein/data/Enzyme_Databases/EnzyBase12k/releases/zenodo_18405148/raw/files/metadata.csv"
+        },
+        "exists": true,
+        "bytes": 6589555,
+        "sha256": "f6dc455f24eaa73997f385bcc9a9952f8a9a0d6c9f405c472623b5a334e9e2a4"
+      }
+    ],
+    "public_coordinate_mirror": {
+      "path": {
+        "root": "ASH_PROJECT",
+        "relative": "Protein/data/Proteins/Protein_Structures/PDB_mmCIF/mmcif_protein"
+      },
+      "present": true,
+      "enumeration": "Exact referenced deposits checked, whole-mirror cardinality unspecified."
+    },
+    "read_only_archive_reference_manifest": {
+      "path": {
+        "root": "FULL_SITE",
+        "relative": "acceptance/harness_integrity/ispetase/historical/sources.json"
+      },
+      "sha256": "9ab2c7164235e2f40409ead7e8f35de32bf1eef1982e482a1efec3b3ec36fe8f"
+    },
+    "replayed_measurement_runtime": {
+      "release_local_file": "gx-h/plugins/installed/org.gx.archival-fold-calibration/1.0.0/job-scripts/score.py",
+      "source_sha256_by_site": {
+        "full": "1f69a4b3a13c319e25df7baff7afeebf772da41eecbf2921e1492d5242f52e4f",
+        "slim": "1f69a4b3a13c319e25df7baff7afeebf772da41eecbf2921e1492d5242f52e4f"
+      },
+      "domain": "observation-only comparison of deposited coordinates"
+    },
+    "database_access": "The four site assets were opened for reading. Their common backing filesystem allows writes. The release checkout supplies the plugin and its pins."
+  },
+  "inventory_evidence": {
+    "earlier_local_capture_sha256": "45fefe4b277d9f588698e3550d60ed7f05d5ef00e77833fe1cff9accd40bca63",
+    "new_read_only_mount_probe_across_sites": true,
+    "remotely_queried_resources": 0
+  }
+}

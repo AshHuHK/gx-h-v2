@@ -1,5 +1,6 @@
 """Start the public IsPETase commission, or resume its original ordinary GX Run."""
 import argparse
+from contextlib import closing
 import gzip
 import hashlib
 import json
@@ -11,6 +12,7 @@ import sys
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[2]
 RUN_KEY = "ispetase-industrial-immobilization-01"
+PROJECT = "industrial-enzyme-immobilization"
 GEOMETRY = {
     "deposited-chain-geometry@2", "deposited-backbone-qc@1",
     "deposited-macrocycle-qc@1", "deposited-polymer-record-qc@1",
@@ -52,9 +54,10 @@ def stage(private, deployment):
         cif.write_bytes(raw)
         descriptor = data / (name + "-acquisition.json")
         descriptor.write_text(json.dumps({
-            "source": [item["coordinate_url"] + "#" + item["revision"]],
-            "acquisition": [f"wwPDB:{name}:{item['revision']}"],
-            "publication": ["https://doi.org/" + item["publication_doi"]],
+            "source": f"wwPDB:{name}/revision/{item['revision']}",
+            "data": item["coordinate_url"] + "#sha256=" + item["sha256"],
+            "sha256": item["sha256"],
+            "publication": "https://doi.org/" + item["publication_doi"],
             "processing": [], "sample": None, "sampling": None,
             "applicability": "Coordinates from this deposited specimen. Sampling independence unknown.",
         }, indent=2) + "\n")
@@ -70,7 +73,7 @@ def stage(private, deployment):
     if not any(o["method"] in GEOMETRY for o in options) or not any(o["method"] in LITERATURE for o in options):
         raise ValueError("The installed release needs coordinate and publication methods")
     cfg = private / "goal-config.json"
-    contents = dict(project="industrial-enzyme-immobilization", research_effort="deep",
+    contents = dict(project=PROJECT, research_effort="deep",
                     budget_profile="oauth_research", input_files=files, capability_options=options)
     if cfg.exists() and json.loads(cfg.read_bytes()) != contents:
         raise ValueError("Use this study's existing deployment, materials and method pins")
@@ -90,12 +93,16 @@ def main():
     database = state / "gx.db"
     run = None
     if database.is_file():
-        with sqlite3.connect(database.as_uri() + "?mode=ro", uri=True) as conn:
-            runs = conn.execute("SELECT run_id FROM v6_goals").fetchall()
+        with closing(sqlite3.connect(database.as_uri() + "?mode=ro", uri=True)) as conn:
+            runs = conn.execute("""SELECT r.run_id, w.run_key, r.project_ref, g.run_id
+                FROM runs r LEFT JOIN p0_workspace_runs w USING(run_id)
+                LEFT JOIN v6_goals g USING(run_id)""").fetchall()
             if len(runs) > 1:
-                raise ValueError("This field directory contains multiple Goals")
+                raise ValueError("This field directory contains multiple Runs")
             if runs:
-                run = runs[0][0]
+                run, key, project, goal = runs[0]
+                if not goal or (key, project) != (RUN_KEY, PROJECT):
+                    raise ValueError("The state directory belongs to a different study")
     if run:
         if args.stage_only:
             print(json.dumps(dict(existing_run=run)))
@@ -106,11 +113,12 @@ def main():
         if args.stage_only:
             print(json.dumps(dict(staged=True, methods=[m["method"] for m in json.loads(config.read_bytes())["capability_options"]])))
             return
-        action = ["--run-key", RUN_KEY, "--goal-file", str(question), "--goal-config", str(config)]
+        action = ["--run-key", RUN_KEY, "--goal-file", str(question), "--goal-config", str(config),
+                  "--research-effort", "deep"]
     binary = deployment / "vendor/codex-runtime/package/vendor/x86_64-unknown-linux-musl/bin/codex"
     cmd = [sys.executable, "-B", str(ROOT / "acceptance/science_assets/deployment/start_native.py"),
            str(deployment), str(binary), str(private), "research", "--state", str(state), *action,
-           "--research-effort", "deep", "--timeout", str(args.timeout)]
+           "--timeout", str(args.timeout)]
     raise SystemExit(subprocess.call(cmd, cwd=deployment))
 
 

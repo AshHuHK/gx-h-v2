@@ -243,6 +243,181 @@
         "sha256": "0cf03cd66bf6d7ed8b1654076d12ceb34a4f657367a44d994120d37661eab237"
       },
       "digest": "f89d999be47438cff1d5d7a239d6476f86323494c502e459145e139ac84dfbbd"
+    },
+    {
+      "reference": "article-claim-verification@legacy",
+      "kind": "skill",
+      "category": "evidence",
+      "title": "Verify a claim in secondary reporting",
+      "names": {
+        "en": "Verify a claim in secondary reporting",
+        "zh-Hans": "核对二手报道",
+        "zh-Hant": "核對二手報導"
+      },
+      "purpose": "Trace a secondary report's claim to the page or panel that supports or qualifies it. 核对二手报道中的说法，并指出原论文哪一页或哪幅图支持它。",
+      "aliases": [
+        "Verify a claim in secondary reporting",
+        "核对二手报道",
+        "核對二手報導",
+        "article claim verification",
+        "报道溯源",
+        "報導溯源"
+      ],
+      "inputs": [
+        "claim in a secondary report",
+        "cited original or a record of its availability"
+      ],
+      "outputs": [
+        "source-linked claim assessment",
+        "reading coverage"
+      ],
+      "reading_guide": [
+        "Locate the reported claim and the corresponding passage, figure or table in the cited original. 核对报道原句和原论文中对应的段落、图或表。",
+        "Record any change in meaning or scope. If only the report is available, attribute the statement to it and leave the paper claim unverified. 写明转述改变了哪些含义或范围。若只能取得报道，标明出处，并保留原文核对缺口。"
+      ],
+      "limitations": "A citation or summary alone leaves the original comparison unverified. 只有引文或摘要时，原始比较仍待核对。",
+      "source": {
+        "workspace": "ash_proj",
+        "path": "GX-harness/.agents/skills/gx2understand/references/article.md",
+        "sha256": "c10d2588841c842db668a9d3bb9bef7882e4176d649990affc7ff6c25d687d35",
+        "locator": "阅读与核对, lines 24–34",
+        "quote": "逐项比较文章数字、断言和引申与原论文",
+        "char_start": 912
+      },
+      "digest": "fd676c07434eec902b2da00884c9b00f6944642e8c8339a212384c941b71415e"
+    },
+    {
+      "reference": "figure-evidence-extraction@legacy",
+      "kind": "skill",
+      "category": "evidence",
+      "title": "Extract evidence from a published figure or table",
+      "names": {
+        "en": "Extract evidence from a published figure or table",
+        "zh-Hans": "图表证据提取",
+        "zh-Hant": "圖表證據提取"
+      },
+      "purpose": "Extract a published value with its figure or table locator, units, denominator and uncertainty. 从论文图表提取数值，记录其位置、单位、分母及不确定性。",
+      "aliases": [
+        "Extract evidence from a published figure or table",
+        "图表证据提取",
+        "圖表證據提取",
+        "figure evidence extraction",
+        "evidence extraction",
+        "图表读数",
+        "圖表讀數"
+      ],
+      "inputs": [
+        "original publication",
+        "figure panel or table cell"
+      ],
+      "outputs": [
+        "located measurement",
+        "reported units and denominator",
+        "missing measurement details"
+      ],
+      "reading_guide": [
+        "Identify the physical page and panel or table cell. Read its labels, figure legend or table notes to determine what was measured. 标出 PDF 物理页码及图中面板或表格单元，结合标注、图例或表注确认量测对象。",
+        "Transcribe the comparison group, units, denominator and uncertainty as reported. Name any missing fields so the scope of the comparison is clear. 按原文记录比较组、单位、分母和不确定性，将缺项标为未报告。"
+      ],
+      "limitations": "A cropped figure may omit a denominator or the definition of its error bars. 图像裁剪可能遗漏分母或误差线的定义。",
+      "source": {
+        "workspace": "ash_proj",
+        "path": "GX-harness/gxdesign-test/kb4/papers/README.md",
+        "sha256": "40e3534f93fb7eade5c9b5fafbff63ace38e558c12ab55eaad49240a21cdc1bd",
+        "locator": "阅读顺序, lines 51–60 and 证据记录规则, lines 79–86",
+        "quote": "数字必须同时交代单位、分母、数据 split、对照和不确定性。",
+        "char_start": 3302
+      },
+      "digest": "908ba98fe669e25bd7f774ec598e762ec2dd77e2482a200e19e2bed91785d7b3"
+    },
+    {
+      "reference": "cross-study-evidence@legacy",
+      "kind": "skill",
+      "category": "evidence",
+      "title": "Assess corroboration across studies",
+      "names": {
+        "en": "Assess corroboration across studies",
+        "zh-Hans": "跨研究印证",
+        "zh-Hant": "跨研究印證"
+      },
+      "purpose": "Compare the original samples, endpoints and conditions behind two published claims. 比对两篇研究的原始样本、终点及条件，判断结论能否互相印证。",
+      "aliases": [
+        "Assess corroboration across studies",
+        "跨研究印证",
+        "跨研究印證",
+        "cross-study corroboration",
+        "conflicting studies",
+        "证据独立性",
+        "證據獨立性"
+      ],
+      "inputs": [
+        "two located claims",
+        "sample provenance and comparison conditions"
+      ],
+      "outputs": [
+        "relationship between claims",
+        "evidence of sample independence"
+      ],
+      "reading_guide": [
+        "Set the two locators side by side. Identify the common question, endpoint and conditions before describing conflicting results. 并列两处原文定位，先核对研究问题、终点及条件，再判断结果是否矛盾。",
+        "Trace shared data and secondary analyses before counting independent support. Record a scope difference or uncertain independence when the sources leave it unresolved. 清点共用数据和二次分析。条件差异或样本独立性不明时，如实记录。"
+      ],
+      "limitations": "Differences in the measured endpoint or the underlying sample can change the interpretation. 终点或样本不同会改变对结论关系的判断。",
+      "source": {
+        "workspace": "ash_proj",
+        "path": "GX-harness/gxdesign-test/kb4/pipeline/prompts/crosscheck.md",
+        "sha256": "3f0b8a6de8f63e544a758c6d7036884c560c796373baf62c3c897e0ba7b3e442",
+        "locator": "CONTRADICTS, SUPPORTS and QUALIFIES, lines 22–46",
+        "quote": "同一个问题、可比的设定、相反的结论",
+        "char_start": 504
+      },
+      "digest": "432962c0b924b75511669d87963d1a0a66b5f54844c8512a3c3a7d45040df037"
+    },
+    {
+      "reference": "brenda-kinetic-record-interpretation@legacy",
+      "kind": "skill",
+      "category": "evidence",
+      "title": "Interpret published BRENDA kinetic records",
+      "names": {
+        "en": "Interpret published BRENDA kinetic records",
+        "zh-Hans": "酶动力学记录判读",
+        "zh-Hant": "酶動力學記錄判讀"
+      },
+      "purpose": "Relate an archived enzyme measurement to the organism, publication and assay conditions recorded for it. 将 BRENDA 中的酶学记录对应到来源生物、原论文及所报告的测定条件。",
+      "aliases": [
+        "Interpret published BRENDA kinetic records",
+        "酶动力学记录判读",
+        "酶動力學記錄判讀",
+        "archived kinetics interpretation",
+        "BRENDA kinetic record",
+        "酶学记录",
+        "酶學記錄"
+      ],
+      "inputs": [
+        "published kinetic record",
+        "cited study or database release"
+      ],
+      "outputs": [
+        "source and condition comparison",
+        "interpretation of record counts"
+      ],
+      "reading_guide": [
+        "Follow the recorded organism and publication, and the protein identifier where available. Compare the reported endpoint, units and experimental conditions for the records in question. 核对来源生物、论文及可得的蛋白标识，比较记录所指的终点、单位和条件。",
+        "Read the release's counting definition before interpreting a total. To establish independent measurements, trace entries to the observations in their cited studies. 先查相应数据库版本的计数口径，再以原论文中的观测判断有多少独立测量。"
+      ],
+      "limitations": "A database entry count describes archive coverage. A missing assay condition leaves comparability uncertain. 条目数描述数据库收录范围。测定条件缺失时，结果是否可比仍不确定。",
+      "source": {
+        "workspace": "ash_proj",
+        "path": "GX-harness/.agents/skills/db-brenda-paper/references/paper.md",
+        "sha256": "6322bcf8c2b303e3c8bc1b5ef61c25d0c065ea0ba1416e530748b290a5431f5e",
+        "locator": "BRENDA content—status quo and new data, Table 1 footnote and following paragraph, lines 68–70",
+        "quote": "kinetic data, including experimental conditions.",
+        "char_start": 12530,
+        "doi": "10.1093/nar/gkaf1113",
+        "citation": "Hauenstein et al., Nucleic Acids Research 54 (2026), D527–D534",
+        "license": "CC BY 4.0"
+      },
+      "digest": "1dbc176e5199195e583dde3b78b637d7f82966b236c41317e1a305c5c6c4dd1a"
     }
   ]
 }

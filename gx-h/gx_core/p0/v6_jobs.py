@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 from collections import Counter
+from functools import lru_cache
 import json
+import stat
 
 from ..capabilities import environments, input_domain, manifest, registry, shipped, storage
 from ..domain import clock, ids, machines
@@ -191,6 +193,8 @@ def confirmed_result_identity(conn, node_id, proof, *, verify_inputs=False):
                 != admission.get("module_capability", {}).get("plugin"))
             or (identity["version"] == 2 and (identity["provider"] != admission.get("execution_provider")
                                                or identity["program_sha256"] != admission.get("program_sha256")))
+            or ("external_data_sha256" in admission and identity.get("required_data_sha256") is not None
+                and identity["required_data_sha256"] != admission["external_data_sha256"])
             or identity["manifest_sha256"] != method["sha256"] or identity["roles"] != roles
             or identity["parameters"] != admission["parameters"]
             or _runtime_identity(identity["runtime"]) != environment):
@@ -275,21 +279,87 @@ def _dependencies(conn, node, spec, *, check_all=False):
     return refs
 
 
-def _small_data_pins(paths):
-    # Hash small release assets without adding a scan of a shared dataset or
-    # model-weight directory to ordinary Job admission.
+def _site_declaration(path, mounts):
+    root = manifest.harness_root() / "var/science-assets"
+    if not path.is_relative_to(root):
+        return None
+    parts = path.relative_to(root).parts
+    if len(parts) < 2:
+        return None
+    name, *member = parts
+    if name not in mounts:
+        index = root / (name + ".sha256.json")
+        try:
+            record = json.loads(index.read_bytes())
+            if (not isinstance(record, dict) or type(record.get("read_only")) is not bool
+                    or not isinstance(record.get("files"), dict)):
+                raise ValueError("expected read_only and a mapping of files to SHA-256")
+        except FileNotFoundError:
+            record = {"read_only": False, "files": {}}
+        except (OSError, ValueError) as exc:
+            raise SchemaInvalid(f"Invalid site snapshot declaration {index}: {exc}") from exc
+        mounts[name] = record
+    record = mounts[name]
+    relative = "/".join(member)
+    if relative not in record["files"]:
+        return None
+    return record["read_only"], record["files"][relative]
+
+
+def _file_revision(info):
+    return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
+
+
+@lru_cache(maxsize=128)
+def _site_digest(path, revision):
+    # Only a full byte verification may enter this process's warm cache.
+    observed = ids.sha256_of_file(path)
+    if _file_revision(path.stat()) != revision:
+        raise SchemaInvalid(f"Site snapshot changed during verification: {path}")
+    return observed
+
+
+def required_data_pins(paths, *, site_snapshots):
+    # Ordinary small asset hashing retains its cumulative bound. Site installations
+    # may separately pin individual files from immutable, read-only collections.
     remaining = 1024 * 1024
     pins = {}
+    mounts = {}
+    complete = True
     for item in paths:
         try:
             path = manifest.resolve_path(item)
-            if not path.is_file() or path.stat().st_size > remaining:
-                return None
-            remaining -= path.stat().st_size
-            pins[item] = ids.sha256_of_file(path)
         except (GxError, OSError, KeyError):
-            return None
-    return pins
+            complete = False
+            continue
+        declaration = _site_declaration(path, mounts) if site_snapshots else None
+        if declaration is not None:
+            read_only, expected = declaration
+            if not read_only:
+                complete = False
+                continue
+            try:
+                info = path.stat()
+                if not stat.S_ISREG(info.st_mode) or not isinstance(expected, str) or not manifest.SHA256.fullmatch(expected):
+                    raise SchemaInvalid(f"Expected a regular site snapshot and its SHA-256: {item}")
+                observed = _site_digest(path, _file_revision(info))
+            except OSError as exc:
+                raise SchemaInvalid(f"Cannot verify site snapshot {item}: {exc}") from exc
+            if observed != expected:
+                raise SchemaInvalid(f"Site snapshot bytes differ from the installation pin: {item}",
+                                    details={"expected_sha256": expected, "observed_sha256": observed})
+            pins[item] = observed
+            continue
+        try:
+            info = path.stat()
+            if not complete or not stat.S_ISREG(info.st_mode) or info.st_size > remaining:
+                complete = False
+                continue
+            remaining -= info.st_size
+            pins[item] = ids.sha256_of_file(path)
+        except OSError:
+            complete = False
+    return pins if complete else None
 
 
 def program_pins(method, environment):
@@ -325,6 +395,7 @@ def method_identity(conn, run_id, cap, method, entries, params, *, module_bindin
     runtime = environments.require_ready(conn, method["env_id"])
     resources = manifest.effective_resources(method["manifest"], {})
     env = execution._runtime(runtime, resources, {})
+    current = harness_policy.current(conn, run_id)
     identity = {
         "version": 1,
         "capability": cap,
@@ -334,10 +405,10 @@ def method_identity(conn, run_id, cap, method, entries, params, *, module_bindin
         **({"module_provider": module_binding["descriptor"].get("plugin")} if module_binding else {}),
         "runtime": env,
         "method_dependencies": v6_method_context.dependencies(conn, run_id, cap, runtime["python_executable"], module_binding=module_binding),
-        **({"required_data_sha256": _small_data_pins(method["manifest"]["required_data"])}
+        **({"required_data_sha256": required_data_pins(method["manifest"]["required_data"], site_snapshots=current)}
            if method["manifest"].get("required_data") else {}),
     }
-    if not harness_policy.current(conn, run_id):
+    if not current:
         return identity
     declared = method["manifest"]
     domain = input_domain.declarations(declared["method_card"].get("applicable_domain"),
@@ -548,8 +619,11 @@ def fence_admission(conn, request, request_sha, key, job_id, amounts, runtime, m
     identity = json.loads(attempt["identity_json"])
     if identity["version"] == 2 and (identity["provider"] != provider or identity["program_sha256"] != program_sha256):
         raise SchemaInvalid("The executing provider changed after the node was prepared")
+    # A previously compiled, unpinned node retains its independent execution
+    # when the station later installs a verified snapshot for that path.
     if "required_data_sha256" in identity and identity["required_data_sha256"] != required_data:
-        raise SchemaInvalid("Required method data changed after the graph node was prepared")
+        if not (identity["required_data_sha256"] is None and identity.get("independent_node") == node["node_id"]):
+            raise SchemaInvalid("Required method data changed after the graph node was prepared")
     if identity.get("method_dependencies", {}) != method_dependencies:
         raise SchemaInvalid("Method dependencies changed after the graph node was prepared")
     compiled_env = identity["runtime"]
@@ -916,7 +990,7 @@ def _run_node(conn, node, service, window):
             source = None
     if source:
         # A previously parked attempt may resume with different data, interpreter or SVD.
-        if paths and _small_data_pins(paths) != identity["required_data_sha256"]:
+        if paths and required_data_pins(paths, site_snapshots=current_contract) != identity["required_data_sha256"]:
             raise SchemaInvalid("Required method data changed before the previous result could be reused")
         active = environments.require_ready(conn, method["env_id"])
         local = module_methods.for_spec(conn, node["run_id"], spec)

@@ -15,3 +15,19 @@ PYTHONPATH=.:gx-h:gx-h/tests:acceptance/v62a GX_CODEX_OFFLINE=1 python -B -m uni
 ```
 
 Two baseline regressions are retained for each release in `baselines.json` and the referenced logs. The eight new tests exercise concurrent first admissions, simultaneous subscriptions with three separate delivered briefs, physical cancellation and cold recovery, driver-level reuse, a subsequent warm hit after the producer withdrew, isolated seats, excluded terminal producer work, explicit independent computation, and mismatched execution inputs. The digest checks for modified weight declarations and seed parameters use identity-layer fixtures. The CPU end-to-end tests use a pinned deterministic method. The tests leave existing historical runs and their evidence unchanged.
+
+## Large site snapshots
+
+A station can supply `gx-h/var/science-assets/MOUNT.sha256.json` alongside a mount used by a method's `required_data`. Use a relative member name and the publisher's SHA-256 for each frozen file. Set `read_only` to true only for a version that the station will keep stable during execution. Atomically install updates to the declaration. The existing archive mount command verifies the four publisher digests and writes this declaration beside the symlink. Running it again on an existing installation uses the same mounted source.
+
+```json
+{"read_only": true, "files": {"level.bin": "64864d97b7617d67b076642792191935e18a25c7954d630cb9544c7b19fdc370"}}
+```
+
+The Job owner streams the selected member and compares the complete digest on its first use in a process. A bounded cache reuses the observation while device, inode, size, modification time and change time match. A fresh process verifies the member again. Replacing or truncating a declared file invalidates the observation, including truncation below 1 MiB. Files declared mutable remain independent. Other files retain the cumulative 1 MiB limit. Unregistered directories and large files have no reusable data identity. A previously compiled independent node retains its own operation and Job when its mount gains a declaration. For fully pinned new Goal Jobs the physical admission record includes the path-to-digest map in `external_data_sha256`.
+
+The [instrument regression](../../harness_integrity/site_snapshots/test_site_snapshots.py) admits a Goal with the ordinary research command, dispatches the installed deterministic CPU reader to two seats using scripted native callbacks, and resumes a third compatible request in a fresh public driver process. Both original seats receive the reading at byte offset 1,048,576 from the same physical Job and Artifact. The mutable, wrong-content and truncated cases use the same method and supplied query.
+
+```sh
+GX_CODEX_OFFLINE=1 PYTHONPATH=.:gx-h:gx-h/tests:acceptance/v62a .venv/bin/python -B -m unittest -v acceptance.harness_integrity.site_snapshots.test_site_snapshots
+```

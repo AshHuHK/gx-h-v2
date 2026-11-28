@@ -6,6 +6,9 @@ from ..persistence import store
 from . import metering, waits
 
 
+HARD_TOKEN_REASON = "reported native use reached the hard token budget"
+
+
 def subtree_balances(conn, ref, lines):
     """Account for work funded by this Run, eliminating internal allotments."""
     rows = conn.execute(
@@ -213,7 +216,7 @@ def allowance(conn, run_id, ref, binding):
         if team and all(line["scope"]==ref for line in crossed):
             raise HoldActive("the team's reported native use reached its token budget",
                              details={"reason":"budget_reserved","team_id":team[0],**crossed[0]})
-        raise BudgetExceeded("reported native use reached the hard token budget",
+        raise BudgetExceeded(HARD_TOKEN_REASON,
                              details={"reason":"budget_exhausted","key":"tokens",**crossed[-1]})
     for line in constrained:
         if line["available_tokens"]<=0 and line["committed_tokens"]>line["settled_tokens"]+line["reserved_tokens"]:

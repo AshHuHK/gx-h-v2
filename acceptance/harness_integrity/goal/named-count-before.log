@@ -1,0 +1,33 @@
+test_named_count_survives_retained_clause_and_stays_withdrawn_after_reinstatement (acceptance.harness_integrity.goal.test_count_progress.CountProgress.test_named_count_survives_retained_clause_and_stays_withdrawn_after_reinstatement) ... FAIL
+
+======================================================================
+FAIL: test_named_count_survives_retained_clause_and_stays_withdrawn_after_reinstatement (acceptance.harness_integrity.goal.test_count_progress.CountProgress.test_named_count_survives_retained_clause_and_stays_withdrawn_after_reinstatement)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/tmp/gx-kernel-audit-930bde1/acceptance/harness_integrity/goal/test_count_progress.py", line 259, in test_named_count_survives_retained_clause_and_stays_withdrawn_after_reinstatement
+    self.assertEqual(s.brief(s.lead)["pi_quantity_scope"]["bindings"], [original])
+AssertionError: Lists differ: [] != [{'id': 'quantity_7f04d0bd024917cbf0d9c79f[366 chars]: 1}]
+
+Second list contains 1 additional elements.
+First extra element 0:
+{'id': 'quantity_7f04d0bd024917cbf0d9c79f913cd14b', 'item_id': 'target_count', 'measurement': {'capability': 'sensor-calibration@1', 'inputs': ['gxa_01m8h0y1pappr71r0k'], 'metric_id': 'paired_count', 'output_name': 'calibration.json', 'parameters': {}, 'unit': 'pairs'}, 'minimum': 3, 'quantity_text': '3', 'quote': 'Count at least 3 paired voltage measurements from the target recording.', 'source_version': 1}
+
+- []
++ [{'id': 'quantity_7f04d0bd024917cbf0d9c79f913cd14b',
++   'item_id': 'target_count',
++   'measurement': {'capability': 'sensor-calibration@1',
++                   'inputs': ['gxa_01m8h0y1pappr71r0k'],
++                   'metric_id': 'paired_count',
++                   'output_name': 'calibration.json',
++                   'parameters': {},
++                   'unit': 'pairs'},
++   'minimum': 3,
++   'quantity_text': '3',
++   'quote': 'Count at least 3 paired voltage measurements from the target '
++            'recording.',
++   'source_version': 1}]
+
+----------------------------------------------------------------------
+Ran 1 test in 4.995s
+
+FAILED (failures=1)

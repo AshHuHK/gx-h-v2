@@ -12,6 +12,7 @@ from . import intent, manifest, v621_metrics, v6_jobs
 
 POLICY = "gx.pi-quantities/1"
 EVENT = "research.pi.quantities"
+GENERATED_ENTITIES = "gx.cohort.unique_entities_generated"
 TEXT = {"type":"string", "minLength":1}
 MEASUREMENT = {"type":"object", "additionalProperties":False,
     "required":["capability","inputs","parameters","output_name","metric_id","unit"], "properties":{
@@ -22,7 +23,10 @@ FIELD = {"type":"array", "description": (
     "Use [] when you find no count requirement. Omission records that the Lead declared no count. Copy quantity_text exactly and interpret its "
     "minimum. Use item_id if quoting a named quantitative_commitment instead of the Goal. "
     "When known, supply the approved method, exact ordered visible input refs, parameters, declared integer "
-    "output metric and unit that measure this quantity. A still-unbound measurement may be added in a later "
+    "output metric and unit that measure this quantity. For a Run-wide unique generated-entity count, "
+    "use metric_id gx.cohort.unique_entities_generated and unit entities, and identify one applicable "
+    "producer's method, inputs and named generated_cohort output. All delivered generating Jobs contribute "
+    "distinct entities to that count. A still-unbound measurement may be added in a later "
     "overview. Use source_version for the original Goal after a clarification. Leave measurement absent "
     "when no suitable measurement is available. Do not treat a date, identifier or illustrative number as a requirement."),
     "items":{"type":"object","additionalProperties":False,"required":["quote","quantity_text","minimum"],
@@ -161,7 +165,11 @@ def _measurement(conn, rid, measure, visible):
         view = registry.candidate(conn, method)
         output = next((d for d in view["manifest"]["outputs"] if d["name"] == measure["output_name"]), {})
         metric = output.get("metric_specs", {}).get(measure["metric_id"], {})
-        if metric.get("op") != "integer/1" or metric.get("unit") != measure["unit"] or metric.get("scale", 1) != 1:
+        if measure["metric_id"] == GENERATED_ENTITIES:
+            if (measure["unit"] != "entities" or output.get("kind", "").split(":")[-1] != "generated_cohort" or
+                    output.get("nature") not in ("analysis", "model_prediction")):
+                return None
+        elif metric.get("op") != "integer/1" or metric.get("unit") != measure["unit"] or metric.get("scale", 1) != 1:
             return None
         demand = v6_jobs.validate_node(conn, rid, spec, limits={})
         if not registry.active_view(conn, view,run_id=rid)["environment"]["ready"]:
@@ -172,6 +180,31 @@ def _measurement(conn, rid, measure, visible):
     return inputs, parameters, view["manifest_sha256"], demand
 
 
+def _scalar_progress(conn, rid, measure, metrics, inputs, parameters, digest):
+    best, refs = 0, []
+    for metric in metrics.values():
+        cap = metric.get("method", {})
+        if (metric.get("schema") != v621_metrics.SCHEMA or metric["metric_id"] != measure["metric_id"]
+                or metric["unit"] != measure["unit"] or metric["output_name"] != measure["output_name"]
+                or cap.get("sha256") != digest or metric.get("op") != "integer/1"
+                or f"{cap.get('id')}@{cap.get('version')}" != measure["capability"]):
+            continue
+        try:
+            admission = manifest.read_manifest(conn, metric["job_id"])["admission"]
+            if ({i["role"]:i["artifact_ref"] for i in admission["inputs"]} != inputs or
+                    ids.canonical_json(admission["parameters"]) != ids.canonical_json(parameters)):
+                continue
+            # A released module can cite a metric; credit only its immutable producing Job bytes.
+            exact = next((m for m in v621_metrics.from_output(conn,rid,metric["artifact_ref"])
+                          if m["metric_ref"] == metric["metric_ref"] and m.get("schema") == v621_metrics.SCHEMA), None)
+            if not exact or type(exact["value"]) is not int or exact["value"] < best:
+                continue
+            best, refs = exact["value"], [exact["artifact_ref"]]
+        except (GxError, OSError, ValueError):
+            continue
+    return best, refs
+
+
 def prepare(conn, task, metrics):
     """Resolve only a deficient, applicable measurement. The writer rechecks resource availability."""
     rid = task["run_id"]
@@ -179,35 +212,28 @@ def prepare(conn, task, metrics):
     bindings = _current_bindings(conn,rid,row)
     visible = set(json.loads(task["visible_refs_json"]))
     result = []
+    generated = None
     for binding in bindings.values():
         measure = binding.get("measurement")
         if not measure or not (call := _measurement(conn, rid, measure, visible)):
             continue
         inputs, parameters, digest, demand = call
-        best, refs = 0, []
-        for metric in metrics.values():
-            cap = metric.get("method", {})
-            if (metric.get("schema") != v621_metrics.SCHEMA or metric["metric_id"] != measure["metric_id"]
-                    or metric["unit"] != measure["unit"] or metric["output_name"] != measure["output_name"]
-                    or cap.get("sha256") != digest or metric.get("op") != "integer/1"
-                    or f"{cap.get('id')}@{cap.get('version')}" != measure["capability"]):
-                continue
-            try:
-                admission = manifest.read_manifest(conn, metric["job_id"])["admission"]
-                if ({i["role"]:i["artifact_ref"] for i in admission["inputs"]} != inputs or
-                        ids.canonical_json(admission["parameters"]) != ids.canonical_json(parameters)):
-                    continue
-                # A released module can cite a metric; credit only its immutable producing Job bytes.
-                exact = next((m for m in v621_metrics.from_output(conn,rid,metric["artifact_ref"])
-                              if m["metric_ref"] == metric["metric_ref"] and m.get("schema") == v621_metrics.SCHEMA), None)
-                if not exact or type(exact["value"]) is not int or exact["value"] < best:
-                    continue
-                best, refs = exact["value"], [exact["artifact_ref"]]
-            except (GxError, OSError, ValueError):
-                continue
+        unreadable = []
+        if measure["metric_id"] == GENERATED_ENTITIES:
+            from . import candidate_cohort
+            if generated is None:
+                generated = candidate_cohort.generated_progress(conn, rid, visible)
+            best, refs, unreadable = generated
+        else:
+            best, refs = _scalar_progress(conn, rid, measure, metrics, inputs, parameters, digest)
         if best < binding["minimum"]:
+            progress = {"measurement_status": "verified" if refs else "no_matching_verified_output",
+                        "remaining": binding["minimum"] - best}
+            if unreadable:
+                progress = {"measurement_status": "verified_lower_bound", "unreadable_jobs": unreadable,
+                            "remaining_upper_bound": binding["minimum"] - best}
             result.append({"id":binding["id"], "quote":binding["quote"], "minimum":binding["minimum"], "observed":best,
-                "measurement_status":"verified" if refs else "no_matching_verified_output",
+                **progress,
                 "unit":measure["unit"], "metric_id":measure["metric_id"], "output_name":measure["output_name"],
                 "capability":measure["capability"],"evidence":refs,"inputs":measure["inputs"],"demand":demand})
     return (row["event_id"] if row else None, result)

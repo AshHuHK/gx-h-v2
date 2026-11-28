@@ -400,7 +400,8 @@ def main(out, checks=None):
     source = {"commit": git("rev-parse", "HEAD"), "dirty": git("status", "--short"), "command": [sys.executable, *sys.argv]}
     save(out / "source.json", source)
     env = clash_env()
-    binary = Path(os.environ.get("GX_P0_CODEX") or find_binary()).resolve()
+    from gx_core.p0 import codex_runtime
+    binary = codex_runtime.resolve()
     version = subprocess.check_output([binary, "--version"], text=True).strip()
     assert version == "codex-cli " + CODEX_VERSION, version
     cases = {}

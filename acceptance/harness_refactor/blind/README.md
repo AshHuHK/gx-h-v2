@@ -15,7 +15,7 @@
 
 ## 重現
 
-在完整研發樹根目錄啟動，也可以用 GX_P0_CODEX 指向部署已安裝的官方二進位檔；啟動前仍須與發行版 SHA 相符。原產品狀態、native sessions、受限對照資料及匿名解碼表放在自己指定的私有工作區。需要 epoch 內首次啟動的新研究可用新空目錄；續行保留已綁定的原工作區。若硬中斷後不確定 native turn 是否已送出，保留 launch receipt 並用原 rollout 對帳；請勿刪去 launch receipt 另開試驗。
+在安裝了完整 Codex 套件的發行版根目錄執行。線上檢查、三臂試驗和盲評均由 `launch.py` 把發行版內的 Codex 絕對路徑交給登記腳本及其子進程。原腳本會在連線前核對發行版 SHA。匯出與摘要可直接離線執行。原產品狀態、native sessions、受限對照資料及匿名解碼表放在自己指定的私有工作區。需要 epoch 內首次啟動的新研究可用新空目錄；續行保留已綁定的原工作區。若硬中斷後不確定 native turn 是否已送出，保留 launch receipt 並用原 rollout 對帳；請勿刪去 launch receipt 另開試驗。
 
 ```bash
 case_dir=acceptance/harness_refactor/blind
@@ -24,14 +24,14 @@ candidate_tip="$(git rev-parse HEAD)"
 baseline_dir=../harness-refactor-baseline-50d31f5
 # 首次部署才建基線工作樹
 git worktree add --detach "$baseline_dir" 50d31f5
-.venv/bin/python -B "$case_dir/probe.py" ../harness-refactor-field-private/check
+.venv/bin/python -B "$case_dir/launch.py" probe ../harness-refactor-field-private/check
 for arm in stock baseline revised; do
-  .venv/bin/python -B "$case_dir/trial.py" "$study" "$arm" \
+  .venv/bin/python -B "$case_dir/launch.py" trial "$study" "$arm" \
     --baseline "$baseline_dir" --candidate "$candidate_tip" &
 done
 wait
 .venv/bin/python -B "$case_dir/score.py" "$study" export
-.venv/bin/python -B "$case_dir/score.py" "$study" judge
+.venv/bin/python -B "$case_dir/launch.py" judge "$study"
 .venv/bin/python -B "$case_dir/score.py" "$study" summary
 ```
 

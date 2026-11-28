@@ -8,6 +8,7 @@ import sys
 from tempfile import TemporaryDirectory
 import unittest
 
+from acceptance.release_runtime import provision_runtime
 from acceptance.harness_final.macro.test_portable_stages import deployment
 from acceptance.v622.test_close import SurveyedStudy
 
@@ -23,6 +24,7 @@ class SensorAdmission(unittest.TestCase):
     def setUp(self):
         self.work = Path(self.enterContext(TemporaryDirectory()))
         self.live = self.work / "release"
+        provision_runtime(ROOT, self.live)
         for name in ("bin", "gx-h"):
             shutil.copytree(ROOT / name, self.live / name, symlinks=True,
                             ignore=shutil.ignore_patterns("var", "__pycache__", "node_modules", "tests"))

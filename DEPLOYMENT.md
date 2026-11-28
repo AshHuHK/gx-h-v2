@@ -22,30 +22,19 @@
 
 `doctor` 检查实际二进制版本、代理入口、App Server 的 `account/read` 和 `model/list`。输出 `ready: true` 表示所选模型的目录声明覆盖三个所需档位。需要重新验证上游推理可用性时，可单独运行 `./bin/gx-p0 doctor --smoke`。这会向所选模型发出一次计入账号用量的 `xhigh` 短文本请求，并核对原生 turn 终态和回答。普通 `doctor` 只读取账户与目录。
 
-## 在另一台 Linux 主机安装相同 CLI
+## 在 Linux x86_64 发布目录安装科研宿主
 
-安装路径可放在用户目录。下面的命令复用本包的代理设置，检查本地 Clash 监听后再调用 npm。启动器对已有绕过表取允许环回地址的交集。
+在该发布目录运行离线安装器。将官方 Linux x64 归档作为输入，安装器按发布锁验证后把客户端安装到发布目录内。可以通过同一 GX 入口检查登录和宿主状态。
 
 ```bash
-PYTHONPATH=gx-h python3 -B - <<'PY'
-from pathlib import Path
-import subprocess
-from gx_core.p0.profiles import clash_env
-
-env = clash_env()
-prefix = Path.home() / ".local/gx-codex-p0"
-subprocess.run([
-    "npm", "--proxy", env["HTTP_PROXY"], "--https-proxy", env["HTTPS_PROXY"],
-    "--registry", "https://registry.npmjs.org", "install", "--prefix", str(prefix),
-    "--ignore-scripts", "--no-audit", "--no-fund", "@openai/codex@0.169.0",
-], env=env, check=True)
-PY
-export GX_P0_CODEX="$HOME/.local/gx-codex-p0/node_modules/.bin/codex"
-./bin/gx-p0 login
+python3 scripts/release_assets.py runtime --codex-archive /path/to/codex-0.169.0-linux-x64.tgz
+./bin/gx-p0 login-status
 ./bin/gx-p0 doctor
 ```
 
-已有官方二进制时，`GX_P0_CODEX` 也可直接指向它；随后优先使用便携发布包中的固定二进制，再从 `PATH` 解析 `codex`。npm 包同时声明了对应平台的原生可选依赖，执行安装需允许 optional dependencies。正式运行默认使用 `openai` 和 ChatGPT OAuth，科研角色也可以选用在同一官方客户端中注册的 Responses 服务。本机部署启用官方 `respect_system_proxy` 并关闭 `system_proxy_fallback`。任一配置的 Clash 入口连接失败时，启动器给出地址并停止发起网络请求。[官方 CLI 发行文件核验](acceptance/runs/schema/cli-provenance.json) · [模型、Provider 与角色工具配置](MODEL_PROFILES.md)
+普通 `gx-p0 research` 从本发布的 `vendor/codex-runtime` 启动宿主。研究启动及恢复都使用同一条选择规则；在已有研究上导出已关闭的结果可离线进行。终端可独立升级全局 Codex。[离线安装说明](RELEASE.md)
+
+正式运行默认使用 `openai` 和 ChatGPT OAuth，科研角色也可以选用在同一官方客户端中注册的 Responses 服务。本机部署启用官方 `respect_system_proxy` 并关闭 `system_proxy_fallback`。任一配置的 Clash 入口连接失败时，启动器给出地址并停止发起网络请求。[官方 CLI 发行文件核验](acceptance/runs/schema/cli-provenance.json) · [模型、Provider 与角色工具配置](MODEL_PROFILES.md)
 
 ## 角色档位
 

@@ -139,6 +139,10 @@
     {
       "path": "org.gx.polymer-record-qc/1.0.0",
       "sha256": "9c2c30524aa079981718ff3e902b12501305870cf61197ea4d0e2218ecc6d61b"
+    },
+    {
+      "path": "org.gx.macrocycle-closure/1.0.0",
+      "sha256": "b2fe7bd4ed4ee43e335faeb3d070b66a710a5b5e419b687167bf1c07488a56a5"
     }
   ],
   "packages": [

@@ -4,7 +4,6 @@ from contextlib import closing
 import hashlib
 import json
 from pathlib import Path
-import shutil
 import sqlite3
 import subprocess
 import tempfile
@@ -12,6 +11,7 @@ import time
 from unittest.mock import patch
 
 from e2e_grid import fixture_env
+from release_runtime import binary_for_probe
 import e2e_responses as responses
 from gx_core.p0.cli import demo_spec
 
@@ -195,6 +195,6 @@ def run(out, codex):
 if __name__=="__main__":
     parser=argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--output",required=True,type=Path)
-    parser.add_argument("--codex",default="codex")
+    parser.add_argument("--codex", type=Path, help="Path to this release's bundled Codex")
     args=parser.parse_args()
-    run(args.output.resolve(),shutil.which(args.codex))
+    run(args.output.resolve(), binary_for_probe(args.codex))

@@ -1,7 +1,6 @@
 """Run ordinary operator messages through the official App Server and a scripted localhost model."""
 import argparse
 import json
-import shutil
 import sqlite3
 import subprocess
 import tempfile
@@ -9,6 +8,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from e2e_grid import fixture_env
+from release_runtime import binary_for_probe
 import e2e_responses
 
 
@@ -124,6 +124,6 @@ def run(out, binary):
 if __name__ == "__main__":
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--output", required=True, type=Path)
-    p.add_argument("--codex", default="codex")
+    p.add_argument("--codex", type=Path, help="Path to this release's bundled Codex")
     args = p.parse_args()
-    run(args.output, shutil.which(args.codex))
+    run(args.output, binary_for_probe(args.codex))

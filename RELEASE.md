@@ -17,6 +17,18 @@ python3 -B scripts/release_assets.py all
 ./bin/gx-p0 --help
 ```
 
+### 在源码 checkout 离线安装 Codex
+
+在 Linux x86_64 上，从发布根目录运行下列命令。将参数换成本机已有的官方 npm 发行包。源码 checkout 已包含同版本的 Codex 源码归档，安装器从中提取配套的模型目录。两份归档都通过发行锁校验。
+
+```bash
+python3 -B scripts/release_assets.py runtime \
+  --codex-archive /path/to/codex-0.169.0-linux-x64.tgz
+vendor/codex-runtime/package/vendor/x86_64-unknown-linux-musl/bin/codex --version
+```
+
+若官方包已放在本发布的 `release-assets/codex-0.169.0-linux-x64.tgz`，直接运行 `python3 -B scripts/release_assets.py runtime`。安装结果列出本发布内的可执行文件和模型目录 `vendor/codex/codex-rs/models-manager/models.json` 及各自的 SHA-256。版本输出应为 `codex-cli 0.169.0`。安装后可以移走外部安装介质。需要完整源码和实验协议时，将同一条安装命令的 `runtime` 改为 `codex`。使用 `all` 还会安装 Cordis 依赖。[版本、源码和文件摘要](release-assets/lock.json)
+
 坐标独立复算和科研 PDF 阅读使用随附的离线 wheel。在解包目录创建本机虚拟环境，后续各个终端使用此环境启动、运行和恢复项目。
 
 ```bash
@@ -34,7 +46,7 @@ python3.11 -m venv .venv
 PYTHONPATH=gx-h:. .venv/bin/python -B -m acceptance.science_capabilities.pdf_source_release
 ```
 
-安装器校验上游源码归档中的 Git commit、10,235 个文件和链接、源码许可、Schema 逐文件清单、npm 发行包的 SHA-512 与原生可执行文件的 SHA-256。完整 Linux npm 包保留官方辅助程序和各组件许可证。GX 可直接使用已安装的官方客户端。有明确部署需要时，使用 `GX_P0_CODEX` 指定相同版本的可执行文件。[Codex 许可证](release-assets/licenses/codex/LICENSE) · [上游 NOTICE](release-assets/licenses/codex/NOTICE) · [协议文件摘要](acceptance/runs/schema/schema.sha256) · [项目启动、授权与恢复](DEPLOYMENT.md)
+完整安装校验上游源码归档中的 Git commit、10,235 个文件和链接、源码许可、Schema 逐文件清单、npm 发行包的 SHA-512 与原生可执行文件及模型目录的 SHA-256。完整 Linux npm 包保留官方辅助程序和各组件许可证。GX 从当前发布的 `vendor/codex-runtime` 启动已安装的官方客户端。[Codex 许可证](release-assets/licenses/codex/LICENSE) · [上游 NOTICE](release-assets/licenses/codex/NOTICE) · [协议文件摘要](acceptance/runs/schema/schema.sha256) · [项目启动、授权与恢复](DEPLOYMENT.md)
 
 ## 一次离线复验
 

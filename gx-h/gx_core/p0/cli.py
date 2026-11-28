@@ -442,6 +442,8 @@ def main(argv=None):
     deployment.add_commands(commands)
     from ..plugins.cli import add_commands as add_plugin_commands
     add_plugin_commands(commands)
+    from ..capabilities.science_sites import add_commands as add_science_env_commands
+    add_science_env_commands(commands)
     from .operator import add_commands
     add_commands(commands)
     for name in ("start", "status", "run", "resume", "stop", "message", "conversation", "team", "observe", "assign-material", "capabilities", "cohort"):

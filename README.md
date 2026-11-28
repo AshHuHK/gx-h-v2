@@ -1,5 +1,7 @@
 # GX-H V6.2.3 自主科研
 
+此分支發布 2026-11-28 的 Harness 與科研分析更新，涵蓋 Run Lead 結題、子席交接、公開結構的閉環幾何質控及 CCD 資料鏡像。完整工作站版另含跨靶點生成與優化插件。OAuth 與 Kimi 的同 Run 分工記錄在[混合科研路由方案](docs/GX_V6_OAuth_Kimi_混合科研路由方案.md)，目前實跑回執涵蓋 Kimi 單席。
+
 新研究的 Lead 可自行選法、委派與局部重開路線，並以具名證據喚醒後續決策。普通入口、舊 Run 相容及各類回執見[Harness 重構與研究分工](acceptance/harness_refactor/README.md)。
 
 GX 追蹤每項量測何時首次可得、哪位研究者實際收到，以及哪些數值進入正式結論。本版用兩份公開 mmCIF 原件檢查局部區段對幾何摘要的影響，並提供經官方 Codex 宿主執行的公開研究試點。[版本簽收](V623_ACCEPTANCE.md) · [真資料研究報告](acceptance/v623/V623_SCIENCE_REPORT.md) · [公開四格操作](acceptance/v623/oauth/README.md)
@@ -37,6 +39,8 @@ bin/gx-p0 research --state ./runs/pcna --run-key pcna-first-01 \
 本版把原始材料、具名量測、Lead 實際收到的數字和正式主張連在一起。新 Goal 可採用同一套 deep 研究政策單層執行或委派。舊 Run 延用啟動時的證據政策及插件版本。[V6.2.1 驗收與回放](V621_ACCEPTANCE.md) · [座標材料取得與版本](examples/v621-coordinate-analysis/README.md) · [逐項機讀收據](acceptance/v621/receipts/index.json)
 
 ## V6.2B 科研決策
+
+普通科研中，模組用 `gx_submit_module_report` 把完整或部分成果交給 Lead。受委派的分支 Lead 可在授權範圍內停止自己的分支。只有整個 Run 的 Scientific Lead 可以結題；取得 `gx_close_run` 的 Lead 用它提交結論、證據與仍待解答的問題。GX 保存這筆決定，並沿用既有的報告交接與在途作業處置流程。
 
 Lead 可以盤點資料與方法、調閱離線文獻、比較可證偽的假設，再根據發布的證據決定改路、維持或收斂。每項主張同時保留證據方向、成熟度與理由。可從同一個 Goal 入口啟動 quick、medium 或 deep 研究。[啟動與續跑](V62B_DEPLOYMENT.md) · [驗收結果與逐案收據](V62B_ACCEPTANCE.md)
 

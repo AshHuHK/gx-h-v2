@@ -178,6 +178,8 @@ class ScientificPremises(unittest.TestCase):
         for name in ("gx_core","contracts","config"):
             shutil.copytree(PRODUCT/"gx-h"/name,release/"gx-h"/name,dirs_exist_ok=True,
                             ignore=shutil.ignore_patterns("__pycache__","*.pyc"))
+        from acceptance.release_runtime import provision_runtime
+        provision_runtime(PRODUCT, release)
         resumed = subprocess.run(cmd,cwd=release,env={**os.environ,"PYTHONPATH":str(release/"gx-h"),"GX_CODEX_OFFLINE":"1"},
                                  capture_output=True,text=True,timeout=45)
         self.assertEqual(resumed.returncode,75,resumed.stderr+resumed.stdout)

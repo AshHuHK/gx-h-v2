@@ -1,0 +1,41 @@
+{
+  "schema": "gx.design_screen_policy/1",
+  "comment": [
+    "Which method families may not run under an objective the station's screen stopped.",
+    "",
+    "The screen itself is not here: it belongs to gx_core/planning/screen_policy.json and",
+    "orchestration/service.run_start already runs it for every Run and records the result on",
+    "the objective. Measured 2026-11-28: a BLOCKED result refuses admission, but a",
+    "NEEDS_HUMAN_REVIEW result was recorded and not enforced, so a Run whose text tripped a",
+    "biosafety tripwire still went ACTIVE. This file closes that gap for the method classes",
+    "where it matters, by refusing the Job rather than re-screening anything.",
+    "",
+    "The list is keyed on the method family in the capability's own method card, which is read",
+    "through capabilities.registry.method_card. A plugin therefore cannot exempt itself: it",
+    "declares what it is, and the station decides which kinds need a cleared objective.",
+    "",
+    "Adding a family here only ever refuses more. An absent family is unaffected, which is why",
+    "the existing installed methods keep their behaviour."
+  ],
+  "blocking_results": ["BLOCKED", "NEEDS_HUMAN_REVIEW"],
+  "unscreened_is_blocking": true,
+  "unscreened_note": "A Run with no objective record cannot show a cleared screen, so a listed family is refused there too rather than defaulting open.",
+  "families": [
+    {
+      "family": "de_novo_backbone_generation",
+      "why": "Generates new protein or peptide backbones against a chosen target from noise."
+    },
+    {
+      "family": "binder_interface_design",
+      "why": "Optimises a new molecule against a named target interface end to end."
+    },
+    {
+      "family": "macrocycle_backbone_generation",
+      "why": "Generates new macrocyclic peptide backbones against a chosen target surface."
+    },
+    {
+      "family": "enzyme_active_site_redesign",
+      "why": "Alters residues around a catalytic site to change activity or substrate scope."
+    }
+  ]
+}

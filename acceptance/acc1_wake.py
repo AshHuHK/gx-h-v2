@@ -5,6 +5,7 @@ from contextlib import closing
 import json
 import os
 from pathlib import Path
+import runpy
 import signal
 import subprocess
 import sys
@@ -25,13 +26,13 @@ from gx_core.p0.roots import Roots
 from gx_core.persistence import records, store
 
 
-def relay(argv):
+def relay(target, argv):
     """Transparent stdio until the wake. Preserve the already-accepted native turn after GX dies."""
-    target = Path(os.environ['GX_WAKE_ORACLE'])
+    binary = find_binary(argv[0])
     gx_pid = os.getppid()
-    info = {}
+    info = {'codex_executable': str(binary.relative_to(PACKAGE))}
     started = threading.Event()
-    with subprocess.Popen([os.environ['GX_WAKE_ELF'], *argv], stdin=subprocess.PIPE,
+    with subprocess.Popen([binary, *argv[1:]], stdin=subprocess.PIPE,
                           stdout=subprocess.PIPE, stderr=subprocess.DEVNULL) as native:
         def forward_requests():
             for line in sys.stdin.buffer:
@@ -62,6 +63,21 @@ def relay(argv):
                     native.terminate()
                     break
     return 0
+
+
+def fault_cli(target, args):
+    """Add the wire observer only to the CLI process that the test kills."""
+    from gx_core.hostobs import app_server_client
+
+    transport = app_server_client.StdioTransport
+
+    def observed_transport(argv, **options):
+        return transport([sys.executable, __file__, '--wake-relay', target, *argv], **options)
+
+    entry = str(PACKAGE / 'bin' / 'gx-p0')
+    sys.argv = [entry, *args]
+    with patch.object(app_server_client, 'StdioTransport', observed_transport):
+        runpy.run_path(entry, run_name='__main__')
 
 
 def seed(state, probe, env):
@@ -119,7 +135,7 @@ def measure(probe, *, expired_wait):
     pdir = probe.directory
     state = pdir / 'state'
     env = {**probe.env, 'GX_P0_TEST': '1', 'GX_P0_MODEL': 'gpt-6.1-sol', 'GX_P0_TEST_PROVIDER': probe.provider,
-           'GX_P0_CODEX': str(probe.binary), 'PYTHONDONTWRITEBYTECODE': '1'}
+           'PYTHONDONTWRITEBYTECODE': '1'}
     ids = seed(state, probe, env)
     if expired_wait:
         # Advance only the fixture worker's lease to simulate downtime without touching the Job,
@@ -129,11 +145,10 @@ def measure(probe, *, expired_wait):
             conn.execute('UPDATE leases SET expires_at=? WHERE lease_id=?', (clock.iso_after(-2), ids['lease']))
     initial = snapshot(state, ids)
     oracle_file = pdir / 'official.json'
-    cli = [str(PACKAGE / 'bin' / 'gx-p0'), 'run', '--state', str(state)]
-    fault_env = {**env, 'GX_P0_CODEX': str(Path(__file__).resolve()), 'GX_WAKE_ELF': str(probe.binary),
-                 'GX_WAKE_ORACLE': str(oracle_file)}
+    cli_args = ['run', '--state', str(state)]
     count = len(probe.peer.rows)
-    cut = subprocess.run([*cli, '--timeout', '15'], env=fault_env, capture_output=True, timeout=30)
+    cut = subprocess.run([sys.executable, __file__, '--fault-cli', str(oracle_file), *cli_args, '--timeout', '15'],
+                         env=env, capture_output=True, timeout=30)
     if cut.returncode != -signal.SIGKILL:
         return {'passed': False, 'failed_check': 'original waiter reached official wake ACK',
                 'simulated_wait_lease_expiry': expired_wait, 'ids': ids, 'initial': initial,
@@ -151,7 +166,8 @@ def measure(probe, *, expired_wait):
     assert wake['state'] == 'sending' and wake['turn_id'] is None
     assert faulted['roots'][0]['wait_job_id'] == ids['job'] and oracle['native_completion'] == 'completed'
     assert before == count + 1
-    restored = subprocess.run([*cli, '--timeout', '3'], env=env, capture_output=True, timeout=20)
+    restored = subprocess.run([str(PACKAGE / 'bin' / 'gx-p0'), *cli_args, '--timeout', '3'],
+                              env=env, capture_output=True, timeout=20)
     assert restored.returncode in (0, 75), (restored.returncode, restored.stderr.decode()[:1000])
     after = snapshot(state, ids)
     status = json.loads(restored.stdout)
@@ -187,8 +203,10 @@ def measure(probe, *, expired_wait):
 
 
 if __name__ == '__main__':
-    if 'app-server' in sys.argv[1:]:
-        raise SystemExit(relay(sys.argv[1:]))
+    if sys.argv[1:2] == ['--fault-cli']:
+        fault_cli(sys.argv[2], sys.argv[3:])
+    if sys.argv[1:2] == ['--wake-relay']:
+        raise SystemExit(relay(Path(sys.argv[2]), sys.argv[3:]))
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--out', type=Path, required=True)
     parser.add_argument('--expire-wait', action='store_true')

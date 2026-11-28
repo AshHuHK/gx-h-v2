@@ -1,9 +1,7 @@
 """Run the package's xhigh smoke command against a local scripted Responses service."""
 
 import json
-import os
 from pathlib import Path
-import shutil
 import subprocess
 import tempfile
 import threading
@@ -29,9 +27,6 @@ class SmokePeer(Peer):
 
 
 def run():
-    binary = shutil.which(os.environ.get("GX_P0_CODEX") or "codex")
-    if binary is None:
-        raise FileNotFoundError("Select the pinned Codex CLI with GX_P0_CODEX.")
     catalog = PACKAGE / "vendor/codex/codex-rs/models-manager/models.json"
     models = json.loads(catalog.read_text())["models"]
     model = next(row["slug"] for row in models if row["visibility"] == "list" and row["supported_in_api"]
@@ -40,7 +35,7 @@ def run():
         server = threading.Thread(target=peer.serve_forever, daemon=True)
         server.start()
         try:
-            env = fixture_env(Path(work), peer, binary)
+            env = fixture_env(Path(work), peer)
             env["GX_P0_MODEL"] = model
             config = Path(env["CODEX_HOME"]) / "config.toml"
             config.write_text(f"model_catalog_json = {json.dumps(str(catalog))}\n" + config.read_text())

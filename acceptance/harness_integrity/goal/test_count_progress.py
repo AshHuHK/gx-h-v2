@@ -17,6 +17,7 @@ from acceptance.v622.test_close import CloseStudy, close_decision
 from acceptance.v62a.interleavings_fixture import PRODUCT, draft
 from gx_core.artifacts import ArtifactService
 from gx_core.p0 import manifest
+from acceptance.release_runtime import provision_runtime
 from gx_core.plugins.catalog import package_digest
 
 
@@ -112,6 +113,7 @@ class CountProgress(unittest.TestCase):
         cls.addClassCleanup(cls.temp.cleanup)
         cls.work = Path(cls.temp.name)
         cls.release = cls.work / "release"
+        provision_runtime(PRODUCT, cls.release)
         for dirname in ("bin", "gx-h"):
             shutil.copytree(PRODUCT / dirname, cls.release / dirname, symlinks=True,
                             ignore=shutil.ignore_patterns("__pycache__", "var", "tests"))

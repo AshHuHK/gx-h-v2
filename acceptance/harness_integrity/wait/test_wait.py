@@ -10,6 +10,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
+from acceptance.release_runtime import provision_runtime
 from acceptance.v622.test_close import CloseStudy, SurveyedStudy, actual_packet
 from gx_core import config, contracts
 from gx_core.capabilities import manifest
@@ -35,6 +36,7 @@ class WaterStudy(unittest.TestCase):
         self.folder = Path(self.enterContext(tempfile.TemporaryDirectory()))
         release = self.folder / "product/gx-h"
         release.mkdir(parents=True)
+        provision_runtime(ROOT, release.parent)
         for name in ("contracts", "adapters", "runtime", "workflows"):
             (release / name).symlink_to(config.HARNESS_ROOT / name, target_is_directory=True)
         shutil.copytree(config.HARNESS_ROOT / "gx_core", release / "gx_core", ignore=shutil.ignore_patterns("__pycache__"))

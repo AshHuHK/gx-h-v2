@@ -388,7 +388,8 @@ def execute(args):
             stack.enter_context(patch('e2e_responses.fixture_action',
                                       partial(peer_action, finish_if_stable=args.fixture_stop_if_stable)))
             server = stack.enter_context(local_responses(out / 'requests.jsonl'))
-            codex = shutil.which(os.environ.get('GX_P0_CODEX', 'codex'))
+            from gx_core.p0 import codex_runtime
+            codex = codex_runtime.resolve_text()
             env_dir = (Path(stack.enter_context(tempfile.TemporaryDirectory())) if home.is_dir() else state)
             env = fixture_env(env_dir, server, codex)
             env.update(HOME=str(state), CODEX_HOME=str(home))

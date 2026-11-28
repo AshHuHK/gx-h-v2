@@ -9,6 +9,7 @@ import sys
 ROOT = Path(__file__).resolve().parents[2]
 sys.path[:0] = [str(ROOT), str(ROOT / "gx-h")]
 from acceptance.v623.oauth import host
+from gx_core.p0.codex_runtime import CodexRuntimeUnavailable
 from gx_core.p0.profiles import codex_executable
 
 
@@ -19,11 +20,10 @@ def main():
     args = parser.parse_args()
     if not args.command:
         parser.error("supply a gx-p0 command")
-    command = codex_executable()
-    binary = shutil.which(command)
-    if binary is None:
-        parser.exit(2, f"GX cannot find {command}. Put Codex on PATH or set GX_P0_CODEX.\n")
-    binary = os.path.abspath(binary)
+    try:
+        binary = codex_executable()
+    except CodexRuntimeUnavailable as error:
+        parser.exit(2, f"{error}\n")
     work = args.work.expanduser().resolve()
     work.mkdir(parents=True, exist_ok=True, mode=0o700)
     identity = hashlib.sha256(os.fsencode(work)).hexdigest()

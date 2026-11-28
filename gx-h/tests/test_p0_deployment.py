@@ -8,7 +8,7 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
 
-from gx_core.p0 import deployment, profiles
+from gx_core.p0 import codex_runtime, deployment, profiles
 
 
 def profile_environment(**values):
@@ -17,11 +17,11 @@ def profile_environment(**values):
 
 
 class DeploymentTests(unittest.TestCase):
-    def test_native_app_server_uses_installed_codex_or_explicit_command(self):
-        with profile_environment():
-            self.assertEqual(profiles.app_server_argv(provider="openai")[0], "codex")
-        with profile_environment(GX_P0_CODEX="/opt/gx/bin/official-codex"):
-            self.assertEqual(profiles.app_server_argv(provider="openai")[0], "/opt/gx/bin/official-codex")
+    def test_native_app_server_uses_the_current_release_binary(self):
+        with patch.object(codex_runtime, "resolve_text", return_value="/release/vendor/codex") as installed:
+            with profile_environment(GX_P0_CODEX="/opt/gx/bin/other-codex"):
+                self.assertEqual(profiles.app_server_argv(provider="openai")[0], "/release/vendor/codex")
+            installed.assert_called_once_with()
 
     def test_roles_and_task_classes(self):
         expected = {

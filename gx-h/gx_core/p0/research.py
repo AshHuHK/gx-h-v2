@@ -104,7 +104,7 @@ def _read_task_card(args):
 
 
 def execute(args, directory):
-    from . import cli, research_report
+    from . import cli, codex_runtime, research_report
     task_card = None
     if getattr(args, "task_card", None):
         args.goal, task_card = _read_task_card(args)
@@ -135,6 +135,8 @@ def execute(args, directory):
                 status = {"run_id":previous["run_id"], "status":previous["status"], "goal_status":"CLOSED"}
                 action = "export_closed"
             else:
+                # A missing host must not admit a new Run or unpause an existing one.
+                codex_runtime.resolve()
                 status = (cli.snapshot(conn, previous["run_id"]) if previous else
                           cli.start(conn, directory, spec, run_key=args.run_key))
                 rid = status["run_id"]

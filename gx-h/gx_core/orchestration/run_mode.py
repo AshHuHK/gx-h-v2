@@ -96,7 +96,7 @@ class StaticWorkflow:
 
 
 class ResearchGoal:
-    decision_tools = ("gx_decide_revision", "gx_submit_module_report")
+    decision_tools = ("gx_decide_revision", "gx_close_run", "gx_submit_module_report")
 
     def start_project(self, conn, directory, spec, run_key, current):
         from ..p0 import v6_goal

@@ -189,7 +189,7 @@ def main():
     cli.add_argument("--binary", type=Path)
     cli.add_argument("--output", type=Path, default=PACKAGE / "acceptance/runs/intent-notification")
     args = cli.parse_args()
-    binary = args.binary or find_binary()
+    binary = find_binary(args.binary)
     args.output.mkdir(parents=True, exist_ok=True)
     failed = 0
     for mode in ("idle", "active"):

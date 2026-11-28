@@ -3,7 +3,6 @@ from contextlib import closing
 import json
 import os
 from pathlib import Path
-import shutil
 import sqlite3
 import subprocess
 import sys
@@ -74,9 +73,7 @@ class RunningGauge(FutureWater):
     def setUp(self):
         work = Path(self.enterContext(tempfile.TemporaryDirectory()))
         self.peer = self.enterContext(local_responses.responses(gauge_response))
-        binary = os.environ.get("GX_P0_CODEX") or shutil.which("codex")
-        self.assertIsNotNone(binary, "Set GX_P0_CODEX to the official release Codex binary")
-        self.env = local_responses.environment(work, self.peer, binary)
+        self.env = local_responses.environment(work, self.peer)
         self.enterContext(patch.dict(os.environ, self.env))
         super().setUp()
 

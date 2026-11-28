@@ -3,13 +3,13 @@ import argparse
 from contextlib import closing
 import json
 from pathlib import Path
-import shutil
 import sqlite3
 import subprocess
 import sys
 import tempfile
 
 from e2e_grid import fixture_env
+from release_runtime import binary_for_probe
 from e2e_responses import local_responses
 
 PACKAGE = Path(__file__).resolve().parents[1]
@@ -145,6 +145,6 @@ def run(out, binary):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--output", required=True, type=Path)
-    parser.add_argument("--codex", default="codex")
+    parser.add_argument("--codex", type=Path, help="Path to this release's bundled Codex")
     args = parser.parse_args()
-    run(args.output.resolve(), shutil.which(args.codex))
+    run(args.output.resolve(), binary_for_probe(args.codex))

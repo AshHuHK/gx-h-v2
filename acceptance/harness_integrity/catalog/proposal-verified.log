@@ -1,0 +1,8 @@
+test_directed_material_keeps_knowledge_in_its_granted_scope (acceptance.harness_integrity.catalog.test_proposal.Proposal.test_directed_material_keeps_knowledge_in_its_granted_scope) ... ok
+test_isolated_reviewers_and_competing_source_visible_drafts (acceptance.harness_integrity.catalog.test_proposal.Proposal.test_isolated_reviewers_and_competing_source_visible_drafts) ... ok
+test_specialist_proposal_and_operator_release_to_successor (acceptance.harness_integrity.catalog.test_proposal.Proposal.test_specialist_proposal_and_operator_release_to_successor) ... ok
+
+----------------------------------------------------------------------
+Ran 3 tests in 2.300s
+
+OK

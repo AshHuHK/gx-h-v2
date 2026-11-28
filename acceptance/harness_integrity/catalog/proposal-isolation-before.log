@@ -1,0 +1,16 @@
+test_directed_material_keeps_knowledge_in_its_granted_scope (acceptance.harness_integrity.catalog.test_proposal.Proposal.test_directed_material_keeps_knowledge_in_its_granted_scope) ... ok
+test_isolated_reviewers_and_competing_source_visible_drafts (acceptance.harness_integrity.catalog.test_proposal.Proposal.test_isolated_reviewers_and_competing_source_visible_drafts) ... FAIL
+test_specialist_proposal_and_operator_release_to_successor (acceptance.harness_integrity.catalog.test_proposal.Proposal.test_specialist_proposal_and_operator_release_to_successor) ... ok
+
+======================================================================
+FAIL: test_isolated_reviewers_and_competing_source_visible_drafts (acceptance.harness_integrity.catalog.test_proposal.Proposal.test_isolated_reviewers_and_competing_source_visible_drafts)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/tmp/gx-catalog-skills-706/acceptance/harness_integrity/catalog/test_proposal.py", line 212, in test_isolated_reviewers_and_competing_source_visible_drafts
+    with self.assertRaises(GxError):
+AssertionError: GxError not raised
+
+----------------------------------------------------------------------
+Ran 3 tests in 2.224s
+
+FAILED (failures=1)

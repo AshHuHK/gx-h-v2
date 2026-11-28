@@ -62,10 +62,8 @@ def summarize(conn, run):
                     "WHERE run_id=? AND status='OPEN' ORDER BY rowid", (rid,))],
             }
             if goal and goal["status"] == "OPEN" and run["status"] == "ACTIVE":
-                wait = v6_goal.waiting_for(conn, rid)
-                if wait:
-                    result["waiting_for"] = {k: wait[k] for k in
-                        ("kind", "reason", "routes", "continue_with") if k in wait}
+                if wait := v6_goal.waiting_for(conn, rid):
+                    result["waiting_for"] = wait
         pause = store.loads(run, "paused_json") or {}
         if run["status"] == "PAUSED":
             result["pause"] = {k: pause[k] for k in ("reason", "at", "continue_from") if k in pause}

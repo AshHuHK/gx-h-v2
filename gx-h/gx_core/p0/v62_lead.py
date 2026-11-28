@@ -21,7 +21,8 @@ def branch_ids(conn, run_id):
 def attach_reports(conn, brief, cursor, policy):
     from . import v62_reports
     reports, report_index = v62_reports.report_views(conn, brief["run_id"], through_cursor=cursor,
-                                                     per_report_bytes=policy["report_bytes"], total_bytes=policy["brief_bytes"])
+                                                     per_report_bytes=policy["report_bytes"], total_bytes=policy["brief_bytes"],
+                                                     lead_refs=set(brief["evidence_refs"]))
     brief["module_reports"] = reports
     if report_index:
         brief["module_report_index"] = report_index
@@ -358,6 +359,12 @@ def deliver(conn, brief, limit):
     indexed_reports = {entry["report_ref"]: entry for entry in report_index}
     for row in packet["module_reports"]:
         original = indexed_reports.get(row["report_ref"], {})
+        if handoff := original.get("partial_handoff"):
+            row["partial_handoff"] = handoff
+            if _size(packet) > room:
+                row["partial_handoff"] = {"reason": handoff["reason"], "read_full_brief": True}
+                if _size(packet) > room:
+                    del row["partial_handoff"]
         message = original.get("researcher_message")
         if message:
             row["researcher_message"] = message

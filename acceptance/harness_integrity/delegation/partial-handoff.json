@@ -1,0 +1,408 @@
+{
+  "original_failure": {
+    "release": "0fc1d17ca10d7ae1471f4e70a01a3e4aa7251229",
+    "run": "gxr_01m8h6mpk7pcwr5f24",
+    "report": {
+      "ref": "gxa_38c979a5b4a275c4585aff12e3bf91ec44f8871ca6f1aaa29deb98ff4cae757d",
+      "sha256": "a8fe496ec784202d3560607e3558caa41f2495dabe621c9f22368fe6ed520e8c"
+    },
+    "normal_research": "The module completed a source read, a topic hint and one CPU Job. The released GX PARTIAL had no source locator, remaining-work guidance, or next steps.",
+    "fixture_correction": "The scripted successor originally used a bare number from an output without a declared metric. The report owner rejected it. The accepted successor reads the stored value, cites its output, and records its interpretation separately."
+  },
+  "field_diagnosis": {
+    "read_only": true,
+    "first_two_token_limited_seats": [
+      {
+        "source_read_callbacks": 48,
+        "hint_callbacks": 1,
+        "released_sources": 11,
+        "booked_tokens": 382081
+      },
+      {
+        "source_read_callbacks": 124,
+        "hint_callbacks": 1,
+        "released_sources": 10,
+        "booked_tokens": 377877
+      }
+    ],
+    "each_token_limit": 360000,
+    "each_findings": 0,
+    "each_source_quotations": 0,
+    "each_next_steps": 0
+  },
+  "prior_report_only_disclosure": {
+    "run": "gxr_01m8h6tm32c48czeps",
+    "report": "gxa_2de0635c7bab89a595c989f67bee9ec88becfd0916c1b419965499da93325679",
+    "recipient": "module_a97e3398725a443d9b9788680b8c044d",
+    "grant": [
+      "gxa_2de0635c7bab89a595c989f67bee9ec88becfd0916c1b419965499da93325679"
+    ],
+    "source_omitted": true,
+    "raw_and_history": {
+      "raw": "SCOPE_DENIED",
+      "history": "SCOPE_DENIED"
+    },
+    "topic_title_in_report": true,
+    "hint_id_in_report": true,
+    "raw_locator_receipt_in_report": true,
+    "raw_text_in_report": false,
+    "topic_title_in_context": false,
+    "shared_hint": {
+      "hint_id": "gxtmsg_01m8h6tmja0sa1s0r3",
+      "topic": "Station reading 63.8 units"
+    },
+    "delivered_normal_callback": "gx_read_artifact"
+  },
+  "corrected_report_only_probe": {
+    "run": "gxr_01m8h714jvgk14etxz",
+    "report": "gxa_cffcdf7aa499cf51093a26f15408de088997c7c61cae6762be5e41aa957641c8",
+    "recipient": "module_2894c8387d18da21a27b2ed320e617f4",
+    "grant": [
+      "gxa_cffcdf7aa499cf51093a26f15408de088997c7c61cae6762be5e41aa957641c8"
+    ],
+    "source_omitted": true,
+    "raw_and_history": {
+      "raw": "SCOPE_DENIED",
+      "history": "SCOPE_DENIED"
+    },
+    "topic_title_in_report": false,
+    "hint_id_in_report": false,
+    "raw_locator_receipt_in_report": false,
+    "raw_text_in_report": false,
+    "topic_title_in_context": false,
+    "shared_hint": null,
+    "delivered_normal_callback": "gx_read_artifact"
+  },
+  "closed_baseline_cold_research": {
+    "original_release": "0fc1d17ca10d7ae1471f4e70a01a3e4aa7251229",
+    "before": {
+      "run_id": "gxr_01m8h6mpk7pcwr5f24",
+      "tables": {
+        "events": {
+          "records": 88,
+          "sha256": "7c35450e92ecfd529f4d16c921e57063d26aa2fc662be0c57fe069f0b9601f38"
+        },
+        "jobs": {
+          "records": 1,
+          "sha256": "39045dd83f3e3159fa17942d8d46954cb416a11f52d20cd5f4b6da9a2fdb9cc4"
+        },
+        "budget_reservations": {
+          "records": 7,
+          "sha256": "641a7b082aecf417f33acfb6468fdd42720eb38f7e5c308e6afedf03cee7224a"
+        },
+        "v62_modules": {
+          "records": 1,
+          "sha256": "b4d8fd85a4017f4adef92c9bbb19a5d3e97665f6d9f083bd196e7924dcd5e67a"
+        },
+        "v62_module_reports": {
+          "records": 1,
+          "sha256": "21c28e1d6a2aa3f202fec5062ea5837e4784b6f6221a769669cca0842c8ef6b5"
+        },
+        "v62_module_wakes": {
+          "records": 1,
+          "sha256": "5baf41ff3fde82418e79cced632b1088203a0daec68d1471570f24f8443d5246"
+        },
+        "p0_root_deliveries": {
+          "records": 3,
+          "sha256": "2a5c074a911159795833528d1ec787bc99791c8f10155c00485f53dfc67090d0"
+        },
+        "p0_root_turn_usage": {
+          "records": 3,
+          "sha256": "ce997c7208d9ba0355e45c812040aff277beec74114de5eac7e0675b7e3dbdd9"
+        },
+        "v6_decision_tasks": {
+          "records": 3,
+          "sha256": "b61c3e19cde59f768d159a7a4feee5c5bf14edf6ca933c417892d83259f49765"
+        }
+      },
+      "closed_report": {
+        "ref": "gxa_38c979a5b4a275c4585aff12e3bf91ec44f8871ca6f1aaa29deb98ff4cae757d",
+        "sha256": "a8fe496ec784202d3560607e3558caa41f2495dabe621c9f22368fe6ed520e8c"
+      }
+    },
+    "cold_research": {
+      "full-0fc1d17": {
+        "returncode": 0,
+        "added": {
+          "jobs": 0,
+          "host_turns": 0
+        },
+        "unchanged_table_hashes": true,
+        "report_bytes_identical": true
+      },
+      "slim-5d1c1cd": {
+        "returncode": 0,
+        "added": {
+          "jobs": 0,
+          "host_turns": 0
+        },
+        "unchanged_table_hashes": true,
+        "report_bytes_identical": true
+      }
+    }
+  },
+  "candidate": {
+    "full-0fc1d17": {
+      "baseline": "0fc1d17ca10d7ae1471f4e70a01a3e4aa7251229",
+      "passed": 17,
+      "run": "gxr_01m8h76sqf6z5495fj",
+      "published_reports": [
+        {
+          "report": "gxa_d8eafccbbb03997657ed6422e843653fbdb39336007612998be0cebe72c8f9b9",
+          "status": "PARTIAL",
+          "author": "GX"
+        },
+        {
+          "report": "gxa_cea24280538c0169cc1abc5a0a95b0adc1b295b2063b4f23ec76ad443d553f50",
+          "status": "COMPLETE",
+          "author": "MODULE"
+        }
+      ],
+      "common_report_handoff": {
+        "budget": {
+          "charged": {
+            "api_calls": 1,
+            "cpu_seconds": 1,
+            "job_submissions": 1,
+            "tokens": 105,
+            "worker_tasks": 1
+          },
+          "limits": {
+            "api_calls": 1,
+            "cpu_seconds": 100,
+            "job_submissions": 1,
+            "tokens": 8000,
+            "worker_tasks": 2
+          },
+          "token_receipts": [
+            {
+              "confidence": "PROVIDER_CONFIRMED",
+              "tokens": 105,
+              "turns": 1
+            }
+          ]
+        },
+        "reason": "module api_calls allowance exhausted"
+      },
+      "delivered_to_lead": {
+        "additional_original_count": 1,
+        "additional_original_inputs": [
+          "gxa_01m8h76sqx5tj960mq"
+        ],
+        "budget": {
+          "charged": {
+            "api_calls": 1,
+            "cpu_seconds": 1,
+            "job_submissions": 1,
+            "tokens": 105,
+            "worker_tasks": 1
+          },
+          "limits": {
+            "api_calls": 1,
+            "cpu_seconds": 100,
+            "job_submissions": 1,
+            "tokens": 8000,
+            "worker_tasks": 2
+          },
+          "token_receipts": [
+            {
+              "confidence": "PROVIDER_CONFIRMED",
+              "tokens": 105,
+              "turns": 1
+            }
+          ]
+        },
+        "completed_output": {
+          "artifact_ref": "gxa_01m8h76wn163s32g8c",
+          "job_id": "gxj_01m8h76w7yx9g6d6cp",
+          "output_name": "observations.json"
+        },
+        "expected_delivery": "Report the calibration note and the score at two from the supplied grid.",
+        "last_source_read": {
+          "receipt_id": "gxrc_01m8h76vzbpmy4daaf",
+          "segment_id": "p2",
+          "source_ref": "gxa_01m8h76sqttqj6xjgk"
+        },
+        "next_step": "If work remains, pass this report_ref and any needed original inputs to gx_open_module with a bounded sub_budget. Reuse the saved source locators and completed outputs.",
+        "reason": "module api_calls allowance exhausted",
+        "shared_hint": {
+          "hint_id": "gxtmsg_01m8h76w1mfzpss6dd",
+          "topic": "gauge"
+        }
+      },
+      "successor_material_progress": {
+        "completed_output": {
+          "artifact_ref": "gxa_01m8h76wn163s32g8c",
+          "job_id": "gxj_01m8h76w7yx9g6d6cp",
+          "output_name": "observations.json"
+        },
+        "last_source_read": {
+          "receipt_id": "gxrc_01m8h76vzbpmy4daaf",
+          "segment_id": "p2",
+          "source_ref": "gxa_01m8h76sqttqj6xjgk"
+        }
+      },
+      "source_reads": [
+        {
+          "task_id": "gxt_01m8h76vjxgs4ktys0",
+          "receipt_id": "gxrc_01m8h76vzbpmy4daaf",
+          "segment_id": "p2",
+          "text_sha256": "5f82dcdf78fe44b346e7b6f714f0e2ad86c02a89cd08bcb45e1c8c508a53eeae"
+        },
+        {
+          "task_id": "gxt_01m8h76x219gpq3zqq",
+          "receipt_id": "gxrc_01m8h76xg7fghzx840",
+          "segment_id": "p2",
+          "text_sha256": "5f82dcdf78fe44b346e7b6f714f0e2ad86c02a89cd08bcb45e1c8c508a53eeae"
+        }
+      ],
+      "jobs": [
+        {
+          "job_id": "gxj_01m8h76w7yx9g6d6cp",
+          "status": "SUCCEEDED"
+        }
+      ],
+      "reused_cpu_result": {
+        "candidate_id": "two",
+        "score": 0,
+        "x": 2
+      },
+      "cold_added": {
+        "jobs": 0,
+        "requests": 0
+      },
+      "external_model_requests": 0
+    },
+    "slim-5d1c1cd": {
+      "baseline": "5d1c1cd2ba65a3808013b14519303a8edc547fa1",
+      "passed": 17,
+      "run": "gxr_01m8h76srdwvqd03ac",
+      "published_reports": [
+        {
+          "report": "gxa_5d592a2e71942e81ff90f5fbc8b2bef6db6d2bc2332af8b645bfbcef772b496c",
+          "status": "PARTIAL",
+          "author": "GX"
+        },
+        {
+          "report": "gxa_cba642f138083b0935d459c4d0a4e4ad7c73943b0b90744a4bb5e8d2aeb9d94e",
+          "status": "COMPLETE",
+          "author": "MODULE"
+        }
+      ],
+      "common_report_handoff": {
+        "budget": {
+          "charged": {
+            "api_calls": 1,
+            "cpu_seconds": 1,
+            "job_submissions": 1,
+            "tokens": 105,
+            "worker_tasks": 1
+          },
+          "limits": {
+            "api_calls": 1,
+            "cpu_seconds": 100,
+            "job_submissions": 1,
+            "tokens": 8000,
+            "worker_tasks": 2
+          },
+          "token_receipts": [
+            {
+              "confidence": "PROVIDER_CONFIRMED",
+              "tokens": 105,
+              "turns": 1
+            }
+          ]
+        },
+        "reason": "module api_calls allowance exhausted"
+      },
+      "delivered_to_lead": {
+        "additional_original_count": 1,
+        "additional_original_inputs": [
+          "gxa_01m8h76srtss6dkbav"
+        ],
+        "budget": {
+          "charged": {
+            "api_calls": 1,
+            "cpu_seconds": 1,
+            "job_submissions": 1,
+            "tokens": 105,
+            "worker_tasks": 1
+          },
+          "limits": {
+            "api_calls": 1,
+            "cpu_seconds": 100,
+            "job_submissions": 1,
+            "tokens": 8000,
+            "worker_tasks": 2
+          },
+          "token_receipts": [
+            {
+              "confidence": "PROVIDER_CONFIRMED",
+              "tokens": 105,
+              "turns": 1
+            }
+          ]
+        },
+        "completed_output": {
+          "artifact_ref": "gxa_01m8h76wmyznm1a2b3",
+          "job_id": "gxj_01m8h76w8e9r77r72e",
+          "output_name": "observations.json"
+        },
+        "expected_delivery": "Report the calibration note and the score at two from the supplied grid.",
+        "last_source_read": {
+          "receipt_id": "gxrc_01m8h76vz9y9cjx1we",
+          "segment_id": "p2",
+          "source_ref": "gxa_01m8h76srqvr9bepk7"
+        },
+        "next_step": "If work remains, pass this report_ref and any needed original inputs to gx_open_module with a bounded sub_budget. Reuse the saved source locators and completed outputs.",
+        "reason": "module api_calls allowance exhausted",
+        "shared_hint": {
+          "hint_id": "gxtmsg_01m8h76w235c74akz8",
+          "topic": "gauge"
+        }
+      },
+      "successor_material_progress": {
+        "completed_output": {
+          "artifact_ref": "gxa_01m8h76wmyznm1a2b3",
+          "job_id": "gxj_01m8h76w8e9r77r72e",
+          "output_name": "observations.json"
+        },
+        "last_source_read": {
+          "receipt_id": "gxrc_01m8h76vz9y9cjx1we",
+          "segment_id": "p2",
+          "source_ref": "gxa_01m8h76srqvr9bepk7"
+        }
+      },
+      "source_reads": [
+        {
+          "task_id": "gxt_01m8h76vkhpmg01nwa",
+          "receipt_id": "gxrc_01m8h76vz9y9cjx1we",
+          "segment_id": "p2",
+          "text_sha256": "5f82dcdf78fe44b346e7b6f714f0e2ad86c02a89cd08bcb45e1c8c508a53eeae"
+        },
+        {
+          "task_id": "gxt_01m8h76x1ja9wjyz2r",
+          "receipt_id": "gxrc_01m8h76xg35jnjy5rh",
+          "segment_id": "p2",
+          "text_sha256": "5f82dcdf78fe44b346e7b6f714f0e2ad86c02a89cd08bcb45e1c8c508a53eeae"
+        }
+      ],
+      "jobs": [
+        {
+          "job_id": "gxj_01m8h76w8e9r77r72e",
+          "status": "SUCCEEDED"
+        }
+      ],
+      "reused_cpu_result": {
+        "candidate_id": "two",
+        "score": 0,
+        "x": 2
+      },
+      "cold_added": {
+        "jobs": 0,
+        "requests": 0
+      },
+      "external_model_requests": 0
+    }
+  }
+}

@@ -2,6 +2,7 @@
 import argparse
 import hashlib
 import json
+import math
 from pathlib import Path
 from statistics import median
 
@@ -17,6 +18,24 @@ SOURCE = HERE.parent / "science_capabilities/structure_controls/sources.json"
 
 def digest(path):
     return hashlib.sha256(path.read_bytes()).hexdigest()
+
+def check_frozen(value, frozen, path=()):
+    """Compare derived float readbacks to 1e-12. Identities, counts and declared tolerances remain exact."""
+    if type(value) is not type(frozen):
+        raise AssertionError(f"Reference type mismatch at {path}")
+    if isinstance(value, dict):
+        if value.keys() != frozen.keys():
+            raise AssertionError(f"Reference fields differ at {path}")
+        for key, item in value.items():
+            check_frozen(item, frozen[key], (*path, key))
+    elif isinstance(value, list):
+        for idx, (actual, recorded) in enumerate(zip(value, frozen, strict=True)):
+            check_frozen(actual, recorded, (*path, idx))
+    elif isinstance(value, float) and path[-1] != "abs_tol":
+        if not math.isclose(value, frozen, rel_tol=0, abs_tol=1e-12):
+            raise AssertionError(f"Reference number differs at {path}: {value} vs {frozen}")
+    elif value != frozen:
+        raise AssertionError(f"Reference differs at {path}: {value} vs {frozen}")
 
 
 def pdb_records():

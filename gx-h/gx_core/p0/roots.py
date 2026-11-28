@@ -22,7 +22,7 @@ from ..scheduling import dispatch as scheduler, snapshot
 from ..teams import recovery
 from ..teams.service import TeamService, default_lease_seconds
 from . import compute
-from . import harness_policy, profiles, v6_native, v62_native, v621_policy
+from . import harness_policy, profiles, research_closeout, v6_native, v62_native, v621_policy
 from ..orchestration.service import hooks_for_run
 from . import activity, terminal_products, waits
 
@@ -580,6 +580,12 @@ class Roots:
                 params["developerInstructions"] = v62_native.module_instructions(packet)
             elif harness_policy.enabled(packet):
                 params["developerInstructions"] = v6_native.RESEARCH_INSTRUCTIONS
+                if (packet.get("prior_pi_objectives") or packet.get("prior_pi_objectives_count")
+                        or packet.get("withdrawn_goal_passages") or packet.get("withdrawn_goal_passages_count")):
+                    params["developerInstructions"] += (
+                        " Carry prior PI quantitative requirements through format and clarification edits. "
+                        "The full brief omits withdrawn passages from prior objectives and lists withdrawals from the current one. "
+                        "Use the current PI instructions to resolve revisions and report measurements or limitations.")
             else:
                 params["developerInstructions"] = (v6_native.COMPACT_INSTRUCTIONS
                     if packet.get("evidence_policy") == v621_policy.VERSION else v6_native.INSTRUCTIONS)
@@ -1094,7 +1100,7 @@ class Roots:
                     return NO_TOOL_RESPONSE
                 return {"success": False, "contentItems": [{"type": "inputText", "text": ids.canonical_json(out)}]}
             if (p.get("tool") == v6_native.DECIDE and isinstance(out, dict)
-                    and out.get("outcome") == "core_evidence_available"):
+                    and out.get("outcome") in research_closeout.REMINDERS):
                 return {"success": True, "contentItems": [{"type": "inputText", "text": ids.canonical_json(out)}]}
             if p.get("tool") in self.mode.decision_tools:
                 status = "ACCEPTED"

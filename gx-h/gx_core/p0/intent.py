@@ -21,7 +21,7 @@ BAN_TYPES = {"hard_constraint", "method_ban"}
 RESOURCE_KEYS = {"job_submissions", "cpu_seconds", "gpu_minutes", "gpu_jobs", "worker_tasks", "api_calls", "paid_api_calls", "tokens"}
 NATIVE_UNITS = {"api_calls": "gx_calls", "tokens": "reserved_tokens"}
 ITEM_TYPES = BAN_TYPES | {"resource_limit", "objective", "soft_preference", "optimization_target",
-                          "priority", "evaluation_spec", "data_source"}
+                          "priority", "evaluation_spec", "data_source", "goal_withdrawal", "quantitative_commitment"}
 OBJECTS = {"job": ("jobs", "job_id"), "evaluation": ("evaluations", "eval_id"),
            "task": ("tasks", "task_id"), "workflow": ("runs", "run_id")}
 ROLES = {"execution", "evaluation", "context"}
@@ -229,6 +229,13 @@ def _validate_value(item_type, value):
                 raise SchemaInvalid("The requested scoring plugin version is unavailable") from exc
             if evaluator != installed:
                 raise SchemaInvalid("The requested scoring plugin does not match its published content pin")
+    elif item_type == "goal_withdrawal":
+        if not ((_keys(value, {"material_id"}) and _text(value["material_id"])) or
+                (_keys(value, {"goal_version", "quote"}) and type(value["goal_version"]) is int
+                 and value["goal_version"] > 0 and _text(value["quote"]))):
+            raise SchemaInvalid("Withdraw one named core material, or an exact passage from a PI objective.")
+    elif item_type == "quantitative_commitment" and not _text(value):
+        raise SchemaInvalid("Supply the PI's explicit quantitative requirement as text.")
     elif item_type == "objective" and not _text(value):
         raise SchemaInvalid("A research objective requires nonempty text")
 
@@ -339,6 +346,10 @@ def _unsupported_resource(edits):
 
 
 def _changes(conn, run_id, edits):
+    if any(e["item_type"] in {"goal_withdrawal", "quantitative_commitment"} for e in edits):
+        from . import harness_policy
+        if not harness_policy.current(conn, run_id):
+            raise SchemaInvalid("PI closing requirements apply to current research Runs.")
     diffs = []
     for edit in sorted(edits, key=lambda e: e["item_id"]):
         key, kind, expected = edit["item_id"], edit["item_type"], edit["expected_version"]

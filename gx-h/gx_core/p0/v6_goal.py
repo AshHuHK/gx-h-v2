@@ -896,7 +896,7 @@ def _brief(conn, run, goal, head, events, cursor, prior):
             brief["research_topic_findings"] = findings
     if harness_policy.enabled(brief):
         from . import research_closeout
-        research_closeout.attach(conn, brief, data["files"], grant.get("closing_terms", {}), cursor)
+        research_closeout.attach(conn, brief, data["files"], grant, cursor)
     v62_lead.describe_refresh(conn, brief, events)
     if data["inputs"].get("discovery_policy") == catalog_survey.POLICY:
         brief.setdefault("research_effort", "quick")
@@ -1102,11 +1102,17 @@ def cancel_decision(conn, rid, tid, *, reason):
 def impact(conn, rid, edits, *, commit):
     """Fence the previous brief and unaccepted delegations in the PI's Intent transaction."""
     goal = conn.execute("SELECT * FROM v6_goals WHERE run_id=?", (rid,)).fetchone()
+    withdrawals = [e for e in edits if e["item_type"] == "goal_withdrawal"]
     if goal is None:  # initial operator bootstrap inside run creation
+        if withdrawals:
+            raise SchemaInvalid("A PI withdrawal must identify an earlier Goal requirement.")
         return []
     if edits and goal["status"] in ("CLOSING", "CLOSED"):
         raise StaleRevision(f"Goal {rid} is {goal['status']}. Its scientific Intent is sealed. "
                             "Start a successor study for a new question.")
+    if withdrawals:
+        from . import research_closeout
+        research_closeout.validate_withdrawals(conn, rid, withdrawals)
     if all(edit["item_type"] == "soft_preference" for edit in edits):
         return []
     objective = next((e for e in edits if e["item_id"] == "objective"), None)

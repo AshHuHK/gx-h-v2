@@ -162,6 +162,9 @@ def deliver(conn, brief, limit):
         prior = brief["prior_research"]
         packet["prior_research"] = {k: prior[k] for k in (
             "parent_run_id", "parent_decision_ref", "parent_goal_version", "evidence_status")}
+    for section in ("quantitative_commitments", "prior_pi_objectives", "withdrawn_goal_passages"):
+        if brief.get(section):
+            packet[section + "_count"] = len(brief[section])
     if brief.get("core_materials"):
         packet["core_material_count"] = len(brief["core_materials"])
     if brief.get("research_topic_findings"):
@@ -203,7 +206,7 @@ def deliver(conn, brief, limit):
         trigger.update(refresh=refresh, changes=[], refresh_change_count=len(rows))
     # Reserve headers before any variable-length content is fitted. Opening a
     # new empty section on a full packet can itself exceed the native limit.
-    for section in ("core_materials", "research_joins", "research_topic_findings", "recipe_decisions", "research_intents",
+    for section in ("quantitative_commitments", "prior_pi_objectives", "withdrawn_goal_passages", "core_materials", "research_joins", "research_topic_findings", "recipe_decisions", "research_intents",
                     "pi_dialogue", "comparisons"):
         if brief.get(section):
             packet[section] = []
@@ -226,6 +229,14 @@ def deliver(conn, brief, limit):
         owner[key].pop()
         return False
 
+    for section in ("quantitative_commitments", "prior_pi_objectives", "withdrawn_goal_passages"):
+        allowance = room // 8
+        for record in brief.get(section, []):
+            # Keep complete verbatim requirements on the full_brief_ref if the
+            # packet cannot fit them. A truncated quantity could change its meaning.
+            allowance -= _size(record)
+            if allowance < 0 or not append(section, record):
+                break
     if survey := brief.get("catalog_discovery"):
         preview = packet["catalog_discovery"]
         # Keep the current PI condition and a representative input/output on the first page.
@@ -370,7 +381,7 @@ def deliver(conn, brief, limit):
             if not append("research_joins", summary):
                 break
     for item in brief.get("core_materials", []):
-        facts = {k:item[k] for k in ("question", "question_id", "goal_version", "ref", "state") if k in item}
+        facts = {k:item[k] for k in ("question", "question_id", "goal_version", "material_id", "ref", "state") if k in item}
         # Preserve the ref and the observed incomplete status under a tight
         # packet budget. The full provider windows remain on the named artifact.
         if item.get("query_record") and append("core_materials", {**facts, "query_record":item["query_record"]}):

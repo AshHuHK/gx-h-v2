@@ -564,7 +564,7 @@ def _call(roots, p, original=None):
             research_window.require_completion(window)
             if tool == DECIDE:
                 answer = v6_decisions.commit(roots.conn, prepared)
-                if answer.get("outcome") != "core_evidence_available":
+                if answer.get("outcome") not in research_closeout.REMINDERS:
                     roots.terminal_products.record(thread, turn, call_id, "GX_ACCEPTED")
                     if v621_policy.science_execution(roots.conn, roots.run_id):
                         _submission_event(roots, p, accepted=answer["event_id"])

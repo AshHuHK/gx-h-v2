@@ -1,0 +1,42 @@
+{
+  "schema": "gx.plugin-fixtures/1",
+  "capability": "sensor-calibration@1",
+  "cases": [
+    {
+      "id": "positive-offset-and-balanced-errors",
+      "control": "positive",
+      "inputs": {"samples": "positive.csv"},
+      "output": "calibration.json",
+      "checks": [
+        {"pointer": "/periods/0/n", "expected": 2},
+        {"pointer": "/periods/0/mean_error", "expected": 4},
+        {"pointer": "/periods/0/mean_absolute_error", "expected": 4},
+        {"pointer": "/periods/0/root_mean_square_error", "expected": 4.123105625617661, "abs_tol": 1e-12},
+        {"pointer": "/periods/1/mean_error", "expected": 0},
+        {"pointer": "/periods/1/mean_absolute_error", "expected": 1},
+        {"pointer": "/periods/1/root_mean_square_error", "expected": 1, "abs_tol": 1e-12}
+      ]
+    },
+    {
+      "id": "negative-offset-and-zero-errors",
+      "control": "negative",
+      "inputs": {"samples": "negative.csv"},
+      "output": "calibration.json",
+      "checks": [
+        {"pointer": "/periods/0/n", "expected": 2},
+        {"pointer": "/periods/0/mean_error", "expected": -3},
+        {"pointer": "/periods/0/mean_absolute_error", "expected": 3},
+        {"pointer": "/periods/0/root_mean_square_error", "expected": 3.1622776601683795, "abs_tol": 1e-12},
+        {"pointer": "/periods/1/mean_error", "expected": 0},
+        {"pointer": "/periods/1/mean_absolute_error", "expected": 0},
+        {"pointer": "/periods/1/root_mean_square_error", "expected": 0}
+      ]
+    },
+    {
+      "id": "missing-paired-reference",
+      "control": "error",
+      "inputs": {"samples": "missing-reference.csv"},
+      "expected_error": {"stderr_contains": "ValueError: Expected CSV header period,reading_mV,reference_mV"}
+    }
+  ]
+}

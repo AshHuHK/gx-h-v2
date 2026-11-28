@@ -180,10 +180,11 @@ def measure(structure, selection, numbering_reader):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--structure", type=Path, required=True)
-    parser.add_argument("--selection", type=json.loads, required=True)
+    parser.add_argument("--selection", required=True)
     parser.add_argument("--numbering-reader", type=Path, required=True)
     parser.add_argument("--out", type=Path, required=True)
     args = parser.parse_args()
-    result = measure(args.structure, args.selection, args.numbering_reader)
+    result = measure(args.structure, json.loads(args.selection), args.numbering_reader)
+    result["selection_json"] = args.selection
     args.out.mkdir(exist_ok=True, parents=True)
     (args.out / "region-qc.json").write_text(json.dumps(result, ensure_ascii=False, allow_nan=False) + "\n")

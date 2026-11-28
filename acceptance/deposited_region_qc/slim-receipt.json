@@ -1,0 +1,398 @@
+{
+  "run_id": "gxr_01m8h17gbvej2h02vt",
+  "transport": "scripted native callbacks with real local detached CPU Jobs",
+  "provider_calls": 0,
+  "pre_install_verification": {
+    "plugins": [],
+    "failures": {
+      "org.gx.deposited-region-qc@1.0.0": "org.gx.deposited-region-qc@1.0.0: no operator-approved installation"
+    }
+  },
+  "opening_option": {
+    "method": "deposited-region-qc@1",
+    "provider": "org.gx.deposited-region-qc@1.0.0"
+  },
+  "skill": {
+    "id": "deposited-region-interpretation@1",
+    "provider": "org.gx.deposited-region-interpretation@1.0.0",
+    "sha256": "4b6199864ea0c66399ed84225265321e28978ffce79f25f103a4445ed3113aa4",
+    "english_and_chinese_lookup": true
+  },
+  "parked": {
+    "kind": "WAITING_CAPABILITY",
+    "intents": [
+      {
+        "intent": "intent_ec9a4867eda03f8d117639d291f48f4f",
+        "revision": 2,
+        "goal_version": 1,
+        "capability": "deposited-region-qc@1",
+        "pin": {
+          "provider": "org.gx.deposited-region-qc@1.0.0"
+        },
+        "reason": "Measure mapped atoms in the supplied deposition."
+      }
+    ],
+    "decision_ref": "gxa_baa4216e26e119e0b91b5b77f5d8c79d222ede4e2a23aa4f241366ccec3076b6",
+    "continue_with": "gx-p0 capabilities --refresh after installing the requested method"
+  },
+  "admission": {
+    "candidate": {
+      "id": "org.gx.deposited-region-qc",
+      "version": "1.0.0",
+      "path": "org.gx.deposited-region-qc/1.0.0",
+      "sha256": "222a2207012f388b181696a3d79f2e21aa744f053997423425c4feed2dd8df99"
+    },
+    "capability": "deposited-region-qc@1",
+    "fixtures_sha256": "427d0cd3f5b34c6f223f20993cecea20a47a826007bf7ff612974e544c45443f",
+    "passed": true,
+    "run_id": "gxr_01m8h17k95jkpz51r1",
+    "cases": [
+      {
+        "id": "top7-positive",
+        "control": "positive",
+        "job_id": "gxj_01m8h17k9gbqffbkjs",
+        "job_status": "SUCCEEDED",
+        "input_sha256": {
+          "structure": "d66b95ad11410ee8ff8b407abc3ea89c5401825170c9cc519556a382334c81bd"
+        },
+        "parameters": {
+          "selection": "{\"entry\":\"1QYS\",\"chain\":\"A\",\"region\":[{\"label_seq_id\":3,\"comp_id\":\"ASP\"},{\"label_seq_id\":4,\"comp_id\":\"ILE\"},{\"label_seq_id\":5,\"comp_id\":\"GLN\"}],\"reference_atoms\":[{\"label_seq_id\":20,\"comp_id\":\"THR\",\"atom_id\":\"OG1\"},{\"label_seq_id\":5,\"comp_id\":\"GLN\",\"atom_id\":\"OE1\"}]}"
+        },
+        "exit_code": 0,
+        "output": "region-qc.json",
+        "output_sha256": "0d8d292e75a07e5ca79673eaff261aa9be2a99e6690d09dcbbaa2327d355bcdc",
+        "checks": [
+          {
+            "pointer": "/region_declared",
+            "expected": 3,
+            "abs_tol": 0,
+            "observed": 3,
+            "passed": true
+          },
+          {
+            "pointer": "/region_observed",
+            "expected": 3,
+            "abs_tol": 0,
+            "observed": 3,
+            "passed": true
+          },
+          {
+            "pointer": "/region_ca_observed",
+            "expected": 3,
+            "abs_tol": 0,
+            "observed": 3,
+            "passed": true
+          },
+          {
+            "pointer": "/region_b_observed",
+            "expected": 3,
+            "abs_tol": 0,
+            "observed": 3,
+            "passed": true
+          },
+          {
+            "pointer": "/region_alt_positions",
+            "expected": 0,
+            "abs_tol": 0,
+            "observed": 0,
+            "passed": true
+          },
+          {
+            "pointer": "/reference_requested",
+            "expected": 2,
+            "abs_tol": 0,
+            "observed": 2,
+            "passed": true
+          },
+          {
+            "pointer": "/reference_observed",
+            "expected": 2,
+            "abs_tol": 0,
+            "observed": 2,
+            "passed": true
+          },
+          {
+            "pointer": "/distance_observed",
+            "expected": 3,
+            "abs_tol": 0,
+            "observed": 3,
+            "passed": true
+          },
+          {
+            "pointer": "/region_ca_b_median_A2",
+            "expected": 57.73,
+            "abs_tol": 1e-08,
+            "observed": 57.73,
+            "passed": true
+          },
+          {
+            "pointer": "/chain_ca_b_median_A2",
+            "expected": 54.985,
+            "abs_tol": 1e-08,
+            "observed": 54.985,
+            "passed": true
+          },
+          {
+            "pointer": "/min_nearest_reference_A",
+            "expected": 4.18775285803735,
+            "abs_tol": 1e-08,
+            "observed": 4.18775285803735,
+            "passed": true
+          },
+          {
+            "pointer": "/median_nearest_reference_A",
+            "expected": 7.6198601693206935,
+            "abs_tol": 1e-08,
+            "observed": 7.619860169320694,
+            "passed": true
+          }
+        ],
+        "passed": true
+      },
+      {
+        "id": "top7-negative",
+        "control": "negative",
+        "job_id": "gxj_01m8h17msbtzebwr48",
+        "job_status": "SUCCEEDED",
+        "input_sha256": {
+          "structure": "d66b95ad11410ee8ff8b407abc3ea89c5401825170c9cc519556a382334c81bd"
+        },
+        "parameters": {
+          "selection": "{\"entry\":\"1QYS\",\"chain\":\"A\",\"region\":[{\"label_seq_id\":1,\"comp_id\":\"MSE\"},{\"label_seq_id\":2,\"comp_id\":\"GLY\"},{\"label_seq_id\":4,\"comp_id\":\"ILE\"}],\"reference_atoms\":[{\"label_seq_id\":5,\"comp_id\":\"GLN\",\"atom_id\":\"OE1\"},{\"label_seq_id\":17,\"comp_id\":\"PHE\",\"atom_id\":\"CZ\"}]}"
+        },
+        "exit_code": 0,
+        "output": "region-qc.json",
+        "output_sha256": "23c18acedb3f469151e5bce49095ac920b3e665d56bd29d4a7300e8a871c3233",
+        "checks": [
+          {
+            "pointer": "/region_declared",
+            "expected": 3,
+            "abs_tol": 0,
+            "observed": 3,
+            "passed": true
+          },
+          {
+            "pointer": "/region_observed",
+            "expected": 1,
+            "abs_tol": 0,
+            "observed": 1,
+            "passed": true
+          },
+          {
+            "pointer": "/region_ca_observed",
+            "expected": 1,
+            "abs_tol": 0,
+            "observed": 1,
+            "passed": true
+          },
+          {
+            "pointer": "/region_b_observed",
+            "expected": 1,
+            "abs_tol": 0,
+            "observed": 1,
+            "passed": true
+          },
+          {
+            "pointer": "/region_alt_positions",
+            "expected": 0,
+            "abs_tol": 0,
+            "observed": 0,
+            "passed": true
+          },
+          {
+            "pointer": "/reference_requested",
+            "expected": 2,
+            "abs_tol": 0,
+            "observed": 2,
+            "passed": true
+          },
+          {
+            "pointer": "/reference_observed",
+            "expected": 1,
+            "abs_tol": 0,
+            "observed": 1,
+            "passed": true
+          },
+          {
+            "pointer": "/distance_observed",
+            "expected": 0,
+            "abs_tol": 0,
+            "observed": 0,
+            "passed": true
+          },
+          {
+            "pointer": "/region_ca_b_median_A2",
+            "expected": 57.73,
+            "abs_tol": 1e-08,
+            "observed": 57.73,
+            "passed": true
+          },
+          {
+            "pointer": "/chain_ca_b_median_A2",
+            "expected": 54.985,
+            "abs_tol": 1e-08,
+            "observed": 54.985,
+            "passed": true
+          }
+        ],
+        "passed": true
+      },
+      {
+        "id": "wrong-chain",
+        "control": "error",
+        "job_id": "gxj_01m8h17necytzhhemq",
+        "job_status": "FAILED",
+        "input_sha256": {
+          "structure": "d66b95ad11410ee8ff8b407abc3ea89c5401825170c9cc519556a382334c81bd"
+        },
+        "parameters": {
+          "selection": "{\"entry\":\"1QYS\",\"chain\":\"Z\",\"region\":[{\"label_seq_id\":3,\"comp_id\":\"ASP\"},{\"label_seq_id\":4,\"comp_id\":\"ILE\"},{\"label_seq_id\":5,\"comp_id\":\"GLN\"}],\"reference_atoms\":[{\"label_seq_id\":20,\"comp_id\":\"THR\",\"atom_id\":\"OG1\"},{\"label_seq_id\":5,\"comp_id\":\"GLN\",\"atom_id\":\"OE1\"}]}"
+        },
+        "exit_code": 1,
+        "passed": true,
+        "expected_error": "No deposited polypeptide with label_asym_id='Z'",
+        "failure": {
+          "failure_class": "adapter_or_protocol",
+          "observed": "nonzero_exit",
+          "summary": "the tool ended with exit code 1"
+        },
+        "stderr_sha256": "76a22fcaf4127a9e44e1794dd05fd8addfbca0af22c144bd31e3d282eb499462",
+        "terminal_diagnostic": "ValueError: No deposited polypeptide with label_asym_id='Z'"
+      },
+      {
+        "id": "wrong-identity",
+        "control": "error",
+        "job_id": "gxj_01m8h17p12r3kw6mk8",
+        "job_status": "FAILED",
+        "input_sha256": {
+          "structure": "d66b95ad11410ee8ff8b407abc3ea89c5401825170c9cc519556a382334c81bd"
+        },
+        "parameters": {
+          "selection": "{\"entry\":\"1QYS\",\"chain\":\"A\",\"region\":[{\"label_seq_id\":3,\"comp_id\":\"GLY\"}],\"reference_atoms\":[{\"label_seq_id\":20,\"comp_id\":\"THR\",\"atom_id\":\"OG1\"},{\"label_seq_id\":5,\"comp_id\":\"GLN\",\"atom_id\":\"OE1\"}]}"
+        },
+        "exit_code": 1,
+        "passed": true,
+        "expected_error": "Selected comp_id differs from deposited identity at A/3",
+        "failure": {
+          "failure_class": "adapter_or_protocol",
+          "observed": "nonzero_exit",
+          "summary": "the tool ended with exit code 1"
+        },
+        "stderr_sha256": "044d1278b18597598caa214d0f4e99be9a25cb82bc9f04112aef2ea17874161c",
+        "terminal_diagnostic": "ValueError: Selected comp_id differs from deposited identity at A/3"
+      }
+    ],
+    "verified_provider": {
+      "id": "org.gx.deposited-region-qc",
+      "version": "1.0.0",
+      "sha256": "222a2207012f388b181696a3d79f2e21aa744f053997423425c4feed2dd8df99"
+    },
+    "installed": {
+      "id": "org.gx.deposited-region-qc",
+      "version": "1.0.0",
+      "path": "org.gx.deposited-region-qc/1.0.0",
+      "sha256": "222a2207012f388b181696a3d79f2e21aa744f053997423425c4feed2dd8df99"
+    }
+  },
+  "verified_plugins": [
+    {
+      "id": "org.gx.polymer-record-qc",
+      "version": "1.0.0",
+      "sha256": "9c2c30524aa079981718ff3e902b12501305870cf61197ea4d0e2218ecc6d61b"
+    },
+    {
+      "id": "org.gx.deposited-region-qc",
+      "version": "1.0.0",
+      "sha256": "222a2207012f388b181696a3d79f2e21aa744f053997423425c4feed2dd8df99"
+    }
+  ],
+  "wake": {
+    "intent": "intent_ec9a4867eda03f8d117639d291f48f4f",
+    "revision": 2,
+    "goal_version": 1,
+    "capability": "deposited-region-qc@1",
+    "pin": {
+      "provider": "org.gx.deposited-region-qc@1.0.0"
+    },
+    "reason": "Measure mapped atoms in the supplied deposition.",
+    "digest": "c50595e403bd1e7ec4eb3264fbc10e24776bfe2c5ca388d2823accebaa94bfad",
+    "provider": "org.gx.deposited-region-qc@1.0.0",
+    "provider_digest": "222a2207012f388b181696a3d79f2e21aa744f053997423425c4feed2dd8df99",
+    "status": "selectable",
+    "event_id": 33
+  },
+  "repeated_refresh_wakes": 0,
+  "active": {
+    "deposited-region-qc@1": "c50595e403bd1e7ec4eb3264fbc10e24776bfe2c5ca388d2823accebaa94bfad"
+  },
+  "job_id": "gxj_01m8h17rxc9t80b88m",
+  "admission_sha256": "132c05d505b80c7fbe0b12302258b6015593207f75df1a607d0c89e5918fa500",
+  "completion_sha256": "a63936ab87db9b968ecfc89be40410571cb24f1a6cb373c43043e4bcaa115350",
+  "job_count_after_replay": 1,
+  "input_sha256": "d66b95ad11410ee8ff8b407abc3ea89c5401825170c9cc519556a382334c81bd",
+  "input_ref": "gxa_01m8h17gc21hmfxgf0",
+  "output_sha256": "9ff432587729ce781d65d9e71f61cf5beff21caadddacf9003675b3d5c81a1b6",
+  "output_ref": "gxa_01m8h17sfg8xw2kc6b",
+  "selection": {
+    "chain": "A",
+    "entry": "1QYS",
+    "reference_atoms": [
+      {
+        "atom_id": "OG1",
+        "comp_id": "THR",
+        "label_seq_id": 20
+      },
+      {
+        "atom_id": "OE1",
+        "comp_id": "GLN",
+        "label_seq_id": 5
+      }
+    ],
+    "region": [
+      {
+        "comp_id": "ASP",
+        "label_seq_id": 3
+      },
+      {
+        "comp_id": "ILE",
+        "label_seq_id": 4
+      },
+      {
+        "comp_id": "GLN",
+        "label_seq_id": 5
+      }
+    ]
+  },
+  "values": {
+    "region_declared": "3",
+    "region_observed": "3",
+    "region_ca_observed": "3",
+    "region_b_observed": "3",
+    "region_alt_positions": "0",
+    "reference_requested": "2",
+    "reference_observed": "2",
+    "distance_observed": "3",
+    "region_ca_b_median_A2": "57.73 angstrom^2",
+    "chain_ca_b_median_A2": "54.98 angstrom^2",
+    "min_nearest_reference_A": "4.188 angstrom",
+    "median_nearest_reference_A": "7.620 angstrom"
+  },
+  "readback_packet_sha256": "ce44a184f29674706635252081c6835e1a556205bacc27fbc9e0959759bd4128",
+  "observed_refs": {
+    "region_declared": "gxa_01m8h17sfg8xw2kc6b#1c94d8b1f6d6",
+    "region_observed": "gxa_01m8h17sfg8xw2kc6b#874da8fad98d",
+    "region_ca_observed": "gxa_01m8h17sfg8xw2kc6b#8d8ee202504a",
+    "region_b_observed": "gxa_01m8h17sfg8xw2kc6b#c945739ead56",
+    "region_alt_positions": "gxa_01m8h17sfg8xw2kc6b#61cd2555c9fb",
+    "reference_requested": "gxa_01m8h17sfg8xw2kc6b#f690f455abe3",
+    "reference_observed": "gxa_01m8h17sfg8xw2kc6b#e274d2fd82b0",
+    "distance_observed": "gxa_01m8h17sfg8xw2kc6b#e690ae3c173c",
+    "region_ca_b_median_A2": "gxa_01m8h17sfg8xw2kc6b#e53773c70d55",
+    "chain_ca_b_median_A2": "gxa_01m8h17sfg8xw2kc6b#90942c9e7bd4",
+    "min_nearest_reference_A": "gxa_01m8h17sfg8xw2kc6b#9562b9be0fd8",
+    "median_nearest_reference_A": "gxa_01m8h17sfg8xw2kc6b#8eb6afb49a02"
+  },
+  "closing_decision_ref": "gxa_473c88336263061b77a5c6263cb9bc922b53c212e209c2259532584af63e530b",
+  "closing_event": 93,
+  "closed_goal_status": "CLOSED"
+}

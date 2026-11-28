@@ -1,0 +1,32 @@
+{
+  "baseline_future_provider": {
+    "plugins": [],
+    "failures": {
+      "org.gx.deposited-region-qc@1.0.0": "org.gx.deposited-region-qc@1.0.0: no operator-approved installation"
+    }
+  },
+  "first_packaging_failure": {
+    "commit": "b974d17",
+    "provider_sha256": "3be78ead21b1357454d6218b678a436a1379e747129a5be5071e570d49593b50",
+    "entry": "bin/gx-p0 plugin admit",
+    "diagnostic": "in-process import 'Bio' is outside the Author API, standard library and plugin-local relative modules",
+    "cause": "The worker was placed at the top level of an in-process registration package.",
+    "repair": "d50acce, place unchanged scientific code under the external Job entrypoint job-scripts/region.py."
+  },
+  "first_scoped_endpoint_failure": {
+    "provider_sha256": "d0cb3f90250d9bf5a64fd8db68b6a55b67ba94a5369abca665a02d8e90f16d12",
+    "run": "gxr_01m8h1197qbwe8kqh5",
+    "job": "gxj_01m8h11gtyvp4wgr2s",
+    "artifact_ref": "gxa_01m8h11hcb83tb1yd3",
+    "raw_worker_status": "SUCCEEDED",
+    "unavailable_reducer_endpoints": 14,
+    "diagnostic": "output scope differs from admitted method parameters",
+    "cause": "The numeric scope declaration named the selection parameter but pointed to its digest.",
+    "repair": "5af6a80, compare the literal submitted selection and retain its separate canonical digest."
+  },
+  "cross_runtime_reference_check": {
+    "commit": "2166945",
+    "first_result": "The independent PDB norm differed by roughly one unit in the last place between NumPy builds, triggering the legacy whole-JSON equality assertion.",
+    "repair": "Compare independent float recomputations within 1e-12 absolute precision, keeping metadata, frozen controls and their 1e-8 angstrom admission tolerance exact."
+  }
+}

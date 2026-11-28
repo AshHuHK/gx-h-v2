@@ -34,10 +34,10 @@
       "source",
       "task_id"
     ],
-    "admission_sha256": "156e4073d0ef1f3e3cfbf6f46ed631ff5b0a4c07be3a26356537fff43f855bf3",
+    "admission_sha256": "0d562cb13687a0e1763eea865afda23e65e93f9051316594a840903729ceb3fc",
     "capability": {
       "id": "rfd4-binder-design",
-      "sha256": "c3e2694edaffbcc75ec3446f766b9e1bf9adf9c9414423729c48f6b53c6612c8",
+      "sha256": "6b85e97e543ec3c343247c218cf1dc2a2ddf7490c09c3099c70ca6ebeb204960",
       "version": "1"
     },
     "capability_id": "rfd4-binder-design",
@@ -79,21 +79,21 @@
         }
       },
       "timing": {
-        "finished": "2026-11-28T22:36:45.155490+00:00",
+        "finished": "2026-11-28T23:15:14.419609+00:00",
         "note": "A warm run spends most of its time sampling; a cold one spends it paging in the checkpoint and the imports. The phases are recorded so a slow Job can be diagnosed instead of guessed at.",
         "phase_seconds": {
-          "spec_built": 134.7,
-          "upstream": 322.3
+          "spec_built": 200.5,
+          "upstream": 267.3
         },
-        "started": "2026-11-28T22:31:22.861492+00:00",
-        "wall_seconds": 322.3
+        "started": "2026-11-28T23:10:47.099551+00:00",
+        "wall_seconds": 267.3
       }
     },
     "cohort_files": [
-      "artifacts/gxr_01m8j4dh3egw4mp37e/jobs/gxj_01m8j4dhd04nmnmdby/files/candidate-cohort.json"
+      "artifacts/gxr_01m8j6knegrn291pqh/jobs/gxj_01m8j6knr7b511ansa/files/candidate-cohort.json"
     ],
     "completion_exit_code": 0,
-    "completion_sha256": "58e7753e6b0675ccef9f009a959ac0b7d0e7fc07e9cb9c4054d424f936edfa1b",
+    "completion_sha256": "03a05e076af08856066a6ca8a700982f03f02977d440562ec8c68372e84c83fa",
     "env_id": "gx-rfd4-proteina",
     "execution_host": "ash-gpu--e7ed9c93ca7b-kfaa4ldexx",
     "gpu_preflight": {
@@ -117,7 +117,7 @@
         "preflight_max_age_seconds": 120
       },
       "note": "a passing preflight is a reading at one instant; the runner reads again when it holds the GPU lease",
-      "observed_at": "2026-11-28T22:29:07.620Z",
+      "observed_at": "2026-11-28T23:07:25.835Z",
       "passed": true,
       "pid_attribution": "not used: nvidia-smi PIDs on this pod are host pids, so resident memory may belong to another container. Decided on free memory and utilisation.",
       "problems": [],
@@ -138,26 +138,26 @@
       "scope": "generative_protein_design"
     },
     "input_digests_match": true,
-    "job_id": "gxj_01m8j4dhd04nmnmdby",
+    "job_id": "gxj_01m8j6knr7b511ansa",
     "job_row": {
       "exit_code": 0,
       "status": "SUCCEEDED"
     },
     "measured": {
-      "cpu_seconds": 418.078,
+      "cpu_seconds": 386.873,
       "gpu": {
         "after": {
           "memory_free_mib": 69407,
           "memory_used_mib": 12152,
-          "observed_at": "2026-11-28T22:36:48.464Z",
+          "observed_at": "2026-11-28T23:15:17.731Z",
           "ok": true
         },
         "baseline_used_mib": 12152,
         "device": 0,
         "free_mib_at_launch": 69407,
         "last_sample_problem": null,
-        "launch_reading_at": "2026-11-28T22:29:07.947Z",
-        "lease_acquired_at": "2026-11-28T22:29:08.023Z",
+        "launch_reading_at": "2026-11-28T23:07:26.272Z",
+        "lease_acquired_at": "2026-11-28T23:07:26.393Z",
         "limit_mib": 8192,
         "method": "baseline, peak, delta and after describe the shared device; tool_peak_reserved_mib is the largest allocator peak reported by this tool",
         "peak_delta_mib": 2603,
@@ -165,37 +165,37 @@
         "queue_seconds": 0.001,
         "reported_peak_over_limit": null,
         "sample_problems": 0,
-        "samples": 216,
+        "samples": 221,
         "tool_peak_reserved_mib": null
       },
       "limit_memory_mib": 16384,
       "limit_wall_seconds": 1200,
-      "max_rss_mib": 4348.8,
+      "max_rss_mib": 4342.2,
       "memory_within_limit": true,
       "result": "exited",
       "started": true,
-      "wall_seconds": 460.361
+      "wall_seconds": 471.233
     },
-    "node_id": "node_747bcc9811cb8a987b1e6f4464473f52",
+    "node_id": "node_70bee49b469d1053a028f29b2a730c85",
     "outputs": [
       {
-        "artifact_ref": "gxa_01m8j4vkn747jrdgvn",
+        "artifact_ref": "gxa_01m8j7230vc6qr9m6c",
         "bytes": 3079,
         "declaration_name": "candidate-cohort.json",
         "kind": "gx_candidate_cohort",
         "nature": "model_prediction",
         "output_name": "candidate-cohort.json",
-        "runner_sha256": "c1d1e8ab7e67ecd6e951af50ecb55b3d29e466c613c6bddb43b9043b04a5be7a",
-        "sha256": "c1d1e8ab7e67ecd6e951af50ecb55b3d29e466c613c6bddb43b9043b04a5be7a",
+        "runner_sha256": "1330e0618536ca2f3a7d249d5f5888478567e283b0d068943b626c25d51e954c",
+        "sha256": "1330e0618536ca2f3a7d249d5f5888478567e283b0d068943b626c25d51e954c",
         "source_inputs": [
           {
-            "artifact_ref": "gxa_01m8j4dh3sd1ksr0r9",
+            "artifact_ref": "gxa_01m8j6knewnk2nnz3h",
             "bytes": 119624,
             "role": "structure",
             "sha256": "d66b95ad11410ee8ff8b407abc3ea89c5401825170c9cc519556a382334c81bd"
           },
           {
-            "artifact_ref": "gxa_01m8j4dh3wnx70m49z",
+            "artifact_ref": "gxa_01m8j6knf06skdw8xb",
             "bytes": 410,
             "role": "target_spec",
             "sha256": "c534996c2ff4c5fcd73b577af48b9f762a9a05cce134237188dcbcce7534e32e"
@@ -204,17 +204,17 @@
         "validated": false
       },
       {
-        "artifact_ref": "gxa_01m8j4vknb1nem3e2g",
+        "artifact_ref": "gxa_01m8j7230zv7dkr225",
         "bytes": 3432,
         "declaration_name": "upstream-run.log",
         "kind": "upstream_log",
         "nature": "observed",
         "output_name": "upstream-run.log",
-        "runner_sha256": "9af3fb309a0d4a72742fb5f889174d6441d3d1a31f4e342f05d4e6b6d62c6f8d",
-        "sha256": "9af3fb309a0d4a72742fb5f889174d6441d3d1a31f4e342f05d4e6b6d62c6f8d",
+        "runner_sha256": "2643cb9a0f4399a54264c62732481406e4d0ab852482a3e4fe6117d4b811343a",
+        "sha256": "2643cb9a0f4399a54264c62732481406e4d0ab852482a3e4fe6117d4b811343a",
         "source_inputs": [
           {
-            "artifact_ref": "gxa_01m8j4dh3sd1ksr0r9",
+            "artifact_ref": "gxa_01m8j6knewnk2nnz3h",
             "bytes": 119624,
             "role": "structure",
             "sha256": "d66b95ad11410ee8ff8b407abc3ea89c5401825170c9cc519556a382334c81bd"
@@ -224,14 +224,14 @@
       }
     ],
     "refused_at": null,
-    "run_id": "gxr_01m8j4dh3egw4mp37e",
+    "run_id": "gxr_01m8j6knegrn291pqh",
     "status": "SUCCEEDED",
     "wall_seconds_reserved": 1200
   },
   "switch": "granted to generative_protein_design",
   "unfunded": {
     "details": {
-      "branch": "branch_fbca2cf5896fde673ad97d4275adb411",
+      "branch": "branch_abf56791c5028bba0fdcd9b0bf93cada",
       "branch_limits": {
         "cpu_seconds": 7200,
         "gpu_jobs": 0,
@@ -253,6 +253,6 @@
     "error": "BudgetExceeded",
     "message": "BUDGET_EXCEEDED: Branch ceiling cannot fund the proposed capability's minimum Job reservation",
     "refused_at": "decision",
-    "run_id": "gxr_01m8j4vnwnx9brayzk"
+    "run_id": "gxr_01m8j7254ctrb04zpc"
   }
 }

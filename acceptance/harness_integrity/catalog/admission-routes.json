@@ -1,0 +1,164 @@
+{
+  "product_commit": "f0d448829e53eb71fd03d693c6db905273cae1e6",
+  "native_record_builder": {
+    "entry": "derive-record-coverage@1 Job, then gx_install_record_method with its method-spec.json",
+    "test": "acceptance.science_capabilities.test_derived_method",
+    "tests_passed": 3,
+    "scope": "Record identifier joins from a unique cited text passage and named JSON fields. The prepublication check calls the installed template engine on one hand-counted mixed cohort plus an empty-denominator error. The zero-coverage successor measurement follows installation.",
+    "source_paths": [
+      "gx-h/plugins/installed/org.gx.record-method-builder/1.0.0/methods/derive.py",
+      "gx-h/plugins/installed/org.gx.record-method-builder/1.0.0/plugin.py",
+      "gx-h/gx_core/p0/v6_method_context.py",
+      "gx-h/gx_core/plugins/development.py"
+    ],
+    "unchanged_calibration": {
+      "run_id": "gxr_01m8h15grmn202nr90",
+      "method": "record-coverage-8902880ed9d712bf6baa5899@1",
+      "plugin": {
+        "id": "org.gx.record-coverage-8902880ed9d712bf6baa5899",
+        "version": "1.0.0",
+        "path": "org.gx.record-coverage-8902880ed9d712bf6baa5899/1.0.0",
+        "sha256": "b4bcef57d78bf4ed151427e647f95394a8e8314c77b1e1c1998fdfe55a92dd2d"
+      },
+      "builder_job_id": "gxj_01m8h15gypa7maz0pp",
+      "method_spec_ref": "gxa_01m8h15hagcqvcspv2",
+      "prepublication_calibration": {
+        "empty_cohort_rejected": "Empty declared cohort; the evidence coverage denominator is undefined",
+        "independent_hand_count": {
+          "covered_ids": [
+            "A",
+            "D"
+          ],
+          "denominator": 4,
+          "matched_without_value": [
+            "B"
+          ],
+          "numerator": 2,
+          "outside_cohort_ids": [
+            "EXTERNAL"
+          ],
+          "unmatched_ids": [
+            "C"
+          ]
+        },
+        "measured": {
+          "covered_ids": [
+            "A",
+            "D"
+          ],
+          "denominator": 4,
+          "matched_without_value": [
+            "B"
+          ],
+          "numerator": 2,
+          "outside_cohort_ids": [
+            "EXTERNAL"
+          ],
+          "unmatched_ids": [
+            "C"
+          ]
+        }
+      },
+      "published_method_job_id": "gxj_01m8h15hf13v6xjahv",
+      "measurement_ref": "gxa_01m8h15htr8sk84bxs",
+      "measured_coverage": [
+        2,
+        3
+      ],
+      "cited_decision_ref": "gxa_6a30d1e0b1569f7d4760675422a6a037ce544e517f1c64f2e24e5bc4c3252e3e",
+      "successor_run_id": "gxr_01m8h15j16hzwv70vr",
+      "successor_job_id": "gxj_01m8h15j80crtks2qw",
+      "successor_calibration": {
+        "step": "setup",
+        "status": "referenced",
+        "source_run": "gxr_01m8h15grmn202nr90",
+        "completion_sha256": "2130063d326f88d2b33746c6d28b946f5bb8e6236272320cf8b186c21fb016f4",
+        "job_id": "gxj_01m8h15gypa7maz0pp",
+        "node_id": "node_8a1be5f93140bc086843e24d0ac3cc2d",
+        "scope": "Accession-level source coverage; case-sensitive identifiers"
+      },
+      "successor_measured_coverage": [
+        0,
+        1
+      ]
+    },
+    "changed_calibration": {
+      "run_id": "gxr_01m8h15k4vsky95snp",
+      "method": "record-coverage-8902880ed9d712bf6baa5899@1",
+      "plugin": {
+        "id": "org.gx.record-coverage-8902880ed9d712bf6baa5899",
+        "version": "1.0.0",
+        "path": "org.gx.record-coverage-8902880ed9d712bf6baa5899/1.0.0",
+        "sha256": "b4bcef57d78bf4ed151427e647f95394a8e8314c77b1e1c1998fdfe55a92dd2d"
+      },
+      "builder_job_id": "gxj_01m8h15k81ew4tfe06",
+      "method_spec_ref": "gxa_01m8h15kt0r1w76d2r",
+      "prepublication_calibration": {
+        "empty_cohort_rejected": "Empty declared cohort; the evidence coverage denominator is undefined",
+        "independent_hand_count": {
+          "covered_ids": [
+            "A",
+            "D"
+          ],
+          "denominator": 4,
+          "matched_without_value": [
+            "B"
+          ],
+          "numerator": 2,
+          "outside_cohort_ids": [
+            "EXTERNAL"
+          ],
+          "unmatched_ids": [
+            "C"
+          ]
+        },
+        "measured": {
+          "covered_ids": [
+            "A",
+            "D"
+          ],
+          "denominator": 4,
+          "matched_without_value": [
+            "B"
+          ],
+          "numerator": 2,
+          "outside_cohort_ids": [
+            "EXTERNAL"
+          ],
+          "unmatched_ids": [
+            "C"
+          ]
+        }
+      },
+      "published_method_job_id": "gxj_01m8h15kxsry4qb1gc",
+      "measurement_ref": "gxa_01m8h15ma0f1wch4bz",
+      "measured_coverage": [
+        2,
+        3
+      ],
+      "cited_decision_ref": "gxa_8e36681b344f9db6a045b4e83e487ae24296ffb9a408ef47edcf02847d72ac88",
+      "successor_run_id": "gxr_01m8h15mha4qa0tjes",
+      "successor_job_id": "gxj_01m8h15n3tc949y1np",
+      "successor_calibration": {
+        "step": "setup",
+        "status": "run_on_target",
+        "scope": "Accession-level source coverage; case-sensitive identifiers"
+      },
+      "successor_measured_coverage": [
+        0,
+        1
+      ]
+    }
+  },
+  "operator_fixture_admission": {
+    "entry": "gx-p0 plugin admit SOURCE --sha256 DIGEST --fixtures PUBLIC_CONTROLS",
+    "scope": "A local operator supplies the assembled versioned CPU measurement package and a public fixture. Separate Jobs exercise positive and negative numerical references and any declared error cases before the target installer publishes the tested bytes.",
+    "invoked_by_native_record_builder": false,
+    "fixture_receipt": "acceptance/harness_integrity/catalog/sensor-admission.json",
+    "fixture_receipt_sha256": "9006196cd52f4a28a55cf546f03a84cfb4559cf67ef1044281c7b2f57095c87d"
+  },
+  "curated_operator_installation": {
+    "entry": "gx-p0 plugin install SOURCE --sha256 DIGEST, then gx-p0 plugin verify ID@VERSION",
+    "scope": "Install by reviewed digest and separately verify registration. This entry has no external numerical fixture argument."
+  }
+}

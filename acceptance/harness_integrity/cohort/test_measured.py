@@ -24,7 +24,7 @@ METER = "archived-voltmeter@1"
 PUBLISH = "candidate-cohort@1"
 
 
-def install_release(case, directory):
+def install_release(case, directory, *, stage_modes=None):
     package = directory / "deployment"
     release = package / "gx-h"
     release.mkdir(parents=True)
@@ -38,6 +38,8 @@ def install_release(case, directory):
     catalog.write_text(json.dumps({**json.loads(catalog.read_bytes()), "plugins": []}))
     fixture = directory / "meter-package"
     shutil.copytree(HERE / "measured_fixture", fixture)
+    if stage_modes:
+        (fixture / "stage_modes.json").write_text(json.dumps(stage_modes))
     method_path = fixture / "method.json"
     method = json.loads(method_path.read_bytes())
     fields = {}
@@ -129,6 +131,8 @@ class MeasuredArchive(unittest.TestCase):
                              {"signed": 2, "absolute": 2})
             self.assertEqual(measured["intersection"], {"stages": stages, "distinct_members": 1})
             self.assertEqual((measured["metric_count"], measured["excluded_count"]), (4, 4))
+            supplied_only = candidate_cohort.report(s.conn, run, stages=stages, filter_stage="supplied")
+            self.assertEqual(set(supplied_only["outcomes"]["counts"].values()), {0})
             observed = {(r["stage"], r["record_id"]): r for r in measured["observations"]}
             self.assertEqual(set(observed), {("signed", "sample-1"), ("signed", "sample-2"),
                                              ("absolute", "sample-2"), ("absolute", "sample-3")})

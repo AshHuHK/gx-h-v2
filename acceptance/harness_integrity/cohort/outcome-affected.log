@@ -1,0 +1,22 @@
+test_prediction_rebinds_new_material_and_controlled_repeat_survives_restart (tests.test_v6_named_ports.ModelRecipe.test_prediction_rebinds_new_material_and_controlled_repeat_survives_restart) ... ok
+test_named_outputs_recover_and_preserve_original_job (tests.test_v6_named_ports.NamedOutputs.test_named_outputs_recover_and_preserve_original_job) ... ok
+test_saved_recipe_pins_materials_ports_and_dependencies (tests.test_v6_named_ports.NamedOutputs.test_saved_recipe_pins_materials_ports_and_dependencies) ... ok
+test_unknown_output_rejected_before_graph_or_job (tests.test_v6_named_ports.NamedOutputs.test_unknown_output_rejected_before_graph_or_job) ... ok
+test_ambiguous_provider_and_changed_digest (tests.test_v61_goal_providers.GoalProviders.test_ambiguous_provider_and_changed_digest) ... ok
+test_missing_provider_cannot_be_replaced_by_bare_shipped_worker (tests.test_v61_goal_providers.GoalProviders.test_missing_provider_cannot_be_replaced_by_bare_shipped_worker) ... ok
+test_public_empty_exact_and_repeated_grants (tests.test_v61_goal_providers.GoalProviders.test_public_empty_exact_and_repeated_grants) ... ok
+test_compiled_request_cannot_change_and_branch_cap_rolls_back_reservation (tests.test_v6_jobs.DynamicJobs.test_compiled_request_cannot_change_and_branch_cap_rolls_back_reservation) ... ok
+test_lost_launch_ack_reopens_original_job_and_reuses_verified_result (tests.test_v6_jobs.DynamicJobs.test_lost_launch_ack_reopens_original_job_and_reuses_verified_result) ... ok
+test_new_compute_requires_an_affordable_branch_and_cache_hit_does_not_spend (tests.test_v6_jobs.DynamicJobs.test_new_compute_requires_an_affordable_branch_and_cache_hit_does_not_spend) ... ok
+test_recovered_evidence_binds_both_graph_nodes_to_the_original_job (tests.test_v6_jobs.DynamicJobs.test_recovered_evidence_binds_both_graph_nodes_to_the_original_job) ... ok
+test_withdraw_after_admission_prevents_launch (tests.test_v6_jobs.DynamicJobs.test_withdraw_after_admission_prevents_launch) ... ok
+test_withdraw_between_compile_and_admission_keeps_other_node (tests.test_v6_jobs.DynamicJobs.test_withdraw_between_compile_and_admission_keeps_other_node) ... ok
+test_namespace_inline_text_long_unicode_old_line_endings_and_abstract (tests.test_v62_sources.OfflineParser.test_namespace_inline_text_long_unicode_old_line_endings_and_abstract) ... ok
+test_formats_versions_scope_and_warm_receipts (tests.test_v62_sources.SourceGoal.test_formats_versions_scope_and_warm_receipts) ... ok
+test_real_module_release_independent_review_and_cold_replay (tests.test_v62_sources.SourceGoal.test_real_module_release_independent_review_and_cold_replay) ... ok
+test_wrong_locator_and_missing_foreign_and_self_receipts (tests.test_v62_sources.SourceGoal.test_wrong_locator_and_missing_foreign_and_self_receipts) ... ok
+
+----------------------------------------------------------------------
+Ran 17 tests in 15.156s
+
+OK

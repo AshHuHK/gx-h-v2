@@ -1,0 +1,69 @@
+{
+  "base_revision": "930bde11c477a75eb3dba582db2195552f288628",
+  "scope": "Offline software acceptance with numeric sensor readings and deterministic instrument tiles. Evaluation-stage names are labels assigned by the test.",
+  "run_id": "gxr_01m8h0c219p8n0k6b6",
+  "transport": "Public research admission, controlled native callbacks, local CPU Jobs, separate cohort CLI process",
+  "jobs": {
+    "north": "gxj_01m8h0c2d806amejvm",
+    "south": "gxj_01m8h0c2hns9zts76m",
+    "filter": "gxj_01m8h0c2wfzs4c6nvy",
+    "interface_eval": "gxj_01m8h0c30fejw16nbh",
+    "topology_refold": "gxj_01m8h0c3a9a9h210fr",
+    "supplied": "gxj_01m8h0c2nvpq87xzyn",
+    "shadow": "gxj_01m8h0c35n9tr6x20j"
+  },
+  "generation_record_count": 81,
+  "counts": {
+    "unique_entities_generated": 59,
+    "passed_stage1_filter": 24,
+    "technical_failures": 8,
+    "scientifically_eliminated": 25,
+    "completed_both_stage2": 1,
+    "completed_interface_eval": 2,
+    "completed_topology_refold": 2
+  },
+  "cold_cli_equal": true,
+  "total_lineage_rows": 81,
+  "route_generation_batch_sizes": {
+    "north": 58,
+    "south": 23
+  },
+  "same_key_unrelated_archive_control": {
+    "all_verified_first_stage_identities": 4,
+    "verified_generated_first_stage_identities": 2
+  },
+  "identity_examples": {
+    "ring": "6a33708ac0ce8c720a8dcefa546a1500b0230759e3b5d1cfe64b6ac0d022dc57",
+    "ring-plus-one": "6a33708ac0ce8c720a8dcefa546a1500b0230759e3b5d1cfe64b6ac0d022dc57",
+    "ring-plus-two": "6a33708ac0ce8c720a8dcefa546a1500b0230759e3b5d1cfe64b6ac0d022dc57",
+    "side-13": "34b73e60802f4d2d8ece7f9f49ae1c728bb24e22ad9dd2d88f8eacd0be2ddc78",
+    "side-14": "8cb300d189a8b95de85f0ed43c690eb3a23f4eea222da2adc9194c9091d0df83",
+    "disulfide-13": "9aee4743393f0d41f574af01641c26902b09d8bc51b39bc0e9e1638ad6685e4c",
+    "disulfide-31": "9aee4743393f0d41f574af01641c26902b09d8bc51b39bc0e9e1638ad6685e4c",
+    "disulfide-14": "b4450902c0ecc1e8f30bf13a8c7711596838384d26ee496faad9dd9e81c22df0"
+  },
+  "frozen_public_reference_controls": {
+    "topology_models_tested": 20,
+    "declared_closure_native": 1,
+    "declared_closure_removed": 0,
+    "same_geometry_after_removal": true,
+    "reference_maximum_difference": {
+      "distance_A": 2.220446049250313e-16,
+      "ca_c_n_deg": 2.842170943040401e-14,
+      "c_n_ca_deg": 2.842170943040401e-14
+    },
+    "source_sha256": {
+      "6BEN.cif": "000c14272535e109760ccd3bdf11bdf1abc33176ee7831d5e5db5ae7d6d017d2",
+      "6BEN-minus-closure.cif": "36ff9c7a314de4ba5f80f7d4053928de8b08c020d2b4a4bd6d4f6ebced730031"
+    },
+    "archived_replay_equal": true,
+    "generated_entity_contribution": 0
+  },
+  "complete_receipt": {
+    "file": "outcome-stress.json.gz",
+    "sha256": "914640ded96c745f6efdbdf36585676e9adf42ff861c440b85fc75b85c5a8d26",
+    "decompressed_sha256": "6106d45485a8e3b759a378d659f4dd3335a294ff0ffb6fcc5d050a889dc55c6b"
+  },
+  "first_baseline_failure": "report() got an unexpected keyword argument 'filter_stage' after the five-Job smoke on the base revision.",
+  "first_stress_fixture_failure": "Goal admission rejected a fixture script importing cohort_identity as an in-process module. The corrected fixture loads its declared Job data dependency using the shipped archive provider convention."
+}

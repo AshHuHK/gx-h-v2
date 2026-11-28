@@ -1,0 +1,17 @@
+{
+  "entry_script": "channels.py",
+  "manifest": {
+    "capability_id": "channel-plan", "version": "1", "kind": "SCIENTIFIC_TOOL", "env_id": "control-plane-python",
+    "entry": {"argv_template": ["{env.python}", "-I", "-B", "{entry_script}", "generate", "{in.plan}", "{data.0}", "{out.dir}"]},
+    "weights": [], "required_data": ["{harness}/adapters/scientific/cohort_identity.py"], "resources": {"cpu_threads": 1, "wall_seconds": 15},
+    "method_card": {
+      "family": "instrument planning", "objective": "Produce a sensor descriptor for each requested channel.",
+      "mechanism": "Compile numbered channels from a station plan.", "estimator": "Enumerate the requested channels.",
+      "training_data_lineage": "Deterministic synthetic instrument fixture."
+    },
+    "source": {"path": "{harness}/plugins/installed/org.example.channel-plan/1.0.0/channels.py"},
+    "licence": "CC0-1.0", "licence_basis": "Original test fixture.", "limitations": "Synthetic channel plans only.",
+    "outputs": [{"name": "channels.json", "kind": "file:generated_cohort", "required": true,
+                 "nature": "analysis", "source_roles": ["plan"]}]
+  }
+}

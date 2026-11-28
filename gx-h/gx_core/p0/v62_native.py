@@ -119,6 +119,12 @@ def module_instructions(brief):
     if "gx_read_artifact" in tools:
         instructions.append("Inspect sources through gx_read_artifact. Use operation_key to reuse a completed inspection.")
     if QUERY in tools:
+        if brief.get("harness_policy") == harness_policy.VERSION:
+            instructions.append("For a new method choice, first search your scoped catalog for a reusable Skill, "
+                                "database, method or recipe. Inspect the exact inputs, outputs, limits and "
+                                "provider before adapting one. Cite the source of a knowledge_only procedure and "
+                                "identify missing outputs or reference_only resources in your report. Reuse "
+                                "applicable earlier results when the inputs and method are unchanged.")
         if brief.get("catalog_access") == "public_methods":
             instructions.append("Use gx_query_catalog to survey public method cards. An exact method query returns a citeable source_ref.")
         else:

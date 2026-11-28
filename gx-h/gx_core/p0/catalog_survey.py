@@ -25,7 +25,12 @@ INSTRUCTION = ("Before deciding, survey this research state with gx_query_catalo
 OPENING_INSTRUCTION = ("Take one overview with gx_query_catalog(kind=all) before your first decision. "
                        "An empty overview is sufficient. After opening_survey_event, choose freely whether "
                        "to search again or act directly on new evidence. Use the question, available inputs "
-                       "and outputs needed for any subsequent searches.")
+                       "and outputs needed for any subsequent searches. When a new question calls for a "
+                       "method, search for applicable Skills, databases, methods and recipes before designing "
+                       "an equivalent procedure. Inspect the exact card's scope, inputs, output_names, limitations "
+                       "and available prior results. Bind an existing recipe or method when it fits. A knowledge_only "
+                       "Skill guides interpretation. A reference_only entry supplies background. If a needed output "
+                       "is missing, identify the gap, then adapt a supported method or request the specific capability.")
 
 
 def _opening_event(conn, rid):

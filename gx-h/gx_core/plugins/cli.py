@@ -55,6 +55,9 @@ def _install(source, expected, root, catalog_path):
     if digest != expected:
         raise ValueError(f"reviewed digest mismatch: package digest is {digest}")
     manifest = parse_manifest(files["gx_plugin.json"])
+    if manifest.kind == "knowledge":
+        from .knowledge import read_skill
+        read_skill(files)
     relative = f"{manifest.id}/{manifest.version}"
     destination = root / relative
     record = {"path": relative, "sha256": digest}
@@ -116,6 +119,7 @@ def run(args):
                 "id": pin.id, "version": pin.version, "sha256": pin.digest,
                 "namespace": loaded.namespace,
                 "contributions": {
+                    **({"knowledge_skills": [loaded.knowledge_skill["reference"]]} if loaded.knowledge_skill else {}),
                     "workflows": sorted("@".join(ref) for ref in contributions.workflows),
                     "tools": sorted(contributions.tools),
                     "capabilities": sorted(contributions.capabilities),

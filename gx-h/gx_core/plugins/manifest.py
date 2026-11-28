@@ -41,7 +41,7 @@ class Manifest:
     version: str
     api_version: str
     kind: str
-    entrypoint: str
+    entrypoint: str | None
     gx_compat: str
     dependencies: tuple[Dependency, ...]
     extensions: tuple[Extension, ...]
@@ -96,8 +96,11 @@ def parse_manifest(data: bytes) -> Manifest:
     if errors:
         raise ValueError("invalid plugin manifest: " + ", ".join(errors))
     check_identity(value["id"], value["version"])
-    entrypoint = value["entrypoint"]
-    if (not re.fullmatch(_SCHEMA["properties"]["entrypoint"]["pattern"], entrypoint)
+    entrypoint = value.get("entrypoint")
+    if value["kind"] == "knowledge":
+        if entrypoint is not None or value["extensions"] or value["dependencies"]:
+            raise ValueError("Knowledge packages declare no entrypoint, executable extensions or dependencies")
+    elif (not entrypoint or not re.fullmatch(_SCHEMA["properties"]["entrypoint"]["pattern"], entrypoint)
             or any(keyword.iskeyword(part) for part in re.split(r"[:.]", entrypoint))):
         raise ValueError(f"invalid plugin entrypoint {entrypoint!r}")
     if value["api_version"] != API_VERSION:

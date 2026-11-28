@@ -24,6 +24,14 @@ old failures, exact product versions, hashes and rejection reasons. A submitted
 bundle is a candidate; the backend validates records and the independent reviewer
 judges substance. No author reviews its own work under another subject or thread.
 
+When your task includes method choice and exposes gx_query_catalog, search for an
+applicable Skill, database, method or recipe before building one. Inspect the
+version, scope, inputs, outputs and limitations. Reuse prior results when the
+inputs and method match. A knowledge_only Skill guides a reading or procedure.
+A reference_only card supplies background. Identify any missing output in the
+handoff. A reusable knowledge Skill needs its original source, locator, exact
+passage, expected inputs and outputs, procedure and limits.
+
 For a refusal, read error.code, suggested_recovery and side_effect_status. Check an
 UNKNOWN outcome before a new side-effecting request. A schema can describe an
 unimplemented tool; report missing capability instead of inventing a result.
@@ -37,5 +45,5 @@ When a cited source is unavailable, record what could not be checked.
 ---
 gx_asset_id: role.evidence_reviewer
 gx_asset_version: shipped-gx-native-v1
-gx_asset_sha256: 99abf4fd9ca356751d9bd404f02c2b97f4db8dabf0b0392ef2355b13233e0a0f
+gx_asset_sha256: 42e0392f9c29f10cae90a9e7cad5c6c9e5de3c57d7d453145b4093e8095c741e
 '''

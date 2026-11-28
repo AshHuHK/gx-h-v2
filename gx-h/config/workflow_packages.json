@@ -127,6 +127,10 @@
     {
       "path": "org.gx.catalog-translations/1.0.0",
       "sha256": "5995c78304a6449b487afaf043444caa315772d81f4e3c42f54b0847d047c9ec"
+    },
+    {
+      "path": "org.gx.percentile-comparability/1.0.0",
+      "sha256": "bf9feb474163e888a26c3565d199b5cfb585abec8a3ba5b871d648f0dd4f979c"
     }
   ],
   "packages": [

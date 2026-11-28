@@ -1,0 +1,1 @@
+ValueError: invalid plugin manifest: $: missing required property 'entrypoint', $.kind: 'knowledge' is not one of ['builtin', 'workflow', 'tool_provider', 'evaluator', 'bundle']

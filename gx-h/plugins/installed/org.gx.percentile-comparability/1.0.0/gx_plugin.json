@@ -1,0 +1,10 @@
+{
+  "id": "org.gx.percentile-comparability",
+  "version": "1.0.0",
+  "kind": "knowledge",
+  "api_version": "1.0",
+  "gx_compat": ">=3.0,<4.0",
+  "extensions": [],
+  "dependencies": [],
+  "description": "Compare reported percentiles across instrument quality-control summaries."
+}

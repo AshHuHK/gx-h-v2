@@ -147,6 +147,10 @@
     {
       "path": "org.gx.model-rfd4/1.0.0",
       "sha256": "99b8369a618c52b837b42205c8d5168bd92b514e472915a966d694b21170b4fe"
+    },
+    {
+      "path": "org.gx.biophys-filter/1.0.0",
+      "sha256": "a761927bea0ed671a48a5571eda77a3f290a4b7e7bfcc09cfba41eb71ce7887e"
     }
   ],
   "packages": [

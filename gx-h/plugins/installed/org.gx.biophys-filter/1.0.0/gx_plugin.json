@@ -1,0 +1,20 @@
+{
+  "id": "org.gx.biophys-filter",
+  "version": "1.0.0",
+  "api_version": "1.0",
+  "kind": "bundle",
+  "entrypoint": "plugin:register",
+  "gx_compat": ">=3.0,<4.0",
+  "dependencies": [],
+  "labels": {
+    "gx_capability_collections": "biophys_filter",
+    "gx_capability_tags": "interface_biophysics_filter,biophys_filter,binder_design,protein_design,interface_scoring",
+    "gx_capability_tags_zh": "界面生物物理过滤,结合界面打分,结合剂设计,蛋白设计,构效筛选",
+    "gx_science_io": "gx.target_spec/1 + structure -> gx.candidate_cohort/1"
+  },
+  "extensions": [
+    {"id": "rosetta-interface-filter", "contract": "capability", "version": "1.0"},
+    {"id": "rosetta-interface-filter-binding", "contract": "goal_method", "version": "1.0"}
+  ],
+  "description": "Score a designed protein interface with BindCraft's own PyRosetta scorer and judge it against that project's published thresholds, read from the upstream filter file at run time rather than retyped, reporting the relaxed and raw readings side by side because the thresholds are calibrated on relaxed structures."
+}

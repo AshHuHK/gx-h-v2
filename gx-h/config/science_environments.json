@@ -70,6 +70,27 @@
         "config.json",
         "model.safetensors"
       ]
+    },
+    {
+      "mount": "science-code/bindcraft",
+      "source": "${GX_DATA_ROOT}/code/BindCraft",
+      "kind": "code",
+      "purpose": "BindCraft's own PyRosetta interface scorer and its published filter sets. A method calls functions/pyrosetta_utils.score_interface rather than reimplementing it, and reads thresholds from settings_filters/*.json rather than carrying typed copies, so the station's criterion and the upstream's stay the same table. DAlphaBall.gcc needs libgfortran.so.5, which it cannot find by default: when it fails to launch, Rosetta reads garbage and the run dies at BuriedUnsatHbonds with an unsigned-underflow index, so the job supplies LD_LIBRARY_PATH from the BindCraft environment that carries it.",
+      "expect": [
+        "functions/pyrosetta_utils.py",
+        "functions/DAlphaBall.gcc",
+        "functions/dssp",
+        "settings_filters/default_filters.json"
+      ]
+    },
+    {
+      "mount": "science-lib/gfortran",
+      "source": "${GX_CONDA_ROOT}/BindCraft/lib",
+      "kind": "library",
+      "purpose": "Holds libgfortran.so.5 for BindCraft's DAlphaBall.gcc helper, which links it and cannot find it on the default loader path. Taken from the BindCraft environment because that is the same environment that supplies PyRosetta to the scorer, so the helper and its caller come from one place. Declared as a mount rather than set inside a job so the station owns where the bytes are.",
+      "expect": [
+        "libgfortran.so.5"
+      ]
     }
   ],
   "environments": [

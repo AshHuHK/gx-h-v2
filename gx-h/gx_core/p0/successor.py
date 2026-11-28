@@ -175,7 +175,7 @@ def _spec(conn, directory, parent, close, mid, text, options):
     from . import capability_views
     if context["inputs"].get("discovery_policy") == capability_views.DISCOVERY_POLICY:
         spec["discovery_policy"] = capability_views.DISCOVERY_POLICY
-        spec["capability_options"] = list(capability_views.goal_options(context["inputs"]).values())
+        spec["capability_options"] = list(capability_views.bound_options(conn, parent["run_id"], context["inputs"]).values())
     if "parent_method_options" in options:
         from ..plugins import goal
         choices = options["parent_method_options"]

@@ -1,0 +1,3 @@
+ee191d7; gx-p0 research with a versioned future method and provider, both digests unknown
+exit: 1
+SchemaInvalid: SCHEMA_INVALID: Each capability option needs an exact method and portable SHA-256 digest

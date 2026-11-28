@@ -72,18 +72,20 @@ def inventory_changed(conn, rid):
 
 
 def sync_inventory(conn, rid, *, refresh_waits=False):
-    from . import capability_wait
+    from . import capability_views, capability_wait
     current = inventory(conn)
     previous = _last_inventory(conn, rid)
-    if current == previous:
-        return capability_wait.refresh(conn, rid) if refresh_waits else None
+    if current == previous and not refresh_waits:
+        return None
+    pins = capability_views.new_pins(conn, rid)
     # Prepare deployment bytes outside the writer. Record the inventory and its associated
     # wake atomically so a cold driver cannot mistake a partial refresh for a completed one.
     if capability_wait.pending(conn, rid):
         from . import catalog_index
         catalog_index.installed_methods()
     with store.transaction(conn, transaction_owner="ScientificLead", operation="catalog_update", run_id=rid):
-        if _last_inventory(conn, rid) == previous:
+        capability_views.save_pins(conn, rid, pins)
+        if current != previous and _last_inventory(conn, rid) == previous:
             store.append_event(conn, kind=INVENTORY, actor="GX", run_id=rid,
                                subject_kind="research_catalog_inventory", subject_id=rid,
                                payload={"digest": current, "previous_digest": previous})
@@ -190,7 +192,7 @@ def lead_query(conn, packet, arguments, identity, query):
     if not survey or arguments.get("reference"):
         return query(arguments)
     # A method selected during this turn immediately changes the choice shown to the same caller.
-    revision, = conn.execute("SELECT max(event_id) FROM events WHERE run_id=? AND kind IN ('research.capabilities.changed','research.pi.method_scope','research.skill.proposed')",
+    revision, = conn.execute("SELECT max(event_id) FROM events WHERE run_id=? AND kind IN ('research.capabilities.changed','research.capability.option_pinned','research.pi.method_scope','research.skill.proposed')",
                              (identity["run_id"],)).fetchone()
     request = {"kind": "all", "offset": 0, "limit": 15, **arguments}
     cache_key = "catalog.query:" + ids.sha256_of_obj([survey["state_key"], inventory(conn), revision, request])

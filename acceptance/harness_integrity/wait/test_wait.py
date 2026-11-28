@@ -10,7 +10,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from acceptance.v622.test_close import SurveyedStudy, actual_packet
+from acceptance.v622.test_close import CloseStudy, SurveyedStudy, actual_packet
 from gx_core import config, contracts
 from gx_core.capabilities import manifest
 from gx_core.p0 import capability_wait, catalog_index, v6_goal
@@ -22,12 +22,14 @@ CAP = "instrument-series@1"
 PROVIDER = "org.example.instrument-series@1.0.0"
 
 
-class WaterWait(unittest.TestCase):
+class WaterStudy(unittest.TestCase):
+    goal = "Compare the average of the archived water gauge readings."
+
     def cli(self, *args, codes=(0,)):
         proc = subprocess.run([sys.executable, "-B", str(self.cli_path), *map(str, args)],
                               env={**os.environ, "GX_CODEX_OFFLINE": "1"}, capture_output=True, text=True, timeout=25)
         self.assertIn(proc.returncode, codes, proc.stdout + proc.stderr)
-        return json.loads(proc.stdout)
+        return proc.stderr if proc.returncode == 1 else json.loads(proc.stdout)
 
     def setUp(self):
         self.folder = Path(self.enterContext(tempfile.TemporaryDirectory()))
@@ -43,16 +45,10 @@ class WaterWait(unittest.TestCase):
         table = release / "config/workflow_packages.json"
         table.write_text(json.dumps({**json.loads(table.read_bytes()), "plugins": []}))
         self.fixture = ROOT / "gx-h/tests/fixtures/v62_output"
-        self.pkg_sha = package_digest(self.fixture)
         for owner, key, value in [(config, "HARNESS_ROOT", release), (config, "CONFIG_DIR", release / "config"),
                                   (contracts, "HARNESS_ROOT", release), (manifest, "HARNESS_ROOT", release)]:
             self.enterContext(patch.object(owner, key, value))
-        # Inspect the known public instrument package to prepare the PI's immutable optional pin.
-        self.cli("plugin", "install", self.fixture, "--sha256", self.pkg_sha)
-        card, = [r for r in catalog_index.installed_methods() if r.get("provider") == PROVIDER]
-        self.pin = dict(method=CAP, provider=PROVIDER, provider_digest=self.pkg_sha, digest=card["portable_sha256"])
-        shutil.rmtree(release / "plugins/installed/org.example.instrument-series")
-        table.write_text(json.dumps({**json.loads(table.read_bytes()), "plugins": []}))
+        self.pin = self.opening_option(release, table)
         material = self.folder / "water-gauge.json"
         material.write_text(json.dumps({"readings": [2, 3, 7]}))
         goal_config = self.folder / "config.json"
@@ -60,13 +56,26 @@ class WaterWait(unittest.TestCase):
             capability_options=[self.pin], input_files=[dict(role="readings", path=str(material))])))
         self.state = self.folder / "study/state"
         initial = self.cli("research", "--state", self.state, "--run-key", "water-gauge",
-                           "--goal", "Compare the average of the archived water gauge readings.",
+                           "--goal", self.goal,
                            "--goal-config", goal_config, "--timeout", "0.000001", codes=(75,))
         self.rid = initial["run_id"]
 
-    def park(self):
-        with SurveyedStudy(self.state.parent, reopen=True) as s:
+    def opening_option(self, release, table):
+        self.pkg_sha = package_digest(self.fixture)
+        # Inspect the known public instrument package to prepare the PI's immutable optional pin.
+        self.cli("plugin", "install", self.fixture, "--sha256", self.pkg_sha)
+        card, = [r for r in catalog_index.installed_methods() if r.get("provider") == PROVIDER]
+        pin = dict(method=CAP, provider=PROVIDER, provider_digest=self.pkg_sha, digest=card["portable_sha256"])
+        shutil.rmtree(release / "plugins/installed/org.example.instrument-series")
+        table.write_text(json.dumps({**json.loads(table.read_bytes()), "plugins": []}))
+        return pin
+
+    def park(self, clauses=None):
+        host = SurveyedStudy if clauses is None else CloseStudy
+        with host(self.state.parent, reopen=True) as s:
             actor = s.next_actor("run")
+            if clauses is not None:
+                s.call(actor, "gx_query_catalog", {"kind":"all", "pi_method_scope":clauses}, "operator-scope")
             result = s.call(actor, "gx_decide_revision", {"decision": {
                 "rationale": "The authorized gauge summary method is awaiting installation.",
                 "ops": [{"op": "open_intent", "intent": "local:water", "question": "What is the mean reading?"},
@@ -92,6 +101,8 @@ class WaterWait(unittest.TestCase):
         method.write_text(json.dumps(body))
         return self.cli("plugin", "install", source, "--sha256", package_digest(source))
 
+
+class WaterWait(WaterStudy):
     def test_wait_install_cold_resume(self):
         route = self.park()
         parked = self.project("status")

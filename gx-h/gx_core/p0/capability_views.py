@@ -9,8 +9,10 @@ from ..domain import ids
 from ..errors import DependencyUnmet, SchemaInvalid, ScopeDenied, StaleRevision, VersionImmutable
 from ..persistence import store
 from ..plugins import goal
+from ..plugins.manifest import check_identity
 
 EVENT = "research.capabilities.changed"
+PINNED = "research.capability.option_pinned"
 DISCOVERY_POLICY = "gx.catalog/1"
 
 
@@ -61,13 +63,20 @@ def options(spec):
     for item in items:
         if (not isinstance(item, dict) or set(item) - {"method", "provider", "digest", "provider_digest"} or
                 not isinstance(item.get("method"), str) or
-                not re.fullmatch("[0-9a-f]{64}", str(item.get("digest", "")))):
+                ("digest" in item and not re.fullmatch("[0-9a-f]{64}", str(item["digest"])))):
             raise SchemaInvalid("Each capability option needs an exact method and portable SHA-256 digest")
         ref = item["method"]
         manifest.parse_capability_version(ref)
         if ref in result or ("provider" in item and
                 (not isinstance(item["provider"], str) or item["provider"].count("@") != 1)):
             raise SchemaInvalid("Declare each method option once with an exact provider id@version")
+        if "digest" not in item:
+            if set(item) != {"method", "provider"}:
+                raise SchemaInvalid("A future capability needs an exact method and versioned provider")
+            try:
+                check_identity(*item["provider"].split("@"))
+            except ValueError as exc:
+                raise SchemaInvalid(str(exc)) from exc
         if "provider_digest" in item and ("provider" not in item or
                 not re.fullmatch("[0-9a-f]{64}", str(item["provider_digest"]))):
             raise SchemaInvalid("A provider digest needs an exact provider and package SHA-256")
@@ -80,11 +89,59 @@ def goal_options(inputs):
     return options(inputs.get("method_scope", inputs.get("p0_spec", {})))
 
 
+def _saved_pins(conn, rid):
+    return {row[0]:json.loads(row[1]) for row in conn.execute(
+        "SELECT subject_id,payload_json FROM events WHERE run_id=? AND kind=?", (rid, PINNED))}
+
+
+def bound_options(conn, rid, inputs):
+    """Overlay the first verified installation on the operator's prospective choices."""
+    choices = goal_options(inputs)
+    if any("digest" not in choice for choice in choices.values()):
+        choices.update(_saved_pins(conn, rid))
+    return choices
+
+
+def _future_providers(conn, rid):
+    return dict(conn.execute("""SELECT json_extract(c.value,'$.method'), json_extract(c.value,'$.provider')
+        FROM runs r, json_each(r.inputs_json,'$.inputs.method_scope.capability_options') c
+        WHERE r.run_id=? AND json_type(c.value,'$.digest') IS NULL""", (rid,)))
+
+
+def new_pins(conn, rid):
+    """Inspect only explicitly named, unbound provider/method pairs in this Goal."""
+    from . import catalog_index
+    declared = _future_providers(conn, rid)
+    if not declared:
+        return []
+    saved = _saved_pins(conn, rid)
+    missing = {ref: provider for ref, provider in declared.items() if ref not in saved}
+    if not missing:
+        return []
+    return [dict(method=row["capability_version"], provider=row["provider"], digest=row["portable_sha256"],
+                 provider_digest=row["provider_sha256"]) for row in catalog_index.installed_methods()
+            if row["capability_version"] in missing and row["provider"] == missing[row["capability_version"]]]
+
+
+def save_pins(conn, rid, pins):
+    if not pins:
+        return
+    saved = _saved_pins(conn, rid)
+    for pin in pins:
+        ref = pin["method"]
+        if ref in saved:
+            if saved[ref] != pin:
+                raise VersionImmutable("The first verified package for this Goal already has different bytes")
+            continue
+        store.append_event(conn, run_id=rid, kind=PINNED, actor="GX", subject_kind="capability_option",
+                           subject_id=ref, payload=pin)
+
+
 def active_options(conn, rid, inputs):
     from . import pi_method_scope
-    choices = goal_options(inputs)
+    choices = bound_options(conn, rid, inputs)
     allowed = pi_method_scope.ceiling(conn, rid)
-    return choices if allowed is None else {cap: pin for cap,pin in choices.items() if cap in allowed}
+    return {ref: pin for ref, pin in choices.items() if "digest" in pin and (allowed is None or ref in allowed)}
 
 
 def freeze_scope(spec):
@@ -93,6 +150,8 @@ def freeze_scope(spec):
     policy = spec.get("discovery_policy")
     if policy not in (None, DISCOVERY_POLICY):
         raise SchemaInvalid("Unknown method discovery policy")
+    if any("digest" not in opt for opt in explicit.values()) and policy != DISCOVERY_POLICY:
+        raise SchemaInvalid("Future method choices require a research Goal with catalog discovery")
     if spec.get("historical_replay"):
         if policy or "capability_collections" in spec:
             raise SchemaInvalid("Historical replay uses the original method scope")
@@ -114,6 +173,10 @@ def freeze_scope(spec):
     choices = {}
     unresolved = []
     for ref, choice in explicit.items():
+        if "digest" not in choice:
+            # The operator authorized this pair. The catalog owner binds its first verified bytes.
+            choices[ref] = choice
+            continue
         matching = [r for r in installed if r["capability_version"] == ref and
                     r["portable_sha256"] == choice["digest"] and
                     ("provider" not in choice or r.get("provider") == choice["provider"])]
@@ -155,6 +218,21 @@ def freeze_scope(spec):
             **({"unavailable_options": unresolved} if unresolved else {})}
 
 
+def _future_selection(conn, rid, ref, provider):
+    """Enforce the same exact-pair grant on operator and Lead admission, including a first enable."""
+    declared = _future_providers(conn, rid).get(ref)
+    if declared is None:
+        return None
+    if provider is not None and provider != declared:
+        raise ScopeDenied("This Goal authorized a different provider for the future capability")
+    if pin := _saved_pins(conn, rid).get(ref):
+        return pin
+    for pin in new_pins(conn, rid):
+        if pin["method"] == ref:
+            return pin
+    raise DependencyUnmet("The authorized versioned provider has not installed this method")
+
+
 def change(conn, run_id, *, enable=None, disable=None, provider=None, expected_digest=None, expected_provider_digest=None,
            expected_revision, request_id, actor="operator", authority=None):
     """Prepare immutable bytes outside SQLite and atomically change one selected method."""
@@ -183,7 +261,17 @@ def change(conn, run_id, *, enable=None, disable=None, provider=None, expected_d
     prior = list(goal.catalog(conn, run_id))
     active = dict(state["active"])
     selected = next((row for row in prior if row["capability_version"] == ref), None)
+    future_pin = None
     if enable:
+        future_pin = _future_selection(conn, run_id, ref, provider)
+        if future_pin:
+            if expected_digest is not None and expected_digest != future_pin["digest"]:
+                raise VersionImmutable("Requested digest differs from the verified method")
+            if expected_provider_digest is not None and expected_provider_digest != future_pin["provider_digest"]:
+                raise VersionImmutable("Requested digest differs from the verified provider")
+            provider = future_pin["provider"]
+            expected_digest = future_pin["digest"]
+            expected_provider_digest = future_pin["provider_digest"]
         if selected is None:
             selected = historical_method(conn, run_id, ref)
             if selected:
@@ -228,6 +316,8 @@ def change(conn, run_id, *, enable=None, disable=None, provider=None, expected_d
             pi_method_scope.require(conn, run_id, ref)
         if enable and intent.forbidden_capability(*ref.rsplit("@", 1), intent.active_items(conn, run_id, intent.BAN_TYPES)):
             raise ScopeDenied("Current human intent forbids the requested method")
+        if future_pin:
+            save_pins(conn, run_id, [future_pin])
         if active == actual["active"]:
             store.complete_idempotent(conn, key, actual)
             return actual

@@ -55,7 +55,7 @@ def prepare(conn, rid, spec):
         raise SchemaInvalid("Give the reason this route needs the missing capability")
     if any(r["capability"] == ref for r in _choices(conn, rid)):
         raise SchemaInvalid("This exact method is already available or selectable; consult its catalog card")
-    options = capability_views.goal_options(v62_catalog._inputs(conn, rid))
+    options = capability_views.bound_options(conn, rid, v62_catalog._inputs(conn, rid))
     pin = {k:v for k,v in options.get(ref, {}).items() if k != "method"}
     for entry in goal.catalog(conn, rid):
         if entry["capability_version"] == ref:

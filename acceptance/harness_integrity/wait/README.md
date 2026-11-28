@@ -16,6 +16,10 @@ A Run Lead can open an intent and park it in the same decision. This water-gauge
 
 When the PI already knows the package, an optional `capability_options` entry with `method`, `digest`, `provider` and `provider_digest` retains the authorization for that exact package across its absence. The refresh uses the existing catalog's available/selectable and PI-scope checks. The recorded card carries its installation digests and grant status. The Lead still owns selection, Job submission and the route's next revision.
 
+A Goal can also authorize an exact future package before its bytes exist. For example, submit `{"method":"instrument-series@1","provider":"org.example.instrument-series@1.0.0"}` in `capability_options`. After the package is built and installed through the usual operator command, the first refresh pins its verified portable method and package digests in the Run. A direct operator enable can perform the same first pin in its admission transaction. Later calls retain these bytes. Hard PI method restrictions still govern both the wake and execution authorization.
+
+[First-build baseline](future-before.log) · [Cold installation and selection receipt](future-receipt.json) · [Future-package regressions](future-regression.log)
+
 ## Verification
 
 The original CLI rejected `--refresh`, and the native decision callback rejected the wait operation. Both failures are in [baseline-red.log](baseline-red.log). The fixed experiment used separate CLI processes and the real package installer, SQLite, task leases and native decision delivery with a scripted local host. Its input was a public numerical fixture representing water-gauge readings.

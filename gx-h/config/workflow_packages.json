@@ -145,24 +145,24 @@
       "sha256": "d86b1d46cdd8f4b449850b03d7d0384f29cc57a9c9c5f0458e98ffea80989538"
     },
     {
-      "path": "org.gx.model-rfd4/1.0.0",
-      "sha256": "99b8369a618c52b837b42205c8d5168bd92b514e472915a966d694b21170b4fe"
-    },
-    {
       "path": "org.gx.biophys-filter/1.0.0",
-      "sha256": "a761927bea0ed671a48a5571eda77a3f290a4b7e7bfcc09cfba41eb71ce7887e"
+      "sha256": "7f58c3cb5bbd572a7d0072098136f3ae5d57b1d4aab88aec69c893f7cc202dde"
     },
     {
       "path": "org.gx.macrocycle-closure/1.0.0",
-      "sha256": "9f51f3659ceb4308d24d014bb14653727f1db8686a4aed3ae1148f9876e49af8"
+      "sha256": "b2fe7bd4ed4ee43e335faeb3d070b66a710a5b5e419b687167bf1c07488a56a5"
+    },
+    {
+      "path": "org.gx.model-rfd4/1.0.0",
+      "sha256": "6479c30967a5164f01d3a9c9b2b537a7ef9ac80748441d1d6349f4f6ed75bcfd"
     },
     {
       "path": "org.gx.model-bindcraft/1.0.0",
-      "sha256": "0b7536ffcede3e577be254f7de1e54e3aba6b81c5f39dd1d7c74972e726c706b"
+      "sha256": "1e8ec3778ac0ee90481069c42392c450666c3741288fde74b430024618f6fd1b"
     },
     {
       "path": "org.gx.model-apnovo/1.0.0",
-      "sha256": "865c13738fbf33be5fbaafab6fc90a1a89adaf78ff98218b51433a0f59da29df"
+      "sha256": "9879bb457ab506e55a0711f537a78f12147b9c83e1318b573a789fabce0a1f8d"
     }
   ],
   "packages": [

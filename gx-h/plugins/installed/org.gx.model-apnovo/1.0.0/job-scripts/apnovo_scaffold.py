@@ -41,6 +41,8 @@ import json
 import os
 from pathlib import Path
 import re
+import tempfile
+import shutil
 import subprocess
 
 # Sidechain atoms that prove an identity rather than a placeholder. Poly-alanine carries
@@ -207,6 +209,20 @@ def main() -> int:
                          "zstd-packed: run_generator reads .bin.zst and streams it through "
                          "zstandard, so an unpacked file is not what it looks for.")
 
+
+    # A short TMPDIR for the child, and this is not housekeeping. torch's DataLoader talks to
+    # its workers over Unix domain sockets bounded by sun_path at 108 bytes and derives that
+    # path from the temporary directory. A Job's staging directory is long by construction --
+    # session, run, job and attempt all appear in it, about 250 characters -- so the workers
+    # die at startup with "OSError: AF_UNIX path too long". They die silently as far as the run
+    # is concerned: the DataLoader then retries until something kills it, which cost two RFD4
+    # Jobs 914 and 1218 seconds recorded only as a wall-clock kill with no exit code. Measured
+    # against that, the same work started from a short path finished in 65 seconds.
+    ipc = Path(tempfile.mkdtemp(prefix="gxapn-", dir=os.environ.get("GX_SHORT_TMPDIR", "/tmp")))
+    if len(str(ipc)) > 70:
+        raise SystemExit(
+            f"the IPC directory {ipc} is {len(str(ipc))} characters, leaving too little of the "
+            "108-byte AF_UNIX limit for torch's DataLoader socket names. Set GX_SHORT_TMPDIR.")
     env = {**os.environ, "PYTHONPATH": os.pathsep.join(
         [str(tree / "src")] + ([os.environ["PYTHONPATH"]] if os.environ.get("PYTHONPATH") else []))}
 
@@ -251,6 +267,8 @@ def main() -> int:
     }
     manifest_path = out / "manifest.json"
     manifest_path.write_text(json.dumps(manifest, indent=2), encoding="utf-8")
+
+    env["TMPDIR"] = str(ipc)
 
     log = out / "upstream-run.log"
     argv = [os.environ.get("GX_APNOVO_PYTHON", "python"), "-u", str(entry),

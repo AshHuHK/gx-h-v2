@@ -32,8 +32,10 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
+import tempfile
 
 BACKBONE = ("N", "CA", "C", "O")
 # The four names above leak nothing. Anything else in a rigid group fixes the residue type.
@@ -47,13 +49,61 @@ def digest(path: Path) -> str:
     return out.hexdigest()
 
 
+def loader_view(path: Path) -> dict[str, dict[int, str]] | None:
+    """Per chain, residue number -> name, as RFD4's OWN loader sees them.
+
+    This asks atomworks, the loader RFD4 uses, instead of deciding from the file text what
+    the numbering is. Three different answers are available from the same mmCIF and only one
+    of them is the one `contig` and `sel()` resolve in:
+
+      auth_seq_id over ATOM and HETATM   3-113  (what a naive text read gives: the HETATM
+                                                 waters and ligands inflate the chain span)
+      label_seq_id over ATOM             3-94   (the documented space, observed residues)
+      atomworks res_id                   1-106  (the full polymer, unobserved positions
+                                                 filled from entity_poly)
+
+    Measured on the control: a contig of A3-113 is refused with "Preserved segment 'A3-113'
+    runs outside chain A, whose residues are 1-106", and the residue names at shared
+    positions agree between label_seq_id and the loader's res_id on all 91 of them, so the
+    observed window is 3-94 in both. Only atomworks knows which positions carry coordinates,
+    so only atomworks can give a preserved segment that is both inside the chain and real.
+
+    Returns None when atomworks cannot be used, and the caller falls back to the text reader.
+    """
+    try:
+        from atomworks.io import parse as parse_structure
+    except Exception:
+        return None
+    try:
+        parsed = parse_structure(str(path))["asym_unit"]
+        array = parsed[0] if getattr(parsed, "stack_depth", lambda: 0)() > 0 else parsed
+        chains: dict[str, dict[int, str]] = {}
+        polymer = array.is_polymer & (array.occupancy > 0)
+        for chain in sorted(set(array.chain_id[polymer].tolist())):
+            mask = polymer & (array.chain_id == chain)
+            chains[str(chain)] = {int(number): str(name) for number, name
+                                  in zip(array.res_id[mask], array.res_name[mask])}
+        return chains or None
+    except Exception:
+        return None
+
+
 def read_structure(path: Path) -> dict[str, dict[int, str]]:
-    """Per chain, author residue number -> residue name, in the numbering the contig uses.
+    """Per chain, residue number -> residue name, in the numbering the contig uses.
+
+    Prefers what RFD4's own loader sees; see ``loader_view``. The text reader below is the
+    fallback, and it reads ``label_seq_id`` because that is the space the upstream
+    documentation names for both ``contig`` and ``conditions`` selections, and it skips
+    non-polymer records because folding HETATM waters into a chain's span is what produced a
+    contig outside the chain.
 
     mmCIF is parsed by FIELD NAME, never by position: RFD4 writes an atom_site loop with
     59 fields, and a positional read of it silently returns coordinates where a chain id
     was expected.
     """
+    seen_by_loader = loader_view(path)
+    if seen_by_loader:
+        return seen_by_loader
     text = path.read_text(encoding="utf-8", errors="replace").splitlines()
     chains: dict[str, dict[int, str]] = collections.defaultdict(dict)
 
@@ -64,13 +114,19 @@ def read_structure(path: Path) -> dict[str, dict[int, str]]:
             raise SystemExit(f"{path.name}: no _atom_site loop found")
         index = {name: position for position, name in enumerate(fields)}
         chain_key = index.get("auth_asym_id", index.get("label_asym_id"))
-        seq_key = index.get("auth_seq_id", index.get("label_seq_id"))
+        # label_seq_id, not auth_seq_id: the upstream documentation names the original input
+        # numbering, "the mmCIF label_seq_id", as the space both contig and conditions
+        # selections resolve in.
+        seq_key = index.get("label_seq_id", index.get("auth_seq_id"))
         comp_key = index.get("label_comp_id", index.get("auth_comp_id"))
         if chain_key is None or seq_key is None or comp_key is None:
             raise SystemExit(f"{path.name}: atom_site loop lacks chain, residue or component "
                              f"fields; present fields are {sorted(index)}")
         for line in text:
-            if not (line.startswith("ATOM") or line.startswith("HETATM")):
+            # ATOM only. HETATM carries waters and ligands whose numbering continues past the
+            # polymer, and folding them into a chain's span produced a preserved segment
+            # outside the chain that RFD4 refused.
+            if not line.startswith("ATOM"):
                 continue
             row = line.split()
             if len(row) <= max(chain_key, seq_key, comp_key):
@@ -194,6 +250,7 @@ def main() -> int:
 
     out = args.out
     out.mkdir(parents=True, exist_ok=True)
+    opened = dt.datetime.now(dt.timezone.utc)
     spec = json.loads(args.target_spec.read_text(encoding="utf-8"))
     chains = read_structure(args.structure)
     chain = target_chain(spec, chains)
@@ -219,6 +276,32 @@ def main() -> int:
            "DATA_PATH": str(args.weights.resolve().parent.parent)}
     env.pop("PDB_MIRROR_PATH", None)
 
+    # A short TMPDIR, and this is not housekeeping. torch's DataLoader talks to its workers
+    # over Unix domain sockets, whose path is bounded by sun_path at 108 bytes, and it derives
+    # that path from the temporary directory. A Job's staging directory is long by
+    # construction -- session, run, job and attempt all appear in it, about 250 characters
+    # here -- so the workers die at startup with "OSError: AF_UNIX path too long".
+    #
+    # They die silently as far as the run is concerned. The DataLoader then sits in its retry
+    # loop until something kills it, which is why two earlier Jobs burned 914 and 1218 seconds
+    # and were recorded only as a wall-clock kill with no exit code. Measured against that: the
+    # same generation under the same CPU and filesystem constraints, started from a short path,
+    # finishes in 65 seconds. Raising the wall budget would have dressed a path-length bug up
+    # as a slow model.
+    ipc = Path(tempfile.mkdtemp(prefix="gxrfd-", dir=os.environ.get("GX_SHORT_TMPDIR", "/tmp")))
+    if len(str(ipc)) > 70:
+        raise SystemExit(
+            f"the IPC directory {ipc} is {len(str(ipc))} characters, which leaves too little of "
+            "the 108-byte AF_UNIX limit for torch's DataLoader socket names. Set "
+            "GX_SHORT_TMPDIR to a short path.")
+    env["TMPDIR"] = str(ipc)
+
+    # Phase timings, because "it was slower in a Job" is not a diagnosis. Measured warm, after
+    # earlier runs had the 1.74 GB checkpoint and the torch and hydra imports in page cache,
+    # one replicate took 74 seconds end to end with 16 of them in sampling. A cold Job on this
+    # filesystem is dominated by paging those in, so the phases are recorded and the wall
+    # budget is sized for the cold case rather than the warm measurement.
+    phases = {"spec_built": round((dt.datetime.now(dt.timezone.utc) - opened).total_seconds(), 1)}
     started = dt.datetime.now(dt.timezone.utc)
     log = out / "upstream-run.log"
     argv = [str(args.generate), "inference_experiment=quickstart",
@@ -233,6 +316,7 @@ def main() -> int:
         handle.flush()
         code = subprocess.call(argv, stdout=handle, stderr=subprocess.STDOUT, env=env, cwd=out)
     finished = dt.datetime.now(dt.timezone.utc)
+    shutil.rmtree(ipc, ignore_errors=True)
 
     structures = generated(out / "rfd4")
     if code != 0 or not structures:
@@ -271,8 +355,10 @@ def main() -> int:
         "conditioning_applied": {
             "target_chain": chain,
             "target_residue_span": [min(residues), max(residues)],
-            "numbering": "author numbering, as read from the supplied structure and as the "
-                         "upstream contig and selection paths address residues",
+            "numbering": "the original input numbering RFD4 resolves against -- the mmCIF "
+                         "label_seq_id, not auth_seq_id -- taken from the loader RFD4 "
+                         "itself uses so the preserved segment lies inside the chain as "
+                         "that loader builds it",
             "rigid_group_atoms": list(BACKBONE),
             "sequence_supplied_via": "C_SEQ",
             "hotspots_conditioned": hot,
@@ -302,7 +388,12 @@ def main() -> int:
                        "score, no orthogonal refold, and no sequence design by a method other "
                        "than the generator itself.",
         "timing": {"started": started.isoformat(), "finished": finished.isoformat(),
-                   "wall_seconds": round((finished - started).total_seconds(), 1)},
+                   "wall_seconds": round((finished - started).total_seconds(), 1),
+                   "phase_seconds": {**phases,
+                                     "upstream": round((finished - started).total_seconds(), 1)},
+                   "note": "A warm run spends most of its time sampling; a cold one spends it "
+                           "paging in the checkpoint and the imports. The phases are recorded "
+                           "so a slow Job can be diagnosed instead of guessed at."},
     }
     (out / "candidate-cohort.json").write_text(json.dumps(cohort, indent=2) + "\n",
                                                encoding="utf-8")

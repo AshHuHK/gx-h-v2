@@ -1,0 +1,258 @@
+{
+  "device": "True",
+  "funded": {
+    "admission_keys": [
+      "admitted_at",
+      "argv",
+      "attempt_id",
+      "backend",
+      "budget_reservation_ref",
+      "capability",
+      "datasets",
+      "evaluator",
+      "execution_observation",
+      "external_data_paths",
+      "hard_constraints_at_admission",
+      "input_manifest",
+      "inputs",
+      "intent_dependencies",
+      "job_attempt",
+      "job_id",
+      "limits",
+      "model",
+      "operation_key",
+      "output_declarations",
+      "owner",
+      "parameters",
+      "provenance_cursor",
+      "reproducibility",
+      "request_sha256",
+      "run_id",
+      "runtime",
+      "schema",
+      "seeds",
+      "source",
+      "task_id"
+    ],
+    "admission_sha256": "156e4073d0ef1f3e3cfbf6f46ed631ff5b0a4c07be3a26356537fff43f855bf3",
+    "capability": {
+      "id": "rfd4-binder-design",
+      "sha256": "c3e2694edaffbcc75ec3446f766b9e1bf9adf9c9414423729c48f6b53c6612c8",
+      "version": "1"
+    },
+    "capability_id": "rfd4-binder-design",
+    "cohort": {
+      "candidates": 1,
+      "conditioning_applied": {
+        "contig": "20-30, /0, A3-94",
+        "hotspots_conditioned": [
+          20,
+          24
+        ],
+        "hotspots_not_found": [],
+        "identity_leak_avoided": "Rigid-group conditioning is restricted to backbone atom names, because RFD4's atom37 slots fingerprint the amino acid and any sidechain atom would also fix that residue's identity.",
+        "numbering": "the original input numbering RFD4 resolves against -- the mmCIF label_seq_id, not auth_seq_id -- taken from the loader RFD4 itself uses so the preserved segment lies inside the chain as that loader builds it",
+        "rigid_group_atoms": [
+          "N",
+          "CA",
+          "C",
+          "O"
+        ],
+        "sequence_supplied_via": "C_SEQ",
+        "target_chain": "A",
+        "target_residue_span": [
+          3,
+          94
+        ]
+      },
+      "denominators": {
+        "distinct_entities": 1,
+        "evaluated": 0,
+        "generated": 1,
+        "hotspots_conditioned": 2,
+        "hotspots_not_found": 0,
+        "hotspots_requested": 2,
+        "passed": 0,
+        "stage_counts": {
+          "requested": 1,
+          "written": 1
+        }
+      },
+      "timing": {
+        "finished": "2026-11-28T22:36:45.155490+00:00",
+        "note": "A warm run spends most of its time sampling; a cold one spends it paging in the checkpoint and the imports. The phases are recorded so a slow Job can be diagnosed instead of guessed at.",
+        "phase_seconds": {
+          "spec_built": 134.7,
+          "upstream": 322.3
+        },
+        "started": "2026-11-28T22:31:22.861492+00:00",
+        "wall_seconds": 322.3
+      }
+    },
+    "cohort_files": [
+      "artifacts/gxr_01m8j4dh3egw4mp37e/jobs/gxj_01m8j4dhd04nmnmdby/files/candidate-cohort.json"
+    ],
+    "completion_exit_code": 0,
+    "completion_sha256": "58e7753e6b0675ccef9f009a959ac0b7d0e7fc07e9cb9c4054d424f936edfa1b",
+    "env_id": "gx-rfd4-proteina",
+    "execution_host": "ash-gpu--e7ed9c93ca7b-kfaa4ldexx",
+    "gpu_preflight": {
+      "active_gpu_jobs": 0,
+      "concurrency": "one job on the device at a time, enforced by the lease the runner takes; this job waits behind those listed in queued_behind",
+      "devices": [
+        {
+          "index": 0,
+          "memory_free_mib": 69407,
+          "memory_total_mib": 81559,
+          "memory_used_mib": 12152,
+          "utilization_pct": 14
+        }
+      ],
+      "headroom_mib": 61215,
+      "limits_applied": {
+        "max_concurrent_gpu_jobs": 1,
+        "max_self_memory_mib": 8192,
+        "max_wall_minutes": 20,
+        "min_free_mib": 24576,
+        "preflight_max_age_seconds": 120
+      },
+      "note": "a passing preflight is a reading at one instant; the runner reads again when it holds the GPU lease",
+      "observed_at": "2026-11-28T22:29:07.620Z",
+      "passed": true,
+      "pid_attribution": "not used: nvidia-smi PIDs on this pod are host pids, so resident memory may belong to another container. Decided on free memory and utilisation.",
+      "problems": [],
+      "query": "index,memory.used,memory.total,utilization.gpu",
+      "queued_behind": [],
+      "requested_mib": 8192,
+      "selected_device": {
+        "index": 0,
+        "memory_free_mib": 69407,
+        "memory_total_mib": 81559,
+        "memory_used_mib": 12152,
+        "utilization_pct": 14
+      },
+      "source": "nvidia-smi"
+    },
+    "gpu_reserved": {
+      "memory_mib": 8192,
+      "scope": "generative_protein_design"
+    },
+    "input_digests_match": true,
+    "job_id": "gxj_01m8j4dhd04nmnmdby",
+    "job_row": {
+      "exit_code": 0,
+      "status": "SUCCEEDED"
+    },
+    "measured": {
+      "cpu_seconds": 418.078,
+      "gpu": {
+        "after": {
+          "memory_free_mib": 69407,
+          "memory_used_mib": 12152,
+          "observed_at": "2026-11-28T22:36:48.464Z",
+          "ok": true
+        },
+        "baseline_used_mib": 12152,
+        "device": 0,
+        "free_mib_at_launch": 69407,
+        "last_sample_problem": null,
+        "launch_reading_at": "2026-11-28T22:29:07.947Z",
+        "lease_acquired_at": "2026-11-28T22:29:08.023Z",
+        "limit_mib": 8192,
+        "method": "baseline, peak, delta and after describe the shared device; tool_peak_reserved_mib is the largest allocator peak reported by this tool",
+        "peak_delta_mib": 2603,
+        "peak_used_mib": 14755,
+        "queue_seconds": 0.001,
+        "reported_peak_over_limit": null,
+        "sample_problems": 0,
+        "samples": 216,
+        "tool_peak_reserved_mib": null
+      },
+      "limit_memory_mib": 16384,
+      "limit_wall_seconds": 1200,
+      "max_rss_mib": 4348.8,
+      "memory_within_limit": true,
+      "result": "exited",
+      "started": true,
+      "wall_seconds": 460.361
+    },
+    "node_id": "node_747bcc9811cb8a987b1e6f4464473f52",
+    "outputs": [
+      {
+        "artifact_ref": "gxa_01m8j4vkn747jrdgvn",
+        "bytes": 3079,
+        "declaration_name": "candidate-cohort.json",
+        "kind": "gx_candidate_cohort",
+        "nature": "model_prediction",
+        "output_name": "candidate-cohort.json",
+        "runner_sha256": "c1d1e8ab7e67ecd6e951af50ecb55b3d29e466c613c6bddb43b9043b04a5be7a",
+        "sha256": "c1d1e8ab7e67ecd6e951af50ecb55b3d29e466c613c6bddb43b9043b04a5be7a",
+        "source_inputs": [
+          {
+            "artifact_ref": "gxa_01m8j4dh3sd1ksr0r9",
+            "bytes": 119624,
+            "role": "structure",
+            "sha256": "d66b95ad11410ee8ff8b407abc3ea89c5401825170c9cc519556a382334c81bd"
+          },
+          {
+            "artifact_ref": "gxa_01m8j4dh3wnx70m49z",
+            "bytes": 410,
+            "role": "target_spec",
+            "sha256": "c534996c2ff4c5fcd73b577af48b9f762a9a05cce134237188dcbcce7534e32e"
+          }
+        ],
+        "validated": false
+      },
+      {
+        "artifact_ref": "gxa_01m8j4vknb1nem3e2g",
+        "bytes": 3432,
+        "declaration_name": "upstream-run.log",
+        "kind": "upstream_log",
+        "nature": "observed",
+        "output_name": "upstream-run.log",
+        "runner_sha256": "9af3fb309a0d4a72742fb5f889174d6441d3d1a31f4e342f05d4e6b6d62c6f8d",
+        "sha256": "9af3fb309a0d4a72742fb5f889174d6441d3d1a31f4e342f05d4e6b6d62c6f8d",
+        "source_inputs": [
+          {
+            "artifact_ref": "gxa_01m8j4dh3sd1ksr0r9",
+            "bytes": 119624,
+            "role": "structure",
+            "sha256": "d66b95ad11410ee8ff8b407abc3ea89c5401825170c9cc519556a382334c81bd"
+          }
+        ],
+        "validated": false
+      }
+    ],
+    "refused_at": null,
+    "run_id": "gxr_01m8j4dh3egw4mp37e",
+    "status": "SUCCEEDED",
+    "wall_seconds_reserved": 1200
+  },
+  "switch": "granted to generative_protein_design",
+  "unfunded": {
+    "details": {
+      "branch": "branch_fbca2cf5896fde673ad97d4275adb411",
+      "branch_limits": {
+        "cpu_seconds": 7200,
+        "gpu_jobs": 0,
+        "gpu_minutes": 0,
+        "job_submissions": 1
+      },
+      "capability": "rfd4-binder-design@1",
+      "required": {
+        "cpu_seconds": 2400,
+        "gpu_jobs": 1,
+        "gpu_minutes": 20,
+        "job_submissions": 1
+      },
+      "shortfall_lines": [
+        "gpu_jobs",
+        "gpu_minutes"
+      ]
+    },
+    "error": "BudgetExceeded",
+    "message": "BUDGET_EXCEEDED: Branch ceiling cannot fund the proposed capability's minimum Job reservation",
+    "refused_at": "decision",
+    "run_id": "gxr_01m8j4vnwnx9brayzk"
+  }
+}

@@ -372,3 +372,68 @@ basis.
 Honest limit on this run: 20 sampling steps against upstream's 1000 produced a
 compositionally skewed sequence (GLU 30, SER 24, ALA 22 of 131). It proves the pipeline, not a
 design.
+
+
+## The station leases a GPU and drives RFD4: verified end to end
+
+`acceptance/science_plugins/test_rfd4_gpu_job.py`, receipt in
+`evidence/rfd4-gpu-job-receipt.json`.
+
+Until this ran, "the model runs on the GPU" was evidence and "GX can lease a GPU and drive the
+model through its own Job system" was not. The direct smokes proved the first. Only a real Job
+proves the second, and it is the second that the plugin layer exists for.
+
+| funded Run | measured |
+|---|---|
+| run / job | `gxr_01m8j4dh3egw4mp37e` / `gxj_01m8j4dhd04nmnmdby` |
+| status | **SUCCEEDED**, exit code 0 |
+| capability | `rfd4-binder-design` v1 |
+| `runtime.env_id` | `gx-rfd4-proteina` |
+| `limits.gpu` | `{"memory_mib": 8192, "scope": "generative_protein_design"}` |
+| `runtime.execution_host` | `ash-gpu--e7ed9c93ca7b-kfaa4ldexx` |
+| `measured` | cpu 418.078 s, device 0, 69,407 MiB free at launch |
+| inputs | completion manifest ties the cohort to the supplied structure by sha256 |
+| cohort | `artifacts/<run>/jobs/<job>/files/candidate-cohort.json` |
+| contig | `20-30, /0, A3-94` |
+| hotspots | requested 2, **conditioned 2, not found 0** |
+
+The station did not merely permit the GPU: it ran a preflight on the device, recorded
+`active_gpu_jobs: 0` and a one-job-at-a-time lease, and measured actual use.
+
+The other direction, which is what makes the budget a constraint rather than a note: the same
+node under a Run granted `gpu_jobs: 0` is refused at the decision, before any Job exists.
+
+    BUDGET_EXCEEDED: Branch ceiling cannot fund the proposed capability's minimum Job reservation
+
+### Six defects this found that no direct run could
+
+| defect | did `plugin verify` pass it? |
+|---|---|
+| `method_card.applicable_domain` must be an object; `nature` outside the enum | **yes** |
+| `metric_specs: {}` refused -- an ABSENT key is fine, an empty one is not | **yes** |
+| `MethodCard` rejects any field outside its fixed set | **yes** |
+| contig built in the wrong index space, with HETATM inflating the chain span | n/a |
+| **`OSError: AF_UNIX path too long`** | n/a |
+| my own receipt code reading admission fields from the wrong place | n/a |
+
+`plugin verify` does not validate the manifest against the admission schema, and there are two
+layers of that validation, not one. `acceptance/science_plugins/test_manifest_schema.py` now
+runs both over every installed capability bundle.
+
+### The AF_UNIX finding is station-wide
+
+torch's DataLoader talks to its workers over Unix domain sockets, whose path is bounded by
+`sun_path` at 108 bytes and derived from `TMPDIR`. A Job's staging directory carries session,
+run, job and attempt and runs to about 250 characters, so the workers die at startup. They die
+silently as far as the run is concerned: the DataLoader retries until something kills it, so
+two Jobs burned 914 and 1218 seconds and were recorded only as a wall-clock kill with no exit
+code.
+
+The next step I was about to take was raising the station's GPU wall ceiling. That would have
+dressed a path-length bug up as a slow model, and widened a limit for everyone to do it. What
+stopped it was a control: the same generation, under the same two CPU cores and writing to the
+same filesystem, started from a short path, **finished in 65 seconds**.
+
+This applies to any method run through a Job that uses a torch DataLoader, so
+`org.gx.model-rfd4`, `org.gx.model-bindcraft` and `org.gx.model-apnovo` all give the child a
+short `TMPDIR` and refuse rather than proceed if they cannot get one under 70 characters.

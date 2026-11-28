@@ -46,11 +46,20 @@
       "mechanism": "Drives upstream's run_generator.py: a ParsedMotifSpec is built from the declared catalytic site, featurized into a DiffusionInput, and sampled through the ProteinDenoiser's reverse diffusion trajectory. is_author_naming is set TRUE because the TargetSpec carries author numbering; motif_spec.with_internal_naming only converts when that flag is true, against a structure built through generate_bioassembly, so the mapping is assembly-dependent. With the flag false, author numbers are read as internal positions, the catalytic residues are placed somewhere else, and the run still succeeds. Weights stay zstd-packed: run_generator reads .bin.zst and streams it through zstandard, so an unpacked file is not what it looks for. Needs a CUDA device under the generative_protein_design GPU scope.",
       "estimator": "No score. The verdict is a verification. Upstream writes a *_motif.cif that is poly-alanine except at the motif positions, which carry their real identities and sidechains, so each declared catalytic residue is confirmed by its identifying sidechain atoms rather than by its residue label, because a label with no sidechain is a placeholder wearing a name. The scaffold segment lengths are checked against the ranges the motif string declares. A design whose motif did not land is counted under motif_verification_failed and never as a candidate. Validated in both directions: upstream's kemp benchmark output verified with GLU at 57 and SER at 110, segments 56/52/21 inside the declared 10-100, 2-80 and 10-100, and asking for a catalytic HIS that was never placed reported motif_landed false with the missing identity named.",
       "training_data_lineage": "Upstream released checkpoint, held locally as a zstd-packed archive. This station did not train or fine-tune it. AP.Novo attaches Google DeepMind's Output Terms of Use to every structure and sequence it writes and those headers are preserved in the artifacts.",
-      "applicable_domain": "A catalytic site supplied as coordinates, optionally with a ligand on its own chain, as in upstream's benchmarks whose inputs are three residues. Sequence quality tracks num_sampling_steps: upstream's benchmarks use 1000, and a 20-step run produced a compositionally skewed sequence that should not be read as a design. This host carries two copies of AP.Novo and the editable install resolves to the older one, so the method asserts the entry script and the library come from one tree before sampling; running the newer entry against the older library samples a full design and then fails writing it."
+      "applicable_domain": {
+        "catalytic_site": {
+          "accepts": "A catalytic site supplied as coordinates, optionally with a ligand on its own chain, as in upstream's benchmarks whose inputs are three residues. Sequence quality tracks num_sampling_steps: upstream's benchmarks use 1000, and a 20-step run produced a compositionally skewed sequence that should not be read as a design. This host carries two copies of AP.Novo and the editable install resolves to the older one, so the method asserts the entry script and the library come from one tree before sampling; running the newer entry against the older library samples a full design and then fails writing it.",
+          "randomness": {
+            "mode": "seeded",
+            "seed_parameter": "seed_start",
+            "why": "design n uses seed_start + n."
+          }
+        }
+      }
     },
     "source": {
       "path": "{harness}/plugins/installed/org.gx.model-apnovo/1.0.0/job-scripts/apnovo_scaffold.py",
-      "sha256": "e25356b2622aa531a90d5831c6cf4ea6637f0bd3753d2d25fa8f49e83c31af03"
+      "sha256": "cb6888d5aa0363bfe32e090e20c061e672c6d1a62de1d85b51005164c57492bc"
     },
     "licence": "GX release source. AP.Novo is a runtime dependency used through its own entrypoint.",
     "licence_basis": "AP.Novo (AlphaProtein Novo) is distributed by Google DeepMind. Its model parameters are available only directly from Google under the WEIGHTS_TERMS_OF_USE, and every structure and sequence it writes carries the OUTPUT_TERMS_OF_USE header, which governs use of the output. Those headers are preserved rather than stripped. Public wwPDB archival coordinates are CC0.",
@@ -117,13 +126,12 @@
         "name": "upstream-run.log",
         "kind": "file:upstream_log",
         "required": true,
-        "nature": "observation",
+        "nature": "observed",
         "source_roles": [
           "structure"
-        ],
-        "metric_specs": {}
+        ]
       }
     ],
-    "limitations": "Backbone scaffolding with a sampled sequence, not a finished enzyme: no folding check, no catalytic geometry scoring beyond the motif's presence, and no activity claim. The resequence, folding and evaluation stages of upstream's manifest are separate entrypoints and are not run here. Needs a CUDA device, the pinned source tree and the packed weights."
+    "limitations": "Backbone scaffolding with a sampled sequence, not a finished enzyme: no folding check, no catalytic geometry scoring beyond the motif's presence, and no activity claim. The resequence, folding and evaluation stages of upstream's manifest are separate entrypoints and are not run here. Needs a CUDA device, the pinned source tree and the packed weights. torch's DataLoader talks to its workers over Unix domain sockets bounded by sun_path at 108 bytes and derives that path from TMPDIR, so a Job's long staging directory kills them at startup with OSError: AF_UNIX path too long and the DataLoader then retries until something kills it. The method gives the child a short TMPDIR and refuses if it cannot get one under 70 characters."
   }
 }

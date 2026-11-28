@@ -37,7 +37,15 @@
       "mechanism": "Calls BindCraft's own functions/pyrosetta_utils.score_interface through an InterfaceAnalyzerMover, under upstream's exact Rosetta flags, since -corrections::beta_nov16 changes the score function and -holes:dalphaball enables packstat, and the thresholds only mean what they were calibrated to mean under those. Nothing is reimplemented. The complex is rewritten with the target chain relabelled A and the designed chain B, because upstream sets interface = 'A_B' regardless of its binder_chain argument and would otherwise score the wrong pair and return plausible numbers for it; the mapping is recorded beside the scores. FastRelax runs before the scored reading, because the published thresholds are calibrated on relaxed structures. DAlphaBall.gcc links libgfortran.so.5, which is not on the default loader path; the job supplies it and checks the helper launches, because a DAlphaBall that fails to start does not stop the run, it feeds Rosetta a nan at an unsigned-underflow index and dies inside BuriedUnsatHbonds looking like a structure fault.",
       "estimator": "Eight structure-derived criteria, each read from the upstream settings_filters file at run time rather than carried as a typed copy, so the station's criterion and the published one cannot drift into two tables that disagree: binder_score, surface_hydrophobicity, interface_sc, interface_dG, interface_dSASA, interface_nres, interface_interface_hbonds and interface_delta_unsat_hbonds. A metric the scorer does not report counts as failed, never as satisfied. passed is the conjunction of all eight, and filters_applied is reported so a thinner criterion is visible as a thinner criterion.",
       "training_data_lineage": "No trained model. The score function is Rosetta's beta_nov16 energy, and the thresholds are BindCraft's published filter sets as shipped in that repository.",
-      "applicable_domain": "Two-chain protein complexes whose target and designed chains the specification names. Measured 47.5 seconds for a 77-residue complex. FastRelax is stochastic and upstream pins no seed, so repeat readings differ: on the control complex interface_dG read -71.29 and -75.31 on two runs, and a verdict within that spread is not reproducible to the last digit."
+      "applicable_domain": {
+        "complex": {
+          "accepts": "Two-chain protein complexes whose target and designed chains the specification names. Measured 47.5 seconds for a 77-residue complex. FastRelax is stochastic and upstream pins no seed, so repeat readings differ: on the control complex interface_dG read -71.29 and -75.31 on two runs, and a verdict within that spread is not reproducible to the last digit.",
+          "randomness": {
+            "mode": "unseeded",
+            "why": "FastRelax is stochastic and upstream pins no seed; two runs of the control read interface_dG -71.29 and -75.31, so a verdict inside that spread is not reproducible to the last digit."
+          }
+        }
+      }
     },
     "source": {
       "path": "{harness}/plugins/installed/org.gx.biophys-filter/1.0.0/job-scripts/rosetta_interface.py",

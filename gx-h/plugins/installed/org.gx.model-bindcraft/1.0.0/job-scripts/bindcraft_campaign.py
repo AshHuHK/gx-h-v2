@@ -33,6 +33,8 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import tempfile
+import shutil
 import subprocess
 
 # Forced off regardless of the preset: a failure in any of these ends the campaign.
@@ -154,10 +156,25 @@ def main() -> int:
     target_path = out / "target.json"
     target_path.write_text(json.dumps(target, indent=2), encoding="utf-8")
 
+
+    # A short TMPDIR for the child, and this is not housekeeping. torch's DataLoader talks to
+    # its workers over Unix domain sockets bounded by sun_path at 108 bytes and derives that
+    # path from the temporary directory. A Job's staging directory is long by construction --
+    # session, run, job and attempt all appear in it, about 250 characters -- so the workers
+    # die at startup with "OSError: AF_UNIX path too long". They die silently as far as the run
+    # is concerned: the DataLoader then retries until something kills it, which cost two RFD4
+    # Jobs 914 and 1218 seconds recorded only as a wall-clock kill with no exit code. Measured
+    # against that, the same work started from a short path finished in 65 seconds.
+    ipc = Path(tempfile.mkdtemp(prefix="gxbc-", dir=os.environ.get("GX_SHORT_TMPDIR", "/tmp")))
+    if len(str(ipc)) > 70:
+        raise SystemExit(
+            f"the IPC directory {ipc} is {len(str(ipc))} characters, leaving too little of the "
+            "108-byte AF_UNIX limit for torch's DataLoader socket names. Set GX_SHORT_TMPDIR.")
     env = {**os.environ,
            "LD_LIBRARY_PATH": os.pathsep.join(
                [str(library)] + ([os.environ["LD_LIBRARY_PATH"]]
                                  if os.environ.get("LD_LIBRARY_PATH") else []))}
+    env["TMPDIR"] = str(ipc)
     log = out / "upstream-run.log"
     argv = [os.environ.get("GX_BINDCRAFT_PYTHON", "python"), "-u", "bindcraft.py",
             "--settings", str(target_path), "--advanced", str(advanced_path),

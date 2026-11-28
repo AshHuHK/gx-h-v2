@@ -30,13 +30,15 @@ INIT = {"clientInfo": {"name": "gx-acceptance", "version": "1"}, "capabilities":
 
 
 def find_binary():
-    entry = Path(shutil.which("codex")).resolve()
-    if entry.name != "codex":
-        bins = list(entry.parents[1].glob("node_modules/@openai/codex-*/vendor/*/bin/codex"))
-        if len(bins) != 1:
-            raise RuntimeError("Set --binary to the official ELF")
-        entry = bins[0]
-    return entry
+    """The pinned App Server from GX's own vendored package.
+
+    Delegates to the single owner rather than reading PATH. This used to resolve
+    shutil.which("codex"), which made a machine-wide npm install the binary under test; the
+    host upgrading that install then surfaced as the station's version guard refusing a
+    server nobody had chosen to run.
+    """
+    from gx_core.p0 import codex_runtime
+    return codex_runtime.resolve()
 
 
 def text(value):

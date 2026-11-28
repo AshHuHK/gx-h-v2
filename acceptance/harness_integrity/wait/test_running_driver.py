@@ -74,8 +74,12 @@ class RunningGauge(FutureWater):
     def setUp(self):
         work = Path(self.enterContext(tempfile.TemporaryDirectory()))
         self.peer = self.enterContext(local_responses.responses(gauge_response))
-        binary = os.environ.get("GX_P0_CODEX") or shutil.which("codex")
-        self.assertIsNotNone(binary, "Set GX_P0_CODEX to the official release Codex binary")
+        # Resolved by the single owner, which never reads PATH: a machine-wide npm install
+        # of another version used to become the binary under test here, and the host
+        # upgrading it mid-session surfaced as the station's own version guard refusing a
+        # server nobody had chosen to start.
+        from gx_core.p0 import codex_runtime
+        binary = codex_runtime.resolve()
         self.env = local_responses.environment(work, self.peer, binary)
         self.enterContext(patch.dict(os.environ, self.env))
         super().setUp()

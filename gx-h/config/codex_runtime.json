@@ -1,0 +1,23 @@
+{
+  "schema": "gx.codex_runtime/1",
+  "comment": [
+    "Where GX's own vendored Codex App Server package lives on this site.",
+    "",
+    "GX starts the version it pins (gx_core/p0/profiles.CODEX_VERSION) from its own vendored",
+    "package, never from a machine-wide npm install. The global install is shared state GX",
+    "does not own: anything on the host can upgrade it, and a run would then depend on a",
+    "binary nobody chose. gx_core/p0/codex_runtime.resolve() has no PATH fallback.",
+    "",
+    "vendor/ is not tracked, so a worktree generally does not carry its own copy and names",
+    "the site's package here instead. Paths are site tokens, not host paths, so this file is",
+    "portable between checkouts: ${GX_ASH_PROJ_ROOT} and ${GX_CODEX_RUNTIME_ROOT} expand from",
+    "the environment. Each entry is a PACKAGE ROOT; the executable is found beneath it at",
+    "package/vendor/<arch>/bin/codex, so a host of a different architecture needs no edit."
+  ],
+  "vendored_packages": [
+    {
+      "path": "${GX_ASH_PROJ_ROOT}/gx-auto/gx-v-6/harness-capability-integration-20261128/field-full/vendor/codex-runtime",
+      "basis": "The package GX's own field deployments start. Verified on 2026-11-28: its x86_64-unknown-linux-musl executable reports codex-cli 0.169.0, and the IsPETase field run's first-invocation.json and resume-01.json both record starting this path."
+    }
+  ]
+}

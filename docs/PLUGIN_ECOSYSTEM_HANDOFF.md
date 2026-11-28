@@ -192,12 +192,42 @@ Codex was upgraded on the shared machine mid-session. Only 0.172.0 is present un
 `node_modules`; 0.169.0 was replaced, not kept alongside.
 
 The test is failing because the station's version guard is working and its precondition no
-longer holds. Neither the test nor the pin was touched here: editing either after seeing a
-red result is how a guard quietly becomes a comment. This needs an operator decision,
-recorded in the handoff rather than resolved unilaterally, because both remedies change
-shared state:
+longer holds. Neither the test nor the pin was touched.
 
-* reinstall Codex 0.169.0 — needs the proxy and rewrites a shared npm tree that something
-  else just upgraded; or
-* re-pin the station to 0.172.0 — needs 0.172.0 verified against the station's expectations
-  first, which is real work and not a text edit.
+**Resolved, and my framing of it was wrong.** I had presented two remedies that both change
+shared state. Neither was needed: GX vendors its own pinned App Server, and the PI pointed
+at it. The binary is
+
+    <site>/gx-auto/gx-v-6/harness-capability-integration-20261128/field-full
+        /vendor/codex-runtime/package/vendor/x86_64-unknown-linux-musl/bin/codex
+
+which reports `codex-cli 0.169.0`, and the IsPETase field run's `first-invocation.json` and
+`resume-01.json` both record starting that path. What I had failed to read was how the
+failing test obtains its executable: `GX_P0_CODEX` **or** `shutil.which("codex")`. I ran the
+suites without that variable, so the fallback resolved the host's newly upgraded global
+install. The test's own assertion message says to set it. One grep would have shown this,
+and I went looking at the state of the world instead of at the resolution order.
+
+### GX now starts only its own vendored package
+
+Three helpers each resolved the executable differently, and the worst read
+`shutil.which("codex")` without consulting the operator's selection at all:
+
+| was | now |
+|---|---|
+| `acceptance/native_probe.py:find_binary` — `which("codex")`, PATH only | delegates |
+| `acceptance/harness_integrity/wait/test_running_driver.py` — `GX_P0_CODEX or which(...)` | delegates |
+| `acceptance/oauth_loopback.py` — `which(GX_P0_CODEX or "codex")` | delegates |
+
+`gx_core/p0/codex_runtime.py` is the single owner. Order: `GX_P0_CODEX`, then this release's
+own `vendor/codex-runtime`, then the package the site declares in
+`config/codex_runtime.json` (needed because `vendor/` is untracked and a worktree does not
+carry its own copy). **There is no PATH fallback**, and a candidate must report
+`profiles.CODEX_VERSION` — read from the station, not restated — so a vendored binary of the
+wrong version is refused here rather than starting and failing later as a scope denial that
+reads like a code fault.
+
+Measured with `GX_P0_CODEX` unset while PATH still offered 0.172.0: GX resolved its own
+vendored 0.169.0. `acceptance/science_plugins/test_codex_runtime.py` covers five cases
+including the one that matters — a decoy `codex` as the only one on PATH is refused, and the
+refusal does not even list it among what was tried.

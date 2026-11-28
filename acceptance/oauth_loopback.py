@@ -29,9 +29,10 @@ class SmokePeer(Peer):
 
 
 def run():
-    binary = shutil.which(os.environ.get("GX_P0_CODEX") or "codex")
-    if binary is None:
-        raise FileNotFoundError("Select the pinned Codex CLI with GX_P0_CODEX.")
+    # The single owner, so this cannot fall through to a machine-wide npm install: that is
+    # shared state GX does not own and the host can upgrade under a run.
+    from gx_core.p0 import codex_runtime
+    binary = codex_runtime.resolve()
     catalog = PACKAGE / "vendor/codex/codex-rs/models-manager/models.json"
     models = json.loads(catalog.read_text())["models"]
     model = next(row["slug"] for row in models if row["visibility"] == "list" and row["supported_in_api"]

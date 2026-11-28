@@ -1,0 +1,43 @@
+{
+  "schema": "gx.knowledge-skill/1",
+  "reference": "deposited-region-interpretation@1",
+  "category": "archived_structure",
+  "title": "Interpret deposited residue-region measurements · 解讀歸檔結構的區域量測",
+  "purpose": "Relate regional C-alpha displacement parameters, alternate locations and deposited distances to their observation coverage. 依歸檔座標的覆蓋範圍解讀區域 B 因子、替代構象與註釋原子距離。",
+  "aliases": [
+    "regional B factors",
+    "active site distance",
+    "residue numbering",
+    "flexibility evidence",
+    "区域 B 因子",
+    "活性位点距离",
+    "替代构象",
+    "残基编号",
+    "區域 B 因子",
+    "活性位點距離",
+    "替代構象",
+    "殘基編號"
+  ],
+  "inputs": [
+    "Experimental mmCIF with its accession and source digest / 實驗 mmCIF 與來源摘要",
+    "Region and reference-atom annotations with numbering scheme and source locator / 區域與參考原子的編號及註釋出處"
+  ],
+  "outputs": [
+    "Within-deposit regional summary and stated coverage / 單一歸檔結構的區域量測與覆蓋範圍",
+    "Bounded interpretation with coordinate and assay evidence distinguished / 說明座標與實驗讀數各自可支持的推論"
+  ],
+  "instructions": [
+    "Identify entry, model, polymer entity and label chain. Crosswalk published positions through the sequence scheme and observed author chain, number, insertion code and residue identity. Retain unknown author numbers. 確認條目、模型、實體及標籤鏈。用序列表、觀測到的作者鏈碼、編號、插入碼及殘基種類核對來源的編號，保留未知欄位。",
+    "Pass the mmCIF alone to deposited-region-qc@1. Its selection names entry, chain, region positions (label_seq_id and comp_id), and optional reference_atoms (also atom_id). Put the published source locator in annotation_source. 以 mmCIF 執行此方法，selection 填入條目、標籤鏈、區域殘基及需要的參考原子。在 annotation_source 記錄原文定位。",
+    "Quote declared positions, positions with observed C-alpha, positions with usable B, and the reference atoms observed/requested. A missing atom leaves its distance unknown. Cite chain, model, selection and source digest alongside numerical readings. 同時報告區域位置、可見 Cα、可用 B 值及參考原子的分子與分母，保留缺測距離，附上鏈、模型、選區和資料摘要。",
+    "For diffraction, compare the equal-residue median C-alpha B (Å²) with the chain baseline from the same model. Each residue pools its observed C-alpha B values by occupancy. Discuss resolution, packing, temperature and refinement in cross-deposit comparisons. 比較同一繞射模型內的區域及全鏈 Cα B 值中位數。各殘基的替代 Cα 先按佔有率加權；跨結構比較須交代解析度、晶體堆積、溫度及精修差異。",
+    "Read alternate IDs as deposited coordinate alternatives. Each distance (Å) connects the region C-alpha to one specified reference atom in this chain. Summaries require measurable pairs to all submitted reference atoms, using common or matching alternate labels. Keep the deposited model, conformer policy, missing sites and limits on molecular motion or activity explicit. 替代標籤代表座標模型中的觀測。距離從區域 Cα 到同鏈指定參考原子計算，總結限於所有參考原子都有可比較座標的位置。說明所用構象、缺失原子，以及對動態和活性推論的限制。"
+  ],
+  "limitations": "Structural observations depend on deposited coordinates and refinement. Dynamics, accessibility of an attachment group, enzymatic activity and material performance require separate measurements. 座標及精修會影響結構讀數；動態、接合基團的可及性、酵素活性及材料效能需要另外量測。",
+  "source": {
+    "origin": "https://mmcif.wwpdb.org/dictionaries/mmcif_pdbx_v50.dic/Items/_atom_site.B_iso_or_equiv.html",
+    "locator": "PDBx/mmCIF V5, _atom_site.B_iso_or_equiv, Item Description, opening sentence (rendered text).",
+    "sha256": "5df25100628237912757b394fa92863fd122d110ddc0be14788553c4016e58da",
+    "quote": "Isotropic atomic displacement parameter, or equivalent isotropic"
+  }
+}

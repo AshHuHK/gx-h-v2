@@ -1,0 +1,261 @@
+{
+  "manifest": {
+    "capability_id": "deposited-region-qc",
+    "version": "1",
+    "kind": "SCIENTIFIC_TOOL",
+    "env_id": "control-plane-python",
+    "entry": {
+      "argv_template": [
+        "{env.python}",
+        "-I",
+        "-B",
+        "{entry_script}",
+        "--structure",
+        "{in.structure}",
+        "--selection",
+        "{param.selection}",
+        "--numbering-reader",
+        "{data.0}",
+        "--out",
+        "{out.dir}"
+      ]
+    },
+    "method_card": {
+      "family": "deposited_region_coordinate_analysis",
+      "objective": "Measure regional C-alpha B factors, named alternate conformers and distances to source-annotated atoms in a selected experimental chain.",
+      "mechanism": "Supply one original mmCIF and parameters.selection as a JSON string containing entry, chain (label_asym_id), region (list of {label_seq_id,comp_id}) and optional reference_atoms (list of {label_seq_id,comp_id,atom_id} in this chain). Optional annotation_source records a supplied locator. Auth identities can be checked with auth_asym_id, auth_seq_id and ins_code in either list.",
+      "estimator": "Model 1, positive-occupancy heavy atoms. Diffraction entries use an occupancy-weighted C-alpha B per position and an equal-residue median in Å². Report region and chain baselines, numerator/denominator and named alternate IDs. For each region C-alpha, report the shortest deposited distance (Å) to each submitted atom among matching or shared conformers. Summarize nearest distance only where all reference atoms have a measurable pair.",
+      "training_data_lineage": "Deterministic analysis of supplied deposited coordinates and externally identified positions."
+    },
+    "source": {
+      "path": "{harness}/plugins/installed/org.gx.deposited-region-qc/1.0.0/region.py",
+      "sha256": "369491b67e72d160f999a6b8b5482966aba1bb8e9d85b37fb7d7b17990541fce"
+    },
+    "licence": "GX release source and record reader. Published wwPDB coordinates CC0.",
+    "licence_basis": "The licensed Biopython MMCIF2Dict parser reads standard wwPDB deposition records.",
+    "resources": {
+      "cpu_threads": 1,
+      "wall_seconds": 45
+    },
+    "weights": [],
+    "required_data": [
+      "{harness}/plugins/installed/org.gx.polymer-record-qc/1.0.0/job-scripts/records.py"
+    ],
+    "outputs": [
+      {
+        "name": "region-qc.json",
+        "kind": "file:deposited_region_qc",
+        "nature": "analysis",
+        "source_roles": [
+          "structure"
+        ],
+        "required": true,
+        "metric_specs": {
+          "region_declared": {
+            "reader": "json/1",
+            "op": "integer/1",
+            "pointer": "/region_declared",
+            "unit": "1",
+            "places": 0,
+            "scope": {
+              "entry": "/entry",
+              "chain": "/chain",
+              "model": "/model",
+              "selection": "/selection_sha256",
+              "input_sha256": "/input_sha256"
+            }
+          },
+          "region_observed": {
+            "reader": "json/1",
+            "op": "integer/1",
+            "pointer": "/region_observed",
+            "unit": "1",
+            "places": 0,
+            "scope": {
+              "entry": "/entry",
+              "chain": "/chain",
+              "model": "/model",
+              "selection": "/selection_sha256",
+              "input_sha256": "/input_sha256"
+            }
+          },
+          "region_ca_observed": {
+            "reader": "json/1",
+            "op": "integer/1",
+            "pointer": "/region_ca_observed",
+            "unit": "1",
+            "places": 0,
+            "scope": {
+              "entry": "/entry",
+              "chain": "/chain",
+              "model": "/model",
+              "selection": "/selection_sha256",
+              "input_sha256": "/input_sha256"
+            }
+          },
+          "region_b_observed": {
+            "reader": "json/1",
+            "op": "integer/1",
+            "pointer": "/region_b_observed",
+            "unit": "1",
+            "places": 0,
+            "scope": {
+              "entry": "/entry",
+              "chain": "/chain",
+              "model": "/model",
+              "selection": "/selection_sha256",
+              "input_sha256": "/input_sha256"
+            }
+          },
+          "region_alt_positions": {
+            "reader": "json/1",
+            "op": "integer/1",
+            "pointer": "/region_alt_positions",
+            "unit": "1",
+            "places": 0,
+            "scope": {
+              "entry": "/entry",
+              "chain": "/chain",
+              "model": "/model",
+              "selection": "/selection_sha256",
+              "input_sha256": "/input_sha256"
+            }
+          },
+          "reference_requested": {
+            "reader": "json/1",
+            "op": "integer/1",
+            "pointer": "/reference_requested",
+            "unit": "1",
+            "places": 0,
+            "scope": {
+              "entry": "/entry",
+              "chain": "/chain",
+              "model": "/model",
+              "selection": "/selection_sha256",
+              "input_sha256": "/input_sha256"
+            }
+          },
+          "reference_observed": {
+            "reader": "json/1",
+            "op": "integer/1",
+            "pointer": "/reference_observed",
+            "unit": "1",
+            "places": 0,
+            "scope": {
+              "entry": "/entry",
+              "chain": "/chain",
+              "model": "/model",
+              "selection": "/selection_sha256",
+              "input_sha256": "/input_sha256"
+            }
+          },
+          "distance_observed": {
+            "reader": "json/1",
+            "op": "integer/1",
+            "pointer": "/distance_observed",
+            "unit": "1",
+            "places": 0,
+            "scope": {
+              "entry": "/entry",
+              "chain": "/chain",
+              "model": "/model",
+              "selection": "/selection_sha256",
+              "input_sha256": "/input_sha256"
+            }
+          },
+          "region_ca_b_median_A2": {
+            "reader": "json/1",
+            "op": "decimal/1",
+            "pointer": "/region_ca_b_median_A2",
+            "unit": "angstrom^2",
+            "places": 2,
+            "scope": {
+              "entry": "/entry",
+              "chain": "/chain",
+              "model": "/model",
+              "selection": "/selection_sha256",
+              "input_sha256": "/input_sha256"
+            }
+          },
+          "chain_ca_b_median_A2": {
+            "reader": "json/1",
+            "op": "decimal/1",
+            "pointer": "/chain_ca_b_median_A2",
+            "unit": "angstrom^2",
+            "places": 2,
+            "scope": {
+              "entry": "/entry",
+              "chain": "/chain",
+              "model": "/model",
+              "selection": "/selection_sha256",
+              "input_sha256": "/input_sha256"
+            }
+          },
+          "region_minus_chain_ca_b_A2": {
+            "reader": "json/1",
+            "op": "decimal/1",
+            "pointer": "/region_minus_chain_ca_b_A2",
+            "unit": "angstrom^2",
+            "places": 2,
+            "scope": {
+              "entry": "/entry",
+              "chain": "/chain",
+              "model": "/model",
+              "selection": "/selection_sha256",
+              "input_sha256": "/input_sha256"
+            }
+          },
+          "min_nearest_reference_A": {
+            "reader": "json/1",
+            "op": "decimal/1",
+            "pointer": "/min_nearest_reference_A",
+            "unit": "angstrom",
+            "places": 3,
+            "scope": {
+              "entry": "/entry",
+              "chain": "/chain",
+              "model": "/model",
+              "selection": "/selection_sha256",
+              "input_sha256": "/input_sha256"
+            }
+          },
+          "median_nearest_reference_A": {
+            "reader": "json/1",
+            "op": "decimal/1",
+            "pointer": "/median_nearest_reference_A",
+            "unit": "angstrom",
+            "places": 3,
+            "scope": {
+              "entry": "/entry",
+              "chain": "/chain",
+              "model": "/model",
+              "selection": "/selection_sha256",
+              "input_sha256": "/input_sha256"
+            }
+          },
+          "region_ca_coverage": {
+            "reader": "json/1",
+            "op": "ratio/1",
+            "numerator": "/region_ca_observed",
+            "denominator": "/region_declared",
+            "unit": "1",
+            "places": 4,
+            "bounds": [
+              0,
+              1
+            ],
+            "scope": {
+              "entry": "/entry",
+              "chain": "/chain",
+              "model": "/model",
+              "selection": "/selection_sha256",
+              "input_sha256": "/input_sha256"
+            }
+          }
+        }
+      }
+    ],
+    "limitations": "One asymmetric-unit chain in model 1. Submit verified label IDs for each deposit. Unknown or missing sites have no measured distance. Refined B values and alternate coordinates depend on experiment, refinement and occupancy. Catalytic function, orientation, activity and biological dynamics require additional evidence."
+  },
+  "entry_script": "region.py"
+}

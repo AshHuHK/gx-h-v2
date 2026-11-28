@@ -1,0 +1,10 @@
+{
+  "id": "org.gx.deposited-region-interpretation",
+  "version": "1.0.0",
+  "api_version": "1.0",
+  "kind": "knowledge",
+  "gx_compat": ">=3.0,<4.0",
+  "dependencies": [],
+  "extensions": [],
+  "description": "Interpret model-1 regional B factors, coordinate coverage and distances to source-annotated atoms. 解讀歸檔結構的區域 B 因子、座標覆蓋與註釋原子距離。"
+}

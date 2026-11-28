@@ -1,0 +1,15 @@
+{
+  "id": "org.gx.deposited-region-qc",
+  "version": "1.0.0",
+  "api_version": "1.0",
+  "kind": "bundle",
+  "entrypoint": "plugin:register",
+  "gx_compat": ">=3.0,<4.0",
+  "dependencies": [{"id": "org.gx.polymer-record-qc", "version": "1.0.0"}],
+  "labels": {"gx_capability_collections": "archived_structure", "gx_catalog_terms": "catalog-terms.json"},
+  "extensions": [
+    {"id": "deposited-region-qc", "contract": "capability", "version": "1.0"},
+    {"id": "deposited-region-selection", "contract": "goal_method", "version": "1.0"}
+  ],
+  "description": "Read residue numbering, regional diffraction B factors, alternate conformers and mapped distances in one deposited experimental chain."
+}

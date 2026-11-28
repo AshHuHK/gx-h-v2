@@ -29,7 +29,7 @@
     },
     "source": {
       "path": "{harness}/plugins/installed/org.gx.deposited-region-qc/1.0.0/job-scripts/region.py",
-      "sha256": "369491b67e72d160f999a6b8b5482966aba1bb8e9d85b37fb7d7b17990541fce"
+      "sha256": "ca60b786141b8133902d4938dfac09d15b1ec472cf99b73bc9cce9998d6387ef"
     },
     "licence": "GX release source and record reader. Published wwPDB coordinates CC0.",
     "licence_basis": "The licensed Biopython MMCIF2Dict parser reads standard wwPDB deposition records.",
@@ -61,8 +61,9 @@
               "entry": "/entry",
               "chain": "/chain",
               "model": "/model",
-              "selection": "/selection_sha256",
-              "input_sha256": "/input_sha256"
+              "selection": "/selection_json",
+              "input_sha256": "/input_sha256",
+              "selection_sha256": "/selection_sha256"
             }
           },
           "region_observed": {
@@ -75,8 +76,9 @@
               "entry": "/entry",
               "chain": "/chain",
               "model": "/model",
-              "selection": "/selection_sha256",
-              "input_sha256": "/input_sha256"
+              "selection": "/selection_json",
+              "input_sha256": "/input_sha256",
+              "selection_sha256": "/selection_sha256"
             }
           },
           "region_ca_observed": {
@@ -89,8 +91,9 @@
               "entry": "/entry",
               "chain": "/chain",
               "model": "/model",
-              "selection": "/selection_sha256",
-              "input_sha256": "/input_sha256"
+              "selection": "/selection_json",
+              "input_sha256": "/input_sha256",
+              "selection_sha256": "/selection_sha256"
             }
           },
           "region_b_observed": {
@@ -103,8 +106,9 @@
               "entry": "/entry",
               "chain": "/chain",
               "model": "/model",
-              "selection": "/selection_sha256",
-              "input_sha256": "/input_sha256"
+              "selection": "/selection_json",
+              "input_sha256": "/input_sha256",
+              "selection_sha256": "/selection_sha256"
             }
           },
           "region_alt_positions": {
@@ -117,8 +121,9 @@
               "entry": "/entry",
               "chain": "/chain",
               "model": "/model",
-              "selection": "/selection_sha256",
-              "input_sha256": "/input_sha256"
+              "selection": "/selection_json",
+              "input_sha256": "/input_sha256",
+              "selection_sha256": "/selection_sha256"
             }
           },
           "reference_requested": {
@@ -131,8 +136,9 @@
               "entry": "/entry",
               "chain": "/chain",
               "model": "/model",
-              "selection": "/selection_sha256",
-              "input_sha256": "/input_sha256"
+              "selection": "/selection_json",
+              "input_sha256": "/input_sha256",
+              "selection_sha256": "/selection_sha256"
             }
           },
           "reference_observed": {
@@ -145,8 +151,9 @@
               "entry": "/entry",
               "chain": "/chain",
               "model": "/model",
-              "selection": "/selection_sha256",
-              "input_sha256": "/input_sha256"
+              "selection": "/selection_json",
+              "input_sha256": "/input_sha256",
+              "selection_sha256": "/selection_sha256"
             }
           },
           "distance_observed": {
@@ -159,8 +166,9 @@
               "entry": "/entry",
               "chain": "/chain",
               "model": "/model",
-              "selection": "/selection_sha256",
-              "input_sha256": "/input_sha256"
+              "selection": "/selection_json",
+              "input_sha256": "/input_sha256",
+              "selection_sha256": "/selection_sha256"
             }
           },
           "region_ca_b_median_A2": {
@@ -173,8 +181,9 @@
               "entry": "/entry",
               "chain": "/chain",
               "model": "/model",
-              "selection": "/selection_sha256",
-              "input_sha256": "/input_sha256"
+              "selection": "/selection_json",
+              "input_sha256": "/input_sha256",
+              "selection_sha256": "/selection_sha256"
             }
           },
           "chain_ca_b_median_A2": {
@@ -187,8 +196,9 @@
               "entry": "/entry",
               "chain": "/chain",
               "model": "/model",
-              "selection": "/selection_sha256",
-              "input_sha256": "/input_sha256"
+              "selection": "/selection_json",
+              "input_sha256": "/input_sha256",
+              "selection_sha256": "/selection_sha256"
             }
           },
           "region_minus_chain_ca_b_A2": {
@@ -201,8 +211,9 @@
               "entry": "/entry",
               "chain": "/chain",
               "model": "/model",
-              "selection": "/selection_sha256",
-              "input_sha256": "/input_sha256"
+              "selection": "/selection_json",
+              "input_sha256": "/input_sha256",
+              "selection_sha256": "/selection_sha256"
             }
           },
           "min_nearest_reference_A": {
@@ -215,8 +226,9 @@
               "entry": "/entry",
               "chain": "/chain",
               "model": "/model",
-              "selection": "/selection_sha256",
-              "input_sha256": "/input_sha256"
+              "selection": "/selection_json",
+              "input_sha256": "/input_sha256",
+              "selection_sha256": "/selection_sha256"
             }
           },
           "median_nearest_reference_A": {
@@ -229,8 +241,9 @@
               "entry": "/entry",
               "chain": "/chain",
               "model": "/model",
-              "selection": "/selection_sha256",
-              "input_sha256": "/input_sha256"
+              "selection": "/selection_json",
+              "input_sha256": "/input_sha256",
+              "selection_sha256": "/selection_sha256"
             }
           },
           "region_ca_coverage": {
@@ -248,8 +261,9 @@
               "entry": "/entry",
               "chain": "/chain",
               "model": "/model",
-              "selection": "/selection_sha256",
-              "input_sha256": "/input_sha256"
+              "selection": "/selection_json",
+              "input_sha256": "/input_sha256",
+              "selection_sha256": "/selection_sha256"
             }
           }
         }

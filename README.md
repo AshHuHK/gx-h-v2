@@ -38,6 +38,8 @@ bin/gx-p0 research --state ./runs/pcna --run-key pcna-first-01 \
 
 ## V6.2B 科研決策
 
+普通科研中，模組用 `gx_submit_module_report` 把完整或部分成果交給 Lead。受委派的分支 Lead 可在授權範圍內停止自己的分支。只有整個 Run 的 Scientific Lead 可以結題；取得 `gx_close_run` 的 Lead 用它提交結論、證據與仍待解答的問題。GX 保存這筆決定，並沿用既有的報告交接與在途作業處置流程。
+
 Lead 可以盤點資料與方法、調閱離線文獻、比較可證偽的假設，再根據發布的證據決定改路、維持或收斂。每項主張同時保留證據方向、成熟度與理由。可從同一個 Goal 入口啟動 quick、medium 或 deep 研究。[啟動與續跑](V62B_DEPLOYMENT.md) · [驗收結果與逐案收據](V62B_ACCEPTANCE.md)
 
 ## V6.2A 本地研究模組

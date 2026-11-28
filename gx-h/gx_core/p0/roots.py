@@ -575,11 +575,15 @@ class Roots:
                 "Do not sleep or poll for future evidence in this conversation turn.")
         if lead:
             packet = v6_native.brief(row)
+            granted_tools = json.loads(row["tool_names_json"] or "[]")
             if v62_native.module_scope(packet):
                 v62_native.check_workspace(row)
                 params["developerInstructions"] = v62_native.module_instructions(packet)
+            elif packet.get("scope", "").startswith("branch:"):
+                params["developerInstructions"] = v6_native.BRANCH_INSTRUCTIONS
             elif harness_policy.enabled(packet):
-                params["developerInstructions"] = v6_native.RESEARCH_INSTRUCTIONS
+                params["developerInstructions"] = (v6_native.RUN_CLOSE_INSTRUCTIONS if v6_native.CLOSE in granted_tools
+                                                    else v6_native.RESEARCH_INSTRUCTIONS)
                 if packet.get("pi_quantity_scope", {}).get("status") == "pending":
                     params["developerInstructions"] += (
                         " In your first gx_query_catalog overview, bind explicit quantitative PI requirements "
@@ -608,7 +612,7 @@ class Roots:
                             "count duplicate interfaces to one original once. Choose the depth by decision impact.")
                 if packet.get("research_evidence_version"):
                     params["developerInstructions"] += v6_native.EVIDENCE_INSTRUCTIONS
-            if v62_native.PROPOSE_SKILL in json.loads(row["tool_names_json"] or "[]"):
+            if v62_native.PROPOSE_SKILL in granted_tools:
                 params["developerInstructions"] += (
                     " When a reusable procedure is missing, a specialist can distill it from an original passage. "
                     "After searching the catalog, read that passage with gx_read_source and use "
@@ -1112,7 +1116,7 @@ class Roots:
                 if suppress:
                     return NO_TOOL_RESPONSE
                 return {"success": False, "contentItems": [{"type": "inputText", "text": ids.canonical_json(out)}]}
-            if (p.get("tool") == v6_native.DECIDE and isinstance(out, dict)
+            if (p.get("tool") in v6_native.REVISION_TOOLS and isinstance(out, dict)
                     and out.get("outcome") in research_closeout.REMINDERS):
                 return {"success": True, "contentItems": [{"type": "inputText", "text": ids.canonical_json(out)}]}
             if p.get("tool") in self.mode.decision_tools:
@@ -1145,7 +1149,7 @@ class Roots:
                     and exc.details.get("reason") == "module_call_budget_missing"):
                 status = exc.code
                 out.update(code=exc.code, **exc.details)
-            if (isinstance(exc, GxError) and p.get("tool") == v6_native.DECIDE
+            if (isinstance(exc, GxError) and p.get("tool") in v6_native.REVISION_TOOLS
                     and v621_policy.science_execution(self.conn, self.run_id)):
                 status = exc.code
                 out.update(code=exc.code, **{key: exc.details[key] for key in ("reason","field","options") if key in exc.details})

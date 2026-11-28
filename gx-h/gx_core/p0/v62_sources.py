@@ -181,7 +181,7 @@ def persist_index(conn, run_id, ref, digest, name, fmt, length, provenance, inde
     return sid
 
 
-def _source(conn, run_id, ref, *, verify=False, cursor=None):
+def _source(conn, run_id, ref, *, verify=False, cursor=None, require_index=False):
     # Only original inputs admitted by the Goal owner participate. A supplied output,
     # report or arbitrary path cannot masquerade as a registered publication.
     material = conn.execute("""SELECT a.*,json_extract(f.value,'$.role') AS role,
@@ -223,6 +223,8 @@ def _source(conn, run_id, ref, *, verify=False, cursor=None):
                        (sid, old_sid)).fetchone()
     if material['origin'] == 'JOB_OUTPUT' and (not row or row['origin'] != 'JOB_OUTPUT'):
         raise ScopeDenied('This acquired output has no verified document registration')
+    if require_index and not row:
+        raise SchemaInvalid("Use gx_read_source to locate the exact original paragraph or table cell")
     if not row or verify:
         raw = ArtifactService(conn).read_bytes(ref, expected_sha256=digest)
     if not row:
@@ -245,6 +247,14 @@ def _segment(conn, sid, segment_id):
     if _sha(seg['text']) != seg['text_sha256'] or len(seg['text']) != seg['char_count']:
         raise VersionImmutable('The stored paragraph no longer matches its parsed digest')
     return seg
+
+
+def located_passage(conn, run_id, ref, segment_id):
+    """Resolve an existing locator during decision preparation without writing a new index or read receipt."""
+    source = _source(conn, run_id, ref, require_index=True)
+    segment = _segment(conn, source["source_id"], segment_id)
+    return {"source_ref": ref, "source_sha256": source["blob_sha256"], "segment_id": segment_id,
+            "locator": segment["label"], "text_sha256": segment["text_sha256"]}
 
 
 def _pin(src):

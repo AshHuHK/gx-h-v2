@@ -6,6 +6,7 @@ on that node across subsequent intent revisions and external Job reconciliation.
 from copy import deepcopy
 import json
 
+from ..domain import ids
 from ..errors import SchemaInvalid, ScopeDenied, StaleRevision
 from ..persistence import store
 
@@ -35,8 +36,17 @@ def with_operations(body, *, reinterpretation=False):
     ]
     for op, description, required, fields in specifications:
         if op == "reopen_intent" and reinterpretation:
-            description += (" Or cite an already visible original that this route did not use and explain in "
-                            "the decision rationale which previous conclusion changes and why.")
+            description += (" Or cite a previously visible unused original and explain the changed conclusion. "
+                            "For a previously cited original, provide a passage-specific reinterpretation. "
+                            "The reopened route remains exploratory.")
+            changes = ("segment_id", "original_claim", "revised_claim", "original_method", "revised_method")
+            fields["reinterpretation"] = {
+                "type": "object", "additionalProperties": False, "required": list(changes),
+                "description": ("Identify the exact gx_read_source paragraph or table cell, what you first "
+                                "concluded and now conclude, and what changes in the analysis or comparison. "
+                                "GX infers source_ref when the operation cites one source."),
+                "properties": {"source_ref": TEXT, **{name: TEXT for name in changes}},
+            }
         variants.append({"type": "object", "description": description, "additionalProperties": False,
                          "required": ["op", "intent", *required],
                          "properties": {"op": {"const": op}, "intent": TEXT, **fields}})
@@ -90,6 +100,38 @@ def _source_identities(conn, rid, refs):
         (json.dumps(sorted(refs)),rid,rid))}
 
 
+def _same_source_change(conn, rid, route, spec, previous_identities):
+    from . import v62_sources
+
+    change = spec["reinterpretation"]
+    references = spec.get("evidence_refs", [])
+    selected = change.get("source_ref")
+    if selected is None and len(references) == 1:
+        selected = references[0]
+    if selected not in references or not _source_identities(conn, rid, [selected]) & previous_identities:
+        raise SchemaInvalid("Identify one source in this reopen operation that the settled route already cited")
+    ref = _evidence_ref(conn, rid, selected)
+    passage = v62_sources.located_passage(conn, rid, ref, change["segment_id"])
+
+    def normalized(name):
+        return " ".join(change[name].split()).casefold().rstrip(" .!?。！？")
+
+    claims = [normalized(name) for name in ("original_claim", "revised_claim")]
+    if claims[0] == claims[1]:
+        raise SchemaInvalid("Describe how the prior claim changes on this passage")
+    methods = [normalized(name) for name in ("original_method", "revised_method")]
+    if methods[0] == methods[1]:
+        raise SchemaInvalid("Identify the change in method, comparison or interpretation of the measurement")
+    key = ids.sha256_of_obj([passage["source_sha256"], passage["segment_id"], passage["text_sha256"], claims, methods])
+    earlier = conn.execute("""SELECT json_extract(payload_json,'$.decision_ref') FROM events
+        WHERE run_id=? AND subject_kind='research_intent' AND subject_id=? AND kind='v6.route.revised'
+          AND json_extract(payload_json,'$.reopen_basis.change_key')=? LIMIT 1""", (rid, route["intent"], key)).fetchone()
+    if earlier:
+        raise SchemaInvalid("This route already reopened on that passage, claim revision and methodological change",
+                            details={"prior_reopen_decision": earlier[0]})
+    return {**change, **passage, "kind": "same_source_reinterpretation", "status": "exploratory", "change_key": key}
+
+
 def _new_basis(conn, request, route, spec):
     from . import harness_policy
     rid, basis = request["run_id"], route["last_context_ref"]
@@ -97,6 +139,8 @@ def _new_basis(conn, request, route, spec):
         raise SchemaInvalid("A reopened route needs evidence received after its settled revision")
     policy = harness_policy.current(conn, rid)
     if feedback := spec.get("feedback_id"):
+        if "reinterpretation" in spec:
+            raise SchemaInvalid("Choose the same-source reinterpretation or the PI feedback as the reopen basis")
         current = conn.execute("SELECT snapshot_json FROM research_contexts WHERE run_id=? AND context_ref=?",
                                (rid, request["context_ref"])).fetchone()
         delivered = next((entry for entry in json.loads(current[0]).get("pi_dialogue", ())
@@ -123,15 +167,17 @@ def _new_basis(conn, request, route, spec):
     cited = _source_identities(conn,rid,references)
     previous_sources = route.get("evidence_refs", [])
     reason = request["decision"]["rationale"]
-    if cited - _source_identities(conn,rid,seen):
-        kind = "new_evidence"
-    elif (cited - _source_identities(conn,rid,previous_sources)
-          and reason.split() != previous["rationale"].split()):
-        kind = "reinterpretation"
+    previous_identities = _source_identities(conn, rid, previous_sources)
+    if "reinterpretation" in spec:
+        basis = _same_source_change(conn, rid, route, spec, previous_identities)
+    elif cited - _source_identities(conn,rid,seen):
+        basis = {"kind": "new_evidence"}
+    elif cited - previous_identities and reason.split() != previous["rationale"].split():
+        basis = {"kind": "reinterpretation"}
     else:
-        raise SchemaInvalid("Cite new evidence or a previously visible source unused by this route, "
-                            "and explain how its interpretation changes the settled conclusion.")
-    return {"kind":kind, "prior_revision":route["revision"], "prior_decision_ref":prior["decision_ref"],
+        raise SchemaInvalid("Cite new evidence or a previously visible unused original with a changed rationale. "
+                            "For a previously cited original, supply a passage-specific reinterpretation.")
+    return {**basis, "prior_revision":route["revision"], "prior_decision_ref":prior["decision_ref"],
             "prior_evidence_refs":previous_sources, "change_reason":reason}
 
 

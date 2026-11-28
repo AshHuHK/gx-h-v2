@@ -88,14 +88,14 @@ def _shape(value, spec, *, measurement_branch=None, path="$", operation=None, va
                 raise reject("Branch budget exceeds the supported numeric range") from exc
 
 
-def validate_body(decision, *, measurement_branch=None, lead_routes=False):
+def validate_body(decision, *, measurement_branch=None, lead_routes=False, reinterpretation=False):
     try:
         json.dumps(decision, allow_nan=False)
     except (TypeError, ValueError, OverflowError) as exc:
         raise SchemaInvalid("Expected finite JSON decision values") from exc
     body = decision_schema()
     if lead_routes:
-        body = v6_routes.with_operations(body)
+        body = v6_routes.with_operations(body, reinterpretation=reinterpretation)
     _shape(decision, body, measurement_branch=measurement_branch)
     ops = decision["ops"]
     if any(not isinstance(op, dict) for op in ops):

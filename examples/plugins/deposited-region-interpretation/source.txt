@@ -1,0 +1,3 @@
+Isotropic atomic displacement parameter, or equivalent isotropic
+atomic displacement parameter, Beq, calculated from the
+anisotropic displacement parameters.

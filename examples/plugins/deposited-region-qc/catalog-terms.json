@@ -1,0 +1,10 @@
+{
+  "deposited-region-qc@1": {
+    "names": {
+      "en": "Deposited residue-region B factors, alternate conformers and annotated atom distances",
+      "zh-Hant": "已發表結構的殘基編號、區域 B 因子、替代構象與註釋原子距離",
+      "zh-Hans": "已发表结构的残基编号、区域 B 因子、替代构象与注释原子距离"
+    },
+    "aliases": ["mmCIF region", "active site distance", "coordinate coverage", "B-factor", "作者编号", "坐标覆盖", "活性位点距离", "区域柔性", "區域構象"]
+  }
+}

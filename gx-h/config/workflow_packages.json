@@ -135,6 +135,10 @@
     {
       "path": "org.gx.candidate-cohort/1.0.0",
       "sha256": "b0ef8a042f9938ac025987929929bf83e428ff35ca0d9400a1e5cb6d427f926a"
+    },
+    {
+      "path": "org.gx.polymer-record-qc/1.0.0",
+      "sha256": "9c2c30524aa079981718ff3e902b12501305870cf61197ea4d0e2218ecc6d61b"
     }
   ],
   "packages": [
@@ -258,6 +262,9 @@
       ],
       "org.gx.protein@0.3.0": [
         "deposited-chain-geometry@2"
+      ],
+      "org.gx.polymer-record-qc@1.0.0": [
+        "deposited-polymer-record-qc@1"
       ]
     }
   },

@@ -310,7 +310,10 @@ def query(conn, run_id, brief, args, inputs):
         rows.extend(row for row in _method_rows(conn, run_id, brief, inputs, active)
                     if kind == "all" or kind in row["_kinds"])
     if kind in ("all", "skill") and inputs.get("harness_policy") == harness_policy.VERSION:
-        rows.extend(_snapshot().skills)
+        from . import knowledge_skills
+        installed = _snapshot().skills
+        rows.extend(installed)
+        rows.extend(knowledge_skills.scoped_cards(conn, run_id, brief, installed, reference=args.get("reference")))
     for resource_kind in ("skill", "recipe", "research", "database"):
         if kind in ("all", resource_kind):
             records = catalog_resources.rows_for_kind(conn, run_id, brief, resource_kind,
@@ -351,13 +354,16 @@ def query(conn, run_id, brief, args, inputs):
         revision = {"capability_revision": number}
         envs = {}
     if reference := args.get("reference"):
-        matches = [r for r in rows if r["reference"] == reference]
+        matches = [r for r in rows if r["reference"] == reference or r.get("proposal_ref") == reference]
         if not matches:
             raise ScopeDenied("Catalogue reference is unavailable within this scope")
         if len(matches) > 1:
-            raise SchemaInvalid("Multiple catalogue entries match; specify the kind and exact provider",
-                                details={"candidates": [{"kind": r["kind"], "provider": r.get("provider"),
-                                                         "digest": r["digest"]} for r in matches]})
+            message = "Multiple catalogue entries match; specify the kind and exact provider"
+            if any(r.get("proposal_ref") for r in matches):
+                message += ", or use a proposed card's proposal_ref as reference"
+            raise SchemaInvalid(message, details={"candidates": [{"kind": r["kind"], "provider": r.get("provider"),
+                "digest": r["digest"], **({"proposal_ref": r["proposal_ref"]} if r.get("proposal_ref") else {})}
+                for r in matches]})
         row = matches[0]
         if row["kind"] == "module":
             spec = v62_catalog.resolve(conn, run_id, row["module_id"], row["version"])
@@ -371,7 +377,7 @@ def query(conn, run_id, brief, args, inputs):
             seen = catalog_facts.executions(conn, run_id, brief, [reference])
             facts_view["capability_facts"] = catalog_facts.project(conn, row, seen, envs)
         return {**revision, **facts_view,
-                "kind": row["kind"], "reference": reference, "spec": spec, "status": row["status"],
+                "kind": row["kind"], "reference": row["reference"], "spec": spec, "status": row["status"],
                 "execution_granted": row.get("execution_granted", row["status"] == "available"), "provider": row.get("provider"),
                 **({"installation_status": row["installation_status"], "input_coverage": _input_status(row, materials, facts)}
                    if row["kind"] == "method" else {}),
@@ -395,7 +401,7 @@ def query(conn, run_id, brief, args, inputs):
         supplied = {_fold(v) for name, aliases in outputs.items() for v in (name, *aliases) if isinstance(v, str)}
         missing = [v for v in required if _fold(v) not in supplied]
         summary = {key: row[key] for key in ("reference", "kind", "category", "status", "digest", "provider",
-                    "capability_version", "cost_class", "module_id", "version", "canonical_method_id", "domain", "use") if key in row}
+                    "capability_version", "cost_class", "module_id", "version", "canonical_method_id", "domain", "use", "proposal_ref") if key in row}
         summary.update(purpose=str(row.get("purpose", ""))[:210], input_roles=_input_roles(row),
                        output_names=list(outputs), execution_granted=row.get("execution_granted", row["status"] == "available"))
         summary["match_reason"] = ("exact reference" if exact else ", ".join(f"{term}: {field}" for term, field in matches.items())[:130]

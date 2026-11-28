@@ -231,6 +231,9 @@ class Proposal(unittest.TestCase):
             s.call(lead, "gx_query_catalog", {"kind":"skill", "reference":local["proposal_ref"]}, "guess-isolated")
 
         selection = ["--state", str(s.state)]
+        with redirect_stderr(io.StringIO()), redirect_stdout(io.StringIO()):
+            self.assertNotEqual(cli.main(["plugin", "install", *selection, "--proposal", local["proposal_ref"],
+                                          "--sha256", local["sha256"]]), 0)
         installed = self.operator("install", *selection, "--proposal", first["proposal_ref"], "--sha256", first["sha256"])
         before = (site / "config/workflow_packages.json").read_bytes()
         errors = io.StringIO()

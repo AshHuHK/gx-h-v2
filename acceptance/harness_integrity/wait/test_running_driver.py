@@ -11,9 +11,9 @@ import tempfile
 import time
 from unittest.mock import patch
 
+from acceptance.harness_integrity.wait import local_responses
 from acceptance.harness_integrity.wait.test_future import FutureWater
-from acceptance.harness_integrity.wait.test_wait import CAP, ROOT
-from acceptance.native_probe_peer import declared_calls, tool, wire_catalog
+from acceptance.harness_integrity.wait.test_wait import CAP
 from gx_core.artifacts import ArtifactService
 from gx_core.jobs.wakeup import PIPE_NAME
 from gx_core.p0 import capability_wait, idle, v62_outputs, v6_native
@@ -21,12 +21,13 @@ from gx_core.p0 import capability_wait, idle, v62_outputs, v6_native
 
 def gauge_response(body, ident):
     """Choose callbacks from the latest model-visible research brief and its tool history."""
-    from e2e_responses import message_texts
     items = body["input"]
     for index in reversed(range(len(items))):
         if items[index].get("role") not in ("user", "developer"):
             continue
-        text = next((entry for entry in message_texts(items[index]) if v6_native.PREFIX in entry), None)
+        content = items[index].get("content", [])
+        texts = [content] if isinstance(content, str) else [part.get("text", "") for part in content]
+        text = next((entry for entry in texts if v6_native.PREFIX in entry), None)
         if text is not None:
             brief = json.JSONDecoder().raw_decode(text.split(v6_native.PREFIX, 1)[1].lstrip())[0]
             break
@@ -66,32 +67,24 @@ def gauge_response(body, ident):
         name, args = "gx_decide_revision", {"decision": {
             "rationale": "Assess the measured gauge outputs.", "evidence_refs": outputs,
             "ops": [{"op": "close_run", "claim_refs": [], "unresolved": []}] if outputs else []}}
-    specs, _ = wire_catalog(body)
-    namespace, = (ns for ns, tool_name in declared_calls(specs) if tool_name == name)
-    return tool(name, args, ident, namespace), {"tool": name, "scope": brief["scope"]}
+    return local_responses.tool_call(body, name, args, ident), {"tool": name, "scope": brief["scope"]}
 
 
 class RunningGauge(FutureWater):
     def setUp(self):
-        with patch.object(sys, "path", [str(ROOT / "acceptance"), *sys.path]):
-            import e2e_responses as responses
-            from e2e_grid import fixture_env
         work = Path(self.enterContext(tempfile.TemporaryDirectory()))
-        self.peer = self.enterContext(responses.local_responses(work / "requests.jsonl"))
-        self.enterContext(patch.object(responses, "fixture_action", gauge_response))
+        self.peer = self.enterContext(local_responses.responses(gauge_response))
         binary = os.environ.get("GX_P0_CODEX") or shutil.which("codex")
         self.assertIsNotNone(binary, "Set GX_P0_CODEX to the official release Codex binary")
-        self.env = fixture_env(work, self.peer, binary)
+        self.env = local_responses.environment(work, self.peer, binary)
         self.enterContext(patch.dict(os.environ, self.env))
         super().setUp()
-        for name in (".agents", ".codex"):
-            (self.cli_path.parents[1] / "gx-h" / name).symlink_to(ROOT / "gx-h" / name, target_is_directory=True)
 
     def counters(self, db):
         return {"jobs": db.execute("SELECT count(*) FROM jobs").fetchone()[0],
                 "turns": db.execute("SELECT count(*) FROM p0_root_deliveries WHERE method='turn/start'").fetchone()[0],
                 "tokens": db.execute("SELECT coalesce(sum(total_tokens),0) FROM p0_root_turn_usage").fetchone()[0],
-                "requests": self.peer.request_count}
+                "requests": len(self.peer.rows)}
 
     def test_install_wakes_the_running_driver_and_dispatches_one_cpu_job(self):
         command = [sys.executable, "-B", str(self.cli_path), "research", "--state", str(self.state),

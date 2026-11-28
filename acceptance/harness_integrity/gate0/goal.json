@@ -1,0 +1,11 @@
+{
+  "project": "rainfall-gate0",
+  "research_effort": "quick",
+  "research_modules": [],
+  "capabilities": [],
+  "plugins": [],
+  "input_files": [{"role": "station_record", "path": "rainfall.json"}],
+  "budget_profile": "oauth_research",
+  "run_budget": {"api_calls": 4, "tokens": 262144, "worker_tasks": 4, "job_submissions": 0, "cpu_seconds": 0, "gpu_jobs": 0, "gpu_minutes": 0, "wall_hours": 1},
+  "workspace_budget": {"api_calls": 4, "tokens": 262144, "worker_tasks": 4, "job_submissions": 0, "cpu_seconds": 0, "gpu_jobs": 0, "gpu_minutes": 0, "wall_hours": 1}
+}

@@ -1,0 +1,14 @@
+test_adopted_pending_review_refuses_held_material_at_open (acceptance.harness_integrity.holdout.test_holdout.RainfallHoldout.test_adopted_pending_review_refuses_held_material_at_open) ... FAIL
+
+======================================================================
+FAIL: test_adopted_pending_review_refuses_held_material_at_open (acceptance.harness_integrity.holdout.test_holdout.RainfallHoldout.test_adopted_pending_review_refuses_held_material_at_open)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/tmp/gx-holdout-red-706b50a/acceptance/harness_integrity/holdout/test_holdout.py", line 274, in test_adopted_pending_review_refuses_held_material_at_open
+    with self.assertRaisesRegex(SchemaInvalid, "(?i)holdout|held.out"):
+AssertionError: SchemaInvalid not raised
+
+----------------------------------------------------------------------
+Ran 1 test in 7.552s
+
+FAILED (failures=1)

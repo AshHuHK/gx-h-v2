@@ -1,0 +1,13 @@
+test_adopted_pending_review_refuses_held_material_at_open (acceptance.harness_integrity.holdout.test_holdout.RainfallHoldout.test_adopted_pending_review_refuses_held_material_at_open) ... ok
+test_cold_read_history_and_source_byte_reuse (acceptance.harness_integrity.holdout.test_holdout.RainfallHoldout.test_cold_read_history_and_source_byte_reuse) ... ok
+test_legacy_macro_is_validated_again_when_bound (acceptance.harness_integrity.holdout.test_holdout.RainfallHoldout.test_legacy_macro_is_validated_again_when_bound) ... ok
+test_read_after_graph_commit_changes_actual_admitted_grade (acceptance.harness_integrity.holdout.test_holdout.RainfallHoldout.test_read_after_graph_commit_changes_actual_admitted_grade) ... ok
+test_rebind_checks_actual_target_report_sources (acceptance.harness_integrity.holdout.test_holdout.RainfallHoldout.test_rebind_checks_actual_target_report_sources) ... ok
+test_save_rejects_external_report_citing_held_material (acceptance.harness_integrity.holdout.test_holdout.RainfallHoldout.test_save_rejects_external_report_citing_held_material) ... ok
+test_save_rejects_module_with_evaluation_output (acceptance.harness_integrity.holdout.test_holdout.RainfallHoldout.test_save_rejects_module_with_evaluation_output) ... ok
+test_save_rejects_module_with_held_input (acceptance.harness_integrity.holdout.test_holdout.RainfallHoldout.test_save_rejects_module_with_held_input) ... ok
+
+----------------------------------------------------------------------
+Ran 8 tests in 63.421s
+
+OK

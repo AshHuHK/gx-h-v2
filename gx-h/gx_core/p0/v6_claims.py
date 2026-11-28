@@ -475,6 +475,14 @@ def staged_refs(conn, run_id, task_id, lease_id, context_ref, refs):
     return list(_drafts(conn, run_id, task_id, lease_id, context_ref, refs))
 
 
+def _measurement_verdicts(judgment):
+    """Summarize assessed readings with registered coverage at publication."""
+    assessed = [(result, "supported" if result["supports"] else "opposed")
+                for result in judgment["results"] if "coverage" in result.get("measurement", {})]
+    assessed.extend((gap, "insufficient") for gap in judgment["gaps"] if gap["kind"] == "insufficient_coverage")
+    return [{"artifact_ref": item["artifact_ref"], "metric_ref": item["measurement"]["metric_ref"],
+             "coverage": item["measurement"]["coverage"], "verdict": verdict} for item, verdict in assessed]
+
 
 def set_publication(claim, *, proposed_level, proposal_ref):
     """Freeze the same scoped conclusion in the adoption receipt, status, brief and export."""
@@ -524,6 +532,8 @@ def set_publication(claim, *, proposed_level, proposal_ref):
         "registration_event_id": reg["event_id"] if reg else None, "unmeasured_data_refs": pending,
         "reasons": list(judgment["reasons"]),
     }
+    if verdicts := _measurement_verdicts(judgment):
+        publication["measurement_verdicts"] = verdicts
     if coverage is not None:
         publication.update(policy="gx.claim-publication/2", quantifier=reg["quantifier"],
                            proposition_sha256=reg["proposition_sha256"], material_coverage=coverage)

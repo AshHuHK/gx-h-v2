@@ -1,0 +1,152 @@
+{
+  "test": "acceptance.harness_integrity.wait.test_running_driver",
+  "codex": "codex-cli 0.169.0",
+  "transport": "official App Server with local scripted Responses",
+  "red": {
+    "release": "bab4ad4943600c094f66aeb86c4f24fdb27fc6e1",
+    "result": "ERROR",
+    "failure": "ModuleNotFoundError: No module named 'acceptance.native_probe_peer'"
+  },
+  "green": {
+    "full": {
+      "release": "a45ff683c0f68538d0bb30b95ab627f04b99f82f",
+      "runs": [
+        {
+          "run": "gxr_01m8h2fsf4gxfgx858",
+          "driver_pid": 4024662,
+          "elapsed_seconds": 17.796,
+          "idle_seconds": 4.25,
+          "before_wait": {
+            "jobs": 0,
+            "turns": 1,
+            "tokens": 70,
+            "requests": 2
+          },
+          "before_install": {
+            "jobs": 0,
+            "turns": 1,
+            "tokens": 70,
+            "requests": 2
+          },
+          "after": {
+            "jobs": 1,
+            "turns": 4,
+            "tokens": 210,
+            "requests": 6
+          },
+          "ready_events": 1,
+          "job": {
+            "job_id": "gxj_01m8h2g8ycjxxqt141",
+            "status": "SUCCEEDED"
+          },
+          "mean": 4.0,
+          "mean_sha256": "2c9daa17976272a800a74468fad1aefd3cb15eb8886bfbc382c2fb199bc3239e",
+          "exit_code": 0
+        },
+        {
+          "run": "gxr_01m8h2h6ee0mjxyyb5",
+          "driver_pid": 4027550,
+          "elapsed_seconds": 18.182,
+          "idle_seconds": 4.25,
+          "before_wait": {
+            "jobs": 0,
+            "turns": 1,
+            "tokens": 70,
+            "requests": 2
+          },
+          "before_install": {
+            "jobs": 0,
+            "turns": 1,
+            "tokens": 70,
+            "requests": 2
+          },
+          "after": {
+            "jobs": 1,
+            "turns": 4,
+            "tokens": 210,
+            "requests": 6
+          },
+          "ready_events": 1,
+          "job": {
+            "job_id": "gxj_01m8h2hp7hrfrqhm6c",
+            "status": "SUCCEEDED"
+          },
+          "mean": 4.0,
+          "mean_sha256": "2c9daa17976272a800a74468fad1aefd3cb15eb8886bfbc382c2fb199bc3239e",
+          "exit_code": 0
+        }
+      ],
+      "external_model_requests": 0
+    },
+    "slim": {
+      "release": "bab4ad4943600c094f66aeb86c4f24fdb27fc6e1",
+      "runs": [
+        {
+          "run": "gxr_01m8h2fseanv1zx63y",
+          "driver_pid": 4024651,
+          "elapsed_seconds": 17.719,
+          "idle_seconds": 4.25,
+          "before_wait": {
+            "jobs": 0,
+            "turns": 1,
+            "tokens": 70,
+            "requests": 2
+          },
+          "before_install": {
+            "jobs": 0,
+            "turns": 1,
+            "tokens": 70,
+            "requests": 2
+          },
+          "after": {
+            "jobs": 1,
+            "turns": 4,
+            "tokens": 210,
+            "requests": 6
+          },
+          "ready_events": 1,
+          "job": {
+            "job_id": "gxj_01m8h2g8vacktc5g0s",
+            "status": "SUCCEEDED"
+          },
+          "mean": 4.0,
+          "mean_sha256": "2c9daa17976272a800a74468fad1aefd3cb15eb8886bfbc382c2fb199bc3239e",
+          "exit_code": 0
+        },
+        {
+          "run": "gxr_01m8h2h6eft793cj9b",
+          "driver_pid": 4027551,
+          "elapsed_seconds": 18.161,
+          "idle_seconds": 4.25,
+          "before_wait": {
+            "jobs": 0,
+            "turns": 1,
+            "tokens": 70,
+            "requests": 2
+          },
+          "before_install": {
+            "jobs": 0,
+            "turns": 1,
+            "tokens": 70,
+            "requests": 2
+          },
+          "after": {
+            "jobs": 1,
+            "turns": 4,
+            "tokens": 210,
+            "requests": 6
+          },
+          "ready_events": 1,
+          "job": {
+            "job_id": "gxj_01m8h2hp70hz2zm6wt",
+            "status": "SUCCEEDED"
+          },
+          "mean": 4.0,
+          "mean_sha256": "2c9daa17976272a800a74468fad1aefd3cb15eb8886bfbc382c2fb199bc3239e",
+          "exit_code": 0
+        }
+      ],
+      "external_model_requests": 0
+    }
+  }
+}

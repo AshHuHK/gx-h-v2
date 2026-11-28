@@ -38,6 +38,8 @@ PYTHONPATH=.:gx-h python -B -m unittest -v acceptance.harness_integrity.wait.tes
 
 The normal `gx-p0 research` process held the parked gauge Run across a full idle poll. An independent `gx-p0 plugin install PACKAGE --sha256 DIGEST` then made the approved provider available. The same research PID delivered one ready event, received the Lead’s capability selection and dispatch, and finished one CPU Job. The mean of `[2, 3, 7]` was `4.0`. A fresh station reproduced the output digest. Both waits added zero native turns, model requests, recorded tokens or Jobs. The official App Server used scripted localhost Responses and temporary state. [Process and result receipts](running-driver.json)
 
+The same test runs from either the full or slim checkout. It starts a localhost Responses peer from this acceptance directory and reads the checkout’s own gauge fixture. [Frozen release red and green results](running-driver-portable.json)
+
 Set `GX_P0_CODEX` to the release’s `codex-cli 0.169.0` binary. The test writes its receipt when `GX_RUNNING_GAUGE_RECEIPT` is set.
 
 ```sh

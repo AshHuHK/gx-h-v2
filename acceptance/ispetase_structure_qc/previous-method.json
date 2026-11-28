@@ -1,0 +1,28 @@
+{
+  "source_commit": "333c75b1723b82272f3f7c5310b069c75038341b",
+  "method": "deposited-backbone-qc@1",
+  "cases": {
+    "1UBQ": {
+      "status": "read",
+      "output_fields": [
+        "ca_count",
+        "ca_radius_of_gyration_A",
+        "chain",
+        "complete_backbones",
+        "declared_residues",
+        "entity",
+        "entry",
+        "input_sha256",
+        "missing_label_positions",
+        "model",
+        "model_count",
+        "observed_residues",
+        "schema"
+      ]
+    },
+    "1CLL": {
+      "status": "refused",
+      "error": "Ambiguous conformer or invalid coordinate"
+    }
+  }
+}

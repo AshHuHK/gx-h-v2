@@ -1,0 +1,7 @@
+test_crambin_disulfide_endpoints_and_alternate_specific_record (acceptance.ispetase_structure_qc.test_records.TestDepositedRecords.test_crambin_disulfide_endpoints_and_alternate_specific_record) ... ok
+test_one_alternate_position_unknown_auth_for_missing_and_no_disulfides (acceptance.ispetase_structure_qc.test_records.TestDepositedRecords.test_one_alternate_position_unknown_auth_for_missing_and_no_disulfides) ... ok
+
+----------------------------------------------------------------------
+Ran 2 tests in 0.054s
+
+OK

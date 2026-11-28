@@ -1,0 +1,228 @@
+{
+  "method": "deposited-polymer-record-qc@1",
+  "package": "org.gx.polymer-record-qc@1.0.0",
+  "package_sha256": "9c2c30524aa079981718ff3e902b12501305870cf61197ea4d0e2218ecc6d61b",
+  "transport": "controlled native callbacks, detached local CPU Jobs",
+  "provider_calls": 0,
+  "controls": [
+    {
+      "label": "1UBQ",
+      "run_id": "gxr_01m8gwycdy0wscb1zd",
+      "state": "/tmp/gx-polymer-install-cpu-jobs-20261128b/1UBQ/state",
+      "node_id": "node_2d31844ce7a9316f02ab12001503e3db",
+      "job_id": "gxj_01m8gwycq3v3bwjr6r",
+      "input_ref": "gxa_01m8gwyce9dx5bp11b",
+      "input_sha256": "056f98710cb2b36f633c45e41902a02eb446e82871da21ff2dd44f74a56ca0f6",
+      "status": "SUCCEEDED",
+      "admission_sha256": "78753a792a7e4ac6e91e23ef674bcf7ea038f4af536f9d244edf2f24c42beeae",
+      "completion_sha256": "6f1ae818a5c3e6c19fadd5a1d59dea516e76619cbddd8cd753a271666bbf1536",
+      "method": {
+        "id": "deposited-polymer-record-qc",
+        "sha256": "eb54afaf4f1052af0eebaefa71e3387f36d6d2272667a4a676f3a2f22eb3292b",
+        "version": "1"
+      },
+      "portable_method_sha256": "5029962d456fd4ffaf654e096d25f1766535f741907fbef66fd3a72f7a4d3c38",
+      "output_ref": "gxa_01m8gwyd953yv07436",
+      "output_sha256": "6a654d8f752441f8bec404a21fbaa766b1f5a1b66268b273953c8a5ff79a9a42",
+      "counts": {
+        "declared_positions": 76,
+        "observed_positions": 76,
+        "alt_positions": 0,
+        "disulfide_records": 0
+      },
+      "metric_refs": {
+        "declared_positions": "gxa_01m8gwyd953yv07436#8db986ade2a7",
+        "observed_positions": "gxa_01m8gwyd953yv07436#dd9878662d2c",
+        "alt_positions": "gxa_01m8gwyd953yv07436#2af0cd1651fc",
+        "disulfide_records": "gxa_01m8gwyd953yv07436#6f0b3c9230f9"
+      }
+    },
+    {
+      "label": "1CRN",
+      "run_id": "gxr_01m8gwyebccpj5w9an",
+      "state": "/tmp/gx-polymer-install-cpu-jobs-20261128b/1CRN/state",
+      "node_id": "node_237a5338003b33b3f9941b7c5ccdae19",
+      "job_id": "gxj_01m8gwyehzqaha5v3x",
+      "input_ref": "gxa_01m8gwyebp4292tttb",
+      "input_sha256": "96e83e886d35b4a6e1843668e1166d8fcf221a84be43e1c742d9e4c0589392ba",
+      "status": "SUCCEEDED",
+      "admission_sha256": "d1b445a69d5b43d9cb8f115a70a468fddf7375096b5c261eea8554b63be474e3",
+      "completion_sha256": "b3f35ac21cfa8ddc71c2f4891d558829c7b7b5548febf3b0944c950d2ef68272",
+      "method": {
+        "id": "deposited-polymer-record-qc",
+        "sha256": "792ac49762f77764033a4261b621a950f7d9bb88b331b555e65e23791b0068ad",
+        "version": "1"
+      },
+      "portable_method_sha256": "5029962d456fd4ffaf654e096d25f1766535f741907fbef66fd3a72f7a4d3c38",
+      "output_ref": "gxa_01m8gwyexafatzwmn2",
+      "output_sha256": "517fbe5571240c5f5797e421c9ccd439a707ab434030325fe55726d595668731",
+      "counts": {
+        "declared_positions": 46,
+        "observed_positions": 46,
+        "alt_positions": 0,
+        "disulfide_records": 3
+      },
+      "metric_refs": {
+        "declared_positions": "gxa_01m8gwyexafatzwmn2#fba210137ff2",
+        "observed_positions": "gxa_01m8gwyexafatzwmn2#d570192c72aa",
+        "alt_positions": "gxa_01m8gwyexafatzwmn2#e9f44b3d02d7",
+        "disulfide_records": "gxa_01m8gwyexafatzwmn2#35b7c024fc99"
+      }
+    },
+    {
+      "label": "1CLL",
+      "run_id": "gxr_01m8gwyfy9ewv03vg6",
+      "state": "/tmp/gx-polymer-install-cpu-jobs-20261128b/1CLL/state",
+      "node_id": "node_f4ea379f5c3ea590ab9cce2bf4981389",
+      "job_id": "gxj_01m8gwyg4dkmjr6bm8",
+      "input_ref": "gxa_01m8gwyfymy25h0r49",
+      "input_sha256": "a8be375d00d2d5d47ffacae491f775167d1c0488ab8485cabd269410e596d3aa",
+      "status": "SUCCEEDED",
+      "admission_sha256": "a15fb53b517403926b891ed1eb1e024643a11e24e22ddf0265d1dee15f105d2d",
+      "completion_sha256": "6025ae151c6680786a13bb2d9028256c9b142ef591e79cf1814382b7dbcf1d4f",
+      "method": {
+        "id": "deposited-polymer-record-qc",
+        "sha256": "e5baba9347965eceb40baa9b2846784770c9cb1f104eefc0a534afc1c96e8c01",
+        "version": "1"
+      },
+      "portable_method_sha256": "5029962d456fd4ffaf654e096d25f1766535f741907fbef66fd3a72f7a4d3c38",
+      "output_ref": "gxa_01m8gwygpjn4ed49wd",
+      "output_sha256": "a17cd4de05ceef80b33c8940262bf6fca13d3c8711b97f152cae3e4aca65bee4",
+      "counts": {
+        "declared_positions": 148,
+        "observed_positions": 144,
+        "alt_positions": 1,
+        "disulfide_records": 0
+      },
+      "metric_refs": {
+        "declared_positions": "gxa_01m8gwygpjn4ed49wd#bdaaa8b2234d",
+        "observed_positions": "gxa_01m8gwygpjn4ed49wd#7070694e0561",
+        "alt_positions": "gxa_01m8gwygpjn4ed49wd#c7ebe6558202",
+        "disulfide_records": "gxa_01m8gwygpjn4ed49wd#36b8b50b16e2"
+      }
+    },
+    {
+      "label": "negative",
+      "run_id": "gxr_01m8gwyhq64ebhj27g",
+      "state": "/tmp/gx-polymer-install-cpu-jobs-20261128b/negative/state",
+      "node_id": "node_8f8e17b50878b03ca13d060b582d12e6",
+      "job_id": "gxj_01m8gwyhxg3eazbx59",
+      "input_ref": "gxa_01m8gwyhqjgc4dfgng",
+      "input_sha256": "46aaa110bde0a47dbfcca6e8d81b33acd7c7c4d0e933fc594b384c0f8e4f92d6",
+      "status": "FAILED",
+      "admission_sha256": "144e25d30c34bd3df7c6051fde1597523db0ce8e0eb2740cf9a56be0ca2b2d63",
+      "completion_sha256": "784993013db3eecc81f0818f8253ad69fdbc6edf1749e3ca57ff3c5bb60745ac",
+      "method": {
+        "id": "deposited-polymer-record-qc",
+        "sha256": "9ba7590c3e162df9f1ef5f21078326f4963250a5c566ac671c24ab0bf018727d",
+        "version": "1"
+      },
+      "portable_method_sha256": "5029962d456fd4ffaf654e096d25f1766535f741907fbef66fd3a72f7a4d3c38",
+      "failure": {
+        "failure_class": "adapter_or_protocol",
+        "observed": "nonzero_exit",
+        "summary": "the tool ended with exit code 1"
+      },
+      "stderr_ref": "gxa_01m8gwyj8wr7xh6y93",
+      "stderr_sha256": "150bcd3eb20a56a40181f4dd8dbf4725514c115d6d8b9d1ff7b439b590cb1949"
+    }
+  ],
+  "samples": [
+    {
+      "label": "5XG0",
+      "run_id": "gxr_01m8gwyk9e4g8eg6dn",
+      "state": "/tmp/gx-polymer-install-cpu-jobs-20261128b/5XG0/state",
+      "node_id": "node_5c0dbc9b40c8597ae22fa8e0b6edc6db",
+      "job_id": "gxj_01m8gwykhet255x6c0",
+      "input_ref": "gxa_01m8gwyk9ztxnzpm5c",
+      "input_sha256": "a5c0862be0d3b6305db7a493ca5b6cfa0f60c5c8042c8b918c250d0eb207a23f",
+      "status": "SUCCEEDED",
+      "admission_sha256": "98ff2d7734196ed2ad95b74415737b21350d979255a15e9010683f788e46ea76",
+      "completion_sha256": "89c05a8cae70f38ec1f37435340d9ec38023ef8f5a4cb775db16d5c186ec4167",
+      "method": {
+        "id": "deposited-polymer-record-qc",
+        "sha256": "ae7377766db34d66c9cc2cfa9092b94a4026546ba10e5b475d1338f3a0532bca",
+        "version": "1"
+      },
+      "portable_method_sha256": "5029962d456fd4ffaf654e096d25f1766535f741907fbef66fd3a72f7a4d3c38",
+      "output_ref": "gxa_01m8gwym4hck1kw67y",
+      "output_sha256": "c2dacfa5ec0db67f40db328b2619ec2a8b0ade4246e25eda0e1a43f8c4d04d87",
+      "counts": {
+        "declared_positions": 804,
+        "observed_positions": 793,
+        "alt_positions": 0,
+        "disulfide_records": 6
+      },
+      "metric_refs": {
+        "declared_positions": "gxa_01m8gwym4hck1kw67y#1480aa1687f2",
+        "observed_positions": "gxa_01m8gwym4hck1kw67y#562f575303d9",
+        "alt_positions": "gxa_01m8gwym4hck1kw67y#f11e435baeef",
+        "disulfide_records": "gxa_01m8gwym4hck1kw67y#0b513c4334dd"
+      }
+    },
+    {
+      "label": "5XJH",
+      "run_id": "gxr_01m8gwynce2ky6jz91",
+      "state": "/tmp/gx-polymer-install-cpu-jobs-20261128b/5XJH/state",
+      "node_id": "node_39df543bbd1618ca24f6c810ffad31db",
+      "job_id": "gxj_01m8gwynjt3qrj3vd8",
+      "input_ref": "gxa_01m8gwynck6k2qdybc",
+      "input_sha256": "4029b247f8e377c1e33176e722d6aaa8c1d146dbabaa09630da7087c486ea3f3",
+      "status": "SUCCEEDED",
+      "admission_sha256": "883135b67adf3666f02e462e72ebf9a068af4861a722768d9f8a22bd24861099",
+      "completion_sha256": "38dec1138180b34bda0cd777781d5a90f95a10391dc8cee614e456d13584aa72",
+      "method": {
+        "id": "deposited-polymer-record-qc",
+        "sha256": "a525285eee87d816d53de043e8c53e981e6a60112c218f08549fdd86647030bb",
+        "version": "1"
+      },
+      "portable_method_sha256": "5029962d456fd4ffaf654e096d25f1766535f741907fbef66fd3a72f7a4d3c38",
+      "output_ref": "gxa_01m8gwypb0gkmj5dm9",
+      "output_sha256": "e30b1ddc0d73a5e4e534825023c2d7401a1a90bdf8089d06492114b5ef9fbc52",
+      "counts": {
+        "declared_positions": 300,
+        "observed_positions": 263,
+        "alt_positions": 0,
+        "disulfide_records": 2
+      },
+      "metric_refs": {
+        "declared_positions": "gxa_01m8gwypb0gkmj5dm9#7832d1567860",
+        "observed_positions": "gxa_01m8gwypb0gkmj5dm9#b4886fe09c04",
+        "alt_positions": "gxa_01m8gwypb0gkmj5dm9#5da2a837b06e",
+        "disulfide_records": "gxa_01m8gwypb0gkmj5dm9#1df24459673b"
+      }
+    },
+    {
+      "label": "6EQE",
+      "run_id": "gxr_01m8gwyqf2cw0bdbkd",
+      "state": "/tmp/gx-polymer-install-cpu-jobs-20261128b/6EQE/state",
+      "node_id": "node_3640a08f08c146a5428bd4acba99ac6a",
+      "job_id": "gxj_01m8gwyqns6gfejxjf",
+      "input_ref": "gxa_01m8gwyqfgmsjdrq0f",
+      "input_sha256": "c7cbe5d225c3afed9e042b040adcc4514157f0ab4b9b2314783e68b6eded29ba",
+      "status": "SUCCEEDED",
+      "admission_sha256": "b20754b2239a0b44a2ff43d07c61ee21a6db431628e29ec981e5212265591be8",
+      "completion_sha256": "0de9a2c135e7e4645bb562f9569e6c3c2c8bf5e1e97f05f415fcad92f65c0023",
+      "method": {
+        "id": "deposited-polymer-record-qc",
+        "sha256": "48543c87229777a2d87928c8b22e3f6d96ca715bd95dc6dc968c11ac67a0f24e",
+        "version": "1"
+      },
+      "portable_method_sha256": "5029962d456fd4ffaf654e096d25f1766535f741907fbef66fd3a72f7a4d3c38",
+      "output_ref": "gxa_01m8gwyr841v9namf8",
+      "output_sha256": "77f4be17636c8ea840cf487c98d0a99330393597c96e5a158c766e6d837f61b9",
+      "counts": {
+        "declared_positions": 298,
+        "observed_positions": 265,
+        "alt_positions": 25,
+        "disulfide_records": 2
+      },
+      "metric_refs": {
+        "declared_positions": "gxa_01m8gwyr841v9namf8#16a923500418",
+        "observed_positions": "gxa_01m8gwyr841v9namf8#f5fe73b44cb4",
+        "alt_positions": "gxa_01m8gwyr841v9namf8#6cf556769c93",
+        "disulfide_records": "gxa_01m8gwyr841v9namf8#4e24b4104d77"
+      }
+    }
+  ]
+}

@@ -1,0 +1,430 @@
+{
+  "5XG0": {
+    "job_id": "gxj_01m8gwykhet255x6c0",
+    "output_ref": "gxa_01m8gwym4hck1kw67y",
+    "metrics": {
+      "declared_positions": "gxa_01m8gwym4hck1kw67y#1480aa1687f2",
+      "observed_positions": "gxa_01m8gwym4hck1kw67y#562f575303d9",
+      "alt_positions": "gxa_01m8gwym4hck1kw67y#f11e435baeef",
+      "disulfide_records": "gxa_01m8gwym4hck1kw67y#0b513c4334dd"
+    },
+    "rcsb_metadata_sha256": "2025c47e337520037957907cf98887d6fb567cfca81f1b70d797ccdd49fc8e7d",
+    "rcsb_declared_modeled": [
+      804,
+      793
+    ],
+    "chains": [
+      {
+        "label_asym_id": "A",
+        "entity_id": "1",
+        "declared": 268,
+        "observed": 263,
+        "observed_label_ranges": [
+          [
+            6,
+            268
+          ]
+        ],
+        "missing_label_ranges": [
+          [
+            1,
+            5
+          ]
+        ],
+        "missing_with_unknown_scheme_auth_number": 5,
+        "model1_atom_auth_minus_label_counts": {
+          "-7": 263
+        },
+        "named_alt_sets": {}
+      },
+      {
+        "label_asym_id": "B",
+        "entity_id": "1",
+        "declared": 268,
+        "observed": 262,
+        "observed_label_ranges": [
+          [
+            7,
+            268
+          ]
+        ],
+        "missing_label_ranges": [
+          [
+            1,
+            6
+          ]
+        ],
+        "missing_with_unknown_scheme_auth_number": 6,
+        "model1_atom_auth_minus_label_counts": {
+          "-7": 262
+        },
+        "named_alt_sets": {}
+      },
+      {
+        "label_asym_id": "C",
+        "entity_id": "1",
+        "declared": 268,
+        "observed": 268,
+        "observed_label_ranges": [
+          [
+            1,
+            268
+          ]
+        ],
+        "missing_label_ranges": [],
+        "missing_with_unknown_scheme_auth_number": 0,
+        "model1_atom_auth_minus_label_counts": {
+          "-7": 268
+        },
+        "named_alt_sets": {}
+      }
+    ],
+    "disulfide_rows": [
+      {
+        "id": "disulf1",
+        "partners": [
+          [
+            "A",
+            "181",
+            "174",
+            "SG",
+            [
+              "."
+            ],
+            "1_555"
+          ],
+          [
+            "A",
+            "217",
+            "210",
+            "SG",
+            [
+              "."
+            ],
+            "1_555"
+          ]
+        ]
+      },
+      {
+        "id": "disulf2",
+        "partners": [
+          [
+            "A",
+            "251",
+            "244",
+            "SG",
+            [
+              "."
+            ],
+            "1_555"
+          ],
+          [
+            "A",
+            "267",
+            "260",
+            "SG",
+            [
+              "."
+            ],
+            "1_555"
+          ]
+        ]
+      },
+      {
+        "id": "disulf3",
+        "partners": [
+          [
+            "B",
+            "181",
+            "174",
+            "SG",
+            [
+              "."
+            ],
+            "1_555"
+          ],
+          [
+            "B",
+            "217",
+            "210",
+            "SG",
+            [
+              "."
+            ],
+            "1_555"
+          ]
+        ]
+      },
+      {
+        "id": "disulf4",
+        "partners": [
+          [
+            "B",
+            "251",
+            "244",
+            "SG",
+            [
+              "."
+            ],
+            "1_555"
+          ],
+          [
+            "B",
+            "267",
+            "260",
+            "SG",
+            [
+              "."
+            ],
+            "1_555"
+          ]
+        ]
+      },
+      {
+        "id": "disulf5",
+        "partners": [
+          [
+            "C",
+            "181",
+            "174",
+            "SG",
+            [
+              "."
+            ],
+            "1_555"
+          ],
+          [
+            "C",
+            "217",
+            "210",
+            "SG",
+            [
+              "."
+            ],
+            "1_555"
+          ]
+        ]
+      },
+      {
+        "id": "disulf6",
+        "partners": [
+          [
+            "C",
+            "251",
+            "244",
+            "SG",
+            [
+              "."
+            ],
+            "1_555"
+          ],
+          [
+            "C",
+            "267",
+            "260",
+            "SG",
+            [
+              "."
+            ],
+            "1_555"
+          ]
+        ]
+      }
+    ]
+  },
+  "5XJH": {
+    "job_id": "gxj_01m8gwynjt3qrj3vd8",
+    "output_ref": "gxa_01m8gwypb0gkmj5dm9",
+    "metrics": {
+      "declared_positions": "gxa_01m8gwypb0gkmj5dm9#7832d1567860",
+      "observed_positions": "gxa_01m8gwypb0gkmj5dm9#b4886fe09c04",
+      "alt_positions": "gxa_01m8gwypb0gkmj5dm9#5da2a837b06e",
+      "disulfide_records": "gxa_01m8gwypb0gkmj5dm9#1df24459673b"
+    },
+    "rcsb_metadata_sha256": "99e22ba3d7c7caf0b627a5b55bbb7651b7d0d5ea8ca6390821f9aeb306907451",
+    "rcsb_declared_modeled": [
+      300,
+      263
+    ],
+    "chains": [
+      {
+        "label_asym_id": "A",
+        "entity_id": "1",
+        "declared": 300,
+        "observed": 263,
+        "observed_label_ranges": [
+          [
+            18,
+            280
+          ]
+        ],
+        "missing_label_ranges": [
+          [
+            1,
+            17
+          ],
+          [
+            281,
+            300
+          ]
+        ],
+        "missing_with_unknown_scheme_auth_number": 37,
+        "model1_atom_auth_minus_label_counts": {
+          "12": 263
+        },
+        "named_alt_sets": {}
+      }
+    ],
+    "disulfide_rows": [
+      {
+        "id": "disulf1",
+        "partners": [
+          [
+            "A",
+            "191",
+            "203",
+            "SG",
+            [
+              "."
+            ],
+            "1_555"
+          ],
+          [
+            "A",
+            "227",
+            "239",
+            "SG",
+            [
+              "."
+            ],
+            "1_555"
+          ]
+        ]
+      },
+      {
+        "id": "disulf2",
+        "partners": [
+          [
+            "A",
+            "261",
+            "273",
+            "SG",
+            [
+              "."
+            ],
+            "1_555"
+          ],
+          [
+            "A",
+            "277",
+            "289",
+            "SG",
+            [
+              "."
+            ],
+            "1_555"
+          ]
+        ]
+      }
+    ]
+  },
+  "6EQE": {
+    "job_id": "gxj_01m8gwyqns6gfejxjf",
+    "output_ref": "gxa_01m8gwyr841v9namf8",
+    "metrics": {
+      "declared_positions": "gxa_01m8gwyr841v9namf8#16a923500418",
+      "observed_positions": "gxa_01m8gwyr841v9namf8#f5fe73b44cb4",
+      "alt_positions": "gxa_01m8gwyr841v9namf8#6cf556769c93",
+      "disulfide_records": "gxa_01m8gwyr841v9namf8#4e24b4104d77"
+    },
+    "rcsb_metadata_sha256": "32bf3ffcb332c852b8a011ebf4ba8815f1d625f6b1c842bc3fbd6db6612fce53",
+    "rcsb_declared_modeled": [
+      298,
+      265
+    ],
+    "chains": [
+      {
+        "label_asym_id": "A",
+        "entity_id": "1",
+        "declared": 298,
+        "observed": 265,
+        "observed_label_ranges": [
+          [
+            29,
+            293
+          ]
+        ],
+        "missing_label_ranges": [
+          [
+            1,
+            28
+          ],
+          [
+            294,
+            298
+          ]
+        ],
+        "missing_with_unknown_scheme_auth_number": 33,
+        "model1_atom_auth_minus_label_counts": {
+          "0": 265
+        },
+        "named_alt_sets": {
+          "A B": 21,
+          "A B C": 4
+        }
+      }
+    ],
+    "disulfide_rows": [
+      {
+        "id": "disulf1",
+        "partners": [
+          [
+            "A",
+            "203",
+            "203",
+            "SG",
+            [
+              "."
+            ],
+            "1_555"
+          ],
+          [
+            "A",
+            "239",
+            "239",
+            "SG",
+            [
+              "."
+            ],
+            "1_555"
+          ]
+        ]
+      },
+      {
+        "id": "disulf2",
+        "partners": [
+          [
+            "A",
+            "273",
+            "273",
+            "SG",
+            [
+              "."
+            ],
+            "1_555"
+          ],
+          [
+            "A",
+            "289",
+            "289",
+            "SG",
+            [
+              "."
+            ],
+            "1_555"
+          ]
+        ]
+      }
+    ]
+  }
+}

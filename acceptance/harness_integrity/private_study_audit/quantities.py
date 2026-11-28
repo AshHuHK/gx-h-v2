@@ -76,6 +76,59 @@ def unit_name(value):
     return value.replace("a2", "å2")
 
 
+RESIDUE = re.compile(r"(?<![A-Za-z])(?:Ala|Arg|Asn|Asp|Cys|Gln|Glu|Gly|His|Ile|Leu|Lys|Met|Phe|"
+                     r"Pro|Ser|Thr|Trp|Tyr|Val|[ARNDCQEGHILKMFPSTWYV])\s*(\d{1,4})(?!\d)", re.I)
+ATOM = re.compile(r"(?<![A-Za-z0-9])(?:C[ABGDEZH](?:[123])?|N[DEHZ][12]?|O[DEGH][12]?|SG|SD|N|C|O)(?![A-Za-z0-9])")
+
+
+def named_selection(passage, unit, public, reads, cited, seq):
+    """Interpret only explicit atom/number/chain statements. Preserve ambiguity for human review."""
+    entries = {entry for entry in re.findall(r"(?<![a-zA-Z0-9])[0-9][a-zA-Z0-9]{3}(?![a-zA-Z0-9])", passage.upper())
+               if entry + ".cif" in public}
+    chains = {c.upper() for c in re.findall(r"(?:\bchain\s+|链\s*|鏈\s*)([A-Za-z])\b", passage, re.I)}
+    if len(entries) != 1 or len(chains) != 1:
+        return None
+    entry, chain = entries.pop(), chains.pop()
+    numbering = next((v for k,v in ((r"UniProt|full.length|全[长長]","full"), (r"author|auth_seq_id|作者","author"),
+                                     (r"label_seq_id|label numbering|标签|標籤","label")) if re.search(k,passage,re.I)),None)
+    positions = [int(m.group(1)) for m in RESIDUE.finditer(passage)]
+    names = [m.group(0) for m in ATOM.finditer(passage)]
+    is_b = unit_name(unit).endswith("2")
+    if is_b and len(positions) == len(names) == 1 and re.search(r"B[ -]?(?:factor|value)|B\s*因[子素]",passage,re.I):
+        method = "mean_b"
+    elif not is_b and len(positions) == 2 and re.search(r"distance|separation|距离|距離|disul(?:f|ph)ide|二硫", passage,re.I):
+        if (len(names) == 0 and re.search(r"disul(?:f|ph)ide|二硫",passage,re.I)
+                and len(re.findall(r"(?:Cys|(?<![a-z])C)\d",passage,re.I)) == 2):
+            names = ["SG", "SG"]
+        if len(names) != 2:
+            return None
+        method = "distance"
+    else:
+        return None
+    if not numbering:
+        # Infer equivalence only when the author, label and UniProt columns all coincide for every named site.
+        sites = public[entry+".cif"]["geometry"]["resolved_sites"].get(chain,{})
+        if not all(n in sites and sites[n]["author"] == sites[n]["label"] == n for n in positions):
+            return None
+        numbering = "full"
+    if re.search(r"(?:alt(?:loc)?|model)\s+[A-Za-z0-9]|(?:model|模型)\s*[2-9]", passage, re.I):
+        return None
+    raw = public[entry+".cif"]["raw"]
+    cif = MMCIF2Dict(io.StringIO(raw.decode()))
+    if set(cif["_atom_site.pdbx_PDB_model_num"]) != {"1"}:
+        return None
+    all_alts = sorted(set(cif["_atom_site.label_alt_id"]))
+    selectors = [dict(model=1, chain=chain, numbering=numbering, positions=[n], atoms=[atom], alt_ids=all_alts)
+                 for n,atom in zip(positions,names)]
+    if any(len(atoms(raw,s)) != 1 for s in selectors):
+        return None
+    # Use the one read that includes this deposition. Exact atom/report rows are checked again before verification.
+    matching = {r["ref"] for r in reads if r["ref"] in cited and r["read"]["seq"] < seq and r["public"] == entry+".cif"}
+    return dict(entry=entry, method=method, left=selectors[0],
+                **({"right":selectors[1]} if len(selectors)==2 else {}),
+                read_ref=matching.pop() if len(matching)==1 else None)
+
+
 def measured_statements(statements, specs, public, readings, study):
     remarks = []
     for ref, fragments, cited, seq in statements:
@@ -93,6 +146,8 @@ def measured_statements(statements, specs, public, readings, study):
                             "reported": amount.group("n"), "unit": amount.group("u"), "status": "REVIEW"}
                     spec = next((item for item in specs if item.get("adopted_ref") == ref
                                  and item.get("passage") == sentence and item.get("value_index") == ordinal), None)
+                    if spec is None:
+                        spec = named_selection(sentence, amount.group("u"), public, readings, cited, seq)
                     if spec is None:
                         note["missing"] = ["specified deposition, atom selection and measurement read"]
                     else:

@@ -391,6 +391,10 @@ def deliver(conn, brief, limit):
         for route in brief["research_intents"]:
             summary = {key: route[key] for key in ("intent", "revision", "phase", "binding_state")}
             summary["question"] = _excerpt(route["question"], 100)
+            if wait := route.get("capability_wait"):
+                summary["capability"] = wait["capability"]
+            if ready := route.get("capability_ready"):
+                summary.update(catalog_status=ready["status"], ready_event=ready["event_id"])
             allowance -= _size(summary)
             if allowance < 0 or not append("research_intents", summary):
                 break

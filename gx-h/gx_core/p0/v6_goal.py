@@ -9,7 +9,7 @@ from ..artifacts import ArtifactService
 from ..domain import clock, ids, machines
 from ..errors import ArtifactHashMismatch, ArtifactNotFound, SchemaInvalid, StaleRevision, VersionImmutable
 from ..persistence import records, store
-from . import catalog_survey, harness_policy, intent, module_methods, research_dialogue, research_window
+from . import capability_wait, catalog_survey, harness_policy, intent, module_methods, research_dialogue, research_window
 
 INSTANCE_ID = "gx.v6.instance"
 ACTOR = "gx-v6"
@@ -362,7 +362,7 @@ def _events(conn, rid, after, budget_ref=None):
           (run_id=? AND (kind IN ('v6.node.settled','v6.observation.added','v6.intent.changed',
                                   'v6.claim.adopted','v6.route.revised','v6.decision.superseded','v6.prospective.opening_wait','v62.round.settled',
                                   'v62.claim.reassessed','v62.module.wake','v62.module.invalidated','v621.material.assigned',
-                                  'research.pi.feedback','research.pi.answered','research.capabilities.changed','research.catalog.updated','research.join.ready') OR
+                                  'research.pi.feedback','research.pi.answered','research.capabilities.changed','research.catalog.updated','research.capability.ready','research.join.ready') OR
           (kind='v6.node.waiting' AND json_extract(payload_json,'$.funding_scope') IS NOT NULL) OR
           (kind IN ('v62.source.extracted','v62.source.reviewed') AND json_extract(payload_json,'$.scope')='run') OR
           (kind='run.transition' AND prev_state='PAUSED' AND json_extract(payload_json,'$.action')='continue')))
@@ -411,6 +411,9 @@ def _matches(row, watches, rid):
     kind = row["kind"]
     events = {
         "research.join.ready": set(),
+        capability_wait.READY: set(),
+        catalog_survey.INVENTORY: set(),
+        "research.capabilities.changed": set(),
         research_dialogue.ANSWER: set(),
         research_dialogue.FEEDBACK: set(),
         "v6.decision.superseded": set(),
@@ -511,6 +514,10 @@ def _run_wakes(conn, rid, prior, events):
             if payload.get("needs_decision"):
                 return True
             continue
+        if row["kind"] == capability_wait.READY:
+            return True
+        if row["kind"] in (catalog_survey.INVENTORY, "research.capabilities.changed") and capability_wait.all_parked(conn, rid):
+            continue
         if row["kind"] == "v6.claim.adopted" and payload.get("decision_ref") == prior["decision_ref"]:
             continue
         if prior["survey_cursor"] is not None and row["kind"] in catalog_survey.UPDATES:
@@ -561,7 +568,7 @@ def _brief(conn, run, goal, head, events, cursor, prior):
     observations = []
     refs = [f["artifact_ref"] for f in files]
     for row in events:
-        if row["kind"] in {"v6.route.revised", "research.join.ready", research_dialogue.ANSWER, research_dialogue.FEEDBACK, "v621.material.assigned", "v6.prospective.opening_wait", catalog_survey.INVENTORY}:
+        if row["kind"] in {"v6.route.revised", "research.join.ready", research_dialogue.ANSWER, research_dialogue.FEEDBACK, "v621.material.assigned", "v6.prospective.opening_wait", catalog_survey.INVENTORY, capability_wait.READY}:
             continue  # Assignment already has an acquisition. An opening wait supplies no evidence.
         p = store.loads(row, "payload_json")
         ref = p.get("result_ref") or p.get("artifact_ref")
@@ -731,6 +738,8 @@ def _brief(conn, run, goal, head, events, cursor, prior):
         for row in events
     ]
     for change, event in zip(deltas, events):
+        if event["kind"] == capability_wait.READY:
+            change["capability_ready"] = store.loads(event, "payload_json")
         if event["kind"] == "v6.node.waiting":
             payload = store.loads(event, "payload_json")
             scope = payload["funding_scope"]
@@ -783,7 +792,7 @@ def _brief(conn, run, goal, head, events, cursor, prior):
         research_joins.attach(conn, rid, cursor, brief)
     if harness_policy.enabled(data["inputs"]) and head:
         from . import v6_routes
-        routes = v6_routes.projection(conn, rid, head, version=goal["goal_version"])
+        routes = v6_routes.projection(conn, rid, head, version=goal["goal_version"], through=cursor)
         if routes:
             brief["research_intents"] = routes
     revision = capability_views.latest(conn, rid)
@@ -1209,9 +1218,12 @@ def waiting_for(conn, rid):
         events = _events(conn, rid, prior["event_cursor"])
         watches = store.loads(prior, "receipt_json")["reconsider_when"]
         if (_run_wakes(conn, rid, prior, events) or _branch_watch_hits(conn, rid, version, events)
-                or prior["survey_cursor"] is not None and catalog_survey.inventory_changed(conn, rid)):
+                or prior["survey_cursor"] is not None and catalog_survey.inventory_changed(conn, rid) and not capability_wait.all_parked(conn, rid)):
             return {"kind": "research_event", "through_cursor": events[-1]["event_id"] if events else prior["event_cursor"],
                     "decision_ref": prior["decision_ref"], "watches": watches, "continue_with": "gx-p0 run"}
+        if waits := capability_wait.pending(conn, rid):
+            return {"kind": capability_wait.WAITING, "intents": waits, "decision_ref": prior["decision_ref"],
+                    "continue_with": "gx-p0 capabilities --refresh after installing the requested method"}
         return {
             "kind": "operator",
             "reason": "No runnable research node or decision remains. The persisted watches await new input.",

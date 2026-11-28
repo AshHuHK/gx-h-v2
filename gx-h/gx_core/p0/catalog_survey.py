@@ -66,16 +66,23 @@ def inventory_changed(conn, rid):
     return inventory(conn) != _last_inventory(conn, rid)
 
 
-def sync_inventory(conn, rid):
+def sync_inventory(conn, rid, *, refresh_waits=False):
+    from . import capability_wait
     current = inventory(conn)
     previous = _last_inventory(conn, rid)
     if current == previous:
-        return
+        return capability_wait.refresh(conn, rid) if refresh_waits else None
+    # Prepare deployment bytes outside the writer. Record the inventory and its associated
+    # wake atomically so a cold driver cannot mistake a partial refresh for a completed one.
+    if capability_wait.pending(conn, rid):
+        from . import catalog_index
+        catalog_index.installed_methods()
     with store.transaction(conn, transaction_owner="ScientificLead", operation="catalog_update", run_id=rid):
         if _last_inventory(conn, rid) == previous:
             store.append_event(conn, kind=INVENTORY, actor="GX", run_id=rid,
                                subject_kind="research_catalog_inventory", subject_id=rid,
                                payload={"digest": current, "previous_digest": previous})
+        return capability_wait.refresh(conn, rid)
 
 
 def receipt(conn, state_key):

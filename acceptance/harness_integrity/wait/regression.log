@@ -1,0 +1,7 @@
+test_cold_driver_recovers_after_interrupted_matching_refresh (acceptance.harness_integrity.wait.test_wait.WaterWait.test_cold_driver_recovers_after_interrupted_matching_refresh) ... ok
+test_wait_install_cold_resume (acceptance.harness_integrity.wait.test_wait.WaterWait.test_wait_install_cold_resume) ... ok
+
+----------------------------------------------------------------------
+Ran 2 tests in 13.519s
+
+OK

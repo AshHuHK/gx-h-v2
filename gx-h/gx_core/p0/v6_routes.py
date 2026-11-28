@@ -9,8 +9,9 @@ import json
 from ..domain import ids
 from ..errors import SchemaInvalid, ScopeDenied, StaleRevision
 from ..persistence import store
+from . import capability_wait
 
-OPERATIONS = {"open_intent", "bind_intent", "resolve_intent", "converge_intent", "reopen_intent"}
+OPERATIONS = {"open_intent", "bind_intent", "resolve_intent", "converge_intent", "reopen_intent", "wait_capability"}
 TEXT = {"type": "string", "minLength": 1}
 LIST = {"type": "array", "items": TEXT, "uniqueItems": True, "minItems": 1}
 REVISION = {"type": "integer", "minimum": 1}
@@ -34,6 +35,11 @@ def with_operations(body, *, reinterpretation=False):
         ("reopen_intent", "Reopen this route on new cited evidence or a delivered PI feedback_id.",
          ["revision"], {"revision": REVISION, "evidence_refs": LIST, "feedback_id": TEXT}),
     ]
+    if reinterpretation:
+        specifications.append(("wait_capability", "Park this route until a matching versioned method becomes available "
+                               "within this Goal's method scope. Resume the same route after the catalog change.",
+                               ["revision", "capability", "reason"],
+                               {"revision": REVISION, "capability": TEXT, "reason": TEXT}))
     for op, description, required, fields in specifications:
         if op == "reopen_intent" and reinterpretation:
             description += (" Or cite a previously visible unused original and explain the changed conclusion. "
@@ -75,6 +81,8 @@ def _module(conn, rid, goal_version, module, route_id):
 def recheck_bindings(conn, request, ops):
     for item in ops:
         spec = item["spec"]
+        if spec["op"] == "wait_capability":
+            capability_wait.prepare(conn, request["run_id"], spec)
         if spec["op"] == "bind_intent" and "module_instance_id" in spec:
             _module(conn, request["run_id"], request["goal_version"], spec["module_instance_id"], spec["intent"])
 
@@ -222,7 +230,13 @@ def compile_intents(conn, request, graph, ops, aliases):
         if op != "reopen_intent" and route["phase"] != "OPEN":
             raise SchemaInvalid("Reopen the settled route before changing it")
         rev = route["revision"] + 1
-        if op == "bind_intent":
+        if route.get("binding_state") == capability_wait.WAITING:
+            route.pop("capability_wait")
+            route["binding_state"] = "BOUND_EXECUTABLE" if route.get("binding") else "INTENT_UNBOUND"
+        if op == "wait_capability":
+            route["capability_wait"] = capability_wait.prepare(conn, request["run_id"], spec)
+            route["binding_state"] = capability_wait.WAITING
+        elif op == "bind_intent":
             if ("nodes" in spec) == ("module_instance_id" in spec):
                 raise SchemaInvalid("Select one module or a nonempty list of newly declared nodes")
             if "nodes" in spec:
@@ -287,7 +301,7 @@ def require_open(conn, rid, route_intent):
         (rid, route_intent)).fetchone()
     status = json.loads(row[0]) if row else {}
     if (status.get("goal_version") != v621_goal_scope.active(conn, rid)
-            or status.get("op") not in ("open_intent", "bind_intent", "reopen_intent")):
+            or status.get("op") not in ("open_intent", "bind_intent", "reopen_intent", "wait_capability")):
         raise ScopeDenied("This route is settled, absent or belongs to another Goal version")
 
 
@@ -306,7 +320,7 @@ def locally_bound_openings(conn, rid, operations):
             and nodes <= {node for route in routes for node in route.get("nodes", ())})
 
 
-def projection(conn, rid, head=None, *, version=None):
+def projection(conn, rid, head=None, *, version=None, through=None):
     if head is None:
         row = conn.execute("SELECT graph_json FROM v6_graph_versions WHERE run_id=? ORDER BY version DESC LIMIT 1",
                            (rid,)).fetchone()
@@ -321,6 +335,10 @@ def projection(conn, rid, head=None, *, version=None):
         return []
     for route in intents.values():
         route["executions"] = []
+        if route.get("binding_state") == capability_wait.WAITING:
+            if ready := capability_wait.receipt(conn, rid, route, through=through):
+                route["capability_ready"] = ready
+                route["binding_state"] = "CAPABILITY_AVAILABLE"
     # Jobs keep their original graph version and route pin after a rebind. Do not
     # include scoped workers' private Job results in the Run Lead's projection.
     for node in conn.execute("""SELECT node_id,version,job_id,status,result_ref,spec_json FROM v6_nodes

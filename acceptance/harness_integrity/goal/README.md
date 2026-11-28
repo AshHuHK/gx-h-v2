@@ -35,6 +35,9 @@ The local sensor test measured two valid voltage pairs from the target recording
 
 ## Verification
 
+- For a PI minimum over unique entities produced by multiple Jobs, the opening Lead can use the measurement ID `gx.cohort.unique_entities_generated` and unit `entities`. The named output must be a typed `generated_cohort` output of an applicable producer. Its method and inputs identify an executable route for the close reminder. The count uses the union of identities in all generating batches released to the Lead in this Run. An unreadable batch yields a lower bound from the readable batches. The ordinary one-reminder policy still applies.
+- Two independent instrument Jobs issued 30 channels each, with six in common. The Lead bound the two PI minima, 51 and 55, on the very first catalog call. Following a formatting edit, GX credited 54 distinct channels and returned one outstanding channel for the 55-channel requirement. The next close committed. [First-turn aggregate receipt](cohort-count.json) · [Public-entry regression](test_cohort_count.py)
+- Before the fixes, editing a named obligation's formatting dropped its count, and a cross-Job count could close with one unit missing without showing the Lead a reminder. The repaired version passed all 28 Goal and count tests and all 18 cohort and closeout tests. [Named-count failure](named-count-before.log) · [Cross-Job failure](cohort-count-before.log) · [Goal and count tests](cohort-count-goal-suite.log) · [Cohort and closeout tests](cohort-count-affected.log)
 - The initial candidate rejected the public count argument. A subsequent interleaving reproduced a close committing against an obsolete binding. Separate tests reproduced part of a larger numeral being accepted as a PI minimum. [Entry failure](count-before.log) · [Interleaving failure](count-interleaving-first.log) · [Numeric-token failures](count-token-first.log)
 - [15/15 measured-count tests passed](count-final.log), using public CLI admission, a private installation of the existing sensor worker with its integer output declaration, and genuine local CPU Jobs. These cover exact, partial, unrelated and damaged results, explicit PI wording, infeasible measurement, concurrency and combined reminders.
 - [11/11 Goal revision tests passed](quantity-affected.log), including selective withdrawal, first-turn delivery, two prepared closes, restarts and unchanged Goal, decision, context and event rows on reopening genuine closed `gx.harness/2` and `gx.harness/3` Runs.
@@ -48,5 +51,6 @@ PYTHONPATH=.:gx-h:gx-h/tests:acceptance/v62a \
 python -B -m unittest -v \
   acceptance.harness_integrity.goal.test_pi_requirements \
   acceptance.harness_integrity.goal.test_goal_carry \
-  acceptance.harness_integrity.goal.test_count_progress
+  acceptance.harness_integrity.goal.test_count_progress \
+  acceptance.harness_integrity.goal.test_cohort_count
 ```

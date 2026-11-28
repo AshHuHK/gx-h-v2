@@ -1,0 +1,94 @@
+{
+  "run_id": "gxr_01m8h19e2xt1c6txts",
+  "first_turn": "turn-gxl_01m8h19e9nv2pepspn",
+  "opening_bindings": {
+    "status": "recorded",
+    "bindings": [
+      {
+        "id": "quantity_61ec6c0d02c0d29db60935886da19a46",
+        "measurement": {
+          "capability": "channel-plan@1",
+          "inputs": [
+            "gxa_01m8h19e372z5km94y"
+          ],
+          "metric_id": "gx.cohort.unique_entities_generated",
+          "output_name": "channels.json",
+          "parameters": {},
+          "unit": "entities"
+        },
+        "minimum": 51,
+        "quantity_text": "51",
+        "quote": "Require at least 51 distinct instrument channels.",
+        "source_version": 1
+      },
+      {
+        "id": "quantity_a628ad9cb23d87595ba12dc31fee734b",
+        "measurement": {
+          "capability": "channel-plan@1",
+          "inputs": [
+            "gxa_01m8h19e372z5km94y"
+          ],
+          "metric_id": "gx.cohort.unique_entities_generated",
+          "output_name": "channels.json",
+          "parameters": {},
+          "unit": "entities"
+        },
+        "minimum": 55,
+        "quantity_text": "55",
+        "quote": "Aim for at least 55 distinct instrument channels.",
+        "source_version": 1
+      }
+    ],
+    "interpretation": "count_declared_by_lead",
+    "last_interpreted_goal_version": 1
+  },
+  "generation_batches": [
+    {
+      "artifact_ref": "gxa_01m8h19etbewfp1d9n",
+      "sha256": "bb8eadff0ba0fd71b98e9235ab62e96f1655b33ea36868e7b16e994db92e0e6f",
+      "output_name": "channels.json",
+      "kind": "generated_cohort",
+      "nature": "analysis"
+    },
+    {
+      "artifact_ref": "gxa_01m8h19eyj0f5wk1na",
+      "sha256": "3a98c56fecefa948fa49cc6c72e2e574ece0a94deff97a1901713d6aa6494e5f",
+      "output_name": "channels.json",
+      "kind": "generated_cohort",
+      "nature": "analysis"
+    }
+  ],
+  "close_advice": {
+    "question": "goal",
+    "question_id": "q_6b1ee37a192ec13ee735f99e1ca721ab",
+    "goal_version": 2,
+    "quantitative_commitments": [
+      {
+        "id": "quantity_a628ad9cb23d87595ba12dc31fee734b",
+        "quote": "Aim for at least 55 distinct instrument channels.",
+        "minimum": 55,
+        "observed": 54,
+        "measurement_status": "verified",
+        "remaining": 1,
+        "unit": "entities",
+        "metric_id": "gx.cohort.unique_entities_generated",
+        "output_name": "channels.json",
+        "capability": "channel-plan@1",
+        "evidence": [
+          "gxa_01m8h19etbewfp1d9n",
+          "gxa_01m8h19eyj0f5wk1na"
+        ],
+        "inputs": [
+          "gxa_01m8h19e372z5km94y"
+        ]
+      }
+    ],
+    "materials": [],
+    "outcome": "pi_commitments_available",
+    "material_count": 0,
+    "event_id": 75,
+    "commitment_count": 1,
+    "next": "Review the missing count and its evidence. Choose further work, or close with the scientific reason and remaining limitations."
+  },
+  "accepted_close": "gxa_9180037cb8a56e86e2dfa64a8b763eb8aa3da1e6f38fb2969144751ab78c9235"
+}

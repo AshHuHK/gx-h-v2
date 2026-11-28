@@ -5,12 +5,33 @@ import json
 from adapters.scientific.cohort_identity import canonical_member
 from adapters.scientific.cohort_records import INPUT_SCHEMA, OUTPUT_SCHEMA, normalize_batch, SCIENTIFIC, TECHNICAL
 from ..artifacts import ArtifactService
-from ..errors import SchemaInvalid
+from ..errors import GxError, SchemaInvalid
 from . import manifest, v621_metrics, v62_outputs
 from .cohort_outcomes import CohortOutcomes
 
 
 BATCH_KINDS = ("candidate_cohort", "generated_cohort", "cohort_disposition")
+
+
+def _job_batches(conn, run_id, job, assets, *, kinds=BATCH_KINDS, visible=None):
+    receipt = manifest.read_manifest(conn, job)
+    outputs = v62_outputs.recorded_outputs(conn, run_id, job, check_publications=True, record=receipt)
+    for output in outputs[0] if outputs else ():
+        if output["kind"] not in kinds or (visible is not None and output["artifact_ref"] not in visible):
+            continue
+        if output.get("runner_sha256") != output["sha256"]:
+            raise SchemaInvalid("A cohort batch requires a named Job output with a matching runner digest")
+        raw = assets.read_bytes(output["artifact_ref"], expected_sha256=output["sha256"])
+        try:
+            batch = normalize_batch(json.loads(raw), canonical_member, published=True)
+        except ValueError as exc:
+            raise SchemaInvalid(f"Invalid candidate cohort batch {output['artifact_ref']}: {exc}") from exc
+        pin = {name: output[name] for name in ("artifact_ref", "output_name", "nature", "sha256", "source_inputs")}
+        if output["kind"] != "candidate_cohort":
+            pin["kind"] = output["kind"]
+        pin.update(job_id=job, route=batch["route"], stage=batch["stage"],
+                   capability=receipt["admission"]["capability"], owner=receipt["admission"]["owner"])
+        yield pin, batch["records"]
 
 
 def _batches(conn, run_id, *, publication_order):
@@ -24,29 +45,28 @@ def _batches(conn, run_id, *, publication_order):
     else:
         query = """SELECT DISTINCT job_id FROM artifacts WHERE run_id=? AND kind IN (?,?,?)
             AND origin='JOB_OUTPUT' AND published=1 ORDER BY job_id"""
-    jobs = conn.execute(query, (run_id, *BATCH_KINDS))
     assets = ArtifactService(conn)
+    for (job,) in conn.execute(query, (run_id, *BATCH_KINDS)):
+        yield from _job_batches(conn, run_id, job, assets)
+
+
+def generated_progress(conn, run_id, visible):
+    """Count verified members from generating batches visible in this Lead's delivered context."""
+    jobs = conn.execute("""SELECT DISTINCT job_id FROM artifacts WHERE run_id=? AND kind='generated_cohort'
+        AND origin='JOB_OUTPUT' AND published=1 AND artifact_ref IN (SELECT value FROM json_each(?))
+        ORDER BY job_id""", (run_id, json.dumps(sorted(visible))))
+    outcomes = CohortOutcomes(None, (), False)
+    assets = ArtifactService(conn)
+    refs, unreadable = [], []
     for (job,) in jobs:
-        receipt = manifest.read_manifest(conn, job)
-        outputs = v62_outputs.recorded_outputs(conn, run_id, job, check_publications=True, record=receipt)
-        if not outputs:
-            continue
-        for output in outputs[0]:
-            if output["kind"] not in BATCH_KINDS:
-                continue
-            if output.get("runner_sha256") != output["sha256"]:
-                raise SchemaInvalid("A cohort batch requires a named Job output with a matching runner digest")
-            raw = assets.read_bytes(output["artifact_ref"], expected_sha256=output["sha256"])
-            try:
-                batch = normalize_batch(json.loads(raw), canonical_member, published=True)
-            except ValueError as exc:
-                raise SchemaInvalid(f"Invalid candidate cohort batch {output['artifact_ref']}: {exc}") from exc
-            pin = {name: output[name] for name in ("artifact_ref", "output_name", "nature", "sha256", "source_inputs")}
-            if output["kind"] != "candidate_cohort":
-                pin["kind"] = output["kind"]
-            pin.update(job_id=job, route=batch["route"], stage=batch["stage"],
-                       capability=receipt["admission"]["capability"], owner=receipt["admission"]["owner"])
-            yield pin, batch["records"]
+        try:
+            for pin, rows in _job_batches(conn, run_id, job, assets, kinds=("generated_cohort",), visible=visible):
+                if pin["nature"] in ("analysis", "model_prediction"):
+                    outcomes.record_batch(pin, rows)
+                    refs.append(pin["artifact_ref"])
+        except (GxError, OSError, ValueError):
+            unreadable.append(job)
+    return len(outcomes.generated), refs, unreadable
 
 
 def _scoped_metrics(admission):

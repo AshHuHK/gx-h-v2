@@ -7,12 +7,24 @@ from adapters.scientific.cohort_records import INPUT_SCHEMA, OUTPUT_SCHEMA, norm
 from ..artifacts import ArtifactService
 from ..errors import SchemaInvalid
 from . import manifest, v621_metrics, v62_outputs
+from .cohort_outcomes import CohortOutcomes
 
 
-def _batches(conn, run_id):
+BATCH_KINDS = ("candidate_cohort", "generated_cohort", "cohort_disposition")
+
+
+def _batches(conn, run_id, *, publication_order):
     # Discover only typed Job artifacts; membership comes from the sealed scientific outputs.
-    jobs = conn.execute("""SELECT DISTINCT job_id FROM artifacts WHERE run_id=?
-        AND kind='candidate_cohort' AND origin='JOB_OUTPUT' AND published=1 ORDER BY job_id""", (run_id,))
+    if publication_order:
+        # A downstream Job can consume only an already published batch.
+        query = """SELECT a.job_id FROM artifacts a LEFT JOIN events e ON e.run_id=a.run_id
+            AND e.subject_kind='artifact' AND e.subject_id=a.artifact_ref AND e.kind='artifact.published'
+            WHERE a.run_id=? AND a.kind IN (?,?,?) AND a.origin='JOB_OUTPUT' AND a.published=1
+            GROUP BY a.job_id ORDER BY MIN(e.event_id),a.job_id"""
+    else:
+        query = """SELECT DISTINCT job_id FROM artifacts WHERE run_id=? AND kind IN (?,?,?)
+            AND origin='JOB_OUTPUT' AND published=1 ORDER BY job_id"""
+    jobs = conn.execute(query, (run_id, *BATCH_KINDS))
     assets = ArtifactService(conn)
     for (job,) in jobs:
         receipt = manifest.read_manifest(conn, job)
@@ -20,7 +32,7 @@ def _batches(conn, run_id):
         if not outputs:
             continue
         for output in outputs[0]:
-            if output["kind"] != "candidate_cohort":
+            if output["kind"] not in BATCH_KINDS:
                 continue
             if output.get("runner_sha256") != output["sha256"]:
                 raise SchemaInvalid("A cohort batch requires a named Job output with a matching runner digest")
@@ -30,6 +42,8 @@ def _batches(conn, run_id):
             except ValueError as exc:
                 raise SchemaInvalid(f"Invalid candidate cohort batch {output['artifact_ref']}: {exc}") from exc
             pin = {name: output[name] for name in ("artifact_ref", "output_name", "nature", "sha256", "source_inputs")}
+            if output["kind"] != "candidate_cohort":
+                pin["kind"] = output["kind"]
             pin.update(job_id=job, route=batch["route"], stage=batch["stage"],
                        capability=receipt["admission"]["capability"], owner=receipt["admission"]["owner"])
             yield pin, batch["records"]
@@ -52,12 +66,13 @@ def _failed_jobs(conn, run_id):
         WHERE j.run_id=? AND j.status IN ('FAILED','CANCELLED') AND (
           json_type(m.admission_json,'$.parameters.cohort_stage')='text' OR EXISTS (
             SELECT 1 FROM json_each(m.admission_json,'$.output_declarations') d
-            WHERE json_extract(d.value,'$.kind')='file:candidate_cohort')) ORDER BY j.job_id""", (run_id,))
+            WHERE substr(json_extract(d.value,'$.kind'), instr(json_extract(d.value,'$.kind'), ':') + 1) IN (?,?,?)))
+            ORDER BY j.job_id""", (run_id, *BATCH_KINDS))
     failures = []
     for (job,) in rows:
         receipt = manifest.read_manifest(conn, job)
         admission, completed = receipt["admission"], receipt["completion"]
-        typed_batch = any(d["kind"] == "file:candidate_cohort" for d in admission.get("output_declarations", ()))
+        typed_batch = any(d["kind"].split(":")[-1] in BATCH_KINDS for d in admission.get("output_declarations", ()))
         if completed and (typed_batch or _scoped_metrics(admission)):
             failures.append({"job_id": job, "status": completed["status"], "failure": completed["failure"],
                              "stage": admission["parameters"].get("cohort_stage"),
@@ -129,7 +144,7 @@ def _matched_input(assets, records, metric):
     return None
 
 
-def _measured(conn, run_id, stages, details):
+def _measured(conn, run_id, stages, details, outcomes):
     """A row counts only when the numeric endpoint and its exact input record can both be read."""
     assets = ArtifactService(conn)
     inputs = {}
@@ -149,6 +164,8 @@ def _measured(conn, run_id, stages, details):
             excluded.append({**source, "reason": "record and member key do not match the pinned cohort input"})
             continue
         scope = metric["scope"]
+        if outcomes is not None:
+            outcomes.record_measurement(stage, scope["member_key"], pin["artifact_ref"])
         all_keys.add(scope["member_key"])
         by_stage[stage].add(scope["member_key"])
         metric_count += 1
@@ -165,25 +182,30 @@ def _measured(conn, run_id, stages, details):
     return result
 
 
-def report(conn, run_id, *, stages=(), include_members=True):
+def report(conn, run_id, *, stages=(), include_members=True, filter_stage=None):
     """Read the reported and measured sets at the same database snapshot."""
     if conn.in_transaction:
-        return _report(conn, run_id, stages, include_members)
+        return _report(conn, run_id, stages, include_members, filter_stage)
     conn.execute("BEGIN")
     try:
-        return _report(conn, run_id, stages, include_members)
+        return _report(conn, run_id, stages, include_members, filter_stage)
     finally:
         conn.rollback()
 
 
-def _report(conn, run_id, stages, include_members):
+def _report(conn, run_id, stages, include_members, filter_stage):
+    if filter_stage is not None and (not isinstance(filter_stage, str) or not filter_stage.strip()):
+        raise SchemaInvalid("Name the cohort filter stage to project")
     requested = list(dict.fromkeys(stages))
     stage_sets = defaultdict(_memberships)
     route_sets = defaultdict(_memberships)
     total = _memberships()
     members = {}
     batches = []
-    for pin, records in _batches(conn, run_id):
+    outcomes = CohortOutcomes(filter_stage, requested, include_members) if filter_stage is not None else None
+    for pin, records in _batches(conn, run_id, publication_order=outcomes is not None):
+        if outcomes is not None:
+            outcomes.record_batch(pin, records)
         stage, route = stage_sets[pin["stage"]], route_sets[pin["route"]]
         batches.append({**pin, "record_count": len(records)})
         for row in records:
@@ -202,6 +224,9 @@ def _report(conn, run_id, stages, include_members):
                                                requested, total["keys"])}
     if include_members:
         reported["members"] = [members[key] for key in sorted(members)]
-    return {"schema": "gx.candidate-cohort-report/2", "run_id": run_id, "batches": batches,
-            "failed_jobs": _failed_jobs(conn, run_id), "reported": reported,
-            "measured": _measured(conn, run_id, requested, include_members)}
+    result = {"schema": "gx.candidate-cohort-report/2", "run_id": run_id, "batches": batches,
+              "failed_jobs": _failed_jobs(conn, run_id), "reported": reported,
+              "measured": _measured(conn, run_id, requested, include_members, outcomes)}
+    if outcomes is not None:
+        result["outcomes"] = outcomes.result()
+    return result

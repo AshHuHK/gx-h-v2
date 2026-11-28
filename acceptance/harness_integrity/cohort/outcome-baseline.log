@@ -1,0 +1,15 @@
+test_independent_origins_and_non_nested_measured_sets (acceptance.harness_integrity.cohort.test_outcomes.CohortOutcomes.test_independent_origins_and_non_nested_measured_sets) ... ERROR
+
+======================================================================
+ERROR: test_independent_origins_and_non_nested_measured_sets (acceptance.harness_integrity.cohort.test_outcomes.CohortOutcomes.test_independent_origins_and_non_nested_measured_sets)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/tmp/gx-kernel-audit-930bde1/acceptance/harness_integrity/cohort/test_outcomes.py", line 67, in test_independent_origins_and_non_nested_measured_sets
+    result = candidate_cohort.report(study.conn, run_id, filter_stage="calibration", stages=["signed", "absolute"])
+             ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+TypeError: report() got an unexpected keyword argument 'filter_stage'
+
+----------------------------------------------------------------------
+Ran 1 test in 2.733s
+
+FAILED (errors=1)

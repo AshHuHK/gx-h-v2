@@ -19,15 +19,18 @@ def main(batch_path, sample_path, stage, destination):
     batch = json.loads(raw)
     with Path(sample_path).open(newline="") as stream:
         samples = list(csv.DictReader(stream))
-    wanted = {"signed": (0, 1, 2, 3), "absolute": (1, 2, 3, 0)}[stage]
-    entities = {row["record_id"]: fixture_key(row["member"]) for row in batch["records"]}
+    selections = Path(__file__).with_name("stage_modes.json")
+    mode = json.loads(selections.read_bytes())[stage] if selections.is_file() else stage
+    wanted = {"signed": (0, 1, 2, 3), "absolute": (1, 2, 3, 0)}[mode]
+    ids = {f"sample-{index + 1}" for index in wanted} | {"sample-5"}
+    entities = {row["record_id"]: fixture_key(row["member"]) for row in batch["records"] if row["record_id"] in ids}
     metrics = []
     for slot, index in enumerate(wanted):
         record_id = f"sample-{index + 1}"
         sample = samples[index]
         error = float(sample["reading_mV"]) - float(sample["reference_mV"])
         row = {"record_id": record_id, "member_key": entities[record_id],
-               "error": error if stage == "signed" else abs(error)}
+               "error": error if mode == "signed" else abs(error)}
         if slot == 2:
             # The numeric measurement exists, but this participant belongs to a different source row.
             row["member_key"] = entities["sample-5"]

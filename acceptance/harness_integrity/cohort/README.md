@@ -43,7 +43,30 @@ The `gx.candidate-cohort-report/2` document places supplied labels in `reported`
 A credited observation comes from a successfully completed Job with an `analysis` or `observed` named output. Its frozen metric declaration identifies the numeric endpoint and scope fields `input_sha256`, `record_id`, `member_key` and `cohort_stage`. The stage must agree with the Job's admitted parameter. The numeric reader must produce a verified metric, the runner and publication digests must agree, and GX must find the same record ID and canonical member key in the exact bound input bytes. The original input may be an archive batch or a normalized upstream cohort output. Each row with a missing metric or mismatched identity adds zero to the measured denominator. With `--members`, the report identifies each admitted observation, its value and unit, the exact Job, method and source pins, and the reason for each exclusion.
 
 
+### Generated entities and stage outcomes
+
+Pass the filter stage and each desired evaluation stage to the existing retrospective report.
+
+~~~sh
+bin/gx-p0 cohort --state STATE --run-id RUN --filter-stage calibration \
+  --stage signed --stage absolute --members
+~~~
+
+The installed producer declares a named batch output using the same normalized record format.
+
+| Output kind | Meaning |
+| --- | --- |
+| `file:generated_cohort` | An analysis or model-prediction Job created the descriptors. Successful records establish the originating members and routes. |
+| `file:cohort_disposition` | An analysis or observation Job applied a selection rule to members of an upstream batch. A positive decision records a pass at that stage and a negative decision records elimination there. |
+| `file:candidate_cohort` | An archive of supplied records. Its rows retain their original status labels in `reported`. A handoff can carry existing generated identities through its bound source batches. |
+
+The `outcomes` section counts each canonical identity once per set. It gives the generation union, passes at the requested filter, each selected evaluation, their intersection, technical failures and scientific eliminations. The `evaluation_stages` map identifies the count field for each supplied stage name. An evaluation requires a verified numeric row traced through its exact input artifact to a generated member. Distinct input archives have separate provenance even when they contain the same identity. A report can include a member in several outcomes when independent computations reached different results. Whole-Job failures with unknown member outcomes retain their Job-level receipts.
+
+With `--members`, each outcome has the exact member keys and `provenance_routes` retains every generating row with its producing Job, graph owner and batch reference. The read-only report queries the existing publications in one snapshot.
+
 ## Verification
+
+Two local instrument-planning Jobs emitted 81 synthetic rows across two independent branches. The report recovered 59 identities and all 81 origins. It counted 24 filter passes, two completions at each requested evaluation, one in their intersection, eight explicit technical failures and 25 scientific eliminations. The two evaluation labels in this test name signed and absolute voltage calculations. A separate archive carried two of the same keys through a third calculation and retained its own provenance. A fresh CLI process reproduced the result. The original 6BEN deposit control and its closure-stripped copy were replayed separately from the synthetic Run. [Stress receipt](outcome-stress-summary.json) · [Complete receipt](outcome-stress.json.gz) · [First failure](outcome-baseline.log) · [Cohort tests](outcome-tests.log) · [Affected tests](outcome-affected.log)
 
 The [baseline](baseline-tests.log) failed at normal Goal admission because the provider was unavailable. The first implementation [failed package validation](provider-first.log). The installed accounting method then ran through the normal Goal and real local CPU Job path. The fixture uses artificial descriptors labeled from archived sensor-calibration voltages. It supplied five rows from two routes. Both stages contained two distinct keys, with one common key and three in their union. The native callback replay, reopened store and separate CLI process preserved both Job IDs and the full report. The malformed batch failed its Job and contributed zero negative findings. [Job tests](jobs.log) · [Run receipt](jobs-receipt.json)
 

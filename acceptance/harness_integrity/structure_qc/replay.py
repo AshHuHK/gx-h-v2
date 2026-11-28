@@ -11,7 +11,6 @@ import tempfile
 
 ROOT = Path(__file__).resolve().parents[3]
 sys.path[:0] = [str(ROOT), str(ROOT / "gx-h")]
-from acceptance.harness_integrity.structure_qc.oracle import observations
 from acceptance.v62a.interleavings_fixture import Scenario, draft
 from gx_core.artifacts import ArtifactService
 from gx_core.domain import ids
@@ -123,6 +122,8 @@ def run_case(base, entry, method, question, oracle):
 
 
 def main():
+    from acceptance.harness_integrity.structure_qc.oracle import observations
+
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--receipt", type=Path, required=True)
     args = parser.parse_args()

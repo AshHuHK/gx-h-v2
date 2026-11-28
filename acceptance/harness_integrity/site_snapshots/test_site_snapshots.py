@@ -189,3 +189,25 @@ class SiteSnapshots(unittest.TestCase):
         self.assertEqual([row["status"] for row in rows], ["SUCCEEDED", "SUCCEEDED"])
         after, = self.s.conn.execute("SELECT identity_json FROM v6_job_attempts WHERE node_id=?", (old,)).fetchone()
         self.assertEqual(before, after)
+
+    def test_recovered_created_job_releases_hold_if_snapshot_changed_before_first_launch(self):
+        self.declare()
+        _, (node,) = self.seats(1)
+        with patch.object(JobService, "_start", side_effect=InterruptedError("driver stopped after admission")), \
+                self.assertRaises(InterruptedError):
+            self.dispatch(self.s.conn, node)
+        job, status = self.s.conn.execute("SELECT job_id,status FROM jobs").fetchone()
+        self.assertEqual(status, "CREATED")
+        changed = self.file.with_suffix(".new")
+        changed.write_bytes(b"truncated while the driver was stopped")
+        os.replace(changed, self.file)
+        with closing(store.open_store(self.s.state / "gx.db")) as cold, \
+                patch.object(executor, "launch", wraps=executor.launch) as launch:
+            try:
+                self.dispatch(cold, node)
+            except GxError as exc:
+                self.assertIn("snapshot", exc.message.lower())
+            self.assertEqual(JobService(cold).wait(job, 15)["status"], "FAILED")
+            self.assertEqual(launch.call_count, 0)
+            hold, = cold.execute("SELECT status FROM budget_reservations WHERE subject_kind='job'").fetchone()
+            self.assertEqual(hold, "RELEASED")

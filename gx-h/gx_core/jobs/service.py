@@ -1100,6 +1100,7 @@ class JobService:
             request = intent["request"]
             # A CREATED Job may be resumed after process death or waiting for resources.
             # Verify immutable bytes outside the writer before starting its first process.
+            admission = execution_manifest.prepare_launch(conn, job_id)
             gate_proof = v62_evidence.prepare_dispatch(conn, request)
             with store.transaction(
                 conn, transaction_owner="JobService", operation="begin_submission", run_id=row["run_id"],
@@ -1112,7 +1113,7 @@ class JobService:
                     from ..p0 import v6_jobs
                     v62_evidence.fence_dispatch(txn, request, gate_proof)
                     v6_jobs.fence_launch(txn, request, job_id)
-                execution_manifest.check_launch(txn, job_id)
+                execution_manifest.check_launch(txn, job_id, admission)
                 store.transition(txn, machine=MACHINE, subject_id=job_id, to_state=SUBMITTING,
                                  actor=self.actor, bump=False, evidence_level="EXECUTION_OBSERVED",
                                  reason="intent persisted; starting the runner",
@@ -1120,7 +1121,7 @@ class JobService:
                                                 "observed_at": clock.now_iso()})
         except SchemaInvalid as exc:
             reason = exc.details.get("reason")
-            if reason not in ("current_intent", "superseded_attempt"):
+            if reason not in ("current_intent", "superseded_attempt", "external_data_changed"):
                 raise
             self._fail_unstarted(row, exc.message, failure_class="input_or_format", because=reason)
             raise self._named(exc, job_id) from None

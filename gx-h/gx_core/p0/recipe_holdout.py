@@ -102,6 +102,11 @@ def _brief_exposures(conn, rid):
     from hashlib import sha256
     from . import v6_native
 
+    def topic_sources(entries):
+        for entry in entries:
+            if entry.get("interpretation") or entry.get("question"):
+                yield from entry.get("original_source_refs", entry.get("source_refs", ()))
+
     def contents(packet):
         for obs in packet.get("observations", ()):
             if "observation" in obs or obs.get("verified_metrics") or obs.get("endpoint_rows"):
@@ -109,6 +114,11 @@ def _brief_exposures(conn, rid):
         for report in packet.get("module_reports", ()):
             if any(report.get(k) for k in ("findings", "counterevidence", "researcher_message", "endpoint_rows", "verified_metrics")):
                 yield report.get("report_ref")
+        yield from topic_sources(packet.get("research_topic_findings", ()))
+        for page in packet.get("research_topics", ()):
+            yield from topic_sources(page["entries"])
+        if "topic" in packet:
+            yield from topic_sources(packet.get("entries", ()))
 
     # A material ID in an opening brief is merely a locator. An acknowledged
     # packet carrying the observation itself is a disclosure, even without a read call.
@@ -121,7 +131,7 @@ def _brief_exposures(conn, rid):
     for body, in conn.execute("""SELECT c.result_json FROM p0_roots r JOIN p0_v6_native_calls n USING(thread_id)
             JOIN p0_root_calls c USING(thread_id,turn_id,call_id) LEFT JOIN artifacts a ON
                a.artifact_ref=json_extract(n.request_json,'$.arguments.ref') AND a.run_id=r.run_id
-            WHERE r.run_id=? AND (json_extract(n.request_json,'$.tool')='gx_task_context' OR
+            WHERE r.run_id=? AND (json_extract(n.request_json,'$.tool') IN ('gx_task_context','gx_send_research_hint') OR
                (json_extract(n.request_json,'$.tool')='gx_read_artifact' AND a.kind='research_brief'
                 AND json_type(n.request_json,'$.arguments.offset') IS NULL))""", (rid,)):
         packet = json.loads(body)

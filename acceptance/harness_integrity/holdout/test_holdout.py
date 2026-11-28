@@ -12,8 +12,8 @@ import unittest
 from acceptance.harness_final.macro import test_portable_stages as stages
 from acceptance.harness_refactor.macro import test_macro_recipe as macro
 from acceptance.v62a.interleavings_fixture import Scenario, draft
-from gx_core.errors import SchemaInvalid
-from gx_core.p0 import v6_recipes
+from gx_core.errors import SchemaInvalid, ScopeDenied
+from gx_core.p0 import v6_native, v6_recipes
 
 
 def station_branch():
@@ -89,10 +89,10 @@ class RainfallHoldout(unittest.TestCase):
         s.next_actor("run")
         return nodes
 
-    def open_reviewer(self, s, ref, slot):
+    def open_reviewer(self, s, ref, slot, *, extra_tools=()):
         request = dict(module_id="ad_hoc", module_version="1", operation_key=slot, round=1,
                        focus="Inspect this station record.", expected_delivery="Describe the applicable observation.",
-                       input_refs=[ref], capabilities=[], tools=["gx_read_artifact", "gx_submit_module_report"],
+                       input_refs=[ref], capabilities=[], tools=["gx_read_artifact", "gx_submit_module_report", *extra_tools],
                        sub_budget={"api_calls": 2, "tokens": 2000, "worker_tasks": 2})
         opened = s.call(s.lead, "gx_open_module", request, "open-"+slot)
         selection = dict(slot=slot, module_instance_id=opened["module_instance_id"], question=request["focus"],
@@ -275,3 +275,99 @@ class RainfallHoldout(unittest.TestCase):
                 self.open_reviewer(s, s.materials[1], key)
             self.assertEqual(s.rows("SELECT module_instance_id FROM v62_modules WHERE run_id=?", s.run_id), [])
             self.assertEqual(s.rows("SELECT job_id FROM jobs WHERE run_id=?", s.run_id), [])
+
+    def check_held_topic(self, access):
+        saved = self.clean_recipe()
+        topic = "station-window"
+        interpretation = "Gauge B records 88 litres during its 62-minute sampling interval."
+        rid = self.start(access)
+        with self.study(rid) as s:
+            args = self.request(s, saved)
+            dev, held = s.materials
+            source_digest = s.rows("SELECT sha256 FROM artifacts WHERE artifact_ref=?", held)[0]["sha256"]
+
+            def grade(key):
+                return s.call(s.lead, "gx_instantiate_recipe", args, key)["evaluation"]
+
+            def reader(ref, slot):
+                opened, _ = self.open_reviewer(s, ref, slot, extra_tools=("gx_task_context",))
+                return s.bind(opened["task_id"])
+
+            def hint(actor, action, key, **fields):
+                return s.call(actor, "gx_send_research_hint",
+                              dict(action=action, topic=topic, operation_key=key, **fields), key)
+
+            self.assertEqual(grade("baseline")["classification"], "confirmatory")
+            author = reader(held, "archive-reader")
+            ordinary = reader(dev, "prediction")
+            allowed = reader(held, "independent-reader")
+            self.assertEqual(hint(ordinary, "subscribe", "before-publication")["entries"], [])
+            if access == "context":
+                self.assertEqual(hint(allowed, "subscribe", "initial")["entries"], [])
+            bare_ref = hint(author, "publish", "locator", source_refs=[held])
+            locator, = hint(allowed, "history", "see-locator", parent_hint_ids=[bare_ref["hint_id"]])["entries"]
+            self.assertEqual(locator["original_source_refs"], [held])
+            self.assertIsNone(locator["interpretation"])
+            self.assertIsNone(locator["question"])
+            citation = {"parent_hint_ids": [bare_ref["hint_id"]]} if access == "history" else {"source_refs": [held]}
+            published = hint(author, "publish", "post", interpretation=interpretation, **citation)
+            hidden = s.call(ordinary, "gx_task_context", {}, "ordinary-context")
+            self.assertEqual(hidden["research_topics"][0]["entries"], [])
+            self.assertNotIn(topic, hidden["available_research_topics"])
+            for secret in (interpretation, held, source_digest, published["hint_id"]):
+                self.assertNotIn(secret, json.dumps(hidden))
+            with self.assertRaises(ScopeDenied):
+                hint(ordinary, "history", "inaccessible-history", parent_hint_ids=[published["hint_id"]])
+            self.assertEqual(grade("before-delivery")["classification"], "confirmatory")
+            if access == "lead-preview":
+                entries = s.call(s.lead, "gx_task_context", {"research_topic": topic},
+                                 "lead-topic-preview")["research_topic_findings"]
+            elif access == "lead-brief":
+                self.review(s, dev, "clock-review")
+                root, = s.rows("SELECT * FROM p0_roots WHERE thread_id=?", s.lead.thread)
+                delivered, _ = v6_native.acknowledged_brief(s.conn, root, s.lead.turn)
+                entries = delivered["research_topic_findings"]
+            elif access == "context":
+                entries = s.call(allowed, "gx_task_context", {}, "read-page")["research_topics"][0]["entries"]
+            elif access == "history":
+                entries = hint(allowed, "history", "read-history", parent_hint_ids=[published["hint_id"]])["entries"]
+            else:
+                entries = hint(allowed, "subscribe", "read-subscription")["entries"]
+            observed, = [entry for entry in entries if entry["hint_id"] == published["hint_id"]]
+            self.assertEqual(observed["interpretation"], interpretation)
+            self.assertEqual(observed["original_source_refs"], [held])
+            self.assertEqual(observed["originals"][0]["sha256"], source_digest)
+            after = grade("after-topic-delivery")
+            self.assertEqual(after["classification"], "exploratory", after)
+            self.assertIn("prior_target_exposure", after["reasons"])
+            lead = s.lead
+        with RainfallScenario(self.folder, reopen=True) as s:
+            stages.attach(s, rid)
+            s.roots.active_turns[lead.thread] = lead.turn
+            cold = s.call(lead, "gx_instantiate_recipe", args, "cold-after-delivery")
+            self.assertEqual(cold["evaluation"], after)
+            accepted = s.call(lead, "gx_decide_revision", {"decision": draft(
+                station_branch(), *cold["ops"], watches=[
+                    {"event": "job_settled", "subject_ref": "local:fresh-evaluate"}])}, "adopt")
+            s.settle(accepted["aliases"]["local:fresh-screen"])
+            job = s.settle(accepted["aliases"]["local:fresh-evaluate"])["job_id"]
+        with self.study(rid) as s:
+            final = s.call(s.lead, "gx_instantiate_recipe", args, "after-evaluation")
+            self.assertEqual(final["evaluation"], after)
+            record, = s.rows("SELECT admission_json FROM p0_execution_manifests WHERE job_id=?", job)
+            self.assertEqual(json.loads(record["admission_json"])["recipe_evaluation"], after)
+
+    def test_held_topic_acknowledged_lead_brief(self):
+        self.check_held_topic("lead-brief")
+
+    def test_held_topic_lead_preview(self):
+        self.check_held_topic("lead-preview")
+
+    def test_held_topic_subscribe(self):
+        self.check_held_topic("subscribe")
+
+    def test_held_topic_context(self):
+        self.check_held_topic("context")
+
+    def test_held_topic_history(self):
+        self.check_held_topic("history")

@@ -697,11 +697,14 @@ class JobService:
             if v6_node:
                 from ..p0 import harness_policy, module_methods, v6_jobs, v6_method_context, v62_evidence
                 local = module_methods.for_request(conn, request)
-                if harness_policy.current(conn, run_id):
+                current_contract = harness_policy.current(conn, run_id)
+                if current_contract:
                     prepared["execution_provider"] = v6_jobs.execution_provider(conn, run_id, request["capability_version"], local)
                     prepared["program_sha256"] = v6_jobs.program_pins(manifest, env)
                 gate_proof = v62_evidence.prepare_dispatch(conn, request)
-                required_data = v6_jobs._small_data_pins(manifest["required_data"]) if manifest.get("required_data") else {}
+                required_data = v6_jobs.required_data_pins(manifest.get("required_data", ()), site_snapshots=current_contract)
+                if current_contract and required_data:
+                    prepared["external_data_sha256"] = required_data
                 method_dependencies = v6_method_context.dependencies(
                     conn, run_id, request["capability_version"], env["python_executable"],
                     module_binding=local)

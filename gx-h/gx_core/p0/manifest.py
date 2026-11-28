@@ -214,6 +214,8 @@ def admit(conn, job_id, *, launch, bundle, inputs, resources, prepared):
         if "execution_provider" in prepared:
             doc["execution_provider"] = prepared["execution_provider"]
             doc["program_sha256"] = prepared["program_sha256"]
+            if "external_data_sha256" in prepared:
+                doc["external_data_sha256"] = prepared["external_data_sha256"]
         if context := prepared.get("deployment_environment"):
             doc["execution_observation"] = {"deployment_environment": context,
                                             "provider_sha256": (entry.get("plugin") or {}).get("sha256")}

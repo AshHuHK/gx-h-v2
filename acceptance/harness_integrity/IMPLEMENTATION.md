@@ -29,3 +29,27 @@
 | 12 | 两站通过 121、92、69 三组锁定回归及新增测试，契约、角色、旧 Run 冷开增量和 Git 整洁度可复查。按 UNIT/FAULT_INJECTION、SCRIPTED_CALLBACK、LIVE_CODEX_CPU/DB、LIVE_CODEX_GPU 标明本轮及历史的证据。 |
 
 所有结论引用对应 Run、Job、事件、版本和文件。若现场曝出工程问题，保留原始失败，按“原始事件、最小复现、修复、受影响回归、正常入口复验”处理。中途修改代码需要新的版本冻结；旧 Run 的证据、预算和原始结果保持其原有归属。科学实测如与题面的预期不同，以实测为准，不能以重抽样或改分母获得通过。
+
+## 现场操作与交接
+
+现场有四个独立位置。GX_RELEASE 指向冻结后的产品，GX_PUBLIC_INPUTS 仅含科研席可见的题面、Goal 配置和公开原件，GX_FIELD_STATE 指向这一次研究的持久目录，验收脚本和独立答案另存。归档形态包括 PDBx/mmCIF、UniProt 原记录和原文全文。保留 accession、版本、文件摘要；对每条链分别核对作者编号、标签编号、插入码、构建体变异、坐标缺失与原子选择。给出距离与 B 因子时注明单位、链、残基、原子、分母及参照。底物类似物的存在与距离应能回到具体沉积的化学组分与原子。结构差异对固定化后酶活的意义由科研席依据证据限定。
+
+Gate-0 通过后，从冻结版本运行一次普通 Goal。首次启动使用相同的持久研究键。站点真实挂载、解释器、插件与原件保持可用。
+
+```bash
+"$GX_RELEASE/bin/gx-p0" research \
+  --state "$GX_FIELD_STATE" \
+  --run-key ispetase-industrial-immobilization-01 \
+  --goal-file "$GX_PUBLIC_INPUTS/question.md" \
+  --goal-config "$GX_PUBLIC_INPUTS/goal.json" \
+  --research-effort deep
+```
+
+若驱动离线，在原目录核对后台 Job 的物理句柄、最后成功的工具回执及当前等待原因。用首次入库的 Run ID 接回工作。只有源数据、授权额度或科学问题真的变更才需要 PI 修订。
+
+```bash
+"$GX_RELEASE/bin/gx-p0" status --state "$GX_FIELD_STATE" --run-id "$GX_RUN_ID"
+"$GX_RELEASE/bin/gx-p0" research --state "$GX_FIELD_STATE" --run-id "$GX_RUN_ID"
+```
+
+交接记录随运行追加，包含冻结的双站 Git SHA 与 gx_core 树、Gate-0 首试与耗时、正式 Run ID、官方 thread/turn、GX 回调、已出结果的 Job 和产物摘要。用户可按这些标识从结论回查原始读数。结题后，从只读连接生成 independent_audit_receipt.json，并核对未交接的模块与在途作业。独立审计按项目输出“原文定位、实际坐标、研究席实际读到的内容、Lead 的裁决”，证据不足逐项注明。四栏交付中 GPU 的使用量按正式 Run 的实际 Job 账本填写。

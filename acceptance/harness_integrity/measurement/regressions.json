@@ -1,0 +1,15 @@
+{
+  "source_commit": "5516a626c6358efc134e7f1a92518848ef8c1c98",
+  "groups": [
+    {
+      "command": "PYTHONPATH=.:gx-h:gx-h/tests .venv/bin/python -B -m unittest -q test_v62_maturity test_v6_claims test_v62_outputs",
+      "exit_status": 0,
+      "output": "----------------------------------------------------------------------\nRan 26 tests in 7.705s\n\nOK\n"
+    },
+    {
+      "command": "PYTHONPATH=.:gx-h:gx-h/tests .venv/bin/python -B -m unittest -q acceptance.v622.test_measurement acceptance.v622.test_measurement_defaults acceptance.v622.test_propositions acceptance.v623.test_chronology_compute acceptance.v624.test_acquisition_equivalence acceptance.v623.test_chronology_supplied acceptance.v621.test_contract acceptance.harness_integrity.measurement.test_contract acceptance.v623.test_policy_compat.PinnedEvidencePolicy.test_only_current_research_is_admitted_without_replay_class acceptance.v623.test_policy_compat.PinnedEvidencePolicy.test_new_lead_can_use_structured_disposition_and_typed_external_observation",
+      "exit_status": 0,
+      "output": "----------------------------------------------------------------------\nRan 25 tests in 73.954s\n\nOK\n"
+    }
+  ]
+}

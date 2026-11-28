@@ -1,0 +1,1527 @@
+{
+  "evidence": "Public CPU replay of previously published coordinates; scripted native Lead transport",
+  "source_commit": "5516a626c6358efc134e7f1a92518848ef8c1c98",
+  "archived_result_sha256": "ce0913aabfd1aad802150d6ca47e3cac611e453a1cb31dcd194d6c7a5fce0fb3",
+  "archived_machine_verdicts": [
+    "registered_without_qualifying_result",
+    "registered_without_qualifying_result"
+  ],
+  "external_model_calls": 0,
+  "new_gpu_jobs": 0,
+  "cases": {
+    "full": {
+      "run_id": "gxr_01m8gw0s25654b2009",
+      "registration": 36,
+      "artifact_publication": 48,
+      "method_pin": {
+        "capability": "mapped-structure-agreement@1",
+        "manifest_sha256": "d731670990c46403d4b0d98923bdea29034a95a471660c25986c41bcc9039d32",
+        "measurement_spec": {
+          "applicability": "Chain A of one native bovine alpha-lactalbumin crystal deposition. Multiple chains of a single asymmetric unit are not independent samples.",
+          "capability": "mapped-structure-agreement@1",
+          "coverage": {
+            "count_definition": {
+              "op": "integer/1",
+              "places": 0,
+              "pointer": "/matched_positions",
+              "reader": "json/1",
+              "scope": {
+                "input_sha256": "/input_sha256",
+                "mapping_sha256": "/mapping_sha256",
+                "model": "/model",
+                "prediction_chain": "/prediction_chain",
+                "reference_chain": "/reference_chain",
+                "reference_sha256": "/reference_sha256"
+              },
+              "unit": "1"
+            },
+            "count_metric_id": "matched_positions",
+            "denominator": 123,
+            "minimum": 0.9,
+            "scope": "mature chain"
+          },
+          "input_bindings": [
+            {
+              "artifact_ref": "gxa_01m8gw0s2vx8wvaqya",
+              "kind": "auxiliary",
+              "role": "mapping",
+              "sha256": "12bb45626d54eec84706b34d0e4b5061bf66a838f9f9f7311eb242b175215667",
+              "source_kind": "supplied_observation"
+            },
+            {
+              "artifact_ref": "gxa_01m8gw0s2h81f7zddb",
+              "kind": "model",
+              "role": "prediction",
+              "sha256": "31109f3d070e3115d74bd223a508ab1ff2a0d9710d02aacd62cb3b4448ed4204",
+              "source_kind": "supplied_model"
+            },
+            {
+              "artifact_ref": "gxa_01m8gw0s2rsb8pfmpb",
+              "kind": "observed",
+              "role": "reference",
+              "sha256": "b2589808645412b9e6aafdb4f339365bf3504a624a17d4b6c1cd049b1faa1a9b",
+              "source_kind": "supplied_observation"
+            }
+          ],
+          "input_role": "reference",
+          "manifest_sha256": "d731670990c46403d4b0d98923bdea29034a95a471660c25986c41bcc9039d32",
+          "measurement_schema": null,
+          "metric_definition": {
+            "op": "decimal/1",
+            "places": 6,
+            "pointer": "/calpha_rmsd_A",
+            "reader": "json/1",
+            "scope": {
+              "input_sha256": "/input_sha256",
+              "mapping_sha256": "/mapping_sha256",
+              "model": "/model",
+              "prediction_chain": "/prediction_chain",
+              "reference_chain": "/reference_chain",
+              "reference_sha256": "/reference_sha256"
+            },
+            "unit": "angstrom"
+          },
+          "metric_id": "calpha_rmsd_A",
+          "missing_parameters": [],
+          "observable": "/metrics/calpha_rmsd_A",
+          "output": "agreement.json",
+          "output_name": "agreement.json",
+          "parameters": {},
+          "result_pointer": null,
+          "schema": "gx.measurement-spec/3",
+          "source_roles": [
+            "mapping",
+            "prediction",
+            "reference"
+          ],
+          "unit": "angstrom"
+        },
+        "measurement_spec_sha256": "bcfd6665b137f9b05b03db5e9de2094df6243f20ee2bc2562d0c9b12a77ddc3a",
+        "output": "agreement.json"
+      },
+      "job_id": "gxj_01m8gw0t4csax9xt9g",
+      "output": {
+        "artifact_ref": "gxa_01m8gw0vgm9jg853jb",
+        "bytes": 4565,
+        "declaration_name": "agreement.json",
+        "kind": "mapped_structure_agreement",
+        "nature": "analysis",
+        "output_name": "agreement.json",
+        "runner_sha256": "711264059e29aa2de5006ac8b4c26b1d4790a645c7ccb311d9c818c87e91b9f2",
+        "sha256": "711264059e29aa2de5006ac8b4c26b1d4790a645c7ccb311d9c818c87e91b9f2",
+        "source_inputs": [
+          {
+            "artifact_ref": "gxa_01m8gw0s2h81f7zddb",
+            "bytes": 90307,
+            "role": "prediction",
+            "sha256": "31109f3d070e3115d74bd223a508ab1ff2a0d9710d02aacd62cb3b4448ed4204"
+          },
+          {
+            "artifact_ref": "gxa_01m8gw0s2rsb8pfmpb",
+            "bytes": 648987,
+            "role": "reference",
+            "sha256": "b2589808645412b9e6aafdb4f339365bf3504a624a17d4b6c1cd049b1faa1a9b"
+          },
+          {
+            "artifact_ref": "gxa_01m8gw0s2vx8wvaqya",
+            "bytes": 4092,
+            "role": "mapping",
+            "sha256": "12bb45626d54eec84706b34d0e4b5061bf66a838f9f9f7311eb242b175215667"
+          }
+        ],
+        "validated": false
+      },
+      "executed_inputs": [
+        {
+          "artifact_ref": "gxa_01m8gw0s2h81f7zddb",
+          "bytes": 90307,
+          "role": "prediction",
+          "sha256": "31109f3d070e3115d74bd223a508ab1ff2a0d9710d02aacd62cb3b4448ed4204"
+        },
+        {
+          "artifact_ref": "gxa_01m8gw0s2rsb8pfmpb",
+          "bytes": 648987,
+          "role": "reference",
+          "sha256": "b2589808645412b9e6aafdb4f339365bf3504a624a17d4b6c1cd049b1faa1a9b"
+        },
+        {
+          "artifact_ref": "gxa_01m8gw0s2vx8wvaqya",
+          "bytes": 4092,
+          "role": "mapping",
+          "sha256": "12bb45626d54eec84706b34d0e4b5061bf66a838f9f9f7311eb242b175215667"
+        }
+      ],
+      "rmsd_A": 12.287726080536236,
+      "matched": 122,
+      "whole_chain_length": 123,
+      "cold_publication": {
+        "admissible_levels": [
+          "open",
+          "insufficient",
+          "contested",
+          "refuted"
+        ],
+        "assessment_cursor": 54,
+        "claim_revision_id": "gxh_01m8gw0t2s8fnpgaa2@3",
+        "direction": "opposed",
+        "level": "contested",
+        "material_coverage": [
+          {
+            "artifact_ref": "gxa_01m8gw0s2rsb8pfmpb",
+            "endpoint_first_available_event_id": 51,
+            "known_at_registration": false,
+            "measurement_spec_sha256": "bcfd6665b137f9b05b03db5e9de2094df6243f20ee2bc2562d0c9b12a77ddc3a",
+            "opposing_refs": [
+              "gxa_01m8gw0vgm9jg853jb"
+            ],
+            "qualification": "prospective",
+            "raw_material_received_event_id": 12,
+            "registration_event_id": 36,
+            "retrospective_refs": [],
+            "sha256": "b2589808645412b9e6aafdb4f339365bf3504a624a17d4b6c1cd049b1faa1a9b",
+            "supporting_refs": [],
+            "uncertain_refs": []
+          }
+        ],
+        "maturity": "tested",
+        "measured_unqualified_data_refs": [],
+        "missing_prospective_data_refs": [],
+        "opposing_refs": [
+          "gxa_01m8gw0vgm9jg853jb"
+        ],
+        "policy": "gx.claim-publication/3",
+        "proposal_ref": "gxa_01m8gw0vjqkeh49pzc",
+        "proposed_level": "contested",
+        "proposition_sha256": "67fc96113acdb5ef9a205f7960b0c0cf4855cd8393d86b005ad8c1825b71bd24",
+        "prospective_data_refs": [
+          "gxa_01m8gw0s2rsb8pfmpb"
+        ],
+        "quantifier": "all",
+        "reasons": [
+          "Applicable reviewed evidence or a classified scientific artifact is cited.",
+          "GX froze the rule before each qualifying prospective result.",
+          "GX compared the original measured value with the registered decision rule.",
+          "Unmeasured outcomes and execution gaps do not establish counterevidence.",
+          "Adverse results or independently reviewed opposing evidence are retained."
+        ],
+        "registration_event_id": 36,
+        "retrospective_data_refs": [],
+        "scope": "Chain A of one native bovine alpha-lactalbumin crystal deposition. Multiple chains of a single asymmetric unit are not independent samples.",
+        "supporting_refs": [],
+        "timing_unknown_data_refs": [],
+        "unmeasured_data_refs": []
+      },
+      "gaps": [
+        {
+          "artifact_ref": "gxa_01m8gw0s2rsb8pfmpb",
+          "event_id": 25,
+          "kind": "different_method_or_output"
+        },
+        {
+          "artifact_ref": "gxa_01m8gw0s2vx8wvaqya",
+          "event_id": 26,
+          "kind": "different_method_or_output"
+        }
+      ],
+      "readings": [
+        {
+          "applicability_scopes": [
+            "Chain A of one native bovine alpha-lactalbumin crystal deposition. Multiple chains of a single asymmetric unit are not independent samples.",
+            "Explicit coordinate comparison map; not independent empirical evidence."
+          ],
+          "artifact_ref": "gxa_01m8gw0vgm9jg853jb",
+          "capability": {
+            "id": "mapped-structure-agreement",
+            "sha256": "d731670990c46403d4b0d98923bdea29034a95a471660c25986c41bcc9039d32",
+            "version": "1"
+          },
+          "dependencies": {
+            "acquisition": [
+              "predeclared-identity-map:P00711:mature-chain:1F6S:A",
+              "wwPDB:1F6S:1.4"
+            ],
+            "data": [
+              "sha256:12bb45626d54eec84706b34d0e4b5061bf66a838f9f9f7311eb242b175215667",
+              "sha256:31109f3d070e3115d74bd223a508ab1ff2a0d9710d02aacd62cb3b4448ed4204",
+              "sha256:b2589808645412b9e6aafdb4f339365bf3504a624a17d4b6c1cd049b1faa1a9b"
+            ],
+            "processing": [
+              "Residue map is label_seq_id i to i over the exact identical mature chain verified by the custodian.",
+              "Source materials for positional annotation: https://rest.uniprot.org/uniprotkb/P00711.json, https://files.rcsb.org/download/1F6S.cif#1.4",
+              "capability:d731670990c46403d4b0d98923bdea29034a95a471660c25986c41bcc9039d32",
+              "method_source:1f69a4b3a13c319e25df7baff7afeebf772da41eecbf2921e1492d5242f52e4f"
+            ],
+            "publication": [
+              "https://doi.org/10.2210/pdb1F6S/pdb"
+            ],
+            "sample": [],
+            "sampling": [],
+            "source": [
+              "https://files.rcsb.org/download/1F6S.cif#1.4",
+              "operator:sequence_identity_map:P00711:food-v1"
+            ]
+          },
+          "event_id": 53,
+          "first_bytes_event_id": 48,
+          "first_event_id": 51,
+          "independence_complete": false,
+          "launch_event_id": 45,
+          "matched_data_sha256": [
+            "b2589808645412b9e6aafdb4f339365bf3504a624a17d4b6c1cd049b1faa1a9b"
+          ],
+          "matched_material_keys": [
+            "b2589808645412b9e6aafdb4f339365bf3504a624a17d4b6c1cd049b1faa1a9b"
+          ],
+          "measurement": {
+            "admission_sha256": "eea087a4b5241d6a17e361dc6fcaa7892a120e13a507f02d1da976a38ce0d78b",
+            "applicability_scopes": [
+              "Chain A of one native bovine alpha-lactalbumin crystal deposition. Multiple chains of a single asymmetric unit are not independent samples.",
+              "Explicit coordinate comparison map; not independent empirical evidence."
+            ],
+            "comparison_value": "12.287726080536236",
+            "coverage": {
+              "count_metric_id": "matched_positions",
+              "count_metric_ref": "metric_6adb215df5f9368d56a9e12be8c811107990cce71c267db349c3d08b54f6e11f",
+              "denominator": 123,
+              "eligible": true,
+              "minimum": 0.9,
+              "numerator": 122,
+              "scope": "mature chain"
+            },
+            "input_bindings": [
+              {
+                "artifact_ref": "gxa_01m8gw0s2vx8wvaqya",
+                "kind": "auxiliary",
+                "role": "mapping",
+                "sha256": "12bb45626d54eec84706b34d0e4b5061bf66a838f9f9f7311eb242b175215667",
+                "source_kind": "supplied_observation"
+              },
+              {
+                "artifact_ref": "gxa_01m8gw0s2h81f7zddb",
+                "kind": "model",
+                "role": "prediction",
+                "sha256": "31109f3d070e3115d74bd223a508ab1ff2a0d9710d02aacd62cb3b4448ed4204",
+                "source_kind": "supplied_model"
+              },
+              {
+                "artifact_ref": "gxa_01m8gw0s2rsb8pfmpb",
+                "kind": "observed",
+                "role": "reference",
+                "sha256": "b2589808645412b9e6aafdb4f339365bf3504a624a17d4b6c1cd049b1faa1a9b",
+                "source_kind": "supplied_observation"
+              }
+            ],
+            "lineage": [
+              {
+                "artifact_ref": "gxa_01m8gw0s2rsb8pfmpb",
+                "sha256": "b2589808645412b9e6aafdb4f339365bf3504a624a17d4b6c1cd049b1faa1a9b"
+              },
+              {
+                "artifact_ref": "gxa_01m8gw0s2vx8wvaqya",
+                "sha256": "12bb45626d54eec84706b34d0e4b5061bf66a838f9f9f7311eb242b175215667"
+              }
+            ],
+            "manifest_sha256": "4aecf1ecd35eed51f2005936ab2c700bbed5237b0cc359d6420c4fb807d21117",
+            "material_inputs": [
+              {
+                "artifact_ref": "gxa_01m8gw0s2rsb8pfmpb",
+                "bytes": 648987,
+                "role": "reference",
+                "sha256": "b2589808645412b9e6aafdb4f339365bf3504a624a17d4b6c1cd049b1faa1a9b"
+              }
+            ],
+            "measurement_spec_sha256": "bcfd6665b137f9b05b03db5e9de2094df6243f20ee2bc2562d0c9b12a77ddc3a",
+            "metric": null,
+            "metric_id": "calpha_rmsd_A",
+            "metric_ref": "metric_74004b861e41c2aa822d1121ea883b94d8f9b5bb2da96428f4ca8f7570942cb0",
+            "metric_scope": {
+              "input_sha256": "31109f3d070e3115d74bd223a508ab1ff2a0d9710d02aacd62cb3b4448ed4204",
+              "mapping_sha256": "12bb45626d54eec84706b34d0e4b5061bf66a838f9f9f7311eb242b175215667",
+              "model": "1",
+              "prediction_chain": "A",
+              "reference_chain": "A",
+              "reference_sha256": "b2589808645412b9e6aafdb4f339365bf3504a624a17d4b6c1cd049b1faa1a9b"
+            },
+            "raw_value": "12.287726080536236",
+            "sha256": "711264059e29aa2de5006ac8b4c26b1d4790a645c7ccb311d9c818c87e91b9f2",
+            "source_inputs": [
+              {
+                "artifact_ref": "gxa_01m8gw0s2h81f7zddb",
+                "bytes": 90307,
+                "role": "prediction",
+                "sha256": "31109f3d070e3115d74bd223a508ab1ff2a0d9710d02aacd62cb3b4448ed4204"
+              },
+              {
+                "artifact_ref": "gxa_01m8gw0s2rsb8pfmpb",
+                "bytes": 648987,
+                "role": "reference",
+                "sha256": "b2589808645412b9e6aafdb4f339365bf3504a624a17d4b6c1cd049b1faa1a9b"
+              },
+              {
+                "artifact_ref": "gxa_01m8gw0s2vx8wvaqya",
+                "bytes": 4092,
+                "role": "mapping",
+                "sha256": "12bb45626d54eec84706b34d0e4b5061bf66a838f9f9f7311eb242b175215667"
+              }
+            ],
+            "unit": "angstrom",
+            "value": 12.287726080536236
+          },
+          "measurement_schema": null,
+          "nature": "analysis",
+          "original_observations": [
+            {
+              "artifact_ref": "gxa_01m8gw0s2rsb8pfmpb",
+              "sha256": "b2589808645412b9e6aafdb4f339365bf3504a624a17d4b6c1cd049b1faa1a9b"
+            },
+            {
+              "artifact_ref": "gxa_01m8gw0s2vx8wvaqya",
+              "sha256": "12bb45626d54eec84706b34d0e4b5061bf66a838f9f9f7311eb242b175215667"
+            }
+          ],
+          "output_name": "agreement.json",
+          "sha256": "711264059e29aa2de5006ac8b4c26b1d4790a645c7ccb311d9c818c87e91b9f2",
+          "supports": false,
+          "unknown_dependencies": [
+            "acquisition",
+            "data",
+            "processing",
+            "publication",
+            "sample",
+            "sampling",
+            "source"
+          ],
+          "upstream_natures": [
+            "observed",
+            "unclassified"
+          ],
+          "value": 12.287726080536236
+        }
+      ],
+      "lead_citations": [
+        "gxa_01m8gw0vgm9jg853jb"
+      ],
+      "chronology": {
+        "registration": 36,
+        "plan_committed": 41,
+        "job_admitted": 44,
+        "score_published": 48,
+        "node_settled": 53,
+        "result_decision": 69
+      },
+      "lead_decision_ref": "gxa_024159d7be468a7ed36741c36538418a3901fbe1f96804dd294ede64b8973be3",
+      "cold_claim_revision": "gxh_01m8gw0t2s8fnpgaa2@3",
+      "cold_assessment": {
+        "stage": "tested",
+        "direction": "opposed"
+      },
+      "late_publication": {
+        "admissible_levels": [
+          "open",
+          "insufficient"
+        ],
+        "assessment_cursor": 54,
+        "claim_revision_id": "gxh_01m8gw0vkmb69xabrk@1",
+        "direction": "undetermined",
+        "level": "open",
+        "material_coverage": [
+          {
+            "artifact_ref": "gxa_01m8gw0s2rsb8pfmpb",
+            "endpoint_first_available_event_id": 51,
+            "known_at_registration": true,
+            "measurement_spec_sha256": "bcfd6665b137f9b05b03db5e9de2094df6243f20ee2bc2562d0c9b12a77ddc3a",
+            "opposing_refs": [],
+            "qualification": "retrospective",
+            "raw_material_received_event_id": 12,
+            "registration_event_id": 64,
+            "retrospective_refs": [
+              "gxa_01m8gw0vgm9jg853jb"
+            ],
+            "sha256": "b2589808645412b9e6aafdb4f339365bf3504a624a17d4b6c1cd049b1faa1a9b",
+            "supporting_refs": [],
+            "uncertain_refs": []
+          }
+        ],
+        "maturity": "grounded",
+        "measured_unqualified_data_refs": [],
+        "missing_prospective_data_refs": [
+          "gxa_01m8gw0s2rsb8pfmpb"
+        ],
+        "opposing_refs": [],
+        "policy": "gx.claim-publication/3",
+        "proposal_ref": "gxa_01m8gw0vk0d2qpzecq",
+        "proposed_level": "open",
+        "proposition_sha256": "7014f5ccf137067b547687d953711e58c65c11acc59abd4acf44ee1829dbbc98",
+        "prospective_data_refs": [],
+        "quantifier": "all",
+        "reasons": [
+          "Applicable reviewed evidence or a classified scientific artifact is cited.",
+          "An applicable result existed by registration; interpretation of this rule is retrospective.",
+          "Unmeasured outcomes and execution gaps do not establish counterevidence."
+        ],
+        "registration_event_id": 64,
+        "retrospective_data_refs": [
+          "gxa_01m8gw0s2rsb8pfmpb"
+        ],
+        "scope": "Chain A of one native bovine alpha-lactalbumin crystal deposition. Multiple chains of a single asymmetric unit are not independent samples.",
+        "supporting_refs": [],
+        "timing_unknown_data_refs": [],
+        "unmeasured_data_refs": []
+      },
+      "late_registration": 64,
+      "jobs": [
+        {
+          "capability_id": "mapped-structure-agreement",
+          "capability_version": "1",
+          "status": "SUCCEEDED"
+        }
+      ]
+    },
+    "partial": {
+      "run_id": "gxr_01m8gw0x75edvw6mgg",
+      "registration": 36,
+      "artifact_publication": 48,
+      "method_pin": {
+        "capability": "mapped-structure-agreement@1",
+        "manifest_sha256": "a5f39738ab9437e78a6dd77ac46185a66dd2758b6dc74bc422acbc5bdf1789cd",
+        "measurement_spec": {
+          "applicability": "Chain A of one native bovine alpha-lactalbumin crystal deposition. Multiple chains of a single asymmetric unit are not independent samples.",
+          "capability": "mapped-structure-agreement@1",
+          "coverage": {
+            "count_definition": {
+              "op": "integer/1",
+              "places": 0,
+              "pointer": "/matched_positions",
+              "reader": "json/1",
+              "scope": {
+                "input_sha256": "/input_sha256",
+                "mapping_sha256": "/mapping_sha256",
+                "model": "/model",
+                "prediction_chain": "/prediction_chain",
+                "reference_chain": "/reference_chain",
+                "reference_sha256": "/reference_sha256"
+              },
+              "unit": "1"
+            },
+            "count_metric_id": "matched_positions",
+            "denominator": 123,
+            "minimum": 0.9,
+            "scope": "mature chain"
+          },
+          "input_bindings": [
+            {
+              "artifact_ref": "gxa_01m8gw0x7vk0091tst",
+              "kind": "auxiliary",
+              "role": "mapping",
+              "sha256": "f5e82891da16bbe0ccc71b9295f062bc9032a6a0591e3423c93fb3f686aa9fbf",
+              "source_kind": "supplied_input"
+            },
+            {
+              "artifact_ref": "gxa_01m8gw0x7g6svan65t",
+              "kind": "model",
+              "role": "prediction",
+              "sha256": "31109f3d070e3115d74bd223a508ab1ff2a0d9710d02aacd62cb3b4448ed4204",
+              "source_kind": "supplied_model"
+            },
+            {
+              "artifact_ref": "gxa_01m8gw0x7prxpbja1x",
+              "kind": "observed",
+              "role": "reference",
+              "sha256": "b2589808645412b9e6aafdb4f339365bf3504a624a17d4b6c1cd049b1faa1a9b",
+              "source_kind": "supplied_observation"
+            }
+          ],
+          "input_role": "reference",
+          "manifest_sha256": "a5f39738ab9437e78a6dd77ac46185a66dd2758b6dc74bc422acbc5bdf1789cd",
+          "measurement_schema": null,
+          "metric_definition": {
+            "op": "decimal/1",
+            "places": 6,
+            "pointer": "/calpha_rmsd_A",
+            "reader": "json/1",
+            "scope": {
+              "input_sha256": "/input_sha256",
+              "mapping_sha256": "/mapping_sha256",
+              "model": "/model",
+              "prediction_chain": "/prediction_chain",
+              "reference_chain": "/reference_chain",
+              "reference_sha256": "/reference_sha256"
+            },
+            "unit": "angstrom"
+          },
+          "metric_id": "calpha_rmsd_A",
+          "missing_parameters": [],
+          "observable": "/metrics/calpha_rmsd_A",
+          "output": "agreement.json",
+          "output_name": "agreement.json",
+          "parameters": {},
+          "result_pointer": null,
+          "schema": "gx.measurement-spec/3",
+          "source_roles": [
+            "mapping",
+            "prediction",
+            "reference"
+          ],
+          "unit": "angstrom"
+        },
+        "measurement_spec_sha256": "941d2d216b0d42cdb81897c33d6a02fc113c19a84355eb432964537c8150aa85",
+        "output": "agreement.json"
+      },
+      "job_id": "gxj_01m8gw0xs927yj3hvr",
+      "output": {
+        "artifact_ref": "gxa_01m8gw0ybrb61x7qwq",
+        "bytes": 588,
+        "declaration_name": "agreement.json",
+        "kind": "mapped_structure_agreement",
+        "nature": "analysis",
+        "output_name": "agreement.json",
+        "runner_sha256": "8098d5bfb48efc23187b3217ac6689ddf9cc091bd3928944c1b3844d23ed1a62",
+        "sha256": "8098d5bfb48efc23187b3217ac6689ddf9cc091bd3928944c1b3844d23ed1a62",
+        "source_inputs": [
+          {
+            "artifact_ref": "gxa_01m8gw0x7g6svan65t",
+            "bytes": 90307,
+            "role": "prediction",
+            "sha256": "31109f3d070e3115d74bd223a508ab1ff2a0d9710d02aacd62cb3b4448ed4204"
+          },
+          {
+            "artifact_ref": "gxa_01m8gw0x7prxpbja1x",
+            "bytes": 648987,
+            "role": "reference",
+            "sha256": "b2589808645412b9e6aafdb4f339365bf3504a624a17d4b6c1cd049b1faa1a9b"
+          },
+          {
+            "artifact_ref": "gxa_01m8gw0x7vk0091tst",
+            "bytes": 135,
+            "role": "mapping",
+            "sha256": "f5e82891da16bbe0ccc71b9295f062bc9032a6a0591e3423c93fb3f686aa9fbf"
+          }
+        ],
+        "validated": false
+      },
+      "executed_inputs": [
+        {
+          "artifact_ref": "gxa_01m8gw0x7g6svan65t",
+          "bytes": 90307,
+          "role": "prediction",
+          "sha256": "31109f3d070e3115d74bd223a508ab1ff2a0d9710d02aacd62cb3b4448ed4204"
+        },
+        {
+          "artifact_ref": "gxa_01m8gw0x7prxpbja1x",
+          "bytes": 648987,
+          "role": "reference",
+          "sha256": "b2589808645412b9e6aafdb4f339365bf3504a624a17d4b6c1cd049b1faa1a9b"
+        },
+        {
+          "artifact_ref": "gxa_01m8gw0x7vk0091tst",
+          "bytes": 135,
+          "role": "mapping",
+          "sha256": "f5e82891da16bbe0ccc71b9295f062bc9032a6a0591e3423c93fb3f686aa9fbf"
+        }
+      ],
+      "rmsd_A": 0.06994652946469626,
+      "matched": 3,
+      "whole_chain_length": 123,
+      "cold_publication": {
+        "admissible_levels": [
+          "open",
+          "insufficient"
+        ],
+        "assessment_cursor": 54,
+        "claim_revision_id": "gxh_01m8gw0xr5x0p32c17@3",
+        "direction": "undetermined",
+        "level": "open",
+        "material_coverage": [
+          {
+            "artifact_ref": "gxa_01m8gw0x7prxpbja1x",
+            "endpoint_first_available_event_id": 51,
+            "known_at_registration": false,
+            "measurement_spec_sha256": "941d2d216b0d42cdb81897c33d6a02fc113c19a84355eb432964537c8150aa85",
+            "opposing_refs": [],
+            "qualification": "measured_unqualified",
+            "raw_material_received_event_id": 12,
+            "registration_event_id": 36,
+            "retrospective_refs": [],
+            "sha256": "b2589808645412b9e6aafdb4f339365bf3504a624a17d4b6c1cd049b1faa1a9b",
+            "supporting_refs": [],
+            "uncertain_refs": []
+          }
+        ],
+        "maturity": "preregistered",
+        "measured_unqualified_data_refs": [
+          "gxa_01m8gw0x7prxpbja1x"
+        ],
+        "missing_prospective_data_refs": [
+          "gxa_01m8gw0x7prxpbja1x"
+        ],
+        "opposing_refs": [],
+        "policy": "gx.claim-publication/3",
+        "proposal_ref": "gxa_01m8gw0ydbc3wmehvx",
+        "proposed_level": "open",
+        "proposition_sha256": "12fb7c88ac9b8c3d7b67edf0282ccab1bbe3f81212bdf96493ad070816e591ca",
+        "prospective_data_refs": [],
+        "quantifier": "all",
+        "reasons": [
+          "GX froze the rule before each qualifying prospective result.",
+          "Unmeasured outcomes and execution gaps do not establish counterevidence."
+        ],
+        "registration_event_id": 36,
+        "retrospective_data_refs": [],
+        "scope": "Chain A of one native bovine alpha-lactalbumin crystal deposition. Multiple chains of a single asymmetric unit are not independent samples.",
+        "supporting_refs": [],
+        "timing_unknown_data_refs": [],
+        "unmeasured_data_refs": []
+      },
+      "gaps": [
+        {
+          "artifact_ref": "gxa_01m8gw0x7prxpbja1x",
+          "event_id": 25,
+          "kind": "different_method_or_output"
+        },
+        {
+          "artifact_ref": "gxa_01m8gw0ybrb61x7qwq",
+          "event_id": 53,
+          "kind": "insufficient_coverage",
+          "matched_data_sha256": [
+            "b2589808645412b9e6aafdb4f339365bf3504a624a17d4b6c1cd049b1faa1a9b"
+          ],
+          "matched_material_keys": [
+            "b2589808645412b9e6aafdb4f339365bf3504a624a17d4b6c1cd049b1faa1a9b"
+          ],
+          "measurement": {
+            "admission_sha256": "f6ceb841bfc29b5a1b050ce6e026061229439ac0f2dd46e15e8f2547fb96877a",
+            "applicability_scopes": [
+              "Chain A of one native bovine alpha-lactalbumin crystal deposition. Multiple chains of a single asymmetric unit are not independent samples."
+            ],
+            "comparison_value": "0.06994652946469626",
+            "coverage": {
+              "count_metric_id": "matched_positions",
+              "count_metric_ref": "metric_dd4a54969413487cddde36d0be0e2c39d643cf5cb4daea94fbab5b3cbd1886ac",
+              "denominator": 123,
+              "eligible": false,
+              "minimum": 0.9,
+              "numerator": 3,
+              "scope": "mature chain"
+            },
+            "input_bindings": [
+              {
+                "artifact_ref": "gxa_01m8gw0x7vk0091tst",
+                "kind": "auxiliary",
+                "role": "mapping",
+                "sha256": "f5e82891da16bbe0ccc71b9295f062bc9032a6a0591e3423c93fb3f686aa9fbf",
+                "source_kind": "supplied_input"
+              },
+              {
+                "artifact_ref": "gxa_01m8gw0x7g6svan65t",
+                "kind": "model",
+                "role": "prediction",
+                "sha256": "31109f3d070e3115d74bd223a508ab1ff2a0d9710d02aacd62cb3b4448ed4204",
+                "source_kind": "supplied_model"
+              },
+              {
+                "artifact_ref": "gxa_01m8gw0x7prxpbja1x",
+                "kind": "observed",
+                "role": "reference",
+                "sha256": "b2589808645412b9e6aafdb4f339365bf3504a624a17d4b6c1cd049b1faa1a9b",
+                "source_kind": "supplied_observation"
+              }
+            ],
+            "lineage": [
+              {
+                "artifact_ref": "gxa_01m8gw0x7prxpbja1x",
+                "sha256": "b2589808645412b9e6aafdb4f339365bf3504a624a17d4b6c1cd049b1faa1a9b"
+              }
+            ],
+            "manifest_sha256": "27a37391cb225ab916368d0dbae5a3a77b8796e1559212ae67e26b705fca9390",
+            "material_inputs": [
+              {
+                "artifact_ref": "gxa_01m8gw0x7prxpbja1x",
+                "bytes": 648987,
+                "role": "reference",
+                "sha256": "b2589808645412b9e6aafdb4f339365bf3504a624a17d4b6c1cd049b1faa1a9b"
+              }
+            ],
+            "measurement_spec_sha256": "941d2d216b0d42cdb81897c33d6a02fc113c19a84355eb432964537c8150aa85",
+            "metric": null,
+            "metric_id": "calpha_rmsd_A",
+            "metric_ref": "metric_fe54e1b89b9a4e84dbca3011afaf10c3bf3289e2ee0daabea1d870f44b2a1935",
+            "metric_scope": {
+              "input_sha256": "31109f3d070e3115d74bd223a508ab1ff2a0d9710d02aacd62cb3b4448ed4204",
+              "mapping_sha256": "f5e82891da16bbe0ccc71b9295f062bc9032a6a0591e3423c93fb3f686aa9fbf",
+              "model": "1",
+              "prediction_chain": "A",
+              "reference_chain": "A",
+              "reference_sha256": "b2589808645412b9e6aafdb4f339365bf3504a624a17d4b6c1cd049b1faa1a9b"
+            },
+            "raw_value": "0.06994652946469626",
+            "sha256": "8098d5bfb48efc23187b3217ac6689ddf9cc091bd3928944c1b3844d23ed1a62",
+            "source_inputs": [
+              {
+                "artifact_ref": "gxa_01m8gw0x7g6svan65t",
+                "bytes": 90307,
+                "role": "prediction",
+                "sha256": "31109f3d070e3115d74bd223a508ab1ff2a0d9710d02aacd62cb3b4448ed4204"
+              },
+              {
+                "artifact_ref": "gxa_01m8gw0x7prxpbja1x",
+                "bytes": 648987,
+                "role": "reference",
+                "sha256": "b2589808645412b9e6aafdb4f339365bf3504a624a17d4b6c1cd049b1faa1a9b"
+              },
+              {
+                "artifact_ref": "gxa_01m8gw0x7vk0091tst",
+                "bytes": 135,
+                "role": "mapping",
+                "sha256": "f5e82891da16bbe0ccc71b9295f062bc9032a6a0591e3423c93fb3f686aa9fbf"
+              }
+            ],
+            "unit": "angstrom",
+            "value": 0.06994652946469626
+          },
+          "nature": "analysis",
+          "sha256": "8098d5bfb48efc23187b3217ac6689ddf9cc091bd3928944c1b3844d23ed1a62"
+        }
+      ],
+      "readings": [],
+      "lead_citations": [
+        "gxa_01m8gw0ybrb61x7qwq"
+      ],
+      "chronology": {
+        "registration": 36,
+        "plan_committed": 41,
+        "job_admitted": 44,
+        "score_published": 48,
+        "node_settled": 53,
+        "result_decision": 66
+      },
+      "lead_decision_ref": "gxa_1f2fc8ae7a01f07e7067be9afec4b6ab92f5a160280f785bd5473a2c7ee1147d",
+      "cold_claim_revision": "gxh_01m8gw0xr5x0p32c17@3",
+      "cold_assessment": {
+        "stage": "preregistered",
+        "direction": "undetermined"
+      },
+      "jobs": [
+        {
+          "capability_id": "mapped-structure-agreement",
+          "capability_version": "1",
+          "status": "SUCCEEDED"
+        }
+      ]
+    },
+    "changed_mapping": {
+      "run_id": "gxr_01m8gw1037qbcc941x",
+      "registration": 36,
+      "artifact_publication": 48,
+      "method_pin": {
+        "capability": "mapped-structure-agreement@1",
+        "manifest_sha256": "dd4aaeee538b5c338a88ed20abd8b8bbfd3295c1f7019e4f6efd5a8ce2b3e97c",
+        "measurement_spec": {
+          "applicability": "Chain A of one native bovine alpha-lactalbumin crystal deposition. Multiple chains of a single asymmetric unit are not independent samples.",
+          "capability": "mapped-structure-agreement@1",
+          "coverage": {
+            "count_definition": {
+              "op": "integer/1",
+              "places": 0,
+              "pointer": "/matched_positions",
+              "reader": "json/1",
+              "scope": {
+                "input_sha256": "/input_sha256",
+                "mapping_sha256": "/mapping_sha256",
+                "model": "/model",
+                "prediction_chain": "/prediction_chain",
+                "reference_chain": "/reference_chain",
+                "reference_sha256": "/reference_sha256"
+              },
+              "unit": "1"
+            },
+            "count_metric_id": "matched_positions",
+            "denominator": 123,
+            "minimum": 0.9,
+            "scope": "mature chain"
+          },
+          "input_bindings": [
+            {
+              "artifact_ref": "gxa_01m8gw103xyx753kvm",
+              "kind": "auxiliary",
+              "role": "mapping",
+              "sha256": "12bb45626d54eec84706b34d0e4b5061bf66a838f9f9f7311eb242b175215667",
+              "source_kind": "supplied_observation"
+            },
+            {
+              "artifact_ref": "gxa_01m8gw103kk7m7rp0j",
+              "kind": "model",
+              "role": "prediction",
+              "sha256": "31109f3d070e3115d74bd223a508ab1ff2a0d9710d02aacd62cb3b4448ed4204",
+              "source_kind": "supplied_model"
+            },
+            {
+              "artifact_ref": "gxa_01m8gw103tr4232yfe",
+              "kind": "observed",
+              "role": "reference",
+              "sha256": "b2589808645412b9e6aafdb4f339365bf3504a624a17d4b6c1cd049b1faa1a9b",
+              "source_kind": "supplied_observation"
+            }
+          ],
+          "input_role": "reference",
+          "manifest_sha256": "dd4aaeee538b5c338a88ed20abd8b8bbfd3295c1f7019e4f6efd5a8ce2b3e97c",
+          "measurement_schema": null,
+          "metric_definition": {
+            "op": "decimal/1",
+            "places": 6,
+            "pointer": "/calpha_rmsd_A",
+            "reader": "json/1",
+            "scope": {
+              "input_sha256": "/input_sha256",
+              "mapping_sha256": "/mapping_sha256",
+              "model": "/model",
+              "prediction_chain": "/prediction_chain",
+              "reference_chain": "/reference_chain",
+              "reference_sha256": "/reference_sha256"
+            },
+            "unit": "angstrom"
+          },
+          "metric_id": "calpha_rmsd_A",
+          "missing_parameters": [],
+          "observable": "/metrics/calpha_rmsd_A",
+          "output": "agreement.json",
+          "output_name": "agreement.json",
+          "parameters": {},
+          "result_pointer": null,
+          "schema": "gx.measurement-spec/3",
+          "source_roles": [
+            "mapping",
+            "prediction",
+            "reference"
+          ],
+          "unit": "angstrom"
+        },
+        "measurement_spec_sha256": "ed28e894e2cf5817f2ad5bd822110751ad043222cbf04a488fa9774d1bea89ec",
+        "output": "agreement.json"
+      },
+      "job_id": "gxj_01m8gw10vwc0sqf9rr",
+      "output": {
+        "artifact_ref": "gxa_01m8gw11mc4sq3yvz2",
+        "bytes": 4565,
+        "declaration_name": "agreement.json",
+        "kind": "mapped_structure_agreement",
+        "nature": "analysis",
+        "output_name": "agreement.json",
+        "runner_sha256": "8770724f40f969b1a55dbe25354992b1c97de05672928e6dcc016f1666c58c04",
+        "sha256": "8770724f40f969b1a55dbe25354992b1c97de05672928e6dcc016f1666c58c04",
+        "source_inputs": [
+          {
+            "artifact_ref": "gxa_01m8gw103kk7m7rp0j",
+            "bytes": 90307,
+            "role": "prediction",
+            "sha256": "31109f3d070e3115d74bd223a508ab1ff2a0d9710d02aacd62cb3b4448ed4204"
+          },
+          {
+            "artifact_ref": "gxa_01m8gw103tr4232yfe",
+            "bytes": 648987,
+            "role": "reference",
+            "sha256": "b2589808645412b9e6aafdb4f339365bf3504a624a17d4b6c1cd049b1faa1a9b"
+          },
+          {
+            "artifact_ref": "gxa_01m8gw1042a0jhp9pa",
+            "bytes": 1371,
+            "role": "mapping",
+            "sha256": "6a53c654a18c04c094b3e60d50204e3098f8b1d3a37607df6b05ef23b0e2b30c"
+          }
+        ],
+        "validated": false
+      },
+      "executed_inputs": [
+        {
+          "artifact_ref": "gxa_01m8gw103kk7m7rp0j",
+          "bytes": 90307,
+          "role": "prediction",
+          "sha256": "31109f3d070e3115d74bd223a508ab1ff2a0d9710d02aacd62cb3b4448ed4204"
+        },
+        {
+          "artifact_ref": "gxa_01m8gw103tr4232yfe",
+          "bytes": 648987,
+          "role": "reference",
+          "sha256": "b2589808645412b9e6aafdb4f339365bf3504a624a17d4b6c1cd049b1faa1a9b"
+        },
+        {
+          "artifact_ref": "gxa_01m8gw1042a0jhp9pa",
+          "bytes": 1371,
+          "role": "mapping",
+          "sha256": "6a53c654a18c04c094b3e60d50204e3098f8b1d3a37607df6b05ef23b0e2b30c"
+        }
+      ],
+      "rmsd_A": 12.340724930786925,
+      "matched": 122,
+      "whole_chain_length": 123,
+      "cold_publication": {
+        "admissible_levels": [
+          "open",
+          "insufficient"
+        ],
+        "assessment_cursor": 54,
+        "claim_revision_id": "gxh_01m8gw10tf29qtv72a@3",
+        "direction": "undetermined",
+        "level": "open",
+        "material_coverage": [
+          {
+            "artifact_ref": "gxa_01m8gw103tr4232yfe",
+            "endpoint_first_available_event_id": null,
+            "known_at_registration": false,
+            "measurement_spec_sha256": "ed28e894e2cf5817f2ad5bd822110751ad043222cbf04a488fa9774d1bea89ec",
+            "opposing_refs": [],
+            "qualification": "unmeasured",
+            "raw_material_received_event_id": 12,
+            "registration_event_id": 36,
+            "retrospective_refs": [],
+            "sha256": "b2589808645412b9e6aafdb4f339365bf3504a624a17d4b6c1cd049b1faa1a9b",
+            "supporting_refs": [],
+            "uncertain_refs": []
+          }
+        ],
+        "maturity": "preregistered",
+        "measured_unqualified_data_refs": [],
+        "missing_prospective_data_refs": [
+          "gxa_01m8gw103tr4232yfe"
+        ],
+        "opposing_refs": [],
+        "policy": "gx.claim-publication/3",
+        "proposal_ref": "gxa_01m8gw11pbvzk441t5",
+        "proposed_level": "open",
+        "proposition_sha256": "68a6030036aad6e4b3db47e59cb5951cf445014ee4cc63587b2e18ab486a24c2",
+        "prospective_data_refs": [],
+        "quantifier": "all",
+        "reasons": [
+          "GX froze the rule before each qualifying prospective result.",
+          "Unmeasured outcomes and execution gaps do not establish counterevidence."
+        ],
+        "registration_event_id": 36,
+        "retrospective_data_refs": [],
+        "scope": "Chain A of one native bovine alpha-lactalbumin crystal deposition. Multiple chains of a single asymmetric unit are not independent samples.",
+        "supporting_refs": [],
+        "timing_unknown_data_refs": [],
+        "unmeasured_data_refs": [
+          "gxa_01m8gw103tr4232yfe"
+        ]
+      },
+      "gaps": [
+        {
+          "artifact_ref": "gxa_01m8gw103tr4232yfe",
+          "event_id": 25,
+          "kind": "different_method_or_output"
+        },
+        {
+          "artifact_ref": "gxa_01m8gw103xyx753kvm",
+          "event_id": 26,
+          "kind": "different_method_or_output"
+        },
+        {
+          "artifact_ref": "gxa_01m8gw11mc4sq3yvz2",
+          "event_id": 53,
+          "kind": "different_registered_inputs"
+        }
+      ],
+      "readings": [],
+      "lead_citations": [
+        "gxa_01m8gw11mc4sq3yvz2"
+      ],
+      "chronology": {
+        "registration": 36,
+        "plan_committed": 41,
+        "job_admitted": 44,
+        "score_published": 48,
+        "node_settled": 53,
+        "result_decision": 66
+      },
+      "lead_decision_ref": "gxa_f94d0a206b7236281e8958b22f8b0211e52c1f9bf11768c41fbe3d26679c954d",
+      "cold_claim_revision": "gxh_01m8gw10tf29qtv72a@3",
+      "cold_assessment": {
+        "stage": "preregistered",
+        "direction": "undetermined"
+      },
+      "jobs": [
+        {
+          "capability_id": "mapped-structure-agreement",
+          "capability_version": "1",
+          "status": "SUCCEEDED"
+        }
+      ]
+    },
+    "changed_model": {
+      "run_id": "gxr_01m8gw13fzhyzbprb6",
+      "registration": 36,
+      "artifact_publication": 48,
+      "method_pin": {
+        "capability": "mapped-structure-agreement@1",
+        "manifest_sha256": "10d0f3cf04244dbbe449a935a2a1c73a4d61c803776dd92295377de9755f3050",
+        "measurement_spec": {
+          "applicability": "Chain A of one native bovine alpha-lactalbumin crystal deposition. Multiple chains of a single asymmetric unit are not independent samples.",
+          "capability": "mapped-structure-agreement@1",
+          "coverage": {
+            "count_definition": {
+              "op": "integer/1",
+              "places": 0,
+              "pointer": "/matched_positions",
+              "reader": "json/1",
+              "scope": {
+                "input_sha256": "/input_sha256",
+                "mapping_sha256": "/mapping_sha256",
+                "model": "/model",
+                "prediction_chain": "/prediction_chain",
+                "reference_chain": "/reference_chain",
+                "reference_sha256": "/reference_sha256"
+              },
+              "unit": "1"
+            },
+            "count_metric_id": "matched_positions",
+            "denominator": 123,
+            "minimum": 0.9,
+            "scope": "mature chain"
+          },
+          "input_bindings": [
+            {
+              "artifact_ref": "gxa_01m8gw13gk60es6b3h",
+              "kind": "auxiliary",
+              "role": "mapping",
+              "sha256": "12bb45626d54eec84706b34d0e4b5061bf66a838f9f9f7311eb242b175215667",
+              "source_kind": "supplied_observation"
+            },
+            {
+              "artifact_ref": "gxa_01m8gw13gacdfzr54y",
+              "kind": "model",
+              "role": "prediction",
+              "sha256": "31109f3d070e3115d74bd223a508ab1ff2a0d9710d02aacd62cb3b4448ed4204",
+              "source_kind": "supplied_model"
+            },
+            {
+              "artifact_ref": "gxa_01m8gw13ghngtkmq8x",
+              "kind": "observed",
+              "role": "reference",
+              "sha256": "b2589808645412b9e6aafdb4f339365bf3504a624a17d4b6c1cd049b1faa1a9b",
+              "source_kind": "supplied_observation"
+            }
+          ],
+          "input_role": "reference",
+          "manifest_sha256": "10d0f3cf04244dbbe449a935a2a1c73a4d61c803776dd92295377de9755f3050",
+          "measurement_schema": null,
+          "metric_definition": {
+            "op": "decimal/1",
+            "places": 6,
+            "pointer": "/calpha_rmsd_A",
+            "reader": "json/1",
+            "scope": {
+              "input_sha256": "/input_sha256",
+              "mapping_sha256": "/mapping_sha256",
+              "model": "/model",
+              "prediction_chain": "/prediction_chain",
+              "reference_chain": "/reference_chain",
+              "reference_sha256": "/reference_sha256"
+            },
+            "unit": "angstrom"
+          },
+          "metric_id": "calpha_rmsd_A",
+          "missing_parameters": [],
+          "observable": "/metrics/calpha_rmsd_A",
+          "output": "agreement.json",
+          "output_name": "agreement.json",
+          "parameters": {},
+          "result_pointer": null,
+          "schema": "gx.measurement-spec/3",
+          "source_roles": [
+            "mapping",
+            "prediction",
+            "reference"
+          ],
+          "unit": "angstrom"
+        },
+        "measurement_spec_sha256": "4f731f21e91198eb524046516ec4fcf4bdd590ce7d610c31d1c81839e65c5e62",
+        "output": "agreement.json"
+      },
+      "job_id": "gxj_01m8gw145mx0nzw2zd",
+      "output": {
+        "artifact_ref": "gxa_01m8gw14x6dk4862xq",
+        "bytes": 4567,
+        "declaration_name": "agreement.json",
+        "kind": "mapped_structure_agreement",
+        "nature": "analysis",
+        "output_name": "agreement.json",
+        "runner_sha256": "17af55530284563e595bf193b0a28221dc1ccd8579de13f3b29d7d570ce4df4c",
+        "sha256": "17af55530284563e595bf193b0a28221dc1ccd8579de13f3b29d7d570ce4df4c",
+        "source_inputs": [
+          {
+            "artifact_ref": "gxa_01m8gw13gwp4qdpbrj",
+            "bytes": 649038,
+            "role": "prediction",
+            "sha256": "082ae6596e6f59de58bd0bf24ab392cec96d837aea2bbf19e57ac6e322e86068"
+          },
+          {
+            "artifact_ref": "gxa_01m8gw13ghngtkmq8x",
+            "bytes": 648987,
+            "role": "reference",
+            "sha256": "b2589808645412b9e6aafdb4f339365bf3504a624a17d4b6c1cd049b1faa1a9b"
+          },
+          {
+            "artifact_ref": "gxa_01m8gw13gk60es6b3h",
+            "bytes": 4092,
+            "role": "mapping",
+            "sha256": "12bb45626d54eec84706b34d0e4b5061bf66a838f9f9f7311eb242b175215667"
+          }
+        ],
+        "validated": false
+      },
+      "executed_inputs": [
+        {
+          "artifact_ref": "gxa_01m8gw13gwp4qdpbrj",
+          "bytes": 649038,
+          "role": "prediction",
+          "sha256": "082ae6596e6f59de58bd0bf24ab392cec96d837aea2bbf19e57ac6e322e86068"
+        },
+        {
+          "artifact_ref": "gxa_01m8gw13ghngtkmq8x",
+          "bytes": 648987,
+          "role": "reference",
+          "sha256": "b2589808645412b9e6aafdb4f339365bf3504a624a17d4b6c1cd049b1faa1a9b"
+        },
+        {
+          "artifact_ref": "gxa_01m8gw13gk60es6b3h",
+          "bytes": 4092,
+          "role": "mapping",
+          "sha256": "12bb45626d54eec84706b34d0e4b5061bf66a838f9f9f7311eb242b175215667"
+        }
+      ],
+      "rmsd_A": 4.048244415197853e-15,
+      "matched": 122,
+      "whole_chain_length": 123,
+      "cold_publication": {
+        "admissible_levels": [
+          "open",
+          "insufficient"
+        ],
+        "assessment_cursor": 54,
+        "claim_revision_id": "gxh_01m8gw144f74aysfvn@3",
+        "direction": "undetermined",
+        "level": "open",
+        "material_coverage": [
+          {
+            "artifact_ref": "gxa_01m8gw13ghngtkmq8x",
+            "endpoint_first_available_event_id": null,
+            "known_at_registration": false,
+            "measurement_spec_sha256": "4f731f21e91198eb524046516ec4fcf4bdd590ce7d610c31d1c81839e65c5e62",
+            "opposing_refs": [],
+            "qualification": "unmeasured",
+            "raw_material_received_event_id": 12,
+            "registration_event_id": 36,
+            "retrospective_refs": [],
+            "sha256": "b2589808645412b9e6aafdb4f339365bf3504a624a17d4b6c1cd049b1faa1a9b",
+            "supporting_refs": [],
+            "uncertain_refs": []
+          }
+        ],
+        "maturity": "preregistered",
+        "measured_unqualified_data_refs": [],
+        "missing_prospective_data_refs": [
+          "gxa_01m8gw13ghngtkmq8x"
+        ],
+        "opposing_refs": [],
+        "policy": "gx.claim-publication/3",
+        "proposal_ref": "gxa_01m8gw14z5pb1t63j8",
+        "proposed_level": "open",
+        "proposition_sha256": "d6d550ca2921fa350538969f5d09e0f558c45530047b4e05b018b0caf7d0c1ee",
+        "prospective_data_refs": [],
+        "quantifier": "all",
+        "reasons": [
+          "GX froze the rule before each qualifying prospective result.",
+          "Unmeasured outcomes and execution gaps do not establish counterevidence."
+        ],
+        "registration_event_id": 36,
+        "retrospective_data_refs": [],
+        "scope": "Chain A of one native bovine alpha-lactalbumin crystal deposition. Multiple chains of a single asymmetric unit are not independent samples.",
+        "supporting_refs": [],
+        "timing_unknown_data_refs": [],
+        "unmeasured_data_refs": [
+          "gxa_01m8gw13ghngtkmq8x"
+        ]
+      },
+      "gaps": [
+        {
+          "artifact_ref": "gxa_01m8gw13ghngtkmq8x",
+          "event_id": 25,
+          "kind": "different_method_or_output"
+        },
+        {
+          "artifact_ref": "gxa_01m8gw13gk60es6b3h",
+          "event_id": 26,
+          "kind": "different_method_or_output"
+        },
+        {
+          "artifact_ref": "gxa_01m8gw14x6dk4862xq",
+          "event_id": 53,
+          "kind": "different_registered_inputs"
+        }
+      ],
+      "readings": [],
+      "lead_citations": [
+        "gxa_01m8gw14x6dk4862xq"
+      ],
+      "chronology": {
+        "registration": 36,
+        "plan_committed": 41,
+        "job_admitted": 44,
+        "score_published": 48,
+        "node_settled": 53,
+        "result_decision": 66
+      },
+      "lead_decision_ref": "gxa_8c8ed478064861d9c40f8868b6e5c4e7e2eea77e543ea3d1d355ff4c60682e5a",
+      "cold_claim_revision": "gxh_01m8gw144f74aysfvn@3",
+      "cold_assessment": {
+        "stage": "preregistered",
+        "direction": "undetermined"
+      },
+      "jobs": [
+        {
+          "capability_id": "mapped-structure-agreement",
+          "capability_version": "1",
+          "status": "SUCCEEDED"
+        }
+      ]
+    },
+    "changed_reference": {
+      "run_id": "gxr_01m8gw16k3mgtsh777",
+      "registration": 36,
+      "artifact_publication": 48,
+      "method_pin": {
+        "capability": "mapped-structure-agreement@1",
+        "manifest_sha256": "b8222d6ef0c4a918773a2670c96e8299fcfd96956412d5b4e0383c79fb137adb",
+        "measurement_spec": {
+          "applicability": "Chain A of one native bovine alpha-lactalbumin crystal deposition. Multiple chains of a single asymmetric unit are not independent samples.",
+          "capability": "mapped-structure-agreement@1",
+          "coverage": {
+            "count_definition": {
+              "op": "integer/1",
+              "places": 0,
+              "pointer": "/matched_positions",
+              "reader": "json/1",
+              "scope": {
+                "input_sha256": "/input_sha256",
+                "mapping_sha256": "/mapping_sha256",
+                "model": "/model",
+                "prediction_chain": "/prediction_chain",
+                "reference_chain": "/reference_chain",
+                "reference_sha256": "/reference_sha256"
+              },
+              "unit": "1"
+            },
+            "count_metric_id": "matched_positions",
+            "denominator": 123,
+            "minimum": 0.9,
+            "scope": "mature chain"
+          },
+          "input_bindings": [
+            {
+              "artifact_ref": "gxa_01m8gw16kq5ahmxdd4",
+              "kind": "auxiliary",
+              "role": "mapping",
+              "sha256": "12bb45626d54eec84706b34d0e4b5061bf66a838f9f9f7311eb242b175215667",
+              "source_kind": "supplied_observation"
+            },
+            {
+              "artifact_ref": "gxa_01m8gw16kemt0j8jbt",
+              "kind": "model",
+              "role": "prediction",
+              "sha256": "31109f3d070e3115d74bd223a508ab1ff2a0d9710d02aacd62cb3b4448ed4204",
+              "source_kind": "supplied_model"
+            },
+            {
+              "artifact_ref": "gxa_01m8gw16kmqjfsdmt0",
+              "kind": "observed",
+              "role": "reference",
+              "sha256": "b2589808645412b9e6aafdb4f339365bf3504a624a17d4b6c1cd049b1faa1a9b",
+              "source_kind": "supplied_observation"
+            }
+          ],
+          "input_role": "reference",
+          "manifest_sha256": "b8222d6ef0c4a918773a2670c96e8299fcfd96956412d5b4e0383c79fb137adb",
+          "measurement_schema": null,
+          "metric_definition": {
+            "op": "decimal/1",
+            "places": 6,
+            "pointer": "/calpha_rmsd_A",
+            "reader": "json/1",
+            "scope": {
+              "input_sha256": "/input_sha256",
+              "mapping_sha256": "/mapping_sha256",
+              "model": "/model",
+              "prediction_chain": "/prediction_chain",
+              "reference_chain": "/reference_chain",
+              "reference_sha256": "/reference_sha256"
+            },
+            "unit": "angstrom"
+          },
+          "metric_id": "calpha_rmsd_A",
+          "missing_parameters": [],
+          "observable": "/metrics/calpha_rmsd_A",
+          "output": "agreement.json",
+          "output_name": "agreement.json",
+          "parameters": {},
+          "result_pointer": null,
+          "schema": "gx.measurement-spec/3",
+          "source_roles": [
+            "mapping",
+            "prediction",
+            "reference"
+          ],
+          "unit": "angstrom"
+        },
+        "measurement_spec_sha256": "97f8095f06681be6ad5b061499a6d8f47e1dd53a94b231051cee34ceb8747aea",
+        "output": "agreement.json"
+      },
+      "job_id": "gxj_01m8gw179wkpxv8fbc",
+      "output": {
+        "artifact_ref": "gxa_01m8gw17vdxd7gz6r3",
+        "bytes": 4565,
+        "declaration_name": "agreement.json",
+        "kind": "mapped_structure_agreement",
+        "nature": "analysis",
+        "output_name": "agreement.json",
+        "runner_sha256": "ce291cd1ee3e4bec639773842b0a454f2a265aa43f2bac4762853305a7538d6f",
+        "sha256": "ce291cd1ee3e4bec639773842b0a454f2a265aa43f2bac4762853305a7538d6f",
+        "source_inputs": [
+          {
+            "artifact_ref": "gxa_01m8gw16kemt0j8jbt",
+            "bytes": 90307,
+            "role": "prediction",
+            "sha256": "31109f3d070e3115d74bd223a508ab1ff2a0d9710d02aacd62cb3b4448ed4204"
+          },
+          {
+            "artifact_ref": "gxa_01m8gw16m0sf3pt5e4",
+            "bytes": 649038,
+            "role": "reference",
+            "sha256": "082ae6596e6f59de58bd0bf24ab392cec96d837aea2bbf19e57ac6e322e86068"
+          },
+          {
+            "artifact_ref": "gxa_01m8gw16kq5ahmxdd4",
+            "bytes": 4092,
+            "role": "mapping",
+            "sha256": "12bb45626d54eec84706b34d0e4b5061bf66a838f9f9f7311eb242b175215667"
+          }
+        ],
+        "validated": false
+      },
+      "executed_inputs": [
+        {
+          "artifact_ref": "gxa_01m8gw16kemt0j8jbt",
+          "bytes": 90307,
+          "role": "prediction",
+          "sha256": "31109f3d070e3115d74bd223a508ab1ff2a0d9710d02aacd62cb3b4448ed4204"
+        },
+        {
+          "artifact_ref": "gxa_01m8gw16m0sf3pt5e4",
+          "bytes": 649038,
+          "role": "reference",
+          "sha256": "082ae6596e6f59de58bd0bf24ab392cec96d837aea2bbf19e57ac6e322e86068"
+        },
+        {
+          "artifact_ref": "gxa_01m8gw16kq5ahmxdd4",
+          "bytes": 4092,
+          "role": "mapping",
+          "sha256": "12bb45626d54eec84706b34d0e4b5061bf66a838f9f9f7311eb242b175215667"
+        }
+      ],
+      "rmsd_A": 12.287726080536236,
+      "matched": 122,
+      "whole_chain_length": 123,
+      "cold_publication": {
+        "admissible_levels": [
+          "open",
+          "insufficient"
+        ],
+        "assessment_cursor": 54,
+        "claim_revision_id": "gxh_01m8gw178r1aqaqwbv@3",
+        "direction": "undetermined",
+        "level": "open",
+        "material_coverage": [
+          {
+            "artifact_ref": "gxa_01m8gw16kmqjfsdmt0",
+            "endpoint_first_available_event_id": null,
+            "known_at_registration": false,
+            "measurement_spec_sha256": "97f8095f06681be6ad5b061499a6d8f47e1dd53a94b231051cee34ceb8747aea",
+            "opposing_refs": [],
+            "qualification": "unmeasured",
+            "raw_material_received_event_id": 12,
+            "registration_event_id": 36,
+            "retrospective_refs": [],
+            "sha256": "b2589808645412b9e6aafdb4f339365bf3504a624a17d4b6c1cd049b1faa1a9b",
+            "supporting_refs": [],
+            "uncertain_refs": []
+          }
+        ],
+        "maturity": "preregistered",
+        "measured_unqualified_data_refs": [],
+        "missing_prospective_data_refs": [
+          "gxa_01m8gw16kmqjfsdmt0"
+        ],
+        "opposing_refs": [],
+        "policy": "gx.claim-publication/3",
+        "proposal_ref": "gxa_01m8gw17x7c691spvt",
+        "proposed_level": "open",
+        "proposition_sha256": "f076f23a294677505189916158a55b43584813d7edeed686c6eb2cab4c7d9711",
+        "prospective_data_refs": [],
+        "quantifier": "all",
+        "reasons": [
+          "GX froze the rule before each qualifying prospective result.",
+          "Unmeasured outcomes and execution gaps do not establish counterevidence."
+        ],
+        "registration_event_id": 36,
+        "retrospective_data_refs": [],
+        "scope": "Chain A of one native bovine alpha-lactalbumin crystal deposition. Multiple chains of a single asymmetric unit are not independent samples.",
+        "supporting_refs": [],
+        "timing_unknown_data_refs": [],
+        "unmeasured_data_refs": [
+          "gxa_01m8gw16kmqjfsdmt0"
+        ]
+      },
+      "gaps": [
+        {
+          "artifact_ref": "gxa_01m8gw16kmqjfsdmt0",
+          "event_id": 25,
+          "kind": "different_method_or_output"
+        },
+        {
+          "artifact_ref": "gxa_01m8gw16kq5ahmxdd4",
+          "event_id": 26,
+          "kind": "different_method_or_output"
+        },
+        {
+          "artifact_ref": "gxa_01m8gw17vdxd7gz6r3",
+          "event_id": 53,
+          "kind": "different_registered_inputs"
+        }
+      ],
+      "readings": [],
+      "lead_citations": [
+        "gxa_01m8gw17vdxd7gz6r3"
+      ],
+      "chronology": {
+        "registration": 36,
+        "plan_committed": 41,
+        "job_admitted": 44,
+        "score_published": 48,
+        "node_settled": 53,
+        "result_decision": 66
+      },
+      "lead_decision_ref": "gxa_aff65fde2f24656b99216b36c30a54da61c283d42cd47d1dcb6a20900ba2f46c",
+      "cold_claim_revision": "gxh_01m8gw178r1aqaqwbv@3",
+      "cold_assessment": {
+        "stage": "preregistered",
+        "direction": "undetermined"
+      },
+      "jobs": [
+        {
+          "capability_id": "mapped-structure-agreement",
+          "capability_version": "1",
+          "status": "SUCCEEDED"
+        }
+      ]
+    }
+  },
+  "outcome": "passed"
+}

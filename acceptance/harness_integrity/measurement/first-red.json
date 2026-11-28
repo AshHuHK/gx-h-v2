@@ -1,0 +1,15 @@
+{
+  "evidence": "Public CPU replay of previously published coordinates; scripted native Lead transport",
+  "source_commit": "706b50a86545ab3442a4b0459377db21f3ce69e3",
+  "archived_result_sha256": "ce0913aabfd1aad802150d6ca47e3cac611e453a1cb31dcd194d6c7a5fce0fb3",
+  "archived_machine_verdicts": [
+    "registered_without_qualifying_result",
+    "registered_without_qualifying_result"
+  ],
+  "external_model_calls": 0,
+  "new_gpu_jobs": 0,
+  "cases": {},
+  "outcome": "failed",
+  "error": "SCHEMA_INVALID: Invalid falsifiable prediction: $.method: property 'input_bindings' is not allowed, $.method: property 'coverage' is not allowed",
+  "exception": "SchemaInvalid"
+}

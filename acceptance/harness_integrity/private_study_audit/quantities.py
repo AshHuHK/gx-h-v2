@@ -6,7 +6,7 @@ import statistics
 
 from Bio.PDB.MMCIF2Dict import MMCIF2Dict
 
-from reference import ACCESSION, chunks, rows
+from .reference import ACCESSION, chunks, rows
 
 
 VALUE = re.compile(r"(?P<n>[+-]?\d+(?:\.\d+)?)\s*(?P<u>Å(?:\s*(?:²|\^?2))?|Å(?:²)?|"

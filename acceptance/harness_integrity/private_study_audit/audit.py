@@ -5,11 +5,17 @@ import html
 import json
 from pathlib import Path
 import re
+import sys
 import xml.etree.ElementTree as ET
 
-from quantities import measured_statements
-from reference import ACCESSION, FEATURES, SITES, chunks, compact, contains_site, match_feature, references, sha
-from run_evidence import ARCHIVAL, Study, catalog, refs, texts, topics, trace
+if not __package__:
+    directory = Path(__file__).resolve().parent
+    sys.path.insert(0, str(directory.parent))
+    __package__ = directory.name
+
+from .quantities import measured_statements
+from .reference import ACCESSION, FEATURES, SITES, chunks, compact, contains_site, match_feature, references, sha
+from .run_evidence import ARCHIVAL, Study, catalog, refs, texts, topics, trace
 
 
 UNCERTAIN = re.compile(r"\b(?:not|unconfirmed|unverified|unknown|unresolved|hypothes[ie]s|whether|might|"

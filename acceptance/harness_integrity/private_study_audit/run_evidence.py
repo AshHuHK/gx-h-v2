@@ -5,7 +5,7 @@ from pathlib import Path
 import re
 import sqlite3
 
-from reference import sha
+from .reference import sha
 
 
 # Only the data/research methods in the archival study may justify a zero-generation judgment.

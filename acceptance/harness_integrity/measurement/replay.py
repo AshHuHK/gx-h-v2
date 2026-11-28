@@ -220,22 +220,36 @@ def main():
         assert digest(ARCHIVE / "first-run/result.json") == archive_before
         cases = receipt["cases"]
         assert cases["full"]["cold_publication"]["direction"] == ("undetermined" if args.legacy else "opposed")
-        if not args.legacy:
+        if args.legacy:
+            assert "measurement_verdicts" not in cases["full"]["cold_publication"]
+        else:
             assert cases["partial"]["cold_publication"]["direction"] == "undetermined"
-            full_coverage = cases["full"]["readings"][0]["measurement"]["coverage"]
+            assert cases["partial"]["cold_assessment"] == {"stage": "preregistered", "direction": "undetermined"}
+            partial_publication = cases["partial"]["cold_publication"]
+            assert partial_publication["level"] == "open" and not partial_publication["supporting_refs"]
+            assert not partial_publication["opposing_refs"] and not cases["partial"]["readings"]
             for key, count, eligible in (("full", 122, True), ("partial", 3, False)):
-                coverage = (full_coverage if eligible else next(g["measurement"]["coverage"]
-                            for g in cases[key]["gaps"] if g["kind"] == "insufficient_coverage"))
+                item = cases[key]["readings"][0] if eligible else next(
+                    gap for gap in cases[key]["gaps"] if gap["kind"] == "insufficient_coverage")
+                measurement = item["measurement"]
+                coverage = measurement["coverage"]
                 assert (coverage["numerator"], coverage["denominator"], coverage["eligible"]) == (count, 123, eligible)
                 assert (coverage["count_metric_id"], coverage["minimum"], coverage["scope"]) == ("matched_positions", 0.9, "mature chain")
                 assert coverage["count_metric_ref"]
+                (verdict,) = cases[key]["cold_publication"]["measurement_verdicts"]
+                assert verdict["verdict"] == ("opposed" if eligible else "insufficient")
+                assert verdict["artifact_ref"] == cases[key]["output"]["artifact_ref"]
+                assert verdict["metric_ref"] == measurement["metric_ref"]
+                assert verdict["coverage"] == coverage
             for key in ("changed_mapping", "changed_reference", "changed_model"):
                 rejected = cases[key]
                 assert rejected["cold_publication"]["direction"] == "undetermined" and not rejected["readings"]
                 assert any(g["kind"] == "different_registered_inputs" for g in rejected["gaps"])
+                assert "measurement_verdicts" not in rejected["cold_publication"]
             assert cases["full"]["cold_publication"]["level"] == "contested"
             assert cases["full"]["output"]["sha256"] == digest(ARCHIVE / "first-run/agreement.json")
             assert cases["full"]["late_publication"]["retrospective_data_refs"]
+            assert "measurement_verdicts" not in cases["full"]["late_publication"]
         receipt["outcome"] = "passed"
     except Exception as exc:
         receipt.update(outcome="failed", error=str(exc), exception=type(exc).__name__)

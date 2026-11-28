@@ -311,3 +311,64 @@ present. The real cause stayed hidden because matplotlib invokes ffmpeg with
 `-loglevel error`. The fix does not depend on knowing it: an automated design Job should not
 render video, so all three plot and animation switches are forced off by the method regardless
 of the preset.
+
+
+## org.gx.model-apnovo@1.0.0
+
+Digest `865c13738fbf33be5fbaafab6fc90a1a89adaf78ff98218b51433a0f59da29df`, `plugin verify` with
+no failures. Proven on upstream's own kemp eliminase benchmark.
+
+AP.Novo builds a protein around a bare active site: that benchmark's input is three residues,
+a Glu/Ser dyad on one chain and the transition-state analogue `6NT` on another. Measured
+output at 20 sampling steps: chain A of **131 residues** inside the requested 120-160, the
+ligand retained, and the dyad placed at **GLU 57** and **SER 110**.
+
+### Two copies of AP.Novo, and the entry script imported the wrong one
+
+| tree | structure_utils | has `add_license_and_terms_of_use_header` | mtime |
+|---|---|---|---|
+| `GX-harness/external/scientific/alphaprotein-novo` | 1347 lines | yes | 2026-11-03 |
+| `code/alphaprotein-novo` — what the editable install resolves to | 1303 lines | **no** | 2026-10-06 |
+
+The first run used the newer tree's `run_generator.py` while `import alphaprotein_novo`
+resolved to the older tree. It sampled a complete design, wrote a 77,872-byte PDB, and then
+died writing the mmCIF on that missing function. A process runs the code it imported, not the
+code you are reading. The source tree is now a pinned mount and the method asserts the library
+resolves inside it **before** sampling, rather than discovering the mismatch after spending a
+GPU budget.
+
+### The motif is verified, not assumed
+
+`is_author_naming` decides whether motif indices are author numbering or internal.
+`motif_spec.with_internal_naming` converts only when it is true, against a structure built
+through `generate_bioassembly()`, so the mapping is assembly-dependent. Pass author numbers
+with the flag false and the catalytic residues are placed somewhere else **and the run still
+succeeds**. For an enzyme that is the entire result, and nothing in the output says so.
+
+So the method sets the flag true, since TargetSpec carries author numbering, and then checks
+the model's own `*_motif.cif`, which is poly-alanine except at the motif positions. Identity is
+confirmed by identifying sidechain atoms, not by the residue label, because a label with no
+sidechain is a placeholder wearing a name. The scaffold segment lengths are checked against the
+ranges the motif string declares.
+
+Validated in both directions on the real output:
+
+| direction | result |
+|---|---|
+| the declared Glu/Ser dyad | `motif_landed: true`, placed at 57 and 110, segments **[56, 52, 21]** inside the declared [10-100], [2-80], [10-100], `layout_consistent: true` |
+| a catalytic HIS that was never placed | `motif_landed: false`, `missing_identities: {"HIS": 1}`, and the reason names `is_author_naming` as the usual cause |
+
+### Weights and output terms
+
+The run log confirms what the earlier recommendation argued: it loaded parameters straight from
+the directory holding `generator.bin.zst`, **unpacked nothing**. The archive stays packed.
+
+AP.Novo is a Google DeepMind model. Its parameters are available only directly from Google
+under WEIGHTS_TERMS_OF_USE, and every structure and sequence it writes carries an
+OUTPUT_TERMS_OF_USE header — which is exactly what the function missing from the older tree
+attaches. Those headers are preserved, and both terms are recorded in the manifest's licence
+basis.
+
+Honest limit on this run: 20 sampling steps against upstream's 1000 produced a
+compositionally skewed sequence (GLU 30, SER 24, ALA 22 of 131). It proves the pipeline, not a
+design.

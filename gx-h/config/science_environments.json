@@ -102,6 +102,26 @@
         "cpsea_disulfide_7bob.cif.gz",
         "cpsea_isopeptide_6rlv.cif.gz"
       ]
+    },
+    {
+      "mount": "science-code/apnovo",
+      "source": "${GX_DATA_ROOT}/GX-harness/external/scientific/alphaprotein-novo",
+      "kind": "code",
+      "purpose": "AP.Novo entry scripts and library. PINNED deliberately: this host carries a second copy at code/alphaprotein-novo, which is what the editable install resolves to and which is older (1303-line structure_utils, 2026-10-06, missing add_license_and_terms_of_use_header) than this one (1347 lines, 2026-11-03). Running one tree's entry against the other's library samples a full design and then fails writing it, so the method asserts both come from here.",
+      "expect": [
+        "run_generator.py",
+        "src/alphaprotein_novo/data/structure_utils.py",
+        "examples/kemp_eliminase/kemp_manifest.json"
+      ]
+    },
+    {
+      "mount": "science-weights/apnovo",
+      "source": "${GX_WEIGHTS_ROOT}/alphaprotein_novo",
+      "kind": "weights",
+      "purpose": "AP.Novo generator parameters, zstd-packed. run_generator documents .bin.zst and streams it through zstandard, so the archive is never unpacked.",
+      "expect": [
+        "generator.bin.zst"
+      ]
     }
   ],
   "environments": [

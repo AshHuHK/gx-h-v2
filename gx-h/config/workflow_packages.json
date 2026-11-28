@@ -159,6 +159,10 @@
     {
       "path": "org.gx.model-bindcraft/1.0.0",
       "sha256": "0b7536ffcede3e577be254f7de1e54e3aba6b81c5f39dd1d7c74972e726c706b"
+    },
+    {
+      "path": "org.gx.model-apnovo/1.0.0",
+      "sha256": "865c13738fbf33be5fbaafab6fc90a1a89adaf78ff98218b51433a0f59da29df"
     }
   ],
   "packages": [

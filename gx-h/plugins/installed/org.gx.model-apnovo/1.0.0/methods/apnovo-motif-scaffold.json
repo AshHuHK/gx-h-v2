@@ -1,0 +1,129 @@
+{
+  "entry_script": "job-scripts/apnovo_scaffold.py",
+  "manifest": {
+    "capability_id": "apnovo-motif-scaffold",
+    "version": "1",
+    "kind": "SCIENTIFIC_TOOL",
+    "env_id": "alphaprotein_novo",
+    "entry": {
+      "argv_template": [
+        "{env.python}",
+        "-I",
+        "-B",
+        "{entry_script}",
+        "--structure",
+        "{in.structure}",
+        "--target-spec",
+        "{in.target_spec}",
+        "--source-tree",
+        "{data.0}",
+        "--weights",
+        "{data.1}",
+        "--num-designs",
+        "{param.num_designs}",
+        "--num-sampling-steps",
+        "{param.num_sampling_steps}",
+        "--seed-start",
+        "{param.seed_start}",
+        "--seq-length-min",
+        "{param.seq_length_min}",
+        "--seq-length-max",
+        "{param.seq_length_max}",
+        "--out",
+        "{out.dir}"
+      ]
+    },
+    "parameter_defaults": {
+      "num_designs": 1,
+      "num_sampling_steps": 200,
+      "seed_start": 0,
+      "seq_length_min": 120,
+      "seq_length_max": 160
+    },
+    "method_card": {
+      "family": "enzyme_active_site_scaffold",
+      "objective": "Given a catalytic site as coordinates and a specification naming its residues, generate a protein scaffolded around that site, and report whether the catalytic residues actually landed rather than assuming they did.",
+      "mechanism": "Drives upstream's run_generator.py: a ParsedMotifSpec is built from the declared catalytic site, featurized into a DiffusionInput, and sampled through the ProteinDenoiser's reverse diffusion trajectory. is_author_naming is set TRUE because the TargetSpec carries author numbering; motif_spec.with_internal_naming only converts when that flag is true, against a structure built through generate_bioassembly, so the mapping is assembly-dependent. With the flag false, author numbers are read as internal positions, the catalytic residues are placed somewhere else, and the run still succeeds. Weights stay zstd-packed: run_generator reads .bin.zst and streams it through zstandard, so an unpacked file is not what it looks for. Needs a CUDA device under the generative_protein_design GPU scope.",
+      "estimator": "No score. The verdict is a verification. Upstream writes a *_motif.cif that is poly-alanine except at the motif positions, which carry their real identities and sidechains, so each declared catalytic residue is confirmed by its identifying sidechain atoms rather than by its residue label, because a label with no sidechain is a placeholder wearing a name. The scaffold segment lengths are checked against the ranges the motif string declares. A design whose motif did not land is counted under motif_verification_failed and never as a candidate. Validated in both directions: upstream's kemp benchmark output verified with GLU at 57 and SER at 110, segments 56/52/21 inside the declared 10-100, 2-80 and 10-100, and asking for a catalytic HIS that was never placed reported motif_landed false with the missing identity named.",
+      "training_data_lineage": "Upstream released checkpoint, held locally as a zstd-packed archive. This station did not train or fine-tune it. AP.Novo attaches Google DeepMind's Output Terms of Use to every structure and sequence it writes and those headers are preserved in the artifacts.",
+      "applicable_domain": "A catalytic site supplied as coordinates, optionally with a ligand on its own chain, as in upstream's benchmarks whose inputs are three residues. Sequence quality tracks num_sampling_steps: upstream's benchmarks use 1000, and a 20-step run produced a compositionally skewed sequence that should not be read as a design. This host carries two copies of AP.Novo and the editable install resolves to the older one, so the method asserts the entry script and the library come from one tree before sampling; running the newer entry against the older library samples a full design and then fails writing it."
+    },
+    "source": {
+      "path": "{harness}/plugins/installed/org.gx.model-apnovo/1.0.0/job-scripts/apnovo_scaffold.py",
+      "sha256": "e25356b2622aa531a90d5831c6cf4ea6637f0bd3753d2d25fa8f49e83c31af03"
+    },
+    "licence": "GX release source. AP.Novo is a runtime dependency used through its own entrypoint.",
+    "licence_basis": "AP.Novo (AlphaProtein Novo) is distributed by Google DeepMind. Its model parameters are available only directly from Google under the WEIGHTS_TERMS_OF_USE, and every structure and sequence it writes carries the OUTPUT_TERMS_OF_USE header, which governs use of the output. Those headers are preserved rather than stripped. Public wwPDB archival coordinates are CC0.",
+    "resources": {
+      "cpu_threads": 4,
+      "wall_seconds": 1080,
+      "memory_mib": 32768,
+      "gpu": {
+        "scope": "generative_protein_design",
+        "memory_mib": 16384
+      }
+    },
+    "weights": [
+      {
+        "path": "{harness}/var/science-weights/apnovo/generator.bin.zst",
+        "sha256": "f023bed8d3222223f3e0f14db09bf802bbab35c077c582d0fee7904a38128928",
+        "bytes": 547140096,
+        "load_mode": "NATIVE_FORMAT",
+        "upstream_digest": "Observed on this host. The archive stays packed: run_generator documents .bin.zst and model/params.py streams it through zstandard.ZstdDecompressor, handling sharded files too."
+      }
+    ],
+    "required_data": [
+      "{harness}/var/science-code/apnovo",
+      "{harness}/var/science-weights/apnovo"
+    ],
+    "outputs": [
+      {
+        "name": "candidate-cohort.json",
+        "kind": "file:gx_candidate_cohort",
+        "required": true,
+        "nature": "model_prediction",
+        "source_roles": [
+          "structure",
+          "target_spec"
+        ],
+        "metric_specs": {
+          "designs_generated": {
+            "reader": "json/1",
+            "op": "integer/1",
+            "pointer": "/denominators/generated",
+            "unit": "1",
+            "places": 0,
+            "scope": {
+              "cohort": "/cohort_id",
+              "target": "/target_id",
+              "capability": "/produced_by/capability"
+            }
+          },
+          "motif_verified": {
+            "reader": "json/1",
+            "op": "integer/1",
+            "pointer": "/denominators/passed",
+            "unit": "1",
+            "places": 0,
+            "scope": {
+              "cohort": "/cohort_id",
+              "target": "/target_id",
+              "capability": "/produced_by/capability"
+            }
+          }
+        }
+      },
+      {
+        "name": "upstream-run.log",
+        "kind": "file:upstream_log",
+        "required": true,
+        "nature": "observation",
+        "source_roles": [
+          "structure"
+        ],
+        "metric_specs": {}
+      }
+    ],
+    "limitations": "Backbone scaffolding with a sampled sequence, not a finished enzyme: no folding check, no catalytic geometry scoring beyond the motif's presence, and no activity claim. The resequence, folding and evaluation stages of upstream's manifest are separate entrypoints and are not run here. Needs a CUDA device, the pinned source tree and the packed weights."
+  }
+}

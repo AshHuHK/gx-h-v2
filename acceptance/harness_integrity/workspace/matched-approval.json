@@ -1,0 +1,49 @@
+{
+  "scope": "synthetic isolated meter, no model request",
+  "run_id": "gxr_01m8h6mk70e02jee7g",
+  "from_each": 40000000,
+  "to_each": 52000000,
+  "approval_id_pending_before": "gxap_01m8h6mkyg79g0ak1v",
+  "approval_id_used_by_normal_apply": "gxap_01m8h6mkyg79g0ak1v",
+  "all_original_approval_ids_after": {
+    "gxap_01m8h6mkyg79g0ak1v": "GRANTED",
+    "gxap_01m8h6mkyjh2fqzw9z": "PENDING",
+    "gxap_01m8h6mkyk0ct3kwf9": "PENDING"
+  },
+  "preview": {
+    "run_id": "gxr_01m8h6mk70e02jee7g",
+    "budget_ref": "gxb_01m8h6mk72w9b2zed9",
+    "resource": "tokens",
+    "current_limit": 40000000,
+    "previous_event": 2,
+    "parent_budget_ref": null,
+    "new_limit": 52000000,
+    "budget_scope": "workspace",
+    "workspace_id": "gx-research",
+    "project_ref": "gx-research",
+    "selected_run_budget_ref": "gxb_01m8h6mk75ev4khyxt",
+    "run_allotment": {
+      "run_id": "gxr_01m8h6mk70e02jee7g",
+      "budget_ref": "gxb_01m8h6mk75ev4khyxt",
+      "resource": "tokens",
+      "current_limit": 40000000,
+      "previous_event": 4,
+      "parent_budget_ref": "gxb_01m8h6mk72w9b2zed9",
+      "new_limit": 52000000
+    }
+  },
+  "receipt": {
+    "status": "committed",
+    "budget_scope": "workspace",
+    "preview_id": "large-preview",
+    "preview_sha256": "e805133d3d700b33a97f06331eae2b652e13b0af9b6f28ccbec435f5a93219d3",
+    "approval_id": "gxap_01m8h6mkyg79g0ak1v",
+    "resource": "tokens",
+    "limit": 52000000,
+    "workspace_id": "gx-research",
+    "workspace_budget_ref": "gxb_01m8h6mk72w9b2zed9",
+    "run_budget_ref": "gxb_01m8h6mk75ev4khyxt",
+    "run_limit": 52000000
+  },
+  "status_after": "PAUSED"
+}

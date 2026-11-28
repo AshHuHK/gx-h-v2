@@ -1,0 +1,89 @@
+{
+  "run_id": "gxr_01m8h6mp6yb3e92bap",
+  "original_tokens": 40000,
+  "approved": {
+    "status": "committed",
+    "budget_scope": "workspace",
+    "preview_id": "funding-proposal",
+    "preview_sha256": "2fb85c5a5a10884abd3f0a2a8cab12ac046240e1cb44e061b6afd38b3532063b",
+    "approval_id": "gxap_01m8h6mt9a15rpyrfz",
+    "resource": "tokens",
+    "limit": 52000,
+    "workspace_id": "gx-research",
+    "workspace_budget_ref": "gxb_01m8h6mp717gay5kzk",
+    "run_budget_ref": "gxb_01m8h6mp73agrq4gdh",
+    "run_limit": 52000
+  },
+  "prior_spent_tokens": 39980,
+  "prior_reserved_tokens": 20,
+  "new_reservation_tokens": 1,
+  "hard_stop_before": {
+    "reason": "budget_exhausted",
+    "key": "tokens",
+    "scope": "gxb_01m8h6mp717gay5kzk",
+    "hard_tokens": 40000,
+    "settled_tokens": 39980,
+    "reserved_tokens": 20,
+    "observed_in_flight_tokens": 21,
+    "observed_plus_settled": 40001,
+    "committed_tokens": 40011,
+    "available_tokens": -11,
+    "unfunded_closed_thread_tokens": 0,
+    "active_root_count": 2,
+    "largest_active_turn_grant": 10,
+    "unobserved_reserved_tokens": 10,
+    "provider_maximum_overshoot_tokens": null,
+    "maximum_exposure_note": "A GX grant bounds reserved units. Without an enforced provider response size or throughput bound, notification and interrupt latency have no finite token bound."
+  },
+  "plan": {
+    "run_id": "gxr_01m8h6mp6yb3e92bap",
+    "budget_ref": "gxb_01m8h6mp717gay5kzk",
+    "resource": "tokens",
+    "current_limit": 40000,
+    "previous_event": 8,
+    "parent_budget_ref": null,
+    "new_limit": 52000,
+    "budget_scope": "workspace",
+    "workspace_id": "gx-research",
+    "project_ref": "gx-research",
+    "selected_run_budget_ref": "gxb_01m8h6mp73agrq4gdh",
+    "run_allotment": {
+      "run_id": "gxr_01m8h6mp6yb3e92bap",
+      "budget_ref": "gxb_01m8h6mp73agrq4gdh",
+      "resource": "tokens",
+      "current_limit": 40000,
+      "previous_event": 10,
+      "parent_budget_ref": "gxb_01m8h6mp717gay5kzk",
+      "new_limit": 52000
+    }
+  },
+  "same_job": "gxj_01m8h6mr18bg8jdwxs",
+  "evidence_ref": "gxa_01m8h6mrc59kq27ev1",
+  "events": [
+    {
+      "event_id": 66,
+      "kind": "p0.operator.budget_displayed",
+      "subject_id": "funding-proposal"
+    },
+    {
+      "event_id": 69,
+      "kind": "approval.granted",
+      "subject_id": "gxap_01m8h6mt9a15rpyrfz"
+    },
+    {
+      "event_id": 70,
+      "kind": "budget.raised",
+      "subject_id": "gxb_01m8h6mp717gay5kzk"
+    },
+    {
+      "event_id": 71,
+      "kind": "budget.allotment_changed",
+      "subject_id": "gxb_01m8h6mp73agrq4gdh"
+    },
+    {
+      "event_id": 72,
+      "kind": "p0.operator.budget_applied",
+      "subject_id": "funding-proposal"
+    }
+  ]
+}

@@ -14,7 +14,7 @@ PREFIX = "My requested action is "
 INTENT = {"change", "cancel_jobs", "confirm", "proposal", "supplement", "text"}
 READS = {"status", "inspect", "usage", "pending", "audit"}
 CONTROL = {"pause", "resume", "cancel", "retry", "recover"}
-KINDS = READS | CONTROL | {"sign_off", "budget_preview", "budget_apply", "usage_resolve"}
+KINDS = READS | CONTROL | {"sign_off", "budget_preview", "budget_apply", "budget_decline", "usage_resolve"}
 
 
 def local_context(conn):
@@ -55,10 +55,17 @@ def _check(action):
         from . import operator_usage
         operator_usage.check(action)
     elif kind == "budget_preview":
-        if (not intent._keys(action, {"kind", "resource", "limit"}, {"budget_scope"})
-                or action.get("budget_scope", "run") not in ("run", "project")
-                or not intent._text(action["resource"]) or not intent._number(action["limit"]) or action["limit"] < 0):
-            raise SchemaInvalid("A budget preview needs a resource, nonnegative finite limit and run or project scope")
+        scope = action.get("budget_scope", "run")
+        optional = {"budget_scope", "run_limit"} if scope == "workspace" else {"budget_scope"}
+        if (not intent._keys(action, {"kind", "resource", "limit"}, optional)
+                or scope not in ("run", "project", "workspace") or not intent._text(action["resource"])
+                or any(not intent._number(action[key]) or action[key] < 0
+                       for key in ("limit", "run_limit") if key in action)):
+            raise SchemaInvalid("A budget preview needs a resource, nonnegative finite limit and valid allocation scope")
+    elif kind == "budget_decline":
+        if not (intent._keys(action, {"kind", "preview_id", "preview_sha256"})
+                and intent._text(action["preview_id"]) and intent._text(action["preview_sha256"])):
+            raise SchemaInvalid("Name the exact displayed budget preview and SHA-256")
     elif kind == "budget_apply":
         if not (intent._keys(action, {"kind", "preview_id", "preview_sha256"}, {"acknowledge_consequences"})
                 and intent._text(action["preview_id"]) and intent._text(action["preview_sha256"])
@@ -200,7 +207,7 @@ def _consume(ctx, rid, mid):
             result = research_closeout.signoff(ctx.conn, rid, action["decision_ref"], ctx.principal.subject)
         elif kind in INTENT:
             result = intent._apply_local(ctx.conn, rid, mid, action)
-        elif kind in ("budget_preview", "budget_apply"):
+        elif kind in ("budget_preview", "budget_apply", "budget_decline"):
             from . import operator_budget
             result = operator_budget.perform(ctx, run, mid, action)
         # Views are reconstructed from their owners. Repeated inspection of a long run
@@ -286,8 +293,9 @@ def add_commands(commands):
     parser.add_argument("--decision-ref", help="Final decision named in the PI signoff agreement")
     parser.add_argument("--resource", help="Budget resource, such as tokens or api_calls")
     parser.add_argument("--limit", type=float)
-    parser.add_argument("--budget-scope", choices=("run", "project"))
-    parser.add_argument("--preview-id", help="preview_id of a run allocation or change_id of a project limit")
+    parser.add_argument("--budget-scope", choices=("run", "project", "workspace"))
+    parser.add_argument("--run-limit", type=float, help="Also set this Run's absolute allotment in the workspace increase")
+    parser.add_argument("--preview-id", help="preview_id of a funding allocation or change_id of a project limit")
     parser.add_argument("--preview-sha256")
     parser.add_argument("--acknowledge-consequences", choices=(intent.IMPACT_ACK, intent.CANCEL_ACK))
     parser.add_argument("--output", type=Path, help="Write the audit report to this JSON file")
@@ -307,10 +315,10 @@ def cli_action(args):
     if args.output and kind != "audit":
         raise SchemaInvalid("--output belongs to the audit command")
     action = {"kind": kind}
-    for field in ("reason", "resource", "limit", "budget_scope", "preview_id", "preview_sha256",
+    for field in ("reason", "resource", "limit", "run_limit", "budget_scope", "preview_id", "preview_sha256",
                   "acknowledge_consequences","reservation_ref","decision","source","thread_id","turn_id",
                   "response_id","acceptance_event_id","approve_release","decision_ref"):
         value = getattr(args, field, None)
         if value is not None:
-            action[field] = int(value) if field == "limit" and value.is_integer() else value
+            action[field] = int(value) if field in ("limit", "run_limit") and value.is_integer() else value
     return action

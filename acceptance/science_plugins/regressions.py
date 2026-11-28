@@ -26,8 +26,20 @@ def main():
     if not env.get("GX_ASH_PROJ_ROOT"):
         print("GX_ASH_PROJ_ROOT is not set: the scientific mounts cannot resolve and every "
               "case that needs one will skip.", file=sys.stderr)
-    return subprocess.call([sys.executable, "-B", "-m", "unittest", "-v", *modules],
-                           cwd=root, env=env)
+
+    # One process per module, deliberately. Each of these cases installs the plugin into its
+    # own copy of this release and puts that copy on sys.path, and the copies differ: one
+    # excludes the package to force a cold install, another lists a method family in the
+    # station policy. In a shared process the first import of gx_core wins and every later
+    # module silently runs against the first module's tree, which showed up as a release
+    # descriptor from the wrong temporary directory rather than as a wrong answer.
+    worst = 0
+    for module in modules:
+        print(f"=== {module}", flush=True)
+        code = subprocess.call([sys.executable, "-B", "-m", "unittest", "-v", module],
+                               cwd=root, env=env)
+        worst = worst or code
+    return worst
 
 
 if __name__ == "__main__":

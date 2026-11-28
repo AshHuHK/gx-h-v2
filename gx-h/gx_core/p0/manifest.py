@@ -17,13 +17,18 @@ def _refuse(reason, message, **facts):
 
 def check_capability(conn, run_id, capability, *, review_probe=False, module_binding=None):
     """GX checks the concrete capability, including hard constraints added after planning."""
-    from . import pi_method_scope
+    from . import design_screen, pi_method_scope
     pi_method_scope.require(conn,run_id,capability)
     if not review_probe and not shipped.participates(conn, run_id, capability, module_binding=module_binding):
         _refuse("run_composition", f"{capability} is outside this Run composition", capability=capability)
     cap_id, version = capability.rsplit("@", 1)
     if intent.forbidden_capability(cap_id, version, intent.active_items(conn, run_id, intent.BAN_TYPES)):
         _refuse("current_intent", f"the active Intent forbids {capability}", capability=capability)
+    # A generative design family may not run under an objective the station's screen stopped.
+    # The screen itself is the planning owner's; this only enforces what it already recorded.
+    # Ordered after the composition check so a capability this store cannot resolve is
+    # refused by its own owner first, rather than reaching a gate that cannot read its family.
+    design_screen.require(conn, run_id, capability)
 
 
 def _owner(conn, row, binding):

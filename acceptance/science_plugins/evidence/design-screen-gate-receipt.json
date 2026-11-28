@@ -1,0 +1,36 @@
+{
+  "cleared": {
+    "node_status": "SUCCEEDED",
+    "refused_at": null,
+    "screen_result": "CLEAR",
+    "wait": null
+  },
+  "stopped": {
+    "start_exit": 1,
+    "stderr": "PolicyScreenBlocked: POLICY_SCREEN_BLOCKED: mpnn-sequence-design@1 is a inverse_folding_sequence_design method and the objective of this Run is NEEDS_HUMAN_REVIEW; it waits for a person"
+  },
+  "structured": {
+    "approval_id": null,
+    "capability": "mpnn-sequence-design@1",
+    "family": "inverse_folding_sequence_design",
+    "findings": [
+      {
+        "axis": "biosafety",
+        "result": "NEEDS_HUMAN_REVIEW",
+        "tripwire": "biosafety_terms"
+      }
+    ],
+    "objective_id": "gxo_01m8hgcarbpy07xq4q",
+    "objective_status": "DRAFT",
+    "policy": "design_screen.json",
+    "reason": "design_screen_not_cleared",
+    "screen_result": "NEEDS_HUMAN_REVIEW",
+    "why_listed": "fixture: exercise the gate on a family this release already installs"
+  },
+  "unlisted": {
+    "node_status": "SUCCEEDED",
+    "refused_at": null,
+    "screen_result": "NEEDS_HUMAN_REVIEW",
+    "wait": null
+  }
+}

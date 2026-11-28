@@ -128,7 +128,28 @@ export GX_ASH_PROJ_ROOT=/<mount>/ash_proj
    `objective.require_confirmed()` 存在但在 `gx_core` 里没有调用者，也没有任何地方把
    objective 从 DRAFT 推进出去。
 
-**这就是第 2 批必须补的缺口**：把已记录的筛查结果在准入处、以及在派出设计类 Job 之前真正生效。
+### 闸门已落地并实测（三个方向）
+
+`config/design_screen.json` 列出哪些**方法族**不得在被筛查拦下的 objective 上运行，
+`gx_core/p0/design_screen.py` 在 `check_capability` 里执行。它**不重新筛查**、不加第二套策略，
+只读站点已经写好的结果。所有权划分是刻意的：能力在自己的方法卡里声明 `family`，
+站点决定哪些族需要已放行的 objective——**插件无法自我豁免**。
+
+闸门排在组成检查**之后**，这样本库解析不到的能力先由它自己的所有者拒掉，
+不会落到一个读不出方法族的闸门上（否则就是安全闸门失效开放）。
+
+| 方向 | 条件 | 实测 |
+|---|---|---|
+| cleared | 列名族 + `CLEAR` objective | 节点 **SUCCEEDED**——放行不受影响 |
+| stopped | 列名族 + `NEEDS_HUMAN_REVIEW` | **Goal 准入即拒**，`start` 退出码 1，根本没有节点；消息点明方法、族与筛查结果 |
+| unlisted | **未列名**族 + 同一个被拦的 objective | 节点 **SUCCEEDED**——这是反方向，证明闸门有界，既有 44 个方法行为不变 |
+
+机读 reason 单独钉住（CLI 只打印消息，不打印 details）：
+`design_screen_not_cleared`，带 capability、family、`screen_result`、`objective_status`、
+策略文件名、列名理由与生物安全命中项。回执见
+[`design-screen-gate-receipt.json`](evidence/design-screen-gate-receipt.json)。
+
+列入一个族只会「拒得更多」；`families` 清空即完全关闭。
 从头生成式方法（RFD4、BindCraft／BindCraft2、RFpeptides、Proteína-Complexa、AP.Novo）
 与这道门同批落地，不先发插件再补——它们正是需要这道门的方法类。
 

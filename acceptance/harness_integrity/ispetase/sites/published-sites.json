@@ -1,0 +1,147 @@
+{
+  "method": "Matched JATS annotations, deposition alignment and model-1 C-alpha identity",
+  "publications": [
+    {
+      "doi": "10.1038/s41467-017-02255-z",
+      "pmcid": "PMC5727383",
+      "xml_sha256": "574f4188fcd19fa2020a5c98bd936157b1e6115a431a62818171cdcb1a501a0f",
+      "body_paragraph": 5,
+      "matched_text": "catalytic triad S131-H208-D177",
+      "author_positions": {
+        "SER": 131,
+        "HIS": 208,
+        "ASP": 177
+      }
+    },
+    {
+      "doi": "10.1038/s41467-018-02881-1",
+      "pmcid": "PMC5785972",
+      "xml_sha256": "0a610951f53e53fd0f4c9beebdc1e69e0261c31c0ee68563bb16337875139c9e",
+      "body_paragraph": 7,
+      "matched_text": "Ser160, His237, and Asp206 form a catalytic triad",
+      "author_positions": {
+        "SER": 160,
+        "HIS": 237,
+        "ASP": 206
+      }
+    }
+  ],
+  "observed_chains": [
+    {
+      "entry": "5XG0",
+      "sha256": "a5c0862be0d3b6305db7a493ca5b6cfa0f60c5c8042c8b918c250d0eb207a23f",
+      "accession": "A0A0K8P6T7",
+      "chain": "A",
+      "sites": {
+        "SER": {
+          "uniprot": 160,
+          "label": 138,
+          "author": 131
+        },
+        "HIS": {
+          "uniprot": 237,
+          "label": 215,
+          "author": 208
+        },
+        "ASP": {
+          "uniprot": 206,
+          "label": 184,
+          "author": 177
+        }
+      }
+    },
+    {
+      "entry": "5XG0",
+      "sha256": "a5c0862be0d3b6305db7a493ca5b6cfa0f60c5c8042c8b918c250d0eb207a23f",
+      "accession": "A0A0K8P6T7",
+      "chain": "B",
+      "sites": {
+        "SER": {
+          "uniprot": 160,
+          "label": 138,
+          "author": 131
+        },
+        "HIS": {
+          "uniprot": 237,
+          "label": 215,
+          "author": 208
+        },
+        "ASP": {
+          "uniprot": 206,
+          "label": 184,
+          "author": 177
+        }
+      }
+    },
+    {
+      "entry": "5XG0",
+      "sha256": "a5c0862be0d3b6305db7a493ca5b6cfa0f60c5c8042c8b918c250d0eb207a23f",
+      "accession": "A0A0K8P6T7",
+      "chain": "C",
+      "sites": {
+        "SER": {
+          "uniprot": 160,
+          "label": 138,
+          "author": 131
+        },
+        "HIS": {
+          "uniprot": 237,
+          "label": 215,
+          "author": 208
+        },
+        "ASP": {
+          "uniprot": 206,
+          "label": 184,
+          "author": 177
+        }
+      }
+    },
+    {
+      "entry": "5XJH",
+      "sha256": "4029b247f8e377c1e33176e722d6aaa8c1d146dbabaa09630da7087c486ea3f3",
+      "accession": "A0A0K8P6T7",
+      "chain": "A",
+      "sites": {
+        "SER": {
+          "uniprot": 160,
+          "label": 148,
+          "author": 160
+        },
+        "HIS": {
+          "uniprot": 237,
+          "label": 225,
+          "author": 237
+        },
+        "ASP": {
+          "uniprot": 206,
+          "label": 194,
+          "author": 206
+        }
+      }
+    },
+    {
+      "entry": "6EQE",
+      "sha256": "c7cbe5d225c3afed9e042b040adcc4514157f0ab4b9b2314783e68b6eded29ba",
+      "accession": "A0A0K8P6T7",
+      "chain": "A",
+      "sites": {
+        "SER": {
+          "uniprot": 160,
+          "label": 160,
+          "author": 160
+        },
+        "HIS": {
+          "uniprot": 237,
+          "label": 237,
+          "author": 237
+        },
+        "ASP": {
+          "uniprot": 206,
+          "label": 206,
+          "author": 206
+        }
+      }
+    }
+  ],
+  "scope": "Deposited coordinates and published catalytic-site identity. Clearance and immobilized activity need separate measurements."
+}

@@ -1,0 +1,10 @@
+{
+  "source": "wwPDB:5XJH/revision/1.3",
+  "data": "https://files.rcsb.org/download/5XJH.cif#sha256=4029b247f8e377c1e33176e722d6aaa8c1d146dbabaa09630da7087c486ea3f3",
+  "sha256": "4029b247f8e377c1e33176e722d6aaa8c1d146dbabaa09630da7087c486ea3f3",
+  "publication": "https://doi.org/10.1038/s41467-018-02881-1",
+  "processing": [],
+  "sample": null,
+  "sampling": null,
+  "applicability": "Experimental model of the protein crystals in this deposition."
+}

@@ -1,0 +1,3 @@
+materials/*.cif -text -whitespace
+materials/*.xml -text -whitespace
+materials/*.txt -text -whitespace

@@ -1,0 +1,115 @@
+{
+  "project": "industrial-enzyme-immobilization",
+  "research_effort": "deep",
+  "budget_profile": "oauth_research",
+  "run_budget": {
+    "api_calls": 64,
+    "tokens": 40000000,
+    "worker_tasks": 80,
+    "job_submissions": 64,
+    "cpu_seconds": 14400,
+    "gpu_jobs": 0,
+    "gpu_minutes": 0,
+    "wall_hours": 8
+  },
+  "workspace_budget": {
+    "api_calls": 64,
+    "tokens": 40000000,
+    "worker_tasks": 80,
+    "job_submissions": 64,
+    "cpu_seconds": 14400,
+    "gpu_jobs": 0,
+    "gpu_minutes": 0,
+    "wall_hours": 8
+  },
+  "capability_collections": [
+    "public_sources",
+    "public_databases"
+  ],
+  "capability_options": [
+    {
+      "method": "deposited-backbone-qc@1",
+      "provider": "org.gx.deposited-structure-qc@1.0.0",
+      "digest": "2e93f4d6cb3c175f00c3183d5615980e2635fabb30e5c6d0585b10b517dd1ee9",
+      "provider_digest": "d7347328e6ef1d9fef3212bca59dc0c3c08a0020b51952cf168e515a48ba5336"
+    },
+    {
+      "method": "deposited-block-influence@2",
+      "provider": "org.gx.block-influence@2.0.0",
+      "digest": "d07c6a75837b506a695db18340af43bdd918a3a98171355082b8a9463bc626f8",
+      "provider_digest": "d936e8612734080c800140d995b8d205c649eddfc317a6e17448189668ca7516"
+    },
+    {
+      "method": "deposited-block-signed@1",
+      "provider": "org.gx.block-signed@1.0.0",
+      "digest": "0ad355138c40104db552a5344e80a6ae5cdb5c1b0d1fc412d43d12a4e34341f7",
+      "provider_digest": "a73661055f24780dac17ad7031a792f6a96975d9557dfb0b453ddb379b3a8475"
+    },
+    {
+      "method": "deposited-chain-geometry@2",
+      "provider": "org.gx.protein@0.3.0",
+      "digest": "741e860f87822bb1b1b204cd18e6cb3035b5da35c7bded3f5cb1e97ada23ee1f",
+      "provider_digest": "f5f2c9169d1a6ff82d39fc260a491f8c4053f54f98a543c2ea4b7e42f390a6ad"
+    },
+    {
+      "method": "deposited-polymer-record-qc@1",
+      "provider": "org.gx.polymer-record-qc@1.0.0",
+      "digest": "5029962d456fd4ffaf654e096d25f1766535f741907fbef66fd3a72f7a4d3c38",
+      "provider_digest": "9c2c30524aa079981718ff3e902b12501305870cf61197ea4d0e2218ecc6d61b"
+    },
+    {
+      "method": "deposited-region-qc@1",
+      "provider": "org.gx.deposited-region-qc@1.0.0"
+    },
+    {
+      "method": "mapped-structure-agreement@1",
+      "provider": "org.gx.archival-fold-calibration@1.0.0",
+      "digest": "66f4741f70fb552aa9ebefb9194752620c043074ba14a482dc6d1f5febec2167",
+      "provider_digest": "c3e1753f0d21267ad3e3b485435d9ba9079500cc24d0b423cba3aa892bbb0585"
+    }
+  ],
+  "input_files": [
+    {
+      "role": "structure",
+      "path": "materials/5XG0.cif",
+      "sha256": "a5c0862be0d3b6305db7a493ca5b6cfa0f60c5c8042c8b918c250d0eb207a23f",
+      "acquisition": "materials/5XG0.source.json"
+    },
+    {
+      "role": "structure",
+      "path": "materials/5XJH.cif",
+      "sha256": "4029b247f8e377c1e33176e722d6aaa8c1d146dbabaa09630da7087c486ea3f3",
+      "acquisition": "materials/5XJH.source.json"
+    },
+    {
+      "role": "structure",
+      "path": "materials/6EQE.cif",
+      "sha256": "c7cbe5d225c3afed9e042b040adcc4514157f0ab4b9b2314783e68b6eded29ba",
+      "acquisition": "materials/6EQE.source.json"
+    },
+    {
+      "role": "uniprot_record",
+      "path": "materials/A0A0K8P6T7.txt",
+      "sha256": "73f96c7ca9b049fec3513dc9b7d6d2268c235ed37b05d72869b0a8dbbc0252c9",
+      "acquisition": "materials/A0A0K8P6T7.source.json"
+    },
+    {
+      "role": "primary_paper",
+      "path": "materials/PMC5727383.xml",
+      "sha256": "574f4188fcd19fa2020a5c98bd936157b1e6115a431a62818171cdcb1a501a0f",
+      "acquisition": "materials/PMC5727383.source.json"
+    },
+    {
+      "role": "primary_paper",
+      "path": "materials/PMC5785972.xml",
+      "sha256": "0a610951f53e53fd0f4c9beebdc1e69e0261c31c0ee68563bb16337875139c9e",
+      "acquisition": "materials/PMC5785972.source.json"
+    },
+    {
+      "role": "primary_paper",
+      "path": "materials/PMC5948967.xml",
+      "sha256": "cb911cfddd3c331d28b609785f492f4c0868a73e38d4399ec825da4201979b9b",
+      "acquisition": "materials/PMC5948967.source.json"
+    }
+  ]
+}

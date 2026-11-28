@@ -1,0 +1,9 @@
+{
+  "source": "UniProtKB:A0A0K8P6T7/release/2026_04",
+  "data": "https://rest.uniprot.org/uniprotkb/A0A0K8P6T7.txt#sha256=73f96c7ca9b049fec3513dc9b7d6d2268c235ed37b05d72869b0a8dbbc0252c9",
+  "sha256": "73f96c7ca9b049fec3513dc9b7d6d2268c235ed37b05d72869b0a8dbbc0252c9",
+  "processing": [],
+  "sample": null,
+  "sampling": null,
+  "applicability": "Reference sequence and curated annotations of the identified UniProt entry."
+}

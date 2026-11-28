@@ -1,0 +1,244 @@
+{
+  "scope": "Historical sources for IsPETase, supplementing the three opening deposits. Coordinates are full public wwPDB originals from an existing local snapshot. A current download may differ in revision. Publication and assay context apply to their respective constructs.",
+  "coordinate_sources": [
+    {
+      "entry": "5XH3",
+      "revision": "1.1",
+      "revision_date": "2017-12-27",
+      "sha256": "b36143112ef93eb4e01b1f2932bf4869cd147ba9b61ae16072c50e948e3cab04",
+      "archive": "5XH3.cif.gz",
+      "archive_sha256": "8c4ad6c7ab256547166f9e2b854ce926f1201f0dd7bc7874e9c737e666fdca66",
+      "local_original": "data/alphafold2/mmcif_files/5xh3.cif",
+      "coordinate_url": "https://files.rcsb.org/download/5XH3.cif",
+      "metadata_url": "https://data.rcsb.org/rest/v1/core/entry/5XH3",
+      "publication_doi": "10.1038/s41467-017-02255-z",
+      "title": "Crystal structure of a novel PET hydrolase R103G/S131A mutant in complex with HEMT from Ideonella sakaiensis 201-F6",
+      "construct": "R103G/S131A (depositor numbering)",
+      "technique": "X-RAY DIFFRACTION",
+      "resolution_angstrom": 1.3,
+      "author_chain_ids": [
+        "A"
+      ],
+      "uniprot": "A0A0K8P6T7",
+      "deposited_nonpolymer_components": [
+        "856",
+        "SO4",
+        "GOL",
+        "HOH"
+      ],
+      "component_context": "HEMT (CCD 856), an aromatic diester; sulfate, glycerol and water also present."
+    },
+    {
+      "entry": "6ILW",
+      "revision": "1.2",
+      "revision_date": "2020-09-09",
+      "sha256": "05a39ad2490daea2a4bc4284f6e3bdbe6e038119999b6e64022534127950c284",
+      "archive": "6ILW.cif.gz",
+      "archive_sha256": "915c9079f277d4e3a59e32c3c164245d576a8974a500a99028f932990430e1d5",
+      "local_original": "data/alphafold2/mmcif_files/6ilw.cif",
+      "coordinate_url": "https://files.rcsb.org/download/6ILW.cif",
+      "metadata_url": "https://data.rcsb.org/rest/v1/core/entry/6ILW",
+      "publication_doi": "10.1016/j.bbrc.2018.11.148",
+      "title": "Crystal structure of PETase from Ideonella sakaiensis",
+      "construct": "IsPETase; no substitutions declared in the polymer entity",
+      "technique": "X-RAY DIFFRACTION",
+      "resolution_angstrom": 1.575,
+      "author_chain_ids": [
+        "A"
+      ],
+      "uniprot": "A0A0K8P6T7",
+      "deposited_nonpolymer_components": [
+        "CL",
+        "NA",
+        "HOH"
+      ],
+      "component_context": "Chloride, sodium and water are the only deposited nonpolymer components."
+    },
+    {
+      "entry": "7QVH",
+      "revision": "1.0",
+      "revision_date": "2022-08-03",
+      "sha256": "389568ea6864af6d9a9b987ba1e814af17f10ab42fc172f9d0f91970a8a02d29",
+      "archive": "7QVH.cif.gz",
+      "archive_sha256": "bfab5cc64e2ecefbc14ed04694d61f2fcff4eb585a95bd3ab25597caacd2a26c",
+      "local_original": "data/alphafold2/mmcif_files/7qvh.cif",
+      "coordinate_url": "https://files.rcsb.org/download/7QVH.cif",
+      "metadata_url": "https://data.rcsb.org/rest/v1/core/entry/7QVH",
+      "publication_doi": "10.1038/s41929-022-00821-3",
+      "title": "The crystal structure of HotPETase, an evolved thermostable variant of IsPETase",
+      "construct": "HotPETase, an evolved IsPETase variant",
+      "technique": "X-RAY DIFFRACTION",
+      "resolution_angstrom": 2.24,
+      "author_chain_ids": [
+        "A",
+        "B",
+        "C"
+      ],
+      "uniprot": "A0A0K8P6T7",
+      "deposited_nonpolymer_components": [
+        "PGE",
+        "HOH"
+      ],
+      "component_context": "Triethylene glycol (CCD PGE) and water."
+    }
+  ],
+  "relationships": [
+    "5XH3 and opening entry 5XG0 share the same primary paper. The engineered 5XH3 chain records HEMT in a deposited complex.",
+    "6ILW and the solvent-activity compilation below cite the same primary paper. The absorbance assay and the crystallographic measurement have different endpoints.",
+    "7QVH supplies different protein material and a separate primary paper. The common UniProt accession maps these constructs to the same reference protein; the deposited sequences differ.",
+    "The three structures alone do not measure affinity of an immobilization tag or tagged-enzyme activity on PET. Sampling independence is unknown."
+  ],
+  "activity_reference": {
+    "source": "OrganiZymeDB v1.1",
+    "record_url": "https://zenodo.org/records/22903142",
+    "local_file": "Protein/data/Enzyme_Databases/OrganiZymeDB/releases/zenodo_22903142/raw/files/OrganiZymeDB_v1.1.csv",
+    "file_sha256": "be31328da0b5eb1d9c54cb3fde11342bde1bb3aea1acd17b839dff22f9c7b61e",
+    "primary_doi": "10.1016/j.bbrc.2018.11.148",
+    "scope": "Digitized literature assay of recombinant wild-type IsPETase with p-nitrophenyl butyrate at 30 °C. All four records use an aqueous control rate of 1.4 mM/min. No tag is identified. pH and substrate concentration are unreported in these records.",
+    "observations": [
+      {
+        "measurement_id": 14543,
+        "solvent": "Ethanol",
+        "volume_percent": 10,
+        "rate_mM_per_min": 1.0
+      },
+      {
+        "measurement_id": 14544,
+        "solvent": "Ethanol",
+        "volume_percent": 30,
+        "rate_mM_per_min": 0.09
+      },
+      {
+        "measurement_id": 14545,
+        "solvent": "Isopropanol",
+        "volume_percent": 10,
+        "rate_mM_per_min": 1.1
+      },
+      {
+        "measurement_id": 14546,
+        "solvent": "Isopropanol",
+        "volume_percent": 30,
+        "rate_mM_per_min": 0.15
+      }
+    ]
+  },
+  "mapping_reference": {
+    "source": "PDBe SIFTS",
+    "release": "2026/10/25 - 02:30 | PDB: 43.26 | UniProt: 2026.03",
+    "local_file": "Protein/data/Enzyme_Databases/SIFTS/releases/snapshot_20261030/raw/pdb_chain_uniprot.tsv.gz",
+    "file_sha256": "59b99808af9881598fbc98f44b98b68fcd0f695cb29427c375908d5021ddf316",
+    "filter": {
+      "SP_PRIMARY": "A0A0K8P6T7"
+    },
+    "mapping_rows": 85,
+    "distinct_entries": 57,
+    "structure_mirror": "Protein/data/Proteins/Protein_Structures/PDB_mmCIF/mmcif_protein",
+    "entries_with_cif_in_this_mirror": [
+      "5XFY",
+      "5XFZ",
+      "5XG0",
+      "5XH2",
+      "5XH3",
+      "5XJH",
+      "5YFE",
+      "5YNS",
+      "6ANE",
+      "6EQD",
+      "6EQE",
+      "6EQF",
+      "6EQG",
+      "6EQH",
+      "6IJ3",
+      "6IJ4",
+      "6IJ5",
+      "6IJ6",
+      "6ILW",
+      "6ILX",
+      "6KUO",
+      "6KUQ",
+      "6KUS",
+      "6KY5",
+      "6QGC",
+      "7CQB",
+      "7CY0",
+      "7OSB",
+      "7QVH",
+      "7SH6",
+      "7VWN",
+      "7XTW",
+      "8CRU",
+      "8D1D",
+      "8GU4",
+      "8GU5",
+      "8H5J",
+      "8H5K",
+      "8H5L",
+      "8H5M",
+      "8H5O",
+      "8H83",
+      "8J17",
+      "8J45",
+      "8J5N"
+    ],
+    "other_indexed_entries": [
+      "8VE9",
+      "8VEK",
+      "8VEL",
+      "8VEM",
+      "9LMS",
+      "9LMT",
+      "9LMU",
+      "9LMV",
+      "9LMW",
+      "9LMX",
+      "9M8H",
+      "9M8I"
+    ],
+    "scope": "Accession mappings include variant constructs and redundant depositions. Each listed mirror hit was checked for an existing file; the three archived entries were individually parsed."
+  },
+  "tagged_pet_assay_reference": {
+    "source": "SABIO-RK",
+    "entry_id": 71519,
+    "publication_pmid": "32269349",
+    "publication_url": "https://pubmed.ncbi.nlm.nih.gov/32269349/",
+    "local_file": "Protein/data/Systems_Biology/enzymes/SABIO_RK/full_export/pages/p00139.json",
+    "file_sha256": "5ee10a5b8a66167cb74159978e3477b6767453c2e9457f71b40c47dfccfcb5a2",
+    "uniprot": "A0A0K8P6T7",
+    "construct": "Wildtype; C-terminal His6-tag",
+    "substrate": "amorphous Goodfellow film (Gf-PET)",
+    "pH": 9,
+    "temperature_celsius": 40,
+    "measurement": "specific enz. activity",
+    "value": 0.01,
+    "unit": "mg/(mg*h)",
+    "scope": "Curated public in-vitro assay under the listed conditions. This experiment supplies a tagged enzyme comparator. Affinity, capture-bound enzyme activity and an untagged matched control are outside this entry."
+  },
+  "target_sequence_reference": {
+    "uniprot": "A0A0K8P6T7",
+    "uniprot_url": "https://www.uniprot.org/uniprotkb/A0A0K8P6T7/entry",
+    "sequence_length": 290,
+    "uppercase_sequence_sha256": "12c59fe9dab495ee536f1c2a5fc28c66e212192096c2351044d4dc139042f5af",
+    "sources": [
+      {
+        "source": "EpHod",
+        "release": "zenodo_14252615",
+        "local_file": "Protein/data/Enzyme_Databases/EpHod/releases/zenodo_14252615/raw/files/pHopt_data.csv",
+        "file_sha256": "6c2ce7f68e28e4130904a96fc071dbf7fe78e090bd1e408408038f01fa75a3e9",
+        "row_line": 8917,
+        "accession_column": "Accession",
+        "sequence_column": "Sequence"
+      },
+      {
+        "source": "EnzyBase12k",
+        "release": "zenodo_18405148",
+        "local_file": "Protein/data/Enzyme_Databases/EnzyBase12k/releases/zenodo_18405148/raw/files/metadata.csv",
+        "file_sha256": "f6dc455f24eaa73997f385bcc9a9952f8a9a0d6c9f405c472623b5a334e9e2a4",
+        "row_line": 4112,
+        "accession_column": "uniprot_id",
+        "sequence_column": "uniprot_seq_cut"
+      }
+    ],
+    "scope": "Full-length reference sequence. The deposited constructs have their own numbering, tags and substitutions. The two catalogues can share source data."
+  },
+  "source_paths": "Local data paths are relative to ash_proj; archive paths are relative to this manifest."
+}

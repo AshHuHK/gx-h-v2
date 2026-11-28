@@ -211,9 +211,14 @@ class CountProgress(unittest.TestCase):
 
     def test_incremental_binding_on_first_turn_combines_material_and_quantities(self):
         s = self.start(2, core=True)
-        s.survey(s.binding())
-        s.survey(s.binding(1), key="add-control-count")
-        s.survey(s.binding(), key="repeat-target-count")
+        initial = s.survey(s.binding())
+        added = s.survey(s.binding(1), key="add-control-count")
+        repeated = s.survey(s.binding(), key="repeat-target-count")
+        self.assertEqual([len(r["pi_quantity_scope"]["bindings"]) for r in (initial, added, repeated)], [1, 2, 2])
+        self.assertEqual(initial["survey_event"], added["survey_event"])
+        self.assertEqual(added, repeated)
+        self.assertEqual(s.survey(s.binding()), initial)
+        self.assertEqual(len(s.rows("SELECT 1 FROM events WHERE kind='research.pi.quantities'")), 2)
         result = s.close()
         self.assertEqual(result["outcome"], "core_evidence_available")
         self.assertEqual([row["ref"] for row in result["materials"]], [s.materials[1]])

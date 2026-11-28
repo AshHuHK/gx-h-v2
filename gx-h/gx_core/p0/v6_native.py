@@ -621,14 +621,19 @@ def _call(roots, p, original=None):
                     quantity_scope = pi_quantities.record(roots.conn, task, identity, args.get("pi_quantities", []))
                     args = {k:v for k,v in args.items() if k != "pi_quantities"}
                 def query(arguments):
-                    return v62_catalog.query(roots.conn, roots.run_id, packet, arguments)
+                    result = v62_catalog.query(roots.conn, roots.run_id, packet, arguments)
+                    if packet.get("pi_method_scope") and packet.get("scope") == "run":
+                        result["pi_method_scope"] = pi_method_scope.description(roots.conn, roots.run_id)
+                    return result
                 answer = (v62_native.perform_read(roots, row, p, packet, query)
                           if v62_native.module_scope(packet) else
                           catalog_survey.lead_query(roots.conn, packet, args, identity, query))
                 if quantity_scope is not None:
-                    answer["pi_quantity_scope"] = quantity_scope
-                if packet.get("pi_method_scope") and packet.get("scope") == "run":
-                    answer["pi_method_scope"] = pi_method_scope.description(roots.conn, roots.run_id)
+                    # Different PI declarations can reuse the same catalog rows. Preserve the original
+                    # wire receipt, including its historical fields, until the commitment itself changes.
+                    original = answer.get("pi_quantity_scope", {})
+                    if any(original.get(key) != quantity_scope[key] for key in ("status", "interpretation", "bindings")):
+                        answer["pi_quantity_scope"] = quantity_scope
                 if (packet.get("scope") == "run" and
                         answer.get("kind") == "method" and "execution_granted" in answer and args.get("reference")
                         and answer.get("status") != "reference_only"):

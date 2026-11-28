@@ -1,5 +1,6 @@
 """Start the public IsPETase commission, or resume its original ordinary GX Run."""
 import argparse
+from contextlib import closing
 import gzip
 import hashlib
 import json
@@ -11,22 +12,23 @@ import sys
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[2]
 RUN_KEY = "ispetase-industrial-immobilization-01"
+PROJECT = "industrial-enzyme-immobilization"
 GEOMETRY = {
-    "deposited-chain-geometry@2", "deposited-backbone-qc@1",
-    "deposited-macrocycle-qc@1", "deposited-polymer-record-qc@1",
-}
-# This field offers individually versioned industrial providers only after their
-# normal GX packages pass qualification and are installed in the study deployment.
-INDUSTRIAL = {
-    "ispetase-immobilization-ring@1": "org.gx.ispetase-ring@1.0.0",
-    "ispetase-ring-refold@1": "org.gx.ispetase-ring-refold@1.0.0",
-    "candidate-cohort@1": "org.gx.candidate-cohort@1.0.0",
+    "deposited-chain-geometry@2": "org.gx.protein@0.3.0",
+    "deposited-backbone-qc@1": "org.gx.deposited-structure-qc@1.0.0",
+    "deposited-macrocycle-qc@1": "org.gx.deposited-structure-qc@1.0.0",
+    "deposited-polymer-record-qc@1": "org.gx.polymer-record-qc@1.0.0",
 }
 LITERATURE = {
-    "literature-query@2", "literature-original@2", "literature-page@2",
-    "scholarly-search@1", "scholarly-fetch@1",
-    "scholarly-page-search@2", "scholarly-page-fetch@2",
+    "literature-query@2": "org.gx.publication-discovery@1.1.0",
+    "literature-original@2": "org.gx.publication-discovery@1.1.0",
+    "literature-page@2": "org.gx.publication-discovery@1.1.0",
+    "scholarly-search@1": "org.gx.scholarly-sources@1.0.0",
+    "scholarly-fetch@1": "org.gx.scholarly-sources@1.0.0",
+    "scholarly-page-search@2": "org.gx.scholarly-pages@1.1.0",
+    "scholarly-page-fetch@2": "org.gx.scholarly-pages@1.1.0",
 }
+PROVIDERS = {**GEOMETRY, **LITERATURE, "candidate-cohort@1": "org.gx.candidate-cohort@1.0.0"}
 
 
 def stage(private, deployment):
@@ -52,9 +54,10 @@ def stage(private, deployment):
         cif.write_bytes(raw)
         descriptor = data / (name + "-acquisition.json")
         descriptor.write_text(json.dumps({
-            "source": [item["coordinate_url"] + "#" + item["revision"]],
-            "acquisition": [f"wwPDB:{name}:{item['revision']}"],
-            "publication": ["https://doi.org/" + item["publication_doi"]],
+            "source": f"wwPDB:{name}/revision/{item['revision']}",
+            "data": item["coordinate_url"] + "#sha256=" + item["sha256"],
+            "sha256": item["sha256"],
+            "publication": "https://doi.org/" + item["publication_doi"],
             "processing": [], "sample": None, "sampling": None,
             "applicability": "Coordinates from this deposited specimen. Sampling independence unknown.",
         }, indent=2) + "\n")
@@ -62,15 +65,16 @@ def stage(private, deployment):
     options = []
     for row in installed_methods():
         method = row["capability_version"]
-        if method in GEOMETRY | LITERATURE or (method in INDUSTRIAL and row["provider"] == INDUSTRIAL[method]):
+        if method in PROVIDERS and row["provider"] == PROVIDERS[method]:
             options.append(dict(method=method, provider=row["provider"], digest=row["portable_sha256"],
                                 provider_digest=row["provider_sha256"]))
-    if len({o["method"] for o in options}) != len(options):
+    installed = {o["method"] for o in options}
+    if len(installed) != len(options):
         raise ValueError("Select one installed provider for each offered method version")
-    if not any(o["method"] in GEOMETRY for o in options) or not any(o["method"] in LITERATURE for o in options):
+    if installed.isdisjoint(GEOMETRY) or installed.isdisjoint(LITERATURE):
         raise ValueError("The installed release needs coordinate and publication methods")
     cfg = private / "goal-config.json"
-    contents = dict(project="industrial-enzyme-immobilization", research_effort="deep",
+    contents = dict(project=PROJECT, research_effort="deep",
                     budget_profile="oauth_research", input_files=files, capability_options=options)
     if cfg.exists() and json.loads(cfg.read_bytes()) != contents:
         raise ValueError("Use this study's existing deployment, materials and method pins")
@@ -90,12 +94,16 @@ def main():
     database = state / "gx.db"
     run = None
     if database.is_file():
-        with sqlite3.connect(database.as_uri() + "?mode=ro", uri=True) as conn:
-            runs = conn.execute("SELECT run_id FROM v6_goals").fetchall()
+        with closing(sqlite3.connect(database.as_uri() + "?mode=ro", uri=True)) as conn:
+            runs = conn.execute("""SELECT r.run_id, w.run_key, r.project_ref, g.run_id
+                FROM runs r LEFT JOIN p0_workspace_runs w USING(run_id)
+                LEFT JOIN v6_goals g USING(run_id)""").fetchall()
             if len(runs) > 1:
-                raise ValueError("This field directory contains multiple Goals")
+                raise ValueError("This field directory contains multiple Runs")
             if runs:
-                run = runs[0][0]
+                run, key, project, goal = runs[0]
+                if not goal or (key, project) != (RUN_KEY, PROJECT):
+                    raise ValueError("The state directory belongs to a different study")
     if run:
         if args.stage_only:
             print(json.dumps(dict(existing_run=run)))
@@ -104,13 +112,15 @@ def main():
     else:
         question, config = stage(private, deployment)
         if args.stage_only:
-            print(json.dumps(dict(staged=True, methods=[m["method"] for m in json.loads(config.read_bytes())["capability_options"]])))
+            options = json.loads(config.read_bytes())["capability_options"]
+            print(json.dumps(dict(staged=True, methods=[m["method"] for m in options])))
             return
-        action = ["--run-key", RUN_KEY, "--goal-file", str(question), "--goal-config", str(config)]
+        action = ["--run-key", RUN_KEY, "--goal-file", str(question), "--goal-config", str(config),
+                  "--research-effort", "deep"]
     binary = deployment / "vendor/codex-runtime/package/vendor/x86_64-unknown-linux-musl/bin/codex"
     cmd = [sys.executable, "-B", str(ROOT / "acceptance/science_assets/deployment/start_native.py"),
            str(deployment), str(binary), str(private), "research", "--state", str(state), *action,
-           "--research-effort", "deep", "--timeout", str(args.timeout)]
+           "--timeout", str(args.timeout)]
     raise SystemExit(subprocess.call(cmd, cwd=deployment))
 
 

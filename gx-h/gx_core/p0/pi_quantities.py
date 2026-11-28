@@ -137,8 +137,7 @@ def record(conn, task, identity, clauses):
                      "interpretation":"count_declared_by_lead" if values else "no_count_declared_by_lead",
                      "bindings":values,
                      **{k:identity[k] for k in ("task_id","thread_id","turn_id","call_id")}})
-    return {"status":"recorded","bindings":values,
-            "interpretation":"count_declared_by_lead" if values else "no_count_declared_by_lead"}
+    return description(conn, rid)
 
 
 def _measurement(conn, rid, measure, visible):

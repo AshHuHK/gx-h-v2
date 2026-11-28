@@ -1,0 +1,494 @@
+{
+  "assessment": "Independent retrospective coordinate comparison of exactly three supplied industrial IsPETase X-ray depositions. Standalone local calculation.",
+  "utc": "2026-11-28T11:10:06.169383+00:00",
+  "materials": {
+    "5XG0": {
+      "file": "5XG0.cif",
+      "file_sha256": "a5c0862be0d3b6305db7a493ca5b6cfa0f60c5c8042c8b918c250d0eb207a23f",
+      "citation_doi": "10.1038/s41467-017-02255-z",
+      "experiment": "X-RAY DIFFRACTION",
+      "space_group": "P 21 21 21",
+      "resolution_A": 1.58,
+      "r_work": 0.1372,
+      "r_free": 0.1616,
+      "entity_construct_length": 268,
+      "chains": {
+        "A": {
+          "alignment_label_seq": [
+            8,
+            268
+          ],
+          "alignment_author_seq": [
+            1,
+            261
+          ],
+          "alignment_uniprot": [
+            30,
+            290
+          ],
+          "resolved_uniprot_calpha_count": 261,
+          "resolved_uniprot_intervals": [
+            [
+              30,
+              290
+            ]
+          ],
+          "unobserved_mapped_intervals": [],
+          "construct_tag_residues": 7,
+          "resolved_calpha_outside_uniprot_alignment": 2,
+          "observed_accession_residue_mismatches": 0,
+          "declared_aligned_sequence_mismatches": 0,
+          "alternative_calpha_positions_in_mapped_region": 0
+        },
+        "B": {
+          "alignment_label_seq": [
+            8,
+            268
+          ],
+          "alignment_author_seq": [
+            1,
+            261
+          ],
+          "alignment_uniprot": [
+            30,
+            290
+          ],
+          "resolved_uniprot_calpha_count": 261,
+          "resolved_uniprot_intervals": [
+            [
+              30,
+              290
+            ]
+          ],
+          "unobserved_mapped_intervals": [],
+          "construct_tag_residues": 7,
+          "resolved_calpha_outside_uniprot_alignment": 1,
+          "observed_accession_residue_mismatches": 0,
+          "declared_aligned_sequence_mismatches": 0,
+          "alternative_calpha_positions_in_mapped_region": 0
+        },
+        "C": {
+          "alignment_label_seq": [
+            8,
+            268
+          ],
+          "alignment_author_seq": [
+            1,
+            261
+          ],
+          "alignment_uniprot": [
+            30,
+            290
+          ],
+          "resolved_uniprot_calpha_count": 261,
+          "resolved_uniprot_intervals": [
+            [
+              30,
+              290
+            ]
+          ],
+          "unobserved_mapped_intervals": [],
+          "construct_tag_residues": 7,
+          "resolved_calpha_outside_uniprot_alignment": 7,
+          "observed_accession_residue_mismatches": 0,
+          "declared_aligned_sequence_mismatches": 0,
+          "alternative_calpha_positions_in_mapped_region": 0
+        }
+      }
+    },
+    "5XJH": {
+      "file": "5XJH.cif",
+      "file_sha256": "4029b247f8e377c1e33176e722d6aaa8c1d146dbabaa09630da7087c486ea3f3",
+      "citation_doi": "10.1038/s41467-018-02881-1",
+      "experiment": "X-RAY DIFFRACTION",
+      "space_group": "P 21 21 21",
+      "resolution_A": 1.54,
+      "r_work": 0.1595,
+      "r_free": 0.1921,
+      "entity_construct_length": 300,
+      "chains": {
+        "A": {
+          "alignment_label_seq": [
+            22,
+            278
+          ],
+          "alignment_author_seq": [
+            34,
+            290
+          ],
+          "alignment_uniprot": [
+            34,
+            290
+          ],
+          "resolved_uniprot_calpha_count": 257,
+          "resolved_uniprot_intervals": [
+            [
+              34,
+              290
+            ]
+          ],
+          "unobserved_mapped_intervals": [],
+          "construct_tag_residues": 43,
+          "resolved_calpha_outside_uniprot_alignment": 6,
+          "observed_accession_residue_mismatches": 0,
+          "declared_aligned_sequence_mismatches": 0,
+          "alternative_calpha_positions_in_mapped_region": 0
+        }
+      }
+    },
+    "6EQE": {
+      "file": "6EQE.cif",
+      "file_sha256": "c7cbe5d225c3afed9e042b040adcc4514157f0ab4b9b2314783e68b6eded29ba",
+      "citation_doi": "10.1073/pnas.1718804115",
+      "experiment": "X-RAY DIFFRACTION",
+      "space_group": "P 21 21 21",
+      "resolution_A": 0.92,
+      "r_work": 0.1001,
+      "r_free": 0.1101,
+      "entity_construct_length": 298,
+      "chains": {
+        "A": {
+          "alignment_label_seq": [
+            1,
+            290
+          ],
+          "alignment_author_seq": [
+            1,
+            290
+          ],
+          "alignment_uniprot": [
+            1,
+            290
+          ],
+          "resolved_uniprot_calpha_count": 262,
+          "resolved_uniprot_intervals": [
+            [
+              29,
+              290
+            ]
+          ],
+          "unobserved_mapped_intervals": [
+            [
+              1,
+              28
+            ]
+          ],
+          "construct_tag_residues": 8,
+          "resolved_calpha_outside_uniprot_alignment": 3,
+          "observed_accession_residue_mismatches": 0,
+          "declared_aligned_sequence_mismatches": 0,
+          "alternative_calpha_positions_in_mapped_region": 25
+        }
+      }
+    }
+  },
+  "accession": "A0A0K8P6T7",
+  "canonical_numbering": "UniProt position from each chain struct_ref_seq. Contiguous equal-length aligned segments validated against deposited reference sequence and observed monomer type.",
+  "atom_selection": "Model 1, entity 1 polymer C-alpha carbon, occupancy >0. Highest occupancy C-alpha conformer, breaking ties by lexical alt ID. Tags omitted. No outlier rejection or B-factor weights.",
+  "fit": "All unordered protein-chain pairs; arithmetic-center, equal-weight proper-rotation Kabsch SVD; independently checked with Biopython QCP to 1e-6 angstrom. Pairwise RMSD computed both on identical all-chain and pairwise maximal masks.",
+  "versions": {
+    "biopython": "1.88",
+    "numpy": "1.26.4"
+  },
+  "existing_assay": {
+    "id": "mapped-structure-agreement@1",
+    "source_relpath": "gx-h/plugins/installed/org.gx.archival-fold-calibration/1.0.0/job-scripts/score.py",
+    "source_sha256": "1f69a4b3a13c319e25df7baff7afeebf772da41eecbf2921e1492d5242f52e4f",
+    "invocation": "Standalone call to installed score() on original mmCIFs plus explicit label-position pairs. Same global mask of uniquely located C-alphas for all pairs; its reader rejects any alternate site.",
+    "evidence_class": "standalone CPU coordinate measurement, no native model turn or GX job"
+  },
+  "shared_all_chain_mask": {
+    "count": 257,
+    "uniprot_intervals": [
+      [
+        34,
+        290
+      ]
+    ]
+  },
+  "shared_altloc_free_mask": {
+    "count": 232,
+    "uniprot_intervals": [
+      [
+        34,
+        45
+      ],
+      [
+        47,
+        52
+      ],
+      [
+        54,
+        58
+      ],
+      [
+        60,
+        91
+      ],
+      [
+        93,
+        93
+      ],
+      [
+        96,
+        120
+      ],
+      [
+        122,
+        131
+      ],
+      [
+        133,
+        135
+      ],
+      [
+        137,
+        147
+      ],
+      [
+        149,
+        174
+      ],
+      [
+        176,
+        176
+      ],
+      [
+        178,
+        186
+      ],
+      [
+        189,
+        199
+      ],
+      [
+        201,
+        206
+      ],
+      [
+        208,
+        213
+      ],
+      [
+        215,
+        222
+      ],
+      [
+        225,
+        229
+      ],
+      [
+        231,
+        244
+      ],
+      [
+        246,
+        257
+      ],
+      [
+        259,
+        261
+      ],
+      [
+        263,
+        279
+      ],
+      [
+        281,
+        289
+      ]
+    ]
+  },
+  "pairs": [
+    {
+      "chains": [
+        "5XG0:A",
+        "5XG0:B"
+      ],
+      "same_deposition": true,
+      "shared_mask_calpha_rmsd_A": 0.24062477,
+      "pairwise_maximal_count": 261,
+      "pairwise_maximal_alignment_rmsd_A": 0.23936953,
+      "pairwise_maximal_intervals": [
+        [
+          30,
+          290
+        ]
+      ],
+      "shared_unambiguous_assay_rmsd_A": 0.223792511,
+      "assay_match_count": 232,
+      "max_qcp_vs_svd_difference_A": 5.266898028821743e-13
+    },
+    {
+      "chains": [
+        "5XG0:A",
+        "5XG0:C"
+      ],
+      "same_deposition": true,
+      "shared_mask_calpha_rmsd_A": 0.222393142,
+      "pairwise_maximal_count": 261,
+      "pairwise_maximal_alignment_rmsd_A": 0.221702178,
+      "pairwise_maximal_intervals": [
+        [
+          30,
+          290
+        ]
+      ],
+      "shared_unambiguous_assay_rmsd_A": 0.207932361,
+      "assay_match_count": 232,
+      "max_qcp_vs_svd_difference_A": 1.6733836538662672e-13
+    },
+    {
+      "chains": [
+        "5XG0:A",
+        "5XJH:A"
+      ],
+      "same_deposition": false,
+      "shared_mask_calpha_rmsd_A": 0.216939377,
+      "pairwise_maximal_count": 257,
+      "pairwise_maximal_alignment_rmsd_A": 0.216939377,
+      "pairwise_maximal_intervals": [
+        [
+          34,
+          290
+        ]
+      ],
+      "shared_unambiguous_assay_rmsd_A": 0.195687763,
+      "assay_match_count": 232,
+      "max_qcp_vs_svd_difference_A": 3.8527514512054495e-13
+    },
+    {
+      "chains": [
+        "5XG0:A",
+        "6EQE:A"
+      ],
+      "same_deposition": false,
+      "shared_mask_calpha_rmsd_A": 0.247324793,
+      "pairwise_maximal_count": 261,
+      "pairwise_maximal_alignment_rmsd_A": 0.246227145,
+      "pairwise_maximal_intervals": [
+        [
+          30,
+          290
+        ]
+      ],
+      "shared_unambiguous_assay_rmsd_A": 0.212261393,
+      "assay_match_count": 232,
+      "max_qcp_vs_svd_difference_A": 4.50417481090426e-13
+    },
+    {
+      "chains": [
+        "5XG0:B",
+        "5XG0:C"
+      ],
+      "same_deposition": true,
+      "shared_mask_calpha_rmsd_A": 0.277643998,
+      "pairwise_maximal_count": 261,
+      "pairwise_maximal_alignment_rmsd_A": 0.276258841,
+      "pairwise_maximal_intervals": [
+        [
+          30,
+          290
+        ]
+      ],
+      "shared_unambiguous_assay_rmsd_A": 0.235858455,
+      "assay_match_count": 232,
+      "max_qcp_vs_svd_difference_A": 2.2776225350185086e-13
+    },
+    {
+      "chains": [
+        "5XG0:B",
+        "5XJH:A"
+      ],
+      "same_deposition": false,
+      "shared_mask_calpha_rmsd_A": 0.258153314,
+      "pairwise_maximal_count": 257,
+      "pairwise_maximal_alignment_rmsd_A": 0.258153314,
+      "pairwise_maximal_intervals": [
+        [
+          34,
+          290
+        ]
+      ],
+      "shared_unambiguous_assay_rmsd_A": 0.241046476,
+      "assay_match_count": 232,
+      "max_qcp_vs_svd_difference_A": 6.34492458573277e-13
+    },
+    {
+      "chains": [
+        "5XG0:B",
+        "6EQE:A"
+      ],
+      "same_deposition": false,
+      "shared_mask_calpha_rmsd_A": 0.221526729,
+      "pairwise_maximal_count": 261,
+      "pairwise_maximal_alignment_rmsd_A": 0.220181934,
+      "pairwise_maximal_intervals": [
+        [
+          30,
+          290
+        ]
+      ],
+      "shared_unambiguous_assay_rmsd_A": 0.192435068,
+      "assay_match_count": 232,
+      "max_qcp_vs_svd_difference_A": 6.34714503178202e-13
+    },
+    {
+      "chains": [
+        "5XG0:C",
+        "5XJH:A"
+      ],
+      "same_deposition": false,
+      "shared_mask_calpha_rmsd_A": 0.300784149,
+      "pairwise_maximal_count": 257,
+      "pairwise_maximal_alignment_rmsd_A": 0.300784149,
+      "pairwise_maximal_intervals": [
+        [
+          34,
+          290
+        ]
+      ],
+      "shared_unambiguous_assay_rmsd_A": 0.259805734,
+      "assay_match_count": 232,
+      "max_qcp_vs_svd_difference_A": 1.7380541450506826e-13
+    },
+    {
+      "chains": [
+        "5XG0:C",
+        "6EQE:A"
+      ],
+      "same_deposition": false,
+      "shared_mask_calpha_rmsd_A": 0.294538683,
+      "pairwise_maximal_count": 261,
+      "pairwise_maximal_alignment_rmsd_A": 0.293210984,
+      "pairwise_maximal_intervals": [
+        [
+          30,
+          290
+        ]
+      ],
+      "shared_unambiguous_assay_rmsd_A": 0.231629244,
+      "assay_match_count": 232,
+      "max_qcp_vs_svd_difference_A": 5.862532681533139e-13
+    },
+    {
+      "chains": [
+        "5XJH:A",
+        "6EQE:A"
+      ],
+      "same_deposition": false,
+      "shared_mask_calpha_rmsd_A": 0.247043209,
+      "pairwise_maximal_count": 257,
+      "pairwise_maximal_alignment_rmsd_A": 0.247043209,
+      "pairwise_maximal_intervals": [
+        [
+          34,
+          290
+        ]
+      ],
+      "shared_unambiguous_assay_rmsd_A": 0.240757269,
+      "assay_match_count": 232,
+      "max_qcp_vs_svd_difference_A": 5.330458296981533e-13
+    }
+  ]
+}

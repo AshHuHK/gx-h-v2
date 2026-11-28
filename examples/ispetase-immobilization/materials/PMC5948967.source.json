@@ -1,0 +1,10 @@
+{
+  "source": "EuropePMC:PMC5948967",
+  "data": "https://www.ebi.ac.uk/europepmc/webservices/rest/PMC5948967/fullTextXML#sha256=cb911cfddd3c331d28b609785f492f4c0868a73e38d4399ec825da4201979b9b",
+  "sha256": "cb911cfddd3c331d28b609785f492f4c0868a73e38d4399ec825da4201979b9b",
+  "publication": "https://doi.org/10.1073/pnas.1718804115",
+  "processing": [],
+  "sample": null,
+  "sampling": null,
+  "applicability": "Original published article. Each experiment has the specimen and conditions described by its authors."
+}

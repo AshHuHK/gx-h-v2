@@ -1,0 +1,10 @@
+{
+  "source": "wwPDB:6EQE/revision/1.4",
+  "data": "https://files.rcsb.org/download/6EQE.cif#sha256=c7cbe5d225c3afed9e042b040adcc4514157f0ab4b9b2314783e68b6eded29ba",
+  "sha256": "c7cbe5d225c3afed9e042b040adcc4514157f0ab4b9b2314783e68b6eded29ba",
+  "publication": "https://doi.org/10.1073/pnas.1718804115",
+  "processing": [],
+  "sample": null,
+  "sampling": null,
+  "applicability": "Experimental model of the protein crystals in this deposition."
+}

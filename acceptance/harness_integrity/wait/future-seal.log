@@ -1,0 +1,6 @@
+test_install_after_closure_does_not_pin_or_change_the_completed_study (acceptance.harness_integrity.wait.test_future.FutureAuthorization.test_install_after_closure_does_not_pin_or_change_the_completed_study) ... ok
+
+----------------------------------------------------------------------
+Ran 1 test in 2.545s
+
+OK

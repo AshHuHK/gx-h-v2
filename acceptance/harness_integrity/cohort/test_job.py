@@ -89,10 +89,13 @@ class CohortJobs(unittest.TestCase):
                     outputs[route] = {**output, "job_id": job, "source_inputs": data["admission"]["inputs"]}
                 stages = ["first", "second"]
                 report = candidate_cohort.report(s.conn, s.run_id, stages=stages)
-                self.assertEqual(report["distinct_members"], 3)
-                self.assertEqual(report["intersection"]["stages"], stages)
-                self.assertEqual(report["intersection"]["distinct_members"], 1)
-                first, second = (report["stages"][stage] for stage in stages)
+                self.assertEqual(report["measured"]["distinct_members"], 0)
+                self.assertEqual(report["measured"]["metric_count"], 0)
+                reported = report["reported"]
+                self.assertEqual(reported["distinct_members"], 3)
+                self.assertEqual(reported["intersection"]["stages"], stages)
+                self.assertEqual(reported["intersection"]["distinct_members"], 1)
+                first, second = (reported["stages"][stage] for stage in stages)
                 self.assertEqual([first["distinct_members"], second["distinct_members"]], [2, 2])
                 self.assertEqual(first["technical_status"]["succeeded"], 2)
                 self.assertEqual(first["scientific_status"]["positive"], 1)
@@ -103,12 +106,12 @@ class CohortJobs(unittest.TestCase):
                 self.assertEqual(second["scientific_status"]["unassessed"], 1)
 
                 by_id = {}
-                for member in report["members"]:
+                for member in reported["members"]:
                     for item in member["provenance"]:
                         name, origin = item["record_id"], outputs[item["route"]]
                         self.assertNotIn(name, by_id)
                         by_id[name] = member["member_key"]
-                        for key in ("job_id", "artifact_ref", "sha256"):
+                        for key in ("job_id", "artifact_ref", "sha256", "nature"):
                             self.assertEqual(item[key], origin[key])
                         expected_input, = origin["source_inputs"]
                         pin, = item["source_inputs"]
@@ -153,10 +156,11 @@ class CohortJobs(unittest.TestCase):
             self.assertEqual(manifest.read_manifest(s.conn, row["job_id"])["completion"]["status"], "FAILED")
             self.assertEqual(v62_outputs.published_outputs(s.conn, s.run_id, row["job_id"]), [])
             report = candidate_cohort.report(s.conn, s.run_id)
-            self.assertEqual(report["distinct_members"], 0)
-            self.assertEqual(report["members"], [])
+            self.assertEqual(report["reported"]["distinct_members"], 0)
+            self.assertEqual(report["reported"]["members"], [])
+            self.assertEqual(report["measured"]["distinct_members"], 0)
             failed, = report["failed_jobs"]
             self.assertEqual((failed["job_id"], failed["status"]), (row["job_id"], "FAILED"))
             self.assertTrue(failed["logs"])
             self.assertEqual(failed["source_inputs"][0]["artifact_ref"], s.materials[0])
-            self.assertEqual(report["scientific_status"]["negative"], 0)
+            self.assertEqual(report["reported"]["scientific_status"]["negative"], 0)

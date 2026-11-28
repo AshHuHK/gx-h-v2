@@ -1,0 +1,14 @@
+test_bond_class_retains_archived_keys_when_omitted (acceptance.harness_integrity.cohort.test_identity.DirectedRingIdentity.test_bond_class_retains_archived_keys_when_omitted) ... ok
+test_direction_and_typed_attributes_distinguish_members (acceptance.harness_integrity.cohort.test_identity.DirectedRingIdentity.test_direction_and_typed_attributes_distinguish_members) ... ok
+test_endpoint_state_stays_with_its_own_site (acceptance.harness_integrity.cohort.test_identity.DirectedRingIdentity.test_endpoint_state_stays_with_its_own_site) ... ok
+test_rotations_agree_and_input_is_preserved (acceptance.harness_integrity.cohort.test_identity.DirectedRingIdentity.test_rotations_agree_and_input_is_preserved) ... ok
+test_side_endpoints_are_unsigned_with_anchored_positions (acceptance.harness_integrity.cohort.test_identity.DirectedRingIdentity.test_side_endpoints_are_unsigned_with_anchored_positions) ... ok
+test_unsupported_or_ambiguous_input_fails (acceptance.harness_integrity.cohort.test_identity.DirectedRingIdentity.test_unsupported_or_ambiguous_input_fails) ... ok
+test_failed_technical_measurement_cannot_record_a_negative_finding (acceptance.harness_integrity.cohort.test_job.CohortJobs.test_failed_technical_measurement_cannot_record_a_negative_finding) ... ok
+test_published_batches_overlap_replay_and_cold_recovery (acceptance.harness_integrity.cohort.test_job.CohortJobs.test_published_batches_overlap_replay_and_cold_recovery) ... ok
+test_verified_rows_match_exact_records_and_do_not_credit_imported_labels (acceptance.harness_integrity.cohort.test_measured.MeasuredArchive.test_verified_rows_match_exact_records_and_do_not_credit_imported_labels) ... ok
+
+----------------------------------------------------------------------
+Ran 9 tests in 7.288s
+
+OK

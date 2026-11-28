@@ -439,7 +439,7 @@ def main(argv=None):
         if name == "cohort":
             sub.add_argument("--stage", action="append", default=[],
                              help="Count identities occurring in every named stage; repeat for an intersection")
-            sub.add_argument("--members", action="store_true", help="Include typed identities and row provenance")
+            sub.add_argument("--members", action="store_true", help="Include reported rows, verified numeric measurements and their provenance")
         if name == "capabilities":
             selection = sub.add_mutually_exclusive_group()
             selection.add_argument("--enable", metavar="METHOD@VERSION")

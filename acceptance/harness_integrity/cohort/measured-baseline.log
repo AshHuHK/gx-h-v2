@@ -1,0 +1,14 @@
+test_verified_rows_match_exact_records_and_do_not_credit_imported_labels (acceptance.harness_integrity.cohort.test_measured.MeasuredArchive.test_verified_rows_match_exact_records_and_do_not_credit_imported_labels) ... FAIL
+
+======================================================================
+FAIL: test_verified_rows_match_exact_records_and_do_not_credit_imported_labels (acceptance.harness_integrity.cohort.test_measured.MeasuredArchive.test_verified_rows_match_exact_records_and_do_not_credit_imported_labels)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/tmp/gx-cohort-jobpath-fc8c4f9/acceptance/harness_integrity/cohort/test_measured.py", line 124, in test_verified_rows_match_exact_records_and_do_not_credit_imported_labels
+    self.assertTrue("measured" in report, f"The original report exposes only {sorted(report)}")
+AssertionError: False is not true : The original report exposes only ['batches', 'distinct_members', 'failed_jobs', 'intersection', 'members', 'routes', 'run_id', 'schema', 'scientific_status', 'stages', 'technical_status']
+
+----------------------------------------------------------------------
+Ran 1 test in 2.540s
+
+FAILED (failures=1)

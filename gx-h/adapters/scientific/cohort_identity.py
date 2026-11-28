@@ -51,16 +51,21 @@ def _least_rotation(sequence):
 def _endpoints(value, size):
     if not isinstance(value, list) or len(value) != 2:
         raise ValueError("side_chain needs exactly two endpoints")
-    pairs = []
+    sites = {}
     for endpoint in value:
-        _fields(endpoint, {"position", "site"})
+        _fields(endpoint, {"position", "site"}, {"stereochemistry"})
         position = endpoint["position"]
         if type(position) is not int or not 1 <= position <= size:
             raise ValueError("Endpoint position must be a 1-based integer within the member")
-        pairs.append((position, _text(endpoint["site"], "site")))
-    if pairs[0] == pairs[1]:
-        raise ValueError("The two endpoint sites must be distinct")
-    return [{"position": position, "site": site} for position, site in sorted(pairs)]
+        site = _text(endpoint["site"], "site")
+        key = (position, site)
+        if key in sites:
+            raise ValueError("The two endpoint sites must be distinct")
+        result = {"position": position, "site": site}
+        if "stereochemistry" in endpoint:
+            result["stereochemistry"] = _text(endpoint["stereochemistry"], "endpoint stereochemistry")
+        sites[key] = result
+    return [sites[key] for key in sorted(sites)]
 
 
 def canonical_member(member):
@@ -69,21 +74,24 @@ def canonical_member(member):
     Optional modifications form a multiset. A head_tail closure permits rotation
     of the entire labeled record. A side_chain closure retains the supplied
     origin and treats the two site-specific endpoints as an unordered pair.
+    Supplied bond classes and endpoint states are preserved verbatim.
     """
     _fields(member, {"monomers", "closure"})
     if not isinstance(member["monomers"], list) or not member["monomers"]:
         raise ValueError("monomers must be a nonempty array")
     sequence = [_monomer(item) for item in member["monomers"]]
     closure = member["closure"]
-    _fields(closure, {"kind"}, {"endpoints"})
+    _fields(closure, {"kind"}, {"endpoints", "bond_class"})
     if closure["kind"] == "head_tail":
-        _fields(closure, {"kind"})
+        _fields(closure, {"kind"}, {"bond_class"})
         sequence = _least_rotation(sequence)
         normalized = {"kind": "head_tail"}
     elif closure["kind"] == "side_chain":
         normalized = {"kind": "side_chain", "endpoints": _endpoints(closure.get("endpoints"), len(sequence))}
     else:
         raise ValueError("Unknown closure kind")
+    if "bond_class" in closure:
+        normalized["bond_class"] = _text(closure["bond_class"], "bond_class")
     canonical = {"monomers": [{"symbol": symbol, "stereochemistry": state, "modifications": list(marks)}
                               for symbol, state, marks in sequence], "closure": normalized}
     payload = json.dumps(canonical, sort_keys=True, ensure_ascii=False, separators=(",", ":"))

@@ -1,0 +1,4 @@
+{"version": "fc8c4f9", "run": "gxr_01m8gx5s7n6mw1b8bf", "stage_counts": {"first": {"distinct_members": 2, "technical_status": {"succeeded": 2, "failed": 0, "not_run": 0}, "scientific_status": {"positive": 1, "negative": 1, "inconclusive": 0, "unassessed": 0}}}, "reported_section": false, "measured_section": false}
+Traceback (most recent call last):
+  File "<stdin>", line 12, in <module>
+AssertionError: Supplied positive labels shared the only reporting denominator.

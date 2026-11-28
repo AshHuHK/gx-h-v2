@@ -1,0 +1,552 @@
+{
+  "run_id": "gxr_01m8gxbv49qdkj1hfr",
+  "cold_cli_equal": true,
+  "jobs": {
+    "labels": {
+      "artifact_ref": "gxa_01m8gxbvtr5dm8c8tz",
+      "sha256": "b5a503e385bf585e37a13497b9b94b598010627b7fcad2c7a65124a7de045a7b",
+      "output_name": "cohort-batch.json",
+      "kind": "candidate_cohort",
+      "nature": "analysis",
+      "job_id": "gxj_01m8gxbvf5eyp0h4br"
+    },
+    "signed": {
+      "artifact_ref": "gxa_01m8gxbw0f7msctk04",
+      "sha256": "c739beab1ffe1c09f5b3ffd5058a62d2be99c4922cbb480c04406d5e19b777bb",
+      "output_name": "error.json",
+      "kind": "voltage_errors",
+      "nature": "analysis",
+      "job_id": "gxj_01m8gxbvkf787xzdrw"
+    },
+    "absolute": {
+      "artifact_ref": "gxa_01m8gxbw86v046qnqk",
+      "sha256": "ef3c762ad722537645f7b7b9a20a2ff20eba3a273f16f45554c9429fc1f7bf1c",
+      "output_name": "error.json",
+      "kind": "voltage_errors",
+      "nature": "analysis",
+      "job_id": "gxj_01m8gxbvwseqry1m30"
+    }
+  },
+  "decimal_recalculation_tolerance_mV": "1e-12",
+  "report": {
+    "schema": "gx.candidate-cohort-report/2",
+    "run_id": "gxr_01m8gxbv49qdkj1hfr",
+    "batches": [
+      {
+        "artifact_ref": "gxa_01m8gxbvtr5dm8c8tz",
+        "output_name": "cohort-batch.json",
+        "nature": "analysis",
+        "sha256": "b5a503e385bf585e37a13497b9b94b598010627b7fcad2c7a65124a7de045a7b",
+        "source_inputs": [
+          {
+            "artifact_ref": "gxa_01m8gxbv4n85byhb62",
+            "bytes": 1144,
+            "role": "records",
+            "sha256": "bec5cd8c9b8c8f84ba0c0ea326f859227d7b10fea0fa825ec1e2965c5eb660e7"
+          }
+        ],
+        "job_id": "gxj_01m8gxbvf5eyp0h4br",
+        "route": "voltmeter",
+        "stage": "supplied",
+        "capability": {
+          "id": "candidate-cohort",
+          "sha256": "2458c4115e84607e68af5b34976c02fb62f3d77579ade85f6a1cdffdc5f3e955",
+          "version": "1"
+        },
+        "owner": {
+          "attempt_id": "v6.node:de786261984e59c9a5de984b8a53e51042fab66e1adb3e78fc90390ab1681788",
+          "branch_id": "branch_e21fa262e38e8f473b95b21a1dd4a8cc",
+          "decision_ref": "gxa_0b5fb89609dacda4e19287eea150a9b35f53e787088abde36c6e7c3eaaefe1d4",
+          "exec_key": "743b61459dff48618e5ebc8856ff375f105bf75b8dde60d556718cd67b77395d",
+          "kind": "graph_node",
+          "node_id": "node_587e268bb73137d5aaa744e5acc2f232",
+          "operation_key": "v6.node:de786261984e59c9a5de984b8a53e51042fab66e1adb3e78fc90390ab1681788",
+          "plan_key": "9ec82828e0cd22962fb921a9ba29c702a80330dcbde2bcd28480b5f0e3766d5a",
+          "task_id": null,
+          "workflow_id": "gx.v6.instance",
+          "workflow_version": "1"
+        },
+        "record_count": 5
+      }
+    ],
+    "failed_jobs": [],
+    "reported": {
+      "distinct_members": 5,
+      "technical_status": {
+        "succeeded": 5,
+        "failed": 0,
+        "not_run": 0
+      },
+      "scientific_status": {
+        "positive": 5,
+        "negative": 0,
+        "inconclusive": 0,
+        "unassessed": 0
+      },
+      "stages": {
+        "supplied": {
+          "distinct_members": 5,
+          "technical_status": {
+            "succeeded": 5,
+            "failed": 0,
+            "not_run": 0
+          },
+          "scientific_status": {
+            "positive": 5,
+            "negative": 0,
+            "inconclusive": 0,
+            "unassessed": 0
+          }
+        }
+      },
+      "routes": {
+        "voltmeter": {
+          "distinct_members": 5,
+          "technical_status": {
+            "succeeded": 5,
+            "failed": 0,
+            "not_run": 0
+          },
+          "scientific_status": {
+            "positive": 5,
+            "negative": 0,
+            "inconclusive": 0,
+            "unassessed": 0
+          }
+        }
+      },
+      "intersection": {
+        "stages": [
+          "signed",
+          "absolute"
+        ],
+        "distinct_members": 0
+      },
+      "members": [
+        {
+          "member_key": "0a5f323d66f26034859f858636d9f58722bb15d2f774e8138c68fc6f10443969",
+          "member": {
+            "monomers": [
+              {
+                "symbol": "sensor-row-3",
+                "stereochemistry": "fixture",
+                "modifications": []
+              }
+            ],
+            "closure": {
+              "kind": "head_tail"
+            }
+          },
+          "provenance": [
+            {
+              "artifact_ref": "gxa_01m8gxbvtr5dm8c8tz",
+              "output_name": "cohort-batch.json",
+              "nature": "analysis",
+              "sha256": "b5a503e385bf585e37a13497b9b94b598010627b7fcad2c7a65124a7de045a7b",
+              "source_inputs": [
+                {
+                  "artifact_ref": "gxa_01m8gxbv4n85byhb62",
+                  "bytes": 1144,
+                  "role": "records",
+                  "sha256": "bec5cd8c9b8c8f84ba0c0ea326f859227d7b10fea0fa825ec1e2965c5eb660e7"
+                }
+              ],
+              "job_id": "gxj_01m8gxbvf5eyp0h4br",
+              "route": "voltmeter",
+              "stage": "supplied",
+              "capability": {
+                "id": "candidate-cohort",
+                "sha256": "2458c4115e84607e68af5b34976c02fb62f3d77579ade85f6a1cdffdc5f3e955",
+                "version": "1"
+              },
+              "owner": {
+                "attempt_id": "v6.node:de786261984e59c9a5de984b8a53e51042fab66e1adb3e78fc90390ab1681788",
+                "branch_id": "branch_e21fa262e38e8f473b95b21a1dd4a8cc",
+                "decision_ref": "gxa_0b5fb89609dacda4e19287eea150a9b35f53e787088abde36c6e7c3eaaefe1d4",
+                "exec_key": "743b61459dff48618e5ebc8856ff375f105bf75b8dde60d556718cd67b77395d",
+                "kind": "graph_node",
+                "node_id": "node_587e268bb73137d5aaa744e5acc2f232",
+                "operation_key": "v6.node:de786261984e59c9a5de984b8a53e51042fab66e1adb3e78fc90390ab1681788",
+                "plan_key": "9ec82828e0cd22962fb921a9ba29c702a80330dcbde2bcd28480b5f0e3766d5a",
+                "task_id": null,
+                "workflow_id": "gx.v6.instance",
+                "workflow_version": "1"
+              },
+              "record_id": "sample-3",
+              "technical_status": "succeeded",
+              "scientific_status": "positive"
+            }
+          ]
+        },
+        {
+          "member_key": "7493cec47ce1df4d7e2bcf817956060477e2083ee82b0fc0b541b2b3cc3e661d",
+          "member": {
+            "monomers": [
+              {
+                "symbol": "sensor-row-5",
+                "stereochemistry": "fixture",
+                "modifications": []
+              }
+            ],
+            "closure": {
+              "kind": "head_tail"
+            }
+          },
+          "provenance": [
+            {
+              "artifact_ref": "gxa_01m8gxbvtr5dm8c8tz",
+              "output_name": "cohort-batch.json",
+              "nature": "analysis",
+              "sha256": "b5a503e385bf585e37a13497b9b94b598010627b7fcad2c7a65124a7de045a7b",
+              "source_inputs": [
+                {
+                  "artifact_ref": "gxa_01m8gxbv4n85byhb62",
+                  "bytes": 1144,
+                  "role": "records",
+                  "sha256": "bec5cd8c9b8c8f84ba0c0ea326f859227d7b10fea0fa825ec1e2965c5eb660e7"
+                }
+              ],
+              "job_id": "gxj_01m8gxbvf5eyp0h4br",
+              "route": "voltmeter",
+              "stage": "supplied",
+              "capability": {
+                "id": "candidate-cohort",
+                "sha256": "2458c4115e84607e68af5b34976c02fb62f3d77579ade85f6a1cdffdc5f3e955",
+                "version": "1"
+              },
+              "owner": {
+                "attempt_id": "v6.node:de786261984e59c9a5de984b8a53e51042fab66e1adb3e78fc90390ab1681788",
+                "branch_id": "branch_e21fa262e38e8f473b95b21a1dd4a8cc",
+                "decision_ref": "gxa_0b5fb89609dacda4e19287eea150a9b35f53e787088abde36c6e7c3eaaefe1d4",
+                "exec_key": "743b61459dff48618e5ebc8856ff375f105bf75b8dde60d556718cd67b77395d",
+                "kind": "graph_node",
+                "node_id": "node_587e268bb73137d5aaa744e5acc2f232",
+                "operation_key": "v6.node:de786261984e59c9a5de984b8a53e51042fab66e1adb3e78fc90390ab1681788",
+                "plan_key": "9ec82828e0cd22962fb921a9ba29c702a80330dcbde2bcd28480b5f0e3766d5a",
+                "task_id": null,
+                "workflow_id": "gx.v6.instance",
+                "workflow_version": "1"
+              },
+              "record_id": "sample-5",
+              "technical_status": "succeeded",
+              "scientific_status": "positive"
+            }
+          ]
+        },
+        {
+          "member_key": "a70862b09873ac5faa36bb68d908ff07a621e3fb2b9a21c5ad4a6cac1d8cd243",
+          "member": {
+            "monomers": [
+              {
+                "symbol": "sensor-row-2",
+                "stereochemistry": "fixture",
+                "modifications": []
+              }
+            ],
+            "closure": {
+              "kind": "head_tail"
+            }
+          },
+          "provenance": [
+            {
+              "artifact_ref": "gxa_01m8gxbvtr5dm8c8tz",
+              "output_name": "cohort-batch.json",
+              "nature": "analysis",
+              "sha256": "b5a503e385bf585e37a13497b9b94b598010627b7fcad2c7a65124a7de045a7b",
+              "source_inputs": [
+                {
+                  "artifact_ref": "gxa_01m8gxbv4n85byhb62",
+                  "bytes": 1144,
+                  "role": "records",
+                  "sha256": "bec5cd8c9b8c8f84ba0c0ea326f859227d7b10fea0fa825ec1e2965c5eb660e7"
+                }
+              ],
+              "job_id": "gxj_01m8gxbvf5eyp0h4br",
+              "route": "voltmeter",
+              "stage": "supplied",
+              "capability": {
+                "id": "candidate-cohort",
+                "sha256": "2458c4115e84607e68af5b34976c02fb62f3d77579ade85f6a1cdffdc5f3e955",
+                "version": "1"
+              },
+              "owner": {
+                "attempt_id": "v6.node:de786261984e59c9a5de984b8a53e51042fab66e1adb3e78fc90390ab1681788",
+                "branch_id": "branch_e21fa262e38e8f473b95b21a1dd4a8cc",
+                "decision_ref": "gxa_0b5fb89609dacda4e19287eea150a9b35f53e787088abde36c6e7c3eaaefe1d4",
+                "exec_key": "743b61459dff48618e5ebc8856ff375f105bf75b8dde60d556718cd67b77395d",
+                "kind": "graph_node",
+                "node_id": "node_587e268bb73137d5aaa744e5acc2f232",
+                "operation_key": "v6.node:de786261984e59c9a5de984b8a53e51042fab66e1adb3e78fc90390ab1681788",
+                "plan_key": "9ec82828e0cd22962fb921a9ba29c702a80330dcbde2bcd28480b5f0e3766d5a",
+                "task_id": null,
+                "workflow_id": "gx.v6.instance",
+                "workflow_version": "1"
+              },
+              "record_id": "sample-2",
+              "technical_status": "succeeded",
+              "scientific_status": "positive"
+            }
+          ]
+        },
+        {
+          "member_key": "c505df6f2efad388a6427135c63716fb538053a5114b05b7608df86787085fe7",
+          "member": {
+            "monomers": [
+              {
+                "symbol": "sensor-row-1",
+                "stereochemistry": "fixture",
+                "modifications": []
+              }
+            ],
+            "closure": {
+              "kind": "head_tail"
+            }
+          },
+          "provenance": [
+            {
+              "artifact_ref": "gxa_01m8gxbvtr5dm8c8tz",
+              "output_name": "cohort-batch.json",
+              "nature": "analysis",
+              "sha256": "b5a503e385bf585e37a13497b9b94b598010627b7fcad2c7a65124a7de045a7b",
+              "source_inputs": [
+                {
+                  "artifact_ref": "gxa_01m8gxbv4n85byhb62",
+                  "bytes": 1144,
+                  "role": "records",
+                  "sha256": "bec5cd8c9b8c8f84ba0c0ea326f859227d7b10fea0fa825ec1e2965c5eb660e7"
+                }
+              ],
+              "job_id": "gxj_01m8gxbvf5eyp0h4br",
+              "route": "voltmeter",
+              "stage": "supplied",
+              "capability": {
+                "id": "candidate-cohort",
+                "sha256": "2458c4115e84607e68af5b34976c02fb62f3d77579ade85f6a1cdffdc5f3e955",
+                "version": "1"
+              },
+              "owner": {
+                "attempt_id": "v6.node:de786261984e59c9a5de984b8a53e51042fab66e1adb3e78fc90390ab1681788",
+                "branch_id": "branch_e21fa262e38e8f473b95b21a1dd4a8cc",
+                "decision_ref": "gxa_0b5fb89609dacda4e19287eea150a9b35f53e787088abde36c6e7c3eaaefe1d4",
+                "exec_key": "743b61459dff48618e5ebc8856ff375f105bf75b8dde60d556718cd67b77395d",
+                "kind": "graph_node",
+                "node_id": "node_587e268bb73137d5aaa744e5acc2f232",
+                "operation_key": "v6.node:de786261984e59c9a5de984b8a53e51042fab66e1adb3e78fc90390ab1681788",
+                "plan_key": "9ec82828e0cd22962fb921a9ba29c702a80330dcbde2bcd28480b5f0e3766d5a",
+                "task_id": null,
+                "workflow_id": "gx.v6.instance",
+                "workflow_version": "1"
+              },
+              "record_id": "sample-1",
+              "technical_status": "succeeded",
+              "scientific_status": "positive"
+            }
+          ]
+        },
+        {
+          "member_key": "e661ab49b5a1a1ccbb7bbd7eca1c0f88aecea7d6ca8b6b6aebf35c7ddbe594e7",
+          "member": {
+            "monomers": [
+              {
+                "symbol": "sensor-row-4",
+                "stereochemistry": "fixture",
+                "modifications": []
+              }
+            ],
+            "closure": {
+              "kind": "head_tail"
+            }
+          },
+          "provenance": [
+            {
+              "artifact_ref": "gxa_01m8gxbvtr5dm8c8tz",
+              "output_name": "cohort-batch.json",
+              "nature": "analysis",
+              "sha256": "b5a503e385bf585e37a13497b9b94b598010627b7fcad2c7a65124a7de045a7b",
+              "source_inputs": [
+                {
+                  "artifact_ref": "gxa_01m8gxbv4n85byhb62",
+                  "bytes": 1144,
+                  "role": "records",
+                  "sha256": "bec5cd8c9b8c8f84ba0c0ea326f859227d7b10fea0fa825ec1e2965c5eb660e7"
+                }
+              ],
+              "job_id": "gxj_01m8gxbvf5eyp0h4br",
+              "route": "voltmeter",
+              "stage": "supplied",
+              "capability": {
+                "id": "candidate-cohort",
+                "sha256": "2458c4115e84607e68af5b34976c02fb62f3d77579ade85f6a1cdffdc5f3e955",
+                "version": "1"
+              },
+              "owner": {
+                "attempt_id": "v6.node:de786261984e59c9a5de984b8a53e51042fab66e1adb3e78fc90390ab1681788",
+                "branch_id": "branch_e21fa262e38e8f473b95b21a1dd4a8cc",
+                "decision_ref": "gxa_0b5fb89609dacda4e19287eea150a9b35f53e787088abde36c6e7c3eaaefe1d4",
+                "exec_key": "743b61459dff48618e5ebc8856ff375f105bf75b8dde60d556718cd67b77395d",
+                "kind": "graph_node",
+                "node_id": "node_587e268bb73137d5aaa744e5acc2f232",
+                "operation_key": "v6.node:de786261984e59c9a5de984b8a53e51042fab66e1adb3e78fc90390ab1681788",
+                "plan_key": "9ec82828e0cd22962fb921a9ba29c702a80330dcbde2bcd28480b5f0e3766d5a",
+                "task_id": null,
+                "workflow_id": "gx.v6.instance",
+                "workflow_version": "1"
+              },
+              "record_id": "sample-4",
+              "technical_status": "succeeded",
+              "scientific_status": "positive"
+            }
+          ]
+        }
+      ]
+    },
+    "measured": {
+      "distinct_members": 3,
+      "metric_count": 4,
+      "excluded_count": 4,
+      "stages": {
+        "absolute": {
+          "distinct_members": 2
+        },
+        "signed": {
+          "distinct_members": 2
+        }
+      },
+      "intersection": {
+        "stages": [
+          "signed",
+          "absolute"
+        ],
+        "distinct_members": 1
+      },
+      "observations": [
+        {
+          "job_id": "gxj_01m8gxbvkf787xzdrw",
+          "stage": "signed",
+          "artifact_ref": "gxa_01m8gxbw0f7msctk04",
+          "metric_ref": "metric_210b2c1d3b4ff6dc66bdda9e110d278285f77b4756187bc64c1470dda32fd380",
+          "record_id": "sample-1",
+          "member_key": "c505df6f2efad388a6427135c63716fb538053a5114b05b7608df86787085fe7",
+          "source_input": {
+            "artifact_ref": "gxa_01m8gxbv4n85byhb62",
+            "bytes": 1144,
+            "role": "batch",
+            "sha256": "bec5cd8c9b8c8f84ba0c0ea326f859227d7b10fea0fa825ec1e2965c5eb660e7"
+          },
+          "output_name": "error.json",
+          "sha256": "c739beab1ffe1c09f5b3ffd5058a62d2be99c4922cbb480c04406d5e19b777bb",
+          "method": {
+            "id": "archived-voltmeter",
+            "sha256": "194bea46eb9bba8188563f75639b28c14bf6e9f99f01748641919beeca8bce72",
+            "version": "1"
+          },
+          "metric_id": "error_0",
+          "value": -0.1999999999999993,
+          "unit": "mV"
+        },
+        {
+          "job_id": "gxj_01m8gxbvkf787xzdrw",
+          "stage": "signed",
+          "artifact_ref": "gxa_01m8gxbw0f7msctk04",
+          "metric_ref": "metric_a9f1fa12570f4c6a0dba32ba243be83a6586dc64808252d3b0623b512d2363cd",
+          "record_id": "sample-2",
+          "member_key": "a70862b09873ac5faa36bb68d908ff07a621e3fb2b9a21c5ad4a6cac1d8cd243",
+          "source_input": {
+            "artifact_ref": "gxa_01m8gxbv4n85byhb62",
+            "bytes": 1144,
+            "role": "batch",
+            "sha256": "bec5cd8c9b8c8f84ba0c0ea326f859227d7b10fea0fa825ec1e2965c5eb660e7"
+          },
+          "output_name": "error.json",
+          "sha256": "c739beab1ffe1c09f5b3ffd5058a62d2be99c4922cbb480c04406d5e19b777bb",
+          "method": {
+            "id": "archived-voltmeter",
+            "sha256": "194bea46eb9bba8188563f75639b28c14bf6e9f99f01748641919beeca8bce72",
+            "version": "1"
+          },
+          "metric_id": "error_1",
+          "value": 0.1999999999999993,
+          "unit": "mV"
+        },
+        {
+          "job_id": "gxj_01m8gxbvwseqry1m30",
+          "stage": "absolute",
+          "artifact_ref": "gxa_01m8gxbw86v046qnqk",
+          "metric_ref": "metric_e49e399fe05e72b330e744295330be041e92698756c2d89d760026d1c5c858d4",
+          "record_id": "sample-2",
+          "member_key": "a70862b09873ac5faa36bb68d908ff07a621e3fb2b9a21c5ad4a6cac1d8cd243",
+          "source_input": {
+            "artifact_ref": "gxa_01m8gxbvtr5dm8c8tz",
+            "bytes": 1567,
+            "role": "batch",
+            "sha256": "b5a503e385bf585e37a13497b9b94b598010627b7fcad2c7a65124a7de045a7b"
+          },
+          "output_name": "error.json",
+          "sha256": "ef3c762ad722537645f7b7b9a20a2ff20eba3a273f16f45554c9429fc1f7bf1c",
+          "method": {
+            "id": "archived-voltmeter",
+            "sha256": "194bea46eb9bba8188563f75639b28c14bf6e9f99f01748641919beeca8bce72",
+            "version": "1"
+          },
+          "metric_id": "error_0",
+          "value": 0.1999999999999993,
+          "unit": "mV"
+        },
+        {
+          "job_id": "gxj_01m8gxbvwseqry1m30",
+          "stage": "absolute",
+          "artifact_ref": "gxa_01m8gxbw86v046qnqk",
+          "metric_ref": "metric_471aea31bc631022fbe8fac34b9a56b84a8316750ac1f34ccdaada806658d5bc",
+          "record_id": "sample-3",
+          "member_key": "0a5f323d66f26034859f858636d9f58722bb15d2f774e8138c68fc6f10443969",
+          "source_input": {
+            "artifact_ref": "gxa_01m8gxbvtr5dm8c8tz",
+            "bytes": 1567,
+            "role": "batch",
+            "sha256": "b5a503e385bf585e37a13497b9b94b598010627b7fcad2c7a65124a7de045a7b"
+          },
+          "output_name": "error.json",
+          "sha256": "ef3c762ad722537645f7b7b9a20a2ff20eba3a273f16f45554c9429fc1f7bf1c",
+          "method": {
+            "id": "archived-voltmeter",
+            "sha256": "194bea46eb9bba8188563f75639b28c14bf6e9f99f01748641919beeca8bce72",
+            "version": "1"
+          },
+          "metric_id": "error_1",
+          "value": 0.10000000000000142,
+          "unit": "mV"
+        }
+      ],
+      "excluded": [
+        {
+          "job_id": "gxj_01m8gxbvkf787xzdrw",
+          "stage": "signed",
+          "artifact_ref": "gxa_01m8gxbw0f7msctk04",
+          "metric_ref": "metric_af9b69cb8fe8069a59738487bcbfabceb3e5a07d4a276dd7b40e75b3dcde87cd",
+          "reason": "record and member key do not match the pinned cohort input"
+        },
+        {
+          "job_id": "gxj_01m8gxbvkf787xzdrw",
+          "stage": "signed",
+          "artifact_ref": "gxa_01m8gxbw0f7msctk04",
+          "metric_ref": "metric_b4a48011da4e9844579c7f73ab54a953da2774025290ecce8a39f3736b0c69b2",
+          "reason": "expected a numeric observation"
+        },
+        {
+          "job_id": "gxj_01m8gxbvwseqry1m30",
+          "stage": "absolute",
+          "artifact_ref": "gxa_01m8gxbw86v046qnqk",
+          "metric_ref": "metric_cf602ef1d77fa2476dcabe8015676e12b1d1f448c10889269beb300e3f18b37a",
+          "reason": "record and member key do not match the pinned cohort input"
+        },
+        {
+          "job_id": "gxj_01m8gxbvwseqry1m30",
+          "stage": "absolute",
+          "artifact_ref": "gxa_01m8gxbw86v046qnqk",
+          "metric_ref": "metric_6f8d395938d560a8ef0391b7bac21765b99165c188d6c0ad7d108bcaf2df1318",
+          "reason": "expected a numeric observation"
+        }
+      ]
+    }
+  }
+}

@@ -68,6 +68,60 @@ class DirectedRingIdentity(unittest.TestCase):
             endpoint["position"] = (endpoint["position"] - 2) % len(labels) + 1
         self.assertNotEqual(result[0], canonical_member(shifted)[0])
 
+    def test_bond_class_retains_archived_keys_when_omitted(self):
+        labels = ["tile-z", "tile-a", "tile-q"]
+        # Literal keys from the archive format at fc8c4f9.
+        for closure, historical in (
+                ({"kind": "head_tail"}, "8c286d22c8647b257630d12a7b964c2eb60460922f2f6b5703bd7cc1757b2950"),
+                (side(), "016aa55868e728b06e8ee2717263bdb07627688682bd07c224f83f79083e7ff4")):
+            key, archived = canonical_member(record(labels, closure))
+            self.assertEqual(key, historical)
+            self.assertNotIn("bond_class", archived["closure"])
+            keys = {key}
+            for bond in ("join-red", "join-Red", " join-red "):
+                tagged = record(labels, dict(closure, bond_class=bond))
+                result = canonical_member(tagged)
+                self.assertEqual(result[1]["closure"]["bond_class"], bond)
+                self.assertEqual(canonical_member(result[1]), result)
+                self.assertNotIn(result[0], keys)
+                keys.add(result[0])
+                if closure["kind"] == "head_tail":
+                    self.assertEqual(canonical_member(record(labels[1:] + labels[:1], tagged["closure"])), result)
+            for invalid in ("", " ", None, False):
+                with self.assertRaises(ValueError):
+                    canonical_member(record(labels, dict(closure, bond_class=invalid)))
+
+    def test_endpoint_state_stays_with_its_own_site(self):
+        labels = ["tile-z", "tile-a", "tile-q"]
+        original = side()
+        variants = [original]
+        for states in (("state-p", None), (None, "state-p"), ("state-p", "state-q"), ("state-q", "state-p")):
+            closure = side()
+            for endpoint, state in zip(closure["endpoints"], states):
+                if state is not None:
+                    endpoint["stereochemistry"] = state
+            variants.append(closure)
+        keys = set()
+        for closure in variants:
+            result = canonical_member(record(labels, closure))
+            self.assertEqual(result[1]["closure"], closure)
+            self.assertEqual(canonical_member(result[1]), result)
+            self.assertNotIn(result[0], keys)
+            keys.add(result[0])
+            swapped = deepcopy(closure)
+            swapped["endpoints"].reverse()
+            self.assertEqual(canonical_member(record(labels, swapped)), result)
+        for field in ("", " ", None, 0):
+            invalid = side()
+            invalid["endpoints"][0]["stereochemistry"] = field
+            with self.assertRaises(ValueError):
+                canonical_member(record(labels, invalid))
+        # Different state labels still describe one physical site here.
+        invalid = side()
+        invalid["endpoints"][1] = {**invalid["endpoints"][0], "stereochemistry": "state-q"}
+        with self.assertRaises(ValueError):
+            canonical_member(record(labels, invalid))
+
     def test_unsupported_or_ambiguous_input_fails(self):
         head = record(["tile-a", "tile-b", "tile-c"])
         invalid = [None, [], {**head, "color": "lost"}, {**head, "monomers": []},

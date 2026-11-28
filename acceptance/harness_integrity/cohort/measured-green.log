@@ -1,0 +1,6 @@
+test_verified_rows_match_exact_records_and_do_not_credit_imported_labels (acceptance.harness_integrity.cohort.test_measured.MeasuredArchive.test_verified_rows_match_exact_records_and_do_not_credit_imported_labels) ... ok
+
+----------------------------------------------------------------------
+Ran 1 test in 2.716s
+
+OK

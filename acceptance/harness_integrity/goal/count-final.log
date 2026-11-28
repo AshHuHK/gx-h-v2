@@ -1,0 +1,20 @@
+test_bound_count_remains_actionable_after_format_only_pi_edit (acceptance.harness_integrity.goal.test_count_progress.CountProgress.test_bound_count_remains_actionable_after_format_only_pi_edit) ... ok
+test_exhausted_job_budget_no_advisory (acceptance.harness_integrity.goal.test_count_progress.CountProgress.test_exhausted_job_budget_no_advisory) ... ok
+test_fixture_real_job_has_declared_count (acceptance.harness_integrity.goal.test_count_progress.CountProgress.test_fixture_real_job_has_declared_count) ... ok
+test_fulfilled_exact_job_does_not_prompt (acceptance.harness_integrity.goal.test_count_progress.CountProgress.test_fulfilled_exact_job_does_not_prompt) ... ok
+test_incremental_binding_on_first_turn_combines_material_and_quantities (acceptance.harness_integrity.goal.test_count_progress.CountProgress.test_incremental_binding_on_first_turn_combines_material_and_quantities) ... ok
+test_missing_inputs_no_advisory (acceptance.harness_integrity.goal.test_count_progress.CountProgress.test_missing_inputs_no_advisory) ... ok
+test_new_binding_racing_prepared_close_cannot_disappear (acceptance.harness_integrity.goal.test_count_progress.CountProgress.test_new_binding_racing_prepared_close_cannot_disappear) ... ok
+test_partial_count_reports_exact_evidence_and_remaining_work (acceptance.harness_integrity.goal.test_count_progress.CountProgress.test_partial_count_reports_exact_evidence_and_remaining_work) ... ok
+test_post_result_rebinding_cannot_credit_another_recording (acceptance.harness_integrity.goal.test_count_progress.CountProgress.test_post_result_rebinding_cannot_credit_another_recording) ... ok
+test_quantity_token_must_match_the_pi_number_and_quote (acceptance.harness_integrity.goal.test_count_progress.CountProgress.test_quantity_token_must_match_the_pi_number_and_quote) ... ok
+test_quantity_without_measure_can_gain_its_first_binding (acceptance.harness_integrity.goal.test_count_progress.CountProgress.test_quantity_without_measure_can_gain_its_first_binding) ... ok
+test_tampered_count_is_never_credited (acceptance.harness_integrity.goal.test_count_progress.CountProgress.test_tampered_count_is_never_credited) ... ok
+test_unbound_request_no_tool_no_advisory (acceptance.harness_integrity.goal.test_count_progress.CountProgress.test_unbound_request_no_tool_no_advisory) ... ok
+test_unrelated_count_cannot_satisfy_target_recording (acceptance.harness_integrity.goal.test_count_progress.CountProgress.test_unrelated_count_cannot_satisfy_target_recording) ... ok
+test_withdrawn_method_no_advisory (acceptance.harness_integrity.goal.test_count_progress.CountProgress.test_withdrawn_method_no_advisory) ... ok
+
+----------------------------------------------------------------------
+Ran 15 tests in 24.705s
+
+OK

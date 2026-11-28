@@ -1,0 +1,26 @@
+{
+  "entry_script": "measure.py",
+  "manifest": {
+    "capability_id": "archived-voltmeter",
+    "version": "1",
+    "kind": "SCIENTIFIC_TOOL",
+    "env_id": "control-plane-python",
+    "entry": {"argv_template": ["{env.python}", "-I", "-B", "{entry_script}", "{in.batch}", "{in.samples}", "{param.cohort_stage}", "{out.dir}"]},
+    "weights": [],
+    "required_data": [],
+    "method_card": {
+      "family": "sensor calibration",
+      "objective": "Calculate per-record voltage errors from archived paired readings.",
+      "mechanism": "Subtract a row's reference voltage from its instrument reading.",
+      "estimator": "Signed or absolute error in millivolts.",
+      "training_data_lineage": "Deterministic arithmetic applied to supplied sensor data."
+    },
+    "source": {"path": "{harness}/plugins/installed/org.example.archived-voltmeter/1.0.0/measure.py"},
+    "licence": "CC0-1.0",
+    "licence_basis": "Original engineering acceptance fixture.",
+    "limitations": "Only the archived sample pairs selected in this test.",
+    "resources": {"cpu_threads": 1, "wall_seconds": 15},
+    "outputs": [{"name": "error.json", "kind": "file:voltage_errors", "required": true, "media_type": "application/json",
+                 "nature": "analysis", "source_roles": ["batch", "samples"]}]
+  }
+}

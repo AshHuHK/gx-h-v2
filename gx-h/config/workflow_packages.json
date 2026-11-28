@@ -139,6 +139,10 @@
     {
       "path": "org.gx.candidate-cohort/1.0.0",
       "sha256": "b0ef8a042f9938ac025987929929bf83e428ff35ca0d9400a1e5cb6d427f926a"
+    },
+    {
+      "path": "org.gx.polymer-record-qc/1.0.0",
+      "sha256": "9c2c30524aa079981718ff3e902b12501305870cf61197ea4d0e2218ecc6d61b"
     }
   ],
   "packages": [
@@ -222,23 +226,6 @@
   "native_guidance": {
     "module-leads": "workflows/compat_v20/module_leads.txt"
   },
-  "default_research_module_versions": {
-    "gx.evidence/6.2": {
-      "data_inventory": "1"
-    },
-    "gx.evidence/6.2.1": {
-      "data_inventory": "2"
-    },
-    "gx.evidence/6.2.2": {
-      "data_inventory": "2"
-    },
-    "gx.evidence/6.2.4": {
-      "data_inventory": "3"
-    },
-    "gx.evidence/6.2.3": {
-      "data_inventory": "3"
-    }
-  },
   "research_method_collections": {
     "public_sources": {
       "org.gx.arxiv-sources@1.0.0": [
@@ -279,7 +266,27 @@
       ],
       "org.gx.protein@0.3.0": [
         "deposited-chain-geometry@2"
+      ],
+      "org.gx.polymer-record-qc@1.0.0": [
+        "deposited-polymer-record-qc@1"
       ]
+    }
+  },
+  "default_research_module_versions": {
+    "gx.evidence/6.2": {
+      "data_inventory": "1"
+    },
+    "gx.evidence/6.2.1": {
+      "data_inventory": "2"
+    },
+    "gx.evidence/6.2.2": {
+      "data_inventory": "2"
+    },
+    "gx.evidence/6.2.4": {
+      "data_inventory": "3"
+    },
+    "gx.evidence/6.2.3": {
+      "data_inventory": "3"
     }
   }
 }

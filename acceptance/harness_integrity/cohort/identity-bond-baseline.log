@@ -1,0 +1,40 @@
+test_bond_class_retains_archived_keys_when_omitted (test_identity.DirectedRingIdentity.test_bond_class_retains_archived_keys_when_omitted) ... ERROR
+test_direction_and_typed_attributes_distinguish_members (test_identity.DirectedRingIdentity.test_direction_and_typed_attributes_distinguish_members) ... ok
+test_endpoint_state_stays_with_its_own_site (test_identity.DirectedRingIdentity.test_endpoint_state_stays_with_its_own_site) ... ERROR
+test_rotations_agree_and_input_is_preserved (test_identity.DirectedRingIdentity.test_rotations_agree_and_input_is_preserved) ... ok
+test_side_endpoints_are_unsigned_with_anchored_positions (test_identity.DirectedRingIdentity.test_side_endpoints_are_unsigned_with_anchored_positions) ... ok
+test_unsupported_or_ambiguous_input_fails (test_identity.DirectedRingIdentity.test_unsupported_or_ambiguous_input_fails) ... ok
+
+======================================================================
+ERROR: test_bond_class_retains_archived_keys_when_omitted (test_identity.DirectedRingIdentity.test_bond_class_retains_archived_keys_when_omitted)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/tmp/gx-cohort-706b50a/acceptance/harness_integrity/cohort/test_identity.py", line 83, in test_bond_class_retains_archived_keys_when_omitted
+    result = canonical_member(tagged)
+             ^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/tmp/gx-cohort-706b50a/gx-h/adapters/scientific/cohort_identity.py", line 78, in canonical_member
+    _fields(closure, {"kind"}, {"endpoints"})
+  File "/tmp/gx-cohort-706b50a/gx-h/adapters/scientific/cohort_identity.py", line 8, in _fields
+    raise ValueError(f"Expected fields {sorted(required)} with optional fields {sorted(optional)}")
+ValueError: Expected fields ['kind'] with optional fields ['endpoints']
+
+======================================================================
+ERROR: test_endpoint_state_stays_with_its_own_site (test_identity.DirectedRingIdentity.test_endpoint_state_stays_with_its_own_site)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/tmp/gx-cohort-706b50a/acceptance/harness_integrity/cohort/test_identity.py", line 106, in test_endpoint_state_stays_with_its_own_site
+    result = canonical_member(record(labels, closure))
+             ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/tmp/gx-cohort-706b50a/gx-h/adapters/scientific/cohort_identity.py", line 84, in canonical_member
+    normalized = {"kind": "side_chain", "endpoints": _endpoints(closure.get("endpoints"), len(sequence))}
+                                                     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/tmp/gx-cohort-706b50a/gx-h/adapters/scientific/cohort_identity.py", line 56, in _endpoints
+    _fields(endpoint, {"position", "site"})
+  File "/tmp/gx-cohort-706b50a/gx-h/adapters/scientific/cohort_identity.py", line 8, in _fields
+    raise ValueError(f"Expected fields {sorted(required)} with optional fields {sorted(optional)}")
+ValueError: Expected fields ['position', 'site'] with optional fields []
+
+----------------------------------------------------------------------
+Ran 6 tests in 0.022s
+
+FAILED (errors=2)

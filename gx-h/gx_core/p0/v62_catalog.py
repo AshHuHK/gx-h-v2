@@ -39,7 +39,8 @@ def _policy(spec):
     if effort == "quick" and (overrides or spec.get("research_modules")) and not autonomous:
         raise SchemaInvalid("Select medium or deep effort to delegate research modules")
     return {"effort": effort, "max_parallel": parallel, "max_rounds": rounds, **_DEFAULTS, **overrides,
-            **({"explicit_round_limit": True} if autonomous and "max_rounds" in overrides else {})}
+            **({"explicit_round_limit": True} if autonomous and "max_rounds" in overrides else {}),
+            **({"explicit_module_calls": True} if spec.get("harness_policy") == harness_policy.VERSION else {})}
 
 
 def _declaration(plugin, key):
@@ -444,6 +445,7 @@ def project(conn, run_id, brief):
                                          settings, lambda row: row["focuses"])
     return {**brief, "capabilities": methods, "catalog_view": view, "research_effort": settings["effort"],
             "module_catalog": modules,
+            **({"explicit_module_calls": True} if settings.get("explicit_module_calls") else {}),
             **({"ad_hoc_delegation": True} if catalog.get("ad_hoc_delegation") else {}),
             **({"branch_delegation": False} if catalog.get("branch_delegation") is False else {}),
             **({"module_catalog_view": module_view, "module_catalog_available": True}

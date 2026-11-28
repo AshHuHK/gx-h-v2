@@ -1128,6 +1128,10 @@ class Roots:
                 suppress = True
                 return NO_TOOL_RESPONSE
             out = {"error": str(exc)}
+            if (isinstance(exc, SchemaInvalid) and p.get("tool") == v62_native.OPEN
+                    and exc.details.get("reason") == "module_call_budget_missing"):
+                status = exc.code
+                out.update(code=exc.code, **exc.details)
             if (isinstance(exc, GxError) and p.get("tool") == v6_native.DECIDE
                     and v621_policy.science_execution(self.conn, self.run_id)):
                 status = exc.code

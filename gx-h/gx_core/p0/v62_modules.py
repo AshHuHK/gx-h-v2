@@ -500,6 +500,13 @@ def prepare_open(conn, *, run_id, task_id, lease_id, thread_id, turn_id, call_id
     exploration = {"route_intent": payload["route_intent"]} if "route_intent" in payload else {}
     v62_rounds.require_exploration(conn, run_id, **exploration)
     policy = v62_catalog.policy(conn, run_id)
+    if policy.get("explicit_module_calls") and "api_calls" not in payload["sub_budget"]:
+        raise SchemaInvalid(
+            "Set sub_budget.api_calls to a positive number of native researcher turns, or explicitly zero "
+            "for a GX handback with no researcher turn. Retry gx_open_module in this same turn with the "
+            "same operation_key. The module has not opened.",
+            details={"reason": "module_call_budget_missing", "field": "sub_budget.api_calls"},
+        )
     round_limited = not autonomous or policy.get("explicit_round_limit")
     if not policy["max_parallel"] or (round_limited and payload["round"] > policy["max_rounds"]):
         raise ScopeDenied("This research effort does not grant this module round")

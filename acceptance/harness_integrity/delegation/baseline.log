@@ -1,0 +1,15 @@
+test_omission_repairs_in_same_turn_without_a_partial_or_reservation (acceptance.harness_integrity.delegation.test_call_budget.DelegationCallBudget.test_omission_repairs_in_same_turn_without_a_partial_or_reservation) ... FAIL
+test_zero_calls_can_run_a_deterministic_job (acceptance.harness_integrity.delegation.test_call_budget.DelegationCallBudget.test_zero_calls_can_run_a_deterministic_job) ... ok
+
+======================================================================
+FAIL: test_omission_repairs_in_same_turn_without_a_partial_or_reservation (acceptance.harness_integrity.delegation.test_call_budget.DelegationCallBudget.test_omission_repairs_in_same_turn_without_a_partial_or_reservation)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/tmp/gx-integrity-delegation-706b/acceptance/harness_integrity/delegation/test_call_budget.py", line 51, in test_omission_repairs_in_same_turn_without_a_partial_or_reservation
+    self.assertFalse(ok, "An omitted call budget was accepted as a zero-call module")
+AssertionError: True is not false : An omitted call budget was accepted as a zero-call module
+
+----------------------------------------------------------------------
+Ran 2 tests in 3.916s
+
+FAILED (failures=1)

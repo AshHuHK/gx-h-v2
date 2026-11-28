@@ -139,6 +139,8 @@ def deliver(conn, brief, limit):
     packet = {k: brief[k] for k in ("run_id", "scope", "goal_version", "head", "research_effort")}
     if survey := brief.get("catalog_discovery"):
         packet["catalog_discovery"] = {k: survey[k] for k in ("state_key", "through_event", "survey_event", "opening_survey_event") if k in survey}
+    if brief.get("explicit_module_calls"):
+        packet["explicit_module_calls"] = True
     if brief.get("ad_hoc_delegation"):
         packet["ad_hoc_delegation"] = True
     if "pi_method_scope" in brief:

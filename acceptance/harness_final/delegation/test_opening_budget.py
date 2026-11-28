@@ -6,6 +6,7 @@ import tempfile
 import unittest
 
 from acceptance.harness_final.pi.probe import study
+from gx_core.errors import SchemaInvalid
 from gx_core.p0 import v62_modules, v62_native
 
 
@@ -24,6 +25,12 @@ class OpeningBudget(unittest.TestCase):
                 limits = {**original["allocation"], **extra}
                 opening = s.open_args(key, inputs=[], caps=[], limits=limits)
                 opening.update(module_id="ad_hoc", sub_budget=limits, focus="Check source dates.", expected_delivery="Return the date coverage.")
+                if key == "omitted" and s.brief(lead).get("explicit_module_calls"):
+                    with self.assertRaisesRegex(SchemaInvalid, "sub_budget.api_calls"):
+                        s.call(lead, "gx_open_module", opening, key)
+                    self.assertFalse(s.rows("SELECT 1 FROM v62_modules WHERE open_key=?", key))
+                    calls.append({"case": key, "limits": limits, "status": "SCHEMA_INVALID", "root_count": 0})
+                    continue
                 result = s.call(lead, "gx_open_module", opening, key)
                 self.assertEqual(s.call(lead, "gx_open_module", opening, "replay-"+key), result)
                 v62_modules.advance(s.conn, s.run_id)

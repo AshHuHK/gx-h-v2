@@ -207,6 +207,12 @@ def open_tool(brief):
     if not harness_policy.enabled(brief):
         return spec
     fields = dict(spec["inputSchema"]["properties"])
+    if brief.get("explicit_module_calls"):
+        fields["sub_budget"] = {**fields["sub_budget"], "properties": {
+            "api_calls": {"type": "integer", "minimum": 0, "description":
+                "Set the number of native researcher turns. Explicit zero requests a GX handback "
+                "with no researcher turn. A deterministic Job can run via add_node with zero model calls."}},
+            "description": "Include an explicit api_calls allocation in this module's resource ceilings."}
     if brief.get("ad_hoc_delegation"):
         fields["module_id"] = {**fields["module_id"], "description":
             "Installed module identity, or ad_hoc for a researcher with this focus and delivery (version 1)."}

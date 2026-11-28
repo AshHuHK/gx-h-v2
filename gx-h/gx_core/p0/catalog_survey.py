@@ -58,6 +58,10 @@ def inventory(conn):
             pins.append(digest)
     # Recipes are immutable and append-only; new publications change the available choices.
     recipe = conn.execute("SELECT rowid,digest FROM v6_saved_recipes ORDER BY rowid DESC LIMIT 1").fetchone()
+    from . import recipe_archive
+    incoming = recipe_archive.last_import(conn)
+    if incoming:
+        pins.append(["imported_recipe", incoming[0]])
     return ids.sha256_of_obj([*pins, list(recipe) if recipe else None])
 
 

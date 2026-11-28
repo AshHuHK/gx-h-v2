@@ -13,7 +13,7 @@ from ..errors import SchemaInvalid, ScopeDenied, VersionImmutable
 from ..jobs.service import JobService
 from ..persistence import store
 from ..plugins import goal as goal_plugins
-from . import manifest, recipe_holdout, recipe_stages, v6_jobs, v62_outputs
+from . import manifest, recipe_archive, recipe_holdout, recipe_stages, v6_jobs, v62_outputs
 
 SAVE = "gx_save_recipe"
 INSTANTIATE = "gx_instantiate_recipe"
@@ -65,7 +65,7 @@ def _card(reference, digest, definition):
 
 def cards(conn):
     return [_card(ref, digest, json.loads(doc)) for ref, digest, doc in
-            conn.execute("SELECT reference,digest,definition_json FROM v6_saved_recipes ORDER BY reference")]
+            conn.execute(f"SELECT reference,digest,definition_json FROM {recipe_archive.RECORDS} ORDER BY reference")]
 
 
 def prepare(conn, run_id, arguments):
@@ -184,7 +184,7 @@ def prepare(conn, run_id, arguments):
         raise SchemaInvalid("The named inputs must match exactly the external inputs of the subgraph")
     definition = {"schema": "gx.research-recipe/1", "reference": reference,
                   "inputs": required, "steps": steps}
-    previous = conn.execute("SELECT definition_json FROM v6_saved_recipes WHERE reference=?", (reference,)).fetchone()
+    previous = conn.execute(f"SELECT definition_json FROM {recipe_archive.RECORDS} WHERE reference=?", (reference,)).fetchone()
     if not previous or "provider_pins" in json.loads(previous[0]):
         definition["provider_pins"] = provider_pins
     if enriched:
@@ -219,11 +219,12 @@ def publish(conn, run_id, definition, sources):
     reference = definition["reference"]
     digest = ids.sha256_of_obj(definition)
     with store.transaction(conn, transaction_owner="ScientificLead", operation="save_recipe", run_id=run_id):
-        conn.execute("INSERT INTO v6_saved_recipes VALUES(?,?,?,?,?) ON CONFLICT(reference) DO NOTHING",
-                     (reference, digest, ids.canonical_json(definition), run_id, ids.canonical_json(sources)))
-        saved = conn.execute("SELECT digest FROM v6_saved_recipes WHERE reference=?", (reference,)).fetchone()
-        if saved[0] != digest:
+        present = recipe_archive.record(conn, reference)
+        if present and present["digest"] != digest:
             raise VersionImmutable(f"Recipe {reference} already identifies another definition")
+        if not present:
+            conn.execute("INSERT INTO v6_saved_recipes VALUES(?,?,?,?,?)",
+                         (reference, digest, ids.canonical_json(definition), run_id, ids.canonical_json(sources)))
     return _card(reference, digest, definition)
 
 
@@ -233,7 +234,7 @@ def save(conn, run_id, arguments):
 
 def decision_for(conn, spec, *, run_id=None, with_material_history=False, with_definition=False):
     marker = spec["recipe_decision"]
-    row = conn.execute("SELECT definition_json FROM v6_saved_recipes WHERE reference=? AND digest=?",
+    row = conn.execute(f"SELECT definition_json FROM {recipe_archive.RECORDS} WHERE reference=? AND digest=?",
                        (marker["recipe"], marker["digest"])).fetchone()
     definition = json.loads(row[0]) if row else {}
     point = definition.get("decision_point")
@@ -340,10 +341,10 @@ def _calibration_match(conn, run_id, step, bindings, source):
 
 def instantiate(conn, run_id, arguments, *, visible_refs=None):
     reference = arguments["recipe"]
-    row = conn.execute("SELECT digest,definition_json,source_run,sources_json FROM v6_saved_recipes WHERE reference=?", (reference,)).fetchone()
-    if not row or arguments["digest"] != row[0]:
+    row = recipe_archive.record(conn, reference)
+    if not row or arguments["digest"] != row["digest"]:
         raise SchemaInvalid("Recipe reference or digest does not match the saved workflow")
-    definition = json.loads(row[1])
+    definition = json.loads(row["definition_json"])
     bindings = arguments["inputs"]
     if not isinstance(bindings, dict) or bindings.keys() != definition["inputs"].keys():
         raise SchemaInvalid("Bind every named recipe input to an artifact of this Goal")
@@ -393,7 +394,7 @@ def instantiate(conn, run_id, arguments, *, visible_refs=None):
         if grants.get(step["capability"]) != step["method_digest"]:
             raise ScopeDenied("The target Goal must have the pinned calibration method")
         source = json.loads(row["sources_json"])[slot]
-        if (not repeat and arguments.get("calibration_scope") == calibration["scope"]
+        if (not row["imported"] and not repeat and arguments.get("calibration_scope") == calibration["scope"]
                 and _calibration_match(conn, run_id, step, bindings, source)):
             skipped = slot
             receipt = {"step": slot, "status": "referenced", "source_run": row["source_run"], **source,
@@ -418,13 +419,13 @@ def instantiate(conn, run_id, arguments, *, visible_refs=None):
                     "capability": cap, "parameters": step["parameters"], "inputs": inputs,
                     "depends_on": [alias[d] for d in step["depends_on"] if d != skipped], "question": step["question"],
                     **({"independent_repeat": True} if repeat or definition.get("evaluation",{}).get("step") == step["slot"] or (calibration and step["slot"] == calibration["step"]) else {}),
-                    **({"recipe_decision": {"recipe": reference, "digest": row[0], "step": step["slot"]}}
+                    **({"recipe_decision": {"recipe": reference, "digest": row["digest"], "step": step["slot"]}}
                        if staged or definition.get("macro") or (point and point["step"] == step["slot"]) else {}),
                     **({"input_ports": ports} if ports else {})})
         if gate := step.get("evidence_gate"):
             ops[-1]["evidence_gate"] = {"producer_node": alias[gate["producer_step"]], "producer_version": 1,
                 "source_ref": bindings[gate["source_input"]], **{k:gate[k] for k in ("output_name","pointer","equals","require_lead_review","source_role")}}
-    answer = {"recipe": reference, "digest": row[0], "ops": ops,
+    answer = {"recipe": reference, "digest": row["digest"], "ops": ops,
               **({"decision_point": point} if point else {}), **({"calibration": receipt} if receipt else {})}
     if definition["schema"] in ("gx.research-recipe/2","gx.research-recipe/3",recipe_stages.SCHEMA) and definition["steps"] and branch.startswith("local:"):
         from . import v6_graph
@@ -441,7 +442,7 @@ def instantiate(conn, run_id, arguments, *, visible_refs=None):
             "required_open_branch_fields": opening["required"], "minimum_budget_limits": dict(minimum)}
     if staged:
         answer.update({k:definition[k] for k in recipe_stages.FIELDS if k in definition})
-        recipe_stages.bound_ops(conn, run_id, definition, row[0], arguments, answer)
+        recipe_stages.bound_ops(conn, run_id, definition, row["digest"], arguments, answer)
         if evaluation := definition.get("evaluation"):
             evaluation_node = answer.get("bound_steps", {}).get(evaluation["step"])
             grade = recipe_holdout.admitted(conn, evaluation_node) if evaluation_node else None
@@ -454,7 +455,7 @@ def instantiate(conn, run_id, arguments, *, visible_refs=None):
         from . import harness_policy, v6_macro_recipes
         if not harness_policy.active(conn, run_id):
             raise ScopeDenied("This archived Goal has no macro research policy")
-        return v6_macro_recipes.expand(conn, run_id, definition, row[0], arguments, answer, visible_refs=visible_refs)
+        return v6_macro_recipes.expand(conn, run_id, definition, row["digest"], arguments, answer, visible_refs=visible_refs)
     return answer
 
 

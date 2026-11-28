@@ -284,6 +284,9 @@ def execute(args):
             write_native_bytes(target, (json.dumps(output["result"], indent=2, ensure_ascii=False) + "\n").encode())
             return {"message_id": output["message_id"], "run_id": rid, "audit_file": str(args.output)}
         return output
+    if args.command == "recipe":
+        from . import recipe_archive
+        return recipe_archive.command(args, directory, authorize_workspace)
     if args.command == "cohort":
         from . import candidate_cohort
         with closing(existing_db(directory, readonly=True)) as conn:
@@ -424,7 +427,8 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__, epilog=
         "Set GX_CODEX_OFFLINE=1 to drive saved work with Codex and App Server stopped.")
     commands = parser.add_subparsers(dest="command", required=True)
-    from . import research
+    from . import recipe_archive, research
+    recipe_archive.add_command(commands)
     research.add_command(commands)
     deployment.add_commands(commands)
     from ..plugins.cli import add_commands as add_plugin_commands

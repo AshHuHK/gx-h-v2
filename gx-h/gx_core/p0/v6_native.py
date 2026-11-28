@@ -13,7 +13,7 @@ from ..domain import ids
 from ..errors import BY_CODE, BudgetExceeded, HoldActive, LeaseExpired, ResourceDenied, SchemaInvalid, ScopeDenied, StaleRevision
 from ..persistence import store
 from ..plugins import goal as goal_plugins
-from . import harness_policy, research_closeout, v6_recipes, v621_policy, v6_claims, v6_delegation, v6_method_context, v62_native
+from . import harness_policy, recipe_archive, research_closeout, v6_recipes, v621_policy, v6_claims, v6_delegation, v6_method_context, v62_native
 
 
 DECIDE = "gx_decide_revision"
@@ -236,7 +236,7 @@ def tool_specs(read_tools, brief=None, *, conn=None, run_id=None):
             catalog.append(contracts.native_goal_tool_spec(v6_recipes.WATCH))
         if has_recipe_source(brief, modern):
             catalog.append(_save_recipe_tool(brief))
-        if conn is not None and conn.execute("""SELECT 1 FROM v6_saved_recipes WHERE
+        if conn is not None and conn.execute(f"""SELECT 1 FROM {recipe_archive.RECORDS} WHERE
                 (json_extract(definition_json,'$.schema') != 'gx.research-recipe/3' OR ?)
                 AND (json_extract(definition_json,'$.schema') != 'gx.research-recipe/4' OR ?) LIMIT 1""",
                 (modern, brief.get("harness_policy") == harness_policy.VERSION)).fetchone():

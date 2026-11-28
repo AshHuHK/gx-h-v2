@@ -1,0 +1,185 @@
+{
+  "release": "14a61e9594ece817ddde030d0f1e42375b216525",
+  "codex": "codex-cli 0.169.0",
+  "result": "PASS",
+  "fixture": {
+    "input_readings": [
+      2,
+      3,
+      7
+    ],
+    "expected_mean": 4
+  },
+  "repetitions": [
+    {
+      "run_id": "gxr_01m8h1gy7pqs0vj4ff",
+      "driver_pid": 3950829,
+      "driver_timeout_seconds": 60,
+      "parked": {
+        "kind": "WAITING_CAPABILITY",
+        "intents": [
+          {
+            "intent": "intent_0383f33fe9b0e88ed3c9d75e99f802ac",
+            "revision": 2,
+            "goal_version": 1,
+            "capability": "instrument-series@1",
+            "pin": {
+              "provider": "org.example.instrument-series@1.0.0"
+            },
+            "reason": "The gauge needs the documented summary."
+          }
+        ],
+        "decision_ref": "gxa_56736185230cd32f7f005f5f8967315788e515a10b753d792cf75a4d8de5b93f",
+        "continue_with": "gx-p0 capabilities --refresh after installing the requested method"
+      },
+      "waiting_seconds_observed": 4.25,
+      "before_wait": {
+        "jobs": 0,
+        "turns": 1,
+        "tokens": 70,
+        "requests": 2
+      },
+      "before_install": {
+        "jobs": 0,
+        "turns": 1,
+        "tokens": 70,
+        "requests": 2
+      },
+      "idle_delta": {
+        "jobs": 0,
+        "turns": 0,
+        "tokens": 0,
+        "requests": 0
+      },
+      "after": {
+        "jobs": 1,
+        "turns": 4,
+        "tokens": 210,
+        "requests": 6
+      },
+      "wake": {
+        "capability": "instrument-series@1",
+        "digest": "35cde3f00476e186b0ca1acdccbbc4841bf001d0e4d8332cc6898dd8f57496d8",
+        "goal_version": 1,
+        "intent": "intent_0383f33fe9b0e88ed3c9d75e99f802ac",
+        "pin": {
+          "provider": "org.example.instrument-series@1.0.0"
+        },
+        "provider": "org.example.instrument-series@1.0.0",
+        "provider_digest": "46a8113532664626cc1947a338b402f280d0ff27e30e10e0e50da01d8fe7004b",
+        "reason": "The gauge needs the documented summary.",
+        "revision": 2,
+        "status": "selectable"
+      },
+      "ready_events": 1,
+      "job": {
+        "job_id": "gxj_01m8h1hdzzczg1kzaq",
+        "status": "SUCCEEDED"
+      },
+      "result": {
+        "schema": "mean/1",
+        "value": 4.0
+      },
+      "output": {
+        "artifact_ref": "gxa_01m8h1hed2y7ze0ewj",
+        "sha256": "2c9daa17976272a800a74468fad1aefd3cb15eb8886bfbc382c2fb199bc3239e",
+        "output_name": "mean.json",
+        "kind": "series_statistic",
+        "nature": "analysis"
+      },
+      "exit_code": 0,
+      "transport": "ordinary CLI, official Codex App Server, scripted loopback Responses",
+      "external_model_requests": 0
+    },
+    {
+      "run_id": "gxr_01m8h1j1zx2p8pppr7",
+      "driver_pid": 3954467,
+      "driver_timeout_seconds": 60,
+      "parked": {
+        "kind": "WAITING_CAPABILITY",
+        "intents": [
+          {
+            "intent": "intent_72f480191f4933d3fdd766d36ef5fcea",
+            "revision": 2,
+            "goal_version": 1,
+            "capability": "instrument-series@1",
+            "pin": {
+              "provider": "org.example.instrument-series@1.0.0"
+            },
+            "reason": "The gauge needs the documented summary."
+          }
+        ],
+        "decision_ref": "gxa_abea3917b799038c894d10026d132d84448dee6fb54f2255550c2b6ffa4c6685",
+        "continue_with": "gx-p0 capabilities --refresh after installing the requested method"
+      },
+      "waiting_seconds_observed": 4.25,
+      "before_wait": {
+        "jobs": 0,
+        "turns": 1,
+        "tokens": 70,
+        "requests": 2
+      },
+      "before_install": {
+        "jobs": 0,
+        "turns": 1,
+        "tokens": 70,
+        "requests": 2
+      },
+      "idle_delta": {
+        "jobs": 0,
+        "turns": 0,
+        "tokens": 0,
+        "requests": 0
+      },
+      "after": {
+        "jobs": 1,
+        "turns": 4,
+        "tokens": 210,
+        "requests": 6
+      },
+      "wake": {
+        "capability": "instrument-series@1",
+        "digest": "35cde3f00476e186b0ca1acdccbbc4841bf001d0e4d8332cc6898dd8f57496d8",
+        "goal_version": 1,
+        "intent": "intent_72f480191f4933d3fdd766d36ef5fcea",
+        "pin": {
+          "provider": "org.example.instrument-series@1.0.0"
+        },
+        "provider": "org.example.instrument-series@1.0.0",
+        "provider_digest": "0d764d917763dcdd566bad00d52a8852d04deabd815710d615d29de7530452e6",
+        "reason": "The gauge needs the documented summary.",
+        "revision": 2,
+        "status": "selectable"
+      },
+      "ready_events": 1,
+      "job": {
+        "job_id": "gxj_01m8h1jhp5zmapav9k",
+        "status": "SUCCEEDED"
+      },
+      "result": {
+        "schema": "mean/1",
+        "value": 4.0
+      },
+      "output": {
+        "artifact_ref": "gxa_01m8h1jj2d6j4hnv6h",
+        "sha256": "2c9daa17976272a800a74468fad1aefd3cb15eb8886bfbc382c2fb199bc3239e",
+        "output_name": "mean.json",
+        "kind": "series_statistic",
+        "nature": "analysis"
+      },
+      "exit_code": 0,
+      "transport": "ordinary CLI, official Codex App Server, scripted loopback Responses",
+      "external_model_requests": 0
+    }
+  ],
+  "related_wait_tests": {
+    "passed": 7,
+    "total": 7
+  },
+  "fixture_setup_observations": [
+    "The initial experiment created the parked thread with a scripted native ID. The real App Server could not resume that identity. The accepted experiment created its initial wait through the same official App Server using the localhost fixture.",
+    "The first official-thread fixture tried to decode an entire truncated catalog response. The accepted fixture identifies completed callbacks in the current turn and reads only the model-visible research brief."
+  ],
+  "manual_refresh": false,
+  "driver_restarts_during_wait_or_install": 0
+}

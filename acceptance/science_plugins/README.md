@@ -111,31 +111,29 @@ export GX_ASH_PROJ_ROOT=/<mount>/ash_proj
 可移植方法摘要在两个 Run 间稳定（`92599ca0…`），所以用于复用与引用的身份是可靠的。
 （`admission.capability.sha256` 每 Run 不同，那是各 Run 自己的 DRAFT 资产内容摘要。）
 
-## 生物安全闸门的现状，以及为什么生成式方法还没上
+## 生物安全闸门的实测现状（2026-11-28 更正）
 
-本站已有筛查所有者：`gx_core/planning/screen_policy.json`（`gx.objective_screen_policy/1`），
-三态 CLEAR / NEEDS_HUMAN_REVIEW / BLOCKED，其中 `harm_enhancement` 直接 BLOCKED，
-`objective.require_confirmed()` 会在 BLOCKED 或 NEEDS_HUMAN_REVIEW 时抛错。
+本分支早先的说法「V6 Goal 不写 objective 记录，所以筛查所有者休眠」**是错的**。
+实测把它拆成三件事，回执见
+[`biosafety-screen-observation.json`](evidence/biosafety-screen-observation.json)
+（策略文件 sha256 `6fba8384…`，随每次筛查结果记录）：
 
-**但实测：`require_confirmed` 在 `gx_core` 里没有任何调用者**，V6 Goal 路径不写 `objectives` 表——
-这个所有者目前是休眠的。本批方法是对既有骨架做逆折叠，在 TargetSpec 里读站点已记录的筛查回执
-并在非 `permitted` 时拒绝（上表负例即此路径）。
+1. **筛查是活的。** `orchestration/service.run_start` 对**每一个** run（含 V6 Goal）调用
+   `seams.screen_objective`，并把结果写进 `objectives.screen_json`。中英双语 tripwire 都命中：
+   `enhance virulence`／`increase transmissibility` 与「增强毒力」／「提高传播力」均被认出。
+2. **`BLOCKED` 确实拦得住。** `service.py:634` 在 BLOCKED 时拒绝开题。但 BLOCKED 只来自
+   明确声明的 `harm_enhancement` 回答，**纯文本命中不会产生 BLOCKED**。
+3. **`NEEDS_HUMAN_REVIEW` 只记录、不拦。** 实测用命中 tripwire 的题面开题：CLI `exit=0`，
+   筛查结果如实记为 NEEDS_HUMAN_REVIEW，objective 停在 `DRAFT`，而 **Run 进入 ACTIVE**。
+   `objective.require_confirmed()` 存在但在 `gx_core` 里没有调用者，也没有任何地方把
+   objective 从 DRAFT 推进出去。
 
-从头生成式方法（RFD4、BindCraft/BindCraft2、RFpeptides、Proteína-Complexa、AP.Novo）
-**要和闸门一起落地**，不先发插件再补：它们正是需要这道门的方法类。待做的是把既有所有者接到
-Goal 准入与 Job 准入上，而不是在插件里另造一套筛查（插件拿到的 `MethodContext` 把 conn 设为私有，
-本来就不该从插件侧做这件事）。
+**这就是第 2 批必须补的缺口**：把已记录的筛查结果在准入处、以及在派出设计类 Job 之前真正生效。
+从头生成式方法（RFD4、BindCraft／BindCraft2、RFpeptides、Proteína-Complexa、AP.Novo）
+与这道门同批落地，不先发插件再补——它们正是需要这道门的方法类。
 
-## 三套锁定回归：与基线逐项一致
-
-一条命令跑全部四套：`acceptance/run_suites.sh <logdir>`，判据取各 runner 的退出码而非输出末行。
-
-| 套件 | 基线 `73cd984` | 本批后 |
-|---|---|---|
-| historical | exit=0 · 69 OK（skip 1） | exit=0 · 69 OK（skip 1） |
-| harness | exit=0 · 92 OK（skip 2） | exit=0 · 92 OK（skip 2） |
-| engineering | exit=0 · 114 OK（skip 2） | exit=0 · 114 OK（skip 2） |
-| science_plugins（新增） | — | exit=0 · 1 OK |
+插件侧不该自己造筛查：插件拿到的 `MethodContext` 把 conn 设为私有（`_conn`）。
+本批的逆折叠方法读 TargetSpec 里站点已记录的筛查回执，非 `permitted` 即拒（验收负例即此路径）。
 
 ## 本批不声明什么
 

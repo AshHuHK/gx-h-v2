@@ -60,11 +60,13 @@
 
 ## 尚未建成，以及为什么
 
-- **从头生成式设计方法**要和生物安全闸门同批落地。站点已有筛查所有者
-  （`gx_core/planning/screen_policy.json`、`objective.require_confirmed()`，`harm_enhancement` 判 BLOCKED），
-  但实测 **`require_confirmed` 在 `gx_core` 里没有调用者**，V6 Goal 不写 `objectives` 表——该所有者目前休眠。
-  待做：把它接到 Goal 准入与 Job 准入，而不是在插件里另造筛查
-  （插件拿到的 `MethodContext` 把 conn 设为私有，本来就不该从插件侧做）。
+- **从头生成式设计方法**要和生物安全闸门同批落地。实测现状（更正早先说法）：
+  筛查**是活的**，`run_start` 对每个 run 都跑并记录结果，中英双语 tripwire 均命中；
+  `BLOCKED` 确实在准入时被拒，但它只来自明确声明的 `harm_enhancement`；
+  **`NEEDS_HUMAN_REVIEW` 只记录不拦**——实测命中 tripwire 的题面仍以 `exit=0` 开题、Run 进入 ACTIVE，
+  因为 `require_confirmed()` 在 `gx_core` 里没有调用者。回执：
+  [`biosafety-screen-observation.json`](../acceptance/science_plugins/evidence/biosafety-screen-observation.json)。
+  待做：把已记录的筛查结果在准入处和设计类 Job 之前真正生效，而不是在插件里另造筛查。
 - **RFdiffusion2 本机无可用 env**（`gx-rfd2` 是 0 字节空壳）。RFD4 是可用的生成路线。
 - **GPU 方法**需要各自 manifest 声明 GPU 资源并开启本站 `gpu_jobs` 开关（现为关），
   还要满足 `limits.json` 的 GPU 预检与 `max_concurrent_gpu_jobs: 1`。

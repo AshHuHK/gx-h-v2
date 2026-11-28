@@ -4,6 +4,9 @@ test_catalog_roles_outputs_and_second_project_reuse (acceptance.harness_integrit
 test_install_verify_repeat_and_evidence (acceptance.harness_integrity.catalog.test_knowledge.Knowledge.test_install_verify_repeat_and_evidence) ... ok
 test_original_wheel_excerpt (acceptance.harness_integrity.catalog.test_knowledge.Knowledge.test_original_wheel_excerpt) ... ok
 test_warm_lead_query_sees_later_install (acceptance.harness_integrity.catalog.test_knowledge.Knowledge.test_warm_lead_query_sees_later_install) ... ok
+test_directed_material_keeps_knowledge_in_its_granted_scope (acceptance.harness_integrity.catalog.test_proposal.Proposal.test_directed_material_keeps_knowledge_in_its_granted_scope) ... ok
+test_isolated_reviewers_and_competing_source_visible_drafts (acceptance.harness_integrity.catalog.test_proposal.Proposal.test_isolated_reviewers_and_competing_source_visible_drafts) ... ok
+test_specialist_proposal_and_operator_release_to_successor (acceptance.harness_integrity.catalog.test_proposal.Proposal.test_specialist_proposal_and_operator_release_to_successor) ... ok
 test_concurrent_registration_once_and_deep_freeze (tests.test_v3_plugins.PluginSnapshots.test_concurrent_registration_once_and_deep_freeze) ... ok
 test_content_digest_depends_on_paths_and_all_file_bytes (tests.test_v3_plugins.PluginSnapshots.test_content_digest_depends_on_paths_and_all_file_bytes) ... ok
 test_declaration_and_registration_agree (tests.test_v3_plugins.PluginSnapshots.test_declaration_and_registration_agree) ... ok
@@ -42,8 +45,18 @@ test_unrelated_broken_builtin_does_not_block_a_research_survey (acceptance.scien
 test_author_declared_terms_and_pinned_translation_identity (acceptance.harness_final.catalog.test_discovery.BilingualDiscovery.test_author_declared_terms_and_pinned_translation_identity) ... ok
 test_bilingual_and_reference_only (acceptance.harness_final.catalog.test_discovery.BilingualDiscovery.test_bilingual_and_reference_only) ... ok
 test_localized_methods_keep_io_and_boundary (acceptance.harness_final.catalog.test_discovery.BilingualDiscovery.test_localized_methods_keep_io_and_boundary) ... ok
+test_decision_operations_and_claim_levels_are_distinct_from_future_measured_watches (tests.test_v61_native_contract.GoalToolContract.test_decision_operations_and_claim_levels_are_distinct_from_future_measured_watches) ... ok
+test_scientific_callbacks_registered_and_private_to_the_native_transport (tests.test_v61_native_contract.GoalToolContract.test_scientific_callbacks_registered_and_private_to_the_native_transport) ... ok
+test_isolated_roots_only_present_authorized_sources_and_tools (tests.test_v6_native.ScientificLead.test_isolated_roots_only_present_authorized_sources_and_tools) ... ok
+test_live_identity_and_replay_after_terminal_preserve_one_decision (tests.test_v6_native.ScientificLead.test_live_identity_and_replay_after_terminal_preserve_one_decision) ... ok
+test_refused_candidate_is_replayable_and_can_be_corrected_in_the_same_turn (tests.test_v6_native.ScientificLead.test_refused_candidate_is_replayable_and_can_be_corrected_in_the_same_turn) ... ok
+test_adhoc_with_a_named_researcher_inherits_only_selected_choices (acceptance.harness_refactor.modules.test_autonomy.ModuleAutonomy.test_adhoc_with_a_named_researcher_inherits_only_selected_choices) ... ok
+test_append_to_a_prior_round_without_displacing_existing_modules (acceptance.harness_refactor.modules.test_autonomy.ModuleAutonomy.test_append_to_a_prior_round_without_displacing_existing_modules) ... ok
+test_medium_plugin_can_declare_a_new_knowledge_focus (acceptance.harness_refactor.modules.test_autonomy.ModuleAutonomy.test_medium_plugin_can_declare_a_new_knowledge_focus) ... ok
+test_quick_and_medium_have_the_original_source_tools_without_delegation (acceptance.harness_refactor.modules.test_autonomy.ModuleAutonomy.test_quick_and_medium_have_the_original_source_tools_without_delegation) ... ok
+test_quick_default_allows_one_funded_researcher_and_explicit_round_cap_is_enforced (acceptance.harness_refactor.modules.test_autonomy.ModuleAutonomy.test_quick_default_allows_one_funded_researcher_and_explicit_round_cap_is_enforced) ... ok
 
 ----------------------------------------------------------------------
-Ran 44 tests in 15.629s
+Ran 57 tests in 25.099s
 
 OK

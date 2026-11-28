@@ -473,31 +473,36 @@ def _advice(payload, event_id):
         return {**payload, "outcome": "core_evidence_available" if materials else "pi_commitments_available",
                 "materials": materials[:6], "material_count": len(materials), "event_id": event_id,
                 "quantitative_commitments": commitments[:6], "commitment_count": len(commitments),
-                "next": "Address the PI's quantitative requests with the available evidence or explain the remaining limitations."}
+                "next": "Review the missing count and its evidence. Choose further work, or close with the scientific reason and remaining limitations."}
     return {**payload, "outcome":"core_evidence_available", "materials":materials[:6],
             "material_count":len(materials), "event_id":event_id,
             "next":"Inspect a relevant original, use equivalent evidence, or submit your closing decision with the remaining limitation."}
 
 
-def maybe_prompt(conn, task, decision, *, already_observed=None):
+def maybe_prompt(conn, task, decision, *, already_observed=None, quantity_progress=None):
     """Return and persist a non-terminal native answer in the current decision receipt transaction."""
-    if decision.get("stop_reason") not in ("INSUFFICIENT_DATA", "UNREAD_EVIDENCE"):
+    evidence_stop = decision.get("stop_reason") in ("INSUFFICIENT_DATA", "UNREAD_EVIDENCE")
+    if not evidence_stop and quantity_progress is None:
         return None
     rid = task["run_id"]
     existing = next(_events(conn, rid, PROMPT), None)
-    question = decision["ops"][0].get("core_question", "goal")
-    visible = set(json.loads(task["visible_refs_json"]))
-    items = {}
-    brief = _frozen(conn, task)
-    index, nominations = _materials_for(conn, task, brief, visible)
-    current = harness_policy.current(conn, rid)
-    qid = index.lookup(question) if current else None
     if existing:
         if already_observed is False:
             # An overlapping proposal was prepared before this callback committed.
             # Return the same fact so a concurrent retry cannot close over unseen advice.
             return _advice(json.loads(existing["payload_json"]), existing["event_id"])
         return None
+    brief = _frozen(conn, task)
+    from . import pi_quantities
+    commitments = pi_quantities.actionable(conn, task, quantity_progress) if "pi_quantity_scope" in brief else []
+    if not evidence_stop and not commitments:
+        return None
+    question = decision["ops"][0].get("core_question", "goal")
+    visible = set(json.loads(task["visible_refs_json"]))
+    items = {}
+    index, nominations = _materials_for(conn, task, brief, visible)
+    current = harness_policy.current(conn, rid)
+    qid = index.lookup(question) if current else None
     for item in nominations:
         if current and item["question_id"] != qid:
             continue
@@ -509,7 +514,8 @@ def maybe_prompt(conn, task, decision, *, already_observed=None):
             identity = (ref, item.get("segment_id"), item.get("candidate_id"))
             items[identity] = {"ref":ref, "state":state, "linked_by":item["linked_by"],
                                **{k:item[k] for k in ("material_id","reason","segment_id","candidate_id","fetch_job","query_record") if k in item}}
-    commitments = brief.get("quantitative_commitments", []) if current and qid == index.root else []
+    if "pi_quantity_scope" not in brief:
+        commitments = brief.get("quantitative_commitments", []) if current and qid == index.root else []
     if not items and not commitments:
         return None
     rank = {"report_delivered_unread":0, "acquired_unread":1, "fetch_failed":2, "query_incomplete":2,

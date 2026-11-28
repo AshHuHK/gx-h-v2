@@ -135,6 +135,10 @@
     {
       "path": "org.gx.percentile-comparability/1.0.0",
       "sha256": "bf9feb474163e888a26c3565d199b5cfb585abec8a3ba5b871d648f0dd4f979c"
+    },
+    {
+      "path": "org.gx.candidate-cohort/1.0.0",
+      "sha256": "b0ef8a042f9938ac025987929929bf83e428ff35ca0d9400a1e5cb6d427f926a"
     }
   ],
   "packages": [

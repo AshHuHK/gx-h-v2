@@ -1,0 +1,705 @@
+{
+  "description": "Detached engineering checkpoints. Locally controlled callbacks and offline host.",
+  "source_comparison": {
+    "full": "333c75b1723b82272f3f7c5310b069c75038341b",
+    "slim": "eae5a72d008fb4b89de1d157ac808194155d4415",
+    "bases": {
+      "full": "706b50a86545ab3442a4b0459377db21f3ce69e3",
+      "slim": "b4e637b494bd6160f0eb1c9209f8f10ad67f7c5d"
+    },
+    "scope": [
+      "bin",
+      "gx-h/gx_core",
+      "gx-h/config",
+      "gx-h/contracts",
+      "gx-h/plugins",
+      "gx-h/adapters",
+      "gx-h/.codex",
+      "gx-h/.agents"
+    ],
+    "full_changed": 60,
+    "slim_changed": 50,
+    "identical_changed_blobs": {
+      "gx-h/config/codex_project_role_pins.json": "e0eaad62cbf0f4d94e1befecb5d81aa9a6238a61",
+      "gx-h/config/native_contract_migrations.json": "60cef1fec1ed48ad3c54997e8ed3da742fd2f9b8",
+      "gx-h/config/shipped.json": "924999e54ff74d205991fd3f778fe632b934d524",
+      "gx-h/contracts/CONTRACT_SHA": "9bd51016a990d29a5ef3fa677605fd07ae283877",
+      "gx-h/contracts/mcp_tools.json": "ba8ffb3542fbbb72030da1819ab1bcd8ccebde01",
+      "gx-h/gx_core/hostobs/codex_native_frame.md": "d329ff6a89e63df306c973c33c2039060aa0824b",
+      "gx-h/gx_core/p0/capability_views.py": "76e78a196529939c94b228d392f74ae463b79b5b",
+      "gx-h/gx_core/p0/capability_wait.py": "0b27bf27622bb58c789ef0b9c3af9238b71d7417",
+      "gx-h/gx_core/p0/catalog_index.py": "bf3b1bff0a7ea45ea188c2163e687c64e9322b44",
+      "gx-h/gx_core/p0/catalog_survey.py": "c6210333c88a5876ffd90c75f98a566601ecd156",
+      "gx-h/gx_core/p0/intent.py": "6e7c63722eac78026b2c5259658eb4393c092c88",
+      "gx-h/gx_core/p0/manifest.py": "a1246f51b1956b510a244b1e81fcf53fc2559e26",
+      "gx-h/gx_core/p0/measurement_inputs.py": "28085a962e627e07ef261858bdd0104d2bc60917",
+      "gx-h/gx_core/p0/recipe_holdout.py": "4653cf57834ab4f4b884b3526478e6856baf9e3a",
+      "gx-h/gx_core/p0/recipe_instances.py": "8ffcf7987b842448e001645f076ca93a791e69a3",
+      "gx-h/gx_core/p0/recipe_stages.py": "3ec3cc067f0db5655531a3c16638c4382427e39d",
+      "gx-h/gx_core/p0/research_closeout.py": "1154967eeb0ebfcdb3f05646f34366492c0201d4",
+      "gx-h/gx_core/p0/research_evidence.py": "c56add345767f87e112a7f4269e6ddf53aebdcc9",
+      "gx-h/gx_core/p0/research_page.py": "a3a76665bbced57009970061f2dc9f77b95a1269",
+      "gx-h/gx_core/p0/research_questions.py": "d0c3bd10197b2c11e47388db3e192d7d3e17a6a0",
+      "gx-h/gx_core/p0/roots.py": "f2455053c8087f3c5dba0ccf2499c09ff2ef8d55",
+      "gx-h/gx_core/p0/v621_assignment.py": "0264ac03038ac8385c0799762b283a6503b2f5b1",
+      "gx-h/gx_core/p0/v622_measurement.py": "012e79b8cf53c8a953c4066caade545dbe637dc9",
+      "gx-h/gx_core/p0/v623_chronology.py": "7ec44d8f129e927dc96f934eb441ff7fd80ab6e9",
+      "gx-h/gx_core/p0/v62_catalog.py": "14e70b357183675b3ca7aa474f85f616c19b9455",
+      "gx-h/gx_core/p0/v62_lead.py": "29a060287b7fd428e4c8751342c01eaad7bcdcb7",
+      "gx-h/gx_core/p0/v62_maturity.py": "4b3bb004fd454b1b60c7e3e05996b74c0ab93c34",
+      "gx-h/gx_core/p0/v62_modules.py": "ab68c4ecdaa9ca16a2ecf7977c0d59fa9a85c77d",
+      "gx-h/gx_core/p0/v62_native.py": "d2d0b4e17232df86b83fad3cbb32296a7fca78c3",
+      "gx-h/gx_core/p0/v62_outputs.py": "9bd1da21545250b8a333c18a41bc808531816feb",
+      "gx-h/gx_core/p0/v62_sources.py": "56428fa93ecd83914042ad25f94f5d3e629943e0",
+      "gx-h/gx_core/p0/v6_claims.py": "29fd7bbc33c5b6e018182fddddb71c40b8e0c94a",
+      "gx-h/gx_core/p0/v6_decisions.py": "35d6e51751fae0b12326f6fcbe386dbe6dd582ff",
+      "gx-h/gx_core/p0/v6_goal.py": "5244027715c733612b97953c694178d3264c0a17",
+      "gx-h/gx_core/p0/v6_graph.py": "348cf9a4a8e98530f98d120bf4ee446b1006b5c3",
+      "gx-h/gx_core/p0/v6_macro_recipes.py": "00e1e49fad839c5e2e3b5f20093d3989ddc6a153",
+      "gx-h/gx_core/p0/v6_native.py": "784aad9ff001bdf8de6ed5e973cf908018b04e32",
+      "gx-h/gx_core/p0/v6_recipes.py": "db4e8932bfdcda3536d602af8cc71aa1cc7cfd2d",
+      "gx-h/gx_core/p0/v6_routes.py": "6b0ffad0ea2c6c36ceeaa362e24ed1cd184b0f58",
+      "gx-h/gx_core/plugins/cli.py": "dd1729833a47f82f8277b7bced40d5b108845919",
+      "gx-h/gx_core/plugins/knowledge.py": "196d32d167490d305bcdb4bc95f46b9867111d68",
+      "gx-h/gx_core/plugins/loader.py": "f1b7069e81d7e74a54c42ecada2b41e8b910c6b7",
+      "gx-h/gx_core/plugins/manifest.py": "3190b330e5f4bfcf9debd1aaf9f9bf92d5cad9f8",
+      "gx-h/gx_core/plugins/manifest.schema.json": "2ac0339fe45119fb369d49775c5d6c2d020d6c93",
+      "gx-h/plugins/installed/org.gx.percentile-comparability/1.0.0/LICENSE.txt": "014d51c98dfaea666c7d7729333214843e258be4",
+      "gx-h/plugins/installed/org.gx.percentile-comparability/1.0.0/gx_plugin.json": "b0645030882ee04a6405ea32d1dcce293f7d6c75",
+      "gx-h/plugins/installed/org.gx.percentile-comparability/1.0.0/skill.json": "ce344b75e99ef714ea5535e83929875d38e51ce5",
+      "gx-h/plugins/installed/org.gx.percentile-comparability/1.0.0/source.txt": "43a6d26b093eaab6ac25f8045fdc12d5e3ec0073"
+    },
+    "static_full_only_regenerated": [
+      "gx-h/.codex/agents/gx_adapter_author.toml",
+      "gx-h/.codex/agents/gx_coordinator.toml",
+      "gx-h/.codex/agents/gx_evaluation_designer.toml",
+      "gx-h/.codex/agents/gx_evidence_reviewer.toml",
+      "gx-h/.codex/agents/gx_executor.toml",
+      "gx-h/.codex/agents/gx_improver.toml",
+      "gx-h/.codex/agents/gx_planner.toml",
+      "gx-h/.codex/agents/gx_researcher.toml",
+      "gx-h/.codex/agents/gx_skill_author.toml",
+      "gx-h/.codex/agents/gx_verifier.toml"
+    ],
+    "site_specific": {
+      "gx-h/config/workflow_packages.json": {
+        "verification": "retained all site-only packages and shared settings",
+        "full_count": 33,
+        "slim_count": 34,
+        "slim_only": {
+          "org.gx.record-coverage-8902880ed9d712bf6baa5899/1.0.0": "b4bcef57d78bf4ed151427e647f95394a8e8314c77b1e1c1998fdfe55a92dd2d"
+        }
+      },
+      "gx-h/gx_core/p0/cli.py": {
+        "verification": "independent three-way application matches installed site bytes",
+        "full_blob": "ce422eb5ebf9061fe9eb7d686ad5c72e12f84aa9",
+        "slim_blob": "837e7fc732c34a4ff347c5ba2a872432515f0bd9"
+      }
+    },
+    "preexisting_product_packaging_differences": 22,
+    "same_set_of_packaging_differences": true
+  },
+  "runtime": {
+    "full": {
+      "baseline": {
+        "head": "706b50a86545ab3442a4b0459377db21f3ce69e3",
+        "contract": "c22a981602c3fe6a8e0972fc18382a0353e58132bb49da5fd1e01b18c6fe15a2",
+        "schema": "303e1ccd6438d045b280254647157aabb212e800fa4dca3c532acf20335ddd97",
+        "python": "3.11.9",
+        "native_role_pins_verified": {
+          "gpt-6.1-sol@default": {
+            "role.adapter_author": "6f986d54bacf39fe1f4040476600679829198c7f15df4257ac9ffa9bea7e4278",
+            "role.coordinator": "f1cd977ec253c957cd381fc85dd6b63493ac59b719c314d2cb1afa3c4503c73d",
+            "role.evaluation_designer": "64a9764ab4fd4a4573a1f8695e98d6a887471a4c7742094881dc3e972173d9c6",
+            "role.evidence_reviewer": "99abf4fd9ca356751d9bd404f02c2b97f4db8dabf0b0392ef2355b13233e0a0f",
+            "role.executor": "ebb855e57f757574fd8d699ad4969b6db232aa5788f9b2e8c658baaadb13de94",
+            "role.improver": "79c315f702f1ea2046b491e9cc429862fab05d3c28bac4e547a2c44e2f5c8747",
+            "role.planner": "39a9e4890d5e053e4b6f67d9248a08e35fc8cd1b61ab0c4433d4338d3c6d79e9",
+            "role.researcher": "f3ac95d5de8dc346f444e6be2b42301495f25e1b4a177796135c868bb0ecf426",
+            "role.skill_author": "c8bbee7f3cc1a1a50f9b2eec70f2cc2e01f4cd0973ae35f76dbda5e5c3c63720",
+            "role.verifier": "7ac32ff86e5d6fa830c48607a9ee712970b8863f945cc9102232070ef9394bc7"
+          },
+          "gpt-6.1-sol@max": {
+            "role.adapter_author": "c789a32b975676d5aa6e29d56edfb927bda824d3e08d43ca0a7c81f9a1530ad7",
+            "role.coordinator": "f1cd977ec253c957cd381fc85dd6b63493ac59b719c314d2cb1afa3c4503c73d",
+            "role.evaluation_designer": "64a9764ab4fd4a4573a1f8695e98d6a887471a4c7742094881dc3e972173d9c6",
+            "role.evidence_reviewer": "99abf4fd9ca356751d9bd404f02c2b97f4db8dabf0b0392ef2355b13233e0a0f",
+            "role.executor": "abfaf72d39e90ce90c7525ba08e1a19c448d42100f59920f3e35c8d17f0680c5",
+            "role.improver": "79c315f702f1ea2046b491e9cc429862fab05d3c28bac4e547a2c44e2f5c8747",
+            "role.planner": "39a9e4890d5e053e4b6f67d9248a08e35fc8cd1b61ab0c4433d4338d3c6d79e9",
+            "role.researcher": "f3ac95d5de8dc346f444e6be2b42301495f25e1b4a177796135c868bb0ecf426",
+            "role.skill_author": "f89ca40b0103f834309cefe9ff67d058497bb51a76bcfcd4fa62affaf320aabe",
+            "role.verifier": "7ac32ff86e5d6fa830c48607a9ee712970b8863f945cc9102232070ef9394bc7"
+          },
+          "gpt-6.2-astra@default": {
+            "role.adapter_author": "5ed20e650f5dac7df3131bb3aaf72991865b71f8a7f1194cd026b414afa2ceeb",
+            "role.coordinator": "6884d3c22bea7034a05912de8c4051417581bb910e30666ada14c7097ac3cb7c",
+            "role.evaluation_designer": "339c833ea9f3b4d0940394b314d1f9363240fb5e5e25e0a778e50c86ea44bd7f",
+            "role.evidence_reviewer": "e6e67e668bf43d466c19a24eb048020462f2a1a666a60e0194fd3ac2d337e750",
+            "role.executor": "70caf0c9b032b42e022a579c62f2dadfac192aa6f0beb0e0a4fb12c39ed60bc5",
+            "role.improver": "22376ac30b40bb80ae6c514ea5cf3e8fbaa88aab0acc729e5171578d94f0b278",
+            "role.planner": "d2cfc60ce9cc44cacb995e55e04bacd5ee9863a215b276e647e3ada6075302d1",
+            "role.researcher": "1cf244cba8ac03332403bb67927ecfe53e5c920281044e29069b6fe368d46cfa",
+            "role.skill_author": "8eb2971b510f096030149d496c9d9b7a3f6ad93d9ce0eb77b1669b2f490b6f4a",
+            "role.verifier": "b6b58b32d3c37707f32763249aa1cfea381583742a0cbe974e6b0080114fe8e5"
+          },
+          "gpt-6.2-astra@max": {
+            "role.adapter_author": "dec547e8c36c3e4b9c466a75ae2164f8de95ac935ff92f5bfa93fe3985d420f6",
+            "role.coordinator": "6884d3c22bea7034a05912de8c4051417581bb910e30666ada14c7097ac3cb7c",
+            "role.evaluation_designer": "339c833ea9f3b4d0940394b314d1f9363240fb5e5e25e0a778e50c86ea44bd7f",
+            "role.evidence_reviewer": "e6e67e668bf43d466c19a24eb048020462f2a1a666a60e0194fd3ac2d337e750",
+            "role.executor": "f2a631d64d15f4fb02c4660f2883ec2dfd0708adbb5a304ef7474005ac8a1e75",
+            "role.improver": "22376ac30b40bb80ae6c514ea5cf3e8fbaa88aab0acc729e5171578d94f0b278",
+            "role.planner": "d2cfc60ce9cc44cacb995e55e04bacd5ee9863a215b276e647e3ada6075302d1",
+            "role.researcher": "1cf244cba8ac03332403bb67927ecfe53e5c920281044e29069b6fe368d46cfa",
+            "role.skill_author": "d9686e3bb0c0eb1bd75dd181cecf0d41d7325410ca6bb91b9b4b6cfbc2821e42",
+            "role.verifier": "b6b58b32d3c37707f32763249aa1cfea381583742a0cbe974e6b0080114fe8e5"
+          }
+        },
+        "registered_plugins": {
+          "org.gx.natural-food-fold/1.0.0": "bba134059dc68407ca44cd40ed28d1651cac71dcdba1b063af3a86f8b8fa6bb5",
+          "org.gx.science-grid/2.0.0": "171e6f12272b3d6cd3a8ff2055c9e092c2512113bfdc0684da48a834a6c8d0ef",
+          "org.gx.science-grid/3.0.0": "f2b268b1a48a891eb06044cd632e2d0893072cf74bc69624db763948b5f3bfcc",
+          "org.gx.protein/0.1.0-v6.1": "ac5b5d5cf96e942bfc57dc8492aa56b77ad9ecee0716735a3e6338463630fce9",
+          "org.gx.protein/0.2.0": "f0a8dac2f226aea8a69e19c39e9070f0ac2c16c76507b26f9bb92848369fa5bd",
+          "org.gx.data-inventory/1.0.0": "e21c7d2cb46e08ed14838a7e7d041a6619a555050092f906db836ee242ebe91c",
+          "org.gx.research-survey/1.0.0": "fba0b6757c898ce62818e1ebbfad13250fa02e3ce9062c70aa52524b4edd2d59",
+          "org.gx.data-inventory/2.0.0": "5b5ab3984fbb74951614916adc6c1557499d41c102b15b537c9388d7bb82a665",
+          "org.gx.protein/0.3.0": "f5f2c9169d1a6ff82d39fc260a491f8c4053f54f98a543c2ea4b7e42f390a6ad",
+          "org.gx.data-inventory/3.0.0": "5ea8a0a4bfc9f77e3ffb9bb1acd0e12412e0070aa0448650d07bb0c3072264d9",
+          "org.gx.block-influence/1.0.0": "48545f2fef0d89179b60c90713d5b2d8db2278589a496beb87a1d51eb510ef53",
+          "org.gx.block-influence/2.0.0": "d936e8612734080c800140d995b8d205c649eddfc317a6e17448189668ca7516",
+          "org.gx.investigation/1.0.0": "ee9a8145df8343eac142dc12376f3c8816e48fbbdf9b8c31b2e1b9f29f0fdaaf",
+          "org.gx.block-signed/1.0.0": "a73661055f24780dac17ad7031a792f6a96975d9557dfb0b453ddb379b3a8475",
+          "org.gx.pcna-archive/1.0.0": "f8007c94a4812678491aca02f83d79e78442676c14888c2f47d93918e4dac4d5",
+          "org.gx.pcna-structure/1.0.0": "d6762ca59370426f8ec2932e4bfa6d2b48adaf5c6cf9cef183584883842f472d",
+          "org.gx.deposited-structure-qc/1.0.0": "d7347328e6ef1d9fef3212bca59dc0c3c08a0020b51952cf168e515a48ba5336",
+          "org.gx.scholarly-sources/1.0.0": "50db61ffc59454433b574882596c852b5e8fa865ec907ee01f9a9be0f0000c5c",
+          "org.gx.published-kinetics/1.0.0": "240ed76966614cfd91ff948e047cf022f4205b0aa5c9eb100ab30ebea92803dc",
+          "org.gx.yeast-enzyme-evidence/1.0.0": "cb22fa0ee07e98c1d3bd64d1ea7c990b745aec880455a036cb146403e7f1b4f4",
+          "org.gx.record-method-builder/1.0.0": "bd50dc3cce08e0c33689458b06b075b67857f4c4e20ee985fe56f6a5a6ac9eaf",
+          "org.gx.yeast-enzyme-evidence/1.0.1": "339353651824251a87d12821b08b664b70745e10c6e0dd4190c0492b05c6a01a",
+          "org.gx.arxiv-sources/1.0.0": "924d11769c5250dcac68ea0d09cbf08203fcd7aa634364b0702c233b7b4ec4b5",
+          "org.gx.scholarly-pages/1.0.0": "1ed6a7b520ac439b092fb80940500e69b5d07a6c263d5ec541c445c64f5264be",
+          "org.gx.archival-fold-calibration/1.0.0": "c3e1753f0d21267ad3e3b485435d9ba9079500cc24d0b423cba3aa892bbb0585",
+          "org.gx.publication-discovery/1.0.0": "7f616435f05aa59689eee59a3919fc68a14e93b8b8ab0be3c986dfff226de90d",
+          "org.gx.scholarly-pages/1.1.0": "6854b19b66618cd0e94014919f2ac0b55afc7a4534a7ca040f31982525e0bc66",
+          "org.gx.publication-discovery/1.1.0": "6280dff8f08bc68ad3e3cc6d4c140d23570deb176fedb3fd1a774f6fda6098b4",
+          "org.gx.archival-molecule-qc/1.0.0": "fa885b80ccec69fd928a2223f9b809648367d925d6547a146163c41d0aeeb1b8",
+          "org.gx.yeast-enzyme-archive/1.0.0": "826f8604c13df559737834134e896f7b96d456c2318ac82f3c18a8dd035d1ad6",
+          "org.gx.yeast-enzyme-archive/1.1.0": "6cc3449f5bf2f055c0030a9f8f257789adfe8874d8a152fefe529f669e39ba81",
+          "org.gx.catalog-translations/1.0.0": "5995c78304a6449b487afaf043444caa315772d81f4e3c42f54b0847d047c9ec"
+        },
+        "archives": {
+          "reactions": {
+            "path": "indexes/reaction-names/rhea139-142.sqlite",
+            "expected": "46efa03be146239b68bb7b2f3c1e5ec73c129c9e263e0658112de532eb7b429e",
+            "observed": "46efa03be146239b68bb7b2f3c1e5ec73c129c9e263e0658112de532eb7b429e",
+            "status": "ready"
+          },
+          "rhea": {
+            "path": "indexes/rhea142-sprot2026_03/lookup.sqlite",
+            "expected": "76c4649d394422d7b168c74728c4c9cdefaa14fc3f8557014d144c8419d50eab",
+            "observed": "76c4649d394422d7b168c74728c4c9cdefaa14fc3f8557014d144c8419d50eab",
+            "status": "ready"
+          },
+          "enzyme": {
+            "path": "indexes/enzyme-food-20260128-sprot2026_03/lookup.sqlite",
+            "expected": "59fdb6f554e756a19873e45bb3f1bde66fc2d86d4fa8c94bb144382b0e4aa09e",
+            "observed": "59fdb6f554e756a19873e45bb3f1bde66fc2d86d4fa8c94bb144382b0e4aa09e",
+            "status": "ready"
+          },
+          "kinetics": {
+            "path": "kinetics/brenda2026.1-sabio20260920-v1.sqlite",
+            "expected": "1cac1d6d47925f227959a6c05274252b09f121801d73f931173c4b4be1c2aec3",
+            "observed": "1cac1d6d47925f227959a6c05274252b09f121801d73f931173c4b4be1c2aec3",
+            "status": "ready"
+          }
+        }
+      },
+      "candidate": {
+        "head": "333c75b1723b82272f3f7c5310b069c75038341b",
+        "contract": "73904c5444337e8c7a4a21e49dbb30ee78825fde36142cf619089a8755b909fe",
+        "schema": "303e1ccd6438d045b280254647157aabb212e800fa4dca3c532acf20335ddd97",
+        "python": "3.11.9",
+        "native_role_pins_verified": {
+          "gpt-6.1-sol@default": {
+            "role.adapter_author": "670ddcf92144b613996c8383d2cc3aed68ea368f00297a6968d1f6e584733642",
+            "role.coordinator": "15ac6620638f6ea05dc9858f399134a7c7eb6fc76902d772c28dddea668214c4",
+            "role.evaluation_designer": "b7206bc320f3315d80242aad3bf738dc58df815aa5805d8136f552728c2bdc6e",
+            "role.evidence_reviewer": "42e0392f9c29f10cae90a9e7cad5c6c9e5de3c57d7d453145b4093e8095c741e",
+            "role.executor": "211071e3062fede28288e340b3e1c0510571d2a10ffd1336bfb864d3ca3f24b5",
+            "role.improver": "b9960cc1fc1c788c92e3a69754840555f9164321de63ca6422d85f75ccc9f6ac",
+            "role.planner": "4fe12e95970b6eaf5c342eb445f6bda15da8abe82b11e9a7dafeff6935aba792",
+            "role.researcher": "3aa3277561fea91c332c07789fe66b13f5cfa051403ebe04c645936507954e5f",
+            "role.skill_author": "c4bc8187cec6f196d0030928d050562c24219370bb322d3c06c34363258dd875",
+            "role.verifier": "67ba5498c41940553d2f406ceccb7ff12fb428d7d4db081473892a16c9ea4b5b"
+          },
+          "gpt-6.1-sol@max": {
+            "role.adapter_author": "1652bcc4a5d3fdec12dc19320d08b23d061d66cf996984141dd810e2cb8f418f",
+            "role.coordinator": "15ac6620638f6ea05dc9858f399134a7c7eb6fc76902d772c28dddea668214c4",
+            "role.evaluation_designer": "b7206bc320f3315d80242aad3bf738dc58df815aa5805d8136f552728c2bdc6e",
+            "role.evidence_reviewer": "42e0392f9c29f10cae90a9e7cad5c6c9e5de3c57d7d453145b4093e8095c741e",
+            "role.executor": "8303b90c0ace2f1302633032fcdb320b24a0b7e30648b3ff473e318670474740",
+            "role.improver": "b9960cc1fc1c788c92e3a69754840555f9164321de63ca6422d85f75ccc9f6ac",
+            "role.planner": "4fe12e95970b6eaf5c342eb445f6bda15da8abe82b11e9a7dafeff6935aba792",
+            "role.researcher": "3aa3277561fea91c332c07789fe66b13f5cfa051403ebe04c645936507954e5f",
+            "role.skill_author": "45039a1724ef653acad31374174d8f2e04fcd9a3621e2c89dfb146a20b62dc45",
+            "role.verifier": "67ba5498c41940553d2f406ceccb7ff12fb428d7d4db081473892a16c9ea4b5b"
+          },
+          "gpt-6.2-astra@default": {
+            "role.adapter_author": "9205e16fc25e74040b4e8d1ef4245796bd54c9874a57b4c3084612ab92bf9614",
+            "role.coordinator": "4277fe94e6dd41661c13ebca7840fcc80fce5fc97d540fda4276f2decbb740dc",
+            "role.evaluation_designer": "2f33c90566f734608c084820aff6fa4d79047cef9331f6d0e1281cbd02594f99",
+            "role.evidence_reviewer": "9813d9af4122b0122a515490b88c7720a026033503c0a5d569e60326bbde5921",
+            "role.executor": "f8cfc2a306aacfc731cc9f4eef4a81bcd2aea8cb0ee2d6ddaa95d764e8a72b93",
+            "role.improver": "f0ac8816edd6f0838fe643ab01e6382983aacf360c468974eb90f17747f0dbfa",
+            "role.planner": "0ce3cbbacbb134f1f34d432addeb2d81d6f27251a65a080017a94089b2025cb7",
+            "role.researcher": "9afaae786d4967ae5051e2a81bb577b83e5706979e10da5ccc04bd6fe6128abb",
+            "role.skill_author": "aa3a77ad73bcb927ab2a3f63454fbc39d2fe9166b33416a9624f7a91515b116b",
+            "role.verifier": "c20d82e7694bb9467eb4e1d1819f50113781af96f9b64f0419245057281bd065"
+          },
+          "gpt-6.2-astra@max": {
+            "role.adapter_author": "aa943497c7166ab1d701145781c1b342b1336db3b707559a60dc1c9348373b9b",
+            "role.coordinator": "4277fe94e6dd41661c13ebca7840fcc80fce5fc97d540fda4276f2decbb740dc",
+            "role.evaluation_designer": "2f33c90566f734608c084820aff6fa4d79047cef9331f6d0e1281cbd02594f99",
+            "role.evidence_reviewer": "9813d9af4122b0122a515490b88c7720a026033503c0a5d569e60326bbde5921",
+            "role.executor": "249523e637de1720c3588fd606a43f79b6a969ba8e7818168efeee5a6982e2f6",
+            "role.improver": "f0ac8816edd6f0838fe643ab01e6382983aacf360c468974eb90f17747f0dbfa",
+            "role.planner": "0ce3cbbacbb134f1f34d432addeb2d81d6f27251a65a080017a94089b2025cb7",
+            "role.researcher": "9afaae786d4967ae5051e2a81bb577b83e5706979e10da5ccc04bd6fe6128abb",
+            "role.skill_author": "72d1eb77810ef148f3c85f8b5f480583865c696a35b22ca5dbfeafefba12151e",
+            "role.verifier": "c20d82e7694bb9467eb4e1d1819f50113781af96f9b64f0419245057281bd065"
+          }
+        },
+        "registered_plugins": {
+          "org.gx.natural-food-fold/1.0.0": "bba134059dc68407ca44cd40ed28d1651cac71dcdba1b063af3a86f8b8fa6bb5",
+          "org.gx.science-grid/2.0.0": "171e6f12272b3d6cd3a8ff2055c9e092c2512113bfdc0684da48a834a6c8d0ef",
+          "org.gx.science-grid/3.0.0": "f2b268b1a48a891eb06044cd632e2d0893072cf74bc69624db763948b5f3bfcc",
+          "org.gx.protein/0.1.0-v6.1": "ac5b5d5cf96e942bfc57dc8492aa56b77ad9ecee0716735a3e6338463630fce9",
+          "org.gx.protein/0.2.0": "f0a8dac2f226aea8a69e19c39e9070f0ac2c16c76507b26f9bb92848369fa5bd",
+          "org.gx.data-inventory/1.0.0": "e21c7d2cb46e08ed14838a7e7d041a6619a555050092f906db836ee242ebe91c",
+          "org.gx.research-survey/1.0.0": "fba0b6757c898ce62818e1ebbfad13250fa02e3ce9062c70aa52524b4edd2d59",
+          "org.gx.data-inventory/2.0.0": "5b5ab3984fbb74951614916adc6c1557499d41c102b15b537c9388d7bb82a665",
+          "org.gx.protein/0.3.0": "f5f2c9169d1a6ff82d39fc260a491f8c4053f54f98a543c2ea4b7e42f390a6ad",
+          "org.gx.data-inventory/3.0.0": "5ea8a0a4bfc9f77e3ffb9bb1acd0e12412e0070aa0448650d07bb0c3072264d9",
+          "org.gx.block-influence/1.0.0": "48545f2fef0d89179b60c90713d5b2d8db2278589a496beb87a1d51eb510ef53",
+          "org.gx.block-influence/2.0.0": "d936e8612734080c800140d995b8d205c649eddfc317a6e17448189668ca7516",
+          "org.gx.investigation/1.0.0": "ee9a8145df8343eac142dc12376f3c8816e48fbbdf9b8c31b2e1b9f29f0fdaaf",
+          "org.gx.block-signed/1.0.0": "a73661055f24780dac17ad7031a792f6a96975d9557dfb0b453ddb379b3a8475",
+          "org.gx.pcna-archive/1.0.0": "f8007c94a4812678491aca02f83d79e78442676c14888c2f47d93918e4dac4d5",
+          "org.gx.pcna-structure/1.0.0": "d6762ca59370426f8ec2932e4bfa6d2b48adaf5c6cf9cef183584883842f472d",
+          "org.gx.deposited-structure-qc/1.0.0": "d7347328e6ef1d9fef3212bca59dc0c3c08a0020b51952cf168e515a48ba5336",
+          "org.gx.scholarly-sources/1.0.0": "50db61ffc59454433b574882596c852b5e8fa865ec907ee01f9a9be0f0000c5c",
+          "org.gx.published-kinetics/1.0.0": "240ed76966614cfd91ff948e047cf022f4205b0aa5c9eb100ab30ebea92803dc",
+          "org.gx.yeast-enzyme-evidence/1.0.0": "cb22fa0ee07e98c1d3bd64d1ea7c990b745aec880455a036cb146403e7f1b4f4",
+          "org.gx.record-method-builder/1.0.0": "bd50dc3cce08e0c33689458b06b075b67857f4c4e20ee985fe56f6a5a6ac9eaf",
+          "org.gx.yeast-enzyme-evidence/1.0.1": "339353651824251a87d12821b08b664b70745e10c6e0dd4190c0492b05c6a01a",
+          "org.gx.arxiv-sources/1.0.0": "924d11769c5250dcac68ea0d09cbf08203fcd7aa634364b0702c233b7b4ec4b5",
+          "org.gx.scholarly-pages/1.0.0": "1ed6a7b520ac439b092fb80940500e69b5d07a6c263d5ec541c445c64f5264be",
+          "org.gx.archival-fold-calibration/1.0.0": "c3e1753f0d21267ad3e3b485435d9ba9079500cc24d0b423cba3aa892bbb0585",
+          "org.gx.publication-discovery/1.0.0": "7f616435f05aa59689eee59a3919fc68a14e93b8b8ab0be3c986dfff226de90d",
+          "org.gx.scholarly-pages/1.1.0": "6854b19b66618cd0e94014919f2ac0b55afc7a4534a7ca040f31982525e0bc66",
+          "org.gx.publication-discovery/1.1.0": "6280dff8f08bc68ad3e3cc6d4c140d23570deb176fedb3fd1a774f6fda6098b4",
+          "org.gx.archival-molecule-qc/1.0.0": "fa885b80ccec69fd928a2223f9b809648367d925d6547a146163c41d0aeeb1b8",
+          "org.gx.yeast-enzyme-archive/1.0.0": "826f8604c13df559737834134e896f7b96d456c2318ac82f3c18a8dd035d1ad6",
+          "org.gx.yeast-enzyme-archive/1.1.0": "6cc3449f5bf2f055c0030a9f8f257789adfe8874d8a152fefe529f669e39ba81",
+          "org.gx.catalog-translations/1.0.0": "5995c78304a6449b487afaf043444caa315772d81f4e3c42f54b0847d047c9ec",
+          "org.gx.percentile-comparability/1.0.0": "bf9feb474163e888a26c3565d199b5cfb585abec8a3ba5b871d648f0dd4f979c"
+        },
+        "archives": {
+          "reactions": {
+            "path": "indexes/reaction-names/rhea139-142.sqlite",
+            "expected": "46efa03be146239b68bb7b2f3c1e5ec73c129c9e263e0658112de532eb7b429e",
+            "observed": "46efa03be146239b68bb7b2f3c1e5ec73c129c9e263e0658112de532eb7b429e",
+            "status": "ready"
+          },
+          "rhea": {
+            "path": "indexes/rhea142-sprot2026_03/lookup.sqlite",
+            "expected": "76c4649d394422d7b168c74728c4c9cdefaa14fc3f8557014d144c8419d50eab",
+            "observed": "76c4649d394422d7b168c74728c4c9cdefaa14fc3f8557014d144c8419d50eab",
+            "status": "ready"
+          },
+          "enzyme": {
+            "path": "indexes/enzyme-food-20260128-sprot2026_03/lookup.sqlite",
+            "expected": "59fdb6f554e756a19873e45bb3f1bde66fc2d86d4fa8c94bb144382b0e4aa09e",
+            "observed": "59fdb6f554e756a19873e45bb3f1bde66fc2d86d4fa8c94bb144382b0e4aa09e",
+            "status": "ready"
+          },
+          "kinetics": {
+            "path": "kinetics/brenda2026.1-sabio20260920-v1.sqlite",
+            "expected": "1cac1d6d47925f227959a6c05274252b09f121801d73f931173c4b4be1c2aec3",
+            "observed": "1cac1d6d47925f227959a6c05274252b09f121801d73f931173c4b4be1c2aec3",
+            "status": "ready"
+          }
+        }
+      }
+    },
+    "slim": {
+      "baseline": {
+        "head": "b4e637b494bd6160f0eb1c9209f8f10ad67f7c5d",
+        "contract": "c22a981602c3fe6a8e0972fc18382a0353e58132bb49da5fd1e01b18c6fe15a2",
+        "schema": "303e1ccd6438d045b280254647157aabb212e800fa4dca3c532acf20335ddd97",
+        "python": "3.11.9",
+        "native_role_pins_verified": {
+          "gpt-6.1-sol@default": {
+            "role.adapter_author": "6f986d54bacf39fe1f4040476600679829198c7f15df4257ac9ffa9bea7e4278",
+            "role.coordinator": "f1cd977ec253c957cd381fc85dd6b63493ac59b719c314d2cb1afa3c4503c73d",
+            "role.evaluation_designer": "64a9764ab4fd4a4573a1f8695e98d6a887471a4c7742094881dc3e972173d9c6",
+            "role.evidence_reviewer": "99abf4fd9ca356751d9bd404f02c2b97f4db8dabf0b0392ef2355b13233e0a0f",
+            "role.executor": "ebb855e57f757574fd8d699ad4969b6db232aa5788f9b2e8c658baaadb13de94",
+            "role.improver": "79c315f702f1ea2046b491e9cc429862fab05d3c28bac4e547a2c44e2f5c8747",
+            "role.planner": "39a9e4890d5e053e4b6f67d9248a08e35fc8cd1b61ab0c4433d4338d3c6d79e9",
+            "role.researcher": "f3ac95d5de8dc346f444e6be2b42301495f25e1b4a177796135c868bb0ecf426",
+            "role.skill_author": "c8bbee7f3cc1a1a50f9b2eec70f2cc2e01f4cd0973ae35f76dbda5e5c3c63720",
+            "role.verifier": "7ac32ff86e5d6fa830c48607a9ee712970b8863f945cc9102232070ef9394bc7"
+          },
+          "gpt-6.1-sol@max": {
+            "role.adapter_author": "c789a32b975676d5aa6e29d56edfb927bda824d3e08d43ca0a7c81f9a1530ad7",
+            "role.coordinator": "f1cd977ec253c957cd381fc85dd6b63493ac59b719c314d2cb1afa3c4503c73d",
+            "role.evaluation_designer": "64a9764ab4fd4a4573a1f8695e98d6a887471a4c7742094881dc3e972173d9c6",
+            "role.evidence_reviewer": "99abf4fd9ca356751d9bd404f02c2b97f4db8dabf0b0392ef2355b13233e0a0f",
+            "role.executor": "abfaf72d39e90ce90c7525ba08e1a19c448d42100f59920f3e35c8d17f0680c5",
+            "role.improver": "79c315f702f1ea2046b491e9cc429862fab05d3c28bac4e547a2c44e2f5c8747",
+            "role.planner": "39a9e4890d5e053e4b6f67d9248a08e35fc8cd1b61ab0c4433d4338d3c6d79e9",
+            "role.researcher": "f3ac95d5de8dc346f444e6be2b42301495f25e1b4a177796135c868bb0ecf426",
+            "role.skill_author": "f89ca40b0103f834309cefe9ff67d058497bb51a76bcfcd4fa62affaf320aabe",
+            "role.verifier": "7ac32ff86e5d6fa830c48607a9ee712970b8863f945cc9102232070ef9394bc7"
+          },
+          "gpt-6.2-astra@default": {
+            "role.adapter_author": "5ed20e650f5dac7df3131bb3aaf72991865b71f8a7f1194cd026b414afa2ceeb",
+            "role.coordinator": "6884d3c22bea7034a05912de8c4051417581bb910e30666ada14c7097ac3cb7c",
+            "role.evaluation_designer": "339c833ea9f3b4d0940394b314d1f9363240fb5e5e25e0a778e50c86ea44bd7f",
+            "role.evidence_reviewer": "e6e67e668bf43d466c19a24eb048020462f2a1a666a60e0194fd3ac2d337e750",
+            "role.executor": "70caf0c9b032b42e022a579c62f2dadfac192aa6f0beb0e0a4fb12c39ed60bc5",
+            "role.improver": "22376ac30b40bb80ae6c514ea5cf3e8fbaa88aab0acc729e5171578d94f0b278",
+            "role.planner": "d2cfc60ce9cc44cacb995e55e04bacd5ee9863a215b276e647e3ada6075302d1",
+            "role.researcher": "1cf244cba8ac03332403bb67927ecfe53e5c920281044e29069b6fe368d46cfa",
+            "role.skill_author": "8eb2971b510f096030149d496c9d9b7a3f6ad93d9ce0eb77b1669b2f490b6f4a",
+            "role.verifier": "b6b58b32d3c37707f32763249aa1cfea381583742a0cbe974e6b0080114fe8e5"
+          },
+          "gpt-6.2-astra@max": {
+            "role.adapter_author": "dec547e8c36c3e4b9c466a75ae2164f8de95ac935ff92f5bfa93fe3985d420f6",
+            "role.coordinator": "6884d3c22bea7034a05912de8c4051417581bb910e30666ada14c7097ac3cb7c",
+            "role.evaluation_designer": "339c833ea9f3b4d0940394b314d1f9363240fb5e5e25e0a778e50c86ea44bd7f",
+            "role.evidence_reviewer": "e6e67e668bf43d466c19a24eb048020462f2a1a666a60e0194fd3ac2d337e750",
+            "role.executor": "f2a631d64d15f4fb02c4660f2883ec2dfd0708adbb5a304ef7474005ac8a1e75",
+            "role.improver": "22376ac30b40bb80ae6c514ea5cf3e8fbaa88aab0acc729e5171578d94f0b278",
+            "role.planner": "d2cfc60ce9cc44cacb995e55e04bacd5ee9863a215b276e647e3ada6075302d1",
+            "role.researcher": "1cf244cba8ac03332403bb67927ecfe53e5c920281044e29069b6fe368d46cfa",
+            "role.skill_author": "d9686e3bb0c0eb1bd75dd181cecf0d41d7325410ca6bb91b9b4b6cfbc2821e42",
+            "role.verifier": "b6b58b32d3c37707f32763249aa1cfea381583742a0cbe974e6b0080114fe8e5"
+          }
+        },
+        "registered_plugins": {
+          "org.gx.science-grid/2.0.0": "171e6f12272b3d6cd3a8ff2055c9e092c2512113bfdc0684da48a834a6c8d0ef",
+          "org.gx.science-grid/3.0.0": "f2b268b1a48a891eb06044cd632e2d0893072cf74bc69624db763948b5f3bfcc",
+          "org.gx.protein/0.1.0-v6.1": "ac5b5d5cf96e942bfc57dc8492aa56b77ad9ecee0716735a3e6338463630fce9",
+          "org.gx.protein/0.2.0": "f0a8dac2f226aea8a69e19c39e9070f0ac2c16c76507b26f9bb92848369fa5bd",
+          "org.gx.data-inventory/1.0.0": "e21c7d2cb46e08ed14838a7e7d041a6619a555050092f906db836ee242ebe91c",
+          "org.gx.research-survey/1.0.0": "fba0b6757c898ce62818e1ebbfad13250fa02e3ce9062c70aa52524b4edd2d59",
+          "org.gx.data-inventory/2.0.0": "5b5ab3984fbb74951614916adc6c1557499d41c102b15b537c9388d7bb82a665",
+          "org.gx.protein/0.3.0": "f5f2c9169d1a6ff82d39fc260a491f8c4053f54f98a543c2ea4b7e42f390a6ad",
+          "org.gx.data-inventory/3.0.0": "5ea8a0a4bfc9f77e3ffb9bb1acd0e12412e0070aa0448650d07bb0c3072264d9",
+          "org.gx.block-influence/1.0.0": "48545f2fef0d89179b60c90713d5b2d8db2278589a496beb87a1d51eb510ef53",
+          "org.gx.block-influence/2.0.0": "d936e8612734080c800140d995b8d205c649eddfc317a6e17448189668ca7516",
+          "org.gx.investigation/1.0.0": "ee9a8145df8343eac142dc12376f3c8816e48fbbdf9b8c31b2e1b9f29f0fdaaf",
+          "org.gx.block-signed/1.0.0": "a73661055f24780dac17ad7031a792f6a96975d9557dfb0b453ddb379b3a8475",
+          "org.gx.pcna-archive/1.0.0": "f8007c94a4812678491aca02f83d79e78442676c14888c2f47d93918e4dac4d5",
+          "org.gx.pcna-structure/1.0.0": "d6762ca59370426f8ec2932e4bfa6d2b48adaf5c6cf9cef183584883842f472d",
+          "org.gx.deposited-structure-qc/1.0.0": "d7347328e6ef1d9fef3212bca59dc0c3c08a0020b51952cf168e515a48ba5336",
+          "org.gx.scholarly-sources/1.0.0": "50db61ffc59454433b574882596c852b5e8fa865ec907ee01f9a9be0f0000c5c",
+          "org.gx.published-kinetics/1.0.0": "240ed76966614cfd91ff948e047cf022f4205b0aa5c9eb100ab30ebea92803dc",
+          "org.gx.yeast-enzyme-evidence/1.0.0": "cb22fa0ee07e98c1d3bd64d1ea7c990b745aec880455a036cb146403e7f1b4f4",
+          "org.gx.record-method-builder/1.0.0": "bd50dc3cce08e0c33689458b06b075b67857f4c4e20ee985fe56f6a5a6ac9eaf",
+          "org.gx.yeast-enzyme-evidence/1.0.1": "339353651824251a87d12821b08b664b70745e10c6e0dd4190c0492b05c6a01a",
+          "org.gx.arxiv-sources/1.0.0": "924d11769c5250dcac68ea0d09cbf08203fcd7aa634364b0702c233b7b4ec4b5",
+          "org.gx.record-coverage-8902880ed9d712bf6baa5899/1.0.0": "b4bcef57d78bf4ed151427e647f95394a8e8314c77b1e1c1998fdfe55a92dd2d",
+          "org.gx.scholarly-pages/1.0.0": "1ed6a7b520ac439b092fb80940500e69b5d07a6c263d5ec541c445c64f5264be",
+          "org.gx.archival-fold-calibration/1.0.0": "c3e1753f0d21267ad3e3b485435d9ba9079500cc24d0b423cba3aa892bbb0585",
+          "org.gx.publication-discovery/1.0.0": "7f616435f05aa59689eee59a3919fc68a14e93b8b8ab0be3c986dfff226de90d",
+          "org.gx.archival-molecule-qc/1.0.0": "fa885b80ccec69fd928a2223f9b809648367d925d6547a146163c41d0aeeb1b8",
+          "org.gx.scholarly-pages/1.1.0": "6854b19b66618cd0e94014919f2ac0b55afc7a4534a7ca040f31982525e0bc66",
+          "org.gx.yeast-enzyme-archive/1.0.0": "826f8604c13df559737834134e896f7b96d456c2318ac82f3c18a8dd035d1ad6",
+          "org.gx.publication-discovery/1.1.0": "6280dff8f08bc68ad3e3cc6d4c140d23570deb176fedb3fd1a774f6fda6098b4",
+          "org.gx.yeast-enzyme-archive/1.1.0": "6cc3449f5bf2f055c0030a9f8f257789adfe8874d8a152fefe529f669e39ba81",
+          "org.gx.natural-food-fold/1.0.0": "bba134059dc68407ca44cd40ed28d1651cac71dcdba1b063af3a86f8b8fa6bb5",
+          "org.gx.catalog-translations/1.0.0": "5995c78304a6449b487afaf043444caa315772d81f4e3c42f54b0847d047c9ec"
+        },
+        "archives": {
+          "reactions": {
+            "path": "indexes/reaction-names/rhea139-142.sqlite",
+            "expected": "46efa03be146239b68bb7b2f3c1e5ec73c129c9e263e0658112de532eb7b429e",
+            "observed": "46efa03be146239b68bb7b2f3c1e5ec73c129c9e263e0658112de532eb7b429e",
+            "status": "ready"
+          },
+          "rhea": {
+            "path": "indexes/rhea142-sprot2026_03/lookup.sqlite",
+            "expected": "76c4649d394422d7b168c74728c4c9cdefaa14fc3f8557014d144c8419d50eab",
+            "observed": "76c4649d394422d7b168c74728c4c9cdefaa14fc3f8557014d144c8419d50eab",
+            "status": "ready"
+          },
+          "enzyme": {
+            "path": "indexes/enzyme-food-20260128-sprot2026_03/lookup.sqlite",
+            "expected": "59fdb6f554e756a19873e45bb3f1bde66fc2d86d4fa8c94bb144382b0e4aa09e",
+            "observed": "59fdb6f554e756a19873e45bb3f1bde66fc2d86d4fa8c94bb144382b0e4aa09e",
+            "status": "ready"
+          },
+          "kinetics": {
+            "path": "kinetics/brenda2026.1-sabio20260920-v1.sqlite",
+            "expected": "1cac1d6d47925f227959a6c05274252b09f121801d73f931173c4b4be1c2aec3",
+            "observed": "1cac1d6d47925f227959a6c05274252b09f121801d73f931173c4b4be1c2aec3",
+            "status": "ready"
+          }
+        }
+      },
+      "candidate": {
+        "head": "eae5a72d008fb4b89de1d157ac808194155d4415",
+        "contract": "73904c5444337e8c7a4a21e49dbb30ee78825fde36142cf619089a8755b909fe",
+        "schema": "303e1ccd6438d045b280254647157aabb212e800fa4dca3c532acf20335ddd97",
+        "python": "3.11.9",
+        "native_role_pins_verified": {
+          "gpt-6.1-sol@default": {
+            "role.adapter_author": "670ddcf92144b613996c8383d2cc3aed68ea368f00297a6968d1f6e584733642",
+            "role.coordinator": "15ac6620638f6ea05dc9858f399134a7c7eb6fc76902d772c28dddea668214c4",
+            "role.evaluation_designer": "b7206bc320f3315d80242aad3bf738dc58df815aa5805d8136f552728c2bdc6e",
+            "role.evidence_reviewer": "42e0392f9c29f10cae90a9e7cad5c6c9e5de3c57d7d453145b4093e8095c741e",
+            "role.executor": "211071e3062fede28288e340b3e1c0510571d2a10ffd1336bfb864d3ca3f24b5",
+            "role.improver": "b9960cc1fc1c788c92e3a69754840555f9164321de63ca6422d85f75ccc9f6ac",
+            "role.planner": "4fe12e95970b6eaf5c342eb445f6bda15da8abe82b11e9a7dafeff6935aba792",
+            "role.researcher": "3aa3277561fea91c332c07789fe66b13f5cfa051403ebe04c645936507954e5f",
+            "role.skill_author": "c4bc8187cec6f196d0030928d050562c24219370bb322d3c06c34363258dd875",
+            "role.verifier": "67ba5498c41940553d2f406ceccb7ff12fb428d7d4db081473892a16c9ea4b5b"
+          },
+          "gpt-6.1-sol@max": {
+            "role.adapter_author": "1652bcc4a5d3fdec12dc19320d08b23d061d66cf996984141dd810e2cb8f418f",
+            "role.coordinator": "15ac6620638f6ea05dc9858f399134a7c7eb6fc76902d772c28dddea668214c4",
+            "role.evaluation_designer": "b7206bc320f3315d80242aad3bf738dc58df815aa5805d8136f552728c2bdc6e",
+            "role.evidence_reviewer": "42e0392f9c29f10cae90a9e7cad5c6c9e5de3c57d7d453145b4093e8095c741e",
+            "role.executor": "8303b90c0ace2f1302633032fcdb320b24a0b7e30648b3ff473e318670474740",
+            "role.improver": "b9960cc1fc1c788c92e3a69754840555f9164321de63ca6422d85f75ccc9f6ac",
+            "role.planner": "4fe12e95970b6eaf5c342eb445f6bda15da8abe82b11e9a7dafeff6935aba792",
+            "role.researcher": "3aa3277561fea91c332c07789fe66b13f5cfa051403ebe04c645936507954e5f",
+            "role.skill_author": "45039a1724ef653acad31374174d8f2e04fcd9a3621e2c89dfb146a20b62dc45",
+            "role.verifier": "67ba5498c41940553d2f406ceccb7ff12fb428d7d4db081473892a16c9ea4b5b"
+          },
+          "gpt-6.2-astra@default": {
+            "role.adapter_author": "9205e16fc25e74040b4e8d1ef4245796bd54c9874a57b4c3084612ab92bf9614",
+            "role.coordinator": "4277fe94e6dd41661c13ebca7840fcc80fce5fc97d540fda4276f2decbb740dc",
+            "role.evaluation_designer": "2f33c90566f734608c084820aff6fa4d79047cef9331f6d0e1281cbd02594f99",
+            "role.evidence_reviewer": "9813d9af4122b0122a515490b88c7720a026033503c0a5d569e60326bbde5921",
+            "role.executor": "f8cfc2a306aacfc731cc9f4eef4a81bcd2aea8cb0ee2d6ddaa95d764e8a72b93",
+            "role.improver": "f0ac8816edd6f0838fe643ab01e6382983aacf360c468974eb90f17747f0dbfa",
+            "role.planner": "0ce3cbbacbb134f1f34d432addeb2d81d6f27251a65a080017a94089b2025cb7",
+            "role.researcher": "9afaae786d4967ae5051e2a81bb577b83e5706979e10da5ccc04bd6fe6128abb",
+            "role.skill_author": "aa3a77ad73bcb927ab2a3f63454fbc39d2fe9166b33416a9624f7a91515b116b",
+            "role.verifier": "c20d82e7694bb9467eb4e1d1819f50113781af96f9b64f0419245057281bd065"
+          },
+          "gpt-6.2-astra@max": {
+            "role.adapter_author": "aa943497c7166ab1d701145781c1b342b1336db3b707559a60dc1c9348373b9b",
+            "role.coordinator": "4277fe94e6dd41661c13ebca7840fcc80fce5fc97d540fda4276f2decbb740dc",
+            "role.evaluation_designer": "2f33c90566f734608c084820aff6fa4d79047cef9331f6d0e1281cbd02594f99",
+            "role.evidence_reviewer": "9813d9af4122b0122a515490b88c7720a026033503c0a5d569e60326bbde5921",
+            "role.executor": "249523e637de1720c3588fd606a43f79b6a969ba8e7818168efeee5a6982e2f6",
+            "role.improver": "f0ac8816edd6f0838fe643ab01e6382983aacf360c468974eb90f17747f0dbfa",
+            "role.planner": "0ce3cbbacbb134f1f34d432addeb2d81d6f27251a65a080017a94089b2025cb7",
+            "role.researcher": "9afaae786d4967ae5051e2a81bb577b83e5706979e10da5ccc04bd6fe6128abb",
+            "role.skill_author": "72d1eb77810ef148f3c85f8b5f480583865c696a35b22ca5dbfeafefba12151e",
+            "role.verifier": "c20d82e7694bb9467eb4e1d1819f50113781af96f9b64f0419245057281bd065"
+          }
+        },
+        "registered_plugins": {
+          "org.gx.science-grid/2.0.0": "171e6f12272b3d6cd3a8ff2055c9e092c2512113bfdc0684da48a834a6c8d0ef",
+          "org.gx.science-grid/3.0.0": "f2b268b1a48a891eb06044cd632e2d0893072cf74bc69624db763948b5f3bfcc",
+          "org.gx.protein/0.1.0-v6.1": "ac5b5d5cf96e942bfc57dc8492aa56b77ad9ecee0716735a3e6338463630fce9",
+          "org.gx.protein/0.2.0": "f0a8dac2f226aea8a69e19c39e9070f0ac2c16c76507b26f9bb92848369fa5bd",
+          "org.gx.data-inventory/1.0.0": "e21c7d2cb46e08ed14838a7e7d041a6619a555050092f906db836ee242ebe91c",
+          "org.gx.research-survey/1.0.0": "fba0b6757c898ce62818e1ebbfad13250fa02e3ce9062c70aa52524b4edd2d59",
+          "org.gx.data-inventory/2.0.0": "5b5ab3984fbb74951614916adc6c1557499d41c102b15b537c9388d7bb82a665",
+          "org.gx.protein/0.3.0": "f5f2c9169d1a6ff82d39fc260a491f8c4053f54f98a543c2ea4b7e42f390a6ad",
+          "org.gx.data-inventory/3.0.0": "5ea8a0a4bfc9f77e3ffb9bb1acd0e12412e0070aa0448650d07bb0c3072264d9",
+          "org.gx.block-influence/1.0.0": "48545f2fef0d89179b60c90713d5b2d8db2278589a496beb87a1d51eb510ef53",
+          "org.gx.block-influence/2.0.0": "d936e8612734080c800140d995b8d205c649eddfc317a6e17448189668ca7516",
+          "org.gx.investigation/1.0.0": "ee9a8145df8343eac142dc12376f3c8816e48fbbdf9b8c31b2e1b9f29f0fdaaf",
+          "org.gx.block-signed/1.0.0": "a73661055f24780dac17ad7031a792f6a96975d9557dfb0b453ddb379b3a8475",
+          "org.gx.pcna-archive/1.0.0": "f8007c94a4812678491aca02f83d79e78442676c14888c2f47d93918e4dac4d5",
+          "org.gx.pcna-structure/1.0.0": "d6762ca59370426f8ec2932e4bfa6d2b48adaf5c6cf9cef183584883842f472d",
+          "org.gx.deposited-structure-qc/1.0.0": "d7347328e6ef1d9fef3212bca59dc0c3c08a0020b51952cf168e515a48ba5336",
+          "org.gx.scholarly-sources/1.0.0": "50db61ffc59454433b574882596c852b5e8fa865ec907ee01f9a9be0f0000c5c",
+          "org.gx.published-kinetics/1.0.0": "240ed76966614cfd91ff948e047cf022f4205b0aa5c9eb100ab30ebea92803dc",
+          "org.gx.yeast-enzyme-evidence/1.0.0": "cb22fa0ee07e98c1d3bd64d1ea7c990b745aec880455a036cb146403e7f1b4f4",
+          "org.gx.record-method-builder/1.0.0": "bd50dc3cce08e0c33689458b06b075b67857f4c4e20ee985fe56f6a5a6ac9eaf",
+          "org.gx.yeast-enzyme-evidence/1.0.1": "339353651824251a87d12821b08b664b70745e10c6e0dd4190c0492b05c6a01a",
+          "org.gx.arxiv-sources/1.0.0": "924d11769c5250dcac68ea0d09cbf08203fcd7aa634364b0702c233b7b4ec4b5",
+          "org.gx.record-coverage-8902880ed9d712bf6baa5899/1.0.0": "b4bcef57d78bf4ed151427e647f95394a8e8314c77b1e1c1998fdfe55a92dd2d",
+          "org.gx.scholarly-pages/1.0.0": "1ed6a7b520ac439b092fb80940500e69b5d07a6c263d5ec541c445c64f5264be",
+          "org.gx.archival-fold-calibration/1.0.0": "c3e1753f0d21267ad3e3b485435d9ba9079500cc24d0b423cba3aa892bbb0585",
+          "org.gx.publication-discovery/1.0.0": "7f616435f05aa59689eee59a3919fc68a14e93b8b8ab0be3c986dfff226de90d",
+          "org.gx.archival-molecule-qc/1.0.0": "fa885b80ccec69fd928a2223f9b809648367d925d6547a146163c41d0aeeb1b8",
+          "org.gx.scholarly-pages/1.1.0": "6854b19b66618cd0e94014919f2ac0b55afc7a4534a7ca040f31982525e0bc66",
+          "org.gx.yeast-enzyme-archive/1.0.0": "826f8604c13df559737834134e896f7b96d456c2318ac82f3c18a8dd035d1ad6",
+          "org.gx.publication-discovery/1.1.0": "6280dff8f08bc68ad3e3cc6d4c140d23570deb176fedb3fd1a774f6fda6098b4",
+          "org.gx.yeast-enzyme-archive/1.1.0": "6cc3449f5bf2f055c0030a9f8f257789adfe8874d8a152fefe529f669e39ba81",
+          "org.gx.natural-food-fold/1.0.0": "bba134059dc68407ca44cd40ed28d1651cac71dcdba1b063af3a86f8b8fa6bb5",
+          "org.gx.catalog-translations/1.0.0": "5995c78304a6449b487afaf043444caa315772d81f4e3c42f54b0847d047c9ec",
+          "org.gx.percentile-comparability/1.0.0": "bf9feb474163e888a26c3565d199b5cfb585abec8a3ba5b871d648f0dd4f979c"
+        },
+        "archives": {
+          "reactions": {
+            "path": "indexes/reaction-names/rhea139-142.sqlite",
+            "expected": "46efa03be146239b68bb7b2f3c1e5ec73c129c9e263e0658112de532eb7b429e",
+            "observed": "46efa03be146239b68bb7b2f3c1e5ec73c129c9e263e0658112de532eb7b429e",
+            "status": "ready"
+          },
+          "rhea": {
+            "path": "indexes/rhea142-sprot2026_03/lookup.sqlite",
+            "expected": "76c4649d394422d7b168c74728c4c9cdefaa14fc3f8557014d144c8419d50eab",
+            "observed": "76c4649d394422d7b168c74728c4c9cdefaa14fc3f8557014d144c8419d50eab",
+            "status": "ready"
+          },
+          "enzyme": {
+            "path": "indexes/enzyme-food-20260128-sprot2026_03/lookup.sqlite",
+            "expected": "59fdb6f554e756a19873e45bb3f1bde66fc2d86d4fa8c94bb144382b0e4aa09e",
+            "observed": "59fdb6f554e756a19873e45bb3f1bde66fc2d86d4fa8c94bb144382b0e4aa09e",
+            "status": "ready"
+          },
+          "kinetics": {
+            "path": "kinetics/brenda2026.1-sabio20260920-v1.sqlite",
+            "expected": "1cac1d6d47925f227959a6c05274252b09f121801d73f931173c4b4be1c2aec3",
+            "observed": "1cac1d6d47925f227959a6c05274252b09f121801d73f931173c4b4be1c2aec3",
+            "status": "ready"
+          }
+        }
+      }
+    }
+  },
+  "previous_releases_for_in_place_upgrade": {
+    "full": "4b6aa93ad5bf638d06bed7004c26c27d030a59ea",
+    "slim": "6ec604d176d307c27b3c4f7d3e7ee02e37325bce"
+  },
+  "cold_upgrade": {
+    "base": "706b50a",
+    "run_id": "gxr_01m8gwg21emq4tan5m",
+    "phase": "CLOSED",
+    "level": "SCRIPTED_CALLBACK",
+    "same_report_sha256": "8e3e24e154582784b9ca4465746c1664fa54441b9572089331e61e2369332c21",
+    "same_run_events": 26,
+    "old_harness_policy": "gx.harness/3",
+    "old_capability_catalog": [],
+    "reopen_added": {
+      "jobs": 0,
+      "host_turns": 0
+    }
+  },
+  "tests": {
+    "interim-full-final": {
+      "site": "full",
+      "revision": "333c75b1723b82272f3f7c5310b069c75038341b",
+      "cmd": ".venv/bin/python -B acceptance/harness_final/deploy/site_tests.py . final",
+      "exit_code": 0,
+      "tests": 69,
+      "passed": 68,
+      "skipped": [
+        "acceptance.harness_final.close.test_module_facts.ModuleFacts.test_previous_release_run_keeps_its_original_callback_and_grade"
+      ],
+      "duration_seconds": 135.842,
+      "last_unittest_line": "OK (skipped=1)",
+      "log": "interim-full-final.log",
+      "log_sha256": "c82c62185ba0606afa1cb96253b37300667a33eccc9655dbf6978b63c803a632",
+      "validated_count_and_mount_expectation": false
+    },
+    "interim-full-harness": {
+      "site": "full",
+      "revision": "333c75b1723b82272f3f7c5310b069c75038341b",
+      "cmd": ".venv/bin/python -B acceptance/harness_final/deploy/site_tests.py . harness",
+      "exit_code": 0,
+      "tests": 92,
+      "passed": 92,
+      "skipped": [],
+      "duration_seconds": 108.352,
+      "last_unittest_line": "OK",
+      "log": "interim-full-harness.log",
+      "log_sha256": "e10ab956542b25ab4546689384c29f5476f90030aff688f603b30e8b20729607",
+      "validated_count_and_mount_expectation": true
+    },
+    "interim-full-historical": {
+      "site": "full",
+      "revision": "333c75b1723b82272f3f7c5310b069c75038341b",
+      "cmd": ".venv/bin/python -B acceptance/harness_final/deploy/site_tests.py . historical",
+      "exit_code": 0,
+      "tests": 121,
+      "passed": 121,
+      "skipped": [],
+      "duration_seconds": 85.451,
+      "last_unittest_line": "OK",
+      "log": "interim-full-historical.log",
+      "log_sha256": "e7107fd4a92018321bd65384313d55c9dcc1c2a3569c233998802030f73ef215",
+      "validated_count_and_mount_expectation": true
+    },
+    "interim-full-integrity": {
+      "site": "full",
+      "revision": "333c75b1723b82272f3f7c5310b069c75038341b",
+      "cmd": ".venv/bin/python -B acceptance/harness_integrity/deploy/regressions.py",
+      "exit_code": 0,
+      "tests": 35,
+      "passed": 34,
+      "skipped": [
+        "acceptance.harness_integrity.goal.test_goal_carry.GoalCarry.test_closed_v2_policy_history_is_identical_after_current_status"
+      ],
+      "duration_seconds": 120.192,
+      "last_unittest_line": "OK (skipped=1)",
+      "log": "interim-full-integrity.log",
+      "log_sha256": "437666198bc3f75252a36bb54befc41f4dfd109f068f812e14be0bf31efb47a9",
+      "validated_count_and_mount_expectation": false
+    },
+    "interim-legacy-full-final": {
+      "site": "full",
+      "revision": "333c75b1723b82272f3f7c5310b069c75038341b",
+      "cmd": ".venv/bin/python -B acceptance/harness_final/deploy/site_tests.py . final",
+      "exit_code": 0,
+      "tests": 69,
+      "passed": 69,
+      "skipped": [],
+      "duration_seconds": 139.175,
+      "last_unittest_line": "OK",
+      "log": "interim-legacy-full-final.log",
+      "log_sha256": "9ebc904011d80501fea1682db868906b3a7809b286649fd936517cf1bc0ca87b",
+      "validated_count_and_mount_expectation": true
+    },
+    "interim-legacy-full-integrity": {
+      "site": "full",
+      "revision": "333c75b1723b82272f3f7c5310b069c75038341b",
+      "cmd": ".venv/bin/python -B acceptance/harness_integrity/deploy/regressions.py",
+      "exit_code": 0,
+      "tests": 35,
+      "passed": 35,
+      "skipped": [],
+      "duration_seconds": 122.581,
+      "last_unittest_line": "OK",
+      "log": "interim-legacy-full-integrity.log",
+      "log_sha256": "176a3469b3ee5a8593cb4ceff24f5aad75f371b3a4a66dfc479b90256deaacdd",
+      "validated_count_and_mount_expectation": true
+    },
+    "interim-slim-clean-integrity": {
+      "site": "slim-clean",
+      "revision": "eae5a72d008fb4b89de1d157ac808194155d4415",
+      "cmd": ".venv/bin/python -B acceptance/harness_integrity/deploy/regressions.py",
+      "exit_code": 0,
+      "tests": 35,
+      "passed": 33,
+      "skipped": [
+        "acceptance.harness_integrity.catalog.test_knowledge.Knowledge.test_original_wheel_excerpt",
+        "acceptance.harness_integrity.goal.test_goal_carry.GoalCarry.test_closed_v2_policy_history_is_identical_after_current_status"
+      ],
+      "duration_seconds": 117.459,
+      "last_unittest_line": "OK (skipped=2)",
+      "log": "interim-slim-clean-integrity.log",
+      "log_sha256": "a0b810a8f80494f1dbee9aab8c9f36811f124adf994b4919eaa09ca204c06421",
+      "validated_count_and_mount_expectation": false
+    }
+  },
+  "first_observations": [
+    "The first full final and integrity invocations lacked GX_PREVIOUS_HARNESS_PRODUCT. Repeated both complete cohorts with the full /2 source.",
+    "The first clean slim integrity invocation lacked the optional NumPy wheel and previous release source. The installed NumPy source member independently matches the recorded SHA-256."
+  ]
+}

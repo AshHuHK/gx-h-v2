@@ -49,3 +49,15 @@ The coordinate provider demonstrates custom input binding, projection, dependenc
 A knowledge plugin packages a reusable procedure for researchers to apply when interpreting evidence. Begin with the procedure's question, expected inputs, outputs and limits. Choose a public project document or paper that supports the procedure, record its origin and locator, and retain a permitted UTF-8 excerpt in `source.txt`. Use `skill.json` for the versioned procedure, the excerpt's SHA-256 and a literal quote. A repeated quote can include its zero-based Unicode character offset in `source.char_start`. The source excerpt can be up to 1 MiB and the card up to 16 KiB. Include the source license where applicable.
 
 The shipped instrument example includes the original NumPy documentation, license and a card for comparing percentiles. Copy those four files into a new directory for your own procedure. Set a new package ID and version in `gx_plugin.json`, and a new versioned reference in `skill.json`. Use `kind: knowledge`, empty extension and dependency lists, and the standard `plugin digest`, `plugin install` and `plugin verify` commands above. The verified entry appears under `gx_query_catalog(kind="skill")` in current research projects. Search by purpose or alias, then request the exact reference and provider to read the procedure and its ground. A researcher can cite the source and apply the procedure to another dataset. A numerical result requires an applicable executable method and its output. [Instrument example](../../gx-h/plugins/installed/org.gx.percentile-comparability/1.0.0/skill.json)
+
+A researcher can also distill a procedure during a Run. Search the current catalog first. Read the relevant original segment with `gx_read_source`, then submit its exact quote, citation, versioned reference, procedure, input and output roles, and limitations with `gx_propose_knowledge_skill`. GX returns a proposal reference and package digest. An eligible researcher can retrieve that draft using `gx_query_catalog(kind="skill", reference=proposal_ref)`. Separate drafts with the same name remain individually addressable.
+
+To release a proposal from a redistributable source, a local project-authorized operator can inspect the card, verify the original citation and license, then use the existing installer. It reads the original state without opening a new research turn.
+
+```sh
+bin/gx-p0 plugin digest --state "$RUN_STATE" --proposal "$PROPOSAL_REF"
+bin/gx-p0 plugin install --state "$RUN_STATE" --proposal "$PROPOSAL_REF" --sha256 "$PACKAGE_SHA256"
+bin/gx-p0 plugin verify "$EXACT_PROVIDER"
+```
+
+An installed proposal becomes discoverable in other projects. Unreleased cards follow the original source audience and the researcher's communication scope. Branch-private material stays within its branch. An isolated researcher retains their draft during the active independent assessment. A changed procedure for an already installed package requires a new version.

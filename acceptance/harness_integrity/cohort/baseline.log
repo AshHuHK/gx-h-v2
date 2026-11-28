@@ -1,0 +1,7 @@
+Traceback (most recent call last):
+  File "<stdin>", line 12, in <module>
+  File "/tmp/gx-cohort-706b50a/acceptance/v62a/interleavings_fixture.py", line 90, in __enter__
+    self._start_goal()
+  File "/tmp/gx-cohort-706b50a/acceptance/harness_refactor/modules/research_study.py", line 28, in _start_goal
+    raise AssertionError(f"research failed ({result.returncode}): {result.stderr} {result.stdout}")
+AssertionError: research failed (1): SchemaInvalid: SCHEMA_INVALID: Requested Goal provider unavailable: org.gx.candidate-cohort@1.0.0: no operator-approved installation

@@ -1113,6 +1113,108 @@
           "additionalProperties": false
         }
       },
+      "gx_propose_knowledge_skill": {
+        "type": "function",
+        "name": "gx_propose_knowledge_skill",
+        "description": "Propose a reusable data-only knowledge Skill grounded in an original passage read by this assignment. The proposal is visible to eligible readers in this Run. A local operator may install the exact package for other projects.",
+        "inputSchema": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "source_ref",
+            "segment_id",
+            "quote",
+            "origin",
+            "reference",
+            "category",
+            "title",
+            "purpose",
+            "limitations",
+            "inputs",
+            "outputs",
+            "instructions"
+          ],
+          "properties": {
+            "source_ref": {
+              "type": "string",
+              "minLength": 1
+            },
+            "segment_id": {
+              "type": "string",
+              "minLength": 1
+            },
+            "quote": {
+              "type": "string",
+              "minLength": 1,
+              "description": "Verbatim text in a named segment you have read with gx_read_source under this assignment."
+            },
+            "origin": {
+              "type": "string",
+              "minLength": 1,
+              "description": "Public source citation or project document name. GX binds the actual visible source version and passage."
+            },
+            "locator": {
+              "type": "string",
+              "minLength": 1,
+              "description": "Optional publication section or contextual locator. GX automatically includes the registered segment locator."
+            },
+            "reference": {
+              "type": "string",
+              "minLength": 1,
+              "description": "Reusable skill ID and version, e.g. instrument-clock-audit@1."
+            },
+            "category": {
+              "type": "string",
+              "minLength": 1
+            },
+            "title": {
+              "type": "string",
+              "minLength": 1
+            },
+            "purpose": {
+              "type": "string",
+              "minLength": 1
+            },
+            "limitations": {
+              "type": "string",
+              "minLength": 1
+            },
+            "inputs": {
+              "type": "array",
+              "items": {
+                "type": "string",
+                "minLength": 1
+              }
+            },
+            "outputs": {
+              "type": "array",
+              "items": {
+                "type": "string",
+                "minLength": 1
+              }
+            },
+            "instructions": {
+              "type": "array",
+              "items": {
+                "type": "string",
+                "minLength": 1
+              }
+            },
+            "aliases": {
+              "type": "array",
+              "items": {
+                "type": "string",
+                "minLength": 1
+              }
+            },
+            "char_start": {
+              "type": "integer",
+              "minimum": 0,
+              "description": "Unicode character offset from the start of this segment when the quoted text repeats."
+            }
+          }
+        }
+      },
       "gx_extract_evidence": {
         "type": "function",
         "name": "gx_extract_evidence",

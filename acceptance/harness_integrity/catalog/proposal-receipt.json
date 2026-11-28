@@ -1,0 +1,33 @@
+{
+  "transport": "controlled native callbacks",
+  "author_run": "gxr_01m8gwmnggmvq4n11j",
+  "author_scope": "module:module_577453afa8e6a493258e350d80521a65",
+  "unreleased_run": "gxr_01m8gwmnv6mftqsj65",
+  "successor_run": "gxr_01m8gwmp67d9mk51bv",
+  "source_ref": "gxa_01m8gwmngttd75mhhc",
+  "segment_id": "p4",
+  "quote": "If True, then allow the input array `a` to be modified",
+  "proposal": {
+    "proposal_ref": "gxa_01m8gwmnmg8dtg3egm",
+    "reference": "percentile-input-preservation@1",
+    "provider": "org.gx.knowledge.percentile-input-preservation@1.0.0",
+    "sha256": "a65909c3bd250a56d5035dd8cfbc8760e3fe1a39631cd4e4f52e0810b7f34645",
+    "visibility": "source_scoped",
+    "execution_granted": false
+  },
+  "installed": {
+    "id": "org.gx.knowledge.percentile-input-preservation",
+    "version": "1.0.0",
+    "path": "org.gx.knowledge.percentile-input-preservation/1.0.0",
+    "sha256": "a65909c3bd250a56d5035dd8cfbc8760e3fe1a39631cd4e4f52e0810b7f34645"
+  },
+  "successor_report_ref": "gxa_c2efadac4b0a6a8f0ac9cb8baceee7f3dd236b37e7c34e25810d71487025c3e2",
+  "lead_wake_event": 38,
+  "successor_status": "available",
+  "execution_granted": false,
+  "jobs_by_run": [
+    0,
+    0,
+    0
+  ]
+}

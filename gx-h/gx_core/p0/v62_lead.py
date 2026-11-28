@@ -143,6 +143,9 @@ def deliver(conn, brief, limit):
         packet["explicit_module_calls"] = True
     if brief.get("ad_hoc_delegation"):
         packet["ad_hoc_delegation"] = True
+    if "pi_quantity_scope" in brief:
+        scope = brief["pi_quantity_scope"]
+        packet["pi_quantity_scope"] = {"status": scope["status"], "binding_count": len(scope["bindings"])}
     if "pi_method_scope" in brief:
         scope = brief["pi_method_scope"]
         packet["pi_method_scope"] = {k:scope[k] for k in ("status","collections") if k in scope}

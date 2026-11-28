@@ -1,0 +1,35 @@
+test_directed_material_keeps_knowledge_in_its_granted_scope (acceptance.harness_integrity.catalog.test_proposal.Proposal.test_directed_material_keeps_knowledge_in_its_granted_scope) ... ERROR
+test_specialist_proposal_and_operator_release_to_successor (acceptance.harness_integrity.catalog.test_proposal.Proposal.test_specialist_proposal_and_operator_release_to_successor) ... ERROR
+
+======================================================================
+ERROR: test_directed_material_keeps_knowledge_in_its_granted_scope (acceptance.harness_integrity.catalog.test_proposal.Proposal.test_directed_material_keeps_knowledge_in_its_granted_scope)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/tmp/gx-catalog-skills-706/acceptance/harness_integrity/catalog/test_proposal.py", line 161, in test_directed_material_keeps_knowledge_in_its_granted_scope
+    result = s.call(reader, "gx_propose_knowledge_skill", args, "propose-private")
+             ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/tmp/gx-catalog-skills-706/acceptance/v62a/interleavings_fixture.py", line 198, in call
+    reply = self.roots._call(payload)
+            ^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/tmp/gx-catalog-skills-706/gx-h/gx_core/p0/roots.py", line 1219, in _call
+    raise ScopeDenied("this root does not expose that tool")
+gx_core.errors.ScopeDenied: SCOPE_DENIED: this root does not expose that tool
+
+======================================================================
+ERROR: test_specialist_proposal_and_operator_release_to_successor (acceptance.harness_integrity.catalog.test_proposal.Proposal.test_specialist_proposal_and_operator_release_to_successor)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/tmp/gx-catalog-skills-706/acceptance/harness_integrity/catalog/test_proposal.py", line 101, in test_specialist_proposal_and_operator_release_to_successor
+    result = s.call(worker, "gx_propose_knowledge_skill", arguments, "propose")
+             ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/tmp/gx-catalog-skills-706/acceptance/v62a/interleavings_fixture.py", line 198, in call
+    reply = self.roots._call(payload)
+            ^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/tmp/gx-catalog-skills-706/gx-h/gx_core/p0/roots.py", line 1219, in _call
+    raise ScopeDenied("this root does not expose that tool")
+gx_core.errors.ScopeDenied: SCOPE_DENIED: this root does not expose that tool
+
+----------------------------------------------------------------------
+Ran 2 tests in 0.980s
+
+FAILED (errors=2)

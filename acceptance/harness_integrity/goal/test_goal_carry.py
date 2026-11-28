@@ -145,7 +145,13 @@ class GoalCarry(unittest.TestCase):
 
     @unittest.skipUnless(os.getenv("GX_PREVIOUS_HARNESS_PRODUCT"), "supply a gx.harness/2 release")
     def test_closed_v2_policy_history_is_identical_after_current_status(self):
-        previous = Path(os.environ["GX_PREVIOUS_HARNESS_PRODUCT"]).resolve()
+        self.check_closed_history(Path(os.environ["GX_PREVIOUS_HARNESS_PRODUCT"]).resolve(), "gx.harness/2")
+
+    @unittest.skipUnless(os.getenv("GX_PREVIOUS_HARNESS_V3_PRODUCT"), "supply the original gx.harness/3 release")
+    def test_closed_v3_policy_history_is_identical_after_current_status(self):
+        self.check_closed_history(Path(os.environ["GX_PREVIOUS_HARNESS_V3_PRODUCT"]).resolve(), "gx.harness/3")
+
+    def check_closed_history(self, previous, policy):
         install = self.work / "installation"
         run = self.work / "study"
         fixture_files = ("acceptance/harness_refactor/closing/test_closeout.py", "acceptance/v622/test_close.py",
@@ -175,14 +181,15 @@ from acceptance.harness_refactor.closing.test_closeout import Study, insufficien
 from acceptance.v621.test_goal_versions import GoalVersions
 with Study(Path(sys.argv[1]), spec_updates={
         "closing_terms":{"core_materials":[{"role":"local_pair"}]}}) as study:
-    assert study.brief(study.lead)["harness_policy"] == "gx.harness/2"
+    assert study.brief(study.lead)["harness_policy"] == sys.argv[2]
+    assert "pi_quantity_scope" not in study.brief(study.lead)
     GoalVersions().change_goal(study)
     actor = study.next_actor("run")
     assert "decision_ref" in study.call(actor, "gx_decide_revision", insufficient(), "legacy-close")
     study.advance()
     assert study.rows("SELECT status FROM v6_goals") == [{"status":"CLOSED"}]
 """
-        previous_run = subprocess.run([sys.executable, "-B", "-c", code, str(run)],
+        previous_run = subprocess.run([sys.executable, "-B", "-c", code, str(run), policy],
                                       cwd=install, env=env, capture_output=True, text=True, timeout=60)
         self.assertEqual(previous_run.returncode, 0, previous_run.stderr)
 

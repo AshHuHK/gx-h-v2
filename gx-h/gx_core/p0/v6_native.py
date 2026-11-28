@@ -367,6 +367,7 @@ def saved_result(receipt, turn, request_sha):
 @registry.native_goal_tool(v62_native.CANCEL)
 @registry.native_goal_tool("gx_select_capability")
 @registry.native_goal_tool(v62_native.QUERY)
+@registry.native_goal_tool(v62_native.PROPOSE_SKILL)
 @registry.native_goal_tool(DECIDE)
 @registry.native_goal_tool(STAGE)
 @registry.native_goal_tool(DELEGATE)
@@ -424,7 +425,7 @@ def _call(roots, p, original=None):
         row = require_binding(roots.conn, roots.run_id, thread)
     if receipt:
         packet = brief(row)
-        if tool in v62_native.SOURCE_TOOLS:
+        if tool in v62_native.SOURCE_TOOLS or tool == v62_native.PROPOSE_SKILL:
             v62_native.authorize_source(roots, row, p)
         elif v62_native.module_scope(packet):
             v62_native.authorize_read(roots.conn, row, packet, tool, turn)
@@ -437,10 +438,10 @@ def _call(roots, p, original=None):
                     thread_id=thread, turn_id=turn, call_id=call_id)
     if roots.conn.in_transaction:
         raise RuntimeError("Prepare scientific decisions outside the GX writer")
-    if tool in (v6_recipes.SAVE, v6_recipes.INSTANTIATE, v6_recipes.WATCH, v62_native.OPEN, v62_native.REPORT, v62_native.CANCEL, v62_native.QUERY):
+    if tool in (v6_recipes.SAVE, v6_recipes.INSTANTIATE, v6_recipes.WATCH, v62_native.OPEN, v62_native.REPORT, v62_native.CANCEL, v62_native.QUERY, v62_native.PROPOSE_SKILL):
         spec = (v62_native.evidence_tool(tool, brief(row).get("evidence_policy"))
                 if tool == v62_native.REPORT else contracts.native_goal_tool_spec(tool))
-        if tool == v62_native.QUERY and "pi_method_scope" in args:
+        if tool == v62_native.QUERY and {"pi_method_scope", "pi_quantities"}.intersection(args):
             if brief(row).get("scope") != "run":
                 raise ScopeDenied("Only the Run Lead interprets the PI method scope")
             spec = v62_native.query_tool(brief(row))
@@ -532,7 +533,7 @@ def _call(roots, p, original=None):
         task = roots.conn.execute("SELECT context_ref FROM v6_decision_tasks WHERE task_id=?", (row["task_id"],)).fetchone()
         answer = v6_claims.stage(roots.conn, **identity, context_ref=task[0], payload=args,
                                  allowed_refs=task_refs(roots.conn, row))
-    elif tool not in (v62_native.CANCEL, v62_native.QUERY, "gx_select_capability") and tool not in v62_native.SOURCE_TOOLS:
+    elif tool not in (v62_native.CANCEL, v62_native.QUERY, v62_native.PROPOSE_SKILL, "gx_select_capability") and tool not in v62_native.SOURCE_TOOLS:
         task = roots.conn.execute("SELECT context_ref FROM v6_decision_tasks WHERE task_id=?", (row["task_id"],)).fetchone()
         answer = v6_method_context.call_tool(roots.conn, tool, args, context_ref=task[0], **identity)
 
@@ -611,11 +612,21 @@ def _call(roots, p, original=None):
                     v6_decisions.authority(roots.conn, **{k: v for k, v in identity.items() if k != "call_id"})
                     pi_method_scope.record(roots.conn, packet, args["pi_method_scope"], identity)
                     args = {k: v for k, v in args.items() if k != "pi_method_scope"}
+                quantity_scope = None
+                if "pi_quantities" in args or (overview and packet.get("pi_quantity_scope", {}).get("status") == "pending"):
+                    if not overview or packet.get("scope") != "run":
+                        raise ScopeDenied("Bind PI quantities in the Run Lead's catalog overview.")
+                    from . import pi_quantities
+                    _, task, _, _ = v6_decisions.authority(roots.conn, **{k:v for k,v in identity.items() if k != "call_id"})
+                    quantity_scope = pi_quantities.record(roots.conn, task, identity, args.get("pi_quantities", []))
+                    args = {k:v for k,v in args.items() if k != "pi_quantities"}
                 def query(arguments):
                     return v62_catalog.query(roots.conn, roots.run_id, packet, arguments)
                 answer = (v62_native.perform_read(roots, row, p, packet, query)
                           if v62_native.module_scope(packet) else
                           catalog_survey.lead_query(roots.conn, packet, args, identity, query))
+                if quantity_scope is not None:
+                    answer["pi_quantity_scope"] = quantity_scope
                 if packet.get("pi_method_scope") and packet.get("scope") == "run":
                     answer["pi_method_scope"] = pi_method_scope.description(roots.conn, roots.run_id)
                 if (packet.get("scope") == "run" and
@@ -623,6 +634,10 @@ def _call(roots, p, original=None):
                         and answer.get("status") != "reference_only"):
                     card = v62_catalog._public_card(answer["spec"], metric_contract=True)
                     answer["source_ref"] = v62_native.publish_method_card(roots, row, card)
+            elif tool == v62_native.PROPOSE_SKILL:
+                from . import knowledge_skills
+                v62_native.authorize_source(roots, row, p)
+                answer = knowledge_skills.propose(roots, row, brief(row), args, p)
             elif tool in v62_native.SOURCE_TOOLS:
                 answer = v62_native.perform_source(roots, row, p)
             elif tool == DELEGATE:

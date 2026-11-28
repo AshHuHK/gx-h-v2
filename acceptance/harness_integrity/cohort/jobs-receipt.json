@@ -1,0 +1,464 @@
+{
+  "run_id": "gxr_01m8gwsbyrcvfefn0a",
+  "transport": "controlled native callbacks",
+  "jobs": {
+    "alpha": {
+      "artifact_ref": "gxa_01m8gwschn4schvj0c",
+      "sha256": "3409d55413defd84db48aaa3dd08febcb270b794aa3c180b9ebda28088f9d4c7",
+      "output_name": "cohort-batch.json",
+      "kind": "candidate_cohort",
+      "nature": "analysis",
+      "job_id": "gxj_01m8gwsc6abhpvr92z",
+      "source_inputs": [
+        {
+          "artifact_ref": "gxa_01m8gwsbz2g1gs6z40",
+          "bytes": 1007,
+          "role": "records",
+          "sha256": "fb6d8dca925af5d3a444aa9814a29d5269bcf438e2cf217176da037de20b8541"
+        }
+      ]
+    },
+    "beta": {
+      "artifact_ref": "gxa_01m8gwscpe20yyfw11",
+      "sha256": "3f30e95071d215b18fbde9057fcfd7294d15a444bcb7d7cfd03c7df3ca2170dd",
+      "output_name": "cohort-batch.json",
+      "kind": "candidate_cohort",
+      "nature": "analysis",
+      "job_id": "gxj_01m8gwscan5m9j79t2",
+      "source_inputs": [
+        {
+          "artifact_ref": "gxa_01m8gwsbz5ngcr8kva",
+          "bytes": 705,
+          "role": "records",
+          "sha256": "f5ac304e0121d3a67c049b49348b39a0ed3aafe9e97100649d1c3712f6fecf3e"
+        }
+      ]
+    }
+  },
+  "report": {
+    "schema": "gx.candidate-cohort-report/1",
+    "run_id": "gxr_01m8gwsbyrcvfefn0a",
+    "batches": [
+      {
+        "artifact_ref": "gxa_01m8gwschn4schvj0c",
+        "output_name": "cohort-batch.json",
+        "sha256": "3409d55413defd84db48aaa3dd08febcb270b794aa3c180b9ebda28088f9d4c7",
+        "source_inputs": [
+          {
+            "artifact_ref": "gxa_01m8gwsbz2g1gs6z40",
+            "bytes": 1007,
+            "role": "records",
+            "sha256": "fb6d8dca925af5d3a444aa9814a29d5269bcf438e2cf217176da037de20b8541"
+          }
+        ],
+        "job_id": "gxj_01m8gwsc6abhpvr92z",
+        "route": "alpha",
+        "stage": "first",
+        "capability": {
+          "id": "candidate-cohort",
+          "sha256": "b907824bbc1e779bd972577663aaec6c5affad83ae46195d7b5d45a44aa0ce71",
+          "version": "1"
+        },
+        "owner": {
+          "attempt_id": "v6.node:c3d04f6491f0bddde12c4d00e9f74e67147e952a7c67fa7fd85516724f828a07",
+          "branch_id": "branch_d8c824c9b470901cee6461cdbf488c2c",
+          "decision_ref": "gxa_fa8e563e6326d7090f06445d78503f1eacea1e3a6fc841b08a7221a9b6a27541",
+          "exec_key": "d60d878888795e0fbb63d65660574e1edabd8ac1ef6d9eb883729bfa89c11221",
+          "kind": "graph_node",
+          "node_id": "node_63e284ae3dbd921b48f7312cbc2b8e58",
+          "operation_key": "v6.node:c3d04f6491f0bddde12c4d00e9f74e67147e952a7c67fa7fd85516724f828a07",
+          "plan_key": "6c0c6b0890678e4f1bdc674501419909df799cf2134d56a83575793a0018290f",
+          "task_id": null,
+          "workflow_id": "gx.v6.instance",
+          "workflow_version": "1"
+        },
+        "record_count": 3
+      },
+      {
+        "artifact_ref": "gxa_01m8gwscpe20yyfw11",
+        "output_name": "cohort-batch.json",
+        "sha256": "3f30e95071d215b18fbde9057fcfd7294d15a444bcb7d7cfd03c7df3ca2170dd",
+        "source_inputs": [
+          {
+            "artifact_ref": "gxa_01m8gwsbz5ngcr8kva",
+            "bytes": 705,
+            "role": "records",
+            "sha256": "f5ac304e0121d3a67c049b49348b39a0ed3aafe9e97100649d1c3712f6fecf3e"
+          }
+        ],
+        "job_id": "gxj_01m8gwscan5m9j79t2",
+        "route": "beta",
+        "stage": "second",
+        "capability": {
+          "id": "candidate-cohort",
+          "sha256": "b907824bbc1e779bd972577663aaec6c5affad83ae46195d7b5d45a44aa0ce71",
+          "version": "1"
+        },
+        "owner": {
+          "attempt_id": "v6.node:52998ef83b5e665568b74f908015e992d5b718448d8ee0c5141ad17ddc239656",
+          "branch_id": "branch_d8c824c9b470901cee6461cdbf488c2c",
+          "decision_ref": "gxa_fa8e563e6326d7090f06445d78503f1eacea1e3a6fc841b08a7221a9b6a27541",
+          "exec_key": "02f492c1c000247e5d543f1cf55dfb5f39de08dc4e77904159e2ff2e3dfd3576",
+          "kind": "graph_node",
+          "node_id": "node_4465bc7529a53ea81b7ba645e0a3f14e",
+          "operation_key": "v6.node:52998ef83b5e665568b74f908015e992d5b718448d8ee0c5141ad17ddc239656",
+          "plan_key": "508d7265caa0b513927eff8e77ec02d55e0ea64962e8f47cead4af7c958ba686",
+          "task_id": null,
+          "workflow_id": "gx.v6.instance",
+          "workflow_version": "1"
+        },
+        "record_count": 2
+      }
+    ],
+    "failed_jobs": [],
+    "distinct_members": 3,
+    "technical_status": {
+      "succeeded": 3,
+      "failed": 1,
+      "not_run": 0
+    },
+    "scientific_status": {
+      "positive": 1,
+      "negative": 2,
+      "inconclusive": 0,
+      "unassessed": 1
+    },
+    "stages": {
+      "first": {
+        "distinct_members": 2,
+        "technical_status": {
+          "succeeded": 2,
+          "failed": 0,
+          "not_run": 0
+        },
+        "scientific_status": {
+          "positive": 1,
+          "negative": 1,
+          "inconclusive": 0,
+          "unassessed": 0
+        }
+      },
+      "second": {
+        "distinct_members": 2,
+        "technical_status": {
+          "succeeded": 1,
+          "failed": 1,
+          "not_run": 0
+        },
+        "scientific_status": {
+          "positive": 0,
+          "negative": 1,
+          "inconclusive": 0,
+          "unassessed": 1
+        }
+      }
+    },
+    "routes": {
+      "alpha": {
+        "distinct_members": 2,
+        "technical_status": {
+          "succeeded": 2,
+          "failed": 0,
+          "not_run": 0
+        },
+        "scientific_status": {
+          "positive": 1,
+          "negative": 1,
+          "inconclusive": 0,
+          "unassessed": 0
+        }
+      },
+      "beta": {
+        "distinct_members": 2,
+        "technical_status": {
+          "succeeded": 1,
+          "failed": 1,
+          "not_run": 0
+        },
+        "scientific_status": {
+          "positive": 0,
+          "negative": 1,
+          "inconclusive": 0,
+          "unassessed": 1
+        }
+      }
+    },
+    "intersection": {
+      "stages": [
+        "first",
+        "second"
+      ],
+      "distinct_members": 1
+    },
+    "members": [
+      {
+        "member_key": "15f6317ada23482ae3ac3b78d4713f7491958b755b1a4b8cb73ed327bcf25db1",
+        "member": {
+          "monomers": [
+            {
+              "symbol": "label-10.0",
+              "stereochemistry": "a",
+              "modifications": []
+            },
+            {
+              "symbol": "label-20.0",
+              "stereochemistry": "a",
+              "modifications": []
+            },
+            {
+              "symbol": "label-30.0",
+              "stereochemistry": "a",
+              "modifications": []
+            }
+          ],
+          "closure": {
+            "kind": "head_tail"
+          }
+        },
+        "provenance": [
+          {
+            "artifact_ref": "gxa_01m8gwschn4schvj0c",
+            "output_name": "cohort-batch.json",
+            "sha256": "3409d55413defd84db48aaa3dd08febcb270b794aa3c180b9ebda28088f9d4c7",
+            "source_inputs": [
+              {
+                "artifact_ref": "gxa_01m8gwsbz2g1gs6z40",
+                "bytes": 1007,
+                "role": "records",
+                "sha256": "fb6d8dca925af5d3a444aa9814a29d5269bcf438e2cf217176da037de20b8541"
+              }
+            ],
+            "job_id": "gxj_01m8gwsc6abhpvr92z",
+            "route": "alpha",
+            "stage": "first",
+            "capability": {
+              "id": "candidate-cohort",
+              "sha256": "b907824bbc1e779bd972577663aaec6c5affad83ae46195d7b5d45a44aa0ce71",
+              "version": "1"
+            },
+            "owner": {
+              "attempt_id": "v6.node:c3d04f6491f0bddde12c4d00e9f74e67147e952a7c67fa7fd85516724f828a07",
+              "branch_id": "branch_d8c824c9b470901cee6461cdbf488c2c",
+              "decision_ref": "gxa_fa8e563e6326d7090f06445d78503f1eacea1e3a6fc841b08a7221a9b6a27541",
+              "exec_key": "d60d878888795e0fbb63d65660574e1edabd8ac1ef6d9eb883729bfa89c11221",
+              "kind": "graph_node",
+              "node_id": "node_63e284ae3dbd921b48f7312cbc2b8e58",
+              "operation_key": "v6.node:c3d04f6491f0bddde12c4d00e9f74e67147e952a7c67fa7fd85516724f828a07",
+              "plan_key": "6c0c6b0890678e4f1bdc674501419909df799cf2134d56a83575793a0018290f",
+              "task_id": null,
+              "workflow_id": "gx.v6.instance",
+              "workflow_version": "1"
+            },
+            "record_id": "first-original",
+            "technical_status": "succeeded",
+            "scientific_status": "positive"
+          },
+          {
+            "artifact_ref": "gxa_01m8gwschn4schvj0c",
+            "output_name": "cohort-batch.json",
+            "sha256": "3409d55413defd84db48aaa3dd08febcb270b794aa3c180b9ebda28088f9d4c7",
+            "source_inputs": [
+              {
+                "artifact_ref": "gxa_01m8gwsbz2g1gs6z40",
+                "bytes": 1007,
+                "role": "records",
+                "sha256": "fb6d8dca925af5d3a444aa9814a29d5269bcf438e2cf217176da037de20b8541"
+              }
+            ],
+            "job_id": "gxj_01m8gwsc6abhpvr92z",
+            "route": "alpha",
+            "stage": "first",
+            "capability": {
+              "id": "candidate-cohort",
+              "sha256": "b907824bbc1e779bd972577663aaec6c5affad83ae46195d7b5d45a44aa0ce71",
+              "version": "1"
+            },
+            "owner": {
+              "attempt_id": "v6.node:c3d04f6491f0bddde12c4d00e9f74e67147e952a7c67fa7fd85516724f828a07",
+              "branch_id": "branch_d8c824c9b470901cee6461cdbf488c2c",
+              "decision_ref": "gxa_fa8e563e6326d7090f06445d78503f1eacea1e3a6fc841b08a7221a9b6a27541",
+              "exec_key": "d60d878888795e0fbb63d65660574e1edabd8ac1ef6d9eb883729bfa89c11221",
+              "kind": "graph_node",
+              "node_id": "node_63e284ae3dbd921b48f7312cbc2b8e58",
+              "operation_key": "v6.node:c3d04f6491f0bddde12c4d00e9f74e67147e952a7c67fa7fd85516724f828a07",
+              "plan_key": "6c0c6b0890678e4f1bdc674501419909df799cf2134d56a83575793a0018290f",
+              "task_id": null,
+              "workflow_id": "gx.v6.instance",
+              "workflow_version": "1"
+            },
+            "record_id": "first-rotated",
+            "technical_status": "succeeded",
+            "scientific_status": "positive"
+          },
+          {
+            "artifact_ref": "gxa_01m8gwscpe20yyfw11",
+            "output_name": "cohort-batch.json",
+            "sha256": "3f30e95071d215b18fbde9057fcfd7294d15a444bcb7d7cfd03c7df3ca2170dd",
+            "source_inputs": [
+              {
+                "artifact_ref": "gxa_01m8gwsbz5ngcr8kva",
+                "bytes": 705,
+                "role": "records",
+                "sha256": "f5ac304e0121d3a67c049b49348b39a0ed3aafe9e97100649d1c3712f6fecf3e"
+              }
+            ],
+            "job_id": "gxj_01m8gwscan5m9j79t2",
+            "route": "beta",
+            "stage": "second",
+            "capability": {
+              "id": "candidate-cohort",
+              "sha256": "b907824bbc1e779bd972577663aaec6c5affad83ae46195d7b5d45a44aa0ce71",
+              "version": "1"
+            },
+            "owner": {
+              "attempt_id": "v6.node:52998ef83b5e665568b74f908015e992d5b718448d8ee0c5141ad17ddc239656",
+              "branch_id": "branch_d8c824c9b470901cee6461cdbf488c2c",
+              "decision_ref": "gxa_fa8e563e6326d7090f06445d78503f1eacea1e3a6fc841b08a7221a9b6a27541",
+              "exec_key": "02f492c1c000247e5d543f1cf55dfb5f39de08dc4e77904159e2ff2e3dfd3576",
+              "kind": "graph_node",
+              "node_id": "node_4465bc7529a53ea81b7ba645e0a3f14e",
+              "operation_key": "v6.node:52998ef83b5e665568b74f908015e992d5b718448d8ee0c5141ad17ddc239656",
+              "plan_key": "508d7265caa0b513927eff8e77ec02d55e0ea64962e8f47cead4af7c958ba686",
+              "task_id": null,
+              "workflow_id": "gx.v6.instance",
+              "workflow_version": "1"
+            },
+            "record_id": "second-rotated",
+            "technical_status": "failed",
+            "scientific_status": "unassessed"
+          }
+        ]
+      },
+      {
+        "member_key": "df07646dcaed60f6edacae8b4391d78b34e737ee69d09ee2cec48fb08080a1a2",
+        "member": {
+          "monomers": [
+            {
+              "symbol": "label-10.0",
+              "stereochemistry": "a",
+              "modifications": []
+            },
+            {
+              "symbol": "label-20.0",
+              "stereochemistry": "a",
+              "modifications": []
+            },
+            {
+              "symbol": "label-30.0",
+              "stereochemistry": "b",
+              "modifications": []
+            }
+          ],
+          "closure": {
+            "kind": "head_tail"
+          }
+        },
+        "provenance": [
+          {
+            "artifact_ref": "gxa_01m8gwscpe20yyfw11",
+            "output_name": "cohort-batch.json",
+            "sha256": "3f30e95071d215b18fbde9057fcfd7294d15a444bcb7d7cfd03c7df3ca2170dd",
+            "source_inputs": [
+              {
+                "artifact_ref": "gxa_01m8gwsbz5ngcr8kva",
+                "bytes": 705,
+                "role": "records",
+                "sha256": "f5ac304e0121d3a67c049b49348b39a0ed3aafe9e97100649d1c3712f6fecf3e"
+              }
+            ],
+            "job_id": "gxj_01m8gwscan5m9j79t2",
+            "route": "beta",
+            "stage": "second",
+            "capability": {
+              "id": "candidate-cohort",
+              "sha256": "b907824bbc1e779bd972577663aaec6c5affad83ae46195d7b5d45a44aa0ce71",
+              "version": "1"
+            },
+            "owner": {
+              "attempt_id": "v6.node:52998ef83b5e665568b74f908015e992d5b718448d8ee0c5141ad17ddc239656",
+              "branch_id": "branch_d8c824c9b470901cee6461cdbf488c2c",
+              "decision_ref": "gxa_fa8e563e6326d7090f06445d78503f1eacea1e3a6fc841b08a7221a9b6a27541",
+              "exec_key": "02f492c1c000247e5d543f1cf55dfb5f39de08dc4e77904159e2ff2e3dfd3576",
+              "kind": "graph_node",
+              "node_id": "node_4465bc7529a53ea81b7ba645e0a3f14e",
+              "operation_key": "v6.node:52998ef83b5e665568b74f908015e992d5b718448d8ee0c5141ad17ddc239656",
+              "plan_key": "508d7265caa0b513927eff8e77ec02d55e0ea64962e8f47cead4af7c958ba686",
+              "task_id": null,
+              "workflow_id": "gx.v6.instance",
+              "workflow_version": "1"
+            },
+            "record_id": "second-alternate-tag",
+            "technical_status": "succeeded",
+            "scientific_status": "negative"
+          }
+        ]
+      },
+      {
+        "member_key": "f07383d07eda3f63ce918b4fda63a8df08aed8dcb3af12521fa2bbdcace5cc75",
+        "member": {
+          "monomers": [
+            {
+              "symbol": "label-10.0",
+              "stereochemistry": "a",
+              "modifications": []
+            },
+            {
+              "symbol": "label-30.0",
+              "stereochemistry": "a",
+              "modifications": []
+            },
+            {
+              "symbol": "label-20.0",
+              "stereochemistry": "a",
+              "modifications": []
+            }
+          ],
+          "closure": {
+            "kind": "head_tail"
+          }
+        },
+        "provenance": [
+          {
+            "artifact_ref": "gxa_01m8gwschn4schvj0c",
+            "output_name": "cohort-batch.json",
+            "sha256": "3409d55413defd84db48aaa3dd08febcb270b794aa3c180b9ebda28088f9d4c7",
+            "source_inputs": [
+              {
+                "artifact_ref": "gxa_01m8gwsbz2g1gs6z40",
+                "bytes": 1007,
+                "role": "records",
+                "sha256": "fb6d8dca925af5d3a444aa9814a29d5269bcf438e2cf217176da037de20b8541"
+              }
+            ],
+            "job_id": "gxj_01m8gwsc6abhpvr92z",
+            "route": "alpha",
+            "stage": "first",
+            "capability": {
+              "id": "candidate-cohort",
+              "sha256": "b907824bbc1e779bd972577663aaec6c5affad83ae46195d7b5d45a44aa0ce71",
+              "version": "1"
+            },
+            "owner": {
+              "attempt_id": "v6.node:c3d04f6491f0bddde12c4d00e9f74e67147e952a7c67fa7fd85516724f828a07",
+              "branch_id": "branch_d8c824c9b470901cee6461cdbf488c2c",
+              "decision_ref": "gxa_fa8e563e6326d7090f06445d78503f1eacea1e3a6fc841b08a7221a9b6a27541",
+              "exec_key": "d60d878888795e0fbb63d65660574e1edabd8ac1ef6d9eb883729bfa89c11221",
+              "kind": "graph_node",
+              "node_id": "node_63e284ae3dbd921b48f7312cbc2b8e58",
+              "operation_key": "v6.node:c3d04f6491f0bddde12c4d00e9f74e67147e952a7c67fa7fd85516724f828a07",
+              "plan_key": "6c0c6b0890678e4f1bdc674501419909df799cf2134d56a83575793a0018290f",
+              "task_id": null,
+              "workflow_id": "gx.v6.instance",
+              "workflow_version": "1"
+            },
+            "record_id": "first-reverse",
+            "technical_status": "succeeded",
+            "scientific_status": "negative"
+          }
+        ]
+      }
+    ]
+  },
+  "cold_replay_equal": true,
+  "public_cli_equal": true
+}

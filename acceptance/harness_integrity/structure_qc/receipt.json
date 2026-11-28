@@ -1,0 +1,654 @@
+{
+  "source_commit": "87f467faa8ec06e34664f207ac305d0bac400775",
+  "entry": "gx-p0 research \u2192 native scripted decision \u2192 detached CPU Job \u2192 Lead reads named output \u2192 gx-p0 status",
+  "source_inventory": "acceptance/science_capabilities/structure_controls/sources.json",
+  "new_model_calls": 0,
+  "new_gpu_jobs": 0,
+  "jobs": {
+    "6BEN": {
+      "run": "gxr_01m8gwjn3v3dpnmqmr",
+      "job": "gxj_01m8gwjnzg4wftbnw9",
+      "status": "SUCCEEDED",
+      "method": {
+        "id": "deposited-macrocycle-qc",
+        "sha256": "79eebc02f7b670fd23aa6a66c8e9741e125e98e7a3c5d03ba526b47bcb52e900",
+        "version": "1"
+      },
+      "input": [
+        {
+          "artifact_ref": "gxa_01m8gwjn46qmh4gjck",
+          "bytes": 272904,
+          "role": "structure",
+          "sha256": "000c14272535e109760ccd3bdf11bdf1abc33176ee7831d5e5db5ae7d6d017d2"
+        }
+      ],
+      "output": {
+        "artifact_ref": "gxa_01m8gwjpgf5htdyk60",
+        "bytes": 7757,
+        "declaration_name": "qc.json",
+        "kind": "deposited_macrocycle_qc",
+        "nature": "analysis",
+        "output_name": "qc.json",
+        "runner_sha256": "b0e70ea4cf4e926c62324db85e04222c0990a35bb62c0c33fce8eab37ed6d944",
+        "sha256": "b0e70ea4cf4e926c62324db85e04222c0990a35bb62c0c33fce8eab37ed6d944",
+        "source_inputs": [
+          {
+            "artifact_ref": "gxa_01m8gwjn46qmh4gjck",
+            "bytes": 272904,
+            "role": "structure",
+            "sha256": "000c14272535e109760ccd3bdf11bdf1abc33176ee7831d5e5db5ae7d6d017d2"
+          }
+        ],
+        "validated": false
+      },
+      "digest": "bb8b6534c5e05b45b61257b6025a1d5145df28c98066f96dda17388c1c8e4ee3",
+      "operator_status_run": "gxr_01m8gwjn3v3dpnmqmr",
+      "goal_status": "CLOSED",
+      "observed": {
+        "schema": "gx.deposited-macrocycle-qc/1",
+        "entry": "6BEN",
+        "chain": "A",
+        "entity": "1",
+        "input_sha256": "000c14272535e109760ccd3bdf11bdf1abc33176ee7831d5e5db5ae7d6d017d2",
+        "declared_residues": 8,
+        "model_count": 20,
+        "declared_closure": 1,
+        "closure_link_ids": [
+          "covale2"
+        ],
+        "topology": "declared_head_to_tail",
+        "endpoint_mapping": [
+          {
+            "label_asym_id": "A",
+            "label_seq_id": 8,
+            "comp_id": "GLN",
+            "atom_id": "CA"
+          },
+          {
+            "label_asym_id": "A",
+            "label_seq_id": 8,
+            "comp_id": "GLN",
+            "atom_id": "C"
+          },
+          {
+            "label_asym_id": "A",
+            "label_seq_id": 1,
+            "comp_id": "DAR",
+            "atom_id": "N"
+          },
+          {
+            "label_asym_id": "A",
+            "label_seq_id": 1,
+            "comp_id": "DAR",
+            "atom_id": "CA"
+          }
+        ],
+        "residue_chemistry": [
+          {
+            "label_seq_id": 1,
+            "comp_id": "DAR",
+            "type": "D-peptide linking"
+          },
+          {
+            "label_seq_id": 2,
+            "comp_id": "GLN",
+            "type": "L-peptide linking"
+          },
+          {
+            "label_seq_id": 3,
+            "comp_id": "DPR",
+            "type": "D-peptide linking"
+          },
+          {
+            "label_seq_id": 4,
+            "comp_id": "DGN",
+            "type": "D-peptide linking"
+          },
+          {
+            "label_seq_id": 5,
+            "comp_id": "ARG",
+            "type": "L-peptide linking"
+          },
+          {
+            "label_seq_id": 6,
+            "comp_id": "DGL",
+            "type": "D-peptide linking"
+          },
+          {
+            "label_seq_id": 7,
+            "comp_id": "PRO",
+            "type": "L-peptide linking"
+          },
+          {
+            "label_seq_id": 8,
+            "comp_id": "GLN",
+            "type": "L-peptide linking"
+          }
+        ],
+        "models": [
+          {
+            "model": 1,
+            "mapped_endpoint_atoms": 4,
+            "endpoint_atom_denominator": 4,
+            "distance_A": 1.3351404420509458,
+            "ca_c_n_deg": 118.83611025526282,
+            "c_n_ca_deg": 123.38561356363672,
+            "heavy_pairs_lt_2_A": 0,
+            "nonneighbor_heavy_pair_denominator": 1612
+          },
+          {
+            "model": 2,
+            "mapped_endpoint_atoms": 4,
+            "endpoint_atom_denominator": 4,
+            "distance_A": 1.3283753234684836,
+            "ca_c_n_deg": 114.95911945046706,
+            "c_n_ca_deg": 121.12836579727208,
+            "heavy_pairs_lt_2_A": 0,
+            "nonneighbor_heavy_pair_denominator": 1612
+          },
+          {
+            "model": 3,
+            "mapped_endpoint_atoms": 4,
+            "endpoint_atom_denominator": 4,
+            "distance_A": 1.3347879981480204,
+            "ca_c_n_deg": 118.94923467728833,
+            "c_n_ca_deg": 124.86406688960335,
+            "heavy_pairs_lt_2_A": 0,
+            "nonneighbor_heavy_pair_denominator": 1612
+          },
+          {
+            "model": 4,
+            "mapped_endpoint_atoms": 4,
+            "endpoint_atom_denominator": 4,
+            "distance_A": 1.3411181901681897,
+            "ca_c_n_deg": 128.59090485989614,
+            "c_n_ca_deg": 128.53691793914416,
+            "heavy_pairs_lt_2_A": 0,
+            "nonneighbor_heavy_pair_denominator": 1612
+          },
+          {
+            "model": 5,
+            "mapped_endpoint_atoms": 4,
+            "endpoint_atom_denominator": 4,
+            "distance_A": 1.3383665417216608,
+            "ca_c_n_deg": 116.91553623811176,
+            "c_n_ca_deg": 125.44484033814254,
+            "heavy_pairs_lt_2_A": 0,
+            "nonneighbor_heavy_pair_denominator": 1612
+          },
+          {
+            "model": 6,
+            "mapped_endpoint_atoms": 4,
+            "endpoint_atom_denominator": 4,
+            "distance_A": 1.334727687582751,
+            "ca_c_n_deg": 119.83273480530767,
+            "c_n_ca_deg": 129.463353973389,
+            "heavy_pairs_lt_2_A": 0,
+            "nonneighbor_heavy_pair_denominator": 1612
+          },
+          {
+            "model": 7,
+            "mapped_endpoint_atoms": 4,
+            "endpoint_atom_denominator": 4,
+            "distance_A": 1.3371903379848384,
+            "ca_c_n_deg": 121.36605916536188,
+            "c_n_ca_deg": 120.63912322336098,
+            "heavy_pairs_lt_2_A": 0,
+            "nonneighbor_heavy_pair_denominator": 1612
+          },
+          {
+            "model": 8,
+            "mapped_endpoint_atoms": 4,
+            "endpoint_atom_denominator": 4,
+            "distance_A": 1.3392822704717637,
+            "ca_c_n_deg": 118.5723451599854,
+            "c_n_ca_deg": 121.72053344869732,
+            "heavy_pairs_lt_2_A": 0,
+            "nonneighbor_heavy_pair_denominator": 1612
+          },
+          {
+            "model": 9,
+            "mapped_endpoint_atoms": 4,
+            "endpoint_atom_denominator": 4,
+            "distance_A": 1.3338159543205346,
+            "ca_c_n_deg": 117.40130030281361,
+            "c_n_ca_deg": 121.47431116171289,
+            "heavy_pairs_lt_2_A": 0,
+            "nonneighbor_heavy_pair_denominator": 1612
+          },
+          {
+            "model": 10,
+            "mapped_endpoint_atoms": 4,
+            "endpoint_atom_denominator": 4,
+            "distance_A": 1.33354752446248,
+            "ca_c_n_deg": 114.36488317687318,
+            "c_n_ca_deg": 119.8429636638089,
+            "heavy_pairs_lt_2_A": 0,
+            "nonneighbor_heavy_pair_denominator": 1612
+          },
+          {
+            "model": 11,
+            "mapped_endpoint_atoms": 4,
+            "endpoint_atom_denominator": 4,
+            "distance_A": 1.3295762482836375,
+            "ca_c_n_deg": 118.70640222579996,
+            "c_n_ca_deg": 120.81677788588107,
+            "heavy_pairs_lt_2_A": 0,
+            "nonneighbor_heavy_pair_denominator": 1612
+          },
+          {
+            "model": 12,
+            "mapped_endpoint_atoms": 4,
+            "endpoint_atom_denominator": 4,
+            "distance_A": 1.3365728562259513,
+            "ca_c_n_deg": 123.89613168059519,
+            "c_n_ca_deg": 128.0146845243809,
+            "heavy_pairs_lt_2_A": 0,
+            "nonneighbor_heavy_pair_denominator": 1612
+          },
+          {
+            "model": 13,
+            "mapped_endpoint_atoms": 4,
+            "endpoint_atom_denominator": 4,
+            "distance_A": 1.3340153672278277,
+            "ca_c_n_deg": 122.59946571906471,
+            "c_n_ca_deg": 124.05150786435952,
+            "heavy_pairs_lt_2_A": 0,
+            "nonneighbor_heavy_pair_denominator": 1612
+          },
+          {
+            "model": 14,
+            "mapped_endpoint_atoms": 4,
+            "endpoint_atom_denominator": 4,
+            "distance_A": 1.337109195241735,
+            "ca_c_n_deg": 117.49622520279996,
+            "c_n_ca_deg": 125.42994982557394,
+            "heavy_pairs_lt_2_A": 0,
+            "nonneighbor_heavy_pair_denominator": 1612
+          },
+          {
+            "model": 15,
+            "mapped_endpoint_atoms": 4,
+            "endpoint_atom_denominator": 4,
+            "distance_A": 1.3333375416600253,
+            "ca_c_n_deg": 121.92074471818549,
+            "c_n_ca_deg": 124.31424794783764,
+            "heavy_pairs_lt_2_A": 0,
+            "nonneighbor_heavy_pair_denominator": 1612
+          },
+          {
+            "model": 16,
+            "mapped_endpoint_atoms": 4,
+            "endpoint_atom_denominator": 4,
+            "distance_A": 1.3354946649088462,
+            "ca_c_n_deg": 114.60627839304212,
+            "c_n_ca_deg": 124.80273772710534,
+            "heavy_pairs_lt_2_A": 0,
+            "nonneighbor_heavy_pair_denominator": 1612
+          },
+          {
+            "model": 17,
+            "mapped_endpoint_atoms": 4,
+            "endpoint_atom_denominator": 4,
+            "distance_A": 1.3357679439184047,
+            "ca_c_n_deg": 122.48954043018261,
+            "c_n_ca_deg": 120.79875991814703,
+            "heavy_pairs_lt_2_A": 0,
+            "nonneighbor_heavy_pair_denominator": 1612
+          },
+          {
+            "model": 18,
+            "mapped_endpoint_atoms": 4,
+            "endpoint_atom_denominator": 4,
+            "distance_A": 1.3360827070207897,
+            "ca_c_n_deg": 121.12095697894459,
+            "c_n_ca_deg": 120.61413474975988,
+            "heavy_pairs_lt_2_A": 0,
+            "nonneighbor_heavy_pair_denominator": 1612
+          },
+          {
+            "model": 19,
+            "mapped_endpoint_atoms": 4,
+            "endpoint_atom_denominator": 4,
+            "distance_A": 1.3352939751230821,
+            "ca_c_n_deg": 121.21578508030444,
+            "c_n_ca_deg": 122.26051631436805,
+            "heavy_pairs_lt_2_A": 0,
+            "nonneighbor_heavy_pair_denominator": 1612
+          },
+          {
+            "model": 20,
+            "mapped_endpoint_atoms": 4,
+            "endpoint_atom_denominator": 4,
+            "distance_A": 1.3401675268413298,
+            "ca_c_n_deg": 121.81527193736817,
+            "c_n_ca_deg": 127.25954969615576,
+            "heavy_pairs_lt_2_A": 0,
+            "nonneighbor_heavy_pair_denominator": 1612
+          }
+        ],
+        "mapped_models": 20,
+        "model_1_distance_A": 1.3351404420509458
+      },
+      "endpoint_rows": [
+        {
+          "key": "0d6325aa7f59",
+          "id": "declared_closure",
+          "value": "1",
+          "unit": "1"
+        },
+        {
+          "key": "8579c44af7aa",
+          "id": "declared_residues",
+          "value": "8",
+          "unit": "1"
+        },
+        {
+          "key": "d677aaa6eded",
+          "id": "mapped_models",
+          "value": "20",
+          "unit": "1"
+        },
+        {
+          "key": "b6cdbb3604cf",
+          "id": "model_1_distance_A",
+          "value": "1.335 angstrom",
+          "unit": "angstrom"
+        },
+        {
+          "key": "f09a417db128",
+          "id": "model_count",
+          "value": "20",
+          "unit": "1"
+        }
+      ],
+      "lead_decision": "gxa_2fc11171dc8e4e832a270147d92bf211fdc02d8e4da12cce0019e0f0906a037b",
+      "decision_event": 56,
+      "decision_text": "The deposited terminal covalent declaration and mapped terminal atoms support head-to-tail topology in this ensemble.",
+      "cited_metrics": [
+        "gxa_01m8gwjpgf5htdyk60#0d6325aa7f59",
+        "gxa_01m8gwjpgf5htdyk60#d677aaa6eded",
+        "gxa_01m8gwjpgf5htdyk60#b6cdbb3604cf",
+        "gxa_01m8gwjpgf5htdyk60#f09a417db128"
+      ]
+    },
+    "1QYS": {
+      "run": "gxr_01m8gwjr8pj59w62z0",
+      "job": "gxj_01m8gwjrrq8ehbt5p0",
+      "status": "SUCCEEDED",
+      "method": {
+        "id": "deposited-backbone-qc",
+        "sha256": "91091b7ca15cdb023f7a3ee86d983024b5fafdbdc0b3eb683136b422a3846c15",
+        "version": "1"
+      },
+      "input": [
+        {
+          "artifact_ref": "gxa_01m8gwjr91awy260hk",
+          "bytes": 119624,
+          "role": "structure",
+          "sha256": "d66b95ad11410ee8ff8b407abc3ea89c5401825170c9cc519556a382334c81bd"
+        }
+      ],
+      "output": {
+        "artifact_ref": "gxa_01m8gwjsavtns1736w",
+        "bytes": 519,
+        "declaration_name": "qc.json",
+        "kind": "deposited_backbone_qc",
+        "nature": "analysis",
+        "output_name": "qc.json",
+        "runner_sha256": "215f485bea4df800845ecce8a99bb558768a056a1a9a7ec8508d78f2f5b85d88",
+        "sha256": "215f485bea4df800845ecce8a99bb558768a056a1a9a7ec8508d78f2f5b85d88",
+        "source_inputs": [
+          {
+            "artifact_ref": "gxa_01m8gwjr91awy260hk",
+            "bytes": 119624,
+            "role": "structure",
+            "sha256": "d66b95ad11410ee8ff8b407abc3ea89c5401825170c9cc519556a382334c81bd"
+          }
+        ],
+        "validated": false
+      },
+      "digest": "9df54dc63e88936efb534a637140b9beafd631b37f4cd26a8dc1654b0ff57ede",
+      "operator_status_run": "gxr_01m8gwjr8pj59w62z0",
+      "goal_status": "CLOSED",
+      "observed": {
+        "schema": "gx.deposited-backbone-qc/1",
+        "entry": "1QYS",
+        "chain": "A",
+        "entity": "1",
+        "input_sha256": "d66b95ad11410ee8ff8b407abc3ea89c5401825170c9cc519556a382334c81bd",
+        "declared_residues": 106,
+        "model_count": 1,
+        "model": 1,
+        "observed_residues": 92,
+        "ca_count": 92,
+        "complete_backbones": 92,
+        "missing_label_positions": [
+          1,
+          2,
+          95,
+          96,
+          97,
+          98,
+          99,
+          100,
+          101,
+          102,
+          103,
+          104,
+          105,
+          106
+        ],
+        "ca_radius_of_gyration_A": 12.216062231495131
+      },
+      "endpoint_rows": [
+        {
+          "key": "f4b46fc57809",
+          "id": "ca_count",
+          "value": "92",
+          "unit": "1"
+        },
+        {
+          "key": "06690258814d",
+          "id": "ca_radius_of_gyration_A",
+          "value": "12.216 angstrom",
+          "unit": "angstrom"
+        },
+        {
+          "key": "deef367f2c89",
+          "id": "complete_backbones",
+          "value": "92",
+          "unit": "1"
+        },
+        {
+          "key": "ed8af59a019f",
+          "id": "coordinate_coverage",
+          "value": "92/106 (0.8679)",
+          "unit": "1"
+        },
+        {
+          "key": "6fd3d66fda41",
+          "id": "declared_residues",
+          "value": "106",
+          "unit": "1"
+        },
+        {
+          "key": "327281e7b2e4",
+          "id": "observed_residues",
+          "value": "92",
+          "unit": "1"
+        }
+      ],
+      "lead_decision": "gxa_2e203035b2921fd970dbb14cd5d10cc7a2f18862c2d4cd8443221620ab88a625",
+      "decision_event": 56,
+      "decision_text": "The observed backbone covers the resolved internal segment. The terminal separation is unavailable.",
+      "cited_metrics": [
+        "gxa_01m8gwjsavtns1736w#f4b46fc57809",
+        "gxa_01m8gwjsavtns1736w#deef367f2c89",
+        "gxa_01m8gwjsavtns1736w#6fd3d66fda41"
+      ]
+    }
+  },
+  "independent": {
+    "6BEN": {
+      "chain": "A",
+      "deposited_positions": 8,
+      "models": 20,
+      "sha256": {
+        "pdb": "52c08c7d012e44060b65d18dfaf3c784265fcdb26574ea63e72d64dfb203bb69",
+        "cif": "000c14272535e109760ccd3bdf11bdf1abc33176ee7831d5e5db5ae7d6d017d2"
+      },
+      "declared_terminal_link": true,
+      "deposited_connection_ids": [
+        "covale2"
+      ],
+      "link_record_count": 7,
+      "observed_calpha_per_model": [
+        8,
+        8,
+        8,
+        8,
+        8,
+        8,
+        8,
+        8,
+        8,
+        8,
+        8,
+        8,
+        8,
+        8,
+        8,
+        8,
+        8,
+        8,
+        8,
+        8
+      ],
+      "terminal_distances_A": [
+        1.3351404420509458,
+        1.3283753234684836,
+        1.3347879981480204,
+        1.3411181901681897,
+        1.3383665417216608,
+        1.334727687582751,
+        1.3371903379848384,
+        1.3392822704717637,
+        1.3338159543205346,
+        1.33354752446248,
+        1.3295762482836375,
+        1.3365728562259513,
+        1.3340153672278277,
+        1.337109195241735,
+        1.3333375416600253,
+        1.3354946649088462,
+        1.3357679439184047,
+        1.3360827070207897,
+        1.3352939751230821,
+        1.3401675268413298
+      ],
+      "missing_calpha_positions": [
+        [],
+        [],
+        [],
+        [],
+        [],
+        [],
+        [],
+        [],
+        [],
+        [],
+        [],
+        [],
+        [],
+        [],
+        [],
+        [],
+        [],
+        [],
+        [],
+        []
+      ],
+      "pdb_model_1_terminal_coordinates_A": {
+        "A:DAR:1:N": [
+          24.18,
+          38.04,
+          24.8
+        ],
+        "A:GLN:8:C": [
+          24.29,
+          38.0,
+          26.13
+        ]
+      },
+      "terminal_models_measurable": 20
+    },
+    "1QYS": {
+      "chain": "A",
+      "deposited_positions": 106,
+      "models": 1,
+      "sha256": {
+        "pdb": "ac8fe04512d809dd11815493548ccb28bff3edaa52d1e14385a12cc3dc01d3fc",
+        "cif": "d66b95ad11410ee8ff8b407abc3ea89c5401825170c9cc519556a382334c81bd"
+      },
+      "declared_terminal_link": false,
+      "deposited_connection_ids": [],
+      "link_record_count": 2,
+      "observed_calpha_per_model": [
+        92
+      ],
+      "terminal_distances_A": [
+        null
+      ],
+      "missing_calpha_positions": [
+        [
+          1,
+          2,
+          95,
+          96,
+          97,
+          98,
+          99,
+          100,
+          101,
+          102,
+          103,
+          104,
+          105,
+          106
+        ]
+      ],
+      "pdb_model_1_terminal_coordinates_A": null,
+      "terminal_models_measurable": 0,
+      "archived_prediction": {
+        "method": "fixed published Top7 canonical sequence control; AlphaFold 3 forward inference",
+        "input_sha256": "12e199f65fa119dd141a674ab5881581964c267ff2c7b7770be2ebbefe52bfcf",
+        "prediction_sha256": "4a58d000840ba6e3a1fb46260677feb23379ca7badb1a8a2fd586403497ee448",
+        "answer_source_sha256": "ac8fe04512d809dd11815493548ccb28bff3edaa52d1e14385a12cc3dc01d3fc",
+        "declared_residues": 106,
+        "predicted_positions": [
+          1,
+          92
+        ],
+        "reference_positions": [
+          3,
+          94
+        ],
+        "selenomet_at_experimental_37": "represented by canonical methionine in prediction",
+        "matched_calpha_atoms": 92,
+        "reference_coordinate_fraction": 0.8679245283018868,
+        "mean_calpha_plddt": 88.41923913043479,
+        "rmsd_A_svd": 1.0118755363071599,
+        "rmsd_A_quaternion": 1.0118755363071723,
+        "recalculation_difference_A": 1.2434497875801753e-14,
+        "recalculation_tolerance_A": 1e-06,
+        "historical_positive_reference_cutoffs": {
+          "maximum_rmsd_A": 2,
+          "minimum_mean_calpha_plddt": 80
+        },
+        "meets_reference_cutoffs": true,
+        "scope": "Single known 2003 deposition. Training familiarity is possible; no novel sequences or generalization tested."
+      }
+    }
+  }
+}

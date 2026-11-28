@@ -1,0 +1,22 @@
+{
+  "6BEN": {
+    "run": "gxr_01m8gwgjkmwrmjc8v0",
+    "job": "gxj_01m8gwgkg120ycfte5",
+    "goal_status": "CLOSED",
+    "lead_decision": "gxa_a1453bffad4cd5f066c023275aa5db450734e2ac8cab4c29adf16a8699d9ed33",
+    "decision_event": 56,
+    "output_sha256": "b0e70ea4cf4e926c62324db85e04222c0990a35bb62c0c33fce8eab37ed6d944",
+    "repeat_job": "gxj_01m8gwjnzg4wftbnw9",
+    "repeat_output_sha256": "b0e70ea4cf4e926c62324db85e04222c0990a35bb62c0c33fce8eab37ed6d944"
+  },
+  "1QYS": {
+    "run": "gxr_01m8gwgnpnfea8ccfa",
+    "job": "gxj_01m8gwgp5t1ca64h9x",
+    "goal_status": "CLOSED",
+    "lead_decision": "gxa_66595e231de57dd5f15a3c5a978cc37c45946e54066decf8cbe62f6b676ba1f6",
+    "decision_event": 56,
+    "output_sha256": "215f485bea4df800845ecce8a99bb558768a056a1a9a7ec8508d78f2f5b85d88",
+    "repeat_job": "gxj_01m8gwjrrq8ehbt5p0",
+    "repeat_output_sha256": "215f485bea4df800845ecce8a99bb558768a056a1a9a7ec8508d78f2f5b85d88"
+  }
+}

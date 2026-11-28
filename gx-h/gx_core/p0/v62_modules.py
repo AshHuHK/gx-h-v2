@@ -427,11 +427,14 @@ def _open_authority(conn, identity, key, digest):
 
 def delegation_options(conn, run_id, declaration):
     """Intersect the template's research methods with frozen site/PI choices and current bans."""
-    from . import capability_views, catalog_index, intent, v62_catalog
+    from . import capability_views, catalog_index, harness_policy, intent, v62_catalog, v62_native
 
     tools = list(declaration["tools"])
     if "gx_read_artifact" in tools and "gx_read_source" not in tools:
         tools.append("gx_read_source")
+    if (v62_native.SKILL_READERS.issubset(tools) and v62_native.PROPOSE_SKILL not in tools
+            and harness_policy.current(conn, run_id)):
+        tools.append(v62_native.PROPOSE_SKILL)
     if "gx_decide_revision" not in tools:
         return tools, {}
     choices = capability_views.active_options(conn, run_id, v62_catalog._inputs(conn, run_id))
@@ -522,6 +525,9 @@ def prepare_open(conn, *, run_id, task_id, lease_id, thread_id, turn_id, call_id
         if not local_choices and "gx_select_capability" in available_tools:
             available_tools.remove("gx_select_capability")
     tools = _list(payload["tools"], "tools") if "tools" in payload else available_tools
+    from . import v62_native
+    if v62_native.PROPOSE_SKILL in tools and not v62_native.SKILL_READERS.issubset(tools):
+        raise ScopeDenied("Delegate gx_read_source and gx_query_catalog with a knowledge Skill proposal")
     if set(tools) - set(available_tools):
         raise ScopeDenied("The delegated module requests a tool outside its declaration")
     if "gx_submit_module_report" not in tools:

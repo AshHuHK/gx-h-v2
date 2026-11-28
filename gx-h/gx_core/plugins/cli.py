@@ -1,7 +1,7 @@
 """Operator commands for locally reviewed GX plugin packages."""
 
 import argparse
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 import fcntl
 import json
 import os
@@ -15,9 +15,12 @@ def add_commands(commands: argparse._SubParsersAction) -> None:
     group = commands.add_parser("plugin", help="Manage installed research plugins")
     actions = group.add_subparsers(dest="action", required=True)
     digest = actions.add_parser("digest", help="Calculate the content digest of a package")
-    digest.add_argument("source", type=Path)
     install = actions.add_parser("install", help="Install a package matching the reviewed digest")
-    install.add_argument("source", type=Path)
+    for action in (digest, install):
+        source = action.add_mutually_exclusive_group(required=True)
+        source.add_argument("source", nargs="?", type=Path, help="Package directory")
+        source.add_argument("--proposal", metavar="REF", help="Run-owned knowledge Skill proposal artifact")
+        action.add_argument("--state", type=Path, help="Existing GX state directory for --proposal")
     install.add_argument("--sha256", required=True)
     actions.add_parser("list", help="List operator-approved install records")
     verify = actions.add_parser("verify", help="Load the exact versions and their dependencies")
@@ -47,10 +50,14 @@ def _write_catalog(path, content):
 
 
 def _install(source, expected, root, catalog_path):
-    from .catalog import digest_files, package_digest, read_package
+    from .catalog import read_package
+    return _install_files(read_package(source), expected, root, catalog_path)
+
+
+def _install_files(files, expected, root, catalog_path):
+    from .catalog import digest_files, package_digest
     from .manifest import parse_manifest
 
-    files = read_package(source)
     digest = digest_files(files)
     if digest != expected:
         raise ValueError(f"reviewed digest mismatch: package digest is {digest}")
@@ -88,6 +95,22 @@ def _install(source, expected, root, catalog_path):
     return {"id": manifest.id, "version": manifest.version, **record}
 
 
+def _package_files(args):
+    from .catalog import read_package
+
+    if args.source is not None:
+        if args.state is not None:
+            raise ValueError("--state is only used with --proposal")
+        return read_package(args.source)
+    if args.state is None:
+        raise ValueError("Supply the proposal's --state directory")
+
+    from ..p0.cli import existing_db
+    from ..p0.knowledge_skills import package_for_operator
+    with closing(existing_db(args.state.expanduser().resolve(), readonly=True)) as conn:
+        return package_for_operator(conn, args.proposal)
+
+
 def run(args):
     from ..p0.operator import authorize_project, local_context
     authorize_project(local_context(None), None)
@@ -95,10 +118,10 @@ def run(args):
     root = config.HARNESS_ROOT / "plugins" / "installed"
     failed = False
     if args.action == "digest":
-        from .catalog import package_digest
-        result = {"sha256": package_digest(args.source)}
+        from .catalog import digest_files
+        result = {"sha256": digest_files(_package_files(args))}
     elif args.action == "install":
-        result = _install(args.source, args.sha256, root, catalog)
+        result = _install_files(_package_files(args), args.sha256, root, catalog)
     elif args.action == "list":
         result = {"plugins": json.loads(catalog.read_bytes()).get("plugins", [])}
     else:

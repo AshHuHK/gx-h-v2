@@ -62,14 +62,18 @@ class Knowledge(unittest.TestCase):
     def test_original_wheel_excerpt(self):
         provenance = json.loads(Path(__file__).with_name("source-receipt.json").read_bytes())
         wheel = Path(os.environ.get("GX_NUMPY_SOURCE_WHEEL", ROOT / "release-assets/python" / provenance["wheel"]))
-        if not wheel.exists() and "GX_NUMPY_SOURCE_WHEEL" not in os.environ:
-            self.skipTest("Full NumPy wheel absent; the installed excerpt is tested independently")
-        self.assertEqual(hashlib.sha256(wheel.read_bytes()).hexdigest(), provenance["wheel_sha256"])
+        if wheel.exists() or "GX_NUMPY_SOURCE_WHEEL" in os.environ:
+            self.assertEqual(hashlib.sha256(wheel.read_bytes()).hexdigest(), provenance["wheel_sha256"])
+            with zipfile.ZipFile(wheel) as archive:
+                member = archive.read(provenance["member"])
+        else:
+            from importlib.metadata import distribution
+            installed = distribution("numpy")
+            self.assertEqual(installed.version, "1.26.4")
+            member = installed.locate_file(provenance["member"]).read_bytes()
+        self.assertEqual(hashlib.sha256(member).hexdigest(), provenance["member_sha256"])
         source = (PACKAGE / "source.txt").read_bytes()
-        with zipfile.ZipFile(wheel) as archive:
-            member = archive.read(provenance["member"])
-            self.assertEqual(hashlib.sha256(member).hexdigest(), provenance["member_sha256"])
-            module = ast.parse(member)
+        module = ast.parse(member)
         percentile = next(n for n in module.body if getattr(n, "name", "") == "percentile")
         self.assertEqual(source, (ast.get_docstring(percentile) + "\n").encode())
         self.assertEqual((percentile.lineno, percentile.end_lineno), (3993, 4284))

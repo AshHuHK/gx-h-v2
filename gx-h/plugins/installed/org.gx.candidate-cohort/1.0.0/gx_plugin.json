@@ -1,0 +1,11 @@
+{
+  "id": "org.gx.candidate-cohort",
+  "version": "1.0.0",
+  "api_version": "1.0",
+  "kind": "bundle",
+  "entrypoint": "plugin:register",
+  "gx_compat": ">=3.0,<4.0",
+  "dependencies": [],
+  "extensions": [{"id": "candidate-cohort", "contract": "capability", "version": "1.0"}],
+  "description": "Account for supplied archive records by exact identity, stage and reporting route."
+}

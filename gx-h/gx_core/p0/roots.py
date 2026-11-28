@@ -580,6 +580,12 @@ class Roots:
                 params["developerInstructions"] = v62_native.module_instructions(packet)
             elif harness_policy.enabled(packet):
                 params["developerInstructions"] = v6_native.RESEARCH_INSTRUCTIONS
+                if packet.get("pi_quantity_scope", {}).get("status") == "pending":
+                    params["developerInstructions"] += (
+                        " In your first gx_query_catalog overview, bind explicit quantitative PI requirements "
+                        "in pi_quantities with exact PI wording and minimum counts. Choose their measurements "
+                        "and inputs when justified. Declare each explicit minimum in the PI Goal. GX records "
+                        "omission as no count declared by the Lead.")
                 if (packet.get("prior_pi_objectives") or packet.get("prior_pi_objectives_count")
                         or packet.get("withdrawn_goal_passages") or packet.get("withdrawn_goal_passages_count")):
                     params["developerInstructions"] += (
@@ -602,6 +608,13 @@ class Roots:
                             "count duplicate interfaces to one original once. Choose the depth by decision impact.")
                 if packet.get("research_evidence_version"):
                     params["developerInstructions"] += v6_native.EVIDENCE_INSTRUCTIONS
+            if v62_native.PROPOSE_SKILL in json.loads(row["tool_names_json"] or "[]"):
+                params["developerInstructions"] += (
+                    " When a reusable procedure is missing, a specialist can distill it from an original passage. "
+                    "After searching the catalog, read that passage with gx_read_source and use "
+                    "gx_propose_knowledge_skill to capture the procedure, inputs, expected outputs and limits. "
+                    "GX retains the proposal in this Run. Use existing knowledge when it fits."
+                )
             if "catalog_discovery" in packet:
                 from . import catalog_survey
                 guidance = catalog_survey.OPENING_INSTRUCTION if harness_policy.enabled(packet) else catalog_survey.INSTRUCTION

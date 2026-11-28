@@ -2,13 +2,19 @@
 import gzip
 import json
 from pathlib import Path
+import sys
 import tempfile
 import unittest
 
-from audit import audit, field_rows, generation, grade
-from quantities import measured_statements, recompute
-from reference import coordinates, match_feature, sha
-from run_evidence import catalog
+if not __package__:
+    directory = Path(__file__).resolve().parent
+    sys.path.insert(0, str(directory.parent))
+    __package__ = directory.name
+
+from .audit import audit, field_rows, generation, grade
+from .quantities import measured_statements, recompute
+from .reference import coordinates, match_feature, sha
+from .run_evidence import catalog
 
 
 FIXTURE_DIR = Path(__file__).resolve().parent.parent / "ispetase"

@@ -84,6 +84,8 @@ def sync_inventory(conn, rid, *, refresh_waits=False):
         from . import catalog_index
         catalog_index.installed_methods()
     with store.transaction(conn, transaction_owner="ScientificLead", operation="catalog_update", run_id=rid):
+        if not conn.execute("SELECT 1 FROM v6_goals WHERE run_id=? AND status='OPEN'", (rid,)).fetchone():
+            return {"run_id": rid, "woken": []}
         capability_views.save_pins(conn, rid, pins)
         if current != previous and _last_inventory(conn, rid) == previous:
             store.append_event(conn, kind=INVENTORY, actor="GX", run_id=rid,

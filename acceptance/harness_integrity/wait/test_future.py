@@ -34,6 +34,20 @@ class FutureWater(water.WaterStudy):
 
 
 class FutureAuthorization(FutureWater):
+    def test_install_after_closure_does_not_pin_or_change_the_completed_study(self):
+        with SurveyedStudy(self.state.parent, reopen=True) as s:
+            lead = s.next_actor("run")
+            s.call(lead, "gx_decide_revision", {"decision": {
+                "rationale": "Close the gauge study with calibration unresolved.",
+                "ops": [{"op": "close_run", "claim_refs": [], "unresolved": ["Gauge calibration"]}]}}, "close")
+            self.assertIn(s.rows("SELECT status FROM v6_goals")[0]["status"], ("CLOSING", "CLOSED"))
+            before = s.rows("SELECT max(event_id) AS through FROM events WHERE run_id=?", self.rid)
+        self.install_approved()
+        self.assertEqual(self.project("capabilities", "--refresh")["woken"], [])
+        with SurveyedStudy(self.state.parent, reopen=True) as s:
+            self.assertEqual(s.rows("SELECT max(event_id) AS through FROM events WHERE run_id=?", self.rid), before)
+            self.assertEqual(s.rows("SELECT event_id FROM events WHERE kind=?", capability_views.PINNED), [])
+
     def test_named_future_package_wakes_once_and_lead_selects_verified_bytes(self):
         route = self.park()
         parked = self.project("status")["waiting_for"]

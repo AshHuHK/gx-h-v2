@@ -1,0 +1,23 @@
+test_explicit_enable_can_bind_and_wake_without_prior_refresh (acceptance.harness_integrity.wait.test_future.FutureAuthorization.test_explicit_enable_can_bind_and_wake_without_prior_refresh) ... ok
+test_named_future_package_wakes_once_and_lead_selects_verified_bytes (acceptance.harness_integrity.wait.test_future.FutureAuthorization.test_named_future_package_wakes_once_and_lead_selects_verified_bytes) ... ok
+test_matching_installed_package_remains_outside_pi_method_scope (acceptance.harness_integrity.wait.test_future.RestrictedFutureAuthorization.test_matching_installed_package_remains_outside_pi_method_scope) ... ok
+test_cold_driver_recovers_after_interrupted_matching_refresh (acceptance.harness_integrity.wait.test_wait.WaterWait.test_cold_driver_recovers_after_interrupted_matching_refresh) ... ok
+test_wait_install_cold_resume (acceptance.harness_integrity.wait.test_wait.WaterWait.test_wait_install_cold_resume) ... ok
+test_identical_method_names_require_an_explicit_provider_choice (gx-h.tests.test_science_capability_collections.GoalMethodCollections.test_identical_method_names_require_an_explicit_provider_choice) ... ok
+test_original_replay_and_explicit_empty_never_expand (gx-h.tests.test_science_capability_collections.GoalMethodCollections.test_original_replay_and_explicit_empty_never_expand) ... ok
+test_public_research_command_freezes_default_options_and_resumes (gx-h.tests.test_science_capability_collections.GoalMethodCollections.test_public_research_command_freezes_default_options_and_resumes) ... ok
+test_scoped_selection_binds_saved_package_bytes (gx-h.tests.test_science_capability_collections.GoalMethodCollections.test_scoped_selection_binds_saved_package_bytes) ... ok
+test_successor_keeps_parent_choices_without_reexpanding_installation (gx-h.tests.test_science_capability_collections.GoalMethodCollections.test_successor_keeps_parent_choices_without_reexpanding_installation) ... ok
+test_disable_preserves_admitted_job_but_blocks_pending_node_after_reopen (gx-h.tests.test_science_capability_views.CapabilityViews.test_disable_preserves_admitted_job_but_blocks_pending_node_after_reopen) ... ok
+test_public_native_discovery_and_scoped_selection (gx-h.tests.test_science_capability_views.CapabilityViews.test_public_native_discovery_and_scoped_selection) ... ok
+test_researcher_can_inspect_only_its_own_tools_and_report_after_method_disable (gx-h.tests.test_science_capability_views.CapabilityViews.test_researcher_can_inspect_only_its_own_tools_and_report_after_method_disable) ... ok
+test_revisions_and_replay (gx-h.tests.test_science_capability_views.CapabilityViews.test_revisions_and_replay) ... ok
+test_two_simultaneous_view_writers_and_prepared_graph (gx-h.tests.test_science_capability_views.CapabilityViews.test_two_simultaneous_view_writers_and_prepared_graph) ... ok
+test_module_output_requires_delivery_to_closing_lead_and_report_is_distinct (acceptance.unified_multiturn.test_successor.SuccessorStudy.test_module_output_requires_delivery_to_closing_lead_and_report_is_distinct) ... ok
+test_one_frozen_child_and_independent_result (acceptance.unified_multiturn.test_successor.SuccessorStudy.test_one_frozen_child_and_independent_result) ... ok
+test_previous_inbox_options_are_pinned_once_under_original_request (acceptance.unified_multiturn.test_successor.SuccessorStudy.test_previous_inbox_options_are_pinned_once_under_original_request) ... ok
+
+----------------------------------------------------------------------
+Ran 18 tests in 54.405s
+
+OK

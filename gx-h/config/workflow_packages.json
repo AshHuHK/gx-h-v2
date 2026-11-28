@@ -143,6 +143,10 @@
     {
       "path": "org.gx.seq-mpnn/1.0.0",
       "sha256": "d86b1d46cdd8f4b449850b03d7d0384f29cc57a9c9c5f0458e98ffea80989538"
+    },
+    {
+      "path": "org.gx.model-rfd4/1.0.0",
+      "sha256": "99b8369a618c52b837b42205c8d5168bd92b514e472915a966d694b21170b4fe"
     }
   ],
   "packages": [

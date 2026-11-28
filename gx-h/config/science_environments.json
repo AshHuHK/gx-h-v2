@@ -60,6 +60,16 @@
         "A/ALA/ALA.cif",
         "U/UNK/UNK.cif"
       ]
+    },
+    {
+      "mount": "science-weights/rfd4",
+      "source": "${GX_WEIGHTS_ROOT}/rfdiffusion4/hf",
+      "kind": "weights",
+      "purpose": "RFdiffusion4 / RFD4-Proteina HuggingFace-format bundle. The bundle's own config.json records weights_sha256 and the bytes on this host match it, so a method pins the upstream's digest rather than a locally invented one.",
+      "expect": [
+        "config.json",
+        "model.safetensors"
+      ]
     }
   ],
   "environments": [

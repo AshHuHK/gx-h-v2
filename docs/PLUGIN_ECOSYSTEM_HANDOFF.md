@@ -122,3 +122,82 @@ RFD4 的 `atomworks` 在 `CCD_MIRROR_PATH` **已设时只用镜像、不再回�
 已上架方法的计算输出不是表达、折叠、稳定性、结合或催化活性的量测。
 旧平台盘点到的组件数（117 MCP、958 工具定义、192 workflow、554 技能文件）是**可追查的迁移来源**，
 不是可用能力数；本矩阵只收有现行提供者且留下回执的条目。
+
+
+## RFD4 binder generation: installed and verified (2026-11-28)
+
+`org.gx.model-rfd4@1.0.0`, package digest
+`99b8369a618c52b837b42205c8d5168bd92b514e472915a966d694b21170b4fe`, installed against that
+reviewed digest and `plugin verify` returns it with `failures: {}` and the capability
+`methods/rfd4-binder-design.json`.
+
+The upstream run that proves the path, before any GX Job:
+
+| what | measured |
+|---|---|
+| exit | 0, with a 244,454-byte mmCIF and a metrics CSV |
+| target chain A | 51 residues, exactly the `A10-60` contig span |
+| designed chain B | 26 residues, inside the requested 20-30 range |
+| residue types | 17 distinct, so a sequence was sampled rather than a poly-glycine trace |
+| checkpoint | `model.safetensors`, digest matching the bundle's own `weights_sha256` |
+| wall | 74 s end to end for one replicate, of which 16 s was generation |
+| AE checkpoint | not needed for the binder task, so the absent `ae_checkpoints/` is not a blocker |
+
+Three things the method does that are worth keeping when it is edited.
+
+`hotspot_residues` is honoured through the upstream `C_HOT` channel at residue level, in the
+documented path syntax `sel('<chain>/<res_name>/<res_id>/<atom_name>')` where trailing
+fields default to `*`. A requested hotspot that is not in the target chain is counted
+separately under `hotspots_not_found` and never folded into `hotspots_conditioned`, and the
+run is refused outright when none can be found, because a binder conditioned on fewer sites
+than asked is aimed at a different interface and would otherwise pass silently.
+
+Rigid-group conditioning is restricted to `N, CA, C, O`. RFD4 conditions on atoms and its
+atom37 slots fingerprint the amino acid, so conditioning on ANY sidechain atom also fixes
+that residue's identity (`docs/how-to/input_prep/agent.md` upstream). The target sequence is
+supplied deliberately through `C_SEQ` instead. A caller who conditions on sidechains and
+then reports the result as a designed sequence is reporting a sequence that was partly given.
+
+Output mmCIF is parsed by field name, never by position: RFD4 writes an `atom_site` loop
+with 59 fields, and a positional read returns coordinates where a chain id was expected.
+
+Only four manifest path tokens exist: `{workspace}`, `{harness}`, `{env.python}`,
+`{env.prefix}`. Weights and data outside the release are reached through station mounts under
+`{harness}/var/...`, which is how the existing `org.gx.natural-food-fold` method reaches its
+AF3 bundle.
+
+## Regression state after the GPU grant and the mounts
+
+| suite | result |
+|---|---|
+| historical | exit 0, ran 69, OK |
+| harness | exit 0, ran 92, OK |
+| engineering | exit 1, ran 114, **1 failure, not caused by this work — see below** |
+| science_plugins | exit 0, two modules, 1 test each, both OK |
+
+`run_suites.sh` prints one `Ran N tests` line for the science suite although it runs one
+process per module, so its count reads 1 where the real total is 2. The verdict is the exit
+code and that is 0; the count line needs summing.
+
+### The engineering failure is a host change, not a code change
+
+`acceptance/harness_integrity/wait/test_running_driver.py:93` expected exit 75 and got 1:
+
+    ScopeDenied: SCOPE_DENIED: GX requires official Codex App Server 0.169.0
+
+The station pins Codex App Server 0.169.0. The host now has `codex-cli 0.172.0`, and the
+symlink `/inspire/ssd/project/sais-lifescience/public/ash_proj/.npm-global/bin/codex` has
+mtime **2026-11-28 17:49**, which is after this branch's green baseline and before this run.
+Codex was upgraded on the shared machine mid-session. Only 0.172.0 is present under
+`node_modules`; 0.169.0 was replaced, not kept alongside.
+
+The test is failing because the station's version guard is working and its precondition no
+longer holds. Neither the test nor the pin was touched here: editing either after seeing a
+red result is how a guard quietly becomes a comment. This needs an operator decision,
+recorded in the handoff rather than resolved unilaterally, because both remedies change
+shared state:
+
+* reinstall Codex 0.169.0 — needs the proxy and rewrites a shared npm tree that something
+  else just upgraded; or
+* re-pin the station to 0.172.0 — needs 0.172.0 verified against the station's expectations
+  first, which is real work and not a text edit.

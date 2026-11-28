@@ -489,8 +489,9 @@ def query(conn, run_id, brief, args):
         return catalog_index.query(conn, run_id, brief, args, inputs)
     catalog = inputs.get("research_catalog")
     if not catalog:
+        from . import recipe_archive
         if kind == "recipe" and brief.get("scope") == "run" and conn.execute(
-                "SELECT 1 FROM v6_saved_recipes LIMIT 1").fetchone():
+                f"SELECT 1 FROM {recipe_archive.RECORDS} LIMIT 1").fetchone():
             from . import catalog_resources
             return catalog_resources.query(conn, run_id, brief, kind, args, _methods(conn, run_id, inputs), ())
         raise ScopeDenied("Research catalog query requires a module-enabled Run or a saved recipe")

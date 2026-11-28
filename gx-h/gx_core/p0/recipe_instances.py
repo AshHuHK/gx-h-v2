@@ -3,7 +3,7 @@ import json
 
 from ..domain import clock, ids
 from ..errors import SchemaInvalid, ScopeDenied
-from . import harness_policy, research_joins, v6_macro_recipes
+from . import harness_policy, recipe_archive, research_joins, v6_macro_recipes
 
 
 def _branches(conn, rid, branch):
@@ -118,7 +118,7 @@ def pending_adoptions(conn, rid, version, tool, args):
 
 
 def prepare(conn, rid, version, args, *, module_inputs=()):
-    row = conn.execute("SELECT definition_json FROM v6_saved_recipes WHERE reference=? AND digest=?",
+    row = conn.execute(f"SELECT definition_json FROM {recipe_archive.RECORDS} WHERE reference=? AND digest=?",
                        (args["recipe"],args["digest"])).fetchone()
     if not row:
         raise SchemaInvalid("The recipe release does not match this instance")
@@ -186,7 +186,7 @@ class Producers:
     def __init__(self, conn, rid, row):
         self.conn, self.rid = conn,rid
         instance = self.instance = row["instance"]
-        pinned = conn.execute("SELECT definition_json FROM v6_saved_recipes WHERE reference=? AND digest=?",
+        pinned = conn.execute(f"SELECT definition_json FROM {recipe_archive.RECORDS} WHERE reference=? AND digest=?",
                               (instance["recipe"],instance["digest"])).fetchone()
         if not pinned:
             raise SchemaInvalid("The adopted recipe definition is unavailable")

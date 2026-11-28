@@ -2,7 +2,7 @@
 import json
 
 from ..errors import SchemaInvalid
-from . import manifest
+from . import manifest, recipe_archive
 
 
 class Holdout:
@@ -165,7 +165,7 @@ def assessment(conn, rid, definition, ref):
 
 def at_admission(conn, rid, node_id):
     """Freeze after all dependencies and reviews, just before the independent Job can see the data."""
-    row = conn.execute("""SELECT s.definition_json,n.spec_json FROM v6_nodes n JOIN v6_saved_recipes s
+    row = conn.execute(f"""SELECT s.definition_json,n.spec_json FROM v6_nodes n JOIN {recipe_archive.RECORDS} s
             ON s.reference=json_extract(n.spec_json,'$.recipe_decision.recipe')
             AND s.digest=json_extract(n.spec_json,'$.recipe_decision.digest')
             WHERE n.node_id=? AND n.run_id=? AND json_type(s.definition_json,'$.evaluation')='object'
@@ -200,7 +200,7 @@ def check_adopted_module(conn, rid, key, module_id, refs):
     instance = (record or {}).get("instance")
     if not instance or instance["modules"].get(slot) != module_id:
         return
-    row = conn.execute("""SELECT json_extract(definition_json,'$.evaluation.holdout_input') FROM v6_saved_recipes
+    row = conn.execute(f"""SELECT json_extract(definition_json,'$.evaluation.holdout_input') FROM {recipe_archive.RECORDS}
             WHERE reference=? AND digest=?""", (instance["recipe"], instance["digest"])).fetchone()
     if row and row[0]:
         Holdout(conn, instance["inputs"][row[0]]).require_development(refs)

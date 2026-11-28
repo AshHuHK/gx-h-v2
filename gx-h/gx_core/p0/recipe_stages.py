@@ -3,7 +3,7 @@ import json
 
 from ..domain import ids
 from ..errors import SchemaInvalid, ScopeDenied
-from . import harness_policy, recipe_holdout, v6_macro_recipes
+from . import harness_policy, recipe_archive, recipe_holdout, v6_macro_recipes
 
 SCHEMA = "gx.research-recipe/4"
 FIELDS = ("decision_points", "evaluation", "children")
@@ -35,7 +35,7 @@ def capture_gate(gate, proofs, slots, external):
 def _registered(conn, ref, digest, ancestors):
     if ref in ancestors:
         raise SchemaInvalid("Nested recipe references must be acyclic")
-    row = conn.execute("SELECT digest,definition_json FROM v6_saved_recipes WHERE reference=?", (ref,)).fetchone()
+    row = conn.execute(f"SELECT digest,definition_json FROM {recipe_archive.RECORDS} WHERE reference=?", (ref,)).fetchone()
     if not row or row["digest"] != digest:
         raise SchemaInvalid("Nested recipe reference or pinned digest is unavailable")
     doc = json.loads(row["definition_json"])
@@ -241,8 +241,10 @@ def source_evaluation_ref(conn, definition):
     evaluation = definition["evaluation"]
     step = next(s for s in definition["steps"] if s["slot"] == evaluation["step"])
     index = step["inputs"].index({"input":evaluation["holdout_input"]})
-    receipt = conn.execute("SELECT sources_json FROM v6_saved_recipes WHERE reference=?",
+    receipt = conn.execute(f"SELECT sources_json,imported FROM {recipe_archive.RECORDS} WHERE reference=?",
                            (definition["reference"],)).fetchone()
+    if receipt and receipt[1]:
+        return None
     sources = json.loads(receipt[0]) if receipt else {}
     if "macro" in definition:
         sources = sources.get("steps", {})

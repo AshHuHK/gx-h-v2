@@ -441,7 +441,7 @@ def _call(roots, p, original=None):
     if tool in (v6_recipes.SAVE, v6_recipes.INSTANTIATE, v6_recipes.WATCH, v62_native.OPEN, v62_native.REPORT, v62_native.CANCEL, v62_native.QUERY, v62_native.PROPOSE_SKILL):
         spec = (v62_native.evidence_tool(tool, brief(row).get("evidence_policy"))
                 if tool == v62_native.REPORT else contracts.native_goal_tool_spec(tool))
-        if tool == v62_native.QUERY and "pi_method_scope" in args:
+        if tool == v62_native.QUERY and {"pi_method_scope", "pi_quantities"}.intersection(args):
             if brief(row).get("scope") != "run":
                 raise ScopeDenied("Only the Run Lead interprets the PI method scope")
             spec = v62_native.query_tool(brief(row))
@@ -612,11 +612,21 @@ def _call(roots, p, original=None):
                     v6_decisions.authority(roots.conn, **{k: v for k, v in identity.items() if k != "call_id"})
                     pi_method_scope.record(roots.conn, packet, args["pi_method_scope"], identity)
                     args = {k: v for k, v in args.items() if k != "pi_method_scope"}
+                quantity_scope = None
+                if "pi_quantities" in args or (overview and packet.get("pi_quantity_scope", {}).get("status") == "pending"):
+                    if not overview or packet.get("scope") != "run":
+                        raise ScopeDenied("Bind PI quantities in the Run Lead's catalog overview.")
+                    from . import pi_quantities
+                    _, task, _, _ = v6_decisions.authority(roots.conn, **{k:v for k,v in identity.items() if k != "call_id"})
+                    quantity_scope = pi_quantities.record(roots.conn, task, identity, args.get("pi_quantities", []))
+                    args = {k:v for k,v in args.items() if k != "pi_quantities"}
                 def query(arguments):
                     return v62_catalog.query(roots.conn, roots.run_id, packet, arguments)
                 answer = (v62_native.perform_read(roots, row, p, packet, query)
                           if v62_native.module_scope(packet) else
                           catalog_survey.lead_query(roots.conn, packet, args, identity, query))
+                if quantity_scope is not None:
+                    answer["pi_quantity_scope"] = quantity_scope
                 if packet.get("pi_method_scope") and packet.get("scope") == "run":
                     answer["pi_method_scope"] = pi_method_scope.description(roots.conn, roots.run_id)
                 if (packet.get("scope") == "run" and

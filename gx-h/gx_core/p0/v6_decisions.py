@@ -77,6 +77,7 @@ class Prepared:
     comparison_registration: dict | None
     selected_receipts: dict | None
     observed_close_prompt: bool | None = None
+    quantity_progress: tuple | None = None
 
 
 def authority(conn, *, run_id, task_id, lease_id, thread_id, turn_id):
@@ -212,26 +213,30 @@ def prepare(conn, *, run_id, task_id, lease_id, thread_id, turn_id, call_id, dec
     root, task, goal, base, module = _authority(conn, run_id=run_id, task_id=task_id, lease_id=lease_id,
                                         thread_id=thread_id, turn_id=turn_id)
     observed_prompt = None
-    if (isinstance(decision, dict) and decision.get("stop_reason") in ("INSUFFICIENT_DATA", "UNREAD_EVIDENCE")
+    snapshot = json.loads(task["snapshot_json"]) if task["scope"] == "run" else {}
+    quantity_study = "pi_quantity_scope" in snapshot
+    requested_ops = decision.get("ops") if isinstance(decision, dict) else None
+    quantity_close = quantity_study and isinstance(requested_ops, list) and any(
+        isinstance(op, dict) and op.get("op") == "close_run" for op in requested_ops)
+    if (isinstance(decision, dict) and (decision.get("stop_reason") in ("INSUFFICIENT_DATA", "UNREAD_EVIDENCE") or quantity_close)
             and task["scope"] == "run" and harness_policy.current(conn, run_id)):
         from . import research_closeout
         observed_prompt = research_closeout.observed_prompt(conn, run_id)
-    run_brief = {}
     if task["scope"] == "run":
         from . import catalog_survey
-        run_brief = json.loads(task["snapshot_json"])
-        catalog_survey.required(conn, run_brief)
+        catalog_survey.required(conn, snapshot)
     from . import v621_policy, v623_endpoint_use
     execution = v621_policy.science_execution(conn, run_id)
     science = v621_policy.live_science(conn, run_id)
     original_decision = decision
     inventory, selected = None, None
+    metrics = {}
     if execution:
         from . import v624_operations, v62_native, v6_native
         wire = v62_native.evidence_tool(v6_native.DECIDE, v621_policy.VERSION)
         wire_body = wire["inputSchema"]["properties"]["decision"]
         updated = harness_policy.active(conn, run_id)
-        reinterpretation = run_brief.get("harness_policy") == harness_policy.VERSION
+        reinterpretation = snapshot.get("harness_policy") == harness_policy.VERSION
         if updated:
             decision = v624_operations.draft_fields(decision)
             from copy import deepcopy
@@ -365,10 +370,14 @@ def prepare(conn, *, run_id, task_id, lease_id, thread_id, turn_id, call_id, dec
         from . import v623_comparison
         comparison = v623_comparison.prepare(conn, task, decision)
         if inventory is None and (declared or any(op["op"] == "close_run" for op in decision["ops"])):
-            inventory = v623_endpoint_use.prepare(conn, task)
+            inventory = v623_endpoint_use.prepare(conn, task, metric_details=metrics)
+    quantity_progress = None
+    if quantity_study and observed_prompt is False:
+        from . import pi_quantities
+        quantity_progress = pi_quantities.prepare(conn, task, metrics)
     return Prepared(request, thread_id, turn_id, call_id, manifest, ids.canonical_json(graph), result, ops,
                     aliases, watches, funding, terms, config_pin, cap_pins, costs, dependencies, inventory,
-                    comparison, selected, observed_prompt)
+                    comparison, selected, observed_prompt, quantity_progress)
 
 
 def _revoke(conn, run_id, where, key):
@@ -610,7 +619,7 @@ def commit(conn, plan):
         if close_context is not None:
             from . import research_closeout
             if harness_policy.active(conn, run_id) and (fact := research_closeout.maybe_prompt(
-                    conn, task, decision, already_observed=plan.observed_close_prompt)):
+                    conn, task, decision, already_observed=plan.observed_close_prompt, quantity_progress=plan.quantity_progress)):
                 return fact
         decision_ref, = delivery.register_manifest(ArtifactService(conn), plan.manifest, actor=plan.thread_id)
         from . import v62_rounds

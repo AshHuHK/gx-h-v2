@@ -580,6 +580,12 @@ class Roots:
                 params["developerInstructions"] = v62_native.module_instructions(packet)
             elif harness_policy.enabled(packet):
                 params["developerInstructions"] = v6_native.RESEARCH_INSTRUCTIONS
+                if packet.get("pi_quantity_scope", {}).get("status") == "pending":
+                    params["developerInstructions"] += (
+                        " In your first gx_query_catalog overview, bind explicit quantitative PI requirements "
+                        "in pi_quantities with exact PI wording and minimum counts. Choose their measurements "
+                        "and inputs when justified. Declare each explicit minimum in the PI Goal. GX records "
+                        "omission as no count declared by the Lead.")
                 if (packet.get("prior_pi_objectives") or packet.get("prior_pi_objectives_count")
                         or packet.get("withdrawn_goal_passages") or packet.get("withdrawn_goal_passages_count")):
                     params["developerInstructions"] += (

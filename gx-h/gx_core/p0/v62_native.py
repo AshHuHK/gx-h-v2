@@ -176,6 +176,11 @@ def query_tool(brief):
         spec = deepcopy(spec)
         spec["inputSchema"]["properties"]["pi_method_scope"] = pi_method_scope.FIELD
         spec["description"] += " At opening interpret the PI's method clauses in pi_method_scope; [] means none."
+    if brief.get("scope") == "run" and brief.get("pi_quantity_scope"):
+        from . import pi_quantities
+        spec = deepcopy(spec)
+        spec["inputSchema"]["properties"]["pi_quantities"] = pi_quantities.FIELD
+        spec["description"] += " In your opening overview declare each explicit PI count from the Goal; omission records no count declared by the Lead."
     if not (brief.get("catalog_discovery") or brief.get("researcher_handoff")):
         spec = deepcopy(spec)
         fields = spec["inputSchema"]["properties"]

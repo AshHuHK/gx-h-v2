@@ -164,6 +164,9 @@ def start(conn, spec, *, run_key, current):
     if spec.get("harness_policy") == harness_policy.VERSION and method_scope is not None:
         from . import pi_method_scope
         inputs["pi_method_groups"] = pi_method_scope.freeze_groups(method_scope["capability_options"], public)
+    if spec.get("harness_policy") == harness_policy.VERSION and spec.get("discovery_policy") == catalog_survey.POLICY:
+        from . import pi_quantities
+        inputs["pi_quantity_policy"] = pi_quantities.POLICY
     if method_scope is not None:
         inputs.update(method_scope=method_scope, discovery_policy=capability_views.DISCOVERY_POLICY)
     inputs["evidence_policy"] = policy
@@ -897,6 +900,9 @@ def _brief(conn, run, goal, head, events, cursor, prior):
     if harness_policy.enabled(brief):
         from . import research_closeout
         research_closeout.attach(conn, brief, data["files"], grant, cursor)
+        if data["inputs"].get("pi_quantity_policy"):
+            from . import pi_quantities
+            brief["pi_quantity_scope"] = pi_quantities.description(conn, rid)
     v62_lead.describe_refresh(conn, brief, events)
     if data["inputs"].get("discovery_policy") == catalog_survey.POLICY:
         brief.setdefault("research_effort", "quick")

@@ -1,7 +1,6 @@
 """Public PI edits, immutable source wording and quantitative requirements."""
 import json
 from pathlib import Path
-from types import SimpleNamespace
 import tempfile
 import unittest
 
@@ -46,24 +45,15 @@ class PIRequirements(unittest.TestCase):
             self.assertFalse(reply.get("quantitative_commitments"))
             self.assertEqual(len(v1["core_materials"]), 2)
 
-    def test_requirements_alone_receive_one_native_callback_then_close(self):
+    def test_quantitative_wording_without_an_applicable_measurement_can_close(self):
         text = "Give counts for all 8 rainfall gauges."
         with Study(self.work, spec_updates={"intent_items": [edit("gauge_count", "quantitative_commitment", text)]}) as s:
             amend(s, 2, REVISED)
             actor = s.next_actor("run")
-            def callback():
-                return s.roots._callback(SimpleNamespace(message={"method":"item/tool/call","params":{
-                    "threadId":actor.thread,"turnId":actor.turn,"callId":"quantity-only","tool":"gx_decide_revision",
-                    "arguments":insufficient(),"namespace":"gx"}}))
-            wire = callback()
-            self.assertTrue(wire["success"])
-            result = json.loads(wire["contentItems"][0]["text"])
-            self.assertEqual(result["outcome"], "pi_commitments_available")
-            self.assertEqual(result["material_count"], 0)
-            self.assertEqual(result["quantitative_commitments"][0]["text"], text)
-            self.assertEqual(callback(), wire)
-            self.assertIn("decision_ref", s.call(actor, "gx_decide_revision", insufficient(), "accept-limit"))
-            self.assertEqual(len(s.rows("SELECT 1 FROM events WHERE kind='research.close.material_prompt'")), 1)
+            packet = actual_packet(s, actor)["packet"]
+            self.assertEqual(packet["quantitative_commitments"][0]["text"], text)
+            self.assertIn("decision_ref", s.call(actor, "gx_decide_revision", insufficient(), "report-limit"))
+            self.assertEqual(s.rows("SELECT 1 FROM events WHERE kind='research.close.material_prompt'"), [])
 
     def test_compact_packet_exposes_the_complete_prior_instruction(self):
         wording = ("Report the distribution at each named station. " * 66) + "Include exactly 17 hourly bins."

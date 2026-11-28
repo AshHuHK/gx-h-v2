@@ -12,7 +12,7 @@ A Run Lead can open an intent and park it in the same decision. This water-gauge
 }
 ```
 
-`gx-p0 status --state STATE --run-id RUN` reports `waiting_for.kind=WAITING_CAPABILITY`, the route revision, requested method, reason and known content pins. The Run stays open. An explicit operator refresh uses `gx-p0 capabilities --state STATE --run-id RUN --refresh`. The normal research driver also observes changes to the installed catalog when it resumes. A new matching, permitted catalog card produces one `research.capability.ready` event per Goal and parked route revision. Its recipient can inspect the card, bind work, use other evidence or wait for another method.
+`gx-p0 status --state STATE --run-id RUN` reports `waiting_for.kind=WAITING_CAPABILITY`, the route revision, requested method, reason and known content pins. The Run stays open. An explicit operator refresh uses `gx-p0 capabilities --state STATE --run-id RUN --refresh`. A running research driver observes changes to the installed catalog while waiting. A newly resumed driver also checks the catalog. A new matching, permitted catalog card produces one `research.capability.ready` event per Goal and parked route revision. Its recipient can inspect the card, bind work, use other evidence or wait for another method.
 
 When the PI already knows the package, an optional `capability_options` entry with `method`, `digest`, `provider` and `provider_digest` retains the authorization for that exact package across its absence. The refresh uses the existing catalog's available/selectable and PI-scope checks. The recorded card carries its installation digests and grant status. The Lead still owns selection, Job submission and the route's next revision.
 
@@ -32,4 +32,15 @@ The original CLI rejected `--refresh`, and the native decision callback rejected
 
 ```sh
 PYTHONPATH=.:gx-h python -B -m unittest -v acceptance.harness_integrity.wait.test_wait
+```
+
+## Installing a provider while the driver is waiting
+
+The normal `gx-p0 research` process held the parked gauge Run across a full idle poll. An independent `gx-p0 plugin install PACKAGE --sha256 DIGEST` then made the approved provider available. The same research PID delivered one ready event, received the Lead’s capability selection and dispatch, and finished one CPU Job. The mean of `[2, 3, 7]` was `4.0`. A fresh station reproduced the output digest. Both waits added zero native turns, model requests, recorded tokens or Jobs. The official App Server used scripted localhost Responses and temporary state. [Process and result receipts](running-driver.json)
+
+Set `GX_P0_CODEX` to the release’s `codex-cli 0.169.0` binary. The test writes its receipt when `GX_RUNNING_GAUGE_RECEIPT` is set.
+
+```sh
+PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=.:gx-h:gx-h/tests:acceptance/v62a \
+  python -B -m unittest -v acceptance.harness_integrity.wait.test_running_driver
 ```

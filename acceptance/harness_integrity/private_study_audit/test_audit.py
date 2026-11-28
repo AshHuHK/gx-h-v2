@@ -98,6 +98,18 @@ class EvidenceControls(unittest.TestCase):
             if unit == "Å²":
                 self.assertIn("unit does not match", out["missing"][0])
 
+    def test_explicit_distance_compares_without_a_manual_selector(self):
+        raw = gzip.decompress((FIXTURE_DIR/"sources/5XG0.cif.gz").read_bytes())
+        text = "For 5XG0 chain A using author numbering, the Cys174 SG–Cys210 SG distance was 2.04 Å."
+        public = {"5XG0.cif":{"raw":raw,"sha256":sha(raw),"geometry":GEOMETRY}}
+        report = measured_statements([("end",[text],set(),8)],[],public,[],None)[0]
+        self.assertTrue(report["matches_at_reported_precision"])
+        self.assertEqual(report["atom_counts"], [1,1])
+        self.assertEqual(report["status"], "REVIEW")
+        unknown = text.replace("using author numbering, ","")
+        review = measured_statements([("end",[unknown],set(),8)],[],public,[],None)[0]
+        self.assertNotIn("recomputed",review)
+
     def test_unknown_or_missing_output_cannot_support_zero_generated(self):
         job={"job":"j","method":"literature-query","admission_verified":True,"completion_verified":True,
              "status":"SUCCEEDED","outputs":[{"verified":True,"kind":"scholarly_candidates","ref":"article"}]}

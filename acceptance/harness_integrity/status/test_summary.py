@@ -9,7 +9,7 @@ import uuid
 from acceptance.harness_refactor.closing.test_closeout import Study
 from acceptance.v62a.interleavings_fixture import PRODUCT
 from gx_core.orchestration import service
-from gx_core.p0 import cli, meter_limits
+from gx_core.p0 import cli, meter_limits, v6_goal
 
 
 def summary(state, *args):
@@ -26,6 +26,7 @@ class OperatorSummary(unittest.TestCase):
         with Study(path) as study:
             active = summary(study.state, "--run-id", study.run_id)
             self.assertEqual((active["status"], active["goal_status"]), ("ACTIVE", "OPEN"))
+            self.assertEqual(active.get("waiting_for"), v6_goal.waiting_for(study.conn, study.run_id))
             service.run_control(cli.context(study.conn), {
                 "run_id": study.run_id, "action": "pause", "reason": "Pause for review",
                 "idempotency_key": str(uuid.uuid4())})

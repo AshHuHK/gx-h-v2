@@ -233,12 +233,27 @@ def acquires_material(conn, job_id):
         WHERE m.job_id=? AND json_type(d.value,'$.acquired_material')='object' LIMIT 1""", (job_id,)).fetchone() is not None
 
 
-def check_launch(conn, job_id):
-    require_current(conn, job_id)
+def prepare_launch(conn, job_id):
+    """Verify any frozen external data outside the Job writer, including on a cold launch."""
     saved = conn.execute("SELECT admission_json FROM p0_execution_manifests WHERE job_id=?",
                          (job_id,)).fetchone()
-    if saved:
-        admission = store.loads(saved, "admission_json")
+    if not saved:
+        return None
+    admission = store.loads(saved, "admission_json")
+    if expected := admission.get("external_data_sha256"):
+        from .v6_jobs import required_data_pins
+        try:
+            observed = required_data_pins(expected, site_snapshots=True)
+        except SchemaInvalid as exc:
+            raise SchemaInvalid(exc.message, details={**exc.details, "reason": "external_data_changed"}) from exc
+        if observed != expected:
+            _refuse("external_data_changed", "The external data differ from the Job's admission", job_id=job_id)
+    return admission
+
+
+def check_launch(conn, job_id, admission):
+    require_current(conn, job_id)
+    if admission:
         owner = admission["owner"]
         if owner["kind"] == "durable_task":
             from .roots import require_binding

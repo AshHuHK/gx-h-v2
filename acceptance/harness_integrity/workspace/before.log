@@ -1,0 +1,36 @@
+test_concurrent_decisions_apply_once_and_workspace_only_preserves_child (__main__.WorkspaceFunding.test_concurrent_decisions_apply_once_and_workspace_only_preserves_child) ... FAIL
+
+======================================================================
+FAIL: test_concurrent_decisions_apply_once_and_workspace_only_preserves_child (__main__.WorkspaceFunding.test_concurrent_decisions_apply_once_and_workspace_only_preserves_child)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/tmp/gx-workspace-budget-full-0fc1d17/acceptance/harness_integrity/workspace/test_budget.py", line 157, in test_concurrent_decisions_apply_once_and_workspace_only_preserves_child
+    plan = self.preview(child=None)
+           ^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/tmp/gx-workspace-budget-full-0fc1d17/acceptance/harness_integrity/workspace/test_budget.py", line 42, in preview
+    return self.op("budget-preview", "--message-id", mid, "--budget-scope", "workspace",
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/tmp/gx-workspace-budget-full-0fc1d17/acceptance/harness_integrity/workspace/test_budget.py", line 37, in op
+    self.assertEqual(p.returncode, 0, p.stderr or p.stdout)
+AssertionError: 2 != 0 : usage: gx-p0 operator [-h] --state STATE [--run-id RUN_ID]
+                      [--message-id MESSAGE_ID] [--reason REASON]
+                      [--decision-ref DECISION_REF] [--resource RESOURCE]
+                      [--limit LIMIT] [--budget-scope {run,project}]
+                      [--preview-id PREVIEW_ID]
+                      [--preview-sha256 PREVIEW_SHA256]
+                      [--acknowledge-consequences {apply_listed_impacts,cancel_listed_jobs}]
+                      [--output OUTPUT] [--reservation-ref RESERVATION_REF]
+                      [--decision {attach-evidence,reconcile,accept-exposure,keep-unresolved,release-hold}]
+                      [--source {native-receipt,codex-rollout}]
+                      [--thread-id THREAD_ID] [--turn-id TURN_ID]
+                      [--response-id RESPONSE_ID]
+                      [--acceptance-event-id ACCEPTANCE_EVENT_ID]
+                      [--approve-release]
+                      {audit,budget-apply,budget-preview,cancel,inspect,pause,pending,recover,resume,retry,sign-off,status,usage,usage-resolve}
+gx-p0 operator: error: argument --budget-scope: invalid choice: 'workspace' (choose from 'run', 'project')
+
+
+----------------------------------------------------------------------
+Ran 1 test in 3.571s
+
+FAILED (failures=1)

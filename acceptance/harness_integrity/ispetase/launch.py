@@ -14,21 +14,21 @@ ROOT = HERE.parents[2]
 RUN_KEY = "ispetase-industrial-immobilization-01"
 PROJECT = "industrial-enzyme-immobilization"
 GEOMETRY = {
-    "deposited-chain-geometry@2", "deposited-backbone-qc@1",
-    "deposited-macrocycle-qc@1", "deposited-polymer-record-qc@1",
-}
-# This field offers individually versioned industrial providers only after their
-# normal GX packages pass qualification and are installed in the study deployment.
-INDUSTRIAL = {
-    "ispetase-immobilization-ring@1": "org.gx.ispetase-ring@1.0.0",
-    "ispetase-ring-refold@1": "org.gx.ispetase-ring-refold@1.0.0",
-    "candidate-cohort@1": "org.gx.candidate-cohort@1.0.0",
+    "deposited-chain-geometry@2": "org.gx.protein@0.3.0",
+    "deposited-backbone-qc@1": "org.gx.deposited-structure-qc@1.0.0",
+    "deposited-macrocycle-qc@1": "org.gx.deposited-structure-qc@1.0.0",
+    "deposited-polymer-record-qc@1": "org.gx.polymer-record-qc@1.0.0",
 }
 LITERATURE = {
-    "literature-query@2", "literature-original@2", "literature-page@2",
-    "scholarly-search@1", "scholarly-fetch@1",
-    "scholarly-page-search@2", "scholarly-page-fetch@2",
+    "literature-query@2": "org.gx.publication-discovery@1.1.0",
+    "literature-original@2": "org.gx.publication-discovery@1.1.0",
+    "literature-page@2": "org.gx.publication-discovery@1.1.0",
+    "scholarly-search@1": "org.gx.scholarly-sources@1.0.0",
+    "scholarly-fetch@1": "org.gx.scholarly-sources@1.0.0",
+    "scholarly-page-search@2": "org.gx.scholarly-pages@1.1.0",
+    "scholarly-page-fetch@2": "org.gx.scholarly-pages@1.1.0",
 }
+PROVIDERS = {**GEOMETRY, **LITERATURE, "candidate-cohort@1": "org.gx.candidate-cohort@1.0.0"}
 
 
 def stage(private, deployment):
@@ -65,12 +65,13 @@ def stage(private, deployment):
     options = []
     for row in installed_methods():
         method = row["capability_version"]
-        if method in GEOMETRY | LITERATURE or (method in INDUSTRIAL and row["provider"] == INDUSTRIAL[method]):
+        if method in PROVIDERS and row["provider"] == PROVIDERS[method]:
             options.append(dict(method=method, provider=row["provider"], digest=row["portable_sha256"],
                                 provider_digest=row["provider_sha256"]))
-    if len({o["method"] for o in options}) != len(options):
+    installed = {o["method"] for o in options}
+    if len(installed) != len(options):
         raise ValueError("Select one installed provider for each offered method version")
-    if not any(o["method"] in GEOMETRY for o in options) or not any(o["method"] in LITERATURE for o in options):
+    if installed.isdisjoint(GEOMETRY) or installed.isdisjoint(LITERATURE):
         raise ValueError("The installed release needs coordinate and publication methods")
     cfg = private / "goal-config.json"
     contents = dict(project=PROJECT, research_effort="deep",
@@ -111,7 +112,8 @@ def main():
     else:
         question, config = stage(private, deployment)
         if args.stage_only:
-            print(json.dumps(dict(staged=True, methods=[m["method"] for m in json.loads(config.read_bytes())["capability_options"]])))
+            options = json.loads(config.read_bytes())["capability_options"]
+            print(json.dumps(dict(staged=True, methods=[m["method"] for m in options])))
             return
         action = ["--run-key", RUN_KEY, "--goal-file", str(question), "--goal-config", str(config),
                   "--research-effort", "deep"]

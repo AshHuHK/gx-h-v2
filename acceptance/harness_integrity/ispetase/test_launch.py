@@ -12,7 +12,7 @@ import unittest
 from unittest.mock import patch
 
 from acceptance.harness_integrity.ispetase import launch
-from gx_core.p0 import cli
+from gx_core.p0 import catalog_index, cli
 
 
 class IsPETaseLauncher(unittest.TestCase):
@@ -50,12 +50,33 @@ class IsPETaseLauncher(unittest.TestCase):
         self.assertEqual(resumed["invocation"]["added"], {"jobs": 0, "host_turns": 0})
         with contextlib.closing(sqlite3.connect(self.state / "gx.db")) as conn:
             self.assertEqual(conn.execute("SELECT run_key FROM p0_workspace_runs").fetchall(), [(launch.RUN_KEY,)])
+            saved = json.loads(conn.execute("SELECT inputs_json FROM runs").fetchone()[0])["inputs"]
+            options = saved["method_scope"]["capability_options"]
+            staged = json.loads((self.study / "goal-config.json").read_bytes())["capability_options"]
+            self.assertEqual({o["method"] for o in options}, {o["method"] for o in staged})
+            self.assertEqual(json.loads(conn.execute("SELECT capabilities_json FROM v6_goals").fetchone()[0]), {})
             sources = conn.execute("""SELECT subject_id, json_extract(payload_json, '$.sha256'),
                     json_extract(payload_json, '$.acquisition.source_identity.revision.status')
                 FROM events WHERE kind='v6.observation.added' ORDER BY subject_id""").fetchall()
         manifest = json.loads((launch.HERE / "materials.json").read_bytes())
         self.assertEqual(sources, sorted((f"wwPDB:{item['entry']}/revision/{item['revision']}",
                                           item["sha256"], "verified") for item in manifest["coordinate_sources"]))
+
+    def test_stage_offers_only_existing_pinned_study_methods(self):
+        records = catalog_index.installed_methods()
+        exemplar = next(row for row in records if row["capability_version"] in launch.GEOMETRY)
+        extra = [dict(exemplar, provider="org.example.unlisted@1.0.0"),
+                 dict(exemplar, capability_version="unrelated-example@1")]
+        with patch.object(catalog_index, "installed_methods", return_value=[*records, *extra]):
+            first = self.launch("--stage-only")
+        options = json.loads((self.study / "goal-config.json").read_bytes())["capability_options"]
+        self.assertEqual(first["methods"], [item["method"] for item in options])
+        self.assertEqual({item["method"]: item["provider"] for item in options}, launch.PROVIDERS)
+        for item in options:
+            self.assertRegex(item["digest"], r"^[a-f0-9]{64}$")
+            self.assertRegex(item["provider_digest"], r"^[a-f0-9]{64}$")
+        self.assertEqual(self.launch("--stage-only"), first)
+        self.assertFalse(self.state.exists())
 
     def test_foreign_single_goal_is_rejected(self):
         with contextlib.redirect_stdout(io.StringIO()):

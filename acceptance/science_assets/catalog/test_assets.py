@@ -16,7 +16,7 @@ from gx_core.p0 import cli, v6_goal
 
 
 def archived(ref="sky-reading@archive"):
-    return {"reference": ref, "kind": "method", "category": "model", "title": "Calibrated sky reading",
+    return {"reference": ref, "kind": "method", "category": "sky_photometry", "title": "Calibrated sky reading",
             "purpose": "Document an earlier sky-response model", "canonical_method_id": "archived-sky-response",
             "aliases": ["天空校準", "天空校准"], "digest": "e" * 64,
             "provider_binding": {"provider_id": "archive-telescope", "release": "2018"},
@@ -40,21 +40,22 @@ class AssetCatalog(unittest.TestCase):
                                        "--research-effort", "deep", "--goal", "Which records cover our two sky observations?"]), 0)
 
     def test_historical_method_has_details_and_cannot_select_or_create_a_job(self):
-        data = json.loads(self.legacy.read_bytes())
         card = archived()
-        data["cards"].append(card)
-        self.legacy.write_text(json.dumps(data))
-        self.extra.write_text(json.dumps({"cards": [card, archived("sky-companion@legacy")]}))
         with CloseStudy(self.workspace, reopen=True) as study:
             lead = study.next_actor("run")
+            phrase = {"kind": "all", "query": "請找出天空校準的模型", "limit": 40}
+            before = study.call(lead, "gx_query_catalog", {**phrase, "pi_method_scope": []}, "before-addition")
+            data = json.loads(self.legacy.read_bytes())
+            data["cards"].append(card)
+            self.legacy.write_text(json.dumps(data))
+            self.extra.write_text(json.dumps({"cards": [card, archived("sky-companion@legacy")]}))
             for kind in ("all", "method"):
-                first = study.call(lead, "gx_query_catalog", {"kind": kind, "query": "天空校準", "limit": 1,
-                                   **({"pi_method_scope": []} if kind == "all" else {}),
-                                   "required_outputs": ["sky.json"]}, f"list-{kind}")
+                # Other installed methods legitimately match the shorter alias 校準.
+                page = {"kind": kind, "category": card["category"], "limit": 1, "required_outputs": ["sky.json"]}
+                first = study.call(lead, "gx_query_catalog", {**page, "query": "天空校準"}, f"list-{kind}")
                 self.assertEqual(first["total"], 2)
                 self.assertEqual(first["next_offset"], 1)
-                last = study.call(lead, "gx_query_catalog", {"kind": kind, "query": "天空校准", "limit": 1,
-                                  "offset": 1, "required_outputs": ["sky.json"]}, f"page-{kind}")
+                last = study.call(lead, "gx_query_catalog", {**page, "query": "天空校准", "offset": 1}, f"page-{kind}")
                 self.assertEqual(last["next_offset"], None)
                 rows = first["items"] + last["items"]
                 self.assertEqual({row["reference"] for row in rows}, {card["reference"], "sky-companion@legacy"})
@@ -66,9 +67,11 @@ class AssetCatalog(unittest.TestCase):
                 self.assertEqual(detail["status"], "reference_only")
                 self.assertIsNone(detail["provider"])
                 self.assertNotIn("source_ref", detail)
-            phrased = study.call(lead, "gx_query_catalog", {"kind": "all", "query": "請找出天空校準的模型"},
-                                 "natural-language-alias")
-            self.assertEqual(phrased["total"], 2)
+            phrased = study.call(lead, "gx_query_catalog", phrase, "natural-language-alias")
+            self.assertEqual(phrased["total"], before["total"] + 2)
+            prior = {row["reference"] for row in before["items"]}
+            self.assertEqual({row["reference"] for row in phrased["items"]},
+                             prior | {card["reference"], "sky-companion@legacy"})
             with self.assertRaises(ScopeDenied):
                 study.call(lead, "gx_select_capability", {"method": card["reference"], "action": "enable",
                                                          "revision": 0}, "select-historical")
@@ -91,7 +94,7 @@ class AssetCatalog(unittest.TestCase):
             self.assertNotIn("source_ref", details)
 
     def test_new_index_wakes_once_then_withdraws_and_cold_replay_keeps_history(self):
-        args = {"kind": "all", "query": "天空校準"}
+        args = {"kind": "all", "category": archived()["category"], "query": "天空校準"}
         decision = {"decision": draft(watches=[{"event": "goal_changed", "subject_ref": "run"}])}
         with CloseStudy(self.workspace, reopen=True) as study:
             first = study.next_actor("run")

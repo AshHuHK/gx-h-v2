@@ -1,0 +1,28 @@
+{
+  "id": "org.gx.model-bindcraft",
+  "version": "1.0.0",
+  "api_version": "1.0",
+  "kind": "bundle",
+  "entrypoint": "plugin:register",
+  "gx_compat": ">=3.0,<4.0",
+  "dependencies": [],
+  "labels": {
+    "gx_capability_collections": "binder_design",
+    "gx_capability_tags": "binder_interface_design,binder_design,protein_design,end_to_end_campaign,hallucination",
+    "gx_capability_tags_zh": "\u7ed3\u5408\u5242\u754c\u9762\u8bbe\u8ba1,\u7ed3\u5408\u5242\u8bbe\u8ba1,\u86cb\u767d\u8bbe\u8ba1,\u7aef\u5230\u7aef\u8bbe\u8ba1\u6d3b\u52a8,\u5e7b\u5316\u8bbe\u8ba1",
+    "gx_science_io": "gx.target_spec/1 + structure -> gx.candidate_cohort/1"
+  },
+  "extensions": [
+    {
+      "id": "bindcraft-binder-campaign",
+      "contract": "capability",
+      "version": "1.0"
+    },
+    {
+      "id": "bindcraft-binder-campaign-binding",
+      "contract": "goal_method",
+      "version": "1.0"
+    }
+  ],
+  "description": "Run a bounded BindCraft binder-design campaign against any supplied target, reporting trajectories attempted, relaxed, sequence-designed and accepted as four separate counts, because BindCraft's own max_trajectories setting bounds successful trajectories rather than attempts and a campaign that accepted nothing must not read as a success."
+}

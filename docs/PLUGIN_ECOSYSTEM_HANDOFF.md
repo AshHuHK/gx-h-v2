@@ -268,3 +268,46 @@ cycles would otherwise report every design as open, and that reads like a findin
 a fault. The closure chemistry is taken from the specification and never inferred from
 coordinates, because guessing it picks whichever atom pair happens to be closest and returns a
 confident verdict about a bond nobody asked about.
+
+
+## org.gx.model-bindcraft@1.0.0
+
+Digest `0b7536ffcede3e577be254f7de1e54e3aba6b81c5f39dd1d7c74972e726c706b`, installed against
+that reviewed digest, `plugin verify` with no failures.
+
+Runnable here, measured before anything was written: python 3.10.12, jax 0.6.0 with
+`CudaDevice(id=0)`, colabdesign and pyrosetta both importing, AF2 parameters present in
+`code/BindCraft/params`, and 218 published filter entries in `settings_filters`.
+
+Two properties of its campaign loop decide how a Job must drive it, and both are silent.
+
+### max_trajectories does not bound attempts
+
+`generic_utils.check_n_trajectories` counts PDBs in **`Trajectory/Relaxed`** and compares that
+to the setting. It therefore bounds trajectories that got far enough to be relaxed, not
+attempts. A configuration too weak to produce a relaxable trajectory never increments it.
+
+Measured: with `max_trajectories: 1` and 20 soft iterations, **fourteen** trajectories ran at
+about two minutes each, every one triaged into `Clashing` or `LowConfidence`, `Relaxed` stayed
+empty, and the run ended only when the wall clock expired (exit 124). The setting named
+"max trajectories" had no effect at all.
+
+So the Job's wall budget is the real bound. The method records which bound stopped it, and
+reports four counts rather than one verdict — attempted, relaxed, MPNN-designed, accepted — so
+a campaign that ran and accepted nothing cannot read as a success, and cannot be confused with
+one that never started.
+
+### A plotting switch can end a healthy campaign
+
+`save_design_animations` defaults to true and renders the trajectory to MP4 through ffmpeg
+inside `binder_hallucination`. The first bounded run died at `colabdesign_utils.py:229` with a
+`CalledProcessError` from ffmpeg **after** the pipeline had already produced its structure. I
+had set `save_design_trajectory_plots: false` and missed that the animation has its own
+switch.
+
+A hypothesis worth recording as wrong: I assumed the conda-forge ffmpeg lacked an h264
+encoder. It does not — `libx264`, `libx264rgb`, `libopenh264` and `h264_nvenc` are all
+present. The real cause stayed hidden because matplotlib invokes ffmpeg with
+`-loglevel error`. The fix does not depend on knowing it: an automated design Job should not
+render video, so all three plot and animation switches are forced off by the method regardless
+of the preset.

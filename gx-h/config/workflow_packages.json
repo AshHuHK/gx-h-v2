@@ -155,6 +155,10 @@
     {
       "path": "org.gx.macrocycle-closure/1.0.0",
       "sha256": "9f51f3659ceb4308d24d014bb14653727f1db8686a4aed3ae1148f9876e49af8"
+    },
+    {
+      "path": "org.gx.model-bindcraft/1.0.0",
+      "sha256": "0b7536ffcede3e577be254f7de1e54e3aba6b81c5f39dd1d7c74972e726c706b"
     }
   ],
   "packages": [

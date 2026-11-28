@@ -1,0 +1,14 @@
+test_competing_route_names_preserve_each_nominations_question (acceptance.harness_integrity.goal.test_goal_carry.GoalCarry.test_competing_route_names_preserve_each_nominations_question) ... FAIL
+
+======================================================================
+FAIL: test_competing_route_names_preserve_each_nominations_question (acceptance.harness_integrity.goal.test_goal_carry.GoalCarry.test_competing_route_names_preserve_each_nominations_question)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/tmp/gx-goal-integrity-706b50a/acceptance/harness_integrity/goal/test_goal_carry.py", line 116, in test_competing_route_names_preserve_each_nominations_question
+    with self.assertRaises(SchemaInvalid) as caught:
+AssertionError: SchemaInvalid not raised
+
+----------------------------------------------------------------------
+Ran 1 test in 2.868s
+
+FAILED (failures=1)

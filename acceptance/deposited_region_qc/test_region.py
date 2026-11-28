@@ -18,8 +18,8 @@ CALMODULIN = ROOT / "acceptance/science_assets/reuse/materials/1CLL.cif"
 class TestRegion(unittest.TestCase):
     def test_frozen_reference_and_all_positive_and_negative_values(self):
         readback = reference.report()
-        self.assertEqual(readback, json.loads(reference.FORMAL.with_name("reference.json").read_bytes()))
-        self.assertEqual(reference.fixture_manifest(readback), json.loads(reference.FORMAL.read_bytes()))
+        reference.check_frozen(readback, json.loads(reference.FORMAL.with_name("reference.json").read_bytes()))
+        reference.check_frozen(reference.fixture_manifest(readback), json.loads(reference.FORMAL.read_bytes()))
         for sample in ("positive", "negative"):
             expected = readback[sample]
             out = MEASURE(reference.STRUCTURE, expected["selection"], READER)

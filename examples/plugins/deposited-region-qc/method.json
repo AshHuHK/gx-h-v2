@@ -28,7 +28,7 @@
       "training_data_lineage": "Deterministic analysis of supplied deposited coordinates and externally identified positions."
     },
     "source": {
-      "path": "{harness}/plugins/installed/org.gx.deposited-region-qc/1.0.0/region.py",
+      "path": "{harness}/plugins/installed/org.gx.deposited-region-qc/1.0.0/job-scripts/region.py",
       "sha256": "369491b67e72d160f999a6b8b5482966aba1bb8e9d85b37fb7d7b17990541fce"
     },
     "licence": "GX release source and record reader. Published wwPDB coordinates CC0.",
@@ -257,5 +257,5 @@
     ],
     "limitations": "One asymmetric-unit chain in model 1. Submit verified label IDs for each deposit. Unknown or missing sites have no measured distance. Refined B values and alternate coordinates depend on experiment, refinement and occupancy. Catalytic function, orientation, activity and biological dynamics require additional evidence."
   },
-  "entry_script": "region.py"
+  "entry_script": "job-scripts/region.py"
 }

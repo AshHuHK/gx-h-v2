@@ -1,0 +1,58 @@
+{
+  "run_id": "gxr_01m8gxx4yk7rc2v97a",
+  "opening": {
+    "method": "instrument-series@1",
+    "provider": "org.example.instrument-series@1.0.0"
+  },
+  "wait": {
+    "kind": "WAITING_CAPABILITY",
+    "intents": [
+      {
+        "intent": "intent_27af6572e88cec8c0ceed3658b9efc1e",
+        "revision": 2,
+        "goal_version": 1,
+        "capability": "instrument-series@1",
+        "pin": {
+          "provider": "org.example.instrument-series@1.0.0"
+        },
+        "reason": "Need the versioned gauge summary."
+      }
+    ],
+    "decision_ref": "gxa_f4c19bc143c5ba85710b2848979082bda148de182cbcde58cb25369ab9f1e1dc",
+    "continue_with": "gx-p0 capabilities --refresh after installing the requested method"
+  },
+  "wake": {
+    "intent": "intent_27af6572e88cec8c0ceed3658b9efc1e",
+    "revision": 2,
+    "goal_version": 1,
+    "capability": "instrument-series@1",
+    "pin": {
+      "provider": "org.example.instrument-series@1.0.0"
+    },
+    "reason": "Need the versioned gauge summary.",
+    "digest": "35cde3f00476e186b0ca1acdccbbc4841bf001d0e4d8332cc6898dd8f57496d8",
+    "provider": "org.example.instrument-series@1.0.0",
+    "provider_digest": "5c44c6d5cb1bbc5cd85b1986c416c29171fb09d54683d39cdafd2c4a8fecda3e",
+    "status": "selectable",
+    "event_id": 33
+  },
+  "post_install_active_before_selection": {},
+  "after_selection": {
+    "revision": 1,
+    "active": {
+      "instrument-series@1": "35cde3f00476e186b0ca1acdccbbc4841bf001d0e4d8332cc6898dd8f57496d8"
+    },
+    "digest": "748de75099b0824602eb93296b419c9d8efdbaadeb1c304ff8d8ec5e03e91db5"
+  },
+  "idle": {
+    "jobs": 0,
+    "host_turns": 0
+  },
+  "jobs": 0,
+  "ready_events": 1,
+  "lead_tasks": 2,
+  "first_pin_event": 31,
+  "wrong_provider": "ScopeDenied: SCOPE_DENIED: This Goal authorized a different provider for the future capability",
+  "wrong_digest": "VersionImmutable: VERSION_IMMUTABLE: Requested digest differs from the verified method",
+  "stale": "StaleRevision: STALE_REVISION: Capability view moved; read the current revision"
+}

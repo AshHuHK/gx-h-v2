@@ -1,0 +1,10 @@
+test_explicit_enable_can_bind_and_wake_without_prior_refresh (acceptance.harness_integrity.wait.test_future.FutureAuthorization.test_explicit_enable_can_bind_and_wake_without_prior_refresh) ... ok
+test_named_future_package_wakes_once_and_lead_selects_verified_bytes (acceptance.harness_integrity.wait.test_future.FutureAuthorization.test_named_future_package_wakes_once_and_lead_selects_verified_bytes) ... ok
+test_matching_installed_package_remains_outside_pi_method_scope (acceptance.harness_integrity.wait.test_future.RestrictedFutureAuthorization.test_matching_installed_package_remains_outside_pi_method_scope) ... ok
+test_cold_driver_recovers_after_interrupted_matching_refresh (acceptance.harness_integrity.wait.test_wait.WaterWait.test_cold_driver_recovers_after_interrupted_matching_refresh) ... ok
+test_wait_install_cold_resume (acceptance.harness_integrity.wait.test_wait.WaterWait.test_wait_install_cold_resume) ... ok
+
+----------------------------------------------------------------------
+Ran 5 tests in 32.594s
+
+OK

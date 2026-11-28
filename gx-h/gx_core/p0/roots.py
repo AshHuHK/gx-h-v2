@@ -602,6 +602,13 @@ class Roots:
                             "count duplicate interfaces to one original once. Choose the depth by decision impact.")
                 if packet.get("research_evidence_version"):
                     params["developerInstructions"] += v6_native.EVIDENCE_INSTRUCTIONS
+            if v62_native.PROPOSE_SKILL in json.loads(row["tool_names_json"] or "[]"):
+                params["developerInstructions"] += (
+                    " When a reusable procedure is missing, a specialist can distill it from an original passage. "
+                    "After searching the catalog, read that passage with gx_read_source and use "
+                    "gx_propose_knowledge_skill to capture the procedure, inputs, expected outputs and limits. "
+                    "GX retains the proposal in this Run. Use existing knowledge when it fits."
+                )
             if "catalog_discovery" in packet:
                 from . import catalog_survey
                 guidance = catalog_survey.OPENING_INSTRUCTION if harness_policy.enabled(packet) else catalog_survey.INSTRUCTION

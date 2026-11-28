@@ -17,6 +17,8 @@ OPEN = "gx_open_module"
 CANCEL = "gx_cancel_module"
 REPORT = "gx_submit_module_report"
 QUERY = "gx_query_catalog"
+PROPOSE_SKILL = "gx_propose_knowledge_skill"
+SKILL_READERS = frozenset(("gx_read_source", QUERY))
 
 def evidence_tool(name, version):
     """Project current and historical native tool menus from the one contract."""
@@ -185,6 +187,7 @@ def query_tool(brief):
 
 
 def module_tools(read_tools, brief, decide):
+    from . import harness_policy
     allowed = set(brief["allowed_tools"])
     available = []
     for tool in read_tools:
@@ -196,12 +199,15 @@ def module_tools(read_tools, brief, decide):
             available.append(tool)
     report = evidence_tool(REPORT, brief.get("evidence_policy"))
     available.extend((decide, report, query_tool(brief)))
+    if (PROPOSE_SKILL in allowed and SKILL_READERS <= allowed
+            and brief.get("harness_policy") == harness_policy.VERSION):
+        from . import knowledge_skills
+        available.append(knowledge_skills.tool_spec())
     if "gx_select_capability" in allowed:
         choice = contracts.native_goal_tool_spec("gx_select_capability")
         available.append({**choice, "description": "Enable or release one of this module's eligible methods. "
                           "Use its module_method_revision or the revision from your latest selection receipt. "
                           "The selection applies only to new work in this module."})
-    from . import harness_policy
     searchable = brief.get("researcher_handoff") or harness_policy.enabled(brief)
     available.extend(source_spec(name, searchable=searchable) for name in SOURCE_TOOLS if name in allowed)
     menu = [tool for tool in available if tool["name"] in allowed]
@@ -251,6 +257,9 @@ def lead_tools(brief):
     if harness_policy.enabled(brief) or brief.get("research_effort") == "deep":
         names.extend(name for name in SOURCE_TOOLS if name in brief.get("source_tools", ()))
     specs = [query_tool(brief)]
+    if brief.get("harness_policy") == harness_policy.VERSION and "gx_read_source" in names:
+        from . import knowledge_skills
+        specs.append(knowledge_skills.tool_spec())
     for name in names:
         if name == OPEN:
             specs.append(open_tool(brief))
@@ -271,16 +280,21 @@ def authorize_source(roots, row, params):
     from . import v6_decisions, v6_native
     packet = v6_native.brief(row)
     tool, turn = params["tool"], params["turnId"]
+    from . import harness_policy
+    proposal = tool == PROPOSE_SKILL
+    if proposal and (packet.get("harness_policy") != harness_policy.VERSION or
+                     not SKILL_READERS.issubset(json.loads(row["tool_names_json"]))):
+        raise ScopeDenied("A knowledge Skill proposal needs the active source reader and catalogue grant")
     if module_scope(packet):
         authorize_read(roots.conn, row, packet, tool, turn)
         return
-    from . import harness_policy
-    if (packet.get("scope") != "run" or tool not in packet.get("source_tools", ()) or
+    required = "gx_read_source" if proposal else tool
+    if (packet.get("scope") != "run" or required not in packet.get("source_tools", ()) or
             (not harness_policy.enabled(packet) and packet.get("research_effort") != "deep")):
         raise ScopeDenied("This decision has no delegated source evidence tool")
     _, task, _, _ = v6_decisions.authority(roots.conn, run_id=row["run_id"], task_id=row["task_id"],
                                           lease_id=row["lease_id"], thread_id=params["threadId"], turn_id=turn)
-    if task["scope"] != "run" or tool not in store.loads(task, "snapshot_json").get("source_tools", ()):
+    if task["scope"] != "run" or required not in store.loads(task, "snapshot_json").get("source_tools", ()):
         raise ScopeDenied("The source tool is outside the live Lead grant")
 
 
@@ -316,7 +330,8 @@ def authorize_read(conn, row, packet, tool, turn, ref=None):
     grant = json.loads(instance["grant_json"])
     from . import research_handoff
     grant_tool = "gx_task_context" if tool == research_handoff.HINT and packet.get("researcher_handoff") else tool
-    if grant_tool not in set(packet["allowed_tools"]) or grant_tool not in set(grant["tools"]):
+    required = SKILL_READERS | {PROPOSE_SKILL} if tool == PROPOSE_SKILL else {grant_tool}
+    if not required.issubset(packet["allowed_tools"]) or not required.issubset(grant["tools"]):
         raise ScopeDenied("Tool is outside the module grant")
     if ref is not None:
         if ref not in v62_modules.visible_refs(conn, instance):

@@ -344,6 +344,15 @@ def execute(args):
         if not (directory / "gx.db").exists():
             return {"status": "not_started"}
         with closing(existing_db(directory, readonly=True)) as conn:
+            if getattr(args, "summary", False):
+                from . import research_status
+                if selected:
+                    return research_status.summarize(conn, selected_run(conn))
+                authorize_workspace(conn)
+                runs = workspace.list_runs(conn)
+                if len(runs) == 1:
+                    return research_status.summarize(conn, runs[0])
+                return {"runs": [research_status.summarize(conn, run) for run in runs]}
             if selected:
                 return snapshot(conn, selected_run(conn)["run_id"])
             authorize_workspace(conn)
@@ -440,6 +449,9 @@ def main(argv=None):
         sub.add_argument("--state", required=True, type=Path)
         if name != "start":
             sub.add_argument("--run-id", help="Select a run within this workspace")
+        if name == "status":
+            sub.add_argument("--summary", action="store_true",
+                             help="Show progress, outstanding research handoffs and the cause of a budget pause")
         if name == "cohort":
             sub.add_argument("--stage", action="append", default=[],
                              help="Count identities occurring in every named stage; repeat for an intersection")

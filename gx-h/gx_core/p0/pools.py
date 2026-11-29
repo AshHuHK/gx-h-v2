@@ -230,7 +230,7 @@ def _kimi_model_entry(slug: str, display_name: str) -> dict[str, Any]:
         "slug": slug,
         "display_name": display_name,
         "description": f"{display_name} via Responses wire API.",
-        "default_reasoning_level": "high",
+        "default_reasoning_level": "max",
         "supported_reasoning_levels": [dict(level) for level in _KIMI_REASONING_LEVELS],
         "shell_type": "unified_exec",
         "tool_mode": "direct",
@@ -249,7 +249,7 @@ def _kimi_model_entry(slug: str, display_name: str) -> dict[str, Any]:
         # input item type "agent_message". Codex 0.169.0 multi-agent v1 uses standard
         # Responses items (CollabAgentToolCall) and runs native subagents cleanly on Kimi.
         "multi_agent_version": "v1",
-        "multi_agent_reasoning_effort": "high",
+        "multi_agent_reasoning_effort": "max",
         "supported_in_api": True,
         "visibility": "list",
         "priority": 0,
@@ -274,7 +274,7 @@ def _kimi_config_toml(*, model: str, models_path: Path, base_url: str, env_key: 
     return (
         f"model = {json.dumps(model)}\n"
         'model_provider = "kimi"\n'
-        'model_reasoning_effort = "high"\n'
+        'model_reasoning_effort = "max"\n'
         f"model_catalog_json = {json.dumps(str(models_path))}\n"
         "model_context_window = 262144\n"
         "check_for_update_on_startup = false\n"

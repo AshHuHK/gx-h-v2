@@ -435,10 +435,17 @@ def commit_report(conn, plan):
                                     f"WHERE d.run_id=? AND d.scope=? AND t.status IN ({marks})",
                                     (rid, module["scope"], *v6_goal.ACTIVE_TASKS)).fetchall():
                 v6_goal.cancel_decision(conn, rid, row[0], reason="GX delivered a sourced partial report")
+        produced_refs = sorted(
+            s["artifact_ref"]
+            for s in plan.bundle["sources"]
+            if any(isinstance(p, dict) and p.get("job_id") for p in s.get("receipts", ()))
+        )
         receipt = {k: plan.bundle[k] for k in ("module_instance_id", "module_id", "module_version", "run_id",
                                               "scope", "round", "version", "goal_version", "status", "author", "base")}
         receipt.update(operation_key=key, report_ref=ref, artifact_ref=ref,
                        report_sha256=plan.manifest.entries[0]["sha256"], source_refs=[s["artifact_ref"] for s in plan.bundle["sources"]])
+        if produced_refs:
+            receipt["produced_artifact_refs"] = produced_refs
         receipt["event_id"] = store.append_event(conn, run_id=rid, kind="v62.module.reported", actor=(
             identity["thread_id"] if identity else "GX"), subject_kind="module", subject_id=mid,
             payload=receipt, evidence_level="EXECUTION_OBSERVED")

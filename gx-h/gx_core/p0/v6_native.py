@@ -242,7 +242,7 @@ def _open_tool_with_seat(spec):
                 "'compute_design' for molecular/macrocycle backbone generation, sequence design, Stage-1 "
                 "filtering, co-folding, or GPU workflows; 'science_analysis' for literature, structure biology "
                 "(including deposited structure QC and CPU coordinate crosswalk / TargetSpec preparation via "
-                "macrocycle-target-prep@1), or hypothesis analysis; 'evidence_audit' for independent numerical/QC "
+                "macrocycle-target-prep@2), or hypothesis analysis; 'evidence_audit' for independent numerical/QC "
                 "verification."
             ),
         }
@@ -250,8 +250,8 @@ def _open_tool_with_seat(spec):
         base_desc = props["sub_budget"].get("description", "").strip()
         hint = (
             "Include positive api_calls, worker_tasks, job_submissions, and cpu_seconds for any module that runs "
-            "jobs (plus gpu_jobs and gpu_minutes when granting GPU methods such as macrocycle-boltzgen-generate@1 "
-            "or macrocycle-boltz2-cofold-eval@1); omitted budget lines block job execution."
+            "jobs (plus gpu_jobs and gpu_minutes when granting GPU methods such as macrocycle-boltzgen-generate@2 "
+            "or macrocycle-boltz2-cofold-eval@2); omitted budget lines block job execution."
         )
         if hint not in base_desc:
             props["sub_budget"]["description"] = f"{base_desc} {hint}".strip()

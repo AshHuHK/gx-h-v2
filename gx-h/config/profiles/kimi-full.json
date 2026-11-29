@@ -3,65 +3,65 @@
   "default": {
     "provider": "kimi",
     "model": "kimi-k3.1-pro",
-    "effort": "high"
+    "effort": "max"
   },
   "roles": {
     "main": {
       "provider": "kimi",
       "model": "kimi-k3.1-pro",
-      "effort": "high",
+      "effort": "max",
       "multi_agent": true
     },
     "coordinator": {
       "provider": "kimi",
       "model": "kimi-k3.1-pro",
-      "effort": "high"
+      "effort": "max"
     },
     "planner": {
       "provider": "kimi",
       "model": "kimi-k3.1-pro",
-      "effort": "high",
+      "effort": "max",
       "multi_agent": true
     },
     "researcher": {
       "provider": "kimi",
       "model": "kimi-k3.1-pro",
-      "effort": "high"
+      "effort": "max"
     },
     "evidence_reviewer": {
       "provider": "kimi",
       "model": "kimi-k3.1-pro",
-      "effort": "high"
+      "effort": "max"
     },
     "evaluation_designer": {
       "provider": "kimi",
       "model": "kimi-k3.1-pro",
-      "effort": "high"
+      "effort": "max"
     },
     "skill_author": {
       "provider": "kimi",
       "model": "kimi-k3.1-pro",
-      "effort": "high"
+      "effort": "max"
     },
     "adapter_author": {
       "provider": "kimi",
       "model": "kimi-k3.1-pro",
-      "effort": "high"
+      "effort": "max"
     },
     "executor": {
       "provider": "kimi",
       "model": "kimi-k3.1-pro",
-      "effort": "high"
+      "effort": "max"
     },
     "verifier": {
       "provider": "kimi",
       "model": "kimi-k3.1-pro",
-      "effort": "high"
+      "effort": "max"
     },
     "improver": {
       "provider": "kimi",
       "model": "kimi-k3.1-pro",
-      "effort": "high"
+      "effort": "max"
     }
   },
   "seat_rules": {
@@ -69,7 +69,7 @@
       "pool_id": "kimi",
       "provider": "kimi",
       "model": "kimi-k3.1-pro",
-      "effort": "high",
+      "effort": "max",
       "role": "planner",
       "multi_agent": true
     },
@@ -77,42 +77,42 @@
       "pool_id": "kimi",
       "provider": "kimi",
       "model": "kimi-k3.1-pro",
-      "effort": "high",
+      "effort": "max",
       "role": "planner"
     },
     "science_analysis": {
       "pool_id": "kimi",
       "provider": "kimi",
       "model": "kimi-k3.1-pro",
-      "effort": "high",
+      "effort": "max",
       "role": "researcher"
     },
     "evidence_audit": {
       "pool_id": "kimi",
       "provider": "kimi",
       "model": "kimi-k3.1-pro",
-      "effort": "high",
+      "effort": "max",
       "role": "evidence_reviewer"
     },
     "compute_design": {
       "pool_id": "kimi",
       "provider": "kimi",
       "model": "kimi-k3.1-pro",
-      "effort": "high",
+      "effort": "max",
       "role": "executor"
     },
     "worker": {
       "pool_id": "kimi",
       "provider": "kimi",
       "model": "kimi-k3.1-pro",
-      "effort": "high",
+      "effort": "max",
       "role": "executor"
     },
     "main": {
       "pool_id": "kimi",
       "provider": "kimi",
       "model": "kimi-k3.1-pro",
-      "effort": "high",
+      "effort": "max",
       "role": "main",
       "multi_agent": true
     }

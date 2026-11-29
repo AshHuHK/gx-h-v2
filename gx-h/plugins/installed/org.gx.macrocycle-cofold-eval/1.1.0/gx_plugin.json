@@ -1,0 +1,28 @@
+{
+  "id": "org.gx.macrocycle-cofold-eval",
+  "version": "1.1.0",
+  "api_version": "1.0",
+  "kind": "bundle",
+  "entrypoint": "plugin:register",
+  "gx_compat": ">=3.0,<4.0",
+  "dependencies": [],
+  "labels": {
+    "gx_capability_collections": "macrocycle_design",
+    "gx_capability_tags": "orthogonal_structure_validation,macrocycle_design,cyclic_peptide,fold_orthogonal,interface_scoring",
+    "gx_capability_tags_zh": "正交结构验证,大环肽设计,环肽设计,正交共折叠,结合界面打分",
+    "gx_science_io": "gx.target_spec/1|2 + structure (+ optional gx.evaluation_criteria/1) -> gx.candidate_cohort/2 + refolded-complex.cif + interface-metrics.json"
+  },
+  "extensions": [
+    {
+      "id": "macrocycle-boltz2-cofold-eval",
+      "contract": "capability",
+      "version": "2.0"
+    },
+    {
+      "id": "macrocycle-boltz2-cofold-eval-binding",
+      "contract": "goal_method",
+      "version": "2.0"
+    }
+  ],
+  "description": "Orthogonal topology-preserving macrocycle co-folding and interface evaluation with Boltz-2 (v2): accepts gx.target_spec/1|2 plus optional frozen gx.evaluation_criteria/1, refuses conflicting bare overrides, enforces strict hotspot_origin rules, evaluates 3 orthogonal verdicts (geometry, site_contact, pose_preservation) and overall_verdict (PROMOTABLE/REJECTED/INSUFFICIENT_EVIDENCE) with raw finite floats, inspects raw model _struct_conn before GX annotation for 4-source topology_evidence, and publishes strict gx.candidate_cohort/2 plus refolded-complex.cif and interface-metrics.json."
+}

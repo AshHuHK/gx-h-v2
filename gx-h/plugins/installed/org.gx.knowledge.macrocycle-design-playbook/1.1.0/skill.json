@@ -1,0 +1,40 @@
+{
+  "schema": "gx.knowledge-skill/1",
+  "reference": "macrocycle-design-playbook@1.1.0",
+  "category": "macrocycle_design",
+  "title": "Universal Cyclic Macrocycle Design and Orthogonal Verdict Playbook (v1.1.0 / @2)",
+  "purpose": "Guide Leads and researchers through the v1.1.0 (@2) universal macrocycle design workflow with explicit hotspot_origin provenance, pre-observation frozen gx.evaluation_criteria/1, raw unrounded finite-float gating, 4-source covalent topology provenance, and 3-column orthogonal verdicts (geometry, site_contact, pose_preservation -> PROMOTABLE / REJECTED / INSUFFICIENT_EVIDENCE).",
+  "inputs": [
+    "Raw protein target coordinates (.cif, .mmcif, .pdb, or gzipped equivalent)",
+    "Optional full-length UniProt/construct target_sequence for signal-peptide and gap offset crosswalk",
+    "Explicit hotspot_origin (pi_specified | researcher_explicit | auto_surface_heuristic) paired consistently with hotspot_residues and optional forbidden_residues",
+    "Pre-observation frozen evaluation criteria settings: require_site_contact, min_hotspot_hits, min_hotspot_coverage, require_pose_preservation, max_pose_rmsd_angstrom, goal_version, branch_revision"
+  ],
+  "outputs": [
+    "Prepared target coordinates (prepared-target.cif), strict gx.target_spec/2, pre-observation frozen evaluation-criteria.json (gx.evaluation_criteria/1 with target_spec_sha256), and residue-crosswalk.json from macrocycle-target-prep@2",
+    "Deduplicated cyclic candidate cohort (gx.candidate_cohort/2) with 4-source topology_evidence, cohort-batch.json, top-candidate.cif, and structures/ from macrocycle-boltzgen-generate@2",
+    "Self-calibrated raw-float Stage-1 QC cohort (gx.candidate_cohort/2), stage1-qc.json, and passing-candidate.cif (only when PROMOTABLE) from macrocycle-stage1-filter@2",
+    "Orthogonal Boltz-2 refolded-complex.cif, interface-metrics.json (gx.macrocycle-cofold-eval/2), and gx.candidate_cohort/2 with 3-column verdicts and mapping_denominators from macrocycle-boltz2-cofold-eval@2"
+  ],
+  "instructions": [
+    "Stage 0 (Target Prep & Criteria Freeze): Run macrocycle-target-prep@2 on CPU to extract model 1 polymer chains, reconcile residue offsets, enforce explicit hotspot_origin (refusing require_site_contact=true on auto_surface_heuristic), and emit prepared-target.cif, target-spec.json (gx.target_spec/2), and evaluation-criteria.json (gx.evaluation_criteria/1 carrying target_spec_sha256).",
+    "Stage 1 (Cyclic Generation): Run macrocycle-boltzgen-generate@2 with prepared-target.cif and target-spec.json, inheriting frozen length_range (0/0) and forbidden_clearance_angstrom (-1.0) without conflicting bare overrides; inspect raw model _struct_conn before GX annotation (4-source topology_evidence) and apply raw finite-float checks.",
+    "Stage 2 (Stage-1 Deterministic QC): Run macrocycle-stage1-filter@2 on CPU with forbidden_clearance_angstrom=-1.0 (inherit), self-calibrating on 4DJS/7BOB/6RLV and enforcing raw unrounded finite-float comparisons (never rounding 3.99996 to 4.0 or 1.38004 to 1.38) before writing passing-candidate.cif.",
+    "Stage 3 (Orthogonal Co-Folding & 3-Column Verdicts): Run macrocycle-boltz2-cofold-eval@2 with [structure, target_spec] or [structure, target_spec, evaluation_criteria], inheriting frozen gates; inspect raw Boltz-2 model0_cif _struct_conn before GX annotation (gx_added_annotation.counts_as_independent_evidence=false); evaluate geometry_verdict, site_contact_verdict, and pose_preservation_verdict -> PROMOTABLE / REJECTED / INSUFFICIENT_EVIDENCE, never promoting INSUFFICIENT_EVIDENCE or downgrading missing-receptor runs to monomer_geometry.",
+    "Stage 4 (Epistemic Discipline): Treat iptm, ptm, binder_mean_plddt, and mean_ipae as diagnostic only unless explicit pre-observation confidence_gates exist; report full denominators (generated, distinct_entities, evaluated, passed, promotable, rejected, insufficient_evidence, interface_passed) and separate layers 1-3 computational compatibility from unverified layer 4 wet-lab activity."
+  ],
+  "limitations": "Knowledge-only procedural guidance; grants no execution authority. Computational structural compatibility and 3-column orthogonal co-folding verdicts never prove wet-lab cyclization yield, binding affinity, proteolytic stability, cell permeability, or biological activity. GX-appended _struct_conn annotations never count as independent model connectivity evidence. Boltz-2 protein chains model L-amino acids; mixed-chirality D-amino acid controls carry explicit stereochemical caveats.",
+  "aliases": [
+    "macrocycle-sop",
+    "macrocycle-sop-v2",
+    "cyclic-peptide-design-playbook",
+    "boltzgen-boltz2-macrocycle-workflow"
+  ],
+  "source": {
+    "origin": "GX Station Universal Macrocycle Design Playbook v1.1.0 (repair-v2)",
+    "locator": "source.txt, header and sections 1-5",
+    "sha256": "022adc5197ba1965bc10cff398aa072575ed7016cc20b9a0d39cdfb4eae9ff87",
+    "char_start": 0,
+    "quote": "Universal Macrocycle Design Standard Operating Procedure (GX Station Playbook v1.1.0)."
+  }
+}

@@ -1,0 +1,194 @@
+{
+  "entry_script": "job-scripts/stage1_filter.py",
+  "manifest": {
+    "capability_id": "macrocycle-stage1-filter",
+    "version": "2",
+    "kind": "SCIENTIFIC_TOOL",
+    "env_id": "control-plane-python",
+    "entry": {
+      "argv_template": [
+        "{env.python}",
+        "-I",
+        "-B",
+        "{entry_script}",
+        "--structure",
+        "{in.structure}",
+        "--target-spec",
+        "{in.target_spec}",
+        "--controls",
+        "{data.0}",
+        "--binder-chain",
+        "{param.binder_chain}",
+        "--bond-min-angstrom",
+        "{param.bond_min_angstrom}",
+        "--bond-max-angstrom",
+        "{param.bond_max_angstrom}",
+        "--require-struct-conn",
+        "{param.require_struct_conn}",
+        "--min-clash-angstrom",
+        "{param.min_clash_angstrom}",
+        "--forbidden-clearance-angstrom={param.forbidden_clearance_angstrom}",
+        "--out",
+        "{out.dir}"
+      ]
+    },
+    "parameter_defaults": {
+      "binder_chain": "",
+      "bond_min_angstrom": 1.28,
+      "bond_max_angstrom": 1.38,
+      "require_struct_conn": "true",
+      "min_clash_angstrom": 2.0,
+      "forbidden_clearance_angstrom": -1.0
+    },
+    "method_card": {
+      "family": "macrocycle_closure_validation",
+      "objective": "Deterministically validate (v2) whether a candidate macrocycle carries an explicit covalent closure declaration, physically valid raw closing bond length, zero intra-ring steric clashes, and required raw heavy-atom clearance from every declared forbidden target residue, refusing bare parameter conflicts against frozen TargetSpec constraints.",
+      "mechanism": "Re-checks all three upstream known-closed macrocycle controls (4DJS, 7BOB, 6RLV) with raw unrounded finite floats before judging any input and refuses to emit a verdict if any control fails. Accepts gx.target_spec/1 or gx.target_spec/2 and refuses explicit bare forbidden_clearance_angstrom disagreeing with frozen TargetSpec. Performs all closing-bond, steric-clash, and forbidden-clearance threshold comparisons using raw unrounded finite floats (never rounding before gating). Records 4-source topology_evidence, mapping_denominators, raw_measurements, and verdicts (geometry_verdict, site_contact_verdict=N/A, pose_preservation_verdict=N/A, overall_verdict, applicable_scope=stage1_geometry). Copies passing-candidate.cif ONLY when overall_verdict == PROMOTABLE.",
+      "estimator": "Exact deterministic geometry and topology checks with raw finite floats: controls_passed (must be 3/3), evaluated_count, passed_count (0 or 1), declared_connections, closure_bond_angstrom, intra_ring_clash_count, and min_forbidden_clearance_angstrom.",
+      "training_data_lineage": "Deterministic geometry only; no trained model. Self-calibration controls are public wwPDB entries 4DJS, 7BOB, and 6RLV.",
+      "applicable_domain": {
+        "structure": {
+          "accepts": "Any macrocycle monomer (e.g. 6BEN) or target-macrocycle complex in mmCIF or PDB format paired with a gx.target_spec/1 or gx.target_spec/2.",
+          "randomness": {
+            "mode": "deterministic",
+            "why": "Pure deterministic coordinate geometry and connection-record inspection using raw finite floats."
+          }
+        }
+      }
+    },
+    "source": {
+      "path": "{harness}/plugins/installed/org.gx.macrocycle-stage1-filter/1.1.0/job-scripts/stage1_filter.py",
+      "sha256": "66aa546692729ce4eea0f2bade7713e8a3dd0dbd0f30d55dff39ef26b296e59c"
+    },
+    "licence": "GX release source. Control structures are public wwPDB coordinates redistributed in upstream test data.",
+    "licence_basis": "Original stdlib-only GX plugin implementation. Public wwPDB archival coordinates are CC0.",
+    "resources": {
+      "cpu_threads": 1,
+      "wall_seconds": 180,
+      "memory_mib": 2048
+    },
+    "weights": [],
+    "required_data": [
+      "{harness}/var/science-data/cyclic-closure-controls"
+    ],
+    "outputs": [
+      {
+        "name": "candidate-cohort.json",
+        "kind": "file:gx_candidate_cohort",
+        "required": true,
+        "nature": "analysis",
+        "source_roles": [
+          "structure",
+          "target_spec"
+        ],
+        "metric_specs": {
+          "controls_passed": {
+            "reader": "json/1",
+            "op": "integer/1",
+            "pointer": "/candidates/0/scores/0/value",
+            "unit": "1",
+            "places": 0,
+            "scope": {
+              "cohort": "/cohort_id",
+              "target": "/target_id",
+              "capability": "/produced_by/capability"
+            }
+          },
+          "evaluated_count": {
+            "reader": "json/1",
+            "op": "integer/1",
+            "pointer": "/denominators/evaluated",
+            "unit": "1",
+            "places": 0,
+            "scope": {
+              "cohort": "/cohort_id",
+              "target": "/target_id",
+              "capability": "/produced_by/capability"
+            }
+          },
+          "passed_count": {
+            "reader": "json/1",
+            "op": "integer/1",
+            "pointer": "/denominators/passed",
+            "unit": "1",
+            "places": 0,
+            "scope": {
+              "cohort": "/cohort_id",
+              "target": "/target_id",
+              "capability": "/produced_by/capability"
+            }
+          },
+          "declared_connections": {
+            "reader": "json/1",
+            "op": "integer/1",
+            "pointer": "/candidates/0/closure/declared_connections",
+            "unit": "1",
+            "places": 0,
+            "scope": {
+              "cohort": "/cohort_id",
+              "target": "/target_id",
+              "capability": "/produced_by/capability"
+            }
+          },
+          "closure_bond_angstrom": {
+            "reader": "json/1",
+            "op": "decimal/1",
+            "pointer": "/candidates/0/closure/bond_length_angstrom",
+            "unit": "angstrom",
+            "places": 3,
+            "scope": {
+              "cohort": "/cohort_id",
+              "target": "/target_id",
+              "capability": "/produced_by/capability"
+            }
+          },
+          "intra_ring_clash_count": {
+            "reader": "json/1",
+            "op": "integer/1",
+            "pointer": "/candidates/0/scores/1/value",
+            "unit": "1",
+            "places": 0,
+            "scope": {
+              "cohort": "/cohort_id",
+              "target": "/target_id",
+              "capability": "/produced_by/capability"
+            }
+          },
+          "min_forbidden_clearance_angstrom": {
+            "reader": "json/1",
+            "op": "decimal/1",
+            "pointer": "/candidates/0/scores/2/value",
+            "unit": "angstrom",
+            "places": 3,
+            "scope": {
+              "cohort": "/cohort_id",
+              "target": "/target_id",
+              "capability": "/produced_by/capability"
+            }
+          }
+        }
+      },
+      {
+        "name": "passing-candidate.cif",
+        "kind": "file:mmcif_structure",
+        "required": false,
+        "nature": "analysis",
+        "source_roles": [
+          "structure",
+          "target_spec"
+        ]
+      },
+      {
+        "name": "stage1-qc.json",
+        "kind": "file:json_report",
+        "required": true,
+        "nature": "analysis",
+        "source_roles": [
+          "structure",
+          "target_spec"
+        ]
+      }
+    ],
+    "limitations": "Stage-1 QC checks covalent connection declarations, raw closing bond separation, intra-ring non-adjacent heavy-atom clashes, cyclic physicochemical properties, and raw forbidden-region heavy-atom clearance on static coordinates. Passing Stage-1 is necessary for chemical closure and clearance but does not establish site contact, pose preservation, folding stability, binding affinity, permeability, or experimental activity; orthogonal topology-preserving co-folding (macrocycle-boltz2-cofold-eval@2) is a separate stage."
+  }
+}

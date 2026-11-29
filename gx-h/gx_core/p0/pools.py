@@ -244,7 +244,11 @@ def _kimi_model_entry(slug: str, display_name: str) -> dict[str, Any]:
         "truncation_policy": {"mode": "bytes", "limit": 10000},
         "experimental_supported_tools": [],
         "include_apps_usage_instructions": False,
-        "multi_agent_version": "v2",
+        "supports_parallel_tool_calls": True,
+        # Kimi's /v1/responses endpoint rejects OpenAI-proprietary multi-agent v2
+        # input item type "agent_message". Codex 0.169.0 multi-agent v1 uses standard
+        # Responses items (CollabAgentToolCall) and runs native subagents cleanly on Kimi.
+        "multi_agent_version": "v1",
         "multi_agent_reasoning_effort": "high",
         "supported_in_api": True,
         "visibility": "list",

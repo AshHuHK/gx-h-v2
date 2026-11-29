@@ -17,6 +17,7 @@ CONSTRAINT_KEYS = (
     "artifact_shas",
     "hotspot_residues",
     "forbidden_residues",
+    "forbidden_clearance_angstrom",
     "residue_offset",
     "numbering",
     "signal_peptide_offset",
@@ -25,6 +26,7 @@ CONSTRAINT_KEYS = (
     "closure_type",
 )
 HEADER_MAX_BYTES = 6144
+CONSTRAINT_JSON_MAX_BYTES = 262144
 
 
 def _has_table(conn: sqlite3.Connection, name: str) -> bool:
@@ -603,6 +605,10 @@ def _compact_value(value: Any, *, max_list: int = 16, max_str: int = 120) -> Any
     return _excerpt(str(value), max_str)
 
 
+def _is_empty_constraint(value: Any) -> bool:
+    return value is None or value == "" or value == [] or value == {}
+
+
 def _scan_constraints(obj: Any, found: dict[str, Any], *, depth: int = 0, budget: list[int] | None = None) -> None:
     if budget is None:
         budget = [128]
@@ -611,8 +617,16 @@ def _scan_constraints(obj: Any, found: dict[str, Any], *, depth: int = 0, budget
     budget[0] -= 1
     if isinstance(obj, dict):
         for key in CONSTRAINT_KEYS:
-            if key in obj and key not in found and obj[key] is not None:
-                found[key] = _compact_value(obj[key])
+            if key not in obj or obj[key] is None:
+                continue
+            val = obj[key]
+            existing = found.get(key)
+            if key not in found or (_is_empty_constraint(existing) and not _is_empty_constraint(val)):
+                if key == "forbidden_residues" and isinstance(val, list) and val:
+                    found["forbidden_residues_count"] = len(val)
+                elif key == "hotspot_residues" and isinstance(val, list) and val:
+                    found["hotspot_residues_count"] = len(val)
+                found[key] = _compact_value(val)
         for val in obj.values():
             if isinstance(val, (dict, list)):
                 _scan_constraints(val, found, depth=depth + 1, budget=budget)
@@ -663,8 +677,11 @@ def _extract_constraints(
         if isinstance(ref, str) and not any(s[0] == ref for s in source_refs):
             source_refs.append((ref, None, None, ""))
 
+    # Inspect newest source artifacts first so final adopted TargetSpec/CandidateCohort
+    # artifacts take precedence over earlier drafts when both are listed in a report.
+    ordered_sources = list(reversed(source_refs))
     inspected = 0
-    for ref, sha, kind, out_names in source_refs:
+    for ref, sha, kind, out_names in ordered_sources:
         if visible_refs and ref not in visible_refs:
             continue
         meta = conn.execute(
@@ -683,7 +700,7 @@ def _extract_constraints(
                 shas.setdefault(ref, art_sha)
         media = (meta["media_type"] or "").partition(";")[0].strip().lower()
         is_json = media == "application/json" or media.endswith("+json") or (meta["rel_path"] or "").lower().endswith(".json")
-        if is_json and (meta["bytes"] or 0) <= 32768 and inspected < 6:
+        if is_json and (meta["bytes"] or 0) <= CONSTRAINT_JSON_MAX_BYTES and inspected < 8:
             inspected += 1
             try:
                 doc = assets.read_json(ref)
@@ -700,9 +717,9 @@ def _extract_constraints(
                         critical_refs.append(ref)
                         if art_sha:
                             shas.setdefault(ref, art_sha)
-                before = len(found)
+                before_snapshot = dict(found)
                 _scan_constraints(doc, found)
-                if len(found) > before:
+                if found != before_snapshot:
                     critical_refs.append(ref)
                     if art_sha:
                         shas.setdefault(ref, art_sha)
@@ -776,12 +793,16 @@ def _compact_commitment(item: Any) -> Any:
 
 def _compact_hypotheses(brief: dict[str, Any]) -> list[dict[str, Any]]:
     items: list[dict[str, Any]] = []
+    seen_ids: set[str] = set()
     for route in brief.get("research_intents", ())[:8]:
         if not isinstance(route, dict):
             continue
+        rid = str(route.get("intent") or route.get("route_intent") or "")
+        if rid:
+            seen_ids.add(rid)
         items.append(
             {
-                "id": route.get("intent") or route.get("route_intent") or "",
+                "id": rid,
                 "status": route.get("binding_state") or route.get("phase") or "open",
                 "excerpt": _excerpt(route.get("question") or "", 140),
             }
@@ -793,11 +814,37 @@ def _compact_hypotheses(brief: dict[str, Any]) -> list[dict[str, Any]]:
             if not isinstance(claim, dict):
                 continue
             maturity = claim.get("maturity") if isinstance(claim.get("maturity"), dict) else {}
+            cid = str(claim.get("claim_revision_id") or claim.get("claim_ref") or claim.get("hypothesis_id") or "")
+            if cid and cid in seen_ids:
+                continue
+            if cid:
+                seen_ids.add(cid)
             items.append(
                 {
-                    "id": claim.get("claim_revision_id") or claim.get("claim_ref") or claim.get("hypothesis_id") or "",
+                    "id": cid,
                     "status": maturity.get("stage") or claim.get("level") or "active",
                     "excerpt": _excerpt(claim.get("statement") or "", 140),
+                }
+            )
+    if len(items) < 8:
+        for branch in brief.get("branches", ()):
+            if len(items) >= 8:
+                break
+            if not isinstance(branch, dict):
+                continue
+            hyp = branch.get("hypothesis")
+            if not isinstance(hyp, str) or not hyp.strip():
+                continue
+            bid = str(branch.get("branch_id") or branch.get("branch") or "")
+            if bid and bid in seen_ids:
+                continue
+            if bid:
+                seen_ids.add(bid)
+            items.append(
+                {
+                    "id": bid,
+                    "status": str(branch.get("status") or "OPEN"),
+                    "excerpt": _excerpt(hyp, 140),
                 }
             )
     return items
@@ -881,7 +928,15 @@ def fit_pinned_handoff_header(header: dict[str, Any], max_bytes: int) -> dict[st
                 item["structured_constraints"] = {
                     k: v
                     for k, v in item["structured_constraints"].items()
-                    if k in ("target_spec_ref", "candidate_cohort_ref", "residue_offset", "closure_type")
+                    if k in (
+                        "target_spec_ref",
+                        "candidate_cohort_ref",
+                        "residue_offset",
+                        "closure_type",
+                        "forbidden_residues_count",
+                        "hotspot_residues_count",
+                        "forbidden_clearance_angstrom",
+                    )
                 }
             if _json_bytes(data) <= max_bytes:
                 break
@@ -1051,11 +1106,18 @@ def build_pinned_handoff_header(
             "quantitative_commitments",
             "research_intents",
             "claims",
+            "branches",
             "research_topic_findings",
             "peer_hints",
         ):
-            if extra_context.get(ctx_key) and not context_view.get(ctx_key):
-                context_view[ctx_key] = extra_context[ctx_key]
+            if extra_context.get(ctx_key):
+                if ctx_key == "branches":
+                    existing_branches = list(context_view.get("branches") or ())
+                    has_hyp = any(isinstance(b, dict) and b.get("hypothesis") for b in existing_branches)
+                    if not has_hyp:
+                        context_view["branches"] = [*existing_branches, *list(extra_context["branches"])]
+                elif not context_view.get(ctx_key):
+                    context_view[ctx_key] = extra_context[ctx_key]
 
     header = {
         "goal_version": brief.get("goal_version"),

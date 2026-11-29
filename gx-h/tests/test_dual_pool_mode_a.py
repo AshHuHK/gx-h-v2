@@ -51,7 +51,8 @@ class DualPoolAndModeATests(unittest.TestCase):
             self.assertTrue({"k3.1-pro", "kimi-k3.1-pro", "k3", "kimi-k3"}.issubset(slugs))
             for entry in models_doc["models"]:
                 self.assertIn("model_messages", entry)
-                self.assertEqual(entry.get("multi_agent_version"), "v2")
+                self.assertEqual(entry.get("multi_agent_version"), "v1")
+                self.assertIs(entry.get("supports_parallel_tool_calls"), True)
             # OAuth home was never created or modified
             self.assertFalse((Path(tmp) / "oauth_home").exists())
 
@@ -789,6 +790,225 @@ class DualPoolAndModeATests(unittest.TestCase):
                 )
                 self.assertIn("gxa_target_spec_1", mod_hdr["pinned_evidence_refs"])
                 self.assertNotIn("gxa_rep_1", mod_hdr["pinned_evidence_refs"])
+            finally:
+                conn.close()
+
+    def test_large_target_spec_overrides_empty_draft_and_branch_hypotheses_pin(self):
+        """Regression test: >32 KB TargetSpec (e.g. 387 forbidden residues) overrides empty draft and v6_branches populate active_hypotheses."""
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            db_path = tmp_path / "gx.db"
+            conn = store.open_store(db_path)
+            try:
+                p0_schema.install(conn)
+                rid = "gxr_large_ts_01"
+
+                def _put_json(tx, ref, kind, rel_name, doc):
+                    raw = ids.canonical_json(doc).encode("utf-8")
+                    out_p = tmp_path / "artifacts" / "files" / rel_name
+                    out_p.parent.mkdir(parents=True, exist_ok=True)
+                    out_p.write_bytes(raw)
+                    sha = hashlib.sha256(raw).hexdigest()
+                    tx.execute(
+                        "INSERT INTO artifacts(artifact_ref,run_id,kind,media_type,namespace,rel_path,sha256,bytes,created_at,provenance_json) "
+                        "VALUES(?,?,?,'application/json','files',?,?,?,'2026-11-29T00:00:00Z','{}')",
+                        (ref, rid, kind, rel_name, sha, len(raw)),
+                    )
+                    return sha, len(raw)
+
+                with store.transaction(conn) as tx:
+                    tx.execute(
+                        "INSERT INTO budgets(budget_ref,parent_ref,run_id,limits_json,spent_json,reserved_json,created_at,updated_at) "
+                        "VALUES('gxb_lg_1',NULL,?,'{}','{}','{}','2026-11-29T00:00:00Z','2026-11-29T00:00:00Z')",
+                        (rid,),
+                    )
+                    tx.execute(
+                        "INSERT INTO runs(run_id,project_ref,objective,status,budget_ref,inputs_json,host_json,created_at,updated_at) "
+                        "VALUES(?,'proj','Design TL1A trimer cyclic peptide','ACTIVE','gxb_lg_1','{\"inputs\":{\"discovery_policy\":\"gx.catalog/1\"},\"files\":[]}','{}','2026-11-29T00:00:00Z','2026-11-29T00:00:00Z')",
+                        (rid,),
+                    )
+                    tx.execute(
+                        "INSERT INTO v6_goals(run_id,goal,goal_version,capabilities_json,materials_json,limits_json) "
+                        "VALUES(?,'Design TL1A trimer cyclic peptide',1,'{}','[]','{}')",
+                        (rid,),
+                    )
+                    lead_seat = seat_routing.persist_scope_seat(
+                        tx,
+                        rid,
+                        "run",
+                        {
+                            "pool_id": "kimi",
+                            "model_provider": "kimi",
+                            "model": "k3.1-pro",
+                            "reasoning_effort": "high",
+                            "seat_category": "run_lead",
+                            "role": "planner",
+                            "multi_agent": True,
+                        },
+                    )
+                    lead_tid = v6_goal.persist_brief(
+                        tx,
+                        rid,
+                        "run",
+                        {"run_id": rid, "scope": "run", "goal": "Design TL1A trimer cyclic peptide", "evidence_refs": []},
+                        None,
+                        1,
+                        "evt_lg_lead",
+                        1,
+                        "gxb_lg_1",
+                        seat_spec=lead_seat,
+                    )
+                    lead_ctx = tx.execute("SELECT context_ref FROM v6_decision_tasks WHERE task_id=?", (lead_tid,)).fetchone()[0]
+
+                    draft_spec = {
+                        "schema": "gx.target_spec/1",
+                        "hotspot_residues": [{"chain": "A", "number": 37, "expected_residue": "GLN"}],
+                        "forbidden_residues": [],
+                    }
+                    draft_sha, draft_len = _put_json(tx, "gxa_ts_draft", "gx_target_spec", "draft/target-spec.json", draft_spec)
+                    self.assertLess(draft_len, 4096)
+
+                    # Final 50+ KB TargetSpec with 387 forbidden residues (mimicking 2RE9 homotrimer)
+                    final_spec = {
+                        "schema": "gx.target_spec/1",
+                        "hotspot_residues": [
+                            {"chain": "A", "number": n, "expected_residue": "ALA"} for n in (34, 35, 36, 37)
+                        ],
+                        "forbidden_residues": [
+                            {"chain": "A" if i < 130 else ("B" if i < 260 else "C"), "number": i + 1, "expected_residue": "GLY", "scheme": "author"}
+                            for i in range(387)
+                        ],
+                        "forbidden_clearance_angstrom": 4.0,
+                        "numbering": [{"chain": "A", "offset": 0, "residue_count": 164, "notes": "X" * 100} for _ in range(80)],
+                        "design_constraints": {"chemistry": "head_to_tail_amide", "excluded_amino_acids": "C"},
+                    }
+                    final_sha, final_len = _put_json(tx, "gxa_ts_final", "gx_target_spec", "final/target-spec.json", final_spec)
+                    self.assertGreater(final_len, 32768)
+
+                    rep_bundle = {
+                        "schema": "gx.v62.module_report_bundle.1",
+                        "status": "COMPLETE",
+                        "findings": [{"text": "Adopted intact 2RE9 A/B/C trimer TargetSpec with 387 forbidden residues.", "source_refs": ["gxa_ts_final"]}],
+                        "sources": [
+                            {"artifact_ref": "gxa_ts_draft", "sha256": draft_sha, "kind": "gx_target_spec"},
+                            {"artifact_ref": "gxa_ts_final", "sha256": final_sha, "kind": "gx_target_spec"},
+                        ],
+                        "artifact_refs": ["gxa_ts_draft", "gxa_ts_final"],
+                    }
+                    _put_json(tx, "gxa_rep_lg", "module_report_bundle", "rep-lg.json", rep_bundle)
+                    seat_routing.persist_scope_seat(
+                        tx,
+                        rid,
+                        "module:mod_prep_lg",
+                        {
+                            "pool_id": "oauth",
+                            "model_provider": "openai",
+                            "model": "gpt-6.2-astra",
+                            "reasoning_effort": "max",
+                            "seat_category": "science_analysis",
+                            "role": "researcher",
+                            "multi_agent": False,
+                        },
+                    )
+                    tx.execute(
+                        "INSERT INTO v62_modules(module_instance_id,run_id,scope,branch_id,module_id,module_version,"
+                        "goal_version,round,focus,expected_delivery,status,parent_task_id,parent_context_ref,open_key,"
+                        "request_sha256,receipt_json,grant_json,budget_ref,budget_json,snapshot_json,wake_json) "
+                        "VALUES('mod_prep_lg',?,'module:mod_prep_lg','br_lg','structure_qc_review','1',1,1,"
+                        "'prep','TargetSpec','COMPLETE',?,?,'ok_lg','sha_lg','{}','{}','gxb_lg_1','{}','{}','[]')",
+                        (rid, lead_tid, lead_ctx),
+                    )
+                    tx.execute(
+                        "INSERT INTO v62_module_reports(module_instance_id,run_id,report_ref,operation_key,request_sha256,receipt_json) "
+                        "VALUES('mod_prep_lg',?,'gxa_rep_lg','op_lg','rsha_lg',?)",
+                        (rid, ids.canonical_json({"module_instance_id": "mod_prep_lg", "report_ref": "gxa_rep_lg", "source_refs": ["gxa_ts_draft", "gxa_ts_final"]})),
+                    )
+                    tx.execute(
+                        "INSERT INTO v6_branches(branch_id,run_id,decision_ref,spec_json,status) VALUES('br_hyp_1',?,'gxa_rep_lg',?,'OPEN')",
+                        (rid, ids.canonical_json({"branch": "br_hyp_1", "hypothesis": "12-14 aa head-to-tail macrocycles bind TL1A chain-A A34-A37 while maintaining >=4.0 A clearance from 387 forbidden residues."})),
+                    )
+
+                brief = {
+                    "run_id": rid,
+                    "scope": "module:mod_design_lg",
+                    "goal": "Design TL1A trimer cyclic peptide",
+                    "goal_version": 1,
+                    "branches": [{"branch_id": "br_hyp_1", "status": "OPEN", "hypothesis": "12-14 aa head-to-tail macrocycles bind TL1A chain-A A34-A37 while maintaining >=4.0 A clearance from 387 forbidden residues."}],
+                    "materials": [{"artifact_ref": "gxa_ts_final", "role": "gx_target_spec", "name": "target-spec.json"}],
+                    "evidence_refs": ["gxa_ts_draft", "gxa_ts_final"],
+                }
+                header = seat_routing.build_pinned_handoff_header(conn, rid, "module:mod_design_lg", brief)
+                self.assertEqual(len(header["signed_module_handoffs"]), 1)
+                c = header["signed_module_handoffs"][0]["structured_constraints"]
+                self.assertEqual(c["target_spec_ref"], "gxa_ts_final")
+                self.assertEqual(c["forbidden_residues_count"], 387)
+                self.assertEqual(c["hotspot_residues_count"], 4)
+                self.assertEqual(c["forbidden_clearance_angstrom"], 4.0)
+                self.assertTrue(c["forbidden_residues"])
+                self.assertEqual(c["artifact_shas"].get("gxa_ts_final"), final_sha)
+                self.assertEqual(len(header["active_hypotheses"]), 1)
+                self.assertEqual(header["active_hypotheses"][0]["id"], "br_hyp_1")
+                self.assertIn("387 forbidden residues", header["active_hypotheses"][0]["excerpt"])
+            finally:
+                conn.close()
+
+    def test_kimi_v1_collab_agent_tool_call_meters_native_child(self):
+        """Regression test: Codex multi_agent_v1 CollabAgentToolCall (spawnAgent) registers child in p0_native_child_meters."""
+        from types import SimpleNamespace
+        from gx_core.p0.root_delivery import RootDelivery
+
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = Path(tmp) / "gx.db"
+            conn = store.open_store(db_path)
+            try:
+                p0_schema.install(conn)
+                rid = "gxr_kimi_v1_child"
+                with store.transaction(conn) as tx:
+                    tx.execute(
+                        "INSERT INTO budgets(budget_ref,parent_ref,run_id,limits_json,spent_json,reserved_json,created_at,updated_at) "
+                        "VALUES('gxb_kv1',NULL,?,'{\"tokens\":100000,\"api_calls\":10}','{}','{}','2026-11-29T00:00:00Z','2026-11-29T00:00:00Z')",
+                        (rid,),
+                    )
+                    tx.execute(
+                        "INSERT INTO runs(run_id,project_ref,objective,status,budget_ref,inputs_json,host_json,created_at,updated_at) "
+                        "VALUES(?,'proj','Kimi child test','ACTIVE','gxb_kv1','{}','{}','2026-11-29T00:00:00Z','2026-11-29T00:00:00Z')",
+                        (rid,),
+                    )
+                    tx.execute(
+                        "INSERT INTO p0_roots(root_key,run_id,cwd,role,model,effort,brief,state,thread_id,provider,pool_id,seat_category) "
+                        "VALUES('rk_kv1',?,'/tmp/k','planner','k3.1-pro','high','brief','bound','thr_parent_k','kimi','kimi','run_lead')",
+                        (rid,),
+                    )
+                fake_roots = SimpleNamespace(
+                    conn=conn,
+                    run_id=rid,
+                    _binding=lambda tid: {"thread_id": tid} if tid == "thr_parent_k" else None,
+                    _request=lambda *a, **k: {},
+                )
+                delivery = RootDelivery(fake_roots)
+                delivery.observe_descendant(
+                    "item/completed",
+                    {
+                        "threadId": "thr_parent_k",
+                        "turnId": "turn_parent_1",
+                        "item": {
+                            "type": "collabAgentToolCall",
+                            "id": "multi_agent_v1--_--spawn_agent_0_abc",
+                            "tool": "spawnAgent",
+                            "status": "completed",
+                            "senderThreadId": "thr_parent_k",
+                            "receiverThreadIds": ["thr_child_k1"],
+                        },
+                    },
+                )
+                row = conn.execute(
+                    "SELECT * FROM p0_native_child_meters WHERE run_id=? AND child_id='thr_child_k1'",
+                    (rid,),
+                ).fetchone()
+                self.assertIsNotNone(row)
+                self.assertEqual(row["root_id"], "thr_parent_k")
+                self.assertEqual(row["parent_id"], "thr_parent_k")
+                self.assertEqual(row["owner_turn"], "turn_parent_1")
             finally:
                 conn.close()
 

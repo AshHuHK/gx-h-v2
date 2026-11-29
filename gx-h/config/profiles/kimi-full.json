@@ -9,7 +9,8 @@
     "main": {
       "provider": "kimi",
       "model": "kimi-k3.1-pro",
-      "effort": "high"
+      "effort": "high",
+      "multi_agent": true
     },
     "coordinator": {
       "provider": "kimi",
@@ -19,7 +20,8 @@
     "planner": {
       "provider": "kimi",
       "model": "kimi-k3.1-pro",
-      "effort": "high"
+      "effort": "high",
+      "multi_agent": true
     },
     "researcher": {
       "provider": "kimi",
@@ -68,7 +70,8 @@
       "provider": "kimi",
       "model": "kimi-k3.1-pro",
       "effort": "high",
-      "role": "planner"
+      "role": "planner",
+      "multi_agent": true
     },
     "branch_lead": {
       "pool_id": "kimi",
@@ -110,7 +113,8 @@
       "provider": "kimi",
       "model": "kimi-k3.1-pro",
       "effort": "high",
-      "role": "main"
+      "role": "main",
+      "multi_agent": true
     }
   }
 }

@@ -623,8 +623,17 @@ class Roots:
                 )
                 for entry_item in items:
                     item = entry_item["item"]
-                    if (item.get("type") == "subAgentActivity" and item.get("kind") == "started"
-                            and item.get("agentThreadId") == child_id):
+                    is_v2_spawn = (
+                        item.get("type") == "subAgentActivity"
+                        and item.get("kind") == "started"
+                        and item.get("agentThreadId") == child_id
+                    )
+                    is_v1_spawn = (
+                        item.get("type") == "collabAgentToolCall"
+                        and item.get("tool") in ("spawnAgent", "spawn_agent")
+                        and child_id in (item.get("receiverThreadIds") or item.get("receiver_thread_ids") or ())
+                    )
+                    if is_v2_spawn or is_v1_spawn:
                         self.delivery.observe_descendant("item/completed", {
                             "threadId": parent_id, "turnId": entry_item["turnId"], "item": item})
                         requested[child_id] = thread
@@ -876,11 +885,14 @@ class Roots:
             config.update(v6_native.access_config())
         if delegate is not None:
             # 0.169 also consults the model catalog's multi_agent_version when agents.enabled is true.
+            use_v2 = delegate and pool_id != pools.KIMI_POOL
             config.update({"agents.enabled": delegate, "features.multi_agent": delegate,
-                           "features.multi_agent_v2.enabled": delegate,
-                           "features.multi_agent_v2_dynamic_tools": delegate and not main})
+                           "features.multi_agent_v2.enabled": use_v2,
+                           "features.multi_agent_v2_dynamic_tools": use_v2 and not main})
         elif not main:
-            config.update({"features.multi_agent_v2.enabled": True, "features.multi_agent_v2_dynamic_tools": True})
+            use_v2 = pool_id != pools.KIMI_POOL
+            config.update({"features.multi_agent_v2.enabled": use_v2,
+                           "features.multi_agent_v2_dynamic_tools": use_v2})
         if direct_product:
             config.update(product_tool_config)
         instructions = WORKER_INSTRUCTIONS

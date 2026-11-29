@@ -3,45 +3,45 @@
   "default": {
     "provider": "kimi",
     "model": "kimi-k3.1-pro",
-    "effort": "high"
+    "effort": "max"
   },
   "roles": {
     "main": {
       "provider": "kimi",
       "model": "kimi-k3.1-pro",
-      "effort": "high",
+      "effort": "max",
       "multi_agent": true
     },
     "coordinator": {
       "provider": "kimi",
       "model": "kimi-k3.1-pro",
-      "effort": "high"
+      "effort": "max"
     },
     "planner": {
       "provider": "kimi",
       "model": "kimi-k3.1-pro",
-      "effort": "high",
+      "effort": "max",
       "multi_agent": true
     },
     "executor": {
       "provider": "kimi",
       "model": "kimi-k3.1-pro",
-      "effort": "high"
+      "effort": "max"
     },
     "adapter_author": {
       "provider": "kimi",
       "model": "kimi-k3.1-pro",
-      "effort": "high"
+      "effort": "max"
     },
     "skill_author": {
       "provider": "kimi",
       "model": "kimi-k3.1-pro",
-      "effort": "high"
+      "effort": "max"
     },
     "improver": {
       "provider": "kimi",
       "model": "kimi-k3.1-pro",
-      "effort": "high"
+      "effort": "max"
     },
     "researcher": {
       "provider": "openai",
@@ -69,7 +69,7 @@
       "pool_id": "kimi",
       "provider": "kimi",
       "model": "kimi-k3.1-pro",
-      "effort": "high",
+      "effort": "max",
       "role": "planner",
       "multi_agent": true
     },
@@ -77,14 +77,14 @@
       "pool_id": "kimi",
       "provider": "kimi",
       "model": "kimi-k3.1-pro",
-      "effort": "high",
+      "effort": "max",
       "role": "executor"
     },
     "branch_lead": {
       "pool_id": "kimi",
       "provider": "kimi",
       "model": "kimi-k3.1-pro",
-      "effort": "high",
+      "effort": "max",
       "role": "planner"
     },
     "science_analysis": {
@@ -105,14 +105,14 @@
       "pool_id": "kimi",
       "provider": "kimi",
       "model": "kimi-k3.1-pro",
-      "effort": "high",
+      "effort": "max",
       "role": "executor"
     },
     "main": {
       "pool_id": "kimi",
       "provider": "kimi",
       "model": "kimi-k3.1-pro",
-      "effort": "high",
+      "effort": "max",
       "role": "main",
       "multi_agent": true
     }

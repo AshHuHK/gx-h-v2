@@ -669,7 +669,7 @@ class RootDelivery:
                             if isinstance(ref, str) and ref:
                                 report_refs.append(ref)
                         if report_refs:
-                            seat_routing.record_lead_read(
+                            seat_routing.record_summary_delivered(
                                 self.conn,
                                 self.run_id,
                                 report_refs,
@@ -677,6 +677,8 @@ class RootDelivery:
                                 thread_id=row["thread_id"],
                                 turn_id=turn_id,
                                 event_ref=row["event_id"],
+                                seat_pool=binding.get("pool_id"),
+                                brief_sha256=row["text_sha256"],
                             )
         self._settle(row["thread_id"], turn_id)
 

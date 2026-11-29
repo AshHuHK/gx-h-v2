@@ -129,6 +129,178 @@ def prepare_runtime(launch, bundle, env, resources, preflight):
             "pinned_method": capability in shipped.MANIFESTS and shipped.portable_digest(bundle) == shipped.pin(capability)}
 
 
+def _resolve_job_branch(conn, run_id, owner, binding):
+    if owner.get("branch_id"):
+        return owner["branch_id"]
+    if owner.get("node_id") and conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='v6_nodes'"
+    ).fetchone():
+        row = conn.execute(
+            "SELECT branch_id FROM v6_nodes WHERE run_id=? AND node_id=?",
+            (run_id, owner["node_id"]),
+        ).fetchone()
+        if row and row["branch_id"]:
+            return row["branch_id"]
+    if owner.get("task_id") and conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='v6_decision_tasks'"
+    ).fetchone():
+        trow = conn.execute(
+            "SELECT scope FROM v6_decision_tasks WHERE run_id=? AND task_id=?",
+            (run_id, owner["task_id"]),
+        ).fetchone()
+        if trow and trow["scope"]:
+            scope = trow["scope"]
+            if scope.startswith("module:") and conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='v62_modules'"
+            ).fetchone():
+                mrow = conn.execute(
+                    "SELECT branch_id FROM v62_modules WHERE run_id=? AND scope=?",
+                    (run_id, scope),
+                ).fetchone()
+                if mrow and mrow["branch_id"]:
+                    return mrow["branch_id"]
+            if scope.startswith("branch:") or scope == "run":
+                return scope
+    if isinstance(binding, dict) and binding.get("branch_id"):
+        return binding["branch_id"]
+    return "run"
+
+
+def _verify_branch_adopted_versions(conn, run_id, owner, binding, frozen_inputs):
+    """Single-point branch-adopted version verification at Job admission."""
+    from . import seat_routing
+
+    branch_id = seat_routing.normalize_branch_id(_resolve_job_branch(conn, run_id, owner, binding))
+    adopted = seat_routing.adopted_branch_versions(conn, run_id, branch_id)
+    assets = ArtifactService(conn)
+    checked_roles = []
+    governing_refs = []
+    for entry in frozen_inputs:
+        gov_role = seat_routing.classify_governing_artifact_role(
+            conn,
+            run_id,
+            entry["artifact_ref"],
+            input_role=entry.get("role"),
+            assets=assets,
+        )
+        if gov_role is None:
+            continue
+        expected = adopted.get(gov_role)
+        if expected is None:
+            checked_roles.append({
+                "role": gov_role,
+                "input_role": entry.get("role"),
+                "artifact_ref": entry["artifact_ref"],
+                "sha256": entry["sha256"],
+                "status": "no_governing_adoption",
+            })
+            continue
+        if (entry["artifact_ref"], entry["sha256"]) != (expected["artifact_ref"], expected["artifact_sha256"]):
+            _refuse(
+                "branch_adopted_version_mismatch",
+                f"Job input {entry['artifact_ref']} for role {gov_role} does not match "
+                f"branch {branch_id}'s governing adopted version {expected['artifact_ref']}",
+                role=gov_role,
+                input_role=entry.get("role"),
+                supplied_artifact_ref=entry["artifact_ref"],
+                supplied_sha256=entry["sha256"],
+                expected_artifact_ref=expected["artifact_ref"],
+                expected_sha256=expected["artifact_sha256"],
+                branch_id=branch_id,
+                adopted_scope=expected["branch_id"],
+                governing_decision_ref=expected["decision_ref"],
+            )
+        governing_refs.append(expected["decision_ref"])
+        checked_roles.append({
+            "role": gov_role,
+            "input_role": entry.get("role"),
+            "artifact_ref": entry["artifact_ref"],
+            "sha256": entry["sha256"],
+            "expected_artifact_ref": expected["artifact_ref"],
+            "expected_sha256": expected["artifact_sha256"],
+            "governing_decision_ref": expected["decision_ref"],
+            "adopted_scope": expected["branch_id"],
+            "status": "verified",
+        })
+    unique_gov = list(dict.fromkeys(governing_refs))
+    receipt = {
+        "status": "verified" if unique_gov else "no_governing_adoption",
+        "branch_id": branch_id,
+        "governing_decision_ref": unique_gov[0] if unique_gov else None,
+        "checked_roles": checked_roles,
+    }
+    if len(unique_gov) > 1:
+        receipt["governing_decision_refs"] = unique_gov
+    return receipt
+
+
+def _record_job_admitted_action(conn, run_id, job_id, cap, owner, frozen_inputs, branch_verification):
+    from . import seat_routing
+
+    report_refs = []
+    decision_ref = owner.get("decision_ref") or branch_verification.get("governing_decision_ref")
+    if decision_ref:
+        if seat_routing._has_table(conn, "p0_report_handoff_facts"):
+            for (r_ref,) in conn.execute(
+                "SELECT DISTINCT report_ref FROM p0_report_handoff_facts "
+                "WHERE run_id=? AND fact_kind='decision_cited' AND decision_ref=?",
+                (run_id, decision_ref),
+            ):
+                report_refs.append(r_ref)
+        if seat_routing._has_table(conn, "v6_decisions"):
+            drow = conn.execute(
+                "SELECT request_json FROM v6_decisions WHERE run_id=? AND decision_ref=?",
+                (run_id, decision_ref),
+            ).fetchone()
+            if drow and drow["request_json"]:
+                req = store.loads(drow, "request_json", {})
+                ev_refs = (req.get("decision") or {}).get("evidence_refs") or ()
+                if ev_refs:
+                    matched, _ = seat_routing.match_reports_for_citations(conn, run_id, ev_refs)
+                    report_refs.extend(matched.keys())
+
+    input_refs = [entry["artifact_ref"] for entry in frozen_inputs if entry.get("artifact_ref")]
+    if input_refs:
+        matched_inputs, _ = seat_routing.match_reports_for_citations(conn, run_id, input_refs)
+        report_refs.extend(matched_inputs.keys())
+
+    branch_id = owner.get("branch_id") or branch_verification.get("branch_id")
+    if branch_id and branch_id != "run" and seat_routing._has_table(conn, "v62_modules"):
+        mrow = conn.execute(
+            "SELECT grant_json FROM v62_modules WHERE run_id=? AND branch_id=?",
+            (run_id, branch_id),
+        ).fetchone()
+        if mrow and mrow["grant_json"]:
+            grant = store.loads(mrow, "grant_json", {})
+            grant_refs = [
+                *(grant.get("commission_inputs") or ()),
+                *(grant.get("input_refs") or ()),
+            ]
+            if grant_refs:
+                matched_grant, _ = seat_routing.match_reports_for_citations(conn, run_id, grant_refs)
+                report_refs.extend(matched_grant.keys())
+
+    unique_reports = list(dict.fromkeys(report_refs))
+    if not unique_reports:
+        return
+    seat_routing.record_action_materialized(
+        conn,
+        run_id,
+        unique_reports,
+        decision_ref=decision_ref,
+        action_kind="job_admitted",
+        action_ref=job_id,
+        task_id=owner.get("task_id"),
+        thread_id=owner.get("thread_id"),
+        actor_kind="module" if owner.get("kind") == "durable_task" else "lead",
+        detail={
+            "capability": cap,
+            "branch_id": branch_verification["branch_id"],
+            "node_id": owner.get("node_id"),
+        },
+    )
+
+
 def admit(conn, job_id, *, launch, bundle, inputs, resources, prepared):
     """Called under the same write lock as the new Job and its budget reservation."""
     row = conn.execute("SELECT * FROM jobs WHERE job_id=?", (job_id,)).fetchone()
@@ -158,6 +330,7 @@ def admit(conn, job_id, *, launch, bundle, inputs, resources, prepared):
     checked_constraints = intent.active_items(conn, run_id, intent.BAN_TYPES | {"resource_limit"})
     frozen_inputs = [{key: entry[key] for key in ("role", "artifact_ref", "sha256", "bytes")}
                      for entry in inputs]
+    branch_verification = _verify_branch_adopted_versions(conn, run_id, owner, binding, frozen_inputs)
     method = bundle["manifest"]
     params = launch["parameters"]
     levels = {"level": "provenance", "replay": "requires original runtime and data",
@@ -183,6 +356,7 @@ def admit(conn, job_id, *, launch, bundle, inputs, resources, prepared):
                                          for k, v in checked_constraints.items()},
         "inputs": frozen_inputs, "input_manifest": {"artifact_ref": launch["input_manifest_ref"],
                                                     "sha256": launch["input_manifest_sha256"]},
+        "branch_version_verification": branch_verification,
         "datasets": [{"id": e["artifact_ref"], "version": e["sha256"], "sha256": e["sha256"]}
                      for e in frozen_inputs], "external_data_paths": method["required_data"],
         "source": prepared["source"], "capability": {"id": row["capability_id"],
@@ -226,6 +400,7 @@ def admit(conn, job_id, *, launch, bundle, inputs, resources, prepared):
                                             "provider_sha256": (entry.get("plugin") or {}).get("sha256")}
     conn.execute("INSERT INTO p0_execution_manifests(job_id,admission_json,admission_sha256) VALUES(?,?,?)",
                  (job_id, ids.canonical_json(doc), ids.sha256_of_obj(doc)))
+    _record_job_admitted_action(conn, run_id, job_id, cap, owner, frozen_inputs, branch_verification)
 
 
 def require_current(conn, job_id):

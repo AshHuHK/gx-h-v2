@@ -1,0 +1,28 @@
+{
+  "id": "org.gx.macrocycle-stage1-filter",
+  "version": "1.1.0",
+  "api_version": "1.0",
+  "kind": "bundle",
+  "entrypoint": "plugin:register",
+  "gx_compat": ">=3.0,<4.0",
+  "dependencies": [],
+  "labels": {
+    "gx_capability_collections": "macrocycle_design",
+    "gx_capability_tags": "macrocycle_closure_validation,macrocycle_design,peptide_design,biophys_filter,structure_validation",
+    "gx_capability_tags_zh": "大环闭合验证,大环肽设计,多肽设计,生物物理过滤,结构验证",
+    "gx_science_io": "gx.target_spec/1|2 + structure -> gx.candidate_cohort/2 + passing-candidate.cif + stage1-qc.json"
+  },
+  "extensions": [
+    {
+      "id": "macrocycle-stage1-filter",
+      "contract": "capability",
+      "version": "2.0"
+    },
+    {
+      "id": "macrocycle-stage1-filter-binding",
+      "contract": "goal_method",
+      "version": "2.0"
+    }
+  ],
+  "description": "Deterministic Stage-1 macrocycle QC filter (v2): accepts gx.target_spec/1 or gx.target_spec/2, refuses bare forbidden_clearance_angstrom conflicting with frozen TargetSpec, self-calibrates on 4DJS/7BOB/6RLV using raw unrounded finite floats, verifies explicit _struct_conn covalent closure, closing bond length, intra-ring clashes, and forbidden-residue clearance with raw finite floats, and publishes strict gx.candidate_cohort/2 with 4-source topology_evidence, mapping_denominators, raw_measurements, and verdicts."
+}

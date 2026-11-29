@@ -26,6 +26,22 @@ def installed_methods():
     return _snapshot().methods
 
 
+def _version_order(value):
+    """Sort higher versions first within the same family (e.g. @2 before @1, 1.1.0 before 1.0.0)."""
+    if not value:
+        return ("", (), "")
+    base, sep, version = value.rpartition("@")
+    if not sep:
+        return (value, (), value)
+    parts = []
+    for token in re.split(r"[.\-+]+", version):
+        if token.isdigit():
+            parts.append((0, -int(token), ""))
+        elif token:
+            parts.append((1, 0, token))
+    return (base, tuple(parts), value)
+
+
 def _snapshot():
     paths = [config.CONFIG_DIR / name for name in ("workflow_packages.json", "shipped.json")]
     revisions = tuple((p.stat().st_ino, p.stat().st_size, p.stat().st_mtime_ns) for p in paths)
@@ -80,7 +96,8 @@ def _installed(root, directory, revisions):
             provided.add(cap)
     rows.extend(dict(card, provider=None, collections=[], aliases=[])
                 for cap, card in builtins.items() if cap not in provided)
-    methods = sorted(rows, key=lambda row: (row["capability_version"], row["provider"] or ""))
+    methods = sorted(rows, key=lambda row: (_version_order(row["capability_version"]), _version_order(row["provider"] or "")))
+    skills.sort(key=lambda row: (_version_order(row["reference"]), _version_order(row.get("provider") or "")))
     return _InstalledCatalog(tuple(methods), tuple(unavailable), tuple(skills))
 
 
@@ -422,7 +439,7 @@ def query(conn, run_id, brief, args, inputs):
                        and any(_fold(alias) == _fold(query_text).strip() for alias in row.get("aliases", ())))
         rank = (not exact, len(missing), domain_fit == "unsupported", not alias_match, -len(matches), scope_priority if words else 0,
                 -len(context_matches), scope_priority,
-                row["reference"], row.get("provider") or "")
+                _version_order(row["reference"]), _version_order(row.get("provider") or ""))
         results.append((rank, summary, row))
     results.sort(key=lambda item: item[0])
     start = args.get("offset", 0)

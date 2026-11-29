@@ -1,0 +1,15 @@
+{
+  "id": "org.gx.knowledge.macrocycle-design-playbook",
+  "version": "1.1.0",
+  "api_version": "1.0",
+  "kind": "knowledge",
+  "gx_compat": ">=3.0,<4.0",
+  "dependencies": [],
+  "extensions": [],
+  "labels": {
+    "gx_capability_collections": "macrocycle_design",
+    "gx_capability_tags": "macrocycle_design,peptide_design,cyclic_peptide,sop,playbook,structure_validation,verdict_discipline",
+    "gx_capability_tags_zh": "大环肽设计,多肽设计,环肽设计,标准操作规程,结构验证,科学裁决规范"
+  },
+  "description": "Universal, zero-whitelist SOP (v1.1.0) for cyclic macrocycle binder design using @2 capabilities: explicit hotspot_origin provenance, pre-observation frozen gx.evaluation_criteria/1, raw unrounded finite-float threshold gating, 4-source topology_evidence, and 3-column orthogonal scientific verdicts (geometry, site_contact, pose_preservation) -> PROMOTABLE / REJECTED / INSUFFICIENT_EVIDENCE."
+}

@@ -318,10 +318,29 @@ def _handoffs(conn, rid, modules, roots, decisions, turns, directory):
         author = pub.get('author', {})
         source_turn = turns.get((author.get('thread_id'),author.get('turn_id')), {})
         persisted_row = persisted.get(ref)
-        base = dict(publisher=m['scope'],report_ref=ref,published_event=pub['event_id'],released_event=pub['released_event'],
-                    publisher_classification=source_turn.get('classification','UNVERIFIED'),real_model_handoff=False,
-                    handoff_state=persisted_row['handoff_state'] if persisted_row else None,
-                    handoff_transitions=persisted_row['transitions'] if persisted_row else [])
+        persisted_facts = (
+            persisted_row.get('facts')
+            if persisted_row and isinstance(persisted_row.get('facts'), dict)
+            else seat_routing._empty_facts_bundle()
+        )
+        fact_flags = persisted_facts.get('fact_flags', {})
+        base = dict(
+            publisher=m['scope'],
+            report_ref=ref,
+            published_event=pub['event_id'],
+            released_event=pub['released_event'],
+            publisher_classification=source_turn.get('classification','UNVERIFIED'),
+            real_model_handoff=False,
+            handoff_state=persisted_row['handoff_state'] if persisted_row else None,
+            handoff_transitions=persisted_row['transitions'] if persisted_row else [],
+            handoff_facts=persisted_facts,
+            summary_delivered=bool(fact_flags.get('summary_delivered')),
+            explicit_body_read=bool(fact_flags.get('explicit_body_read')),
+            lead_explicit_body_read=bool(fact_flags.get('lead_explicit_body_read')),
+            subagent_explicit_body_read=bool(fact_flags.get('subagent_explicit_body_read')),
+            decision_cited=bool(fact_flags.get('decision_cited')),
+            action_materialized=bool(fact_flags.get('action_materialized')),
+        )
         found = False
         if pub['released_event'] is not None:
             for root in roots:
@@ -341,7 +360,10 @@ def _handoffs(conn, rid, modules, roots, decisions, turns, directory):
                     cites = {ref}
                     materials = [x['artifact_ref'] for x in packet.get('materials', [])]
                     granted = scopes.get(scope,{}).get('report_materials', {}).get(ref, [])
-                    cites.update(set(granted).intersection(materials))
+                    if granted:
+                        exclusive_matches, _ = seat_routing.match_reports_for_citations(conn, rid, granted)
+                        exclusive_for_ref = set((exclusive_matches.get(ref) or {}).get('exclusive_refs', ()))
+                        cites.update(exclusive_for_ref.intersection(materials))
                     turn = turns.get((thread,tid),{})
                     read_call = turn.get('report_reads',{}).get(ref)
                     summaries = [x for x in packet.get('module_reports', []) if x.get('report_ref') == ref]
@@ -366,11 +388,19 @@ def _handoffs(conn, rid, modules, roots, decisions, turns, directory):
                         AND e.event_id>? ORDER BY e.event_id''',(rid,thread,tid,root['task_id'],ref,pub['released_event']))]
                     if not in_brief and not read and not read_call:
                         continue
+                    explicit_read_this_turn = bool(read or read_call)
                     entry = dict(base, receiver_scope=scope,thread_id=thread,turn_id=tid,
                                  handoff_kind="MODULE_TO_LEAD" if scope == "run" else "MODULE_TO_MODULE",
                                  delivery_receipt=ack[1]['event_id'] if in_brief else None,endpoint_delivery_events=read,
                                  received_content=bool(read or read_call or brief_content),
                                  received_read_call=read_call[0] if read_call else None, receiver_classification=turn.get('classification','UNVERIFIED'),
+                                 summary_delivered=bool(fact_flags.get('summary_delivered') or in_brief),
+                                 explicit_body_read=bool(fact_flags.get('explicit_body_read') or explicit_read_this_turn),
+                                 lead_explicit_body_read=bool(
+                                     fact_flags.get('lead_explicit_body_read')
+                                     or (scope == 'run' and explicit_read_this_turn)
+                                 ),
+                                 subagent_explicit_body_read=bool(fact_flags.get('subagent_explicit_body_read')),
                                  status='DELIVERED',decision_ref=None,effects=[])
                     d = decisions.get((thread,tid))
                     if d and d['event_id'] > pub['released_event'] and cites.intersection(d['evidence_refs']):
@@ -399,6 +429,12 @@ def _handoffs(conn, rid, modules, roots, decisions, turns, directory):
                             entry['status'] = 'ENACTED'
                             entry['effects'].append(dict(kind='SOURCED_FINDING_PUBLISHED',event_id=receiver_report['event_id'],
                                 report_ref=receiver_report['report_ref'],findings=findings))
+                    entry['decision_cited'] = bool(
+                        fact_flags.get('decision_cited') or entry['status'] in ('CITED', 'ENACTED')
+                    )
+                    entry['action_materialized'] = bool(
+                        fact_flags.get('action_materialized') or bool(entry['effects'])
+                    )
                     entry['real_model_handoff'] = (entry['status'] == 'ENACTED' and
                         entry['publisher_classification'] == entry['receiver_classification'] == 'NATIVE_MODEL')
                     result.append(entry)

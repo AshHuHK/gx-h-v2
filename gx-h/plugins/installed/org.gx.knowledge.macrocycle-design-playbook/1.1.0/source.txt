@@ -1,0 +1,96 @@
+Universal Macrocycle Design Standard Operating Procedure (GX Station Playbook v1.1.0).
+
+This playbook defines the v1.1.0 (@2) end-to-end, zero-whitelist computational procedure for
+designing and evaluating covalently closed cyclic macrocycle binders against any supplied
+protein target. It upgrades the v1.0.0 workflow with explicit hotspot_origin provenance,
+pre-observation frozen evaluation criteria (gx.evaluation_criteria/1), raw unrounded
+finite-float threshold comparisons, 4-source covalent topology provenance, and 3-column
+orthogonal scientific verdicts (geometry_verdict, site_contact_verdict,
+pose_preservation_verdict -> PROMOTABLE | REJECTED | INSUFFICIENT_EVIDENCE).
+
+1. STAGE 0 - TARGET PREPARATION AND FROZEN EVALUATION CRITERIA (macrocycle-target-prep@2)
+   Before spending any GPU budget, always run macrocycle-target-prep@2 on the raw target
+   coordinate file (.cif, .mmcif, .pdb, or gzipped equivalent).
+   - Extract model 1 and primary alternate conformers, reading mmCIF _atom_site strictly by
+     column name and preserving both ATOM and backbone-bearing (N, CA, C) HETATM residues
+     (including D-amino acids and modified residues).
+   - Reconcile numbering across seq_idx, label_seq_id, auth_seq_id, and (when --target-sequence
+     is supplied) full-length UniProt sequence coordinates before mapping literature hotspots or
+     forbidden catalytic/decoy regions.
+   - Declare hotspot_origin explicitly:
+     * "pi_specified" or "researcher_explicit": requires non-empty explicit hotspots; enables
+       required site_contact gating by default (require_site_contact="auto").
+     * "auto_surface_heuristic": requires empty explicit hotspots; generates a geometric
+       exposure proxy (>= 8 A from forbidden sites) and MUST NEVER be promoted to a required
+       site-contact hard gate (require_site_contact="true" is refused fail-closed).
+   - Freeze pre-observation criteria before generating any designs: macrocycle-target-prep@2
+     emits prepared-target.cif, target-spec.json (gx.target_spec/2), residue-crosswalk.json,
+     and evaluation-criteria.json (gx.evaluation_criteria/1) carrying the exact SHA-256 of
+     target-spec.json (target_spec_sha256), frozen_at_goal_version, frozen_at_branch_revision,
+     applicable_scope, required dimensions, and confidence_gates (empty by default so ipTM,
+     pTM, pLDDT, and iPAE remain diagnostic unless explicitly frozen pre-observation).
+
+2. STAGE 1 - UNIVERSAL CYCLIC MACROCYCLE GENERATION (macrocycle-boltzgen-generate@2)
+   Generate head-to-tail cyclic macrocycle backbones and inverse-folded sequences offline on GPU
+   using macrocycle-boltzgen-generate@2 (BoltzGen peptide-anything protocol).
+   - Pass prepared-target.cif and target-spec.json (gx.target_spec/2 or legacy /1). Inherit
+     length_range (length_min=0, length_max=0) and forbidden_clearance_angstrom (-1.0) from
+     the frozen TargetSpec; explicit bare parameters that disagree with frozen TargetSpec
+     constraints are refused loudly.
+   - Inspect raw BoltzGen mmCIF _struct_conn BEFORE GX appends any _struct_conn convenience
+     record. Record 4-source topology_evidence on every candidate:
+     (1) input_closure_requirement, (2) raw_model_connectivity (inspected_before_gx_annotation),
+     (3) gx_added_annotation (counts_as_independent_evidence=false), and
+     (4) coordinate_measured_closure (raw unrounded finite-float bond length).
+   - Evaluate closure ([1.28, 1.38] A) and forbidden-site clearance using raw unrounded finite
+     floats (never rounding before threshold comparisons). Deduplicate cyclic shifts via O(n)
+     Duval least rotation and publish gx.candidate_cohort/2 plus top-candidate.cif.
+
+3. STAGE 2 - DETERMINISTIC STAGE-1 CLOSURE, STERIC, AND CLEARANCE QC (macrocycle-stage1-filter@2)
+   Gate every candidate macrocycle on CPU before orthogonal GPU co-folding.
+   - Mandatory self-calibration against 4DJS, 7BOB, and 6RLV controls using raw finite floats.
+   - Inherit forbidden_clearance_angstrom=-1.0 from frozen TargetSpec; explicit bare overrides
+     disagreeing with frozen TargetSpec are refused fail-closed.
+   - Apply raw unrounded finite-float checks everywhere (e.g., 3.99996 < 4.0 fails; 1.38004 >
+     1.38 fails; exact 4.0 >= 4.0 and 1.38 <= 1.38 pass) for closing bond length, intra-ring
+     non-adjacent heavy-atom clashes (< 2.0 A), and forbidden-region clearance.
+   - Emit gx.candidate_cohort/2 with 4-source topology_evidence, mapping_denominators,
+     raw_measurements, and verdicts (applicable_scope="stage1_geometry"). Write
+     passing-candidate.cif ONLY when overall_verdict == "PROMOTABLE".
+
+4. STAGE 3 - ORTHOGONAL CO-FOLDING AND 3-COLUMN SCIENTIFIC VERDICTS (macrocycle-boltz2-cofold-eval@2)
+   Independently refold Stage-1 passing candidates with macrocycle-boltz2-cofold-eval@2
+   (Boltz-2 offline, cyclic: true, msa: empty, --use_potentials, --write_full_pae).
+   - Supply [structure, target_spec] or [structure, target_spec, evaluation_criteria]. Inherit
+     frozen thresholds (forbidden_clearance_angstrom=-1.0, require_site_contact="inherit",
+     require_pose_preservation="inherit", max_pose_rmsd_angstrom=-1.0); conflicting bare
+     overrides or target_spec_sha256 mismatches are refused loudly.
+   - Inspect raw Boltz-2 model0_cif _struct_conn BEFORE GX appends any _struct_conn record,
+     keeping gx_added_annotation.counts_as_independent_evidence=false.
+   - Judge three orthogonal verdicts (PASS | FAIL | UNKNOWN | N/A) using raw finite floats:
+     * geometry_verdict: post-refold raw closure + intra-ring clash check + forbidden clearance
+       (missing/unmapped forbidden residues or missing receptor when forbidden required -> UNKNOWN).
+     * site_contact_verdict: N/A when monomer or site_contact not required (e.g.,
+       auto_surface_heuristic, or legacy gx.target_spec/1 without frozen criteria); UNKNOWN when
+       site_contact is required and receptor is missing or any required hotspot is unmapped;
+       PASS when raw hit_count >= min_hotspot_hits and raw coverage >= min_hotspot_coverage;
+       else FAIL (mis-site rejection). Exploratory contacts are still reported when N/A.
+     * pose_preservation_verdict: N/A in monomer; UNKNOWN if target/binder CA alignment is
+       incomplete/ambiguous or < 3 target CA; PASS if raw pose RMSD <= max_pose_rmsd_angstrom;
+       else FAIL. Blocks overall_verdict ONLY when pre-observation frozen as required.
+   - Derive overall_verdict strictly from required_dimensions:
+     * Any required dimension FAIL -> REJECTED (passed_all=false).
+     * Else any required dimension UNKNOWN or N/A -> INSUFFICIENT_EVIDENCE (passed_all=false;
+       never promote, never downgrade a missing-receptor run to monomer_geometry!).
+     * Else all required dimensions PASS -> PROMOTABLE (passed_all=true).
+   - Confidence metrics (iptm, ptm, binder_mean_plddt, mean_ipae) are strictly diagnostic
+     unless pre-observation confidence_gates specify metric, operator, threshold, scope, origin.
+
+5. STAGE 4 - EPISTEMIC DISCIPLINE AND DENOMINATOR TRANSPARENCY
+   - Always report full gx.candidate_cohort/2 denominators: generated, distinct_entities,
+     evaluated, passed, promotable, rejected, insufficient_evidence, interface_passed (1 ONLY
+     in complex mode when site_contact_verdict == PASS and overall_verdict == PROMOTABLE; 0 in
+     monomer_geometry such as 6BEN), and stage_counts.
+   - Distinguish computational structural compatibility (layers 1-3) from unverified wet-lab
+     synthesis, cyclization yield, stability, permeability, affinity (Kd/IC50), or biological
+     activity (layer 4).

@@ -541,6 +541,241 @@ def _require_close_context(conn, run_id, task, root, turn_id, decision):
     return None
 
 
+def _record_decision_handoffs_and_versions(
+    conn,
+    *,
+    run_id,
+    task,
+    module,
+    plan,
+    decision,
+    decision_ref,
+    event_id,
+    claims,
+):
+    from . import seat_routing
+
+    decision_refs = list(decision.get("evidence_refs", ()))
+    for item in plan.resolved_ops:
+        spec = item.get("spec") or {}
+        for extra_ref in spec.get("evidence_refs") or ():
+            if isinstance(extra_ref, str) and extra_ref:
+                decision_refs.append(extra_ref)
+
+    if task["scope"] == "run":
+        adopted_reports = seat_routing.record_lead_adopted(
+            conn,
+            run_id,
+            decision_refs,
+            decision_ref=decision_ref,
+            event_id=event_id,
+            thread_id=plan.thread_id,
+            turn_id=plan.turn_id,
+            task_id=task["task_id"],
+            call_id=plan.call_id,
+        )
+        if adopted_reports:
+            recorded_action = False
+            for item in plan.resolved_ops:
+                spec = item.get("spec") or {}
+                op = spec.get("op")
+                action_kind = None
+                action_ref = None
+                detail = {"op": op}
+                if op == "open_module":
+                    action_kind = "module_opened"
+                    action_ref = spec.get("module_instance_id") or spec.get("module_id") or decision_ref
+                elif op == "bind_intent" and spec.get("module_instance_id"):
+                    action_kind = "module_opened"
+                    action_ref = spec["module_instance_id"]
+                    detail["intent"] = spec.get("intent")
+                elif op == "run_job":
+                    action_kind = "job_admitted"
+                    action_ref = spec.get("job_id") or spec.get("node") or decision_ref
+                elif op == "add_node":
+                    action_kind = "branch_revision"
+                    action_ref = spec.get("node") or decision_ref
+                    detail.update(branch=spec.get("branch"), capability=spec.get("capability"))
+                elif op in ("open_branch", "revise_branch"):
+                    action_kind = "branch_revision"
+                    action_ref = spec.get("branch") or decision_ref
+                elif op == "cancel_node":
+                    action_kind = "branch_revision"
+                    action_ref = spec.get("node") or decision_ref
+                elif op == "stop_branch":
+                    action_kind = "decision_stop"
+                    action_ref = spec.get("branch") or decision_ref
+                    if spec.get("reason"):
+                        detail["reason"] = spec["reason"]
+                elif op == "close_run":
+                    action_kind = "decision_stop"
+                    action_ref = run_id
+                    if decision.get("stop_reason") or spec.get("reason"):
+                        detail["reason"] = decision.get("stop_reason") or spec.get("reason")
+                elif op in v6_routes.OPERATIONS:
+                    action_kind = "branch_revision"
+                    action_ref = spec.get("intent") or decision_ref
+                if action_kind and action_ref:
+                    seat_routing.record_action_materialized(
+                        conn,
+                        run_id,
+                        adopted_reports,
+                        decision_ref=decision_ref,
+                        action_kind=action_kind,
+                        action_ref=str(action_ref),
+                        event_ref=event_id,
+                        thread_id=plan.thread_id,
+                        turn_id=plan.turn_id,
+                        task_id=task["task_id"],
+                        call_id=plan.call_id,
+                        detail=detail,
+                    )
+                    recorded_action = True
+
+            disposition = str(decision.get("disposition") or "").strip().upper()
+            if disposition:
+                disp_kind = {
+                    "STOP": "decision_stop",
+                    "CHANGE": "branch_revision",
+                    "MAINTAIN": "decision_keep_unknown",
+                    "REJECT": "decision_reject",
+                    "FALSIFIED": "decision_reject",
+                }.get(disposition)
+                if disp_kind:
+                    seat_routing.record_action_materialized(
+                        conn,
+                        run_id,
+                        adopted_reports,
+                        decision_ref=decision_ref,
+                        action_kind=disp_kind,
+                        action_ref=str(decision.get("comparison_id") or decision_ref),
+                        event_ref=event_id,
+                        thread_id=plan.thread_id,
+                        turn_id=plan.turn_id,
+                        task_id=task["task_id"],
+                        call_id=plan.call_id,
+                        detail={"disposition": disposition},
+                    )
+                    recorded_action = True
+
+            for claim in claims or ():
+                if not isinstance(claim, dict):
+                    continue
+                status_text = str(claim.get("status") or claim.get("disposition") or claim.get("level") or "").lower()
+                if any(tok in status_text for tok in ("reject", "falsif", "refut")):
+                    cid = claim.get("claim_revision_id") or claim.get("claim_id") or decision_ref
+                    seat_routing.record_action_materialized(
+                        conn,
+                        run_id,
+                        adopted_reports,
+                        decision_ref=decision_ref,
+                        action_kind="decision_reject",
+                        action_ref=str(cid),
+                        event_ref=event_id,
+                        thread_id=plan.thread_id,
+                        turn_id=plan.turn_id,
+                        task_id=task["task_id"],
+                        call_id=plan.call_id,
+                        detail={"claim_status": status_text},
+                    )
+                    recorded_action = True
+
+            if not recorded_action and decision.get("mode") == "maintain" and decision.get("rationale"):
+                seat_routing.record_action_materialized(
+                    conn,
+                    run_id,
+                    adopted_reports,
+                    decision_ref=decision_ref,
+                    action_kind="decision_keep_unknown",
+                    action_ref=decision_ref,
+                    event_ref=event_id,
+                    thread_id=plan.thread_id,
+                    turn_id=plan.turn_id,
+                    task_id=task["task_id"],
+                    call_id=plan.call_id,
+                    detail={"mode": "maintain"},
+                )
+
+    # Persist branch-adopted governing versions (TargetSpec / CandidateCohort / EvaluationCriteria).
+    branch_op_refs = {}
+    touched_branches = []
+    for item in plan.resolved_ops:
+        spec = item.get("spec") or {}
+        op = spec.get("op")
+        branch = spec.get("branch")
+        if branch and op in ("open_branch", "revise_branch", "add_node"):
+            nb = seat_routing.normalize_branch_id(branch)
+            if nb not in touched_branches:
+                touched_branches.append(nb)
+            for inp in spec.get("inputs") or ():
+                if isinstance(inp, str) and inp:
+                    branch_op_refs.setdefault(nb, []).append(inp)
+
+    if module is not None:
+        governing_branch = seat_routing.normalize_branch_id(module["branch_id"])
+    elif task["scope"].startswith("branch:"):
+        governing_branch = seat_routing.normalize_branch_id(task["scope"])
+    else:
+        governing_branch = "run"
+
+    if governing_branch != "run":
+        combined = [*decision_refs, *branch_op_refs.get(governing_branch, ())]
+        if combined:
+            seat_routing.record_branch_adopted_versions(
+                conn,
+                run_id,
+                branch_id=governing_branch,
+                decision_ref=decision_ref,
+                event_id=event_id,
+                artifact_refs=combined,
+            )
+        for nb, op_refs in branch_op_refs.items():
+            if nb != governing_branch and op_refs:
+                seat_routing.record_branch_adopted_versions(
+                    conn,
+                    run_id,
+                    branch_id=nb,
+                    decision_ref=decision_ref,
+                    event_id=event_id,
+                    artifact_refs=op_refs,
+                )
+    else:
+        for nb in touched_branches:
+            per_branch = list(branch_op_refs.get(nb, ()))
+            if len(touched_branches) == 1:
+                per_branch = [*decision_refs, *per_branch]
+            if per_branch:
+                seat_routing.record_branch_adopted_versions(
+                    conn,
+                    run_id,
+                    branch_id=nb,
+                    decision_ref=decision_ref,
+                    event_id=event_id,
+                    artifact_refs=per_branch,
+                )
+        if len(touched_branches) <= 1 and decision_refs:
+            seat_routing.record_branch_adopted_versions(
+                conn,
+                run_id,
+                branch_id="run",
+                decision_ref=decision_ref,
+                event_id=event_id,
+                artifact_refs=decision_refs,
+            )
+        elif len(touched_branches) > 1 and decision_refs:
+            branch_specific = {r for refs in branch_op_refs.values() for r in refs}
+            run_level_refs = [r for r in decision_refs if r not in branch_specific]
+            if run_level_refs:
+                seat_routing.record_branch_adopted_versions(
+                    conn,
+                    run_id,
+                    branch_id="run",
+                    decision_ref=decision_ref,
+                    event_id=event_id,
+                    artifact_refs=run_level_refs,
+                )
+
+
 def commit(conn, plan):
     """Fence the prepared result and write only durable identities, receipts and dispatch intents."""
     from . import v6_claims
@@ -683,15 +918,17 @@ def commit(conn, plan):
             turn_id,call_id,request_json,receipt_json) VALUES(?,?,?,?,?,?,?,?,?,?)""",
             (decision_ref, run_id, task_id, task["context_ref"], lease_id, plan.thread_id, plan.turn_id,
              plan.call_id, ids.canonical_json(request), ids.canonical_json(receipt)))
-        if task["scope"] == "run":
-            from . import seat_routing
-            seat_routing.record_lead_adopted(
-                conn,
-                run_id,
-                decision.get("evidence_refs", []),
-                decision_ref=decision_ref,
-                event_id=receipt["event_id"],
-            )
+        _record_decision_handoffs_and_versions(
+            conn,
+            run_id=run_id,
+            task=task,
+            module=module,
+            plan=plan,
+            decision=decision,
+            decision_ref=decision_ref,
+            event_id=receipt["event_id"],
+            claims=claims,
+        )
         if checkpoint:
             from .v6_delegation import retire_stale
             retire_stale(conn, run_id, cause_scope=task["scope"])

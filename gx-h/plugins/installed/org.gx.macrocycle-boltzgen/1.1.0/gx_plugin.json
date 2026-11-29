@@ -1,0 +1,28 @@
+{
+  "id": "org.gx.macrocycle-boltzgen",
+  "version": "1.1.0",
+  "api_version": "1.0",
+  "kind": "bundle",
+  "entrypoint": "plugin:register",
+  "gx_compat": ">=3.0,<4.0",
+  "dependencies": [],
+  "labels": {
+    "gx_capability_collections": "macrocycle_design",
+    "gx_capability_tags": "macrocycle_backbone_generation,macrocycle_design,cyclic_peptide,peptide_design,binder_interface_design,structure_generation",
+    "gx_capability_tags_zh": "大环主链生成,大环肽设计,环肽设计,多肽设计,结合剂界面设计,结构生成",
+    "gx_science_io": "gx.target_spec/1|2 + structure -> gx.candidate_cohort/2 + top-candidate.cif + structures/"
+  },
+  "extensions": [
+    {
+      "id": "macrocycle-boltzgen-generate",
+      "contract": "capability",
+      "version": "2.0"
+    },
+    {
+      "id": "macrocycle-boltzgen-generate-binding",
+      "contract": "goal_method",
+      "version": "2.0"
+    }
+  ],
+  "description": "Generate de novo cyclic macrocycle binders against any supplied protein target using BoltzGen (v2): accepts gx.target_spec/1 or gx.target_spec/2, refuses bare parameter overrides conflicting with frozen TargetSpec constraints, performs raw unrounded finite-float closure and forbidden-clearance checks, records 4-source topology_evidence before GX _struct_conn annotation, deduplicates cyclic shifts by Duval least rotation, and publishes strict gx.candidate_cohort/2 plus top-candidate.cif and structures/."
+}

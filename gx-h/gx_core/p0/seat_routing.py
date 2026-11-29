@@ -1,4 +1,4 @@
-"""Persistent dual-pool seat routing, 3-state report handoffs, and pinned handoff headers."""
+"""Persistent dual-pool seat routing, 4-fact report handoff accounting, branch-adopted versions, and pinned handoff headers."""
 from __future__ import annotations
 
 import json
@@ -11,6 +11,27 @@ from ..hostobs import host_policy
 
 HANDOFF_STATES = ("REPORT_DELIVERED", "LEAD_READ", "LEAD_ADOPTED")
 _STATE_ORDER = {state: idx for idx, state in enumerate(HANDOFF_STATES)}
+HANDOFF_FACT_KINDS = (
+    "summary_delivered",
+    "explicit_body_read",
+    "decision_cited",
+    "action_materialized",
+)
+BRANCH_ADOPTED_ROLES = (
+    "target_spec",
+    "candidate_cohort",
+    "evaluation_criteria",
+)
+_NON_GOVERNING_ARTIFACT_KINDS = frozenset(
+    {
+        "module_report_bundle",
+        "research_decision",
+        "research_brief",
+        "v6_decision",
+        "input_manifest",
+    }
+)
+_RUN_ORIGINAL_ORIGINS = frozenset({"RUN_INPUT", "USER_INPUT", "PI_ORIGINAL", "UPLOAD"})
 CONSTRAINT_KEYS = (
     "target_spec_ref",
     "candidate_cohort_ref",
@@ -413,7 +434,431 @@ def update_wake_event(
         )
 
 
-def record_lead_read(
+def _report_module_map(conn: sqlite3.Connection, run_id: str, report_refs: Iterable[str]) -> dict[str, str]:
+    """Return {report_ref: module_instance_id} for known module reports in this run."""
+    refs = [r for r in dict.fromkeys(report_refs) if isinstance(r, str) and r]
+    if not refs:
+        return {}
+    found: dict[str, str] = {}
+    placeholders = ",".join("?" for _ in refs)
+    if _has_table(conn, "p0_report_handoffs"):
+        for row in conn.execute(
+            f"SELECT report_ref,module_instance_id FROM p0_report_handoffs "
+            f"WHERE run_id=? AND report_ref IN ({placeholders})",
+            (run_id, *refs),
+        ):
+            found[row["report_ref"]] = row["module_instance_id"]
+    missing = [r for r in refs if r not in found]
+    if missing and _has_table(conn, "v62_module_reports"):
+        m_placeholders = ",".join("?" for _ in missing)
+        for row in conn.execute(
+            f"SELECT report_ref,module_instance_id FROM v62_module_reports "
+            f"WHERE run_id=? AND report_ref IN ({m_placeholders})",
+            (run_id, *missing),
+        ):
+            found[row["report_ref"]] = row["module_instance_id"]
+    return found
+
+
+def _artifact_sha(conn: sqlite3.Connection, run_id: str, artifact_ref: str | None) -> str | None:
+    if not artifact_ref:
+        return None
+    row = conn.execute(
+        "SELECT sha256 FROM artifacts WHERE artifact_ref=? AND (run_id=? OR run_id IS NULL)",
+        (artifact_ref, run_id),
+    ).fetchone()
+    return row["sha256"] if row else None
+
+
+def _resolve_pool_id(
+    conn: sqlite3.Connection,
+    run_id: str,
+    *,
+    pool_id: str | None = None,
+    thread_id: str | None = None,
+    task_id: str | None = None,
+    scope: str | None = None,
+) -> str | None:
+    if pool_id:
+        return str(pool_id)
+    if thread_id and _has_table(conn, "p0_roots") and roots_has_pool_columns(conn):
+        row = conn.execute(
+            "SELECT pool_id FROM p0_roots WHERE run_id=? AND thread_id=? ORDER BY rowid DESC LIMIT 1",
+            (run_id, thread_id),
+        ).fetchone()
+        if row and row["pool_id"]:
+            return row["pool_id"]
+    if task_id:
+        tseat = load_task_seat(conn, task_id)
+        if tseat and tseat.get("pool_id"):
+            return tseat["pool_id"]
+    if scope:
+        sseat = load_scope_seat(conn, run_id, scope)
+        if sseat and sseat.get("pool_id"):
+            return sseat["pool_id"]
+    return None
+
+
+def _insert_handoff_fact(
+    tx: sqlite3.Connection,
+    *,
+    run_id: str,
+    report_ref: str,
+    module_instance_id: str,
+    fact_kind: str,
+    fact_key: str,
+    actor_kind: str,
+    actor_id: str | None = None,
+    pool_id: str | None = None,
+    thread_id: str | None = None,
+    turn_id: str | None = None,
+    task_id: str | None = None,
+    call_id: str | None = None,
+    decision_ref: str | None = None,
+    artifact_ref: str | None = None,
+    artifact_sha256: str | None = None,
+    read_scope: str | None = None,
+    page_range: Mapping[str, Any] | None = None,
+    action_kind: str | None = None,
+    action_ref: str | None = None,
+    detail: Mapping[str, Any] | None = None,
+    at: str | None = None,
+) -> bool:
+    if not _has_table(tx, "p0_report_handoff_facts"):
+        return False
+    page_json = ids.canonical_json(dict(page_range)) if page_range is not None else None
+    detail_json = ids.canonical_json(dict(detail)) if detail is not None else None
+    cur = tx.execute(
+        "INSERT OR IGNORE INTO p0_report_handoff_facts("
+        "run_id,report_ref,module_instance_id,fact_kind,fact_key,"
+        "actor_kind,actor_id,pool_id,thread_id,turn_id,task_id,call_id,"
+        "decision_ref,artifact_ref,artifact_sha256,read_scope,page_range_json,"
+        "action_kind,action_ref,detail_json,at"
+        ") VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+        (
+            run_id,
+            report_ref,
+            module_instance_id,
+            fact_kind,
+            fact_key,
+            actor_kind,
+            actor_id,
+            pool_id,
+            thread_id,
+            turn_id,
+            task_id,
+            call_id,
+            decision_ref,
+            artifact_ref,
+            artifact_sha256,
+            read_scope,
+            page_json,
+            action_kind,
+            action_ref,
+            detail_json,
+            at or clock.now_iso(),
+        ),
+    )
+    return bool(cur.rowcount)
+
+
+def _source_alias_maps(conn: sqlite3.Connection, run_id: str) -> tuple[dict[str, str], dict[str, set[str]]]:
+    """Map source_id -> artifact_ref and artifact_ref -> set[source_id] within a run."""
+    src_to_art: dict[str, str] = {}
+    art_to_srcs: dict[str, set[str]] = {}
+
+    def _link(src_id: str | None, art_ref: str | None) -> None:
+        if isinstance(src_id, str) and src_id and isinstance(art_ref, str) and art_ref:
+            src_to_art.setdefault(src_id, art_ref)
+            art_to_srcs.setdefault(art_ref, set()).add(src_id)
+
+    if _has_table(conn, "events"):
+        for row in conn.execute(
+            "SELECT subject_id, json_extract(payload_json,'$.artifact_ref') AS art_ref "
+            "FROM events WHERE run_id=? AND kind='v6.observation.added' AND subject_kind='source'",
+            (run_id,),
+        ):
+            _link(row["subject_id"], row["art_ref"])
+    if _has_table(conn, "sources"):
+        for row in conn.execute(
+            "SELECT s.source_id, s.blob_artifact_ref FROM sources s "
+            "JOIN artifacts a ON a.artifact_ref=s.blob_artifact_ref "
+            "WHERE a.run_id=? AND s.blob_artifact_ref IS NOT NULL",
+            (run_id,),
+        ):
+            _link(row["source_id"], row["blob_artifact_ref"])
+    return src_to_art, art_to_srcs
+
+
+def _run_original_refs(
+    conn: sqlite3.Connection,
+    run_id: str,
+    src_to_art: Mapping[str, str],
+    art_to_srcs: Mapping[str, set[str]],
+) -> set[str]:
+    """Identify pre-existing run-level original inputs that no module produced."""
+    originals: set[str] = set()
+
+    def _add(ref: str | None) -> None:
+        if not isinstance(ref, str) or not ref:
+            return
+        originals.add(ref)
+        if ref in src_to_art:
+            originals.add(src_to_art[ref])
+        originals.update(art_to_srcs.get(ref, ()))
+
+    run_row = conn.execute("SELECT inputs_json FROM runs WHERE run_id=?", (run_id,)).fetchone()
+    if run_row and run_row["inputs_json"]:
+        try:
+            inputs_doc = json.loads(run_row["inputs_json"])
+        except ValueError:
+            inputs_doc = {}
+        if isinstance(inputs_doc, dict):
+            for f in inputs_doc.get("files") or ():
+                if isinstance(f, dict):
+                    _add(f.get("artifact_ref"))
+                    _add(f.get("source_id"))
+                elif isinstance(f, str):
+                    _add(f)
+
+    if _has_table(conn, "v6_goals"):
+        goal_row = conn.execute("SELECT materials_json FROM v6_goals WHERE run_id=?", (run_id,)).fetchone()
+        if goal_row and goal_row["materials_json"]:
+            try:
+                mats = json.loads(goal_row["materials_json"])
+            except ValueError:
+                mats = []
+            if isinstance(mats, list):
+                for item in mats:
+                    if isinstance(item, dict):
+                        _add(item.get("artifact_ref"))
+                        _add(item.get("source_id"))
+                    elif isinstance(item, str):
+                        _add(item)
+
+    if _has_table(conn, "artifacts"):
+        placeholders = ",".join("?" for _ in _RUN_ORIGINAL_ORIGINS)
+        for (ref,) in conn.execute(
+            f"SELECT artifact_ref FROM artifacts WHERE run_id=? AND origin IN ({placeholders})",
+            (run_id, *sorted(_RUN_ORIGINAL_ORIGINS)),
+        ):
+            _add(ref)
+
+    return originals
+
+
+def _collect_run_reports(conn: sqlite3.Connection, run_id: str) -> list[dict[str, Any]]:
+    """Collect all module reports known for this run from handoffs and report receipts."""
+    reports: dict[str, dict[str, Any]] = {}
+    has_modules = _has_table(conn, "v62_modules")
+    has_reports = _has_table(conn, "v62_module_reports")
+
+    if _has_table(conn, "p0_report_handoffs"):
+        sql = (
+            "SELECT h.report_ref, h.module_instance_id, "
+            + ("m.branch_id, " if has_modules else "NULL AS branch_id, ")
+            + ("r.receipt_json " if has_reports else "NULL AS receipt_json ")
+            + "FROM p0_report_handoffs h "
+            + ("LEFT JOIN v62_modules m ON m.module_instance_id=h.module_instance_id " if has_modules else "")
+            + (
+                "LEFT JOIN v62_module_reports r ON r.run_id=h.run_id AND r.report_ref=h.report_ref "
+                if has_reports
+                else ""
+            )
+            + "WHERE h.run_id=? ORDER BY h.published_event_id, h.rowid"
+        )
+        for row in conn.execute(sql, (run_id,)):
+            reports[row["report_ref"]] = {
+                "report_ref": row["report_ref"],
+                "module_instance_id": row["module_instance_id"],
+                "branch_id": row["branch_id"],
+                "receipt_json": row["receipt_json"],
+                "in_handoffs": True,
+            }
+
+    if has_reports:
+        sql = (
+            "SELECT r.report_ref, r.module_instance_id, r.receipt_json, "
+            + ("m.branch_id " if has_modules else "NULL AS branch_id ")
+            + "FROM v62_module_reports r "
+            + ("LEFT JOIN v62_modules m ON m.module_instance_id=r.module_instance_id " if has_modules else "")
+            + "WHERE r.run_id=? ORDER BY r.rowid"
+        )
+        for row in conn.execute(sql, (run_id,)):
+            if row["report_ref"] not in reports:
+                reports[row["report_ref"]] = {
+                    "report_ref": row["report_ref"],
+                    "module_instance_id": row["module_instance_id"],
+                    "branch_id": row["branch_id"],
+                    "receipt_json": row["receipt_json"],
+                    "in_handoffs": False,
+                }
+            elif not reports[row["report_ref"]]["receipt_json"] and row["receipt_json"]:
+                reports[row["report_ref"]]["receipt_json"] = row["receipt_json"]
+
+    return list(reports.values())
+
+
+def match_reports_for_citations(
+    conn: sqlite3.Connection,
+    run_id: str,
+    cited_refs: Iterable[str],
+) -> tuple[dict[str, dict[str, Any]], set[str]]:
+    """Resolve which module reports are legitimately matched by `cited_refs`.
+
+    A report R is matched ONLY if:
+      1. R's own `report_ref` is directly in `cited_refs`, OR
+      2. An artifact/source ref in `cited_refs` is exclusively traceable to R
+         (exclusively produced by R's module's own jobs, or appearing in ONLY R's
+         source/artifact refs and NOT a shared source across reports or run original).
+
+    Shared source IDs across reports A and B NEVER trigger collateral matching of
+    un-cited sibling reports.
+    """
+    cited = {r for r in (cited_refs or ()) if isinstance(r, str) and r}
+    if not cited:
+        return {}, set()
+    report_rows = _collect_run_reports(conn, run_id)
+    if not report_rows:
+        return {}, set()
+
+    src_to_art, art_to_srcs = _source_alias_maps(conn, run_id)
+    run_originals = _run_original_refs(conn, run_id, src_to_art, art_to_srcs)
+    all_report_refs = {r["report_ref"] for r in report_rows}
+    has_nodes = _has_table(conn, "v6_nodes")
+    has_artifacts = _has_table(conn, "artifacts")
+    assets = ArtifactService(conn)
+
+    def _expand_equiv(ref: str) -> set[str]:
+        eq = {ref}
+        if ref in src_to_art:
+            art = src_to_art[ref]
+            eq.add(art)
+            eq.update(art_to_srcs.get(art, ()))
+        if ref in art_to_srcs:
+            eq.update(art_to_srcs[ref])
+        return eq
+
+    produced_owners: dict[str, set[str]] = {}
+    ref_owners: dict[str, set[str]] = {}
+
+    for rinfo in report_rows:
+        r_ref = rinfo["report_ref"]
+        branch_id = rinfo["branch_id"]
+        produced: set[str] = set()
+        referenced: set[str] = set()
+
+        receipt: dict[str, Any] = {}
+        if rinfo["receipt_json"]:
+            try:
+                parsed = json.loads(rinfo["receipt_json"])
+                if isinstance(parsed, dict):
+                    receipt = parsed
+            except ValueError:
+                receipt = {}
+
+        for key in ("produced_artifact_refs", "exclusive_artifact_refs"):
+            for item in receipt.get(key) or ():
+                if isinstance(item, str) and item and item != r_ref:
+                    produced.add(item)
+        for item in receipt.get("source_refs") or ():
+            if isinstance(item, str) and item and item != r_ref:
+                referenced.add(item)
+
+        if branch_id and has_nodes:
+            for nrow in conn.execute(
+                "SELECT result_ref,job_id FROM v6_nodes "
+                "WHERE run_id=? AND branch_id=? AND status IN ('SUCCEEDED','REUSED')",
+                (run_id, branch_id),
+            ):
+                if nrow["result_ref"] and nrow["result_ref"] != r_ref:
+                    produced.add(nrow["result_ref"])
+                if nrow["job_id"] and has_artifacts:
+                    for (art_ref,) in conn.execute(
+                        "SELECT artifact_ref FROM artifacts "
+                        "WHERE run_id=? AND job_id=? AND origin='JOB_OUTPUT'",
+                        (run_id, nrow["job_id"]),
+                    ):
+                        if art_ref and art_ref != r_ref:
+                            produced.add(art_ref)
+
+        # Inspect report bundle JSON on disk when available to distinguish job-produced
+        # artifacts from read-only shared inputs.
+        try:
+            bundle = assets.read_json(r_ref)
+        except Exception:
+            bundle = None
+        if isinstance(bundle, dict):
+            for src in bundle.get("sources") or ():
+                if not isinstance(src, dict):
+                    continue
+                s_ref = src.get("artifact_ref")
+                if not isinstance(s_ref, str) or not s_ref or s_ref == r_ref:
+                    continue
+                referenced.add(s_ref)
+                if any(isinstance(p, dict) and p.get("job_id") for p in (src.get("receipts") or ())):
+                    produced.add(s_ref)
+            for item in bundle.get("artifact_refs") or ():
+                if isinstance(item, str) and item and item != r_ref:
+                    referenced.add(item)
+            for finding in bundle.get("findings") or ():
+                if isinstance(finding, dict):
+                    for item in finding.get("source_refs") or ():
+                        if isinstance(item, str) and item and item != r_ref:
+                            referenced.add(item)
+
+        referenced.update(produced)
+        for item in produced:
+            for eq in _expand_equiv(item):
+                produced_owners.setdefault(eq, set()).add(r_ref)
+        for item in referenced:
+            for eq in _expand_equiv(item):
+                ref_owners.setdefault(eq, set()).add(r_ref)
+
+    matches: dict[str, dict[str, Any]] = {}
+    shared_cited: set[str] = set()
+
+    # Classify each non-report citation once.
+    exclusive_owner_of: dict[str, str] = {}
+    for c in cited:
+        if c in all_report_refs:
+            continue
+        equiv = _expand_equiv(c)
+        p_owners: set[str] = set()
+        r_owners: set[str] = set()
+        for eq in equiv:
+            p_owners.update(produced_owners.get(eq, ()))
+            r_owners.update(ref_owners.get(eq, ()))
+        if len(p_owners) == 1:
+            exclusive_owner_of[c] = next(iter(p_owners))
+        elif len(p_owners) == 0:
+            if len(r_owners) == 1 and not (equiv & run_originals):
+                exclusive_owner_of[c] = next(iter(r_owners))
+            elif len(r_owners) > 1 or (equiv & run_originals):
+                shared_cited.add(c)
+        else:
+            shared_cited.add(c)
+
+    for rinfo in report_rows:
+        r_ref = rinfo["report_ref"]
+        direct = r_ref in cited
+        exclusive_refs = sorted(c for c, owner in exclusive_owner_of.items() if owner == r_ref)
+        if not direct and not exclusive_refs:
+            continue
+        matches[r_ref] = {
+            "report_ref": r_ref,
+            "module_instance_id": rinfo["module_instance_id"],
+            "in_handoffs": rinfo["in_handoffs"],
+            "direct": direct,
+            "exclusive_refs": exclusive_refs,
+            "matched_ref": r_ref if direct else exclusive_refs[0],
+            "match_mode": "direct_report_ref" if direct else "exclusive_artifact_ref",
+        }
+
+    return matches, shared_cited
+
+
+def record_summary_delivered(
     tx: sqlite3.Connection,
     run_id: str,
     report_refs,
@@ -422,27 +867,165 @@ def record_lead_read(
     thread_id: str | None = None,
     turn_id: str | None = None,
     event_ref: str | int | None = None,
+    seat_pool: str | None = None,
+    brief_sha256: str | None = None,
+    actor_kind: str = "lead",
+    actor_id: str | None = None,
+    detail: Mapping[str, Any] | None = None,
 ) -> list[str]:
-    if not report_refs or not _has_table(tx, "p0_report_handoffs"):
+    """Record summary_delivered facts when Lead receives a brief containing module summaries.
+
+    Strictly orthogonal: NEVER records explicit_body_read and NEVER transitions
+    p0_report_handoffs to LEAD_READ.
+    """
+    if not report_refs:
         return []
-    refs = [r for r in dict.fromkeys(report_refs) if isinstance(r, str) and r]
-    if not refs:
-        return []
-    placeholders = ",".join("?" for _ in refs)
-    rows = tx.execute(
-        f"SELECT report_ref,module_instance_id FROM p0_report_handoffs "
-        f"WHERE run_id=? AND report_ref IN ({placeholders})",
-        (run_id, *refs),
-    ).fetchall()
-    if not rows:
+    rep_map = _report_module_map(tx, run_id, report_refs)
+    if not rep_map:
         return []
     now = clock.now_iso()
     event_text = None if event_ref is None else str(event_ref)
-    updated: list[str] = []
-    has_transitions = _has_table(tx, "p0_report_handoff_transitions")
-    for row in rows:
-        ref = row["report_ref"]
-        mid = row["module_instance_id"]
+    resolved_actor_id = actor_id or thread_id or task_id
+    pool_id = _resolve_pool_id(
+        tx,
+        run_id,
+        pool_id=seat_pool,
+        thread_id=thread_id,
+        task_id=task_id,
+        scope="run" if actor_kind == "lead" else None,
+    )
+    recorded: list[str] = []
+    for ref, mid in rep_map.items():
+        # Deduplicate duplicate deliveries / re-deliveries of the same brief/turn.
+        if turn_id or brief_sha256:
+            key_material = [
+                "summary_delivered",
+                actor_kind,
+                resolved_actor_id or "",
+                turn_id or "",
+                brief_sha256 or "",
+            ]
+        else:
+            key_material = [
+                "summary_delivered",
+                actor_kind,
+                resolved_actor_id or "",
+                task_id or "",
+                event_text or "",
+            ]
+        fact_key = "sd:" + ids.sha256_of_obj(key_material)[:32]
+        fact_detail: dict[str, Any] = {}
+        if event_text is not None:
+            fact_detail["event_ref"] = event_text
+        if brief_sha256 is not None:
+            fact_detail["brief_sha256"] = brief_sha256
+        if detail:
+            fact_detail.update(detail)
+        _insert_handoff_fact(
+            tx,
+            run_id=run_id,
+            report_ref=ref,
+            module_instance_id=mid,
+            fact_kind="summary_delivered",
+            fact_key=fact_key,
+            actor_kind=actor_kind,
+            actor_id=resolved_actor_id,
+            pool_id=pool_id,
+            thread_id=thread_id,
+            turn_id=turn_id,
+            task_id=task_id,
+            artifact_ref=ref,
+            artifact_sha256=_artifact_sha(tx, run_id, ref),
+            read_scope="summary",
+            detail=fact_detail or None,
+            at=now,
+        )
+        recorded.append(ref)
+    return recorded
+
+
+def record_explicit_body_read(
+    tx: sqlite3.Connection,
+    run_id: str,
+    report_ref: str,
+    *,
+    actor_kind: str,
+    actor_id: str | None,
+    pool_id: str | None = None,
+    task_id: str | None = None,
+    thread_id: str | None = None,
+    turn_id: str | None = None,
+    call_id: str | None = None,
+    artifact_sha256: str | None = None,
+    read_scope: str = "full",
+    page_range: Mapping[str, Any] | None = None,
+    event_ref: str | int | None = None,
+    detail: Mapping[str, Any] | None = None,
+) -> bool:
+    """Record an explicit_body_read fact on an actual tool read (gx_read_artifact / endpoint page).
+
+    Strict actor attribution: native_subagent/module/system reads are NEVER credited
+    to Lead and NEVER transition p0_report_handoffs to LEAD_READ.
+    """
+    if not isinstance(report_ref, str) or not report_ref:
+        return False
+    rep_map = _report_module_map(tx, run_id, [report_ref])
+    if report_ref not in rep_map:
+        return False
+    mid = rep_map[report_ref]
+    now = clock.now_iso()
+    event_text = None if event_ref is None else str(event_ref)
+    resolved_actor_id = actor_id or thread_id or task_id
+    resolved_pool = _resolve_pool_id(
+        tx,
+        run_id,
+        pool_id=pool_id,
+        thread_id=thread_id,
+        task_id=task_id,
+        scope="run" if actor_kind == "lead" else None,
+    )
+    sha = artifact_sha256 or _artifact_sha(tx, run_id, report_ref)
+    page_dict = dict(page_range) if page_range is not None else None
+    key_material = [
+        "explicit_body_read",
+        actor_kind,
+        resolved_actor_id or "",
+        thread_id or "",
+        turn_id or "",
+        call_id or "",
+        event_text or "",
+        read_scope or "",
+        page_dict,
+    ]
+    fact_key = "ebr:" + ids.sha256_of_obj(key_material)[:32]
+    fact_detail: dict[str, Any] = {}
+    if event_text is not None:
+        fact_detail["event_ref"] = event_text
+    if detail:
+        fact_detail.update(detail)
+    _insert_handoff_fact(
+        tx,
+        run_id=run_id,
+        report_ref=report_ref,
+        module_instance_id=mid,
+        fact_kind="explicit_body_read",
+        fact_key=fact_key,
+        actor_kind=actor_kind,
+        actor_id=resolved_actor_id,
+        pool_id=resolved_pool,
+        thread_id=thread_id,
+        turn_id=turn_id,
+        task_id=task_id,
+        call_id=call_id,
+        artifact_ref=report_ref,
+        artifact_sha256=sha,
+        read_scope=read_scope,
+        page_range=page_dict,
+        detail=fact_detail or None,
+        at=now,
+    )
+    # Only a real Lead read advances legacy p0_report_handoffs to LEAD_READ.
+    if actor_kind == "lead" and _has_table(tx, "p0_report_handoffs"):
         tx.execute(
             "UPDATE p0_report_handoffs SET "
             "handoff_state=CASE WHEN handoff_state='REPORT_DELIVERED' THEN 'LEAD_READ' ELSE handoff_state END,"
@@ -452,17 +1035,149 @@ def record_lead_read(
             "read_event_id=coalesce(read_event_id,?),"
             "read_at=coalesce(read_at,?) "
             "WHERE run_id=? AND report_ref=?",
-            (task_id, thread_id, turn_id, event_text, now, run_id, ref),
+            (task_id, thread_id, turn_id, event_text, now, run_id, report_ref),
         )
-        if has_transitions:
+        if _has_table(tx, "p0_report_handoff_transitions"):
             tx.execute(
                 "INSERT OR IGNORE INTO p0_report_handoff_transitions("
                 "run_id,report_ref,module_instance_id,state,event_ref,thread_id,turn_id,decision_ref,at"
                 ") VALUES(?,?,?,'LEAD_READ',?,?,?,NULL,?)",
-                (run_id, ref, mid, event_text, thread_id, turn_id, now),
+                (run_id, report_ref, mid, event_text, thread_id, turn_id, now),
             )
-        updated.append(ref)
+    return True
+
+
+def record_lead_read(
+    tx: sqlite3.Connection,
+    run_id: str,
+    report_refs,
+    *,
+    task_id: str | None = None,
+    thread_id: str | None = None,
+    turn_id: str | None = None,
+    event_ref: str | int | None = None,
+    call_id: str | None = None,
+    pool_id: str | None = None,
+    read_scope: str = "full",
+    page_range: Mapping[str, Any] | None = None,
+) -> list[str]:
+    """Backward-compatible helper recording explicit Lead body reads for `report_refs`."""
+    if not report_refs:
+        return []
+    refs = [r for r in dict.fromkeys(report_refs) if isinstance(r, str) and r]
+    updated: list[str] = []
+    for ref in refs:
+        if record_explicit_body_read(
+            tx,
+            run_id,
+            ref,
+            actor_kind="lead",
+            actor_id=thread_id or task_id,
+            pool_id=pool_id,
+            task_id=task_id,
+            thread_id=thread_id,
+            turn_id=turn_id,
+            call_id=call_id,
+            read_scope=read_scope,
+            page_range=page_range,
+            event_ref=event_ref,
+        ):
+            updated.append(ref)
     return updated
+
+
+def record_decision_cited(
+    tx: sqlite3.Connection,
+    run_id: str,
+    cited_refs,
+    *,
+    decision_ref: str,
+    event_id: int,
+    thread_id: str | None = None,
+    turn_id: str | None = None,
+    task_id: str | None = None,
+    call_id: str | None = None,
+    actor_kind: str = "lead",
+    actor_id: str | None = None,
+    pool_id: str | None = None,
+) -> list[str]:
+    """Record decision_cited facts strictly for directly cited or exclusively-traceable reports.
+
+    NEVER marks sibling reports sharing a source_id, and NEVER backfills LEAD_READ or
+    explicit_body_read when Lead acted from a summary alone.
+    """
+    if not cited_refs:
+        return []
+    matches, shared_cited = match_reports_for_citations(tx, run_id, cited_refs)
+    if not matches:
+        return []
+    now = clock.now_iso()
+    event_text = str(event_id)
+    resolved_actor_id = actor_id or thread_id or task_id
+    resolved_pool = _resolve_pool_id(
+        tx,
+        run_id,
+        pool_id=pool_id,
+        thread_id=thread_id,
+        task_id=task_id,
+        scope="run" if actor_kind == "lead" else None,
+    )
+    has_handoffs = _has_table(tx, "p0_report_handoffs")
+    has_transitions = _has_table(tx, "p0_report_handoff_transitions")
+    adopted: list[str] = []
+    for ref, info in matches.items():
+        mid = info["module_instance_id"]
+        matched_ref = info["matched_ref"]
+        fact_key = "dc:" + ids.sha256_of_obj([decision_ref, int(event_id)])[:32]
+        detail_doc: dict[str, Any] = {
+            "event_id": int(event_id),
+            "match_mode": info["match_mode"],
+            "direct_report_ref": info["direct"],
+            "exclusive_artifact_refs": info["exclusive_refs"],
+        }
+        if shared_cited:
+            detail_doc["shared_source_refs_not_attributed"] = sorted(shared_cited)
+        _insert_handoff_fact(
+            tx,
+            run_id=run_id,
+            report_ref=ref,
+            module_instance_id=mid,
+            fact_kind="decision_cited",
+            fact_key=fact_key,
+            actor_kind=actor_kind,
+            actor_id=resolved_actor_id,
+            pool_id=resolved_pool,
+            thread_id=thread_id,
+            turn_id=turn_id,
+            task_id=task_id,
+            call_id=call_id,
+            decision_ref=decision_ref,
+            artifact_ref=matched_ref,
+            artifact_sha256=_artifact_sha(tx, run_id, matched_ref),
+            read_scope=None,
+            detail=detail_doc,
+            at=now,
+        )
+        if has_handoffs and info["in_handoffs"]:
+            # Update adoption fields ONLY — never backfill read_at or LEAD_READ!
+            tx.execute(
+                "UPDATE p0_report_handoffs SET "
+                "handoff_state='LEAD_ADOPTED',"
+                "adopted_decision_ref=coalesce(adopted_decision_ref,?),"
+                "adopted_event_id=coalesce(adopted_event_id,?),"
+                "adopted_at=coalesce(adopted_at,?) "
+                "WHERE run_id=? AND report_ref=?",
+                (decision_ref, event_id, now, run_id, ref),
+            )
+            if has_transitions:
+                tx.execute(
+                    "INSERT OR IGNORE INTO p0_report_handoff_transitions("
+                    "run_id,report_ref,module_instance_id,state,event_ref,thread_id,turn_id,decision_ref,at"
+                    ") VALUES(?,?,?,'LEAD_ADOPTED',?,?,?,?,?)",
+                    (run_id, ref, mid, event_text, thread_id, turn_id, decision_ref, now),
+                )
+        adopted.append(ref)
+    return adopted
 
 
 def record_lead_adopted(
@@ -472,64 +1187,179 @@ def record_lead_adopted(
     *,
     decision_ref: str,
     event_id: int,
+    thread_id: str | None = None,
+    turn_id: str | None = None,
+    task_id: str | None = None,
+    call_id: str | None = None,
 ) -> list[str]:
-    if not cited_refs or not _has_table(tx, "p0_report_handoffs"):
+    """Backward-compatible entry point delegating to strict `record_decision_cited`."""
+    return record_decision_cited(
+        tx,
+        run_id,
+        cited_refs,
+        decision_ref=decision_ref,
+        event_id=event_id,
+        thread_id=thread_id,
+        turn_id=turn_id,
+        task_id=task_id,
+        call_id=call_id,
+    )
+
+
+def record_action_materialized(
+    tx: sqlite3.Connection,
+    run_id: str,
+    report_refs,
+    *,
+    decision_ref: str | None,
+    action_kind: str,
+    action_ref: str,
+    event_ref: str | int | None = None,
+    thread_id: str | None = None,
+    turn_id: str | None = None,
+    task_id: str | None = None,
+    call_id: str | None = None,
+    actor_kind: str = "lead",
+    actor_id: str | None = None,
+    pool_id: str | None = None,
+    detail: Mapping[str, Any] | None = None,
+) -> list[str]:
+    """Record concrete downstream effects linked to governing decision versions.
+
+    Supports multiple distinct materialized actions per report; deduplicates replays
+    of the same (decision_ref, action_kind, action_ref).
+    """
+    if not report_refs or not action_kind or not action_ref:
         return []
-    cited = {r for r in cited_refs if isinstance(r, str) and r}
-    if not cited:
-        return []
-    rows = tx.execute(
-        "SELECT h.report_ref,h.module_instance_id,r.receipt_json "
-        "FROM p0_report_handoffs h "
-        "LEFT JOIN v62_module_reports r ON r.run_id=h.run_id AND r.report_ref=h.report_ref "
-        "WHERE h.run_id=?",
-        (run_id,),
-    ).fetchall()
-    if not rows:
+    rep_map = _report_module_map(tx, run_id, report_refs)
+    if not rep_map:
         return []
     now = clock.now_iso()
-    event_text = str(event_id)
-    has_transitions = _has_table(tx, "p0_report_handoff_transitions")
-    adopted: list[str] = []
-    for row in rows:
-        ref = row["report_ref"]
-        mid = row["module_instance_id"]
-        matched = ref in cited
-        if not matched and row["receipt_json"]:
-            try:
-                receipt = json.loads(row["receipt_json"])
-            except ValueError:
-                receipt = {}
-            sources = set(receipt.get("source_refs") or ())
-            if sources.intersection(cited):
-                matched = True
-        if not matched:
-            continue
-        tx.execute(
-            "UPDATE p0_report_handoffs SET "
-            "handoff_state='LEAD_ADOPTED',"
-            "read_at=coalesce(read_at,?),"
-            "adopted_decision_ref=coalesce(adopted_decision_ref,?),"
-            "adopted_event_id=coalesce(adopted_event_id,?),"
-            "adopted_at=coalesce(adopted_at,?) "
-            "WHERE run_id=? AND report_ref=?",
-            (now, decision_ref, event_id, now, run_id, ref),
+    event_text = None if event_ref is None else str(event_ref)
+    resolved_actor_id = actor_id or thread_id or task_id
+    resolved_pool = _resolve_pool_id(
+        tx,
+        run_id,
+        pool_id=pool_id,
+        thread_id=thread_id,
+        task_id=task_id,
+        scope="run" if actor_kind == "lead" else None,
+    )
+    fact_key = "am:" + ids.sha256_of_obj([decision_ref or "", action_kind, action_ref])[:32]
+    fact_detail: dict[str, Any] = {}
+    if event_text is not None:
+        fact_detail["event_ref"] = event_text
+    if detail:
+        fact_detail.update(detail)
+    recorded: list[str] = []
+    for ref, mid in rep_map.items():
+        _insert_handoff_fact(
+            tx,
+            run_id=run_id,
+            report_ref=ref,
+            module_instance_id=mid,
+            fact_kind="action_materialized",
+            fact_key=fact_key,
+            actor_kind=actor_kind,
+            actor_id=resolved_actor_id,
+            pool_id=resolved_pool,
+            thread_id=thread_id,
+            turn_id=turn_id,
+            task_id=task_id,
+            call_id=call_id,
+            decision_ref=decision_ref,
+            artifact_ref=ref,
+            artifact_sha256=_artifact_sha(tx, run_id, ref),
+            read_scope=None,
+            action_kind=action_kind,
+            action_ref=action_ref,
+            detail=fact_detail or None,
+            at=now,
         )
-        if has_transitions:
-            tx.execute(
-                "INSERT OR IGNORE INTO p0_report_handoff_transitions("
-                "run_id,report_ref,module_instance_id,state,event_ref,thread_id,turn_id,decision_ref,at"
-                ") VALUES(?,?,?,'LEAD_READ',?,NULL,NULL,?,?)",
-                (run_id, ref, mid, event_text, decision_ref, now),
-            )
-            tx.execute(
-                "INSERT OR IGNORE INTO p0_report_handoff_transitions("
-                "run_id,report_ref,module_instance_id,state,event_ref,thread_id,turn_id,decision_ref,at"
-                ") VALUES(?,?,?,'LEAD_ADOPTED',?,NULL,NULL,?,?)",
-                (run_id, ref, mid, event_text, decision_ref, now),
-            )
-        adopted.append(ref)
-    return adopted
+        recorded.append(ref)
+    return recorded
+
+
+def _empty_facts_bundle() -> dict[str, Any]:
+    return {
+        "summary_delivered": [],
+        "explicit_body_read": [],
+        "decision_cited": [],
+        "action_materialized": [],
+        "fact_flags": {
+            "summary_delivered": False,
+            "explicit_body_read": False,
+            "lead_explicit_body_read": False,
+            "subagent_explicit_body_read": False,
+            "decision_cited": False,
+            "action_materialized": False,
+        },
+    }
+
+
+def _facts_by_report(conn: sqlite3.Connection, run_id: str) -> dict[str, dict[str, Any]]:
+    if not _has_table(conn, "p0_report_handoff_facts"):
+        return {}
+    grouped: dict[str, dict[str, list[dict[str, Any]]]] = {}
+    for row in conn.execute(
+        "SELECT * FROM p0_report_handoff_facts WHERE run_id=? ORDER BY fact_id",
+        (run_id,),
+    ):
+        page_range = None
+        if row["page_range_json"]:
+            try:
+                page_range = json.loads(row["page_range_json"])
+            except ValueError:
+                page_range = None
+        detail = None
+        if row["detail_json"]:
+            try:
+                detail = json.loads(row["detail_json"])
+            except ValueError:
+                detail = None
+        entry = {
+            "fact_id": row["fact_id"],
+            "fact_kind": row["fact_kind"],
+            "fact_key": row["fact_key"],
+            "actor_kind": row["actor_kind"],
+            "actor_id": row["actor_id"],
+            "pool_id": row["pool_id"],
+            "thread_id": row["thread_id"],
+            "turn_id": row["turn_id"],
+            "task_id": row["task_id"],
+            "call_id": row["call_id"],
+            "decision_ref": row["decision_ref"],
+            "artifact_ref": row["artifact_ref"],
+            "artifact_sha256": row["artifact_sha256"],
+            "read_scope": row["read_scope"],
+            "page_range": page_range,
+            "action_kind": row["action_kind"],
+            "action_ref": row["action_ref"],
+            "detail": detail,
+            "at": row["at"],
+        }
+        bucket = grouped.setdefault(row["report_ref"], {k: [] for k in HANDOFF_FACT_KINDS})
+        if row["fact_kind"] in bucket:
+            bucket[row["fact_kind"]].append(entry)
+
+    out: dict[str, dict[str, Any]] = {}
+    for report_ref, bucket in grouped.items():
+        reads = bucket["explicit_body_read"]
+        out[report_ref] = {
+            "summary_delivered": bucket["summary_delivered"],
+            "explicit_body_read": reads,
+            "decision_cited": bucket["decision_cited"],
+            "action_materialized": bucket["action_materialized"],
+            "fact_flags": {
+                "summary_delivered": bool(bucket["summary_delivered"]),
+                "explicit_body_read": bool(reads),
+                "lead_explicit_body_read": any(r.get("actor_kind") == "lead" for r in reads),
+                "subagent_explicit_body_read": any(r.get("actor_kind") == "native_subagent" for r in reads),
+                "decision_cited": bool(bucket["decision_cited"]),
+                "action_materialized": bool(bucket["action_materialized"]),
+            },
+        }
+    return out
 
 
 def report_handoffs(conn: sqlite3.Connection, run_id: str) -> list[dict[str, Any]]:
@@ -558,13 +1388,197 @@ def report_handoffs(conn: sqlite3.Connection, run_id: str) -> list[dict[str, Any
                     "at": t["at"],
                 }
             )
+    facts_map = _facts_by_report(conn, run_id)
     result: list[dict[str, Any]] = []
     for row in rows:
         item = dict(row)
         trans = transitions_by_ref.get(row["report_ref"], [])
         trans.sort(key=lambda entry: _STATE_ORDER.get(entry["state"], 99))
         item["transitions"] = trans
+        item["facts"] = facts_map.get(row["report_ref"], _empty_facts_bundle())
         result.append(item)
+    return result
+
+
+# ---------------------------------------------------------------------------
+# Branch-Adopted Governing Versions (TargetSpec / CandidateCohort / EvaluationCriteria)
+# ---------------------------------------------------------------------------
+
+def normalize_branch_id(branch_id: str | None) -> str:
+    if not branch_id:
+        return "run"
+    text = str(branch_id).strip()
+    if not text or text == "run":
+        return "run"
+    if text.startswith("branch:"):
+        stripped = text.removeprefix("branch:").strip()
+        return stripped or "run"
+    return text
+
+
+def _role_from_schema_or_text(value: str | None) -> str | None:
+    if not isinstance(value, str) or not value.strip():
+        return None
+    low = value.strip().lower()
+    if low.startswith("gx.target_spec/") or low.startswith("gx.macrocycle.target_spec"):
+        return "target_spec"
+    if low.startswith("gx.candidate_cohort/") or low.startswith("gx.macrocycle.candidate_cohort"):
+        return "candidate_cohort"
+    if low.startswith("gx.evaluation_criteria/") or low.startswith("gx.macrocycle.evaluation_criteria"):
+        return "evaluation_criteria"
+    norm = low.replace("-", "_")
+    if norm in ("target_spec", "gx_target_spec", "targetspec") or "target_spec" in norm:
+        return "target_spec"
+    if norm in ("candidate_cohort", "gx_candidate_cohort", "candidatecohort") or "candidate_cohort" in norm:
+        return "candidate_cohort"
+    if norm in ("evaluation_criteria", "gx_evaluation_criteria", "evaluationcriteria") or "evaluation_criteria" in norm:
+        return "evaluation_criteria"
+    return None
+
+
+def classify_governing_artifact_role(
+    conn: sqlite3.Connection,
+    run_id: str,
+    artifact_ref: str | None,
+    *,
+    input_role: str | None = None,
+    assets: ArtifactService | None = None,
+) -> str | None:
+    """Classify whether an artifact/input plays a governing branch-adopted role."""
+    if input_role:
+        norm_in = str(input_role).strip().lower().replace("-", "_")
+        if norm_in in ("target_spec", "gx_target_spec", "targetspec"):
+            return "target_spec"
+        if norm_in in ("candidate_cohort", "gx_candidate_cohort", "candidatecohort"):
+            return "candidate_cohort"
+        if norm_in in ("evaluation_criteria", "gx_evaluation_criteria", "evaluationcriteria"):
+            return "evaluation_criteria"
+    if not isinstance(artifact_ref, str) or not artifact_ref:
+        return None
+    meta = conn.execute(
+        "SELECT kind,schema_ref,media_type,rel_path,bytes FROM artifacts "
+        "WHERE artifact_ref=? AND (run_id=? OR run_id IS NULL)",
+        (artifact_ref, run_id),
+    ).fetchone()
+    if meta is None:
+        return None
+    kind = (meta["kind"] or "").strip().lower()
+    if kind in _NON_GOVERNING_ARTIFACT_KINDS:
+        return None
+    for candidate in (meta["schema_ref"], meta["kind"]):
+        role = _role_from_schema_or_text(candidate)
+        if role is not None:
+            return role
+    media = (meta["media_type"] or "").partition(";")[0].strip().lower()
+    rel_path = (meta["rel_path"] or "").lower()
+    is_json = media == "application/json" or media.endswith("+json") or rel_path.endswith(".json")
+    if is_json and (meta["bytes"] or 0) <= CONSTRAINT_JSON_MAX_BYTES:
+        svc = assets if assets is not None else ArtifactService(conn)
+        try:
+            doc = svc.read_json(artifact_ref)
+        except Exception:
+            doc = None
+        if isinstance(doc, dict):
+            for field in ("schema", "schema_version", "kind"):
+                role = _role_from_schema_or_text(doc.get(field))
+                if role is not None:
+                    return role
+    return None
+
+
+def record_branch_adopted_versions(
+    tx: sqlite3.Connection,
+    run_id: str,
+    *,
+    branch_id: str | None,
+    decision_ref: str,
+    event_id: int,
+    artifact_refs: Iterable[str],
+) -> dict[str, dict[str, Any]]:
+    """Inspect cited artifacts in a committed decision and persist governing adopted versions."""
+    if not _has_table(tx, "p0_branch_adopted_versions") or not artifact_refs:
+        return {}
+    norm_branch = normalize_branch_id(branch_id)
+    assets = ArtifactService(tx)
+    now = clock.now_iso()
+    persisted: dict[str, dict[str, Any]] = {}
+    for ref in dict.fromkeys(r for r in artifact_refs if isinstance(r, str) and r):
+        role = classify_governing_artifact_role(tx, run_id, ref, assets=assets)
+        if role is None:
+            continue
+        row = tx.execute(
+            "SELECT sha256 FROM artifacts WHERE artifact_ref=? AND (run_id=? OR run_id IS NULL)",
+            (ref, run_id),
+        ).fetchone()
+        if row is None or not row["sha256"]:
+            continue
+        sha = row["sha256"]
+        tx.execute(
+            "INSERT INTO p0_branch_adopted_versions("
+            "run_id,branch_id,artifact_role,artifact_ref,artifact_sha256,decision_ref,event_id,adopted_at"
+            ") VALUES(?,?,?,?,?,?,?,?) "
+            "ON CONFLICT(run_id,branch_id,artifact_role) DO UPDATE SET "
+            "artifact_ref=excluded.artifact_ref,"
+            "artifact_sha256=excluded.artifact_sha256,"
+            "decision_ref=excluded.decision_ref,"
+            "event_id=excluded.event_id,"
+            "adopted_at=excluded.adopted_at "
+            "WHERE excluded.event_id >= p0_branch_adopted_versions.event_id",
+            (run_id, norm_branch, role, ref, sha, decision_ref, int(event_id), now),
+        )
+        persisted[role] = {
+            "run_id": run_id,
+            "branch_id": norm_branch,
+            "artifact_role": role,
+            "artifact_ref": ref,
+            "artifact_sha256": sha,
+            "decision_ref": decision_ref,
+            "event_id": int(event_id),
+            "adopted_at": now,
+        }
+    return persisted
+
+
+def adopted_branch_versions(
+    conn: sqlite3.Connection,
+    run_id: str,
+    branch_id: str | None,
+) -> dict[str, dict[str, Any]]:
+    """Return governing adopted versions for `branch_id`, with 'run' fallback ONLY per un-overridden role."""
+    if not _has_table(conn, "p0_branch_adopted_versions"):
+        return {}
+    raw_branch = str(branch_id).strip() if branch_id else "run"
+    norm_branch = normalize_branch_id(branch_id)
+    candidates = list(dict.fromkeys([raw_branch, norm_branch, "run"]))
+    placeholders = ",".join("?" for _ in candidates)
+    rows = conn.execute(
+        f"SELECT * FROM p0_branch_adopted_versions WHERE run_id=? AND branch_id IN ({placeholders})",
+        (run_id, *candidates),
+    ).fetchall()
+    if not rows:
+        return {}
+    # Precedence: exact raw_branch > normalized branch_id > 'run' fallback.
+    priority = {scope: idx for idx, scope in enumerate(candidates)}
+    best: dict[str, tuple[int, sqlite3.Row]] = {}
+    for row in rows:
+        role = row["artifact_role"]
+        prio = priority.get(row["branch_id"], 99)
+        if role not in best or prio < best[role][0]:
+            best[role] = (prio, row)
+    result: dict[str, dict[str, Any]] = {}
+    for role, (_, row) in best.items():
+        result[role] = {
+            "run_id": row["run_id"],
+            "branch_id": row["branch_id"],
+            "effective_branch_id": norm_branch,
+            "inherited_from_run": row["branch_id"] == "run" and norm_branch != "run",
+            "artifact_role": role,
+            "artifact_ref": row["artifact_ref"],
+            "artifact_sha256": row["artifact_sha256"],
+            "decision_ref": row["decision_ref"],
+            "event_id": row["event_id"],
+            "adopted_at": row["adopted_at"],
+        }
     return result
 
 

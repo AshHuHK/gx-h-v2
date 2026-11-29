@@ -187,6 +187,26 @@
     {
       "path": "org.gx.record-coverage-8902880ed9d712bf6baa5899/1.0.0",
       "sha256": "b4bcef57d78bf4ed151427e647f95394a8e8314c77b1e1c1998fdfe55a92dd2d"
+    },
+    {
+      "path": "org.gx.knowledge.macrocycle-design-playbook/1.1.0",
+      "sha256": "f87e5144ab60b39307f2805714f01242f98835b5a2216c63de4a785b7648fbe0"
+    },
+    {
+      "path": "org.gx.macrocycle-boltzgen/1.1.0",
+      "sha256": "8813eadba25636f7465a847c05efeb11c2cc53522d42e97e7cc663b82df1d3dc"
+    },
+    {
+      "path": "org.gx.macrocycle-stage1-filter/1.1.0",
+      "sha256": "7ffe7c2d72df242353b1f05afff3c8691058026a32c9383b3fa428636ca92159"
+    },
+    {
+      "path": "org.gx.macrocycle-target-prep/1.1.0",
+      "sha256": "06c759dc678d4c4f3cee3ceb603c2e9591821e71211aa3fbc7baa0d3226484a0"
+    },
+    {
+      "path": "org.gx.macrocycle-cofold-eval/1.1.0",
+      "sha256": "9e1e30a1d83b4740d9a6439649a8dec4bf6517861166ec20b833abddb18ee7dd"
     }
   ],
   "packages": [
@@ -316,17 +336,17 @@
       ]
     },
     "macrocycle_design": {
-      "org.gx.macrocycle-target-prep@1.0.0": [
-        "macrocycle-target-prep@1"
+      "org.gx.macrocycle-target-prep@1.1.0": [
+        "macrocycle-target-prep@2"
       ],
-      "org.gx.macrocycle-boltzgen@1.0.0": [
-        "macrocycle-boltzgen-generate@1"
+      "org.gx.macrocycle-boltzgen@1.1.0": [
+        "macrocycle-boltzgen-generate@2"
       ],
-      "org.gx.macrocycle-stage1-filter@1.0.0": [
-        "macrocycle-stage1-filter@1"
+      "org.gx.macrocycle-stage1-filter@1.1.0": [
+        "macrocycle-stage1-filter@2"
       ],
-      "org.gx.macrocycle-cofold-eval@1.0.0": [
-        "macrocycle-boltz2-cofold-eval@1"
+      "org.gx.macrocycle-cofold-eval@1.1.0": [
+        "macrocycle-boltz2-cofold-eval@2"
       ],
       "org.gx.macrocycle-closure@1.0.0": [
         "macrocycle-closure-check@1"

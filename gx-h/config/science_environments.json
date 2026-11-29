@@ -122,6 +122,18 @@
       "expect": [
         "generator.bin.zst"
       ]
+    },
+    {
+      "mount": "science-weights/boltzgen",
+      "source": "${GX_WEIGHTS_ROOT}/boltzgen",
+      "kind": "weights",
+      "purpose": "BoltzGen universal cyclic and peptide binder diffusion, inverse-folding, and co-folding checkpoints for 100% offline GPU generation.",
+      "expect": [
+        "boltzgen1_diverse.ckpt",
+        "boltzgen1_ifold.ckpt",
+        "boltz2_conf_final.ckpt",
+        "boltz2_aff.ckpt"
+      ]
     }
   ],
   "environments": [
@@ -243,6 +255,20 @@
         "fold_orthogonal"
       ],
       "limitations": "Protenix folding. MSA handling must follow the station's PROTENIX_MSA_POLICY; --use_msa false silently drops a supplied MSA."
+    },
+    {
+      "env_id": "gx-boltzgen",
+      "kind": "CONDA",
+      "prefix": "${GX_CONDA_ROOT}/gx-boltzgen",
+      "python_executable": "{env.prefix}/bin/python",
+      "requirements": {
+        "torch": "*"
+      },
+      "families": [
+        "macrocycle_design",
+        "binder_design"
+      ],
+      "limitations": "BoltzGen universal cyclic peptide diffusion and inverse folding (boltzif). Uses local checkpoints under science-weights/boltzgen and local CCD mols under science-data/boltz-cache/mols."
     },
     {
       "env_id": "boltz2_latest",

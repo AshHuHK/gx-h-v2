@@ -656,10 +656,71 @@ def inspect(conn, run_id, *, include_responses=False):
         conn.execute("RELEASE p0_meter_report")
 
 
+def _by_provider(conn, run_id, threads, turns, adjustments):
+    from collections import Counter
+    from . import pools, seat_routing
+
+    has_pool = seat_routing.roots_has_pool_columns(conn)
+    sql = (
+        "SELECT thread_id,provider,pool_id FROM p0_roots WHERE run_id=? AND thread_id IS NOT NULL"
+        if has_pool else
+        "SELECT thread_id,provider,NULL AS pool_id FROM p0_roots WHERE run_id=? AND thread_id IS NOT NULL"
+    )
+    meta = {}
+    for row in conn.execute(sql, (run_id,)):
+        prov = row["provider"] or "unknown"
+        pid = row["pool_id"] or (pools.pool_for_provider(prov) if prov != "unknown" else None)
+        meta[row["thread_id"]] = (prov, pid)
+
+    signed = Counter()
+    for item in adjustments:
+        signed[item["reservation_ref"]] += item["delta"]
+
+    grouped = {}
+
+    def bucket(thread_id, root_id=None):
+        prov, pid = meta.get(root_id or thread_id) or meta.get(thread_id) or ("unknown", None)
+        entry = grouped.get(prov)
+        if entry is None:
+            entry = {
+                "provider": prov,
+                "pool_id": pid,
+                "turns": 0,
+                "threads": 0,
+                "settled_tokens": 0,
+                "observed_tokens": 0,
+                "provider_confirmed_tokens": 0,
+                "provisional_tokens": 0,
+            }
+            grouped[prov] = entry
+        elif entry["pool_id"] is None and pid is not None:
+            entry["pool_id"] = pid
+        return entry
+
+    for ticket in turns:
+        entry = bucket(ticket["thread_id"])
+        entry["turns"] += 1
+        if ticket["settled_tokens"] is not None:
+            paid = ticket["settled_tokens"] + signed[ticket["reservation_ref"]]
+            entry["settled_tokens"] += paid
+            if ticket.get("usage_class") == "PROVIDER_CONFIRMED":
+                entry["provider_confirmed_tokens"] += paid
+            elif ticket.get("usage_class") == "ESTIMATED":
+                entry["provisional_tokens"] += paid
+
+    for thread in threads:
+        entry = bucket(thread["thread_id"], thread.get("root_id"))
+        entry["threads"] += 1
+        observed = max(thread.get("observed_total") or 0, thread.get("turn_attributed_total") or 0)
+        entry["observed_tokens"] += observed
+
+    return {prov: grouped[prov] for prov in sorted(grouped)}
+
+
 def _inspect(conn, run_id, *, include_responses):
     from . import meter_limits, metering_report, response_attribution
     if not conn.execute("SELECT 1 FROM sqlite_master WHERE name='p0_meter_turns'").fetchone():
-        return {"threads":[],"turns":[],"adjustments":[],"interrupts":[],"risk":{},"cost_report":None}
+        return {"threads":[],"turns":[],"adjustments":[],"interrupts":[],"risk":{},"cost_report":None,"by_provider":{}}
     def rows(sql):
         return [dict(r) for r in conn.execute(sql,(run_id,))]
     result = {"threads":rows("SELECT * FROM p0_meter_threads WHERE run_id=? ORDER BY thread_id"),
@@ -702,4 +763,5 @@ def _inspect(conn, run_id, *, include_responses):
         account = accounts[thread["thread_id"]]
         thread["turn_attributed_total"] = account["turn_attributed_total"]
         thread["unresolved_delta"] = account["unattributed_delta"]
+    result["by_provider"] = _by_provider(conn, run_id, result["threads"], result["turns"], result["adjustments"])
     return result

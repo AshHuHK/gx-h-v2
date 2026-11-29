@@ -5,9 +5,57 @@ from itertools import combinations
 import hashlib
 import json
 from pathlib import Path
+from urllib.parse import urlsplit
 
 from ..artifacts import ArtifactService
-from . import v6_native, v621_metrics, v62_outputs
+from . import seat_routing, v6_native, v621_metrics, v62_outputs
+
+_LOOPBACK_HOSTS = frozenset({'localhost', '127.0.0.1', '::1'})
+
+
+def _is_loopback_provider(provider, selection):
+    if not provider:
+        return False
+    if provider == 'gx_loopback':
+        return True
+    if not isinstance(selection, dict) or not selection.get('test_mode'):
+        return False
+    endpoints = selection.get('test_endpoints') or {}
+    url = endpoints.get(provider)
+    if url is None and provider == selection.get('model_provider'):
+        url = selection.get('test_base_url')
+    if not isinstance(url, str) or not url:
+        return False
+    return urlsplit(url).hostname in _LOOPBACK_HOSTS
+
+
+def _is_real_provider(provider, selection):
+    if not isinstance(provider, str) or not provider.strip():
+        return False
+    if _is_loopback_provider(provider, selection):
+        return False
+    return True
+
+
+def _find_rollout(directory, thread):
+    base = Path(directory)
+    session_dirs = [
+        base / 'codex_home_kimi' / 'sessions',
+        base / 'threads' / 'codex_home_kimi' / 'sessions',
+        base / 'codex_home_oauth' / 'sessions',
+        base.parent / 'codex' / 'sessions',
+    ]
+    for root_dir in (base.parent, base, base / 'threads'):
+        if root_dir.is_dir():
+            session_dirs.extend(root_dir.glob('codex*/sessions'))
+    found = {}
+    for session_dir in session_dirs:
+        if session_dir.is_dir():
+            for match in session_dir.rglob(f'rollout-*-{thread}.jsonl'):
+                if match.is_file():
+                    found[match.resolve()] = match
+    files = list(found.values())
+    return files[0] if len(files) == 1 else None
 
 
 def _instant(value):
@@ -99,7 +147,7 @@ def _history_turns(path, root):
     return turns
 
 
-def _turns(conn, rid, directory, root):
+def _turns(conn, rid, directory, root, *, selection=None):
     thread = root['thread_id']
     if not thread:
         return []
@@ -108,12 +156,24 @@ def _turns(conn, rid, directory, root):
     path = Path(located[0]) if located else None
     if not path or not path.is_file():
         # Portable copies of releases retain the same official rollout filenames under the slot's codex home.
-        files = list((Path(directory).parent/'codex/sessions').rglob(f'rollout-*-{thread}.jsonl'))
-        path = files[0] if len(files) == 1 else None
+        path = _find_rollout(directory, thread)
     seen = _history_turns(path, root) if path else {}
     known = dict(conn.execute('SELECT turn_id,terminal_status FROM p0_root_turn_usage WHERE thread_id=? ORDER BY rowid', (thread,)))
     for (tid,) in conn.execute("SELECT DISTINCT turn_id FROM p0_root_deliveries WHERE thread_id=? AND state='acknowledged' AND turn_id IS NOT NULL ORDER BY rowid", (thread,)):
         known.setdefault(tid, None)
+    effective = None
+    if 'effective_profile_json' in root.keys() and root['effective_profile_json']:
+        try:
+            parsed_profile = json.loads(root['effective_profile_json'])
+            if isinstance(parsed_profile, dict):
+                effective = parsed_profile
+        except ValueError:
+            effective = None
+    effective_ok = True if not effective else (
+        effective.get('provider') == root['provider'] and effective.get('model') == root['model']
+    )
+    pool_id = root['pool_id'] if 'pool_id' in root.keys() else None
+    seat_category = root['seat_category'] if 'seat_category' in root.keys() else None
     out = []
     for tid in dict.fromkeys([*known, *seen]):
         span = seen.get(tid, {})
@@ -124,11 +184,33 @@ def _turns(conn, rid, directory, root):
                 AND json_extract(n.request_json,'$.arguments.ref')=?''',(thread,tid,call,ref)).fetchone()
             if raw and hashlib.sha256(raw[0].encode()).hexdigest() == digest:
                 verified_reads[ref] = (call,line)
-        real = root['provider'] == 'openai' and span.get('model') == root['model'] and span.get('response', False)
-        kind = 'NATIVE_MODEL' if real else 'SCRIPTED' if root['provider'] == 'gx_loopback' else 'UNVERIFIED'
-        out.append(dict(turn_id=tid, thread_id=thread, provider=root['provider'], model=root['model'],
-                        report_reads=verified_reads,tool_call_lines=span.get('calls',{}),
-                        classification=kind, terminal_status=known.get(tid), start=span.get('start'), end=span.get('end')))
+        real = (
+            _is_real_provider(root['provider'], selection)
+            and effective_ok
+            and span.get('model') == root['model']
+            and span.get('response', False)
+        )
+        kind = (
+            'NATIVE_MODEL' if real
+            else 'SCRIPTED' if _is_loopback_provider(root['provider'], selection)
+            else 'UNVERIFIED'
+        )
+        verification = f"VERIFIED (provider={root['provider']})" if kind == 'NATIVE_MODEL' else kind
+        out.append(dict(
+            turn_id=tid,
+            thread_id=thread,
+            provider=root['provider'],
+            model=root['model'],
+            pool_id=pool_id,
+            seat_category=seat_category,
+            verification=verification,
+            report_reads=verified_reads,
+            tool_call_lines=span.get('calls', {}),
+            classification=kind,
+            terminal_status=known.get(tid),
+            start=span.get('start'),
+            end=span.get('end'),
+        ))
     return out
 
 
@@ -227,6 +309,7 @@ def _handoffs(conn, rid, modules, roots, decisions, turns, directory):
         return {ref, *(pin['artifact_ref'] for pin in data)}
 
     read_report = cache(assets.read_json)
+    persisted = {h['report_ref']: h for h in seat_routing.report_handoffs(conn, rid)}
     for m in modules:
         pub = m['report']
         if not pub:
@@ -234,8 +317,11 @@ def _handoffs(conn, rid, modules, roots, decisions, turns, directory):
         ref = pub['report_ref']
         author = pub.get('author', {})
         source_turn = turns.get((author.get('thread_id'),author.get('turn_id')), {})
+        persisted_row = persisted.get(ref)
         base = dict(publisher=m['scope'],report_ref=ref,published_event=pub['event_id'],released_event=pub['released_event'],
-                    publisher_classification=source_turn.get('classification','UNVERIFIED'),real_model_handoff=False)
+                    publisher_classification=source_turn.get('classification','UNVERIFIED'),real_model_handoff=False,
+                    handoff_state=persisted_row['handoff_state'] if persisted_row else None,
+                    handoff_transitions=persisted_row['transitions'] if persisted_row else [])
         found = False
         if pub['released_event'] is not None:
             for root in roots:
@@ -260,12 +346,20 @@ def _handoffs(conn, rid, modules, roots, decisions, turns, directory):
                     read_call = turn.get('report_reads',{}).get(ref)
                     summaries = [x for x in packet.get('module_reports', []) if x.get('report_ref') == ref]
                     indexed = [x for x in packet.get('module_report_index', []) if x.get('report_ref') == ref]
+                    pinned_entries = [
+                        x for x in (packet.get('pinned_handoff_header') or {}).get('signed_module_handoffs', [])
+                        if isinstance(x, dict) and x.get('report_ref') == ref
+                    ]
                     messages = [x['researcher_message'] for x in (*summaries, *indexed) if x.get('researcher_message')]
                     authored = any(message.get('author_kind') == 'MODULE' and
                                    (message.get('finding', {}).get('text') or message.get('gaps') or message.get('next_steps'))
                                    for message in messages)
-                    brief_content = authored or any(x.get('findings') or x.get('endpoint_rows') for x in summaries)
-                    in_brief = bool(ref in materials or cites.intersection(materials) or summaries or indexed)
+                    brief_content = (
+                        authored
+                        or any(x.get('findings') or x.get('endpoint_rows') for x in summaries)
+                        or any(x.get('finding_excerpt') or x.get('structured_constraints') for x in pinned_entries)
+                    )
+                    in_brief = bool(ref in materials or cites.intersection(materials) or summaries or indexed or pinned_entries)
                     read = [r[0] for r in conn.execute('''SELECT e.event_id FROM events e WHERE e.run_id=? AND e.kind='v623.endpoints.received'
                         AND e.actor=? AND json_extract(e.payload_json,'$.turn_id')=? AND json_extract(e.payload_json,'$.task_id')=?
                         AND EXISTS (SELECT 1 FROM json_each(e.payload_json,'$.endpoints') ep WHERE json_extract(ep.value,'$.source_ref')=?)
@@ -323,9 +417,14 @@ def routes(conn, rid, directory, *, goal_version=None):
     decisions = {}
     if not conn.execute('SELECT 1 FROM v62_modules WHERE run_id=? AND goal_version=? LIMIT 1',(rid, goal_version)).fetchone():
         return dict(modules=[],real_turn_overlaps=[],job_turn_overlaps=[],handoffs=[])
+    run_row = conn.execute('SELECT host_json FROM runs WHERE run_id=?', (rid,)).fetchone()
+    try:
+        selection = (json.loads(run_row[0] or '{}') if run_row else {}).get('policy_selection', {})
+    except ValueError:
+        selection = {}
     roots = conn.execute('''SELECT r.*,t.scope FROM p0_roots r JOIN v6_decision_tasks t USING(run_id,task_id)
             WHERE r.run_id=? AND t.goal_version=? ORDER BY r.rowid''',(rid, goal_version)).fetchall()
-    by_thread = {root['thread_id']:_turns(conn,rid,directory,root) for root in roots}
+    by_thread = {root['thread_id']:_turns(conn,rid,directory,root,selection=selection) for root in roots}
     turn_lookup = {(t['thread_id'],t['turn_id']):t for records in by_thread.values() for t in records}
     for r in conn.execute('''SELECT d.*,t.scope FROM v6_decisions d JOIN v6_decision_tasks t USING(run_id,task_id)
             WHERE d.run_id=? AND t.goal_version=? ORDER BY d.rowid''',(rid, goal_version)):

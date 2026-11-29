@@ -1,0 +1,96 @@
+Universal Macrocycle Design Standard Operating Procedure (GX Station Playbook v1.0.0).
+
+This playbook defines an end-to-end, zero-whitelist computational procedure for designing and
+evaluating covalently closed cyclic macrocycle binders against any supplied protein target
+using GX's four modular macrocycle capabilities. Every stage separates software execution
+and computational structural compatibility (evaluation layers 1-3) from experimental binding,
+permeability, stability, or biological activity (layer 4, which software never asserts).
+
+1. STAGE 0 - TARGET PREPARATION AND RESIDUE-OFFSET CROSSWALK (macrocycle-target-prep@1)
+   Before spending any GPU budget, always run macrocycle-target-prep@1 on the raw target
+   coordinate file (.cif, .mmcif, .pdb, or gzipped equivalent).
+   - Extract model 1 and primary alternate conformers, reading mmCIF _atom_site strictly by
+     column name (never positional indices).
+   - Preserve polymer residues from both ATOM records and backbone-bearing (N, CA, C) HETATM
+     records so modified amino acids and D-amino acids (such as DAR, DPR, DGN in 6BEN) are
+     never silently dropped. Log all stripped waters, ions, and non-polymer ligands in
+     residue-crosswalk.json.
+   - Reconcile numbering across seq_idx, label_seq_id, auth_seq_id, and (when --target-sequence
+     is supplied) full-length UniProt sequence coordinates. Always check for N-terminal signal
+     peptide cleavage offsets and internal missing loops before mapping literature hotspots or
+     catalytic/decoy forbidden sites onto structure author numbering.
+   - Validate every explicit hotspot and forbidden residue fail-closed: if any requested residue
+     does not exist in the target chain or conflicts with a forbidden residue, refuse rather than
+     quietly designing against the wrong surface. If hotspots are not pre-specified, use the
+     geometric auto_surface_non_forbidden surface patch (>= 8 A from all forbidden residues) and
+     record that selection mode transparently.
+   - Record forbidden_residues and forbidden_clearance_angstrom (default 4.0 A) in the strict
+     gx.target_spec/1 output alongside screening.decision == "permitted".
+
+2. STAGE 1 - UNIVERSAL CYCLIC MACROCYCLE GENERATION (macrocycle-boltzgen-generate@1)
+   Generate head-to-tail cyclic macrocycle backbones and inverse-folded sequences offline on GPU
+   using BoltzGen's peptide-anything protocol.
+   - Place the target file entity FIRST in the BoltzGen YAML and the cyclic binder protein entity
+     (cyclic: true, sequence: <length_min>..<length_max>) SECOND.
+   - Condition explicitly on target_spec.hotspot_residues -> binding and
+     target_spec.forbidden_residues -> not_binding in author numbering matching prepared-target.cif.
+   - Enforce offline execution (HF_HUB_OFFLINE=1, TRANSFORMERS_OFFLINE=1, local moldir and
+     checkpoints) and always provide a short TMPDIR (< 70 chars) so PyTorch DataLoader AF_UNIX
+     sockets cannot exceed the 108-byte sun_path limit.
+   - Measure actual terminal C_last-N_first distance on every generated structure and attach an
+     explicit intra-asymmetric-unit _struct_conn covale (1_555) record ONLY when the ring is
+     geometrically closed in [1.28, 1.38] A; never fabricate _struct_conn for open or clashing
+     endpoints.
+   - Deduplicate cyclic-shifted sequences via O(n) Duval least rotation (canonical_entity_key =
+     head_tail:<canonical_seq>), merging provenance_routes[] so cyclic shifts are never double-
+     counted as independent chemical entities. Publish both top-candidate.cif (for Goal DAG
+     file-port chaining) and structures/ (preserving all raw designs).
+
+3. STAGE 2 - DETERMINISTIC STAGE-1 CLOSURE, STERIC, AND CLEARANCE QC (macrocycle-stage1-filter@1)
+   Gate every candidate macrocycle with fast, deterministic CPU checks before orthogonal GPU
+   co-folding.
+   - Mandatory self-calibration: on every invocation, re-measure all three upstream known-closed
+     macrocycle controls (4DJS head-to-tail amide, 7BOB disulfide, 6RLV isopeptide/sidechain
+     lactam). Refuse to emit a verdict if any control fails.
+   - Explicit _struct_conn requirement (6BEN control lesson): endpoint proximity alone does NOT
+     prove covalent closure. A structure whose closing _struct_conn declaration is absent must
+     fail struct_conn_declared when require_struct_conn is enabled, even if its terminal C-N
+     distance sits near 1.33 A.
+   - Verify closing bond length within [1.28, 1.38] A for head-to-tail amide / sidechain lactam
+     (or [1.93, 2.13] A for disulfide), zero cyclic non-adjacent heavy-atom steric clashes
+     (< 2.0 A), cyclic physicochemical descriptors (accounting for cyclic water loss and absence
+     of free N/C-terminal charges on head-to-tail amides), and exact minimum heavy-atom Euclidean
+     distance >= forbidden_clearance_angstrom (default 4.0 A) from every residue in
+     target_spec.forbidden_residues.
+   - Publish passing-candidate.cif ONLY when all Stage-1 filters pass; never forward a failing
+     structure to Stage-3 co-folding.
+
+4. STAGE 3 - ORTHOGONAL TOPOLOGY-PRESERVING CO-FOLDING (macrocycle-boltz2-cofold-eval@1)
+   Independently refold Stage-1 passing candidates with Boltz-2 while strictly preserving cyclic
+   covalent topology.
+   - Never validate a cyclic macrocycle using unconstrained linear folding; always set cyclic: true
+     on the macrocycle chain and run offline with --model boltz2 --use_potentials --write_full_pae
+     --no_kernels and msa: empty (single-sequence mode to avoid template/MSA leakage on de novo
+     binders), using a short TMPDIR (< 70 chars) after preflighting all local Boltz-2 cache files.
+   - Re-measure post-refold C_last-N_first bond integrity on *_model_0.cif and append _struct_conn
+     covale (1_555) to refolded-complex.cif ONLY when post_refold_closed is True (1.28-1.38 A).
+   - Quantify structural and interface metrics from the refolded complex:
+     (a) Kabsch binder CA RMSD (intrinsic ring conformation consistency) and target-aligned
+         complex binder pose RMSD (binding pose consistency);
+     (b) Binder mean pLDDT normalized to 0-100, ipTM, and target-binder cross-block mean iPAE (A);
+     (c) Shrake-Rupley buried surface area delta-SASA (SASA_target + SASA_binder - SASA_complex);
+     (d) Hotspot contact fraction (heavy atoms <= 4.0 A) and post-refold minimum heavy-atom
+         clearance from every declared forbidden residue (>= 4.0 A).
+   - In monomer control mode (e.g. 6BEN), report complex-only interface metrics as null/unavailable
+     rather than zero, and explicitly flag D-amino acid to L-enantiomer proxy mapping in limitations
+     whenever D-residues are present in the input structure.
+
+5. STAGE 4 - EPISTEMIC DISCIPLINE AND REPORTING BOUNDARIES
+   - Always report full cohort denominators (generated, distinct_entities, evaluated, passed)
+     alongside stage_counts so zero-survival or low-yield campaigns are never masked.
+   - Distinguish computational structural compatibility (closed topology, low refold RMSD, high
+     pLDDT/ipTM, low iPAE, buried delta-SASA, hotspot engagement, forbidden-site clearance) from
+     wet-lab reality: in-silico metrics never establish chemical synthesis yield, cyclization
+     efficiency, proteolytic stability, cell permeability, off-target selectivity, affinity (Kd/IC50),
+     or biological activity. Experimental synthesis and biophysical/biochemical assays are required
+     before claiming functional binding or therapeutic utility.

@@ -683,6 +683,15 @@ def commit(conn, plan):
             turn_id,call_id,request_json,receipt_json) VALUES(?,?,?,?,?,?,?,?,?,?)""",
             (decision_ref, run_id, task_id, task["context_ref"], lease_id, plan.thread_id, plan.turn_id,
              plan.call_id, ids.canonical_json(request), ids.canonical_json(receipt)))
+        if task["scope"] == "run":
+            from . import seat_routing
+            seat_routing.record_lead_adopted(
+                conn,
+                run_id,
+                decision.get("evidence_refs", []),
+                decision_ref=decision_ref,
+                event_id=receipt["event_id"],
+            )
         if checkpoint:
             from .v6_delegation import retire_stale
             retire_stale(conn, run_id, cause_scope=task["scope"])

@@ -47,6 +47,7 @@ def resource_report(conn, run_id, *, meter=None):
             # Native token receipts carry no tariff, subscription price or USD invoice.
             "provider_charge": {"unit": "USD", "amount": usage.get("provider_money_cost"),
                                 "source": "provider_money_cost"},
+            "by_provider": usage.get("by_provider", {}),
         }
     finally:
         conn.execute("RELEASE v6_resource_report")

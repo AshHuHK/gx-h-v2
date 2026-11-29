@@ -642,8 +642,42 @@ class RootDelivery:
         row = self._get(event_id)
         if row["turn_id"] != turn_id:
             raise OutcomeUnknown("Codex returned inconsistent turn receipts")
+        binding = self.roots._binding(row["thread_id"])
         from . import v623_exposure
-        v623_exposure.brief_ack(self.conn, self.roots._binding(row["thread_id"]), row)
+        v623_exposure.brief_ack(self.conn, binding, row)
+        if row["method"] == "turn/start" and binding:
+            from . import seat_routing, v6_native
+            if v6_native.assigned(binding) and (binding.get("brief") or "").startswith(v6_native.PREFIX):
+                if _digest(binding["brief"]) == row["text_sha256"]:
+                    brief = v6_native.brief(binding)
+                    if brief.get("scope") == "run":
+                        report_refs = []
+                        pinned = brief.get("pinned_handoff_header") or {}
+                        for entry in pinned.get("signed_module_handoffs", ()):
+                            if isinstance(entry, dict) and entry.get("report_ref"):
+                                report_refs.append(entry["report_ref"])
+                        for ref in pinned.get("pinned_evidence_refs", ()):
+                            if isinstance(ref, str) and ref:
+                                report_refs.append(ref)
+                        for entry in brief.get("module_reports", ()):
+                            if isinstance(entry, dict) and entry.get("report_ref"):
+                                report_refs.append(entry["report_ref"])
+                        for entry in brief.get("module_report_index", ()):
+                            if isinstance(entry, dict) and entry.get("report_ref"):
+                                report_refs.append(entry["report_ref"])
+                        for ref in brief.get("evidence_refs", ()):
+                            if isinstance(ref, str) and ref:
+                                report_refs.append(ref)
+                        if report_refs:
+                            seat_routing.record_lead_read(
+                                self.conn,
+                                self.run_id,
+                                report_refs,
+                                task_id=binding.get("task_id"),
+                                thread_id=row["thread_id"],
+                                turn_id=turn_id,
+                                event_ref=row["event_id"],
+                            )
         self._settle(row["thread_id"], turn_id)
 
     def _settle(self, thread_id, turn_id):
@@ -1023,10 +1057,13 @@ class RootDelivery:
                     self._settle(meter["root_id"], owner["owner_turn"])
                     metering.late_cumulative(self.conn,meter["root_id"],owner["owner_turn"])
 
-    def _pages(self, method, params):
+    def _pages(self, method, params, *, pool_id=None):
         seen = set()
         while True:
-            page = self.roots._request(method, params)
+            if pool_id is not None and getattr(self.roots, "clients", None):
+                page = self.roots._request(method, params, pool_id=pool_id)
+            else:
+                page = self.roots._request(method, params)
             yield from page["data"]
             cursor = page.get("nextCursor")
             if not cursor:

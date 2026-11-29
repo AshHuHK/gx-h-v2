@@ -230,6 +230,47 @@ def _research_decision_tool(spec, brief):
     return projected
 
 
+def _open_tool_with_seat(spec):
+    updated = deepcopy(spec)
+    props = updated["inputSchema"]["properties"]
+    if "seat_category" not in props:
+        props["seat_category"] = {
+            "type": "string",
+            "minLength": 1,
+            "description": (
+                "Optional seat category: omit to let GX route automatically by capability, or set "
+                "'compute_design' for molecular/macrocycle backbone generation, sequence design, Stage-1 "
+                "filtering, co-folding, or GPU workflows; 'science_analysis' for literature, structure biology "
+                "(including deposited structure QC and CPU coordinate crosswalk / TargetSpec preparation via "
+                "macrocycle-target-prep@1), or hypothesis analysis; 'evidence_audit' for independent numerical/QC "
+                "verification."
+            ),
+        }
+    if "sub_budget" in props and isinstance(props["sub_budget"], dict):
+        base_desc = props["sub_budget"].get("description", "").strip()
+        hint = (
+            "Include positive api_calls, worker_tasks, job_submissions, and cpu_seconds for any module that runs "
+            "jobs (plus gpu_jobs and gpu_minutes when granting GPU methods such as macrocycle-boltzgen-generate@1 "
+            "or macrocycle-boltz2-cofold-eval@1); omitted budget lines block job execution."
+        )
+        if hint not in base_desc:
+            props["sub_budget"]["description"] = f"{base_desc} {hint}".strip()
+    return updated
+
+
+def _run_has_seat_rules(conn, run_id):
+    if conn is None or not run_id:
+        return False
+    row = conn.execute("SELECT agent_policy_json FROM runs WHERE run_id=?", (run_id,)).fetchone()
+    if not row or not row[0]:
+        return False
+    try:
+        doc = json.loads(row[0])
+    except ValueError:
+        return False
+    return bool(isinstance(doc, dict) and doc.get("p0_seat_rules"))
+
+
 def has_open_branch(brief, modern):
     return bool(modern and brief.get("open_branch_available")) or any(
         branch["status"] == "OPEN" for branch in brief.get("branches", ()))
@@ -292,7 +333,10 @@ def tool_specs(read_tools, brief=None, *, conn=None, run_id=None):
     if (brief or {}).get("scope") == "run" and (
             view.get("option_count") or view.get("available_options") or view.get("options_after_pi_interpretation")):
         catalog.append(contracts.native_goal_tool_spec("gx_select_capability"))
-    catalog.extend(v62_native.lead_tools(brief or {}))
+    lead_menu = v62_native.lead_tools(brief or {})
+    if _run_has_seat_rules(conn, run_id):
+        lead_menu = [_open_tool_with_seat(t) if t["name"] == v62_native.OPEN else t for t in lead_menu]
+    catalog.extend(lead_menu)
     if brief and brief.get("scope", "run") == "run" and version == v621_policy.VERSION:
         modern = harness_policy.enabled(brief)
         if modern:
@@ -515,7 +559,7 @@ def _call(roots, p, original=None):
                 raise ScopeDenied("Only the Run Lead interprets the PI method scope")
             spec = v62_native.query_tool(brief(row))
         if tool == v62_native.OPEN:
-            spec = v62_native.open_tool(brief(row))
+            spec = _open_tool_with_seat(v62_native.open_tool(brief(row)))
         elif tool == v6_recipes.INSTANTIATE:
             spec = _instantiate_tool(brief(row))
         elif tool == v6_recipes.SAVE:

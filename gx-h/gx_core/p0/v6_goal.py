@@ -903,6 +903,7 @@ def _brief(conn, run, goal, head, events, cursor, prior):
         if data["inputs"].get("pi_quantity_policy"):
             from . import pi_quantities
             brief["pi_quantity_scope"] = pi_quantities.description(conn, rid)
+    v62_lead.attach_pinned_handoff_header(conn, brief, cursor)
     v62_lead.describe_refresh(conn, brief, events)
     if data["inputs"].get("discovery_policy") == catalog_survey.POLICY:
         brief.setdefault("research_effort", "quick")
@@ -1036,10 +1037,29 @@ def _prepare_brief(conn, run_id):
     return run, goal, prior, head, cursor, key, brief
 
 
-def persist_brief(tx, run_id, scope, brief, head, goal_version, event_key, cursor, budget_ref, *, delivery_brief=None):
+def persist_brief(
+    tx,
+    run_id,
+    scope,
+    brief,
+    head,
+    goal_version,
+    event_key,
+    cursor,
+    budget_ref,
+    *,
+    delivery_brief=None,
+    seat_spec=None,
+    role=None,
+):
     """Save one scoped delegation and its frozen context under its caller's CAS transaction."""
     if not tx.in_transaction:
         raise RuntimeError("Freezing a decision task requires its owning transaction")
+    from . import seat_routing
+
+    if seat_spec is None:
+        seat_spec = seat_routing.resolve_and_persist_scope_seat(tx, run_id, scope, role=role)
+    task_role = role or seat_spec["role"]
     previous = tx.execute("SELECT * FROM research_context_heads WHERE run_id=?", (run_id,)).fetchone()
     ref = ids.new_id("research_context")
     version = previous["version"] + 1 if previous else 1
@@ -1067,11 +1087,17 @@ def persist_brief(tx, run_id, scope, brief, head, goal_version, event_key, curso
         tx,
         run_id=run_id,
         kind="decide_revision",
-        role="planner",
+        role=task_role,
         actor=ACTOR,
         budget_ref=budget_ref,
-        task_input={"context_ref": ref, "scope": scope, "brief": brief if delivery_brief is None else delivery_brief},
+        task_input={
+            "context_ref": ref,
+            "scope": scope,
+            "brief": brief if delivery_brief is None else delivery_brief,
+            "seat_spec": seat_spec,
+        },
     )
+    seat_routing.persist_task_seat(tx, tid, run_id, scope, seat_spec)
     tx.execute(
         "INSERT INTO v6_decision_tasks(task_id,run_id,scope,context_ref,goal_version,base_json,"
         "visible_refs_json,event_key) VALUES(?,?,?,?,?,?,?,?)",

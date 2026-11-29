@@ -269,7 +269,8 @@ def _brief(conn, row, nodes, proofs):
     if guidance := pi_method_scope.guidance(conn, row["run_id"]):
         module["pi_method_guidance"] = guidance
     subscriptions = research_topics.subscribed_topics(conn,row) if modern and handoff else []
-    return {
+    raw_materials = [*snapshot["materials"], *v621_assignment.for_module(conn, row)]
+    brief_dict = {
         **({"harness_policy": marker} if modern else {}),
         **({"subscribed_topics": subscriptions} if subscriptions else {}),
         **({"pi_dialogue": dialogue} if dialogue else {}),
@@ -289,8 +290,7 @@ def _brief(conn, row, nodes, proofs):
         "expected_delivery": row["expected_delivery"],
         "allowed_tools": grant["tools"],
         "allowed_method_ids": methods,
-        "materials": [{k: v for k, v in item.items() if k != "publication"} for item in
-                      [*snapshot["materials"], *v621_assignment.for_module(conn, row)]],
+        "materials": [{k: v for k, v in item.items() if k != "publication"} for item in raw_materials],
         **({"catalog_access": grant["catalog_access"]} if "catalog_access" in grant else {}),
         "capabilities": summaries,
         **binding,
@@ -305,6 +305,51 @@ def _brief(conn, row, nodes, proofs):
         "observations": [n for n in nodes if n["result_ref"]],
         "evidence_refs": visible_refs(conn, row, verified_jobs=proofs),
     }
+    from . import seat_routing
+
+    upstream_report_refs = [
+        m["publication"]["report_ref"]
+        for m in raw_materials
+        if isinstance(m, dict)
+        and isinstance(m.get("publication"), dict)
+        and isinstance(m["publication"].get("report_ref"), str)
+    ]
+    extra_context = {}
+    if handoff:
+        if brief_dict["head"] is not None:
+            from . import v6_routes
+
+            routes = v6_routes.projection(
+                conn, row["run_id"], brief_dict["head"], version=row["goal_version"]
+            )
+            if routes:
+                extra_context["research_intents"] = routes
+        topic_findings = research_topics.lead_preview(
+            conn, row["run_id"], row["goal_version"], brief_dict["evidence_refs"]
+        )
+        if topic_findings:
+            extra_context["research_topic_findings"] = topic_findings
+        from . import intent
+
+        q_items = intent.active_items(conn, row["run_id"], "quantitative_commitment")
+        if q_items:
+            extra_context["quantitative_commitments"] = [
+                {
+                    "id": item_id,
+                    "text": item["value"] if isinstance(item["value"], str) else ids.canonical_json(item["value"]),
+                }
+                for item_id, item in q_items.items()
+            ]
+
+    brief_dict["pinned_handoff_header"] = seat_routing.build_pinned_handoff_header(
+        conn,
+        row["run_id"],
+        row["scope"],
+        brief_dict,
+        upstream_report_refs=upstream_report_refs,
+        extra_context=extra_context or None,
+    )
+    return brief_dict
 
 
 def _pending_input(conn, row, task):
@@ -374,8 +419,37 @@ def _new_task(tx, row, *, previous=None, verified_nodes=None, proofs=()):
     brief["verified_jobs"] = list(proofs)
     cursor = tx.execute("SELECT coalesce(max(event_id),0) FROM events WHERE run_id=?", (rid,)).fetchone()[0]
     key = "v62.task:" + ids.sha256_of_obj([row["module_instance_id"], previous])
+    from . import seat_routing
+
+    seat_spec = seat_routing.load_scope_seat(tx, rid, scope)
+    if seat_spec is None:
+        grant = json.loads(row["grant_json"])
+        snapshot = json.loads(row["snapshot_json"])
+        legacy_cards = [
+            ({**card, "family": card["category"]} if "family" not in card and card.get("category") else card)
+            for card in snapshot.get("capabilities", ())
+            if isinstance(card, dict)
+        ]
+        seat_spec = seat_routing.resolve_and_persist_scope_seat(
+            tx,
+            rid,
+            scope,
+            module_id=row["module_id"],
+            capabilities=grant.get("capabilities", ()),
+            capability_cards=legacy_cards,
+            tools=grant.get("tools", ()),
+        )
     tid = v6_goal.persist_brief(
-        tx, rid, scope, brief, brief["head"], row["goal_version"], key, cursor, row["budget_ref"]
+        tx,
+        rid,
+        scope,
+        brief,
+        brief["head"],
+        row["goal_version"],
+        key,
+        cursor,
+        row["budget_ref"],
+        seat_spec=seat_spec,
     )
     handoff = _material_handoff(tx, row, current)
     if handoff:
@@ -479,11 +553,11 @@ def prepare_open(conn, *, run_id, task_id, lease_id, thread_id, turn_id, call_id
     if (
         not isinstance(payload, dict)
         or not required <= payload.keys()
-        or payload.keys() - required - {"wake_on", "tools", "target_claim_refs"} - extra
+        or payload.keys() - required - {"wake_on", "tools", "target_claim_refs", "seat_category"} - extra
     ):
         raise SchemaInvalid("Invalid fields for a module delegation")
     _strings(payload, ["module_id", "module_version", "focus", "expected_delivery", "operation_key"])
-    _strings(payload, [k for k in ("researcher", "route_intent") if k in payload])
+    _strings(payload, [k for k in ("researcher", "route_intent", "seat_category") if k in payload])
     if payload.get("communication", "shared") not in ("shared", "isolated"):
         raise SchemaInvalid("communication must be shared or isolated")
     refs = _list(payload["input_refs"], "input_refs")
@@ -661,6 +735,37 @@ def commit_open(conn, plan):
                 store._j(p.get("wake_on", [])),
             ),
         )
+        from . import seat_routing
+        from ..plugins import goal as providers
+
+        full_cards = {
+            m["capability_version"]: m
+            for m in providers.catalog(tx, rid)
+            if m.get("capability_version") in plan.grant["capabilities"]
+        }
+        cards_for_seat = [
+            {
+                **card,
+                **full_cards.get(card.get("capability_version"), {}),
+                **(
+                    {"family": card["category"]}
+                    if "family" not in full_cards.get(card.get("capability_version"), {})
+                    and card.get("category")
+                    else {}
+                ),
+            }
+            for card in plan.snapshot["capabilities"]
+        ]
+        seat_spec = seat_routing.resolve_and_persist_scope_seat(
+            tx,
+            rid,
+            scope,
+            module_id=p["module_id"],
+            capabilities=plan.grant["capabilities"],
+            capability_cards=cards_for_seat,
+            tools=plan.grant["tools"],
+            requested_seat_category=p.get("seat_category"),
+        )
         task = _new_task(tx, _module(tx, rid, scope))
         answer = dict(
             module_instance_id=instance,
@@ -682,6 +787,7 @@ def commit_open(conn, plan):
             call_id=call_id,
             budget_ref=account,
             effective_grant=plan.grant,
+            seat_spec=seat_spec,
             **exploration,
             request_sha256=plan.request_sha,
         )

@@ -1,0 +1,195 @@
+{
+  "entry_script": "job-scripts/stage1_filter.py",
+  "manifest": {
+    "capability_id": "macrocycle-stage1-filter",
+    "version": "1",
+    "kind": "SCIENTIFIC_TOOL",
+    "env_id": "control-plane-python",
+    "entry": {
+      "argv_template": [
+        "{env.python}",
+        "-I",
+        "-B",
+        "{entry_script}",
+        "--structure",
+        "{in.structure}",
+        "--target-spec",
+        "{in.target_spec}",
+        "--controls",
+        "{data.0}",
+        "--binder-chain",
+        "{param.binder_chain}",
+        "--bond-min-angstrom",
+        "{param.bond_min_angstrom}",
+        "--bond-max-angstrom",
+        "{param.bond_max_angstrom}",
+        "--require-struct-conn",
+        "{param.require_struct_conn}",
+        "--min-clash-angstrom",
+        "{param.min_clash_angstrom}",
+        "--forbidden-clearance-angstrom",
+        "{param.forbidden_clearance_angstrom}",
+        "--out",
+        "{out.dir}"
+      ]
+    },
+    "parameter_defaults": {
+      "binder_chain": "",
+      "bond_min_angstrom": 1.28,
+      "bond_max_angstrom": 1.38,
+      "require_struct_conn": "true",
+      "min_clash_angstrom": 2.0,
+      "forbidden_clearance_angstrom": 4.0
+    },
+    "method_card": {
+      "family": "macrocycle_closure_validation",
+      "objective": "Deterministically validate whether a candidate macrocycle (monomer or target-bound complex) carries an explicit covalent closure declaration, physically valid closing bond length, zero intra-ring steric clashes, and required heavy-atom clearance from every declared forbidden target residue.",
+      "mechanism": "Re-checks all three upstream known-closed macrocycle controls (4DJS head-to-tail amide, 7BOB disulfide, 6RLV isopeptide/sidechain lactam) before judging any input and refuses to emit a verdict if any control fails. Parses mmCIF strictly by column name (never positional indices) and accepts polymer residues from both ATOM records and backbone-bearing (N, CA, C) HETATM records (preserving D-amino acids such as DAR, DPR, and DGN in 6BEN). Checks both loop_ and single-record _struct_conn covalent/disulfide links, closing bond length (1.28-1.38 A for amide/lactam; 1.93-2.13 A for disulfide), cyclic non-adjacent intra-ring heavy-atom clashes (< 2.0 A), Duval least-rotation cyclic canonical identity, cyclic physicochemical properties, and exact minimum heavy-atom Euclidean distance to every residue in target_spec.forbidden_residues. Copies passing-candidate.cif ONLY when all filters pass.",
+      "estimator": "Exact deterministic geometry and topology checks: controls_passed (must be 3/3), evaluated_count, passed_count (0 or 1), declared_connections (count of matching intra-asymmetric-unit _struct_conn links), closure_bond_angstrom, intra_ring_clash_count (heavy-atom pairs < min_clash_angstrom across cyclic non-adjacent residues), and min_forbidden_clearance_angstrom (exact minimum heavy-atom distance to declared forbidden residues, null when none declared).",
+      "training_data_lineage": "Deterministic geometry only; no trained model. Self-calibration controls are public wwPDB entries 4DJS, 7BOB, and 6RLV.",
+      "applicable_domain": {
+        "structure": {
+          "accepts": "Any macrocycle monomer (e.g. 6BEN) or target-macrocycle complex in mmCIF or PDB format paired with a gx.target_spec/1.",
+          "randomness": {
+            "mode": "deterministic",
+            "why": "Pure deterministic coordinate geometry and connection-record inspection."
+          }
+        }
+      }
+    },
+    "source": {
+      "path": "{harness}/plugins/installed/org.gx.macrocycle-stage1-filter/1.0.0/job-scripts/stage1_filter.py",
+      "sha256": "3ca244c2cac1f95d1b773c5a9ea106d91c2f02bad24951d8541f46d56d015a06"
+    },
+    "licence": "GX release source. Control structures are public wwPDB coordinates redistributed in upstream test data.",
+    "licence_basis": "Original stdlib-only GX plugin implementation. Public wwPDB archival coordinates are CC0.",
+    "resources": {
+      "cpu_threads": 1,
+      "wall_seconds": 180,
+      "memory_mib": 2048
+    },
+    "weights": [],
+    "required_data": [
+      "{harness}/var/science-data/cyclic-closure-controls"
+    ],
+    "outputs": [
+      {
+        "name": "candidate-cohort.json",
+        "kind": "file:gx_candidate_cohort",
+        "required": true,
+        "nature": "analysis",
+        "source_roles": [
+          "structure",
+          "target_spec"
+        ],
+        "metric_specs": {
+          "controls_passed": {
+            "reader": "json/1",
+            "op": "integer/1",
+            "pointer": "/candidates/0/scores/0/value",
+            "unit": "1",
+            "places": 0,
+            "scope": {
+              "cohort": "/cohort_id",
+              "target": "/target_id",
+              "capability": "/produced_by/capability"
+            }
+          },
+          "evaluated_count": {
+            "reader": "json/1",
+            "op": "integer/1",
+            "pointer": "/denominators/evaluated",
+            "unit": "1",
+            "places": 0,
+            "scope": {
+              "cohort": "/cohort_id",
+              "target": "/target_id",
+              "capability": "/produced_by/capability"
+            }
+          },
+          "passed_count": {
+            "reader": "json/1",
+            "op": "integer/1",
+            "pointer": "/denominators/passed",
+            "unit": "1",
+            "places": 0,
+            "scope": {
+              "cohort": "/cohort_id",
+              "target": "/target_id",
+              "capability": "/produced_by/capability"
+            }
+          },
+          "declared_connections": {
+            "reader": "json/1",
+            "op": "integer/1",
+            "pointer": "/candidates/0/closure/declared_connections",
+            "unit": "1",
+            "places": 0,
+            "scope": {
+              "cohort": "/cohort_id",
+              "target": "/target_id",
+              "capability": "/produced_by/capability"
+            }
+          },
+          "closure_bond_angstrom": {
+            "reader": "json/1",
+            "op": "decimal/1",
+            "pointer": "/candidates/0/closure/bond_length_angstrom",
+            "unit": "angstrom",
+            "places": 3,
+            "scope": {
+              "cohort": "/cohort_id",
+              "target": "/target_id",
+              "capability": "/produced_by/capability"
+            }
+          },
+          "intra_ring_clash_count": {
+            "reader": "json/1",
+            "op": "integer/1",
+            "pointer": "/candidates/0/scores/1/value",
+            "unit": "1",
+            "places": 0,
+            "scope": {
+              "cohort": "/cohort_id",
+              "target": "/target_id",
+              "capability": "/produced_by/capability"
+            }
+          },
+          "min_forbidden_clearance_angstrom": {
+            "reader": "json/1",
+            "op": "decimal/1",
+            "pointer": "/candidates/0/scores/2/value",
+            "unit": "angstrom",
+            "places": 3,
+            "scope": {
+              "cohort": "/cohort_id",
+              "target": "/target_id",
+              "capability": "/produced_by/capability"
+            }
+          }
+        }
+      },
+      {
+        "name": "passing-candidate.cif",
+        "kind": "file:mmcif_structure",
+        "required": false,
+        "nature": "analysis",
+        "source_roles": [
+          "structure",
+          "target_spec"
+        ]
+      },
+      {
+        "name": "stage1-qc.json",
+        "kind": "file:json_report",
+        "required": true,
+        "nature": "analysis",
+        "source_roles": [
+          "structure",
+          "target_spec"
+        ]
+      }
+    ],
+    "limitations": "Stage-1 QC checks covalent connection declarations, closing bond separation, intra-ring non-adjacent heavy-atom clashes, cyclic physicochemical properties, and forbidden-region heavy-atom clearance on static coordinates. Passing Stage-1 is necessary for chemical closure and clearance but does not establish folding stability, binding affinity, permeability, or experimental activity; orthogonal topology-preserving co-folding (macrocycle-boltz2-cofold-eval@1) is a separate stage."
+  }
+}

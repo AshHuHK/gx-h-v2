@@ -5,7 +5,9 @@
   "native_provider": {
     "unknown_parallel_turns": 1,
     "retry_seconds": 60,
-    "parallel_turns": {}
+    "parallel_turns": {
+      "kimi": 6
+    }
   },
   "switches": {
     "write_to_gx_harness": {
@@ -123,9 +125,9 @@
     "oauth_research": {
       "worker_tasks": 120,
       "job_submissions": 200,
-      "cpu_seconds": 14400,
-      "gpu_jobs": 2,
-      "gpu_minutes": 40,
+      "cpu_seconds": 36000,
+      "gpu_jobs": 5,
+      "gpu_minutes": 100,
       "api_calls": 128,
       "tokens": 9007199254740991,
       "wall_hours": 24
@@ -143,9 +145,9 @@
     "p0": {
       "worker_tasks": 120,
       "job_submissions": 200,
-      "cpu_seconds": 14400,
-      "gpu_jobs": 2,
-      "gpu_minutes": 40,
+      "cpu_seconds": 36000,
+      "gpu_jobs": 5,
+      "gpu_minutes": 100,
       "api_calls": 128,
       "tokens": 1000000,
       "wall_hours": 24
@@ -153,9 +155,9 @@
     "default": {
       "worker_tasks": 120,
       "job_submissions": 200,
-      "cpu_seconds": 14400,
-      "gpu_jobs": 2,
-      "gpu_minutes": 40,
+      "cpu_seconds": 36000,
+      "gpu_jobs": 5,
+      "gpu_minutes": 100,
       "wall_hours": 24
     },
     "cpu_only": {

@@ -1,0 +1,28 @@
+{
+  "id": "org.gx.macrocycle-cofold-eval",
+  "version": "1.0.0",
+  "api_version": "1.0",
+  "kind": "bundle",
+  "entrypoint": "plugin:register",
+  "gx_compat": ">=3.0,<4.0",
+  "dependencies": [],
+  "labels": {
+    "gx_capability_collections": "macrocycle_design",
+    "gx_capability_tags": "orthogonal_structure_validation,macrocycle_design,cyclic_peptide,fold_orthogonal,interface_scoring",
+    "gx_capability_tags_zh": "正交结构验证,大环肽设计,环肽设计,正交共折叠,结合界面打分",
+    "gx_science_io": "gx.target_spec/1 + structure -> gx.candidate_cohort/1 + refolded-complex.cif + interface-metrics.json"
+  },
+  "extensions": [
+    {
+      "id": "macrocycle-boltz2-cofold-eval",
+      "contract": "capability",
+      "version": "1.0"
+    },
+    {
+      "id": "macrocycle-boltz2-cofold-eval-binding",
+      "contract": "goal_method",
+      "version": "1.0"
+    }
+  ],
+  "description": "Orthogonal topology-preserving macrocycle co-folding and interface evaluation with Boltz-2 (cyclic: true, --use_potentials, offline cache). Measures post-refold covalent closure integrity (appending _struct_conn ONLY if closed), Kabsch binder CA and complex pose RMSD, binder mean pLDDT (0-100), ipTM, mean interface PAE, Shrake-Rupley delta-SASA, hotspot contact coverage, and post-refold minimum heavy-atom clearance from every forbidden target residue."
+}

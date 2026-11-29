@@ -1,6 +1,6 @@
 """Read a compact operator view of a study without advancing its driver."""
 from ..persistence import store
-from . import meter_limits, v6_goal, workspace
+from . import meter_limits, seat_routing, v6_goal, workspace
 
 
 def _token_budget(conn, run):
@@ -70,6 +70,14 @@ def summarize(conn, run):
             if (pause.get("reason") == "budget_exhausted: " + meter_limits.HARD_TOKEN_REASON
                     and "p0_meter_turns" in tables and run["budget_ref"]):
                 result["pause"]["token_budget"] = _token_budget(conn, run)
+        handoffs = seat_routing.report_handoffs(conn, rid)
+        by_state = {state: 0 for state in seat_routing.HANDOFF_STATES}
+        for item in handoffs:
+            state = item.get("handoff_state")
+            if state in by_state:
+                by_state[state] += 1
+        result["report_handoffs"] = {"by_state": by_state, "total": len(handoffs), "records": handoffs}
+        result["seats_by_pool"] = seat_routing.seats_by_pool(conn, rid)
         return result
     finally:
         conn.execute("RELEASE p0_status_summary")

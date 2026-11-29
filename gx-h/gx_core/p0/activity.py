@@ -90,7 +90,10 @@ def refresh_blocked_account(roots, refusal):
     bucket = details.get("account_bucket")
     provider = details.get("provider")
     now = clock.now().timestamp()
-    if not bucket or provider != "openai" or roots.account_provider != provider or now < details["refresh_due"]:
+    pool_id = roots.pool_for_provider("openai") if hasattr(roots, "pool_for_provider") else None
+    pool_accounts = getattr(roots, "_pool_account_provider", None) or {}
+    expected_provider = pool_accounts.get(pool_id, roots.account_provider) if pool_id else roots.account_provider
+    if not bucket or provider != "openai" or expected_provider != provider or now < details["refresh_due"]:
         return
     conn = roots.conn
     if conn.in_transaction:
@@ -104,7 +107,10 @@ def refresh_blocked_account(roots, refusal):
         if not claimed.rowcount:
             return
     try:
-        reply = roots._request(ACCOUNT_READ, {"excludeResetCreditDetails":True}, timeout=5)
+        if pool_id is not None and getattr(roots, "clients", None):
+            reply = roots._request(ACCOUNT_READ, {"excludeResetCreditDetails":True}, timeout=5, pool_id=pool_id)
+        else:
+            reply = roots._request(ACCOUNT_READ, {"excludeResetCreditDetails":True}, timeout=5)
     except (AppServerError, OSError, EOFError):
         return  # The previous refusal and the persisted retry time remain authoritative.
     if not isinstance(reply, dict) or reply.get("ordinaryUsageAllowed") is not True:

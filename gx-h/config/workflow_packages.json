@@ -163,6 +163,26 @@
     {
       "path": "org.gx.model-apnovo/1.0.0",
       "sha256": "9879bb457ab506e55a0711f537a78f12147b9c83e1318b573a789fabce0a1f8d"
+    },
+    {
+      "path": "org.gx.knowledge.macrocycle-design-playbook/1.0.0",
+      "sha256": "7cdd29734ccc5459780af327fce7559fb12f15a9395132952c89c0a8da0a2d7c"
+    },
+    {
+      "path": "org.gx.macrocycle-boltzgen/1.0.0",
+      "sha256": "a6f531b809c6376d6f34a6e257775978ff430fe1e7a7e3854cd2eb30d303a94f"
+    },
+    {
+      "path": "org.gx.macrocycle-stage1-filter/1.0.0",
+      "sha256": "3d00e7a4b29999d0a89b3e77cae832b911c9d2c344c6c316d0ffbbeecd0d3de3"
+    },
+    {
+      "path": "org.gx.macrocycle-target-prep/1.0.0",
+      "sha256": "8fb31cbc48b43602140d5d61553930ea21a3e6d42ccacb082c53a364e5855c93"
+    },
+    {
+      "path": "org.gx.macrocycle-cofold-eval/1.0.0",
+      "sha256": "cb751ba107fcaafdc8748f6f46ae6203b41f991d8ffb3b9abe9c8aa3b7f46321"
     }
   ],
   "packages": [
@@ -289,6 +309,23 @@
       ],
       "org.gx.polymer-record-qc@1.0.0": [
         "deposited-polymer-record-qc@1"
+      ]
+    },
+    "macrocycle_design": {
+      "org.gx.macrocycle-target-prep@1.0.0": [
+        "macrocycle-target-prep@1"
+      ],
+      "org.gx.macrocycle-boltzgen@1.0.0": [
+        "macrocycle-boltzgen-generate@1"
+      ],
+      "org.gx.macrocycle-stage1-filter@1.0.0": [
+        "macrocycle-stage1-filter@1"
+      ],
+      "org.gx.macrocycle-cofold-eval@1.0.0": [
+        "macrocycle-boltz2-cofold-eval@1"
+      ],
+      "org.gx.macrocycle-closure@1.0.0": [
+        "macrocycle-closure-check@1"
       ]
     }
   },

@@ -26,11 +26,19 @@ def _start_key(run_key, run_id=None):
     return START_TOPIC + ":" + run_key
 
 
-def queue_start(conn, run_key, spec):
+def queue_start(conn, run_key, spec, *, brain_mode=None, model_profile=None):
     """A second CLI can request a start while the workspace driver owns native_state."""
-    from . import workspace
+    from pathlib import Path
+    from . import profiles, workspace
     if not isinstance(run_key, str) or not run_key.strip():
         raise ValueError("Starting another run in an active workspace needs --run-key")
+    if brain_mode is None:
+        brain_mode = profiles.active_brain_mode()
+    if model_profile is None:
+        model_profile = profiles.active_model_profile()
+    if brain_mode is not None and brain_mode not in profiles.BRAIN_MODES:
+        raise ValueError(f"Unknown brain mode {brain_mode!r}")
+    profile_text = str(Path(model_profile).expanduser().resolve()) if model_profile is not None else None
     key = _start_key(run_key)
     with store.transaction(conn):
         previous = conn.execute("SELECT * FROM outbox WHERE idempotency_key=?", (key,)).fetchone()
@@ -47,12 +55,18 @@ def queue_start(conn, run_key, spec):
             if store.loads(run, "inputs_json")["inputs"]["p0_spec"] != spec:
                 raise ValueError("This run key already names a different specification")
             return snapshot(conn, run["run_id"])
+        payload = {"run_key": run_key, "spec": spec}
+        if brain_mode is not None:
+            payload["brain_mode"] = brain_mode
+        if profile_text is not None:
+            payload["model_profile"] = profile_text
         oid = store.enqueue_outbox(conn, topic=START_TOPIC,
-                                   payload={"run_key":run_key, "spec":spec}, idempotency_key=key)
+                                   payload=payload, idempotency_key=key)
         return {"status":"queued_for_active_driver", "run_key":run_key, "outbox_id":oid}
 
 
 def drain_starts(conn, directory, retry_at=None):
+    from . import profiles
     from .cli import start
     from .workspace import find_run
     if retry_at is None:
@@ -68,10 +82,16 @@ def drain_starts(conn, directory, retry_at=None):
             if rid is None:
                 existing = find_run(conn, run_key=data["run_key"])
                 rid = existing["run_id"] if existing else None
-            if rid is None:
-                start(conn, directory, data["spec"], run_key=data["run_key"])
-            else:
-                start(conn, directory, data["spec"], run_id=rid)
+            with profiles.selection_scope(
+                brain_mode=data.get("brain_mode"),
+                model_profile=data.get("model_profile"),
+                state_dir=directory,
+                inherit=False,
+            ):
+                if rid is None:
+                    start(conn, directory, data["spec"], run_key=data["run_key"])
+                else:
+                    start(conn, directory, data["spec"], run_id=rid)
         except TRANSIENT as exc:
             with store.transaction(conn):
                 store.fail_outbox(conn, oid, f"{type(exc).__name__}: {exc}"[:500])

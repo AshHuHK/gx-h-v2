@@ -1,0 +1,116 @@
+{
+  "brain_mode": "kimi",
+  "default": {
+    "provider": "kimi",
+    "model": "kimi-k3.1-pro",
+    "effort": "high"
+  },
+  "roles": {
+    "main": {
+      "provider": "kimi",
+      "model": "kimi-k3.1-pro",
+      "effort": "high"
+    },
+    "coordinator": {
+      "provider": "kimi",
+      "model": "kimi-k3.1-pro",
+      "effort": "high"
+    },
+    "planner": {
+      "provider": "kimi",
+      "model": "kimi-k3.1-pro",
+      "effort": "high"
+    },
+    "researcher": {
+      "provider": "kimi",
+      "model": "kimi-k3.1-pro",
+      "effort": "high"
+    },
+    "evidence_reviewer": {
+      "provider": "kimi",
+      "model": "kimi-k3.1-pro",
+      "effort": "high"
+    },
+    "evaluation_designer": {
+      "provider": "kimi",
+      "model": "kimi-k3.1-pro",
+      "effort": "high"
+    },
+    "skill_author": {
+      "provider": "kimi",
+      "model": "kimi-k3.1-pro",
+      "effort": "high"
+    },
+    "adapter_author": {
+      "provider": "kimi",
+      "model": "kimi-k3.1-pro",
+      "effort": "high"
+    },
+    "executor": {
+      "provider": "kimi",
+      "model": "kimi-k3.1-pro",
+      "effort": "high"
+    },
+    "verifier": {
+      "provider": "kimi",
+      "model": "kimi-k3.1-pro",
+      "effort": "high"
+    },
+    "improver": {
+      "provider": "kimi",
+      "model": "kimi-k3.1-pro",
+      "effort": "high"
+    }
+  },
+  "seat_rules": {
+    "run_lead": {
+      "pool_id": "kimi",
+      "provider": "kimi",
+      "model": "kimi-k3.1-pro",
+      "effort": "high",
+      "role": "planner"
+    },
+    "branch_lead": {
+      "pool_id": "kimi",
+      "provider": "kimi",
+      "model": "kimi-k3.1-pro",
+      "effort": "high",
+      "role": "planner"
+    },
+    "science_analysis": {
+      "pool_id": "kimi",
+      "provider": "kimi",
+      "model": "kimi-k3.1-pro",
+      "effort": "high",
+      "role": "researcher"
+    },
+    "evidence_audit": {
+      "pool_id": "kimi",
+      "provider": "kimi",
+      "model": "kimi-k3.1-pro",
+      "effort": "high",
+      "role": "evidence_reviewer"
+    },
+    "compute_design": {
+      "pool_id": "kimi",
+      "provider": "kimi",
+      "model": "kimi-k3.1-pro",
+      "effort": "high",
+      "role": "executor"
+    },
+    "worker": {
+      "pool_id": "kimi",
+      "provider": "kimi",
+      "model": "kimi-k3.1-pro",
+      "effort": "high",
+      "role": "executor"
+    },
+    "main": {
+      "pool_id": "kimi",
+      "provider": "kimi",
+      "model": "kimi-k3.1-pro",
+      "effort": "high",
+      "role": "main"
+    }
+  }
+}

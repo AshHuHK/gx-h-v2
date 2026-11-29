@@ -36,6 +36,10 @@
     {
       "family": "enzyme_active_site_redesign",
       "why": "Alters residues around a catalytic site to change activity or substrate scope."
+    },
+    {
+      "family": "enzyme_active_site_scaffold",
+      "why": "Scaffolds an enzyme catalytic motif de novo around an active site."
     }
   ]
 }

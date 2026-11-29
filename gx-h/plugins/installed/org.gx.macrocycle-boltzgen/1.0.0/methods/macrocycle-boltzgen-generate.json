@@ -1,0 +1,206 @@
+{
+  "entry_script": "job-scripts/boltzgen_macrocycle.py",
+  "manifest": {
+    "capability_id": "macrocycle-boltzgen-generate",
+    "version": "1",
+    "kind": "SCIENTIFIC_TOOL",
+    "env_id": "gx-boltzgen",
+    "entry": {
+      "argv_template": [
+        "{env.python}",
+        "-I",
+        "-B",
+        "{entry_script}",
+        "--structure",
+        "{in.structure}",
+        "--target-spec",
+        "{in.target_spec}",
+        "--moldir",
+        "{data.0}",
+        "--design-ckpt",
+        "{data.1}",
+        "--ifold-ckpt",
+        "{data.2}",
+        "--folding-ckpt",
+        "{data.3}",
+        "--affinity-ckpt",
+        "{data.4}",
+        "--boltzgen-bin",
+        "{data.5}",
+        "--num-designs",
+        "{param.num_designs}",
+        "--length-min",
+        "{param.length_min}",
+        "--length-max",
+        "{param.length_max}",
+        "--seed",
+        "{param.seed}",
+        "--inverse-fold-avoid",
+        "{param.inverse_fold_avoid}",
+        "--step-scale",
+        "{param.step_scale}",
+        "--noise-scale",
+        "{param.noise_scale}",
+        "--out",
+        "{out.dir}"
+      ],
+      "launch_env": {
+        "HF_HUB_OFFLINE": "1",
+        "TRANSFORMERS_OFFLINE": "1",
+        "HF_HUB_DISABLE_TELEMETRY": "1",
+        "WANDB_MODE": "disabled"
+      }
+    },
+    "parameter_defaults": {
+      "num_designs": 4,
+      "length_min": 0,
+      "length_max": 0,
+      "seed": 42,
+      "inverse_fold_avoid": "CYS",
+      "step_scale": 2.0,
+      "noise_scale": 0.88
+    },
+    "method_card": {
+      "family": "macrocycle_backbone_generation",
+      "objective": "Given any prepared protein target structure and a gx.target_spec/1 naming hotspot and forbidden residues, generate de novo head-to-tail cyclic macrocycle binders with BoltzGen, verify covalent closure geometry and _struct_conn annotations, deduplicate cyclic-shifted sequences via Duval least rotation, and return a versioned CandidateCohort plus top-candidate.cif.",
+      "mechanism": "Builds a BoltzGen design specification YAML with the target structure file first (mapping hotspot_residues to binding and forbidden_residues to not_binding in author numbering) and a cyclic protein entity (cyclic: true, sequence: min..max) second. Invokes the station's offline BoltzGen peptide-anything pipeline (steps design and inverse_folding) via {env.python} on the installed boltzgen entrypoint with local boltzgen1_diverse, boltzgen1_ifold, boltz2_conf_final, and boltz2_aff checkpoints and local CCD mols directory, under a short (<70 char) TMPDIR for PyTorch DataLoader AF_UNIX IPC safety. Post-processes generated mmCIF structures by column name, measures terminal C-N closing bond distance, ensures explicit intra-asymmetric-unit _struct_conn covale records ONLY on geometrically closed rings (1.28-1.38 A), deduplicates cyclic shifts using O(n) Duval least rotation while preserving merged provenance_routes, and copies the highest-ranked closed candidate to top-candidate.cif.",
+      "estimator": "designs_generated counts inverse-folded mmCIF files actually written by BoltzGen; distinct_entities counts unique Duval-canonical cyclic entities; closed_count counts distinct entities whose closing amide bond sits in [1.28, 1.38] A with an explicit _struct_conn covale record; best_closure_bond_angstrom reports the top-ranked candidate's measured C_last-N_first bond length in angstroms.",
+      "training_data_lineage": "Uses upstream released BoltzGen checkpoints (boltzgen1_diverse.ckpt, boltzgen1_ifold.ckpt, boltz2_conf_final.ckpt, boltz2_aff.ckpt) held locally under the station's weights mount and run strictly offline. No local retraining or fine-tuning.",
+      "applicable_domain": {
+        "target": {
+          "accepts": "Any protein target supplied as mmCIF or PDB coordinates with a compliant gx.target_spec/1 carrying screening.decision == 'permitted'. Generates cyclic L-amino-acid peptides; not yet orthogonal-refolded or wet-lab validated.",
+          "randomness": {
+            "mode": "seeded",
+            "seed_parameter": "seed"
+          }
+        }
+      }
+    },
+    "source": {
+      "path": "{harness}/plugins/installed/org.gx.macrocycle-boltzgen/1.0.0/job-scripts/boltzgen_macrocycle.py",
+      "sha256": "0a573e2de1db844866128c5274d44462991ba5b68bb3723d2ee1f980033f3124"
+    },
+    "licence": "GX release source. BoltzGen is a runtime dependency invoked offline through its installed entrypoint.",
+    "licence_basis": "BoltzGen and Boltz-2 weights are used offline from station-provisioned local mounts under their upstream MIT/research licences. Public wwPDB archival coordinates are CC0.",
+    "resources": {
+      "cpu_threads": 4,
+      "wall_seconds": 1200,
+      "memory_mib": 24576,
+      "gpu": {
+        "scope": "generative_protein_design",
+        "memory_mib": 8192
+      }
+    },
+    "weights": [],
+    "required_data": [
+      "{harness}/var/science-data/boltz-cache/mols",
+      "{harness}/var/science-weights/boltzgen/boltzgen1_diverse.ckpt",
+      "{harness}/var/science-weights/boltzgen/boltzgen1_ifold.ckpt",
+      "{harness}/var/science-weights/boltzgen/boltz2_conf_final.ckpt",
+      "{harness}/var/science-weights/boltzgen/boltz2_aff.ckpt",
+      "{env.prefix}/bin/boltzgen"
+    ],
+    "outputs": [
+      {
+        "name": "candidate-cohort.json",
+        "kind": "file:gx_candidate_cohort",
+        "required": true,
+        "nature": "model_prediction",
+        "source_roles": [
+          "structure",
+          "target_spec"
+        ],
+        "metric_specs": {
+          "designs_generated": {
+            "reader": "json/1",
+            "op": "integer/1",
+            "pointer": "/denominators/generated",
+            "unit": "1",
+            "places": 0,
+            "scope": {
+              "cohort": "/cohort_id",
+              "target": "/target_id",
+              "capability": "/produced_by/capability"
+            }
+          },
+          "distinct_entities": {
+            "reader": "json/1",
+            "op": "integer/1",
+            "pointer": "/denominators/distinct_entities",
+            "unit": "1",
+            "places": 0,
+            "scope": {
+              "cohort": "/cohort_id",
+              "target": "/target_id",
+              "capability": "/produced_by/capability"
+            }
+          },
+          "closed_count": {
+            "reader": "json/1",
+            "op": "integer/1",
+            "pointer": "/denominators/passed",
+            "unit": "1",
+            "places": 0,
+            "scope": {
+              "cohort": "/cohort_id",
+              "target": "/target_id",
+              "capability": "/produced_by/capability"
+            }
+          },
+          "best_closure_bond_angstrom": {
+            "reader": "json/1",
+            "op": "decimal/1",
+            "pointer": "/candidates/0/closure/bond_length_angstrom",
+            "unit": "angstrom",
+            "places": 3,
+            "scope": {
+              "cohort": "/cohort_id",
+              "target": "/target_id",
+              "capability": "/produced_by/capability"
+            }
+          }
+        }
+      },
+      {
+        "name": "top-candidate.cif",
+        "kind": "file:mmcif_structure",
+        "required": false,
+        "nature": "model_prediction",
+        "source_roles": [
+          "structure",
+          "target_spec"
+        ]
+      },
+      {
+        "name": "structures",
+        "kind": "dir:mmcif_structure",
+        "required": false,
+        "nature": "model_prediction",
+        "source_roles": [
+          "structure",
+          "target_spec"
+        ]
+      },
+      {
+        "name": "cohort-batch.json",
+        "kind": "file:generated_cohort",
+        "required": false,
+        "nature": "model_prediction",
+        "source_roles": [
+          "structure",
+          "target_spec"
+        ]
+      },
+      {
+        "name": "upstream-run.log",
+        "kind": "file:upstream_log",
+        "required": true,
+        "nature": "observed",
+        "source_roles": [
+          "structure"
+        ]
+      }
+    ],
+    "limitations": "Requires a CUDA GPU under the generative_protein_design scope and local offline BoltzGen checkpoints plus CCD mols. Generated backbones and inverse-folded sequences have not yet passed deterministic Stage-1 QC (macrocycle-stage1-filter@1) or orthogonal topology-preserving co-folding (macrocycle-boltz2-cofold-eval@1), and never constitute experimental evidence of binding, stability, or bioactivity. Uses a short TMPDIR (<70 chars) for PyTorch IPC socket safety."
+  }
+}

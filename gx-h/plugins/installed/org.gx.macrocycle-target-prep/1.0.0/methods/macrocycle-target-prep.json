@@ -1,0 +1,161 @@
+{
+  "entry_script": "job-scripts/target_prep.py",
+  "manifest": {
+    "capability_id": "macrocycle-target-prep",
+    "version": "1",
+    "kind": "SCIENTIFIC_TOOL",
+    "env_id": "control-plane-python",
+    "entry": {
+      "argv_template": [
+        "{env.python}",
+        "-I",
+        "-B",
+        "{entry_script}",
+        "--structure",
+        "{in.structure}",
+        "--target-id",
+        "{param.target_id}",
+        "--target-chains",
+        "{param.target_chains}",
+        "--hotspots",
+        "{param.hotspots}",
+        "--forbidden-residues",
+        "{param.forbidden_residues}",
+        "--forbidden-clearance-angstrom",
+        "{param.forbidden_clearance_angstrom}",
+        "--chemistry",
+        "{param.chemistry}",
+        "--length-min",
+        "{param.length_min}",
+        "--length-max",
+        "{param.length_max}",
+        "--excluded-amino-acids",
+        "{param.excluded_amino_acids}",
+        "--target-sequence",
+        "{param.target_sequence}",
+        "--numbering-scheme",
+        "{param.numbering_scheme}",
+        "--out",
+        "{out.dir}"
+      ]
+    },
+    "parameter_defaults": {
+      "target_id": "target",
+      "target_chains": "A",
+      "hotspots": "",
+      "forbidden_residues": "",
+      "forbidden_clearance_angstrom": 4.0,
+      "chemistry": "head_to_tail_amide",
+      "length_min": 8,
+      "length_max": 14,
+      "excluded_amino_acids": "C",
+      "target_sequence": "",
+      "numbering_scheme": "author"
+    },
+    "method_card": {
+      "family": "target_structure_preparation",
+      "objective": "Clean any supplied protein target structure (mmCIF or PDB), establish an exact residue-offset crosswalk across observed, label, author, and optional full-length UniProt frames, validate hotspot and forbidden-site residue references fail-closed, and publish a clean mmCIF plus a strict gx.target_spec/1.",
+      "mechanism": "Deterministic stdlib-only mmCIF/PDB parser that reads _atom_site strictly by column name (never positional indices), selects model 1 and primary alternate conformers, preserves polymer residues from both ATOM records and backbone-bearing (N, CA, C) HETATM records (including D-amino acids and modified residues), strips non-polymer waters/ions/ligands while logging them, preserves intra-target _struct_conn records, computes per-chain numbering crosswalks and optional k-mer/alignment UniProt signal-peptide offsets, validates every requested hotspot and forbidden residue fail-closed, and when hotspots are omitted automatically selects a spatially coherent surface-exposed patch keeping at least 8 A clearance from every forbidden residue.",
+      "estimator": "Exact coordinate and sequence indexing counts: target_residue_count (observed polymer residues across target chains), hotspot_count, forbidden_count, and offset_gap_count (numbering gaps plus leading signal-peptide offset when target_sequence is supplied). No learned model.",
+      "training_data_lineage": "Deterministic geometry and sequence indexing; no trained model.",
+      "applicable_domain": {
+        "structure": {
+          "accepts": "Any protein or peptide coordinate file in mmCIF (.cif, .mmcif, .cif.gz) or PDB (.pdb, .pdb.gz) format with at least one polymer chain.",
+          "randomness": {
+            "mode": "deterministic",
+            "why": "Pure deterministic coordinate parsing, sequence alignment, and geometric surface-patch selection."
+          }
+        }
+      }
+    },
+    "source": {
+      "path": "{harness}/plugins/installed/org.gx.macrocycle-target-prep/1.0.0/job-scripts/target_prep.py",
+      "sha256": "e74eb3e6519d930dcb322613bccb6de82efcf5471699ed52ab00d721a5dd85f3"
+    },
+    "licence": "GX release source.",
+    "licence_basis": "Original stdlib-only GX plugin implementation. Public wwPDB archival coordinates are CC0.",
+    "resources": {
+      "cpu_threads": 1,
+      "wall_seconds": 120,
+      "memory_mib": 2048
+    },
+    "weights": [],
+    "required_data": [],
+    "outputs": [
+      {
+        "name": "target-spec.json",
+        "kind": "file:gx_target_spec",
+        "required": true,
+        "nature": "analysis",
+        "source_roles": [
+          "structure"
+        ]
+      },
+      {
+        "name": "prepared-target.cif",
+        "kind": "file:mmcif_structure",
+        "required": true,
+        "nature": "analysis",
+        "source_roles": [
+          "structure"
+        ]
+      },
+      {
+        "name": "residue-crosswalk.json",
+        "kind": "file:json_report",
+        "required": true,
+        "nature": "analysis",
+        "source_roles": [
+          "structure"
+        ],
+        "metric_specs": {
+          "target_residue_count": {
+            "reader": "json/1",
+            "op": "integer/1",
+            "pointer": "/target_residue_count",
+            "unit": "1",
+            "places": 0,
+            "scope": {
+              "target": "/target_id",
+              "capability": "/capability"
+            }
+          },
+          "hotspot_count": {
+            "reader": "json/1",
+            "op": "integer/1",
+            "pointer": "/hotspot_count",
+            "unit": "1",
+            "places": 0,
+            "scope": {
+              "target": "/target_id",
+              "capability": "/capability"
+            }
+          },
+          "forbidden_count": {
+            "reader": "json/1",
+            "op": "integer/1",
+            "pointer": "/forbidden_count",
+            "unit": "1",
+            "places": 0,
+            "scope": {
+              "target": "/target_id",
+              "capability": "/capability"
+            }
+          },
+          "offset_gap_count": {
+            "reader": "json/1",
+            "op": "integer/1",
+            "pointer": "/offset_gap_count",
+            "unit": "1",
+            "places": 0,
+            "scope": {
+              "target": "/target_id",
+              "capability": "/capability"
+            }
+          }
+        }
+      }
+    ],
+    "limitations": "Prepares model 1 polymer coordinates and residue crosswalks only. Stripped non-polymer ligands, ions, waters, and cofactors are recorded in residue-crosswalk.json and omitted from prepared-target.cif; targets requiring an explicit cofactor or metal ion at the binding site need a cofactor-aware workflow. Auto-selected surface hotspots (when hotspots are omitted) are geometric exposure proxies and do not substitute for experimentally mapped functional epitopes."
+  }
+}

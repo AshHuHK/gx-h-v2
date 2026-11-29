@@ -81,6 +81,16 @@ class TerminalProducts:
 
         store.on_transaction_end(self.conn, on_commit=committed)
 
+    def _pool_for_thread(self, thread):
+        if hasattr(self.roots, "pool_for_thread"):
+            return self.roots.pool_for_thread(thread)
+        return None
+
+    def _client_for(self, *, pool_id=None, thread=None):
+        if hasattr(self.roots, "_client_for"):
+            return self.roots._client_for(pool_id=pool_id, thread_id=thread)
+        return self.roots.client
+
     def await_live_response(self, params, *, accepted):
         thread, turn, call = (params[name] for name in ("threadId", "turnId", "callId"))
         key = (thread, turn)
@@ -91,7 +101,7 @@ class TerminalProducts:
             if accepted:
                 # The unanswered call holds the host on this response while its usage arrives.
                 grace = min(metering.policy(self.conn, self.roots.run_id)["grace_seconds"],
-                            self.roots.client.default_timeout)
+                            self._client_for(thread=thread).default_timeout)
             self.fresh[key] = (call, time.monotonic() + grace)
 
     def for_thread(self, thread):
@@ -160,14 +170,15 @@ class TerminalProducts:
 
     def _rpc(self, method, params):
         thread = params["threadId"]
+        pool_id = self._pool_for_thread(thread)
         key = (method, thread, params.get("turnId"), params.get("cursor"))
         if key in self.late_results:
             return self.late_results.pop(key)
-        for request_id, op in tuple(self.late_rpcs.items()):
-            if op == key and time.monotonic() >= self.retire_after[request_id]:
+        for rpc_key, op in tuple(self.late_rpcs.items()):
+            if op == key and time.monotonic() >= self.retire_after[rpc_key]:
                 # Reads and setting an existing Goal complete are idempotent. Reaching this
                 # point for a repeat interrupt requires fresh inProgress proof for this Turn.
-                self._retire(request_id)
+                self._retire(rpc_key)
         unresolved = tuple(self.late_rpcs.values())
         # Reserve a lane for interrupt even when all Goal reads are unavailable.
         # A single lost interrupt may be retried once after fresh active-turn proof.
@@ -178,22 +189,28 @@ class TerminalProducts:
             self.conn.execute("UPDATE p0_root_terminals SET interrupt_attempts=interrupt_attempts+1 "
                               "WHERE thread_id=? AND turn_id=?", (thread, params["turnId"]))
         try:
+            if pool_id is not None and getattr(self.roots, "clients", None):
+                return self.roots._request(method, params, timeout=self.rpc_timeout, pool_id=pool_id)
             return self.roots._request(method, params, timeout=self.rpc_timeout)
         except AppServerTimeout as exc:
             if exc.request_id is not None:
-                self.late_rpcs[exc.request_id] = key
-                self.retire_after[exc.request_id] = time.monotonic() + 10
+                rpc_key = (pool_id, exc.request_id)
+                self.late_rpcs[rpc_key] = key
+                self.retire_after[rpc_key] = time.monotonic() + 10
             raise
 
-    def _retire(self, request_id):
-        self.roots.client.retire(request_id)
-        self.late_rpcs.pop(request_id)
-        self.retire_after.pop(request_id)
+    def _retire(self, rpc_key):
+        pool_id, request_id = rpc_key if isinstance(rpc_key, tuple) else (None, rpc_key)
+        op = self.late_rpcs.get(rpc_key)
+        thread = op[1] if op else None
+        self._client_for(pool_id=pool_id, thread=thread).retire(request_id)
+        self.late_rpcs.pop(rpc_key, None)
+        self.retire_after.pop(rpc_key, None)
 
     def _turn_closed(self, thread, turn):
-        for request_id, (method, owner, target, _) in tuple(self.late_rpcs.items()):
+        for rpc_key, (method, owner, target, _) in tuple(self.late_rpcs.items()):
             if owner == thread and ((method == "turn/interrupt" and target == turn) or method == "thread/turns/list"):
-                self._retire(request_id)
+                self._retire(rpc_key)
 
     def _turn(self, thread, turn):
         params = {"threadId": thread, "sortDirection": "desc", "itemsView": "notLoaded", "limit": 32}
@@ -275,12 +292,14 @@ class TerminalProducts:
         return False
 
     def flush(self):
-        for request_id, key in tuple(self.late_rpcs.items()):
-            if self.roots.client.response_received(request_id) is not None:
-                del self.late_rpcs[request_id]
-                del self.retire_after[request_id]
+        for rpc_key, key in tuple(self.late_rpcs.items()):
+            pool_id, request_id = rpc_key if isinstance(rpc_key, tuple) else (None, rpc_key)
+            client = self._client_for(pool_id=pool_id, thread=key[1])
+            if client.response_received(request_id) is not None:
+                del self.late_rpcs[rpc_key]
+                del self.retire_after[rpc_key]
                 try:
-                    result = self.roots.client.wait(request_id, timeout=self.rpc_timeout)
+                    result = client.wait(request_id, timeout=self.rpc_timeout)
                 except AppServerResponseError:
                     continue
                 method, thread, turn, _ = key
@@ -303,9 +322,9 @@ class TerminalProducts:
                     self.late_results = {op: result for op, result in self.late_results.items() if op[1] != key[0]}
                     # This Root's only product Turn and Goal are both independently reconciled.
                     # Lost acknowledgements on this thread cannot consume another Root's capacity.
-                    for request_id, op in tuple(self.late_rpcs.items()):
+                    for rpc_key, op in tuple(self.late_rpcs.items()):
                         if op[1] == key[0]:
-                            self._retire(request_id)
+                            self._retire(rpc_key)
             except _AwaitingRpc:
                 continue
             except (AppServerResponseError, AppServerTimeout) as exc:

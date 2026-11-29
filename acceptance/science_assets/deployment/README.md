@@ -21,7 +21,7 @@ bin/gx-p0 plugin verify org.gx.yeast-enzyme-archive@1.0.0
 bin/gx-p0 plugin verify org.gx.archival-molecule-qc@1.0.0
 ```
 
-在部署的既有官方 OAuth 配置裡使用下列命令。可用 PATH 上的 Codex，或在環境中用 `GX_P0_CODEX` 指向已配置的官方二進位。獨立研究更換 state 及 run key。選擇原 Run ID 會接回該研究。
+下列命令使用所選部署目錄中安裝的官方 Codex 及既有 OAuth 帳戶。獨立研究更換 state 及 run key。選擇原 Run ID 會接回該研究。[離線安裝步驟](../../../RELEASE.md)
 
 ```bash
 . .venv/bin/activate

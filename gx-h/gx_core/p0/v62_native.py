@@ -142,8 +142,10 @@ def module_instructions(brief):
         instructions.append(wording + " gx_decide_revision to add a bounded Job to your assigned branch "
                             "using a listed capability and authorized inputs. A following decision "
                             "can use the confirmed output.")
-    instructions.append("Use gx_submit_module_report with findings, exact source references, gaps and next steps. "
-                        "Preserve contrary observations and report PARTIAL when work is incomplete.")
+    instructions.append("Use gx_submit_module_report to deliver this assignment to the Run Lead. Choose COMPLETE "
+                        "when the requested work is complete, including a supported negative finding, or PARTIAL "
+                        "when work is incomplete. Cite exact source references, preserve contrary observations, "
+                        "and give gaps and next steps. Only the Run Lead closes the Run.")
     from . import v621_policy
     if brief.get("evidence_policy") == v621_policy.VERSION:
         instructions.append("You may ask the PI a specific scientific question in a decision's pi_questions. "

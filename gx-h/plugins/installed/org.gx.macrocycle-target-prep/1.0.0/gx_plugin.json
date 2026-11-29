@@ -1,0 +1,28 @@
+{
+  "id": "org.gx.macrocycle-target-prep",
+  "version": "1.0.0",
+  "api_version": "1.0",
+  "kind": "bundle",
+  "entrypoint": "plugin:register",
+  "gx_compat": ">=3.0,<4.0",
+  "dependencies": [],
+  "labels": {
+    "gx_capability_collections": "macrocycle_design",
+    "gx_capability_tags": "target_structure_preparation,residue_offset_alignment,structure_validation",
+    "gx_capability_tags_zh": "靶标结构准备,残基编号对齐,结构验证",
+    "gx_science_io": "structure -> gx.target_spec/1 + prepared-target.cif + residue-crosswalk.json"
+  },
+  "extensions": [
+    {
+      "id": "macrocycle-target-prep",
+      "contract": "capability",
+      "version": "1.0"
+    },
+    {
+      "id": "macrocycle-target-prep-binding",
+      "contract": "goal_method",
+      "version": "1.0"
+    }
+  ],
+  "description": "Prepare any protein target structure (mmCIF or PDB) for cyclic macrocycle design: extract model 1 polymer chains (including D-amino acids and modified backbone-bearing HETATM residues), build an exact residue-offset crosswalk (including optional UniProt signal-peptide alignment), validate hotspot and forbidden-site coordinates fail-closed, and publish prepared-target.cif plus a strict gx.target_spec/1."
+}

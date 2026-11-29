@@ -1,0 +1,58 @@
+{
+  "brain_mode": "oauth",
+  "default": {
+    "provider": "openai",
+    "model": "gpt-6.2-astra"
+  },
+  "seat_rules": {
+    "run_lead": {
+      "pool_id": "oauth",
+      "provider": "openai",
+      "model": "gpt-6.2-astra",
+      "effort": "ultra",
+      "role": "planner"
+    },
+    "branch_lead": {
+      "pool_id": "oauth",
+      "provider": "openai",
+      "model": "gpt-6.2-astra",
+      "effort": "ultra",
+      "role": "planner"
+    },
+    "science_analysis": {
+      "pool_id": "oauth",
+      "provider": "openai",
+      "model": "gpt-6.2-astra",
+      "effort": "max",
+      "role": "researcher"
+    },
+    "evidence_audit": {
+      "pool_id": "oauth",
+      "provider": "openai",
+      "model": "gpt-6.2-astra",
+      "effort": "max",
+      "role": "evidence_reviewer"
+    },
+    "compute_design": {
+      "pool_id": "oauth",
+      "provider": "openai",
+      "model": "gpt-6.2-astra",
+      "effort": "max",
+      "role": "executor"
+    },
+    "worker": {
+      "pool_id": "oauth",
+      "provider": "openai",
+      "model": "gpt-6.2-astra",
+      "effort": "xhigh",
+      "role": "executor"
+    },
+    "main": {
+      "pool_id": "oauth",
+      "provider": "openai",
+      "model": "gpt-6.2-astra",
+      "effort": "ultra",
+      "role": "main"
+    }
+  }
+}

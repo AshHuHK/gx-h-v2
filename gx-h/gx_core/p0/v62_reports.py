@@ -261,6 +261,8 @@ def _wake(conn, module, key, reason, rows):
                  "module_instance_ids": mids})
     conn.execute("INSERT INTO v62_module_wakes(run_id,wake_key,round,event_id) VALUES(?,?,?,?)",
                  (rid, key, number, event))
+    from . import seat_routing
+    seat_routing.update_wake_event(conn, rid, reports, event)
     return event
 
 
@@ -463,6 +465,17 @@ def commit_report(conn, plan):
                 receipt["delivery_advisory"] = advisory
         conn.execute("INSERT INTO v62_module_reports(module_instance_id,run_id,report_ref,operation_key,"
                      "request_sha256,receipt_json) VALUES(?,?,?,?,?,?)", (mid, rid, ref, key, plan.request_sha, store._j(receipt)))
+        from . import seat_routing
+        seat_routing.record_report_delivered(
+            conn,
+            rid,
+            current,
+            ref,
+            receipt["event_id"],
+            wake,
+            receipt["author"]["kind"],
+            report_status=receipt["status"],
+        )
         v62_budget.close_if_settled(conn, current["budget_ref"])
         return receipt
 

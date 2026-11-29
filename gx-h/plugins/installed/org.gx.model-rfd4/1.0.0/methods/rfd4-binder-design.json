@@ -1,0 +1,139 @@
+{
+  "entry_script": "job-scripts/rfd4_design.py",
+  "manifest": {
+    "capability_id": "rfd4-binder-design",
+    "version": "1",
+    "kind": "SCIENTIFIC_TOOL",
+    "env_id": "gx-rfd4-proteina",
+    "entry": {
+      "argv_template": [
+        "{env.python}",
+        "-I",
+        "-B",
+        "{entry_script}",
+        "--structure",
+        "{in.structure}",
+        "--target-spec",
+        "{in.target_spec}",
+        "--generate",
+        "{data.0}",
+        "--ccd-mirror",
+        "{data.1}",
+        "--weights",
+        "{weights.0}",
+        "--binder-length-min",
+        "{param.binder_length_min}",
+        "--binder-length-max",
+        "{param.binder_length_max}",
+        "--num-designs",
+        "{param.num_designs}",
+        "--nsteps",
+        "{param.nsteps}",
+        "--seed",
+        "{param.seed}",
+        "--out",
+        "{out.dir}"
+      ]
+    },
+    "parameter_defaults": {
+      "binder_length_min": 20,
+      "binder_length_max": 30,
+      "num_designs": 2,
+      "nsteps": 60,
+      "seed": 37
+    },
+    "method_card": {
+      "family": "binder_interface_design",
+      "objective": "Given a target structure and a specification naming the target chain and the interface residues to engage, generate de novo binder backbones aimed at that interface, and report what was held fixed alongside what was generated.",
+      "mechanism": "RFdiffusion4 / RFD4-Proteina flow-matching generation, driven through the upstream rfd4-generate entrypoint against a condition spec this method builds from the TargetSpec. Three upstream condition channels are used: C_CRDGRP holds the target chain's backbone internal geometry as one rigid group without an absolute pose; C_SEQ supplies the target's known sequence; C_HOT marks the requested interface residues. Residues are addressed in the structure's author numbering, which is the numbering the upstream contig and selection paths use. RFD4 conditions on atoms and its atom37 slots fingerprint the amino acid, so conditioning on any sidechain atom would also fix that residue's identity; the rigid group is therefore restricted to N, CA, C and O, and the target sequence is supplied deliberately through C_SEQ instead of leaking through coordinates. Requires a CUDA device under the station's generative_protein_design GPU scope.",
+      "estimator": "No score is produced. The output is a cohort of backbones with the sequence RFD4 sampled alongside them. designs_generated counts the structures written to disk, not the number requested, so a short run reads as a short run. hotspots_conditioned counts only the requested hotspots found in the target chain: a requested hotspot absent from the structure is reported separately and never folded into the count, because a binder conditioned on fewer sites than asked is aimed at a different interface.",
+      "training_data_lineage": "Upstream released checkpoint, distributed as a HuggingFace-format bundle whose own config.json records weights_sha256. The bytes on this host match that recorded digest. Training corpus is the upstream's; this station did not train or fine-tune it.",
+      "applicable_domain": {
+        "target": {
+          "accepts": "Protein targets supplied as mmCIF or PDB coordinates with a named target chain. The binder length is sampled from the requested closed range per replicate and is not a request for an exact length. Not a finished design: no interface score, no orthogonal refold, and no sequence design by any method other than the generator itself.",
+          "randomness": {
+            "mode": "seeded",
+            "seed_parameter": "seed"
+          },
+          "measured_runtime": "74 seconds end to end for one replicate of a 51-residue target, WARM: earlier runs had the 1.74 GB checkpoint and the torch and hydra imports in page cache, and 16 of those seconds were the sampling itself. A cold Job on this filesystem is dominated by paging those in and exceeded 900 seconds, so the wall budget is 1200, the station's GPU ceiling (limits.gpu.max_wall_minutes is 20). The warm figure is not a budget; it is the floor."
+        }
+      }
+    },
+    "source": {
+      "path": "{harness}/plugins/installed/org.gx.model-rfd4/1.0.0/job-scripts/rfd4_design.py",
+      "sha256": "0839b4b0d24471dfacd526a5fa917523f3423417a4d75ee9b8dbefe15a187f09"
+    },
+    "licence": "GX release source. RFdiffusion4 / RFD4-Proteina is a runtime dependency, used through its own rfd4-generate entrypoint.",
+    "licence_basis": "RFdiffusion4 / RFD4-Proteina is distributed by the Institute for Protein Design. Its checkpoint bundle is held locally under the station's weights root and is used offline. Public wwPDB archival coordinates and the Chemical Component Dictionary are CC0.",
+    "resources": {
+      "cpu_threads": 2,
+      "wall_seconds": 1200,
+      "memory_mib": 16384,
+      "gpu": {
+        "scope": "generative_protein_design",
+        "memory_mib": 8192
+      }
+    },
+    "weights": [
+      {
+        "path": "{harness}/var/science-weights/rfd4/model.safetensors",
+        "sha256": "5b549dd61adb2f6c6b5cb95bda13f40f5e31556b4e6c755edc0ca6f011c68fb0",
+        "bytes": 1742660596,
+        "load_mode": "NATIVE_FORMAT",
+        "upstream_digest": "weights_sha256 recorded inside the bundle's own config.json. The bytes on this host match it exactly, so this is both the upstream's claim and an observation of the file, not a locally invented digest."
+      }
+    ],
+    "required_data": [
+      "{env.prefix}/bin/rfd4-generate",
+      "{harness}/var/science-data/ccd-mirror"
+    ],
+    "outputs": [
+      {
+        "name": "candidate-cohort.json",
+        "kind": "file:gx_candidate_cohort",
+        "required": true,
+        "nature": "model_prediction",
+        "source_roles": [
+          "structure",
+          "target_spec"
+        ],
+        "metric_specs": {
+          "designs_generated": {
+            "reader": "json/1",
+            "op": "integer/1",
+            "pointer": "/denominators/generated",
+            "unit": "1",
+            "places": 0,
+            "scope": {
+              "cohort": "/cohort_id",
+              "target": "/target_id",
+              "capability": "/produced_by/capability"
+            }
+          },
+          "hotspots_conditioned": {
+            "reader": "json/1",
+            "op": "integer/1",
+            "pointer": "/denominators/hotspots_conditioned",
+            "unit": "1",
+            "places": 0,
+            "scope": {
+              "cohort": "/cohort_id",
+              "target": "/target_id",
+              "capability": "/produced_by/capability"
+            }
+          }
+        }
+      },
+      {
+        "name": "upstream-run.log",
+        "kind": "file:upstream_log",
+        "required": true,
+        "nature": "observed",
+        "source_roles": [
+          "structure"
+        ]
+      }
+    ],
+    "limitations": "Needs a CUDA device: the upstream requires an NVIDIA GPU and its CPU path is not supported, measured as a Lightning MisconfigurationException when the device is hidden. Needs the station's CCD mirror mount, because biotite's bundled dictionary cannot be deserialised in this environment. Measured runtime was 74 seconds WARM for one replicate against a 51-residue target, 16 of them sampling; a cold Job exceeded 900 seconds paging in the checkpoint and the imports, so the reservation is the station's 1200-second GPU ceiling and a campaign of several designs does not fit one Job. Refuses outright when none of the requested hotspots is present in the target chain. torch's DataLoader talks to its workers over Unix domain sockets bounded by sun_path at 108 bytes and derives that path from TMPDIR, so a Job's long staging directory kills the workers at startup with OSError: AF_UNIX path too long; the DataLoader then retries until something kills it, which cost two earlier Jobs 914 and 1218 seconds recorded only as a wall-clock kill. The method gives the child a short TMPDIR and refuses if it cannot get one under 70 characters."
+  }
+}

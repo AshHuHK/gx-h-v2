@@ -9,7 +9,7 @@ import sys
 from ..domain import machines
 from ..native_release import native_state, ReleaseStateError
 from ..persistence import store
-from . import operator, workspace
+from . import operator, profiles, workspace
 
 
 def add_command(commands):
@@ -24,6 +24,10 @@ def add_command(commands):
     question.add_argument("--task-card", type=Path, help="Read the question, acceptance and stopping criteria from JSON")
     parser.add_argument("--goal-config", type=Path, help="Resource bounds, allowed research methods and materials")
     parser.add_argument("--research-effort", choices=("quick", "medium", "deep"))
+    parser.add_argument("--brain-mode", choices=profiles.BRAIN_MODES, default=None,
+                        help="Select brain pool mode (oauth, kimi, or mode-a)")
+    parser.add_argument("--model-profile", type=Path, default=None,
+                        help="Optional JSON model profile override")
     parser.add_argument("--timeout", type=float, default=math.inf, help="Optional drive time in seconds")
     parser.set_defaults(input=None, capability=None)
 
@@ -53,6 +57,10 @@ def command(args, directory):
         parts.extend(["--goal-config", str(args.goal_config.resolve())])
     if args.research_effort:
         parts.extend(["--research-effort", args.research_effort])
+    if getattr(args, "brain_mode", None):
+        parts.extend(["--brain-mode", args.brain_mode])
+    if getattr(args, "model_profile", None):
+        parts.extend(["--model-profile", str(args.model_profile.resolve())])
     if math.isfinite(args.timeout):
         parts.extend(["--timeout", str(args.timeout)])
     return shlex.join(parts)
@@ -104,14 +112,16 @@ def _read_task_card(args):
 
 
 def execute(args, directory):
-    from . import cli, research_report
+    from . import cli, codex_runtime, research_report
     task_card = None
     if getattr(args, "task_card", None):
         args.goal, task_card = _read_task_card(args)
     elif args.goal_file:
         args.goal = args.goal_file.read_text(encoding="utf-8")
     rid = getattr(args, "run_id", None)
-    if rid and any((args.goal, args.goal_config, args.research_effort)):
+    brain_mode = getattr(args, "brain_mode", None)
+    model_profile = getattr(args, "model_profile", None)
+    if rid and any((args.goal, args.goal_config, args.research_effort, brain_mode, model_profile)):
         raise ValueError("Use --run-id alone to resume the saved study")
     if not rid and not args.goal:
         raise ValueError("Supply --goal, --goal-file or --task-card for a named study")
@@ -120,7 +130,11 @@ def execute(args, directory):
         spec["task_card"] = task_card
     resume_command = command(args, directory)
     try:
-        with native_state(directory), closing(store.open_store(directory/"gx.db")) as conn:
+        with profiles.selection_scope(
+            brain_mode=brain_mode,
+            model_profile=model_profile,
+            state_dir=directory,
+        ), native_state(directory), closing(store.open_store(directory/"gx.db")) as conn:
             previous = workspace.find_run(conn, run_key=args.run_key, run_id=rid)
             if rid:
                 spec = store.loads(previous, "inputs_json")["inputs"]["p0_spec"]
@@ -135,6 +149,8 @@ def execute(args, directory):
                 status = {"run_id":previous["run_id"], "status":previous["status"], "goal_status":"CLOSED"}
                 action = "export_closed"
             else:
+                # A missing host must not admit a new Run or unpause an existing one.
+                codex_runtime.resolve()
                 status = (cli.snapshot(conn, previous["run_id"]) if previous else
                           cli.start(conn, directory, spec, run_key=args.run_key))
                 rid = status["run_id"]

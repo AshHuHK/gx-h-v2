@@ -152,8 +152,10 @@ def commit(conn, plan):
                 raise BudgetExceeded("Branch worker_tasks allowance is exhausted",
                                      details={"branch_id": branch_id, "limit": limits["worker_tasks"]})
         account = conn.execute("SELECT budget_ref FROM runs WHERE run_id=?", (run_id,)).fetchone()[0]
+        from . import seat_routing
+        seat_spec = seat_routing.resolve_and_persist_scope_seat(conn, run_id, scoped["scope"])
         tid = v6_goal.persist_brief(conn, run_id, scoped["scope"], scoped, head, goal["goal_version"],
-                                   plan.key, plan.cursor, account)
+                                   plan.key, plan.cursor, account, seat_spec=seat_spec)
         charge = seams.charge_worker_task(conn, budget_ref=account, task_id=tid, actor=identity["thread_id"])
         ref = conn.execute("SELECT context_ref FROM v6_decision_tasks WHERE task_id=?", (tid,)).fetchone()[0]
         answer = dict(run_id=run_id, scope=scoped["scope"], branch_id=branch_id, task_id=tid, context_ref=ref,

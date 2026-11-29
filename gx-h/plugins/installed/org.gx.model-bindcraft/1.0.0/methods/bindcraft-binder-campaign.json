@@ -1,0 +1,131 @@
+{
+  "entry_script": "job-scripts/bindcraft_campaign.py",
+  "manifest": {
+    "capability_id": "bindcraft-binder-campaign",
+    "version": "1",
+    "kind": "SCIENTIFIC_TOOL",
+    "env_id": "BindCraft",
+    "entry": {
+      "argv_template": [
+        "{env.python}",
+        "-I",
+        "-B",
+        "{entry_script}",
+        "--structure",
+        "{in.structure}",
+        "--target-spec",
+        "{in.target_spec}",
+        "--bindcraft",
+        "{data.0}",
+        "--library-path",
+        "{data.1}",
+        "--preset",
+        "{param.preset}",
+        "--filter-set",
+        "{param.filter_set}",
+        "--binder-length-min",
+        "{param.binder_length_min}",
+        "--binder-length-max",
+        "{param.binder_length_max}",
+        "--number-of-final-designs",
+        "{param.number_of_final_designs}",
+        "--max-trajectories",
+        "{param.max_trajectories}",
+        "--out",
+        "{out.dir}"
+      ]
+    },
+    "parameter_defaults": {
+      "preset": "default_4stage_multimer",
+      "filter_set": "default",
+      "binder_length_min": 65,
+      "binder_length_max": 150,
+      "number_of_final_designs": 1,
+      "max_trajectories": 2
+    },
+    "method_card": {
+      "family": "binder_interface_design",
+      "objective": "Given a target structure and a specification naming its chain and interface hotspots, run BindCraft's end-to-end campaign -- AF2 hallucination, ProteinMPNN resequencing, AF2 revalidation and Rosetta filtering -- and report what the campaign actually reached.",
+      "mechanism": "Drives upstream's bindcraft.py unchanged, with the target and advanced settings generated from the TargetSpec. Hotspots are passed in the comma-separated residue form BindCraft reads, in author numbering; that string carries no chain, so a hotspot naming a chain other than the target is refused rather than silently applied to the target. Three upstream switches are forced off: save_design_animations renders the trajectory to MP4 through ffmpeg inside binder_hallucination and a failure there propagates and ends an otherwise healthy campaign, measured as a run that died at colabdesign_utils.py:229 after its structure had already been produced. Needs a CUDA device under the generative_protein_design GPU scope, and the libgfortran directory DAlphaBall.gcc links.",
+      "estimator": "Four separate counts rather than one verdict: trajectories_attempted summed across Trajectory/Relaxed, Clashing, LowConfidence and Unrelaxed; trajectories_relaxed; mpnn_designs from mpnn_design_stats.csv; and accepted from the Accepted directory. A campaign that ran and accepted nothing is reported as such, neither as an error nor as a success. An accepted design is BindCraft's verdict under its own filters, not an orthogonal check.",
+      "training_data_lineage": "No model is trained here. AF2 parameters ship in the BindCraft repository's params directory; ProteinMPNN weights ship inside colabdesign. Rosetta's energy and BindCraft's filter sets are upstream's.",
+      "applicable_domain": {
+        "target": {
+          "accepts": "Protein targets with a named chain and hotspots. BindCraft has no bound on attempts: max_trajectories reads like one, but generic_utils.check_n_trajectories counts PDBs in Trajectory/Relaxed, so it bounds successful trajectories and a configuration that produces none never increments it. Measured on this host: with max_trajectories 1 and 20 soft iterations, fourteen trajectories ran, every one triaged as clashing or low-confidence, and the run ended only on the wall clock at about two minutes per trajectory. Upstream's default preset uses 75 soft iterations and a campaign to one accepted design is hours. The Job's wall budget is therefore the real bound, and the method reports which bound stopped it.",
+          "randomness": {
+            "mode": "unseeded",
+            "why": "BindCraft draws a fresh random seed and a fresh binder length per trajectory, so a campaign is not reproducible trajectory for trajectory."
+          }
+        }
+      }
+    },
+    "source": {
+      "path": "{harness}/plugins/installed/org.gx.model-bindcraft/1.0.0/job-scripts/bindcraft_campaign.py",
+      "sha256": "bc215f87a1955a5dd3a4a35022d1ba1bfec1286b84e382e0d5b6b6ed7bcd8794"
+    },
+    "licence": "GX release source. BindCraft, colabdesign, ProteinMPNN and PyRosetta are runtime dependencies used through their own entrypoints.",
+    "licence_basis": "BindCraft is distributed by the Correia laboratory under the MIT License. AlphaFold2 parameters are under CC BY 4.0 for non-commercial use as distributed by DeepMind. ProteinMPNN is MIT. PyRosetta requires a University of Washington licence for commercial use; this station uses the environment already provisioned for it.",
+    "resources": {
+      "cpu_threads": 4,
+      "wall_seconds": 1080,
+      "memory_mib": 32768,
+      "gpu": {
+        "scope": "generative_protein_design",
+        "memory_mib": 16384
+      }
+    },
+    "weights": [],
+    "required_data": [
+      "{harness}/var/science-code/bindcraft",
+      "{harness}/var/science-lib/gfortran"
+    ],
+    "outputs": [
+      {
+        "name": "candidate-cohort.json",
+        "kind": "file:gx_candidate_cohort",
+        "required": true,
+        "nature": "model_prediction",
+        "source_roles": [
+          "structure",
+          "target_spec"
+        ],
+        "metric_specs": {
+          "trajectories_attempted": {
+            "reader": "json/1",
+            "op": "integer/1",
+            "pointer": "/denominators/trajectories_attempted",
+            "unit": "1",
+            "places": 0,
+            "scope": {
+              "cohort": "/cohort_id",
+              "target": "/target_id",
+              "capability": "/produced_by/capability"
+            }
+          },
+          "accepted_designs": {
+            "reader": "json/1",
+            "op": "integer/1",
+            "pointer": "/denominators/accepted",
+            "unit": "1",
+            "places": 0,
+            "scope": {
+              "cohort": "/cohort_id",
+              "target": "/target_id",
+              "capability": "/produced_by/capability"
+            }
+          }
+        }
+      },
+      {
+        "name": "upstream-run.log",
+        "kind": "file:upstream_log",
+        "required": true,
+        "nature": "observed",
+        "source_roles": [
+          "structure"
+        ]
+      }
+    ],
+    "limitations": "Needs a CUDA device and the libgfortran directory for DAlphaBall. The campaign has no internal bound on attempts, so the Job's wall clock stops it and a timeout with nothing accepted is a reported outcome rather than a failure. Yield depends on iteration counts: below upstream's defaults, trajectories are triaged as clashing or low-confidence and nothing reaches the filters. Seeds and binder lengths are drawn fresh per trajectory, so a campaign is not reproducible trajectory for trajectory. torch's DataLoader talks to its workers over Unix domain sockets bounded by sun_path at 108 bytes and derives that path from TMPDIR, so a Job's long staging directory kills them at startup with OSError: AF_UNIX path too long and the DataLoader then retries until something kills it. The method gives the child a short TMPDIR and refuses if it cannot get one under 70 characters."
+  }
+}

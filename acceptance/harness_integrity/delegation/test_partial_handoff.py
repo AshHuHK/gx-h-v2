@@ -3,7 +3,6 @@ from contextlib import closing
 import json
 import os
 from pathlib import Path
-import shutil
 import sqlite3
 import subprocess
 import sys
@@ -119,8 +118,7 @@ class PartialHandoff(unittest.TestCase):
             work = Path(self.enterContext(tempfile.TemporaryDirectory()))
         state = work / 'state'
         peer = self.enterContext(local_responses.responses(respond))
-        binary = os.environ.get('GX_P0_CODEX') or shutil.which('codex')
-        env = local_responses.environment(work, peer, binary)
+        env = local_responses.environment(work, peer)
         grid, note = work/'grid.json', work/'manual.txt'
         grid.write_text(json.dumps({'synthetic':True,'fixture_version':'1','method_id':'fixture-grid','method_version':'1',
                                     'candidates':[{'candidate_id':'two','x':2}]}))

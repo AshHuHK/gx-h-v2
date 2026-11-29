@@ -14,7 +14,7 @@
 .venv/bin/python -B acceptance/harness_refactor/field/run.py b ../harness-refactor-live --timeout 1200
 ```
 
-精簡發行可將環境變數 `GX_P0_CODEX` 指到機器上已安裝的官方可執行檔。啟動器會先依本版 `release-assets/lock.json` 核對 SHA-256。完整發行預設使用內附的官方二進位。
+啟動器依本版 `release-assets/lock.json` 核對已安裝的官方 Codex。水文研究的獨立部署從同一發行複製該套件。[離線安裝步驟](../../../RELEASE.md)
 
 每條命令以穩定鍵找到原 Goal。若達到單段 Driver 時限而研究仍開放，用同一條命令續跑。已封存的研究可從 `research --run-id` 重導報告。B 使用 `message --successor` 從 A 的封存決定開立後繼，兩個日期窗的原始回應與派工分開保留。
 

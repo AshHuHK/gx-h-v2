@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import selectors
 import tempfile
 import time
 import uuid
@@ -22,7 +23,7 @@ from ..scheduling import dispatch as scheduler, snapshot
 from ..teams import recovery
 from ..teams.service import TeamService, default_lease_seconds
 from . import compute
-from . import harness_policy, profiles, research_closeout, v6_native, v62_native, v621_policy
+from . import harness_policy, pools, profiles, research_closeout, seat_routing, v6_native, v62_native, v621_policy
 from ..orchestration.service import hooks_for_run
 from . import activity, terminal_products, waits
 
@@ -105,6 +106,23 @@ def _artifact_refs(value):
             yield from _artifact_refs(item)
 
 
+def _seat_rule_entries(value):
+    if isinstance(value, dict):
+        prov = value.get("model_provider") or value.get("provider")
+        pool = value.get("pool_id")
+        model = value.get("model")
+        effort = value.get("reasoning_effort") or value.get("effort")
+        if isinstance(prov, str) and prov:
+            yield prov, pool, model, effort
+        for child in value.values():
+            if isinstance(child, (dict, list)):
+                yield from _seat_rule_entries(child)
+    elif isinstance(value, list):
+        for child in value:
+            if isinstance(child, (dict, list)):
+                yield from _seat_rule_entries(child)
+
+
 class Roots:
     def __init__(self, conn, *, run_id, cwd, argv=None, env=None, token_budget=None,
                  worker_tools=(), worker_call=None, worker_prepare=None, main_tools=(), main_call=None):
@@ -125,7 +143,12 @@ class Roots:
         self._extension_tools = {spec["name"] for spec in worker_tools}
         self._plugin_tools = getattr(worker_call, "plugin_names", frozenset())
         self.client = None
+        self.clients = {}
         self.disabled_mcp = {}
+        self._disabled_mcp_by_pool = {}
+        self._product_tool_config_by_pool = {}
+        self._pool_account_provider = {}
+        self._provider_pools = {}
         self.loaded = set()
         self._meter_only = set()
         self.active_turns = {}
@@ -140,73 +163,279 @@ class Roots:
         self.heartbeats = activity.Heartbeats(self)
         self.account_provider = "openai"
 
+    def pool_for_provider(self, provider):
+        if provider and provider in self._provider_pools:
+            return self._provider_pools[provider]
+        return pools.pool_for_provider(provider)
+
+    def _pool_for_row(self, row):
+        if row is not None:
+            keys = row.keys() if hasattr(row, "keys") else ()
+            if "pool_id" in keys and row["pool_id"]:
+                return row["pool_id"]
+            if "provider" in keys and row["provider"]:
+                return self.pool_for_provider(row["provider"])
+        if pools.OAUTH_POOL in self.clients:
+            return pools.OAUTH_POOL
+        if self.clients:
+            return next(iter(self.clients))
+        return pools.OAUTH_POOL
+
+    def pool_for_thread(self, thread_id):
+        if not thread_id:
+            return None
+        has_cols = seat_routing.roots_has_pool_columns(self.conn)
+        select_cols = "pool_id,provider" if has_cols else "NULL AS pool_id,provider"
+        row = self.conn.execute(
+            f"SELECT {select_cols} FROM p0_roots WHERE thread_id=? AND run_id=?",
+            (thread_id, self.run_id),
+        ).fetchone()
+        if row:
+            return row["pool_id"] or (self.pool_for_provider(row["provider"]) if row["provider"] else None)
+        child_cols = "r.pool_id,r.provider" if has_cols else "NULL AS pool_id,r.provider"
+        child = self.conn.execute(
+            f"SELECT {child_cols} FROM p0_native_child_meters m "
+            "JOIN p0_roots r ON r.run_id=m.run_id AND r.thread_id=m.root_id "
+            "WHERE m.run_id=? AND m.child_id=?",
+            (self.run_id, thread_id),
+        ).fetchone()
+        if child:
+            return child["pool_id"] or (self.pool_for_provider(child["provider"]) if child["provider"] else None)
+        pending = self._pending_child_reads.get(thread_id)
+        if isinstance(pending, tuple) and len(pending) == 2 and pending[1]:
+            return pending[1]
+        return None
+
+    def _client_for(self, *, pool_id=None, provider=None, thread_id=None, row=None, params=None):
+        if not self.clients:
+            return self.client
+        resolved = pool_id
+        if resolved is None and row is not None:
+            resolved = self._pool_for_row(row)
+        if resolved is None and provider is not None:
+            resolved = self.pool_for_provider(provider)
+        if resolved is None and thread_id is not None:
+            resolved = self.pool_for_thread(thread_id)
+        if resolved is None and isinstance(params, dict):
+            tid = params.get("threadId")
+            if isinstance(tid, str) and tid:
+                resolved = self.pool_for_thread(tid)
+            elif isinstance(params.get("modelProvider"), str) and params["modelProvider"]:
+                resolved = self.pool_for_provider(params["modelProvider"])
+        if resolved is not None and resolved in self.clients:
+            return self.clients[resolved]
+        if len(self.clients) == 1:
+            return next(iter(self.clients.values()))
+        if resolved is not None:
+            raise ScopeDenied(f"No Codex App Server client is open for pool {resolved}")
+        return self.client
+
+    @property
+    def read_fds(self):
+        fds = []
+        seen = set()
+        clients = tuple(self.clients.values()) if self.clients else ((self.client,) if self.client else ())
+        for client in clients:
+            transport = getattr(client, "transport", None)
+            for fd in getattr(transport, "read_fds", ()):
+                if fd not in seen:
+                    seen.add(fd)
+                    fds.append(fd)
+        return tuple(fds)
+
+    def _close_all_clients(self):
+        seen = set()
+        first_err = None
+        for client in (*self.clients.values(), self.client):
+            if client is not None and id(client) not in seen:
+                seen.add(id(client))
+                try:
+                    client.close()
+                except Exception as err:
+                    if first_err is None:
+                        first_err = err
+        self.clients.clear()
+        self.client = None
+        return first_err
+
     def __enter__(self):
-        from .profiles import CODEX_VERSION, clash_env
+        from .profiles import CODEX_VERSION, app_server_argv, clash_env
         provider = host_policy.p0_provider_for_run(self.run)
         selection = json.loads(self.run["host_json"] or "{}").get("policy_selection", {})
         document = json.loads(self.run["agent_policy_json"] or "{}")
         routes = document.get("p0_role_profiles", {})
-        providers = {route["provider"] for route in routes.values()} or {provider}
-        if selection.get("test_mode") and len(providers) == 1:
-            self.account_provider = next(iter(providers))
-        env = clash_env(native_http=True)
-        if self.env is not None:
-            proxy = {key:value for key,value in env.items() if key.lower() in
-                     ("http_proxy","https_proxy","all_proxy","no_proxy")}
-            env = {**self.env,**proxy}
-        if self.argv is None:
-            from .profiles import app_server_argv
-            argv = app_server_argv(test_mode=selection.get("test_mode"), provider=selection.get("model_provider"))
+        seat_rules = document.get("p0_seat_rules", {})
+
+        providers_by_pool = {}
+        catalog_checks = []
+
+        def register_provider(name, explicit_pool=None, model=None, effort=None):
+            if not name:
+                return
+            pid = explicit_pool or pools.pool_for_provider(name)
+            providers_by_pool.setdefault(pid, set()).add(name)
+            self._provider_pools[name] = pid
+            if model and effort:
+                check = (name, model, effort)
+                if check not in catalog_checks:
+                    catalog_checks.append(check)
+
+        for route in routes.values():
+            register_provider(
+                route.get("provider"),
+                route.get("pool_id"),
+                model=route.get("model"),
+                effort=route.get("effort"),
+            )
+        for prov, rule_pool, model, effort in _seat_rule_entries(seat_rules):
+            register_provider(prov, rule_pool, model=model, effort=effort)
+        if seat_routing._has_table(self.conn, "p0_task_seats"):
+            for row in self.conn.execute(
+                "SELECT DISTINCT pool_id,model_provider,model,reasoning_effort FROM p0_task_seats WHERE run_id=?",
+                (self.run_id,),
+            ):
+                register_provider(row["model_provider"], row["pool_id"], row["model"], row["reasoning_effort"])
+        if seat_routing._has_table(self.conn, "p0_scope_seats"):
+            for row in self.conn.execute(
+                "SELECT DISTINCT pool_id,model_provider,model,reasoning_effort FROM p0_scope_seats WHERE run_id=?",
+                (self.run_id,),
+            ):
+                register_provider(row["model_provider"], row["pool_id"], row["model"], row["reasoning_effort"])
+        has_pool_cols = seat_routing.roots_has_pool_columns(self.conn)
+        root_sql = (
+            "SELECT DISTINCT provider,pool_id FROM p0_roots WHERE run_id=? AND provider IS NOT NULL"
+            if has_pool_cols else
+            "SELECT DISTINCT provider,NULL AS pool_id FROM p0_roots WHERE run_id=? AND provider IS NOT NULL"
+        )
+        for row in self.conn.execute(root_sql, (self.run_id,)):
+            register_provider(row["provider"], row["pool_id"])
+        if not providers_by_pool:
+            register_provider(provider)
+
+        all_providers = {name for names in providers_by_pool.values() for name in names}
+        if selection.get("test_mode") and len(all_providers) == 1:
+            self.account_provider = next(iter(all_providers))
+        elif "openai" in all_providers:
+            self.account_provider = "openai"
         else:
-            argv = self.argv
-        self.client = AppServerClient(argv, cwd=str(self.cwd), env=env, on_notification=self._observe,
-                                      on_server_request=self._callback, default_timeout=60)
+            self.account_provider = sorted(all_providers)[0]
+
+        base_env = clash_env(native_http=True)
+        if self.env is not None:
+            proxy = {key: value for key, value in base_env.items() if key.lower() in
+                     ("http_proxy", "https_proxy", "all_proxy", "no_proxy")}
+            base_env = {**self.env, **proxy}
+
+        ordered_pools = sorted(providers_by_pool, key=lambda pid: (pid != pools.OAUTH_POOL, pid))
+        endpoints = selection.get("test_endpoints", {provider: selection.get("test_base_url")})
+        state_dir = profiles.active_state_dir() or (self.cwd.parent if self.cwd.name == "threads" else self.cwd)
         try:
-            self.client.start()
-            initialized = self._request("initialize", {"clientInfo":{"name":"gx_p0","version":"1"},
-                                        "capabilities":{"experimentalApi":True,
-                                                        "optOutNotificationMethods":list(activity.OPT_OUT)}})
-            # The official initialize user agent begins with originator/CARGO_PKG_VERSION.
-            version = initialized.get("userAgent","").partition(" (")[0].rsplit("/",1)[-1]
-            if version != CODEX_VERSION:
-                raise ScopeDenied(f"GX requires official Codex App Server {CODEX_VERSION}")
-            self.client.notify("initialized", {})
-            if "openai" in providers:
-                account = self._request("account/read",{"refreshToken":False}).get("account") or {}
-                if account.get("type") != "chatgpt":
-                    raise ScopeDenied("Use the selected deployment's ChatGPT OAuth login for the OpenAI provider")
-                del account
-            # Retain only the literal server names needed to close inherited MCP write paths.
-            # Raw effective configuration can contain credentials and never enters GX or a prompt.
-            effective = self._request("config/read",{"cwd":str(self.cwd),"includeLayers":False})["config"]
-            self.disabled_mcp = {name:{"enabled":False} for name in effective.get("mcp_servers",{})}
-            if self.terminal_products:
-                self._product_tool_config = terminal_products.direct_tool_config(effective)
-            endpoints = selection.get("test_endpoints", {provider: selection.get("test_base_url")})
-            for name in sorted(providers):
-                url = profiles.provider_endpoint(name, effective, test_mode=selection.get("test_mode"), environ=env)
-                if endpoints.get(name) and url != endpoints[name]:
-                    raise ScopeDenied("the official host resolved a different loopback provider endpoint")
-                if document.get("p0_check_catalog"):
-                    catalog = profiles.model_catalog(self.client, name)
-                    for route in routes.values():
-                        if route["provider"] == name:
-                            profiles.require_catalog_entry(catalog, name, route["model"], route["effort"])
+            for pool_id in ordered_pools:
+                pool_providers = providers_by_pool[pool_id]
+                pool_model = next(
+                    (model for prov, model, _ in catalog_checks if prov in pool_providers and model),
+                    None,
+                )
+                pool_env_kwargs = {"state_dir": state_dir, "test_mode": bool(selection.get("test_mode"))}
+                if (pool_id == pools.KIMI_POOL and pool_model
+                        and pool_model not in getattr(pools, "_DEFAULT_KIMI_MODELS", ())):
+                    pool_env_kwargs["model"] = pool_model
+                p_env = pools.pool_env(pool_id, base_env, **pool_env_kwargs)
+                if self.argv is not None and len(ordered_pools) == 1:
+                    argv = self.argv
+                else:
+                    if selection.get("model_provider") in pool_providers:
+                        default_provider = selection["model_provider"]
+                    elif "openai" in pool_providers:
+                        default_provider = "openai"
+                    else:
+                        default_provider = sorted(pool_providers)[0]
+                    argv = app_server_argv(test_mode=selection.get("test_mode"), provider=default_provider)
+                if selection.get("test_mode") and len(pool_providers) == 1:
+                    self._pool_account_provider[pool_id] = next(iter(pool_providers))
+                elif "openai" in pool_providers:
+                    self._pool_account_provider[pool_id] = "openai"
+                else:
+                    self._pool_account_provider[pool_id] = sorted(pool_providers)[0]
+
+                client = AppServerClient(
+                    argv,
+                    cwd=str(self.cwd),
+                    env=p_env,
+                    on_notification=lambda msg, pid=pool_id: self._observe(msg, pool_id=pid),
+                    on_server_request=lambda msg, pid=pool_id: self._callback(msg, pool_id=pid),
+                    default_timeout=60,
+                )
+                self.clients[pool_id] = client
+                if self.client is None or pool_id == pools.OAUTH_POOL:
+                    self.client = client
+                client.start()
+                initialized = self._request(
+                    "initialize",
+                    {"clientInfo": {"name": "gx_p0", "version": "1"},
+                     "capabilities": {"experimentalApi": True,
+                                      "optOutNotificationMethods": list(activity.OPT_OUT)}},
+                    pool_id=pool_id,
+                )
+                # The official initialize user agent begins with originator/CARGO_PKG_VERSION.
+                version = initialized.get("userAgent", "").partition(" (")[0].rsplit("/", 1)[-1]
+                if version != CODEX_VERSION:
+                    raise ScopeDenied(f"GX requires official Codex App Server {CODEX_VERSION}")
+                client.notify("initialized", {})
+                if "openai" in pool_providers:
+                    account = self._request("account/read", {"refreshToken": False}, pool_id=pool_id).get("account") or {}
+                    if account.get("type") != "chatgpt":
+                        raise ScopeDenied("Use the selected deployment's ChatGPT OAuth login for the OpenAI provider")
+                    del account
+                # Retain only the literal server names needed to close inherited MCP write paths.
+                # Raw effective configuration can contain credentials and never enters GX or a prompt.
+                effective = self._request(
+                    "config/read", {"cwd": str(self.cwd), "includeLayers": False}, pool_id=pool_id
+                )["config"]
+                disabled = {name: {"enabled": False} for name in effective.get("mcp_servers", {})}
+                self._disabled_mcp_by_pool[pool_id] = disabled
+                if self.client is client:
+                    self.disabled_mcp = disabled
+                if self.terminal_products:
+                    ptc = terminal_products.direct_tool_config(effective)
+                    self._product_tool_config_by_pool[pool_id] = ptc
+                    if self.client is client:
+                        self._product_tool_config = ptc
+                for name in sorted(pool_providers):
+                    url = profiles.provider_endpoint(name, effective, test_mode=selection.get("test_mode"), environ=p_env)
+                    if endpoints.get(name) and url != endpoints[name]:
+                        raise ScopeDenied("the official host resolved a different loopback provider endpoint")
+                    if document.get("p0_check_catalog"):
+                        catalog = profiles.model_catalog(client, name)
+                        for prov, model, effort in catalog_checks:
+                            if prov == name:
+                                profiles.require_catalog_entry(catalog, name, model, effort)
         except BaseException:
-            self.client.close()
+            self._close_all_clients()
             raise
         return self
 
     def __exit__(self, *exc):
-        if self.client:
-            self.client.close()
+        first_err = self._close_all_clients()
+        if first_err is not None and not exc[0]:
+            raise first_err
 
-    def _request(self, method, params, *, timeout=None):
+    def _request(self, method, params, *, timeout=None, pool_id=None):
         if self.conn.in_transaction:
             raise RuntimeError("commit GX before an external RPC")
+        client = self._client_for(pool_id=pool_id, params=params)
         if timeout is not None:
-            return self.client.request(method, params, timeout=timeout)
-        return self.client.request(method, params)
+            return client.request(method, params, timeout=timeout)
+        return client.request(method, params)
+
+    def _request_pool(self, pool_id, method, params, *, timeout=None):
+        if pool_id is not None and self.clients:
+            if timeout is not None:
+                return self._request(method, params, timeout=timeout, pool_id=pool_id)
+            return self._request(method, params, pool_id=pool_id)
+        if timeout is not None:
+            return self._request(method, params, timeout=timeout)
+        return self._request(method, params)
 
     def _binding(self, thread_id):
         row = self.conn.execute("SELECT * FROM p0_roots WHERE thread_id=? AND run_id=? AND state<>'archived_main'",
@@ -218,27 +447,36 @@ class Roots:
                                 (root_key, self.run_id)).fetchone()
         return dict(row) if row else None
 
-    def _observe(self, received):
+    def _observe(self, received, *, pool_id=None):
         msg = received.message
         method, p = msg["method"], msg.get("params", {})
         if method == "account/rateLimits/updated":
-            activity.account_update(self.conn, self.account_provider, p.get("rateLimits"))
+            acc_provider = self._pool_account_provider.get(pool_id, self.account_provider)
+            activity.account_update(self.conn, acc_provider, p.get("rateLimits"))
             return
-        self.delivery.observe_descendant(method,p)
         thread = p.get("threadId")
+        if pool_id is not None and thread:
+            sender_pool = self.pool_for_thread(thread)
+            if sender_pool is not None and sender_pool != pool_id:
+                return
+        self.delivery.observe_descendant(method,p)
         if method == "thread/started":
             item = p["thread"]
             row = self.conn.execute("SELECT * FROM p0_roots WHERE run_id=? AND cwd=? AND state='creating'",
                                     (self.run_id, item.get("cwd"))).fetchone()
             if row and self._matches(dict(row), item):
-                self._bind(dict(row), item)
+                if pool_id is None or self._pool_for_row(row) == pool_id:
+                    self._bind(dict(row), item)
         if not thread:
             return
-        if not self._binding(thread):
+        bound = self._binding(thread)
+        if not bound:
             if method == "turn/started" and self._child_meter(thread):
                 self._child_turns[thread] = p["turn"]["id"]
             elif method == "turn/completed" and self._child_turns.get(thread) == p["turn"]["id"]:
                 self._child_turns.pop(thread)
+            return
+        if pool_id is not None and self._pool_for_row(bound) != pool_id:
             return
         if method == "turn/started":
             self.active_turns[thread] = p["turn"]["id"]
@@ -294,8 +532,51 @@ class Roots:
         if self._pending_child_reads:
             self._verify_child_reads()
         self._flush_goals()
-        seconds = max(seconds,0.001)
-        event = self.client.run_until(lambda _: True, timeout=max(1, seconds+1), poll_interval=seconds)
+        seconds = max(seconds, 0.001)
+        if len(self.clients) <= 1:
+            client = next(iter(self.clients.values())) if self.clients else self.client
+            event = client.run_until(lambda _: True, timeout=max(1, seconds + 1), poll_interval=seconds)
+        else:
+            event = False
+            # Drain any already-buffered events across all pools first so neither pool starves.
+            for client in tuple(self.clients.values()):
+                if getattr(client, "_closed", False):
+                    continue
+                transport = getattr(client, "transport", None)
+                has_buffered = bool(getattr(client, "_events", None)) or bool(getattr(transport, "_stdout", None))
+                if has_buffered:
+                    if client.run_until(lambda _: True, timeout=max(1, seconds + 1), poll_interval=0.001):
+                        event = True
+            if not event:
+                sel = selectors.DefaultSelector()
+                registered = 0
+                ready_clients = []
+                try:
+                    for pool_id, client in self.clients.items():
+                        if getattr(client, "_closed", False):
+                            continue
+                        transport = getattr(client, "transport", None)
+                        for fd in getattr(transport, "read_fds", ()):
+                            try:
+                                sel.register(fd, selectors.EVENT_READ, (pool_id, client))
+                                registered += 1
+                            except (KeyError, ValueError, OSError):
+                                continue
+                    if registered:
+                        seen_pools = set()
+                        for key, _ in sel.select(timeout=seconds):
+                            pid, client = key.data
+                            if pid not in seen_pools:
+                                seen_pools.add(pid)
+                                ready_clients.append(client)
+                    else:
+                        ready_clients = [c for c in self.clients.values() if not getattr(c, "_closed", False)]
+                finally:
+                    sel.close()
+                per_client = max(0.001, min(seconds, 0.02))
+                for client in ready_clients:
+                    if client.run_until(lambda _: True, timeout=max(1, seconds + 1), poll_interval=per_client):
+                        event = True
         if self.terminal_products:
             self.terminal_products.flush()
         self._verify_child_reads()
@@ -310,14 +591,18 @@ class Roots:
         """Recover missed native notifications after replying to the callback and releasing SQLite."""
         pending, self._pending_child_reads = self._pending_child_reads, {}
         requested = {}
-        for child_id in pending:
+        pools_by_child = {}
+        for child_id, entry in pending.items():
+            turn, child_pool = entry if isinstance(entry, tuple) else (entry, None)
+            pid = child_pool or self.pool_for_thread(child_id)
+            pools_by_child[child_id] = (turn, pid)
             if self._child_meter(child_id):
                 requested[child_id] = None
                 continue
             # A reconnect can miss the spawn. Recover the parent's own activity;
             # caller arguments never establish this side of the link.
             try:
-                thread = self._request("thread/read", {"threadId": child_id})["thread"]
+                thread = self._request_pool(pid, "thread/read", {"threadId": child_id})["thread"]
                 parent_id = thread.get("parentThreadId")
                 if (thread.get("id") == child_id and thread.get("forkedFromId")
                         and isinstance(thread.get("source"), str)):
@@ -327,22 +612,28 @@ class Roots:
                         or parent_id == child_id or thread.get("sessionId") not in (parent_id, child_id)
                         or thread.get("forkedFromId") not in (None, parent_id)):
                     continue
-                require_binding(self.conn, self.run_id, parent_id)
-                items = self.delivery._pages("thread/items/list", {"threadId": parent_id,
-                                             "sortDirection": "desc", "limit": 32})
-                for entry in items:
-                    item = entry["item"]
+                parent_row = require_binding(self.conn, self.run_id, parent_id)
+                # Enforce intra-pool native subagent isolation.
+                if pid is not None and self._pool_for_row(parent_row) != pid:
+                    continue
+                items = self.delivery._pages(
+                    "thread/items/list",
+                    {"threadId": parent_id, "sortDirection": "desc", "limit": 32},
+                    pool_id=pid,
+                )
+                for entry_item in items:
+                    item = entry_item["item"]
                     if (item.get("type") == "subAgentActivity" and item.get("kind") == "started"
                             and item.get("agentThreadId") == child_id):
                         self.delivery.observe_descendant("item/completed", {
-                            "threadId": parent_id, "turnId": entry["turnId"], "item": item})
+                            "threadId": parent_id, "turnId": entry_item["turnId"], "item": item})
                         requested[child_id] = thread
                         break
             except (AppServerResponseError, GxError):
                 continue
         self.delivery.verify_descendants(requested=requested)
         for child_id in requested:
-            turn = pending[child_id]
+            turn, pid = pools_by_child[child_id]
             if self._child_turns.get(child_id) == turn:
                 continue
             meter = self._child_meter(child_id)
@@ -351,8 +642,11 @@ class Roots:
             # A restart can also hide turn/started. An old nonterminal meter
             # alone cannot establish that the child turn is active now.
             try:
-                page = self._request("thread/turns/list", {"threadId": child_id, "sortDirection": "desc",
-                                     "itemsView": "notLoaded", "limit": 1})
+                page = self._request_pool(
+                    pid,
+                    "thread/turns/list",
+                    {"threadId": child_id, "sortDirection": "desc", "itemsView": "notLoaded", "limit": 1},
+                )
             except AppServerResponseError:
                 continue
             active = next((t for t in page["data"] if t["id"] == turn and t["status"] == "inProgress"), None)
@@ -369,9 +663,17 @@ class Roots:
     def _new_row(self, *, task=None, lease=None, attempt=None):
         key = str(uuid.uuid4())
         rootdir = Path(tempfile.gettempdir()) / f"gx-p0-codex-{os.getuid()}" / key
-        role = task["role"] if task is not None else "main"
+        if task is None:
+            seat = seat_routing.resolve_and_persist_scope_seat(self.conn, self.run_id, "main", role="main")
+        else:
+            seat = seat_routing.seat_for_task(self.conn, self.run, task)
+        role = seat["role"]
         profile = host_policy.p0_role_for_run(self.run, role)
-        provider = profile.get("provider") or host_policy.p0_provider_for_run(self.run)
+        provider = seat["model_provider"]
+        model = seat["model"]
+        effort = seat["reasoning_effort"]
+        pool_id = seat["pool_id"]
+        seat_category = seat["seat_category"]
         lead = self.mode.decision_task(task)
         if lead:
             frozen = store.loads(task, "input_json")["brief"]
@@ -404,7 +706,7 @@ class Roots:
             current = hooks_for_run(self.conn, self.run_id).build_task_context(self.conn, self.run_id, task_id, attempt)
             packet.update(attempt=attempt, run_objective=self.run["objective"],
                           intent=current["intent"], supplement_sources=current["supplement_sources"],
-                          provider=provider, model=profile["model"], effort=profile["effort"],
+                          provider=provider, model=model, effort=effort,
                           gx_tools=tool_names, token_budget=self.token_budget)
             extra = {name: value for name, value in current.items() if name not in ("task_id", "intent", "supplement_sources")}
             if extra:
@@ -412,11 +714,24 @@ class Roots:
             # Reference grants belong to the new root. Fill its packet after
             # those grants, in this same claim transaction.
             brief = "" if render else native_worker.PREFIX + json.dumps(packet, ensure_ascii=False)
-        self.conn.execute("INSERT INTO p0_roots(root_key,run_id,task_id,attempt,lease_id,cwd,role,model,"
-                          "effort,brief,provider,tool_names_json) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)", (key,self.run_id,
-                          task["task_id"] if task is not None else None, attempt, lease,
-                          str(rootdir), role, profile["model"], profile["effort"], brief, provider,
-                          ids.canonical_json(tool_names) if task is None or lead or self._role_tools or "provider" in profile else None))
+        encoded_tools = (
+            ids.canonical_json(tool_names)
+            if task is None or lead or self._role_tools or "provider" in profile else None
+        )
+        if seat_routing.roots_has_pool_columns(self.conn):
+            self.conn.execute(
+                "INSERT INTO p0_roots(root_key,run_id,task_id,attempt,lease_id,cwd,role,model,"
+                "effort,brief,provider,tool_names_json,pool_id,seat_category) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                (key, self.run_id, task["task_id"] if task is not None else None, attempt, lease,
+                 str(rootdir), role, model, effort, brief, provider, encoded_tools, pool_id, seat_category),
+            )
+        else:
+            self.conn.execute(
+                "INSERT INTO p0_roots(root_key,run_id,task_id,attempt,lease_id,cwd,role,model,"
+                "effort,brief,provider,tool_names_json) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
+                (key, self.run_id, task["task_id"] if task is not None else None, attempt, lease,
+                 str(rootdir), role, model, effort, brief, provider, encoded_tools),
+            )
         if lead:
             refs = frozen["evidence_refs"] if v62_native.module_scope(frozen) else v6_native.task_refs(self.conn, task)
             self._allow_refs(key, refs)
@@ -475,7 +790,8 @@ class Roots:
                 return None
             if (task["status"] != "READY" or recovery.consumed(self.conn, task) >= task["max_attempts"]):
                 raise IllegalTransition("this task is not ready or has spent its attempts")
-            route = host_policy.p0_role_for_run(self.run, task["role"])
+            seat = seat_routing.seat_for_task(self.conn, self.run, task)
+            route = {"provider": seat["model_provider"], "model": seat["model"], "effort": seat["reasoning_effort"]}
             from .team_admission import claim_capacity
             try:
                 activity.require_provider_capacity(self.conn, {**route, "run_id":self.run_id}, "claim:" + task_id)
@@ -539,13 +855,24 @@ class Roots:
         tools = self._tools_for(row) if new or self.terminal_products else []
         lead = self.mode.decision_root(row)
         direct_product = self.terminal_products and not main and any(tool["name"] == "gx_submit_product" for tool in tools)
+        pool_id = self._pool_for_row(row)
+        disabled_mcp = self._disabled_mcp_by_pool.get(pool_id, self.disabled_mcp)
+        product_tool_config = self._product_tool_config_by_pool.get(pool_id, self._product_tool_config)
+        task_row = (
+            self.conn.execute("SELECT * FROM tasks WHERE task_id=?", (row["task_id"],)).fetchone()
+            if row["task_id"] is not None else None
+        )
+        seat = seat_routing.seat_for_task(self.conn, self.run, task_row)
         profile = host_policy.p0_role_for_run(self.run, row["role"])
-        delegate = profile.get("multi_agent", False if self._role_tools else None)
+        delegate = seat.get("multi_agent")
+        if delegate is None:
+            delegate = profile.get("multi_agent", False if self._role_tools else None)
         config = {"features.goals": not main, "features.shell_tool": False, "features.unified_exec": False,
                   "features.multi_agent":True,"features.apps":False,"features.plugins":False,"features.hooks":False,
-                  "mcp_servers":self.disabled_mcp,"web_search":"disabled","model_reasoning_effort":row["effort"]}
+                  "mcp_servers":disabled_mcp,"web_search":"disabled","model_reasoning_effort":row["effort"]}
         if lead:
-            delegate = False
+            packet = v6_native.brief(row)
+            delegate = bool(seat.get("multi_agent") is True and not v62_native.module_scope(packet))
             config.update(v6_native.access_config())
         if delegate is not None:
             # 0.169 also consults the model catalog's multi_agent_version when agents.enabled is true.
@@ -555,13 +882,19 @@ class Roots:
         elif not main:
             config.update({"features.multi_agent_v2.enabled": True, "features.multi_agent_v2_dynamic_tools": True})
         if direct_product:
-            config.update(self._product_tool_config)
+            config.update(product_tool_config)
         instructions = WORKER_INSTRUCTIONS
         if self._role_tools and not main:
             names = (json.loads(row["tool_names_json"]) if row["tool_names_json"] is not None
                      else [tool["name"] for tool in self.worker_tools])
             instructions = profiles.worker_instructions(names, delegate=delegate)
         worker_context = self.worker.guidance(row["brief"])
+        if pool_id == pools.KIMI_POOL and not main and not lead:
+            worker_context += (
+                "\nWhen calling gx_submit_product for a workflow task, set top-level evidence_refs to the exact "
+                "task evidence_refs list verbatim (do not append extra artifact refs to top-level evidence_refs; "
+                "place per-route evaluation_ref inside each finding object)."
+            )
         params = {"modelProvider":row["provider"] or host_policy.p0_provider_for_run(self.run),"cwd":row["cwd"], "sandbox":"read-only", "approvalPolicy":"never", "model":row["model"],
                   "config":config, "developerInstructions":row["brief"] if main else
                   instructions+"\n"+worker_context}
@@ -575,11 +908,15 @@ class Roots:
                 "Do not sleep or poll for future evidence in this conversation turn.")
         if lead:
             packet = v6_native.brief(row)
+            granted_tools = json.loads(row["tool_names_json"] or "[]")
             if v62_native.module_scope(packet):
                 v62_native.check_workspace(row)
                 params["developerInstructions"] = v62_native.module_instructions(packet)
+            elif packet.get("scope", "").startswith("branch:"):
+                params["developerInstructions"] = v6_native.BRANCH_INSTRUCTIONS
             elif harness_policy.enabled(packet):
-                params["developerInstructions"] = v6_native.RESEARCH_INSTRUCTIONS
+                params["developerInstructions"] = (v6_native.RUN_CLOSE_INSTRUCTIONS if v6_native.CLOSE in granted_tools
+                                                    else v6_native.RESEARCH_INSTRUCTIONS)
                 if packet.get("pi_quantity_scope", {}).get("status") == "pending":
                     params["developerInstructions"] += (
                         " In your first gx_query_catalog overview, bind explicit quantitative PI requirements "
@@ -608,7 +945,7 @@ class Roots:
                             "count duplicate interfaces to one original once. Choose the depth by decision impact.")
                 if packet.get("research_evidence_version"):
                     params["developerInstructions"] += v6_native.EVIDENCE_INSTRUCTIONS
-            if v62_native.PROPOSE_SKILL in json.loads(row["tool_names_json"] or "[]"):
+            if v62_native.PROPOSE_SKILL in granted_tools:
                 params["developerInstructions"] += (
                     " When a reusable procedure is missing, a specialist can distill it from an original passage. "
                     "After searching the catalog, read that passage with gx_read_source and use "
@@ -651,6 +988,7 @@ class Roots:
                     {"type": "namespace", "name": terminal_products.NAMESPACE,
                      "description": "Submit the final scientific product directly to GX.", "tools": [tool]}
                     if tool["name"] == "gx_submit_product" else tool for tool in tools]
+            params["dynamicTools"] = pools.normalize_dynamic_tools_for_pool(params["dynamicTools"], pool_id)
         return params
 
     @staticmethod
@@ -805,11 +1143,15 @@ class Roots:
                 return self._materialize(self._replace_settled_main(row, "refresh installed Main tools"))
             return tid
         if row["state"] == "creating":
+            pool_id = self._pool_for_row(row)
             matches = []
             cursor = None
             while True:
-                page = self._request("thread/list", {"cwd":row["cwd"], "sourceKinds":["appServer"],
-                                                      "cursor":cursor, "limit":100})
+                page = self._request_pool(
+                    pool_id,
+                    "thread/list",
+                    {"cwd": row["cwd"], "sourceKinds": ["appServer"], "cursor": cursor, "limit": 100},
+                )
                 matches.extend(t for t in page["data"] if self._matches(row,t))
                 cursor = page.get("nextCursor")
                 if not cursor:
@@ -824,8 +1166,9 @@ class Roots:
         if not self._admit_creation(row):
             return self._materialize(self._row(row["root_key"]))
         try:
+            pool_id = self._pool_for_row(row)
             settings = self._settings(row, new=True)
-            result = self._request("thread/start", settings)
+            result = self._request_pool(pool_id, "thread/start", settings)
         except AppServerResponseError as exc:
             if exc.code in (-32600,-32601,-32602):
                 self.conn.execute("UPDATE p0_roots SET state='prepared' WHERE root_key=? AND thread_id IS NULL",
@@ -854,7 +1197,7 @@ class Roots:
                                           (row["root_key"],)).rowcount
                 if moved:
                     from ..jobs.resource_guard import child_start_ticks
-                    pid = self.client.transport.process.pid
+                    pid = self._client_for(row=row).transport.process.pid
                     self.conn.execute("INSERT INTO p0_root_creations VALUES(?,?,?,?,?,NULL) "
                                       "ON CONFLICT(cwd) DO UPDATE SET host_pid=excluded.host_pid,"
                                       "host_start_ticks=excluded.host_start_ticks,outcome=excluded.outcome",
@@ -1039,7 +1382,7 @@ class Roots:
                 p = msg.get("params",{})
                 return (msg.get("method") in ("turn/started","turn/completed")
                         and p.get("threadId")==thread_id and p.get("turn",{}).get("id")==latest["turn_id"])
-            self.client.run_until(matches,timeout=4,poll_interval=2)
+            self._client_for(thread_id=thread_id).run_until(matches, timeout=4, poll_interval=2)
         row = self._binding(thread_id)
         desired = "paused" if row["wait_job_id"] else row["goal_desired"]
         if self.terminal_products and desired == "complete":
@@ -1080,7 +1423,7 @@ class Roots:
             if desired in ("paused","complete") and current and current["status"] not in (desired,"complete","budgetLimited"):
                 self._request("thread/goal/set",{"threadId":thread_id,"origin":"automatic","status":desired})
 
-    def _callback(self, received):
+    def _callback(self, received, *, pool_id=None):
         started = time.monotonic_ns()
         p = received.message.get("params") or {}
         status = "ERROR"
@@ -1090,7 +1433,7 @@ class Roots:
                 # An unexpected approval, credential or user input request never grants authority.
                 raise ScopeDenied("P0 handles only official dynamic tool calls")
             try:
-                out = self._call(p)
+                out = self._call(p, pool_id=pool_id)
             except SchemaInvalid as exc:
                 if p.get("tool") == "gx_submit_product" and not self.terminal_products:
                     status = "SCHEMA_INVALID"
@@ -1112,7 +1455,7 @@ class Roots:
                 if suppress:
                     return NO_TOOL_RESPONSE
                 return {"success": False, "contentItems": [{"type": "inputText", "text": ids.canonical_json(out)}]}
-            if (p.get("tool") == v6_native.DECIDE and isinstance(out, dict)
+            if (p.get("tool") in v6_native.REVISION_TOOLS and isinstance(out, dict)
                     and out.get("outcome") in research_closeout.REMINDERS):
                 return {"success": True, "contentItems": [{"type": "inputText", "text": ids.canonical_json(out)}]}
             if p.get("tool") in self.mode.decision_tools:
@@ -1145,7 +1488,7 @@ class Roots:
                     and exc.details.get("reason") == "module_call_budget_missing"):
                 status = exc.code
                 out.update(code=exc.code, **exc.details)
-            if (isinstance(exc, GxError) and p.get("tool") == v6_native.DECIDE
+            if (isinstance(exc, GxError) and p.get("tool") in v6_native.REVISION_TOOLS
                     and v621_policy.science_execution(self.conn, self.run_id)):
                 status = exc.code
                 out.update(code=exc.code, **{key: exc.details[key] for key in ("reason","field","options") if key in exc.details})
@@ -1170,13 +1513,17 @@ class Roots:
                 # An observer must not turn committed science into a JSON-RPC handler error.
                 logging.getLogger(__name__).warning("GX terminal callback diagnostics unavailable")
 
-    def _call(self,p):
+    def _call(self, p, *, pool_id=None):
         tid,turn,call_id,tool,args = (p[k] for k in ("threadId","turnId","callId","tool","arguments"))
         terminal_tool = tool == "gx_submit_product" or tool in self.mode.decision_tools
         namespace = terminal_products.NAMESPACE if self.terminal_products and terminal_tool else None
         if ((p.get("namespace") or None) != namespace or not all(isinstance(v,str) and v for v in (tid,turn,call_id,tool))
                 or not isinstance(args,dict)):
             raise ScopeDenied("GX tools require an official dynamic tool request")
+        if pool_id is not None:
+            bound = self._binding(tid)
+            if bound and self._pool_for_row(bound) != pool_id:
+                raise ScopeDenied("native callback arrived on a different pool than the bound root")
         envelope = {"thread_id":tid,"turn_id":turn,"call_id":call_id}
         digest = ids.sha256_of_obj([tool,args])
         if callback := self.mode.callback(self.conn, self.run_id, tool):
@@ -1210,9 +1557,11 @@ class Roots:
                                                "AND terminal=1", (tid, turn)).fetchone():
                     raise ScopeDenied("this native child turn has ended")
                 if not meter or not meter["metadata_verified"] or self._child_turns.get(tid) != turn:
-                    self._pending_child_reads[tid] = turn
+                    self._pending_child_reads[tid] = (turn, pool_id)
                     raise ScopeDenied("GX is verifying the native child and its active turn. Retry gx_read_artifact.")
                 parent = require_binding(self.conn, self.run_id, meter["parent_id"])
+                if pool_id is not None and self._pool_for_row(parent) != pool_id:
+                    raise ScopeDenied("A native child may only access its parent root within the same pool")
                 if self.mode.decision_root(parent) and v62_native.module_scope(v6_native.brief(parent)):
                     raise ScopeDenied("This local module has no native child delegation")
                 if tool not in {spec["name"] for spec in self._tools_for(parent)}:
@@ -1336,6 +1685,24 @@ class Roots:
             raise ScopeDenied("The PI assigned this original to a different research route")
         return allowed
 
+    def _record_lead_report_read(self, binding, ref):
+        if not binding or not binding.get("task_id") or not self.mode.decision_root(binding):
+            return
+        scope_row = self.conn.execute(
+            "SELECT scope FROM v6_decision_tasks WHERE run_id=? AND task_id=?",
+            (self.run_id, binding["task_id"]),
+        ).fetchone()
+        if scope_row and scope_row["scope"] == "run":
+            thread_id = binding.get("thread_id")
+            seat_routing.record_lead_read(
+                self.conn,
+                self.run_id,
+                [ref],
+                task_id=binding["task_id"],
+                thread_id=thread_id,
+                turn_id=self.active_turns.get(thread_id) if thread_id else None,
+            )
+
     def _read_artifact(self, binding, args):
         ref, offset = args.get("ref"), args.get("offset")
         if "endpoint_offset" in args:
@@ -1343,7 +1710,9 @@ class Roots:
                 raise SchemaInvalid("An endpoint page requires a scoped ref and endpoint_offset")
             self._artifact_access(binding, ref)
             from . import v623_endpoints
-            return v623_endpoints.page(self.conn, self.run_id, ref, args["endpoint_offset"])
+            result = v623_endpoints.page(self.conn, self.run_id, ref, args["endpoint_offset"])
+            self._record_lead_report_read(binding, ref)
+            return result
         if not isinstance(ref, str) or args.keys() - {"ref", "offset"} or (
                 "offset" in args and (type(offset) is not int or offset < 0)):
             raise SchemaInvalid("gx_read_artifact requires a reference and accepts a nonnegative byte offset")
@@ -1353,11 +1722,14 @@ class Roots:
         is_json = media == "application/json" or media.endswith("+json") or (
             not media and Path(allowed["rel_path"]).suffix.lower() == ".json")
         if is_json and offset is None:
-            return assets.read_json(ref)
-        if self.terminal_products and offset is not None and allowed["kind"] == self.worker.schema_page_kind:
+            result = assets.read_json(ref)
+        elif self.terminal_products and offset is not None and allowed["kind"] == self.worker.schema_page_kind:
             # Codex truncates large dynamic tool outputs a second time after GX returns them.
-            return assets.get(ref, offset=offset, max_bytes=4096, max_encoded_bytes=4096)
-        return assets.get(ref, offset=offset)
+            result = assets.get(ref, offset=offset, max_bytes=4096, max_encoded_bytes=4096)
+        else:
+            result = assets.get(ref, offset=offset)
+        self._record_lead_report_read(binding, ref)
+        return result
 
     def _submit(self, binding, product, envelope):
         transport = self.worker.validate_submission(binding, product)

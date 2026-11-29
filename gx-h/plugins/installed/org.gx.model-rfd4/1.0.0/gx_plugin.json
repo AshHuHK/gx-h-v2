@@ -1,0 +1,20 @@
+{
+  "id": "org.gx.model-rfd4",
+  "version": "1.0.0",
+  "api_version": "1.0",
+  "kind": "bundle",
+  "entrypoint": "plugin:register",
+  "gx_compat": ">=3.0,<4.0",
+  "dependencies": [],
+  "labels": {
+    "gx_capability_collections": "protein_design",
+    "gx_capability_tags": "binder_interface_design,de_novo_backbone_generation,protein_design,binder_design,structure_generation",
+    "gx_capability_tags_zh": "结合剂界面设计,从头主链生成,蛋白设计,结合剂设计,结构生成",
+    "gx_science_io": "gx.target_spec/1 -> gx.candidate_cohort/1"
+  },
+  "extensions": [
+    {"id": "rfd4-binder-design", "contract": "capability", "version": "1.0"},
+    {"id": "rfd4-binder-design-binding", "contract": "goal_method", "version": "1.0"}
+  ],
+  "description": "Generate de novo binder backbones against any supplied target with RFdiffusion4 / RFD4-Proteina, conditioning on the target's backbone geometry, its known sequence and the requested interface hotspots, and return a versioned CandidateCohort with the conditioning actually applied recorded alongside each design."
+}

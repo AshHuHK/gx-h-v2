@@ -2,7 +2,6 @@
 import argparse
 import hashlib
 import json
-import os
 from pathlib import Path
 import shutil
 import sqlite3
@@ -12,6 +11,8 @@ from tempfile import TemporaryDirectory
 
 HERE = Path(__file__).resolve().parent
 SOURCE = HERE.parents[2]
+sys.path.insert(0, str(SOURCE))
+from acceptance.release_runtime import provision_runtime
 BINARY = SOURCE / "vendor/codex-runtime/package/vendor/x86_64-unknown-linux-musl/bin/codex"
 AUTH = SOURCE / "acceptance/science_assets/deployment/start_native.py"
 KEY_A, KEY_YEAST, MESSAGE = "discharge-field-april-first", "yeast-source-attribution-first", "june-gauges-first"
@@ -46,9 +47,9 @@ def hydro_release(base):
             interpreter.mkdir(parents=True)
             for name in ("python", "python3"):
                 (interpreter/name).symlink_to(sys.executable)
-        for name in ("vendor", "release-assets"):
-            if (SOURCE/name).is_dir():
-                (stage/name).symlink_to(SOURCE/name, target_is_directory=True)
+        provision_runtime(SOURCE, stage)
+        if (SOURCE / "release-assets").is_dir():
+            (stage / "release-assets").symlink_to(SOURCE / "release-assets", target_is_directory=True)
         policy_file=stage/"gx-h/config/science_site_access.json"
         policy=json.loads(policy_file.read_bytes())
         receipts=[]
@@ -92,7 +93,8 @@ def start(base, case, timeout):
     state=work/"state"
     sys.path[:0] = [str(SOURCE), str(SOURCE/"gx-h")]
     from acceptance.v623.oauth import host
-    binary, _ = host._pin(os.environ.get("GX_P0_CODEX") or BINARY)
+    host._pin(BINARY)
+    binary = release / BINARY.relative_to(SOURCE)
     args=[sys.executable,"-B",str(AUTH),str(release),str(binary),str(work)]
     opts=["research","--state",str(state),"--timeout",str(timeout)]
     if case == "yeast":

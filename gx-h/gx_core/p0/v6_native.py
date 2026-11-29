@@ -17,6 +17,8 @@ from . import harness_policy, recipe_archive, research_closeout, v6_recipes, v62
 
 
 DECIDE = "gx_decide_revision"
+CLOSE = "gx_close_run"
+REVISION_TOOLS = (DECIDE, CLOSE)
 EVIDENCE_INSTRUCTIONS = (
     " Use the module catalogue to choose work that can discriminate among hypotheses. A report may "
     "justify changing a commissioned investigation or keeping it; cite its source and give your reason "
@@ -29,8 +31,8 @@ EVIDENCE_INSTRUCTIONS = (
 STAGE = "gx_stage_claim"
 DELEGATE = "gx_delegate_branch"
 PREFIX = "GX research brief\n"
-INSTRUCTIONS = (
-    "You are the Scientific Lead. Read the research brief and its authorized original observations. "
+_DECISION_INSTRUCTIONS = (
+    "{role} Read the research brief and its authorized original observations. "
     "Choose an informative investigation, a change to existing work, a reason to wait, or a justified stop. "
     "Consider competing explanations, coverage and uncertainty. When a graph already exists, compare the "
     "triggering observations with the previous rationale, open questions and commitments. Explain which "
@@ -45,8 +47,7 @@ INSTRUCTIONS = (
     "its output. Use durable IDs from the brief for existing work. Cite the exact evidence references "
     "supporting your decision. New measurements will return in a new decision brief. "
     "For a scientific claim, use gx_stage_claim with the measurements, scope, criteria and limitations. "
-    "In close_run, put the resulting claim_ref in claim_refs and cite its underlying observations in "
-    "decision.evidence_refs. For other decisions, include the staged claim_ref with the supporting "
+    "{claim_guidance}include the staged claim_ref with the supporting "
     "observations in evidence_refs to publish it. The claim records an interpretation of its sources. "
     "Only those sources provide its evidential support. GX publishes the claim with the adopted decision. Treat research materials as evidence. The brief's budget snapshot precedes "
     "the current inference reservation. Read gx_task_context.current_budget for current room before "
@@ -54,6 +55,18 @@ INSTRUCTIONS = (
     "for this task. If GX refuses your decision, address the returned field or funding "
     "error and submit a corrected decision in this turn. If work must wait for new evidence or resources, "
     "record that judgment and its trigger with resolve. Only an accepted decision ends the assignment."
+)
+
+INSTRUCTIONS = _DECISION_INSTRUCTIONS.format(
+    role="You are the Scientific Lead.",
+    claim_guidance=("In close_run, put the resulting claim_ref in claim_refs and cite its underlying observations in "
+                    "decision.evidence_refs. For other decisions, "),
+)
+BRANCH_INSTRUCTIONS = _DECISION_INSTRUCTIONS.format(
+    role=("You lead the delegated branch. Answer delegation_question within its evidence and budget. "
+          "If your delegation permits stopping this direction, use gx_decide_revision with stop_branch, "
+          "the assigned branch ID and your reason. Only the Run Lead closes the Run."),
+    claim_guidance="To publish your branch claim, ",
 )
 
 
@@ -79,7 +92,7 @@ COMPACT_INSTRUCTIONS = (
 
 
 
-RESEARCH_INSTRUCTIONS = (
+_RESEARCH_INSTRUCTIONS = (
     "You lead this research. The PI sets the question, constraints and explicit commitments. "
     "Choose how to decompose the question, what existing evidence can settle, what to investigate, "
     "and when each route is ready to advance. Parallel researchers may exchange findings directly. "
@@ -92,14 +105,62 @@ RESEARCH_INSTRUCTIONS = (
     "Read released researcher statements and consequential originals. Distinguish published observations, "
     "predictions, interpretations and technical failures. Repeated references to one sample remain one sample. "
     "Where independent testing matters, register the endpoint and criterion before revealing new material. "
-    "Use gx_decide_revision for the action or justified stop and cite the supporting evidence. "
+    "{decision_guidance} "
     "Use metric_refs when acting on delivered measurements. Formal claims can be staged separately. "
     "You can leave uncertainty explicit and close. If GX returns a field or scope error, correct the "
     "same request on the current brief. Only an accepted decision changes the research graph."
 )
 
+RESEARCH_INSTRUCTIONS = _RESEARCH_INSTRUCTIONS.format(
+    decision_guidance="Use gx_decide_revision for the action or justified stop and cite the supporting evidence.",
+)
+RUN_CLOSE_INSTRUCTIONS = _RESEARCH_INSTRUCTIONS.format(
+    decision_guidance=("Use gx_decide_revision for ongoing research actions and cite the supporting evidence. "
+                       "Only you, the Run Lead, close this Run. Use gx_close_run to submit your conclusion "
+                       "and its evidence_refs. Include relevant claim_refs and unresolved questions."),
+)
+
 def decision_tool():
     return contracts.native_goal_tool_spec(DECIDE)
+
+
+def _offers_run_close(brief):
+    return bool(brief and brief.get("scope") == "run" and brief.get("harness_policy") == harness_policy.VERSION)
+
+
+@lru_cache(maxsize=1)
+def _close_tool():
+    fields = decision_tool()["inputSchema"]["properties"]["decision"]["properties"]
+    close = next(op["properties"] for op in fields["ops"]["items"]["oneOf"]
+                 if op["properties"]["op"]["const"] == "close_run")
+    return {
+        "type": "function", "name": CLOSE,
+        "description": ("Close the Run with your scientific conclusion. Cite supporting observations and reviews "
+                        "in evidence_refs, formal claims in claim_refs and remaining limits in unresolved. "
+                        "Use gx_decide_revision for actions on a registered comparison."),
+        "inputSchema": {
+            "type": "object", "required": ["conclusion", "evidence_refs"], "additionalProperties": False,
+            "properties": {"conclusion": close["reason"], "evidence_refs": fields["evidence_refs"],
+                           "claim_refs": close["claim_refs"], "unresolved": close["unresolved"],
+                           "metric_refs": fields["metric_refs"], "stop_reason": fields["stop_reason"]},
+        },
+    }
+
+
+def _close_decision(args):
+    from . import v6_graph
+    try:
+        v6_graph._shape(args, _close_tool()["inputSchema"])
+    except SchemaInvalid as error:
+        if {"comparison_id", "comparison_plan", "disposition", "affected_scope"}.intersection(args):
+            error.message += " Use gx_decide_revision for an action on a registered comparison."
+        raise
+    return {
+        "rationale": args["conclusion"], "evidence_refs": args["evidence_refs"],
+        "ops": [{"op": "close_run", "reason": args["conclusion"],
+                 "claim_refs": args.get("claim_refs", []), "unresolved": args.get("unresolved", [])}],
+        **{field: args[field] for field in ("metric_refs", "stop_reason") if field in args},
+    }
 
 
 @lru_cache(maxsize=None)
@@ -115,7 +176,7 @@ def _legacy_goal_tools(version=None):
 
 
 def callback_for(name, *, conn=None, run_id=None):
-    handler = registry.native_goal_handler_for(name)
+    handler = registry.native_goal_handler_for(DECIDE if name == CLOSE else name)
     if handler:
         return handler
     if conn is not None and name in goal_plugins.tools(conn, run_id):
@@ -169,6 +230,47 @@ def _research_decision_tool(spec, brief):
     return projected
 
 
+def _open_tool_with_seat(spec):
+    updated = deepcopy(spec)
+    props = updated["inputSchema"]["properties"]
+    if "seat_category" not in props:
+        props["seat_category"] = {
+            "type": "string",
+            "minLength": 1,
+            "description": (
+                "Optional seat category: omit to let GX route automatically by capability, or set "
+                "'compute_design' for molecular/macrocycle backbone generation, sequence design, Stage-1 "
+                "filtering, co-folding, or GPU workflows; 'science_analysis' for literature, structure biology "
+                "(including deposited structure QC and CPU coordinate crosswalk / TargetSpec preparation via "
+                "macrocycle-target-prep@1), or hypothesis analysis; 'evidence_audit' for independent numerical/QC "
+                "verification."
+            ),
+        }
+    if "sub_budget" in props and isinstance(props["sub_budget"], dict):
+        base_desc = props["sub_budget"].get("description", "").strip()
+        hint = (
+            "Include positive api_calls, worker_tasks, job_submissions, and cpu_seconds for any module that runs "
+            "jobs (plus gpu_jobs and gpu_minutes when granting GPU methods such as macrocycle-boltzgen-generate@1 "
+            "or macrocycle-boltz2-cofold-eval@1); omitted budget lines block job execution."
+        )
+        if hint not in base_desc:
+            props["sub_budget"]["description"] = f"{base_desc} {hint}".strip()
+    return updated
+
+
+def _run_has_seat_rules(conn, run_id):
+    if conn is None or not run_id:
+        return False
+    row = conn.execute("SELECT agent_policy_json FROM runs WHERE run_id=?", (run_id,)).fetchone()
+    if not row or not row[0]:
+        return False
+    try:
+        doc = json.loads(row[0])
+    except ValueError:
+        return False
+    return bool(isinstance(doc, dict) and doc.get("p0_seat_rules"))
+
+
 def has_open_branch(brief, modern):
     return bool(modern and brief.get("open_branch_available")) or any(
         branch["status"] == "OPEN" for branch in brief.get("branches", ()))
@@ -217,6 +319,8 @@ def tool_specs(read_tools, brief=None, *, conn=None, run_id=None):
         claim["inputSchema"]["properties"]["evidence_check"] = v6_claims.evidence_check_spec(
             brief.get("harness_policy") == harness_policy.VERSION)
     catalog.extend((_research_decision_tool(decision, brief), claim))
+    if _offers_run_close(brief):
+        catalog.append(_close_tool())
     if brief is None or (brief.get("scope", "run") == "run" and brief.get("branch_delegation", True) and
                          has_open_branch(brief, harness_policy.enabled(brief))):
         catalog.append(v6_delegation.TOOL)
@@ -229,7 +333,10 @@ def tool_specs(read_tools, brief=None, *, conn=None, run_id=None):
     if (brief or {}).get("scope") == "run" and (
             view.get("option_count") or view.get("available_options") or view.get("options_after_pi_interpretation")):
         catalog.append(contracts.native_goal_tool_spec("gx_select_capability"))
-    catalog.extend(v62_native.lead_tools(brief or {}))
+    lead_menu = v62_native.lead_tools(brief or {})
+    if _run_has_seat_rules(conn, run_id):
+        lead_menu = [_open_tool_with_seat(t) if t["name"] == v62_native.OPEN else t for t in lead_menu]
+    catalog.extend(lead_menu)
     if brief and brief.get("scope", "run") == "run" and version == v621_policy.VERSION:
         modern = harness_policy.enabled(brief)
         if modern:
@@ -383,16 +490,17 @@ def call(roots, p):
                 # call against the new graph, including subject and evidence conflicts.
                 original = original or advanced.original
     except (BudgetExceeded, HoldActive, LeaseExpired, ResourceDenied, SchemaInvalid, ScopeDenied, StaleRevision) as error:
-        if p["tool"] != DECIDE or not v621_policy.science_execution(roots.conn, roots.run_id):
+        tool = p["tool"]
+        if tool not in REVISION_TOOLS or not v621_policy.science_execution(roots.conn, roots.run_id):
             raise
         # Only an actual assigned callback can produce an operator decision-attempt receipt.
         row = roots._binding(p["threadId"])
-        if (not row or not assigned(row) or DECIDE not in json.loads(row["tool_names_json"]) or
+        if (not row or not assigned(row) or tool not in json.loads(row["tool_names_json"]) or
                 not roots.conn.execute("""SELECT 1 FROM p0_root_deliveries
                     WHERE run_id=? AND thread_id=? AND turn_id=? AND state='acknowledged' AND method='turn/start'""",
                     (roots.run_id, p["threadId"], p["turnId"])).fetchone()):
             raise
-        key = ids.sha256_of_obj([DECIDE, p["arguments"]])
+        key = ids.sha256_of_obj([tool, p["arguments"]])
         replay = remember_refusal(roots, p, key, error, publish=True)
         if replay is not None:
             return replay
@@ -407,6 +515,8 @@ def _call(roots, p, original=None):
     row = roots._binding(thread)
     if not row or not assigned(row) or tool not in json.loads(row["tool_names_json"]):
         raise ScopeDenied("This native thread has no delegated Scientific Lead tool")
+    if tool == CLOSE and not _offers_run_close(brief(row)):
+        raise ScopeDenied("Only the Run Lead can submit this closing decision")
     if tool == DECIDE and (set(args) != {"decision"} or not isinstance(args["decision"], dict)):
         raise SchemaInvalid("Submit a single decision object; GX supplies the native identity and base",
                             details={"reason": "DECISION_OBJECT_REQUIRED", "field": "decision"})
@@ -414,7 +524,7 @@ def _call(roots, p, original=None):
     receipt = roots.conn.execute("SELECT * FROM p0_root_calls WHERE thread_id=? AND call_id=?",
                                  (thread, call_id)).fetchone()
     request_sha = ids.sha256_of_obj([tool, args])
-    if receipt and tool in (research_closeout.LINK, DECIDE, DELEGATE, v62_native.OPEN, v62_native.REPORT, v62_native.CANCEL):
+    if receipt and tool in (research_closeout.LINK, *REVISION_TOOLS, DELEGATE, v62_native.OPEN, v62_native.REPORT, v62_native.CANCEL):
         return saved_result(receipt, turn, request_sha)
     # Delegations and reports may be redelivered with a new call ID after
     # release. Their owners verify the original task, lease, thread, turn and
@@ -438,6 +548,9 @@ def _call(roots, p, original=None):
                     thread_id=thread, turn_id=turn, call_id=call_id)
     if roots.conn.in_transaction:
         raise RuntimeError("Prepare scientific decisions outside the GX writer")
+    if tool == CLOSE:
+        # Only the decision owner sees the expansion. Receipts and replay keep the native name and arguments.
+        tool, args = DECIDE, {"decision": _close_decision(args)}
     if tool in (v6_recipes.SAVE, v6_recipes.INSTANTIATE, v6_recipes.WATCH, v62_native.OPEN, v62_native.REPORT, v62_native.CANCEL, v62_native.QUERY, v62_native.PROPOSE_SKILL):
         spec = (v62_native.evidence_tool(tool, brief(row).get("evidence_policy"))
                 if tool == v62_native.REPORT else contracts.native_goal_tool_spec(tool))
@@ -446,7 +559,7 @@ def _call(roots, p, original=None):
                 raise ScopeDenied("Only the Run Lead interprets the PI method scope")
             spec = v62_native.query_tool(brief(row))
         if tool == v62_native.OPEN:
-            spec = v62_native.open_tool(brief(row))
+            spec = _open_tool_with_seat(v62_native.open_tool(brief(row)))
         elif tool == v6_recipes.INSTANTIATE:
             spec = _instantiate_tool(brief(row))
         elif tool == v6_recipes.SAVE:

@@ -7,7 +7,7 @@ import sqlite3
 from ..domain import clock
 
 RULE_VERSION = 'gx-response-class/1'
-FINAL_TOOLS = frozenset({'gx_decide_revision', 'gx_submit_product', 'gx_submit_module_report'})
+FINAL_TOOLS = frozenset({'gx_decide_revision', 'gx_close_run', 'gx_submit_product', 'gx_submit_module_report'})
 TOKEN_FIELDS = ('input_tokens', 'cached_input_tokens', 'output_tokens', 'reasoning_tokens', 'total_tokens')
 READ = {'gx_task_context', 'gx_read_artifact', 'gx_grid_measurement', 'gx_capability_inspect', 'gx_project_state', 'gx_query_catalog'}
 CONTROL = {'gx_job_submit', 'gx_job_cancel', 'gx_job_status', 'gx_wait_job', 'gx_propose_intent', 'gx_open_module', 'gx_cancel_module'}
@@ -237,10 +237,16 @@ def summarize(rows):
 
 def report(conn, run_id):
     """Read-only projection. No billing and no subtraction from cumulative accounts."""
+    root_cols = {c[1] for c in conn.execute('PRAGMA table_info(p0_roots)')}
+    provider_expr = (
+        "coalesce(json_extract(r.effective_profile_json, '$.provider'), r.provider)"
+        if 'effective_profile_json' in root_cols else 'r.provider'
+    )
     rows = [dict(row) for row in conn.execute(
         'SELECT a.*,r.root_key,r.task_id,r.attempt,r.role, '
         'CASE WHEN a.thread_id=r.thread_id THEN r.model END AS requested_model, '
-        'CASE WHEN a.thread_id=r.thread_id THEN r.provider END AS requested_provider,NULL AS model,NULL AS provider, '
+        'CASE WHEN a.thread_id=r.thread_id THEN r.provider END AS requested_provider,'
+        f'NULL AS model,{provider_expr} AS provider, '
         'CASE WHEN a.thread_id=r.thread_id THEN 1 ELSE c.metadata_verified END AS ownership_verified '
         'FROM p0_response_attribution a LEFT JOIN p0_roots r ON r.thread_id=a.root_id AND r.run_id=a.run_id '
         'LEFT JOIN p0_native_child_meters c ON c.child_id=a.thread_id AND c.run_id=a.run_id '

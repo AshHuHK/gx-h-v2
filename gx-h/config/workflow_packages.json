@@ -1,6 +1,10 @@
 {
   "plugins": [
     {
+      "path": "org.gx.natural-food-fold/1.0.0",
+      "sha256": "bba134059dc68407ca44cd40ed28d1651cac71dcdba1b063af3a86f8b8fa6bb5"
+    },
+    {
       "path": "org.gx.science-grid/2.0.0",
       "sha256": "171e6f12272b3d6cd3a8ff2055c9e092c2512113bfdc0684da48a834a6c8d0ef"
     },
@@ -89,10 +93,6 @@
       "sha256": "924d11769c5250dcac68ea0d09cbf08203fcd7aa634364b0702c233b7b4ec4b5"
     },
     {
-      "path": "org.gx.record-coverage-8902880ed9d712bf6baa5899/1.0.0",
-      "sha256": "b4bcef57d78bf4ed151427e647f95394a8e8314c77b1e1c1998fdfe55a92dd2d"
-    },
-    {
       "path": "org.gx.scholarly-pages/1.0.0",
       "sha256": "1ed6a7b520ac439b092fb80940500e69b5d07a6c263d5ec541c445c64f5264be"
     },
@@ -105,28 +105,24 @@
       "sha256": "7f616435f05aa59689eee59a3919fc68a14e93b8b8ab0be3c986dfff226de90d"
     },
     {
-      "path": "org.gx.archival-molecule-qc/1.0.0",
-      "sha256": "fa885b80ccec69fd928a2223f9b809648367d925d6547a146163c41d0aeeb1b8"
-    },
-    {
       "path": "org.gx.scholarly-pages/1.1.0",
       "sha256": "6854b19b66618cd0e94014919f2ac0b55afc7a4534a7ca040f31982525e0bc66"
-    },
-    {
-      "path": "org.gx.yeast-enzyme-archive/1.0.0",
-      "sha256": "826f8604c13df559737834134e896f7b96d456c2318ac82f3c18a8dd035d1ad6"
     },
     {
       "path": "org.gx.publication-discovery/1.1.0",
       "sha256": "6280dff8f08bc68ad3e3cc6d4c140d23570deb176fedb3fd1a774f6fda6098b4"
     },
     {
-      "path": "org.gx.yeast-enzyme-archive/1.1.0",
-      "sha256": "6cc3449f5bf2f055c0030a9f8f257789adfe8874d8a152fefe529f669e39ba81"
+      "path": "org.gx.archival-molecule-qc/1.0.0",
+      "sha256": "fa885b80ccec69fd928a2223f9b809648367d925d6547a146163c41d0aeeb1b8"
     },
     {
-      "path": "org.gx.natural-food-fold/1.0.0",
-      "sha256": "bba134059dc68407ca44cd40ed28d1651cac71dcdba1b063af3a86f8b8fa6bb5"
+      "path": "org.gx.yeast-enzyme-archive/1.0.0",
+      "sha256": "826f8604c13df559737834134e896f7b96d456c2318ac82f3c18a8dd035d1ad6"
+    },
+    {
+      "path": "org.gx.yeast-enzyme-archive/1.1.0",
+      "sha256": "6cc3449f5bf2f055c0030a9f8f257789adfe8874d8a152fefe529f669e39ba81"
     },
     {
       "path": "org.gx.catalog-translations/1.0.0",
@@ -143,6 +139,54 @@
     {
       "path": "org.gx.polymer-record-qc/1.0.0",
       "sha256": "9c2c30524aa079981718ff3e902b12501305870cf61197ea4d0e2218ecc6d61b"
+    },
+    {
+      "path": "org.gx.seq-mpnn/1.0.0",
+      "sha256": "d86b1d46cdd8f4b449850b03d7d0384f29cc57a9c9c5f0458e98ffea80989538"
+    },
+    {
+      "path": "org.gx.biophys-filter/1.0.0",
+      "sha256": "7f58c3cb5bbd572a7d0072098136f3ae5d57b1d4aab88aec69c893f7cc202dde"
+    },
+    {
+      "path": "org.gx.macrocycle-closure/1.0.0",
+      "sha256": "b2fe7bd4ed4ee43e335faeb3d070b66a710a5b5e419b687167bf1c07488a56a5"
+    },
+    {
+      "path": "org.gx.model-rfd4/1.0.0",
+      "sha256": "6479c30967a5164f01d3a9c9b2b537a7ef9ac80748441d1d6349f4f6ed75bcfd"
+    },
+    {
+      "path": "org.gx.model-bindcraft/1.0.0",
+      "sha256": "1e8ec3778ac0ee90481069c42392c450666c3741288fde74b430024618f6fd1b"
+    },
+    {
+      "path": "org.gx.model-apnovo/1.0.0",
+      "sha256": "9879bb457ab506e55a0711f537a78f12147b9c83e1318b573a789fabce0a1f8d"
+    },
+    {
+      "path": "org.gx.knowledge.macrocycle-design-playbook/1.0.0",
+      "sha256": "7cdd29734ccc5459780af327fce7559fb12f15a9395132952c89c0a8da0a2d7c"
+    },
+    {
+      "path": "org.gx.macrocycle-boltzgen/1.0.0",
+      "sha256": "a6f531b809c6376d6f34a6e257775978ff430fe1e7a7e3854cd2eb30d303a94f"
+    },
+    {
+      "path": "org.gx.macrocycle-stage1-filter/1.0.0",
+      "sha256": "3d00e7a4b29999d0a89b3e77cae832b911c9d2c344c6c316d0ffbbeecd0d3de3"
+    },
+    {
+      "path": "org.gx.macrocycle-target-prep/1.0.0",
+      "sha256": "8fb31cbc48b43602140d5d61553930ea21a3e6d42ccacb082c53a364e5855c93"
+    },
+    {
+      "path": "org.gx.macrocycle-cofold-eval/1.0.0",
+      "sha256": "cb751ba107fcaafdc8748f6f46ae6203b41f991d8ffb3b9abe9c8aa3b7f46321"
+    },
+    {
+      "path": "org.gx.record-coverage-8902880ed9d712bf6baa5899/1.0.0",
+      "sha256": "b4bcef57d78bf4ed151427e647f95394a8e8314c77b1e1c1998fdfe55a92dd2d"
     }
   ],
   "packages": [
@@ -269,6 +313,23 @@
       ],
       "org.gx.polymer-record-qc@1.0.0": [
         "deposited-polymer-record-qc@1"
+      ]
+    },
+    "macrocycle_design": {
+      "org.gx.macrocycle-target-prep@1.0.0": [
+        "macrocycle-target-prep@1"
+      ],
+      "org.gx.macrocycle-boltzgen@1.0.0": [
+        "macrocycle-boltzgen-generate@1"
+      ],
+      "org.gx.macrocycle-stage1-filter@1.0.0": [
+        "macrocycle-stage1-filter@1"
+      ],
+      "org.gx.macrocycle-cofold-eval@1.0.0": [
+        "macrocycle-boltz2-cofold-eval@1"
+      ],
+      "org.gx.macrocycle-closure@1.0.0": [
+        "macrocycle-closure-check@1"
       ]
     }
   },

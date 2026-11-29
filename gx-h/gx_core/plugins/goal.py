@@ -198,7 +198,7 @@ def method(conn, run_id, capability, *, historical=False, module_binding=None):
 
 def tools_for_catalog(rows):
     result = {}
-    reserved = set(contracts.native_goal_tool_names()) | {"gx_read_artifact", "gx_task_context"}
+    reserved = set(contracts.native_goal_tool_names()) | {"gx_read_artifact", "gx_task_context", "gx_close_run"}
     for row in rows:
         plugin = _provider(row)
         if plugin:

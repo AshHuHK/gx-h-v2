@@ -1,5 +1,7 @@
 """Codex model selection and the Linux deployment's outbound proxy settings."""
 
+from contextlib import contextmanager
+from contextvars import ContextVar
 import json
 import os
 from pathlib import Path
@@ -13,26 +15,106 @@ from .. import config
 
 DEFAULT_MODEL = "gpt-6.2-astra"
 CODEX_VERSION = "0.169.0"
+BRAIN_MODES = ("oauth", "kimi", "mode-a")
 _LOOPBACK = ("localhost", "127.0.0.1", "::1")
 _LEADS = {"main", "lead", "team_lead", "group_lead", "coordinator", "decision", "ultra"}
 _ROUTINE = {"simple", "routine", "execution", "executor", "test", "tester", "testing", "smoke", "xhigh"}
+_PROFILE_KEYS = frozenset({
+    "default",
+    "roles",
+    "task_classes",
+    "brain_mode",
+    "seat_rules",
+    "pools",
+    "compute_design_modules",
+    "compute_design_tags",
+    "science_analysis_modules",
+})
+_RUNTIME_SELECTION: ContextVar[dict | None] = ContextVar("gx_p0_runtime_selection", default=None)
+
+
+@contextmanager
+def selection_scope(brain_mode=None, model_profile=None, state_dir=None, *, inherit: bool = True):
+    """Bind operator CLI/runtime brain-mode and profile selections for this execution scope."""
+    if brain_mode is not None:
+        if not isinstance(brain_mode, str) or brain_mode not in BRAIN_MODES:
+            raise ValueError(f"brain_mode must be one of {', '.join(BRAIN_MODES)}")
+    prev = (_RUNTIME_SELECTION.get() or {}) if inherit else {}
+    resolved_profile = (
+        str(Path(model_profile).expanduser())
+        if model_profile is not None
+        else prev.get("model_profile")
+    )
+    resolved_state = (
+        Path(state_dir).expanduser().resolve()
+        if state_dir is not None
+        else prev.get("state_dir")
+    )
+    state = {
+        "brain_mode": brain_mode if brain_mode is not None else prev.get("brain_mode"),
+        "model_profile": resolved_profile,
+        "state_dir": resolved_state,
+    }
+    token = _RUNTIME_SELECTION.set(state)
+    try:
+        yield state
+    finally:
+        _RUNTIME_SELECTION.reset(token)
+
+
+def active_brain_mode() -> str | None:
+    current = _RUNTIME_SELECTION.get()
+    if current and current.get("brain_mode") is not None:
+        return current["brain_mode"]
+    raw = (os.environ.get("GX_P0_BRAIN_MODE") or "").strip()
+    if not raw:
+        return None
+    if raw not in BRAIN_MODES:
+        raise ValueError(f"GX_P0_BRAIN_MODE must be one of {', '.join(BRAIN_MODES)}")
+    return raw
+
+
+def active_model_profile() -> str | None:
+    current = _RUNTIME_SELECTION.get()
+    if current and current.get("model_profile") is not None:
+        return current["model_profile"]
+    raw = (os.environ.get("GX_P0_PROFILE") or "").strip()
+    return raw or None
+
+
+def active_state_dir() -> Path | None:
+    current = _RUNTIME_SELECTION.get()
+    if current and current.get("state_dir") is not None:
+        return current["state_dir"]
+    return None
 
 
 def _testing(test_mode: bool | None) -> bool:
     return os.environ.get("GX_P0_TEST") == "1" if test_mode is None else test_mode
 
 
-def effort_for(role_or_class: str, *, test_mode: bool | None = None) -> str:
+def effort_for(role_or_class: str, *, test_mode: bool | None = None, provider: str | None = None) -> str:
     """Choose the GX effort for a role or task class; scientific work defaults to max."""
     role = role_or_class.strip().lower().removeprefix("role.").replace("-", "_")
     if _testing(test_mode) or role in _ROUTINE:
-        return "xhigh"
-    return "ultra" if role in _LEADS else "max"
+        effort = "xhigh"
+    else:
+        effort = "ultra" if role in _LEADS else "max"
+    if provider is not None:
+        from . import pools
+        return pools.map_effort_for_provider(provider, effort)
+    return effort
 
 
-def role_profile(kind: str, *, model: str | None = None, test_mode: bool | None = None) -> dict[str, str]:
+def role_profile(
+    kind: str,
+    *,
+    model: str | None = None,
+    test_mode: bool | None = None,
+    provider: str | None = None,
+) -> dict[str, str]:
     return {"model": model or os.environ.get("GX_P0_MODEL") or DEFAULT_MODEL,
-            "effort": effort_for(kind, test_mode=test_mode)}
+            "effort": effort_for(kind, test_mode=test_mode, provider=provider)}
 
 
 def provider_name(*, test_mode: bool | None = None, provider: str | None = None) -> str:
@@ -46,24 +128,76 @@ def provider_name(*, test_mode: bool | None = None, provider: str | None = None)
     return provider
 
 
-def read_overrides():
-    filename = os.environ.get("GX_P0_PROFILE")
-    if not filename:
-        return {}
+def _load_profile_file(filename, *, label: str) -> dict:
     try:
         raw = json.loads(Path(filename).expanduser().read_text(encoding="utf-8"))
     except (OSError, ValueError) as exc:
-        raise ValueError("GX_P0_PROFILE must name a readable JSON file") from exc
-    if not isinstance(raw, dict) or set(raw) - {"default", "roles", "task_classes"}:
-        raise ValueError("The model profile accepts default, roles and task_classes")
+        raise ValueError(f"{label} must name a readable JSON file") from exc
+    if not isinstance(raw, dict) or set(raw) - _PROFILE_KEYS:
+        raise ValueError("The model profile accepts default, roles, task_classes, brain_mode, seat_rules and pools")
+    if "brain_mode" in raw and raw["brain_mode"] not in BRAIN_MODES:
+        raise ValueError(f"Profile brain_mode must be one of {', '.join(BRAIN_MODES)}")
+    if "seat_rules" in raw and not isinstance(raw["seat_rules"], dict):
+        raise ValueError("Profile seat_rules must be a JSON object")
+    if "pools" in raw and not isinstance(raw["pools"], dict):
+        raise ValueError("Profile pools must be a JSON object")
+    for list_key in ("compute_design_modules", "compute_design_tags", "science_analysis_modules"):
+        if list_key in raw:
+            values = raw[list_key]
+            if not isinstance(values, list) or not all(isinstance(v, str) and v.strip() for v in values):
+                raise ValueError(f"Profile {list_key} must list nonempty strings")
     return raw
 
 
+def _merge_profiles(base: dict, overlay: dict) -> dict:
+    merged = dict(base)
+    if "default" in overlay:
+        if isinstance(base.get("default"), dict) and isinstance(overlay["default"], dict):
+            merged["default"] = {**base["default"], **overlay["default"]}
+        else:
+            merged["default"] = overlay["default"]
+    for table in ("roles", "task_classes", "seat_rules", "pools"):
+        if table not in overlay:
+            continue
+        if isinstance(base.get(table), dict) and isinstance(overlay[table], dict):
+            combined = dict(base[table])
+            for key, entry in overlay[table].items():
+                if isinstance(combined.get(key), dict) and isinstance(entry, dict):
+                    combined[key] = {**combined[key], **entry}
+                else:
+                    combined[key] = entry
+            merged[table] = combined
+        else:
+            merged[table] = overlay[table]
+    for key in ("brain_mode", "compute_design_modules", "compute_design_tags", "science_analysis_modules"):
+        if key in overlay:
+            merged[key] = overlay[key]
+    return merged
+
+
+def read_overrides():
+    brain_mode = active_brain_mode()
+    filename = active_model_profile()
+    if brain_mode is None:
+        if not filename:
+            return {}
+        return _load_profile_file(filename, label="GX_P0_PROFILE")
+    from . import pools
+    base = _load_profile_file(pools.profile_path_for_mode(brain_mode), label="brain_mode profile")
+    if not filename:
+        return base
+    overlay = _load_profile_file(filename, label="GX_P0_PROFILE")
+    return _merge_profiles(base, overlay)
+
+
 def _route_fields(value):
-    if not isinstance(value, dict) or set(value) - {"provider", "model", "effort", "tools", "multi_agent"}:
-        raise ValueError("Profile entries accept provider, model, effort, tools and multi_agent")
+    if not isinstance(value, dict) or set(value) - {"provider", "model", "effort", "tools", "multi_agent", "pool_id"}:
+        raise ValueError("Profile entries accept provider, model, effort, tools, multi_agent and pool_id")
     if "multi_agent" in value and type(value["multi_agent"]) is not bool:
         raise ValueError("multi_agent must be a boolean")
+    if "pool_id" in value and (not isinstance(value["pool_id"], str) or
+                               not re.fullmatch(r"[A-Za-z0-9_.-]+", value["pool_id"])):
+        raise ValueError("Supply a valid pool_id in the model profile")
     if "provider" in value:
         if value["provider"] is None:
             raise ValueError("Supply a Codex provider ID")
@@ -82,8 +216,19 @@ def _route_fields(value):
     return value
 
 
+def _seat_rule_fields(value):
+    if not isinstance(value, dict) or set(value) - {"pool_id", "provider", "model", "effort", "role", "tools", "multi_agent"}:
+        raise ValueError("Seat rules accept pool_id, provider, model, effort, role, tools and multi_agent")
+    _route_fields({key: val for key, val in value.items() if key != "role"})
+    if "role" in value and (not isinstance(value["role"], str) or not value["role"].strip()
+                            or value["role"] != value["role"].strip()):
+        raise ValueError("Seat rule role must be a nonempty GX role name")
+    return value
+
+
 def project_routes(document, overrides):
     """Resolve the operator selection once; store the result with the run's policy."""
+    from . import pools
     default = {**_route_fields({"model": role_profile("main")["model"], "provider": provider_name()}),
                **_route_fields(overrides.get("default", {}))}
     classes = overrides.get("task_classes", {})
@@ -100,27 +245,78 @@ def project_routes(document, overrides):
     # baseline for each other role, including simple execution and code authoring.
     for role, role_spec in known.items():
         task_class = role_spec["task_class"]
-        level = effort_for("lead" if role in {"main", "coordinator", "planner"} else task_class)
         route = {**default, **classes.get(task_class, {}), **roles.get(role, {})}
-        selected = route.get("effort", level)
+        route_provider = route["provider"]
+        route_model = route["model"]
+        if pools.pool_for_provider(route_provider) == pools.KIMI_POOL:
+            route_model = pools.normalize_kimi_model(route_model)
+        level = effort_for("lead" if role in {"main", "coordinator", "planner"} else task_class,
+                           provider=route_provider)
+        selected = pools.map_effort_for_provider(route_provider, route.get("effort", level))
         if role != "main" and "tools" in route and "gx_submit_product" not in route["tools"]:
             raise ValueError(f"The {role} task requires gx_submit_product to deliver its result")
-        result[role] = {**route, "effort": selected}
+        result[role] = {**route, "model": route_model, "effort": selected}
     return result
 
 
-def codex_config():
-    home = Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex")
+def project_seat_rules(document, overrides, routes):
+    """Normalize seat-category routing rules from the selected profile, if any."""
+    raw_rules = overrides.get("seat_rules")
+    if not raw_rules:
+        return {}
+    if not isinstance(raw_rules, dict):
+        raise ValueError("Profile seat_rules must be a JSON object")
+    from . import pools
+    known_roles = {"main": document["roles"]["coordinator"], **document["roles"]}
+    default = {**_route_fields({"model": role_profile("main")["model"], "provider": provider_name()}),
+               **_route_fields(overrides.get("default", {}))}
+    projected = {}
+    for category, rule in raw_rules.items():
+        if not isinstance(category, str) or not category.strip() or category != category.strip():
+            raise ValueError("Seat rule keys must be nonempty identifiers")
+        _seat_rule_fields(rule)
+        role = rule.get("role") or ("main" if category == "main" else "planner")
+        if role not in known_roles:
+            raise ValueError(f"Seat rule {category!r} names an unknown GX role {role!r}")
+        base_route = routes.get(role) or default
+        provider = rule.get("provider") or base_route["provider"]
+        pool_id = rule.get("pool_id") or pools.pool_for_provider(provider)
+        model = rule.get("model") or base_route["model"]
+        if pool_id == pools.KIMI_POOL or pools.pool_for_provider(provider) == pools.KIMI_POOL:
+            model = pools.normalize_kimi_model(model)
+        raw_effort = rule.get("effort") or base_route["effort"]
+        effort = pools.map_effort_for_provider(provider, raw_effort)
+        entry = {
+            "pool_id": pool_id,
+            "provider": provider,
+            "model": model,
+            "effort": effort,
+            "role": role,
+        }
+        if "multi_agent" in rule:
+            entry["multi_agent"] = rule["multi_agent"]
+        if "tools" in rule:
+            entry["tools"] = list(rule["tools"])
+        projected[category] = entry
+    return projected
+
+
+def codex_config(home: str | Path | None = None):
+    if home is not None:
+        target = Path(home).expanduser()
+    else:
+        from . import pools
+        target = pools.pool_home(pools.OAUTH_POOL, environ=os.environ)
     try:
-        with (home / "config.toml").open("rb") as stream:
-            config = tomllib.load(stream)
+        with (target / "config.toml").open("rb") as stream:
+            cfg = tomllib.load(stream)
     except FileNotFoundError:
         return {}
     except (OSError, ValueError) as exc:
         raise ValueError("Codex config.toml is unreadable") from exc
-    if not isinstance(config.get("model_providers", {}), dict):
+    if not isinstance(cfg.get("model_providers", {}), dict):
         raise ValueError("Codex model_providers must be a TOML table")
-    return config
+    return cfg
 
 
 def provider_endpoint(provider, config, *, test_mode, environ=None):
@@ -267,7 +463,8 @@ def clash_env(*, check: bool = True, native_http: bool = False) -> dict[str, str
 
 
 def codex_executable() -> str:
-    return os.environ.get("GX_P0_CODEX") or "codex"
+    from . import codex_runtime
+    return codex_runtime.resolve_text()
 
 
 def codex_argv(*, test_mode: bool | None = None, provider: str | None = None) -> list[str]:
@@ -281,11 +478,14 @@ def codex_argv(*, test_mode: bool | None = None, provider: str | None = None) ->
 
 
 def app_server_argv(*, test_mode: bool | None = None, provider: str | None = None) -> list[str]:
-    args = [*codex_argv(test_mode=test_mode, provider=provider), "--enable", "goals"]
+    chosen_provider = provider_name(test_mode=test_mode, provider=provider)
+    args = [*codex_argv(test_mode=test_mode, provider=chosen_provider), "--enable", "goals"]
     if _testing(test_mode):
+        from . import pools
+        test_effort = pools.map_effort_for_provider(chosen_provider, "xhigh")
         args.extend([
-            "-c", 'model_reasoning_effort="xhigh"',
-            "-c", 'agents.default_subagent_reasoning_effort="xhigh"',
+            "-c", f"model_reasoning_effort={json.dumps(test_effort)}",
+            "-c", f"agents.default_subagent_reasoning_effort={json.dumps(test_effort)}",
             "-c", "features.multi_agent_v2={enabled=true,expose_spawn_agent_model_overrides=false}",
         ])
     return [*args, "-c", 'experimental_thread_store={type="local"}', "app-server", "--listen", "stdio://"]

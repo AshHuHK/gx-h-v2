@@ -605,6 +605,11 @@ class Driver:
 
     @property
     def read_fds(self):
+        if self._native is None:
+            return ()
+        fds = getattr(self._native, "read_fds", None)
+        if fds is not None:
+            return fds
         client = getattr(self._native, "client", None)
         return getattr(getattr(client, "transport", None), "read_fds", ())
 

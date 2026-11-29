@@ -9,6 +9,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
+from acceptance.release_runtime import provision_runtime
 from acceptance.v622.test_close import SurveyedStudy
 from gx_core import config, contracts
 from gx_core.artifacts import ArtifactService
@@ -26,6 +27,7 @@ def start(case, *, outputs=("readings.json",), samples=1, old=False, delegated=F
     tmp = Path(case.enterContext(tempfile.TemporaryDirectory()))
     release = tmp / "package/gx-h"
     release.mkdir(parents=True)
+    provision_runtime(ROOT, release.parent)
     # The real executable resolves its own gx_core/config from this isolated checkout.
     for name in ("contracts", "adapters", "runtime", "workflows"):
         (release / name).symlink_to(config.HARNESS_ROOT / name, target_is_directory=True)

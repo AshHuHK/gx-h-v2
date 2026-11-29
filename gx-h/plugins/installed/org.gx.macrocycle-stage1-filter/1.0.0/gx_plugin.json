@@ -1,0 +1,28 @@
+{
+  "id": "org.gx.macrocycle-stage1-filter",
+  "version": "1.0.0",
+  "api_version": "1.0",
+  "kind": "bundle",
+  "entrypoint": "plugin:register",
+  "gx_compat": ">=3.0,<4.0",
+  "dependencies": [],
+  "labels": {
+    "gx_capability_collections": "macrocycle_design",
+    "gx_capability_tags": "macrocycle_closure_validation,macrocycle_design,peptide_design,biophys_filter,structure_validation",
+    "gx_capability_tags_zh": "大环闭合验证,大环肽设计,多肽设计,生物物理过滤,结构验证",
+    "gx_science_io": "gx.target_spec/1 + structure -> gx.candidate_cohort/1 + passing-candidate.cif + stage1-qc.json"
+  },
+  "extensions": [
+    {
+      "id": "macrocycle-stage1-filter",
+      "contract": "capability",
+      "version": "1.0"
+    },
+    {
+      "id": "macrocycle-stage1-filter-binding",
+      "contract": "goal_method",
+      "version": "1.0"
+    }
+  ],
+  "description": "Deterministic Stage-1 macrocycle QC filter: self-calibrates on upstream known-closed macrocycles (4DJS, 7BOB, 6RLV) on every run, verifies explicit _struct_conn covalent closure (rejecting close endpoints without a bond declaration as in the stripped 6BEN control), checks closing bond length (1.28-1.38 A amide/lactam or 1.93-2.13 A disulfide), intra-ring non-adjacent heavy-atom steric clashes (< 2.0 A), physicochemical descriptors, Duval cyclic-shift identity, and exact minimum heavy-atom clearance from every forbidden target residue."
+}

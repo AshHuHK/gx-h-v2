@@ -1,0 +1,12 @@
+{
+  "schema": "gx.ccd_mirror_receipt/1",
+  "source": "/inspire/ssd/tenant_predefaa-9a1b-4522-bb10-8850f313be13/global_public/Protein/data/Enzyme_Databases/PDB_CCD/releases/snapshot_20261030/raw/components.cif.gz",
+  "source_sha256": "d5be0434a719108e2dd50708b17b0af26b088c1ce7d751a668aeecf9bdc26949",
+  "layout": "<root>/<first letter>/<CODE>/<CODE>.cif",
+  "root": "/inspire/ssd/tenant_predefaa-9a1b-4522-bb10-8850f313be13/global_public/ash_proj/data/ccd-mirror/snapshot_20261030",
+  "components_present": 51537,
+  "written_this_run": 51537,
+  "skipped_unsafe_codes": 0,
+  "consumer": "atomworks.io via CCD_MIRROR_PATH",
+  "note": "CCD_MIRROR_PATH is consulted exclusively once set, so an incomplete mirror silently removes every code it lacks."
+}

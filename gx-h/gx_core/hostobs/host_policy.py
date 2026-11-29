@@ -200,20 +200,27 @@ P0_SOURCE = "gx_p0_app_server"
 
 
 def p0_policy():
-    from ..p0 import profiles
+    from ..p0 import pools, profiles
     from ..domain import clock
     document, _ = for_host("codex")
     overrides = profiles.read_overrides()
     routes = profiles.project_routes(document, overrides)
+    seat_rules = profiles.project_seat_rules(document, overrides, routes)
     main = routes["main"]
     model = main["model"]
     models = {r["model"] for r in routes.values()}
+    for rule in seat_rules.values():
+        models.add(rule["model"])
     document["pinned_model"] = {"id": model, "aliases": []}
     document["p0_class_efforts"] = {}
     for name, settings in document["task_classes"].items():
         defaults = {**overrides.get("default", {}), **overrides.get("task_classes", {}).get(name, {})}
-        level = defaults.get("effort", profiles.effort_for(name))
-        class_model = defaults.get("model", profiles.role_profile(name)["model"])
+        class_provider = defaults.get("provider", profiles.provider_name())
+        raw_level = defaults.get("effort", profiles.effort_for(name, provider=class_provider))
+        level = pools.map_effort_for_provider(class_provider, raw_level)
+        class_model = defaults.get("model", profiles.role_profile(name, provider=class_provider)["model"])
+        if pools.pool_for_provider(class_provider) == pools.KIMI_POOL:
+            class_model = pools.normalize_kimi_model(class_model)
         models.add(class_model)
         document["p0_class_efforts"][name] = level
         settings["model"] = class_model
@@ -229,12 +236,36 @@ def p0_policy():
     document["native_coordinator_observation"].update(default_effort=main["effort"],
                                                        accepted_efforts=[main["effort"]])
     document["p0_role_profiles"] = routes
+    brain_mode = profiles.active_brain_mode() or overrides.get("brain_mode")
+    if brain_mode is not None or seat_rules or overrides.get("pools"):
+        if brain_mode is not None:
+            document["p0_brain_mode"] = brain_mode
+        if seat_rules:
+            document["p0_seat_rules"] = seat_rules
+        pool_map: dict[str, set[str]] = {}
+        for route in (*routes.values(), *seat_rules.values()):
+            prov = route["provider"]
+            pid = route.get("pool_id") or pools.pool_for_provider(prov)
+            pool_map.setdefault(pid, set()).add(prov)
+        extra_pools = overrides.get("pools") if isinstance(overrides.get("pools"), Mapping) else {}
+        document["p0_provider_pools"] = {
+            pid: {"pool_id": pid, "providers": sorted(provs),
+                  **(extra_pools[pid] if isinstance(extra_pools.get(pid), Mapping) else {})}
+            for pid, provs in sorted(pool_map.items())
+        }
+        classification = {
+            key: list(overrides[key])
+            for key in ("compute_design_modules", "compute_design_tags", "science_analysis_modules")
+            if key in overrides
+        }
+        if classification:
+            document["p0_seat_classification"] = classification
     document["p0_unknown_provider_parallel_turns"] = config.limits().get("native_provider", {}).get(
         "unknown_parallel_turns", 1)
     # The pinned host must advertise the selected effort for each real route.
     # Older saved runs retain the catalog setting under which their threads were created.
-    local_fixture = os.environ.get("GX_P0_TEST") == "1" and main["provider"] != "openai"
-    document["p0_check_catalog"] = bool(not local_fixture or overrides or os.environ.get("GX_P0_PROVIDER"))
+    local_fixture = profiles._testing(None) and main["provider"] != "openai"
+    document["p0_check_catalog"] = bool(not local_fixture or overrides or profiles.os.environ.get("GX_P0_PROVIDER"))
     problems = policy.problems_in(document)
     if problems:
         raise SchemaInvalid("invalid P0 project model policy", details={"problems": problems})
@@ -265,22 +296,35 @@ def p0_provider_for_run(run):
 
 
 def p0_host():
-    from ..p0 import profiles
+    from ..p0 import pools, profiles
     document, digest = p0_policy()
     main = document["p0_role_profiles"]["main"]["provider"]
-    test = os.environ.get("GX_P0_TEST") == "1"
-    config = profiles.codex_config()
+    test = profiles._testing(None)
+    state_dir = profiles.active_state_dir()
+    all_providers = {r["provider"] for r in document["p0_role_profiles"].values()}
+    all_providers.update(r["provider"] for r in document.get("p0_seat_rules", {}).values())
+    configs_by_pool = {}
     endpoints = {}
-    for provider in sorted({r["provider"] for r in document["p0_role_profiles"].values()}):
-        url = profiles.provider_endpoint(provider, config, test_mode=test)
+    for provider in sorted(all_providers):
+        pool_id = pools.pool_for_provider(provider)
+        if pool_id not in configs_by_pool:
+            configs_by_pool[pool_id] = pools.pool_codex_config(
+                pool_id, state_dir=state_dir, test_mode=test
+            )
+        url = profiles.provider_endpoint(provider, configs_by_pool[pool_id], test_mode=test)
         if test and url:
             endpoints[provider] = url
-    return document, digest, {"kind": "codex", "policy_selection": {
+    selection = {
         "source": P0_SOURCE, "policy_sha256": digest,
         "test_mode": test, "model_provider": main, "test_base_url": endpoints.get(main),
         "test_endpoints": endpoints,
         "policy_snapshot_sha256": digest, "identity_sha256": ids.sha256_of_obj(
-            {"client": P0_SOURCE, "protocol": "rust-v0.169.0"})}}
+            {"client": P0_SOURCE, "protocol": "rust-v0.169.0"}),
+    }
+    brain_mode = profiles.active_brain_mode() or document.get("p0_brain_mode")
+    if brain_mode is not None:
+        selection["brain_mode"] = brain_mode
+    return document, digest, {"kind": "codex", "policy_selection": selection}
 
 
 def for_new_run(ctx: Any, record: Mapping[str, Any]) -> tuple[dict[str, Any], str, dict[str, Any]]:

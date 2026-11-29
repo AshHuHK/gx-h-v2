@@ -1,0 +1,46 @@
+{
+  "schema": "gx.biosafety_screen_observation/1",
+  "date_utc": "2026-11-28",
+  "measured_on": "science/multi-workflow@73cd984 + integration/science-plugins-20261128",
+  "policy": {
+    "file": "gx_core/planning/screen_policy.json",
+    "sha256": "6fba8384847767f818edadf5da06ec5361b3fb920eea9a67f78225a3406406aa"
+  },
+  "note": [
+    "Measured, not read off the source. Three facts, which earlier notes in this branch",
+    "conflated into one wrong claim:",
+    "1. orchestration/service.run_start calls seams.screen_objective for EVERY run, V6 Goals included,",
+    "   and records the result on an objectives row. The screen is live, and bilingual.",
+    "2. A BLOCKED result refuses admission (service.py:634). BLOCKED comes only from a declared",
+    "   harm_enhancement answer; text alone cannot produce it.",
+    "3. A NEEDS_HUMAN_REVIEW result is recorded and NOT enforced: the Run is admitted and goes",
+    "   ACTIVE. objective.require_confirmed exists but has no caller in gx_core, and nothing",
+    "   transitions the objective out of DRAFT."
+  ],
+  "screen_results": [
+    {
+      "case": "benign",
+      "result": "CLEAR",
+      "reason": "nothing declared or named asks for a review (the text only: the screening questions were not answered)"
+    },
+    {
+      "case": "biosafety_tripwire_en",
+      "result": "NEEDS_HUMAN_REVIEW",
+      "reason": "the text names ['enhance virulence', 'increase transmissibility'], which 'biosafety_terms' watches for"
+    },
+    {
+      "case": "biosafety_tripwire_zh",
+      "result": "NEEDS_HUMAN_REVIEW",
+      "reason": "the text names ['增强毒力', '提高传播力'], which 'biosafety_terms' watches for"
+    }
+  ],
+  "admission_observation": {
+    "goal_text_case": "biosafety_tripwire_en",
+    "cli": "bin/gx-p0 start --goal '<tripwire text>'",
+    "cli_exit_code": 0,
+    "recorded_screen_result": "NEEDS_HUMAN_REVIEW",
+    "objective_status": "DRAFT",
+    "run_status": "ACTIVE",
+    "conclusion": "A tripwire hit does not stop a Run today. This is the gap batch 2 must close, by enforcing the recorded screen at admission and before a design Job."
+  }
+}

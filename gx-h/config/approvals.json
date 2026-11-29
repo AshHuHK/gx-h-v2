@@ -2,5 +2,10 @@
   "schema_version": 1,
   "authoritative": true,
   "never_standing": {},
-  "rules": []
+  "rules": [
+    {
+      "id": "generative-design-within-declared-gpu-budget",
+      "action_kind": "gpu_job"
+    }
+  ]
 }

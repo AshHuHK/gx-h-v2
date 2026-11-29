@@ -1,0 +1,15 @@
+{
+  "id": "org.gx.knowledge.macrocycle-design-playbook",
+  "version": "1.0.0",
+  "api_version": "1.0",
+  "kind": "knowledge",
+  "gx_compat": ">=3.0,<4.0",
+  "dependencies": [],
+  "extensions": [],
+  "labels": {
+    "gx_capability_collections": "macrocycle_design",
+    "gx_capability_tags": "macrocycle_design,peptide_design,cyclic_peptide,sop,playbook,structure_validation",
+    "gx_capability_tags_zh": "大环肽设计,多肽设计,环肽设计,标准操作规程,结构验证"
+  },
+  "description": "Universal, zero-whitelist SOP for cyclic macrocycle binder design across target preparation and residue-offset crosswalks, BoltzGen cyclic generation, deterministic Stage-1 closure and forbidden-site clearance QC, and orthogonal topology-preserving Boltz-2 co-folding evaluation."
+}

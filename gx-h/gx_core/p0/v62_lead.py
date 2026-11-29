@@ -18,6 +18,27 @@ def branch_ids(conn, run_id):
     return {row[0] for row in conn.execute("SELECT branch_id FROM v62_modules WHERE run_id=?", (run_id,))}
 
 
+def attach_pinned_handoff_header(conn, brief, cursor=None):
+    from . import seat_routing
+    scope = brief.get("scope", "run")
+    header = seat_routing.build_pinned_handoff_header(conn, brief["run_id"], scope, brief, through_cursor=cursor)
+    has_multi_pool = seat_routing.has_multi_pool_seats(conn, brief["run_id"])
+    should_attach = bool(
+        brief.get("module_reports")
+        or brief.get("module_report_index")
+        or brief.get("research_intents")
+        or brief.get("research_topic_findings")
+        or brief.get("quantitative_commitments")
+        or header.get("signed_module_handoffs")
+        or has_multi_pool
+    )
+    if should_attach:
+        brief["pinned_handoff_header"] = header
+        pinned_refs = [r for r in header.get("pinned_evidence_refs", ()) if isinstance(r, str) and r]
+        if pinned_refs:
+            brief["evidence_refs"] = list(dict.fromkeys([*brief.get("evidence_refs", ()), *pinned_refs]))
+
+
 def attach_reports(conn, brief, cursor, policy):
     from . import v62_reports
     reports, report_index = v62_reports.report_views(conn, brief["run_id"], through_cursor=cursor,
@@ -28,6 +49,7 @@ def attach_reports(conn, brief, cursor, policy):
         brief["module_report_index"] = report_index
     released = v62_reports.released_evidence_refs(conn, brief["run_id"], through_cursor=cursor)
     brief["evidence_refs"] = list(dict.fromkeys([*brief["evidence_refs"], *released]))
+    attach_pinned_handoff_header(conn, brief, cursor)
     return released
 
 
@@ -212,6 +234,10 @@ def deliver(conn, brief, limit):
         trigger.update(refresh=refresh, changes=[], refresh_change_count=len(rows))
     # Reserve headers before any variable-length content is fitted. Opening a
     # new empty section on a full packet can itself exceed the native limit.
+    pinned_source = brief.get("pinned_handoff_header")
+    pin_first = bool(pinned_source and limit >= 16384)
+    if pin_first:
+        packet["pinned_handoff_header"] = {}
     for section in ("quantitative_commitments", "prior_pi_objectives", "withdrawn_goal_passages", "core_materials", "research_joins", "research_topic_findings", "recipe_decisions", "research_intents",
                     "pi_dialogue", "comparisons"):
         if brief.get(section):
@@ -234,6 +260,46 @@ def deliver(conn, brief, limit):
             return True
         owner[key].pop()
         return False
+
+    def _pack_pinned_header(*, max_floor):
+        from . import seat_routing
+        if not pinned_source:
+            return
+        if "pinned_handoff_header" not in packet:
+            packet["pinned_handoff_header"] = {}
+            if _size(packet) > room:
+                packet.pop("pinned_handoff_header", None)
+                return
+        for pinned_ref in pinned_source.get("pinned_evidence_refs", ()):
+            if isinstance(pinned_ref, str) and pinned_ref and pinned_ref not in packet["evidence_refs"]:
+                append("evidence_refs", pinned_ref)
+        base_without_pinned = _size(packet) - _size(packet["pinned_handoff_header"])
+        pinned_budget = min(max_floor, max(0, room - base_without_pinned))
+        fitted = seat_routing.fit_pinned_handoff_header(pinned_source, pinned_budget)
+        packet["pinned_handoff_header"] = fitted
+        if _size(packet) > room:
+            extra = _size(packet) - room
+            tight = max(64, _size(fitted) - extra)
+            packet["pinned_handoff_header"] = seat_routing.fit_pinned_handoff_header(fitted, tight)
+        if _size(packet) > room:
+            # Never empty pinned_handoff_header when reserved first: keep its minimal identity fields.
+            minimal = {
+                "goal_version": pinned_source.get("goal_version"),
+                "goal_excerpt": _excerpt(pinned_source.get("goal_excerpt") or "", 48),
+                "pinned_evidence_refs": list(pinned_source.get("pinned_evidence_refs", ()))[:1],
+                "signed_module_handoffs": [
+                    {k: h[k] for k in ("module_instance_id", "report_ref", "handoff_state") if k in h}
+                    for h in pinned_source.get("signed_module_handoffs", ())[:1]
+                ],
+            }
+            packet["pinned_handoff_header"] = minimal
+            if _size(packet) > room:
+                packet["pinned_handoff_header"] = {"goal_version": pinned_source.get("goal_version")}
+                if _size(packet) > room:
+                    packet.pop("pinned_handoff_header", None)
+
+    if pin_first:
+        _pack_pinned_header(max_floor=min(room // 4, 8192))
 
     for section in ("quantitative_commitments", "prior_pi_objectives", "withdrawn_goal_passages"):
         allowance = room // 8
@@ -272,8 +338,10 @@ def deliver(conn, brief, limit):
         trigger["changes"].reverse()
 
     if brief.get("pi_dialogue"):
+        dialogue_allowance = room // 6
         for item in reversed(brief["pi_dialogue"]):
-            if not append("pi_dialogue", item):
+            dialogue_allowance -= _size(item) + 1
+            if dialogue_allowance < 0 or not append("pi_dialogue", item):
                 break
     # Reserve space for adverse results and their durable citations ahead of routine inventory.
     recent_failures = {item.get("node_id") for item in brief.get("observations", ())
@@ -325,12 +393,15 @@ def deliver(conn, brief, limit):
         for group, original, key in items:
             if (summary := placed.get(original.get(key))) is None:
                 continue
-            append("evidence_refs", original[key])
+            if original[key] not in packet["evidence_refs"]:
+                append("evidence_refs", original[key])
             for name in ("status","module_instance_id","event_id","node_id","source_job_id","applicability","counterevidence"):
                 if name in original and name not in summary:
                     summary[name] = original[name]
                     if _size(packet) > room:
                         del summary[name]
+    if pinned_source and not pin_first:
+        _pack_pinned_header(max_floor=min(room // 4, 8192))
     for report in [*adverse, *ordinary]:
         if report["report_ref"] in placed:
             continue
@@ -342,7 +413,8 @@ def deliver(conn, brief, limit):
             first = contrary[0]
             summary["counterevidence"] = [{**first, "text": _excerpt(first["text"], 256), "source_refs": first["source_refs"][:1]}]
         if append("module_reports", summary):
-            append("evidence_refs", report["report_ref"])
+            if report["report_ref"] not in packet["evidence_refs"]:
+                append("evidence_refs", report["report_ref"])
             if "verified_metrics" in report:
                 proof_fields = ("verified_metrics", "source_quotations")
             else:

@@ -1,0 +1,305 @@
+{
+  "entry_script": "job-scripts/boltz2_cofold_eval.py",
+  "manifest": {
+    "capability_id": "macrocycle-boltz2-cofold-eval",
+    "version": "1",
+    "kind": "SCIENTIFIC_TOOL",
+    "env_id": "boltz2_latest",
+    "entry": {
+      "argv_template": [
+        "{env.python}",
+        "-I",
+        "-B",
+        "{entry_script}",
+        "--structure",
+        "{in.structure}",
+        "--target-spec",
+        "{in.target_spec}",
+        "--boltz-cache",
+        "{data.0}",
+        "--boltz-bin",
+        "{data.1}",
+        "--mode",
+        "{param.mode}",
+        "--binder-chain",
+        "{param.binder_chain}",
+        "--seed",
+        "{param.seed}",
+        "--recycling-steps",
+        "{param.recycling_steps}",
+        "--sampling-steps",
+        "{param.sampling_steps}",
+        "--diffusion-samples",
+        "{param.diffusion_samples}",
+        "--hotspot-contact-cutoff",
+        "{param.hotspot_contact_cutoff}",
+        "--forbidden-clearance-angstrom",
+        "{param.forbidden_clearance_angstrom}",
+        "--out",
+        "{out.dir}"
+      ],
+      "launch_env": {
+        "HF_HUB_OFFLINE": "1",
+        "TRANSFORMERS_OFFLINE": "1",
+        "HF_HUB_DISABLE_TELEMETRY": "1",
+        "WANDB_MODE": "disabled"
+      }
+    },
+    "parameter_defaults": {
+      "mode": "auto",
+      "binder_chain": "",
+      "seed": 42,
+      "recycling_steps": 3,
+      "sampling_steps": 50,
+      "diffusion_samples": 1,
+      "hotspot_contact_cutoff": 4.0,
+      "forbidden_clearance_angstrom": 4.0
+    },
+    "method_card": {
+      "family": "orthogonal_structure_validation",
+      "objective": "Orthogonally refold a designed cyclic macrocycle (monomer or target-bound complex) with Boltz-2 while preserving covalent cyclic topology, then quantify post-refold bond closure, backbone/pose RMSD, confidence (pLDDT, ipTM, iPAE), buried surface area (delta-SASA), hotspot engagement, and forbidden-site clearance.",
+      "mechanism": "Preflights all offline Boltz-2 cache files (mols, mols.tar, boltz2_conf.ckpt, boltz2_aff.ckpt) before launch. Extracts polymer sequences from the input structure (mapping D-amino acid 3-letter codes to L-1-letter proxies with an explicit chirality limitation notice when present), writes a Boltz-2 YAML with msa: empty and cyclic: true on the macrocycle chain, and runs Boltz-2 offline via {env.python} with --model boltz2 --no_kernels --use_potentials --write_full_pae --output_format mmcif --num_workers 0 under a short (<70 char) TMPDIR. Evaluates the top refolded model (*_model_0.cif): measures post-refold C_last-N_first bond length and appends an explicit _struct_conn covale record to refolded-complex.cif ONLY if post_refold_closed is True (1.28-1.38 A); computes Kabsch binder CA RMSD and (in complex mode) target-aligned binder pose RMSD, normalized binder mean pLDDT (0-100), ipTM, cross-chain mean iPAE, Shrake-Rupley Fibonacci-sphere (92-point, 1.4 A probe) delta-SASA, hotspot contact coverage, and post-refold minimum heavy-atom clearance to every declared forbidden residue.",
+      "estimator": "Thirteen quantitative outputs bound via JSON pointer metrics: post_refold_closure_bond_angstrom, post_refold_closed (0/1), binder_backbone_rmsd_angstrom, binder_mean_plddt (0-100 scale), iptm, mean_ipae_angstrom, delta_sasa_angstrom2 (SASA_target + SASA_binder - SASA_complex), hotspot_coverage_fraction, post_refold_min_forbidden_clearance_angstrom, complex_binder_pose_rmsd_angstrom, complex_plddt (0-100 scale), ptm, and hotspot_contacts_count. Complex-only metrics are emitted as null (unavailable) in monomer mode rather than fabricated as zero.",
+      "training_data_lineage": "Uses upstream released Boltz-2 checkpoints (boltz2_conf.ckpt, boltz2_aff.ckpt) and CCD mols cache provisioned locally on this station. No local retraining or fine-tuning.",
+      "applicable_domain": {
+        "structure": {
+          "accepts": "Any cyclic macrocycle monomer (e.g. 6BEN) or target-macrocycle complex in mmCIF/PDB format paired with a gx.target_spec/1.",
+          "randomness": {
+            "mode": "seeded",
+            "seed_parameter": "seed"
+          }
+        }
+      }
+    },
+    "source": {
+      "path": "{harness}/plugins/installed/org.gx.macrocycle-cofold-eval/1.0.0/job-scripts/boltz2_cofold_eval.py",
+      "sha256": "28d56bbd68c2fee25d58495f69e7f73080eec6e86675c85156ac5d78fee5e01e"
+    },
+    "licence": "GX release source. Boltz-2 is a runtime dependency invoked offline through its installed entrypoint.",
+    "licence_basis": "Boltz-2 is distributed under the MIT License; weights and CCD cache are held locally offline. Public wwPDB archival coordinates are CC0.",
+    "resources": {
+      "cpu_threads": 4,
+      "wall_seconds": 1200,
+      "memory_mib": 24576,
+      "gpu": {
+        "scope": "generative_protein_design",
+        "memory_mib": 8192
+      }
+    },
+    "weights": [],
+    "required_data": [
+      "{harness}/var/science-data/boltz-cache",
+      "{env.prefix}/bin/boltz"
+    ],
+    "outputs": [
+      {
+        "name": "candidate-cohort.json",
+        "kind": "file:gx_candidate_cohort",
+        "required": true,
+        "nature": "model_prediction",
+        "source_roles": [
+          "structure",
+          "target_spec"
+        ],
+        "metric_specs": {
+          "post_refold_closure_bond_angstrom": {
+            "reader": "json/1",
+            "op": "decimal/1",
+            "pointer": "/candidates/0/closure/bond_length_angstrom",
+            "unit": "angstrom",
+            "places": 3,
+            "scope": {
+              "cohort": "/cohort_id",
+              "target": "/target_id",
+              "capability": "/produced_by/capability"
+            }
+          },
+          "post_refold_closed": {
+            "reader": "json/1",
+            "op": "integer/1",
+            "pointer": "/candidates/0/scores/0/value",
+            "unit": "1",
+            "places": 0,
+            "scope": {
+              "cohort": "/cohort_id",
+              "target": "/target_id",
+              "capability": "/produced_by/capability"
+            }
+          },
+          "binder_backbone_rmsd_angstrom": {
+            "reader": "json/1",
+            "op": "decimal/1",
+            "pointer": "/candidates/0/scores/1/value",
+            "unit": "angstrom",
+            "places": 3,
+            "scope": {
+              "cohort": "/cohort_id",
+              "target": "/target_id",
+              "capability": "/produced_by/capability"
+            }
+          },
+          "binder_mean_plddt": {
+            "reader": "json/1",
+            "op": "decimal/1",
+            "pointer": "/candidates/0/scores/2/value",
+            "unit": "1",
+            "places": 2,
+            "scope": {
+              "cohort": "/cohort_id",
+              "target": "/target_id",
+              "capability": "/produced_by/capability"
+            }
+          },
+          "iptm": {
+            "reader": "json/1",
+            "op": "decimal/1",
+            "pointer": "/candidates/0/scores/3/value",
+            "unit": "1",
+            "places": 4,
+            "scope": {
+              "cohort": "/cohort_id",
+              "target": "/target_id",
+              "capability": "/produced_by/capability"
+            }
+          },
+          "mean_ipae_angstrom": {
+            "reader": "json/1",
+            "op": "decimal/1",
+            "pointer": "/candidates/0/scores/4/value",
+            "unit": "angstrom",
+            "places": 3,
+            "scope": {
+              "cohort": "/cohort_id",
+              "target": "/target_id",
+              "capability": "/produced_by/capability"
+            }
+          },
+          "delta_sasa_angstrom2": {
+            "reader": "json/1",
+            "op": "decimal/1",
+            "pointer": "/candidates/0/scores/5/value",
+            "unit": "angstrom2",
+            "places": 2,
+            "scope": {
+              "cohort": "/cohort_id",
+              "target": "/target_id",
+              "capability": "/produced_by/capability"
+            }
+          },
+          "hotspot_coverage_fraction": {
+            "reader": "json/1",
+            "op": "decimal/1",
+            "pointer": "/candidates/0/scores/6/value",
+            "unit": "1",
+            "places": 4,
+            "scope": {
+              "cohort": "/cohort_id",
+              "target": "/target_id",
+              "capability": "/produced_by/capability"
+            }
+          },
+          "post_refold_min_forbidden_clearance_angstrom": {
+            "reader": "json/1",
+            "op": "decimal/1",
+            "pointer": "/candidates/0/scores/7/value",
+            "unit": "angstrom",
+            "places": 3,
+            "scope": {
+              "cohort": "/cohort_id",
+              "target": "/target_id",
+              "capability": "/produced_by/capability"
+            }
+          },
+          "complex_binder_pose_rmsd_angstrom": {
+            "reader": "json/1",
+            "op": "decimal/1",
+            "pointer": "/candidates/0/scores/8/value",
+            "unit": "angstrom",
+            "places": 3,
+            "scope": {
+              "cohort": "/cohort_id",
+              "target": "/target_id",
+              "capability": "/produced_by/capability"
+            }
+          },
+          "complex_plddt": {
+            "reader": "json/1",
+            "op": "decimal/1",
+            "pointer": "/candidates/0/scores/9/value",
+            "unit": "1",
+            "places": 2,
+            "scope": {
+              "cohort": "/cohort_id",
+              "target": "/target_id",
+              "capability": "/produced_by/capability"
+            }
+          },
+          "ptm": {
+            "reader": "json/1",
+            "op": "decimal/1",
+            "pointer": "/candidates/0/scores/10/value",
+            "unit": "1",
+            "places": 4,
+            "scope": {
+              "cohort": "/cohort_id",
+              "target": "/target_id",
+              "capability": "/produced_by/capability"
+            }
+          },
+          "hotspot_contacts_count": {
+            "reader": "json/1",
+            "op": "integer/1",
+            "pointer": "/candidates/0/scores/11/value",
+            "unit": "1",
+            "places": 0,
+            "scope": {
+              "cohort": "/cohort_id",
+              "target": "/target_id",
+              "capability": "/produced_by/capability"
+            }
+          }
+        }
+      },
+      {
+        "name": "refolded-complex.cif",
+        "kind": "file:mmcif_structure",
+        "required": true,
+        "nature": "model_prediction",
+        "source_roles": [
+          "structure",
+          "target_spec"
+        ]
+      },
+      {
+        "name": "refolded",
+        "kind": "dir:mmcif_structure",
+        "required": false,
+        "nature": "model_prediction",
+        "source_roles": [
+          "structure",
+          "target_spec"
+        ]
+      },
+      {
+        "name": "interface-metrics.json",
+        "kind": "file:json_report",
+        "required": true,
+        "nature": "model_prediction",
+        "source_roles": [
+          "structure",
+          "target_spec"
+        ]
+      },
+      {
+        "name": "upstream-run.log",
+        "kind": "file:upstream_log",
+        "required": true,
+        "nature": "observed",
+        "source_roles": [
+          "structure"
+        ]
+      }
+    ],
+    "limitations": "Requires a CUDA GPU under the generative_protein_design scope and complete offline Boltz-2 cache (mols, mols.tar, boltz2_conf.ckpt, boltz2_aff.ckpt). Runs in single-sequence mode (msa: empty) to avoid template/MSA leakage on de novo binders. Standard Boltz-2 protein sequences model L-amino acids; when an input macrocycle contains D-amino acids (e.g. 6BEN DAR/DPR/DGN), they are mapped to L-enantiomer 1-letter proxies and explicitly flagged as a stereochemical limitation. Co-folding metrics assess computational structural compatibility only and never establish experimental binding affinity, permeability, stability, or biological activity."
+  }
+}

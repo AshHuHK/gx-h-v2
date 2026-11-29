@@ -1,0 +1,151 @@
+{
+  "brain_mode": "mode-a",
+  "default": {
+    "provider": "kimi",
+    "model": "kimi-k3.1-pro",
+    "effort": "high"
+  },
+  "roles": {
+    "main": {
+      "provider": "kimi",
+      "model": "kimi-k3.1-pro",
+      "effort": "high"
+    },
+    "coordinator": {
+      "provider": "kimi",
+      "model": "kimi-k3.1-pro",
+      "effort": "high"
+    },
+    "planner": {
+      "provider": "kimi",
+      "model": "kimi-k3.1-pro",
+      "effort": "high"
+    },
+    "executor": {
+      "provider": "kimi",
+      "model": "kimi-k3.1-pro",
+      "effort": "high"
+    },
+    "adapter_author": {
+      "provider": "kimi",
+      "model": "kimi-k3.1-pro",
+      "effort": "high"
+    },
+    "skill_author": {
+      "provider": "kimi",
+      "model": "kimi-k3.1-pro",
+      "effort": "high"
+    },
+    "improver": {
+      "provider": "kimi",
+      "model": "kimi-k3.1-pro",
+      "effort": "high"
+    },
+    "researcher": {
+      "provider": "openai",
+      "model": "gpt-6.2-astra",
+      "effort": "max"
+    },
+    "evidence_reviewer": {
+      "provider": "openai",
+      "model": "gpt-6.2-astra",
+      "effort": "max"
+    },
+    "evaluation_designer": {
+      "provider": "openai",
+      "model": "gpt-6.2-astra",
+      "effort": "max"
+    },
+    "verifier": {
+      "provider": "openai",
+      "model": "gpt-6.2-astra",
+      "effort": "max"
+    }
+  },
+  "seat_rules": {
+    "run_lead": {
+      "pool_id": "kimi",
+      "provider": "kimi",
+      "model": "kimi-k3.1-pro",
+      "effort": "high",
+      "role": "planner"
+    },
+    "compute_design": {
+      "pool_id": "kimi",
+      "provider": "kimi",
+      "model": "kimi-k3.1-pro",
+      "effort": "high",
+      "role": "executor"
+    },
+    "branch_lead": {
+      "pool_id": "kimi",
+      "provider": "kimi",
+      "model": "kimi-k3.1-pro",
+      "effort": "high",
+      "role": "planner"
+    },
+    "science_analysis": {
+      "pool_id": "oauth",
+      "provider": "openai",
+      "model": "gpt-6.2-astra",
+      "effort": "max",
+      "role": "researcher"
+    },
+    "evidence_audit": {
+      "pool_id": "oauth",
+      "provider": "openai",
+      "model": "gpt-6.2-astra",
+      "effort": "max",
+      "role": "evidence_reviewer"
+    },
+    "worker": {
+      "pool_id": "kimi",
+      "provider": "kimi",
+      "model": "kimi-k3.1-pro",
+      "effort": "high",
+      "role": "executor"
+    },
+    "main": {
+      "pool_id": "kimi",
+      "provider": "kimi",
+      "model": "kimi-k3.1-pro",
+      "effort": "high",
+      "role": "main"
+    }
+  },
+  "compute_design_modules": [
+    "molecular_design",
+    "workflow_execution",
+    "capability_onboarding"
+  ],
+  "compute_design_tags": [
+    "de_novo_design",
+    "binder_design",
+    "macrocycle_design",
+    "sequence_design",
+    "topological_refold",
+    "cyclic_peptide_design",
+    "binder_interface_design",
+    "inverse_folding_sequence_design",
+    "interface_biophysics_filter",
+    "macrocycle_closure_validation",
+    "macrocycle_refold_evaluation",
+    "backbone_generation",
+    "structure_prediction",
+    "co_folding"
+  ],
+  "science_analysis_modules": [
+    "offline_literature_mechanism",
+    "literature_research",
+    "publication_discovery",
+    "arxiv_investigation",
+    "scholarly_investigation",
+    "scholarly_page_investigation",
+    "data_inventory",
+    "method_workflow_survey",
+    "hypothesis_space",
+    "evidence_audit",
+    "structure_qc_review",
+    "investigation"
+  ]
+}

@@ -17,7 +17,7 @@ from ..errors import OutcomeUnknown
 from ..native_release import native_state, ReleaseStateError
 from ..orchestration import native_worker, packages, run_mode, service
 from ..persistence import store
-from . import intent, profiles_cli
+from . import intent, profiles, profiles_cli
 from .driver import Driver, context, enqueue, native_waits, project, snapshot
 from .idle import WorkspaceWait
 
@@ -426,7 +426,11 @@ def execute(args):
             spec = start_specification(args)
             with closing(existing_db(directory, readonly=False)) as conn:
                 operator.authorize_project(operator.local_context(conn), spec["project"])
-                return coordinator.queue_start(conn, args.run_key, spec)
+                return coordinator.queue_start(
+                    conn, args.run_key, spec,
+                    brain_mode=getattr(args, "brain_mode", None),
+                    model_profile=getattr(args, "model_profile", None),
+                )
         if args.command == "message" and "another native client" in str(exc):
             return {"message_id": mid, "status": "queued_for_active_driver"}
         raise
@@ -442,6 +446,8 @@ def main(argv=None):
     profiles_cli.add_command(commands)
     from ..plugins.cli import add_commands as add_plugin_commands
     add_plugin_commands(commands)
+    from ..capabilities.science_sites import add_commands as add_science_env_commands
+    add_science_env_commands(commands)
     from .operator import add_commands
     add_commands(commands)
     for name in ("start", "status", "run", "resume", "stop", "message", "conversation", "team", "observe", "assign-material", "capabilities", "cohort"):
@@ -502,6 +508,10 @@ def main(argv=None):
                              help="Select the research delegation policy for a Goal")
             sub.add_argument("--input", type=Path, action="append", help="Grant this immutable input to the Lead")
             sub.add_argument("--capability", action="append", help="Allow this installed method id@version")
+            sub.add_argument("--brain-mode", choices=profiles.BRAIN_MODES, default=None,
+                             help="Select brain pool mode (oauth, kimi, or mode-a)")
+            sub.add_argument("--model-profile", type=Path, default=None,
+                             help="Optional JSON model profile override")
             for alias, example in packages.installation()["examples"].items():
                 if not example.get("private"):
                     selector.add_argument("--" + alias, dest="example", action="store_const", const=alias,
@@ -529,14 +539,19 @@ def main(argv=None):
     if args.command == "research" and not args.run_id and not (args.goal or args.goal_file or args.task_card):
         parser.error("research --run-key requires --goal, --goal-file or --task-card")
     try:
-        if getattr(args, "deployment_handler", None):
-            return args.deployment_handler(args)
-        if not getattr(args, "timeout", 1) > 0:
-            parser.error("--timeout must be positive")
-        result = execute(args)
-        show(result)
-        record_displayed_previews(args, result)
-        return 75 if result.get("driver") == "time_limit" else 0
+        with profiles.selection_scope(
+            brain_mode=getattr(args, "brain_mode", None),
+            model_profile=getattr(args, "model_profile", None),
+            state_dir=getattr(args, "state", None),
+        ):
+            if getattr(args, "deployment_handler", None):
+                return args.deployment_handler(args)
+            if not getattr(args, "timeout", 1) > 0:
+                parser.error("--timeout must be positive")
+            result = execute(args)
+            show(result)
+            record_displayed_previews(args, result)
+            return 75 if result.get("driver") == "time_limit" else 0
     except KeyboardInterrupt:
         return 130
     except Exception as exc:

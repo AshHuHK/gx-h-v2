@@ -8,6 +8,8 @@
     "tag_object": "a41fe5b443652cbdbee57717fbb9fd78d8d8b32a",
     "commit": "d32063f96c2dff1dc96af839b3952abb6acfeda4",
     "tree": "89a3702732fed79957e519b5464ba7e9ac0e42d4",
+    "model_catalog": "codex-rs/models-manager/models.json",
+    "model_catalog_sha256": "1384625c0b6b3e67d3c60da29becea2b017f2c283fc1e2d05b8edafb4698eb10",
     "license_sha256": "d17f227e4df5da1600391338865ce0f3055211760a36688f816941d58232d8dc",
     "notice_sha256": "9d71575ecfd9a843fc1677b0efb08053c6ba9fd686a0de1a6f5382fd3c220915"
   },

@@ -902,7 +902,13 @@ class RootDelivery:
             if isinstance(item.get("id"), str) and isinstance(item.get("status"), str):
                 self.attribution.model_outcome(sender, tid, item["id"], item["status"])
         if activity:
-            if item.get("type") != "subAgentActivity" or item.get("kind") not in ("started", "interacted"):
+            item_type = item.get("type")
+            v2_ok = item_type == "subAgentActivity" and item.get("kind") in ("started", "interacted")
+            v1_tool = item.get("tool") if item_type == "collabAgentToolCall" else None
+            v1_ok = item_type == "collabAgentToolCall" and v1_tool in (
+                "spawnAgent", "spawn_agent", "sendInput", "send_input", "resumeAgent", "resume_agent",
+            )
+            if not (v2_ok or v1_ok):
                 return
         elif method not in ("turn/started", "turn/completed", "thread/tokenUsage/updated",
                             "rawResponse/completed", "rawResponseItem/completed"):
@@ -910,8 +916,14 @@ class RootDelivery:
         child = self.conn.execute("SELECT * FROM p0_native_child_meters WHERE child_id=? AND run_id=?",
                                   (sender, self.run_id)).fetchone()
         if activity:
-            target = item.get("agentThreadId")
-            if not isinstance(target, str) or not target or target == sender:
+            if item.get("type") == "subAgentActivity":
+                raw_targets = [item.get("agentThreadId")]
+                act_kind = item.get("kind")
+            else:
+                raw_targets = list(item.get("receiverThreadIds") or item.get("receiver_thread_ids") or ())
+                act_kind = "started" if item.get("tool") in ("spawnAgent", "spawn_agent") else "interacted"
+            targets = [t for t in raw_targets if isinstance(t, str) and t and t != sender]
+            if not targets:
                 return
             if self.roots._binding(sender):
                 root_id, owner_turn = sender, tid
@@ -923,18 +935,19 @@ class RootDelivery:
                 root_id, owner_turn = child["root_id"], parent["owner_turn"]
             else:
                 return
-            if item["kind"] == "started":
-                self.conn.execute("INSERT OR IGNORE INTO p0_native_child_meters "
-                                  "(child_id,run_id,root_id,parent_id,owner_turn) VALUES(?,?,?,?,?)",
-                                  (target, self.run_id, root_id, sender, owner_turn))
-            elif (sender, tid, item.get("id")) not in self._queued_messages:
-                # The same child can be awakened in a later paid turn. Do not
-                # clear an earlier outstanding spawn, or relabel old usage.
-                self.conn.execute("UPDATE p0_native_child_meters SET awaiting_turn=NOT EXISTS "
-                                  "(SELECT 1 FROM p0_native_child_usage WHERE child_id=? AND owner_turn=? AND terminal=0),"
-                                  "owner_turn=?,awaiting_call_id=? WHERE child_id=? AND root_id=? AND parent_id=? "
-                                  "AND awaiting_turn=0 AND awaiting_call_id IS NOT ?",
-                                  (target, owner_turn, owner_turn, item.get("id"), target, root_id, sender, item.get("id")))
+            for target in targets:
+                if act_kind == "started":
+                    self.conn.execute("INSERT OR IGNORE INTO p0_native_child_meters "
+                                      "(child_id,run_id,root_id,parent_id,owner_turn) VALUES(?,?,?,?,?)",
+                                      (target, self.run_id, root_id, sender, owner_turn))
+                elif (sender, tid, item.get("id")) not in self._queued_messages:
+                    # The same child can be awakened in a later paid turn. Do not
+                    # clear an earlier outstanding spawn, or relabel old usage.
+                    self.conn.execute("UPDATE p0_native_child_meters SET awaiting_turn=NOT EXISTS "
+                                      "(SELECT 1 FROM p0_native_child_usage WHERE child_id=? AND owner_turn=? AND terminal=0),"
+                                      "owner_turn=?,awaiting_call_id=? WHERE child_id=? AND root_id=? AND parent_id=? "
+                                      "AND awaiting_turn=0 AND awaiting_call_id IS NOT ?",
+                                      (target, owner_turn, owner_turn, item.get("id"), target, root_id, sender, item.get("id")))
             return
         if not child:
             return

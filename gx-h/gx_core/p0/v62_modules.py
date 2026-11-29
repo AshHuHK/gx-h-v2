@@ -340,6 +340,22 @@ def _brief(conn, row, nodes, proofs):
                 }
                 for item_id, item in q_items.items()
             ]
+        active_branches = []
+        for brow in conn.execute(
+            "SELECT branch_id,status,spec_json FROM v6_branches WHERE run_id=? AND status='OPEN' ORDER BY rowid DESC LIMIT 8",
+            (row["run_id"],),
+        ):
+            try:
+                bspec = json.loads(brow["spec_json"] or "{}")
+            except ValueError:
+                bspec = {}
+            hyp = bspec.get("hypothesis") if isinstance(bspec, dict) else None
+            if isinstance(hyp, str) and hyp.strip():
+                active_branches.append(
+                    {"branch_id": brow["branch_id"], "status": brow["status"], "hypothesis": hyp}
+                )
+        if active_branches:
+            extra_context["branches"] = active_branches
 
     brief_dict["pinned_handoff_header"] = seat_routing.build_pinned_handoff_header(
         conn,

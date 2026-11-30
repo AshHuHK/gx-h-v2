@@ -1,0 +1,11 @@
+{
+  "question": "For forward trehalose hydrolysis (RHEA:32676), which two natural enzyme candidates does Horizyn-1 retrieve from its published protein pool? Rescore those same two candidates with EzHit, using the candidate query returned by the search. Which would you prioritize for testing, and what can the scores tell us about activity at elevated temperature?",
+  "acceptance": [
+    "Read the new result from each method. Report the size of the pool scored, both accession IDs and their rank and score from each method. Tie the comparison to the directed reaction and the candidate selection used for EzHit.",
+    "Decide which candidate to test first, cite both method results, and describe what temperature evidence would support the intended use."
+  ],
+  "stop_when": [
+    "Close after reading both predictions and recording the supported prioritization and limitations. Preserve any execution or evidence gap."
+  ],
+  "effort": "quick"
+}

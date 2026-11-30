@@ -1,0 +1,1160 @@
+{
+  "schema": "gx.research-result/1",
+  "run_id": "gxr_01m8n4n3m3xa5g3018",
+  "goal": "For forward trehalose hydrolysis (RHEA:32676) in the supplied two-protein S. cerevisiae S288C panel, which natural candidate would you prioritize for follow-up? Obtain one new EzHit prediction and one new Horizyn-1 prediction on the same two accessions. Use the query attachment for both methods. Both predictions are required to compare the methods.\n\nAcceptance criteria\n- For each method, read the fresh Job's named output and report the two accession-specific scores and ranks, the number scored, and the reaction direction.\n- Cite the source result of each method. Interpret the rankings separately, state their agreement or disagreement and justify the choice and its limits. These methods predict reaction compatibility.\n\nStopping conditions\n- Close after both predictions have been read and a supported prioritization decision is recorded. If execution or delivery fails, retain the exact evidence gap.",
+  "goal_status": "CLOSED",
+  "goal_version": 1,
+  "closure": {
+    "goal_version": 1,
+    "decision_ref": "gxa_22b1c117d2ca6abdfbdcbcaa8c185e3095fab487750143ffdcefe20844073fa9",
+    "op_digest": "207d5062c56503cf78b59435da45c199f250951139c1e7a9223c39130d5a1aff",
+    "requested_event": 108,
+    "committed_event": 113,
+    "closed_event": 115,
+    "closed_utc": "2026-11-30T02:36:40.815Z",
+    "operation": {
+      "claim_refs": [
+        "gxa_01m8n4ya33nhedztrs",
+        "gxa_01m8n4ygb7nmsmr7s0"
+      ],
+      "op": "close_run",
+      "reason": "Prioritize P32356 for an activity assay of forward α,α-trehalose hydrolysis (RHEA:32676). Both jobs used the supplied S. cerevisiae S288C query and scored the left-to-right (LR) reaction. EzHit scored {{metric:gxa_01m8n4rhwp3xegt48v:n_scored}}. Its ensemble probabilities rank P32356 first (0.9947765469551086) and Q2V2P4 second (0.23232460021972656). Horizyn-1 scored {{metric:gxa_01m8n4rmv3gjwvxhqd:n_scored}} proteins. Its normalized projection dot products rank P32356 first ({{metric:gxa_01m8n4rmv3gjwvxhqd:best_score}}) and Q2V2P4 second (0.21347752213478088). The agreement in rank supports testing P32356 first within this pair. Both scores describe predicted reaction compatibility.",
+      "unresolved": [
+        "Catalytic activity and kinetics for these proteins under the intended assay conditions remain unmeasured."
+      ]
+    }
+  },
+  "final_decision": {
+    "decision_ref": "gxa_22b1c117d2ca6abdfbdcbcaa8c185e3095fab487750143ffdcefe20844073fa9",
+    "task_id": "gxt_01m8n4svjxv56rb8xc",
+    "thread_id": "01a22a4c-ee7c-77e0-ae58-d34d0e840076",
+    "turn_id": "01a22a4c-ee9b-7f81-92f6-bf86ea206dad",
+    "rationale": "Prioritize P32356 for an activity assay of forward α,α-trehalose hydrolysis (RHEA:32676). Both jobs used the supplied S. cerevisiae S288C query and scored the left-to-right (LR) reaction. EzHit scored {{metric:gxa_01m8n4rhwp3xegt48v:n_scored}}. Its ensemble probabilities rank P32356 first (0.9947765469551086) and Q2V2P4 second (0.23232460021972656). Horizyn-1 scored {{metric:gxa_01m8n4rmv3gjwvxhqd:n_scored}} proteins. Its normalized projection dot products rank P32356 first ({{metric:gxa_01m8n4rmv3gjwvxhqd:best_score}}) and Q2V2P4 second (0.21347752213478088). The agreement in rank supports testing P32356 first within this pair. Both scores describe predicted reaction compatibility.",
+    "reason": "Prioritize P32356 for an activity assay of forward α,α-trehalose hydrolysis (RHEA:32676). Both jobs used the supplied S. cerevisiae S288C query and scored the left-to-right (LR) reaction. EzHit scored {{metric:gxa_01m8n4rhwp3xegt48v:n_scored}}. Its ensemble probabilities rank P32356 first (0.9947765469551086) and Q2V2P4 second (0.23232460021972656). Horizyn-1 scored {{metric:gxa_01m8n4rmv3gjwvxhqd:n_scored}} proteins. Its normalized projection dot products rank P32356 first ({{metric:gxa_01m8n4rmv3gjwvxhqd:best_score}}) and Q2V2P4 second (0.21347752213478088). The agreement in rank supports testing P32356 first within this pair. Both scores describe predicted reaction compatibility.",
+    "unresolved": [
+      "Catalytic activity and kinetics for these proteins under the intended assay conditions remain unmeasured."
+    ],
+    "claim_refs": [
+      "gxa_01m8n4ya33nhedztrs",
+      "gxa_01m8n4ygb7nmsmr7s0"
+    ],
+    "evidence_refs": [
+      "gxa_01m8n4n3me1y250bmm",
+      "gxa_01m8n4rhwp3xegt48v",
+      "gxa_01m8n4rhwvea1k57ab",
+      "gxa_01m8n4rmv3gjwvxhqd",
+      "gxa_01m8n4rmv6m858yk64"
+    ],
+    "stop_reason": "SCIENTIFIC_COMPLETION",
+    "used_endpoints": [
+      {
+        "metric_ref": "metric_1e4daa32cae3d0c90f6c0e6af302d5e0305f0a9dbc950aad95a6ee044a647766",
+        "source_ref": "gxa_01m8n4rmv3gjwvxhqd",
+        "event_id": 100,
+        "reading": {
+          "metric_id": "best_score",
+          "artifact_ref": "gxa_01m8n4rmv3gjwvxhqd",
+          "sha256": "f5cbbfc0997f39461bfed549215628841a1d2344193834067e403f1be50ed469",
+          "job_id": "gxj_01m8n4raq82eryez57",
+          "output_name": "report.json",
+          "method": {
+            "id": "horizyn1-screen",
+            "sha256": "2c34277dc4aec05394db55fd79d0bca397fb3a73141800c623b687ca76f1cd98",
+            "version": "1"
+          },
+          "admission_sha256": "4df04db0c8432690f638786ece240fb4c2b1f8da6e8cab90a4bec45edf834310",
+          "manifest_sha256": "c506f361a948f08dbb5a5b94eba84dc73647c39d739d0e1e1a986dc9e82e2b15",
+          "provenance_cursor": 53,
+          "inputs": [
+            {
+              "artifact_ref": "gxa_01m8n4n3me1y250bmm",
+              "bytes": 75,
+              "role": "query",
+              "sha256": "1388d68bb8a4ffda1f703c7a007641375ebabfa4d84957bf0b558a91ec50ce72"
+            }
+          ],
+          "schema": "gx.verified_metric/1",
+          "op": "decimal/1",
+          "reader": "json/1",
+          "unit": "1",
+          "places": 6,
+          "selectors": {
+            "pointer": "/best_score"
+          },
+          "scope": {
+            "reaction": 32676,
+            "source_pool": "s288c"
+          },
+          "value": 0.7051324248313904,
+          "raw_value": "0.7051324248313904",
+          "display": "0.705132",
+          "metric_ref": "metric_1e4daa32cae3d0c90f6c0e6af302d5e0305f0a9dbc950aad95a6ee044a647766"
+        }
+      },
+      {
+        "metric_ref": "metric_d9338988c6c48a0acaab71bb433a62c2dc2d3af78d6301aae9c26f9a5464a991",
+        "source_ref": "gxa_01m8n4rmv3gjwvxhqd",
+        "event_id": 100,
+        "reading": {
+          "metric_id": "n_scored",
+          "artifact_ref": "gxa_01m8n4rmv3gjwvxhqd",
+          "sha256": "f5cbbfc0997f39461bfed549215628841a1d2344193834067e403f1be50ed469",
+          "job_id": "gxj_01m8n4raq82eryez57",
+          "output_name": "report.json",
+          "method": {
+            "id": "horizyn1-screen",
+            "sha256": "2c34277dc4aec05394db55fd79d0bca397fb3a73141800c623b687ca76f1cd98",
+            "version": "1"
+          },
+          "admission_sha256": "4df04db0c8432690f638786ece240fb4c2b1f8da6e8cab90a4bec45edf834310",
+          "manifest_sha256": "c506f361a948f08dbb5a5b94eba84dc73647c39d739d0e1e1a986dc9e82e2b15",
+          "provenance_cursor": 53,
+          "inputs": [
+            {
+              "artifact_ref": "gxa_01m8n4n3me1y250bmm",
+              "bytes": 75,
+              "role": "query",
+              "sha256": "1388d68bb8a4ffda1f703c7a007641375ebabfa4d84957bf0b558a91ec50ce72"
+            }
+          ],
+          "schema": "gx.verified_metric/1",
+          "op": "integer/1",
+          "reader": "json/1",
+          "unit": "1",
+          "places": 0,
+          "selectors": {
+            "pointer": "/n_scored"
+          },
+          "scope": {
+            "reaction": 32676,
+            "source_pool": "s288c"
+          },
+          "value": 2,
+          "raw_value": "2",
+          "display": "2",
+          "metric_ref": "metric_d9338988c6c48a0acaab71bb433a62c2dc2d3af78d6301aae9c26f9a5464a991"
+        }
+      },
+      {
+        "metric_ref": "metric_ef71e193fce66bca7d26cf81e6a6046ac908bb2c62819c0d3076351a898f08d2",
+        "source_ref": "gxa_01m8n4rhwp3xegt48v",
+        "event_id": 100,
+        "reading": {
+          "metric_id": "n_scored",
+          "artifact_ref": "gxa_01m8n4rhwp3xegt48v",
+          "sha256": "937c708da8f1de03fbc35a716f957f84cf0fb1e7aeb39aacf9ee650251a5dc45",
+          "job_id": "gxj_01m8n4rajbpp88ygr1",
+          "output_name": "report.json",
+          "method": {
+            "id": "enzyme-ezhit",
+            "sha256": "6b9ccb06900a858a0acd450a34996ad6355269e3bc86b14e6431074bc026e1f1",
+            "version": "1"
+          },
+          "admission_sha256": "a82d5aeadfea6d4d19a290c52143fbd6ec180e34619d5e4c5ca14bbb2ce2b2cf",
+          "manifest_sha256": "ccf68dc0f5dc600b698e8833cce7717917a5b3e10811ab963dffbbde2f9f84c5",
+          "provenance_cursor": 49,
+          "inputs": [
+            {
+              "artifact_ref": "gxa_01m8n4n3me1y250bmm",
+              "bytes": 75,
+              "role": "query",
+              "sha256": "1388d68bb8a4ffda1f703c7a007641375ebabfa4d84957bf0b558a91ec50ce72"
+            }
+          ],
+          "schema": "gx.verified_metric/1",
+          "op": "integer/1",
+          "reader": "json/1",
+          "unit": "proteins",
+          "places": 0,
+          "selectors": {
+            "pointer": "/n_scored"
+          },
+          "scope": {
+            "pool_sha256": "33058b0c6b581a6dbaab61eebbafa97ff3ca8f9a5ac6ced628c44932525fa793",
+            "rhea_id": 32676,
+            "source_pool": "swissprot-2026_03-tax559292"
+          },
+          "value": 2,
+          "raw_value": "2",
+          "display": "2 proteins",
+          "metric_ref": "metric_ef71e193fce66bca7d26cf81e6a6046ac908bb2c62819c0d3076351a898f08d2"
+        }
+      }
+    ],
+    "rendered": {
+      "reason": "Prioritize P32356 for an activity assay of forward α,α-trehalose hydrolysis (RHEA:32676). Both jobs used the supplied S. cerevisiae S288C query and scored the left-to-right (LR) reaction. EzHit scored 2 proteins. Its ensemble probabilities rank P32356 first (0.9947765469551086) and Q2V2P4 second (0.23232460021972656). Horizyn-1 scored 2 proteins. Its normalized projection dot products rank P32356 first (0.705132) and Q2V2P4 second (0.21347752213478088). The agreement in rank supports testing P32356 first within this pair. Both scores describe predicted reaction compatibility.",
+      "rationale": "Prioritize P32356 for an activity assay of forward α,α-trehalose hydrolysis (RHEA:32676). Both jobs used the supplied S. cerevisiae S288C query and scored the left-to-right (LR) reaction. EzHit scored 2 proteins. Its ensemble probabilities rank P32356 first (0.9947765469551086) and Q2V2P4 second (0.23232460021972656). Horizyn-1 scored 2 proteins. Its normalized projection dot products rank P32356 first (0.705132) and Q2V2P4 second (0.21347752213478088). The agreement in rank supports testing P32356 first within this pair. Both scores describe predicted reaction compatibility.",
+      "unresolved": [
+        "Catalytic activity and kinetics for these proteins under the intended assay conditions remain unmeasured."
+      ]
+    },
+    "gap_questions": {}
+  },
+  "materials": [
+    {
+      "artifact_ref": "gxa_01m8n4n3me1y250bmm",
+      "sha256": "1388d68bb8a4ffda1f703c7a007641375ebabfa4d84957bf0b558a91ec50ce72",
+      "bytes": 75,
+      "role": "query"
+    }
+  ],
+  "predictions": [],
+  "exploratory_claims": [
+    {
+      "hypothesis_id": "gxh_01m8n4zhckqx0zfjw9",
+      "statement": "n_scored = 2 proteins.",
+      "scope": "P32356 and Q2V2P4 from S. cerevisiae S288C, for the left-to-right reaction specified in the query.",
+      "criteria": "The report must score both proteins in the requested direction and give one a higher ensemble probability.",
+      "decision_scope": "run",
+      "limitations": "The ensemble predicts reaction compatibility. Catalytic activity and kinetics remain unmeasured.",
+      "lead_interpretation": {
+        "proposal_ref": "gxa_01m8n4ya33nhedztrs",
+        "proposed_level": "open",
+        "rationale": "EzHit scored 2 proteins. It ranks P32356 first and Q2V2P4 second by ensemble probability, and every seed favors P32356."
+      },
+      "evidence_refs": [
+        "gxa_01m8n4rhwp3xegt48v",
+        "gxa_01m8n4rhwvea1k57ab"
+      ],
+      "decision_delivery": {
+        "brief_sha256": "ac25ba920cbbe2ba30901c4de207c2f66195c1f7ea2d2e7175f9273b03ae64cd",
+        "brief_turn_id": "01a22a4c-ee9b-7f81-92f6-bf86ea206dad",
+        "context_ref": "gxcx_01m8n4svjwmatrwj5k",
+        "delivery_receipt": "start:6576ecc6-a480-486f-91c9-21d27da9f1ec",
+        "metric_refs": [
+          "metric_1e4daa32cae3d0c90f6c0e6af302d5e0305f0a9dbc950aad95a6ee044a647766",
+          "metric_9f11cd9fe7dba6c9ff10ca58fec3d01043f58f446752c393086e433449c2faa2",
+          "metric_d9338988c6c48a0acaab71bb433a62c2dc2d3af78d6301aae9c26f9a5464a991",
+          "metric_ef71e193fce66bca7d26cf81e6a6046ac908bb2c62819c0d3076351a898f08d2"
+        ],
+        "observations": [
+          {
+            "artifact_ref": "gxa_01m8n4rhwp3xegt48v",
+            "event_id": 72,
+            "projection_sha256": "8c480ff690e11a7a612bbfc58a737e69c78837856dffa98546492ab09bcf3884",
+            "sha256": "937c708da8f1de03fbc35a716f957f84cf0fb1e7aeb39aacf9ee650251a5dc45"
+          },
+          {
+            "artifact_ref": "gxa_01m8n4rmv3gjwvxhqd",
+            "event_id": 81,
+            "projection_sha256": "c55d91b2080e5185f2d0ab2c74ac00094d7777155cbcf451fc45e6e7cc8b9b6b",
+            "sha256": "f5cbbfc0997f39461bfed549215628841a1d2344193834067e403f1be50ed469"
+          }
+        ],
+        "snapshot_cursor": 86,
+        "state": "acknowledged",
+        "thread_id": "01a22a4c-ee7c-77e0-ae58-d34d0e840076",
+        "turn_id": "01a22a4c-ee9b-7f81-92f6-bf86ea206dad"
+      },
+      "source_records": [
+        {
+          "admission_sha256": "a82d5aeadfea6d4d19a290c52143fbd6ec180e34619d5e4c5ca14bbb2ce2b2cf",
+          "artifact_ref": "gxa_01m8n4rhwp3xegt48v",
+          "capability": "enzyme-ezhit",
+          "completion_sha256": "ccf68dc0f5dc600b698e8833cce7717917a5b3e10811ab963dffbbde2f9f84c5",
+          "inputs": [
+            {
+              "artifact_ref": "gxa_01m8n4n3me1y250bmm",
+              "bytes": 75,
+              "role": "query",
+              "sha256": "1388d68bb8a4ffda1f703c7a007641375ebabfa4d84957bf0b558a91ec50ce72"
+            }
+          ],
+          "job_id": "gxj_01m8n4rajbpp88ygr1",
+          "job_status": "SUCCEEDED",
+          "kind": "enzyme_ezhit_report",
+          "output_provenance": {
+            "admission_sha256": "a82d5aeadfea6d4d19a290c52143fbd6ec180e34619d5e4c5ca14bbb2ce2b2cf",
+            "applicability_scopes": [],
+            "artifact_ref": "gxa_01m8n4rhwp3xegt48v",
+            "capability": {
+              "id": "enzyme-ezhit",
+              "sha256": "6b9ccb06900a858a0acd450a34996ad6355269e3bc86b14e6431074bc026e1f1",
+              "version": "1"
+            },
+            "completion_sha256": "ccf68dc0f5dc600b698e8833cce7717917a5b3e10811ab963dffbbde2f9f84c5",
+            "data_refs": [
+              {
+                "artifact_ref": "gxa_01m8n4n3me1y250bmm",
+                "sha256": "1388d68bb8a4ffda1f703c7a007641375ebabfa4d84957bf0b558a91ec50ce72"
+              }
+            ],
+            "declaration_name": "report.json",
+            "dependencies": {
+              "acquisition": [],
+              "data": [
+                "sha256:1388d68bb8a4ffda1f703c7a007641375ebabfa4d84957bf0b558a91ec50ce72"
+              ],
+              "processing": [
+                "capability:6b9ccb06900a858a0acd450a34996ad6355269e3bc86b14e6431074bc026e1f1",
+                "method_source:a809b35425fbcf0b35f6c8a691a3ba5b46dc07ffb53ca7e67d2784fb9d086013",
+                "weights:097cbf7d66b1ad9624726e47fbe0b410e28b943a1c7eb7a4041d635eeec01b60",
+                "weights:0a2d6ceafe3ed5726e9a26749b30cca495be9aae983828c6526fbf5086b22c86",
+                "weights:76db6b5eb71837e39913fb1c11bd37a0a9cf6d5a8a9e45d4881eda35d58be4eb",
+                "weights:7f51ba885541c7dc569d46b796af57cc7a2ba7945107dced4f19d1b5ec091157",
+                "weights:d6f81ea11b1d73acb6bf0cf0473785737958b49bc0b9f002d06c16af58eb1dad",
+                "weights:ff3a145bccfd4f7066475cfdc4f3b9f3342d0ffa7e46f83c9bb9f56cac0aecf7"
+              ],
+              "publication": [],
+              "sample": [],
+              "sampling": [],
+              "source": []
+            },
+            "first_event_id": 63,
+            "independence_complete": false,
+            "job_id": "gxj_01m8n4rajbpp88ygr1",
+            "nature": "model_prediction",
+            "original_inputs_grounded": false,
+            "original_observations": [],
+            "output_name": "report.json",
+            "reason": "Verified output bytes, prospective OutputDecl and admitted source inputs",
+            "record_kind": "job_output",
+            "sha256": "937c708da8f1de03fbc35a716f957f84cf0fb1e7aeb39aacf9ee650251a5dc45",
+            "unknown_dependencies": [
+              "acquisition",
+              "data",
+              "processing",
+              "publication",
+              "sample",
+              "sampling",
+              "source"
+            ],
+            "upstream_natures": [
+              "unclassified"
+            ]
+          },
+          "record_nature": "model_prediction",
+          "ref": "gxa_01m8n4rhwp3xegt48v",
+          "sha256": "937c708da8f1de03fbc35a716f957f84cf0fb1e7aeb39aacf9ee650251a5dc45",
+          "source_class": "computed_result",
+          "version": "1"
+        },
+        {
+          "admission_sha256": "a82d5aeadfea6d4d19a290c52143fbd6ec180e34619d5e4c5ca14bbb2ce2b2cf",
+          "artifact_ref": "gxa_01m8n4rhwvea1k57ab",
+          "capability": "enzyme-ezhit",
+          "completion_sha256": "ccf68dc0f5dc600b698e8833cce7717917a5b3e10811ab963dffbbde2f9f84c5",
+          "inputs": [
+            {
+              "artifact_ref": "gxa_01m8n4n3me1y250bmm",
+              "bytes": 75,
+              "role": "query",
+              "sha256": "1388d68bb8a4ffda1f703c7a007641375ebabfa4d84957bf0b558a91ec50ce72"
+            }
+          ],
+          "job_id": "gxj_01m8n4rajbpp88ygr1",
+          "job_status": "SUCCEEDED",
+          "kind": "enzyme_ezhit_scores",
+          "output_provenance": {
+            "admission_sha256": "a82d5aeadfea6d4d19a290c52143fbd6ec180e34619d5e4c5ca14bbb2ce2b2cf",
+            "applicability_scopes": [],
+            "artifact_ref": "gxa_01m8n4rhwvea1k57ab",
+            "capability": {
+              "id": "enzyme-ezhit",
+              "sha256": "6b9ccb06900a858a0acd450a34996ad6355269e3bc86b14e6431074bc026e1f1",
+              "version": "1"
+            },
+            "completion_sha256": "ccf68dc0f5dc600b698e8833cce7717917a5b3e10811ab963dffbbde2f9f84c5",
+            "data_refs": [
+              {
+                "artifact_ref": "gxa_01m8n4n3me1y250bmm",
+                "sha256": "1388d68bb8a4ffda1f703c7a007641375ebabfa4d84957bf0b558a91ec50ce72"
+              }
+            ],
+            "declaration_name": "ranked.tsv",
+            "dependencies": {
+              "acquisition": [],
+              "data": [
+                "sha256:1388d68bb8a4ffda1f703c7a007641375ebabfa4d84957bf0b558a91ec50ce72"
+              ],
+              "processing": [
+                "capability:6b9ccb06900a858a0acd450a34996ad6355269e3bc86b14e6431074bc026e1f1",
+                "method_source:a809b35425fbcf0b35f6c8a691a3ba5b46dc07ffb53ca7e67d2784fb9d086013",
+                "weights:097cbf7d66b1ad9624726e47fbe0b410e28b943a1c7eb7a4041d635eeec01b60",
+                "weights:0a2d6ceafe3ed5726e9a26749b30cca495be9aae983828c6526fbf5086b22c86",
+                "weights:76db6b5eb71837e39913fb1c11bd37a0a9cf6d5a8a9e45d4881eda35d58be4eb",
+                "weights:7f51ba885541c7dc569d46b796af57cc7a2ba7945107dced4f19d1b5ec091157",
+                "weights:d6f81ea11b1d73acb6bf0cf0473785737958b49bc0b9f002d06c16af58eb1dad",
+                "weights:ff3a145bccfd4f7066475cfdc4f3b9f3342d0ffa7e46f83c9bb9f56cac0aecf7"
+              ],
+              "publication": [],
+              "sample": [],
+              "sampling": [],
+              "source": []
+            },
+            "first_event_id": 65,
+            "independence_complete": false,
+            "job_id": "gxj_01m8n4rajbpp88ygr1",
+            "nature": "model_prediction",
+            "original_inputs_grounded": false,
+            "original_observations": [],
+            "output_name": "ranked.tsv",
+            "reason": "Verified output bytes, prospective OutputDecl and admitted source inputs",
+            "record_kind": "job_output",
+            "sha256": "b9b92f77a56c19bef740346916e143b5a7b0bd0bcc7844629f31ea9a03e2efd0",
+            "unknown_dependencies": [
+              "acquisition",
+              "data",
+              "processing",
+              "publication",
+              "sample",
+              "sampling",
+              "source"
+            ],
+            "upstream_natures": [
+              "unclassified"
+            ]
+          },
+          "record_nature": "model_prediction",
+          "ref": "gxa_01m8n4rhwvea1k57ab",
+          "sha256": "b9b92f77a56c19bef740346916e143b5a7b0bd0bcc7844629f31ea9a03e2efd0",
+          "source_class": "computed_result",
+          "version": "1"
+        }
+      ],
+      "claim_revision_id": "gxh_01m8n4zhckqx0zfjw9@1",
+      "decision_id": "gxa_22b1c117d2ca6abdfbdcbcaa8c185e3095fab487750143ffdcefe20844073fa9",
+      "assessment_cursor": 86,
+      "availability_cursor": 106,
+      "level": "open",
+      "stage": "idea",
+      "direction": "undetermined",
+      "results": [],
+      "gaps": [],
+      "preexisting_result": false,
+      "supporting_refs": [],
+      "opposing_refs": [],
+      "reviewed_evidence": [],
+      "disputed_extractions": [],
+      "replication": [],
+      "reasons": [
+        "No applicable independently reviewed evidence or classified scientific result is cited."
+      ],
+      "utc": "2026-11-30T02:36:40.723Z",
+      "event_id": 106,
+      "event": "v6.claim.adopted",
+      "author": "01a22a4c-ee7c-77e0-ae58-d34d0e840076",
+      "goal_version": 1,
+      "classification": "unregistered_interpretation"
+    },
+    {
+      "hypothesis_id": "gxh_01m8n4zhcp8h93bqzh",
+      "statement": "n_scored = 2; best_score = 0.705132.",
+      "scope": "P32356 and Q2V2P4 from S. cerevisiae S288C, for the left-to-right reaction specified in the query.",
+      "criteria": "The model must score both proteins in the requested direction and give one a higher reaction–protein similarity.",
+      "decision_scope": "run",
+      "limitations": "Similarity measures predicted compatibility within the selected pair. A biochemical assay would be needed to establish activity.",
+      "lead_interpretation": {
+        "proposal_ref": "gxa_01m8n4ygb7nmsmr7s0",
+        "proposed_level": "open",
+        "rationale": "Horizyn-1 scored 2 proteins. P32356 ranks first with a normalized projection dot product of 0.705132, and Q2V2P4 ranks second with lower similarity."
+      },
+      "evidence_refs": [
+        "gxa_01m8n4rmv3gjwvxhqd",
+        "gxa_01m8n4rmv6m858yk64"
+      ],
+      "decision_delivery": {
+        "brief_sha256": "ac25ba920cbbe2ba30901c4de207c2f66195c1f7ea2d2e7175f9273b03ae64cd",
+        "brief_turn_id": "01a22a4c-ee9b-7f81-92f6-bf86ea206dad",
+        "context_ref": "gxcx_01m8n4svjwmatrwj5k",
+        "delivery_receipt": "start:6576ecc6-a480-486f-91c9-21d27da9f1ec",
+        "metric_refs": [
+          "metric_1e4daa32cae3d0c90f6c0e6af302d5e0305f0a9dbc950aad95a6ee044a647766",
+          "metric_9f11cd9fe7dba6c9ff10ca58fec3d01043f58f446752c393086e433449c2faa2",
+          "metric_d9338988c6c48a0acaab71bb433a62c2dc2d3af78d6301aae9c26f9a5464a991",
+          "metric_ef71e193fce66bca7d26cf81e6a6046ac908bb2c62819c0d3076351a898f08d2"
+        ],
+        "observations": [
+          {
+            "artifact_ref": "gxa_01m8n4rhwp3xegt48v",
+            "event_id": 72,
+            "projection_sha256": "8c480ff690e11a7a612bbfc58a737e69c78837856dffa98546492ab09bcf3884",
+            "sha256": "937c708da8f1de03fbc35a716f957f84cf0fb1e7aeb39aacf9ee650251a5dc45"
+          },
+          {
+            "artifact_ref": "gxa_01m8n4rmv3gjwvxhqd",
+            "event_id": 81,
+            "projection_sha256": "c55d91b2080e5185f2d0ab2c74ac00094d7777155cbcf451fc45e6e7cc8b9b6b",
+            "sha256": "f5cbbfc0997f39461bfed549215628841a1d2344193834067e403f1be50ed469"
+          }
+        ],
+        "snapshot_cursor": 86,
+        "state": "acknowledged",
+        "thread_id": "01a22a4c-ee7c-77e0-ae58-d34d0e840076",
+        "turn_id": "01a22a4c-ee9b-7f81-92f6-bf86ea206dad"
+      },
+      "source_records": [
+        {
+          "admission_sha256": "4df04db0c8432690f638786ece240fb4c2b1f8da6e8cab90a4bec45edf834310",
+          "artifact_ref": "gxa_01m8n4rmv3gjwvxhqd",
+          "capability": "horizyn1-screen",
+          "completion_sha256": "c506f361a948f08dbb5a5b94eba84dc73647c39d739d0e1e1a986dc9e82e2b15",
+          "inputs": [
+            {
+              "artifact_ref": "gxa_01m8n4n3me1y250bmm",
+              "bytes": 75,
+              "role": "query",
+              "sha256": "1388d68bb8a4ffda1f703c7a007641375ebabfa4d84957bf0b558a91ec50ce72"
+            }
+          ],
+          "job_id": "gxj_01m8n4raq82eryez57",
+          "job_status": "SUCCEEDED",
+          "kind": "enzyme_ranking",
+          "output_provenance": {
+            "admission_sha256": "4df04db0c8432690f638786ece240fb4c2b1f8da6e8cab90a4bec45edf834310",
+            "applicability_scopes": [],
+            "artifact_ref": "gxa_01m8n4rmv3gjwvxhqd",
+            "capability": {
+              "id": "horizyn1-screen",
+              "sha256": "2c34277dc4aec05394db55fd79d0bca397fb3a73141800c623b687ca76f1cd98",
+              "version": "1"
+            },
+            "completion_sha256": "c506f361a948f08dbb5a5b94eba84dc73647c39d739d0e1e1a986dc9e82e2b15",
+            "data_refs": [
+              {
+                "artifact_ref": "gxa_01m8n4n3me1y250bmm",
+                "sha256": "1388d68bb8a4ffda1f703c7a007641375ebabfa4d84957bf0b558a91ec50ce72"
+              }
+            ],
+            "declaration_name": "report.json",
+            "dependencies": {
+              "acquisition": [],
+              "data": [
+                "sha256:1388d68bb8a4ffda1f703c7a007641375ebabfa4d84957bf0b558a91ec50ce72"
+              ],
+              "processing": [
+                "capability:2c34277dc4aec05394db55fd79d0bca397fb3a73141800c623b687ca76f1cd98",
+                "method_source:2bd9a2f72d923fb3bd7a5cad6a865797deff986c2e4c57f928893684fc8ef14a",
+                "weights:730e1ac381cb1a75d21131510eeb75352ce4c1ac86bb3f1094e6cd715ff83c31",
+                "weights:7f51ba885541c7dc569d46b796af57cc7a2ba7945107dced4f19d1b5ec091157"
+              ],
+              "publication": [],
+              "sample": [],
+              "sampling": [],
+              "source": []
+            },
+            "first_event_id": 73,
+            "independence_complete": false,
+            "job_id": "gxj_01m8n4raq82eryez57",
+            "nature": "model_prediction",
+            "original_inputs_grounded": false,
+            "original_observations": [],
+            "output_name": "report.json",
+            "reason": "Verified output bytes, prospective OutputDecl and admitted source inputs",
+            "record_kind": "job_output",
+            "sha256": "f5cbbfc0997f39461bfed549215628841a1d2344193834067e403f1be50ed469",
+            "unknown_dependencies": [
+              "acquisition",
+              "data",
+              "processing",
+              "publication",
+              "sample",
+              "sampling",
+              "source"
+            ],
+            "upstream_natures": [
+              "unclassified"
+            ]
+          },
+          "record_nature": "model_prediction",
+          "ref": "gxa_01m8n4rmv3gjwvxhqd",
+          "sha256": "f5cbbfc0997f39461bfed549215628841a1d2344193834067e403f1be50ed469",
+          "source_class": "computed_result",
+          "version": "1"
+        },
+        {
+          "admission_sha256": "4df04db0c8432690f638786ece240fb4c2b1f8da6e8cab90a4bec45edf834310",
+          "artifact_ref": "gxa_01m8n4rmv6m858yk64",
+          "capability": "horizyn1-screen",
+          "completion_sha256": "c506f361a948f08dbb5a5b94eba84dc73647c39d739d0e1e1a986dc9e82e2b15",
+          "inputs": [
+            {
+              "artifact_ref": "gxa_01m8n4n3me1y250bmm",
+              "bytes": 75,
+              "role": "query",
+              "sha256": "1388d68bb8a4ffda1f703c7a007641375ebabfa4d84957bf0b558a91ec50ce72"
+            }
+          ],
+          "job_id": "gxj_01m8n4raq82eryez57",
+          "job_status": "SUCCEEDED",
+          "kind": "enzyme_ranking_tsv",
+          "output_provenance": {
+            "admission_sha256": "4df04db0c8432690f638786ece240fb4c2b1f8da6e8cab90a4bec45edf834310",
+            "applicability_scopes": [],
+            "artifact_ref": "gxa_01m8n4rmv6m858yk64",
+            "capability": {
+              "id": "horizyn1-screen",
+              "sha256": "2c34277dc4aec05394db55fd79d0bca397fb3a73141800c623b687ca76f1cd98",
+              "version": "1"
+            },
+            "completion_sha256": "c506f361a948f08dbb5a5b94eba84dc73647c39d739d0e1e1a986dc9e82e2b15",
+            "data_refs": [
+              {
+                "artifact_ref": "gxa_01m8n4n3me1y250bmm",
+                "sha256": "1388d68bb8a4ffda1f703c7a007641375ebabfa4d84957bf0b558a91ec50ce72"
+              }
+            ],
+            "declaration_name": "ranked.tsv",
+            "dependencies": {
+              "acquisition": [],
+              "data": [
+                "sha256:1388d68bb8a4ffda1f703c7a007641375ebabfa4d84957bf0b558a91ec50ce72"
+              ],
+              "processing": [
+                "capability:2c34277dc4aec05394db55fd79d0bca397fb3a73141800c623b687ca76f1cd98",
+                "method_source:2bd9a2f72d923fb3bd7a5cad6a865797deff986c2e4c57f928893684fc8ef14a",
+                "weights:730e1ac381cb1a75d21131510eeb75352ce4c1ac86bb3f1094e6cd715ff83c31",
+                "weights:7f51ba885541c7dc569d46b796af57cc7a2ba7945107dced4f19d1b5ec091157"
+              ],
+              "publication": [],
+              "sample": [],
+              "sampling": [],
+              "source": []
+            },
+            "first_event_id": 74,
+            "independence_complete": false,
+            "job_id": "gxj_01m8n4raq82eryez57",
+            "nature": "model_prediction",
+            "original_inputs_grounded": false,
+            "original_observations": [],
+            "output_name": "ranked.tsv",
+            "reason": "Verified output bytes, prospective OutputDecl and admitted source inputs",
+            "record_kind": "job_output",
+            "sha256": "c02e2e017863fa16654a442fff79b4e80cb126286315700ba9a3521d90feb89d",
+            "unknown_dependencies": [
+              "acquisition",
+              "data",
+              "processing",
+              "publication",
+              "sample",
+              "sampling",
+              "source"
+            ],
+            "upstream_natures": [
+              "unclassified"
+            ]
+          },
+          "record_nature": "model_prediction",
+          "ref": "gxa_01m8n4rmv6m858yk64",
+          "sha256": "c02e2e017863fa16654a442fff79b4e80cb126286315700ba9a3521d90feb89d",
+          "source_class": "computed_result",
+          "version": "1"
+        }
+      ],
+      "claim_revision_id": "gxh_01m8n4zhcp8h93bqzh@1",
+      "decision_id": "gxa_22b1c117d2ca6abdfbdcbcaa8c185e3095fab487750143ffdcefe20844073fa9",
+      "assessment_cursor": 86,
+      "availability_cursor": 107,
+      "level": "open",
+      "stage": "idea",
+      "direction": "undetermined",
+      "results": [],
+      "gaps": [],
+      "preexisting_result": false,
+      "supporting_refs": [],
+      "opposing_refs": [],
+      "reviewed_evidence": [],
+      "disputed_extractions": [],
+      "replication": [],
+      "reasons": [
+        "No applicable independently reviewed evidence or classified scientific result is cited."
+      ],
+      "utc": "2026-11-30T02:36:40.726Z",
+      "event_id": 107,
+      "event": "v6.claim.adopted",
+      "author": "01a22a4c-ee7c-77e0-ae58-d34d0e840076",
+      "goal_version": 1,
+      "classification": "unregistered_interpretation"
+    }
+  ],
+  "comparison_plans": [],
+  "jobs": [
+    {
+      "job_id": "gxj_01m8n4rajbpp88ygr1",
+      "status": "SUCCEEDED",
+      "method": {
+        "id": "enzyme-ezhit",
+        "sha256": "6b9ccb06900a858a0acd450a34996ad6355269e3bc86b14e6431074bc026e1f1",
+        "version": "1"
+      },
+      "parameters": {},
+      "inputs": [
+        {
+          "artifact_ref": "gxa_01m8n4n3me1y250bmm",
+          "bytes": 75,
+          "role": "query",
+          "sha256": "1388d68bb8a4ffda1f703c7a007641375ebabfa4d84957bf0b558a91ec50ce72"
+        }
+      ],
+      "owner": {
+        "attempt_id": "v6.node:13f7bc702fb03170d6543c1c82b36cd2151725e2d8b28d5faa4c38f1cae2d83a",
+        "branch_id": "branch_ff437aa98128fecf292471adaad2eb55",
+        "decision_ref": "gxa_95b90636d9f47540d03919adcb33b5ac1575f2bd33e44466a298de29b2582394",
+        "exec_key": "03dfdda475fcc188becf51396881642805e5e4e77112d7f47ebab11bce50477a",
+        "kind": "graph_node",
+        "node_id": "node_1c5edec4419953d075aadf99d97865cd",
+        "operation_key": "v6.node:13f7bc702fb03170d6543c1c82b36cd2151725e2d8b28d5faa4c38f1cae2d83a",
+        "plan_key": "3487f85ea3cf16b4a402cf1496905b6f6e1dee1cfcc2b33101fd04850c631468",
+        "task_id": null,
+        "workflow_id": "gx.v6.instance",
+        "workflow_version": "1"
+      },
+      "manifest_sha256": "ccf68dc0f5dc600b698e8833cce7717917a5b3e10811ab963dffbbde2f9f84c5",
+      "outputs": [
+        {
+          "output_name": "report.json",
+          "artifact_ref": "gxa_01m8n4rhwp3xegt48v",
+          "sha256": "937c708da8f1de03fbc35a716f957f84cf0fb1e7aeb39aacf9ee650251a5dc45",
+          "bytes": 2383,
+          "nature": "model_prediction",
+          "source_inputs": [
+            {
+              "artifact_ref": "gxa_01m8n4n3me1y250bmm",
+              "bytes": 75,
+              "role": "query",
+              "sha256": "1388d68bb8a4ffda1f703c7a007641375ebabfa4d84957bf0b558a91ec50ce72"
+            }
+          ],
+          "location": {
+            "namespace": "gxr_01m8n4n3m3xa5g3018/jobs/gxj_01m8n4rajbpp88ygr1",
+            "rel_path": "files/report.json"
+          },
+          "metrics": [
+            {
+              "schema": "gx.verified_metric/1",
+              "metric_id": "n_requested",
+              "metric_ref": "metric_9f11cd9fe7dba6c9ff10ca58fec3d01043f58f446752c393086e433449c2faa2",
+              "value": 2,
+              "raw_value": "2",
+              "display": "2 proteins",
+              "unit": "proteins",
+              "scope": {
+                "pool_sha256": "33058b0c6b581a6dbaab61eebbafa97ff3ca8f9a5ac6ced628c44932525fa793",
+                "rhea_id": 32676,
+                "source_pool": "swissprot-2026_03-tax559292"
+              },
+              "lead_delivery_event_ids": [
+                100
+              ],
+              "module_delivery_event_ids": []
+            },
+            {
+              "schema": "gx.verified_metric/1",
+              "metric_id": "n_scored",
+              "metric_ref": "metric_ef71e193fce66bca7d26cf81e6a6046ac908bb2c62819c0d3076351a898f08d2",
+              "value": 2,
+              "raw_value": "2",
+              "display": "2 proteins",
+              "unit": "proteins",
+              "scope": {
+                "pool_sha256": "33058b0c6b581a6dbaab61eebbafa97ff3ca8f9a5ac6ced628c44932525fa793",
+                "rhea_id": 32676,
+                "source_pool": "swissprot-2026_03-tax559292"
+              },
+              "lead_delivery_event_ids": [
+                100
+              ],
+              "module_delivery_event_ids": []
+            }
+          ],
+          "summary": {
+            "schema": "gx.enzyme_ezhit/1",
+            "rhea_release": 142,
+            "preserve_direction": true,
+            "source_pool": "swissprot-2026_03-tax559292",
+            "pool_sha256": "33058b0c6b581a6dbaab61eebbafa97ff3ca8f9a5ac6ced628c44932525fa793",
+            "pool_size": 6733,
+            "requested": [
+              "P32356",
+              "Q2V2P4"
+            ],
+            "n_requested": 2,
+            "n_scored": 2,
+            "unscored": [],
+            "top_k": 2,
+            "top": [
+              "P32356",
+              "Q2V2P4"
+            ],
+            "unique_scored_sequences": 2,
+            "n_truncated": 0,
+            "source_commit": "fc8f7db48548d4b7ab2874e48db476020dc28516",
+            "checkpoint_revision": "bdf191340a19aef46d92b641508915e0fa29b6e0",
+            "seeds": [
+              40,
+              41,
+              42,
+              43,
+              44
+            ],
+            "device": "cpu",
+            "limits": "Predicted reaction compatibility for the scored panel. Temperature, catalytic kinetics and activity were unmeasured."
+          },
+          "denominators": {},
+          "lead_delivery_event_ids": [
+            100
+          ]
+        },
+        {
+          "output_name": "ranking.json",
+          "artifact_ref": "gxa_01m8n4rhws2sawqg4a",
+          "sha256": "5ed410c78d3a1bbdfbd66eb9f035a5be97d7c33f33c37679fb09bd7b1e64f102",
+          "bytes": 699,
+          "nature": "model_prediction",
+          "source_inputs": [
+            {
+              "artifact_ref": "gxa_01m8n4n3me1y250bmm",
+              "bytes": 75,
+              "role": "query",
+              "sha256": "1388d68bb8a4ffda1f703c7a007641375ebabfa4d84957bf0b558a91ec50ce72"
+            }
+          ],
+          "location": {
+            "namespace": "gxr_01m8n4n3m3xa5g3018/jobs/gxj_01m8n4rajbpp88ygr1",
+            "rel_path": "files/ranking.json"
+          },
+          "metrics": [],
+          "summary": {
+            "schema": "gx.enzyme_ranking/1",
+            "method": "enzyme-ezhit@1",
+            "rhea_id": 32676,
+            "direction": "LR",
+            "preserve_direction": true,
+            "source_pool": "swissprot-2026_03-tax559292",
+            "pool_sha256": "33058b0c6b581a6dbaab61eebbafa97ff3ca8f9a5ac6ced628c44932525fa793",
+            "pool_size": 6733,
+            "scored_count": 2,
+            "k": 2,
+            "unscored": []
+          },
+          "denominators": {
+            "scored_count": 2
+          },
+          "lead_delivery_event_ids": []
+        },
+        {
+          "output_name": "ranked.tsv",
+          "artifact_ref": "gxa_01m8n4rhwvea1k57ab",
+          "sha256": "b9b92f77a56c19bef740346916e143b5a7b0bd0bcc7844629f31ea9a03e2efd0",
+          "bytes": 648,
+          "nature": "model_prediction",
+          "source_inputs": [
+            {
+              "artifact_ref": "gxa_01m8n4n3me1y250bmm",
+              "bytes": 75,
+              "role": "query",
+              "sha256": "1388d68bb8a4ffda1f703c7a007641375ebabfa4d84957bf0b558a91ec50ce72"
+            }
+          ],
+          "location": {
+            "namespace": "gxr_01m8n4n3m3xa5g3018/jobs/gxj_01m8n4rajbpp88ygr1",
+            "rel_path": "files/ranked.tsv"
+          },
+          "metrics": [],
+          "lead_delivery_event_ids": []
+        },
+        {
+          "output_name": "selected.fasta",
+          "artifact_ref": "gxa_01m8n4rhwxrxz9wxeg",
+          "sha256": "fdf4a890738d855ac53ca9ab146ad0d5e8ebb3775d359b1ee1317245fe82905a",
+          "bytes": 852,
+          "nature": "observed",
+          "source_inputs": [
+            {
+              "artifact_ref": "gxa_01m8n4n3me1y250bmm",
+              "bytes": 75,
+              "role": "query",
+              "sha256": "1388d68bb8a4ffda1f703c7a007641375ebabfa4d84957bf0b558a91ec50ce72"
+            }
+          ],
+          "location": {
+            "namespace": "gxr_01m8n4n3m3xa5g3018/jobs/gxj_01m8n4rajbpp88ygr1",
+            "rel_path": "files/selected.fasta"
+          },
+          "metrics": [],
+          "lead_delivery_event_ids": []
+        }
+      ]
+    },
+    {
+      "job_id": "gxj_01m8n4raq82eryez57",
+      "status": "SUCCEEDED",
+      "method": {
+        "id": "horizyn1-screen",
+        "sha256": "2c34277dc4aec05394db55fd79d0bca397fb3a73141800c623b687ca76f1cd98",
+        "version": "1"
+      },
+      "parameters": {},
+      "inputs": [
+        {
+          "artifact_ref": "gxa_01m8n4n3me1y250bmm",
+          "bytes": 75,
+          "role": "query",
+          "sha256": "1388d68bb8a4ffda1f703c7a007641375ebabfa4d84957bf0b558a91ec50ce72"
+        }
+      ],
+      "owner": {
+        "attempt_id": "v6.node:98166da0a63426eaf3d36bcb0283422b0fac23185a45365b75b67cf60b22652b",
+        "branch_id": "branch_7bd38da634d8580b57e42bc87be5fc6b",
+        "decision_ref": "gxa_95b90636d9f47540d03919adcb33b5ac1575f2bd33e44466a298de29b2582394",
+        "exec_key": "e82341cccbec562f410c160f4e54215704506def52d5894f650b2851d38b420e",
+        "kind": "graph_node",
+        "node_id": "node_825fe2fadac1d230ebe72689490fbd27",
+        "operation_key": "v6.node:98166da0a63426eaf3d36bcb0283422b0fac23185a45365b75b67cf60b22652b",
+        "plan_key": "cd441cf4c151fafe9a1b9967bfc3c68d01ec995bf4ab556a4436f898b7c36ce7",
+        "task_id": null,
+        "workflow_id": "gx.v6.instance",
+        "workflow_version": "1"
+      },
+      "manifest_sha256": "c506f361a948f08dbb5a5b94eba84dc73647c39d739d0e1e1a986dc9e82e2b15",
+      "outputs": [
+        {
+          "output_name": "report.json",
+          "artifact_ref": "gxa_01m8n4rmv3gjwvxhqd",
+          "sha256": "f5cbbfc0997f39461bfed549215628841a1d2344193834067e403f1be50ed469",
+          "bytes": 2899,
+          "nature": "model_prediction",
+          "source_inputs": [
+            {
+              "artifact_ref": "gxa_01m8n4n3me1y250bmm",
+              "bytes": 75,
+              "role": "query",
+              "sha256": "1388d68bb8a4ffda1f703c7a007641375ebabfa4d84957bf0b558a91ec50ce72"
+            }
+          ],
+          "location": {
+            "namespace": "gxr_01m8n4n3m3xa5g3018/jobs/gxj_01m8n4raq82eryez57",
+            "rel_path": "files/report.json"
+          },
+          "metrics": [
+            {
+              "schema": "gx.verified_metric/1",
+              "metric_id": "best_score",
+              "metric_ref": "metric_1e4daa32cae3d0c90f6c0e6af302d5e0305f0a9dbc950aad95a6ee044a647766",
+              "value": 0.7051324248313904,
+              "raw_value": "0.7051324248313904",
+              "display": "0.705132",
+              "unit": "1",
+              "scope": {
+                "reaction": 32676,
+                "source_pool": "s288c"
+              },
+              "lead_delivery_event_ids": [
+                100
+              ],
+              "module_delivery_event_ids": []
+            },
+            {
+              "schema": "gx.verified_metric/1",
+              "metric_id": "n_scored",
+              "metric_ref": "metric_d9338988c6c48a0acaab71bb433a62c2dc2d3af78d6301aae9c26f9a5464a991",
+              "value": 2,
+              "raw_value": "2",
+              "display": "2",
+              "unit": "1",
+              "scope": {
+                "reaction": 32676,
+                "source_pool": "s288c"
+              },
+              "lead_delivery_event_ids": [
+                100
+              ],
+              "module_delivery_event_ids": []
+            }
+          ],
+          "summary": {
+            "schema": "gx.enzyme_horizyn_selected/1",
+            "query_rhea_id": 32676,
+            "rhea_release": "142",
+            "direction": "LR",
+            "device": "cpu",
+            "top_k": 2,
+            "n_pool": 2,
+            "n_scored": 2,
+            "top": [
+              "P32356",
+              "Q2V2P4"
+            ],
+            "pool_sha256": "33058b0c6b581a6dbaab61eebbafa97ff3ca8f9a5ac6ced628c44932525fa793",
+            "source_pool": "s288c",
+            "n_outside": 1,
+            "encoder": "Rostlab/prot_t5_xl_half_uniref50-enc",
+            "encoder_revision": "94a6abc029ae13029317b140b7424e012bf8dfbf",
+            "encoder_weights_sha256": "7f51ba885541c7dc569d46b796af57cc7a2ba7945107dced4f19d1b5ec091157",
+            "checkpoint_sha256": "730e1ac381cb1a75d21131510eeb75352ce4c1ac86bb3f1094e6cd715ff83c31",
+            "encoder_recipe": "Rostlab ProtT5 XL encoder in float32, eval mode, arithmetic mean of residue tokens, excluding EOS and padding",
+            "metric": "dot product of normalized Horizyn projections",
+            "tie_break": "submitted accession order",
+            "ranking_file": "ranked.tsv",
+            "embeddings_file": "embeddings.npz",
+            "embedding_row_order": "submitted accession order",
+            "limitations": "Ranks measure relative model compatibility for the selected accessions. ProtT5 pretraining overlap is unknown. Enzyme activity requires experimental evidence.",
+            "best_score": 0.7051324248313904
+          },
+          "denominators": {},
+          "lead_delivery_event_ids": [
+            100
+          ]
+        },
+        {
+          "output_name": "ranked.tsv",
+          "artifact_ref": "gxa_01m8n4rmv6m858yk64",
+          "sha256": "c02e2e017863fa16654a442fff79b4e80cb126286315700ba9a3521d90feb89d",
+          "bytes": 78,
+          "nature": "model_prediction",
+          "source_inputs": [
+            {
+              "artifact_ref": "gxa_01m8n4n3me1y250bmm",
+              "bytes": 75,
+              "role": "query",
+              "sha256": "1388d68bb8a4ffda1f703c7a007641375ebabfa4d84957bf0b558a91ec50ce72"
+            }
+          ],
+          "location": {
+            "namespace": "gxr_01m8n4n3m3xa5g3018/jobs/gxj_01m8n4raq82eryez57",
+            "rel_path": "files/ranked.tsv"
+          },
+          "metrics": [],
+          "lead_delivery_event_ids": []
+        },
+        {
+          "output_name": "embeddings.npz",
+          "artifact_ref": "gxa_01m8n4rmv9gxajrngd",
+          "sha256": "c24732d1b3b9811eeea304217b4d532d532a6d90a90505df963b11c32ae22799",
+          "bytes": 8715,
+          "nature": "model_prediction",
+          "source_inputs": [
+            {
+              "artifact_ref": "gxa_01m8n4n3me1y250bmm",
+              "bytes": 75,
+              "role": "query",
+              "sha256": "1388d68bb8a4ffda1f703c7a007641375ebabfa4d84957bf0b558a91ec50ce72"
+            }
+          ],
+          "location": {
+            "namespace": "gxr_01m8n4n3m3xa5g3018/jobs/gxj_01m8n4raq82eryez57",
+            "rel_path": "files/embeddings.npz"
+          },
+          "metrics": [],
+          "lead_delivery_event_ids": []
+        }
+      ]
+    }
+  ],
+  "deliveries": [
+    {
+      "delivery_kind": "brief",
+      "endpoints": [
+        {
+          "metric_ref": "metric_9f11cd9fe7dba6c9ff10ca58fec3d01043f58f446752c393086e433449c2faa2",
+          "source_ref": "gxa_01m8n4rhwp3xegt48v"
+        },
+        {
+          "metric_ref": "metric_ef71e193fce66bca7d26cf81e6a6046ac908bb2c62819c0d3076351a898f08d2",
+          "source_ref": "gxa_01m8n4rhwp3xegt48v"
+        },
+        {
+          "row": {
+            "id": "n_requested",
+            "key": "9f11cd9fe7db",
+            "unit": "proteins",
+            "value": "2 proteins"
+          },
+          "source_ref": "gxa_01m8n4rhwp3xegt48v",
+          "metric_ref": "metric_9f11cd9fe7dba6c9ff10ca58fec3d01043f58f446752c393086e433449c2faa2"
+        },
+        {
+          "row": {
+            "id": "n_scored",
+            "key": "ef71e193fce6",
+            "unit": "proteins",
+            "value": "2 proteins"
+          },
+          "source_ref": "gxa_01m8n4rhwp3xegt48v",
+          "metric_ref": "metric_ef71e193fce66bca7d26cf81e6a6046ac908bb2c62819c0d3076351a898f08d2"
+        },
+        {
+          "metric_ref": "metric_1e4daa32cae3d0c90f6c0e6af302d5e0305f0a9dbc950aad95a6ee044a647766",
+          "source_ref": "gxa_01m8n4rmv3gjwvxhqd"
+        },
+        {
+          "metric_ref": "metric_d9338988c6c48a0acaab71bb433a62c2dc2d3af78d6301aae9c26f9a5464a991",
+          "source_ref": "gxa_01m8n4rmv3gjwvxhqd"
+        },
+        {
+          "row": {
+            "id": "best_score",
+            "key": "1e4daa32cae3",
+            "unit": "1",
+            "value": "0.705132"
+          },
+          "source_ref": "gxa_01m8n4rmv3gjwvxhqd",
+          "metric_ref": "metric_1e4daa32cae3d0c90f6c0e6af302d5e0305f0a9dbc950aad95a6ee044a647766"
+        },
+        {
+          "row": {
+            "id": "n_scored",
+            "key": "d9338988c6c4",
+            "unit": "1",
+            "value": "2"
+          },
+          "source_ref": "gxa_01m8n4rmv3gjwvxhqd",
+          "metric_ref": "metric_d9338988c6c48a0acaab71bb433a62c2dc2d3af78d6301aae9c26f9a5464a991"
+        }
+      ],
+      "lease_id": "gxl_01m8n4svk33718d46k",
+      "receipt": "start:6576ecc6-a480-486f-91c9-21d27da9f1ec",
+      "task_id": "gxt_01m8n4svjxv56rb8xc",
+      "thread_id": "01a22a4c-ee7c-77e0-ae58-d34d0e840076",
+      "turn_id": "01a22a4c-ee9b-7f81-92f6-bf86ea206dad",
+      "scope": "run",
+      "event_id": 100,
+      "utc": "2026-11-30T02:33:34.623Z"
+    }
+  ],
+  "routes": {
+    "modules": [],
+    "real_turn_overlaps": [],
+    "job_turn_overlaps": [],
+    "handoffs": []
+  },
+  "post_read_actions": [],
+  "rejected_decisions": [
+    {
+      "attempt": 1,
+      "code": "SCHEMA_INVALID",
+      "field": "ops[].branch",
+      "previous_rejections": 0,
+      "reason": "branch_selection_required",
+      "submission": "b3d2c3739d23f05fb24e060c4b9d8e8b72f81b7d744cd0025e067833bc362b38",
+      "event_id": 39,
+      "corrected_decision_event": 45
+    },
+    {
+      "attempt": 1,
+      "code": "SCHEMA_INVALID",
+      "field": "ops",
+      "previous_rejections": 0,
+      "reason": "comparison_action_ambiguous",
+      "submission": "1c0f9083ad21cd91b647e576a8a3c22cefcacad5a96e34c8a7160a74f994cf7f",
+      "event_id": 87,
+      "corrected_decision_event": 93
+    }
+  ],
+  "invocation": {
+    "action": "export_closed",
+    "before": {
+      "jobs": 2,
+      "host_turns": 3
+    },
+    "after": {
+      "jobs": 2,
+      "host_turns": 3
+    },
+    "added": {
+      "jobs": 0,
+      "host_turns": 0
+    },
+    "command": "/inspire/ssd/tenant_predefaa-9a1b-4522-bb10-8850f313be13/global_public/ash_proj/gx-auto/gx-v-6/product-multi-workflow/bin/gx-p0 research --state /tmp/gxe-live-aAcqTnqd/state --run-id gxr_01m8n4n3m3xa5g3018 --timeout 90.0"
+  }
+}

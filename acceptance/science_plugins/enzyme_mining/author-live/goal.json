@@ -1,0 +1,15 @@
+{
+  "project": "reaction-only-trehalose-search",
+  "budget_profile": "oauth_research",
+  "evidence_policy": "gx.evidence/6.2.4",
+  "capability_collections": [
+    "enzyme_mining"
+  ],
+  "input_files": [
+    {
+      "role": "query",
+      "path": "query.json",
+      "sha256": "f1ed45230cf22cf286e9eb5f6a2198c9726e21f4311ab5fe32e6ac8b791c4500"
+    }
+  ]
+}

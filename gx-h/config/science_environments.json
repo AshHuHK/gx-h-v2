@@ -134,6 +134,70 @@
         "boltz2_conf_final.ckpt",
         "boltz2_aff.ckpt"
       ]
+    },
+    {
+      "mount": "science-assets/yeast-archive",
+      "source": "${GX_DATA_ROOT}/gx-auto/gxdesign-harness/releases/science-native-v2/var/enzyme-assets",
+      "kind": "data",
+      "purpose": "Swiss-Prot S288C sequences, versioned EzHit assets, and qualified Horizyn features and reference index.",
+      "expect": [
+        "homology/swissprot-2026_03-tax559292/pool.fasta",
+        "features/horizyn-selected/reference-v2.sqlite",
+        "features/horizyn-1-inf/targets.h5",
+        "features/horizyn-1-inf-yeast/targets.h5"
+      ]
+    },
+    {
+      "mount": "science-assets/enzyme-native-v2",
+      "source": "${GX_DATA_ROOT}/gx-auto/gxdesign-harness/releases/science-native-v2",
+      "kind": "code",
+      "purpose": "Read-only versioned scientific adapters for natural enzyme reaction screening.",
+      "expect": [
+        "adapters/scientific/enzyme_ezhit/scoring.py",
+        "adapters/scientific/enzyme_horizyn/entry.py"
+      ]
+    },
+    {
+      "mount": "science-assets/prott5",
+      "source": "${GX_WEIGHTS_ROOT}/prottrans/prott5",
+      "kind": "weights",
+      "purpose": "ProtT5 encoder and tokenizer for computing sequence features locally.",
+      "expect": [
+        "config.json",
+        "spiece.model",
+        "pytorch_model.bin"
+      ]
+    },
+    {
+      "mount": "science-assets/horizyn",
+      "source": "${GX_DATA_ROOT}/data/horizyn",
+      "kind": "data",
+      "purpose": "Horizyn-1 author protein pool, reference pairs and inference checkpoint.",
+      "expect": [
+        "sota/prots.fasta",
+        "sota/prots_t5.h5",
+        "checkpoints/horizyn_v1_0_inf.ckpt"
+      ]
+    },
+    {
+      "mount": "science-code/horizyn",
+      "source": "${GX_DATA_ROOT}/code/horizyn",
+      "kind": "code",
+      "purpose": "Author Horizyn model, configuration and inference implementation.",
+      "expect": [
+        "scripts/predict.py",
+        "configs",
+        "horizyn"
+      ]
+    },
+    {
+      "mount": "science-assets/prott5-env",
+      "source": "${GX_DATA_ROOT}/GX-harness/.venvs/verify-kinetics-enzgfm311",
+      "kind": "environment",
+      "purpose": "Qualified CPU ProtT5 feature encoder for Horizyn sequences without cached features.",
+      "expect": [
+        "bin/python"
+      ]
     }
   ],
   "environments": [
@@ -360,6 +424,38 @@
         "enzyme_design"
       ],
       "limitations": "CLIPZyme reaction/structure encoding and enzyme-reaction screening. Repaired 2026-11-28: its inherited interpreter pointed at a cleaned run directory. Self-contained site-packages, now re-bound to the BindCraft CPython 3.10.12."
+    },
+    {
+      "env_id": "enzyme-ezhit-cpu",
+      "kind": "VENV",
+      "prefix": "${GX_DATA_ROOT}/gx-auto/gxdesign-harness/releases/science-native-v2/var/enzyme-assets/envs/ezhit",
+      "python_executable": "{env.prefix}/bin/python",
+      "requirements": {
+        "torch": "==2.4.0",
+        "transformers": "==4.40.1",
+        "drfp": "==0.3.7"
+      },
+      "families": [
+        "enzyme_mining"
+      ],
+      "limitations": "CPU enzyme–reaction scoring with the five EzHit general classifier heads."
+    },
+    {
+      "env_id": "enzyme-horizyn-cpu",
+      "kind": "VENV",
+      "prefix": "${GX_DATA_ROOT}/GX-harness/.venvs/paper-horizyn-clean",
+      "python_executable": "{env.prefix}/bin/python",
+      "requirements": {
+        "torch": "==2.5.1",
+        "drfp": "==0.3.7",
+        "h5py": "==3.15.1",
+        "numpy": "==2.2.2",
+        "pytorch-lightning": "==2.5.6"
+      },
+      "families": [
+        "enzyme_mining"
+      ],
+      "limitations": "CPU ranking with the Horizyn-1 inference checkpoint and compatible protein features."
     }
   ]
 }

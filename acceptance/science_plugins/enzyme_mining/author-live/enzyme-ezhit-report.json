@@ -1,0 +1,83 @@
+{
+  "schema": "gx.enzyme_ezhit/1",
+  "query": {
+    "rhea_id": 32676,
+    "source_pool": "horizyn_author",
+    "accessions": [
+      "P32359",
+      "O43280"
+    ],
+    "top_k": 2
+  },
+  "reaction": {
+    "rhea_id": 32676,
+    "rhea_master": 32675,
+    "direction": "LR",
+    "sugar": "alpha,alpha-trehalose",
+    "smiles": "OC[C@H]1O[C@H](O[C@H]2O[C@H](CO)[C@@H](O)[C@H](O)[C@H]2O)[C@H](O)[C@@H](O)[C@@H]1O.[H]O[H]>>OC[C@H]1O[C@H](O)[C@H](O)[C@@H](O)[C@@H]1O.OC[C@H]1O[C@@H](O)[C@H](O)[C@@H](O)[C@@H]1O"
+  },
+  "rhea_release": 142,
+  "preserve_direction": true,
+  "source_pool": "horizyn_author",
+  "pool_sha256": "9030b850b18485ea877217487bbf4c5e6875d10ca1494bb2c17ed37c8e9d54e8",
+  "pool_size": 216132,
+  "requested": [
+    "P32359",
+    "O43280"
+  ],
+  "n_requested": 2,
+  "n_scored": 2,
+  "unscored": [],
+  "top_k": 2,
+  "top": [
+    "P32359",
+    "O43280"
+  ],
+  "ranking": [
+    {
+      "accession": "P32359",
+      "sequence_sha256": "3a36a19e11aaa5a323f0448b8304a936b5cf66a81de8004986667c3c31fd8e1a",
+      "sequence_version": null,
+      "length": 555,
+      "encoded_residues": 555,
+      "EZHit_probability": 0.9883637428283691,
+      "EZHit_probability_std": 0.014350580051541328,
+      "EZHit_ensemble_MI": 0.007872778922319412,
+      "seed_40": 0.9713109731674194,
+      "seed_41": 0.9980834722518921,
+      "seed_42": 0.999441921710968,
+      "seed_43": 0.9989157915115356,
+      "seed_44": 0.9740663766860962,
+      "rank": 1
+    },
+    {
+      "accession": "O43280",
+      "sequence_sha256": "be563549ff8fa0badd3d2158f6fcb2dcf425c5af55b2273aa62469418d16d53d",
+      "sequence_version": null,
+      "length": 583,
+      "encoded_residues": 583,
+      "EZHit_probability": 0.9597491025924683,
+      "EZHit_probability_std": 0.043364670127630234,
+      "EZHit_ensemble_MI": 0.019892364740371704,
+      "seed_40": 0.9024672508239746,
+      "seed_41": 0.9880728125572205,
+      "seed_42": 0.9924620985984802,
+      "seed_43": 0.9922325611114502,
+      "seed_44": 0.923510730266571,
+      "rank": 2
+    }
+  ],
+  "unique_scored_sequences": 2,
+  "n_truncated": 0,
+  "source_commit": "fc8f7db48548d4b7ab2874e48db476020dc28516",
+  "checkpoint_revision": "bdf191340a19aef46d92b641508915e0fa29b6e0",
+  "seeds": [
+    40,
+    41,
+    42,
+    43,
+    44
+  ],
+  "device": "cpu",
+  "limits": "Predicted reaction compatibility for the scored panel. Temperature, catalytic kinetics and activity were unmeasured."
+}

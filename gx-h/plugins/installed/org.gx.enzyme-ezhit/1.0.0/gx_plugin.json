@@ -1,0 +1,19 @@
+{
+  "id": "org.gx.enzyme-ezhit",
+  "version": "1.0.0",
+  "api_version": "1.0",
+  "kind": "bundle",
+  "entrypoint": "plugin:register",
+  "gx_compat": ">=3.0,<4.0",
+  "dependencies": [],
+  "labels": {
+    "gx_capability_collections": "enzyme_mining",
+    "gx_catalog_aliases": "EzHit,enzyme mining,natural enzyme,reaction retrieval,挖酶,天然酶,反應找酶,底物篩選",
+    "gx_capability_tags": "enzyme_mining,reaction_retrieval"
+  },
+  "extensions": [
+    {"id": "enzyme-ezhit", "contract": "capability", "version": "1.0"},
+    {"id": "enzyme-ezhit-binding", "contract": "goal_method", "version": "1.0"}
+  ],
+  "description": "Rank natural protein candidates against a directed food-sugar reaction with the five released EzHit model heads and versioned sequence pools."
+}

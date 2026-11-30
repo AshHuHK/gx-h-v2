@@ -1,0 +1,150 @@
+{
+  "manifest": {
+    "capability_id": "horizyn1-screen",
+    "version": "1",
+    "kind": "SCIENTIFIC_TOOL",
+    "env_id": "enzyme-horizyn-cpu",
+    "entry": {
+      "argv_template": [
+        "{env.python}",
+        "-I",
+        "-B",
+        "{entry_script}",
+        "--pool-name",
+        "s288c",
+        "--query",
+        "{in.query}",
+        "--contract",
+        "{data.0}",
+        "--native-entry",
+        "{data.1}",
+        "--targets",
+        "{data.2}",
+        "--source",
+        "{data.3}",
+        "--config",
+        "{data.4}",
+        "--checkpoint",
+        "{weights.0}",
+        "--author-fasta",
+        "{data.5}",
+        "--out-dir",
+        "{out.dir}",
+        "--pool",
+        "{data.6}",
+        "--encoder-python",
+        "{data.7}",
+        "--prott5-config",
+        "{data.8}"
+      ]
+    },
+    "method_card": {
+      "family": "enzyme_mining",
+      "objective": "Rank the selected natural S288C accessions for one forward food-sugar hydrolysis.",
+      "mechanism": "Supply a query.json material containing rhea_id (32676 trehalose, 33796 sucrose, 68797 maltose or 28660 beta-lactose), accessions (1 to 6 reviewed S288C primary accessions; 1500 total residues maximum), optional top_k and optional source_pool=s288c. The author model scores sequence-verified stored features or computes ProtT5 features for uncached proteins.",
+      "estimator": "Dot product of normalized author Horizyn reaction and target projections in float32. Higher scores indicate predicted reaction–protein compatibility within the reported pool. Native order resolves ties.",
+      "training_data_lineage": "Horizyn-1 inf includes original training and test pairs. Target projections derive from ProtT5-XL and the published checkpoint. Protein pretraining and reaction-pair overlap can affect retrieval."
+    },
+    "source": {
+      "path": "{harness}/plugins/installed/org.gx.enzyme-horizyn/1.0.0/job-scripts/score.py",
+      "sha256": "2bd9a2f72d923fb3bd7a5cad6a865797deff986c2e4c57f928893684fc8ef14a"
+    },
+    "licence": "Horizyn code and checkpoints retain PolyForm Noncommercial 1.0.0 terms.",
+    "licence_basis": "Station-mounted author licence in science-code/horizyn/LICENSE; Horizyn commit 6944198303f2f0946d448a259ab788589cfd27b3.",
+    "resources": {
+      "cpu_threads": 2,
+      "memory_mib": 12288,
+      "wall_seconds": 480
+    },
+    "weights": [
+      {
+        "path": "{harness}/var/science-assets/horizyn/checkpoints/horizyn_v1_0_inf.ckpt",
+        "sha256": "730e1ac381cb1a75d21131510eeb75352ce4c1ac86bb3f1094e6cd715ff83c31",
+        "bytes": 201402066,
+        "load_mode": "WEIGHTS_ONLY"
+      },
+      {
+        "path": "{harness}/var/science-assets/prott5/pytorch_model.bin",
+        "sha256": "7f51ba885541c7dc569d46b796af57cc7a2ba7945107dced4f19d1b5ec091157",
+        "bytes": 2416373051,
+        "load_mode": "WEIGHTS_ONLY"
+      }
+    ],
+    "required_data": [
+      "{harness}/plugins/installed/org.gx.enzyme-horizyn/1.0.0/query.py",
+      "{harness}/var/science-assets/enzyme-native-v2/adapters/scientific/enzyme_horizyn_selected/entry.py",
+      "{harness}/var/science-assets/yeast-archive/features/horizyn-1-inf-yeast/targets.h5",
+      "{harness}/var/science-code/horizyn/scripts/predict.py",
+      "{harness}/var/science-code/horizyn/configs/sota.yaml",
+      "{harness}/var/science-assets/horizyn/sota/prots.fasta",
+      "{harness}/var/science-assets/yeast-archive/homology/swissprot-2026_03-tax559292/pool.fasta",
+      "{harness}/var/science-assets/prott5-env/bin/python",
+      "{harness}/var/science-assets/prott5/config.json",
+      "{harness}/var/science-assets/yeast-archive/features/horizyn-selected/reference-v2.sqlite",
+      "{harness}/var/science-assets/enzyme-native-v2/adapters/scientific/enzyme_horizyn_selected_v2/adapter.py",
+      "{harness}/var/science-assets/enzyme-native-v2/adapters/scientific/enzyme_horizyn_yeast/reactions.json",
+      "{harness}/var/science-assets/enzyme-native-v2/adapters/scientific/enzyme_horizyn_yeast/prepare.py",
+      "{harness}/var/science-assets/enzyme-native-v2/adapters/scientific/enzyme_horizyn_selected/contract.py",
+      "{harness}/var/science-assets/enzyme-native-v2/adapters/scientific/enzyme_horizyn_selected/adapter.py",
+      "{harness}/var/science-assets/enzyme-native-v2/adapters/scientific/enzyme_horizyn/entry.py"
+    ],
+    "outputs": [
+      {
+        "name": "report.json",
+        "kind": "file:enzyme_ranking",
+        "required": true,
+        "nature": "model_prediction",
+        "media_type": "application/json",
+        "source_roles": [
+          "query"
+        ],
+        "metric_specs": {
+          "n_scored": {
+            "reader": "json/1",
+            "op": "integer/1",
+            "pointer": "/n_scored",
+            "unit": "1",
+            "places": 0,
+            "scope": {
+              "source_pool": "/source_pool",
+              "reaction": "/query_rhea_id"
+            }
+          },
+          "best_score": {
+            "reader": "json/1",
+            "op": "decimal/1",
+            "pointer": "/best_score",
+            "unit": "1",
+            "places": 6,
+            "scope": {
+              "source_pool": "/source_pool",
+              "reaction": "/query_rhea_id"
+            }
+          }
+        }
+      },
+      {
+        "name": "ranked.tsv",
+        "kind": "file:enzyme_ranking_tsv",
+        "required": true,
+        "nature": "model_prediction",
+        "media_type": "text/tab-separated-values",
+        "source_roles": [
+          "query"
+        ]
+      },
+      {
+        "name": "embeddings.npz",
+        "kind": "file:prott5_embeddings",
+        "required": true,
+        "nature": "model_prediction",
+        "media_type": "application/octet-stream",
+        "source_roles": [
+          "query"
+        ]
+      }
+    ],
+    "limitations": "Food-sugar forward hydrolysis in the stated pool. Compatibility is a model prediction. Catalytic activity, temperature dependence and thermal stability require separate evidence."
+  },
+  "entry_script": "job-scripts/score.py"
+}

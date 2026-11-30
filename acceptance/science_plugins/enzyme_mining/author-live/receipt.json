@@ -1,0 +1,209 @@
+{
+  "lead_revision_refusals": [
+    {
+      "turn_id": "01a22a51-68d4-76b3-9e48-a99fe14f5681",
+      "call_id": "call_44bcffa033434f77b5fefb32d7991eae",
+      "code": "SCHEMA_INVALID",
+      "details": {
+        "field": "ops[].branch",
+        "options": [],
+        "reason": "branch_selection_required"
+      },
+      "side_effect_status": "NONE"
+    },
+    {
+      "turn_id": "01a22a52-4728-7fc1-aeaf-3b1788073478",
+      "call_id": "call_98c6e69b6bc84ebea05a2924b60810fe",
+      "code": "SCOPE_DENIED",
+      "details": {
+        "correction": "Use a visible artifact reference or a declared upstream node.",
+        "input_index": 0,
+        "node": "node_7f8b17285c830dc24eccef752d7fd3c9"
+      },
+      "side_effect_status": "NONE"
+    },
+    {
+      "turn_id": "01a22a52-4728-7fc1-aeaf-3b1788073478",
+      "call_id": "call_14818c1464c844fc86e6d018027b93a7",
+      "code": "SCHEMA_INVALID",
+      "details": {
+        "field": "ops",
+        "options": [],
+        "ordinary_run_omit": [
+          "disposition"
+        ],
+        "reason": "comparison_action_ambiguous"
+      },
+      "side_effect_status": "NONE"
+    }
+  ],
+  "run_id": "gxr_01m8n52rbsejjzpq5e",
+  "goal_status": "CLOSED",
+  "entrypoint": "bin/gx-p0 research",
+  "host": "Bundled Codex 0.169.0 through official ChatGPT OAuth and Clash",
+  "profiles": [
+    {
+      "provider": "openai",
+      "model": "gpt-6.2-astra",
+      "effort": "max"
+    }
+  ],
+  "query": {
+    "rhea_id": 32676,
+    "top_k": 2
+  },
+  "input_sha256": "f1ed45230cf22cf286e9eb5f6a2198c9726e21f4311ab5fe32e6ac8b791c4500",
+  "decision_ref": "gxa_6ae809cb43fcfc4cadf8d39ecd31875d7292aef99161fcee76cc02b8cdf1c2da",
+  "close_event": 129,
+  "jobs": {
+    "horizyn1-author-search": {
+      "job_id": "gxj_01m8n54hkw0xerfeet",
+      "node_id": "node_3b2a886a2aa5134b6c99874802b21a71",
+      "status": "SUCCEEDED",
+      "version": "1",
+      "created_by_lead": {
+        "turn_id": "01a22a51-68d4-76b3-9e48-a99fe14f5681",
+        "call_id": "call_e35a790a8411481faa14a6250d45b9e3"
+      },
+      "admission_sha256": "d3dd11c2b938569706ef9b8fbc083ae735b74e80fb943a7aa5f12404cffc46ea",
+      "manifest_sha256": "19d2ca1955ba02628521c3271c5417cbf64ce97f4c4eed36841e9d9370ffc966",
+      "input": {
+        "artifact_ref": "gxa_01m8n52rc8rs2mcfpw",
+        "sha256": "f1ed45230cf22cf286e9eb5f6a2198c9726e21f4311ab5fe32e6ac8b791c4500"
+      },
+      "report": {
+        "artifact_ref": "gxa_01m8n553fnkkb2pr3b",
+        "sha256": "fdd262d6e333f72436aaf7aab5bc585010397dc8d9a08f095704f8bca4789007",
+        "file": "horizyn1-author-search-report.json"
+      },
+      "n_scored": 216132,
+      "source_pool": "horizyn_author"
+    },
+    "enzyme-ezhit": {
+      "job_id": "gxj_01m8n58hnpa2jxzc16",
+      "node_id": "node_6fee0c0a9786702b6d3d9638cf0d934a",
+      "status": "SUCCEEDED",
+      "version": "1",
+      "created_by_lead": {
+        "turn_id": "01a22a53-bf94-72e3-850c-1cdeb7e2e1e5",
+        "call_id": "call_43abdcf82714459abc1189af363ea2e1"
+      },
+      "admission_sha256": "e4abc4596ae754e1355858de0726feb5465e1923919eef2a22b2f03e0a2bf4c8",
+      "manifest_sha256": "a80c5542b96d2edc9d421fd47f22a8ea01c1d0f7a5b5b6662e4d101df35f7219",
+      "input": {
+        "artifact_ref": "gxa_01m8n553gkz3taarav",
+        "sha256": "705f15d95eb3a03041369fc654dd198f13d2972ac9ff650c977e6fd360d9b709"
+      },
+      "report": {
+        "artifact_ref": "gxa_01m8n591bmtzbvhrpr",
+        "sha256": "649c22ff303cee88e76c11c73e559657b87bb40ae775157a1ca1a6f66cdf9069",
+        "file": "enzyme-ezhit-report.json"
+      },
+      "n_scored": 2,
+      "source_pool": "horizyn_author"
+    }
+  },
+  "shared_input": {
+    "artifact_ref": "gxa_01m8n553gkz3taarav",
+    "sha256": "705f15d95eb3a03041369fc654dd198f13d2972ac9ff650c977e6fd360d9b709",
+    "file": "selected-query.json"
+  },
+  "scores": [
+    {
+      "accession": "P32359",
+      "sequence_sha256": "3a36a19e11aaa5a323f0448b8304a936b5cf66a81de8004986667c3c31fd8e1a",
+      "length": 555,
+      "horizyn_rank": 1,
+      "horizyn_score": 0.734751284122467,
+      "ezhit_rank": 1,
+      "ezhit_probability": 0.9883637428283691
+    },
+    {
+      "accession": "O43280",
+      "sequence_sha256": "be563549ff8fa0badd3d2158f6fcb2dcf425c5af55b2273aa62469418d16d53d",
+      "length": 583,
+      "horizyn_rank": 2,
+      "horizyn_score": 0.7283834218978882,
+      "ezhit_rank": 2,
+      "ezhit_probability": 0.9597491025924683
+    }
+  ],
+  "lead_reads": [
+    {
+      "turn_id": "01a22a53-bf94-72e3-850c-1cdeb7e2e1e5",
+      "call_id": "exec-5c6b6568-bf29-496c-bd7d-6e408aae9421",
+      "artifact_ref": "gxa_01m8n553fnkkb2pr3b",
+      "matched_entire_document": true
+    },
+    {
+      "turn_id": "01a22a53-bf94-72e3-850c-1cdeb7e2e1e5",
+      "call_id": "exec-fad3efed-baea-46a6-8660-e227417ec461",
+      "artifact_ref": "gxa_01m8n553gkz3taarav",
+      "matched_entire_document": true
+    },
+    {
+      "turn_id": "01a22a54-85e2-7751-a8a5-fc2b9817b6f0",
+      "call_id": "exec-577eac79-1e22-4cac-a3ca-064571c6cc33",
+      "artifact_ref": "gxa_01m8n553fnkkb2pr3b",
+      "matched_entire_document": true
+    },
+    {
+      "turn_id": "01a22a54-85e2-7751-a8a5-fc2b9817b6f0",
+      "call_id": "exec-842ed7c8-176f-4123-a7be-8ebfcff781cf",
+      "artifact_ref": "gxa_01m8n591bmtzbvhrpr",
+      "matched_entire_document": true
+    },
+    {
+      "turn_id": "01a22a54-85e2-7751-a8a5-fc2b9817b6f0",
+      "call_id": "exec-86d6c269-1a71-4912-9eee-7ace01cdac86",
+      "artifact_ref": "gxa_01m8n591bq1b3nwqk6",
+      "matched_entire_document": true
+    },
+    {
+      "turn_id": "01a22a54-85e2-7751-a8a5-fc2b9817b6f0",
+      "call_id": "exec-0bbf53f9-54ec-4714-be5e-efae6445a567",
+      "artifact_ref": "gxa_01m8n553gkz3taarav",
+      "matched_entire_document": true
+    }
+  ],
+  "decision_evidence_refs": [
+    "gxa_01m8n553fnkkb2pr3b",
+    "gxa_01m8n553gh2xrf5z4c",
+    "gxa_01m8n553gkz3taarav",
+    "gxa_01m8n591bmtzbvhrpr",
+    "gxa_01m8n591bq1b3nwqk6",
+    "gxa_01m8n591btknjpz5ae"
+  ],
+  "pool_fasta_sha256": "9030b850b18485ea877217487bbf4c5e6875d10ca1494bb2c17ed37c8e9d54e8",
+  "start_counts": {
+    "jobs": 2,
+    "host_turns": 4
+  },
+  "same_key_reopen_added": {
+    "jobs": 0,
+    "host_turns": 0
+  },
+  "host_turns": [
+    {
+      "turn_id": "01a22a51-68d4-76b3-9e48-a99fe14f5681",
+      "terminal_status": "interrupted",
+      "measured_tokens": 119115
+    },
+    {
+      "turn_id": "01a22a52-4728-7fc1-aeaf-3b1788073478",
+      "terminal_status": "interrupted",
+      "measured_tokens": 249994
+    },
+    {
+      "turn_id": "01a22a53-bf94-72e3-850c-1cdeb7e2e1e5",
+      "terminal_status": "interrupted",
+      "measured_tokens": 56590
+    },
+    {
+      "turn_id": "01a22a54-85e2-7751-a8a5-fc2b9817b6f0",
+      "terminal_status": "interrupted",
+      "measured_tokens": 495692
+    }
+  ],
+  "preflight": "First environment registration omitted the site root and ended before the research run. Registration with GX_ASH_PROJ_ROOT resolved both CPU environments."
+}

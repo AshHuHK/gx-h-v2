@@ -1,0 +1,49 @@
+{
+  "author_scored": 216132,
+  "ezhit_scored": 2,
+  "methods": {
+    "enzyme-ezhit@1": {
+      "admission_sha256": "a167cee0123b3db9339a9161e830039329dee2dd123c6ec46709eba906ff9b29",
+      "completion_sha256": "60384189e077849e2e0fb812787a28c9a39e7de123ccfa7737e0d9bc290db3d5",
+      "job_id": "gxj_01m8n4nmgp09fx4ptg",
+      "report_sha256": "649c22ff303cee88e76c11c73e559657b87bb40ae775157a1ca1a6f66cdf9069"
+    },
+    "horizyn1-author-search@1": {
+      "admission_sha256": "2a4808d24b946cfe41254f3264649b64206ed3f534b08c571ad5bfffd72f6f56",
+      "completion_sha256": "6880c4b518e9065ada1c3e9c1357721fc9c3951a3f75b98a6915c0fec52950a5",
+      "job_id": "gxj_01m8n4n1mrpjmp4qtk",
+      "report_sha256": "fdd262d6e333f72436aaf7aab5bc585010397dc8d9a08f095704f8bca4789007"
+    }
+  },
+  "pool_fasta_sha256": "9030b850b18485ea877217487bbf4c5e6875d10ca1494bb2c17ed37c8e9d54e8",
+  "reaction_rhea_id": 32676,
+  "run_id": "gxr_01m8n4n1ac9wwpz1cf",
+  "scope": "Controlled GX graph and real CPU inference. Reaction compatibility predictions only.",
+  "scores": [
+    {
+      "accession": "P32359",
+      "ezhit_probability": 0.9883637428283691,
+      "ezhit_rank": 1,
+      "horizyn_rank": 1,
+      "horizyn_score": 0.734751284122467,
+      "length": 555,
+      "sequence_sha256": "3a36a19e11aaa5a323f0448b8304a936b5cf66a81de8004986667c3c31fd8e1a"
+    },
+    {
+      "accession": "O43280",
+      "ezhit_probability": 0.9597491025924683,
+      "ezhit_rank": 2,
+      "horizyn_rank": 2,
+      "horizyn_score": 0.7283834218978882,
+      "length": 583,
+      "sequence_sha256": "be563549ff8fa0badd3d2158f6fcb2dcf425c5af55b2273aa62469418d16d53d"
+    }
+  ],
+  "shared_input_artifact": {
+    "artifact_ref": "gxa_01m8n4nmeqyee11ecv",
+    "bytes": 122,
+    "role": "query",
+    "sha256": "705f15d95eb3a03041369fc654dd198f13d2972ac9ff650c977e6fd360d9b709"
+  },
+  "source_pool": "horizyn_author"
+}

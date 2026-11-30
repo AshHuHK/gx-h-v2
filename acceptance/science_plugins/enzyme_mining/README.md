@@ -41,4 +41,4 @@ bin/gx-p0 science-env register --family enzyme_mining --state "$study"
 
 若手上已有酵母候選，將上例的 `example` 改為 `acceptance/science_plugins/enzyme_mining/live` 並使用新的 `--run-key`。在這個普通 Goal 中，Lead 對同一份 S288C 輸入各跑了一次 EzHit 與 Horizyn-1。兩法都把 P32356 排在 Q2V2P4 前面，Lead 讀完兩份報告後選擇優先測定 P32356。相同 Run 再次開啟時新增 0 個 Job。另有受控回歸將同一批序列的四個分數逐項與 v2 對照。[輸入](live/query.json) · [Lead 結題](live/DECISION.md) · [普通 Goal 回執](live/receipt.json) · [逐項數值對照](selected-panel-receipt.json)
 
-兩個模型預測蛋白與反應的相容性。要回答「能否在指定溫度催化」，還要取得同序列、同底物、已知溫度與測定條件的活性資料。要評估改酶效果，還需要能對照野生型與變體的量測。
+兩個模型預測蛋白與反應的相容性。要回答「能否在指定溫度催化」，可將任一方法的原始 `report.json` 和目標條件交給下游測定查詢。評估改酶效果還需要能對照野生型與變體的量測。[查詢指定溫度的催化證據](../enzyme_thermal/README.md)

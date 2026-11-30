@@ -1,0 +1,20 @@
+{
+  "project": "trehalose-thermal-control",
+  "budget_profile": "oauth_research",
+  "evidence_policy": "gx.evidence/6.2.4",
+  "capability_collections": [
+    "enzyme_mining"
+  ],
+  "input_files": [
+    {
+      "role": "candidates",
+      "path": "candidates.json",
+      "sha256": "43c0193034214278401f93ea4f1a287d043195b8fa32a479a65acc18189cde2d"
+    },
+    {
+      "role": "conditions",
+      "path": "conditions.json",
+      "sha256": "d0ccd4e2f91182be639962ee327f0e3a810ff8f388259cc3108199d3dde83275"
+    }
+  ]
+}

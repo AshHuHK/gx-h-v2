@@ -1,0 +1,161 @@
+{
+  "run_id": "gxr_01m8n6djfctdbrz8j5",
+  "goal_status": "CLOSED",
+  "close_event": 90,
+  "decision_ref": "gxa_84216e3cbc2c04ccad9f240bb759bec81e1627a670a33a7dcb3f4ad787ba7eb7",
+  "entrypoint": "bin/gx-p0 research",
+  "host": "Bundled Codex 0.169.0 through official ChatGPT OAuth and Clash",
+  "profiles": [
+    {
+      "provider": "openai",
+      "model": "gpt-6.2-astra",
+      "effort": "max"
+    }
+  ],
+  "material_paths_by_sha256": {
+    "43c0193034214278401f93ea4f1a287d043195b8fa32a479a65acc18189cde2d": "candidates.json",
+    "d0ccd4e2f91182be639962ee327f0e3a810ff8f388259cc3108199d3dde83275": "conditions.json"
+  },
+  "jobs": [
+    {
+      "node_id": "node_aa98dfbaadd9358d52e4f5e9a567ce02",
+      "job_id": "gxj_01m8n6f1q6kzk44dde",
+      "decision_ref": "gxa_b17fe6eccc3655f7d5877681dae59624e4dcef421af97de445d4f23bbc3c3084",
+      "capability_id": "enzyme-thermal-evidence",
+      "capability_version": "1",
+      "status": "SUCCEEDED",
+      "admission_sha256": "284f319ba57af97a45c34fe0d9793346645056121a23cddbf161cfae7b1c34cb",
+      "completion_sha256": "c79d8d39c08a82ea5753a1a9a5c84cec815c7fc184a3e1cae121c357ec742716",
+      "inputs": [
+        {
+          "artifact_ref": "gxa_01m8n6djfqd1cyy2r6",
+          "bytes": 217,
+          "role": "candidates",
+          "sha256": "43c0193034214278401f93ea4f1a287d043195b8fa32a479a65acc18189cde2d"
+        },
+        {
+          "artifact_ref": "gxa_01m8n6djfv83524ef2",
+          "bytes": 68,
+          "role": "conditions",
+          "sha256": "d0ccd4e2f91182be639962ee327f0e3a810ff8f388259cc3108199d3dde83275"
+        }
+      ],
+      "created_by_lead": {
+        "turn_id": "01a22a66-d02c-7ac2-baae-1cbf3bf9991d",
+        "call_id": "call_c94177278d234671a5b5df6b4039220f"
+      },
+      "outputs": [
+        {
+          "artifact_ref": "gxa_01m8n6fbaxzk4axwna",
+          "sha256": "8efdb63f62a7952b0c11be152c0c88b990cdd220e346c5f3fd90120313e3a352",
+          "output_name": "report.json",
+          "kind": "enzyme_thermal_evidence",
+          "nature": "analysis"
+        },
+        {
+          "artifact_ref": "gxa_01m8n6fbazt0nsvsrh",
+          "sha256": "74130f007f3742ae677d735a1e9dc446b04150934f31271bbaa76dc9b085bebc",
+          "output_name": "evidence.jsonl",
+          "kind": "enzyme_assay_evidence_rows",
+          "nature": "analysis"
+        }
+      ]
+    }
+  ],
+  "lead_reads": [
+    {
+      "turn_id": "01a22a68-46be-7212-96c3-874ed29e326c",
+      "call_id": "exec-3eb4830a-e685-4669-822c-e244f8ac047e",
+      "artifact_ref": "gxa_01m8n6fbaxzk4axwna",
+      "entire_document": true
+    },
+    {
+      "turn_id": "01a22a68-46be-7212-96c3-874ed29e326c",
+      "call_id": "exec-63919533-0c6f-4527-89b0-61359383414a",
+      "artifact_ref": "gxa_01m8n6fbazt0nsvsrh",
+      "entire_document": false,
+      "offset": 0,
+      "returned_bytes": 24000,
+      "matched_original_bytes": true,
+      "truncated": true
+    },
+    {
+      "turn_id": "01a22a68-46be-7212-96c3-874ed29e326c",
+      "call_id": "exec-690a414d-83af-4e01-9bfc-2a31daee638d",
+      "artifact_ref": "gxa_01m8n6fbazt0nsvsrh",
+      "entire_document": false,
+      "offset": 24000,
+      "returned_bytes": 24000,
+      "matched_original_bytes": true,
+      "truncated": true
+    },
+    {
+      "turn_id": "01a22a68-46be-7212-96c3-874ed29e326c",
+      "call_id": "exec-5b0e397b-9f65-4b22-bfb0-000800d012a8",
+      "artifact_ref": "gxa_01m8n6fbazt0nsvsrh",
+      "entire_document": false,
+      "offset": 48000,
+      "returned_bytes": 12327,
+      "matched_original_bytes": true,
+      "truncated": false
+    }
+  ],
+  "decision_evidence_refs": [
+    "gxa_01m8n6fbaxzk4axwna",
+    "gxa_01m8n6fbazt0nsvsrh",
+    "gxa_01m8n6djfqd1cyy2r6",
+    "gxa_01m8n6djfv83524ef2"
+  ],
+  "start_added": {
+    "jobs": 1,
+    "host_turns": 3
+  },
+  "resume_added": {
+    "jobs": 0,
+    "host_turns": 0
+  },
+  "host_turns": [
+    {
+      "turn_id": "01a22a66-d02c-7ac2-baae-1cbf3bf9991d",
+      "measured_tokens": 90151,
+      "terminal_status": "interrupted"
+    },
+    {
+      "turn_id": "01a22a67-87a8-77c0-8248-bac95743d2db",
+      "measured_tokens": 161375,
+      "terminal_status": "interrupted"
+    },
+    {
+      "turn_id": "01a22a68-46be-7212-96c3-874ed29e326c",
+      "measured_tokens": 456255,
+      "terminal_status": "interrupted"
+    }
+  ],
+  "decision_refusals": [
+    {
+      "code": "SCHEMA_INVALID",
+      "details": {
+        "field": "ops[].branch",
+        "options": [],
+        "reason": "branch_selection_required"
+      },
+      "side_effect_status": "NONE",
+      "call_id": "call_bf6675f13a124afba722be6020e045ff"
+    },
+    {
+      "code": "SCHEMA_INVALID",
+      "details": {
+        "field": "ops",
+        "options": [],
+        "ordinary_run_omit": [
+          "disposition"
+        ],
+        "reason": "comparison_action_ambiguous"
+      },
+      "side_effect_status": "NONE",
+      "call_id": "call_96a14b45bf044b4481c373ce78de901c"
+    }
+  ],
+  "total_evidence_bytes": 60327,
+  "lead_read_verified_contiguous_evidence_bytes": 60327
+}

@@ -1,0 +1,11 @@
+{
+  "question": "For the supplied natural enzyme Q72LF2, what measured evidence supports forward trehalose hydrolysis (RHEA:32676) at 70 °C and pH 7.0? Is there evidence for retained activity after a 30-minute hold at this temperature and pH? This candidate is a separately supplied control for the same reaction. Use the thermal-evidence method to look up its measurements in the archived sources.",
+  "acceptance": [
+    "Read the new report and relevant evidence records. Cite the publication and source records, the exact rates and units where available, construct and modifiers in the reported assays. Explain the level of attribution to the supplied accession and sequence.",
+    "Distinguish the conditions of a catalytic rate measurement from the temperature, pH, duration and readout of a holding experiment. Give a separate conclusion for each, with any remaining uncertainty."
+  ],
+  "stop_when": [
+    "Close after reading and citing the new thermal result and recording what the evidence supports for this control."
+  ],
+  "effort": "quick"
+}

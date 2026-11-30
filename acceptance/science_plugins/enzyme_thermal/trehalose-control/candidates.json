@@ -1,0 +1,10 @@
+{
+  "schema": "gx.enzyme_candidates/1",
+  "rhea_id": 32676,
+  "candidates": [
+    {
+      "accession": "Q72LF2",
+      "sequence_sha256": "9c2ac69a59b442aa7fadbc340445697847c19d95dd3caad6033ab3d0e78c0f5c"
+    }
+  ]
+}

@@ -148,6 +148,20 @@
       ]
     },
     {
+      "mount": "science-assets/catlog",
+      "source": "${GX_DATA_ROOT}/Protein/data/Enzyme_Databases/CatLog/releases/snapshot_20261030/raw",
+      "kind": "data",
+      "purpose": "CatLog experimental kinetics, condition annotations, sequence assignments and publication identifiers.",
+      "expect": ["catlog-enriched.f1dcc9087f9c.jsonl.gz"]
+    },
+    {
+      "mount": "science-assets/brenda-thermal",
+      "source": "${GX_DATA_ROOT}/Protein/data/Enzyme_Databases/BRENDA/releases/2026.1/raw",
+      "kind": "data",
+      "purpose": "BRENDA 2026.1 source records for temperature stability and post-incubation residual activity.",
+      "expect": ["brenda_2026_1.json.tar.gz"]
+    },
+    {
       "mount": "science-assets/enzyme-native-v2",
       "source": "${GX_DATA_ROOT}/gx-auto/gxdesign-harness/releases/science-native-v2",
       "kind": "code",

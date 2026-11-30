@@ -1,0 +1,19 @@
+{
+  "id": "org.gx.enzyme-thermal",
+  "version": "1.0.0",
+  "api_version": "1.0",
+  "kind": "bundle",
+  "entrypoint": "plugin:register",
+  "gx_compat": ">=3.0,<4.0",
+  "dependencies": [],
+  "labels": {
+    "gx_capability_collections": "enzyme_mining",
+    "gx_capability_tags": "enzyme_mining,assay,temperature,kinetics,natural_enzyme",
+    "gx_capability_tags_zh": "酶挖掘,實測活性,目标温度,指定溫度,高温催化,高溫催化"
+  },
+  "extensions": [
+    {"id": "enzyme-thermal-evidence", "contract": "capability", "version": "1.0"},
+    {"id": "enzyme-thermal-evidence-binding", "contract": "goal_method", "version": "1.0"}
+  ],
+  "description": "Retrieve experimental catalytic evidence at a requested assay temperature for natural food-sugar enzyme candidates."
+}

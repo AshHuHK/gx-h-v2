@@ -1,0 +1,11 @@
+{
+  "question": "For forward trehalose hydrolysis (RHEA:32676) in the supplied two-protein S. cerevisiae S288C panel, which natural candidate would you prioritize for follow-up? Obtain one new EzHit prediction and one new Horizyn-1 prediction on the same two accessions. Use the query attachment for both methods. Both predictions are required to compare the methods.",
+  "acceptance": [
+    "For each method, read the fresh Job's named output and report the two accession-specific scores and ranks, the number scored, and the reaction direction.",
+    "Cite the source result of each method. Interpret the rankings separately, state their agreement or disagreement and justify the choice and its limits. These methods predict reaction compatibility."
+  ],
+  "stop_when": [
+    "Close after both predictions have been read and a supported prioritization decision is recorded. If execution or delivery fails, retain the exact evidence gap."
+  ],
+  "effort": "quick"
+}

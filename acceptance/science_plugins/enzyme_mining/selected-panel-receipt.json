@@ -1,0 +1,53 @@
+{
+  "methods": {
+    "enzyme-ezhit@1": {
+      "admission_sha256": "b5753320aacef3cde2c068619826854b16a01c9050486693ce6d6fb98d31b363",
+      "completion_sha256": "7bbcb86340a268aa3f38bc2e68fc30bbf3bb90f4f5e3321e5759b922b1c940ac",
+      "expected_score_source": "evaluation/ezhit/yeast-trehalose/ranked.tsv",
+      "input": "6b964adbe5435b47156e14c9a397d37e4df44d168c20fb2272af902cd9efa2e1",
+      "job_id": "gxj_01m8n4tyzykvgkqbaq",
+      "n_scored": 2,
+      "output_ref": "gxa_01m8n4v6mc7ga81gmk",
+      "output_sha256": "4deae1d9e4fcaf7c58aafc705f0c7ddfb5f0bce104fbabbc3bd2608514a5d119",
+      "ranking": {
+        "P32356": {
+          "score": 0.9947765469551086,
+          "sequence_sha256": "2a7c15974d2c490d8e7f2b6c8f03c389a6ab330535f65de5fd1c85336b4a3c9b"
+        },
+        "Q2V2P4": {
+          "score": 0.23232460021972656,
+          "sequence_sha256": "573db0c8fd26c26ebeeee403f5f2eabf02ba324116366b7b67020d13bada17b4"
+        }
+      },
+      "readable_metric": "gxa_01m8n4v6mc7ga81gmk#b8704222e533",
+      "source_sha256": "7c78512d6a5014dfb3fb72f37027fe472e7517867e4b45de0a28be9f0c27202f",
+      "status": "SUCCEEDED"
+    },
+    "horizyn1-screen@1": {
+      "admission_sha256": "2e0387d6ef3516688f59593e027bd74b9da0fb6b6c1e24c0296d157125f51966",
+      "completion_sha256": "03e3f4ff8a463642fe94f33a00c75277854b06d696bc525962a09376d870aaf4",
+      "expected_score_source": "features/horizyn-1-inf-yeast/acceptance/32676/ranked.tsv",
+      "input": "6b964adbe5435b47156e14c9a397d37e4df44d168c20fb2272af902cd9efa2e1",
+      "job_id": "gxj_01m8n4tz4db46en8cs",
+      "n_scored": 2,
+      "output_ref": "gxa_01m8n4v9mgq4g0sc4q",
+      "output_sha256": "39ee7b9b70bf9968c4bf5cc1c9fe0ed7f3da9d26a64e262370e57f2f97e1fcee",
+      "ranking": {
+        "P32356": {
+          "score": 0.7051323652267456,
+          "sequence_sha256": "2a7c15974d2c490d8e7f2b6c8f03c389a6ab330535f65de5fd1c85336b4a3c9b"
+        },
+        "Q2V2P4": {
+          "score": 0.21347755193710327,
+          "sequence_sha256": "573db0c8fd26c26ebeeee403f5f2eabf02ba324116366b7b67020d13bada17b4"
+        }
+      },
+      "readable_metric": "gxa_01m8n4v9mgq4g0sc4q#d600b49ce980",
+      "source_sha256": "35e0b7af49295e162ceae7a7ae8f08d88b3fca5698923b0de0bd19f31b90ab8b",
+      "status": "SUCCEEDED"
+    }
+  },
+  "mode": "controlled callbacks, real detached CPU Jobs",
+  "reaction": 32676,
+  "run_id": "gxr_01m8n4tyq56htc7yrn"
+}

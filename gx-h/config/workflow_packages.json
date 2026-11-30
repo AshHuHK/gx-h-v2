@@ -203,6 +203,14 @@
     {
       "path": "org.gx.macrocycle-cofold-eval/1.1.0",
       "sha256": "9e1e30a1d83b4740d9a6439649a8dec4bf6517861166ec20b833abddb18ee7dd"
+    },
+    {
+      "path": "org.gx.enzyme-ezhit/1.0.0",
+      "sha256": "c168f7495c105b5ffebc110b69dd1a6832d5c1bdaee3b16d7808e1d74b5382f5"
+    },
+    {
+      "path": "org.gx.enzyme-horizyn/1.0.0",
+      "sha256": "e07809c7d2617e6b3c16f2ae6398a3295ec3b1262247e0d84177153eb0240cc0"
     }
   ],
   "packages": [
@@ -346,6 +354,15 @@
       ],
       "org.gx.macrocycle-closure@1.0.0": [
         "macrocycle-closure-check@1"
+      ]
+    },
+    "enzyme_mining": {
+      "org.gx.enzyme-ezhit@1.0.0": [
+        "enzyme-ezhit@1"
+      ],
+      "org.gx.enzyme-horizyn@1.0.0": [
+        "horizyn1-screen@1",
+        "horizyn1-author-search@1"
       ]
     }
   },

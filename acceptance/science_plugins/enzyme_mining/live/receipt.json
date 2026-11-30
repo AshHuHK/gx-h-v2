@@ -1,0 +1,194 @@
+{
+  "run_id": "gxr_01m8n4n3m3xa5g3018",
+  "goal_status": "CLOSED",
+  "brain_mode": "oauth",
+  "host": "bundled Codex 0.169.0; ChatGPT OAuth through Clash",
+  "decision_ref": "gxa_22b1c117d2ca6abdfbdcbcaa8c185e3095fab487750143ffdcefe20844073fa9",
+  "jobs": [
+    {
+      "node_id": "node_1c5edec4419953d075aadf99d97865cd",
+      "job_id": "gxj_01m8n4rajbpp88ygr1",
+      "status": "SUCCEEDED",
+      "method": "enzyme-ezhit@1",
+      "manifest_hash": "ccf68dc0f5dc600b698e8833cce7717917a5b3e10811ab963dffbbde2f9f84c5",
+      "outputs": [
+        {
+          "artifact_ref": "gxa_01m8n4rhwp3xegt48v",
+          "sha256": "937c708da8f1de03fbc35a716f957f84cf0fb1e7aeb39aacf9ee650251a5dc45",
+          "output_name": "report.json",
+          "kind": "enzyme_ezhit_report",
+          "nature": "model_prediction"
+        },
+        {
+          "artifact_ref": "gxa_01m8n4rhws2sawqg4a",
+          "sha256": "5ed410c78d3a1bbdfbd66eb9f035a5be97d7c33f33c37679fb09bd7b1e64f102",
+          "output_name": "ranking.json",
+          "kind": "enzyme_ranking",
+          "nature": "model_prediction"
+        },
+        {
+          "artifact_ref": "gxa_01m8n4rhwvea1k57ab",
+          "sha256": "b9b92f77a56c19bef740346916e143b5a7b0bd0bcc7844629f31ea9a03e2efd0",
+          "output_name": "ranked.tsv",
+          "kind": "enzyme_ezhit_scores",
+          "nature": "model_prediction"
+        },
+        {
+          "artifact_ref": "gxa_01m8n4rhwxrxz9wxeg",
+          "sha256": "fdf4a890738d855ac53ca9ab146ad0d5e8ebb3775d359b1ee1317245fe82905a",
+          "output_name": "selected.fasta",
+          "kind": "enzyme_sequences",
+          "nature": "observed"
+        }
+      ],
+      "source_pool": "swissprot-2026_03-tax559292",
+      "n_scored": 2,
+      "scores": [
+        {
+          "rank": 1,
+          "accession": "P32356",
+          "sequence_sha256": "2a7c15974d2c490d8e7f2b6c8f03c389a6ab330535f65de5fd1c85336b4a3c9b",
+          "EZHit_probability": 0.9947765469551086
+        },
+        {
+          "rank": 2,
+          "accession": "Q2V2P4",
+          "sequence_sha256": "573db0c8fd26c26ebeeee403f5f2eabf02ba324116366b7b67020d13bada17b4",
+          "EZHit_probability": 0.23232460021972656
+        }
+      ],
+      "provider": {
+        "id": "org.gx.enzyme-ezhit",
+        "sha256": "c168f7495c105b5ffebc110b69dd1a6832d5c1bdaee3b16d7808e1d74b5382f5",
+        "version": "1.0.0"
+      }
+    },
+    {
+      "node_id": "node_825fe2fadac1d230ebe72689490fbd27",
+      "job_id": "gxj_01m8n4raq82eryez57",
+      "status": "SUCCEEDED",
+      "method": "horizyn1-screen@1",
+      "manifest_hash": "c506f361a948f08dbb5a5b94eba84dc73647c39d739d0e1e1a986dc9e82e2b15",
+      "outputs": [
+        {
+          "artifact_ref": "gxa_01m8n4rmv3gjwvxhqd",
+          "sha256": "f5cbbfc0997f39461bfed549215628841a1d2344193834067e403f1be50ed469",
+          "output_name": "report.json",
+          "kind": "enzyme_ranking",
+          "nature": "model_prediction"
+        },
+        {
+          "artifact_ref": "gxa_01m8n4rmv6m858yk64",
+          "sha256": "c02e2e017863fa16654a442fff79b4e80cb126286315700ba9a3521d90feb89d",
+          "output_name": "ranked.tsv",
+          "kind": "enzyme_ranking_tsv",
+          "nature": "model_prediction"
+        },
+        {
+          "artifact_ref": "gxa_01m8n4rmv9gxajrngd",
+          "sha256": "c24732d1b3b9811eeea304217b4d532d532a6d90a90505df963b11c32ae22799",
+          "output_name": "embeddings.npz",
+          "kind": "prott5_embeddings",
+          "nature": "model_prediction"
+        }
+      ],
+      "source_pool": "s288c",
+      "n_scored": 2,
+      "scores": [
+        {
+          "rank": 1,
+          "accession": "P32356",
+          "sequence_sha256": "2a7c15974d2c490d8e7f2b6c8f03c389a6ab330535f65de5fd1c85336b4a3c9b",
+          "score": 0.7051324248313904
+        },
+        {
+          "rank": 2,
+          "accession": "Q2V2P4",
+          "sequence_sha256": "573db0c8fd26c26ebeeee403f5f2eabf02ba324116366b7b67020d13bada17b4",
+          "score": 0.21347752213478088
+        }
+      ],
+      "provider": {
+        "id": "org.gx.enzyme-horizyn",
+        "sha256": "e07809c7d2617e6b3c16f2ae6398a3295ec3b1262247e0d84177153eb0240cc0",
+        "version": "1.0.0"
+      }
+    }
+  ],
+  "lead_reads": [
+    {
+      "call_id": "exec-0a4c982c-a01e-44b0-a121-07566ed9c0eb",
+      "turn_id": "01a22a4c-ee9b-7f81-92f6-bf86ea206dad",
+      "artifact_ref": "gxa_01m8n4rhwp3xegt48v",
+      "matched_entire_document": true
+    },
+    {
+      "call_id": "exec-6959e83f-edf3-4b22-9262-b0fbb9ddadaf",
+      "turn_id": "01a22a4c-ee9b-7f81-92f6-bf86ea206dad",
+      "artifact_ref": "gxa_01m8n4rmv3gjwvxhqd",
+      "matched_entire_document": true
+    }
+  ],
+  "close_event": 115,
+  "completed_decision": {
+    "evidence_refs": [
+      "gxa_01m8n4n3me1y250bmm",
+      "gxa_01m8n4rhwp3xegt48v",
+      "gxa_01m8n4rhwvea1k57ab",
+      "gxa_01m8n4rmv3gjwvxhqd",
+      "gxa_01m8n4rmv6m858yk64"
+    ],
+    "metric_refs": [
+      "metric_ef71e193fce66bca7d26cf81e6a6046ac908bb2c62819c0d3076351a898f08d2",
+      "metric_d9338988c6c48a0acaab71bb433a62c2dc2d3af78d6301aae9c26f9a5464a991",
+      "metric_1e4daa32cae3d0c90f6c0e6af302d5e0305f0a9dbc950aad95a6ee044a647766"
+    ],
+    "mode": "amend",
+    "ops": [
+      {
+        "claim_refs": [
+          "gxa_01m8n4ya33nhedztrs",
+          "gxa_01m8n4ygb7nmsmr7s0"
+        ],
+        "op": "close_run",
+        "reason": "Prioritize P32356 for an activity assay of forward α,α-trehalose hydrolysis (RHEA:32676). Both jobs used the supplied S. cerevisiae S288C query and scored the left-to-right (LR) reaction. EzHit scored {{metric:gxa_01m8n4rhwp3xegt48v:n_scored}}. Its ensemble probabilities rank P32356 first (0.9947765469551086) and Q2V2P4 second (0.23232460021972656). Horizyn-1 scored {{metric:gxa_01m8n4rmv3gjwvxhqd:n_scored}} proteins. Its normalized projection dot products rank P32356 first ({{metric:gxa_01m8n4rmv3gjwvxhqd:best_score}}) and Q2V2P4 second (0.21347752213478088). The agreement in rank supports testing P32356 first within this pair. Both scores describe predicted reaction compatibility.",
+        "unresolved": [
+          "Catalytic activity and kinetics for these proteins under the intended assay conditions remain unmeasured."
+        ]
+      }
+    ],
+    "rationale": "Prioritize P32356 for an activity assay of forward α,α-trehalose hydrolysis (RHEA:32676). Both jobs used the supplied S. cerevisiae S288C query and scored the left-to-right (LR) reaction. EzHit scored {{metric:gxa_01m8n4rhwp3xegt48v:n_scored}}. Its ensemble probabilities rank P32356 first (0.9947765469551086) and Q2V2P4 second (0.23232460021972656). Horizyn-1 scored {{metric:gxa_01m8n4rmv3gjwvxhqd:n_scored}} proteins. Its normalized projection dot products rank P32356 first ({{metric:gxa_01m8n4rmv3gjwvxhqd:best_score}}) and Q2V2P4 second (0.21347752213478088). The agreement in rank supports testing P32356 first within this pair. Both scores describe predicted reaction compatibility.",
+    "reconsider_when": [
+      {
+        "event": "evidence_added",
+        "subject_ref": "run"
+      },
+      {
+        "event": "budget_changed",
+        "subject_ref": "run"
+      }
+    ],
+    "stop_reason": "SCIENTIFIC_COMPLETION"
+  },
+  "host_turns": [
+    {
+      "turn_id": "01a22a4a-95ef-7513-9cdf-47ee0bb97547",
+      "terminal_status": "interrupted",
+      "measured_tokens": 220391
+    },
+    {
+      "turn_id": "01a22a4c-2baa-7562-8eab-2751471cd337",
+      "terminal_status": "interrupted",
+      "measured_tokens": 153203
+    },
+    {
+      "turn_id": "01a22a4c-ee9b-7f81-92f6-bf86ea206dad",
+      "terminal_status": "interrupted",
+      "measured_tokens": 293485
+    }
+  ],
+  "reopen": {
+    "jobs": 0,
+    "host_turns": 0
+  }
+}

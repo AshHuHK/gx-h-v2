@@ -1,0 +1,13 @@
+{
+  "project": "natural-yeast-reaction-screen",
+  "budget_profile": "oauth_research",
+  "evidence_policy": "gx.evidence/6.2.4",
+  "capability_collections": ["enzyme_mining"],
+  "input_files": [
+    {
+      "role": "query",
+      "path": "query.json",
+      "sha256": "1388d68bb8a4ffda1f703c7a007641375ebabfa4d84957bf0b558a91ec50ce72"
+    }
+  ]
+}

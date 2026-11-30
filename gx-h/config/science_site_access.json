@@ -29,5 +29,9 @@
     "org.gx.macrocycle-stage1-filter@1.1.0": ["macrocycle-stage1-filter@2"],
     "org.gx.macrocycle-cofold-eval@1.1.0": ["macrocycle-boltz2-cofold-eval@2"],
     "org.gx.macrocycle-closure@1.0.0": ["macrocycle-closure-check@1"]
+  },
+  "enzyme_mining": {
+    "org.gx.enzyme-ezhit@1.0.0": ["enzyme-ezhit@1"],
+    "org.gx.enzyme-horizyn@1.0.0": ["horizyn1-screen@1", "horizyn1-author-search@1"]
   }
 }

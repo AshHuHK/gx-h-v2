@@ -1,0 +1,4 @@
+The first selected-panel run launched gxj_01m8n4mrsvxwtthjff (EzHit) and
+gxj_01m8n4mrybf5m9me9e (Horizyn). The test reached output verification and
+raised KeyError: 'endpoint_rows' when it asked gx_read_artifact for the default
+artifact view. The documented endpoint view requires endpoint_offset=0.

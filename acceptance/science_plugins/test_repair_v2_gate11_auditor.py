@@ -1791,6 +1791,7 @@ class Gate11AuditorRepairV2Tests(unittest.TestCase):
             self.assertEqual(cb["job_attempts"], 5)  # 3 stage1 + 2 stage2
             self.assertEqual(cb["unique_candidates"], 5)
             self.assertEqual(cb["counts"], {
+                "divergent": 0,
                 "promotable": 1,
                 "rejected": 1,
                 "insufficient_evidence": 1,

@@ -1,0 +1,37 @@
+{
+  "schema": "gx.knowledge-skill/1",
+  "reference": "macrocycle-design-playbook@1.2.1",
+  "category": "macrocycle_design",
+  "title": "Macrocycle Evaluation and Evidence Reporting (1.2.1)",
+  "purpose": "Use versioned GX outputs to report agreement or disagreement between assessments of a molecule and its observed conformers under a predeclared policy.",
+  "inputs": [
+    "Governed gx.target_spec/2 and gx.evaluation_criteria/2 from macrocycle-target-prep@4",
+    "Original molecular keys, structure digests and parent cohort produced by macrocycle-boltzgen-generate@4",
+    "Published Stage-1 and Stage-2 evaluation records, with exact references to their inputs and source coordinates"
+  ],
+  "outputs": [
+    "One disposition per unique molecule, with all attributed evaluation IDs and conformer-level dispositions when warranted by the frozen policy",
+    "Computational findings with scope, diagnostics, missing evidence and original artifacts"
+  ],
+  "instructions": [
+    "Freeze divergence_adjudication_policy before generation and preserve its relationship to the adopted target_spec.",
+    "Retain the molecular identity, upstream Job, parent cohort and structure digest alongside every evaluation.",
+    "Read records from macrocycle-stage1-filter@4 and macrocycle-boltz2-cofold-eval@4 and apply the required dimensions of the frozen criteria.",
+    "For mixed results retain divergent evidence. Limit any conformer-scoped adjudication to its traceable observations under the pre-frozen policy.",
+    "Show measurements, limitations, unselected members and unresolved experimental claims."
+  ],
+  "limitations": "Knowledge-only procedural guidance; grants no execution authority. Computational structural compatibility, closing chemical geometry sanity checks, and 3-column orthogonal co-folding verdicts never prove wet-lab cyclization yield, binding affinity, proteolytic stability, cell permeability, or biological activity. GX-appended _struct_conn annotations (GX_DERIVED_CLOSURE_ANNOTATION) never count as independent model connectivity evidence. Boltz-2 protein chains model L-amino acids; mixed-chirality D-amino acid controls carry explicit stereochemical caveats.",
+  "aliases": [
+    "macrocycle-sop",
+    "cyclic-peptide-design-playbook",
+    "boltzgen-boltz2-macrocycle-workflow",
+    "macrocycle-sop-v4"
+  ],
+  "source": {
+    "origin": "GX Station Macrocycle Evaluation and Evidence Reporting 1.2.1",
+    "locator": "source.txt, sections 1–5",
+    "sha256": "64cacef06e36415b7e0e679d634295e0445cdd05eb73e83a0dc01b065e929ad1",
+    "char_start": 0,
+    "quote": "Macrocycle evaluation and evidence reporting (GX Station Playbook 1.2.1)."
+  }
+}

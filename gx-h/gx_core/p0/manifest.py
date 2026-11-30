@@ -169,12 +169,16 @@ def _resolve_job_branch(conn, run_id, owner, binding):
 _BUILTIN_REQUIRED_GOVERNED_ROLES = {
     "macrocycle-target-prep@2": (),
     "macrocycle-target-prep@3": (),
+    "macrocycle-target-prep@4": (),
     "macrocycle-boltzgen-generate@2": ("target_spec",),
     "macrocycle-boltzgen-generate@3": ("target_spec",),
+    "macrocycle-boltzgen-generate@4": ("target_spec",),
     "macrocycle-stage1-filter@2": ("target_spec",),
     "macrocycle-stage1-filter@3": ("target_spec",),
+    "macrocycle-stage1-filter@4": ("target_spec",),
     "macrocycle-boltz2-cofold-eval@2": ("target_spec", "evaluation_criteria"),
     "macrocycle-boltz2-cofold-eval@3": ("target_spec", "evaluation_criteria"),
+    "macrocycle-boltz2-cofold-eval@4": ("target_spec", "evaluation_criteria"),
 }
 _VALID_COHORT_RUN_ORIGINS = frozenset({"INGEST", "RUN_INPUT", "USER_INPUT", "PI_ORIGINAL", "UPLOAD"})
 

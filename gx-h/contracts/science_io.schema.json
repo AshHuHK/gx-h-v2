@@ -1225,6 +1225,288 @@
         },
         "limitations": {"type": "string"}
       }
+    },
+    "EvaluationCriteriaV2": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["schema", "criteria_version", "frozen_at_goal_version", "frozen_at_branch_revision", "target_spec_sha256", "applicable_scope", "dimensions", "confidence_gates", "divergence_adjudication_policy"],
+      "properties": {
+        "schema": {"const": "gx.evaluation_criteria/2"},
+        "target_id": {"$ref": "#/$defs/EvaluationCriteria/properties/target_id"},
+        "hotspot_origin": {"$ref": "#/$defs/EvaluationCriteria/properties/hotspot_origin"},
+        "criteria_version": {"$ref": "#/$defs/EvaluationCriteria/properties/criteria_version"},
+        "frozen_at_goal_version": {"$ref": "#/$defs/EvaluationCriteria/properties/frozen_at_goal_version"},
+        "frozen_at_branch_revision": {"$ref": "#/$defs/EvaluationCriteria/properties/frozen_at_branch_revision"},
+        "target_spec_sha256": {"$ref": "#/$defs/EvaluationCriteria/properties/target_spec_sha256"},
+        "applicable_scope": {"$ref": "#/$defs/EvaluationCriteria/properties/applicable_scope"},
+        "dimensions": {"$ref": "#/$defs/EvaluationCriteria/properties/dimensions"},
+        "confidence_gates": {"$ref": "#/$defs/EvaluationCriteria/properties/confidence_gates"},
+        "notes": {"$ref": "#/$defs/EvaluationCriteria/properties/notes"},
+        "divergence_adjudication_policy": {"enum": ["unanimous_pass", "conformer_scoped_unanimous"]}
+      }
+    },
+    "evaluation_lineage_v4": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["evaluation_id", "stage", "canonical_entity_key", "member_id", "input_structure_sha256", "target_spec_sha256", "parent_match_type", "parent_match_evidence", "conformer_structure_sha256"],
+      "properties": {
+        "evaluation_id": {"$ref": "#/$defs/evaluation_lineage/properties/evaluation_id"},
+        "stage": {"$ref": "#/$defs/evaluation_lineage/properties/stage"},
+        "canonical_entity_key": {"$ref": "#/$defs/evaluation_lineage/properties/canonical_entity_key"},
+        "member_id": {"$ref": "#/$defs/evaluation_lineage/properties/member_id"},
+        "input_structure_sha256": {"$ref": "#/$defs/evaluation_lineage/properties/input_structure_sha256"},
+        "target_spec_sha256": {"$ref": "#/$defs/evaluation_lineage/properties/target_spec_sha256"},
+        "parent_cohort_artifact_ref": {"$ref": "#/$defs/evaluation_lineage/properties/parent_cohort_artifact_ref"},
+        "parent_cohort_sha256": {"$ref": "#/$defs/evaluation_lineage/properties/parent_cohort_sha256"},
+        "evaluation_criteria_sha256": {"$ref": "#/$defs/evaluation_lineage/properties/evaluation_criteria_sha256"},
+        "raw_structure_sha256": {"$ref": "#/$defs/evaluation_lineage/properties/raw_structure_sha256"},
+        "annotated_structure_sha256": {"$ref": "#/$defs/evaluation_lineage/properties/annotated_structure_sha256"},
+        "parent_match_type": {"enum": ["exact_structure_sha256", "standalone"]},
+        "parent_match_evidence": {
+          "oneOf": [{"type": "null"}, {"type": "object", "additionalProperties": false, "required": ["matched_sha256", "canonical_entity_key", "member_id", "parent_evaluation_id"], "properties": {"matched_sha256": {"$ref": "#/$defs/sha256"}, "canonical_entity_key": {"type": "string", "minLength": 1}, "member_id": {"type": "string", "minLength": 1}, "parent_evaluation_id": {"type": ["string", "null"]}}}]
+        },
+        "conformer_structure_sha256": {"$ref": "#/$defs/sha256"}
+      },
+      "allOf": [{"if": {"properties": {"parent_match_type": {"const": "exact_structure_sha256"}}}, "then": {"properties": {"parent_match_evidence": {"type": "object"}}}, "else": {"properties": {"parent_match_evidence": {"type": "null"}}}}]
+    },
+    "conformer_member_v4": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "member_id",
+        "conformer_structure_sha256",
+        "canonical_entity_key",
+        "evaluation_id",
+        "structure",
+        "evaluation_lineage",
+        "topology_evidence"
+      ],
+      "properties": {
+        "member_id": {"type": "string", "minLength": 1},
+        "conformer_structure_sha256": {"$ref": "#/$defs/sha256"},
+        "canonical_entity_key": {"type": "string", "minLength": 1},
+        "evaluation_id": {"type": "string", "minLength": 1},
+        "structure": {"$ref": "#/$defs/CandidateCohortV3/properties/candidates/items/properties/structure"},
+        "evaluation_lineage": {"$ref": "#/$defs/evaluation_lineage_v4"},
+        "topology_evidence": {"$ref": "#/$defs/topology_evidence_v3"}
+      }
+    },
+    "CandidateCohortV4": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["schema", "cohort_id", "target_id", "candidates"],
+      "properties": {
+        "schema": {"const": "gx.candidate_cohort/4"},
+        "cohort_id": {"$ref": "#/$defs/CandidateCohortV3/properties/cohort_id"},
+        "target_id": {"$ref": "#/$defs/CandidateCohortV3/properties/target_id"},
+        "produced_by": {"$ref": "#/$defs/CandidateCohortV3/properties/produced_by"},
+        "candidates": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "candidate_id",
+              "evaluation_id",
+              "chemistry",
+              "evaluation_lineage",
+              "topology_evidence",
+              "verdicts",
+              "mapping_denominators",
+              "raw_measurements",
+              "member_id",
+              "canonical_entity_key"
+            ],
+            "properties": {
+              "candidate_id": {"$ref": "#/$defs/CandidateCohortV3/properties/candidates/items/properties/candidate_id"},
+              "evaluation_id": {"$ref": "#/$defs/CandidateCohortV3/properties/candidates/items/properties/evaluation_id"},
+              "chemistry": {"$ref": "#/$defs/CandidateCohortV3/properties/candidates/items/properties/chemistry"},
+              "sequence": {"$ref": "#/$defs/CandidateCohortV3/properties/candidates/items/properties/sequence"},
+              "length": {"$ref": "#/$defs/CandidateCohortV3/properties/candidates/items/properties/length"},
+              "canonical_entity_key": {"$ref": "#/$defs/CandidateCohortV3/properties/candidates/items/properties/canonical_entity_key"},
+              "evaluation_lineage": {"$ref": "#/$defs/evaluation_lineage_v4"},
+              "closure": {"$ref": "#/$defs/CandidateCohortV3/properties/candidates/items/properties/closure"},
+              "topology_evidence": {"$ref": "#/$defs/CandidateCohortV3/properties/candidates/items/properties/topology_evidence"},
+              "verdicts": {"$ref": "#/$defs/CandidateCohortV3/properties/candidates/items/properties/verdicts"},
+              "mapping_denominators": {"$ref": "#/$defs/CandidateCohortV3/properties/candidates/items/properties/mapping_denominators"},
+              "raw_measurements": {"$ref": "#/$defs/CandidateCohortV3/properties/candidates/items/properties/raw_measurements"},
+              "structure": {"$ref": "#/$defs/CandidateCohortV3/properties/candidates/items/properties/structure"},
+              "provenance_routes": {"$ref": "#/$defs/CandidateCohortV3/properties/candidates/items/properties/provenance_routes"},
+              "scores": {"$ref": "#/$defs/CandidateCohortV3/properties/candidates/items/properties/scores"},
+              "filters": {"$ref": "#/$defs/CandidateCohortV3/properties/candidates/items/properties/filters"},
+              "member_id": {"type": "string", "minLength": 1},
+              "conformer_members": {"type": "array", "items": {"$ref": "#/$defs/conformer_member_v4"}}
+            }
+          }
+        },
+        "denominators": {"$ref": "#/$defs/CandidateCohortV3/properties/denominators"},
+        "limitations": {"$ref": "#/$defs/CandidateCohortV3/properties/limitations"}
+      }
+    },
+    "molecule_evaluation_record": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "canonical_entity_key",
+        "evaluation_id",
+        "job_id",
+        "stage",
+        "disposition",
+        "capability",
+        "capability_version",
+        "overall_verdict",
+        "member_id",
+        "input_structure_artifact_ref",
+        "parent_cohort_artifact_ref",
+        "evaluation_criteria_artifact_ref",
+        "target_spec_artifact_ref",
+        "input_structure_sha256",
+        "parent_cohort_sha256",
+        "conformer_structure_sha256",
+        "evaluation_criteria_sha256",
+        "target_spec_sha256",
+        "site_contact_verdict",
+        "pose_preservation_verdict",
+        "geometry_verdict",
+        "verdicts",
+        "parent_identity_verified",
+        "pre_frozen_policy"
+      ],
+      "properties": {
+        "canonical_entity_key": {"type": "string", "minLength": 1},
+        "evaluation_id": {"type": "string", "minLength": 1},
+        "job_id": {"type": "string", "minLength": 1},
+        "stage": {"enum": ["stage1", "stage2"]},
+        "disposition": {"enum": ["PROMOTABLE", "REJECTED", "INSUFFICIENT_EVIDENCE", "STAGE1_PASSED"]},
+        "capability": {"type": "string", "minLength": 1},
+        "capability_version": {"type": "string", "minLength": 1},
+        "overall_verdict": {"enum": ["PROMOTABLE", "REJECTED", "INSUFFICIENT_EVIDENCE"]},
+        "member_id": {"type": ["string", "null"]},
+        "input_structure_artifact_ref": {"type": ["string", "null"]},
+        "parent_cohort_artifact_ref": {"type": ["string", "null"]},
+        "evaluation_criteria_artifact_ref": {"type": ["string", "null"]},
+        "target_spec_artifact_ref": {"type": ["string", "null"]},
+        "input_structure_sha256": {"oneOf": [{"$ref": "#/$defs/sha256"}, {"type": "null"}]},
+        "parent_cohort_sha256": {"oneOf": [{"$ref": "#/$defs/sha256"}, {"type": "null"}]},
+        "conformer_structure_sha256": {"oneOf": [{"$ref": "#/$defs/sha256"}, {"type": "null"}]},
+        "evaluation_criteria_sha256": {"oneOf": [{"$ref": "#/$defs/sha256"}, {"type": "null"}]},
+        "target_spec_sha256": {"oneOf": [{"$ref": "#/$defs/sha256"}, {"type": "null"}]},
+        "site_contact_verdict": {"type": ["string", "null"]},
+        "pose_preservation_verdict": {"type": ["string", "null"]},
+        "geometry_verdict": {"type": ["string", "null"]},
+        "verdicts": {"type": ["object", "null"]},
+        "parent_identity_verified": {"type": "boolean"},
+        "pre_frozen_policy": {"enum": ["unanimous_pass", "conformer_scoped_unanimous"]}
+      }
+    },
+    "MoleculeAdjudication": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["schema", "summary"],
+      "properties": {
+        "schema": {"const": "gx.molecule_adjudication/1"},
+        "summary": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "promotable",
+            "divergent",
+            "rejected",
+            "insufficient_evidence",
+            "unselected",
+            "unexecuted",
+            "total_unique",
+            "evaluation_counts"
+          ],
+          "properties": {
+            "promotable": {"type": "integer", "minimum": 0},
+            "divergent": {"type": "integer", "minimum": 0},
+            "rejected": {"type": "integer", "minimum": 0},
+            "insufficient_evidence": {"type": "integer", "minimum": 0},
+            "unselected": {"type": "integer", "minimum": 0},
+            "unexecuted": {"type": "integer", "minimum": 0},
+            "total_unique": {"type": "integer", "minimum": 0},
+            "evaluation_counts": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "total",
+                "stage1_total",
+                "stage2_total",
+                "stage2_promotable",
+                "stage2_rejected",
+                "stage2_insufficient_evidence"
+              ],
+              "properties": {
+                "total": {"type": "integer", "minimum": 0},
+                "stage1_total": {"type": "integer", "minimum": 0},
+                "stage2_total": {"type": "integer", "minimum": 0},
+                "stage2_promotable": {"type": "integer", "minimum": 0},
+                "stage2_rejected": {"type": "integer", "minimum": 0},
+                "stage2_insufficient_evidence": {"type": "integer", "minimum": 0}
+              }
+            }
+          }
+        },
+        "unique_molecules": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "canonical_entity_key",
+              "bucket",
+              "disposition",
+              "adjudicated_conformer_promotable",
+              "adjudication_basis",
+              "has_conformer_divergence",
+              "has_within_conformer_conflict",
+              "has_divergent_evaluations",
+              "promoted_conformers",
+              "evaluation_ids",
+              "evaluations",
+              "distinct_stage2_verdicts"
+            ],
+            "properties": {
+              "canonical_entity_key": {"type": "string", "minLength": 1},
+              "bucket": {"enum": ["promotable", "divergent", "rejected", "insufficient_evidence", "unselected", "unexecuted"]},
+              "disposition": {
+                "enum": [
+                  "promotable",
+                  "divergent",
+                  "rejected",
+                  "insufficient_evidence",
+                  "unselected",
+                  "unexecuted",
+                  "adjudicated_conformer_promotable"
+                ]
+              },
+              "adjudicated_conformer_promotable": {"type": "boolean"},
+              "adjudication_basis": {"enum": ["unanimous_pass", "pre_frozen:conformer_scoped_unanimous"]},
+              "has_conformer_divergence": {"type": "boolean"},
+              "has_within_conformer_conflict": {"type": "boolean"},
+              "has_divergent_evaluations": {"type": "boolean"},
+              "promoted_conformers": {
+                "type": "array",
+                "items": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": ["member_id", "conformer_structure_sha256"],
+                  "properties": {
+                    "member_id": {"type": "string", "minLength": 1},
+                    "conformer_structure_sha256": {"$ref": "#/$defs/sha256"}
+                  }
+                }
+              },
+              "evaluation_ids": {"type": "array", "items": {"type": "string", "minLength": 1}},
+              "evaluations": {"type": "array", "items": {"$ref": "#/$defs/molecule_evaluation_record"}},
+              "distinct_stage2_verdicts": {"type": "array", "items": {"enum": ["PROMOTABLE", "REJECTED", "INSUFFICIENT_EVIDENCE"]}}
+            }
+          }
+        },
+        "evaluation_records": {"type": "array", "items": {"$ref": "#/$defs/molecule_evaluation_record"}},
+        "unmapped_unexecuted_jobs": {"type": "array", "items": {"type": "string", "minLength": 1}}
+      }
     }
   },
   "oneOf": [
@@ -1233,6 +1515,9 @@
     {"$ref": "#/$defs/TargetSpecV2"},
     {"$ref": "#/$defs/CandidateCohortV2"},
     {"$ref": "#/$defs/CandidateCohortV3"},
-    {"$ref": "#/$defs/EvaluationCriteria"}
+    {"$ref": "#/$defs/EvaluationCriteria"},
+    {"$ref": "#/$defs/EvaluationCriteriaV2"},
+    {"$ref": "#/$defs/CandidateCohortV4"},
+    {"$ref": "#/$defs/MoleculeAdjudication"}
   ]
 }

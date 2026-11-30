@@ -24,9 +24,13 @@
     "org.gx.block-signed@1.0.0": ["deposited-block-signed@1"]
   },
   "macrocycle_design": {
+    "org.gx.macrocycle-target-prep@1.2.1": ["macrocycle-target-prep@4"],
     "org.gx.macrocycle-target-prep@1.2.0": ["macrocycle-target-prep@3"],
+    "org.gx.macrocycle-boltzgen@1.2.1": ["macrocycle-boltzgen-generate@4"],
     "org.gx.macrocycle-boltzgen@1.2.0": ["macrocycle-boltzgen-generate@3"],
+    "org.gx.macrocycle-stage1-filter@1.2.1": ["macrocycle-stage1-filter@4"],
     "org.gx.macrocycle-stage1-filter@1.2.0": ["macrocycle-stage1-filter@3"],
+    "org.gx.macrocycle-cofold-eval@1.2.1": ["macrocycle-boltz2-cofold-eval@4"],
     "org.gx.macrocycle-cofold-eval@1.2.0": ["macrocycle-boltz2-cofold-eval@3"],
     "org.gx.macrocycle-target-prep@1.1.0": ["macrocycle-target-prep@2"],
     "org.gx.macrocycle-boltzgen@1.1.0": ["macrocycle-boltzgen-generate@2"],

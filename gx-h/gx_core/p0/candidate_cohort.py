@@ -8,6 +8,7 @@ from ..artifacts import ArtifactService
 from ..errors import GxError, SchemaInvalid
 from . import manifest, v621_metrics, v62_outputs
 from .cohort_outcomes import CohortOutcomes
+from . import molecule_adjudication
 
 
 BATCH_KINDS = ("candidate_cohort", "generated_cohort", "cohort_disposition")
@@ -247,6 +248,9 @@ def _report(conn, run_id, stages, include_members, filter_stage):
     result = {"schema": "gx.candidate-cohort-report/2", "run_id": run_id, "batches": batches,
               "failed_jobs": _failed_jobs(conn, run_id), "reported": reported,
               "measured": _measured(conn, run_id, requested, include_members, outcomes)}
+    adjudication = molecule_adjudication.report(conn, run_id, include_members=include_members)
+    if adjudication is not None:
+        result["molecule_adjudication"] = adjudication
     if outcomes is not None:
         result["outcomes"] = outcomes.result()
     return result

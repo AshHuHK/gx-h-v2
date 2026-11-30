@@ -1,0 +1,15 @@
+{
+  "id": "org.gx.knowledge.macrocycle-design-playbook",
+  "version": "1.2.1",
+  "api_version": "1.0",
+  "kind": "knowledge",
+  "gx_compat": ">=3.0,<4.0",
+  "dependencies": [],
+  "extensions": [],
+  "labels": {
+    "gx_capability_collections": "macrocycle_design",
+    "gx_capability_tags": "macrocycle_design,peptide_design,cyclic_peptide,sop,playbook,structure_validation,verdict_discipline,evaluation_lineage,governed_roles",
+    "gx_capability_tags_zh": "大环肽设计,多肽设计,环肽设计,标准操作规程,结构验证,科学裁决规范,评估谱系,治理角色"
+  },
+  "description": "Knowledge-only guidance for frozen evaluation policies, structure-bound evidence and separate molecule and conformer dispositions. Uses target-prep, Stage-1 and Stage-2 @4 with the metadata-only generation upgrade @4."
+}

@@ -33,7 +33,7 @@ Key guarantees:
        - Verifies discrete verdicts, rejection reasons, 4-source topology_evidence,
          Duval canonical keys, Horn-quaternion Kabsch pose RMSD, and file SHA-256.
        - Separates job_attempts vs unique_candidates (Duval-deduplicated) and classifies
-         candidates into promotable, rejected, insufficient_evidence, unselected,
+         candidates into promotable, divergent, rejected, insufficient_evidence, unselected,
          and unexecuted.
   5. Honest Historical Archive Support (--historical / automatic historical column):
        - Emits historical_verdict (PASS/FAIL), strict_v2_verdict
@@ -1162,6 +1162,80 @@ def _verdict_category(val: Any) -> str | None:
     return s
 
 
+def _parent_structure_members(
+    cohort: dict[str, Any], structure_sha: str,
+    canonical_key: str, selected_member: str | None = None,
+) -> list[dict[str, Any]]:
+    """Find a member explicitly declaring these raw or annotated coordinate bytes."""
+    matches = []
+    if not re.fullmatch(r"[a-f0-9]{64}", structure_sha):
+        return matches
+    for group in cohort.get("candidates") or []:
+        if not isinstance(group, dict):
+            continue
+        members = group.get("conformer_members", [group])
+        if not isinstance(members, list):
+            continue
+        for member in members:
+            if not isinstance(member, dict):
+                continue
+            lineage = member.get("evaluation_lineage") or {}
+            topology = member.get("topology_evidence") or {}
+            if not all(isinstance(value, dict) for value in (lineage, topology)):
+                continue
+            raw = topology.get("raw_model_connectivity") or {}
+            if not isinstance(raw, dict):
+                continue
+            declared = {source.get(field) for source in (member, lineage, raw)
+                        for field in ("raw_structure_sha256", "annotated_structure_sha256")
+                        if isinstance(source.get(field), str) and source[field]}
+            if structure_sha not in declared:
+                continue
+            key = member.get("canonical_entity_key", group.get("canonical_entity_key"))
+            identity = member.get("member_id") or lineage.get("member_id") or member.get("candidate_id")
+            if (key != canonical_key or group.get("canonical_entity_key", key) != key
+                    or lineage.get("canonical_entity_key", key) != key or not isinstance(identity, str) or not identity
+                    or lineage.get("member_id", identity) != identity or (selected_member and selected_member != identity)):
+                continue
+            matches.append({"member_id": identity, "canonical_entity_key": key,
+                            "parent_evaluation_id": member.get("evaluation_id") or lineage.get("evaluation_id"),
+                            "raw_connectivity": raw})
+    return matches
+
+
+def _stage2_adjudication(rows: list[dict[str, Any]], scoped: bool) -> dict[str, Any]:
+    """Independently partition a molecule using only its actual Stage-2 observations."""
+    groups: dict[str, set[str]] = collections.defaultdict(set)
+    names: dict[str, set[str]] = collections.defaultdict(set)
+    for row in rows:
+        digest = row["conformer_structure_sha256"]
+        groups[digest].add(row["disposition"])
+        names[digest].add(row["member_id"])
+    outcomes = {row["disposition"] for row in rows}
+    different_conformers = len(groups) > 1 and len({frozenset(v) for v in groups.values()}) > 1
+    promoted = []
+    if len(outcomes) == 1:
+        disposition = next(iter(outcomes)).lower()
+    else:
+        disposition = "divergent"
+        if scoped and len(groups) > 1 and all(len(v) == 1 for v in groups.values()):
+            promoted = sorted((member, digest) for digest, v in groups.items() if v == {"PROMOTABLE"}
+                              for member in names[digest])
+            if promoted:
+                disposition = "promotable"
+    return {
+        "disposition": "adjudicated_conformer_promotable" if promoted else disposition,
+        "bucket": disposition,
+        "adjudication_basis": "pre_frozen:conformer_scoped_unanimous" if promoted else "unanimous_pass",
+        "has_conformer_divergence": different_conformers,
+        "has_within_conformer_conflict": any(len(outcomes) > 1 for outcomes in groups.values()),
+        "adjudicated_conformer_promotable": bool(promoted),
+        "promoted_conformers": [
+            {"member_id": member, "conformer_structure_sha256": digest} for member, digest in promoted
+        ],
+    }
+
+
 def _check_branch_version_verification(bvv: Any) -> tuple[bool, str]:
     if isinstance(bvv, bool):
         return bvv, ("verified" if bvv else "branch_version_verification=False")
@@ -1955,7 +2029,7 @@ def audit_state(
 
     # Check if run looks like a pre-repair historical @1 archive
     macro_jobs = [j for j in jobs if str(j.get("capability_id")) in MACROCYCLE_STAGE_BY_CAP]
-    uses_v2_caps = any(str(j.get("capability_version")) in ("2", "3") for j in macro_jobs)
+    uses_v2_caps = any(str(j.get("capability_version")) in ("2", "3", "4") for j in macro_jobs)
     uses_v1_only_caps = bool(macro_jobs) and all(str(j.get("capability_version")) == "1" for j in macro_jobs)
     has_any_bvv = False
     for mrow in manifests_by_job.values():
@@ -2220,6 +2294,7 @@ def audit_state(
     missing_on_disk_count = 0
 
     target_specs: list[tuple[Path, dict[str, Any], dict[str, Any]]] = []
+    adjudication_reports: list[tuple[str, dict[str, Any]]] = []
     eval_criteria_by_ref: dict[str, dict[str, Any]] = {}
     cohorts: list[tuple[Path, dict[str, Any], dict[str, Any]]] = []
     detail_reports_by_job: dict[str, dict[str, tuple[Path, dict[str, Any], dict[str, Any]]]] = collections.defaultdict(dict)
@@ -2300,7 +2375,7 @@ def audit_state(
                     target_specs.append((p, doc, art))
             elif p.name == "evaluation-criteria.json" or raw_kind in ("gx_evaluation_criteria", "evaluation_criteria"):
                 doc = safe_json_loads(p.read_text(encoding="utf-8", errors="replace"), None)
-                if isinstance(doc, dict) and doc.get("schema") == "gx.evaluation_criteria/1":
+                if isinstance(doc, dict) and doc.get("schema") in ("gx.evaluation_criteria/1", "gx.evaluation_criteria/2"):
                     eval_criteria_by_ref[aref] = doc
             elif p.name == "candidate-cohort.json" or raw_kind == "gx_candidate_cohort":
                 doc = safe_json_loads(p.read_text(encoding="utf-8", errors="replace"), None)
@@ -2312,9 +2387,15 @@ def audit_state(
                     detail_reports_by_job[jid][p.name] = (p, doc, art)
             elif p.suffix.lower() == ".json" and (actual_bytes or 0) <= 524288:
                 raw_txt = p.read_text(encoding="utf-8", errors="replace")
-                if "gx.evaluation_criteria/1" in raw_txt:
+                if "gx.molecule_adjudication/1" in raw_txt:
+                    doc = safe_json_loads(raw_txt, {})
+                    if isinstance(doc, dict):
+                        claim = doc if doc.get("schema") == "gx.molecule_adjudication/1" else doc.get("molecule_adjudication")
+                        if isinstance(claim, dict):
+                            adjudication_reports.append((aref, claim))
+                if "gx.evaluation_criteria/" in raw_txt:
                     doc = safe_json_loads(raw_txt, None)
-                    if isinstance(doc, dict) and doc.get("schema") == "gx.evaluation_criteria/1":
+                    if isinstance(doc, dict) and doc.get("schema") in ("gx.evaluation_criteria/1", "gx.evaluation_criteria/2"):
                         eval_criteria_by_ref[aref] = doc
                 elif "gx.target_spec/" in raw_txt:
                     doc = safe_json_loads(raw_txt, None)
@@ -3001,11 +3082,11 @@ def audit_state(
             ec_doc = eval_criteria_by_ref.get(ec_ref) or target_spec_by_ref.get(ec_ref)
             if ec_doc is None and ec_ref in disk_path_by_ref:
                 ec_doc = safe_json_loads(disk_path_by_ref[ec_ref].read_text(encoding="utf-8", errors="replace"), None)
-                if isinstance(ec_doc, dict) and ec_doc.get("schema") == "gx.evaluation_criteria/1":
+                if isinstance(ec_doc, dict) and ec_doc.get("schema") in ("gx.evaluation_criteria/1", "gx.evaluation_criteria/2"):
                     eval_criteria_by_ref[ec_ref] = ec_doc
             if isinstance(ec_doc, dict):
                 ec_schema = str(ec_doc.get("schema") or "")
-                if ec_schema == "gx.evaluation_criteria/1":
+                if ec_schema in ("gx.evaluation_criteria/1", "gx.evaluation_criteria/2"):
                     frozen_ec = ec_doc
                     frozen_ec_ref = ec_ref
                     frozen_ec_sha = actual_sha_by_ref.get(ec_ref) or job_input_shas.get(jid, {}).get("evaluation_criteria")
@@ -3251,12 +3332,12 @@ def audit_state(
             cohort_doc_by_job[jid] = doc
             cohort_art_by_job[jid] = art
         schema_str = str(doc.get("schema") or "")
-        is_v2_cohort = schema_str in ("gx.candidate_cohort/2", "gx.candidate_cohort/3")
+        is_v2_cohort = schema_str in ("gx.candidate_cohort/2", "gx.candidate_cohort/3", "gx.candidate_cohort/4")
         if is_v2_cohort:
             has_v2_cohort = True
         elif require_v2:
             add_error(
-                f"Cohort {art['artifact_ref']} uses schema {schema_str!r}, expected 'gx.candidate_cohort/2' or 'gx.candidate_cohort/3'",
+                f"Cohort {art['artifact_ref']} uses schema {schema_str!r}, expected a version 2, 3 or 4 CandidateCohort",
                 historical_fatal=False,
             )
 
@@ -3292,6 +3373,26 @@ def audit_state(
                 duval_ok = False
                 add_error(f"Duplicate cyclic canonical_entity_key {ckey} in {art['artifact_ref']}")
             seen_keys.add(ckey)
+
+            if schema_str == "gx.candidate_cohort/4" and jobs_by_id.get(jid, {}).get("capability_id") == "macrocycle-boltzgen-generate":
+                members = c.get("conformer_members")
+                if not isinstance(members, list) or not members:
+                    add_error(f"conformer_structure_hash_mismatch ({jid}): generated molecule has no published conformer members")
+                else:
+                    member_ids = set()
+                    for member in members:
+                        member = member if isinstance(member, dict) else {}
+                        sid = member.get("member_id")
+                        structure = member.get("structure") or {}
+                        output = cif_by_job_name.get((jid, normalize_output_name(structure.get("artifact_ref") or "")))
+                        actual = actual_sha_by_ref.get(str(output[1]["artifact_ref"])) if output else None
+                        matches = _parent_structure_members({"candidates": [{"canonical_entity_key": ckey, "conformer_members": [member]}]},
+                                                            actual or "", ckey, sid)
+                        if (not isinstance(sid, str) or not sid or sid in member_ids or not actual or not matches
+                                or structure.get("sha256") != actual or member.get("conformer_structure_sha256") != actual):
+                            add_error(f"conformer_structure_hash_mismatch ({jid}): unresolved generated member {sid!r}")
+                        if isinstance(sid, str):
+                            member_ids.add(sid)
 
             # Verify cohort's embedded structure SHA-256 matches the actual file on disk (catches identity swaps!)
             sinfo = c.get("structure") if isinstance(c.get("structure"), dict) else {}
@@ -3672,7 +3773,7 @@ def audit_state(
             for ti in t_issues:
                 add_error(f"{p.name} (job {jid}): {ti}")
         elif cap_id in ("macrocycle-stage1-filter", "macrocycle-boltz2-cofold-eval") and (
-            require_v2 or cohort_schema in ("gx.candidate_cohort/2", "gx.candidate_cohort/3")
+            require_v2 or cohort_schema in ("gx.candidate_cohort/2", "gx.candidate_cohort/3", "gx.candidate_cohort/4")
         ):
             topology_verified = False
             add_error(f"{p.name} (job {jid}): missing required 4-source topology_evidence", historical_fatal=False)
@@ -3737,7 +3838,7 @@ def audit_state(
         # Detect tampered downstream required_dimensions contradicting frozen EvaluationCriteria!
         rep_req_dims_raw = _get_verdict_field("required_dimensions")
         if frozen_ec is not None and cap_id == "macrocycle-boltz2-cofold-eval" and (
-            cap_ver in ("2", "3") or cohort_schema in ("gx.candidate_cohort/2", "gx.candidate_cohort/3")
+            cap_ver in ("2", "3", "4") or cohort_schema in ("gx.candidate_cohort/2", "gx.candidate_cohort/3", "gx.candidate_cohort/4")
         ):
             if isinstance(rep_req_dims_raw, list):
                 rep_req_set = {str(d).strip().lower() for d in rep_req_dims_raw if isinstance(d, str)}
@@ -4715,12 +4816,115 @@ def audit_state(
         return out_v
 
     evaluation_records: list[dict[str, Any]] = []
+    adjudication_mismatches: list[dict[str, Any]] = []
+    assertions_by_molecule: dict[str, list[tuple[str, dict[str, Any]]]] = collections.defaultdict(list)
+    cohort_by_ref = {str(a["artifact_ref"]): d for _, d, a in cohorts}
+    artifact_rows = {str(a["artifact_ref"]): a for a in artifacts}
+
+    def adjudication_mismatch(identity: str, reason: str) -> None:
+        row = {"identity_key": identity, "reason": reason}
+        if row not in adjudication_mismatches:
+            adjudication_mismatches.append(row)
+            add_error(f"{reason} ({identity})")
+
+    def generation_pinned_criteria(generators: list[str], ref: str) -> bool:
+        # A generator may directly pin EC. Otherwise its TargetSpec and this EC
+        # must be immutable sibling outputs of the one prep job, bound by SHA.
+        if not generators or not ref:
+            return False
+        ec_doc = eval_criteria_by_ref.get(ref) or {}
+        ec_job = artifact_job_by_ref.get(ref)
+        for gid in generators:
+            refs, shas = job_input_refs.get(gid, {}), job_input_shas.get(gid, {})
+            ts_ref = refs.get("target_spec")
+            ts_sha = shas.get("target_spec")
+            if not ts_ref or not ts_sha or actual_sha_by_ref.get(ts_ref) != ts_sha or ec_doc.get("target_spec_sha256") != ts_sha:
+                return False
+            admitted = str(jobs_by_id.get(gid, {}).get("created_at") or "")
+            sealed = str(artifact_rows.get(ref, {}).get("created_at") or "")
+            if not admitted or not sealed or sealed > admitted:
+                return False
+            if refs.get("evaluation_criteria") == ref and shas.get("evaluation_criteria") == actual_sha_by_ref.get(ref):
+                continue
+            if not ec_job or jobs_by_id.get(ec_job, {}).get("capability_id") != "macrocycle-target-prep" or artifact_job_by_ref.get(ts_ref) != ec_job:
+                return False
+            completion = parsed_manifests.get(ec_job, ({}, {}))[1] or {}
+            outputs = {item.get("artifact_ref"): item for item in completion.get("outputs") or [] if isinstance(item, dict)}
+            if jobs_by_id[ec_job].get("status") != "SUCCEEDED" or completion.get("status") != "SUCCEEDED":
+                return False
+            for expected in (ref, ts_ref):
+                output = outputs.get(expected, {})
+                if not actual_sha_by_ref.get(expected) or output.get("sha256") != actual_sha_by_ref[expected] or output.get("runner_sha256") != output.get("sha256"):
+                    return False
+        return True
+
+    def audit_parent(jid: str, cand: dict[str, Any], key: str, lineage: dict[str, Any]) -> bool:
+        refs = job_input_refs[jid]
+        shas = job_input_shas[jid]
+        digest = actual_sha_by_ref.get(refs.get("structure"))
+        parent_ref = refs.get("parent_cohort") or refs.get("cohort")
+        parent_sha = shas.get("parent_cohort") or shas.get("cohort")
+        parent = cohort_by_ref.get(parent_ref)
+        mode = lineage.get("parent_match_type")
+        evidence = lineage.get("parent_match_evidence")
+        hint = job_params_by_id[jid].get("parent_member_id") or job_params_by_id[jid].get("member_id")
+        declared_member = lineage.get("member_id")
+        valid = bool(digest and digest == shas.get("structure") == lineage.get("input_structure_sha256")
+                     and digest == lineage.get("conformer_structure_sha256")
+                     and (not cand.get("member_id") or cand["member_id"] == declared_member)
+                     and key == lineage.get("canonical_entity_key"))
+        structure_path = job_input_structure_path.get(jid)
+        if structure_path is not None:
+            try:
+                chains, conns = get_parsed_cif(structure_path)
+                binder, _ = detect_binder_and_target_chains(chains, conns, target_spec_by_ref.get(refs.get("target_spec")))
+                sequence = "".join(r["aa1"] for r in chains[binder])
+                valid = valid and canonical_entity_key_for(sequence, cand.get("chemistry") or "head_to_tail_amide") == key
+            except (OSError, ValueError, KeyError):
+                valid = False
+        child_raw = (cand.get("topology_evidence") or {}).get("raw_model_connectivity") or {}
+        if not parent:
+            standalone = not parent_ref or (parent_ref in target_spec_by_ref and parent_sha is not None
+                                            and parent_sha == actual_sha_by_ref.get(refs.get("target_spec")))
+            if not (valid and standalone and not hint and mode == "standalone" and evidence is None
+                    and not child_raw.get("inherited_from_upstream_cohort") and not lineage.get("parent_cohort_sha256")
+                    and not lineage.get("parent_cohort_artifact_ref")):
+                adjudication_mismatch(jid, "conformer_structure_hash_mismatch")
+            return False
+        matches = _parent_structure_members(parent, digest or "", key, hint)
+        if (not valid or len(matches) != 1 or parent_sha != actual_sha_by_ref.get(parent_ref)
+                or parent_sha != lineage.get("parent_cohort_sha256")
+                or mode != "exact_structure_sha256" or not isinstance(evidence, dict)):
+            adjudication_mismatch(jid, "conformer_structure_hash_mismatch")
+            return False
+        match = matches[0]
+        if (not declared_member or match["member_id"] != declared_member or (hint and hint != declared_member)
+                or match["canonical_entity_key"] != key or evidence.get("matched_sha256") != digest
+                or evidence.get("member_id") != declared_member or evidence.get("canonical_entity_key") != key
+                or evidence.get("parent_evaluation_id") != match["parent_evaluation_id"]):
+            adjudication_mismatch(jid, "conformer_structure_hash_mismatch")
+            return False
+        if jobs_by_id[jid]["capability_id"] == "macrocycle-stage1-filter":
+            source_raw = match["raw_connectivity"]
+            native = source_raw.get("origin_raw_model_connectivity", source_raw.get("present"))
+            if child_raw.get("inherited_from_upstream_cohort") is not True or (
+                isinstance(native, bool) and (child_raw.get("present") != native
+                                               or child_raw.get("origin_raw_model_connectivity") != native)
+            ):
+                adjudication_mismatch(jid, "parent_topology_evidence_mismatch")
+                return False
+        return True
+
     seen_eval_ids: set[str] = set()
 
     for _p, doc, art in cohorts:
         jid = str(art.get("job_id") or "")
         cap_raw = str((doc.get("produced_by") or {}).get("capability") or "")
-        cap_base = cap_raw.split("@", 1)[0] if "@" in cap_raw else str(jobs_by_id.get(jid, {}).get("capability_id") or "")
+        job = jobs_by_id.get(jid, {})
+        version = str(job.get("capability_version") or "")
+        cap_base = str(job.get("capability_id") or cap_raw.split("@", 1)[0])
+        if version == "4" and (cap_raw != f"{cap_base}@4" or doc.get("schema") != "gx.candidate_cohort/4"):
+            adjudication_mismatch(jid, "candidate_cohort_capability_version_mismatch")
         ddocs = detail_reports_by_job.get(jid, {})
         ddoc = (ddocs.get("stage1-qc.json") or ddocs.get("interface-metrics.json") or (None, {}, None))[1] or {}
 
@@ -4756,31 +4960,48 @@ def audit_state(
                 role_map_j = job_input_refs.get(jid, {})
                 sha_map_j = job_input_shas.get(jid, {})
 
-                in_struct_ref = lineage.get("input_structure_artifact_ref") or role_map_j.get("structure")
-                in_struct_sha = (
-                    lineage.get("input_structure_sha256")
-                    or (actual_sha_by_ref.get(str(in_struct_ref)) if in_struct_ref else None)
-                    or sha_map_j.get("structure")
-                )
-                parent_cohort_ref = (
-                    role_map_j.get("parent_cohort")
-                    or role_map_j.get("cohort")
-                    or lineage.get("parent_cohort_artifact_ref")
-                )
-                if not parent_cohort_ref and in_struct_ref:
-                    prod_jid = artifact_job_by_ref.get(str(in_struct_ref))
-                    if prod_jid and prod_jid in cohort_art_by_job:
+                member_id = str(lineage.get("member_id") or c.get("member_id") or member_id)
+                in_struct_ref = role_map_j.get("structure")
+                in_struct_sha = actual_sha_by_ref.get(in_struct_ref)
+                parent_cohort_ref = role_map_j.get("parent_cohort") or role_map_j.get("cohort")
+                if not parent_cohort_ref and in_struct_ref and version != "4":
+                    prod_jid = artifact_job_by_ref.get(in_struct_ref)
+                    if prod_jid in cohort_art_by_job:
                         parent_cohort_ref = str(cohort_art_by_job[prod_jid]["artifact_ref"])
-                parent_cohort_sha = (
-                    lineage.get("parent_cohort_sha256")
-                    or sha_map_j.get("parent_cohort")
-                    or sha_map_j.get("cohort")
-                    or (actual_sha_by_ref.get(str(parent_cohort_ref)) if parent_cohort_ref else None)
-                )
-                ts_ref_eval = lineage.get("target_spec_artifact_ref") or crit_eval.get("target_spec_ref")
-                ts_sha_eval = lineage.get("target_spec_sha256") or crit_eval.get("target_spec_sha256")
-                ec_ref_eval = lineage.get("evaluation_criteria_artifact_ref") or crit_eval.get("evaluation_criteria_ref")
-                ec_sha_eval = lineage.get("evaluation_criteria_sha256") or crit_eval.get("evaluation_criteria_sha256")
+                parent_cohort_sha = actual_sha_by_ref.get(parent_cohort_ref)
+                ts_ref_eval = crit_eval.get("target_spec_ref")
+                ts_sha_eval = crit_eval.get("target_spec_sha256")
+                ec_ref_eval = crit_eval.get("evaluation_criteria_ref")
+                ec_sha_eval = crit_eval.get("evaluation_criteria_sha256")
+                policy = "unanimous_pass"
+                ec_ref = role_map_j.get("evaluation_criteria")
+                ec_doc = eval_criteria_by_ref.get(ec_ref) or {}
+                ec_sha = actual_sha_by_ref.get(ec_ref)
+                if stage_lbl == "stage2" and ec_doc.get("schema") == "gx.evaluation_criteria/2":
+                    policy = ec_doc.get("divergence_adjudication_policy")
+                    if (policy not in ("unanimous_pass", "conformer_scoped_unanimous")
+                            or not ec_sha or ec_sha != sha_map_j.get("evaluation_criteria")
+                            or ec_doc.get("target_spec_sha256") != ts_sha_eval):
+                        adjudication_mismatch(jid, "frozen_divergence_adjudication_policy_mismatch")
+                        policy = "unanimous_pass"
+                if version == "4":
+                    exact_parent = audit_parent(jid, c, ckey, lineage)
+                    for name, digest in (("target_spec_sha256", ts_sha_eval), ("evaluation_criteria_sha256", ec_sha_eval)):
+                        if lineage.get(name) is not None and lineage[name] != digest:
+                            adjudication_mismatch(jid, f"frozen_{name}_mismatch")
+                else:
+                    historical_matches = _parent_structure_members(cohort_by_ref.get(parent_cohort_ref) or {}, in_struct_sha or "",
+                                                                 ckey, job_params_by_id[jid].get("parent_member_id"))
+                    exact_parent = (len(historical_matches) == 1 and historical_matches[0]["member_id"] == member_id
+                                    and historical_matches[0]["canonical_entity_key"] == ckey
+                                    and in_struct_sha == sha_map_j.get("structure"))
+                if stage_lbl == "stage2":
+                    for scope_name, scope in (("cohort", doc), ("candidate", c), ("detail", ddoc)):
+                        for nested in (scope, scope.get("verdicts"), scope.get("molecule_adjudication")):
+                            if isinstance(nested, dict):
+                                assertions_by_molecule[ckey].append((f"{jid}:{scope_name}", nested))
+                                if "divergence_adjudication_policy" in nested and nested["divergence_adjudication_policy"] != policy:
+                                    adjudication_mismatch(jid, "downstream_divergence_adjudication_policy_mismatch")
                 frozen_req_dims = list(crit_eval.get("frozen_required_dimensions") or (["geometry"] if stage_lbl == "stage1" else ["geometry"]))
 
                 raw_eval_id = c.get("evaluation_id") or lineage.get("evaluation_id")
@@ -4793,7 +5014,9 @@ def audit_state(
                     ).encode("utf-8")
                     eval_id = f"eval_{hashlib.sha256(eval_key_bytes).hexdigest()[:20]}"
                 if eval_id in seen_eval_ids:
-                    eval_id = f"{eval_id}_{idx_c}"
+                    if version == "4":
+                        adjudication_mismatch(f"{jid}:{eval_id}", "duplicate_evaluation_id")
+                    eval_id = f"{eval_id}:{jid}:{idx_c}"
                 seen_eval_ids.add(eval_id)
 
                 overall_str = "PROMOTABLE" if v_cat == "PASS" else v_cat
@@ -4809,6 +5032,13 @@ def audit_state(
                     "stage": stage_lbl,
                     "job_id": jid or None,
                     "branch_id": branch_by_job_id.get(jid),
+                    "capability": cap_base,
+                    "capability_version": version,
+                    "conformer_structure_sha256": in_struct_sha,
+                    "parent_identity_verified": exact_parent,
+                    "parent_match_type": lineage.get("parent_match_type"),
+                    "parent_match_evidence": lineage.get("parent_match_evidence") if exact_parent else None,
+                    "divergence_adjudication_policy": policy,
                     "member_id": member_id,
                     "parent_cohort_artifact_ref": parent_cohort_ref,
                     "parent_cohort_sha256": parent_cohort_sha,
@@ -4903,6 +5133,7 @@ def audit_state(
     unique_molecules: list[dict[str, Any]] = []
     buckets: dict[str, list[dict[str, Any]]] = {
         "promotable": [],
+        "divergent": [],
         "rejected": [],
         "insufficient_evidence": [],
         "unselected": [],
@@ -4946,76 +5177,65 @@ def audit_state(
             "all_dispositions": list(all_dispositions),
         }
         if s2v:
+            stage2 = [r for r in mol_evals if r["stage"] == "stage2"]
+            policies = {r["divergence_adjudication_policy"] for r in stage2}
+            pins = {(r["evaluation_criteria_artifact_ref"], r["evaluation_criteria_sha256"]) for r in stage2}
+            scoped = policies == {"conformer_scoped_unanimous"} and len(pins) == 1
+            if scoped:
+                ec_ref, ec_sha = next(iter(pins))
+                scoped = bool(ec_sha and generation_pinned_criteria(rec["gen_jobs"], ec_ref))
+                if not scoped:
+                    adjudication_mismatch(ckey, "divergence_adjudication_policy_not_pre_frozen")
+            if "conformer_scoped_unanimous" in policies and (len(policies) > 1 or len(pins) > 1):
+                adjudication_mismatch(ckey, "conflicting_frozen_divergence_adjudication_policy")
+            summary.update(_stage2_adjudication(stage2, scoped and all(r["parent_identity_verified"] for r in stage2)))
+            bucket = summary["bucket"]
             summary["latest_stage"] = "stage2"
-            if len(distinct_s2) > 1:
-                summary["latest_verdict"] = "DIVERGENT"
-            else:
-                summary["latest_verdict"] = s2v[-1]
-            # Order-independent legacy bucket placement while preserving ALL evaluations in evaluation_ids/all_dispositions
-            if "PROMOTABLE" in distinct_s2:
-                buckets["promotable"].append(summary)
-            elif "REJECTED" in distinct_s2:
-                buckets["rejected"].append(summary)
-            else:
-                buckets["insufficient_evidence"].append(summary)
+            summary["latest_verdict"] = "DIVERGENT" if len(distinct_s2) > 1 else s2v[-1]
+            for identity, assertion in assertions_by_molecule[ckey]:
+                for field in ("adjudication_basis", "adjudicated_conformer_promotable", "promoted_conformers", "has_conformer_divergence"):
+                    if field in assertion and assertion[field] != summary[field]:
+                        adjudication_mismatch(identity, f"downstream_{field}_mismatch")
         elif "stage2" in rec["planned_unexecuted_stages"]:
             summary["latest_stage"] = "stage2_planned"
             summary["latest_verdict"] = "UNEXECUTED"
             if "UNEXECUTED" not in summary["all_dispositions"]:
                 summary["all_dispositions"].append("UNEXECUTED")
-            buckets["unexecuted"].append(summary)
+            bucket = "unexecuted"
         elif s1v:
             summary["latest_stage"] = "stage1"
             summary["latest_verdict"] = "DIVERGENT" if len(distinct_s1) > 1 else s1v[-1]
-            if "STAGE1_PASSED" in distinct_s1 and "REJECTED" not in distinct_s1 and "INSUFFICIENT_EVIDENCE" not in distinct_s1:
-                buckets["unselected"].append(summary)
+            if len(distinct_s1) > 1:
+                bucket = "divergent"
             elif "REJECTED" in distinct_s1:
-                buckets["rejected"].append(summary)
+                bucket = "rejected"
             elif "INSUFFICIENT_EVIDENCE" in distinct_s1:
-                buckets["insufficient_evidence"].append(summary)
+                bucket = "insufficient_evidence"
             else:
-                buckets["unselected"].append(summary)
+                bucket = "unselected"
         elif "stage1" in rec["planned_unexecuted_stages"]:
             summary["latest_stage"] = "stage1_planned"
             summary["latest_verdict"] = "UNEXECUTED"
             if "UNEXECUTED" not in summary["all_dispositions"]:
                 summary["all_dispositions"].append("UNEXECUTED")
-            buckets["unexecuted"].append(summary)
+            bucket = "unexecuted"
         else:
             summary["latest_stage"] = "generation"
             if rec["gen_closed_ok"] is False:
                 summary["latest_verdict"] = "REJECTED"
                 summary["all_dispositions"].append("REJECTED")
-                buckets["rejected"].append(summary)
+                bucket = "rejected"
             else:
                 summary["latest_verdict"] = "UNSELECTED"
                 summary["all_dispositions"].append("UNSELECTED")
-                buckets["unselected"].append(summary)
+                bucket = "unselected"
 
-        unique_molecules.append({
-            "canonical_entity_key": ckey,
-            "sequence": rec["sequence"],
-            "candidate_ids": rec["candidate_ids"],
-            "gen_jobs": rec["gen_jobs"],
-            "stage1_jobs": rec["stage1_jobs"],
-            "stage2_jobs": rec["stage2_jobs"],
-            "evaluation_ids": eval_ids,
-            "stage1_evaluation_ids": s1_eval_ids,
-            "stage2_evaluation_ids": s2_eval_ids,
-            "evaluation_verdicts_by_id": eval_verdicts_by_id,
-            "distinct_stage2_verdicts": distinct_s2,
-            "has_divergent_evaluations": has_divergent,
-            "all_dispositions": list(summary["all_dispositions"]),
-        })
-
-    for item in unexecuted_unmapped:
-        buckets["unexecuted"].append({
-            "canonical_entity_key": None,
-            "sequence": None,
-            "latest_stage": "planned_unmapped",
-            "latest_verdict": "UNEXECUTED",
-            **item,
-        })
+        if not s2v:
+            summary.update(bucket=bucket, disposition=bucket, adjudication_basis="unanimous_pass",
+                           has_conformer_divergence=False, has_within_conformer_conflict=False,
+                           adjudicated_conformer_promotable=False, promoted_conformers=[])
+        buckets[bucket].append(summary)
+        unique_molecules.append(summary)
 
     stage1_attempts = sum(1 for j in jobs if str(j.get("capability_id")) == "macrocycle-stage1-filter")
     stage2_attempts = sum(1 for j in jobs if str(j.get("capability_id")) == "macrocycle-boltz2-cofold-eval")
@@ -5049,6 +5269,8 @@ def audit_state(
         "evaluation_counts": evaluation_counts,
         "evaluation_records": evaluation_records,
         "unique_molecules": unique_molecules,
+        "mismatched": adjudication_mismatches,
+        "unmapped_unexecuted_work": unexecuted_unmapped,
         **buckets,
     }
     report["checks"]["candidate_breakdown"] = candidate_breakdown
@@ -5057,6 +5279,8 @@ def audit_state(
         "unique_candidates": len(cand_records),
         "unique_evaluated_candidates": unique_eval_candidates,
         **candidate_breakdown["counts"],
+        "total_unique": len(unique_molecules),
+        "unmapped_unexecuted_work": unexecuted_unmapped,
         "evaluation_counts": evaluation_counts,
         "evaluation_records": evaluation_records,
         "unique_molecules": unique_molecules,
@@ -5281,10 +5505,43 @@ def audit_state(
             if isinstance(rdoc_probe, dict) and rdoc_probe.get("run_id") == target_run_id:
                 candidate_result_jsons.append(rjson)
 
+    def check_published_adjudication(claim: dict[str, Any], identity: str) -> None:
+        counts = claim.get("summary", {})
+        for bucket in buckets:
+            if not isinstance(counts, dict) or counts.get(bucket) != len(buckets[bucket]):
+                adjudication_mismatch(identity, f"downstream_{bucket}_count_mismatch")
+        known = {m["canonical_entity_key"]: m for m in unique_molecules}
+        seen = set()
+        rows = claim.get("unique_molecules")
+        for row in rows if isinstance(rows, list) else []:
+            if not isinstance(row, dict):
+                adjudication_mismatch(identity, "downstream_molecule_identity_mismatch")
+                continue
+            key = row.get("canonical_entity_key")
+            if not isinstance(key, str) or key not in known or key in seen:
+                adjudication_mismatch(identity, "downstream_molecule_identity_mismatch")
+                continue
+            seen.add(key)
+            for field in ("bucket", "disposition", "adjudication_basis", "promoted_conformers",
+                          "has_conformer_divergence", "adjudicated_conformer_promotable"):
+                if row.get(field) != known[key][field]:
+                    adjudication_mismatch(f"{identity}:{key}", f"downstream_{field}_mismatch")
+        if seen != set(known):
+            adjudication_mismatch(identity, "downstream_molecule_set_mismatch")
+
+    for ref, claim in adjudication_reports:
+        check_published_adjudication(claim, ref)
+
     for rjson in candidate_result_jsons:
         rdoc = safe_json_loads(rjson.read_text(encoding="utf-8", errors="replace"), None)
         if not isinstance(rdoc, dict):
             continue
+        for owner in (rdoc, rdoc.get("cohort"), rdoc.get("cohorts"), rdoc.get("candidate_cohort")):
+            if not isinstance(owner, dict):
+                continue
+            claim = owner if owner.get("schema") == "gx.molecule_adjudication/1" else owner.get("molecule_adjudication")
+            if isinstance(claim, dict):
+                check_published_adjudication(claim, "result.json")
         for m in ((rdoc.get("routes") or {}).get("modules") or []):
             for th in m.get("threads") or []:
                 for tu in th.get("turns") or []:
@@ -5573,7 +5830,7 @@ def audit_state(
         )
 
         for stage_name, base_cap in MACROCYCLE_STAGES:
-            allowed_versions = ("2", "3") if require_v2 else ("3", "2", "1")
+            allowed_versions = ("2", "3", "4") if require_v2 else ("4", "3", "2", "1")
             matched_jobs = [
                 j for j in succ_by_base_cap.get(base_cap, [])
                 if str(j.get("capability_version")) in allowed_versions
@@ -5592,7 +5849,7 @@ def audit_state(
                 satisfied=ok_stage,
                 present=ok_stage,
                 detail=(
-                    f"{base_cap} ({'@2/@3' if require_v2 else '@3/@2/@1'}) succeeded_jobs={len(matched_jobs)}"
+                    f"{base_cap} ({'@2/@3/@4' if require_v2 else '@4/@3/@2/@1'}) succeeded_jobs={len(matched_jobs)}"
                 ),
             )
 
@@ -5691,6 +5948,9 @@ def audit_state(
     # ----------------------------------------------------------------------- 9. Strict Ledger Gate & Dual Verdicts
     reconciliation_ledger = merge_reconciliation_ledgers({
         "obligations": obligations_reconciliation,
+        "molecule_adjudication": build_reconciliation_ledger(
+            expected=[], present=[], matched=[], missing=[], mismatched=adjudication_mismatches, unexpected=[], duplicate=[]
+        ),
         "artifacts": artifacts_reconciliation,
         "turns": turns_reconciliation,
         "subagents": subagents_reconciliation,
@@ -5762,7 +6022,7 @@ def main() -> int:
     ap.add_argument("--strict", action="store_true", default=False, help="Explicitly enable strict mode (default unless --historical is passed)")
     ap.add_argument("--strict-bundle", action="store_true", default=False, help="Strictly isolate rollout and artifact lookups inside --state (never search ~/.codex-gx or external recorded paths)")
     ap.add_argument("--historical", action="store_true", default=False, help="Audit archived pre-repair historical run; mark missing v2 items HISTORICAL_UNCOLLECTED")
-    ap.add_argument("--require-v2", action="store_true", default=False, help="Require @2/@3 capabilities, gx.candidate_cohort/2|3, 4-source topology_evidence, branch_version_verification, p0_report_handoff_facts, and strict local bundle isolation")
+    ap.add_argument("--require-v2", action="store_true", default=False, help="Require @2/@3/@4 capabilities, gx.candidate_cohort/2|3|4, 4-source topology_evidence, branch_version_verification, p0_report_handoff_facts, and strict local bundle isolation")
     ap.add_argument("--tolerance-angstrom", type=float, default=DEFAULT_RECOMPUTATION_TOLERANCE_ANGSTROM, help="Declared numerical tolerance (Angstrom) for continuous recomputation comparisons (never shifts thresholds)")
     ap.add_argument("--out", type=Path, default=None, help="Optional JSON output file")
     args = ap.parse_args()

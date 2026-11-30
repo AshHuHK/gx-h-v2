@@ -1389,6 +1389,10 @@ class NonMetricIdentifierWhitelistTests(unittest.TestCase):
         from gx_core.errors import SchemaInvalid
         from gx_core.p0 import v621_metrics
 
+        registered_methods = {
+            "macrocycle-boltzgen-generate@2",
+            "org.gx.macrocycle-cofold-eval@1.1.0",
+        }
         allowed_prose = [
             "Candidate boltzgen-001 and boltz2-000 were evaluated in Stage 1 and Stage-2 using Boltz-2.",
             "Invoked macrocycle-boltzgen-generate@2 and org.gx.macrocycle-cofold-eval@1.1.0 under gx.candidate_cohort/2.",
@@ -1400,9 +1404,10 @@ class NonMetricIdentifierWhitelistTests(unittest.TestCase):
         ]
         for text in allowed_prose:
             with self.subTest(allowed=text):
-                self.assertEqual(v621_metrics._render(text, []), text)
+                self.assertEqual(v621_metrics._render(text, [], methods=registered_methods), text)
 
         rejected_prose = [
+            "Shortlist deposited-chain-geometry@99.",
             "Clearance was 3.06 Å from the catalytic triad.",
             "Complex binder pose RMSD reached 32.77 Å.",
             "Predicted ipTM was 0.688 with 0/6 hotspot hits.",
@@ -1418,7 +1423,7 @@ class NonMetricIdentifierWhitelistTests(unittest.TestCase):
         for text in rejected_prose:
             with self.subTest(rejected=text):
                 with self.assertRaises(SchemaInvalid):
-                    v621_metrics._render(text, [])
+                    v621_metrics._render(text, [], methods=registered_methods)
 
 
 class GenericSubagentRejectionEscalationTests(unittest.TestCase):

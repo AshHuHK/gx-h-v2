@@ -1,0 +1,11 @@
+{
+  "question": "Our completed trehalose-hydrolysis search returned two natural enzyme candidates. Using that original EzHit report and the attached example conditions of 60 °C and pH 6.0, what measured evidence supports activity for either candidate on trehalose under those conditions? Use the thermal-evidence method on these two attachments. The setpoint is an illustrative research question.",
+  "acceptance": [
+    "Read the new named report and cite it. For each accession, identify which measurements meet the requested temperature, pH, substrate and enzyme-identity criteria. Describe source and attribution when the archive contains measurements.",
+    "Distinguish catalytic activity during an assay from activity retained after heating. Report any gaps that affect the choice of candidate and the strength of the conclusion."
+  ],
+  "stop_when": [
+    "Close after reading the thermal report and recording which candidates, if any, have sufficient direct evidence for the example conditions. Preserve an inconclusive scientific result if that is what the data support."
+  ],
+  "effort": "quick"
+}

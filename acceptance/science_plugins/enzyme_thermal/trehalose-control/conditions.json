@@ -1,0 +1,5 @@
+{
+  "target_temperature_c": 70,
+  "ph": 7.0,
+  "hold_minutes": 30
+}

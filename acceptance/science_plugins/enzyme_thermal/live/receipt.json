@@ -1,0 +1,134 @@
+{
+  "run_id": "gxr_01m8n6asxe6aaqn9ya",
+  "goal_status": "CLOSED",
+  "close_event": 88,
+  "decision_ref": "gxa_91db3f86f6dc5aa417f3114f069f1c816b7d704fca7fc752180caedf1f6ff94d",
+  "entrypoint": "bin/gx-p0 research",
+  "host": "Bundled Codex 0.169.0 through official ChatGPT OAuth and Clash",
+  "profiles": [
+    {
+      "provider": "openai",
+      "model": "gpt-6.2-astra",
+      "effort": "max"
+    }
+  ],
+  "material_paths_by_sha256": {
+    "649c22ff303cee88e76c11c73e559657b87bb40ae775157a1ca1a6f66cdf9069": "../../enzyme_mining/author-live/enzyme-ezhit-report.json",
+    "9e2572ac29ac6300c8d174dc9d01de5c756f27d5a1587ef28bb9c3dd2457669b": "conditions.json"
+  },
+  "jobs": [
+    {
+      "node_id": "node_0ef9c9a28a4fc29245240c3997821fac",
+      "job_id": "gxj_01m8n6ckeprcttewnf",
+      "decision_ref": "gxa_960fcd2efeae3dab3078b16a8f2a4f65286cdbcce76835869f204eef00698e5a",
+      "capability_id": "enzyme-thermal-evidence",
+      "capability_version": "1",
+      "status": "SUCCEEDED",
+      "provider": {
+        "id": "org.gx.enzyme-thermal",
+        "sha256": "771b9b4b6105772e7d7139138b2ab718a8b40d17074059db8ee3dd224dbf9460",
+        "version": "1.0.0"
+      },
+      "admission_sha256": "3532e5e9cce4a350661239737cf079b4a9f6bf0958d91ba8a376aea26a609583",
+      "completion_sha256": "4bced8f8809651f840655bc1c23989daed1d80f5105221d85c1c3578e5753386",
+      "inputs": [
+        {
+          "artifact_ref": "gxa_01m8n6asxv5dfkvzth",
+          "bytes": 2415,
+          "role": "candidates",
+          "sha256": "649c22ff303cee88e76c11c73e559657b87bb40ae775157a1ca1a6f66cdf9069"
+        },
+        {
+          "artifact_ref": "gxa_01m8n6asxy90tx0rzs",
+          "bytes": 46,
+          "role": "conditions",
+          "sha256": "9e2572ac29ac6300c8d174dc9d01de5c756f27d5a1587ef28bb9c3dd2457669b"
+        }
+      ],
+      "created_by_lead": {
+        "turn_id": "01a22a65-6e6c-70a0-a7ee-40dd036254e5",
+        "call_id": "call_48b83a779b5a41948c6106a47998405d"
+      },
+      "outputs": [
+        {
+          "artifact_ref": "gxa_01m8n6d64h4bt835hc",
+          "sha256": "af26f81104ed1d906e6710f12bb807f3a0a4caec749f03a757616b1afb094b11",
+          "output_name": "report.json",
+          "kind": "enzyme_thermal_evidence",
+          "nature": "analysis"
+        },
+        {
+          "artifact_ref": "gxa_01m8n6d64kjws81w6m",
+          "sha256": "4d83d934f5b65bdffea3461b3a0e8d62063c89e43ee73dce1074cb8b4a1c3471",
+          "output_name": "evidence.jsonl",
+          "kind": "enzyme_assay_evidence_rows",
+          "nature": "analysis"
+        }
+      ]
+    }
+  ],
+  "lead_reads": [
+    {
+      "turn_id": "01a22a66-ddfe-7993-bdeb-c86525a6557d",
+      "call_id": "exec-7bdcf85d-1578-479c-bad6-fe9686fbd8f1",
+      "artifact_ref": "gxa_01m8n6d64h4bt835hc",
+      "entire_document": true
+    }
+  ],
+  "decision_evidence_refs": [
+    "gxa_01m8n6d64h4bt835hc",
+    "gxa_01m8n6d64kjws81w6m",
+    "gxa_01m8n6asxv5dfkvzth",
+    "gxa_01m8n6asxy90tx0rzs"
+  ],
+  "start_added": {
+    "jobs": 1,
+    "host_turns": 3
+  },
+  "resume_added": {
+    "jobs": 0,
+    "host_turns": 0
+  },
+  "host_turns": [
+    {
+      "turn_id": "01a22a65-6e6c-70a0-a7ee-40dd036254e5",
+      "measured_tokens": 113626,
+      "terminal_status": "interrupted"
+    },
+    {
+      "turn_id": "01a22a66-4e92-7093-8d2b-a1bb3cecdeb7",
+      "measured_tokens": 98502,
+      "terminal_status": "interrupted"
+    },
+    {
+      "turn_id": "01a22a66-ddfe-7993-bdeb-c86525a6557d",
+      "measured_tokens": 155615,
+      "terminal_status": "interrupted"
+    }
+  ],
+  "decision_refusals": [
+    {
+      "code": "SCHEMA_INVALID",
+      "details": {
+        "field": "ops[].branch",
+        "options": [],
+        "reason": "branch_selection_required"
+      },
+      "side_effect_status": "NONE",
+      "call_id": "call_9e08bf4d5b044963bdba1837f462bbbe"
+    },
+    {
+      "code": "SCHEMA_INVALID",
+      "details": {
+        "field": "ops",
+        "options": [],
+        "ordinary_run_omit": [
+          "disposition"
+        ],
+        "reason": "comparison_action_ambiguous"
+      },
+      "side_effect_status": "NONE",
+      "call_id": "call_72ad6f607c004ea5b65267761f6d0147"
+    }
+  ]
+}

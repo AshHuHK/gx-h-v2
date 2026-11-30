@@ -1,0 +1,138 @@
+{
+  "admission_sha256": "eacfdbff7aca05480de60329d7c2365fc396f8f065ecfcd673258dfa335f41bb",
+  "candidate": {
+    "accession": "Q72LF2",
+    "sequence_sha256": "9c2ac69a59b442aa7fadbc340445697847c19d95dd3caad6033ab3d0e78c0f5c"
+  },
+  "completion_sha256": "2bd8484d629502ba9d02971f6150fc157fe9fef9c292f94708d01e18e43cb77a",
+  "conditions": {
+    "ph": 7,
+    "target_temperature_c": 70
+  },
+  "controls_on_saved_observations": {
+    "hold_requested": {
+      "activity_support": "wild_type_accession",
+      "matching_hold_observations": 0
+    },
+    "ph_mismatch": {
+      "activity_support": "insufficient_evidence",
+      "matching_hold_observations": 0
+    },
+    "reference_mismatch": {
+      "activity_support": "preparation_only",
+      "matching_hold_observations": 0
+    },
+    "temperature_mismatch": {
+      "activity_support": "insufficient_evidence",
+      "matching_hold_observations": 0
+    }
+  },
+  "counts": {
+    "n_accession_supported": 1,
+    "n_candidates": 1,
+    "n_sequence_supported": 0
+  },
+  "evidence": {
+    "artifact_ref": "gxa_01m8n6dba9epher8qa",
+    "bytes": 60094,
+    "declaration_name": "evidence.jsonl",
+    "kind": "enzyme_assay_evidence_rows",
+    "nature": "analysis",
+    "output_name": "evidence.jsonl",
+    "runner_sha256": "e0cf7d4bf0e25392f565b4ef5aa0b7a6838a17109b3e79d385f98ab37651a468",
+    "sha256": "e0cf7d4bf0e25392f565b4ef5aa0b7a6838a17109b3e79d385f98ab37651a468",
+    "source_inputs": [
+      {
+        "artifact_ref": "gxa_01m8n6cv99r3jrvmde",
+        "bytes": 182,
+        "role": "candidates",
+        "sha256": "3f6e9db8e481a1a304cb260c7d6f21be1088bbec45205a7f7e1453e6c3e72320"
+      },
+      {
+        "artifact_ref": "gxa_01m8n6cv9dwk4rwzwv",
+        "bytes": 37,
+        "role": "conditions",
+        "sha256": "e941e008214195e970c49ddf24f1061231182da4b2510a4f3336e43ad4158bec"
+      }
+    ],
+    "validated": false
+  },
+  "job_id": "gxj_01m8n6cvgtrr7990ks",
+  "method": "enzyme-thermal-evidence@1",
+  "reaction_evidence": "substrate_hydrolysis_only",
+  "report": {
+    "artifact_ref": "gxa_01m8n6dba6q57y8n5t",
+    "bytes": 9663,
+    "declaration_name": "report.json",
+    "kind": "enzyme_thermal_evidence",
+    "nature": "analysis",
+    "output_name": "report.json",
+    "runner_sha256": "2266efbf8667e3df560247c50233df6005e61195740b0b1bfae8e550f7287dda",
+    "sha256": "2266efbf8667e3df560247c50233df6005e61195740b0b1bfae8e550f7287dda",
+    "source_inputs": [
+      {
+        "artifact_ref": "gxa_01m8n6cv99r3jrvmde",
+        "bytes": 182,
+        "role": "candidates",
+        "sha256": "3f6e9db8e481a1a304cb260c7d6f21be1088bbec45205a7f7e1453e6c3e72320"
+      },
+      {
+        "artifact_ref": "gxa_01m8n6cv9dwk4rwzwv",
+        "bytes": 37,
+        "role": "conditions",
+        "sha256": "e941e008214195e970c49ddf24f1061231182da4b2510a4f3336e43ad4158bec"
+      }
+    ],
+    "validated": false
+  },
+  "rhea_id": 68797,
+  "run_id": "gxr_01m8n6cv8yhy5v7514",
+  "source_observations": [
+    {
+      "activity_support": "wild_type_accession",
+      "attribution": "accession_linked_assay",
+      "construct": "Wildtype",
+      "ph": 7,
+      "pmid": "18223075",
+      "sequence_verified": false,
+      "source": "SABIO-RK",
+      "source_record_id": "36304",
+      "substrate": "maltose",
+      "temperature_c": 70,
+      "unit": "s^(-1)",
+      "value": 22
+    },
+    {
+      "activity_support": "preparation_only",
+      "attribution": "curated_reference_accession",
+      "construct": "reported wild type; exact construct sequence unverified",
+      "ph": 7.0,
+      "pmid": "18223075",
+      "sequence_verified": false,
+      "source": "CatLog",
+      "source_record_id": "4e5fdf227c5df6c2",
+      "substrate": "maltose",
+      "temperature_c": 70.0,
+      "unit": "s^(-1)",
+      "value": 22.0
+    }
+  ],
+  "sources": [
+    {
+      "file": "brenda2026.1-sabio20260920-v1.sqlite",
+      "sha256": "1cac1d6d47925f227959a6c05274252b09f121801d73f931173c4b4be1c2aec3",
+      "snapshot": "BRENDA 2026.1 and SABIO-RK 2026-09-20 kinetic index"
+    },
+    {
+      "file": "catlog-enriched.f1dcc9087f9c.jsonl.gz",
+      "sha256": "f1dcc9087f9c27e81d4d8bcf4b34c2eb95a141354ba4f7ca0e9beac93e6a3c1d",
+      "snapshot": "CatLog 2026-10-30"
+    },
+    {
+      "file": "brenda_2026_1.json.tar.gz",
+      "sha256": "bb2549d02b7255de2272b35701c331493caad16b82eb38a41adb2e03bbb0d2e1",
+      "snapshot": "BRENDA 2026.1 temperature_stability"
+    }
+  ],
+  "transport": "controlled native callback with a detached CPU Job"
+}

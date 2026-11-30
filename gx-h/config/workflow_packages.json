@@ -215,6 +215,10 @@
     {
       "path": "org.gx.enzyme-horizyn/1.0.0",
       "sha256": "e07809c7d2617e6b3c16f2ae6398a3295ec3b1262247e0d84177153eb0240cc0"
+    },
+    {
+      "path": "org.gx.enzyme-thermal/1.0.0",
+      "sha256": "771b9b4b6105772e7d7139138b2ab718a8b40d17074059db8ee3dd224dbf9460"
     }
   ],
   "packages": [
@@ -367,6 +371,9 @@
       "org.gx.enzyme-horizyn@1.0.0": [
         "horizyn1-screen@1",
         "horizyn1-author-search@1"
+      ],
+      "org.gx.enzyme-thermal@1.0.0": [
+        "enzyme-thermal-evidence@1"
       ]
     }
   },

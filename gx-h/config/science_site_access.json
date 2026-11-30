@@ -32,6 +32,7 @@
   },
   "enzyme_mining": {
     "org.gx.enzyme-ezhit@1.0.0": ["enzyme-ezhit@1"],
-    "org.gx.enzyme-horizyn@1.0.0": ["horizyn1-screen@1", "horizyn1-author-search@1"]
+    "org.gx.enzyme-horizyn@1.0.0": ["horizyn1-screen@1", "horizyn1-author-search@1"],
+    "org.gx.enzyme-thermal@1.0.0": ["enzyme-thermal-evidence@1"]
   }
 }

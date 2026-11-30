@@ -1,0 +1,20 @@
+{
+  "project": "trehalose-candidate-temperature-evidence",
+  "budget_profile": "oauth_research",
+  "evidence_policy": "gx.evidence/6.2.4",
+  "capability_collections": [
+    "enzyme_mining"
+  ],
+  "input_files": [
+    {
+      "role": "candidates",
+      "path": "../../enzyme_mining/author-live/enzyme-ezhit-report.json",
+      "sha256": "649c22ff303cee88e76c11c73e559657b87bb40ae775157a1ca1a6f66cdf9069"
+    },
+    {
+      "role": "conditions",
+      "path": "conditions.json",
+      "sha256": "9e2572ac29ac6300c8d174dc9d01de5c756f27d5a1587ef28bb9c3dd2457669b"
+    }
+  ]
+}

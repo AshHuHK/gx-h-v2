@@ -1,0 +1,148 @@
+{
+  "schema": "gx.enzyme_thermal_evidence/1",
+  "rhea_id": 32676,
+  "conditions": {
+    "target_temperature_c": 60,
+    "ph": 6.0
+  },
+  "candidate_input_sha256": "649c22ff303cee88e76c11c73e559657b87bb40ae775157a1ca1a6f66cdf9069",
+  "conditions_input_sha256": "9e2572ac29ac6300c8d174dc9d01de5c756f27d5a1587ef28bb9c3dd2457669b",
+  "sources": [
+    {
+      "snapshot": "BRENDA 2026.1 and SABIO-RK 2026-09-20 kinetic index",
+      "file": "brenda2026.1-sabio20260920-v1.sqlite",
+      "sha256": "1cac1d6d47925f227959a6c05274252b09f121801d73f931173c4b4be1c2aec3"
+    },
+    {
+      "snapshot": "CatLog 2026-10-30",
+      "file": "catlog-enriched.f1dcc9087f9c.jsonl.gz",
+      "sha256": "f1dcc9087f9c27e81d4d8bcf4b34c2eb95a141354ba4f7ca0e9beac93e6a3c1d"
+    },
+    {
+      "snapshot": "BRENDA 2026.1 temperature_stability",
+      "file": "brenda_2026_1.json.tar.gz",
+      "sha256": "bb2549d02b7255de2272b35701c331493caad16b82eb38a41adb2e03bbb0d2e1"
+    }
+  ],
+  "n_candidates": 2,
+  "n_sequence_supported": 0,
+  "n_accession_supported": 0,
+  "candidates": [
+    {
+      "accession": "P32359",
+      "sequence_sha256": "3a36a19e11aaa5a323f0448b8304a936b5cf66a81de8004986667c3c31fd8e1a",
+      "reference_sequence_check": "matches_reference_sequence",
+      "reference_sequence_hashes": [
+        "3a36a19e11aaa5a323f0448b8304a936b5cf66a81de8004986667c3c31fd8e1a"
+      ],
+      "activity_support": "insufficient_evidence",
+      "n_observations": 12,
+      "records_by_source": {
+        "BRENDA": 11,
+        "CatLog": 1
+      },
+      "n_at_target_rate_observations": 0,
+      "activity_evidence": [],
+      "context_examples": [
+        {
+          "source": "BRENDA",
+          "source_record_id": "3.2.1.28/km_value/7",
+          "measurement_kind": "km_value",
+          "value": 0.43,
+          "temperature_c": 30.0,
+          "ph": 6.0,
+          "substrate": "alpha,alpha-trehalose",
+          "reaction_identity": "substrate_only",
+          "construct": "see source protein records and assay commentary",
+          "attribution": "accession_linked_assay",
+          "activity_support": "context_only",
+          "pmid": "23770497"
+        },
+        {
+          "source": "CatLog",
+          "source_record_id": "d76ed8b73211f448",
+          "measurement_kind": "Km",
+          "value": 0.43,
+          "unit": "mM",
+          "temperature_c": 30.0,
+          "ph": 6.0,
+          "substrate": "alpha,alpha-trehalose",
+          "reaction_evidence": "substrate with compatible hydrolytic EC or reported glucose detection",
+          "construct": "reported wild type; exact construct sequence unverified",
+          "attribution": "curated_reference_accession",
+          "activity_support": "context_only",
+          "pmid": "23770497",
+          "doi": "10.1016/j.ibmb.2013.05.010"
+        },
+        {
+          "source": "BRENDA",
+          "source_record_id": "3.2.1.28/ki_value/1",
+          "measurement_kind": "ki_value",
+          "value": 0.5,
+          "temperature_c": 30.0,
+          "ph": 6.0,
+          "substrate": "phlorizin",
+          "reaction_identity": "substrate_mismatch",
+          "construct": "see source protein records and assay commentary",
+          "attribution": "accession_linked_assay",
+          "activity_support": "context_only",
+          "pmid": "23770497"
+        },
+        {
+          "source": "BRENDA",
+          "source_record_id": "3.2.1.28/ki_value/2",
+          "measurement_kind": "ki_value",
+          "value": 1.4,
+          "temperature_c": 30.0,
+          "ph": 6.0,
+          "substrate": "glucono-delta-lactone",
+          "reaction_identity": "substrate_mismatch",
+          "construct": "see source protein records and assay commentary",
+          "attribution": "accession_linked_assay",
+          "activity_support": "context_only",
+          "pmid": "23770497"
+        },
+        {
+          "source": "BRENDA",
+          "source_record_id": "3.2.1.28/ki_value/3",
+          "measurement_kind": "ki_value",
+          "value": 0.008,
+          "temperature_c": 30.0,
+          "ph": 6.0,
+          "substrate": "phloretin",
+          "reaction_identity": "substrate_mismatch",
+          "construct": "see source protein records and assay commentary",
+          "attribution": "accession_linked_assay",
+          "activity_support": "context_only",
+          "pmid": "23770497"
+        }
+      ],
+      "n_stability_observations": 0,
+      "n_matching_hold_observations": 0,
+      "hold_evidence": []
+    },
+    {
+      "accession": "O43280",
+      "sequence_sha256": "be563549ff8fa0badd3d2158f6fcb2dcf425c5af55b2273aa62469418d16d53d",
+      "reference_sequence_check": "no_reference_sequence_in_matched_records",
+      "reference_sequence_hashes": [],
+      "activity_support": "insufficient_evidence",
+      "n_observations": 0,
+      "records_by_source": {},
+      "n_at_target_rate_observations": 0,
+      "activity_evidence": [],
+      "context_examples": [],
+      "n_stability_observations": 0,
+      "n_matching_hold_observations": 0,
+      "hold_evidence": []
+    }
+  ],
+  "evidence_file": "evidence.jsonl",
+  "evidence_sha256": "4d83d934f5b65bdffea3461b3a0e8d62063c89e43ee73dce1074cb8b4a1c3471",
+  "interpretation": [
+    "Positive rates support the stated substrate and measured preparation at the recorded assay conditions. Product stereochemistry is only established where the source resolves it.",
+    "Candidate counts are exclusive. A wild-type accession link can support a parent while the sequence of the physical preparation remains unverified. A curated reference sequence is identified separately.",
+    "Rows are source observations. Multiple parameters, or multiple databases citing the same experiment, do not provide independent replications. Missing evidence leaves activity unknown.",
+    "Post-incubation observations describe the reported preparation and readout. A matched hold alone does not establish that hydrolysis continued at that temperature throughout the hold."
+  ]
+}

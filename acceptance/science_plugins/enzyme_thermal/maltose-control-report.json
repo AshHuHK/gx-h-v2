@@ -1,0 +1,273 @@
+{
+  "schema": "gx.enzyme_thermal_evidence/1",
+  "rhea_id": 68797,
+  "conditions": {
+    "target_temperature_c": 70,
+    "ph": 7
+  },
+  "candidate_input_sha256": "3f6e9db8e481a1a304cb260c7d6f21be1088bbec45205a7f7e1453e6c3e72320",
+  "conditions_input_sha256": "e941e008214195e970c49ddf24f1061231182da4b2510a4f3336e43ad4158bec",
+  "sources": [
+    {
+      "snapshot": "BRENDA 2026.1 and SABIO-RK 2026-09-20 kinetic index",
+      "file": "brenda2026.1-sabio20260920-v1.sqlite",
+      "sha256": "1cac1d6d47925f227959a6c05274252b09f121801d73f931173c4b4be1c2aec3"
+    },
+    {
+      "snapshot": "CatLog 2026-10-30",
+      "file": "catlog-enriched.f1dcc9087f9c.jsonl.gz",
+      "sha256": "f1dcc9087f9c27e81d4d8bcf4b34c2eb95a141354ba4f7ca0e9beac93e6a3c1d"
+    },
+    {
+      "snapshot": "BRENDA 2026.1 temperature_stability",
+      "file": "brenda_2026_1.json.tar.gz",
+      "sha256": "bb2549d02b7255de2272b35701c331493caad16b82eb38a41adb2e03bbb0d2e1"
+    }
+  ],
+  "n_candidates": 1,
+  "n_sequence_supported": 0,
+  "n_accession_supported": 1,
+  "candidates": [
+    {
+      "accession": "Q72LF2",
+      "sequence_sha256": "9c2ac69a59b442aa7fadbc340445697847c19d95dd3caad6033ab3d0e78c0f5c",
+      "reference_sequence_check": "matches_reference_sequence",
+      "reference_sequence_hashes": [
+        "9c2ac69a59b442aa7fadbc340445697847c19d95dd3caad6033ab3d0e78c0f5c"
+      ],
+      "activity_support": "wild_type_accession",
+      "n_observations": 28,
+      "records_by_source": {
+        "CatLog": 2,
+        "SABIO-RK": 6
+      },
+      "n_at_target_rate_observations": 6,
+      "activity_evidence": [
+        {
+          "source": "SABIO-RK",
+          "source_record_id": "36304",
+          "measurement_kind": "kcat",
+          "value": 22,
+          "unit": "s^(-1)",
+          "temperature_c": 70,
+          "ph": 7,
+          "substrate": "maltose",
+          "reaction_identity": "substrate_hydrolysis_only",
+          "construct": "Wildtype",
+          "attribution": "accession_linked_assay",
+          "activity_support": "wild_type_accession",
+          "pmid": "18223075",
+          "modifiers": [
+            {
+              "role": "Activator",
+              "compound": "Ca2+"
+            }
+          ]
+        },
+        {
+          "source": "SABIO-RK",
+          "source_record_id": "36304",
+          "measurement_kind": "vmax",
+          "value": 21,
+          "unit": "µmol/(min*mg)",
+          "temperature_c": 70,
+          "ph": 7,
+          "substrate": "maltose",
+          "reaction_identity": "substrate_hydrolysis_only",
+          "construct": "Wildtype",
+          "attribution": "accession_linked_assay",
+          "activity_support": "wild_type_accession",
+          "pmid": "18223075",
+          "modifiers": [
+            {
+              "role": "Activator",
+              "compound": "Ca2+"
+            }
+          ]
+        },
+        {
+          "source": "SABIO-RK",
+          "source_record_id": "36305",
+          "measurement_kind": "kcat",
+          "value": 2,
+          "unit": "s^(-1)",
+          "temperature_c": 70,
+          "ph": 7,
+          "substrate": "maltose",
+          "reaction_identity": "substrate_hydrolysis_only",
+          "construct": "with EPTAYHTL peptide of GK24 enzyme",
+          "attribution": "accession_linked_assay",
+          "activity_support": "preparation_only",
+          "pmid": "18223075",
+          "modifiers": [
+            {
+              "role": "Activator",
+              "compound": "Ca2+"
+            }
+          ]
+        },
+        {
+          "source": "SABIO-RK",
+          "source_record_id": "36305",
+          "measurement_kind": "vmax",
+          "value": 1.9,
+          "unit": "µmol/(min*mg)",
+          "temperature_c": 70,
+          "ph": 7,
+          "substrate": "maltose",
+          "reaction_identity": "substrate_hydrolysis_only",
+          "construct": "with EPTAYHTL peptide of GK24 enzyme",
+          "attribution": "accession_linked_assay",
+          "activity_support": "preparation_only",
+          "pmid": "18223075",
+          "modifiers": [
+            {
+              "role": "Activator",
+              "compound": "Ca2+"
+            }
+          ]
+        },
+        {
+          "source": "CatLog",
+          "source_record_id": "4e5fdf227c5df6c2",
+          "measurement_kind": "kcat",
+          "value": 22.0,
+          "unit": "s^(-1)",
+          "temperature_c": 70.0,
+          "ph": 7.0,
+          "substrate": "maltose",
+          "reaction_evidence": "substrate with compatible hydrolytic EC or reported glucose detection",
+          "construct": "reported wild type; exact construct sequence unverified",
+          "attribution": "curated_reference_accession",
+          "activity_support": "preparation_only",
+          "pmid": "18223075",
+          "doi": "10.1128/JB.01794-07"
+        },
+        {
+          "source": "CatLog",
+          "source_record_id": "0b427824ef2fdb44",
+          "measurement_kind": "kcat",
+          "value": 2.0,
+          "unit": "s^(-1)",
+          "temperature_c": 70.0,
+          "ph": 7.0,
+          "substrate": "maltose",
+          "reaction_evidence": "substrate with compatible hydrolytic EC or reported glucose detection",
+          "construct": "variant or unspecified preparation",
+          "attribution": "curated_reference_accession",
+          "activity_support": "preparation_only",
+          "pmid": "18223075",
+          "doi": "10.1128/JB.01794-07"
+        }
+      ],
+      "context_examples": [
+        {
+          "source": "CatLog",
+          "source_record_id": "0b427824ef2fdb44",
+          "measurement_kind": "Km",
+          "value": 55.0,
+          "unit": "mM",
+          "temperature_c": 70.0,
+          "ph": 7.0,
+          "substrate": "maltose",
+          "reaction_evidence": "substrate with compatible hydrolytic EC or reported glucose detection",
+          "construct": "variant or unspecified preparation",
+          "attribution": "curated_reference_accession",
+          "activity_support": "context_only",
+          "pmid": "18223075",
+          "doi": "10.1128/JB.01794-07"
+        },
+        {
+          "source": "CatLog",
+          "source_record_id": "4e5fdf227c5df6c2",
+          "measurement_kind": "Km",
+          "value": 50.0,
+          "unit": "mM",
+          "temperature_c": 70.0,
+          "ph": 7.0,
+          "substrate": "maltose",
+          "reaction_evidence": "substrate with compatible hydrolytic EC or reported glucose detection",
+          "construct": "reported wild type; exact construct sequence unverified",
+          "attribution": "curated_reference_accession",
+          "activity_support": "context_only",
+          "pmid": "18223075",
+          "doi": "10.1128/JB.01794-07"
+        },
+        {
+          "source": "SABIO-RK",
+          "source_record_id": "36304",
+          "measurement_kind": "kcat/km",
+          "value": 0.44,
+          "unit": "mM^(-1)*s^(-1)",
+          "temperature_c": 70,
+          "ph": 7,
+          "substrate": "maltose",
+          "reaction_identity": "substrate_hydrolysis_only",
+          "construct": "Wildtype",
+          "attribution": "accession_linked_assay",
+          "activity_support": "context_only",
+          "pmid": "18223075",
+          "modifiers": [
+            {
+              "role": "Activator",
+              "compound": "Ca2+"
+            }
+          ]
+        },
+        {
+          "source": "SABIO-RK",
+          "source_record_id": "36304",
+          "measurement_kind": "km",
+          "value": 50,
+          "unit": "mM",
+          "temperature_c": 70,
+          "ph": 7,
+          "substrate": "maltose",
+          "reaction_identity": "substrate_hydrolysis_only",
+          "construct": "Wildtype",
+          "attribution": "accession_linked_assay",
+          "activity_support": "context_only",
+          "pmid": "18223075",
+          "modifiers": [
+            {
+              "role": "Activator",
+              "compound": "Ca2+"
+            }
+          ]
+        },
+        {
+          "source": "SABIO-RK",
+          "source_record_id": "36305",
+          "measurement_kind": "kcat/km",
+          "value": 0.04,
+          "unit": "mM^(-1)*s^(-1)",
+          "temperature_c": 70,
+          "ph": 7,
+          "substrate": "maltose",
+          "reaction_identity": "substrate_hydrolysis_only",
+          "construct": "with EPTAYHTL peptide of GK24 enzyme",
+          "attribution": "accession_linked_assay",
+          "activity_support": "context_only",
+          "pmid": "18223075",
+          "modifiers": [
+            {
+              "role": "Activator",
+              "compound": "Ca2+"
+            }
+          ]
+        }
+      ],
+      "n_stability_observations": 0,
+      "n_matching_hold_observations": 0,
+      "hold_evidence": []
+    }
+  ],
+  "evidence_file": "evidence.jsonl",
+  "evidence_sha256": "e0cf7d4bf0e25392f565b4ef5aa0b7a6838a17109b3e79d385f98ab37651a468",
+  "interpretation": [
+    "Positive rates support the stated substrate and measured preparation at the recorded assay conditions. Product stereochemistry is only established where the source resolves it.",
+    "Candidate counts are exclusive. A wild-type accession link can support a parent while the sequence of the physical preparation remains unverified. A curated reference sequence is identified separately.",
+    "Rows are source observations. Multiple parameters, or multiple databases citing the same experiment, do not provide independent replications. Missing evidence leaves activity unknown.",
+    "Post-incubation observations describe the reported preparation and readout. A matched hold alone does not establish that hydrolysis continued at that temperature throughout the hold."
+  ]
+}

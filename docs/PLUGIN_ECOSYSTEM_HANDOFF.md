@@ -14,7 +14,7 @@
 | 1 · 地基与首个方法 | 跨插件 I/O 契约、外部环境接入、逻辑挂载、逆折叠序列设计 | **已完成**，见 [本批验收](../acceptance/science_plugins/README.md) |
 | 2 · 生成式设计 | RFD4、BindCraft/BindCraft2、RFpeptides、Proteína-Complexa、AP.Novo，**与生物安全闸门同批** | 尚未建成 |
 | 3 · 折叠与界面评估 | AF3／Protenix／Boltz／Chai-1／HighFold 正交复折，界面与催化几何评估 | 尚未建成 |
-| 4 · 酶线 | 反应检索天然酶、数据库查询、CLIPZyme 配对筛选、理性改酶 | EzHit 与 Horizyn-1 已接入主分支。指定酵母候选和作者全库检索均有实际 Job 回执。26 库统一查询、CLIPZyme 与改酶仍待接入。[方法与验收](../acceptance/science_plugins/enzyme_mining/README.md) |
+| 4 · 酶线 | 反应检索天然酶、数据库查询、CLIPZyme 配对筛选、理性改酶 | EzHit 与 Horizyn-1 支持指定酵母候选和作者全库检索。下游可用 BRENDA、SABIO-RK、CatLog 查询给定温度的催化测定及保温证据。26 库统一查询、CLIPZyme 与改酶仍待接入。[挖酶方法](../acceptance/science_plugins/enzyme_mining/README.md) · [温度测定](../acceptance/science_plugins/enzyme_thermal/README.md) |
 | 5 · Skills 与 Workflows | 一等公民 Skill 包、四条旗舰多阶段 Workflow | 尚未建成 |
 | 6 · 双分支同步 | 精简部署同步、两套环境全量回归 | 尚未执行 |
 

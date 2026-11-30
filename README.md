@@ -8,6 +8,8 @@ GX 追蹤每項量測何時首次可得、哪位研究者實際收到，以及�
 
 給定已支援的糖水解反應，普通 Goal 可用 Horizyn-1 搜尋作者的 216,132 條蛋白，再把候選交給 EzHit 複評。已有酵母候選時，兩個方法也可對同一批蛋白各自評分。[適用反應、輸入與實跑回執](acceptance/science_plugins/enzyme_mining/README.md)
 
+Lead 也能拿這份排名查詢 BRENDA、SABIO-RK 和 CatLog，判讀哪些候選在指定溫度、pH 有同底物催化測定，並另列保溫後殘餘活性。[依目標溫度查候選](acceptance/science_plugins/enzyme_thermal/README.md)
+
 已接入的實際科研資產涵蓋文獻、天然酵母酶、已發表蛋白、肽及 Fab。各類卡的使用時機、普通 Goal 啟動命令、跨題配方和新 Job 的現場回執見[科研資產與部署](acceptance/science_assets/README.md)。
 
 Lead 可檢索論文原件、查詢酵母糖水解資料庫，並把有來源的計量與已執行的工作流留給後繼問題。[啟動、實例與驗收](acceptance/science_capabilities/README.md)

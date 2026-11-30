@@ -1,0 +1,166 @@
+{
+  "admitted_inputs": {
+    "candidates": {
+      "artifact_ref": "gxa_01m8n6cbwn8se54rgt",
+      "bytes": 2383,
+      "role": "candidates",
+      "sha256": "937c708da8f1de03fbc35a716f957f84cf0fb1e7aeb39aacf9ee650251a5dc45"
+    },
+    "conditions": {
+      "artifact_ref": "gxa_01m8n6c23dwmf9h149",
+      "bytes": 39,
+      "role": "conditions",
+      "sha256": "001f21d0f7650e7aca25becfd1dd7ebafb23b23c9fab471846988f83c77f2122"
+    }
+  },
+  "candidates": [
+    {
+      "accession": "P32356",
+      "activity_evidence": [],
+      "activity_support": "insufficient_evidence",
+      "context_examples": [
+        {
+          "activity_support": "context_only",
+          "attribution": "accession_linked_assay",
+          "construct": "see source protein records and assay commentary",
+          "measurement_kind": "ph_optimum",
+          "pmid": "27133444",
+          "reaction_identity": "unspecified",
+          "source": "BRENDA",
+          "source_record_id": "3.2.1.28/ph_optimum/11"
+        },
+        {
+          "activity_support": "context_only",
+          "attribution": "accession_linked_assay",
+          "construct": "see source protein records and assay commentary",
+          "measurement_kind": "ph_optimum",
+          "pmid": "30628830",
+          "reaction_identity": "unspecified",
+          "source": "BRENDA",
+          "source_record_id": "3.2.1.28/ph_optimum/25",
+          "value": 7.0
+        },
+        {
+          "activity_support": "context_only",
+          "attribution": "grouped_local_proteins_or_accessions",
+          "construct": "see source protein records and assay commentary",
+          "measurement_kind": "temperature_optimum",
+          "reaction_identity": "unspecified",
+          "source": "BRENDA",
+          "source_record_id": "3.2.1.28/temperature_optimum/20",
+          "value": 30.0
+        }
+      ],
+      "hold_evidence": [],
+      "n_at_target_rate_observations": 0,
+      "n_matching_hold_observations": 0,
+      "n_observations": 3,
+      "n_stability_observations": 0,
+      "records_by_source": {
+        "BRENDA": 3
+      },
+      "reference_sequence_check": "no_reference_sequence_in_matched_records",
+      "reference_sequence_hashes": [],
+      "sequence_sha256": "2a7c15974d2c490d8e7f2b6c8f03c389a6ab330535f65de5fd1c85336b4a3c9b"
+    },
+    {
+      "accession": "Q2V2P4",
+      "activity_evidence": [],
+      "activity_support": "insufficient_evidence",
+      "context_examples": [],
+      "hold_evidence": [],
+      "n_at_target_rate_observations": 0,
+      "n_matching_hold_observations": 0,
+      "n_observations": 0,
+      "n_stability_observations": 0,
+      "records_by_source": {},
+      "reference_sequence_check": "no_reference_sequence_in_matched_records",
+      "reference_sequence_hashes": [],
+      "sequence_sha256": "573db0c8fd26c26ebeeee403f5f2eabf02ba324116366b7b67020d13bada17b4"
+    }
+  ],
+  "conditions": {
+    "ph": 6.0,
+    "target_temperature_c": 60
+  },
+  "evidence_output": {
+    "artifact_ref": "gxa_01m8n6cst7wqax1jm0",
+    "bytes": 3940,
+    "declaration_name": "evidence.jsonl",
+    "kind": "enzyme_assay_evidence_rows",
+    "nature": "analysis",
+    "output_name": "evidence.jsonl",
+    "runner_sha256": "1adf9edb355141978791aa9b4664308ca1bd7aeac0670ac44d49e7e53ad6e7cf",
+    "sha256": "1adf9edb355141978791aa9b4664308ca1bd7aeac0670ac44d49e7e53ad6e7cf",
+    "source_inputs": [
+      {
+        "artifact_ref": "gxa_01m8n6cbwn8se54rgt",
+        "bytes": 2383,
+        "role": "candidates",
+        "sha256": "937c708da8f1de03fbc35a716f957f84cf0fb1e7aeb39aacf9ee650251a5dc45"
+      },
+      {
+        "artifact_ref": "gxa_01m8n6c23dwmf9h149",
+        "bytes": 39,
+        "role": "conditions",
+        "sha256": "001f21d0f7650e7aca25becfd1dd7ebafb23b23c9fab471846988f83c77f2122"
+      }
+    ],
+    "validated": false
+  },
+  "evidence_rows": 3,
+  "methods": {
+    "enzyme-ezhit@1": {
+      "admission_sha256": "a10389e08f608b5972faa368a6afca917fffcd4415316322423e0aa838a6b519",
+      "completion_sha256": "24e8bb2a25a37819c37729b2266c394de1b329318d3f9fb234f4c349578b7af7",
+      "job_id": "gxj_01m8n6c2egxqze3vxw"
+    },
+    "enzyme-thermal-evidence@1": {
+      "admission_sha256": "b2ade3ba4fbb208999af7e428037bad4dd7e64dce59291035c08a47237568917",
+      "completion_sha256": "70d23a185b65eafbb5c81a66281f13155e0d6b06eb3fe2712ebe9173270d7d0d",
+      "job_id": "gxj_01m8n6cbz8j1h77w1k"
+    }
+  },
+  "read_endpoints": {
+    "n_accession_supported": {
+      "key": "b704aaf9a5cf",
+      "value": "0 proteins"
+    },
+    "n_candidates": {
+      "key": "59b819136cb8",
+      "value": "2 proteins"
+    },
+    "n_sequence_supported": {
+      "key": "53e254d9b4fb",
+      "value": "0 proteins"
+    }
+  },
+  "report_output": {
+    "artifact_ref": "gxa_01m8n6cst4b2pgv4ms",
+    "bytes": 4396,
+    "declaration_name": "report.json",
+    "kind": "enzyme_thermal_evidence",
+    "nature": "analysis",
+    "output_name": "report.json",
+    "runner_sha256": "b4bfdeee220b41c11399880c7ea705e49ee40108e847417a2e323c9263e8a70b",
+    "sha256": "b4bfdeee220b41c11399880c7ea705e49ee40108e847417a2e323c9263e8a70b",
+    "source_inputs": [
+      {
+        "artifact_ref": "gxa_01m8n6cbwn8se54rgt",
+        "bytes": 2383,
+        "role": "candidates",
+        "sha256": "937c708da8f1de03fbc35a716f957f84cf0fb1e7aeb39aacf9ee650251a5dc45"
+      },
+      {
+        "artifact_ref": "gxa_01m8n6c23dwmf9h149",
+        "bytes": 39,
+        "role": "conditions",
+        "sha256": "001f21d0f7650e7aca25becfd1dd7ebafb23b23c9fab471846988f83c77f2122"
+      }
+    ],
+    "validated": false
+  },
+  "rhea_id": 32676,
+  "run_id": "gxr_01m8n6c2340efnvxd1",
+  "transport": "controlled native callbacks with detached CPU Jobs"
+}

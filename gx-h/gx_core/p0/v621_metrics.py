@@ -24,9 +24,60 @@ TAG = re.compile(r"\{\{metric:([^{}]+)\}\}")
 ROW_CITATION = re.compile(r"(?<![a-zA-Z0-9_])(?P<source>gxa_[a-zA-Z0-9_-]+)#(?P<key>[a-zA-Z0-9_-]+)")
 JSON_LOCATOR = re.compile(r"(?<![A-Za-z0-9_/])(?:/[A-Za-z0-9_~-]+){2,}")
 NUMBER = re.compile(r"(?<![a-zA-Z_\d])[+−-]?(?:\d+(?:\.\d+)?|\.\d+)(?:[eE][+-]?\d+)?")
-# File names, accessions, calendar years and document labels are not scientific measurements.
-IDENTIFIER = re.compile(r"(?<!\w)(?:[a-zA-Z0-9_.-]+\.(?:cif|pdb|csv|json|txt|pdf|xml)|"
-                        r"[0-9][A-Z][A-Z0-9]{2})(?!\w)")
+# File names, accessions, calendar years, entity refs and structural/workflow labels are not scientific measurements.
+IDENTIFIER = re.compile(
+    r"(?<!\w)(?:"
+    r"[a-zA-Z0-9_.-]+\.(?:cif|pdb|csv|json|jsonl|txt|pdf|xml|yaml|yml|fasta|fa|tsv|md|py|sh|log|ckpt|pt|sdf|mol2)|"
+    r"[0-9][A-Z][A-Z0-9]{2}"
+    r")(?!\w)"
+)
+# Non-metric software, schema, entity, workflow-stage and structural-locator identifiers.
+# Never exempt bare scientific measurements, ratios (e.g. 149/164), decimal quantities, or bare ranges (e.g. 101-120).
+_METRIC_WORD_PREFIXES = frozenset({
+    "delta", "minus", "negative", "rmsd", "plddt", "iptm", "ptm", "ipae", "pae", "pde",
+    "clearance", "distance", "dist", "bond", "length", "score", "energy", "ddg", "dg",
+    "kd", "ki", "ic50", "ec50", "tm", "ph", "temp", "temperature", "error", "bias",
+    "ratio", "count", "hits", "hit", "coverage", "loss", "sasa", "area", "angle",
+    "value", "metric", "threshold", "limit", "min", "max", "mean", "median", "std",
+    "variance", "rate", "fraction", "percent", "pct", "yield", "mass", "weight",
+    "affinity", "activity", "potency", "resolution", "clash", "clashes", "strain",
+    "gap", "offset", "depth", "width", "height", "radius", "volume", "charge",
+})
+NON_METRIC_ID_PATTERNS = (
+    # Versioned GX contracts/schemas: gx.target_spec/2, gx.candidate_cohort/2, gx.v62.module_report_bundle.1
+    re.compile(r"(?<![A-Za-z0-9_-])gx\.[a-z][a-z0-9_.-]*/[0-9]+(?:\.[0-9]+)*(?!\.\d)(?![A-Za-z0-9_-])"),
+    # Versioned capability / plugin / skill identifiers: macrocycle-boltzgen-generate@2, org.gx.pkg@1.1.0
+    re.compile(r"(?<![\w.-])[A-Za-z][A-Za-z0-9_.-]*@[0-9]+(?:\.[0-9]+)*(?!\.\d)(?![\w-])"),
+    # GX internal entity references: gxa_..., gxj_..., gxr_..., gxt_..., gxb_..., module_..., branch_..., metric_...
+    re.compile(r"(?<![A-Za-z0-9_])(?:gx[ajrtbcspl]|gxcx|gxsb|gxq|rsv|module|branch|node|metric|claim|eval|stg)_[A-Za-z0-9_-]{3,}(?![A-Za-z0-9_])"),
+    # UUIDs (e.g. thread / turn / lease / message IDs)
+    re.compile(r"(?<![A-Za-z0-9_-])[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}(?![A-Za-z0-9_-])"),
+    # ISO-8601 dates and timestamps (e.g. 2026-11-30, 2026-11-30T01:29:38.630Z)
+    re.compile(r"(?<![A-Za-z0-9_-])(?:19|20)\d{2}-(?:0[1-9]|1[0-2])-(?:0[1-9]|[12]\d|3[01])(?:T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})?)?(?!\.\d)(?![A-Za-z0-9_-])"),
+    # SHA-256 / hex digests (>=12 hex chars containing at least one letter a-f so pure decimal ints are never matched)
+    re.compile(r"(?<![A-Za-z0-9_])(?=[0-9a-fA-F]*[a-fA-F])(?=[0-9a-fA-F]*[0-9])[0-9a-fA-F]{12,64}(?![A-Za-z0-9_])"),
+    # UniProt accessions (6-char or 10-char standard format, e.g. A0A0K8P6T7, P12345)
+    re.compile(r"(?<![A-Za-z0-9_])(?:[OPQ][0-9][A-Z0-9]{3}[0-9]|[A-NR-Z][0-9][A-Z][A-Z0-9]{2}[0-9](?:[A-Z][A-Z0-9]{2}[0-9])?)(?![A-Za-z0-9_])"),
+    # Chain-prefixed residue locators / ranges: A:160, A:285-290, B:1-11
+    re.compile(r"(?<![A-Za-z0-9_])[A-Z]:[0-9]{1,5}(?:[-–][0-9]{1,5})?(?!\.\d)(?![A-Za-z0-9_])"),
+    # 3-letter amino-acid residue tags: SER160, ASP206, HIS237, Ser-160, ARG_285
+    re.compile(r"(?<![A-Za-z0-9_])(?:ALA|ARG|ASN|ASP|CYS|GLN|GLU|GLY|HIS|ILE|LEU|LYS|MET|PHE|PRO|SER|THR|TRP|TYR|VAL|Ala|Arg|Asn|Asp|Cys|Gln|Glu|Gly|His|Ile|Leu|Lys|Met|Phe|Pro|Ser|Thr|Trp|Tyr|Val)[-_]?[0-9]{1,5}(?!\.\d)(?![A-Za-z0-9_])"),
+    # 1-letter residue range / mutation-site pairs: R285-S290, S160A (must have non-digit letter anchor, never matches 2E19)
+    re.compile(r"(?<![A-Za-z0-9_])[ACDEFGHIKLMNPQRSTVWY][0-9]{1,4}(?:[-–][ACDEFGHIKLMNPQRSTVWY][0-9]{1,4}|[ACDEFGHIKLMNPQRSTVWY])(?!\.\d)(?![A-Za-z0-9_])"),
+    # Named workflow / rubric / document stage & label references: Stage 1, Stage-2, Gate 11, Round 1, Attempt 3, Repair 2, Model 0
+    re.compile(r"\b(?:Stage|Phase|Step|Gate|Round|Attempt|Tier|Track|Pass|Batch|Rep|Replicate|Model|Rank|Cluster|Repair|Level|Mode|Version|Ver|Rev|Revision|Section|Table|Figure|Fig|Appendix|Part|Panel|Rule|Check|Criterion|Task|Job|Run|Seed|Trial|Split|Fold|Epoch|Layer|Head|Block|Prompt|Turn)\s*[-#]?\s*[0-9]{1,4}[A-Za-z]?(?!\.\d)\b", re.I),
+    # Semantic / software version tokens: v2, v1.1.0, k3.1-pro, gpt-6.2-astra, Boltz-2, BoltzGen-1, RFdiffusion-3, AlphaFold-3, ESM-3, ESMFold-2
+    re.compile(r"(?<![A-Za-z0-9_-])(?:v[0-9]+(?:\.[0-9]+){0,2}|(?:k[0-9]+(?:\.[0-9]+)+|gpt-[0-9]+(?:\.[0-9]+)+)(?:-[a-zA-Z0-9]+)*|(?:Boltz|BoltzGen|RFdiffusion|AlphaFold|ESMFold|ESM|OmegaFold|RoseTTAFold|ColabFold|ProteinMPNN|LigandMPNN|OpenFold|Chai|Protenix|GX|Codex)[-_]?[0-9]+(?:\.[0-9]+)?)(?!\.\d)(?![A-Za-z0-9_-])", re.I),
+)
+# Hyphenated or underscored integer entity/candidate IDs (e.g. boltzgen-001, boltz2-000, cand_001, design-01, record-2, r2-v3).
+# Checked via callback to refuse metric-word prefixes (e.g. rmsd-2, delta-3) and unit-followed quantities.
+HYPHEN_OR_UNDERSCORE_ID = re.compile(
+    r"(?<![A-Za-z0-9_-])(?P<prefix>[A-Za-z][A-Za-z0-9]*)(?P<rest>(?:[-_](?:[A-Za-z][A-Za-z0-9]*|[0-9]{1,6}))+)(?!\.\d)(?![A-Za-z0-9_-])"
+)
+_UNIT_AFTER_ID = re.compile(
+    r"^\s*(?:Å|angstrom|angstroms|nm|pm|mV|kV|mA|kJ|kcal|mol|nM|uM|µM|mM|pM|fM|%|ms|min|hr|hrs|deg|°|kDa|Da|ppm|ppb)\b",
+    re.I,
+)
 CALENDAR_YEAR = re.compile(r"\b(?:from|in|published|released|deposited|year)\s+(?:19|20)\d{2}\b"
                            r"(?=\s*(?:[,.;:)](?!\d)|$|and\b|with\b|by\b))", re.I)
 METRIC_READER_BYTES = 2_000_000
@@ -249,6 +300,43 @@ def _method_identifiers(conn, rid):
     return {m["capability_version"] for m in cards if m.get("capability_version")}
 
 
+_NON_ID_STOPWORDS = _METRIC_WORD_PREFIXES | frozenset({
+    "in", "on", "at", "to", "by", "of", "for", "from", "is", "are", "was", "were", "be",
+    "has", "have", "had", "with", "without", "as", "than", "above", "below", "over",
+    "under", "near", "around", "about", "approx", "plus", "per", "up", "down", "out",
+    "off", "into", "onto", "only", "just", "not", "no", "non", "zero", "one", "two",
+    "all", "any", "each", "every", "between", "within", "across", "among", "least",
+    "most", "more", "less", "equals", "equal", "eq", "gt", "lt", "ge", "le", "observed",
+    "measured", "apparent", "reported", "expected", "predicted", "calculated", "computed",
+    "true", "false", "total", "net", "raw", "final", "initial",
+})
+
+
+def _strip_non_metric_identifiers(text):
+    """Remove strictly non-metric identifiers (IDs, versions, stages, residue locators) without relaxing numeric measurements."""
+    prose = text
+    for pattern in NON_METRIC_ID_PATTERNS:
+        prose = pattern.sub(" ", prose)
+
+    def _hyphen_or_underscore_id(match):
+        token = match.group(0)
+        if not any(ch.isdigit() for ch in token):
+            return token
+        prefix = match.group("prefix").lower()
+        if prefix in _NON_ID_STOPWORDS:
+            return token
+        if _UNIT_AFTER_ID.match(prose[match.end():]):
+            return token
+        # Reject if the segment before the first digit is a metric/stopword (e.g. my-rmsd-2 or binder-plddt-56)
+        segments = re.split(r"[-_]", token)
+        if any(seg.lower() in _METRIC_WORD_PREFIXES for seg in segments if seg and not seg.isdigit()):
+            return token
+        return " "
+
+    prose = HYPHEN_OR_UNDERSCORE_ID.sub(_hyphen_or_underscore_id, prose)
+    return prose
+
+
 def _render(text, metrics, methods=(), *, protected=(), used=None, field=None):
     if isinstance(text, list):
         return [_render(part, metrics, methods, used=used) for part in text]
@@ -258,16 +346,18 @@ def _render(text, metrics, methods=(), *, protected=(), used=None, field=None):
     for start, end in protected:
         checked = checked[:start] + " " * (end - start) + checked[end:]
     without_tags = TAG.sub("", checked)
-    if "@" in without_tags:
-        without_tags = re.sub(r"(?<![\w.-])[A-Za-z][A-Za-z0-9_.-]*@[0-9]+(?:\.[0-9]+)*",
-                              lambda m: "" if m[0] in methods else m[0], without_tags)
+    prose = without_tags
+    if "@" in prose:
+        prose = re.sub(r"(?<![\w.-])[A-Za-z][A-Za-z0-9_.-]*@[0-9]+(?:\.[0-9]+)*",
+                       lambda m: "" if m[0] in methods else m[0], prose)
     def identifier(match):
         # An accession such as 2E19 is also a valid numeric literal; its use as an identifier needs context.
         if re.fullmatch(r"\d[Ee]\d{2}", match[0]) and not re.search(
-                r"\b(?:pdb|entry|structure|accession)\s+$", without_tags[:match.start()], flags=re.I):
+                r"\b(?:pdb|entry|structure|accession)\s+$", prose[:match.start()], flags=re.I):
             return match[0]
         return ""
-    prose = CALENDAR_YEAR.sub("", IDENTIFIER.sub(identifier, without_tags))
+    prose = CALENDAR_YEAR.sub("", IDENTIFIER.sub(identifier, prose))
+    prose = _strip_non_metric_identifiers(prose)
     for metric in metrics:
         for key, value in metric.get("scope", {}).items():
             if isinstance(value, (str, int)) and str(value).isdecimal():

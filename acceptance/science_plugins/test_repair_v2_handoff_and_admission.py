@@ -1382,5 +1382,171 @@ class RepairV2HandoffAndAdmissionTests(unittest.TestCase):
                 conn.close()
 
 
+class NonMetricIdentifierWhitelistTests(unittest.TestCase):
+    """Verify expanded non-metric identifier whitelist while strictly blocking ungrounded scientific numbers."""
+
+    def test_non_metric_identifiers_allowed_without_relaxing_scientific_numbers(self):
+        from gx_core.errors import SchemaInvalid
+        from gx_core.p0 import v621_metrics
+
+        allowed_prose = [
+            "Candidate boltzgen-001 and boltz2-000 were evaluated in Stage 1 and Stage-2 using Boltz-2.",
+            "Invoked macrocycle-boltzgen-generate@2 and org.gx.macrocycle-cofold-eval@1.1.0 under gx.candidate_cohort/2.",
+            "Target IsPETase (UniProt A0A0K8P6T7, PDB 6EQE.cif): hotspots A:285-290 (R285-S290), forbidden SER160, ASP206, HIS237 (A:160).",
+            "Artifact gxa_01m8mzh1344wvgc0xw from job gxj_01m8mzesd39ry3awdr audited at Gate 11 in Round 1 on 2026-11-30.",
+            "Dual-pool routing used k3.1-pro and gpt-6.2-astra for model_0 (cand_001, v1.1.0, Attempt 2, Repair 2).",
+            "Archive 2RE9 from 2007, named record-2.cif.",
+            "The PDB entry 2E19 was deposited in 2007.",
+        ]
+        for text in allowed_prose:
+            with self.subTest(allowed=text):
+                self.assertEqual(v621_metrics._render(text, []), text)
+
+        rejected_prose = [
+            "Clearance was 3.06 Å from the catalytic triad.",
+            "Complex binder pose RMSD reached 32.77 Å.",
+            "Predicted ipTM was 0.688 with 0/6 hotspot hits.",
+            "Measured 2E19 residues.",
+            "Coverage from 2007 residues.",
+            "Result: 149/164.",
+            "The measured ratio is 2007/2024.",
+            "For 101–120 at 2RE9: observed angle shifted.",
+            "Computed rmsd-2 and delta-3 with score-1.",
+            "Observed clearance-4 below threshold.",
+            "Shifted X-3 Å away from patch.",
+        ]
+        for text in rejected_prose:
+            with self.subTest(rejected=text):
+                with self.assertRaises(SchemaInvalid):
+                    v621_metrics._render(text, [])
+
+
+class GenericSubagentRejectionEscalationTests(unittest.TestCase):
+    """Verify ANY delegated subagent hitting repeated structural rejections escalates to Lead / main agent."""
+
+    def test_repeated_rejections_across_categories_escalate_to_lead_and_partial_handoff(self):
+        from gx_core.p0 import v62_lead, v62_reports
+        from gx_core.p0 import terminal_products as tp
+
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = Path(tmp) / "escalate.db"
+            conn = store.open_store(db_path)
+            try:
+                assets = ArtifactService(conn)
+                rid = "gxr_escalate"
+                with store.transaction(conn) as tx:
+                    lead_tid, lead_ctx = _seed_base_run(
+                        tx,
+                        rid,
+                        inputs_doc={"inputs": {"evidence_policy": "gx.evidence/6.2.4"}, "files": []},
+                    )
+                    _put_json_artifact(
+                        tx, assets, rid, "gxa_sub_out1", "gx_candidate_cohort", "cohort.json", {"ok": True}
+                    )
+                    out_ref = "gxa_sub_out1"
+                    _put_json_artifact(
+                        tx, assets, rid, "gxa_dec_sub", "research_decision", "dec_sub.json", {"mode": "amend"}
+                    )
+                    tx.execute(
+                        "INSERT INTO v6_graph_versions(run_id,version,sha256,parent_sha,graph_json,decision_ref) "
+                        "VALUES(?,1,'sha_gv1',NULL,'{}','gxa_dec_sub')",
+                        (rid,),
+                    )
+                    for idx, (mid, branch_id, tid, category) in enumerate(
+                        [
+                            ("mod_rep_esc", "br_rep_esc", "gxt_sub_rep", "module_report_structure"),
+                            ("mod_prod_esc", "br_prod_esc", "gxt_sub_prod", "product_structure"),
+                        ],
+                        start=1,
+                    ):
+                        bref = "gxb_r2_1"
+                        tx.execute(
+                            "INSERT INTO v6_branches(branch_id,run_id,decision_ref,spec_json,status) "
+                            "VALUES(?,?,'gxa_dec_sub','{}','OPEN')",
+                            (branch_id, rid),
+                        )
+                        tx.execute(
+                            "INSERT INTO v62_modules(module_instance_id,run_id,scope,branch_id,module_id,module_version,goal_version,round,focus,expected_delivery,status,parent_task_id,parent_context_ref,open_key,request_sha256,receipt_json,grant_json,budget_ref,budget_json,snapshot_json,wake_json) "
+                            "VALUES(?,?,?,?,'ad_hoc','1',1,1,'focus','delivery','OPEN',?,?,?,?,'{}','{\"tools\":[\"gx_submit_module_report\"]}',?,'{}','{}','[]')",
+                            (mid, rid, f"module:{mid}", branch_id, lead_tid, lead_ctx, f"open-{mid}", f"req_{mid}", bref),
+                        )
+                        tx.execute(
+                            "INSERT INTO tasks(task_id,run_id,kind,role,status,attempt,max_attempts,created_at,updated_at) "
+                            "VALUES(?,?,'decide_revision','executor','BLOCKED',3,3,'2026-11-30T00:00:00Z','2026-11-30T00:00:00Z')",
+                            (tid, rid),
+                        )
+                        tx.execute(
+                            "INSERT INTO v6_decision_tasks(task_id,run_id,scope,context_ref,goal_version,base_json,visible_refs_json,event_key) "
+                            "VALUES(?,?,?,?,1,'{}','[]',?)",
+                            (tid, rid, f"module:{mid}", lead_ctx, f"evk_{mid}"),
+                        )
+                        tx.execute(
+                            "INSERT INTO v6_nodes(node_id,run_id,branch_id,version,decision_ref,spec_json,operation_key,status,job_id,result_ref,exec_key) "
+                            "VALUES(?,?,?,1,'gxa_dec_sub','{}',?,'SUCCEEDED',NULL,?,?)",
+                            (f"node_{idx}", rid, branch_id, f"op_{idx}", out_ref, f"ex_{idx}"),
+                        )
+                        thr = f"thr_{mid}"
+                        tx.execute(
+                            "INSERT INTO p0_roots(root_key,run_id,task_id,attempt,cwd,role,model,effort,brief,state,thread_id,provider,pool_id,seat_category) "
+                            "VALUES(?,?,?,3,?,'executor','k3.1-pro','max','brief','bound',?,'kimi','kimi','compute_design')",
+                            (f"rk_{mid}", rid, tid, f"/tmp/sub/{mid}", thr),
+                        )
+                        tx.execute(
+                            "INSERT INTO p0_root_terminals(thread_id,turn_id,call_id,reason,recorded_at) "
+                            "VALUES(?,'turn_1','call_2','GX_REPAIR_LIMIT','2026-11-30T00:01:00Z')",
+                            (thr,),
+                        )
+                        for fail_n in (1, 2):
+                            resp = {
+                                "error": f"Schema error {fail_n} on {category}",
+                                "code": "SCHEMA_INVALID",
+                                "category": category,
+                                "pointer": "/findings/0/text" if category == "module_report_structure" else "/ops/0",
+                                "failure_count": fail_n,
+                                "max_failures": 2,
+                                "terminal": fail_n == 2,
+                                **({"task_status": "BLOCKED"} if fail_n == 2 else {}),
+                            }
+                            tx.execute(
+                                "INSERT INTO p0_product_repairs(thread_id,call_id,turn_id,request_sha,category,contract_digest,response_json,recorded_at) "
+                                "VALUES(?,?,'turn_1',?,?,'dig',?,'2026-11-30T00:01:00Z')",
+                                (thr, f"call_{fail_n}", f"sha_{mid}_{fail_n}", category, json.dumps(resp)),
+                            )
+
+                # 1) exhausted_report_repairs fires for BOTH module_report_structure and product_structure
+                t_rep = dict(conn.execute("SELECT * FROM tasks WHERE task_id='gxt_sub_rep'").fetchone())
+                t_prod = dict(conn.execute("SELECT * FROM tasks WHERE task_id='gxt_sub_prod'").fetchone())
+                r_rep = v62_reports.exhausted_report_repairs(conn, t_rep)
+                r_prod = v62_reports.exhausted_report_repairs(conn, t_prod)
+                self.assertIn("report", (r_rep or "").lower())
+                self.assertIn("product_structure", (r_prod or "").lower())
+
+                # 2) subagent_rejection_escalations exposes BOTH modules to Lead & main agent
+                escalations = v62_reports.subagent_rejection_escalations(conn, rid)
+                self.assertEqual(len(escalations), 2)
+                by_mid = {e["module_instance_id"]: e for e in escalations}
+                self.assertEqual(by_mid["mod_rep_esc"]["categories"], ["module_report_structure"])
+                self.assertEqual(by_mid["mod_prod_esc"]["categories"], ["product_structure"])
+                self.assertEqual(by_mid["mod_prod_esc"]["completed_result_refs"], [out_ref])
+                self.assertEqual(by_mid["mod_prod_esc"]["escalated_to"], "run_lead")
+
+                # 3) _early_reason wakes Lead even when wake_json is empty if rejection_escalation is present
+                mod_prod = dict(conn.execute("SELECT * FROM v62_modules WHERE module_instance_id='mod_prod_esc'").fetchone())
+                wake_reason = v62_reports._early_reason(
+                    mod_prod,
+                    {"status": "PARTIAL", "findings": [], "gaps": [], "partial_handoff": {"rejection_escalation": {"escalated_to": "run_lead"}}},
+                )
+                self.assertEqual(wake_reason, "subagent_rejection_escalation")
+
+                # 4) Lead brief receives subagent_rejection_escalations cleanly
+                brief = {"run_id": rid, "scope": "run", "evidence_refs": []}
+                v62_lead.attach_reports(conn, brief, cursor=100, policy={"report_bytes": 4096, "brief_bytes": 16384})
+                self.assertIn("subagent_rejection_escalations", brief)
+                self.assertEqual(len(brief["subagent_rejection_escalations"]), 2)
+                self.assertIsNotNone(tp.TerminalProducts)
+            finally:
+                conn.close()
+
+
 if __name__ == "__main__":
     unittest.main()

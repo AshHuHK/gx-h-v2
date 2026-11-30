@@ -156,6 +156,56 @@ class TerminalProducts:
                 response["task_status"] = TeamService(self.conn).recover_failed_attempt(
                     task_id=binding["task_id"], lease_ref=binding["lease_id"], reason=reason)
                 self.record(thread, turn, call, "GX_REPAIR_LIMIT")
+                # Generic rule: whenever ANY delegated subagent / module repeatedly hits structural rejection,
+                # record an auditable escalation so the Run Lead / main agent can inspect, verify, and decide.
+                mod_row = self.conn.execute(
+                    "SELECT m.module_instance_id, m.scope, m.branch_id, m.open_key "
+                    "FROM v6_decision_tasks d JOIN v62_modules m USING(run_id, scope) "
+                    "WHERE d.run_id=? AND d.task_id=? LIMIT 1",
+                    (self.roots.run_id, binding["task_id"]),
+                ).fetchone()
+                if mod_row is not None:
+                    completed_refs = sorted({
+                        row["result_ref"]
+                        for row in self.conn.execute(
+                            "SELECT result_ref FROM v6_nodes WHERE run_id=? AND branch_id=? "
+                            "AND status IN ('SUCCEEDED','REUSED') AND result_ref IS NOT NULL",
+                            (self.roots.run_id, mod_row["branch_id"]),
+                        ).fetchall()
+                        if row["result_ref"]
+                    })
+                    esc_payload = {
+                        "module_instance_id": mod_row["module_instance_id"],
+                        "module_scope": mod_row["scope"],
+                        "open_key": mod_row["open_key"],
+                        "task_id": binding["task_id"],
+                        "attempt": binding["attempt"],
+                        "thread_id": thread,
+                        "turn_id": turn,
+                        "call_id": call,
+                        "category": category,
+                        "code": response["code"],
+                        "pointer": response["pointer"],
+                        "error": response["error"],
+                        "failure_count": count,
+                        "max_failures": self.limit,
+                        "task_status": response["task_status"],
+                        "completed_result_refs": completed_refs,
+                        "escalated_to": "run_lead",
+                        "decision_required_from": ["run_lead", "main_agent"],
+                    }
+                    store.append_event(
+                        self.conn,
+                        run_id=self.roots.run_id,
+                        kind="v62.subagent.rejection_escalated",
+                        actor="TerminalProducts",
+                        subject_kind="module",
+                        subject_id=mod_row["module_instance_id"],
+                        reason=reason,
+                        payload=esc_payload,
+                        evidence_level="EXECUTION_OBSERVED",
+                    )
+                    response["escalated_to_lead"] = True
             encoded = ids.canonical_json(response)
             if category == "module_report_structure":
                 # All native Goal tools share this immutable call-ID registry. A refused report

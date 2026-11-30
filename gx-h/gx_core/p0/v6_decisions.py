@@ -78,6 +78,7 @@ class Prepared:
     selected_receipts: dict | None
     observed_close_prompt: bool | None = None
     quantity_progress: tuple | None = None
+    governing_adoptions: tuple = ()
 
 
 def authority(conn, *, run_id, task_id, lease_id, thread_id, turn_id):
@@ -140,20 +141,35 @@ def _visible(conn, task, lease_id, thread_id, turn_id, decision):
     refs = set(json.loads(task["visible_refs_json"]))
     refs.update(v6_claims.evaluation_refs(conn, rid, tid, lease_id, thread_id, turn_id))
     claim_refs = {ref for op in decision["ops"] for ref in op.get("claim_refs", [])}
-    cited = set(decision["evidence_refs"]) | claim_refs
+    adopt_items = decision.get("adopt_governing_versions") or ()
+    adopt_refs = {
+        item["artifact_ref"]
+        for item in adopt_items
+        if isinstance(item, dict) and isinstance(item.get("artifact_ref"), str)
+    }
+    cited = set(decision["evidence_refs"]) | claim_refs | adopt_refs
     staged = set(v6_claims.staged_refs(conn, rid, tid, lease_id, context, cited))
     denied = cited - refs - staged
     if denied:
         from . import v62_sources
         # Evidence-tool records and exact method cards are citeable only as decision references.
-        missing_citations = denied.intersection(decision["evidence_refs"])
-        denied_citations = missing_citations - v62_sources.decision_citations(
-            conn, task, lease_id, thread_id, turn_id, missing_citations)
+        missing_citations = denied.intersection(set(decision["evidence_refs"]) | adopt_refs)
+        scoped_citations = (
+            v62_sources.decision_citations(conn, task, lease_id, thread_id, turn_id, missing_citations)
+            if missing_citations
+            else set()
+        )
+        denied_citations = missing_citations - scoped_citations
         for index, ref in enumerate(decision["evidence_refs"]):
             if ref in denied_citations:
                 raise ScopeDenied("The decision cites evidence outside its frozen context and scoped tool receipts. "
                                   "Use an evidence reference here. A delivered source#row key belongs in metric_refs.",
                                   details={"field": f"evidence_refs[{index}]"})
+        for index, item in enumerate(adopt_items):
+            ref = item.get("artifact_ref") if isinstance(item, dict) else None
+            if ref in denied_citations:
+                raise ScopeDenied("The decision adopts a governing artifact outside its frozen context and scoped tool receipts.",
+                                  details={"field": f"adopt_governing_versions[{index}].artifact_ref"})
         for op_index, op in enumerate(decision["ops"]):
             for index, ref in enumerate(op.get("claim_refs", [])):
                 if ref in denied:
@@ -164,6 +180,141 @@ def _visible(conn, task, lease_id, thread_id, turn_id, decision):
         if not v6_claims.read_revision(conn, rid, ref):
             raise SchemaInvalid("A close_run claim reference must identify an adopted or staged claim")
     return refs
+
+
+def _prepare_governing_adoptions(conn, *, run_id, task, module, decision, aliases):
+    """Validate and resolve explicit governing version adoptions, rejecting conflicting active versions fail-closed."""
+    from . import seat_routing
+
+    items = decision.get("adopt_governing_versions") or ()
+    if not items:
+        return ()
+    if module is not None:
+        default_branch = seat_routing.normalize_branch_id(module["branch_id"])
+    elif task["scope"].startswith("branch:"):
+        default_branch = seat_routing.normalize_branch_id(task["scope"])
+    else:
+        default_branch = "run"
+
+    assets = ArtifactService(conn)
+    seen_by_key = {}
+    for idx, item in enumerate(items):
+        if not isinstance(item, dict):
+            raise SchemaInvalid(
+                "Each adopt_governing_versions entry must be an object",
+                details={"field": f"adopt_governing_versions[{idx}]"},
+            )
+        role = item.get("role")
+        artifact_ref = item.get("artifact_ref")
+        if role not in ("target_spec", "evaluation_criteria"):
+            raise SchemaInvalid(
+                f"Unsupported governing adoption role {role!r}; expected 'target_spec' or 'evaluation_criteria'",
+                details={"field": f"adopt_governing_versions[{idx}].role", "role": role},
+            )
+        if not isinstance(artifact_ref, str) or not artifact_ref.strip():
+            raise SchemaInvalid(
+                "adopt_governing_versions artifact_ref must be a nonempty string",
+                details={"field": f"adopt_governing_versions[{idx}].artifact_ref"},
+            )
+        raw_branch = item.get("branch")
+        if raw_branch is not None:
+            if not isinstance(raw_branch, str) or not raw_branch.strip():
+                raise SchemaInvalid(
+                    "adopt_governing_versions branch must be a nonempty string when supplied",
+                    details={"field": f"adopt_governing_versions[{idx}].branch"},
+                )
+            if raw_branch.startswith("local:"):
+                if raw_branch not in (aliases or {}):
+                    raise SchemaInvalid(
+                        f"Unknown local branch alias {raw_branch!r} in adopt_governing_versions[{idx}]",
+                        details={
+                            "field": f"adopt_governing_versions[{idx}].branch",
+                            "reason": "unknown_branch_alias",
+                            "branch": raw_branch,
+                        },
+                    )
+                resolved_branch = aliases[raw_branch]
+            else:
+                resolved_branch = raw_branch
+            norm_branch = seat_routing.normalize_branch_id(resolved_branch)
+        else:
+            norm_branch = default_branch
+
+        if task["scope"] != "run" and norm_branch != default_branch:
+            raise ScopeDenied(
+                "A delegated scope may only adopt governing versions for its own branch",
+                details={
+                    "field": f"adopt_governing_versions[{idx}].branch",
+                    "branch_id": norm_branch,
+                    "allowed_branch": default_branch,
+                },
+            )
+
+        art_row = conn.execute(
+            "SELECT sha256 FROM artifacts WHERE artifact_ref=? AND (run_id=? OR run_id IS NULL)",
+            (artifact_ref, run_id),
+        ).fetchone()
+        if art_row is None or not art_row["sha256"]:
+            raise SchemaInvalid(
+                f"Governing artifact {artifact_ref!r} does not exist in run {run_id}",
+                details={
+                    "field": f"adopt_governing_versions[{idx}].artifact_ref",
+                    "reason": "unknown_governing_artifact",
+                    "artifact_ref": artifact_ref,
+                },
+            )
+        sha256 = art_row["sha256"]
+
+        classified = seat_routing.classify_governing_artifact_role(conn, run_id, artifact_ref, assets=assets)
+        embedded_criteria = False
+        if classified != role:
+            if (
+                role == "evaluation_criteria"
+                and classified == "target_spec"
+                and seat_routing.has_embedded_evaluation_criteria(conn, run_id, artifact_ref, assets=assets)
+            ):
+                embedded_criteria = True
+            else:
+                raise SchemaInvalid(
+                    f"Artifact {artifact_ref!r} (classified as {classified!r}) does not match declared governing role {role!r}",
+                    details={
+                        "field": f"adopt_governing_versions[{idx}]",
+                        "reason": "governing_role_mismatch",
+                        "declared_role": role,
+                        "classified_role": classified,
+                        "artifact_ref": artifact_ref,
+                    },
+                )
+
+        key = (norm_branch, role)
+        if key in seen_by_key:
+            prev = seen_by_key[key]
+            if (prev["artifact_ref"], prev["artifact_sha256"]) != (artifact_ref, sha256):
+                raise SchemaInvalid(
+                    f"Conflicting governing version adoption for branch {norm_branch!r} and role {role!r}: "
+                    f"{prev['artifact_ref']} vs {artifact_ref}",
+                    details={
+                        "reason": "conflicting_governing_version_adoption",
+                        "field": f"adopt_governing_versions[{idx}]",
+                        "branch_id": norm_branch,
+                        "role": role,
+                        "artifact_refs": [prev["artifact_ref"], artifact_ref],
+                        "artifact_sha256s": [prev["artifact_sha256"], sha256],
+                    },
+                )
+            continue
+
+        entry = {
+            "branch_id": norm_branch,
+            "artifact_role": role,
+            "artifact_ref": artifact_ref,
+            "artifact_sha256": sha256,
+        }
+        if embedded_criteria:
+            entry["embedded_in_target_spec"] = True
+        seen_by_key[key] = entry
+
+    return tuple(seen_by_key.values())
 
 
 def _check_bans(conn, run_id, ops):
@@ -349,6 +500,9 @@ def prepare(conn, *, run_id, task_id, lease_id, thread_id, turn_id, call_id, dec
     module_jobs = [] if module is not None else None
     graph, ops, aliases, watches = v6_graph.compile_graph(conn, request, previous, refs,
                                                          allowed, module=module, module_jobs=module_jobs)
+    governing_adoptions = _prepare_governing_adoptions(
+        conn, run_id=run_id, task=task, module=module, decision=decision, aliases=aliases
+    )
     costs = v62_graph.job_demand(conn, run_id, module_jobs) if module_jobs else {}
     dependencies = v62_graph.dependency_pins(conn, run_id, ops) if module is not None else {}
     if costs:
@@ -377,7 +531,7 @@ def prepare(conn, *, run_id, task_id, lease_id, thread_id, turn_id, call_id, dec
         quantity_progress = pi_quantities.prepare(conn, task, metrics)
     return Prepared(request, thread_id, turn_id, call_id, manifest, ids.canonical_json(graph), result, ops,
                     aliases, watches, funding, terms, config_pin, cap_pins, costs, dependencies, inventory,
-                    comparison, selected, observed_prompt, quantity_progress)
+                    comparison, selected, observed_prompt, quantity_progress, governing_adoptions)
 
 
 def _revoke(conn, run_id, where, key):
@@ -696,84 +850,28 @@ def _record_decision_handoffs_and_versions(
                     detail={"mode": "maintain"},
                 )
 
-    # Persist branch-adopted governing versions (TargetSpec / CandidateCohort / EvaluationCriteria).
-    branch_op_refs = {}
-    touched_branches = []
-    for item in plan.resolved_ops:
-        spec = item.get("spec") or {}
-        op = spec.get("op")
-        branch = spec.get("branch")
-        if branch and op in ("open_branch", "revise_branch", "add_node"):
-            nb = seat_routing.normalize_branch_id(branch)
-            if nb not in touched_branches:
-                touched_branches.append(nb)
-            for inp in spec.get("inputs") or ():
-                if isinstance(inp, str) and inp:
-                    branch_op_refs.setdefault(nb, []).append(inp)
-
-    if module is not None:
-        governing_branch = seat_routing.normalize_branch_id(module["branch_id"])
-    elif task["scope"].startswith("branch:"):
-        governing_branch = seat_routing.normalize_branch_id(task["scope"])
-    else:
-        governing_branch = "run"
-
-    if governing_branch != "run":
-        combined = [*decision_refs, *branch_op_refs.get(governing_branch, ())]
-        if combined:
-            seat_routing.record_branch_adopted_versions(
-                conn,
-                run_id,
-                branch_id=governing_branch,
-                decision_ref=decision_ref,
-                event_id=event_id,
-                artifact_refs=combined,
-            )
-        for nb, op_refs in branch_op_refs.items():
-            if nb != governing_branch and op_refs:
-                seat_routing.record_branch_adopted_versions(
-                    conn,
-                    run_id,
-                    branch_id=nb,
-                    decision_ref=decision_ref,
-                    event_id=event_id,
-                    artifact_refs=op_refs,
-                )
-    else:
-        for nb in touched_branches:
-            per_branch = list(branch_op_refs.get(nb, ()))
-            if len(touched_branches) == 1:
-                per_branch = [*decision_refs, *per_branch]
-            if per_branch:
-                seat_routing.record_branch_adopted_versions(
-                    conn,
-                    run_id,
-                    branch_id=nb,
-                    decision_ref=decision_ref,
-                    event_id=event_id,
-                    artifact_refs=per_branch,
-                )
-        if len(touched_branches) <= 1 and decision_refs:
-            seat_routing.record_branch_adopted_versions(
-                conn,
-                run_id,
-                branch_id="run",
-                decision_ref=decision_ref,
-                event_id=event_id,
-                artifact_refs=decision_refs,
-            )
-        elif len(touched_branches) > 1 and decision_refs:
-            branch_specific = {r for refs in branch_op_refs.values() for r in refs}
-            run_level_refs = [r for r in decision_refs if r not in branch_specific]
-            if run_level_refs:
-                seat_routing.record_branch_adopted_versions(
-                    conn,
-                    run_id,
-                    branch_id="run",
-                    decision_ref=decision_ref,
-                    event_id=event_id,
-                    artifact_refs=run_level_refs,
-                )
+    # Persist ONLY explicitly declared governing version adoptions (adopt_governing_versions).
+    # Ordinary evidence_refs citations for comparison/discussion and add_node inputs NEVER mutate
+    # p0_branch_adopted_versions implicitly.
+    explicit_adoptions = getattr(plan, "governing_adoptions", None)
+    if not explicit_adoptions and decision.get("adopt_governing_versions"):
+        explicit_adoptions = _prepare_governing_adoptions(
+            conn,
+            run_id=run_id,
+            task=task,
+            module=module,
+            decision=decision,
+            aliases=getattr(plan, "aliases", None) or {},
+        )
+    if explicit_adoptions:
+        seat_routing.record_explicit_governing_adoptions(
+            conn,
+            run_id,
+            decision_ref=decision_ref,
+            event_id=event_id,
+            actor=plan.thread_id,
+            adoptions=explicit_adoptions,
+        )
 
 
 def commit(conn, plan):
@@ -914,6 +1012,8 @@ def commit(conn, plan):
             from . import v623_comparison
             receipt.update(v623_comparison.adopt(conn, request, task, decision_ref, plan.resolved_ops,
                                                  receipt["event_id"], registered=plan.comparison_registration))
+        if plan.governing_adoptions:
+            receipt["adopted_governing_versions"] = [dict(entry) for entry in plan.governing_adoptions]
         conn.execute("""INSERT INTO v6_decisions(decision_ref,run_id,task_id,context_ref,lease_id,thread_id,
             turn_id,call_id,request_json,receipt_json) VALUES(?,?,?,?,?,?,?,?,?,?)""",
             (decision_ref, run_id, task_id, task["context_ref"], lease_id, plan.thread_id, plan.turn_id,

@@ -10,6 +10,10 @@ from ..errors import BudgetExceeded, SchemaInvalid, ScopeDenied
 from . import harness_policy, v6_routes
 
 
+ADOPT_GOVERNING_SCHEMA = v6_routes.ADOPT_GOVERNING_SCHEMA
+with_governing_adoption = v6_routes.with_governing_adoption
+
+
 def decision_schema():
     return contracts.native_goal_tool_spec("gx_decide_revision")["inputSchema"]["properties"]["decision"]
 
@@ -93,7 +97,7 @@ def validate_body(decision, *, measurement_branch=None, lead_routes=False, reint
         json.dumps(decision, allow_nan=False)
     except (TypeError, ValueError, OverflowError) as exc:
         raise SchemaInvalid("Expected finite JSON decision values") from exc
-    body = decision_schema()
+    body = with_governing_adoption(decision_schema())
     if lead_routes:
         body = v6_routes.with_operations(body, reinterpretation=reinterpretation)
     _shape(decision, body, measurement_branch=measurement_branch)

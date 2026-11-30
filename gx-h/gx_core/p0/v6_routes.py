@@ -15,11 +15,37 @@ OPERATIONS = {"open_intent", "bind_intent", "resolve_intent", "converge_intent",
 TEXT = {"type": "string", "minLength": 1}
 LIST = {"type": "array", "items": TEXT, "uniqueItems": True, "minItems": 1}
 REVISION = {"type": "integer", "minimum": 1}
+ADOPT_GOVERNING_SCHEMA = {
+    "type": "array",
+    "description": (
+        "Explicitly adopt or switch the active governing TargetSpec or EvaluationCriteria version for a branch "
+        "(or 'run'). Ordinary evidence_refs citations for comparison or discussion never change active governing versions."
+    ),
+    "items": {
+        "type": "object",
+        "additionalProperties": False,
+        "required": ["role", "artifact_ref"],
+        "properties": {
+            "role": {"type": "string", "enum": ["target_spec", "evaluation_criteria"]},
+            "artifact_ref": {"type": "string", "minLength": 1},
+            "branch": {"type": "string", "minLength": 1},
+        },
+    },
+}
+
+
+def with_governing_adoption(body):
+    """Return a copy of a decision body schema extended dynamically with adopt_governing_versions."""
+    extended = deepcopy(body)
+    props = extended.setdefault("properties", {})
+    if "adopt_governing_versions" not in props:
+        props["adopt_governing_versions"] = deepcopy(ADOPT_GOVERNING_SCHEMA)
+    return extended
 
 
 def with_operations(body, *, reinterpretation=False):
     """Extend only a newly pinned Run Lead's private copy of the decision schema."""
-    body = deepcopy(body)
+    body = with_governing_adoption(body)
     props = body["properties"]
     variants = props["ops"]["items"]["oneOf"]
     specifications = [

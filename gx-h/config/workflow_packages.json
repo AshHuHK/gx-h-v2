@@ -209,6 +209,26 @@
       "sha256": "9e1e30a1d83b4740d9a6439649a8dec4bf6517861166ec20b833abddb18ee7dd"
     },
     {
+      "path": "org.gx.knowledge.macrocycle-design-playbook/1.2.0",
+      "sha256": "b2fb58856405aa5526874817bdf34b62f0e34b567fa1c692433d04e144f63225"
+    },
+    {
+      "path": "org.gx.macrocycle-boltzgen/1.2.0",
+      "sha256": "5598385eb03585d76dc67aa170b13a928b20cb33fcfabbe940df4bcb044cf19b"
+    },
+    {
+      "path": "org.gx.macrocycle-stage1-filter/1.2.0",
+      "sha256": "3973dff5146a1618e031af6542053adfb8b9a6fc6f9c0a13f415b56e2e9ecc31"
+    },
+    {
+      "path": "org.gx.macrocycle-target-prep/1.2.0",
+      "sha256": "14327b13c7c6d9c6f1f90fd4ebba344d6257244aa9a427ebf903ff68a102ead7"
+    },
+    {
+      "path": "org.gx.macrocycle-cofold-eval/1.2.0",
+      "sha256": "f542a0af1ee7c2c0b0e22bd809dd250522a0b722ec7161735b539a891cc353a5"
+    },
+    {
       "path": "org.gx.enzyme-ezhit/1.0.0",
       "sha256": "c168f7495c105b5ffebc110b69dd1a6832d5c1bdaee3b16d7808e1d74b5382f5"
     },
@@ -348,6 +368,18 @@
       ]
     },
     "macrocycle_design": {
+      "org.gx.macrocycle-target-prep@1.2.0": [
+        "macrocycle-target-prep@3"
+      ],
+      "org.gx.macrocycle-boltzgen@1.2.0": [
+        "macrocycle-boltzgen-generate@3"
+      ],
+      "org.gx.macrocycle-stage1-filter@1.2.0": [
+        "macrocycle-stage1-filter@3"
+      ],
+      "org.gx.macrocycle-cofold-eval@1.2.0": [
+        "macrocycle-boltz2-cofold-eval@3"
+      ],
       "org.gx.macrocycle-target-prep@1.1.0": [
         "macrocycle-target-prep@2"
       ],

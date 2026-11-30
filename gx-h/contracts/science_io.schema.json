@@ -914,6 +914,317 @@
         },
         "limitations": {"type": "string"}
       }
+    },
+    "chemical_geometry_checks": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "oxt_absent_at_c_terminus",
+        "ca_c_n_angle_deg",
+        "c_n_ca_angle_deg",
+        "o_c_n_angle_deg",
+        "closing_ca_distance_angstrom",
+        "angles_valid",
+        "passed",
+        "issues"
+      ],
+      "description": "Chemical bonding geometry sanity checks on a head-to-tail closing peptide bond (C-terminal OXT absence, closing amide bond angles, and closing CA-CA collapse check).",
+      "properties": {
+        "oxt_absent_at_c_terminus": {"type": ["boolean", "null"]},
+        "ca_c_n_angle_deg": {"type": ["number", "null"]},
+        "c_n_ca_angle_deg": {"type": ["number", "null"]},
+        "o_c_n_angle_deg": {"type": ["number", "null"]},
+        "closing_ca_distance_angstrom": {"type": ["number", "null"]},
+        "angles_valid": {"type": ["boolean", "null"]},
+        "passed": {"type": "boolean"},
+        "issues": {"type": "array", "items": {"type": "string"}}
+      }
+    },
+    "evaluation_lineage": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "evaluation_id",
+        "stage",
+        "canonical_entity_key",
+        "member_id",
+        "input_structure_sha256",
+        "target_spec_sha256"
+      ],
+      "description": "Per-evaluation cryptographic lineage binding a unique evaluation_id to its stage, canonical entity, cohort member, input structure, TargetSpec, optional parent cohort, optional EvaluationCriteria, and raw vs GX-annotated structure digests.",
+      "properties": {
+        "evaluation_id": {"type": "string", "minLength": 1, "maxLength": 128},
+        "stage": {"enum": ["generation", "stage1_filter", "stage2_cofold"]},
+        "canonical_entity_key": {"type": "string", "minLength": 1},
+        "member_id": {"type": "string", "minLength": 1, "maxLength": 128},
+        "input_structure_sha256": {"$ref": "#/$defs/sha256"},
+        "target_spec_sha256": {"$ref": "#/$defs/sha256"},
+        "parent_cohort_artifact_ref": {"type": ["string", "null"]},
+        "parent_cohort_sha256": {"type": ["string", "null"], "pattern": "^[0-9a-f]{64}$"},
+        "evaluation_criteria_sha256": {"type": ["string", "null"], "pattern": "^[0-9a-f]{64}$"},
+        "raw_structure_sha256": {"type": ["string", "null"], "pattern": "^[0-9a-f]{64}$"},
+        "annotated_structure_sha256": {"type": ["string", "null"], "pattern": "^[0-9a-f]{64}$"}
+      }
+    },
+    "topology_evidence_v3": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "input_closure_requirement",
+        "raw_model_connectivity",
+        "gx_added_annotation",
+        "coordinate_measured_closure"
+      ],
+      "description": "Version 3 four-source covalent topology provenance preventing cross-stage _struct_conn laundering via raw/annotated SHA tracking, GX annotation markers, upstream inheritance, and chemical geometry sanity checks.",
+      "properties": {
+        "input_closure_requirement": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["chemistry", "cyclic_requested", "source"],
+          "properties": {
+            "chemistry": {"$ref": "#/$defs/chemistry"},
+            "cyclic_requested": {"type": "boolean"},
+            "source": {"type": "string", "minLength": 1},
+            "details": {"type": ["string", "null"]}
+          }
+        },
+        "raw_model_connectivity": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "present",
+            "declared_connections",
+            "connection_ids",
+            "inspected_before_gx_annotation",
+            "source_artifact"
+          ],
+          "properties": {
+            "present": {"type": "boolean"},
+            "declared_connections": {"type": "integer", "minimum": 0},
+            "connection_ids": {"type": "array", "items": {"type": "string"}},
+            "inspected_before_gx_annotation": {"type": "boolean"},
+            "source_artifact": {"type": "string", "minLength": 1},
+            "origin_stage": {"type": ["string", "null"]},
+            "origin_raw_model_connectivity": {"type": ["boolean", "null"]},
+            "raw_structure_sha256": {"type": ["string", "null"], "pattern": "^[0-9a-f]{64}$"},
+            "annotated_structure_sha256": {"type": ["string", "null"], "pattern": "^[0-9a-f]{64}$"},
+            "inherited_from_upstream_cohort": {"type": "boolean"},
+            "input_file_had_gx_annotation": {"type": "boolean"},
+            "gx_annotated_connection_ids": {"type": "array", "items": {"type": "string"}}
+          }
+        },
+        "gx_added_annotation": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["appended", "counts_as_independent_evidence", "reason"],
+          "properties": {
+            "appended": {"type": "boolean"},
+            "counts_as_independent_evidence": {"const": false},
+            "reason": {"type": "string"},
+            "origin_stage": {"type": ["string", "null"]},
+            "annotation_marker": {"type": ["string", "null"]}
+          }
+        },
+        "coordinate_measured_closure": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["atom_pair", "raw_bond_length_angstrom", "accepted_range_angstrom", "in_range"],
+          "properties": {
+            "atom_pair": {"type": ["string", "null"]},
+            "raw_bond_length_angstrom": {"type": ["number", "null"]},
+            "accepted_range_angstrom": {
+              "type": ["array", "null"],
+              "minItems": 2,
+              "maxItems": 2,
+              "items": {"type": "number"}
+            },
+            "in_range": {"type": "boolean"},
+            "chemical_geometry_checks": {"$ref": "#/$defs/chemical_geometry_checks"}
+          }
+        }
+      }
+    },
+    "CandidateCohortV3": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["schema", "cohort_id", "target_id", "candidates"],
+      "description": "Version 3 CandidateCohort adding per-evaluation evaluation_id and evaluation_lineage, anti-laundering topology_evidence_v3 with chemical_geometry_checks, and all v2 orthogonal verdicts, mapping_denominators, and raw unrounded measurements.",
+      "properties": {
+        "schema": {"const": "gx.candidate_cohort/3"},
+        "cohort_id": {"type": "string", "minLength": 1, "maxLength": 128},
+        "target_id": {"type": "string", "minLength": 1, "maxLength": 128},
+        "produced_by": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["capability", "env_id"],
+          "properties": {
+            "capability": {"type": "string", "minLength": 1},
+            "env_id": {"type": "string", "minLength": 1},
+            "model_identity": {
+              "type": "object",
+              "additionalProperties": {"type": ["string", "number", "boolean", "null"]}
+            },
+            "randomness": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["mode"],
+              "properties": {
+                "mode": {"enum": ["deterministic", "seeded", "unknown"]},
+                "seed": {"type": ["integer", "null"]}
+              }
+            }
+          }
+        },
+        "candidates": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "candidate_id",
+              "evaluation_id",
+              "chemistry",
+              "evaluation_lineage",
+              "topology_evidence",
+              "verdicts",
+              "mapping_denominators",
+              "raw_measurements"
+            ],
+            "properties": {
+              "candidate_id": {"type": "string", "minLength": 1, "maxLength": 128},
+              "evaluation_id": {"type": "string", "minLength": 1, "maxLength": 128},
+              "chemistry": {"$ref": "#/$defs/chemistry"},
+              "sequence": {"type": "string", "pattern": "^[A-Za-z]*$"},
+              "length": {"type": "integer", "minimum": 1},
+              "canonical_entity_key": {"type": "string", "minLength": 1},
+              "evaluation_lineage": {"$ref": "#/$defs/evaluation_lineage"},
+              "closure": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                  "declared_connections": {"type": "integer", "minimum": 0},
+                  "bond_length_angstrom": {"type": "number"},
+                  "bond_length_in_range": {"type": "boolean"},
+                  "accepted_range_angstrom": {
+                    "type": "array",
+                    "minItems": 2,
+                    "maxItems": 2,
+                    "items": {"type": "number"}
+                  }
+                }
+              },
+              "topology_evidence": {"$ref": "#/$defs/topology_evidence_v3"},
+              "verdicts": {"$ref": "#/$defs/candidate_verdicts"},
+              "mapping_denominators": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["site_contact", "forbidden_clearance", "pose_alignment"],
+                "properties": {
+                  "site_contact": {"$ref": "#/$defs/mapping_denominator"},
+                  "forbidden_clearance": {"$ref": "#/$defs/mapping_denominator"},
+                  "pose_alignment": {"$ref": "#/$defs/mapping_denominator"}
+                }
+              },
+              "raw_measurements": {
+                "type": "object",
+                "description": "Unrounded finite floating-point measurements used directly for every threshold comparison.",
+                "additionalProperties": {"type": ["number", "null"]}
+              },
+              "structure": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                  "artifact_ref": {"type": "string", "minLength": 1},
+                  "format": {"enum": ["mmcif", "pdb", "mmcif_gz", "pdb_gz"]},
+                  "sha256": {"$ref": "#/$defs/sha256"}
+                }
+              },
+              "provenance_routes": {
+                "type": "array",
+                "items": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": ["stage", "capability"],
+                  "properties": {
+                    "stage": {
+                      "enum": ["generation", "sequence_design", "biophysical_filter",
+                               "fold_evaluation", "interface_evaluation", "dedup", "selection",
+                               "catalytic_geometry", "independent_recalculation"]
+                    },
+                    "capability": {"type": "string", "minLength": 1},
+                    "job_id": {"type": "string"},
+                    "input_candidate_id": {"type": "string"},
+                    "note": {"type": "string", "maxLength": 600}
+                  }
+                }
+              },
+              "scores": {
+                "type": "array",
+                "items": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": ["metric", "value", "capability"],
+                  "properties": {
+                    "metric": {"type": "string", "minLength": 1},
+                    "value": {"type": ["number", "null"]},
+                    "unit": {"type": "string"},
+                    "capability": {"type": "string", "minLength": 1},
+                    "higher_is_better": {"type": "boolean"},
+                    "scope": {
+                      "type": "object",
+                      "additionalProperties": {"type": ["string", "number", "boolean", "null"]}
+                    }
+                  }
+                }
+              },
+              "filters": {
+                "type": "array",
+                "items": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": ["filter", "passed", "capability"],
+                  "properties": {
+                    "filter": {"type": "string", "minLength": 1},
+                    "passed": {"type": "boolean"},
+                    "capability": {"type": "string", "minLength": 1},
+                    "measured": {"type": ["number", "string", "null"]},
+                    "threshold": {"type": ["number", "string", "null"]},
+                    "reason": {"type": "string", "maxLength": 600}
+                  }
+                }
+              }
+            }
+          }
+        },
+        "denominators": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "generated": {"type": "integer", "minimum": 0},
+            "distinct_entities": {"type": "integer", "minimum": 0},
+            "evaluated": {"type": "integer", "minimum": 0},
+            "passed": {"type": "integer", "minimum": 0},
+            "promotable": {"type": "integer", "minimum": 0},
+            "rejected": {"type": "integer", "minimum": 0},
+            "insufficient_evidence": {"type": "integer", "minimum": 0},
+            "interface_passed": {"type": "integer", "minimum": 0},
+            "stage_counts": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["stage", "entered", "survived"],
+                "properties": {
+                  "stage": {"type": "string", "minLength": 1},
+                  "entered": {"type": "integer", "minimum": 0},
+                  "survived": {"type": "integer", "minimum": 0}
+                }
+              }
+            }
+          }
+        },
+        "limitations": {"type": "string"}
+      }
     }
   },
   "oneOf": [
@@ -921,6 +1232,7 @@
     {"$ref": "#/$defs/CandidateCohort"},
     {"$ref": "#/$defs/TargetSpecV2"},
     {"$ref": "#/$defs/CandidateCohortV2"},
+    {"$ref": "#/$defs/CandidateCohortV3"},
     {"$ref": "#/$defs/EvaluationCriteria"}
   ]
 }

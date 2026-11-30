@@ -1,0 +1,54 @@
+{
+  "schema": "gx.portable_replay_bundle/1",
+  "run_id": "gxr_synthetic_v21_fixture",
+  "exported_at": "2026-11-30T05:06:41Z",
+  "db_sha256": "4275b1716f40772ebd2a7ae83542cd47955ace2a263643056a077489798a5184",
+  "artifact_count": 21,
+  "rollout_count": 2,
+  "rollouts": [
+    {
+      "thread_id": "thr_lead_gxr_synthetic_v21_fixture",
+      "pool_id": "kimi",
+      "rel_path": "rollouts/kimi/rollout-2026-thr_lead_gxr_synthetic_v21_fixture.jsonl",
+      "sha256": "6c195d301f5b0ed461ad042b0f44ab9448cacdb4c9a79527869a5d72e489b72f",
+      "redaction_hits": 0,
+      "lines_verified": 7
+    },
+    {
+      "thread_id": "thr_mod_gxr_synthetic_v21_fixture",
+      "pool_id": "oauth",
+      "rel_path": "rollouts/oauth/rollout-2026-thr_mod_gxr_synthetic_v21_fixture.jsonl",
+      "sha256": "c7c24de54e0f4d8a0e12c5944b784aba71992a72b0945e4d4455dcfcdaddb144",
+      "redaction_hits": 0,
+      "lines_verified": 6
+    }
+  ],
+  "redaction_applied": true,
+  "redaction_hits_count": 0,
+  "file_sha256s": {
+    "artifacts/gxr_synthetic_v21_fixture/inputs/6EQE.cif": "d64641c910c68cbaa5a357cd1c2ab75989206fefb503abf3188ef4bee789efe7",
+    "artifacts/gxr_synthetic_v21_fixture/inputs/decisions/dec_gxr_synthetic_v21_fixture.json": "d7546ce959e146067b140c40ec86d8c470d9f765a29b63b836f66cf92a8fd7f9",
+    "artifacts/gxr_synthetic_v21_fixture/inputs/manifests/gxj_gen_0008-inputs.json": "97c603f591f996b72855dca36a2a44002d12bcf3285983b446c02d20eb8da856",
+    "artifacts/gxr_synthetic_v21_fixture/inputs/manifests/gxj_prep_0002-inputs.json": "45d674261bfe86a5658f77512fa77996fdf39db503f82bb9d6ec35b24df1b4dd",
+    "artifacts/gxr_synthetic_v21_fixture/inputs/manifests/gxj_s1_0013-inputs.json": "9540d73dc55f0381e479c22d669e363afd46240c446cf6a11feb665e70353675",
+    "artifacts/gxr_synthetic_v21_fixture/inputs/manifests/gxj_s2_0018-inputs.json": "0fc4bc77e7e77adbe73dc6faffb3352eee837b6575ccdcf8123c601807dd3866",
+    "artifacts/gxr_synthetic_v21_fixture/inputs/reports/mod_gxr_synthetic_v21_fixture.json": "27cef233774724a2336e00f1e05a5ece5c9e29c0d9229003e6016c850011b670",
+    "artifacts/gxr_synthetic_v21_fixture/jobs/gxj_gen_0008/files/candidate-cohort.json": "88f6cf749221242a7ab9ddd447a820bc12bc6c9a4bee89f0d2355e55e47f862e",
+    "artifacts/gxr_synthetic_v21_fixture/jobs/gxj_gen_0008/files/structures/boltzgen-000.cif": "b6200f4e9ef7556d3abb40a075aaaa23d34ce40f32cc63f4b08b75c3bb80dd96",
+    "artifacts/gxr_synthetic_v21_fixture/jobs/gxj_gen_0008/files/upstream-run.log": "e0f6985d4daa1fb64ca6fada17e199f78b23073a48740dec65b82c57d0366f33",
+    "artifacts/gxr_synthetic_v21_fixture/jobs/gxj_prep_0002/files/evaluation-criteria.json": "54577115fa7ef450a31eab40f9edb3b221789f08738b6787233d948294135d65",
+    "artifacts/gxr_synthetic_v21_fixture/jobs/gxj_prep_0002/files/prepared-target.cif": "d64641c910c68cbaa5a357cd1c2ab75989206fefb503abf3188ef4bee789efe7",
+    "artifacts/gxr_synthetic_v21_fixture/jobs/gxj_prep_0002/files/residue-crosswalk.json": "4efe5be975a84ffce96f65d1b9070df5997b4c0ced267f9184cecf675f337eaf",
+    "artifacts/gxr_synthetic_v21_fixture/jobs/gxj_prep_0002/files/target-spec.json": "3cb79f9177420d1a234d949bf3697317fa12c068c2c3651b7bfe7ec2e0c7fd31",
+    "artifacts/gxr_synthetic_v21_fixture/jobs/gxj_s1_0013/files/candidate-cohort.json": "9aaf678ec92da6c728fd4eff0a8a637260507d14bdb3f2a4393c99b9309d623d",
+    "artifacts/gxr_synthetic_v21_fixture/jobs/gxj_s1_0013/files/passing-candidate.cif": "b6200f4e9ef7556d3abb40a075aaaa23d34ce40f32cc63f4b08b75c3bb80dd96",
+    "artifacts/gxr_synthetic_v21_fixture/jobs/gxj_s1_0013/files/stage1-qc.json": "d14a3138b5b728f5e608862487abe17648c0593828bfd02bc1474d879bb4a1d0",
+    "artifacts/gxr_synthetic_v21_fixture/jobs/gxj_s2_0018/files/candidate-cohort.json": "1dba12ee4b13ff0163bc5087fb952201a2b9f437e41157794d552fd7e2786c5c",
+    "artifacts/gxr_synthetic_v21_fixture/jobs/gxj_s2_0018/files/interface-metrics.json": "d0a26667703cd47ee2cb1c53f5d73d757a8734e2a166af85901f6ed5b0ddab4c",
+    "artifacts/gxr_synthetic_v21_fixture/jobs/gxj_s2_0018/files/refolded-complex.cif": "f14b2b889014b893a069637d28ca56c2940a56f857a0b2a723c190782a073a9c",
+    "artifacts/gxr_synthetic_v21_fixture/jobs/gxj_s2_0018/files/upstream-run.log": "f1d77c5ced1994881253909645daac8683b276b7fda7f0f0df0b55cba0acb36c",
+    "gx.db": "4275b1716f40772ebd2a7ae83542cd47955ace2a263643056a077489798a5184",
+    "rollouts/kimi/rollout-2026-thr_lead_gxr_synthetic_v21_fixture.jsonl": "6c195d301f5b0ed461ad042b0f44ab9448cacdb4c9a79527869a5d72e489b72f",
+    "rollouts/oauth/rollout-2026-thr_mod_gxr_synthetic_v21_fixture.jsonl": "c7c24de54e0f4d8a0e12c5944b784aba71992a72b0945e4d4455dcfcdaddb144"
+  }
+}

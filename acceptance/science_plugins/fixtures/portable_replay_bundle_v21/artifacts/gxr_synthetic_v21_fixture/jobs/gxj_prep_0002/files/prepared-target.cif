@@ -1,0 +1,25 @@
+data_target_only
+#
+loop_
+_atom_site.group_PDB
+_atom_site.id
+_atom_site.type_symbol
+_atom_site.label_atom_id
+_atom_site.label_alt_id
+_atom_site.label_comp_id
+_atom_site.label_asym_id
+_atom_site.label_seq_id
+_atom_site.pdbx_PDB_ins_code
+_atom_site.Cartn_x
+_atom_site.Cartn_y
+_atom_site.Cartn_z
+_atom_site.occupancy
+_atom_site.auth_seq_id
+_atom_site.auth_comp_id
+_atom_site.auth_asym_id
+_atom_site.pdbx_PDB_model_num
+ATOM 1 C CA . ALA A 1 ? -7.0 0.0 -3.2 1.00 10 ALA A 1
+ATOM 2 C CA . GLY A 2 ? -17.0 -5.0 -15.0 1.00 11 GLY A 1
+ATOM 3 C CA . VAL A 3 ? -14.0 5.0 -20.0 1.00 12 VAL A 1
+ATOM 4 C CA . SER A 4 ? 7.0 0.665 -12.0 1.00 160 SER A 1
+#

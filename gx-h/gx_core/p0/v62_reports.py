@@ -356,8 +356,23 @@ def _early_reason(module, bundle):
     return None
 
 
+def _sanitized_rejection_tuple(item):
+    """Project only sanitized structured rejection metadata — never raw error prose or unverified numbers."""
+    return {
+        "attempt_no": item["attempt_no"],
+        "rejection_category": item["rejection_category"],
+        "field_path": item["field_path"],
+        "rule_code": item["rule_code"],
+        "raw_attempt_receipt_ref": item["raw_attempt_receipt_ref"],
+        "failure_count": item["failure_count"],
+        "max_failures": item["max_failures"],
+        "task_status": item["task_status"],
+        "recorded_at": item["recorded_at"],
+    }
+
+
 def module_rejection_history(conn, run_id, *, task_id=None, module_instance_id=None):
-    """Collect structural rejection records from p0_product_repairs for a delegated subagent / module."""
+    """Collect sanitized structural rejection metadata from p0_product_repairs for a delegated subagent / module."""
     tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
     if not {"p0_product_repairs", "p0_roots", "v6_decision_tasks", "v62_modules"} <= tables:
         return []
@@ -370,7 +385,7 @@ def module_rejection_history(conn, run_id, *, task_id=None, module_instance_id=N
         clauses.append("m.module_instance_id = ?")
         params.append(module_instance_id)
     rows = conn.execute(
-        f"""SELECT m.module_instance_id, m.scope, m.open_key, m.status AS module_status,
+        f"""SELECT p.rowid AS repair_rowid, m.module_instance_id, m.scope, m.open_key, m.status AS module_status,
                    r.task_id, r.attempt, p.thread_id, p.turn_id, p.call_id,
                    p.category, p.response_json, p.recorded_at
             FROM p0_product_repairs p
@@ -387,19 +402,35 @@ def module_rejection_history(conn, run_id, *, task_id=None, module_instance_id=N
             resp = json.loads(row["response_json"]) if row["response_json"] else {}
         except Exception:
             resp = {}
+        if not isinstance(resp, dict):
+            resp = {}
+        field_path = resp.get("pointer")
+        if field_path is None:
+            field_path = resp.get("field")
+        if field_path is not None and not isinstance(field_path, str):
+            field_path = None
+        rule_code = resp.get("code")
+        if rule_code is not None and not isinstance(rule_code, str):
+            rule_code = None
+        receipt_ref = (
+            f"p0_product_repairs:{row['repair_rowid']}:{row['thread_id']}:{row['turn_id']}:{row['call_id']}"
+        )
         out.append({
+            "rowid": row["repair_rowid"],
             "module_instance_id": row["module_instance_id"],
             "open_key": row["open_key"],
             "module_status": row["module_status"],
             "task_id": row["task_id"],
             "attempt": row["attempt"],
+            "attempt_no": row["attempt"],
             "thread_id": row["thread_id"],
             "turn_id": row["turn_id"],
             "call_id": row["call_id"],
+            "raw_attempt_receipt_ref": receipt_ref,
             "category": row["category"],
-            "code": resp.get("code"),
-            "pointer": resp.get("pointer"),
-            "error": (str(resp.get("error") or ""))[:400],
+            "rejection_category": row["category"],
+            "field_path": field_path,
+            "rule_code": rule_code,
             "failure_count": resp.get("failure_count"),
             "max_failures": resp.get("max_failures"),
             "terminal": bool(resp.get("terminal")),
@@ -410,7 +441,7 @@ def module_rejection_history(conn, run_id, *, task_id=None, module_instance_id=N
 
 
 def subagent_rejection_escalations(conn, run_id, *, through_cursor=None):
-    """Build Lead / main-agent visible escalation records for any subagent with repeated rejections."""
+    """Build sanitized Lead / main-agent visible escalation records for any subagent with repeated rejections."""
     tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
     if not {"p0_product_repairs", "p0_roots", "v6_decision_tasks", "v62_modules"} <= tables:
         return []
@@ -452,17 +483,14 @@ def subagent_rejection_escalations(conn, run_id, *, through_cursor=None):
             "report_ref": rep["report_ref"] if rep else None,
             "escalated_to": "run_lead",
             "decision_required_from": ["run_lead", "main_agent"],
-            "categories": sorted({it["category"] for it in items if it.get("category")}),
+            "categories": sorted({it["rejection_category"] for it in items if it.get("rejection_category")}),
             "total_structural_rejections": len(items),
             "terminal_repair_limits_hit": len(terminal_hits),
-            "attempts_with_rejections": sorted({it["attempt"] for it in items if it.get("attempt") is not None}),
+            "attempts_with_rejections": sorted({it["attempt_no"] for it in items if it.get("attempt_no") is not None}),
             "completed_result_refs": completed_refs,
-            "recent_rejections": [
-                {k: it[k] for k in ("attempt", "category", "code", "pointer", "error", "failure_count", "task_status", "recorded_at")}
-                for it in items[-6:]
-            ],
+            "recent_rejections": [_sanitized_rejection_tuple(it) for it in items[-6:]],
             "verification_actions": [
-                "Inspect the repeated rejection errors and completed job outputs directly.",
+                "Inspect the structured rejection metadata (raw_attempt_receipt_ref) and completed job outputs directly.",
                 "Decide whether to verify/audit completed artifacts, reopen with clarified constraints, or close the Run.",
             ],
         })
@@ -653,15 +681,12 @@ def partial(conn, module, reason):
             "module_instance_id": mid,
             "task_id": task["task_id"],
             "attempts_exhausted": task["attempt"],
-            "categories": sorted({it["category"] for it in rejection_history if it.get("category")}),
+            "categories": sorted({it["rejection_category"] for it in rejection_history if it.get("rejection_category")}),
             "total_structural_rejections": len(rejection_history),
             "completed_artifact_refs": produced_refs,
-            "rejections": [
-                {k: it[k] for k in ("attempt", "category", "code", "pointer", "error", "failure_count", "max_failures", "task_status", "recorded_at")}
-                for it in rejection_history[-8:]
-            ],
+            "rejections": [_sanitized_rejection_tuple(it) for it in rejection_history[-8:]],
             "verification_actions": [
-                "Run Lead or main agent should inspect the repeated rejection errors and completed job outputs directly.",
+                "Run Lead or main agent should inspect the structured rejection metadata (raw_attempt_receipt_ref) and completed job outputs directly.",
                 "Decide whether to audit/adopt completed artifacts, reopen the subagent with clarified constraints, or close the Run.",
             ],
         }

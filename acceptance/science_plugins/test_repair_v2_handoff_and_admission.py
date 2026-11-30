@@ -1353,7 +1353,15 @@ class RepairV2HandoffAndAdmissionTests(unittest.TestCase):
                         task={"task_id": lead_tid, "scope": "run"},
                         module=None,
                         plan=fake_plan,
-                        decision={"mode": "amend", "evidence_refs": ["gxa_rep_h1", "gxa_shared_lit"], "rationale": "Split routes"},
+                        decision={
+                            "mode": "amend",
+                            "evidence_refs": ["gxa_rep_h1", "gxa_shared_lit"],
+                            "rationale": "Split routes",
+                            "adopt_governing_versions": [
+                                {"role": "target_spec", "artifact_ref": "gxa_ts_br1", "branch": "br_1"},
+                                {"role": "target_spec", "artifact_ref": "gxa_ts_br2", "branch": "br_2"},
+                            ],
+                        },
                         decision_ref="gxa_dec_h",
                         event_id=60,
                         claims=[],

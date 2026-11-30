@@ -76,7 +76,9 @@ def snapshot(conn, run_id=None):
     workflow_projection = native_worker.for_run(run).snapshot(conn, rid)
     binding = store.loads(run, "inputs_json").get("plugin_binding") if '"plugin_binding"' in (run["inputs_json"] or "") else None
     from ..orchestration import run_mode
+    from . import v62_reports
     meter = metering.inspect(conn, rid)
+    escalations = v62_reports.subagent_rejection_escalations(conn, rid)
     return {
         **run_mode.for_run(run).snapshot(conn, run, meter),
         "project": run["project_ref"], "run_id": rid, "run_key": run["run_key"], "status": run["status"],
@@ -84,6 +86,7 @@ def snapshot(conn, run_id=None):
         "resource_profile": (store.loads(run, "host_json") or {}).get("resource_profile"),
         "workflow": {"id": run["workflow_id"], "version": run["workflow_version"]},
         **({"plugin_binding": binding} if binding is not None else {}),
+        **({"subagent_rejection_escalations": escalations} if escalations else {}),
         "pause": store.loads(run, "paused_json"),
         "attempt_waits": waits.pending(conn, rid),
         "native_waits": native_waits(conn, rid),

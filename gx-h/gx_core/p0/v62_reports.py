@@ -351,20 +351,141 @@ def _early_reason(module, bundle):
         return "gap"
     if "partial" in watches and bundle["status"] == "PARTIAL":
         return "partial"
+    if isinstance(bundle.get("partial_handoff"), dict) and bundle["partial_handoff"].get("rejection_escalation"):
+        return "subagent_rejection_escalation"
     return None
+
+
+def module_rejection_history(conn, run_id, *, task_id=None, module_instance_id=None):
+    """Collect structural rejection records from p0_product_repairs for a delegated subagent / module."""
+    tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+    if not {"p0_product_repairs", "p0_roots", "v6_decision_tasks", "v62_modules"} <= tables:
+        return []
+    clauses = ["r.run_id = ?"]
+    params = [run_id]
+    if task_id is not None:
+        clauses.append("r.task_id = ?")
+        params.append(task_id)
+    if module_instance_id is not None:
+        clauses.append("m.module_instance_id = ?")
+        params.append(module_instance_id)
+    rows = conn.execute(
+        f"""SELECT m.module_instance_id, m.scope, m.open_key, m.status AS module_status,
+                   r.task_id, r.attempt, p.thread_id, p.turn_id, p.call_id,
+                   p.category, p.response_json, p.recorded_at
+            FROM p0_product_repairs p
+            JOIN p0_roots r USING(thread_id)
+            JOIN v6_decision_tasks d ON d.run_id = r.run_id AND d.task_id = r.task_id
+            JOIN v62_modules m ON m.run_id = d.run_id AND m.scope = d.scope
+            WHERE {' AND '.join(clauses)}
+            ORDER BY p.rowid ASC""",
+        params,
+    ).fetchall()
+    out = []
+    for row in rows:
+        try:
+            resp = json.loads(row["response_json"]) if row["response_json"] else {}
+        except Exception:
+            resp = {}
+        out.append({
+            "module_instance_id": row["module_instance_id"],
+            "open_key": row["open_key"],
+            "module_status": row["module_status"],
+            "task_id": row["task_id"],
+            "attempt": row["attempt"],
+            "thread_id": row["thread_id"],
+            "turn_id": row["turn_id"],
+            "call_id": row["call_id"],
+            "category": row["category"],
+            "code": resp.get("code"),
+            "pointer": resp.get("pointer"),
+            "error": (str(resp.get("error") or ""))[:400],
+            "failure_count": resp.get("failure_count"),
+            "max_failures": resp.get("max_failures"),
+            "terminal": bool(resp.get("terminal")),
+            "task_status": resp.get("task_status"),
+            "recorded_at": row["recorded_at"],
+        })
+    return out
+
+
+def subagent_rejection_escalations(conn, run_id, *, through_cursor=None):
+    """Build Lead / main-agent visible escalation records for any subagent with repeated rejections."""
+    tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+    if not {"p0_product_repairs", "p0_roots", "v6_decision_tasks", "v62_modules"} <= tables:
+        return []
+    history = module_rejection_history(conn, run_id)
+    if not history:
+        return []
+    by_mod = {}
+    for item in history:
+        by_mod.setdefault(item["module_instance_id"], []).append(item)
+    escalations = []
+    for mid, items in by_mod.items():
+        # Escalate whenever any attempt hit terminal GX_REPAIR_LIMIT or total rejections >= 2
+        terminal_hits = [it for it in items if it.get("terminal")]
+        if not terminal_hits and len(items) < 2:
+            continue
+        mod = conn.execute(
+            "SELECT module_instance_id, scope, branch_id, open_key, status FROM v62_modules "
+            "WHERE run_id=? AND module_instance_id=?", (run_id, mid)
+        ).fetchone()
+        if mod is None:
+            continue
+        rep = conn.execute(
+            "SELECT report_ref FROM v62_module_reports WHERE run_id=? AND module_instance_id=?",
+            (run_id, mid),
+        ).fetchone()
+        completed_refs = sorted({
+            row["result_ref"]
+            for row in conn.execute(
+                "SELECT result_ref FROM v6_nodes WHERE run_id=? AND branch_id=? "
+                "AND status IN ('SUCCEEDED','REUSED') AND result_ref IS NOT NULL",
+                (run_id, mod["branch_id"]),
+            ).fetchall()
+            if row["result_ref"]
+        })
+        escalations.append({
+            "module_instance_id": mid,
+            "open_key": mod["open_key"],
+            "module_status": mod["status"],
+            "report_ref": rep["report_ref"] if rep else None,
+            "escalated_to": "run_lead",
+            "decision_required_from": ["run_lead", "main_agent"],
+            "categories": sorted({it["category"] for it in items if it.get("category")}),
+            "total_structural_rejections": len(items),
+            "terminal_repair_limits_hit": len(terminal_hits),
+            "attempts_with_rejections": sorted({it["attempt"] for it in items if it.get("attempt") is not None}),
+            "completed_result_refs": completed_refs,
+            "recent_rejections": [
+                {k: it[k] for k in ("attempt", "category", "code", "pointer", "error", "failure_count", "task_status", "recorded_at")}
+                for it in items[-6:]
+            ],
+            "verification_actions": [
+                "Inspect the repeated rejection errors and completed job outputs directly.",
+                "Decide whether to verify/audit completed artifacts, reopen with clarified constraints, or close the Run.",
+            ],
+        })
+    return escalations
 
 
 def exhausted_report_repairs(conn, task):
     if not task or task["status"] != "BLOCKED":
         return None
-    # Only the last, exhausted lease of this task can turn a blocked module into a handback.
+    # Only the last, exhausted lease of this task can turn a blocked subagent module into a Lead handback.
     failed = conn.execute(
-        """SELECT 1 FROM p0_roots r JOIN p0_root_terminals e USING(thread_id)
+        """SELECT p.category FROM p0_roots r JOIN p0_root_terminals e USING(thread_id)
            JOIN p0_product_repairs p USING(thread_id,turn_id,call_id)
            WHERE r.task_id=? AND r.attempt=? AND e.reason='GX_REPAIR_LIMIT'
-             AND p.category='module_report_structure' AND json_extract(p.response_json,'$.task_status')='BLOCKED'""",
+             AND p.category IN ('module_report_structure', 'product_structure')
+             AND json_extract(p.response_json,'$.task_status')='BLOCKED'
+           ORDER BY p.rowid DESC LIMIT 1""",
         (task["task_id"], task["attempt"])).fetchone()
-    return "module report structural repair and task attempts exhausted" if failed else None
+    if not failed:
+        return None
+    if failed["category"] == "module_report_structure":
+        return "module report structural repair and task attempts exhausted"
+    return f"subagent {failed['category']} structural repair and task attempts exhausted"
 
 
 def _partial_reason(conn, module):
@@ -508,6 +629,7 @@ def partial(conn, module, reason):
     progress = {} if harness_policy.current(conn, rid) else None
     evidence, restricted_reads = _module_evidence(conn, module)
     next_steps = []
+    rejection_history = module_rejection_history(conn, rid, module_instance_id=mid)
     if progress is not None:
         from .. import budgets
         account = budgets.state(conn, module["budget_ref"])
@@ -517,6 +639,34 @@ def partial(conn, module, reason):
                                                "token_receipts": [dict(line) for line in token_receipts]})
         next_steps.append("If work remains, pass this report_ref and any needed original inputs to gx_open_module "
                           "with a bounded sub_budget. Reuse the saved source locators and completed outputs.")
+    if rejection_history:
+        if progress is None:
+            progress = {"reason": reason}
+        produced_refs = sorted(
+            ref for ref, proofs in evidence.items()
+            if any(isinstance(p, dict) and p.get("job_id") for p in proofs)
+        )
+        progress["rejection_escalation"] = {
+            "escalated_to": "run_lead",
+            "decision_required_from": ["run_lead", "main_agent"],
+            "escalation_reason": reason,
+            "module_instance_id": mid,
+            "task_id": task["task_id"],
+            "attempts_exhausted": task["attempt"],
+            "categories": sorted({it["category"] for it in rejection_history if it.get("category")}),
+            "total_structural_rejections": len(rejection_history),
+            "completed_artifact_refs": produced_refs,
+            "rejections": [
+                {k: it[k] for k in ("attempt", "category", "code", "pointer", "error", "failure_count", "max_failures", "task_status", "recorded_at")}
+                for it in rejection_history[-8:]
+            ],
+            "verification_actions": [
+                "Run Lead or main agent should inspect the repeated rejection errors and completed job outputs directly.",
+                "Decide whether to audit/adopt completed artifacts, reopen the subagent with clarified constraints, or close the Run.",
+            ],
+        }
+        next_steps.append("Run Lead / main agent verification required: inspect partial_handoff.rejection_escalation "
+                          "and completed artifacts before reopening or closing.")
     payload = dict(operation_key="gx.partial:" + mid, status="PARTIAL", findings=[], artifact_refs=sorted(evidence),
                    gaps=[reason], next_steps=next_steps)
     return commit_report(conn, _stage(conn, module, task, None, payload, evidence, restricted_reads,

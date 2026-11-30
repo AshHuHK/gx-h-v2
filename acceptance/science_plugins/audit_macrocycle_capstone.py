@@ -3264,7 +3264,8 @@ def audit_state(
     rollout_delegated_subagents: list[dict[str, Any]] = []
 
     for trow in turn_rows:
-        if trow.get("terminal_status") != "completed":
+        t_status = str(trow.get("terminal_status") or "")
+        if t_status not in ("completed", "interrupted"):
             continue
         tid_thread = str(trow.get("thread_id") or "")
         tid_turn = str(trow.get("turn_id") or "")
@@ -3277,7 +3278,7 @@ def audit_state(
 
         if tkey in seen_turn_keys:
             turn_duplicate.append({"identity_key": ikey, "thread_id": tid_thread, "turn_id": tid_turn, "reason": "duplicate_turn_row"})
-            add_error(f"Duplicate completed turn row in p0_root_turn_usage: {tid_thread}/{tid_turn}")
+            add_error(f"Duplicate settled turn row in p0_root_turn_usage: {tid_thread}/{tid_turn}")
             continue
         seen_turn_keys.add(tkey)
 
@@ -3291,6 +3292,7 @@ def audit_state(
             "turn_id": tid_turn,
             "provider": prov,
             "model": mod,
+            "terminal_status": t_status,
         }
         turn_expected.append(exp_item)
 
@@ -3319,15 +3321,22 @@ def audit_state(
                 "identity_key": ikey,
                 "thread_id": tid_thread,
                 "turn_id": tid_turn,
+                "terminal_status": t_status,
                 "rollout_sha256": rf.get("sha256"),
                 "observed_provider": rf.get("observed_provider"),
                 "observed_model": rturn.get("model"),
                 "has_response": bool(rturn.get("has_response")),
                 "has_completion": bool(rturn.get("has_completion")),
+                "aborted": bool(rturn.get("aborted")),
                 "response_ids": list(rturn.get("response_ids") or []),
             })
 
         is_real_provider = isinstance(prov, str) and bool(prov) and prov != "gx_loopback"
+        if t_status == "completed":
+            terminal_receipt_ok = bool(rturn and rturn.get("has_completion") and not rturn.get("aborted"))
+        else:
+            # Clean GX terminal-product interrupt writes turn_aborted (or completion) after response receipts.
+            terminal_receipt_ok = bool(rturn and (rturn.get("aborted") or rturn.get("has_completion")))
         rollout_verified = bool(
             is_real_provider
             and not pool_mismatch
@@ -3337,8 +3346,7 @@ def audit_state(
             and rturn.get("provider") == prov
             and rturn.get("model") == mod
             and rturn.get("has_response")
-            and rturn.get("has_completion")
-            and not rturn.get("aborted")
+            and terminal_receipt_ok
         )
 
         if rollout_verified:
@@ -3348,6 +3356,7 @@ def audit_state(
                 "identity_key": ikey,
                 "thread_id": tid_thread,
                 "turn_id": tid_turn,
+                "terminal_status": t_status,
                 "provider": prov,
                 "model": mod,
                 "pool_id": pool_id,
@@ -3358,7 +3367,7 @@ def audit_state(
 
         # Not rollout_verified! Check SQLite fallback ONLY in historical mode (NEVER in strict mode!)
         sqlite_verified = (
-            trow.get("metering_reason") is None
+            (trow.get("metering_reason") is None or t_status == "interrupted")
             and is_real_provider
             and not pool_mismatch
         )
@@ -3386,6 +3395,7 @@ def audit_state(
         unverified_completed_turns.append({
             "thread_id": tid_thread,
             "turn_id": tid_turn,
+            "terminal_status": t_status,
             "pool_id": pool_id,
             "provider": prov,
             "model": mod,
@@ -3401,7 +3411,7 @@ def audit_state(
                 "reason": "rollout_file_missing",
             })
             add_error(
-                f"Completed native turn missing raw on-disk rollout receipt: "
+                f"Settled native turn ({t_status}) missing raw on-disk rollout receipt: "
                 f"run={target_run_id} thread={tid_thread} turn={tid_turn} provider={prov}",
                 historical_fatal=not sqlite_verified,
             )
@@ -3414,7 +3424,7 @@ def audit_state(
                 "reason": "turn_id_missing_in_rollout" if rf.get("session_meta_valid") else f"session_meta_invalid:{rf.get('session_meta_reason')}",
             })
             add_error(
-                f"Completed native turn absent or session_meta invalid in on-disk rollout: "
+                f"Settled native turn ({t_status}) absent or session_meta invalid in on-disk rollout: "
                 f"thread={tid_thread} turn={tid_turn} ({rf.get('session_meta_reason') or 'turn_missing'})"
             )
         else:
@@ -3431,10 +3441,14 @@ def audit_state(
                 m_reasons.append(f"model({rturn.get('model')!r}!={mod!r})")
             if not rturn.get("has_response"):
                 m_reasons.append("missing_response_receipt")
-            if not rturn.get("has_completion"):
-                m_reasons.append("missing_completion_receipt")
-            if rturn.get("aborted"):
-                m_reasons.append("turn_aborted_in_rollout")
+            if t_status == "completed":
+                if not rturn.get("has_completion"):
+                    m_reasons.append("missing_completion_receipt")
+                if rturn.get("aborted"):
+                    m_reasons.append("turn_aborted_in_rollout")
+            else:
+                if not (rturn.get("aborted") or rturn.get("has_completion")):
+                    m_reasons.append("missing_interrupt_or_completion_receipt")
             turn_mismatched.append({
                 "identity_key": ikey,
                 "thread_id": tid_thread,

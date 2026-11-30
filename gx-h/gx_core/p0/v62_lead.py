@@ -49,6 +49,9 @@ def attach_reports(conn, brief, cursor, policy):
         brief["module_report_index"] = report_index
     released = v62_reports.released_evidence_refs(conn, brief["run_id"], through_cursor=cursor)
     brief["evidence_refs"] = list(dict.fromkeys([*brief["evidence_refs"], *released]))
+    escalations = v62_reports.subagent_rejection_escalations(conn, brief["run_id"], through_cursor=cursor)
+    if escalations:
+        brief["subagent_rejection_escalations"] = escalations
     attach_pinned_handoff_header(conn, brief, cursor)
     return released
 
@@ -434,7 +437,12 @@ def deliver(conn, brief, limit):
         if handoff := original.get("partial_handoff"):
             row["partial_handoff"] = handoff
             if _size(packet) > room:
-                row["partial_handoff"] = {"reason": handoff["reason"], "read_full_brief": True}
+                compact = {"reason": handoff["reason"], "read_full_brief": True}
+                if isinstance(handoff.get("rejection_escalation"), dict):
+                    esc = handoff["rejection_escalation"]
+                    compact["escalated_to"] = esc.get("escalated_to", "run_lead")
+                    compact["total_structural_rejections"] = esc.get("total_structural_rejections")
+                row["partial_handoff"] = compact
                 if _size(packet) > room:
                     del row["partial_handoff"]
         message = original.get("researcher_message")
@@ -476,6 +484,23 @@ def deliver(conn, brief, limit):
         for point in reversed(brief["recipe_decisions"]):
             if not append("recipe_decisions", point):
                 break
+
+    if escalations := brief.get("subagent_rejection_escalations"):
+        packet["subagent_rejection_escalations"] = []
+        for esc in escalations:
+            compact_esc = {
+                k: esc[k] for k in (
+                    "module_instance_id", "open_key", "module_status", "report_ref",
+                    "escalated_to", "categories", "total_structural_rejections",
+                    "terminal_repair_limits_hit", "completed_result_refs",
+                ) if k in esc
+            }
+            if esc.get("recent_rejections"):
+                compact_esc["latest_rejection"] = esc["recent_rejections"][-1]
+            if not append("subagent_rejection_escalations", compact_esc):
+                break
+        if not packet["subagent_rejection_escalations"]:
+            packet.pop("subagent_rejection_escalations", None)
 
     if findings := brief.get("research_topic_findings"):
         for finding in reversed(findings):

@@ -16,7 +16,7 @@
 | 3 · 折叠与界面评估 | AF3 9 库 CPU MSA 搜索、AF3／Protenix 正交复折（`fold_orthogonal` 7 方法）与同 Run／后继 Goal 显式 MSA 复用；Boltz／Chai-1／HighFold 留待后续批次 | **Wave 1 已落地 AF3/Protenix 与 MSA 链**，见 [MSA 接入报告](../acceptance/science_plugins/MSA_INTEGRATION_REPORT.md) · [Wave 1 整合报告](WAVE1_SCIENCE_INTEGRATION_REPORT.md) |
 | 4 · 酶线 | 反应检索天然酶、数据库查询、热稳定性（SA-MPNN/ThermoMPNN）、催化活性（CataPro/CatPred/DLTKcat）与 14-Job 海藻糖酶（Nth1/P32356）端到端闭环；CLIPZyme 与全库上新留待后续批次 | **Wave 1 已落地 `enzyme_stability`、`enzyme_activity` 与 `trehalase_design` 14-Job 全链**，见 [海藻糖酶接入报告](../acceptance/science_plugins/trehalase_design/INTEGRATION_REPORT.zh-TW.md) · [挖酶方法](../acceptance/science_plugins/enzyme_mining/README.md) · [温度测定](../acceptance/science_plugins/enzyme_thermal/README.md) |
 | 5 · Skills 与 Workflows | 一等公民 Skill 包、多阶段 Workflow（含大环 `@4`、MSA→AF3/Protenix、海藻糖酶 14-Job、蛋白设计 `@2` 消费链） | **Wave 1 三条核心科学工作流已接入站點门禁** |
-| 6 · 双分支同步 | 完整分支（`science/multi-workflow`）与精简分支（`integration/science-assets`）同步及 `--station-release-gate` 签收 | **Wave 1 执行中／按最终门禁提交签收**，见 [Wave 1 整合报告](WAVE1_SCIENCE_INTEGRATION_REPORT.md) |
+| 6 · 双分支同步 | 完整分支（`science/multi-workflow`）与精简分支（`integration/science-assets`）同步及 `--station-release-gate` 签收 | **Wave 1 双分支已签收通过**（完整 `106/106` @ `93de6138`、精简 `105/105` @ `fba24cca`），见 [Wave 1 整合报告](WAVE1_SCIENCE_INTEGRATION_REPORT.md) |
 
 ## 回归分母
 

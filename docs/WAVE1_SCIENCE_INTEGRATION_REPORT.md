@@ -130,6 +130,21 @@
 
 ## 6. 雙分支 `--station-release-gate` 簽收紀錄
 
-`acceptance/station_release_gate.json` 已納入全部 **+50** 個 Wave 1 必要測試項（`science_plugins.required_tests: 51 → 101`；總必過項：完整分支 **106**、精簡分支 **105**）。
+`acceptance/station_release_gate.json` 已納入全部 **+50** 個 Wave 1 必要測試項（`science_plugins.required_tests: 51 → 101`；總必過項：完整分支 **106**、精簡分支 **105**）。以下為兩條分支於**最終受測代碼提交**上一次跑通的真機門禁結果（本節係以純 `docs/` 封口提交補錄，代碼／配置／插件零變更）：
 
-> 最終受測代碼提交 SHA 與雙分支 `--station-release-gate` 實跑結果將於本報告封口提交（純文件提交）補錄。
+| 分支 | 受測代碼提交 SHA | `flavor` | `required_passed` | `ran` / `passed` / `failed` / `errors` / `skipped` / `env_unexecuted` | `violations` | 門禁總結 |
+| :--- | :--- | :---: | :---: | :---: | :---: | :---: |
+| `science/multi-workflow`（完整分支） | `93de6138dd9d0aee3701fb03fad494f1c10c91d7` | `full` | **`106/106`** | `445 / 442 / 0 / 0 / 3 / 0` | `0` | **`PASS` (`exit=0`)** |
+| `integration/science-assets`（精簡分支） | `fba24cca58d6064cf8ba2b368567ec3a7b49619c` | `slim` | **`105/105`** | `445 / 441 / 0 / 0 / 4 / 0` | `0` | **`PASS` (`exit=0`)** |
+
+### 分套件明細
+| 套件 | 完整分支（`93de6138`） | 精簡分支（`fba24cca`） |
+| :--- | :--- | :--- |
+| `historical` | `PASS` (`ran=69, passed=68, skipped=1, env_unexecuted=0, 156s`) | `PASS` (`ran=69, passed=68, skipped=1, env_unexecuted=0, 157s`) |
+| `harness` | `PASS` (`ran=92, passed=92, skipped=0, env_unexecuted=0, 119s`) | `PASS` (`ran=92, passed=92, skipped=0, env_unexecuted=0, 123s`) |
+| `engineering` | `PASS` (`ran=114, passed=112, skipped=2, env_unexecuted=0, 383s`) | `PASS` (`ran=114, passed=112, skipped=2, env_unexecuted=0, 384s`) |
+| `science_plugins` | `PASS` (`ran=159, passed=159, skipped=0, env_unexecuted=0, blocks=32, 3701s`) | `PASS` (`ran=159, passed=158, skipped=1, env_unexecuted=0, blocks=32, 4550s`) |
+| `dual_pool` | `PASS` (`ran=11, passed=11, skipped=0, env_unexecuted=0, 1s`) | `PASS` (`ran=11, passed=11, skipped=0, env_unexecuted=0, 1s`) |
+
+- 兩條工作樹於門禁完成後 `gx-h/plugins/installed` 下 `__pycache__` 數均為 `0`，`CONTRACT_SHA` 維持 `67e45fda1fe869ed9e1b128e4849896ff6536069503b7b44e228059816811450`，完整分支 `74/74`、精簡分支 `75/75` 插件驗簽 `failures: {}`。
+- 門禁歸檔摘要：`/inspire/ssd/project/sais-lifescience/public/ash_proj/gx-auto/gx-v-6/tmp/wave1-receipts-20261130/{gate-full-final,gate-slim-final}/summary.{json,txt}`。

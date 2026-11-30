@@ -1,0 +1,15 @@
+{
+  "id": "org.gx.knowledge.macrocycle-design-playbook",
+  "version": "1.2.0",
+  "api_version": "1.0",
+  "kind": "knowledge",
+  "gx_compat": ">=3.0,<4.0",
+  "dependencies": [],
+  "extensions": [],
+  "labels": {
+    "gx_capability_collections": "macrocycle_design",
+    "gx_capability_tags": "macrocycle_design,peptide_design,cyclic_peptide,sop,playbook,structure_validation,verdict_discipline,evaluation_lineage,governed_roles",
+    "gx_capability_tags_zh": "大环肽设计,多肽设计,环肽设计,标准操作规程,结构验证,科学裁决规范,评估谱系,治理角色"
+  },
+  "description": "Universal, zero-whitelist SOP (v1.2.0 / @3) for cyclic macrocycle binder design using @3 capabilities: required_governed_roles admission enforcement, explicit adopt_governing_versions branch adoption vs evidence_refs comparison citations, gx.candidate_cohort/3 with evaluation_id/evaluation_lineage and optional parent_cohort threading, raw vs GX-annotated _struct_conn anti-laundering, closing chemical geometry sanity checks, and 3-column orthogonal scientific verdicts."
+}

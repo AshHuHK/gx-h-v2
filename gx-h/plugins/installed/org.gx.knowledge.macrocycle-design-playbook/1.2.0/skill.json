@@ -1,0 +1,41 @@
+{
+  "schema": "gx.knowledge-skill/1",
+  "reference": "macrocycle-design-playbook@1.2.0",
+  "category": "macrocycle_design",
+  "title": "Universal Cyclic Macrocycle Design, Anti-Laundering Lineage, and Governed Verdict Playbook (v1.2.0 / @3)",
+  "purpose": "Guide Leads and researchers through the v1.2.0 (@3) universal macrocycle design workflow with required_governed_roles admission enforcement, explicit adopt_governing_versions adoption (separate from comparison citations in evidence_refs), anti-laundering raw vs GX-annotated _struct_conn provenance, closing chemical geometry checks, per-evaluation evaluation_id/evaluation_lineage, optional parent_cohort threading, and strict gx.candidate_cohort/3 outputs.",
+  "inputs": [
+    "Raw protein target coordinates (.cif, .mmcif, .pdb, or gzipped equivalent)",
+    "Optional full-length UniProt/construct target_sequence for signal-peptide and gap offset crosswalk",
+    "Explicit hotspot_origin (pi_specified | researcher_explicit | auto_surface_heuristic) paired consistently with hotspot_residues and optional forbidden_residues",
+    "Pre-observation frozen evaluation criteria settings (adopted explicitly via adopt_governing_versions when revised on a branch): require_site_contact, min_hotspot_hits, min_hotspot_coverage, require_pose_preservation, max_pose_rmsd_angstrom, goal_version, branch_revision",
+    "Optional parent_cohort (gx.candidate_cohort/*) artifact threaded into Stage-1 filter and Stage-2 Boltz-2 co-fold evaluation"
+  ],
+  "outputs": [
+    "Prepared target coordinates (prepared-target.cif), strict gx.target_spec/2, pre-observation frozen evaluation-criteria.json (gx.evaluation_criteria/1 with target_spec_sha256), and residue-crosswalk.json from macrocycle-target-prep@3",
+    "Deduplicated cyclic candidate cohort (gx.candidate_cohort/3) with evaluation_id, evaluation_lineage, anti-laundering topology_evidence_v3 (GX_DERIVED_CLOSURE_ANNOTATION tagged _struct_conn), cohort-batch.json, top-candidate.cif, and structures/ from macrocycle-boltzgen-generate@3",
+    "Self-calibrated raw-float Stage-1 QC cohort (gx.candidate_cohort/3) with zero _struct_conn laundering, chemical_geometry_checks (OXT absence, closing angles, CA-CA distance), stage1-qc.json, and byte-preserved passing-candidate.cif (only when PROMOTABLE) from macrocycle-stage1-filter@3",
+    "Orthogonal Boltz-2 refolded-complex.cif, interface-metrics.json (gx.macrocycle-cofold-eval/3), and gx.candidate_cohort/3 with per-evaluation evaluation_id/evaluation_lineage, post-refold chemical_geometry_checks, 3-column verdicts, and mapping_denominators from macrocycle-boltz2-cofold-eval@3"
+  ],
+  "instructions": [
+    "Stage 0 (Target Prep, Criteria Freeze & Governing Adoption): Run macrocycle-target-prep@3 (required_governed_roles=[]) on CPU to emit prepared-target.cif, target-spec.json (gx.target_spec/2), and evaluation-criteria.json (gx.evaluation_criteria/1 bound by target_spec_sha256). Formally adopt active governing versions via adopt_governing_versions; citing earlier artifacts in evidence_refs for comparison never adopts them as governing inputs.",
+    "Stage 1 (Cyclic Generation): Run macrocycle-boltzgen-generate@3 (required_governed_roles=['target_spec']) with [prepared-target.cif, target-spec.json], inheriting frozen length_range (0/0) and forbidden_clearance_angstrom (-1.0); record raw_structure_sha256 before restoring target auth_seq_ids or appending GX-tagged _struct_conn (covale_gx1, details=GX_DERIVED_CLOSURE_ANNOTATION, comment # GX_ADDED_STRUCT_CONN_ANNOTATION), and publish gx.candidate_cohort/3 with evaluation_id, evaluation_lineage, and topology_evidence_v3.",
+    "Stage 2 (Stage-1 Deterministic QC & Chemical Geometry): Run macrocycle-stage1-filter@3 (required_governed_roles=['target_spec']) on CPU with [structure, target_spec] or [structure, target_spec, parent_cohort], inheriting forbidden_clearance_angstrom=-1.0; self-calibrate on 4DJS/7BOB/6RLV, separate native vs GX-tagged _struct_conn without laundering raw_model_connectivity, validate closing head-to-tail chemical geometry (absent OXT, peptide angles, CA-CA >= 2.2 A), and preserve passing-candidate.cif bytes unchanged ONLY when PROMOTABLE.",
+    "Stage 3 (Orthogonal Co-Folding & Evaluation Lineage): Run macrocycle-boltz2-cofold-eval@3 (required_governed_roles=['target_spec','evaluation_criteria']) with [structure, target_spec], [structure, target_spec, evaluation_criteria], or [structure, target_spec, evaluation_criteria, parent_cohort]; inspect raw Boltz-2 model0_cif before GX-tagged _struct_conn annotation, validate post-refold chemical geometry, emit unique evaluation_id and evaluation_lineage (stage='stage2_cofold'), and judge geometry/site_contact/pose_preservation -> PROMOTABLE / REJECTED / INSUFFICIENT_EVIDENCE.",
+    "Stage 4 (Epistemic Discipline): Distinguish raw_model_connectivity from gx_added_annotation (counts_as_independent_evidence=false), treat iptm/ptm/pLDDT/iPAE as diagnostic unless frozen pre-observation confidence_gates exist, report full gx.candidate_cohort/3 denominators, and separate layers 1-3 computational compatibility from unverified layer 4 wet-lab activity."
+  ],
+  "limitations": "Knowledge-only procedural guidance; grants no execution authority. Computational structural compatibility, closing chemical geometry sanity checks, and 3-column orthogonal co-folding verdicts never prove wet-lab cyclization yield, binding affinity, proteolytic stability, cell permeability, or biological activity. GX-appended _struct_conn annotations (GX_DERIVED_CLOSURE_ANNOTATION) never count as independent model connectivity evidence. Boltz-2 protein chains model L-amino acids; mixed-chirality D-amino acid controls carry explicit stereochemical caveats.",
+  "aliases": [
+    "macrocycle-sop",
+    "macrocycle-sop-v3",
+    "cyclic-peptide-design-playbook",
+    "boltzgen-boltz2-macrocycle-workflow"
+  ],
+  "source": {
+    "origin": "GX Station Universal Macrocycle Design Playbook v1.2.0 (repair-v2.1)",
+    "locator": "source.txt, header and sections 1-5",
+    "sha256": "025a74718f59362f536b11a2d2d33d7336fea5b5487df8dd6d97d64a0b68ce5c",
+    "char_start": 0,
+    "quote": "Universal Macrocycle Design Standard Operating Procedure (GX Station Playbook v1.2.0)."
+  }
+}

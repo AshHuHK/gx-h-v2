@@ -26,6 +26,17 @@ def evidence_tool(name, version):
 
     if version == v621_policy.VERSION:
         spec = contracts.native_goal_tool_spec(name, compact_decision=name == "gx_decide_revision")
+        if name == "gx_decide_revision":
+            from . import v6_routes
+            spec = deepcopy(spec)
+            props = spec["inputSchema"]["properties"]
+            props["decision"] = v6_routes.with_governing_adoption(props["decision"])
+            spec["description"] += (
+                " To formally adopt or switch a branch's active TargetSpec or EvaluationCriteria, declare it in "
+                "decision.adopt_governing_versions (ordinary evidence_refs citations for comparison never alter "
+                "active adopted versions)."
+            )
+            return spec
         if name == "gx_stage_claim":
             spec = deepcopy(spec)
             schema = spec["inputSchema"]
@@ -162,7 +173,9 @@ LEAD_INSTRUCTIONS = (
     " Your brief includes installed research modules. Use gx_query_catalog for details, and gx_open_module "
     "when delegating a scoped investigation. Allocate budget and choose the reporting round. You can "
     "open several instances before submitting this decision. Reports and their full references arrive "
-    "in later briefs. Use gx_cancel_module to end work you no longer need."
+    "in later briefs. Use gx_cancel_module to end work you no longer need. "
+    "To formally adopt or switch a branch's active TargetSpec or EvaluationCriteria, declare it in "
+    "decision.adopt_governing_versions (ordinary evidence_refs citations for comparison never alter active adopted versions)."
 )
 
 

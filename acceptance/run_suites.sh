@@ -1,10 +1,59 @@
 #!/bin/bash
 # Run all required regression suites, aggregate real per-module unittest counts
-# (passed/failed/errors/skipped/env_unexecuted), write summary.txt + summary.json,
-# and exit non-zero whenever ANY required suite fails or errors.
+# (passed/failed/errors/skipped/env_unexecuted), optionally enforce
+# --station-release-gate (failing non-zero whenever any station-required test
+# is skipped, env_unexecuted, missing, failed, or errored), write
+# summary.txt + summary.json, and exit non-zero on any failure.
 set -u -o pipefail
 cd "$(dirname "$0")/.."
-LOG=${1:?usage: run_suites.sh <logdir>}
+
+LOG=""
+STATION_GATE=0
+GATE_MANIFEST="acceptance/station_release_gate.json"
+
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --station-release-gate)
+      STATION_GATE=1
+      shift
+      ;;
+    --gate-manifest)
+      shift
+      if [ "$#" -eq 0 ]; then
+        echo "usage: run_suites.sh [--station-release-gate] [--gate-manifest <path>] <logdir>" >&2
+        exit 2
+      fi
+      GATE_MANIFEST="$1"
+      shift
+      ;;
+    --gate-manifest=*)
+      GATE_MANIFEST="${1#--gate-manifest=}"
+      shift
+      ;;
+    -h|--help)
+      echo "usage: run_suites.sh [--station-release-gate] [--gate-manifest <path>] <logdir>"
+      exit 0
+      ;;
+    -*)
+      echo "Unknown option: $1" >&2
+      exit 2
+      ;;
+    *)
+      if [ -z "$LOG" ]; then
+        LOG="$1"
+        shift
+      else
+        echo "Unexpected positional argument: $1" >&2
+        exit 2
+      fi
+      ;;
+  esac
+done
+
+if [ -z "$LOG" ]; then
+  echo "usage: run_suites.sh [--station-release-gate] [--gate-manifest <path>] <logdir>" >&2
+  exit 2
+fi
 mkdir -p "$LOG"
 
 PY=".venv/bin/python"
@@ -81,13 +130,70 @@ env_skip_re = re.compile(
     r"(GX_ASH_PROJ_ROOT|mount|conda|gpu|weights|boltz|protenix|rosetta|not installed|unavailable|missing .*asset|offline)",
     re.IGNORECASE,
 )
+# Match verbose unittest lines:
+#   Form A (single line): test_foo (pkg.mod.Cls.test_foo) ... ok / skipped '...' / FAIL / ERROR
+#   Form B (two lines):   test_foo (pkg.mod.Cls.test_foo)
+#                         Docstring text ... ok / skipped '...' / FAIL / ERROR
+header_single_re = re.compile(
+    r"^(?P<short>\S+)\s+\((?P<tid>[A-Za-z_][A-Za-z0-9_./-]*)\)\s+\.\.\.\s+(?P<status>ok|FAIL|ERROR|expected failure|unexpected success|skipped\s+.*)$"
+)
+header_only_re = re.compile(
+    r"^(?P<short>\S+)\s+\((?P<tid>[A-Za-z_][A-Za-z0-9_./-]*)\)\s*$"
+)
+doc_outcome_re = re.compile(
+    r"^.*\.\.\.\s+(?P<status>ok|FAIL|ERROR|expected failure|unexpected success|skipped\s+.*)$"
+)
+
+test_outcomes = {}
+pending_tid = None
+
+for line in lines:
+    stripped = line.strip()
+    m1 = header_single_re.match(stripped)
+    if m1:
+        tid = m1.group("tid")
+        raw_st = m1.group("status").strip()
+        pending_tid = None
+    elif pending_tid is not None:
+        m_doc = doc_outcome_re.match(stripped)
+        if m_doc:
+            tid = pending_tid
+            raw_st = m_doc.group("status").strip()
+            pending_tid = None
+        else:
+            m2 = header_only_re.match(stripped)
+            if m2:
+                pending_tid = m2.group("tid")
+            continue
+    else:
+        m2 = header_only_re.match(stripped)
+        if m2:
+            pending_tid = m2.group("tid")
+        continue
+
+    if raw_st == "ok":
+        test_outcomes[tid] = {"status": "ok"}
+    elif raw_st.startswith("skipped"):
+        reason = raw_st[len("skipped"):].strip().strip("'\"")
+        is_env = bool(env_skip_re.search(raw_st))
+        test_outcomes[tid] = {
+            "status": "env_unexecuted" if is_env else "skipped",
+            "reason": reason,
+        }
+    elif raw_st == "FAIL":
+        test_outcomes[tid] = {"status": "failed"}
+    elif raw_st == "ERROR":
+        test_outcomes[tid] = {"status": "error"}
+    elif raw_st == "expected failure":
+        test_outcomes[tid] = {"status": "expected_failure"}
+    elif raw_st == "unexpected success":
+        test_outcomes[tid] = {"status": "unexpected_success"}
 
 for idx, line in enumerate(lines):
     m = ran_re.match(line.strip())
     if m:
         ran_total += int(m.group(1))
         blocks += 1
-        # Look ahead a few lines for the paired OK / FAILED summary line
         for j in range(idx + 1, min(len(lines), idx + 8)):
             vm = verdict_re.match(lines[j].strip())
             if vm:
@@ -114,7 +220,6 @@ for idx, line in enumerate(lines):
                         unexpected_successes_total += n
                 break
 
-# Count environment-unexecuted skips separately from logic skips
 env_unexecuted = 0
 for line in lines:
     if "... skipped " in line or line.strip().startswith("skipped "):
@@ -148,6 +253,7 @@ rec = {
     "env_unexecuted": env_unexecuted,
     "expected_failures": expected_failures_total,
     "log": str(log_path),
+    "test_outcomes": test_outcomes,
 }
 (log_path.parent / f"{suite_name}.summary.json").write_text(
     json.dumps(rec, indent=2, ensure_ascii=False) + "\n", encoding="utf-8"
@@ -168,28 +274,79 @@ PY
   fi
 done
 
-"$PY" - "$LOG" "$overall_rc" "${ORDER[@]}" <<'PY' | tee -a "$summary"
+"$PY" - "$LOG" "$overall_rc" "$STATION_GATE" "$GATE_MANIFEST" "${ORDER[@]}" <<'PY' | tee -a "$summary"
 import json, sys
 from pathlib import Path
 
 log_dir = Path(sys.argv[1])
 overall_rc = int(sys.argv[2])
-order = sys.argv[3:]
+station_gate_enabled = bool(int(sys.argv[3]))
+gate_manifest_path = Path(sys.argv[4])
+order = sys.argv[5:]
 
 suites = []
+outcomes_by_suite = {}
 totals = {"ran": 0, "passed": 0, "failed": 0, "errors": 0, "skipped": 0, "env_unexecuted": 0, "duration_s": 0}
 failed_names = []
 for name in order:
     p = log_dir / f"{name}.summary.json"
     if p.is_file():
         rec = json.loads(p.read_text(encoding="utf-8"))
-        suites.append(rec)
+        outcomes_by_suite[name] = rec.get("test_outcomes") or {}
+        compact_rec = {k: v for k, v in rec.items() if k != "test_outcomes"}
+        suites.append(compact_rec)
         for k in totals:
             totals[k] += int(rec.get(k, 0))
         if rec.get("status") != "PASS":
             failed_names.append(name)
     else:
         failed_names.append(name)
+
+station_gate_report = {"enabled": station_gate_enabled}
+if station_gate_enabled:
+    release_flavor = "full" if Path("gx-h/examples/p01_inventory.py").is_file() else "slim"
+    station_gate_report["manifest"] = str(gate_manifest_path)
+    station_gate_report["release_flavor"] = release_flavor
+    if not gate_manifest_path.is_file():
+        station_gate_report["status"] = "FAIL"
+        station_gate_report["error"] = f"Station release gate manifest not found: {gate_manifest_path}"
+        overall_rc = 1
+    else:
+        manifest = json.loads(gate_manifest_path.read_text(encoding="utf-8"))
+        checked = []
+        violations = []
+        suite_defs = manifest.get("suites") or {}
+        for sname in order:
+            sdef = suite_defs.get(sname)
+            if not isinstance(sdef, dict):
+                continue
+            req_list = list(sdef.get("required_tests") or [])
+            if release_flavor == "full":
+                req_list.extend(sdef.get("full_only_required_tests") or [])
+            observed = outcomes_by_suite.get(sname) or {}
+            for tid in req_list:
+                entry = observed.get(tid)
+                if entry is None:
+                    # Also check suffix match for direct-script unittest IDs (e.g. dual_pool)
+                    alt = next((v for k, v in observed.items() if k.endswith("." + tid) or tid.endswith("." + k)), None)
+                    entry = alt
+                if entry is None:
+                    violations.append({"suite": sname, "test_id": tid, "status": "not_executed", "reason": "required station test did not run"})
+                elif entry.get("status") != "ok":
+                    violations.append({
+                        "suite": sname,
+                        "test_id": tid,
+                        "status": entry.get("status"),
+                        "reason": entry.get("reason", ""),
+                    })
+                else:
+                    checked.append({"suite": sname, "test_id": tid, "status": "ok"})
+        station_gate_report["required_checked"] = len(checked) + len(violations)
+        station_gate_report["required_passed"] = len(checked)
+        station_gate_report["violations"] = violations
+        station_gate_report["status"] = "PASS" if not violations else "FAIL"
+        if violations:
+            overall_rc = 1
 
 if failed_names:
     overall_rc = 1
@@ -199,15 +356,27 @@ doc = {
     "exit_code": overall_rc,
     "failed_suites": failed_names,
     "totals": totals,
+    "station_release_gate": station_gate_report,
     "suites": suites,
 }
 (log_dir / "summary.json").write_text(json.dumps(doc, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+if station_gate_enabled:
+    print(
+        f"=== STATION_RELEASE_GATE status={station_gate_report.get('status')} "
+        f"flavor={station_gate_report.get('release_flavor')} "
+        f"required_passed={station_gate_report.get('required_passed', 0)}/"
+        f"{station_gate_report.get('required_checked', 0)} "
+        f"violations={len(station_gate_report.get('violations', []))}"
+    )
+    for v in station_gate_report.get("violations", []):
+        print(f"    GATE_VIOLATION [{v['suite']}] {v['test_id']}: {v['status']} ({v.get('reason', '')})")
 print(
     f"=== TOTAL status={doc['status']} exit={overall_rc} ran={totals['ran']} "
     f"passed={totals['passed']} failed={totals['failed']} errors={totals['errors']} "
     f"skipped={totals['skipped']} env_unexecuted={totals['env_unexecuted']} "
     f"failed_suites={failed_names}"
 )
+sys.exit(overall_rc)
 PY
-
-exit "$overall_rc"
+final_rc=$?
+exit "$final_rc"

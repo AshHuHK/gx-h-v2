@@ -36,13 +36,19 @@ IDENTIFIER = re.compile(
 _METRIC_WORD_PREFIXES = frozenset({
     "delta", "minus", "negative", "rmsd", "plddt", "iptm", "ptm", "ipae", "pae", "pde",
     "clearance", "distance", "dist", "bond", "length", "score", "energy", "ddg", "dg",
-    "kd", "ki", "ic50", "ec50", "tm", "ph", "temp", "temperature", "error", "bias",
+    "kd", "ki", "ic50", "ec50", "ld50", "gi50", "ki50", "ac50", "cc50", "mic", "mbc",
+    "tm", "ph", "temp", "temperature", "error", "bias",
     "ratio", "count", "hits", "hit", "coverage", "loss", "sasa", "area", "angle",
     "value", "metric", "threshold", "limit", "min", "max", "mean", "median", "std",
     "variance", "rate", "fraction", "percent", "pct", "yield", "mass", "weight",
     "affinity", "activity", "potency", "resolution", "clash", "clashes", "strain",
     "gap", "offset", "depth", "width", "height", "radius", "volume", "charge",
 })
+# Chain-prefixed residue locators / ranges: A:160, A:285-290, B:1-11.
+# Validated against bound structural context (mmCIF/PDB/TargetSpec/CandidateCohort) when available.
+CHAIN_RESIDUE_LOCATOR = re.compile(
+    r"(?<![A-Za-z0-9_])(?P<chain>[A-Z]):(?P<start>[0-9]{1,5})(?:[-–](?P<end>[0-9]{1,5}))?(?!\.\d)(?![A-Za-z0-9_])"
+)
 NON_METRIC_ID_PATTERNS = (
     # Versioned GX contracts/schemas: gx.target_spec/2, gx.candidate_cohort/2, gx.v62.module_report_bundle.1
     re.compile(r"(?<![A-Za-z0-9_-])gx\.[a-z][a-z0-9_.-]*/[0-9]+(?:\.[0-9]+)*(?!\.\d)(?![A-Za-z0-9_-])"),
@@ -56,9 +62,7 @@ NON_METRIC_ID_PATTERNS = (
     re.compile(r"(?<![A-Za-z0-9_])(?=[0-9a-fA-F]*[a-fA-F])(?=[0-9a-fA-F]*[0-9])[0-9a-fA-F]{12,64}(?![A-Za-z0-9_])"),
     # UniProt accessions (6-char or 10-char standard format, e.g. A0A0K8P6T7, P12345)
     re.compile(r"(?<![A-Za-z0-9_])(?:[OPQ][0-9][A-Z0-9]{3}[0-9]|[A-NR-Z][0-9][A-Z][A-Z0-9]{2}[0-9](?:[A-Z][A-Z0-9]{2}[0-9])?)(?![A-Za-z0-9_])"),
-    # Chain-prefixed residue locators / ranges: A:160, A:285-290, B:1-11
-    re.compile(r"(?<![A-Za-z0-9_])[A-Z]:[0-9]{1,5}(?:[-–][0-9]{1,5})?(?!\.\d)(?![A-Za-z0-9_])"),
-    # 3-letter amino-acid residue tags: SER160, ASP206, HIS237, Ser-160, ARG_285
+    # 3-letter amino-acid residue tags (strictly the 20 standard amino acids): SER160, ASP206, HIS237, Ser-160, ARG_285
     re.compile(r"(?<![A-Za-z0-9_])(?:ALA|ARG|ASN|ASP|CYS|GLN|GLU|GLY|HIS|ILE|LEU|LYS|MET|PHE|PRO|SER|THR|TRP|TYR|VAL|Ala|Arg|Asn|Asp|Cys|Gln|Glu|Gly|His|Ile|Leu|Lys|Met|Phe|Pro|Ser|Thr|Trp|Tyr|Val)[-_]?[0-9]{1,5}(?!\.\d)(?![A-Za-z0-9_])"),
     # 1-letter residue range / mutation-site pairs: R285-S290, S160A (must have non-digit letter anchor, never matches 2E19)
     re.compile(r"(?<![A-Za-z0-9_])[ACDEFGHIKLMNPQRSTVWY][0-9]{1,4}(?:[-–][ACDEFGHIKLMNPQRSTVWY][0-9]{1,4}|[ACDEFGHIKLMNPQRSTVWY])(?!\.\d)(?![A-Za-z0-9_])"),
@@ -68,12 +72,24 @@ NON_METRIC_ID_PATTERNS = (
     re.compile(r"(?<![A-Za-z0-9_-])(?:v[0-9]+(?:\.[0-9]+){0,2}|(?:k[0-9]+(?:\.[0-9]+)+|gpt-[0-9]+(?:\.[0-9]+)+)(?:-[a-zA-Z0-9]+)*|(?:Boltz|BoltzGen|RFdiffusion|AlphaFold|ESMFold|ESM|OmegaFold|RoseTTAFold|ColabFold|ProteinMPNN|LigandMPNN|OpenFold|Chai|Protenix|GX|Codex)[-_]?[0-9]+(?:\.[0-9]+)?)(?!\.\d)(?![A-Za-z0-9_@-])", re.I),
 )
 # Hyphenated or underscored integer entity/candidate IDs (e.g. boltzgen-001, boltz2-000, cand_001, design-01, record-2, r2-v3).
-# Checked via callback to refuse metric-word prefixes (e.g. rmsd-2, delta-3), @version strings, and unit-followed quantities.
+# Checked via callback to refuse metric-word prefixes (e.g. rmsd-2, delta-3, ld50-20, ec50_5), @version strings, and unit-followed quantities.
 HYPHEN_OR_UNDERSCORE_ID = re.compile(
     r"(?<![A-Za-z0-9_@-])(?P<prefix>[A-Za-z][A-Za-z0-9]*)(?P<rest>(?:[-_](?:[A-Za-z][A-Za-z0-9]*|[0-9]{1,6}))+)(?!\.\d)(?![A-Za-z0-9_@-])"
 )
 _UNIT_AFTER_ID = re.compile(
-    r"^\s*(?:Å|angstrom|angstroms|nm|pm|mV|kV|mA|kJ|kcal|mol|nM|uM|µM|mM|pM|fM|%|ms|min|hr|hrs|deg|°|kDa|Da|ppm|ppb)\b",
+    r"^\s*(?:Å|angstrom|angstroms|nm|pm|mV|kV|mA|kJ|kcal|mol|nM|uM|µM|mM|pM|fM|%|ms|min|hr|hrs|deg|°|kDa|Da|ppm|ppb|mg|ug|µg|ng|kg|mL|uL|µL)\b",
+    re.I,
+)
+# Metric-word tokens containing embedded digits (e.g. IC50, EC50, LD50, GI50, KI50, AC50, CC50, KD50)
+# and metric-word prefixes attached to numeric literals via _, -, :, =, or whitespace (e.g. EC50_5, KD_5, KD=0.5, IC50-10, rmsd_2).
+_EMBEDDED_DIGIT_METRIC_WORDS = re.compile(
+    r"(?<![A-Za-z0-9])(?:(?:ic|ec|ld|gi|ki|ac|cc|ed|td)50|(?:kd|ki|ic|ec|ld)\d+)(?![A-Za-z0-9])",
+    re.I,
+)
+_METRIC_PREFIX_NUMBER = re.compile(
+    r"(?<![A-Za-z0-9])(?:"
+    + "|".join(sorted(_METRIC_WORD_PREFIXES, key=len, reverse=True))
+    + r")(?:[-_:=]\s*|\s+)[+−-]?(?:\d+(?:\.\d+)?|\.\d+)(?:[eE][+-]?\d+)?",
     re.I,
 )
 CALENDAR_YEAR = re.compile(r"\b(?:from|in|published|released|deposited|year)\s+(?:19|20)\d{2}\b"
@@ -347,11 +363,277 @@ _NON_ID_STOPWORDS = _METRIC_WORD_PREFIXES | frozenset({
 })
 
 
-def _strip_non_metric_identifiers(text):
-    """Remove strictly non-metric identifiers (IDs, versions, stages, residue locators) without relaxing numeric measurements."""
+def _chain_entry(chains, chain_id):
+    ch = str(chain_id).strip().upper()
+    if not ch or len(ch) > 4:
+        return None
+    return chains.setdefault(ch, {"residues": set(), "ranges": []})
+
+
+def _add_chain_residue(chains, chain_id, res_num):
+    entry = _chain_entry(chains, chain_id)
+    if entry is None:
+        return
+    try:
+        val = int(res_num)
+    except (TypeError, ValueError):
+        return
+    if val >= 0:
+        entry["residues"].add(val)
+
+
+def _add_chain_range(chains, chain_id, lo, hi):
+    entry = _chain_entry(chains, chain_id)
+    if entry is None:
+        return
+    try:
+        a, b = int(lo), int(hi)
+    except (TypeError, ValueError):
+        return
+    if a <= b and b >= 0:
+        entry["ranges"].append((a, b))
+
+
+def _ingest_residue_spec(chains, item, default_chain=None):
+    if isinstance(item, str):
+        for m in CHAIN_RESIDUE_LOCATOR.finditer(item):
+            ch = m.group("chain")
+            start = int(m.group("start"))
+            if m.group("end"):
+                _add_chain_range(chains, ch, start, int(m.group("end")))
+            else:
+                _add_chain_residue(chains, ch, start)
+        return
+    if isinstance(item, dict):
+        ch = (
+            item.get("chain")
+            or item.get("auth_asym_id")
+            or item.get("label_asym_id")
+            or item.get("chain_id")
+            or default_chain
+        )
+        if ch:
+            for key in ("auth_seq_id", "label_seq_id", "uniprot_seq_id", "resseq", "residue_number", "seq_id", "position"):
+                if item.get(key) is not None:
+                    _add_chain_residue(chains, ch, item[key])
+            for lo_k, hi_k in (
+                ("min_auth_seq_id", "max_auth_seq_id"),
+                ("min_label_seq_id", "max_label_seq_id"),
+                ("min_seq_id", "max_seq_id"),
+                ("start", "end"),
+                ("min", "max"),
+            ):
+                if item.get(lo_k) is not None and item.get(hi_k) is not None:
+                    _add_chain_range(chains, ch, item[lo_k], item[hi_k])
+            for rkey in ("auth_range", "label_range", "residue_range", "range"):
+                rng = item.get(rkey)
+                if isinstance(rng, (list, tuple)) and len(rng) == 2:
+                    _add_chain_range(chains, ch, rng[0], rng[1])
+                elif isinstance(rng, dict) and rng.get("min") is not None and rng.get("max") is not None:
+                    _add_chain_range(chains, ch, rng["min"], rng["max"])
+            for subkey in ("residues", "positions", "mapping", "map"):
+                sub = item.get(subkey)
+                if isinstance(sub, list):
+                    for s in sub:
+                        _ingest_residue_spec(chains, s, default_chain=ch)
+                elif isinstance(sub, dict):
+                    for k, v in sub.items():
+                        _add_chain_residue(chains, ch, k)
+                        _add_chain_residue(chains, ch, v)
+
+
+def _extract_chains_from_json_doc(doc):
+    if not isinstance(doc, dict):
+        return None
+    schema_name = str(doc.get("schema") or doc.get("schema_version") or "").strip().lower()
+    is_struct_json = (
+        schema_name.startswith("gx.target_spec/")
+        or schema_name.startswith("gx.candidate_cohort/")
+        or schema_name.startswith("gx.macrocycle.")
+        or "hotspot_residues" in doc
+        or "forbidden_residues" in doc
+    )
+    if not is_struct_json:
+        return None
+    chains = {}
+    for ent in doc.get("entities") or ():
+        if not isinstance(ent, dict):
+            continue
+        ch_ids = [ent.get(k) for k in ("chain", "label_asym_id", "auth_asym_id") if ent.get(k)]
+        seq = ent.get("sequence")
+        for ch in dict.fromkeys(ch_ids):
+            _chain_entry(chains, ch)
+            if isinstance(seq, str) and seq.strip():
+                _add_chain_range(chains, ch, 1, len(seq.strip()))
+            _ingest_residue_spec(chains, ent, default_chain=ch)
+    numbering = doc.get("numbering")
+    if isinstance(numbering, list):
+        for entry in numbering:
+            _ingest_residue_spec(chains, entry)
+    elif isinstance(numbering, dict):
+        _ingest_residue_spec(chains, numbering)
+        for v in numbering.values():
+            if isinstance(v, (dict, list)):
+                for item in (v if isinstance(v, list) else [v]):
+                    _ingest_residue_spec(chains, item)
+    for key in ("hotspot_residues", "forbidden_residues", "target_residues", "binding_site_residues", "residues"):
+        vals = doc.get(key)
+        if isinstance(vals, list):
+            for item in vals:
+                _ingest_residue_spec(chains, item)
+    for cand in doc.get("candidates") or ():
+        if not isinstance(cand, dict):
+            continue
+        b_ch = cand.get("binder_chain")
+        b_seq = cand.get("sequence") or cand.get("binder_sequence")
+        if b_ch and isinstance(b_seq, str) and b_seq.strip():
+            _add_chain_range(chains, b_ch, 1, len(b_seq.strip()))
+        elif b_ch:
+            _chain_entry(chains, b_ch)
+        t_ch = cand.get("target_chain")
+        t_seq = cand.get("target_sequence")
+        if t_ch and isinstance(t_seq, str) and t_seq.strip():
+            _add_chain_range(chains, t_ch, 1, len(t_seq.strip()))
+        for ckey in ("hotspot_contacts", "forbidden_contacts", "residues"):
+            cvals = cand.get(ckey)
+            if isinstance(cvals, list):
+                for item in cvals:
+                    _ingest_residue_spec(chains, item)
+    # Finalize min..max bounds for chains that recorded multiple explicit residues if no explicit range exists.
+    return chains or None
+
+
+def _extract_chains_from_mmcif(text):
+    chains = {}
+    lines = text.splitlines()
+    i = 0
+    n = len(lines)
+    while i < n:
+        if lines[i].strip() == "loop_":
+            i += 1
+            cols = []
+            while i < n and lines[i].lstrip().startswith("_"):
+                cols.append(lines[i].strip().split()[0])
+                i += 1
+            if cols and any(c.startswith("_atom_site.") for c in cols):
+                idx_group = cols.index("_atom_site.group_PDB") if "_atom_site.group_PDB" in cols else None
+                pairs = []
+                if "_atom_site.auth_asym_id" in cols and "_atom_site.auth_seq_id" in cols:
+                    pairs.append((cols.index("_atom_site.auth_asym_id"), cols.index("_atom_site.auth_seq_id")))
+                if "_atom_site.label_asym_id" in cols and "_atom_site.label_seq_id" in cols:
+                    pairs.append((cols.index("_atom_site.label_asym_id"), cols.index("_atom_site.label_seq_id")))
+                max_idx = max([idx_group or 0, *(max(a, b) for a, b in pairs)]) if pairs else 0
+                while i < n:
+                    s = lines[i].strip()
+                    if not s or s.startswith("#") or s == "loop_" or s.startswith("_") or s.startswith("data_"):
+                        break
+                    toks = s.split()
+                    if len(toks) > max_idx and (idx_group is None or toks[idx_group] in ("ATOM", "HETATM")):
+                        for ch_i, res_i in pairs:
+                            ch = toks[ch_i]
+                            res = toks[res_i]
+                            if ch not in (".", "?") and res not in (".", "?"):
+                                _add_chain_residue(chains, ch, res)
+                    i += 1
+                continue
+        i += 1
+    for info in chains.values():
+        if info["residues"]:
+            info["ranges"].append((min(info["residues"]), max(info["residues"])))
+    return chains or None
+
+
+def _extract_chains_from_pdb(text):
+    chains = {}
+    for line in text.splitlines():
+        if len(line) >= 26 and line[:6] in ("ATOM  ", "HETATM"):
+            ch = line[21].strip()
+            res = line[22:26].strip()
+            if ch and res:
+                _add_chain_residue(chains, ch, res)
+    for info in chains.values():
+        if info["residues"]:
+            info["ranges"].append((min(info["residues"]), max(info["residues"])))
+    return chains or None
+
+
+def _build_structural_context(conn, rid, refs, cache=None):
+    """Inspect bound structural artifacts (TargetSpec, CandidateCohort, mmCIF, PDB) to collect valid chains/residues."""
+    if conn is None or not refs:
+        return None
+    cache = {} if cache is None else cache
+    assets = ArtifactService(conn)
+    merged = {}
+    for ref in dict.fromkeys(r for r in refs if isinstance(r, str) and r):
+        if ref not in cache:
+            parsed = None
+            row = conn.execute(
+                "SELECT kind, schema_ref, media_type, rel_path, bytes FROM artifacts WHERE artifact_ref=? AND run_id=?",
+                (ref, rid),
+            ).fetchone()
+            if row is not None and (row["bytes"] or 0) <= METRIC_READER_BYTES:
+                media = (row["media_type"] or "").partition(";")[0].strip().lower()
+                rel = (row["rel_path"] or "").lower()
+                kind = (row["kind"] or "").lower()
+                is_json = media == "application/json" or media.endswith("+json") or rel.endswith(".json")
+                is_cif = "cif" in media or rel.endswith((".cif", ".mmcif")) or "mmcif" in kind
+                is_pdb = "pdb" in media or rel.endswith(".pdb") or kind == "pdb"
+                try:
+                    if is_json and (row["bytes"] or 0) <= 262_144:
+                        doc = assets.read_json(ref)
+                        parsed = _extract_chains_from_json_doc(doc)
+                    elif is_cif:
+                        raw = assets.read_bytes(ref, max_bytes=METRIC_READER_BYTES).decode("utf-8", errors="ignore")
+                        parsed = _extract_chains_from_mmcif(raw)
+                    elif is_pdb:
+                        raw = assets.read_bytes(ref, max_bytes=METRIC_READER_BYTES).decode("utf-8", errors="ignore")
+                        parsed = _extract_chains_from_pdb(raw)
+                except Exception:
+                    parsed = None
+            cache[ref] = parsed
+        art_chains = cache[ref]
+        if not art_chains:
+            continue
+        for ch, info in art_chains.items():
+            dst = merged.setdefault(ch, {"residues": set(), "ranges": []})
+            dst["residues"].update(info["residues"])
+            dst["ranges"].extend(info["ranges"])
+    return {"chains": merged} if merged else None
+
+
+def _chain_locator_valid(structural_context, chain, start, end):
+    chains = structural_context.get("chains") if isinstance(structural_context, dict) else None
+    if not chains:
+        return True
+    info = chains.get(chain)
+    if info is None:
+        return False
+    if end < start:
+        return False
+
+    def _ok(pos):
+        if pos in info["residues"]:
+            return True
+        return any(lo <= pos <= hi for lo, hi in info["ranges"])
+
+    return _ok(start) and _ok(end)
+
+
+def _strip_non_metric_identifiers(text, *, structural_context=None):
+    """Remove strictly non-metric identifiers (IDs, versions, stages, validated residue locators) without relaxing numeric measurements."""
     prose = text
     for pattern in NON_METRIC_ID_PATTERNS:
         prose = pattern.sub(" ", prose)
+
+    def _chain_locator(match):
+        chain = match.group("chain")
+        start = int(match.group("start"))
+        end = int(match.group("end")) if match.group("end") else start
+        if structural_context and not _chain_locator_valid(structural_context, chain, start, end):
+            return match.group(0)
+        return " "
+
+    prose = CHAIN_RESIDUE_LOCATOR.sub(_chain_locator, prose)
 
     def _hyphen_or_underscore_id(match):
         token = match.group(0)
@@ -362,7 +644,7 @@ def _strip_non_metric_identifiers(text):
             return token
         if _UNIT_AFTER_ID.match(prose[match.end():]):
             return token
-        # Reject if the segment before the first digit is a metric/stopword (e.g. my-rmsd-2 or binder-plddt-56)
+        # Reject if any non-numeric segment is a metric word (e.g. my-rmsd-2, binder-plddt-56, ld50-20, ec50_5)
         segments = re.split(r"[-_]", token)
         if any(seg.lower() in _METRIC_WORD_PREFIXES for seg in segments if seg and not seg.isdigit()):
             return token
@@ -372,9 +654,9 @@ def _strip_non_metric_identifiers(text):
     return prose
 
 
-def _render(text, metrics, methods=(), *, protected=(), used=None, field=None):
+def _render(text, metrics, methods=(), *, protected=(), used=None, field=None, structural_context=None):
     if isinstance(text, list):
-        return [_render(part, metrics, methods, used=used) for part in text]
+        return [_render(part, metrics, methods, used=used, structural_context=structural_context) for part in text]
     if not isinstance(text, str):
         raise SchemaInvalid("Quantitative interpretation must be text")
     checked = text
@@ -392,12 +674,17 @@ def _render(text, metrics, methods=(), *, protected=(), used=None, field=None):
             return match[0]
         return ""
     prose = CALENDAR_YEAR.sub("", IDENTIFIER.sub(identifier, prose))
-    prose = _strip_non_metric_identifiers(prose)
+    prose = _strip_non_metric_identifiers(prose, structural_context=structural_context)
     for metric in metrics:
         for key, value in metric.get("scope", {}).items():
             if isinstance(value, (str, int)) and str(value).isdecimal():
                 prose = re.sub(r"\b" + re.escape(key) + r"\s+" + re.escape(str(value)) + r"\b", "", prose, flags=re.I)
-    if match := NUMBER.search(prose):
+    match = (
+        NUMBER.search(prose)
+        or _METRIC_PREFIX_NUMBER.search(prose)
+        or _EMBEDDED_DIGIT_METRIC_WORDS.search(prose)
+    )
+    if match:
         message = "Cite a declared metric for scientific numbers, for example {{metric:coverage}}"
         if field:
             fragment = prose[max(0, match.start() - 16):match.end() + 16].strip()
@@ -607,6 +894,8 @@ def render_report(conn, rid, bundle, *, current=False, auto_endpoints=False, met
     source_refs = {source["artifact_ref"] for source in bundle["sources"]}
     metrics = _cited(conn, rid, [s["artifact_ref"] for s in bundle["sources"]], cache)
     source_spans = _report_source_spans(conn, rid, bundle, metrics, live=auto_endpoints)
+    struct_cache = {}
+    bundle_structural_context = _build_structural_context(conn, rid, source_refs, struct_cache)
     for index, finding in enumerate(bundle["findings"]):
         quote = None
         entries = _cited(conn, rid, finding["source_refs"], cache)
@@ -614,7 +903,15 @@ def render_report(conn, rid, bundle, *, current=False, auto_endpoints=False, met
         pointer = f"/findings/{index}/text"
         cited_spans = source_spans(finding["text"], finding["source_refs"], pointer)
         try:
-            text = _render(finding["text"], entries, methods, protected=cited_spans, used=used, field=pointer)
+            text = _render(
+                finding["text"],
+                entries,
+                methods,
+                protected=cited_spans,
+                used=used,
+                field=pointer,
+                structural_context=bundle_structural_context,
+            )
         except SchemaInvalid as error:
             # A verified quotation is a source attribution, never an executed measurement.
             from . import v62_native, v62_sources
@@ -623,8 +920,15 @@ def render_report(conn, rid, bundle, *, current=False, auto_endpoints=False, met
             quote = v62_sources.report_quotation(conn, rid, bundle["scope"], finding, reads)
             if quote:
                 try:
-                    text = _render(finding["text"], entries, methods, protected=[*cited_spans, quote["finding_span"]],
-                                   used=used, field=pointer)
+                    text = _render(
+                        finding["text"],
+                        entries,
+                        methods,
+                        protected=[*cited_spans, quote["finding_span"]],
+                        used=used,
+                        field=pointer,
+                        structural_context=bundle_structural_context,
+                    )
                 except SchemaInvalid as error:
                     if current and "metric" not in error.details:
                         error.details["category"] = "module_report_structure"
@@ -711,7 +1015,7 @@ def render_report(conn, rid, bundle, *, current=False, auto_endpoints=False, met
             for index, part in enumerate(bundle[key]):
                 pointer = f"/{key}/{index}"
                 projected.append(_render(part, metrics, methods, protected=source_spans(part, source_refs, pointer),
-                                         field=pointer))
+                                         field=pointer, structural_context=bundle_structural_context))
             bundle[key] = projected
         except SchemaInvalid as error:
             if current and "metric" not in error.details:

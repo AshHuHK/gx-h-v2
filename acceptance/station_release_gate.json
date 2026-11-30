@@ -1,0 +1,70 @@
+{
+  "schema": "gx.station_release_gate/1",
+  "description": "Mandatory station release gate test IDs for GX-H Repair v2.1. Under `acceptance/run_suites.sh --station-release-gate`, any required test that is skipped, env_unexecuted, missing, failed, or errored forces a non-zero exit code.",
+  "suites": {
+    "harness": {
+      "required_tests": [
+        "acceptance.harness_refactor.catalog.test_open_discovery.OpenDiscovery.test_method_facts_separate_deployment_and_scientific_execution",
+        "acceptance.harness_refactor.field.test_literal_archive.LiteralArchive.test_real_job_without_query_file"
+      ]
+    },
+    "science_plugins": {
+      "required_tests": [
+        "acceptance.science_plugins.test_codex_runtime.CodexRuntimeOwnership.test_release_package_wins_over_matching_external_install",
+        "acceptance.science_plugins.test_design_screen.DesignScreenGate.test_gate_stops_only_a_listed_family",
+        "acceptance.science_plugins.test_enzyme_author_pool.AuthorPoolTransfer.test_trehalose_author_hits_rescored_by_identity",
+        "acceptance.science_plugins.test_enzyme_mining_jobs.EnzymeMiningJobs.test_ordinary_question_exposes_methods_without_activating_them",
+        "acceptance.science_plugins.test_enzyme_mining_jobs.EnzymeMiningJobs.test_trehalose_common_panel",
+        "acceptance.science_plugins.test_enzyme_thermal.EnzymeThermalEvidence.test_ezhit_report_is_the_thermal_job_input",
+        "acceptance.science_plugins.test_enzyme_thermal.EnzymeThermalEvidence.test_measured_maltose_control_and_unmatched_conditions",
+        "acceptance.science_plugins.test_enzyme_thermal.EnzymeThermalEvidence.test_ordinary_question_offers_temperature_evidence",
+        "acceptance.science_plugins.test_enzyme_thermal.EnzymeThermalEvidence.test_reported_heat_exposure_preserves_the_separate_readout",
+        "acceptance.science_plugins.test_manifest_schema.ManifestSchema.test_every_capability_bundle_satisfies_the_admission_schema",
+        "acceptance.science_plugins.test_mpnn_job_path.MpnnJobPath.test_cold_install_and_real_job",
+        "acceptance.science_plugins.test_no_global_codex.NoGlobalCodex.test_no_site_resolves_codex_through_path",
+        "acceptance.science_plugins.test_research_runtime.ResearchRuntime.test_internal_host_serves_a_completed_turn_and_measured_job",
+        "acceptance.science_plugins.test_research_runtime.ResearchRuntime.test_missing_executable_refuses_each_external_source_before_launch",
+        "acceptance.science_plugins.test_rfd4_gpu_job.Rfd4GpuJob.test_the_station_leases_a_gpu_and_drives_rfd4",
+        "acceptance.science_plugins.test_run_close.RunClose.test_compact_native_close_records_evidence_and_replays_one_terminal_decision",
+        "acceptance.science_plugins.test_repair_v2_gate11_auditor.Gate11AuditorRepairV2Tests.test_ast_pure_stdlib_zero_gx_core_or_plugin_imports",
+        "acceptance.science_plugins.test_repair_v2_gate11_auditor.Gate11AuditorRepairV2Tests.test_baseline_complete_v2_run_passes_strict_and_cli",
+        "acceptance.science_plugins.test_repair_v2_handoff_and_admission.RepairV2HandoffAndAdmissionTests.test_red_light_2_shared_source_id_never_pollutes_sibling_report",
+        "acceptance.science_plugins.test_repair_v2_science_verdicts.RepairV2ScienceVerdictsTest.test_04_mis_site_rejection_red_light_1_to_green",
+        "acceptance.science_plugins.test_repair_v2_science_verdicts.RepairV2ScienceVerdictsTest.test_06_site_hit_with_large_pose_rmsd_required_vs_optional",
+        "acceptance.science_plugins.test_repair_v21_gate11_and_bundle.RepairV21Gate11AndBundleTests.test_ast_pure_stdlib_auditor_and_exporter",
+        "acceptance.science_plugins.test_repair_v21_gate11_and_bundle.RepairV21Gate11AndBundleTests.test_req1_diagnostic_pose_fail_promotable_passes_strict_and_embedded_fallback",
+        "acceptance.science_plugins.test_repair_v21_gate11_and_bundle.RepairV21Gate11AndBundleTests.test_req1_tampered_downstream_required_dimensions_fails",
+        "acceptance.science_plugins.test_repair_v21_gate11_and_bundle.RepairV21Gate11AndBundleTests.test_req2_export_bundle_redaction_offline_replay_and_strict_isolation_block",
+        "acceptance.science_plugins.test_repair_v21_gate11_and_bundle.RepairV21Gate11AndBundleTests.test_req3_artifact_classification_auxiliary_and_stray_rejection",
+        "acceptance.science_plugins.test_repair_v21_gate11_and_bundle.RepairV21Gate11AndBundleTests.test_req4_penetrating_handoff_facts_trace_and_tamper_detection",
+        "acceptance.science_plugins.test_repair_v21_gate11_and_bundle.RepairV21Gate11AndBundleTests.test_req5_same_canonical_molecule_evaluated_twice_no_overwrite",
+        "acceptance.science_plugins.test_repair_v21_plugins_v3.RepairV21PluginsV3Test.test_01_contract_sha_and_immutability_of_v1_v2_packages",
+        "acceptance.science_plugins.test_repair_v21_plugins_v3.RepairV21PluginsV3Test.test_02_plugin_verify_catalog_ranking_and_required_governed_roles",
+        "acceptance.science_plugins.test_repair_v21_plugins_v3.RepairV21PluginsV3Test.test_03_anti_laundering_stage1a_to_stage1b_gx_annotated_and_native_struct_conn",
+        "acceptance.science_plugins.test_repair_v21_plugins_v3.RepairV21PluginsV3Test.test_04_chemical_geometry_sanity_checks_6ben_and_real_controls",
+        "acceptance.science_plugins.test_repair_v21_plugins_v3.RepairV21PluginsV3Test.test_05_cofold_eval_v3_evaluation_lineage_distinct_ids_and_metric_specs",
+        "acceptance.science_plugins.test_repair_v21_admission_adoption_partial.ContractPinInvariantTests.test_contract_sha_unchanged_and_dynamic_schema_extension_pure",
+        "acceptance.science_plugins.test_repair_v21_admission_adoption_partial.Track31PerRoleAdmissionAndLineageTests.test_boltz2_cofold_eval_v2_and_v3_fail_closed_when_only_target_spec_adopted",
+        "acceptance.science_plugins.test_repair_v21_admission_adoption_partial.Track31PerRoleAdmissionAndLineageTests.test_candidate_cohort_and_parent_cohort_upstream_lineage_without_re_adoption",
+        "acceptance.science_plugins.test_repair_v21_admission_adoption_partial.Track32ExplicitGoverningAdoptionTests.test_explicit_adoption_comparison_isolation_and_conflict_refusal",
+        "acceptance.science_plugins.test_repair_v21_admission_adoption_partial.Track33PartialSanitizationAndMetricsGuardsTests.test_partial_rejection_escalation_sanitized_e2e_and_lead_disposition",
+        "acceptance.science_plugins.test_repair_v21_admission_adoption_partial.Track33PartialSanitizationAndMetricsGuardsTests.test_v621_metrics_ic50_ec50_ld50_kd_blocked_and_20_amino_acids_allowed",
+        "acceptance.science_plugins.test_repair_v21_admission_adoption_partial.Track33PartialSanitizationAndMetricsGuardsTests.test_v621_metrics_bound_structural_context_validates_locators",
+        "acceptance.science_plugins.test_repair_v21_station_gate.StationReleaseGateAndBundleFixtureTests.test_committed_synthetic_portable_replay_bundle_passes_strict_bundle",
+        "acceptance.science_plugins.test_repair_v21_station_gate.StationReleaseGateAndBundleFixtureTests.test_station_release_gate_manifest_ids_resolve"
+      ],
+      "full_only_required_tests": [
+        "acceptance.science_plugins.test_no_global_codex.NoGlobalCodex.test_the_exempt_observer_really_only_observes"
+      ],
+      "slim_boundary_declarations": {
+        "acceptance.science_plugins.test_no_global_codex.NoGlobalCodex.test_the_exempt_observer_really_only_observes": "Checks gx-h/examples/p01_inventory.py, an observer example shipped only in the full research branch (science/multi-workflow), not in the slim deployment branch (integration/science-assets)."
+      }
+    },
+    "dual_pool": {
+      "required_tests": [
+        "test_dual_pool_mode_a.DualPoolAndModeATests.test_effort_mapping_and_model_canonicalization",
+        "test_dual_pool_mode_a.DualPoolAndModeATests.test_mode_a_seat_classification_and_persistence"
+      ]
+    }
+  }
+}

@@ -1,0 +1,73 @@
+{
+  "schema": "gx.target_spec/2",
+  "target_id": "test_target_v21",
+  "entities": [
+    {
+      "chain": "A",
+      "role": "target",
+      "molecule": "protein"
+    }
+  ],
+  "structure": {
+    "artifact_ref": "prepared-target.cif",
+    "format": "mmcif",
+    "sha256": "d64641c910c68cbaa5a357cd1c2ab75989206fefb503abf3188ef4bee789efe7"
+  },
+  "numbering": [],
+  "hotspot_origin": "pi_specified",
+  "hotspot_residues": [
+    {
+      "chain": "A",
+      "number": 10,
+      "scheme": "author",
+      "expected_residue": "ALA"
+    }
+  ],
+  "forbidden_residues": [
+    {
+      "chain": "A",
+      "number": 160,
+      "scheme": "author",
+      "expected_residue": "SER"
+    }
+  ],
+  "forbidden_clearance_angstrom": 4.0,
+  "design_constraints": {
+    "chemistry": "head_to_tail_amide",
+    "length_range": {
+      "min": 10,
+      "max": 16
+    }
+  },
+  "evaluation_criteria": {
+    "criteria_version": "1.1.0",
+    "frozen_at_goal_version": 1,
+    "frozen_at_branch_revision": "0",
+    "applicable_scope": "complex_site_targeted",
+    "dimensions": {
+      "geometry": {
+        "required": true,
+        "closure_required": true,
+        "chemistry": "head_to_tail_amide",
+        "bond_range_angstrom": [
+          1.28,
+          1.38
+        ],
+        "min_clash_angstrom": 2.0,
+        "forbidden_clearance_angstrom": 4.0
+      },
+      "site_contact": {
+        "required": true,
+        "hotspot_origin": "pi_specified",
+        "contact_cutoff_angstrom": 4.0,
+        "min_hotspot_hits": 1,
+        "min_hotspot_coverage": 0.0
+      },
+      "pose_preservation": {
+        "required": false,
+        "max_pose_rmsd_angstrom": 5.0
+      }
+    },
+    "confidence_gates": []
+  }
+}

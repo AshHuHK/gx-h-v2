@@ -1,0 +1,106 @@
+Universal Macrocycle Design Standard Operating Procedure (GX Station Playbook v1.2.0).
+
+This playbook defines the v1.2.0 (@3) end-to-end, zero-whitelist computational procedure for
+designing and evaluating covalently closed cyclic macrocycle binders against any supplied
+protein target. It upgrades the v1.1.0 (@2) workflow with governed-role admission enforcement
+(required_governed_roles), explicit governing version adoption via adopt_governing_versions,
+anti-laundering cross-stage _struct_conn provenance (GX_DERIVED_CLOSURE_ANNOTATION),
+head-to-tail closing chemical geometry sanity checks (absent OXT, peptide angles, CA-CA
+collapse check), per-evaluation cryptographic lineage (evaluation_id and evaluation_lineage),
+optional parent_cohort threading, and strict gx.candidate_cohort/3 outputs.
+
+1. STAGE 0 - TARGET PREPARATION, CRITERIA FREEZE, AND GOVERNING ADOPTION (macrocycle-target-prep@3)
+   Before spending any GPU budget, always run macrocycle-target-prep@3 (required_governed_roles=[])
+   on the raw target coordinate file (.cif, .mmcif, .pdb, or gzipped equivalent).
+   - Extract model 1 and primary alternate conformers, reading mmCIF _atom_site strictly by
+     column name and preserving both ATOM and backbone-bearing (N, CA, C) HETATM residues
+     (including D-amino acids and modified residues).
+   - Reconcile numbering across seq_idx, label_seq_id, auth_seq_id, and (when --target-sequence
+     is supplied) full-length UniProt sequence coordinates before mapping literature hotspots or
+     forbidden catalytic/decoy regions.
+   - Declare hotspot_origin explicitly:
+     * "pi_specified" or "researcher_explicit": requires non-empty explicit hotspots; enables
+       required site_contact gating by default (require_site_contact="auto").
+     * "auto_surface_heuristic": requires empty explicit hotspots; generates a geometric
+       exposure proxy (>= 8 A from forbidden sites) and MUST NEVER be promoted to a required
+       site-contact hard gate (require_site_contact="true" is refused fail-closed).
+   - Freeze pre-observation criteria before generating any designs: macrocycle-target-prep@3
+     emits prepared-target.cif, target-spec.json (gx.target_spec/2), residue-crosswalk.json,
+     and evaluation-criteria.json (gx.evaluation_criteria/1) carrying the exact SHA-256 of
+     target-spec.json (target_spec_sha256), frozen_at_goal_version, frozen_at_branch_revision,
+     applicable_scope, required dimensions, and confidence_gates.
+   - Governing Version Discipline (adopt_governing_versions vs evidence_refs):
+     * Downstream @3 methods declare required_governed_roles and enforce governed-version
+       admission: macrocycle-boltzgen-generate@3 and macrocycle-stage1-filter@3 require
+       governed ["target_spec"]; macrocycle-boltz2-cofold-eval@3 requires governed
+       ["target_spec", "evaluation_criteria"].
+     * When revising a target specification or evaluation criteria on a branch, formally adopt
+       the new governing artifact(s) via adopt_governing_versions rather than silently referencing
+       them; citing prior artifacts in evidence_refs for comparison or contrast does NOT adopt
+       them as the branch's active governing version.
+
+2. STAGE 1 - UNIVERSAL CYCLIC MACROCYCLE GENERATION (macrocycle-boltzgen-generate@3)
+   Generate head-to-tail cyclic macrocycle backbones and inverse-folded sequences offline on GPU
+   using macrocycle-boltzgen-generate@3 (required_governed_roles=["target_spec"]).
+   - Pass [prepared-target.cif, target-spec.json]. Inherit length_range (0/0) and
+     forbidden_clearance_angstrom (-1.0) from the frozen TargetSpec; explicit bare overrides
+     that disagree with frozen TargetSpec constraints are refused fail-closed.
+   - Record raw_structure_sha256 BEFORE restoring target auth_seq_ids or appending any GX
+     _struct_conn record, and inspect raw BoltzGen mmCIF _struct_conn BEFORE GX annotation.
+   - When a generated head-to-tail ring is geometrically closed ([1.28, 1.38] A) without native
+     model _struct_conn, GX appends a GX-tagged _struct_conn block (id=covale_gx1,
+     _struct_conn.details=GX_DERIVED_CLOSURE_ANNOTATION, preceded by comment
+     # GX_ADDED_STRUCT_CONN_ANNOTATION) without overwriting any native _struct_conn rows, and
+     records annotated_structure_sha256 alongside raw_structure_sha256.
+   - Emit strict gx.candidate_cohort/3 carrying topology_evidence_v3 (with
+     gx_added_annotation.counts_as_independent_evidence=false), deterministic evaluation_id,
+     full evaluation_lineage (stage="generation"), Duval least-rotation deduplication, and
+     top-candidate.cif.
+
+3. STAGE 2 - DETERMINISTIC STAGE-1 CLOSURE, CHEMICAL GEOMETRY, AND CLEARANCE QC (macrocycle-stage1-filter@3)
+   Gate every candidate macrocycle on CPU before orthogonal GPU co-folding using
+   macrocycle-stage1-filter@3 (required_governed_roles=["target_spec"]).
+   - Pass [structure, target_spec] or [structure, target_spec, parent_cohort] (passing the
+     upstream gx.candidate_cohort/3 threads member_id, parent_cohort_sha256, and upstream
+     raw_model_connectivity cleanly).
+   - Mandatory self-calibration against 4DJS, 7BOB, and 6RLV controls using raw finite floats.
+   - Zero _struct_conn Laundering: Stage-1 separates native _struct_conn rows from GX-tagged
+     rows (GX_DERIVED_CLOSURE_ANNOTATION / covale_gx* / # GX_ADDED_STRUCT_CONN_ANNOTATION) AND
+     inherits upstream origin_raw_model_connectivity from parent_cohort when supplied. A
+     GX-annotated CIF from BoltzGen MUST keep raw_model_connectivity.present=false and
+     gx_added_annotation.appended=true (counts_as_independent_evidence=false) both with and
+     without parent_cohort.
+   - Chemical Bonding Geometry Sanity Checks (head_to_tail_amide): verifies C-terminal closing
+     residue lacks residual free carboxyl oxygen OXT, closing peptide angles (CA-C-N, C-N-CA,
+     O-C-N) are physically valid, and closing CA(last)-CA(first) distance >= 2.2 A.
+   - Emit gx.candidate_cohort/3 with evaluation_id, evaluation_lineage (stage="stage1_filter"),
+     topology_evidence_v3 (including chemical_geometry_checks), and stage1-qc.json. Preserve
+     passing-candidate.cif bytes unchanged ONLY when overall_verdict == "PROMOTABLE".
+
+4. STAGE 3 - ORTHOGONAL CO-FOLDING, EVALUATION LINEAGE, AND 3-COLUMN VERDICTS (macrocycle-boltz2-cofold-eval@3)
+   Independently refold Stage-1 passing candidates with macrocycle-boltz2-cofold-eval@3
+   (required_governed_roles=["target_spec", "evaluation_criteria"]).
+   - Supply [structure, target_spec], [structure, target_spec, evaluation_criteria], or
+     [structure, target_spec, evaluation_criteria, parent_cohort]. Inherit frozen thresholds
+     and refuse conflicting bare overrides or target_spec_sha256 mismatches.
+   - Record raw_structure_sha256 on Boltz-2 model0_cif and inspect native _struct_conn BEFORE
+     appending any GX-tagged _struct_conn (covale_gx1 / GX_DERIVED_CLOSURE_ANNOTATION) on
+     refolded-complex.cif (annotated_structure_sha256).
+   - Validate post-refold closing chemical geometry (OXT absence, peptide angles, CA-CA >= 2.2 A)
+     and judge three orthogonal verdicts (geometry_verdict, site_contact_verdict,
+     pose_preservation_verdict -> PROMOTABLE | REJECTED | INSUFFICIENT_EVIDENCE) using raw
+     finite floats, never promoting INSUFFICIENT_EVIDENCE or downgrading missing-receptor runs.
+   - Emit unique per-evaluation evaluation_id and full evaluation_lineage (stage="stage2_cofold")
+     binding canonical_entity_key, member_id, input_structure_sha256, target_spec_sha256,
+     evaluation_criteria_sha256, parent_cohort_sha256, raw_structure_sha256, and
+     annotated_structure_sha256 so repeated evaluations of the same canonical macrocycle under
+     distinct conformations or criteria remain uniquely traceable in gx.candidate_cohort/3.
+
+5. STAGE 4 - EPISTEMIC DISCIPLINE AND DENOMINATOR TRANSPARENCY
+   - Always report full gx.candidate_cohort/3 denominators (generated, distinct_entities,
+     evaluated, passed, promotable, rejected, insufficient_evidence, interface_passed, and
+     stage_counts), distinguish raw model connectivity from GX-derived annotations, treat
+     confidence metrics (iptm, ptm, binder_mean_plddt, mean_ipae) as diagnostic unless frozen
+     pre-observation confidence_gates exist, and separate computational compatibility (layers
+     1-3) from unverified wet-lab synthesis, cyclization, stability, permeability, affinity,
+     and biological activity (layer 4).

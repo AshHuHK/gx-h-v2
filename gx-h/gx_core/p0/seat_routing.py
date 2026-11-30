@@ -1449,7 +1449,7 @@ def classify_governing_artifact_role(
         norm_in = str(input_role).strip().lower().replace("-", "_")
         if norm_in in ("target_spec", "gx_target_spec", "targetspec"):
             return "target_spec"
-        if norm_in in ("candidate_cohort", "gx_candidate_cohort", "candidatecohort"):
+        if norm_in in ("candidate_cohort", "parent_cohort", "gx_candidate_cohort", "candidatecohort"):
             return "candidate_cohort"
         if norm_in in ("evaluation_criteria", "gx_evaluation_criteria", "evaluationcriteria"):
             return "evaluation_criteria"
@@ -1484,6 +1484,116 @@ def classify_governing_artifact_role(
                 if role is not None:
                     return role
     return None
+
+
+def has_embedded_evaluation_criteria(
+    conn: sqlite3.Connection,
+    run_id: str,
+    artifact_ref: str | None,
+    *,
+    assets: ArtifactService | None = None,
+) -> bool:
+    """Return True iff artifact_ref is a gx.target_spec/2 JSON containing a non-empty embedded evaluation_criteria dict."""
+    if not isinstance(artifact_ref, str) or not artifact_ref:
+        return False
+    meta = conn.execute(
+        "SELECT media_type,rel_path,bytes FROM artifacts "
+        "WHERE artifact_ref=? AND (run_id=? OR run_id IS NULL)",
+        (artifact_ref, run_id),
+    ).fetchone()
+    if meta is None or (meta["bytes"] or 0) > CONSTRAINT_JSON_MAX_BYTES:
+        return False
+    media = (meta["media_type"] or "").partition(";")[0].strip().lower()
+    rel_path = (meta["rel_path"] or "").lower()
+    if not (media == "application/json" or media.endswith("+json") or rel_path.endswith(".json")):
+        return False
+    svc = assets if assets is not None else ArtifactService(conn)
+    try:
+        doc = svc.read_json(artifact_ref)
+    except Exception:
+        return False
+    if not isinstance(doc, dict):
+        return False
+    schema_name = str(doc.get("schema") or doc.get("schema_version") or "").strip().lower()
+    if not (schema_name.startswith("gx.target_spec/2") or schema_name.startswith("gx.macrocycle.target_spec/2")):
+        return False
+    embedded = doc.get("evaluation_criteria")
+    return isinstance(embedded, dict) and bool(embedded)
+
+
+def record_explicit_governing_adoptions(
+    tx: sqlite3.Connection,
+    run_id: str,
+    *,
+    decision_ref: str,
+    event_id: int,
+    actor: str,
+    adoptions: Iterable[Mapping[str, Any]],
+) -> list[dict[str, Any]]:
+    """Persist explicitly declared governing version adoptions and append v6.governing_version.adopted events."""
+    from ..persistence import store
+
+    if not _has_table(tx, "p0_branch_adopted_versions") or not adoptions:
+        return []
+    now = clock.now_iso()
+    persisted: list[dict[str, Any]] = []
+    for item in adoptions:
+        norm_branch = normalize_branch_id(item["branch_id"])
+        role = str(item["artifact_role"])
+        ref = str(item["artifact_ref"])
+        sha = str(item["artifact_sha256"])
+        tx.execute(
+            "INSERT INTO p0_branch_adopted_versions("
+            "run_id,branch_id,artifact_role,artifact_ref,artifact_sha256,decision_ref,event_id,adopted_at"
+            ") VALUES(?,?,?,?,?,?,?,?) "
+            "ON CONFLICT(run_id,branch_id,artifact_role) DO UPDATE SET "
+            "artifact_ref=excluded.artifact_ref,"
+            "artifact_sha256=excluded.artifact_sha256,"
+            "decision_ref=excluded.decision_ref,"
+            "event_id=excluded.event_id,"
+            "adopted_at=excluded.adopted_at "
+            "WHERE excluded.event_id >= p0_branch_adopted_versions.event_id",
+            (run_id, norm_branch, role, ref, sha, decision_ref, int(event_id), now),
+        )
+        payload: dict[str, Any] = {
+            "branch_id": norm_branch,
+            "artifact_role": role,
+            "artifact_ref": ref,
+            "artifact_sha256": sha,
+            "decision_ref": decision_ref,
+            "decision_event_id": int(event_id),
+            "adoption_mode": "explicit",
+        }
+        if item.get("embedded_in_target_spec"):
+            payload["embedded_in_target_spec"] = True
+        adopt_event_id = None
+        if _has_table(tx, "events"):
+            adopt_event_id = store.append_event(
+                tx,
+                run_id=run_id,
+                kind="v6.governing_version.adopted",
+                actor=actor,
+                subject_kind="branch",
+                subject_id=norm_branch,
+                payload=payload,
+            )
+        record = {
+            "run_id": run_id,
+            "branch_id": norm_branch,
+            "artifact_role": role,
+            "artifact_ref": ref,
+            "artifact_sha256": sha,
+            "decision_ref": decision_ref,
+            "event_id": int(event_id),
+            "adopted_at": now,
+            "adoption_mode": "explicit",
+        }
+        if item.get("embedded_in_target_spec"):
+            record["embedded_in_target_spec"] = True
+        if adopt_event_id is not None:
+            record["adoption_event_id"] = adopt_event_id
+        persisted.append(record)
+    return persisted
 
 
 def record_branch_adopted_versions(

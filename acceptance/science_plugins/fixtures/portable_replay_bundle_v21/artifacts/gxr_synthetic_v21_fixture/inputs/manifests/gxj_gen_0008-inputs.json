@@ -1,0 +1,1 @@
+{"inputs": [{"role": "structure", "artifact_ref": "gxa_0003", "sha256": "d64641c910c68cbaa5a357cd1c2ab75989206fefb503abf3188ef4bee789efe7", "bytes": 640}, {"role": "target_spec", "artifact_ref": "gxa_0004", "sha256": "3cb79f9177420d1a234d949bf3697317fa12c068c2c3651b7bfe7ec2e0c7fd31", "bytes": 1683}]}

@@ -1,0 +1,6 @@
+{"type":"session_meta","payload":{"id":"thr_mod_gxr_synthetic_v21_fixture","session_id":"thr_mod_gxr_synthetic_v21_fixture","model_provider":"openai"}}
+{"type":"event_msg","payload":{"type":"turn_started","turn_id":"turn_mod_gxr_synthetic_v21_fixture"}}
+{"type":"turn_context","payload":{"turn_id":"turn_mod_gxr_synthetic_v21_fixture","model":"gpt-6.2-astra"}}
+{"type":"token_usage_record","payload":{"turn_id":"turn_mod_gxr_synthetic_v21_fixture","thread_id":"thr_mod_gxr_synthetic_v21_fixture","response_id":"resp_turn_mod_gxr_synthetic_v21_fixture"}}
+{"type":"event_msg","payload":{"type":"item_completed","thread_id":"thr_mod_gxr_synthetic_v21_fixture","turn_id":"turn_mod_gxr_synthetic_v21_fixture","item":{"type":"DynamicToolCall","id":"exec-mod-read-01","tool":"gx_read_artifact","arguments":{"ref":"gxa_0026"},"status":"completed","content_items":[{"type":"inputText","text":"{\"artifact_ref\": \"gxa_0026\", \"eof\": true}"}]}}}
+{"type":"event_msg","payload":{"type":"turn_complete","turn_id":"turn_mod_gxr_synthetic_v21_fixture"}}

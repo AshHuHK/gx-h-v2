@@ -1,0 +1,29 @@
+{
+  "id": "org.gx.macrocycle-boltzgen",
+  "version": "1.2.0",
+  "api_version": "1.0",
+  "kind": "bundle",
+  "entrypoint": "plugin:register",
+  "gx_compat": ">=3.0,<4.0",
+  "dependencies": [],
+  "labels": {
+    "gx_capability_collections": "macrocycle_design",
+    "gx_capability_tags": "macrocycle_backbone_generation,macrocycle_design,cyclic_peptide,peptide_design,binder_interface_design,structure_generation",
+    "gx_capability_tags_zh": "大环主链生成,大环肽设计,环肽设计,多肽设计,结合剂界面设计,结构生成",
+    "gx_required_governed_roles": "target_spec",
+    "gx_science_io": "gx.target_spec/1|2 + structure -> gx.candidate_cohort/3 + top-candidate.cif + structures/"
+  },
+  "extensions": [
+    {
+      "id": "macrocycle-boltzgen-generate",
+      "contract": "capability",
+      "version": "3.0"
+    },
+    {
+      "id": "macrocycle-boltzgen-generate-binding",
+      "contract": "goal_method",
+      "version": "3.0"
+    }
+  ],
+  "description": "Generate de novo cyclic macrocycle binders against any supplied protein target using BoltzGen (v3 / @3): declares required_governed_roles=['target_spec'], accepts gx.target_spec/1 or gx.target_spec/2, refuses bare parameter overrides conflicting with frozen TargetSpec constraints, records raw_structure_sha256 before restoring target auth_seq_ids or appending GX-tagged _struct_conn (covale_gx1 / GX_DERIVED_CLOSURE_ANNOTATION / # GX_ADDED_STRUCT_CONN_ANNOTATION), emits anti-laundering topology_evidence_v3 and evaluation_lineage with deterministic evaluation_id, deduplicates cyclic shifts by Duval least rotation, and publishes strict gx.candidate_cohort/3 plus top-candidate.cif and structures/."
+}

@@ -1,0 +1,26 @@
+{
+  "schema": "gx.macrocycle-cofold-eval/2",
+  "refolded_complex_sha256": "f14b2b889014b893a069637d28ca56c2940a56f857a0b2a723c190782a073a9c",
+  "verdicts": {
+    "geometry_verdict": "PASS",
+    "site_contact_verdict": "PASS",
+    "pose_preservation_verdict": "FAIL",
+    "confidence_gate_verdict": "N/A",
+    "overall_verdict": "PROMOTABLE",
+    "passed_all": true,
+    "applicable_scope": "complex_site_targeted",
+    "required_dimensions": [
+      "geometry",
+      "site_contact"
+    ],
+    "rejection_reasons": [],
+    "insufficient_evidence_reasons": []
+  },
+  "raw_measurements": {
+    "closure_bond_length_angstrom": 1.32,
+    "min_forbidden_clearance_angstrom": 12.0,
+    "hotspot_coverage_fraction": 1.0,
+    "complex_binder_pose_rmsd_angstrom": 13.999999731599793,
+    "binder_backbone_rmsd_angstrom": 0.0
+  }
+}

@@ -1,0 +1,117 @@
+{
+  "schema": "gx.candidate_cohort/3",
+  "cohort_id": "s1-gxr_synthetic_v21_fixture",
+  "target_id": "test_target_v21",
+  "produced_by": {
+    "capability": "macrocycle-stage1-filter@3"
+  },
+  "candidates": [
+    {
+      "candidate_id": "stage1-000",
+      "chemistry": "head_to_tail_amide",
+      "sequence": "TVTVNGVTVRTPTG",
+      "length": 14,
+      "canonical_entity_key": "head_tail:GTVTVNGVTVRTPT",
+      "closure": {
+        "declared_connections": 1,
+        "bond_length_in_range": true,
+        "bond_length_angstrom": 1.33,
+        "accepted_range_angstrom": [
+          1.28,
+          1.38
+        ]
+      },
+      "topology_evidence": {
+        "input_closure_requirement": {
+          "chemistry": "head_to_tail_amide",
+          "cyclic_requested": true,
+          "source": "target_spec.design_constraints.chemistry"
+        },
+        "raw_model_connectivity": {
+          "present": false,
+          "declared_connections": 0,
+          "connection_ids": [],
+          "inspected_before_gx_annotation": true
+        },
+        "gx_added_annotation": {
+          "appended": true,
+          "counts_as_independent_evidence": false,
+          "reason": "GX convenience annotation only; never counts as independent evidence",
+          "inherited_from_upstream": true
+        },
+        "coordinate_measured_closure": {
+          "atom_pair": "C_last-N_first",
+          "raw_bond_length_angstrom": 1.33,
+          "accepted_range_angstrom": [
+            1.28,
+            1.38
+          ],
+          "in_range": true
+        }
+      },
+      "verdicts": {
+        "geometry_verdict": "PASS",
+        "site_contact_verdict": "N/A",
+        "pose_preservation_verdict": "N/A",
+        "confidence_gate_verdict": "N/A",
+        "overall_verdict": "PROMOTABLE",
+        "passed_all": true,
+        "applicable_scope": "stage1_geometry",
+        "required_dimensions": [
+          "geometry"
+        ],
+        "rejection_reasons": [],
+        "insufficient_evidence_reasons": []
+      },
+      "raw_measurements": {
+        "closure_bond_length_angstrom": 1.33,
+        "min_forbidden_clearance_angstrom": 12.0
+      },
+      "structure": {
+        "artifact_ref": "passing-candidate.cif",
+        "format": "mmcif",
+        "sha256": "b6200f4e9ef7556d3abb40a075aaaa23d34ce40f32cc63f4b08b75c3bb80dd96"
+      },
+      "scores": [],
+      "filters": [
+        {
+          "filter": "struct_conn_declared",
+          "passed": true
+        },
+        {
+          "filter": "closure_bond_length",
+          "passed": true
+        },
+        {
+          "filter": "intra_ring_steric_clash",
+          "passed": true
+        },
+        {
+          "filter": "forbidden_region_clearance",
+          "passed": true
+        }
+      ],
+      "evaluation_id": "eval_s1_gxr_synthetic_v21_fixture",
+      "evaluation_lineage": {
+        "evaluation_id": "eval_s1_gxr_synthetic_v21_fixture",
+        "stage": "stage1_filter",
+        "canonical_entity_key": "head_tail:GTVTVNGVTVRTPT",
+        "member_id": "boltzgen-000",
+        "input_structure_sha256": "b6200f4e9ef7556d3abb40a075aaaa23d34ce40f32cc63f4b08b75c3bb80dd96",
+        "target_spec_sha256": "3cb79f9177420d1a234d949bf3697317fa12c068c2c3651b7bfe7ec2e0c7fd31",
+        "parent_cohort_artifact_ref": "candidate-cohort.json",
+        "parent_cohort_sha256": "88f6cf749221242a7ab9ddd447a820bc12bc6c9a4bee89f0d2355e55e47f862e",
+        "evaluation_criteria_sha256": null,
+        "raw_structure_sha256": null,
+        "annotated_structure_sha256": "b6200f4e9ef7556d3abb40a075aaaa23d34ce40f32cc63f4b08b75c3bb80dd96"
+      }
+    }
+  ],
+  "denominators": {
+    "generated": 1,
+    "distinct_entities": 1,
+    "evaluated": 1,
+    "passed": 1,
+    "stage_counts": []
+  }
+}

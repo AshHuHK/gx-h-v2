@@ -1,0 +1,85 @@
+{
+  "schema": "gx.candidate_cohort/2",
+  "cohort_id": "bg-gxr_synthetic_v21_fixture",
+  "target_id": "test_target_v21",
+  "produced_by": {
+    "capability": "macrocycle-boltzgen-generate@2"
+  },
+  "candidates": [
+    {
+      "candidate_id": "boltzgen-000",
+      "chemistry": "head_to_tail_amide",
+      "sequence": "TVTVNGVTVRTPTG",
+      "length": 14,
+      "canonical_entity_key": "head_tail:GTVTVNGVTVRTPT",
+      "closure": {
+        "declared_connections": 1,
+        "bond_length_in_range": true,
+        "bond_length_angstrom": 1.33,
+        "accepted_range_angstrom": [
+          1.28,
+          1.38
+        ]
+      },
+      "topology_evidence": {
+        "input_closure_requirement": {
+          "chemistry": "head_to_tail_amide",
+          "cyclic_requested": true,
+          "source": "target_spec.design_constraints.chemistry"
+        },
+        "raw_model_connectivity": {
+          "present": false,
+          "declared_connections": 0,
+          "connection_ids": [],
+          "inspected_before_gx_annotation": true
+        },
+        "gx_added_annotation": {
+          "appended": true,
+          "counts_as_independent_evidence": false,
+          "reason": "GX convenience annotation only; never counts as independent evidence"
+        },
+        "coordinate_measured_closure": {
+          "atom_pair": "C_last-N_first",
+          "raw_bond_length_angstrom": 1.33,
+          "accepted_range_angstrom": [
+            1.28,
+            1.38
+          ],
+          "in_range": true
+        }
+      },
+      "verdicts": {
+        "geometry_verdict": "PASS",
+        "site_contact_verdict": "N/A",
+        "pose_preservation_verdict": "N/A",
+        "confidence_gate_verdict": "N/A",
+        "overall_verdict": "PROMOTABLE",
+        "passed_all": true,
+        "applicable_scope": "stage1_geometry",
+        "required_dimensions": [
+          "geometry"
+        ],
+        "rejection_reasons": [],
+        "insufficient_evidence_reasons": []
+      },
+      "raw_measurements": {
+        "closure_bond_length_angstrom": 1.33,
+        "min_forbidden_clearance_angstrom": 12.0
+      },
+      "structure": {
+        "artifact_ref": "structures/boltzgen-000.cif",
+        "format": "mmcif",
+        "sha256": "b6200f4e9ef7556d3abb40a075aaaa23d34ce40f32cc63f4b08b75c3bb80dd96"
+      },
+      "scores": [],
+      "filters": []
+    }
+  ],
+  "denominators": {
+    "generated": 1,
+    "distinct_entities": 1,
+    "evaluated": 1,
+    "passed": 1,
+    "stage_counts": []
+  }
+}

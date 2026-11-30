@@ -166,15 +166,235 @@ def _resolve_job_branch(conn, run_id, owner, binding):
     return "run"
 
 
-def _verify_branch_adopted_versions(conn, run_id, owner, binding, frozen_inputs):
-    """Single-point branch-adopted version verification at Job admission."""
+_BUILTIN_REQUIRED_GOVERNED_ROLES = {
+    "macrocycle-target-prep@2": (),
+    "macrocycle-target-prep@3": (),
+    "macrocycle-boltzgen-generate@2": ("target_spec",),
+    "macrocycle-boltzgen-generate@3": ("target_spec",),
+    "macrocycle-stage1-filter@2": ("target_spec",),
+    "macrocycle-stage1-filter@3": ("target_spec",),
+    "macrocycle-boltz2-cofold-eval@2": ("target_spec", "evaluation_criteria"),
+    "macrocycle-boltz2-cofold-eval@3": ("target_spec", "evaluation_criteria"),
+}
+_VALID_COHORT_RUN_ORIGINS = frozenset({"INGEST", "RUN_INPUT", "USER_INPUT", "PI_ORIGINAL", "UPLOAD"})
+
+
+def _parse_required_governed_roles(raw):
+    if raw is None:
+        return None
+    if isinstance(raw, str):
+        items = [part.strip() for part in raw.split(",") if part.strip()]
+        return tuple(dict.fromkeys(items))
+    if isinstance(raw, (list, tuple, set)):
+        items = [str(part).strip() for part in raw if isinstance(part, str) and part.strip()]
+        return tuple(dict.fromkeys(items))
+    return None
+
+
+def _resolve_required_governed_roles(conn, run_id, cap, *, local=None, bundle=None):
+    """Resolve required_governed_roles from catalog descriptor, provider plugin labels, bundle manifest, or @2/@3 fallback."""
+    from . import capability_views
+    from ..plugins import goal
+
+    entry = None
+    if isinstance(local, dict) and isinstance(local.get("descriptor"), dict):
+        entry = local["descriptor"]
+    if entry is None:
+        try:
+            revision = capability_views.latest(conn, run_id)
+        except Exception:
+            revision = None
+        if revision:
+            entry = next(
+                (record for record in revision.get("catalog", ()) if record.get("capability_version") == cap),
+                None,
+            )
+    if entry is None:
+        try:
+            entry = next(
+                (item for item in goal.catalog(conn, run_id) if item.get("capability_version") == cap),
+                None,
+            )
+        except Exception:
+            entry = None
+
+    if isinstance(entry, dict):
+        if "required_governed_roles" in entry and entry["required_governed_roles"] is not None:
+            parsed = _parse_required_governed_roles(entry["required_governed_roles"])
+            if parsed is not None:
+                return parsed
+        if entry.get("plugin"):
+            try:
+                pkg = goal._provider(entry)
+            except Exception:
+                pkg = None
+            if pkg is not None and "gx_required_governed_roles" in pkg.manifest.labels:
+                parsed = _parse_required_governed_roles(pkg.manifest.labels["gx_required_governed_roles"])
+                if parsed is not None:
+                    return parsed
+
+    if isinstance(bundle, dict) and isinstance(bundle.get("manifest"), dict):
+        m = bundle["manifest"]
+        if "required_governed_roles" in m and m["required_governed_roles"] is not None:
+            parsed = _parse_required_governed_roles(m["required_governed_roles"])
+            if parsed is not None:
+                return parsed
+        labels = m.get("labels")
+        if isinstance(labels, dict) and "gx_required_governed_roles" in labels:
+            parsed = _parse_required_governed_roles(labels["gx_required_governed_roles"])
+            if parsed is not None:
+                return parsed
+
+    if cap in _BUILTIN_REQUIRED_GOVERNED_ROLES:
+        return _BUILTIN_REQUIRED_GOVERNED_ROLES[cap]
+    return None
+
+
+def _verify_cohort_lineage(conn, run_id, branch_id, entry, *, explicitly_adopted=False):
+    """Verify upstream lineage for candidate_cohort / parent_cohort inputs within this Run."""
+    from . import seat_routing
+
+    art_ref = entry["artifact_ref"]
+    supplied_sha = entry["sha256"]
+    art_row = conn.execute(
+        "SELECT run_id, job_id, sha256, origin FROM artifacts WHERE artifact_ref=? AND run_id=?",
+        (art_ref, run_id),
+    ).fetchone()
+    if art_row is None or art_row["sha256"] != supplied_sha:
+        _refuse(
+            "invalid_upstream_cohort_lineage",
+            f"Cohort input {art_ref} is absent or digest-mismatched in run {run_id}",
+            role="candidate_cohort",
+            input_role=entry.get("role"),
+            artifact_ref=art_ref,
+            supplied_sha256=supplied_sha,
+            branch_id=branch_id,
+        )
+    origin = (art_row["origin"] or "").strip().upper()
+    job_id = art_row["job_id"]
+    if origin == "JOB_OUTPUT":
+        if not job_id:
+            _refuse(
+                "invalid_upstream_cohort_lineage",
+                f"Cohort input {art_ref} claims JOB_OUTPUT origin without a producing job_id",
+                role="candidate_cohort",
+                input_role=entry.get("role"),
+                artifact_ref=art_ref,
+                branch_id=branch_id,
+            )
+        job_row = conn.execute(
+            "SELECT run_id, status FROM jobs WHERE job_id=?",
+            (job_id,),
+        ).fetchone()
+        if job_row is None or job_row["run_id"] != run_id or job_row["status"] != "SUCCEEDED":
+            _refuse(
+                "invalid_upstream_cohort_lineage",
+                f"Cohort input {art_ref} comes from job {job_id} which is missing, outside run {run_id}, or not SUCCEEDED",
+                role="candidate_cohort",
+                input_role=entry.get("role"),
+                artifact_ref=art_ref,
+                producer_job_id=job_id,
+                producer_status=job_row["status"] if job_row else None,
+                branch_id=branch_id,
+            )
+        sealed = read_manifest(conn, job_id, missing_ok=True)
+        completion = sealed.get("completion") if sealed else None
+        outputs = (completion.get("outputs") or ()) if isinstance(completion, dict) else ()
+        matched_out = any(
+            isinstance(o, dict) and o.get("artifact_ref") == art_ref and o.get("sha256") == supplied_sha
+            for o in outputs
+        )
+        if not sealed or not completion or completion.get("status") != "SUCCEEDED" or not matched_out:
+            _refuse(
+                "invalid_upstream_cohort_lineage",
+                f"Cohort input {art_ref} is not confirmed in a sealed SUCCEEDED execution manifest for job {job_id}",
+                role="candidate_cohort",
+                input_role=entry.get("role"),
+                artifact_ref=art_ref,
+                producer_job_id=job_id,
+                branch_id=branch_id,
+            )
+        if seat_routing._has_table(conn, "v6_nodes"):
+            node_rows = conn.execute(
+                "SELECT node_id, branch_id, status FROM v6_nodes WHERE run_id=? AND job_id=?",
+                (run_id, job_id),
+            ).fetchall()
+            if node_rows and not any(r["status"] in ("SUCCEEDED", "REUSED") for r in node_rows):
+                _refuse(
+                    "invalid_upstream_cohort_lineage",
+                    f"Cohort input {art_ref} comes from graph node(s) for job {job_id} with non-succeeded status",
+                    role="candidate_cohort",
+                    input_role=entry.get("role"),
+                    artifact_ref=art_ref,
+                    producer_job_id=job_id,
+                    branch_id=branch_id,
+                )
+        return {
+            "role": "candidate_cohort",
+            "input_role": entry.get("role"),
+            "artifact_ref": art_ref,
+            "sha256": supplied_sha,
+            "origin": origin,
+            "producer_job_id": job_id,
+            "lineage_status": "verified_upstream_job_output",
+        }
+    if origin in _VALID_COHORT_RUN_ORIGINS:
+        return {
+            "role": "candidate_cohort",
+            "input_role": entry.get("role"),
+            "artifact_ref": art_ref,
+            "sha256": supplied_sha,
+            "origin": origin,
+            "lineage_status": "verified_run_input",
+        }
+    if explicitly_adopted:
+        return {
+            "role": "candidate_cohort",
+            "input_role": entry.get("role"),
+            "artifact_ref": art_ref,
+            "sha256": supplied_sha,
+            "origin": origin or None,
+            "lineage_status": "verified_adopted_cohort",
+        }
+    _refuse(
+        "invalid_upstream_cohort_lineage",
+        f"Cohort input {art_ref} lacks verified upstream job or run-input lineage (origin={origin or None!r})",
+        role="candidate_cohort",
+        input_role=entry.get("role"),
+        artifact_ref=art_ref,
+        origin=origin or None,
+        branch_id=branch_id,
+    )
+
+
+def _verify_branch_adopted_versions(
+    conn,
+    run_id,
+    owner,
+    binding,
+    frozen_inputs,
+    *,
+    capability=None,
+    required_governed_roles=None,
+):
+    """Single-point per-role branch-adopted version and cohort lineage verification at Job admission."""
     from . import seat_routing
 
     branch_id = seat_routing.normalize_branch_id(_resolve_job_branch(conn, run_id, owner, binding))
     adopted = seat_routing.adopted_branch_versions(conn, run_id, branch_id)
     assets = ArtifactService(conn)
+    required_roles = _parse_required_governed_roles(required_governed_roles)
+    required_roles_set = set(required_roles) if required_roles is not None else set()
+
     checked_roles = []
+    checked_lineage_inputs = []
     governing_refs = []
+    verified_roles_seen = set()
+
+    cohort_entries = []
+    spec_entries = []
+    supplied_target_spec = None
+
     for entry in frozen_inputs:
         gov_role = seat_routing.classify_governing_artifact_role(
             conn,
@@ -185,16 +405,112 @@ def _verify_branch_adopted_versions(conn, run_id, owner, binding, frozen_inputs)
         )
         if gov_role is None:
             continue
-        expected = adopted.get(gov_role)
-        if expected is None:
+        if gov_role == "candidate_cohort":
+            cohort_entries.append(entry)
+        else:
+            spec_entries.append((gov_role, entry))
+            if gov_role == "target_spec" and supplied_target_spec is None:
+                supplied_target_spec = entry
+
+    # 1. Verify candidate_cohort / parent_cohort inputs via upstream lineage (no per-stage Lead re-adoption required).
+    #    If the branch explicitly adopted a candidate_cohort in p0_branch_adopted_versions, still enforce exact match.
+    for entry in cohort_entries:
+        expected_coh = adopted.get("candidate_cohort")
+        if expected_coh is not None:
+            if (entry["artifact_ref"], entry["sha256"]) != (expected_coh["artifact_ref"], expected_coh["artifact_sha256"]):
+                _refuse(
+                    "branch_adopted_version_mismatch",
+                    f"Job input {entry['artifact_ref']} for role candidate_cohort does not match "
+                    f"branch {branch_id}'s governing adopted version {expected_coh['artifact_ref']}",
+                    role="candidate_cohort",
+                    input_role=entry.get("role"),
+                    supplied_artifact_ref=entry["artifact_ref"],
+                    supplied_sha256=entry["sha256"],
+                    expected_artifact_ref=expected_coh["artifact_ref"],
+                    expected_sha256=expected_coh["artifact_sha256"],
+                    branch_id=branch_id,
+                    adopted_scope=expected_coh["branch_id"],
+                    governing_decision_ref=expected_coh["decision_ref"],
+                )
+            lineage_rec = _verify_cohort_lineage(conn, run_id, branch_id, entry, explicitly_adopted=True)
+            checked_lineage_inputs.append(lineage_rec)
+            governing_refs.append(expected_coh["decision_ref"])
+            verified_roles_seen.add("candidate_cohort")
             checked_roles.append({
+                "role": "candidate_cohort",
+                "input_role": entry.get("role"),
+                "artifact_ref": entry["artifact_ref"],
+                "sha256": entry["sha256"],
+                "expected_artifact_ref": expected_coh["artifact_ref"],
+                "expected_sha256": expected_coh["artifact_sha256"],
+                "governing_decision_ref": expected_coh["decision_ref"],
+                "adopted_scope": expected_coh["branch_id"],
+                "required": "candidate_cohort" in required_roles_set,
+                "status": "verified",
+            })
+        else:
+            lineage_rec = _verify_cohort_lineage(conn, run_id, branch_id, entry, explicitly_adopted=False)
+            checked_lineage_inputs.append(lineage_rec)
+
+    # 2. Per-role verification for governing spec roles (target_spec, evaluation_criteria).
+    for gov_role, entry in spec_entries:
+        is_required = gov_role in required_roles_set
+        expected = adopted.get(gov_role)
+        # Support 2-input boltz2-cofold-eval fallback: when no standalone evaluation_criteria is adopted on the
+        # branch, an evaluation_criteria input pointing to the exact adopted gx.target_spec/2 containing embedded
+        # evaluation_criteria is satisfied via that adopted target_spec.
+        if (
+            gov_role == "evaluation_criteria"
+            and expected is None
+            and "target_spec" in adopted
+            and supplied_target_spec is not None
+            and (entry["artifact_ref"], entry["sha256"]) == (supplied_target_spec["artifact_ref"], supplied_target_spec["sha256"])
+            and (entry["artifact_ref"], entry["sha256"]) == (adopted["target_spec"]["artifact_ref"], adopted["target_spec"]["artifact_sha256"])
+            and seat_routing.has_embedded_evaluation_criteria(conn, run_id, entry["artifact_ref"], assets=assets)
+        ):
+            ts_exp = adopted["target_spec"]
+            governing_refs.append(ts_exp["decision_ref"])
+            verified_roles_seen.add("evaluation_criteria")
+            checked_roles.append({
+                "role": "evaluation_criteria",
+                "input_role": entry.get("role"),
+                "artifact_ref": entry["artifact_ref"],
+                "sha256": entry["sha256"],
+                "expected_artifact_ref": ts_exp["artifact_ref"],
+                "expected_sha256": ts_exp["artifact_sha256"],
+                "governing_decision_ref": ts_exp["decision_ref"],
+                "adopted_scope": ts_exp["branch_id"],
+                "adopted_via": "embedded_in_target_spec",
+                "required": is_required,
+                "status": "verified",
+            })
+            continue
+
+        if expected is None:
+            role_entry = {
                 "role": gov_role,
                 "input_role": entry.get("role"),
                 "artifact_ref": entry["artifact_ref"],
                 "sha256": entry["sha256"],
+                "required": is_required,
                 "status": "no_governing_adoption",
-            })
+            }
+            checked_roles.append(role_entry)
+            if is_required:
+                _refuse(
+                    "missing_required_governing_adoption",
+                    f"Job {capability or 'unknown'} requires formally adopted governing version for role {gov_role} on branch {branch_id}",
+                    role=gov_role,
+                    input_role=entry.get("role"),
+                    supplied_artifact_ref=entry["artifact_ref"],
+                    supplied_sha256=entry["sha256"],
+                    branch_id=branch_id,
+                    capability=capability,
+                    required_governed_roles=list(required_roles or ()),
+                    checked_roles=checked_roles,
+                )
             continue
+
         if (entry["artifact_ref"], entry["sha256"]) != (expected["artifact_ref"], expected["artifact_sha256"]):
             _refuse(
                 "branch_adopted_version_mismatch",
@@ -211,6 +527,7 @@ def _verify_branch_adopted_versions(conn, run_id, owner, binding, frozen_inputs)
                 governing_decision_ref=expected["decision_ref"],
             )
         governing_refs.append(expected["decision_ref"])
+        verified_roles_seen.add(gov_role)
         checked_roles.append({
             "role": gov_role,
             "input_role": entry.get("role"),
@@ -220,15 +537,71 @@ def _verify_branch_adopted_versions(conn, run_id, owner, binding, frozen_inputs)
             "expected_sha256": expected["artifact_sha256"],
             "governing_decision_ref": expected["decision_ref"],
             "adopted_scope": expected["branch_id"],
+            "required": is_required,
             "status": "verified",
         })
+
+    # 3. Fail-closed if any declared required role was missing altogether from frozen_inputs or adoptions.
+    for req_role in (required_roles or ()):
+        if req_role not in verified_roles_seen:
+            if req_role not in adopted:
+                _refuse(
+                    "missing_required_governing_adoption",
+                    f"Job {capability or 'unknown'} requires formally adopted governing version for role {req_role} on branch {branch_id}",
+                    role=req_role,
+                    branch_id=branch_id,
+                    capability=capability,
+                    required_governed_roles=list(required_roles),
+                    checked_roles=checked_roles,
+                )
+            _refuse(
+                "missing_required_governing_input",
+                f"Job {capability or 'unknown'} is missing required governed input for role {req_role} on branch {branch_id}",
+                role=req_role,
+                branch_id=branch_id,
+                capability=capability,
+                required_governed_roles=list(required_roles),
+                expected_artifact_ref=adopted[req_role]["artifact_ref"],
+                expected_sha256=adopted[req_role]["artifact_sha256"],
+                checked_roles=checked_roles,
+            )
+
+    # 4. Never allow mixed partial adoption (some governing roles verified, others missing) to pass as verified.
+    role_statuses = {c["status"] for c in checked_roles}
+    if "verified" in role_statuses and "no_governing_adoption" in role_statuses:
+        missing_roles = [c["role"] for c in checked_roles if c["status"] != "verified"]
+        _refuse(
+            "incomplete_governing_adoption",
+            f"Job {capability or 'unknown'} supplied governed inputs where role(s) {', '.join(missing_roles)} "
+            f"lack formal adoption on branch {branch_id}",
+            missing_roles=missing_roles,
+            branch_id=branch_id,
+            capability=capability,
+            checked_roles=checked_roles,
+        )
+
     unique_gov = list(dict.fromkeys(governing_refs))
+    if (
+        checked_roles
+        and all(c["status"] == "verified" for c in checked_roles)
+        and all(r in verified_roles_seen for r in (required_roles or ()))
+    ):
+        overall_status = "verified"
+    elif required_roles is not None and len(required_roles) == 0 and not checked_roles:
+        overall_status = "not_applicable"
+    else:
+        overall_status = "no_governing_adoption"
+
     receipt = {
-        "status": "verified" if unique_gov else "no_governing_adoption",
+        "status": overall_status,
         "branch_id": branch_id,
         "governing_decision_ref": unique_gov[0] if unique_gov else None,
+        "required_governed_roles": list(required_roles) if required_roles is not None else [],
         "checked_roles": checked_roles,
+        "checked_lineage_inputs": checked_lineage_inputs,
     }
+    if overall_status == "not_applicable":
+        receipt["ok"] = True
     if len(unique_gov) > 1:
         receipt["governing_decision_refs"] = unique_gov
     return receipt
@@ -330,7 +703,20 @@ def admit(conn, job_id, *, launch, bundle, inputs, resources, prepared):
     checked_constraints = intent.active_items(conn, run_id, intent.BAN_TYPES | {"resource_limit"})
     frozen_inputs = [{key: entry[key] for key in ("role", "artifact_ref", "sha256", "bytes")}
                      for entry in inputs]
-    branch_verification = _verify_branch_adopted_versions(conn, run_id, owner, binding, frozen_inputs)
+    required_governed_roles = (
+        _resolve_required_governed_roles(conn, run_id, cap, local=local, bundle=bundle)
+        if owner["kind"] in ("graph_node", "durable_task")
+        else None
+    )
+    branch_verification = _verify_branch_adopted_versions(
+        conn,
+        run_id,
+        owner,
+        binding,
+        frozen_inputs,
+        capability=cap,
+        required_governed_roles=required_governed_roles,
+    )
     method = bundle["manifest"]
     params = launch["parameters"]
     levels = {"level": "provenance", "replay": "requires original runtime and data",

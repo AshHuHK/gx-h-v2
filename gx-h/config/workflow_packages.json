@@ -239,6 +239,26 @@
     {
       "path": "org.gx.enzyme-thermal/1.0.0",
       "sha256": "771b9b4b6105772e7d7139138b2ab718a8b40d17074059db8ee3dd224dbf9460"
+    },
+    {
+      "path": "org.gx.macrocycle-target-prep/1.2.1",
+      "sha256": "42c62e6b0e16d3d7e4aba96cd9b004b7d99a0a480f44845216635af6464a2bef"
+    },
+    {
+      "path": "org.gx.knowledge.macrocycle-design-playbook/1.2.1",
+      "sha256": "81af818f0c82d44bb01151a1aa60ed6c29a5df789c1ed849ca0e91fa357f32aa"
+    },
+    {
+      "path": "org.gx.macrocycle-stage1-filter/1.2.1",
+      "sha256": "1698c5ccdb408148b451e1b46ee9c00bdd627fa367c9222ccba4838a91d3af82"
+    },
+    {
+      "path": "org.gx.macrocycle-cofold-eval/1.2.1",
+      "sha256": "1db54c50730cf0008b996d00558069e8c7ef7d6f3fffb953f9a7429c2140ae63"
+    },
+    {
+      "path": "org.gx.macrocycle-boltzgen/1.2.1",
+      "sha256": "503d362f346198f2f374d3d28eabeaa6ad61457eda34664a267cf9bf339ab3f9"
     }
   ],
   "packages": [
@@ -368,14 +388,26 @@
       ]
     },
     "macrocycle_design": {
+      "org.gx.macrocycle-target-prep@1.2.1": [
+        "macrocycle-target-prep@4"
+      ],
       "org.gx.macrocycle-target-prep@1.2.0": [
         "macrocycle-target-prep@3"
+      ],
+      "org.gx.macrocycle-boltzgen@1.2.1": [
+        "macrocycle-boltzgen-generate@4"
       ],
       "org.gx.macrocycle-boltzgen@1.2.0": [
         "macrocycle-boltzgen-generate@3"
       ],
+      "org.gx.macrocycle-stage1-filter@1.2.1": [
+        "macrocycle-stage1-filter@4"
+      ],
       "org.gx.macrocycle-stage1-filter@1.2.0": [
         "macrocycle-stage1-filter@3"
+      ],
+      "org.gx.macrocycle-cofold-eval@1.2.1": [
+        "macrocycle-boltz2-cofold-eval@4"
       ],
       "org.gx.macrocycle-cofold-eval@1.2.0": [
         "macrocycle-boltz2-cofold-eval@3"

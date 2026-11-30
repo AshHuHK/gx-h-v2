@@ -1,0 +1,16 @@
+Macrocycle evaluation and evidence reporting (GX Station Playbook 1.2.1).
+
+1. Freeze the evaluation contract.
+Use macrocycle-target-prep@4 to produce the governed target specification (gx.target_spec/2) and a separate gx.evaluation_criteria/2 document. The latter contains the target-spec SHA-256 and divergence_adjudication_policy. Use adopt_governing_versions to adopt the artifacts and retain the governing decision reference. Evidence citations alone leave the governing version unchanged. Record the policy before generation; an amendment after observation cannot promote the previous cohort. If no alternative was frozen the default is unanimous_pass.
+
+2. Keep the original generation identity.
+For output from macrocycle-boltzgen-generate@4, preserve the producing Job, candidate, molecular key and original structure digest in downstream records. Distinguish original model connectivity, GX-added annotation and independently measured geometry. The generation cohort records all observed members beneath each canonical molecular key, including the emitted coordinates, member-specific topology and the raw and annotated coordinate digests.
+
+3. Read the assessment records.
+macrocycle-stage1-filter@4 and macrocycle-boltz2-cofold-eval@4 assess submitted structures; include their exact parent cohort when attributing upstream evidence. Preserve each evaluation_id and the source artifact SHA-256. Read bond geometry and repulsion checks from their measured coordinate records. For confidence and interface columns, report the applicable target, required dimensions, denominators, missing measurements and diagnostic-only fields from the sealed evaluation contract.
+
+4. Report molecule and conformer results separately.
+Under unanimous_pass, conflicting qualifying evaluations leave the molecule divergent. Under conformer_scoped_unanimous, report the promoted conformers by their observed member identity and exact structure SHA-256, together with the conflicting assessments of other conformers. Require concordant complete evidence for each promoted conformer. Keep all evaluation IDs and the exact basis for the adjudication. A later edit to the evaluation specification cannot retrospectively change the policy. A missing or mismatched parent structure limits attribution to the evidence actually available.
+
+5. State scientific scope.
+Keep computational agreement, rejection, insufficient evidence and unevaluated members visible. A computational verdict applies to the recorded representation and conditions. Cite the candidate cohort, frozen evaluation criteria and original coordinate records. Leave experimental affinity, selectivity and biological activity unresolved when independent observations are absent.

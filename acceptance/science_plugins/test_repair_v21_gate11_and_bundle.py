@@ -1678,11 +1678,13 @@ class RepairV21Gate11AndBundleTests(unittest.TestCase):
             self.assertIn("REJECTED", mol["all_dispositions"])
             self.assertEqual(len(mol["evaluation_verdicts_by_id"]), 3)
 
-            # Legacy bucket summary also preserves evaluation_ids & all_dispositions without overwrite!
-            self.assertEqual(cb["counts"]["promotable"], 1)
-            self.assertTrue(cb["promotable"][0]["has_divergent_evaluations"])
-            self.assertEqual(cb["promotable"][0]["distinct_stage2_verdicts"], ["PROMOTABLE", "REJECTED"])
-            self.assertEqual(len(cb["promotable"][0]["evaluation_ids"]), 3)
+            # Each attempt keeps its verdict; the unresolved molecule occupies only the divergent bucket.
+            self.assertEqual(cb["counts"]["promotable"], 0)
+            self.assertEqual(cb["counts"]["divergent"], 1)
+            divergent = cb["divergent"][0]
+            self.assertTrue(divergent["has_divergent_evaluations"])
+            self.assertEqual(divergent["distinct_stage2_verdicts"], ["PROMOTABLE", "REJECTED"])
+            self.assertEqual(len(divergent["evaluation_ids"]), 3)
 
     # ------------------------------------------------------------------- Requirement 2: Export redaction, WAL folding, offline strict-bundle isolation
     def test_req2_export_bundle_redaction_offline_replay_and_strict_isolation_block(self) -> None:

@@ -108,8 +108,10 @@ def switch_granted(release_dir):
     switch = limits["switches"]["gpu_jobs"]
     if not switch.get("value"):
         return False, "the station's gpu_jobs switch is off"
-    if switch.get("scope") not in (None, SCOPE):
-        return False, f"gpu_jobs is granted to {switch.get('scope')!r}, not {SCOPE!r}"
+    declared = switch.get("scope")
+    allowed = declared if isinstance(declared, (list, tuple)) else (declared,)
+    if declared is not None and SCOPE not in allowed:
+        return False, f"gpu_jobs is granted to {declared!r}, which does not cover {SCOPE!r}"
     return True, f"granted to {switch.get('scope')}"
 
 

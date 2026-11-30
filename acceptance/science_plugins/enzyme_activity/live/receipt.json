@@ -1,0 +1,929 @@
+{
+  "run_id": "gxr_01m8nb6pn79af0dams",
+  "close_event": 208,
+  "goal_status": "CLOSED",
+  "entrypoint": "bin/gx-p0 research",
+  "host": "Official ChatGPT OAuth through the release’s bundled Codex and Clash",
+  "runtime": {
+    "bundled_binary": "vendor/codex-runtime/package/vendor/x86_64-unknown-linux-musl/bin/codex",
+    "pin_matches_release": true,
+    "codex_sha256": "b452ca20f838a8855a88a41050ee4a694033fff4ea3ecdad5633e6e0e8d13f2b",
+    "codex_version": "codex-cli 0.169.0",
+    "official_auth_store_available": true,
+    "http_proxy": "http://127.0.0.1:7890",
+    "https_proxy": "http://127.0.0.1:7890",
+    "socks_proxy": "socks5h://127.0.0.1:7891",
+    "loopback_only": true
+  },
+  "package_pin": "b44bf13242a3bf762d50ffe2813916d619e7b9e7f4f1f20126280484d0ac9ead",
+  "environments": "glycosidase-catapro      HEALTHY   \nglycosidase-catpred      HEALTHY   \nregistered 2 environment(s)",
+  "profiles": [
+    {
+      "provider": "openai",
+      "model": "gpt-6.2-astra",
+      "effort": "max"
+    }
+  ],
+  "materials": {
+    "panel": {
+      "role": "panel",
+      "path": "../../enzyme_stability/panel/panel.json",
+      "sha256": "0b95694ce88272102ae0bb3b8b94a3d1039bc8d48c35a7027fe5faacfc63c0b6"
+    },
+    "assay": {
+      "role": "assay",
+      "path": "../p26208/assay.json",
+      "sha256": "9539a21b70acdaf3d5d525a2119dc8aa88851a5496c71f0d23b48d2c489e52ce"
+    },
+    "stability": {
+      "role": "stability",
+      "path": "../../enzyme_stability/live/glycosidase-stability-compare-report.json",
+      "sha256": "50ba79cf074f83c0fa732bd54b37267cfac3c63548694ecd5339092a122ce9d0"
+    },
+    "measurements": {
+      "role": "measurements",
+      "path": "../p26208/measurements.json",
+      "sha256": "7466f395c958c921d57ec3096bd7bb7c6018334116fc005414fd7cc3daa348f5"
+    }
+  },
+  "jobs": {
+    "catapro-activity": {
+      "node_id": "node_fc5dcb30a98a1f633f30a5bbbaa477a9",
+      "job_id": "gxj_01m8nb9tg91dq4037g",
+      "node_status": "SUCCEEDED",
+      "capability_id": "catapro-activity",
+      "capability_version": "1",
+      "job_status": "SUCCEEDED",
+      "spec": {
+        "capability": "catapro-activity@1",
+        "inputs": [
+          "gxa_01m8nb6pnkwng6kpba",
+          "gxa_01m8nb6pnp23hmmj9h"
+        ],
+        "depends_on": []
+      },
+      "created_by": {
+        "turn_id": "01a22ab3-628e-7b63-bf86-af8c72cd0374",
+        "call_id": "call_8c8566e1d392480b958030e5e4cc6088"
+      },
+      "admission_sha256": "352b04693a5065c35c18d5ca962189ba514a3a8acfcf3695feb48f697c102b69",
+      "manifest_sha256": "64ac3a31f2e41c794bb3a040dc775af9ee962464b4be390fe90f2dd9e722d2d6",
+      "provider": {
+        "id": "org.gx.glycosidase-activity",
+        "sha256": "b44bf13242a3bf762d50ffe2813916d619e7b9e7f4f1f20126280484d0ac9ead",
+        "version": "1.0.0"
+      },
+      "method_source": {
+        "path": "{harness}/var/science-assets/enzyme-activity/catapro/upstream/inference/predict.py",
+        "sha256": "5ac312b4b6338b9225a5aa122c2283c34ece50a0108d35cf46678b0619c4d825",
+        "upstream": "https://github.com/zchwang/CataPro/tree/cc89b2c81768665cf6fd76dfda607ce88691f601"
+      },
+      "weights": [
+        {
+          "bytes": 2046656,
+          "load_mode": "WEIGHTS_ONLY",
+          "path": "{harness}/var/science-assets/enzyme-activity/catapro/upstream/models/kcat_models/0_bestmodel.pth",
+          "sha256": "1d03172a3e13e28a1dabbd28af563580a370e5cb6b2997001e2d2fdd05d50362"
+        },
+        {
+          "bytes": 2046656,
+          "load_mode": "WEIGHTS_ONLY",
+          "path": "{harness}/var/science-assets/enzyme-activity/catapro/upstream/models/kcat_models/1_bestmodel.pth",
+          "sha256": "60d077f26004786b37fbf6d21f5b72f1f099d9cb18cf3ebdf1382a08a8827507"
+        },
+        {
+          "bytes": 2046656,
+          "load_mode": "WEIGHTS_ONLY",
+          "path": "{harness}/var/science-assets/enzyme-activity/catapro/upstream/models/kcat_models/2_bestmodel.pth",
+          "sha256": "a2dad94c2630d248767ab1bb7d39aeb06016cb31e8f7a3bc0a43f5c4718483dd"
+        },
+        {
+          "bytes": 2046656,
+          "load_mode": "WEIGHTS_ONLY",
+          "path": "{harness}/var/science-assets/enzyme-activity/catapro/upstream/models/kcat_models/3_bestmodel.pth",
+          "sha256": "8dae016307316258683c6482474dc4875b6be85af30d08da4ff97e68dc8dee8c"
+        },
+        {
+          "bytes": 2046656,
+          "load_mode": "WEIGHTS_ONLY",
+          "path": "{harness}/var/science-assets/enzyme-activity/catapro/upstream/models/kcat_models/4_bestmodel.pth",
+          "sha256": "e93eca6cd0bceafba128a2f514da6814c92553c3856c1762b5add7422bbfb1c3"
+        },
+        {
+          "bytes": 2046656,
+          "load_mode": "WEIGHTS_ONLY",
+          "path": "{harness}/var/science-assets/enzyme-activity/catapro/upstream/models/kcat_models/5_bestmodel.pth",
+          "sha256": "fa89326f7601ff5bee54ad92d6767e8eb517404fb548072400bf272fafc894aa"
+        },
+        {
+          "bytes": 2046656,
+          "load_mode": "WEIGHTS_ONLY",
+          "path": "{harness}/var/science-assets/enzyme-activity/catapro/upstream/models/kcat_models/6_bestmodel.pth",
+          "sha256": "458b6e5b3180e5c102b13272edad74757efa33656be8ba018d975fe7575cb065"
+        },
+        {
+          "bytes": 2046656,
+          "load_mode": "WEIGHTS_ONLY",
+          "path": "{harness}/var/science-assets/enzyme-activity/catapro/upstream/models/kcat_models/7_bestmodel.pth",
+          "sha256": "2f715f725bc357253d0c4da798f27faac9b405f21a18a8edb1e1d6e4a1b7da56"
+        },
+        {
+          "bytes": 2046656,
+          "load_mode": "WEIGHTS_ONLY",
+          "path": "{harness}/var/science-assets/enzyme-activity/catapro/upstream/models/kcat_models/8_bestmodel.pth",
+          "sha256": "8584b8edf7c82809270da8a021a546389cafed1da1da389149923418718f95af"
+        },
+        {
+          "bytes": 2046656,
+          "load_mode": "WEIGHTS_ONLY",
+          "path": "{harness}/var/science-assets/enzyme-activity/catapro/upstream/models/kcat_models/9_bestmodel.pth",
+          "sha256": "e27c82a3cf4fd72f1cda753d9c479ae013e2b97df7c805a295c7f279e4e5bc5c"
+        },
+        {
+          "bytes": 2046656,
+          "load_mode": "WEIGHTS_ONLY",
+          "path": "{harness}/var/science-assets/enzyme-activity/catapro/upstream/models/Km_models/0_bestmodel.pth",
+          "sha256": "66048383c1e66ffbaf73e99c94dfc7bfcdaf489e97927250e66d04726864bd0f"
+        },
+        {
+          "bytes": 2046656,
+          "load_mode": "WEIGHTS_ONLY",
+          "path": "{harness}/var/science-assets/enzyme-activity/catapro/upstream/models/Km_models/1_bestmodel.pth",
+          "sha256": "66ee695d1c8a99007c2e6b1c145969b7f05161bba355a2e2849ef3dbf7206770"
+        },
+        {
+          "bytes": 2046656,
+          "load_mode": "WEIGHTS_ONLY",
+          "path": "{harness}/var/science-assets/enzyme-activity/catapro/upstream/models/Km_models/2_bestmodel.pth",
+          "sha256": "838f90947f9c1f2f0fc8212ad1fce1b03d9b33ad89ef9dbc0ee512ce34f8e037"
+        },
+        {
+          "bytes": 2046656,
+          "load_mode": "WEIGHTS_ONLY",
+          "path": "{harness}/var/science-assets/enzyme-activity/catapro/upstream/models/Km_models/3_bestmodel.pth",
+          "sha256": "1863260e4aef650060bf0ad36bf34a1eec9f499e4405dbf39e0c116c5dd6d0cc"
+        },
+        {
+          "bytes": 2046656,
+          "load_mode": "WEIGHTS_ONLY",
+          "path": "{harness}/var/science-assets/enzyme-activity/catapro/upstream/models/Km_models/4_bestmodel.pth",
+          "sha256": "b90a8a427aa861374a4f80a99f4f04f526593af5d6681c7146777b8a93a28ac7"
+        },
+        {
+          "bytes": 2046656,
+          "load_mode": "WEIGHTS_ONLY",
+          "path": "{harness}/var/science-assets/enzyme-activity/catapro/upstream/models/Km_models/5_bestmodel.pth",
+          "sha256": "8807237a18642ac858d49f994537c2da31bb96a7007e0768d829721b2c154151"
+        },
+        {
+          "bytes": 2046656,
+          "load_mode": "WEIGHTS_ONLY",
+          "path": "{harness}/var/science-assets/enzyme-activity/catapro/upstream/models/Km_models/6_bestmodel.pth",
+          "sha256": "1e0303c3a005dea180b72fbcf6cab784ddf581927e981da57266e065e5a5b7f2"
+        },
+        {
+          "bytes": 2046656,
+          "load_mode": "WEIGHTS_ONLY",
+          "path": "{harness}/var/science-assets/enzyme-activity/catapro/upstream/models/Km_models/7_bestmodel.pth",
+          "sha256": "21a69e9b9961577320143382eadc07b2939010c806a351463e3c2059e18dfc69"
+        },
+        {
+          "bytes": 2046656,
+          "load_mode": "WEIGHTS_ONLY",
+          "path": "{harness}/var/science-assets/enzyme-activity/catapro/upstream/models/Km_models/8_bestmodel.pth",
+          "sha256": "8566ef1a56c9d508b95e2f8c5b0df1c562d8a67c92da0d59a388759c2f30624f"
+        },
+        {
+          "bytes": 2046656,
+          "load_mode": "WEIGHTS_ONLY",
+          "path": "{harness}/var/science-assets/enzyme-activity/catapro/upstream/models/Km_models/9_bestmodel.pth",
+          "sha256": "3fc9c3196421f0f084d15559d3619fbc08acc43db50d265d27aac8d191959857"
+        },
+        {
+          "bytes": 6403944,
+          "load_mode": "WEIGHTS_ONLY",
+          "path": "{harness}/var/science-assets/enzyme-activity/catapro/upstream/models/act_models/0_bestmodel.pth",
+          "sha256": "6a38ace2a44d6cbd989a76973300ca077eb7323b6ad2d7fd2e5895f7d77b13fe"
+        },
+        {
+          "bytes": 6403944,
+          "load_mode": "WEIGHTS_ONLY",
+          "path": "{harness}/var/science-assets/enzyme-activity/catapro/upstream/models/act_models/1_bestmodel.pth",
+          "sha256": "ee485c965b49433b5b192702b32c89baa6316c3f3c732591ca8e748cd5557306"
+        },
+        {
+          "bytes": 6403944,
+          "load_mode": "WEIGHTS_ONLY",
+          "path": "{harness}/var/science-assets/enzyme-activity/catapro/upstream/models/act_models/2_bestmodel.pth",
+          "sha256": "c493ca3400a01670f981201672eee76034b98d4c7aa7a19d9e85777c8a32f348"
+        },
+        {
+          "bytes": 6403944,
+          "load_mode": "WEIGHTS_ONLY",
+          "path": "{harness}/var/science-assets/enzyme-activity/catapro/upstream/models/act_models/3_bestmodel.pth",
+          "sha256": "c0e0577e11b56bf1df2715cfea2a3727eeb814da0f59c96c6395920b692d03d3"
+        },
+        {
+          "bytes": 6403944,
+          "load_mode": "WEIGHTS_ONLY",
+          "path": "{harness}/var/science-assets/enzyme-activity/catapro/upstream/models/act_models/4_bestmodel.pth",
+          "sha256": "6947ba539fca180f55dae092844a234a65a6480090e5c6d98c2d0f544e99d955"
+        },
+        {
+          "bytes": 6403944,
+          "load_mode": "WEIGHTS_ONLY",
+          "path": "{harness}/var/science-assets/enzyme-activity/catapro/upstream/models/act_models/5_bestmodel.pth",
+          "sha256": "e080273e2dbdd26e5896ee1b378846f03089c329cefb0a1b1ab69dcf6a2795c2"
+        },
+        {
+          "bytes": 6403944,
+          "load_mode": "WEIGHTS_ONLY",
+          "path": "{harness}/var/science-assets/enzyme-activity/catapro/upstream/models/act_models/6_bestmodel.pth",
+          "sha256": "b019f3dab8968a2d6bd7e75417ec31c3c6cf8bd82d8ab2430fce0df554278b2e"
+        },
+        {
+          "bytes": 6403944,
+          "load_mode": "WEIGHTS_ONLY",
+          "path": "{harness}/var/science-assets/enzyme-activity/catapro/upstream/models/act_models/7_bestmodel.pth",
+          "sha256": "501db2e6bee884a5b2628f5c3ad8901f1ac3a8fa5da3d373fa138bd217c5511b"
+        },
+        {
+          "bytes": 6403944,
+          "load_mode": "WEIGHTS_ONLY",
+          "path": "{harness}/var/science-assets/enzyme-activity/catapro/upstream/models/act_models/8_bestmodel.pth",
+          "sha256": "794782ece8d74cac9ae5c4d421abbbf65b8e3f4d2bdb3a803193f18376f78726"
+        },
+        {
+          "bytes": 6403944,
+          "load_mode": "WEIGHTS_ONLY",
+          "path": "{harness}/var/science-assets/enzyme-activity/catapro/upstream/models/act_models/9_bestmodel.pth",
+          "sha256": "dc1dba2561fd7d279af57b0647071dcf0b7f8b9a4de65d794dce42fc4f4c6a2c"
+        },
+        {
+          "bytes": 11275562724,
+          "load_mode": "WEIGHTS_ONLY",
+          "path": "{harness}/var/science-assets/enzyme-activity/catapro/upstream/models/prot_t5_xl_uniref50/pytorch_model.bin",
+          "sha256": "c06141d42e93c12b5f6d95c701952156bd4079661f5f2d981d0d2036ba96dae9"
+        },
+        {
+          "bytes": 990402637,
+          "load_mode": "WEIGHTS_ONLY",
+          "path": "{harness}/var/science-assets/enzyme-activity/catapro/upstream/models/molt5-base-smiles2caption/pytorch_model.bin",
+          "sha256": "111fc277b175d7b0586905424448e20f1dce1dc1b1e912c6e447921b7d8621b1"
+        }
+      ],
+      "environment": {
+        "env_id": "glycosidase-catapro",
+        "kind": "VENV",
+        "observed_dependencies_sha256": "6dbe953251a75a49012f59aae4ef971f15b075df580893917ef00a829f0b2e8f"
+      },
+      "source_tree_sha256": "e13def3a1f62ed0f35758cf1271a4d3e81bb5ef5df07e4c4eb260885d57af652",
+      "inputs": [
+        {
+          "artifact_ref": "gxa_01m8nb6pnkwng6kpba",
+          "bytes": 803,
+          "role": "panel",
+          "sha256": "0b95694ce88272102ae0bb3b8b94a3d1039bc8d48c35a7027fe5faacfc63c0b6"
+        },
+        {
+          "artifact_ref": "gxa_01m8nb6pnp23hmmj9h",
+          "bytes": 169,
+          "role": "assay",
+          "sha256": "9539a21b70acdaf3d5d525a2119dc8aa88851a5496c71f0d23b48d2c489e52ce"
+        }
+      ],
+      "outputs": [
+        {
+          "output_name": "report.json",
+          "sha256": "b4ef3a3883dce3699af28e51b3f1b795e9381a9fc29e30deb0ec1d863e9a2196",
+          "artifact_ref": "gxa_01m8nby6ysb3de6xct",
+          "kind": "glycosidase_activity_scores",
+          "nature": "model_prediction",
+          "file": "catapro-activity-report.json"
+        }
+      ]
+    },
+    "catpred-activity": {
+      "node_id": "node_876b2d24c6cf17ecef5a3f9614727797",
+      "job_id": "gxj_01m8nb9tmvqw2b05mp",
+      "node_status": "SUCCEEDED",
+      "capability_id": "catpred-activity",
+      "capability_version": "1",
+      "job_status": "SUCCEEDED",
+      "spec": {
+        "capability": "catpred-activity@1",
+        "inputs": [
+          "gxa_01m8nb6pnkwng6kpba",
+          "gxa_01m8nb6pnp23hmmj9h"
+        ],
+        "depends_on": []
+      },
+      "created_by": {
+        "turn_id": "01a22ab3-628e-7b63-bf86-af8c72cd0374",
+        "call_id": "call_8c8566e1d392480b958030e5e4cc6088"
+      },
+      "admission_sha256": "2101428455dc5ffd4bcd21bc745a2a2c66da0c864e2ea97c7320f3c84c76a32b",
+      "manifest_sha256": "63c096ba8ddf9f680ff80d0842e199dfcc3da2b8a9ca80c9513f673b62381e88",
+      "provider": {
+        "id": "org.gx.glycosidase-activity",
+        "sha256": "b44bf13242a3bf762d50ffe2813916d619e7b9e7f4f1f20126280484d0ac9ead",
+        "version": "1.0.0"
+      },
+      "method_source": {
+        "path": "{harness}/var/science-assets/enzyme-activity/catpred/source/demo_run.py",
+        "sha256": "38da4feeaedd5d258280e463e8537e25d56ec07e98124ac577635224df185058",
+        "upstream": "https://github.com/maranasgroup/CatPred/tree/fabdf38c32a005acf3af916456a4727128bc10ef"
+      },
+      "weights": [
+        {
+          "bytes": 9975234,
+          "load_mode": "NATIVE_FORMAT",
+          "path": "{harness}/var/science-assets/enzyme-activity/catpred/models/kcat/fold_0/model_0/model.pt",
+          "sha256": "feec68cf1884bb14fc80abf8477aa3fc10f76781984ab2849e17e90bbfe8da90"
+        },
+        {
+          "bytes": 9975234,
+          "load_mode": "NATIVE_FORMAT",
+          "path": "{harness}/var/science-assets/enzyme-activity/catpred/models/kcat/fold_0/model_1/model.pt",
+          "sha256": "7a64419ddae49bf4db1b0c45ea0eb08321bab6eaf28a882e3d588bfe844bc382"
+        },
+        {
+          "bytes": 9975234,
+          "load_mode": "NATIVE_FORMAT",
+          "path": "{harness}/var/science-assets/enzyme-activity/catpred/models/kcat/fold_0/model_2/model.pt",
+          "sha256": "d1ef752bfee6a51b8967fcf9fb65e45f9b976eff84e1f80f3995342ea0b15253"
+        },
+        {
+          "bytes": 9975234,
+          "load_mode": "NATIVE_FORMAT",
+          "path": "{harness}/var/science-assets/enzyme-activity/catpred/models/kcat/fold_0/model_3/model.pt",
+          "sha256": "3cfd167fd099612e62392ef66cf5cf06032594eac9c126f98d3fc9c30009f173"
+        },
+        {
+          "bytes": 9975234,
+          "load_mode": "NATIVE_FORMAT",
+          "path": "{harness}/var/science-assets/enzyme-activity/catpred/models/kcat/fold_0/model_4/model.pt",
+          "sha256": "016500999499369fc9519bc005f080eea19c80bcdc55323855c4a5ab3eba6320"
+        },
+        {
+          "bytes": 9975234,
+          "load_mode": "NATIVE_FORMAT",
+          "path": "{harness}/var/science-assets/enzyme-activity/catpred/models/kcat/fold_0/model_5/model.pt",
+          "sha256": "2574f3b25dbd333ab956ebe8b6bc1c8eed600a36a45d33bc914be7344f19eae0"
+        },
+        {
+          "bytes": 9975234,
+          "load_mode": "NATIVE_FORMAT",
+          "path": "{harness}/var/science-assets/enzyme-activity/catpred/models/kcat/fold_0/model_6/model.pt",
+          "sha256": "ea23beb23fa40ba83666bd56aa48f0812bb9cc1ee31c3b5a927a3d0b7bab9690"
+        },
+        {
+          "bytes": 9975234,
+          "load_mode": "NATIVE_FORMAT",
+          "path": "{harness}/var/science-assets/enzyme-activity/catpred/models/kcat/fold_0/model_7/model.pt",
+          "sha256": "af3f35fa25a18e9e409f8c3b9ee85341ce690fba985e277e956f421d487358c3"
+        },
+        {
+          "bytes": 9975234,
+          "load_mode": "NATIVE_FORMAT",
+          "path": "{harness}/var/science-assets/enzyme-activity/catpred/models/kcat/fold_0/model_8/model.pt",
+          "sha256": "cdc03244885e6f094bbbaefca260f23447cf1667e0f8df269405ac12518821f7"
+        },
+        {
+          "bytes": 9975234,
+          "load_mode": "NATIVE_FORMAT",
+          "path": "{harness}/var/science-assets/enzyme-activity/catpred/models/kcat/fold_0/model_9/model.pt",
+          "sha256": "e1639c49680a472a5655f34fb483ea4cb14da90b0e484d015e0de5874d30ea35"
+        },
+        {
+          "bytes": 9975234,
+          "load_mode": "NATIVE_FORMAT",
+          "path": "{harness}/var/science-assets/enzyme-activity/catpred/models/km/fold_0/model_0/model.pt",
+          "sha256": "8d689ff405d9ec265b73feb6ef0bbabe25327739097fb345c69334ab57163f80"
+        },
+        {
+          "bytes": 9975234,
+          "load_mode": "NATIVE_FORMAT",
+          "path": "{harness}/var/science-assets/enzyme-activity/catpred/models/km/fold_0/model_1/model.pt",
+          "sha256": "5c34eb73295347d28e182faaf167ef657068b03fef422f07389773656984f6e6"
+        },
+        {
+          "bytes": 9975234,
+          "load_mode": "NATIVE_FORMAT",
+          "path": "{harness}/var/science-assets/enzyme-activity/catpred/models/km/fold_0/model_2/model.pt",
+          "sha256": "924dc53add9d25a3c5ff62eded1e003a208727be189479765f86a872e61a9256"
+        },
+        {
+          "bytes": 9975234,
+          "load_mode": "NATIVE_FORMAT",
+          "path": "{harness}/var/science-assets/enzyme-activity/catpred/models/km/fold_0/model_3/model.pt",
+          "sha256": "497f8a2be57fb6c18f86a91fc5d2969fd2478b7fa570d4c5ef82971d4eac4e04"
+        },
+        {
+          "bytes": 9975234,
+          "load_mode": "NATIVE_FORMAT",
+          "path": "{harness}/var/science-assets/enzyme-activity/catpred/models/km/fold_0/model_4/model.pt",
+          "sha256": "902ba92f310961424c8603a7cc6302c2c7f3eae885db94d71954be37e98fc699"
+        },
+        {
+          "bytes": 9975234,
+          "load_mode": "NATIVE_FORMAT",
+          "path": "{harness}/var/science-assets/enzyme-activity/catpred/models/km/fold_0/model_5/model.pt",
+          "sha256": "26876450df6f7e175fe4bf6388e82516ee156045277226dbc2e6ec51be369923"
+        },
+        {
+          "bytes": 9975234,
+          "load_mode": "NATIVE_FORMAT",
+          "path": "{harness}/var/science-assets/enzyme-activity/catpred/models/km/fold_0/model_6/model.pt",
+          "sha256": "057bffe875e297a8c0fdb0bdd0b3c42701ca2cc8d389dd754cd65a034665a009"
+        },
+        {
+          "bytes": 9975234,
+          "load_mode": "NATIVE_FORMAT",
+          "path": "{harness}/var/science-assets/enzyme-activity/catpred/models/km/fold_0/model_7/model.pt",
+          "sha256": "6441a19f597bbbe5e56043a28f7967de1a61b3d53227c804bdd246c8769c8f8a"
+        },
+        {
+          "bytes": 9975234,
+          "load_mode": "NATIVE_FORMAT",
+          "path": "{harness}/var/science-assets/enzyme-activity/catpred/models/km/fold_0/model_8/model.pt",
+          "sha256": "8a7e57af1fb01a88a669c5b040fbe4b8e791077869f4b2371fbae801f6e196a9"
+        },
+        {
+          "bytes": 9975234,
+          "load_mode": "NATIVE_FORMAT",
+          "path": "{harness}/var/science-assets/enzyme-activity/catpred/models/km/fold_0/model_9/model.pt",
+          "sha256": "d5949f0b65aa8cae75f4ff577c95eddafae8a85ddd2f373e5f6c105914f82d16"
+        },
+        {
+          "bytes": 3687,
+          "load_mode": "NATIVE_FORMAT",
+          "path": "{harness}/var/science-assets/enzyme-activity/catpred/torch_home/hub/checkpoints/esm2_t33_650M_UR50D-contact-regression.pt",
+          "sha256": "8ffe6edbd4173dc8d45c2cd5cb27d43aad77ec26b4c768200c58ae1f96693575"
+        },
+        {
+          "bytes": 2604537549,
+          "load_mode": "NATIVE_FORMAT",
+          "path": "{harness}/var/science-assets/enzyme-activity/catpred/torch_home/hub/checkpoints/esm2_t33_650M_UR50D.pt",
+          "sha256": "ea9d0522b335a8778dea6535a65301f10208dece28cd5865482b0b1fc446168c"
+        }
+      ],
+      "environment": {
+        "env_id": "glycosidase-catpred",
+        "kind": "VENV",
+        "observed_dependencies_sha256": "f0132a4af0a77d25c6eeff41fd6c9652b274a8b51c6a0c73b03b3df040a15f10"
+      },
+      "source_tree_sha256": "24d6d3379b29f293398f94b99c8623b9f48db54bb6c72234789bc350d373e3dd",
+      "inputs": [
+        {
+          "artifact_ref": "gxa_01m8nb6pnkwng6kpba",
+          "bytes": 803,
+          "role": "panel",
+          "sha256": "0b95694ce88272102ae0bb3b8b94a3d1039bc8d48c35a7027fe5faacfc63c0b6"
+        },
+        {
+          "artifact_ref": "gxa_01m8nb6pnp23hmmj9h",
+          "bytes": 169,
+          "role": "assay",
+          "sha256": "9539a21b70acdaf3d5d525a2119dc8aa88851a5496c71f0d23b48d2c489e52ce"
+        }
+      ],
+      "outputs": [
+        {
+          "output_name": "report.json",
+          "sha256": "35fa596c3f2d0c13d1b6a142f1635ffe806b9eed38778115631cf5a81d1f52bc",
+          "artifact_ref": "gxa_01m8nbd8brj932bhbm",
+          "kind": "glycosidase_activity_scores",
+          "nature": "model_prediction",
+          "file": "catpred-activity-report.json"
+        }
+      ]
+    },
+    "dltkcat-activity": {
+      "node_id": "node_607a4940ca5481d5cc3dcaded70f7ab3",
+      "job_id": "gxj_01m8nb9ts6rtznatte",
+      "node_status": "SUCCEEDED",
+      "capability_id": "dltkcat-activity",
+      "capability_version": "1",
+      "job_status": "SUCCEEDED",
+      "spec": {
+        "capability": "dltkcat-activity@1",
+        "inputs": [
+          "gxa_01m8nb6pnkwng6kpba",
+          "gxa_01m8nb6pnp23hmmj9h"
+        ],
+        "depends_on": []
+      },
+      "created_by": {
+        "turn_id": "01a22ab3-628e-7b63-bf86-af8c72cd0374",
+        "call_id": "call_8c8566e1d392480b958030e5e4cc6088"
+      },
+      "admission_sha256": "c40dc7a443e1620e755275ebb651d33c593f9b851a1f369bcf0199ac47c864ed",
+      "manifest_sha256": "0f2f33f617062741e29aeb6585477a191dcc7e7f6b508adc88f8bd77af435713",
+      "provider": {
+        "id": "org.gx.glycosidase-activity",
+        "sha256": "b44bf13242a3bf762d50ffe2813916d619e7b9e7f4f1f20126280484d0ac9ead",
+        "version": "1.0.0"
+      },
+      "method_source": {
+        "path": "{harness}/var/science-assets/enzyme-activity/dltkcat/upstream/code/DLTKcat.py",
+        "sha256": "0257a42245b0678a362510389788a0e33e021c15717ce2d2643aaf7b8c89a253",
+        "upstream": "https://github.com/SizheQiu/DLTKcat/tree/42fb1d0112137810acc1b68ab20f3be11a4718ee"
+      },
+      "weights": [
+        {
+          "bytes": 4645590,
+          "load_mode": "WEIGHTS_ONLY",
+          "path": "{harness}/var/science-assets/enzyme-activity/dltkcat/upstream/data/performances/model_latentdim=40_outlayer=4_rmsetest=0.8854_rmsedev=0.908.pth",
+          "sha256": "3df0cbeaa901be19aa97ce4bb00f4f8612f1d54b634e152e08657e79ba79b03d"
+        }
+      ],
+      "environment": {
+        "env_id": "glycosidase-catapro",
+        "kind": "VENV",
+        "observed_dependencies_sha256": "6dbe953251a75a49012f59aae4ef971f15b075df580893917ef00a829f0b2e8f"
+      },
+      "source_tree_sha256": "deeb9b27ff4a4f2d7f149493f2c317c8caf9005fb1ab9515599606dfe2cbccbc",
+      "inputs": [
+        {
+          "artifact_ref": "gxa_01m8nb6pnkwng6kpba",
+          "bytes": 803,
+          "role": "panel",
+          "sha256": "0b95694ce88272102ae0bb3b8b94a3d1039bc8d48c35a7027fe5faacfc63c0b6"
+        },
+        {
+          "artifact_ref": "gxa_01m8nb6pnp23hmmj9h",
+          "bytes": 169,
+          "role": "assay",
+          "sha256": "9539a21b70acdaf3d5d525a2119dc8aa88851a5496c71f0d23b48d2c489e52ce"
+        }
+      ],
+      "outputs": [
+        {
+          "output_name": "report.json",
+          "sha256": "96b94a429e742205c591d707575db171eb87f850b275434e2a3549431a3f844e",
+          "artifact_ref": "gxa_01m8nba03hp5599q83",
+          "kind": "glycosidase_activity_scores",
+          "nature": "model_prediction",
+          "file": "dltkcat-activity-report.json"
+        }
+      ]
+    },
+    "glycosidase-activity-review": {
+      "node_id": "node_b33f85d718f02ab5dadbc4f31e4ea326",
+      "job_id": "gxj_01m8nc1nywh5qm5t6x",
+      "node_status": "SUCCEEDED",
+      "capability_id": "glycosidase-activity-review",
+      "capability_version": "1",
+      "job_status": "SUCCEEDED",
+      "spec": {
+        "capability": "glycosidase-activity-review@1",
+        "inputs": [
+          "gxa_01m8nby6ysb3de6xct",
+          "gxa_01m8nbd8brj932bhbm",
+          "gxa_01m8nba03hp5599q83",
+          "gxa_01m8nb6pns40gb2f6s",
+          "gxa_01m8nb6pnvzvwrwc6j"
+        ],
+        "depends_on": [
+          "node_fc5dcb30a98a1f633f30a5bbbaa477a9",
+          "node_876b2d24c6cf17ecef5a3f9614727797",
+          "node_607a4940ca5481d5cc3dcaded70f7ab3"
+        ]
+      },
+      "created_by": {
+        "turn_id": "01a22abf-1c44-7f30-9bef-3f08af5bfd2c",
+        "call_id": "call_83877d66a0c243d6bdaac9da06470642"
+      },
+      "admission_sha256": "e7d8295ac9e2372ec02599f46682a66d31e9c1b0074874db4feb02789c42c3c9",
+      "manifest_sha256": "7b61bc57bdb38c5f23e607ce5e796501d8fb14992a16f3ccc372b5e8bc2b5f1e",
+      "provider": {
+        "id": "org.gx.glycosidase-activity",
+        "sha256": "b44bf13242a3bf762d50ffe2813916d619e7b9e7f4f1f20126280484d0ac9ead",
+        "version": "1.0.0"
+      },
+      "method_source": {
+        "path": "{harness}/plugins/installed/org.gx.glycosidase-activity/1.0.0/job-scripts/review.py",
+        "sha256": "6f8eaf2cf33df9b8eede6ae4d54376784153f56b8260bdc0457538dcdc8115c8"
+      },
+      "weights": [],
+      "environment": {
+        "env_id": "control-plane-python",
+        "kind": "SYSTEM_BINARY",
+        "observed_dependencies_sha256": "53e716d0f6700c6e2f062d3eb2201392c9fa145d364730d9bec17b6aa5ca6415"
+      },
+      "source_tree_sha256": "ffac7448f8bfb7c0ccc35f7f41065c3292d1ea3d7a2502a96f4fd55ca21c97e5",
+      "inputs": [
+        {
+          "artifact_ref": "gxa_01m8nby6ysb3de6xct",
+          "bytes": 4686,
+          "role": "activity_a",
+          "sha256": "b4ef3a3883dce3699af28e51b3f1b795e9381a9fc29e30deb0ec1d863e9a2196"
+        },
+        {
+          "artifact_ref": "gxa_01m8nbd8brj932bhbm",
+          "bytes": 7571,
+          "role": "activity_b",
+          "sha256": "35fa596c3f2d0c13d1b6a142f1635ffe806b9eed38778115631cf5a81d1f52bc"
+        },
+        {
+          "artifact_ref": "gxa_01m8nba03hp5599q83",
+          "bytes": 3750,
+          "role": "temperature_model",
+          "sha256": "96b94a429e742205c591d707575db171eb87f850b275434e2a3549431a3f844e"
+        },
+        {
+          "artifact_ref": "gxa_01m8nb6pns40gb2f6s",
+          "bytes": 20667,
+          "role": "stability",
+          "sha256": "50ba79cf074f83c0fa732bd54b37267cfac3c63548694ecd5339092a122ce9d0"
+        },
+        {
+          "artifact_ref": "gxa_01m8nb6pnvzvwrwc6j",
+          "bytes": 3313,
+          "role": "measurements",
+          "sha256": "7466f395c958c921d57ec3096bd7bb7c6018334116fc005414fd7cc3daa348f5"
+        }
+      ],
+      "outputs": [
+        {
+          "output_name": "report.json",
+          "sha256": "230755a46b8d884d466370a21f02e4e3d0b3c845333e482201dbb406093e567f",
+          "artifact_ref": "gxa_01m8nc1pa9fnna9ny0",
+          "kind": "glycosidase_activity_review",
+          "nature": "analysis",
+          "file": "glycosidase-activity-review-report.json"
+        }
+      ]
+    }
+  },
+  "failed_attempts": [],
+  "lead_reads": [
+    {
+      "artifact_ref": "gxa_01m8nbd8brj932bhbm",
+      "matched_entire_document": true,
+      "turn_id": "01a22ab6-cd9a-7253-90dd-c850631a47fc",
+      "call_id": "exec-b9d94295-b69b-4cbc-8ce6-01778ce5a974"
+    },
+    {
+      "artifact_ref": "gxa_01m8nba03hp5599q83",
+      "matched_entire_document": true,
+      "turn_id": "01a22ab6-cd9a-7253-90dd-c850631a47fc",
+      "call_id": "exec-fee72f48-6c68-440c-b250-6eaacc8c93a4"
+    },
+    {
+      "artifact_ref": "gxa_01m8nbd8brj932bhbm",
+      "matched_entire_document": true,
+      "turn_id": "01a22abf-1c44-7f30-9bef-3f08af5bfd2c",
+      "call_id": "exec-503ce1fe-bdc5-40f4-a162-87077512f2e0"
+    },
+    {
+      "artifact_ref": "gxa_01m8nba03hp5599q83",
+      "matched_entire_document": true,
+      "turn_id": "01a22abf-1c44-7f30-9bef-3f08af5bfd2c",
+      "call_id": "exec-28fec0f1-3f04-4731-91c0-36b8ff1c6776"
+    },
+    {
+      "artifact_ref": "gxa_01m8nby6ysb3de6xct",
+      "matched_entire_document": true,
+      "turn_id": "01a22abf-1c44-7f30-9bef-3f08af5bfd2c",
+      "call_id": "exec-f3e8cc45-c67c-455d-91cf-4b8601e1dbe7"
+    },
+    {
+      "artifact_ref": "gxa_01m8nbd8brj932bhbm",
+      "matched_entire_document": false,
+      "turn_id": "01a22abf-1c44-7f30-9bef-3f08af5bfd2c",
+      "call_id": "exec-a7aba518-b6e0-4c6d-b0d1-e79430686d48"
+    },
+    {
+      "artifact_ref": "gxa_01m8nby6ysb3de6xct",
+      "matched_entire_document": false,
+      "turn_id": "01a22abf-1c44-7f30-9bef-3f08af5bfd2c",
+      "call_id": "exec-2bf182ec-2b46-4c97-9b64-1bc645de9bf8"
+    },
+    {
+      "artifact_ref": "gxa_01m8nba03hp5599q83",
+      "matched_entire_document": false,
+      "turn_id": "01a22abf-1c44-7f30-9bef-3f08af5bfd2c",
+      "call_id": "exec-b9937220-17c8-4368-95ee-6b19d8911e02"
+    },
+    {
+      "artifact_ref": "gxa_01m8nby6ysb3de6xct",
+      "matched_entire_document": true,
+      "turn_id": "01a22ac0-da01-76a0-bf70-72881bed00a1",
+      "call_id": "exec-1781bc30-1581-4925-b3c8-7f4be882ab3b"
+    },
+    {
+      "artifact_ref": "gxa_01m8nba03hp5599q83",
+      "matched_entire_document": true,
+      "turn_id": "01a22ac0-da01-76a0-bf70-72881bed00a1",
+      "call_id": "exec-a0ab0070-dfc1-40e6-a583-3debb86fa6be"
+    },
+    {
+      "artifact_ref": "gxa_01m8nbd8brj932bhbm",
+      "matched_entire_document": true,
+      "turn_id": "01a22ac0-da01-76a0-bf70-72881bed00a1",
+      "call_id": "exec-d9f18e5f-13d3-4afa-a54f-1b48c8449d77"
+    },
+    {
+      "artifact_ref": "gxa_01m8nc1pa9fnna9ny0",
+      "matched_entire_document": true,
+      "turn_id": "01a22ac0-da01-76a0-bf70-72881bed00a1",
+      "call_id": "exec-903a57d3-a769-4d19-8e80-f0ac1469728c"
+    },
+    {
+      "artifact_ref": "gxa_01m8nbd8brj932bhbm",
+      "matched_entire_document": false,
+      "turn_id": "01a22ac0-da01-76a0-bf70-72881bed00a1",
+      "call_id": "exec-b174fc85-b568-43b6-beb6-c0c6c43e3df9"
+    },
+    {
+      "artifact_ref": "gxa_01m8nby6ysb3de6xct",
+      "matched_entire_document": false,
+      "turn_id": "01a22ac0-da01-76a0-bf70-72881bed00a1",
+      "call_id": "exec-8dab7967-98bc-4ff9-898a-7730c990286c"
+    },
+    {
+      "artifact_ref": "gxa_01m8nc1pa9fnna9ny0",
+      "matched_entire_document": false,
+      "turn_id": "01a22ac0-da01-76a0-bf70-72881bed00a1",
+      "call_id": "exec-06aec3d7-872d-4861-a94e-f33f6827754b"
+    },
+    {
+      "artifact_ref": "gxa_01m8nba03hp5599q83",
+      "matched_entire_document": false,
+      "turn_id": "01a22ac0-da01-76a0-bf70-72881bed00a1",
+      "call_id": "exec-93d80c89-7606-4a1e-8cfc-3d75e2012b41"
+    }
+  ],
+  "decision_refusals": [
+    {
+      "turn_id": "01a22ab3-628e-7b63-bf86-af8c72cd0374",
+      "call_id": "call_a17ef08f71b74ed4847bda32b7ccde30",
+      "code": "SCHEMA_INVALID",
+      "details": {
+        "field": "ops[].branch",
+        "options": [],
+        "reason": "branch_selection_required"
+      },
+      "evidence_ref": null,
+      "message": "Open an explicit funded branch for this measurement. Include open_branch and add_node in the same ops list. Supply your hypothesis, method_family, alternative, discriminating_observation and stop_condition as text. Give the branch and node distinct local: names. Set open_branch.branch=local:study, add_node.branch=local:study and add_node.node=local:measurement, or omit all three. This Job requires budget_limits of at least {\"cpu_seconds\": 4800, \"job_submissions\": 1}",
+      "retryable": false,
+      "side_effect_status": "NONE",
+      "suggested_recovery": "Fix the request against contracts/mcp_tools.json or contracts/bundles.json. A format error is not a scientific failure."
+    },
+    {
+      "turn_id": "01a22ab4-ebdb-7800-8ebf-a8e84505bba6",
+      "call_id": "call_6f6427658012457b8fe0571299e93030",
+      "code": "SCHEMA_INVALID",
+      "details": {
+        "field": "ops[0].branch_id",
+        "operation": "add_node",
+        "public_field": "ops[0]"
+      },
+      "evidence_ref": null,
+      "message": "add_node at $.ops[0].branch_id: property 'branch_id' is not allowed; $.ops[0].inputs[0]: expected string, got object; $.ops[0].inputs[1]: expected string, got object; $.ops[0].inputs[2]: expected string, got object",
+      "retryable": false,
+      "side_effect_status": "NONE",
+      "suggested_recovery": "Fix the request against contracts/mcp_tools.json or contracts/bundles.json. A format error is not a scientific failure."
+    },
+    {
+      "turn_id": "01a22ab4-ebdb-7800-8ebf-a8e84505bba6",
+      "call_id": "call_67566a36284c411caa9ea118ed03c6ac",
+      "code": "SCHEMA_INVALID",
+      "details": {
+        "field": "ops[0].input_bindings",
+        "operation": "add_node",
+        "public_field": "ops[0]"
+      },
+      "evidence_ref": null,
+      "message": "add_node at $.ops[0].input_bindings: property 'input_bindings' is not allowed",
+      "retryable": false,
+      "side_effect_status": "NONE",
+      "suggested_recovery": "Fix the request against contracts/mcp_tools.json or contracts/bundles.json. A format error is not a scientific failure."
+    },
+    {
+      "turn_id": "01a22ab4-ebdb-7800-8ebf-a8e84505bba6",
+      "call_id": "call_a13b2d4ef5694f6fa1639ad437fee87f",
+      "code": "SCHEMA_INVALID",
+      "details": {
+        "field": "ops[0].output_bindings",
+        "operation": "add_node",
+        "public_field": "ops[0]"
+      },
+      "evidence_ref": null,
+      "message": "add_node at $.ops[0].output_bindings: property 'output_bindings' is not allowed",
+      "retryable": false,
+      "side_effect_status": "NONE",
+      "suggested_recovery": "Fix the request against contracts/mcp_tools.json or contracts/bundles.json. A format error is not a scientific failure."
+    },
+    {
+      "turn_id": "01a22ab6-cd9a-7253-90dd-c850631a47fc",
+      "call_id": "call_9882abaf79bb488e99b495e72b36ba19",
+      "code": "SCHEMA_INVALID",
+      "details": {
+        "field": "ops",
+        "options": [],
+        "ordinary_run_omit": [
+          "disposition"
+        ],
+        "reason": "comparison_action_ambiguous"
+      },
+      "evidence_ref": null,
+      "message": "For a decision about the Run, remove these top-level comparison fields: disposition. An empty ops list waits (mode=resolve or omitted). This brief has no active registered comparison.",
+      "retryable": false,
+      "side_effect_status": "NONE",
+      "suggested_recovery": "Fix the request against contracts/mcp_tools.json or contracts/bundles.json. A format error is not a scientific failure."
+    },
+    {
+      "turn_id": "01a22abf-1c44-7f30-9bef-3f08af5bfd2c",
+      "call_id": "call_f7672a6ff98d494b8f83120f4624e614",
+      "code": "SCHEMA_INVALID",
+      "details": {
+        "field": "ops[0].inputs[0]",
+        "operation": "add_node"
+      },
+      "evidence_ref": null,
+      "message": "add_node at $.ops[0].inputs[0]: expected string, got object; $.ops[0].inputs[1]: expected string, got object; $.ops[0].inputs[2]: expected string, got object",
+      "retryable": false,
+      "side_effect_status": "NONE",
+      "suggested_recovery": "Fix the request against contracts/mcp_tools.json or contracts/bundles.json. A format error is not a scientific failure."
+    },
+    {
+      "turn_id": "01a22abf-1c44-7f30-9bef-3f08af5bfd2c",
+      "call_id": "call_5bb61a04ae8b41bf97910f3d369f0852",
+      "code": "SCHEMA_INVALID",
+      "details": {
+        "field": "ops[0].input_bindings",
+        "operation": "add_node",
+        "public_field": "ops[0]"
+      },
+      "evidence_ref": null,
+      "message": "add_node at $.ops[0].input_bindings: property 'input_bindings' is not allowed",
+      "retryable": false,
+      "side_effect_status": "NONE",
+      "suggested_recovery": "Fix the request against contracts/mcp_tools.json or contracts/bundles.json. A format error is not a scientific failure."
+    },
+    {
+      "turn_id": "01a22abf-1c44-7f30-9bef-3f08af5bfd2c",
+      "call_id": "call_23ddf16979124b978882e60906db4079",
+      "code": "SCOPE_DENIED",
+      "details": {
+        "citation": "gxa_01m8nby6ysb3de6xct#n_scored",
+        "field": "metric_refs",
+        "reason": "endpoint_not_received"
+      },
+      "evidence_ref": null,
+      "message": "Select a row delivered to this Lead, or read the source's endpoint page first",
+      "retryable": false,
+      "side_effect_status": "NONE",
+      "suggested_recovery": "The query or URI falls outside the approved project/namespace scope."
+    }
+  ],
+  "decision_ref": "gxa_35abc83d591434c3c56df61961d48bf0721eca09ea887d0cbd0f73560d8607e1",
+  "decision_evidence_refs": [
+    "gxa_01m8nby6ysb3de6xct",
+    "gxa_01m8nbd8brj932bhbm",
+    "gxa_01m8nba03hp5599q83",
+    "gxa_01m8nc1pa9fnna9ny0",
+    "gxa_01m8nb6pns40gb2f6s",
+    "gxa_01m8nb6pnvzvwrwc6j",
+    "gxa_01m8nb6pnkwng6kpba",
+    "gxa_01m8nb6pnp23hmmj9h"
+  ],
+  "run_totals": {
+    "jobs": 4,
+    "host_turns": 5
+  },
+  "same_key_reopen_added": {
+    "jobs": 0,
+    "host_turns": 0
+  },
+  "host_turns": [
+    {
+      "turn_id": "01a22ab3-628e-7b63-bf86-af8c72cd0374",
+      "measured_tokens": 195227,
+      "terminal_status": "interrupted"
+    },
+    {
+      "turn_id": "01a22ab4-ebdb-7800-8ebf-a8e84505bba6",
+      "measured_tokens": 402536,
+      "terminal_status": "interrupted"
+    },
+    {
+      "turn_id": "01a22ab6-cd9a-7253-90dd-c850631a47fc",
+      "measured_tokens": 359303,
+      "terminal_status": "interrupted"
+    },
+    {
+      "turn_id": "01a22abf-1c44-7f30-9bef-3f08af5bfd2c",
+      "measured_tokens": 281159,
+      "terminal_status": "interrupted"
+    },
+    {
+      "turn_id": "01a22ac0-da01-76a0-bf70-72881bed00a1",
+      "measured_tokens": 1129998,
+      "terminal_status": "interrupted"
+    }
+  ]
+}

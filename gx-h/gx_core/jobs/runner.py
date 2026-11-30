@@ -260,6 +260,21 @@ def read_gpu_identity(nvidia_smi: str | None, device: int, *, timeout_seconds: f
     return {"ok": False, "problem": "physical GPU identity missing or unreadable"}
 
 
+def _scope_permitted(declared, requested):
+    """Mirror of ``config.scope_permitted`` (zero gx_core imports)."""
+    if declared is None or requested is None:
+        return True
+    allowed = declared if isinstance(declared, (list, tuple)) else (declared,)
+    return requested in allowed
+
+
+def _scope_text(declared):
+    """How a declared scope is named in a refusal: one scope, or the set of them."""
+    if isinstance(declared, (list, tuple)):
+        return ", ".join(repr(str(item)) for item in declared)
+    return repr(declared)
+
+
 def launch_gate(spec: dict) -> tuple[str | None, dict]:
     """Read the limits file again. Returns ``(reason to refuse or None, the limits read)``.
 
@@ -279,8 +294,9 @@ def launch_gate(spec: dict) -> tuple[str | None, dict]:
         if switch.get("value") is not True:
             return "switch gpu_jobs is off", limits
         declared = switch.get("scope")
-        if declared is not None and gpu.get("scope") != declared:
-            return f"switch gpu_jobs is limited to scope {declared!r}; this job is {gpu.get('scope')!r}", limits
+        if not _scope_permitted(declared, gpu.get("scope")):
+            return (f"switch gpu_jobs is limited to scope {_scope_text(declared)}; "
+                    f"this job is {gpu.get('scope')!r}"), limits
         table = limits.get("gpu") or {}
         try:
             max_self = int(table["max_self_memory_mib"])
@@ -298,8 +314,9 @@ def launch_gate(spec: dict) -> tuple[str | None, dict]:
         if switch.get("value") is not True:
             return f"switch {name} is off", limits
         declared = switch.get("scope")
-        if declared is not None and needed.get("scope") != declared:
-            return f"switch {name} is limited to scope {declared!r}; this job is {needed.get('scope')!r}", limits
+        if not _scope_permitted(declared, needed.get("scope")):
+            return (f"switch {name} is limited to scope {_scope_text(declared)}; "
+                    f"this job is {needed.get('scope')!r}"), limits
     return None, limits
 
 

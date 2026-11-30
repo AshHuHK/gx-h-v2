@@ -1,0 +1,62 @@
+{
+  "id": "org.gx.glycosidase-activity",
+  "version": "1.1.0",
+  "api_version": "1.0",
+  "kind": "bundle",
+  "entrypoint": "plugin:register",
+  "gx_compat": ">=3.0,<4.0",
+  "dependencies": [
+    {
+      "id": "org.gx.glycosidase-stability",
+      "version": "1.1.0"
+    }
+  ],
+  "labels": {
+    "gx_capability_collections": "enzyme_activity",
+    "gx_catalog_aliases": "CataPro,CatPred,DLTKcat,enzyme turnover,突變體催化活性,突变体催化活性",
+    "gx_capability_tags": "enzyme_activity,kinetics,glycosidase,paired_mutations"
+  },
+  "extensions": [
+    {
+      "id": "catapro-activity",
+      "contract": "capability",
+      "version": "2.0"
+    },
+    {
+      "id": "catapro-activity-binding",
+      "contract": "goal_method",
+      "version": "2.0"
+    },
+    {
+      "id": "catpred-activity",
+      "contract": "capability",
+      "version": "2.0"
+    },
+    {
+      "id": "catpred-activity-binding",
+      "contract": "goal_method",
+      "version": "2.0"
+    },
+    {
+      "id": "dltkcat-activity",
+      "contract": "capability",
+      "version": "2.0"
+    },
+    {
+      "id": "dltkcat-activity-binding",
+      "contract": "goal_method",
+      "version": "2.0"
+    },
+    {
+      "id": "glycosidase-activity-review",
+      "contract": "capability",
+      "version": "2.0"
+    },
+    {
+      "id": "glycosidase-activity-review-binding",
+      "contract": "goal_method",
+      "version": "2.0"
+    }
+  ],
+  "description": "Compare WT and single-substitution activity on the same food sugar, retain measured assay conditions, and review kinetics together with paired folding predictions."
+}

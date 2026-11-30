@@ -1,0 +1,99 @@
+{
+  "parent_id": "Q72LF2",
+  "substrate_id": "CHEBI:16551",
+  "temperature_c": 70,
+  "ph": 7,
+  "duration_minutes": 30,
+  "chain": "A",
+  "sequence_sha256": "9c2ac69a59b442aa7fadbc340445697847c19d95dd3caad6033ab3d0e78c0f5c",
+  "panel_sha256": "d1e0d607d3ede0e3d365bddd4b8fd123a294e93e63274a0deb46ad4050fad2a9",
+  "assay_sha256": "12f32acc1b5150ca6ee780e37675c25f1f7b6495bc4bc153a13b463a59873c83",
+  "substrate_smiles": "OC[C@H]1O[C@H](O[C@H]2O[C@H](CO)[C@@H](O)[C@H](O)[C@H]2O)[C@H](O)[C@@H](O)[C@@H]1O",
+  "substrate_name": "alpha,alpha-trehalose",
+  "substrate_source": "https://www.ebi.ac.uk/chebi/searchId.do?chebiId=CHEBI:16551",
+  "schema": "gx.glycosidase_activity_scores/1",
+  "method": "catapro-activity@1",
+  "conditioned_on": [],
+  "units": {
+    "kcat": "s^-1",
+    "Km": "mM",
+    "kcat_over_Km": "mM^-1 s^-1"
+  },
+  "n_scored": 3,
+  "rows": [
+    {
+      "id": "WT",
+      "sequence_sha256": "9c2ac69a59b442aa7fadbc340445697847c19d95dd3caad6033ab3d0e78c0f5c",
+      "values": {
+        "kcat": 41.81803673919689,
+        "Km": 0.09620295025164421,
+        "kcat_over_Km": 118.25440454403181
+      },
+      "log2_ratio_to_wt": {
+        "kcat": 0.0,
+        "Km": 0.0,
+        "kcat_over_Km": 0.0
+      }
+    },
+    {
+      "id": "G25A",
+      "position": 25,
+      "wild_type": "G",
+      "mutant": "A",
+      "sequence_sha256": "50f16ebfd0ae7c3a001d1785bf10dd95aa743ddb27738189695d5e1cb8396585",
+      "values": {
+        "kcat": 36.07849010953862,
+        "Km": 0.09977528125018578,
+        "kcat_over_Km": 103.56682013591353
+      },
+      "log2_ratio_to_wt": {
+        "kcat": -0.2129863694546259,
+        "Km": 0.052601302724348376,
+        "kcat_over_Km": -0.19133204109828394
+      }
+    },
+    {
+      "id": "L27V",
+      "position": 27,
+      "wild_type": "L",
+      "mutant": "V",
+      "sequence_sha256": "62c409d538750b4bc2a47202359b26c1ac334c4fe5ea836514f1a51c06e34a00",
+      "values": {
+        "kcat": 40.699960474661296,
+        "Km": 0.09549921036922948,
+        "kcat_over_Km": 116.50862837272149
+      },
+      "log2_ratio_to_wt": {
+        "kcat": -0.03909793886379287,
+        "Km": -0.010592333398109055,
+        "kcat_over_Km": -0.021457118021651844
+      }
+    },
+    {
+      "id": "L45I",
+      "position": 45,
+      "wild_type": "L",
+      "mutant": "I",
+      "sequence_sha256": "ba3e530c77893410c23c92587f710bd64616272fab3793d6475c29266976bc52",
+      "values": {
+        "kcat": 42.44470036126191,
+        "Km": 0.09636194421579991,
+        "kcat_over_Km": 120.7212633012731
+      },
+      "log2_ratio_to_wt": {
+        "kcat": 0.02145909804509305,
+        "Km": 0.002382364203792342,
+        "kcat_over_Km": 0.02978588862240894
+      }
+    }
+  ],
+  "metadata": {
+    "source_commit": "cc89b2c81768665cf6fd76dfda607ce88691f601",
+    "device": "cpu",
+    "folds": 10,
+    "estimator": "10 raised to the mean of the ten native fold log10 predictions per endpoint.",
+    "efficiency_head": "Direct CataPro activity head in s^-1 mM^-1.",
+    "conditioning": "Protein sequence and substrate SMILES only.",
+    "training_overlap": "The parent sequence and trehalose kcat 343 s^-1 occur in CataPro training data. Use that WT measurement as a known overlap. None of the three reference panel substitutions matched the training sequences. The training substrate notation omits stereochemistry."
+  }
+}

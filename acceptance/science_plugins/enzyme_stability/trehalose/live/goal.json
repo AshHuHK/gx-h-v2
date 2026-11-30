@@ -1,0 +1,30 @@
+{
+  "project": "trehalose-Q72LF2-stability",
+  "budget_profile": "oauth_research",
+  "evidence_policy": "gx.evidence/6.2.4",
+  "capability_collections": [
+    "enzyme_stability"
+  ],
+  "input_files": [
+    {
+      "role": "panel",
+      "path": "../panel.json",
+      "sha256": "d1e0d607d3ede0e3d365bddd4b8fd123a294e93e63274a0deb46ad4050fad2a9"
+    },
+    {
+      "role": "structure",
+      "path": "../../../../../gx-h/var/science-assets/glycosidase-stability/assay-sources/AF-Q72LF2-F1-model_v6.pdb",
+      "sha256": "5a011f40df3d397f81fb776902345b0b4e687d27a543596029bb6950d5c90238"
+    },
+    {
+      "role": "measurements",
+      "path": "../measurements.json",
+      "sha256": "bf0fe93ca7754a6e1772661b3b8b1b641e5ab198e5d71ea92f658ae518f3e80a"
+    },
+    {
+      "role": "wild_type_evidence",
+      "path": "../../../enzyme_thermal/trehalose-control/report.json",
+      "sha256": "8efdb63f62a7952b0c11be152c0c88b990cdd220e346c5f3fd90120313e3a352"
+    }
+  ]
+}

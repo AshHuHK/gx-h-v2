@@ -1,0 +1,87 @@
+{
+  "parent_id": "Q72LF2",
+  "substrate_id": "CHEBI:16551",
+  "temperature_c": 70,
+  "ph": 7,
+  "duration_minutes": 30,
+  "chain": "A",
+  "sequence_sha256": "9c2ac69a59b442aa7fadbc340445697847c19d95dd3caad6033ab3d0e78c0f5c",
+  "panel_sha256": "d1e0d607d3ede0e3d365bddd4b8fd123a294e93e63274a0deb46ad4050fad2a9",
+  "assay_sha256": "12f32acc1b5150ca6ee780e37675c25f1f7b6495bc4bc153a13b463a59873c83",
+  "substrate_smiles": "OC[C@H]1O[C@H](O[C@H]2O[C@H](CO)[C@@H](O)[C@H](O)[C@H]2O)[C@H](O)[C@@H](O)[C@@H]1O",
+  "substrate_name": "alpha,alpha-trehalose",
+  "substrate_source": "https://www.ebi.ac.uk/chebi/searchId.do?chebiId=CHEBI:16551",
+  "schema": "gx.glycosidase_activity_scores/1",
+  "method": "dltkcat-activity@1",
+  "conditioned_on": [
+    "temperature_c"
+  ],
+  "units": {
+    "kcat": "s^-1"
+  },
+  "n_scored": 3,
+  "rows": [
+    {
+      "id": "WT",
+      "sequence_sha256": "9c2ac69a59b442aa7fadbc340445697847c19d95dd3caad6033ab3d0e78c0f5c",
+      "values": {
+        "kcat": 323.5119429166988
+      },
+      "log2_ratio_to_wt": {
+        "kcat": 0.0
+      }
+    },
+    {
+      "id": "G25A",
+      "position": 25,
+      "wild_type": "G",
+      "mutant": "A",
+      "sequence_sha256": "50f16ebfd0ae7c3a001d1785bf10dd95aa743ddb27738189695d5e1cb8396585",
+      "values": {
+        "kcat": 1030.1559495183676
+      },
+      "log2_ratio_to_wt": {
+        "kcat": 1.6709718779221099
+      }
+    },
+    {
+      "id": "L27V",
+      "position": 27,
+      "wild_type": "L",
+      "mutant": "V",
+      "sequence_sha256": "62c409d538750b4bc2a47202359b26c1ac334c4fe5ea836514f1a51c06e34a00",
+      "values": {
+        "kcat": 92.8130252296976
+      },
+      "log2_ratio_to_wt": {
+        "kcat": -1.8014197822391145
+      }
+    },
+    {
+      "id": "L45I",
+      "position": 45,
+      "wild_type": "L",
+      "mutant": "I",
+      "sequence_sha256": "ba3e530c77893410c23c92587f710bd64616272fab3793d6475c29266976bc52",
+      "values": {
+        "kcat": 385.40109380152
+      },
+      "log2_ratio_to_wt": {
+        "kcat": 0.25254169373320856
+      }
+    }
+  ],
+  "metadata": {
+    "source_commit": "42fb1d0112137810acc1b68ab20f3be11a4718ee",
+    "checkpoint": "model_latentdim=40_outlayer=4_rmsetest=0.8854_rmsedev=0.908.pth",
+    "device": "cpu",
+    "estimator": "10 raised to the native log10 turnover-number prediction, in s^-1.",
+    "temperature_training_range_c": [
+      0,
+      100
+    ],
+    "temperature_extrapolation": false,
+    "conditioning": "The native model receives sequence, substrate graph, chiral Morgan fingerprint, and min-max scaled kelvin and inverse kelvin.",
+    "training_overlap": "The wild-type sequence, trehalose and the 70 \u00b0C kcat of 343 s^-1 occur in both the released train and test tables. The three reference-panel substitutions have no exact training sequence match."
+  }
+}

@@ -1,0 +1,114 @@
+{
+  "manifest": {
+    "capability_id": "trehalase-parent-prepare",
+    "version": "1",
+    "kind": "SCIENTIFIC_TOOL",
+    "env_id": "control-plane-python",
+    "entry": {
+      "argv_template": [
+        "{env.python}",
+        "-I",
+        "-B",
+        "{entry_script}",
+        "--shortlist",
+        "{in.shortlist}",
+        "--rerank",
+        "{in.rerank}",
+        "--thermal",
+        "{in.thermal}",
+        "--conditions",
+        "{in.conditions}",
+        "--literature",
+        "{data.0}",
+        "--parents",
+        "{data.1}",
+        "--structure",
+        "{data.2}",
+        "--contract",
+        "{data.3}",
+        "--out",
+        "{out.dir}"
+      ],
+      "cwd": "{out.dir}"
+    },
+    "method_card": {
+      "family": "enzyme_mining",
+      "objective": "Select an experimentally characterized soluble neutral trehalase from a reaction-ranked S288C panel for a pH 7 process and link its exact reference sequence and coordinates.",
+      "mechanism": "Pass shortlist report, complete EzHit reranking, thermal evidence derived from that reranking and the same conditions JSON in order. Join all ranked sequences, compare linked biochemical and cellular evidence, and select from the entire shortlist before resolving coordinates.",
+      "estimator": "Count shortlisted candidates and those with purified neutral enzyme evidence. Among eligible candidates prefer exact-sequence then accession-linked target-temperature catalytic activity, then EzHit rank and yeast Horizyn rank. Keep post-hold readouts distinct.",
+      "training_data_lineage": "No fitted model. Upstream model rankings and archived BRENDA/SABIO-RK/CatLog queries are joined to primary literature, Swiss-Prot S288C sequence identity and the AlphaFold DB coordinate file."
+    },
+    "source": {
+      "path": "{harness}/plugins/installed/org.gx.food-trehalase-design/1.0.0/job-scripts/parent.py",
+      "sha256": "6f0169c012a0da93824f9b73545843d78a911d88ec6b7676c327c0dcf78fd209"
+    },
+    "licence": "GX literature adjudication. Original data and publication terms apply.",
+    "licence_basis": "UniProtKB and AlphaFold DB provide CC BY 4.0 data. Primary evidence is paraphrased with publication links.",
+    "resources": {
+      "cpu_threads": 1,
+      "memory_mib": 256,
+      "wall_seconds": 90
+    },
+    "weights": [],
+    "required_data": [
+      "{harness}/plugins/installed/org.gx.food-trehalase-design/1.0.0/trehalase-evidence.json",
+      "{harness}/plugins/installed/org.gx.glycosidase-stability/1.1.0/parents.json",
+      "{harness}/var/science-assets/glycosidase-stability/assay-sources/AF-P32356-F1-model_v6.pdb",
+      "{harness}/plugins/installed/org.gx.enzyme-thermal/1.0.0/contract.py"
+    ],
+    "outputs": [
+      {
+        "name": "parent.json",
+        "kind": "file:food_trehalase_parent",
+        "required": true,
+        "nature": "analysis",
+        "media_type": "application/json",
+        "source_roles": [
+          "shortlist",
+          "rerank",
+          "thermal",
+          "conditions"
+        ],
+        "metric_specs": {
+          "n_candidates_examined": {
+            "reader": "json/1",
+            "op": "integer/1",
+            "pointer": "/n_candidates_examined",
+            "unit": "proteins",
+            "places": 0,
+            "scope": {
+              "reaction": "/rhea_id",
+              "temperature_c": "/conditions/target_temperature_c"
+            }
+          },
+          "n_purified_neutral_candidates": {
+            "reader": "json/1",
+            "op": "integer/1",
+            "pointer": "/n_purified_neutral_candidates",
+            "unit": "proteins",
+            "places": 0,
+            "scope": {
+              "reaction": "/rhea_id",
+              "temperature_c": "/conditions/target_temperature_c"
+            }
+          }
+        }
+      },
+      {
+        "name": "structure.pdb",
+        "kind": "file:pdb",
+        "required": true,
+        "nature": "analysis",
+        "media_type": "chemical/x-pdb",
+        "source_roles": [
+          "shortlist",
+          "rerank",
+          "thermal",
+          "conditions"
+        ]
+      }
+    ],
+    "limitations": "Only characterized neutral trehalases in the specified food-sugar evidence set can qualify. The scored accession and matched reference sequence do not resolve the strain of origin of each published assay preparation. Absence of a target-condition record leaves catalysis and post-hold retention at that condition unknown."
+  },
+  "entry_script": "job-scripts/parent.py"
+}

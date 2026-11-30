@@ -1,0 +1,30 @@
+{
+  "project": "P26208-paired-activity",
+  "budget_profile": "oauth_research",
+  "evidence_policy": "gx.evidence/6.2.4",
+  "capability_collections": [
+    "enzyme_activity"
+  ],
+  "input_files": [
+    {
+      "role": "panel",
+      "path": "../../enzyme_stability/panel/panel.json",
+      "sha256": "0b95694ce88272102ae0bb3b8b94a3d1039bc8d48c35a7027fe5faacfc63c0b6"
+    },
+    {
+      "role": "assay",
+      "path": "../p26208/assay.json",
+      "sha256": "9539a21b70acdaf3d5d525a2119dc8aa88851a5496c71f0d23b48d2c489e52ce"
+    },
+    {
+      "role": "stability",
+      "path": "../../enzyme_stability/live/glycosidase-stability-compare-report.json",
+      "sha256": "50ba79cf074f83c0fa732bd54b37267cfac3c63548694ecd5339092a122ce9d0"
+    },
+    {
+      "role": "measurements",
+      "path": "../p26208/measurements.json",
+      "sha256": "7466f395c958c921d57ec3096bd7bb7c6018334116fc005414fd7cc3daa348f5"
+    }
+  ]
+}

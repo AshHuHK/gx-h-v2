@@ -259,6 +259,46 @@
     {
       "path": "org.gx.macrocycle-boltzgen/1.2.1",
       "sha256": "503d362f346198f2f374d3d28eabeaa6ad61457eda34664a267cf9bf339ab3f9"
+    },
+    {
+      "path": "org.gx.model-af3/1.0.0",
+      "sha256": "e64dcca4900dae4261c6384c4bffae7a050a277c3226f6bc2ea8328eb6226cd8"
+    },
+    {
+      "path": "org.gx.model-protenix/1.0.0",
+      "sha256": "828498583e131502eb86864f110c3aac623842a24b0eb79d787a47fbfec2e4e0"
+    },
+    {
+      "path": "org.gx.glycosidase-stability/1.0.0",
+      "sha256": "5345a451f0fc119c4fe0ac660bb9acc56f5f72d7de0b676e4749e767876ad2a0"
+    },
+    {
+      "path": "org.gx.glycosidase-stability/1.1.0",
+      "sha256": "94b1afe416627f79449d233b46bdc64b10d8e754b664286aefa63fe8227b6f00"
+    },
+    {
+      "path": "org.gx.glycosidase-activity/1.0.0",
+      "sha256": "b44bf13242a3bf762d50ffe2813916d619e7b9e7f4f1f20126280484d0ac9ead"
+    },
+    {
+      "path": "org.gx.glycosidase-activity/1.1.0",
+      "sha256": "b25d3c6f757e6739757243fbf2aa276003e258c8c80ebd4ae19d7a85edd1ff6d"
+    },
+    {
+      "path": "org.gx.food-trehalase-design/1.0.0",
+      "sha256": "daf2da3fd7e307565ce41f1d448ceb9a069825ca5059367d0ea801aefa617728"
+    },
+    {
+      "path": "org.gx.model-rfd4/1.1.0",
+      "sha256": "5b7dae537e59091cb77a51fd11caccd802b39ff2ea6e1d7899c4fcfdc6dff6d6"
+    },
+    {
+      "path": "org.gx.model-apnovo/1.1.0",
+      "sha256": "1ae05f8333d1057d360cd9d4d36df3236e271d2ef2dc9cc262d8ba82c41be73b"
+    },
+    {
+      "path": "org.gx.model-bindcraft/1.1.0",
+      "sha256": "cac4121b1bd8d0cdf0fc19a0f92c162da5024e8277183c83d052ef76dfea0328"
     }
   ],
   "packages": [
@@ -438,6 +478,72 @@
       ],
       "org.gx.enzyme-thermal@1.0.0": [
         "enzyme-thermal-evidence@1"
+      ]
+    },
+    "fold_orthogonal": {
+      "org.gx.model-af3@1.0.0": [
+        "af3-msa-template-search@1",
+        "af3-fold@1"
+      ],
+      "org.gx.model-protenix@1.0.0": [
+        "protenix-v2-fold@1",
+        "protenix-20250630-fold@1",
+        "protenix-v2-fold-msa@1"
+      ],
+      "org.gx.archival-fold-calibration@1.0.0": [
+        "archived-fold-calibration@1",
+        "mapped-structure-agreement@1"
+      ]
+    },
+    "enzyme_stability": {
+      "org.gx.glycosidase-stability@1.0.0": [
+        "sa-mpnn-stability@1",
+        "thermompnn-stability@1",
+        "glycosidase-stability-compare@1"
+      ],
+      "org.gx.glycosidase-stability@1.1.0": [
+        "sa-mpnn-stability@2",
+        "thermompnn-stability@2",
+        "glycosidase-stability-compare@2"
+      ]
+    },
+    "enzyme_activity": {
+      "org.gx.glycosidase-activity@1.0.0": [
+        "catapro-activity@1",
+        "catpred-activity@1",
+        "dltkcat-activity@1",
+        "glycosidase-activity-review@1"
+      ],
+      "org.gx.glycosidase-activity@1.1.0": [
+        "catapro-activity@2",
+        "catpred-activity@2",
+        "dltkcat-activity@2",
+        "glycosidase-activity-review@2"
+      ]
+    },
+    "trehalase_design": {
+      "org.gx.food-trehalase-design@1.0.0": [
+        "glycosidase-yeast-shortlist@1",
+        "trehalase-parent-prepare@1",
+        "trehalase-variant-proposal@1",
+        "trehalase-assay-materials@1"
+      ]
+    },
+    "protein_design": {
+      "org.gx.model-rfd4@1.1.0": [
+        "rfd4-binder-design@2"
+      ],
+      "org.gx.model-apnovo@1.1.0": [
+        "apnovo-motif-scaffold@2"
+      ],
+      "org.gx.model-bindcraft@1.1.0": [
+        "bindcraft-binder-campaign@2"
+      ],
+      "org.gx.seq-mpnn@1.0.0": [
+        "mpnn-sequence-design@1"
+      ],
+      "org.gx.biophys-filter@1.0.0": [
+        "rosetta-interface-filter@1"
       ]
     }
   },

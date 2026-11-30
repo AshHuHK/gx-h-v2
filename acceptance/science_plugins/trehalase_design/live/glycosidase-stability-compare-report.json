@@ -1,0 +1,134 @@
+{
+  "schema": "gx.glycosidase_stability_comparison/1",
+  "parent_id": "P32356",
+  "sequence_sha256": "2a7c15974d2c490d8e7f2b6c8f03c389a6ab330535f65de5fd1c85336b4a3c9b",
+  "panel_sha256": "e1fbee54bad01c63c6f3bccaded908d3b5c7287347a87dccfca1fc33ca216949",
+  "chain": "A",
+  "structure_sha256": "cb55430378a4ec529d2006965cd53e8afea6f3b4242abfeacb341290ce31fb00",
+  "structure_kind": "predicted",
+  "structure_source": "https://alphafold.ebi.ac.uk/files/AF-P32356-F1-model_v6.pdb",
+  "models": {
+    "sa-mpnn-stability@2": {
+      "unit": "kcal/mol",
+      "direction": "lower_is_more_stable"
+    },
+    "thermompnn-stability@2": {
+      "unit": "kcal/mol",
+      "direction": "lower_is_more_stable"
+    }
+  },
+  "n_requested": 6,
+  "n_common_scored": 6,
+  "n_cohorts": 0,
+  "n_variants_with_paired_measurement": 0,
+  "model_rank_agreement": {
+    "n": 6,
+    "rho": 1.0
+  },
+  "rows": [
+    {
+      "id": "R375K",
+      "position": 375,
+      "wild_type": "R",
+      "mutant": "K",
+      "model_index": 374,
+      "models": {
+        "sa-mpnn-stability@2": {
+          "score": 0.035263240337371826,
+          "rank": 4.0
+        },
+        "thermompnn-stability@2": {
+          "score": 0.022798776626586914,
+          "rank": 4.0
+        }
+      }
+    },
+    {
+      "id": "D508N",
+      "position": 508,
+      "wild_type": "D",
+      "mutant": "N",
+      "model_index": 507,
+      "models": {
+        "sa-mpnn-stability@2": {
+          "score": -0.32165956497192383,
+          "rank": 3.0
+        },
+        "thermompnn-stability@2": {
+          "score": -0.23555445671081543,
+          "rank": 3.0
+        }
+      }
+    },
+    {
+      "id": "A530D",
+      "position": 530,
+      "wild_type": "A",
+      "mutant": "D",
+      "model_index": 529,
+      "models": {
+        "sa-mpnn-stability@2": {
+          "score": 0.3027206063270569,
+          "rank": 6.0
+        },
+        "thermompnn-stability@2": {
+          "score": 0.4875575304031372,
+          "rank": 6.0
+        }
+      }
+    },
+    {
+      "id": "R610E",
+      "position": 610,
+      "wild_type": "R",
+      "mutant": "E",
+      "model_index": 609,
+      "models": {
+        "sa-mpnn-stability@2": {
+          "score": -0.7824727296829224,
+          "rank": 2.0
+        },
+        "thermompnn-stability@2": {
+          "score": -0.4610830545425415,
+          "rank": 2.0
+        }
+      }
+    },
+    {
+      "id": "K461E",
+      "position": 461,
+      "wild_type": "K",
+      "mutant": "E",
+      "model_index": 460,
+      "models": {
+        "sa-mpnn-stability@2": {
+          "score": -0.9215880036354065,
+          "rank": 1.0
+        },
+        "thermompnn-stability@2": {
+          "score": -0.6183714866638184,
+          "rank": 1.0
+        }
+      }
+    },
+    {
+      "id": "F388M",
+      "position": 388,
+      "wild_type": "F",
+      "mutant": "M",
+      "model_index": 387,
+      "models": {
+        "sa-mpnn-stability@2": {
+          "score": 0.12471461296081543,
+          "rank": 5.0
+        },
+        "thermompnn-stability@2": {
+          "score": 0.4874458312988281,
+          "rank": 5.0
+        }
+      }
+    }
+  ],
+  "cohorts": [],
+  "interpretation": "Rank 1 favors stability. Model agreement measures consistency between predictions. Empirical correlations describe only paired variants within each assay. Published selection of variants and possible training overlap limit generalization. A Tm change measures a thermal transition. Catalysis at a target temperature requires a catalytic measurement at that temperature."
+}

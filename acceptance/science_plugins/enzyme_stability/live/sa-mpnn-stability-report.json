@@ -1,0 +1,79 @@
+{
+  "parent_id": "P26208",
+  "chain": "A",
+  "sequence_sha256": "211afd2fc823534049b9a74f06ee2fcd1c2238d520f5e801d11f5e865dd2bca7",
+  "panel_sha256": "0b95694ce88272102ae0bb3b8b94a3d1039bc8d48c35a7027fe5faacfc63c0b6",
+  "structure_sha256": "53e66c8a3728a9a0a0d5d78cdedc8abd00ae3f09fbd88817953ec665f907961b",
+  "normalized_backbone_sha256": "eea681e001a228df4ed0b0c52958b5d0df5ec7ed39681ad1bf460c905852b8df",
+  "first_resolved_position": 2,
+  "n_resolved": 447,
+  "schema": "gx.glycosidase_stability_scores/1",
+  "method": "sa-mpnn-stability@1",
+  "unit": "kcal/mol",
+  "direction": "lower_is_more_stable",
+  "n_requested": 6,
+  "n_scored": 6,
+  "metadata": {
+    "estimator": "SA-MPNN v1.0.0 single-substitution folding ddG, mutant minus wild type",
+    "source_revision": "0a2200122905a616c577a0782265772dee78028a",
+    "checkpoint_sha256": "6057efcc166a15d7dcfdd7673da03de75aa6f7a5d5801c70bb235d8e5144e70b",
+    "engine": "author TransferModel.forward, one requested substitution per invocation",
+    "device": "cpu"
+  },
+  "rows": [
+    {
+      "id": "A17S",
+      "position": 17,
+      "wild_type": "A",
+      "mutant": "S",
+      "model_index": 15,
+      "score": 0.8385297060012817,
+      "rank": 6.0
+    },
+    {
+      "id": "S39T",
+      "position": 39,
+      "wild_type": "S",
+      "mutant": "T",
+      "model_index": 37,
+      "score": 0.18019092082977295,
+      "rank": 5.0
+    },
+    {
+      "id": "T105V",
+      "position": 105,
+      "wild_type": "T",
+      "mutant": "V",
+      "model_index": 103,
+      "score": -0.9622637629508972,
+      "rank": 1.0
+    },
+    {
+      "id": "N153Y",
+      "position": 153,
+      "wild_type": "N",
+      "mutant": "Y",
+      "model_index": 151,
+      "score": -0.27087974548339844,
+      "rank": 3.0
+    },
+    {
+      "id": "G168W",
+      "position": 168,
+      "wild_type": "G",
+      "mutant": "W",
+      "model_index": 166,
+      "score": -0.05283743143081665,
+      "rank": 4.0
+    },
+    {
+      "id": "A246W",
+      "position": 246,
+      "wild_type": "A",
+      "mutant": "W",
+      "model_index": 244,
+      "score": -0.8614339828491211,
+      "rank": 2.0
+    }
+  ]
+}

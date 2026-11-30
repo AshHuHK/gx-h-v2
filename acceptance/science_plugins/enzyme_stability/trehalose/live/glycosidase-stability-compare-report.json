@@ -1,0 +1,83 @@
+{
+  "schema": "gx.glycosidase_stability_comparison/1",
+  "parent_id": "Q72LF2",
+  "sequence_sha256": "9c2ac69a59b442aa7fadbc340445697847c19d95dd3caad6033ab3d0e78c0f5c",
+  "panel_sha256": "d1e0d607d3ede0e3d365bddd4b8fd123a294e93e63274a0deb46ad4050fad2a9",
+  "chain": "A",
+  "structure_sha256": "5a011f40df3d397f81fb776902345b0b4e687d27a543596029bb6950d5c90238",
+  "structure_kind": "predicted",
+  "structure_source": "https://alphafold.ebi.ac.uk/files/AF-Q72LF2-F1-model_v6.pdb",
+  "models": {
+    "sa-mpnn-stability@1": {
+      "unit": "kcal/mol",
+      "direction": "lower_is_more_stable"
+    },
+    "thermompnn-stability@1": {
+      "unit": "kcal/mol",
+      "direction": "lower_is_more_stable"
+    }
+  },
+  "n_requested": 3,
+  "n_common_scored": 3,
+  "n_cohorts": 0,
+  "n_variants_with_paired_measurement": 0,
+  "model_rank_agreement": {
+    "n": 3,
+    "rho": 1.0
+  },
+  "rows": [
+    {
+      "id": "G25A",
+      "position": 25,
+      "wild_type": "G",
+      "mutant": "A",
+      "model_index": 24,
+      "models": {
+        "sa-mpnn-stability@1": {
+          "score": 1.9997258186340332,
+          "rank": 3.0
+        },
+        "thermompnn-stability@1": {
+          "score": 2.3575592041015625,
+          "rank": 3.0
+        }
+      }
+    },
+    {
+      "id": "L27V",
+      "position": 27,
+      "wild_type": "L",
+      "mutant": "V",
+      "model_index": 26,
+      "models": {
+        "sa-mpnn-stability@1": {
+          "score": 1.7097210884094238,
+          "rank": 2.0
+        },
+        "thermompnn-stability@1": {
+          "score": 1.639093041419983,
+          "rank": 2.0
+        }
+      }
+    },
+    {
+      "id": "L45I",
+      "position": 45,
+      "wild_type": "L",
+      "mutant": "I",
+      "model_index": 44,
+      "models": {
+        "sa-mpnn-stability@1": {
+          "score": 0.07546985149383545,
+          "rank": 1.0
+        },
+        "thermompnn-stability@1": {
+          "score": -0.14038991928100586,
+          "rank": 1.0
+        }
+      }
+    }
+  ],
+  "cohorts": [],
+  "interpretation": "Rank 1 favors stability. Model agreement measures consistency between predictions. Empirical correlations describe only paired variants within each assay. Published selection of variants and possible training overlap limit generalization. A Tm change measures a thermal transition. Catalysis at a target temperature requires a catalytic measurement at that temperature."
+}

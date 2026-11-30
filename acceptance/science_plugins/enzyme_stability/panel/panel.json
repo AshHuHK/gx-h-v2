@@ -1,0 +1,44 @@
+{
+  "schema": "gx.glycosidase_stability_panel/1",
+  "parent_id": "P26208",
+  "chain": "A",
+  "sequence_sha256": "211afd2fc823534049b9a74f06ee2fcd1c2238d520f5e801d11f5e865dd2bca7",
+  "variants": [
+    {
+      "id": "A17S",
+      "position": 17,
+      "wild_type": "A",
+      "mutant": "S"
+    },
+    {
+      "id": "S39T",
+      "position": 39,
+      "wild_type": "S",
+      "mutant": "T"
+    },
+    {
+      "id": "T105V",
+      "position": 105,
+      "wild_type": "T",
+      "mutant": "V"
+    },
+    {
+      "id": "N153Y",
+      "position": 153,
+      "wild_type": "N",
+      "mutant": "Y"
+    },
+    {
+      "id": "G168W",
+      "position": 168,
+      "wild_type": "G",
+      "mutant": "W"
+    },
+    {
+      "id": "A246W",
+      "position": 246,
+      "wild_type": "A",
+      "mutant": "W"
+    }
+  ]
+}

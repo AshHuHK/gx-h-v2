@@ -1,0 +1,30 @@
+{
+  "schema": "gx.enzyme_ranking/1",
+  "method": "enzyme-ezhit@1",
+  "rhea_id": 32676,
+  "direction": "LR",
+  "preserve_direction": true,
+  "source_pool": "swissprot-2026_03-tax559292",
+  "pool_sha256": "33058b0c6b581a6dbaab61eebbafa97ff3ca8f9a5ac6ced628c44932525fa793",
+  "pool_size": 6733,
+  "scored_count": 3,
+  "k": 3,
+  "unscored": [],
+  "ranked": [
+    {
+      "accession": "P32356",
+      "sequence_sha256": "2a7c15974d2c490d8e7f2b6c8f03c389a6ab330535f65de5fd1c85336b4a3c9b",
+      "score": 0.9947765469551086
+    },
+    {
+      "accession": "P35172",
+      "sequence_sha256": "f97799f685260c58568413822738249aa67a2efbae3d13ac4eeb23f3a2370207",
+      "score": 0.9921101331710815
+    },
+    {
+      "accession": "P48016",
+      "sequence_sha256": "aa75d1f45e4bed990b303bf30562dafefbfc0536c58b36fca319905ee9d0c411",
+      "score": 0.5639662146568298
+    }
+  ]
+}

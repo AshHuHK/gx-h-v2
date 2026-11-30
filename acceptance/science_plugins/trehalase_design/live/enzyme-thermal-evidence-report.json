@@ -1,0 +1,134 @@
+{
+  "schema": "gx.enzyme_thermal_evidence/1",
+  "rhea_id": 32676,
+  "conditions": {
+    "target_temperature_c": 60,
+    "ph": 7.0,
+    "hold_minutes": 30
+  },
+  "candidate_input_sha256": "fb0b5d89fb5e7cd092dc22a4ff44c0966640581dabe3f6ab1a94dc4cf10fdce0",
+  "conditions_input_sha256": "dca7daf6445828471a73ae31990d03c8121cc66cb195e98d4ca67e520c91f727",
+  "sources": [
+    {
+      "snapshot": "BRENDA 2026.1 and SABIO-RK 2026-09-20 kinetic index",
+      "file": "brenda2026.1-sabio20260920-v1.sqlite",
+      "sha256": "1cac1d6d47925f227959a6c05274252b09f121801d73f931173c4b4be1c2aec3"
+    },
+    {
+      "snapshot": "CatLog 2026-10-30",
+      "file": "catlog-enriched.f1dcc9087f9c.jsonl.gz",
+      "sha256": "f1dcc9087f9c27e81d4d8bcf4b34c2eb95a141354ba4f7ca0e9beac93e6a3c1d"
+    },
+    {
+      "snapshot": "BRENDA 2026.1 temperature_stability",
+      "file": "brenda_2026_1.json.tar.gz",
+      "sha256": "bb2549d02b7255de2272b35701c331493caad16b82eb38a41adb2e03bbb0d2e1"
+    }
+  ],
+  "n_candidates": 3,
+  "n_sequence_supported": 0,
+  "n_accession_supported": 0,
+  "candidates": [
+    {
+      "accession": "P32356",
+      "sequence_sha256": "2a7c15974d2c490d8e7f2b6c8f03c389a6ab330535f65de5fd1c85336b4a3c9b",
+      "reference_sequence_check": "no_reference_sequence_in_matched_records",
+      "reference_sequence_hashes": [],
+      "activity_support": "insufficient_evidence",
+      "n_observations": 3,
+      "records_by_source": {
+        "BRENDA": 3
+      },
+      "n_at_target_rate_observations": 0,
+      "activity_evidence": [],
+      "context_examples": [
+        {
+          "source": "BRENDA",
+          "source_record_id": "3.2.1.28/ph_optimum/11",
+          "measurement_kind": "ph_optimum",
+          "reaction_identity": "unspecified",
+          "construct": "see source protein records and assay commentary",
+          "attribution": "accession_linked_assay",
+          "activity_support": "context_only",
+          "pmid": "27133444"
+        },
+        {
+          "source": "BRENDA",
+          "source_record_id": "3.2.1.28/ph_optimum/25",
+          "measurement_kind": "ph_optimum",
+          "value": 7.0,
+          "reaction_identity": "unspecified",
+          "construct": "see source protein records and assay commentary",
+          "attribution": "accession_linked_assay",
+          "activity_support": "context_only",
+          "pmid": "30628830"
+        },
+        {
+          "source": "BRENDA",
+          "source_record_id": "3.2.1.28/temperature_optimum/20",
+          "measurement_kind": "temperature_optimum",
+          "value": 30.0,
+          "reaction_identity": "unspecified",
+          "construct": "see source protein records and assay commentary",
+          "attribution": "grouped_local_proteins_or_accessions",
+          "activity_support": "context_only"
+        }
+      ],
+      "n_stability_observations": 0,
+      "n_matching_hold_observations": 0,
+      "hold_evidence": []
+    },
+    {
+      "accession": "P35172",
+      "sequence_sha256": "f97799f685260c58568413822738249aa67a2efbae3d13ac4eeb23f3a2370207",
+      "reference_sequence_check": "no_reference_sequence_in_matched_records",
+      "reference_sequence_hashes": [],
+      "activity_support": "insufficient_evidence",
+      "n_observations": 1,
+      "records_by_source": {
+        "BRENDA": 1
+      },
+      "n_at_target_rate_observations": 0,
+      "activity_evidence": [],
+      "context_examples": [
+        {
+          "source": "BRENDA",
+          "source_record_id": "3.2.1.28/ph_optimum/24",
+          "measurement_kind": "ph_optimum",
+          "value": 7.0,
+          "reaction_identity": "unspecified",
+          "construct": "see source protein records and assay commentary",
+          "attribution": "accession_linked_assay",
+          "activity_support": "context_only",
+          "pmid": "31925485"
+        }
+      ],
+      "n_stability_observations": 0,
+      "n_matching_hold_observations": 0,
+      "hold_evidence": []
+    },
+    {
+      "accession": "P48016",
+      "sequence_sha256": "aa75d1f45e4bed990b303bf30562dafefbfc0536c58b36fca319905ee9d0c411",
+      "reference_sequence_check": "no_reference_sequence_in_matched_records",
+      "reference_sequence_hashes": [],
+      "activity_support": "insufficient_evidence",
+      "n_observations": 0,
+      "records_by_source": {},
+      "n_at_target_rate_observations": 0,
+      "activity_evidence": [],
+      "context_examples": [],
+      "n_stability_observations": 0,
+      "n_matching_hold_observations": 0,
+      "hold_evidence": []
+    }
+  ],
+  "evidence_file": "evidence.jsonl",
+  "evidence_sha256": "2a6ebc75e727bfc2c5b88215a126f3f2aa7b3bba47a6f04644c7ed950eb0040a",
+  "interpretation": [
+    "Positive rates support the stated substrate and measured preparation at the recorded assay conditions. Product stereochemistry is only established where the source resolves it.",
+    "Candidate counts are exclusive. A wild-type accession link can support a parent while the sequence of the physical preparation remains unverified. A curated reference sequence is identified separately.",
+    "Rows are source observations. Multiple parameters, or multiple databases citing the same experiment, do not provide independent replications. Missing evidence leaves activity unknown.",
+    "Post-incubation observations describe the reported preparation and readout. A matched hold alone does not establish that hydrolysis continued at that temperature throughout the hold."
+  ]
+}

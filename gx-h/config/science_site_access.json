@@ -1,46 +1,187 @@
 {
   "public_sources": {
-    "org.gx.arxiv-sources@1.0.0": ["arxiv-search@1", "arxiv-fetch@1"],
-    "org.gx.scholarly-sources@1.0.0": ["scholarly-search@1", "scholarly-fetch@1"],
-    "org.gx.scholarly-pages@1.1.0": ["scholarly-page-search@2", "scholarly-page-fetch@2"],
-    "org.gx.publication-discovery@1.1.0": ["literature-query@2", "literature-original@2", "literature-page@2"]
+    "org.gx.arxiv-sources@1.0.0": [
+      "arxiv-search@1",
+      "arxiv-fetch@1"
+    ],
+    "org.gx.scholarly-sources@1.0.0": [
+      "scholarly-search@1",
+      "scholarly-fetch@1"
+    ],
+    "org.gx.scholarly-pages@1.1.0": [
+      "scholarly-page-search@2",
+      "scholarly-page-fetch@2"
+    ],
+    "org.gx.publication-discovery@1.1.0": [
+      "literature-query@2",
+      "literature-original@2",
+      "literature-page@2"
+    ]
   },
   "public_databases": {
-    "org.gx.pcna-archive@1.0.0": ["pcna-archive-search@1", "pcna-archive-fetch@1"],
-    "org.gx.yeast-enzyme-archive@1.0.0": ["yeast-archive-lookup@1", "yeast-archive-compare@1"],
-    "org.gx.yeast-enzyme-archive@1.1.0": ["yeast-archive-lookup@2"]
+    "org.gx.pcna-archive@1.0.0": [
+      "pcna-archive-search@1",
+      "pcna-archive-fetch@1"
+    ],
+    "org.gx.yeast-enzyme-archive@1.0.0": [
+      "yeast-archive-lookup@1",
+      "yeast-archive-compare@1"
+    ],
+    "org.gx.yeast-enzyme-archive@1.1.0": [
+      "yeast-archive-lookup@2"
+    ]
   },
   "archived_structure": {
-    "org.gx.polymer-record-qc@1.0.0": ["deposited-polymer-record-qc@1"],
-    "org.gx.natural-food-fold@1.0.0": ["natural-food-fold@1"],
-    "org.gx.archival-fold-calibration@1.0.0": ["mapped-structure-agreement@1"],
-    "org.gx.archival-molecule-qc@1.0.0": ["archival-fab-coverage@1", "archival-peptide-coverage@1"],
-    "org.gx.deposited-structure-qc@1.0.0": ["deposited-backbone-qc@1", "deposited-macrocycle-qc@1"],
-    "org.gx.pcna-structure@1.0.0": ["pcna-local-geometry@1", "pcna-interface@1"],
-    "org.gx.protein@0.3.0": ["deposited-chain-geometry@2"]
+    "org.gx.polymer-record-qc@1.0.0": [
+      "deposited-polymer-record-qc@1"
+    ],
+    "org.gx.natural-food-fold@1.0.0": [
+      "natural-food-fold@1"
+    ],
+    "org.gx.archival-fold-calibration@1.0.0": [
+      "mapped-structure-agreement@1"
+    ],
+    "org.gx.archival-molecule-qc@1.0.0": [
+      "archival-fab-coverage@1",
+      "archival-peptide-coverage@1"
+    ],
+    "org.gx.deposited-structure-qc@1.0.0": [
+      "deposited-backbone-qc@1",
+      "deposited-macrocycle-qc@1"
+    ],
+    "org.gx.pcna-structure@1.0.0": [
+      "pcna-local-geometry@1",
+      "pcna-interface@1"
+    ],
+    "org.gx.protein@0.3.0": [
+      "deposited-chain-geometry@2"
+    ]
   },
   "cpu_analysis": {
-    "org.gx.block-influence@2.0.0": ["deposited-block-influence@2"],
-    "org.gx.block-signed@1.0.0": ["deposited-block-signed@1"]
+    "org.gx.block-influence@2.0.0": [
+      "deposited-block-influence@2"
+    ],
+    "org.gx.block-signed@1.0.0": [
+      "deposited-block-signed@1"
+    ]
   },
   "macrocycle_design": {
-    "org.gx.macrocycle-target-prep@1.2.1": ["macrocycle-target-prep@4"],
-    "org.gx.macrocycle-target-prep@1.2.0": ["macrocycle-target-prep@3"],
-    "org.gx.macrocycle-boltzgen@1.2.1": ["macrocycle-boltzgen-generate@4"],
-    "org.gx.macrocycle-boltzgen@1.2.0": ["macrocycle-boltzgen-generate@3"],
-    "org.gx.macrocycle-stage1-filter@1.2.1": ["macrocycle-stage1-filter@4"],
-    "org.gx.macrocycle-stage1-filter@1.2.0": ["macrocycle-stage1-filter@3"],
-    "org.gx.macrocycle-cofold-eval@1.2.1": ["macrocycle-boltz2-cofold-eval@4"],
-    "org.gx.macrocycle-cofold-eval@1.2.0": ["macrocycle-boltz2-cofold-eval@3"],
-    "org.gx.macrocycle-target-prep@1.1.0": ["macrocycle-target-prep@2"],
-    "org.gx.macrocycle-boltzgen@1.1.0": ["macrocycle-boltzgen-generate@2"],
-    "org.gx.macrocycle-stage1-filter@1.1.0": ["macrocycle-stage1-filter@2"],
-    "org.gx.macrocycle-cofold-eval@1.1.0": ["macrocycle-boltz2-cofold-eval@2"],
-    "org.gx.macrocycle-closure@1.0.0": ["macrocycle-closure-check@1"]
+    "org.gx.macrocycle-target-prep@1.2.1": [
+      "macrocycle-target-prep@4"
+    ],
+    "org.gx.macrocycle-target-prep@1.2.0": [
+      "macrocycle-target-prep@3"
+    ],
+    "org.gx.macrocycle-boltzgen@1.2.1": [
+      "macrocycle-boltzgen-generate@4"
+    ],
+    "org.gx.macrocycle-boltzgen@1.2.0": [
+      "macrocycle-boltzgen-generate@3"
+    ],
+    "org.gx.macrocycle-stage1-filter@1.2.1": [
+      "macrocycle-stage1-filter@4"
+    ],
+    "org.gx.macrocycle-stage1-filter@1.2.0": [
+      "macrocycle-stage1-filter@3"
+    ],
+    "org.gx.macrocycle-cofold-eval@1.2.1": [
+      "macrocycle-boltz2-cofold-eval@4"
+    ],
+    "org.gx.macrocycle-cofold-eval@1.2.0": [
+      "macrocycle-boltz2-cofold-eval@3"
+    ],
+    "org.gx.macrocycle-target-prep@1.1.0": [
+      "macrocycle-target-prep@2"
+    ],
+    "org.gx.macrocycle-boltzgen@1.1.0": [
+      "macrocycle-boltzgen-generate@2"
+    ],
+    "org.gx.macrocycle-stage1-filter@1.1.0": [
+      "macrocycle-stage1-filter@2"
+    ],
+    "org.gx.macrocycle-cofold-eval@1.1.0": [
+      "macrocycle-boltz2-cofold-eval@2"
+    ],
+    "org.gx.macrocycle-closure@1.0.0": [
+      "macrocycle-closure-check@1"
+    ]
   },
   "enzyme_mining": {
-    "org.gx.enzyme-ezhit@1.0.0": ["enzyme-ezhit@1"],
-    "org.gx.enzyme-horizyn@1.0.0": ["horizyn1-screen@1", "horizyn1-author-search@1"],
-    "org.gx.enzyme-thermal@1.0.0": ["enzyme-thermal-evidence@1"]
+    "org.gx.enzyme-ezhit@1.0.0": [
+      "enzyme-ezhit@1"
+    ],
+    "org.gx.enzyme-horizyn@1.0.0": [
+      "horizyn1-screen@1",
+      "horizyn1-author-search@1"
+    ],
+    "org.gx.enzyme-thermal@1.0.0": [
+      "enzyme-thermal-evidence@1"
+    ]
+  },
+  "fold_orthogonal": {
+    "org.gx.model-af3@1.0.0": [
+      "af3-msa-template-search@1",
+      "af3-fold@1"
+    ],
+    "org.gx.model-protenix@1.0.0": [
+      "protenix-v2-fold@1",
+      "protenix-20250630-fold@1",
+      "protenix-v2-fold-msa@1"
+    ],
+    "org.gx.archival-fold-calibration@1.0.0": [
+      "archived-fold-calibration@1",
+      "mapped-structure-agreement@1"
+    ]
+  },
+  "enzyme_stability": {
+    "org.gx.glycosidase-stability@1.0.0": [
+      "sa-mpnn-stability@1",
+      "thermompnn-stability@1",
+      "glycosidase-stability-compare@1"
+    ],
+    "org.gx.glycosidase-stability@1.1.0": [
+      "sa-mpnn-stability@2",
+      "thermompnn-stability@2",
+      "glycosidase-stability-compare@2"
+    ]
+  },
+  "enzyme_activity": {
+    "org.gx.glycosidase-activity@1.0.0": [
+      "catapro-activity@1",
+      "catpred-activity@1",
+      "dltkcat-activity@1",
+      "glycosidase-activity-review@1"
+    ],
+    "org.gx.glycosidase-activity@1.1.0": [
+      "catapro-activity@2",
+      "catpred-activity@2",
+      "dltkcat-activity@2",
+      "glycosidase-activity-review@2"
+    ]
+  },
+  "trehalase_design": {
+    "org.gx.food-trehalase-design@1.0.0": [
+      "glycosidase-yeast-shortlist@1",
+      "trehalase-parent-prepare@1",
+      "trehalase-variant-proposal@1",
+      "trehalase-assay-materials@1"
+    ]
+  },
+  "protein_design": {
+    "org.gx.model-rfd4@1.1.0": [
+      "rfd4-binder-design@2"
+    ],
+    "org.gx.model-apnovo@1.1.0": [
+      "apnovo-motif-scaffold@2"
+    ],
+    "org.gx.model-bindcraft@1.1.0": [
+      "bindcraft-binder-campaign@2"
+    ],
+    "org.gx.seq-mpnn@1.0.0": [
+      "mpnn-sequence-design@1"
+    ],
+    "org.gx.biophys-filter@1.0.0": [
+      "rosetta-interface-filter@1"
+    ]
   }
 }

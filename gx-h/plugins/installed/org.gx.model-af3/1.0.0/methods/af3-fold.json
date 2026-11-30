@@ -1,0 +1,157 @@
+{
+  "entry_script": "job-scripts/af3_fold.py",
+  "manifest": {
+    "capability_id": "af3-fold",
+    "version": "1",
+    "kind": "SCIENTIFIC_TOOL",
+    "env_id": "control-plane-python",
+    "entry": {
+      "argv_template": [
+        "{env.python}",
+        "-I",
+        "-B",
+        "{entry_script}",
+        "--request",
+        "{in.request}",
+        "--af3-source",
+        "{harness}/var/archival-af3/source",
+        "--af3-python",
+        "{harness}/var/archival-af3/env/bin/python",
+        "--weights",
+        "{weights.0}",
+        "--seed",
+        "{param.seed}",
+        "--diffusion-samples",
+        "{param.diffusion_samples}",
+        "--recycles",
+        "{param.recycles}",
+        "--buckets",
+        "{param.buckets}",
+        "--out",
+        "{out.dir}"
+      ]
+    },
+    "parameter_defaults": {
+      "seed": 1,
+      "diffusion_samples": 1,
+      "recycles": 10,
+      "buckets": "256,512,768,1024"
+    },
+    "method_card": {
+      "family": "structure_prediction",
+      "objective": "Predict the structure of a prepared AlphaFold 3 request using whatever MSA and templates that request already carries, so that a design can be checked against a model that did not generate it, with the features it used stated rather than assumed.",
+      "mechanism": "Upstream AlphaFold 3 inference with `--run_data_pipeline=false`, so the features used are exactly the ones a prior af3-msa-template-search found and recorded, not a second search whose result nobody saw. The checkpoint directory staged for the run holds exactly one file, the parameter file whose bytes were verified against the registered digest, isolated from the other versions on the shared weights mount. This is deliberately not the same capability as archived-fold-calibration: that one verifies a single registered specimen by digest and runs with an empty MSA on purpose, which is what makes it a calibration rather than a prediction service.",
+      "estimator": "Upstream's own confidences as it computes them, copied out per prediction, plus the MSA depth and template count read from the request and, separately, read back from the file upstream wrote beside the prediction. The msa field says 'empty' when the request carried no alignment, which is what a single-sequence prediction is; a run claiming to have consumed a searched MSA must not report that. The two readings are compared, and both count CHAINS rather than manifest entries: an entry's id is one chain id or a list of them, and upstream's echoed data.json collapses identical chains into one entry carrying a list, so counting entries compares different things on the way in and on the way out. Measured 2026-11-30: that mistake reported a correct four-chain, 468-token prediction as FAILED (gxj_01m8nqtt6bf44kpmyc) while the structure it had just written carried four chain_ptm values and a cross-chain iptm; it was invisible until then because every prior run was a monomer, where an id is a string and both sides count one. No judgement is produced by this station.",
+      "training_data_lineage": "Upstream released parameters, obtained by the operator under AlphaFold 3's terms and held locally; this station did not train or fine-tune them. The bytes on this host are sha256 74d0258616917cd122f5eab6d076afe4a8930e96823851e65e4f777dfb1f33ff.",
+      "applicable_domain": {
+        "request": {
+          "accepts": "One AlphaFold 3 input JSON, normally the data.json an af3-msa-template-search produced. This capability does not search: a request with empty MSA fields yields a single-sequence prediction, and says so. Not experimental evidence, and not an orthogonal check against a design produced by a related model.",
+          "randomness": {
+            "mode": "seeded",
+            "seed_parameter": "seed",
+            "reproducibility": "A seed fixes the diffusion draw. Equality across hosts is not claimed and has not been tested here."
+          },
+          "measured_runtime": "Measured on this host 2026-11-30 across the whole bucket range this manifest permits, from three real Job receipts, each 2 predictions with no problems reported: 256 bucket, 117 tokens on 1 chain, 222.0 wall seconds (gxj_01m8njsw9tassaf3k6); 512 bucket, 468 tokens on 4 chains, 253.5 s (gxj_01m8nr8a4edhc7kq56); 1024 bucket, 936 tokens on 8 chains, 286.6 s (gxj_01m8nrg6fj8hw22vtb). Wall time is close to flat in token count here -- 4.2x the tokens cost 1.29x the time -- because at these sizes the MSA stack dominates the pair stack. The declared 1200 is about 4.2x the slowest of the three. What these runs do NOT cover: they hold the TOTAL alignment constant near 7760 sequences and share it out between the chains, so per-chain depth falls from 7765 to 970 as the token count rises. A genuine 8-chain complex carrying a deep alignment on every chain is a heavier featurisation than anything measured here, and the first such Job is its own measurement."
+        }
+      }
+    },
+    "source": {
+      "path": "{harness}/plugins/installed/org.gx.model-af3/1.0.0/job-scripts/af3_fold.py",
+      "sha256": "354de1ec76875480087b303539fb47d37a5f443f61f87c10a7f6128fba382336"
+    },
+    "licence": "GX release source. AlphaFold 3 is a runtime dependency invoked as a subprocess.",
+    "licence_basis": "AlphaFold 3 source and parameters are used under their own terms for a non-commercial research purpose on this host, offline. The output terms travel with the predictions: TERMS_OF_USE.md is copied out beside every one, and the run fails if upstream did not write it.",
+    "resources": {
+      "cpu_threads": 2,
+      "wall_seconds": 1200,
+      "memory_mib": 32768,
+      "gpu": {
+        "scope": "fold_orthogonal",
+        "memory_mib": 16384
+      }
+    },
+    "weights": [
+      {
+        "path": "{harness}/var/archival-af3/weights/af3.bin.zst",
+        "sha256": "74d0258616917cd122f5eab6d076afe4a8930e96823851e65e4f777dfb1f33ff",
+        "load_mode": "NATIVE_FORMAT",
+        "bytes": 1020545840
+      }
+    ],
+    "required_data": [],
+    "outputs": [
+      {
+        "name": "inference.json",
+        "kind": "file:model_execution",
+        "required": true,
+        "nature": "model_prediction",
+        "source_roles": [
+          "request"
+        ],
+        "metric_specs": {
+          "predictions_written": {
+            "reader": "json/1",
+            "op": "integer/1",
+            "pointer": "/denominators/predictions_written",
+            "unit": "1",
+            "places": 0,
+            "scope": {
+              "request": "/request_sha256",
+              "capability": "/schema"
+            }
+          },
+          "total_unpaired_msa_depth": {
+            "reader": "json/1",
+            "op": "integer/1",
+            "pointer": "/denominators/total_unpaired_msa_depth",
+            "unit": "1",
+            "places": 0,
+            "scope": {
+              "request": "/request_sha256",
+              "capability": "/schema"
+            }
+          },
+          "total_templates": {
+            "reader": "json/1",
+            "op": "integer/1",
+            "pointer": "/denominators/total_templates",
+            "unit": "1",
+            "places": 0,
+            "scope": {
+              "request": "/request_sha256",
+              "capability": "/schema"
+            }
+          }
+        }
+      },
+      {
+        "name": "upstream-run.log",
+        "kind": "file:upstream_log",
+        "required": true,
+        "nature": "observed",
+        "source_roles": [
+          "request"
+        ]
+      },
+      {
+        "name": "structures",
+        "kind": "dir:mmcif_structure",
+        "required": false,
+        "nature": "model_prediction",
+        "source_roles": [
+          "request"
+        ]
+      },
+      {
+        "name": "TERMS_OF_USE.md",
+        "kind": "file:license_terms",
+        "required": false,
+        "nature": "observed",
+        "source_roles": [
+          "request"
+        ]
+      }
+    ],
+    "limitations": "Needs a CUDA device. AlphaFold 3's output terms forbid using its predictions to train AF3-like structure predictors, including by distillation; TERMS_OF_USE.md is copied beside every prediction and the run fails if upstream wrote none. This capability does not search, so the features are whatever the request carried and an empty MSA yields a single-sequence prediction rather than an error. EVERY RESOURCE NUMBER HERE NOW RESTS ON A RECEIPT, and this paragraph says which. Three Jobs on 2026-11-30 spanned the full declared bucket range, with this script setting XLA_PYTHON_CLIENT_PREALLOCATE=false so the peak is near the model's real need rather than a preallocation (apnovo and bindcraft, which do preallocate, measured about 62 GiB each): 256 bucket / 117 tokens / 1 chain -> peak_delta_mib 2707 over a 12152 baseline, 105 samples, 0 sample problems, 222.0 s (gxj_01m8njsw9tassaf3k6); 512 / 468 / 4 -> 4751, 118 samples, 1 sample problem (gpu_observation_unavailable, which can only under-state a peak), 253.5 s (gxj_01m8nr8a4edhc7kq56); 1024 / 936 / 8 -> 8855, 135 samples, 0 problems, 286.6 s (gxj_01m8nrg6fj8hw22vtb). So gpu.memory_mib 16384 is about 1.85x the largest MEASURED peak rather than, as it was until these runs, a margin over an untested regime; wall_seconds is 1200, about 4.2x the slowest of the three, and was 1800 -- a number nobody had measured, sitting exactly on gpu.max_wall_minutes so that any reduction of that ceiling would refuse this capability in silence, which is what happened for 35 minutes against the old ceiling of 20. The host memory_mib 32768 is deliberately NOT reduced to its measurement (max_rss_mib 5879 / 5983 / 6163): resource_guard.py turns it into max_group_rss_bytes, an RSS abort threshold, service.py records that no budget profile has a memory line so it is charged to none, and it is not an admission input, so a roomy value refuses nothing and costs nothing while a tight one would abort a legitimate larger run. cpu_threads 2 against measured cpu_seconds/wall_seconds of 1.63, 1.44 and 1.34 is honest and tight. WHAT IS STILL NOT MEASURED: those three runs hold the total alignment constant near 7760 sequences and share it between the chains, so per-chain depth falls from 7765 to 970 as tokens rise. A real multi-chain complex with a deep alignment on every chain is a heavier featurisation than any of them, and 16384 is the margin covering that case, not a measurement of it. Two further notes. The station's sampler does not attribute by pid -- nvidia-smi reports host pids -- so a delta measured while another tenant is active is inflated; all three were taken with the card otherwise quiet, baseline and after both 12152. And a request handed in at Goal start must be at most MAX_COPIED_INPUT_BYTES (8 MiB, orchestration/service.py): because AF3 embeds the A3M inline, one 117-residue chain at depth 7765 is already 4.35 MiB, so a deep alignment on more than one chain cannot be passed that way. That bound does not apply to the chain this capability is built for, where the request is a prior af3-msa-template-search Job's published output and is staged by _prepare_transfers instead."
+  }
+}

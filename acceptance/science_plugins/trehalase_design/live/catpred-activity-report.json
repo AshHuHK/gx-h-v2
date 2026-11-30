@@ -1,0 +1,236 @@
+{
+  "parent_id": "P32356",
+  "substrate_id": "CHEBI:16551",
+  "temperature_c": 60,
+  "ph": 7.0,
+  "duration_minutes": 30,
+  "chain": "A",
+  "sequence_sha256": "2a7c15974d2c490d8e7f2b6c8f03c389a6ab330535f65de5fd1c85336b4a3c9b",
+  "panel_sha256": "e1fbee54bad01c63c6f3bccaded908d3b5c7287347a87dccfca1fc33ca216949",
+  "assay_sha256": "f6333eb22b18705879812ace43b202104efaf049370ff011b9293dd007e06d07",
+  "substrate_smiles": "OC[C@H]1O[C@H](O[C@H]2O[C@H](CO)[C@@H](O)[C@H](O)[C@H]2O)[C@H](O)[C@@H](O)[C@@H]1O",
+  "substrate_name": "alpha,alpha-trehalose",
+  "substrate_source": "https://www.ebi.ac.uk/chebi/searchId.do?chebiId=CHEBI:16551",
+  "schema": "gx.glycosidase_activity_scores/1",
+  "method": "catpred-activity@2",
+  "conditioned_on": [],
+  "units": {
+    "kcat": "s^-1",
+    "Km": "mM",
+    "kcat_over_Km": "mM^-1 s^-1"
+  },
+  "n_scored": 6,
+  "rows": [
+    {
+      "id": "WT",
+      "sequence_sha256": "2a7c15974d2c490d8e7f2b6c8f03c389a6ab330535f65de5fd1c85336b4a3c9b",
+      "values": {
+        "kcat": 8.627110970899212,
+        "Km": 2.7418773287062157,
+        "kcat_over_Km": 3.1464248529929697
+      },
+      "log2_ratio_to_wt": {
+        "kcat": 0.0,
+        "Km": 0.0,
+        "kcat_over_Km": 0.0
+      }
+    },
+    {
+      "id": "R375K",
+      "position": 375,
+      "wild_type": "R",
+      "mutant": "K",
+      "sequence_sha256": "34e93a9060940bb46f272099321a29dbe8457d9c9f1d504f0912c02362473616",
+      "values": {
+        "kcat": 8.79363546201466,
+        "Km": 2.753581051326241,
+        "kcat_over_Km": 3.193527010138043
+      },
+      "log2_ratio_to_wt": {
+        "kcat": 0.027582213678381873,
+        "Km": 0.006145048126763086,
+        "kcat_over_Km": 0.021437165551618564
+      }
+    },
+    {
+      "id": "D508N",
+      "position": 508,
+      "wild_type": "D",
+      "mutant": "N",
+      "sequence_sha256": "19c89231781b32982113b2c4d85d86bebb86663c744f59ff036f9786f888e877",
+      "values": {
+        "kcat": 8.25294398570087,
+        "Km": 2.6887153633315353,
+        "kcat_over_Km": 3.0694747752974516
+      },
+      "log2_ratio_to_wt": {
+        "kcat": -0.06396866498220666,
+        "Km": -0.028246991912957542,
+        "kcat_over_Km": -0.035721673069249116
+      }
+    },
+    {
+      "id": "A530D",
+      "position": 530,
+      "wild_type": "A",
+      "mutant": "D",
+      "sequence_sha256": "2f0bdd0e41ece285590ab739d5465391bd70c84f0612f99020d18f88e2989b62",
+      "values": {
+        "kcat": 8.740683455311135,
+        "Km": 2.6574978553342476,
+        "kcat_over_Km": 3.289065102260176
+      },
+      "log2_ratio_to_wt": {
+        "kcat": 0.018868578427405858,
+        "Km": -0.0450954990749306,
+        "kcat_over_Km": 0.06396407750233646
+      }
+    },
+    {
+      "id": "R610E",
+      "position": 610,
+      "wild_type": "R",
+      "mutant": "E",
+      "sequence_sha256": "9ee7d82dcd19966d274f3a64e9ea5242554a3373b99202871c0ef231579c07fc",
+      "values": {
+        "kcat": 8.422958094319622,
+        "Km": 2.7513098446820963,
+        "kcat_over_Km": 3.0614356687597515
+      },
+      "log2_ratio_to_wt": {
+        "kcat": -0.0345505250832816,
+        "Km": 0.00495459447012947,
+        "kcat_over_Km": -0.03950511955341107
+      }
+    },
+    {
+      "id": "K461E",
+      "position": 461,
+      "wild_type": "K",
+      "mutant": "E",
+      "sequence_sha256": "a1d109db611f76fee094ab760e549843503f052fcea4eb53ccc4bfb693314bdf",
+      "values": {
+        "kcat": 8.55692777139816,
+        "Km": 2.7750541560830286,
+        "kcat_over_Km": 3.083517398260872
+      },
+      "log2_ratio_to_wt": {
+        "kcat": -0.011784600627368746,
+        "Km": 0.017351899858090825,
+        "kcat_over_Km": -0.02913650048545957
+      }
+    },
+    {
+      "id": "F388M",
+      "position": 388,
+      "wild_type": "F",
+      "mutant": "M",
+      "sequence_sha256": "c61f262b64c764a9e6ee04c3f3ceae86c479583144eedd4241f1e2bec960feaa",
+      "values": {
+        "kcat": 8.637969773583036,
+        "Km": 2.7516190073093494,
+        "kcat_over_Km": 3.139231757971323
+      },
+      "log2_ratio_to_wt": {
+        "kcat": 0.0018147546576203766,
+        "Km": 0.00511669992401842,
+        "kcat_over_Km": -0.003301945266397821
+      }
+    }
+  ],
+  "metadata": {
+    "release": "CatPred 1.0.1",
+    "source_commit": "fabdf38c32a005acf3af916456a4727128bc10ef",
+    "model_members_per_endpoint": 10,
+    "device": "cpu",
+    "training_overlap": "No exact P32356 wild-type sequence or P32356 accession in the released production kcat and Km tables. Variant, homolog and study overlap are unaudited.",
+    "reactant_smiles_by_endpoint": {
+      "kcat": "OC[C@H]1O[C@H](O[C@H]2O[C@H](CO)[C@@H](O)[C@H](O)[C@H]2O)[C@H](O)[C@@H](O)[C@@H]1O.O",
+      "Km": "OC[C@H]1O[C@H](O[C@H]2O[C@H](CO)[C@@H](O)[C@H](O)[C@H]2O)[C@H](O)[C@@H](O)[C@@H]1O"
+    },
+    "kcat_over_Km_estimator": "Ratio of the two linear ensemble point estimates: published kcat_max and Km_mean targets. Derived proxy for efficiency across aggregated records.",
+    "native_uncertainty_scale": "Individual-construct log10 kinetic parameter standard deviations from the author MVE postprocessing. Pairwise and ratio intervals unavailable.",
+    "native_uncertainty": {
+      "kcat": {
+        "WT": {
+          "SD_total": 0.5104468814686727,
+          "SD_aleatoric": 0.31290463945547314,
+          "SD_epistemic": 0.40329481202754586
+        },
+        "R375K": {
+          "SD_total": 0.5087603861562646,
+          "SD_aleatoric": 0.3107366018790398,
+          "SD_epistemic": 0.4028397879735052
+        },
+        "D508N": {
+          "SD_total": 0.49687817351336516,
+          "SD_aleatoric": 0.31157507679782814,
+          "SD_epistemic": 0.3870515351118056
+        },
+        "A530D": {
+          "SD_total": 0.503368526361667,
+          "SD_aleatoric": 0.31375965209026135,
+          "SD_epistemic": 0.3936175225415077
+        },
+        "R610E": {
+          "SD_total": 0.4817192109887128,
+          "SD_aleatoric": 0.309828507458231,
+          "SD_epistemic": 0.36886270372835595
+        },
+        "K461E": {
+          "SD_total": 0.4994342203281608,
+          "SD_aleatoric": 0.3116107022210819,
+          "SD_epistemic": 0.39029900165908976
+        },
+        "F388M": {
+          "SD_total": 0.5132597676415137,
+          "SD_aleatoric": 0.3102433416511158,
+          "SD_epistemic": 0.4088822055807389
+        }
+      },
+      "Km": {
+        "WT": {
+          "SD_total": 0.46409472757360215,
+          "SD_aleatoric": 0.27296125181430003,
+          "SD_epistemic": 0.3753346122722847
+        },
+        "R375K": {
+          "SD_total": 0.46304119806504995,
+          "SD_aleatoric": 0.2704559355550541,
+          "SD_epistemic": 0.37584669484852096
+        },
+        "D508N": {
+          "SD_total": 0.4664000205467265,
+          "SD_aleatoric": 0.27456036880082224,
+          "SD_epistemic": 0.37702199279344883
+        },
+        "A530D": {
+          "SD_total": 0.45678008468716597,
+          "SD_aleatoric": 0.2670537975897508,
+          "SD_epistemic": 0.3705810504595546
+        },
+        "R610E": {
+          "SD_total": 0.46757304581452586,
+          "SD_aleatoric": 0.2704772675850432,
+          "SD_epistemic": 0.38140084018261106
+        },
+        "K461E": {
+          "SD_total": 0.46580979772175507,
+          "SD_aleatoric": 0.2732586973875153,
+          "SD_epistemic": 0.3772379248639521
+        },
+        "F388M": {
+          "SD_total": 0.4655838064124536,
+          "SD_aleatoric": 0.271855607768119,
+          "SD_epistemic": 0.3779719689587255
+        }
+      }
+    },
+    "unmodeled_conditions": [
+      "temperature",
+      "pH",
+      "exposure duration",
+      "reaction duration"
+    ]
+  }
+}

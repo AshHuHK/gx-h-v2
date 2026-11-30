@@ -1,0 +1,163 @@
+{
+  "entry_script": "job-scripts/protenix_fold.py",
+  "manifest": {
+    "capability_id": "protenix-v2-fold",
+    "version": "1",
+    "kind": "SCIENTIFIC_TOOL",
+    "env_id": "gx-protenix",
+    "entry": {
+      "argv_template": [
+        "{env.python}",
+        "-I",
+        "-B",
+        "{entry_script}",
+        "--request",
+        "{in.request}",
+        "--model-name",
+        "protenix-v2",
+        "--weights",
+        "{weights.0}",
+        "--common",
+        "{data.0}",
+        "--seeds",
+        "{param.seeds}",
+        "--cycle",
+        "{param.cycle}",
+        "--step",
+        "{param.step}",
+        "--samples",
+        "{param.samples}",
+        "--use-msa",
+        "{param.use_msa}",
+        "--use-rna-msa",
+        "{param.use_rna_msa}",
+        "--use-template",
+        "{param.use_template}",
+        "--out",
+        "{out.dir}"
+      ]
+    },
+    "parameter_defaults": {
+      "seeds": "101",
+      "cycle": 10,
+      "step": 200,
+      "samples": 1,
+      "use_msa": "false",
+      "use_rna_msa": "false",
+      "use_template": "false"
+    },
+    "method_card": {
+      "family": "structure_prediction",
+      "objective": "Predict the structure of a prepared complex request with the Protenix v2 checkpoint, and return the prediction next to the confidence upstream reported for it and the exact settings that produced it, so a design can be checked against a model that did not generate it.",
+      "mechanism": "Upstream Protenix v2 (464.44 M parameters) through its own `protenix pred` entrypoint. The model name is an argv literal, not a parameter, because `-n` defaults to protenix_base_default_v1.0.0 and omitting it predicts with a different checkpoint without failing. The method stages a run root whose checkpoint directory holds exactly one file, the checkpoint whose bytes it verified against the registered digest, named as the requested model; a mismatched name therefore finds nothing and upstream reaches for the network, which a Job cannot do, so a substitution fails loudly. The same staged root points its common directory at the declared cache mount, which is what keeps the run offline: upstream downloads any of its six inference caches and its checkpoint when the file is absent. Requires a CUDA device under the station's fold_orthogonal GPU scope.",
+      "estimator": "No judgement is produced, only a prediction and upstream's own confidence for it: plddt, ptm, iptm and gpde as upstream computes them. entries_predicted is reported next to entries_requested because upstream logs a failed individual entry and still exits zero, so the pair is the only thing that separates a complete answer from a partial one, and the method fails when they differ. predictions_written counts structures actually on disk, not the number requested. sample_<k> in upstream's filenames is a rank by ranking score and not the order of generation, so the record names it rank and never implies that rank 0 was produced first. Confidence numbers are upstream's, not a judgement by this station, and they are not bit-reproducible across requests of different composition: see applicable_domain.request.randomness.reproducibility before comparing two runs.",
+      "training_data_lineage": "Upstream released checkpoint, training data cutoff 2021-09-30. This station did not train or fine-tune it. The bytes on this host are sha256 8f931f9774a396b67033d0e58628e1834f4a1448165e04254b40a780b0c0d599 at 1859785497 bytes, confirmed correct by the operator; upstream's own download URL for this checkpoint answers 403 through this host's proxy while the same CDN serves the small caches, so that digest is an observation of these bytes and not the upstream's published claim.",
+      "applicable_domain": {
+        "request": {
+          "accepts": "One already-prepared Protenix request JSON, one entry or several, each with a unique name because upstream keys its output directories on that field. Protein, DNA, RNA and ligand chains as upstream's schema expresses them. This capability does not derive a request from coordinates: extracting sequences and deciding each chain's polymer type is where an off-by-one or a mistyped chain becomes a silent wrong answer, so request preparation belongs upstream of here. Not experimental evidence, and not an orthogonal check against a design produced by a related model.",
+          "randomness": {
+            "mode": "seeded",
+            "seed_parameter": "seeds",
+            "reproducibility": "A seed fixes the draw, not the arithmetic: the same entry at the same seed and the same cycle, step and sample count returned plddt 60.2137 / ptm 0.3845 / iptm 0.4153 when it was one of three entries in a request and plddt 60.2402 / ptm 0.38289 / iptm 0.41395 when it was the only entry. Request composition therefore changes the numbers, so two predictions are only comparable when they were produced from requests of the same shape. Measured on this host 2026-11-30."
+          },
+          "measured_runtime": "162 seconds cold for a 203-residue protein with two 21-nucleotide DNA chains, at cycle 4, step 20, one sample, one seed and MSA off, including interpreter start, the 1.86 GB checkpoint load and feature preparation; that figure is a floor, not a budget. Scaling is the thing to watch: a 585-residue two-chain complex with three ligands at those same reduced settings had not finished after 13 minutes, so a large complex does not fit the station's 1200-second GPU ceiling. The default cycle 10 and step 200 are upstream's recommended values and have NOT been timed on this host; treat the first Job at those defaults as a measurement rather than a known cost. GPU memory observed was 2702 MiB at the smoke settings."
+        }
+      }
+    },
+    "source": {
+      "path": "{harness}/plugins/installed/org.gx.model-protenix/1.0.0/job-scripts/protenix_fold.py",
+      "sha256": "c51702e751662013cccad3346cce607f877a4b74333e0e851825246cc360f11d"
+    },
+    "licence": "GX release source. Protenix is a runtime dependency, used through its own `protenix pred` entrypoint; the upstream code is Apache-2.0.",
+    "licence_basis": "Protenix is released by ByteDance under Apache-2.0 and its checkpoint is held locally under the station's weights root and used offline. The Chemical Component Dictionary staged beside it is CC0. No output terms accompany the checkpoint, unlike AlphaFold 3, so predictions carry no downstream training restriction from this model.",
+    "resources": {
+      "cpu_threads": 4,
+      "wall_seconds": 1200,
+      "memory_mib": 32768,
+      "gpu": {
+        "scope": "fold_orthogonal",
+        "memory_mib": 8192
+      }
+    },
+    "weights": [
+      {
+        "path": "{harness}/var/science-weights/protenix/protenix-v2.pt",
+        "sha256": "8f931f9774a396b67033d0e58628e1834f4a1448165e04254b40a780b0c0d599",
+        "bytes": 1859785497,
+        "load_mode": "NATIVE_FORMAT",
+        "upstream_digest": "Not available. The upstream download URL answers 403 through this host's proxy, so this digest is an observation of the local bytes confirmed correct by the operator, not the upstream's own recorded claim. Do not describe it as pinning the upstream's digest."
+      }
+    ],
+    "required_data": [
+      "{harness}/var/science-data/protenix-common"
+    ],
+    "outputs": [
+      {
+        "name": "inference.json",
+        "kind": "file:model_execution",
+        "required": true,
+        "nature": "model_prediction",
+        "source_roles": [
+          "request"
+        ],
+        "metric_specs": {
+          "entries_predicted": {
+            "reader": "json/1",
+            "op": "integer/1",
+            "pointer": "/denominators/entries_predicted",
+            "unit": "1",
+            "places": 0,
+            "scope": {
+              "model": "/model_name",
+              "request": "/request_sha256",
+              "capability": "/schema"
+            }
+          },
+          "predictions_written": {
+            "reader": "json/1",
+            "op": "integer/1",
+            "pointer": "/denominators/predictions_written",
+            "unit": "1",
+            "places": 0,
+            "scope": {
+              "model": "/model_name",
+              "request": "/request_sha256",
+              "capability": "/schema"
+            }
+          },
+          "best_plddt": {
+            "reader": "json/1",
+            "op": "decimal/1",
+            "pointer": "/best/plddt",
+            "unit": "1",
+            "places": 4,
+            "scope": {
+              "model": "/model_name",
+              "request": "/request_sha256",
+              "capability": "/schema"
+            }
+          }
+        }
+      },
+      {
+        "name": "upstream-run.log",
+        "kind": "file:upstream_log",
+        "required": true,
+        "nature": "observed",
+        "source_roles": [
+          "request"
+        ]
+      },
+      {
+        "name": "structures",
+        "kind": "dir:mmcif_structure",
+        "required": false,
+        "nature": "model_prediction",
+        "source_roles": [
+          "request"
+        ]
+      }
+    ],
+    "limitations": "Needs a CUDA device. Offline only because the six inference caches and the checkpoint are staged: upstream downloads any of them when absent, and the method fails the run if its log shows a download was attempted, because that means the staging did not take effect. MSA is off by default and the station's MSA data is still being completed; use_msa and use_rna_msa are parameters, not a policy, and upstream's --use_msa false suppresses the RNA MSA features as well, so use_rna_msa without use_msa is refused rather than silently ignored. Confidence at MSA off is substantially lower than this model is capable of: the smoke above reported plddt 60.2, ptm 0.38 and iptm 0.42 for a protein-DNA complex at reduced cycle and step, which is a property of the settings and not of the target. Template features are supported by this checkpoint but off by default and untested here. A large complex does not fit one Job at the station's 1200-second GPU ceiling, see measured_runtime. A request is accepted as prepared; this capability does not build one from coordinates. The GPU reservation is 8192 MiB against an observed 2702 MiB at the smoke settings. The station's policy ceiling on that number was removed on 2026-11-30, so the binding check is now probe.gpu_preflight's requested_fits_free: the reservation must fit the free memory read at that instant, and a larger complex needing more should raise this number rather than rely on headroom. The three switch parameters are the strings 'true'/'false' rather than booleans: manifest.coerce_parameter substitutes a default into argv and refuses a bool, which bundle_problems does not check, so a bool here is a manifest that passes the schema test and is refused when a Run starts. cpu_threads is 4 because the measured run held about 365% of a core, not because 4 is a policy. The number is load-bearing: the minimum Job reservation a branch must be able to fund is derived from it times wall_seconds, so an inflated thread count is refused at the decision, before any Job exists, with BUDGET_EXCEEDED naming cpu_seconds."
+  }
+}

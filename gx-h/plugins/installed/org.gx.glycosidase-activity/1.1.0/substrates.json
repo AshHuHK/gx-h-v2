@@ -1,0 +1,22 @@
+{
+  "parents": {
+    "P26208": {
+      "substrate_id": "CHEBI:18411",
+      "name": "laminaribiose",
+      "smiles": "OC[C@H]1O[C@@H](O[C@H]2[C@H](O)[C@@H](CO)OC(O)[C@@H]2O)[C@H](O)[C@@H](O)[C@@H]1O",
+      "source": "https://www.ebi.ac.uk/chebi/searchId.do?chebiId=CHEBI:18411"
+    },
+    "Q72LF2": {
+      "substrate_id": "CHEBI:16551",
+      "name": "alpha,alpha-trehalose",
+      "smiles": "OC[C@H]1O[C@H](O[C@H]2O[C@H](CO)[C@@H](O)[C@H](O)[C@H]2O)[C@H](O)[C@@H](O)[C@@H]1O",
+      "source": "https://www.ebi.ac.uk/chebi/searchId.do?chebiId=CHEBI:16551"
+    },
+    "P32356": {
+      "substrate_id": "CHEBI:16551",
+      "name": "alpha,alpha-trehalose",
+      "smiles": "OC[C@H]1O[C@H](O[C@H]2O[C@H](CO)[C@@H](O)[C@H](O)[C@H]2O)[C@H](O)[C@@H](O)[C@@H]1O",
+      "source": "https://www.ebi.ac.uk/chebi/searchId.do?chebiId=CHEBI:16551"
+    }
+  }
+}

@@ -1,0 +1,23 @@
+{
+  "project": "trehalose-hydrolysis-heat-retention",
+  "budget_profile": "oauth_research",
+  "evidence_policy": "gx.evidence/6.2.4",
+  "capability_collections": [
+    "enzyme_mining",
+    "enzyme_stability",
+    "enzyme_activity",
+    "trehalase_design"
+  ],
+  "input_files": [
+    {
+      "role": "query",
+      "path": "query.json",
+      "sha256": "ac9681605530498dc9d36e001956d3b294c20840693ff77f4f1a51a8779dba7c"
+    },
+    {
+      "role": "conditions",
+      "path": "conditions.json",
+      "sha256": "dca7daf6445828471a73ae31990d03c8121cc66cb195e98d4ca67e520c91f727"
+    }
+  ]
+}

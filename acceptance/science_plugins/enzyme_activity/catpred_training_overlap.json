@@ -1,0 +1,92 @@
+{
+  "model": "CatPred 1.0.1 production ensembles. All ten heads for both parameters were checked.",
+  "source_release": "https://github.com/maranasgroup/CatPred/releases/tag/1.0.1",
+  "source_archive": "https://catpred.s3.us-east-1.amazonaws.com/capsule_data.tar.gz",
+  "archive_sha256": "2c4d7cdabc18abce142f1a5d1eac71b1b3c2fccce1e46cf621ece2cdabbc1e82",
+  "training_data_reference": "Checkpoint args.data_path is ../CatPred-DB/data/processed/splits_wpdbs/{kcat,km}-random_trainvaltest.csv. args.split_sizes is [1,0,0]. The paper capsule packages each named table under data/CatPred-DB/data/{parameter}/.",
+  "method": "Exact full amino acid sequences. RDKit 2024.03.5 MolToSmiles isomeric canonicalization preserves declared stereocenters. Connectivity-only matches drop stereochemistry and exclude exact stereo matches. For kcat both the sugar alone and sugar plus water are checked against the complete reactant set. Km uses the single sugar.",
+  "scope": "These comparisons identify overlap in released tables. Missing exact pairs leave homologs and other prior knowledge unresolved. A connectivity match with undefined or different stereochemistry cannot establish the target substrate, assay temperature, hold time, or the independence of a small benchmark.",
+  "data": {
+    "kcat": {
+      "archive_member": "data/CatPred-DB/data/kcat/kcat-random_trainvaltest.csv",
+      "csv_sha256": "0d917681dab50618655bb1b989ae98622a3ef095109d45901c3515a937c0e423",
+      "n_rows": 23151,
+      "matching_records": [
+        {
+          "csv_item": 6547,
+          "parent_id": "Q72LF2",
+          "variant": "WT",
+          "representation": "hydrolysis_reactants",
+          "match": "connectivity_only",
+          "source_smiles": "O.OCC1OC(OC2OC(CO)C(O)C(O)C2O)C(O)C(O)C1O",
+          "source_database": "sabio",
+          "source_accession": "Q72LF2",
+          "source_value": "343.0",
+          "source_temperature_c": "70.0",
+          "source_ph": "7.0",
+          "log10_target": 2.5352941200427703
+        }
+      ],
+      "exact_sequence_rows_by_parent_and_variant": {
+        "P26208": {
+          "WT": 0,
+          "A17S": 0,
+          "S39T": 0,
+          "T105V": 0,
+          "N153Y": 0,
+          "G168W": 0,
+          "A246W": 0
+        },
+        "Q72LF2": {
+          "WT": 3,
+          "G25A": 0,
+          "L27V": 0,
+          "L45I": 0
+        }
+      },
+      "nonzero_chemical_matches_count": 1,
+      "production_log": "Original archive data/pretrained/production/kcat/verbose.log reports one invalid SMILES and 23,150 training rows from 23,151 input rows. The Q72LF2 molecule parses in the same RDKit environment."
+    },
+    "km": {
+      "archive_member": "data/CatPred-DB/data/km/km-random_trainvaltest.csv",
+      "csv_sha256": "f009e63a240db0b392bf76d57e5a6c05be51f1ed27d074cf16e476110a68a88b",
+      "n_rows": 41174,
+      "matching_records": [
+        {
+          "csv_item": 21124,
+          "parent_id": "Q72LF2",
+          "variant": "WT",
+          "representation": "sugar_only",
+          "match": "connectivity_only",
+          "source_smiles": "OCC1OC(OC2OC(CO)C(O)C(O)C2O)C(O)C(O)C1O",
+          "source_database": "sabio",
+          "source_accession": "Q72LF2",
+          "source_value": "4.9",
+          "source_temperature_c": "70.0",
+          "source_ph": "7.0",
+          "log10_target": 0.6901960800285137
+        }
+      ],
+      "exact_sequence_rows_by_parent_and_variant": {
+        "P26208": {
+          "WT": 0,
+          "A17S": 0,
+          "S39T": 0,
+          "T105V": 0,
+          "N153Y": 0,
+          "G168W": 0,
+          "A246W": 0
+        },
+        "Q72LF2": {
+          "WT": 3,
+          "G25A": 0,
+          "L27V": 0,
+          "L45I": 0
+        }
+      },
+      "nonzero_chemical_matches_count": 1
+    }
+  },
+  "interpretation": "Q72LF2 WT appears with SABIO 70 C, pH 7 records for 343 s^-1 kcat and 4.9 mM Km. The sugar is stereo-unspecified in both rows. Equality of WT assay values is not independent validation. No tested Q72LF2 mutant, P26208 WT or tested P26208 mutant sequence occurs in the released production tables.",
+  "count_definition": "Counts are source rows with the exact amino acid sequence, over any molecule. Table records list every such row with matching complete sugar-only or sugar-plus-water input, including stereochemistry-unspecified connectivity-only matches. CSV item is the 1-based data row after the header."
+}

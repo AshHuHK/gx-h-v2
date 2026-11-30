@@ -1,0 +1,47 @@
+{
+  "id": "org.gx.glycosidase-stability",
+  "version": "1.0.0",
+  "api_version": "1.0",
+  "kind": "bundle",
+  "entrypoint": "plugin:register",
+  "gx_compat": ">=3.0,<4.0",
+  "dependencies": [],
+  "labels": {
+    "gx_capability_collections": "enzyme_stability",
+    "gx_catalog_aliases": "SA-MPNN,ThermoMPNN,glycosidase thermostability,酶熱穩定性,改酶,酶热稳定性",
+    "gx_capability_tags": "enzyme_stability,mutant_ranking,glycosidase"
+  },
+  "extensions": [
+    {
+      "id": "sa-mpnn-stability",
+      "contract": "capability",
+      "version": "1.0"
+    },
+    {
+      "id": "sa-mpnn-stability-binding",
+      "contract": "goal_method",
+      "version": "1.0"
+    },
+    {
+      "id": "thermompnn-stability",
+      "contract": "capability",
+      "version": "1.0"
+    },
+    {
+      "id": "thermompnn-stability-binding",
+      "contract": "goal_method",
+      "version": "1.0"
+    },
+    {
+      "id": "glycosidase-stability-compare",
+      "contract": "capability",
+      "version": "1.0"
+    },
+    {
+      "id": "glycosidase-stability-compare-binding",
+      "contract": "goal_method",
+      "version": "1.0"
+    }
+  ],
+  "description": "Rank single substitutions on mapped food-sugar glycosidase backbones and compare both models with condition-matched measurements."
+}

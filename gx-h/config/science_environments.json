@@ -152,14 +152,18 @@
       "source": "${GX_DATA_ROOT}/Protein/data/Enzyme_Databases/CatLog/releases/snapshot_20261030/raw",
       "kind": "data",
       "purpose": "CatLog experimental kinetics, condition annotations, sequence assignments and publication identifiers.",
-      "expect": ["catlog-enriched.f1dcc9087f9c.jsonl.gz"]
+      "expect": [
+        "catlog-enriched.f1dcc9087f9c.jsonl.gz"
+      ]
     },
     {
       "mount": "science-assets/brenda-thermal",
       "source": "${GX_DATA_ROOT}/Protein/data/Enzyme_Databases/BRENDA/releases/2026.1/raw",
       "kind": "data",
       "purpose": "BRENDA 2026.1 source records for temperature stability and post-incubation residual activity.",
-      "expect": ["brenda_2026_1.json.tar.gz"]
+      "expect": [
+        "brenda_2026_1.json.tar.gz"
+      ]
     },
     {
       "mount": "science-assets/enzyme-native-v2",
@@ -211,6 +215,100 @@
       "purpose": "Qualified CPU ProtT5 feature encoder for Horizyn sequences without cached features.",
       "expect": [
         "bin/python"
+      ]
+    },
+    {
+      "mount": "science-weights/protenix",
+      "source": "${GX_WEIGHTS_ROOT}/protenix/checkpoint",
+      "kind": "weights",
+      "purpose": "Protenix checkpoints. Two are registered as separate capabilities because their training cutoffs differ and therefore so does what they may be used to judge: protenix-v2.pt (464.44 M, cutoff 2021-09-30) and protenix_base_20250630_v1.0.0.pt (368.48 M, cutoff 2025-06-30). The directory also holds v1.0.0 and three v0.5.0 checkpoints that no capability declares, so a method isolates the one it asked for instead of pointing load_checkpoint_dir here. The upstream download URL for the v2 checkpoint answers 403 through this host's proxy while the same CDN serves the small caches, so the recorded digests are observations of these bytes confirmed correct by the operator, not the upstream's own claim.",
+      "expect": [
+        "protenix-v2.pt",
+        "protenix_base_20250630_v1.0.0.pt"
+      ]
+    },
+    {
+      "mount": "science-data/protenix-common",
+      "source": "${GX_WEIGHTS_ROOT}/protenix/common",
+      "kind": "data",
+      "purpose": "The six inference caches Protenix downloads on a cold run: the CCD components file and its rdkit pickle, the 40% entity cluster list, the obsolete-release CSV, and (template path only) the obsolete-to-successor and release-date caches. Staged here so a Job never reaches the network. A second complete copy exists at data/protenix/common, which additionally carries components.v20240608.cif; this mount pins the GX-harness copy so the dictionary a prediction used is the one recorded.",
+      "expect": [
+        "components.cif",
+        "components.cif.rdkit_mol.pkl",
+        "clusters-by-entity-40.txt",
+        "obsolete_release_date.csv",
+        "obsolete_to_successor.json",
+        "release_date_cache.json"
+      ]
+    },
+    {
+      "mount": "archival-af3/source",
+      "source": "${GX_DATA_ROOT}/code/alphafold3",
+      "kind": "code",
+      "purpose": "AlphaFold 3 runner. Pinned to this tree because the archived calibration verifies run_alphafold.py against a recorded digest and refuses anything else: sha256 f8aba1ff09cc34dc986a2a4533c79680d688c710c22da6b3ec727549c8cdb526, which the bytes here match. A second copy at code/alphafold exists and does NOT match.",
+      "expect": [
+        "run_alphafold.py"
+      ]
+    },
+    {
+      "mount": "archival-af3/env",
+      "source": "${GX_CONDA_ROOT}/auox8-af3-v14",
+      "kind": "environment",
+      "purpose": "The interpreter AlphaFold 3 runs under: python 3.12.14 with jax 0.10.2, which reports a gpu device on this host. AF3 is JAX, not torch, so a readiness probe that looks for torch reports this environment as having no GPU.",
+      "expect": [
+        "bin"
+      ]
+    },
+    {
+      "mount": "archival-af3/weights",
+      "source": "${GX_DATA_ROOT}/code/alphafold3_weights",
+      "kind": "weights",
+      "purpose": "AlphaFold 3 parameters, zstd-packed. The calibration verifies af3.bin.zst against sha256 74d0258616917cd122f5eab6d076afe4a8930e96823851e65e4f777dfb1f33ff; the bytes here match, and so does the dirctory's own sha256sums.txt, so this is an upstream-recorded digest rather than a locally invented one. The directory also holds an uncompressed af3.bin and a zero-length af3.bin.zst.corrupt-zero-filled-20260924 from an earlier incident; the method names the file it wants. AF3 output terms forbid using predictions to train AF3-like structure predictors, and the capabilities ship TERMS_OF_USE.md beside every prediction for that reason.",
+      "expect": [
+        "af3.bin.zst",
+        "sha256sums.txt"
+      ]
+    },
+    {
+      "mount": "science-data/af3-search-dbs",
+      "source": "${GX_DATA_ROOT}/Protein/data/alphafold3/db_dir",
+      "kind": "data",
+      "purpose": "The AlphaFold 3 search databases the operator nominated on 2026-11-30: bfd 17 GB, uniref90 67 GB, uniprot_all 102 GB and mgy_clusters 120 GB for protein MSA; nt_rna 76 GB, rnacentral 13 GB and rfam 218 MB for RNA MSA; pdb_seqres 223 MB and 195859 mmcif_files for templates. A real directory, not a link: db_copy.log records an rsync of 250 GB completing 2026-09-17T09:50:06Z. Measured throughput with the HMMER binaries in auox8-af3-v14: 17 GB of bfd in 59 s at 8 threads, about 295 MB/s, so the four protein databases together are roughly 18 minutes for one chain. It does NOT contain obsolete.dat; see science-data/af3-obsolete.",
+      "expect": [
+        "pdb_seqres_2022_09_28.fasta",
+        "uniref90_2022_05.fa",
+        "mmcif_files"
+      ]
+    },
+    {
+      "mount": "science-data/af3-obsolete",
+      "source": "${GX_DATA_ROOT}/data/alphafold3",
+      "kind": "data",
+      "purpose": "Read for obsolete.dat alone, which the nominated search-database directory lacks. A template search that skips it can return a hit on a withdrawn PDB entry instead of its successor, which is a wrong answer that looks like a right one. This mount is a symlink, so naming the larger complete copy here costs nothing; the capability reads one 160 KB file from it.",
+      "expect": [
+        "obsolete.dat"
+      ]
+    },
+    {
+      "mount": "science-assets/glycosidase-stability",
+      "source": "${GX_DATA_ROOT}/gx-auto/gx-v-6/product-multi-workflow/gx-h/var/science-assets/glycosidase-stability",
+      "kind": "data",
+      "purpose": "Restored SHA-256-verified SA-MPNN / ThermoMPNN checkpoints and parent glycosidase structure files (9UPT, AF-Q72LF2, AF-P32356, 5M4A, 5N6N).",
+      "expect": [
+        "assay-sources/9UPT.pdb",
+        "assay-sources/AF-P32356-F1-model_v6.pdb",
+        "thermompnn/LICENSE"
+      ]
+    },
+    {
+      "mount": "science-assets/enzyme-activity",
+      "source": "${GX_DATA_ROOT}/gx-auto/gx-v-6/product-multi-workflow/gx-h/var/science-assets/enzyme-activity",
+      "kind": "data",
+      "purpose": "Restored SHA-256-verified CataPro, CatPred, and DLTKcat upstream sources, dictionaries, and model checkpoints for paired glycosidase kinetics.",
+      "expect": [
+        "catapro/upstream/inference/predict.py",
+        "catpred",
+        "dltkcat"
       ]
     }
   ],
@@ -299,13 +397,17 @@
     {
       "env_id": "gx-rfpeptides",
       "kind": "CONDA",
-      "prefix": "${GX_CONDA_ROOT}/gx-rfpeptides",
+      "prefix": "${GX_CONDA_ROOT}/gx-rfdiffusion1-se3",
       "python_executable": "{env.prefix}/bin/python",
-      "requirements": {},
+      "requirements": {
+        "torch": "*",
+        "dgl": "*",
+        "e3nn": "*"
+      },
       "families": [
         "macrocycle_design"
       ],
-      "limitations": "RFpeptides macrocycle backbone generation. The repository entrypoint on this host has not yet been located; registration records the interpreter only."
+      "limitations": "RFpeptides macrocycle backbone generation, pointed to the station's real SE(3) environment gx-rfdiffusion1-se3 (torch 2.1.0+cu118, dgl 1.1.2+cu118, e3nn 0.5.1). The similarly named conda/envs/gx-rfpeptides prefix on this host is an empty 3-package stub and is deliberately not used."
     },
     {
       "env_id": "ligandmpnn",
@@ -332,7 +434,7 @@
       "families": [
         "fold_orthogonal"
       ],
-      "limitations": "Protenix folding. MSA handling must follow the station's PROTENIX_MSA_POLICY; --use_msa false silently drops a supplied MSA."
+      "limitations": "Protenix folding, upstream tree at GX-harness/external/scientific/protenix installed editable into this env. PROTENIX_ROOT_DIR is the single staging knob: configs_data resolves the six inference caches to $PROTENIX_ROOT_DIR/common/* and configs_inference resolves load_checkpoint_dir to $PROTENIX_ROOT_DIR/checkpoint, and both skip their download when the file is already present, so pointing it at GX_WEIGHTS_ROOT/protenix makes a run fully offline (measured: no download attempted). The model name must be passed explicitly: -n defaults to protenix_base_default_v1.0.0, so omitting it silently runs a different checkpoint. --use_msa false also drops RNA MSA, so a run that wants either must pass --use_msa true --use_rna_msa true. The fused LayerNorm CUDA extension is JIT-compiled at import time and has no pure-PyTorch fallback; it is prebuilt in the upstream tree as protenix/model/layer_norm/fast_layer_norm_cuda_v2.so and import was verified with CUDA_HOME unset, so a read-only Job needs no compiler. The requirement stays '*' on purpose so a torch upgrade does not refuse the environment; note only that the prebuilt extension is a compiled module bound to this interpreter's torch ABI, so a minor-version change means rebuilding it. A rebuild does: this env carries the CUDA 12.6 toolchain by symlink from conda/envs/protenix (bin/nvcc plus nvcc.profile and bin/crt, include/, lib64, targets/x86_64-linux, nvvm), verified by compiling for sm_90."
     },
     {
       "env_id": "gx-boltzgen",
@@ -385,7 +487,7 @@
         "fold_orthogonal",
         "macrocycle_design"
       ],
-      "limitations": "HighFold macrocycle refolding that preserves a declared head-to-tail closure. An unconstrained standard AF3 run does not."
+      "limitations": "HighFold3 macrocycle refolding (not yet provisioned: conda/envs/gx-highfold3 on this host is currently a 4-package stub with no installed capability; retained as placeholder pending provisioning)."
     },
     {
       "env_id": "gx-esm",
@@ -452,7 +554,7 @@
       "families": [
         "enzyme_mining"
       ],
-      "limitations": "CPU enzyme–reaction scoring with the five EzHit general classifier heads."
+      "limitations": "CPU enzyme\u2013reaction scoring with the five EzHit general classifier heads."
     },
     {
       "env_id": "enzyme-horizyn-cpu",
@@ -470,6 +572,71 @@
         "enzyme_mining"
       ],
       "limitations": "CPU ranking with the Horizyn-1 inference checkpoint and compatible protein features."
+    },
+    {
+      "env_id": "glycosidase-sa-mpnn",
+      "kind": "CONDA",
+      "prefix": "${GX_CONDA_ROOT}/auox8-graphec-v14",
+      "python_executable": "{env.prefix}/bin/python",
+      "requirements": {
+        "torch": "==2.4.0",
+        "fair-esm": "==2.0.0",
+        "pytorch-lightning": "==1.9.5",
+        "omegaconf": "==2.3.1"
+      },
+      "families": [
+        "enzyme_stability"
+      ],
+      "limitations": "Run the released SA-MPNN stability head and ESM2 encoder on CPU."
+    },
+    {
+      "env_id": "glycosidase-thermompnn",
+      "kind": "CONDA",
+      "prefix": "${GX_CONDA_ROOT}/ligandmpnn",
+      "python_executable": "{env.prefix}/bin/python",
+      "requirements": {
+        "torch": "==2.2.1",
+        "numpy": "==1.23.5",
+        "PyYAML": "==6.0.3"
+      },
+      "families": [
+        "enzyme_stability"
+      ],
+      "limitations": "Run the ThermoMPNN default single-substitution stability model on CPU."
+    },
+    {
+      "env_id": "glycosidase-catapro",
+      "kind": "VENV",
+      "prefix": "${GX_DATA_ROOT}/GX-harness/.venvs/paper-catapro",
+      "python_executable": "{env.prefix}/bin/python",
+      "requirements": {
+        "torch": "==2.4.0",
+        "transformers": "==4.30.2",
+        "sentencepiece": "==0.2.0",
+        "numpy": "==1.26.4",
+        "rdkit": "==2024.3.5"
+      },
+      "families": [
+        "enzyme_activity"
+      ],
+      "limitations": "Read-only inference environment for paired food-glycosidase kinetics."
+    },
+    {
+      "env_id": "glycosidase-catpred",
+      "kind": "VENV",
+      "prefix": "${GX_DATA_ROOT}/GX-harness/.venvs/paper-catpred",
+      "python_executable": "{env.prefix}/bin/python",
+      "requirements": {
+        "torch": "==2.4.0",
+        "torch-geometric": "==2.6.1",
+        "fair-esm": "==2.0.0",
+        "numpy": "==1.26.4",
+        "rdkit": "==2024.3.5"
+      },
+      "families": [
+        "enzyme_activity"
+      ],
+      "limitations": "Read-only inference environment for paired food-glycosidase kinetics."
     }
   ]
 }

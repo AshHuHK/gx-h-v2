@@ -1,0 +1,15 @@
+{
+  "parent_id": "P32356",
+  "panel_sha256": "e1fbee54bad01c63c6f3bccaded908d3b5c7287347a87dccfca1fc33ca216949",
+  "schema": "gx.food_trehalase_assay_materials/1",
+  "rhea_id": 32676,
+  "conditions": {
+    "target_temperature_c": 60,
+    "ph": 7.0,
+    "hold_minutes": 30
+  },
+  "assay_sha256": "f6333eb22b18705879812ace43b202104efaf049370ff011b9293dd007e06d07",
+  "n_variants": 6,
+  "n_observed_pairs": 0,
+  "evidence": "No experimental WT\u2013variant pairs were supplied for this prospective comparison."
+}

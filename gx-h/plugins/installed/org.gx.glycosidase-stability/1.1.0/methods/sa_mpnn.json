@@ -1,0 +1,118 @@
+{
+  "manifest": {
+    "capability_id": "sa-mpnn-stability",
+    "version": "2",
+    "kind": "SCIENTIFIC_TOOL",
+    "env_id": "glycosidase-sa-mpnn",
+    "entry": {
+      "argv_template": [
+        "{env.python}",
+        "-I",
+        "-B",
+        "{entry_script}",
+        "--implementation", "{data.5}",
+        "--panel",
+        "{in.panel}",
+        "--structure",
+        "{in.structure}",
+        "--shared",
+        "{data.0}",
+        "--source",
+        "{data.1}",
+        "--checkpoint",
+        "{weights.0}",
+        "--esm",
+        "{weights.1}",
+        "--out",
+        "{out.dir}"
+      ],
+      "cwd": "{out.dir}"
+    },
+    "method_card": {
+      "family": "enzyme_stability",
+      "objective": "Score a named panel of single amino-acid substitutions on a registered food glycosidase parent.",
+      "mechanism": "Supply the unlabeled gx.glycosidase_stability_panel/1 JSON first and its registered parent PDB second, with empty parameters. The frozen SJGLAB v1.0.0 model fuses 3D ProteinMPNN and ESM2-150M sequence features. Pass each requested substitution through the published forward method individually because its return is inside the mutation loop.",
+      "estimator": "Per-variant folding ΔΔG relative to the wild type, kcal/mol. Negative is predicted stabilizing, using the convention in author Supplementary Figure S1.",
+      "training_data_lineage": "The authors trained on Megascale. The registered enzyme panel is retrospective and independence from training data has not been established.",
+      "applicable_domain": {
+        "protein": "Registered food glycosidase parent and structure with an unambiguous resolution and numbering map.",
+        "endpoint": "Folding free-energy change of single substitutions."
+      }
+    },
+    "source": {
+      "path": "{harness}/var/science-assets/glycosidase-stability/sa-mpnn/SA-MPNN-0a2200122905a616c577a0782265772dee78028a/transfer_model_self.py",
+      "sha256": "3f6adb2c6845cd8f50a178613cdc40b53ddeffcc5961a964261f9dba0e79369c",
+      "upstream": "https://github.com/SJGLAB/SA-MPNN/tree/0a2200122905a616c577a0782265772dee78028a"
+    },
+    "licence": "Author-hosted SA-MPNN source and v1.0.0 weights. The pinned repository has no explicit licence file.",
+    "licence_basis": "SA-MPNN is obtained directly from the authors for local research. ESM and ProteinMPNN retain their respective upstream terms.",
+    "resources": {
+      "cpu_threads": 2,
+      "memory_mib": 8192,
+      "wall_seconds": 1200
+    },
+    "weights": [
+      {
+        "path": "{harness}/var/science-assets/glycosidase-stability/sa-mpnn/best_SA_MPNN.ckpt",
+        "sha256": "6057efcc166a15d7dcfdd7673da03de75aa6f7a5d5801c70bb235d8e5144e70b",
+        "bytes": 646866885,
+        "load_mode": "WEIGHTS_ONLY"
+      },
+      {
+        "path": "{harness}/var/science-assets/glycosidase-stability/sa-mpnn/esm2_t30_150M_UR50D.pt",
+        "sha256": "881c7176cf198ef8dec26a3c375d40eb58d0c33df95c22562ca6cc6d3f812c62",
+        "bytes": 592774773,
+        "load_mode": "NATIVE_FORMAT"
+      },
+      {
+        "path": "{harness}/var/science-assets/glycosidase-stability/sa-mpnn/esm2_t30_150M_UR50D-contact-regression.pt",
+        "sha256": "6a604b96722ed052eef8a094ad90b275ba2e987d406315dbed0bdc6b3c4238a7",
+        "bytes": 3431,
+        "load_mode": "NATIVE_FORMAT"
+      },
+      {
+        "path": "{harness}/var/science-assets/glycosidase-stability/sa-mpnn/SA-MPNN-0a2200122905a616c577a0782265772dee78028a/vanilla_model_weights/v_48_020.pt",
+        "sha256": "c9cb4a671d79604111231f8dbfc7c590e06f1197453b7a6854ac6661a642f5bd",
+        "bytes": 6681301,
+        "load_mode": "NATIVE_FORMAT"
+      }
+    ],
+    "required_data": [
+      "{harness}/plugins/installed/org.gx.glycosidase-stability/1.1.0/panel.py",
+      "{harness}/var/science-assets/glycosidase-stability/sa-mpnn/SA-MPNN-0a2200122905a616c577a0782265772dee78028a/transfer_model_self.py",
+      "{harness}/var/science-assets/glycosidase-stability/sa-mpnn/SA-MPNN-0a2200122905a616c577a0782265772dee78028a/model_utils.py",
+      "{harness}/var/science-assets/glycosidase-stability/sa-mpnn/SA-MPNN-0a2200122905a616c577a0782265772dee78028a/protein_mpnn_utils.py",
+      "{harness}/plugins/installed/org.gx.glycosidase-stability/1.1.0/parents.json",
+      "{harness}/plugins/installed/org.gx.glycosidase-stability/1.0.0/job-scripts/sa_mpnn.py"
+    ],
+    "outputs": [
+      {
+        "name": "report.json",
+        "kind": "file:glycosidase_stability_scores",
+        "media_type": "application/json",
+        "required": true,
+        "nature": "model_prediction",
+        "source_roles": [
+          "panel",
+          "structure"
+        ],
+        "metric_specs": {
+          "n_scored": {
+            "reader": "json/1",
+            "op": "integer/1",
+            "pointer": "/n_scored",
+            "unit": "variants",
+            "places": 0,
+            "scope": {
+              "parent_id": "/parent_id",
+              "sequence_sha256": "/sequence_sha256",
+              "panel_sha256": "/panel_sha256"
+            }
+          }
+        }
+      }
+    ],
+    "limitations": "A static single-chain structure supports scoring of mapped residues. The predictions do not measure ΔTm, catalytic activity or exposure half-life at any target temperature. Substrate, temperature, pH and oligomer context are outside the model inputs. A predicted structure contributes its coordinate uncertainty to each score."
+  },
+  "entry_script": "job-scripts/sa_mpnn.py"
+}

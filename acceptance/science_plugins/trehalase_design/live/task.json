@@ -1,0 +1,13 @@
+{
+  "question": "Can a soluble neutral enzyme from baker’s yeast (Saccharomyces cerevisiae S288C) hydrolyze α,α-trehalose and can we computationally prioritize changes for sustained activity at 60 °C, pH 7.0 over 30 minutes? Use forward RHEA:32676. Discover the enzyme, identify the evidence for that candidate and process, generate distinct stabilization proposals and compare the proposed variants with their own parent for folding stability and catalysis on the original substrate.",
+  "acceptance": [
+    "Trace all scientific inputs to the two starting files or named outputs of fresh Jobs. Start horizyn1-author-search@1 with the query. Select three exact S288C sequences using glycosidase-yeast-shortlist@1 on ranked.tsv then report.json from the author search. Run enzyme-ezhit@1 on the yeast shortlist query.json. Run enzyme-thermal-evidence@1 with the EzHit report.json then the original conditions. Identify native rank, EzHit rank, known catalysis and condition-specific evidence.",
+    "Use trehalase-parent-prepare@1 on the yeast shortlist report.json, EzHit report.json, thermal evidence report.json, then conditions. Use its parent.json and structure.pdb as inputs to trehalase-variant-proposal@1. Explain your choice of parent, structure coverage, each proposal strategy, and which scored substitutions came from each strategy. Use trehalase-assay-materials@1 on parent.json then the new panel.json.",
+    "Run sa-mpnn-stability@2 and thermompnn-stability@2 separately with the new panel.json then structure.pdb. Combine their two report.json files with stability-measurements.json in glycosidase-stability-compare@2. In parallel run catapro-activity@2, catpred-activity@2 and dltkcat-activity@2 with that same panel.json then assay.json. Use glycosidase-activity-review@2 with the CataPro, CatPred and DLTKcat reports in that order, followed by the new stability comparison and activity-measurements.json. Each model must execute; preserve uncertainty or actual failure.",
+    "Read and cite the proposal, parent evidence and both final comparisons. Identify any computationally supported variants or record why none qualify. Compare each nominated change to its own parent, with actual model values, directions and units. Explain model dependencies, methods consuming process temperature, evidence at the target pH and duration, and experimental denominators. Distinguish folding ΔΔG and intrinsic kinetic predictions from evidence for residual catalysis after the hold."
+  ],
+  "stop_when": [
+    "Record an evidenced screening decision after the requested Jobs and their comparisons. Report the strongest supported scientific conclusion and any unresolved hold-time or activity question."
+  ],
+  "effort": "quick"
+}

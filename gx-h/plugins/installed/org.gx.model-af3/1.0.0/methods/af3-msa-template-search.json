@@ -1,0 +1,157 @@
+{
+  "entry_script": "job-scripts/af3_search.py",
+  "manifest": {
+    "capability_id": "af3-msa-template-search",
+    "version": "1",
+    "kind": "SCIENTIFIC_TOOL",
+    "env_id": "control-plane-python",
+    "entry": {
+      "argv_template": [
+        "{env.python}",
+        "-I",
+        "-B",
+        "{entry_script}",
+        "--request",
+        "{in.request}",
+        "--af3-source",
+        "{harness}/var/archival-af3/source",
+        "--af3-python",
+        "{harness}/var/archival-af3/env/bin/python",
+        "--db-dir",
+        "{harness}/var/science-data/af3-search-dbs",
+        "--obsolete-dir",
+        "{harness}/var/science-data/af3-obsolete",
+        "--max-template-date",
+        "{param.max_template_date}",
+        "--threads",
+        "{param.threads}",
+        "--templates",
+        "{param.templates}",
+        "--out",
+        "{out.dir}"
+      ]
+    },
+    "parameter_defaults": {
+      "max_template_date": "2021-09-30",
+      "threads": 8,
+      "templates": "true"
+    },
+    "method_card": {
+      "family": "feature_search",
+      "objective": "Search multiple sequence alignments and structural templates for a set of sequences, and return them in the one format both of this station's folding models can consume, so that the features a prediction rests on are an artefact somebody can look at rather than a side effect inside the prediction.",
+      "mechanism": "AlphaFold 3's own data pipeline, run as `--run_data_pipeline=true --run_inference=false`, a mode upstream supports directly. Upstream's pipeline is used rather than calling jackhmmer here because the per-database E-values, iteration counts and sequence limits are part of what makes an AF3 MSA an AF3 MSA, and the template half additionally needs the mmCIF parsing and the obsolete-entry mapping; a local reimplementation of those would sit in the path that produces the features a prediction is then judged on. The output is upstream's augmented input JSON, whose per-chain unpairedMsa and pairedMsa are A3M text and whose templates is a list; the A3M is also written out per chain because Protenix reads a path (protenix/data/msa/msa_featurizer.py opens c['unpairedMsaPath']) while AlphaFold 3 reads the JSON. One search therefore feeds both. obsolete.dat is required and comes from a second mount, because the nominated database directory does not contain it and a template search without it can return a withdrawn PDB entry instead of its successor, which is a wrong answer that looks like a right one.",
+      "estimator": "No judgement is produced. Per chain: the unpaired and paired MSA depth counted by A3M header, the template count, and the sequence length. chains_reported is stated next to chains_requested and the method fails when they differ. Depth is not a verdict. The same 17 GB database returned 516 unique sequences for the natural control GABARAP (7ZKR chain A, 115 aa) and 2 for the de novo control Top7 (1QYS, 91 aa), both measured here on 2026-11-30. Two returned sequences is the correct answer for a designed protein with no natural homologues, so a depth floor would be wrong for every sequence this station designs, and a single control cannot tell a working search from one that returns nothing. Judge depth against a control of the same kind.",
+      "training_data_lineage": "No model is trained or run here; this is a database search. The databases are the operator's AlphaFold 3 release copy, nominated on 2026-11-30: an rsync of 250 GB recorded complete at 2026-09-17T09:50:06Z in its own db_copy.log, with filenames matching every path run_alphafold.py expects. Template cutoff is a parameter, not a property of the data: max_template_date excludes templates released after it, which is how a prediction of a known structure avoids being handed that structure as its own template.",
+      "applicable_domain": {
+        "request": {
+          "accepts": "One AlphaFold 3 input JSON naming the chains to search for. The MSA fields may be absent or empty; this capability fills them. Protein chains are searched against the four protein databases and RNA chains against nt_rna, rnacentral and rfam, as upstream's pipeline decides.",
+          "randomness": {
+            "mode": "deterministic",
+            "seed_parameter": null,
+            "reproducibility": "A database search over fixed databases with fixed thresholds. The same sequence against the same mounted databases yields the same alignment; the databases are a frozen release copy, so a result is reproducible for as long as that mount is unchanged, and its contents are recorded per run as a file listing with obsolete.dat's digest."
+          },
+          "measured_runtime": "Measured from real Job receipts on this host 2026-11-30, one protein chain with templates in both cases: 758.7 wall seconds for the natural control (gxj_01m8nsgq58n4xmxdpy, 115 aa, 7765 sequences found) and 732.9 for the de novo control (gxj_01m8nt7ys3nmp2rmxt, 91 aa, 7 found) -- a search costs essentially the same whether or not it finds anything, because the cost is reading the databases. Two earlier Jobs the same day gave 752.1 and 717.6, so the figure is stable near 750 s. These supersede the earlier projection from single-database timing, which estimated about 1040 s for one chain and was conservative by a third. The declared wall_seconds of 2400 is therefore about 3.2x one measured chain, which is what it is FOR: the cost scales with the number of chains, so 2400 covers roughly three protein chains and a request with more will be killed at the wall rather than finishing. It remains NOT a measurement of a multi-chain request. A template search of the same query against pdb_seqres took 1 s."
+        }
+      }
+    },
+    "source": {
+      "path": "{harness}/plugins/installed/org.gx.model-af3/1.0.0/job-scripts/af3_search.py",
+      "sha256": "8bcb08cf3c737f310b1ebfac3031fcf47f4c149f3ffaf1e594b5e971c96aed83"
+    },
+    "licence": "GX release source. AlphaFold 3's data pipeline and the HMMER binaries are runtime dependencies invoked as subprocesses.",
+    "licence_basis": "AlphaFold 3 source is used under its own terms for a non-commercial research purpose on this host, offline. This capability produces no prediction, so the AlphaFold 3 output terms that restrict using predictions to train structure predictors do not attach to its artefacts; they attach to af3-fold's. HMMER is GPLv3 and is invoked, not linked. The databases are public releases held locally.",
+    "resources": {
+      "cpu_threads": 8,
+      "wall_seconds": 2400,
+      "memory_mib": 32768
+    },
+    "weights": [],
+    "required_data": [
+      "{harness}/var/science-data/af3-search-dbs",
+      "{harness}/var/science-data/af3-obsolete"
+    ],
+    "outputs": [
+      {
+        "name": "search.json",
+        "kind": "file:model_execution",
+        "required": true,
+        "nature": "observed",
+        "source_roles": [
+          "request"
+        ],
+        "metric_specs": {
+          "chains_reported": {
+            "reader": "json/1",
+            "op": "integer/1",
+            "pointer": "/denominators/chains_reported",
+            "unit": "1",
+            "places": 0,
+            "scope": {
+              "request": "/request_sha256",
+              "capability": "/schema"
+            }
+          },
+          "chains_with_msa": {
+            "reader": "json/1",
+            "op": "integer/1",
+            "pointer": "/denominators/chains_with_msa",
+            "unit": "1",
+            "places": 0,
+            "scope": {
+              "request": "/request_sha256",
+              "capability": "/schema"
+            }
+          },
+          "chains_with_templates": {
+            "reader": "json/1",
+            "op": "integer/1",
+            "pointer": "/denominators/chains_with_templates",
+            "unit": "1",
+            "places": 0,
+            "scope": {
+              "request": "/request_sha256",
+              "capability": "/schema"
+            }
+          }
+        }
+      },
+      {
+        "name": "data.json",
+        "kind": "file:feature_bundle",
+        "required": true,
+        "nature": "observed",
+        "source_roles": [
+          "request"
+        ]
+      },
+      {
+        "name": "unpaired_msa.a3m",
+        "kind": "file:feature_bundle",
+        "required": true,
+        "nature": "observed",
+        "source_roles": [
+          "request"
+        ]
+      },
+      {
+        "name": "msa",
+        "kind": "dir:feature_bundle",
+        "required": false,
+        "nature": "observed",
+        "source_roles": [
+          "request"
+        ]
+      },
+      {
+        "name": "upstream-run.log",
+        "kind": "file:upstream_log",
+        "required": true,
+        "nature": "observed",
+        "source_roles": [
+          "request"
+        ]
+      }
+    ],
+    "limitations": "This capability declares no GPU and must not take one, which is not a formality: measured here on 2026-11-30, importing JAX with default settings moved nvidia-smi from 12152 to 73455 MiB, about 61 GB preallocated before any arithmetic, because JAX preallocates a fraction of the device. run_alphafold.py is a JAX program even in this pipeline-only mode, so a search that does no arithmetic would hold three quarters of the card and look from outside exactly like a working GPU job. JAX_PLATFORMS is therefore pinned to cpu and the run records the device reading on both sides of itself, failing if it rose. Depth is not a verdict. The same 17 GB database returned 516 unique sequences for the natural control GABARAP (7ZKR chain A, 115 aa) and 2 for the de novo control Top7 (1QYS, 91 aa), both measured here on 2026-11-30. Two returned sequences is the correct answer for a designed protein with no natural homologues, so a depth floor would be wrong for every sequence this station designs, and a single control cannot tell a working search from one that returns nothing. Judge depth against a control of the same kind. Timing rests on real Job receipts, not on the single-database projection that stood here first: about 750 wall seconds for one protein chain with templates, measured four times on 2026-11-30 (758.7, 752.1, 732.9, 717.6), which the old estimate of 1040 s over-stated by a third. A request with several chains multiplies that; see measured_runtime for what the declared 2400 therefore covers. A template search of the same query against pdb_seqres took 1 s. Two declarations are worth reading against those receipts together. The reservation a branch must fund is cpu_threads times wall_seconds, 8 x 2400 = 19200 cpu_seconds, while the Jobs actually consumed 3180 and 2955 -- an envelope about six times the measured need, and it is cpu_threads 8 that makes it so. 8 is kept deliberately: it is what HMMER_NCPU is set to, so it is the parallelism the process may reach, whereas the measured 4.19 and 4.03 threads are averages over a run with serial phases. A declaration cut to the average would understate the process, which is the one direction no layer here can detect; see gpu.max_self_memory_mib_note in limits.json. The host memory_mib of 32768 is likewise not cut to the measured max_rss_mib of 257.5 and 215.1, because that field becomes an RSS abort threshold only, is charged to no budget profile and is not an admission input: a roomy value refuses nothing, while a tight one would abort a legitimately larger search. Nothing here is cached: the station has no reusable Job identity for a search yet, because Job reuse needs a var/science-assets/<name>.sha256.json sidecar and these mounts live under var/science-data, so every Goal that needs this MSA pays the full search again -- for the same sequence, whose MSA never changes. The reservation is cpu_threads 8 times wall_seconds 2400, which is 19200 cpu_seconds against the oauth_research profile ceiling of 36000, so a branch must be funded for it or the Job is refused at the decision with BUDGET_EXCEEDED before any Job exists. obsolete.dat is read from a second mount because the nominated database directory lacks it. The threads and templates parameters are a string and an integer rather than booleans: manifest.coerce_parameter refuses a bool when substituting a default into argv, which bundle_problems does not check. Only declared outputs are published into a Job's files/ directory and an output name cannot contain a path separator (OUTPUT_NAME), so the alignment handed to a consumer is one file, unpaired_msa.a3m, holding the FIRST protein chain's alignment; a multi-chain request must take the other chains out of data.json. Measured 2026-11-30: written only as msa/<chain>.a3m it was not published at all, and the chained acceptance found an empty list while the search itself reported success, which is the shape of this mistake -- the producing side passes and only the consumer notices. When upstream returns no alignment the file still exists and carries the query row alone, marked synthesized_query_row in the record, because a required output must be present and an empty result is a result. Since 2026-11-30 the per-chain files are also declared, as the directory output `msa` with kind `dir:feature_bundle`: a dir output publishes each regular file inside it as `msa/<path>` (capabilities/manifest.py DIR_OUTPUT_PREFIX), which is the only way a name containing a separator can be published, so every chain's alignment is now reachable instead of only the first. Two things that declaration commits to. First, a directory output's kind is a claim about EVERY file ever placed in that directory, not about the ones there today: nothing but `<chain id>.a3m` is written into it, and anything else added later would be published as a feature_bundle whether or not it is one. Second, it is `required: false` while unpaired_msa.a3m stays required, because a search that legitimately finds nothing writes no per-chain file and an empty directory publishes no artifact; the always-present representative is the required one, so a correct empty result cannot read as a missing output."
+  }
+}

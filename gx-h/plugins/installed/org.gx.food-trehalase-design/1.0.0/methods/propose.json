@@ -1,0 +1,120 @@
+{
+  "manifest": {
+    "capability_id": "trehalase-variant-proposal",
+    "version": "1",
+    "kind": "SCIENTIFIC_TOOL",
+    "env_id": "ligandmpnn",
+    "entry": {
+      "argv_template": [
+        "{env.python}",
+        "-I",
+        "-B",
+        "{entry_script}",
+        "--parent",
+        "{in.parent}",
+        "--structure",
+        "{in.structure}",
+        "--parents",
+        "{data.0}",
+        "--geometry",
+        "{data.1}",
+        "--panel-helper",
+        "{data.2}",
+        "--sugar",
+        "{data.3}",
+        "--complex",
+        "{data.4}",
+        "--source",
+        "{data.5}",
+        "--checkpoint",
+        "{weights.0}",
+        "--out",
+        "{out.dir}"
+      ],
+      "cwd": "{out.dir}"
+    },
+    "method_card": {
+      "family": "Structure- and evolution-guided enzyme variant proposal",
+      "objective": "Given the upstream Nth1 trehalose-hydrolysis parent JSON and its registered AF PDB, generate a small panel of single substitutions for thermal and activity screening.",
+      "mechanism": "Filter with two crystal structures, catalytic and ligand contacts, protein interfaces and confidence. Rank natural alternatives by strict majority among five nonhybrid Saccharomyces homologs. Run native ProteinMPNN conditional_probs_only in a preset 16-site stratified subset, scoring all 19 substitutions per site.",
+      "estimator": "Top three distinct positive-supported sites per strategy, union identical substitutions. Higher homolog species fraction and higher ProteinMPNN mutant-minus-WT log probability favor sequence compatibility.",
+      "training_data_lineage": "Static UniRef90_P32356 cluster and UniProtKB sequences, pinned canonical mappings, ProteinMPNN v_48_020 author checkpoint. Correlated with downstream SA-MPNN and ThermoMPNN protein-backbone representations.",
+      "applicable_domain": {
+        "parents": "S. cerevisiae S288C neutral trehalase P32356 only",
+        "reaction": "RHEA:32676 alpha,alpha-trehalose hydrolysis",
+        "structures": "Full registered AF-P32356-F1 v6 chain A, co-complexes PDB 5M4A and 5N6N."
+      }
+    },
+    "source": {
+      "path": "{harness}/var/science-code/proteinmpnn/protein_mpnn_run.py",
+      "sha256": "61f2c519a7f73fa12da9eb90da97b97ec2f8d5f31d42605639c7600cbd321cbe",
+      "upstream": "https://github.com/dauparas/ProteinMPNN/tree/8907e6671bfbfc92303b5f79c4b5e6ce47cdef57"
+    },
+    "licence": "MIT (ProteinMPNN), CC BY 4.0 (UniProt), CC0 (wwPDB).",
+    "licence_basis": "Licenses of the upstream ProteinMPNN repository, UniProtKB data, and wwPDB archive respectively.",
+    "resources": {
+      "cpu_threads": 2,
+      "wall_seconds": 360,
+      "memory_mib": 4096
+    },
+    "weights": [
+      {
+        "path": "{harness}/var/science-code/proteinmpnn/vanilla_model_weights/v_48_020.pt",
+        "sha256": "c9cb4a671d79604111231f8dbfc7c590e06f1197453b7a6854ac6661a642f5bd",
+        "bytes": 6681301,
+        "load_mode": "WEIGHTS_ONLY"
+      }
+    ],
+    "required_data": [
+      "{harness}/plugins/installed/org.gx.glycosidase-stability/1.1.0/parents.json",
+      "{harness}/plugins/installed/org.gx.food-trehalase-design/1.0.0/job-scripts/geometry.py",
+      "{harness}/plugins/installed/org.gx.glycosidase-stability/1.1.0/panel.py",
+      "{harness}/var/science-assets/glycosidase-stability/assay-sources/5M4A.pdb",
+      "{harness}/var/science-assets/glycosidase-stability/assay-sources/5N6N.pdb",
+      "{harness}/var/science-code/proteinmpnn/protein_mpnn_run.py",
+      "{harness}/var/science-code/proteinmpnn/protein_mpnn_utils.py",
+      "{harness}/plugins/installed/org.gx.food-trehalase-design/1.0.0/job-scripts/homolog.py",
+      "{harness}/plugins/installed/org.gx.food-trehalase-design/1.0.0/job-scripts/proteinmpnn.py",
+      "{harness}/plugins/installed/org.gx.food-trehalase-design/1.0.0/job-scripts/nth1_homologs.json"
+    ],
+    "outputs": [
+      {
+        "name": "panel.json",
+        "kind": "file:glycosidase_stability_panel",
+        "media_type": "application/json",
+        "required": true,
+        "nature": "model_prediction",
+        "source_roles": [
+          "parent",
+          "structure"
+        ]
+      },
+      {
+        "name": "report.json",
+        "kind": "file:trehalase_variant_proposal",
+        "media_type": "application/json",
+        "required": true,
+        "nature": "model_prediction",
+        "source_roles": [
+          "parent",
+          "structure"
+        ],
+        "metric_specs": {
+          "n_variants": {
+            "reader": "json/1",
+            "op": "integer/1",
+            "pointer": "/n_variants",
+            "unit": "variants",
+            "places": 0,
+            "scope": {
+              "parent_id": "/parent_id",
+              "panel_sha256": "/panel_sha256"
+            }
+          }
+        }
+      }
+    ],
+    "limitations": "Neither family consensus nor inverse folding estimates a thermal or kinetic endpoint. The yeast genus is phylogenetically correlated. A small sampled space, a predicted monomer and chain/interface distance masks leave uncertainty about allostery. Test single-substitution effects separately before considering combinations."
+  },
+  "entry_script": "job-scripts/propose.py"
+}

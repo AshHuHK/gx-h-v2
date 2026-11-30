@@ -1,0 +1,74 @@
+{
+  "id": "org.gx.food-trehalase-design",
+  "version": "1.0.0",
+  "api_version": "1.0",
+  "kind": "bundle",
+  "entrypoint": "plugin:register",
+  "gx_compat": ">=3.0,<4.0",
+  "dependencies": [
+    {
+      "id": "org.gx.glycosidase-stability",
+      "version": "1.1.0"
+    },
+    {
+      "id": "org.gx.glycosidase-activity",
+      "version": "1.1.0"
+    },
+    {
+      "id": "org.gx.enzyme-ezhit",
+      "version": "1.0.0"
+    },
+    {
+      "id": "org.gx.enzyme-thermal",
+      "version": "1.0.0"
+    }
+  ],
+  "labels": {
+    "gx_capability_collections": "trehalase_design",
+    "gx_catalog_aliases": "food trehalase,yeast neutral trehalase,海藻糖水解,酵母中性海藻糖酶",
+    "gx_capability_tags": "enzyme_mining,trehalase_design,enzyme_stability,enzyme_activity"
+  },
+  "extensions": [
+    {
+      "id": "glycosidase-yeast-shortlist",
+      "contract": "capability",
+      "version": "1.0"
+    },
+    {
+      "id": "glycosidase-yeast-shortlist-binding",
+      "contract": "goal_method",
+      "version": "1.0"
+    },
+    {
+      "id": "trehalase-parent-prepare",
+      "contract": "capability",
+      "version": "1.0"
+    },
+    {
+      "id": "trehalase-parent-prepare-binding",
+      "contract": "goal_method",
+      "version": "1.0"
+    },
+    {
+      "id": "trehalase-variant-proposal",
+      "contract": "capability",
+      "version": "1.0"
+    },
+    {
+      "id": "trehalase-variant-proposal-binding",
+      "contract": "goal_method",
+      "version": "1.0"
+    },
+    {
+      "id": "trehalase-assay-materials",
+      "contract": "capability",
+      "version": "1.0"
+    },
+    {
+      "id": "trehalase-assay-materials-binding",
+      "contract": "goal_method",
+      "version": "1.0"
+    }
+  ],
+  "description": "Connect the full reaction ranking to parent selection, two prospective single-substitution strategies and paired assay inputs for neutral food-yeast trehalase."
+}

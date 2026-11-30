@@ -1,0 +1,71 @@
+{
+  "author_source": "https://github.com/SizheQiu/DLTKcat/tree/42fb1d0112137810acc1b68ab20f3be11a4718ee",
+  "author_entry": "code/predict.py with --has_label False, unmodified files, CPU, param_2.pkl; temp features scaled independently from 273.15..373.15 K. One batch per parent/temperature.",
+  "weight_sha256": "3df0cbeaa901be19aa97ce4bb00f4f8612f1d54b634e152e08657e79ba79b03d",
+  "inputs": "GX registered full sequence and ChEBI stereochemical SMILES for each parent; no experimental kinetic target consumed.",
+  "scores": {
+    "P26208": {
+      "60": {
+        "WT": 1.2082970142364502,
+        "A17S": 1.2261912822723389,
+        "S39T": 1.080973744392395,
+        "T105V": 1.2718592882156372,
+        "N153Y": 1.1999694108963013,
+        "G168W": 1.2281607389450073,
+        "A246W": 1.2640966176986694
+      },
+      "40": {
+        "WT": 1.0545198917388916,
+        "A17S": 1.0670660734176636,
+        "S39T": 0.9504621028900146,
+        "T105V": 1.1007076501846313,
+        "N153Y": 1.0413272380828857,
+        "G168W": 1.0601282119750977,
+        "A246W": 1.090553879737854
+      }
+    },
+    "Q72LF2": {
+      "70": {
+        "WT": 2.50989031791687,
+        "G25A": 3.0129029750823975,
+        "L27V": 1.96760892868042,
+        "L45I": 2.5859129428863525
+      },
+      "40": {
+        "WT": 2.077815055847168,
+        "G25A": 2.5452511310577393,
+        "L27V": 1.4284155368804932,
+        "L45I": 2.1350646018981934
+      }
+    }
+  },
+  "score_units": "log10(kcat / s^-1)",
+  "initial_discrepancy": {
+    "cause": "The original batch_pad function adds 1 to compound and protein token IDs to reserve 0 for padding. The first wrapper omitted these offsets.",
+    "initial_wrapper_wt_s^-1": {
+      "P26208_60C": 4.959822800934142,
+      "Q72LF2_70C": 1213.0335007988863
+    },
+    "corrected_author_wt_s^-1": {
+      "P26208_60C": 16.154629951566005,
+      "Q72LF2_70C": 323.5119429166988
+    }
+  },
+  "corrected_parity": {
+    "P26208": {
+      "n_verified": 7,
+      "temperature_c": 60,
+      "max_absolute_difference_s^-1": 0.0,
+      "max_absolute_difference_log10": 0.0,
+      "40C_max_absolute_difference_s^-1": 0.0
+    },
+    "Q72LF2": {
+      "n_verified": 4,
+      "temperature_c": 70,
+      "max_absolute_difference_s^-1": 0.0,
+      "max_absolute_difference_log10": 0.0,
+      "40C_max_absolute_difference_s^-1": 0.0
+    }
+  },
+  "temperature_probe": "Only temperature changed from the respective target to 40 C. Both native runs used exactly the same variant sequences and chemical SMILES; the methods use no pH or elapsed time inputs."
+}

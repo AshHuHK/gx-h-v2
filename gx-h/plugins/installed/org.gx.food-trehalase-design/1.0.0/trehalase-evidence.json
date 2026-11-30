@@ -1,0 +1,37 @@
+{
+  "schema": "gx.yeast_trehalase_literature/1",
+  "reference": "swissprot-2026_03-tax559292",
+  "taxid": 559292,
+  "rhea_id": 32676,
+  "entries": {
+    "P48016": {
+      "gene": "ATH1",
+      "sequence_sha256": "aa75d1f45e4bed990b303bf30562dafefbfc0536c58b36fca319905ee9d0c411",
+      "enzyme_class": "acid_trehalase",
+      "preparation": "purified_protein",
+      "summary": "Alizadeh and Klionsky purified yeast vacuolar acid trehalase and identified Ath1p by peptide sequence and immunodetection. This is direct evidence for the acid isoenzyme.",
+      "source": "https://doi.org/10.1016/0014-5793(96)00751-X",
+      "locator": "Author abstract, purification and identification of the ATH1 gene product."
+    },
+    "P32356": {
+      "gene": "NTH1",
+      "sequence_sha256": "2a7c15974d2c490d8e7f2b6c8f03c389a6ab330535f65de5fd1c85336b4a3c9b",
+      "enzyme_class": "cytosolic_neutral_trehalase",
+      "preparation": "purified_protein",
+      "summary": "Plank et al. measured glucose release from trehalose with purified recombinant Nth1. Phosphorylation and 14-3-3 binding affect activity. This identifies the active protein; the experiment does not establish the exact sequence of the yeast donor or continuous activity at the target temperature.",
+      "source": "https://pmc.ncbi.nlm.nih.gov/articles/PMC7124472/",
+      "locator": "Figure 9 and trehalase activity assay methods.",
+      "additional_source": "https://doi.org/10.1073/pnas.1714491114"
+    },
+    "P35172": {
+      "gene": "NTH2",
+      "sequence_sha256": "f97799f685260c58568413822738249aa67a2efbae3d13ac4eeb23f3a2370207",
+      "enzyme_class": "cytosolic_neutral_trehalase",
+      "preparation": "gene_linked_cellular_evidence",
+      "summary": "Jules et al. report a functional cytosolic trehalase encoded by NTH2 and its contribution to endogenous trehalose mobilization. Chen et al. also observe gene-dependent phenotypes. These observations support Nth2 as a candidate. This evidence set lacks a directly assayed, purified Nth2 preparation with specified provenance.",
+      "source": "https://doi.org/10.1128/AEM.00557-07",
+      "locator": "Jules et al., author abstract, functional NTH2 assignment and trehalose mobilization.",
+      "additional_source": "https://doi.org/10.1093/g3journal/jkae215"
+    }
+  }
+}

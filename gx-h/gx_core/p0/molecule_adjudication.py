@@ -1,5 +1,6 @@
 """Read-only, run-local adjudication of repeated evaluations from sealed GX Jobs."""
 from collections import Counter, defaultdict
+import hashlib
 import json
 import re
 
@@ -195,6 +196,7 @@ def report(conn, run_id, *, include_members=True):
     generated, structures, parents = defaultdict(list), defaultdict(set), {}
     generation_passes = defaultdict(list)
     rows, pending_jobs = [], []
+    seen_evaluations = set()
     for job, capability, status, created in jobs:
         if status != "SUCCEEDED" and not manifest.read_manifest(conn, job, missing_ok=True):
             pending_jobs.append((job, "unbound"))
@@ -215,7 +217,7 @@ def report(conn, run_id, *, include_members=True):
             doc = document(output)
             parent_members = defaultdict(list)
             parents[output["artifact_ref"]] = parent_members
-            for key, cand in _candidates(doc):
+            for index, (key, cand) in enumerate(_candidates(doc)):
                 for member, digest, eid in _member_pairs(key, cand):
                     parent_members[key].append((member, digest, eid))
                     structures[digest].add(key)
@@ -239,8 +241,21 @@ def report(conn, run_id, *, include_members=True):
                 if stage == "stage1" and verdict == "PROMOTABLE":
                     verdict = "STAGE1_PASSED"
                 verdicts = cand.get("verdicts") or {}
-                rows.append({"canonical_entity_key": key, "evaluation_id": cand.get("evaluation_id")
-                             or line.get("evaluation_id") or job + ":" + str(cand.get("candidate_id")),
+                member_id = line.get("member_id") or cand.get("member_id") or cand.get("candidate_id") or f"cand-{index:03d}"
+                evaluation_id = cand.get("evaluation_id") or line.get("evaluation_id")
+                if isinstance(evaluation_id, str) and evaluation_id.strip():
+                    evaluation_id = evaluation_id.strip()
+                else:
+                    identity = [job, key, member_id, struct.get("sha256") or "",
+                                spec.get("sha256") or "", criterion.get("sha256") or ""]
+                    encoded = json.dumps(identity, separators=(",", ":")).encode("utf-8")
+                    evaluation_id = "eval_" + hashlib.sha256(encoded).hexdigest()[:20]
+                if evaluation_id in seen_evaluations:
+                    if str(admitted["capability"]["version"]) == "4":
+                        raise SchemaInvalid("Duplicate evaluation ID in a version 4 Job")
+                    evaluation_id = f"{evaluation_id}:{job}:{index}"
+                seen_evaluations.add(evaluation_id)
+                rows.append({"canonical_entity_key": key, "evaluation_id": evaluation_id,
                              "job_id": job, "stage": stage, "disposition": verdict,
                              "overall_verdict": overall, "capability": capability,
                              "capability_version": str(admitted["capability"]["version"]),
@@ -251,7 +266,7 @@ def report(conn, run_id, *, include_members=True):
                              "geometry_verdict": verdicts.get("geometry_verdict"),
                              "site_contact_verdict": verdicts.get("site_contact_verdict"),
                              "pose_preservation_verdict": verdicts.get("pose_preservation_verdict"),
-                             "member_id": line.get("member_id"), "conformer_structure_sha256": struct.get("sha256"),
+                             "member_id": member_id, "conformer_structure_sha256": struct.get("sha256"),
                              "evaluation_criteria_artifact_ref": criterion.get("artifact_ref"),
                              "evaluation_criteria_sha256": criterion.get("sha256"),
                              "target_spec_sha256": spec.get("sha256"), "parent_cohort_sha256": cohort.get("sha256"),

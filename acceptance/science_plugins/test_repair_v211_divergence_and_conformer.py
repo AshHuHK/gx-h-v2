@@ -3,12 +3,13 @@ from __future__ import annotations
 
 import copy
 import hashlib
-import importlib.util
+import runpy
 import json
 from pathlib import Path
 import sqlite3
 import tempfile
 import unittest
+from types import SimpleNamespace
 
 from acceptance.science_plugins import test_repair_v21_gate11_and_bundle as fixture
 from acceptance.science_plugins import test_repair_v21_plugins_v3 as v3
@@ -30,10 +31,8 @@ STAGES = (
 
 def load_plugin(name, script):
     path = PLUGINS / name / "1.2.1" / "job-scripts" / script
-    spec = importlib.util.spec_from_file_location(path.stem, path)
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module
+    # Direct source execution avoids writing bytecode into the immutable plugin directory.
+    return SimpleNamespace(**runpy.run_path(str(path)))
 
 
 class AdjudicationRun(fixture.V21RunBuilder):
@@ -279,7 +278,7 @@ class DivergenceAndConformerTests(unittest.TestCase):
                 self.assertEqual(len(production_rows), 3)
                 for job_id, reported in production_rows.items():
                     independent = audit_rows[job_id]
-                    for field in ("capability", "capability_version", "conformer_structure_sha256", "disposition"):
+                    for field in ("evaluation_id", "capability", "capability_version", "conformer_structure_sha256", "disposition"):
                         self.assertEqual(reported[field], independent[field], field)
                     for verdict in ("geometry_verdict", "pose_preservation_verdict", "site_contact_verdict"):
                         self.assertEqual(reported[verdict], independent["verdicts"][verdict], verdict)

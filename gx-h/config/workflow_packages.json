@@ -246,11 +246,11 @@
     },
     {
       "path": "org.gx.macrocycle-stage1-filter/1.2.1",
-      "sha256": "1698c5ccdb408148b451e1b46ee9c00bdd627fa367c9222ccba4838a91d3af82"
+      "sha256": "ddd7706ecb3d147a4a91fef948c5c0463e4cf051e544869ba12abc482dc5bbc6"
     },
     {
       "path": "org.gx.macrocycle-cofold-eval/1.2.1",
-      "sha256": "1db54c50730cf0008b996d00558069e8c7ef7d6f3fffb953f9a7429c2140ae63"
+      "sha256": "a7025dbe5a0ee6e1ee0faed09b3639f0b209d796f57906c49a51118347d0a0f0"
     },
     {
       "path": "org.gx.macrocycle-boltzgen/1.2.1",

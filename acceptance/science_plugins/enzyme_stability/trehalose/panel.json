@@ -1,0 +1,26 @@
+{
+  "schema": "gx.glycosidase_stability_panel/1",
+  "parent_id": "Q72LF2",
+  "chain": "A",
+  "sequence_sha256": "9c2ac69a59b442aa7fadbc340445697847c19d95dd3caad6033ab3d0e78c0f5c",
+  "variants": [
+    {
+      "id": "G25A",
+      "position": 25,
+      "wild_type": "G",
+      "mutant": "A"
+    },
+    {
+      "id": "L27V",
+      "position": 27,
+      "wild_type": "L",
+      "mutant": "V"
+    },
+    {
+      "id": "L45I",
+      "position": 45,
+      "wild_type": "L",
+      "mutant": "I"
+    }
+  ]
+}

@@ -1,0 +1,12 @@
+{
+  "question": "For the three supplied single substitutions on the Thermus thermophilus HB27 GH13 α-glucosidase Q72LF2, compare the SA-MPNN and ThermoMPNN stability predictions on the supplied AlphaFold structure. Is there evidence that any of these variants hydrolyses trehalose at 70 °C and pH 7.0 with sustained catalysis through 30 min? Also distinguish catalytic turnover during the run from residual activity measured after a 30-min preincubation. The panel contains the first three N-to-C substitutions from the naturally occurring TC11 homolog (G25A, L27V and L45I), selected before scoring. The supplied backbone is AF-Q72LF2-F1-model_v6, chain A.",
+  "acceptance": [
+    "Run each native scorer on the identical panel then structure. Run the comparator on the two fresh report.json outputs followed by the separate measurements attachment. The fourth attachment is the archived wild-type thermal report for your interpretation. Read and cite each of the three named report outputs plus the original wild-type evidence before closing.",
+    "Report the parent and structure provenance, variant count, each model's units and preferred score direction, best-ranked variant, native scores and rank agreement. Give the number of paired mutant measurements and the empirical rank statistics when defined. Preserve panel selection and any uncertainty from a predicted backbone.",
+    "Distinguish the published wild-type assay and its conditions from evidence for the three variants. Give a decision on which claims are supported at the target temperature and duration, and which within-parent paired measurements would inform a later supervised model."
+  ],
+  "stop_when": [
+    "Record an evidenced decision after both predictions, comparison and wild-type evidence have reached the Lead. If an input or method fails, preserve the actual error and any delivered evidence."
+  ],
+  "effort": "quick"
+}

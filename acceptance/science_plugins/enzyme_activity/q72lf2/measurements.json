@@ -1,0 +1,7 @@
+{
+  "schema": "gx.glycosidase_activity_measurements/1",
+  "parent_id": "Q72LF2",
+  "panel_sha256": "d1e0d607d3ede0e3d365bddd4b8fd123a294e93e63274a0deb46ad4050fad2a9",
+  "assay_sha256": "12f32acc1b5150ca6ee780e37675c25f1f7b6495bc4bc153a13b463a59873c83",
+  "cohorts": []
+}

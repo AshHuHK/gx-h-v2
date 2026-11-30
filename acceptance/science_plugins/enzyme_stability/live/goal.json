@@ -1,0 +1,25 @@
+{
+  "project": "glycosidase-stability-comparison",
+  "budget_profile": "oauth_research",
+  "evidence_policy": "gx.evidence/6.2.4",
+  "capability_collections": [
+    "enzyme_stability"
+  ],
+  "input_files": [
+    {
+      "role": "panel",
+      "path": "../panel/panel.json",
+      "sha256": "0b95694ce88272102ae0bb3b8b94a3d1039bc8d48c35a7027fe5faacfc63c0b6"
+    },
+    {
+      "role": "structure",
+      "path": "../../../../gx-h/var/science-assets/glycosidase-stability/assay-sources/9UPT.pdb",
+      "sha256": "53e66c8a3728a9a0a0d5d78cdedc8abd00ae3f09fbd88817953ec665f907961b"
+    },
+    {
+      "role": "measurements",
+      "path": "../panel/measurements.json",
+      "sha256": "f2201d12607e7bd2e0f7b1cb20c5befdc9fef69b1fe630b9714e0a38134d1888"
+    }
+  ]
+}

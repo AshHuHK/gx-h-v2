@@ -142,9 +142,9 @@ def switch_finding(document: Mapping[str, Any], name: str, scope: str | None) ->
                else f"its value {value!r} is not a real boolean")
         return ApprovalRequired(f"switch {name!r} is off: {why}", details={"switch": name})
     declared = spec.get("scope")
-    if declared is not None and scope is not None and scope != declared:
+    if not config.scope_permitted(declared, scope):
         return ApprovalRequired(
-            f"switch {name!r} is limited to scope {declared!r}, requested {scope!r}",
+            f"switch {name!r} is limited to scope {config.scope_text(declared)}, requested {scope!r}",
             details={"switch": name, "declared_scope": declared, "requested_scope": scope},
         )
     return None

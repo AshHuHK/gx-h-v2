@@ -1,0 +1,61 @@
+{
+  "manifest": {
+    "capability_id": "glycosidase-stability-compare",
+    "version": "2",
+    "kind": "SCIENTIFIC_TOOL",
+    "env_id": "control-plane-python",
+    "entry": {
+      "argv_template": [
+        "{env.python}", "-I", "-B", "{entry_script}",
+        "--scores-a", "{in.scores_a}", "--scores-b", "{in.scores_b}",
+        "--measurements", "{in.measurements}", "--out", "{out.dir}"
+      ]
+    },
+    "method_card": {
+      "family": "enzyme_stability",
+      "objective": "Compare SA-MPNN and ThermoMPNN rankings for the same glycosidase parent, structure and prespecified panel. Quantify agreement with individual experimental assays when paired data are available.",
+      "mechanism": "Supply the two named report.json outputs of sa-mpnn-stability@2 and thermompnn-stability@2 in either order, then a gx.glycosidase_stability_measurements/1 JSON artifact. Use empty parameters. The measurement file names parent_id, sequence_sha256, panel_sha256 and cohorts. Empty cohorts allow a model-only comparison. Each cohort has id, endpoint, unit, source, conditions, selection and measurements. Each measurement has variant_id, status (measured, unmeasured or ineligible), a source locator and either a reported variant-minus-parent delta or paired parent_value and variant_value. Use distinct cohorts for different assays, constructs, conditions or units.",
+      "estimator": "Report tied-rank Spearman rho for model agreement on the full panel and for each model against paired changes on the identical observed subset in each assay. Higher Tm and higher target_temperature_activity are desirable by default. Supply desirable_direction as higher or lower for other endpoints. Rho is null for fewer than two observations or a constant rank. The report retains original units, values, variant identities, missing pairs and denominators.",
+      "training_data_lineage": "Deterministic statistical comparison of supplied scores and assay data. Authors' selection of reported variants and possible overlap with predictor training data limit retrospective evaluation."
+    },
+    "source": {
+      "path": "{harness}/plugins/installed/org.gx.glycosidase-stability/1.1.0/job-scripts/compare.py",
+      "sha256": "7f1c477b7ab6aef91bc897a69eea18aa73879acf8ed05104a26f9eaea9fac1b3"
+    },
+    "licence": "GX release source. Input predictions and published assay data retain their original terms.",
+    "licence_basis": "GX implementation using the Python standard library.",
+    "resources": {"cpu_threads": 1, "memory_mib": 512, "wall_seconds": 120},
+    "weights": [],
+    "required_data": [],
+    "outputs": [
+      {
+        "name": "report.json",
+        "kind": "file:glycosidase_stability_comparison",
+        "required": true,
+        "nature": "analysis",
+        "media_type": "application/json",
+        "source_roles": ["scores_a", "scores_b", "measurements"],
+        "metric_specs": {
+          "n_requested": {
+            "reader": "json/1", "op": "integer/1", "pointer": "/n_requested", "unit": "variants", "places": 0,
+            "scope": {"panel": "/panel_sha256", "parent": "/parent_id"}
+          },
+          "n_common_scored": {
+            "reader": "json/1", "op": "integer/1", "pointer": "/n_common_scored", "unit": "variants", "places": 0,
+            "scope": {"panel": "/panel_sha256", "parent": "/parent_id"}
+          },
+          "n_variants_with_paired_measurement": {
+            "reader": "json/1", "op": "integer/1", "pointer": "/n_variants_with_paired_measurement", "unit": "variants", "places": 0,
+            "scope": {"panel": "/panel_sha256", "parent": "/parent_id"}
+          },
+          "n_cohorts": {
+            "reader": "json/1", "op": "integer/1", "pointer": "/n_cohorts", "unit": "assays", "places": 0,
+            "scope": {"panel": "/panel_sha256", "parent": "/parent_id"}
+          }
+        }
+      }
+    ],
+    "limitations": "Model agreement and empirical agreement address different questions. Each empirical rho is a descriptive within-assay statistic sensitive to sample size, ties and selection. A thermal transition measurement alone cannot quantify catalytic rate at a target temperature."
+  },
+  "entry_script": "job-scripts/compare.py"
+}

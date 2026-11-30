@@ -1,0 +1,211 @@
+{
+  "schema": "gx.glycosidase_activity_review/1",
+  "parent_id": "Q72LF2",
+  "sequence_sha256": "9c2ac69a59b442aa7fadbc340445697847c19d95dd3caad6033ab3d0e78c0f5c",
+  "panel_sha256": "d1e0d607d3ede0e3d365bddd4b8fd123a294e93e63274a0deb46ad4050fad2a9",
+  "assay_sha256": "12f32acc1b5150ca6ee780e37675c25f1f7b6495bc4bc153a13b463a59873c83",
+  "substrate_id": "CHEBI:16551",
+  "substrate_name": "alpha,alpha-trehalose",
+  "temperature_c": 70,
+  "ph": 7,
+  "duration_minutes": 30,
+  "n_variants": 3,
+  "n_observed_variants": 0,
+  "n_cohorts": 0,
+  "conditioned_on_by_method": {
+    "catapro-activity@1": [],
+    "catpred-activity@1": [],
+    "dltkcat-activity@1": [
+      "temperature_c"
+    ]
+  },
+  "method_notes": {
+    "catapro-activity@1": {
+      "estimator": "10 raised to the mean of the ten native fold log10 predictions per endpoint.",
+      "efficiency_head": "Direct CataPro activity head in s^-1 mM^-1.",
+      "training_overlap": "The parent sequence and trehalose kcat 343 s^-1 occur in CataPro training data. Use that WT measurement as a known overlap. None of the three reference panel substitutions matched the training sequences. The training substrate notation omits stereochemistry.",
+      "conditioning": "Protein sequence and substrate SMILES only."
+    },
+    "catpred-activity@1": {
+      "kcat_over_Km_estimator": "Ratio of the two linear ensemble point estimates: published kcat_max and Km_mean targets. Derived proxy for efficiency across aggregated records.",
+      "native_uncertainty_scale": "Individual-construct log10 kinetic parameter standard deviations from the author MVE postprocessing. Pairwise and ratio intervals unavailable.",
+      "training_overlap": "Production training includes this WT with a stereochemically unspecified trehalose representation: kcat 343 s^-1 and Km 4.9 mM. No exact sequence hit for any of the three reference-panel variants."
+    },
+    "dltkcat-activity@1": {
+      "estimator": "10 raised to the native log10 turnover-number prediction, in s^-1.",
+      "training_overlap": "The wild-type sequence, trehalose and the 70 \u00b0C kcat of 343 s^-1 occur in both the released train and test tables. The three reference-panel substitutions have no exact training sequence match.",
+      "conditioning": "The native model receives sequence, substrate graph, chiral Morgan fingerprint, and min-max scaled kelvin and inverse kelvin."
+    }
+  },
+  "units": {
+    "kcat": "s^-1",
+    "Km": "mM",
+    "kcat_over_Km": "mM^-1 s^-1"
+  },
+  "wt_predictions": {
+    "catapro-activity@1": {
+      "kcat": 41.81803673919689,
+      "Km": 0.09620295025164421,
+      "kcat_over_Km": 118.25440454403181
+    },
+    "catpred-activity@1": {
+      "kcat": 91.20265937898105,
+      "Km": 17.161305998996493,
+      "kcat_over_Km": 5.314435823492345
+    },
+    "dltkcat-activity@1": {
+      "kcat": 323.5119429166988
+    }
+  },
+  "model_rank_agreement": {
+    "kcat": [
+      {
+        "methods": [
+          "catapro-activity@1",
+          "catpred-activity@1"
+        ],
+        "n": 3,
+        "rho": 0.5
+      },
+      {
+        "methods": [
+          "catapro-activity@1",
+          "dltkcat-activity@1"
+        ],
+        "n": 3,
+        "rho": -0.5
+      },
+      {
+        "methods": [
+          "catpred-activity@1",
+          "dltkcat-activity@1"
+        ],
+        "n": 3,
+        "rho": 0.5
+      }
+    ],
+    "Km": [
+      {
+        "methods": [
+          "catapro-activity@1",
+          "catpred-activity@1"
+        ],
+        "n": 3,
+        "rho": 0.5
+      }
+    ],
+    "kcat_over_Km": [
+      {
+        "methods": [
+          "catapro-activity@1",
+          "catpred-activity@1"
+        ],
+        "n": 3,
+        "rho": -0.5
+      }
+    ]
+  },
+  "endpoints_by_method": {
+    "catapro-activity@1": [
+      "kcat",
+      "Km",
+      "kcat_over_Km"
+    ],
+    "catpred-activity@1": [
+      "kcat",
+      "Km",
+      "kcat_over_Km"
+    ],
+    "dltkcat-activity@1": [
+      "kcat"
+    ]
+  },
+  "structure_sha256": "5a011f40df3d397f81fb776902345b0b4e687d27a543596029bb6950d5c90238",
+  "rows": [
+    {
+      "id": "G25A",
+      "position": 25,
+      "wild_type": "G",
+      "mutant": "A",
+      "stability_ddg": {
+        "sa-mpnn-stability@1": 1.9997258186340332,
+        "thermompnn-stability@1": 2.3575592041015625
+      },
+      "activity_log2_ratio_to_wt": {
+        "catapro-activity@1": {
+          "kcat": -0.2129863694546259,
+          "Km": 0.052601302724348376,
+          "kcat_over_Km": -0.19133204109828394
+        },
+        "catpred-activity@1": {
+          "kcat": -0.004750772550790927,
+          "Km": -0.01974180532840286,
+          "kcat_over_Km": 0.014991032777613267
+        },
+        "dltkcat-activity@1": {
+          "kcat": 1.6709718779221099
+        }
+      },
+      "point_estimate_pattern": "mixed_or_tied"
+    },
+    {
+      "id": "L27V",
+      "position": 27,
+      "wild_type": "L",
+      "mutant": "V",
+      "stability_ddg": {
+        "sa-mpnn-stability@1": 1.7097210884094238,
+        "thermompnn-stability@1": 1.639093041419983
+      },
+      "activity_log2_ratio_to_wt": {
+        "catapro-activity@1": {
+          "kcat": -0.03909793886379287,
+          "Km": -0.010592333398109055,
+          "kcat_over_Km": -0.021457118021651844
+        },
+        "catpred-activity@1": {
+          "kcat": -0.04474478672907445,
+          "Km": -0.030233454804139193,
+          "kcat_over_Km": -0.014511331924933923
+        },
+        "dltkcat-activity@1": {
+          "kcat": -1.8014197822391145
+        }
+      },
+      "point_estimate_pattern": "concordant_unfavorable"
+    },
+    {
+      "id": "L45I",
+      "position": 45,
+      "wild_type": "L",
+      "mutant": "I",
+      "stability_ddg": {
+        "sa-mpnn-stability@1": 0.07546985149383545,
+        "thermompnn-stability@1": -0.14038991928100586
+      },
+      "activity_log2_ratio_to_wt": {
+        "catapro-activity@1": {
+          "kcat": 0.02145909804509305,
+          "Km": 0.002382364203792342,
+          "kcat_over_Km": 0.02978588862240894
+        },
+        "catpred-activity@1": {
+          "kcat": 0.0018314251145676863,
+          "Km": -0.004838437588492894,
+          "kcat_over_Km": 0.006669862703061025
+        },
+        "dltkcat-activity@1": {
+          "kcat": 0.25254169373320856
+        }
+      },
+      "point_estimate_pattern": "mixed_or_tied"
+    }
+  ],
+  "cohorts": [],
+  "interpretation": [
+    "All kinetic directions describe numerical shifts in each parameter. At a fixed substrate, larger kcat and kcat/Km favor turnover and low-substrate efficiency. Km alone cannot determine activity.",
+    "Concordant favorable means both folding estimates are negative and all three turnover estimates and both efficiency estimates reach or exceed their own WT predictions. Concordant unfavorable requires both folding estimates to be positive and all five functional estimates to decrease. Other patterns are mixed or tied.",
+    "Signs describe point estimates, including changes arbitrarily close to zero. Effect-size calibration for a predictive pass threshold and the performance at the end of the requested duration remain unknown.",
+    "Direction accuracy compares increase, ties and decrease against matched WT. The baseline always predicts WT. Reported assay selections, uncertainty, possible training overlap and small cohorts limit retrospective comparisons."
+  ]
+}

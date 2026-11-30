@@ -1,0 +1,12 @@
+{
+  "question": "Do CataPro, CatPred and temperature-aware DLTKcat recover within-parent changes for the six published single substitutions of β-glucosidase AtBgl1A (P26208) on laminaribiose? Combine those predictions and the supplied same-panel folding stability comparison to decide which variants the calculations would advance. Evaluate that judgment against the separately supplied published measurements obtained at 60 °C, pH 5.5. Explain what the evidence supports for catalysis through 30 minutes at 70 °C.",
+  "acceptance": [
+    "Run CataPro, CatPred and DLTKcat independently on the identical unlabeled panel followed by the assay. Each must score the parent and requested substitutions on the original substrate. Run the review with five inputs in order: the fresh CataPro, CatPred and DLTKcat report.json outputs, the supplied same-panel stability comparison and the separate paired kinetic measurements. Explicitly bind the three upstream Jobs' declared report.json outputs. Read each of the four complete report.json artifacts and cite all four in your closing decision.",
+    "Summarize each method’s within-parent activity change on comparable endpoints and the model’s temperature, pH and duration inputs. Identify candidates with a computational basis for retaining the original reaction and folding stability, or record uncertainty. Keep each endpoint, unit, comparator and experimental denominator visible. Empirical overlap and jointly uncertain predictions affect screening confidence.",
+    "For each measured kinetic endpoint, report paired counts and comparison statistics when available, including ties and unmeasured variants. Give an example showing how at least one mutant compares with the parent. Preserve the limits of a small retrospective benchmark. Check documented training occurrence of this enzyme, substrate and reported kinetic values for each model before interpreting model accuracy."
+  ],
+  "stop_when": [
+    "Close once the three model outputs, their joint review and any condition-matched observed evidence support a scientific decision. If an inference fails, preserve the actual failure and keep missing results explicit."
+  ],
+  "effort": "quick"
+}

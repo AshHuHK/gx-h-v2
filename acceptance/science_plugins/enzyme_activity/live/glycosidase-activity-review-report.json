@@ -1,0 +1,535 @@
+{
+  "schema": "gx.glycosidase_activity_review/1",
+  "parent_id": "P26208",
+  "sequence_sha256": "211afd2fc823534049b9a74f06ee2fcd1c2238d520f5e801d11f5e865dd2bca7",
+  "panel_sha256": "0b95694ce88272102ae0bb3b8b94a3d1039bc8d48c35a7027fe5faacfc63c0b6",
+  "assay_sha256": "9539a21b70acdaf3d5d525a2119dc8aa88851a5496c71f0d23b48d2c489e52ce",
+  "substrate_id": "CHEBI:18411",
+  "substrate_name": "laminaribiose",
+  "temperature_c": 60,
+  "ph": 5.5,
+  "duration_minutes": 5,
+  "n_variants": 6,
+  "n_observed_variants": 3,
+  "n_cohorts": 3,
+  "conditioned_on_by_method": {
+    "catapro-activity@1": [],
+    "catpred-activity@1": [],
+    "dltkcat-activity@1": [
+      "temperature_c"
+    ]
+  },
+  "method_notes": {
+    "catapro-activity@1": {
+      "estimator": "10 raised to the mean of the ten native fold log10 predictions per endpoint.",
+      "efficiency_head": "Direct CataPro activity head in s^-1 mM^-1.",
+      "training_overlap": "No exact P26208 parent or one of the six published panel variant sequences in the three released training CSVs. Homolog and study overlap have not been excluded.",
+      "conditioning": "Protein sequence and substrate SMILES only."
+    },
+    "catpred-activity@1": {
+      "kcat_over_Km_estimator": "Ratio of the two linear ensemble point estimates: published kcat_max and Km_mean targets. Derived proxy for efficiency across aggregated records.",
+      "native_uncertainty_scale": "Individual-construct log10 kinetic parameter standard deviations from the author MVE postprocessing. Pairwise and ratio intervals unavailable.",
+      "training_overlap": "No exact P26208 WT or any of the six published variant sequences in the released production kcat and Km tables. Homolog overlap remains unknown."
+    },
+    "dltkcat-activity@1": {
+      "estimator": "10 raised to the native log10 turnover-number prediction, in s^-1.",
+      "training_overlap": "No exact wild-type sequence or any of the six published reference-panel sequences found in the released training CSV. Homolog and study overlap unknown.",
+      "conditioning": "The native model receives sequence, substrate graph, chiral Morgan fingerprint, and min-max scaled kelvin and inverse kelvin."
+    }
+  },
+  "units": {
+    "kcat": "s^-1",
+    "Km": "mM",
+    "kcat_over_Km": "mM^-1 s^-1"
+  },
+  "wt_predictions": {
+    "catapro-activity@1": {
+      "kcat": 52.54584468032822,
+      "Km": 0.18835181790150138,
+      "kcat_over_Km": 72.78035581314415
+    },
+    "catpred-activity@1": {
+      "kcat": 82.4049220660907,
+      "Km": 3.4235046120422337,
+      "kcat_over_Km": 24.070340602501318
+    },
+    "dltkcat-activity@1": {
+      "kcat": 16.154629951566005
+    }
+  },
+  "model_rank_agreement": {
+    "kcat": [
+      {
+        "methods": [
+          "catapro-activity@1",
+          "catpred-activity@1"
+        ],
+        "n": 6,
+        "rho": 0.42857142857142855
+      },
+      {
+        "methods": [
+          "catapro-activity@1",
+          "dltkcat-activity@1"
+        ],
+        "n": 6,
+        "rho": 0.3142857142857143
+      },
+      {
+        "methods": [
+          "catpred-activity@1",
+          "dltkcat-activity@1"
+        ],
+        "n": 6,
+        "rho": 0.7714285714285715
+      }
+    ],
+    "Km": [
+      {
+        "methods": [
+          "catapro-activity@1",
+          "catpred-activity@1"
+        ],
+        "n": 6,
+        "rho": -0.8285714285714286
+      }
+    ],
+    "kcat_over_Km": [
+      {
+        "methods": [
+          "catapro-activity@1",
+          "catpred-activity@1"
+        ],
+        "n": 6,
+        "rho": 0.7142857142857143
+      }
+    ]
+  },
+  "endpoints_by_method": {
+    "catapro-activity@1": [
+      "kcat",
+      "Km",
+      "kcat_over_Km"
+    ],
+    "catpred-activity@1": [
+      "kcat",
+      "Km",
+      "kcat_over_Km"
+    ],
+    "dltkcat-activity@1": [
+      "kcat"
+    ]
+  },
+  "structure_sha256": "53e66c8a3728a9a0a0d5d78cdedc8abd00ae3f09fbd88817953ec665f907961b",
+  "rows": [
+    {
+      "id": "A17S",
+      "position": 17,
+      "wild_type": "A",
+      "mutant": "S",
+      "stability_ddg": {
+        "sa-mpnn-stability@1": 0.8385297060012817,
+        "thermompnn-stability@1": 1.127068281173706
+      },
+      "activity_log2_ratio_to_wt": {
+        "catapro-activity@1": {
+          "kcat": -0.07883819733173336,
+          "Km": 0.021246839532254924,
+          "kcat_over_Km": -0.07984286122552042
+        },
+        "catpred-activity@1": {
+          "kcat": -0.011370953169837605,
+          "Km": -0.020194032033477693,
+          "kcat_over_Km": 0.008823078863640532
+        },
+        "dltkcat-activity@1": {
+          "kcat": 0.05944347172586362
+        }
+      },
+      "point_estimate_pattern": "mixed_or_tied"
+    },
+    {
+      "id": "S39T",
+      "position": 39,
+      "wild_type": "S",
+      "mutant": "T",
+      "stability_ddg": {
+        "sa-mpnn-stability@1": 0.18019092082977295,
+        "thermompnn-stability@1": -0.05475115776062012
+      },
+      "activity_log2_ratio_to_wt": {
+        "catapro-activity@1": {
+          "kcat": -0.02003348116782444,
+          "Km": 0.01975607988378858,
+          "kcat_over_Km": -0.019115146296050156
+        },
+        "catpred-activity@1": {
+          "kcat": -0.08547398602399703,
+          "Km": -0.0004608719932157612,
+          "kcat_over_Km": -0.08501311403078127
+        },
+        "dltkcat-activity@1": {
+          "kcat": -0.4229587472278915
+        }
+      },
+      "point_estimate_pattern": "mixed_or_tied"
+    },
+    {
+      "id": "T105V",
+      "position": 105,
+      "wild_type": "T",
+      "mutant": "V",
+      "stability_ddg": {
+        "sa-mpnn-stability@1": -0.9622637629508972,
+        "thermompnn-stability@1": -0.6338416934013367
+      },
+      "activity_log2_ratio_to_wt": {
+        "catapro-activity@1": {
+          "kcat": 0.12318082228512317,
+          "Km": -0.025302719548085495,
+          "kcat_over_Km": 0.08737526639844617
+        },
+        "catpred-activity@1": {
+          "kcat": 0.04435231548063445,
+          "Km": -0.0002854205332882831,
+          "kcat_over_Km": 0.04463773601392251
+        },
+        "dltkcat-activity@1": {
+          "kcat": 0.21114930370638962
+        }
+      },
+      "point_estimate_pattern": "concordant_favorable"
+    },
+    {
+      "id": "N153Y",
+      "position": 153,
+      "wild_type": "N",
+      "mutant": "Y",
+      "stability_ddg": {
+        "sa-mpnn-stability@1": -0.27087974548339844,
+        "thermompnn-stability@1": 0.21229851245880127
+      },
+      "activity_log2_ratio_to_wt": {
+        "catapro-activity@1": {
+          "kcat": -0.08298238639301747,
+          "Km": -0.03297907242514775,
+          "kcat_over_Km": -0.03627640546086486
+        },
+        "catpred-activity@1": {
+          "kcat": -0.06191264402345631,
+          "Km": 0.01744324249431739,
+          "kcat_over_Km": -0.07935588651777348
+        },
+        "dltkcat-activity@1": {
+          "kcat": -0.027663699498718497
+        }
+      },
+      "point_estimate_pattern": "mixed_or_tied"
+    },
+    {
+      "id": "G168W",
+      "position": 168,
+      "wild_type": "G",
+      "mutant": "W",
+      "stability_ddg": {
+        "sa-mpnn-stability@1": -0.05283743143081665,
+        "thermompnn-stability@1": 0.8721524477005005
+      },
+      "activity_log2_ratio_to_wt": {
+        "catapro-activity@1": {
+          "kcat": 0.143718021416249,
+          "Km": -0.03992539065964129,
+          "kcat_over_Km": 0.12226842748367162
+        },
+        "catpred-activity@1": {
+          "kcat": 0.6575175010804992,
+          "Km": 0.1880777142215424,
+          "kcat_over_Km": 0.46943978685895704
+        },
+        "dltkcat-activity@1": {
+          "kcat": 0.06598586517846439
+        }
+      },
+      "point_estimate_pattern": "mixed_or_tied"
+    },
+    {
+      "id": "A246W",
+      "position": 246,
+      "wild_type": "A",
+      "mutant": "W",
+      "stability_ddg": {
+        "sa-mpnn-stability@1": -0.8614339828491211,
+        "thermompnn-stability@1": -1.647844672203064
+      },
+      "activity_log2_ratio_to_wt": {
+        "catapro-activity@1": {
+          "kcat": -0.08295149802734247,
+          "Km": -0.03283433271163583,
+          "kcat_over_Km": 0.0201000099554296
+        },
+        "catpred-activity@1": {
+          "kcat": 0.08251592876665015,
+          "Km": -0.01659037095642213,
+          "kcat_over_Km": 0.09910629972307206
+        },
+        "dltkcat-activity@1": {
+          "kcat": 0.18536227042472042
+        }
+      },
+      "point_estimate_pattern": "mixed_or_tied"
+    }
+  ],
+  "cohorts": [
+    {
+      "endpoint": "Km",
+      "unit": "mM",
+      "conditions": {
+        "temperature_c": 60,
+        "ph": 5.5,
+        "duration_minutes": 5,
+        "buffer": "0.1 M McIlvaine",
+        "substrate_id": "CHEBI:18411",
+        "duration_meaning": "initial-rate assay incubation",
+        "enzyme_preparation": "purified recombinant AtBgl1A"
+      },
+      "source": "https://doi.org/10.1021/acsomega.5c02381",
+      "locator": "Table 4, laminaribiose, WT plus all three reported single substitutions; Kinetic Parameters section",
+      "selection": "Previously chosen temperature-stabilizing singles in Pitchayatanakorn et al. Three other singles in the frozen panel have no reported kinetics for this substrate.",
+      "wt": 0.55,
+      "variants": {
+        "A17S": 1.2,
+        "S39T": 0.68,
+        "T105V": 0.76
+      },
+      "reported_plus_minus": {
+        "wt": 0.06,
+        "variants": {
+          "A17S": 0.1,
+          "S39T": 0.08,
+          "T105V": 0.1
+        }
+      },
+      "n_paired": 3,
+      "missing_ids": [
+        "N153Y",
+        "G168W",
+        "A246W"
+      ],
+      "observed_log2_ratio_to_wt": {
+        "A17S": 1.1255308820838588,
+        "S39T": 0.3061031277256798,
+        "T105V": 0.4665677999189258
+      },
+      "observed_zero_ids": [],
+      "by_method": {
+        "catapro-activity@1": {
+          "n_paired": 3,
+          "n_direction_correct": 2,
+          "direction_accuracy": 0.6666666666666666,
+          "spearman": {
+            "n": 3,
+            "rho": 0.5
+          },
+          "n_log_errors": 3,
+          "mean_absolute_log2_error": 0.6275005366201688
+        },
+        "catpred-activity@1": {
+          "n_paired": 3,
+          "n_direction_correct": 0,
+          "direction_accuracy": 0.0,
+          "spearman": {
+            "n": 3,
+            "rho": -0.5
+          },
+          "n_log_errors": 3,
+          "mean_absolute_log2_error": 0.6397140447628153
+        }
+      },
+      "wt_baseline": {
+        "n_paired": 3,
+        "n_direction_correct": 0,
+        "direction_accuracy": 0.0,
+        "spearman": {
+          "n": 3,
+          "rho": null,
+          "reason": "constant_ranks"
+        },
+        "n_log_errors": 3,
+        "mean_absolute_log2_error": 0.6327339365761547
+      }
+    },
+    {
+      "endpoint": "kcat",
+      "unit": "s^-1",
+      "conditions": {
+        "temperature_c": 60,
+        "ph": 5.5,
+        "duration_minutes": 5,
+        "buffer": "0.1 M McIlvaine",
+        "substrate_id": "CHEBI:18411",
+        "duration_meaning": "initial-rate assay incubation",
+        "enzyme_preparation": "purified recombinant AtBgl1A"
+      },
+      "source": "https://doi.org/10.1021/acsomega.5c02381",
+      "locator": "Table 4, laminaribiose, WT plus all three reported single substitutions; Kinetic Parameters section",
+      "selection": "Previously chosen temperature-stabilizing singles in Pitchayatanakorn et al. Three other singles in the frozen panel have no reported kinetics for this substrate.",
+      "wt": 152.0,
+      "variants": {
+        "A17S": 147.0,
+        "S39T": 111.0,
+        "T105V": 93.3
+      },
+      "reported_plus_minus": {
+        "wt": 2.0,
+        "variants": {
+          "A17S": 3.0,
+          "S39T": 2.0,
+          "T105V": 2.2
+        }
+      },
+      "n_paired": 3,
+      "missing_ids": [
+        "N153Y",
+        "G168W",
+        "A246W"
+      ],
+      "observed_log2_ratio_to_wt": {
+        "A17S": -0.04825516860722079,
+        "S39T": -0.453511647093479,
+        "T105V": -0.7041223374791885
+      },
+      "observed_zero_ids": [],
+      "by_method": {
+        "catapro-activity@1": {
+          "n_paired": 3,
+          "n_direction_correct": 2,
+          "direction_accuracy": 0.6666666666666666,
+          "spearman": {
+            "n": 3,
+            "rho": -1.0
+          },
+          "n_log_errors": 3,
+          "mean_absolute_log2_error": 0.4304547848048263
+        },
+        "catpred-activity@1": {
+          "n_paired": 3,
+          "n_direction_correct": 2,
+          "direction_accuracy": 0.6666666666666666,
+          "spearman": {
+            "n": 3,
+            "rho": -0.5
+          },
+          "n_log_errors": 3,
+          "mean_absolute_log2_error": 0.3844655098222294
+        },
+        "dltkcat-activity@1": {
+          "n_paired": 3,
+          "n_direction_correct": 1,
+          "direction_accuracy": 0.3333333333333333,
+          "spearman": {
+            "n": 3,
+            "rho": -0.5
+          },
+          "n_log_errors": 3,
+          "mean_absolute_log2_error": 0.35117439379475
+        }
+      },
+      "wt_baseline": {
+        "n_paired": 3,
+        "n_direction_correct": 0,
+        "direction_accuracy": 0.0,
+        "spearman": {
+          "n": 3,
+          "rho": null,
+          "reason": "constant_ranks"
+        },
+        "n_log_errors": 3,
+        "mean_absolute_log2_error": 0.4019630510599628
+      }
+    },
+    {
+      "endpoint": "kcat_over_Km",
+      "unit": "mM^-1 s^-1",
+      "conditions": {
+        "temperature_c": 60,
+        "ph": 5.5,
+        "duration_minutes": 5,
+        "buffer": "0.1 M McIlvaine",
+        "substrate_id": "CHEBI:18411",
+        "duration_meaning": "initial-rate assay incubation",
+        "enzyme_preparation": "purified recombinant AtBgl1A"
+      },
+      "source": "https://doi.org/10.1021/acsomega.5c02381",
+      "locator": "Table 4, laminaribiose, WT plus all three reported single substitutions; Kinetic Parameters section",
+      "selection": "Previously chosen temperature-stabilizing singles in Pitchayatanakorn et al. Three other singles in the frozen panel have no reported kinetics for this substrate.",
+      "wt": 278.0,
+      "variants": {
+        "A17S": 122.0,
+        "S39T": 163.0,
+        "T105V": 122.0
+      },
+      "reported_plus_minus": {
+        "wt": 30.0,
+        "variants": {
+          "A17S": 10.0,
+          "S39T": 18.0,
+          "T105V": 16.0
+        }
+      },
+      "n_paired": 3,
+      "missing_ids": [
+        "N153Y",
+        "G168W",
+        "A246W"
+      ],
+      "observed_log2_ratio_to_wt": {
+        "A17S": -1.18820373516062,
+        "S39T": -0.7702129184924296,
+        "T105V": -1.18820373516062
+      },
+      "observed_zero_ids": [],
+      "by_method": {
+        "catapro-activity@1": {
+          "n_paired": 3,
+          "n_direction_correct": 2,
+          "direction_accuracy": 0.6666666666666666,
+          "spearman": {
+            "n": 3,
+            "rho": 0.0
+          },
+          "n_log_errors": 3,
+          "mean_absolute_log2_error": 1.0450125492301818
+        },
+        "catpred-activity@1": {
+          "n_paired": 3,
+          "n_direction_correct": 1,
+          "direction_accuracy": 0.3333333333333333,
+          "spearman": {
+            "n": 3,
+            "rho": -0.8660254037844387
+          },
+          "n_log_errors": 3,
+          "mean_absolute_log2_error": 1.038356029886817
+        }
+      },
+      "wt_baseline": {
+        "n_paired": 3,
+        "n_direction_correct": 0,
+        "direction_accuracy": 0.0,
+        "spearman": {
+          "n": 3,
+          "rho": null,
+          "reason": "constant_ranks"
+        },
+        "n_log_errors": 3,
+        "mean_absolute_log2_error": 1.04887346293789
+      }
+    }
+  ],
+  "interpretation": [
+    "All kinetic directions describe numerical shifts in each parameter. At a fixed substrate, larger kcat and kcat/Km favor turnover and low-substrate efficiency. Km alone cannot determine activity.",
+    "Concordant favorable means both folding estimates are negative and all three turnover estimates and both efficiency estimates reach or exceed their own WT predictions. Concordant unfavorable requires both folding estimates to be positive and all five functional estimates to decrease. Other patterns are mixed or tied.",
+    "Signs describe point estimates, including changes arbitrarily close to zero. Effect-size calibration for a predictive pass threshold and the performance at the end of the requested duration remain unknown.",
+    "Direction accuracy compares increase, ties and decrease against matched WT. The baseline always predicts WT. Reported assay selections, uncertainty, possible training overlap and small cohorts limit retrospective comparisons."
+  ]
+}

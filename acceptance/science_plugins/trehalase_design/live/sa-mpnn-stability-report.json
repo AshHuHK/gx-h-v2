@@ -1,0 +1,81 @@
+{
+  "parent_id": "P32356",
+  "chain": "A",
+  "sequence_sha256": "2a7c15974d2c490d8e7f2b6c8f03c389a6ab330535f65de5fd1c85336b4a3c9b",
+  "panel_sha256": "e1fbee54bad01c63c6f3bccaded908d3b5c7287347a87dccfca1fc33ca216949",
+  "structure_sha256": "cb55430378a4ec529d2006965cd53e8afea6f3b4242abfeacb341290ce31fb00",
+  "structure_kind": "predicted",
+  "structure_source": "https://alphafold.ebi.ac.uk/files/AF-P32356-F1-model_v6.pdb",
+  "normalized_backbone_sha256": "e1ee227128f48dab70c4493b21913b08459b88b9ed822d161fd23a450e8aba7c",
+  "first_resolved_position": 1,
+  "n_resolved": 751,
+  "schema": "gx.glycosidase_stability_scores/1",
+  "method": "sa-mpnn-stability@2",
+  "unit": "kcal/mol",
+  "direction": "lower_is_more_stable",
+  "n_requested": 6,
+  "n_scored": 6,
+  "metadata": {
+    "estimator": "SA-MPNN v1.0.0 single-substitution folding ddG, mutant minus wild type",
+    "source_revision": "0a2200122905a616c577a0782265772dee78028a",
+    "checkpoint_sha256": "6057efcc166a15d7dcfdd7673da03de75aa6f7a5d5801c70bb235d8e5144e70b",
+    "engine": "author TransferModel.forward, one requested substitution per invocation",
+    "device": "cpu"
+  },
+  "rows": [
+    {
+      "id": "R375K",
+      "position": 375,
+      "wild_type": "R",
+      "mutant": "K",
+      "model_index": 374,
+      "score": 0.035263240337371826,
+      "rank": 4.0
+    },
+    {
+      "id": "D508N",
+      "position": 508,
+      "wild_type": "D",
+      "mutant": "N",
+      "model_index": 507,
+      "score": -0.32165956497192383,
+      "rank": 3.0
+    },
+    {
+      "id": "A530D",
+      "position": 530,
+      "wild_type": "A",
+      "mutant": "D",
+      "model_index": 529,
+      "score": 0.3027206063270569,
+      "rank": 6.0
+    },
+    {
+      "id": "R610E",
+      "position": 610,
+      "wild_type": "R",
+      "mutant": "E",
+      "model_index": 609,
+      "score": -0.7824727296829224,
+      "rank": 2.0
+    },
+    {
+      "id": "K461E",
+      "position": 461,
+      "wild_type": "K",
+      "mutant": "E",
+      "model_index": 460,
+      "score": -0.9215880036354065,
+      "rank": 1.0
+    },
+    {
+      "id": "F388M",
+      "position": 388,
+      "wild_type": "F",
+      "mutant": "M",
+      "model_index": 387,
+      "score": 0.12471461296081543,
+      "rank": 5.0
+    }
+  ]
+}

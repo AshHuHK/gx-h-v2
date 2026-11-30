@@ -1,0 +1,126 @@
+{
+  "parent_id": "P26208",
+  "substrate_id": "CHEBI:18411",
+  "temperature_c": 60,
+  "ph": 5.5,
+  "duration_minutes": 5,
+  "chain": "A",
+  "sequence_sha256": "211afd2fc823534049b9a74f06ee2fcd1c2238d520f5e801d11f5e865dd2bca7",
+  "panel_sha256": "0b95694ce88272102ae0bb3b8b94a3d1039bc8d48c35a7027fe5faacfc63c0b6",
+  "assay_sha256": "9539a21b70acdaf3d5d525a2119dc8aa88851a5496c71f0d23b48d2c489e52ce",
+  "substrate_smiles": "OC[C@H]1O[C@@H](O[C@H]2[C@H](O)[C@@H](CO)OC(O)[C@@H]2O)[C@H](O)[C@@H](O)[C@@H]1O",
+  "substrate_name": "laminaribiose",
+  "substrate_source": "https://www.ebi.ac.uk/chebi/searchId.do?chebiId=CHEBI:18411",
+  "schema": "gx.glycosidase_activity_scores/1",
+  "method": "dltkcat-activity@1",
+  "conditioned_on": [
+    "temperature_c"
+  ],
+  "units": {
+    "kcat": "s^-1"
+  },
+  "n_scored": 6,
+  "rows": [
+    {
+      "id": "WT",
+      "sequence_sha256": "211afd2fc823534049b9a74f06ee2fcd1c2238d520f5e801d11f5e865dd2bca7",
+      "values": {
+        "kcat": 16.154629951566005
+      },
+      "log2_ratio_to_wt": {
+        "kcat": 0.0
+      }
+    },
+    {
+      "id": "A17S",
+      "position": 17,
+      "wild_type": "A",
+      "mutant": "S",
+      "sequence_sha256": "b499c83c2318ba43fae443ab6f516a11a39439352e30cadf9d0276a7942909e3",
+      "values": {
+        "kcat": 16.834153475101875
+      },
+      "log2_ratio_to_wt": {
+        "kcat": 0.05944347172586362
+      }
+    },
+    {
+      "id": "S39T",
+      "position": 39,
+      "wild_type": "S",
+      "mutant": "T",
+      "sequence_sha256": "83e7fffc95050f62f3b9bf0f6164c298d2df273c553f231697c34efaf14b6142",
+      "values": {
+        "kcat": 12.049630911974255
+      },
+      "log2_ratio_to_wt": {
+        "kcat": -0.4229587472278915
+      }
+    },
+    {
+      "id": "T105V",
+      "position": 105,
+      "wild_type": "T",
+      "mutant": "V",
+      "sequence_sha256": "30a156026686dae07c06b3990e816c5b5ce422c79479a457bab135b90ead900a",
+      "values": {
+        "kcat": 18.700761359272736
+      },
+      "log2_ratio_to_wt": {
+        "kcat": 0.21114930370638962
+      }
+    },
+    {
+      "id": "N153Y",
+      "position": 153,
+      "wild_type": "N",
+      "mutant": "Y",
+      "sequence_sha256": "8de712504c199b70bc24190a4cb601d82b83a8189b86461a1d53f58982b258c1",
+      "values": {
+        "kcat": 15.847815660027104
+      },
+      "log2_ratio_to_wt": {
+        "kcat": -0.027663699498718497
+      }
+    },
+    {
+      "id": "G168W",
+      "position": 168,
+      "wild_type": "G",
+      "mutant": "W",
+      "sequence_sha256": "b51104aafb1978ab5b6e5888020fdfe7075c53477d7c7e6a8887597ea5cb425f",
+      "values": {
+        "kcat": 16.910667051523887
+      },
+      "log2_ratio_to_wt": {
+        "kcat": 0.06598586517846439
+      }
+    },
+    {
+      "id": "A246W",
+      "position": 246,
+      "wild_type": "A",
+      "mutant": "W",
+      "sequence_sha256": "44625f6608982407c30b74f14a352bc4cbfaec4bb028fe961c4e9b8469f387b9",
+      "values": {
+        "kcat": 18.36946964353047
+      },
+      "log2_ratio_to_wt": {
+        "kcat": 0.18536227042472042
+      }
+    }
+  ],
+  "metadata": {
+    "source_commit": "42fb1d0112137810acc1b68ab20f3be11a4718ee",
+    "checkpoint": "model_latentdim=40_outlayer=4_rmsetest=0.8854_rmsedev=0.908.pth",
+    "device": "cpu",
+    "estimator": "10 raised to the native log10 turnover-number prediction, in s^-1.",
+    "temperature_training_range_c": [
+      0,
+      100
+    ],
+    "temperature_extrapolation": false,
+    "conditioning": "The native model receives sequence, substrate graph, chiral Morgan fingerprint, and min-max scaled kelvin and inverse kelvin.",
+    "training_overlap": "No exact wild-type sequence or any of the six published reference-panel sequences found in the released training CSV. Homolog and study overlap unknown."
+  }
+}

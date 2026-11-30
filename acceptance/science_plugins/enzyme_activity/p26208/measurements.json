@@ -1,0 +1,98 @@
+{
+  "schema": "gx.glycosidase_activity_measurements/1",
+  "parent_id": "P26208",
+  "panel_sha256": "0b95694ce88272102ae0bb3b8b94a3d1039bc8d48c35a7027fe5faacfc63c0b6",
+  "assay_sha256": "9539a21b70acdaf3d5d525a2119dc8aa88851a5496c71f0d23b48d2c489e52ce",
+  "cohorts": [
+    {
+      "endpoint": "Km",
+      "unit": "mM",
+      "conditions": {
+        "temperature_c": 60,
+        "ph": 5.5,
+        "duration_minutes": 5,
+        "buffer": "0.1 M McIlvaine",
+        "substrate_id": "CHEBI:18411",
+        "duration_meaning": "initial-rate assay incubation",
+        "enzyme_preparation": "purified recombinant AtBgl1A"
+      },
+      "source": "https://doi.org/10.1021/acsomega.5c02381",
+      "locator": "Table 4, laminaribiose, WT plus all three reported single substitutions; Kinetic Parameters section",
+      "selection": "Previously chosen temperature-stabilizing singles in Pitchayatanakorn et al. Three other singles in the frozen panel have no reported kinetics for this substrate.",
+      "wt": 0.55,
+      "variants": {
+        "A17S": 1.2,
+        "S39T": 0.68,
+        "T105V": 0.76
+      },
+      "reported_plus_minus": {
+        "wt": 0.06,
+        "variants": {
+          "A17S": 0.1,
+          "S39T": 0.08,
+          "T105V": 0.1
+        }
+      }
+    },
+    {
+      "endpoint": "kcat",
+      "unit": "s^-1",
+      "conditions": {
+        "temperature_c": 60,
+        "ph": 5.5,
+        "duration_minutes": 5,
+        "buffer": "0.1 M McIlvaine",
+        "substrate_id": "CHEBI:18411",
+        "duration_meaning": "initial-rate assay incubation",
+        "enzyme_preparation": "purified recombinant AtBgl1A"
+      },
+      "source": "https://doi.org/10.1021/acsomega.5c02381",
+      "locator": "Table 4, laminaribiose, WT plus all three reported single substitutions; Kinetic Parameters section",
+      "selection": "Previously chosen temperature-stabilizing singles in Pitchayatanakorn et al. Three other singles in the frozen panel have no reported kinetics for this substrate.",
+      "wt": 152.0,
+      "variants": {
+        "A17S": 147.0,
+        "S39T": 111.0,
+        "T105V": 93.3
+      },
+      "reported_plus_minus": {
+        "wt": 2.0,
+        "variants": {
+          "A17S": 3.0,
+          "S39T": 2.0,
+          "T105V": 2.2
+        }
+      }
+    },
+    {
+      "endpoint": "kcat_over_Km",
+      "unit": "mM^-1 s^-1",
+      "conditions": {
+        "temperature_c": 60,
+        "ph": 5.5,
+        "duration_minutes": 5,
+        "buffer": "0.1 M McIlvaine",
+        "substrate_id": "CHEBI:18411",
+        "duration_meaning": "initial-rate assay incubation",
+        "enzyme_preparation": "purified recombinant AtBgl1A"
+      },
+      "source": "https://doi.org/10.1021/acsomega.5c02381",
+      "locator": "Table 4, laminaribiose, WT plus all three reported single substitutions; Kinetic Parameters section",
+      "selection": "Previously chosen temperature-stabilizing singles in Pitchayatanakorn et al. Three other singles in the frozen panel have no reported kinetics for this substrate.",
+      "wt": 278.0,
+      "variants": {
+        "A17S": 122.0,
+        "S39T": 163.0,
+        "T105V": 122.0
+      },
+      "reported_plus_minus": {
+        "wt": 30.0,
+        "variants": {
+          "A17S": 10.0,
+          "S39T": 18.0,
+          "T105V": 16.0
+        }
+      }
+    }
+  ]
+}

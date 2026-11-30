@@ -1,0 +1,308 @@
+{
+  "run_id": "gxr_01m8nb6qcb24z34w3c",
+  "jobs": {
+    "catapro-activity@1": {
+      "job_id": "gxj_01m8nb6qqztagpdpz9",
+      "admission_sha256": "cafcb896426cedde9136bfc9a3e62d8415c3041fe684fb4571d81a7866f745f0",
+      "completion_sha256": "8c46f242827538657546eb43433c3ee669972fbf9a4157c6ec342a5076b333bd",
+      "input_hashes": [
+        [
+          "gxa_01m8nb6qcp9n2kg12g",
+          "0b95694ce88272102ae0bb3b8b94a3d1039bc8d48c35a7027fe5faacfc63c0b6"
+        ],
+        [
+          "gxa_01m8nb6qcs1eakgnqn",
+          "9539a21b70acdaf3d5d525a2119dc8aa88851a5496c71f0d23b48d2c489e52ce"
+        ]
+      ],
+      "report": {
+        "artifact_ref": "gxa_01m8nbjddztscxg1y3",
+        "bytes": 4686,
+        "declaration_name": "report.json",
+        "kind": "glycosidase_activity_scores",
+        "nature": "model_prediction",
+        "output_name": "report.json",
+        "runner_sha256": "b4ef3a3883dce3699af28e51b3f1b795e9381a9fc29e30deb0ec1d863e9a2196",
+        "sha256": "b4ef3a3883dce3699af28e51b3f1b795e9381a9fc29e30deb0ec1d863e9a2196",
+        "source_inputs": [
+          {
+            "artifact_ref": "gxa_01m8nb6qcp9n2kg12g",
+            "bytes": 803,
+            "role": "panel",
+            "sha256": "0b95694ce88272102ae0bb3b8b94a3d1039bc8d48c35a7027fe5faacfc63c0b6"
+          },
+          {
+            "artifact_ref": "gxa_01m8nb6qcs1eakgnqn",
+            "bytes": 169,
+            "role": "assay",
+            "sha256": "9539a21b70acdaf3d5d525a2119dc8aa88851a5496c71f0d23b48d2c489e52ce"
+          }
+        ],
+        "validated": false
+      },
+      "readback": {
+        "n_scored": "6 variants"
+      },
+      "author_reference_check": {
+        "n_values": 21,
+        "max_abs_log10_deviation": 5.960464477539062e-07,
+        "tolerance": 0.0001
+      },
+      "status": "SUCCEEDED"
+    },
+    "catpred-activity@1": {
+      "job_id": "gxj_01m8nb6qwrmk78b6sb",
+      "admission_sha256": "d7b501b6d8d266a86e49bdd1e7987bcb272375829826ea4218c0d25e7056c751",
+      "completion_sha256": "9ad9c1ab8a61ac7cbe41ef1d3a0ed6564ca51fd19c7548e7ec328b10027465b5",
+      "input_hashes": [
+        [
+          "gxa_01m8nb6qcp9n2kg12g",
+          "0b95694ce88272102ae0bb3b8b94a3d1039bc8d48c35a7027fe5faacfc63c0b6"
+        ],
+        [
+          "gxa_01m8nb6qcs1eakgnqn",
+          "9539a21b70acdaf3d5d525a2119dc8aa88851a5496c71f0d23b48d2c489e52ce"
+        ]
+      ],
+      "report": {
+        "artifact_ref": "gxa_01m8nb8pgeg9779rqn",
+        "bytes": 7571,
+        "declaration_name": "report.json",
+        "kind": "glycosidase_activity_scores",
+        "nature": "model_prediction",
+        "output_name": "report.json",
+        "runner_sha256": "35fa596c3f2d0c13d1b6a142f1635ffe806b9eed38778115631cf5a81d1f52bc",
+        "sha256": "35fa596c3f2d0c13d1b6a142f1635ffe806b9eed38778115631cf5a81d1f52bc",
+        "source_inputs": [
+          {
+            "artifact_ref": "gxa_01m8nb6qcp9n2kg12g",
+            "bytes": 803,
+            "role": "panel",
+            "sha256": "0b95694ce88272102ae0bb3b8b94a3d1039bc8d48c35a7027fe5faacfc63c0b6"
+          },
+          {
+            "artifact_ref": "gxa_01m8nb6qcs1eakgnqn",
+            "bytes": 169,
+            "role": "assay",
+            "sha256": "9539a21b70acdaf3d5d525a2119dc8aa88851a5496c71f0d23b48d2c489e52ce"
+          }
+        ],
+        "validated": false
+      },
+      "readback": {
+        "n_scored": "6 variants"
+      },
+      "author_reference_check": {
+        "n_values": 21,
+        "max_abs_log10_deviation": 1.1102230246251565e-16,
+        "tolerance": 0.0001
+      },
+      "status": "SUCCEEDED"
+    },
+    "dltkcat-activity@1": {
+      "job_id": "gxj_01m8nb6r1ggw8cf7hj",
+      "admission_sha256": "65ff8a045d9bb24797552d8e36c30efa213d6b4b970c6cb6c5a28f4618b251cb",
+      "completion_sha256": "b5ebaa70297879a160d48f62fae2924fcee2ddd4fba67ea4da8d5be605d1f966",
+      "input_hashes": [
+        [
+          "gxa_01m8nb6qcp9n2kg12g",
+          "0b95694ce88272102ae0bb3b8b94a3d1039bc8d48c35a7027fe5faacfc63c0b6"
+        ],
+        [
+          "gxa_01m8nb6qcs1eakgnqn",
+          "9539a21b70acdaf3d5d525a2119dc8aa88851a5496c71f0d23b48d2c489e52ce"
+        ]
+      ],
+      "report": {
+        "artifact_ref": "gxa_01m8nb6xk02aqspgzh",
+        "bytes": 3750,
+        "declaration_name": "report.json",
+        "kind": "glycosidase_activity_scores",
+        "nature": "model_prediction",
+        "output_name": "report.json",
+        "runner_sha256": "96b94a429e742205c591d707575db171eb87f850b275434e2a3549431a3f844e",
+        "sha256": "96b94a429e742205c591d707575db171eb87f850b275434e2a3549431a3f844e",
+        "source_inputs": [
+          {
+            "artifact_ref": "gxa_01m8nb6qcp9n2kg12g",
+            "bytes": 803,
+            "role": "panel",
+            "sha256": "0b95694ce88272102ae0bb3b8b94a3d1039bc8d48c35a7027fe5faacfc63c0b6"
+          },
+          {
+            "artifact_ref": "gxa_01m8nb6qcs1eakgnqn",
+            "bytes": 169,
+            "role": "assay",
+            "sha256": "9539a21b70acdaf3d5d525a2119dc8aa88851a5496c71f0d23b48d2c489e52ce"
+          }
+        ],
+        "validated": false
+      },
+      "readback": {
+        "n_scored": "6 variants"
+      },
+      "author_reference_check": {
+        "n_values": 7,
+        "max_abs_log10_deviation": 0.0,
+        "tolerance": 0.0001
+      },
+      "status": "SUCCEEDED"
+    },
+    "glycosidase-activity-review@1": {
+      "job_id": "gxj_01m8nbjdfw1efy26jq",
+      "admission_sha256": "1918fc1959c96e3a376bb0987055bc3919cb4568c1463209c4e7586fd9adbbc1",
+      "completion_sha256": "c2f77bbad3ec9812b6c57529c06bf27eb76a392d07ea61023698b0752fddb05c",
+      "input_hashes": [
+        [
+          "gxa_01m8nb6qcwtfd5fktq",
+          "50ba79cf074f83c0fa732bd54b37267cfac3c63548694ecd5339092a122ce9d0"
+        ],
+        [
+          "gxa_01m8nb6qczks9npz9y",
+          "7466f395c958c921d57ec3096bd7bb7c6018334116fc005414fd7cc3daa348f5"
+        ],
+        [
+          "gxa_01m8nb6xk02aqspgzh",
+          "96b94a429e742205c591d707575db171eb87f850b275434e2a3549431a3f844e"
+        ],
+        [
+          "gxa_01m8nb8pgeg9779rqn",
+          "35fa596c3f2d0c13d1b6a142f1635ffe806b9eed38778115631cf5a81d1f52bc"
+        ],
+        [
+          "gxa_01m8nbjddztscxg1y3",
+          "b4ef3a3883dce3699af28e51b3f1b795e9381a9fc29e30deb0ec1d863e9a2196"
+        ]
+      ],
+      "report": {
+        "artifact_ref": "gxa_01m8nbje3n30q9b3js",
+        "bytes": 16642,
+        "declaration_name": "report.json",
+        "kind": "glycosidase_activity_review",
+        "nature": "analysis",
+        "output_name": "report.json",
+        "runner_sha256": "230755a46b8d884d466370a21f02e4e3d0b3c845333e482201dbb406093e567f",
+        "sha256": "230755a46b8d884d466370a21f02e4e3d0b3c845333e482201dbb406093e567f",
+        "source_inputs": [
+          {
+            "artifact_ref": "gxa_01m8nbjddztscxg1y3",
+            "bytes": 4686,
+            "role": "activity_a",
+            "sha256": "b4ef3a3883dce3699af28e51b3f1b795e9381a9fc29e30deb0ec1d863e9a2196"
+          },
+          {
+            "artifact_ref": "gxa_01m8nb8pgeg9779rqn",
+            "bytes": 7571,
+            "role": "activity_b",
+            "sha256": "35fa596c3f2d0c13d1b6a142f1635ffe806b9eed38778115631cf5a81d1f52bc"
+          },
+          {
+            "artifact_ref": "gxa_01m8nb6xk02aqspgzh",
+            "bytes": 3750,
+            "role": "temperature_model",
+            "sha256": "96b94a429e742205c591d707575db171eb87f850b275434e2a3549431a3f844e"
+          },
+          {
+            "artifact_ref": "gxa_01m8nb6qcwtfd5fktq",
+            "bytes": 20667,
+            "role": "stability",
+            "sha256": "50ba79cf074f83c0fa732bd54b37267cfac3c63548694ecd5339092a122ce9d0"
+          },
+          {
+            "artifact_ref": "gxa_01m8nb6qczks9npz9y",
+            "bytes": 3313,
+            "role": "measurements",
+            "sha256": "7466f395c958c921d57ec3096bd7bb7c6018334116fc005414fd7cc3daa348f5"
+          }
+        ],
+        "validated": false
+      },
+      "readback": {
+        "n_observed_variants": "3 variants",
+        "n_variants": "6 variants"
+      },
+      "status": "SUCCEEDED"
+    }
+  },
+  "transport": "deterministic Lead callbacks with real detached GX Jobs",
+  "package_sha256": "b44bf13242a3bf762d50ffe2813916d619e7b9e7f4f1f20126280484d0ac9ead",
+  "checks_passed": 4,
+  "first_start_and_repair": {
+    "first_start": {
+      "package_sha256": "7f5c115b77c7aaef1c37892a0a0b44eb8201b167c2a02b76940de0d64af9fccc",
+      "stage": "bin/gx-p0 start",
+      "outcome": "SchemaInvalid",
+      "reason": "DLTKcat declared a TORCH_FORCE_WEIGHTS_ONLY_LOAD variable outside the scientific Job manifest launch_env allowlist.",
+      "jobs_submitted": 0
+    },
+    "recovery": "The adapter retained explicit weights-only load and the manifest dropped the unsupported variable. The final package completed the same public start path and four real Jobs."
+  },
+  "cohorts": {
+    "Km": {
+      "n_paired": 3,
+      "missing_variants": [
+        "N153Y",
+        "G168W",
+        "A246W"
+      ],
+      "rho": {
+        "catapro-activity@1": 0.5,
+        "catpred-activity@1": -0.5
+      },
+      "mean_absolute_log2_error": {
+        "catapro-activity@1": 0.6275005366201688,
+        "catpred-activity@1": 0.6397140447628153,
+        "wt_baseline": 0.6327339365761547
+      },
+      "n_direction_correct": {
+        "catapro-activity@1": 2,
+        "catpred-activity@1": 0
+      }
+    },
+    "kcat": {
+      "n_paired": 3,
+      "missing_variants": [
+        "N153Y",
+        "G168W",
+        "A246W"
+      ],
+      "rho": {
+        "catapro-activity@1": -1.0,
+        "catpred-activity@1": -0.5,
+        "dltkcat-activity@1": -0.5
+      },
+      "mean_absolute_log2_error": {
+        "catapro-activity@1": 0.4304547848048263,
+        "catpred-activity@1": 0.3844655098222294,
+        "dltkcat-activity@1": 0.35117439379475,
+        "wt_baseline": 0.4019630510599628
+      },
+      "n_direction_correct": {
+        "catapro-activity@1": 2,
+        "catpred-activity@1": 2,
+        "dltkcat-activity@1": 1
+      }
+    },
+    "kcat_over_Km": {
+      "n_paired": 3,
+      "missing_variants": [
+        "N153Y",
+        "G168W",
+        "A246W"
+      ],
+      "rho": {
+        "catapro-activity@1": 0.0,
+        "catpred-activity@1": -0.8660254037844387
+      },
+      "mean_absolute_log2_error": {
+        "catapro-activity@1": 1.0450125492301818,
+        "catpred-activity@1": 1.038356029886817,
+        "wt_baseline": 1.04887346293789
+      },
+      "n_direction_correct": {
+        "catapro-activity@1": 2,
+        "catpred-activity@1": 1
+      }
+    }
+  }
+}

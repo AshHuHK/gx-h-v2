@@ -1,0 +1,300 @@
+{
+  "manifest": {
+    "capability_id": "catapro-activity",
+    "version": "2",
+    "kind": "SCIENTIFIC_TOOL",
+    "env_id": "glycosidase-catapro",
+    "entry": {
+      "argv_template": [
+        "{env.python}",
+        "-I",
+        "-B",
+        "{entry_script}",
+        "--panel",
+        "{in.panel}",
+        "--assay",
+        "{in.assay}",
+        "--shared",
+        "{data.0}",
+        "--parents",
+        "{data.1}",
+        "--source",
+        "{data.2}",
+        "--scorer",
+        "{data.16}",
+        "--out",
+        "{out.dir}"
+      ],
+      "cwd": "{out.dir}",
+      "launch_env": {
+        "HF_HUB_OFFLINE": "1",
+        "TRANSFORMERS_OFFLINE": "1",
+        "HF_HUB_DISABLE_TELEMETRY": "1"
+      }
+    },
+    "method_card": {
+      "family": "enzyme_activity",
+      "objective": "Estimate substrate-specific kinetics of the parent and each supplied single variant for registered food glycosidases.",
+      "mechanism": "Supply the unlabeled single-substitution panel first and its registered sugar assay JSON second, with empty parameters. Published CataPro extracts ProtT5 sequence and MolT5 plus MACCS substrate features, then runs ten folds for each of kcat, Km and catalytic efficiency. Every variant is compared with the same wild type and substrate.",
+      "estimator": "The native mean of ten log10 fold predictions is exponentiated for kcat in s^-1, Km in mM, and the dedicated catalytic efficiency head in mM^-1 s^-1. The efficiency estimator combines internal kinetic subheads and a learned correction.",
+      "training_data_lineage": "BRENDA and SABIO-RK experimental kinetic parameters; author ten-fold validation uses 40 percent sequence similarity clusters. The wild-type Q72LF2 trehalose assay is represented in the training data. Dataset-split and homology effects limit evaluation on new sequences and within-parent substitutions. No exact P32356 wild-type sequence or P32356 accession in the released kcat, Km and kcat/Km training tables. Variant, homolog and study overlap are unaudited.",
+      "applicable_domain": {
+        "parents": "P26208 on laminaribiose and Q72LF2 or P32356 on alpha,alpha-trehalose.",
+        "variants": "Single substitutions on the registered parental sequence."
+      }
+    },
+    "source": {
+      "path": "{harness}/var/science-assets/enzyme-activity/catapro/upstream/inference/predict.py",
+      "sha256": "5ac312b4b6338b9225a5aa122c2283c34ece50a0108d35cf46678b0619c4d825",
+      "upstream": "https://github.com/zchwang/CataPro/tree/cc89b2c81768665cf6fd76dfda607ce88691f601"
+    },
+    "licence": "MIT for CataPro; component encoders retain their upstream terms.",
+    "licence_basis": "Author GitHub LICENSE, and Rostlab ProtT5 and MolT5 model cards.",
+    "resources": {
+      "cpu_threads": 4,
+      "memory_mib": 24576,
+      "wall_seconds": 1200
+    },
+    "weights": [
+      {
+        "path": "{harness}/var/science-assets/enzyme-activity/catapro/upstream/models/kcat_models/0_bestmodel.pth",
+        "sha256": "1d03172a3e13e28a1dabbd28af563580a370e5cb6b2997001e2d2fdd05d50362",
+        "bytes": 2046656,
+        "load_mode": "WEIGHTS_ONLY"
+      },
+      {
+        "path": "{harness}/var/science-assets/enzyme-activity/catapro/upstream/models/kcat_models/1_bestmodel.pth",
+        "sha256": "60d077f26004786b37fbf6d21f5b72f1f099d9cb18cf3ebdf1382a08a8827507",
+        "bytes": 2046656,
+        "load_mode": "WEIGHTS_ONLY"
+      },
+      {
+        "path": "{harness}/var/science-assets/enzyme-activity/catapro/upstream/models/kcat_models/2_bestmodel.pth",
+        "sha256": "a2dad94c2630d248767ab1bb7d39aeb06016cb31e8f7a3bc0a43f5c4718483dd",
+        "bytes": 2046656,
+        "load_mode": "WEIGHTS_ONLY"
+      },
+      {
+        "path": "{harness}/var/science-assets/enzyme-activity/catapro/upstream/models/kcat_models/3_bestmodel.pth",
+        "sha256": "8dae016307316258683c6482474dc4875b6be85af30d08da4ff97e68dc8dee8c",
+        "bytes": 2046656,
+        "load_mode": "WEIGHTS_ONLY"
+      },
+      {
+        "path": "{harness}/var/science-assets/enzyme-activity/catapro/upstream/models/kcat_models/4_bestmodel.pth",
+        "sha256": "e93eca6cd0bceafba128a2f514da6814c92553c3856c1762b5add7422bbfb1c3",
+        "bytes": 2046656,
+        "load_mode": "WEIGHTS_ONLY"
+      },
+      {
+        "path": "{harness}/var/science-assets/enzyme-activity/catapro/upstream/models/kcat_models/5_bestmodel.pth",
+        "sha256": "fa89326f7601ff5bee54ad92d6767e8eb517404fb548072400bf272fafc894aa",
+        "bytes": 2046656,
+        "load_mode": "WEIGHTS_ONLY"
+      },
+      {
+        "path": "{harness}/var/science-assets/enzyme-activity/catapro/upstream/models/kcat_models/6_bestmodel.pth",
+        "sha256": "458b6e5b3180e5c102b13272edad74757efa33656be8ba018d975fe7575cb065",
+        "bytes": 2046656,
+        "load_mode": "WEIGHTS_ONLY"
+      },
+      {
+        "path": "{harness}/var/science-assets/enzyme-activity/catapro/upstream/models/kcat_models/7_bestmodel.pth",
+        "sha256": "2f715f725bc357253d0c4da798f27faac9b405f21a18a8edb1e1d6e4a1b7da56",
+        "bytes": 2046656,
+        "load_mode": "WEIGHTS_ONLY"
+      },
+      {
+        "path": "{harness}/var/science-assets/enzyme-activity/catapro/upstream/models/kcat_models/8_bestmodel.pth",
+        "sha256": "8584b8edf7c82809270da8a021a546389cafed1da1da389149923418718f95af",
+        "bytes": 2046656,
+        "load_mode": "WEIGHTS_ONLY"
+      },
+      {
+        "path": "{harness}/var/science-assets/enzyme-activity/catapro/upstream/models/kcat_models/9_bestmodel.pth",
+        "sha256": "e27c82a3cf4fd72f1cda753d9c479ae013e2b97df7c805a295c7f279e4e5bc5c",
+        "bytes": 2046656,
+        "load_mode": "WEIGHTS_ONLY"
+      },
+      {
+        "path": "{harness}/var/science-assets/enzyme-activity/catapro/upstream/models/Km_models/0_bestmodel.pth",
+        "sha256": "66048383c1e66ffbaf73e99c94dfc7bfcdaf489e97927250e66d04726864bd0f",
+        "bytes": 2046656,
+        "load_mode": "WEIGHTS_ONLY"
+      },
+      {
+        "path": "{harness}/var/science-assets/enzyme-activity/catapro/upstream/models/Km_models/1_bestmodel.pth",
+        "sha256": "66ee695d1c8a99007c2e6b1c145969b7f05161bba355a2e2849ef3dbf7206770",
+        "bytes": 2046656,
+        "load_mode": "WEIGHTS_ONLY"
+      },
+      {
+        "path": "{harness}/var/science-assets/enzyme-activity/catapro/upstream/models/Km_models/2_bestmodel.pth",
+        "sha256": "838f90947f9c1f2f0fc8212ad1fce1b03d9b33ad89ef9dbc0ee512ce34f8e037",
+        "bytes": 2046656,
+        "load_mode": "WEIGHTS_ONLY"
+      },
+      {
+        "path": "{harness}/var/science-assets/enzyme-activity/catapro/upstream/models/Km_models/3_bestmodel.pth",
+        "sha256": "1863260e4aef650060bf0ad36bf34a1eec9f499e4405dbf39e0c116c5dd6d0cc",
+        "bytes": 2046656,
+        "load_mode": "WEIGHTS_ONLY"
+      },
+      {
+        "path": "{harness}/var/science-assets/enzyme-activity/catapro/upstream/models/Km_models/4_bestmodel.pth",
+        "sha256": "b90a8a427aa861374a4f80a99f4f04f526593af5d6681c7146777b8a93a28ac7",
+        "bytes": 2046656,
+        "load_mode": "WEIGHTS_ONLY"
+      },
+      {
+        "path": "{harness}/var/science-assets/enzyme-activity/catapro/upstream/models/Km_models/5_bestmodel.pth",
+        "sha256": "8807237a18642ac858d49f994537c2da31bb96a7007e0768d829721b2c154151",
+        "bytes": 2046656,
+        "load_mode": "WEIGHTS_ONLY"
+      },
+      {
+        "path": "{harness}/var/science-assets/enzyme-activity/catapro/upstream/models/Km_models/6_bestmodel.pth",
+        "sha256": "1e0303c3a005dea180b72fbcf6cab784ddf581927e981da57266e065e5a5b7f2",
+        "bytes": 2046656,
+        "load_mode": "WEIGHTS_ONLY"
+      },
+      {
+        "path": "{harness}/var/science-assets/enzyme-activity/catapro/upstream/models/Km_models/7_bestmodel.pth",
+        "sha256": "21a69e9b9961577320143382eadc07b2939010c806a351463e3c2059e18dfc69",
+        "bytes": 2046656,
+        "load_mode": "WEIGHTS_ONLY"
+      },
+      {
+        "path": "{harness}/var/science-assets/enzyme-activity/catapro/upstream/models/Km_models/8_bestmodel.pth",
+        "sha256": "8566ef1a56c9d508b95e2f8c5b0df1c562d8a67c92da0d59a388759c2f30624f",
+        "bytes": 2046656,
+        "load_mode": "WEIGHTS_ONLY"
+      },
+      {
+        "path": "{harness}/var/science-assets/enzyme-activity/catapro/upstream/models/Km_models/9_bestmodel.pth",
+        "sha256": "3fc9c3196421f0f084d15559d3619fbc08acc43db50d265d27aac8d191959857",
+        "bytes": 2046656,
+        "load_mode": "WEIGHTS_ONLY"
+      },
+      {
+        "path": "{harness}/var/science-assets/enzyme-activity/catapro/upstream/models/act_models/0_bestmodel.pth",
+        "sha256": "6a38ace2a44d6cbd989a76973300ca077eb7323b6ad2d7fd2e5895f7d77b13fe",
+        "bytes": 6403944,
+        "load_mode": "WEIGHTS_ONLY"
+      },
+      {
+        "path": "{harness}/var/science-assets/enzyme-activity/catapro/upstream/models/act_models/1_bestmodel.pth",
+        "sha256": "ee485c965b49433b5b192702b32c89baa6316c3f3c732591ca8e748cd5557306",
+        "bytes": 6403944,
+        "load_mode": "WEIGHTS_ONLY"
+      },
+      {
+        "path": "{harness}/var/science-assets/enzyme-activity/catapro/upstream/models/act_models/2_bestmodel.pth",
+        "sha256": "c493ca3400a01670f981201672eee76034b98d4c7aa7a19d9e85777c8a32f348",
+        "bytes": 6403944,
+        "load_mode": "WEIGHTS_ONLY"
+      },
+      {
+        "path": "{harness}/var/science-assets/enzyme-activity/catapro/upstream/models/act_models/3_bestmodel.pth",
+        "sha256": "c0e0577e11b56bf1df2715cfea2a3727eeb814da0f59c96c6395920b692d03d3",
+        "bytes": 6403944,
+        "load_mode": "WEIGHTS_ONLY"
+      },
+      {
+        "path": "{harness}/var/science-assets/enzyme-activity/catapro/upstream/models/act_models/4_bestmodel.pth",
+        "sha256": "6947ba539fca180f55dae092844a234a65a6480090e5c6d98c2d0f544e99d955",
+        "bytes": 6403944,
+        "load_mode": "WEIGHTS_ONLY"
+      },
+      {
+        "path": "{harness}/var/science-assets/enzyme-activity/catapro/upstream/models/act_models/5_bestmodel.pth",
+        "sha256": "e080273e2dbdd26e5896ee1b378846f03089c329cefb0a1b1ab69dcf6a2795c2",
+        "bytes": 6403944,
+        "load_mode": "WEIGHTS_ONLY"
+      },
+      {
+        "path": "{harness}/var/science-assets/enzyme-activity/catapro/upstream/models/act_models/6_bestmodel.pth",
+        "sha256": "b019f3dab8968a2d6bd7e75417ec31c3c6cf8bd82d8ab2430fce0df554278b2e",
+        "bytes": 6403944,
+        "load_mode": "WEIGHTS_ONLY"
+      },
+      {
+        "path": "{harness}/var/science-assets/enzyme-activity/catapro/upstream/models/act_models/7_bestmodel.pth",
+        "sha256": "501db2e6bee884a5b2628f5c3ad8901f1ac3a8fa5da3d373fa138bd217c5511b",
+        "bytes": 6403944,
+        "load_mode": "WEIGHTS_ONLY"
+      },
+      {
+        "path": "{harness}/var/science-assets/enzyme-activity/catapro/upstream/models/act_models/8_bestmodel.pth",
+        "sha256": "794782ece8d74cac9ae5c4d421abbbf65b8e3f4d2bdb3a803193f18376f78726",
+        "bytes": 6403944,
+        "load_mode": "WEIGHTS_ONLY"
+      },
+      {
+        "path": "{harness}/var/science-assets/enzyme-activity/catapro/upstream/models/act_models/9_bestmodel.pth",
+        "sha256": "dc1dba2561fd7d279af57b0647071dcf0b7f8b9a4de65d794dce42fc4f4c6a2c",
+        "bytes": 6403944,
+        "load_mode": "WEIGHTS_ONLY"
+      },
+      {
+        "path": "{harness}/var/science-assets/enzyme-activity/catapro/upstream/models/prot_t5_xl_uniref50/pytorch_model.bin",
+        "sha256": "c06141d42e93c12b5f6d95c701952156bd4079661f5f2d981d0d2036ba96dae9",
+        "bytes": 11275562724,
+        "load_mode": "WEIGHTS_ONLY"
+      },
+      {
+        "path": "{harness}/var/science-assets/enzyme-activity/catapro/upstream/models/molt5-base-smiles2caption/pytorch_model.bin",
+        "sha256": "111fc277b175d7b0586905424448e20f1dce1dc1b1e912c6e447921b7d8621b1",
+        "bytes": 990402637,
+        "load_mode": "WEIGHTS_ONLY"
+      }
+    ],
+    "required_data": [
+      "{harness}/plugins/installed/org.gx.glycosidase-activity/1.1.0/activity.py",
+      "{harness}/plugins/installed/org.gx.glycosidase-stability/1.1.0/parents.json",
+      "{harness}/var/science-assets/enzyme-activity/catapro/upstream/inference/predict.py",
+      "{harness}/plugins/installed/org.gx.glycosidase-activity/1.1.0/substrates.json",
+      "{harness}/plugins/installed/org.gx.glycosidase-stability/1.1.0/panel.py",
+      "{harness}/var/science-assets/enzyme-activity/catapro/upstream/inference/model.py",
+      "{harness}/var/science-assets/enzyme-activity/catapro/upstream/inference/act_model.py",
+      "{harness}/var/science-assets/enzyme-activity/catapro/upstream/inference/utils.py",
+      "{harness}/var/science-assets/enzyme-activity/catapro/upstream/models/prot_t5_xl_uniref50/config.json",
+      "{harness}/var/science-assets/enzyme-activity/catapro/upstream/models/prot_t5_xl_uniref50/spiece.model",
+      "{harness}/var/science-assets/enzyme-activity/catapro/upstream/models/prot_t5_xl_uniref50/special_tokens_map.json",
+      "{harness}/var/science-assets/enzyme-activity/catapro/upstream/models/prot_t5_xl_uniref50/tokenizer_config.json",
+      "{harness}/var/science-assets/enzyme-activity/catapro/upstream/models/molt5-base-smiles2caption/config.json",
+      "{harness}/var/science-assets/enzyme-activity/catapro/upstream/models/molt5-base-smiles2caption/spiece.model",
+      "{harness}/var/science-assets/enzyme-activity/catapro/upstream/models/molt5-base-smiles2caption/special_tokens_map.json",
+      "{harness}/var/science-assets/enzyme-activity/catapro/upstream/models/molt5-base-smiles2caption/tokenizer_config.json",
+      "{harness}/plugins/installed/org.gx.glycosidase-activity/1.0.0/job-scripts/catapro.py"
+    ],
+    "outputs": [
+      {
+        "name": "report.json",
+        "kind": "file:glycosidase_activity_scores",
+        "media_type": "application/json",
+        "required": true,
+        "nature": "model_prediction",
+        "source_roles": [
+          "panel",
+          "assay"
+        ],
+        "metric_specs": {
+          "n_scored": {
+            "reader": "json/1",
+            "op": "integer/1",
+            "pointer": "/n_scored",
+            "unit": "variants",
+            "places": 0,
+            "scope": {
+              "parent_id": "/parent_id",
+              "panel_sha256": "/panel_sha256"
+            }
+          }
+        }
+      }
+    ],
+    "limitations": "Sequence and substrate condition the predictions. The architecture has no input for temperature, pH or reaction duration. Sustained turnover and relative activity at the end of the stated hold remain outside its measured endpoints. Small within-parent differences are particularly uncertain."
+  },
+  "entry_script": "job-scripts/catapro.py"
+}

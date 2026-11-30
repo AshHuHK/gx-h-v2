@@ -1,0 +1,22 @@
+{
+  "id": "org.gx.model-af3",
+  "version": "1.0.0",
+  "api_version": "1.0",
+  "kind": "bundle",
+  "entrypoint": "plugin:register",
+  "gx_compat": ">=3.0,<4.0",
+  "dependencies": [],
+  "labels": {
+    "gx_capability_collections": "fold_orthogonal",
+    "gx_capability_tags": "msa_search,template_search,structure_prediction,co_folding,independent_prediction",
+    "gx_capability_tags_zh": "MSA搜索,模板搜索,结构预测,共折叠,独立预测",
+    "gx_science_io": "af3 request -> gx.af3_search/1 -> gx.af3_fold/1"
+  },
+  "extensions": [
+    {"id": "af3-msa-template-search", "contract": "capability", "version": "1.0"},
+    {"id": "af3-msa-template-search-binding", "contract": "goal_method", "version": "1.0"},
+    {"id": "af3-fold", "contract": "capability", "version": "1.0"},
+    {"id": "af3-fold-binding", "contract": "goal_method", "version": "1.0"}
+  ],
+  "description": "Search multiple sequence alignments and structural templates with AlphaFold 3's own data pipeline against the station's nominated databases, and fold a request using whatever MSA and templates it already carries. The search declares no GPU and pins JAX to CPU, because importing JAX with default settings preallocates about three quarters of this host's device before doing any work. The pair is split because the search is a CPU job of minutes and the fold is a GPU job, and because the searched features are worth recording and reusing rather than being redone inside every prediction."
+}

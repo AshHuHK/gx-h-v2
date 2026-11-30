@@ -1,0 +1,12 @@
+{
+  "question": "For the supplied published single substitutions of the beta-glucosidase AtBgl1A (P26208), how well do SA-MPNN and the ThermoMPNN baseline recover the measured within-parent stability ranking, and what evidence supports sustained catalysis on laminaribiose at 70 °C over 30 minutes? Use this condition as the prospective process question. Score the same frozen panel and chain-A structure separately with each model. Use the stability comparison method on both new reports and the separately supplied experimental records.",
+  "acceptance": [
+    "Give both inference Jobs the panel followed by the PDB. The comparison Job takes each model's fresh report.json and the measurements attachment. Read all three named reports and cite each in the final decision.",
+    "Identify the parent, panel coverage, each model's score convention, highest-ranked variant and score, agreement or disagreement between methods, and available comparable measurements with units. Report the measured sample counts and the per-model rank statistics when defined. Preserve ties, missing labels and the origin of the comparison panel.",
+    "Give separate conclusions for stability ranking and catalytic performance at the intended temperature. Record which measurements, under which conditions, would support adapting a model to this parent."
+  ],
+  "stop_when": [
+    "Close after recording a decision supported by the delivered predictions, comparison and experimental endpoints. If a model cannot execute, retain its precise evidence gap and report what the other available evidence supports."
+  ],
+  "effort": "quick"
+}

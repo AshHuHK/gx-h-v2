@@ -1,0 +1,35 @@
+{
+  "project": "Q72LF2-paired-activity",
+  "budget_profile": "oauth_research",
+  "evidence_policy": "gx.evidence/6.2.4",
+  "capability_collections": [
+    "enzyme_activity"
+  ],
+  "input_files": [
+    {
+      "role": "panel",
+      "path": "../../../enzyme_stability/trehalose/panel.json",
+      "sha256": "d1e0d607d3ede0e3d365bddd4b8fd123a294e93e63274a0deb46ad4050fad2a9"
+    },
+    {
+      "role": "assay",
+      "path": "../assay.json",
+      "sha256": "12f32acc1b5150ca6ee780e37675c25f1f7b6495bc4bc153a13b463a59873c83"
+    },
+    {
+      "role": "stability",
+      "path": "../../../enzyme_stability/trehalose/live/glycosidase-stability-compare-report.json",
+      "sha256": "bd5cfe92a02288e4ea1de0881a9dff66b74245a9701fad51cd4c00ec81eec323"
+    },
+    {
+      "role": "measurements",
+      "path": "../measurements.json",
+      "sha256": "036176f23f19f7eed4f8f31921d1bbcfec1a5a748ffc61aa5c8e8a5a4e927458"
+    },
+    {
+      "role": "wild_type_evidence",
+      "path": "../../../enzyme_thermal/trehalose-control/report.json",
+      "sha256": "8efdb63f62a7952b0c11be152c0c88b990cdd220e346c5f3fd90120313e3a352"
+    }
+  ]
+}

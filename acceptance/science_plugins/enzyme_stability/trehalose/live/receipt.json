@@ -1,0 +1,455 @@
+{
+  "run_id": "gxr_01m8n9jbq7ypxfr2hq",
+  "close_event": 154,
+  "goal_status": "CLOSED",
+  "entrypoint": "bin/gx-p0 research",
+  "host": "Official ChatGPT OAuth through the release’s bundled Codex and Clash",
+  "runtime": {
+    "bundled_binary": "vendor/codex-runtime/package/vendor/x86_64-unknown-linux-musl/bin/codex",
+    "pin_matches_release": true,
+    "codex_sha256": "b452ca20f838a8855a88a41050ee4a694033fff4ea3ecdad5633e6e0e8d13f2b",
+    "codex_version": "codex-cli 0.169.0",
+    "official_auth_store_available": true,
+    "http_proxy": "http://127.0.0.1:7890",
+    "https_proxy": "http://127.0.0.1:7890",
+    "socks_proxy": "socks5h://127.0.0.1:7891",
+    "loopback_only": true
+  },
+  "package_pin": "5345a451f0fc119c4fe0ac660bb9acc56f5f72d7de0b676e4749e767876ad2a0",
+  "environments": "glycosidase-sa-mpnn      HEALTHY   \nglycosidase-thermompnn   HEALTHY   \nregistered 2 environment(s)",
+  "profiles": [
+    {
+      "provider": "openai",
+      "model": "gpt-6.2-astra",
+      "effort": "max"
+    }
+  ],
+  "materials": {
+    "panel": {
+      "role": "panel",
+      "path": "../panel.json",
+      "sha256": "d1e0d607d3ede0e3d365bddd4b8fd123a294e93e63274a0deb46ad4050fad2a9"
+    },
+    "structure": {
+      "role": "structure",
+      "path": "../../../../../gx-h/var/science-assets/glycosidase-stability/assay-sources/AF-Q72LF2-F1-model_v6.pdb",
+      "sha256": "5a011f40df3d397f81fb776902345b0b4e687d27a543596029bb6950d5c90238"
+    },
+    "measurements": {
+      "role": "measurements",
+      "path": "../measurements.json",
+      "sha256": "bf0fe93ca7754a6e1772661b3b8b1b641e5ab198e5d71ea92f658ae518f3e80a"
+    },
+    "wild_type_evidence": {
+      "role": "wild_type_evidence",
+      "path": "../../../enzyme_thermal/trehalose-control/report.json",
+      "sha256": "8efdb63f62a7952b0c11be152c0c88b990cdd220e346c5f3fd90120313e3a352"
+    }
+  },
+  "jobs": {
+    "sa-mpnn-stability": {
+      "node_id": "node_2074d11a6d1a7429ba5dd3469fab23a1",
+      "job_id": "gxj_01m8n9n6vfzrnskxg2",
+      "node_status": "SUCCEEDED",
+      "capability_id": "sa-mpnn-stability",
+      "capability_version": "1",
+      "job_status": "SUCCEEDED",
+      "spec": {
+        "capability": "sa-mpnn-stability@1",
+        "inputs": [
+          "gxa_01m8n9jbqkhqmdawbh",
+          "gxa_01m8n9jbqtmz8bv2pc"
+        ],
+        "depends_on": []
+      },
+      "created_by": {
+        "turn_id": "01a22a99-3568-7280-9ee6-6fb7fc7c147d",
+        "call_id": "call_74a980b13f414af6a7bd4b5134fc6b0f"
+      },
+      "admission_sha256": "8dded9b05c8aca99779cbebec463c29f3416b2d244f41d1e6cd7ea4ca57e6390",
+      "manifest_sha256": "e5018103af9df42b73a166651f47ca1a9c8e34364d5a4d2a3d89433379d6ed3f",
+      "provider": {
+        "id": "org.gx.glycosidase-stability",
+        "sha256": "5345a451f0fc119c4fe0ac660bb9acc56f5f72d7de0b676e4749e767876ad2a0",
+        "version": "1.0.0"
+      },
+      "method_source": {
+        "path": "{harness}/var/science-assets/glycosidase-stability/sa-mpnn/SA-MPNN-0a2200122905a616c577a0782265772dee78028a/transfer_model_self.py",
+        "sha256": "3f6adb2c6845cd8f50a178613cdc40b53ddeffcc5961a964261f9dba0e79369c",
+        "upstream": "https://github.com/SJGLAB/SA-MPNN/tree/0a2200122905a616c577a0782265772dee78028a"
+      },
+      "weights": [
+        {
+          "bytes": 646866885,
+          "load_mode": "WEIGHTS_ONLY",
+          "path": "{harness}/var/science-assets/glycosidase-stability/sa-mpnn/best_SA_MPNN.ckpt",
+          "sha256": "6057efcc166a15d7dcfdd7673da03de75aa6f7a5d5801c70bb235d8e5144e70b"
+        },
+        {
+          "bytes": 592774773,
+          "load_mode": "NATIVE_FORMAT",
+          "path": "{harness}/var/science-assets/glycosidase-stability/sa-mpnn/esm2_t30_150M_UR50D.pt",
+          "sha256": "881c7176cf198ef8dec26a3c375d40eb58d0c33df95c22562ca6cc6d3f812c62"
+        },
+        {
+          "bytes": 3431,
+          "load_mode": "NATIVE_FORMAT",
+          "path": "{harness}/var/science-assets/glycosidase-stability/sa-mpnn/esm2_t30_150M_UR50D-contact-regression.pt",
+          "sha256": "6a604b96722ed052eef8a094ad90b275ba2e987d406315dbed0bdc6b3c4238a7"
+        },
+        {
+          "bytes": 6681301,
+          "load_mode": "NATIVE_FORMAT",
+          "path": "{harness}/var/science-assets/glycosidase-stability/sa-mpnn/SA-MPNN-0a2200122905a616c577a0782265772dee78028a/vanilla_model_weights/v_48_020.pt",
+          "sha256": "c9cb4a671d79604111231f8dbfc7c590e06f1197453b7a6854ac6661a642f5bd"
+        }
+      ],
+      "environment": {
+        "env_id": "glycosidase-sa-mpnn",
+        "kind": "CONDA",
+        "observed_dependencies_sha256": "eb2cf47e801a22a277cff30b1ea0c80854386a0eaeddc902fcb8cef21fdef6ac"
+      },
+      "source_tree_sha256": "86243e146cc61d4ff1900796d8d8a183e667f1e1922f762b663fc7515a591c7d",
+      "inputs": [
+        {
+          "artifact_ref": "gxa_01m8n9jbqkhqmdawbh",
+          "bytes": 498,
+          "role": "panel",
+          "sha256": "d1e0d607d3ede0e3d365bddd4b8fd123a294e93e63274a0deb46ad4050fad2a9"
+        },
+        {
+          "artifact_ref": "gxa_01m8n9jbqtmz8bv2pc",
+          "bytes": 362231,
+          "role": "structure",
+          "sha256": "5a011f40df3d397f81fb776902345b0b4e687d27a543596029bb6950d5c90238"
+        }
+      ],
+      "outputs": [
+        {
+          "output_name": "report.json",
+          "sha256": "668964c6f8b164cd4fbd37086fa73668913af1f5b86cffb4a0c3ab3b97920059",
+          "artifact_ref": "gxa_01m8n9nwd6es0ty4vx",
+          "kind": "glycosidase_stability_scores",
+          "nature": "model_prediction",
+          "file": "sa-mpnn-stability-report.json"
+        }
+      ]
+    },
+    "thermompnn-stability": {
+      "node_id": "node_ef6035a6a4824fb057ac3a55dbf03df5",
+      "job_id": "gxj_01m8n9n6zq57mj3wds",
+      "node_status": "SUCCEEDED",
+      "capability_id": "thermompnn-stability",
+      "capability_version": "1",
+      "job_status": "SUCCEEDED",
+      "spec": {
+        "capability": "thermompnn-stability@1",
+        "inputs": [
+          "gxa_01m8n9jbqkhqmdawbh",
+          "gxa_01m8n9jbqtmz8bv2pc"
+        ],
+        "depends_on": []
+      },
+      "created_by": {
+        "turn_id": "01a22a99-3568-7280-9ee6-6fb7fc7c147d",
+        "call_id": "call_74a980b13f414af6a7bd4b5134fc6b0f"
+      },
+      "admission_sha256": "873b967af74494026e2d48887c00775e1299fcb8b37b8ace38cf707fc50f07bb",
+      "manifest_sha256": "b49bd1dadf0c93f32436be32d4454a81730009457e49fd9e0f5237c633e73ba5",
+      "provider": {
+        "id": "org.gx.glycosidase-stability",
+        "sha256": "5345a451f0fc119c4fe0ac660bb9acc56f5f72d7de0b676e4749e767876ad2a0",
+        "version": "1.0.0"
+      },
+      "method_source": {
+        "path": "{harness}/var/science-assets/glycosidase-stability/thermompnn/transfer_model.py",
+        "sha256": "cddf49a119316785aca7e2653d25ebc37a436fda7655a43b7f634040e6dd92e2",
+        "upstream": "https://github.com/Kuhlman-Lab/ThermoMPNN/tree/370f76ec62bd929f7425e311d8df04a0d094990f"
+      },
+      "weights": [
+        {
+          "bytes": 38894003,
+          "load_mode": "WEIGHTS_ONLY",
+          "path": "{harness}/var/science-assets/glycosidase-stability/thermompnn/models/thermoMPNN_default.pt",
+          "sha256": "af449118ccfb4e34971d802321907ed82a8a035ae80f055bf8fc56009a4a838a"
+        },
+        {
+          "bytes": 6681301,
+          "load_mode": "WEIGHTS_ONLY",
+          "path": "{harness}/var/science-assets/glycosidase-stability/thermompnn/vanilla_model_weights/v_48_020.pt",
+          "sha256": "c9cb4a671d79604111231f8dbfc7c590e06f1197453b7a6854ac6661a642f5bd"
+        }
+      ],
+      "environment": {
+        "env_id": "glycosidase-thermompnn",
+        "kind": "CONDA",
+        "observed_dependencies_sha256": "b0b31d6ceabd806f97fd9ffd2d14bd9b502c9c14a1d90c537462338b59ebc04a"
+      },
+      "source_tree_sha256": "e862d1e5d5ea05e03b1dc2851d30236f9733abec65beb4348fb2696fd036829b",
+      "inputs": [
+        {
+          "artifact_ref": "gxa_01m8n9jbqkhqmdawbh",
+          "bytes": 498,
+          "role": "panel",
+          "sha256": "d1e0d607d3ede0e3d365bddd4b8fd123a294e93e63274a0deb46ad4050fad2a9"
+        },
+        {
+          "artifact_ref": "gxa_01m8n9jbqtmz8bv2pc",
+          "bytes": 362231,
+          "role": "structure",
+          "sha256": "5a011f40df3d397f81fb776902345b0b4e687d27a543596029bb6950d5c90238"
+        }
+      ],
+      "outputs": [
+        {
+          "output_name": "report.json",
+          "sha256": "45f0796d0fd2c03d2d96585fad6763325bcc9aa1fa31e12f38e7afd0f57c43bd",
+          "artifact_ref": "gxa_01m8n9nd2x8m6vmd95",
+          "kind": "glycosidase_stability_scores",
+          "nature": "model_prediction",
+          "file": "thermompnn-stability-report.json"
+        }
+      ]
+    },
+    "glycosidase-stability-compare": {
+      "node_id": "node_375f65845982ae33d89c49d421613215",
+      "job_id": "gxj_01m8n9t2vn6vqt3s7d",
+      "node_status": "SUCCEEDED",
+      "capability_id": "glycosidase-stability-compare",
+      "capability_version": "1",
+      "job_status": "SUCCEEDED",
+      "spec": {
+        "capability": "glycosidase-stability-compare@1",
+        "inputs": [
+          "gxa_01m8n9nwd6es0ty4vx",
+          "gxa_01m8n9nd2x8m6vmd95",
+          "gxa_01m8n9jbqxvvy0r3qq"
+        ],
+        "depends_on": []
+      },
+      "created_by": {
+        "turn_id": "01a22a9c-add0-7983-bbc9-1fab044dd74a",
+        "call_id": "call_292f88caddb64fae95e876b9bbfa596b"
+      },
+      "admission_sha256": "68737bb6579815a1dd21114f6de50258affc9ae56b13221d5adc02759a410051",
+      "manifest_sha256": "e5c29c066efbe8f97527a53007960295a755d9556385f20efd80a14a8b111012",
+      "provider": {
+        "id": "org.gx.glycosidase-stability",
+        "sha256": "5345a451f0fc119c4fe0ac660bb9acc56f5f72d7de0b676e4749e767876ad2a0",
+        "version": "1.0.0"
+      },
+      "method_source": {
+        "path": "{harness}/plugins/installed/org.gx.glycosidase-stability/1.0.0/job-scripts/compare.py",
+        "sha256": "201c1de4a2f45f64195aac0037d6316dc810ec3f56237a4ad986b1a91e7ebe2d"
+      },
+      "weights": [],
+      "environment": {
+        "env_id": "control-plane-python",
+        "kind": "SYSTEM_BINARY",
+        "observed_dependencies_sha256": "53e716d0f6700c6e2f062d3eb2201392c9fa145d364730d9bec17b6aa5ca6415"
+      },
+      "source_tree_sha256": "505d63e9bd70ef9479882c363c745974790e5b9397468cf0598dc5754b1c8505",
+      "inputs": [
+        {
+          "artifact_ref": "gxa_01m8n9nwd6es0ty4vx",
+          "bytes": 1694,
+          "role": "scores_a",
+          "sha256": "668964c6f8b164cd4fbd37086fa73668913af1f5b86cffb4a0c3ab3b97920059"
+        },
+        {
+          "artifact_ref": "gxa_01m8n9nd2x8m6vmd95",
+          "bytes": 1707,
+          "role": "scores_b",
+          "sha256": "45f0796d0fd2c03d2d96585fad6763325bcc9aa1fa31e12f38e7afd0f57c43bd"
+        },
+        {
+          "artifact_ref": "gxa_01m8n9jbqxvvy0r3qq",
+          "bytes": 275,
+          "role": "measurements",
+          "sha256": "bf0fe93ca7754a6e1772661b3b8b1b641e5ab198e5d71ea92f658ae518f3e80a"
+        }
+      ],
+      "outputs": [
+        {
+          "output_name": "report.json",
+          "sha256": "bd5cfe92a02288e4ea1de0881a9dff66b74245a9701fad51cd4c00ec81eec323",
+          "artifact_ref": "gxa_01m8n9t36phzv7g5f8",
+          "kind": "glycosidase_stability_comparison",
+          "nature": "analysis",
+          "file": "glycosidase-stability-compare-report.json"
+        }
+      ]
+    }
+  },
+  "failed_attempts": [],
+  "lead_reads": [
+    {
+      "artifact_ref": "gxa_01m8n9jbr02rzm41qp",
+      "matched_entire_document": true,
+      "turn_id": "01a22a99-3568-7280-9ee6-6fb7fc7c147d",
+      "call_id": "exec-3a38ad17-d4af-4e2a-8042-c19fd762963b"
+    },
+    {
+      "artifact_ref": "gxa_01m8n9jbr02rzm41qp",
+      "matched_entire_document": true,
+      "turn_id": "01a22a9a-9cad-7ad1-aa19-63ec5699080a",
+      "call_id": "exec-b6fb7325-ac9c-445a-bec9-0784a61270f4"
+    },
+    {
+      "artifact_ref": "gxa_01m8n9jbr02rzm41qp",
+      "matched_entire_document": true,
+      "turn_id": "01a22a9c-add0-7983-bbc9-1fab044dd74a",
+      "call_id": "exec-2dacb4e8-a73b-47e6-bf07-e7ab80adce7d"
+    },
+    {
+      "artifact_ref": "gxa_01m8n9nd2x8m6vmd95",
+      "matched_entire_document": true,
+      "turn_id": "01a22a9c-add0-7983-bbc9-1fab044dd74a",
+      "call_id": "exec-13ba7058-a6aa-4043-b748-9696214b1fab"
+    },
+    {
+      "artifact_ref": "gxa_01m8n9nwd6es0ty4vx",
+      "matched_entire_document": true,
+      "turn_id": "01a22a9c-add0-7983-bbc9-1fab044dd74a",
+      "call_id": "exec-11e3b5cf-1656-46de-9621-77169a97a6f9"
+    },
+    {
+      "artifact_ref": "gxa_01m8n9nwd6es0ty4vx",
+      "matched_entire_document": true,
+      "turn_id": "01a22a9d-0d39-7f02-bf2f-6514db65143f",
+      "call_id": "exec-f268788a-af13-41cc-bb54-1849722dacb0"
+    },
+    {
+      "artifact_ref": "gxa_01m8n9nd2x8m6vmd95",
+      "matched_entire_document": true,
+      "turn_id": "01a22a9d-0d39-7f02-bf2f-6514db65143f",
+      "call_id": "exec-3d7ef016-b278-4f22-9d24-e2e2810fac07"
+    },
+    {
+      "artifact_ref": "gxa_01m8n9t36phzv7g5f8",
+      "matched_entire_document": true,
+      "turn_id": "01a22a9d-0d39-7f02-bf2f-6514db65143f",
+      "call_id": "exec-4c46b57d-2f4e-47e3-a423-8556708493d2"
+    },
+    {
+      "artifact_ref": "gxa_01m8n9jbr02rzm41qp",
+      "matched_entire_document": true,
+      "turn_id": "01a22a9d-0d39-7f02-bf2f-6514db65143f",
+      "call_id": "exec-d9714ca1-d83d-4f82-b2b9-8945d935c18f"
+    },
+    {
+      "artifact_ref": "gxa_01m8n9nwd6es0ty4vx",
+      "matched_entire_document": false,
+      "turn_id": "01a22a9d-0d39-7f02-bf2f-6514db65143f",
+      "call_id": "exec-e3ba6e5d-f68d-47ad-8513-572b817ae710"
+    },
+    {
+      "artifact_ref": "gxa_01m8n9nd2x8m6vmd95",
+      "matched_entire_document": false,
+      "turn_id": "01a22a9d-0d39-7f02-bf2f-6514db65143f",
+      "call_id": "exec-5dbe79d0-205a-4adf-af86-70bfa9955260"
+    },
+    {
+      "artifact_ref": "gxa_01m8n9t36phzv7g5f8",
+      "matched_entire_document": false,
+      "turn_id": "01a22a9d-0d39-7f02-bf2f-6514db65143f",
+      "call_id": "exec-5e19d638-ead7-4a8b-ba11-9c1a78db492a"
+    },
+    {
+      "artifact_ref": "gxa_01m8n9t36phzv7g5f8",
+      "matched_entire_document": false,
+      "turn_id": "01a22a9d-0d39-7f02-bf2f-6514db65143f",
+      "call_id": "exec-cf1ca1af-907a-4beb-9e2c-9f486ec25793"
+    }
+  ],
+  "decision_refusals": [
+    {
+      "turn_id": "01a22a99-3568-7280-9ee6-6fb7fc7c147d",
+      "call_id": "call_7d1e8145b55d4e5da1e1e3b9aab27599",
+      "code": "SCHEMA_INVALID",
+      "details": {
+        "field": "ops[].branch",
+        "options": [],
+        "reason": "branch_selection_required"
+      },
+      "evidence_ref": null,
+      "message": "Open an explicit funded branch for this measurement. Include open_branch and add_node in the same ops list. Supply your hypothesis, method_family, alternative, discriminating_observation and stop_condition as text. Give the branch and node distinct local: names. Set open_branch.branch=local:study, add_node.branch=local:study and add_node.node=local:measurement, or omit all three. This Job requires budget_limits of at least {\"cpu_seconds\": 2400, \"job_submissions\": 1}",
+      "retryable": false,
+      "side_effect_status": "NONE",
+      "suggested_recovery": "Fix the request against contracts/mcp_tools.json or contracts/bundles.json. A format error is not a scientific failure."
+    },
+    {
+      "turn_id": "01a22a9a-9cad-7ad1-aa19-63ec5699080a",
+      "call_id": "call_68aad6244112419ba27d7a4295a8d8e3",
+      "code": "SCOPE_DENIED",
+      "details": {
+        "correction": "Use a visible artifact reference or a declared upstream node.",
+        "input_index": 0,
+        "node": "node_91d931be6bc32ba1366db55e6344a84c"
+      },
+      "evidence_ref": null,
+      "message": "Node input was not granted in this decision context",
+      "retryable": false,
+      "side_effect_status": "NONE",
+      "suggested_recovery": "The query or URI falls outside the approved project/namespace scope."
+    },
+    {
+      "turn_id": "01a22a9a-9cad-7ad1-aa19-63ec5699080a",
+      "call_id": "call_d4c0cd50b21748d9badcbf334f88e706",
+      "code": "SCHEMA_INVALID",
+      "details": {
+        "field": "ops",
+        "options": [],
+        "ordinary_run_omit": [
+          "disposition"
+        ],
+        "reason": "comparison_action_ambiguous"
+      },
+      "evidence_ref": null,
+      "message": "For a decision about the Run, remove these top-level comparison fields: disposition. An empty ops list waits (mode=resolve or omitted). This brief has no active registered comparison.",
+      "retryable": false,
+      "side_effect_status": "NONE",
+      "suggested_recovery": "Fix the request against contracts/mcp_tools.json or contracts/bundles.json. A format error is not a scientific failure."
+    }
+  ],
+  "decision_ref": "gxa_565112196515614efc549f2f41f3b9d5cc3f50a00de4c2b52ef09e7e5e276f3b",
+  "decision_evidence_refs": [
+    "gxa_01m8n9nwd6es0ty4vx",
+    "gxa_01m8n9nd2x8m6vmd95",
+    "gxa_01m8n9t36phzv7g5f8",
+    "gxa_01m8n9jbr02rzm41qp",
+    "gxa_01m8n9jbqxvvy0r3qq",
+    "gxa_01m8n9jbqkhqmdawbh",
+    "gxa_01m8n9jbqtmz8bv2pc"
+  ],
+  "run_totals": {
+    "jobs": 3,
+    "host_turns": 4
+  },
+  "same_key_reopen_added": {
+    "jobs": 0,
+    "host_turns": 0
+  },
+  "host_turns": [
+    {
+      "turn_id": "01a22a99-3568-7280-9ee6-6fb7fc7c147d",
+      "measured_tokens": 197364,
+      "terminal_status": "interrupted"
+    },
+    {
+      "turn_id": "01a22a9a-9cad-7ad1-aa19-63ec5699080a",
+      "measured_tokens": 418208,
+      "terminal_status": "interrupted"
+    },
+    {
+      "turn_id": "01a22a9c-add0-7983-bbc9-1fab044dd74a",
+      "measured_tokens": 54407,
+      "terminal_status": "interrupted"
+    },
+    {
+      "turn_id": "01a22a9d-0d39-7f02-bf2f-6514db65143f",
+      "measured_tokens": 449675,
+      "terminal_status": "interrupted"
+    }
+  ]
+}

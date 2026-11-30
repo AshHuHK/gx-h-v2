@@ -1,0 +1,170 @@
+{
+  "schema": "gx.food_trehalase_parent/1",
+  "accession": "P32356",
+  "parent_id": "P32356",
+  "gene": "NTH1",
+  "rhea_id": 32676,
+  "taxid": 559292,
+  "reaction": {
+    "master": 32675,
+    "lr": 32676,
+    "label": "alpha,alpha-trehalose hydrolysis",
+    "smiles": "OC[C@H]1O[C@H](O[C@H]2O[C@H](CO)[C@@H](O)[C@H](O)[C@H]2O)[C@H](O)[C@@H](O)[C@@H]1O.[H]O[H]>>OC[C@H]1O[C@H](O)[C@H](O)[C@@H](O)[C@@H]1O.OC[C@H]1O[C@@H](O)[C@H](O)[C@@H](O)[C@@H]1O"
+  },
+  "conditions": {
+    "target_temperature_c": 60,
+    "ph": 7.0,
+    "hold_minutes": 30
+  },
+  "sequence_sha256": "2a7c15974d2c490d8e7f2b6c8f03c389a6ab330535f65de5fd1c85336b4a3c9b",
+  "sequence_source": "https://rest.uniprot.org/uniprotkb/P32356.fasta",
+  "sequence_reference": "swissprot-2026_03-tax559292",
+  "chain": "A",
+  "structure_sha256": "cb55430378a4ec529d2006965cd53e8afea6f3b4242abfeacb341290ce31fb00",
+  "structure_source": "https://alphafold.ebi.ac.uk/files/AF-P32356-F1-model_v6.pdb",
+  "structure_kind": "predicted",
+  "structure_mapping": {
+    "sha256": "cb55430378a4ec529d2006965cd53e8afea6f3b4242abfeacb341290ce31fb00",
+    "chain": "A",
+    "auth_start": 1,
+    "auth_end": 751,
+    "reference_start": 1,
+    "structure_kind": "predicted",
+    "source": "https://alphafold.ebi.ac.uk/files/AF-P32356-F1-model_v6.pdb"
+  },
+  "n_candidates_examined": 3,
+  "n_purified_neutral_candidates": 1,
+  "rationale": "Selected from the actual S288C panel using purified cytosolic neutral trehalase activity. Among eligible proteins, prefer target-condition activity attributable to the sequence or accession, then the EzHit rank and the yeast-restricted Horizyn rank. Coordinate availability is checked after selection.",
+  "selected_evidence": {
+    "gene": "NTH1",
+    "sequence_sha256": "2a7c15974d2c490d8e7f2b6c8f03c389a6ab330535f65de5fd1c85336b4a3c9b",
+    "enzyme_class": "cytosolic_neutral_trehalase",
+    "preparation": "purified_protein",
+    "summary": "Plank et al. measured glucose release from trehalose with purified recombinant Nth1. Phosphorylation and 14-3-3 binding affect activity. This identifies the active protein; the experiment does not establish the exact sequence of the yeast donor or continuous activity at the target temperature.",
+    "source": "https://pmc.ncbi.nlm.nih.gov/articles/PMC7124472/",
+    "locator": "Figure 9 and trehalase activity assay methods.",
+    "additional_source": "https://doi.org/10.1073/pnas.1714491114"
+  },
+  "target_condition_evidence": {
+    "activity_support": "insufficient_evidence",
+    "reference_sequence_check": "no_reference_sequence_in_matched_records",
+    "n_observations": 3,
+    "n_at_target_rate_observations": 0,
+    "activity_evidence": [],
+    "n_stability_observations": 0,
+    "n_matching_hold_observations": 0,
+    "hold_evidence": []
+  },
+  "target_condition_interpretation": "Rate observations refer to assay temperature and pH. Post-hold observations refer to the recorded preparation and readout. Missing measurements leave activity unknown.",
+  "comparisons": [
+    {
+      "accession": "P48016",
+      "sequence_sha256": "aa75d1f45e4bed990b303bf30562dafefbfc0536c58b36fca319905ee9d0c411",
+      "length": 1211,
+      "horizyn_rank_s288c": 1,
+      "horizyn_rank_global": 16,
+      "horizyn_score": 0.7201324105262756,
+      "ezhit_rank": 3,
+      "ezhit_probability": 0.5639662146568298,
+      "ezhit_encoded_residues": 1022,
+      "ezhit_truncated": true,
+      "literature": {
+        "gene": "ATH1",
+        "sequence_sha256": "aa75d1f45e4bed990b303bf30562dafefbfc0536c58b36fca319905ee9d0c411",
+        "enzyme_class": "acid_trehalase",
+        "preparation": "purified_protein",
+        "summary": "Alizadeh and Klionsky purified yeast vacuolar acid trehalase and identified Ath1p by peptide sequence and immunodetection. This is direct evidence for the acid isoenzyme.",
+        "source": "https://doi.org/10.1016/0014-5793(96)00751-X",
+        "locator": "Author abstract, purification and identification of the ATH1 gene product."
+      },
+      "target_condition_evidence": {
+        "activity_support": "insufficient_evidence",
+        "reference_sequence_check": "no_reference_sequence_in_matched_records",
+        "n_observations": 0,
+        "n_at_target_rate_observations": 0,
+        "activity_evidence": [],
+        "n_stability_observations": 0,
+        "n_matching_hold_observations": 0,
+        "hold_evidence": []
+      },
+      "meets_parent_criteria": false,
+      "exclusion_reason": "The identified enzyme is an acid trehalase; the requested parent is a cytosolic neutral isoenzyme."
+    },
+    {
+      "accession": "P32356",
+      "sequence_sha256": "2a7c15974d2c490d8e7f2b6c8f03c389a6ab330535f65de5fd1c85336b4a3c9b",
+      "length": 751,
+      "horizyn_rank_s288c": 2,
+      "horizyn_rank_global": 35,
+      "horizyn_score": 0.7051323652267456,
+      "ezhit_rank": 1,
+      "ezhit_probability": 0.9947765469551086,
+      "ezhit_encoded_residues": 751,
+      "ezhit_truncated": false,
+      "literature": {
+        "gene": "NTH1",
+        "sequence_sha256": "2a7c15974d2c490d8e7f2b6c8f03c389a6ab330535f65de5fd1c85336b4a3c9b",
+        "enzyme_class": "cytosolic_neutral_trehalase",
+        "preparation": "purified_protein",
+        "summary": "Plank et al. measured glucose release from trehalose with purified recombinant Nth1. Phosphorylation and 14-3-3 binding affect activity. This identifies the active protein; the experiment does not establish the exact sequence of the yeast donor or continuous activity at the target temperature.",
+        "source": "https://pmc.ncbi.nlm.nih.gov/articles/PMC7124472/",
+        "locator": "Figure 9 and trehalase activity assay methods.",
+        "additional_source": "https://doi.org/10.1073/pnas.1714491114"
+      },
+      "target_condition_evidence": {
+        "activity_support": "insufficient_evidence",
+        "reference_sequence_check": "no_reference_sequence_in_matched_records",
+        "n_observations": 3,
+        "n_at_target_rate_observations": 0,
+        "activity_evidence": [],
+        "n_stability_observations": 0,
+        "n_matching_hold_observations": 0,
+        "hold_evidence": []
+      },
+      "meets_parent_criteria": true,
+      "exclusion_reason": null
+    },
+    {
+      "accession": "P35172",
+      "sequence_sha256": "f97799f685260c58568413822738249aa67a2efbae3d13ac4eeb23f3a2370207",
+      "length": 780,
+      "horizyn_rank_s288c": 3,
+      "horizyn_rank_global": 90,
+      "horizyn_score": 0.664895236492157,
+      "ezhit_rank": 2,
+      "ezhit_probability": 0.9921101331710815,
+      "ezhit_encoded_residues": 780,
+      "ezhit_truncated": false,
+      "literature": {
+        "gene": "NTH2",
+        "sequence_sha256": "f97799f685260c58568413822738249aa67a2efbae3d13ac4eeb23f3a2370207",
+        "enzyme_class": "cytosolic_neutral_trehalase",
+        "preparation": "gene_linked_cellular_evidence",
+        "summary": "Jules et al. report a functional cytosolic trehalase encoded by NTH2 and its contribution to endogenous trehalose mobilization. Chen et al. also observe gene-dependent phenotypes. These observations support Nth2 as a candidate. This evidence set lacks a directly assayed, purified Nth2 preparation with specified provenance.",
+        "source": "https://doi.org/10.1128/AEM.00557-07",
+        "locator": "Jules et al., author abstract, functional NTH2 assignment and trehalose mobilization.",
+        "additional_source": "https://doi.org/10.1093/g3journal/jkae215"
+      },
+      "target_condition_evidence": {
+        "activity_support": "insufficient_evidence",
+        "reference_sequence_check": "no_reference_sequence_in_matched_records",
+        "n_observations": 1,
+        "n_at_target_rate_observations": 0,
+        "activity_evidence": [],
+        "n_stability_observations": 0,
+        "n_matching_hold_observations": 0,
+        "hold_evidence": []
+      },
+      "meets_parent_criteria": false,
+      "exclusion_reason": "Gene-linked evidence supports trehalase function; the requested purified-enzyme characterization is unresolved."
+    }
+  ],
+  "source_sha256": {
+    "shortlist": "2e8ab25ab8454f5fffd459850ea8dfa809965779dd17e4cf1f551a5be1dd164a",
+    "rerank": "fb0b5d89fb5e7cd092dc22a4ff44c0966640581dabe3f6ab1a94dc4cf10fdce0",
+    "thermal": "aa7de2b696c43ce691f59af03eb87f2b515ee7a9ca038c64a8d17fde37e1b8b9",
+    "conditions": "dca7daf6445828471a73ae31990d03c8121cc66cb195e98d4ca67e520c91f727",
+    "literature": "162c76f8e41e479abf5966e74880a6f529733999406989a26ccbd06d5d80064f",
+    "parents": "63faeea2e85423ab1f60be049be3a6a31ff02fd9ee2ce57a9531d1c4f44e28b3"
+  }
+}

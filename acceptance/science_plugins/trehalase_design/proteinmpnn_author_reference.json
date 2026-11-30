@@ -1,0 +1,18 @@
+{
+  "parent_accession": "P32356",
+  "backbone_filename": "AF-P32356-F1-model_v6.pdb",
+  "backbone_sha256": "cb55430378a4ec529d2006965cd53e8afea6f3b4242abfeacb341290ce31fb00",
+  "positions": [
+    225,
+    640
+  ],
+  "substitutions_compared": 38,
+  "maximum_absolute_error_nats": 0.0,
+  "adapter_seconds": 8.138825975358486,
+  "estimator": "native conditional_probs_only, ln P(mutant | WT context, backbone) - ln P(WT | WT context, backbone)",
+  "source_sha256": {
+    "protein_mpnn_run.py": "61f2c519a7f73fa12da9eb90da97b97ec2f8d5f31d42605639c7600cbd321cbe",
+    "protein_mpnn_utils.py": "74c8f9b7553422a7a0bbd705874844ee103c8926c2c96f154a87e0b824071e1b",
+    "v_48_020.pt": "c9cb4a671d79604111231f8dbfc7c590e06f1197453b7a6854ac6661a642f5bd"
+  }
+}

@@ -1,0 +1,83 @@
+{
+  "manifest": {
+    "capability_id": "thermompnn-stability",
+    "version": "1",
+    "kind": "SCIENTIFIC_TOOL",
+    "env_id": "glycosidase-thermompnn",
+    "entry": {
+      "argv_template": [
+        "{env.python}", "-I", "-B", "{entry_script}",
+        "--panel", "{in.panel}", "--structure", "{in.structure}",
+        "--shared", "{data.0}", "--out", "{out.dir}",
+        "--source", "{data.1}", "--config", "{data.2}",
+        "--checkpoint", "{weights.0}", "--backbone", "{weights.1}"
+      ],
+      "cwd": "{out.dir}"
+    },
+    "weights": [
+      {
+        "path": "{harness}/var/science-assets/glycosidase-stability/thermompnn/models/thermoMPNN_default.pt",
+        "sha256": "af449118ccfb4e34971d802321907ed82a8a035ae80f055bf8fc56009a4a838a",
+        "bytes": 38894003,
+        "load_mode": "WEIGHTS_ONLY"
+      },
+      {
+        "path": "{harness}/var/science-assets/glycosidase-stability/thermompnn/vanilla_model_weights/v_48_020.pt",
+        "sha256": "c9cb4a671d79604111231f8dbfc7c590e06f1197453b7a6854ac6661a642f5bd",
+        "bytes": 6681301,
+        "load_mode": "WEIGHTS_ONLY"
+      }
+    ],
+    "required_data": [
+      "{harness}/plugins/installed/org.gx.glycosidase-stability/1.0.0/panel.py",
+      "{harness}/var/science-assets/glycosidase-stability/thermompnn/transfer_model.py",
+      "{harness}/var/science-assets/glycosidase-stability/thermompnn/config.yaml",
+      "{harness}/var/science-assets/glycosidase-stability/thermompnn/protein_mpnn_utils.py",
+      "{harness}/var/science-assets/glycosidase-stability/thermompnn/model_utils.py",
+      "{harness}/plugins/installed/org.gx.glycosidase-stability/1.0.0/parents.json"
+    ],
+    "source": {
+      "path": "{harness}/var/science-assets/glycosidase-stability/thermompnn/transfer_model.py",
+      "sha256": "cddf49a119316785aca7e2653d25ebc37a436fda7655a43b7f634040e6dd92e2",
+      "upstream": "https://github.com/Kuhlman-Lab/ThermoMPNN/tree/370f76ec62bd929f7425e311d8df04a0d094990f"
+    },
+    "method_card": {
+      "family": "ThermoMPNN single-substitution stability prediction",
+      "mechanism": "Run the published single-mutant transfer model on ProteinMPNN v_48_020 backbone embeddings and two final hidden layers with a light-attention regression head. Subtract the wild-type output at the same site.",
+      "objective": "Score a panel of individual substitutions for the registered food-sugar glycosidase parent using the same mapped backbone as SA-MPNN. Supply the panel JSON first and registered parent PDB second, with empty parameters.",
+      "estimator": "ThermoMPNN ddG_pred in kcal/mol. Lower scores predict more favorable folding stability relative to the same wild type.",
+      "training_data_lineage": "Published thermoMPNN_default.pt trained on the Tsuboyama et al. Mega-scale protein stability data. Training and benchmark overlap for this parent is unknown.",
+      "applicable_domain": {
+        "parents": "Registered food-sugar glycosidases with an identified reference sequence and a mapped N, CA, C and O backbone.",
+        "variants": "Individual amino-acid substitutions at resolved parent positions."
+      }
+    },
+    "licence": "MIT",
+    "licence_basis": "ThermoMPNN code and bundled model assets are distributed in Kuhlman-Lab/ThermoMPNN under its MIT license.",
+    "resources": {
+      "cpu_threads": 2,
+      "wall_seconds": 600,
+      "memory_mib": 4096
+    },
+    "outputs": [
+      {
+        "name": "report.json",
+        "kind": "file:glycosidase_stability_scores",
+        "media_type": "application/json",
+        "required": true,
+        "nature": "model_prediction",
+        "source_roles": ["panel", "structure"],
+        "metric_specs": {
+          "n_scored": {
+            "reader": "json/1", "op": "integer/1", "pointer": "/n_scored", "unit": "variants",
+            "places": 0, "scope": {
+              "parent_id": "/parent_id", "sequence_sha256": "/sequence_sha256", "panel_sha256": "/panel_sha256"
+            }
+          }
+        }
+      }
+    ],
+    "limitations": "Predictions cover a single substitution on the supplied chain. Enzymatic activity at the target temperature, melting temperature, half-life and effects of combinations require separate evidence. A predicted structure contributes its coordinate uncertainty to each score."
+  },
+  "entry_script": "job-scripts/thermompnn.py"
+}

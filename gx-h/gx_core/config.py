@@ -68,8 +68,28 @@ def switch_enabled(name: str) -> bool:
     return _switch_value(name, switch(name))
 
 
-def switch_scope(name: str) -> str | None:
+def switch_scope(name: str) -> str | list[str] | None:
     return switch(name).get("scope")
+
+
+def scope_permitted(declared: Any, requested: str | None) -> bool:
+    """Whether a switch's declared scope covers this request.
+
+    A switch may name one scope as a string or several as a list, and ``None`` declares no
+    limit at all. Shared across checked_switch, jobs.limits.switch_finding, jobs.tools,
+    and mirrored in zero-import jobs.runner.
+    """
+    if declared is None or requested is None:
+        return True
+    allowed = declared if isinstance(declared, (list, tuple)) else (declared,)
+    return requested in allowed
+
+
+def scope_text(declared: Any) -> str:
+    """How a declared scope is named in a refusal: one scope, or the set of them."""
+    if isinstance(declared, (list, tuple)):
+        return ", ".join(repr(str(item)) for item in declared)
+    return repr(declared)
 
 
 def require_switch(name: str, *, scope: str | None = None) -> None:
@@ -86,9 +106,9 @@ def checked_switch(name: str, *, scope: str | None = None) -> dict[str, Any]:
             details={"switch": name},
         )
     declared = spec.get("scope")
-    if declared is not None and scope is not None and scope != declared:
+    if not scope_permitted(declared, scope):
         raise ApprovalRequired(
-            f"switch {name!r} is limited to scope {declared!r}, requested {scope!r}",
+            f"switch {name!r} is limited to scope {scope_text(declared)}, requested {scope!r}",
             details={"switch": name, "declared_scope": declared, "requested_scope": scope},
         )
     return spec

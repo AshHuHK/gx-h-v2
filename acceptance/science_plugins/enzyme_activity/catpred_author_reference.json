@@ -1,0 +1,137 @@
+{
+  "source": "https://github.com/maranasgroup/CatPred/tree/fabdf38c32a005acf3af916456a4727128bc10ef",
+  "route": "Published CatPred 1.0.1 create_csv_sh, create_pdbrecords.py, predict.py (CPU, ten production heads per endpoint), get_predictions. Each parent, its WT and requested individual mutants form one native batch. Protein embeddings are shared between the two endpoints. An independent read-only paper runner invoked these author routines outside GX.",
+  "units": {
+    "kcat": "s^-1",
+    "km": "mM",
+    "kcat_over_Km": "mM^-1 s^-1, derived from separate point predictions"
+  },
+  "rows": {
+    "P26208": {
+      "WT": {
+        "kcat": 82.4049220660907,
+        "kcat_log10": 1.9159531529871767,
+        "km": 3.4235046120422337,
+        "km_log10": 0.5344709172721687,
+        "kcat_over_Km": 24.070340602501318
+      },
+      "A17S": {
+        "kcat": 81.75798041868279,
+        "kcat_log10": 1.9125301550037652,
+        "km": 3.3759181453076414,
+        "km_log10": 0.5283919078966927,
+        "kcat_over_Km": 24.217998452457245
+      },
+      "S39T": {
+        "kcat": 77.66456593770923,
+        "kcat_log10": 1.8902229193449895,
+        "km": 3.422411140891995,
+        "km_log10": 0.5343321809780494,
+        "kcat_over_Km": 22.692938615629693
+      },
+      "T105V": {
+        "kcat": 84.97761351325336,
+        "kcat_log10": 1.9293045303239995,
+        "km": 3.422827378231215,
+        "km_log10": 0.5343849971302705,
+        "kcat_over_Km": 24.826730688699385
+      },
+      "N153Y": {
+        "kcat": 78.94335692087941,
+        "kcat_log10": 1.89731559002525,
+        "km": 3.4651485424069253,
+        "km_log10": 0.5397218564845988,
+        "kcat_over_Km": 22.78209893595055
+      },
+      "G168W": {
+        "kcat": 129.98272681660308,
+        "kcat_log10": 2.113885643486431,
+        "km": 3.9002096343505555,
+        "km_log10": 0.5910879507687711,
+        "kcat_over_Km": 33.327112899726785
+      },
+      "A246W": {
+        "kcat": 87.25552233514621,
+        "kcat_log10": 1.9407929226660108,
+        "km": 3.3843612821055635,
+        "km_log10": 0.5294767179750931,
+        "kcat_over_Km": 25.781976290917918
+      }
+    },
+    "Q72LF2": {
+      "WT": {
+        "kcat": 91.20265937898105,
+        "kcat_log10": 1.960007502108876,
+        "km": 17.161305998996493,
+        "km_log10": 1.2345503351779024,
+        "kcat_over_Km": 5.314435823492345
+      },
+      "G25A": {
+        "kcat": 90.90282437322523,
+        "kcat_log10": 1.958577377068511,
+        "km": 16.92807052139937,
+        "km_log10": 1.228607459605494,
+        "kcat_over_Km": 5.369945987542512
+      },
+      "L27V": {
+        "kcat": 88.41744870850367,
+        "kcat_log10": 1.9465379791538373,
+        "km": 16.805411781292314,
+        "km_log10": 1.225449158409305,
+        "kcat_over_Km": 5.261248570352168
+      },
+      "L45I": {
+        "kcat": 91.3185098528884,
+        "kcat_log10": 1.9605588160031735,
+        "km": 17.10384768401604,
+        "km_log10": 1.233093820331618,
+        "kcat_over_Km": 5.339062387595264
+      }
+    }
+  },
+  "raw_sha256": {
+    "P26208": {
+      "kcat": "bbf91d68cbcade0ae04ddad8d5e7dd690cdea605abcff35857bfb2d9286a4287",
+      "km": "7274f884d0f0b12706a89cb535adcfedee483a75b331774018786508b7ae6074"
+    },
+    "Q72LF2": {
+      "kcat": "f4e9f2b463f104a8a95d5c9ff3d56c00e2258b85bc59682297644a9c514756cd",
+      "km": "7e720c32076f6218516063bb6cb4faaf773fe9e926c865b8b29ea83931f370d8"
+    }
+  },
+  "predictions_sha256": {
+    "P26208": {
+      "kcat": "b67cbf8086be46a7452241e4f1a0d21f2caaca61313932f6f737439e779811ec",
+      "km": "6f8ef156e01cdfb930110756d3153610f690bf6fe6e52cf95767cfd9e355e692"
+    },
+    "Q72LF2": {
+      "kcat": "6e968db001211908ba9256abd740dcd7e00a597c901a8ae560ecb6b4ac5d6e2e",
+      "km": "542812fab549b04e47797c46c9a98e6b3c014aa6c6c79cfa20d9b573cd42e595"
+    }
+  },
+  "parents": {
+    "P26208": {
+      "panel_sha256": "0b95694ce88272102ae0bb3b8b94a3d1039bc8d48c35a7027fe5faacfc63c0b6",
+      "sequence_sha256": "211afd2fc823534049b9a74f06ee2fcd1c2238d520f5e801d11f5e865dd2bca7"
+    },
+    "Q72LF2": {
+      "panel_sha256": "d1e0d607d3ede0e3d365bddd4b8fd123a294e93e63274a0deb46ad4050fad2a9",
+      "sequence_sha256": "9c2ac69a59b442aa7fadbc340445697847c19d95dd3caad6033ab3d0e78c0f5c"
+    }
+  },
+  "input_sha256": {
+    "P26208": {
+      "kcat": "ae2d73fd77bc88759b109ab7cde698dc4f63e2a45c7d0c954a07b272c161d3bc",
+      "km": "e67f9f3bf4a97d99c7d477a5d8ce02f99f1baea5ff94ff91ae232540b9a125fb"
+    },
+    "Q72LF2": {
+      "kcat": "8b8fe7124640eb1f99091d7e09bd0112555bee049dc5ff489f26141400d3bbaf",
+      "km": "535e9dab879145cdad5c237a3fe982de4be036e7ba923989f1402fb61fe61e74"
+    }
+  },
+  "encoding": {
+    "kcat": "ChEBI sugar structure plus water (.O), author canonicalizes complete hydrolysis reactant set.",
+    "km": "ChEBI sugar structure alone.",
+    "kcat_over_Km": "Author kcat point estimate divided by independent author Km point estimate on the sugar."
+  }
+}

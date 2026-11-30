@@ -275,8 +275,9 @@ def gpu_job_within_limits(ctx: Ctx, *, subject: Subject, request: Mapping[str, A
     if resources["wall_seconds"] > int(limits["max_wall_minutes"]) * 60:
         reasons.append(f"time limit {resources['wall_seconds']} s is above gpu.max_wall_minutes")
     declared = config.switch_scope("gpu_jobs")
-    if declared is not None and gpu["scope"] != declared:
-        reasons.append(f"switch gpu_jobs is limited to scope {declared!r}; the capability's is {gpu['scope']!r}")
+    if not config.scope_permitted(declared, gpu["scope"]):
+        reasons.append(f"switch gpu_jobs is limited to scope {config.scope_text(declared)}; "
+                       f"the capability's is {gpu['scope']!r}")
 
     # gpu.max_concurrent_gpu_jobs is kept by the device lease: a runner starts its tool only
     # while it holds the lock, so a job admitted now waits behind those in flight.

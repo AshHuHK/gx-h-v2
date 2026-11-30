@@ -1,0 +1,426 @@
+{
+  "schema": "gx.food_trehalase_proposal/1",
+  "parent_id": "P32356",
+  "chain": "A",
+  "sequence_sha256": "2a7c15974d2c490d8e7f2b6c8f03c389a6ab330535f65de5fd1c85336b4a3c9b",
+  "structure_sha256": "cb55430378a4ec529d2006965cd53e8afea6f3b4242abfeacb341290ce31fb00",
+  "parent_sha256": "d4451b540b0a44dc6431f74b360492da4d7a049b57e0c9b34db45e2818c1bb80",
+  "panel_sha256": "e1fbee54bad01c63c6f3bccaded908d3b5c7287347a87dccfca1fc33ca216949",
+  "rhea_id": 32676,
+  "conditions": {
+    "target_temperature_c": 60,
+    "ph": 7.0,
+    "hold_minutes": 30
+  },
+  "n_variants": 6,
+  "selection_rule": "Top three positive-scoring distinct positions separately in each route, then union identical substitutions. Rankings are computed before thermal or activity models.",
+  "claim_scope": "Hypotheses for screening. Neither proposal score estimates temperature tolerance or activity. Related species are phylogenetically correlated. ThermoMPNN and SA-MPNN both reuse ProteinMPNN representations.",
+  "eligibility": {
+    "crystal_study": "https://doi.org/10.1073/pnas.1714491114",
+    "feature_source": "https://rest.uniprot.org/uniprotkb/P32356.json",
+    "functional_and_mutagenesis_positions": [
+      20,
+      21,
+      58,
+      60,
+      83,
+      114,
+      116,
+      118,
+      120,
+      124,
+      125,
+      135,
+      149,
+      260,
+      302,
+      309,
+      310,
+      346,
+      355,
+      356,
+      357,
+      424,
+      473,
+      475,
+      476,
+      478,
+      674,
+      686,
+      690,
+      691
+    ],
+    "crystal_sources": {
+      "5M4A": {
+        "url": "https://files.rcsb.org/download/5M4A.pdb",
+        "sha256": "ee3718ee78ccb22854cd74d498c0ad837520093eab89c172e39ee58daa54f7ad"
+      },
+      "5N6N": {
+        "url": "https://files.rcsb.org/download/5N6N.pdb",
+        "sha256": "ac2e38a53c5fc9a4e67600fc83cfa01c1ebdccd9da4a15c69443e4e5d345424a"
+      }
+    },
+    "crystal_mapping": "5M4A chain A (Nth1) and B (two linked glucose units). 5N6N chain C (Nth1 and calcium 801) and chains A/B (Bmh1). Both DBREF align directly to P32356.",
+    "rule": "Restrict to catalytic domain 180-751, exclude mobile lid 683-702. Require WT residue atoms in both crystals, a mapped AlphaFold backbone with CA pLDDT >=80, no listed functional/mutagenesis position, AF CA >=12 A from both catalytic CAs, crystal heavy-atom distances >=10 A to trehalose, >=6 A to Bmh1 and >=10 A to calcium.",
+    "n_mapped": 751,
+    "n_observed_both_crystals": 536,
+    "n_missing_one_or_both_crystals": 215,
+    "excluded_counts_among_observed_nonexclusive": {
+      "outside_catalytic_domain": 0,
+      "mobile_lid_683_702": 4,
+      "annotated_functional_or_mutagenesis_site": 14,
+      "plddt_below_80": 0,
+      "within_12A_catalytic_CA": 55,
+      "within_10A_trehalose": 73,
+      "within_6A_bmh1": 23,
+      "within_10A_calcium": 3
+    },
+    "n_eligible": 413
+  },
+  "strategies": {
+    "homolog_consensus": {
+      "metadata": {
+        "source_dataset": "nth1_homologs.json",
+        "uniref_cluster": {
+          "id": "UniRef90_P32356",
+          "url": "https://rest.uniprot.org/uniref/UniRef90_P32356.json",
+          "updated": "2026-11-04",
+          "member_count": 13
+        },
+        "homolog_accessions": [
+          "A0AA35JF45",
+          "A0AA35NEM6",
+          "A0ABN8VQM5",
+          "A0ABN8WWM2",
+          "J8LQC9"
+        ],
+        "eligible_positions": 413,
+        "fully_covered_positions": 413,
+        "ranked_alternates": 9,
+        "ranking": "Strict alternative-residue majority in all five aligned species. Score is species fraction. Ties use ascending P32356 position.",
+        "interpretation": "These closely related Saccharomyces sequences identify naturally observed hypotheses. The panel is not temperature-selected and the fraction is not a predicted stability or activity."
+      },
+      "n_ranked": 9,
+      "ranking_sha256": "88a82dd15b1c715144cc1d6f63fbe8c8da6ddac6e061416edb8f15b8030d9c13",
+      "selected": [
+        "R375K",
+        "D508N",
+        "A530D"
+      ]
+    },
+    "proteinmpnn": {
+      "metadata": {
+        "model": "ProteinMPNN",
+        "checkpoint": "v_48_020.pt",
+        "source_url": "https://github.com/dauparas/ProteinMPNN",
+        "upstream_files_sha256": {
+          "protein_mpnn_run.py": "61f2c519a7f73fa12da9eb90da97b97ec2f8d5f31d42605639c7600cbd321cbe",
+          "protein_mpnn_utils.py": "74c8f9b7553422a7a0bbd705874844ee103c8926c2c96f154a87e0b824071e1b",
+          "v_48_020.pt": "c9cb4a671d79604111231f8dbfc7c590e06f1197453b7a6854ac6661a642f5bd"
+        },
+        "estimator": "native conditional_probs_only, ln P(mutant | WT context, backbone) - ln P(WT | WT context, backbone)",
+        "claim": "sequence compatibility with the supplied single-chain backbone",
+        "seed": 37,
+        "decoding_orders": 1,
+        "device": "cpu",
+        "inference_backbone_noise_angstrom": 0.0,
+        "first_mapped_position": 1,
+        "last_mapped_position": 751,
+        "eligible_site_count": 413,
+        "site_sampling": "middle index of each of up to 16 equal-count strata of eligible canonical positions",
+        "scored_positions": [
+          195,
+          226,
+          252,
+          279,
+          323,
+          362,
+          388,
+          414,
+          461,
+          506,
+          532,
+          557,
+          584,
+          610,
+          654,
+          734
+        ],
+        "substitutions_scored": 304
+      },
+      "n_ranked": 304,
+      "ranking_sha256": "891b5f197a18c6a9c87d669dae7edf08e54e19ab791a1a649561ed65dcf5354e",
+      "selected": [
+        "R610E",
+        "K461E",
+        "F388M"
+      ]
+    }
+  },
+  "rows": [
+    {
+      "id": "R375K",
+      "position": 375,
+      "wild_type": "R",
+      "mutant": "K",
+      "structure_evidence": {
+        "af_plddt": 97.5,
+        "min_catalytic_CA_A": 36.3448,
+        "min_bound_trehalose_heavy_atom_A": 31.0355,
+        "min_bmh1_heavy_atom_A": 35.4451,
+        "min_calcium_heavy_atom_A": 51.6969
+      },
+      "nominations": {
+        "homolog_consensus": {
+          "rank": 1,
+          "position": 375,
+          "wild_type": "R",
+          "mutant": "K",
+          "score": 1.0,
+          "support_count": 5,
+          "species_count": 5,
+          "residue_counts": {
+            "K": 5
+          },
+          "alignment_observations": [
+            {
+              "accession": "A0AA35JF45",
+              "donor_position": 375,
+              "residue": "K"
+            },
+            {
+              "accession": "A0AA35NEM6",
+              "donor_position": 375,
+              "residue": "K"
+            },
+            {
+              "accession": "A0ABN8VQM5",
+              "donor_position": 376,
+              "residue": "K"
+            },
+            {
+              "accession": "A0ABN8WWM2",
+              "donor_position": 376,
+              "residue": "K"
+            },
+            {
+              "accession": "J8LQC9",
+              "donor_position": 375,
+              "residue": "K"
+            }
+          ]
+        }
+      },
+      "all_available_proposal_scores": {
+        "homolog_consensus": {
+          "rank": 1,
+          "score": 1.0
+        }
+      }
+    },
+    {
+      "id": "D508N",
+      "position": 508,
+      "wild_type": "D",
+      "mutant": "N",
+      "structure_evidence": {
+        "af_plddt": 98.69,
+        "min_catalytic_CA_A": 33.3333,
+        "min_bound_trehalose_heavy_atom_A": 26.924,
+        "min_bmh1_heavy_atom_A": 36.4048,
+        "min_calcium_heavy_atom_A": 52.0778
+      },
+      "nominations": {
+        "homolog_consensus": {
+          "rank": 2,
+          "position": 508,
+          "wild_type": "D",
+          "mutant": "N",
+          "score": 1.0,
+          "support_count": 5,
+          "species_count": 5,
+          "residue_counts": {
+            "N": 5
+          },
+          "alignment_observations": [
+            {
+              "accession": "A0AA35JF45",
+              "donor_position": 508,
+              "residue": "N"
+            },
+            {
+              "accession": "A0AA35NEM6",
+              "donor_position": 508,
+              "residue": "N"
+            },
+            {
+              "accession": "A0ABN8VQM5",
+              "donor_position": 509,
+              "residue": "N"
+            },
+            {
+              "accession": "A0ABN8WWM2",
+              "donor_position": 509,
+              "residue": "N"
+            },
+            {
+              "accession": "J8LQC9",
+              "donor_position": 508,
+              "residue": "N"
+            }
+          ]
+        }
+      },
+      "all_available_proposal_scores": {
+        "homolog_consensus": {
+          "rank": 2,
+          "score": 1.0
+        }
+      }
+    },
+    {
+      "id": "A530D",
+      "position": 530,
+      "wild_type": "A",
+      "mutant": "D",
+      "structure_evidence": {
+        "af_plddt": 98.75,
+        "min_catalytic_CA_A": 36.8215,
+        "min_bound_trehalose_heavy_atom_A": 32.9689,
+        "min_bmh1_heavy_atom_A": 46.3249,
+        "min_calcium_heavy_atom_A": 60.8009
+      },
+      "nominations": {
+        "homolog_consensus": {
+          "rank": 3,
+          "position": 530,
+          "wild_type": "A",
+          "mutant": "D",
+          "score": 1.0,
+          "support_count": 5,
+          "species_count": 5,
+          "residue_counts": {
+            "D": 5
+          },
+          "alignment_observations": [
+            {
+              "accession": "A0AA35JF45",
+              "donor_position": 530,
+              "residue": "D"
+            },
+            {
+              "accession": "A0AA35NEM6",
+              "donor_position": 530,
+              "residue": "D"
+            },
+            {
+              "accession": "A0ABN8VQM5",
+              "donor_position": 531,
+              "residue": "D"
+            },
+            {
+              "accession": "A0ABN8WWM2",
+              "donor_position": 531,
+              "residue": "D"
+            },
+            {
+              "accession": "J8LQC9",
+              "donor_position": 530,
+              "residue": "D"
+            }
+          ]
+        }
+      },
+      "all_available_proposal_scores": {
+        "homolog_consensus": {
+          "rank": 3,
+          "score": 1.0
+        }
+      }
+    },
+    {
+      "id": "R610E",
+      "position": 610,
+      "wild_type": "R",
+      "mutant": "E",
+      "structure_evidence": {
+        "af_plddt": 97.56,
+        "min_catalytic_CA_A": 19.6233,
+        "min_bound_trehalose_heavy_atom_A": 21.3611,
+        "min_bmh1_heavy_atom_A": 29.3263,
+        "min_calcium_heavy_atom_A": 35.4248
+      },
+      "nominations": {
+        "proteinmpnn": {
+          "rank": 1,
+          "position": 610,
+          "wild_type": "R",
+          "mutant": "E",
+          "score": 3.5779953002929688
+        }
+      },
+      "all_available_proposal_scores": {
+        "proteinmpnn": {
+          "rank": 1,
+          "score": 3.5779953002929688
+        }
+      }
+    },
+    {
+      "id": "K461E",
+      "position": 461,
+      "wild_type": "K",
+      "mutant": "E",
+      "structure_evidence": {
+        "af_plddt": 96.31,
+        "min_catalytic_CA_A": 19.6443,
+        "min_bound_trehalose_heavy_atom_A": 18.5433,
+        "min_bmh1_heavy_atom_A": 49.8542,
+        "min_calcium_heavy_atom_A": 46.9072
+      },
+      "nominations": {
+        "proteinmpnn": {
+          "rank": 2,
+          "position": 461,
+          "wild_type": "K",
+          "mutant": "E",
+          "score": 2.6076443195343018
+        }
+      },
+      "all_available_proposal_scores": {
+        "proteinmpnn": {
+          "rank": 2,
+          "score": 2.6076443195343018
+        }
+      }
+    },
+    {
+      "id": "F388M",
+      "position": 388,
+      "wild_type": "F",
+      "mutant": "M",
+      "structure_evidence": {
+        "af_plddt": 98.81,
+        "min_catalytic_CA_A": 28.589,
+        "min_bound_trehalose_heavy_atom_A": 22.5382,
+        "min_bmh1_heavy_atom_A": 38.2368,
+        "min_calcium_heavy_atom_A": 48.5328
+      },
+      "nominations": {
+        "proteinmpnn": {
+          "rank": 7,
+          "position": 388,
+          "wild_type": "F",
+          "mutant": "M",
+          "score": 1.0665717124938965
+        }
+      },
+      "all_available_proposal_scores": {
+        "proteinmpnn": {
+          "rank": 7,
+          "score": 1.0665717124938965
+        }
+      }
+    }
+  ]
+}

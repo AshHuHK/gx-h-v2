@@ -1,0 +1,113 @@
+{
+  "run_id": "gxr_01m8nda5p0hjeqmssm",
+  "goal_status": "CLOSED",
+  "close_event": 555,
+  "decision_ref": "gxa_f41d37a1ac6f6ba57789808c1fa69706c0cd4b261b2c572726ecc33cc3b5229c",
+  "decision_evidence_refs": [
+    "gxa_01m8nda5pcfhbnkkr8",
+    "gxa_01m8nda5pgxpp4k7q6",
+    "gxa_01m8ndcrbcgaxyv840",
+    "gxa_01m8ndcrc99d6are2h",
+    "gxa_01m8ndf07cw470bktq",
+    "gxa_01m8ndf07f364y2e3k",
+    "gxa_01m8ndhyjhtkwh05ev",
+    "gxa_01m8ndk2y7r1175ypm",
+    "gxa_01m8ndk2ybam0gmd8q",
+    "gxa_01m8ndkrhd5sep9gqx",
+    "gxa_01m8ndkrhkz5chdnjz",
+    "gxa_01m8ndmz169vqa5h8c",
+    "gxa_01m8ndmz125ksjjt1j",
+    "gxa_01m8ndpfxtygp86wb3",
+    "gxa_01m8ndpfy1m834x4ae",
+    "gxa_01m8ndpfxw1v0gmq38",
+    "gxa_01m8ndpfxzwxjy2fs9",
+    "gxa_01m8nds6rsfw36w5nw",
+    "gxa_01m8ndpv6v1hvwfaww",
+    "gxa_01m8ndvz9hcwjejma8",
+    "gxa_01m8ndt9j33hqqbfdj",
+    "gxa_01m8ndsfm5qf98c0ve",
+    "gxa_01m8ndw8yd6n7rxqy0",
+    "gxa_01m8ne18gpv75s2m9y"
+  ],
+  "materials": [
+    {
+      "artifact_ref": "gxa_01m8nda5pcfhbnkkr8",
+      "sha256": "ac9681605530498dc9d36e001956d3b294c20840693ff77f4f1a51a8779dba7c",
+      "bytes": 37,
+      "role": "query"
+    },
+    {
+      "artifact_ref": "gxa_01m8nda5pgxpp4k7q6",
+      "sha256": "dca7daf6445828471a73ae31990d03c8121cc66cb195e98d4ca67e520c91f727",
+      "bytes": 68,
+      "role": "conditions"
+    }
+  ],
+  "scientific_chain": {
+    "jobs": {
+      "glycosidase-activity-review": "gxj_01m8ne185pe0dk1sjy",
+      "trehalase-assay-materials": "gxj_01m8ndpfgp3pmd5h2d",
+      "trehalase-variant-proposal": "gxj_01m8ndmk1k13ghk1a5",
+      "trehalase-parent-prepare": "gxj_01m8ndkr6d90n83hd7",
+      "enzyme-thermal-evidence": "gxj_01m8ndjsbex31kfez2",
+      "enzyme-ezhit": "gxj_01m8ndfqtwafqxt4b2",
+      "glycosidase-yeast-shortlist": "gxj_01m8ndez2za7xgnspx",
+      "horizyn1-author-search": "gxj_01m8ndcbp5m2633hfv",
+      "glycosidase-stability-compare": "gxj_01m8ndw8kg01wjs08d",
+      "thermompnn-stability": "gxj_01m8ndpft3c2kx46dp",
+      "sa-mpnn-stability": "gxj_01m8ndpfnevx555jtr",
+      "dltkcat-activity": "gxj_01m8nds6sfsxybws7s",
+      "catpred-activity": "gxj_01m8ndqt5pmaveeztf",
+      "catapro-activity": "gxj_01m8ndqt1f0nbdvgzx"
+    },
+    "parent": {
+      "rank": 2,
+      "global_rank": 35,
+      "accession": "P32356",
+      "score": 0.7051323652267456,
+      "length": 751,
+      "sequence_sha256": "2a7c15974d2c490d8e7f2b6c8f03c389a6ab330535f65de5fd1c85336b4a3c9b"
+    },
+    "selected_substitutions_by_strategy": {
+      "homolog_consensus": [
+        "R375K",
+        "D508N",
+        "A530D"
+      ],
+      "proteinmpnn": [
+        "R610E",
+        "K461E",
+        "F388M"
+      ]
+    },
+    "n_variants": 6,
+    "shared_inputs": {
+      "panel": {
+        "artifact_ref": "gxa_01m8ndmz125ksjjt1j",
+        "sha256": "e1fbee54bad01c63c6f3bccaded908d3b5c7287347a87dccfca1fc33ca216949"
+      },
+      "structure": {
+        "artifact_ref": "gxa_01m8ndkrhkz5chdnjz",
+        "sha256": "cb55430378a4ec529d2006965cd53e8afea6f3b4242abfeacb341290ce31fb00"
+      },
+      "assay": {
+        "artifact_ref": "gxa_01m8ndpfxtygp86wb3",
+        "sha256": "f6333eb22b18705879812ace43b202104efaf049370ff011b9293dd007e06d07"
+      }
+    },
+    "review_ref": "gxa_01m8ne18gpv75s2m9y",
+    "n_observed_variants": 0,
+    "temperature_c": 60,
+    "ph": 7.0,
+    "duration_minutes": 30
+  },
+  "failed_attempts": [],
+  "start_added": {
+    "jobs": 14,
+    "host_turns": 14
+  },
+  "same_key_reopen_added": {
+    "jobs": 0,
+    "host_turns": 0
+  }
+}

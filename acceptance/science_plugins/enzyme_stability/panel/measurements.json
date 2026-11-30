@@ -1,0 +1,367 @@
+{
+  "schema": "gx.glycosidase_stability_measurements/1",
+  "parent_id": "P26208",
+  "sequence_sha256": "211afd2fc823534049b9a74f06ee2fcd1c2238d520f5e801d11f5e865dd2bca7",
+  "panel_sha256": "0b95694ce88272102ae0bb3b8b94a3d1039bc8d48c35a7027fe5faacfc63c0b6",
+  "cohorts": [
+    {
+      "id": "cd_tm_calfitter",
+      "endpoint": "Tm",
+      "unit": "degC",
+      "desirable_direction": "higher",
+      "source": "https://pmc.ncbi.nlm.nih.gov/articles/PMC12223823/#tbl2",
+      "selection": "All six published single mutants in Table 2. Designed using structural, evolutionary and prior experimental information. Model training overlap unknown.",
+      "conditions": {
+        "method": "circular dichroism at 222 nm, CalFitter fit",
+        "pH": 7.0,
+        "buffer": "10 mM potassium phosphate",
+        "scan_degC": [
+          20,
+          95
+        ],
+        "scan_degC_per_min": 1.0,
+        "concentration_mg_per_ml": 0.1
+      },
+      "measurements": [
+        {
+          "variant_id": "A17S",
+          "status": "measured",
+          "parent_value": 71.56,
+          "variant_value": 74.86,
+          "delta": 3.3,
+          "locator": "Table 2, CalFitter (°C) column: A17S",
+          "variant_reported_plus_minus": 0.59,
+          "parent_reported_plus_minus": 0.14
+        },
+        {
+          "variant_id": "S39T",
+          "status": "measured",
+          "parent_value": 71.56,
+          "variant_value": 72.79,
+          "delta": 1.23,
+          "locator": "Table 2, CalFitter (°C) column: S39T",
+          "variant_reported_plus_minus": 0.11,
+          "parent_reported_plus_minus": 0.14
+        },
+        {
+          "variant_id": "T105V",
+          "status": "measured",
+          "parent_value": 71.56,
+          "variant_value": 71.95,
+          "delta": 0.39,
+          "locator": "Table 2, CalFitter (°C) column: T105V",
+          "variant_reported_plus_minus": 0.11,
+          "parent_reported_plus_minus": 0.14
+        },
+        {
+          "variant_id": "N153Y",
+          "status": "measured",
+          "parent_value": 71.56,
+          "variant_value": 71.22,
+          "delta": -0.34,
+          "locator": "Table 2, CalFitter (°C) column: N153Y",
+          "variant_reported_plus_minus": 0.14,
+          "parent_reported_plus_minus": 0.14
+        },
+        {
+          "variant_id": "G168W",
+          "status": "measured",
+          "parent_value": 71.56,
+          "variant_value": 68.05,
+          "delta": -3.51,
+          "locator": "Table 2, CalFitter (°C) column: G168W",
+          "variant_reported_plus_minus": 0.35,
+          "parent_reported_plus_minus": 0.14
+        },
+        {
+          "variant_id": "A246W",
+          "status": "measured",
+          "parent_value": 71.56,
+          "variant_value": 70.83,
+          "delta": -0.73,
+          "locator": "Table 2, CalFitter (°C) column: A246W",
+          "variant_reported_plus_minus": 0.15,
+          "parent_reported_plus_minus": 0.14
+        }
+      ]
+    },
+    {
+      "id": "laminaribiose_efficiency_60c",
+      "endpoint": "target_temperature_activity",
+      "unit": "10^3 M^-1 s^-1",
+      "desirable_direction": "higher",
+      "source": "https://pmc.ncbi.nlm.nih.gov/articles/PMC12223823/#tbl4",
+      "selection": "The authors selected three single mutants for biochemical characterization after measuring Tm.",
+      "conditions": {
+        "analyte": "laminaribiose",
+        "metric": "kcat/Km",
+        "assay_temperature_degC": 60,
+        "pH": 5.5,
+        "reaction_minutes": 5,
+        "buffer": "0.1 M McIlvaine",
+        "readout": "released glucose",
+        "preincubation": "none specified"
+      },
+      "measurements": [
+        {
+          "variant_id": "A17S",
+          "status": "measured",
+          "parent_value": 278.0,
+          "variant_value": 122.0,
+          "delta": -156.0,
+          "locator": "Table 4, laminaribiose rows, kcat/Km column: A17S",
+          "variant_reported_plus_minus": 10.0,
+          "parent_reported_plus_minus": 30.0
+        },
+        {
+          "variant_id": "S39T",
+          "status": "measured",
+          "parent_value": 278.0,
+          "variant_value": 163.0,
+          "delta": -115.0,
+          "locator": "Table 4, laminaribiose rows, kcat/Km column: S39T",
+          "variant_reported_plus_minus": 18.0,
+          "parent_reported_plus_minus": 30.0
+        },
+        {
+          "variant_id": "T105V",
+          "status": "measured",
+          "parent_value": 278.0,
+          "variant_value": 122.0,
+          "delta": -156.0,
+          "locator": "Table 4, laminaribiose rows, kcat/Km column: T105V",
+          "variant_reported_plus_minus": 16.0,
+          "parent_reported_plus_minus": 30.0
+        },
+        {
+          "variant_id": "N153Y",
+          "status": "unmeasured",
+          "parent_value": 278.0,
+          "variant_value": null,
+          "delta": null,
+          "locator": "Table 4, laminaribiose rows, kcat/Km column; no published single-mutant reading for N153Y"
+        },
+        {
+          "variant_id": "G168W",
+          "status": "unmeasured",
+          "parent_value": 278.0,
+          "variant_value": null,
+          "delta": null,
+          "locator": "Table 4, laminaribiose rows, kcat/Km column; no published single-mutant reading for G168W"
+        },
+        {
+          "variant_id": "A246W",
+          "status": "unmeasured",
+          "parent_value": 278.0,
+          "variant_value": null,
+          "delta": null,
+          "locator": "Table 4, laminaribiose rows, kcat/Km column; no published single-mutant reading for A246W"
+        }
+      ]
+    },
+    {
+      "id": "heat_half_life_70c",
+      "endpoint": "thermal_half_life",
+      "unit": "min",
+      "desirable_direction": "higher",
+      "source": "https://pmc.ncbi.nlm.nih.gov/articles/PMC12223823/#fig2",
+      "selection": "The authors selected three single mutants for biochemical characterization after measuring Tm.",
+      "conditions": {
+        "metric": "preincubation duration for loss of 50% initial activity",
+        "preincubation_temperature_degC": 70,
+        "pH": 5.5,
+        "buffer": "0.1 M McIlvaine",
+        "enzyme_nM": 5,
+        "readout": "15 mM pNP-Glc for 5 min at each enzyme optimal temperature; optima differ between WT and mutants"
+      },
+      "measurements": [
+        {
+          "variant_id": "A17S",
+          "status": "measured",
+          "parent_value": 12,
+          "variant_value": 60,
+          "delta": 48.0,
+          "locator": "Figure 2C, printed legend: A17S"
+        },
+        {
+          "variant_id": "S39T",
+          "status": "measured",
+          "parent_value": 12,
+          "variant_value": 29,
+          "delta": 17.0,
+          "locator": "Figure 2C, printed legend: S39T"
+        },
+        {
+          "variant_id": "T105V",
+          "status": "measured",
+          "parent_value": 12,
+          "variant_value": 25,
+          "delta": 13.0,
+          "locator": "Figure 2C, printed legend: T105V"
+        },
+        {
+          "variant_id": "N153Y",
+          "status": "unmeasured",
+          "parent_value": 12,
+          "variant_value": null,
+          "delta": null,
+          "locator": "Figure 2C, printed legend; no published single-mutant reading for N153Y"
+        },
+        {
+          "variant_id": "G168W",
+          "status": "unmeasured",
+          "parent_value": 12,
+          "variant_value": null,
+          "delta": null,
+          "locator": "Figure 2C, printed legend; no published single-mutant reading for G168W"
+        },
+        {
+          "variant_id": "A246W",
+          "status": "unmeasured",
+          "parent_value": 12,
+          "variant_value": null,
+          "delta": null,
+          "locator": "Figure 2C, printed legend; no published single-mutant reading for A246W"
+        }
+      ]
+    },
+    {
+      "id": "cellulose_cocktail_glucose_70c",
+      "endpoint": "cocktail_glucose_yield",
+      "unit": "mM glucose",
+      "desirable_direction": "higher",
+      "source": "https://pmc.ncbi.nlm.nih.gov/articles/PMC12223823/#fig3",
+      "selection": "One single mutant evaluated in this assay. The authors also report multi-substitution variants outside the model panel.",
+      "conditions": {
+        "metric": "glucose concentration at process endpoint",
+        "starting_substrate": "microcrystalline cellulose (Sigmacell type 50)",
+        "pretreatment": "T. reesei cellulase, 52 °C, 24 h",
+        "parent_or_mutant_added_ug_per_ml": 5,
+        "assay_temperature_degC": 70,
+        "reaction_hours": 48,
+        "pH": 5.5,
+        "buffer": "0.1 M McIlvaine",
+        "readout": "glucose released by the pretreatment enzyme and beta-glucosidase together during the process"
+      },
+      "measurements": [
+        {
+          "variant_id": "A17S",
+          "status": "measured",
+          "parent_value": 2.58,
+          "variant_value": 4.5,
+          "delta": 1.92,
+          "locator": "Figure 3A, 70 °C series, printed glucose values, 1A_WT and 1A_A17S: A17S"
+        },
+        {
+          "variant_id": "S39T",
+          "status": "unmeasured",
+          "parent_value": 2.58,
+          "variant_value": null,
+          "delta": null,
+          "locator": "Figure 3A, 70 °C series, printed glucose values, 1A_WT and 1A_A17S; no published single-mutant reading for S39T"
+        },
+        {
+          "variant_id": "T105V",
+          "status": "unmeasured",
+          "parent_value": 2.58,
+          "variant_value": null,
+          "delta": null,
+          "locator": "Figure 3A, 70 °C series, printed glucose values, 1A_WT and 1A_A17S; no published single-mutant reading for T105V"
+        },
+        {
+          "variant_id": "N153Y",
+          "status": "unmeasured",
+          "parent_value": 2.58,
+          "variant_value": null,
+          "delta": null,
+          "locator": "Figure 3A, 70 °C series, printed glucose values, 1A_WT and 1A_A17S; no published single-mutant reading for N153Y"
+        },
+        {
+          "variant_id": "G168W",
+          "status": "unmeasured",
+          "parent_value": 2.58,
+          "variant_value": null,
+          "delta": null,
+          "locator": "Figure 3A, 70 °C series, printed glucose values, 1A_WT and 1A_A17S; no published single-mutant reading for G168W"
+        },
+        {
+          "variant_id": "A246W",
+          "status": "unmeasured",
+          "parent_value": 2.58,
+          "variant_value": null,
+          "delta": null,
+          "locator": "Figure 3A, 70 °C series, printed glucose values, 1A_WT and 1A_A17S; no published single-mutant reading for A246W"
+        }
+      ]
+    },
+    {
+      "id": "laminaran_cocktail_glucose_70c",
+      "endpoint": "cocktail_glucose_yield",
+      "unit": "mM glucose",
+      "desirable_direction": "higher",
+      "source": "https://pmc.ncbi.nlm.nih.gov/articles/PMC12223823/#fig3",
+      "selection": "One single mutant evaluated in this assay. The authors also report multi-substitution variants outside the model panel.",
+      "conditions": {
+        "metric": "glucose concentration at process endpoint",
+        "starting_substrate": "laminaran",
+        "pretreatment": "H. vulgare 1,3-β-endoglucanase, 50 °C, 24 h",
+        "parent_or_mutant_added_ug_per_ml": 5,
+        "assay_temperature_degC": 70,
+        "reaction_hours": 48,
+        "pH": 5.5,
+        "buffer": "0.1 M McIlvaine",
+        "readout": "glucose released by the pretreatment enzyme and beta-glucosidase together during the process"
+      },
+      "measurements": [
+        {
+          "variant_id": "A17S",
+          "status": "measured",
+          "parent_value": 0.13,
+          "variant_value": 0.26,
+          "delta": 0.13,
+          "locator": "Figure 3B, 70 °C series, printed glucose values, 1A_WT and 1A_A17S: A17S"
+        },
+        {
+          "variant_id": "S39T",
+          "status": "unmeasured",
+          "parent_value": 0.13,
+          "variant_value": null,
+          "delta": null,
+          "locator": "Figure 3B, 70 °C series, printed glucose values, 1A_WT and 1A_A17S; no published single-mutant reading for S39T"
+        },
+        {
+          "variant_id": "T105V",
+          "status": "unmeasured",
+          "parent_value": 0.13,
+          "variant_value": null,
+          "delta": null,
+          "locator": "Figure 3B, 70 °C series, printed glucose values, 1A_WT and 1A_A17S; no published single-mutant reading for T105V"
+        },
+        {
+          "variant_id": "N153Y",
+          "status": "unmeasured",
+          "parent_value": 0.13,
+          "variant_value": null,
+          "delta": null,
+          "locator": "Figure 3B, 70 °C series, printed glucose values, 1A_WT and 1A_A17S; no published single-mutant reading for N153Y"
+        },
+        {
+          "variant_id": "G168W",
+          "status": "unmeasured",
+          "parent_value": 0.13,
+          "variant_value": null,
+          "delta": null,
+          "locator": "Figure 3B, 70 °C series, printed glucose values, 1A_WT and 1A_A17S; no published single-mutant reading for G168W"
+        },
+        {
+          "variant_id": "A246W",
+          "status": "unmeasured",
+          "parent_value": 0.13,
+          "variant_value": null,
+          "delta": null,
+          "locator": "Figure 3B, 70 °C series, printed glucose values, 1A_WT and 1A_A17S; no published single-mutant reading for A246W"
+        }
+      ]
+    }
+  ]
+}

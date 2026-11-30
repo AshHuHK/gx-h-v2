@@ -1,0 +1,48 @@
+{
+  "id": "org.gx.model-protenix",
+  "version": "1.0.0",
+  "api_version": "1.0",
+  "kind": "bundle",
+  "entrypoint": "plugin:register",
+  "gx_compat": ">=3.0,<4.0",
+  "dependencies": [],
+  "labels": {
+    "gx_capability_collections": "fold_orthogonal",
+    "gx_capability_tags": "structure_prediction,co_folding,orthogonal_refold,independent_prediction,complex_prediction",
+    "gx_capability_tags_zh": "结构预测,共折叠,正交重折,独立预测,复合物预测",
+    "gx_science_io": "gx.protenix_request -> gx.protenix_fold/1"
+  },
+  "extensions": [
+    {
+      "id": "protenix-v2-fold",
+      "contract": "capability",
+      "version": "1.0"
+    },
+    {
+      "id": "protenix-v2-fold-binding",
+      "contract": "goal_method",
+      "version": "1.0"
+    },
+    {
+      "id": "protenix-20250630-fold",
+      "contract": "capability",
+      "version": "1.0"
+    },
+    {
+      "id": "protenix-20250630-fold-binding",
+      "contract": "goal_method",
+      "version": "1.0"
+    },
+    {
+      "id": "protenix-v2-fold-msa",
+      "contract": "capability",
+      "version": "1.0"
+    },
+    {
+      "id": "protenix-v2-fold-msa-binding",
+      "contract": "goal_method",
+      "version": "1.0"
+    }
+  ],
+  "description": "Predict a complex's structure with a named Protenix checkpoint, offline, and return the prediction next to the confidence upstream reported for it and the settings that produced it. Two checkpoints are offered as separate capabilities because their training data cutoffs differ, 2021-09-30 and 2025-06-30, and that difference decides what each may be used to judge."
+}

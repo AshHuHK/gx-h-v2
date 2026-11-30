@@ -1,0 +1,123 @@
+{
+  "manifest": {
+    "capability_id": "trehalase-assay-materials",
+    "version": "1",
+    "kind": "SCIENTIFIC_TOOL",
+    "env_id": "control-plane-python",
+    "entry": {
+      "argv_template": [
+        "{env.python}",
+        "-I",
+        "-B",
+        "{entry_script}",
+        "--parent",
+        "{in.parent}",
+        "--panel",
+        "{in.panel}",
+        "--panel-module",
+        "{data.0}",
+        "--activity-module",
+        "{data.1}",
+        "--out",
+        "{out.dir}"
+      ]
+    },
+    "method_card": {
+      "family": "trehalase_design",
+      "objective": "Make the prospective WT and candidate variants comparable on alpha,alpha-trehalose at the selected process conditions.",
+      "mechanism": "Read parent.json and panel.json in that order. Verify parent, sequence, coordinates, chain and substrate. Transfer the temperature, pH and hold time and bind both comparison inputs to the exact panel bytes.",
+      "estimator": "Panel size and count of supplied paired observations. The prospective cohort has zero supplied measurements.",
+      "training_data_lineage": "Deterministic transfer of the selected reaction, structural reference and proposed variants."
+    },
+    "source": {
+      "path": "{harness}/plugins/installed/org.gx.food-trehalase-design/1.0.0/job-scripts/assay.py",
+      "sha256": "2a367f6f6c26f486b24da29cab022159448f660f4d7699be67d28fe1416dc917"
+    },
+    "licence": "GX release source. Data and upstream model outputs retain their original terms.",
+    "licence_basis": "GX reference and substrate mappings and the exact input artifacts.",
+    "resources": {
+      "cpu_threads": 1,
+      "memory_mib": 256,
+      "wall_seconds": 60
+    },
+    "weights": [],
+    "required_data": [
+      "{harness}/plugins/installed/org.gx.glycosidase-stability/1.1.0/panel.py",
+      "{harness}/plugins/installed/org.gx.glycosidase-activity/1.1.0/activity.py",
+      "{harness}/plugins/installed/org.gx.glycosidase-stability/1.1.0/parents.json",
+      "{harness}/plugins/installed/org.gx.glycosidase-activity/1.1.0/substrates.json"
+    ],
+    "outputs": [
+      {
+        "name": "assay.json",
+        "kind": "file:glycosidase_activity_assay",
+        "required": true,
+        "nature": "analysis",
+        "media_type": "application/json",
+        "source_roles": [
+          "parent",
+          "panel"
+        ]
+      },
+      {
+        "name": "stability-measurements.json",
+        "kind": "file:glycosidase_stability_measurements",
+        "required": true,
+        "nature": "analysis",
+        "media_type": "application/json",
+        "source_roles": [
+          "parent",
+          "panel"
+        ]
+      },
+      {
+        "name": "activity-measurements.json",
+        "kind": "file:glycosidase_activity_measurements",
+        "required": true,
+        "nature": "analysis",
+        "media_type": "application/json",
+        "source_roles": [
+          "parent",
+          "panel"
+        ]
+      },
+      {
+        "name": "report.json",
+        "kind": "file:trehalase_assay_materials",
+        "required": true,
+        "nature": "analysis",
+        "media_type": "application/json",
+        "source_roles": [
+          "parent",
+          "panel"
+        ],
+        "metric_specs": {
+          "n_variants": {
+            "reader": "json/1",
+            "op": "integer/1",
+            "pointer": "/n_variants",
+            "unit": "1",
+            "places": 0,
+            "scope": {
+              "reaction": "/rhea_id",
+              "parent": "/parent_id"
+            }
+          },
+          "n_observed_pairs": {
+            "reader": "json/1",
+            "op": "integer/1",
+            "pointer": "/n_observed_pairs",
+            "unit": "1",
+            "places": 0,
+            "scope": {
+              "reaction": "/rhea_id",
+              "parent": "/parent_id"
+            }
+          }
+        }
+      }
+    ],
+    "limitations": "Empty cohorts record that no matched WT–variant measurements were supplied. Each predictor declares which assay conditions it actually uses."
+  },
+  "entry_script": "job-scripts/assay.py"
+}

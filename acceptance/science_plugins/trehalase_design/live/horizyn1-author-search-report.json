@@ -1,0 +1,74 @@
+{
+  "schema": "gx.enzyme_horizyn/1",
+  "method": "Horizyn-1 inf",
+  "device": "cpu",
+  "rhea_release": "142",
+  "query_rhea_id": 32676,
+  "reaction": {
+    "master": 32675,
+    "lr": 32676,
+    "label": "alpha,alpha-trehalose hydrolysis",
+    "smiles": "OC[C@H]1O[C@H](O[C@H]2O[C@H](CO)[C@@H](O)[C@H](O)[C@H]2O)[C@H](O)[C@@H](O)[C@@H]1O.[H]O[H]>>OC[C@H]1O[C@H](O)[C@H](O)[C@@H](O)[C@@H]1O.OC[C@H]1O[C@@H](O)[C@H](O)[C@@H](O)[C@@H]1O"
+  },
+  "direction": "LR",
+  "n_pool": 216132,
+  "n_scored": 216132,
+  "top_k": 3,
+  "preview": [
+    {
+      "rank": 1,
+      "accession": "P32359",
+      "score": 0.734751
+    },
+    {
+      "rank": 2,
+      "accession": "O43280",
+      "score": 0.728383
+    },
+    {
+      "rank": 3,
+      "accession": "A8J4S9",
+      "score": 0.728132
+    }
+  ],
+  "ranking_file": "ranked.tsv",
+  "selection": "first 3 rows of ranked.tsv",
+  "ties": "original author pool order",
+  "pool": "Horizyn SOTA published ProtT5 proteins",
+  "sorted_ids_sha256": "970657f08be0eabb6ff653402b593de133270d6759fec2d1409bffed560303f6",
+  "checkpoint_sha256": "730e1ac381cb1a75d21131510eeb75352ce4c1ac86bb3f1094e6cd715ff83c31",
+  "input_digests": {
+    "horizyn_v1_0_inf.ckpt": "730e1ac381cb1a75d21131510eeb75352ce4c1ac86bb3f1094e6cd715ff83c31",
+    "lightning_module.py": "d33169f6f50c9f836eef57e87f33371ccb299b6a4b63258e9f2952f1c58b28be",
+    "model.py": "97b1dc130bc554443bacea885aa1cb0ddb7e69fe47ce4a5b5f9037cbd95aecf7",
+    "prots_t5.h5": "ea607c1e242e0ca0fe6dcc2432c4d8a7242276a7fc0363ab38cce2a679ee20b6"
+  },
+  "metric": "dot product of normalized reaction and protein projections, float32",
+  "training_overlap": "The inf checkpoint includes the authors' train and test pairs. This rank estimates compatibility; catalytic activity requires measurement.",
+  "ranking": [
+    {
+      "rank": 1,
+      "accession": "P32359",
+      "score": 0.734751284122467,
+      "sequence_sha256": "3a36a19e11aaa5a323f0448b8304a936b5cf66a81de8004986667c3c31fd8e1a",
+      "length": 555
+    },
+    {
+      "rank": 2,
+      "accession": "O43280",
+      "score": 0.7283834218978882,
+      "sequence_sha256": "be563549ff8fa0badd3d2158f6fcb2dcf425c5af55b2273aa62469418d16d53d",
+      "length": 583
+    },
+    {
+      "rank": 3,
+      "accession": "A8J4S9",
+      "score": 0.7281315922737122,
+      "sequence_sha256": "7d48cc72b6d95b70d0439898d1294a273dc47928bff0c73bdf834005269de859",
+      "length": 626
+    }
+  ],
+  "pool_sha256": "9030b850b18485ea877217487bbf4c5e6875d10ca1494bb2c17ed37c8e9d54e8",
+  "source_pool": "horizyn_author",
+  "best_score": 0.734751284122467
+}

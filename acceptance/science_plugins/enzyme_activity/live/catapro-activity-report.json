@@ -1,0 +1,150 @@
+{
+  "parent_id": "P26208",
+  "substrate_id": "CHEBI:18411",
+  "temperature_c": 60,
+  "ph": 5.5,
+  "duration_minutes": 5,
+  "chain": "A",
+  "sequence_sha256": "211afd2fc823534049b9a74f06ee2fcd1c2238d520f5e801d11f5e865dd2bca7",
+  "panel_sha256": "0b95694ce88272102ae0bb3b8b94a3d1039bc8d48c35a7027fe5faacfc63c0b6",
+  "assay_sha256": "9539a21b70acdaf3d5d525a2119dc8aa88851a5496c71f0d23b48d2c489e52ce",
+  "substrate_smiles": "OC[C@H]1O[C@@H](O[C@H]2[C@H](O)[C@@H](CO)OC(O)[C@@H]2O)[C@H](O)[C@@H](O)[C@@H]1O",
+  "substrate_name": "laminaribiose",
+  "substrate_source": "https://www.ebi.ac.uk/chebi/searchId.do?chebiId=CHEBI:18411",
+  "schema": "gx.glycosidase_activity_scores/1",
+  "method": "catapro-activity@1",
+  "conditioned_on": [],
+  "units": {
+    "kcat": "s^-1",
+    "Km": "mM",
+    "kcat_over_Km": "mM^-1 s^-1"
+  },
+  "n_scored": 6,
+  "rows": [
+    {
+      "id": "WT",
+      "sequence_sha256": "211afd2fc823534049b9a74f06ee2fcd1c2238d520f5e801d11f5e865dd2bca7",
+      "values": {
+        "kcat": 52.54584468032822,
+        "Km": 0.18835181790150138,
+        "kcat_over_Km": 72.78035581314415
+      },
+      "log2_ratio_to_wt": {
+        "kcat": 0.0,
+        "Km": 0.0,
+        "kcat_over_Km": 0.0
+      }
+    },
+    {
+      "id": "A17S",
+      "position": 17,
+      "wild_type": "A",
+      "mutant": "S",
+      "sequence_sha256": "b499c83c2318ba43fae443ab6f516a11a39439352e30cadf9d0276a7942909e3",
+      "values": {
+        "kcat": 49.751446888003954,
+        "Km": 0.19114623678802084,
+        "kcat_over_Km": 68.86191220000461
+      },
+      "log2_ratio_to_wt": {
+        "kcat": -0.07883819733173336,
+        "Km": 0.021246839532254924,
+        "kcat_over_Km": -0.07984286122552042
+      }
+    },
+    {
+      "id": "S39T",
+      "position": 39,
+      "wild_type": "S",
+      "mutant": "T",
+      "sequence_sha256": "83e7fffc95050f62f3b9bf0f6164c298d2df273c553f231697c34efaf14b6142",
+      "values": {
+        "kcat": 51.82122786023734,
+        "Km": 0.19094882436466815,
+        "kcat_over_Km": 71.8224047533594
+      },
+      "log2_ratio_to_wt": {
+        "kcat": -0.02003348116782444,
+        "Km": 0.01975607988378858,
+        "kcat_over_Km": -0.019115146296050156
+      }
+    },
+    {
+      "id": "T105V",
+      "position": 105,
+      "wild_type": "T",
+      "mutant": "V",
+      "sequence_sha256": "30a156026686dae07c06b3990e816c5b5ce422c79479a457bab135b90ead900a",
+      "values": {
+        "kcat": 57.22944051101207,
+        "Km": 0.1850772077297693,
+        "kcat_over_Km": 77.3244341409663
+      },
+      "log2_ratio_to_wt": {
+        "kcat": 0.12318082228512317,
+        "Km": -0.025302719548085495,
+        "kcat_over_Km": 0.08737526639844617
+      }
+    },
+    {
+      "id": "N153Y",
+      "position": 153,
+      "wild_type": "N",
+      "mutant": "Y",
+      "sequence_sha256": "8de712504c199b70bc24190a4cb601d82b83a8189b86461a1d53f58982b258c1",
+      "values": {
+        "kcat": 49.608739281115675,
+        "Km": 0.1840950563377044,
+        "kcat_over_Km": 70.97311851553754
+      },
+      "log2_ratio_to_wt": {
+        "kcat": -0.08298238639301747,
+        "Km": -0.03297907242514775,
+        "kcat_over_Km": -0.03627640546086486
+      }
+    },
+    {
+      "id": "G168W",
+      "position": 168,
+      "wild_type": "G",
+      "mutant": "W",
+      "sequence_sha256": "b51104aafb1978ab5b6e5888020fdfe7075c53477d7c7e6a8887597ea5cb425f",
+      "values": {
+        "kcat": 58.0499450705037,
+        "Km": 0.18321080208415116,
+        "kcat_over_Km": 79.21740991642888
+      },
+      "log2_ratio_to_wt": {
+        "kcat": 0.143718021416249,
+        "Km": -0.03992539065964129,
+        "kcat_over_Km": 0.12226842748367162
+      }
+    },
+    {
+      "id": "A246W",
+      "position": 246,
+      "wild_type": "A",
+      "mutant": "W",
+      "sequence_sha256": "44625f6608982407c30b74f14a352bc4cbfaec4bb028fe961c4e9b8469f387b9",
+      "values": {
+        "kcat": 49.60980142470112,
+        "Km": 0.18411352677091325,
+        "kcat_over_Km": 73.80144757771065
+      },
+      "log2_ratio_to_wt": {
+        "kcat": -0.08295149802734247,
+        "Km": -0.03283433271163583,
+        "kcat_over_Km": 0.0201000099554296
+      }
+    }
+  ],
+  "metadata": {
+    "source_commit": "cc89b2c81768665cf6fd76dfda607ce88691f601",
+    "device": "cpu",
+    "folds": 10,
+    "estimator": "10 raised to the mean of the ten native fold log10 predictions per endpoint.",
+    "efficiency_head": "Direct CataPro activity head in s^-1 mM^-1.",
+    "conditioning": "Protein sequence and substrate SMILES only.",
+    "training_overlap": "No exact P26208 parent or one of the six published panel variant sequences in the three released training CSVs. Homolog and study overlap have not been excluded."
+  }
+}

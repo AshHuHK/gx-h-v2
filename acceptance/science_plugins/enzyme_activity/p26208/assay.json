@@ -1,0 +1,8 @@
+{
+  "schema": "gx.glycosidase_activity_assay/1",
+  "parent_id": "P26208",
+  "substrate_id": "CHEBI:18411",
+  "temperature_c": 60,
+  "ph": 5.5,
+  "duration_minutes": 5
+}

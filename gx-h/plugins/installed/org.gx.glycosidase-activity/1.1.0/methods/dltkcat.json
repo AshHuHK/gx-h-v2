@@ -1,0 +1,108 @@
+{
+  "manifest": {
+    "capability_id": "dltkcat-activity",
+    "version": "2",
+    "kind": "SCIENTIFIC_TOOL",
+    "env_id": "glycosidase-catapro",
+    "entry": {
+      "argv_template": [
+        "{env.python}",
+        "-I",
+        "-B",
+        "{entry_script}",
+        "--panel",
+        "{in.panel}",
+        "--assay",
+        "{in.assay}",
+        "--shared",
+        "{data.0}",
+        "--parents",
+        "{data.1}",
+        "--source",
+        "{data.2}",
+        "--checkpoint",
+        "{weights.0}",
+        "--scorer",
+        "{data.13}",
+        "--out",
+        "{out.dir}"
+      ],
+      "cwd": "{out.dir}"
+    },
+    "method_card": {
+      "family": "enzyme_activity",
+      "objective": "Estimate temperature-dependent sugar turnover on the same wild-type and single-substitution panel.",
+      "mechanism": "Supply the unlabeled variant panel followed by the matching sugar assay, with empty parameters. The released DLTKcat v1 network combines substrate graph attention, a chiral Morgan fingerprint and protein trimer embeddings with normalized Kelvin temperature and reciprocal Kelvin temperature.",
+      "estimator": "Exponentiate native log10 kcat predictions to obtain per-second turnover. Inputs beyond the 0–100 °C training span are identified as extrapolation.",
+      "training_data_lineage": "Released 21,643-row BRENDA/SABIO-RK processed temperature dataset. Both train and test contain the earlier Q72LF2 wild-type trehalose assay at 70 °C. No exact P32356 wild-type sequence or P32356 accession in the released training or test CSV. Variant, homolog and study overlap are unaudited.",
+      "applicable_domain": {
+        "parents": "P26208 on laminaribiose and Q72LF2 or P32356 on alpha,alpha-trehalose.",
+        "mutations": "Mapped single amino acid substitutions representable by the frozen trimer vocabulary."
+      }
+    },
+    "source": {
+      "path": "{harness}/var/science-assets/enzyme-activity/dltkcat/upstream/code/DLTKcat.py",
+      "sha256": "0257a42245b0678a362510389788a0e33e021c15717ce2d2643aaf7b8c89a253",
+      "upstream": "https://github.com/SizheQiu/DLTKcat/tree/42fb1d0112137810acc1b68ab20f3be11a4718ee"
+    },
+    "licence": "GPL-3.0 for the author repository.",
+    "licence_basis": "SizheQiu/DLTKcat LICENSE at source commit 42fb1d0.",
+    "resources": {
+      "cpu_threads": 2,
+      "wall_seconds": 480,
+      "memory_mib": 4096
+    },
+    "weights": [
+      {
+        "path": "{harness}/var/science-assets/enzyme-activity/dltkcat/upstream/data/performances/model_latentdim=40_outlayer=4_rmsetest=0.8854_rmsedev=0.908.pth",
+        "sha256": "3df0cbeaa901be19aa97ce4bb00f4f8612f1d54b634e152e08657e79ba79b03d",
+        "bytes": 4645590,
+        "load_mode": "WEIGHTS_ONLY"
+      }
+    ],
+    "required_data": [
+      "{harness}/plugins/installed/org.gx.glycosidase-activity/1.1.0/activity.py",
+      "{harness}/plugins/installed/org.gx.glycosidase-stability/1.1.0/parents.json",
+      "{harness}/var/science-assets/enzyme-activity/dltkcat/upstream/code/DLTKcat.py",
+      "{harness}/plugins/installed/org.gx.glycosidase-activity/1.1.0/substrates.json",
+      "{harness}/plugins/installed/org.gx.glycosidase-stability/1.1.0/panel.py",
+      "{harness}/var/science-assets/enzyme-activity/dltkcat/upstream/code/feature_functions.py",
+      "{harness}/var/science-assets/enzyme-activity/dltkcat/upstream/data/hyparams/param_2.pkl",
+      "{harness}/var/science-assets/enzyme-activity/dltkcat/upstream/data/dict/atom_dict.pkl",
+      "{harness}/var/science-assets/enzyme-activity/dltkcat/upstream/data/dict/bond_dict.pkl",
+      "{harness}/var/science-assets/enzyme-activity/dltkcat/upstream/data/dict/edge_dict.pkl",
+      "{harness}/var/science-assets/enzyme-activity/dltkcat/upstream/data/dict/fingerprint_dict.pkl",
+      "{harness}/var/science-assets/enzyme-activity/dltkcat/upstream/data/dict/word_dict.pkl",
+      "{harness}/var/science-assets/enzyme-activity/dltkcat/upstream/code/train_functions.py",
+      "{harness}/plugins/installed/org.gx.glycosidase-activity/1.0.0/job-scripts/dltkcat.py"
+    ],
+    "outputs": [
+      {
+        "name": "report.json",
+        "kind": "file:glycosidase_activity_scores",
+        "media_type": "application/json",
+        "required": true,
+        "nature": "model_prediction",
+        "source_roles": [
+          "panel",
+          "assay"
+        ],
+        "metric_specs": {
+          "n_scored": {
+            "reader": "json/1",
+            "op": "integer/1",
+            "pointer": "/n_scored",
+            "unit": "variants",
+            "places": 0,
+            "scope": {
+              "parent_id": "/parent_id",
+              "panel_sha256": "/panel_sha256"
+            }
+          }
+        }
+      }
+    ],
+    "limitations": "Kinetic predictions use reference temperature-dependent training parameters. pH, assay duration, thermal inactivation and residual activity do not enter the model. Unseen sequence or substrate feature tokens are reported as outside the trained vocabulary. Within-parent mutant effects require validation."
+  },
+  "entry_script": "job-scripts/dltkcat.py"
+}

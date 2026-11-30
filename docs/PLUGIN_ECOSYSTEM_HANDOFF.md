@@ -12,11 +12,11 @@
 |---|---|---|
 | 0 · 资产实测 | 实测就绪度总账、站点根、两处继承环境修复 | **已完成**，见 [阶段一报告](../../science-onboarding-20261128/PHASE1_ASSET_READINESS.md) |
 | 1 · 地基与首个方法 | 跨插件 I/O 契约、外部环境接入、逻辑挂载、逆折叠序列设计 | **已完成**，见 [本批验收](../acceptance/science_plugins/README.md) |
-| 2 · 生成式设计 | RFD4、BindCraft/BindCraft2、RFpeptides、Proteína-Complexa、AP.Novo，**与生物安全闸门同批** | 尚未建成 |
-| 3 · 折叠与界面评估 | AF3／Protenix／Boltz／Chai-1／HighFold 正交复折，界面与催化几何评估 | 尚未建成 |
-| 4 · 酶线 | 反应检索天然酶、数据库查询、CLIPZyme 配对筛选、理性改酶 | EzHit 与 Horizyn-1 支持指定酵母候选和作者全库检索。下游可用 BRENDA、SABIO-RK、CatLog 查询给定温度的催化测定及保温证据。26 库统一查询、CLIPZyme 与改酶仍待接入。[挖酶方法](../acceptance/science_plugins/enzyme_mining/README.md) · [温度测定](../acceptance/science_plugins/enzyme_thermal/README.md) |
-| 5 · Skills 与 Workflows | 一等公民 Skill 包、四条旗舰多阶段 Workflow | 尚未建成 |
-| 6 · 双分支同步 | 精简部署同步、两套环境全量回归 | 尚未执行 |
+| 2 · 生成式设计 | RFD4、BindCraft、AP.Novo 升版 `@2`（发布结构目录并接入 `protein_design` 集合，`rfd4@2 → mpnn@1 / rosetta@1` 真机消费闭环）；BindCraft2／RFpeptides／Proteína-Complexa 留待后续批次 | **Wave 1 已落地 `@2` 三生成器与下游消费链**，见 [Wave 1 整合报告](WAVE1_SCIENCE_INTEGRATION_REPORT.md) |
+| 3 · 折叠与界面评估 | AF3 9 库 CPU MSA 搜索、AF3／Protenix 正交复折（`fold_orthogonal` 7 方法）与同 Run／后继 Goal 显式 MSA 复用；Boltz／Chai-1／HighFold 留待后续批次 | **Wave 1 已落地 AF3/Protenix 与 MSA 链**，见 [MSA 接入报告](../acceptance/science_plugins/MSA_INTEGRATION_REPORT.md) · [Wave 1 整合报告](WAVE1_SCIENCE_INTEGRATION_REPORT.md) |
+| 4 · 酶线 | 反应检索天然酶、数据库查询、热稳定性（SA-MPNN/ThermoMPNN）、催化活性（CataPro/CatPred/DLTKcat）与 14-Job 海藻糖酶（Nth1/P32356）端到端闭环；CLIPZyme 与全库上新留待后续批次 | **Wave 1 已落地 `enzyme_stability`、`enzyme_activity` 与 `trehalase_design` 14-Job 全链**，见 [海藻糖酶接入报告](../acceptance/science_plugins/trehalase_design/INTEGRATION_REPORT.zh-TW.md) · [挖酶方法](../acceptance/science_plugins/enzyme_mining/README.md) · [温度测定](../acceptance/science_plugins/enzyme_thermal/README.md) |
+| 5 · Skills 与 Workflows | 一等公民 Skill 包、多阶段 Workflow（含大环 `@4`、MSA→AF3/Protenix、海藻糖酶 14-Job、蛋白设计 `@2` 消费链） | **Wave 1 三条核心科学工作流已接入站點门禁** |
+| 6 · 双分支同步 | 完整分支（`science/multi-workflow`）与精简分支（`integration/science-assets`）同步及 `--station-release-gate` 签收 | **Wave 1 执行中／按最终门禁提交签收**，见 [Wave 1 整合报告](WAVE1_SCIENCE_INTEGRATION_REPORT.md) |
 
 ## 回归分母
 
@@ -437,3 +437,19 @@ same filesystem, started from a short path, **finished in 65 seconds**.
 This applies to any method run through a Job that uses a torch DataLoader, so
 `org.gx.model-rfd4`, `org.gx.model-bindcraft` and `org.gx.model-apnovo` all give the child a
 short `TMPDIR` and refuse rather than proceed if they cannot get one under 70 characters.
+
+## Wave 1 科研能力整合与站点内核避坑（2026-11-30）
+
+完整实测数据、10 个新增插件摘要、双分支门禁与三类产物复用口径见
+[Wave 1 科研能力整合报告](WAVE1_SCIENCE_INTEGRATION_REPORT.md)。本节补充一条与 `AF_UNIX`
+同等重要的站点级运行时发现：
+
+### NumPy >= 2.4 与宿主机 THP 压缩停顿（`NUMPY_MADVISE_HUGEPAGE=0`）
+
+本机内核开启 `transparent_hugepage/defrag=[madvise]`，在长时间运行（351 天）后内存碎片化导致同步压缩失败率达 99.3%（`compact_stall` 累计 46.8M）。NumPy >= 2.4 默认对 `> 2 MiB` 的数组分配调用 `madvise(MADV_HUGEPAGE)`，导致 `Protenix.__init__` 内部 `scipy.stats.truncnorm.rvs` 产生大量 `majflt` 并在 1200 秒墙钟内卡死。
+
+控制实验（`gx-protenix` 同一环境、`scipy.stats.truncnorm.rvs(size=1_000_000)`）：
+- 默认（未设置）：`32.90 s`（`majflt = 4719`），`protenix-v2-fold-msa@1` 在 `1200 s` 超时。
+- 设置 `NUMPY_MADVISE_HUGEPAGE="0"`：`0.30 s`（`majflt = 0`，提速 **110×**），`protenix-v2-fold-msa@1` 全程降为 `122–155 s`。
+
+因此 Wave 1 新增的 NumPy >= 2.4 工作脚本（`org.gx.model-protenix/1.0.0`、`org.gx.model-af3/1.0.0`、`org.gx.model-rfd4/1.1.0`、`org.gx.model-apnovo/1.1.0`）均在子进程环境中显式设置 `NUMPY_MADVISE_HUGEPAGE="0"`；既有已发布 `1.0.0/` 插件保持零字节不变。

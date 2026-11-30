@@ -21,8 +21,13 @@
     },
     "gpu_jobs": {
       "value": true,
-      "scope": "generative_protein_design",
-      "reason": "PI authorised GPU work for generative protein and peptide design, 2026-11-28. Scoped so only methods declaring resources.gpu.scope=generative_protein_design may use it; every other GPU scope stays refused."
+      "scope": [
+        "generative_protein_design",
+        "fold_orthogonal",
+        "archival_fold_calibration",
+        "natural_food_structure"
+      ],
+      "reason": "PI authorised GPU work on this H800 deployment for Wave 1 scientific workflows: generative protein/peptide design (RFD4, AP.Novo, BindCraft, BoltzGen/Boltz2), orthogonal structure folding (AlphaFold 3, Protenix), archival fold calibration, and natural food protein folding. Scoped explicitly so unlisted GPU scopes remain refused alongside train_model_weights=false, probe.gpu_preflight requested_fits_free, min_free_mib, max_self_memory_mib, max_concurrent_gpu_jobs, and max_wall_minutes."
     },
     "network_downloads": {
       "value": false
@@ -74,13 +79,16 @@
     "preflight_max_age_seconds": 120,
     "requires_recheck_before_each_launch": true,
     "min_free_mib": 24576,
-    "max_self_memory_mib": 8192,
+    "max_self_memory_mib": 65536,
     "max_concurrent_gpu_jobs": 1,
-    "max_wall_minutes": 20,
+    "max_wall_minutes": 30,
     "queue_wait_seconds": 1800,
     "queue_wait_seconds_note": "How long a GPU job may wait in the device's queue before it ends FAILED not_started (design r2.2a \u00a77.1). Such a job is charged nothing; the wait counts against run_budget.resource_waits_per_path. A limits line since contract r5 so that a test can lower it in a relocated copy.",
     "abort_if_preflight_missing": true,
-    "record_preflight_in_job": true
+    "record_preflight_in_job": true,
+    "max_self_memory_mib_note": "Configured on this 81559 MiB H800 deployment at 65536 MiB (64 GiB) to admit measured JAX preallocation methods (apnovo-motif-scaffold@2 and bindcraft-binder-campaign@2 at 63488 MiB, measured peak_delta ~61.4-62.2 GiB) and AlphaFold 3 (af3-fold@1 at 16384 MiB) while still refusing over-budget declarations above 65536 MiB. Live free-memory safety is enforced per launch by probe.gpu_preflight's requested_fits_free against live nvidia-smi readings, min_free_mib, max_concurrent_gpu_jobs, and max_wall_minutes.",
+    "max_concurrent_gpu_jobs_note": "Enforced inside one deployment's state by the device lease. Check live free GPU memory before launching concurrent deployments on the same host.",
+    "max_wall_minutes_note": "Raised from 20 to 30 minutes (1800 s) on this H800 deployment because bindcraft-binder-campaign@2 completes up to ~1264 s and declares 1800 s, while af3-fold@1 and protenix-v2-fold-msa@1 declare 1200 s. Both jobs/tools.py and jobs/runner.py compare wall_seconds > max_wall_minutes*60 strictly, so declarations up to 1800 s are admitted and anything above 1800 s is refused explicitly."
   },
   "engineering_budget": {
     "max_repair_attempts_per_fingerprint": 3,

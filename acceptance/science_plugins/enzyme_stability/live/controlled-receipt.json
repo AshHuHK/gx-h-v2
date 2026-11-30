@@ -1,0 +1,956 @@
+{
+  "run_id": "gxr_01m8n8zmsycm72jtjm",
+  "transport": "controlled Lead callbacks and detached GX Jobs",
+  "jobs": {
+    "sa-mpnn-stability@1": {
+      "status": "SUCCEEDED",
+      "job_id": "gxj_01m8n8zn4cdts1dmxd",
+      "inputs": [
+        {
+          "artifact_ref": "gxa_01m8n8zmta9ex06nhn",
+          "bytes": 803,
+          "role": "panel",
+          "sha256": "0b95694ce88272102ae0bb3b8b94a3d1039bc8d48c35a7027fe5faacfc63c0b6"
+        },
+        {
+          "artifact_ref": "gxa_01m8n8zmtjjy1bfthr",
+          "bytes": 627831,
+          "role": "structure",
+          "sha256": "53e66c8a3728a9a0a0d5d78cdedc8abd00ae3f09fbd88817953ec665f907961b"
+        }
+      ],
+      "admission_sha256": "69b79c47c7d489640fdcf5d28bb93d092079678e74fc2617d28783ab976b7826",
+      "completion_sha256": "b35c7de664d2df3c52495a93e9d3cbce75daf8927549b42929da63c517ff1c64",
+      "output_ref": "gxa_01m8n90h02bkddzqrc",
+      "output_sha256": "1aa073172073533398c9972567affa162c5d453c337e4d3bb0aa7f8607fd16e1",
+      "read_endpoints": [
+        {
+          "key": "fab0fec642a7",
+          "id": "n_scored",
+          "value": "6 variants",
+          "unit": "variants"
+        }
+      ],
+      "report": {
+        "parent_id": "P26208",
+        "chain": "A",
+        "sequence_sha256": "211afd2fc823534049b9a74f06ee2fcd1c2238d520f5e801d11f5e865dd2bca7",
+        "panel_sha256": "0b95694ce88272102ae0bb3b8b94a3d1039bc8d48c35a7027fe5faacfc63c0b6",
+        "structure_sha256": "53e66c8a3728a9a0a0d5d78cdedc8abd00ae3f09fbd88817953ec665f907961b",
+        "normalized_backbone_sha256": "eea681e001a228df4ed0b0c52958b5d0df5ec7ed39681ad1bf460c905852b8df",
+        "first_resolved_position": 2,
+        "n_resolved": 447,
+        "schema": "gx.glycosidase_stability_scores/1",
+        "method": "sa-mpnn-stability@1",
+        "unit": "kcal/mol",
+        "direction": "lower_is_more_stable",
+        "n_requested": 6,
+        "n_scored": 6,
+        "metadata": {
+          "estimator": "SA-MPNN v1.0.0 single-substitution folding ddG, mutant minus wild type",
+          "source_revision": "0a2200122905a616c577a0782265772dee78028a",
+          "checkpoint_sha256": "6057efcc166a15d7dcfdd7673da03de75aa6f7a5d5801c70bb235d8e5144e70b",
+          "engine": "author TransferModel.forward, one requested substitution per invocation",
+          "device": "cpu"
+        },
+        "rows": [
+          {
+            "id": "A17S",
+            "position": 17,
+            "wild_type": "A",
+            "mutant": "S",
+            "model_index": 15,
+            "score": 0.8385297060012817,
+            "rank": 6.0
+          },
+          {
+            "id": "S39T",
+            "position": 39,
+            "wild_type": "S",
+            "mutant": "T",
+            "model_index": 37,
+            "score": 0.18019092082977295,
+            "rank": 5.0
+          },
+          {
+            "id": "T105V",
+            "position": 105,
+            "wild_type": "T",
+            "mutant": "V",
+            "model_index": 103,
+            "score": -0.9622637629508972,
+            "rank": 1.0
+          },
+          {
+            "id": "N153Y",
+            "position": 153,
+            "wild_type": "N",
+            "mutant": "Y",
+            "model_index": 151,
+            "score": -0.27087974548339844,
+            "rank": 3.0
+          },
+          {
+            "id": "G168W",
+            "position": 168,
+            "wild_type": "G",
+            "mutant": "W",
+            "model_index": 166,
+            "score": -0.05283743143081665,
+            "rank": 4.0
+          },
+          {
+            "id": "A246W",
+            "position": 246,
+            "wild_type": "A",
+            "mutant": "W",
+            "model_index": 244,
+            "score": -0.8614339828491211,
+            "rank": 2.0
+          }
+        ]
+      }
+    },
+    "thermompnn-stability@1": {
+      "status": "SUCCEEDED",
+      "job_id": "gxj_01m8n8zn94f0d0kt5p",
+      "inputs": [
+        {
+          "artifact_ref": "gxa_01m8n8zmta9ex06nhn",
+          "bytes": 803,
+          "role": "panel",
+          "sha256": "0b95694ce88272102ae0bb3b8b94a3d1039bc8d48c35a7027fe5faacfc63c0b6"
+        },
+        {
+          "artifact_ref": "gxa_01m8n8zmtjjy1bfthr",
+          "bytes": 627831,
+          "role": "structure",
+          "sha256": "53e66c8a3728a9a0a0d5d78cdedc8abd00ae3f09fbd88817953ec665f907961b"
+        }
+      ],
+      "admission_sha256": "3d536a3c71f39a086f44f2f529588498703e546f25974a0a0a03c1f9b0e392ea",
+      "completion_sha256": "975ebd3b8c196ca5a0db1aefbd6ba5fdfb284a275452cd18bb0d6f00ad50a8f3",
+      "output_ref": "gxa_01m8n8zx93z07stp86",
+      "output_sha256": "b8549cdd96896ab3992f89b5c75beaa3c7b9767f87d7befffc8d3915c2f58dea",
+      "read_endpoints": [
+        {
+          "key": "e6983029eddf",
+          "id": "n_scored",
+          "value": "6 variants",
+          "unit": "variants"
+        }
+      ],
+      "report": {
+        "parent_id": "P26208",
+        "chain": "A",
+        "sequence_sha256": "211afd2fc823534049b9a74f06ee2fcd1c2238d520f5e801d11f5e865dd2bca7",
+        "panel_sha256": "0b95694ce88272102ae0bb3b8b94a3d1039bc8d48c35a7027fe5faacfc63c0b6",
+        "structure_sha256": "53e66c8a3728a9a0a0d5d78cdedc8abd00ae3f09fbd88817953ec665f907961b",
+        "normalized_backbone_sha256": "eea681e001a228df4ed0b0c52958b5d0df5ec7ed39681ad1bf460c905852b8df",
+        "first_resolved_position": 2,
+        "n_resolved": 447,
+        "schema": "gx.glycosidase_stability_scores/1",
+        "method": "thermompnn-stability@1",
+        "unit": "kcal/mol",
+        "direction": "lower_is_more_stable",
+        "n_requested": 6,
+        "n_scored": 6,
+        "metadata": {
+          "native_quantity": "ddG_pred",
+          "quantity_definition": "Predicted mutant minus wild-type folding free energy",
+          "checkpoint": "thermoMPNN_default.pt",
+          "checkpoint_sha256": "af449118ccfb4e34971d802321907ed82a8a035ae80f055bf8fc56009a4a838a",
+          "backbone": "v_48_020.pt",
+          "source_commit": "370f76ec62bd929f7425e311d8df04a0d094990f",
+          "device": "cpu"
+        },
+        "rows": [
+          {
+            "id": "A17S",
+            "position": 17,
+            "wild_type": "A",
+            "mutant": "S",
+            "model_index": 15,
+            "score": 1.127068281173706,
+            "rank": 6.0
+          },
+          {
+            "id": "S39T",
+            "position": 39,
+            "wild_type": "S",
+            "mutant": "T",
+            "model_index": 37,
+            "score": -0.05475115776062012,
+            "rank": 3.0
+          },
+          {
+            "id": "T105V",
+            "position": 105,
+            "wild_type": "T",
+            "mutant": "V",
+            "model_index": 103,
+            "score": -0.6338416934013367,
+            "rank": 2.0
+          },
+          {
+            "id": "N153Y",
+            "position": 153,
+            "wild_type": "N",
+            "mutant": "Y",
+            "model_index": 151,
+            "score": 0.21229851245880127,
+            "rank": 4.0
+          },
+          {
+            "id": "G168W",
+            "position": 168,
+            "wild_type": "G",
+            "mutant": "W",
+            "model_index": 166,
+            "score": 0.8721524477005005,
+            "rank": 5.0
+          },
+          {
+            "id": "A246W",
+            "position": 246,
+            "wild_type": "A",
+            "mutant": "W",
+            "model_index": 244,
+            "score": -1.647844672203064,
+            "rank": 1.0
+          }
+        ]
+      }
+    },
+    "glycosidase-stability-compare@1": {
+      "status": "SUCCEEDED",
+      "job_id": "gxj_01m8n90h1zrpsq1112",
+      "inputs": [
+        {
+          "artifact_ref": "gxa_01m8n90h02bkddzqrc",
+          "bytes": 2128,
+          "role": "scores_a",
+          "sha256": "1aa073172073533398c9972567affa162c5d453c337e4d3bb0aa7f8607fd16e1"
+        },
+        {
+          "artifact_ref": "gxa_01m8n8zx93z07stp86",
+          "bytes": 2137,
+          "role": "scores_b",
+          "sha256": "b8549cdd96896ab3992f89b5c75beaa3c7b9767f87d7befffc8d3915c2f58dea"
+        },
+        {
+          "artifact_ref": "gxa_01m8n8zmtn463680aj",
+          "bytes": 13348,
+          "role": "measurements",
+          "sha256": "f2201d12607e7bd2e0f7b1cb20c5befdc9fef69b1fe630b9714e0a38134d1888"
+        }
+      ],
+      "admission_sha256": "9a6f57fcb4f38f3a281b851d2bc56359593811b0360f592220972a781b2d63d2",
+      "completion_sha256": "33db0714cf7d73080b5528c38a60f192eb9da8c20d325308e6de5f6d1b722811",
+      "output_ref": "gxa_01m8n90hmt1e223adh",
+      "output_sha256": "50ba79cf074f83c0fa732bd54b37267cfac3c63548694ecd5339092a122ce9d0",
+      "read_endpoints": [
+        {
+          "key": "fa86c03884d8",
+          "id": "n_cohorts",
+          "value": "5 assays",
+          "unit": "assays"
+        },
+        {
+          "key": "397a583c607a",
+          "id": "n_common_scored",
+          "value": "6 variants",
+          "unit": "variants"
+        },
+        {
+          "key": "55a52fae4a1b",
+          "id": "n_requested",
+          "value": "6 variants",
+          "unit": "variants"
+        }
+      ],
+      "report": {
+        "schema": "gx.glycosidase_stability_comparison/1",
+        "parent_id": "P26208",
+        "sequence_sha256": "211afd2fc823534049b9a74f06ee2fcd1c2238d520f5e801d11f5e865dd2bca7",
+        "panel_sha256": "0b95694ce88272102ae0bb3b8b94a3d1039bc8d48c35a7027fe5faacfc63c0b6",
+        "chain": "A",
+        "structure_sha256": "53e66c8a3728a9a0a0d5d78cdedc8abd00ae3f09fbd88817953ec665f907961b",
+        "models": {
+          "sa-mpnn-stability@1": {
+            "unit": "kcal/mol",
+            "direction": "lower_is_more_stable"
+          },
+          "thermompnn-stability@1": {
+            "unit": "kcal/mol",
+            "direction": "lower_is_more_stable"
+          }
+        },
+        "n_requested": 6,
+        "n_common_scored": 6,
+        "n_cohorts": 5,
+        "n_variants_with_paired_measurement": 6,
+        "model_rank_agreement": {
+          "n": 6,
+          "rho": 0.7714285714285715
+        },
+        "rows": [
+          {
+            "id": "A17S",
+            "position": 17,
+            "wild_type": "A",
+            "mutant": "S",
+            "model_index": 15,
+            "models": {
+              "sa-mpnn-stability@1": {
+                "score": 0.8385297060012817,
+                "rank": 6.0
+              },
+              "thermompnn-stability@1": {
+                "score": 1.127068281173706,
+                "rank": 6.0
+              }
+            }
+          },
+          {
+            "id": "S39T",
+            "position": 39,
+            "wild_type": "S",
+            "mutant": "T",
+            "model_index": 37,
+            "models": {
+              "sa-mpnn-stability@1": {
+                "score": 0.18019092082977295,
+                "rank": 5.0
+              },
+              "thermompnn-stability@1": {
+                "score": -0.05475115776062012,
+                "rank": 3.0
+              }
+            }
+          },
+          {
+            "id": "T105V",
+            "position": 105,
+            "wild_type": "T",
+            "mutant": "V",
+            "model_index": 103,
+            "models": {
+              "sa-mpnn-stability@1": {
+                "score": -0.9622637629508972,
+                "rank": 1.0
+              },
+              "thermompnn-stability@1": {
+                "score": -0.6338416934013367,
+                "rank": 2.0
+              }
+            }
+          },
+          {
+            "id": "N153Y",
+            "position": 153,
+            "wild_type": "N",
+            "mutant": "Y",
+            "model_index": 151,
+            "models": {
+              "sa-mpnn-stability@1": {
+                "score": -0.27087974548339844,
+                "rank": 3.0
+              },
+              "thermompnn-stability@1": {
+                "score": 0.21229851245880127,
+                "rank": 4.0
+              }
+            }
+          },
+          {
+            "id": "G168W",
+            "position": 168,
+            "wild_type": "G",
+            "mutant": "W",
+            "model_index": 166,
+            "models": {
+              "sa-mpnn-stability@1": {
+                "score": -0.05283743143081665,
+                "rank": 4.0
+              },
+              "thermompnn-stability@1": {
+                "score": 0.8721524477005005,
+                "rank": 5.0
+              }
+            }
+          },
+          {
+            "id": "A246W",
+            "position": 246,
+            "wild_type": "A",
+            "mutant": "W",
+            "model_index": 244,
+            "models": {
+              "sa-mpnn-stability@1": {
+                "score": -0.8614339828491211,
+                "rank": 2.0
+              },
+              "thermompnn-stability@1": {
+                "score": -1.647844672203064,
+                "rank": 1.0
+              }
+            }
+          }
+        ],
+        "cohorts": [
+          {
+            "id": "cd_tm_calfitter",
+            "endpoint": "Tm",
+            "unit": "degC",
+            "desirable_direction": "higher",
+            "source": "https://pmc.ncbi.nlm.nih.gov/articles/PMC12223823/#tbl2",
+            "selection": "All six published single mutants in Table 2. Designed using structural, evolutionary and prior experimental information. Model training overlap unknown.",
+            "conditions": {
+              "method": "circular dichroism at 222 nm, CalFitter fit",
+              "pH": 7.0,
+              "buffer": "10 mM potassium phosphate",
+              "scan_degC": [
+                20,
+                95
+              ],
+              "scan_degC_per_min": 1.0,
+              "concentration_mg_per_ml": 0.1
+            },
+            "n_requested": 6,
+            "n_reported": 6,
+            "n_paired": 6,
+            "n_without_pair": 0,
+            "observations": [
+              {
+                "variant_id": "A17S",
+                "status": "measured",
+                "parent_value": 71.56,
+                "variant_value": 74.86,
+                "delta": 3.3,
+                "locator": "Table 2, CalFitter (\u00b0C) column: A17S",
+                "variant_reported_plus_minus": 0.59,
+                "parent_reported_plus_minus": 0.14,
+                "paired_delta": 3.3,
+                "comparison_basis": "reported_delta"
+              },
+              {
+                "variant_id": "S39T",
+                "status": "measured",
+                "parent_value": 71.56,
+                "variant_value": 72.79,
+                "delta": 1.23,
+                "locator": "Table 2, CalFitter (\u00b0C) column: S39T",
+                "variant_reported_plus_minus": 0.11,
+                "parent_reported_plus_minus": 0.14,
+                "paired_delta": 1.23,
+                "comparison_basis": "reported_delta"
+              },
+              {
+                "variant_id": "T105V",
+                "status": "measured",
+                "parent_value": 71.56,
+                "variant_value": 71.95,
+                "delta": 0.39,
+                "locator": "Table 2, CalFitter (\u00b0C) column: T105V",
+                "variant_reported_plus_minus": 0.11,
+                "parent_reported_plus_minus": 0.14,
+                "paired_delta": 0.39,
+                "comparison_basis": "reported_delta"
+              },
+              {
+                "variant_id": "N153Y",
+                "status": "measured",
+                "parent_value": 71.56,
+                "variant_value": 71.22,
+                "delta": -0.34,
+                "locator": "Table 2, CalFitter (\u00b0C) column: N153Y",
+                "variant_reported_plus_minus": 0.14,
+                "parent_reported_plus_minus": 0.14,
+                "paired_delta": -0.34,
+                "comparison_basis": "reported_delta"
+              },
+              {
+                "variant_id": "G168W",
+                "status": "measured",
+                "parent_value": 71.56,
+                "variant_value": 68.05,
+                "delta": -3.51,
+                "locator": "Table 2, CalFitter (\u00b0C) column: G168W",
+                "variant_reported_plus_minus": 0.35,
+                "parent_reported_plus_minus": 0.14,
+                "paired_delta": -3.51,
+                "comparison_basis": "reported_delta"
+              },
+              {
+                "variant_id": "A246W",
+                "status": "measured",
+                "parent_value": 71.56,
+                "variant_value": 70.83,
+                "delta": -0.73,
+                "locator": "Table 2, CalFitter (\u00b0C) column: A246W",
+                "variant_reported_plus_minus": 0.15,
+                "parent_reported_plus_minus": 0.14,
+                "paired_delta": -0.73,
+                "comparison_basis": "reported_delta"
+              }
+            ],
+            "spearman_vs_measured_change": {
+              "sa-mpnn-stability@1": {
+                "n": 6,
+                "rho": -0.4857142857142857
+              },
+              "thermompnn-stability@1": {
+                "n": 6,
+                "rho": -0.2571428571428571
+              }
+            }
+          },
+          {
+            "id": "laminaribiose_efficiency_60c",
+            "endpoint": "target_temperature_activity",
+            "unit": "10^3 M^-1 s^-1",
+            "desirable_direction": "higher",
+            "source": "https://pmc.ncbi.nlm.nih.gov/articles/PMC12223823/#tbl4",
+            "selection": "The authors selected three single mutants for biochemical characterization after measuring Tm.",
+            "conditions": {
+              "analyte": "laminaribiose",
+              "metric": "kcat/Km",
+              "assay_temperature_degC": 60,
+              "pH": 5.5,
+              "reaction_minutes": 5,
+              "buffer": "0.1 M McIlvaine",
+              "readout": "released glucose",
+              "preincubation": "none specified"
+            },
+            "n_requested": 6,
+            "n_reported": 6,
+            "n_paired": 3,
+            "n_without_pair": 3,
+            "observations": [
+              {
+                "variant_id": "A17S",
+                "status": "measured",
+                "parent_value": 278.0,
+                "variant_value": 122.0,
+                "delta": -156.0,
+                "locator": "Table 4, laminaribiose rows, kcat/Km column: A17S",
+                "variant_reported_plus_minus": 10.0,
+                "parent_reported_plus_minus": 30.0,
+                "paired_delta": -156.0,
+                "comparison_basis": "reported_delta"
+              },
+              {
+                "variant_id": "S39T",
+                "status": "measured",
+                "parent_value": 278.0,
+                "variant_value": 163.0,
+                "delta": -115.0,
+                "locator": "Table 4, laminaribiose rows, kcat/Km column: S39T",
+                "variant_reported_plus_minus": 18.0,
+                "parent_reported_plus_minus": 30.0,
+                "paired_delta": -115.0,
+                "comparison_basis": "reported_delta"
+              },
+              {
+                "variant_id": "T105V",
+                "status": "measured",
+                "parent_value": 278.0,
+                "variant_value": 122.0,
+                "delta": -156.0,
+                "locator": "Table 4, laminaribiose rows, kcat/Km column: T105V",
+                "variant_reported_plus_minus": 16.0,
+                "parent_reported_plus_minus": 30.0,
+                "paired_delta": -156.0,
+                "comparison_basis": "reported_delta"
+              },
+              {
+                "variant_id": "N153Y",
+                "status": "unmeasured",
+                "parent_value": 278.0,
+                "variant_value": null,
+                "delta": null,
+                "locator": "Table 4, laminaribiose rows, kcat/Km column; no published single-mutant reading for N153Y",
+                "paired_delta": null,
+                "comparison_basis": "unmeasured"
+              },
+              {
+                "variant_id": "G168W",
+                "status": "unmeasured",
+                "parent_value": 278.0,
+                "variant_value": null,
+                "delta": null,
+                "locator": "Table 4, laminaribiose rows, kcat/Km column; no published single-mutant reading for G168W",
+                "paired_delta": null,
+                "comparison_basis": "unmeasured"
+              },
+              {
+                "variant_id": "A246W",
+                "status": "unmeasured",
+                "parent_value": 278.0,
+                "variant_value": null,
+                "delta": null,
+                "locator": "Table 4, laminaribiose rows, kcat/Km column; no published single-mutant reading for A246W",
+                "paired_delta": null,
+                "comparison_basis": "unmeasured"
+              }
+            ],
+            "spearman_vs_measured_change": {
+              "sa-mpnn-stability@1": {
+                "n": 3,
+                "rho": 0.0
+              },
+              "thermompnn-stability@1": {
+                "n": 3,
+                "rho": 0.0
+              }
+            }
+          },
+          {
+            "id": "heat_half_life_70c",
+            "endpoint": "thermal_half_life",
+            "unit": "min",
+            "desirable_direction": "higher",
+            "source": "https://pmc.ncbi.nlm.nih.gov/articles/PMC12223823/#fig2",
+            "selection": "The authors selected three single mutants for biochemical characterization after measuring Tm.",
+            "conditions": {
+              "metric": "preincubation duration for loss of 50% initial activity",
+              "preincubation_temperature_degC": 70,
+              "pH": 5.5,
+              "buffer": "0.1 M McIlvaine",
+              "enzyme_nM": 5,
+              "readout": "15 mM pNP-Glc for 5 min at each enzyme optimal temperature; optima differ between WT and mutants"
+            },
+            "n_requested": 6,
+            "n_reported": 6,
+            "n_paired": 3,
+            "n_without_pair": 3,
+            "observations": [
+              {
+                "variant_id": "A17S",
+                "status": "measured",
+                "parent_value": 12,
+                "variant_value": 60,
+                "delta": 48.0,
+                "locator": "Figure 2C, printed legend: A17S",
+                "paired_delta": 48.0,
+                "comparison_basis": "reported_delta"
+              },
+              {
+                "variant_id": "S39T",
+                "status": "measured",
+                "parent_value": 12,
+                "variant_value": 29,
+                "delta": 17.0,
+                "locator": "Figure 2C, printed legend: S39T",
+                "paired_delta": 17.0,
+                "comparison_basis": "reported_delta"
+              },
+              {
+                "variant_id": "T105V",
+                "status": "measured",
+                "parent_value": 12,
+                "variant_value": 25,
+                "delta": 13.0,
+                "locator": "Figure 2C, printed legend: T105V",
+                "paired_delta": 13.0,
+                "comparison_basis": "reported_delta"
+              },
+              {
+                "variant_id": "N153Y",
+                "status": "unmeasured",
+                "parent_value": 12,
+                "variant_value": null,
+                "delta": null,
+                "locator": "Figure 2C, printed legend; no published single-mutant reading for N153Y",
+                "paired_delta": null,
+                "comparison_basis": "unmeasured"
+              },
+              {
+                "variant_id": "G168W",
+                "status": "unmeasured",
+                "parent_value": 12,
+                "variant_value": null,
+                "delta": null,
+                "locator": "Figure 2C, printed legend; no published single-mutant reading for G168W",
+                "paired_delta": null,
+                "comparison_basis": "unmeasured"
+              },
+              {
+                "variant_id": "A246W",
+                "status": "unmeasured",
+                "parent_value": 12,
+                "variant_value": null,
+                "delta": null,
+                "locator": "Figure 2C, printed legend; no published single-mutant reading for A246W",
+                "paired_delta": null,
+                "comparison_basis": "unmeasured"
+              }
+            ],
+            "spearman_vs_measured_change": {
+              "sa-mpnn-stability@1": {
+                "n": 3,
+                "rho": -1.0
+              },
+              "thermompnn-stability@1": {
+                "n": 3,
+                "rho": -1.0
+              }
+            }
+          },
+          {
+            "id": "cellulose_cocktail_glucose_70c",
+            "endpoint": "cocktail_glucose_yield",
+            "unit": "mM glucose",
+            "desirable_direction": "higher",
+            "source": "https://pmc.ncbi.nlm.nih.gov/articles/PMC12223823/#fig3",
+            "selection": "One single mutant evaluated in this assay. The authors also report multi-substitution variants outside the model panel.",
+            "conditions": {
+              "metric": "glucose concentration at process endpoint",
+              "starting_substrate": "microcrystalline cellulose (Sigmacell type 50)",
+              "pretreatment": "T. reesei cellulase, 52 \u00b0C, 24 h",
+              "parent_or_mutant_added_ug_per_ml": 5,
+              "assay_temperature_degC": 70,
+              "reaction_hours": 48,
+              "pH": 5.5,
+              "buffer": "0.1 M McIlvaine",
+              "readout": "glucose released by the pretreatment enzyme and beta-glucosidase together during the process"
+            },
+            "n_requested": 6,
+            "n_reported": 6,
+            "n_paired": 1,
+            "n_without_pair": 5,
+            "observations": [
+              {
+                "variant_id": "A17S",
+                "status": "measured",
+                "parent_value": 2.58,
+                "variant_value": 4.5,
+                "delta": 1.92,
+                "locator": "Figure 3A, 70 \u00b0C series, printed glucose values, 1A_WT and 1A_A17S: A17S",
+                "paired_delta": 1.92,
+                "comparison_basis": "reported_delta"
+              },
+              {
+                "variant_id": "S39T",
+                "status": "unmeasured",
+                "parent_value": 2.58,
+                "variant_value": null,
+                "delta": null,
+                "locator": "Figure 3A, 70 \u00b0C series, printed glucose values, 1A_WT and 1A_A17S; no published single-mutant reading for S39T",
+                "paired_delta": null,
+                "comparison_basis": "unmeasured"
+              },
+              {
+                "variant_id": "T105V",
+                "status": "unmeasured",
+                "parent_value": 2.58,
+                "variant_value": null,
+                "delta": null,
+                "locator": "Figure 3A, 70 \u00b0C series, printed glucose values, 1A_WT and 1A_A17S; no published single-mutant reading for T105V",
+                "paired_delta": null,
+                "comparison_basis": "unmeasured"
+              },
+              {
+                "variant_id": "N153Y",
+                "status": "unmeasured",
+                "parent_value": 2.58,
+                "variant_value": null,
+                "delta": null,
+                "locator": "Figure 3A, 70 \u00b0C series, printed glucose values, 1A_WT and 1A_A17S; no published single-mutant reading for N153Y",
+                "paired_delta": null,
+                "comparison_basis": "unmeasured"
+              },
+              {
+                "variant_id": "G168W",
+                "status": "unmeasured",
+                "parent_value": 2.58,
+                "variant_value": null,
+                "delta": null,
+                "locator": "Figure 3A, 70 \u00b0C series, printed glucose values, 1A_WT and 1A_A17S; no published single-mutant reading for G168W",
+                "paired_delta": null,
+                "comparison_basis": "unmeasured"
+              },
+              {
+                "variant_id": "A246W",
+                "status": "unmeasured",
+                "parent_value": 2.58,
+                "variant_value": null,
+                "delta": null,
+                "locator": "Figure 3A, 70 \u00b0C series, printed glucose values, 1A_WT and 1A_A17S; no published single-mutant reading for A246W",
+                "paired_delta": null,
+                "comparison_basis": "unmeasured"
+              }
+            ],
+            "spearman_vs_measured_change": {
+              "sa-mpnn-stability@1": {
+                "n": 1,
+                "rho": null,
+                "reason": "fewer_than_two_pairs"
+              },
+              "thermompnn-stability@1": {
+                "n": 1,
+                "rho": null,
+                "reason": "fewer_than_two_pairs"
+              }
+            }
+          },
+          {
+            "id": "laminaran_cocktail_glucose_70c",
+            "endpoint": "cocktail_glucose_yield",
+            "unit": "mM glucose",
+            "desirable_direction": "higher",
+            "source": "https://pmc.ncbi.nlm.nih.gov/articles/PMC12223823/#fig3",
+            "selection": "One single mutant evaluated in this assay. The authors also report multi-substitution variants outside the model panel.",
+            "conditions": {
+              "metric": "glucose concentration at process endpoint",
+              "starting_substrate": "laminaran",
+              "pretreatment": "H. vulgare 1,3-\u03b2-endoglucanase, 50 \u00b0C, 24 h",
+              "parent_or_mutant_added_ug_per_ml": 5,
+              "assay_temperature_degC": 70,
+              "reaction_hours": 48,
+              "pH": 5.5,
+              "buffer": "0.1 M McIlvaine",
+              "readout": "glucose released by the pretreatment enzyme and beta-glucosidase together during the process"
+            },
+            "n_requested": 6,
+            "n_reported": 6,
+            "n_paired": 1,
+            "n_without_pair": 5,
+            "observations": [
+              {
+                "variant_id": "A17S",
+                "status": "measured",
+                "parent_value": 0.13,
+                "variant_value": 0.26,
+                "delta": 0.13,
+                "locator": "Figure 3B, 70 \u00b0C series, printed glucose values, 1A_WT and 1A_A17S: A17S",
+                "paired_delta": 0.13,
+                "comparison_basis": "reported_delta"
+              },
+              {
+                "variant_id": "S39T",
+                "status": "unmeasured",
+                "parent_value": 0.13,
+                "variant_value": null,
+                "delta": null,
+                "locator": "Figure 3B, 70 \u00b0C series, printed glucose values, 1A_WT and 1A_A17S; no published single-mutant reading for S39T",
+                "paired_delta": null,
+                "comparison_basis": "unmeasured"
+              },
+              {
+                "variant_id": "T105V",
+                "status": "unmeasured",
+                "parent_value": 0.13,
+                "variant_value": null,
+                "delta": null,
+                "locator": "Figure 3B, 70 \u00b0C series, printed glucose values, 1A_WT and 1A_A17S; no published single-mutant reading for T105V",
+                "paired_delta": null,
+                "comparison_basis": "unmeasured"
+              },
+              {
+                "variant_id": "N153Y",
+                "status": "unmeasured",
+                "parent_value": 0.13,
+                "variant_value": null,
+                "delta": null,
+                "locator": "Figure 3B, 70 \u00b0C series, printed glucose values, 1A_WT and 1A_A17S; no published single-mutant reading for N153Y",
+                "paired_delta": null,
+                "comparison_basis": "unmeasured"
+              },
+              {
+                "variant_id": "G168W",
+                "status": "unmeasured",
+                "parent_value": 0.13,
+                "variant_value": null,
+                "delta": null,
+                "locator": "Figure 3B, 70 \u00b0C series, printed glucose values, 1A_WT and 1A_A17S; no published single-mutant reading for G168W",
+                "paired_delta": null,
+                "comparison_basis": "unmeasured"
+              },
+              {
+                "variant_id": "A246W",
+                "status": "unmeasured",
+                "parent_value": 0.13,
+                "variant_value": null,
+                "delta": null,
+                "locator": "Figure 3B, 70 \u00b0C series, printed glucose values, 1A_WT and 1A_A17S; no published single-mutant reading for A246W",
+                "paired_delta": null,
+                "comparison_basis": "unmeasured"
+              }
+            ],
+            "spearman_vs_measured_change": {
+              "sa-mpnn-stability@1": {
+                "n": 1,
+                "rho": null,
+                "reason": "fewer_than_two_pairs"
+              },
+              "thermompnn-stability@1": {
+                "n": 1,
+                "rho": null,
+                "reason": "fewer_than_two_pairs"
+              }
+            }
+          }
+        ],
+        "interpretation": "Rank 1 favors stability. Model agreement measures consistency between predictions. Empirical correlations describe only paired variants within each assay. Published selection of variants and possible training overlap limit generalization. A Tm change measures a thermal transition. Catalysis at a target temperature requires a catalytic measurement at that temperature."
+      }
+    }
+  },
+  "environment_probes": [
+    {
+      "stage": "initial_preflight",
+      "counts": {
+        "scientific_jobs": 0
+      },
+      "statuses": {
+        "glycosidase-sa-mpnn": "DEGRADED",
+        "glycosidase-thermompnn": "HEALTHY"
+      },
+      "sa_omegaconf": {
+        "installed": "2.3.1",
+        "met": false,
+        "specifier": "==2.3.0"
+      },
+      "reasons": [
+        "requirements not met: omegaconf==2.3.0 (installed: 2.3.1)"
+      ],
+      "probed_at": "2026-11-30T03:46:09.953Z",
+      "first_transition": {
+        "event_id": 2,
+        "ts": "2026-11-30T03:45:52.626Z",
+        "prev_state": "UNPROBED",
+        "new_state": "DEGRADED"
+      }
+    },
+    {
+      "stage": "after_declaration_correction",
+      "counts": {
+        "scientific_jobs": 3
+      },
+      "statuses": {
+        "glycosidase-sa-mpnn": "HEALTHY",
+        "glycosidase-thermompnn": "HEALTHY"
+      },
+      "sa_omegaconf": {
+        "installed": "2.3.1",
+        "met": true,
+        "specifier": "==2.3.1"
+      },
+      "reasons": [],
+      "probed_at": "2026-11-30T03:46:37.151Z",
+      "first_transition": {
+        "event_id": 2,
+        "ts": "2026-11-30T03:46:37.407Z",
+        "prev_state": "UNPROBED",
+        "new_state": "HEALTHY"
+      }
+    }
+  ],
+  "author_parity": {
+    "n_variants": 6,
+    "n_scores": 12,
+    "absolute_tolerance_kcal_per_mol": 0.0001,
+    "basis": "Independent runs of each upstream TransferModelPL.load_from_checkpoint and author parser on original 9UPT chain A. Reference scores are embedded only in the acceptance test."
+  }
+}

@@ -46,8 +46,6 @@ _METRIC_WORD_PREFIXES = frozenset({
 NON_METRIC_ID_PATTERNS = (
     # Versioned GX contracts/schemas: gx.target_spec/2, gx.candidate_cohort/2, gx.v62.module_report_bundle.1
     re.compile(r"(?<![A-Za-z0-9_-])gx\.[a-z][a-z0-9_.-]*/[0-9]+(?:\.[0-9]+)*(?!\.\d)(?![A-Za-z0-9_-])"),
-    # Versioned capability / plugin / skill identifiers: macrocycle-boltzgen-generate@2, org.gx.pkg@1.1.0
-    re.compile(r"(?<![\w.-])[A-Za-z][A-Za-z0-9_.-]*@[0-9]+(?:\.[0-9]+)*(?!\.\d)(?![\w-])"),
     # GX internal entity references: gxa_..., gxj_..., gxr_..., gxt_..., gxb_..., module_..., branch_..., metric_...
     re.compile(r"(?<![A-Za-z0-9_])(?:gx[ajrtbcspl]|gxcx|gxsb|gxq|rsv|module|branch|node|metric|claim|eval|stg)_[A-Za-z0-9_-]{3,}(?![A-Za-z0-9_])"),
     # UUIDs (e.g. thread / turn / lease / message IDs)
@@ -67,12 +65,12 @@ NON_METRIC_ID_PATTERNS = (
     # Named workflow / rubric / document stage & label references: Stage 1, Stage-2, Gate 11, Round 1, Attempt 3, Repair 2, Model 0
     re.compile(r"\b(?:Stage|Phase|Step|Gate|Round|Attempt|Tier|Track|Pass|Batch|Rep|Replicate|Model|Rank|Cluster|Repair|Level|Mode|Version|Ver|Rev|Revision|Section|Table|Figure|Fig|Appendix|Part|Panel|Rule|Check|Criterion|Task|Job|Run|Seed|Trial|Split|Fold|Epoch|Layer|Head|Block|Prompt|Turn)\s*[-#]?\s*[0-9]{1,4}[A-Za-z]?(?!\.\d)\b", re.I),
     # Semantic / software version tokens: v2, v1.1.0, k3.1-pro, gpt-6.2-astra, Boltz-2, BoltzGen-1, RFdiffusion-3, AlphaFold-3, ESM-3, ESMFold-2
-    re.compile(r"(?<![A-Za-z0-9_-])(?:v[0-9]+(?:\.[0-9]+){0,2}|(?:k[0-9]+(?:\.[0-9]+)+|gpt-[0-9]+(?:\.[0-9]+)+)(?:-[a-zA-Z0-9]+)*|(?:Boltz|BoltzGen|RFdiffusion|AlphaFold|ESMFold|ESM|OmegaFold|RoseTTAFold|ColabFold|ProteinMPNN|LigandMPNN|OpenFold|Chai|Protenix|GX|Codex)[-_]?[0-9]+(?:\.[0-9]+)?)(?!\.\d)(?![A-Za-z0-9_-])", re.I),
+    re.compile(r"(?<![A-Za-z0-9_-])(?:v[0-9]+(?:\.[0-9]+){0,2}|(?:k[0-9]+(?:\.[0-9]+)+|gpt-[0-9]+(?:\.[0-9]+)+)(?:-[a-zA-Z0-9]+)*|(?:Boltz|BoltzGen|RFdiffusion|AlphaFold|ESMFold|ESM|OmegaFold|RoseTTAFold|ColabFold|ProteinMPNN|LigandMPNN|OpenFold|Chai|Protenix|GX|Codex)[-_]?[0-9]+(?:\.[0-9]+)?)(?!\.\d)(?![A-Za-z0-9_@-])", re.I),
 )
 # Hyphenated or underscored integer entity/candidate IDs (e.g. boltzgen-001, boltz2-000, cand_001, design-01, record-2, r2-v3).
-# Checked via callback to refuse metric-word prefixes (e.g. rmsd-2, delta-3) and unit-followed quantities.
+# Checked via callback to refuse metric-word prefixes (e.g. rmsd-2, delta-3), @version strings, and unit-followed quantities.
 HYPHEN_OR_UNDERSCORE_ID = re.compile(
-    r"(?<![A-Za-z0-9_-])(?P<prefix>[A-Za-z][A-Za-z0-9]*)(?P<rest>(?:[-_](?:[A-Za-z][A-Za-z0-9]*|[0-9]{1,6}))+)(?!\.\d)(?![A-Za-z0-9_-])"
+    r"(?<![A-Za-z0-9_@-])(?P<prefix>[A-Za-z][A-Za-z0-9]*)(?P<rest>(?:[-_](?:[A-Za-z][A-Za-z0-9]*|[0-9]{1,6}))+)(?!\.\d)(?![A-Za-z0-9_@-])"
 )
 _UNIT_AFTER_ID = re.compile(
     r"^\s*(?:Å|angstrom|angstroms|nm|pm|mV|kV|mA|kJ|kcal|mol|nM|uM|µM|mM|pM|fM|%|ms|min|hr|hrs|deg|°|kDa|Da|ppm|ppb)\b",
@@ -296,8 +294,45 @@ def _cited(conn, rid, refs, cache=None):
 def _method_identifiers(conn, rid):
     from .v62_catalog import _inputs
     inputs = _inputs(conn, rid)
-    cards = [*inputs.get("capability_catalog", ()), *inputs.get("research_catalog", {}).get("public_methods", ())]
-    return {m["capability_version"] for m in cards if m.get("capability_version")}
+    rcat = inputs.get("research_catalog") or {}
+    cards = [*inputs.get("capability_catalog", ()), *rcat.get("public_methods", ())]
+    found = {m["capability_version"] for m in cards if isinstance(m, dict) and m.get("capability_version")}
+    for sk in rcat.get("knowledge_skills", ()):
+        if isinstance(sk, dict):
+            if sk.get("skill_version"):
+                found.add(sk["skill_version"])
+            if sk.get("skill_id") and sk.get("version"):
+                found.add(f"{sk['skill_id']}@{sk['version']}")
+    # Include dynamically selected Goal capabilities, module grants, registered capabilities, and installed plugins
+    # so genuine bound/installed @ver identifiers are exempted while fake versions (e.g. @99) remain strictly rejected.
+    tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+    if "v6_goals" in tables:
+        row = conn.execute("SELECT capabilities_json FROM v6_goals WHERE run_id=?", (rid,)).fetchone()
+        if row and row[0]:
+            try:
+                caps = json.loads(row[0])
+                if isinstance(caps, dict):
+                    found.update(k for k in caps if isinstance(k, str) and "@" in k)
+            except Exception:
+                pass
+    if "v62_modules" in tables:
+        for row in conn.execute("SELECT grant_json FROM v62_modules WHERE run_id=?", (rid,)):
+            try:
+                grant = json.loads(row[0]) if row[0] else {}
+                for cap in grant.get("capabilities", ()) if isinstance(grant, dict) else ():
+                    if isinstance(cap, str) and "@" in cap:
+                        found.add(cap)
+            except Exception:
+                pass
+    if "capabilities" in tables:
+        for row in conn.execute("SELECT capability_id, version FROM capabilities"):
+            if row[0] and row[1] is not None:
+                found.add(f"{row[0]}@{row[1]}")
+    if "plugin_versions" in tables:
+        for row in conn.execute("SELECT plugin_id, version FROM plugin_versions"):
+            if row[0] and row[1]:
+                found.add(f"{row[0]}@{row[1]}")
+    return found
 
 
 _NON_ID_STOPWORDS = _METRIC_WORD_PREFIXES | frozenset({

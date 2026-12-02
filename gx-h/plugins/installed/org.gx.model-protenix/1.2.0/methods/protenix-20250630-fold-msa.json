@@ -1,0 +1,165 @@
+{
+  "entry_script": "job-scripts/protenix_fold.py",
+  "manifest": {
+    "capability_id": "protenix-20250630-fold-msa",
+    "version": "1",
+    "kind": "SCIENTIFIC_TOOL",
+    "env_id": "gx-protenix",
+    "entry": {
+      "argv_template": [
+        "{env.python}",
+        "-I",
+        "-B",
+        "{entry_script}",
+        "--request",
+        "{in.request}",
+        "--msa-a3m",
+        "{in.msa_a3m}",
+        "--model-name",
+        "protenix_base_20250630_v1.0.0",
+        "--weights",
+        "{weights.0}",
+        "--common",
+        "{data.0}",
+        "--seeds",
+        "{param.seeds}",
+        "--cycle",
+        "{param.cycle}",
+        "--step",
+        "{param.step}",
+        "--samples",
+        "{param.samples}",
+        "--use-msa",
+        "{param.use_msa}",
+        "--use-rna-msa",
+        "{param.use_rna_msa}",
+        "--use-template",
+        "{param.use_template}",
+        "--out",
+        "{out.dir}"
+      ]
+    },
+    "parameter_defaults": {
+      "seeds": "101",
+      "cycle": 10,
+      "step": 200,
+      "samples": 1,
+      "use_msa": "true",
+      "use_rna_msa": "false",
+      "use_template": "false"
+    },
+    "method_card": {
+      "family": "structure_prediction",
+      "objective": "Predict the structure of a prepared complex request with the Protenix base 20250630 v1.0.0 checkpoint (training cutoff 2025-06-30, 368.48 M parameters) using an explicitly supplied multiple sequence alignment (A3M), so that structure prediction rests on auditable offline alignments (from af3-msa-template-search or colabfold-mmseqs-search).",
+      "mechanism": "Upstream Protenix base 20250630 v1.0.0 (368.48 M parameters) invoked strictly offline through `protenix pred`. The model name is pinned as an argv literal so `-n` cannot default to another checkpoint. Stages a run root whose checkpoint/ contains only the SHA-256-verified protenix_base_20250630_v1.0.0.pt symlink and whose common/ links all six local caches in science-data/protenix-common. Accepts [request, msa_a3m], validates 100% query sequence match against the request proteinChain, and injects unpairedMsaPath into a staged copy of the request without mutating input artifacts. Refuses use_msa='false' when an MSA is supplied and fails if upstream logs any download attempt.",
+      "estimator": "No judgement is produced, only a prediction and upstream's own confidence for it: plddt, ptm, iptm and gpde as upstream computes them. entries_predicted is reported next to entries_requested because upstream logs a failed individual entry and still exits zero, so the pair is the only thing that separates a complete answer from a partial one, and the method fails when they differ. predictions_written counts structures actually on disk, not the number requested. sample_<k> in upstream's filenames is a rank by ranking score and not the order of generation, so the record names it rank and never implies that rank 0 was produced first. Confidence numbers are upstream's, not a judgement by this station, and they are not bit-reproducible across requests of different composition: see applicable_domain.request.randomness.reproducibility before comparing two runs. The depth upstream reports for the assembled alignment is captured from its log as n_msa_reported. With MSA off that number is 1, the query alone, so it is the signal that distinguishes an alignment that was featurised from one that was merely referenced.",
+      "training_data_lineage": "Upstream released Protenix base 20250630 v1.0.0 checkpoint (training data cutoff 2025-06-30, 368.48 M parameters, sha256 e850a6b16b3d254ba9a7f67cefd9b59e111fb2036ae036d2703d050aff6ab611, 1475945945 bytes, verified byte-identical to operator checkpoint protenix_base_20250630_v1.0.0.pt). No local retraining or fine-tuning.",
+      "applicable_domain": {
+        "request": {
+          "accepts": "One already-prepared Protenix request JSON, one entry or several, each with a unique name because upstream keys its output directories on that field. Protein, DNA, RNA and ligand chains as upstream's schema expresses them. This capability does not derive a request from coordinates: extracting sequences and deciding each chain's polymer type is where an off-by-one or a mistyped chain becomes a silent wrong answer, so request preparation belongs upstream of here. Not experimental evidence, and not an orthogonal check against a design produced by a related model.",
+          "randomness": {
+            "mode": "seeded",
+            "seed_parameter": "seeds",
+            "reproducibility": "A seed fixes the draw, not the arithmetic: the same entry at the same seed and the same cycle, step and sample count returned plddt 60.2137 / ptm 0.3845 / iptm 0.4153 when it was one of three entries in a request and plddt 60.2402 / ptm 0.38289 / iptm 0.41395 when it was the only entry. Request composition therefore changes the numbers, so two predictions are only comparable when they were produced from requests of the same shape. Measured on this host 2026-11-30."
+          },
+          "measured_runtime": "Measured on this H800 host (2026-12-02) with precompiled fast_layer_norm_cuda_v2.so and CUDA_HOME unset: 202 s cold for 1qys_smoke (92 aa, cycle=4, step=20, samples=1, MSA off, pLDDT 89.20, pTM 0.9084, 0 downloads); and end-to-end with a 6,586-depth offline MMseqs2 A3M on ubiquitin (76 aa, cycle=4, step=20, samples=1, use_msa=true): n_msa_reported=6516, pLDDT 94.41, pTM 0.9303, gPDE 0.3368, 0 downloads."
+        }
+      }
+    },
+    "source": {
+      "path": "{harness}/plugins/installed/org.gx.model-protenix/1.2.0/job-scripts/protenix_fold.py",
+      "sha256": "23e282094685a0008e5f96b82e65cfffcd3b448608b7f54763099d2634471746"
+    },
+    "licence": "GX release source. Protenix is a runtime dependency, used through its own `protenix pred` entrypoint; the upstream code is Apache-2.0.",
+    "licence_basis": "Protenix is released by ByteDance under Apache-2.0 and its checkpoint is held locally under the station's weights root and used offline. The Chemical Component Dictionary staged beside it is CC0. No output terms accompany the checkpoint, unlike AlphaFold 3, so predictions carry no downstream training restriction from this model.",
+    "resources": {
+      "cpu_threads": 4,
+      "wall_seconds": 1200,
+      "memory_mib": 32768,
+      "gpu": {
+        "scope": "fold_orthogonal",
+        "memory_mib": 8192
+      }
+    },
+    "weights": [
+      {
+        "path": "{harness}/var/science-weights/protenix/protenix_base_20250630_v1.0.0.pt",
+        "sha256": "e850a6b16b3d254ba9a7f67cefd9b59e111fb2036ae036d2703d050aff6ab611",
+        "bytes": 1475945945,
+        "load_mode": "NATIVE_FORMAT",
+        "upstream_digest": "Observation of local protenix_base_20250630_v1.0.0.pt bytes confirmed byte-identical to the operator-supplied checkpoint."
+      }
+    ],
+    "required_data": [
+      "{harness}/var/science-data/protenix-common"
+    ],
+    "outputs": [
+      {
+        "name": "inference.json",
+        "kind": "file:model_execution",
+        "required": true,
+        "nature": "model_prediction",
+        "source_roles": [
+          "request"
+        ],
+        "metric_specs": {
+          "entries_predicted": {
+            "reader": "json/1",
+            "op": "integer/1",
+            "pointer": "/denominators/entries_predicted",
+            "unit": "1",
+            "places": 0,
+            "scope": {
+              "model": "/model_name",
+              "request": "/request_sha256",
+              "capability": "/schema"
+            }
+          },
+          "predictions_written": {
+            "reader": "json/1",
+            "op": "integer/1",
+            "pointer": "/denominators/predictions_written",
+            "unit": "1",
+            "places": 0,
+            "scope": {
+              "model": "/model_name",
+              "request": "/request_sha256",
+              "capability": "/schema"
+            }
+          },
+          "best_plddt": {
+            "reader": "json/1",
+            "op": "decimal/1",
+            "pointer": "/best/plddt",
+            "unit": "1",
+            "places": 4,
+            "scope": {
+              "model": "/model_name",
+              "request": "/request_sha256",
+              "capability": "/schema"
+            }
+          }
+        }
+      },
+      {
+        "name": "upstream-run.log",
+        "kind": "file:upstream_log",
+        "required": true,
+        "nature": "observed",
+        "source_roles": [
+          "request"
+        ]
+      },
+      {
+        "name": "structures",
+        "kind": "dir:mmcif_structure",
+        "required": false,
+        "nature": "model_prediction",
+        "source_roles": [
+          "request"
+        ]
+      }
+    ],
+    "limitations": "Needs an NVIDIA CUDA GPU under fold_orthogonal and staged offline protenix_base_20250630_v1.0.0.pt + six protenix-common caches. Training data cutoff is 2025-06-30 (four years later than protenix-v2's 2021-09-30 cutoff), so agreement with targets deposited before 2025-06-30 is not a blind post-cutoff test; use protenix-v2-fold-msa@1 when a 2021-09-30 cutoff is required and protenix-20250630-fold-msa@1 when the 2025-06-30 checkpoint is desired. Both checkpoints coexist cleanly on this station. Switch parameters use strings 'true'/'false'. Does not build requests from coordinates."
+  }
+}

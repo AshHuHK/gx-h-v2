@@ -1,0 +1,43 @@
+{
+  "schema": "gx.plugin_catalog_taxonomy/1",
+  "methods": {
+    "colabdesign-af2-design@1": {
+      "views": [
+        "model"
+      ],
+      "resource_form": "model",
+      "implementation_mode": "deep_learning_model",
+      "step_purposes": [
+        "sequence_design",
+        "binder_design",
+        "structure_prediction"
+      ],
+      "taxonomy_paths": [
+        {
+          "domain": "protein_engineering",
+          "domain_zh": "蛋白工程",
+          "activity": "de_novo_design",
+          "activity_zh": "从头设计",
+          "task": "af2_backprop_protein_and_binder_design",
+          "task_zh": "AF2梯度反传蛋白与结合剂设计"
+        }
+      ],
+      "object_tags": [
+        "protein",
+        "binder",
+        "colabdesign",
+        "af2",
+        "alphafold2",
+        "fixbb",
+        "initial_guess"
+      ],
+      "produces": {
+        "entity_type": "designed_protein_sequence_and_structure"
+      },
+      "acts_on": {
+        "designed_entity": "protein_binder_or_sequence",
+        "evaluated_entity": "protein_structure"
+      }
+    }
+  }
+}

@@ -1042,11 +1042,13 @@ def query(conn, run_id, brief, args, inputs):
                     if not row_granted or other_granted:
                         superseded = True
                         break
+        effective_score = item["match_score"] - (50 if superseded else 0)
         rank = (
             not item["exact"],
             len(item["missing"]),
             item["domain_fit"] == "unsupported",
             not item["alias_match"],
+            -effective_score,
             superseded,
             -item["match_score"],
             -len(item["matches"]),

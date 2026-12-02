@@ -1,0 +1,161 @@
+{
+  "entry_script": "job-scripts/colabfold_search.py",
+  "manifest": {
+    "capability_id": "colabfold-mmseqs-search",
+    "version": "1",
+    "kind": "SCIENTIFIC_TOOL",
+    "env_id": "colabfold-af2",
+    "entry": {
+      "argv_template": [
+        "{env.python}",
+        "-I",
+        "-B",
+        "{entry_script}",
+        "--input",
+        "{in.input}",
+        "--target-spec",
+        "{in.target_spec}",
+        "--db-dir",
+        "{data.0}",
+        "--mmseqs-dir",
+        "{data.1}",
+        "--search-mode",
+        "{param.search_mode}",
+        "--use-env",
+        "{param.use_env}",
+        "--use-templates",
+        "{param.use_templates}",
+        "--db-load-mode",
+        "{param.db_load_mode}",
+        "--threads",
+        "{param.threads}",
+        "--chain-id={param.chain_id}",
+        "--out",
+        "{out.dir}"
+      ]
+    },
+    "parameter_defaults": {
+      "search_mode": "fast_uniref30",
+      "use_env": "false",
+      "use_templates": "true",
+      "db_load_mode": 2,
+      "threads": 8,
+      "chain_id": ""
+    },
+    "method_card": {
+      "family": "feature_search",
+      "objective": "Run fast offline CPU MMseqs2 multiple sequence alignment (MSA) and PDB100 template search against the station's local pre-indexed MMseqs2 databases, producing an A3M alignment directly consumable by ColabFold/AF2 and Protenix.",
+      "mechanism": "Normalizes FASTA (monomer or SEQ1:SEQ2 multimer), plain protein sequence, mmCIF/PDB structure, TargetSpec JSON, or Protenix/AF3 request JSON. In default `fast_uniref30` mode, runs native 3-iteration ungapped MMseqs2 profile search over the 5.4 GB UniRef30 cluster-representative DB (~3.5 GB RAM) followed by official `mmseqs result2msa --msa-format-mode 6 --filter-msa 1 --diff 3000` with a hit-scoped tiny header DB (avoiding slow 41 GB header / 214 GB index scans over Lustre HDD) plus optional `pdb100_230517` template search (~3 s). Optional `full_colabfold` mode invokes upstream `colabfold.mmseqs.search` with cluster expansion and optional EnvDB.",
+      "estimator": "Reports query sequence length, msa_depth (sequence count including query), template_hits (PDB100 m8 lines), and elapsed_seconds in search.json.",
+      "training_data_lineage": "Database sequence alignment search only (no model training). Uses local UniRef30 (2023-02), PDB100 (2023-05-17), and optional ColabFold EnvDB (2021-08).",
+      "applicable_domain": {
+        "input": {
+          "accepts": "FASTA (monomer or SEQ1:SEQ2 multimer), plain protein sequence, mmCIF/PDB structure (specify chain_id or target_spec if multi-chain), TargetSpec JSON, or Protenix/AF3 request JSON.",
+          "randomness": {
+            "mode": "deterministic",
+            "seed_parameter": null,
+            "reproducibility": "Deterministic offline MMseqs2 search over fixed local databases."
+          },
+          "measured_runtime": "Measured on this host (2026-12-02) in fast_uniref30 mode on ubiquitin (76 aa): ~50-60 s warm (~6 min cold Lustre HDD read of 5.4 GB uniref30_2302_db, ~3.5 GB RAM), producing 6,586 diverse UniRef30 A3M alignments (result2msa 3 s) and 300 PDB100 template hits (3 s)."
+        },
+        "target_spec": {
+          "accepts": "Optional gx.target_spec/1 or gx.target_spec/2 JSON providing target_chain_id when normalizing a multi-chain structure."
+        }
+      }
+    },
+    "source": {
+      "path": "{harness}/plugins/installed/org.gx.model-colabfold/1.0.0/job-scripts/colabfold_search.py",
+      "sha256": "8ea2f38c6ada2321edc75677d251470d5f42e285372ad6bcfc91dd8934dbdfba"
+    },
+    "licence": "GX release source. ColabFold and MMseqs2 are invoked offline as runtime dependencies.",
+    "licence_basis": "ColabFold is MIT-licensed; MMseqs2 is GPL-3.0 invoked as a standalone subprocess against locally mirrored public sequence databases.",
+    "resources": {
+      "cpu_threads": 8,
+      "wall_seconds": 1800,
+      "memory_mib": 32768
+    },
+    "weights": [],
+    "required_data": [
+      "{harness}/var/science-data/colabfold-mmseqsdb",
+      "{harness}/var/science-code/mmseqs"
+    ],
+    "outputs": [
+      {
+        "name": "search.json",
+        "kind": "file:model_execution",
+        "required": true,
+        "nature": "observed",
+        "source_roles": [
+          "input",
+          "target_spec"
+        ],
+        "metric_specs": {
+          "queries_completed": {
+            "reader": "json/1",
+            "op": "integer/1",
+            "pointer": "/denominators/queries_completed",
+            "unit": "1",
+            "places": 0,
+            "scope": {
+              "request": "/request_sha256",
+              "capability": "/schema"
+            }
+          },
+          "msa_depth": {
+            "reader": "json/1",
+            "op": "integer/1",
+            "pointer": "/denominators/msa_depth",
+            "unit": "1",
+            "places": 0,
+            "scope": {
+              "request": "/request_sha256",
+              "capability": "/schema"
+            }
+          },
+          "template_hits": {
+            "reader": "json/1",
+            "op": "integer/1",
+            "pointer": "/denominators/template_hits",
+            "unit": "1",
+            "places": 0,
+            "scope": {
+              "request": "/request_sha256",
+              "capability": "/schema"
+            }
+          }
+        }
+      },
+      {
+        "name": "msa.a3m",
+        "kind": "file:feature_bundle",
+        "required": true,
+        "nature": "observed",
+        "source_roles": [
+          "input",
+          "target_spec"
+        ]
+      },
+      {
+        "name": "pdb100.m8",
+        "kind": "file:feature_bundle",
+        "required": false,
+        "nature": "observed",
+        "source_roles": [
+          "input",
+          "target_spec"
+        ]
+      },
+      {
+        "name": "upstream-run.log",
+        "kind": "file:upstream_log",
+        "required": true,
+        "nature": "observed",
+        "source_roles": [
+          "input",
+          "target_spec"
+        ]
+      }
+    ],
+    "limitations": "CPU-only offline MMseqs2 search (no GPU acquired). Default fast_uniref30 mode searches UniRef30 cluster representatives without full 350M-sequence cluster expansion so searches complete in ~1 min warm (~6 min cold) on Lustre HDD instead of >30 min; switch to search_mode='full_colabfold' if full cluster expansion or colabfold_envdb_202108_db is explicitly required. De novo designed sequences legitimately yield shallow MSAs."
+  }
+}

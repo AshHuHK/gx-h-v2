@@ -1,0 +1,207 @@
+{
+  "entry_script": "job-scripts/colabfold_af2_fold.py",
+  "manifest": {
+    "capability_id": "colabfold-af2-fold",
+    "version": "1",
+    "kind": "SCIENTIFIC_TOOL",
+    "env_id": "colabfold-af2",
+    "entry": {
+      "argv_template": [
+        "{env.python}",
+        "-I",
+        "-B",
+        "{entry_script}",
+        "--input",
+        "{in.input}",
+        "--msa-a3m",
+        "{in.msa_a3m}",
+        "--data-dir",
+        "{data.0}",
+        "--weights-ptm",
+        "{weights.0}",
+        "--weights-multimer",
+        "{weights.1}",
+        "--model-type",
+        "{param.model_type}",
+        "--num-models",
+        "{param.num_models}",
+        "--num-recycles",
+        "{param.num_recycles}",
+        "--num-seeds",
+        "{param.num_seeds}",
+        "--random-seed",
+        "{param.random_seed}",
+        "--amber-relax",
+        "{param.amber_relax}",
+        "--use-gpu-relax",
+        "{param.use_gpu_relax}",
+        "--chain-id={param.chain_id}",
+        "--out",
+        "{out.dir}"
+      ],
+      "launch_env": {
+        "XLA_PYTHON_CLIENT_PREALLOCATE": "false",
+        "TF_CPP_MIN_LOG_LEVEL": "2",
+        "MPLBACKEND": "Agg"
+      }
+    },
+    "parameter_defaults": {
+      "model_type": "auto",
+      "num_models": 3,
+      "num_recycles": 3,
+      "num_seeds": 1,
+      "random_seed": 0,
+      "amber_relax": "false",
+      "use_gpu_relax": "false",
+      "chain_id": ""
+    },
+    "method_card": {
+      "family": "structure_prediction",
+      "objective": "Predict protein monomer or multimer structures offline on GPU using AlphaFold 2.3.2 via ColabFold 1.6.2 (alphafold2_ptm for monomers, alphafold2_multimer_v3 for complexes), consuming either a pre-searched A3M alignment or single-sequence mode, with optional OpenMM Amber relaxation.",
+      "mechanism": "Runs inside SSD GPU environment `colabfold-af2` (JAX 0.6.2 CUDA, alphafold 2.3.2, colabfold 1.6.2, OpenMM 8.2) strictly offline against SHA-256-verified AF2 parameters under `science-weights/af2`. Sets `XLA_PYTHON_CLIENT_PREALLOCATE=false` and passes `--disable-unified-memory` so JAX allocates only needed VRAM, points `--host-url` to unreachable loopback, and fails closed if any download or remote MSA server attempt appears in the log. Supports 1 input (FASTA/A3M/PDB/mmCIF/JSON) or 2 inputs [input, msa_a3m] with strict query-sequence match verification.",
+      "estimator": "Copies ranked PDB models and per-model score JSONs into structures/ and top-ranked structure to ranked_0.pdb. Records per-prediction pLDDT (0-100), pTM, ipTM (multimer), max_pae, MSA mode/depth, and denominators in inference.json.",
+      "training_data_lineage": "Official DeepMind AlphaFold 2.3.2 parameters held locally offline under science-weights/af2 (params_model_1_ptm.npz sha256 5e564f79af5bcd54ccef6e2a6bb0ff01015d01650ebc41d4575e35f0de9ecc84, params_model_1_multimer_v3.npz sha256 611da8fc7478928f68de12e8b226260ef1f4ce62bcc29b008572e52f4f212959). No local retraining or fine-tuning.",
+      "applicable_domain": {
+        "input": {
+          "accepts": "FASTA (monomer or SEQ1:SEQ2 multimer), pre-searched A3M (.a3m), plain protein sequence, mmCIF/PDB structure, TargetSpec JSON, or Protenix/AF3 request JSON.",
+          "randomness": {
+            "mode": "seeded",
+            "seed_parameter": "random_seed",
+            "reproducibility": "Seeded JAX/AlphaFold2 inference; exact floating-point agreement across GPU architectures is not guaranteed."
+          },
+          "measured_runtime": "Measured on this H800 host (2026-12-02): 77.71 s for 1QYS (92 aa, alphafold2_ptm, 1 model, 3 recycles, single-sequence + OpenMM Amber relaxation, pLDDT 85.69, pTM 0.73, 0 downloads)."
+        },
+        "msa_a3m": {
+          "accepts": "Optional pre-searched A3M alignment (e.g. from colabfold-mmseqs-search@1 or af3-msa-template-search) whose first query record matches the input sequence exactly."
+        }
+      }
+    },
+    "source": {
+      "path": "{harness}/plugins/installed/org.gx.model-colabfold/1.0.0/job-scripts/colabfold_af2_fold.py",
+      "sha256": "82e1dd4789e7fca8877943cf3c95394835f45802fb6d4cf3e386d1de1003b7e0"
+    },
+    "licence": "GX release source. ColabFold (MIT), AlphaFold 2.3.2 (Apache-2.0), and AF2 parameters (CC BY 4.0) are used offline.",
+    "licence_basis": "AlphaFold 2 code is Apache-2.0, ColabFold is MIT, and AlphaFold 2 parameters are licensed under CC BY 4.0 and held locally offline under science-weights/af2.",
+    "resources": {
+      "cpu_threads": 4,
+      "wall_seconds": 1200,
+      "memory_mib": 32768,
+      "gpu": {
+        "scope": "fold_orthogonal",
+        "memory_mib": 16384
+      }
+    },
+    "weights": [
+      {
+        "path": "{harness}/var/science-weights/af2/params/params_model_1_ptm.npz",
+        "sha256": "5e564f79af5bcd54ccef6e2a6bb0ff01015d01650ebc41d4575e35f0de9ecc84",
+        "bytes": 373103340,
+        "load_mode": "NATIVE_FORMAT",
+        "upstream_digest": "Observed SHA-256 of locally staged official AlphaFold 2 model_1_ptm parameter file on this station."
+      },
+      {
+        "path": "{harness}/var/science-weights/af2/params/params_model_1_multimer_v3.npz",
+        "sha256": "611da8fc7478928f68de12e8b226260ef1f4ce62bcc29b008572e52f4f212959",
+        "bytes": 373043148,
+        "load_mode": "NATIVE_FORMAT",
+        "upstream_digest": "Observed SHA-256 of locally staged official AlphaFold 2 model_1_multimer_v3 parameter file on this station."
+      }
+    ],
+    "required_data": [
+      "{harness}/var/science-weights/af2"
+    ],
+    "outputs": [
+      {
+        "name": "inference.json",
+        "kind": "file:model_execution",
+        "required": true,
+        "nature": "model_prediction",
+        "source_roles": [
+          "input",
+          "msa_a3m"
+        ],
+        "metric_specs": {
+          "entries_predicted": {
+            "reader": "json/1",
+            "op": "integer/1",
+            "pointer": "/denominators/entries_predicted",
+            "unit": "1",
+            "places": 0,
+            "scope": {
+              "model": "/model_type",
+              "request": "/request_sha256",
+              "capability": "/schema"
+            }
+          },
+          "predictions_written": {
+            "reader": "json/1",
+            "op": "integer/1",
+            "pointer": "/denominators/predictions_written",
+            "unit": "1",
+            "places": 0,
+            "scope": {
+              "model": "/model_type",
+              "request": "/request_sha256",
+              "capability": "/schema"
+            }
+          },
+          "best_plddt": {
+            "reader": "json/1",
+            "op": "decimal/1",
+            "pointer": "/best/plddt",
+            "unit": "1",
+            "places": 4,
+            "scope": {
+              "model": "/model_type",
+              "request": "/request_sha256",
+              "capability": "/schema"
+            }
+          },
+          "best_ptm": {
+            "reader": "json/1",
+            "op": "decimal/1",
+            "pointer": "/best/ptm",
+            "unit": "1",
+            "places": 4,
+            "scope": {
+              "model": "/model_type",
+              "request": "/request_sha256",
+              "capability": "/schema"
+            }
+          }
+        }
+      },
+      {
+        "name": "ranked_0.pdb",
+        "kind": "file:pdb_structure",
+        "required": true,
+        "nature": "model_prediction",
+        "source_roles": [
+          "input",
+          "msa_a3m"
+        ]
+      },
+      {
+        "name": "structures",
+        "kind": "dir:pdb_structure",
+        "required": false,
+        "nature": "model_prediction",
+        "source_roles": [
+          "input",
+          "msa_a3m"
+        ]
+      },
+      {
+        "name": "upstream-run.log",
+        "kind": "file:upstream_log",
+        "required": true,
+        "nature": "observed",
+        "source_roles": [
+          "input",
+          "msa_a3m"
+        ]
+      }
+    ],
+    "limitations": "Needs an NVIDIA CUDA GPU under fold_orthogonal and locally staged AF2 parameters under science-weights/af2. Does not model nucleic acids or small-molecule ligands (proteins and protein-protein multimers only; use AF3 or Protenix for nucleic acids/ligands/covalent macrocycles). Without a supplied A3M, runs in single_sequence mode. Switch parameters use strings 'true'/'false'."
+  }
+}

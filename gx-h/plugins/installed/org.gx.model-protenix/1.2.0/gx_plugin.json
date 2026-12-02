@@ -1,0 +1,29 @@
+{
+  "id": "org.gx.model-protenix",
+  "version": "1.2.0",
+  "api_version": "1.0",
+  "kind": "bundle",
+  "entrypoint": "plugin:register",
+  "gx_compat": ">=3.0,<4.0",
+  "dependencies": [],
+  "labels": {
+    "gx_capability_collections": "fold_orthogonal",
+    "gx_catalog_aliases": "Protenix 20250630,protenix_base_20250630_v1.0.0",
+    "gx_capability_tags": "protenix,protenix_20250630,structure_prediction,co_folding,orthogonal_refold,independent_prediction,complex_prediction",
+    "gx_capability_tags_zh": "Protenix 20250630,结构预测,共折叠,正交重折,独立预测,复合物预测",
+    "gx_science_io": "gx.protenix_request + msa.a3m -> gx.protenix_fold/1"
+  },
+  "extensions": [
+    {
+      "id": "protenix-20250630-fold-msa",
+      "contract": "capability",
+      "version": "1.0"
+    },
+    {
+      "id": "protenix-20250630-fold-msa-binding",
+      "contract": "goal_method",
+      "version": "1.0"
+    }
+  ],
+  "description": "Protenix base 20250630 v1.0.0 (cutoff 2025-06-30, 368.48 M, sha256 e850a6b1...) MSA-enabled structure prediction plugin complementing immutable org.gx.model-protenix@1.0.0."
+}

@@ -144,6 +144,9 @@
     "org.gx.model-af3@1.2.0": [
       "af3-macrocycle-cofold-eval@2",
       "af3-msa-template-search@3"
+    ],
+    "org.gx.model-protenix@1.3.0": [
+      "protenix-20250630-macrocycle-cofold-eval@1"
     ]
   },
   "enzyme_mining": {
@@ -192,6 +195,16 @@
       "af3-fold@2",
       "af3-macrocycle-cofold-eval@2",
       "af3-msa-template-search@3"
+    ],
+    "org.gx.model-protenix@1.2.0": [
+      "protenix-20250630-fold-msa@1"
+    ],
+    "org.gx.model-protenix@1.3.0": [
+      "protenix-20250630-macrocycle-cofold-eval@1"
+    ],
+    "org.gx.model-colabfold@1.0.0": [
+      "colabfold-mmseqs-search@1",
+      "colabfold-af2-fold@1"
     ]
   },
   "enzyme_stability": {
@@ -258,6 +271,9 @@
     ],
     "org.gx.biophys-filter@1.2.0": [
       "rosetta-interface-filter@2"
+    ],
+    "org.gx.model-colabdesign@1.0.0": [
+      "colabdesign-af2-design@1"
     ]
   }
 }

@@ -1,0 +1,50 @@
+{
+  "schema": "gx.plugin_catalog_taxonomy/1",
+  "methods": {
+    "protenix-20250630-macrocycle-cofold-eval@1": {
+      "views": [
+        "model",
+        "evaluation"
+      ],
+      "resource_form": "model_evaluation",
+      "implementation_mode": "deep_learning_model",
+      "step_purposes": [
+        "structure_prediction",
+        "orthogonal_evaluation"
+      ],
+      "taxonomy_paths": [
+        {
+          "domain": "protein_engineering",
+          "domain_zh": "蛋白工程",
+          "activity": "structure_evaluation",
+          "activity_zh": "结构评测",
+          "task": "macrocycle_cofold_validation",
+          "task_zh": "环肽复折叠验证"
+        },
+        {
+          "domain": "structural_biology",
+          "domain_zh": "结构生物学",
+          "activity": "complex_structure_prediction",
+          "activity_zh": "复合物结构预测",
+          "task": "cyclic_peptide_complex_refold",
+          "task_zh": "环肽复合物共折叠"
+        }
+      ],
+      "object_tags": [
+        "cyclic_peptide",
+        "macrocycle",
+        "环肽",
+        "protein_complex",
+        "protenix_20250630"
+      ],
+      "produces": {
+        "entity_type": "refolded_complex_evaluation",
+        "modifies_receptor": false
+      },
+      "acts_on": {
+        "fixed_receptor": true,
+        "evaluated_entity": "cyclic_peptide_binder"
+      }
+    }
+  }
+}

@@ -1,0 +1,78 @@
+{
+  "schema": "gx.plugin_catalog_taxonomy/1",
+  "methods": {
+    "colabfold-mmseqs-search@1": {
+      "views": [
+        "feature"
+      ],
+      "resource_form": "feature_pipeline",
+      "implementation_mode": "sequence_alignment_search",
+      "step_purposes": [
+        "msa_search",
+        "template_search",
+        "feature_extraction"
+      ],
+      "taxonomy_paths": [
+        {
+          "domain": "structural_biology",
+          "domain_zh": "结构生物学",
+          "activity": "feature_extraction",
+          "activity_zh": "特征构建",
+          "task": "msa_and_template_search",
+          "task_zh": "多序列比对与模板检索"
+        }
+      ],
+      "object_tags": [
+        "protein",
+        "enzyme",
+        "酶",
+        "msa",
+        "colabfold",
+        "mmseqs2"
+      ],
+      "produces": {
+        "entity_type": "msa_and_template_features"
+      },
+      "acts_on": {
+        "evaluated_entity": "protein_sequence"
+      }
+    },
+    "colabfold-af2-fold@1": {
+      "views": [
+        "model"
+      ],
+      "resource_form": "model",
+      "implementation_mode": "deep_learning_model",
+      "step_purposes": [
+        "structure_prediction",
+        "orthogonal_refold"
+      ],
+      "taxonomy_paths": [
+        {
+          "domain": "structural_biology",
+          "domain_zh": "结构生物学",
+          "activity": "structure_prediction",
+          "activity_zh": "结构预测",
+          "task": "protein_complex_folding",
+          "task_zh": "蛋白及复合物折叠预测"
+        }
+      ],
+      "object_tags": [
+        "protein",
+        "enzyme",
+        "酶",
+        "protein_complex",
+        "af2",
+        "alphafold2",
+        "colabfold"
+      ],
+      "produces": {
+        "entity_type": "predicted_structure"
+      },
+      "acts_on": {
+        "designed_entity": null,
+        "evaluated_entity": "protein_structure"
+      }
+    }
+  }
+}

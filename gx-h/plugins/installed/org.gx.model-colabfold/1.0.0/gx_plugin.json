@@ -1,0 +1,39 @@
+{
+  "id": "org.gx.model-colabfold",
+  "version": "1.0.0",
+  "api_version": "1.0",
+  "kind": "bundle",
+  "entrypoint": "plugin:register",
+  "gx_compat": ">=3.0,<4.0",
+  "dependencies": [],
+  "labels": {
+    "gx_capability_collections": "fold_orthogonal",
+    "gx_catalog_aliases": "AF2,AlphaFold2,AlphaFold 2,ColabFold,MMseqs2,ColabFold折叠,AF2折叠",
+    "gx_capability_tags": "af2,alphafold2,colabfold,mmseqs2,structure_prediction,protein_folding,multimer_folding,orthogonal_refold",
+    "gx_capability_tags_zh": "AlphaFold2,ColabFold,MMseqs2,结构预测,蛋白折叠,复合物折叠,正交重折",
+    "gx_science_io": "FASTA/structure/TargetSpec -> msa.a3m + pdb100.m8 + search.json; FASTA/A3M/structure (+ msa.a3m?) -> ranked_0.pdb + inference.json"
+  },
+  "extensions": [
+    {
+      "id": "colabfold-mmseqs-search",
+      "contract": "capability",
+      "version": "1.0"
+    },
+    {
+      "id": "colabfold-mmseqs-search-binding",
+      "contract": "goal_method",
+      "version": "1.0"
+    },
+    {
+      "id": "colabfold-af2-fold",
+      "contract": "capability",
+      "version": "1.0"
+    },
+    {
+      "id": "colabfold-af2-fold-binding",
+      "contract": "goal_method",
+      "version": "1.0"
+    }
+  ],
+  "description": "Offline AlphaFold 2.3.2 + ColabFold 1.6.2 plugin backed by SSD GPU environment colabfold-af2, local AF2 weights (science-weights/af2), SSD MMseqs2 binary, and local 1.8 TB MMseqs2 databases (science-data/colabfold-mmseqsdb)."
+}

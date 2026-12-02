@@ -1,0 +1,30 @@
+{
+  "id": "org.gx.model-protenix",
+  "version": "1.3.0",
+  "api_version": "1.0",
+  "kind": "bundle",
+  "entrypoint": "plugin:register",
+  "gx_compat": ">=3.0,<4.0",
+  "dependencies": [],
+  "labels": {
+    "gx_capability_collections": "macrocycle_design,fold_orthogonal",
+    "gx_catalog_aliases": "Protenix 20250630,protenix_base_20250630_v1.0.0,Protenix 20250630环肽复折叠",
+    "gx_capability_tags": "protenix,protenix_20250630,macrocycle_refold_evaluation,orthogonal_structure_validation,topological_refold,co_folding,structure_prediction,macrocycle_design",
+    "gx_capability_tags_zh": "Protenix 20250630环肽复折叠,环肽复折叠评估,共折叠,结构预测",
+    "gx_required_governed_roles": "target_spec,evaluation_criteria",
+    "gx_science_io": "structure + gx.target_spec/1|2 (+ gx.evaluation_criteria/2 + target MSA?) -> gx.candidate_cohort/4 + refolded-complex.cif + interface-metrics.json"
+  },
+  "extensions": [
+    {
+      "id": "protenix-20250630-macrocycle-cofold-eval",
+      "contract": "capability",
+      "version": "1.0"
+    },
+    {
+      "id": "protenix-20250630-macrocycle-cofold-eval-binding",
+      "contract": "goal_method",
+      "version": "1.0"
+    }
+  ],
+  "description": "Orthogonal topology-preserving Protenix base 20250630 v1.0.0 (cutoff 2025-06-30, 368.48 M, sha256 e850a6b1...) cyclic macrocycle co-folding and interface evaluation complementing immutable org.gx.model-protenix@1.1.0."
+}

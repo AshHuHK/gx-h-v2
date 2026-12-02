@@ -1,0 +1,29 @@
+{
+  "id": "org.gx.model-colabdesign",
+  "version": "1.0.0",
+  "api_version": "1.0",
+  "kind": "bundle",
+  "entrypoint": "plugin:register",
+  "gx_compat": ">=3.0,<4.0",
+  "dependencies": [],
+  "labels": {
+    "gx_capability_collections": "protein_design",
+    "gx_catalog_aliases": "ColabDesign,AF2Design,AF2设计,AF2反传设计,AF2初始猜测,af2_initial_guess",
+    "gx_capability_tags": "colabdesign,af2_design,fixbb,binder_design,hallucination,initial_guess,protein_design,inverse_folding",
+    "gx_capability_tags_zh": "ColabDesign,AF2设计,固定骨架设计,结合剂设计,幻化设计,初始猜测打分,蛋白设计",
+    "gx_science_io": "PDB/mmCIF (+ gx.target_spec/1|2?) -> best_design.pdb + sequences.fasta + design.json"
+  },
+  "extensions": [
+    {
+      "id": "colabdesign-af2-design",
+      "contract": "capability",
+      "version": "1.0"
+    },
+    {
+      "id": "colabdesign-af2-design-binding",
+      "contract": "goal_method",
+      "version": "1.0"
+    }
+  ],
+  "description": "Offline SSD GPU ColabDesign 1.1.3 plugin backed by science-weights/af2 for AF2 backpropagation design (fixbb, binder, hallucination, partial) and PyRosetta-free AF2 initial-guess complex scoring."
+}

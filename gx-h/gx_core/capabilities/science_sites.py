@@ -184,6 +184,7 @@ def mounts(overrides: Mapping[str, str] | None = None) -> list[dict[str, Any]]:
         link = config.HARNESS_ROOT / "var" / entry["mount"]
         out.append({"mount": entry["mount"], "kind": entry.get("kind", "data"),
                     "purpose": entry.get("purpose", ""), "expect": list(entry.get("expect", [])),
+                    "optional": bool(entry.get("optional", False)),
                     "source": target, "link": link})
     return out
 
@@ -194,6 +195,8 @@ def mount_all(overrides: Mapping[str, str] | None = None, *, apply: bool) -> lis
     for item in mounts(overrides):
         link, source = item["link"], item["source"]
         row = {"mount": item["mount"], "source": str(source), "link": str(link)}
+        if item.get("optional"):
+            row["optional"] = True
         if not source.is_dir():
             row.update(status="SOURCE_MISSING")
             rows.append(row)
@@ -285,9 +288,10 @@ def _run(args) -> int:
             elif row["status"] == "CONFLICT":
                 extra = f"  present={row.get('present')}"
             elif row["status"] == "SOURCE_MISSING":
-                extra = f"  source={row['source']}"
+                opt = " (optional)" if row.get("optional") else ""
+                extra = f"  source={row['source']}{opt}"
             print(f"{row['mount']:<34} {row['status']:<16}{extra}")
-            if row["status"] != "LINKED":
+            if row["status"] != "LINKED" and not (row.get("optional") and row["status"] == "SOURCE_MISSING"):
                 worst = 1
         return worst
     if args.action == "list":

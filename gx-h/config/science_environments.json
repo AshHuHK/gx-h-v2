@@ -139,7 +139,8 @@
       "mount": "science-assets/yeast-archive",
       "source": "${GX_DATA_ROOT}/gx-auto/gxdesign-harness/releases/science-native-v2/var/enzyme-assets",
       "kind": "data",
-      "purpose": "Swiss-Prot S288C sequences, versioned EzHit assets, and qualified Horizyn features and reference index.",
+      "optional": true,
+      "purpose": "Retired private @1 snapshot (Swiss-Prot 2026_03 S288C sequences, versioned EzHit assets, and qualified Horizyn features/reference index); superseded on this public station by science-assets/yeast-archive-20261202 and @2/@3 plugins.",
       "expect": [
         "homology/swissprot-2026_03-tax559292/pool.fasta",
         "features/horizyn-selected/reference-v2.sqlite",
@@ -169,7 +170,8 @@
       "mount": "science-assets/enzyme-native-v2",
       "source": "${GX_DATA_ROOT}/gx-auto/gxdesign-harness/releases/science-native-v2",
       "kind": "code",
-      "purpose": "Read-only versioned scientific adapters for natural enzyme reaction screening.",
+      "optional": true,
+      "purpose": "Retired private @1 read-only versioned scientific adapters for natural enzyme reaction screening; superseded on this public station by science-assets/enzyme-native-public-20261202 and @2 plugins.",
       "expect": [
         "adapters/scientific/enzyme_ezhit/scoring.py",
         "adapters/scientific/enzyme_horizyn/entry.py"

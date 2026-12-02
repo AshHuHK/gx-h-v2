@@ -1,0 +1,215 @@
+{
+  "manifest": {
+    "capability_id": "enzyme-ezhit",
+    "version": "2",
+    "kind": "SCIENTIFIC_TOOL",
+    "env_id": "enzyme-ezhit-cpu",
+    "entry": {
+      "argv_template": [
+        "{env.python}",
+        "-I",
+        "-B",
+        "{entry_script}",
+        "--query",
+        "{in.query}",
+        "--out",
+        "{out.dir}",
+        "--contract",
+        "{data.0}",
+        "--reactions",
+        "{data.1}",
+        "--yeast-fasta",
+        "{data.2}",
+        "--author-fasta",
+        "{data.3}",
+        "--fasta-reader",
+        "{data.4}",
+        "--features",
+        "{data.5}",
+        "--scoring",
+        "{data.6}",
+        "--predict",
+        "{data.7}",
+        "--prott5",
+        "{weights.5}",
+        "--cache-dir",
+        "{harness}/var/science-cache/ezhit",
+        "--heads",
+        "{weights.0}",
+        "{weights.1}",
+        "{weights.2}",
+        "{weights.3}",
+        "{weights.4}"
+      ],
+      "cwd": "{out.dir}",
+      "launch_env": {
+        "HF_HUB_OFFLINE": "1",
+        "TRANSFORMERS_OFFLINE": "1",
+        "HF_HUB_DISABLE_TELEMETRY": "1"
+      }
+    },
+    "weights": [
+      {
+        "path": "{harness}/var/science-assets/yeast-archive-20261202/models/ezhit/bdf191340a19aef46d92b641508915e0fa29b6e0/checkpoints/binarycls_best_val_seed40.pt",
+        "sha256": "ff3a145bccfd4f7066475cfdc4f3b9f3342d0ffa7e46f83c9bb9f56cac0aecf7",
+        "bytes": 21095215,
+        "load_mode": "WEIGHTS_ONLY"
+      },
+      {
+        "path": "{harness}/var/science-assets/yeast-archive-20261202/models/ezhit/bdf191340a19aef46d92b641508915e0fa29b6e0/checkpoints/binarycls_best_val_seed41.pt",
+        "sha256": "d6f81ea11b1d73acb6bf0cf0473785737958b49bc0b9f002d06c16af58eb1dad",
+        "bytes": 21095215,
+        "load_mode": "WEIGHTS_ONLY"
+      },
+      {
+        "path": "{harness}/var/science-assets/yeast-archive-20261202/models/ezhit/bdf191340a19aef46d92b641508915e0fa29b6e0/checkpoints/binarycls_best_val_seed42.pt",
+        "sha256": "0a2d6ceafe3ed5726e9a26749b30cca495be9aae983828c6526fbf5086b22c86",
+        "bytes": 21095215,
+        "load_mode": "WEIGHTS_ONLY"
+      },
+      {
+        "path": "{harness}/var/science-assets/yeast-archive-20261202/models/ezhit/bdf191340a19aef46d92b641508915e0fa29b6e0/checkpoints/binarycls_best_val_seed43.pt",
+        "sha256": "097cbf7d66b1ad9624726e47fbe0b410e28b943a1c7eb7a4041d635eeec01b60",
+        "bytes": 21095215,
+        "load_mode": "WEIGHTS_ONLY"
+      },
+      {
+        "path": "{harness}/var/science-assets/yeast-archive-20261202/models/ezhit/bdf191340a19aef46d92b641508915e0fa29b6e0/checkpoints/binarycls_best_val_seed44.pt",
+        "sha256": "76db6b5eb71837e39913fb1c11bd37a0a9cf6d5a8a9e45d4881eda35d58be4eb",
+        "bytes": 21095215,
+        "load_mode": "WEIGHTS_ONLY"
+      },
+      {
+        "path": "{harness}/var/science-assets/prott5/pytorch_model.bin",
+        "sha256": "7f51ba885541c7dc569d46b796af57cc7a2ba7945107dced4f19d1b5ec091157",
+        "bytes": 2416373051,
+        "load_mode": "WEIGHTS_ONLY"
+      }
+    ],
+    "required_data": [
+      "{harness}/plugins/installed/org.gx.enzyme-ezhit/1.1.0/query.py",
+      "{harness}/var/science-assets/enzyme-native-public-20261202/adapters/scientific/enzyme_ezhit/reactions.json",
+      "{harness}/var/science-assets/yeast-archive-20261202/homology/swissprot-2026_04-tax559292/pool.fasta",
+      "{harness}/var/science-assets/horizyn/sota/prots.fasta",
+      "{harness}/var/science-assets/enzyme-native-public-20261202/adapters/scientific/enzyme_horizyn_yeast/select_panel.py",
+      "{harness}/var/science-assets/enzyme-native-public-20261202/adapters/scientific/enzyme_ezhit/features.py",
+      "{harness}/var/science-assets/enzyme-native-public-20261202/adapters/scientific/enzyme_ezhit/scoring.py",
+      "{harness}/var/science-assets/yeast-archive-20261202/sources/ezhit/fc8f7db48548d4b7ab2874e48db476020dc28516/predict.py",
+      "{harness}/var/science-assets/yeast-archive-20261202/sources/ezhit/fc8f7db48548d4b7ab2874e48db476020dc28516/kan.py",
+      "{harness}/var/science-assets/prott5/config.json",
+      "{harness}/var/science-assets/prott5/spiece.model",
+      "{harness}/var/science-assets/prott5/tokenizer_config.json",
+      "{harness}/var/science-assets/prott5/special_tokens_map.json",
+      "{harness}/var/science-assets/enzyme-native-public-20261202/bundle.json",
+      "{harness}/var/science-assets/enzyme-native-public-20261202/adapters/__init__.py",
+      "{harness}/var/science-assets/enzyme-native-public-20261202/adapters/scientific/__init__.py",
+      "{harness}/var/science-assets/enzyme-native-public-20261202/adapters/scientific/encode_prott5.py",
+      "{harness}/var/science-assets/enzyme-native-public-20261202/adapters/scientific/enzyme_ezhit/__init__.py",
+      "{harness}/var/science-assets/enzyme-native-public-20261202/adapters/scientific/enzyme_horizyn/__init__.py",
+      "{harness}/var/science-assets/enzyme-native-public-20261202/adapters/scientific/enzyme_horizyn/adapter.py",
+      "{harness}/var/science-assets/enzyme-native-public-20261202/adapters/scientific/enzyme_horizyn/entry.py",
+      "{harness}/var/science-assets/enzyme-native-public-20261202/adapters/scientific/enzyme_horizyn_selected/__init__.py",
+      "{harness}/var/science-assets/enzyme-native-public-20261202/adapters/scientific/enzyme_horizyn_selected/adapter.py",
+      "{harness}/var/science-assets/enzyme-native-public-20261202/adapters/scientific/enzyme_horizyn_selected/contract.py",
+      "{harness}/var/science-assets/enzyme-native-public-20261202/adapters/scientific/enzyme_horizyn_selected/entry.py",
+      "{harness}/var/science-assets/enzyme-native-public-20261202/adapters/scientific/enzyme_horizyn_selected_v2/__init__.py",
+      "{harness}/var/science-assets/enzyme-native-public-20261202/adapters/scientific/enzyme_horizyn_selected_v2/adapter.py",
+      "{harness}/var/science-assets/enzyme-native-public-20261202/adapters/scientific/enzyme_horizyn_yeast/__init__.py",
+      "{harness}/var/science-assets/enzyme-native-public-20261202/adapters/scientific/enzyme_horizyn_yeast/prepare.py",
+      "{harness}/var/science-assets/enzyme-native-public-20261202/adapters/scientific/public_runtime.py"
+    ],
+    "source": {
+      "path": "{harness}/var/science-assets/yeast-archive-20261202/sources/ezhit/fc8f7db48548d4b7ab2874e48db476020dc28516/predict.py",
+      "sha256": "a809b35425fbcf0b35f6c8a691a3ba5b46dc07ffb53ca7e67d2784fb9d086013",
+      "upstream": "https://github.com/ld139/EzHit/tree/fc8f7db48548d4b7ab2874e48db476020dc28516"
+    },
+    "method_card": {
+      "family": "EzHit five-seed protein-reaction classifier",
+      "mechanism": "Average the outputs of the five published general HybridPairKAN classifiers for mean-pooled ProtT5, DRFP and reactant Morgan representations. Asset provenance: public-20261202; UniProt 2026_04; Rhea official-current-20261202 with content hashes.",
+      "objective": "Rank natural proteins for four directed food carbohydrate reactions. Supply one query JSON with rhea_id, accessions or pool_slice, and optional source_pool (\"s288c\" or \"horizyn_author\"), top_k and preserve_direction; no method parameters.",
+      "estimator": "Original sigmoid ensemble mean, sample standard deviation and mutual information in nats. The query controls DRFP direction canonicalization. The Morgan branch always encodes supplied reactants. Results cover every requested accession with its own score or missing reason. Sequence versions are available in the S288C source, and exact sequence digests identify proteins in both sources.",
+      "training_data_lineage": "Original released general seeds 40..44 from the author repository. No sequence-reaction holdout has been established for these yeast queries.",
+      "applicable_domain": {
+        "reaction": "Rhea 142 directed trehalose (32676/32677), sucrose (33796/33797), maltose (68797/68798) or beta-lactose (28660/28661).",
+        "proteins": "Natural proteins selected by accession or FASTA offset from S288C Swiss-Prot 2026_03 or the multi-species Horizyn author collection."
+      }
+    },
+    "licence": "EzHit source and task heads MIT; dataset and ProtT5 attribution in SOURCES.md.",
+    "licence_basis": "EzHit author source and five general heads are MIT. ProtT5-XL-UniRef50 uses its published model terms. Rhea and UniProt attribution and the Horizyn author collection terms apply to the selected data.",
+    "resources": {
+      "cpu_threads": 2,
+      "wall_seconds": 1200,
+      "memory_mib": 12288
+    },
+    "outputs": [
+      {
+        "name": "report.json",
+        "kind": "file:enzyme_ezhit_report",
+        "media_type": "application/json",
+        "required": true,
+        "nature": "model_prediction",
+        "source_roles": [
+          "query"
+        ],
+        "metric_specs": {
+          "n_requested": {
+            "reader": "json/1",
+            "op": "integer/1",
+            "pointer": "/n_requested",
+            "unit": "proteins",
+            "places": 0,
+            "scope": {
+              "rhea_id": "/reaction/rhea_id",
+              "source_pool": "/source_pool",
+              "pool_sha256": "/pool_sha256"
+            }
+          },
+          "n_scored": {
+            "reader": "json/1",
+            "op": "integer/1",
+            "pointer": "/n_scored",
+            "unit": "proteins",
+            "places": 0,
+            "scope": {
+              "rhea_id": "/reaction/rhea_id",
+              "source_pool": "/source_pool",
+              "pool_sha256": "/pool_sha256"
+            }
+          }
+        }
+      },
+      {
+        "name": "ranking.json",
+        "kind": "file:enzyme_ranking",
+        "media_type": "application/json",
+        "required": true,
+        "nature": "model_prediction",
+        "source_roles": [
+          "query"
+        ]
+      },
+      {
+        "name": "ranked.tsv",
+        "kind": "file:enzyme_ezhit_scores",
+        "media_type": "text/tab-separated-values",
+        "required": true,
+        "nature": "model_prediction",
+        "source_roles": [
+          "query"
+        ]
+      },
+      {
+        "name": "selected.fasta",
+        "kind": "file:enzyme_sequences",
+        "media_type": "text/plain",
+        "required": true,
+        "nature": "observed",
+        "source_roles": [
+          "query"
+        ]
+      }
+    ],
+    "limitations": "1\u201332 candidates per batch. ProtT5 sees 1022 residues plus EOS. Predictions measure model compatibility. Catalytic activity, temperature response, kinetics and generalization accuracy are unmeasured. An absent accession is reported as unscored. Author-pool sequences carry their accession and sequence digest, with unknown UniProt sequence version."
+  },
+  "entry_script": "job-scripts/score.py"
+}

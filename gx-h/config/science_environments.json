@@ -302,7 +302,7 @@
     },
     {
       "mount": "science-assets/enzyme-activity",
-      "source": "${GX_DATA_ROOT}/gx-auto/gx-v-6/product-multi-workflow/gx-h/var/science-assets/enzyme-activity",
+      "source": "${GX_DATA_ROOT}/data/enzyme-activity",
       "kind": "data",
       "purpose": "Restored SHA-256-verified CataPro, CatPred, and DLTKcat upstream sources, dictionaries, and model checkpoints for paired glycosidase kinetics.",
       "expect": [
@@ -342,6 +342,96 @@
       "expect": [
         "Complex_base_ckpt.pt",
         "Base_ckpt.pt"
+      ]
+    },
+    {
+      "mount": "science-assets/enzyme-native-public-20261202",
+      "source": "${GX_DATA_ROOT}/code/enzyme-native-public-20261202",
+      "kind": "code",
+      "purpose": "Separately versioned public reconstruction, not the historical private science-native-v2 bundle.",
+      "expect": [
+        "bundle.json",
+        "adapters/scientific/enzyme_ezhit/scoring.py",
+        "adapters/scientific/enzyme_horizyn/entry.py"
+      ]
+    },
+    {
+      "mount": "science-assets/yeast-archive-20261202",
+      "source": "${GX_DATA_ROOT}/data/yeast-archive/public-20261202",
+      "kind": "data",
+      "purpose": "Reviewed S288C pool from UniProt 2026_04, exact-sequence author projection cache and qualified on-demand ProtT5 fallback.",
+      "expect": [
+        "homology/swissprot-2026_04-tax559292/pool.fasta",
+        "features/horizyn-selected/reference-v2.sqlite",
+        "features/horizyn-1-inf/targets.h5",
+        "features/horizyn-1-inf-yeast/targets.h5"
+      ]
+    },
+    {
+      "mount": "science-weights/af2",
+      "source": "${GX_WEIGHTS_ROOT}/af2",
+      "kind": "weights",
+      "purpose": "Unified offline SSD AlphaFold2 / ColabFold / ColabDesign weights (all 15 official .npz models: monomer 1-5, monomer pTM 1-5, multimer v3 1-5) with ColabFold offline completion markers for pTM and multimer_v3.",
+      "expect": [
+        "params/params_model_1.npz",
+        "params/params_model_1_ptm.npz",
+        "params/params_model_1_multimer_v3.npz",
+        "params/download_finished.txt",
+        "params/download_complexes_multimer_v3_finished.txt"
+      ]
+    },
+    {
+      "mount": "science-data/colabfold-mmseqsdb",
+      "source": "${GX_DATA_ROOT}/data/colabfold-mmseqsdb",
+      "kind": "data",
+      "purpose": "Pre-indexed 1.8 TB offline local ColabFold MMseqs2 databases (UniRef30 2302, ColabFold EnvDB 202108, PDB100 230517) for zero-network colabfold_search.",
+      "expect": [
+        "UNIREF30_READY",
+        "COLABDB_READY",
+        "PDB100_READY",
+        "uniref30_2302_db",
+        "colabfold_envdb_202108_db",
+        "pdb100_230517"
+      ]
+    },
+    {
+      "mount": "science-code/mmseqs",
+      "source": "${GX_DATA_ROOT}/code/mmseqs",
+      "kind": "code",
+      "purpose": "Local SSD MMseqs2 binary paired with science-data/colabfold-mmseqsdb for offline ColabFold MSA/template search.",
+      "expect": [
+        "bin/mmseqs"
+      ]
+    },
+    {
+      "mount": "science-code/alphafold2",
+      "source": "${GX_DATA_ROOT}/code/alphafold2",
+      "kind": "code",
+      "purpose": "Local SSD upstream AlphaFold 2 runner source.",
+      "expect": [
+        "run_alphafold.py",
+        "alphafold"
+      ]
+    },
+    {
+      "mount": "science-code/colabfold",
+      "source": "${GX_DATA_ROOT}/code/ColabFold",
+      "kind": "code",
+      "purpose": "Local SSD ColabFold source repository.",
+      "expect": [
+        "colabfold",
+        "colabfold_search.sh"
+      ]
+    },
+    {
+      "mount": "science-code/dl-binder-design",
+      "source": "${GX_DATA_ROOT}/code/dl_binder_design",
+      "kind": "code",
+      "purpose": "Local SSD dl_binder_design (af2_initial_guess + mpnn_fr) wired to offline SSD AF2 weights.",
+      "expect": [
+        "af2_initial_guess/predict.py",
+        "af2_initial_guess/model_weights/params/params_model_1_ptm.npz",
+        "mpnn_fr/dl_interface_design.py"
       ]
     }
   ],
@@ -440,7 +530,7 @@
       "families": [
         "macrocycle_design"
       ],
-      "limitations": "RFpeptides macrocycle backbone generation, pointed to the station's real SE(3) environment gx-rfdiffusion1-se3 (torch 2.1.0+cu118, dgl 1.1.2+cu118, e3nn 0.5.1). The similarly named conda/envs/gx-rfpeptides prefix on this host is an empty 3-package stub and is deliberately not used."
+      "limitations": "Official RosettaCommons/RFdiffusion rfpeptides branch in the station's SSD gx-rfdiffusion1-se3 environment: torch 2.1.0+cu118, official DGL Conda CUDA 11.7 build 0.9.1post1, e3nn 0.5.1. CUDA graph message passing and 50-step cyclic monomer/6EQE complex generation were measured on H800. Native outputs contain backbone atoms; generated residues are glycine."
     },
     {
       "env_id": "ligandmpnn",
@@ -577,7 +667,7 @@
     {
       "env_id": "enzyme-ezhit-cpu",
       "kind": "VENV",
-      "prefix": "${GX_DATA_ROOT}/gx-auto/gxdesign-harness/releases/science-native-v2/var/enzyme-assets/envs/ezhit",
+      "prefix": "${GX_CONDA_ROOT}/enzyme-ezhit-cpu",
       "python_executable": "{env.prefix}/bin/python",
       "requirements": {
         "torch": "==2.4.0",
@@ -587,7 +677,7 @@
       "families": [
         "enzyme_mining"
       ],
-      "limitations": "CPU enzyme\u2013reaction scoring with the five EzHit general classifier heads."
+      "limitations": "CPU enzyme–reaction scoring with the five EzHit general classifier heads."
     },
     {
       "env_id": "enzyme-horizyn-cpu",
@@ -625,7 +715,7 @@
     {
       "env_id": "glycosidase-thermompnn",
       "kind": "CONDA",
-      "prefix": "${GX_CONDA_ROOT}/ligandmpnn",
+      "prefix": "${GX_CONDA_ROOT}/glycosidase-thermompnn",
       "python_executable": "{env.prefix}/bin/python",
       "requirements": {
         "torch": "==2.2.1",
@@ -670,6 +760,39 @@
         "enzyme_activity"
       ],
       "limitations": "Read-only inference environment for paired food-glycosidase kinetics."
+    },
+    {
+      "env_id": "colabfold-af2",
+      "kind": "CONDA",
+      "prefix": "${GX_CONDA_ROOT}/colabfold-af2",
+      "python_executable": "{env.prefix}/bin/python",
+      "requirements": {
+        "jax": "*",
+        "dm-haiku": "*",
+        "colabfold": "*",
+        "alphafold": "*",
+        "OpenMM": "*"
+      },
+      "families": [
+        "fold_orthogonal"
+      ],
+      "limitations": "SSD GPU unified AlphaFold 2 (2.3.2) + ColabFold (1.6.2) environment (Python 3.11.15, jax 0.6.2 CUDA, haiku 0.0.17, OpenMM 8.2 + pdbfixer, colabfold_batch/colabfold_search/colabfold_relax/run_alphafold/hhblits/jackhmmer/kalign). Pairs with science-weights/af2, science-code/mmseqs, and science-data/colabfold-mmseqsdb for 100% offline inference. Does not include colabdesign or pyrosetta; HDD liuxuyang/miniconda/envs/colabfold lacks jax/haiku/alphafold and is deliberately excluded."
+    },
+    {
+      "env_id": "colabdesign",
+      "kind": "CONDA",
+      "prefix": "${GX_CONDA_ROOT}/colabdesign",
+      "python_executable": "{env.prefix}/bin/python",
+      "requirements": {
+        "jax": "*",
+        "dm-haiku": "*",
+        "colabdesign": "*"
+      },
+      "families": [
+        "protein_design",
+        "binder_design"
+      ],
+      "limitations": "SSD GPU ColabDesign 1.1.3 environment (Python 3.11.13, jax 0.7.1 CUDA, haiku 0.0.14, colabdesign.af + colabdesign.mpnn) backed by science-weights/af2. No pyrosetta/openmm and PyTorch lacks libcudnn.so.8; use BindCraft (pyrosetta 2025.33 + colabdesign 1.1.3, currently on HDD) when PyRosetta interface scoring is also required."
     }
   ]
 }

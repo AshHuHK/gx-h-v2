@@ -343,6 +343,18 @@
     {
       "path": "org.gx.model-af3/1.2.0",
       "sha256": "1b5ac69545fe1c1afa45187edee0b3f3bd7176b9e2595317f5e737a16586bd57"
+    },
+    {
+      "path": "org.gx.enzyme-horizyn/1.1.0",
+      "sha256": "5875e5810e17fdd8ea03bdce97625d290265c8118794298ec559f3daac2551aa"
+    },
+    {
+      "path": "org.gx.enzyme-horizyn-author-public/1.0.0",
+      "sha256": "badd8eafd646ad04d2158495bfdf7fac743f863bb26e99173de0ab99f91a49ee"
+    },
+    {
+      "path": "org.gx.enzyme-ezhit/1.1.0",
+      "sha256": "c6b34686f5b3052405728eeb761e15915780418b7c7eeeabd928370f8ff0daed"
     }
   ],
   "packages": [
@@ -592,6 +604,15 @@
       ],
       "org.gx.enzyme-thermal@1.0.0": [
         "enzyme-thermal-evidence@1"
+      ],
+      "org.gx.enzyme-horizyn@1.1.0": [
+        "horizyn1-screen@2"
+      ],
+      "org.gx.enzyme-horizyn-author-public@1.0.0": [
+        "horizyn1-author-search@2"
+      ],
+      "org.gx.enzyme-ezhit@1.1.0": [
+        "enzyme-ezhit@2"
       ]
     },
     "fold_orthogonal": {

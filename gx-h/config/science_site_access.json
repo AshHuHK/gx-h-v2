@@ -156,6 +156,15 @@
     ],
     "org.gx.enzyme-thermal@1.0.0": [
       "enzyme-thermal-evidence@1"
+    ],
+    "org.gx.enzyme-horizyn@1.1.0": [
+      "horizyn1-screen@2"
+    ],
+    "org.gx.enzyme-horizyn-author-public@1.0.0": [
+      "horizyn1-author-search@2"
+    ],
+    "org.gx.enzyme-ezhit@1.1.0": [
+      "enzyme-ezhit@2"
     ]
   },
   "fold_orthogonal": {

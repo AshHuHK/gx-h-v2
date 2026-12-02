@@ -1,0 +1,149 @@
+{
+  "manifest": {
+    "capability_id": "horizyn1-author-search",
+    "version": "2",
+    "kind": "SCIENTIFIC_TOOL",
+    "env_id": "enzyme-horizyn-cpu",
+    "entry": {
+      "argv_template": [
+        "{env.python}",
+        "-I",
+        "-B",
+        "{entry_script}",
+        "--pool-name",
+        "horizyn_author",
+        "--query",
+        "{in.query}",
+        "--contract",
+        "{data.0}",
+        "--native-entry",
+        "{data.1}",
+        "--targets",
+        "{data.2}",
+        "--source",
+        "{data.3}",
+        "--config",
+        "{data.4}",
+        "--checkpoint",
+        "{weights.0}",
+        "--author-fasta",
+        "{data.5}",
+        "--out-dir",
+        "{out.dir}"
+      ]
+    },
+    "method_card": {
+      "family": "enzyme_mining",
+      "objective": "Find candidate natural enzymes for one forward food-sugar hydrolysis across the complete published 216,132-member Horizyn reference pool.",
+      "mechanism": "Supply a query.json material with rhea_id (32676 trehalose, 33796 sucrose or 68797 maltose), optional top_k (default 5), and optional source_pool=horizyn_author. The author reaction encoder scores the 216,132 published target projections. All scores are retained in ranked.tsv; the first top_k rows in report.json carry full-sequence hashes from the matched published FASTA. selected-query.json carries the ordered accessions for a follow-up model. Use top_k <=32 for a single EzHit Job. Asset provenance: public-20261202; UniProt 2026_04; Rhea official-current-20261202 with content hashes.",
+      "estimator": "Dot product of normalized author Horizyn reaction and target projections in float32. Higher scores indicate predicted reaction\u2013protein compatibility within the reported pool. Native order resolves ties.",
+      "training_data_lineage": "Horizyn-1 inf includes original training and test pairs. Target projections derive from ProtT5-XL and the published checkpoint. Protein pretraining and reaction-pair overlap can affect retrieval."
+    },
+    "source": {
+      "path": "{harness}/plugins/installed/org.gx.enzyme-horizyn-author-public/1.0.0/job-scripts/score.py",
+      "sha256": "2bd9a2f72d923fb3bd7a5cad6a865797deff986c2e4c57f928893684fc8ef14a"
+    },
+    "licence": "Horizyn code and checkpoints retain PolyForm Noncommercial 1.0.0 terms.",
+    "licence_basis": "Station-mounted author licence in science-code/horizyn/LICENSE; Horizyn commit 6944198303f2f0946d448a259ab788589cfd27b3.",
+    "resources": {
+      "cpu_threads": 2,
+      "memory_mib": 4096,
+      "wall_seconds": 180
+    },
+    "weights": [
+      {
+        "path": "{harness}/var/science-assets/horizyn/checkpoints/horizyn_v1_0_inf.ckpt",
+        "sha256": "730e1ac381cb1a75d21131510eeb75352ce4c1ac86bb3f1094e6cd715ff83c31",
+        "bytes": 201402066,
+        "load_mode": "WEIGHTS_ONLY"
+      }
+    ],
+    "required_data": [
+      "{harness}/plugins/installed/org.gx.enzyme-horizyn-author-public/1.0.0/query.py",
+      "{harness}/var/science-assets/enzyme-native-public-20261202/adapters/scientific/enzyme_horizyn/entry.py",
+      "{harness}/var/science-assets/yeast-archive-20261202/features/horizyn-1-inf/targets.h5",
+      "{harness}/var/science-code/horizyn/scripts/predict.py",
+      "{harness}/var/science-code/horizyn/configs/sota.yaml",
+      "{harness}/var/science-assets/horizyn/sota/prots.fasta",
+      "{harness}/var/science-assets/enzyme-native-public-20261202/adapters/scientific/enzyme_horizyn/reactions.json",
+      "{harness}/var/science-assets/enzyme-native-public-20261202/adapters/scientific/enzyme_horizyn/adapter.py",
+      "{harness}/var/science-assets/enzyme-native-public-20261202/bundle.json",
+      "{harness}/var/science-assets/enzyme-native-public-20261202/adapters/__init__.py",
+      "{harness}/var/science-assets/enzyme-native-public-20261202/adapters/scientific/__init__.py",
+      "{harness}/var/science-assets/enzyme-native-public-20261202/adapters/scientific/encode_prott5.py",
+      "{harness}/var/science-assets/enzyme-native-public-20261202/adapters/scientific/enzyme_ezhit/__init__.py",
+      "{harness}/var/science-assets/enzyme-native-public-20261202/adapters/scientific/enzyme_ezhit/features.py",
+      "{harness}/var/science-assets/enzyme-native-public-20261202/adapters/scientific/enzyme_ezhit/scoring.py",
+      "{harness}/var/science-assets/enzyme-native-public-20261202/adapters/scientific/enzyme_horizyn/__init__.py",
+      "{harness}/var/science-assets/enzyme-native-public-20261202/adapters/scientific/enzyme_horizyn_selected/__init__.py",
+      "{harness}/var/science-assets/enzyme-native-public-20261202/adapters/scientific/enzyme_horizyn_selected/adapter.py",
+      "{harness}/var/science-assets/enzyme-native-public-20261202/adapters/scientific/enzyme_horizyn_selected/contract.py",
+      "{harness}/var/science-assets/enzyme-native-public-20261202/adapters/scientific/enzyme_horizyn_selected/entry.py",
+      "{harness}/var/science-assets/enzyme-native-public-20261202/adapters/scientific/enzyme_horizyn_selected_v2/__init__.py",
+      "{harness}/var/science-assets/enzyme-native-public-20261202/adapters/scientific/enzyme_horizyn_selected_v2/adapter.py",
+      "{harness}/var/science-assets/enzyme-native-public-20261202/adapters/scientific/enzyme_horizyn_yeast/__init__.py",
+      "{harness}/var/science-assets/enzyme-native-public-20261202/adapters/scientific/enzyme_horizyn_yeast/prepare.py",
+      "{harness}/var/science-assets/enzyme-native-public-20261202/adapters/scientific/enzyme_horizyn_yeast/select_panel.py",
+      "{harness}/var/science-assets/enzyme-native-public-20261202/adapters/scientific/public_runtime.py",
+      "{harness}/var/science-assets/horizyn/sota/prots_t5.h5"
+    ],
+    "outputs": [
+      {
+        "name": "report.json",
+        "kind": "file:enzyme_ranking",
+        "required": true,
+        "nature": "model_prediction",
+        "media_type": "application/json",
+        "source_roles": [
+          "query"
+        ],
+        "metric_specs": {
+          "n_scored": {
+            "reader": "json/1",
+            "op": "integer/1",
+            "pointer": "/n_scored",
+            "unit": "1",
+            "places": 0,
+            "scope": {
+              "source_pool": "/source_pool",
+              "reaction": "/query_rhea_id"
+            }
+          },
+          "best_score": {
+            "reader": "json/1",
+            "op": "decimal/1",
+            "pointer": "/best_score",
+            "unit": "1",
+            "places": 6,
+            "scope": {
+              "source_pool": "/source_pool",
+              "reaction": "/query_rhea_id"
+            }
+          }
+        }
+      },
+      {
+        "name": "ranked.tsv",
+        "kind": "file:enzyme_ranking_tsv",
+        "required": true,
+        "nature": "model_prediction",
+        "media_type": "text/tab-separated-values",
+        "source_roles": [
+          "query"
+        ]
+      },
+      {
+        "name": "selected-query.json",
+        "kind": "file:enzyme_mining_query",
+        "required": true,
+        "nature": "analysis",
+        "media_type": "application/json",
+        "source_roles": [
+          "query"
+        ]
+      }
+    ],
+    "limitations": "Food-sugar forward hydrolysis in the stated pool. Compatibility is a model prediction. Catalytic activity, temperature dependence and thermal stability require separate evidence."
+  },
+  "entry_script": "job-scripts/score.py"
+}

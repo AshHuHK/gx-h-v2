@@ -336,6 +336,10 @@ CREATE TABLE IF NOT EXISTS rsi_exposures (
     experience_version INTEGER NOT NULL,
     run_id TEXT NOT NULL,
     task_ref TEXT NOT NULL,
+    node_ref TEXT,
+    handoff_edge TEXT,
+    resolved_capability TEXT,
+    exposure_event_seq INTEGER NOT NULL DEFAULT 0,
     seat_scope TEXT NOT NULL,
     capability_version TEXT NOT NULL,
     rollout_mode TEXT NOT NULL,
@@ -352,15 +356,39 @@ CREATE TABLE IF NOT EXISTS rsi_outcomes (
     experience_version INTEGER NOT NULL,
     run_id TEXT NOT NULL,
     task_ref TEXT NOT NULL,
+    node_ref TEXT,
     first_valid_dispatch_succeeded INTEGER,
     recovery_rounds INTEGER NOT NULL DEFAULT 0,
-    legitimate_input_false_blocks INTEGER NOT NULL DEFAULT 0,
+    legitimate_input_false_blocks INTEGER,
+    legitimate_input_false_blocks_status TEXT NOT NULL DEFAULT 'UNKNOWN',
     final_artifact_accepted INTEGER,
+    scientific_rejection_detected INTEGER NOT NULL DEFAULT 0,
     linked_event_ids_json TEXT NOT NULL DEFAULT '[]',
     recorded_at TEXT NOT NULL,
     FOREIGN KEY (exposure_id) REFERENCES rsi_exposures(exposure_id) ON DELETE CASCADE
 );
 """
+
+
+def _ensure_site_schema_upgrades(conn: sqlite3.Connection) -> None:
+    """Idempotently add Phase 1B attribution columns to existing site_rsi.db tables."""
+    exp_cols = {r[1] for r in conn.execute("PRAGMA table_info(rsi_exposures)").fetchall()}
+    for col, ddl in (
+        ("node_ref", "TEXT"),
+        ("handoff_edge", "TEXT"),
+        ("resolved_capability", "TEXT"),
+        ("exposure_event_seq", "INTEGER NOT NULL DEFAULT 0"),
+    ):
+        if col not in exp_cols:
+            conn.execute(f"ALTER TABLE rsi_exposures ADD COLUMN {col} {ddl}")
+    out_cols = {r[1] for r in conn.execute("PRAGMA table_info(rsi_outcomes)").fetchall()}
+    for col, ddl in (
+        ("node_ref", "TEXT"),
+        ("legitimate_input_false_blocks_status", "TEXT NOT NULL DEFAULT 'UNKNOWN'"),
+        ("scientific_rejection_detected", "INTEGER NOT NULL DEFAULT 0"),
+    ):
+        if col not in out_cols:
+            conn.execute(f"ALTER TABLE rsi_outcomes ADD COLUMN {col} {ddl}")
 
 
 def _connect_site_db(db_path: str | Path, *, create: bool = True) -> sqlite3.Connection | None:
@@ -375,6 +403,7 @@ def _connect_site_db(db_path: str | Path, *, create: bool = True) -> sqlite3.Con
         conn.execute("PRAGMA foreign_keys=ON")
         if create:
             conn.executescript(_SITE_DDL)
+        _ensure_site_schema_upgrades(conn)
         return conn
     except (OSError, sqlite3.Error):
         return None
@@ -574,8 +603,13 @@ class SiteRsiStore:
         input_conditions: Mapping[str, Any],
         rollout_policy: Mapping[str, Any],
         max_hints: int = MAX_HINTS_PER_SEAT,
+        node_ref: str | None = None,
+        handoff_edge: str | None = None,
+        resolved_capability: str | None = None,
+        exposure_event_seq: int = 0,
     ) -> dict[str, Any]:
-        """Match up to 2 applicable hints per seat with zero rating/acknowledgment ceremony.
+        """Match up to 2 applicable hints per seat with exact `(run_id, task/node_ref, handoff_edge,
+        resolved_capability, exposure_event_seq)` binding and zero rating ceremony.
 
         - Gracefully returns 0 hints if RSI is off or site_rsi.db is offline/unavailable.
         - `shadow` mode logs exposure (`displayed_to_seat=0`) and injects 0 hints.
@@ -591,7 +625,8 @@ class SiteRsiStore:
 
         mode = str(rollout_policy.get("mode") or "shadow")
         canary_rules = list(rollout_policy.get("canary_rules") or ())
-        cap_id = capability_version.rpartition("@")[0] if "@" in capability_version else capability_version
+        eff_resolved_cap = str(resolved_capability or capability_version)
+        cap_id = eff_resolved_cap.rpartition("@")[0] if "@" in eff_resolved_cap else eff_resolved_cap
         cap_limit = max(0, min(int(max_hints), MAX_HINTS_PER_SEAT))
 
         displayed: list[dict[str, Any]] = []
@@ -606,10 +641,12 @@ class SiteRsiStore:
                      AND chain_integrity_verified=1
                    ORDER BY CASE status WHEN 'active' THEN 0 WHEN 'canary' THEN 1 ELSE 2 END,
                             experience_version DESC, experience_id ASC""",
-                (capability_version, cap_id),
+                (eff_resolved_cap, cap_id),
             ).fetchall()
             matched_rows = []
             for r in rows:
+                if handoff_edge and r["handoff_edge"] and r["handoff_edge"] != handoff_edge:
+                    continue
                 try:
                     app = json.loads(r["applicability_json"] or "{}")
                 except ValueError:
@@ -627,25 +664,36 @@ class SiteRsiStore:
                     if mode == "on" and r["status"] in ("active", "canary"):
                         can_display = True
                     elif mode == "canary" and r["status"] in ("active", "canary"):
-                        can_display = _canary_allows(canary_rules, cap_id, capability_version, input_conditions)
+                        can_display = _canary_allows(canary_rules, cap_id, eff_resolved_cap, input_conditions)
                     # mode == "shadow" OR r["status"] == "shadow" -> log exposure only, displayed_to_seat=0!
-                    exp_id = "exp_" + ids.sha256_of_obj([
-                        r["experience_id"], r["experience_version"], run_id, task_ref, seat_scope, capability_version
-                    ])[:24]
+                    eff_edge = handoff_edge or r["handoff_edge"]
+                    hash_parts: list[Any] = [
+                        r["experience_id"], r["experience_version"], run_id, task_ref, seat_scope, eff_resolved_cap
+                    ]
+                    if node_ref:
+                        hash_parts.append(node_ref)
+                    if eff_edge and node_ref:
+                        hash_parts.append(eff_edge)
+                    exp_id = "exp_" + ids.sha256_of_obj(hash_parts)[:24]
                     conn.execute(
                         """INSERT OR IGNORE INTO rsi_exposures(
                             exposure_id, experience_id, experience_version, run_id, task_ref,
+                            node_ref, handoff_edge, resolved_capability, exposure_event_seq,
                             seat_scope, capability_version, rollout_mode, displayed_to_seat,
                             matched_conditions_json, exposed_at
-                        ) VALUES(?,?,?,?,?,?,?,?,?,?,?)""",
+                        ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
                         (
                             exp_id,
                             r["experience_id"],
                             int(r["experience_version"]),
                             run_id,
                             task_ref,
+                            node_ref,
+                            eff_edge,
+                            eff_resolved_cap,
+                            int(exposure_event_seq or 0),
                             seat_scope,
-                            capability_version,
+                            eff_resolved_cap,
                             mode,
                             1 if can_display else 0,
                             ids.canonical_json(app),
@@ -656,6 +704,10 @@ class SiteRsiStore:
                         "exposure_id": exp_id,
                         "experience_id": r["experience_id"],
                         "experience_version": int(r["experience_version"]),
+                        "node_ref": node_ref,
+                        "handoff_edge": eff_edge,
+                        "resolved_capability": eff_resolved_cap,
+                        "exposure_event_seq": int(exposure_event_seq or 0),
                         "displayed_to_seat": can_display,
                         "rollout_mode": mode,
                     })
@@ -683,32 +735,44 @@ class SiteRsiStore:
         exposure_id: str,
         first_valid_dispatch_succeeded: bool,
         recovery_rounds: int,
-        legitimate_input_false_blocks: int,
+        legitimate_input_false_blocks: int | None,
         final_artifact_accepted: bool,
         linked_event_ids: list[int] | tuple[int, ...] = (),
+        scientific_rejection_detected: bool = False,
     ) -> dict[str, Any]:
-        """Automatically link post-use task outcome from run events (zero Lead rating)."""
+        """Automatically link post-use task outcome from run events (zero Lead rating).
+
+        `legitimate_input_false_blocks` is stored as NULL (`status='UNKNOWN'`) whenever no
+        legitimate-input control was observed — never silently hardcoded to `0`.
+        """
         conn = _connect_site_db(self.db_path, create=False)
         if conn is None:
             raise RuntimeError(f"Site RSI store unavailable at {self.db_path}")
         now = clock.now_iso()
+        fb_val = int(legitimate_input_false_blocks) if legitimate_input_false_blocks is not None else None
+        fb_status = "OBSERVED" if fb_val is not None else "UNKNOWN"
         with closing(conn):
             row = conn.execute("SELECT * FROM rsi_exposures WHERE exposure_id=?", (exposure_id,)).fetchone()
             if row is None:
                 raise ValueError(f"Unknown RSI exposure {exposure_id}")
+            node_ref = row["node_ref"] if "node_ref" in row.keys() else None
             with conn:
                 conn.execute(
                     """INSERT INTO rsi_outcomes(
-                        exposure_id, experience_id, experience_version, run_id, task_ref,
+                        exposure_id, experience_id, experience_version, run_id, task_ref, node_ref,
                         first_valid_dispatch_succeeded, recovery_rounds,
-                        legitimate_input_false_blocks, final_artifact_accepted,
+                        legitimate_input_false_blocks, legitimate_input_false_blocks_status,
+                        final_artifact_accepted, scientific_rejection_detected,
                         linked_event_ids_json, recorded_at
-                    ) VALUES(?,?,?,?,?,?,?,?,?,?,?)
+                    ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)
                     ON CONFLICT(exposure_id) DO UPDATE SET
+                        node_ref=excluded.node_ref,
                         first_valid_dispatch_succeeded=excluded.first_valid_dispatch_succeeded,
                         recovery_rounds=excluded.recovery_rounds,
                         legitimate_input_false_blocks=excluded.legitimate_input_false_blocks,
+                        legitimate_input_false_blocks_status=excluded.legitimate_input_false_blocks_status,
                         final_artifact_accepted=excluded.final_artifact_accepted,
+                        scientific_rejection_detected=excluded.scientific_rejection_detected,
                         linked_event_ids_json=excluded.linked_event_ids_json,
                         recorded_at=excluded.recorded_at""",
                     (
@@ -717,10 +781,13 @@ class SiteRsiStore:
                         int(row["experience_version"]),
                         row["run_id"],
                         row["task_ref"],
+                        node_ref,
                         1 if first_valid_dispatch_succeeded else 0,
                         int(recovery_rounds),
-                        int(legitimate_input_false_blocks),
+                        fb_val,
+                        fb_status,
                         1 if final_artifact_accepted else 0,
+                        1 if scientific_rejection_detected else 0,
                         ids.canonical_json(list(linked_event_ids)),
                         now,
                     ),
@@ -731,15 +798,99 @@ class SiteRsiStore:
             "experience_version": int(row["experience_version"]),
             "run_id": row["run_id"],
             "task_ref": row["task_ref"],
+            "node_ref": node_ref,
             "first_valid_dispatch_succeeded": bool(first_valid_dispatch_succeeded),
             "recovery_rounds": int(recovery_rounds),
-            "legitimate_input_false_blocks": int(legitimate_input_false_blocks),
+            "legitimate_input_false_blocks": fb_val,
+            "legitimate_input_false_blocks_status": fb_status,
             "final_artifact_accepted": bool(final_artifact_accepted),
+            "scientific_rejection_detected": bool(scientific_rejection_detected),
             "linked_event_ids": list(linked_event_ids),
         }
 
+    @staticmethod
+    def _expand_retry_nodes(run_conn: sqlite3.Connection, run_id: str, seed_nodes: set[str]) -> set[str]:
+        expanded = set(seed_nodes)
+        try:
+            has_tbl = run_conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='p0_node_retry_links'"
+            ).fetchone()
+            if not has_tbl:
+                return expanded
+            frontier = set(seed_nodes)
+            while frontier:
+                ph = ",".join("?" for _ in frontier)
+                rows = run_conn.execute(
+                    f"SELECT node_id FROM p0_node_retry_links WHERE run_id=? AND retry_of_node_id IN ({ph})",
+                    (run_id, *sorted(frontier)),
+                ).fetchall()
+                nxt = {str(r[0]) for r in rows if str(r[0]) not in expanded}
+                expanded.update(nxt)
+                frontier = nxt
+        except sqlite3.Error:
+            pass
+        return expanded
+
+    @staticmethod
+    def _node_scientifically_accepted(
+        run_conn: sqlite3.Connection,
+        run_id: str,
+        *,
+        job_id: str | None,
+        result_ref: str | None,
+    ) -> tuple[bool, bool]:
+        """Return `(accepted, scientific_rejection_detected)` checking receipts and eligibility."""
+        if not result_ref:
+            return False, False
+        # 1. Check p0_sci_verification_receipts for job_id
+        if job_id:
+            try:
+                has_rec = run_conn.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name='p0_sci_verification_receipts'"
+                ).fetchone()
+                if has_rec:
+                    r = run_conn.execute(
+                        "SELECT overall_scientific_verdict FROM p0_sci_verification_receipts WHERE job_id=?",
+                        (job_id,),
+                    ).fetchone()
+                    if r and str(r[0] or "").upper() in ("CONTRADICTED", "REJECTED"):
+                        return False, True
+            except sqlite3.Error:
+                pass
+        # 2. Check p0_consumption_eligibility for result_ref / job_id
+        try:
+            has_elig = run_conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='p0_consumption_eligibility'"
+            ).fetchone()
+            if has_elig:
+                erows = run_conn.execute(
+                    "SELECT eligibility_status FROM p0_consumption_eligibility "
+                    "WHERE run_id=? AND downstream_purpose='general_downstream' AND (artifact_ref=? OR cohort_artifact_ref=? OR (? IS NOT NULL AND job_id=?))",
+                    (run_id, result_ref, result_ref, job_id, job_id),
+                ).fetchall()
+                if erows:
+                    statuses = [str(x[0] or "") for x in erows]
+                    if not any(s == "ELIGIBLE" for s in statuses) and any(
+                        s in ("INELIGIBLE_CONTRADICTED", "INELIGIBLE_REJECTED") for s in statuses
+                    ):
+                        return False, True
+        except sqlite3.Error:
+            pass
+        return True, False
+
     def reconcile_outcomes_from_run_db(self, run_conn: sqlite3.Connection, run_id: str) -> list[dict[str, Any]]:
-        """Passively derive post-use outcomes for all exposures recorded during `run_id` from existing events."""
+        """Passively derive isolated post-use outcomes per exposure from post-exposure events only.
+
+        - Matches ONLY events with `event_id > exposure_event_seq`.
+        - When `node_ref` (or node-typed `task_ref`) is bound, attributes ONLY that exact node
+          and its explicit `p0_node_retry_links` descendants — NEVER cross-crediting sibling nodes
+          in the same run/method family!
+        - Checks `p0_sci_verification_receipts` / `p0_consumption_eligibility` so a `SUCCEEDED` node
+          whose output is scientifically `CONTRADICTED` or `REJECTED` is NEVER credited as
+          `final_artifact_accepted=True`.
+        - Leaves `legitimate_input_false_blocks=None` (`UNKNOWN`) when no legitimate-input control
+          was observed (never hardcodes `0`).
+        """
         site_conn = _connect_site_db(self.db_path, create=False)
         if site_conn is None:
             return []
@@ -748,29 +899,128 @@ class SiteRsiStore:
             exposures = site_conn.execute(
                 "SELECT * FROM rsi_exposures WHERE run_id=? ORDER BY exposed_at ASC", (run_id,)
             ).fetchall()
+
         for exp in exposures:
-            cap_ver = exp["capability_version"]
-            cap_id = cap_ver.rpartition("@")[0] if "@" in cap_ver else cap_ver
-            # Inspect settled node events for this capability in run_conn
-            ev_rows = run_conn.execute(
-                """SELECT e.event_id, e.new_state, n.node_id, n.status, n.result_ref
-                   FROM events e JOIN v6_nodes n ON n.node_id=e.subject_id
-                   WHERE e.run_id=? AND e.kind='v6.node.settled'
-                     AND (json_extract(n.spec_json,'$.capability')=? OR json_extract(n.spec_json,'$.capability') LIKE ?)
-                   ORDER BY e.event_id ASC""",
-                (run_id, cap_ver, f"{cap_id}@%"),
-            ).fetchall()
+            exp_keys = set(exp.keys())
+            res_cap = str((exp["resolved_capability"] if "resolved_capability" in exp_keys else None) or exp["capability_version"])
+            exp_seq = int((exp["exposure_event_seq"] if "exposure_event_seq" in exp_keys else 0) or 0)
+            node_ref = exp["node_ref"] if "node_ref" in exp_keys else None
+            task_ref = str(exp["task_ref"] or "")
+            handoff_edge = exp["handoff_edge"] if "handoff_edge" in exp_keys else None
+
+            # Determine exact scoped target nodes for THIS exposure (no run-wide family sweep!)
+            target_nodes: set[str] = set()
+            if node_ref:
+                target_nodes.add(str(node_ref))
+            elif task_ref:
+                n_direct = run_conn.execute(
+                    "SELECT node_id FROM v6_nodes WHERE run_id=? AND node_id=?",
+                    (run_id, task_ref),
+                ).fetchone()
+                if n_direct:
+                    target_nodes.add(str(n_direct[0]))
+
+            ev_rows = []
+            if target_nodes:
+                scoped_nodes = self._expand_retry_nodes(run_conn, run_id, target_nodes)
+                ph = ",".join("?" for _ in scoped_nodes)
+                ev_rows = run_conn.execute(
+                    f"""SELECT e.event_id, e.new_state, n.node_id, n.status, n.result_ref, n.job_id
+                        FROM events e JOIN v6_nodes n ON n.node_id=e.subject_id
+                        WHERE e.run_id=? AND e.kind='v6.node.settled'
+                          AND e.event_id > ?
+                          AND n.node_id IN ({ph})
+                        ORDER BY e.event_id ASC""",
+                    (run_id, exp_seq, *sorted(scoped_nodes)),
+                ).fetchall()
+            else:
+                # Try matching decisions authored by this exact task_ref first
+                dec_nodes = run_conn.execute(
+                    """SELECT DISTINCT n.node_id
+                       FROM v6_nodes n JOIN v6_decisions d ON d.run_id=n.run_id AND d.decision_ref=n.decision_ref
+                       WHERE n.run_id=? AND d.task_id=? AND json_extract(n.spec_json,'$.capability')=?""",
+                    (run_id, task_ref, res_cap),
+                ).fetchall()
+                if dec_nodes:
+                    scoped_nodes = self._expand_retry_nodes(run_conn, run_id, {str(r[0]) for r in dec_nodes})
+                    ph = ",".join("?" for _ in scoped_nodes)
+                    ev_rows = run_conn.execute(
+                        f"""SELECT e.event_id, e.new_state, n.node_id, n.status, n.result_ref, n.job_id
+                            FROM events e JOIN v6_nodes n ON n.node_id=e.subject_id
+                            WHERE e.run_id=? AND e.kind='v6.node.settled'
+                              AND e.event_id > ?
+                              AND n.node_id IN ({ph})
+                            ORDER BY e.event_id ASC""",
+                        (run_id, exp_seq, *sorted(scoped_nodes)),
+                    ).fetchall()
+                else:
+                    # Fallback for legacy fixtures without v6_decisions linkage: strict exact resolved_capability + post-exposure only
+                    ev_rows = run_conn.execute(
+                        """SELECT e.event_id, e.new_state, n.node_id, n.status, n.result_ref, n.job_id
+                           FROM events e JOIN v6_nodes n ON n.node_id=e.subject_id
+                           WHERE e.run_id=? AND e.kind='v6.node.settled'
+                             AND e.event_id > ?
+                             AND json_extract(n.spec_json,'$.capability')=?
+                           ORDER BY e.event_id ASC""",
+                        (run_id, exp_seq, res_cap),
+                    ).fetchall()
+
             if not ev_rows:
                 continue
-            first_ok = ev_rows[0]["new_state"] in ("SUCCEEDED", "REUSED")
+
+            first_row = ev_rows[0]
+            first_exec_ok = first_row["new_state"] in ("SUCCEEDED", "REUSED")
+            first_sci_ok, first_sci_rej = (
+                self._node_scientifically_accepted(
+                    run_conn, run_id, job_id=first_row["job_id"], result_ref=first_row["result_ref"]
+                )
+                if first_exec_ok
+                else (False, False)
+            )
+            first_ok = bool(first_exec_ok and first_sci_ok)
+
             failed_count = sum(1 for r in ev_rows if r["new_state"] == "FAILED")
-            any_succeeded = any(r["new_state"] in ("SUCCEEDED", "REUSED") and r["result_ref"] for r in ev_rows)
+            any_accepted = False
+            any_sci_rejected = first_sci_rej
+            for r in ev_rows:
+                if r["new_state"] in ("SUCCEEDED", "REUSED") and r["result_ref"]:
+                    ok_s, rej_s = self._node_scientifically_accepted(
+                        run_conn, run_id, job_id=r["job_id"], result_ref=r["result_ref"]
+                    )
+                    if rej_s:
+                        any_sci_rejected = True
+                    if ok_s:
+                        any_accepted = True
+
+            # Check if an explicit legitimate-control false-block observation exists in run events;
+            # NEVER hardcode 0 when unobserved -> leave None (UNKNOWN)!
+            fb_observed: int | None = None
+            try:
+                ctrl_rows = run_conn.execute(
+                    """SELECT payload_json FROM events
+                       WHERE run_id=? AND kind='v63.rsi.legitimate_control_checked' AND event_id > ?""",
+                    (run_id, exp_seq),
+                ).fetchall()
+                matched_ctrl = 0
+                false_blocks = 0
+                for cr in ctrl_rows:
+                    p = json.loads(cr[0] or "{}")
+                    if p.get("exposure_id") in (None, exp["exposure_id"]):
+                        matched_ctrl += 1
+                        if p.get("false_blocked"):
+                            false_blocks += 1
+                if matched_ctrl > 0:
+                    fb_observed = false_blocks
+            except (sqlite3.Error, ValueError):
+                fb_observed = None
+
             out = self.record_outcome_from_run_events(
                 exposure_id=exp["exposure_id"],
                 first_valid_dispatch_succeeded=first_ok,
-                recovery_rounds=failed_count if any_succeeded else failed_count,
-                legitimate_input_false_blocks=0,
-                final_artifact_accepted=any_succeeded,
+                recovery_rounds=failed_count,
+                legitimate_input_false_blocks=fb_observed,
+                final_artifact_accepted=any_accepted,
+                scientific_rejection_detected=any_sci_rejected,
                 linked_event_ids=[int(r["event_id"]) for r in ev_rows],
             )
             results.append(out)

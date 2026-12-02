@@ -1706,6 +1706,7 @@ def consume_for_closeout(
     draft_rationale: str = "",
     zh: bool = True,
     flag_overrides: dict[str, Any] | None = None,
+    site_charter_archive_path: str | Any | None = None,
 ) -> dict[str, Any]:
     """Zero-blocking closeout hook called on `gx_close_run`.
 
@@ -1798,6 +1799,19 @@ def consume_for_closeout(
         extra_model_calls=0,
         overclaim_detected=grounded["overclaim_detected"],
     )
+    charter_archived = None
+    if site_charter_archive_path:
+        try:
+            from . import design_charter
+            charter_archived = design_charter.archive_on_closeout(
+                conn,
+                run_id,
+                site_archive_path=site_charter_archive_path,
+                evidence_table=evidence_table,
+            )
+        except Exception:
+            charter_archived = None
+
     return {
         "enabled": True,
         "audit_status": audit_status,
@@ -1807,4 +1821,5 @@ def consume_for_closeout(
         "adopted_comment": adopted_comment,
         "bypass_reason": bypass_reason,
         "grounded_presentation": grounded,
+        "charter_archived": charter_archived,
     }

@@ -1392,7 +1392,8 @@ class TestModule3And4SelfCorrectionAndClosedLoopRsi(unittest.TestCase):
         self.assertEqual(len(reconciled), 1)
         self.assertTrue(reconciled[0]["first_valid_dispatch_succeeded"])
         self.assertEqual(reconciled[0]["recovery_rounds"], 0)
-        self.assertEqual(reconciled[0]["legitimate_input_false_blocks"], 0)
+        self.assertIsNone(reconciled[0]["legitimate_input_false_blocks"])
+        self.assertEqual(reconciled[0]["legitimate_input_false_blocks_status"], "UNKNOWN")
         self.assertTrue(reconciled[0]["final_artifact_accepted"])
 
         # Verify explicit retry link persists cleanly for OFF run's recovery

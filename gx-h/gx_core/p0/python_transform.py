@@ -18,15 +18,21 @@ import sys
 import tempfile
 from typing import Any
 
-from .. import schema
+from .. import config, schema
 from ..artifacts.service import ArtifactService, credentials_in
 from ..domain import clock, ids
 from ..errors import IdempotencyConflict, SchemaInvalid, ScopeDenied
 from ..persistence import store
 
+try:
+    import gx_struct_math as _sm
+except Exception:  # pragma: no cover
+    _sm = None
+
 TOOL_NAME = "gx_python_transform"
 ARTIFACT_KIND = "derived_transform"
 ARTIFACT_CLASS = "derived_transform"
+FORMAL_METRIC_SCHEMA = "gx.formal_metric_submission/1"
 EVENT_COMPLETED = "v625.transform.completed"
 
 TIMEOUT_SECONDS = 60
@@ -63,6 +69,11 @@ import os
 import resource
 import socket
 import sys
+
+_sm_dir = os.environ.get("GX_STRUCT_MATH_DIR", "").strip()
+if _sm_dir and os.path.isdir(_sm_dir) and _sm_dir not in sys.path:
+    # Expose ONLY the standalone pure-math library directory (`gx_libs`), NEVER `gx_core`.
+    sys.path.insert(0, _sm_dir)
 
 def _block_net(*args, **kwargs):
     raise PermissionError("Outbound network access is disabled inside gx_python_transform")
@@ -120,11 +131,13 @@ def tool_spec() -> dict[str, Any]:
         "description": (
             "Transform one or more currently visible artifacts into a new structured data/text/sequence/"
             "table artifact using a short offline Python script (isolated temp dir, read-only input copies, "
-            "no network, 60s timeout, 16 MiB output cap). Returns the persisted artifact_ref, sha256, and "
-            "parent provenance immediately usable in the same turn. Outputs are marked derived_transform "
-            "and cannot satisfy model-prediction evidence ports. Globals provided to code: INPUTS (list of "
-            "{artifact_ref, path, filename, media_type, kind, sha256}), INPUT_MAP ({artifact_ref: path}), "
-            "INPUT_BY_NAME ({filename: path}), INPUT_DIR, OUTPUT_DIR, OUTPUT_PATH."
+            "no network, 60s timeout, 16 MiB output cap). Exposes standalone pure-math library `gx_struct_math` "
+            "(read-only, without exposing `gx_core`). Returns the persisted artifact_ref, sha256, and "
+            "parent provenance immediately usable in the same turn. Ordinary outputs are marked derived_transform "
+            "and cannot satisfy model-prediction evidence ports. Formal metric submissions declaring a registered "
+            "`gx_struct_math` operator are independently recomputed and verified on commit. Globals provided to "
+            "code: INPUTS (list of {artifact_ref, path, filename, media_type, kind, sha256}), INPUT_MAP "
+            "({artifact_ref: path}), INPUT_BY_NAME ({filename: path}), INPUT_DIR, OUTPUT_DIR, OUTPUT_PATH."
         ),
         "inputSchema": {
             "type": "object",
@@ -170,6 +183,13 @@ def tool_spec() -> dict[str, Any]:
                     "minLength": 1,
                     "maxLength": 128,
                     "description": "Optional idempotency key for reusing this exact transform within the scope.",
+                },
+                "formal_metric_submission": {
+                    "type": "object",
+                    "description": (
+                        "Optional formal metric verification envelope naming a registered gx_struct_math "
+                        "operator, operator_version, input_ref, optional reference_ref, params, and entity/atom mapping."
+                    ),
                 },
             },
         },
@@ -225,6 +245,167 @@ def is_derived_transform(conn, run_id: str, artifact_ref: str) -> bool:
         (run_id, artifact_ref),
     ).fetchone()
     return bool(row and row["kind"] == ARTIFACT_KIND)
+
+
+def _gx_struct_math_dir() -> str:
+    cand = config.HARNESS_ROOT / "gx_libs"
+    if (cand / "gx_struct_math").is_dir():
+        return str(cand.resolve())
+    return ""
+
+
+def _verify_formal_metric_submission(
+    *,
+    submission_meta: dict[str, Any] | None,
+    parsed_output: Any,
+    staged_paths_by_ref: dict[str, Path],
+    parent_sha256s: dict[str, str],
+) -> dict[str, Any] | None:
+    """Validate and independently recompute a formal metric submission via `gx_struct_math`.
+
+    Checks input SHA, reference SHA, entity/atom mapping, operator_version, and exact agreement
+    between claimed values and independent recomputation; refuses any tampered or mismatched value.
+    """
+    envelope: dict[str, Any] | None = None
+    claimed_result: dict[str, Any] | None = None
+    if isinstance(parsed_output, dict) and parsed_output.get("schema") == FORMAL_METRIC_SCHEMA:
+        envelope = dict(parsed_output)
+        if isinstance(submission_meta, dict):
+            for k, v in submission_meta.items():
+                envelope.setdefault(k, v)
+        claimed_result = parsed_output.get("result") if isinstance(parsed_output.get("result"), dict) else None
+    elif isinstance(submission_meta, dict):
+        envelope = dict(submission_meta)
+        if isinstance(parsed_output, dict):
+            claimed_result = (
+                parsed_output.get("result")
+                if isinstance(parsed_output.get("result"), dict)
+                else parsed_output
+            )
+    if envelope is None:
+        return None
+    if _sm is None:
+        raise SchemaInvalid(
+            "gx_struct_math is unavailable for formal metric verification",
+            details={"reason": "formal_metric_library_unavailable"},
+        )
+
+    op_name = str(envelope.get("operator_name") or "").strip()
+    op_ver = str(envelope.get("operator_version") or "").strip()
+    if op_name not in _sm.REGISTERED_OPERATORS:
+        raise SchemaInvalid(
+            f"Unregistered formal metric operator {op_name!r}; allowed: {sorted(_sm.REGISTERED_OPERATORS)}",
+            details={"reason": "formal_metric_unknown_operator", "operator_name": op_name},
+        )
+    if op_ver != _sm.OPERATOR_VERSION:
+        raise SchemaInvalid(
+            f"Formal metric operator_version mismatch: got {op_ver!r}, expected {_sm.OPERATOR_VERSION!r}",
+            details={"reason": "formal_metric_operator_version_mismatch", "expected": _sm.OPERATOR_VERSION, "got": op_ver},
+        )
+
+    in_ref = str(envelope.get("input_ref") or "").strip()
+    if not in_ref or in_ref not in staged_paths_by_ref:
+        raise SchemaInvalid(
+            f"Formal metric submission input_ref {in_ref!r} must be one of the transform's bound input artifacts",
+            details={"reason": "formal_metric_missing_input_ref", "input_ref": in_ref},
+        )
+    actual_in_sha = parent_sha256s[in_ref]
+    claimed_in_sha = envelope.get("input_sha256")
+    if claimed_in_sha is not None and str(claimed_in_sha) != actual_in_sha:
+        raise SchemaInvalid(
+            "Formal metric submission input_sha256 does not match the bound immutable artifact",
+            details={"reason": "formal_metric_input_sha_mismatch", "expected": actual_in_sha, "got": claimed_in_sha},
+        )
+
+    ref_ref = str(envelope.get("reference_ref") or "").strip() or None
+    actual_ref_sha: str | None = None
+    ref_path_str: str | None = None
+    if ref_ref is not None:
+        if ref_ref not in staged_paths_by_ref:
+            raise SchemaInvalid(
+                f"Formal metric submission reference_ref {ref_ref!r} must be one of the transform's bound input artifacts",
+                details={"reason": "formal_metric_missing_reference_ref", "reference_ref": ref_ref},
+            )
+        actual_ref_sha = parent_sha256s[ref_ref]
+        ref_path_str = str(staged_paths_by_ref[ref_ref])
+        claimed_ref_sha = envelope.get("reference_sha256")
+        if claimed_ref_sha is not None and str(claimed_ref_sha) != actual_ref_sha:
+            raise SchemaInvalid(
+                "Formal metric submission reference_sha256 does not match the bound immutable artifact",
+                details={"reason": "formal_metric_reference_sha_mismatch", "expected": actual_ref_sha, "got": claimed_ref_sha},
+            )
+
+    params = dict(envelope.get("params") or {})
+    if isinstance(envelope.get("entity_mapping"), dict):
+        params.update(envelope["entity_mapping"])
+    if isinstance(envelope.get("atom_mapping"), dict):
+        params.update(envelope["atom_mapping"])
+
+    if claimed_result is None or not claimed_result:
+        raise SchemaInvalid(
+            "Formal metric submission output JSON must contain a non-empty `result` object to verify",
+            details={"reason": "formal_metric_missing_claimed_result"},
+        )
+
+    # Independent authoritative recomputation on the exact immutable staged input files
+    op_fn = _sm.REGISTERED_OPERATORS[op_name]
+    try:
+        recomputed = op_fn(str(staged_paths_by_ref[in_ref]), ref_path_str, params)
+    except Exception as exc:
+        raise SchemaInvalid(
+            f"Formal metric independent recomputation failed for {op_name}: {exc}",
+            details={"reason": "formal_metric_recomputation_error", "operator_name": op_name},
+        ) from exc
+
+    mismatches: list[dict[str, Any]] = []
+    verified_fields: list[str] = []
+    for k, claimed_val in claimed_result.items():
+        if k not in recomputed:
+            continue
+        truth_val = recomputed[k]
+        if isinstance(truth_val, bool) or isinstance(claimed_val, bool):
+            if claimed_val is not truth_val:
+                mismatches.append({"field": k, "claimed": claimed_val, "recomputed": truth_val})
+            else:
+                verified_fields.append(k)
+        elif isinstance(truth_val, (int, float)) and isinstance(claimed_val, (int, float)):
+            if abs(float(claimed_val) - float(truth_val)) > 1e-6:
+                mismatches.append({"field": k, "claimed": claimed_val, "recomputed": truth_val})
+            else:
+                verified_fields.append(k)
+        elif isinstance(truth_val, (str, type(None))):
+            if claimed_val != truth_val:
+                mismatches.append({"field": k, "claimed": claimed_val, "recomputed": truth_val})
+            else:
+                verified_fields.append(k)
+
+    if not verified_fields:
+        raise SchemaInvalid(
+            "Formal metric submission claimed result contains zero verifiable fields from the registered operator",
+            details={"reason": "formal_metric_no_verifiable_fields", "operator_name": op_name},
+        )
+    if mismatches:
+        raise SchemaInvalid(
+            f"Formal metric submission tampered or mismatched independent recomputation ({len(mismatches)} field(s))",
+            details={
+                "reason": "formal_metric_recomputation_mismatch",
+                "operator_name": op_name,
+                "operator_version": _sm.OPERATOR_VERSION,
+                "mismatches": mismatches,
+            },
+        )
+
+    return {
+        "verified": True,
+        "operator_name": op_name,
+        "operator_version": _sm.OPERATOR_VERSION,
+        "input_ref": in_ref,
+        "input_sha256": actual_in_sha,
+        "reference_ref": ref_ref,
+        "reference_sha256": actual_ref_sha,
+        "verified_fields": sorted(verified_fields),
+        "recomputed_summary": {k: recomputed[k] for k in verified_fields},
+    }
 
 
 def _validate_output_filename(name: str) -> tuple[str, str]:
@@ -411,6 +592,7 @@ def prepare(
             "GX_INPUT_DIR": str(in_dir),
             "GX_OUTPUT_DIR": str(out_dir),
             "GX_OUTPUT_PATH": str(expected_out),
+            **({"GX_STRUCT_MATH_DIR": sm_dir} if (sm_dir := _gx_struct_math_dir()) else {}),
         }
 
         try:
@@ -467,9 +649,10 @@ def prepare(
             )
         # Validate JSON outputs syntactically so downstream JSON consumers never receive truncated bytes.
         ext = Path(output_filename).suffix.lower()
+        parsed_json_out: Any = None
         if ext == ".json":
             try:
-                json.loads(out_bytes.decode("utf-8"))
+                parsed_json_out = json.loads(out_bytes.decode("utf-8"))
             except (UnicodeDecodeError, ValueError) as exc:
                 raise SchemaInvalid(
                     f"gx_python_transform output {output_filename} is not valid JSON: {exc}",
@@ -485,6 +668,15 @@ def prepare(
                     f"gx_python_transform output {output_filename} line {lineno} is not valid JSON: {exc}",
                     details={"reason": "transform_invalid_jsonl", "field": "output_filename"},
                 ) from exc
+
+        # Formal-metric independent recomputation & tamper rejection (strictly OUTSIDE SQLite write tx!)
+        staged_paths_by_ref = {item["artifact_ref"]: Path(item["path"]) for item in staged_meta}
+        formal_verification = _verify_formal_metric_submission(
+            submission_meta=args.get("formal_metric_submission"),
+            parsed_output=parsed_json_out,
+            staged_paths_by_ref=staged_paths_by_ref,
+            parent_sha256s=parent_sha256s,
+        )
 
     return {
         "reused": False,
@@ -510,6 +702,7 @@ def prepare(
         "data": out_bytes,
         "sha256": hashlib.sha256(out_bytes).hexdigest(),
         "stdout_excerpt": stdout[:1000],
+        "formal_metric_verification": formal_verification,
     }
 
 
@@ -543,6 +736,8 @@ def commit(conn, prepared: dict[str, Any]) -> dict[str, Any]:
         "script_sha256": prepared["script_sha256"],
         "output_filename": prepared["output_filename"],
         **({"description": prepared["description"]} if prepared["description"] else {}),
+        **({"formal_metric_verification": prepared["formal_metric_verification"]}
+           if prepared.get("formal_metric_verification") else {}),
     }
     assets = ArtifactService(conn)
     art = assets.publish_bytes(
@@ -603,6 +798,8 @@ def commit(conn, prepared: dict[str, Any]) -> dict[str, Any]:
         "parent_artifact_refs": prepared["parent_artifact_refs"],
         "parent_sha256s": prepared["parent_sha256s"],
         "script_sha256": prepared["script_sha256"],
+        **({"formal_metric_verification": prepared["formal_metric_verification"]}
+           if prepared.get("formal_metric_verification") else {}),
     }
     event_id = store.append_event(
         conn,
@@ -630,6 +827,8 @@ def commit(conn, prepared: dict[str, Any]) -> dict[str, Any]:
         "parent_artifact_refs": prepared["parent_artifact_refs"],
         "parent_sha256s": prepared["parent_sha256s"],
         "script_sha256": prepared["script_sha256"],
+        **({"formal_metric_verification": prepared["formal_metric_verification"]}
+           if prepared.get("formal_metric_verification") else {}),
         **({"stdout_excerpt": prepared["stdout_excerpt"]} if prepared["stdout_excerpt"] else {}),
     }
     if prepared["module_instance_id"]:

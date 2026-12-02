@@ -972,11 +972,17 @@ def query(conn, run_id, brief, args, inputs):
                 rsi_pol = upgrade_flags.rsi_rollout_policy(conn, run_id)
                 if rsi_pol.get("enabled") and rsi_pol.get("site_db_path"):
                     conds = cross_run_rsi.infer_input_conditions_from_materials(conn, run_id, materials)
+                    cur_ev_row = conn.execute(
+                        "SELECT COALESCE(MAX(event_id), 0) FROM events WHERE run_id=?", (run_id,)
+                    ).fetchone()
+                    cur_ev_seq = int(cur_ev_row[0]) if cur_ev_row else 0
                     res = cross_run_rsi.SiteRsiStore(rsi_pol["site_db_path"]).match_hints_for_seat(
                         run_id=run_id,
                         task_ref=str(brief.get("task_id") or "catalog_query"),
                         seat_scope=str(scope or "run"),
                         capability_version=row["reference"],
+                        resolved_capability=row["reference"],
+                        exposure_event_seq=cur_ev_seq,
                         input_conditions=conds,
                         rollout_policy=rsi_pol,
                     )

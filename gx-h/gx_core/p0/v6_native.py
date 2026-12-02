@@ -704,11 +704,18 @@ def _call(roots, p, original=None):
                 pkt_pre = brief(row)
                 mats_pre = pkt_pre.get("materials") or ()
                 conds_pre = cross_run_rsi.infer_input_conditions_from_materials(roots.conn, roots.run_id, mats_pre)
+                cur_ev_row = roots.conn.execute(
+                    "SELECT COALESCE(MAX(event_id), 0) FROM events WHERE run_id=?", (roots.run_id,)
+                ).fetchone()
+                cur_ev_seq = int(cur_ev_row[0]) if cur_ev_row else 0
+                ref_cap = args["reference"].strip()
                 match_res = cross_run_rsi.SiteRsiStore(rsi_pol["site_db_path"]).match_hints_for_seat(
                     run_id=roots.run_id,
                     task_ref=str(row["task_id"]),
                     seat_scope=str(pkt_pre.get("scope") or "run"),
-                    capability_version=args["reference"].strip(),
+                    capability_version=ref_cap,
+                    resolved_capability=ref_cap,
+                    exposure_event_seq=cur_ev_seq,
                     input_conditions=conds_pre,
                     rollout_policy=rsi_pol,
                 )

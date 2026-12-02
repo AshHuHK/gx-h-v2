@@ -40,6 +40,15 @@
     ],
     "org.gx.yeast-enzyme-archive@1.1.0": [
       "yeast-archive-lookup@2"
+    ],
+    "org.gx.yeast-enzyme-archive-public@1.0.0": [
+      "yeast-archive-lookup@3",
+      "yeast-archive-compare@2"
+    ],
+    "org.gx.yeast-enzyme-evidence@1.1.0": [
+      "yeast-reaction-index@3",
+      "yeast-uniprot-record@3",
+      "yeast-enzyme-mcp@3"
     ]
   },
   "archived_structure": {
@@ -66,6 +75,12 @@
     ],
     "org.gx.protein@0.3.0": [
       "deposited-chain-geometry@2"
+    ],
+    "org.gx.archival-fold-calibration@1.1.0": [
+      "archived-fold-calibration@2"
+    ],
+    "org.gx.natural-food-fold@1.1.0": [
+      "natural-food-fold@2"
     ]
   },
   "cpu_analysis": {
@@ -168,6 +183,9 @@
     ],
     "org.gx.enzyme-ezhit@1.1.0": [
       "enzyme-ezhit@2"
+    ],
+    "org.gx.enzyme-thermal@1.1.0": [
+      "enzyme-thermal-evidence@2"
     ]
   },
   "fold_orthogonal": {
@@ -205,6 +223,9 @@
     "org.gx.model-colabfold@1.0.0": [
       "colabfold-mmseqs-search@1",
       "colabfold-af2-fold@1"
+    ],
+    "org.gx.archival-fold-calibration@1.1.0": [
+      "archived-fold-calibration@2"
     ]
   },
   "enzyme_stability": {
@@ -239,6 +260,10 @@
       "trehalase-parent-prepare@1",
       "trehalase-variant-proposal@1",
       "trehalase-assay-materials@1"
+    ],
+    "org.gx.food-trehalase-design@1.1.0": [
+      "glycosidase-yeast-shortlist@2",
+      "trehalase-parent-prepare@2"
     ]
   },
   "protein_design": {

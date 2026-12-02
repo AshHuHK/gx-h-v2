@@ -1,0 +1,108 @@
+{
+  "manifest": {
+    "capability_id": "glycosidase-yeast-shortlist",
+    "version": "2",
+    "kind": "SCIENTIFIC_TOOL",
+    "env_id": "control-plane-python",
+    "entry": {
+      "argv_template": [
+        "{env.python}",
+        "-I",
+        "-B",
+        "{entry_script}",
+        "--ranking",
+        "{in.ranking}",
+        "--search",
+        "{in.search}",
+        "--yeast-fasta",
+        "{data.0}",
+        "--author-fasta",
+        "{data.1}",
+        "--yeast-source",
+        "{data.2}",
+        "--fasta-reader",
+        "{data.3}",
+        "--ezhit-contract",
+        "{data.4}",
+        "--out",
+        "{out.dir}"
+      ]
+    },
+    "method_card": {
+      "family": "enzyme_mining",
+      "objective": "Select S288C candidates from the complete Horizyn ranking for a directed food-sugar hydrolysis.",
+      "mechanism": "Provide ranked.tsv and report.json from the same horizyn1-author-search Job in that order. Keep exact accession and complete sequence matches in the reviewed S288C and author FASTAs. Use the search top_k for the EzHit panel up to its supported batch size. The selected order follows native rank and tie order.",
+      "estimator": "Within-pool and full-author ranks from Horizyn-1 inf predicted compatibility. The report records sequence identity, the score denominator and losses from the S288C pool.",
+      "training_data_lineage": "Deterministic comparison of Swiss-Prot 2026_04 S288C (public-20261202) and the Horizyn author pool. The upstream model's training-overlap limitations apply."
+    },
+    "source": {
+      "path": "{harness}/plugins/installed/org.gx.food-trehalase-design/1.1.0/job-scripts/shortlist.py",
+      "sha256": "89ce9d6b6e7d42a50c26ab3115dcb1ca1fa1db1ba298193de4db72d86e294e51"
+    },
+    "licence": "GX release source. Data and upstream model outputs retain their original terms.",
+    "licence_basis": "Local UniProt release and Horizyn reference protein records.",
+    "resources": {
+      "cpu_threads": 1,
+      "memory_mib": 512,
+      "wall_seconds": 120
+    },
+    "weights": [],
+    "required_data": [
+      "{harness}/var/science-assets/yeast-archive-20261202/homology/swissprot-2026_04-tax559292/pool.fasta",
+      "{harness}/var/science-assets/horizyn/sota/prots.fasta",
+      "{harness}/var/science-assets/yeast-archive-20261202/homology/swissprot-2026_04-tax559292/source.json",
+      "{harness}/var/science-assets/enzyme-native-public-20261202/adapters/scientific/enzyme_horizyn_yeast/select_panel.py",
+      "{harness}/plugins/installed/org.gx.enzyme-ezhit/1.1.0/query.py"
+    ],
+    "outputs": [
+      {
+        "name": "query.json",
+        "kind": "file:enzyme_mining_query",
+        "required": true,
+        "nature": "analysis",
+        "media_type": "application/json",
+        "source_roles": [
+          "ranking",
+          "search"
+        ]
+      },
+      {
+        "name": "report.json",
+        "kind": "file:enzyme_yeast_shortlist",
+        "required": true,
+        "nature": "analysis",
+        "media_type": "application/json",
+        "source_roles": [
+          "ranking",
+          "search"
+        ],
+        "metric_specs": {
+          "n_selected": {
+            "reader": "json/1",
+            "op": "integer/1",
+            "pointer": "/n_selected",
+            "unit": "1",
+            "places": 0,
+            "scope": {
+              "reaction": "/query_rhea_id",
+              "reference": "/reference"
+            }
+          },
+          "n_s288c_exact_sequence_matches": {
+            "reader": "json/1",
+            "op": "integer/1",
+            "pointer": "/n_s288c_exact_sequence_matches",
+            "unit": "1",
+            "places": 0,
+            "scope": {
+              "reaction": "/query_rhea_id",
+              "reference": "/reference"
+            }
+          }
+        }
+      }
+    ],
+    "limitations": "Only reviewed S288C proteins also scored by Horizyn with full-length sequence identity can appear. Substrate, pH, thermal folding and target-temperature activity need separate evidence."
+  },
+  "entry_script": "job-scripts/shortlist.py"
+}

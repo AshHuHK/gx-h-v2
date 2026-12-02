@@ -1,0 +1,119 @@
+{
+  "manifest": {
+    "capability_id": "enzyme-thermal-evidence",
+    "version": "2",
+    "kind": "SCIENTIFIC_TOOL",
+    "env_id": "control-plane-python",
+    "entry": {
+      "argv_template": [
+        "{env.python}",
+        "-I",
+        "-B",
+        "{entry_script}",
+        "--candidates",
+        "{in.candidates}",
+        "--conditions",
+        "{in.conditions}",
+        "--kinetics",
+        "{data.0}",
+        "--catlog",
+        "{data.1}",
+        "--contract",
+        "{data.2}",
+        "--stability",
+        "{data.3}",
+        "--out",
+        "{out.dir}"
+      ]
+    },
+    "method_card": {
+      "family": "enzyme_mining",
+      "objective": "For each selected natural enzyme, find published evidence of catalysis of the specified food-sugar hydrolysis at a target temperature.",
+      "mechanism": "Supply two JSON artifacts in order. First use the complete named report.json from EzHit or either Horizyn-1 method, or a gx.enzyme_candidates/1 panel with rhea_id and candidates listing accession and sequence_sha256. Second supply target_temperature_c, optional ph, and optional positive hold_minutes. Use empty parameters. The lookup follows the upstream model's top selection, searches archived measurements, and keeps prolonged exposure and residual activity separate from catalysis at the assay temperature.",
+      "estimator": "n_sequence_supported counts candidates with a positive catalytic rate at the requested conditions and a source-verified match to the experimentally assayed sequence. n_accession_supported counts additional wild-type accession-linked candidates with a positive rate whose experimental sequence remains unverified. A canonical reference digest can verify accession linkage. Inspect the source, measured quantity, preparation and conditions for each candidate. Post-hold residual observations are reported separately.",
+      "training_data_lineage": "Retrospective BRENDA 2026.1, SABIO-RK 2026-12-02 public export, and archived CatLog 2026-10-30 records. This method reads observations without fitting a predictive model."
+    },
+    "source": {
+      "path": "{harness}/plugins/installed/org.gx.enzyme-thermal/1.1.0/contract.py",
+      "sha256": "d824e66e589bb9db18e0a73f422e72fd6b8f31ddbf380de9a2b7bae13abb2e2e"
+    },
+    "licence": "GX assay lookup. BRENDA, SABIO-RK, CatLog and their source publications retain their original terms.",
+    "licence_basis": "BRENDA 2026.1 CC BY 4.0. SABIO-RK snapshot academic use. Original source attribution accompanies the archived measurements.",
+    "resources": {
+      "cpu_threads": 1,
+      "memory_mib": 2048,
+      "wall_seconds": 600
+    },
+    "weights": [],
+    "required_data": [
+      "{harness}/var/science-assets/yeast-archive-20261202/kinetics/brenda2026.1-sabio20261202-v2.sqlite",
+      "{harness}/var/science-assets/catlog/catlog-enriched.f1dcc9087f9c.jsonl.gz",
+      "{harness}/plugins/installed/org.gx.enzyme-thermal/1.1.0/contract.py",
+      "{harness}/var/science-assets/brenda-thermal/brenda_2026_1.json.tar.gz",
+      "{harness}/plugins/installed/org.gx.enzyme-thermal/1.1.0/kinetics.py",
+      "{harness}/plugins/installed/org.gx.enzyme-thermal/1.1.0/catlog.py",
+      "{harness}/plugins/installed/org.gx.enzyme-thermal/1.1.0/thermal_stability.py"
+    ],
+    "outputs": [
+      {
+        "name": "report.json",
+        "kind": "file:enzyme_thermal_evidence",
+        "required": true,
+        "nature": "analysis",
+        "media_type": "application/json",
+        "source_roles": [
+          "candidates",
+          "conditions"
+        ],
+        "metric_specs": {
+          "n_candidates": {
+            "reader": "json/1",
+            "op": "integer/1",
+            "pointer": "/n_candidates",
+            "unit": "proteins",
+            "places": 0,
+            "scope": {
+              "reaction": "/rhea_id",
+              "temperature_c": "/conditions/target_temperature_c"
+            }
+          },
+          "n_sequence_supported": {
+            "reader": "json/1",
+            "op": "integer/1",
+            "pointer": "/n_sequence_supported",
+            "unit": "proteins",
+            "places": 0,
+            "scope": {
+              "reaction": "/rhea_id",
+              "temperature_c": "/conditions/target_temperature_c"
+            }
+          },
+          "n_accession_supported": {
+            "reader": "json/1",
+            "op": "integer/1",
+            "pointer": "/n_accession_supported",
+            "unit": "proteins",
+            "places": 0,
+            "scope": {
+              "reaction": "/rhea_id",
+              "temperature_c": "/conditions/target_temperature_c"
+            }
+          }
+        }
+      },
+      {
+        "name": "evidence.jsonl",
+        "kind": "file:enzyme_assay_evidence_rows",
+        "required": true,
+        "nature": "analysis",
+        "media_type": "application/x-ndjson",
+        "source_roles": [
+          "candidates",
+          "conditions"
+        ]
+      }
+    ],
+    "limitations": "Covers supported forward trehalose, sucrose, maltose and beta-lactose hydrolyses in these snapshots. Unknown assay conditions, grouped proteins, different constructs and different substrates limit attribution. Missing records leave activity unknown. Operational lifetime requires separate evidence at the stated exposure conditions."
+  },
+  "entry_script": "job-scripts/lookup.py"
+}

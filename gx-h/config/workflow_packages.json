@@ -371,6 +371,30 @@
     {
       "path": "org.gx.model-colabdesign/1.0.0",
       "sha256": "ec127ce61ff78019da605868988a494de7951cf01f79049ae8e7e1fb40bd4beb"
+    },
+    {
+      "path": "org.gx.enzyme-thermal/1.1.0",
+      "sha256": "e9b7d1f3895c60d1cee4358e20ca5783672de35b1df1877b730c760f14806a88"
+    },
+    {
+      "path": "org.gx.food-trehalase-design/1.1.0",
+      "sha256": "68217f24a8a11bae49401caeaa7323e87b0e71d5ae06e265993c2ddc6f5341f2"
+    },
+    {
+      "path": "org.gx.yeast-enzyme-archive-public/1.0.0",
+      "sha256": "a8b72da559b86bc11282aa4dbd4c612826c223f483a5522d7494a7e294286e03"
+    },
+    {
+      "path": "org.gx.yeast-enzyme-evidence/1.1.0",
+      "sha256": "6649ebf170e94d5847e73f9b19089ea40c3b0869a8305562e4f9ae40ef5ceaf3"
+    },
+    {
+      "path": "org.gx.archival-fold-calibration/1.1.0",
+      "sha256": "29ca48f124188aa6745c3cef8273b35b53d3e2abefc080613c1288512508d218"
+    },
+    {
+      "path": "org.gx.natural-food-fold/1.1.0",
+      "sha256": "a8688e7e4bc068d1fc3ec2180334223f7333e55636db98f81b639c56fca9a07a"
     }
   ],
   "packages": [
@@ -501,6 +525,15 @@
       ],
       "org.gx.yeast-enzyme-archive@1.1.0": [
         "yeast-archive-lookup@2"
+      ],
+      "org.gx.yeast-enzyme-archive-public@1.0.0": [
+        "yeast-archive-lookup@3",
+        "yeast-archive-compare@2"
+      ],
+      "org.gx.yeast-enzyme-evidence@1.1.0": [
+        "yeast-reaction-index@3",
+        "yeast-uniprot-record@3",
+        "yeast-enzyme-mcp@3"
       ]
     },
     "cpu_analysis": {
@@ -538,6 +571,12 @@
       "org.gx.pcna-structure@1.0.0": [
         "pcna-local-geometry@1",
         "pcna-interface@1"
+      ],
+      "org.gx.archival-fold-calibration@1.1.0": [
+        "archived-fold-calibration@2"
+      ],
+      "org.gx.natural-food-fold@1.1.0": [
+        "natural-food-fold@2"
       ]
     },
     "macrocycle_design": {
@@ -632,6 +671,9 @@
       ],
       "org.gx.enzyme-ezhit@1.1.0": [
         "enzyme-ezhit@2"
+      ],
+      "org.gx.enzyme-thermal@1.1.0": [
+        "enzyme-thermal-evidence@2"
       ]
     },
     "fold_orthogonal": {
@@ -669,6 +711,9 @@
       "org.gx.model-colabfold@1.0.0": [
         "colabfold-mmseqs-search@1",
         "colabfold-af2-fold@1"
+      ],
+      "org.gx.archival-fold-calibration@1.1.0": [
+        "archived-fold-calibration@2"
       ]
     },
     "enzyme_stability": {
@@ -703,6 +748,10 @@
         "trehalase-parent-prepare@1",
         "trehalase-variant-proposal@1",
         "trehalase-assay-materials@1"
+      ],
+      "org.gx.food-trehalase-design@1.1.0": [
+        "glycosidase-yeast-shortlist@2",
+        "trehalase-parent-prepare@2"
       ]
     },
     "protein_design": {

@@ -1,0 +1,84 @@
+{
+  "manifest": {
+    "capability_id": "yeast-archive-compare",
+    "version": "2",
+    "kind": "SCIENTIFIC_TOOL",
+    "env_id": "control-plane-python",
+    "entry": {
+      "argv_template": [
+        "{env.python}",
+        "-I",
+        "-B",
+        "{entry_script}",
+        "compare",
+        "{data.0}",
+        "{in.query}",
+        "{out.dir}",
+        "{in.prior_records}"
+      ]
+    },
+    "method_card": {
+      "family": "yeast_enzyme_archive",
+      "objective": "Compare a new archived yeast query with a previous parent-records.json, verifying source and residue sequence identity.",
+      "mechanism": "One material with schema gx.yeast-archive-query/1, taxid 559292 and substrate maltose, isomaltose, trehalose or lactose. No parameters. Supply both new query and prior named parent-records.json. Archived inputs from an earlier Goal may be transferred as local materials.",
+      "estimator": "S288C taxon filter; distinct accession, sequence version and digest. Exact reaction and EC links are separate. Count unique assay entries with single or grouped attribution. Retain unclear direction, substrate or undetermined activity.",
+      "training_data_lineage": "Read-only public-20261202 Rhea 143, Swiss-Prot 2026_04, ENZYME 04-Nov-2026 and compiled BRENDA 2026.1 / SABIO-RK 2026-12-02 snapshots."
+    },
+    "source": {
+      "path": "{harness}/plugins/installed/org.gx.yeast-enzyme-archive-public/1.0.0/archive.py",
+      "sha256": "34e289c299d5a12917e420461d271f77bc706e507a0c9da89c982406286a2ac3"
+    },
+    "licence": "GX archive reader; upstream sources retain their own terms.",
+    "licence_basis": "Rhea and UniProt attribution; SIB ENZYME, BRENDA and SABIO-RK data remain on the licensed source deployment.",
+    "resources": {
+      "cpu_threads": 1,
+      "wall_seconds": 60
+    },
+    "weights": [],
+    "required_data": [
+      "{harness}/var/science-assets/yeast-archive-20261202/indexes/reaction-names/rhea143.sqlite",
+      "{harness}/var/science-assets/yeast-archive-20261202/indexes/rhea143-sprot2026_04/lookup.sqlite",
+      "{harness}/var/science-assets/yeast-archive-20261202/indexes/enzyme-food-04-Nov-2026-sprot2026_04/lookup.sqlite",
+      "{harness}/var/science-assets/yeast-archive-20261202/kinetics/brenda2026.1-sabio20261202-v2.sqlite",
+      "{harness}/plugins/installed/org.gx.yeast-enzyme-archive-public/1.0.0/snapshots.json"
+    ],
+    "outputs": [
+      {
+        "name": "comparison.json",
+        "kind": "file:yeast_archive_comparison",
+        "media_type": "application/json",
+        "nature": "analysis",
+        "source_roles": [
+          "query",
+          "prior_records"
+        ],
+        "required": true
+      }
+    ],
+    "limitations": "S. cerevisiae S288C only; four disaccharide archive queries. The target-specific observation depends on exact assay substrate and conditions. Class associations and records shared by multiple proteins cannot establish individual measured activity.",
+    "applicable_domain": {
+      "schema": "gx.science-domain/1",
+      "inputs": {
+        "query": {
+          "json_fields": {
+            "schema": {
+              "one_of": [
+                "gx.yeast-archive-query/1"
+              ]
+            }
+          }
+        },
+        "prior_records": {
+          "json_fields": {
+            "schema": {
+              "one_of": [
+                "gx.yeast-archive-parents/1"
+              ]
+            }
+          }
+        }
+      }
+    }
+  },
+  "entry_script": "archive.py"
+}

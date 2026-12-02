@@ -4450,6 +4450,368 @@
         "fixed_receptor": true,
         "evaluated_entity": "cyclic_peptide_binder"
       }
+    },
+    {
+      "capability_version": "enzyme-thermal-evidence@2",
+      "provider": "org.gx.enzyme-thermal@1.1.0",
+      "portable_sha256": "6883ce52c0f5f3ea6e24d56124f013efa5dab8cc306b0bf2e0dc8dfe754cdc82",
+      "provider_sha256": "e9b7d1f3895c60d1cee4358e20ca5783672de35b1df1877b730c760f14806a88",
+      "views": [
+        "data_processing"
+      ],
+      "resource_form": "tool",
+      "implementation_mode": "deterministic_algorithm",
+      "step_purposes": [
+        "data_processing",
+        "candidate_preparation"
+      ],
+      "taxonomy_paths": [
+        {
+          "domain": "enzyme_engineering",
+          "domain_zh": "酶工程",
+          "activity": "variant_design_prep",
+          "activity_zh": "突变体设计准备",
+          "task": "enzyme_candidate_preparation",
+          "task_zh": "酶亲本筛选与突变体材料构建"
+        }
+      ],
+      "object_tags": [
+        "enzyme",
+        "酶"
+      ],
+      "produces": {
+        "entity_type": "prepared_enzyme_materials"
+      },
+      "acts_on": {
+        "evaluated_entity": "enzyme_candidates"
+      }
+    },
+    {
+      "capability_version": "glycosidase-yeast-shortlist@2",
+      "provider": "org.gx.food-trehalase-design@1.1.0",
+      "portable_sha256": "f222e6cc1413cfc4fa07066fe24a1bb8ce04422442ed97fbf6ec0d003cf1fffc",
+      "provider_sha256": "68217f24a8a11bae49401caeaa7323e87b0e71d5ae06e265993c2ddc6f5341f2",
+      "views": [
+        "data_processing"
+      ],
+      "resource_form": "tool",
+      "implementation_mode": "deterministic_algorithm",
+      "step_purposes": [
+        "data_processing",
+        "candidate_preparation"
+      ],
+      "taxonomy_paths": [
+        {
+          "domain": "enzyme_engineering",
+          "domain_zh": "酶工程",
+          "activity": "variant_design_prep",
+          "activity_zh": "突变体设计准备",
+          "task": "enzyme_candidate_preparation",
+          "task_zh": "酶亲本筛选与突变体材料构建"
+        }
+      ],
+      "object_tags": [
+        "enzyme",
+        "酶"
+      ],
+      "produces": {
+        "entity_type": "prepared_enzyme_materials"
+      },
+      "acts_on": {
+        "evaluated_entity": "enzyme_candidates"
+      }
+    },
+    {
+      "capability_version": "trehalase-parent-prepare@2",
+      "provider": "org.gx.food-trehalase-design@1.1.0",
+      "portable_sha256": "ef554a6f35439905f17dd8d7b2005c85c3712431ebb9cd722e1530dfa0c0af24",
+      "provider_sha256": "68217f24a8a11bae49401caeaa7323e87b0e71d5ae06e265993c2ddc6f5341f2",
+      "views": [
+        "data_processing"
+      ],
+      "resource_form": "tool",
+      "implementation_mode": "deterministic_algorithm",
+      "step_purposes": [
+        "data_processing",
+        "candidate_preparation"
+      ],
+      "taxonomy_paths": [
+        {
+          "domain": "enzyme_engineering",
+          "domain_zh": "酶工程",
+          "activity": "variant_design_prep",
+          "activity_zh": "突变体设计准备",
+          "task": "enzyme_candidate_preparation",
+          "task_zh": "酶亲本筛选与突变体材料构建"
+        }
+      ],
+      "object_tags": [
+        "enzyme",
+        "酶"
+      ],
+      "produces": {
+        "entity_type": "prepared_enzyme_materials"
+      },
+      "acts_on": {
+        "evaluated_entity": "enzyme_candidates"
+      }
+    },
+    {
+      "capability_version": "yeast-archive-compare@2",
+      "provider": "org.gx.yeast-enzyme-archive-public@1.0.0",
+      "portable_sha256": "940dd6c19e0a2b9370ea4157d752469935b3f5e59fc4284ed19dd4077c1df27e",
+      "provider_sha256": "a8b72da559b86bc11282aa4dbd4c612826c223f483a5522d7494a7e294286e03",
+      "views": [
+        "data_retrieval"
+      ],
+      "resource_form": "database",
+      "implementation_mode": "database_or_literature_query",
+      "step_purposes": [
+        "data_retrieval",
+        "evidence_acquisition"
+      ],
+      "taxonomy_paths": [
+        {
+          "domain": "research_support",
+          "domain_zh": "科研支撑",
+          "activity": "data_retrieval",
+          "activity_zh": "数据与文献检索",
+          "task": "scientific_database_and_literature_query",
+          "task_zh": "科学数据库与文献查询"
+        }
+      ],
+      "object_tags": [
+        "literature",
+        "database",
+        "enzyme",
+        "酶"
+      ],
+      "produces": {
+        "entity_type": "retrieved_scientific_records"
+      },
+      "acts_on": {
+        "evaluated_entity": "search_query"
+      }
+    },
+    {
+      "capability_version": "yeast-archive-lookup@3",
+      "provider": "org.gx.yeast-enzyme-archive-public@1.0.0",
+      "portable_sha256": "760064b837de9dbfcc60c1ca64517f669c571629aa27003873398696e68cc8fc",
+      "provider_sha256": "a8b72da559b86bc11282aa4dbd4c612826c223f483a5522d7494a7e294286e03",
+      "views": [
+        "data_retrieval"
+      ],
+      "resource_form": "database",
+      "implementation_mode": "database_or_literature_query",
+      "step_purposes": [
+        "data_retrieval",
+        "evidence_acquisition"
+      ],
+      "taxonomy_paths": [
+        {
+          "domain": "research_support",
+          "domain_zh": "科研支撑",
+          "activity": "data_retrieval",
+          "activity_zh": "数据与文献检索",
+          "task": "scientific_database_and_literature_query",
+          "task_zh": "科学数据库与文献查询"
+        }
+      ],
+      "object_tags": [
+        "literature",
+        "database",
+        "enzyme",
+        "酶"
+      ],
+      "produces": {
+        "entity_type": "retrieved_scientific_records"
+      },
+      "acts_on": {
+        "evaluated_entity": "search_query"
+      }
+    },
+    {
+      "capability_version": "yeast-enzyme-mcp@3",
+      "provider": "org.gx.yeast-enzyme-evidence@1.1.0",
+      "portable_sha256": "f5d70fc4d4935fa37c0ac0a6bbd4297e08d11727a40817c278d004053817fdd2",
+      "provider_sha256": "6649ebf170e94d5847e73f9b19089ea40c3b0869a8305562e4f9ae40ef5ceaf3",
+      "views": [
+        "data_retrieval"
+      ],
+      "resource_form": "database",
+      "implementation_mode": "database_or_literature_query",
+      "step_purposes": [
+        "data_retrieval",
+        "evidence_acquisition"
+      ],
+      "taxonomy_paths": [
+        {
+          "domain": "research_support",
+          "domain_zh": "科研支撑",
+          "activity": "data_retrieval",
+          "activity_zh": "数据与文献检索",
+          "task": "scientific_database_and_literature_query",
+          "task_zh": "科学数据库与文献查询"
+        }
+      ],
+      "object_tags": [
+        "literature",
+        "database",
+        "enzyme",
+        "酶"
+      ],
+      "produces": {
+        "entity_type": "retrieved_scientific_records"
+      },
+      "acts_on": {
+        "evaluated_entity": "search_query"
+      }
+    },
+    {
+      "capability_version": "yeast-reaction-index@3",
+      "provider": "org.gx.yeast-enzyme-evidence@1.1.0",
+      "portable_sha256": "2ffc0a652eb498965cb545a83729d16a64dcb27ae6a67c6fea0b14951f552036",
+      "provider_sha256": "6649ebf170e94d5847e73f9b19089ea40c3b0869a8305562e4f9ae40ef5ceaf3",
+      "views": [
+        "data_retrieval"
+      ],
+      "resource_form": "database",
+      "implementation_mode": "database_or_literature_query",
+      "step_purposes": [
+        "data_retrieval",
+        "evidence_acquisition"
+      ],
+      "taxonomy_paths": [
+        {
+          "domain": "research_support",
+          "domain_zh": "科研支撑",
+          "activity": "data_retrieval",
+          "activity_zh": "数据与文献检索",
+          "task": "scientific_database_and_literature_query",
+          "task_zh": "科学数据库与文献查询"
+        }
+      ],
+      "object_tags": [
+        "literature",
+        "database",
+        "enzyme",
+        "酶"
+      ],
+      "produces": {
+        "entity_type": "retrieved_scientific_records"
+      },
+      "acts_on": {
+        "evaluated_entity": "search_query"
+      }
+    },
+    {
+      "capability_version": "yeast-uniprot-record@3",
+      "provider": "org.gx.yeast-enzyme-evidence@1.1.0",
+      "portable_sha256": "2daa36b9c1834cce0313f546eb195dc8f7d47311f0aacaea01a6e90a9c231bbe",
+      "provider_sha256": "6649ebf170e94d5847e73f9b19089ea40c3b0869a8305562e4f9ae40ef5ceaf3",
+      "views": [
+        "data_retrieval"
+      ],
+      "resource_form": "database",
+      "implementation_mode": "database_or_literature_query",
+      "step_purposes": [
+        "data_retrieval",
+        "evidence_acquisition"
+      ],
+      "taxonomy_paths": [
+        {
+          "domain": "research_support",
+          "domain_zh": "科研支撑",
+          "activity": "data_retrieval",
+          "activity_zh": "数据与文献检索",
+          "task": "scientific_database_and_literature_query",
+          "task_zh": "科学数据库与文献查询"
+        }
+      ],
+      "object_tags": [
+        "literature",
+        "database",
+        "enzyme",
+        "酶"
+      ],
+      "produces": {
+        "entity_type": "retrieved_scientific_records"
+      },
+      "acts_on": {
+        "evaluated_entity": "search_query"
+      }
+    },
+    {
+      "capability_version": "archived-fold-calibration@2",
+      "provider": "org.gx.archival-fold-calibration@1.1.0",
+      "portable_sha256": "317c5cecbc546ec0a6b37f1b765f049fe5613ee8d1f40378c788855b590fdb8a",
+      "provider_sha256": "29ca48f124188aa6745c3cef8273b35b53d3e2abefc080613c1288512508d218",
+      "views": [
+        "evaluation"
+      ],
+      "resource_form": "evaluation",
+      "implementation_mode": "deterministic_algorithm",
+      "step_purposes": [
+        "structure_qc",
+        "calibration"
+      ],
+      "taxonomy_paths": [
+        {
+          "domain": "structural_biology",
+          "domain_zh": "结构生物学",
+          "activity": "structure_evaluation",
+          "activity_zh": "结构评测",
+          "task": "deposited_structure_qc",
+          "task_zh": "实验结构质控与校准"
+        }
+      ],
+      "object_tags": [
+        "protein",
+        "deposited_structure"
+      ],
+      "produces": {
+        "entity_type": "structure_qc_report"
+      },
+      "acts_on": {
+        "evaluated_entity": "protein_structure"
+      }
+    },
+    {
+      "capability_version": "natural-food-fold@2",
+      "provider": "org.gx.natural-food-fold@1.1.0",
+      "portable_sha256": "766868afe191df80ae2efd885f3bed274df1c74c239fc9f7b30b16dc68e170ff",
+      "provider_sha256": "a8688e7e4bc068d1fc3ec2180334223f7333e55636db98f81b639c56fca9a07a",
+      "views": [
+        "model"
+      ],
+      "resource_form": "model",
+      "implementation_mode": "deep_learning_model",
+      "step_purposes": [
+        "structure_prediction"
+      ],
+      "taxonomy_paths": [
+        {
+          "domain": "structural_biology",
+          "domain_zh": "结构生物学",
+          "activity": "structure_prediction",
+          "activity_zh": "结构预测",
+          "task": "protein_complex_folding",
+          "task_zh": "蛋白及复合物折叠预测"
+        }
+      ],
+      "object_tags": [
+        "protein",
+        "enzyme",
+        "酶",
+        "protein_complex"
+      ],
+      "produces": {
+        "entity_type": "predicted_structure"
+      },
+      "acts_on": {
+        "designed_entity": null,
+        "evaluated_entity": "protein_structure"
+      }
     }
   ]
 }

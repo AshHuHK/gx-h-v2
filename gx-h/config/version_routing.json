@@ -2,17 +2,80 @@
   "schema": "gx.version_routing/1",
   "families": {
     "macrocycle-stage1-filter": {
-      "candidate_newer_version": "macrocycle-stage1-filter@5",
-      "verified_default_version": "macrocycle-stage1-filter@4",
-      "compatibility_confirmed": false,
-      "verification_summary": "Layered fixed-receptor verification against macrocycle-stage1-filter@5 (org.gx.macrocycle-stage1-filter@1.3.0) found unclosed parity gaps vs @4; default unpinned route remains @4 until a verified compatible successor is published.",
+      "candidate_newer_version": "macrocycle-stage1-filter@6",
+      "verified_default_version": "macrocycle-stage1-filter@6",
+      "legacy_verified_version": "macrocycle-stage1-filter@4",
+      "compatibility_confirmed": true,
+      "quarantined_versions": [
+        "macrocycle-stage1-filter@5"
+      ],
+      "quarantined_reasons": {
+        "macrocycle-stage1-filter@5": [
+          "receptor_rewrite_not_blocked_by_upstream_or_plugin_body: mutated fixed receptor chain A (MAGSTV->WYFSTV) passes @5 body when mutations fall outside forbidden_residues.",
+          "require_struct_conn_default_weakened: @5 defaults require_struct_conn='false' whereas verified @4/@6 default 'true'.",
+          "passing_candidate_cif_emitted_on_reject: @5 writes passing-candidate.cif even when overall_verdict=='REJECTED'.",
+          "self_calibration_controls_absent: @5 omits 3-control (4DJS/7BOB/6RLV) self-calibration.",
+          "occupancy_zero_backbone_truncation: @5 drops occupancy<=0 atoms, truncating RFD4 Gly residues (6EQE 14-mer -> 10-mer)."
+        ]
+      },
+      "verification_summary": "macrocycle-stage1-filter@6 (org.gx.macrocycle-stage1-filter@1.4.0) passed layered fixed-receptor conservation, 6EQE RFD4 occupancy=0 preservation, parent_cohort spoof rejection, BoltzGen 0-sidechain UNASSESSED clash handling, chirality V check, and 3-control calibration; promoted as verified default while @5 remains quarantined and @4 stays preserved as legacy fallback and explicit/historical pin.",
       "gaps": [
         "receptor_rewrite_not_blocked_by_upstream_or_plugin_body: neither formal dispatch entry nor @5 plugin body rejects complexes whose locked receptor chain sequence was mutated relative to TargetSpec (when mutations fall outside declared forbidden_residues).",
-        "require_struct_conn_default_weakened: @5 defaults require_struct_conn='false' whereas @4 defaults require_struct_conn='true'.",
+        "require_struct_conn_default_weakened: @5 defaults require_struct_conn='false' whereas @4/@6 default require_struct_conn='true'.",
         "passing_candidate_cif_emitted_on_reject: @5 declares passing-candidate.cif required=true and writes it even when overall_verdict=='REJECTED'.",
-        "self_calibration_controls_absent: @5 omits @4's 3-control (4DJS/7BOB/6RLV) pre-verdict self-calibration gate.",
+        "self_calibration_controls_absent: @5 omits @4/@6's 3-control (4DJS/7BOB/6RLV) pre-verdict self-calibration gate.",
         "acts_on_semantic_narrowing: @5 declares acts_on={evaluated_entity:'cyclic_peptide_structure'} without fixed_receptor:true."
       ],
+      "historical_bindings_preserved": true
+    },
+    "eval-macrocycle-orthogonal-consensus": {
+      "candidate_newer_version": "eval-macrocycle-orthogonal-consensus@2",
+      "verified_default_version": "eval-macrocycle-orthogonal-consensus@2",
+      "compatibility_confirmed": true,
+      "quarantined_versions": [
+        "eval-macrocycle-orthogonal-consensus@1"
+      ],
+      "quarantined_reasons": {
+        "eval-macrocycle-orthogonal-consensus@1": [
+          "missing_pose_promoted_as_zero_spread: @1 returns 0.0 A spread and CONSENSUS_PROMOTABLE when coordinates/pose RMSD are missing.",
+          "reference_spread_proxy_not_direct_rmsd: @1 compares scalar pose_rmsd spread instead of direct receptor-aligned inter-model ligand RMSD(A,B)."
+        ]
+      },
+      "verification_summary": "eval-macrocycle-orthogonal-consensus@2 binds predicted complex .cif coordinates directly via gx_struct_math (with minimal 2-input auto-resolution in bind_consensus_v2), enforces row-order invariance and zero promotion on missing data.",
+      "historical_bindings_preserved": true
+    },
+    "eval-macrocycle-interface-developability": {
+      "candidate_newer_version": "eval-macrocycle-interface-developability@2",
+      "verified_default_version": "eval-macrocycle-interface-developability@2",
+      "compatibility_confirmed": true,
+      "verification_summary": "eval-macrocycle-interface-developability@2 forbids passing interface gates on monomer SAP=false or failed PyRosetta cyclization.",
+      "historical_bindings_preserved": true
+    },
+    "eval-protein-binder-standard": {
+      "candidate_newer_version": "eval-protein-binder-standard@2",
+      "verified_default_version": "eval-protein-binder-standard@2",
+      "compatibility_confirmed": true,
+      "verification_summary": "eval-protein-binder-standard@2 requires core interface metrics for PASS and removes max_pae->iPAE fallback.",
+      "historical_bindings_preserved": true
+    },
+    "apnovo-motif-scaffold": {
+      "candidate_newer_version": "apnovo-motif-scaffold@3",
+      "verified_default_version": "apnovo-motif-scaffold@3",
+      "compatibility_confirmed": true,
+      "verification_summary": "apnovo-motif-scaffold@3 verifies residue mapping, sidechains, layout_ok, and 3D motif geometry directly on predicted output *.cif rather than reading *_motif.cif.",
+      "historical_bindings_preserved": true
+    },
+    "protenix-macrocycle-cofold-eval": {
+      "compatibility_confirmed": false,
+      "quarantined_versions": [
+        "protenix-macrocycle-cofold-eval@1"
+      ],
+      "quarantined_reasons": {
+        "protenix-macrocycle-cofold-eval@1": [
+          "silent_d_aa_proxy_promotion_without_chirality_verification: @1 silently substituted D-AA residues with L-AA proxies (6BEN 4/8 chiral inversions) without failing chirality verification."
+        ]
+      },
+      "verification_summary": "Legacy protenix-macrocycle-cofold-eval@1 is quarantined for unpinned default routing; use protenix-20250630-macrocycle-cofold-eval@2 or explicit pin for historical replay.",
       "historical_bindings_preserved": true
     }
   }

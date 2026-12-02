@@ -1,0 +1,215 @@
+{
+  "entry_script": "job-scripts/stage1_filter_v6.py",
+  "manifest": {
+    "capability_id": "macrocycle-stage1-filter",
+    "version": "6",
+    "kind": "SCIENTIFIC_TOOL",
+    "env_id": "control-plane-python",
+    "entry": {
+      "argv_template": [
+        "{env.python}",
+        "-I",
+        "-B",
+        "{entry_script}",
+        "--structure",
+        "{in.structure}",
+        "--target-spec",
+        "{in.target_spec}",
+        "--parent-member-id={param.parent_member_id}",
+        "--parent-cohort",
+        "{in.parent_cohort}",
+        "--controls",
+        "{data.0}",
+        "--binder-chain={param.binder_chain}",
+        "--bond-min-angstrom={param.bond_min_angstrom}",
+        "--bond-max-angstrom={param.bond_max_angstrom}",
+        "--require-struct-conn",
+        "{param.require_struct_conn}",
+        "--min-clash-angstrom",
+        "{param.min_clash_angstrom}",
+        "--forbidden-clearance-angstrom={param.forbidden_clearance_angstrom}",
+        "--out",
+        "{out.dir}"
+      ]
+    },
+    "parameter_defaults": {
+      "binder_chain": "",
+      "bond_min_angstrom": 1.28,
+      "bond_max_angstrom": 1.38,
+      "require_struct_conn": "true",
+      "min_clash_angstrom": 2.0,
+      "forbidden_clearance_angstrom": -1.0,
+      "parent_member_id": ""
+    },
+    "method_card": {
+      "family": "macrocycle_closure_validation",
+      "objective": "Authoritative Stage-1 macrocycle QC filter (@6) backed by gx_struct_math: preserves occupancy<=0 valid backbone atoms (fixing 6EQE RFD4 Gly truncation), blocks target_spec-as-parent_cohort spoofing on generated conformers while allowing standalone external structures, tracks valid_backbone_fraction and valid_sidechain_atom_fraction (marking all-atom clash UNASSESSED for 0-sidechain conformers), verifies full fixed-receptor sequence conservation, tetrahedral chirality volume V, 3-control (4DJS/7BOB/6RLV) self-calibration, explicit closure geometry, and append-only lineage_chain.",
+      "mechanism": "Declares required_governed_roles=['target_spec'] and require_struct_conn='true' default. Runs gx_struct_math.parse_structure_text(..., strip_origin_sidechains=True) keeping generative backbone atoms with occupancy<=0 while stripping unplaced (0,0,0) sidechain atoms. Enforces real parent_cohort inheritance for generated conformers (rejecting target_spec-as-parent_cohort spoofing), verifies full fixed-receptor residue conservation against TargetSpec, checks tetrahedral signed chiral volume V on every chiral residue, runs 3-control self-calibration (4DJS/7BOB/6RLV), validates closure bond length, _struct_conn/LINK provenance and OXT absence, separates intra-ring backbone clashes from all-atom clashes, preserves append-only lineage_chain, and writes passing-candidate.cif ONLY when passing.",
+      "estimator": "Exact deterministic geometry via gx_struct_math: controls_passed (3/3), evaluated_count, passed_count, declared_connections, closure_bond_angstrom, valid_backbone_fraction, valid_sidechain_atom_fraction, receptor_mutation_count, intra_ring_clash_count (null when UNASSESSED), and min_forbidden_clearance_angstrom.",
+      "training_data_lineage": "Pure Python deterministic geometry (gx_struct_math); self-calibration controls are public wwPDB entries 4DJS, 7BOB, and 6RLV.",
+      "applicable_domain": {
+        "structure": {
+          "accepts": "Macrocycle monomer or target-macrocycle complex in mmCIF or PDB format (including generative backbone-only outputs with occupancy=0 or origin-placeholder sidechains).",
+          "randomness": {
+            "mode": "deterministic",
+            "why": "Deterministic coordinate geometry, chirality, receptor conservation, and connectivity inspection via gx_struct_math."
+          }
+        },
+        "target_spec": {
+          "accepts": "Governed gx.target_spec/1 or gx.target_spec/2 with screening.decision='permitted'."
+        },
+        "parent_cohort": {
+          "accepts": "Required upstream gx.candidate_cohort/* for generated conformers; optional for genuinely standalone external structures."
+        }
+      }
+    },
+    "source": {
+      "path": "{harness}/plugins/installed/org.gx.macrocycle-stage1-filter/1.4.0/job-scripts/stage1_filter_v6.py",
+      "sha256": "4b205d9f74d81123e298ac85bbacae695411592757f22d0a81f4498371fe93f1"
+    },
+    "licence": "GX release source. Control structures are public wwPDB coordinates.",
+    "licence_basis": "Pure Python standard-library deterministic filter backed by gx_struct_math.",
+    "resources": {
+      "cpu_threads": 1,
+      "wall_seconds": 180,
+      "memory_mib": 2048
+    },
+    "weights": [],
+    "required_data": [
+      "{harness}/var/science-data/cyclic-closure-controls"
+    ],
+    "outputs": [
+      {
+        "name": "candidate-cohort.json",
+        "kind": "file:gx_candidate_cohort",
+        "required": true,
+        "nature": "analysis",
+        "source_roles": [
+          "structure",
+          "target_spec",
+          "parent_cohort"
+        ],
+        "metric_specs": {
+          "controls_passed": {
+            "reader": "json/1",
+            "op": "integer/1",
+            "pointer": "/candidates/0/scores/0/value",
+            "unit": "1",
+            "places": 0,
+            "scope": {
+              "cohort": "/cohort_id",
+              "target": "/target_id",
+              "capability": "/produced_by/capability"
+            }
+          },
+          "evaluated_count": {
+            "reader": "json/1",
+            "op": "integer/1",
+            "pointer": "/denominators/evaluated",
+            "unit": "1",
+            "places": 0,
+            "scope": {
+              "cohort": "/cohort_id",
+              "target": "/target_id",
+              "capability": "/produced_by/capability"
+            }
+          },
+          "passed_count": {
+            "reader": "json/1",
+            "op": "integer/1",
+            "pointer": "/denominators/passed",
+            "unit": "1",
+            "places": 0,
+            "scope": {
+              "cohort": "/cohort_id",
+              "target": "/target_id",
+              "capability": "/produced_by/capability"
+            }
+          },
+          "declared_connections": {
+            "reader": "json/1",
+            "op": "integer/1",
+            "pointer": "/candidates/0/closure/declared_connections",
+            "unit": "1",
+            "places": 0,
+            "scope": {
+              "cohort": "/cohort_id",
+              "target": "/target_id",
+              "capability": "/produced_by/capability"
+            }
+          },
+          "closure_bond_angstrom": {
+            "reader": "json/1",
+            "op": "decimal/1",
+            "pointer": "/candidates/0/closure/bond_length_angstrom",
+            "unit": "angstrom",
+            "places": 3,
+            "scope": {
+              "cohort": "/cohort_id",
+              "target": "/target_id",
+              "capability": "/produced_by/capability"
+            }
+          },
+          "valid_backbone_fraction": {
+            "reader": "json/1",
+            "op": "decimal/1",
+            "pointer": "/candidates/0/scores/3/value",
+            "unit": "1",
+            "places": 4,
+            "scope": {
+              "cohort": "/cohort_id",
+              "target": "/target_id",
+              "capability": "/produced_by/capability"
+            }
+          },
+          "valid_sidechain_atom_fraction": {
+            "reader": "json/1",
+            "op": "decimal/1",
+            "pointer": "/candidates/0/scores/4/value",
+            "unit": "1",
+            "places": 4,
+            "scope": {
+              "cohort": "/cohort_id",
+              "target": "/target_id",
+              "capability": "/produced_by/capability"
+            }
+          },
+          "receptor_mutation_count": {
+            "reader": "json/1",
+            "op": "integer/1",
+            "pointer": "/candidates/0/scores/5/value",
+            "unit": "1",
+            "places": 0,
+            "scope": {
+              "cohort": "/cohort_id",
+              "target": "/target_id",
+              "capability": "/produced_by/capability"
+            }
+          }
+        }
+      },
+      {
+        "name": "passing-candidate.cif",
+        "kind": "file:mmcif_structure",
+        "required": false,
+        "nature": "analysis",
+        "source_roles": [
+          "structure",
+          "target_spec"
+        ]
+      },
+      {
+        "name": "stage1-qc.json",
+        "kind": "file:json_report",
+        "required": true,
+        "nature": "analysis",
+        "source_roles": [
+          "structure",
+          "target_spec",
+          "parent_cohort"
+        ]
+      }
+    ],
+    "limitations": "Stage-1 @6 verifies deterministic closure, chirality, fixed-receptor conservation, source-aware atom coverage, and steric clashes via gx_struct_math. Backbone-only conformers with valid_sidechain_atom_fraction=0 report all_atom_clash_verdict=UNASSESSED and require sidechain packing and orthogonal refolding before binding claims."
+  }
+}

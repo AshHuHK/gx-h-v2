@@ -1926,71 +1926,106 @@ class JobService:
                 "summary": (f"the tool reported {gpu_measurement['tool_peak_reserved_mib']} MiB reserved, "
                             f"above its {gpu_measurement['limit_mib']} MiB allowance")}
         namespace = self._namespace(row)
+        common = {"run_id": row["run_id"], "path_id": row["path_id"], "task_id": row["task_id"],
+                  "job_id": job_id, "actor": self.actor, "origin": "JOB_OUTPUT"}
         recovery = None
         if to_state != SUCCEEDED and self._side_effect(outcome) != "NONE" and row["staging_ref"]:
             recovery = retained.inventory(storage.store_dir(self.conn), row, intent, outcome)
-        with store.transaction(
-            self.conn, transaction_owner="JobService", operation="settle", run_id=row["run_id"],
-        ) as txn:
-            current = txn.execute("SELECT * FROM jobs WHERE job_id=?", (job_id,)).fetchone()
-            if current["status"] in TERMINAL:
-                return  # another process settled it between our observation and this lock
-            identity: dict[str, Any] = {}
-            if not current["runner_pid"] and outcome.get("runner_pid"):
-                # The submitter died after the runner started and before it wrote that down.
-                identity = {"runner_pid": outcome.get("runner_pid"),
-                            "runner_started": outcome.get("runner_started"),
-                            "scheduler_ref": f"runner:{outcome.get('runner_pid')}:"
-                                             f"{outcome.get('runner_started')}"}
-                if not current["submitted_at"]:
-                    identity["submitted_at"] = clock.now_iso()
-            if current["status"] == SUBMITTING:
-                store.transition(
-                    txn, machine=MACHINE, subject_id=job_id, to_state=SUBMITTED, actor=self.actor,
-                    bump=False, evidence_level="EXECUTION_OBSERVED",
-                    reason="found again from the runner's own record", extra_updates=identity,
-                )
-                identity = {}
-            if to_state == CANCELLED and current["status"] not in (CANCEL_REQUESTED, OUTCOME_UNKNOWN):
-                # (OUTCOME_UNKNOWN may go to CANCELLED directly; it has no CANCEL_REQUESTED edge.)
-                store.transition(txn, machine=MACHINE, subject_id=job_id, to_state=CANCEL_REQUESTED,
-                                 actor=self.actor, bump=False, evidence_level="EXECUTION_OBSERVED",
-                                 reason="the runner reports a cancel that this row had not recorded")
-            if to_state == SUCCEEDED and current["status"] == QUEUED:
-                # The row last saw the runner waiting for the GPU lease; since then the job got
-                # the lease, ran and ended. The machine has no arrow from QUEUED to SUCCEEDED,
-                # and without this step no look could ever settle such a job (it is the
-                # ordinary case when looks are far apart). The run the outcome proves is
-                # recorded first.
-                store.transition(txn, machine=MACHINE, subject_id=job_id, to_state=RUNNING,
-                                 actor=self.actor, bump=False, evidence_level="EXECUTION_OBSERVED",
-                                 reason="the runner's outcome shows the tool ran after this row last saw it queued")
-            published: list[dict[str, Any]] = []
-            common = {"run_id": row["run_id"], "path_id": row["path_id"], "task_id": row["task_id"],
-                      "job_id": job_id, "actor": self.actor, "origin": "JOB_OUTPUT"}
+            recovery.update(terminal_status=to_state, runner_result=result, exit_code=exit_code)
+
+        # Finalize ALL file staging, SHA-256 hashing, Draft 2020-12 Schema validation,
+        # and independent 3D geometry verification STRICTLY BEFORE entering the SQLite write lock.
+        all_prepared: list[Any] = []
+        prepared_raw: list[tuple[dict[str, Any], Any]] = []
+        prepared_docs: list[tuple[str, str, Any]] = []
+        prepared_logs: list[tuple[str, Any]] = []
+        prepared_recovery = None
+        prepared_sci_receipt = None
+        sci_receipt_doc: dict[str, Any] | None = None
+        try:
             if to_state == SUCCEEDED:
                 runner_hashes = {f["path"]: f.get("sha256") for f in outcome.get("files", ()) if "path" in f}
+                staged_files_map: dict[str, tuple[Path, str]] = {}
+                staged_docs_map: dict[str, Mapping[str, Any]] = {}
                 for item in raw_outputs:
-                    artifact = self._publish_copy(namespace, item["rel_path"], item["artifact_kind"],
-                                                  Path(item["path"]), {**common, "media_type": item.get("media_type")}, item["name"])
-                    published.append({"output_name": item["name"], "artifact_ref": artifact.artifact_ref,
-                                      "kind": item["artifact_kind"], "sha256": artifact.sha256,
-                                      "bytes": artifact.bytes, "validated": False,
-                                      "runner_sha256": runner_hashes.get(item["name"])})
+                    prep = self.artifacts.stage_file(
+                        namespace=namespace,
+                        rel_path=item["rel_path"],
+                        kind=item["artifact_kind"],
+                        source_path=Path(item["path"]),
+                        provenance={"output_name": item["name"], "job_id": job_id},
+                        media_type=item.get("media_type"),
+                        **common,
+                    )
+                    all_prepared.append(prep)
+                    prepared_raw.append((item, prep))
+                    staged_files_map[item["name"]] = (prep.staged_path, prep.sha256)
                 for name, (kind, document) in documents_out.items():
-                    artifact = self.artifacts.publish_bytes(
-                        namespace=namespace, rel_path=f"{name}.json", kind=kind,
-                        data=ids.canonical_json(document), media_type="application/json",
+                    prep = self.artifacts.stage_bytes(
+                        namespace=namespace,
+                        rel_path=f"{name}.json",
+                        kind=kind,
+                        data=ids.canonical_json(document),
+                        media_type="application/json",
                         provenance={"output_name": name, "job_id": job_id,
                                     "capability_version": intent.get("capability_version"),
                                     "manifest_sha256": intent.get("manifest_sha256")},
                         **common,
                     )
-                    published.append({"output_name": name, "artifact_ref": artifact.artifact_ref,
-                                      "kind": kind, "sha256": artifact.sha256, "bytes": artifact.bytes,
-                                      "validated": validated.get(name, False)})
-                from ..p0.v62_outputs import bind_published
-                bind_published(admission, published)
+                    all_prepared.append(prep)
+                    prepared_docs.append((name, kind, prep))
+                    staged_files_map[f"{name}.json"] = (prep.staged_path, prep.sha256)
+                    if isinstance(document, Mapping):
+                        staged_docs_map[f"{name}.json"] = document
+                # Three-layer scientific verification receipt (outside write lock)
+                if row["run_id"] and (staged_files_map or staged_docs_map):
+                    from ..p0 import sci_verification
+                    cap_ver = str(intent.get("capability_version") or f"{row['capability_id']}@{row['capability_version']}")
+                    candidate_receipt = sci_verification.verify_staged_job_outputs(
+                        conn=self.conn,
+                        run_id=row["run_id"],
+                        job_id=job_id,
+                        capability=cap_ver,
+                        admission=admission,
+                        staged_files=staged_files_map,
+                        staged_docs=staged_docs_map,
+                    )
+                    l2 = candidate_receipt.get("layer2_model_actual_read") or {}
+                    l3 = candidate_receipt.get("layer3_coordinate_recomputation") or {}
+                    sv = candidate_receipt.get("schema_validation") or {}
+                    is_scientific = bool(
+                        l3.get("structure_count")
+                        or sv.get("checked_count")
+                        or candidate_receipt.get("consumption_eligibility")
+                        or l2.get("boltz_preflight")
+                        or l2.get("af3_sampling")
+                        or l2.get("msa_actual_read")
+                    )
+                    if is_scientific:
+                        sci_receipt_doc = candidate_receipt
+                        prepared_sci_receipt = self.artifacts.stage_bytes(
+                            namespace=namespace,
+                            rel_path="verification/sci-verification-receipt.json",
+                            kind="sci_verification_receipt",
+                            data=ids.canonical_json(sci_receipt_doc),
+                            media_type="application/json",
+                            provenance={
+                                "job_id": job_id,
+                                "capability_version": cap_ver,
+                                "operator_version": sci_receipt_doc.get("operator_version"),
+                                "overall_scientific_verdict": sci_receipt_doc.get("overall_scientific_verdict"),
+                            },
+                            run_id=row["run_id"],
+                            path_id=row["path_id"],
+                            task_id=row["task_id"],
+                            job_id=job_id,
+                            actor=self.actor,
+                            origin="BACKEND",
+                        )
+                        all_prepared.append(prepared_sci_receipt)
+            else:
+                runner_hashes = {}
+
             for name, path in (("stdout", job.stdout), ("stderr", job.stderr)):
                 data = _bounded_log(path)
                 if name == "stderr" and to_state == FAILED and failure:
@@ -1999,76 +2034,176 @@ class JobService:
                         failure["decision_detail"] = detail
                 if data is None:
                     continue
-                artifact = self.artifacts.publish_bytes(
-                    namespace=namespace, rel_path=f"logs/{name}.txt", kind=f"job_{name}", data=data,
-                    media_type="text/plain", provenance={"output_name": name, "job_id": job_id},
+                prep_log = self.artifacts.stage_bytes(
+                    namespace=namespace,
+                    rel_path=f"logs/{name}.txt",
+                    kind=f"job_{name}",
+                    data=data,
+                    media_type="text/plain",
+                    provenance={"output_name": name, "job_id": job_id},
                     **common,
                 )
-                published.append({"output_name": name, "artifact_ref": artifact.artifact_ref,
-                                  "kind": f"job_{name}", "sha256": artifact.sha256,
-                                  "bytes": artifact.bytes, "validated": False})
+                all_prepared.append(prep_log)
+                prepared_logs.append((name, prep_log))
 
-            record = {
-                "result": result, "reason": outcome.get("reason"), "started": started,
-                "exit_code": exit_code, "signal": outcome.get("signal"), "failure": failure,
-                "outputs": published, "adapter": adapter_record,
-                "runner": {key: outcome.get(key) for key in
-                           ("runner_pid", "runner_started", "tool_pid", "tool_started",
-                            "started_at", "finished_at", "timeout_seconds", "wall_seconds",
-                            "group_leftover_ended", "orphans", "files_truncated") if key in outcome},
-                "gpu": outcome.get("gpu"),
-            }
             if recovery:
-                recovery.update(terminal_status=to_state, runner_result=result, exit_code=exit_code)
-                receipt = self.artifacts.publish_bytes(
-                    namespace=namespace, rel_path="diagnostics/unverified-outputs.json",
-                    kind="job_recovery_manifest", data=json.dumps(recovery, sort_keys=True), media_type="application/json",
+                prepared_recovery = self.artifacts.stage_bytes(
+                    namespace=namespace,
+                    rel_path="diagnostics/unverified-outputs.json",
+                    kind="job_recovery_manifest",
+                    data=json.dumps(recovery, sort_keys=True),
+                    media_type="application/json",
                     provenance={"job_id": job_id, "validation": "UNVERIFIED"},
                     run_id=row["run_id"], path_id=row["path_id"], task_id=row["task_id"], job_id=job_id,
-                    actor=self.actor, origin="BACKEND")
-                record["kept"] = {"staging_ref": row["staging_ref"], "recovery_manifest_ref": receipt.artifact_ref}
-                if failure:
-                    failure["recovery_manifest_ref"] = receipt.artifact_ref
-            if outcome.get("readonly_guard") is not None:
-                record["readonly_guard"] = outcome["readonly_guard"]
-            if outcome.get("network") is not None:
-                record["network"] = outcome["network"]     # the route the tool was given, as checked
-            never_started = self._side_effect(outcome) == "NONE"
-            # ``charged``: whether the job's hold was settled against its budget (True) or
-            # returned whole (False). The ledger says the same: the reservation is SETTLED or
-            # RELEASED. ``charge`` is the sentence for a reader.
-            record["charged"] = not never_started
-            record["charge"] = ("nothing: the tool never started, so the hold is returned" if never_started
-                                else "what the runner measured")
-            now = clock.now_iso()
-            self._end(
-                txn, current, to_state,
-                reason=(failure or {}).get("summary") or f"runner result: {result}",
-                extra_updates={"exit_code": exit_code, "outcome_json": record,
-                               "measured_json": measured, "finished_at": now, "observed_at": now,
-                               "side_effect_status": self._side_effect(outcome), **identity},
-                payload={"result": result, "failure_class": (failure or {}).get("failure_class"),
-                         "outputs": [item["artifact_ref"] for item in published],
-                         "measured": measured},
-            )
-            if row["reservation_ref"]:
-                try:
-                    if never_started:
-                        # One rule for every job whose tool never started, whoever refused it
-                        # (lead's ruling, 2026-11-12T21:24Z): nothing is charged. Charged a
-                        # submission, a wait for the device used up the one submission a
-                        # path's allotment holds per step; waits are bounded per path instead.
-                        _budgets().release(txn, row["reservation_ref"], actor=self.actor,
-                                           reason=f"job {job_id} never started ({result}): nothing is charged")
-                    else:
-                        _budgets().settle(txn, row["reservation_ref"], actor=self.actor,
-                                          actual=self._actual(outcome, resources))
-                except GxError as exc:  # the ledger refused; the job's own record still says what ran
-                    store.append_event(
-                        txn, kind="job.budget_settle_failed", actor=self.actor, run_id=row["run_id"],
-                        subject_kind="job", subject_id=job_id, evidence_level="EXECUTION_OBSERVED",
-                        payload={"error": exc.to_payload()},
+                    actor=self.actor, origin="BACKEND",
+                )
+                all_prepared.append(prepared_recovery)
+
+            with store.transaction(
+                self.conn, transaction_owner="JobService", operation="settle", run_id=row["run_id"],
+            ) as txn:
+                current = txn.execute("SELECT * FROM jobs WHERE job_id=?", (job_id,)).fetchone()
+                if current["status"] in TERMINAL:
+                    return  # another process settled it between our observation and this lock
+                identity: dict[str, Any] = {}
+                if not current["runner_pid"] and outcome.get("runner_pid"):
+                    # The submitter died after the runner started and before it wrote that down.
+                    identity = {"runner_pid": outcome.get("runner_pid"),
+                                "runner_started": outcome.get("runner_started"),
+                                "scheduler_ref": f"runner:{outcome.get('runner_pid')}:"
+                                                 f"{outcome.get('runner_started')}"}
+                    if not current["submitted_at"]:
+                        identity["submitted_at"] = clock.now_iso()
+                if current["status"] == SUBMITTING:
+                    store.transition(
+                        txn, machine=MACHINE, subject_id=job_id, to_state=SUBMITTED, actor=self.actor,
+                        bump=False, evidence_level="EXECUTION_OBSERVED",
+                        reason="found again from the runner's own record", extra_updates=identity,
                     )
+                    identity = {}
+                if to_state == CANCELLED and current["status"] not in (CANCEL_REQUESTED, OUTCOME_UNKNOWN):
+                    # (OUTCOME_UNKNOWN may go to CANCELLED directly; it has no CANCEL_REQUESTED edge.)
+                    store.transition(txn, machine=MACHINE, subject_id=job_id, to_state=CANCEL_REQUESTED,
+                                     actor=self.actor, bump=False, evidence_level="EXECUTION_OBSERVED",
+                                     reason="the runner reports a cancel that this row had not recorded")
+                if to_state == SUCCEEDED and current["status"] == QUEUED:
+                    # The row last saw the runner waiting for the GPU lease; since then the job got
+                    # the lease, ran and ended. The machine has no arrow from QUEUED to SUCCEEDED,
+                    # and without this step no look could ever settle such a job (it is the
+                    # ordinary case when looks are far apart). The run the outcome proves is
+                    # recorded first.
+                    store.transition(txn, machine=MACHINE, subject_id=job_id, to_state=RUNNING,
+                                     actor=self.actor, bump=False, evidence_level="EXECUTION_OBSERVED",
+                                     reason="the runner's outcome shows the tool ran after this row last saw it queued")
+                published: list[dict[str, Any]] = []
+                published_by_name: dict[str, dict[str, Any]] = {}
+                if to_state == SUCCEEDED:
+                    for item, prep in prepared_raw:
+                        artifact = self.artifacts.install_prepared(prep)
+                        entry = {"output_name": item["name"], "artifact_ref": artifact.artifact_ref,
+                                 "kind": item["artifact_kind"], "sha256": artifact.sha256,
+                                 "bytes": artifact.bytes, "validated": False,
+                                 "runner_sha256": runner_hashes.get(item["name"])}
+                        published.append(entry)
+                        published_by_name[item["name"]] = entry
+                    for name, kind, prep in prepared_docs:
+                        artifact = self.artifacts.install_prepared(prep)
+                        entry = {"output_name": name, "artifact_ref": artifact.artifact_ref,
+                                 "kind": kind, "sha256": artifact.sha256, "bytes": artifact.bytes,
+                                 "validated": validated.get(name, False)}
+                        published.append(entry)
+                        published_by_name[f"{name}.json"] = entry
+                        published_by_name[name] = entry
+                    from ..p0.v62_outputs import bind_published
+                    bind_published(admission, published)
+                for name, prep_log in prepared_logs:
+                    artifact = self.artifacts.install_prepared(prep_log)
+                    published.append({"output_name": name, "artifact_ref": artifact.artifact_ref,
+                                      "kind": f"job_{name}", "sha256": artifact.sha256,
+                                      "bytes": artifact.bytes, "validated": False})
+
+                sci_receipt_meta = None
+                if prepared_sci_receipt is not None and sci_receipt_doc is not None and row["run_id"]:
+                    sci_art = self.artifacts.install_prepared(prepared_sci_receipt)
+                    from ..p0 import consumption_gate
+                    cap_ver = str(intent.get("capability_version") or f"{row['capability_id']}@{row['capability_version']}")
+                    consumption_gate.record_receipt_and_eligibility(
+                        txn,
+                        run_id=row["run_id"],
+                        job_id=job_id,
+                        capability=cap_ver,
+                        receipt_artifact_ref=sci_art.artifact_ref,
+                        receipt_sha256=sci_art.sha256,
+                        receipt_doc=sci_receipt_doc,
+                        published_by_name=published_by_name,
+                    )
+                    sci_receipt_meta = {
+                        "artifact_ref": sci_art.artifact_ref,
+                        "sha256": sci_art.sha256,
+                        "bytes": sci_art.bytes,
+                        "overall_scientific_verdict": sci_receipt_doc.get("overall_scientific_verdict"),
+                        "schema_valid": bool((sci_receipt_doc.get("schema_validation") or {}).get("valid", True)),
+                    }
+
+                record = {
+                    "result": result, "reason": outcome.get("reason"), "started": started,
+                    "exit_code": exit_code, "signal": outcome.get("signal"), "failure": failure,
+                    "outputs": published, "adapter": adapter_record,
+                    "runner": {key: outcome.get(key) for key in
+                               ("runner_pid", "runner_started", "tool_pid", "tool_started",
+                                "started_at", "finished_at", "timeout_seconds", "wall_seconds",
+                                "group_leftover_ended", "orphans", "files_truncated") if key in outcome},
+                    "gpu": outcome.get("gpu"),
+                }
+                if sci_receipt_meta is not None:
+                    record["sci_verification_receipt"] = sci_receipt_meta
+                if prepared_recovery is not None:
+                    receipt = self.artifacts.install_prepared(prepared_recovery)
+                    record["kept"] = {"staging_ref": row["staging_ref"], "recovery_manifest_ref": receipt.artifact_ref}
+                    if failure:
+                        failure["recovery_manifest_ref"] = receipt.artifact_ref
+                if outcome.get("readonly_guard") is not None:
+                    record["readonly_guard"] = outcome["readonly_guard"]
+                if outcome.get("network") is not None:
+                    record["network"] = outcome["network"]     # the route the tool was given, as checked
+                never_started = self._side_effect(outcome) == "NONE"
+                # ``charged``: whether the job's hold was settled against its budget (True) or
+                # returned whole (False). The ledger says the same: the reservation is SETTLED or
+                # RELEASED. ``charge`` is the sentence for a reader.
+                record["charged"] = not never_started
+                record["charge"] = ("nothing: the tool never started, so the hold is returned" if never_started
+                                    else "what the runner measured")
+                now = clock.now_iso()
+                self._end(
+                    txn, current, to_state,
+                    reason=(failure or {}).get("summary") or f"runner result: {result}",
+                    extra_updates={"exit_code": exit_code, "outcome_json": record,
+                                   "measured_json": measured, "finished_at": now, "observed_at": now,
+                                   "side_effect_status": self._side_effect(outcome), **identity},
+                    payload={"result": result, "failure_class": (failure or {}).get("failure_class"),
+                             "outputs": [item["artifact_ref"] for item in published],
+                             "measured": measured},
+                )
+                if row["reservation_ref"]:
+                    try:
+                        if never_started:
+                            # One rule for every job whose tool never started, whoever refused it
+                            # (lead's ruling, 2026-11-12T21:24Z): nothing is charged. Charged a
+                            # submission, a wait for the device used up the one submission a
+                            # path's allotment holds per step; waits are bounded per path instead.
+                            _budgets().release(txn, row["reservation_ref"], actor=self.actor,
+                                               reason=f"job {job_id} never started ({result}): nothing is charged")
+                        else:
+                            _budgets().settle(txn, row["reservation_ref"], actor=self.actor,
+                                              actual=self._actual(outcome, resources))
+                    except GxError as exc:  # the ledger refused; the job's own record still says what ran
+                        store.append_event(
+                            txn, kind="job.budget_settle_failed", actor=self.actor, run_id=row["run_id"],
+                            subject_kind="job", subject_id=job_id, evidence_level="EXECUTION_OBSERVED",
+                            payload={"error": exc.to_payload()},
+                        )
+        finally:
+            self.artifacts.cleanup_prepared(all_prepared)
         # Only now, with the terminal state committed and the outputs published by copy.
         if not recovery:
             retained.remove_staging(storage.store_dir(self.conn), row)
@@ -2264,18 +2399,18 @@ class JobService:
 
     def _publish_copy(self, namespace: str, rel_path: str, kind: str, source: Path,
                       common: Mapping[str, Any], output_name: str):
-        """Publish a copy of a staged file, so the staging directory stays whole until the
-        terminal state has committed."""
-        scratch = self.artifacts.staging_dir(namespace)
+        """Publish a copy of a staged file strictly outside an active SQLite write transaction."""
+        if self.conn.in_transaction:
+            raise RuntimeError("_publish_copy must never copy/hash staging inside a SQLite write transaction")
+        prep = self.artifacts.stage_file(
+            namespace=namespace, rel_path=rel_path, kind=kind, source_path=source,
+            provenance={"output_name": output_name, "job_id": common["job_id"]}, **common,
+        )
         try:
-            copy = scratch / source.name
-            shutil.copyfile(source, copy)
-            return self.artifacts.publish(
-                namespace=namespace, rel_path=rel_path, kind=kind, staged_path=copy,
-                provenance={"output_name": output_name, "job_id": common["job_id"]}, **common,
-            )
+            with store.transaction(self.conn):
+                return self.artifacts.install_prepared(prep)
         finally:
-            shutil.rmtree(scratch, ignore_errors=True)
+            self.artifacts.cleanup_prepared([prep])
 
     def _namespace(self, row: sqlite3.Row) -> str:
         if row["path_id"]:

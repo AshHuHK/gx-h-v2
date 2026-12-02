@@ -427,6 +427,18 @@
     {
       "path": "org.gx.knowledge.macrocycle-design-playbook/2.0.0",
       "sha256": "3c1eaf4712a57dbd82af81c5347b26c05bc87f7900abae2deaf3933f4bccb259"
+    },
+    {
+      "path": "org.gx.model-apnovo/1.2.0",
+      "sha256": "c86ff9834466a57bfaf2b3e67cfa9b1a8d778cb62348ce3cd1f270b9ab62d7b6"
+    },
+    {
+      "path": "org.gx.macrocycle-stage1-filter/1.4.0",
+      "sha256": "3b32c5c79d82c77965c60ac9b8bcdff1819eb2d52785d749c2f29596e25b55ba"
+    },
+    {
+      "path": "org.gx.eval-cards.macrocycle/1.1.0",
+      "sha256": "d68272566a4d4b4f5a3a56379120acd11de057a19b1cbcfa5a1f3206641fa1c2"
     }
   ],
   "packages": [
@@ -695,11 +707,18 @@
       "org.gx.macrocycle-stage1-filter@1.3.0": [
         "macrocycle-stage1-filter@5"
       ],
+      "org.gx.macrocycle-stage1-filter@1.4.0": [
+        "macrocycle-stage1-filter@6"
+      ],
       "org.gx.eval-cards.macrocycle@1.0.0": [
         "eval-macrocycle-profile-freeze@1",
         "eval-macrocycle-af2-cyclic-refold@1",
         "eval-macrocycle-orthogonal-consensus@1",
         "eval-macrocycle-interface-developability@1"
+      ],
+      "org.gx.eval-cards.macrocycle@1.1.0": [
+        "eval-macrocycle-orthogonal-consensus@2",
+        "eval-macrocycle-interface-developability@2"
       ]
     },
     "enzyme_mining": {
@@ -829,6 +848,9 @@
       "org.gx.model-apnovo@1.1.0": [
         "apnovo-motif-scaffold@2"
       ],
+      "org.gx.model-apnovo@1.2.0": [
+        "apnovo-motif-scaffold@3"
+      ],
       "org.gx.model-bindcraft@1.1.0": [
         "bindcraft-binder-campaign@2"
       ],
@@ -857,6 +879,9 @@
       "org.gx.eval-cards.macrocycle@1.0.0": [
         "eval-macrocycle-profile-freeze@1",
         "eval-protein-binder-standard@1"
+      ],
+      "org.gx.eval-cards.macrocycle@1.1.0": [
+        "eval-protein-binder-standard@2"
       ]
     }
   },

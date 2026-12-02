@@ -1,0 +1,28 @@
+{
+  "id": "org.gx.model-apnovo",
+  "version": "1.2.0",
+  "api_version": "1.0",
+  "kind": "bundle",
+  "entrypoint": "plugin:register",
+  "gx_compat": ">=3.0,<4.0",
+  "dependencies": [],
+  "labels": {
+    "gx_capability_collections": "protein_design",
+    "gx_capability_tags": "enzyme_active_site_scaffold,motif_scaffolding,enzyme_design,protein_design,de_novo_backbone_generation",
+    "gx_capability_tags_zh": "酶活性位点支架,基序支架化,酶设计,蛋白设计,从头主链生成",
+    "gx_science_io": "gx.target_spec/1 + structure -> gx.candidate_cohort/1"
+  },
+  "extensions": [
+    {
+      "id": "apnovo-motif-scaffold",
+      "contract": "capability",
+      "version": "3.0"
+    },
+    {
+      "id": "apnovo-motif-scaffold-binding",
+      "contract": "goal_method",
+      "version": "3.0"
+    }
+  ],
+  "description": "Upgraded AP.Novo catalytic-motif scaffolding (@3): verifies residue mapping, identifying sidechain atoms, segment layout_ok, and 3D catalytic motif geometry directly on the predicted output structure (*.cif) via gx_struct_math instead of reading the upstream *_motif.cif ground truth."
+}

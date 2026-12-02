@@ -1,0 +1,698 @@
+"""Tetrahedral signed chiral volume V, specified-endpoint cyclic closure,
+decoupled intra-ring / cross-interface clashes, clash-filtered hotspots, and
+fixed-receptor sequence conservation.
+
+Pure stdlib math; zero gx_core imports.
+"""
+from __future__ import annotations
+
+import math
+from typing import Any, Mapping, Sequence
+
+from .kabsch import Vec3, _vec_cross, _vec_dot, _vec_norm, _vec_sub
+from .parser import (
+    ALL_AA_3TO1,
+    D_AA_3TO1,
+    L_AA_3TO1,
+    AtomRecord,
+    ChainRecord,
+    ParsedStructure,
+    ResidueRecord,
+    StructConnRecord,
+)
+
+
+def _dist(a: Vec3, b: Vec3) -> float:
+    return math.sqrt((a[0] - b[0]) ** 2 + (a[1] - b[1]) ** 2 + (a[2] - b[2]) ** 2)
+
+
+def _angle_deg(a: Vec3, b: Vec3, c: Vec3) -> float | None:
+    ba = _vec_sub(a, b)
+    bc = _vec_sub(c, b)
+    na = _vec_norm(ba)
+    nc = _vec_norm(bc)
+    if na < 1e-9 or nc < 1e-9:
+        return None
+    cos_val = max(-1.0, min(1.0, _vec_dot(ba, bc) / (na * nc)))
+    return math.degrees(math.acos(cos_val))
+
+
+def signed_tetrahedral_volume(
+    n_coord: Vec3,
+    ca_coord: Vec3,
+    c_coord: Vec3,
+    cb_coord: Vec3,
+) -> float:
+    """Compute signed tetrahedral volume factor V = [(N - CA) x (C - CA)] . (CB - CA) (A^3).
+
+    Invariant under rigid translations and proper rotations (det(R) = +1);
+    inverts sign under mirror reflection / stereochemical inversion (L <-> D).
+    Standard L-amino acids give V > 0 (~ +2.0 to +2.7 A^3);
+    D-amino acids give V < 0 (~ -2.0 to -2.7 A^3).
+    """
+    v_n = _vec_sub(n_coord, ca_coord)
+    v_c = _vec_sub(c_coord, ca_coord)
+    v_cb = _vec_sub(cb_coord, ca_coord)
+    return _vec_dot(_vec_cross(v_n, v_c), v_cb)
+
+
+def check_chirality(
+    pred_chain: ChainRecord,
+    *,
+    ref_chain: ChainRecord | None = None,
+    declared_chiralities: Sequence[str | None] | None = None,
+    min_abs_volume: float = 0.5,
+) -> dict[str, Any]:
+    """Audit chiral centers via signed tetrahedral volume V against reference coordinates
+    or declared chirality signs.
+
+    Flags:
+    - `chiral_inversion_count`: residues whose observed V sign disagrees with reference or declared sign.
+    - `proxy_residue_substitution_count`: residues where reference had a D-amino-acid comp_id
+      (e.g. DAR/DPR/DGN/DGL) and prediction replaced it with an L-amino-acid comp_id (ARG/PRO/GLN/GLU).
+    - `verdict`: 'CONTRADICTED' if any inversion is detected; 'UNASSESSED' if 0 chiral centers
+      could be evaluated; 'PASS' otherwise.
+    """
+    per_residue: list[dict[str, Any]] = []
+    evaluated = 0
+    inversions = 0
+    missing_cb = 0
+    near_planar = 0
+    proxy_subs = 0
+
+    for idx, res in enumerate(pred_chain.residues):
+        ref_res = ref_chain.residues[idx] if (ref_chain is not None and idx < ref_chain.length) else None
+        decl = (
+            declared_chiralities[idx]
+            if (declared_chiralities is not None and idx < len(declared_chiralities))
+            else None
+        )
+        # Detect D->L comp_id proxy substitution vs reference
+        proxy_sub = False
+        if ref_res is not None:
+            ref_comp = ref_res.comp_id.upper()
+            pred_comp = res.comp_id.upper()
+            if ref_comp in D_AA_3TO1 and pred_comp in L_AA_3TO1:
+                proxy_sub = True
+                proxy_subs += 1
+
+        # Skip achiral Gly unless reference had a non-Gly chiral residue
+        if res.comp_id.upper() == "GLY" and (ref_res is None or ref_res.comp_id.upper() == "GLY") and decl in (None, "ACHIRAL", "G"):
+            per_residue.append({
+                "index": idx + 1,
+                "auth_seq_id": res.auth_seq_id,
+                "comp_id": res.comp_id,
+                "status": "ACHIRAL_GLY",
+                "observed_V": None,
+                "expected_sign": None,
+            })
+            continue
+
+        an = res.atoms.get("N")
+        aca = res.atoms.get("CA")
+        ac = res.atoms.get("C")
+        acb = res.atoms.get("CB")
+
+        # Determine expected sign from reference coordinates first, then declared chirality, then comp_id
+        expected_sign: int | None = None
+        expected_source: str | None = None
+        ref_v: float | None = None
+        if ref_res is not None:
+            rn, rca, rc, rcb = (
+                ref_res.atoms.get("N"),
+                ref_res.atoms.get("CA"),
+                ref_res.atoms.get("C"),
+                ref_res.atoms.get("CB"),
+            )
+            if rn and rca and rc and rcb:
+                ref_v = signed_tetrahedral_volume(rn.coord, rca.coord, rc.coord, rcb.coord)
+                if abs(ref_v) >= min_abs_volume:
+                    expected_sign = 1 if ref_v > 0 else -1
+                    expected_source = "reference_coordinates"
+        if expected_sign is None and decl is not None:
+            d_up = str(decl).strip().upper()
+            if d_up in ("L", "+", "+1", "1"):
+                expected_sign = 1
+                expected_source = "declared_chirality"
+            elif d_up in ("D", "-", "-1"):
+                expected_sign = -1
+                expected_source = "declared_chirality"
+        if expected_sign is None:
+            if ref_res is not None and ref_res.declared_chirality in ("L", "D"):
+                expected_sign = 1 if ref_res.declared_chirality == "L" else -1
+                expected_source = "reference_comp_id"
+            elif res.declared_chirality in ("L", "D"):
+                expected_sign = 1 if res.declared_chirality == "L" else -1
+                expected_source = "predicted_comp_id"
+
+        if not (an and aca and ac and acb):
+            missing_cb += 1
+            per_residue.append({
+                "index": idx + 1,
+                "auth_seq_id": res.auth_seq_id,
+                "comp_id": res.comp_id,
+                "ref_comp_id": ref_res.comp_id if ref_res else None,
+                "status": "MISSING_CHIRAL_ATOMS",
+                "observed_V": None,
+                "reference_V": round(ref_v, 4) if ref_v is not None else None,
+                "expected_sign": expected_sign,
+                "expected_source": expected_source,
+                "proxy_substitution": proxy_sub,
+            })
+            continue
+
+        obs_v = signed_tetrahedral_volume(an.coord, aca.coord, ac.coord, acb.coord)
+        obs_sign = 1 if obs_v > 0 else (-1 if obs_v < 0 else 0)
+        if abs(obs_v) < min_abs_volume:
+            near_planar += 1
+            inversions += 1
+            evaluated += 1
+            per_residue.append({
+                "index": idx + 1,
+                "auth_seq_id": res.auth_seq_id,
+                "comp_id": res.comp_id,
+                "ref_comp_id": ref_res.comp_id if ref_res else None,
+                "status": "NEAR_PLANAR_DISTORTED",
+                "observed_V": round(obs_v, 4),
+                "reference_V": round(ref_v, 4) if ref_v is not None else None,
+                "expected_sign": expected_sign,
+                "observed_sign": obs_sign,
+                "expected_source": expected_source,
+                "proxy_substitution": proxy_sub,
+            })
+            continue
+
+        if expected_sign is None:
+            per_residue.append({
+                "index": idx + 1,
+                "auth_seq_id": res.auth_seq_id,
+                "comp_id": res.comp_id,
+                "status": "OBSERVED_NO_EXPECTED_SIGN",
+                "observed_V": round(obs_v, 4),
+                "observed_sign": obs_sign,
+            })
+            continue
+
+        evaluated += 1
+        matched = (obs_sign == expected_sign)
+        if not matched:
+            inversions += 1
+        per_residue.append({
+            "index": idx + 1,
+            "auth_seq_id": res.auth_seq_id,
+            "comp_id": res.comp_id,
+            "ref_comp_id": ref_res.comp_id if ref_res else None,
+            "status": "MATCH" if matched else "INVERTED",
+            "observed_V": round(obs_v, 4),
+            "reference_V": round(ref_v, 4) if ref_v is not None else None,
+            "expected_sign": expected_sign,
+            "observed_sign": obs_sign,
+            "expected_source": expected_source,
+            "proxy_substitution": proxy_sub,
+        })
+
+    if inversions > 0:
+        verdict = "CONTRADICTED"
+    elif evaluated == 0:
+        verdict = "UNASSESSED"
+    else:
+        verdict = "PASS"
+
+    return {
+        "verdict": verdict,
+        "evaluated_centers": evaluated,
+        "inverted_centers": inversions,
+        "near_planar_centers": near_planar,
+        "missing_cb_centers": missing_cb,
+        "proxy_residue_substitution_count": proxy_subs,
+        "per_residue": per_residue,
+    }
+
+
+def _conn_matches_pair(
+    conn: StructConnRecord,
+    chain: ChainRecord,
+    res_a: ResidueRecord,
+    atom_a: str,
+    res_b: ResidueRecord,
+    atom_b: str,
+) -> bool:
+    chain_ids = {chain.chain_id, chain.label_asym_id}
+
+    def side_matches(
+        c_auth_asym: str,
+        c_label_asym: str,
+        c_auth_seq: int | None,
+        c_label_seq: int | None,
+        c_atom: str,
+        res: ResidueRecord,
+        atom_name: str,
+    ) -> bool:
+        if c_atom.upper() != atom_name.upper():
+            return False
+        if not ({c_auth_asym, c_label_asym} & chain_ids):
+            return False
+        seq_ok = (
+            (c_auth_seq is not None and c_auth_seq == res.auth_seq_id)
+            or (c_label_seq is not None and c_label_seq == res.label_seq_id)
+        )
+        return seq_ok
+
+    fwd = side_matches(
+        conn.ptnr1_auth_asym_id, conn.ptnr1_label_asym_id,
+        conn.ptnr1_auth_seq_id, conn.ptnr1_label_seq_id, conn.ptnr1_atom_id,
+        res_a, atom_a,
+    ) and side_matches(
+        conn.ptnr2_auth_asym_id, conn.ptnr2_label_asym_id,
+        conn.ptnr2_auth_seq_id, conn.ptnr2_label_seq_id, conn.ptnr2_atom_id,
+        res_b, atom_b,
+    )
+    rev = side_matches(
+        conn.ptnr1_auth_asym_id, conn.ptnr1_label_asym_id,
+        conn.ptnr1_auth_seq_id, conn.ptnr1_label_seq_id, conn.ptnr1_atom_id,
+        res_b, atom_b,
+    ) and side_matches(
+        conn.ptnr2_auth_asym_id, conn.ptnr2_label_asym_id,
+        conn.ptnr2_auth_seq_id, conn.ptnr2_label_seq_id, conn.ptnr2_atom_id,
+        res_a, atom_a,
+    )
+    return fwd or rev
+
+
+def check_specified_closure(
+    struct: ParsedStructure,
+    ligand_chain_id: str,
+    *,
+    chemistry: str = "head_to_tail_amide",
+    endpoint_a: Mapping[str, Any] | None = None,
+    endpoint_b: Mapping[str, Any] | None = None,
+    bond_range_angstrom: tuple[float, float] | None = None,
+    require_struct_conn: bool = True,
+) -> dict[str, Any]:
+    """Verify cyclic closure strictly on the declared closing atom pair.
+
+    Checks:
+    1. Exact Euclidean distance on the specified endpoint atom pair.
+    2. Matching `_struct_conn` (or PDB LINK/SSBOND/CONECT) for that exact atom pair.
+    3. Residual terminal atom check (e.g. C-terminal `OXT` on head-to-tail amide).
+    4. Amide closing angles (`CA-C-N`, `C-N-CA`) for head-to-tail amide.
+    """
+    chain = struct.chain(ligand_chain_id)
+    if chain is None or chain.length < 2:
+        return {
+            "chemistry": chemistry,
+            "verdict": "UNASSESSED",
+            "reason": f"Missing or too-short ligand chain {ligand_chain_id!r}",
+            "bond_length_angstrom": None,
+            "bond_length_in_range": False,
+            "matching_struct_conn_count": 0,
+            "residual_oxt_present": False,
+        }
+
+    chem = (chemistry or "head_to_tail_amide").strip().lower()
+    if chem == "linear":
+        return {
+            "chemistry": "linear",
+            "verdict": "NOT_APPLICABLE_LINEAR",
+            "bond_length_angstrom": None,
+            "bond_length_in_range": True,
+            "matching_struct_conn_count": 0,
+            "residual_oxt_present": any(r.has_oxt for r in chain.residues),
+        }
+
+    def resolve_endpoint(spec: Mapping[str, Any], default_res: ResidueRecord, default_atom: str) -> tuple[ResidueRecord | None, str]:
+        atom_name = str(spec.get("atom") or default_atom).strip()
+        if "index" in spec and spec["index"] is not None:
+            idx = int(spec["index"])
+            if 0 <= idx < chain.length:
+                return chain.residues[idx], atom_name
+            return None, atom_name
+        if "res_index_1based" in spec and spec["res_index_1based"] is not None:
+            idx = int(spec["res_index_1based"]) - 1
+            if 0 <= idx < chain.length:
+                return chain.residues[idx], atom_name
+            return None, atom_name
+        if "auth_seq_id" in spec and spec["auth_seq_id"] is not None:
+            return chain.by_auth_seq().get(int(spec["auth_seq_id"])), atom_name
+        if "label_seq_id" in spec and spec["label_seq_id"] is not None:
+            return chain.by_label_seq().get(int(spec["label_seq_id"])), atom_name
+        return default_res, atom_name
+
+    # Resolve endpoints strictly according to declared chemistry
+    if endpoint_a is not None and endpoint_b is not None:
+        res_a, atom_a_name = resolve_endpoint(endpoint_a, chain.residues[-1], "C")
+        res_b, atom_b_name = resolve_endpoint(endpoint_b, chain.residues[0], "N")
+        default_range = (1.28, 1.38) if chem in ("head_to_tail_amide", "lactam") else (1.90, 2.20)
+    elif chem == "head_to_tail_amide":
+        res_a, atom_a_name = chain.residues[-1], "C"
+        res_b, atom_b_name = chain.residues[0], "N"
+        default_range = (1.28, 1.38)
+    elif chem == "disulfide":
+        cys_res = [r for r in chain.residues if r.comp_id.upper() in ("CYS", "DCY")]
+        if len(cys_res) != 2:
+            return {
+                "chemistry": chem,
+                "verdict": "UNASSESSED",
+                "reason": (
+                    f"Disulfide closure requires explicit endpoint pair when Cys count != 2 "
+                    f"(found {len(cys_res)} Cys residues)"
+                ),
+                "bond_length_angstrom": None,
+                "bond_length_in_range": False,
+                "matching_struct_conn_count": 0,
+                "residual_oxt_present": False,
+            }
+        res_a, atom_a_name = cys_res[0], "SG"
+        res_b, atom_b_name = cys_res[1], "SG"
+        default_range = (1.90, 2.20)
+    elif chem in ("lactam", "isopeptide"):
+        return {
+            "chemistry": chem,
+            "verdict": "UNASSESSED",
+            "reason": f"Chemistry {chem!r} requires explicit endpoint_a and endpoint_b atom specification",
+            "bond_length_angstrom": None,
+            "bond_length_in_range": False,
+            "matching_struct_conn_count": 0,
+            "residual_oxt_present": False,
+        }
+    else:
+        res_a, atom_a_name = chain.residues[-1], "C"
+        res_b, atom_b_name = chain.residues[0], "N"
+        default_range = (1.28, 1.38)
+
+    lo, hi = bond_range_angstrom if bond_range_angstrom is not None else default_range
+    if res_a is None or res_b is None:
+        return {
+            "chemistry": chem,
+            "verdict": "UNASSESSED",
+            "reason": "Declared closure endpoint residue not found in ligand chain",
+            "bond_length_angstrom": None,
+            "bond_length_in_range": False,
+            "matching_struct_conn_count": 0,
+            "residual_oxt_present": False,
+        }
+
+    aa = res_a.atoms.get(atom_a_name)
+    ab = res_b.atoms.get(atom_b_name)
+    if aa is None or ab is None:
+        return {
+            "chemistry": chem,
+            "verdict": "UNASSESSED",
+            "reason": (
+                f"Missing closure endpoint coordinate(s): "
+                f"{res_a.comp_id}:{res_a.auth_seq_id}.{atom_a_name}({aa is not None}), "
+                f"{res_b.comp_id}:{res_b.auth_seq_id}.{atom_b_name}({ab is not None})"
+            ),
+            "endpoint_a": {"auth_seq_id": res_a.auth_seq_id, "comp_id": res_a.comp_id, "atom": atom_a_name},
+            "endpoint_b": {"auth_seq_id": res_b.auth_seq_id, "comp_id": res_b.comp_id, "atom": atom_b_name},
+            "bond_length_angstrom": None,
+            "bond_length_in_range": False,
+            "matching_struct_conn_count": 0,
+            "residual_oxt_present": bool(res_a.has_oxt),
+        }
+
+    bond_len = _dist(aa.coord, ab.coord)
+    in_range = (lo <= bond_len <= hi)
+
+    matching_conns = [
+        c for c in struct.struct_conns
+        if _conn_matches_pair(c, chain, res_a, atom_a_name, res_b, atom_b_name)
+    ]
+    conn_ok = (len(matching_conns) > 0) if require_struct_conn else True
+    residual_oxt = bool(chem == "head_to_tail_amide" and res_a.has_oxt)
+
+    angles: dict[str, float | None] = {}
+    if chem == "head_to_tail_amide":
+        ca_last = res_a.atoms.get("CA")
+        ca_first = res_b.atoms.get("CA")
+        angles["ca_c_n_deg"] = _angle_deg(ca_last.coord, aa.coord, ab.coord) if ca_last else None
+        angles["c_n_ca_deg"] = _angle_deg(aa.coord, ab.coord, ca_first.coord) if ca_first else None
+
+    if in_range and conn_ok and not residual_oxt:
+        verdict = "PASS"
+    else:
+        verdict = "FAIL"
+
+    return {
+        "chemistry": chem,
+        "verdict": verdict,
+        "endpoint_a": {"auth_seq_id": res_a.auth_seq_id, "comp_id": res_a.comp_id, "atom": atom_a_name},
+        "endpoint_b": {"auth_seq_id": res_b.auth_seq_id, "comp_id": res_b.comp_id, "atom": atom_b_name},
+        "bond_length_angstrom": round(bond_len, 5),
+        "accepted_range_angstrom": [lo, hi],
+        "bond_length_in_range": in_range,
+        "matching_struct_conn_count": len(matching_conns),
+        "struct_conn_required": require_struct_conn,
+        "struct_conn_ok": conn_ok,
+        "residual_oxt_present": residual_oxt,
+        "angles": angles,
+    }
+
+
+def check_clashes_and_hotspots(
+    struct: ParsedStructure,
+    *,
+    ligand_chain_id: str,
+    receptor_chain_id: str | None = None,
+    hotspots: Sequence[Mapping[str, Any]] | None = None,
+    clash_cutoff_angstrom: float = 2.0,
+    hotspot_contact_cutoff_angstrom: float = 4.0,
+    min_hotspot_hits: int | None = None,
+    crosswalk: Sequence[Mapping[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """Decoupled intra-ring clash, cross-interface severe clash (< 2.0 A), and
+    clash-filtered hotspot contact (< 4.0 A excluding < 2.0 A interpenetration).
+
+    When the ligand has non-Gly residues whose sidechain heavy atoms are all unplaced
+    at (0,0,0) (`valid_sidechain_atom_fraction == 0.0`), backbone-only clashes are still
+    reported for backbone downstream while `all_atom_clash_status` is `UNASSESSED`.
+    """
+    lig = struct.chain(ligand_chain_id)
+    if lig is None:
+        raise ValueError(f"Ligand chain {ligand_chain_id!r} not found")
+
+    # 1) Intra-ring clashes (separated by >= 2 sequence positions, ignoring closing bond pair 0 <-> L-1)
+    n_lig = lig.length
+    intra_all_atom: list[dict[str, Any]] = []
+    intra_backbone_only: list[dict[str, Any]] = []
+
+    for i in range(n_lig):
+        ri = lig.residues[i]
+        hi_atoms = ri.heavy_atoms(include_backbone=True, include_sidechain=True)
+        for j in range(i + 2, n_lig):
+            # Skip ring-closure neighbors (first and last residue for head-to-tail macrocycle)
+            if i == 0 and j == n_lig - 1:
+                continue
+            rj = lig.residues[j]
+            hj_atoms = rj.heavy_atoms(include_backbone=True, include_sidechain=True)
+            for a in hi_atoms:
+                for b in hj_atoms:
+                    d = _dist(a.coord, b.coord)
+                    if d < clash_cutoff_angstrom:
+                        rec = {
+                            "res_a": f"{ri.auth_asym_id}:{ri.auth_seq_id}:{ri.comp_id}.{a.atom_name}",
+                            "res_b": f"{rj.auth_asym_id}:{rj.auth_seq_id}:{rj.comp_id}.{b.atom_name}",
+                            "distance_angstrom": round(d, 4),
+                            "backbone_only": bool(a.is_backbone and b.is_backbone),
+                        }
+                        intra_all_atom.append(rec)
+                        if a.is_backbone and b.is_backbone:
+                            intra_backbone_only.append(rec)
+
+    all_atom_assessable = lig.all_atom_assessable
+    if not all_atom_assessable:
+        all_atom_clash_status = "UNASSESSED"
+    elif intra_all_atom:
+        all_atom_clash_status = "FAIL"
+    else:
+        all_atom_clash_status = "PASS"
+
+    backbone_clash_status = "FAIL" if intra_backbone_only else "PASS"
+
+    # 2) Cross-interface severe clashes (< clash_cutoff_angstrom)
+    cross_clashes: list[dict[str, Any]] = []
+    clashing_receptor_auth_seqs: set[int] = set()
+    clashing_receptor_label_seqs: set[int] = set()
+    rec = struct.chain(receptor_chain_id) if receptor_chain_id else None
+
+    if rec is not None:
+        lig_all_heavy: list[tuple[ResidueRecord, AtomRecord]] = [
+            (r, a) for r in lig.residues for a in r.heavy_atoms(include_backbone=True, include_sidechain=True)
+        ]
+        for rr in rec.residues:
+            r_heavy = rr.heavy_atoms(include_backbone=True, include_sidechain=True)
+            for ra in r_heavy:
+                for lr, la in lig_all_heavy:
+                    d = _dist(ra.coord, la.coord)
+                    if d < clash_cutoff_angstrom:
+                        cross_clashes.append({
+                            "receptor_chain": rr.auth_asym_id,
+                            "receptor_auth_seq_id": rr.auth_seq_id,
+                            "receptor_label_seq_id": rr.label_seq_id,
+                            "receptor_comp_id": rr.comp_id,
+                            "receptor_atom": ra.atom_name,
+                            "ligand_chain": lr.auth_asym_id,
+                            "ligand_auth_seq_id": lr.auth_seq_id,
+                            "ligand_comp_id": lr.comp_id,
+                            "ligand_atom": la.atom_name,
+                            "distance_angstrom": round(d, 4),
+                        })
+                        clashing_receptor_auth_seqs.add(rr.auth_seq_id)
+                        clashing_receptor_label_seqs.add(rr.label_seq_id)
+
+    # 3) Clash-filtered hotspot hits (< 4.0 A AND NOT clashing < 2.0 A)
+    hotspot_details: list[dict[str, Any]] = []
+    raw_hits = 0
+    effective_hits = 0
+    clashing_hotspots: list[dict[str, Any]] = []
+
+    if rec is not None and hotspots:
+        by_auth = rec.by_auth_seq()
+        by_label = rec.by_label_seq()
+        # Build optional author->label crosswalk lookup
+        auth_to_label: dict[int, int] = {}
+        if crosswalk:
+            for row in crosswalk:
+                anum = row.get("auth_seq_id", row.get("author_number"))
+                lnum = row.get("label_seq_id", row.get("label_number"))
+                if anum is not None and lnum is not None:
+                    auth_to_label[int(anum)] = int(lnum)
+
+        lig_heavy = [a for r in lig.residues for a in r.heavy_atoms(include_backbone=True, include_sidechain=True)]
+
+        for hs in hotspots:
+            hs_num = hs.get("number", hs.get("auth_seq_id", hs.get("residue_number")))
+            if hs_num is None:
+                continue
+            hs_num_i = int(hs_num)
+            expected_res = str(hs.get("expected_residue") or hs.get("comp_id") or "").upper()
+            rr = by_auth.get(hs_num_i)
+            # If receptor in predicted file was renumbered to 1..N (label numbering), fall back via crosswalk
+            if rr is None or (expected_res and rr.comp_id.upper() != expected_res and rr.one_letter != expected_res):
+                mapped_label = auth_to_label.get(hs_num_i)
+                if mapped_label is not None and mapped_label in by_label:
+                    cand = by_label[mapped_label]
+                    if not expected_res or cand.comp_id.upper() == expected_res or cand.one_letter == expected_res:
+                        rr = cand
+            if rr is None:
+                hotspot_details.append({
+                    "declared_number": hs_num_i,
+                    "expected_residue": expected_res or None,
+                    "resolved": False,
+                    "min_distance_angstrom": None,
+                    "raw_hit": False,
+                    "severe_clash": False,
+                    "effective_hit": False,
+                })
+                continue
+
+            min_d = float("inf")
+            has_valid_non_clashing_contact = False
+            has_severe_clash = False
+            for ra in rr.heavy_atoms(include_backbone=True, include_sidechain=True):
+                for la in lig_heavy:
+                    d = _dist(ra.coord, la.coord)
+                    if d < min_d:
+                        min_d = d
+                    if d < clash_cutoff_angstrom:
+                        has_severe_clash = True
+                    elif d < hotspot_contact_cutoff_angstrom:
+                        has_valid_non_clashing_contact = True
+
+            raw_hit = (min_d < hotspot_contact_cutoff_angstrom)
+            # Strict decoupling: a hotspot with severe interpenetration (< 2.0 A) MUST NOT count as a valid hotspot hit
+            eff_hit = bool(raw_hit and not has_severe_clash and has_valid_non_clashing_contact)
+            if raw_hit:
+                raw_hits += 1
+            if eff_hit:
+                effective_hits += 1
+            entry = {
+                "declared_number": hs_num_i,
+                "resolved_auth_seq_id": rr.auth_seq_id,
+                "resolved_label_seq_id": rr.label_seq_id,
+                "comp_id": rr.comp_id,
+                "expected_residue": expected_res or None,
+                "resolved": True,
+                "min_distance_angstrom": round(min_d, 4) if math.isfinite(min_d) else None,
+                "raw_hit": raw_hit,
+                "severe_clash": has_severe_clash,
+                "effective_hit": eff_hit,
+            }
+            hotspot_details.append(entry)
+            if has_severe_clash:
+                clashing_hotspots.append(entry)
+
+    hotspot_verdict: str
+    if not hotspots or rec is None:
+        hotspot_verdict = "UNASSESSED"
+    elif min_hotspot_hits is None:
+        hotspot_verdict = "OBSERVED_NO_THRESHOLD"
+    elif effective_hits >= int(min_hotspot_hits):
+        hotspot_verdict = "MET"
+    else:
+        hotspot_verdict = "UNMET"
+
+    return {
+        "clash_cutoff_angstrom": clash_cutoff_angstrom,
+        "hotspot_contact_cutoff_angstrom": hotspot_contact_cutoff_angstrom,
+        "valid_backbone_fraction": lig.valid_backbone_fraction,
+        "valid_sidechain_atom_fraction": lig.valid_sidechain_atom_fraction,
+        "origin_unplaced_sidechain_atoms": lig.origin_unplaced_sidechain_atoms,
+        "all_atom_assessable": all_atom_assessable,
+        "intra_ring_clash_count": len(intra_all_atom),
+        "intra_ring_backbone_clash_count": len(intra_backbone_only),
+        "intra_ring_clashes": intra_all_atom[:50],
+        "all_atom_clash_status": all_atom_clash_status,
+        "backbone_clash_status": backbone_clash_status,
+        "cross_interface_severe_clash_count": len(cross_clashes),
+        "cross_interface_severe_clashes": cross_clashes[:50],
+        "raw_hotspot_hits": raw_hits,
+        "effective_hotspot_hits": effective_hits,
+        "clashing_hotspot_count": len(clashing_hotspots),
+        "clashing_hotspots": clashing_hotspots,
+        "min_hotspot_hits": min_hotspot_hits,
+        "hotspot_verdict": hotspot_verdict,
+        "hotspot_details": hotspot_details,
+    }
+
+
+def check_receptor_conservation(
+    observed_chain: ChainRecord,
+    *,
+    expected_sequence: str | None = None,
+    reference_chain: ChainRecord | None = None,
+) -> dict[str, Any]:
+    """Verify full-length fixed-receptor residue conservation position by position."""
+    ref_seq = expected_sequence if expected_sequence else (reference_chain.sequence if reference_chain else None)
+    if not ref_seq:
+        return {
+            "status": "UNASSESSED",
+            "conserved": None,
+            "mutation_count": None,
+            "reference_length": 0,
+            "observed_length": observed_chain.length,
+            "mutations": [],
+        }
+
+    obs_seq = observed_chain.sequence
+    mutations: list[dict[str, Any]] = []
+    min_len = min(len(ref_seq), len(obs_seq))
+    for i in range(min_len):
+        if ref_seq[i] != obs_seq[i]:
+            mutations.append({
+                "index_1based": i + 1,
+                "auth_seq_id": observed_chain.residues[i].auth_seq_id,
+                "expected": ref_seq[i],
+                "observed": obs_seq[i],
+            })
+    length_diff = abs(len(ref_seq) - len(obs_seq))
+    total_diffs = len(mutations) + length_diff
+    return {
+        "status": "CONSERVED" if total_diffs == 0 else "MUTATED",
+        "conserved": total_diffs == 0,
+        "mutation_count": len(mutations),
+        "length_difference": length_diff,
+        "reference_length": len(ref_seq),
+        "observed_length": len(obs_seq),
+        "mutations": mutations[:100],
+    }

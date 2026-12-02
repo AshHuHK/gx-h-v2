@@ -34,6 +34,7 @@ RESOLUTION_SOURCES = (
     "verified_default_route",
     "fallback_verified_binding",
     "site_unique_default",
+    "quarantined_unverified_refused",
 )
 
 _ROUTING_SEMANTIC_ACTS_ON_KEYS = ("fixed_receptor", "evaluated_entity", "designed_entity")
@@ -190,50 +191,128 @@ def resolve_with_receipt(
         }
         return prior_ver, [], None, receipt
 
-    # 2b. Only a single authorized version exists
+    # 2b. Check formal routing / quarantine policy BEFORE single-version short-circuit!
+    # Guardrail #1: ONLY explicitly quarantined or compatibility-unverified versions are blocked;
+    # normal signed single-version plugins pass straight through with zero extra config.
+    fam = (
+        routing_config(routing_overrides).get("families", {}).get(requested_cap)
+        if (formal_on and not historical)
+        else None
+    )
+    quarantined: set[str] = set()
+    quarantined_reasons: dict[str, list[str]] = {}
+    if isinstance(fam, dict):
+        for qv in fam.get("quarantined_versions") or ():
+            if isinstance(qv, str) and qv:
+                quarantined.add(qv)
+        if isinstance(fam.get("quarantined_reasons"), dict):
+            for k, v in fam["quarantined_reasons"].items():
+                if isinstance(v, list):
+                    quarantined_reasons[str(k)] = [str(x) for x in v]
+        if fam.get("compatibility_confirmed") is False:
+            cand_new = fam.get("candidate_newer_version")
+            if isinstance(cand_new, str) and cand_new:
+                quarantined.add(cand_new)
+
+    unquarantined = [m for m in matches if m not in quarantined]
+
+    def _quarantine_refusal_receipt(blocked_versions: list[str]) -> dict[str, Any]:
+        reasons: list[str] = []
+        for bv in blocked_versions:
+            reasons.extend(quarantined_reasons.get(bv, []))
+        if not reasons and isinstance(fam, dict):
+            reasons.extend(str(x) for x in (fam.get("gaps") or ()))
+        if not reasons:
+            reasons.append(f"unverified_or_quarantined_versions:{','.join(blocked_versions)}")
+        return {
+            "requested_capability": requested_cap,
+            "resolved_capability": None,
+            "resolution_source": "quarantined_unverified_refused",
+            "gap_report": {
+                "rejected_candidate_versions": blocked_versions,
+                "compatibility_confirmed": False,
+                "summary": (
+                    (fam.get("verification_summary") if isinstance(fam, dict) else None)
+                    or f"No verified default version available for {requested_cap}; visible version(s) {blocked_versions} failed compatibility verification."
+                ),
+                "gaps": reasons,
+            },
+        }
+
+    # If every visible version in scope is quarantined/unverified, refuse instead of short-circuiting!
+    if formal_on and not historical and matches and not unquarantined:
+        return None, [], "no_verified_default_version", _quarantine_refusal_receipt(matches)
+
+    # 2b-single. Only a single authorized version exists (and it is NOT quarantined)
     if len(matches) == 1:
+        source = "historical_replay_pin" if historical else "single_authorized_version"
+        if isinstance(fam, dict) and bool(fam.get("compatibility_confirmed")):
+            vdef = fam.get("verified_default_version") or fam.get("candidate_newer_version")
+            if matches[0] == vdef:
+                source = "verified_default_route"
         receipt = {
             "requested_capability": requested_cap,
             "resolved_capability": matches[0],
-            "resolution_source": "historical_replay_pin" if historical else "single_authorized_version",
+            "resolution_source": source,
         }
         return matches[0], [], None, receipt
 
     # 2c. Formal version routing table (when flag is ON and NOT historical replay)
-    if formal_on and not historical:
-        fam = routing_config(routing_overrides).get("families", {}).get(requested_cap)
-        if isinstance(fam, dict):
-            confirmed = bool(fam.get("compatibility_confirmed"))
-            if confirmed:
-                target_ver = fam.get("verified_default_version") or fam.get("candidate_newer_version")
-                if isinstance(target_ver, str) and target_ver in eligible:
-                    receipt = {
-                        "requested_capability": requested_cap,
-                        "resolved_capability": target_ver,
-                        "resolution_source": "verified_default_route",
-                    }
-                    return target_ver, [], None, receipt
-            else:
-                fallback_ver = fam.get("verified_default_version")
-                if isinstance(fallback_ver, str) and fallback_ver in eligible:
-                    receipt = {
-                        "requested_capability": requested_cap,
-                        "resolved_capability": fallback_ver,
-                        "resolution_source": "fallback_verified_binding",
-                        "gap_report": {
-                            "candidate_newer_version": fam.get("candidate_newer_version"),
-                            "compatibility_confirmed": False,
-                            "summary": fam.get("verification_summary") or "",
-                            "gaps": list(fam.get("gaps") or ()),
-                        },
-                    }
-                    return fallback_ver, [], None, receipt
+    if formal_on and not historical and isinstance(fam, dict):
+        confirmed = bool(fam.get("compatibility_confirmed"))
+        if confirmed:
+            target_ver = fam.get("verified_default_version") or fam.get("candidate_newer_version")
+            if isinstance(target_ver, str) and target_ver in unquarantined:
+                receipt = {
+                    "requested_capability": requested_cap,
+                    "resolved_capability": target_ver,
+                    "resolution_source": "verified_default_route",
+                }
+                return target_ver, [], None, receipt
+            # Scope does not include newest verified default (e.g. only legacy @4 + quarantined @5):
+            # fall back honestly to legacy_verified_version with gap report for quarantined version(s).
+            legacy_ver = fam.get("legacy_verified_version")
+            if isinstance(legacy_ver, str) and legacy_ver in unquarantined:
+                blocked = [m for m in matches if m in quarantined]
+                gap_list: list[str] = []
+                for bv in blocked:
+                    gap_list.extend(quarantined_reasons.get(bv, []))
+                if not gap_list:
+                    gap_list = list(fam.get("gaps") or ())
+                receipt = {
+                    "requested_capability": requested_cap,
+                    "resolved_capability": legacy_ver,
+                    "resolution_source": "fallback_verified_binding",
+                    "gap_report": {
+                        "candidate_newer_version": blocked[0] if blocked else fam.get("candidate_newer_version"),
+                        "compatibility_confirmed": False,
+                        "summary": fam.get("verification_summary") or "",
+                        "gaps": gap_list,
+                    },
+                }
+                return legacy_ver, [], None, receipt
+        else:
+            fallback_ver = fam.get("verified_default_version") or fam.get("legacy_verified_version")
+            if isinstance(fallback_ver, str) and fallback_ver in unquarantined:
+                receipt = {
+                    "requested_capability": requested_cap,
+                    "resolved_capability": fallback_ver,
+                    "resolution_source": "fallback_verified_binding",
+                    "gap_report": {
+                        "candidate_newer_version": fam.get("candidate_newer_version"),
+                        "compatibility_confirmed": False,
+                        "summary": fam.get("verification_summary") or "",
+                        "gaps": list(fam.get("gaps") or ()),
+                    },
+                }
+                return fallback_ver, [], None, receipt
 
-    # 2d. Fallback to existing site unique default
+    # 2d. Fallback to existing site unique default (excluding quarantined versions when formal_on)
     from . import atomic_select
 
+    candidate_pool = unquarantined if (formal_on and not historical) else matches
     site_versions = atomic_select._site_access_default_versions().get(requested_cap, set())
-    site_matches = sorted(m for m in matches if m in site_versions)
+    site_matches = sorted(m for m in candidate_pool if m in site_versions)
     if len(site_matches) == 1:
         receipt = {
             "requested_capability": requested_cap,
@@ -242,7 +321,7 @@ def resolve_with_receipt(
         }
         return site_matches[0], [], None, receipt
 
-    return None, matches, "selection_required", None
+    return None, candidate_pool, "selection_required", None
 
 
 def record_routing_receipt(
@@ -804,5 +883,101 @@ def verify_stage1_v5_layered(
             "plugin_body_proved_fixed_receptor_check": plugin_blocked_neg,
             "compatibility_confirmed": compatibility_confirmed,
             "recommended_default_route": recommended_default,
+            "gaps": gaps,
+        }
+
+
+def verify_stage1_v6_layered() -> dict[str, Any]:
+    """Run layered fixed-receptor & parity verification of `macrocycle-stage1-filter@6` (`1.4.0`)."""
+    plugin_dir = config.HARNESS_ROOT / "plugins" / "installed" / "org.gx.macrocycle-stage1-filter" / "1.4.0"
+    script_path = plugin_dir / "job-scripts" / "stage1_filter_v6.py"
+    manifest_path = plugin_dir / "methods" / "macrocycle-stage1-filter.json"
+    controls_dir = config.HARNESS_ROOT / "var" / "science-data" / "cyclic-closure-controls"
+    m6 = json.loads(manifest_path.read_text(encoding="utf-8"))["manifest"]
+    cards_by_cap = {c["capability_version"]: c for c in catalog_index.installed_methods()}
+    card6 = cards_by_cap.get("macrocycle-stage1-filter@6", {})
+
+    with tempfile.TemporaryDirectory(prefix="gx-stage1-v6-verify-") as td:
+        work = Path(td)
+        fx = _build_synthetic_fixed_receptor_fixture(work)
+
+        def _run_v6(struct_path: Path, out_subdir: Path) -> dict[str, Any]:
+            out_subdir.mkdir(parents=True, exist_ok=True)
+            cmd = [
+                sys.executable, "-I", "-B", str(script_path),
+                "--structure", str(struct_path),
+                "--target-spec", str(fx["target_spec_path"]),
+                "--parent-cohort", str(fx["target_spec_path"]),
+                "--controls", str(controls_dir),
+                "--binder-chain=",
+                "--parent-member-id=",
+                f"--bond-min-angstrom={m6['parameter_defaults']['bond_min_angstrom']}",
+                f"--bond-max-angstrom={m6['parameter_defaults']['bond_max_angstrom']}",
+                "--require-struct-conn", str(m6["parameter_defaults"]["require_struct_conn"]),
+                "--min-clash-angstrom", str(m6["parameter_defaults"]["min_clash_angstrom"]),
+                f"--forbidden-clearance-angstrom={m6['parameter_defaults']['forbidden_clearance_angstrom']}",
+                "--out", str(out_subdir),
+            ]
+            proc = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
+            cohort_file = out_subdir / "candidate-cohort.json"
+            verdict = None
+            mut_count = None
+            if cohort_file.is_file():
+                doc = json.loads(cohort_file.read_text(encoding="utf-8"))
+                cands = doc.get("candidates") or []
+                if cands:
+                    verdict = (cands[0].get("verdicts") or {}).get("overall_verdict")
+                    mut_count = (cands[0].get("raw_measurements") or {}).get("receptor_mutation_count")
+            return {
+                "exit_code": proc.returncode,
+                "overall_verdict": verdict,
+                "receptor_mutation_count": mut_count,
+                "passing_cif_written": (out_subdir / "passing-candidate.cif").is_file(),
+                "stderr_excerpt": (proc.stderr or "").strip()[:240],
+            }
+
+        pos_run = _run_v6(fx["positive_path"], work / "out_pos")
+        neg_run = _run_v6(fx["negative_path"], work / "out_neg")
+        positive_ok = (
+            pos_run["exit_code"] == 0
+            and pos_run["overall_verdict"] == "PROMOTABLE"
+            and pos_run["passing_cif_written"] is True
+        )
+        plugin_blocked_neg = (
+            neg_run["overall_verdict"] in ("CONTRADICTED", "REJECTED")
+            and neg_run["passing_cif_written"] is False
+            and (neg_run["receptor_mutation_count"] or 0) > 0
+        )
+
+        gaps: list[str] = []
+        if not positive_ok:
+            gaps.append(f"positive_case_failed: {pos_run}")
+        if not plugin_blocked_neg:
+            gaps.append(f"plugin_body_did_not_block_receptor_rewrite: {neg_run}")
+        if m6["parameter_defaults"].get("require_struct_conn") != "true":
+            gaps.append("require_struct_conn_default_not_true")
+        if not m6.get("required_data"):
+            gaps.append("self_calibration_controls_absent")
+        if (card6.get("acts_on") or {}).get("fixed_receptor") is not True:
+            gaps.append(f"acts_on_missing_fixed_receptor_true: {card6.get('acts_on')}")
+
+        compatibility_confirmed = bool(positive_ok and plugin_blocked_neg and not gaps)
+        return {
+            "schema": "gx.capability_compatibility_verification/1",
+            "capability_family": "macrocycle-stage1-filter",
+            "candidate_version": "macrocycle-stage1-filter@6",
+            "existing_verified_binding": "macrocycle-stage1-filter@4",
+            "positive_case_passed": positive_ok,
+            "plugin_body_check": {
+                "positive_result": pos_run,
+                "negative_result": neg_run,
+                "blocked_negative": plugin_blocked_neg,
+            },
+            "actual_blocker": "plugin_body" if plugin_blocked_neg else "neither",
+            "plugin_body_proved_fixed_receptor_check": plugin_blocked_neg,
+            "compatibility_confirmed": compatibility_confirmed,
+            "recommended_default_route": (
+                "macrocycle-stage1-filter@6" if compatibility_confirmed else "macrocycle-stage1-filter@4"
+            ),
             "gaps": gaps,
         }

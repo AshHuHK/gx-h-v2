@@ -1,0 +1,163 @@
+"""Public API and registered formal geometry operators for `gx_struct_math`."""
+from __future__ import annotations
+
+from typing import Any, Callable, Mapping
+
+from .geometry import (
+    check_chirality,
+    check_clashes_and_hotspots,
+    check_receptor_conservation,
+    check_specified_closure,
+    signed_tetrahedral_volume,
+)
+from .kabsch import (
+    apply_rigid_transform,
+    direct_rmsd,
+    kabsch_align_proper,
+    mat3_det,
+    receptor_aligned_ligand_rmsd,
+)
+from .lineage import (
+    append_lineage_chain,
+    check_orthogonality,
+    extract_lineage_chain,
+    generator_families_in_lineage,
+    infer_architecture_family,
+)
+from .parser import (
+    ALL_AA_3TO1,
+    BACKBONE_ATOMS,
+    D_AA_3TO1,
+    L_AA_3TO1,
+    AtomRecord,
+    ChainRecord,
+    ParsedStructure,
+    ResidueRecord,
+    StructConnRecord,
+    parse_mmcif_text,
+    parse_pdb_text,
+    parse_structure_file,
+    parse_structure_text,
+)
+
+OPERATOR_VERSION = "gx_struct_math/1.0.0"
+
+
+def _op_receptor_aligned_ligand_rmsd(
+    input_path: str,
+    reference_path: str,
+    params: Mapping[str, Any],
+) -> dict[str, Any]:
+    s_ref = parse_structure_file(reference_path)
+    s_inp = parse_structure_file(input_path)
+    return receptor_aligned_ligand_rmsd(
+        s_ref,
+        s_inp,
+        receptor_chain_a=str(params.get("receptor_chain_ref") or params.get("receptor_chain") or "A"),
+        receptor_chain_b=str(params.get("receptor_chain_pred") or params.get("receptor_chain") or "A"),
+        ligand_chain_a=str(params.get("ligand_chain_ref") or params.get("ligand_chain") or "B"),
+        ligand_chain_b=str(params.get("ligand_chain_pred") or params.get("ligand_chain") or "B"),
+        crosswalk=params.get("crosswalk"),
+        ligand_atoms=tuple(params.get("ligand_atoms") or ("CA",)),
+        require_identical_ligand_sequence=bool(params.get("require_identical_ligand_sequence", True)),
+    )
+
+
+def _op_chirality_audit(
+    input_path: str,
+    reference_path: str | None,
+    params: Mapping[str, Any],
+) -> dict[str, Any]:
+    s_inp = parse_structure_file(input_path)
+    lig_ch = s_inp.chain(str(params.get("ligand_chain") or "B"))
+    if lig_ch is None:
+        raise ValueError(f"Ligand chain {params.get('ligand_chain')!r} not found")
+    ref_ch = None
+    if reference_path:
+        s_ref = parse_structure_file(reference_path)
+        ref_ch = s_ref.chain(str(params.get("ligand_chain_ref") or params.get("ligand_chain") or "B"))
+    return check_chirality(
+        lig_ch,
+        ref_chain=ref_ch,
+        declared_chiralities=params.get("declared_chiralities"),
+    )
+
+
+def _op_specified_closure(
+    input_path: str,
+    reference_path: str | None,
+    params: Mapping[str, Any],
+) -> dict[str, Any]:
+    del reference_path
+    s_inp = parse_structure_file(input_path)
+    rng = params.get("bond_range_angstrom")
+    bond_range = (float(rng[0]), float(rng[1])) if isinstance(rng, (list, tuple)) and len(rng) == 2 else None
+    return check_specified_closure(
+        s_inp,
+        str(params.get("ligand_chain") or "B"),
+        chemistry=str(params.get("chemistry") or "head_to_tail_amide"),
+        endpoint_a=params.get("endpoint_a"),
+        endpoint_b=params.get("endpoint_b"),
+        bond_range_angstrom=bond_range,
+        require_struct_conn=bool(params.get("require_struct_conn", True)),
+    )
+
+
+def _op_clashes_and_hotspots(
+    input_path: str,
+    reference_path: str | None,
+    params: Mapping[str, Any],
+) -> dict[str, Any]:
+    del reference_path
+    s_inp = parse_structure_file(input_path)
+    return check_clashes_and_hotspots(
+        s_inp,
+        ligand_chain_id=str(params.get("ligand_chain") or "B"),
+        receptor_chain_id=params.get("receptor_chain"),
+        hotspots=params.get("hotspots"),
+        clash_cutoff_angstrom=float(params.get("clash_cutoff_angstrom", 2.0)),
+        hotspot_contact_cutoff_angstrom=float(params.get("hotspot_contact_cutoff_angstrom", 4.0)),
+        min_hotspot_hits=params.get("min_hotspot_hits"),
+        crosswalk=params.get("crosswalk"),
+    )
+
+
+REGISTERED_OPERATORS: dict[str, Callable[..., dict[str, Any]]] = {
+    "receptor_aligned_ligand_rmsd": _op_receptor_aligned_ligand_rmsd,
+    "chirality_audit": _op_chirality_audit,
+    "specified_closure": _op_specified_closure,
+    "clashes_and_hotspots": _op_clashes_and_hotspots,
+}
+
+__all__ = [
+    "OPERATOR_VERSION",
+    "REGISTERED_OPERATORS",
+    "ALL_AA_3TO1",
+    "BACKBONE_ATOMS",
+    "D_AA_3TO1",
+    "L_AA_3TO1",
+    "AtomRecord",
+    "ChainRecord",
+    "ParsedStructure",
+    "ResidueRecord",
+    "StructConnRecord",
+    "parse_mmcif_text",
+    "parse_pdb_text",
+    "parse_structure_file",
+    "parse_structure_text",
+    "apply_rigid_transform",
+    "direct_rmsd",
+    "kabsch_align_proper",
+    "mat3_det",
+    "receptor_aligned_ligand_rmsd",
+    "signed_tetrahedral_volume",
+    "check_chirality",
+    "check_specified_closure",
+    "check_clashes_and_hotspots",
+    "check_receptor_conservation",
+    "infer_architecture_family",
+    "extract_lineage_chain",
+    "append_lineage_chain",
+    "generator_families_in_lineage",
+    "check_orthogonality",
+]

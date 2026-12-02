@@ -573,6 +573,16 @@ def _probe_fields(conn, run_id, snapshot, ops, allowed, local, *, scope_info=Non
                     f"Method {cap} was explicitly disabled and cannot be auto-selected",
                     details={"reason": "capability_disabled", "capability": cap},
                 )
+            elif refusal == "no_verified_default_version":
+                gap_report = receipt.get("gap_report") if isinstance(receipt, dict) else {}
+                raise ScopeDenied(
+                    f"No verified default version is available for {cap}; visible version(s) failed admission verification",
+                    details={
+                        "reason": "no_verified_default_version",
+                        "capability": cap,
+                        "gap_report": gap_report,
+                    },
+                )
             else:
                 raise ScopeDenied("Capability is outside the assigned method catalog", details={"capability": cap})
         else:

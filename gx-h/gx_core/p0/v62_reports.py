@@ -698,7 +698,9 @@ def submit_report(conn, **call):
                         parts.append(ns)
                 draft_text = "\n".join(parts).strip()
                 if draft_text:
-                    ev_table = evidence_audit_closeout.build_evidence_table(conn, run_id)
+                    ev_table = evidence_audit_closeout.build_evidence_table(
+                        conn, run_id, through_event=receipt.get("event_id")
+                    )
                     evidence_audit_closeout.trigger_async_closeout_audit(
                         conn,
                         run_id,

@@ -1,0 +1,147 @@
+{
+  "entry_script": "job-scripts/apnovo_scaffold_v3.py",
+  "manifest": {
+    "capability_id": "apnovo-motif-scaffold",
+    "version": "3",
+    "kind": "SCIENTIFIC_TOOL",
+    "env_id": "alphaprotein_novo",
+    "entry": {
+      "argv_template": [
+        "{env.python}",
+        "-I",
+        "-B",
+        "{entry_script}",
+        "--structure",
+        "{in.structure}",
+        "--target-spec",
+        "{in.target_spec}",
+        "--source-tree",
+        "{data.0}",
+        "--weights",
+        "{data.1}",
+        "--num-designs",
+        "{param.num_designs}",
+        "--num-sampling-steps",
+        "{param.num_sampling_steps}",
+        "--seed-start",
+        "{param.seed_start}",
+        "--seq-length-min",
+        "{param.seq_length_min}",
+        "--seq-length-max",
+        "{param.seq_length_max}",
+        "--out",
+        "{out.dir}"
+      ]
+    },
+    "parameter_defaults": {
+      "num_designs": 1,
+      "num_sampling_steps": 200,
+      "seed_start": 0,
+      "seq_length_min": 120,
+      "seq_length_max": 160
+    },
+    "method_card": {
+      "family": "enzyme_active_site_scaffold",
+      "objective": "Given a catalytic site as coordinates and a specification naming its residues, generate a protein scaffold around that site and verify catalytic residue identity, sidechain atoms, segment layout_ok, and 3D motif RMSD directly on the predicted output structure (*.cif) rather than reading the ground-truth *_motif.cif.",
+      "mechanism": "Drives upstream run_generator.py with is_author_naming=True and zstd-packed weights, then inspects each predicted output design_NNNN.cif directly via gx_struct_math: locates the catalytic residues directly in the predicted scaffold coordinates, verifies exact residue identities and identifying sidechain atoms, checks scaffold segment layout consistency (layout_consistent / layout_ok), and computes det(R)=+1 Kabsch 3D motif RMSD against the input catalytic site coordinates (or *_motif.cif solely as geometric reference, never as the verified subject). Any design whose predicted output structure fails identity, sidechain, layout, or 3D motif geometry verification is placed in rejected/motif_verification_failed and never promoted as a candidate.",
+      "estimator": "Direct predicted-structure verification via gx_struct_math: motif_landed (bool), verified_on='predicted_output_structure', layout_consistent (bool), motif_rmsd_angstrom, designs_generated, and motif_verified.",
+      "training_data_lineage": "Upstream released checkpoint held locally as a zstd-packed archive. Output Terms of Use headers are preserved.",
+      "applicable_domain": {
+        "catalytic_site": {
+          "accepts": "A catalytic site supplied as coordinates with a gx.target_spec/1 specifying design_constraints.catalytic_site.",
+          "randomness": {
+            "mode": "seeded",
+            "seed_parameter": "seed_start",
+            "why": "design n uses seed_start + n."
+          }
+        }
+      }
+    },
+    "source": {
+      "path": "{harness}/plugins/installed/org.gx.model-apnovo/1.2.0/job-scripts/apnovo_scaffold_v3.py",
+      "sha256": "312667a0df98469642b867b998382f8baa23a083115215f88d00fc7e188622f5"
+    },
+    "licence": "GX release source. AP.Novo is a runtime dependency used through its own entrypoint.",
+    "licence_basis": "AP.Novo (AlphaProtein Novo) is distributed by Google DeepMind under WEIGHTS_TERMS_OF_USE and OUTPUT_TERMS_OF_USE; headers are preserved.",
+    "resources": {
+      "cpu_threads": 4,
+      "wall_seconds": 1080,
+      "memory_mib": 32768,
+      "gpu": {
+        "scope": "generative_protein_design",
+        "memory_mib": 63488
+      }
+    },
+    "weights": [
+      {
+        "path": "{harness}/var/science-weights/apnovo/generator.bin.zst",
+        "sha256": "f023bed8d3222223f3e0f14db09bf802bbab35c077c582d0fee7904a38128928",
+        "bytes": 547140096,
+        "load_mode": "NATIVE_FORMAT",
+        "upstream_digest": "Observed on this host; streamed through zstandard.ZstdDecompressor."
+      }
+    ],
+    "required_data": [
+      "{harness}/var/science-code/apnovo",
+      "{harness}/var/science-weights/apnovo"
+    ],
+    "outputs": [
+      {
+        "name": "candidate-cohort.json",
+        "kind": "file:gx_candidate_cohort",
+        "required": true,
+        "nature": "model_prediction",
+        "source_roles": [
+          "structure",
+          "target_spec"
+        ],
+        "metric_specs": {
+          "designs_generated": {
+            "reader": "json/1",
+            "op": "integer/1",
+            "pointer": "/denominators/generated",
+            "unit": "1",
+            "places": 0,
+            "scope": {
+              "cohort": "/cohort_id",
+              "target": "/target_id",
+              "capability": "/produced_by/capability"
+            }
+          },
+          "motif_verified": {
+            "reader": "json/1",
+            "op": "integer/1",
+            "pointer": "/denominators/passed",
+            "unit": "1",
+            "places": 0,
+            "scope": {
+              "cohort": "/cohort_id",
+              "target": "/target_id",
+              "capability": "/produced_by/capability"
+            }
+          }
+        }
+      },
+      {
+        "name": "upstream-run.log",
+        "kind": "file:upstream_log",
+        "required": true,
+        "nature": "observed",
+        "source_roles": [
+          "structure"
+        ]
+      },
+      {
+        "name": "designs",
+        "kind": "dir",
+        "required": false,
+        "nature": "model_prediction",
+        "source_roles": [
+          "structure",
+          "target_spec"
+        ]
+      }
+    ],
+    "limitations": "Backbone scaffolding with a sampled sequence verified directly on predicted output coordinates (*.cif) via gx_struct_math; does not replace orthogonal refolding or activity assays."
+  }
+}

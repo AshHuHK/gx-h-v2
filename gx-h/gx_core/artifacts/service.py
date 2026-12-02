@@ -151,6 +151,29 @@ def _j(value: Any) -> str:
 
 
 @dataclass(frozen=True)
+class PreparedPublication:
+    """A fully staged, fsynced, SHA-256-hashed file ready for atomic install inside a short write tx."""
+    namespace: str
+    rel_path: str
+    kind: str
+    staged_path: Path
+    staging_dir: Path
+    target: Path
+    sha256: str
+    bytes: int
+    media_type: str | None
+    schema_ref: str | None = None
+    provenance: Mapping[str, Any] | None = None
+    run_id: str | None = None
+    path_id: str | None = None
+    task_id: str | None = None
+    job_id: str | None = None
+    actor: str = "backend"
+    origin: str | None = "BACKEND"
+    put_by: str | None = None
+
+
+@dataclass(frozen=True)
 class PublishedArtifact:
     artifact_ref: str
     namespace: str
@@ -525,6 +548,184 @@ class ArtifactService:
                     self.conn.rollback()
 
         store.on_transaction_end(self.conn, on_rollback=discard)
+
+    def stage_file(
+        self,
+        *,
+        namespace: str,
+        rel_path: str,
+        kind: str,
+        source_path: str | Path,
+        run_id: str | None = None,
+        path_id: str | None = None,
+        task_id: str | None = None,
+        job_id: str | None = None,
+        media_type: str | None = None,
+        schema_ref: str | None = None,
+        provenance: Mapping[str, Any] | None = None,
+        expected_sha256: str | None = None,
+        actor: str = "backend",
+        origin: str | None = "BACKEND",
+        put_by: str | None = None,
+    ) -> PreparedPublication:
+        """Finalize copy, SHA-256 hash, and fsync strictly OUTSIDE SQLite write transactions."""
+        if self.conn.in_transaction:
+            raise RuntimeError("Stage and hash files strictly before entering a SQLite write transaction")
+        if origin is not None:
+            contracts.require_label("artifact_origin", origin)
+        target = self.resolve_path(namespace, rel_path)
+        try:
+            parts = target.resolve().relative_to(self.root).parts
+        except ValueError as exc:
+            raise PathTraversalDenied("artifact target resolves outside its store") from exc
+        if len(parts) >= 4 and parts[1] == "deliveries" and re.fullmatch(r"[0-9a-f]{64}", parts[3]):
+            raise SchemaInvalid("a prepared delivery directory is immutable")
+        src = Path(source_path)
+        scratch = self.staging_dir(namespace)
+        staged = scratch / (src.name or Path(rel_path).name)
+        try:
+            shutil.copyfile(src, staged)
+            staged = self._require_staged(staged)
+            sha256 = ids.sha256_of_file(staged)
+            size = staged.stat().st_size
+            if expected_sha256 and expected_sha256 != sha256:
+                raise ArtifactHashMismatch(
+                    f"staged file hashes to {sha256[:16]}..., expected {expected_sha256[:16]}...",
+                    details={
+                        "namespace": namespace, "rel_path": rel_path,
+                        "observed_sha256": sha256, "expected_sha256": expected_sha256,
+                        "bytes": size,
+                    },
+                )
+            with staged.open("rb") as original:
+                os.fsync(original.fileno())
+            target.parent.mkdir(parents=True, exist_ok=True)
+            sync_directory_chain(target.parent.parent, self.base)
+        except Exception:
+            shutil.rmtree(scratch, ignore_errors=True)
+            raise
+        return PreparedPublication(
+            namespace=namespace, rel_path=rel_path, kind=kind, staged_path=staged,
+            staging_dir=scratch, target=target, sha256=sha256, bytes=size,
+            media_type=media_type, schema_ref=schema_ref, provenance=dict(provenance or {}),
+            run_id=run_id, path_id=path_id, task_id=task_id, job_id=job_id,
+            actor=actor, origin=origin, put_by=put_by,
+        )
+
+    def stage_bytes(
+        self,
+        *,
+        namespace: str,
+        rel_path: str,
+        kind: str,
+        data: bytes | str,
+        run_id: str | None = None,
+        path_id: str | None = None,
+        task_id: str | None = None,
+        job_id: str | None = None,
+        media_type: str | None = None,
+        schema_ref: str | None = None,
+        provenance: Mapping[str, Any] | None = None,
+        expected_sha256: str | None = None,
+        actor: str = "backend",
+        origin: str | None = "BACKEND",
+        put_by: str | None = None,
+    ) -> PreparedPublication:
+        """Write, SHA-256 hash, and fsync in-memory bytes strictly OUTSIDE SQLite write transactions."""
+        if self.conn.in_transaction:
+            raise RuntimeError("Stage and hash bytes strictly before entering a SQLite write transaction")
+        if origin is not None:
+            contracts.require_label("artifact_origin", origin)
+        target = self.resolve_path(namespace, rel_path)
+        try:
+            parts = target.resolve().relative_to(self.root).parts
+        except ValueError as exc:
+            raise PathTraversalDenied("artifact target resolves outside its store") from exc
+        if len(parts) >= 4 and parts[1] == "deliveries" and re.fullmatch(r"[0-9a-f]{64}", parts[3]):
+            raise SchemaInvalid("a prepared delivery directory is immutable")
+        payload = data.encode("utf-8") if isinstance(data, str) else bytes(data)
+        scratch = self.staging_dir(namespace)
+        staged = scratch / Path(rel_path).name
+        try:
+            with open(staged, "wb") as fh:
+                fh.write(payload)
+                fh.flush()
+                os.fsync(fh.fileno())
+            staged = self._require_staged(staged)
+            sha256 = hashlib.sha256(payload).hexdigest()
+            size = len(payload)
+            if expected_sha256 and expected_sha256 != sha256:
+                raise ArtifactHashMismatch(
+                    f"staged bytes hash to {sha256[:16]}..., expected {expected_sha256[:16]}...",
+                    details={
+                        "namespace": namespace, "rel_path": rel_path,
+                        "observed_sha256": sha256, "expected_sha256": expected_sha256,
+                        "bytes": size,
+                    },
+                )
+            target.parent.mkdir(parents=True, exist_ok=True)
+            sync_directory_chain(target.parent.parent, self.base)
+        except Exception:
+            shutil.rmtree(scratch, ignore_errors=True)
+            raise
+        return PreparedPublication(
+            namespace=namespace, rel_path=rel_path, kind=kind, staged_path=staged,
+            staging_dir=scratch, target=target, sha256=sha256, bytes=size,
+            media_type=media_type, schema_ref=schema_ref, provenance=dict(provenance or {}),
+            run_id=run_id, path_id=path_id, task_id=task_id, job_id=job_id,
+            actor=actor, origin=origin, put_by=put_by,
+        )
+
+    def install_prepared(self, prepared: PreparedPublication) -> PublishedArtifact:
+        """Atomically move an already staged & hashed publication into place inside an active write tx."""
+        if not self.conn.in_transaction:
+            raise RuntimeError("install_prepared requires an active SQLite write transaction")
+        existing = self.conn.execute(
+            "SELECT * FROM artifacts WHERE namespace=? AND rel_path=?",
+            (prepared.namespace, prepared.rel_path),
+        ).fetchone()
+        if existing is not None:
+            if existing["sha256"] != prepared.sha256:
+                raise SchemaInvalid(
+                    f"{prepared.namespace}/{prepared.rel_path} already has a different immutable hash"
+                )
+            if not prepared.target.is_file():
+                raise ArtifactNotFound(
+                    "the previously published file is missing",
+                    details={"artifact_ref": existing["artifact_ref"]},
+                )
+            prepared.staged_path.unlink(missing_ok=True)
+            return PublishedArtifact(
+                artifact_ref=existing["artifact_ref"], namespace=prepared.namespace,
+                rel_path=prepared.rel_path, kind=existing["kind"], sha256=prepared.sha256,
+                bytes=int(existing["bytes"]), media_type=existing["media_type"],
+                path=str(prepared.target), created_at=existing["created_at"], reused=True,
+            )
+        os.replace(prepared.staged_path, prepared.target)
+        sync_directory_chain(prepared.target.parent, prepared.target.parent)
+        published = PublishedArtifact(
+            artifact_ref=ids.new_id("artifact"), namespace=prepared.namespace,
+            rel_path=prepared.rel_path, kind=prepared.kind, sha256=prepared.sha256,
+            bytes=prepared.bytes, media_type=prepared.media_type,
+            path=str(prepared.target), created_at=clock.now_iso(),
+        )
+        try:
+            self.register_materialized(
+                published, run_id=prepared.run_id, path_id=prepared.path_id,
+                task_id=prepared.task_id, job_id=prepared.job_id,
+                schema_ref=prepared.schema_ref, provenance=prepared.provenance,
+                origin=prepared.origin, actor=prepared.actor, put_by=prepared.put_by,
+            )
+        except Exception:
+            prepared.target.unlink(missing_ok=True)
+            raise
+        self.discard_on_rollback(published)
+        return published
+
+    @staticmethod
+    def cleanup_prepared(prepared_items: Sequence[PreparedPublication]) -> None:
+        for item in prepared_items:
+            shutil.rmtree(item.staging_dir, ignore_errors=True)
 
     def publish_bytes(
         self,

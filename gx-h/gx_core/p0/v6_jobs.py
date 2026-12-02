@@ -32,7 +32,7 @@ from . import manifest as execution
 from . import harness_policy, module_methods, research_window, v6_method_context, v6_prospective, v62_evidence
 from ..plugins import goal as goal_plugins
 
-NODE_TERMINAL = {"SUCCEEDED", "FAILED", "CANCELLED", "REUSED", "BLOCKED"}
+NODE_TERMINAL = {"SUCCEEDED", "FAILED", "CANCELLED", "REUSED", "BLOCKED", "SKIPPED_UPSTREAM_EMPTY"}
 
 
 def _tx(conn, run_id, operation):
@@ -121,12 +121,23 @@ def validate_node(conn, run_id, spec, *, node_ids=(), limits=None, pending_bindi
                                            for out in available],
                 "correction": "Bind a declared file output by its exact name."})
     assets = storage.artifact_service(conn)
+    from . import consumption_gate
+    member_hint = (spec.get("parameters") or {}).get("parent_member_id")
     for ref in spec["inputs"]:
         if ref in producers:
             continue
         meta = assets.describe(ref)
         if meta["run_id"] != run_id or not assets.verify(ref)["ok"]:
             raise SchemaInvalid("Input is not an intact artifact in this Run")
+        # Path 3 hard-check: refuse direct artifact_id consumption of rejected or CONTRADICTED candidates
+        consumption_gate.check_artifact_consumable(
+            conn,
+            run_id,
+            ref,
+            consumer_capability=capability,
+            consumption_path="direct_artifact_ref",
+            member_id=member_hint,
+        )
     parameters = manifest.effective_parameters(method, spec["parameters"])
     provider = goal_plugins.method(conn, run_id, capability, module_binding=local)
     if provider and provider.validate:
@@ -320,6 +331,12 @@ def _dependencies(conn, node, spec, *, check_all=False):
             "SELECT status,result_ref,job_id FROM v6_nodes WHERE run_id=? AND node_id=?", (node["run_id"], ref)
         ).fetchone()
         if dep:
+            if dep["status"] == "SKIPPED_UPSTREAM_EMPTY":
+                from . import consumption_gate
+                raise consumption_gate.UpstreamEmptySkip(
+                    f"Upstream dependency {ref} settled as SKIPPED_UPSTREAM_EMPTY (0 eligible passing candidates)",
+                    details={"reason": "upstream_zero_eligible", "node": ref, "upstream_status": "SKIPPED_UPSTREAM_EMPTY"},
+                )
             if dep["status"] in {"FAILED", "CANCELLED", "BLOCKED"}:
                 details = {"node": ref}
                 if check_all and dep["status"] == "BLOCKED":
@@ -338,13 +355,27 @@ def _dependencies(conn, node, spec, *, check_all=False):
             resolved[ref] = dep
     if waiting:
         return None
+    from . import consumption_gate
+    consumer_cap = spec["capability"]
+    member_hint = (spec.get("parameters") or {}).get("parent_member_id")
     ports = _ports(spec)
     outputs = {}
     refs = []
     for index, ref in enumerate(spec["inputs"]):
         dep = resolved.get(ref)
         if index not in ports:
-            refs.append(dep["result_ref"] if dep else ref)
+            target_ref = dep["result_ref"] if dep else ref
+            if isinstance(target_ref, str) and target_ref.startswith("gxa_"):
+                consumption_gate.check_artifact_consumable(
+                    conn,
+                    node["run_id"],
+                    target_ref,
+                    consumer_capability=consumer_cap,
+                    consumption_path="default_result_ref" if dep else "direct_artifact_ref",
+                    member_id=member_hint,
+                    upstream_node_id=ref if dep else None,
+                )
+            refs.append(target_ref)
             continue
         if not dep or not dep["job_id"]:
             raise DependencyUnmet("Named input has no successful upstream Job", details={"node": ref})
@@ -361,7 +392,19 @@ def _dependencies(conn, node, spec, *, check_all=False):
                                   details={"node": ref, "consumer": node["node_id"], "input_index": index,
                                            "output": ports[index],
                                            "recorded_outputs": sorted(row["output_name"] for row in outputs[ref])})
-        refs.append(matching[0]["artifact_ref"])
+        chosen_ref = matching[0]["artifact_ref"]
+        # Path 1 hard-check: gate named output port (e.g. Stage-1@5 passing-candidate.cif on REJECTED branch)
+        consumption_gate.check_artifact_consumable(
+            conn,
+            node["run_id"],
+            chosen_ref,
+            consumer_capability=consumer_cap,
+            consumption_path="named_port",
+            member_id=member_hint,
+            upstream_node_id=ref,
+            output_name=ports[index],
+        )
+        refs.append(chosen_ref)
     return refs
 
 
@@ -563,6 +606,19 @@ def bind_inputs(conn, run_id, cap, method, refs, parameters, *, writable, module
         bound = dict(zip(_roles(method["manifest"], len(refs)), refs, strict=True))
     declared = method["manifest"]
     _forbid_derived_on_prediction_ports(conn, run_id, cap, declared, list(bound.keys()), list(bound.values()), {})
+    from . import consumption_gate
+    member_hint = params.get("parent_member_id") if isinstance(params, dict) else None
+    for role, ref in bound.items():
+        if isinstance(ref, str) and ref.startswith("gxa_"):
+            consumption_gate.check_artifact_consumable(
+                conn,
+                run_id,
+                ref,
+                consumer_capability=cap,
+                consumption_path="direct_artifact_ref",
+                member_id=member_hint,
+                output_name=role,
+            )
     domains = input_domain.declarations(declared["method_card"].get("applicable_domain"), declared.get("applicable_domain"))
     if domains:
         input_domain.require(domains, bound, input_domain.InputFacts(storage.artifact_service(conn), run_id), resolved=True)
@@ -1309,6 +1365,16 @@ def _run_node(conn, node, service, window):
             raise SchemaInvalid("Compiled attempt is incompatible with the currently installed method")
         if source["status"] == "RUNNING":
             return _subscribe(conn, node, source, spec, request, evidence)
+        # Path 4 hard-check: refuse job cache reuse when the cached result or input is ineligible/CONTRADICTED
+        from . import consumption_gate
+        consumption_gate.check_cache_reuse_consumable(
+            conn,
+            node["run_id"],
+            source_node=dict(source),
+            consumer_capability=spec["capability"],
+            input_refs=refs,
+            member_id=(spec.get("parameters") or {}).get("parent_member_id"),
+        )
         # Hash the original bytes outside a write transaction; adoption retains the original Job identity.
         proof = execution.read_manifest(conn, source["job_id"])
         confirmed_result_identity(conn, source["node_id"], proof, verify_inputs=True)
@@ -1481,8 +1547,18 @@ def advance(conn, run_id):
                 _record_wait(conn, fresh, error)
                 counts["waiting"] += 1
                 continue
-            status = "BLOCKED" if isinstance(error, DependencyUnmet) else "FAILED"
-            dependency = error.details if error.details.get("reason") in {"evidence_route_blocked", "capability_disabled"} else None
+            from . import consumption_gate
+            if isinstance(error, consumption_gate.UpstreamEmptySkip) or error.details.get("reason") == "upstream_zero_eligible":
+                status = "SKIPPED_UPSTREAM_EMPTY"
+            elif isinstance(error, DependencyUnmet):
+                status = "BLOCKED"
+            else:
+                status = "FAILED"
+            dependency = (
+                error.details
+                if error.details.get("reason") in {"evidence_route_blocked", "capability_disabled", "upstream_zero_eligible", "consumption_eligibility_blocked"}
+                else None
+            )
             if _finish(conn, node, status, reason=f"{error.code}: {error.message}", dependency=dependency, failure_detail=error.details):
                 counts["settled"] += 1
     _finalize(conn, run_id)

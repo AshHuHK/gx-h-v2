@@ -1,0 +1,965 @@
+"""Module 3: Dual-seat mid-run self-correction + site-separated closed-loop RSI with post-use outcome tracking.
+
+Design invariants:
+- Site experience store lives in its own SQLite DB (`site_rsi.db`), strictly separated from per-run
+  execution graphs (`gx.db`) so sealed runs' graphs and settled budget ledgers are never mutated.
+- Strict 5-tuple fault coalescing `(run_id, handoff_edge, input_origin, method_version, error_signature)`:
+  identical `exit_code` alone NEVER coalesces distinct root causes.
+- Anti-blind-pairing: temporal proximity between failure and success NEVER promotes an experience;
+  explicit retry linkage (`p0_node_retry_links`) and verified locked-chain integrity are mandatory,
+  otherwise records stay `pending_verification`.
+- Per-seat bounded delivery: max 2 matching hints (0 matches -> 0 hints, zero clicks/ratings);
+  offline experience store fails open cleanly with 0 hints and 0 overhead.
+- Shadow -> Canary (tool/version/input_condition) -> Active rollout + instant single-experience
+  narrowing or retraction (`retract_experience`).
+- Post-use outcomes are automatically reconciled from existing run events (`source_run -> experience
+  -> exposure -> dispatch/acceptance outcome`), with `telemetry_purpose` recorded on existing metrics.
+"""
+from __future__ import annotations
+
+from contextlib import closing
+import json
+from pathlib import Path
+import re
+import sqlite3
+from typing import Any, Mapping
+
+from .. import metrics
+from ..domain import clock, ids
+from ..persistence import store
+from . import fault_triage, upgrade_flags, version_routing
+
+MAX_HINTS_PER_SEAT = 2
+TELEMETRY_PURPOSE_EXTRACT = "rsi_extraction"
+TELEMETRY_PURPOSE_REPLAY = "offline_replay"
+TELEMETRY_PURPOSE_DIAG = "background_diagnosis"
+
+EXPERIENCE_KINDS = ("ToolPrior", "TransformMacro")
+EXPERIENCE_STATUSES = ("pending_verification", "shadow", "canary", "active", "narrowed", "retracted")
+RECOVERY_KINDS = ("env_reprobe", "transient_retry", "verified_transform_macro")
+
+_ERROR_SIGNATURES = (
+    ("ambiguous_multi_chain_design_mapping", re.compile(
+        r"ambiguous\s+multi[- ]chain\s+design\s+mapping|without\s+an\s+explicit\s+binder/design\s+chain", re.I
+    )),
+    ("missing_target_spec_schema", re.compile(r"unsupported\s+target_spec\s+schema|target_spec\s+must\s+declare", re.I)),
+    ("receptor_chain_rewritten", re.compile(r"receptor\s+chain\s+(?:rewritten|mutated|modified)|fixed_receptor_violation", re.I)),
+    ("mixed_coupled_enzyme_misattribution", re.compile(
+        r"coupled[\s-]enzyme|mixed\s+(?:coupled\s+)?system|no\s+direct\s+single[- ]enzyme\s+evidence", re.I
+    )),
+    ("env_not_ready", re.compile(r"env_not_ready|missing\s+executable|module\s+not\s+found|no\s+module\s+named", re.I)),
+    ("transient_network_or_io", re.compile(r"timed?\s*out|connection\s+reset|temporar(?:y|ily)\s+unavailable|503|429", re.I)),
+)
+
+
+# ---------------------------------------------------------------------------
+# 1. Strict 5-tuple coalescing, pure engineering recovery & retry links
+# ---------------------------------------------------------------------------
+
+def ensure_run_tables(conn: sqlite3.Connection) -> None:
+    conn.execute(
+        """CREATE TABLE IF NOT EXISTS p0_node_retry_links (
+            node_id TEXT PRIMARY KEY,
+            run_id TEXT NOT NULL,
+            retry_of_node_id TEXT NOT NULL,
+            retry_of_job_id TEXT,
+            recovery_kind TEXT NOT NULL,
+            transform_macro_id TEXT,
+            chain_integrity_verified INTEGER NOT NULL DEFAULT 0,
+            created_at TEXT NOT NULL
+        )"""
+    )
+    conn.execute(
+        """CREATE INDEX IF NOT EXISTS idx_p0_node_retry_links_run
+        ON p0_node_retry_links(run_id, retry_of_node_id)"""
+    )
+
+
+def extract_error_signature(reason: str | None, stderr_text: str | None = None, failure_detail: Mapping[str, Any] | None = None) -> str:
+    """Derive a structured root-cause signature; NEVER collapses distinct causes sharing only exit_code."""
+    parts = [
+        str((failure_detail or {}).get("error_signature") or ""),
+        str((failure_detail or {}).get("reason_code") or ""),
+        str(stderr_text or ""),
+        str(reason or ""),
+    ]
+    blob = "\n".join(p for p in parts if p).strip()
+    for sig, pat in _ERROR_SIGNATURES:
+        if pat.search(blob):
+            return sig
+    # Strip generic exit-code boilerplate so distinct messages produce distinct hashes
+    cleaned = re.sub(r"\b(?:exit[_ ]code|returncode)\s*[=:]?\s*\d+\b", "", blob, flags=re.I)
+    for pat, repl in fault_triage._ID_PATTERNS:
+        cleaned = pat.sub(repl, cleaned)
+    cleaned = re.sub(r"\s+", " ", cleaned).strip().lower()
+    if not cleaned:
+        return "unspecified_error"
+    return "sig_" + ids.sha256_of_obj(cleaned[:240])[:16]
+
+
+def compute_5tuple_coalescing_key(
+    *,
+    run_id: str,
+    handoff_edge: str,
+    input_origin: str,
+    method_version: str,
+    error_signature: str,
+) -> dict[str, str]:
+    """Build strict 5-tuple coalescing key `(run_id, handoff_edge, input_origin, method_version, error_signature)`."""
+    tup = {
+        "run_id": str(run_id),
+        "handoff_edge": str(handoff_edge or "direct_input"),
+        "input_origin": str(input_origin or "unknown_origin"),
+        "method_version": str(method_version),
+        "error_signature": str(error_signature),
+    }
+    tup["fingerprint"] = ids.sha256_of_obj([
+        tup["handoff_edge"],
+        tup["input_origin"],
+        tup["method_version"],
+        tup["error_signature"],
+    ])[:24]
+    return tup
+
+
+def record_retry_link(
+    conn: sqlite3.Connection,
+    *,
+    run_id: str,
+    node_id: str,
+    retry_of_node_id: str,
+    retry_of_job_id: str | None = None,
+    recovery_kind: str = "explicit_retry",
+    transform_macro_id: str | None = None,
+    chain_integrity_verified: bool = False,
+) -> dict[str, Any]:
+    """Persist explicit Runner/Lead retry lineage so RSI extraction never blind-pairs."""
+    now = clock.now_iso()
+
+    def _write(tx: sqlite3.Connection) -> None:
+        ensure_run_tables(tx)
+        tx.execute(
+            """INSERT INTO p0_node_retry_links(
+                node_id, run_id, retry_of_node_id, retry_of_job_id,
+                recovery_kind, transform_macro_id, chain_integrity_verified, created_at
+            ) VALUES(?,?,?,?,?,?,?,?)
+            ON CONFLICT(node_id) DO UPDATE SET
+                retry_of_node_id=excluded.retry_of_node_id,
+                retry_of_job_id=excluded.retry_of_job_id,
+                recovery_kind=excluded.recovery_kind,
+                transform_macro_id=excluded.transform_macro_id,
+                chain_integrity_verified=excluded.chain_integrity_verified""",
+            (
+                node_id,
+                run_id,
+                retry_of_node_id,
+                retry_of_job_id,
+                recovery_kind,
+                transform_macro_id,
+                1 if chain_integrity_verified else 0,
+                now,
+            ),
+        )
+        store.append_event(
+            tx,
+            run_id=run_id,
+            kind="v63.node.retry_linked",
+            actor="gx:runner",
+            subject_kind="node",
+            subject_id=node_id,
+            payload={
+                "node_id": node_id,
+                "retry_of_node_id": retry_of_node_id,
+                "retry_of_job_id": retry_of_job_id,
+                "recovery_kind": recovery_kind,
+                "transform_macro_id": transform_macro_id,
+                "chain_integrity_verified": bool(chain_integrity_verified),
+            },
+        )
+
+    if conn.in_transaction:
+        _write(conn)
+    else:
+        with store.transaction(conn, transaction_owner="CrossRunRSI", operation="record_retry_link", run_id=run_id) as tx:
+            _write(tx)
+    return {
+        "node_id": node_id,
+        "retry_of_node_id": retry_of_node_id,
+        "retry_of_job_id": retry_of_job_id,
+        "recovery_kind": recovery_kind,
+        "transform_macro_id": transform_macro_id,
+        "chain_integrity_verified": bool(chain_integrity_verified),
+    }
+
+
+def plan_engineering_recovery(
+    *,
+    error_signature: str,
+    prior_same_fix_attempts: int,
+    proposed_scientific_param_changes: Mapping[str, Any] | None = None,
+    proposed_locked_chain_changes: bool = False,
+    verified_transform_macro: Mapping[str, Any] | None = None,
+    upstream_succeeded_gpu_refs: list[str] | tuple[str, ...] = (),
+) -> dict[str, Any]:
+    """Decide whether a pure engineering auto-recovery is safe and intent-preserving.
+
+    - Strictly forbids silent scientific parameter changes or locked receptor mask changes.
+    - Immediately returns to original decision entry if the same fix already failed on identical input.
+    - Reuses upstream completed GPU artifacts.
+    """
+    if proposed_locked_chain_changes or (proposed_scientific_param_changes and len(proposed_scientific_param_changes) > 0):
+        return {
+            "auto_recover": False,
+            "return_to_decision_entry": True,
+            "reason": "prohibited_scientific_or_locked_chain_mutation",
+            "reused_upstream_gpu_refs": list(upstream_succeeded_gpu_refs),
+        }
+    if prior_same_fix_attempts >= 1:
+        return {
+            "auto_recover": False,
+            "return_to_decision_entry": True,
+            "reason": "same_fix_already_failed_on_same_input",
+            "reused_upstream_gpu_refs": list(upstream_succeeded_gpu_refs),
+        }
+    if error_signature == "env_not_ready":
+        return {
+            "auto_recover": True,
+            "recovery_kind": "env_reprobe",
+            "return_to_decision_entry": False,
+            "reused_upstream_gpu_refs": list(upstream_succeeded_gpu_refs),
+        }
+    if error_signature == "transient_network_or_io":
+        return {
+            "auto_recover": True,
+            "recovery_kind": "transient_retry",
+            "return_to_decision_entry": False,
+            "reused_upstream_gpu_refs": list(upstream_succeeded_gpu_refs),
+        }
+    if isinstance(verified_transform_macro, Mapping):
+        preserves = (
+            bool(verified_transform_macro.get("preserves_identity"))
+            and bool(verified_transform_macro.get("preserves_locked_chains"))
+            and bool(verified_transform_macro.get("preserves_units"))
+        )
+        if preserves:
+            return {
+                "auto_recover": True,
+                "recovery_kind": "verified_transform_macro",
+                "transform_macro_id": verified_transform_macro.get("macro_id"),
+                "return_to_decision_entry": False,
+                "reused_upstream_gpu_refs": list(upstream_succeeded_gpu_refs),
+            }
+    return {
+        "auto_recover": False,
+        "return_to_decision_entry": True,
+        "reason": "no_known_intent_preserving_engineering_fix",
+        "reused_upstream_gpu_refs": list(upstream_succeeded_gpu_refs),
+    }
+
+
+def isolate_on_fixed_object_or_misattribution(
+    tx: sqlite3.Connection,
+    run_id: str,
+    *,
+    affected_node_id: str,
+    damaged_artifact_refs: list[str] | tuple[str, ...] = (),
+    structure_text: str | None = None,
+    target_spec: Mapping[str, Any] | None = None,
+    claimed_entity_key: str | None = None,
+    artifact_entity_key: str | None = None,
+) -> dict[str, Any]:
+    """Hard-check fixed receptor integrity and artifact attribution; isolate ONLY affected branch/descendants."""
+    violations: list[str] = []
+    if structure_text is not None and isinstance(target_spec, Mapping):
+        chk = version_routing.check_receptor_chain_integrity(structure_text, target_spec)
+        if chk["checked_chains"] and not chk["intact"]:
+            violations.append(f"fixed_receptor_rewritten:{chk['mismatches']}")
+    if claimed_entity_key and artifact_entity_key and claimed_entity_key != artifact_entity_key:
+        violations.append(f"misattributed_artifact_reference:{claimed_entity_key}!={artifact_entity_key}")
+    if not violations:
+        return {"isolated": False, "violations": [], "isolated_node_ids": [], "unaffected_active_node_ids": []}
+    iso = fault_triage.isolate_blast_radius(
+        tx,
+        run_id,
+        failed_node_id=affected_node_id,
+        damaged_artifact_refs=damaged_artifact_refs,
+        reason="; ".join(violations)[:240],
+    )
+    return {
+        "isolated": True,
+        "violations": violations,
+        **iso,
+    }
+
+
+# ---------------------------------------------------------------------------
+# 2. Site-separated Experience Store (`site_rsi.db`) + Anti-Blind-Pairing +
+#    Per-Seat Bounded Hints + Automatic Outcome Tracking + Instant Rollback
+# ---------------------------------------------------------------------------
+
+_SITE_DDL = """
+CREATE TABLE IF NOT EXISTS rsi_experiences (
+    experience_id TEXT NOT NULL,
+    experience_version INTEGER NOT NULL,
+    kind TEXT NOT NULL CHECK (kind IN ('ToolPrior', 'TransformMacro')),
+    status TEXT NOT NULL CHECK (
+        status IN ('pending_verification', 'shadow', 'canary', 'active', 'narrowed', 'retracted')
+    ),
+    capability_id TEXT NOT NULL,
+    capability_version TEXT NOT NULL,
+    handoff_edge TEXT,
+    applicability_json TEXT NOT NULL,
+    hint_title TEXT NOT NULL,
+    hint_body TEXT NOT NULL,
+    macro_spec_json TEXT,
+    source_run_id TEXT NOT NULL,
+    source_failed_job_id TEXT,
+    source_recovery_job_id TEXT,
+    explicit_retry_link_verified INTEGER NOT NULL DEFAULT 0,
+    chain_integrity_verified INTEGER NOT NULL DEFAULT 0,
+    distinct_runs INTEGER NOT NULL DEFAULT 1,
+    distinct_original_objects INTEGER NOT NULL DEFAULT 1,
+    derived_same_origin_samples INTEGER NOT NULL DEFAULT 0,
+    verifier_explanation TEXT,
+    controls_verified_json TEXT,
+    retract_reason TEXT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (experience_id, experience_version)
+);
+CREATE INDEX IF NOT EXISTS idx_rsi_experiences_lookup
+    ON rsi_experiences(capability_id, capability_version, status);
+
+CREATE TABLE IF NOT EXISTS rsi_exposures (
+    exposure_id TEXT PRIMARY KEY,
+    experience_id TEXT NOT NULL,
+    experience_version INTEGER NOT NULL,
+    run_id TEXT NOT NULL,
+    task_ref TEXT NOT NULL,
+    seat_scope TEXT NOT NULL,
+    capability_version TEXT NOT NULL,
+    rollout_mode TEXT NOT NULL,
+    displayed_to_seat INTEGER NOT NULL DEFAULT 0,
+    matched_conditions_json TEXT NOT NULL,
+    exposed_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_rsi_exposures_run
+    ON rsi_exposures(run_id, experience_id, experience_version);
+
+CREATE TABLE IF NOT EXISTS rsi_outcomes (
+    exposure_id TEXT PRIMARY KEY,
+    experience_id TEXT NOT NULL,
+    experience_version INTEGER NOT NULL,
+    run_id TEXT NOT NULL,
+    task_ref TEXT NOT NULL,
+    first_valid_dispatch_succeeded INTEGER,
+    recovery_rounds INTEGER NOT NULL DEFAULT 0,
+    legitimate_input_false_blocks INTEGER NOT NULL DEFAULT 0,
+    final_artifact_accepted INTEGER,
+    linked_event_ids_json TEXT NOT NULL DEFAULT '[]',
+    recorded_at TEXT NOT NULL,
+    FOREIGN KEY (exposure_id) REFERENCES rsi_exposures(exposure_id) ON DELETE CASCADE
+);
+"""
+
+
+def _connect_site_db(db_path: str | Path, *, create: bool = True) -> sqlite3.Connection | None:
+    p = Path(db_path)
+    if not create and not p.is_file():
+        return None
+    try:
+        if create:
+            p.parent.mkdir(parents=True, exist_ok=True)
+        conn = sqlite3.connect(str(p), timeout=5.0)
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA foreign_keys=ON")
+        if create:
+            conn.executescript(_SITE_DDL)
+        return conn
+    except (OSError, sqlite3.Error):
+        return None
+
+
+def _matches_conditions(required: Mapping[str, Any], observed: Mapping[str, Any]) -> bool:
+    """Strict predicate matcher for applicability conditions (never blindly matches heterogeneous inputs)."""
+    for key, expected in required.items():
+        if key not in observed:
+            return False
+        actual = observed[key]
+        if isinstance(expected, dict):
+            if "min" in expected and not (isinstance(actual, (int, float)) and actual >= expected["min"]):
+                return False
+            if "max" in expected and not (isinstance(actual, (int, float)) and actual <= expected["max"]):
+                return False
+            if "in" in expected and actual not in expected["in"]:
+                return False
+            if "not_in" in expected and actual in expected["not_in"]:
+                return False
+            if "eq" in expected and actual != expected["eq"]:
+                return False
+        elif isinstance(expected, list):
+            if actual not in expected:
+                return False
+        else:
+            if actual != expected:
+                return False
+    return True
+
+
+def _canary_allows(canary_rules: list[dict[str, Any]], cap_id: str, cap_ver: str, input_conditions: Mapping[str, Any]) -> bool:
+    if not canary_rules:
+        return False
+    for rule in canary_rules:
+        if not isinstance(rule, Mapping):
+            continue
+        r_cid = rule.get("capability_id")
+        r_cver = rule.get("capability_version")
+        if r_cid and r_cid != cap_id:
+            continue
+        if r_cver and r_cver != cap_ver:
+            continue
+        r_conds = rule.get("input_conditions")
+        if isinstance(r_conds, Mapping) and not _matches_conditions(r_conds, input_conditions):
+            continue
+        return True
+    return False
+
+
+class SiteRsiStore:
+    """Site-level experience store separated from per-run execution graphs."""
+
+    def __init__(self, db_path: str | Path) -> None:
+        self.db_path = Path(db_path)
+
+    def extract_experience(
+        self,
+        *,
+        experience_id: str,
+        experience_version: int = 1,
+        kind: str,
+        capability_id: str,
+        capability_version: str,
+        handoff_edge: str | None,
+        applicability: Mapping[str, Any],
+        hint_title: str,
+        hint_body: str,
+        source_run_id: str,
+        source_failed_job_id: str | None = None,
+        source_recovery_job_id: str | None = None,
+        explicit_retry_link_verified: bool = False,
+        chain_integrity_verified: bool = False,
+        distinct_runs: int = 1,
+        distinct_original_objects: int = 1,
+        derived_same_origin_samples: int = 0,
+        verifier_explanation: str | None = None,
+        macro_spec: Mapping[str, Any] | None = None,
+        controls_verified: Mapping[str, bool] | None = None,
+        requested_status: str = "shadow",
+    ) -> dict[str, Any]:
+        """Register an extracted experience with strict anti-blind-pairing provenance checks.
+
+        If `explicit_retry_link_verified` OR `chain_integrity_verified` is False, status is
+        forced to `pending_verification` (never promoted by temporal proximity alone).
+        Promotion to `shadow` / `canary` / `active` also requires verified positive, boundary,
+        and legitimate-control checks when `requested_status` is `canary` or `active`.
+        """
+        if kind not in EXPERIENCE_KINDS:
+            raise ValueError(f"Unsupported experience kind {kind!r}")
+        if requested_status not in EXPERIENCE_STATUSES:
+            raise ValueError(f"Unsupported experience status {requested_status!r}")
+
+        ctrl = dict(controls_verified or {})
+        controls_ok = (
+            bool(ctrl.get("positive"))
+            and bool(ctrl.get("boundary"))
+            and bool(ctrl.get("legitimate_heterogeneous"))
+        )
+        if not (explicit_retry_link_verified and chain_integrity_verified):
+            effective_status = "pending_verification"
+            quarantine_reason = "missing_explicit_retry_link_or_chain_integrity_proof"
+        elif requested_status in ("canary", "active") and not controls_ok:
+            effective_status = "shadow"
+            quarantine_reason = "controls_not_yet_verified_kept_in_shadow"
+        else:
+            effective_status = requested_status
+            quarantine_reason = None
+
+        now = clock.now_iso()
+        conn = _connect_site_db(self.db_path, create=True)
+        if conn is None:
+            raise RuntimeError(f"Unable to open site RSI store at {self.db_path}")
+        with closing(conn):
+            with conn:
+                conn.execute(
+                    """INSERT INTO rsi_experiences(
+                        experience_id, experience_version, kind, status,
+                        capability_id, capability_version, handoff_edge, applicability_json,
+                        hint_title, hint_body, macro_spec_json,
+                        source_run_id, source_failed_job_id, source_recovery_job_id,
+                        explicit_retry_link_verified, chain_integrity_verified,
+                        distinct_runs, distinct_original_objects, derived_same_origin_samples,
+                        verifier_explanation, controls_verified_json, created_at, updated_at
+                    ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                    ON CONFLICT(experience_id, experience_version) DO UPDATE SET
+                        status=excluded.status,
+                        applicability_json=excluded.applicability_json,
+                        hint_title=excluded.hint_title,
+                        hint_body=excluded.hint_body,
+                        macro_spec_json=excluded.macro_spec_json,
+                        explicit_retry_link_verified=excluded.explicit_retry_link_verified,
+                        chain_integrity_verified=excluded.chain_integrity_verified,
+                        distinct_runs=excluded.distinct_runs,
+                        distinct_original_objects=excluded.distinct_original_objects,
+                        derived_same_origin_samples=excluded.derived_same_origin_samples,
+                        verifier_explanation=excluded.verifier_explanation,
+                        controls_verified_json=excluded.controls_verified_json,
+                        updated_at=excluded.updated_at""",
+                    (
+                        experience_id,
+                        int(experience_version),
+                        kind,
+                        effective_status,
+                        capability_id,
+                        capability_version,
+                        handoff_edge,
+                        ids.canonical_json(dict(applicability)),
+                        hint_title,
+                        hint_body,
+                        ids.canonical_json(dict(macro_spec)) if macro_spec is not None else None,
+                        source_run_id,
+                        source_failed_job_id,
+                        source_recovery_job_id,
+                        1 if explicit_retry_link_verified else 0,
+                        1 if chain_integrity_verified else 0,
+                        int(distinct_runs),
+                        int(distinct_original_objects),
+                        int(derived_same_origin_samples),
+                        verifier_explanation,
+                        ids.canonical_json(ctrl),
+                        now,
+                        now,
+                    ),
+                )
+        metrics.record(
+            "rsi_experience_extracted",
+            run_id=source_run_id,
+            telemetry_purpose=TELEMETRY_PURPOSE_EXTRACT,
+            experience_id=experience_id,
+            experience_version=int(experience_version),
+            effective_status=effective_status,
+        )
+        return {
+            "experience_id": experience_id,
+            "experience_version": int(experience_version),
+            "kind": kind,
+            "status": effective_status,
+            "quarantine_reason": quarantine_reason,
+            "denominators": {
+                "distinct_runs": int(distinct_runs),
+                "distinct_original_objects": int(distinct_original_objects),
+                "derived_same_origin_samples": int(derived_same_origin_samples),
+            },
+            "explicit_retry_link_verified": bool(explicit_retry_link_verified),
+            "chain_integrity_verified": bool(chain_integrity_verified),
+            "controls_verified": ctrl,
+        }
+
+    def match_hints_for_seat(
+        self,
+        *,
+        run_id: str,
+        task_ref: str,
+        seat_scope: str,
+        capability_version: str,
+        input_conditions: Mapping[str, Any],
+        rollout_policy: Mapping[str, Any],
+        max_hints: int = MAX_HINTS_PER_SEAT,
+    ) -> dict[str, Any]:
+        """Match up to 2 applicable hints per seat with zero rating/acknowledgment ceremony.
+
+        - Gracefully returns 0 hints if RSI is off or site_rsi.db is offline/unavailable.
+        - `shadow` mode logs exposure (`displayed_to_seat=0`) and injects 0 hints.
+        - `canary` mode displays only allowlisted `(tool, version, input_condition)` hints.
+        - `retracted` and `pending_verification` items are never matched.
+        """
+        if not rollout_policy.get("enabled") or rollout_policy.get("mode") == "off":
+            return {"hints": [], "exposures": [], "mode": "off"}
+        conn = _connect_site_db(self.db_path, create=False)
+        if conn is None:
+            # Experience store offline -> 0 hints, 0 errors, 0 overhead
+            return {"hints": [], "exposures": [], "mode": "offline"}
+
+        mode = str(rollout_policy.get("mode") or "shadow")
+        canary_rules = list(rollout_policy.get("canary_rules") or ())
+        cap_id = capability_version.rpartition("@")[0] if "@" in capability_version else capability_version
+        cap_limit = max(0, min(int(max_hints), MAX_HINTS_PER_SEAT))
+
+        displayed: list[dict[str, Any]] = []
+        exposures: list[dict[str, Any]] = []
+        now = clock.now_iso()
+        with closing(conn):
+            rows = conn.execute(
+                """SELECT * FROM rsi_experiences
+                   WHERE (capability_version=? OR (capability_id=? AND capability_version='*'))
+                     AND status IN ('active', 'canary', 'shadow')
+                     AND explicit_retry_link_verified=1
+                     AND chain_integrity_verified=1
+                   ORDER BY CASE status WHEN 'active' THEN 0 WHEN 'canary' THEN 1 ELSE 2 END,
+                            experience_version DESC, experience_id ASC""",
+                (capability_version, cap_id),
+            ).fetchall()
+            matched_rows = []
+            for r in rows:
+                try:
+                    app = json.loads(r["applicability_json"] or "{}")
+                except ValueError:
+                    continue
+                if not isinstance(app, dict):
+                    continue
+                if _matches_conditions(app, input_conditions):
+                    matched_rows.append((r, app))
+                if len(matched_rows) >= cap_limit:
+                    break
+
+            with conn:
+                for r, app in matched_rows:
+                    can_display = False
+                    if mode == "on" and r["status"] in ("active", "canary"):
+                        can_display = True
+                    elif mode == "canary" and r["status"] in ("active", "canary"):
+                        can_display = _canary_allows(canary_rules, cap_id, capability_version, input_conditions)
+                    # mode == "shadow" OR r["status"] == "shadow" -> log exposure only, displayed_to_seat=0!
+                    exp_id = "exp_" + ids.sha256_of_obj([
+                        r["experience_id"], r["experience_version"], run_id, task_ref, seat_scope, capability_version
+                    ])[:24]
+                    conn.execute(
+                        """INSERT OR IGNORE INTO rsi_exposures(
+                            exposure_id, experience_id, experience_version, run_id, task_ref,
+                            seat_scope, capability_version, rollout_mode, displayed_to_seat,
+                            matched_conditions_json, exposed_at
+                        ) VALUES(?,?,?,?,?,?,?,?,?,?,?)""",
+                        (
+                            exp_id,
+                            r["experience_id"],
+                            int(r["experience_version"]),
+                            run_id,
+                            task_ref,
+                            seat_scope,
+                            capability_version,
+                            mode,
+                            1 if can_display else 0,
+                            ids.canonical_json(app),
+                            now,
+                        ),
+                    )
+                    exposures.append({
+                        "exposure_id": exp_id,
+                        "experience_id": r["experience_id"],
+                        "experience_version": int(r["experience_version"]),
+                        "displayed_to_seat": can_display,
+                        "rollout_mode": mode,
+                    })
+                    if can_display:
+                        displayed.append({
+                            "experience_id": r["experience_id"],
+                            "experience_version": int(r["experience_version"]),
+                            "kind": r["kind"],
+                            "title": r["hint_title"],
+                            "hint": r["hint_body"],
+                            "macro_spec": json.loads(r["macro_spec_json"]) if r["macro_spec_json"] else None,
+                            "source_run_id": r["source_run_id"],
+                            "denominators": {
+                                "distinct_runs": int(r["distinct_runs"]),
+                                "distinct_original_objects": int(r["distinct_original_objects"]),
+                                "derived_same_origin_samples": int(r["derived_same_origin_samples"]),
+                            },
+                            "exposure_id": exp_id,
+                        })
+        return {"hints": displayed, "exposures": exposures, "mode": mode}
+
+    def record_outcome_from_run_events(
+        self,
+        *,
+        exposure_id: str,
+        first_valid_dispatch_succeeded: bool,
+        recovery_rounds: int,
+        legitimate_input_false_blocks: int,
+        final_artifact_accepted: bool,
+        linked_event_ids: list[int] | tuple[int, ...] = (),
+    ) -> dict[str, Any]:
+        """Automatically link post-use task outcome from run events (zero Lead rating)."""
+        conn = _connect_site_db(self.db_path, create=False)
+        if conn is None:
+            raise RuntimeError(f"Site RSI store unavailable at {self.db_path}")
+        now = clock.now_iso()
+        with closing(conn):
+            row = conn.execute("SELECT * FROM rsi_exposures WHERE exposure_id=?", (exposure_id,)).fetchone()
+            if row is None:
+                raise ValueError(f"Unknown RSI exposure {exposure_id}")
+            with conn:
+                conn.execute(
+                    """INSERT INTO rsi_outcomes(
+                        exposure_id, experience_id, experience_version, run_id, task_ref,
+                        first_valid_dispatch_succeeded, recovery_rounds,
+                        legitimate_input_false_blocks, final_artifact_accepted,
+                        linked_event_ids_json, recorded_at
+                    ) VALUES(?,?,?,?,?,?,?,?,?,?,?)
+                    ON CONFLICT(exposure_id) DO UPDATE SET
+                        first_valid_dispatch_succeeded=excluded.first_valid_dispatch_succeeded,
+                        recovery_rounds=excluded.recovery_rounds,
+                        legitimate_input_false_blocks=excluded.legitimate_input_false_blocks,
+                        final_artifact_accepted=excluded.final_artifact_accepted,
+                        linked_event_ids_json=excluded.linked_event_ids_json,
+                        recorded_at=excluded.recorded_at""",
+                    (
+                        exposure_id,
+                        row["experience_id"],
+                        int(row["experience_version"]),
+                        row["run_id"],
+                        row["task_ref"],
+                        1 if first_valid_dispatch_succeeded else 0,
+                        int(recovery_rounds),
+                        int(legitimate_input_false_blocks),
+                        1 if final_artifact_accepted else 0,
+                        ids.canonical_json(list(linked_event_ids)),
+                        now,
+                    ),
+                )
+        return {
+            "exposure_id": exposure_id,
+            "experience_id": row["experience_id"],
+            "experience_version": int(row["experience_version"]),
+            "run_id": row["run_id"],
+            "task_ref": row["task_ref"],
+            "first_valid_dispatch_succeeded": bool(first_valid_dispatch_succeeded),
+            "recovery_rounds": int(recovery_rounds),
+            "legitimate_input_false_blocks": int(legitimate_input_false_blocks),
+            "final_artifact_accepted": bool(final_artifact_accepted),
+            "linked_event_ids": list(linked_event_ids),
+        }
+
+    def reconcile_outcomes_from_run_db(self, run_conn: sqlite3.Connection, run_id: str) -> list[dict[str, Any]]:
+        """Passively derive post-use outcomes for all exposures recorded during `run_id` from existing events."""
+        site_conn = _connect_site_db(self.db_path, create=False)
+        if site_conn is None:
+            return []
+        results: list[dict[str, Any]] = []
+        with closing(site_conn):
+            exposures = site_conn.execute(
+                "SELECT * FROM rsi_exposures WHERE run_id=? ORDER BY exposed_at ASC", (run_id,)
+            ).fetchall()
+        for exp in exposures:
+            cap_ver = exp["capability_version"]
+            cap_id = cap_ver.rpartition("@")[0] if "@" in cap_ver else cap_ver
+            # Inspect settled node events for this capability in run_conn
+            ev_rows = run_conn.execute(
+                """SELECT e.event_id, e.new_state, n.node_id, n.status, n.result_ref
+                   FROM events e JOIN v6_nodes n ON n.node_id=e.subject_id
+                   WHERE e.run_id=? AND e.kind='v6.node.settled'
+                     AND (json_extract(n.spec_json,'$.capability')=? OR json_extract(n.spec_json,'$.capability') LIKE ?)
+                   ORDER BY e.event_id ASC""",
+                (run_id, cap_ver, f"{cap_id}@%"),
+            ).fetchall()
+            if not ev_rows:
+                continue
+            first_ok = ev_rows[0]["new_state"] in ("SUCCEEDED", "REUSED")
+            failed_count = sum(1 for r in ev_rows if r["new_state"] == "FAILED")
+            any_succeeded = any(r["new_state"] in ("SUCCEEDED", "REUSED") and r["result_ref"] for r in ev_rows)
+            out = self.record_outcome_from_run_events(
+                exposure_id=exp["exposure_id"],
+                first_valid_dispatch_succeeded=first_ok,
+                recovery_rounds=failed_count if any_succeeded else failed_count,
+                legitimate_input_false_blocks=0,
+                final_artifact_accepted=any_succeeded,
+                linked_event_ids=[int(r["event_id"]) for r in ev_rows],
+            )
+            results.append(out)
+        return results
+
+    def narrow_experience(
+        self,
+        *,
+        experience_id: str,
+        previous_version: int,
+        new_version: int,
+        narrowed_applicability: Mapping[str, Any],
+        reason: str,
+    ) -> dict[str, Any]:
+        """Precisely narrow applicability into a new version and mark previous version `narrowed`."""
+        conn = _connect_site_db(self.db_path, create=False)
+        if conn is None:
+            raise RuntimeError(f"Site RSI store unavailable at {self.db_path}")
+        now = clock.now_iso()
+        with closing(conn):
+            prev = conn.execute(
+                "SELECT * FROM rsi_experiences WHERE experience_id=? AND experience_version=?",
+                (experience_id, int(previous_version)),
+            ).fetchone()
+            if prev is None:
+                raise ValueError(f"Unknown experience {experience_id}@{previous_version}")
+            with conn:
+                conn.execute(
+                    "UPDATE rsi_experiences SET status='narrowed', retract_reason=?, updated_at=? "
+                    "WHERE experience_id=? AND experience_version=?",
+                    (reason, now, experience_id, int(previous_version)),
+                )
+                conn.execute(
+                    """INSERT INTO rsi_experiences(
+                        experience_id, experience_version, kind, status,
+                        capability_id, capability_version, handoff_edge, applicability_json,
+                        hint_title, hint_body, macro_spec_json,
+                        source_run_id, source_failed_job_id, source_recovery_job_id,
+                        explicit_retry_link_verified, chain_integrity_verified,
+                        distinct_runs, distinct_original_objects, derived_same_origin_samples,
+                        verifier_explanation, controls_verified_json, created_at, updated_at
+                    ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                    (
+                        experience_id,
+                        int(new_version),
+                        prev["kind"],
+                        "active" if prev["status"] == "active" else prev["status"],
+                        prev["capability_id"],
+                        prev["capability_version"],
+                        prev["handoff_edge"],
+                        ids.canonical_json(dict(narrowed_applicability)),
+                        prev["hint_title"],
+                        prev["hint_body"],
+                        prev["macro_spec_json"],
+                        prev["source_run_id"],
+                        prev["source_failed_job_id"],
+                        prev["source_recovery_job_id"],
+                        prev["explicit_retry_link_verified"],
+                        prev["chain_integrity_verified"],
+                        prev["distinct_runs"],
+                        prev["distinct_original_objects"],
+                        prev["derived_same_origin_samples"],
+                        prev["verifier_explanation"],
+                        prev["controls_verified_json"],
+                        now,
+                        now,
+                    ),
+                )
+        return {
+            "experience_id": experience_id,
+            "previous_version": int(previous_version),
+            "new_version": int(new_version),
+            "status": "active" if prev["status"] == "active" else prev["status"],
+            "applicability": dict(narrowed_applicability),
+        }
+
+    def retract_experience(self, *, experience_id: str, experience_version: int, reason: str) -> dict[str, Any]:
+        """One-click instant rollback of a single experience version (zero impact on main workflow or other flags)."""
+        conn = _connect_site_db(self.db_path, create=False)
+        if conn is None:
+            raise RuntimeError(f"Site RSI store unavailable at {self.db_path}")
+        now = clock.now_iso()
+        with closing(conn):
+            with conn:
+                cur = conn.execute(
+                    "UPDATE rsi_experiences SET status='retracted', retract_reason=?, updated_at=? "
+                    "WHERE experience_id=? AND experience_version=?",
+                    (reason, now, experience_id, int(experience_version)),
+                )
+                if cur.rowcount == 0:
+                    raise ValueError(f"Unknown experience {experience_id}@{experience_version}")
+        return {
+            "experience_id": experience_id,
+            "experience_version": int(experience_version),
+            "status": "retracted",
+            "retract_reason": reason,
+        }
+
+    def trace_chain(self, experience_id: str, experience_version: int | None = None) -> dict[str, Any]:
+        """Return full closed-loop audit chain: source_run -> experience -> exposures -> outcomes."""
+        conn = _connect_site_db(self.db_path, create=False)
+        if conn is None:
+            return {"experiences": [], "exposures": [], "outcomes": []}
+        with closing(conn):
+            if experience_version is not None:
+                exps = [dict(r) for r in conn.execute(
+                    "SELECT * FROM rsi_experiences WHERE experience_id=? AND experience_version=?",
+                    (experience_id, int(experience_version)),
+                ).fetchall()]
+                exposures = [dict(r) for r in conn.execute(
+                    "SELECT * FROM rsi_exposures WHERE experience_id=? AND experience_version=? ORDER BY exposed_at ASC",
+                    (experience_id, int(experience_version)),
+                ).fetchall()]
+                outcomes = [dict(r) for r in conn.execute(
+                    "SELECT * FROM rsi_outcomes WHERE experience_id=? AND experience_version=? ORDER BY recorded_at ASC",
+                    (experience_id, int(experience_version)),
+                ).fetchall()]
+            else:
+                exps = [dict(r) for r in conn.execute(
+                    "SELECT * FROM rsi_experiences WHERE experience_id=? ORDER BY experience_version ASC",
+                    (experience_id,),
+                ).fetchall()]
+                exposures = [dict(r) for r in conn.execute(
+                    "SELECT * FROM rsi_exposures WHERE experience_id=? ORDER BY exposed_at ASC",
+                    (experience_id,),
+                ).fetchall()]
+                outcomes = [dict(r) for r in conn.execute(
+                    "SELECT * FROM rsi_outcomes WHERE experience_id=? ORDER BY recorded_at ASC",
+                    (experience_id,),
+                ).fetchall()]
+        return {
+            "experience_id": experience_id,
+            "experiences": exps,
+            "exposures": exposures,
+            "outcomes": outcomes,
+        }
+
+
+def infer_input_conditions_from_materials(
+    conn: sqlite3.Connection,
+    run_id: str,
+    materials: list[Mapping[str, Any]] | tuple[Mapping[str, Any], ...],
+) -> dict[str, Any]:
+    """Derive objective input applicability predicates from visible materials (outside write tx)."""
+    conds: dict[str, Any] = {}
+    if not materials or conn.in_transaction:
+        return conds
+    from ..artifacts import ArtifactService
+    assets = ArtifactService(conn)
+    for item in materials:
+        if not isinstance(item, Mapping):
+            continue
+        ref = item.get("artifact_ref")
+        role = str(item.get("role") or item.get("kind") or "").lower()
+        name = str(item.get("name") or "").lower()
+        if not isinstance(ref, str) or not ref:
+            continue
+        if role in ("target_spec", "gx_target_spec") or "target_spec" in name:
+            conds["has_target_spec"] = True
+            try:
+                raw = assets.read_bytes(ref)
+                if len(raw) <= 65536:
+                    doc = json.loads(raw.decode("utf-8"))
+                    if isinstance(doc, dict):
+                        ents = doc.get("entities") or ()
+                        has_rec = any(
+                            isinstance(e, dict) and str(e.get("role") or "").lower() in ("target", "receptor")
+                            for e in ents
+                        )
+                        has_binder = any(
+                            isinstance(e, dict) and str(e.get("role") or "").lower() in ("binder", "design", "peptide")
+                            for e in ents
+                        )
+                        has_cm = bool((doc.get("chain_mapping") or {}).get("designable_chains"))
+                        conds["protected_receptor_declared"] = has_rec
+                        conds["binder_chain_declared_in_spec"] = has_binder or has_cm
+                        if (doc.get("design_constraints") or {}).get("fixed_receptor") is True:
+                            conds["fixed_receptor"] = True
+            except Exception:
+                pass
+        elif role in ("structure", "mmcif_structure", "pdb_structure") or name.endswith((".cif", ".mmcif")):
+            conds["has_structure"] = True
+            try:
+                raw = assets.read_bytes(ref)
+                if len(raw) <= 524288:
+                    chains = version_routing.extract_chain_sequences_from_mmcif(raw.decode("utf-8", errors="ignore"))
+                    if chains:
+                        conds["chain_count"] = len(chains)
+                        conds["multi_chain_complex"] = len(chains) >= 2
+            except Exception:
+                pass
+    return conds

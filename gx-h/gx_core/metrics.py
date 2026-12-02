@@ -10,8 +10,15 @@ import os
 import time
 
 _identity = ContextVar("gx_metrics_identity", default={})
-_FIELDS = ("run_id", "task_id", "attempt", "thread_id", "turn_id", "operation_id")
+_FIELDS = ("run_id", "task_id", "attempt", "thread_id", "turn_id", "operation_id", "telemetry_purpose")
 _TOKENS = ("totalTokens", "inputTokens", "cachedInputTokens", "outputTokens", "reasoningOutputTokens")
+TELEMETRY_PURPOSES = (
+    "main_research",
+    "background_diagnosis",
+    "async_closeout_audit",
+    "rsi_extraction",
+    "offline_replay",
+)
 _warned = set()
 
 

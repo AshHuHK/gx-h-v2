@@ -178,53 +178,30 @@ def authorized_scope(
 def resolve_capability_ref(
     cap: str,
     scope_info: dict[str, Any],
+    *,
+    conn: sqlite3.Connection | None = None,
+    run_id: str | None = None,
+    receipt_out: dict[str, Any] | None = None,
 ) -> tuple[str | None, list[str], str | None]:
     """Resolve a capability name (with or without ``@version``) against authorized scope.
 
     Returns ``(resolved_cap, choices, refusal_reason)``.
-    - If ``cap`` includes ``@version``: returns ``(cap, [], None)`` if enabled or selectable;
-      otherwise returns ``(None, [], reason)``.
-    - If ``cap`` omits ``@version``:
-      1. If exactly 1 version exists in ``enabled | selectable``, binds it directly.
-      2. If multiple versions exist, checks whether the active site default set defines a
-         unique default published version within the authorized matches; otherwise returns
-         ``(None, sorted_matches, "selection_required")``.
+    When ``receipt_out`` is provided, populates the deterministic routing triplet
+    ``(requested_capability, resolved_capability, resolution_source)`` (plus optional
+    ``gap_report`` when formal version routing retains a verified fallback binding).
     """
-    enabled = scope_info["enabled"]
-    selectable = scope_info["selectable"]
-    disabled = scope_info["disabled"]
-    is_banned = scope_info["is_banned"]
-    eligible = enabled | set(selectable)
+    from . import version_routing
 
-    if "@" in cap:
-        if is_banned(cap):
-            return None, [], "banned"
-        if cap in disabled:
-            return None, [], "explicitly_disabled"
-        if cap in eligible:
-            return cap, [], None
-        return None, [], "outside_scope"
-
-    # Version omitted
-    if is_banned(cap):
-        return None, [], "banned"
-    matches = sorted(k for k in eligible if k.rpartition("@")[0] == cap)
-    if not matches:
-        disabled_matches = sorted(k for k in disabled if k.rpartition("@")[0] == cap)
-        if disabled_matches:
-            return None, [], "explicitly_disabled"
-        return None, [], "outside_scope"
-    if len(matches) == 1:
-        return matches[0], [], None
-
-    # Multiple eligible versions: bind directly ONLY if the active site set uniquely designates
-    # one published default version among the eligible matches.
-    site_versions = _site_access_default_versions().get(cap, set())
-    site_matches = sorted(m for m in matches if m in site_versions)
-    if len(site_matches) == 1:
-        return site_matches[0], [], None
-    # Multiple co-equal versions remain -> return choices list for explicit disambiguation.
-    return None, matches, "selection_required"
+    resolved, choices, refusal, receipt = version_routing.resolve_with_receipt(
+        cap,
+        scope_info,
+        conn=conn,
+        run_id=run_id,
+    )
+    if receipt_out is not None and receipt is not None:
+        receipt_out.clear()
+        receipt_out.update(receipt)
+    return resolved, choices, refusal
 
 
 def prepare_selections(

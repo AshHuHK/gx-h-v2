@@ -82,6 +82,9 @@ class Prepared:
     pending_selections: object | None = None
     env_notices: tuple = ()
     requested_named_slots: tuple = ()
+    routing_receipts: tuple = ()
+    closeout_evidence_table: dict | None = None
+    closeout_presentation_zh: bool = True
 
 
 def authority(conn, *, run_id, task_id, lease_id, thread_id, turn_id):
@@ -457,6 +460,7 @@ def prepare(conn, *, run_id, task_id, lease_id, thread_id, turn_id, call_id, dec
     has_xform = False
     early_visible = set(json.loads(task["visible_refs_json"])) | set(python_transform.scope_refs(conn, run_id, task["scope"]))
     named_inputs_map: dict[int, dict[str, str]] = {}
+    routing_receipts_map: dict[str, dict] = {}
     if execution:
         from . import v624_operations, v62_native, v6_native
         wire = v62_native.evidence_tool(v6_native.DECIDE, v621_policy.VERSION)
@@ -527,7 +531,13 @@ def prepare(conn, *, run_id, task_id, lease_id, thread_id, turn_id, call_id, dec
             )
         try:
             decision, implicit = v624_operations.normalize(
-                conn, task, goal, decision, module=module, scope_info=scope_info
+                conn,
+                task,
+                goal,
+                decision,
+                module=module,
+                scope_info=scope_info,
+                routing_receipts_out=routing_receipts_map,
             )
         except ScopeDenied:
             # An earlier wire failure is already sufficient. Do not enumerate choices outside this actor's scope.
@@ -740,10 +750,40 @@ def prepare(conn, *, run_id, task_id, lease_id, thread_id, turn_id, call_id, dec
                 _, orig_map = unmatched_entries.pop(matched_pos)
                 resolved_map = {role: aliases.get(ref, ref) for role, ref in orig_map.items()}
                 requested_named_slots.append((spec["node"], spec_cap, resolved_map))
+    resolved_routing_receipts = []
+    if any(item["spec"]["op"] == "add_node" for item in ops):
+        reverse_aliases = {target: local for local, target in (aliases or {}).items()}
+        for item in ops:
+            spec = item["spec"]
+            if spec["op"] != "add_node":
+                continue
+            node_id = spec["node"]
+            raw_key = reverse_aliases.get(node_id, node_id)
+            rec = routing_receipts_map.get(raw_key) or routing_receipts_map.get(node_id)
+            if rec is None:
+                rec = {
+                    "requested_capability": spec["capability"],
+                    "resolved_capability": spec["capability"],
+                    "resolution_source": "explicit_pin",
+                }
+            resolved_routing_receipts.append((node_id, dict(rec)))
+    closeout_evidence_table = None
+    closeout_presentation_zh = True
+    if any(item["spec"]["op"] == "close_run" for item in ops):
+        from . import evidence_audit_closeout, report_language, upgrade_flags
+        if upgrade_flags.evidence_table_and_async_audit(conn, run_id):
+            closeout_evidence_table = evidence_audit_closeout.build_evidence_table(conn, run_id)
+            pref = report_language.current(conn, run_id)
+            if isinstance(pref, dict) and pref.get("language"):
+                closeout_presentation_zh = pref["language"] == "zh"
+            else:
+                import re as _re
+                closeout_presentation_zh = bool(_re.search(r"[\u3400-\u9fff]", str(goal["goal"] or "")))
     return Prepared(request, thread_id, turn_id, call_id, manifest, ids.canonical_json(graph), result, ops,
                     aliases, watches, funding, terms, config_pin, cap_pins, costs, dependencies, inventory,
                     comparison, selected, observed_prompt, quantity_progress, governing_adoptions,
-                    pending_selections, env_notices, tuple(requested_named_slots))
+                    pending_selections, env_notices, tuple(requested_named_slots),
+                    tuple(resolved_routing_receipts), closeout_evidence_table, closeout_presentation_zh)
 
 
 def _probe_node_environments(conn, run_id, ops, *, pending_bindings=None, visible_refs=()):
@@ -1361,6 +1401,16 @@ def commit(conn, plan):
                 from . import fault_triage
                 for n_id, n_cap, n_map in plan.requested_named_slots:
                     fault_triage.record_requested_slots(conn, run_id, n_id, n_cap, n_map)
+            if plan.routing_receipts:
+                from . import upgrade_flags, version_routing
+                if upgrade_flags.formal_version_routing(conn, run_id):
+                    rr_by_node = {}
+                    for n_id, rr in plan.routing_receipts:
+                        version_routing.record_routing_receipt(conn, run_id, n_id, rr)
+                        rr_by_node[n_id] = dict(rr)
+                    for d_item in dispatches:
+                        if d_item.get("node_id") in rr_by_node:
+                            d_item["routing_receipt"] = rr_by_node[d_item["node_id"]]
             checkpoint = store.save_checkpoint(conn, run_id=run_id, workflow_id=INSTANCE,
                 workflow_version=str(result["version"]), node="decision", state=dict(head=result, decision_ref=decision_ref))
             admitted_caps = {item["spec"]["capability"] for item in plan.resolved_ops if item["spec"]["op"] == "add_node"}
@@ -1389,6 +1439,30 @@ def commit(conn, plan):
             receipt["close_context"] = close_context
         if closeout_evidence_record is not None:
             receipt["closeout_evidence_record"] = closeout_evidence_record
+        if close_context is not None and plan.closeout_evidence_table is not None:
+            from . import evidence_audit_closeout
+            close_op = next(
+                (item["spec"] for item in plan.resolved_ops if item["spec"]["op"] == "close_run"),
+                {},
+            )
+            closeout_audit = evidence_audit_closeout.consume_for_closeout(
+                conn,
+                run_id,
+                current_draft_version=request["draft_sha256"],
+                evidence_table=plan.closeout_evidence_table,
+                draft_title=None,
+                draft_summary=str(close_op.get("reason") or decision.get("rationale") or ""),
+                draft_rationale=str(decision.get("rationale") or ""),
+                zh=bool(plan.closeout_presentation_zh),
+            )
+            receipt["closeout_audit"] = closeout_audit
+            receipt["evidence_table_digest"] = plan.closeout_evidence_table["evidence_table_digest"]
+        if plan.routing_receipts:
+            from . import upgrade_flags
+            if upgrade_flags.formal_version_routing(conn, run_id):
+                receipt["routing_receipts"] = [
+                    {"node_id": n_id, **dict(rr)} for n_id, rr in plan.routing_receipts
+                ]
         if convergence is not None:
             receipt["convergence"] = convergence
         if "module_instance_id" in request:
@@ -1499,12 +1573,50 @@ def preserve_premises(plan, original):
     return replace(plan, observed_close_prompt=original.observed_close_prompt)
 
 
+def _maybe_trigger_async_closeout_audit(conn, run_id, decision, receipt):
+    """Passively listen to Lead convergence recommendation events (zero new draft step, fail-open)."""
+    if conn.in_transaction or not isinstance(receipt, dict) or not isinstance(decision, dict):
+        return
+    ops = decision.get("ops") or ()
+    if any(isinstance(op, dict) and op.get("op") == "close_run" for op in ops):
+        return
+    if decision.get("convergence") is None:
+        return
+    try:
+        from . import evidence_audit_closeout, upgrade_flags
+        if not upgrade_flags.evidence_table_and_async_audit(conn, run_id):
+            return
+        ev_table = evidence_audit_closeout.build_evidence_table(conn, run_id)
+        draft_text = str(decision.get("rationale") or "")
+        conv = decision.get("convergence")
+        if isinstance(conv, dict) and conv.get("summary"):
+            draft_text = f"{draft_text}\n{conv['summary']}".strip()
+        evidence_audit_closeout.trigger_async_closeout_audit(
+            conn,
+            run_id,
+            trigger_kind="lead_convergence_summary",
+            trigger_event_id=receipt.get("event_id"),
+            draft_text=draft_text,
+            draft_version=str(receipt.get("draft_sha256") or receipt.get("decision_ref") or ""),
+            evidence_table=ev_table,
+        )
+    except Exception:
+        return
+
+
 def adopt(conn, **native_call):
     original = None
     while True:
         try:
             plan = prepare(conn, **native_call)
-            return commit(conn, preserve_premises(plan, original))
+            receipt = commit(conn, preserve_premises(plan, original))
+            _maybe_trigger_async_closeout_audit(
+                conn,
+                native_call.get("run_id"),
+                native_call.get("decision"),
+                receipt,
+            )
+            return receipt
         except GraphAdvanced as advanced:
             original = original or advanced.original
         except StaleRevision as exc:

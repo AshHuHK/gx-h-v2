@@ -5072,6 +5072,32 @@
           }
         ]
       }
+    },
+    {
+      "capability_version": "eval-macrocycle-interface-developability@1",
+      "provider": "org.gx.eval-cards.macrocycle@1.0.0",
+      "portable_sha256": "0c1262361a0caa538157d367db3cb2b70beee24abc30b3ab1b9424a9fe07ee8d",
+      "provider_sha256": "0994cdd3752b11e9b759211c02f9996c2378e6b9bd2571cdb720f2cecd5e7a05",
+      "errata_version": "wave3.1",
+      "independent_dimension": "interface_physics_and_spps_developability",
+      "cannot_override_pose_rmsd_failure": true,
+      "acts_on": {
+        "evaluated_entity": "cyclic_peptide_complex",
+        "fixed_receptor": true,
+        "provides_non_folding_dimensions": [
+          "pyrosetta_cyclic_ddg",
+          "dsasa",
+          "sc",
+          "binder_sap",
+          "buns",
+          "spps_bro5"
+        ]
+      },
+      "eval_card": {
+        "independent_dimension": "interface_physics_and_spps_developability",
+        "cannot_override_pose_rmsd_failure": true,
+        "advisory_rule": "EC4 supplies independent PyRosetta cyclic-aware interface physics and SPPS/bRo5 developability orthogonal to folding models; passing EC4 NEVER overrides an unmet cross-model pose RMSD gate (e.g. 2.097 A > 2.0 A)."
+      }
     }
   ]
 }

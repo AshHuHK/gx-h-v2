@@ -695,6 +695,27 @@ def _call(roots, p, original=None):
         task = roots.conn.execute("SELECT context_ref FROM v6_decision_tasks WHERE task_id=?", (row["task_id"],)).fetchone()
         answer = v6_method_context.call_tool(roots.conn, tool, args, context_ref=task[0], **identity)
 
+    pre_rsi_hints = []
+    if tool == v62_native.QUERY and isinstance(args.get("reference"), str) and args["reference"].strip():
+        try:
+            from . import cross_run_rsi, upgrade_flags
+            rsi_pol = upgrade_flags.rsi_rollout_policy(roots.conn, roots.run_id)
+            if rsi_pol.get("enabled") and rsi_pol.get("site_db_path"):
+                pkt_pre = brief(row)
+                mats_pre = pkt_pre.get("materials") or ()
+                conds_pre = cross_run_rsi.infer_input_conditions_from_materials(roots.conn, roots.run_id, mats_pre)
+                match_res = cross_run_rsi.SiteRsiStore(rsi_pol["site_db_path"]).match_hints_for_seat(
+                    run_id=roots.run_id,
+                    task_ref=str(row["task_id"]),
+                    seat_scope=str(pkt_pre.get("scope") or "run"),
+                    capability_version=args["reference"].strip(),
+                    input_conditions=conds_pre,
+                    rollout_policy=rsi_pol,
+                )
+                pre_rsi_hints = list(match_res.get("hints") or ())
+        except Exception:
+            pre_rsi_hints = []
+
     if (tool in (v62_native.OPEN, v62_native.REPORT)
             and not isinstance(prepared, dict) and roots.active_turns.get(thread) != turn):
         raise ScopeDenied("A new delegation or report requires the active official Root turn")
@@ -789,6 +810,8 @@ def _call(roots, p, original=None):
                     args = {k:v for k,v in args.items() if k != "pi_quantities"}
                 def query(arguments):
                     result = v62_catalog.query(roots.conn, roots.run_id, packet, arguments)
+                    if pre_rsi_hints and isinstance(result, dict) and result.get("kind") == "method" and "rsi_hints" not in result:
+                        result["rsi_hints"] = list(pre_rsi_hints)
                     if packet.get("pi_method_scope") and packet.get("scope") == "run":
                         result["pi_method_scope"] = pi_method_scope.description(roots.conn, roots.run_id)
                         if wp_policy:

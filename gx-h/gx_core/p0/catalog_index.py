@@ -965,6 +965,24 @@ def query(conn, run_id, brief, args, inputs):
         ):
             if k in row and row[k] is not None:
                 extra_meta[k] = row[k]
+        rsi_hints = []
+        if row["kind"] == "method":
+            try:
+                from . import cross_run_rsi, upgrade_flags
+                rsi_pol = upgrade_flags.rsi_rollout_policy(conn, run_id)
+                if rsi_pol.get("enabled") and rsi_pol.get("site_db_path"):
+                    conds = cross_run_rsi.infer_input_conditions_from_materials(conn, run_id, materials)
+                    res = cross_run_rsi.SiteRsiStore(rsi_pol["site_db_path"]).match_hints_for_seat(
+                        run_id=run_id,
+                        task_ref=str(brief.get("task_id") or "catalog_query"),
+                        seat_scope=str(scope or "run"),
+                        capability_version=row["reference"],
+                        input_conditions=conds,
+                        rollout_policy=rsi_pol,
+                    )
+                    rsi_hints = list(res.get("hints") or ())
+            except Exception:
+                rsi_hints = []
         return {**revision, **facts_view, **extra_meta,
                 "kind": row["kind"], "reference": row["reference"], "spec": spec, "status": row["status"],
                 "execution_granted": row.get("execution_granted", row["status"] == "available"), "provider": row.get("provider"),
@@ -973,6 +991,7 @@ def query(conn, run_id, brief, args, inputs):
                     "input_coverage": _input_status(row, materials, facts)}
                    if row["kind"] == "method" else {}),
                 **({"dispatch_example": dispatch_example} if dispatch_example is not None else {}),
+                **({"rsi_hints": rsi_hints} if rsi_hints else {}),
                 **({"execution_health": observations.get(row["reference"], {"status": "unobserved"})}
                    if row["kind"] == "method" and scope == "run" and row["execution_granted"] else {})}
 

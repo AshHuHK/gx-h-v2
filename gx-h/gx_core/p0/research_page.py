@@ -229,12 +229,33 @@ def page(result):
         materials[item.get("sha256")] = source or item.get("name") or tr(f"Material {i}", f"材料 {i}")
     titles = {"supported":tr("Supported", "支持"), "opposed":tr("Contradicted", "反对"),
               "mixed":tr("Mixed evidence", "证据不一致"), "undetermined":tr("Undetermined", "未定")}
-    lines = [tr("# Research findings", "# 研究结论"), ""]
-    reason = _excerpt(final["reason"], 133 if zh else 230)
-    finding = _finding(final["rationale"], 185 if zh else 350)
-    for text in dict.fromkeys([reason, finding]):
-        if text:
-            lines.extend([text, ""])
+    gp = result.get("grounded_presentation")
+    ev_table = result.get("evidence_table")
+    if isinstance(gp, dict) and isinstance(ev_table, dict):
+        from . import evidence_audit_closeout
+        lines = [gp.get("title") or tr("# Research findings", "# 研究结论"), ""]
+        for text in dict.fromkeys([gp.get("summary") or "", gp.get("core_conclusion") or ""]):
+            if text:
+                lines.extend([text, ""])
+        table_md = evidence_audit_closeout.render_evidence_table_markdown(ev_table, zh=zh)
+        if table_md:
+            lines.extend([table_md.rstrip("\n"), ""])
+        hyp_text = (gp.get("hypotheses_and_next_steps") or "").strip()
+        if hyp_text:
+            lines.extend([
+                gp.get("hypotheses_heading") or tr("## Hypotheses & Next-Step Recommendations", "## 假设与下一步建议"),
+                "",
+                hyp_text,
+                "",
+            ])
+        finding = gp.get("core_conclusion") or ""
+    else:
+        lines = [tr("# Research findings", "# 研究结论"), ""]
+        reason = _excerpt(final["reason"], 133 if zh else 230)
+        finding = _finding(final["rationale"], 185 if zh else 350)
+        for text in dict.fromkeys([reason, finding]):
+            if text:
+                lines.extend([text, ""])
     predictions = result["predictions"]
     if predictions:
         lines.extend([tr("## Original predictions", "## 原始预测"), "",

@@ -1,0 +1,19 @@
+{
+  "schema": "gx.version_routing/1",
+  "families": {
+    "macrocycle-stage1-filter": {
+      "candidate_newer_version": "macrocycle-stage1-filter@5",
+      "verified_default_version": "macrocycle-stage1-filter@4",
+      "compatibility_confirmed": false,
+      "verification_summary": "Layered fixed-receptor verification against macrocycle-stage1-filter@5 (org.gx.macrocycle-stage1-filter@1.3.0) found unclosed parity gaps vs @4; default unpinned route remains @4 until a verified compatible successor is published.",
+      "gaps": [
+        "receptor_rewrite_not_blocked_by_upstream_or_plugin_body: neither formal dispatch entry nor @5 plugin body rejects complexes whose locked receptor chain sequence was mutated relative to TargetSpec (when mutations fall outside declared forbidden_residues).",
+        "require_struct_conn_default_weakened: @5 defaults require_struct_conn='false' whereas @4 defaults require_struct_conn='true'.",
+        "passing_candidate_cif_emitted_on_reject: @5 declares passing-candidate.cif required=true and writes it even when overall_verdict=='REJECTED'.",
+        "self_calibration_controls_absent: @5 omits @4's 3-control (4DJS/7BOB/6RLV) pre-verdict self-calibration gate.",
+        "acts_on_semantic_narrowing: @5 declares acts_on={evaluated_entity:'cyclic_peptide_structure'} without fixed_receptor:true."
+      ],
+      "historical_bindings_preserved": true
+    }
+  }
+}

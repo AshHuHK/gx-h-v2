@@ -215,6 +215,21 @@ def export(conn, rid, directory, invocation):
         result["publication_coverage"] = coverage
     if preference := final.get("report_presentation"):
         result["presentation"] = preference
+    from . import evidence_audit_closeout, upgrade_flags
+    if upgrade_flags.evidence_table_and_async_audit(conn, rid):
+        ev_table = evidence_audit_closeout.build_evidence_table(conn, rid)
+        lang_pref = (preference or {}).get("language") if isinstance(preference, dict) else None
+        zh = (lang_pref == "zh") if lang_pref else bool(re.search(r"[\u3400-\u9fff]", str(goal or "")))
+        grounded = evidence_audit_closeout.enforce_evidence_grounded_presentation(
+            draft_title=None,
+            draft_summary=final["rendered"]["reason"],
+            draft_rationale=final["rendered"]["rationale"],
+            evidence_table=ev_table,
+            zh=zh,
+        )
+        result["evidence_table"] = ev_table
+        result["evidence_table_digest"] = ev_table["evidence_table_digest"]
+        result["grounded_presentation"] = grounded
     predecessor = conn.execute("SELECT json_extract(inputs_json,'$.inputs.p0_spec.predecessor') "
                                "FROM runs WHERE run_id=?", (rid,)).fetchone()[0]
     if predecessor:

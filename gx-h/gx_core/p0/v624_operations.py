@@ -99,7 +99,7 @@ def _normalize_named_inputs(conn, run_id, op, index, *, scope_info=None, working
         return None
     if "@" not in cap and scope_info is not None:
         from . import atomic_select
-        resolved, _, _ = atomic_select.resolve_capability_ref(cap, scope_info)
+        resolved, _, _ = atomic_select.resolve_capability_ref(cap, scope_info, conn=conn, run_id=run_id)
         if resolved is not None:
             cap = resolved
     try:
@@ -530,7 +530,7 @@ def _probe_budget(conn, allowed, jobs, *, scope_info=None, run_id=None):
     return dict(totals)
 
 
-def _probe_fields(conn, run_id, snapshot, ops, allowed, local, *, scope_info=None):
+def _probe_fields(conn, run_id, snapshot, ops, allowed, local, *, scope_info=None, routing_receipts_out=None):
     """Resolve only references whose identity follows from this actor's visible choices."""
     from . import atomic_select, catalog_index
     choices, producers = [], {}
@@ -553,10 +553,16 @@ def _probe_fields(conn, run_id, snapshot, ops, allowed, local, *, scope_info=Non
         if op["op"] != "add_node":
             continue
         cap = op["capability"]
+        orig_cap = cap
         if scope_info is not None:
-            resolved, cap_options, refusal = atomic_select.resolve_capability_ref(cap, scope_info)
+            receipt: dict = {}
+            resolved, cap_options, refusal = atomic_select.resolve_capability_ref(
+                cap, scope_info, conn=conn, run_id=run_id, receipt_out=receipt
+            )
             if resolved is not None:
                 cap = op["capability"] = resolved
+                if routing_receipts_out is not None and receipt:
+                    routing_receipts_out[op["node"]] = dict(receipt)
             elif refusal == "selection_required" and cap_options:
                 choices.append({"field": f"ops[{index}].capability", "options": cap_options})
                 continue
@@ -579,6 +585,12 @@ def _probe_fields(conn, run_id, snapshot, ops, allowed, local, *, scope_info=Non
                     continue
             if cap not in effective_allowed:
                 raise ScopeDenied("Capability is outside the assigned method catalog")
+            if routing_receipts_out is not None:
+                routing_receipts_out[op["node"]] = {
+                    "requested_capability": orig_cap,
+                    "resolved_capability": cap,
+                    "resolution_source": "explicit_pin" if "@" in orig_cap else "single_authorized_version",
+                }
         producers[op["node"]] = cap
 
     installed_by_cap = None
@@ -648,7 +660,7 @@ def _probe_fields(conn, run_id, snapshot, ops, allowed, local, *, scope_info=Non
     return choices
 
 
-def normalize(conn, task, goal, body, *, module=None, scope_info=None):
+def normalize(conn, task, goal, body, *, module=None, scope_info=None, routing_receipts_out=None):
     decision = deepcopy(body)
     if not isinstance(decision, dict) or not isinstance(decision.get("ops"), list):
         raise SchemaInvalid("Supply the decision's operations in ops")
@@ -682,7 +694,29 @@ def normalize(conn, task, goal, body, *, module=None, scope_info=None):
         allowed.update(local)
     if scope_info is not None:
         allowed = set(scope_info["enabled"]) | set(scope_info["selectable"])
-    choices = _probe_fields(conn, goal["run_id"], snapshot, ops, allowed, local, scope_info=scope_info) if modern else []
+    choices = (
+        _probe_fields(
+            conn,
+            goal["run_id"],
+            snapshot,
+            ops,
+            allowed,
+            local,
+            scope_info=scope_info,
+            routing_receipts_out=routing_receipts_out,
+        )
+        if modern
+        else []
+    )
+    if not modern and routing_receipts_out is not None:
+        for job in jobs:
+            cap = job.get("capability")
+            if isinstance(cap, str) and "@" in cap:
+                routing_receipts_out[job["node"]] = {
+                    "requested_capability": cap,
+                    "resolved_capability": cap,
+                    "resolution_source": "explicit_pin",
+                }
 
     nodes = {row["node_id"] for row in snapshot.get("nodes", ())}
     nodes.update(job["node"] for job in jobs if isinstance(job["node"], str))

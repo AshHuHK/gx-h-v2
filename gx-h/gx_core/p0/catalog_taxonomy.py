@@ -191,14 +191,30 @@ def resolve_method_taxonomy(
 
     if isinstance(native_entry, dict) and native_entry:
         merged = dict(native_entry)
+        source = "plugin_native"
         if companion_match is not None:
-            for key in (
-                "selection_weight", "selection_tier", "optional_input_roles",
-                "default_route", "eval_card", "workflow_card",
-            ):
-                if key not in merged and key in companion_match and companion_match[key] is not None:
-                    merged[key] = companion_match[key]
-        return _clean_taxonomy_record(merged, source="plugin_native")
+            if companion_match.get("errata_version"):
+                # Versioned digest-pinned catalog errata overlay (zero bytes changed in signed plugin)
+                for key in (
+                    "selection_weight", "selection_tier", "optional_input_roles",
+                    "default_route", "eval_card", "workflow_card", "acts_on", "produces",
+                    "errata_version", "independent_dimension", "cannot_override_pose_rmsd_failure",
+                    "compatibility_status",
+                ):
+                    if key in companion_match and companion_match[key] is not None:
+                        if isinstance(merged.get(key), dict) and isinstance(companion_match[key], dict):
+                            merged[key] = {**merged[key], **companion_match[key]}
+                        else:
+                            merged[key] = companion_match[key]
+                source = "plugin_native+catalog_errata"
+            else:
+                for key in (
+                    "selection_weight", "selection_tier", "optional_input_roles",
+                    "default_route", "eval_card", "workflow_card",
+                ):
+                    if key not in merged and key in companion_match and companion_match[key] is not None:
+                        merged[key] = companion_match[key]
+        return _clean_taxonomy_record(merged, source=source)
     if companion_match is not None:
         return _clean_taxonomy_record(companion_match, source="companion_config")
     return {}
@@ -232,6 +248,8 @@ def _clean_taxonomy_record(entry: dict[str, Any], *, source: str) -> dict[str, A
     for key in (
         "resource_form", "implementation_mode", "step_purposes", "produces", "acts_on",
         "default_route", "selection_tier", "eval_card", "workflow_card",
+        "errata_version", "independent_dimension", "cannot_override_pose_rmsd_failure",
+        "compatibility_status",
     ):
         if key in entry and entry[key] is not None:
             out[key] = entry[key]

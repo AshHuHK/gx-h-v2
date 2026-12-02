@@ -1,0 +1,9 @@
+{
+  "schema": "gx.feature_flags/1",
+  "enable_formal_version_routing": false,
+  "enable_evidence_table_and_async_audit": false,
+  "enable_cross_run_rsi": false,
+  "rsi_mode": "shadow",
+  "rsi_canary_rules": [],
+  "notes": "Three independent release flags for Wave 3 formal version routing, same-source evidence table + zero-block async closeout audit, and closed-loop cross-run RSI (shadow -> canary by tool/version/input_condition -> on)."
+}

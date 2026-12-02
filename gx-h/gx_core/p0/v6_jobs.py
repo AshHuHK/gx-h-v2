@@ -940,6 +940,12 @@ def _finish(conn, node, status, *, result=None, job_id=None, source=None, job_st
         if acquisition and status in ("SUCCEEDED", "REUSED"):
             acquired_material.attach(tx, current, acquisition)
         slot_ledger = fault_triage.ledger_for_node(tx, node["node_id"])
+        from . import upgrade_flags, version_routing
+        routing_rec = (
+            version_routing.routing_receipt_for_node(tx, node["node_id"])
+            if upgrade_flags.formal_version_routing(tx, node["run_id"])
+            else None
+        )
         settled_reason = reason or (failure["summary"] if failure and status == "FAILED" else None)
         ev_id = store.append_event(
             tx,
@@ -963,6 +969,7 @@ def _finish(conn, node, status, *, result=None, job_id=None, source=None, job_st
                 "exec_key": current["exec_key"],
                 "reused_from": source,
                 **({"slot_reconciliation": slot_ledger} if slot_ledger else {}),
+                **({"routing_receipt": routing_rec} if routing_rec else {}),
                 **({"failure": failure} if failure and status == "FAILED" else {}),
                 **({"condition": condition} if condition and status == "BLOCKED" else {}),
                 **({"dependency": dependency} if dependency and status == "BLOCKED" else {}),
@@ -993,6 +1000,14 @@ def _finish(conn, node, status, *, result=None, job_id=None, source=None, job_st
             )
     if incident_out and incident_out.get("diagnostic_eligible"):
         fault_triage.maybe_open_triage_module(conn, node["run_id"], incident_out["incident_id"])
+    if status in ("SUCCEEDED", "REUSED", "FAILED"):
+        try:
+            from . import cross_run_rsi, upgrade_flags
+            rsi_pol = upgrade_flags.rsi_rollout_policy(conn, node["run_id"])
+            if rsi_pol.get("enabled") and rsi_pol.get("site_db_path"):
+                cross_run_rsi.SiteRsiStore(rsi_pol["site_db_path"]).reconcile_outcomes_from_run_db(conn, node["run_id"])
+        except Exception:
+            pass
     return True
 
 

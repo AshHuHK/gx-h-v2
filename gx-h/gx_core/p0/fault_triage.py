@@ -805,7 +805,58 @@ def record_node_failure(
     node_dict = dict(node)
     node_id = str(node_dict["node_id"])
     fcode = _extract_failure_code(reason, failure_detail)
-    fp = diagnostic_fingerprint(capability, fcode, reason)
+    detail_map = dict(failure_detail) if isinstance(failure_detail, Mapping) else {}
+    coalescing_5tuple = None
+    from . import upgrade_flags
+    if upgrade_flags.cross_run_rsi(tx, run_id):
+        from . import cross_run_rsi
+        err_sig = cross_run_rsi.extract_error_signature(
+            reason,
+            detail_map.get("stderr") or detail_map.get("stderr_excerpt"),
+            detail_map,
+        )
+        raw_spec = node_dict.get("spec_json")
+        spec_parsed = json.loads(raw_spec) if isinstance(raw_spec, str) and raw_spec else (dict(raw_spec) if isinstance(raw_spec, Mapping) else {})
+        handoff_edge = detail_map.get("handoff_edge")
+        if not handoff_edge:
+            deps = spec_parsed.get("depends_on") or ()
+            if isinstance(deps, (list, tuple)) and deps:
+                up = tx.execute(
+                    "SELECT json_extract(spec_json,'$.capability') FROM v6_nodes WHERE run_id=? AND node_id=?",
+                    (run_id, deps[0]),
+                ).fetchone()
+                handoff_edge = f"{up[0]}->{capability}" if up and up[0] else f"upstream->{capability}"
+            else:
+                handoff_edge = f"direct_input->{capability}"
+        input_origin = detail_map.get("input_origin")
+        if not input_origin:
+            in_refs = spec_parsed.get("inputs") or ()
+            if isinstance(in_refs, Mapping):
+                in_refs = list(in_refs.values())
+            if isinstance(in_refs, (list, tuple)) and in_refs:
+                first_in = str(in_refs[0])
+                # Map node-local refs back to their producing capability or artifact origin so concurrent
+                # sibling nodes derived from the same upstream origin coalesce properly.
+                if first_in.startswith("node_"):
+                    up = tx.execute(
+                        "SELECT json_extract(spec_json,'$.capability'), branch_id FROM v6_nodes WHERE run_id=? AND node_id=?",
+                        (run_id, first_in),
+                    ).fetchone()
+                    input_origin = f"origin:{up[0]}:{up[1]}" if up and up[0] else f"origin:{node_dict.get('branch_id')}"
+                else:
+                    input_origin = f"artifact:{first_in}"
+            else:
+                input_origin = "no_input"
+        coalescing_5tuple = cross_run_rsi.compute_5tuple_coalescing_key(
+            run_id=run_id,
+            handoff_edge=str(handoff_edge),
+            input_origin=str(input_origin),
+            method_version=capability,
+            error_signature=err_sig,
+        )
+        fp = coalescing_5tuple["fingerprint"]
+    else:
+        fp = diagnostic_fingerprint(capability, fcode, reason)
     ledger = dict(slot_ledger) if slot_ledger is not None else ledger_for_node(tx, node_id)
     input_sig = _node_input_signature(capability, node_dict, ledger)
     ev_digest = _incident_evidence_digest(capability, fcode, fp, input_sig, ledger, failure_detail)
@@ -819,7 +870,6 @@ def record_node_failure(
         failure_detail=failure_detail,
     )
     now = clock.now_iso()
-    detail_map = dict(failure_detail) if isinstance(failure_detail, Mapping) else {}
     receipt_obj = {
         "node_id": node_id,
         "branch_id": node_dict.get("branch_id"),
@@ -830,6 +880,7 @@ def record_node_failure(
         "event_id": event_id,
         "input_signature": input_sig,
         "evidence_digest": ev_digest,
+        **({"coalescing_key_5tuple": coalescing_5tuple} if coalescing_5tuple is not None else {}),
     }
     existing = tx.execute(
         "SELECT * FROM p0_fault_incidents WHERE run_id=? AND capability_id=? AND failure_code=? AND diagnostic_fingerprint=?",
@@ -900,8 +951,10 @@ def record_node_failure(
             ),
         )
         last_diag_digest = existing["last_diagnosed_evidence_digest"]
+        in_flight_diag = eff_status == "DIAGNOSING"
         diag_eligible = (
-            eff_classification in DIAGNOSTIC_ELIGIBLE_CLASSIFICATIONS
+            not in_flight_diag
+            and eff_classification in DIAGNOSTIC_ELIGIBLE_CLASSIFICATIONS
             and last_diag_digest != ev_digest
         )
         return {
@@ -921,6 +974,7 @@ def record_node_failure(
             "evidence_digest": ev_digest,
             "diagnostic_wake_count": int(existing["diagnostic_wake_count"] or 0),
             "diagnostic_eligible": diag_eligible,
+            **({"coalescing_key_5tuple": coalescing_5tuple} if coalescing_5tuple is not None else {}),
         }
 
     inc_id = "inc_" + ids.sha256_of_obj([run_id, capability, fcode, fp])[:24]
@@ -999,6 +1053,7 @@ def record_node_failure(
         "evidence_digest": ev_digest,
         "diagnostic_wake_count": 0,
         "diagnostic_eligible": classification in DIAGNOSTIC_ELIGIBLE_CLASSIFICATIONS,
+        **({"coalescing_key_5tuple": coalescing_5tuple} if coalescing_5tuple is not None else {}),
     }
 
 
@@ -1421,6 +1476,14 @@ def maybe_open_triage_module(
                 subject_kind="incident",
                 subject_id=incident_id,
                 payload=receipt,
+            )
+            from .. import metrics as _metrics
+            _metrics.record(
+                "fault_diagnostic_subseat_opened",
+                run_id=run_id,
+                telemetry_purpose="background_diagnosis",
+                incident_id=incident_id,
+                module_instance_id=instance,
             )
             return receipt
     except (BudgetExceeded, GxError, sqlite3.Error):

@@ -675,7 +675,42 @@ def commit_report(conn, plan):
 
 
 def submit_report(conn, **call):
-    return commit_report(conn, prepare_report(conn, **call))
+    plan = prepare_report(conn, **call)
+    receipt = commit_report(conn, plan)
+    try:
+        run_id = call.get("run_id")
+        if (
+            run_id
+            and not conn.in_transaction
+            and isinstance(receipt, dict)
+            and receipt.get("status") == "COMPLETE"
+            and not (isinstance(plan, Report) and isinstance(plan.bundle.get("diagnostic_summary"), dict))
+        ):
+            from . import evidence_audit_closeout, upgrade_flags
+            if upgrade_flags.evidence_table_and_async_audit(conn, run_id):
+                payload = call.get("payload") if isinstance(call.get("payload"), dict) else {}
+                parts = []
+                for f in payload.get("findings") or ():
+                    if isinstance(f, dict) and isinstance(f.get("text"), str):
+                        parts.append(f["text"])
+                for ns in payload.get("next_steps") or ():
+                    if isinstance(ns, str):
+                        parts.append(ns)
+                draft_text = "\n".join(parts).strip()
+                if draft_text:
+                    ev_table = evidence_audit_closeout.build_evidence_table(conn, run_id)
+                    evidence_audit_closeout.trigger_async_closeout_audit(
+                        conn,
+                        run_id,
+                        trigger_kind="module_report_recommendation",
+                        trigger_event_id=receipt.get("event_id"),
+                        draft_text=draft_text,
+                        draft_version=str(receipt.get("report_sha256") or receipt.get("report_ref") or ""),
+                        evidence_table=ev_table,
+                    )
+    except Exception:
+        pass
+    return receipt
 
 
 def partial(conn, module, reason):

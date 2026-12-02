@@ -105,7 +105,7 @@
       "wall_seconds": 1800,
       "memory_mib": 32768,
       "gpu": {
-        "scope": "protein_design",
+        "scope": "generative_protein_design",
         "memory_mib": 16384
       }
     },

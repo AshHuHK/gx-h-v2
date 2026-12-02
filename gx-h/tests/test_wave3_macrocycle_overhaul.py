@@ -290,6 +290,24 @@ class Wave3MacrocycleOverhaulTests(unittest.TestCase):
 
     def test_06_collection_parity_and_env_allowlist(self):
         self.assertIn("NUMPY_MADVISE_HUGEPAGE", cap_manifest.LAUNCH_ENV_ALLOWED)
+        limits = json.loads((config.CONFIG_DIR / "limits.json").read_text())
+        allowed_gpu_scopes = set(limits["switches"]["gpu_jobs"]["scope"])
+        plugins_root = config.HARNESS_ROOT / "plugins" / "installed"
+        for rel in (
+            "org.gx.model-af2-macrocycle/1.0.0",
+            "org.gx.model-colabfold/1.1.0",
+            "org.gx.model-protenix/1.2.1",
+            "org.gx.model-protenix/1.3.1",
+            "org.gx.model-colabdesign/2.0.0",
+        ):
+            for mf in (plugins_root / rel / "methods").glob("*.json"):
+                doc = json.loads(mf.read_text())
+                gpu = (doc.get("manifest") or {}).get("resources", {}).get("gpu")
+                if isinstance(gpu, dict):
+                    self.assertIn(
+                        gpu.get("scope"), allowed_gpu_scopes,
+                        f"{mf.name} declares disallowed gpu.scope={gpu.get('scope')!r}",
+                    )
         wp = json.loads((config.CONFIG_DIR / "workflow_packages.json").read_text())
         ssa = json.loads((config.CONFIG_DIR / "science_site_access.json").read_text())
         for coll in ("macrocycle_design", "fold_orthogonal", "protein_design"):

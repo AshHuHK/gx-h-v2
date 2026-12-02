@@ -1,0 +1,62 @@
+{
+  "manifest": {
+    "capability_id": "github-source-readonly",
+    "version": "1",
+    "kind": "SCIENTIFIC_TOOL",
+    "env_id": "control-plane-python",
+    "entry": {
+      "argv_template": [
+        "{env.python}",
+        "-I",
+        "-B",
+        "{entry_script}",
+        "github",
+        "--repo={param.repo}",
+        "--ref={param.ref}",
+        "--paths={param.paths}",
+        "--issues={param.issues}",
+        "--prs={param.prs}",
+        "--include-comments={param.include_comments}",
+        "--out",
+        "{out.dir}"
+      ]
+    },
+    "method_card": {
+      "family": "open_repository_source",
+      "objective": "Fetch read-only metadata, commit SHA, README/file/directory snapshots, and Issue/PR discussions with exact content SHA-256 from an official public GitHub repository.",
+      "mechanism": "Use inputs=[] and parameter repo ('owner/name') plus optional ref, paths (list or comma-separated relative paths), issues (list or CSV of issue numbers), prs (list or CSV of PR numbers), and include_comments ('true'/'false'). All HTTPS GET requests use the explicit Clash proxy tunnel against api.github.com and raw.githubusercontent.com only.",
+      "estimator": "github-snapshot.json and acquisition.json record resolved commit SHA, bounded file/directory snapshots, Issue/PR metadata and patches, and exact SHA-256 digests for every response and file.",
+      "training_data_lineage": "Public GitHub API and raw source records; no trained model."
+    },
+    "source": {
+      "path": "{harness}/plugins/installed/org.gx.open-repo-sources/1.0.0/methods/open_repos.py",
+      "sha256": "2ea6aba179b7b122908aa9edf599feba851ee2417a08560c1aebc635aca8e5c2"
+    },
+    "licence": "GX release source. Upstream repository contents retain their original licences.",
+    "licence_basis": "Read-only inspection of public GitHub repositories via official API and raw endpoints.",
+    "resources": {
+      "cpu_threads": 1,
+      "wall_seconds": 120
+    },
+    "weights": [],
+    "required_data": [],
+    "outputs": [
+      {
+        "name": "github-snapshot.json",
+        "kind": "file:github_source_snapshot",
+        "nature": "analysis",
+        "required": true,
+        "media_type": "application/json"
+      },
+      {
+        "name": "acquisition.json",
+        "kind": "file:source_acquisition",
+        "nature": "analysis",
+        "required": true,
+        "media_type": "application/json"
+      }
+    ],
+    "limitations": "Read-only bounded snapshot (at most 16 paths, 10 issues, 10 PRs, 512 KiB per file). Never executes downloaded code or downloads binary weights. Unauthenticated GitHub API rate limits (60 req/hr) apply; raw.githubusercontent.com fallback is attempted for direct files."
+  },
+  "entry_script": "methods/open_repos.py"
+}

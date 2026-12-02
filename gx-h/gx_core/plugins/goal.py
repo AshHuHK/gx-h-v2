@@ -99,7 +99,7 @@ def for_start(ctx, requested, references, *, module_catalog=None, required_provi
         receipt = shipped.attach(ctx, ref, package=package)
         view = registry.candidate(ctx.conn, cap)
         method = view["manifest"]
-        descriptor = {"method": method.get("method_card"), "inputs": manifest.input_roles(method),
+        descriptor = {"method": method.get("method_card"), "inputs": manifest.ordered_input_roles(method),
                       "outputs": method["outputs"], "limitations": method.get("limitations")}
         if method.get("applicable_domain"):
             descriptor["applicable_domain"] = method["applicable_domain"]
@@ -198,7 +198,11 @@ def method(conn, run_id, capability, *, historical=False, module_binding=None):
 
 def tools_for_catalog(rows):
     result = {}
-    reserved = set(contracts.native_goal_tool_names()) | {"gx_read_artifact", "gx_task_context", "gx_close_run"}
+    reserved = (
+        set(contracts.native_goal_tool_names())
+        | {"gx_read_artifact", "gx_task_context", "gx_close_run", "gx_python_transform",
+           "gx_request_guidance", "gx_reply_module"}
+    )
     for row in rows:
         plugin = _provider(row)
         if plugin:

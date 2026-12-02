@@ -1,0 +1,30 @@
+{
+  "id": "org.gx.biophys-filter",
+  "version": "1.2.0",
+  "api_version": "1.0",
+  "kind": "bundle",
+  "entrypoint": "plugin:register",
+  "gx_compat": ">=3.0,<4.0",
+  "dependencies": [],
+  "labels": {
+    "gx_capability_collections": "biophys_filter,macrocycle_design,protein_design",
+    "gx_catalog_aliases": "Rosetta,Rosetta interface,Rosetta界面打分,界面生物物理过滤,界面打分v2",
+    "gx_capability_tags": "interface_biophysics_filter,biophys_filter,binder_design,protein_design,macrocycle_design,interface_scoring,coordinate_provenance",
+    "gx_capability_tags_zh": "界面生物物理过滤,结合界面打分,结合剂设计,蛋白设计,环肽设计,坐标血缘核验",
+    "gx_required_governed_roles": "target_spec",
+    "gx_science_io": "gx.target_spec/1|2 + structure (+ optional candidate_cohort) -> gx.candidate_cohort/4"
+  },
+  "extensions": [
+    {
+      "id": "rosetta-interface-filter",
+      "contract": "capability",
+      "version": "2.0"
+    },
+    {
+      "id": "rosetta-interface-filter-binding",
+      "contract": "goal_method",
+      "version": "2.0"
+    }
+  ],
+  "description": "Coordinate-provenance-closed BindCraft/PyRosetta interface scorer: verifies frozen receptor immutability, candidate derived-structure SHA-256 and 3D binder sequence match, blocks parent-scaffold impersonation of redesigned candidates while preserving explicit baseline_control scoring."
+}

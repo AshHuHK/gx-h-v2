@@ -110,7 +110,15 @@
         "acceptance.science_plugins.test_bindcraft_gpu_job.BindCraftGpuJob.test_the_station_leases_a_gpu_and_drives_bindcraft",
         "acceptance.science_plugins.test_wave1_protein_design_chain.Wave1ProteinDesignLiveChainTests.test_03_live_rfd4_v2_to_mpnn_and_rosetta_in_one_goal",
         "acceptance.science_plugins.test_wave1_protein_design_chain.Wave1ProteinDesignStaticTests.test_01_dual_path_discovery_and_immutable_v2_packages",
-        "acceptance.science_plugins.test_wave1_protein_design_chain.Wave1ProteinDesignStaticTests.test_02_gpu_quota_and_scope_refusals"
+        "acceptance.science_plugins.test_wave1_protein_design_chain.Wave1ProteinDesignStaticTests.test_02_gpu_quota_and_scope_refusals",
+        "acceptance.science_plugins.test_wave25_brain_autonomy_gate.Wave25FusionReleaseGateTests.test_17_ordered_named_slots_governed_convergence_and_all_83_plugins",
+        "acceptance.science_plugins.test_wave25_brain_autonomy_gate.Wave25FusionReleaseGateTests.test_18_incident_coalescing_on_demand_fault_triage_and_zero_overhead_normal_run",
+        "acceptance.science_plugins.test_wave3_comprehensive_upgrade.Wave3ComprehensiveUpgradeTests.test_01_dim1_unified_base_set_six_views_readiness_multipath_and_bilingual",
+        "acceptance.science_plugins.test_wave3_comprehensive_upgrade.Wave3ComprehensiveUpgradeTests.test_02_dim2_cross_domain_guard_and_exploration_freedom_apnovo",
+        "acceptance.science_plugins.test_wave3_comprehensive_upgrade.Wave3ComprehensiveUpgradeTests.test_03_dim3_fixed_receptor_mpnn_effective_mask_and_bridge_exit_quarantine",
+        "acceptance.science_plugins.test_wave3_comprehensive_upgrade.Wave3ComprehensiveUpgradeTests.test_04_dim4_bridge_derivation_and_parent_scaffold_impersonation_guard",
+        "acceptance.science_plugins.test_wave3_comprehensive_upgrade.Wave3ComprehensiveUpgradeTests.test_05_dim5_boltz2_chemical_identity_parse_graph_anti_gaming_and_gate11",
+        "acceptance.science_plugins.test_wave3_comprehensive_upgrade.Wave3ComprehensiveUpgradeTests.test_06_dim6_zero_overhead_isolation_readonly_diagnostic_and_incremental_exec_key"
       ],
       "full_only_required_tests": [
         "acceptance.science_plugins.test_no_global_codex.NoGlobalCodex.test_the_exempt_observer_really_only_observes"

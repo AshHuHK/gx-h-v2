@@ -1,0 +1,34 @@
+{
+  "id": "org.gx.open-repo-sources",
+  "version": "1.0.0",
+  "api_version": "1.0",
+  "kind": "bundle",
+  "entrypoint": "plugin:register",
+  "gx_compat": ">=3.0,<4.0",
+  "dependencies": [],
+  "labels": {
+    "gx_capability_collections": "public_sources",
+    "gx_catalog_kind": "research",
+    "gx_catalog_aliases": "GitHub readonly,Zenodo readonly,GitHub source,open repository,开源仓库,代码仓库,GitHub只读,Zenodo只读",
+    "gx_capability_tags": "github_readonly,zenodo_readonly,open_repository,public_sources,workflow_discovery",
+    "gx_capability_tags_zh": "开源仓库,代码仓库,GitHub只读,Zenodo只读,工作流调研"
+  },
+  "extensions": [
+    {
+      "id": "github-source-readonly",
+      "version": "1.0",
+      "contract": "capability"
+    },
+    {
+      "id": "zenodo-source-readonly",
+      "version": "1.0",
+      "contract": "capability"
+    },
+    {
+      "id": "open-repo-methods",
+      "version": "1.0",
+      "contract": "goal_method"
+    }
+  ],
+  "description": "Read-only public GitHub (repo/commit/paths/issues/PRs with content SHA-256) and Zenodo metadata snapshot methods routed through the station Clash proxy."
+}

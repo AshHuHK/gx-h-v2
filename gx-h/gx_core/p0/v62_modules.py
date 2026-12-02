@@ -131,9 +131,12 @@ def _operations(conn, row):
 
 
 def visible_refs(conn, row, *, verified_jobs=None):
-    from . import v621_assignment
-    refs = list(json.loads(row["grant_json"])["input_refs"])
+    from . import python_transform, v621_assignment
+    grant = json.loads(row["grant_json"])
+    refs = list(grant["input_refs"])
+    refs.extend(grant.get("guidance_attachment_refs", ()))
     refs.extend(m["artifact_ref"] for m in v621_assignment.for_module(conn, row))
+    refs.extend(python_transform.scope_refs(conn, row["run_id"], row["scope"]))
     refs.extend(n["result_ref"] for n in _nodes(conn, row) if n["result_ref"])
     if verified_jobs is None:
         # Authority is attached to the collector's frozen task, including after a cold claim.
@@ -245,7 +248,18 @@ def _brief(conn, row, nodes, proofs):
     for field in ("researcher", "route_intent", "communication"):
         if field in grant:
             module[field] = grant[field]
-    funds = budgets.state(conn, row["budget_ref"])
+    from . import budget_pool, prerequisites, v62_budget
+    if budget_pool.enabled(conn, row["run_id"]):
+        funds = v62_budget.view_for_scope(conn, row["run_id"], row["scope"])
+        budget_view = {
+            k: funds[k]
+            for k in ("limits", "spent", "reserved", "available", "budget_pool_policy", "root_pooled_lines", "budget_estimates")
+            if k in funds
+        }
+    else:
+        funds = budgets.state(conn, row["budget_ref"])
+        budget_view = {k: funds[k] for k in ("limits", "spent", "reserved", "available")}
+    prereq_receipts = prerequisites.active_receipts(conn, row["run_id"], scope=row["scope"])
     operations = _operations(conn, row)
     # A new decision receives confirmed references and field summaries, never another scope's materials.
     from . import v621_policy
@@ -269,11 +283,28 @@ def _brief(conn, row, nodes, proofs):
     if guidance := pi_method_scope.guidance(conn, row["run_id"]):
         module["pi_method_guidance"] = guidance
     subscriptions = research_topics.subscribed_topics(conn,row) if modern and handoff else []
-    raw_materials = [*snapshot["materials"], *v621_assignment.for_module(conn, row)]
+    raw_materials = [
+        *snapshot["materials"],
+        *v621_assignment.for_module(conn, row),
+        *(grant.get("guidance_attachments_meta") or ()),
+    ]
+    from . import fault_triage, module_guidance
+    guidance_history = module_guidance.history_for_module(conn, row["run_id"], row["module_instance_id"])
+    triage_ctx = fault_triage.triage_context_for_module(conn, row["run_id"], grant)
+    latest_guidance_reply = (
+        guidance_history[-1]["reply"]
+        if guidance_history and guidance_history[-1].get("status") == "REPLIED"
+        else None
+    )
+    predecessor_handoff = grant.get("predecessor_handoff") or snapshot.get("predecessor_handoff")
     brief_dict = {
         **({"harness_policy": marker} if modern else {}),
         **({"subscribed_topics": subscriptions} if subscriptions else {}),
         **({"pi_dialogue": dialogue} if dialogue else {}),
+        **({"guidance_history": guidance_history} if guidance_history else {}),
+        **({"latest_guidance_reply": latest_guidance_reply} if latest_guidance_reply else {}),
+        **({"predecessor_handoff": predecessor_handoff} if predecessor_handoff else {}),
+        **({"fault_triage_context": triage_ctx} if triage_ctx else {}),
         **({"researcher_handoff": True, "peer_hints": research_handoff.inbox(conn, row["run_id"], row["scope"])}
            if handoff else {}),
         "run_id": row["run_id"],
@@ -295,7 +326,8 @@ def _brief(conn, row, nodes, proofs):
         "capabilities": summaries,
         **binding,
         **({"capability_view":{"revision":revision["revision"], "digest":revision["digest"]}} if revision else {}),
-        "budget": {k: funds[k] for k in ("limits", "spent", "reserved", "available")},
+        "budget": budget_view,
+        **({"prerequisite_receipts": prereq_receipts} if prereq_receipts else {}),
         "branches": [{"branch_id": row["branch_id"], "status": "OPEN", "budget_limits": funds["limits"]}],
         "nodes": nodes,
         "claims": [{k: target[k] for k in ("claim_revision_id", "statement", "scope")}
@@ -365,6 +397,16 @@ def _brief(conn, row, nodes, proofs):
         upstream_report_refs=upstream_report_refs,
         extra_context=extra_context or None,
     )
+    if (
+        pi_method_scope.is_working_plan_policy(conn, row["run_id"])
+        and "gx_query_catalog" in brief_dict.get("allowed_tools", ())
+    ):
+        from . import capability_summary
+        run_row = conn.execute("SELECT inputs_json FROM runs WHERE run_id=?", (row["run_id"],)).fetchone()
+        run_inputs = json.loads(run_row[0])["inputs"] if run_row else {}
+        brief_dict["capability_summary"] = capability_summary.build_summary(
+            conn, row["run_id"], brief_dict, run_inputs, scope=row["scope"]
+        )
     return brief_dict
 
 
@@ -383,6 +425,14 @@ def _pending_input(conn, row, task):
             AND run_id=? AND kind=? AND event_id>? AND json_extract(payload_json,'$.previous_task_id')=? LIMIT 1""",
             (row["module_instance_id"], row["run_id"], v621_assignment.GRANTED, cursor[0], task["task_id"])).fetchone():
         return True
+    grant = json.loads(row["grant_json"] or "{}")
+    if grant.get("fault_triage_incident_id"):
+        from . import fault_triage
+        if conn.execute(
+            "SELECT 1 FROM events WHERE run_id=? AND event_id>? AND kind=? AND subject_id=? LIMIT 1",
+            (row["run_id"], cursor[0], fault_triage.EVENT_TRIAGE_RECOVERED, grant["fault_triage_incident_id"]),
+        ).fetchone():
+            return True
     return conn.execute("SELECT 1 FROM events WHERE run_id=? AND event_id>? AND kind='v6.node.waiting' "
                         "AND json_extract(payload_json,'$.funding_scope')=? LIMIT 1",
                         (row["run_id"], cursor[0], row["scope"])).fetchone() is not None
@@ -477,6 +527,56 @@ def _new_task(tx, row, *, previous=None, verified_nodes=None, proofs=()):
     return _task(tx, row)
 
 
+def create_guidance_continuation_task(tx, row, guidance_row):
+    """Create the READY continuation task after Run Lead replies via gx_reply_module."""
+    rid, scope = row["run_id"], row["scope"]
+    nodes = _nodes(tx, row)
+    proofs = _verified_jobs(tx, row, nodes)
+    brief = _brief(tx, row, nodes, proofs)
+    brief["verified_jobs"] = list(proofs)
+    cursor = tx.execute("SELECT coalesce(max(event_id),0) FROM events WHERE run_id=?", (rid,)).fetchone()[0]
+    key = "v625.guidance:" + ids.sha256_of_obj([row["module_instance_id"], guidance_row["guidance_id"]])
+    from . import seat_routing
+    seat_spec = seat_routing.load_scope_seat(tx, rid, scope)
+    if seat_spec is None:
+        grant = json.loads(row["grant_json"])
+        seat_spec = seat_routing.resolve_and_persist_scope_seat(
+            tx, rid, scope, module_id=row["module_id"],
+            capabilities=grant.get("capabilities", ()), tools=grant.get("tools", ()),
+        )
+    tid = v6_goal.persist_brief(
+        tx, rid, scope, brief, brief["head"], row["goal_version"], key, cursor,
+        row["budget_ref"], seat_spec=seat_spec,
+    )
+    prev_root = json.loads(guidance_row["previous_root_json"]) if guidance_row["previous_root_json"] else {}
+    task_row = tx.execute("SELECT input_json FROM tasks WHERE task_id=?", (tid,)).fetchone()
+    task_input = json.loads(task_row["input_json"])
+    task_input["guidance_continuation"] = {
+        "guidance_id": guidance_row["guidance_id"],
+        "module_instance_id": row["module_instance_id"],
+        "round_index": guidance_row["round_index"],
+        "resume_thread_id": guidance_row["requester_thread_id"],
+        "resume_pool_id": guidance_row["requester_pool_id"] or seat_spec.get("pool_id"),
+        "previous_root": prev_root,
+        "reply_message": guidance_row["reply_message"],
+        "attachment_refs": json.loads(guidance_row["reply_attachments_json"] or "[]"),
+    }
+    tx.execute("UPDATE tasks SET input_json=? WHERE task_id=?", (store._j(task_input), tid))
+    store.append_event(
+        tx, run_id=rid, kind="v625.module.guidance_task_continued", actor=OWNER,
+        subject_kind="task", subject_id=tid,
+        payload={
+            "module_instance_id": row["module_instance_id"],
+            "guidance_id": guidance_row["guidance_id"],
+            "round_index": guidance_row["round_index"],
+            "previous_task_id": guidance_row["requester_task_id"],
+            "resume_thread_id": guidance_row["requester_thread_id"],
+            "resume_pool_id": guidance_row["requester_pool_id"],
+        },
+    )
+    return _task(tx, row)
+
+
 @dataclass(frozen=True)
 class Opening:
     identity: dict
@@ -517,7 +617,7 @@ def _open_authority(conn, identity, key, digest):
 
 def delegation_options(conn, run_id, declaration):
     """Intersect the template's research methods with frozen site/PI choices and current bans."""
-    from . import capability_views, catalog_index, harness_policy, intent, v62_catalog, v62_native
+    from . import capability_views, catalog_index, harness_policy, intent, python_transform, v62_catalog, v62_native
 
     tools = list(declaration["tools"])
     if "gx_read_artifact" in tools and "gx_read_source" not in tools:
@@ -525,6 +625,13 @@ def delegation_options(conn, run_id, declaration):
     if (v62_native.SKILL_READERS.issubset(tools) and v62_native.PROPOSE_SKILL not in tools
             and harness_policy.current(conn, run_id)):
         tools.append(v62_native.PROPOSE_SKILL)
+    if (harness_policy.active(conn, run_id) and "gx_decide_revision" in tools
+            and python_transform.TOOL_NAME not in tools):
+        tools.append(python_transform.TOOL_NAME)
+    if harness_policy.active(conn, run_id) and "gx_submit_module_report" in tools:
+        from . import module_guidance
+        if module_guidance.REQUEST_TOOL not in tools:
+            tools.append(module_guidance.REQUEST_TOOL)
     if "gx_decide_revision" not in tools:
         return tools, {}
     choices = capability_views.active_options(conn, run_id, v62_catalog._inputs(conn, run_id))
@@ -554,7 +661,10 @@ def prepare_open(conn, *, run_id, task_id, lease_id, thread_id, turn_id, call_id
         raise RuntimeError("Prepare module inputs and provider declaration before acquiring the writer")
     from . import harness_policy
     autonomous = harness_policy.active(conn, run_id)
-    extra = {"researcher", "method_choices", "communication", "route_intent"} if autonomous else set()
+    extra = (
+        {"researcher", "method_choices", "communication", "route_intent", "budget_estimates", "predecessor_module_instance_id"}
+        if autonomous else set()
+    )
     required = {
         "module_id",
         "module_version",
@@ -573,7 +683,7 @@ def prepare_open(conn, *, run_id, task_id, lease_id, thread_id, turn_id, call_id
     ):
         raise SchemaInvalid("Invalid fields for a module delegation")
     _strings(payload, ["module_id", "module_version", "focus", "expected_delivery", "operation_key"])
-    _strings(payload, [k for k in ("researcher", "route_intent", "seat_category") if k in payload])
+    _strings(payload, [k for k in ("researcher", "route_intent", "seat_category", "predecessor_module_instance_id") if k in payload])
     if payload.get("communication", "shared") not in ("shared", "isolated"):
         raise SchemaInvalid("communication must be shared or isolated")
     refs = _list(payload["input_refs"], "input_refs")
@@ -585,6 +695,8 @@ def prepare_open(conn, *, run_id, task_id, lease_id, thread_id, turn_id, call_id
     if type(payload["round"]) is not int or payload["round"] < 1:
         raise SchemaInvalid("A research round must be a positive integer")
     budgets.check_amounts(payload["sub_budget"], what="module sub_budget")
+    if "budget_estimates" in payload:
+        budgets.check_amounts(payload["budget_estimates"], what="module budget_estimates")
     ident = dict(run_id=run_id, task_id=task_id, lease_id=lease_id, thread_id=thread_id, turn_id=turn_id)
     sha = ids.sha256_of_obj(payload)
     prior, task, goal = _open_authority(conn, ident, payload["operation_key"], sha)
@@ -625,6 +737,23 @@ def prepare_open(conn, *, run_id, task_id, lease_id, thread_id, turn_id, call_id
     frozen = json.loads(task["snapshot_json"])
     if set(caps) - set(decl["capabilities"]):
         raise ScopeDenied("Requested module methods exceed the parent and declaration grants")
+    from . import module_guidance
+    handoffs = (
+        module_guidance.predecessor_handoff(
+            conn,
+            run_id,
+            predecessor_module_instance_id=payload.get("predecessor_module_instance_id"),
+            input_refs=refs,
+        )
+        if autonomous
+        else []
+    )
+    if handoffs:
+        lead_visible = set(json.loads(task["visible_refs_json"]))
+        for h in handoffs:
+            rep = h.get("report_ref")
+            if rep and rep in lead_visible and rep not in refs:
+                refs.append(rep)
     materials = v62b_handoff.select_materials(conn, task, frozen, refs, decl["input_roles"],
                                              published_only=decl.get("published_inputs_only", False))
     if "gx_review_evidence" in tools and frozen.get("catalog_discovery"):
@@ -649,7 +778,11 @@ def prepare_open(conn, *, run_id, task_id, lease_id, thread_id, turn_id, call_id
         grant["commission_inputs"] = refs  # Preserve explicit ports when a released report expands to its sources.
     if local_choices and "gx_select_capability" in tools:
         grant["method_options"] = local_choices
-    grant.update({k:payload[k] for k in ("researcher", "communication", "route_intent") if k in payload})
+        if "method_choices" in payload:
+            grant["explicit_method_choices"] = True
+    grant.update({k: payload[k] for k in ("researcher", "communication", "route_intent", "budget_estimates", "predecessor_module_instance_id") if k in payload})
+    if handoffs:
+        grant["predecessor_handoff"] = handoffs
     if decl.get("method_profiles"):
         grant["method_profiles"] = decl["method_profiles"]
     if decl.get("catalog_access") == "public_methods" and "gx_query_catalog" in tools:
@@ -670,6 +803,8 @@ def prepare_open(conn, *, run_id, task_id, lease_id, thread_id, turn_id, call_id
     )
     if targets:
         snapshot["target_claims"] = targets
+    if handoffs:
+        snapshot["predecessor_handoff"] = handoffs
     return Opening(
         dict(ident, call_id=call_id),
         json.loads(store._j(payload)),
@@ -772,6 +907,10 @@ def commit_open(conn, plan):
             }
             for card in plan.snapshot["capabilities"]
         ]
+        handoff_seat_category = None
+        if plan.grant.get("predecessor_handoff"):
+            first_pred = plan.grant["predecessor_handoff"][0]
+            handoff_seat_category = first_pred.get("predecessor_seat_category")
         seat_spec = seat_routing.resolve_and_persist_scope_seat(
             tx,
             rid,
@@ -780,7 +919,7 @@ def commit_open(conn, plan):
             capabilities=plan.grant["capabilities"],
             capability_cards=cards_for_seat,
             tools=plan.grant["tools"],
-            requested_seat_category=p.get("seat_category"),
+            requested_seat_category=p.get("seat_category") or handoff_seat_category,
         )
         task = _new_task(tx, _module(tx, rid, scope))
         answer = dict(
@@ -841,6 +980,8 @@ def _end(tx, row, status, reason):
         return False
     instance, rid = row["module_instance_id"], row["run_id"]
     tx.execute("UPDATE v62_modules SET status=? WHERE module_instance_id=?", (status, instance))
+    from . import module_guidance
+    module_guidance.cancel_open_for_module(tx, instance)
     task = _task(tx, row)
     if task and task["status"] in v6_goal.ACTIVE_TASKS:
         v6_goal.cancel_decision(tx, rid, task["task_id"], reason=reason)
@@ -930,6 +1071,9 @@ def _progress(conn, row):
             except ScopeDenied:
                 return False
     if research_dialogue.blocked(conn, rid, scope=scope):
+        return False
+    from . import module_guidance
+    if module_guidance.has_open_request(conn, row["module_instance_id"]):
         return False
     task = _task(conn, row)
     reason = v62_budget.exhausted(conn, row) or v62_reports.exhausted_report_repairs(conn, task)

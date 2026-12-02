@@ -40,6 +40,7 @@ from ..errors import (
     ArtifactNotFound,
     CapabilityNotApproved,
     ContentHashMismatch,
+    EnvNotReady,
     GxError,
     ImplementationGap,
     SchemaInvalid,
@@ -185,7 +186,13 @@ def register_candidate(
     capability_id, version = manifest["capability_id"], manifest["version"]
     capability_version = manifest_mod.capability_version(manifest)
 
-    environments.get(conn, manifest["env_id"])  # ENV_NOT_READY when it is not registered
+    try:
+        environments.get(conn, manifest["env_id"])  # ENV_NOT_READY when it is not registered
+    except EnvNotReady:
+        if not conn.in_transaction:
+            from . import science_sites
+            science_sites.ensure_registered(conn, manifest["env_id"], actor=ctx.actor)
+        environments.get(conn, manifest["env_id"])
     for name in ("entry_script", "parser"):
         if canonical.get(name) is not None:
             _check_script_ref(conn, canonical[name], where=name)

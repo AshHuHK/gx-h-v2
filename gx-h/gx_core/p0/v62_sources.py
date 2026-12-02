@@ -644,6 +644,96 @@ def call_tool(conn, tool, payload, *, run_id, task_id, lease_id, thread_id, turn
         return answer
 
 
+def read_for_subagent(
+    conn,
+    payload,
+    *,
+    run_id,
+    parent_root,
+    parent_turn_id,
+    child_thread_id,
+    child_turn_id,
+    child_call_id,
+):
+    """Strictly read-only gx_read_source for a verified direct same-pool native subagent."""
+    from . import harness_policy, research_handoff
+    searchable = isinstance(payload, dict) and 'query' in payload and (
+        research_handoff.active(conn, run_id) or harness_policy.current(conn, run_id)
+    )
+    errors = schema.validate(payload, source_spec(READ, searchable=searchable)['inputSchema'])
+    if errors:
+        raise SchemaInvalid(', '.join(errors[:4]))
+    if any(isinstance(v, str) and not v.strip() or type(v) is int and v < 0 for v in payload.values()):
+        raise SchemaInvalid('Source text and references must be nonempty, and indices nonnegative')
+    if READ not in json.loads(parent_root['tool_names_json'] or '[]'):
+        raise ScopeDenied('The parent seat has no grant for gx_read_source')
+    task = conn.execute(
+        """SELECT dt.*, t.kind, c.event_cursor, c.snapshot_json
+           FROM v6_decision_tasks dt JOIN tasks t USING(task_id)
+           JOIN research_contexts c USING(context_ref)
+           WHERE dt.task_id=? AND dt.run_id=?""",
+        (parent_root['task_id'], run_id),
+    ).fetchone()
+    if task is None:
+        raise ScopeDenied('The parent seat has no active decision context for gx_read_source')
+    scope = task['scope']
+    packet = store.loads(task, 'snapshot_json')
+    visible = set(json.loads(task['visible_refs_json']))
+    module = None
+    if scope.startswith('module:'):
+        module = conn.execute(
+            'SELECT module_instance_id,open_key,grant_json FROM v62_modules WHERE run_id=? AND scope=?',
+            (run_id, scope),
+        ).fetchone()
+        if module is None:
+            raise ScopeDenied('Parent module is no longer active')
+        grant = json.loads(module['grant_json'])
+        if READ not in grant['tools'] or READ not in packet['allowed_tools']:
+            raise ScopeDenied('gx_read_source is outside the parent module grant')
+        visible &= {m['artifact_ref'] for m in packet['materials']}
+        visible.update(grant.get('guidance_attachment_refs', ()))
+    elif scope != 'run' or READ not in packet.get('source_tools', ()):
+        raise ScopeDenied('The parent Lead has no delegated gx_read_source tool')
+    sref = payload['source_ref']
+    if sref not in visible:
+        raise ScopeDenied('The requested source is outside the parent seat visibility')
+    if module is not None:
+        from . import recipe_holdout
+        recipe_holdout.check_adopted_module(conn, run_id, module['open_key'], module['module_instance_id'], [sref])
+    identity = {
+        'run_id': run_id,
+        'task_id': parent_root['task_id'],
+        'lease_id': parent_root['lease_id'],
+        'thread_id': child_thread_id,
+        'turn_id': child_turn_id,
+        'call_id': child_call_id,
+        'scope': scope,
+        'context_ref': task['context_ref'],
+    }
+    src = _source(conn, run_id, sref, cursor=task['event_cursor'], verify='segment_id' in payload)
+    answer = _read(conn, src, payload, identity)
+    store.append_event(
+        conn,
+        run_id=run_id,
+        kind='v6.child.source_read',
+        actor=child_thread_id,
+        subject_kind='artifact',
+        subject_id=sref,
+        payload={
+            'actor_kind': 'native_subagent',
+            'thread_id': child_thread_id,
+            'parent_thread_id': parent_root['thread_id'],
+            'turn_id': child_turn_id,
+            'call_id': child_call_id,
+            'scope': scope,
+            'segment_id': payload.get('segment_id'),
+            'query': payload.get('query'),
+        },
+        evidence_level='EXECUTION_OBSERVED',
+    )
+    return answer
+
+
 def claim_ground(conn, run_id, ref, decision_scope, event_cursor):
     """Resolve a source record as of a frozen cursor, including the original and both signed reads."""
     owned = _owned(conn, run_id, ref, cursor=event_cursor)

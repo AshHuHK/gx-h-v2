@@ -20,9 +20,9 @@ ROOT = Path(os.getcwd())
 def study(directory, question, config=None):
     args = [sys.executable, "-B", str(ROOT / "bin/gx-p0"), "research", "--state", str(directory/"state"),
             "--run-key", "pi-scope", "--goal", question, "--research-effort", "medium", "--timeout", "0.001"]
-    if config is not None:
-        (directory/"goal.json").write_text(json.dumps(config))
-        args.extend(["--goal-config", str(directory/"goal.json")])
+    cfg = {"method_scope_policy": "gx.method_scope/1", **(config or {})}
+    (directory/"goal.json").write_text(json.dumps(cfg))
+    args.extend(["--goal-config", str(directory/"goal.json")])
     r = subprocess.run(args, env={**os.environ, "GX_CODEX_OFFLINE":"1"}, capture_output=True, text=True)
     if r.returncode not in (0,75):
         raise RuntimeError(r.stdout + r.stderr)

@@ -1,0 +1,353 @@
+{
+  "entry_script": "job-scripts/af3_macrocycle_cofold_eval.py",
+  "manifest": {
+    "capability_id": "af3-macrocycle-cofold-eval",
+    "version": "1",
+    "kind": "SCIENTIFIC_TOOL",
+    "env_id": "control-plane-python",
+    "entry": {
+      "argv_template": [
+        "{env.python}",
+        "-I",
+        "-B",
+        "{entry_script}",
+        "--structure",
+        "{in.structure}",
+        "--target-spec",
+        "{in.target_spec}",
+        "--evaluation-criteria",
+        "{in.evaluation_criteria}",
+        "--target-msa-data",
+        "{in.target_msa_data}",
+        "--af3-source",
+        "{harness}/var/archival-af3/source",
+        "--af3-python",
+        "{harness}/var/archival-af3/env/bin/python",
+        "--weights",
+        "{weights.0}",
+        "--ccd-mirror",
+        "{data.0}",
+        "--mode",
+        "{param.mode}",
+        "--cyclic",
+        "{param.cyclic}",
+        "--binder-chain={param.binder_chain}",
+        "--seed",
+        "{param.seed}",
+        "--diffusion-samples",
+        "{param.diffusion_samples}",
+        "--recycles",
+        "{param.recycles}",
+        "--buckets",
+        "{param.buckets}",
+        "--hotspot-contact-cutoff",
+        "{param.hotspot_contact_cutoff}",
+        "--forbidden-clearance-angstrom={param.forbidden_clearance_angstrom}",
+        "--out",
+        "{out.dir}"
+      ]
+    },
+    "parameter_defaults": {
+      "mode": "auto",
+      "cyclic": "inherit",
+      "binder_chain": "",
+      "seed": 1,
+      "diffusion_samples": 1,
+      "recycles": 5,
+      "buckets": "256,512,768,1024",
+      "hotspot_contact_cutoff": 4.0,
+      "forbidden_clearance_angstrom": -1.0
+    },
+    "method_card": {
+      "family": "orthogonal_structure_validation",
+      "objective": "Orthogonally refold a cyclic macrocycle monomer or target-macrocycle complex with AlphaFold 3 using HighFold4-compatible multi-CCD bondedAtomPairs connectivity so verified stock AF3 actively enforces head-to-tail (or disulfide) ring closure and preserves native L- and D-amino acids, reusing the Run's single af3-msa-template-search@1 target data.json while keeping the cyclic peptide at empty MSA and zero templates, and emitting strict gx.candidate_cohort/4 plus TERMS_OF_USE.md.",
+      "mechanism": "Runs under control-plane-python and invokes SHA-256-verified archival-af3/source/run_alphafold.py with archival-af3/weights/af3.bin.zst inside archival-af3/env/bin/python (--run_data_pipeline=false --run_inference=true). Translates the cyclic peptide chain into a HighFold4-compatible multi-CCD ligand entity preserving exact L- and D-amino acid CCD codes with explicit bondedAtomPairs for all peptide backbone bonds plus the closing bond C(L)-N(1) (when cyclic=true; omitted when cyclic=false for open-chain negative control verification). Reuses target protein unpairedMsa, pairedMsa, and templates from an optional af3-msa-template-search@1 data.json after verifying exact sequence match while enforcing empty MSA and zero templates on the cyclic peptide. Evaluates post-refold C-N bond length, OXT absence, amide angles, intra-ring clashes, Kabsch binder/pose RMSD, binder pLDDT, ipTM, cross-chain mean iPAE, hotspot coverage, and forbidden-site clearance against gx.evaluation_criteria/2, copies TERMS_OF_USE.md beside the prediction, and emits gx.candidate_cohort/4 + refolded-complex.cif + interface-metrics.json + upstream-run.log.",
+      "estimator": "Quantitative outputs bound via JSON pointer metrics: post_refold_closure_bond_angstrom, post_refold_closed, binder_backbone_rmsd_angstrom, binder_mean_plddt, iptm, mean_ipae_angstrom, hotspot_coverage_fraction, post_refold_min_forbidden_clearance_angstrom, complex_binder_pose_rmsd_angstrom, complex_plddt, ptm, hotspot_contacts_count, intra_ring_clash_count, promotable_count, rejected_count, and interface_passed_count.",
+      "training_data_lineage": "Upstream released AlphaFold 3 parameters (sha256 74d0258616917cd122f5eab6d076afe4a8930e96823851e65e4f777dfb1f33ff) obtained under AlphaFold 3 terms and held locally offline; no local retraining or fine-tuning.",
+      "applicable_domain": {
+        "structure": {
+          "accepts": "Any cyclic macrocycle monomer (including mixed L/D-amino acid structures such as 6BEN) or target-macrocycle complex in mmCIF or PDB format paired with a permitted gx.target_spec/1 or gx.target_spec/2, optional gx.evaluation_criteria/2, and optional af3-msa-template-search@1 data.json.",
+          "randomness": {
+            "mode": "seeded",
+            "seed_parameter": "seed"
+          }
+        }
+      }
+    },
+    "source": {
+      "path": "{harness}/plugins/installed/org.gx.model-af3/1.1.0/job-scripts/af3_macrocycle_cofold_eval.py",
+      "sha256": "b6d0b04e85a98a861f93f7c0811117b3c17dcb23a8b3b095daf68ea89094fc3f"
+    },
+    "licence": "GX release source. AlphaFold 3 is a runtime dependency invoked as a subprocess.",
+    "licence_basis": "AlphaFold 3 source and parameters are used under their own terms for non-commercial research offline on this host. TERMS_OF_USE.md is published beside every prediction and the run fails if absent.",
+    "resources": {
+      "cpu_threads": 2,
+      "wall_seconds": 1200,
+      "memory_mib": 32768,
+      "gpu": {
+        "scope": "fold_orthogonal",
+        "memory_mib": 16384
+      }
+    },
+    "weights": [
+      {
+        "path": "{harness}/var/archival-af3/weights/af3.bin.zst",
+        "sha256": "74d0258616917cd122f5eab6d076afe4a8930e96823851e65e4f777dfb1f33ff",
+        "load_mode": "NATIVE_FORMAT",
+        "bytes": 1020545840
+      }
+    ],
+    "required_data": [
+      "{harness}/var/science-data/ccd-mirror"
+    ],
+    "outputs": [
+      {
+        "name": "candidate-cohort.json",
+        "kind": "file:gx_candidate_cohort",
+        "required": true,
+        "nature": "model_prediction",
+        "source_roles": [
+          "structure",
+          "target_spec",
+          "evaluation_criteria",
+          "target_msa_data"
+        ],
+        "metric_specs": {
+          "post_refold_closure_bond_angstrom": {
+            "reader": "json/1",
+            "op": "decimal/1",
+            "pointer": "/candidates/0/closure/bond_length_angstrom",
+            "unit": "angstrom",
+            "places": 3,
+            "scope": {
+              "cohort": "/cohort_id",
+              "target": "/target_id",
+              "capability": "/produced_by/capability"
+            }
+          },
+          "post_refold_closed": {
+            "reader": "json/1",
+            "op": "integer/1",
+            "pointer": "/candidates/0/scores/0/value",
+            "unit": "1",
+            "places": 0,
+            "scope": {
+              "cohort": "/cohort_id",
+              "target": "/target_id",
+              "capability": "/produced_by/capability"
+            }
+          },
+          "binder_backbone_rmsd_angstrom": {
+            "reader": "json/1",
+            "op": "decimal/1",
+            "pointer": "/candidates/0/scores/1/value",
+            "unit": "angstrom",
+            "places": 3,
+            "scope": {
+              "cohort": "/cohort_id",
+              "target": "/target_id",
+              "capability": "/produced_by/capability"
+            }
+          },
+          "binder_mean_plddt": {
+            "reader": "json/1",
+            "op": "decimal/1",
+            "pointer": "/candidates/0/scores/2/value",
+            "unit": "1",
+            "places": 2,
+            "scope": {
+              "cohort": "/cohort_id",
+              "target": "/target_id",
+              "capability": "/produced_by/capability"
+            }
+          },
+          "iptm": {
+            "reader": "json/1",
+            "op": "decimal/1",
+            "pointer": "/candidates/0/scores/3/value",
+            "unit": "1",
+            "places": 4,
+            "scope": {
+              "cohort": "/cohort_id",
+              "target": "/target_id",
+              "capability": "/produced_by/capability"
+            }
+          },
+          "mean_ipae_angstrom": {
+            "reader": "json/1",
+            "op": "decimal/1",
+            "pointer": "/candidates/0/scores/4/value",
+            "unit": "angstrom",
+            "places": 3,
+            "scope": {
+              "cohort": "/cohort_id",
+              "target": "/target_id",
+              "capability": "/produced_by/capability"
+            }
+          },
+          "hotspot_coverage_fraction": {
+            "reader": "json/1",
+            "op": "decimal/1",
+            "pointer": "/candidates/0/scores/5/value",
+            "unit": "1",
+            "places": 4,
+            "scope": {
+              "cohort": "/cohort_id",
+              "target": "/target_id",
+              "capability": "/produced_by/capability"
+            }
+          },
+          "post_refold_min_forbidden_clearance_angstrom": {
+            "reader": "json/1",
+            "op": "decimal/1",
+            "pointer": "/candidates/0/scores/6/value",
+            "unit": "angstrom",
+            "places": 3,
+            "scope": {
+              "cohort": "/cohort_id",
+              "target": "/target_id",
+              "capability": "/produced_by/capability"
+            }
+          },
+          "complex_binder_pose_rmsd_angstrom": {
+            "reader": "json/1",
+            "op": "decimal/1",
+            "pointer": "/candidates/0/scores/7/value",
+            "unit": "angstrom",
+            "places": 3,
+            "scope": {
+              "cohort": "/cohort_id",
+              "target": "/target_id",
+              "capability": "/produced_by/capability"
+            }
+          },
+          "complex_plddt": {
+            "reader": "json/1",
+            "op": "decimal/1",
+            "pointer": "/candidates/0/scores/8/value",
+            "unit": "1",
+            "places": 2,
+            "scope": {
+              "cohort": "/cohort_id",
+              "target": "/target_id",
+              "capability": "/produced_by/capability"
+            }
+          },
+          "ptm": {
+            "reader": "json/1",
+            "op": "decimal/1",
+            "pointer": "/candidates/0/scores/9/value",
+            "unit": "1",
+            "places": 4,
+            "scope": {
+              "cohort": "/cohort_id",
+              "target": "/target_id",
+              "capability": "/produced_by/capability"
+            }
+          },
+          "hotspot_contacts_count": {
+            "reader": "json/1",
+            "op": "integer/1",
+            "pointer": "/candidates/0/scores/10/value",
+            "unit": "1",
+            "places": 0,
+            "scope": {
+              "cohort": "/cohort_id",
+              "target": "/target_id",
+              "capability": "/produced_by/capability"
+            }
+          },
+          "intra_ring_clash_count": {
+            "reader": "json/1",
+            "op": "integer/1",
+            "pointer": "/candidates/0/scores/11/value",
+            "unit": "1",
+            "places": 0,
+            "scope": {
+              "cohort": "/cohort_id",
+              "target": "/target_id",
+              "capability": "/produced_by/capability"
+            }
+          },
+          "promotable_count": {
+            "reader": "json/1",
+            "op": "integer/1",
+            "pointer": "/denominators/promotable",
+            "unit": "1",
+            "places": 0,
+            "scope": {
+              "cohort": "/cohort_id",
+              "target": "/target_id",
+              "capability": "/produced_by/capability"
+            }
+          },
+          "rejected_count": {
+            "reader": "json/1",
+            "op": "integer/1",
+            "pointer": "/denominators/rejected",
+            "unit": "1",
+            "places": 0,
+            "scope": {
+              "cohort": "/cohort_id",
+              "target": "/target_id",
+              "capability": "/produced_by/capability"
+            }
+          },
+          "interface_passed_count": {
+            "reader": "json/1",
+            "op": "integer/1",
+            "pointer": "/denominators/interface_passed",
+            "unit": "1",
+            "places": 0,
+            "scope": {
+              "cohort": "/cohort_id",
+              "target": "/target_id",
+              "capability": "/produced_by/capability"
+            }
+          }
+        }
+      },
+      {
+        "name": "refolded-complex.cif",
+        "kind": "file:mmcif_structure",
+        "required": true,
+        "nature": "model_prediction",
+        "source_roles": [
+          "structure",
+          "target_spec"
+        ]
+      },
+      {
+        "name": "interface-metrics.json",
+        "kind": "file:json_report",
+        "required": true,
+        "nature": "model_prediction",
+        "source_roles": [
+          "structure",
+          "target_spec",
+          "evaluation_criteria",
+          "target_msa_data"
+        ]
+      },
+      {
+        "name": "TERMS_OF_USE.md",
+        "kind": "file:license_terms",
+        "required": true,
+        "nature": "observed",
+        "source_roles": [
+          "structure"
+        ]
+      },
+      {
+        "name": "upstream-run.log",
+        "kind": "file:upstream_log",
+        "required": true,
+        "nature": "observed",
+        "source_roles": [
+          "structure"
+        ]
+      }
+    ],
+    "limitations": "Needs an NVIDIA CUDA GPU under fold_orthogonal. Uses HighFold4-compatible multi-CCD bondedAtomPairs representation so stock verified AlphaFold 3 enforces covalent ring closure while keeping the cyclic peptide at empty MSA and zero templates. AlphaFold 3 output terms forbid using predictions to train AF3-like structure predictors; TERMS_OF_USE.md is published beside every prediction. Computational refolding does not establish wet-lab binding affinity or biological activity."
+  }
+}

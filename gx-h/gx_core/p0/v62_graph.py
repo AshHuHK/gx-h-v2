@@ -80,9 +80,24 @@ def job_demand(conn, run_id, jobs):
 
 
 def require_budget(conn, module, demand):
-    from . import v62_budget
+    from . import budget_pool, v62_budget
     if not demand:
         return
+    if budget_pool.enabled(conn, module["run_id"]):
+        row = conn.execute("SELECT * FROM budgets WHERE budget_ref=?", (module["budget_ref"],)).fetchone()
+        if row is not None:
+            shortfalls = budget_pool.check_child_or_root_room(
+                conn, budget_row=row, amounts=demand, subject_kind="job"
+            )
+            if shortfalls:
+                budget_pool.raise_shortfalls(
+                    conn,
+                    budget_ref=module["budget_ref"],
+                    shortfalls=shortfalls,
+                    subject=["research_module", module["module_instance_id"]],
+                    scope=module["scope"],
+                )
+            return
     available = v62_budget.remaining(conn, module["budget_ref"])
     for key, amount in demand.items():
         if available.get(key, 0) < amount:

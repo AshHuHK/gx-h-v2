@@ -141,7 +141,7 @@ def _aliases(operations, request_key):
     return aliases
 
 
-def compile_graph(conn, request, previous, visible_refs, capabilities, *, module=None, module_jobs=None):
+def compile_graph(conn, request, previous, visible_refs, capabilities, *, module=None, module_jobs=None, pending_bindings=None):
     from . import v6_jobs
 
     scope, run_id = request["scope"], request["run_id"]
@@ -254,8 +254,15 @@ def compile_graph(conn, request, previous, visible_refs, capabilities, *, module
             from . import recipe_stages
             recipe_stages.verify_commission(conn, run_id, staged_definitions[spec["node"]], spec, nodes)
         try:
-            minimum = v6_jobs.validate_node(conn, run_id, spec, node_ids=producers,
-                                            limits=branches[spec["branch"]]["budget_limits"])
+            minimum = v6_jobs.validate_node(
+                conn,
+                run_id,
+                spec,
+                node_ids=producers,
+                limits=branches[spec["branch"]]["budget_limits"],
+                pending_bindings=pending_bindings,
+                budget_ref=module["budget_ref"] if module is not None else None,
+            )
         except (SchemaInvalid, ScopeDenied) as exc:
             exc.details.setdefault("node", decision["ops"][item["source_index"]]["node"])
             exc.details.setdefault("capability", spec["capability"])
@@ -289,9 +296,16 @@ def compile_graph(conn, request, previous, visible_refs, capabilities, *, module
                     and wake not in watches):
                 watches.append(wake)
     subjects = {*branches, *nodes, *visible_refs, run_id, "run", "objective"}
-    if scope != "run":
+    if scope == "run":
+        for mrow in conn.execute("SELECT module_instance_id, scope FROM v62_modules WHERE run_id=?", (run_id,)):
+            subjects.add(mrow["module_instance_id"])
+            subjects.add(mrow["scope"])
+    else:
         subjects = {*visible_refs, own_branch, "run", run_id, "objective",
                     *(nid for nid, spec in nodes.items() if spec["branch"] == own_branch)}
+        if module is not None:
+            subjects.add(module["module_instance_id"])
+            subjects.add(module["scope"])
     for index, watch in enumerate(watches):
         subject = watch["subject_ref"]
         if (watch["event"] == "job_settled" and subject not in subjects and subject in capabilities
@@ -314,9 +328,24 @@ def compile_graph(conn, request, previous, visible_refs, capabilities, *, module
                 "SELECT 1 FROM v62_modules WHERE run_id=? AND ? IN (module_instance_id,scope)",
                 (run_id, subject),
             ).fetchone():
-                raise SchemaInvalid("The report watch must identify this Run or one of its assigned modules")
+                raise SchemaInvalid(
+                    "The report watch must identify this Run or one of its assigned modules",
+                    details={
+                        "field": f"reconsider_when[{index}].subject_ref",
+                        "reason": "invalid_watch_subject",
+                        "valid_subject_refs": sorted(subjects)[:25],
+                    },
+                )
         elif subject not in subjects:
-            raise SchemaInvalid(f"Watch subject is outside the current graph and visible evidence: {subject}")
+            raise SchemaInvalid(
+                f"Watch subject is outside the current graph and visible evidence: {subject}. "
+                "Omit reconsider_when to use default wakes.",
+                details={
+                    "field": f"reconsider_when[{index}].subject_ref",
+                    "reason": "invalid_watch_subject",
+                    "valid_subject_refs": sorted(subjects)[:25],
+                },
+            )
     return graph, resolved_ops, aliases, watches
 
 

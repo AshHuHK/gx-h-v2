@@ -64,10 +64,10 @@
       "scope": "acceptance_and_adapter_verification",
       "native_launch": {
         "source_mode": "codex_native_events_v1",
-        "max_wall_seconds": 7200,
-        "max_turns": 96,
+        "max_wall_seconds": 14400,
+        "max_turns": 160,
         "max_workers": 10,
-        "max_callbacks": 2400,
+        "max_callbacks": 3600,
         "allow_mutations": true,
         "capture_public_output": true,
         "tool_profile": "native_v2"
@@ -104,7 +104,7 @@
     "max_concurrent_active_paths": 2,
     "max_literature_replanning_rounds": 3,
     "paid_external_calls": 0,
-    "automatic_gpu_job_budget": 5,
+    "automatic_gpu_job_budget": 32,
     "automatic_new_weight_downloads": 0
   },
   "task_budget": {
@@ -131,12 +131,12 @@
       "wall_hours": 1
     },
     "oauth_research": {
-      "worker_tasks": 120,
+      "worker_tasks": 240,
       "job_submissions": 200,
-      "cpu_seconds": 36000,
-      "gpu_jobs": 5,
-      "gpu_minutes": 100,
-      "api_calls": 128,
+      "cpu_seconds": 144000,
+      "gpu_jobs": 32,
+      "gpu_minutes": 640,
+      "api_calls": 300,
       "tokens": 9007199254740991,
       "wall_hours": 24
     },
@@ -151,21 +151,21 @@
       "wall_hours": 24
     },
     "p0": {
-      "worker_tasks": 120,
+      "worker_tasks": 240,
       "job_submissions": 200,
-      "cpu_seconds": 36000,
-      "gpu_jobs": 5,
-      "gpu_minutes": 100,
-      "api_calls": 128,
+      "cpu_seconds": 144000,
+      "gpu_jobs": 32,
+      "gpu_minutes": 640,
+      "api_calls": 300,
       "tokens": 1000000,
       "wall_hours": 24
     },
     "default": {
-      "worker_tasks": 120,
+      "worker_tasks": 240,
       "job_submissions": 200,
-      "cpu_seconds": 36000,
-      "gpu_jobs": 5,
-      "gpu_minutes": 100,
+      "cpu_seconds": 144000,
+      "gpu_jobs": 32,
+      "gpu_minutes": 640,
       "wall_hours": 24
     },
     "cpu_only": {

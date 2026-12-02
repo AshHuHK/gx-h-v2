@@ -53,6 +53,25 @@ def provider_pin(entry):
     return {"plugin": entry["plugin"], "closure": entry.get("provider_closure", [entry["plugin"]])}
 
 
+def provider_pin_matches(actual, saved):
+    """Compare a live or selectable provider pin against a saved recipe provider_pin."""
+    if actual == saved:
+        return True
+    if not isinstance(actual, dict) or not isinstance(saved, dict):
+        return False
+    saved_plugin = saved.get("plugin")
+    if isinstance(saved_plugin, dict) and isinstance(actual.get("provider"), str):
+        saved_id = f"{saved_plugin.get('id', '')}@{saved_plugin.get('version', '')}"
+        if actual["provider"] != saved_id:
+            return False
+        saved_sha = saved_plugin.get("sha256")
+        actual_sha = actual.get("provider_digest")
+        if saved_sha and actual_sha and saved_sha != actual_sha:
+            return False
+        return True
+    return False
+
+
 def _card(reference, digest, definition):
     return {**({"schema": recipe_stages.SCHEMA} if definition["schema"] == recipe_stages.SCHEMA else {}),
             "kind": "recipe", "reference": reference, "digest": digest, "title": definition["title"],
@@ -127,7 +146,11 @@ def prepare(conn, run_id, arguments):
         if view["manifest_sha256"] != pinned["sha256"]:
             raise SchemaInvalid("The installed method differs from the one used in the source Job")
         portable = shipped.portable_digest(view["bundle"])
-        source_grant = proof["admission"].get("goal_capability") or opening.get(spec["capability"])
+        source_grant = (
+            proof["admission"].get("goal_capability")
+            or proof["admission"].get("module_capability")
+            or opening.get(spec["capability"])
+        )
         if source_grant is None:
             raise SchemaInvalid("The source Job has no frozen method grant")
         provider_pins[spec["capability"]] = provider_pin(source_grant)
@@ -362,8 +385,16 @@ def instantiate(conn, run_id, arguments, *, visible_refs=None):
         recipe_stages.validate_target(conn, run_id, definition, bindings)
     grants = json.loads(conn.execute("SELECT capabilities_json FROM v6_goals WHERE run_id=?", (run_id,)).fetchone()[0])
     target_providers = {g["capability_version"]: provider_pin(g) for g in goal_plugins.catalog(conn, run_id)}
+    from . import capability_views, harness_policy
+    if harness_policy.active(conn, run_id):
+        run_row = conn.execute("SELECT inputs_json FROM runs WHERE run_id=?", (run_id,)).fetchone()
+        run_inputs = json.loads(run_row[0])["inputs"] if run_row else {}
+        for ref, opt in capability_views.active_options(conn, run_id, run_inputs).items():
+            grants.setdefault(ref, opt["digest"])
+            if ref not in target_providers and opt.get("provider"):
+                target_providers[ref] = {"provider": opt["provider"], "provider_digest": opt.get("provider_digest")}
     for cap, pin in definition.get("provider_pins", {}).items():
-        if cap not in target_providers or target_providers[cap] != pin:
+        if cap not in target_providers or not provider_pin_matches(target_providers[cap], pin):
             raise ScopeDenied(f"The target Goal needs the saved provider and dependencies for {cap}")
     prefix = _name(arguments["prefix"])
     branch = arguments["branch"]

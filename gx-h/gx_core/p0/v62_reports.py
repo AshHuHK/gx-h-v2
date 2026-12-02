@@ -90,8 +90,10 @@ def _module_evidence(conn, module):
             restricted_reads.update(refs & private)
             continue
         for ref in refs:
-            proofs.setdefault(ref, []).append({"tool": op["tool"], "operation_key": op["operation_key"],
-                                             "result_sha256": op["result_sha256"],
+            op_key = op.get("operation_key") or op.get("transform_id") or op.get("call_id") or ""
+            res_sha = op.get("result_sha256") or op.get("artifact_sha256", {}).get(ref) or op.get("source_sha256") or ""
+            proofs.setdefault(ref, []).append({"tool": op.get("tool", ""), "operation_key": op_key,
+                                             "result_sha256": res_sha,
                                              "source_sha256": op.get("artifact_sha256", {}).get(ref, op.get("source_sha256"))})
     jobs = conn.execute(
         "SELECT n.node_id,n.result_ref,n.exec_key,n.job_id FROM v6_nodes n "
@@ -149,7 +151,7 @@ class Report:
     manifest: delivery.PreparedManifest
 
 
-def _stage(conn, module, task, identity, payload, evidence, restricted_reads, *, attempt, partial_handoff=None):
+def _stage(conn, module, task, identity, payload, evidence, restricted_reads, *, attempt, partial_handoff=None, diagnostic_summary=None, request_sha=None):
     binds = {"kind": "MODULE" if identity else "GX", "task_id": task["task_id"],
              "context_ref": task["context_ref"], **(identity or {})}
     sources = set(payload["artifact_refs"])
@@ -169,6 +171,8 @@ def _stage(conn, module, task, identity, payload, evidence, restricted_reads, *,
               "gaps": payload["gaps"], "artifact_refs": payload["artifact_refs"], "next_steps": payload["next_steps"]}
     if partial_handoff is not None:
         bundle["partial_handoff"] = partial_handoff
+    if diagnostic_summary is not None:
+        bundle["diagnostic_summary"] = diagnostic_summary
     from . import research_handoff, v621_metrics, v621_policy
     if research_handoff.active(conn, module["run_id"]):
         bundle["researcher_statement"] = research_handoff.author_statement(payload) if identity else {}
@@ -196,7 +200,7 @@ def _stage(conn, module, task, identity, payload, evidence, restricted_reads, *,
             entries=[{"kind": "module_report_bundle", "media_type": "application/json",
                       "inbox_path": Path(source.name).name}])
         original = delivery.load_manifest(service, manifest, **params)
-    return Report(dict(module), dict(task), identity, payload, ids.sha256_of_obj(payload), bundle, original)
+    return Report(dict(module), dict(task), identity, payload, request_sha or ids.sha256_of_obj(payload), bundle, original)
 
 
 def _report_authority(conn, identity, module):
@@ -212,14 +216,47 @@ def _report_authority(conn, identity, module):
 def prepare_report(conn, *, run_id, task_id, lease_id, thread_id, turn_id, call_id, payload):
     if conn.in_transaction:
         raise RuntimeError("Prepare report bytes and verify original evidence outside the write transaction")
-    from . import v621_policy
+    from . import fault_triage, v621_policy
+    identity = dict(run_id=run_id, task_id=task_id, lease_id=lease_id, thread_id=thread_id, turn_id=turn_id)
+    module = None
+    minimal_diag = False
+    if fault_triage.is_minimal_diagnostic_payload(payload):
+        module = _task_module(conn, run_id, task_id)
+        m_grant = json.loads(module["grant_json"] or "{}")
+        minimal_diag = bool(m_grant.get("diagnostic_readonly"))
+    if minimal_diag:
+        caller_sha = ids.sha256_of_obj(payload)
+        op_key = payload.get("operation_key") if isinstance(payload, dict) else None
+        if isinstance(op_key, str) and op_key.strip():
+            saved = _replay(conn, module["module_instance_id"], op_key.strip(), caller_sha, identity)
+            if saved:
+                return saved
+        root, task = _report_authority(conn, identity, module)
+        evidence, restricted_reads = _module_evidence(conn, module)
+        try:
+            assembled, diagnostic_summary = fault_triage.assemble_diagnostic_report(module, payload, evidence)
+            _validate(assembled, current=v621_policy.current(conn, run_id))
+        except SchemaInvalid as exc:
+            exc.details["category"] = "module_report_structure"
+            raise
+        return _stage(
+            conn,
+            module,
+            task,
+            dict(identity, call_id=call_id),
+            assembled,
+            evidence,
+            restricted_reads,
+            attempt=root["attempt"],
+            diagnostic_summary=diagnostic_summary,
+            request_sha=caller_sha,
+        )
     try:
         _validate(payload, current=v621_policy.current(conn, run_id))
     except SchemaInvalid as exc:
         exc.details["category"] = "module_report_structure"
         raise
-    module = _task_module(conn, run_id, task_id)
-    identity = dict(run_id=run_id, task_id=task_id, lease_id=lease_id, thread_id=thread_id, turn_id=turn_id)
+    module = module or _task_module(conn, run_id, task_id)
     saved = _replay(conn, module["module_instance_id"], payload["operation_key"], ids.sha256_of_obj(payload), identity)
     if saved:
         return saved
@@ -621,7 +658,7 @@ def commit_report(conn, plan):
                 receipt["delivery_advisory"] = advisory
         conn.execute("INSERT INTO v62_module_reports(module_instance_id,run_id,report_ref,operation_key,"
                      "request_sha256,receipt_json) VALUES(?,?,?,?,?,?)", (mid, rid, ref, key, plan.request_sha, store._j(receipt)))
-        from . import seat_routing
+        from . import fault_triage, seat_routing
         seat_routing.record_report_delivered(
             conn,
             rid,
@@ -632,6 +669,7 @@ def commit_report(conn, plan):
             receipt["author"]["kind"],
             report_status=receipt["status"],
         )
+        fault_triage.mark_diagnostic_reported(conn, rid, current, ref)
         v62_budget.close_if_settled(conn, current["budget_ref"])
         return receipt
 
@@ -708,7 +746,7 @@ def scoped_partial_progress(conn, bundle, visible, *, lead_event=None):
     read_keys = set()
     for source in sources:
         for proof in source["receipts"]:
-            if proof.get("tool") in ("gx_read_source", "gx_extract_evidence", "gx_review_evidence", "gx_read_artifact"):
+            if proof.get("tool") in ("gx_read_source", "gx_extract_evidence", "gx_review_evidence", "gx_read_artifact") and proof.get("operation_key"):
                 read_keys.add(proof["operation_key"])
             if proof.get("output_name") and "completed_output" not in progress:
                 progress["completed_output"] = {"artifact_ref": source["artifact_ref"], "job_id": proof["job_id"],
@@ -718,7 +756,7 @@ def scoped_partial_progress(conn, bundle, visible, *, lead_event=None):
     operations = v62_native.operation_receipts(conn, rid, bundle["module_instance_id"]) if read_keys else ()
     for op in reversed(operations):
         refs = set(op.get("source_refs", ())) | set(op.get("artifact_refs", ()))
-        if op["operation_key"] not in read_keys or not refs <= readable:
+        if op.get("operation_key") not in read_keys or not refs <= readable:
             continue
         if op["tool"] == "gx_read_source" and op.get("receipt_id") and "last_source_read" not in progress:
             progress["last_source_read"] = {"source_ref": op["source_refs"][0], "segment_id": op["segment_id"],

@@ -42,6 +42,10 @@ def cli_spec(args):
         "plugins",
         "workspace",
         "intent_items",
+        "budget_pool_policy",
+        "method_scope_policy",
+        "disabled_capabilities",
+        "paused_capabilities",
     }
     if not isinstance(raw, dict) or set(raw) - allowed:
         raise SchemaInvalid("Goal config accepts only " + ", ".join(sorted(allowed)))
@@ -83,8 +87,10 @@ def cli_spec(args):
         spec["capabilities"] = args.capability
     if getattr(args, "command", None) == "research" and not spec.get("historical_replay"):
         from .capability_views import DISCOVERY_POLICY
+        from . import pi_method_scope
         spec["discovery_policy"] = DISCOVERY_POLICY
         spec["harness_policy"] = harness_policy.VERSION
+        spec.setdefault("method_scope_policy", pi_method_scope.POLICY_WORKING_PLAN)
     return spec
 
 
@@ -164,12 +170,29 @@ def start(conn, spec, *, run_key, current):
     if spec.get("harness_policy") == harness_policy.VERSION and method_scope is not None:
         from . import pi_method_scope
         inputs["pi_method_groups"] = pi_method_scope.freeze_groups(method_scope["capability_options"], public)
+        inputs["method_scope_policy"] = pi_method_scope.for_start(spec)
+        if spec.get("disabled_capabilities") or spec.get("paused_capabilities"):
+            inputs["pi_disabled_capabilities"] = pi_method_scope.freeze_disabled(
+                spec.get("disabled_capabilities"), spec.get("paused_capabilities"), inputs["pi_method_groups"]
+            )
+    elif "method_scope_policy" in spec or spec.get("disabled_capabilities") or spec.get("paused_capabilities"):
+        from . import pi_method_scope
+        if "method_scope_policy" in spec:
+            inputs["method_scope_policy"] = pi_method_scope.for_start(spec)
+        if spec.get("disabled_capabilities") or spec.get("paused_capabilities"):
+            inputs["pi_disabled_capabilities"] = pi_method_scope.freeze_disabled(
+                spec.get("disabled_capabilities"), spec.get("paused_capabilities"), {"*": []}
+            )
     if spec.get("harness_policy") == harness_policy.VERSION and spec.get("discovery_policy") == catalog_survey.POLICY:
         from . import pi_quantities
         inputs["pi_quantity_policy"] = pi_quantities.POLICY
     if method_scope is not None:
         inputs.update(method_scope=method_scope, discovery_policy=capability_views.DISCOVERY_POLICY)
     inputs["evidence_policy"] = policy
+    from . import budget_pool
+    pool_policy = budget_pool.for_start(spec)
+    if pool_policy == budget_pool.POLICY or "budget_pool_policy" in spec:
+        inputs["budget_pool_policy"] = pool_policy
     if spec.get("historical_replay"):
         inputs["study_class"] = "historical_replay"
     if research_catalog is not None:
@@ -363,10 +386,12 @@ def _events(conn, rid, after, budget_ref=None):
         SELECT event_id,kind,subject_id,payload_json FROM events
         WHERE event_id>? AND (
           (run_id=? AND (kind IN ('v6.node.settled','v6.observation.added','v6.intent.changed',
-                                  'v6.claim.adopted','v6.route.revised','v6.decision.superseded','v6.prospective.opening_wait','v62.round.settled',
+                                  'v6.claim.adopted','v6.route.revised','v6.decision.superseded','v6.prospective.opening_wait','v6.governing_version.adopted','v62.round.settled',
                                   'v62.claim.reassessed','v62.module.wake','v62.module.invalidated','v621.material.assigned',
-                                  'research.pi.feedback','research.pi.answered','research.capabilities.changed','research.catalog.updated','research.capability.ready','research.join.ready') OR
-          (kind='v6.node.waiting' AND json_extract(payload_json,'$.funding_scope') IS NOT NULL) OR
+                                  'research.pi.feedback','research.pi.answered','research.capabilities.changed','research.catalog.updated','research.capability.ready','research.join.ready',
+                                  'v625.prerequisite.missing','v625.prerequisite.blocked','v625.module.needs_guidance') OR
+          (kind='v6.node.waiting' AND (json_extract(payload_json,'$.funding_scope') IS NOT NULL
+                                       OR json_extract(payload_json,'$.env_missing_scope') IS NOT NULL)) OR
           (kind IN ('v62.source.extracted','v62.source.reviewed') AND json_extract(payload_json,'$.scope')='run') OR
           (kind='run.transition' AND prev_state='PAUSED' AND json_extract(payload_json,'$.action')='continue')))
           OR (kind IN ('budget.tightened','budget.raised','budget.allotment_changed') AND
@@ -414,6 +439,9 @@ def _matches(row, watches, rid):
     kind = row["kind"]
     events = {
         "research.join.ready": set(),
+        "v625.prerequisite.missing": set(),
+        "v625.prerequisite.blocked": set(),
+        "v625.module.needs_guidance": {"module_report"},
         capability_wait.READY: set(),
         catalog_survey.INVENTORY: set(),
         "research.capabilities.changed": set(),
@@ -422,6 +450,7 @@ def _matches(row, watches, rid):
         "v6.decision.superseded": set(),
         "v6.route.revised": set(),
         "v6.prospective.opening_wait": set(),
+        "v6.governing_version.adopted": set(),
         "v62.module.invalidated": set(),
         "v6.intent.changed": {"goal_changed"},
         "v6.node.settled": {"evidence_added", "job_settled"},
@@ -510,11 +539,27 @@ def _run_wakes(conn, rid, prior, events):
                 return True
             continue
         payload = store.loads(row, "payload_json")
-        if row["kind"] == "v6.node.waiting" and payload.get("funding_scope"):
+        if row["kind"] == "v6.node.waiting" and (payload.get("funding_scope") or payload.get("env_missing_scope")):
             return True
         if row["kind"] == "v6.route.revised":
             # An unbound question without a specific wait, or a reopened route, needs a fresh decision.
             if payload.get("needs_decision"):
+                return True
+            continue
+        if row["kind"] == "v6.governing_version.adopted":
+            has_inflight = (
+                conn.execute(
+                    "SELECT 1 FROM v6_nodes WHERE run_id=? AND status IN ('PENDING','RUNNING','CANCEL_REQUESTED') LIMIT 1",
+                    (rid,),
+                ).fetchone()
+                is not None
+                or conn.execute(
+                    "SELECT 1 FROM v62_modules WHERE run_id=? AND status='OPEN' LIMIT 1",
+                    (rid,),
+                ).fetchone()
+                is not None
+            )
+            if not has_inflight:
                 return True
             continue
         if row["kind"] == capability_wait.READY:
@@ -523,9 +568,15 @@ def _run_wakes(conn, rid, prior, events):
             continue
         if row["kind"] == "v6.claim.adopted" and payload.get("decision_ref") == prior["decision_ref"]:
             continue
+        if (
+            row["kind"] == "research.capabilities.changed"
+            and payload.get("atomic_selection")
+            and payload.get("decision_ref") == prior["decision_ref"]
+        ):
+            continue
         if prior["survey_cursor"] is not None and row["kind"] in catalog_survey.UPDATES:
             return True
-        if (row["kind"] in {"research.join.ready", research_dialogue.FEEDBACK, research_dialogue.ANSWER, "v6.intent.changed", "research.capabilities.changed", "v62.module.wake", "v62.module.invalidated", "v621.material.assigned"} or _operator_evidence(conn, rid, row)
+        if (row["kind"] in {"research.join.ready", research_dialogue.FEEDBACK, research_dialogue.ANSWER, "v6.intent.changed", "research.capabilities.changed", "v62.module.wake", "v62.module.invalidated", "v621.material.assigned", "v625.prerequisite.missing", "v625.prerequisite.blocked", "v625.module.needs_guidance"} or _operator_evidence(conn, rid, row)
                 or row["kind"] == "v6.decision.superseded" and payload.get("scope") == "run"
                 or row["kind"] == "v62.round.settled" and payload.get("reconsider")
                 or row["kind"] == "v62.claim.reassessed" and payload.get("critical_counterevidence")
@@ -537,15 +588,30 @@ def _run_wakes(conn, rid, prior, events):
 def _open(conn, rid):
     marks = ",".join("?" for _ in ACTIVE_TASKS)
     return conn.execute(
-        "SELECT t.task_id,d.scope,d.goal_version,d.base_json FROM v6_decision_tasks d JOIN tasks t USING(task_id) "
+        "SELECT t.task_id,t.status,d.scope,d.goal_version,d.base_json,c.event_cursor "
+        "FROM v6_decision_tasks d JOIN tasks t USING(task_id) "
+        "JOIN research_contexts c USING(context_ref) "
         f"WHERE d.run_id=? AND d.scope='run' AND t.status IN ({marks}) LIMIT 1",
         (rid, *ACTIVE_TASKS),
     ).fetchone()
 
 
+def _ready_task_stale_for_pi(conn, run_id, task):
+    if task["status"] != "READY":
+        return False
+    return (
+        conn.execute(
+            "SELECT 1 FROM events WHERE run_id=? AND event_id>? "
+            "AND kind IN ('research.pi.feedback','research.pi.answered','v6.intent.changed','v625.module.needs_guidance') LIMIT 1",
+            (run_id, task["event_cursor"]),
+        ).fetchone()
+        is not None
+    )
+
+
 def _latest(conn, rid):
     return conn.execute(
-        "SELECT d.decision_ref,d.request_json,d.receipt_json,c.event_cursor,c.version, "
+        "SELECT d.decision_ref,d.request_json,d.receipt_json,c.context_ref,c.event_cursor,c.version, "
         "json_extract(c.snapshot_json,'$.catalog_discovery.through_event') AS survey_cursor FROM v6_decisions d "
         "JOIN research_contexts c USING(context_ref) JOIN v6_decision_tasks t USING(task_id) "
         "WHERE d.run_id=? AND t.scope='run' ORDER BY d.rowid DESC LIMIT 1",
@@ -571,7 +637,7 @@ def _brief(conn, run, goal, head, events, cursor, prior):
     observations = []
     refs = [f["artifact_ref"] for f in files]
     for row in events:
-        if row["kind"] in {"v6.route.revised", "research.join.ready", research_dialogue.ANSWER, research_dialogue.FEEDBACK, "v621.material.assigned", "v6.prospective.opening_wait", catalog_survey.INVENTORY, capability_wait.READY}:
+        if row["kind"] in {"v6.route.revised", "research.join.ready", research_dialogue.ANSWER, research_dialogue.FEEDBACK, "v621.material.assigned", "v6.prospective.opening_wait", "v6.governing_version.adopted", catalog_survey.INVENTORY, capability_wait.READY, "v625.prerequisite.missing", "v625.prerequisite.blocked", "v625.module.needs_guidance"}:
             continue  # Assignment already has an acquisition. An opening wait supplies no evidence.
         p = store.loads(row, "payload_json")
         ref = p.get("result_ref") or p.get("artifact_ref")
@@ -702,10 +768,20 @@ def _brief(conn, run, goal, head, events, cursor, prior):
             refs.extend([older["subject_id"], older["ref"]])
             if older["ref"]:
                 observed_inputs[older["ref"]] = older["subject_id"]
-    catalog = [
-        {k: v for k, v in row.items() if k != "content_artifact_ref"}
-        for row in goal_plugins.catalog(conn, rid)
-    ]
+    catalog = []
+    from ..capabilities import manifest as _cap_manifest, registry as _cap_registry
+    for row in goal_plugins.catalog(conn, rid):
+        entry = {k: v for k, v in row.items() if k != "content_artifact_ref"}
+        cap_id = entry.get("capability_version")
+        raw_inputs = entry.get("inputs")
+        if cap_id and isinstance(raw_inputs, list) and len(raw_inputs) > 1:
+            try:
+                ordered = _cap_manifest.ordered_input_roles(_cap_registry.candidate(conn, cap_id)["manifest"])
+                if len(ordered) == len(raw_inputs) and set(ordered) == set(raw_inputs):
+                    entry["inputs"] = ordered
+            except Exception:
+                pass
+        catalog.append(entry)
     account = budgets.state(conn, run["budget_ref"])
     claims = v6_claims.current(conn, rid)
     for claim in claims:
@@ -745,20 +821,38 @@ def _brief(conn, run, goal, head, events, cursor, prior):
             change["capability_ready"] = store.loads(event, "payload_json")
         if event["kind"] == "v6.node.waiting":
             payload = store.loads(event, "payload_json")
-            scope = payload["funding_scope"]
-            detail = payload["details"]
+            scope = payload.get("funding_scope") or payload.get("env_missing_scope") or "run"
+            detail = payload.get("details") or {}
             change["scope"] = scope
             if scope != "run":
                 # The Lead may reassign a module's funding. Its unpublished
                 # scientific subjects continue to belong to the module.
                 change["subject_ref"] = scope
-            change["shortfalls"] = detail.get("shortfalls", [])
-            change["held_reservations"] = [
-                {"reservation_ref": hold["reservation_ref"], "amounts": hold["amounts"]}
-                for hold in detail.get("held_reservations", [])]
+            if "shortfalls" in detail:
+                change["shortfalls"] = detail.get("shortfalls", [])
+            if "held_reservations" in detail:
+                change["held_reservations"] = [
+                    {"reservation_ref": hold["reservation_ref"], "amounts": hold["amounts"]}
+                    for hold in detail.get("held_reservations", [])]
+            if payload.get("env_missing_guidance"):
+                change["env_missing_guidance"] = payload["env_missing_guidance"]
         if event["kind"] in {"v62.module.wake", "v62.module.invalidated"}:
             payload = store.loads(event, "payload_json")
             change.update({k: payload[k] for k in ("round", "reason", "module_instance_ids", "module_instance_id", "report_refs", "goal_version") if k in payload})
+        if event["kind"] in {"v625.prerequisite.missing", "v625.prerequisite.blocked"}:
+            payload = store.loads(event, "payload_json")
+            change.update({
+                k: payload[k]
+                for k in ("source_scope", "module_instance_id", "capability", "input_port", "blocked", "retries_used", "max_retries", "receipt")
+                if k in payload
+            })
+        if event["kind"] == "v625.module.needs_guidance":
+            payload = store.loads(event, "payload_json")
+            change.update({
+                k: payload[k]
+                for k in ("guidance_id", "module_instance_id", "module_scope", "round_index", "reason", "options", "artifact_refs", "requester_thread_id", "requester_pool_id")
+                if k in payload
+            })
     budget = {k: account[k] for k in ("limits", "spent", "reserved", "available")}
     grant = data.get("inputs", {}).get("p0_spec", {})
     if head is None and "initial_job_limit" in grant:
@@ -803,6 +897,8 @@ def _brief(conn, run, goal, head, events, cursor, prior):
     if "pi_method_groups" in data["inputs"]:
         from . import pi_method_scope
         brief["pi_method_scope"] = pi_method_scope.description(conn, rid)
+        if brief["pi_method_scope"].get("policy") == pi_method_scope.POLICY_WORKING_PLAN:
+            brief["working_plan"] = brief["pi_method_scope"]["working_plan"]
     pending_choices = (brief.get("pi_method_scope", {}).get("status") == "pending"
                        and capability_views.goal_options(data["inputs"]))
     if revision or method_options or pending_choices:
@@ -893,10 +989,25 @@ def _brief(conn, run, goal, head, events, cursor, prior):
     if recipe_decisions:
         brief["recipe_decisions"] = recipe_decisions
     if harness_policy.enabled(brief):
-        from . import research_topics
+        from . import fault_triage, module_guidance, prerequisites, python_transform, research_topics
         findings = research_topics.lead_preview(conn, rid, goal["goal_version"], brief["evidence_refs"])
         if findings:
             brief["research_topic_findings"] = findings
+        prereq_receipts = prerequisites.active_receipts(conn, rid)
+        if prereq_receipts:
+            brief["prerequisite_receipts"] = prereq_receipts
+        incidents = fault_triage.brief_incidents(conn, rid)
+        if incidents:
+            brief["fault_incidents"] = incidents
+        xform_refs = python_transform.scope_refs(conn, rid, "run")
+        if xform_refs:
+            brief["evidence_refs"] = list(dict.fromkeys([*brief["evidence_refs"], *xform_refs]))
+        guidance_reqs = module_guidance.open_requests(conn, rid, through_event=cursor)
+        if guidance_reqs:
+            brief["pending_guidance_requests"] = guidance_reqs
+            shared_refs = [r for req in guidance_reqs for r in req.get("artifact_refs", ())]
+            if shared_refs:
+                brief["evidence_refs"] = list(dict.fromkeys([*brief["evidence_refs"], *shared_refs]))
     if harness_policy.enabled(brief):
         from . import research_closeout
         research_closeout.attach(conn, brief, data["files"], grant, cursor)
@@ -909,6 +1020,107 @@ def _brief(conn, run, goal, head, events, cursor, prior):
         brief.setdefault("research_effort", "quick")
         brief["catalog_discovery"] = catalog_survey.describe(conn, brief, prior, observed_inputs,
                                                             catalog_sources=catalog_sources)
+        from . import capability_summary, pi_method_scope
+        if pi_method_scope.is_working_plan_policy(conn, rid):
+            prev_brief = None
+            prior_ctx = prior["context_ref"] if prior is not None and "context_ref" in prior.keys() else None
+            if prior_ctx:
+                prev_row = conn.execute(
+                    "SELECT snapshot_json FROM research_contexts WHERE context_ref=?",
+                    (prior_ctx,),
+                ).fetchone()
+                if prev_row:
+                    try:
+                        prev_brief = json.loads(prev_row[0])
+                    except ValueError:
+                        prev_brief = None
+            brief["capability_summary"] = capability_summary.build_summary(
+                conn, rid, brief, data["inputs"], scope="run", previous_brief=prev_brief
+            )
+            ledger = capability_summary.visibility_ledger(conn, rid)
+            brief["catalog_discovery"]["shown_in_brief"] = True
+            brief["catalog_discovery"]["queried_explicitly"] = ledger["queried_explicitly"]
+            effort_level = str(brief.get("research_effort") or "quick")
+            brief["effort_guidance"] = {
+                "quick": (
+                    "PI effort=quick: prioritize obtaining the first usable direct evidence. "
+                    "All efforts share PI-granted permissions and budget, with no fixed tool count, channel count, or required order."
+                ),
+                "medium": (
+                    "PI effort=medium: prefer exploring at least ~2 complementary routes where helpful; "
+                    "add, replace, or stop routes based on intermediate evidence. No fixed tool count, channel count, or required order."
+                ),
+                "deep": (
+                    "PI effort=deep: when multiple methods exist, broaden real computation where helpful to explain discrepancies "
+                    "or fill key evidence gaps; add, replace, or stop routes based on intermediate evidence. No fixed tool count, channel count, or required order."
+                ),
+            }.get(effort_level, "")
+            # Optional, strictly non-blocking factual reminder when all settled jobs failed/empty with >30% budget left
+            all_nodes = brief.get("nodes", ())
+            settled_nodes = [n for n in all_nodes if n.get("status") in ("SUCCEEDED", "FAILED", "REUSED")]
+            failed_only = bool(settled_nodes) and all(n.get("status") == "FAILED" for n in settled_nodes)
+            lim = (brief.get("budget") or {}).get("limits") or {}
+            avail = (brief.get("budget") or {}).get("available") or {}
+            has_compute_budget = any(
+                isinstance(avail.get(k), (int, float)) and avail[k] > 0
+                for k in ("gpu_jobs", "job_submissions")
+            )
+            ample_budget = any(
+                isinstance(lim.get(k), (int, float)) and lim[k] > 0 and (avail.get(k, 0) / lim[k]) > 0.30
+                for k in ("gpu_jobs", "job_submissions", "cpu_seconds")
+            )
+            already_reminded = isinstance(prev_brief, dict) and bool(prev_brief.get("recycle_option"))
+            if failed_only and ample_budget and not already_reminded:
+                brief["recycle_option"] = {
+                    "non_blocking": True,
+                    "advisory_only": True,
+                    "settled_failed_count": len(settled_nodes),
+                    "note": (
+                        "Factual note (non-blocking): settled jobs produced no passing result while >30% budget remains. "
+                        "You may either revise strategy / TargetSpec on a new branch (preserving prior branch results under "
+                        "their original TargetSpec) or close directly with an evidence-backed negative conclusion."
+                    ),
+                }
+            # One-time non-blocking factual reminder in existing brief if scheduled compute has not run yet
+            # or settled results conflict while budget remains (never intercepts close_run for an extra round).
+            already_closeout_reminded = isinstance(prev_brief, dict) and bool(prev_brief.get("closeout_advisory"))
+            if has_compute_budget and not already_closeout_reminded:
+                unexecuted = [
+                    {
+                        "node_id": n.get("node_id"),
+                        "capability": (n.get("commission") or {}).get("capability"),
+                        "status": n.get("status"),
+                    }
+                    for n in all_nodes
+                    if n.get("status") == "PENDING" or (n.get("status") == "FAILED" and not n.get("job_id"))
+                ]
+                by_cap_outcomes: dict[str, set[str]] = {}
+                for n in settled_nodes:
+                    cap_name = (n.get("commission") or {}).get("capability")
+                    if cap_name:
+                        by_cap_outcomes.setdefault(cap_name, set()).add(n.get("status"))
+                conflicts = sorted(
+                    cap_name for cap_name, statuses in by_cap_outcomes.items()
+                    if "SUCCEEDED" in statuses and "FAILED" in statuses
+                )
+                has_counter = conn.execute(
+                    "SELECT 1 FROM events WHERE run_id=? AND event_id<=? AND kind='v62.claim.reassessed' "
+                    "AND json_extract(payload_json,'$.critical_counterevidence')=1 LIMIT 1",
+                    (rid, cursor),
+                ).fetchone() is not None
+                if unexecuted or conflicts or has_counter:
+                    brief["closeout_advisory"] = {
+                        "non_blocking": True,
+                        "advisory_only": True,
+                        "scheduled_unexecuted_nodes": unexecuted[:6],
+                        "conflicting_capabilities": conflicts[:6],
+                        "critical_counterevidence_observed": has_counter,
+                        "note": (
+                            "Factual reminder (non-blocking): scheduled compute remained unexecuted or results "
+                            "showed conflict while compute budget remains. Decide scientifically whether to inspect "
+                            "further or close directly; GX will not block close_run for an extra confirmation round."
+                        ),
+                    }
     return brief
 
 
@@ -933,16 +1145,24 @@ def ensure_task(conn, run_id):
         v62_rounds.reconcile(conn, run_id)
     open_task = _open(conn, run_id)
     if open_task:
-        if v6_decisions.compatible_head(conn, run_id, open_task, v6_decisions.head(conn, run_id)):
+        head_ok = v6_decisions.compatible_head(conn, run_id, open_task, v6_decisions.head(conn, run_id))
+        pi_stale = _ready_task_stale_for_pi(conn, run_id, open_task)
+        if head_ok and not pi_stale:
             return None
         with store.transaction(
             conn, transaction_owner="ScientificLead", operation="supersede_base", run_id=run_id
         ):
             task = _open(conn, run_id)
-            if task and not v6_decisions.compatible_head(conn, run_id, task, v6_decisions.head(conn, run_id)):
-                cancel_decision(
-                    conn, run_id, task["task_id"], reason="Another scope committed a new graph head"
+            if task and (
+                not v6_decisions.compatible_head(conn, run_id, task, v6_decisions.head(conn, run_id))
+                or _ready_task_stale_for_pi(conn, run_id, task)
+            ):
+                reason = (
+                    "New PI dialogue or module guidance arrived before unclaimed READY brief was dispatched"
+                    if _ready_task_stale_for_pi(conn, run_id, task)
+                    else "Another scope committed a new graph head"
                 )
+                cancel_decision(conn, run_id, task["task_id"], reason=reason)
                 store.append_event(
                     conn,
                     kind="v6.decision.superseded",

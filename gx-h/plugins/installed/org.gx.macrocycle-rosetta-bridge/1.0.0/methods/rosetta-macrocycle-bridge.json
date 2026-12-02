@@ -1,0 +1,166 @@
+{
+  "entry_script": "job-scripts/rosetta_macrocycle_bridge.py",
+  "manifest": {
+    "capability_id": "rosetta-macrocycle-bridge",
+    "version": "1",
+    "kind": "SCIENTIFIC_TOOL",
+    "env_id": "gx-rosetta-mcp",
+    "entry": {
+      "argv_template": [
+        "{env.python}",
+        "-I",
+        "-B",
+        "{entry_script}",
+        "--structure",
+        "{in.structure}",
+        "--target-spec",
+        "{in.target_spec}",
+        "--sequence-cohort",
+        "{in.sequence_cohort}",
+        "--binder-chain={param.binder_chain}",
+        "--sequence-override={param.sequence_override}",
+        "--max-candidates",
+        "{param.max_candidates}",
+        "--relax-rounds",
+        "{param.relax_rounds}",
+        "--seed",
+        "{param.seed}",
+        "--out",
+        "{out.dir}"
+      ]
+    },
+    "parameter_defaults": {
+      "binder_chain": "",
+      "sequence_override": "",
+      "max_candidates": 4,
+      "relax_rounds": 1,
+      "seed": 42
+    },
+    "method_card": {
+      "family": "macrocycle_closure_validation",
+      "objective": "Bridge macrocycle backbones (native or paired with receptor-locked ProteinMPNN designed sequences) into chemically closed, OXT-free head-to-tail cyclic mmCIF complexes with C(L)-N(1) bond calibrated to 1.28-1.38 A via PyRosetta, strictly holding target receptor chains immutable (0 mutations) and separating parent raw connectivity from bridge-added _struct_conn digests.",
+      "mechanism": "Reuses gx-rosetta-mcp (PyRosetta on CPU). Inspects parent_structure_sha256 and raw parent _struct_conn BEFORE relaxation. Optionally threads designed binder sequences onto the binder chain only via MutateResidue, applies PeptideCyclizeMover scoped to the binder chain (stripping terminal OXT and declaring the head-to-tail peptide bond), runs binder-only PackRotamersMover + torsional and cartesian MinMover under ref2015_cart while keeping target chains locked. Verifies 0 receptor mutations, OXT absence, closing C-N distance in [1.28, 1.38] A, and valid amide angles; restores target author residue numbering; records distinct parent_structure_sha256, pre_annotation_child_sha256, and child_structure_sha256 with GX_DERIVED_CLOSURE_ANNOTATION tag for seamless handoff to macrocycle-stage1-filter@4.",
+      "estimator": "bridged_count counts relaxed macrocycle complexes; closed_count counts candidates meeting 1.28-1.38 A C-N bond, OXT absence, and peptide angle ranges; best_closure_bond_angstrom reports top candidate's closing C-N distance; receptor_mutations verifies 0 target mutations.",
+      "training_data_lineage": "Physics-based Rosetta ref2015_cart energy function and PeptideCyclizeMover in local gx-rosetta-mcp; no learned ML weights.",
+      "applicable_domain": {
+        "structure": {
+          "accepts": "Any target+macrocycle complex in mmCIF or PDB format paired with gx.target_spec/1|2 and optional mpnn-sequence-design@2 cohort.",
+          "randomness": {
+            "mode": "seeded",
+            "seed_parameter": "seed"
+          }
+        }
+      }
+    },
+    "source": {
+      "path": "{harness}/plugins/installed/org.gx.macrocycle-rosetta-bridge/1.0.0/job-scripts/rosetta_macrocycle_bridge.py",
+      "sha256": "706508662e078e909d49d70ba2929da5d5943b40778ff8f202f0b76918881190"
+    },
+    "licence": "GX release source. PyRosetta is a local station runtime dependency under gx-rosetta-mcp.",
+    "licence_basis": "PyRosetta is used locally offline for non-commercial academic/research molecular relaxation on this station.",
+    "resources": {
+      "cpu_threads": 2,
+      "wall_seconds": 600,
+      "memory_mib": 12288
+    },
+    "weights": [],
+    "required_data": [],
+    "outputs": [
+      {
+        "name": "candidate-cohort.json",
+        "kind": "file:gx_candidate_cohort",
+        "required": true,
+        "nature": "model_prediction",
+        "source_roles": [
+          "structure",
+          "target_spec",
+          "sequence_cohort"
+        ],
+        "metric_specs": {
+          "bridged_count": {
+            "reader": "json/1",
+            "op": "integer/1",
+            "pointer": "/denominators/generated",
+            "unit": "1",
+            "places": 0,
+            "scope": {
+              "cohort": "/cohort_id",
+              "target": "/target_id",
+              "capability": "/produced_by/capability"
+            }
+          },
+          "closed_count": {
+            "reader": "json/1",
+            "op": "integer/1",
+            "pointer": "/denominators/passed",
+            "unit": "1",
+            "places": 0,
+            "scope": {
+              "cohort": "/cohort_id",
+              "target": "/target_id",
+              "capability": "/produced_by/capability"
+            }
+          },
+          "best_closure_bond_angstrom": {
+            "reader": "json/1",
+            "op": "decimal/1",
+            "pointer": "/candidates/0/closure/bond_length_angstrom",
+            "unit": "angstrom",
+            "places": 3,
+            "scope": {
+              "cohort": "/cohort_id",
+              "target": "/target_id",
+              "capability": "/produced_by/capability"
+            }
+          },
+          "receptor_mutations": {
+            "reader": "json/1",
+            "op": "integer/1",
+            "pointer": "/denominators/receptor_mutations",
+            "unit": "1",
+            "places": 0,
+            "scope": {
+              "cohort": "/cohort_id",
+              "target": "/target_id",
+              "capability": "/produced_by/capability"
+            }
+          }
+        }
+      },
+      {
+        "name": "bridged-candidate.cif",
+        "kind": "file:mmcif_structure",
+        "required": true,
+        "nature": "model_prediction",
+        "source_roles": [
+          "structure",
+          "target_spec",
+          "sequence_cohort"
+        ]
+      },
+      {
+        "name": "structures",
+        "kind": "dir:mmcif_structure",
+        "required": false,
+        "nature": "model_prediction",
+        "source_roles": [
+          "structure",
+          "target_spec",
+          "sequence_cohort"
+        ]
+      },
+      {
+        "name": "bridge-report.json",
+        "kind": "file:json_report",
+        "required": true,
+        "nature": "analysis",
+        "source_roles": [
+          "structure",
+          "target_spec",
+          "sequence_cohort"
+        ]
+      }
+    ],
+    "limitations": "Performs local cyclic amide relaxation on CPU with receptor chains frozen. Bridge-added _struct_conn annotations carry GX_DERIVED_CLOSURE_ANNOTATION and separate parent/child SHA-256 digests and do not constitute raw generator connectivity evidence. Candidates must still pass macrocycle-stage1-filter@4 and orthogonal multi-engine refolding."
+  }
+}

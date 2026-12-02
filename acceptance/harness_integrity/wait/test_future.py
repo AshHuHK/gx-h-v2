@@ -110,6 +110,7 @@ class FutureAuthorization(FutureWater):
 class RestrictedFutureAuthorization(FutureWater):
     clause = "Do not use the instrument-series method for this study."
     goal = "Compare the archived water readings. " + clause
+    extra_goal_config = {"method_scope_policy": "gx.method_scope/1"}
 
     def test_matching_installed_package_remains_outside_pi_method_scope(self):
         self.park(clauses=[{"kind":"exclude", "quote":self.clause, "targets":[water.CAP]}])

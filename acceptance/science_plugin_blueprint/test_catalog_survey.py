@@ -36,7 +36,8 @@ class CatalogSurvey(unittest.TestCase):
         if evidence_dir := os.environ.get("GX_CATALOG_SURVEY_EVIDENCE"):
             directory = Path(tempfile.mkdtemp(dir=evidence_dir, prefix="survey-"))
         config = directory / "grant.json"
-        config.write_text(json.dumps({"research_effort": "quick", "capability_collections": []}))
+        config.write_text(json.dumps({"research_effort": "quick", "capability_collections": [],
+                                      "method_scope_policy": "gx.method_scope/1"}))
         goal = "How do rain-gauge totals differ between the two observation periods?"
         with patch.object(cli, "run_until_stopped", side_effect=lambda conn, _, rid, timeout: cli.snapshot(conn, rid)), \
                 contextlib.redirect_stdout(io.StringIO()):

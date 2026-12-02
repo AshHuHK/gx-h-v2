@@ -1,0 +1,40 @@
+{
+  "id": "org.gx.model-af3",
+  "version": "1.1.0",
+  "api_version": "1.0",
+  "kind": "bundle",
+  "entrypoint": "plugin:register",
+  "gx_compat": ">=3.0,<4.0",
+  "dependencies": [],
+  "labels": {
+    "gx_capability_collections": "macrocycle_design,fold_orthogonal",
+    "gx_catalog_aliases": "AF3,AlphaFold3,AlphaFold 3,HighFold4,AF3环肽复折叠,AF3環肽復折疊,复折叠,復折疊,正交复折叠,正交復折疊",
+    "gx_capability_tags": "af3,alphafold3,highfold4,macrocycle_refold_evaluation,orthogonal_structure_validation,topological_refold,co_folding,structure_prediction,macrocycle_design",
+    "gx_capability_tags_zh": "AF3环肽复折叠,复折叠,正交复折叠,环肽复折叠评估,共折叠,结构预测",
+    "gx_required_governed_roles": "target_spec,evaluation_criteria",
+    "gx_science_io": "structure/sequence/TargetSpec/AF3-request -> data.json + unpaired_msa.a3m; structure + gx.target_spec/1|2 (+ gx.evaluation_criteria/2 + af3 data.json?) -> gx.candidate_cohort/4 + refolded-complex.cif + interface-metrics.json + TERMS_OF_USE.md"
+  },
+  "extensions": [
+    {
+      "id": "af3-macrocycle-cofold-eval",
+      "contract": "capability",
+      "version": "1.0"
+    },
+    {
+      "id": "af3-macrocycle-cofold-eval-binding",
+      "contract": "goal_method",
+      "version": "1.0"
+    },
+    {
+      "id": "af3-msa-template-search-v2",
+      "contract": "capability",
+      "version": "1.0"
+    },
+    {
+      "id": "af3-msa-template-search-v2-binding",
+      "contract": "goal_method",
+      "version": "1.0"
+    }
+  ],
+  "description": "Orthogonal AlphaFold 3 cyclic macrocycle co-folding and evaluation with HighFold4-compatible connectivity input preparation (af3-macrocycle-cofold-eval@1), plus normalized CPU MSA and template search (af3-msa-template-search@2) accepting AF3 request JSON, TargetSpec, mmCIF/PDB structures, or FASTA/protein sequences."
+}

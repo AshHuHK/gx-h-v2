@@ -156,6 +156,7 @@ class Roots:
         self._pending_child_reads = {}
         self._ordinary_forks = set()
         self._goal_queue = set()
+        self._pause_turns = set()
         self.delivery = RootDelivery(self)
         terminal_delivery = self.mode.decision_tools or self._role_tools
         self.terminal_products = terminal_products.TerminalProducts(self) if terminal_delivery else None
@@ -506,10 +507,23 @@ class Roots:
                                      (row["lease_id"],)).fetchone()
             if not task:
                 return
-            delivered = self.conn.execute("SELECT 1 FROM p0_root_deliveries WHERE thread_id=? "
+            delivered = self.conn.execute("SELECT event_id FROM p0_root_deliveries WHERE thread_id=? "
                                           "AND turn_id=? AND method='turn/start'", (thread_id,turn["id"])).fetchone()
             if not delivered:
                 return
+            if self.conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='p0_module_guidance'"
+            ).fetchone():
+                if self.conn.execute(
+                    "SELECT 1 FROM p0_module_guidance WHERE requester_thread_id=? AND requester_turn_id=? LIMIT 1",
+                    (thread_id, turn["id"]),
+                ).fetchone():
+                    return
+                t_input = store.loads(task, "input_json", {})
+                gc = t_input.get("guidance_continuation") if isinstance(t_input, dict) else None
+                if isinstance(gc, dict) and gc.get("guidance_id"):
+                    if delivered["event_id"] != f"guidance:{gc['guidance_id']}":
+                        return
             from ..research.records import record_attempt_failure
             clean = turn.get("status") == "completed"
             failure = "agent_execution_failure" if clean else "infrastructure_failure"
@@ -528,6 +542,7 @@ class Roots:
             self.terminal_products.flush()
         self.delivery.maintain()
         self.delivery.flush_interrupts()
+        self._flush_pause_turns()
         self.heartbeats.poll()
         if self._pending_child_reads:
             self._verify_child_reads()
@@ -580,6 +595,7 @@ class Roots:
         if self.terminal_products:
             self.terminal_products.flush()
         self._verify_child_reads()
+        self._flush_pause_turns()
         self._flush_goals()
         return bool(event)
 
@@ -832,7 +848,126 @@ class Roots:
             store.transition(self.conn, machine="task", subject_id=task_id, to_state="CLAIMED", actor="backend",
                              reason="GX claimed a durable Codex root attempt", bump=False,
                              extra_updates={"owner":lease["owner"],"lease_id":lease["lease_id"],"attempt":attempt})
+            t_input = store.loads(task, "input_json", {})
+            gc = t_input.get("guidance_continuation") if isinstance(t_input, dict) else None
+            if isinstance(gc, dict) and gc.get("resume_thread_id"):
+                rebound = self._rebind_for_guidance(task, lease["lease_id"], attempt, gc)
+                if rebound is not None:
+                    return rebound
             return self._new_row(task=task, lease=lease["lease_id"], attempt=attempt)
+
+    def _task_guidance_continuation(self, row, *, include_resumed=False):
+        if not row or not row.get("task_id"):
+            return None
+        trow = self.conn.execute("SELECT input_json FROM tasks WHERE task_id=?", (row["task_id"],)).fetchone()
+        if not trow:
+            return None
+        t_input = store.loads(trow, "input_json", {})
+        gc = t_input.get("guidance_continuation") if isinstance(t_input, dict) else None
+        if not isinstance(gc, dict) or not gc.get("guidance_id"):
+            return None
+        if include_resumed:
+            return gc
+        if self.conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='p0_module_guidance'"
+        ).fetchone():
+            grow = self.conn.execute(
+                "SELECT resumed_event_id FROM p0_module_guidance WHERE guidance_id=?", (gc["guidance_id"],)
+            ).fetchone()
+            if grow and grow["resumed_event_id"] is not None:
+                return None
+        return gc
+
+    def _rebind_for_guidance(self, task, lease_id, attempt, gc):
+        """Rebind the original module's p0_roots row in-place to continue on the exact same thread_id."""
+        orig_tid = gc.get("resume_thread_id")
+        orig_pool = gc.get("resume_pool_id")
+        if not orig_tid:
+            return None
+        orig = self._binding(orig_tid)
+        if orig is None or orig["state"] == "archived_main":
+            return None
+        if orig_pool and self._pool_for_row(orig) != orig_pool:
+            return None
+        if self.conn.execute(
+            "SELECT 1 FROM p0_root_terminals WHERE thread_id=?", (orig_tid,)
+        ).fetchone():
+            return None
+        frozen = store.loads(task, "input_json")["brief"]
+        tool_names = [tool["name"] for tool in v6_native.tool_specs(WORKER_TOOLS, frozen, conn=self.conn, run_id=self.run_id)]
+        brief = v6_native.PREFIX + ids.canonical_json(frozen)
+        encoded_tools = ids.canonical_json(tool_names)
+        prev_snapshot = {
+            "root_key": orig["root_key"],
+            "task_id": orig["task_id"],
+            "attempt": orig["attempt"],
+            "lease_id": orig["lease_id"],
+            "brief": orig["brief"],
+            "tool_names_json": orig.get("tool_names_json"),
+            "cwd": orig["cwd"],
+            "pool_id": self._pool_for_row(orig),
+        }
+        self.conn.execute(
+            "UPDATE p0_module_guidance SET previous_root_json=? WHERE guidance_id=?",
+            (ids.canonical_json(prev_snapshot), gc["guidance_id"]),
+        )
+        self.conn.execute(
+            "UPDATE p0_roots SET task_id=?, attempt=?, lease_id=?, brief=?, tool_names_json=?, state='bound', goal_desired=NULL "
+            "WHERE root_key=?",
+            (task["task_id"], attempt, lease_id, brief, encoded_tools, orig["root_key"]),
+        )
+        self.conn.execute(
+            "UPDATE leases SET principal=? WHERE lease_id=? AND released_at IS NULL",
+            (orig_tid, lease_id),
+        )
+        self._allow_refs(orig["root_key"], frozen.get("evidence_refs", ()))
+        return self._row(orig["root_key"])
+
+    def _fallback_guidance_row(self, row, gc, reason_text):
+        """Restore the original root row and allocate a fresh same-pool successor root with fallback context."""
+        with store.transaction(self.conn, transaction_owner="NativeRoot", operation="guidance_fallback", run_id=self.run_id):
+            grow = self.conn.execute(
+                "SELECT previous_root_json FROM p0_module_guidance WHERE guidance_id=?", (gc["guidance_id"],)
+            ).fetchone()
+            prev = json.loads(grow["previous_root_json"]) if (grow and grow["previous_root_json"]) else gc.get("previous_root") or {}
+            task = self.conn.execute("SELECT * FROM tasks WHERE task_id=?", (row["task_id"],)).fetchone()
+            lease_id = row["lease_id"]
+            attempt = row["attempt"]
+            if prev.get("root_key") == row["root_key"]:
+                self.conn.execute(
+                    "UPDATE p0_roots SET task_id=?, attempt=?, lease_id=?, brief=?, tool_names_json=? WHERE root_key=?",
+                    (
+                        prev.get("task_id"),
+                        prev.get("attempt"),
+                        prev.get("lease_id"),
+                        prev.get("brief") or row["brief"],
+                        prev.get("tool_names_json"),
+                        row["root_key"],
+                    ),
+                )
+                self.conn.execute(
+                    "UPDATE leases SET principal=NULL WHERE lease_id=? AND released_at IS NULL",
+                    (lease_id,),
+                )
+            t_input = store.loads(task, "input_json", {})
+            brief_obj = dict(t_input.get("brief") or {})
+            brief_obj["guidance_fallback_context"] = {
+                "continuation_mode": "fallback_successor_thread",
+                "original_thread_id": gc.get("resume_thread_id"),
+                "pool_id": gc.get("resume_pool_id"),
+                "fallback_reason": reason_text,
+                "round_index": gc.get("round_index"),
+                "reply_message": gc.get("reply_message"),
+                "attachment_refs": gc.get("attachment_refs") or [],
+            }
+            t_input["brief"] = brief_obj
+            self.conn.execute("UPDATE tasks SET input_json=? WHERE task_id=?", (store._j(t_input), task["task_id"]))
+            refreshed_task = self.conn.execute("SELECT * FROM tasks WHERE task_id=?", (task["task_id"],)).fetchone()
+            fresh = self._new_row(task=refreshed_task, lease=lease_id, attempt=attempt)
+            if gc.get("resume_pool_id") and seat_routing.roots_has_pool_columns(self.conn):
+                self.conn.execute("UPDATE p0_roots SET pool_id=? WHERE root_key=?", (gc["resume_pool_id"], fresh["root_key"]))
+                fresh = self._row(fresh["root_key"])
+            return fresh
 
     def _tools_for(self, row):
         available = self.main_tools if row["task_id"] is None else self.worker_tools
@@ -881,7 +1016,7 @@ class Roots:
                   "mcp_servers":disabled_mcp,"web_search":"disabled","model_reasoning_effort":row["effort"]}
         if lead:
             packet = v6_native.brief(row)
-            delegate = bool(seat.get("multi_agent") is True and not v62_native.module_scope(packet))
+            delegate = bool(seat.get("multi_agent") is True)
             config.update(v6_native.access_config())
         if delegate is not None:
             # 0.169 also consults the model catalog's multi_agent_version when agents.enabled is true.
@@ -965,17 +1100,24 @@ class Roots:
                     "GX retains the proposal in this Run. Use existing knowledge when it fits."
                 )
             if "catalog_discovery" in packet:
-                from . import catalog_survey
-                guidance = catalog_survey.OPENING_INSTRUCTION if harness_policy.enabled(packet) else catalog_survey.INSTRUCTION
-                params["developerInstructions"] += " " + guidance
-                if packet.get("pi_method_scope", {}).get("status") == "pending":
+                from . import catalog_survey, pi_method_scope
+                if packet.get("pi_method_scope", {}).get("policy") == pi_method_scope.POLICY_WORKING_PLAN:
                     params["developerInstructions"] += (
-                        " In that same opening gx_query_catalog(kind=all), supply pi_method_scope interpreting the "
-                        "immutable PI Goal (read full_brief_ref if clipped). Use [] for no method clauses. "
-                        "Separate explicit whole-study boundaries, stage order and preferences; a quoted author's "
-                        "position is not a PI instruction. For genuine ambiguity hold only the affected methods. "
-                        "On PI updates inspect inherited clauses before proposing an explicit release."
+                        " Use gx_query_catalog whenever useful to search Skills, databases, methods, or recipes; "
+                        "there is no opening approval gate before deciding. Optional working_plan notes "
+                        "(phase/preference/defer/avoid/unclear) are revisable and never permanently remove authorized methods."
                     )
+                else:
+                    guidance = catalog_survey.OPENING_INSTRUCTION if harness_policy.enabled(packet) else catalog_survey.INSTRUCTION
+                    params["developerInstructions"] += " " + guidance
+                    if packet.get("pi_method_scope", {}).get("status") == "pending":
+                        params["developerInstructions"] += (
+                            " In that same opening gx_query_catalog(kind=all), supply pi_method_scope interpreting the "
+                            "immutable PI Goal (read full_brief_ref if clipped). Use [] for no method clauses. "
+                            "Separate explicit whole-study boundaries, stage order and preferences; a quoted author's "
+                            "position is not a PI instruction. For genuine ambiguity hold only the affected methods. "
+                            "On PI updates inspect inherited clauses before proposing an explicit release."
+                        )
             if packet.get("evidence_policy") in v621_policy.GOVERNED:
                 params["developerInstructions"] += (
                     " For a numbered finding from a measurement with declared metrics, cite its output and "
@@ -1138,12 +1280,17 @@ class Roots:
                 self.conn.execute("UPDATE p0_roots SET brief=? WHERE root_key=?", (brief,fresh["root_key"]))
             return self._row(fresh["root_key"])
 
-    def _materialize(self, row):
+    def _materialize(self, row, *, fallback_reason=None):
+        gc = self._task_guidance_continuation(row)
         if row["thread_id"]:
             tid = row["thread_id"]
             try:
                 self._resume(tid)
             except AppServerResponseError as exc:
+                if gc is not None and tid == gc.get("resume_thread_id"):
+                    reason_text = str(exc)[:500]
+                    fresh = self._fallback_guidance_row(row, gc, reason_text)
+                    return self._materialize(fresh, fallback_reason=reason_text)
                 if not _missing_thread(exc, tid):
                     raise
                 if row["task_id"] is None and self.conn.execute(
@@ -1151,6 +1298,16 @@ class Roots:
                         "SELECT 1 FROM p0_human_inputs WHERE run_id=? LIMIT 1", (tid,self.run_id)).fetchone():
                     return self._materialize(self._replace_settled_main(row, "official Main history missing"))
                 return self._materialize(self._replace_empty_creation(row))
+            if gc is not None and tid == gc.get("resume_thread_id"):
+                from . import module_guidance
+                module_guidance.record_resumed(
+                    self.conn,
+                    run_id=self.run_id,
+                    guidance_id=gc["guidance_id"],
+                    continuation_mode="resumed_same_thread",
+                    resumed_thread_id=tid,
+                    pool_id=self._pool_for_row(row),
+                )
             if row["task_id"] is None and self._main_needs_new_tools(row) and tid not in self.active_turns:
                 return self._materialize(self._replace_settled_main(row, "refresh installed Main tools"))
             return tid
@@ -1189,6 +1346,17 @@ class Roots:
         self._verify_settings(row, result, settings)
         tid = self._bind(row,result["thread"])
         self.loaded.add(tid)
+        if gc is not None:
+            from . import module_guidance
+            module_guidance.record_resumed(
+                self.conn,
+                run_id=self.run_id,
+                guidance_id=gc["guidance_id"],
+                continuation_mode="fallback_successor_thread",
+                resumed_thread_id=tid,
+                pool_id=self._pool_for_row(row),
+                fallback_reason=fallback_reason or "original_root_unavailable",
+            )
         return tid
 
     def _admit_creation(self, row):
@@ -1345,6 +1513,7 @@ class Roots:
         if row is None:
             return {"waiting_for_review":True,"task_id":task_id}
         tid = self._materialize(row)
+        row = self._binding(tid) or row
         if proposal := compute.pending_wait(self.conn,row["root_key"]):
             return {"thread_id":tid,"task_id":task_id,"job_id":proposal["job_id"],"waiting":True}
         if row["wait_job_id"]:
@@ -1353,6 +1522,18 @@ class Roots:
                 wake = self.wake_job(task_id,row["wait_job_id"])
                 return {**self._binding(tid),"turn_id":wake["turn_id"]}
             return {**self._binding(tid), "turn_id":None}
+        gc = self._task_guidance_continuation(row, include_resumed=True)
+        if gc is not None:
+            event_id = f"guidance:{gc['guidance_id']}"
+            existing_turn = self.conn.execute(
+                "SELECT turn_id FROM p0_root_deliveries WHERE thread_id=? AND event_id=? "
+                "AND method='turn/start' AND state='acknowledged' ORDER BY rowid DESC LIMIT 1",
+                (tid, event_id),
+            ).fetchone()
+            if existing_turn and existing_turn["turn_id"]:
+                return {**self._binding(tid), "turn_id": existing_turn["turn_id"]}
+            receipt = self.deliver(tid, row["brief"], event_id=event_id)
+            return {**self._binding(tid), "turn_id": receipt["turn_id"]}
         event_id = "start:"+row["root_key"]
         prior, retry = waits.worker_turn(self.conn, row["root_key"])
         if prior and not retry:
@@ -1415,6 +1596,28 @@ class Roots:
                           tokenBudget=hold_tokens or None)
         if current is None or current["status"] != desired and current["status"] not in ("complete","budgetLimited"):
             self._request("thread/goal/set",{**params,"status":desired})
+
+    def queue_turn_pause(self, thread_id, turn_id):
+        """End only the current turn (e.g. gx_request_guidance) while keeping the thread resumable."""
+        self.conn.execute("UPDATE p0_roots SET goal_desired='paused' WHERE thread_id=?", (thread_id,))
+
+        def committed():
+            self._goal_queue.add(thread_id)
+            if turn_id:
+                self._pause_turns.add((thread_id, turn_id))
+
+        store.on_transaction_end(self.conn, on_commit=committed)
+
+    def _flush_pause_turns(self):
+        for thread_id, turn_id in tuple(self._pause_turns):
+            self._pause_turns.discard((thread_id, turn_id))
+            if self.active_turns.get(thread_id) != turn_id:
+                continue
+            try:
+                self._request("turn/interrupt", {"threadId": thread_id, "turnId": turn_id})
+            except AppServerResponseError as exc:
+                if exc.code not in (-32600, -32602):
+                    raise
 
     def _flush_goals(self):
         for thread_id in tuple(self._goal_queue):
@@ -1503,13 +1706,43 @@ class Roots:
             if (isinstance(exc, GxError) and p.get("tool") in v6_native.REVISION_TOOLS
                     and v621_policy.science_execution(self.conn, self.run_id)):
                 status = exc.code
-                out.update(code=exc.code, **{key: exc.details[key] for key in ("reason","field","options") if key in exc.details})
-                if out.get("reason") == "uncited_own_reviews" or "handoff_event" in exc.details:
+                forward_keys = (
+                    "reason",
+                    "field",
+                    "options",
+                    "choices",
+                    "valid_syntax",
+                    "prerequisite_receipt",
+                    "prerequisite_block",
+                    "reused_receipt",
+                    "retries_used",
+                    "max_retries",
+                    "shortfalls",
+                    "requested",
+                    "available",
+                    "short_by",
+                    "parent_budget_ref",
+                    "capability",
+                    "node",
+                    "valid_subject_refs",
+                    "open_gap_refs",
+                    "allowed_parameters",
+                    "parameter_defaults",
+                    "allowed_events",
+                )
+                out.update(code=exc.code, **{key: exc.details[key] for key in forward_keys if key in exc.details})
+                if (out.get("reason") in ("uncited_own_reviews", "field_spelling_error", "prerequisite_missing", "prerequisite_blocked", "unexpected_inputs", "invalid_parameter")
+                        or "handoff_event" in exc.details or "prerequisite_receipt" in exc.details or "valid_syntax" in exc.details):
                     out.update(retryable=exc.retryable, suggested_recovery=exc.suggested_recovery)
-                    out.update({key:exc.details[key] for key in ("uncited_review_refs", "handoff_event") if key in exc.details})
+                    out.update({key: exc.details[key] for key in ("uncited_review_refs", "handoff_event") if key in exc.details})
                 if out.get("reason") == "endpoint_use_unspecified":
                     out.update({key: exc.details[key] for key in ("missing_fields", "more_missing_fields")
                                 if key in exc.details})
+            elif isinstance(exc, GxError) and p.get("tool") in ("gx_reply_module", "gx_request_guidance"):
+                status = exc.code
+                out.update(code=exc.code, **{key: exc.details[key] for key in (
+                    "reason", "module_instance_id", "module_status", "report_ref", "suggested_tool", "denied_refs"
+                ) if key in exc.details})
             return {"success":False,"contentItems":[{"type":"inputText","text":json.dumps(out)}]}
 
         finally:
@@ -1525,6 +1758,172 @@ class Roots:
                 # An observer must not turn committed science into a JSON-RPC handler error.
                 logging.getLogger(__name__).warning("GX terminal callback diagnostics unavailable")
 
+    _NATIVE_CHILD_TOOLS = frozenset({
+        "gx_read_artifact",
+        "gx_query_catalog",
+        "gx_read_source",
+        "gx_task_context",
+        "gx_python_transform",
+    })
+
+    def _parent_allows_native_child(self, parent):
+        if not self.mode.decision_root(parent):
+            return True
+        packet = v6_native.brief(parent)
+        if not v62_native.module_scope(packet):
+            return True
+        run_row = getattr(self, "run", None)
+        if run_row is None:
+            run_row = self.conn.execute("SELECT * FROM runs WHERE run_id=?", (self.run_id,)).fetchone()
+        task_row = self.conn.execute("SELECT * FROM tasks WHERE task_id=?", (parent["task_id"],)).fetchone()
+        if run_row is not None and task_row is not None:
+            seat = seat_routing.seat_for_task(self.conn, run_row, task_row)
+            return seat.get("multi_agent") is True
+        return False
+
+    def _verify_native_child_parent(self, tid, turn, tool, *, pool_id=None):
+        if tool not in self._NATIVE_CHILD_TOOLS:
+            raise ScopeDenied("only the assigned GX root may call this tool")
+        meter = self._child_meter(tid)
+        if not meter and tid in self._ordinary_forks:
+            raise ScopeDenied("an ordinary Codex fork has no delegated GX artifact access")
+        if not meter and self.conn.execute(
+                "SELECT 1 FROM p0_roots WHERE thread_id=? AND run_id<>? UNION ALL "
+                "SELECT 1 FROM p0_native_child_meters WHERE child_id=? AND run_id<>? LIMIT 1",
+                (tid, self.run_id, tid, self.run_id)).fetchone():
+            raise ScopeDenied("this native thread belongs to another GX run")
+        if meter and meter["parent_id"] != meter["root_id"]:
+            raise ScopeDenied("only a direct child of the task root may read its artifacts")
+        if meter and self.conn.execute("SELECT 1 FROM p0_native_child_usage WHERE child_id=? AND turn_id=? "
+                                       "AND terminal=1", (tid, turn)).fetchone():
+            raise ScopeDenied("this native child turn has ended")
+        if not meter or not meter["metadata_verified"] or self._child_turns.get(tid) != turn:
+            self._pending_child_reads[tid] = (turn, pool_id)
+            raise ScopeDenied(f"GX is verifying the native child and its active turn. Retry {tool}.")
+        parent = require_binding(self.conn, self.run_id, meter["parent_id"])
+        if pool_id is not None and self._pool_for_row(parent) != pool_id:
+            raise ScopeDenied("A native child may only access its parent root within the same pool")
+        if not self._parent_allows_native_child(parent):
+            raise ScopeDenied("This local module has no native child delegation")
+        if tool not in {spec["name"] for spec in self._tools_for(parent)}:
+            raise ScopeDenied("the parent root does not expose this tool")
+        return meter, parent
+
+    def _handle_native_child_call(self, p, *, pool_id=None):
+        """Route verified same-pool direct native subagent calls with strict read-only/sandbox boundaries."""
+        tid, turn, call_id, tool, args = (p[k] for k in ("threadId", "turnId", "callId", "tool", "arguments"))
+        meter, parent = self._verify_native_child_parent(tid, turn, tool, pool_id=pool_id)
+
+        if tool == "gx_query_catalog":
+            if {"pi_method_scope", "working_plan", "pi_quantities"}.intersection(args):
+                raise ScopeDenied(
+                    "Native subagent gx_query_catalog is strictly read-only and cannot modify pi_method_scope, working_plan, or pi_quantities",
+                    details={"reason": "subagent_readonly_catalog"},
+                )
+            from .. import contracts, schema
+            from . import catalog_index, catalog_resources, catalog_survey, v62_catalog
+            packet = v6_native.brief(parent)
+            spec = v62_native.query_tool(packet)
+            props = {k: v for k, v in spec["inputSchema"]["properties"].items()
+                     if k not in ("pi_method_scope", "working_plan", "pi_quantities")}
+            ro_schema = {**spec["inputSchema"], "properties": props}
+            failures = schema.validate(args, ro_schema)
+            if failures:
+                raise SchemaInvalid("Invalid arguments to gx_query_catalog: " + ", ".join(failures))
+            opted_in = self.conn.execute(
+                "SELECT json_extract(inputs_json,'$.inputs.discovery_policy') FROM runs WHERE run_id=?",
+                (self.run_id,),
+            ).fetchone()
+            if opted_in and opted_in[0] == catalog_survey.POLICY:
+                catalog_index.installed_methods()
+                for name in catalog_resources.REFERENCE_FILES:
+                    catalog_resources.reference_index(name)
+            with store.transaction(self.conn, transaction_owner="NativeRoot", operation="child_catalog_query", run_id=self.run_id):
+                _, parent = self._verify_native_child_parent(tid, turn, tool, pool_id=pool_id)
+                answer = v62_catalog.query(self.conn, self.run_id, v6_native.brief(parent), args)
+                store.append_event(
+                    self.conn, run_id=self.run_id, kind="v6.child.tool_read", actor=tid,
+                    subject_kind="tool", subject_id=tool,
+                    payload={"actor_kind": "native_subagent", "tool": tool, "thread_id": tid,
+                             "parent_thread_id": parent["thread_id"], "turn_id": turn, "call_id": call_id},
+                )
+                return answer
+
+        if tool == "gx_python_transform":
+            from . import python_transform
+            parent_turn = self.active_turns.get(parent["thread_id"]) or meter["owner_turn"]
+            prepared = python_transform.prepare(
+                self.conn,
+                run_id=self.run_id,
+                task_id=parent["task_id"],
+                lease_id=parent["lease_id"],
+                thread_id=parent["thread_id"],
+                turn_id=parent_turn,
+                call_id=call_id,
+                args=args,
+                actor_kind="native_subagent",
+                actor_thread_id=tid,
+                actor_turn_id=turn,
+                actor_call_id=call_id,
+            )
+            with store.transaction(self.conn, transaction_owner="NativeRoot", operation="child_python_transform", run_id=self.run_id):
+                _, parent = self._verify_native_child_parent(tid, turn, tool, pool_id=pool_id)
+                answer = python_transform.commit(self.conn, prepared)
+                if answer.get("artifact_ref"):
+                    self._allow_refs(parent["root_key"], [answer["artifact_ref"]])
+                return answer
+
+        with store.transaction(self.conn, transaction_owner="NativeRoot", operation="child_tool_callback", run_id=self.run_id):
+            meter, parent = self._verify_native_child_parent(tid, turn, tool, pool_id=pool_id)
+            if tool == "gx_read_artifact":
+                answer = self._read_artifact(
+                    parent,
+                    args,
+                    actor_kind="native_subagent",
+                    actor_id=tid,
+                    thread_id=tid,
+                    turn_id=turn,
+                    call_id=call_id,
+                    pool_id=pool_id,
+                )
+                if self.mode.decision_root(parent) and harness_policy.current(self.conn, self.run_id):
+                    store.append_event(self.conn, run_id=self.run_id, kind="v6.child.artifact_read", actor=tid,
+                                       subject_kind="artifact", subject_id=args["ref"],
+                                       payload={"thread_id": tid, "turn_id": turn, "call_id": call_id})
+                return answer
+            if tool == "gx_task_context":
+                lead = self.mode.decision_root(parent)
+                packet = v6_native.brief(parent) if lead else {}
+                if lead and (not args or (packet.get("scope", "run") == "run" and harness_policy.enabled(packet))):
+                    answer = v6_native.current_context(self.conn, parent, topic_page=args if packet.get("scope", "run") == "run" else None)
+                elif not args:
+                    answer = hooks_for_run(self.conn, self.run_id).build_task_context(
+                        self.conn, self.run_id, parent["task_id"], parent["attempt"]
+                    )
+                else:
+                    raise SchemaInvalid("gx_task_context accepts no arguments in this scope")
+                store.append_event(
+                    self.conn, run_id=self.run_id, kind="v6.child.tool_read", actor=tid,
+                    subject_kind="tool", subject_id=tool,
+                    payload={"actor_kind": "native_subagent", "tool": tool, "thread_id": tid,
+                             "parent_thread_id": parent["thread_id"], "turn_id": turn, "call_id": call_id},
+                )
+                return answer
+            if tool == "gx_read_source":
+                from . import v62_sources
+                parent_turn = self.active_turns.get(parent["thread_id"]) or meter["owner_turn"]
+                return v62_sources.read_for_subagent(
+                    self.conn,
+                    args,
+                    run_id=self.run_id,
+                    parent_root=parent,
+                    parent_turn_id=parent_turn,
+                    child_thread_id=tid,
+                    child_turn_id=turn,
+                    child_call_id=call_id,
+                )
+            raise ScopeDenied("only the assigned GX root may call this tool")
+
     def _call(self, p, *, pool_id=None):
         tid,turn,call_id,tool,args = (p[k] for k in ("threadId","turnId","callId","tool","arguments"))
         terminal_tool = tool == "gx_submit_product" or tool in self.mode.decision_tools
@@ -1536,6 +1935,8 @@ class Roots:
             bound = self._binding(tid)
             if bound and self._pool_for_row(bound) != pool_id:
                 raise ScopeDenied("native callback arrived on a different pool than the bound root")
+        if not self._binding(tid):
+            return self._handle_native_child_call(p, pool_id=pool_id)
         envelope = {"thread_id":tid,"turn_id":turn,"call_id":call_id}
         digest = ids.sha256_of_obj([tool,args])
         if callback := self.mode.callback(self.conn, self.run_id, tool):
@@ -1553,48 +1954,7 @@ class Roots:
         with store.transaction(self.conn, transaction_owner="NativeRoot", operation="tool_callback", run_id=self.run_id):
             row = self._binding(tid)
             if not row:
-                if tool != "gx_read_artifact":
-                    raise ScopeDenied("only the assigned GX root may call this tool")
-                meter = self._child_meter(tid)
-                if not meter and tid in self._ordinary_forks:
-                    raise ScopeDenied("an ordinary Codex fork has no delegated GX artifact access")
-                if not meter and self.conn.execute(
-                        "SELECT 1 FROM p0_roots WHERE thread_id=? AND run_id<>? UNION ALL "
-                        "SELECT 1 FROM p0_native_child_meters WHERE child_id=? AND run_id<>? LIMIT 1",
-                        (tid, self.run_id, tid, self.run_id)).fetchone():
-                    raise ScopeDenied("this native thread belongs to another GX run")
-                if meter and meter["parent_id"] != meter["root_id"]:
-                    raise ScopeDenied("only a direct child of the task root may read its artifacts")
-                if meter and self.conn.execute("SELECT 1 FROM p0_native_child_usage WHERE child_id=? AND turn_id=? "
-                                               "AND terminal=1", (tid, turn)).fetchone():
-                    raise ScopeDenied("this native child turn has ended")
-                if not meter or not meter["metadata_verified"] or self._child_turns.get(tid) != turn:
-                    self._pending_child_reads[tid] = (turn, pool_id)
-                    raise ScopeDenied("GX is verifying the native child and its active turn. Retry gx_read_artifact.")
-                parent = require_binding(self.conn, self.run_id, meter["parent_id"])
-                if pool_id is not None and self._pool_for_row(parent) != pool_id:
-                    raise ScopeDenied("A native child may only access its parent root within the same pool")
-                if self.mode.decision_root(parent) and v62_native.module_scope(v6_native.brief(parent)):
-                    raise ScopeDenied("This local module has no native child delegation")
-                if tool not in {spec["name"] for spec in self._tools_for(parent)}:
-                    raise ScopeDenied("the parent root does not expose this tool")
-                answer = self._read_artifact(
-                    parent,
-                    args,
-                    actor_kind="native_subagent",
-                    actor_id=tid,
-                    thread_id=tid,
-                    turn_id=turn,
-                    call_id=call_id,
-                    pool_id=pool_id,
-                )
-                if self.mode.decision_root(parent) and harness_policy.current(self.conn, self.run_id):
-                    # This direct child has no Root call row. Preserve the material read
-                    # so a later evaluation can distinguish development exposure.
-                    store.append_event(self.conn, run_id=self.run_id, kind="v6.child.artifact_read", actor=tid,
-                                       subject_kind="artifact", subject_id=args["ref"],
-                                       payload={"thread_id": tid, "turn_id": turn, "call_id": call_id})
-                return answer
+                raise ScopeDenied("only the assigned GX root may call this tool")
             if self.terminal_products:
                 failure = self.terminal_products.replayed_failure(tid, turn, call_id, digest)
                 if failure is not None:

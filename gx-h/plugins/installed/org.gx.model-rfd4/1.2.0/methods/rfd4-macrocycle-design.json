@@ -1,0 +1,214 @@
+{
+  "entry_script": "job-scripts/rfd4_macrocycle_design.py",
+  "manifest": {
+    "capability_id": "rfd4-macrocycle-design",
+    "version": "1",
+    "kind": "SCIENTIFIC_TOOL",
+    "env_id": "gx-rfd4-proteina",
+    "entry": {
+      "argv_template": [
+        "{env.python}",
+        "-I",
+        "-B",
+        "{entry_script}",
+        "--structure",
+        "{in.structure}",
+        "--target-spec",
+        "{in.target_spec}",
+        "--generate",
+        "{data.0}",
+        "--ccd-mirror",
+        "{data.1}",
+        "--weights",
+        "{weights.0}",
+        "--num-designs",
+        "{param.num_designs}",
+        "--length-min",
+        "{param.length_min}",
+        "--length-max",
+        "{param.length_max}",
+        "--nsteps",
+        "{param.nsteps}",
+        "--seed",
+        "{param.seed}",
+        "--recycle-strategy",
+        "{param.recycle_strategy}",
+        "--forbidden-clearance-angstrom={param.forbidden_clearance_angstrom}",
+        "--out",
+        "{out.dir}"
+      ],
+      "launch_env": {
+        "HF_HUB_OFFLINE": "1",
+        "TRANSFORMERS_OFFLINE": "1",
+        "HF_HUB_DISABLE_TELEMETRY": "1"
+      }
+    },
+    "parameter_defaults": {
+      "num_designs": 4,
+      "length_min": 0,
+      "length_max": 0,
+      "nsteps": 60,
+      "seed": 37,
+      "recycle_strategy": "medium/front_loaded",
+      "forbidden_clearance_angstrom": -1.0
+    },
+    "method_card": {
+      "family": "macrocycle_backbone_generation",
+      "objective": "Given any prepared protein target structure and a governed gx.target_spec/1 or gx.target_spec/2 naming target chains, hotspots, forbidden residues, and macrocycle length range, generate covalent cyclic macrocycle binders with RFdiffusion4 / RFD4-Proteina (PR #82 protocol), verify zero receptor sequence mutations, record anti-laundering raw vs GX-annotated _struct_conn provenance, deduplicate cyclic shifts via Duval least rotation, and emit strict gx.candidate_cohort/4 + structures/ + top-candidate.cif.",
+      "mechanism": "Builds PR #82-compliant annotated mmCIF input(s) via AtomWorks (import rfproteina.conditions) with explicit cyclic peptide residues 1..L (expseg=-1, C_SEQ=<M>, explicit covalent closure bond N1-CL serialized in _struct_conn covale) and target backbone C_CRD (N, CA, C, O) + C_SEQ + C_HOT hotspot mask. Invokes offline rfd4-generate under a short (<70 char) TMPDIR with compile_lengths=null, ~metrics, compress_outputs=false, and configurable recycle_strategy (default medium/front_loaded). Restores target author residue numbers, asserts 0 receptor mutations against input target sequences, inspects raw _struct_conn prior to any GX-tagged annotation, evaluates closing geometry and forbidden-site clearance using raw unrounded finite floats, and deduplicates cyclic shifts.",
+      "estimator": "designs_generated counts RFD4 generated mmCIF files written to disk; distinct_entities counts unique Duval-canonical cyclic entities; closed_count counts distinct entities passing closing bond length and forbidden clearance checks; hotspots_conditioned counts requested target hotspots matched in the structure; best_closure_bond_angstrom reports the top candidate's raw closing bond length in angstroms.",
+      "training_data_lineage": "Reuses the station's local RFD4-Proteina HuggingFace checkpoint bundle (weights_sha256 5b549dd61adb2f6c6b5cb95bda13f40f5e31556b4e6c755edc0ca6f011c68fb0) strictly offline. No local retraining or fine-tuning.",
+      "applicable_domain": {
+        "target": {
+          "accepts": "Any compliant protein target structure in mmCIF or PDB format paired with a permitted gx.target_spec/1 or gx.target_spec/2. Generates covalent cyclic L-amino-acid peptides; downstream Stage-1 QC and orthogonal multi-engine refolding are required before ranking.",
+          "randomness": {
+            "mode": "seeded",
+            "seed_parameter": "seed"
+          }
+        }
+      }
+    },
+    "source": {
+      "path": "{harness}/plugins/installed/org.gx.model-rfd4/1.2.0/job-scripts/rfd4_macrocycle_design.py",
+      "sha256": "7f1bed93c7bbd965ca8dab92ce9e01220feeee2b4ff9c3f4596efaf19b59421a"
+    },
+    "licence": "GX release source. RFdiffusion4 / RFD4-Proteina is a runtime dependency used offline via rfd4-generate.",
+    "licence_basis": "RFdiffusion4 / RFD4-Proteina is distributed by the Institute for Protein Design; its local checkpoint bundle and CCD mirror are used strictly offline. Public wwPDB archival coordinates are CC0.",
+    "resources": {
+      "cpu_threads": 2,
+      "wall_seconds": 1200,
+      "memory_mib": 16384,
+      "gpu": {
+        "scope": "generative_protein_design",
+        "memory_mib": 8192
+      }
+    },
+    "weights": [
+      {
+        "path": "{harness}/var/science-weights/rfd4/model.safetensors",
+        "sha256": "5b549dd61adb2f6c6b5cb95bda13f40f5e31556b4e6c755edc0ca6f011c68fb0",
+        "bytes": 1742660596,
+        "load_mode": "NATIVE_FORMAT",
+        "upstream_digest": "weights_sha256 recorded inside the upstream RFD4-Proteina config.json."
+      }
+    ],
+    "required_data": [
+      "{env.prefix}/bin/rfd4-generate",
+      "{harness}/var/science-data/ccd-mirror"
+    ],
+    "outputs": [
+      {
+        "name": "candidate-cohort.json",
+        "kind": "file:gx_candidate_cohort",
+        "required": true,
+        "nature": "model_prediction",
+        "source_roles": [
+          "structure",
+          "target_spec"
+        ],
+        "metric_specs": {
+          "designs_generated": {
+            "reader": "json/1",
+            "op": "integer/1",
+            "pointer": "/denominators/generated",
+            "unit": "1",
+            "places": 0,
+            "scope": {
+              "cohort": "/cohort_id",
+              "target": "/target_id",
+              "capability": "/produced_by/capability"
+            }
+          },
+          "distinct_entities": {
+            "reader": "json/1",
+            "op": "integer/1",
+            "pointer": "/denominators/distinct_entities",
+            "unit": "1",
+            "places": 0,
+            "scope": {
+              "cohort": "/cohort_id",
+              "target": "/target_id",
+              "capability": "/produced_by/capability"
+            }
+          },
+          "closed_count": {
+            "reader": "json/1",
+            "op": "integer/1",
+            "pointer": "/denominators/passed",
+            "unit": "1",
+            "places": 0,
+            "scope": {
+              "cohort": "/cohort_id",
+              "target": "/target_id",
+              "capability": "/produced_by/capability"
+            }
+          },
+          "hotspots_conditioned": {
+            "reader": "json/1",
+            "op": "integer/1",
+            "pointer": "/denominators/hotspots_conditioned",
+            "unit": "1",
+            "places": 0,
+            "scope": {
+              "cohort": "/cohort_id",
+              "target": "/target_id",
+              "capability": "/produced_by/capability"
+            }
+          },
+          "best_closure_bond_angstrom": {
+            "reader": "json/1",
+            "op": "decimal/1",
+            "pointer": "/candidates/0/closure/bond_length_angstrom",
+            "unit": "angstrom",
+            "places": 3,
+            "scope": {
+              "cohort": "/cohort_id",
+              "target": "/target_id",
+              "capability": "/produced_by/capability"
+            }
+          }
+        }
+      },
+      {
+        "name": "top-candidate.cif",
+        "kind": "file:mmcif_structure",
+        "required": false,
+        "nature": "model_prediction",
+        "source_roles": [
+          "structure",
+          "target_spec"
+        ]
+      },
+      {
+        "name": "structures",
+        "kind": "dir:mmcif_structure",
+        "required": false,
+        "nature": "model_prediction",
+        "source_roles": [
+          "structure",
+          "target_spec"
+        ]
+      },
+      {
+        "name": "cohort-batch.json",
+        "kind": "file:generated_cohort",
+        "required": false,
+        "nature": "model_prediction",
+        "source_roles": [
+          "structure",
+          "target_spec"
+        ]
+      },
+      {
+        "name": "upstream-run.log",
+        "kind": "file:upstream_log",
+        "required": true,
+        "nature": "observed",
+        "source_roles": [
+          "structure"
+        ]
+      }
+    ],
+    "limitations": "Needs an NVIDIA CUDA GPU under generative_protein_design and the local CCD mirror. Runs strictly offline with compile_lengths=null and short (<70 char) TMPDIR. Outputs are computational designs requiring Stage-1 QC (macrocycle-stage1-filter@4) and orthogonal multi-engine refolding (Boltz-2, Protenix v2, AF3); GX-appended _struct_conn annotations never count as independent model connectivity evidence."
+  }
+}

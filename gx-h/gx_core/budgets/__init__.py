@@ -124,19 +124,25 @@ def _write(conn: sqlite3.Connection, budget_ref: str, *, spent: Mapping[str, Any
             params.append(ids.canonical_json(dict(value)))
     params.append(budget_ref)
     conn.execute(f"UPDATE budgets SET {', '.join(sets)} WHERE budget_ref=?", params)
-    if "tokens" in (spent or {}) or "tokens" in (reserved or {}):
-        funding = _shared_module_tokens(conn, budget_ref)
-        if funding is not None:
-            # An implicit token line borrows exactly the child's current spending and
-            # outstanding holds. Settlement, release and later corrections all write here.
-            amount = funding["committed"]
-            delta = amount - funding["funded"]
+    touched = set(spent or ()) | set(reserved or ())
+    if touched:
+        from ..p0 import budget_pool
+        updates = budget_pool.shared_module_funding(conn, budget_ref, touched)
+        now = clock.now_iso()
+        for item in updates:
+            delta = item["delta"]
             if delta:
-                conn.execute("UPDATE budgets SET reserved_json=json_set(reserved_json,'$.tokens',"
-                             "coalesce(json_extract(reserved_json,'$.tokens'),0)+?),updated_at=? WHERE budget_ref=?",
-                             (delta, clock.now_iso(), funding["parent_ref"]))
-                conn.execute("UPDATE budget_reservations SET amounts_json=json_set(amounts_json,'$.tokens',?) "
-                             "WHERE reservation_ref=?", (amount, funding["reservation_ref"]))
+                path = "$." + item["key"]
+                conn.execute(
+                    "UPDATE budgets SET reserved_json=json_set(reserved_json, ?, "
+                    "coalesce(json_extract(reserved_json, ?), 0)+?), updated_at=? WHERE budget_ref=?",
+                    (path, path, delta, now, item["parent_ref"]),
+                )
+                conn.execute(
+                    "UPDATE budget_reservations SET amounts_json=json_set(amounts_json, ?, ?) "
+                    "WHERE reservation_ref=?",
+                    (path, item["committed"], item["reservation_ref"]),
+                )
 
 
 def _shared_module_tokens(conn, budget_ref):
@@ -570,27 +576,52 @@ def _reserve(conn: sqlite3.Connection, budget: sqlite3.Row, *, reservation_ref: 
     shortfalls: list[dict[str, Any]] = []
     native = subject_kind == "native_turn" and reservation_ref is None
     shared = _shared_module_tokens(conn, budget_ref) if native and "tokens" in amounts and "tokens" not in limits else None
-    for key, requested in amounts.items():
-        if key == "tokens" and shared is not None:
-            parent = _row(conn, shared["parent_ref"])
-            line = store.loads(parent, "limits_json", {}).get(key)
-            used = store.loads(parent, "spent_json", {}).get(key, 0)
-            held = store.loads(parent, "reserved_json", {}).get(key, 0)
-            available = max(0, (line or 0) - used - held)
-            if requested > available:
-                shortfalls.append({"key": key, "requested": requested, "limit": line,
-                                   "spent": used, "reserved": held, "available": available,
-                                   "why": "the Run cannot fund the module's native token hold"})
-            continue
-        if key not in limits:
-            shortfalls.append({"key": key, "requested": requested, "limit": None,
-                               "why": "the budget has no line for this resource"})
-            continue
-        left = limits[key] - spent.get(key, 0) - reserved.get(key, 0)
-        if requested > left:
-            shortfalls.append({"key": key, "requested": requested, "limit": limits[key],
-                               "spent": spent.get(key, 0), "reserved": reserved.get(key, 0),
-                               "available": _clean(left), "why": "not enough left"})
+    if not native and reservation_ref is None and budget["parent_ref"] is not None:
+        from ..p0 import budget_pool
+        if budget_pool.enabled(conn, budget["run_id"]):
+            shortfalls = budget_pool.check_child_or_root_room(
+                conn, budget_row=budget, amounts=amounts, subject_kind=subject_kind
+            )
+            if shortfalls:
+                budget_pool.raise_shortfalls(
+                    conn,
+                    budget_ref=budget_ref,
+                    shortfalls=shortfalls,
+                    subject=[subject_kind, subject_id],
+                )
+        else:
+            for key, requested in amounts.items():
+                if key not in limits:
+                    shortfalls.append({"key": key, "requested": requested, "limit": None,
+                                       "why": "the budget has no line for this resource"})
+                    continue
+                left = limits[key] - spent.get(key, 0) - reserved.get(key, 0)
+                if requested > left:
+                    shortfalls.append({"key": key, "requested": requested, "limit": limits[key],
+                                       "spent": spent.get(key, 0), "reserved": reserved.get(key, 0),
+                                       "available": _clean(left), "why": "not enough left"})
+    else:
+        for key, requested in amounts.items():
+            if key == "tokens" and shared is not None:
+                parent = _row(conn, shared["parent_ref"])
+                line = store.loads(parent, "limits_json", {}).get(key)
+                used = store.loads(parent, "spent_json", {}).get(key, 0)
+                held = store.loads(parent, "reserved_json", {}).get(key, 0)
+                available = max(0, (line or 0) - used - held)
+                if requested > available:
+                    shortfalls.append({"key": key, "requested": requested, "limit": line,
+                                       "spent": used, "reserved": held, "available": available,
+                                       "why": "the Run cannot fund the module's native token hold"})
+                continue
+            if key not in limits:
+                shortfalls.append({"key": key, "requested": requested, "limit": None,
+                                   "why": "the budget has no line for this resource"})
+                continue
+            left = limits[key] - spent.get(key, 0) - reserved.get(key, 0)
+            if requested > left:
+                shortfalls.append({"key": key, "requested": requested, "limit": limits[key],
+                                   "spent": spent.get(key, 0), "reserved": reserved.get(key, 0),
+                                   "available": _clean(left), "why": "not enough left"})
     if native:
         # A run's token hold can coincide with an exhausted project call cap.
         # The driver needs both facts to choose between waiting and pausing.

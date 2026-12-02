@@ -1,0 +1,4012 @@
+{
+  "schema": "gx.method_card_taxonomy/1",
+  "description": "Companion method-card classification bound to (capability_version, provider, portable_sha256, provider_sha256). Historical plugins remain 0-byte untouched.",
+  "quick_views": [
+    {
+      "id": "model",
+      "label_zh": "模型"
+    },
+    {
+      "id": "workflow",
+      "label_zh": "工作流"
+    },
+    {
+      "id": "evaluation",
+      "label_zh": "评测"
+    },
+    {
+      "id": "data_processing",
+      "label_zh": "数据处理"
+    },
+    {
+      "id": "feature",
+      "label_zh": "特征"
+    },
+    {
+      "id": "data_retrieval",
+      "label_zh": "数据检索"
+    }
+  ],
+  "entries": [
+    {
+      "capability_version": "af3-fold@1",
+      "provider": "org.gx.model-af3@1.0.0",
+      "portable_sha256": "3bfcf680f5fe9effb893d0f2c7e12d0f73aa7e9f8bf265f895bb18f532ed399f",
+      "provider_sha256": "e64dcca4900dae4261c6384c4bffae7a050a277c3226f6bc2ea8328eb6226cd8",
+      "views": [
+        "model"
+      ],
+      "resource_form": "model",
+      "implementation_mode": "deep_learning_model",
+      "step_purposes": [
+        "structure_prediction"
+      ],
+      "taxonomy_paths": [
+        {
+          "domain": "structural_biology",
+          "domain_zh": "结构生物学",
+          "activity": "structure_prediction",
+          "activity_zh": "结构预测",
+          "task": "protein_complex_folding",
+          "task_zh": "蛋白及复合物折叠预测"
+        }
+      ],
+      "object_tags": [
+        "protein",
+        "enzyme",
+        "酶",
+        "protein_complex"
+      ],
+      "produces": {
+        "entity_type": "predicted_structure"
+      },
+      "acts_on": {
+        "designed_entity": null,
+        "evaluated_entity": "protein_structure"
+      }
+    },
+    {
+      "capability_version": "af3-macrocycle-cofold-eval@1",
+      "provider": "org.gx.model-af3@1.1.0",
+      "portable_sha256": "c0c14e7d7b892b5014177ece1a4c67d66b427fef25ec48d57c77d6331096ec22",
+      "provider_sha256": "823dcdadd8fb053d7ba4eb76078490ec3fceadd24469c03eb996803c474bf23c",
+      "views": [
+        "model",
+        "evaluation"
+      ],
+      "resource_form": "model_evaluation",
+      "implementation_mode": "deep_learning_model",
+      "step_purposes": [
+        "structure_prediction",
+        "orthogonal_evaluation"
+      ],
+      "taxonomy_paths": [
+        {
+          "domain": "protein_engineering",
+          "domain_zh": "蛋白工程",
+          "activity": "structure_evaluation",
+          "activity_zh": "结构评测",
+          "task": "macrocycle_cofold_validation",
+          "task_zh": "环肽复折叠验证"
+        },
+        {
+          "domain": "structural_biology",
+          "domain_zh": "结构生物学",
+          "activity": "complex_structure_prediction",
+          "activity_zh": "复合物结构预测",
+          "task": "cyclic_peptide_complex_refold",
+          "task_zh": "环肽复合物共折叠"
+        }
+      ],
+      "object_tags": [
+        "cyclic_peptide",
+        "macrocycle",
+        "环肽",
+        "protein_complex"
+      ],
+      "produces": {
+        "entity_type": "refolded_complex_evaluation",
+        "modifies_receptor": false
+      },
+      "acts_on": {
+        "fixed_receptor": true,
+        "evaluated_entity": "cyclic_peptide_binder"
+      }
+    },
+    {
+      "capability_version": "af3-msa-template-search@2",
+      "provider": "org.gx.model-af3@1.1.0",
+      "portable_sha256": "94cb8e4f487e428fae67f4a7ee353ae23b1c110d4ad9c3e9bd415dbbfb66e382",
+      "provider_sha256": "823dcdadd8fb053d7ba4eb76078490ec3fceadd24469c03eb996803c474bf23c",
+      "views": [
+        "feature"
+      ],
+      "resource_form": "feature_pipeline",
+      "implementation_mode": "sequence_alignment_search",
+      "step_purposes": [
+        "msa_search",
+        "template_search",
+        "feature_extraction"
+      ],
+      "taxonomy_paths": [
+        {
+          "domain": "structural_biology",
+          "domain_zh": "结构生物学",
+          "activity": "feature_extraction",
+          "activity_zh": "特征构建",
+          "task": "msa_and_template_search",
+          "task_zh": "多序列比对与模板检索"
+        }
+      ],
+      "object_tags": [
+        "protein",
+        "enzyme",
+        "酶",
+        "msa"
+      ],
+      "produces": {
+        "entity_type": "msa_and_template_features"
+      },
+      "acts_on": {
+        "evaluated_entity": "protein_sequence"
+      }
+    },
+    {
+      "capability_version": "af3-msa-template-search@1",
+      "provider": "org.gx.model-af3@1.0.0",
+      "portable_sha256": "f14dccf7af33d46d4176d4944bea919bc12c4731dff9ba5373f51307630975b6",
+      "provider_sha256": "e64dcca4900dae4261c6384c4bffae7a050a277c3226f6bc2ea8328eb6226cd8",
+      "views": [
+        "feature"
+      ],
+      "resource_form": "feature_pipeline",
+      "implementation_mode": "sequence_alignment_search",
+      "step_purposes": [
+        "msa_search",
+        "template_search",
+        "feature_extraction"
+      ],
+      "taxonomy_paths": [
+        {
+          "domain": "structural_biology",
+          "domain_zh": "结构生物学",
+          "activity": "feature_extraction",
+          "activity_zh": "特征构建",
+          "task": "msa_and_template_search",
+          "task_zh": "多序列比对与模板检索"
+        }
+      ],
+      "object_tags": [
+        "protein",
+        "enzyme",
+        "酶",
+        "msa"
+      ],
+      "produces": {
+        "entity_type": "msa_and_template_features"
+      },
+      "acts_on": {
+        "evaluated_entity": "protein_sequence"
+      }
+    },
+    {
+      "capability_version": "apnovo-motif-scaffold@2",
+      "provider": "org.gx.model-apnovo@1.1.0",
+      "portable_sha256": "d6bd9307aa4a7dbf983a4a4843bfdda02c5f010f2ec927f470e1c96dd3b1fd9d",
+      "provider_sha256": "1ae05f8333d1057d360cd9d4d36df3236e271d2ef2dc9cc262d8ba82c41be73b",
+      "views": [
+        "model"
+      ],
+      "resource_form": "model",
+      "implementation_mode": "deep_learning_model",
+      "step_purposes": [
+        "generation",
+        "motif_scaffolding"
+      ],
+      "taxonomy_paths": [
+        {
+          "domain": "protein_engineering",
+          "domain_zh": "蛋白工程",
+          "activity": "de_novo_design",
+          "activity_zh": "从头设计",
+          "task": "motif_scaffolding",
+          "task_zh": "催化模体支架构建"
+        },
+        {
+          "domain": "enzyme_engineering",
+          "domain_zh": "酶工程",
+          "activity": "de_novo_scaffold",
+          "activity_zh": "从头支架设计",
+          "task": "active_site_scaffolding",
+          "task_zh": "活性位点支架构建"
+        }
+      ],
+      "object_tags": [
+        "enzyme",
+        "酶",
+        "protein_scaffold",
+        "catalytic_motif"
+      ],
+      "produces": {
+        "entity_type": "protein_scaffold_around_motif",
+        "topology": "globular_protein_scaffold",
+        "produces_cyclic_peptide_binder": false,
+        "supports_fixed_receptor_binder_design": false
+      },
+      "acts_on": {
+        "fixed_receptor": false,
+        "designed_entity": "protein_scaffold",
+        "motif_role": "positive_conditioning_embedded_in_scaffold",
+        "forbidden_sites_role": "not_supported_as_steric_exclusion"
+      }
+    },
+    {
+      "capability_version": "apnovo-motif-scaffold@1",
+      "provider": "org.gx.model-apnovo@1.0.0",
+      "portable_sha256": "c02c378389da9cc024da63d62260550587e9a8aac89ad25de09398df047cc04d",
+      "provider_sha256": "9879bb457ab506e55a0711f537a78f12147b9c83e1318b573a789fabce0a1f8d",
+      "views": [
+        "model"
+      ],
+      "resource_form": "model",
+      "implementation_mode": "deep_learning_model",
+      "step_purposes": [
+        "generation",
+        "motif_scaffolding"
+      ],
+      "taxonomy_paths": [
+        {
+          "domain": "protein_engineering",
+          "domain_zh": "蛋白工程",
+          "activity": "de_novo_design",
+          "activity_zh": "从头设计",
+          "task": "motif_scaffolding",
+          "task_zh": "催化模体支架构建"
+        },
+        {
+          "domain": "enzyme_engineering",
+          "domain_zh": "酶工程",
+          "activity": "de_novo_scaffold",
+          "activity_zh": "从头支架设计",
+          "task": "active_site_scaffolding",
+          "task_zh": "活性位点支架构建"
+        }
+      ],
+      "object_tags": [
+        "enzyme",
+        "酶",
+        "protein_scaffold",
+        "catalytic_motif"
+      ],
+      "produces": {
+        "entity_type": "protein_scaffold_around_motif",
+        "topology": "globular_protein_scaffold",
+        "produces_cyclic_peptide_binder": false,
+        "supports_fixed_receptor_binder_design": false
+      },
+      "acts_on": {
+        "fixed_receptor": false,
+        "designed_entity": "protein_scaffold",
+        "motif_role": "positive_conditioning_embedded_in_scaffold",
+        "forbidden_sites_role": "not_supported_as_steric_exclusion"
+      }
+    },
+    {
+      "capability_version": "archival-fab-coverage@1",
+      "provider": "org.gx.archival-molecule-qc@1.0.0",
+      "portable_sha256": "8e1487c13c151ef95283923a5e61f182cda0fec8973b9aef14be1d99fc8916e4",
+      "provider_sha256": "fa885b80ccec69fd928a2223f9b809648367d925d6547a146163c41d0aeeb1b8",
+      "views": [
+        "evaluation"
+      ],
+      "resource_form": "evaluation",
+      "implementation_mode": "deterministic_algorithm",
+      "step_purposes": [
+        "structure_qc",
+        "calibration"
+      ],
+      "taxonomy_paths": [
+        {
+          "domain": "structural_biology",
+          "domain_zh": "结构生物学",
+          "activity": "structure_evaluation",
+          "activity_zh": "结构评测",
+          "task": "deposited_structure_qc",
+          "task_zh": "实验结构质控与校准"
+        }
+      ],
+      "object_tags": [
+        "protein",
+        "deposited_structure"
+      ],
+      "produces": {
+        "entity_type": "structure_qc_report"
+      },
+      "acts_on": {
+        "evaluated_entity": "protein_structure"
+      }
+    },
+    {
+      "capability_version": "archival-peptide-coverage@1",
+      "provider": "org.gx.archival-molecule-qc@1.0.0",
+      "portable_sha256": "7d9a96083503601eebed6e923e5e192ca55ae7740ba63a21588a00560af5fa8f",
+      "provider_sha256": "fa885b80ccec69fd928a2223f9b809648367d925d6547a146163c41d0aeeb1b8",
+      "views": [
+        "evaluation"
+      ],
+      "resource_form": "evaluation",
+      "implementation_mode": "deterministic_algorithm",
+      "step_purposes": [
+        "structure_qc",
+        "calibration"
+      ],
+      "taxonomy_paths": [
+        {
+          "domain": "structural_biology",
+          "domain_zh": "结构生物学",
+          "activity": "structure_evaluation",
+          "activity_zh": "结构评测",
+          "task": "deposited_structure_qc",
+          "task_zh": "实验结构质控与校准"
+        }
+      ],
+      "object_tags": [
+        "protein",
+        "deposited_structure"
+      ],
+      "produces": {
+        "entity_type": "structure_qc_report"
+      },
+      "acts_on": {
+        "evaluated_entity": "protein_structure"
+      }
+    },
+    {
+      "capability_version": "archived-fold-calibration@1",
+      "provider": "org.gx.archival-fold-calibration@1.0.0",
+      "portable_sha256": "a6c47ec541c39c089d46bf4173d7dd7bfd60a193fbbe3cd778695c01f4aa0be7",
+      "provider_sha256": "c3e1753f0d21267ad3e3b485435d9ba9079500cc24d0b423cba3aa892bbb0585",
+      "views": [
+        "evaluation"
+      ],
+      "resource_form": "evaluation",
+      "implementation_mode": "deterministic_algorithm",
+      "step_purposes": [
+        "structure_qc",
+        "calibration"
+      ],
+      "taxonomy_paths": [
+        {
+          "domain": "structural_biology",
+          "domain_zh": "结构生物学",
+          "activity": "structure_evaluation",
+          "activity_zh": "结构评测",
+          "task": "deposited_structure_qc",
+          "task_zh": "实验结构质控与校准"
+        }
+      ],
+      "object_tags": [
+        "protein",
+        "deposited_structure"
+      ],
+      "produces": {
+        "entity_type": "structure_qc_report"
+      },
+      "acts_on": {
+        "evaluated_entity": "protein_structure"
+      }
+    },
+    {
+      "capability_version": "arxiv-fetch@1",
+      "provider": "org.gx.arxiv-sources@1.0.0",
+      "portable_sha256": "a7077a6eb3edb0e905a8181038448fd4efa9aae354fe877314fe890a7674266f",
+      "provider_sha256": "924d11769c5250dcac68ea0d09cbf08203fcd7aa634364b0702c233b7b4ec4b5",
+      "views": [
+        "data_retrieval"
+      ],
+      "resource_form": "retrieval",
+      "implementation_mode": "database_or_literature_query",
+      "step_purposes": [
+        "data_retrieval",
+        "evidence_acquisition"
+      ],
+      "taxonomy_paths": [
+        {
+          "domain": "research_support",
+          "domain_zh": "科研支撑",
+          "activity": "data_retrieval",
+          "activity_zh": "数据与文献检索",
+          "task": "scientific_database_and_literature_query",
+          "task_zh": "科学数据库与文献查询"
+        }
+      ],
+      "object_tags": [
+        "literature",
+        "database"
+      ],
+      "produces": {
+        "entity_type": "retrieved_scientific_records"
+      },
+      "acts_on": {
+        "evaluated_entity": "search_query"
+      }
+    },
+    {
+      "capability_version": "arxiv-search@1",
+      "provider": "org.gx.arxiv-sources@1.0.0",
+      "portable_sha256": "4b83a31f276d8e83e2d0c506e6275542ac57b183e9aafe4588e766b204fff2c7",
+      "provider_sha256": "924d11769c5250dcac68ea0d09cbf08203fcd7aa634364b0702c233b7b4ec4b5",
+      "views": [
+        "data_retrieval"
+      ],
+      "resource_form": "retrieval",
+      "implementation_mode": "database_or_literature_query",
+      "step_purposes": [
+        "data_retrieval",
+        "evidence_acquisition"
+      ],
+      "taxonomy_paths": [
+        {
+          "domain": "research_support",
+          "domain_zh": "科研支撑",
+          "activity": "data_retrieval",
+          "activity_zh": "数据与文献检索",
+          "task": "scientific_database_and_literature_query",
+          "task_zh": "科学数据库与文献查询"
+        }
+      ],
+      "object_tags": [
+        "literature",
+        "database"
+      ],
+      "produces": {
+        "entity_type": "retrieved_scientific_records"
+      },
+      "acts_on": {
+        "evaluated_entity": "search_query"
+      }
+    },
+    {
+      "capability_version": "bindcraft-binder-campaign@2",
+      "provider": "org.gx.model-bindcraft@1.1.0",
+      "portable_sha256": "595ff682a0325e3d3418640f2c6f7ec015bba71f7fefd8676067efcba56a9395",
+      "provider_sha256": "cac4121b1bd8d0cdf0fc19a0f92c162da5024e8277183c83d052ef76dfea0328",
+      "views": [
+        "model"
+      ],
+      "resource_form": "model",
+      "implementation_mode": "deep_learning_model",
+      "step_purposes": [
+        "generation",
+        "binder_design"
+      ],
+      "taxonomy_paths": [
+        {
+          "domain": "protein_engineering",
+          "domain_zh": "蛋白工程",
+          "activity": "de_novo_design",
+          "activity_zh": "从头设计",
+          "task": "protein_binder_generation",
+          "task_zh": "蛋白结合剂生成"
+        }
+      ],
+      "object_tags": [
+        "protein_binder",
+        "蛋白结合剂",
+        "protein_complex"
+      ],
+      "produces": {
+        "entity_type": "linear_protein_binder",
+        "topology": "linear",
+        "modifies_receptor": false,
+        "produces_cyclic_peptide_binder": false
+      },
+      "acts_on": {
+        "fixed_receptor": true,
+        "designed_entity": "protein_binder",
+        "hotspot_role": "binding_interface"
+      }
+    },
+    {
+      "capability_version": "bindcraft-binder-campaign@1",
+      "provider": "org.gx.model-bindcraft@1.0.0",
+      "portable_sha256": "eecbeb29ca0454e9369fdb678be427e240596c0454cc3a8c6a2180cc3c22c305",
+      "provider_sha256": "1e8ec3778ac0ee90481069c42392c450666c3741288fde74b430024618f6fd1b",
+      "views": [
+        "model"
+      ],
+      "resource_form": "model",
+      "implementation_mode": "deep_learning_model",
+      "step_purposes": [
+        "generation",
+        "binder_design"
+      ],
+      "taxonomy_paths": [
+        {
+          "domain": "protein_engineering",
+          "domain_zh": "蛋白工程",
+          "activity": "de_novo_design",
+          "activity_zh": "从头设计",
+          "task": "protein_binder_generation",
+          "task_zh": "蛋白结合剂生成"
+        }
+      ],
+      "object_tags": [
+        "protein_binder",
+        "蛋白结合剂",
+        "protein_complex"
+      ],
+      "produces": {
+        "entity_type": "linear_protein_binder",
+        "topology": "linear",
+        "modifies_receptor": false,
+        "produces_cyclic_peptide_binder": false
+      },
+      "acts_on": {
+        "fixed_receptor": true,
+        "designed_entity": "protein_binder",
+        "hotspot_role": "binding_interface"
+      }
+    },
+    {
+      "capability_version": "catapro-activity@2",
+      "provider": "org.gx.glycosidase-activity@1.1.0",
+      "portable_sha256": "730ed65cb9e01195c6134c16ba06de7440a23f7cf1aca08e5c40300721255b8d",
+      "provider_sha256": "b25d3c6f757e6739757243fbf2aa276003e258c8c80ebd4ae19d7a85edd1ff6d",
+      "views": [
+        "model",
+        "evaluation"
+      ],
+      "resource_form": "model_evaluation",
+      "implementation_mode": "deep_learning_model",
+      "step_purposes": [
+        "activity_prediction",
+        "kinetics_scoring"
+      ],
+      "taxonomy_paths": [
+        {
+          "domain": "enzyme_engineering",
+          "domain_zh": "酶工程",
+          "activity": "activity_analysis",
+          "activity_zh": "催化活性分析",
+          "task": "enzyme_kinetics_prediction",
+          "task_zh": "酶催化动力学预测"
+        }
+      ],
+      "object_tags": [
+        "enzyme",
+        "酶",
+        "kinetics"
+      ],
+      "produces": {
+        "entity_type": "activity_prediction_scores"
+      },
+      "acts_on": {
+        "evaluated_entity": "enzyme_variants"
+      }
+    },
+    {
+      "capability_version": "catapro-activity@1",
+      "provider": "org.gx.glycosidase-activity@1.0.0",
+      "portable_sha256": "b9dfe98683831c0d6e208151d154a7af23308c7b079e65be13f0ef7047d84a4f",
+      "provider_sha256": "b44bf13242a3bf762d50ffe2813916d619e7b9e7f4f1f20126280484d0ac9ead",
+      "views": [
+        "model",
+        "evaluation"
+      ],
+      "resource_form": "model_evaluation",
+      "implementation_mode": "deep_learning_model",
+      "step_purposes": [
+        "activity_prediction",
+        "kinetics_scoring"
+      ],
+      "taxonomy_paths": [
+        {
+          "domain": "enzyme_engineering",
+          "domain_zh": "酶工程",
+          "activity": "activity_analysis",
+          "activity_zh": "催化活性分析",
+          "task": "enzyme_kinetics_prediction",
+          "task_zh": "酶催化动力学预测"
+        }
+      ],
+      "object_tags": [
+        "enzyme",
+        "酶",
+        "kinetics"
+      ],
+      "produces": {
+        "entity_type": "activity_prediction_scores"
+      },
+      "acts_on": {
+        "evaluated_entity": "enzyme_variants"
+      }
+    },
+    {
+      "capability_version": "catpred-activity@2",
+      "provider": "org.gx.glycosidase-activity@1.1.0",
+      "portable_sha256": "de550971138f50cfad2f7a6f5b6ccc25f819fbf0fec87c684e82e66e6b62d623",
+      "provider_sha256": "b25d3c6f757e6739757243fbf2aa276003e258c8c80ebd4ae19d7a85edd1ff6d",
+      "views": [
+        "model",
+        "evaluation"
+      ],
+      "resource_form": "model_evaluation",
+      "implementation_mode": "deep_learning_model",
+      "step_purposes": [
+        "activity_prediction",
+        "kinetics_scoring"
+      ],
+      "taxonomy_paths": [
+        {
+          "domain": "enzyme_engineering",
+          "domain_zh": "酶工程",
+          "activity": "activity_analysis",
+          "activity_zh": "催化活性分析",
+          "task": "enzyme_kinetics_prediction",
+          "task_zh": "酶催化动力学预测"
+        }
+      ],
+      "object_tags": [
+        "enzyme",
+        "酶",
+        "kinetics"
+      ],
+      "produces": {
+        "entity_type": "activity_prediction_scores"
+      },
+      "acts_on": {
+        "evaluated_entity": "enzyme_variants"
+      }
+    },
+    {
+      "capability_version": "catpred-activity@1",
+      "provider": "org.gx.glycosidase-activity@1.0.0",
+      "portable_sha256": "b36600541f88dcafb74743b4fcc3f770d818fbbedd6f222dff7346bd72661b68",
+      "provider_sha256": "b44bf13242a3bf762d50ffe2813916d619e7b9e7f4f1f20126280484d0ac9ead",
+      "views": [
+        "model",
+        "evaluation"
+      ],
+      "resource_form": "model_evaluation",
+      "implementation_mode": "deep_learning_model",
+      "step_purposes": [
+        "activity_prediction",
+        "kinetics_scoring"
+      ],
+      "taxonomy_paths": [
+        {
+          "domain": "enzyme_engineering",
+          "domain_zh": "酶工程",
+          "activity": "activity_analysis",
+          "activity_zh": "催化活性分析",
+          "task": "enzyme_kinetics_prediction",
+          "task_zh": "酶催化动力学预测"
+        }
+      ],
+      "object_tags": [
+        "enzyme",
+        "酶",
+        "kinetics"
+      ],
+      "produces": {
+        "entity_type": "activity_prediction_scores"
+      },
+      "acts_on": {
+        "evaluated_entity": "enzyme_variants"
+      }
+    },
+    {
+      "capability_version": "deposited-backbone-qc@1",
+      "provider": "org.gx.deposited-structure-qc@1.0.0",
+      "portable_sha256": "2e93f4d6cb3c175f00c3183d5615980e2635fabb30e5c6d0585b10b517dd1ee9",
+      "provider_sha256": "d7347328e6ef1d9fef3212bca59dc0c3c08a0020b51952cf168e515a48ba5336",
+      "views": [
+        "evaluation"
+      ],
+      "resource_form": "evaluation",
+      "implementation_mode": "deterministic_algorithm",
+      "step_purposes": [
+        "structure_qc",
+        "calibration"
+      ],
+      "taxonomy_paths": [
+        {
+          "domain": "structural_biology",
+          "domain_zh": "结构生物学",
+          "activity": "structure_evaluation",
+          "activity_zh": "结构评测",
+          "task": "deposited_structure_qc",
+          "task_zh": "实验结构质控与校准"
+        }
+      ],
+      "object_tags": [
+        "protein",
+        "deposited_structure"
+      ],
+      "produces": {
+        "entity_type": "structure_qc_report"
+      },
+      "acts_on": {
+        "evaluated_entity": "protein_structure"
+      }
+    },
+    {
+      "capability_version": "deposited-chain-geometry@2",
+      "provider": "org.gx.protein@0.3.0",
+      "portable_sha256": "741e860f87822bb1b1b204cd18e6cb3035b5da35c7bded3f5cb1e97ada23ee1f",
+      "provider_sha256": "f5f2c9169d1a6ff82d39fc260a491f8c4053f54f98a543c2ea4b7e42f390a6ad",
+      "views": [
+        "evaluation"
+      ],
+      "resource_form": "evaluation",
+      "implementation_mode": "deterministic_algorithm",
+      "step_purposes": [
+        "structure_qc",
+        "calibration"
+      ],
+      "taxonomy_paths": [
+        {
+          "domain": "structural_biology",
+          "domain_zh": "结构生物学",
+          "activity": "structure_evaluation",
+          "activity_zh": "结构评测",
+          "task": "deposited_structure_qc",
+          "task_zh": "实验结构质控与校准"
+        }
+      ],
+      "object_tags": [
+        "protein",
+        "deposited_structure"
+      ],
+      "produces": {
+        "entity_type": "structure_qc_report"
+      },
+      "acts_on": {
+        "evaluated_entity": "protein_structure"
+      }
+    },
+    {
+      "capability_version": "deposited-chain-geometry@1",
+      "provider": "org.gx.protein@0.2.0",
+      "portable_sha256": "91840fdb7cac9024e0e8b9374e36afc94b7149e100da3b0bfd4278c08a754249",
+      "provider_sha256": "f0a8dac2f226aea8a69e19c39e9070f0ac2c16c76507b26f9bb92848369fa5bd",
+      "views": [
+        "evaluation"
+      ],
+      "resource_form": "evaluation",
+      "implementation_mode": "deterministic_algorithm",
+      "step_purposes": [
+        "structure_qc",
+        "calibration"
+      ],
+      "taxonomy_paths": [
+        {
+          "domain": "structural_biology",
+          "domain_zh": "结构生物学",
+          "activity": "structure_evaluation",
+          "activity_zh": "结构评测",
+          "task": "deposited_structure_qc",
+          "task_zh": "实验结构质控与校准"
+        }
+      ],
+      "object_tags": [
+        "protein",
+        "deposited_structure"
+      ],
+      "produces": {
+        "entity_type": "structure_qc_report"
+      },
+      "acts_on": {
+        "evaluated_entity": "protein_structure"
+      }
+    },
+    {
+      "capability_version": "deposited-macrocycle-qc@1",
+      "provider": "org.gx.deposited-structure-qc@1.0.0",
+      "portable_sha256": "dc54109e81b0d8fefcad5b14d136d81bc8fafdbbff1f1946c47fe3bad4e55617",
+      "provider_sha256": "d7347328e6ef1d9fef3212bca59dc0c3c08a0020b51952cf168e515a48ba5336",
+      "views": [
+        "evaluation"
+      ],
+      "resource_form": "evaluation",
+      "implementation_mode": "deterministic_algorithm",
+      "step_purposes": [
+        "geometry_qc",
+        "closure_verification",
+        "filtering"
+      ],
+      "taxonomy_paths": [
+        {
+          "domain": "protein_engineering",
+          "domain_zh": "蛋白工程",
+          "activity": "structure_evaluation",
+          "activity_zh": "结构评测",
+          "task": "macrocycle_geometry_qc",
+          "task_zh": "环肽几何与闭环质控"
+        }
+      ],
+      "object_tags": [
+        "cyclic_peptide",
+        "macrocycle",
+        "环肽"
+      ],
+      "produces": {
+        "entity_type": "macrocycle_geometry_qc_report",
+        "modifies_receptor": false
+      },
+      "acts_on": {
+        "fixed_receptor": true,
+        "evaluated_entity": "cyclic_peptide_binder"
+      }
+    },
+    {
+      "capability_version": "deposited-polymer-record-qc@1",
+      "provider": "org.gx.polymer-record-qc@1.0.0",
+      "portable_sha256": "5029962d456fd4ffaf654e096d25f1766535f741907fbef66fd3a72f7a4d3c38",
+      "provider_sha256": "9c2c30524aa079981718ff3e902b12501305870cf61197ea4d0e2218ecc6d61b",
+      "views": [
+        "evaluation"
+      ],
+      "resource_form": "evaluation",
+      "implementation_mode": "deterministic_algorithm",
+      "step_purposes": [
+        "structure_qc",
+        "calibration"
+      ],
+      "taxonomy_paths": [
+        {
+          "domain": "structural_biology",
+          "domain_zh": "结构生物学",
+          "activity": "structure_evaluation",
+          "activity_zh": "结构评测",
+          "task": "deposited_structure_qc",
+          "task_zh": "实验结构质控与校准"
+        }
+      ],
+      "object_tags": [
+        "protein",
+        "deposited_structure"
+      ],
+      "produces": {
+        "entity_type": "structure_qc_report"
+      },
+      "acts_on": {
+        "evaluated_entity": "protein_structure"
+      }
+    },
+    {
+      "capability_version": "dltkcat-activity@2",
+      "provider": "org.gx.glycosidase-activity@1.1.0",
+      "portable_sha256": "61931e5cca548c7f1504ea72ce2f2f2a5753e4178f38ffc916bfefdbfcf6a761",
+      "provider_sha256": "b25d3c6f757e6739757243fbf2aa276003e258c8c80ebd4ae19d7a85edd1ff6d",
+      "views": [
+        "model",
+        "evaluation"
+      ],
+      "resource_form": "model_evaluation",
+      "implementation_mode": "deep_learning_model",
+      "step_purposes": [
+        "activity_prediction",
+        "kinetics_scoring"
+      ],
+      "taxonomy_paths": [
+        {
+          "domain": "enzyme_engineering",
+          "domain_zh": "酶工程",
+          "activity": "activity_analysis",
+          "activity_zh": "催化活性分析",
+          "task": "enzyme_kinetics_prediction",
+          "task_zh": "酶催化动力学预测"
+        }
+      ],
+      "object_tags": [
+        "enzyme",
+        "酶",
+        "kinetics"
+      ],
+      "produces": {
+        "entity_type": "activity_prediction_scores"
+      },
+      "acts_on": {
+        "evaluated_entity": "enzyme_variants"
+      }
+    },
+    {
+      "capability_version": "dltkcat-activity@1",
+      "provider": "org.gx.glycosidase-activity@1.0.0",
+      "portable_sha256": "2bf87ff361480bf5c05bfae4f58441529ac14530d907c8238366fc2254321ff5",
+      "provider_sha256": "b44bf13242a3bf762d50ffe2813916d619e7b9e7f4f1f20126280484d0ac9ead",
+      "views": [
+        "model",
+        "evaluation"
+      ],
+      "resource_form": "model_evaluation",
+      "implementation_mode": "deep_learning_model",
+      "step_purposes": [
+        "activity_prediction",
+        "kinetics_scoring"
+      ],
+      "taxonomy_paths": [
+        {
+          "domain": "enzyme_engineering",
+          "domain_zh": "酶工程",
+          "activity": "activity_analysis",
+          "activity_zh": "催化活性分析",
+          "task": "enzyme_kinetics_prediction",
+          "task_zh": "酶催化动力学预测"
+        }
+      ],
+      "object_tags": [
+        "enzyme",
+        "酶",
+        "kinetics"
+      ],
+      "produces": {
+        "entity_type": "activity_prediction_scores"
+      },
+      "acts_on": {
+        "evaluated_entity": "enzyme_variants"
+      }
+    },
+    {
+      "capability_version": "enzyme-ezhit@1",
+      "provider": "org.gx.enzyme-ezhit@1.0.0",
+      "portable_sha256": "03055fd17a62068a52556ae82cbc83a55cf79b75d5c9c46c1e557f736db4c2f2",
+      "provider_sha256": "c168f7495c105b5ffebc110b69dd1a6832d5c1bdaee3b16d7808e1d74b5382f5",
+      "views": [
+        "model",
+        "data_retrieval"
+      ],
+      "resource_form": "model",
+      "implementation_mode": "deep_learning_model",
+      "step_purposes": [
+        "enzyme_mining",
+        "candidate_retrieval"
+      ],
+      "taxonomy_paths": [
+        {
+          "domain": "enzyme_engineering",
+          "domain_zh": "酶工程",
+          "activity": "enzyme_discovery",
+          "activity_zh": "酶挖掘",
+          "task": "reaction_to_enzyme_mining",
+          "task_zh": "基于反应的酶候选挖掘"
+        }
+      ],
+      "object_tags": [
+        "enzyme",
+        "酶"
+      ],
+      "produces": {
+        "entity_type": "enzyme_candidate_hits"
+      },
+      "acts_on": {
+        "evaluated_entity": "reaction_query"
+      }
+    },
+    {
+      "capability_version": "enzyme-thermal-evidence@1",
+      "provider": "org.gx.enzyme-thermal@1.0.0",
+      "portable_sha256": "4565633605b381dbcaa1ebf8727c6f32825008474baaa81618de0714ab564d82",
+      "provider_sha256": "771b9b4b6105772e7d7139138b2ab718a8b40d17074059db8ee3dd224dbf9460",
+      "views": [
+        "data_processing"
+      ],
+      "resource_form": "tool",
+      "implementation_mode": "deterministic_algorithm",
+      "step_purposes": [
+        "data_processing",
+        "candidate_preparation"
+      ],
+      "taxonomy_paths": [
+        {
+          "domain": "enzyme_engineering",
+          "domain_zh": "酶工程",
+          "activity": "variant_design_prep",
+          "activity_zh": "突变体设计准备",
+          "task": "enzyme_candidate_preparation",
+          "task_zh": "酶亲本筛选与突变体材料构建"
+        }
+      ],
+      "object_tags": [
+        "enzyme",
+        "酶"
+      ],
+      "produces": {
+        "entity_type": "prepared_enzyme_materials"
+      },
+      "acts_on": {
+        "evaluated_entity": "enzyme_candidates"
+      }
+    },
+    {
+      "capability_version": "github-source-readonly@1",
+      "provider": "org.gx.open-repo-sources@1.0.0",
+      "portable_sha256": "15a5a825ce575e3bc899bb68947f9b2386115ffd77f0f66d8aa849cd90d310f0",
+      "provider_sha256": "a461326fa9dca481a01fdc6f62e199556bce86bb5dd3289f0e62d9ad4954337f",
+      "views": [
+        "data_retrieval"
+      ],
+      "resource_form": "retrieval",
+      "implementation_mode": "database_or_literature_query",
+      "step_purposes": [
+        "data_retrieval",
+        "evidence_acquisition"
+      ],
+      "taxonomy_paths": [
+        {
+          "domain": "research_support",
+          "domain_zh": "科研支撑",
+          "activity": "data_retrieval",
+          "activity_zh": "数据与文献检索",
+          "task": "scientific_database_and_literature_query",
+          "task_zh": "科学数据库与文献查询"
+        }
+      ],
+      "object_tags": [
+        "literature",
+        "database"
+      ],
+      "produces": {
+        "entity_type": "retrieved_scientific_records"
+      },
+      "acts_on": {
+        "evaluated_entity": "search_query"
+      }
+    },
+    {
+      "capability_version": "glycosidase-activity-review@2",
+      "provider": "org.gx.glycosidase-activity@1.1.0",
+      "portable_sha256": "ed0681094d2d3829dad7dff449a0ce169724ee15eb2f4ae034dfdc35c32eed84",
+      "provider_sha256": "b25d3c6f757e6739757243fbf2aa276003e258c8c80ebd4ae19d7a85edd1ff6d",
+      "views": [
+        "evaluation"
+      ],
+      "resource_form": "evaluation",
+      "implementation_mode": "deterministic_algorithm",
+      "step_purposes": [
+        "comparison",
+        "review"
+      ],
+      "taxonomy_paths": [
+        {
+          "domain": "enzyme_engineering",
+          "domain_zh": "酶工程",
+          "activity": "variant_evaluation",
+          "activity_zh": "突变体综合评测",
+          "task": "multi_model_enzyme_review",
+          "task_zh": "多模型酶评测汇总"
+        }
+      ],
+      "object_tags": [
+        "enzyme",
+        "酶"
+      ],
+      "produces": {
+        "entity_type": "enzyme_evaluation_summary"
+      },
+      "acts_on": {
+        "evaluated_entity": "enzyme_variants"
+      }
+    },
+    {
+      "capability_version": "glycosidase-activity-review@1",
+      "provider": "org.gx.glycosidase-activity@1.0.0",
+      "portable_sha256": "193a3e4a06e0f0eca129b4a90ccd1e51ff38b9bdf04f9b1fb1063b5714ab24f6",
+      "provider_sha256": "b44bf13242a3bf762d50ffe2813916d619e7b9e7f4f1f20126280484d0ac9ead",
+      "views": [
+        "evaluation"
+      ],
+      "resource_form": "evaluation",
+      "implementation_mode": "deterministic_algorithm",
+      "step_purposes": [
+        "comparison",
+        "review"
+      ],
+      "taxonomy_paths": [
+        {
+          "domain": "enzyme_engineering",
+          "domain_zh": "酶工程",
+          "activity": "variant_evaluation",
+          "activity_zh": "突变体综合评测",
+          "task": "multi_model_enzyme_review",
+          "task_zh": "多模型酶评测汇总"
+        }
+      ],
+      "object_tags": [
+        "enzyme",
+        "酶"
+      ],
+      "produces": {
+        "entity_type": "enzyme_evaluation_summary"
+      },
+      "acts_on": {
+        "evaluated_entity": "enzyme_variants"
+      }
+    },
+    {
+      "capability_version": "glycosidase-stability-compare@2",
+      "provider": "org.gx.glycosidase-stability@1.1.0",
+      "portable_sha256": "704bd791efa68b1d602cb2a54c8a09f0e3737ff44e636809c5dac79be40f54b5",
+      "provider_sha256": "94b1afe416627f79449d233b46bdc64b10d8e754b664286aefa63fe8227b6f00",
+      "views": [
+        "evaluation"
+      ],
+      "resource_form": "evaluation",
+      "implementation_mode": "deterministic_algorithm",
+      "step_purposes": [
+        "comparison",
+        "review"
+      ],
+      "taxonomy_paths": [
+        {
+          "domain": "enzyme_engineering",
+          "domain_zh": "酶工程",
+          "activity": "variant_evaluation",
+          "activity_zh": "突变体综合评测",
+          "task": "multi_model_enzyme_review",
+          "task_zh": "多模型酶评测汇总"
+        }
+      ],
+      "object_tags": [
+        "enzyme",
+        "酶"
+      ],
+      "produces": {
+        "entity_type": "enzyme_evaluation_summary"
+      },
+      "acts_on": {
+        "evaluated_entity": "enzyme_variants"
+      }
+    },
+    {
+      "capability_version": "glycosidase-stability-compare@1",
+      "provider": "org.gx.glycosidase-stability@1.0.0",
+      "portable_sha256": "4fb3785be3866fa588d726318f07cd389bc175565d4e7c81e3668a4036b8db84",
+      "provider_sha256": "5345a451f0fc119c4fe0ac660bb9acc56f5f72d7de0b676e4749e767876ad2a0",
+      "views": [
+        "evaluation"
+      ],
+      "resource_form": "evaluation",
+      "implementation_mode": "deterministic_algorithm",
+      "step_purposes": [
+        "comparison",
+        "review"
+      ],
+      "taxonomy_paths": [
+        {
+          "domain": "enzyme_engineering",
+          "domain_zh": "酶工程",
+          "activity": "variant_evaluation",
+          "activity_zh": "突变体综合评测",
+          "task": "multi_model_enzyme_review",
+          "task_zh": "多模型酶评测汇总"
+        }
+      ],
+      "object_tags": [
+        "enzyme",
+        "酶"
+      ],
+      "produces": {
+        "entity_type": "enzyme_evaluation_summary"
+      },
+      "acts_on": {
+        "evaluated_entity": "enzyme_variants"
+      }
+    },
+    {
+      "capability_version": "glycosidase-yeast-shortlist@1",
+      "provider": "org.gx.food-trehalase-design@1.0.0",
+      "portable_sha256": "14a05e407a870a12a233ab9947ff3469e34538eb1af2a5616a262fda572b4a9b",
+      "provider_sha256": "daf2da3fd7e307565ce41f1d448ceb9a069825ca5059367d0ea801aefa617728",
+      "views": [
+        "data_processing"
+      ],
+      "resource_form": "tool",
+      "implementation_mode": "deterministic_algorithm",
+      "step_purposes": [
+        "data_processing",
+        "candidate_preparation"
+      ],
+      "taxonomy_paths": [
+        {
+          "domain": "enzyme_engineering",
+          "domain_zh": "酶工程",
+          "activity": "variant_design_prep",
+          "activity_zh": "突变体设计准备",
+          "task": "enzyme_candidate_preparation",
+          "task_zh": "酶亲本筛选与突变体材料构建"
+        }
+      ],
+      "object_tags": [
+        "enzyme",
+        "酶"
+      ],
+      "produces": {
+        "entity_type": "prepared_enzyme_materials"
+      },
+      "acts_on": {
+        "evaluated_entity": "enzyme_candidates"
+      }
+    },
+    {
+      "capability_version": "horizyn1-author-search@1",
+      "provider": "org.gx.enzyme-horizyn@1.0.0",
+      "portable_sha256": "81fc4ce1971061d8967ee2ea87241eb31d9cb5b0e9036fdc826f1408805a7869",
+      "provider_sha256": "e07809c7d2617e6b3c16f2ae6398a3295ec3b1262247e0d84177153eb0240cc0",
+      "views": [
+        "model",
+        "data_retrieval"
+      ],
+      "resource_form": "model",
+      "implementation_mode": "deep_learning_model",
+      "step_purposes": [
+        "enzyme_mining",
+        "candidate_retrieval"
+      ],
+      "taxonomy_paths": [
+        {
+          "domain": "enzyme_engineering",
+          "domain_zh": "酶工程",
+          "activity": "enzyme_discovery",
+          "activity_zh": "酶挖掘",
+          "task": "reaction_to_enzyme_mining",
+          "task_zh": "基于反应的酶候选挖掘"
+        }
+      ],
+      "object_tags": [
+        "enzyme",
+        "酶"
+      ],
+      "produces": {
+        "entity_type": "enzyme_candidate_hits"
+      },
+      "acts_on": {
+        "evaluated_entity": "reaction_query"
+      }
+    },
+    {
+      "capability_version": "horizyn1-screen@1",
+      "provider": "org.gx.enzyme-horizyn@1.0.0",
+      "portable_sha256": "44aa575f17a4c0520966ba45ed3814b799f3e6d5bfed2e1953278f411cb1453b",
+      "provider_sha256": "e07809c7d2617e6b3c16f2ae6398a3295ec3b1262247e0d84177153eb0240cc0",
+      "views": [
+        "model",
+        "data_retrieval"
+      ],
+      "resource_form": "model",
+      "implementation_mode": "deep_learning_model",
+      "step_purposes": [
+        "enzyme_mining",
+        "candidate_retrieval"
+      ],
+      "taxonomy_paths": [
+        {
+          "domain": "enzyme_engineering",
+          "domain_zh": "酶工程",
+          "activity": "enzyme_discovery",
+          "activity_zh": "酶挖掘",
+          "task": "reaction_to_enzyme_mining",
+          "task_zh": "基于反应的酶候选挖掘"
+        }
+      ],
+      "object_tags": [
+        "enzyme",
+        "酶"
+      ],
+      "produces": {
+        "entity_type": "enzyme_candidate_hits"
+      },
+      "acts_on": {
+        "evaluated_entity": "reaction_query"
+      }
+    },
+    {
+      "capability_version": "literature-original@2",
+      "provider": "org.gx.publication-discovery@1.1.0",
+      "portable_sha256": "8ce91c1afe7843b6dab5be3fcd48e94acda24d887501107b49933d4e8e574f9c",
+      "provider_sha256": "6280dff8f08bc68ad3e3cc6d4c140d23570deb176fedb3fd1a774f6fda6098b4",
+      "views": [
+        "data_retrieval"
+      ],
+      "resource_form": "retrieval",
+      "implementation_mode": "database_or_literature_query",
+      "step_purposes": [
+        "data_retrieval",
+        "evidence_acquisition"
+      ],
+      "taxonomy_paths": [
+        {
+          "domain": "research_support",
+          "domain_zh": "科研支撑",
+          "activity": "data_retrieval",
+          "activity_zh": "数据与文献检索",
+          "task": "scientific_database_and_literature_query",
+          "task_zh": "科学数据库与文献查询"
+        }
+      ],
+      "object_tags": [
+        "literature",
+        "database"
+      ],
+      "produces": {
+        "entity_type": "retrieved_scientific_records"
+      },
+      "acts_on": {
+        "evaluated_entity": "search_query"
+      }
+    },
+    {
+      "capability_version": "literature-original@1",
+      "provider": "org.gx.publication-discovery@1.0.0",
+      "portable_sha256": "6a8f42ae73f778be21b6078c6de9f166a4426eb1f87312b001a71bb9a38c46b1",
+      "provider_sha256": "7f616435f05aa59689eee59a3919fc68a14e93b8b8ab0be3c986dfff226de90d",
+      "views": [
+        "data_retrieval"
+      ],
+      "resource_form": "retrieval",
+      "implementation_mode": "database_or_literature_query",
+      "step_purposes": [
+        "data_retrieval",
+        "evidence_acquisition"
+      ],
+      "taxonomy_paths": [
+        {
+          "domain": "research_support",
+          "domain_zh": "科研支撑",
+          "activity": "data_retrieval",
+          "activity_zh": "数据与文献检索",
+          "task": "scientific_database_and_literature_query",
+          "task_zh": "科学数据库与文献查询"
+        }
+      ],
+      "object_tags": [
+        "literature",
+        "database"
+      ],
+      "produces": {
+        "entity_type": "retrieved_scientific_records"
+      },
+      "acts_on": {
+        "evaluated_entity": "search_query"
+      }
+    },
+    {
+      "capability_version": "literature-page@2",
+      "provider": "org.gx.publication-discovery@1.1.0",
+      "portable_sha256": "f7e1da94675b804e14f17e4802eff9dee1ddbed455f79ac8d8b514d080903852",
+      "provider_sha256": "6280dff8f08bc68ad3e3cc6d4c140d23570deb176fedb3fd1a774f6fda6098b4",
+      "views": [
+        "data_retrieval"
+      ],
+      "resource_form": "retrieval",
+      "implementation_mode": "database_or_literature_query",
+      "step_purposes": [
+        "data_retrieval",
+        "evidence_acquisition"
+      ],
+      "taxonomy_paths": [
+        {
+          "domain": "research_support",
+          "domain_zh": "科研支撑",
+          "activity": "data_retrieval",
+          "activity_zh": "数据与文献检索",
+          "task": "scientific_database_and_literature_query",
+          "task_zh": "科学数据库与文献查询"
+        }
+      ],
+      "object_tags": [
+        "literature",
+        "database"
+      ],
+      "produces": {
+        "entity_type": "retrieved_scientific_records"
+      },
+      "acts_on": {
+        "evaluated_entity": "search_query"
+      }
+    },
+    {
+      "capability_version": "literature-page@1",
+      "provider": "org.gx.publication-discovery@1.0.0",
+      "portable_sha256": "16052aa3d1cc9bb48fb38eb39a84f6b03ba434323776ddb518f774d95a0dc987",
+      "provider_sha256": "7f616435f05aa59689eee59a3919fc68a14e93b8b8ab0be3c986dfff226de90d",
+      "views": [
+        "data_retrieval"
+      ],
+      "resource_form": "retrieval",
+      "implementation_mode": "database_or_literature_query",
+      "step_purposes": [
+        "data_retrieval",
+        "evidence_acquisition"
+      ],
+      "taxonomy_paths": [
+        {
+          "domain": "research_support",
+          "domain_zh": "科研支撑",
+          "activity": "data_retrieval",
+          "activity_zh": "数据与文献检索",
+          "task": "scientific_database_and_literature_query",
+          "task_zh": "科学数据库与文献查询"
+        }
+      ],
+      "object_tags": [
+        "literature",
+        "database"
+      ],
+      "produces": {
+        "entity_type": "retrieved_scientific_records"
+      },
+      "acts_on": {
+        "evaluated_entity": "search_query"
+      }
+    },
+    {
+      "capability_version": "literature-query@2",
+      "provider": "org.gx.publication-discovery@1.1.0",
+      "portable_sha256": "6fb2861f0543a756ca6ff63fa4b2f053c80ad56f8418dd1ad7a0f37bc13b2d03",
+      "provider_sha256": "6280dff8f08bc68ad3e3cc6d4c140d23570deb176fedb3fd1a774f6fda6098b4",
+      "views": [
+        "data_retrieval"
+      ],
+      "resource_form": "retrieval",
+      "implementation_mode": "database_or_literature_query",
+      "step_purposes": [
+        "data_retrieval",
+        "evidence_acquisition"
+      ],
+      "taxonomy_paths": [
+        {
+          "domain": "research_support",
+          "domain_zh": "科研支撑",
+          "activity": "data_retrieval",
+          "activity_zh": "数据与文献检索",
+          "task": "scientific_database_and_literature_query",
+          "task_zh": "科学数据库与文献查询"
+        }
+      ],
+      "object_tags": [
+        "literature",
+        "database"
+      ],
+      "produces": {
+        "entity_type": "retrieved_scientific_records"
+      },
+      "acts_on": {
+        "evaluated_entity": "search_query"
+      }
+    },
+    {
+      "capability_version": "literature-query@1",
+      "provider": "org.gx.publication-discovery@1.0.0",
+      "portable_sha256": "a46da20db15ab8ec3b573da3b0af601f328a49c461df8d5efc9f358b0f844cf6",
+      "provider_sha256": "7f616435f05aa59689eee59a3919fc68a14e93b8b8ab0be3c986dfff226de90d",
+      "views": [
+        "data_retrieval"
+      ],
+      "resource_form": "retrieval",
+      "implementation_mode": "database_or_literature_query",
+      "step_purposes": [
+        "data_retrieval",
+        "evidence_acquisition"
+      ],
+      "taxonomy_paths": [
+        {
+          "domain": "research_support",
+          "domain_zh": "科研支撑",
+          "activity": "data_retrieval",
+          "activity_zh": "数据与文献检索",
+          "task": "scientific_database_and_literature_query",
+          "task_zh": "科学数据库与文献查询"
+        }
+      ],
+      "object_tags": [
+        "literature",
+        "database"
+      ],
+      "produces": {
+        "entity_type": "retrieved_scientific_records"
+      },
+      "acts_on": {
+        "evaluated_entity": "search_query"
+      }
+    },
+    {
+      "capability_version": "macrocycle-boltz2-cofold-eval@5",
+      "provider": "org.gx.macrocycle-cofold-eval@1.3.0",
+      "portable_sha256": "a9fb723f93be1efdeff94892282feab0a3d55a14331f41575f92db3e55310d95",
+      "provider_sha256": "536cdbe26389cd5f4364c27d13c7f172f4ec2362481c86fc6ee7295d22996085",
+      "views": [
+        "model",
+        "evaluation"
+      ],
+      "resource_form": "model_evaluation",
+      "implementation_mode": "deep_learning_model",
+      "step_purposes": [
+        "structure_prediction",
+        "orthogonal_evaluation"
+      ],
+      "taxonomy_paths": [
+        {
+          "domain": "protein_engineering",
+          "domain_zh": "蛋白工程",
+          "activity": "structure_evaluation",
+          "activity_zh": "结构评测",
+          "task": "macrocycle_cofold_validation",
+          "task_zh": "环肽复折叠验证"
+        },
+        {
+          "domain": "structural_biology",
+          "domain_zh": "结构生物学",
+          "activity": "complex_structure_prediction",
+          "activity_zh": "复合物结构预测",
+          "task": "cyclic_peptide_complex_refold",
+          "task_zh": "环肽复合物共折叠"
+        }
+      ],
+      "object_tags": [
+        "cyclic_peptide",
+        "macrocycle",
+        "环肽",
+        "protein_complex"
+      ],
+      "produces": {
+        "entity_type": "refolded_complex_evaluation",
+        "modifies_receptor": false
+      },
+      "acts_on": {
+        "fixed_receptor": true,
+        "evaluated_entity": "cyclic_peptide_binder"
+      }
+    },
+    {
+      "capability_version": "macrocycle-boltz2-cofold-eval@4",
+      "provider": "org.gx.macrocycle-cofold-eval@1.2.1",
+      "portable_sha256": "2b5d3fa801cb2677a8ce6d2be66f485e1a8e7ed879ea232cd712cb1a6137d4dc",
+      "provider_sha256": "a7025dbe5a0ee6e1ee0faed09b3639f0b209d796f57906c49a51118347d0a0f0",
+      "views": [
+        "model",
+        "evaluation"
+      ],
+      "resource_form": "model_evaluation",
+      "implementation_mode": "deep_learning_model",
+      "step_purposes": [
+        "structure_prediction",
+        "orthogonal_evaluation"
+      ],
+      "taxonomy_paths": [
+        {
+          "domain": "protein_engineering",
+          "domain_zh": "蛋白工程",
+          "activity": "structure_evaluation",
+          "activity_zh": "结构评测",
+          "task": "macrocycle_cofold_validation",
+          "task_zh": "环肽复折叠验证"
+        },
+        {
+          "domain": "structural_biology",
+          "domain_zh": "结构生物学",
+          "activity": "complex_structure_prediction",
+          "activity_zh": "复合物结构预测",
+          "task": "cyclic_peptide_complex_refold",
+          "task_zh": "环肽复合物共折叠"
+        }
+      ],
+      "object_tags": [
+        "cyclic_peptide",
+        "macrocycle",
+        "环肽",
+        "protein_complex"
+      ],
+      "produces": {
+        "entity_type": "refolded_complex_evaluation",
+        "modifies_receptor": false
+      },
+      "acts_on": {
+        "fixed_receptor": true,
+        "evaluated_entity": "cyclic_peptide_binder"
+      }
+    },
+    {
+      "capability_version": "macrocycle-boltz2-cofold-eval@3",
+      "provider": "org.gx.macrocycle-cofold-eval@1.2.0",
+      "portable_sha256": "27690c9aa8f2b62b13ec84be9238b2f2c8ca5806a6f53e13d50ad06ea65cab03",
+      "provider_sha256": "f542a0af1ee7c2c0b0e22bd809dd250522a0b722ec7161735b539a891cc353a5",
+      "views": [
+        "model",
+        "evaluation"
+      ],
+      "resource_form": "model_evaluation",
+      "implementation_mode": "deep_learning_model",
+      "step_purposes": [
+        "structure_prediction",
+        "orthogonal_evaluation"
+      ],
+      "taxonomy_paths": [
+        {
+          "domain": "protein_engineering",
+          "domain_zh": "蛋白工程",
+          "activity": "structure_evaluation",
+          "activity_zh": "结构评测",
+          "task": "macrocycle_cofold_validation",
+          "task_zh": "环肽复折叠验证"
+        },
+        {
+          "domain": "structural_biology",
+          "domain_zh": "结构生物学",
+          "activity": "complex_structure_prediction",
+          "activity_zh": "复合物结构预测",
+          "task": "cyclic_peptide_complex_refold",
+          "task_zh": "环肽复合物共折叠"
+        }
+      ],
+      "object_tags": [
+        "cyclic_peptide",
+        "macrocycle",
+        "环肽",
+        "protein_complex"
+      ],
+      "produces": {
+        "entity_type": "refolded_complex_evaluation",
+        "modifies_receptor": false
+      },
+      "acts_on": {
+        "fixed_receptor": true,
+        "evaluated_entity": "cyclic_peptide_binder"
+      }
+    },
+    {
+      "capability_version": "macrocycle-boltz2-cofold-eval@2",
+      "provider": "org.gx.macrocycle-cofold-eval@1.1.0",
+      "portable_sha256": "5046b9e9109239c6d7aa43ac0adc5fb9fa68307fec8aba92074044e9cc82885b",
+      "provider_sha256": "9e1e30a1d83b4740d9a6439649a8dec4bf6517861166ec20b833abddb18ee7dd",
+      "views": [
+        "model",
+        "evaluation"
+      ],
+      "resource_form": "model_evaluation",
+      "implementation_mode": "deep_learning_model",
+      "step_purposes": [
+        "structure_prediction",
+        "orthogonal_evaluation"
+      ],
+      "taxonomy_paths": [
+        {
+          "domain": "protein_engineering",
+          "domain_zh": "蛋白工程",
+          "activity": "structure_evaluation",
+          "activity_zh": "结构评测",
+          "task": "macrocycle_cofold_validation",
+          "task_zh": "环肽复折叠验证"
+        },
+        {
+          "domain": "structural_biology",
+          "domain_zh": "结构生物学",
+          "activity": "complex_structure_prediction",
+          "activity_zh": "复合物结构预测",
+          "task": "cyclic_peptide_complex_refold",
+          "task_zh": "环肽复合物共折叠"
+        }
+      ],
+      "object_tags": [
+        "cyclic_peptide",
+        "macrocycle",
+        "环肽",
+        "protein_complex"
+      ],
+      "produces": {
+        "entity_type": "refolded_complex_evaluation",
+        "modifies_receptor": false
+      },
+      "acts_on": {
+        "fixed_receptor": true,
+        "evaluated_entity": "cyclic_peptide_binder"
+      }
+    },
+    {
+      "capability_version": "macrocycle-boltz2-cofold-eval@1",
+      "provider": "org.gx.macrocycle-cofold-eval@1.0.0",
+      "portable_sha256": "075ff7da130acfb560abe6020f7de5f742587743564f4b2e219ee9f799904b08",
+      "provider_sha256": "cb751ba107fcaafdc8748f6f46ae6203b41f991d8ffb3b9abe9c8aa3b7f46321",
+      "views": [
+        "model",
+        "evaluation"
+      ],
+      "resource_form": "model_evaluation",
+      "implementation_mode": "deep_learning_model",
+      "step_purposes": [
+        "structure_prediction",
+        "orthogonal_evaluation"
+      ],
+      "taxonomy_paths": [
+        {
+          "domain": "protein_engineering",
+          "domain_zh": "蛋白工程",
+          "activity": "structure_evaluation",
+          "activity_zh": "结构评测",
+          "task": "macrocycle_cofold_validation",
+          "task_zh": "环肽复折叠验证"
+        },
+        {
+          "domain": "structural_biology",
+          "domain_zh": "结构生物学",
+          "activity": "complex_structure_prediction",
+          "activity_zh": "复合物结构预测",
+          "task": "cyclic_peptide_complex_refold",
+          "task_zh": "环肽复合物共折叠"
+        }
+      ],
+      "object_tags": [
+        "cyclic_peptide",
+        "macrocycle",
+        "环肽",
+        "protein_complex"
+      ],
+      "produces": {
+        "entity_type": "refolded_complex_evaluation",
+        "modifies_receptor": false
+      },
+      "acts_on": {
+        "fixed_receptor": true,
+        "evaluated_entity": "cyclic_peptide_binder"
+      }
+    },
+    {
+      "capability_version": "macrocycle-boltzgen-generate@4",
+      "provider": "org.gx.macrocycle-boltzgen@1.2.1",
+      "portable_sha256": "de205ed75a4885ae1b0eee5148fefc1e797c618c51a0998367527305a02a192e",
+      "provider_sha256": "503d362f346198f2f374d3d28eabeaa6ad61457eda34664a267cf9bf339ab3f9",
+      "views": [
+        "model"
+      ],
+      "resource_form": "model",
+      "implementation_mode": "deep_learning_model",
+      "step_purposes": [
+        "generation",
+        "backbone_design"
+      ],
+      "taxonomy_paths": [
+        {
+          "domain": "protein_engineering",
+          "domain_zh": "蛋白工程",
+          "activity": "de_novo_design",
+          "activity_zh": "从头设计",
+          "task": "cyclic_peptide_binder_generation",
+          "task_zh": "环肽结合剂生成"
+        },
+        {
+          "domain": "peptide_design",
+          "domain_zh": "多肽设计",
+          "activity": "macrocycle_design",
+          "activity_zh": "大环肽设计",
+          "task": "receptor_targeted_macrocycle_generation",
+          "task_zh": "靶向受体的环肽生成"
+        }
+      ],
+      "object_tags": [
+        "cyclic_peptide",
+        "macrocycle",
+        "环肽",
+        "大环肽",
+        "protein_complex"
+      ],
+      "produces": {
+        "entity_type": "cyclic_peptide_binder",
+        "topology": "cyclic",
+        "modifies_receptor": false,
+        "produces_cyclic_peptide_binder": true
+      },
+      "acts_on": {
+        "fixed_receptor": true,
+        "designed_entity": "cyclic_peptide_binder",
+        "hotspot_role": "binding_interface",
+        "forbidden_sites_role": "steric_exclusion"
+      }
+    },
+    {
+      "capability_version": "macrocycle-boltzgen-generate@3",
+      "provider": "org.gx.macrocycle-boltzgen@1.2.0",
+      "portable_sha256": "3406ad63fc0e4230fbb1b61ab266846fcd9b3e933c869245014d99e2737bae85",
+      "provider_sha256": "5598385eb03585d76dc67aa170b13a928b20cb33fcfabbe940df4bcb044cf19b",
+      "views": [
+        "model"
+      ],
+      "resource_form": "model",
+      "implementation_mode": "deep_learning_model",
+      "step_purposes": [
+        "generation",
+        "backbone_design"
+      ],
+      "taxonomy_paths": [
+        {
+          "domain": "protein_engineering",
+          "domain_zh": "蛋白工程",
+          "activity": "de_novo_design",
+          "activity_zh": "从头设计",
+          "task": "cyclic_peptide_binder_generation",
+          "task_zh": "环肽结合剂生成"
+        },
+        {
+          "domain": "peptide_design",
+          "domain_zh": "多肽设计",
+          "activity": "macrocycle_design",
+          "activity_zh": "大环肽设计",
+          "task": "receptor_targeted_macrocycle_generation",
+          "task_zh": "靶向受体的环肽生成"
+        }
+      ],
+      "object_tags": [
+        "cyclic_peptide",
+        "macrocycle",
+        "环肽",
+        "大环肽",
+        "protein_complex"
+      ],
+      "produces": {
+        "entity_type": "cyclic_peptide_binder",
+        "topology": "cyclic",
+        "modifies_receptor": false,
+        "produces_cyclic_peptide_binder": true
+      },
+      "acts_on": {
+        "fixed_receptor": true,
+        "designed_entity": "cyclic_peptide_binder",
+        "hotspot_role": "binding_interface",
+        "forbidden_sites_role": "steric_exclusion"
+      }
+    },
+    {
+      "capability_version": "macrocycle-boltzgen-generate@2",
+      "provider": "org.gx.macrocycle-boltzgen@1.1.0",
+      "portable_sha256": "b18b49a388416195da807a6de5d34677f69c52080fc4f6e8822330d5c0199404",
+      "provider_sha256": "8813eadba25636f7465a847c05efeb11c2cc53522d42e97e7cc663b82df1d3dc",
+      "views": [
+        "model"
+      ],
+      "resource_form": "model",
+      "implementation_mode": "deep_learning_model",
+      "step_purposes": [
+        "generation",
+        "backbone_design"
+      ],
+      "taxonomy_paths": [
+        {
+          "domain": "protein_engineering",
+          "domain_zh": "蛋白工程",
+          "activity": "de_novo_design",
+          "activity_zh": "从头设计",
+          "task": "cyclic_peptide_binder_generation",
+          "task_zh": "环肽结合剂生成"
+        },
+        {
+          "domain": "peptide_design",
+          "domain_zh": "多肽设计",
+          "activity": "macrocycle_design",
+          "activity_zh": "大环肽设计",
+          "task": "receptor_targeted_macrocycle_generation",
+          "task_zh": "靶向受体的环肽生成"
+        }
+      ],
+      "object_tags": [
+        "cyclic_peptide",
+        "macrocycle",
+        "环肽",
+        "大环肽",
+        "protein_complex"
+      ],
+      "produces": {
+        "entity_type": "cyclic_peptide_binder",
+        "topology": "cyclic",
+        "modifies_receptor": false,
+        "produces_cyclic_peptide_binder": true
+      },
+      "acts_on": {
+        "fixed_receptor": true,
+        "designed_entity": "cyclic_peptide_binder",
+        "hotspot_role": "binding_interface",
+        "forbidden_sites_role": "steric_exclusion"
+      }
+    },
+    {
+      "capability_version": "macrocycle-boltzgen-generate@1",
+      "provider": "org.gx.macrocycle-boltzgen@1.0.0",
+      "portable_sha256": "7872d933e3e43939db4a823945e077df190a6b7094157e50d22071fa68c48cb0",
+      "provider_sha256": "a6f531b809c6376d6f34a6e257775978ff430fe1e7a7e3854cd2eb30d303a94f",
+      "views": [
+        "model"
+      ],
+      "resource_form": "model",
+      "implementation_mode": "deep_learning_model",
+      "step_purposes": [
+        "generation",
+        "backbone_design"
+      ],
+      "taxonomy_paths": [
+        {
+          "domain": "protein_engineering",
+          "domain_zh": "蛋白工程",
+          "activity": "de_novo_design",
+          "activity_zh": "从头设计",
+          "task": "cyclic_peptide_binder_generation",
+          "task_zh": "环肽结合剂生成"
+        },
+        {
+          "domain": "peptide_design",
+          "domain_zh": "多肽设计",
+          "activity": "macrocycle_design",
+          "activity_zh": "大环肽设计",
+          "task": "receptor_targeted_macrocycle_generation",
+          "task_zh": "靶向受体的环肽生成"
+        }
+      ],
+      "object_tags": [
+        "cyclic_peptide",
+        "macrocycle",
+        "环肽",
+        "大环肽",
+        "protein_complex"
+      ],
+      "produces": {
+        "entity_type": "cyclic_peptide_binder",
+        "topology": "cyclic",
+        "modifies_receptor": false,
+        "produces_cyclic_peptide_binder": true
+      },
+      "acts_on": {
+        "fixed_receptor": true,
+        "designed_entity": "cyclic_peptide_binder",
+        "hotspot_role": "binding_interface",
+        "forbidden_sites_role": "steric_exclusion"
+      }
+    },
+    {
+      "capability_version": "macrocycle-closure-check@1",
+      "provider": "org.gx.macrocycle-closure@1.0.0",
+      "portable_sha256": "23073053b46563f5f306394787e3f285bdf0f0c46f83fe0f5e960ffbf92a45ff",
+      "provider_sha256": "b2fe7bd4ed4ee43e335faeb3d070b66a710a5b5e419b687167bf1c07488a56a5",
+      "views": [
+        "evaluation"
+      ],
+      "resource_form": "evaluation",
+      "implementation_mode": "deterministic_algorithm",
+      "step_purposes": [
+        "geometry_qc",
+        "closure_verification",
+        "filtering"
+      ],
+      "taxonomy_paths": [
+        {
+          "domain": "protein_engineering",
+          "domain_zh": "蛋白工程",
+          "activity": "structure_evaluation",
+          "activity_zh": "结构评测",
+          "task": "macrocycle_geometry_qc",
+          "task_zh": "环肽几何与闭环质控"
+        }
+      ],
+      "object_tags": [
+        "cyclic_peptide",
+        "macrocycle",
+        "环肽"
+      ],
+      "produces": {
+        "entity_type": "macrocycle_geometry_qc_report",
+        "modifies_receptor": false
+      },
+      "acts_on": {
+        "fixed_receptor": true,
+        "evaluated_entity": "cyclic_peptide_binder"
+      }
+    },
+    {
+      "capability_version": "macrocycle-stage1-filter@4",
+      "provider": "org.gx.macrocycle-stage1-filter@1.2.1",
+      "portable_sha256": "48b37605ebec84f9a2a4e7b1e5230935fe7895ce8f01d3ddc9c949f6bf27a5a7",
+      "provider_sha256": "ddd7706ecb3d147a4a91fef948c5c0463e4cf051e544869ba12abc482dc5bbc6",
+      "views": [
+        "evaluation"
+      ],
+      "resource_form": "evaluation",
+      "implementation_mode": "deterministic_algorithm",
+      "step_purposes": [
+        "geometry_qc",
+        "closure_verification",
+        "filtering"
+      ],
+      "taxonomy_paths": [
+        {
+          "domain": "protein_engineering",
+          "domain_zh": "蛋白工程",
+          "activity": "structure_evaluation",
+          "activity_zh": "结构评测",
+          "task": "macrocycle_geometry_qc",
+          "task_zh": "环肽几何与闭环质控"
+        }
+      ],
+      "object_tags": [
+        "cyclic_peptide",
+        "macrocycle",
+        "环肽"
+      ],
+      "produces": {
+        "entity_type": "macrocycle_geometry_qc_report",
+        "modifies_receptor": false
+      },
+      "acts_on": {
+        "fixed_receptor": true,
+        "evaluated_entity": "cyclic_peptide_binder"
+      }
+    },
+    {
+      "capability_version": "macrocycle-stage1-filter@3",
+      "provider": "org.gx.macrocycle-stage1-filter@1.2.0",
+      "portable_sha256": "5bfe3780470007c3d09a567d93dd7d9276b34fc5336fe580ba9e70d9447a834c",
+      "provider_sha256": "3973dff5146a1618e031af6542053adfb8b9a6fc6f9c0a13f415b56e2e9ecc31",
+      "views": [
+        "evaluation"
+      ],
+      "resource_form": "evaluation",
+      "implementation_mode": "deterministic_algorithm",
+      "step_purposes": [
+        "geometry_qc",
+        "closure_verification",
+        "filtering"
+      ],
+      "taxonomy_paths": [
+        {
+          "domain": "protein_engineering",
+          "domain_zh": "蛋白工程",
+          "activity": "structure_evaluation",
+          "activity_zh": "结构评测",
+          "task": "macrocycle_geometry_qc",
+          "task_zh": "环肽几何与闭环质控"
+        }
+      ],
+      "object_tags": [
+        "cyclic_peptide",
+        "macrocycle",
+        "环肽"
+      ],
+      "produces": {
+        "entity_type": "macrocycle_geometry_qc_report",
+        "modifies_receptor": false
+      },
+      "acts_on": {
+        "fixed_receptor": true,
+        "evaluated_entity": "cyclic_peptide_binder"
+      }
+    },
+    {
+      "capability_version": "macrocycle-stage1-filter@2",
+      "provider": "org.gx.macrocycle-stage1-filter@1.1.0",
+      "portable_sha256": "27c28f9700ccd09132a5676a6df4e1d2404da5b9a37cc748419d815df58ec2b8",
+      "provider_sha256": "7ffe7c2d72df242353b1f05afff3c8691058026a32c9383b3fa428636ca92159",
+      "views": [
+        "evaluation"
+      ],
+      "resource_form": "evaluation",
+      "implementation_mode": "deterministic_algorithm",
+      "step_purposes": [
+        "geometry_qc",
+        "closure_verification",
+        "filtering"
+      ],
+      "taxonomy_paths": [
+        {
+          "domain": "protein_engineering",
+          "domain_zh": "蛋白工程",
+          "activity": "structure_evaluation",
+          "activity_zh": "结构评测",
+          "task": "macrocycle_geometry_qc",
+          "task_zh": "环肽几何与闭环质控"
+        }
+      ],
+      "object_tags": [
+        "cyclic_peptide",
+        "macrocycle",
+        "环肽"
+      ],
+      "produces": {
+        "entity_type": "macrocycle_geometry_qc_report",
+        "modifies_receptor": false
+      },
+      "acts_on": {
+        "fixed_receptor": true,
+        "evaluated_entity": "cyclic_peptide_binder"
+      }
+    },
+    {
+      "capability_version": "macrocycle-stage1-filter@1",
+      "provider": "org.gx.macrocycle-stage1-filter@1.0.0",
+      "portable_sha256": "67244051b24ec823474a3946e01c917c8260a2f827f4bdca2246c71d6673c16e",
+      "provider_sha256": "3d00e7a4b29999d0a89b3e77cae832b911c9d2c344c6c316d0ffbbeecd0d3de3",
+      "views": [
+        "evaluation"
+      ],
+      "resource_form": "evaluation",
+      "implementation_mode": "deterministic_algorithm",
+      "step_purposes": [
+        "geometry_qc",
+        "closure_verification",
+        "filtering"
+      ],
+      "taxonomy_paths": [
+        {
+          "domain": "protein_engineering",
+          "domain_zh": "蛋白工程",
+          "activity": "structure_evaluation",
+          "activity_zh": "结构评测",
+          "task": "macrocycle_geometry_qc",
+          "task_zh": "环肽几何与闭环质控"
+        }
+      ],
+      "object_tags": [
+        "cyclic_peptide",
+        "macrocycle",
+        "环肽"
+      ],
+      "produces": {
+        "entity_type": "macrocycle_geometry_qc_report",
+        "modifies_receptor": false
+      },
+      "acts_on": {
+        "fixed_receptor": true,
+        "evaluated_entity": "cyclic_peptide_binder"
+      }
+    },
+    {
+      "capability_version": "macrocycle-target-prep@4",
+      "provider": "org.gx.macrocycle-target-prep@1.2.1",
+      "portable_sha256": "76998b4b75be2874a57ba65add41446c1889fb08db95ef2b282711bfd3bc984e",
+      "provider_sha256": "42c62e6b0e16d3d7e4aba96cd9b004b7d99a0a480f44845216635af6464a2bef",
+      "views": [
+        "data_processing"
+      ],
+      "resource_form": "tool",
+      "implementation_mode": "deterministic_algorithm",
+      "step_purposes": [
+        "target_preparation",
+        "spec_freezing"
+      ],
+      "taxonomy_paths": [
+        {
+          "domain": "protein_engineering",
+          "domain_zh": "蛋白工程",
+          "activity": "target_preparation",
+          "activity_zh": "靶点准备",
+          "task": "macrocycle_target_spec_freezing",
+          "task_zh": "环肽靶点规格与评判标准冻结"
+        }
+      ],
+      "object_tags": [
+        "cyclic_peptide",
+        "macrocycle",
+        "环肽",
+        "enzyme",
+        "酶"
+      ],
+      "produces": {
+        "entity_type": "frozen_target_spec_and_criteria"
+      },
+      "acts_on": {
+        "fixed_receptor": true
+      }
+    },
+    {
+      "capability_version": "macrocycle-target-prep@3",
+      "provider": "org.gx.macrocycle-target-prep@1.2.0",
+      "portable_sha256": "99cb9f28163dff42dbb45076d56862a94e5dcbc56ed4b1e2e6b61f956725e22b",
+      "provider_sha256": "14327b13c7c6d9c6f1f90fd4ebba344d6257244aa9a427ebf903ff68a102ead7",
+      "views": [
+        "data_processing"
+      ],
+      "resource_form": "tool",
+      "implementation_mode": "deterministic_algorithm",
+      "step_purposes": [
+        "target_preparation",
+        "spec_freezing"
+      ],
+      "taxonomy_paths": [
+        {
+          "domain": "protein_engineering",
+          "domain_zh": "蛋白工程",
+          "activity": "target_preparation",
+          "activity_zh": "靶点准备",
+          "task": "macrocycle_target_spec_freezing",
+          "task_zh": "环肽靶点规格与评判标准冻结"
+        }
+      ],
+      "object_tags": [
+        "cyclic_peptide",
+        "macrocycle",
+        "环肽",
+        "enzyme",
+        "酶"
+      ],
+      "produces": {
+        "entity_type": "frozen_target_spec_and_criteria"
+      },
+      "acts_on": {
+        "fixed_receptor": true
+      }
+    },
+    {
+      "capability_version": "macrocycle-target-prep@2",
+      "provider": "org.gx.macrocycle-target-prep@1.1.0",
+      "portable_sha256": "f4f7bc42fe762e43996741b23b0f8e337862aada147532e2bb277a31e95e7bd8",
+      "provider_sha256": "06c759dc678d4c4f3cee3ceb603c2e9591821e71211aa3fbc7baa0d3226484a0",
+      "views": [
+        "data_processing"
+      ],
+      "resource_form": "tool",
+      "implementation_mode": "deterministic_algorithm",
+      "step_purposes": [
+        "target_preparation",
+        "spec_freezing"
+      ],
+      "taxonomy_paths": [
+        {
+          "domain": "protein_engineering",
+          "domain_zh": "蛋白工程",
+          "activity": "target_preparation",
+          "activity_zh": "靶点准备",
+          "task": "macrocycle_target_spec_freezing",
+          "task_zh": "环肽靶点规格与评判标准冻结"
+        }
+      ],
+      "object_tags": [
+        "cyclic_peptide",
+        "macrocycle",
+        "环肽",
+        "enzyme",
+        "酶"
+      ],
+      "produces": {
+        "entity_type": "frozen_target_spec_and_criteria"
+      },
+      "acts_on": {
+        "fixed_receptor": true
+      }
+    },
+    {
+      "capability_version": "macrocycle-target-prep@1",
+      "provider": "org.gx.macrocycle-target-prep@1.0.0",
+      "portable_sha256": "af17f8343c84f463d25fefa03805ba4e488a0558308fdd3f1f21dd7a1262ff9e",
+      "provider_sha256": "8fb31cbc48b43602140d5d61553930ea21a3e6d42ccacb082c53a364e5855c93",
+      "views": [
+        "data_processing"
+      ],
+      "resource_form": "tool",
+      "implementation_mode": "deterministic_algorithm",
+      "step_purposes": [
+        "target_preparation",
+        "spec_freezing"
+      ],
+      "taxonomy_paths": [
+        {
+          "domain": "protein_engineering",
+          "domain_zh": "蛋白工程",
+          "activity": "target_preparation",
+          "activity_zh": "靶点准备",
+          "task": "macrocycle_target_spec_freezing",
+          "task_zh": "环肽靶点规格与评判标准冻结"
+        }
+      ],
+      "object_tags": [
+        "cyclic_peptide",
+        "macrocycle",
+        "环肽",
+        "enzyme",
+        "酶"
+      ],
+      "produces": {
+        "entity_type": "frozen_target_spec_and_criteria"
+      },
+      "acts_on": {
+        "fixed_receptor": true
+      }
+    },
+    {
+      "capability_version": "mapped-structure-agreement@1",
+      "provider": "org.gx.archival-fold-calibration@1.0.0",
+      "portable_sha256": "66f4741f70fb552aa9ebefb9194752620c043074ba14a482dc6d1f5febec2167",
+      "provider_sha256": "c3e1753f0d21267ad3e3b485435d9ba9079500cc24d0b423cba3aa892bbb0585",
+      "views": [
+        "evaluation"
+      ],
+      "resource_form": "evaluation",
+      "implementation_mode": "deterministic_algorithm",
+      "step_purposes": [
+        "structure_qc",
+        "calibration"
+      ],
+      "taxonomy_paths": [
+        {
+          "domain": "structural_biology",
+          "domain_zh": "结构生物学",
+          "activity": "structure_evaluation",
+          "activity_zh": "结构评测",
+          "task": "deposited_structure_qc",
+          "task_zh": "实验结构质控与校准"
+        }
+      ],
+      "object_tags": [
+        "protein",
+        "deposited_structure"
+      ],
+      "produces": {
+        "entity_type": "structure_qc_report"
+      },
+      "acts_on": {
+        "evaluated_entity": "protein_structure"
+      }
+    },
+    {
+      "capability_version": "mpnn-sequence-design@2",
+      "provider": "org.gx.seq-mpnn@1.1.0",
+      "portable_sha256": "c3911f3d3f4a7fa416fd47a9d3a8abb85edfb64840c122ee3c7ce985d71414cb",
+      "provider_sha256": "bd6d7efae3e27eb45b18577361122be76f8a2e238cdb28688243b62ce733b5a0",
+      "views": [
+        "model"
+      ],
+      "resource_form": "model",
+      "implementation_mode": "deep_learning_model",
+      "step_purposes": [
+        "sequence_design",
+        "inverse_folding"
+      ],
+      "taxonomy_paths": [
+        {
+          "domain": "protein_engineering",
+          "domain_zh": "蛋白工程",
+          "activity": "sequence_design",
+          "activity_zh": "序列设计",
+          "task": "fixed_backbone_inverse_folding",
+          "task_zh": "固定主链逆折叠序列设计"
+        }
+      ],
+      "object_tags": [
+        "cyclic_peptide",
+        "macrocycle",
+        "环肽",
+        "protein_binder",
+        "enzyme",
+        "酶"
+      ],
+      "produces": {
+        "entity_type": "designed_binder_sequences",
+        "modifies_receptor": false
+      },
+      "acts_on": {
+        "fixed_receptor": true,
+        "designed_entity": "binder_sequence",
+        "supports_fixed_positions_in_designed_chain": true
+      }
+    },
+    {
+      "capability_version": "mpnn-sequence-design@1",
+      "provider": "org.gx.seq-mpnn@1.0.0",
+      "portable_sha256": "92599ca05c571b45827ea19ed3fdd01b02f6b644e1bf532fa05504acec451c95",
+      "provider_sha256": "d86b1d46cdd8f4b449850b03d7d0384f29cc57a9c9c5f0458e98ffea80989538",
+      "views": [
+        "model"
+      ],
+      "resource_form": "model",
+      "implementation_mode": "deep_learning_model",
+      "step_purposes": [
+        "sequence_design",
+        "inverse_folding"
+      ],
+      "taxonomy_paths": [
+        {
+          "domain": "protein_engineering",
+          "domain_zh": "蛋白工程",
+          "activity": "sequence_design",
+          "activity_zh": "序列设计",
+          "task": "fixed_backbone_inverse_folding",
+          "task_zh": "固定主链逆折叠序列设计"
+        }
+      ],
+      "object_tags": [
+        "cyclic_peptide",
+        "macrocycle",
+        "环肽",
+        "protein_binder",
+        "enzyme",
+        "酶"
+      ],
+      "produces": {
+        "entity_type": "designed_binder_sequences",
+        "modifies_receptor": false
+      },
+      "acts_on": {
+        "fixed_receptor": true,
+        "designed_entity": "binder_sequence",
+        "supports_fixed_positions_in_designed_chain": true
+      }
+    },
+    {
+      "capability_version": "natural-food-fold@1",
+      "provider": "org.gx.natural-food-fold@1.0.0",
+      "portable_sha256": "00a0a828ba2fb1063e34535b11973f7d71b3f0d10b9527e3ba271b004eed0a42",
+      "provider_sha256": "bba134059dc68407ca44cd40ed28d1651cac71dcdba1b063af3a86f8b8fa6bb5",
+      "views": [
+        "model"
+      ],
+      "resource_form": "model",
+      "implementation_mode": "deep_learning_model",
+      "step_purposes": [
+        "structure_prediction"
+      ],
+      "taxonomy_paths": [
+        {
+          "domain": "structural_biology",
+          "domain_zh": "结构生物学",
+          "activity": "structure_prediction",
+          "activity_zh": "结构预测",
+          "task": "protein_complex_folding",
+          "task_zh": "蛋白及复合物折叠预测"
+        }
+      ],
+      "object_tags": [
+        "protein",
+        "enzyme",
+        "酶",
+        "protein_complex"
+      ],
+      "produces": {
+        "entity_type": "predicted_structure"
+      },
+      "acts_on": {
+        "designed_entity": null,
+        "evaluated_entity": "protein_structure"
+      }
+    },
+    {
+      "capability_version": "pcna-archive-fetch@1",
+      "provider": "org.gx.pcna-archive@1.0.0",
+      "portable_sha256": "6f9db9f276d3adb9c8137f0f9be5f77f9b048c8d625f4db8a475c3b6a9830a3b",
+      "provider_sha256": "f8007c94a4812678491aca02f83d79e78442676c14888c2f47d93918e4dac4d5",
+      "views": [
+        "data_retrieval"
+      ],
+      "resource_form": "database",
+      "implementation_mode": "database_or_literature_query",
+      "step_purposes": [
+        "data_retrieval",
+        "evidence_acquisition"
+      ],
+      "taxonomy_paths": [
+        {
+          "domain": "research_support",
+          "domain_zh": "科研支撑",
+          "activity": "data_retrieval",
+          "activity_zh": "数据与文献检索",
+          "task": "scientific_database_and_literature_query",
+          "task_zh": "科学数据库与文献查询"
+        }
+      ],
+      "object_tags": [
+        "literature",
+        "database"
+      ],
+      "produces": {
+        "entity_type": "retrieved_scientific_records"
+      },
+      "acts_on": {
+        "evaluated_entity": "search_query"
+      }
+    },
+    {
+      "capability_version": "pcna-archive-search@1",
+      "provider": "org.gx.pcna-archive@1.0.0",
+      "portable_sha256": "4a33b0378204a772c23a2229825fcb60060262e4ff860ddf1ce0ce0747d99c6a",
+      "provider_sha256": "f8007c94a4812678491aca02f83d79e78442676c14888c2f47d93918e4dac4d5",
+      "views": [
+        "data_retrieval"
+      ],
+      "resource_form": "database",
+      "implementation_mode": "database_or_literature_query",
+      "step_purposes": [
+        "data_retrieval",
+        "evidence_acquisition"
+      ],
+      "taxonomy_paths": [
+        {
+          "domain": "research_support",
+          "domain_zh": "科研支撑",
+          "activity": "data_retrieval",
+          "activity_zh": "数据与文献检索",
+          "task": "scientific_database_and_literature_query",
+          "task_zh": "科学数据库与文献查询"
+        }
+      ],
+      "object_tags": [
+        "literature",
+        "database"
+      ],
+      "produces": {
+        "entity_type": "retrieved_scientific_records"
+      },
+      "acts_on": {
+        "evaluated_entity": "search_query"
+      }
+    },
+    {
+      "capability_version": "pcna-interface@1",
+      "provider": "org.gx.pcna-structure@1.0.0",
+      "portable_sha256": "aa9d3831593dd600d9a9b8392ff0b5d63ebc0e4b6d2772074d6536640dc4b9e4",
+      "provider_sha256": "d6762ca59370426f8ec2932e4bfa6d2b48adaf5c6cf9cef183584883842f472d",
+      "views": [
+        "evaluation"
+      ],
+      "resource_form": "evaluation",
+      "implementation_mode": "deterministic_algorithm",
+      "step_purposes": [
+        "structure_qc",
+        "calibration"
+      ],
+      "taxonomy_paths": [
+        {
+          "domain": "structural_biology",
+          "domain_zh": "结构生物学",
+          "activity": "structure_evaluation",
+          "activity_zh": "结构评测",
+          "task": "deposited_structure_qc",
+          "task_zh": "实验结构质控与校准"
+        }
+      ],
+      "object_tags": [
+        "protein",
+        "deposited_structure"
+      ],
+      "produces": {
+        "entity_type": "structure_qc_report"
+      },
+      "acts_on": {
+        "evaluated_entity": "protein_structure"
+      }
+    },
+    {
+      "capability_version": "pcna-local-geometry@1",
+      "provider": "org.gx.pcna-structure@1.0.0",
+      "portable_sha256": "4645231ae266832e4f70de758fe7904fac7220ae10a41e56bf7a549aae018fc9",
+      "provider_sha256": "d6762ca59370426f8ec2932e4bfa6d2b48adaf5c6cf9cef183584883842f472d",
+      "views": [
+        "evaluation"
+      ],
+      "resource_form": "evaluation",
+      "implementation_mode": "deterministic_algorithm",
+      "step_purposes": [
+        "structure_qc",
+        "calibration"
+      ],
+      "taxonomy_paths": [
+        {
+          "domain": "structural_biology",
+          "domain_zh": "结构生物学",
+          "activity": "structure_evaluation",
+          "activity_zh": "结构评测",
+          "task": "deposited_structure_qc",
+          "task_zh": "实验结构质控与校准"
+        }
+      ],
+      "object_tags": [
+        "protein",
+        "deposited_structure"
+      ],
+      "produces": {
+        "entity_type": "structure_qc_report"
+      },
+      "acts_on": {
+        "evaluated_entity": "protein_structure"
+      }
+    },
+    {
+      "capability_version": "protenix-20250630-fold@1",
+      "provider": "org.gx.model-protenix@1.0.0",
+      "portable_sha256": "94e0b7f663cb6198c9dde39d4f29a480abd852c8b7911ff89e091673f260bf67",
+      "provider_sha256": "828498583e131502eb86864f110c3aac623842a24b0eb79d787a47fbfec2e4e0",
+      "views": [
+        "model"
+      ],
+      "resource_form": "model",
+      "implementation_mode": "deep_learning_model",
+      "step_purposes": [
+        "structure_prediction"
+      ],
+      "taxonomy_paths": [
+        {
+          "domain": "structural_biology",
+          "domain_zh": "结构生物学",
+          "activity": "structure_prediction",
+          "activity_zh": "结构预测",
+          "task": "protein_complex_folding",
+          "task_zh": "蛋白及复合物折叠预测"
+        }
+      ],
+      "object_tags": [
+        "protein",
+        "enzyme",
+        "酶",
+        "protein_complex"
+      ],
+      "produces": {
+        "entity_type": "predicted_structure"
+      },
+      "acts_on": {
+        "designed_entity": null,
+        "evaluated_entity": "protein_structure"
+      }
+    },
+    {
+      "capability_version": "protenix-macrocycle-cofold-eval@1",
+      "provider": "org.gx.model-protenix@1.1.0",
+      "portable_sha256": "a97ff4b6bc2a738e926c56dabea03fc21ce8ea2482a8b2c73005876102915748",
+      "provider_sha256": "6d0cdfeebfcdb222277bf5c351daafaa4a943c628b97f5d9f9b93b6484f2cd15",
+      "views": [
+        "model",
+        "evaluation"
+      ],
+      "resource_form": "model_evaluation",
+      "implementation_mode": "deep_learning_model",
+      "step_purposes": [
+        "structure_prediction",
+        "orthogonal_evaluation"
+      ],
+      "taxonomy_paths": [
+        {
+          "domain": "protein_engineering",
+          "domain_zh": "蛋白工程",
+          "activity": "structure_evaluation",
+          "activity_zh": "结构评测",
+          "task": "macrocycle_cofold_validation",
+          "task_zh": "环肽复折叠验证"
+        },
+        {
+          "domain": "structural_biology",
+          "domain_zh": "结构生物学",
+          "activity": "complex_structure_prediction",
+          "activity_zh": "复合物结构预测",
+          "task": "cyclic_peptide_complex_refold",
+          "task_zh": "环肽复合物共折叠"
+        }
+      ],
+      "object_tags": [
+        "cyclic_peptide",
+        "macrocycle",
+        "环肽",
+        "protein_complex"
+      ],
+      "produces": {
+        "entity_type": "refolded_complex_evaluation",
+        "modifies_receptor": false
+      },
+      "acts_on": {
+        "fixed_receptor": true,
+        "evaluated_entity": "cyclic_peptide_binder"
+      }
+    },
+    {
+      "capability_version": "protenix-v2-fold@1",
+      "provider": "org.gx.model-protenix@1.0.0",
+      "portable_sha256": "543125aabd2e1efe81f53b761d3344c908aaab295ab2addf36c9502362beeae1",
+      "provider_sha256": "828498583e131502eb86864f110c3aac623842a24b0eb79d787a47fbfec2e4e0",
+      "views": [
+        "model"
+      ],
+      "resource_form": "model",
+      "implementation_mode": "deep_learning_model",
+      "step_purposes": [
+        "structure_prediction"
+      ],
+      "taxonomy_paths": [
+        {
+          "domain": "structural_biology",
+          "domain_zh": "结构生物学",
+          "activity": "structure_prediction",
+          "activity_zh": "结构预测",
+          "task": "protein_complex_folding",
+          "task_zh": "蛋白及复合物折叠预测"
+        }
+      ],
+      "object_tags": [
+        "protein",
+        "enzyme",
+        "酶",
+        "protein_complex"
+      ],
+      "produces": {
+        "entity_type": "predicted_structure"
+      },
+      "acts_on": {
+        "designed_entity": null,
+        "evaluated_entity": "protein_structure"
+      }
+    },
+    {
+      "capability_version": "protenix-v2-fold-msa@1",
+      "provider": "org.gx.model-protenix@1.0.0",
+      "portable_sha256": "e3e4f0f67e1100c4decd714c9d0a42f36c993ee8e537233c8f30b686472f2817",
+      "provider_sha256": "828498583e131502eb86864f110c3aac623842a24b0eb79d787a47fbfec2e4e0",
+      "views": [
+        "model"
+      ],
+      "resource_form": "model",
+      "implementation_mode": "deep_learning_model",
+      "step_purposes": [
+        "structure_prediction"
+      ],
+      "taxonomy_paths": [
+        {
+          "domain": "structural_biology",
+          "domain_zh": "结构生物学",
+          "activity": "structure_prediction",
+          "activity_zh": "结构预测",
+          "task": "protein_complex_folding",
+          "task_zh": "蛋白及复合物折叠预测"
+        }
+      ],
+      "object_tags": [
+        "protein",
+        "enzyme",
+        "酶",
+        "protein_complex"
+      ],
+      "produces": {
+        "entity_type": "predicted_structure"
+      },
+      "acts_on": {
+        "designed_entity": null,
+        "evaluated_entity": "protein_structure"
+      }
+    },
+    {
+      "capability_version": "rfd4-binder-design@2",
+      "provider": "org.gx.model-rfd4@1.1.0",
+      "portable_sha256": "a02aa80db09cb9bb06c10a97807038df0d31fd01c25274d542a4f1d134003fb5",
+      "provider_sha256": "5b7dae537e59091cb77a51fd11caccd802b39ff2ea6e1d7899c4fcfdc6dff6d6",
+      "views": [
+        "model"
+      ],
+      "resource_form": "model",
+      "implementation_mode": "deep_learning_model",
+      "step_purposes": [
+        "generation",
+        "binder_design"
+      ],
+      "taxonomy_paths": [
+        {
+          "domain": "protein_engineering",
+          "domain_zh": "蛋白工程",
+          "activity": "de_novo_design",
+          "activity_zh": "从头设计",
+          "task": "protein_binder_generation",
+          "task_zh": "蛋白结合剂生成"
+        }
+      ],
+      "object_tags": [
+        "protein_binder",
+        "蛋白结合剂",
+        "protein_complex"
+      ],
+      "produces": {
+        "entity_type": "linear_protein_binder",
+        "topology": "linear",
+        "modifies_receptor": false,
+        "produces_cyclic_peptide_binder": false
+      },
+      "acts_on": {
+        "fixed_receptor": true,
+        "designed_entity": "protein_binder",
+        "hotspot_role": "binding_interface"
+      }
+    },
+    {
+      "capability_version": "rfd4-binder-design@1",
+      "provider": "org.gx.model-rfd4@1.0.0",
+      "portable_sha256": "4505e394f19e15422253059ed58b0b8f7728302f9bd2dfbc47ec2bde9cea0ca1",
+      "provider_sha256": "6479c30967a5164f01d3a9c9b2b537a7ef9ac80748441d1d6349f4f6ed75bcfd",
+      "views": [
+        "model"
+      ],
+      "resource_form": "model",
+      "implementation_mode": "deep_learning_model",
+      "step_purposes": [
+        "generation",
+        "binder_design"
+      ],
+      "taxonomy_paths": [
+        {
+          "domain": "protein_engineering",
+          "domain_zh": "蛋白工程",
+          "activity": "de_novo_design",
+          "activity_zh": "从头设计",
+          "task": "protein_binder_generation",
+          "task_zh": "蛋白结合剂生成"
+        }
+      ],
+      "object_tags": [
+        "protein_binder",
+        "蛋白结合剂",
+        "protein_complex"
+      ],
+      "produces": {
+        "entity_type": "linear_protein_binder",
+        "topology": "linear",
+        "modifies_receptor": false,
+        "produces_cyclic_peptide_binder": false
+      },
+      "acts_on": {
+        "fixed_receptor": true,
+        "designed_entity": "protein_binder",
+        "hotspot_role": "binding_interface"
+      }
+    },
+    {
+      "capability_version": "rfd4-macrocycle-design@1",
+      "provider": "org.gx.model-rfd4@1.2.0",
+      "portable_sha256": "cd7e1f442e4aff1f7e41315eca67723368c548a74b9c8f11ac51f8a856ed4c09",
+      "provider_sha256": "bc16810a29974ebd632b5f309f78c15a218d6ea3d178e59048d25cfb13cf1d94",
+      "views": [
+        "model"
+      ],
+      "resource_form": "model",
+      "implementation_mode": "deep_learning_model",
+      "step_purposes": [
+        "generation",
+        "backbone_design"
+      ],
+      "taxonomy_paths": [
+        {
+          "domain": "protein_engineering",
+          "domain_zh": "蛋白工程",
+          "activity": "de_novo_design",
+          "activity_zh": "从头设计",
+          "task": "cyclic_peptide_binder_generation",
+          "task_zh": "环肽结合剂生成"
+        },
+        {
+          "domain": "peptide_design",
+          "domain_zh": "多肽设计",
+          "activity": "macrocycle_design",
+          "activity_zh": "大环肽设计",
+          "task": "receptor_targeted_macrocycle_generation",
+          "task_zh": "靶向受体的环肽生成"
+        }
+      ],
+      "object_tags": [
+        "cyclic_peptide",
+        "macrocycle",
+        "环肽",
+        "大环肽",
+        "protein_complex"
+      ],
+      "produces": {
+        "entity_type": "cyclic_peptide_binder",
+        "topology": "cyclic",
+        "modifies_receptor": false,
+        "produces_cyclic_peptide_binder": true
+      },
+      "acts_on": {
+        "fixed_receptor": true,
+        "designed_entity": "cyclic_peptide_binder",
+        "hotspot_role": "binding_interface",
+        "forbidden_sites_role": "steric_exclusion"
+      }
+    },
+    {
+      "capability_version": "rfpeptides-macrocycle-design@1",
+      "provider": "org.gx.macrocycle-rfpeptides@1.0.0",
+      "portable_sha256": "24036dc9c687fcf8ee690a65c927431d300280ec9b75d39e0c86ee21e18da800",
+      "provider_sha256": "74b628cedecb6f2002d01ea426170fb4beefe50d8f610c0f9f78d99c53b49e2d",
+      "views": [
+        "model"
+      ],
+      "resource_form": "model",
+      "implementation_mode": "deep_learning_model",
+      "step_purposes": [
+        "generation",
+        "backbone_design"
+      ],
+      "taxonomy_paths": [
+        {
+          "domain": "protein_engineering",
+          "domain_zh": "蛋白工程",
+          "activity": "de_novo_design",
+          "activity_zh": "从头设计",
+          "task": "cyclic_peptide_binder_generation",
+          "task_zh": "环肽结合剂生成"
+        },
+        {
+          "domain": "peptide_design",
+          "domain_zh": "多肽设计",
+          "activity": "macrocycle_design",
+          "activity_zh": "大环肽设计",
+          "task": "receptor_targeted_macrocycle_generation",
+          "task_zh": "靶向受体的环肽生成"
+        }
+      ],
+      "object_tags": [
+        "cyclic_peptide",
+        "macrocycle",
+        "环肽",
+        "大环肽",
+        "protein_complex"
+      ],
+      "produces": {
+        "entity_type": "cyclic_peptide_binder",
+        "topology": "cyclic",
+        "modifies_receptor": false,
+        "produces_cyclic_peptide_binder": true
+      },
+      "acts_on": {
+        "fixed_receptor": true,
+        "designed_entity": "cyclic_peptide_binder",
+        "hotspot_role": "binding_interface",
+        "forbidden_sites_role": "steric_exclusion"
+      }
+    },
+    {
+      "capability_version": "rosetta-interface-filter@2",
+      "provider": "org.gx.biophys-filter@1.2.0",
+      "portable_sha256": "bed892e1ddcfe9c4e909e5b902dabd9afd71f47f2c9b9ad760984163a812b154",
+      "provider_sha256": "20954c387377bf6c15f75308f97720fe884ac40d5d351374fba87b87bb898b87",
+      "views": [
+        "evaluation"
+      ],
+      "resource_form": "evaluation",
+      "implementation_mode": "physics_engine",
+      "step_purposes": [
+        "interface_scoring",
+        "biophysics_filtering"
+      ],
+      "taxonomy_paths": [
+        {
+          "domain": "protein_engineering",
+          "domain_zh": "蛋白工程",
+          "activity": "structure_evaluation",
+          "activity_zh": "结构评测",
+          "task": "interface_biophysics_scoring",
+          "task_zh": "结合界面生物物理打分"
+        }
+      ],
+      "object_tags": [
+        "cyclic_peptide",
+        "macrocycle",
+        "环肽",
+        "protein_binder",
+        "protein_complex"
+      ],
+      "produces": {
+        "entity_type": "interface_biophysics_scores",
+        "modifies_receptor": false
+      },
+      "acts_on": {
+        "fixed_receptor": true,
+        "evaluated_entity": "protein_or_peptide_complex"
+      }
+    },
+    {
+      "capability_version": "rosetta-interface-filter@1",
+      "provider": "org.gx.biophys-filter@1.0.0",
+      "portable_sha256": "169f27235c01b2ee20dc254fd8595c318f9b3e18671addaad6fa0ac41d0ea838",
+      "provider_sha256": "7f58c3cb5bbd572a7d0072098136f3ae5d57b1d4aab88aec69c893f7cc202dde",
+      "views": [
+        "evaluation"
+      ],
+      "resource_form": "evaluation",
+      "implementation_mode": "physics_engine",
+      "step_purposes": [
+        "interface_scoring",
+        "biophysics_filtering"
+      ],
+      "taxonomy_paths": [
+        {
+          "domain": "protein_engineering",
+          "domain_zh": "蛋白工程",
+          "activity": "structure_evaluation",
+          "activity_zh": "结构评测",
+          "task": "interface_biophysics_scoring",
+          "task_zh": "结合界面生物物理打分"
+        }
+      ],
+      "object_tags": [
+        "cyclic_peptide",
+        "macrocycle",
+        "环肽",
+        "protein_binder",
+        "protein_complex"
+      ],
+      "produces": {
+        "entity_type": "interface_biophysics_scores",
+        "modifies_receptor": false
+      },
+      "acts_on": {
+        "fixed_receptor": true,
+        "evaluated_entity": "protein_or_peptide_complex"
+      }
+    },
+    {
+      "capability_version": "rosetta-macrocycle-bridge@1",
+      "provider": "org.gx.macrocycle-rosetta-bridge@1.0.0",
+      "portable_sha256": "3e1b5d2a70221d6afa7742aad880bd73618cf0885bbc5fb68d103fcbcc80b0d0",
+      "provider_sha256": "e1b697d4427a42e5f52127f4a9612fae8f1e89053dddd398470505922481f549",
+      "views": [
+        "data_processing",
+        "evaluation"
+      ],
+      "resource_form": "tool",
+      "implementation_mode": "physics_engine",
+      "step_purposes": [
+        "sequence_threading",
+        "cyclization_relaxation",
+        "interface_scoring"
+      ],
+      "taxonomy_paths": [
+        {
+          "domain": "protein_engineering",
+          "domain_zh": "蛋白工程",
+          "activity": "structure_refinement",
+          "activity_zh": "结构桥接与松弛",
+          "task": "macrocycle_threading_and_closure",
+          "task_zh": "环肽序列穿线闭环松弛"
+        }
+      ],
+      "object_tags": [
+        "cyclic_peptide",
+        "macrocycle",
+        "环肽",
+        "protein_complex"
+      ],
+      "produces": {
+        "entity_type": "threaded_relaxed_macrocycle_complex",
+        "modifies_receptor": false
+      },
+      "acts_on": {
+        "fixed_receptor": true,
+        "designed_entity": "cyclic_peptide_binder"
+      }
+    },
+    {
+      "capability_version": "sa-mpnn-stability@2",
+      "provider": "org.gx.glycosidase-stability@1.1.0",
+      "portable_sha256": "b0ae58090daccff05006d8db7967283c68ca84e0955f0bb53a62236b0c94f228",
+      "provider_sha256": "94b1afe416627f79449d233b46bdc64b10d8e754b664286aefa63fe8227b6f00",
+      "views": [
+        "model",
+        "evaluation"
+      ],
+      "resource_form": "model_evaluation",
+      "implementation_mode": "deep_learning_model",
+      "step_purposes": [
+        "stability_prediction",
+        "variant_scoring"
+      ],
+      "taxonomy_paths": [
+        {
+          "domain": "enzyme_engineering",
+          "domain_zh": "酶工程",
+          "activity": "stability_analysis",
+          "activity_zh": "稳定性分析",
+          "task": "variant_stability_prediction",
+          "task_zh": "酶突变体热稳定性预测"
+        }
+      ],
+      "object_tags": [
+        "enzyme",
+        "酶",
+        "protein_variant"
+      ],
+      "produces": {
+        "entity_type": "stability_prediction_scores"
+      },
+      "acts_on": {
+        "evaluated_entity": "enzyme_variants"
+      }
+    },
+    {
+      "capability_version": "sa-mpnn-stability@1",
+      "provider": "org.gx.glycosidase-stability@1.0.0",
+      "portable_sha256": "aa24940afde0452e20a4d2075176f2f45b38386cfbd47b6dc2b8711f74cc4516",
+      "provider_sha256": "5345a451f0fc119c4fe0ac660bb9acc56f5f72d7de0b676e4749e767876ad2a0",
+      "views": [
+        "model",
+        "evaluation"
+      ],
+      "resource_form": "model_evaluation",
+      "implementation_mode": "deep_learning_model",
+      "step_purposes": [
+        "stability_prediction",
+        "variant_scoring"
+      ],
+      "taxonomy_paths": [
+        {
+          "domain": "enzyme_engineering",
+          "domain_zh": "酶工程",
+          "activity": "stability_analysis",
+          "activity_zh": "稳定性分析",
+          "task": "variant_stability_prediction",
+          "task_zh": "酶突变体热稳定性预测"
+        }
+      ],
+      "object_tags": [
+        "enzyme",
+        "酶",
+        "protein_variant"
+      ],
+      "produces": {
+        "entity_type": "stability_prediction_scores"
+      },
+      "acts_on": {
+        "evaluated_entity": "enzyme_variants"
+      }
+    },
+    {
+      "capability_version": "scholarly-fetch@1",
+      "provider": "org.gx.scholarly-sources@1.0.0",
+      "portable_sha256": "11b36d3096684d693482ed4d0fa83875694dc0cb7e021e96cfde1583f250ae04",
+      "provider_sha256": "50db61ffc59454433b574882596c852b5e8fa865ec907ee01f9a9be0f0000c5c",
+      "views": [
+        "data_retrieval"
+      ],
+      "resource_form": "retrieval",
+      "implementation_mode": "database_or_literature_query",
+      "step_purposes": [
+        "data_retrieval",
+        "evidence_acquisition"
+      ],
+      "taxonomy_paths": [
+        {
+          "domain": "research_support",
+          "domain_zh": "科研支撑",
+          "activity": "data_retrieval",
+          "activity_zh": "数据与文献检索",
+          "task": "scientific_database_and_literature_query",
+          "task_zh": "科学数据库与文献查询"
+        }
+      ],
+      "object_tags": [
+        "literature",
+        "database"
+      ],
+      "produces": {
+        "entity_type": "retrieved_scientific_records"
+      },
+      "acts_on": {
+        "evaluated_entity": "search_query"
+      }
+    },
+    {
+      "capability_version": "scholarly-page-fetch@2",
+      "provider": "org.gx.scholarly-pages@1.1.0",
+      "portable_sha256": "10943c467b6cc136d5d5309dce490c04f58e597f184a895c43322cef74daf61d",
+      "provider_sha256": "6854b19b66618cd0e94014919f2ac0b55afc7a4534a7ca040f31982525e0bc66",
+      "views": [
+        "data_retrieval"
+      ],
+      "resource_form": "retrieval",
+      "implementation_mode": "database_or_literature_query",
+      "step_purposes": [
+        "data_retrieval",
+        "evidence_acquisition"
+      ],
+      "taxonomy_paths": [
+        {
+          "domain": "research_support",
+          "domain_zh": "科研支撑",
+          "activity": "data_retrieval",
+          "activity_zh": "数据与文献检索",
+          "task": "scientific_database_and_literature_query",
+          "task_zh": "科学数据库与文献查询"
+        }
+      ],
+      "object_tags": [
+        "literature",
+        "database"
+      ],
+      "produces": {
+        "entity_type": "retrieved_scientific_records"
+      },
+      "acts_on": {
+        "evaluated_entity": "search_query"
+      }
+    },
+    {
+      "capability_version": "scholarly-page-fetch@1",
+      "provider": "org.gx.scholarly-pages@1.0.0",
+      "portable_sha256": "ad58b8a82d4605b5775ab50945aec32d9761191a6901fdf39e84a32c127e5ce5",
+      "provider_sha256": "1ed6a7b520ac439b092fb80940500e69b5d07a6c263d5ec541c445c64f5264be",
+      "views": [
+        "data_retrieval"
+      ],
+      "resource_form": "retrieval",
+      "implementation_mode": "database_or_literature_query",
+      "step_purposes": [
+        "data_retrieval",
+        "evidence_acquisition"
+      ],
+      "taxonomy_paths": [
+        {
+          "domain": "research_support",
+          "domain_zh": "科研支撑",
+          "activity": "data_retrieval",
+          "activity_zh": "数据与文献检索",
+          "task": "scientific_database_and_literature_query",
+          "task_zh": "科学数据库与文献查询"
+        }
+      ],
+      "object_tags": [
+        "literature",
+        "database"
+      ],
+      "produces": {
+        "entity_type": "retrieved_scientific_records"
+      },
+      "acts_on": {
+        "evaluated_entity": "search_query"
+      }
+    },
+    {
+      "capability_version": "scholarly-page-search@2",
+      "provider": "org.gx.scholarly-pages@1.1.0",
+      "portable_sha256": "12c44e675b2813870485f11d4ebe872d6a2745d095de4b9dd6bc3fb8085285a0",
+      "provider_sha256": "6854b19b66618cd0e94014919f2ac0b55afc7a4534a7ca040f31982525e0bc66",
+      "views": [
+        "data_retrieval"
+      ],
+      "resource_form": "retrieval",
+      "implementation_mode": "database_or_literature_query",
+      "step_purposes": [
+        "data_retrieval",
+        "evidence_acquisition"
+      ],
+      "taxonomy_paths": [
+        {
+          "domain": "research_support",
+          "domain_zh": "科研支撑",
+          "activity": "data_retrieval",
+          "activity_zh": "数据与文献检索",
+          "task": "scientific_database_and_literature_query",
+          "task_zh": "科学数据库与文献查询"
+        }
+      ],
+      "object_tags": [
+        "literature",
+        "database"
+      ],
+      "produces": {
+        "entity_type": "retrieved_scientific_records"
+      },
+      "acts_on": {
+        "evaluated_entity": "search_query"
+      }
+    },
+    {
+      "capability_version": "scholarly-page-search@1",
+      "provider": "org.gx.scholarly-pages@1.0.0",
+      "portable_sha256": "486c9c24aa8148e9a0bba29e7bc06480f78c7ed47c28a60e3f89a64dd891f042",
+      "provider_sha256": "1ed6a7b520ac439b092fb80940500e69b5d07a6c263d5ec541c445c64f5264be",
+      "views": [
+        "data_retrieval"
+      ],
+      "resource_form": "retrieval",
+      "implementation_mode": "database_or_literature_query",
+      "step_purposes": [
+        "data_retrieval",
+        "evidence_acquisition"
+      ],
+      "taxonomy_paths": [
+        {
+          "domain": "research_support",
+          "domain_zh": "科研支撑",
+          "activity": "data_retrieval",
+          "activity_zh": "数据与文献检索",
+          "task": "scientific_database_and_literature_query",
+          "task_zh": "科学数据库与文献查询"
+        }
+      ],
+      "object_tags": [
+        "literature",
+        "database"
+      ],
+      "produces": {
+        "entity_type": "retrieved_scientific_records"
+      },
+      "acts_on": {
+        "evaluated_entity": "search_query"
+      }
+    },
+    {
+      "capability_version": "scholarly-search@1",
+      "provider": "org.gx.scholarly-sources@1.0.0",
+      "portable_sha256": "829a85f6a732d3a9b1b7941a26f9eeadc93608fb62d871dabee8c638fae3c81a",
+      "provider_sha256": "50db61ffc59454433b574882596c852b5e8fa865ec907ee01f9a9be0f0000c5c",
+      "views": [
+        "data_retrieval"
+      ],
+      "resource_form": "retrieval",
+      "implementation_mode": "database_or_literature_query",
+      "step_purposes": [
+        "data_retrieval",
+        "evidence_acquisition"
+      ],
+      "taxonomy_paths": [
+        {
+          "domain": "research_support",
+          "domain_zh": "科研支撑",
+          "activity": "data_retrieval",
+          "activity_zh": "数据与文献检索",
+          "task": "scientific_database_and_literature_query",
+          "task_zh": "科学数据库与文献查询"
+        }
+      ],
+      "object_tags": [
+        "literature",
+        "database"
+      ],
+      "produces": {
+        "entity_type": "retrieved_scientific_records"
+      },
+      "acts_on": {
+        "evaluated_entity": "search_query"
+      }
+    },
+    {
+      "capability_version": "social-source-intake@1",
+      "provider": "org.gx.scholarly-sources@1.0.0",
+      "portable_sha256": "4e2c3cdd0bd1cb6473333985ed2b3f3a717a0c1da717fb121104f02fe1e9a4be",
+      "provider_sha256": "50db61ffc59454433b574882596c852b5e8fa865ec907ee01f9a9be0f0000c5c",
+      "views": [
+        "data_retrieval"
+      ],
+      "resource_form": "retrieval",
+      "implementation_mode": "database_or_literature_query",
+      "step_purposes": [
+        "data_retrieval",
+        "evidence_acquisition"
+      ],
+      "taxonomy_paths": [
+        {
+          "domain": "research_support",
+          "domain_zh": "科研支撑",
+          "activity": "data_retrieval",
+          "activity_zh": "数据与文献检索",
+          "task": "scientific_database_and_literature_query",
+          "task_zh": "科学数据库与文献查询"
+        }
+      ],
+      "object_tags": [
+        "literature",
+        "database"
+      ],
+      "produces": {
+        "entity_type": "retrieved_scientific_records"
+      },
+      "acts_on": {
+        "evaluated_entity": "search_query"
+      }
+    },
+    {
+      "capability_version": "social-workflow-search@1",
+      "provider": "org.gx.social-workflow-sources@1.0.0",
+      "portable_sha256": "e84360b8cb6b5dd7cadeaa071c565c075eb57b2cce75bdf923180c6a183b85b4",
+      "provider_sha256": "6b93e3dbca600cfc4096687f058438ec45c07996b8156d2f35d97d581e3af541",
+      "views": [
+        "data_retrieval"
+      ],
+      "resource_form": "retrieval",
+      "implementation_mode": "database_or_literature_query",
+      "step_purposes": [
+        "data_retrieval",
+        "evidence_acquisition"
+      ],
+      "taxonomy_paths": [
+        {
+          "domain": "research_support",
+          "domain_zh": "科研支撑",
+          "activity": "data_retrieval",
+          "activity_zh": "数据与文献检索",
+          "task": "scientific_database_and_literature_query",
+          "task_zh": "科学数据库与文献查询"
+        }
+      ],
+      "object_tags": [
+        "literature",
+        "database"
+      ],
+      "produces": {
+        "entity_type": "retrieved_scientific_records"
+      },
+      "acts_on": {
+        "evaluated_entity": "search_query"
+      }
+    },
+    {
+      "capability_version": "thermompnn-stability@2",
+      "provider": "org.gx.glycosidase-stability@1.1.0",
+      "portable_sha256": "88fc70bbcd5d1166f09c45d822f5c5e75ff7a6c2927455327513f8ad7513ee5b",
+      "provider_sha256": "94b1afe416627f79449d233b46bdc64b10d8e754b664286aefa63fe8227b6f00",
+      "views": [
+        "model",
+        "evaluation"
+      ],
+      "resource_form": "model_evaluation",
+      "implementation_mode": "deep_learning_model",
+      "step_purposes": [
+        "stability_prediction",
+        "variant_scoring"
+      ],
+      "taxonomy_paths": [
+        {
+          "domain": "enzyme_engineering",
+          "domain_zh": "酶工程",
+          "activity": "stability_analysis",
+          "activity_zh": "稳定性分析",
+          "task": "variant_stability_prediction",
+          "task_zh": "酶突变体热稳定性预测"
+        }
+      ],
+      "object_tags": [
+        "enzyme",
+        "酶",
+        "protein_variant"
+      ],
+      "produces": {
+        "entity_type": "stability_prediction_scores"
+      },
+      "acts_on": {
+        "evaluated_entity": "enzyme_variants"
+      }
+    },
+    {
+      "capability_version": "thermompnn-stability@1",
+      "provider": "org.gx.glycosidase-stability@1.0.0",
+      "portable_sha256": "d61dc73b7497eb34dd16f2691f8619a4dc9b4be4169ea0e08a695b2837c1341b",
+      "provider_sha256": "5345a451f0fc119c4fe0ac660bb9acc56f5f72d7de0b676e4749e767876ad2a0",
+      "views": [
+        "model",
+        "evaluation"
+      ],
+      "resource_form": "model_evaluation",
+      "implementation_mode": "deep_learning_model",
+      "step_purposes": [
+        "stability_prediction",
+        "variant_scoring"
+      ],
+      "taxonomy_paths": [
+        {
+          "domain": "enzyme_engineering",
+          "domain_zh": "酶工程",
+          "activity": "stability_analysis",
+          "activity_zh": "稳定性分析",
+          "task": "variant_stability_prediction",
+          "task_zh": "酶突变体热稳定性预测"
+        }
+      ],
+      "object_tags": [
+        "enzyme",
+        "酶",
+        "protein_variant"
+      ],
+      "produces": {
+        "entity_type": "stability_prediction_scores"
+      },
+      "acts_on": {
+        "evaluated_entity": "enzyme_variants"
+      }
+    },
+    {
+      "capability_version": "trehalase-assay-materials@1",
+      "provider": "org.gx.food-trehalase-design@1.0.0",
+      "portable_sha256": "28a5e536bd12a7f9706dd035cbf267306f22afb723dde5bf5a3fb1bcf71f7879",
+      "provider_sha256": "daf2da3fd7e307565ce41f1d448ceb9a069825ca5059367d0ea801aefa617728",
+      "views": [
+        "data_processing"
+      ],
+      "resource_form": "tool",
+      "implementation_mode": "deterministic_algorithm",
+      "step_purposes": [
+        "data_processing",
+        "candidate_preparation"
+      ],
+      "taxonomy_paths": [
+        {
+          "domain": "enzyme_engineering",
+          "domain_zh": "酶工程",
+          "activity": "variant_design_prep",
+          "activity_zh": "突变体设计准备",
+          "task": "enzyme_candidate_preparation",
+          "task_zh": "酶亲本筛选与突变体材料构建"
+        }
+      ],
+      "object_tags": [
+        "enzyme",
+        "酶"
+      ],
+      "produces": {
+        "entity_type": "prepared_enzyme_materials"
+      },
+      "acts_on": {
+        "evaluated_entity": "enzyme_candidates"
+      }
+    },
+    {
+      "capability_version": "trehalase-parent-prepare@1",
+      "provider": "org.gx.food-trehalase-design@1.0.0",
+      "portable_sha256": "dfd41a9ccfbbe76fe25fef48fa37ccae6ca6453f38d5635517dff1a11f1c4cf0",
+      "provider_sha256": "daf2da3fd7e307565ce41f1d448ceb9a069825ca5059367d0ea801aefa617728",
+      "views": [
+        "data_processing"
+      ],
+      "resource_form": "tool",
+      "implementation_mode": "deterministic_algorithm",
+      "step_purposes": [
+        "data_processing",
+        "candidate_preparation"
+      ],
+      "taxonomy_paths": [
+        {
+          "domain": "enzyme_engineering",
+          "domain_zh": "酶工程",
+          "activity": "variant_design_prep",
+          "activity_zh": "突变体设计准备",
+          "task": "enzyme_candidate_preparation",
+          "task_zh": "酶亲本筛选与突变体材料构建"
+        }
+      ],
+      "object_tags": [
+        "enzyme",
+        "酶"
+      ],
+      "produces": {
+        "entity_type": "prepared_enzyme_materials"
+      },
+      "acts_on": {
+        "evaluated_entity": "enzyme_candidates"
+      }
+    },
+    {
+      "capability_version": "trehalase-variant-proposal@1",
+      "provider": "org.gx.food-trehalase-design@1.0.0",
+      "portable_sha256": "0f55c202dc3c6f10151d4b2cb15d1dbc05c808b139d93ee1b9fcba1d4bc63c5b",
+      "provider_sha256": "daf2da3fd7e307565ce41f1d448ceb9a069825ca5059367d0ea801aefa617728",
+      "views": [
+        "data_processing"
+      ],
+      "resource_form": "tool",
+      "implementation_mode": "deterministic_algorithm",
+      "step_purposes": [
+        "data_processing",
+        "candidate_preparation"
+      ],
+      "taxonomy_paths": [
+        {
+          "domain": "enzyme_engineering",
+          "domain_zh": "酶工程",
+          "activity": "variant_design_prep",
+          "activity_zh": "突变体设计准备",
+          "task": "enzyme_candidate_preparation",
+          "task_zh": "酶亲本筛选与突变体材料构建"
+        }
+      ],
+      "object_tags": [
+        "enzyme",
+        "酶"
+      ],
+      "produces": {
+        "entity_type": "prepared_enzyme_materials"
+      },
+      "acts_on": {
+        "evaluated_entity": "enzyme_candidates"
+      }
+    },
+    {
+      "capability_version": "workflow-blueprint-read@1",
+      "provider": "org.gx.research-survey@1.1.0",
+      "portable_sha256": "409490f28b1509be8a7bf77c4840f8d6082716f916783e46381f51e83150b53f",
+      "provider_sha256": "07c5bea3395e88864b3c46e937737ec57dc9fbd77667d267170d030aa81b34df",
+      "views": [
+        "data_retrieval",
+        "workflow"
+      ],
+      "resource_form": "knowledge_guide",
+      "implementation_mode": "knowledge_guide",
+      "step_purposes": [
+        "workflow_guidance",
+        "literature_blueprint"
+      ],
+      "taxonomy_paths": [
+        {
+          "domain": "research_support",
+          "domain_zh": "科研支撑",
+          "activity": "workflow_guidance",
+          "activity_zh": "流程指南",
+          "task": "workflow_blueprint_reading",
+          "task_zh": "工作流蓝图查阅"
+        }
+      ],
+      "object_tags": [
+        "cyclic_peptide",
+        "macrocycle",
+        "环肽",
+        "workflow_guide"
+      ],
+      "produces": {
+        "entity_type": "workflow_blueprint_reference"
+      },
+      "acts_on": {
+        "evaluated_entity": "workflow_reference"
+      }
+    },
+    {
+      "capability_version": "yeast-archive-compare@1",
+      "provider": "org.gx.yeast-enzyme-archive@1.0.0",
+      "portable_sha256": "dab3adf688901bbd9a3edb1aedfb7b1b4479ac12113eebed7c3d21f717e7d7c1",
+      "provider_sha256": "826f8604c13df559737834134e896f7b96d456c2318ac82f3c18a8dd035d1ad6",
+      "views": [
+        "data_retrieval"
+      ],
+      "resource_form": "database",
+      "implementation_mode": "database_or_literature_query",
+      "step_purposes": [
+        "data_retrieval",
+        "evidence_acquisition"
+      ],
+      "taxonomy_paths": [
+        {
+          "domain": "research_support",
+          "domain_zh": "科研支撑",
+          "activity": "data_retrieval",
+          "activity_zh": "数据与文献检索",
+          "task": "scientific_database_and_literature_query",
+          "task_zh": "科学数据库与文献查询"
+        }
+      ],
+      "object_tags": [
+        "literature",
+        "database",
+        "enzyme",
+        "酶"
+      ],
+      "produces": {
+        "entity_type": "retrieved_scientific_records"
+      },
+      "acts_on": {
+        "evaluated_entity": "search_query"
+      }
+    },
+    {
+      "capability_version": "yeast-archive-lookup@2",
+      "provider": "org.gx.yeast-enzyme-archive@1.1.0",
+      "portable_sha256": "ecb9e7130a8ef3709e092a32b524d7dcc155a7d07d110f8bcc7f3dc566b44666",
+      "provider_sha256": "6cc3449f5bf2f055c0030a9f8f257789adfe8874d8a152fefe529f669e39ba81",
+      "views": [
+        "data_retrieval"
+      ],
+      "resource_form": "database",
+      "implementation_mode": "database_or_literature_query",
+      "step_purposes": [
+        "data_retrieval",
+        "evidence_acquisition"
+      ],
+      "taxonomy_paths": [
+        {
+          "domain": "research_support",
+          "domain_zh": "科研支撑",
+          "activity": "data_retrieval",
+          "activity_zh": "数据与文献检索",
+          "task": "scientific_database_and_literature_query",
+          "task_zh": "科学数据库与文献查询"
+        }
+      ],
+      "object_tags": [
+        "literature",
+        "database",
+        "enzyme",
+        "酶"
+      ],
+      "produces": {
+        "entity_type": "retrieved_scientific_records"
+      },
+      "acts_on": {
+        "evaluated_entity": "search_query"
+      }
+    },
+    {
+      "capability_version": "yeast-archive-lookup@1",
+      "provider": "org.gx.yeast-enzyme-archive@1.0.0",
+      "portable_sha256": "aef7e787ba570664443ebac48d60acec7b6d9ba65fce72f101b3059b75d84695",
+      "provider_sha256": "826f8604c13df559737834134e896f7b96d456c2318ac82f3c18a8dd035d1ad6",
+      "views": [
+        "data_retrieval"
+      ],
+      "resource_form": "database",
+      "implementation_mode": "database_or_literature_query",
+      "step_purposes": [
+        "data_retrieval",
+        "evidence_acquisition"
+      ],
+      "taxonomy_paths": [
+        {
+          "domain": "research_support",
+          "domain_zh": "科研支撑",
+          "activity": "data_retrieval",
+          "activity_zh": "数据与文献检索",
+          "task": "scientific_database_and_literature_query",
+          "task_zh": "科学数据库与文献查询"
+        }
+      ],
+      "object_tags": [
+        "literature",
+        "database",
+        "enzyme",
+        "酶"
+      ],
+      "produces": {
+        "entity_type": "retrieved_scientific_records"
+      },
+      "acts_on": {
+        "evaluated_entity": "search_query"
+      }
+    },
+    {
+      "capability_version": "yeast-enzyme-mcp@2",
+      "provider": "org.gx.yeast-enzyme-evidence@1.0.1",
+      "portable_sha256": "617517c098908017aac55771077c80912fcfa66f7d6568ac3fe6c9f37b4d9a00",
+      "provider_sha256": "339353651824251a87d12821b08b664b70745e10c6e0dd4190c0492b05c6a01a",
+      "views": [
+        "data_retrieval"
+      ],
+      "resource_form": "database",
+      "implementation_mode": "database_or_literature_query",
+      "step_purposes": [
+        "data_retrieval",
+        "evidence_acquisition"
+      ],
+      "taxonomy_paths": [
+        {
+          "domain": "research_support",
+          "domain_zh": "科研支撑",
+          "activity": "data_retrieval",
+          "activity_zh": "数据与文献检索",
+          "task": "scientific_database_and_literature_query",
+          "task_zh": "科学数据库与文献查询"
+        }
+      ],
+      "object_tags": [
+        "literature",
+        "database",
+        "enzyme",
+        "酶"
+      ],
+      "produces": {
+        "entity_type": "retrieved_scientific_records"
+      },
+      "acts_on": {
+        "evaluated_entity": "search_query"
+      }
+    },
+    {
+      "capability_version": "yeast-enzyme-mcp@1",
+      "provider": "org.gx.yeast-enzyme-evidence@1.0.0",
+      "portable_sha256": "f18168f6a31a30f0bf930258f8833ddb8ec2322b00056ae6bb7f63587c18bdba",
+      "provider_sha256": "cb22fa0ee07e98c1d3bd64d1ea7c990b745aec880455a036cb146403e7f1b4f4",
+      "views": [
+        "data_retrieval"
+      ],
+      "resource_form": "database",
+      "implementation_mode": "database_or_literature_query",
+      "step_purposes": [
+        "data_retrieval",
+        "evidence_acquisition"
+      ],
+      "taxonomy_paths": [
+        {
+          "domain": "research_support",
+          "domain_zh": "科研支撑",
+          "activity": "data_retrieval",
+          "activity_zh": "数据与文献检索",
+          "task": "scientific_database_and_literature_query",
+          "task_zh": "科学数据库与文献查询"
+        }
+      ],
+      "object_tags": [
+        "literature",
+        "database",
+        "enzyme",
+        "酶"
+      ],
+      "produces": {
+        "entity_type": "retrieved_scientific_records"
+      },
+      "acts_on": {
+        "evaluated_entity": "search_query"
+      }
+    },
+    {
+      "capability_version": "yeast-reaction-index@2",
+      "provider": "org.gx.yeast-enzyme-evidence@1.0.1",
+      "portable_sha256": "30ce7d9abae575572373314848a82f43a9adee42c522ce6107504a2e2d17c0a4",
+      "provider_sha256": "339353651824251a87d12821b08b664b70745e10c6e0dd4190c0492b05c6a01a",
+      "views": [
+        "data_retrieval"
+      ],
+      "resource_form": "database",
+      "implementation_mode": "database_or_literature_query",
+      "step_purposes": [
+        "data_retrieval",
+        "evidence_acquisition"
+      ],
+      "taxonomy_paths": [
+        {
+          "domain": "research_support",
+          "domain_zh": "科研支撑",
+          "activity": "data_retrieval",
+          "activity_zh": "数据与文献检索",
+          "task": "scientific_database_and_literature_query",
+          "task_zh": "科学数据库与文献查询"
+        }
+      ],
+      "object_tags": [
+        "literature",
+        "database",
+        "enzyme",
+        "酶"
+      ],
+      "produces": {
+        "entity_type": "retrieved_scientific_records"
+      },
+      "acts_on": {
+        "evaluated_entity": "search_query"
+      }
+    },
+    {
+      "capability_version": "yeast-reaction-index@1",
+      "provider": "org.gx.yeast-enzyme-evidence@1.0.0",
+      "portable_sha256": "1556ea2cbc36ead801211cb4ea49e995a3ece0681a6e1b6ed480ba6e8ba9cbea",
+      "provider_sha256": "cb22fa0ee07e98c1d3bd64d1ea7c990b745aec880455a036cb146403e7f1b4f4",
+      "views": [
+        "data_retrieval"
+      ],
+      "resource_form": "database",
+      "implementation_mode": "database_or_literature_query",
+      "step_purposes": [
+        "data_retrieval",
+        "evidence_acquisition"
+      ],
+      "taxonomy_paths": [
+        {
+          "domain": "research_support",
+          "domain_zh": "科研支撑",
+          "activity": "data_retrieval",
+          "activity_zh": "数据与文献检索",
+          "task": "scientific_database_and_literature_query",
+          "task_zh": "科学数据库与文献查询"
+        }
+      ],
+      "object_tags": [
+        "literature",
+        "database",
+        "enzyme",
+        "酶"
+      ],
+      "produces": {
+        "entity_type": "retrieved_scientific_records"
+      },
+      "acts_on": {
+        "evaluated_entity": "search_query"
+      }
+    },
+    {
+      "capability_version": "yeast-uniprot-record@2",
+      "provider": "org.gx.yeast-enzyme-evidence@1.0.1",
+      "portable_sha256": "8c43c764c98a0802bb79a11d6d09ecaf7c5c31fc7306b88bbea6604c1680c198",
+      "provider_sha256": "339353651824251a87d12821b08b664b70745e10c6e0dd4190c0492b05c6a01a",
+      "views": [
+        "data_retrieval"
+      ],
+      "resource_form": "database",
+      "implementation_mode": "database_or_literature_query",
+      "step_purposes": [
+        "data_retrieval",
+        "evidence_acquisition"
+      ],
+      "taxonomy_paths": [
+        {
+          "domain": "research_support",
+          "domain_zh": "科研支撑",
+          "activity": "data_retrieval",
+          "activity_zh": "数据与文献检索",
+          "task": "scientific_database_and_literature_query",
+          "task_zh": "科学数据库与文献查询"
+        }
+      ],
+      "object_tags": [
+        "literature",
+        "database",
+        "enzyme",
+        "酶"
+      ],
+      "produces": {
+        "entity_type": "retrieved_scientific_records"
+      },
+      "acts_on": {
+        "evaluated_entity": "search_query"
+      }
+    },
+    {
+      "capability_version": "yeast-uniprot-record@1",
+      "provider": "org.gx.yeast-enzyme-evidence@1.0.0",
+      "portable_sha256": "96aa0054f44db72f8046b3e33a98bc20b5af714c04749d2eb5e973298cda6a5a",
+      "provider_sha256": "cb22fa0ee07e98c1d3bd64d1ea7c990b745aec880455a036cb146403e7f1b4f4",
+      "views": [
+        "data_retrieval"
+      ],
+      "resource_form": "database",
+      "implementation_mode": "database_or_literature_query",
+      "step_purposes": [
+        "data_retrieval",
+        "evidence_acquisition"
+      ],
+      "taxonomy_paths": [
+        {
+          "domain": "research_support",
+          "domain_zh": "科研支撑",
+          "activity": "data_retrieval",
+          "activity_zh": "数据与文献检索",
+          "task": "scientific_database_and_literature_query",
+          "task_zh": "科学数据库与文献查询"
+        }
+      ],
+      "object_tags": [
+        "literature",
+        "database",
+        "enzyme",
+        "酶"
+      ],
+      "produces": {
+        "entity_type": "retrieved_scientific_records"
+      },
+      "acts_on": {
+        "evaluated_entity": "search_query"
+      }
+    },
+    {
+      "capability_version": "zenodo-source-readonly@1",
+      "provider": "org.gx.open-repo-sources@1.0.0",
+      "portable_sha256": "c2600a969dfac7c7360d6877c2a6ba00046c66362ea847f7ed41c9f2c4174e80",
+      "provider_sha256": "a461326fa9dca481a01fdc6f62e199556bce86bb5dd3289f0e62d9ad4954337f",
+      "views": [
+        "data_retrieval"
+      ],
+      "resource_form": "retrieval",
+      "implementation_mode": "database_or_literature_query",
+      "step_purposes": [
+        "data_retrieval",
+        "evidence_acquisition"
+      ],
+      "taxonomy_paths": [
+        {
+          "domain": "research_support",
+          "domain_zh": "科研支撑",
+          "activity": "data_retrieval",
+          "activity_zh": "数据与文献检索",
+          "task": "scientific_database_and_literature_query",
+          "task_zh": "科学数据库与文献查询"
+        }
+      ],
+      "object_tags": [
+        "literature",
+        "database"
+      ],
+      "produces": {
+        "entity_type": "retrieved_scientific_records"
+      },
+      "acts_on": {
+        "evaluated_entity": "search_query"
+      }
+    }
+  ]
+}

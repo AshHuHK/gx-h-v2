@@ -310,6 +310,39 @@
         "catpred",
         "dltkcat"
       ]
+    },
+    {
+      "mount": "science-data/boltz-cache",
+      "source": "${GX_DATA_ROOT}/gx-auto/gx-v-6/science-plugins-20261128/gx-h/var/science-data/boltz-cache",
+      "kind": "data",
+      "purpose": "Offline Boltz-2 and BoltzGen CCD mols cache and checkpoint symlinks.",
+      "expect": [
+        "boltz2_conf.ckpt",
+        "boltz2_aff.ckpt",
+        "mols.tar",
+        "mols"
+      ]
+    },
+    {
+      "mount": "science-code/rfpeptides",
+      "source": "${GX_DATA_ROOT}/code/RFdiffusion-rfpeptides",
+      "kind": "code",
+      "purpose": "Upstream RosettaCommons/RFdiffusion@rfpeptides repository providing cyclic macrocycle backbone diffusion (inference.cyclic=True, inference.cyc_chains='a') and per-design .trb target residue remapping.",
+      "expect": [
+        "scripts/run_inference.py",
+        "config/inference/base.yaml",
+        "rfdiffusion/inference/model_runners.py"
+      ]
+    },
+    {
+      "mount": "science-weights/rfpeptides",
+      "source": "${GX_WEIGHTS_ROOT}/rfdiffusion1",
+      "kind": "weights",
+      "purpose": "RFdiffusion1 / RFpeptides checkpoints (Complex_base_ckpt.pt for macrocycle binder diffusion, Base_ckpt.pt for macrocycle monomer diffusion).",
+      "expect": [
+        "Complex_base_ckpt.pt",
+        "Base_ckpt.pt"
+      ]
     }
   ],
   "environments": [

@@ -76,7 +76,7 @@ def _task_goal(card, *, indent_continuations=True):
 
 def _same_goal(saved, requested):
     # New CLI defaults never upgrade the frozen contract when the original command is replayed.
-    for policy in ("discovery_policy", "harness_policy"):
+    for policy in ("discovery_policy", "harness_policy", "method_scope_policy", "budget_pool_policy"):
         if policy not in saved and policy in requested:
             requested = {key: value for key, value in requested.items() if key != policy}
     from . import harness_policy

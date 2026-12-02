@@ -28,9 +28,9 @@ class OpenDiscovery(unittest.TestCase):
         else:
             path = Path(self.enterContext(tempfile.TemporaryDirectory()))
         args = ["research", "--state", str(path / "state"), "--run-key", "question", "--goal", question]
-        if options is not None:
-            (path / "goal.json").write_text(json.dumps(options))
-            args.extend(["--goal-config", str(path / "goal.json")])
+        cfg = {"method_scope_policy": "gx.method_scope/1", **(options or {})}
+        (path / "goal.json").write_text(json.dumps(cfg))
+        args.extend(["--goal-config", str(path / "goal.json")])
         with patch.object(cli, "run_until_stopped", side_effect=lambda db, _, rid, timeout: cli.snapshot(db, rid)), redirect_stdout(io.StringIO()):
             self.assertEqual(cli.main(args), 0)
         s = self.enterContext(CloseStudy(path, reopen=True))

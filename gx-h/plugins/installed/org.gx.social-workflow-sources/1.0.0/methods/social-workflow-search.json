@@ -1,0 +1,51 @@
+{
+  "manifest": {
+    "capability_id": "social-workflow-search",
+    "version": "1",
+    "kind": "SCIENTIFIC_TOOL",
+    "env_id": "control-plane-python",
+    "entry": {
+      "argv_template": [
+        "{env.python}",
+        "-I",
+        "-B",
+        "{entry_script}",
+        "--query={param.query}",
+        "--sources={param.sources}",
+        "--xhs-port={param.xhs_port}",
+        "--out",
+        "{out.dir}"
+      ]
+    },
+    "method_card": {
+      "family": "community_source_search",
+      "objective": "Probe read-only community workflow clues (WeChat Sogou public search and local loopback-1954 XHS broker status) with immediate fail-closed fallback to social-source-intake@1 and public literature.",
+      "mechanism": "Use inputs=[] and parameter query (plus optional sources='wechat,xhs' and xhs_port=1954). Outbound WeChat Sogou requests traverse the Clash proxy strictly read-only; local 1954 status checks stay on 127.0.0.1 and reject non-JSON/HTML/error/unauthenticated replies immediately without reading credentials or blocking.",
+      "estimator": "workflow-leads.json records per-source HTTP/transport status, raw payload SHA-256, title/snippet leads when available, and explicit fallback_methods when any source fails closed.",
+      "training_data_lineage": "Read-only public search metadata and loopback status inspection; no trained model."
+    },
+    "source": {
+      "path": "{harness}/plugins/installed/org.gx.social-workflow-sources/1.0.0/methods/social_sources.py",
+      "sha256": "65e9d3a85716e003a986818b91523fa90e41c697acccb667ffaf3b1c3eb4d671"
+    },
+    "licence": "GX release source. Original community materials retain their respective rights.",
+    "licence_basis": "Read-only public search snippets and local loopback broker metadata; preserves fail-closed fallback behavior.",
+    "resources": {
+      "cpu_threads": 1,
+      "wall_seconds": 60
+    },
+    "weights": [],
+    "required_data": [],
+    "outputs": [
+      {
+        "name": "workflow-leads.json",
+        "kind": "file:community_workflow_leads",
+        "nature": "analysis",
+        "required": true,
+        "media_type": "application/json"
+      }
+    ],
+    "limitations": "Community snippets are heuristic workflow pointers only and cannot substantiate experimental or structural claims. Offline, rate-limited, verification-gated, or non-JSON responses fail closed immediately and route to social-source-intake@1, literature-query@2, arxiv-search@1, and github-source-readonly@1."
+  },
+  "entry_script": "methods/social_sources.py"
+}

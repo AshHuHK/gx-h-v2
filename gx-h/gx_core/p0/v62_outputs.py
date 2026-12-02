@@ -367,6 +367,22 @@ def classify(conn, run_id, artifact_ref, *, scope="run", through_event=None):
                                   if origin["record_kind"] == "ambiguous_transfer" else
                                   "Previously published named output selected at successor admission"))
             result["dependencies"]["data"].append("sha256:" + pub["sha256"])
+        elif pub["kind"] == "derived_transform":
+            from . import python_transform
+            rec = python_transform.transform_record(conn, run_id, ref)
+            parent_pins = []
+            if rec:
+                for pref in rec.get("parent_artifact_refs", ()):
+                    psha = (rec.get("parent_sha256s") or {}).get(pref)
+                    if psha:
+                        parent_pins.append(_pin(pref, psha))
+            result.update(
+                nature="analysis",
+                record_kind="derived_transform",
+                data_refs=_unique_pins(parent_pins),
+                reason="Derived data transformation via gx_python_transform; not a scientific model prediction or experimental observation",
+            )
+            result["dependencies"]["data"].append("sha256:" + pub["sha256"])
         elif not pub["job_id"]:
             _observation(conn, run_id, ref, pub, source_scope, cursor, result,
                          lambda parent, at: read(parent, at, source_scope))

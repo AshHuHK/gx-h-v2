@@ -40,7 +40,7 @@ def _tx(conn, run_id, operation):
 
 
 def _roles(method, count):
-    roles = manifest.input_roles(method)
+    roles = manifest.ordered_input_roles(method)
     if "{inputs.json}" in method["entry"]["argv_template"]:
         extra = count - len(roles)
         if not 1 <= extra <= 8:
@@ -48,15 +48,51 @@ def _roles(method, count):
                 "declared_input_roles": roles, "additional_input_range": [1, 8], "input_count": count})
         roles += ["input_" + chr(ord("A") + i) for i in range(extra)]
     if len(roles) != count:
+        if len(roles) == 0 and count > 0:
+            raise SchemaInvalid(
+                f"{method.get('capability_id', 'Capability')}@{method.get('version', '')} takes no input artifacts; supply inputs=[]",
+                details={
+                    "reason": "unexpected_inputs",
+                    "declared_input_roles": [],
+                    "input_count": count,
+                    "correction": "Set inputs=[] for this capability.",
+                },
+            )
         raise SchemaInvalid(f"Capability requires the ordered input roles {roles}", details={
             "declared_input_roles": roles, "input_count": count, "correction": "Supply each required role in order."})
     return roles
 
 
-def validate_node(conn, run_id, spec, *, node_ids=(), limits=None):
+def _forbid_derived_on_prediction_ports(conn, run_id, capability, method, roles, refs, producers):
+    """Only real scientific model Job outputs may satisfy prediction-evidence ports."""
+    from . import prerequisites, python_transform
+    for idx, (role, ref) in enumerate(zip(roles, refs)):
+        if ref in producers:
+            continue
+        profile = prerequisites._contract_profile(method, role)
+        if not profile["is_prediction_port"]:
+            continue
+        if python_transform.is_derived_transform(conn, run_id, ref):
+            raise ScopeDenied(
+                f"{capability} port {profile['input_port']} requires a real scientific model Job output; "
+                f"derived_transform artifact {ref} cannot satisfy a prediction-evidence port.",
+                details={
+                    "reason": "derived_transform_not_prediction",
+                    "capability": capability,
+                    "role": role,
+                    "input_port": profile["input_port"],
+                    "input_index": idx,
+                    "artifact_ref": ref,
+                },
+            )
+
+
+def validate_node(conn, run_id, spec, *, node_ids=(), limits=None, pending_bindings=None, budget_ref=None):
     """Check the declared call before adoption. The decision owner checks reference visibility."""
     capability = spec["capability"]
     local = module_methods.for_spec(conn, run_id, spec)
+    if local is None and pending_bindings and capability in pending_bindings:
+        local = pending_bindings[capability]
     execution.check_capability(conn, run_id, capability, module_binding=local)
     view = registry.candidate(conn, capability)
     method = view["manifest"]
@@ -99,15 +135,50 @@ def validate_node(conn, run_id, spec, *, node_ids=(), limits=None):
             v6_method_context.invoke(provider.validate, ctx, capability, spec["inputs"], parameters,
                                      producers=producers)
         except SchemaInvalid as exc:
-            exc.details.setdefault("declared_input_roles", manifest.input_roles(method))
+            roles = manifest.ordered_input_roles(method)
+            exc.details.setdefault("capability", capability)
+            exc.details.setdefault("declared_input_roles", roles)
             exc.details.setdefault("input_count", len(spec["inputs"]))
+            if not roles and len(spec["inputs"]) > 0:
+                exc.details.setdefault("reason", "unexpected_inputs")
+                exc.details.setdefault("correction", "Set inputs=[] for this capability.")
+            elif len(roles) == len(spec["inputs"]):
+                param_names = manifest.parameter_names(method)
+                low_msg = (exc.message or "").lower()
+                if (
+                    "parameter" in low_msg
+                    or any(p and f"'{p.lower()}'" in low_msg or f'"{p.lower()}"' in low_msg or f" {p.lower()} " in f" {low_msg} " for p in param_names)
+                ) and not any(tok in low_msg for tok in ("json", "fasta", "mmcif", "pdb", "input", "artifact", "sequence", "structure")):
+                    exc.details.setdefault("reason", "invalid_parameter")
+                    exc.details.setdefault("allowed_parameters", param_names)
+                    exc.details.setdefault("parameter_defaults", dict(method.get("parameter_defaults") or {}))
             raise
     else:
         _roles(method, len(spec["inputs"]))
         if set(parameters) != set(manifest.parameter_names(method)):
-            raise SchemaInvalid(f"{capability} expects parameters {manifest.parameter_names(method)}")
+            raise SchemaInvalid(
+                f"{capability} expects parameters {manifest.parameter_names(method)}",
+                details={
+                    "reason": "invalid_parameter",
+                    "capability": capability,
+                    "allowed_parameters": manifest.parameter_names(method),
+                    "parameter_defaults": dict(method.get("parameter_defaults") or {}),
+                },
+            )
         for name, value in parameters.items():
-            manifest.coerce_parameter(name, value, whole_token=True)
+            try:
+                manifest.coerce_parameter(name, value, whole_token=True)
+            except SchemaInvalid as exc:
+                exc.details.setdefault("reason", "invalid_parameter")
+                exc.details.setdefault("capability", capability)
+                exc.details.setdefault("parameter", name)
+                exc.details.setdefault("parameter_defaults", dict(method.get("parameter_defaults") or {}))
+                raise
+    declared_roles = manifest.input_roles(method)
+    if len(declared_roles) == len(spec["inputs"]):
+        _forbid_derived_on_prediction_ports(conn, run_id, capability, method, declared_roles, spec["inputs"], producers)
+        from . import prerequisites
+        prerequisites.validate_port_contracts(conn, run_id, capability, method, declared_roles, spec["inputs"], producers)
     domains = input_domain.declarations(method["method_card"].get("applicable_domain"), method.get("applicable_domain"))
     if domains:
         if not (provider and provider.bind):
@@ -122,13 +193,28 @@ def validate_node(conn, run_id, spec, *, node_ids=(), limits=None):
                     raise
     if limits is not None:
         required = JobService._budget_amounts(manifest.effective_resources(method, {}))
+        from . import budget_pool, harness_policy
+        if budget_ref is not None and budget_pool.enabled(conn, run_id):
+            row = conn.execute("SELECT * FROM budgets WHERE budget_ref=?", (budget_ref,)).fetchone()
+            if row is not None:
+                shortfalls = budget_pool.check_child_or_root_room(
+                    conn, budget_row=row, amounts=required, subject_kind="job"
+                )
+                hard_blocks = [
+                    s for s in shortfalls
+                    if s.get("prohibited") or s.get("hard_cap") or s.get("limit") is None
+                ]
+                if hard_blocks:
+                    budget_pool.raise_shortfalls(
+                        conn, budget_ref=budget_ref, shortfalls=hard_blocks,
+                        subject=["graph_node", spec["node"]],
+                    )
         short = {key: value for key, value in required.items() if value > limits.get(key, 0)}
         # A matched completed or incoming result costs this branch no new Job. The ready-time
         # execution fingerprint and actual ledger decide whether it can take that path.
         has_other_producer = any(
             name != spec["node"] and cap == capability for name, cap in producers.items()
         )
-        from . import harness_policy
         if short and not has_other_producer and not harness_policy.active(conn, run_id):
             raise BudgetExceeded(
                 "Branch ceiling cannot fund the proposed capability's minimum Job reservation",
@@ -421,6 +507,23 @@ def method_identity(conn, run_id, cap, method, entries, params, *, module_bindin
             else:
                 seed = random.get("fixed_seed", params.get(random.get("seed_parameter")))
                 randomness.append({"mode": "seeded" if type(seed) is int else "unknown", "seed": seed})
+    if not randomness:
+        card_ad = (declared.get("method_card") or {}).get("applicable_domain")
+        if isinstance(card_ad, dict):
+            raw_randoms = []
+            if isinstance(card_ad.get("randomness"), dict):
+                raw_randoms.append(card_ad["randomness"])
+            for v in card_ad.values():
+                if isinstance(v, dict) and isinstance(v.get("randomness"), dict):
+                    raw_randoms.append(v["randomness"])
+            for r in raw_randoms:
+                mode = str(r.get("mode") or "").lower()
+                if mode == "deterministic":
+                    randomness.append({"mode": "deterministic"})
+                elif mode in ("seeded", "stochastic"):
+                    seed_key = r.get("seed_parameter") or ("seed" if "seed" in params else None)
+                    seed = r.get("fixed_seed", params.get(seed_key) if seed_key else None)
+                    randomness.append({"mode": "seeded" if type(seed) is int else "unknown", "seed": seed})
     portable = shipped.portable_digest(method["bundle"])
     if not randomness:
         pinned = cap in shipped.MANIFESTS and portable == shipped.pin(cap)
@@ -459,6 +562,7 @@ def bind_inputs(conn, run_id, cap, method, refs, parameters, *, writable, module
     else:
         bound = dict(zip(_roles(method["manifest"], len(refs)), refs, strict=True))
     declared = method["manifest"]
+    _forbid_derived_on_prediction_ports(conn, run_id, cap, declared, list(bound.keys()), list(bound.values()), {})
     domains = input_domain.declarations(declared["method_card"].get("applicable_domain"), declared.get("applicable_domain"))
     if domains:
         input_domain.require(domains, bound, input_domain.InputFacts(storage.artifact_service(conn), run_id), resolved=True)
@@ -466,11 +570,47 @@ def bind_inputs(conn, run_id, cap, method, refs, parameters, *, writable, module
 
 
 def _compile(conn, node, refs):
+    from . import fault_triage
+
     spec = json.loads(node["spec_json"])
     cap = spec["capability"]
     method = registry.candidate(conn, cap)
     local = module_methods.for_spec(conn, node["run_id"], spec)
     inputs, params = bind_inputs(conn, node["run_id"], cap, method, refs, spec["parameters"], writable=True, module_binding=local)
+
+    # Three-way slot reconciliation check BEFORE job submission:
+    # verify every caller-requested named role R actually landed in bound slot R.
+    raw_req = fault_triage.requested_slots_for_node(conn, node["node_id"])
+    resolved_req = None
+    if raw_req:
+        spec_in = list(spec.get("inputs") or ())
+        ref_by_orig = {orig: resolved for orig, resolved in zip(spec_in, refs)}
+        resolved_req = {role: ref_by_orig.get(ref, ref) for role, ref in raw_req.items()}
+    ledger, mismatches = fault_triage.reconcile_and_record(
+        conn,
+        run_id=node["run_id"],
+        node_id=node["node_id"],
+        branch_id=node["branch_id"],
+        capability=cap,
+        bound_slots=inputs,
+        resolved_requested=resolved_req,
+        persist=True,
+    )
+    if mismatches and any(m.get("kind") == "requested_role_slot_mismatch" for m in mismatches):
+        first = next(m for m in mismatches if m.get("kind") == "requested_role_slot_mismatch")
+        raise SchemaInvalid(
+            f"Platform slot binding mismatch on {cap}: artifact {first['requested_artifact_ref']} "
+            f"requested for role {first['role']!r} landed in {first['requested_landed_in_slots']} "
+            f"(slot {first['role']!r} received {first['bound_artifact_ref']})",
+            details={
+                "reason": "platform_slot_binding_mismatch",
+                "capability": cap,
+                "node_id": node["node_id"],
+                "slot_reconciliation": ledger,
+                "mismatches": mismatches,
+            },
+        )
+
     artifacts = storage.artifact_service(conn)
     entries = [{"role": key, "artifact_ref": ref} for key, ref in inputs.items()]
     inputs_ref = artifacts.make_input_manifest(
@@ -555,11 +695,63 @@ def branch_exposure(conn, branch_id):
     return spent + held
 
 
+def _branch_omitted_explicit_limits(conn, node, branch_spec):
+    """True iff a non-module branch under root_on_demand/1 had its budget_limits mechanically filled by GX."""
+    if "module_instance_id" in branch_spec or branch_spec.get("op") != "open_branch":
+        return False
+    # 1) GX-synthesized implicit measurement branch (no Lead-authored branch framing/caps).
+    if set(branch_spec.keys()) <= {"op", "branch", "budget_limits", "state"}:
+        return True
+    # 2) Explicit open_branch where Lead omitted budget_limits and GX auto-filled the initial minimum.
+    b_row = conn.execute(
+        "SELECT decision_ref FROM v6_branches WHERE run_id=? AND branch_id=?",
+        (node["run_id"], node["branch_id"]),
+    ).fetchone()
+    if not b_row or not b_row["decision_ref"]:
+        return False
+    d_row = conn.execute(
+        "SELECT request_json, receipt_json FROM v6_decisions WHERE decision_ref=?",
+        (b_row["decision_ref"],),
+    ).fetchone()
+    if not d_row:
+        return False
+    req = json.loads(d_row["request_json"] or "{}")
+    orig = req.get("original_decision")
+    if not isinstance(orig, dict) or not isinstance(orig.get("ops"), list):
+        return False
+    receipt = json.loads(d_row["receipt_json"] or "{}")
+    aliases = receipt.get("aliases") or {}
+    local_names = {local for local, target in aliases.items() if target == node["branch_id"]}
+    open_ops = [op for op in orig["ops"] if isinstance(op, dict) and op.get("op") == "open_branch"]
+    for op in open_ops:
+        b_name = op.get("branch")
+        if b_name in local_names or b_name == node["branch_id"]:
+            return "budget_limits" not in op
+    unnamed = [op for op in open_ops if "branch" not in op]
+    if len(unnamed) == 1:
+        return "budget_limits" not in unnamed[0]
+    return False
+
+
 def _branch_room(conn, node, amounts):
+    from . import budget_pool
     spent, held, reservations = _branch_usage(conn, node["branch_id"])
-    limits = json.loads(node["branch_spec"])["budget_limits"]
+    branch_spec = json.loads(node["branch_spec"])
+    limits = branch_spec["budget_limits"]
+    pooled_run = budget_pool.enabled(conn, node["run_id"])
+    is_pooled_module = "module_instance_id" in branch_spec and pooled_run
+    is_auto_pooled_branch = pooled_run and _branch_omitted_explicit_limits(conn, node, branch_spec)
     shortfalls = []
     for key, amount in amounts.items():
+        if is_pooled_module and key not in limits and key in budget_pool.SHARED_ROOT_LINES:
+            # Omitted compute lines on a root_on_demand/1 research_module are funded atomically
+            # from the Run root pool by budgets.reserve() in the same admission transaction.
+            continue
+        if is_auto_pooled_branch and key in budget_pool.SHARED_ROOT_LINES and limits.get(key) != 0:
+            # Implicit measurement branches and open_branch ops without explicit Lead budget_limits
+            # draw compute lines atomically from the Run root pool under root_on_demand/1.
+            # Explicit 0 remains a hard prohibition and explicit Lead caps stay binding.
+            continue
         available = limits.get(key, 0) - spent[key] - held[key]
         if amount > available:
             shortfalls.append({"key": key, "requested": amount, "limit": limits.get(key, 0),
@@ -696,8 +888,8 @@ def _consume(conn, node):
     cpu_queue.admitted(conn, f"job:{node['run_id']}:{node['operation_key']}")
 
 
-def _finish(conn, node, status, *, result=None, job_id=None, source=None, job_status=None, reason=None, evidence=None, condition=None, dependency=None):
-    from . import acquired_material
+def _finish(conn, node, status, *, result=None, job_id=None, source=None, job_status=None, reason=None, evidence=None, condition=None, dependency=None, failure_detail=None):
+    from . import acquired_material, fault_triage
     acquisition = None
     if status in ("SUCCEEDED", "REUSED") and job_id and node["status"] != "CANCEL_REQUESTED":
         try:
@@ -707,6 +899,7 @@ def _finish(conn, node, status, *, result=None, job_id=None, source=None, job_st
         except (ArtifactHashMismatch, ArtifactNotFound, SchemaInvalid, ScopeDenied, ValueError, KeyError) as exc:
             status, result, reason = "FAILED", None, f"Archive acquisition could not be verified: {exc}"
     failure = diagnostics.preserved(conn, node["run_id"], job_id) if job_status == "FAILED" and job_id else None
+    incident_out = None
     with _tx(conn, node["run_id"], "settle_node") as tx:
         current = _node(tx, node["run_id"], node["node_id"])
         if current["status"] in NODE_TERMINAL:
@@ -746,7 +939,9 @@ def _finish(conn, node, status, *, result=None, job_id=None, source=None, job_st
         _consume(tx, node)
         if acquisition and status in ("SUCCEEDED", "REUSED"):
             acquired_material.attach(tx, current, acquisition)
-        store.append_event(
+        slot_ledger = fault_triage.ledger_for_node(tx, node["node_id"])
+        settled_reason = reason or (failure["summary"] if failure and status == "FAILED" else None)
+        ev_id = store.append_event(
             tx,
             kind="v6.node.settled",
             actor="gx",
@@ -755,7 +950,7 @@ def _finish(conn, node, status, *, result=None, job_id=None, source=None, job_st
             subject_id=node["node_id"],
             prev_state=current["status"],
             new_state=status,
-            reason=reason or (failure["summary"] if failure and status == "FAILED" else None),
+            reason=settled_reason,
             payload={
                 "node_id": node["node_id"],
                 "branch_id": node["branch_id"],
@@ -767,12 +962,48 @@ def _finish(conn, node, status, *, result=None, job_id=None, source=None, job_st
                 "result_ref": result,
                 "exec_key": current["exec_key"],
                 "reused_from": source,
+                **({"slot_reconciliation": slot_ledger} if slot_ledger else {}),
                 **({"failure": failure} if failure and status == "FAILED" else {}),
                 **({"condition": condition} if condition and status == "BLOCKED" else {}),
                 **({"dependency": dependency} if dependency and status == "BLOCKED" else {}),
             },
         )
-        return True
+        if status == "FAILED":
+            spec_obj = json.loads(current["spec_json"] or "{}")
+            incident_out = fault_triage.record_node_failure(
+                tx,
+                node["run_id"],
+                current,
+                capability=str(spec_obj.get("capability") or ""),
+                reason=settled_reason,
+                event_id=ev_id,
+                slot_ledger=slot_ledger,
+                failure_detail=failure_detail or failure,
+            )
+            damaged_refs = fault_triage.detect_damaged_shared_inputs(failure_detail or failure)
+            fault_triage.isolate_blast_radius(
+                tx,
+                node["run_id"],
+                failed_node_id=node["node_id"],
+                damaged_artifact_refs=damaged_refs,
+            )
+        elif status in ("SUCCEEDED", "REUSED"):
+            fault_triage.notify_triage_downstream_progress(
+                tx, node["run_id"], current, job_id=job_id, observed_status=status
+            )
+    if incident_out and incident_out.get("diagnostic_eligible"):
+        fault_triage.maybe_open_triage_module(conn, node["run_id"], incident_out["incident_id"])
+    return True
+
+
+def _release_cpu_wait(conn, node):
+    """Evict a node from the CPU FIFO queue when it is no longer waiting on cpu.threads_free."""
+    if not cpu_queue.exists(conn):
+        return
+    job_key = f"job:{node['run_id']}:{node['operation_key']}"
+    if conn.execute("SELECT 1 FROM job_cpu_waits WHERE job_key=? LIMIT 1", (job_key,)).fetchone():
+        with _tx(conn, node["run_id"], "release_cpu_wait") as tx:
+            cpu_queue.admitted(tx, job_key)
 
 
 def _record_wait(conn, node, error):
@@ -780,8 +1011,11 @@ def _record_wait(conn, node, error):
     # Keep volatile queue sampling out of the durable deduplication identity.
     wait = {k: reason[k] for k in ("code", "message")}
     details = reason["details"]
+    is_cpu_wait = details.get("rule") == "cpu.threads_free"
+    job_key = f"job:{node['run_id']}:{node['operation_key']}"
     from . import harness_policy
     funding_wait = isinstance(error, BudgetExceeded) and harness_policy.active(conn, node["run_id"])
+    env_missing_wait = isinstance(error, EnvNotReady) and harness_policy.active(conn, node["run_id"])
     if funding_wait:
         # Preflight uses a provisional Job ID. Only durable reservations belong in
         # a Lead's brief and in the identity that suppresses duplicate wait events.
@@ -790,8 +1024,12 @@ def _record_wait(conn, node, error):
         from . import v621_policy
         if v621_policy.enabled(conn, node["run_id"]):
             wait = reason
-    if details.get("rule") == "cpu.threads_free":
+    if is_cpu_wait:
         wait = {"code": error.code, "rule": "cpu.threads_free", "needed": details["needed"]}
+    else:
+        # A node now parked on a non-CPU precondition (e.g., budget, hold, env) must not hold
+        # the head of job_cpu_waits and head-of-line deadlock runnable CPU nodes behind it.
+        _release_cpu_wait(conn, node)
     encoded = ids.canonical_json(wait)
     prior = conn.execute("SELECT wait_json FROM v6_node_waits WHERE node_id=?", (node["node_id"],)).fetchone()
     if prior and prior[0] == encoded:
@@ -807,12 +1045,46 @@ def _record_wait(conn, node, error):
         )
         if not changed.rowcount:
             return
+        if not is_cpu_wait:
+            cpu_queue.admitted(tx, job_key)
         if funding_wait:
             account = tx.execute(
                 "SELECT scope FROM v62_modules WHERE run_id=? AND branch_id=?",
                 (node["run_id"], cur["branch_id"])).fetchone()
             reason = {**reason, "funding_scope": account["scope"] if account else "run",
                       "decision_ref": cur["decision_ref"]}
+        elif env_missing_wait:
+            account = tx.execute(
+                "SELECT scope FROM v62_modules WHERE run_id=? AND branch_id=?",
+                (node["run_id"], cur["branch_id"])).fetchone()
+            spec_obj = json.loads(cur["spec_json"])
+            ready_envs = [
+                r[0]
+                for r in tx.execute("SELECT env_id FROM environments WHERE status='HEALTHY' ORDER BY env_id").fetchall()
+            ]
+            reason = {
+                **reason,
+                "env_missing_scope": account["scope"] if account else "run",
+                "decision_ref": cur["decision_ref"],
+                "env_missing_guidance": {
+                    "node_id": node["node_id"],
+                    "capability": spec_obj.get("capability"),
+                    "missing": {
+                        "env_id": details.get("env_id"),
+                        "status": details.get("status") or "UNREGISTERED",
+                        "reasons": details.get("probe_reasons") or details.get("reasons") or [error.message],
+                    },
+                    "available_now": {
+                        "ready_envs": ready_envs,
+                        "other_branches_unaffected": True,
+                    },
+                    "recovery_entry": (
+                        "Only this dependent node is parked; other ready branches continue unaffected. "
+                        "Use another ready method via add_node, or ask the operator to repair/register "
+                        "this environment via `gx-p0 science-env register`."
+                    ),
+                },
+            }
         event = store.append_event(
             tx,
             kind="v6.node.waiting",
@@ -829,7 +1101,7 @@ def _record_wait(conn, node, error):
             if not prior:
                 store.append_event(tx, kind="v6.prospective.opening_wait", actor="gx", run_id=node["run_id"],
                                    subject_kind="run", subject_id=node["run_id"], payload={"goal_version": version})
-        if details.get("rule") == "cpu.threads_free" and details.get("job_key"):
+        if is_cpu_wait and details.get("job_key"):
             cpu_queue.park(
                 tx,
                 node["run_id"],
@@ -942,6 +1214,7 @@ def _run_node(conn, node, service, window):
     _live(node, "PENDING")
     from . import research_dialogue
     if research_dialogue.blocked(conn, node["run_id"], branch_id=node["branch_id"]):
+        _release_cpu_wait(conn, node)
         return "waiting"
     research_window.require_open(window)
     spec = json.loads(node["spec_json"])
@@ -963,6 +1236,7 @@ def _run_node(conn, node, service, window):
     if not fixed_conditions:
         refs = _dependencies(conn, node, spec)
     if refs is None:
+        _release_cpu_wait(conn, node)
         return "waiting"
     attempt = conn.execute("SELECT * FROM v6_job_attempts WHERE node_id=?", (node["node_id"],)).fetchone()
     if not attempt:
@@ -1052,6 +1326,11 @@ def _run_node(conn, node, service, window):
             else "waiting"
         )
     result = service.submit(**request, idempotency_key=node["operation_key"])
+    if not result["replayed"]:
+        from . import fault_triage
+        fault_triage.notify_triage_downstream_progress(
+            conn, node["run_id"], node, job_id=result.get("job_id"), observed_status="RUNNING"
+        )
     return "waiting" if result["replayed"] else "dispatched"
 
 
@@ -1138,6 +1417,21 @@ def advance(conn, run_id):
     """Advance committed nodes once without a surrounding SQLite writer; other branches can proceed."""
     if conn.in_transaction:
         raise RuntimeError("Dynamic Jobs must be dispatched after the graph transaction commits")
+    if cpu_queue.exists(conn):
+        stale_keys = [
+            row[0]
+            for row in conn.execute(
+                "SELECT w.job_key FROM job_cpu_waits w "
+                "JOIN v6_nodes n ON n.run_id=w.run_id AND n.node_id=w.node "
+                "JOIN v6_branches b ON b.branch_id=n.branch_id "
+                "WHERE w.run_id=? AND (n.status<>'PENDING' OR b.status<>'OPEN')",
+                (run_id,),
+            ).fetchall()
+        ]
+        if stale_keys:
+            with _tx(conn, run_id, "retire_stale_cpu_waits") as tx:
+                for stale_key in stale_keys:
+                    cpu_queue.admitted(tx, stale_key)
     counts = dict.fromkeys(("dispatched", "settled", "reused", "cancelled", "waiting"), 0)
     work = conn.execute(
         "SELECT node_id FROM v6_nodes WHERE run_id=? AND status IN "
@@ -1174,7 +1468,7 @@ def advance(conn, run_id):
                 continue
             status = "BLOCKED" if isinstance(error, DependencyUnmet) else "FAILED"
             dependency = error.details if error.details.get("reason") in {"evidence_route_blocked", "capability_disabled"} else None
-            if _finish(conn, node, status, reason=f"{error.code}: {error.message}", dependency=dependency):
+            if _finish(conn, node, status, reason=f"{error.code}: {error.message}", dependency=dependency, failure_detail=error.details):
                 counts["settled"] += 1
     _finalize(conn, run_id)
     return counts

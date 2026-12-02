@@ -55,7 +55,8 @@ class WaterStudy(unittest.TestCase):
         material.write_text(json.dumps({"readings": [2, 3, 7]}))
         goal_config = self.folder / "config.json"
         goal_config.write_text(json.dumps(dict(research_effort="quick", research_modules=[], capabilities=[],
-            capability_options=[self.pin], input_files=[dict(role="readings", path=str(material))])))
+            capability_options=[self.pin], input_files=[dict(role="readings", path=str(material))],
+            **getattr(self, "extra_goal_config", {}))))
         self.state = self.folder / "study/state"
         initial = self.cli("research", "--state", self.state, "--run-key", "water-gauge",
                            "--goal", self.goal,

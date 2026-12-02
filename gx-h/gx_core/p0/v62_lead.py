@@ -164,7 +164,11 @@ def deliver(conn, brief, limit):
     full = {**brief, "full_brief_ref": ref, "evidence_refs": list(dict.fromkeys([*brief["evidence_refs"], ref]))}
     packet = {k: brief[k] for k in ("run_id", "scope", "goal_version", "head", "research_effort")}
     if survey := brief.get("catalog_discovery"):
-        packet["catalog_discovery"] = {k: survey[k] for k in ("state_key", "through_event", "survey_event", "opening_survey_event") if k in survey}
+        packet["catalog_discovery"] = {
+            k: survey[k]
+            for k in ("state_key", "through_event", "survey_event", "opening_survey_event", "shown_in_brief", "queried_explicitly")
+            if k in survey
+        }
     if brief.get("explicit_module_calls"):
         packet["explicit_module_calls"] = True
     if brief.get("ad_hoc_delegation"):
@@ -174,7 +178,13 @@ def deliver(conn, brief, limit):
         packet["pi_quantity_scope"] = {"status": scope["status"], "binding_count": len(scope["bindings"])}
     if "pi_method_scope" in brief:
         scope = brief["pi_method_scope"]
-        packet["pi_method_scope"] = {k:scope[k] for k in ("status","collections") if k in scope}
+        packet["pi_method_scope"] = {k: scope[k] for k in ("policy", "status", "collections") if k in scope}
+    if "working_plan" in brief:
+        packet["working_plan"] = brief["working_plan"]
+    if brief.get("pending_guidance_requests"):
+        packet["pending_guidance_requests"] = brief["pending_guidance_requests"]
+    if brief.get("recycle_option"):
+        packet["recycle_option"] = brief["recycle_option"]
     if "capability_view" in brief:
         packet["capability_view"] = brief["capability_view"]
     if brief.get("branch_delegation") is False:
@@ -312,6 +322,18 @@ def deliver(conn, brief, limit):
             allowance -= _size(record)
             if allowance < 0 or not append(section, record):
                 break
+    def _pack_capability_summary():
+        if not brief.get("capability_summary"):
+            return
+        packet["capability_summary"] = brief["capability_summary"]
+        if _size(packet) > room:
+            compact_cs = {k: brief["capability_summary"][k] for k in ("scope", "counts", "entries", "folding_non_blocking") if k in brief["capability_summary"]}
+            packet["capability_summary"] = compact_cs
+            if _size(packet) > room:
+                packet.pop("capability_summary", None)
+
+    if brief.get("capability_summary") and limit >= 16384:
+        _pack_capability_summary()
     if survey := brief.get("catalog_discovery"):
         preview = packet["catalog_discovery"]
         # Keep the current PI condition and a representative input/output on the first page.
@@ -405,6 +427,8 @@ def deliver(conn, brief, limit):
                         del summary[name]
     if pinned_source and not pin_first:
         _pack_pinned_header(max_floor=min(room // 4, 8192))
+    if brief.get("capability_summary") and limit < 16384:
+        _pack_capability_summary()
     for report in [*adverse, *ordinary]:
         if report["report_ref"] in placed:
             continue
@@ -501,6 +525,22 @@ def deliver(conn, brief, limit):
                 break
         if not packet["subagent_rejection_escalations"]:
             packet.pop("subagent_rejection_escalations", None)
+
+    if prereqs := brief.get("prerequisite_receipts"):
+        packet["prerequisite_receipts"] = []
+        for entry in prereqs:
+            if not append("prerequisite_receipts", entry):
+                compact = {
+                    k: entry[k] for k in ("logical_key", "blocked", "retries_used", "max_retries")
+                    if k in entry
+                }
+                rec = entry.get("receipt") or {}
+                if rec.get("missing_prerequisite"):
+                    compact["missing_prerequisite"] = rec["missing_prerequisite"]
+                if not append("prerequisite_receipts", compact):
+                    break
+        if not packet["prerequisite_receipts"]:
+            packet.pop("prerequisite_receipts", None)
 
     if findings := brief.get("research_topic_findings"):
         for finding in reversed(findings):

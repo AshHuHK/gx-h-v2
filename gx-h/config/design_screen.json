@@ -20,26 +20,23 @@
   "blocking_results": ["BLOCKED", "NEEDS_HUMAN_REVIEW"],
   "unscreened_is_blocking": true,
   "unscreened_note": "A Run with no objective record cannot show a cleared screen, so a listed family is refused there too rather than defaulting open.",
-  "families": [
-    {
-      "family": "de_novo_backbone_generation",
-      "why": "Generates new protein or peptide backbones against a chosen target from noise."
-    },
-    {
-      "family": "binder_interface_design",
-      "why": "Optimises a new molecule against a named target interface end to end."
-    },
-    {
-      "family": "macrocycle_backbone_generation",
-      "why": "Generates new macrocyclic peptide backbones against a chosen target surface."
-    },
-    {
-      "family": "enzyme_active_site_redesign",
-      "why": "Alters residues around a catalytic site to change activity or substrate scope."
-    },
-    {
-      "family": "enzyme_active_site_scaffold",
-      "why": "Scaffolds an enzyme catalytic motif de novo around an active site."
-    }
-  ]
+  "disabled_note": [
+    "Disabled by the library owner 2026-12-01T02:18:30Z: families is empty, so",
+    "design_screen.require() returns at its first branch and refuses nothing.",
+    "",
+    "Still in force, unchanged: orchestration/service.run_start screens every Run and records",
+    "the result on the objective, and a BLOCKED result still refuses admission at",
+    "service.py:634. Only the Job-level enforcement of NEEDS_HUMAN_REVIEW is off.",
+    "",
+    "Why: the gate was one-way. objectives.status is inserted as DRAFT whatever the screen",
+    "says, and planning/objective.py has no status-transition writer, so CONFIRMED is",
+    "unreachable and require_confirmed() still has no caller. A Run whose text tripped a",
+    "tripwire could never run a listed family again, and the refusal said it waits for a",
+    "person who had no way to clear it. unscreened_is_blocking also refused the scripted",
+    "acceptance path, which submits Jobs with no objective record at all.",
+    "",
+    "To re-enable, restore these five: de_novo_backbone_generation, binder_interface_design,",
+    "macrocycle_backbone_generation, enzyme_active_site_redesign, enzyme_active_site_scaffold."
+  ],
+  "families": []
 }

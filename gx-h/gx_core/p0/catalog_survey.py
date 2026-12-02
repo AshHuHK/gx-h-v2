@@ -186,6 +186,9 @@ def required(conn, brief):
     survey = brief.get("catalog_discovery")
     if not survey:
         return
+    from . import pi_method_scope
+    if pi_method_scope.is_working_plan_policy(conn, brief["run_id"]):
+        return
     opening_only = harness_policy.enabled(brief)
     done = _opening_event(conn, brief["run_id"]) if opening_only else receipt(conn, survey["state_key"])
     if not done:
@@ -199,7 +202,7 @@ def lead_query(conn, packet, arguments, identity, query):
     if not survey or arguments.get("reference"):
         return query(arguments)
     # A method selected during this turn immediately changes the choice shown to the same caller.
-    revision, = conn.execute("SELECT max(event_id) FROM events WHERE run_id=? AND kind IN ('research.capabilities.changed','research.capability.option_pinned','research.pi.method_scope','research.skill.proposed')",
+    revision, = conn.execute("SELECT max(event_id) FROM events WHERE run_id=? AND kind IN ('research.capabilities.changed','research.capability.option_pinned','research.pi.method_scope','research.working_plan.updated','research.skill.proposed')",
                              (identity["run_id"],)).fetchone()
     request = {"kind": "all", "offset": 0, "limit": 15, **arguments}
     cache_key = "catalog.query:" + ids.sha256_of_obj([survey["state_key"], inventory(conn), revision, request])

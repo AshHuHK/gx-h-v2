@@ -112,24 +112,46 @@ def rows_for_kind(conn, run_id, brief, kind, methods, choices, *, current_readin
     tools = set(brief.get("allowed_tools" if module else "source_tools", ()))
     rows = []
     if kind == "recipe":
-        if not module:
-            pins = {r["capability_version"]:r["portable_sha256"] for r in visible}
-            providers = {r["capability_version"]: v6_recipes.provider_pin(r) for r in visible}
-            for card in v6_recipes.cards(conn):
-                if card.get("schema") == "gx.research-recipe/4" and brief.get("harness_policy") != harness_policy.VERSION:
+        pins = {r["capability_version"]: r["portable_sha256"] for r in visible}
+        providers = {r["capability_version"]: v6_recipes.provider_pin(r) for r in visible}
+        if not module and harness_policy.enabled(brief):
+            from . import capability_views
+            run_row = conn.execute("SELECT inputs_json FROM runs WHERE run_id=?", (run_id,)).fetchone()
+            run_inputs = json.loads(run_row[0])["inputs"] if run_row else {}
+            for ref, opt in capability_views.active_options(conn, run_id, run_inputs).items():
+                pins.setdefault(ref, opt["digest"])
+                if ref not in providers and opt.get("provider"):
+                    providers[ref] = {"provider": opt["provider"], "provider_digest": opt.get("provider_digest")}
+        for card in v6_recipes.cards(conn):
+            if card.get("schema") == "gx.research-recipe/4" and brief.get("harness_policy") != harness_policy.VERSION:
+                continue
+            if "macro" in card and not harness_policy.enabled(brief):
+                continue
+            row = dict(card, category="workflow", purpose=card["title"])
+            if module:
+                # Sub-seats may discover shareable workspace recipes and suggest adoption to the Run Lead,
+                # without granting direct module-level recipe instantiation.
+                if not harness_policy.enabled(brief):
                     continue
-                if "macro" in card and not harness_policy.enabled(brief):
-                    continue
-                row = dict(card, category="workflow", purpose=card["title"])
-                matches = (all(pins.get(ref) == value for ref, value in card["method_pins"].items())
-                           and all(providers.get(ref) == value for ref, value in card.get("provider_pins", {}).items()))
-                if matches and "macro" in card:
-                    try:
-                        v6_macro_recipes.require_target(conn, run_id, card["macro"])
-                    except (ScopeDenied, VersionImmutable):
-                        matches = False
-                row["status"] = "available" if matches else "requires_method"
+                row["status"] = "shareable_suggest_lead"
+                row["execution_granted"] = False
+                row["entry"] = "suggest_to_lead_for_gx_instantiate_recipe"
                 rows.append(row)
+                continue
+            matches = (
+                all(pins.get(ref) == value for ref, value in card["method_pins"].items())
+                and all(
+                    v6_recipes.provider_pin_matches(providers.get(ref), value)
+                    for ref, value in card.get("provider_pins", {}).items()
+                )
+            )
+            if matches and "macro" in card:
+                try:
+                    v6_macro_recipes.require_target(conn, run_id, card["macro"])
+                except (ScopeDenied, VersionImmutable):
+                    matches = False
+            row["status"] = "available" if matches else "requires_method"
+            rows.append(row)
     elif kind == "skill":
         if not module:
             for card in development.skills(conn, run_id):

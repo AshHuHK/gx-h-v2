@@ -295,6 +295,50 @@
     {
       "path": "org.gx.model-bindcraft/1.1.0",
       "sha256": "cac4121b1bd8d0cdf0fc19a0f92c162da5024e8277183c83d052ef76dfea0328"
+    },
+    {
+      "path": "org.gx.social-workflow-sources/1.0.0",
+      "sha256": "6b93e3dbca600cfc4096687f058438ec45c07996b8156d2f35d97d581e3af541"
+    },
+    {
+      "path": "org.gx.open-repo-sources/1.0.0",
+      "sha256": "a461326fa9dca481a01fdc6f62e199556bce86bb5dd3289f0e62d9ad4954337f"
+    },
+    {
+      "path": "org.gx.research-survey/1.1.0",
+      "sha256": "07c5bea3395e88864b3c46e937737ec57dc9fbd77667d267170d030aa81b34df"
+    },
+    {
+      "path": "org.gx.model-rfd4/1.2.0",
+      "sha256": "bc16810a29974ebd632b5f309f78c15a218d6ea3d178e59048d25cfb13cf1d94"
+    },
+    {
+      "path": "org.gx.macrocycle-rfpeptides/1.0.0",
+      "sha256": "74b628cedecb6f2002d01ea426170fb4beefe50d8f610c0f9f78d99c53b49e2d"
+    },
+    {
+      "path": "org.gx.seq-mpnn/1.1.0",
+      "sha256": "bd6d7efae3e27eb45b18577361122be76f8a2e238cdb28688243b62ce733b5a0"
+    },
+    {
+      "path": "org.gx.macrocycle-rosetta-bridge/1.0.0",
+      "sha256": "e1b697d4427a42e5f52127f4a9612fae8f1e89053dddd398470505922481f549"
+    },
+    {
+      "path": "org.gx.model-protenix/1.1.0",
+      "sha256": "6d0cdfeebfcdb222277bf5c351daafaa4a943c628b97f5d9f9b93b6484f2cd15"
+    },
+    {
+      "path": "org.gx.model-af3/1.1.0",
+      "sha256": "823dcdadd8fb053d7ba4eb76078490ec3fceadd24469c03eb996803c474bf23c"
+    },
+    {
+      "path": "org.gx.biophys-filter/1.2.0",
+      "sha256": "20954c387377bf6c15f75308f97720fe884ac40d5d351374fba87b87bb898b87"
+    },
+    {
+      "path": "org.gx.macrocycle-cofold-eval/1.3.0",
+      "sha256": "536cdbe26389cd5f4364c27d13c7f172f4ec2362481c86fc6ee7295d22996085"
     }
   ],
   "packages": [
@@ -386,7 +430,27 @@
       ],
       "org.gx.scholarly-sources@1.0.0": [
         "scholarly-search@1",
-        "scholarly-fetch@1"
+        "scholarly-fetch@1",
+        "social-source-intake@1"
+      ],
+      "org.gx.social-workflow-sources@1.0.0": [
+        "social-workflow-search@1"
+      ],
+      "org.gx.open-repo-sources@1.0.0": [
+        "github-source-readonly@1",
+        "zenodo-source-readonly@1"
+      ],
+      "org.gx.research-survey@1.1.0": [
+        "workflow-blueprint-read@1"
+      ],
+      "org.gx.scholarly-pages@1.1.0": [
+        "scholarly-page-search@2",
+        "scholarly-page-fetch@2"
+      ],
+      "org.gx.publication-discovery@1.1.0": [
+        "literature-query@2",
+        "literature-original@2",
+        "literature-page@2"
       ]
     },
     "public_databases": {
@@ -398,6 +462,13 @@
         "yeast-reaction-index@2",
         "yeast-uniprot-record@2",
         "yeast-enzyme-mcp@2"
+      ],
+      "org.gx.yeast-enzyme-archive@1.0.0": [
+        "yeast-archive-lookup@1",
+        "yeast-archive-compare@1"
+      ],
+      "org.gx.yeast-enzyme-archive@1.1.0": [
+        "yeast-archive-lookup@2"
       ]
     },
     "cpu_analysis": {
@@ -421,6 +492,20 @@
       ],
       "org.gx.polymer-record-qc@1.0.0": [
         "deposited-polymer-record-qc@1"
+      ],
+      "org.gx.natural-food-fold@1.0.0": [
+        "natural-food-fold@1"
+      ],
+      "org.gx.archival-fold-calibration@1.0.0": [
+        "mapped-structure-agreement@1"
+      ],
+      "org.gx.archival-molecule-qc@1.0.0": [
+        "archival-fab-coverage@1",
+        "archival-peptide-coverage@1"
+      ],
+      "org.gx.pcna-structure@1.0.0": [
+        "pcna-local-geometry@1",
+        "pcna-interface@1"
       ]
     },
     "macrocycle_design": {
@@ -429,6 +514,25 @@
       ],
       "org.gx.macrocycle-target-prep@1.2.0": [
         "macrocycle-target-prep@3"
+      ],
+      "org.gx.model-rfd4@1.2.0": [
+        "rfd4-macrocycle-design@1"
+      ],
+      "org.gx.macrocycle-rfpeptides@1.0.0": [
+        "rfpeptides-macrocycle-design@1"
+      ],
+      "org.gx.seq-mpnn@1.1.0": [
+        "mpnn-sequence-design@2"
+      ],
+      "org.gx.macrocycle-rosetta-bridge@1.0.0": [
+        "rosetta-macrocycle-bridge@1"
+      ],
+      "org.gx.model-protenix@1.1.0": [
+        "protenix-macrocycle-cofold-eval@1"
+      ],
+      "org.gx.model-af3@1.1.0": [
+        "af3-macrocycle-cofold-eval@1",
+        "af3-msa-template-search@2"
       ],
       "org.gx.macrocycle-boltzgen@1.2.1": [
         "macrocycle-boltzgen-generate@4"
@@ -462,6 +566,12 @@
       ],
       "org.gx.macrocycle-closure@1.0.0": [
         "macrocycle-closure-check@1"
+      ],
+      "org.gx.biophys-filter@1.2.0": [
+        "rosetta-interface-filter@2"
+      ],
+      "org.gx.macrocycle-cofold-eval@1.3.0": [
+        "macrocycle-boltz2-cofold-eval@5"
       ]
     },
     "enzyme_mining": {
@@ -477,9 +587,16 @@
       ]
     },
     "fold_orthogonal": {
+      "org.gx.model-af3@1.1.0": [
+        "af3-macrocycle-cofold-eval@1",
+        "af3-msa-template-search@2"
+      ],
       "org.gx.model-af3@1.0.0": [
         "af3-msa-template-search@1",
         "af3-fold@1"
+      ],
+      "org.gx.model-protenix@1.1.0": [
+        "protenix-macrocycle-cofold-eval@1"
       ],
       "org.gx.model-protenix@1.0.0": [
         "protenix-v2-fold@1",
@@ -526,8 +643,14 @@
       ]
     },
     "protein_design": {
+      "org.gx.model-rfd4@1.2.0": [
+        "rfd4-macrocycle-design@1"
+      ],
       "org.gx.model-rfd4@1.1.0": [
         "rfd4-binder-design@2"
+      ],
+      "org.gx.macrocycle-rfpeptides@1.0.0": [
+        "rfpeptides-macrocycle-design@1"
       ],
       "org.gx.model-apnovo@1.1.0": [
         "apnovo-motif-scaffold@2"
@@ -535,11 +658,20 @@
       "org.gx.model-bindcraft@1.1.0": [
         "bindcraft-binder-campaign@2"
       ],
+      "org.gx.seq-mpnn@1.1.0": [
+        "mpnn-sequence-design@2"
+      ],
       "org.gx.seq-mpnn@1.0.0": [
         "mpnn-sequence-design@1"
       ],
+      "org.gx.macrocycle-rosetta-bridge@1.0.0": [
+        "rosetta-macrocycle-bridge@1"
+      ],
       "org.gx.biophys-filter@1.0.0": [
         "rosetta-interface-filter@1"
+      ],
+      "org.gx.biophys-filter@1.2.0": [
+        "rosetta-interface-filter@2"
       ]
     }
   },

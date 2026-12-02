@@ -79,6 +79,9 @@ class Prepared:
     observed_close_prompt: bool | None = None
     quantity_progress: tuple | None = None
     governing_adoptions: tuple = ()
+    pending_selections: object | None = None
+    env_notices: tuple = ()
+    requested_named_slots: tuple = ()
 
 
 def authority(conn, *, run_id, task_id, lease_id, thread_id, turn_id):
@@ -136,10 +139,11 @@ def _authority(conn, *, run_id, task_id, lease_id, thread_id, turn_id):
 
 
 def _visible(conn, task, lease_id, thread_id, turn_id, decision):
-    from . import v6_claims
+    from . import python_transform, v6_claims
     rid, tid, context = task["run_id"], task["task_id"], task["context_ref"]
     refs = set(json.loads(task["visible_refs_json"]))
     refs.update(v6_claims.evaluation_refs(conn, rid, tid, lease_id, thread_id, turn_id))
+    refs.update(python_transform.scope_refs(conn, rid, task["scope"]))
     claim_refs = {ref for op in decision["ops"] for ref in op.get("claim_refs", [])}
     adopt_items = decision.get("adopt_governing_versions") or ()
     adopt_refs = {
@@ -150,6 +154,7 @@ def _visible(conn, task, lease_id, thread_id, turn_id, decision):
     cited = set(decision["evidence_refs"]) | claim_refs | adopt_refs
     staged = set(v6_claims.staged_refs(conn, rid, tid, lease_id, context, cited))
     denied = cited - refs - staged
+    scoped_citations = set()
     if denied:
         from . import v62_sources
         # Evidence-tool records and exact method cards are citeable only as decision references.
@@ -176,18 +181,29 @@ def _visible(conn, task, lease_id, thread_id, turn_id, decision):
                     raise ScopeDenied("The decision cites evidence outside its frozen context and scoped tool receipts. "
                                       "Use a visible claim revision or a claim staged by this task.",
                                       details={"field": f"ops[{op_index}].claim_refs[{index}]"})
+    if scoped_citations:
+        refs.update(scoped_citations)
+    watch_refs = {
+        w.get("subject_ref")
+        for w in decision.get("reconsider_when", ())
+        if isinstance(w, dict) and isinstance(w.get("subject_ref"), str)
+    } - refs
+    if watch_refs:
+        from . import v62_sources
+        refs.update(v62_sources.decision_citations(conn, task, lease_id, thread_id, turn_id, watch_refs))
     for ref in claim_refs - staged:
         if not v6_claims.read_revision(conn, rid, ref):
             raise SchemaInvalid("A close_run claim reference must identify an adopted or staged claim")
     return refs
 
 
-def _prepare_governing_adoptions(conn, *, run_id, task, module, decision, aliases):
-    """Validate and resolve explicit governing version adoptions, rejecting conflicting active versions fail-closed."""
-    from . import seat_routing
+def _prepare_governing_adoptions(conn, *, run_id, task, module, decision, aliases, ops=None):
+    """Validate and resolve explicit governing version adoptions + auto-record first conflict-free use."""
+    from . import pi_method_scope, seat_routing
 
     items = decision.get("adopt_governing_versions") or ()
-    if not items:
+    auto_enabled = bool(ops) and pi_method_scope.is_working_plan_policy(conn, run_id)
+    if not items and not auto_enabled:
         return ()
     if module is not None:
         default_branch = seat_routing.normalize_branch_id(module["branch_id"])
@@ -309,10 +325,55 @@ def _prepare_governing_adoptions(conn, *, run_id, task, module, decision, aliase
             "artifact_role": role,
             "artifact_ref": artifact_ref,
             "artifact_sha256": sha256,
+            "adoption_mode": "explicit",
         }
         if embedded_criteria:
             entry["embedded_in_target_spec"] = True
         seen_by_key[key] = entry
+
+    # Auto-record first conflict-free governing spec version on actual add_node use.
+    # Never silently overwrite an already-frozen different governing version on that branch.
+    if auto_enabled:
+        candidates_by_key = {}
+        for item in ops or ():
+            spec = item.get("spec") if isinstance(item, dict) else None
+            if not isinstance(spec, dict) or spec.get("op") != "add_node":
+                continue
+            b_id = seat_routing.normalize_branch_id(spec.get("branch") or default_branch)
+            for ref in spec.get("inputs") or ():
+                if not isinstance(ref, str) or not ref.startswith("gxa_"):
+                    continue
+                role = seat_routing.classify_governing_artifact_role(conn, run_id, ref, assets=assets)
+                if role not in ("target_spec", "evaluation_criteria"):
+                    continue
+                art_row = conn.execute(
+                    "SELECT sha256 FROM artifacts WHERE artifact_ref=? AND (run_id=? OR run_id IS NULL)",
+                    (ref, run_id),
+                ).fetchone()
+                if not art_row or not art_row["sha256"]:
+                    continue
+                key = (b_id, role)
+                if key in seen_by_key:
+                    continue
+                candidates_by_key.setdefault(key, set()).add((ref, art_row["sha256"]))
+        for key, ref_shas in candidates_by_key.items():
+            if len(ref_shas) != 1:
+                continue  # Conflicting specs in same decision: require explicit Lead decision
+            b_id, role = key
+            existing = conn.execute(
+                "SELECT artifact_ref FROM p0_branch_adopted_versions WHERE run_id=? AND branch_id=? AND artifact_role=?",
+                (run_id, b_id, role),
+            ).fetchone() if seat_routing._has_table(conn, "p0_branch_adopted_versions") else None
+            if existing is not None:
+                continue  # Already frozen: changing a frozen governing version requires explicit Lead decision
+            ref, sha256 = next(iter(ref_shas))
+            seen_by_key[key] = {
+                "branch_id": b_id,
+                "artifact_role": role,
+                "artifact_ref": ref,
+                "artifact_sha256": sha256,
+                "adoption_mode": "auto_first_use",
+            }
 
     return tuple(seen_by_key.values())
 
@@ -363,6 +424,16 @@ def prepare(conn, *, run_id, task_id, lease_id, thread_id, turn_id, call_id, dec
         return saved
     root, task, goal, base, module = _authority(conn, run_id=run_id, task_id=task_id, lease_id=lease_id,
                                         thread_id=thread_id, turn_id=turn_id)
+    if module is not None:
+        m_grant = json.loads(module["grant_json"] or "{}")
+        if "gx_decide_revision" not in (m_grant.get("tools") or ()):
+            raise ScopeDenied(
+                "This module is read-only and has no authority to call gx_decide_revision or dispatch jobs",
+                details={
+                    "reason": "module_readonly_no_dispatch",
+                    "module_instance_id": module["module_instance_id"],
+                },
+            )
     observed_prompt = None
     snapshot = json.loads(task["snapshot_json"]) if task["scope"] == "run" else {}
     quantity_study = "pi_quantity_scope" in snapshot
@@ -376,12 +447,16 @@ def prepare(conn, *, run_id, task_id, lease_id, thread_id, turn_id, call_id, dec
     if task["scope"] == "run":
         from . import catalog_survey
         catalog_survey.required(conn, snapshot)
-    from . import v621_policy, v623_endpoint_use
+    from . import atomic_select, prerequisites, python_transform, v621_policy, v623_endpoint_use
     execution = v621_policy.science_execution(conn, run_id)
     science = v621_policy.live_science(conn, run_id)
     original_decision = decision
     inventory, selected = None, None
     metrics = {}
+    scope_info = None
+    has_xform = False
+    early_visible = set(json.loads(task["visible_refs_json"])) | set(python_transform.scope_refs(conn, run_id, task["scope"]))
+    named_inputs_map: dict[int, dict[str, str]] = {}
     if execution:
         from . import v624_operations, v62_native, v6_native
         wire = v62_native.evidence_tool(v6_native.DECIDE, v621_policy.VERSION)
@@ -389,7 +464,21 @@ def prepare(conn, *, run_id, task_id, lease_id, thread_id, turn_id, call_id, dec
         updated = harness_policy.active(conn, run_id)
         reinterpretation = snapshot.get("harness_policy") == harness_policy.VERSION
         if updated:
-            decision = v624_operations.draft_fields(decision)
+            from . import pi_method_scope
+            wp_policy = pi_method_scope.is_working_plan_policy(conn, run_id)
+            scope_info = atomic_select.authorized_scope(conn, run_id, goal, scope=task["scope"], module=module)
+            if module is not None:
+                has_xform = python_transform.TOOL_NAME in json.loads(module["grant_json"]).get("tools", ())
+            else:
+                has_xform = task["scope"] == "run"
+            decision = v624_operations.prepare_shorthand(
+                conn,
+                run_id,
+                decision,
+                scope_info=scope_info,
+                working_plan_policy=wp_policy,
+                named_inputs_out=named_inputs_map,
+            )
             from copy import deepcopy
             wire_body = (v6_routes.with_operations(wire_body, reinterpretation=reinterpretation)
                          if task["scope"] == "run" else deepcopy(wire_body))
@@ -406,15 +495,54 @@ def prepare(conn, *, run_id, task_id, lease_id, thread_id, turn_id, call_id, dec
                         and not decision.get("comparison_id")):
                     exc.message += (" For ordinary Run closure, omit top-level disposition and affected_scope. "
                                     "Keep stop_reason if it describes why the Run ended.")
+            if updated and scope_info is not None:
+                fixed_syntax = prerequisites.detect_field_spelling_fix(
+                    decision, exc, wire_body=wire_body, visible_refs=early_visible
+                )
+                if fixed_syntax is not None:
+                    exc.details["reason"] = "field_spelling_error"
+                    exc.details["valid_syntax"] = fixed_syntax
+                    exc.retryable = True
+                    exc.suggested_recovery = "Submit valid_syntax directly in gx_decide_revision."
+                    raise exc
+                # Inline payload attempts on an add_node with missing artifact inputs -> prerequisite receipt
+                if isinstance(decision, dict) and isinstance(decision.get("ops"), list):
+                    for op in decision["ops"]:
+                        if isinstance(op, dict) and op.get("op") == "add_node" and (
+                            set(op) & prerequisites._INLINE_DATA_FIELDS
+                        ):
+                            exc.details.setdefault("reason", "input_contract_mismatch")
+                            exc = prerequisites.enrich_and_record_miss(
+                                conn, run_id=run_id, task=task, goal_row=goal, module=module,
+                                decision=decision, error=exc, visible_refs=early_visible,
+                                scope_info=scope_info, has_python_transform=has_xform, actor=thread_id,
+                            )
+                            break
             raise
+        if updated and scope_info is not None and isinstance(decision, dict):
+            prerequisites.check_existing_block(
+                conn, run_id=run_id, task=task, goal_row=goal, module=module,
+                decision=decision, visible_refs=early_visible,
+                scope_info=scope_info, has_python_transform=has_xform,
+            )
         try:
-            decision, implicit = v624_operations.normalize(conn, task, goal, decision, module=module)
+            decision, implicit = v624_operations.normalize(
+                conn, task, goal, decision, module=module, scope_info=scope_info
+            )
         except ScopeDenied:
             # An earlier wire failure is already sufficient. Do not enumerate choices outside this actor's scope.
             if issues:
                 v624_operations.raise_choices(issues)
             raise
         except SchemaInvalid as exc:
+            if not issues and updated and scope_info is not None and exc.details.get("reason") == "selection_required":
+                if str(exc.details.get("field", "")).endswith(".inputs"):
+                    exc = prerequisites.enrich_and_record_miss(
+                        conn, run_id=run_id, task=task, goal_row=goal, module=module,
+                        decision=decision, error=exc, visible_refs=early_visible,
+                        scope_info=scope_info, has_python_transform=has_xform, actor=thread_id,
+                    )
+                    raise exc
             if issues is None or exc.details.get("reason") not in {"selection_required", "branch_selection_required"}:
                 if issues:
                     v624_operations.raise_choices(issues)
@@ -496,12 +624,71 @@ def prepare(conn, *, run_id, task_id, lease_id, thread_id, turn_id, call_id, dec
     caps = {op["capability"] for op in decision["ops"] if op["op"] == "add_node"}
     if any("@" not in cap for cap in caps):
         raise SchemaInvalid("A node requires a pinned capability id@version")
+    if harness_policy.active(conn, run_id) and caps:
+        from . import method_selection_guard
+        auth_caps = set(allowed)
+        if scope_info is not None:
+            auth_caps |= set(scope_info.get("eligible") or ())
+        method_selection_guard.enforce_decision_nodes(
+            conn,
+            run_id,
+            decision,
+            previous_graph=previous,
+            authorized_caps=auth_caps,
+        )
+    pending_selections = None
+    pending_bindings = None
+    if scope_info is not None and caps:
+        pending_selections = atomic_select.prepare_selections(
+            conn,
+            run_id=run_id,
+            goal_row=goal,
+            scope=task["scope"],
+            module=module,
+            requested_caps=caps,
+            scope_info=scope_info,
+        )
+        if pending_selections is not None:
+            pending_bindings = pending_selections.preview_bindings
+            allowed = set(allowed) | set(pending_bindings)
     cap_pins = _capability_pins(conn, caps)
     module_jobs = [] if module is not None else None
-    graph, ops, aliases, watches = v6_graph.compile_graph(conn, request, previous, refs,
-                                                         allowed, module=module, module_jobs=module_jobs)
+    try:
+        graph, ops, aliases, watches = v6_graph.compile_graph(
+            conn,
+            request,
+            previous,
+            refs,
+            allowed,
+            module=module,
+            module_jobs=module_jobs,
+            pending_bindings=pending_bindings,
+        )
+    except SchemaInvalid as exc:
+        if scope_info is not None:
+            if prerequisites.is_prerequisite_error(exc):
+                exc = prerequisites.enrich_and_record_miss(
+                    conn,
+                    run_id=run_id,
+                    task=task,
+                    goal_row=goal,
+                    module=module,
+                    decision=decision,
+                    error=exc,
+                    visible_refs=refs,
+                    scope_info=scope_info,
+                    has_python_transform=has_xform,
+                    actor=thread_id,
+                    pending_bindings=pending_bindings,
+                )
+            else:
+                exc = prerequisites.attach_non_prerequisite_syntax(decision, exc, scope_info)
+        raise exc
     governing_adoptions = _prepare_governing_adoptions(
-        conn, run_id=run_id, task=task, module=module, decision=decision, aliases=aliases
+        conn, run_id=run_id, task=task, module=module, decision=decision, aliases=aliases, ops=ops
+    )
+    env_notices = _probe_node_environments(
+        conn, run_id, ops, pending_bindings=pending_bindings, visible_refs=refs
     )
     costs = v62_graph.job_demand(conn, run_id, module_jobs) if module_jobs else {}
     dependencies = v62_graph.dependency_pins(conn, run_id, ops) if module is not None else {}
@@ -529,9 +716,144 @@ def prepare(conn, *, run_id, task_id, lease_id, thread_id, turn_id, call_id, dec
     if quantity_study and observed_prompt is False:
         from . import pi_quantities
         quantity_progress = pi_quantities.prepare(conn, task, metrics)
+    requested_named_slots = []
+    if named_inputs_map:
+        # Match by capability + resolved inputs list so implicit open_branch insertion in normalize()
+        # never shifts source_index off by one.
+        unmatched_entries = list(named_inputs_map.items())
+        for item in ops:
+            spec = item["spec"]
+            if spec["op"] != "add_node":
+                continue
+            spec_cap = spec["capability"]
+            spec_cap_base = spec_cap.rpartition("@")[0]
+            spec_inputs = list(spec.get("inputs") or ())
+            matched_pos = None
+            for pos, (src_idx, orig_map) in enumerate(unmatched_entries):
+                resolved_vals = [aliases.get(v, v) for v in orig_map.values()]
+                if all(rv in spec_inputs for rv in resolved_vals):
+                    # Prefer exact source_index match when available, otherwise first inputs-subset match
+                    matched_pos = pos
+                    if src_idx == item["source_index"]:
+                        break
+            if matched_pos is not None:
+                _, orig_map = unmatched_entries.pop(matched_pos)
+                resolved_map = {role: aliases.get(ref, ref) for role, ref in orig_map.items()}
+                requested_named_slots.append((spec["node"], spec_cap, resolved_map))
     return Prepared(request, thread_id, turn_id, call_id, manifest, ids.canonical_json(graph), result, ops,
                     aliases, watches, funding, terms, config_pin, cap_pins, costs, dependencies, inventory,
-                    comparison, selected, observed_prompt, quantity_progress, governing_adoptions)
+                    comparison, selected, observed_prompt, quantity_progress, governing_adoptions,
+                    pending_selections, env_notices, tuple(requested_named_slots))
+
+
+def _probe_node_environments(conn, run_id, ops, *, pending_bindings=None, visible_refs=()):
+    """Lazily probe & register declared environments for add_node ops and collect 3-part missing notices."""
+    if conn.in_transaction or not harness_policy.active(conn, run_id):
+        return ()
+    from ..capabilities import environments, manifest as cap_manifest, registry, science_sites
+    import os
+
+    add_nodes = [item["spec"] for item in ops if item["spec"]["op"] == "add_node"]
+    if not add_nodes:
+        return ()
+
+    probed_envs = set()
+    node_methods = []
+    for spec in add_nodes:
+        cap = spec["capability"]
+        method = None
+        if pending_bindings and cap in pending_bindings:
+            method = pending_bindings[cap].get("manifest")
+        if method is None:
+            try:
+                method = registry.candidate(conn, cap)["manifest"]
+            except Exception:
+                method = None
+        if not isinstance(method, dict):
+            continue
+        env_id = method.get("env_id")
+        if env_id and env_id not in probed_envs:
+            probed_envs.add(env_id)
+            science_sites.ensure_registered(conn, env_id, actor="gx-env-auto")
+        node_methods.append((spec, method))
+
+    if not node_methods:
+        return ()
+
+    ready_nodes = []
+    missing_items = []
+    for spec, method in node_methods:
+        cap = spec["capability"]
+        env_id = method.get("env_id")
+        view = environments.readiness_view(conn, env_id) if env_id else {"ready": True}
+        env_ok = bool(view.get("ready")) or env_id == "control-plane-python"
+        env_obj = None
+        if view.get("registered"):
+            try:
+                env_obj = environments.view(conn, env_id)
+            except Exception:
+                env_obj = None
+        missing_weights = []
+        for w in method.get("weights") or ():
+            tmpl = w.get("path") if isinstance(w, dict) else w
+            if not tmpl:
+                continue
+            try:
+                path = cap_manifest.resolve_path(tmpl, env=env_obj)
+                if not path.is_file() or not os.access(path, os.R_OK):
+                    missing_weights.append(str(tmpl))
+            except Exception:
+                missing_weights.append(str(tmpl))
+        missing_data = []
+        for tmpl in method.get("required_data") or ():
+            try:
+                path = cap_manifest.resolve_path(tmpl, env=env_obj)
+                if not os.access(path, os.R_OK | (os.X_OK if path.is_dir() else 0)):
+                    missing_data.append(str(tmpl))
+            except Exception:
+                missing_data.append(str(tmpl))
+        if env_ok and not missing_weights and not missing_data:
+            ready_nodes.append({"node": spec["node"], "capability": cap, "env_id": env_id})
+        else:
+            reasons = list(view.get("probe_reasons") or view.get("reasons") or ())
+            if not env_ok and not reasons:
+                reasons = [f"environment {env_id!r} is not ready"]
+            missing_items.append((spec, cap, env_id, view, reasons, missing_weights, missing_data))
+
+    if not missing_items:
+        return ()
+
+    ready_envs = [
+        r[0]
+        for r in conn.execute("SELECT env_id FROM environments WHERE status='HEALTHY' ORDER BY env_id").fetchall()
+    ]
+    notices = []
+    for spec, cap, env_id, view, reasons, missing_weights, missing_data in missing_items:
+        notices.append(
+            {
+                "node": spec["node"],
+                "capability": cap,
+                "missing": {
+                    "env_id": env_id,
+                    "env_status": view.get("status") or "UNREGISTERED",
+                    "reasons": reasons,
+                    "missing_weights": missing_weights,
+                    "missing_data": missing_data,
+                },
+                "available_now": {
+                    "ready_envs": ready_envs,
+                    "ready_sibling_nodes": ready_nodes,
+                    "visible_materials_count": len(visible_refs),
+                },
+                "recovery_entry": (
+                    "Only this dependent node will pause until its environment/assets are ready; "
+                    "ready sibling nodes and other branches continue unaffected. Choose another "
+                    "authorized ready method via add_node, or ask the operator to repair/register "
+                    f"env {env_id!r} via `gx-p0 science-env register`."
+                ),
+            }
+        )
+    return tuple(notices)
 
 
 def _revoke(conn, run_id, where, key):
@@ -949,13 +1271,81 @@ def commit(conn, plan):
             raise StaleRevision("The approved materials, scope or decision premises changed")
         v6_routes.recheck_bindings(conn, request, plan.resolved_ops)
         _check_bans(conn, run_id, plan.resolved_ops)
+        closeout_evidence_record = None
         if close_context is not None:
-            from . import research_closeout
+            from . import pi_method_scope, research_closeout
+            wp_close = pi_method_scope.is_working_plan_policy(conn, run_id)
             if harness_policy.active(conn, run_id) and (fact := research_closeout.maybe_prompt(
                     conn, task, decision, already_observed=plan.observed_close_prompt, quantity_progress=plan.quantity_progress)):
                 return fact
+            if wp_close:
+                # Non-blocking close: attach factual evidence classification directly to receipt without
+                # intercepting close_run or forcing an extra mandatory review turn.
+                node_rows = conn.execute(
+                    "SELECT node_id, status, job_id, json_extract(spec_json,'$.capability') AS cap "
+                    "FROM v6_nodes WHERE run_id=? ORDER BY rowid",
+                    (run_id,),
+                ).fetchall()
+                executed_jobs = [r for r in node_rows if r["job_id"] is not None]
+                succeeded_jobs = [r for r in executed_jobs if r["status"] in ("SUCCEEDED", "REUSED")]
+                failed_jobs = [r for r in executed_jobs if r["status"] == "FAILED"]
+                unexecuted_scheduled = [
+                    {"node_id": r["node_id"], "capability": r["cap"], "status": r["status"]}
+                    for r in node_rows
+                    if r["job_id"] is None and r["status"] in ("PENDING", "FAILED", "CANCEL_REQUESTED", "CANCELLED")
+                ]
+                stop_reason = decision.get("stop_reason") or close_context.get("stop_reason")
+                if unexecuted_scheduled and not succeeded_jobs:
+                    term_class = "scheduled_compute_unexecuted"
+                elif stop_reason in ("INSUFFICIENT_DATA", "UNREAD_EVIDENCE"):
+                    term_class = "insufficient_evidence"
+                elif executed_jobs and not succeeded_jobs:
+                    term_class = "executed_negative"
+                elif stop_reason == "SCIENTIFIC_COMPLETION" and not executed_jobs:
+                    term_class = "insufficient_evidence"
+                else:
+                    term_class = "executed_supported"
+                closeout_evidence_record = {
+                    "terminal_evidence_class": term_class,
+                    "stop_reason": stop_reason,
+                    "executed_jobs_count": len(executed_jobs),
+                    "succeeded_jobs_count": len(succeeded_jobs),
+                    "failed_jobs_count": len(failed_jobs),
+                    "unexecuted_scheduled_nodes": unexecuted_scheduled[:10],
+                    "non_blocking_close": True,
+                }
         decision_ref, = delivery.register_manifest(ArtifactService(conn), plan.manifest, actor=plan.thread_id)
-        from . import v62_rounds
+        atomic_selected = None
+        if plan.pending_selections is not None:
+            from . import atomic_select
+            atomic_selected = atomic_select.commit_selections(
+                conn,
+                run_id=run_id,
+                goal_row=goal,
+                module=module,
+                pending=plan.pending_selections,
+                actor=plan.thread_id,
+                decision_ref=decision_ref,
+            )
+            if atomic_selected["module_events"]:
+                graph_doc = json.loads(plan.graph_json)
+                resolved_ops = []
+                for item in plan.resolved_ops:
+                    spec = dict(item["spec"])
+                    if spec["op"] == "add_node" and spec["capability"] in atomic_selected["module_events"]:
+                        ev = atomic_selected["module_events"][spec["capability"]]
+                        spec["module_method_event"] = ev
+                        if spec["node"] in graph_doc.get("nodes", {}):
+                            graph_doc["nodes"][spec["node"]]["module_method_event"] = ev
+                    resolved_ops.append({**item, "spec": spec})
+                new_graph_json = ids.canonical_json(graph_doc)
+                new_result_head = (
+                    dict(version=graph_doc["version"], sha256=ids.sha256_of_obj(graph_doc))
+                    if request["decision"]["mode"] == "amend"
+                    else plan.result_head
+                )
+                plan = replace(plan, graph_json=new_graph_json, result_head=new_result_head, resolved_ops=resolved_ops)
+        from . import prerequisites, v62_rounds
         convergence = v62_rounds.adopt(conn, request, decision_ref, task)
         claims = v6_claims.adopt(conn, run_id, task_id, lease_id, request["context_ref"],
                                  decision_ref, request["decision"])
@@ -967,8 +1357,15 @@ def commit(conn, plan):
                 (run_id, result["version"], result["sha256"], base["sha256"] if base else None,
                  plan.graph_json, decision_ref))
             dispatches = _apply_ops(conn, plan, decision_ref, module, decision_facts)
+            if plan.requested_named_slots:
+                from . import fault_triage
+                for n_id, n_cap, n_map in plan.requested_named_slots:
+                    fault_triage.record_requested_slots(conn, run_id, n_id, n_cap, n_map)
             checkpoint = store.save_checkpoint(conn, run_id=run_id, workflow_id=INSTANCE,
                 workflow_version=str(result["version"]), node="decision", state=dict(head=result, decision_ref=decision_ref))
+            admitted_caps = {item["spec"]["capability"] for item in plan.resolved_ops if item["spec"]["op"] == "add_node"}
+            if admitted_caps:
+                prerequisites.clear_resolved_for_caps(conn, run_id=run_id, capabilities=admitted_caps)
         if request["decision"].get("approve_nodes"):
             from . import v62_evidence
             v62_evidence.record_approvals(conn, request, decision_ref)
@@ -990,6 +1387,8 @@ def commit(conn, plan):
             receipt["report_presentation"] = report_preference
         if close_context is not None:
             receipt["close_context"] = close_context
+        if closeout_evidence_record is not None:
+            receipt["closeout_evidence_record"] = closeout_evidence_record
         if convergence is not None:
             receipt["convergence"] = convergence
         if "module_instance_id" in request:
@@ -1014,6 +1413,16 @@ def commit(conn, plan):
                                                  receipt["event_id"], registered=plan.comparison_registration))
         if plan.governing_adoptions:
             receipt["adopted_governing_versions"] = [dict(entry) for entry in plan.governing_adoptions]
+        if atomic_selected and atomic_selected.get("selected"):
+            receipt["atomic_selections"] = list(atomic_selected["selected"])
+        if plan.env_notices:
+            receipt["environment_missing_notices"] = [dict(n) for n in plan.env_notices]
+        admitted_caps = {item["spec"]["capability"] for item in plan.resolved_ops if item["spec"]["op"] == "add_node"}
+        if admitted_caps:
+            from . import pi_method_scope
+            advisories = pi_method_scope.advisory_for_capabilities(conn, run_id, admitted_caps)
+            if advisories:
+                receipt["working_plan_advisory"] = advisories
         conn.execute("""INSERT INTO v6_decisions(decision_ref,run_id,task_id,context_ref,lease_id,thread_id,
             turn_id,call_id,request_json,receipt_json) VALUES(?,?,?,?,?,?,?,?,?,?)""",
             (decision_ref, run_id, task_id, task["context_ref"], lease_id, plan.thread_id, plan.turn_id,

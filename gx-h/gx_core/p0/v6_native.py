@@ -94,19 +94,28 @@ COMPACT_INSTRUCTIONS = (
 
 _RESEARCH_INSTRUCTIONS = (
     "You lead this research. The PI sets the question, constraints and explicit commitments. "
-    "Choose how to decompose the question, what existing evidence can settle, what to investigate, "
-    "and when each route is ready to advance. Parallel researchers may exchange findings directly. "
-    "Choose the people and methods the question warrants. Revisit a local decision when its premise changes. "
-    "The catalog offers resources; inspect selected entries and re-search as the question warrants. "
+    "Choose freely how to decompose the question, whether to read papers/codebases first or launch ready "
+    "computations immediately (or in parallel), and when each route is ready to advance. Parallel researchers "
+    "may exchange findings directly. Choose the people and methods the question warrants. Revisit a local "
+    "decision when its premise changes. The brief's capability_summary shows scoped counts and top ready entries "
+    "for brevity (folding never restricts dispatch); inspect gx_query_catalog whenever you want full details, "
+    "Playbooks (knowledge_only), or saved Recipes (gx_instantiate_recipe). "
     "Use the available native tools to record your decisions. A research intent can name an open question "
     "before a method is chosen. For a computation identify the scientific question, method, inputs when "
-    "ambiguous and output-affecting settings. GX tracks dependencies, funds, results and wake conditions. "
-    "For an established method or recipe, bind this study's own inputs and judge its outputs anew. "
-    "Read released researcher statements and consequential originals. Distinguish published observations, "
+    "ambiguous and output-affecting settings. Unambiguous authorized capabilities in add_node bind atomically "
+    "in a single step without calling gx_query_catalog first, and fund CPU or GPU jobs directly from the Run "
+    "root pool's unallocated headroom without a separate open_branch or gx_select_capability turn. Omit mode "
+    "and reconsider_when for default wakes (when waiting with ops=[], omit mode or set mode=resolve). Use "
+    "gx_python_transform whenever a method requires a structured input derived from visible materials; its "
+    "returned artifact_ref is immediately usable in the same turn. GX tracks dependencies, funds, results and "
+    "wake conditions. For an established method or recipe, bind this study's own inputs and judge its outputs "
+    "anew. Read released researcher statements and consequential originals. Distinguish published observations, "
     "predictions, interpretations and technical failures. Repeated references to one sample remain one sample. "
     "Where independent testing matters, register the endpoint and criterion before revealing new material. "
     "{decision_guidance} "
     "Use metric_refs when acting on delivered measurements. Formal claims can be staged separately. "
+    "If a round yields negative results, you may either open a new branch with a revised TargetSpec (keeping "
+    "prior branch results under their original spec) or close with an evidence-backed negative conclusion. "
     "You can leave uncertainty explicit and close. If GX returns a field or scope error, correct the "
     "same request on the current brief. Only an accepted decision changes the research graph."
 )
@@ -176,6 +185,9 @@ def _legacy_goal_tools(version=None):
 
 
 def callback_for(name, *, conn=None, run_id=None):
+    from . import module_guidance, python_transform
+    if name in (python_transform.TOOL_NAME, module_guidance.REQUEST_TOOL, module_guidance.REPLY_TOOL):
+        return call
     handler = registry.native_goal_handler_for(DECIDE if name == CLOSE else name)
     if handler:
         return handler
@@ -239,22 +251,30 @@ def _open_tool_with_seat(spec):
             "minLength": 1,
             "description": (
                 "Optional seat category: omit to let GX route automatically by capability, or set "
-                "'compute_design' for molecular/macrocycle backbone generation, sequence design, Stage-1 "
-                "filtering, co-folding, or GPU workflows; 'science_analysis' for literature, structure biology "
-                "(including deposited structure QC and CPU coordinate crosswalk / TargetSpec preparation via "
-                "macrocycle-target-prep@2), or hypothesis analysis; 'evidence_audit' for independent numerical/QC "
-                "verification."
+                "'compute_design' for compute/GPU design, generation, filtering, or simulation workflows; "
+                "'science_analysis' for literature, structural/domain analysis, input specification preparation, "
+                "or hypothesis analysis; 'evidence_audit' for independent numerical/QC verification."
             ),
         }
     if "sub_budget" in props and isinstance(props["sub_budget"], dict):
         base_desc = props["sub_budget"].get("description", "").strip()
         hint = (
-            "Include positive api_calls, worker_tasks, job_submissions, and cpu_seconds for any module that runs "
-            "jobs (plus gpu_jobs and gpu_minutes when granting GPU methods such as macrocycle-boltzgen-generate@2 "
-            "or macrocycle-boltz2-cofold-eval@2); omitted budget lines block job execution."
+            "Set explicit api_calls and worker_tasks; compute lines (gpu_jobs, gpu_minutes, cpu_seconds, "
+            "job_submissions) may be omitted to reserve on-demand from the Run root pool's unallocated headroom, "
+            "or set explicitly as hard caps (explicit 0 remains a hard prohibition). Put non-binding estimates in "
+            "budget_estimates."
         )
         if hint not in base_desc:
             props["sub_budget"]["description"] = f"{base_desc} {hint}".strip()
+    if "budget_estimates" not in props:
+        props["budget_estimates"] = {
+            "type": "object",
+            "additionalProperties": {"type": "number", "minimum": 0},
+            "description": (
+                "Optional non-binding resource usage estimates for planning visibility; unlike sub_budget, "
+                "estimates do not act as hard caps."
+            ),
+        }
     return updated
 
 
@@ -352,7 +372,10 @@ def tool_specs(read_tools, brief=None, *, conn=None, run_id=None):
             catalog.append(_instantiate_tool(brief))
 
     if harness_policy.enabled(brief):
+        from . import python_transform
         catalog.append(contracts.native_goal_tool_spec(research_closeout.LINK))
+        if (brief or {}).get("scope", "run") == "run":
+            catalog.append(python_transform.tool_spec())
     return catalog
 
 
@@ -524,7 +547,8 @@ def _call(roots, p, original=None):
     receipt = roots.conn.execute("SELECT * FROM p0_root_calls WHERE thread_id=? AND call_id=?",
                                  (thread, call_id)).fetchone()
     request_sha = ids.sha256_of_obj([tool, args])
-    if receipt and tool in (research_closeout.LINK, *REVISION_TOOLS, DELEGATE, v62_native.OPEN, v62_native.REPORT, v62_native.CANCEL):
+    from . import module_guidance
+    if receipt and tool in (research_closeout.LINK, *REVISION_TOOLS, DELEGATE, v62_native.OPEN, v62_native.REPORT, v62_native.CANCEL, module_guidance.REQUEST_TOOL, module_guidance.REPLY_TOOL):
         return saved_result(receipt, turn, request_sha)
     # Delegations and reports may be redelivered with a new call ID after
     # release. Their owners verify the original task, lease, thread, turn and
@@ -552,18 +576,21 @@ def _call(roots, p, original=None):
         # Only the decision owner sees the expansion. Receipts and replay keep the native name and arguments.
         tool, args = DECIDE, {"decision": _close_decision(args)}
     if tool in (v6_recipes.SAVE, v6_recipes.INSTANTIATE, v6_recipes.WATCH, v62_native.OPEN, v62_native.REPORT, v62_native.CANCEL, v62_native.QUERY, v62_native.PROPOSE_SKILL):
-        spec = (v62_native.evidence_tool(tool, brief(row).get("evidence_policy"))
-                if tool == v62_native.REPORT else contracts.native_goal_tool_spec(tool))
-        if tool == v62_native.QUERY and {"pi_method_scope", "pi_quantities"}.intersection(args):
-            if brief(row).get("scope") != "run":
-                raise ScopeDenied("Only the Run Lead interprets the PI method scope")
-            spec = v62_native.query_tool(brief(row))
-        if tool == v62_native.OPEN:
-            spec = _open_tool_with_seat(v62_native.open_tool(brief(row)))
+        packet_for_spec = brief(row)
+        if tool == v62_native.REPORT:
+            spec = v62_native.report_tool(packet_for_spec)
+        elif tool == v62_native.QUERY:
+            if {"pi_method_scope", "pi_quantities", "working_plan"}.intersection(args) and packet_for_spec.get("scope") != "run":
+                raise ScopeDenied("Only the Run Lead may update working_plan or interpret PI method scope")
+            spec = v62_native.query_tool(packet_for_spec)
+        elif tool == v62_native.OPEN:
+            spec = _open_tool_with_seat(v62_native.open_tool(packet_for_spec))
         elif tool == v6_recipes.INSTANTIATE:
-            spec = _instantiate_tool(brief(row))
+            spec = _instantiate_tool(packet_for_spec)
         elif tool == v6_recipes.SAVE:
-            spec = _save_recipe_tool(brief(row))
+            spec = _save_recipe_tool(packet_for_spec)
+        else:
+            spec = contracts.native_goal_tool_spec(tool)
         failures = schema.validate(args, spec["inputSchema"])
         if failures:
             details = {"category": "module_report_structure"} if tool == v62_native.REPORT else {}
@@ -600,6 +627,18 @@ def _call(roots, p, original=None):
                 authority=lambda: v6_claims.active_context(roots.conn, roots.run_id, row["task_id"], row["lease_id"],
                     roots.conn.execute("SELECT context_ref FROM v6_decision_tasks WHERE task_id=?",
                                        (row["task_id"],)).fetchone()[0], thread, turn))
+            if args.get("action") == "enable" and not roots.conn.in_transaction:
+                try:
+                    from ..capabilities import registry as cap_registry, science_sites
+                    m_env = cap_registry.candidate(roots.conn, args["method"])["manifest"].get("env_id")
+                    if m_env:
+                        science_sites.ensure_registered(roots.conn, m_env, actor="gx-env-auto")
+                except Exception:
+                    pass
+            if args["action"] == "enable":
+                from . import pi_method_scope
+                if advisories := pi_method_scope.advisory_for_capabilities(roots.conn, roots.run_id, [args["method"]]):
+                    answer = {**answer, "working_plan_advisory": advisories}
     elif tool == DECIDE:
         try:
             prepared = v6_decisions.prepare(roots.conn, **identity, decision=args["decision"])
@@ -642,11 +681,15 @@ def _call(roots, p, original=None):
         nomination = research_closeout.prepare_nomination(roots.conn, task, args)
     elif tool == DELEGATE:
         prepared = v6_delegation.prepare(roots.conn, **identity, payload=args)
+    elif tool == "gx_python_transform":
+        from . import python_transform
+        prepared = python_transform.prepare(roots.conn, **identity, args=args)
     elif tool == STAGE:
         task = roots.conn.execute("SELECT context_ref FROM v6_decision_tasks WHERE task_id=?", (row["task_id"],)).fetchone()
         answer = v6_claims.stage(roots.conn, **identity, context_ref=task[0], payload=args,
                                  allowed_refs=task_refs(roots.conn, row))
-    elif tool not in (v62_native.CANCEL, v62_native.QUERY, v62_native.PROPOSE_SKILL, "gx_select_capability") and tool not in v62_native.SOURCE_TOOLS:
+    elif tool not in (v62_native.CANCEL, v62_native.QUERY, v62_native.PROPOSE_SKILL, "gx_select_capability",
+                      module_guidance.REQUEST_TOOL, module_guidance.REPLY_TOOL) and tool not in v62_native.SOURCE_TOOLS:
         task = roots.conn.execute("SELECT context_ref FROM v6_decision_tasks WHERE task_id=?", (row["task_id"],)).fetchone()
         answer = v6_method_context.call_tool(roots.conn, tool, args, context_ref=task[0], **identity)
 
@@ -712,19 +755,28 @@ def _call(roots, p, original=None):
                         "JOIN v6_decision_tasks t USING(context_ref) WHERE t.task_id=?", (row["task_id"],)).fetchone()
                     packet["catalog_discovery"] = json.loads(snapshot)["catalog_discovery"]
                 from . import pi_method_scope
+                wp_policy = pi_method_scope.is_working_plan_policy(roots.conn, roots.run_id)
                 interpret = "pi_method_scope" in args
+                has_wp = "working_plan" in args
                 overview = args.get("kind", "all") == "all" and not args.get("offset") and not args.get("reference")
-                if (overview and not interpret and packet.get("pi_method_scope", {}).get("status") == "pending"
-                        and pi_method_scope.description(roots.conn, roots.run_id)["status"] == "pending"):
-                    raise SchemaInvalid("Include pi_method_scope in the opening overview. Read the PI's Goal, quote "
-                                        "its method clauses, or use [] when it places no method conditions.",
-                                        details={"reason": "PI_METHOD_INTERPRETATION_REQUIRED"})
-                if interpret:
-                    if not overview:
-                        raise SchemaInvalid("Interpret PI method scope in the opening overview (kind=all)")
-                    v6_decisions.authority(roots.conn, **{k: v for k, v in identity.items() if k != "call_id"})
-                    pi_method_scope.record(roots.conn, packet, args["pi_method_scope"], identity)
-                    args = {k: v for k, v in args.items() if k != "pi_method_scope"}
+                if wp_policy:
+                    if has_wp or interpret:
+                        v6_decisions.authority(roots.conn, **{k: v for k, v in identity.items() if k != "call_id"})
+                        wp_items = list(args.get("working_plan") or []) + list(args.get("pi_method_scope") or [])
+                        pi_method_scope.update_working_plan(roots.conn, packet, wp_items, identity)
+                        args = {k: v for k, v in args.items() if k not in ("working_plan", "pi_method_scope")}
+                else:
+                    if (overview and not interpret and packet.get("pi_method_scope", {}).get("status") == "pending"
+                            and pi_method_scope.description(roots.conn, roots.run_id)["status"] == "pending"):
+                        raise SchemaInvalid("Include pi_method_scope in the opening overview. Read the PI's Goal, quote "
+                                            "its method clauses, or use [] when it places no method conditions.",
+                                            details={"reason": "PI_METHOD_INTERPRETATION_REQUIRED"})
+                    if interpret:
+                        if not overview:
+                            raise SchemaInvalid("Interpret PI method scope in the opening overview (kind=all)")
+                        v6_decisions.authority(roots.conn, **{k: v for k, v in identity.items() if k != "call_id"})
+                        pi_method_scope.record(roots.conn, packet, args["pi_method_scope"], identity)
+                        args = {k: v for k, v in args.items() if k != "pi_method_scope"}
                 quantity_scope = None
                 if "pi_quantities" in args or (overview and packet.get("pi_quantity_scope", {}).get("status") == "pending"):
                     if not overview or packet.get("scope") != "run":
@@ -737,6 +789,8 @@ def _call(roots, p, original=None):
                     result = v62_catalog.query(roots.conn, roots.run_id, packet, arguments)
                     if packet.get("pi_method_scope") and packet.get("scope") == "run":
                         result["pi_method_scope"] = pi_method_scope.description(roots.conn, roots.run_id)
+                        if wp_policy:
+                            result["working_plan"] = pi_method_scope.current_working_plan(roots.conn, roots.run_id)
                     return result
                 answer = (v62_native.perform_read(roots, row, p, packet, query)
                           if v62_native.module_scope(packet) else
@@ -757,6 +811,17 @@ def _call(roots, p, original=None):
                 answer = v62_native.perform_source(roots, row, p)
             elif tool == DELEGATE:
                 answer = v6_delegation.commit(roots.conn, prepared)
+            elif tool == "gx_python_transform":
+                from . import python_transform
+                answer = python_transform.commit(roots.conn, prepared)
+                if answer.get("artifact_ref"):
+                    roots._allow_refs(row["root_key"], answer["artifact_ref"])
+            elif tool == module_guidance.REQUEST_TOOL:
+                answer = module_guidance.request_guidance(roots.conn, **identity, payload=args, root_row=row)
+                roots.queue_turn_pause(thread, turn)
+                answer["turn_paused"] = True
+            elif tool == module_guidance.REPLY_TOOL:
+                answer = module_guidance.reply_module(roots.conn, **identity, payload=args)
             elif tool != STAGE and isinstance(answer, dict) and "evaluation_ref" in answer:
                 refs = v6_claims.evaluation_refs(roots.conn, row["run_id"], row["task_id"],
                                                  row["lease_id"], thread, turn)

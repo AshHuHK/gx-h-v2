@@ -1,0 +1,59 @@
+{
+  "manifest": {
+    "capability_id": "workflow-blueprint-read",
+    "version": "1",
+    "kind": "SCIENTIFIC_TOOL",
+    "env_id": "control-plane-python",
+    "entry": {
+      "argv_template": [
+        "{env.python}",
+        "-I",
+        "-B",
+        "{entry_script}",
+        "--blueprint",
+        "{data.0}",
+        "--out",
+        "{out.dir}"
+      ]
+    },
+    "method_card": {
+      "family": "workflow_blueprint_survey",
+      "objective": "Publish the verified WorkflowBlueprint/1 specification for RFD4 / RFpeptides / BoltzGen cyclic macrocycle design and multi-engine orthogonal refolding (Boltz-2 + Protenix v2 + AF3).",
+      "mechanism": "Use inputs=[] and parameters={}. Validates and publishes workflow_blueprint.json (gx.workflow_blueprint/1) grounded in RosettaCommons/RFD4-Proteina Issue #62 & PR #82, RosettaCommons/RFdiffusion@rfpeptides, and PMC12643943.",
+      "estimator": "workflow_blueprint.json and blueprint-receipt.json report exact SHA-256 provenance, stage parameters, cyclization preservation invariants, and local GX plugin mappings.",
+      "training_data_lineage": "Curated from primary GitHub and Europe PMC snapshots; no trained model."
+    },
+    "source": {
+      "path": "{harness}/plugins/installed/org.gx.research-survey/1.1.0/methods/read_blueprint.py",
+      "sha256": "1e9c15967e2ceddc211cc1fc01fde8acebf15c331ffb26ac402ec40888d6d789"
+    },
+    "licence": "GX release source. Upstream repository and literature citations retain their respective licences.",
+    "licence_basis": "Read-only structured workflow blueprint compiled from public repositories and Open Access literature.",
+    "resources": {
+      "cpu_threads": 1,
+      "wall_seconds": 30
+    },
+    "weights": [],
+    "required_data": [
+      "{harness}/plugins/installed/org.gx.research-survey/1.1.0/workflow_blueprint.json"
+    ],
+    "outputs": [
+      {
+        "name": "workflow_blueprint.json",
+        "kind": "file:workflow_blueprint",
+        "nature": "analysis",
+        "required": true,
+        "media_type": "application/json"
+      },
+      {
+        "name": "blueprint-receipt.json",
+        "kind": "file:workflow_blueprint_receipt",
+        "nature": "analysis",
+        "required": true,
+        "media_type": "application/json"
+      }
+    ],
+    "limitations": "Target-agnostic workflow specification only; actual target numbering, forbidden zones, and anchor regions must be verified independently for each protein target."
+  },
+  "entry_script": "methods/read_blueprint.py"
+}

@@ -133,11 +133,12 @@ def module_instructions(brief):
         instructions.append("Inspect sources through gx_read_artifact. Use operation_key to reuse a completed inspection.")
     if QUERY in tools:
         if brief.get("harness_policy") == harness_policy.VERSION:
-            instructions.append("For a new method choice, first search your scoped catalog for a reusable Skill, "
-                                "database, method or recipe. Inspect the exact inputs, outputs, limits and "
-                                "provider before adapting one. Cite the exact knowledge_only card's source_ref and "
-                                "identify missing outputs or reference_only resources in your report. Reuse "
-                                "applicable earlier results when the inputs and method are unchanged.")
+            instructions.append("You may inspect capability_summary or first search your scoped catalog with gx_query_catalog "
+                                "for reusable Skills/Playbooks, databases, methods, or shareable workspace recipes "
+                                "(which you may suggest to the Run Lead for gx_instantiate_recipe). Choose freely "
+                                "whether to read literature/codebases first or run ready methods directly. Cite exact "
+                                "knowledge_only card source_refs and identify missing outputs or reference_only "
+                                "resources in your report. Reuse applicable earlier results when inputs and method match.")
         if brief.get("catalog_access") == "public_methods":
             instructions.append("Use gx_query_catalog to survey public method cards. An exact method query returns a citeable source_ref.")
         else:
@@ -151,8 +152,18 @@ def module_instructions(brief):
     if "gx_decide_revision" in tools:
         wording = ("For a computation you choose, use" if "gx_select_capability" in tools else "Use")
         instructions.append(wording + " gx_decide_revision to add a bounded Job to your assigned branch "
-                            "using a listed capability and authorized inputs. A following decision "
-                            "can use the confirmed output.")
+                            "using an authorized capability and inputs (unambiguous eligible methods bind "
+                            "atomically without a separate selection turn). A following decision can use the confirmed output.")
+    if "gx_python_transform" in tools:
+        instructions.append("Use gx_python_transform when a method needs a structured input format derived from "
+                            "your visible materials; its returned artifact_ref is immediately usable in the same turn.")
+    if "gx_request_guidance" in tools:
+        instructions.append("Before submitting your final report, if you need direction, clarification, or additional "
+                            "materials from the Run Lead, call gx_request_guidance and end your turn; GX keeps this "
+                            "module OPEN and resumes this conversation with Lead's reply (multiple rounds supported).")
+    if brief.get("predecessor_handoff"):
+        instructions.append("Your brief carries predecessor_handoff summarizing the prior finalized module's report "
+                            "and guidance history; build directly on its findings and cited report_ref.")
     instructions.append("Use gx_submit_module_report to deliver this assignment to the Run Lead. Choose COMPLETE "
                         "when the requested work is complete, including a supported negative finding, or PARTIAL "
                         "when work is incomplete. Cite exact source references, preserve contrary observations, "
@@ -174,6 +185,9 @@ LEAD_INSTRUCTIONS = (
     "when delegating a scoped investigation. Allocate budget and choose the reporting round. You can "
     "open several instances before submitting this decision. Reports and their full references arrive "
     "in later briefs. Use gx_cancel_module to end work you no longer need. "
+    "When pending_guidance_requests lists an OPEN module waiting for direction, use gx_reply_module to send "
+    "guidance and optional visible attachment_refs so it resumes on its existing conversation; for an already "
+    "finalized module, open a successor with gx_open_module citing its report_ref (or predecessor_module_instance_id). "
     "To formally adopt or switch a branch's active TargetSpec or EvaluationCriteria, declare it in "
     "decision.adopt_governing_versions (ordinary evidence_refs citations for comparison never alter active adopted versions)."
 )
@@ -185,25 +199,76 @@ def module_scope(brief):
 
 
 def query_tool(brief):
-    spec = contracts.native_goal_tool_spec(QUERY)
+    spec = deepcopy(contracts.native_goal_tool_spec(QUERY))
+    fields = spec["inputSchema"]["properties"]
+    fields.update({
+        "view": {
+            "type": "string",
+            "description": (
+                "Optional quick view filter over the unified visible base set: "
+                "all, model (模型), workflow (工作流), evaluation (评测), "
+                "data_processing (数据处理), feature (特征), data_retrieval (数据检索)."
+            ),
+        },
+        "taxonomy_domain": {
+            "type": "string",
+            "description": "Optional domain (大类) filter matched along a single declared taxonomy path.",
+        },
+        "taxonomy_activity": {
+            "type": "string",
+            "description": "Optional activity (中类) filter matched along the same taxonomy path.",
+        },
+        "taxonomy_task": {
+            "type": "string",
+            "description": "Optional task (小类) filter matched along the same taxonomy path.",
+        },
+        "object_tag": {
+            "type": "string",
+            "description": "Optional cross-activity biological object tag filter (e.g. cyclic_peptide, 环肽, enzyme, 酶).",
+        },
+    })
     if brief.get("scope") == "run" and brief.get("pi_method_scope"):
         from . import pi_method_scope
-        spec = deepcopy(spec)
-        spec["inputSchema"]["properties"]["pi_method_scope"] = pi_method_scope.FIELD
-        spec["description"] += " At opening interpret the PI's method clauses in pi_method_scope; [] means none."
+        if brief["pi_method_scope"].get("policy") == pi_method_scope.POLICY_WORKING_PLAN:
+            spec["inputSchema"]["properties"]["working_plan"] = pi_method_scope.WORKING_PLAN_FIELD
+            spec["inputSchema"]["properties"]["pi_method_scope"] = pi_method_scope.WORKING_PLAN_ALIAS_FIELD
+            spec["description"] += (
+                " Optional: record or revise non-binding working_plan notes (phase/preference/defer/avoid/unclear); "
+                "working_plan never restricts allowed_methods."
+            )
+        else:
+            spec["inputSchema"]["properties"]["pi_method_scope"] = pi_method_scope.FIELD
+            spec["description"] += " At opening interpret the PI's method clauses in pi_method_scope; [] means none."
     if brief.get("scope") == "run" and brief.get("pi_quantity_scope"):
         from . import pi_quantities
-        spec = deepcopy(spec)
         spec["inputSchema"]["properties"]["pi_quantities"] = pi_quantities.FIELD
         spec["description"] += " In your opening overview declare each explicit PI count from the Goal; omission records no count declared by the Lead."
     if not (brief.get("catalog_discovery") or brief.get("researcher_handoff")):
-        spec = deepcopy(spec)
         fields = spec["inputSchema"]["properties"]
         fields["kind"]["enum"].remove("all")
         fields.pop("required_outputs")
         fields.pop("provider")
         spec["inputSchema"]["required"] = ["kind"]
     return spec
+
+
+def report_tool(brief):
+    report = evidence_tool(REPORT, brief.get("evidence_policy"))
+    if (brief.get("fault_triage_context") or {}).get("readonly_diagnostic"):
+        report = deepcopy(report)
+        rprops = report["inputSchema"]["properties"]
+        rprops.update({
+            "root_cause": {"type": "string", "minLength": 1, "description": "Concise verified root cause, or 'unknown'."},
+            "failing_handoff": {"type": "string", "minLength": 1, "description": "Exact handoff/boundary/stage where the contradiction or failure occurred."},
+            "recovery_artifact": {"type": "string", "minLength": 1, "description": "Optional existing artifact ref Lead should inspect or reuse."},
+            "notes": {"type": "string", "description": "Optional brief diagnostic note."},
+        })
+        report["inputSchema"]["required"] = ["operation_key"]
+        report["description"] += (
+            " Read-only diagnostic sub-seat shortcut: supply ONLY {operation_key, root_cause, failing_handoff, "
+            "recovery_artifact?}; GX auto-assembles status, findings, gaps, next_steps, and authentic sources from your read receipts."
+        )
+    return report
 
 
 def module_tools(read_tools, brief, decide):
@@ -217,7 +282,7 @@ def module_tools(read_tools, brief, decide):
             tool = {**tool, "inputSchema": {**original, "properties": properties}}
         if tool["name"] in ("gx_read_artifact", "gx_task_context"):
             available.append(tool)
-    report = evidence_tool(REPORT, brief.get("evidence_policy"))
+    report = report_tool(brief)
     available.extend((decide, report, query_tool(brief)))
     if (PROPOSE_SKILL in allowed and SKILL_READERS <= allowed
             and brief.get("harness_policy") == harness_policy.VERSION):
@@ -228,6 +293,12 @@ def module_tools(read_tools, brief, decide):
         available.append({**choice, "description": "Enable or release one of this module's eligible methods. "
                           "Use its module_method_revision or the revision from your latest selection receipt. "
                           "The selection applies only to new work in this module."})
+    if "gx_python_transform" in allowed:
+        from . import python_transform
+        available.append(python_transform.tool_spec())
+    if "gx_request_guidance" in allowed:
+        from . import module_guidance
+        available.append(module_guidance.request_tool_spec())
     searchable = brief.get("researcher_handoff") or harness_policy.enabled(brief)
     available.extend(source_spec(name, searchable=searchable) for name in SOURCE_TOOLS if name in allowed)
     menu = [tool for tool in available if tool["name"] in allowed]
@@ -257,7 +328,11 @@ def open_tool(brief):
         method_choices={"type": "array", "uniqueItems": True, "items": {"type":"string", "minLength":1},
                         "description":"Optional ceiling on the methods this instance may select. Inherits its eligible choices when omitted."},
         communication={"enum":["shared", "isolated"], "description":"Use isolated for a blind assessment without peer messages."},
-        route_intent={"type":"string", "minLength":1, "description":"Existing open route intent this assignment serves."})
+        route_intent={"type":"string", "minLength":1, "description":"Existing open route intent this assignment serves."},
+        predecessor_module_instance_id={"type": "string", "minLength": 1,
+                                        "description": "Optional finalized predecessor module_instance_id to inherit report context and same-pool affinity."},
+        budget_estimates={"type": "object", "additionalProperties": {"type": "number", "minimum": 0},
+                          "description": "Optional non-binding compute estimates; omit sub_budget compute lines to reserve on-demand from the Run root pool."})
     description = spec["description"] + (
         " You can commission a researcher with module_id ad_hoc, module_version 1, your own focus, "
         "expected_delivery and sub_budget. capabilities may be empty; the researcher can select their own eligible methods."
@@ -287,6 +362,11 @@ def lead_tools(brief):
             specs.append(source_spec(name, searchable=harness_policy.enabled(brief)))
         else:
             specs.append(contracts.native_goal_tool_spec(name))
+    if harness_policy.enabled(brief) and (
+        brief.get("module_catalog") or brief.get("module_catalog_available") or brief.get("pending_guidance_requests")
+    ):
+        from . import module_guidance
+        specs.append(module_guidance.reply_tool_spec())
     return specs
 
 

@@ -652,8 +652,21 @@ def require_ready(conn: sqlite3.Connection, env_id: str, *, actor: str = "backen
 
     A row probed on another host is probed again here before it is trusted: the
     interpreters live on a layer a pod rebuild can change, the store does not.
+    An unregistered environment declared in ``config/science_environments.json``
+    is probed and registered on demand when called outside a transaction.
     """
-    env = get(conn, env_id)
+    try:
+        env = get(conn, env_id)
+    except EnvNotReady:
+        if reprobe_when_stale and not conn.in_transaction:
+            from . import science_sites
+            auto = science_sites.ensure_registered(conn, env_id, actor=actor)
+            if auto is not None:
+                env = get(conn, env_id)
+            else:
+                raise
+        else:
+            raise
     state = readiness(env)
     stale = any(reason.startswith("probed_on_another_host") for reason in state["reasons"])
     if stale and reprobe_when_stale and env["spec"]:

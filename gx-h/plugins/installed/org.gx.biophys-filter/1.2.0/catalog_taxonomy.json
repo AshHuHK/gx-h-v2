@@ -1,0 +1,31 @@
+{
+  "schema": "gx.plugin_catalog_taxonomy/1",
+  "methods": {
+    "rosetta-interface-filter@2": {
+      "views": ["evaluation"],
+      "resource_form": "evaluation",
+      "implementation_mode": "physics_engine",
+      "step_purposes": ["interface_scoring", "biophysics_filtering", "coordinate_provenance_verification"],
+      "taxonomy_paths": [
+        {
+          "domain": "protein_engineering",
+          "domain_zh": "蛋白工程",
+          "activity": "structure_evaluation",
+          "activity_zh": "结构评测",
+          "task": "interface_biophysics_scoring",
+          "task_zh": "结合界面生物物理打分"
+        }
+      ],
+      "object_tags": ["cyclic_peptide", "macrocycle", "环肽", "protein_binder", "protein_complex"],
+      "produces": {
+        "entity_type": "interface_biophysics_scores",
+        "modifies_receptor": false
+      },
+      "acts_on": {
+        "fixed_receptor": true,
+        "evaluated_entity": "derived_protein_or_peptide_complex",
+        "enforces_derived_structure_provenance": true
+      }
+    }
+  }
+}

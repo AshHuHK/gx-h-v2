@@ -21,15 +21,47 @@ def _alias(names, label):
     return alias
 
 
+_WATCH_EVENT_ALIASES = {
+    "job_completed": "job_settled",
+    "node_settled": "job_settled",
+    "node_completed": "job_settled",
+    "module_reported": "module_report",
+    "module_completed": "module_report",
+}
+
+
 def canonical_labels(body):
-    """Accept a local label in a known alias field when its meaning is unique."""
+    """Accept unambiguous field aliases (local labels, branch_id on add_node/stop_branch, omitted add_node op)."""
     if not isinstance(body, dict) or not isinstance(body.get("ops"), list):
         return body
     edited = None
     for index, op in enumerate(body["ops"]):
-        if not isinstance(op, dict) or not isinstance(op.get("op"), str):
+        if not isinstance(op, dict):
             continue
-        key = {"open_branch": "branch", "add_node": "node"}.get(op.get("op"))
+        op_name = op.get("op")
+        if op_name is None and isinstance(op.get("capability"), str) and "hypothesis" not in op:
+            if edited is None:
+                edited = deepcopy(body)
+            edited["ops"][index]["op"] = "add_node"
+            op = edited["ops"][index]
+            op_name = "add_node"
+        if not isinstance(op_name, str):
+            continue
+        # Accept branch_id -> branch on add_node and stop_branch (matching brief's branch_id field)
+        if op_name in ("add_node", "stop_branch") and "branch_id" in op:
+            bid = op["branch_id"]
+            if isinstance(bid, str) and bid.strip():
+                if "branch" in op and op["branch"] != bid:
+                    raise SchemaInvalid(f"Use one branch reference in ops[{index}].branch", details={
+                        "field": f"ops[{index}].branch", "reason": "ambiguous_local_label",
+                        "options": sorted({str(op["branch"]), bid})})
+                if edited is None:
+                    edited = deepcopy(body)
+                target = edited["ops"][index]
+                target["branch"] = bid
+                del target["branch_id"]
+                op = target
+        key = {"open_branch": "branch", "add_node": "node"}.get(op_name)
         if not key:
             continue
         spellings = [k for k in (key + "_id", "ref", "id", "name") if k in op]
@@ -47,6 +79,325 @@ def canonical_labels(body):
         for alias in spellings:
             del target[alias]
         target[key] = values[0]
+    return edited if edited is not None else body
+
+
+def _normalize_named_inputs(conn, run_id, op, index, *, scope_info=None, working_plan_policy=False):
+    """Normalize {role: artifact_ref} or [{role, artifact_ref}] inputs into argv_template role order.
+
+    Supports omitting optional roles at any position (trailing or middle) while preserving
+    the exact caller-requested {role: ref} mapping for three-way slot reconciliation.
+    Under working_plan_policy, also repairs strictly bijective legacy alphabetical positional
+    lists (e.g., from pre-fix alphabetical catalog snapshots) without ever altering valid
+    ordered lists or masking real version mismatches.
+    """
+    from . import fault_triage
+
+    raw = op.get("inputs")
+    cap = op.get("capability")
+    if not isinstance(cap, str) or not cap.strip():
+        return None
+    if "@" not in cap and scope_info is not None:
+        from . import atomic_select
+        resolved, _, _ = atomic_select.resolve_capability_ref(cap, scope_info)
+        if resolved is not None:
+            cap = resolved
+    try:
+        method = _manifest_for_cap(conn, cap, scope_info=scope_info)
+    except Exception:
+        return None
+
+    ordered_roles = manifest.ordered_input_roles(method)
+
+    # Positional list[str]: keep verbatim unless strictly bijective legacy alphabetical order
+    if isinstance(raw, list) and all(isinstance(item, str) for item in raw):
+        if not working_plan_policy or not ordered_roles or len(raw) != len(ordered_roles):
+            return None
+        alpha_roles = manifest.input_roles(method)
+        if alpha_roles == ordered_roles:
+            return None
+        inferred = [fault_triage.infer_role_from_artifact(conn, run_id, ref) for ref in raw]
+        # Only reorder if EVERY ref unambiguously matches alpha_roles[i] AND at least one mismatches ordered_roles[i]
+        if (
+            all(inf is not None and inf == alpha_roles[i] for i, inf in enumerate(inferred))
+            and any(inferred[i] != ordered_roles[i] for i in range(len(raw)))
+        ):
+            by_alpha = {alpha_roles[i]: raw[i] for i in range(len(raw))}
+            reordered = [by_alpha[r] for r in ordered_roles]
+            return reordered, [], {r: by_alpha[r] for r in ordered_roles}
+        return None
+
+    pairs: list[tuple[str, str, str | None]] = []
+    if isinstance(raw, dict):
+        if not all(isinstance(k, str) and k.strip() and isinstance(v, str) and v.strip() for k, v in raw.items()):
+            return None
+        pairs = [(k.strip(), v.strip(), None) for k, v in raw.items()]
+    elif isinstance(raw, list) and raw and all(isinstance(item, dict) for item in raw):
+        for item in raw:
+            role = item.get("role") or item.get("name") or item.get("port")
+            ref = item.get("artifact_ref") or item.get("ref") or item.get("node") or item.get("id")
+            out_port = item.get("output")
+            if not (isinstance(role, str) and role.strip() and isinstance(ref, str) and ref.strip()):
+                return None
+            pairs.append((role.strip(), ref.strip(), out_port.strip() if isinstance(out_port, str) and out_port.strip() else None))
+    else:
+        return None
+
+    if not ordered_roles:
+        if not pairs:
+            return [], [], {}
+        raise SchemaInvalid(
+            f"{cap} takes no input artifacts; supply inputs=[]",
+            details={
+                "field": f"ops[{index}].inputs",
+                "reason": "unexpected_inputs",
+                "capability": cap,
+                "declared_input_roles": [],
+                "supplied_roles": [r for r, _, _ in pairs],
+            },
+        )
+    by_role: dict[str, tuple[str, str | None]] = {}
+    unmatched_pairs: list[tuple[str, str, str | None]] = []
+    for role, ref, out_port in pairs:
+        if role in ordered_roles:
+            if role in by_role:
+                raise SchemaInvalid(
+                    f"Duplicate input role {role!r} for {cap}",
+                    details={"field": f"ops[{index}].inputs", "capability": cap, "declared_input_roles": ordered_roles},
+                )
+            by_role[role] = (ref, out_port)
+        else:
+            unmatched_pairs.append((role, ref, out_port))
+
+    if unmatched_pairs:
+        remaining_roles = [r for r in ordered_roles if r not in by_role]
+        still_unmatched = []
+        for role, ref, out_port in unmatched_pairs:
+            norm = role.lower().replace("-", "_")
+            candidates = [
+                d for d in remaining_roles
+                if d.lower().replace("-", "_") == norm
+                or d.lower().replace("-", "_").endswith("_" + norm)
+                or norm.endswith("_" + d.lower().replace("-", "_"))
+            ]
+            if len(candidates) == 1:
+                chosen = candidates[0]
+                by_role[chosen] = (ref, out_port)
+                remaining_roles.remove(chosen)
+            else:
+                still_unmatched.append(role)
+        if still_unmatched:
+            raise SchemaInvalid(
+                f"Unknown or ambiguous named input role(s) {still_unmatched} for {cap}; expected roles {ordered_roles}",
+                details={
+                    "field": f"ops[{index}].inputs",
+                    "reason": "unknown_input_role",
+                    "capability": cap,
+                    "declared_input_roles": ordered_roles,
+                    "unknown_roles": still_unmatched,
+                },
+            )
+
+    if not by_role:
+        raise SchemaInvalid(
+            f"Missing required input role(s) {ordered_roles} for {cap}",
+            details={
+                "field": f"ops[{index}].inputs",
+                "reason": "missing_input_role",
+                "capability": cap,
+                "declared_input_roles": ordered_roles,
+                "missing_roles": list(ordered_roles),
+            },
+        )
+
+    supplied_indices = [i for i, r in enumerate(ordered_roles) if r in by_role]
+    if 0 not in supplied_indices:
+        # Primary slot 0 (e.g. structure/input) cannot be silently fabricated
+        raise SchemaInvalid(
+            f"Missing primary input role {ordered_roles[0]!r} for {cap}; expected roles {ordered_roles}",
+            details={
+                "field": f"ops[{index}].inputs",
+                "reason": "missing_input_role",
+                "capability": cap,
+                "declared_input_roles": ordered_roles,
+                "missing_roles": [r for r in ordered_roles if r not in by_role],
+            },
+        )
+
+    max_idx = max(supplied_indices)
+    # Fallback ref ONLY for omitted middle optional roles (matching plugin bind() convention,
+    # e.g. omitted evaluation_criteria falling back to target_spec when parent_cohort/target_msa is supplied).
+    middle_fallback = (by_role["target_spec"][0] if "target_spec" in by_role else by_role[ordered_roles[0]][0])
+
+    ordered_refs: list[str] = []
+    extra_ports: list[dict[str, Any]] = []
+    requested_named: dict[str, str] = {}
+    for pos in range(max_idx + 1):
+        role = ordered_roles[pos]
+        if role in by_role:
+            ref, out_port = by_role[role]
+            ordered_refs.append(ref)
+            requested_named[role] = ref
+            if out_port is not None:
+                extra_ports.append({"index": pos, "output": out_port})
+        else:
+            ordered_refs.append(middle_fallback)
+    return ordered_refs, extra_ports, requested_named
+
+
+def prepare_shorthand(
+    conn,
+    run_id,
+    body,
+    *,
+    scope_info=None,
+    working_plan_policy=False,
+    named_inputs_out=None,
+):
+    """Resolve unambiguous mechanical shorthands before wire shape validation.
+
+    Preserves all semantic refusals (unknown mode, ambiguous roles, digest mismatch,
+    PI bans, budget limits, invalid parameters).
+    """
+    body = draft_fields(body)
+    if not isinstance(body, dict):
+        return body
+    edited = None
+
+    def _mut():
+        nonlocal edited
+        if edited is None:
+            edited = deepcopy(body)
+        return edited
+
+    ops = body.get("ops")
+    # 1) Align mode='resolve' -> 'amend' only when non-empty non-comparison ops are supplied
+    #    (preserve explicit SchemaInvalid(field='mode') for ops=[] with mode='amend', and preserve
+    #    comparison_action_ambiguous when top-level comparison fields disposition/affected_scope are present).
+    if (
+        isinstance(ops, list)
+        and ops
+        and body.get("mode") == "resolve"
+        and not (body.get("disposition") or body.get("affected_scope"))
+    ):
+        _mut()["mode"] = "amend"
+
+    # 2) Normalize named inputs {role: artifact_ref} / [{role, artifact_ref}] -> argv_template positional list
+    if isinstance(ops, list):
+        for index, op in enumerate(ops):
+            if isinstance(op, dict) and op.get("op") == "add_node" and "inputs" in op:
+                converted = _normalize_named_inputs(
+                    conn,
+                    run_id,
+                    op,
+                    index,
+                    scope_info=scope_info,
+                    working_plan_policy=working_plan_policy,
+                )
+                if converted is not None:
+                    ordered_refs, extra_ports, requested_named = converted
+                    target = _mut()["ops"][index]
+                    target["inputs"] = ordered_refs
+                    if extra_ports and "input_ports" not in target:
+                        target["input_ports"] = extra_ports
+                    if named_inputs_out is not None and requested_named:
+                        named_inputs_out[index] = dict(requested_named)
+
+    # 3) Under working_plan policy, normalize bare new open_branch labels -> local:<slug>
+    #    and fill omitted boilerplate prose on open_branch from rationale / attached node
+    if working_plan_policy and isinstance(ops, list):
+        import re as _re
+        existing_branches = {
+            r[0] for r in conn.execute("SELECT branch_id FROM v6_branches WHERE run_id=?", (run_id,)).fetchall()
+        }
+        branch_renames: dict[str, str] = {}
+        for index, op in enumerate(ops):
+            if not (isinstance(op, dict) and op.get("op") == "open_branch"):
+                continue
+            b_ref = op.get("branch")
+            if isinstance(b_ref, str) and b_ref.strip() and not b_ref.startswith("local:") and b_ref not in existing_branches:
+                slug = _re.sub(r"\s+", "_", b_ref.strip())
+                if slug:
+                    branch_renames[b_ref] = "local:" + slug
+        if branch_renames:
+            mut = _mut()
+            for o in mut["ops"]:
+                if isinstance(o, dict) and isinstance(o.get("branch"), str) and o["branch"] in branch_renames:
+                    o["branch"] = branch_renames[o["branch"]]
+            for item in mut.get("adopt_governing_versions") or ():
+                if isinstance(item, dict) and isinstance(item.get("branch"), str) and item["branch"] in branch_renames:
+                    item["branch"] = branch_renames[item["branch"]]
+            for w in mut.get("reconsider_when") or ():
+                if isinstance(w, dict) and isinstance(w.get("subject_ref"), str) and w["subject_ref"] in branch_renames:
+                    w["subject_ref"] = branch_renames[w["subject_ref"]]
+            ops = mut["ops"]
+
+        rationale = str(body.get("rationale") or "").strip() or "Explore selected scientific route."
+        for index, op in enumerate(ops):
+            if not (isinstance(op, dict) and op.get("op") == "open_branch"):
+                continue
+            b_ref = op.get("branch")
+            attached = [
+                o for o in ops
+                if isinstance(o, dict) and o.get("op") == "add_node"
+                and (b_ref is None or o.get("branch") == b_ref or "branch" not in o)
+            ]
+            caps = [str(o.get("capability")) for o in attached if o.get("capability")]
+            q = next((str(o.get("question")).strip() for o in attached if isinstance(o.get("question"), str) and o["question"].strip()), "")
+            defaults = {
+                "hypothesis": q or rationale[:240],
+                "method_family": caps[0].split("@")[0] if caps else "research_route",
+                "alternative": "Pivot or stop if intermediate evidence falsifies or fails to support this route.",
+                "discriminating_observation": q or "Settled output artifacts and metrics from this branch.",
+                "stop_condition": "Stop when evidence answers the branch question or remaining routes dominate.",
+            }
+            missing = [k for k in defaults if k not in op]
+            if missing and (attached or rationale):
+                target = _mut()["ops"][index]
+                for k in missing:
+                    target[k] = defaults[k]
+
+    # 4) Normalize reconsider_when unambiguous event synonyms
+    watches = body.get("reconsider_when")
+    if isinstance(watches, list):
+        for idx, w in enumerate(watches):
+            if isinstance(w, dict) and isinstance(w.get("event"), str):
+                mapped = _WATCH_EVENT_ALIASES.get(w["event"].strip())
+                if mapped:
+                    _mut()["reconsider_when"][idx]["event"] = mapped
+
+    # 5) adopt_governing_versions: accept branch_id -> branch and verify/strip redundant DB-matching sha256
+    adopts = body.get("adopt_governing_versions")
+    if isinstance(adopts, list):
+        for idx, item in enumerate(adopts):
+            if not isinstance(item, dict):
+                continue
+            if "branch_id" in item and "branch" not in item and isinstance(item["branch_id"], str) and item["branch_id"].strip():
+                t_item = _mut()["adopt_governing_versions"][idx]
+                t_item["branch"] = item["branch_id"]
+                del t_item["branch_id"]
+            for sha_key in ("sha256", "artifact_sha256"):
+                if sha_key in item:
+                    supplied = item[sha_key]
+                    ref = item.get("artifact_ref")
+                    if isinstance(ref, str) and ref.strip():
+                        row = conn.execute(
+                            "SELECT sha256 FROM artifacts WHERE artifact_ref=? AND (run_id=? OR run_id IS NULL)",
+                            (ref, run_id),
+                        ).fetchone()
+                        if row is not None and row["sha256"] and supplied != row["sha256"]:
+                            raise SchemaInvalid(
+                                f"Supplied {sha_key} for governing artifact {ref!r} does not match the registered artifact digest",
+                                details={
+                                    "field": f"adopt_governing_versions[{idx}].{sha_key}",
+                                    "reason": "artifact_sha256_mismatch",
+                                    "expected_sha256": row["sha256"],
+                                    "supplied_sha256": supplied,
+                                },
+                            )
+                    t_item = _mut()["adopt_governing_versions"][idx]
+                    t_item.pop(sha_key, None)
+
     return edited if edited is not None else body
 
 
@@ -94,33 +445,94 @@ def raise_choices(issues):
     raise first
 
 
-def _job_requirements(conn, allowed, node):
+def _manifest_for_cap(conn, capability, scope_info=None):
+    try:
+        return registry.candidate(conn, capability)["manifest"]
+    except Exception:
+        if scope_info and capability in scope_info.get("selectable", {}):
+            from ..capabilities import shipped
+            from ..plugins import loader
+            choice = scope_info["selectable"][capability]
+            provider = choice.get("provider")
+            if provider and "@" in provider:
+                pid, pver = provider.rsplit("@", 1)
+                loaded = loader.bootstrap(selected=[(pid, pver)])
+                for pkg in loaded.plugins.values():
+                    ref = goal_plugins._methods(pkg).get(capability)
+                    if ref is not None:
+                        return shipped._package_bundle(pkg, ref)["manifest"]
+        raise
+
+
+def _job_requirements(conn, allowed, node, *, scope_info=None):
     capability = node.get("capability")
     if not isinstance(capability, str):
         raise SchemaInvalid("Specify the measurement's pinned capability in ops[].capability")
     if capability not in allowed:
         raise ScopeDenied("Capability is outside the assigned method catalog")
-    method = registry.candidate(conn, capability)["manifest"]
+    method = _manifest_for_cap(conn, capability, scope_info=scope_info)
     return method, JobService._budget_amounts(manifest.effective_resources(method, {}))
 
 
-def _probe_budget(conn, allowed, jobs):
+def _probe_budget(conn, allowed, jobs, *, scope_info=None, run_id=None):
     """Account for every proposed Job using the Job owner's resource calculation."""
     if not jobs:
         return None
-    ceiling = config.limits()["budget_profiles"]["native_mvp"]
+    from . import budget_pool
+    from .. import budgets as _budgets
+    pooled = bool(run_id and budget_pool.enabled(conn, run_id))
+    ceiling = None if pooled else config.limits()["budget_profiles"]["native_mvp"]
     totals = Counter()
     for job in jobs:
-        method, demand = _job_requirements(conn, allowed, job)
-        if (method["kind"] == manifest.STDIO_KIND or "gpu_jobs" in demand or
-                any(quantity > ceiling.get(unit, 0) for unit, quantity in demand.items())):
+        method, demand = _job_requirements(conn, allowed, job, scope_info=scope_info)
+        if method["kind"] == manifest.STDIO_KIND:
+            return None
+        if not pooled and ("gpu_jobs" in demand or
+                           any(quantity > ceiling.get(unit, 0) for unit, quantity in demand.items())):
             return None
         totals.update(demand)
+    if pooled:
+        root_ref = _budgets.budget_for(conn, run_id=run_id)
+        headroom = budget_pool.root_pool_headroom(conn, run_id, root_ref, totals)
+        shortfalls = []
+        for key, requested in sorted(totals.items()):
+            info = headroom.get(key) or {"limit": None, "spent": 0, "reserved": 0, "available": 0}
+            if info["limit"] is None:
+                shortfalls.append({
+                    "key": key, "requested": requested, "limit": None, "spent": info["spent"],
+                    "reserved": info["reserved"], "available": 0, "short_by": requested,
+                    "funding_source": "root_pool", "parent_budget_ref": root_ref,
+                    "why": "the Run root budget has no line for this resource",
+                })
+            elif info["limit"] == 0:
+                shortfalls.append({
+                    "key": key, "requested": requested, "limit": 0, "spent": info["spent"],
+                    "reserved": info["reserved"], "available": 0, "short_by": requested,
+                    "funding_source": "root_pool", "parent_budget_ref": root_ref, "prohibited": True,
+                    "why": "the Run root budget prohibits this resource (limit is 0)",
+                })
+            elif requested > info["available"]:
+                shortfalls.append({
+                    "key": key, "requested": requested, "limit": info["limit"], "spent": info["spent"],
+                    "reserved": info["reserved"], "branch_promises": info.get("branch_promises", 0),
+                    "available": info["available"], "short_by": requested - info["available"],
+                    "funding_source": "root_pool", "parent_budget_ref": root_ref,
+                    "why": "not enough unallocated headroom left in the Run root pool",
+                })
+        if shortfalls:
+            budget_pool.raise_shortfalls(
+                conn,
+                budget_ref=root_ref,
+                shortfalls=shortfalls,
+                subject=["implicit_branch", jobs[0].get("node") or "add_node"],
+                scope="run",
+            )
     return dict(totals)
 
 
-def _probe_fields(conn, run_id, snapshot, ops, allowed, local):
+def _probe_fields(conn, run_id, snapshot, ops, allowed, local, *, scope_info=None):
     """Resolve only references whose identity follows from this actor's visible choices."""
+    from . import atomic_select, catalog_index
     choices, producers = [], {}
     wanted = {ref for op in ops if op.get("op") == "add_node" for ref in op.get("inputs", ())}
     own_branch = snapshot.get("module", {}).get("branch_id")
@@ -135,28 +547,73 @@ def _probe_fields(conn, run_id, snapshot, ops, allowed, local):
                                 (run_id, ref, own_branch)).fetchone()
             if node:
                 producers[ref] = json.loads(node[0])["capability"]
+    selectable = set(scope_info["selectable"]) if scope_info else set()
+    effective_allowed = set(allowed) | selectable
     for index, op in enumerate(ops):
         if op["op"] != "add_node":
             continue
         cap = op["capability"]
-        if "@" not in cap:
-            options = sorted(k for k in allowed if k.rpartition("@")[0] == cap)
-            if len(options) == 1:
-                cap = op["capability"] = options[0]
-            elif options:
-                choices.append({"field": f"ops[{index}].capability", "options": options})
+        if scope_info is not None:
+            resolved, cap_options, refusal = atomic_select.resolve_capability_ref(cap, scope_info)
+            if resolved is not None:
+                cap = op["capability"] = resolved
+            elif refusal == "selection_required" and cap_options:
+                choices.append({"field": f"ops[{index}].capability", "options": cap_options})
                 continue
-        if cap not in allowed:
-            raise ScopeDenied("Capability is outside the assigned method catalog")
+            elif refusal == "banned":
+                raise ScopeDenied(f"Current human intent forbids method {cap}", details={"capability": cap})
+            elif refusal == "explicitly_disabled":
+                raise ScopeDenied(
+                    f"Method {cap} was explicitly disabled and cannot be auto-selected",
+                    details={"reason": "capability_disabled", "capability": cap},
+                )
+            else:
+                raise ScopeDenied("Capability is outside the assigned method catalog", details={"capability": cap})
+        else:
+            if "@" not in cap:
+                options = sorted(k for k in effective_allowed if k.rpartition("@")[0] == cap)
+                if len(options) == 1:
+                    cap = op["capability"] = options[0]
+                elif options:
+                    choices.append({"field": f"ops[{index}].capability", "options": options})
+                    continue
+            if cap not in effective_allowed:
+                raise ScopeDenied("Capability is outside the assigned method catalog")
         producers[op["node"]] = cap
 
+    installed_by_cap = None
     for index, op in enumerate(ops):
-        if op["op"] != "add_node" or op["capability"] not in allowed:
+        if op["op"] != "add_node" or op["capability"] not in effective_allowed:
             continue
+        # Pure-format normalization: coerce JSON bool -> "true"/"false" when manifest parameter defaults expect strings.
+        params_map = op.get("parameters")
+        if isinstance(params_map, dict) and any(isinstance(v, bool) for v in params_map.values()):
+            try:
+                m_doc = _manifest_for_cap(conn, op["capability"], scope_info=scope_info)
+            except Exception:
+                m_doc = None
+            if isinstance(m_doc, dict):
+                p_defaults = m_doc.get("parameter_defaults") or {}
+                for pk, pv in list(params_map.items()):
+                    if isinstance(pv, bool) and p_defaults.get(pk) in ("true", "false"):
+                        params_map[pk] = "true" if pv else "false"
         prefix = f"ops[{index}]"
         refs = op.setdefault("inputs", [])
         if not refs:
-            method = registry.candidate(conn, op["capability"])["manifest"]
+            method = None
+            try:
+                method = registry.candidate(conn, op["capability"])["manifest"]
+            except Exception:
+                if installed_by_cap is None:
+                    installed_by_cap = {row["capability_version"]: row for row in catalog_index.installed_methods()}
+                card = installed_by_cap.get(op["capability"])
+                if card is not None:
+                    roles = list(card.get("inputs") or [])
+                    if roles:
+                        visible = snapshot.get("materials", [])
+                        choices.append({"field": prefix + ".inputs", "roles": roles,
+                                        "options": [item["artifact_ref"] for item in visible]})
+                    continue
             roles = manifest.input_roles(method)
             if roles or "{inputs.json}" in method["entry"]["argv_template"]:
                 visible = snapshot.get("materials", [])
@@ -178,7 +635,10 @@ def _probe_fields(conn, run_id, snapshot, ops, allowed, local):
         for i, ref in enumerate(refs):
             if i in selected or ref not in producers:
                 continue
-            parent = registry.candidate(conn, producers[ref])["manifest"]
+            try:
+                parent = registry.candidate(conn, producers[ref])["manifest"]
+            except Exception:
+                continue
             names = sorted(out["name"] for out in parent["outputs"] if not manifest.is_dir_output(out))
             if len(names) == 1:
                 op.setdefault("input_ports", []).append({"index": i, "output": names[0]})
@@ -188,7 +648,7 @@ def _probe_fields(conn, run_id, snapshot, ops, allowed, local):
     return choices
 
 
-def normalize(conn, task, goal, body, *, module=None):
+def normalize(conn, task, goal, body, *, module=None, scope_info=None):
     decision = deepcopy(body)
     if not isinstance(decision, dict) or not isinstance(decision.get("ops"), list):
         raise SchemaInvalid("Supply the decision's operations in ops")
@@ -220,7 +680,9 @@ def normalize(conn, task, goal, body, *, module=None):
         local = {r["capability_version"]: r for r in module_methods.catalog(conn, goal["run_id"], task["scope"])}
         allowed.intersection_update(v62_catalog.effective_methods(conn, goal["run_id"], json.loads(module["grant_json"])))
         allowed.update(local)
-    choices = _probe_fields(conn, goal["run_id"], snapshot, ops, allowed, local) if modern else []
+    if scope_info is not None:
+        allowed = set(scope_info["enabled"]) | set(scope_info["selectable"])
+    choices = _probe_fields(conn, goal["run_id"], snapshot, ops, allowed, local, scope_info=scope_info) if modern else []
 
     nodes = {row["node_id"] for row in snapshot.get("nodes", ())}
     nodes.update(job["node"] for job in jobs if isinstance(job["node"], str))
@@ -244,7 +706,7 @@ def normalize(conn, task, goal, body, *, module=None):
             if (not candidates and not choices and all("branch" not in j for j in jobs) and
                     ((modern and all(op["op"] in ("add_node", "open_intent", "bind_intent") for op in ops))
                      or (len(ops) == 1 and json.loads(task["base_json"] or "null") is None))):
-                minimum = _probe_budget(conn, allowed, jobs)
+                minimum = _probe_budget(conn, allowed, jobs, scope_info=scope_info, run_id=goal["run_id"])
                 if minimum is not None:
                     implicit = _alias(names, "measurement-branch")
                     ops.insert(0, {"op": "open_branch", "branch": implicit, "budget_limits": minimum})
@@ -262,7 +724,7 @@ def normalize(conn, task, goal, body, *, module=None):
                     if candidates:
                         msg = "Choose the measurement branch from options"
                     else:
-                        _, needed = _job_requirements(conn, allowed, job)
+                        _, needed = _job_requirements(conn, allowed, job, scope_info=scope_info)
                         msg = ("Open an explicit funded branch for this measurement. Include open_branch "
                                "and add_node in the same ops list. Supply your hypothesis, method_family, "
                                "alternative, discriminating_observation and stop_condition as text. Give the "
@@ -274,11 +736,15 @@ def normalize(conn, task, goal, body, *, module=None):
         for op in opens:
             if "budget_limits" not in op:
                 same_branch = [job for job in jobs if job["branch"] == op["branch"]]
-                minimum = _probe_budget(conn, allowed, same_branch) if modern or len(jobs) == len(same_branch) == 1 else None
+                minimum = (
+                    _probe_budget(conn, allowed, same_branch, scope_info=scope_info, run_id=goal["run_id"])
+                    if modern or len(jobs) == len(same_branch) == 1
+                    else None
+                )
                 if minimum is None:
                     msg = "Set budget_limits for this branch's work"
                     if len(same_branch) == 1:
-                        _, needed = _job_requirements(conn, allowed, same_branch[0])
+                        _, needed = _job_requirements(conn, allowed, same_branch[0], scope_info=scope_info)
                         msg += ". The attached Job requires at least " + json.dumps(needed, sort_keys=True)
                     raise _choice("ops[].budget_limits", msg)
                 op["budget_limits"] = minimum

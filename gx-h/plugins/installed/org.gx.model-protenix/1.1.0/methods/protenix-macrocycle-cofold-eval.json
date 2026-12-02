@@ -1,0 +1,341 @@
+{
+  "entry_script": "job-scripts/protenix_macrocycle_cofold_eval.py",
+  "manifest": {
+    "capability_id": "protenix-macrocycle-cofold-eval",
+    "version": "1",
+    "kind": "SCIENTIFIC_TOOL",
+    "env_id": "gx-protenix",
+    "entry": {
+      "argv_template": [
+        "{env.python}",
+        "-I",
+        "-B",
+        "{entry_script}",
+        "--structure",
+        "{in.structure}",
+        "--target-spec",
+        "{in.target_spec}",
+        "--evaluation-criteria",
+        "{in.evaluation_criteria}",
+        "--target-msa",
+        "{in.target_msa}",
+        "--weights",
+        "{weights.0}",
+        "--common",
+        "{data.0}",
+        "--mode",
+        "{param.mode}",
+        "--cyclic",
+        "{param.cyclic}",
+        "--binder-chain={param.binder_chain}",
+        "--seeds",
+        "{param.seeds}",
+        "--cycle",
+        "{param.cycle}",
+        "--step",
+        "{param.step}",
+        "--samples",
+        "{param.samples}",
+        "--hotspot-contact-cutoff",
+        "{param.hotspot_contact_cutoff}",
+        "--forbidden-clearance-angstrom={param.forbidden_clearance_angstrom}",
+        "--out",
+        "{out.dir}"
+      ]
+    },
+    "parameter_defaults": {
+      "mode": "auto",
+      "cyclic": "inherit",
+      "binder_chain": "",
+      "seeds": "101",
+      "cycle": 4,
+      "step": 50,
+      "samples": 1,
+      "hotspot_contact_cutoff": 4.0,
+      "forbidden_clearance_angstrom": -1.0
+    },
+    "method_card": {
+      "family": "orthogonal_structure_validation",
+      "objective": "Orthogonally refold a cyclic macrocycle monomer or target-macrocycle complex with Protenix v2 while actively enforcing head-to-tail (or disulfide) covalent closure via covalent_bonds, optionally consuming a single Run-level target MSA while keeping the cyclic peptide strictly at empty MSA, evaluating post-refold closure geometry, Kabsch binder/pose RMSD, confidence, hotspot contacts, and forbidden-site clearance against gx.evaluation_criteria/2, and emitting strict gx.candidate_cohort/4.",
+      "mechanism": "Runs inside gx-protenix strictly offline using SHA-256-verified protenix-v2.pt and staged science-data/protenix-common caches. Accepts 2, 3, or 4 inputs [structure, target_spec, evaluation_criteria?, target_msa?]. When cyclic=true (or inherited from head_to_tail_amide/disulfide target_spec), submits explicit covalent_bonds on the binder entity; when cyclic=false, omits covalent_bonds for open-chain negative control verification. When a target A3M or af3-msa-template-search@1 data.json is supplied, verifies 100% query sequence match and attaches unpairedMsaPath strictly to the target chain while forcing a single-sequence empty MSA on the cyclic peptide chain. Records raw_structure_sha256 and raw _struct_conn BEFORE appending any GX_DERIVED_CLOSURE_ANNOTATION tag, computes post-refold C-N bond length, OXT absence, amide angles, intra-ring clashes, Kabsch binder/pose RMSD, hotspot coverage, and forbidden clearance, and emits gx.candidate_cohort/4 + refolded-complex.cif + interface-metrics.json + upstream-run.log.",
+      "estimator": "Quantitative outputs bound via JSON pointer metrics: post_refold_closure_bond_angstrom, post_refold_closed, binder_backbone_rmsd_angstrom, binder_mean_plddt, iptm, gpde, hotspot_coverage_fraction, post_refold_min_forbidden_clearance_angstrom, complex_binder_pose_rmsd_angstrom, complex_plddt, ptm, hotspot_contacts_count, intra_ring_clash_count, promotable_count, rejected_count, and interface_passed_count.",
+      "training_data_lineage": "Upstream released Protenix v2 checkpoint (training cutoff 2021-09-30, sha256 8f931f9774a396b67033d0e58628e1834f4a1448165e04254b40a780b0c0d599, 1859785497 bytes) held locally under science-weights/protenix and used strictly offline. No local retraining or fine-tuning.",
+      "applicable_domain": {
+        "structure": {
+          "accepts": "Any cyclic macrocycle monomer (e.g. 6BEN) or target-macrocycle complex in mmCIF or PDB format paired with a permitted gx.target_spec/1 or gx.target_spec/2, optional gx.evaluation_criteria/2, and optional shared target MSA (A3M or AF3 data.json).",
+          "randomness": {
+            "mode": "seeded",
+            "seed_parameter": "seeds"
+          }
+        }
+      }
+    },
+    "source": {
+      "path": "{harness}/plugins/installed/org.gx.model-protenix/1.1.0/job-scripts/protenix_macrocycle_cofold_eval.py",
+      "sha256": "ef7937e06257f1f282cef8c504575d018528ae0f22ccafebffd3dcf77aecc32f"
+    },
+    "licence": "GX release source. Protenix is a runtime dependency invoked offline through its own `protenix pred` entrypoint; upstream code is Apache-2.0.",
+    "licence_basis": "Protenix is released by ByteDance under Apache-2.0 and its checkpoint and CCD caches are held locally offline. No output terms restrict downstream use.",
+    "resources": {
+      "cpu_threads": 4,
+      "wall_seconds": 1200,
+      "memory_mib": 32768,
+      "gpu": {
+        "scope": "fold_orthogonal",
+        "memory_mib": 8192
+      }
+    },
+    "weights": [
+      {
+        "path": "{harness}/var/science-weights/protenix/protenix-v2.pt",
+        "sha256": "8f931f9774a396b67033d0e58628e1834f4a1448165e04254b40a780b0c0d599",
+        "bytes": 1859785497,
+        "load_mode": "NATIVE_FORMAT",
+        "upstream_digest": "Observation of local protenix-v2.pt bytes confirmed correct by the operator on this station."
+      }
+    ],
+    "required_data": [
+      "{harness}/var/science-data/protenix-common"
+    ],
+    "outputs": [
+      {
+        "name": "candidate-cohort.json",
+        "kind": "file:gx_candidate_cohort",
+        "required": true,
+        "nature": "model_prediction",
+        "source_roles": [
+          "structure",
+          "target_spec",
+          "evaluation_criteria",
+          "target_msa"
+        ],
+        "metric_specs": {
+          "post_refold_closure_bond_angstrom": {
+            "reader": "json/1",
+            "op": "decimal/1",
+            "pointer": "/candidates/0/closure/bond_length_angstrom",
+            "unit": "angstrom",
+            "places": 3,
+            "scope": {
+              "cohort": "/cohort_id",
+              "target": "/target_id",
+              "capability": "/produced_by/capability"
+            }
+          },
+          "post_refold_closed": {
+            "reader": "json/1",
+            "op": "integer/1",
+            "pointer": "/candidates/0/scores/0/value",
+            "unit": "1",
+            "places": 0,
+            "scope": {
+              "cohort": "/cohort_id",
+              "target": "/target_id",
+              "capability": "/produced_by/capability"
+            }
+          },
+          "binder_backbone_rmsd_angstrom": {
+            "reader": "json/1",
+            "op": "decimal/1",
+            "pointer": "/candidates/0/scores/1/value",
+            "unit": "angstrom",
+            "places": 3,
+            "scope": {
+              "cohort": "/cohort_id",
+              "target": "/target_id",
+              "capability": "/produced_by/capability"
+            }
+          },
+          "binder_mean_plddt": {
+            "reader": "json/1",
+            "op": "decimal/1",
+            "pointer": "/candidates/0/scores/2/value",
+            "unit": "1",
+            "places": 2,
+            "scope": {
+              "cohort": "/cohort_id",
+              "target": "/target_id",
+              "capability": "/produced_by/capability"
+            }
+          },
+          "iptm": {
+            "reader": "json/1",
+            "op": "decimal/1",
+            "pointer": "/candidates/0/scores/3/value",
+            "unit": "1",
+            "places": 4,
+            "scope": {
+              "cohort": "/cohort_id",
+              "target": "/target_id",
+              "capability": "/produced_by/capability"
+            }
+          },
+          "gpde": {
+            "reader": "json/1",
+            "op": "decimal/1",
+            "pointer": "/candidates/0/scores/4/value",
+            "unit": "angstrom",
+            "places": 3,
+            "scope": {
+              "cohort": "/cohort_id",
+              "target": "/target_id",
+              "capability": "/produced_by/capability"
+            }
+          },
+          "hotspot_coverage_fraction": {
+            "reader": "json/1",
+            "op": "decimal/1",
+            "pointer": "/candidates/0/scores/5/value",
+            "unit": "1",
+            "places": 4,
+            "scope": {
+              "cohort": "/cohort_id",
+              "target": "/target_id",
+              "capability": "/produced_by/capability"
+            }
+          },
+          "post_refold_min_forbidden_clearance_angstrom": {
+            "reader": "json/1",
+            "op": "decimal/1",
+            "pointer": "/candidates/0/scores/6/value",
+            "unit": "angstrom",
+            "places": 3,
+            "scope": {
+              "cohort": "/cohort_id",
+              "target": "/target_id",
+              "capability": "/produced_by/capability"
+            }
+          },
+          "complex_binder_pose_rmsd_angstrom": {
+            "reader": "json/1",
+            "op": "decimal/1",
+            "pointer": "/candidates/0/scores/7/value",
+            "unit": "angstrom",
+            "places": 3,
+            "scope": {
+              "cohort": "/cohort_id",
+              "target": "/target_id",
+              "capability": "/produced_by/capability"
+            }
+          },
+          "complex_plddt": {
+            "reader": "json/1",
+            "op": "decimal/1",
+            "pointer": "/candidates/0/scores/8/value",
+            "unit": "1",
+            "places": 2,
+            "scope": {
+              "cohort": "/cohort_id",
+              "target": "/target_id",
+              "capability": "/produced_by/capability"
+            }
+          },
+          "ptm": {
+            "reader": "json/1",
+            "op": "decimal/1",
+            "pointer": "/candidates/0/scores/9/value",
+            "unit": "1",
+            "places": 4,
+            "scope": {
+              "cohort": "/cohort_id",
+              "target": "/target_id",
+              "capability": "/produced_by/capability"
+            }
+          },
+          "hotspot_contacts_count": {
+            "reader": "json/1",
+            "op": "integer/1",
+            "pointer": "/candidates/0/scores/10/value",
+            "unit": "1",
+            "places": 0,
+            "scope": {
+              "cohort": "/cohort_id",
+              "target": "/target_id",
+              "capability": "/produced_by/capability"
+            }
+          },
+          "intra_ring_clash_count": {
+            "reader": "json/1",
+            "op": "integer/1",
+            "pointer": "/candidates/0/scores/11/value",
+            "unit": "1",
+            "places": 0,
+            "scope": {
+              "cohort": "/cohort_id",
+              "target": "/target_id",
+              "capability": "/produced_by/capability"
+            }
+          },
+          "promotable_count": {
+            "reader": "json/1",
+            "op": "integer/1",
+            "pointer": "/denominators/promotable",
+            "unit": "1",
+            "places": 0,
+            "scope": {
+              "cohort": "/cohort_id",
+              "target": "/target_id",
+              "capability": "/produced_by/capability"
+            }
+          },
+          "rejected_count": {
+            "reader": "json/1",
+            "op": "integer/1",
+            "pointer": "/denominators/rejected",
+            "unit": "1",
+            "places": 0,
+            "scope": {
+              "cohort": "/cohort_id",
+              "target": "/target_id",
+              "capability": "/produced_by/capability"
+            }
+          },
+          "interface_passed_count": {
+            "reader": "json/1",
+            "op": "integer/1",
+            "pointer": "/denominators/interface_passed",
+            "unit": "1",
+            "places": 0,
+            "scope": {
+              "cohort": "/cohort_id",
+              "target": "/target_id",
+              "capability": "/produced_by/capability"
+            }
+          }
+        }
+      },
+      {
+        "name": "refolded-complex.cif",
+        "kind": "file:mmcif_structure",
+        "required": true,
+        "nature": "model_prediction",
+        "source_roles": [
+          "structure",
+          "target_spec"
+        ]
+      },
+      {
+        "name": "interface-metrics.json",
+        "kind": "file:json_report",
+        "required": true,
+        "nature": "model_prediction",
+        "source_roles": [
+          "structure",
+          "target_spec",
+          "evaluation_criteria",
+          "target_msa"
+        ]
+      },
+      {
+        "name": "upstream-run.log",
+        "kind": "file:upstream_log",
+        "required": true,
+        "nature": "observed",
+        "source_roles": [
+          "structure"
+        ]
+      }
+    ],
+    "limitations": "Needs an NVIDIA CUDA GPU under fold_orthogonal and staged offline Protenix v2 checkpoint and common caches. Uses Protenix covalent_bonds for cyclic closure; standard Protenix proteinChain sequences model L-amino acids (D-amino acids such as in 6BEN are mapped to L-1-letter proxies and explicitly flagged). Any GX-appended _struct_conn carries GX_DERIVED_CLOSURE_ANNOTATION and never counts as independent raw model connectivity. Computational refolding does not establish wet-lab binding affinity or biological activity."
+  }
+}

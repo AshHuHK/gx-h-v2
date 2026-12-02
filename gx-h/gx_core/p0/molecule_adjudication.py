@@ -237,6 +237,17 @@ def report(conn, run_id, *, include_members=True):
                 verdict = (cand.get("verdicts") or {}).get("overall_verdict")
                 if verdict not in ("REJECTED", "INSUFFICIENT_EVIDENCE", "PROMOTABLE"):
                     verdict = "INSUFFICIENT_EVIDENCE"
+                # Enforce chemical identity & complex receptor presence in Stage-2 adjudication
+                chem_id = cand.get("chemical_identity")
+                if stage == "stage2" and isinstance(chem_id, dict):
+                    if (
+                        chem_id.get("confirmed") is False
+                        or int(chem_id.get("proxy_substitution_count") or 0) > 0
+                        or chem_id.get("required_endpoints_present") is False
+                        or chem_id.get("receptor_present") is False
+                        or chem_id.get("same_sequence_entity_collision") is True
+                    ):
+                        verdict = "INSUFFICIENT_EVIDENCE"
                 overall = verdict
                 if stage == "stage1" and verdict == "PROMOTABLE":
                     verdict = "STAGE1_PASSED"
@@ -251,8 +262,8 @@ def report(conn, run_id, *, include_members=True):
                     encoded = json.dumps(identity, separators=(",", ":")).encode("utf-8")
                     evaluation_id = "eval_" + hashlib.sha256(encoded).hexdigest()[:20]
                 if evaluation_id in seen_evaluations:
-                    if str(admitted["capability"]["version"]) == "4":
-                        raise SchemaInvalid("Duplicate evaluation ID in a version 4 Job")
+                    if str(admitted["capability"]["version"]) in ("4", "5"):
+                        raise SchemaInvalid("Duplicate evaluation ID in a version 4/5 Job")
                     evaluation_id = f"{evaluation_id}:{job}:{index}"
                 seen_evaluations.add(evaluation_id)
                 rows.append({"canonical_entity_key": key, "evaluation_id": evaluation_id,

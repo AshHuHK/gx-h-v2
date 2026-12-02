@@ -1,0 +1,30 @@
+{
+  "id": "org.gx.model-rfd4",
+  "version": "1.2.0",
+  "api_version": "1.0",
+  "kind": "bundle",
+  "entrypoint": "plugin:register",
+  "gx_compat": ">=3.0,<4.0",
+  "dependencies": [],
+  "labels": {
+    "gx_capability_collections": "macrocycle_design,protein_design",
+    "gx_catalog_aliases": "RFD4,RFD4-Proteina,RFdiffusion4,RFD4环肽,RFD4環肽,环肽设计,環肽設計,大环肽生成,大環肽生成",
+    "gx_capability_tags": "rfd4,rfd4_macrocycle,macrocycle_backbone_generation,macrocycle_design,cyclic_peptide,peptide_design,binder_interface_design,structure_generation",
+    "gx_capability_tags_zh": "RFD4环肽设计,环肽设计,大环主链生成,大环肽设计,多肽设计,结合剂界面设计,结构生成",
+    "gx_required_governed_roles": "target_spec",
+    "gx_science_io": "gx.target_spec/1|2 + structure -> gx.candidate_cohort/4 + top-candidate.cif + structures/"
+  },
+  "extensions": [
+    {
+      "id": "rfd4-macrocycle-design",
+      "contract": "capability",
+      "version": "1.0"
+    },
+    {
+      "id": "rfd4-macrocycle-design-binding",
+      "contract": "goal_method",
+      "version": "1.0"
+    }
+  ],
+  "description": "RFdiffusion4 / RFD4-Proteina covalent cyclic macrocycle binder generator with explicit PR #82 annotated mmCIF closure (_struct_conn covale N1-CL, expseg=-1), receptor immutability verification, Duval deduplication, and gx.candidate_cohort/4 conformer provenance."
+}

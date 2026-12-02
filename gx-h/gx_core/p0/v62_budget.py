@@ -124,12 +124,25 @@ def _open_ref(module):
 
 
 def view_for_scope(conn, run_id, scope):
+    from . import budget_pool
     module = _for_scope(conn, run_id, scope)
     account = budgets.state(conn, module["budget_ref"])
     account["native_exposure"] = next(meter_limits.scopes(conn, run_id, module["budget_ref"]))
     if "tokens" not in account["limits"]:
         account["token_funding"] = "shared_run"
         account["available"]["tokens"] = _shared_token_room(conn, run_id)
+    if budget_pool.enabled(conn, run_id):
+        pooled = [k for k in budget_pool.SHARED_ROOT_LINES if k not in account["limits"]]
+        account["budget_pool_policy"] = budget_pool.POLICY
+        account["root_pooled_lines"] = pooled
+        if pooled:
+            parent = budgets.budget_for(conn, run_id=run_id)
+            headroom = budget_pool.root_pool_headroom(conn, run_id, parent, pooled)
+            for key in pooled:
+                account["available"][key] = headroom[key]["available"]
+    grant = json.loads(module["grant_json"])
+    if grant.get("budget_estimates"):
+        account["budget_estimates"] = grant["budget_estimates"]
     return account
 
 

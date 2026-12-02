@@ -56,6 +56,15 @@ class Holdout:
                         FROM events e JOIN evidence v ON v.evidence_id=json_extract(e.payload_json,'$.evidence_id')
                         JOIN sources s ON s.source_id=v.source_id WHERE e.run_id=? AND e.subject_id=?
                         AND e.kind IN ('v62.source.extracted','v62.source.reviewed')""", (rid,current)))
+            if kind == "derived_transform":
+                if self.conn.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name='p0_derived_transforms'"
+                ).fetchone():
+                    for parents_raw, in self.conn.execute(
+                        "SELECT parent_refs_json FROM p0_derived_transforms WHERE run_id=? AND artifact_ref=?",
+                        (rid, current),
+                    ):
+                        pending.extend(json.loads(parents_raw))
             if kind == "module_report_bundle":
                 report = self.conn.execute("""SELECT r.receipt_json,m.grant_json,m.module_instance_id
                         FROM v62_module_reports r JOIN v62_modules m USING(module_instance_id)
@@ -157,6 +166,12 @@ def _exposure_refs(conn, rid):
     yield from (r[0] for r in conn.execute("""SELECT DISTINCT json_extract(i.value,'$.artifact_ref')
            FROM jobs j JOIN p0_execution_manifests m USING(job_id),json_each(m.admission_json,'$.inputs') i
            WHERE j.run_id=?""", (rid,)))
+    if conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='p0_derived_transforms'"
+    ).fetchone():
+        yield from (r[0] for r in conn.execute("""SELECT DISTINCT p.value
+               FROM p0_derived_transforms t, json_each(t.parent_refs_json) p
+               WHERE t.run_id=?""", (rid,)))
 
 
 def assessment(conn, rid, definition, ref):

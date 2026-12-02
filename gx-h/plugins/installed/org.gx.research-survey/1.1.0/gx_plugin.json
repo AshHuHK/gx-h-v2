@@ -1,0 +1,34 @@
+{
+  "id": "org.gx.research-survey",
+  "version": "1.1.0",
+  "api_version": "1.0",
+  "kind": "bundle",
+  "entrypoint": "plugin:register",
+  "gx_compat": ">=3.0,<4.0",
+  "dependencies": [],
+  "labels": {
+    "gx_capability_collections": "public_sources,macrocycle_design",
+    "gx_catalog_kind": "research",
+    "gx_catalog_aliases": "WorkflowBlueprint,workflow blueprint,环肽工作流蓝图,工作流蓝图,RFD4环肽蓝图,RFpeptides蓝图",
+    "gx_capability_tags": "workflow_blueprint,macrocycle_design,cyclic_peptide,rfd4,rfpeptides,workflow_discovery",
+    "gx_capability_tags_zh": "工作流蓝图,环肽设计,大环肽设计,工作流调研"
+  },
+  "extensions": [
+    {
+      "id": "workflow-blueprint-read",
+      "contract": "capability",
+      "version": "1.0"
+    },
+    {
+      "id": "workflow-blueprint-methods",
+      "contract": "goal_method",
+      "version": "1.0"
+    },
+    {
+      "id": "method_workflow_survey",
+      "contract": "research_module",
+      "version": "2"
+    }
+  ],
+  "description": "Publishes WorkflowBlueprint/1 for RFD4 + RFpeptides + locked-receptor MPNN + PyRosetta bridge + multi-engine cyclic refolding (Boltz-2, Protenix v2, AF3) and registers method_workflow_survey@2."
+}

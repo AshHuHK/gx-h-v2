@@ -1,0 +1,178 @@
+{
+  "entry_script": "job-scripts/rfpeptides_macrocycle_design.py",
+  "manifest": {
+    "capability_id": "rfpeptides-macrocycle-design",
+    "version": "1",
+    "kind": "SCIENTIFIC_TOOL",
+    "env_id": "gx-rfpeptides",
+    "entry": {
+      "argv_template": [
+        "{env.python}",
+        "-I",
+        "-B",
+        "{entry_script}",
+        "--structure",
+        "{in.structure}",
+        "--target-spec",
+        "{in.target_spec}",
+        "--rfpeptides-repo",
+        "{data.0}",
+        "--weights-dir",
+        "{data.1}",
+        "--num-designs",
+        "{param.num_designs}",
+        "--length-min",
+        "{param.length_min}",
+        "--length-max",
+        "{param.length_max}",
+        "--diffuser-t",
+        "{param.diffuser_t}",
+        "--seed",
+        "{param.seed}",
+        "--forbidden-clearance-angstrom={param.forbidden_clearance_angstrom}",
+        "--out",
+        "{out.dir}"
+      ]
+    },
+    "parameter_defaults": {
+      "num_designs": 4,
+      "length_min": 0,
+      "length_max": 0,
+      "diffuser_t": 50,
+      "seed": 42,
+      "forbidden_clearance_angstrom": -1.0
+    },
+    "method_card": {
+      "family": "macrocycle_backbone_generation",
+      "objective": "Generate cyclic macrocycle binder backbones against any compliant target using RosettaCommons/RFdiffusion@rfpeptides (inference.cyclic=True, inference.cyc_chains='a') with exact per-design .trb target residue remapping and verified zero receptor mutations.",
+      "mechanism": "Reuses the station's SE(3) environment (gx-rfpeptides -> conda/envs/gx-rfdiffusion1-se3), read-only RFdiffusion-rfpeptides code mount, and local Complex_base_ckpt.pt weights. Converts the target structure to PDB preserving author numbering, runs scripts/run_inference.py with cyclic relative positional encoding on the peptide chain, parses each design's .trb pickle (complex_con_ref_pdb_idx -> complex_con_hal_pdb_idx) to remap target residues back to exact original chain ID and auth_seq_id, verifies 0 receptor mutations, and emits remapped mmCIF complexes and gx.candidate_cohort/4.",
+      "estimator": "designs_generated counts remapped RFpeptides macrocycle backbones written to disk; hotspots_conditioned counts target hotspots supplied to ppi.hotspot_res.",
+      "training_data_lineage": "Uses upstream released RFdiffusion1 Complex_base_ckpt.pt checkpoint held locally under science-weights/rfpeptides. No local retraining or fine-tuning.",
+      "applicable_domain": {
+        "target": {
+          "accepts": "Single-chain protein target structure in mmCIF or PDB format paired with a permitted gx.target_spec/1 or gx.target_spec/2. Outputs poly-Gly backbones requiring downstream receptor-locked ProteinMPNN and PyRosetta cyclic closure relaxation.",
+          "randomness": {
+            "mode": "seeded",
+            "seed_parameter": "seed"
+          }
+        }
+      }
+    },
+    "source": {
+      "path": "{harness}/plugins/installed/org.gx.macrocycle-rfpeptides/1.0.0/job-scripts/rfpeptides_macrocycle_design.py",
+      "sha256": "c3051c9e0d5d55710db4b78e6c2b22a4fad94d0449a1219fa9d9247a5254a48d"
+    },
+    "licence": "GX release source. RFdiffusion@rfpeptides is a runtime dependency invoked offline from the station code mount.",
+    "licence_basis": "RosettaCommons RFdiffusion (rfpeptides branch) is used offline under its upstream BSD licence with local station checkpoints.",
+    "resources": {
+      "cpu_threads": 2,
+      "wall_seconds": 1200,
+      "memory_mib": 16384,
+      "gpu": {
+        "scope": "generative_protein_design",
+        "memory_mib": 8192
+      }
+    },
+    "weights": [
+      {
+        "path": "{harness}/var/science-weights/rfpeptides/Complex_base_ckpt.pt",
+        "sha256": "76e4e260aefee3b582bd76b77ab95d2592e64f00c51bf344968ab9239f3250bc",
+        "bytes": 483619179,
+        "load_mode": "NATIVE_FORMAT",
+        "upstream_digest": "Observation of local RFdiffusion1 Complex_base_ckpt.pt bytes on this station."
+      }
+    ],
+    "required_data": [
+      "{harness}/var/science-code/rfpeptides",
+      "{harness}/var/science-weights/rfpeptides"
+    ],
+    "outputs": [
+      {
+        "name": "candidate-cohort.json",
+        "kind": "file:gx_candidate_cohort",
+        "required": true,
+        "nature": "model_prediction",
+        "source_roles": [
+          "structure",
+          "target_spec"
+        ],
+        "metric_specs": {
+          "designs_generated": {
+            "reader": "json/1",
+            "op": "integer/1",
+            "pointer": "/denominators/generated",
+            "unit": "1",
+            "places": 0,
+            "scope": {
+              "cohort": "/cohort_id",
+              "target": "/target_id",
+              "capability": "/produced_by/capability"
+            }
+          },
+          "hotspots_conditioned": {
+            "reader": "json/1",
+            "op": "integer/1",
+            "pointer": "/denominators/hotspots_conditioned",
+            "unit": "1",
+            "places": 0,
+            "scope": {
+              "cohort": "/cohort_id",
+              "target": "/target_id",
+              "capability": "/produced_by/capability"
+            }
+          }
+        }
+      },
+      {
+        "name": "top-candidate.cif",
+        "kind": "file:mmcif_structure",
+        "required": false,
+        "nature": "model_prediction",
+        "source_roles": [
+          "structure",
+          "target_spec"
+        ]
+      },
+      {
+        "name": "structures",
+        "kind": "dir:mmcif_structure",
+        "required": false,
+        "nature": "model_prediction",
+        "source_roles": [
+          "structure",
+          "target_spec"
+        ]
+      },
+      {
+        "name": "trb-remapping-summary.json",
+        "kind": "file:json_report",
+        "required": true,
+        "nature": "observed",
+        "source_roles": [
+          "structure",
+          "target_spec"
+        ]
+      },
+      {
+        "name": "cohort-batch.json",
+        "kind": "file:generated_cohort",
+        "required": false,
+        "nature": "model_prediction",
+        "source_roles": [
+          "structure",
+          "target_spec"
+        ]
+      },
+      {
+        "name": "upstream-run.log",
+        "kind": "file:upstream_log",
+        "required": true,
+        "nature": "observed",
+        "source_roles": [
+          "structure"
+        ]
+      }
+    ],
+    "limitations": "Needs an NVIDIA CUDA GPU under generative_protein_design and the local gx-rfdiffusion1-se3 environment. RFpeptides uses a soft cyclic relative positional encoding and outputs poly-Gly backbones without explicit _struct_conn; downstream receptor-locked ProteinMPNN (mpnn-sequence-design@2) and PyRosetta cyclic closure relaxation (rosetta-macrocycle-bridge@1) are required before Stage-1 QC and orthogonal refolding."
+  }
+}

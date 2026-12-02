@@ -145,7 +145,7 @@ def _release_method_card(cap, declaration, *, with_dependencies=False):
     if shipped.pin(cap) != pin or manifest.capability_version(method) != cap:
         raise VersionImmutable("The public method metadata differs from the registered release")
     card = _public_card({"capability_version": cap, "portable_sha256": pin, "applicable_domain": method.get("applicable_domain"),
-        "method": method["method_card"], "inputs": manifest.input_roles(method), "outputs": method["outputs"],
+        "method": method["method_card"], "inputs": manifest.ordered_input_roles(method), "outputs": method["outputs"],
         "limitations": method.get("limitations"), **manifest.cost_card(method["resources"])})
 
     if with_dependencies:
@@ -190,7 +190,7 @@ def _choice_cards(loaded, options):
             method = bundle["manifest"]
             cards[cap] = _public_card({
                 "capability_version":cap, "portable_sha256":digest, "method":method["method_card"], "applicable_domain":method.get("applicable_domain"),
-                "inputs":manifest.input_roles(method), "outputs":method["outputs"], "limitations":method.get("limitations"),
+                "inputs":manifest.ordered_input_roles(method), "outputs":method["outputs"], "limitations":method.get("limitations"),
                 **manifest.cost_card(method["resources"])})
     return [dict(card, status="selectable") for cap, card in sorted(cards.items())
             if card["portable_sha256"] == options[cap]["digest"]]
@@ -478,7 +478,17 @@ def query(conn, run_id, brief, args):
     kind = args.get("kind")
     if not discovery and kind not in ("module", "method", "database", "research", "skill", "recipe"):
         raise SchemaInvalid("Unknown research catalogue kind")
-    for key in ("reference", "query", "category", "provider"):
+    for key in (
+        "reference",
+        "query",
+        "category",
+        "provider",
+        "view",
+        "taxonomy_domain",
+        "taxonomy_activity",
+        "taxonomy_task",
+        "object_tag",
+    ):
         if key in args and not isinstance(args[key], str):
             raise SchemaInvalid(f"Catalog {key} must be text")
     offset, limit = args.get("offset", 0), args.get("limit", 15)
@@ -535,8 +545,17 @@ def query(conn, run_id, brief, args):
         if reference is not None:
             for row in rows:
                 if row["capability_version"] == reference:
-                    return {"kind": kind, "reference": reference, "spec": {k: v for k, v in row.items()
-                                              if k not in ("content_artifact_ref", "provider_closure")},
+                    spec_doc = {k: v for k, v in row.items() if k not in ("content_artifact_ref", "provider_closure")}
+                    raw_inputs = spec_doc.get("inputs")
+                    if isinstance(raw_inputs, list) and len(raw_inputs) > 1:
+                        try:
+                            from ..capabilities import registry as _cap_registry
+                            ordered = manifest.ordered_input_roles(_cap_registry.candidate(conn, reference)["manifest"])
+                            if len(ordered) == len(raw_inputs) and set(ordered) == set(raw_inputs):
+                                spec_doc["inputs"] = ordered
+                        except Exception:
+                            pass
+                    return {"kind": kind, "reference": reference, "spec": spec_doc,
                             **({"execution_granted": reference in granted} if public_lead else {})}
         entries = [_method_summary(row) for row in rows]
         if public_lead:

@@ -525,9 +525,33 @@ def parse_capability_version(value: Any) -> tuple[str, str]:
 
 
 def input_roles(manifest: Mapping[str, Any]) -> list[str]:
-    """The input roles a job must supply: every ``{in.ROLE}`` the argv template names."""
+    """The input roles a job must supply: every ``{in.ROLE}`` the argv template names (sorted)."""
     return sorted({_split(name)[1] for token in manifest["entry"]["argv_template"]
                    for name in placeholders(token) if _namespace(name) == "in"})
+
+
+def ordered_input_roles(manifest: Mapping[str, Any]) -> list[str]:
+    """The declared input roles in their exact ``argv_template`` appearance order.
+
+    Single canonical order shared by method cards, dispatch examples, named-input
+    resolution, and positional binding. Any role absent from ``argv_template``
+    is appended deterministically at the end.
+    """
+    ordered: list[str] = []
+    seen: set[str] = set()
+    for token in manifest["entry"]["argv_template"]:
+        if not isinstance(token, str):
+            continue
+        for name in placeholders(token):
+            if _namespace(name) == "in":
+                role = _split(name)[1]
+                if role not in seen:
+                    seen.add(role)
+                    ordered.append(role)
+    for role in input_roles(manifest):
+        if role not in seen:
+            ordered.append(role)
+    return ordered
 
 
 def staged_roles(manifest, entries):
@@ -898,7 +922,7 @@ __all__ = [
     "canonical_bundle",
     "capability_version", "content_bytes", "content_sha256", "effective_resources",
     "NETWORK_CLOSED", "NETWORK_PROXY", "PROXY_NAMES", "closed_network_environment", "network_terms",
-    "harness_root", "input_roles", "is_dir_output", "is_raw_output", "launch_plan",
+    "harness_root", "input_roles", "is_dir_output", "is_raw_output", "launch_plan", "ordered_input_roles",
     "parameter_names", "parse_capability_version", "placeholders", "probe_argv_problems", "proxy_environment",
     "readonly_roots", "require_valid", "resolve_path", "script_path", "stdio_tool_name", "workspace_root",
 ]

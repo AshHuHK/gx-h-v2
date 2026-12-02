@@ -1,0 +1,30 @@
+{
+  "id": "org.gx.macrocycle-rosetta-bridge",
+  "version": "1.0.0",
+  "api_version": "1.0",
+  "kind": "bundle",
+  "entrypoint": "plugin:register",
+  "gx_compat": ">=3.0,<4.0",
+  "dependencies": [],
+  "labels": {
+    "gx_capability_collections": "macrocycle_design,protein_design",
+    "gx_catalog_aliases": "PyRosetta,rosetta,Rosetta,闭环松弛,閉環鬆弛,环肽闭环桥接,環肽閉環橋接,酰胺键闭环",
+    "gx_capability_tags": "rosetta,pyrosetta,macrocycle_closure,macrocycle_design,cyclic_peptide,cyclic_relaxation,interface_biophysics_filter",
+    "gx_capability_tags_zh": "PyRosetta闭环松弛,环肽闭环桥接,大环闭环松弛,环肽设计,酰胺键闭环",
+    "gx_required_governed_roles": "target_spec",
+    "gx_science_io": "structure + gx.target_spec/1|2 (+ mpnn cohort?) -> gx.candidate_cohort/4 + bridged-candidate.cif + structures/"
+  },
+  "extensions": [
+    {
+      "id": "rosetta-macrocycle-bridge",
+      "contract": "capability",
+      "version": "1.0"
+    },
+    {
+      "id": "rosetta-macrocycle-bridge-binding",
+      "contract": "goal_method",
+      "version": "1.0"
+    }
+  ],
+  "description": "PyRosetta head-to-tail cyclic amide closure relaxation and format bridge reusing gx-rosetta-mcp: optional binder sequence threading with 0 receptor mutations, OXT removal, C-N bond calibration to 1.28-1.38 A, and transparent parent/child SHA-256 + raw-vs-bridge _struct_conn provenance for macrocycle-stage1-filter@4."
+}

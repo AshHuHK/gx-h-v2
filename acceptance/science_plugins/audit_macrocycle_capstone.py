@@ -73,6 +73,17 @@ PRIMARY_ALTLOCS = frozenset({"", ".", "?", "A", "1"})
 
 AMIDE_MIN, AMIDE_MAX = 1.28, 1.38
 DISULFIDE_MIN, DISULFIDE_MAX = 1.93, 2.13
+SIDECHAIN_LACTAM_MIN, SIDECHAIN_LACTAM_MAX = 1.28, 1.38
+THIOETHER_MIN, THIOETHER_MAX = 1.72, 1.92
+CHIRALITY_VOLUME_THRESHOLD = 0.5
+D_AA3_SET = frozenset({
+    "DAL", "DAR", "DSG", "DAS", "DCY", "DGN", "DGL", "DHI", "DIL",
+    "DLE", "DLY", "MED", "DPN", "DPR", "DSN", "DTH", "DTR", "DTY", "DVA",
+})
+L_AA3_SET = frozenset({
+    "ALA", "ARG", "ASN", "ASP", "CYS", "GLN", "GLU", "GLY", "HIS", "ILE",
+    "LEU", "LYS", "MET", "PHE", "PRO", "SER", "THR", "TRP", "TYR", "VAL",
+})
 DEFAULT_RECOMPUTATION_TOLERANCE_ANGSTROM = 1e-3
 
 MACROCYCLE_STAGES = (
@@ -109,8 +120,153 @@ KNOWN_CAPABILITY_OPTIONAL_OUTPUTS: dict[str, tuple[str, ...]] = {
     "macrocycle-target-prep": ("evaluation-criteria.json",),
     "macrocycle-boltzgen-generate": ("top-candidate.cif", "structures", "cohort-batch.json"),
     "macrocycle-stage1-filter": ("passing-candidate.cif",),
-    "macrocycle-boltz2-cofold-eval": ("refolded",),
+    "macrocycle-boltz2-cofold-eval": ("refolded", "boltz-parse-verification.json"),
 }
+
+
+def _signed_chirality_volume(
+    n_xyz: tuple[float, float, float],
+    ca_xyz: tuple[float, float, float],
+    c_xyz: tuple[float, float, float],
+    cb_xyz: tuple[float, float, float],
+) -> float:
+    """Pure-stdlib signed tetrahedral volume dot(cross(N-CA, C-CA), CB-CA): >+0.5 L, <-0.5 D."""
+    v1 = (n_xyz[0] - ca_xyz[0], n_xyz[1] - ca_xyz[1], n_xyz[2] - ca_xyz[2])
+    v2 = (c_xyz[0] - ca_xyz[0], c_xyz[1] - ca_xyz[1], c_xyz[2] - ca_xyz[2])
+    v3 = (cb_xyz[0] - ca_xyz[0], cb_xyz[1] - ca_xyz[1], cb_xyz[2] - ca_xyz[2])
+    cx = v1[1] * v2[2] - v1[2] * v2[1]
+    cy = v1[2] * v2[0] - v1[0] * v2[2]
+    cz = v1[0] * v2[1] - v1[1] * v2[0]
+    return cx * v3[0] + cy * v3[1] + cz * v3[2]
+
+
+def recompute_stage2_chemical_identity(
+    *,
+    cap_ver: str,
+    chemistry: str,
+    spec_doc: dict[str, Any] | None,
+    params: dict[str, Any],
+    refolded_chains: dict[str, list[dict[str, Any]]],
+    binder_chain: str,
+    input_binder_residues: list[dict[str, Any]] | None,
+    parse_doc: dict[str, Any] | None,
+    parse_disk_sha: str | None,
+    reported_chem_id: dict[str, Any] | None,
+) -> dict[str, Any]:
+    """Independent pure-stdlib Gate 11 chemical-identity, endpoint, chirality & complex-receptor audit."""
+    issues: list[str] = []
+    b_res = refolded_chains.get(binder_chain) or []
+
+    # 1. Explicit complex mode receptor presence check (cannot be bypassed by tampering summary)
+    mode_param = str(params.get("mode") or "auto").strip().lower()
+    receptor_present = (len(refolded_chains) > 1) if mode_param == "complex" else True
+    if mode_param == "complex" and not receptor_present:
+        issues.append("explicit_complex_mode_missing_receptor_chain")
+
+    # 2. Bound parse-verification artifact check (mandatory for @5; audited whenever present)
+    if parse_doc is None:
+        if str(cap_ver) == "5":
+            issues.append("missing_boltz_parse_verification_artifact")
+    else:
+        if reported_chem_id and reported_chem_id.get("parse_verification_sha256") and parse_disk_sha:
+            if reported_chem_id["parse_verification_sha256"] != parse_disk_sha:
+                issues.append("parse_verification_sha256_mismatch")
+        if parse_doc.get("parser_pin_matched") is False:
+            issues.append("boltz_parser_module_sha256_unpinned_or_mismatched")
+        if parse_doc.get("same_sequence_entity_collision") is True:
+            issues.append("same_sequence_entity_merge_collision_in_parse_graph")
+        if parse_doc.get("parse_graph_confirmed") is False:
+            issues.append("boltz_input_parse_graph_unconfirmed")
+        proxies = parse_doc.get("proxy_substitutions") or []
+        if len(proxies) > 0:
+            issues.append(f"proxy_substitutions_present({len(proxies)})")
+        if parse_doc.get("required_endpoints_present") is False:
+            issues.append("missing_required_covalent_bond_endpoints")
+
+    # 3. Specified covalent closure endpoints (no decoy fallback for disulfide/lactam/isopeptide/thioether)
+    specified_bond_raw: float | None = None
+    specified_bond_range: tuple[float, float] | None = None
+    if chemistry not in ("linear", "head_to_tail_amide"):
+        dc = (spec_doc or {}).get("design_constraints") if isinstance(spec_doc, dict) else {}
+        raw_eps = (dc or {}).get("closure_endpoints") or (dc or {}).get("bond_endpoints") or (dc or {}).get("covalent_bonds")
+        if isinstance(raw_eps, dict) and ("atom1" in raw_eps or "atom2" in raw_eps):
+            raw_eps = [raw_eps]
+        if not raw_eps and isinstance(parse_doc, dict):
+            raw_eps = parse_doc.get("expected_bonds")
+        if not raw_eps:
+            issues.append(f"missing_specified_closure_endpoints_for_{chemistry}")
+        else:
+            ranges = {
+                "disulfide": (DISULFIDE_MIN, DISULFIDE_MAX),
+                "sidechain_lactam": (SIDECHAIN_LACTAM_MIN, SIDECHAIN_LACTAM_MAX),
+                "isopeptide": (SIDECHAIN_LACTAM_MIN, SIDECHAIN_LACTAM_MAX),
+                "thioether": (THIOETHER_MIN, THIOETHER_MAX),
+            }
+            lo, hi = ranges.get(chemistry, (AMIDE_MIN, AMIDE_MAX))
+            specified_bond_range = (lo, hi)
+            mid = 0.5 * (lo + hi)
+            for ep in raw_eps:
+                a1 = ep.get("atom1") if isinstance(ep, dict) else None
+                a2 = ep.get("atom2") if isinstance(ep, dict) else None
+                if not (isinstance(a1, (list, tuple)) and len(a1) == 3 and isinstance(a2, (list, tuple)) and len(a2) == 3):
+                    issues.append("malformed_closure_endpoint_declaration")
+                    continue
+                i1, at1 = int(a1[1]) - 1, str(a1[2]).upper()
+                i2, at2 = int(a2[1]) - 1, str(a2[2]).upper()
+                if not (0 <= i1 < len(b_res) and 0 <= i2 < len(b_res)):
+                    issues.append(f"endpoint_index_out_of_range({a1},{a2})")
+                    continue
+                p1 = (b_res[i1].get("atoms") or {}).get(at1)
+                p2 = (b_res[i2].get("atoms") or {}).get(at2)
+                if p1 is None or p2 is None:
+                    issues.append(f"missing_specified_endpoint_atom({a1},{a2})")
+                    continue
+                d = math.dist(p1, p2)
+                if specified_bond_raw is None or abs(d - mid) > abs(specified_bond_raw - mid):
+                    specified_bond_raw = d
+
+    # 4. Independent 3D chirality verification on refolded binder coordinates (when input or parse_doc declares D-AA/chiral residues)
+    expected_comps: list[str] = []
+    if input_binder_residues and len(input_binder_residues) == len(b_res):
+        expected_comps = [str(r.get("comp_id") or "").upper() for r in input_binder_residues]
+    elif isinstance(parse_doc, dict):
+        ec_map = parse_doc.get("expected_chains") or {}
+        if isinstance(ec_map.get(binder_chain), dict):
+            cand_res = ec_map[binder_chain].get("expected_residues") or []
+            if len(cand_res) == len(b_res):
+                expected_comps = [str(x).upper() for x in cand_res]
+
+    has_d_expected = any(c in D_AA3_SET for c in expected_comps)
+    if expected_comps and (has_d_expected or str(cap_ver) == "5"):
+        for idx, (res, exp_c) in enumerate(zip(b_res, expected_comps), start=1):
+            if exp_c == "GLY":
+                continue
+            if exp_c in D_AA3_SET:
+                exp_hand = "D"
+            elif exp_c in L_AA3_SET:
+                exp_hand = "L"
+            else:
+                continue
+            atoms = res.get("atoms") or {}
+            if not all(k in atoms for k in ("N", "CA", "C", "CB")):
+                if has_d_expected or str(cap_ver) == "5":
+                    issues.append(f"undecidable_chirality_missing_backbone_or_CB_at_pos_{idx}")
+                continue
+            vol = _signed_chirality_volume(atoms["N"], atoms["CA"], atoms["C"], atoms["CB"])
+            if not math.isfinite(vol) or abs(vol) < CHIRALITY_VOLUME_THRESHOLD:
+                issues.append(f"undecidable_planar_chirality_at_pos_{idx}")
+            else:
+                obs_hand = "L" if vol > 0.0 else "D"
+                if obs_hand != exp_hand:
+                    issues.append(f"chirality_inversion_at_pos_{idx}(expected={exp_hand},observed={obs_hand})")
+
+    return {
+        "confirmed": len(issues) == 0,
+        "receptor_present": receptor_present,
+        "specified_bond_raw": specified_bond_raw,
+        "specified_bond_range": specified_bond_range,
+        "issues": issues,
+    }
 
 LOG_ARTIFACT_KINDS = frozenset({"job_stdout", "job_stderr"})
 
@@ -2381,7 +2537,7 @@ def audit_state(
                 doc = safe_json_loads(p.read_text(encoding="utf-8", errors="replace"), None)
                 if isinstance(doc, dict):
                     cohorts.append((p, doc, art))
-            elif p.name in ("stage1-qc.json", "interface-metrics.json", "residue-crosswalk.json"):
+            elif p.name in ("stage1-qc.json", "interface-metrics.json", "residue-crosswalk.json", "boltz-parse-verification.json"):
                 doc = safe_json_loads(p.read_text(encoding="utf-8", errors="replace"), None)
                 if isinstance(doc, dict) and jid:
                     detail_reports_by_job[jid][p.name] = (p, doc, art)
@@ -3838,7 +3994,7 @@ def audit_state(
         # Detect tampered downstream required_dimensions contradicting frozen EvaluationCriteria!
         rep_req_dims_raw = _get_verdict_field("required_dimensions")
         if frozen_ec is not None and cap_id == "macrocycle-boltz2-cofold-eval" and (
-            cap_ver in ("2", "3", "4") or cohort_schema in ("gx.candidate_cohort/2", "gx.candidate_cohort/3", "gx.candidate_cohort/4")
+            cap_ver in ("2", "3", "4", "5") or cohort_schema in ("gx.candidate_cohort/2", "gx.candidate_cohort/3", "gx.candidate_cohort/4")
         ):
             if isinstance(rep_req_dims_raw, list):
                 rep_req_set = {str(d).strip().lower() for d in rep_req_dims_raw if isinstance(d, str)}
@@ -3957,9 +4113,63 @@ def audit_state(
             elif rep_pose_v == "REJECTED" and pose_ok:
                 add_error(f"Discrete pose_preservation_verdict mismatch in job {jid}: reported REJECTED but raw pose_rmsd={complex_pose_rmsd_raw:.6f} <= {max_pose_rmsd}")
 
+        # Independent Stage-2 chemical identity, specified-endpoint, chirality & complex-receptor audit
+        chem_id_audit: dict[str, Any] | None = None
+        if cap_id == "macrocycle-boltz2-cofold-eval" and p.name == "refolded-complex.cif":
+            parse_entry = detail_docs.get("boltz-parse-verification.json")
+            parse_p, parse_doc, parse_art = parse_entry if parse_entry else (None, None, None)
+            parse_disk_sha = (
+                actual_sha_by_ref.get(str(parse_art["artifact_ref"]))
+                if parse_art is not None else (sha256_file(parse_p) if parse_p and parse_p.is_file() else None)
+            )
+            in_b_res_for_chiral = None
+            if jid in job_input_structure_path and job_input_structure_path[jid].is_file():
+                try:
+                    _ic, _iconn = get_parsed_cif(job_input_structure_path[jid])
+                    if _ic:
+                        _ibch, _ = detect_binder_and_target_chains(_ic, _iconn, spec_for_job)
+                        in_b_res_for_chiral = _ic.get(_ibch)
+                except (OSError, ValueError):
+                    in_b_res_for_chiral = None
+            rep_chem_id = (
+                matched_cand.get("chemical_identity")
+                if isinstance(matched_cand, dict) and isinstance(matched_cand.get("chemical_identity"), dict)
+                else (detail_doc.get("chemical_identity") if isinstance(detail_doc, dict) else None)
+            )
+            chem_id_audit = recompute_stage2_chemical_identity(
+                cap_ver=cap_ver,
+                chemistry=chemistry,
+                spec_doc=spec_for_job,
+                params=params,
+                refolded_chains=chains,
+                binder_chain=binder_ch,
+                input_binder_residues=in_b_res_for_chiral,
+                parse_doc=parse_doc,
+                parse_disk_sha=parse_disk_sha,
+                reported_chem_id=rep_chem_id,
+            )
+            if chem_id_audit["specified_bond_raw"] is not None and chem_id_audit["specified_bond_range"] is not None:
+                s_lo, s_hi = chem_id_audit["specified_bond_range"]
+                bond_raw = chem_id_audit["specified_bond_raw"]
+                bond_ok = (s_lo <= bond_raw <= s_hi)
+            if isinstance(rep_chem_id, dict) and rep_chem_id.get("confirmed") is True and not chem_id_audit["confirmed"]:
+                add_error(
+                    f"Tampered chemical_identity.confirmed=True in job {jid}: independent Gate 11 recomputation found "
+                    f"{chem_id_audit['issues']}"
+                )
+            if not chem_id_audit["confirmed"] or not chem_id_audit["receptor_present"]:
+                if rep_overall_v == "PASS" or rep_passed_all is True:
+                    add_error(
+                        f"False promotion blocked by Gate 11 in job {jid}: reported overall={rep_overall_v}/passed_all={rep_passed_all} "
+                        f"despite unconfirmed chemical identity or missing complex receptor ({chem_id_audit['issues']})"
+                    )
+
+        chem_id_ok_eval = True if chem_id_audit is None else bool(chem_id_audit["confirmed"] and chem_id_audit["receptor_present"])
+
         all_raw_passed = bool(
             geom_pass_expected
             and forb_ok
+            and chem_id_ok_eval
             and (hotspot_ok if site_required else True)
             and (pose_ok if pose_required else True)
             and (conf_ok if conf_required else True)

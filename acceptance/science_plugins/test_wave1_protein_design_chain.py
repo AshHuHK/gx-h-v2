@@ -125,10 +125,17 @@ class Wave1ProteinDesignStaticTests(unittest.TestCase):
         })
         pd_methods = {e["method"] for e in pd_scope["capability_options"]}
         self.assertTrue(PROTEIN_DESIGN_METHODS.issubset(pd_methods), pd_methods)
-        # Immutable 1.0.0 packages for rfd4 and apnovo also carry gx_capability_collections=protein_design
+        # Immutable 1.0.0 packages for rfd4 and apnovo + Wave 2 macrocycle_design packages also carry protein_design
+        wave2_protein_design = {
+            "mpnn-sequence-design@2",
+            "rfd4-macrocycle-design@1",
+            "rosetta-macrocycle-bridge@1",
+            "rosetta-interface-filter@2",
+            "rfpeptides-macrocycle-design@1",
+        }
         self.assertEqual(
             pd_methods,
-            PROTEIN_DESIGN_METHODS | {"rfd4-binder-design@1", "apnovo-motif-scaffold@1"},
+            PROTEIN_DESIGN_METHODS | {"rfd4-binder-design@1", "apnovo-motif-scaffold@1"} | wave2_protein_design,
         )
 
         union_scope = capability_views.freeze_scope({
@@ -138,7 +145,8 @@ class Wave1ProteinDesignStaticTests(unittest.TestCase):
         })
         union_methods = {e["method"] for e in union_scope["capability_options"]}
         self.assertTrue(PROTEIN_DESIGN_METHODS.issubset(union_methods))
-        self.assertEqual(len(union_methods), len(pd_methods) + 7, sorted(union_methods))
+        # Wave 1 fold_orthogonal (7) + Wave 2 fold_orthogonal (3) = 10 disjoint fold_orthogonal methods
+        self.assertEqual(len(union_methods), len(pd_methods) + 10, sorted(union_methods))
 
         with self.assertRaises(SchemaInvalid):
             capability_views.freeze_scope({

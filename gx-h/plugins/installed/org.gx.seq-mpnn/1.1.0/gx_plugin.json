@@ -1,0 +1,30 @@
+{
+  "id": "org.gx.seq-mpnn",
+  "version": "1.1.0",
+  "api_version": "1.0",
+  "kind": "bundle",
+  "entrypoint": "plugin:register",
+  "gx_compat": ">=3.0,<4.0",
+  "dependencies": [],
+  "labels": {
+    "gx_capability_collections": "macrocycle_design,protein_design",
+    "gx_catalog_aliases": "ProteinMPNN,MPNN,mpnn,序列设计,序列設計,逆折叠,逆折疊,锁受体链MPNN,鎖受體鏈MPNN",
+    "gx_capability_tags": "mpnn,proteinmpnn,sequence_design,inverse_folding,inverse_folding_sequence_design,macrocycle_design,receptor_locked_mpnn",
+    "gx_capability_tags_zh": "序列设计,逆折叠,环肽序列设计,锁受体链序列设计,蛋白序列设计",
+    "gx_required_governed_roles": "target_spec",
+    "gx_science_io": "gx.target_spec/1|2 + structure -> gx.candidate_cohort/4 + designed-sequences.json"
+  },
+  "extensions": [
+    {
+      "id": "mpnn-sequence-design",
+      "contract": "capability",
+      "version": "2.0"
+    },
+    {
+      "id": "mpnn-sequence-design-binding",
+      "contract": "goal_method",
+      "version": "2.0"
+    }
+  ],
+  "description": "Receptor-locked ProteinMPNN inverse folding (@2) supporting gx.target_spec/1|2, strict target/receptor chain locking with verified 0 receptor mutations, excluded amino acids (--omit_AAs), and Duval cyclic deduplication."
+}

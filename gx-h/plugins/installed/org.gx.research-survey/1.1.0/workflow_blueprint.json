@@ -1,0 +1,216 @@
+{
+  "schema": "gx.workflow_blueprint/1",
+  "blueprint_id": "macrocycle-rfd4-rfpeptides-orthogonal-refold-v1",
+  "title": "Universal Cyclic Macrocycle Binder Design & Multi-Engine Orthogonal Refolding Workflow Blueprint",
+  "generated_at_utc": "2026-11-30T22:06:00Z",
+  "target_agnostic": true,
+  "provenance_sources": [
+    {
+      "source_id": "github:RosettaCommons/RFD4-Proteina",
+      "tool": "github-source-readonly@1",
+      "commit_sha": "db115afc6ebd9e00157e22151dda3dea94b8f183",
+      "issue_62_raw_sha256": "0b33ab983d4710d9a1c45a19a1c47db85a2ea66a513c6326c7e8f98842d2b8",
+      "pr_82_raw_sha256": "929036c54eca2052aaf1b3d63ba33e384febfcc0e8f44280b15bfd4e4a73c73d",
+      "pr_82_head_sha": "81055733f02bb8ea6bf844bf0edf06aa9e84172f",
+      "pr_82_notebook_sha256": "290ff8379f93246be41c366108267cb228ffb71d0a51bbcbac814aed79f59383",
+      "key_findings": [
+        "RFD4-Proteina requires an annotated mmCIF carrying C_CRD (or C_CRDGRP backbone N/CA/C/O), C_SEQ, and C_HOT registered via import rfproteina.conditions.",
+        "The cyclic peptide chain must be enumerated explicitly residue-by-residue (1..L with expseg bounds=-1, never 0) and closed via an explicit _struct_conn row with conn_type_id=covale (N1-CL for head-to-tail, ideal 1.33 A; SG-SG for disulfide, ideal 2.05 A).",
+        "PR #82 validation on released checkpoint (medium/front_loaded recycling, compile_lengths=null): head-to-tail closed 16/16 (median 1.318 A, range 1.277-1.390 A; 360/360 across lengths 6-20 at median 1.308 A); disulfide closed 12/16; isopeptide closed 1/16 without input coords (wrong-atom OD1 trap).",
+        "Closure evaluation must be two-sided (|d - ideal| <= 0.30 A for screening, 1.28-1.38 A crystallographic amide ideality after relax) and failures must remain in the denominator."
+      ]
+    },
+    {
+      "source_id": "github:RosettaCommons/RFdiffusion@rfpeptides",
+      "tool": "github-source-readonly@1",
+      "commit_sha": "3ecb01f2423e90ed524a70a1bcf02a2a249a64ac",
+      "snapshot_sha256": "ad999e8ef2a4bdd39156f9ab3932c02385e8635463d9390221181d85892fe96f",
+      "key_findings": [
+        "Authoritative RFpeptides entrypoint is scripts/run_inference.py --config-name base with inference.cyclic=True, inference.cyc_chains='a', diffuser.T=50, contigmap.contigs=['Lmin-Lmax TARGET_SPAN/0'], ppi.hotspot_res=[...], and inference.model_directory_path pointing to local Complex_base_ckpt.pt / Base_ckpt.pt.",
+        "Cyclic offset modifies relative positional encoding (soft condition, not hard geometry); raw PDB output has no _struct_conn and continuous cross-chain numbering where target start = sampled_binder_length + 1.",
+        "Per-design .trb file (complex_con_ref_pdb_idx -> complex_con_hal_pdb_idx) must be read individually for exact target residue remapping."
+      ]
+    },
+    {
+      "source_id": "epmc:PMC12643943",
+      "tool": "literature-original@2",
+      "article_xml_sha256": "a9d90be227bc6f30b41dbac80a684730a3dc14547416218b16cfef97ab2bee30",
+      "citation": "Rettie et al., Nature Chemical Biology 2025 (PMC12643943) — Accurate de novo design of high-affinity protein-binding macrocycles using deep learning, Methods & Supplementary Section 2.2",
+      "key_findings": [
+        "Standard three-stage RFpeptides pipeline: (1) cyclic backbone diffusion with cyclic offset on peptide chain, (2) inverse-folding sequence design with ProteinMPNN (locking receptor chain), (3) orthogonal structure prediction of peptide-target complex with cyclic topology and Rosetta/interface filtering."
+      ]
+    },
+    {
+      "source_id": "social-workflow-search@1",
+      "tool": "social-workflow-search@1",
+      "receipt_sha256": "ff2f93b4c4f1cc488d72fb5a1309b3efa12bb06ee2e0a5dd828dbf6e92392aff",
+      "status": "FAIL_CLOSED_FALLBACK_TO_PRIMARY_LITERATURE_AND_GITHUB"
+    },
+    {
+      "source_id": "arxiv-search@1",
+      "tool": "arxiv-search@1",
+      "candidates_sha256": "714b36d7e8419dc800581cf4a44f01942a60d887355e1119f60b5c88be596ce0"
+    }
+  ],
+  "stages": [
+    {
+      "stage_id": "stage_0_target_prep_and_single_msa",
+      "name": "Target Boundary Verification, Frozen TargetSpec/2, and Single-Shot Target MSA/Template Search",
+      "purpose": "Resolve sequence-vs-coordinate numbering crosswalk, identify forbidden functional sites and non-catalytic stable surface anchor regions, freeze gx.target_spec/2 and gx.evaluation_criteria/2, and run target MSA/template search once for downstream refolding reuse.",
+      "local_plugins": [
+        {
+          "plugin": "org.gx.macrocycle-target-prep@1.2.1",
+          "capability": "macrocycle-target-prep@4",
+          "env_id": "control-plane-python",
+          "outputs": ["target-spec.json", "evaluation-criteria.json", "prepared-target.cif", "residue-crosswalk.json"]
+        },
+        {
+          "plugin": "org.gx.model-af3@1.0.0",
+          "capability": "af3-msa-template-search@1",
+          "env_id": "auox8-af3-v14 (CPU only)",
+          "outputs": ["data.json", "msa/A.a3m", "search.json"]
+        }
+      ],
+      "key_parameters": {
+        "target_msa_policy": "Run af3-msa-template-search@1 exactly once per target sequence in the Run; share data.json and msa/A.a3m across AF3 and Protenix refolding jobs while keeping every de novo cyclic peptide chain at msa=empty and templates=[]."
+      }
+    },
+    {
+      "stage_id": "stage_1_macrocycle_generation",
+      "name": "Cyclic Macrocycle Backbone & Sequence Generation (RFD4, RFpeptides, BoltzGen)",
+      "purpose": "Generate diverse head-to-tail covalent macrocycle binder candidates conditioned on frozen target hotspots while preserving receptor chain coordinates/sequence.",
+      "local_plugins": [
+        {
+          "plugin": "org.gx.model-rfd4@1.2.0",
+          "capability": "rfd4-macrocycle-design@1",
+          "env_id": "gx-rfd4-proteina",
+          "key_parameters": {
+            "closure_chemistry": "head_to_tail_amide",
+            "peptide_length": "explicitly enumerated 1..L (recommended 8-18; expseg=-1)",
+            "struct_conn": "covale N(1)-C(L)",
+            "target_conditioning": "C_CRD/C_CRDGRP backbone N,CA,C,O + C_SEQ + C_HOT",
+            "recycle_strategy": "medium/front_loaded",
+            "compile_lengths": null
+          }
+        },
+        {
+          "plugin": "org.gx.macrocycle-rfpeptides@1.0.0",
+          "capability": "rfpeptides-macrocycle-design@1",
+          "env_id": "gx-rfpeptides (conda/envs/gx-rfdiffusion1-se3)",
+          "key_parameters": {
+            "inference.cyclic": true,
+            "inference.cyc_chains": "a",
+            "diffuser.T": 50,
+            "weights": "Complex_base_ckpt.pt (binder) / Base_ckpt.pt (monomer)",
+            "trb_remapping": "Required per-design via complex_con_ref_pdb_idx -> complex_con_hal_pdb_idx"
+          }
+        },
+        {
+          "plugin": "org.gx.macrocycle-boltzgen@1.2.1",
+          "capability": "macrocycle-boltzgen-generate@4",
+          "env_id": "gx-boltzgen",
+          "key_parameters": {
+            "chemistry": "head_to_tail_amide",
+            "role": "Comparative baseline cyclic peptide diffusion generator"
+          }
+        }
+      ]
+    },
+    {
+      "stage_id": "stage_2_locked_mpnn_and_cyclic_relax_bridge",
+      "name": "Receptor-Locked ProteinMPNN Sequence Design & PyRosetta Cyclic Closure Bridge",
+      "purpose": "Design macrocycle sequences while strictly locking target/receptor chains (0 mutations verified) and perform head-to-tail amide cyclization/relaxation, OXT removal, C-N calibration to 1.28-1.38 A, and transparent parent/child _struct_conn provenance bridging.",
+      "local_plugins": [
+        {
+          "plugin": "org.gx.seq-mpnn@1.1.0",
+          "capability": "mpnn-sequence-design@2",
+          "env_id": "ligandmpnn",
+          "key_parameters": {
+            "lock_receptor_chains": true,
+            "assert_zero_receptor_mutations": true,
+            "supports_target_spec_v2": true,
+            "canonical_dedup": "Duval minimal cyclic rotation for head_to_tail_amide"
+          }
+        },
+        {
+          "plugin": "org.gx.macrocycle-rosetta-bridge@1.0.0",
+          "capability": "rosetta-macrocycle-bridge@1",
+          "env_id": "gx-rosetta-mcp",
+          "key_parameters": {
+            "remove_terminal_oxt": true,
+            "target_cn_bond_angstrom": [1.28, 1.38],
+            "lock_receptor_sequence": true,
+            "anti_laundering_provenance": "Records parent_structure_sha256, child_structure_sha256, raw_model_connectivity vs relaxation_bridge_annotation separately (never launders added _struct_conn as raw model output)."
+          }
+        }
+      ]
+    },
+    {
+      "stage_id": "stage_3_stage1_geometry_and_clearance_filter",
+      "name": "Stage-1 Cyclic Deduplication, Covalent Geometry, and Forbidden-Zone Clearance QC",
+      "purpose": "Deterministically screen all candidates (native and relaxed) for cyclic rotation uniqueness, head-to-tail covalent bond geometry (1.28-1.38 A, OXT absent, amide angles), steric clashes, and zero forbidden-zone occlusion.",
+      "local_plugins": [
+        {
+          "plugin": "org.gx.macrocycle-stage1-filter@1.2.1",
+          "capability": "macrocycle-stage1-filter@4",
+          "env_id": "control-plane-python",
+          "key_parameters": {
+            "bond_min_angstrom": 1.28,
+            "bond_max_angstrom": 1.38,
+            "require_struct_conn": "true",
+            "min_clash_angstrom": 2.0
+          }
+        }
+      ]
+    },
+    {
+      "stage_id": "stage_4_orthogonal_multi_engine_refold",
+      "name": "Multi-Engine Orthogonal Cyclic Co-Folding (Boltz-2 + Protenix v2 + AF3/HighFold4)",
+      "purpose": "Independently refold Stage-1 survivors with orthogonal structure predictors using covalent cyclic closure constraints, shared target MSA/templates (peptide msa=empty), and unified gx.evaluation_criteria/2 metrics (RMSD, pLDDT, ipTM, iPAE, closure integrity, forbidden clearance).",
+      "local_plugins": [
+        {
+          "plugin": "org.gx.macrocycle-cofold-eval@1.2.1",
+          "capability": "macrocycle-boltz2-cofold-eval@4",
+          "env_id": "boltz2_latest",
+          "cyclic_mechanism": "Boltz-2 YAML cyclic: true on binder chain"
+        },
+        {
+          "plugin": "org.gx.model-protenix@1.1.0",
+          "capability": "protenix-macrocycle-cofold-eval@1",
+          "env_id": "gx-protenix",
+          "cyclic_mechanism": "Protenix v2 covalent_bonds [{entity1, copy1, position1: 1, atom1: 'N', entity2, copy2, position2: L, atom2: 'C'}] + target unpairedMsaPath reuse + peptide empty MSA"
+        },
+        {
+          "plugin": "org.gx.model-af3@1.1.0",
+          "capability": "af3-macrocycle-cofold-eval@1",
+          "env_id": "auox8-af3-v14",
+          "cyclic_mechanism": "HighFold4-compatible AF3 bondedAtomPairs [[binder_chain, 1, 'N'], [binder_chain, L, 'C']] + target data.json MSA/templates reuse + peptide empty MSA/templates"
+        }
+      ]
+    },
+    {
+      "stage_id": "stage_5_cohort_audit_and_recipe_crystallization",
+      "name": "Seven-Dimension CandidateCohort Ledger Audit & Reusable Recipe Saving",
+      "purpose": "Reconcile cross-engine metrics and full denominators (generated -> unique -> stage1_passed -> refolded -> joint_passed), verify zero target mutations and single target MSA reuse, and persist the verified workflow via gx_save_recipe.",
+      "local_plugins": [
+        {
+          "plugin": "org.gx.knowledge.macrocycle-design-playbook@1.2.1",
+          "capability": "macrocycle-design-playbook@1.2.1",
+          "role": "Verdict discipline and anti-laundering reporting specification"
+        }
+      ]
+    }
+  ],
+  "cyclization_preservation_invariants": {
+    "head_to_tail_amide_ideal_angstrom": 1.33,
+    "head_to_tail_strict_window_angstrom": [1.28, 1.38],
+    "head_to_tail_screening_window_angstrom": [1.03, 1.63],
+    "oxt_forbidden_at_closing_c_terminus": true,
+    "ca_c_n_angle_deg_range": [85.0, 155.0],
+    "c_n_ca_angle_deg_range": [85.0, 180.0],
+    "o_c_n_angle_deg_range": [85.0, 160.0],
+    "min_closing_ca_ca_angstrom": 2.2,
+    "anti_laundering_rule": "Native model _struct_conn and bridge/post-relax GX-added _struct_conn MUST carry distinct parent/child SHA-256 digests and topology_evidence fields so downstream filters never launder bridge annotations as raw model connectivity.",
+    "receptor_immutability_rule": "Target receptor chain sequence must have 0 mutations across generation, MPNN sequence design, PyRosetta bridge relaxation, and multi-engine refolding."
+  }
+}

@@ -144,6 +144,25 @@ def active_options(conn, rid, inputs):
     return {ref: pin for ref, pin in choices.items() if "digest" in pin and (allowed is None or ref in allowed)}
 
 
+def _unified_collections(site: dict, release_collections: dict) -> dict:
+    """Merge site access and release collection tables so switching between default_site and
+    explicit capability_collections never drops cards from the unified base set."""
+    merged: dict = {}
+    for source in (site or {}, release_collections or {}):
+        for col_name, providers in source.items():
+            if not isinstance(providers, dict):
+                continue
+            bucket = merged.setdefault(col_name, {})
+            for prov, methods in providers.items():
+                if not isinstance(methods, list):
+                    continue
+                existing = bucket.setdefault(prov, [])
+                for ref in methods:
+                    if ref not in existing:
+                        existing.append(ref)
+    return merged
+
+
 def freeze_scope(spec):
     """Expand authorized collections once, without attaching or enabling a method."""
     explicit = options(spec)
@@ -161,8 +180,8 @@ def freeze_scope(spec):
     names = spec.get("capability_collections")
     default_site = (harness_policy.enabled(spec) and names is None and
                     not any(k in spec for k in ("capability_collections", "capabilities", "capability_options")))
+    site = json.loads((config.CONFIG_DIR / "science_site_access.json").read_text())
     if default_site:
-        site = json.loads((config.CONFIG_DIR / "science_site_access.json").read_text())
         names = list(site)
     elif "capability_collections" not in spec:
         names = [] if "capabilities" in spec or "capability_options" in spec else ["public_sources"]
@@ -195,7 +214,7 @@ def freeze_scope(spec):
             choices[ref] = dict(choice)
     if names:
         release = json.loads((config.CONFIG_DIR / "workflow_packages.json").read_text())
-        collections = site if default_site else release.get("research_method_collections", {})
+        collections = _unified_collections(site, release.get("research_method_collections", {}))
         known = {"public_sources", "public_databases", "cpu_analysis", "archived_structure"} | collections.keys()
         if len(set(names)) != len(names) or set(names) - known:
             raise SchemaInvalid("Choose distinct capability_collections from " + ", ".join(sorted(known)))

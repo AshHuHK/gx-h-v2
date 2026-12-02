@@ -8,7 +8,7 @@ import sys
 from .. import config
 from ..context import Ctx
 from ..domain import ids
-from ..errors import ContentHashMismatch, SchemaInvalid, VersionImmutable
+from ..errors import ContentHashMismatch, EnvNotReady, SchemaInvalid, VersionImmutable
 from ..persistence import store
 from . import environments, manifest, registry
 
@@ -46,7 +46,13 @@ def _ensure_environment(ctx, env_id):
             "SELECT 1 FROM environments WHERE env_id=?", (env_id,)).fetchone():
         environments.register(ctx.conn, {"env_id": env_id, "kind": "SYSTEM_BINARY",
                                          "python_executable": os.path.abspath(sys.executable)}, actor=ctx.actor)
-    else:
+        return
+    try:
+        environments.get(ctx.conn, env_id)
+    except EnvNotReady:
+        if not ctx.conn.in_transaction:
+            from . import science_sites
+            science_sites.ensure_registered(ctx.conn, env_id, actor=ctx.actor)
         environments.get(ctx.conn, env_id)
 
 

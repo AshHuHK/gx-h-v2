@@ -196,9 +196,36 @@ def _parse_required_governed_roles(raw):
 
 
 def _resolve_required_governed_roles(conn, run_id, cap, *, local=None, bundle=None):
-    """Resolve required_governed_roles from catalog descriptor, provider plugin labels, bundle manifest, or @2/@3 fallback."""
+    """Resolve required_governed_roles strictly for `cap`'s own declared input roles.
+
+    Never bleeds a package-level ``gx_required_governed_roles`` label onto sibling
+    capabilities in a multi-capability package that do not declare those input roles
+    or omitted ``describe()`` while another sibling explicitly declared governed roles.
+    """
     from . import capability_views
+    from ..capabilities import manifest as cap_manifest, registry
     from ..plugins import goal
+
+    manifest_doc = bundle.get("manifest") if isinstance(bundle, dict) else None
+    if not isinstance(manifest_doc, dict):
+        try:
+            manifest_doc = registry.candidate(conn, cap)["manifest"]
+        except Exception:
+            manifest_doc = None
+    cap_input_roles = (
+        set(cap_manifest.input_roles(manifest_doc))
+        if isinstance(manifest_doc, dict)
+        and isinstance(manifest_doc.get("entry"), dict)
+        and "argv_template" in manifest_doc["entry"]
+        else None
+    )
+
+    def _converge(roles_tuple):
+        if roles_tuple is None:
+            return None
+        if cap_input_roles is None:
+            return roles_tuple
+        return tuple(r for r in roles_tuple if r in cap_input_roles)
 
     entry = None
     if isinstance(local, dict) and isinstance(local.get("descriptor"), dict):
@@ -226,31 +253,45 @@ def _resolve_required_governed_roles(conn, run_id, cap, *, local=None, bundle=No
         if "required_governed_roles" in entry and entry["required_governed_roles"] is not None:
             parsed = _parse_required_governed_roles(entry["required_governed_roles"])
             if parsed is not None:
-                return parsed
+                return _converge(parsed)
         if entry.get("plugin"):
             try:
                 pkg = goal._provider(entry)
             except Exception:
                 pkg = None
             if pkg is not None and "gx_required_governed_roles" in pkg.manifest.labels:
-                parsed = _parse_required_governed_roles(pkg.manifest.labels["gx_required_governed_roles"])
-                if parsed is not None:
-                    return parsed
+                # Guard multi-capability packages: if this package registers multiple methods
+                # and sibling method(s) explicitly declare describe()->required_governed_roles
+                # while `cap` does not, NEVER bleed the package label onto `cap`!
+                pkg_methods = goal._methods(pkg)
+                allow_pkg_label = True
+                if len(pkg_methods) > 1:
+                    cap_hook = pkg.contributions.goal_methods.get(cap)
+                    if cap_hook is None or cap_hook.describe is None:
+                        other_has_describe = any(
+                            other_cap != cap and other_hook.describe is not None
+                            for other_cap, other_hook in pkg.contributions.goal_methods.items()
+                        )
+                        if other_has_describe:
+                            allow_pkg_label = False
+                if allow_pkg_label:
+                    parsed = _parse_required_governed_roles(pkg.manifest.labels["gx_required_governed_roles"])
+                    if parsed is not None:
+                        return _converge(parsed)
 
-    if isinstance(bundle, dict) and isinstance(bundle.get("manifest"), dict):
-        m = bundle["manifest"]
-        if "required_governed_roles" in m and m["required_governed_roles"] is not None:
-            parsed = _parse_required_governed_roles(m["required_governed_roles"])
+    if isinstance(manifest_doc, dict):
+        if "required_governed_roles" in manifest_doc and manifest_doc["required_governed_roles"] is not None:
+            parsed = _parse_required_governed_roles(manifest_doc["required_governed_roles"])
             if parsed is not None:
-                return parsed
-        labels = m.get("labels")
+                return _converge(parsed)
+        labels = manifest_doc.get("labels")
         if isinstance(labels, dict) and "gx_required_governed_roles" in labels:
             parsed = _parse_required_governed_roles(labels["gx_required_governed_roles"])
             if parsed is not None:
-                return parsed
+                return _converge(parsed)
 
     if cap in _BUILTIN_REQUIRED_GOVERNED_ROLES:
-        return _BUILTIN_REQUIRED_GOVERNED_ROLES[cap]
+        return _converge(_BUILTIN_REQUIRED_GOVERNED_ROLES[cap])
     return None
 
 

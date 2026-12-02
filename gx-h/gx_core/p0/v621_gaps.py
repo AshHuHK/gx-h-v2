@@ -203,7 +203,7 @@ def prepare(conn, task, decision):
         if harness_policy.enabled(brief):
             raise ScopeDenied("resolved_gaps accepts only gap_ref values from research_progress.open_gaps in this "
                               "Lead brief. Omit resolved_gaps if this decision does not resolve a registered gap.",
-                              details={"field": "resolved_gaps"})
+                              details={"field": "resolved_gaps", "open_gap_refs": sorted(gaps)})
         raise ScopeDenied("The requested gap must be open in this frozen Lead brief")
     visible = set(json.loads(task["visible_refs_json"]))
     if not set(decision["evidence_refs"]) <= visible:

@@ -149,6 +149,28 @@ def rate_refusal(error):
                                           for detail in info.values())
 
 
+def transient_transport_error(error):
+    """True for transient mid-stream network/transport disconnects (never auth/4xx errors)."""
+    if not isinstance(error, dict):
+        return False
+    info = error.get("codexErrorInfo")
+    if isinstance(info, dict):
+        for detail in info.values():
+            if isinstance(detail, dict) and isinstance(detail.get("httpStatusCode"), int):
+                code = detail["httpStatusCode"]
+                if 400 <= code < 500:
+                    return False
+                if code >= 500:
+                    return True
+    msg = str(error.get("message") or "").lower()
+    return (
+        "stream disconnected before completion" in msg
+        or "transport error: network error" in msg
+        or "error decoding response body" in msg
+        or "connection reset by peer" in msg
+    )
+
+
 def terminal_backoff(conn, binding, turn):
     """The official terminal error scopes the provider and explains a product-less turn."""
     if turn.get("status") != "failed":
@@ -157,7 +179,7 @@ def terminal_backoff(conn, binding, turn):
     bucket = "turn:" + turn["id"]
     with store.transaction(conn):
         prior = conn.execute("SELECT 1 FROM p0_provider_limits WHERE provider=? AND bucket=?", (provider,bucket)).fetchone()
-        if not prior and not rate_refusal(turn.get("error")):
+        if not prior and not rate_refusal(turn.get("error")) and not transient_transport_error(turn.get("error")):
             return False
         delivery = conn.execute(
             "SELECT 1 FROM p0_root_deliveries WHERE thread_id=? AND method='turn/start'"

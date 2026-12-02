@@ -1555,6 +1555,7 @@ def record_explicit_governing_adoptions(
             "WHERE excluded.event_id >= p0_branch_adopted_versions.event_id",
             (run_id, norm_branch, role, ref, sha, decision_ref, int(event_id), now),
         )
+        adoption_mode = str(item.get("adoption_mode") or "explicit")
         payload: dict[str, Any] = {
             "branch_id": norm_branch,
             "artifact_role": role,
@@ -1562,7 +1563,7 @@ def record_explicit_governing_adoptions(
             "artifact_sha256": sha,
             "decision_ref": decision_ref,
             "decision_event_id": int(event_id),
-            "adoption_mode": "explicit",
+            "adoption_mode": adoption_mode,
         }
         if item.get("embedded_in_target_spec"):
             payload["embedded_in_target_spec"] = True
@@ -1586,7 +1587,7 @@ def record_explicit_governing_adoptions(
             "decision_ref": decision_ref,
             "event_id": int(event_id),
             "adopted_at": now,
-            "adoption_mode": "explicit",
+            "adoption_mode": adoption_mode,
         }
         if item.get("embedded_in_target_spec"):
             record["embedded_in_target_spec"] = True

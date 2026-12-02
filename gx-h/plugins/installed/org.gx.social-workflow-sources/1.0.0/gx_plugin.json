@@ -1,0 +1,29 @@
+{
+  "id": "org.gx.social-workflow-sources",
+  "version": "1.0.0",
+  "api_version": "1.0",
+  "kind": "bundle",
+  "entrypoint": "plugin:register",
+  "gx_compat": ">=3.0,<4.0",
+  "dependencies": [],
+  "labels": {
+    "gx_capability_collections": "public_sources",
+    "gx_catalog_kind": "research",
+    "gx_catalog_aliases": "social workflow sources,WeChat search,XHS readonly,实战线索,社群线索,经验贴,公众号检索,小红书只读",
+    "gx_capability_tags": "community_source,social_workflow_sources,workflow_discovery,public_sources",
+    "gx_capability_tags_zh": "实战线索,社群线索,工作流调研,公众号只读,小红书只读"
+  },
+  "extensions": [
+    {
+      "id": "social-workflow-search",
+      "version": "1.0",
+      "contract": "capability"
+    },
+    {
+      "id": "social-workflow-methods",
+      "version": "1.0",
+      "contract": "goal_method"
+    }
+  ],
+  "description": "Read-only community workflow clue adapter for WeChat Sogou and local XHS 1954 status/search with immediate fail-closed fallback to social-source-intake@1 and academic literature."
+}

@@ -1,0 +1,59 @@
+{
+  "manifest": {
+    "capability_id": "zenodo-source-readonly",
+    "version": "1",
+    "kind": "SCIENTIFIC_TOOL",
+    "env_id": "control-plane-python",
+    "entry": {
+      "argv_template": [
+        "{env.python}",
+        "-I",
+        "-B",
+        "{entry_script}",
+        "zenodo",
+        "--record-id={param.record_id}",
+        "--query={param.query}",
+        "--size={param.size}",
+        "--out",
+        "{out.dir}"
+      ]
+    },
+    "method_card": {
+      "family": "open_repository_source",
+      "objective": "Retrieve read-only Zenodo record metadata, DOI, creators, licence, and file checksum inventory (without downloading bulk weights or datasets).",
+      "mechanism": "Use inputs=[] and supply either record_id (numeric Zenodo record ID) or query (search string, optional size 1..10). All HTTPS GET requests use the explicit Clash proxy tunnel against zenodo.org only.",
+      "estimator": "zenodo-snapshot.json and acquisition.json record exact HTTP status, raw JSON SHA-256, record DOIs, descriptions, and upstream file sizes/checksums with bulk_downloads_attempted=0.",
+      "training_data_lineage": "Public Zenodo REST API metadata; no trained model."
+    },
+    "source": {
+      "path": "{harness}/plugins/installed/org.gx.open-repo-sources/1.0.0/methods/open_repos.py",
+      "sha256": "2ea6aba179b7b122908aa9edf599feba851ee2417a08560c1aebc635aca8e5c2"
+    },
+    "licence": "GX release source. Upstream Zenodo records retain their respective licences.",
+    "licence_basis": "Read-only Zenodo REST API metadata queries; no bulk file downloads.",
+    "resources": {
+      "cpu_threads": 1,
+      "wall_seconds": 90
+    },
+    "weights": [],
+    "required_data": [],
+    "outputs": [
+      {
+        "name": "zenodo-snapshot.json",
+        "kind": "file:zenodo_source_snapshot",
+        "nature": "analysis",
+        "required": true,
+        "media_type": "application/json"
+      },
+      {
+        "name": "acquisition.json",
+        "kind": "file:source_acquisition",
+        "nature": "analysis",
+        "required": true,
+        "media_type": "application/json"
+      }
+    ],
+    "limitations": "Metadata and file-checksum inventory only; never downloads Zenodo payload archives or model weights."
+  },
+  "entry_script": "methods/open_repos.py"
+}

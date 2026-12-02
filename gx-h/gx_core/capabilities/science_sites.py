@@ -20,6 +20,7 @@ from ..errors import SchemaInvalid
 from . import environments
 
 CONFIG_NAME = "science_environments.json"
+CONFIG_DIR_OVERRIDE: Path | None = None
 SCHEMA = "gx.science_environments/1"
 _TOKEN = re.compile(r"\$\{([A-Z][A-Z0-9_]*)\}")
 
@@ -32,7 +33,8 @@ ROOT_DEFAULTS = {
 
 
 def document() -> dict[str, Any]:
-    path = config.CONFIG_DIR / CONFIG_NAME
+    base_dir = CONFIG_DIR_OVERRIDE if CONFIG_DIR_OVERRIDE is not None else config.CONFIG_DIR
+    path = base_dir / CONFIG_NAME
     if not path.is_file():
         raise SchemaInvalid(f"{CONFIG_NAME} is not installed at this station",
                             details={"path": str(path)})
@@ -73,6 +75,74 @@ def _expand(value: str, site: Mapping[str, str]) -> str:
         return site[name]
 
     return _TOKEN.sub(swap, value)
+
+
+def spec_for(env_id: str, overrides: Mapping[str, str] | None = None) -> dict[str, Any] | None:
+    """Resolve a single declared environment from config/science_environments.json, or None if undeclared."""
+    entry = next((e for e in document()["environments"] if e.get("env_id") == env_id), None)
+    if entry is None:
+        return None
+    site = roots(overrides)
+    spec: dict[str, Any] = {"env_id": entry["env_id"], "kind": entry["kind"]}
+    for key in ("prefix", "python_executable"):
+        if entry.get(key):
+            spec[key] = _expand(entry[key], site)
+    for key in ("requirements", "binaries", "binary_probes", "limitations", "execution_host"):
+        if entry.get(key):
+            spec[key] = entry[key]
+    problems = environments.spec_problems(spec)
+    if problems:
+        raise SchemaInvalid(
+            f"declared environment {entry['env_id']!r} is not a usable specification: "
+            f"{problems[0]}", details={"env_id": entry["env_id"], "problems": problems})
+    return spec
+
+
+def ensure_registered(
+    conn,
+    env_id: str,
+    *,
+    actor: str = "gx-env-auto",
+    overrides: Mapping[str, str] | None = None,
+) -> dict[str, Any] | None:
+    """Lazily probe and register one declared environment on first use, reusing valid records.
+
+    Both production and tests share this exact path; tests only swap site data
+    (e.g. GX_ASH_PROJ_ROOT or config.CONFIG_DIR). Never runs a probe inside an active
+    SQLite transaction and never raises on a missing/unconfigured site root or broken env.
+    """
+    from .. import contracts
+
+    if not env_id or env_id == "control-plane-python":
+        return None
+    view = environments.readiness_view(conn, env_id)
+    if view["registered"]:
+        if view["ready"] or view["same_host"]:
+            return {
+                "env_id": env_id,
+                "status": view["status"],
+                "ready": bool(view["ready"]),
+                "reused": True,
+                "reasons": list(view.get("probe_reasons") or view.get("reasons") or ()),
+            }
+    if conn.in_transaction:
+        return None
+    try:
+        spec = spec_for(env_id, overrides=overrides)
+    except SchemaInvalid:
+        return None
+    if spec is None:
+        return None
+    observed = environments.probe(spec)  # starts processes: strictly outside any transaction
+    written = environments.register(conn, spec, actor=actor, run_probe=False, observed=observed)
+    ready_states = set(contracts.states()["machines"][environments.MACHINE]["ready"])
+    return {
+        "env_id": written["env_id"],
+        "status": written["environment_status"],
+        "ready": written["environment_status"] in ready_states,
+        "reused": False,
+        "reasons": list(written.get("reasons") or ()),
+    }
 
 
 def specs(overrides: Mapping[str, str] | None = None) -> list[dict[str, Any]]:

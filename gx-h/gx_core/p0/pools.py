@@ -270,7 +270,15 @@ def _kimi_catalog_document(extra_model: str | None = None) -> dict[str, Any]:
     return {"models": entries}
 
 
-def _kimi_config_toml(*, model: str, models_path: Path, base_url: str, env_key: str) -> str:
+def _kimi_config_toml(
+    *,
+    model: str,
+    models_path: Path,
+    base_url: str,
+    env_key: str,
+    request_max_retries: int = 5,
+    stream_max_retries: int = 5,
+) -> str:
     return (
         f"model = {json.dumps(model)}\n"
         'model_provider = "kimi"\n'
@@ -294,8 +302,8 @@ def _kimi_config_toml(*, model: str, models_path: Path, base_url: str, env_key: 
         'wire_api = "responses"\n'
         "requires_openai_auth = false\n"
         "supports_websockets = false\n"
-        "request_max_retries = 0\n"
-        "stream_max_retries = 0\n"
+        f"request_max_retries = {int(request_max_retries)}\n"
+        f"stream_max_retries = {int(stream_max_retries)}\n"
         "\n"
         "[model_providers.kimi.capabilities]\n"
         'remote_compaction = "unsupported"\n'
@@ -353,11 +361,14 @@ def ensure_pool_home(
     models_path = home / "models.json"
     config_path = home / "config.toml"
     catalog_text = json.dumps(_kimi_catalog_document(chosen_model), indent=2, ensure_ascii=False) + "\n"
+    retries = 0 if test_mode else 5
     config_text = _kimi_config_toml(
         model=chosen_model,
         models_path=models_path,
         base_url=base_url,
         env_key=env_key,
+        request_max_retries=retries,
+        stream_max_retries=retries,
     )
     _atomic_write_text(models_path, catalog_text, mode=0o600)
     _atomic_write_text(config_path, config_text, mode=0o600)

@@ -119,7 +119,13 @@ class Wave1MsaChainStaticAndNegativeTests(unittest.TestCase):
             "capability_collections": ["fold_orthogonal"],
         })
         explicit_by_method = {row["method"]: row for row in explicit_scope["capability_options"]}
-        self.assertEqual(set(explicit_by_method), FOLD_ORTHOGONAL_EXPECTED)
+        wave2_fold_orthogonal = {
+            "af3-msa-template-search@2",
+            "af3-macrocycle-cofold-eval@1",
+            "protenix-macrocycle-cofold-eval@1",
+        }
+        self.assertTrue(FOLD_ORTHOGONAL_EXPECTED <= set(explicit_by_method))
+        self.assertEqual(set(explicit_by_method) - FOLD_ORTHOGONAL_EXPECTED, wave2_fold_orthogonal)
         for m in FOLD_ORTHOGONAL_EXPECTED:
             self.assertEqual(explicit_by_method[m]["provider"], default_by_method[m]["provider"])
             self.assertEqual(explicit_by_method[m]["digest"], default_by_method[m]["digest"])

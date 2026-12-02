@@ -12,7 +12,7 @@ from ..capabilities import input_domain, manifest, shipped
 from ..errors import GxError, SchemaInvalid, ScopeDenied
 from ..plugins import goal, loader
 from ..plugins.author_api import _copy_schema
-from . import capability_views, catalog_facts, catalog_resources, catalog_terms, harness_policy, intent, method_health, module_methods, v62_catalog
+from . import capability_views, catalog_facts, catalog_resources, catalog_taxonomy, catalog_terms, harness_policy, intent, method_health, module_methods, v62_catalog
 
 
 class _InstalledCatalog(NamedTuple):
@@ -43,9 +43,36 @@ def _version_order(value):
 
 
 def _snapshot():
-    paths = [config.CONFIG_DIR / name for name in ("workflow_packages.json", "shipped.json")]
-    revisions = tuple((p.stat().st_ino, p.stat().st_size, p.stat().st_mtime_ns) for p in paths)
+    paths = [config.CONFIG_DIR / name for name in ("workflow_packages.json", "shipped.json", "method_card_taxonomy.json")]
+    revisions = tuple(
+        (p.stat().st_ino, p.stat().st_size, p.stat().st_mtime_ns) if p.is_file() else (0, 0, 0)
+        for p in paths
+    )
     return _installed(config.HARNESS_ROOT, config.CONFIG_DIR, revisions)
+
+
+def _split_tags(value):
+    if isinstance(value, str):
+        parts = re.split(r"[,，;；]+", value)
+    elif isinstance(value, (list, tuple)):
+        parts = [item for item in value if isinstance(item, str)]
+    else:
+        return []
+    return list(dict.fromkeys(item.strip() for item in parts if isinstance(item, str) and item.strip()))
+
+
+def _method_tag_values(method, key):
+    if not isinstance(method, dict):
+        return []
+    values = []
+    values.extend(_split_tags(method.get(key)))
+    labels = method.get("labels")
+    if isinstance(labels, dict):
+        values.extend(_split_tags(labels.get(key)))
+    card = method.get("method_card")
+    if isinstance(card, dict):
+        values.extend(_split_tags(card.get(key)))
+    return list(dict.fromkeys(values))
 
 
 @lru_cache(maxsize=4)
@@ -60,26 +87,45 @@ def _installed(root, directory, revisions):
     local_terms, translations = catalog_terms.declarations(packages.plugins.values(), unavailable)
     for package in packages.plugins.values():
         labels = package.manifest.labels
-        collections = [t.strip() for t in labels.get("gx_capability_collections", "").split(",") if t.strip()]
-        aliases = [t.strip() for t in labels.get("gx_catalog_aliases", "").split(",") if t.strip()]
+        collections = _split_tags(labels.get("gx_capability_collections", ""))
+        aliases = _split_tags(labels.get("gx_catalog_aliases", ""))
+        pkg_tags = _split_tags(labels.get("gx_capability_tags", ""))
+        pkg_tags_zh = _split_tags(labels.get("gx_capability_tags_zh", ""))
+        pkg_capability_tags = list(dict.fromkeys([*pkg_tags, *pkg_tags_zh]))
         declared_kind = labels.get("gx_catalog_kind")
         provider = package.pin.id + "@" + package.pin.version
+        pkg_native_tax = catalog_taxonomy.native_plugin_taxonomy(package)
         if package.knowledge_skill:
             card = _copy_schema(package.knowledge_skill, freeze=False)
+            skill_tags = list(dict.fromkeys([*pkg_tags, *_split_tags(card.get("gx_capability_tags"))]))
+            skill_tags_zh = list(dict.fromkeys([*pkg_tags_zh, *_split_tags(card.get("gx_capability_tags_zh"))]))
             skills.append(dict(card, provider=provider, digest=package.pin.digest, kind="skill",
-                               status="available", use="knowledge_only", execution_granted=False))
+                               status="available", use="knowledge_only", execution_granted=False,
+                               views=["workflow"], resource_form="knowledge_playbook",
+                               executable_workflow=False, linked_knowledge=True,
+                               collections=collections, aliases=aliases,
+                               gx_capability_tags=skill_tags, gx_capability_tags_zh=skill_tags_zh,
+                               capability_tags=list(dict.fromkeys([*skill_tags, *skill_tags_zh]))))
         for cap, ref in goal._methods(package).items():
+            method_tags = []
+            method_tags_zh = []
+            slot_specs = []
             if cap == ref:
                 if cap not in builtins or (package.contributions.workflows and cap not in package.contributions.goal_methods):
                     continue
                 card = builtins[cap]
+                slot_specs = [{"role": r, "order": idx, "required": True, "optional": False}
+                              for idx, r in enumerate(card.get("inputs", ()))]
             else:
                 try:
                     bundle = shipped._package_bundle(package, ref)
                     method = bundle["manifest"]
+                    method_tags = _method_tag_values(method, "gx_capability_tags")
+                    method_tags_zh = _method_tag_values(method, "gx_capability_tags_zh")
+                    slot_specs = catalog_taxonomy.input_slot_specs(method)
                     card = v62_catalog._public_card({
                         "capability_version": cap, "portable_sha256": shipped.portable_digest(bundle),
-                        "method": method["method_card"], "inputs": manifest.input_roles(method), "outputs": method["outputs"],
+                        "method": method["method_card"], "inputs": manifest.ordered_input_roles(method), "outputs": method["outputs"],
                         "limitations": method.get("limitations"), "applicable_domain": method.get("applicable_domain"),
                         **manifest.cost_card(method["resources"]),
                     }, metric_contract=True)
@@ -89,16 +135,252 @@ def _installed(root, directory, revisions):
                     unavailable.append(f"{provider} / {cap}")
                     continue
             terms = local_terms.get((provider, cap)) or translations.get((provider, cap, card["portable_sha256"]), {})
-            rows.append(dict(card, provider=provider, provider_sha256=package.pin.digest,
-                             aliases=[*aliases, *terms.get("aliases", ())], collections=collections,
-                             **({"names": terms["names"], "_prior_aliases": aliases} if terms else {}),
-                             **({"catalog_kind": declared_kind} if declared_kind in ("research", "database") else {})))
+            all_tags = list(dict.fromkeys([*pkg_tags, *method_tags]))
+            all_tags_zh = list(dict.fromkeys([*pkg_tags_zh, *method_tags_zh]))
+            capability_tags = list(dict.fromkeys([*all_tags, *all_tags_zh])) if (all_tags or all_tags_zh) else list(pkg_capability_tags)
+            tax = catalog_taxonomy.resolve_method_taxonomy(
+                capability_version=cap,
+                provider=provider,
+                portable_sha256=card.get("portable_sha256"),
+                provider_sha256=package.pin.digest,
+                native_entry=pkg_native_tax.get(cap),
+            )
+            row_entry = dict(
+                card,
+                provider=provider,
+                provider_sha256=package.pin.digest,
+                aliases=[*aliases, *terms.get("aliases", ())],
+                collections=collections,
+                gx_capability_tags=all_tags,
+                gx_capability_tags_zh=all_tags_zh,
+                capability_tags=capability_tags,
+                input_slot_specs=slot_specs,
+                **({"names": terms["names"], "_prior_aliases": aliases} if terms else {}),
+                **({"catalog_kind": declared_kind} if declared_kind in ("research", "database") else {}),
+            )
+            if tax:
+                row_entry.update(tax)
+            rows.append(row_entry)
             provided.add(cap)
-    rows.extend(dict(card, provider=None, collections=[], aliases=[])
+    rows.extend(dict(card, provider=None, collections=[], aliases=[],
+                     input_slot_specs=[{"role": r, "order": idx, "required": True, "optional": False}
+                                       for idx, r in enumerate(card.get("inputs", ()))],
+                     gx_capability_tags=[], gx_capability_tags_zh=[], capability_tags=[])
                 for cap, card in builtins.items() if cap not in provided)
     methods = sorted(rows, key=lambda row: (_version_order(row["capability_version"]), _version_order(row["provider"] or "")))
     skills.sort(key=lambda row: (_version_order(row["reference"]), _version_order(row.get("provider") or "")))
     return _InstalledCatalog(tuple(methods), tuple(unavailable), tuple(skills))
+
+
+# Bidirectional Simplified/Traditional CJK folding table (Traditional -> canonical Simplified).
+_T2S_CHARS = (
+    ("環", "环"), ("設", "设"), ("計", "计"), ("點", "点"), ("標", "标"), ("復", "复"), ("複", "复"),
+    ("疊", "叠"), ("摺", "折"), ("對", "对"), ("齊", "齐"), ("獻", "献"), ("論", "论"), ("資", "资"),
+    ("庫", "库"), ("劑", "剂"), ("鍵", "键"), ("鏈", "链"), ("閉", "闭"), ("開", "开"), ("驗", "验"),
+    ("證", "证"), ("評", "评"), ("準", "准"), ("則", "则"), ("規", "规"), ("範", "范"), ("篩", "筛"),
+    ("選", "选"), ("濾", "滤"), ("過", "过"), ("檢", "检"), ("構", "构"), ("結", "结"), ("預", "预"),
+    ("測", "测"), ("圖", "图"), ("譜", "谱"), ("號", "号"), ("編", "编"), ("殘", "残"), ("從", "从"),
+    ("頭", "头"), ("體", "体"), ("單", "单"), ("雙", "双"), ("價", "价"), ("與", "与"), ("為", "为"),
+    ("無", "无"), ("萬", "万"), ("產", "产"), ("動", "动"), ("態", "态"), ("電", "电"), ("親", "亲"),
+    ("離", "离"), ("質", "质"), ("達", "达"), ("溫", "温"), ("熱", "热"), ("穩", "稳"), ("實", "实"),
+    ("戰", "战"), ("線", "线"), ("應", "应"), ("變", "变"), ("轉", "转"), ("換", "换"), ("優", "优"),
+    ("異", "异"), ("誤", "误"), ("報", "报"), ("據", "据"), ("訊", "讯"), ("網", "网"), ("頁", "页"),
+    ("倉", "仓"), ("檔", "档"), ("記", "记"), ("錄", "录"), ("說", "说"), ("註", "注"), ("釋", "释"),
+    ("連", "连"), ("接", "接"), ("讀", "读"), ("寫", "写"), ("鎖", "锁"), ("綁", "绑"), ("掛", "挂"),
+    ("載", "载"), ("運", "运"), ("執", "执"), ("啟", "启"), ("終", "终"), ("邊", "边"), ("區", "区"),
+    ("層", "层"), ("級", "级"), ("階", "阶"), ("組", "组"), ("類", "类"), ("種", "种"), ("項", "项"),
+    ("條", "条"), ("總", "总"), ("統", "统"), ("關", "关"), ("係", "系"), ("聯", "联"), ("補", "补"),
+    ("備", "备"), ("數", "数"), ("學", "学"), ("術", "术"), ("機", "机"), ("導", "导"), ("護", "护"),
+    ("衛", "卫"), ("藥", "药"), ("醫", "医"), ("診", "诊"), ("斷", "断"), ("療", "疗"), ("抗", "抗"),
+    ("細", "细"), ("組", "组"), ("織", "织"), ("遺", "遗"), ("傳", "传"), ("譯", "译"), ("轉", "转"),
+    ("錄", "录"), ("殼", "壳"), ("膜", "膜"), ("酶", "酶"), ("醣", "糖"), ("酸", "酸"), ("鹼", "碱"),
+    ("鹽", "盐"), ("氫", "氢"), ("氧", "氧"), ("氮", "氮"), ("碳", "碳"), ("硫", "硫"), ("磷", "磷"),
+    ("側", "侧"), ("軸", "轴"), ("旋", "旋"), ("角", "角"), ("距", "距"), ("鄰", "邻"), ("近", "近"),
+    ("遠", "远"), ("淨", "净"), ("遮", "遮"), ("擋", "挡"), ("錨", "锚"), ("釘", "钉"), ("鬆", "松"),
+    ("弛", "弛"), ("橋", "桥"), ("帳", "账"), ("審", "审"), ("簽", "签"), ("門", "门"), ("禁", "禁"),
+    ("棄", "弃"), ("捨", "舍"), ("擇", "择"), ("獨", "独"), ("專", "专"), ("廣", "广"), ("擴", "扩"),
+    ("壓", "压"), ("縮", "缩"), ("減", "减"), ("增", "增"), ("長", "长"), ("短", "短"), ("寬", "宽"),
+    ("窄", "窄"), ("強", "强"), ("弱", "弱"), ("輕", "轻"), ("重", "重"), ("鮮", "鲜"), ("舊", "旧"),
+    ("歷", "历"), ("歸", "归"), ("納", "纳"), ("匯", "汇"), ("節", "节"), ("點", "点"), ("劃", "划"),
+    ("創", "创"), ("建", "建"), ("製", "制"), ("造", "造"), ("發", "发"), ("佈", "布"), ("裝", "装"),
+    ("顯", "显"), ("隱", "隐"), ("藏", "藏"), ("獲", "获"), ("取", "取"), ("傳", "传"), ("遞", "递"),
+    ("進", "进"), ("退", "退"), ("還", "还"), ("這", "这"), ("個", "个"), ("們", "们"), ("來", "来"),
+    ("時", "时"), ("間", "间"), ("後", "后"), ("裡", "里"), ("裏", "里"), ("麼", "么"), ("嗎", "吗"),
+    ("會", "会"), ("能", "能"), ("將", "将"), ("當", "当"), ("從", "从"), ("經", "经"), ("於", "于"),
+    ("與", "与"), ("及", "及"), ("並", "并"), ("僅", "仅"), ("隻", "只"), ("幾", "几"), ("處", "处"),
+    ("所", "所"), ("該", "该"), ("對", "对"), ("針", "针"), ("關", "关"), ("關於", None),
+    ("沉", "沉"), ("積", "积"), ("勝", "胜"), ("狀", "状"), ("陰", "阴"), ("陽", "阳"), ("極", "极"),
+    ("團", "团"), ("群", "群"), ("社", "社"), ("貼", "贴"), ("帖", "帖"), ("絡", "络"), ("碼", "码"),
+    ("源", "源"), ("權", "权"), ("限", "限"), ("額", "额"), ("預", "预"), ("算", "算"), ("費", "费"),
+    ("耗", "耗"), ("幣", "币"), ("銀", "银"), ("鐵", "铁"), ("銅", "铜"), ("鋅", "锌"), ("鈣", "钙"),
+    ("鎂", "镁"), ("鉀", "钾"), ("鈉", "钠"), ("氯", "氯"), ("溴", "溴"), ("碘", "碘"), ("氟", "氟"),
+    ("矽", "硅"), ("鋁", "铝"), ("鉛", "铅"), ("汞", "汞"), ("鉑", "铂"), ("鈀", "钯"), ("鎳", "镍"),
+    ("鉻", "铬"), ("錳", "锰"), ("鈷", "钴"), ("鈦", "钛"), ("釩", "钒"), ("鎢", "钨"), ("鉬", "钼"),
+    ("裂", "裂"), ("隙", "隙"), ("縫", "缝"), ("溝", "沟"), ("槽", "槽"), ("腔", "腔"), ("囊", "囊"),
+    ("聚", "聚"), ("酯", "酯"), ("烴", "烃"), ("醇", "醇"), ("酚", "酚"), ("醚", "醚"), ("醛", "醛"),
+    ("酮", "酮"), ("醯", "酰"), ("胺", "胺"), ("氨", "氨"), ("脲", "脲"), ("胍", "胍"), ("咪", "咪"),
+    ("唑", "唑"), ("吡", "吡"), ("啶", "啶"), ("嘧", "嘧"), ("嘌", "嘌"), ("呤", "呤"), ("吲", "吲"),
+    ("哚", "哚"), ("苯", "苯"), ("萘", "萘"), ("蒽", "蒽"), ("菲", "菲"), ("噻", "噻"), ("吩", "吩"),
+    ("呋", "呋"), ("喃", "喃"), ("羥", "羟"), ("羧", "羧"), ("羰", "羰"), ("巰", "巯"), ("磺", "磺"),
+    ("硝", "硝"), ("亞", "亚"), ("過", "过"), ("順", "顺"), ("反", "反"), ("鄰", "邻"), ("間", "间"),
+    ("對", "对"), ("手", "手"), ("鏡", "镜"), ("像", "像"), ("構", "构"), ("型", "型"), ("異", "异"),
+    ("業", "业"), ("場", "场"), ("廠", "厂"), ("園", "园"), ("館", "馆"), ("廳", "厅"), ("閣", "阁"),
+    ("書", "书"), ("刊", "刊"), ("誌", "志"), ("冊", "册"), ("卷", "卷"), ("篇", "篇"), ("章", "章"),
+    ("節", "节"), ("段", "段"), ("句", "句"), ("詞", "词"), ("語", "语"), ("譯", "译"), ("漢", "汉"),
+    ("繁", "繁"), ("簡", "简"), ("體", "体"), ("彙", "汇"), ("總", "总"), ("綱", "纲"), ("領", "领"),
+    ("藍", "蓝"), ("綠", "绿"), ("紅", "红"), ("黃", "黄"), ("黑", "黑"), ("白", "白"), ("灰", "灰"),
+    ("紫", "紫"), ("橙", "橙"), ("青", "青"), ("銀", "银"), ("金", "金"), ("彩", "彩"), ("色", "色"),
+    ("調", "调"), ("研", "研"), ("究", "究"), ("探", "探"), ("索", "索"), ("查", "查"), ("詢", "询"),
+    ("問", "问"), ("題", "题"), ("答", "答"), ("解", "解"), ("決", "决"), ("策", "策"), ("略", "略"),
+    ("計", "计"), ("劃", "划"), ("案", "案"), ("議", "议"), ("討", "讨"), ("評", "评"), ("價", "价"),
+    ("值", "值"), ("率", "率"), ("比", "比"), ("例", "例"), ("度", "度"), ("量", "量"), ("數", "数"),
+    ("額", "额"), ("寬", "宽"), ("高", "高"), ("低", "低"), ("深", "深"), ("淺", "浅"), ("厚", "厚"),
+    ("薄", "薄"), ("粗", "粗"), ("細", "细"), ("快", "快"), ("慢", "慢"), ("早", "早"), ("晚", "晚"),
+    ("新", "新"), ("舊", "旧"), ("好", "好"), ("壞", "坏"), ("優", "优"), ("劣", "劣"), ("正", "正"),
+    ("負", "负"), ("真", "真"), ("假", "假"), ("對", "对"), ("錯", "错"), ("是", "是"), ("非", "非"),
+    ("確", "确"), ("定", "定"), ("認", "认"), ("可", "可"), ("許", "许"), ("禁", "禁"), ("止", "止"),
+    ("拒", "拒"), ("絕", "绝"), ("納", "纳"), ("收", "收"), ("集", "集"), ("合", "合"), ("併", "并"),
+    ("分", "分"), ("割", "割"), ("切", "切"), ("片", "片"), ("塊", "块"), ("區", "区"), ("域", "域"),
+    ("範", "范"), ("圍", "围"), ("界", "界"), ("限", "限"), ("制", "制"), ("約", "约"), ("束", "束"),
+    ("條", "条"), ("件", "件"), ("因", "因"), ("素", "素"), ("參", "参"), ("數", "数"), ("變", "变"),
+    ("量", "量"), ("常", "常"), ("函", "函"), ("式", "式"), ("陣", "阵"), ("列", "列"), ("表", "表"),
+    ("格", "格"), ("欄", "栏"), ("位", "位"), ("置", "置"), ("座", "座"), ("標", "标"), ("向", "向"),
+    ("張", "张"), ("場", "场"), ("勢", "势"), ("能", "能"), ("力", "力"), ("功", "功"), ("效", "效"),
+    ("應", "应"), ("活", "活"), ("性", "性"), ("特", "特"), ("徵", "征"), ("屬", "属"), ("質", "质"),
+    ("態", "态"), ("相", "相"), ("平", "平"), ("衡", "衡"), ("動", "动"), ("力", "力"), ("學", "学"),
+    ("熱", "热"), ("統", "统"), ("機", "机"), ("理", "理"), ("途", "途"), ("徑", "径"), ("步", "步"),
+    ("驟", "骤"), ("程", "程"), ("序", "序"), ("流", "流"), ("管", "管"), ("線", "线"), ("鏈", "链"),
+    ("環", "环"), ("節", "节"), ("迴", "回"), ("路", "路"), ("網", "网"), ("絡", "络"), ("結", "结"),
+    ("點", "点"), ("邊", "边"), ("權", "权"), ("重", "重"), ("層", "层"), ("次", "次"), ("序", "序"),
+    ("號", "号"), ("碼", "码"), ("鑰", "钥"), ("鎖", "锁"), ("憑", "凭"), ("證", "证"), ("簽", "签"),
+    ("章", "章"), ("印", "印"), ("戳", "戳"), ("摘", "摘"), ("要", "要"), ("核", "核"), ("驗", "验"),
+    ("查", "查"), ("審", "审"), ("計", "计"), ("監", "监"), ("控", "控"), ("測", "测"), ("試", "试"),
+    ("實", "实"), ("驗", "验"), ("對", "对"), ("照", "照"), ("基", "基"), ("準", "准"), ("參", "参"),
+    ("考", "考"), ("樣", "样"), ("本", "本"), ("群", "群"), ("體", "体"), ("個", "个"), ("例", "例"),
+    ("組", "组"), ("批", "批"), ("次", "次"), ("輪", "轮"), ("回", "回"), ("合", "合"), ("週", "周"),
+    ("期", "期"), ("頻", "频"), ("率", "率"), ("幅", "幅"), ("度", "度"), ("偏", "偏"), ("差", "差"),
+    ("誤", "误"), ("差", "差"), ("精", "精"), ("準", "准"), ("確", "确"), ("靈", "灵"), ("敏", "敏"),
+    ("特", "特"), ("異", "异"), ("覆", "覆"), ("蓋", "盖"), ("召", "召"), ("回", "回"), ("排", "排"),
+    ("名", "名"), ("序", "序"), ("權", "权"), ("衡", "衡"), ("衝", "冲"), ("突", "突"), ("矛", "矛"),
+    ("盾", "盾"), ("協", "协"), ("同", "同"), ("互", "互"), ("補", "补"), ("競", "竞"), ("爭", "争"),
+    ("替", "替"), ("代", "代"), ("換", "换"), ("補", "补"), ("充", "充"), ("修", "修"), ("復", "复"),
+    ("補", "补"), ("丁", "丁"), ("升", "升"), ("級", "级"), ("版", "版"), ("遷", "迁"), ("移", "移"),
+    ("兼", "兼"), ("容", "容"), ("適", "适"), ("配", "配"), ("器", "器"), ("插", "插"), ("件", "件"),
+    ("擴", "扩"), ("展", "展"), ("模", "模"), ("塊", "块"), ("組", "组"), ("件", "件"), ("套", "套"),
+    ("裝", "装"), ("包", "包"), ("庫", "库"), ("框", "框"), ("架", "架"), ("引", "引"), ("擎", "擎"),
+    ("核", "核"), ("心", "心"), ("底", "底"), ("座", "座"), ("平", "平"), ("台", "台"), ("臺", "台"),
+    ("站", "站"), ("點", "点"), ("端", "端"), ("口", "口"), ("協", "协"), ("議", "议"), ("介", "介"),
+    ("面", "面"), ("頁", "页"), ("屏", "屏"), ("幕", "幕"), ("窗", "窗"), ("視", "视"), ("圖", "图"),
+    ("繪", "绘"), ("畫", "画"), ("像", "像"), ("影", "影"), ("音", "音"), ("聲", "声"), ("訊", "讯"),
+    ("息", "息"), ("通", "通"), ("知", "知"), ("警", "警"), ("告", "告"), ("提", "提"), ("示", "示"),
+    ("幫", "帮"), ("助", "助"), ("導", "导"), ("覽", "览"), ("目", "目"), ("錄", "录"), ("索", "索"),
+    ("引", "引"), ("標", "标"), ("籤", "签"), ("類", "类"), ("別", "别"), ("詞", "词"), ("條", "条"),
+    ("別", "别"), ("名", "名"), ("稱", "称"), ("號", "号"), ("碼", "码"), ("識", "识"), ("別", "别"),
+    ("符", "符"), ("串", "串"), ("字", "字"), ("元", "元"), ("編", "编"), ("碼", "码"), ("格", "格"),
+    ("式", "式"), ("語", "语"), ("法", "法"), ("解", "解"), ("析", "析"), ("轉", "转"), ("換", "换"),
+    ("映", "映"), ("射", "射"), ("歸", "归"), ("一", "一"), ("化", "化"), ("標", "标"), ("準", "准"),
+    ("化", "化"), ("清", "清"), ("洗", "洗"), ("去", "去"), ("重", "重"), ("合", "合"), ("併", "并"),
+    ("拆", "拆"), ("分", "分"), ("聚", "聚"), ("類", "类"), ("分", "分"), ("類", "类"), ("迴", "回"),
+    ("歸", "归"), ("擬", "拟"), ("合", "合"), ("插", "插"), ("值", "值"), ("外", "外"), ("推", "推"),
+    ("採", "采"), ("樣", "样"), ("抽", "抽"), ("樣", "样"), ("隨", "随"), ("機", "机"), ("種", "种"),
+    ("子", "子"), ("確", "确"), ("定", "定"), ("性", "性"), ("隨", "随"), ("機", "机"), ("性", "性"),
+    ("機", "机"), ("率", "率"), ("分", "分"), ("佈", "布"), ("期", "期"), ("望", "望"), ("方", "方"),
+    ("差", "差"), ("標", "标"), ("準", "准"), ("差", "差"), ("信", "信"), ("賴", "赖"), ("區", "区"),
+    ("間", "间"), ("顯", "显"), ("著", "著"), ("檢", "检"), ("定", "定"), ("假", "假"), ("設", "设"),
+    ("檢", "检"), ("驗", "验"), ("統", "统"), ("計", "计"), ("量", "量"), ("相", "相"), ("關", "关"),
+    ("係", "系"), ("數", "数"), ("因", "因"), ("果", "果"), ("推", "推"), ("斷", "断"), ("論", "论"),
+    ("證", "证"), ("辯", "辩"), ("護", "护"), ("質", "质"), ("疑", "疑"), ("反", "反"), ("駁", "驳"),
+    ("裁", "裁"), ("決", "决"), ("判", "判"), ("斷", "断"), ("結", "结"), ("論", "论"), ("建", "建"),
+    ("議", "议"), ("決", "决"), ("策", "策"), ("執", "执"), ("行", "行"), ("落", "落"), ("實", "实"),
+    ("追蹤", None), ("追", "追"), ("蹤", "踪"), ("溯", "溯"), ("源", "源"), ("譜", "谱"), ("系", "系"),
+    ("遺", "遗"), ("留", "留"), ("歷", "历"), ("史", "史"), ("紀", "纪"), ("錄", "录"), ("檔", "档"),
+    ("案", "案"), ("庫", "库"), ("存", "存"), ("儲", "储"), ("備", "备"), ("份", "份"), ("還", "还"),
+    ("原", "原"), ("複", "复"), ("製", "制"), ("貼", "贴"), ("上", "上"), ("刪", "删"), ("除", "除"),
+    ("清", "清"), ("空", "空"), ("重", "重"), ("置", "置"), ("初", "初"), ("始", "始"), ("化", "化"),
+    ("終", "终"), ("止", "止"), ("中", "中"), ("斷", "断"), ("暫", "暂"), ("停", "停"), ("續", "续"),
+    ("執", "执"), ("行", "行"), ("復", "复"), ("原", "原"), ("回", "回"), ("滾", "滚"), ("撤", "撤"),
+    ("銷", "销"), ("重", "重"), ("做", "做"), ("提", "提"), ("交", "交"), ("發", "发"), ("送", "送"),
+    ("接", "接"), ("收", "收"), ("回", "回"), ("覆", "复"), ("響", "响"), ("應", "应"), ("請", "请"),
+    ("求", "求"), ("呼", "呼"), ("叫", "叫"), ("調", "调"), ("用", "用"), ("觸", "触"), ("發", "发"),
+    ("監", "监"), ("聽", "听"), ("訂", "订"), ("閱", "阅"), ("發", "发"), ("佈", "布"), ("推", "推"),
+    ("送", "送"), ("拉", "拉"), ("取", "取"), ("同", "同"), ("步", "步"), ("異", "异"), ("步", "步"),
+    ("並", "并"), ("行", "行"), ("併", "并"), ("發", "发"), ("串", "串"), ("行", "行"), ("順", "顺"),
+    ("序", "序"), ("佇", "队"), ("列", "列"), ("堆", "堆"), ("疊", "叠"), ("緩", "缓"), ("衝", "冲"),
+    ("快", "快"), ("取", "取"), ("暫", "暂"), ("存", "存"), ("持", "持"), ("久", "久"), ("化", "化"),
+    ("記", "记"), ("憶", "忆"), ("體", "体"), ("硬", "硬"), ("碟", "盘"), ("磁", "磁"), ("碟", "盘"),
+    ("處", "处"), ("理", "理"), ("器", "器"), ("顯", "显"), ("卡", "卡"), ("算", "算"), ("力", "力"),
+    ("集", "集"), ("群", "群"), ("節", "节"), ("點", "点"), ("伺", "伺"), ("服", "服"), ("器", "器"),
+    ("客", "客"), ("戶", "户"), ("端", "端"), ("宿", "宿"), ("主", "主"), ("機", "机"), ("容", "容"),
+    ("器", "器"), ("鏡", "镜"), ("像", "像"), ("環", "环"), ("境", "境"), ("依", "依"), ("賴", "赖"),
+    ("衝", "冲"), ("突", "突"), ("隔", "隔"), ("離", "离"), ("沙", "沙"), ("盒", "盒"), ("權", "权"),
+    ("限", "限"), ("安", "安"), ("全", "全"), ("加", "加"), ("密", "密"), ("解", "解"), ("密", "密"),
+    ("雜", "杂"), ("湊", "凑"), ("校", "校"), ("驗", "验"), ("和", "和"), ("完", "完"), ("整", "整"),
+    ("性", "性"), ("機", "机"), ("密", "密"), ("性", "性"), ("可", "可"), ("用", "用"), ("性", "性"),
+    ("可", "可"), ("靠", "靠"), ("性", "性"), ("可", "可"), ("重", "重"), ("複", "复"), ("性", "性"),
+    ("可", "可"), ("擴", "扩"), ("展", "展"), ("性", "性"), ("可", "可"), ("維", "维"), ("護", "护"),
+    ("性", "性"), ("穩", "稳"), ("健", "健"), ("性", "性"), ("魯", "鲁"), ("棒", "棒"), ("性", "性"),
+    ("泛", "泛"), ("化", "化"), ("過", "过"), ("擬", "拟"), ("合", "合"), ("欠", "欠"), ("擬", "拟"),
+    ("合", "合"), ("正", "正"), ("則", "则"), ("化", "化"), ("損", "损"), ("失", "失"), ("梯", "梯"),
+    ("度", "度"), ("權", "权"), ("重", "重"), ("參", "参"), ("數", "数"), ("超", "超"), ("參", "参"),
+    ("數", "数"), ("訓", "训"), ("練", "练"), ("微", "微"), ("調", "调"), ("推", "推"), ("理", "理"),
+    ("生", "生"), ("成", "成"), ("擴", "扩"), ("散", "散"), ("流", "流"), ("匹", "匹"), ("配", "配"),
+    ("注", "注"), ("意", "意"), ("力", "力"), ("編", "编"), ("碼", "码"), ("解", "解"), ("碼", "码"),
+    ("嵌", "嵌"), ("入", "入"), ("表", "表"), ("徵", "征"), ("特", "特"), ("徵", "征"), ("提", "提"),
+    ("取", "取"), ("融", "融"), ("合", "合"), ("對", "对"), ("齊", "齐"), ("預", "预"), ("訓", "训"),
+    ("練", "练"), ("零", "零"), ("樣", "样"), ("本", "本"), ("少", "少"), ("樣", "样"), ("本", "本"),
+    ("多", "多"), ("模", "模"), ("態", "态"), ("跨", "跨"), ("模", "模"), ("態", "态"), ("檢", "检"),
+    ("索", "索"), ("增", "增"), ("強", "强"), ("智", "智"), ("能", "能"), ("體", "体"), ("代", "代"),
+    ("理", "理"), ("協", "协"), ("作", "作"), ("編", "编"), ("排", "排"), ("調", "调"), ("度", "度"),
+    ("路", "路"), ("由", "由"), ("策", "策"), ("略", "略"), ("規", "规"), ("劃", "划"), ("反", "反"),
+    ("思", "思"), ("修", "修"), ("正", "正"), ("遞", "递"), ("歸", "归"), ("疊", "叠"), ("代", "代"),
+    ("循", "循"), ("環", "环"), ("條", "条"), ("件", "件"), ("分", "分"), ("支", "支"), ("跳", "跳"),
+    ("轉", "转"), ("返", "返"), ("回", "回"), ("輸", "输"), ("入", "入"), ("輸", "输"), ("出", "出"),
+    ("日", "日"), ("誌", "志"), ("錯", "错"), ("誤", "误"), ("異", "异"), ("常", "常"), ("堆", "堆"),
+    ("疊", "叠"), ("追", "追"), ("蹤", "踪"), ("除", "除"), ("錯", "错"), ("診", "诊"), ("斷", "断"),
+    ("乳", "乳"), ("糖", "糖"), ("酵", "酵"), ("母", "母"), ("海", "海"), ("藻", "藻"), ("水", "水"),
+    ("解", "解"), ("催", "催"), ("化", "化"), ("底", "底"), ("物", "物"), ("抑", "抑"), ("製", "制"),
+    ("激", "激"), ("活", "活"), ("受", "受"), ("體", "体"), ("配", "配"), ("體", "体"), ("蛋", "蛋"),
+    ("白", "白"), ("質", "质"), ("核", "核"), ("酸", "酸"), ("基", "基"), ("因", "因"), ("轉", "转"),
+    ("錄", "录"), ("組", "组"), ("代", "代"), ("謝", "谢"), ("物", "物"), ("小", "小"), ("分", "分"),
+    ("子", "子"), ("大", "大"), ("分", "分"), ("子", "子"), ("多", "多"), ("肽", "肽"), ("胜", "胜"),
+    ("肽", "肽"), ("胺", "胺"), ("基", "基"), ("酸", "酸"), ("殘", "残"), ("基", "基"), ("骨", "骨"),
+    ("架", "架"), ("主", "主"), ("鏈", "链"), ("側", "侧"), ("鏈", "链"), ("二", "二"), ("級", "级"),
+    ("三", "三"), ("級", "级"), ("四", "四"), ("級", "级"), ("折", "折"), ("疊", "叠"), ("構", "构"),
+    ("象", "象"), ("活", "活"), ("性", "性"), ("位", "位"), ("點", "点"), ("口", "口"), ("袋", "袋"),
+    ("界", "界"), ("面", "面"), ("結", "结"), ("合", "合"), ("親", "亲"), ("和", "和"), ("力", "力"),
+    ("解", "解"), ("離", "离"), ("常", "常"), ("數", "数"), ("動", "动"), ("力", "力"), ("學", "学"),
+    ("熱", "热"), ("力", "力"), ("學", "学"), ("自", "自"), ("由", "由"), ("能", "能"), ("焓", "焓"),
+    ("熵", "熵"), ("氫", "氢"), ("鍵", "键"), ("鹽", "盐"), ("橋", "桥"), ("疏", "疏"), ("水", "水"),
+    ("靜", "静"), ("電", "电"), ("凡", "凡"), ("得", "得"), ("瓦", "瓦"), ("耳", "耳"), ("斯", "斯"),
+    ("二", "二"), ("硫", "硫"), ("鍵", "键"), ("共", "共"), ("價", "价"), ("鍵", "键"), ("非", "非"),
+    ("共", "共"), ("價", "价"), ("晶", "晶"), ("體", "体"), ("電", "电"), ("鏡", "镜"), ("核", "核"),
+    ("磁", "磁"), ("共", "共"), ("振", "振"), ("繞", "绕"), ("射", "射"), ("分", "分"), ("辨", "辨"),
+    ("率", "率"), ("突", "突"), ("變", "变"), ("設", "设"), ("計", "计"), ("工", "工"), ("程", "程"),
+    ("改", "改"), ("造", "造"), ("進", "进"), ("化", "化"), ("定", "定"), ("向", "向"), ("演", "演"),
+    ("化", "化"), ("固", "固"), ("定", "定"), ("化", "化"), ("支", "支"), ("架", "架"), ("載", "载"),
+    ("體", "体"), ("表", "表"), ("面", "面"), ("柔", "柔"), ("性", "性"), ("剛", "刚"), ("性", "性"),
+    ("穩", "稳"), ("定", "定"), ("不", "不"), ("穩", "稳"), ("定", "定"), ("耐", "耐"), ("熱", "热"),
+    ("耐", "耐"), ("酸", "酸"), ("耐", "耐"), ("鹼", "碱"), ("溶", "溶"), ("解", "解"), ("度", "度"),
+    ("表", "表"), ("達", "达"), ("量", "量"), ("純", "纯"), ("度", "度"), ("產", "产"), ("率", "率"),
+    ("毒", "毒"), ("性", "性"), ("免", "免"), ("疫", "疫"), ("原", "原"), ("性", "性"), ("滲", "渗"),
+    ("透", "透"), ("性", "性"), ("膜", "膜"), ("通", "通"), ("透", "透"), ("口", "口"), ("服", "服"),
+    ("生", "生"), ("物", "物"), ("利", "利"), ("用", "用"), ("度", "度"), ("藥", "药"), ("代", "代"),
+    ("動", "动"), ("力", "力"), ("學", "学"), ("靶", "靶"), ("向", "向"), ("遞", "递"), ("送", "送"),
+    ("腫", "肿"), ("瘤", "瘤"), ("癌", "癌"), ("症", "症"), ("病", "病"), ("毒", "毒"), ("細", "细"),
+    ("菌", "菌"), ("真", "真"), ("菌", "菌"), ("寄", "寄"), ("生", "生"), ("蟲", "虫"), ("植", "植"),
+    ("物", "物"), ("動", "动"), ("物", "物"), ("微", "微"), ("生", "生"), ("物", "物"), ("塑", "塑"),
+    ("料", "料"), ("降", "降"), ("解", "解"), ("聚", "聚"), ("合", "合"), ("物", "物"), ("纖", "纤"),
+    ("維", "维"), ("素", "素"), ("澱", "淀"), ("粉", "粉"), ("脂", "脂"), ("質", "质"), ("油", "油"),
+    ("脂", "脂"), ("芳", "芳"), ("香", "香"), ("族", "族"), ("脂", "脂"), ("肪", "肪"), ("族", "族"),
+)
+_TRAD_TO_SIMP = str.maketrans({
+    trad: simp for trad, simp in _T2S_CHARS
+    if isinstance(trad, str) and isinstance(simp, str) and len(trad) == 1 and len(simp) == 1 and trad != simp
+})
+
+
+def _fold(value):
+    return unicodedata.normalize("NFKC", value).casefold().translate(_TRAD_TO_SIMP)
 
 
 # Aliases describe concepts; they never select a method or confer an execution grant.
@@ -106,17 +388,45 @@ _EQUIVALENTS = (
     ("文獻", "文献", "論文", "论文", "literature", "publication", "paper", "bibliographic"),
     ("全文", "full text", "full-text"),
     ("資料庫", "数据库", "database"),
-    ("序列", "sequence"), ("工作流", "workflow", "recipe"),
+    ("序列", "sequence"),
+    ("工作流", "workflow", "recipe"),
     ("溶劑可及", "溶剂可及", "sasa", "solvent accessible"),
+    ("環肽設計", "环肽设计", "大環肽設計", "大环肽设计", "大環設計", "大环设计",
+     "macrocycle_design", "macrocycle design", "cyclic peptide design", "cyclic_peptide_design"),
+    ("環肽", "环肽", "大環肽", "大环肽", "環狀肽", "环状肽", "環狀胜肽", "環狀多肽", "环状多肽",
+     "大環", "大环", "macrocycle", "cyclic peptide", "cyclic_peptide", "cyclopeptide"),
+    ("靶點", "靶点", "靶標", "靶标", "target"),
+    ("序列設計", "序列设计", "逆折疊", "逆折叠", "sequence_design", "sequence design", "inverse folding", "inverse_folding"),
+    ("復折疊", "复折叠", "複折疊", "共折疊", "共折叠", "正交共折疊", "正交共折叠", "正交重折", "重折",
+     "正交結構驗證", "正交结构验证", "cofold", "co-fold", "co_folding", "refold", "orthogonal_refold", "fold_orthogonal"),
+    ("結構預測", "结构预测", "structure_prediction", "structure prediction"),
+    ("多序列比對", "多序列比对", "msa", "msa搜索", "msa_search", "multiple sequence alignment", "multiple sequence alignments"),
+    ("模板搜索", "模板檢索", "template_search", "template search"),
+    ("閉環", "闭环", "閉合", "闭合", "環化", "环化", "首尾成環", "首尾成环", "共價閉環", "共价闭环",
+     "closure", "cyclization", "cyclic"),
+    ("界面打分", "結合界面打分", "结合界面打分", "界面生物物理過濾", "界面生物物理过滤", "生物物理過濾", "生物物理过滤",
+     "interface_scoring", "biophys_filter", "interface_biophysics_filter"),
+    ("結合劑設計", "结合剂设计", "結合劑界面設計", "结合剂界面设计", "binder_design", "binder_interface_design", "binder design"),
+    ("蛋白設計", "蛋白设计", "從頭主鏈生成", "从头主链生成", "protein_design", "de_novo_backbone_generation"),
+    ("實戰線索", "实战线索", "社群線索", "社群线索", "社區線索", "社区线索", "經驗貼", "经验贴",
+     "social", "community_source", "workflow_sources"),
+    ("開源倉庫", "开源仓库", "代碼倉庫", "代码仓库", "github", "zenodo", "repository"),
 )
-_ALIASES = {name: group for group in _EQUIVALENTS for name in group}
+_ALIASES = {}
+for _group in _EQUIVALENTS:
+    _norm_group = tuple(dict.fromkeys(_fold(item) for item in _group))
+    for _name in _norm_group:
+        _ALIASES[_name] = tuple(dict.fromkeys((*_ALIASES.get(_name, ()), *_norm_group)))
 # A JATS source can satisfy a full-text search; a generic full-text reader need not support JATS.
-_ALIASES["全文"] += ("jats",)
+_ALIASES[_fold("全文")] = tuple(dict.fromkeys((*_ALIASES[_fold("全文")], "jats")))
 _STOP = frozenset("a an and are as at by for from how in is of on or the to with what which".split())
-
-
-def _fold(value):
-    return unicodedata.normalize("NFKC", value).casefold()
+_GENERIC_TERMS = frozenset(_fold(t) for t in (
+    "设计", "方法", "工具", "模型", "分析", "预测", "结构", "蛋白", "研究", "数据", "文件",
+    "验证", "评估", "准备", "过滤", "搜索", "生成", "筛选", "打分", "质控", "对照",
+    "design", "method", "model", "analysis", "structure", "protein", "data", "search",
+    "tool", "filter", "eval", "check", "prep", "score", "run", "prediction", "validation",
+    "generation", "screening", "qc", "source", "sources", "record", "records",
+))
 
 
 def _text(value):
@@ -133,8 +443,21 @@ def _words(query):
     query = _fold(query)
     # Also recognize an embedded CJK concept in a natural question without spaces.
     terms = re.findall(r"[^\W_]+(?:[-_.@][^\W_]+)*", query, flags=re.UNICODE)
-    terms.extend(key for key in _ALIASES if not key.isascii() and key in query)
-    return list(dict.fromkeys(t for t in terms if t not in _STOP))
+    embedded = [key for key in _ALIASES if not key.isascii() and key in query]
+    # Recognize split compound intent in natural Chinese phrases (e.g. "环肽靶点的设计" -> "环肽设计").
+    if not query.isascii():
+        if any(k in query for k in ("环肽", "大环肽", "大环")) and "设计" in query:
+            embedded.append("环肽设计")
+        if "序列" in query and "设计" in query:
+            embedded.append("序列设计")
+        if any(k in query for k in ("靶点", "靶标")):
+            embedded.append("靶点")
+        if "设计" in query:
+            embedded.append("设计")
+    # Prefer specific multi-char concepts over a single unsegmented raw Chinese sentence if decomposed.
+    if embedded:
+        terms = [t for t in terms if t.isascii() or t in _ALIASES or len(t) <= 4] + embedded
+    return list(dict.fromkeys(t for t in terms if t and t not in _STOP))
 
 
 def _context_words(context):
@@ -150,25 +473,108 @@ def _context_words(context):
 
 def _fields(row):
     return {key: _text(row[key]) for key in (
-        "reference", "provider", "title", "category", "aliases", "purpose", "method", "inputs", "outputs",
-        "limitations", "kind", "focuses", "description", "related_methods", "collections", "methods",
-        "tools", "source", "cost_class", "units", "id_alignment", "missing_values", "version", "training_data_lineage",
-        "canonical_method_id", "provider_binding", "domain"
+        "reference", "canonical_method_id", "provider", "title", "names", "aliases",
+        "capability_tags", "gx_capability_tags", "gx_capability_tags_zh", "collections",
+        "category", "focuses", "purpose", "method", "inputs", "outputs",
+        "limitations", "kind", "description", "related_methods", "methods",
+        "tools", "source", "cost_class", "units", "id_alignment", "missing_values", "version",
+        "training_data_lineage", "provider_binding", "domain",
+        "taxonomy_paths", "object_tags",
     ) if row.get(key)}
+
+
+_EXACT_NAME_FIELDS = frozenset({"reference", "canonical_method_id", "provider"})
+_TAG_ALIAS_FIELDS = frozenset({
+    "aliases", "names", "title", "capability_tags", "gx_capability_tags",
+    "gx_capability_tags_zh", "collections", "focuses", "category",
+})
+
+
+def _identifier_tokens(row):
+    tokens = set()
+    for key in ("reference", "canonical_method_id", "provider"):
+        raw = row.get(key)
+        if isinstance(raw, str) and raw:
+            folded = _fold(raw)
+            base = folded.rsplit("@", 1)[0]
+            tokens.add(folded)
+            tokens.add(base)
+            for part in re.split(r"[^a-z0-9\u4e00-\u9fff]+", base):
+                if part:
+                    tokens.add(part)
+    return tokens
+
+
+def _declared_phrases(row, keys):
+    out = []
+    for key in keys:
+        val = row.get(key)
+        if isinstance(val, str) and val.strip():
+            out.append(_fold(val.strip()))
+        elif isinstance(val, dict):
+            for v in val.values():
+                if isinstance(v, str) and v.strip():
+                    out.append(_fold(v.strip()))
+        elif isinstance(val, (list, tuple)):
+            for v in val:
+                if isinstance(v, str) and v.strip():
+                    out.append(_fold(v.strip()))
+    return out
 
 
 def _match(fields, words):
     hits = {}
     for word in words:
+        candidates = _ALIASES.get(word, (word,))
         for key, value in fields.items():
-            if any(candidate in value for candidate in _ALIASES.get(word, (word,))):
+            if any(candidate in value for candidate in candidates):
                 hits[word] = key
                 break
-    # Chinese questions often contain the declared alias inside an unsegmented phrase.
-    for alias in re.findall(r"[㐀-鿿]{2,}", fields.get("aliases", "")):
-        if any(alias in word for word in words):
-            hits.setdefault(alias, "aliases")
+    # Chinese questions often contain the declared alias or zh tag inside an unsegmented phrase.
+    for tag_field in ("aliases", "gx_capability_tags_zh", "capability_tags"):
+        for alias in re.findall(r"[㐀-鿿]{2,}", fields.get(tag_field, "")):
+            if any(alias in word for word in words):
+                hits.setdefault(alias, tag_field)
     return hits
+
+
+def _match_score(row, fields, words, query_text, hits):
+    """Tiered term score: exact model/method name > method aliases & capability tags > generic words."""
+    if not words or not hits:
+        return 0
+    q_norm = _fold(query_text).strip()
+    id_tokens = _identifier_tokens(row)
+    alias_phrases = set(_declared_phrases(row, ("aliases", "names")))
+    tag_phrases = set(_declared_phrases(row, ("capability_tags", "gx_capability_tags", "gx_capability_tags_zh", "collections")))
+    score = 0
+    # Direct exact query match on identifier token, alias, or capability tag.
+    if q_norm:
+        q_candidates = _ALIASES.get(q_norm, (q_norm,))
+        if any(c in id_tokens for c in q_candidates if c not in _GENERIC_TERMS):
+            score += 120
+        elif q_norm in alias_phrases:
+            score += 85
+        elif any(c in alias_phrases for c in q_candidates):
+            score += 75
+        elif any(c in tag_phrases for c in q_candidates):
+            score += 65
+    for word, field in hits.items():
+        candidates = _ALIASES.get(word, (word,))
+        generic = word in _GENERIC_TERMS
+        if not generic and any(c in id_tokens for c in candidates if c not in _GENERIC_TERMS):
+            score += 100
+        elif field in _EXACT_NAME_FIELDS and not generic:
+            score += 70
+        elif field in _TAG_ALIAS_FIELDS:
+            if not generic and any(c in alias_phrases for c in candidates):
+                score += 45
+            elif not generic and any(c in tag_phrases for c in candidates):
+                score += 40
+            else:
+                score += 4 if generic else 25
+        else:
+            score += 1 if generic else 10
+    return score
 
 
 def _method_rows(conn, run_id, brief, inputs, active_rows):
@@ -242,6 +648,13 @@ def _method_rows(conn, run_id, brief, inputs, active_rows):
         detail = {k: v for k, v in card.items() if not k.startswith("_")}
         if granted and scope == "run":
             detail = {k: v for k, v in active[key].items() if k not in ("content_artifact_ref", "provider_closure")}
+            for tax_key in (
+                "views", "taxonomy_paths", "object_tags", "resource_form",
+                "implementation_mode", "step_purposes", "produces", "acts_on",
+                "taxonomy_source", "input_slot_specs",
+            ):
+                if tax_key in card and tax_key not in detail:
+                    detail[tax_key] = card[tax_key]
         if card.get("names"):
             detail = dict(detail, names=card["names"], aliases=card["aliases"])
         summary = v62_catalog._method_summary(card)
@@ -252,6 +665,10 @@ def _method_rows(conn, run_id, brief, inputs, active_rows):
         row["_bound_provider_digest"] = ((active[key].get("plugin") or {}).get("sha256") if granted
                                          else card.get("provider_sha256"))
         row["_kinds"] = {"method"} | catalog_resources._method_kinds(card)
+        row["views"] = catalog_taxonomy.infer_fallback_views(row)
+        if row.get("resource_form") == "knowledge_guide":
+            row["executable_workflow"] = False
+            row["linked_knowledge"] = True
         row["_spec"] = detail
         yield row
 
@@ -276,23 +693,52 @@ def _outputs(row):
 def _input_roles(row):
     roles = row.get("inputs", ())
     if isinstance(roles, dict):
-        return list(roles.get("required", ())) if "properties" in roles else list(roles)
-    return list(roles)
+        result = list(roles.get("required", ())) if "properties" in roles else list(roles)
+    else:
+        result = list(roles)
+    # Reconcile stale alphabetical descriptors (e.g. in-place resumed historical runs)
+    # with the canonical argv_template declaration order from the live snapshot.
+    cap_ref = row.get("reference") or row.get("capability_version")
+    if cap_ref and len(result) > 1:
+        try:
+            snap = _snapshot()
+            for item in snap.methods:
+                if item.get("capability_version") == cap_ref:
+                    live_roles = list(item.get("inputs") or ())
+                    if live_roles and set(live_roles) == set(result):
+                        return live_roles
+                    break
+        except Exception:
+            pass
+    return result
 
 
 def _input_status(row, materials, facts):
     roles = _input_roles(row)
+    slot_specs = row.get("input_slot_specs") or []
+    optional_set = {s["role"] for s in slot_specs if isinstance(s, dict) and s.get("optional")}
+    required_roles = [r for r in roles if r not in optional_set]
+    optional_roles = [r for r in roles if r in optional_set]
     available = {m["role"] for m in materials if isinstance(m, dict) and m.get("role")}
     missing = [role for role in roles if role not in available]
+    missing_required = [role for role in required_roles if role not in available]
+    missing_optional = [role for role in optional_roles if role not in available]
     if not materials and roles:
         status = "no_visible_materials"
-    elif missing:
+    elif missing_required:
         status = "needs_mapping"
+    elif missing_optional and not missing_required:
+        status = "required_roles_match"
     elif roles:
         status = "role_names_match"
     else:
         status = "no_fixed_roles"
-    result = {"status": status, "unmatched_roles": missing}
+    result = {
+        "status": status,
+        "unmatched_roles": missing,
+        "missing_required_roles": missing_required,
+        "missing_optional_roles": missing_optional,
+    }
     if row.get("installation_status") == "unbound":
         return {**result, "domain": {"status": "unknown", "reason": "no_installed_provider"}}
     method = row.get("method")
@@ -310,46 +756,116 @@ def _input_status(row, materials, facts):
     return {**result, "domain": {**matched, "basis": "unambiguous_role_candidates"}}
 
 
+def _dedup_rows(rows):
+    """Deduplicate catalog rows by card identity so multi-view memberships never emit duplicate cards."""
+    seen = {}
+    deduped = []
+    for row in rows:
+        ident = (row.get("kind"), row.get("reference"), row.get("provider"), row.get("digest"), row.get("proposal_ref"))
+        if ident in seen:
+            existing = seen[ident]
+            # Merge quick views if another entry carries additional views
+            merged_views = list(dict.fromkeys([*(existing.get("views") or ()), *(row.get("views") or ())]))
+            if merged_views:
+                existing["views"] = merged_views
+            continue
+        seen[ident] = row
+        deduped.append(row)
+    return deduped
+
+
+def _annotate_row_views_and_workflow(row, scope):
+    """Attach canonical quick views and distinguish executable workflows from linked knowledge."""
+    kind = row.get("kind")
+    if not row.get("views"):
+        row["views"] = catalog_taxonomy.infer_fallback_views(row)
+    if kind == "recipe":
+        row["executable_workflow"] = True
+        row["linked_knowledge"] = False
+        row.setdefault(
+            "runnable_entry",
+            "suggest_to_lead_for_gx_instantiate_recipe" if scope.startswith("module:") else "gx_instantiate_recipe",
+        )
+    elif kind == "skill" or row.get("resource_form") == "knowledge_guide":
+        row["executable_workflow"] = False
+        row["linked_knowledge"] = True
+    return row
+
+
 def query(conn, run_id, brief, args, inputs):
     scope = brief.get("scope", "")
     if scope != "run" and not scope.startswith("module:"):
         raise ScopeDenied("This task has no discovery grant")
-    kind = args.get("kind", "all")
+    raw_kind = args.get("kind", "all")
+    raw_view = args.get("view")
     kinds = {"all", "module", "method", "research", "database", "skill", "recipe"}
-    if kind not in kinds:
-        raise SchemaInvalid("Unknown catalogue kind")
+    view_filter = None
+    if raw_view is not None:
+        view_filter = catalog_taxonomy.normalize_view(raw_view)
+        if view_filter is None:
+            raise SchemaInvalid(
+                "Unknown catalogue view; choose from all, " + ", ".join(catalog_taxonomy.QUICK_VIEWS)
+            )
+    if raw_kind in kinds:
+        kind = raw_kind
+    else:
+        # Allow passing a quick view name (English or Chinese) directly in `kind` as well.
+        as_view = catalog_taxonomy.normalize_view(raw_kind)
+        if as_view is None:
+            raise SchemaInvalid("Unknown catalogue kind")
+        kind = "all"
+        view_filter = view_filter or as_view
     required = args.get("required_outputs", [])
     if not isinstance(required, list) or any(not isinstance(x, str) or not x.strip() for x in required):
         raise SchemaInvalid("required_outputs must contain named outputs or output types")
+    tax_domain = args.get("taxonomy_domain")
+    tax_activity = args.get("taxonomy_activity")
+    tax_task = args.get("taxonomy_task")
+    obj_tag = args.get("object_tag")
     active = v62_catalog._methods(conn, run_id, inputs)
-    rows = []
-    if kind in ("all", "method", "research", "database"):
-        rows.extend(row for row in _method_rows(conn, run_id, brief, inputs, active)
-                    if kind == "all" or kind in row["_kinds"])
-    if kind in ("all", "skill") and inputs.get("harness_policy") == harness_policy.VERSION:
+    # Build ONE unified visible base set for this (scope, inputs), then narrow by kind/view/taxonomy.
+    base_rows = []
+    base_rows.extend(_method_rows(conn, run_id, brief, inputs, active))
+    if inputs.get("harness_policy") == harness_policy.VERSION:
         from . import knowledge_skills
         installed = _snapshot().skills
-        rows.extend(installed)
-        rows.extend(knowledge_skills.scoped_cards(conn, run_id, brief, installed, reference=args.get("reference")))
+        base_rows.extend(dict(s) for s in installed)
+        base_rows.extend(
+            dict(s) for s in knowledge_skills.scoped_cards(conn, run_id, brief, installed, reference=args.get("reference"))
+        )
     for resource_kind in ("skill", "recipe", "research", "database"):
-        if kind in ("all", resource_kind):
-            records = catalog_resources.rows_for_kind(conn, run_id, brief, resource_kind,
-                                                       active if resource_kind == "recipe" else (), (), current_reading=True,
-                                                       include_references=False)
-            rows.extend(dict(r, kind=resource_kind) for r in records)
-    if kind in ("all", "module"):
-        modules = v62_catalog.module_choices(inputs.get("research_catalog") or {})
-        for mod in modules:
-            if scope == "run" or (mod["module_id"], mod["version"]) == (brief.get("module_id"), brief.get("module_version")):
-                rows.append({**v62_catalog._module_summary(mod), "reference": mod["module_id"] + "@" + mod["version"],
-                             "kind": "module", "category": "module", "outputs": [mod["output"]], "status": "available",
-                             "digest": mod["declaration_sha256"]})
+        records = catalog_resources.rows_for_kind(
+            conn, run_id, brief, resource_kind,
+            active if resource_kind == "recipe" else (), (), current_reading=True,
+            include_references=False,
+        )
+        base_rows.extend(dict(r, kind=resource_kind) for r in records)
+    modules = v62_catalog.module_choices(inputs.get("research_catalog") or {})
+    for mod in modules:
+        if scope == "run" or (mod["module_id"], mod["version"]) == (brief.get("module_id"), brief.get("module_version")):
+            base_rows.append({**v62_catalog._module_summary(mod), "reference": mod["module_id"] + "@" + mod["version"],
+                              "kind": "module", "category": "module", "outputs": [mod["output"]], "status": "available",
+                              "digest": mod["declaration_sha256"]})
     unavailable_assets = []
-    public_method_survey = brief.get("catalog_access") == "public_methods" and kind in ("all", "method")
+    public_method_survey = brief.get("catalog_access") == "public_methods"
     if scope == "run" or public_method_survey:
-        occupied = {(row["kind"], row["reference"]) for row in rows}
-        references, unavailable_assets = catalog_resources.reference_rows(kind if scope == "run" else "method", occupied)
-        rows.extend(references)
+        occupied = {(row["kind"], row["reference"]) for row in base_rows}
+        references, unavailable_assets = catalog_resources.reference_rows("all" if scope == "run" else "method", occupied)
+        base_rows.extend(references)
+
+    base_rows = [_annotate_row_views_and_workflow(r, scope) for r in _dedup_rows(base_rows)]
+
+    # Narrow from unified base set by `kind`
+    if kind == "all":
+        rows = list(base_rows)
+    elif kind in ("method", "research", "database"):
+        rows = [
+            r for r in base_rows
+            if r["kind"] == kind or (r["kind"] == "method" and kind in r.get("_kinds", ()))
+        ]
+    else:
+        rows = [r for r in base_rows if r["kind"] == kind]
+
     if args.get("provider"):
         rows = [r for r in rows if r.get("provider") == args["provider"]]
     context = brief.get("catalog_discovery") or {}
@@ -365,11 +881,12 @@ def query(conn, run_id, brief, args, inputs):
         redacted = {n["job_id"] for n in brief.get("nodes", ()) if n.get("job_id") and "commission" not in n}
         observations = {cap: item for cap, item in observations.items() if item.get("job_id") not in redacted}
     revision = {}
+    envs = {}
+    env_readiness_cache = {}
     if current:
         number = (capability_views.current(conn, run_id)["revision"] if scope == "run" else
                   module_methods.revision(conn, run_id, scope))
         revision = {"capability_revision": number}
-        envs = {}
     if reference := args.get("reference"):
         matches = [r for r in rows if r["reference"] == reference or r.get("proposal_ref") == reference]
         if not matches:
@@ -390,23 +907,67 @@ def query(conn, run_id, brief, args, inputs):
         else:
             spec = row.get("_spec", row)
         facts_view = {}
+        env_readiness = None
         if current and (row["kind"] == "method" or row["status"] == "reference_only"):
             seen = catalog_facts.executions(conn, run_id, brief, [reference])
             facts_view["capability_facts"] = catalog_facts.project(conn, row, seen, envs)
-        return {**revision, **facts_view,
+        if row["kind"] == "method" or row["status"] == "reference_only":
+            env_readiness = catalog_taxonomy.environment_readiness(
+                conn,
+                row.get("_dependencies"),
+                env_readiness_cache,
+                installed=row.get("installation_status") == "installed",
+                reference_only=row.get("status") == "reference_only",
+                status=row.get("status"),
+            )
+        dispatch_example = None
+        if current and row["kind"] == "method" and row.get("status") in ("available", "selectable"):
+            roles = _input_roles(row)
+            slot_specs = row.get("input_slot_specs") or []
+            opt_set = {s["role"] for s in slot_specs if isinstance(s, dict) and s.get("optional")}
+            p_defaults = dict(spec.get("parameter_defaults") or {}) if isinstance(spec, dict) else {}
+            dispatch_example = {
+                "op": "add_node",
+                "capability": row["reference"],
+                "inputs": {
+                    role: (f"<optional_artifact_ref:{role}>" if role in opt_set else f"<artifact_ref:{role}>")
+                    for role in roles
+                } if roles else [],
+                "parameters": p_defaults,
+                "question": "<scientific question>",
+            }
+        extra_meta = {}
+        for k in (
+            "views", "taxonomy_paths", "object_tags", "produces", "acts_on",
+            "input_slot_specs", "resource_form", "implementation_mode", "step_purposes",
+            "executable_workflow", "linked_knowledge", "runnable_entry",
+        ):
+            if k in row and row[k] is not None:
+                extra_meta[k] = row[k]
+        return {**revision, **facts_view, **extra_meta,
                 "kind": row["kind"], "reference": row["reference"], "spec": spec, "status": row["status"],
                 "execution_granted": row.get("execution_granted", row["status"] == "available"), "provider": row.get("provider"),
-                **({"installation_status": row["installation_status"], "input_coverage": _input_status(row, materials, facts)}
+                **({"installation_status": row["installation_status"],
+                    "environment_readiness": env_readiness,
+                    "input_coverage": _input_status(row, materials, facts)}
                    if row["kind"] == "method" else {}),
+                **({"dispatch_example": dispatch_example} if dispatch_example is not None else {}),
                 **({"execution_health": observations.get(row["reference"], {"status": "unobserved"})}
                    if row["kind"] == "method" and scope == "run" and row["execution_granted"] else {})}
 
     query_text = args.get("query", "")
     words = _words(query_text)
     context_words = _context_words(context)
-    results = []
+    candidates = []
+    matched_before_view = []
     for row in rows:
         if args.get("category") and args["category"] not in [row.get("category"), *row.get("focuses", ())]:
+            continue
+        if (tax_domain or tax_activity or tax_task) and not catalog_taxonomy.matches_taxonomy_paths(
+            row.get("taxonomy_paths", ()), domain=tax_domain, activity=tax_activity, task=tax_task
+        ):
+            continue
+        if obj_tag and not catalog_taxonomy.matches_object_tag(row, obj_tag):
             continue
         fields = _fields(row)
         matches = _match(fields, words)
@@ -414,11 +975,19 @@ def query(conn, run_id, brief, args, inputs):
         exact = bool(query_text) and _fold(query_text) == fields["reference"]
         if words and not matches and not exact:
             continue
+        matched_before_view.append(row)
+        if view_filter and view_filter != "all" and view_filter not in row.get("views", ()):
+            continue
         outputs = _outputs(row)
         supplied = {_fold(v) for name, aliases in outputs.items() for v in (name, *aliases) if isinstance(v, str)}
         missing = [v for v in required if _fold(v) not in supplied]
-        summary = {key: row[key] for key in ("reference", "kind", "category", "status", "digest", "provider",
-                    "capability_version", "cost_class", "module_id", "version", "canonical_method_id", "domain", "use", "proposal_ref") if key in row}
+        summary = {key: row[key] for key in (
+            "reference", "kind", "category", "status", "digest", "provider",
+            "capability_version", "cost_class", "module_id", "version", "canonical_method_id",
+            "domain", "use", "proposal_ref", "views", "taxonomy_paths", "object_tags",
+            "produces", "acts_on", "input_slot_specs", "resource_form", "implementation_mode",
+            "executable_workflow", "linked_knowledge", "runnable_entry",
+        ) if key in row}
         summary.update(purpose=str(row.get("purpose", ""))[:210], input_roles=_input_roles(row),
                        output_names=list(outputs), execution_granted=row.get("execution_granted", row["status"] == "available"))
         summary["match_reason"] = ("exact reference" if exact else ", ".join(f"{term}: {field}" for term, field in matches.items())[:130]
@@ -428,19 +997,67 @@ def query(conn, run_id, brief, args, inputs):
         if row.get("limitations"):
             summary["limitations"] = str(row["limitations"])[:200]
         if row["kind"] == "method":
-            summary.update(kinds=sorted(row.get("_kinds", {"method"})), installation_status=row["installation_status"],
-                           input_coverage=_input_status(row, materials, facts))
+            summary.update(
+                kinds=sorted(row.get("_kinds", {"method"})),
+                installation_status=row["installation_status"],
+                environment_readiness=catalog_taxonomy.environment_readiness(
+                    conn,
+                    row.get("_dependencies"),
+                    env_readiness_cache,
+                    installed=row.get("installation_status") == "installed",
+                    reference_only=row.get("status") == "reference_only",
+                    status=row.get("status"),
+                ),
+                input_coverage=_input_status(row, materials, facts),
+            )
             if scope == "run" and row["execution_granted"]:
                 summary["execution_health"] = observations.get(row["reference"], {"status": "unobserved"})
         scope_priority = {"available": 0, "selectable": 1, "catalog_only": 2}.get(row["status"], 3)
+        usable_tier = 0 if scope_priority <= 1 else scope_priority
         domain_fit = summary.get("input_coverage", {}).get("domain", {}).get("status")
         # Prefer an exact authored name/alias to incidental occurrences in background prose.
         alias_match = (inputs.get("harness_policy") == harness_policy.VERSION and bool(words)
                        and any(_fold(alias) == _fold(query_text).strip() for alias in row.get("aliases", ())))
-        rank = (not exact, len(missing), domain_fit == "unsupported", not alias_match, -len(matches), scope_priority if words else 0,
-                -len(context_matches), scope_priority,
-                _version_order(row["reference"]), _version_order(row.get("provider") or ""))
-        results.append((rank, summary, row))
+        match_score = _match_score(row, fields, words, query_text, matches)
+        ver_order = _version_order(row["reference"])
+        family_key = (row["kind"], ver_order[0])
+        candidates.append({
+            "row": row, "summary": summary, "exact": exact, "missing": missing,
+            "domain_fit": domain_fit, "scope_priority": scope_priority, "usable_tier": usable_tier,
+            "alias_match": alias_match, "match_score": match_score, "matches": matches,
+            "context_matches": context_matches, "ver_order": ver_order, "family_key": family_key,
+        })
+    results = []
+    for item in candidates:
+        row = item["row"]
+        superseded = False
+        if words and not item["exact"] and item["ver_order"][1]:
+            fkey = item["family_key"]
+            row_granted = row["kind"] == "method" and bool(row.get("execution_granted"))
+            for other in candidates:
+                if other is item or other["family_key"] != fkey:
+                    continue
+                if other["ver_order"][1] < item["ver_order"][1] and other["scope_priority"] <= item["scope_priority"]:
+                    other_granted = other["row"]["kind"] == "method" and bool(other["row"].get("execution_granted"))
+                    if not row_granted or other_granted:
+                        superseded = True
+                        break
+        rank = (
+            not item["exact"],
+            len(item["missing"]),
+            item["domain_fit"] == "unsupported",
+            not item["alias_match"],
+            superseded,
+            -item["match_score"],
+            -len(item["matches"]),
+            item["usable_tier"] if words else 0,
+            item["scope_priority"] if words else 0,
+            -len(item["context_matches"]),
+            item["scope_priority"],
+            item["ver_order"],
+            _version_order(row.get("provider") or ""),
+        )
+        results.append((rank, item["summary"], row))
     results.sort(key=lambda item: item[0])
     start = args.get("offset", 0)
     end = start + args.get("limit", 15)
@@ -452,9 +1069,13 @@ def query(conn, run_id, brief, args, inputs):
                 item["capability_facts"] = catalog_facts.project(conn, row, seen, envs)
     response = {**revision, "kind": kind, "items": [item for _, item, _ in page], "total": len(results),
                 "next_offset": end if end < len(results) else None}
+    if view_filter:
+        response["view"] = view_filter
     if kind == "all" and inputs.get("harness_policy") == harness_policy.VERSION:
         counts = Counter(name for _, _, row in results for name in row.get("_kinds", (row["kind"],)))
         response["matched_by_kind"] = {name: counts[name] for name in sorted(kinds - {"all"})}
+        view_counts = Counter(v for row in matched_before_view for v in row.get("views", ()))
+        response["matched_by_view"] = {v: view_counts[v] for v in catalog_taxonomy.QUICK_VIEWS}
     if unavailable_assets:
         response["unavailable_asset_metadata"] = unavailable_assets
     if scope == "run" and kind in ("all", "method", "research", "database", "skill"):

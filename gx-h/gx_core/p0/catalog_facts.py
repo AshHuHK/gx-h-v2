@@ -91,6 +91,10 @@ def project(conn, row, seen, envs):
         portable == digest if portable is not None else
         bool(provider or (expected_manifest and expected_manifest == old_manifest)))
         for old_cap, old_provider, portable, old_manifest in seen)
-    return {"reference_only": False, "installed": installed,
-            "dependency_ready": _ready(conn, row.get("_dependencies"), envs) if installed else None,
-            "executed_in_run": executed}
+    dep_ready = _ready(conn, row.get("_dependencies"), envs) if installed else None
+    result = {"reference_only": False, "installed": installed,
+              "dependency_ready": dep_ready,
+              "executed_in_run": executed}
+    if installed and dep_ready is None and row.get("status") in ("available", "selectable"):
+        result["env_probe_policy"] = "auto_probe_on_use"
+    return result

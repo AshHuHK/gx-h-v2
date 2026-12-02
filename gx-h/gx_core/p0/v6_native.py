@@ -688,6 +688,8 @@ def _call(roots, p, original=None):
         task = roots.conn.execute("SELECT context_ref FROM v6_decision_tasks WHERE task_id=?", (row["task_id"],)).fetchone()
         answer = v6_claims.stage(roots.conn, **identity, context_ref=task[0], payload=args,
                                  allowed_refs=task_refs(roots.conn, row))
+    elif tool == module_guidance.REPLY_TOOL:
+        prepared = module_guidance.prepare_reply(roots.conn, run_id=roots.run_id, payload=args)
     elif tool not in (v62_native.CANCEL, v62_native.QUERY, v62_native.PROPOSE_SKILL, "gx_select_capability",
                       module_guidance.REQUEST_TOOL, module_guidance.REPLY_TOOL) and tool not in v62_native.SOURCE_TOOLS:
         task = roots.conn.execute("SELECT context_ref FROM v6_decision_tasks WHERE task_id=?", (row["task_id"],)).fetchone()
@@ -821,7 +823,7 @@ def _call(roots, p, original=None):
                 roots.queue_turn_pause(thread, turn)
                 answer["turn_paused"] = True
             elif tool == module_guidance.REPLY_TOOL:
-                answer = module_guidance.reply_module(roots.conn, **identity, payload=args)
+                answer = module_guidance.reply_module(roots.conn, **identity, payload=args, prepared=prepared)
             elif tool != STAGE and isinstance(answer, dict) and "evaluation_ref" in answer:
                 refs = v6_claims.evaluation_refs(roots.conn, row["run_id"], row["task_id"],
                                                  row["lease_id"], thread, turn)

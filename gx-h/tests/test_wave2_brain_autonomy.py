@@ -3678,6 +3678,129 @@ class Wave25BrainAutonomyTests(unittest.TestCase):
         self.assertLessEqual(c_budget["api_calls"], 3)
         self.assertTrue(fault_triage.is_triage_branch(c2, r2, c_diag[0]["branch_id"]))
 
+    def test_19_reply_module_preverifies_completed_jobs_outside_transaction(self):
+        """Regression: gx_reply_module on an OPEN module with SUCCEEDED jobs must verify job proofs
+        OUTSIDE the write transaction (avoiding RuntimeError from confirmed_result_identity)."""
+        study = _open_wave25_study(self)
+        cif_ref = study.materials[0]
+        opened = _open_adhoc_module(
+            study,
+            "guidance-with-succeeded-jobs",
+            inputs=[cif_ref],
+            sub_budget={"api_calls": 10, "worker_tasks": 4},
+        )
+        mid = opened["module_instance_id"]
+        scope = opened["scope"]
+        mod_row = study.conn.execute(
+            "SELECT * FROM v62_modules WHERE module_instance_id=?", (mid,)
+        ).fetchone()
+
+        w0 = study.next_actor(scope)
+        g1 = study.call(
+            w0,
+            module_guidance.REQUEST_TOOL,
+            {
+                "reason": "Need Lead guidance after completing 1 literature query job.",
+                "options": ["Proceed with fallback", "Abort"],
+                "artifact_refs": [cif_ref],
+                "operation_key": "guid-after-job-r1",
+            },
+            "call-guid-after-job-r1",
+        )
+        self.assertEqual(g1["status"], "needs_guidance")
+
+        study.call(study.lead, v6_native.DECIDE, {"decision": draft()}, "lead-pass-guid-job")
+
+        # Simulate a SUCCEEDED node on this module's branch prior to freezing lead1's brief and gx_reply_module.
+        gv_row = study.conn.execute(
+            "SELECT version FROM v6_graph_versions WHERE run_id=? ORDER BY version DESC LIMIT 1",
+            (study.run_id,),
+        ).fetchone()
+        with study.conn:
+            if gv_row is None:
+                gv = 1
+                study.conn.execute(
+                    """INSERT INTO v6_graph_versions(run_id,version,sha256,parent_sha,graph_json,decision_ref)
+                       VALUES(?,?,?,?,?,?)""",
+                    (study.run_id, gv, "0" * 64, None, "{}", cif_ref),
+                )
+            else:
+                gv = gv_row[0]
+            study.conn.execute(
+                """INSERT OR IGNORE INTO v6_branches(branch_id,run_id,decision_ref,spec_json,status)
+                   VALUES(?,?,?,?,?)""",
+                (
+                    mod_row["branch_id"],
+                    study.run_id,
+                    cif_ref,
+                    json.dumps({"module_instance_id": mid, "branch": mod_row["branch_id"], "op": "open_branch"}),
+                    "OPEN",
+                ),
+            )
+            study.conn.execute(
+                """INSERT INTO v6_nodes(node_id,run_id,branch_id,version,decision_ref,spec_json,
+                                        operation_key,status,job_id,result_ref,exec_key)
+                   VALUES(?,?,?,?,?,?,?,?,?,?,?)""",
+                (
+                    "node_guidance_done_1",
+                    study.run_id,
+                    mod_row["branch_id"],
+                    gv,
+                    cif_ref,
+                    json.dumps({"branch": mod_row["branch_id"], "capability": "literature-query@2", "inputs": []}),
+                    "op_guidance_done_1",
+                    "SUCCEEDED",
+                    None,
+                    cif_ref,
+                    "exec_stub_1",
+                ),
+            )
+
+        lead1 = study.next_actor("run")
+
+        seen_tx_states = []
+        fake_proof = [{"node_id": "node_guidance_done_1", "job_id": "gxj_stub_1", "artifact_ref": cif_ref}]
+
+        def _check_outside_tx(conn, module, nodes):
+            seen_tx_states.append(bool(conn.in_transaction))
+            if conn.in_transaction:
+                raise RuntimeError("Verify original input files outside the graph writer")
+            return list(fake_proof)
+
+        with patch.object(v62_modules, "_verified_jobs", side_effect=_check_outside_tx):
+            r1 = study.call(
+                lead1,
+                module_guidance.REPLY_TOOL,
+                {
+                    "module_instance_id": mid,
+                    "message": "Proceed with the fallback using the completed literature results.",
+                    "operation_key": "reply-after-job-r1",
+                },
+                "call-reply-after-job-r1",
+            )
+        self.assertEqual(r1["status"], "REPLIED")
+        self.assertEqual(seen_tx_states, [False])
+
+        # Continuation task brief must carry the pre-verified job proof.
+        cont_ctx_ref = study.conn.execute(
+            "SELECT context_ref FROM v6_decision_tasks WHERE task_id=?",
+            (r1["continuation_task_id"],),
+        ).fetchone()[0]
+        snap = json.loads(
+            study.conn.execute(
+                "SELECT snapshot_json FROM research_contexts WHERE context_ref=?",
+                (cont_ctx_ref,),
+            ).fetchone()[0]
+        )
+        self.assertEqual(snap["verified_jobs"], fake_proof)
+
+        # Direct in-transaction call without pre-verified proofs must fail fast instead of calling disk verify.
+        grow = study.conn.execute(
+            "SELECT * FROM p0_module_guidance WHERE guidance_id=?", (g1["guidance_id"],)
+        ).fetchone()
+        with self.assertRaises(RuntimeError):
+            v62_modules.create_guidance_continuation_task(study.conn, mod_row, grow)
+
 
 if __name__ == "__main__":
     unittest.main()

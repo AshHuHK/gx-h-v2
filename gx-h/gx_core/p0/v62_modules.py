@@ -527,11 +527,31 @@ def _new_task(tx, row, *, previous=None, verified_nodes=None, proofs=()):
     return _task(tx, row)
 
 
-def create_guidance_continuation_task(tx, row, guidance_row):
+def prepare_guidance_continuation(conn, run_id, module_instance_id):
+    """Validate completed module Jobs outside the write transaction before gx_reply_module commits."""
+    if conn.in_transaction:
+        raise RuntimeError("Verify original input files outside the graph writer")
+    row = conn.execute(
+        "SELECT * FROM v62_modules WHERE run_id=? AND module_instance_id=?",
+        (run_id, module_instance_id),
+    ).fetchone()
+    if row is None or row["status"] != "OPEN":
+        return None
+    nodes = _nodes(conn, row)
+    proofs = _verified_jobs(conn, row, nodes)
+    return {"module_instance_id": module_instance_id, "nodes": nodes, "proofs": proofs}
+
+
+def create_guidance_continuation_task(tx, row, guidance_row, *, verified_nodes=None, proofs=None):
     """Create the READY continuation task after Run Lead replies via gx_reply_module."""
     rid, scope = row["run_id"], row["scope"]
     nodes = _nodes(tx, row)
-    proofs = _verified_jobs(tx, row, nodes)
+    if proofs is None:
+        if any(n["status"] in ("SUCCEEDED", "REUSED") for n in nodes):
+            raise RuntimeError("create_guidance_continuation_task requires pre-verified proofs for modules with completed jobs")
+        proofs = []
+    elif verified_nodes is not None and verified_nodes != nodes:
+        raise StaleRevision("Module job state changed while verifying guidance continuation; retry gx_reply_module")
     brief = _brief(tx, row, nodes, proofs)
     brief["verified_jobs"] = list(proofs)
     cursor = tx.execute("SELECT coalesce(max(event_id),0) FROM events WHERE run_id=?", (rid,)).fetchone()[0]

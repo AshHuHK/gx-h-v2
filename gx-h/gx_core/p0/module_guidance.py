@@ -449,6 +449,22 @@ def request_guidance(
     }
 
 
+def prepare_reply(
+    conn: sqlite3.Connection,
+    *,
+    run_id: str,
+    payload: dict[str, Any],
+) -> dict[str, Any] | None:
+    """Pre-verify completed module Jobs outside the write transaction for gx_reply_module."""
+    if not isinstance(payload, dict):
+        return None
+    raw_mid = payload.get("module_instance_id")
+    if not isinstance(raw_mid, str) or not raw_mid.strip():
+        return None
+    from . import v62_modules
+    return v62_modules.prepare_guidance_continuation(conn, run_id, raw_mid.strip())
+
+
 def reply_module(
     conn: sqlite3.Connection,
     *,
@@ -459,6 +475,7 @@ def reply_module(
     turn_id: str,
     call_id: str,
     payload: dict[str, Any],
+    prepared: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Deliver Run Lead's reply to an OPEN module awaiting guidance and enqueue continuation."""
     if not conn.in_transaction:
@@ -647,7 +664,14 @@ def reply_module(
     updated_req = conn.execute(
         "SELECT * FROM p0_module_guidance WHERE guidance_id=?", (req["guidance_id"],)
     ).fetchone()
-    cont_task = v62_modules.create_guidance_continuation_task(conn, module, updated_req)
+    prepared_ok = isinstance(prepared, dict) and prepared.get("module_instance_id") == mid
+    cont_task = v62_modules.create_guidance_continuation_task(
+        conn,
+        module,
+        updated_req,
+        verified_nodes=prepared["nodes"] if prepared_ok else None,
+        proofs=prepared["proofs"] if prepared_ok else None,
+    )
     conn.execute(
         "UPDATE p0_module_guidance SET continuation_task_id=? WHERE guidance_id=?",
         (cont_task["task_id"], req["guidance_id"]),

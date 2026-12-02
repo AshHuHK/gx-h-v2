@@ -4007,6 +4007,129 @@
       "acts_on": {
         "evaluated_entity": "search_query"
       }
+    },
+    {
+      "capability_version": "af3-fold@2",
+      "provider": "org.gx.model-af3@1.2.0",
+      "portable_sha256": "ebf21ac67bf2f22c4fe2859398b5dffe64a11a6a71563059079d727ac545f689",
+      "provider_sha256": "1b5ac69545fe1c1afa45187edee0b3f3bd7176b9e2595317f5e737a16586bd57",
+      "views": [
+        "model"
+      ],
+      "resource_form": "model",
+      "implementation_mode": "deep_learning_model",
+      "step_purposes": [
+        "structure_prediction"
+      ],
+      "taxonomy_paths": [
+        {
+          "domain": "structural_biology",
+          "domain_zh": "结构生物学",
+          "activity": "structure_prediction",
+          "activity_zh": "结构预测",
+          "task": "protein_complex_folding",
+          "task_zh": "蛋白及复合物折叠预测"
+        }
+      ],
+      "object_tags": [
+        "protein",
+        "enzyme",
+        "酶",
+        "protein_complex"
+      ],
+      "produces": {
+        "entity_type": "predicted_structure"
+      },
+      "acts_on": {
+        "designed_entity": null,
+        "evaluated_entity": "protein_structure"
+      }
+    },
+    {
+      "capability_version": "af3-macrocycle-cofold-eval@2",
+      "provider": "org.gx.model-af3@1.2.0",
+      "portable_sha256": "f4af8ad0713a98c7d50ee24b4b70fd6b2e8b711ffa6d35996314ef1fcce2dee3",
+      "provider_sha256": "1b5ac69545fe1c1afa45187edee0b3f3bd7176b9e2595317f5e737a16586bd57",
+      "views": [
+        "model",
+        "evaluation"
+      ],
+      "resource_form": "model_evaluation",
+      "implementation_mode": "deep_learning_model",
+      "step_purposes": [
+        "structure_prediction",
+        "orthogonal_evaluation"
+      ],
+      "taxonomy_paths": [
+        {
+          "domain": "protein_engineering",
+          "domain_zh": "蛋白工程",
+          "activity": "structure_evaluation",
+          "activity_zh": "结构评测",
+          "task": "macrocycle_cofold_validation",
+          "task_zh": "环肽复折叠验证"
+        },
+        {
+          "domain": "structural_biology",
+          "domain_zh": "结构生物学",
+          "activity": "complex_structure_prediction",
+          "activity_zh": "复合物结构预测",
+          "task": "cyclic_peptide_complex_refold",
+          "task_zh": "环肽复合物共折叠"
+        }
+      ],
+      "object_tags": [
+        "cyclic_peptide",
+        "macrocycle",
+        "环肽",
+        "protein_complex"
+      ],
+      "produces": {
+        "entity_type": "refolded_complex_evaluation",
+        "modifies_receptor": false
+      },
+      "acts_on": {
+        "fixed_receptor": true,
+        "evaluated_entity": "cyclic_peptide_binder"
+      }
+    },
+    {
+      "capability_version": "af3-msa-template-search@3",
+      "provider": "org.gx.model-af3@1.2.0",
+      "portable_sha256": "e4ac1671d58126846ec3f193c13990bc3bc4707d3fb6785a68d61f567ed60a71",
+      "provider_sha256": "1b5ac69545fe1c1afa45187edee0b3f3bd7176b9e2595317f5e737a16586bd57",
+      "views": [
+        "feature"
+      ],
+      "resource_form": "feature_pipeline",
+      "implementation_mode": "sequence_alignment_search",
+      "step_purposes": [
+        "msa_search",
+        "template_search",
+        "feature_extraction"
+      ],
+      "taxonomy_paths": [
+        {
+          "domain": "structural_biology",
+          "domain_zh": "结构生物学",
+          "activity": "feature_extraction",
+          "activity_zh": "特征构建",
+          "task": "msa_and_template_search",
+          "task_zh": "多序列比对与模板检索"
+        }
+      ],
+      "object_tags": [
+        "protein",
+        "enzyme",
+        "酶",
+        "msa"
+      ],
+      "produces": {
+        "entity_type": "msa_and_template_features"
+      },
+      "acts_on": {
+        "evaluated_entity": "protein_sequence"
+      }
     }
   ]
 }

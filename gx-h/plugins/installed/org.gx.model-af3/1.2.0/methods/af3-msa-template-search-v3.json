@@ -1,0 +1,170 @@
+{
+  "entry_script": "job-scripts/af3_search_v3.py",
+  "manifest": {
+    "capability_id": "af3-msa-template-search",
+    "version": "3",
+    "kind": "SCIENTIFIC_TOOL",
+    "env_id": "control-plane-python",
+    "entry": {
+      "argv_template": [
+        "{env.python}",
+        "-I",
+        "-B",
+        "{entry_script}",
+        "--input",
+        "{in.input}",
+        "--target-spec",
+        "{in.target_spec}",
+        "--chain-id={param.chain_id}",
+        "--v1-script",
+        "{harness}/plugins/installed/org.gx.model-af3/1.2.0/job-scripts/af3_search.py",
+        "--af3-source",
+        "{harness}/var/archival-af3/source",
+        "--af3-python",
+        "{harness}/var/archival-af3/env/bin/python",
+        "--db-dir",
+        "{harness}/var/science-data/af3-search-dbs",
+        "--obsolete-dir",
+        "{harness}/var/science-data/af3-obsolete",
+        "--max-template-date",
+        "{param.max_template_date}",
+        "--threads",
+        "{param.threads}",
+        "--templates",
+        "{param.templates}",
+        "--out",
+        "{out.dir}"
+      ]
+    },
+    "parameter_defaults": {
+      "max_template_date": "2021-09-30",
+      "threads": 8,
+      "templates": "true",
+      "chain_id": ""
+    },
+    "method_card": {
+      "family": "feature_search",
+      "objective": "Search multiple sequence alignments (MSA\u641c\u7d22 / \u591a\u5e8f\u5217\u6bd4\u5bf9 / \u591a\u5e8f\u5217\u6bd4\u5c0d) and structural templates (\u6a21\u677f\u641c\u7d22) with AlphaFold 3's CPU data pipeline from a normalized input (AF3 request JSON, mmCIF/PDB structure, FASTA/sequence, or parseable TargetSpec JSON), returning data.json and unpaired_msa.a3m directly consumable by both AlphaFold 3 and Protenix.",
+      "mechanism": "Normalizes the explicitly supplied input artifact (existing AF3 request JSON, parseable gx.target_spec/1|2 JSON, mmCIF/PDB structure with optional bound TargetSpec.target_chain_id or chain_id parameter, or FASTA/protein sequence) into an AF3 request JSON without cross-referencing unrelated files, then delegates execution to the immutable AF3 CPU data pipeline (--run_data_pipeline=true --run_inference=false, JAX_PLATFORMS=cpu) using the station's offline protein databases and obsolete.dat mount.",
+      "estimator": "Records per-chain unpaired and paired MSA depths, template counts, sequence lengths, and input_normalization metadata in search.json. Produces data.json (AF3 augmented JSON) and unpaired_msa.a3m (and msa/<chain>.a3m) for downstream AF3 and Protenix co-folding reuse.",
+      "training_data_lineage": "Database search only (no model training). Uses the station's offline AlphaFold 3 release search databases and obsolete.dat mount.",
+      "applicable_domain": {
+        "input": {
+          "accepts": "One AlphaFold 3 input JSON, parseable TargetSpec JSON (gx.target_spec/1 or gx.target_spec/2), mmCIF/PDB protein structure (.cif/.mmcif/.pdb), or FASTA/plain protein sequence. When an explicit structure artifact is supplied, extracts that artifact's own polymer sequence deterministically (selecting TargetSpec.target_chain_id or parameters.chain_id when present, or the unique polymer chain sequence; multi-chain structures with distinct chains require chain_id or a bound TargetSpec).",
+          "randomness": {
+            "mode": "deterministic",
+            "seed_parameter": null,
+            "reproducibility": "Deterministic database search over fixed offline databases with deterministic input normalization."
+          }
+        },
+        "target_spec": {
+          "accepts": "Optional parseable gx.target_spec/1 or gx.target_spec/2 JSON providing target_chain_id when normalizing a multi-chain structure."
+        }
+      }
+    },
+    "source": {
+      "path": "{harness}/plugins/installed/org.gx.model-af3/1.2.0/job-scripts/af3_search_v3.py",
+      "sha256": "4de397d7cfb9cc527e365d32ac957160bb47308cae6921a7398d01025feb5fa7"
+    },
+    "licence": "GX release source. AlphaFold 3's data pipeline and HMMER binaries are invoked as subprocesses.",
+    "licence_basis": "AlphaFold 3 data pipeline runs offline on CPU under non-commercial research terms; HMMER is invoked as a subprocess against local public databases.",
+    "resources": {
+      "cpu_threads": 8,
+      "wall_seconds": 2400,
+      "memory_mib": 32768
+    },
+    "weights": [],
+    "required_data": [
+      "{harness}/var/science-data/af3-search-dbs",
+      "{harness}/var/science-data/af3-obsolete"
+    ],
+    "outputs": [
+      {
+        "name": "search.json",
+        "kind": "file:model_execution",
+        "required": true,
+        "nature": "observed",
+        "source_roles": [
+          "input",
+          "target_spec"
+        ],
+        "metric_specs": {
+          "chains_reported": {
+            "reader": "json/1",
+            "op": "integer/1",
+            "pointer": "/denominators/chains_reported",
+            "unit": "1",
+            "places": 0,
+            "scope": {
+              "request": "/request_sha256",
+              "capability": "/schema"
+            }
+          },
+          "chains_with_msa": {
+            "reader": "json/1",
+            "op": "integer/1",
+            "pointer": "/denominators/chains_with_msa",
+            "unit": "1",
+            "places": 0,
+            "scope": {
+              "request": "/request_sha256",
+              "capability": "/schema"
+            }
+          },
+          "chains_with_templates": {
+            "reader": "json/1",
+            "op": "integer/1",
+            "pointer": "/denominators/chains_with_templates",
+            "unit": "1",
+            "places": 0,
+            "scope": {
+              "request": "/request_sha256",
+              "capability": "/schema"
+            }
+          }
+        }
+      },
+      {
+        "name": "data.json",
+        "kind": "file:feature_bundle",
+        "required": true,
+        "nature": "observed",
+        "source_roles": [
+          "input",
+          "target_spec"
+        ]
+      },
+      {
+        "name": "unpaired_msa.a3m",
+        "kind": "file:feature_bundle",
+        "required": true,
+        "nature": "observed",
+        "source_roles": [
+          "input",
+          "target_spec"
+        ]
+      },
+      {
+        "name": "msa",
+        "kind": "dir:feature_bundle",
+        "required": false,
+        "nature": "observed",
+        "source_roles": [
+          "input",
+          "target_spec"
+        ]
+      },
+      {
+        "name": "upstream-run.log",
+        "kind": "file:upstream_log",
+        "required": true,
+        "nature": "observed",
+        "source_roles": [
+          "input",
+          "target_spec"
+        ]
+      }
+    ],
+    "limitations": "CPU-only MSA and structural template search (JAX_PLATFORMS=cpu, no GPU acquired). Reuses the immutable org.gx.model-af3@1.2.0 (google-deepmind/alphafold3@fbf03f5b, run_alphafold.py sha256 e429c22a1d1f3630...) data pipeline script and offline database mounts. Multi-chain structures with distinct protein chains require an explicit chain_id parameter or bound TargetSpec."
+  }
+}

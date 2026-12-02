@@ -140,6 +140,10 @@
     ],
     "org.gx.macrocycle-cofold-eval@1.3.0": [
       "macrocycle-boltz2-cofold-eval@5"
+    ],
+    "org.gx.model-af3@1.2.0": [
+      "af3-macrocycle-cofold-eval@2",
+      "af3-msa-template-search@3"
     ]
   },
   "enzyme_mining": {
@@ -174,6 +178,11 @@
     "org.gx.archival-fold-calibration@1.0.0": [
       "archived-fold-calibration@1",
       "mapped-structure-agreement@1"
+    ],
+    "org.gx.model-af3@1.2.0": [
+      "af3-fold@2",
+      "af3-macrocycle-cofold-eval@2",
+      "af3-msa-template-search@3"
     ]
   },
   "enzyme_stability": {

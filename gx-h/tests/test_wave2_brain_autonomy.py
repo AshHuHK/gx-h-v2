@@ -894,16 +894,16 @@ class Wave25BrainAutonomyTests(unittest.TestCase):
         self.assertEqual(meta_ts["chain_selection_source"], "target_spec.target_chain_id")
         self.assertEqual(resolved_via_ts["sequences"][0]["protein"]["sequence"], "MAGSTV")
 
-        # 5) Simplified & Traditional Chinese catalog discovery finds af3-msa-template-search@2 top-ranked
-        #    while keeping af3-msa-template-search@1 directly inspectable and runnable.
+        # 5) Simplified & Traditional Chinese catalog discovery finds af3-msa-template-search@3 top-ranked
+        #    while keeping historical af3-msa-template-search@1/@2 directly inspectable and runnable.
         study = _open_wave25_study(self)
         q_trad = study.call(study.lead, "gx_query_catalog", {"kind": "all", "query": "多序列比對", "limit": 15}, "q-trad")
         q_simp = study.call(study.lead, "gx_query_catalog", {"kind": "all", "query": "多序列比对", "limit": 15}, "q-simp")
         refs_trad = [item["reference"] for item in q_trad["items"]]
         refs_simp = [item["reference"] for item in q_simp["items"]]
         self.assertEqual(refs_trad, refs_simp)
-        self.assertEqual(refs_trad[0], "af3-msa-template-search@2")
-        self.assertIn("protenix-v2-fold-msa@1", refs_trad[:3])
+        self.assertEqual(refs_trad[0], "af3-msa-template-search@3")
+        self.assertIn("protenix-v2-fold-msa@1", refs_trad[:4])
         q_v1 = study.call(
             study.lead, "gx_query_catalog",
             {"kind": "method", "reference": "af3-msa-template-search@1"},

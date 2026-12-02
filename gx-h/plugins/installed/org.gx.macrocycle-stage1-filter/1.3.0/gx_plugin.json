@@ -1,0 +1,22 @@
+{
+  "id": "org.gx.macrocycle-stage1-filter",
+  "version": "1.3.0",
+  "api_version": "1.0",
+  "kind": "bundle",
+  "entrypoint": "plugin:register",
+  "gx_compat": ">=3.0,<4.0",
+  "dependencies": [],
+  "labels": {
+    "gx_capability_collections": "macrocycle_design",
+    "gx_catalog_aliases": "eval-macrocycle-topology-chem,eval-macrocycle-topology-chem@1,大环闭合评测卡,Stage1拓扑与手性门禁",
+    "gx_capability_tags": "macrocycle_closure_validation,eval_card,macrocycle_design,peptide_design,biophys_filter,structure_validation,stereochemistry_audit",
+    "gx_capability_tags_zh": "大环闭合验证,评测卡,大环肽设计,多肽设计,生物物理过滤,结构验证,手性审计",
+    "gx_required_governed_roles": "target_spec",
+    "gx_science_io": "structure + gx.target_spec/1|2 (+ parent_cohort?) -> gx.candidate_cohort/4 + passing-candidate.cif (always valid mmCIF) + stage1-qc.json"
+  },
+  "extensions": [
+    {"id": "macrocycle-stage1-filter", "contract": "capability", "version": "5.0"},
+    {"id": "macrocycle-stage1-filter-binding", "contract": "goal_method", "version": "5.0"}
+  ],
+  "description": "Executable Eval Card #1 (eval-macrocycle-topology-chem@1 / macrocycle-stage1-filter@5): parses PDB LINK/SSBOND natively & always emits true mmCIF (B:P1-09), applies per-chemistry closure tolerances (A:P2-1), audits D-AA/N-Me stereochemistry for AF2 routing (A:P0-1), resolves numbering crosswalks (B:P0-08), adds SPPS cyclization diagnostics, and emits strict Draft 2020-12 gx.candidate_cohort/4."
+}

@@ -1,0 +1,94 @@
+{
+  "entry_script": "job-scripts/protenix_fold.py",
+  "manifest": {
+    "capability_id": "protenix-20250630-fold-msa",
+    "version": "2",
+    "kind": "SCIENTIFIC_TOOL",
+    "env_id": "gx-protenix",
+    "entry": {
+      "argv_template": [
+        "{env.python}", "-I", "-B", "{entry_script}",
+        "--request", "{in.request}",
+        "--msa-a3m", "{in.msa_a3m}",
+        "--model-name", "protenix_base_20250630_v1.0.0",
+        "--weights", "{weights.0}",
+        "--common", "{data.0}",
+        "--seeds", "{param.seeds}",
+        "--cycle", "{param.cycle}",
+        "--step", "{param.step}",
+        "--samples", "{param.samples}",
+        "--use-msa", "{param.use_msa}",
+        "--use-rna-msa", "{param.use_rna_msa}",
+        "--use-template", "{param.use_template}",
+        "--out", "{out.dir}"
+      ],
+      "launch_env": {
+        "NUMPY_MADVISE_HUGEPAGE": "0"
+      }
+    },
+    "parameter_defaults": {
+      "seeds": "101",
+      "cycle": 10,
+      "step": 200,
+      "samples": 1,
+      "use_msa": "true",
+      "use_rna_msa": "false",
+      "use_template": "false"
+    },
+    "method_card": {
+      "family": "structure_prediction",
+      "objective": "Predict complex structures offline using Protenix base 20250630 v1.0.0 with an explicitly verified A3M alignment, refusing conflicting inline MSA fields, staging normalized A3M, gating N_msa featurization, and enforcing complete prediction & confidence outputs.",
+      "mechanism": "Runs protenix pred offline inside gx-protenix against SHA-256-verified protenix_base_20250630_v1.0.0.pt and staged protenix-common caches. Refuses conflicting non-empty inline unpairedMsa/pairedMsa, strips empty placeholders so unpairedMsaPath cannot be shadowed, stages normalized A3M, fails if N_msa<=1 when supplied A3M depth>1, and requires predictions_written==predictions_expected with confidence_present=true on every output.",
+      "estimator": "Emits inference.json (entries_predicted, predictions_written, best_plddt, n_msa_reported), structures/, and upstream-run.log.",
+      "training_data_lineage": "Protenix base 20250630 v1.0.0 checkpoint (training cutoff 2025-06-30, 368.48 M parameters, sha256 e850a6b16b3d254ba9a7f67cefd9b59e111fb2036ae036d2703d050aff6ab611, 1475945945 bytes) held locally offline.",
+      "applicable_domain": {
+        "request": {
+          "accepts": "Prepared Protenix request JSON with unique entry names and no conflicting non-empty inline unpairedMsa when supplying msa_a3m.",
+          "randomness": {"mode": "seeded", "seed_parameter": "seeds"}
+        },
+        "msa_a3m": {
+          "accepts": "Pre-searched A3M alignment matching the request proteinChain query sequence exactly."
+        }
+      }
+    },
+    "source": {
+      "path": "{harness}/plugins/installed/org.gx.model-protenix/1.2.1/job-scripts/protenix_fold.py",
+      "sha256": "d9c331c6fb7bb4921426e5bff310811db7f955383ed1eb7a5f548b6744ba566f"
+    },
+    "licence": "GX release source. Protenix is a runtime dependency (Apache-2.0).",
+    "licence_basis": "Protenix (Apache-2.0) and CC0 CCD caches held locally offline.",
+    "resources": {
+      "cpu_threads": 4,
+      "wall_seconds": 1200,
+      "memory_mib": 32768,
+      "gpu": {"scope": "fold_orthogonal", "memory_mib": 8192}
+    },
+    "weights": [
+      {
+        "path": "{harness}/var/science-weights/protenix/protenix_base_20250630_v1.0.0.pt",
+        "sha256": "e850a6b16b3d254ba9a7f67cefd9b59e111fb2036ae036d2703d050aff6ab611",
+        "bytes": 1475945945,
+        "load_mode": "NATIVE_FORMAT",
+        "upstream_digest": "Observed SHA-256 of local protenix_base_20250630_v1.0.0.pt."
+      }
+    ],
+    "required_data": ["{harness}/var/science-data/protenix-common"],
+    "outputs": [
+      {
+        "name": "inference.json",
+        "kind": "file:model_execution",
+        "required": true,
+        "nature": "model_prediction",
+        "source_roles": ["request", "msa_a3m"],
+        "metric_specs": {
+          "entries_predicted": {"reader": "json/1", "op": "integer/1", "pointer": "/denominators/entries_predicted", "unit": "1", "places": 0, "scope": {"model": "/model_name", "request": "/request_sha256", "capability": "/schema"}},
+          "predictions_written": {"reader": "json/1", "op": "integer/1", "pointer": "/denominators/predictions_written", "unit": "1", "places": 0, "scope": {"model": "/model_name", "request": "/request_sha256", "capability": "/schema"}},
+          "best_plddt": {"reader": "json/1", "op": "decimal/1", "pointer": "/best/plddt", "unit": "1", "places": 4, "scope": {"model": "/model_name", "request": "/request_sha256", "capability": "/schema"}}
+        }
+      },
+      {"name": "upstream-run.log", "kind": "file:upstream_log", "required": true, "nature": "observed", "source_roles": ["request", "msa_a3m"]},
+      {"name": "structures", "kind": "dir:mmcif_structure", "required": false, "nature": "model_prediction", "source_roles": ["request", "msa_a3m"]}
+    ],
+    "limitations": "Needs NVIDIA CUDA GPU under fold_orthogonal and staged offline protenix_base_20250630_v1.0.0.pt + protenix-common caches. Training cutoff is 2025-06-30; targets deposited before cutoff or closely homologous to pre-cutoff structures may overlap training data. Computational predictions are not experimental evidence."
+  }
+}

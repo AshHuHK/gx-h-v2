@@ -1,0 +1,56 @@
+{
+  "entry_script": "job-scripts/eval_protein_binder_standard.py",
+  "manifest": {
+    "capability_id": "eval-protein-binder-standard",
+    "version": "1",
+    "kind": "SCIENTIFIC_TOOL",
+    "env_id": "control-plane-python",
+    "entry": {
+      "argv_template": [
+        "{env.python}", "-I", "-B", "{entry_script}",
+        "--report-json", "{in.report_json}",
+        "--min-length", "{param.min_length}",
+        "--min-plddt", "{param.min_plddt}",
+        "--min-iptm", "{param.min_iptm}",
+        "--max-ipae-angstrom", "{param.max_ipae_angstrom}",
+        "--out", "{out.dir}"
+      ]
+    },
+    "parameter_defaults": {
+      "min_length": 40,
+      "min_plddt": 80.0,
+      "min_iptm": 0.80,
+      "max_ipae_angstrom": 10.85
+    },
+    "method_card": {
+      "family": "structure_qc",
+      "objective": "Executable Eval Card #5: standard globular protein binder (60-180 aa) quality gate isolated from macrocycle Eval Cards (BindCraft default_filters.json / Bennett et al. 2023).",
+      "mechanism": "Reads colabdesign-protein-design@2, BindCraft, ColabFold, or linear CandidateCohort JSON reports; explicitly refuses cyclic chemistry or short peptides (< min_length aa) so globular protein binder thresholds never cross-contaminate macrocycle pipelines.",
+      "estimator": "Emits eval-verdict.json with disposition (PASS/REJECTED/INSUFFICIENT_EVIDENCE) and per-metric pass/fail records.",
+      "training_data_lineage": "Deterministic rule engine grounded in BindCraft default_filters.json and Bennett et al. (2023).",
+      "applicable_domain": {
+        "report_json": {"accepts": "Linear protein binder design or refolding JSON report (binder_length >= 40 aa).", "randomness": {"mode": "deterministic"}}
+      }
+    },
+    "source": {
+      "path": "{harness}/plugins/installed/org.gx.eval-cards.macrocycle/1.0.0/job-scripts/eval_protein_binder_standard.py",
+      "sha256": "5e3925644e643fbb74cdd240012fe0e9f231c493f1dfc14f4f2351fa7480272d"
+    },
+    "licence": "GX release source.",
+    "licence_basis": "Pure Python stdlib.",
+    "resources": {"cpu_threads": 1, "wall_seconds": 60, "memory_mib": 1024},
+    "outputs": [
+      {
+        "name": "eval-verdict.json",
+        "kind": "file:json_report",
+        "required": true,
+        "nature": "observed",
+        "source_roles": ["report_json"],
+        "metric_specs": {
+          "passed": {"reader": "json/1", "op": "integer/1", "pointer": "/passed", "unit": "1", "places": 0, "scope": {"eval_card": "/eval_card", "source": "/source_report_sha256"}}
+        }
+      }
+    ],
+    "limitations": "Strictly for linear globular protein binders (>= 40 aa); refuses cyclic peptides and short macrocycles."
+  }
+}

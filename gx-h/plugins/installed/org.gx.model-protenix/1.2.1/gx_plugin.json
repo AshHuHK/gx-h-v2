@@ -1,0 +1,21 @@
+{
+  "id": "org.gx.model-protenix",
+  "version": "1.2.1",
+  "api_version": "1.0",
+  "kind": "bundle",
+  "entrypoint": "plugin:register",
+  "gx_compat": ">=3.0,<4.0",
+  "dependencies": [],
+  "labels": {
+    "gx_capability_collections": "fold_orthogonal",
+    "gx_catalog_aliases": "Protenix 20250630,protenix_base_20250630_v1.0.0,Protenix 20250630 MSA折叠",
+    "gx_capability_tags": "protenix,protenix_20250630,structure_prediction,co_folding,orthogonal_refold,independent_prediction,complex_prediction",
+    "gx_capability_tags_zh": "Protenix 20250630,结构预测,共折叠,正交重折,独立预测,复合物预测",
+    "gx_science_io": "gx.protenix_request + msa.a3m -> gx.protenix_fold/2"
+  },
+  "extensions": [
+    {"id": "protenix-20250630-fold-msa", "contract": "capability", "version": "2.0"},
+    {"id": "protenix-20250630-fold-msa-binding", "contract": "goal_method", "version": "2.0"}
+  ],
+  "description": "Audited Protenix base 20250630 v1.0.0 MSA-enabled structure prediction plugin (@2): fixes inline unpairedMsa shadowing (B:P0-05), enforces predictions_written==expected and confidence_present (B:P1-07), adds msa_a3m source_roles, and adds NUMPY_MADVISE_HUGEPAGE=0."
+}

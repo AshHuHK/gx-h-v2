@@ -1,0 +1,106 @@
+{
+  "schema": "gx.plugin_catalog_taxonomy/1",
+  "methods": {
+    "eval-macrocycle-profile-freeze@1": {
+      "selection_weight": 95,
+      "selection_tier": "primary_eval_card",
+      "default_route": "eval_criteria_freeze",
+      "views": ["evaluation"],
+      "resource_form": "evaluation",
+      "implementation_mode": "deterministic_algorithm",
+      "step_purposes": ["eval_card", "criteria_freeze"],
+      "taxonomy_paths": [{"domain": "protein_engineering", "domain_zh": "蛋白工程", "activity": "structure_evaluation", "activity_zh": "结构评测", "task": "evaluation_criteria_freeze", "task_zh": "评测标准卡冻结"}],
+      "object_tags": ["cyclic_peptide", "macrocycle", "protein_binder", "eval_card", "评测卡"],
+      "produces": {"entity_type": "frozen_evaluation_criteria_v2"},
+      "acts_on": {"evaluated_entity": "target_spec"},
+      "eval_card": {
+        "id": "eval-macrocycle-profile-freeze@1",
+        "profiles": [
+          "macrocycle_strict_rfpeptides",
+          "macrocycle_colabdesign_antigaming",
+          "macrocycle_monomer_afcycdesign",
+          "macrocycle_noncanonical_boltz2_protenix",
+          "protein_binder_bindcraft_standard"
+        ]
+      }
+    },
+    "eval-macrocycle-af2-cyclic-refold@1": {
+      "selection_weight": 92,
+      "selection_tier": "primary_eval_card",
+      "default_route": "eval_macrocycle_stage2a_af2",
+      "optional_input_roles": ["evaluation_criteria"],
+      "views": ["evaluation"],
+      "resource_form": "evaluation",
+      "implementation_mode": "deterministic_algorithm",
+      "step_purposes": ["eval_card", "af2_cyclic_gate"],
+      "taxonomy_paths": [{"domain": "protein_engineering", "domain_zh": "蛋白工程", "activity": "structure_evaluation", "activity_zh": "结构评测", "task": "macrocycle_af2_cyclic_eval_card", "task_zh": "环肽AF2复折叠评测卡"}],
+      "object_tags": ["cyclic_peptide", "macrocycle", "af2", "eval_card", "评测卡"],
+      "produces": {"entity_type": "eval_card_verdict"},
+      "acts_on": {"evaluated_entity": "af2_macrocycle_cohort"},
+      "eval_card": {
+        "id": "eval-macrocycle-af2-cyclic-refold@1",
+        "stage": "stage2a",
+        "standard_thresholds": {"binder_plddt": ">=80", "iptm": ">=0.65", "ipae_angstrom": "<=10.0", "binder_rmsd": "<=2.0", "pose_rmsd": "<=2.5"},
+        "strict_thresholds": {"binder_plddt": ">=85", "iptm": ">=0.80", "ipae_angstrom": "<=5.0", "binder_rmsd": "<=1.5", "pose_rmsd": "<=2.0"}
+      }
+    },
+    "eval-macrocycle-orthogonal-consensus@1": {
+      "selection_weight": 94,
+      "selection_tier": "primary_eval_card",
+      "default_route": "eval_macrocycle_stage2b_consensus",
+      "optional_input_roles": ["tertiary_cohort"],
+      "views": ["evaluation"],
+      "resource_form": "evaluation",
+      "implementation_mode": "deterministic_algorithm",
+      "step_purposes": ["eval_card", "orthogonal_consensus", "anti_circular_validation"],
+      "taxonomy_paths": [{"domain": "protein_engineering", "domain_zh": "蛋白工程", "activity": "structure_evaluation", "activity_zh": "结构评测", "task": "macrocycle_orthogonal_consensus", "task_zh": "环肽跨架构正交共识评测卡"}],
+      "object_tags": ["cyclic_peptide", "macrocycle", "orthogonal", "eval_card", "评测卡"],
+      "produces": {"entity_type": "orthogonal_consensus_verdict"},
+      "acts_on": {"evaluated_entity": "multi_engine_cohorts"},
+      "eval_card": {
+        "id": "eval-macrocycle-orthogonal-consensus@1",
+        "stage": "stage2b",
+        "requires_non_af2_for_af2_generators": true,
+        "min_independent_architectures": 2
+      }
+    },
+    "eval-macrocycle-interface-developability@1": {
+      "selection_weight": 93,
+      "selection_tier": "primary_eval_card",
+      "default_route": "eval_macrocycle_stage3_interface_dev",
+      "views": ["evaluation"],
+      "resource_form": "evaluation",
+      "implementation_mode": "physics_forcefield_and_heuristics",
+      "step_purposes": ["eval_card", "interface_scoring", "developability_spps_bro5"],
+      "taxonomy_paths": [{"domain": "protein_engineering", "domain_zh": "蛋白工程", "activity": "structure_evaluation", "activity_zh": "结构评测", "task": "macrocycle_interface_and_developability", "task_zh": "环肽界面物理与可开发性评测卡"}],
+      "object_tags": ["cyclic_peptide", "macrocycle", "pyrosetta", "developability", "eval_card", "评测卡"],
+      "produces": {"entity_type": "interface_and_developability_report"},
+      "acts_on": {"evaluated_entity": "cyclic_peptide_complex"},
+      "eval_card": {
+        "id": "eval-macrocycle-interface-developability@1",
+        "stage": "stage3",
+        "cyclic_aware_pyrosetta": true,
+        "thresholds": {"ddg_reu": "<=-15.0", "dsasa_a2": ">=450.0", "sc": ">=0.60", "binder_sap": "<=30.0", "buns": "<=3"}
+      }
+    },
+    "eval-protein-binder-standard@1": {
+      "selection_weight": 60,
+      "selection_tier": "primary_eval_card",
+      "default_route": "eval_protein_binder_standard",
+      "views": ["evaluation"],
+      "resource_form": "evaluation",
+      "implementation_mode": "deterministic_algorithm",
+      "step_purposes": ["eval_card", "protein_binder_gate"],
+      "taxonomy_paths": [{"domain": "protein_engineering", "domain_zh": "蛋白工程", "activity": "structure_evaluation", "activity_zh": "结构评测", "task": "globular_protein_binder_eval_card", "task_zh": "球状蛋白结合剂评测卡"}],
+      "object_tags": ["protein_binder", "蛋白结合剂", "eval_card", "评测卡"],
+      "produces": {"entity_type": "eval_card_verdict"},
+      "acts_on": {"evaluated_entity": "linear_protein_binder_report"},
+      "eval_card": {
+        "id": "eval-protein-binder-standard@1",
+        "isolated_from_macrocycles": true,
+        "min_length": 40,
+        "thresholds": {"plddt": ">=80", "iptm": ">=0.80", "ipae_angstrom": "<=10.85"}
+      }
+    }
+  }
+}

@@ -1,0 +1,87 @@
+{
+  "schema": "gx.plugin_catalog_taxonomy/1",
+  "methods": {
+    "colabdesign-protein-design@2": {
+      "selection_weight": 65,
+      "selection_tier": "primary_protein_designer",
+      "default_route": "protein_binder_af2_backprop",
+      "optional_input_roles": ["target_spec"],
+      "views": ["model"],
+      "resource_form": "model",
+      "implementation_mode": "deep_learning_model",
+      "step_purposes": ["generation", "binder_design", "inverse_folding", "initial_guess_scoring"],
+      "taxonomy_paths": [
+        {
+          "domain": "protein_engineering",
+          "domain_zh": "蛋白工程",
+          "activity": "de_novo_design",
+          "activity_zh": "从头设计",
+          "task": "protein_binder_generation",
+          "task_zh": "蛋白结合剂生成"
+        },
+        {
+          "domain": "protein_engineering",
+          "domain_zh": "蛋白工程",
+          "activity": "sequence_design",
+          "activity_zh": "序列设计",
+          "task": "fixed_backbone_inverse_folding",
+          "task_zh": "固定骨架序列设计"
+        }
+      ],
+      "object_tags": ["protein", "protein_binder", "蛋白结合剂", "colabdesign", "af2"],
+      "produces": {
+        "entity_type": "designed_protein_or_binder",
+        "topology": "linear",
+        "modifies_receptor": false
+      },
+      "acts_on": {
+        "fixed_receptor": true,
+        "designed_entity": "protein_binder_or_monomer"
+      },
+      "eval_card": {
+        "bound_eval_cards": ["eval-protein-binder-standard@1"]
+      }
+    },
+    "colabdesign-macrocycle-design@1": {
+      "selection_weight": 70,
+      "selection_tier": "primary_macrocycle_generator",
+      "default_route": "macrocycle_afcycdesign_backprop",
+      "views": ["model"],
+      "resource_form": "model",
+      "implementation_mode": "deep_learning_model",
+      "step_purposes": ["generation", "macrocycle_design", "binder_design", "sequence_design"],
+      "taxonomy_paths": [
+        {
+          "domain": "protein_engineering",
+          "domain_zh": "蛋白工程",
+          "activity": "de_novo_design",
+          "activity_zh": "从头设计",
+          "task": "cyclic_peptide_binder_generation",
+          "task_zh": "环肽结合剂生成"
+        }
+      ],
+      "object_tags": ["cyclic_peptide", "macrocycle", "环肽", "colabdesign", "afcycdesign", "protein_complex"],
+      "produces": {
+        "entity_type": "cyclic_peptide_binder",
+        "topology": "head_to_tail_amide",
+        "modifies_receptor": false,
+        "produces_cyclic_peptide_binder": true
+      },
+      "acts_on": {
+        "fixed_receptor": true,
+        "designed_entity": "cyclic_peptide_binder",
+        "hotspot_role": "binding_interface"
+      },
+      "eval_card": {
+        "bound_eval_cards": [
+          "eval-macrocycle-topology-chem@1",
+          "eval-macrocycle-af2-cyclic-refold@1",
+          "eval-macrocycle-orthogonal-consensus@1",
+          "eval-macrocycle-interface-developability@1"
+        ],
+        "requires_cross_weight_af2_holdout": true,
+        "requires_non_af2_orthogonal_refolder": true
+      }
+    }
+  }
+}

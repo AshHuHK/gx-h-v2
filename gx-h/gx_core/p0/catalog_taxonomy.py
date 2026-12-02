@@ -171,8 +171,7 @@ def resolve_method_taxonomy(
     when `(capability_version, provider)` and any pinned `portable_sha256`/`provider_sha256`
     match the live card digests identically.
     """
-    if isinstance(native_entry, dict) and native_entry:
-        return _clean_taxonomy_record(native_entry, source="plugin_native")
+    companion_match: dict[str, Any] | None = None
     candidates = companion_entries().get(capability_version, ())
     for entry in candidates:
         if entry.get("provider") is not None and entry.get("provider") != provider:
@@ -187,7 +186,21 @@ def resolve_method_taxonomy(
             continue
         if pinned_provider and not provider_sha256:
             continue
-        return _clean_taxonomy_record(entry, source="companion_config")
+        companion_match = entry
+        break
+
+    if isinstance(native_entry, dict) and native_entry:
+        merged = dict(native_entry)
+        if companion_match is not None:
+            for key in (
+                "selection_weight", "selection_tier", "optional_input_roles",
+                "default_route", "eval_card", "workflow_card",
+            ):
+                if key not in merged and key in companion_match and companion_match[key] is not None:
+                    merged[key] = companion_match[key]
+        return _clean_taxonomy_record(merged, source="plugin_native")
+    if companion_match is not None:
+        return _clean_taxonomy_record(companion_match, source="companion_config")
     return {}
 
 
@@ -216,9 +229,20 @@ def _clean_taxonomy_record(entry: dict[str, Any], *, source: str) -> dict[str, A
         "taxonomy_paths": paths,
         "object_tags": list(dict.fromkeys(str(t) for t in entry.get("object_tags", ()) if isinstance(t, str) and t.strip())),
     }
-    for key in ("resource_form", "implementation_mode", "step_purposes", "produces", "acts_on", "default_route"):
+    for key in (
+        "resource_form", "implementation_mode", "step_purposes", "produces", "acts_on",
+        "default_route", "selection_tier", "eval_card", "workflow_card",
+    ):
         if key in entry and entry[key] is not None:
             out[key] = entry[key]
+    if "selection_weight" in entry and entry["selection_weight"] is not None:
+        raw_w = entry["selection_weight"]
+        if not isinstance(raw_w, bool) and isinstance(raw_w, (int, float)):
+            out["selection_weight"] = max(0, min(1000, int(raw_w)))
+    if isinstance(entry.get("optional_input_roles"), (list, tuple)):
+        out["optional_input_roles"] = list(dict.fromkeys(
+            str(r).strip() for r in entry["optional_input_roles"] if isinstance(r, str) and r.strip()
+        ))
     return out
 
 
@@ -313,7 +337,11 @@ def matches_object_tag(row: dict[str, Any], object_tag: str | None) -> bool:
     return q in tags
 
 
-def input_slot_specs(method_manifest: dict[str, Any] | None) -> list[dict[str, Any]]:
+def input_slot_specs(
+    method_manifest: dict[str, Any] | None,
+    *,
+    optional_roles_override: list[str] | tuple[str, ...] | None = None,
+) -> list[dict[str, Any]]:
     """Derive exact ordered required/optional input slot specifications from a method manifest."""
     if not isinstance(method_manifest, dict):
         return []
@@ -324,6 +352,10 @@ def input_slot_specs(method_manifest: dict[str, Any] | None) -> list[dict[str, A
         for role, spec in inputs_doc.items():
             if isinstance(spec, dict) and spec.get("optional"):
                 optional_roles.add(role)
+    if optional_roles_override:
+        for role in optional_roles_override:
+            if isinstance(role, str) and role.strip():
+                optional_roles.add(role.strip())
     # Also inspect argv_template for `{in.<role>?}` or `{data.N}` optional markers if present
     argv = (method_manifest.get("entry") or {}).get("argv_template") or []
     for token in argv:

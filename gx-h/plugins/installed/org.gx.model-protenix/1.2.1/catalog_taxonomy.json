@@ -1,0 +1,27 @@
+{
+  "schema": "gx.plugin_catalog_taxonomy/1",
+  "methods": {
+    "protenix-20250630-fold-msa@2": {
+      "selection_weight": 75,
+      "selection_tier": "orthogonal_secondary_preferred",
+      "default_route": "orthogonal_protenix_20250630_msa_fold",
+      "views": ["model"],
+      "resource_form": "model",
+      "implementation_mode": "deep_learning_model",
+      "step_purposes": ["structure_prediction", "orthogonal_evaluation"],
+      "taxonomy_paths": [
+        {
+          "domain": "structural_biology",
+          "domain_zh": "结构生物学",
+          "activity": "structure_prediction",
+          "activity_zh": "结构预测",
+          "task": "protein_complex_folding",
+          "task_zh": "蛋白及复合物折叠预测"
+        }
+      ],
+      "object_tags": ["protein", "enzyme", "酶", "protein_complex", "protenix"],
+      "produces": {"entity_type": "predicted_structure"},
+      "acts_on": {"evaluated_entity": "protein_structure"}
+    }
+  }
+}

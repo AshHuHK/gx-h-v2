@@ -1,0 +1,28 @@
+{
+  "schema": "gx.plugin_catalog_taxonomy/1",
+  "methods": {
+    "colabfold-af2-fold@2": {
+      "selection_weight": 100,
+      "selection_tier": "primary_default",
+      "default_route": "primary_protein_af2_fold",
+      "optional_input_roles": ["msa_a3m"],
+      "views": ["model"],
+      "resource_form": "model",
+      "implementation_mode": "deep_learning_model",
+      "step_purposes": ["structure_prediction", "primary_refolding"],
+      "taxonomy_paths": [
+        {
+          "domain": "structural_biology",
+          "domain_zh": "结构生物学",
+          "activity": "structure_prediction",
+          "activity_zh": "结构预测",
+          "task": "protein_complex_folding",
+          "task_zh": "蛋白及复合物折叠预测"
+        }
+      ],
+      "object_tags": ["protein", "enzyme", "酶", "protein_complex", "af2", "colabfold"],
+      "produces": {"entity_type": "predicted_structure"},
+      "acts_on": {"evaluated_entity": "protein_structure"}
+    }
+  }
+}

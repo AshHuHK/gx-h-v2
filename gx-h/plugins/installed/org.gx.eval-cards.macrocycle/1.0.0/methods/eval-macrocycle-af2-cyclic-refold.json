@@ -1,0 +1,94 @@
+{
+  "entry_script": "job-scripts/eval_macrocycle_af2_cyclic_refold.py",
+  "manifest": {
+    "capability_id": "eval-macrocycle-af2-cyclic-refold",
+    "version": "1",
+    "kind": "SCIENTIFIC_TOOL",
+    "env_id": "control-plane-python",
+    "entry": {
+      "argv_template": [
+        "{env.python}",
+        "-I",
+        "-B",
+        "{entry_script}",
+        "--af2-cohort",
+        "{in.af2_cohort}",
+        "--evaluation-criteria",
+        "{in.evaluation_criteria}",
+        "--tier",
+        "{param.tier}",
+        "--out",
+        "{out.dir}"
+      ]
+    },
+    "parameter_defaults": {
+      "tier": "standard"
+    },
+    "method_card": {
+      "family": "structure_qc",
+      "objective": "Executable Eval Card #2: evaluate AF2-cyclic primary refolding cohorts against macrocycle-specific pLDDT, ipTM, iPAE (Angstrom), scRMSD, complex pose L-RMSD, closure, chemical identity, and anti-circular-validation gates.",
+      "mechanism": "Audits af2-macrocycle-cofold-eval@1 candidate-cohort.json against standard (pLDDT>=80, ipTM>=0.65, iPAE<=10A, pose L-RMSD<=2.5A) or strict (pLDDT>=85, ipTM>=0.80, iPAE<=5A, pose L-RMSD<=2.0A) thresholds or frozen evaluation_criteria overrides, enforcing D-AA INSUFFICIENT_EVIDENCE and flagging NEEDS_NON_AF2_ORTHOGONAL for AF2-designed parents.",
+      "estimator": "Emits eval-verdict.json with disposition, passed_count, total_checks, and per-metric pass/fail records.",
+      "training_data_lineage": "Deterministic rule evaluator grounded in RFpeptides PMC12643943, AfCycDesign PMC12095755, and BindCraft peptide_filters.json.",
+      "applicable_domain": {
+        "af2_cohort": {
+          "accepts": "gx.candidate_cohort/4 produced by af2-macrocycle-cofold-eval@1.",
+          "randomness": {
+            "mode": "deterministic"
+          }
+        },
+        "evaluation_criteria": {
+          "accepts": "Optional frozen gx.evaluation_criteria/2."
+        }
+      }
+    },
+    "source": {
+      "path": "{harness}/plugins/installed/org.gx.eval-cards.macrocycle/1.0.0/job-scripts/eval_macrocycle_af2_cyclic_refold.py",
+      "sha256": "cb4dfeeb5afb6380ebfa27222b8c43c7db19017d01b66e64663fe50e905c78d3"
+    },
+    "licence": "GX release source.",
+    "licence_basis": "Pure Python stdlib.",
+    "resources": {
+      "cpu_threads": 1,
+      "wall_seconds": 60,
+      "memory_mib": 1024
+    },
+    "outputs": [
+      {
+        "name": "eval-verdict.json",
+        "kind": "file:json_report",
+        "required": true,
+        "nature": "observed",
+        "source_roles": [
+          "af2_cohort",
+          "evaluation_criteria"
+        ],
+        "metric_specs": {
+          "passed_count": {
+            "reader": "json/1",
+            "op": "integer/1",
+            "pointer": "/passed_count",
+            "unit": "1",
+            "places": 0,
+            "scope": {
+              "eval_card": "/eval_card",
+              "tier": "/tier"
+            }
+          },
+          "total_checks": {
+            "reader": "json/1",
+            "op": "integer/1",
+            "pointer": "/total_checks",
+            "unit": "1",
+            "places": 0,
+            "scope": {
+              "eval_card": "/eval_card",
+              "tier": "/tier"
+            }
+          }
+        }
+      }
+    ],
+    "limitations": "Evaluates AF2-cyclic refolding only; pair with eval-macrocycle-orthogonal-consensus@1 for cross-architecture confirmation."
+  }
+}

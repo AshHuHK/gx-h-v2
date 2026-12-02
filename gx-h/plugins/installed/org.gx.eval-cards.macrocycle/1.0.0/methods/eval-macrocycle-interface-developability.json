@@ -1,0 +1,66 @@
+{
+  "entry_script": "job-scripts/eval_macrocycle_interface_developability.py",
+  "manifest": {
+    "capability_id": "eval-macrocycle-interface-developability",
+    "version": "1",
+    "kind": "SCIENTIFIC_TOOL",
+    "env_id": "gx-rosetta-mcp",
+    "entry": {
+      "argv_template": [
+        "{env.python}", "-I", "-B", "{entry_script}",
+        "--structure", "{in.structure}",
+        "--target-spec", "{in.target_spec}",
+        "--binder-chain={param.binder_chain}",
+        "--max-ddg-reu", "{param.max_ddg_reu}",
+        "--min-dsasa-a2", "{param.min_dsasa_a2}",
+        "--min-sc", "{param.min_sc}",
+        "--max-sap", "{param.max_sap}",
+        "--max-buns", "{param.max_buns}",
+        "--out", "{out.dir}"
+      ],
+      "launch_env": {
+        "NUMPY_MADVISE_HUGEPAGE": "0"
+      }
+    },
+    "parameter_defaults": {
+      "binder_chain": "",
+      "max_ddg_reu": -15.0,
+      "min_dsasa_a2": 450.0,
+      "min_sc": 0.60,
+      "max_sap": 30.0,
+      "max_buns": 3
+    },
+    "method_card": {
+      "family": "interface_scoring",
+      "objective": "Executable Eval Card #4: PyRosetta cyclic-aware interface physics (ddG, dSASA, dG/dSASA, Sc, SAP, interface H-bonds, BUNs) plus macrocycle SPPS cyclization & bRo5 developability diagnostics.",
+      "mechanism": "Runs inside gx-rosetta-mcp (PyRosetta 2025.33 on CPU). Applies PeptideCyclizeMover (head-to-tail) or DeclareBond (disulfide) to the cyclic peptide BEFORE ref2015 InterfaceAnalyzerMover scoring so fake linear terminal charges never corrupt ddG/BUNs, computes ShapeComplementarity and calculate_sap, and evaluates SPPS cyclization risks (beta-branched termini, C-terminal epimerization, turn propensity, unpaired Cys, Met oxidation, NG/NS/DG deamidation) and cyclic MW/TPSA/HBD/GRAVY/net charge.",
+      "estimator": "Emits developability-report.json with ddg_reu, dsasa_a2, shape_complementarity_sc, binder_sap, buried_unsat_hbonds, passed (0/1), and spps_warnings.",
+      "training_data_lineage": "PyRosetta ref2015 physics energy function + deterministic physicochemical tables.",
+      "applicable_domain": {
+        "structure": {"accepts": "Cyclic macrocycle monomer or target-binder complex in mmCIF or PDB format.", "randomness": {"mode": "deterministic"}},
+        "target_spec": {"accepts": "Governed gx.target_spec/1|2 with screening.decision='permitted'."}
+      }
+    },
+    "source": {
+      "path": "{harness}/plugins/installed/org.gx.eval-cards.macrocycle/1.0.0/job-scripts/eval_macrocycle_interface_developability.py",
+      "sha256": "bca1a2bb82b59a7f33dc6f2d95764a720e80e028b0ebb7381ae42f672916ac0c"
+    },
+    "licence": "GX release source. PyRosetta is used locally under academic license.",
+    "licence_basis": "Local PyRosetta academic runtime.",
+    "resources": {"cpu_threads": 2, "wall_seconds": 300, "memory_mib": 8192},
+    "outputs": [
+      {
+        "name": "developability-report.json",
+        "kind": "file:json_report",
+        "required": true,
+        "nature": "observed",
+        "source_roles": ["structure", "target_spec"],
+        "metric_specs": {
+          "passed": {"reader": "json/1", "op": "integer/1", "pointer": "/passed", "unit": "1", "places": 0, "scope": {"eval_card": "/eval_card", "structure": "/structure_sha256"}},
+          "binder_sap": {"reader": "json/1", "op": "decimal/1", "pointer": "/interface_physics/binder_sap", "unit": "1", "places": 3, "scope": {"eval_card": "/eval_card", "structure": "/structure_sha256"}}
+        }
+      }
+    ],
+    "limitations": "PyRosetta ref2015 cyclic-aware interface physics + SPPS/bRo5 sequence heuristics; does not replace experimental SPR/ITC or synthesis testing."
+  }
+}

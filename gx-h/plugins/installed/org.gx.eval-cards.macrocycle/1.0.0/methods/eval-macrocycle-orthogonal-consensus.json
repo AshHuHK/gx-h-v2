@@ -1,0 +1,57 @@
+{
+  "entry_script": "job-scripts/eval_macrocycle_orthogonal_consensus.py",
+  "manifest": {
+    "capability_id": "eval-macrocycle-orthogonal-consensus",
+    "version": "1",
+    "kind": "SCIENTIFIC_TOOL",
+    "env_id": "control-plane-python",
+    "entry": {
+      "argv_template": [
+        "{env.python}", "-I", "-B", "{entry_script}",
+        "--primary-cohort", "{in.primary_cohort}",
+        "--secondary-cohort", "{in.secondary_cohort}",
+        "--tertiary-cohort", "{in.tertiary_cohort}",
+        "--min-independent-architectures", "{param.min_independent_architectures}",
+        "--max-pose-rmsd-spread-angstrom", "{param.max_pose_rmsd_spread_angstrom}",
+        "--out", "{out.dir}"
+      ]
+    },
+    "parameter_defaults": {
+      "min_independent_architectures": 2,
+      "max_pose_rmsd_spread_angstrom": 2.0
+    },
+    "method_card": {
+      "family": "structure_qc",
+      "objective": "Executable Eval Card #3: cross-architecture orthogonal consensus and anti-circular-validation adjudicator combining AF2-cyclic with Protenix-20250630, Boltz-2, or AF3 cohorts.",
+      "mechanism": "Verifies exact canonical_entity_key and target_spec_sha256 identity across 2 or 3 refolding cohorts, checks distinct model architecture diversity, enforces that AF2-generated designs MUST have at least one passing non-AF2 orthogonal engine before CONSENSUS_PROMOTABLE, rejects cross-engine pose divergence, and caps proxy/D-AA records at INSUFFICIENT_EVIDENCE.",
+      "estimator": "Emits consensus-verdict.json with consensus_disposition, promotable (0/1), architectures_evaluated, architectures_passing, and pose_rmsd_spread_angstrom.",
+      "training_data_lineage": "Deterministic cross-architecture adjudication engine.",
+      "applicable_domain": {
+        "primary_cohort": {"accepts": "Primary refolder gx.candidate_cohort/4 (typically af2-macrocycle-cofold-eval@1).", "randomness": {"mode": "deterministic"}},
+        "secondary_cohort": {"accepts": "Secondary orthogonal refolder gx.candidate_cohort/4 (protenix-20250630 / boltz2 / af3)."},
+        "tertiary_cohort": {"accepts": "Optional third orthogonal refolder gx.candidate_cohort/4."}
+      }
+    },
+    "source": {
+      "path": "{harness}/plugins/installed/org.gx.eval-cards.macrocycle/1.0.0/job-scripts/eval_macrocycle_orthogonal_consensus.py",
+      "sha256": "6e25817d984cfcfaf3fdecf0b8fcf26d50c36ca7d811d054717d6bf8e932561f"
+    },
+    "licence": "GX release source.",
+    "licence_basis": "Pure Python stdlib.",
+    "resources": {"cpu_threads": 1, "wall_seconds": 60, "memory_mib": 1024},
+    "outputs": [
+      {
+        "name": "consensus-verdict.json",
+        "kind": "file:json_report",
+        "required": true,
+        "nature": "observed",
+        "source_roles": ["primary_cohort", "secondary_cohort", "tertiary_cohort"],
+        "metric_specs": {
+          "promotable": {"reader": "json/1", "op": "integer/1", "pointer": "/promotable", "unit": "1", "places": 0, "scope": {"eval_card": "/eval_card", "entity": "/canonical_entity_key"}},
+          "pose_rmsd_spread_angstrom": {"reader": "json/1", "op": "decimal/1", "pointer": "/pose_rmsd_spread_angstrom", "unit": "angstrom", "places": 4, "scope": {"eval_card": "/eval_card", "entity": "/canonical_entity_key"}}
+        }
+      }
+    ],
+    "limitations": "Computational multi-engine consensus reduces single-architecture hallucination bias but does not replace wet-lab SPR/ITC or structural verification."
+  }
+}

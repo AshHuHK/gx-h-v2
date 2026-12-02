@@ -1,0 +1,82 @@
+{
+  "entry_script": "job-scripts/eval_macrocycle_profile_freeze.py",
+  "manifest": {
+    "capability_id": "eval-macrocycle-profile-freeze",
+    "version": "1",
+    "kind": "SCIENTIFIC_TOOL",
+    "env_id": "control-plane-python",
+    "entry": {
+      "argv_template": [
+        "{env.python}",
+        "-I",
+        "-B",
+        "{entry_script}",
+        "--target-spec",
+        "{in.target_spec}",
+        "--profile",
+        "{param.profile}",
+        "--goal-version",
+        "{param.goal_version}",
+        "--branch-revision",
+        "{param.branch_revision}",
+        "--divergence-policy",
+        "{param.divergence_policy}",
+        "--out",
+        "{out.dir}"
+      ]
+    },
+    "parameter_defaults": {
+      "profile": "macrocycle_strict_rfpeptides",
+      "goal_version": 1,
+      "branch_revision": "r0",
+      "divergence_policy": "inherit"
+    },
+    "method_card": {
+      "family": "structure_qc",
+      "objective": "Freeze a schema-valid gx.evaluation_criteria/2 document bound to target_spec_sha256 and named GX Eval Card profiles before candidate generation.",
+      "mechanism": "Reads a permitted gx.target_spec/1|2 and deterministically writes evaluation-criteria.json (gx.evaluation_criteria/2) + profile-binding.json citing exact selected_eval_cards for RFpeptides, ColabDesign anti-gaming, AfCycDesign monomer, non-canonical macrocycle, or globular protein binder workflows.",
+      "estimator": "Deterministic criteria document generator; no stochastic sampling.",
+      "training_data_lineage": "Rule-based criteria profiles grounded in RFpeptides PMC12643943, AfCycDesign PMC12095755, BindCraft peptide_filters vs default_filters, and Novo Nordisk 2026 cyclic benchmark PMC13656215.",
+      "applicable_domain": {
+        "target_spec": {
+          "accepts": "Governed gx.target_spec/1|2 with screening.decision='permitted'.",
+          "randomness": {
+            "mode": "deterministic"
+          }
+        }
+      }
+    },
+    "source": {
+      "path": "{harness}/plugins/installed/org.gx.eval-cards.macrocycle/1.0.0/job-scripts/eval_macrocycle_profile_freeze.py",
+      "sha256": "7b222230f43114a1eeb98b82deab371db351f1557f15522cb70e3759e539f831"
+    },
+    "licence": "GX release source.",
+    "licence_basis": "Pure Python stdlib.",
+    "resources": {
+      "cpu_threads": 1,
+      "wall_seconds": 60,
+      "memory_mib": 1024
+    },
+    "outputs": [
+      {
+        "name": "evaluation-criteria.json",
+        "kind": "file:gx_evaluation_criteria",
+        "required": true,
+        "nature": "observed",
+        "source_roles": [
+          "target_spec"
+        ]
+      },
+      {
+        "name": "profile-binding.json",
+        "kind": "file:json_report",
+        "required": true,
+        "nature": "observed",
+        "source_roles": [
+          "target_spec"
+        ]
+      }
+    ],
+    "limitations": "Freezes computational acceptance thresholds before generation; adopt the emitted gx.evaluation_criteria/2 via adopt_governing_versions before dispatching generators."
+  }
+}

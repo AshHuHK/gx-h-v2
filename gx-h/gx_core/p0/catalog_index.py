@@ -99,37 +99,48 @@ def _installed(root, directory, revisions):
             card = _copy_schema(package.knowledge_skill, freeze=False)
             skill_tags = list(dict.fromkeys([*pkg_tags, *_split_tags(card.get("gx_capability_tags"))]))
             skill_tags_zh = list(dict.fromkeys([*pkg_tags_zh, *_split_tags(card.get("gx_capability_tags_zh"))]))
-            skills.append(dict(card, provider=provider, digest=package.pin.digest, kind="skill",
-                               status="available", use="knowledge_only", execution_granted=False,
-                               views=["workflow"], resource_form="knowledge_playbook",
-                               executable_workflow=False, linked_knowledge=True,
-                               collections=collections, aliases=aliases,
-                               gx_capability_tags=skill_tags, gx_capability_tags_zh=skill_tags_zh,
-                               capability_tags=list(dict.fromkeys([*skill_tags, *skill_tags_zh]))))
+            skill_ref = card.get("reference")
+            skill_tax = catalog_taxonomy.resolve_method_taxonomy(
+                capability_version=str(skill_ref or ""),
+                provider=provider,
+                portable_sha256=None,
+                provider_sha256=package.pin.digest,
+                native_entry=pkg_native_tax.get(skill_ref) if skill_ref else None,
+            )
+            skill_row = dict(card, provider=provider, digest=package.pin.digest, kind="skill",
+                             status="available", use="knowledge_only", execution_granted=False,
+                             views=["workflow"], resource_form="knowledge_playbook",
+                             executable_workflow=False, linked_knowledge=True,
+                             collections=collections, aliases=aliases,
+                             gx_capability_tags=skill_tags, gx_capability_tags_zh=skill_tags_zh,
+                             capability_tags=list(dict.fromkeys([*skill_tags, *skill_tags_zh])))
+            if skill_tax:
+                merged_views = list(dict.fromkeys(["workflow", *(skill_tax.get("views") or ())]))
+                skill_row.update(skill_tax)
+                skill_row["views"] = merged_views
+            skills.append(skill_row)
         for cap, ref in goal._methods(package).items():
             method_tags = []
             method_tags_zh = []
             slot_specs = []
+            method_manifest = None
             if cap == ref:
                 if cap not in builtins or (package.contributions.workflows and cap not in package.contributions.goal_methods):
                     continue
                 card = builtins[cap]
-                slot_specs = [{"role": r, "order": idx, "required": True, "optional": False}
-                              for idx, r in enumerate(card.get("inputs", ()))]
             else:
                 try:
                     bundle = shipped._package_bundle(package, ref)
-                    method = bundle["manifest"]
-                    method_tags = _method_tag_values(method, "gx_capability_tags")
-                    method_tags_zh = _method_tag_values(method, "gx_capability_tags_zh")
-                    slot_specs = catalog_taxonomy.input_slot_specs(method)
+                    method_manifest = bundle["manifest"]
+                    method_tags = _method_tag_values(method_manifest, "gx_capability_tags")
+                    method_tags_zh = _method_tag_values(method_manifest, "gx_capability_tags_zh")
                     card = v62_catalog._public_card({
                         "capability_version": cap, "portable_sha256": shipped.portable_digest(bundle),
-                        "method": method["method_card"], "inputs": manifest.ordered_input_roles(method), "outputs": method["outputs"],
-                        "limitations": method.get("limitations"), "applicable_domain": method.get("applicable_domain"),
-                        **manifest.cost_card(method["resources"]),
+                        "method": method_manifest["method_card"], "inputs": manifest.ordered_input_roles(method_manifest), "outputs": method_manifest["outputs"],
+                        "limitations": method_manifest.get("limitations"), "applicable_domain": method_manifest.get("applicable_domain"),
+                        **manifest.cost_card(method_manifest["resources"]),
                     }, metric_contract=True)
-                    card["_dependencies"] = catalog_facts.dependencies(method)
+                    card["_dependencies"] = catalog_facts.dependencies(method_manifest)
                     card["_deployment_files"] = [bundle[k]["path"] for k in ("entry_script", "parser") if bundle.get(k)]
                 except (GxError, KeyError, TypeError, ValueError, OSError):
                     unavailable.append(f"{provider} / {cap}")
@@ -145,6 +156,13 @@ def _installed(root, directory, revisions):
                 provider_sha256=package.pin.digest,
                 native_entry=pkg_native_tax.get(cap),
             )
+            opt_override = tax.get("optional_input_roles") if tax else None
+            if method_manifest is not None:
+                slot_specs = catalog_taxonomy.input_slot_specs(method_manifest, optional_roles_override=opt_override)
+            else:
+                opt_set = set(opt_override or ())
+                slot_specs = [{"role": r, "order": idx, "required": r not in opt_set, "optional": r in opt_set}
+                              for idx, r in enumerate(card.get("inputs", ()))]
             row_entry = dict(
                 card,
                 provider=provider,
@@ -479,7 +497,7 @@ def _fields(row):
         "limitations", "kind", "description", "related_methods", "methods",
         "tools", "source", "cost_class", "units", "id_alignment", "missing_values", "version",
         "training_data_lineage", "provider_binding", "domain",
-        "taxonomy_paths", "object_tags",
+        "taxonomy_paths", "object_tags", "eval_card", "workflow_card",
     ) if row.get(key)}
 
 
@@ -651,7 +669,9 @@ def _method_rows(conn, run_id, brief, inputs, active_rows):
             for tax_key in (
                 "views", "taxonomy_paths", "object_tags", "resource_form",
                 "implementation_mode", "step_purposes", "produces", "acts_on",
-                "taxonomy_source", "input_slot_specs",
+                "taxonomy_source", "input_slot_specs", "default_route",
+                "selection_weight", "selection_tier", "optional_input_roles",
+                "eval_card", "workflow_card",
             ):
                 if tax_key in card and tax_key not in detail:
                     detail[tax_key] = card[tax_key]
@@ -941,6 +961,7 @@ def query(conn, run_id, brief, args, inputs):
             "views", "taxonomy_paths", "object_tags", "produces", "acts_on",
             "input_slot_specs", "resource_form", "implementation_mode", "step_purposes",
             "executable_workflow", "linked_knowledge", "runnable_entry",
+            "selection_weight", "selection_tier", "default_route", "eval_card", "workflow_card",
         ):
             if k in row and row[k] is not None:
                 extra_meta[k] = row[k]
@@ -987,6 +1008,7 @@ def query(conn, run_id, brief, args, inputs):
             "domain", "use", "proposal_ref", "views", "taxonomy_paths", "object_tags",
             "produces", "acts_on", "input_slot_specs", "resource_form", "implementation_mode",
             "executable_workflow", "linked_knowledge", "runnable_entry",
+            "selection_weight", "selection_tier", "default_route", "eval_card", "workflow_card",
         ) if key in row}
         summary.update(purpose=str(row.get("purpose", ""))[:210], input_roles=_input_roles(row),
                        output_names=list(outputs), execution_granted=row.get("execution_granted", row["status"] == "available"))
@@ -1042,7 +1064,13 @@ def query(conn, run_id, brief, args, inputs):
                     if not row_granted or other_granted:
                         superseded = True
                         break
-        effective_score = item["match_score"] - (50 if superseded else 0)
+        sel_weight = int(row.get("selection_weight") or 50)
+        priority_bonus = (
+            max(0.0, (sel_weight - 50) * 0.6)
+            if (not superseded and not item["missing"] and item["domain_fit"] != "unsupported")
+            else 0.0
+        )
+        effective_score = item["match_score"] + priority_bonus - (50 if superseded else 0)
         rank = (
             not item["exact"],
             len(item["missing"]),
@@ -1050,6 +1078,7 @@ def query(conn, run_id, brief, args, inputs):
             not item["alias_match"],
             -effective_score,
             superseded,
+            -sel_weight,
             -item["match_score"],
             -len(item["matches"]),
             item["usable_tier"] if words else 0,

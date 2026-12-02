@@ -12,17 +12,28 @@ from . import manifest
 BUCKETS = ("promotable", "divergent", "rejected", "insufficient_evidence", "unselected", "unexecuted")
 STAGES = {
     "macrocycle-boltzgen-generate": "generation",
+    "rfpeptides-macrocycle-design": "generation",
+    "rfd4-macrocycle-design": "generation",
+    "colabdesign-macrocycle-design": "generation",
     "macrocycle-stage1-filter": "stage1",
+    "eval-macrocycle-topology-chem": "stage1",
     "macrocycle-boltz2-cofold-eval": "stage2",
+    "af2-macrocycle-cofold-eval": "stage2",
+    "protenix-20250630-macrocycle-cofold-eval": "stage2",
+    "protenix-macrocycle-cofold-eval": "stage2",
+    "af3-macrocycle-cofold-eval": "stage2",
 }
 SCOPED = "conformer_scoped_unanimous"
 SHA256 = re.compile("[0-9a-f]{64}")
 
 
 def _scope(rows):
-    """Grant an exception only for unanimous results on a proven conformer."""
+    """Grant an exception only for unanimous results on a proven conformer within one target/criteria."""
     pins = {(r.get("evaluation_criteria_artifact_ref"), r.get("evaluation_criteria_sha256")) for r in rows}
     if len(pins) != 1 or not all(next(iter(pins))):
+        return []
+    target_pins = {r.get("target_spec_sha256") for r in rows if r.get("target_spec_sha256")}
+    if len(target_pins) > 1:
         return []
     by_structure = defaultdict(set)
     by_member = defaultdict(set)
@@ -40,8 +51,16 @@ def _scope(rows):
             for (member, digest), values in sorted(by_member.items()) if values == {"PROMOTABLE"}]
 
 
-def adjudicate(evaluation_records, generated_keys, unexecuted_keys=(), *, rejected_generation=()):
+def adjudicate(
+    evaluation_records,
+    generated_keys,
+    unexecuted_keys=(),
+    *,
+    rejected_generation=(),
+    non_orthogonal_eval_ids=(),
+):
     records = list(evaluation_records)
+    non_ortho = set(non_orthogonal_eval_ids)
     groups = defaultdict(list)
     for key in generated_keys:
         groups[key]
@@ -62,18 +81,41 @@ def adjudicate(evaluation_records, generated_keys, unexecuted_keys=(), *, reject
             digest = record.get("conformer_structure_sha256")
             if digest:
                 by_coordinate[digest].add(record["disposition"])
+        first_rejected_digests = {
+            r.get("conformer_structure_sha256")
+            for r in first
+            if r["disposition"] == "REJECTED" and r.get("conformer_structure_sha256")
+        }
         cross_conformer = (len(by_coordinate) > 1
                            and len({frozenset(v) for v in by_coordinate.values()}) > 1)
+        distinct_targets = {r.get("target_spec_sha256") for r in final if r.get("target_spec_sha256")}
+        cross_target_collision = len(distinct_targets) > 1
+        stage1_conflict = bool(
+            "PROMOTABLE" in verdicts
+            and (
+                ("REJECTED" in first_verdicts and "STAGE1_PASSED" not in first_verdicts)
+                or any(
+                    r["disposition"] == "PROMOTABLE"
+                    and r.get("conformer_structure_sha256") in first_rejected_digests
+                    for r in final
+                )
+            )
+        )
+        promotable_finals = [r for r in final if r["disposition"] == "PROMOTABLE"]
+        lacks_independent_orthogonal = bool(
+            promotable_finals
+            and all(r["evaluation_id"] in non_ortho for r in promotable_finals)
+        )
         promoted = []
         basis = "unanimous_pass"
-        divergent = len(verdicts) > 1
+        divergent = len(verdicts) > 1 or cross_target_collision or stage1_conflict
         if divergent:
-            promoted = _scope(final)
+            promoted = [] if (cross_target_collision or stage1_conflict or lacks_independent_orthogonal) else _scope(final)
             bucket = "promotable" if promoted else "divergent"
             if promoted:
                 basis = "pre_frozen:" + SCOPED
         elif verdicts == {"PROMOTABLE"}:
-            bucket = "promotable"
+            bucket = "insufficient_evidence" if lacks_independent_orthogonal else "promotable"
         elif verdicts == {"REJECTED"}:
             bucket = "rejected"
         elif verdicts:
@@ -143,9 +185,10 @@ def _member_pairs(key, candidate):
 
 
 def report(conn, run_id, *, include_members=True):
+    placeholders = ",".join("?" for _ in STAGES)
     jobs = conn.execute(
-        """SELECT job_id, capability_id, status, created_at FROM jobs
-           WHERE run_id=? AND capability_id IN (?,?,?) ORDER BY created_at,job_id""",
+        f"""SELECT job_id, capability_id, status, created_at FROM jobs
+            WHERE run_id=? AND capability_id IN ({placeholders}) ORDER BY created_at,job_id""",
         (run_id, *STAGES)).fetchall()
     if not jobs:
         return None
@@ -189,14 +232,21 @@ def report(conn, run_id, *, include_members=True):
             return True
         ec_job = published[criterion["artifact_ref"]]["job_id"]
         ts_job = published[spec["artifact_ref"]]["job_id"]
-        return (ec_job and ec_job == ts_job
+        if (ec_job and ec_job == ts_job
                 and receipt(ec_job)["admission"]["capability"]["id"] == "macrocycle-target-prep"
-                and certified_output(criterion, ec_job) and certified_output(spec, ec_job))
+                and certified_output(criterion, ec_job) and certified_output(spec, ec_job)):
+            return True
+        if (ec_job and receipt(ec_job)["admission"]["capability"]["id"] == "eval-macrocycle-profile-freeze"
+                and inputs(ec_job).get("target_spec") == spec
+                and certified_output(criterion, ec_job)):
+            return True
+        return False
 
     generated, structures, parents = defaultdict(list), defaultdict(set), {}
     generation_passes = defaultdict(list)
     rows, pending_jobs = [], []
     seen_evaluations = set()
+    non_orthogonal_eval_ids = set()
     for job, capability, status, created in jobs:
         if status != "SUCCEEDED" and not manifest.read_manifest(conn, job, missing_ok=True):
             pending_jobs.append((job, "unbound"))
@@ -238,15 +288,30 @@ def report(conn, run_id, *, include_members=True):
                 if verdict not in ("REJECTED", "INSUFFICIENT_EVIDENCE", "PROMOTABLE"):
                     verdict = "INSUFFICIENT_EVIDENCE"
                 # Enforce chemical identity & complex receptor presence in Stage-2 adjudication
+                # Support both legacy candidate.chemical_identity (boltz2@5) and strict CandidateCohortV4 raw_measurements
                 chem_id = cand.get("chemical_identity")
-                if stage == "stage2" and isinstance(chem_id, dict):
-                    if (
-                        chem_id.get("confirmed") is False
-                        or int(chem_id.get("proxy_substitution_count") or 0) > 0
-                        or chem_id.get("required_endpoints_present") is False
-                        or chem_id.get("receptor_present") is False
-                        or chem_id.get("same_sequence_entity_collision") is True
-                    ):
+                raw_m = cand.get("raw_measurements") if isinstance(cand.get("raw_measurements"), dict) else {}
+                if stage == "stage2":
+                    chem_failed = False
+                    if isinstance(chem_id, dict):
+                        if (
+                            chem_id.get("confirmed") is False
+                            or int(chem_id.get("proxy_substitution_count") or 0) > 0
+                            or chem_id.get("required_endpoints_present") is False
+                            or chem_id.get("receptor_present") is False
+                            or chem_id.get("same_sequence_entity_collision") is True
+                        ):
+                            chem_failed = True
+                    if raw_m:
+                        if (
+                            raw_m.get("chemical_identity_confirmed_flag") == 0
+                            or float(raw_m.get("proxy_substitution_count") or 0) > 0
+                            or raw_m.get("required_endpoints_present_flag") == 0
+                            or raw_m.get("receptor_present_flag") == 0
+                            or float(raw_m.get("same_sequence_entity_collision_flag") or 0) > 0
+                        ):
+                            chem_failed = True
+                    if chem_failed:
                         verdict = "INSUFFICIENT_EVIDENCE"
                 overall = verdict
                 if stage == "stage1" and verdict == "PROMOTABLE":
@@ -262,10 +327,16 @@ def report(conn, run_id, *, include_members=True):
                     encoded = json.dumps(identity, separators=(",", ":")).encode("utf-8")
                     evaluation_id = "eval_" + hashlib.sha256(encoded).hexdigest()[:20]
                 if evaluation_id in seen_evaluations:
-                    if str(admitted["capability"]["version"]) in ("4", "5"):
+                    if str(admitted["capability"]["version"]) in ("4", "5") or doc.get("schema") == "gx.candidate_cohort/4":
                         raise SchemaInvalid("Duplicate evaluation ID in a version 4/5 Job")
                     evaluation_id = f"{evaluation_id}:{job}:{index}"
                 seen_evaluations.add(evaluation_id)
+                model_id = (doc.get("produced_by") or {}).get("model_identity") or {}
+                if stage == "stage2" and (
+                    float(raw_m.get("orthogonality_non_af2_required_flag") or 0) > 0
+                    or model_id.get("orthogonality_status") == "same_architecture_heldout_weights"
+                ):
+                    non_orthogonal_eval_ids.add(evaluation_id)
                 rows.append({"canonical_entity_key": key, "evaluation_id": evaluation_id,
                              "job_id": job, "stage": stage, "disposition": verdict,
                              "overall_verdict": overall, "capability": capability,
@@ -322,15 +393,26 @@ def report(conn, run_id, *, include_members=True):
         spec = json.loads(node["spec_json"])
         if str(spec.get("capability", "")).split("@", 1)[0] not in STAGES:
             continue
-        ref = (spec.get("inputs") or {}).get("structure")
+        raw_inputs = spec.get("inputs")
+        if isinstance(raw_inputs, dict):
+            ref = raw_inputs.get("structure")
+        elif isinstance(raw_inputs, list) and raw_inputs:
+            ref = raw_inputs[0] if isinstance(raw_inputs[0], str) else None
+        else:
+            ref = None
         source = published.get(ref) if isinstance(ref, str) else None
         keys = structures.get(source["sha256"], ()) if source else ()
         if len(keys) == 1:
             pending.update(keys)
         else:
             unmapped.append(node["node_id"])
-    result = adjudicate(rows, generated, pending, rejected_generation={
-        key for key, passed in generation_passes.items() if not any(passed)})
+    result = adjudicate(
+        rows,
+        generated,
+        pending,
+        rejected_generation={key for key, passed in generation_passes.items() if not any(passed)},
+        non_orthogonal_eval_ids=non_orthogonal_eval_ids,
+    )
     if not include_members:
         result.pop("evaluation_records")
         result.pop("unique_molecules")

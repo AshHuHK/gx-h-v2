@@ -395,6 +395,38 @@
     {
       "path": "org.gx.natural-food-fold/1.1.0",
       "sha256": "a8688e7e4bc068d1fc3ec2180334223f7333e55636db98f81b639c56fca9a07a"
+    },
+    {
+      "path": "org.gx.model-af2-macrocycle/1.0.0",
+      "sha256": "dc09dcec864a6c592f83f564fd556eed48586475d89b9850ff65286ba84214c8"
+    },
+    {
+      "path": "org.gx.model-colabfold/1.1.0",
+      "sha256": "73241e180a95528c24e533cba6665736a9ef867293d1cc898897ece493750f4d"
+    },
+    {
+      "path": "org.gx.model-protenix/1.2.1",
+      "sha256": "f67fa49a90574c3d6fcbad9e2b969c81a4c57f08faba1bb774a68dd05ea590dc"
+    },
+    {
+      "path": "org.gx.model-protenix/1.3.1",
+      "sha256": "714330ff1ee6a040e724eeb81d35751673d86dec8f519b7af84df47a805c6133"
+    },
+    {
+      "path": "org.gx.model-colabdesign/2.0.0",
+      "sha256": "d14f9be78a3e8cefda77140d38017cc567482e0e891633afac48c0e9aedf0817"
+    },
+    {
+      "path": "org.gx.macrocycle-stage1-filter/1.3.0",
+      "sha256": "cf3f5a72314bb77cae7eb8ff9246ad112d42c54540fe4c27a4203b072d831e1b"
+    },
+    {
+      "path": "org.gx.eval-cards.macrocycle/1.0.0",
+      "sha256": "0994cdd3752b11e9b759211c02f9996c2378e6b9bd2571cdb720f2cecd5e7a05"
+    },
+    {
+      "path": "org.gx.knowledge.macrocycle-design-playbook/2.0.0",
+      "sha256": "3c1eaf4712a57dbd82af81c5347b26c05bc87f7900abae2deaf3933f4bccb259"
     }
   ],
   "packages": [
@@ -650,6 +682,24 @@
       ],
       "org.gx.model-protenix@1.3.0": [
         "protenix-20250630-macrocycle-cofold-eval@1"
+      ],
+      "org.gx.model-af2-macrocycle@1.0.0": [
+        "af2-macrocycle-cofold-eval@1"
+      ],
+      "org.gx.model-protenix@1.3.1": [
+        "protenix-20250630-macrocycle-cofold-eval@2"
+      ],
+      "org.gx.model-colabdesign@2.0.0": [
+        "colabdesign-macrocycle-design@1"
+      ],
+      "org.gx.macrocycle-stage1-filter@1.3.0": [
+        "macrocycle-stage1-filter@5"
+      ],
+      "org.gx.eval-cards.macrocycle@1.0.0": [
+        "eval-macrocycle-profile-freeze@1",
+        "eval-macrocycle-af2-cyclic-refold@1",
+        "eval-macrocycle-orthogonal-consensus@1",
+        "eval-macrocycle-interface-developability@1"
       ]
     },
     "enzyme_mining": {
@@ -714,6 +764,18 @@
       ],
       "org.gx.archival-fold-calibration@1.1.0": [
         "archived-fold-calibration@2"
+      ],
+      "org.gx.model-af2-macrocycle@1.0.0": [
+        "af2-macrocycle-cofold-eval@1"
+      ],
+      "org.gx.model-colabfold@1.1.0": [
+        "colabfold-af2-fold@2"
+      ],
+      "org.gx.model-protenix@1.2.1": [
+        "protenix-20250630-fold-msa@2"
+      ],
+      "org.gx.model-protenix@1.3.1": [
+        "protenix-20250630-macrocycle-cofold-eval@2"
       ]
     },
     "enzyme_stability": {
@@ -787,6 +849,14 @@
       ],
       "org.gx.model-colabdesign@1.0.0": [
         "colabdesign-af2-design@1"
+      ],
+      "org.gx.model-colabdesign@2.0.0": [
+        "colabdesign-protein-design@2",
+        "colabdesign-macrocycle-design@1"
+      ],
+      "org.gx.eval-cards.macrocycle@1.0.0": [
+        "eval-macrocycle-profile-freeze@1",
+        "eval-protein-binder-standard@1"
       ]
     }
   },

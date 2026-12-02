@@ -46,10 +46,11 @@ def _goal_words(brief: dict[str, Any], *, focus_text: str = "") -> tuple[str, ..
     return tuple(catalog_index._words(" ".join(p for p in parts if p)))
 
 
-def _score_row(row: dict[str, Any], words: tuple[str, ...]) -> tuple[int, int, str]:
+def _score_row(row: dict[str, Any], words: tuple[str, ...]) -> tuple[int, int, int, str]:
     fields = catalog_index._fields(row)
     matches = catalog_index._match(fields, words) if words else {}
-    return (-len(matches), 0 if row.get("status") == "available" else 1, str(row.get("reference") or ""))
+    weight = int(row.get("selection_weight") or 50)
+    return (-len(matches), 0 if row.get("status") == "available" else 1, -weight, str(row.get("reference") or ""))
 
 
 def _previous_ready_map(previous_brief: dict[str, Any] | None) -> dict[str, str]:

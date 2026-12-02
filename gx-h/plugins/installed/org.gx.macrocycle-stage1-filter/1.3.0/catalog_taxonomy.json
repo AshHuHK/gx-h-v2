@@ -1,0 +1,39 @@
+{
+  "schema": "gx.plugin_catalog_taxonomy/1",
+  "methods": {
+    "macrocycle-stage1-filter@5": {
+      "selection_weight": 95,
+      "selection_tier": "primary_eval_card",
+      "default_route": "eval_macrocycle_stage1_topology_chem",
+      "optional_input_roles": ["parent_cohort"],
+      "views": ["evaluation"],
+      "resource_form": "evaluation",
+      "implementation_mode": "deterministic_algorithm",
+      "step_purposes": ["structure_qc", "closure_validation", "stereochemistry_audit", "eval_card"],
+      "taxonomy_paths": [
+        {
+          "domain": "protein_engineering",
+          "domain_zh": "蛋白工程",
+          "activity": "structure_evaluation",
+          "activity_zh": "结构评测",
+          "task": "macrocycle_topology_and_chemistry_qc",
+          "task_zh": "环肽拓扑与手性化学质控"
+        }
+      ],
+      "object_tags": ["cyclic_peptide", "macrocycle", "环肽", "eval_card", "评测卡"],
+      "produces": {"entity_type": "stage1_macrocycle_qc_cohort", "passing_cif_always_valid_mmcif": true},
+      "acts_on": {"evaluated_entity": "cyclic_peptide_structure"},
+      "eval_card": {
+        "id": "eval-macrocycle-topology-chem@1",
+        "stage": "stage1",
+        "metrics": ["closure_bond_length_angstrom", "oxt_absent", "amide_angles", "intra_ring_clash_count", "min_forbidden_clearance_angstrom", "l_aa_only_af2_compatible", "spps_warning_count"],
+        "chemistry_windows_angstrom": {
+          "head_to_tail_amide": [1.28, 1.38],
+          "disulfide": [1.93, 2.13],
+          "lactam": [1.26, 1.42],
+          "thioether": [1.72, 1.92]
+        }
+      }
+    }
+  }
+}

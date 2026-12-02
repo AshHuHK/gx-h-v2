@@ -1,0 +1,159 @@
+{
+  "entry_script": "job-scripts/macrocycle_stage1_filter.py",
+  "manifest": {
+    "capability_id": "macrocycle-stage1-filter",
+    "version": "5",
+    "kind": "SCIENTIFIC_TOOL",
+    "env_id": "control-plane-python",
+    "entry": {
+      "argv_template": [
+        "{env.python}",
+        "-I",
+        "-B",
+        "{entry_script}",
+        "--structure",
+        "{in.structure}",
+        "--target-spec",
+        "{in.target_spec}",
+        "--parent-cohort",
+        "{in.parent_cohort}",
+        "--binder-chain={param.binder_chain}",
+        "--parent-member-id={param.parent_member_id}",
+        "--bond-min-angstrom={param.bond_min_angstrom}",
+        "--bond-max-angstrom={param.bond_max_angstrom}",
+        "--require-struct-conn",
+        "{param.require_struct_conn}",
+        "--min-clash-angstrom",
+        "{param.min_clash_angstrom}",
+        "--forbidden-clearance-angstrom={param.forbidden_clearance_angstrom}",
+        "--out",
+        "{out.dir}"
+      ]
+    },
+    "parameter_defaults": {
+      "parent_member_id": "",
+      "binder_chain": "",
+      "bond_min_angstrom": -1.0,
+      "bond_max_angstrom": -1.0,
+      "require_struct_conn": "false",
+      "min_clash_angstrom": 2.0,
+      "forbidden_clearance_angstrom": -1.0
+    },
+    "method_card": {
+      "family": "structure_qc",
+      "objective": "Executable Eval Card #1 (eval-macrocycle-topology-chem@1): deterministic Stage-1 macrocycle closure geometry, PDB LINK/SSBOND + mmCIF _struct_conn provenance, stereochemistry/D-AA audit, numbering-crosswalk forbidden-site clearance, and SPPS cyclization diagnostics.",
+      "mechanism": "Parses mmCIF or PDB (natively extracting LINK/SSBOND and converting PDB to valid mmCIF so passing-candidate.cif is always valid mmCIF), applies per-chemistry closure bond length windows when bond_min/max=-1.0 (head_to_tail_amide [1.28,1.38], disulfide [1.93,2.13], lactam [1.26,1.42], thioether [1.72,1.92]), audits D-AA/N-Me residues for AF2 vs non-canonical routing, verifies forbidden residue clearance via TargetSpec numbering crosswalk, and emits strict Draft 2020-12 gx.candidate_cohort/4.",
+      "estimator": "Exports candidate-cohort.json (closure_bond_length_angstrom, intra_ring_clash_count, min_forbidden_clearance_angstrom, l_aa_only_af2_compatible, promotable/rejected counts), passing-candidate.cif, and stage1-qc.json.",
+      "training_data_lineage": "Deterministic geometric and chemical rule engine; no ML weights.",
+      "applicable_domain": {
+        "structure": {
+          "accepts": "Macrocycle monomer or target-binder complex in mmCIF or PDB format.",
+          "randomness": {
+            "mode": "deterministic"
+          }
+        },
+        "target_spec": {
+          "accepts": "Governed gx.target_spec/1|2 with screening.decision='permitted'."
+        },
+        "parent_cohort": {
+          "accepts": "Optional upstream gx.candidate_cohort/* artifact for anti-laundering topology inheritance."
+        }
+      }
+    },
+    "source": {
+      "path": "{harness}/plugins/installed/org.gx.macrocycle-stage1-filter/1.3.0/job-scripts/macrocycle_stage1_filter.py",
+      "sha256": "16b57a1263e612358f4aa744af9ce5efe9aa4a1666837f3e2685295e7f12b903"
+    },
+    "licence": "GX release source.",
+    "licence_basis": "Pure Python standard-library deterministic filter.",
+    "resources": {
+      "cpu_threads": 1,
+      "wall_seconds": 120,
+      "memory_mib": 2048
+    },
+    "outputs": [
+      {
+        "name": "candidate-cohort.json",
+        "kind": "file:gx_candidate_cohort",
+        "required": true,
+        "nature": "observed",
+        "source_roles": [
+          "structure",
+          "target_spec",
+          "parent_cohort"
+        ],
+        "metric_specs": {
+          "closure_bond_length_angstrom": {
+            "reader": "json/1",
+            "op": "decimal/1",
+            "pointer": "/candidates/0/scores/0/value",
+            "unit": "angstrom",
+            "places": 3,
+            "scope": {
+              "cohort": "/cohort_id",
+              "target": "/target_id",
+              "capability": "/produced_by/capability"
+            }
+          },
+          "intra_ring_clash_count": {
+            "reader": "json/1",
+            "op": "integer/1",
+            "pointer": "/candidates/0/scores/1/value",
+            "unit": "1",
+            "places": 0,
+            "scope": {
+              "cohort": "/cohort_id",
+              "target": "/target_id",
+              "capability": "/produced_by/capability"
+            }
+          },
+          "l_aa_only_af2_compatible": {
+            "reader": "json/1",
+            "op": "integer/1",
+            "pointer": "/candidates/0/scores/3/value",
+            "unit": "1",
+            "places": 0,
+            "scope": {
+              "cohort": "/cohort_id",
+              "target": "/target_id",
+              "capability": "/produced_by/capability"
+            }
+          },
+          "promotable_count": {
+            "reader": "json/1",
+            "op": "integer/1",
+            "pointer": "/denominators/promotable",
+            "unit": "1",
+            "places": 0,
+            "scope": {
+              "cohort": "/cohort_id",
+              "target": "/target_id",
+              "capability": "/produced_by/capability"
+            }
+          }
+        }
+      },
+      {
+        "name": "passing-candidate.cif",
+        "kind": "file:mmcif_structure",
+        "required": true,
+        "nature": "observed",
+        "source_roles": [
+          "structure"
+        ]
+      },
+      {
+        "name": "stage1-qc.json",
+        "kind": "file:json_report",
+        "required": true,
+        "nature": "observed",
+        "source_roles": [
+          "structure",
+          "target_spec",
+          "parent_cohort"
+        ]
+      }
+    ],
+    "limitations": "Deterministic Stage-1 geometry, closure, stereochemistry, and steric filter; does not replace orthogonal refolding or wet-lab validation."
+  }
+}

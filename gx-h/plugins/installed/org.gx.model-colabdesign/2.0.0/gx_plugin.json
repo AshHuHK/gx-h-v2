@@ -1,0 +1,24 @@
+{
+  "id": "org.gx.model-colabdesign",
+  "version": "2.0.0",
+  "api_version": "1.0",
+  "kind": "bundle",
+  "entrypoint": "plugin:register",
+  "gx_compat": ">=3.0,<4.0",
+  "dependencies": [],
+  "labels": {
+    "gx_capability_collections": "macrocycle_design,protein_design",
+    "gx_catalog_aliases": "ColabDesign,AfDesign,AfCycDesign,ColabDesign环肽设计,ColabDesign蛋白设计,AF2反向传播设计,大环肽ColabDesign",
+    "gx_capability_tags": "colabdesign,afdesign,afcycdesign,macrocycle_design,cyclic_peptide,protein_design,binder_design,de_novo_backbone_generation,inverse_folding,initial_guess",
+    "gx_capability_tags_zh": "ColabDesign,AfCycDesign,环肽设计,大环肽设计,蛋白设计,结合剂设计,逆折叠",
+    "gx_required_governed_roles": "target_spec",
+    "gx_science_io": "structure + gx.target_spec/1|2 -> gx.candidate_cohort/4 + best-design.cif + best-design.pdb + design-report.json (macrocycle) | best_design.pdb + design.json (protein)"
+  },
+  "extensions": [
+    {"id": "colabdesign-protein-design", "contract": "capability", "version": "2.0"},
+    {"id": "colabdesign-protein-design-binding", "contract": "goal_method", "version": "2.0"},
+    {"id": "colabdesign-macrocycle-design", "contract": "capability", "version": "1.0"},
+    {"id": "colabdesign-macrocycle-design-binding", "contract": "goal_method", "version": "1.0"}
+  ],
+  "description": "Audited offline ColabDesign v2 plugin publishing BOTH colabdesign-protein-design@2 (binder/fixbb/partial/hallucination/initial-guess with B:P0-01 receptor immutability & B:P0-08 crosswalk fixes) AND colabdesign-macrocycle-design@1 (AfCycDesign cyclic monomer, cyclic binder hallucination, cyclic fixbb redesign with strict Draft 2020-12 CandidateCohortV4 output and all 10 AF2 weights SHA-256 verified)."
+}

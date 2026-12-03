@@ -1,0 +1,161 @@
+{
+  "entry_script": "job-scripts/mpnn_design_v3.py",
+  "manifest": {
+    "capability_id": "mpnn-sequence-design",
+    "version": "3",
+    "kind": "SCIENTIFIC_TOOL",
+    "env_id": "ligandmpnn",
+    "entry": {
+      "argv_template": [
+        "{env.python}",
+        "-I",
+        "-B",
+        "{entry_script}",
+        "--structure",
+        "{in.structure}",
+        "--target-spec",
+        "{in.target_spec}",
+        "--mpnn-run",
+        "{data.0}",
+        "--mpnn-parse",
+        "{data.1}",
+        "--mpnn-assign-chains",
+        "{data.2}",
+        "--mpnn-fixed-positions",
+        "{data.3}",
+        "--num-sequences",
+        "{param.num_sequences}",
+        "--sampling-temp",
+        "{param.sampling_temp}",
+        "--seed",
+        "{param.seed}",
+        "--weights",
+        "{param.weights}",
+        "--binder-chain={param.binder_chain}",
+        "--omit-aas={param.omit_aas}",
+        "--lock-receptor-chains",
+        "{param.lock_receptor_chains}",
+        "--fixed-positions={param.fixed_positions}",
+        "--allow-single-chain-redesign",
+        "{param.allow_single_chain_redesign}",
+        "--out",
+        "{out.dir}"
+      ]
+    },
+    "parameter_defaults": {
+      "num_sequences": 8,
+      "sampling_temp": 0.15,
+      "seed": 37,
+      "weights": "vanilla",
+      "binder_chain": "",
+      "omit_aas": "",
+      "lock_receptor_chains": "true",
+      "fixed_positions": "",
+      "allow_single_chain_redesign": "false"
+    },
+    "method_card": {
+      "family": "inverse_folding_sequence_design",
+      "objective": "Design protein or macrocycle amino acid sequences onto a supplied backbone using ProteinMPNN (@3): strictly locks protected target/receptor chains, aligns official TargetSpec residue_ref.number & scheme=author fixed_residues masks with exit-side verification, validates multi-chain role mapping before job submission (0 jobs on missing designable chain), and supports legal single-chain design.",
+      "mechanism": "Converts mmCIF/PDB input cleanly to PDB preserving chain IDs and author numbering, computes designed binder chain(s) strictly excluding target/receptor chains, runs upstream ProteinMPNN (parse_multiple_chains.py, assign_fixed_chains.py, protein_mpnn_run.py) on CPU with --omit_AAs, verifies 0 mutations on every locked receptor chain, and emits gx.candidate_cohort/4 and designed-sequences.json.",
+      "estimator": "sequences_generated counts ProteinMPNN samples; distinct_entities counts unique Duval-canonical cyclic entities; receptor_mutations verifies 0 mutations on locked target chains.",
+      "training_data_lineage": "Uses upstream ProteinMPNN weights bundled in science-code/proteinmpnn (vanilla, soluble, ca) strictly offline.",
+      "applicable_domain": {
+        "backbone": {
+          "accepts": "Any multi-chain target+binder complex backbone (e.g. from RFD4 or RFpeptides) in mmCIF or PDB format paired with gx.target_spec/1 or gx.target_spec/2.",
+          "randomness": {
+            "mode": "seeded",
+            "seed_parameter": "seed"
+          }
+        }
+      }
+    },
+    "source": {
+      "path": "{harness}/plugins/installed/org.gx.seq-mpnn/1.2.0/job-scripts/mpnn_design_v3.py",
+      "sha256": "6f9f842e20c038be714820026c9e1fac29ff14a9fe96298c4a1b9ed47e217b7b"
+    },
+    "licence": "GX release source. ProteinMPNN is a runtime dependency used offline via science-code/proteinmpnn.",
+    "licence_basis": "ProteinMPNN is released under the MIT License and held locally under science-code/proteinmpnn.",
+    "resources": {
+      "cpu_threads": 2,
+      "wall_seconds": 600,
+      "memory_mib": 8192
+    },
+    "weights": [],
+    "required_data": [
+      "{harness}/var/science-code/proteinmpnn/protein_mpnn_run.py",
+      "{harness}/var/science-code/proteinmpnn/helper_scripts/parse_multiple_chains.py",
+      "{harness}/var/science-code/proteinmpnn/helper_scripts/assign_fixed_chains.py",
+      "{harness}/var/science-code/proteinmpnn/helper_scripts/make_fixed_positions_dict.py"
+    ],
+    "outputs": [
+      {
+        "name": "candidate-cohort.json",
+        "kind": "file:gx_candidate_cohort",
+        "required": true,
+        "nature": "model_prediction",
+        "source_roles": [
+          "structure",
+          "target_spec"
+        ],
+        "metric_specs": {
+          "sequences_generated": {
+            "reader": "json/1",
+            "op": "integer/1",
+            "pointer": "/denominators/generated",
+            "unit": "1",
+            "places": 0,
+            "scope": {
+              "cohort": "/cohort_id",
+              "target": "/target_id",
+              "capability": "/produced_by/capability"
+            }
+          },
+          "distinct_entities": {
+            "reader": "json/1",
+            "op": "integer/1",
+            "pointer": "/denominators/distinct_entities",
+            "unit": "1",
+            "places": 0,
+            "scope": {
+              "cohort": "/cohort_id",
+              "target": "/target_id",
+              "capability": "/produced_by/capability"
+            }
+          },
+          "receptor_mutations": {
+            "reader": "json/1",
+            "op": "integer/1",
+            "pointer": "/denominators/receptor_mutations",
+            "unit": "1",
+            "places": 0,
+            "scope": {
+              "cohort": "/cohort_id",
+              "target": "/target_id",
+              "capability": "/produced_by/capability"
+            }
+          }
+        }
+      },
+      {
+        "name": "designed-sequences.json",
+        "kind": "file:json_report",
+        "required": true,
+        "nature": "model_prediction",
+        "source_roles": [
+          "structure",
+          "target_spec"
+        ]
+      },
+      {
+        "name": "upstream-run.log",
+        "kind": "file:upstream_log",
+        "required": true,
+        "nature": "observed",
+        "source_roles": [
+          "structure"
+        ]
+      }
+    ],
+    "limitations": "Runs on CPU only (CUDA_VISIBLE_DEVICES cleared). Inverse folding scores sequence-backbone compatibility and does not establish folding or binding; feed designed-sequences.json into rosetta-macrocycle-bridge@1, macrocycle-stage1-filter@4, and orthogonal co-folding."
+  }
+}

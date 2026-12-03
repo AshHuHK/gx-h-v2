@@ -2,8 +2,11 @@
   "schema": "gx.version_routing/1",
   "families": {
     "macrocycle-stage1-filter": {
-      "candidate_newer_version": "macrocycle-stage1-filter@6",
-      "verified_default_version": "macrocycle-stage1-filter@6",
+      "candidate_newer_version": "macrocycle-stage1-filter@7",
+      "verified_default_version": "macrocycle-stage1-filter@7",
+      "verified_fallback_versions": [
+        "macrocycle-stage1-filter@6"
+      ],
       "legacy_verified_version": "macrocycle-stage1-filter@4",
       "compatibility_confirmed": true,
       "quarantined_versions": [
@@ -18,7 +21,7 @@
           "occupancy_zero_backbone_truncation: @5 drops occupancy<=0 atoms, truncating RFD4 Gly residues (6EQE 14-mer -> 10-mer)."
         ]
       },
-      "verification_summary": "macrocycle-stage1-filter@6 (org.gx.macrocycle-stage1-filter@1.4.0) passed layered fixed-receptor conservation, 6EQE RFD4 occupancy=0 preservation, parent_cohort spoof rejection, BoltzGen 0-sidechain UNASSESSED clash handling, chirality V check, and 3-control calibration; promoted as verified default while @5 remains quarantined and @4 stays preserved as legacy fallback and explicit/historical pin.",
+      "verification_summary": "macrocycle-stage1-filter@7 (org.gx.macrocycle-stage1-filter@1.5.0) passes declared closure endpoints & topology into gx_struct_math, rejects missing fixed receptor chains (CONTRADICTED) and unmapped non-empty forbidden_residues (UNASSESSED), and blocks omitted-sidechain non-Gly all-atom promotion; @5 remains quarantined and @4/@6 stay pinned.",
       "gaps": [
         "receptor_rewrite_not_blocked_by_upstream_or_plugin_body: neither formal dispatch entry nor @5 plugin body rejects complexes whose locked receptor chain sequence was mutated relative to TargetSpec (when mutations fall outside declared forbidden_residues).",
         "require_struct_conn_default_weakened: @5 defaults require_struct_conn='false' whereas @4/@6 default require_struct_conn='true'.",
@@ -59,10 +62,10 @@
       "historical_bindings_preserved": true
     },
     "apnovo-motif-scaffold": {
-      "candidate_newer_version": "apnovo-motif-scaffold@3",
-      "verified_default_version": "apnovo-motif-scaffold@3",
+      "candidate_newer_version": "apnovo-motif-scaffold@4",
+      "verified_default_version": "apnovo-motif-scaffold@4",
       "compatibility_confirmed": true,
-      "verification_summary": "apnovo-motif-scaffold@3 verifies residue mapping, sidechains, layout_ok, and 3D motif geometry directly on predicted output *.cif rather than reading *_motif.cif.",
+      "verification_summary": "apnovo-motif-scaffold@4 (org.gx.model-apnovo@1.3.0) verifies residue mapping, layout_ok, and 3D motif RMSD directly on predicted *.cif and marks geometry_ok=None (UNASSESSED, passed=0) whenever independent motif reference coords are absent.",
       "historical_bindings_preserved": true
     },
     "protenix-macrocycle-cofold-eval": {
@@ -76,6 +79,30 @@
         ]
       },
       "verification_summary": "Legacy protenix-macrocycle-cofold-eval@1 is quarantined for unpinned default routing; use protenix-20250630-macrocycle-cofold-eval@2 or explicit pin for historical replay.",
+      "historical_bindings_preserved": true
+    },
+    "mpnn-sequence-design": {
+      "candidate_newer_version": "mpnn-sequence-design@3",
+      "verified_default_version": "mpnn-sequence-design@3",
+      "legacy_verified_version": "mpnn-sequence-design@2",
+      "compatibility_confirmed": true,
+      "quarantined_versions": [
+        "mpnn-sequence-design@1"
+      ],
+      "quarantined_reasons": {
+        "mpnn-sequence-design@1": [
+          "receptor_chain_unmasked_rewrite: @1 defaulted to redesigning all chains when binder role omitted (1QYS 49/92 and 50/92 receptor mutations) and emitted slash-delimited seqA/seqB without receptor immutability checks."
+        ]
+      },
+      "verification_summary": "mpnn-sequence-design@3 (org.gx.seq-mpnn@1.2.0) aligns TargetSpec fixed_residues[].number + scheme=author crosswalk, blocks missing designable chain mapping pre-dispatch (0 jobs), and supports single-chain design; @1 is quarantined for unpinned new tasks while explicit @1/@2 pins remain replayable.",
+      "historical_bindings_preserved": true
+    },
+    "rosetta-interface-filter": {
+      "candidate_newer_version": "rosetta-interface-filter@3",
+      "verified_default_version": "rosetta-interface-filter@3",
+      "legacy_verified_version": "rosetta-interface-filter@2",
+      "compatibility_confirmed": true,
+      "verification_summary": "rosetta-interface-filter@3 (org.gx.biophys-filter@1.3.0) requires explicit candidate member_id and matching derived structure_sha256 for scoring_role=derived_candidate, blocking unattributed PROMOTABLE even when sequences match.",
       "historical_bindings_preserved": true
     }
   }

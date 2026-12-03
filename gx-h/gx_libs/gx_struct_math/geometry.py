@@ -338,11 +338,36 @@ def check_specified_closure(
             return chain.by_label_seq().get(int(spec["label_seq_id"])), atom_name
         return default_res, atom_name
 
-    # Resolve endpoints strictly according to declared chemistry
+    # Resolve endpoints strictly according to declared chemistry.
+    # NEVER fall back to head-to-tail backbone C-N for non-head-to-tail macrocycle chemistries!
+    _NON_HEAD_TAIL_SIDECHAIN = frozenset({
+        "sidechain_lactam", "lactam", "isopeptide",
+        "sidechain_ester", "ester", "thioether", "stapled",
+        "head_to_sidechain", "sidechain_to_tail", "sidechain_to_sidechain",
+    })
+    _AMIDE_LIKE = frozenset({
+        "head_to_tail_amide", "sidechain_lactam", "lactam", "isopeptide",
+        "sidechain_ester", "ester", "head_to_sidechain", "sidechain_to_tail",
+    })
+
     if endpoint_a is not None and endpoint_b is not None:
         res_a, atom_a_name = resolve_endpoint(endpoint_a, chain.residues[-1], "C")
         res_b, atom_b_name = resolve_endpoint(endpoint_b, chain.residues[0], "N")
-        default_range = (1.28, 1.38) if chem in ("head_to_tail_amide", "lactam") else (1.90, 2.20)
+        if chem in _NON_HEAD_TAIL_SIDECHAIN and {atom_a_name.upper(), atom_b_name.upper()} <= {"C", "N"}:
+            return {
+                "chemistry": chem,
+                "verdict": "UNASSESSED",
+                "reason": (
+                    f"Chemistry {chem!r} requires at least one sidechain functional atom endpoint; "
+                    f"backbone C-N pair ({atom_a_name}-{atom_b_name}) cannot satisfy {chem!r} closure"
+                ),
+                "bond_length_angstrom": None,
+                "bond_length_in_range": False,
+                "matching_struct_conn_count": 0,
+                "struct_conn_ok": False,
+                "residual_oxt_present": False,
+            }
+        default_range = (1.28, 1.38) if chem in _AMIDE_LIKE else (1.90, 2.20)
     elif chem == "head_to_tail_amide":
         res_a, atom_a_name = chain.residues[-1], "C"
         res_b, atom_b_name = chain.residues[0], "N"
@@ -360,25 +385,26 @@ def check_specified_closure(
                 "bond_length_angstrom": None,
                 "bond_length_in_range": False,
                 "matching_struct_conn_count": 0,
+                "struct_conn_ok": False,
                 "residual_oxt_present": False,
             }
         res_a, atom_a_name = cys_res[0], "SG"
         res_b, atom_b_name = cys_res[1], "SG"
         default_range = (1.90, 2.20)
-    elif chem in ("lactam", "isopeptide"):
+    else:
         return {
             "chemistry": chem,
             "verdict": "UNASSESSED",
-            "reason": f"Chemistry {chem!r} requires explicit endpoint_a and endpoint_b atom specification",
+            "reason": (
+                f"Chemistry {chem!r} requires explicit sidechain/covalent endpoint_a and endpoint_b "
+                f"atom specification; head-to-tail C-N fallback is forbidden"
+            ),
             "bond_length_angstrom": None,
             "bond_length_in_range": False,
             "matching_struct_conn_count": 0,
+            "struct_conn_ok": False,
             "residual_oxt_present": False,
         }
-    else:
-        res_a, atom_a_name = chain.residues[-1], "C"
-        res_b, atom_b_name = chain.residues[0], "N"
-        default_range = (1.28, 1.38)
 
     lo, hi = bond_range_angstrom if bond_range_angstrom is not None else default_range
     if res_a is None or res_b is None:

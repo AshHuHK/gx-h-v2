@@ -1,0 +1,125 @@
+{
+  "entry_script": "job-scripts/rosetta_interface_v3.py",
+  "manifest": {
+    "capability_id": "rosetta-interface-filter",
+    "version": "3",
+    "kind": "SCIENTIFIC_TOOL",
+    "env_id": "gx-rosetta-mcp",
+    "entry": {
+      "argv_template": [
+        "{env.python}",
+        "-I",
+        "-B",
+        "{entry_script}",
+        "--structure",
+        "{in.structure}",
+        "--target-spec",
+        "{in.target_spec}",
+        "--candidate-cohort",
+        "{in.candidate_cohort}",
+        "--bindcraft",
+        "{data.0}",
+        "--library-path",
+        "{data.1}",
+        "--filter-set",
+        "{param.filter_set}",
+        "--relax-repeats",
+        "{param.relax_repeats}",
+        "--candidate-id={param.candidate_id}",
+        "--scoring-role",
+        "{param.scoring_role}",
+        "--out",
+        "{out.dir}"
+      ]
+    },
+    "parameter_defaults": {
+      "filter_set": "default",
+      "relax_repeats": 1,
+      "candidate_id": "",
+      "scoring_role": "derived_candidate"
+    },
+    "method_card": {
+      "family": "interface_biophysics_filter",
+      "objective": "Score a derived protein or macrocycle complex interface with BindCraft's PyRosetta scorer while closing full coordinate provenance: verifying frozen receptor immutability, actual read structure SHA-256, 3D binder sequence match, and blocking parent-scaffold impersonation of redesigned-sequence candidates (while keeping explicit baseline_control scoring isolated).",
+      "mechanism": "Reads 3D chain sequences and SHA-256 directly from the supplied structure file, validates frozen receptor chain identity against TargetSpec, validates derived candidate structure SHA-256 and binder sequence against optional candidate_cohort (blocking parent-scaffold impersonation unless scoring_role='baseline_control'), then runs upstream BindCraft functions/pyrosetta_utils.score_interface before and after FastRelax under exact beta_nov16 + DAlphaBall flags.",
+      "estimator": "Eight structure-derived BindCraft interface criteria plus receptor_mutations=0 and coordinate_provenance binding candidate member_id, derived artifact_ref, parent_structure_sha256, and actual_read_structure_sha256.",
+      "training_data_lineage": "No trained model. Uses Rosetta beta_nov16 energy function and BindCraft settings_filters thresholds read at run time.",
+      "applicable_domain": {
+        "complex": {
+          "accepts": "Two-chain protein or macrocycle complexes paired with gx.target_spec/1 or gx.target_spec/2 and optional candidate_cohort carrying derived structure SHA-256 and candidate sequence.",
+          "randomness": {
+            "mode": "unseeded",
+            "why": "FastRelax is stochastic and upstream pins no seed; both raw and relaxed interface metrics are recorded alongside exact read structure SHA-256."
+          }
+        }
+      }
+    },
+    "source": {
+      "path": "{harness}/plugins/installed/org.gx.biophys-filter/1.3.0/job-scripts/rosetta_interface_v3.py",
+      "sha256": "6708a8af87f244a25ce48f6b14a2dab3a37dc77a0796950995e0a88f1b2ae423"
+    },
+    "licence": "GX release source. BindCraft's scorer and filter sets are runtime dependencies used offline.",
+    "licence_basis": "BindCraft is distributed under the MIT License; PyRosetta uses the local station environment.",
+    "resources": {
+      "cpu_threads": 2,
+      "wall_seconds": 900,
+      "memory_mib": 8192
+    },
+    "weights": [],
+    "required_data": [
+      "{harness}/var/science-code/bindcraft",
+      "{harness}/var/science-lib/gfortran"
+    ],
+    "outputs": [
+      {
+        "name": "candidate-cohort.json",
+        "kind": "file:gx_candidate_cohort",
+        "required": true,
+        "nature": "model_prediction",
+        "source_roles": [
+          "structure",
+          "target_spec"
+        ],
+        "metric_specs": {
+          "filters_applied": {
+            "reader": "json/1",
+            "op": "integer/1",
+            "pointer": "/denominators/filters_applied",
+            "unit": "1",
+            "places": 0,
+            "scope": {
+              "cohort": "/cohort_id",
+              "target": "/target_id",
+              "capability": "/produced_by/capability"
+            }
+          },
+          "filters_passed": {
+            "reader": "json/1",
+            "op": "integer/1",
+            "pointer": "/denominators/filters_passed",
+            "unit": "1",
+            "places": 0,
+            "scope": {
+              "cohort": "/cohort_id",
+              "target": "/target_id",
+              "capability": "/produced_by/capability"
+            }
+          },
+          "receptor_mutations": {
+            "reader": "json/1",
+            "op": "integer/1",
+            "pointer": "/denominators/receptor_mutations",
+            "unit": "1",
+            "places": 0,
+            "scope": {
+              "cohort": "/cohort_id",
+              "target": "/target_id",
+              "capability": "/produced_by/capability"
+            }
+          }
+        }
+      }
+    ],
+    "limitations": "Structure-derived interface metrics only; requires orthogonal co-folding for conformational validation. Blocks attributing parent-scaffold scores to redesigned candidate sequences."
+  }
+}

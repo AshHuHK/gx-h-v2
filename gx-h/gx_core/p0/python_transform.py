@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -254,6 +255,50 @@ def _gx_struct_math_dir() -> str:
     return ""
 
 
+_REQUIRED_OPERATOR_FIELDS: dict[str, tuple[str, ...]] = {
+    "receptor_aligned_ligand_rmsd": ("ligand_rmsd_angstrom",),
+    "check_chirality": ("verdict", "inverted_centers"),
+    "check_specified_closure": ("verdict",),
+    "check_clashes_and_hotspots": ("cross_interface_severe_clash_count",),
+    "check_receptor_conservation": ("conserved", "mutation_count"),
+}
+
+
+def _reject_nonstandard_json_constant(token: str) -> Any:
+    raise ValueError(f"Non-standard JSON numeric constant {token!r} (NaN/Infinity) is forbidden")
+
+
+def _assert_finite_json_numbers(obj: Any, path: str = "$") -> None:
+    """Reject any non-finite float (e.g. overflow 1e400 -> inf or NaN) while preserving strings and nulls."""
+    if isinstance(obj, bool) or obj is None or isinstance(obj, str):
+        return
+    if isinstance(obj, float):
+        if not math.isfinite(obj):
+            raise SchemaInvalid(
+                f"Non-finite numeric value {obj!r} at {path} is forbidden in formal JSON output",
+                details={"reason": "non_finite_numeric_value", "path": path, "value": str(obj)},
+            )
+        return
+    if isinstance(obj, dict):
+        for k, v in obj.items():
+            _assert_finite_json_numbers(v, f"{path}.{k}")
+    elif isinstance(obj, list):
+        for idx, item in enumerate(obj):
+            _assert_finite_json_numbers(item, f"{path}[{idx}]")
+
+
+def _parse_strict_json(text: str, *, context: str) -> Any:
+    try:
+        parsed = json.loads(text, parse_constant=_reject_nonstandard_json_constant)
+    except ValueError as exc:
+        raise SchemaInvalid(
+            f"{context} is not valid strict JSON: {exc}",
+            details={"reason": "transform_invalid_json", "field": "output_filename"},
+        ) from exc
+    _assert_finite_json_numbers(parsed)
+    return parsed
+
+
 def _verify_formal_metric_submission(
     *,
     submission_meta: dict[str, Any] | None,
@@ -357,12 +402,31 @@ def _verify_formal_metric_submission(
             details={"reason": "formal_metric_recomputation_error", "operator_name": op_name},
         ) from exc
 
+    # Enforce operator-declared required output fields
+    req_fields = _REQUIRED_OPERATOR_FIELDS.get(op_name, ())
+    missing_req = [f for f in req_fields if f not in claimed_result]
+    if missing_req:
+        raise SchemaInvalid(
+            f"Formal metric submission for {op_name} is missing required output field(s): {missing_req}",
+            details={"reason": "formal_metric_missing_required_fields", "operator_name": op_name, "missing": missing_req},
+        )
+
     mismatches: list[dict[str, Any]] = []
     verified_fields: list[str] = []
     for k, claimed_val in claimed_result.items():
         if k not in recomputed:
             continue
         truth_val = recomputed[k]
+        if isinstance(claimed_val, float) and not math.isfinite(claimed_val):
+            raise SchemaInvalid(
+                f"Formal metric submission field {k!r} contains non-finite value {claimed_val!r}",
+                details={"reason": "formal_metric_non_finite_value", "field": k, "operator_name": op_name},
+            )
+        if isinstance(truth_val, float) and not math.isfinite(truth_val):
+            raise SchemaInvalid(
+                f"Formal metric recomputation field {k!r} produced non-finite value {truth_val!r}",
+                details={"reason": "formal_metric_non_finite_recomputation", "field": k, "operator_name": op_name},
+            )
         if isinstance(truth_val, bool) or isinstance(claimed_val, bool):
             if claimed_val is not truth_val:
                 mismatches.append({"field": k, "claimed": claimed_val, "recomputed": truth_val})
@@ -378,6 +442,10 @@ def _verify_formal_metric_submission(
                 mismatches.append({"field": k, "claimed": claimed_val, "recomputed": truth_val})
             else:
                 verified_fields.append(k)
+        elif isinstance(truth_val, (int, float)) and claimed_val is None:
+            mismatches.append({"field": k, "claimed": None, "recomputed": truth_val})
+        elif isinstance(truth_val, (int, float)) or isinstance(claimed_val, (int, float)):
+            mismatches.append({"field": k, "claimed": claimed_val, "recomputed": truth_val})
 
     if not verified_fields:
         raise SchemaInvalid(
@@ -647,27 +715,38 @@ def prepare(
                 "gx_python_transform output appears to contain credential material and was refused",
                 details={"reason": "transform_credential_refused"},
             )
-        # Validate JSON outputs syntactically so downstream JSON consumers never receive truncated bytes.
+        # Validate JSON outputs strictly (RFC 8259: reject NaN/Infinity/-Infinity & float overflow,
+        # while preserving quoted string literals like "NaN" and schema-allowed null).
         ext = Path(output_filename).suffix.lower()
         parsed_json_out: Any = None
         if ext == ".json":
             try:
-                parsed_json_out = json.loads(out_bytes.decode("utf-8"))
-            except (UnicodeDecodeError, ValueError) as exc:
+                decoded = out_bytes.decode("utf-8")
+            except UnicodeDecodeError as exc:
                 raise SchemaInvalid(
-                    f"gx_python_transform output {output_filename} is not valid JSON: {exc}",
+                    f"gx_python_transform output {output_filename} is not valid UTF-8 JSON: {exc}",
                     details={"reason": "transform_invalid_json", "field": "output_filename"},
                 ) from exc
+            parsed_json_out = _parse_strict_json(decoded, context=f"gx_python_transform output {output_filename}")
         elif ext == ".jsonl":
             try:
-                for lineno, line in enumerate(out_bytes.decode("utf-8").splitlines(), 1):
-                    if line.strip():
-                        json.loads(line)
-            except (UnicodeDecodeError, ValueError) as exc:
+                decoded = out_bytes.decode("utf-8")
+            except UnicodeDecodeError as exc:
                 raise SchemaInvalid(
-                    f"gx_python_transform output {output_filename} line {lineno} is not valid JSON: {exc}",
+                    f"gx_python_transform output {output_filename} is not valid UTF-8 JSONL: {exc}",
                     details={"reason": "transform_invalid_jsonl", "field": "output_filename"},
                 ) from exc
+            for lineno, line in enumerate(decoded.splitlines(), 1):
+                if line.strip():
+                    try:
+                        _parse_strict_json(line, context=f"gx_python_transform output {output_filename} line {lineno}")
+                    except SchemaInvalid as exc:
+                        if exc.details.get("reason") == "transform_invalid_json":
+                            raise SchemaInvalid(
+                                exc.message,
+                                details={**exc.details, "reason": "transform_invalid_jsonl", "line": lineno},
+                            ) from exc
+                        raise
 
         # Formal-metric independent recomputation & tamper rejection (strictly OUTSIDE SQLite write tx!)
         staged_paths_by_ref = {item["artifact_ref"]: Path(item["path"]) for item in staged_meta}

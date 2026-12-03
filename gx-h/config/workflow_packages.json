@@ -439,6 +439,22 @@
     {
       "path": "org.gx.eval-cards.macrocycle/1.1.0",
       "sha256": "d68272566a4d4b4f5a3a56379120acd11de057a19b1cbcfa5a1f3206641fa1c2"
+    },
+    {
+      "path": "org.gx.seq-mpnn/1.2.0",
+      "sha256": "9bc1efff2e933fc4f6b010caff9a7a613b6f6fd81617edcd2d2fcb32c9553b64"
+    },
+    {
+      "path": "org.gx.biophys-filter/1.3.0",
+      "sha256": "92817160a86d79144aa1408e82be9e188c01e056b56e0a847a5279b755037f7e"
+    },
+    {
+      "path": "org.gx.model-apnovo/1.3.0",
+      "sha256": "4b753dd87ffc59b9bc1bc791627a431da78aa3165ae7321099aacda8f48b405c"
+    },
+    {
+      "path": "org.gx.macrocycle-stage1-filter/1.5.0",
+      "sha256": "745c9a4c92befb011c6bc7c913de91b52705de7c9109c3d9bd97cba5b2ee4a03"
     }
   ],
   "packages": [
@@ -719,6 +735,15 @@
       "org.gx.eval-cards.macrocycle@1.1.0": [
         "eval-macrocycle-orthogonal-consensus@2",
         "eval-macrocycle-interface-developability@2"
+      ],
+      "org.gx.seq-mpnn@1.2.0": [
+        "mpnn-sequence-design@3"
+      ],
+      "org.gx.biophys-filter@1.3.0": [
+        "rosetta-interface-filter@3"
+      ],
+      "org.gx.macrocycle-stage1-filter@1.5.0": [
+        "macrocycle-stage1-filter@7"
       ]
     },
     "enzyme_mining": {
@@ -882,6 +907,15 @@
       ],
       "org.gx.eval-cards.macrocycle@1.1.0": [
         "eval-protein-binder-standard@2"
+      ],
+      "org.gx.seq-mpnn@1.2.0": [
+        "mpnn-sequence-design@3"
+      ],
+      "org.gx.biophys-filter@1.3.0": [
+        "rosetta-interface-filter@3"
+      ],
+      "org.gx.model-apnovo@1.3.0": [
+        "apnovo-motif-scaffold@4"
       ]
     }
   },

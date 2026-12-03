@@ -1,0 +1,30 @@
+{
+  "id": "org.gx.seq-mpnn",
+  "version": "1.2.0",
+  "api_version": "1.0",
+  "kind": "bundle",
+  "entrypoint": "plugin:register",
+  "gx_compat": ">=3.0,<4.0",
+  "dependencies": [],
+  "labels": {
+    "gx_capability_collections": "macrocycle_design,protein_design",
+    "gx_catalog_aliases": "ProteinMPNN,MPNN,mpnn,\u5e8f\u5217\u8bbe\u8ba1,\u5e8f\u5217\u8a2d\u8a08,\u9006\u6298\u53e0,\u9006\u6298\u758a,\u9501\u53d7\u4f53\u94feMPNN,\u9396\u53d7\u9ad4\u93c8MPNN",
+    "gx_capability_tags": "mpnn,proteinmpnn,sequence_design,inverse_folding,inverse_folding_sequence_design,macrocycle_design,receptor_locked_mpnn",
+    "gx_capability_tags_zh": "\u5e8f\u5217\u8bbe\u8ba1,\u9006\u6298\u53e0,\u73af\u80bd\u5e8f\u5217\u8bbe\u8ba1,\u9501\u53d7\u4f53\u94fe\u5e8f\u5217\u8bbe\u8ba1,\u86cb\u767d\u5e8f\u5217\u8bbe\u8ba1",
+    "gx_required_governed_roles": "target_spec",
+    "gx_science_io": "gx.target_spec/1|2 + structure -> gx.candidate_cohort/4 + designed-sequences.json"
+  },
+  "extensions": [
+    {
+      "id": "mpnn-sequence-design",
+      "contract": "capability",
+      "version": "2.0"
+    },
+    {
+      "id": "mpnn-sequence-design-binding",
+      "contract": "goal_method",
+      "version": "2.0"
+    }
+  ],
+  "description": "Receptor-locked ProteinMPNN (@3): aligns official TargetSpec residue_ref.number & author numbering crosswalk for fixed_residues, enforces pre-dispatch multi-chain designable role checks in validate/bind with 0 submitted jobs on missing designable chains, and supports legal single-chain design with fixed sites."
+}

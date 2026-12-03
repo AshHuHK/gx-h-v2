@@ -333,6 +333,8 @@ def _classify_origin_and_eval_role(
     explicit_origin_kind: str | None = None,
     explicit_eval_role: str | None = None,
     target_id: str | None = None,
+    candidate: Mapping[str, Any] | None = None,
+    cohort_doc: Mapping[str, Any] | None = None,
 ) -> tuple[str, str]:
     """Separate object property (`origin_kind`) from single-evaluation input/comparison relation (`eval_role`)."""
     origin = explicit_origin_kind if explicit_origin_kind in ORIGIN_KINDS else None
@@ -390,11 +392,17 @@ def _classify_origin_and_eval_role(
             eval_role = "parent_baseline"
             origin = origin or "parent_skeleton"
 
-    # 3. Detect `positive_control` (known crystal controls)
-    if eval_role is None and (
+    # 3. Detect `positive_control` STRICTLY from contract fields (never infer by target name like "6BEN"!)
+    c_obj = candidate if isinstance(candidate, Mapping) else {}
+    d_obj = cohort_doc if isinstance(cohort_doc, Mapping) else {}
+    is_explicit_control = (
         origin == "external_control"
-        or str(target_id or "").upper() in ("6BEN", "4DJS", "7BOB", "6RLV")
-    ):
+        or c_obj.get("is_positive_control") is True
+        or str(c_obj.get("control_role") or "").strip().lower() == "positive_control"
+        or str(d_obj.get("control_role") or "").strip().lower() == "positive_control"
+        or str(lineage.get("control_role") or "").strip().lower() == "positive_control"
+    )
+    if eval_role is None and is_explicit_control:
         eval_role = "positive_control"
         origin = origin or "external_control"
 
@@ -729,6 +737,8 @@ def build_evidence_table(
                     explicit_origin_kind=cand.get("origin_kind"),
                     explicit_eval_role=cand.get("eval_role"),
                     target_id=target_id,
+                    candidate=cand,
+                    cohort_doc=doc,
                 )
                 dual_win = _model_diagnostic_window(cap, eval_criteria.get("bond_range_angstrom"))
                 ref_pose = (

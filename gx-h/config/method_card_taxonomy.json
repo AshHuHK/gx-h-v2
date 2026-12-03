@@ -5297,6 +5297,180 @@
       "acts_on": {
         "evaluated_entity": "search_query"
       }
+    },
+    {
+      "capability_version": "mpnn-sequence-design@3",
+      "provider": "org.gx.seq-mpnn@1.2.0",
+      "portable_sha256": "fba3cb03b41da8615419d6f81f8e82f7f2c320b6c6b4e013da015652a93eb54f",
+      "provider_sha256": "9bc1efff2e933fc4f6b010caff9a7a613b6f6fd81617edcd2d2fcb32c9553b64",
+      "views": [
+        "model"
+      ],
+      "resource_form": "model",
+      "implementation_mode": "deep_learning_model",
+      "step_purposes": [
+        "sequence_design",
+        "inverse_folding"
+      ],
+      "taxonomy_paths": [
+        {
+          "domain": "protein_engineering",
+          "domain_zh": "蛋白工程",
+          "activity": "sequence_design",
+          "activity_zh": "序列设计",
+          "task": "fixed_backbone_inverse_folding",
+          "task_zh": "固定主链逆折叠序列设计"
+        }
+      ],
+      "object_tags": [
+        "cyclic_peptide",
+        "macrocycle",
+        "环肽",
+        "protein_binder",
+        "enzyme",
+        "酶"
+      ],
+      "produces": {
+        "entity_type": "designed_binder_sequences",
+        "modifies_receptor": false
+      },
+      "acts_on": {
+        "fixed_receptor": true,
+        "designed_entity": "binder_sequence",
+        "supports_fixed_positions_in_designed_chain": true
+      },
+      "selection_weight": 74,
+      "selection_tier": "primary_sequence_designer"
+    },
+    {
+      "capability_version": "rosetta-interface-filter@3",
+      "provider": "org.gx.biophys-filter@1.3.0",
+      "portable_sha256": "063431e2dc0ebdcdf4fecc760cbb336a41d211c8da1fa38b74396cadcbe66c52",
+      "provider_sha256": "92817160a86d79144aa1408e82be9e188c01e056b56e0a847a5279b755037f7e",
+      "views": [
+        "evaluation"
+      ],
+      "resource_form": "evaluation",
+      "implementation_mode": "physics_engine",
+      "step_purposes": [
+        "interface_scoring",
+        "biophysics_filtering"
+      ],
+      "taxonomy_paths": [
+        {
+          "domain": "protein_engineering",
+          "domain_zh": "蛋白工程",
+          "activity": "structure_evaluation",
+          "activity_zh": "结构评测",
+          "task": "interface_biophysics_scoring",
+          "task_zh": "结合界面生物物理打分"
+        }
+      ],
+      "object_tags": [
+        "cyclic_peptide",
+        "macrocycle",
+        "环肽",
+        "protein_binder",
+        "protein_complex"
+      ],
+      "produces": {
+        "entity_type": "interface_biophysics_scores",
+        "modifies_receptor": false
+      },
+      "acts_on": {
+        "fixed_receptor": true,
+        "evaluated_entity": "protein_or_peptide_complex"
+      }
+    },
+    {
+      "capability_version": "apnovo-motif-scaffold@4",
+      "provider": "org.gx.model-apnovo@1.3.0",
+      "portable_sha256": "d4a1f1afbdcb0f0a3b296dbe4efc05fb3d877b9a3f4356e735fe3958689e1396",
+      "provider_sha256": "4b753dd87ffc59b9bc1bc791627a431da78aa3165ae7321099aacda8f48b405c",
+      "views": [
+        "model"
+      ],
+      "resource_form": "model",
+      "implementation_mode": "deep_learning_model",
+      "step_purposes": [
+        "generation",
+        "motif_scaffolding"
+      ],
+      "taxonomy_paths": [
+        {
+          "domain": "protein_engineering",
+          "domain_zh": "蛋白工程",
+          "activity": "de_novo_design",
+          "activity_zh": "从头设计",
+          "task": "motif_scaffolding",
+          "task_zh": "催化模体支架构建"
+        },
+        {
+          "domain": "enzyme_engineering",
+          "domain_zh": "酶工程",
+          "activity": "de_novo_scaffold",
+          "activity_zh": "从头支架设计",
+          "task": "active_site_scaffolding",
+          "task_zh": "活性位点支架构建"
+        }
+      ],
+      "object_tags": [
+        "enzyme",
+        "酶",
+        "protein_scaffold",
+        "catalytic_motif"
+      ],
+      "produces": {
+        "entity_type": "protein_scaffold_around_motif",
+        "topology": "globular_protein_scaffold",
+        "produces_cyclic_peptide_binder": false,
+        "supports_fixed_receptor_binder_design": false
+      },
+      "acts_on": {
+        "fixed_receptor": false,
+        "designed_entity": "protein_scaffold",
+        "motif_role": "positive_conditioning_embedded_in_scaffold",
+        "forbidden_sites_role": "not_supported_as_steric_exclusion"
+      }
+    },
+    {
+      "capability_version": "macrocycle-stage1-filter@7",
+      "provider": "org.gx.macrocycle-stage1-filter@1.5.0",
+      "portable_sha256": "6798a600d8896ae332a2d434251f411edc79482311669cc2ca3ba4355ddc6123",
+      "provider_sha256": "745c9a4c92befb011c6bc7c913de91b52705de7c9109c3d9bd97cba5b2ee4a03",
+      "views": [
+        "evaluation"
+      ],
+      "resource_form": "evaluation",
+      "implementation_mode": "deterministic_algorithm",
+      "step_purposes": [
+        "geometry_qc",
+        "closure_verification",
+        "filtering"
+      ],
+      "taxonomy_paths": [
+        {
+          "domain": "protein_engineering",
+          "domain_zh": "蛋白工程",
+          "activity": "structure_evaluation",
+          "activity_zh": "结构评测",
+          "task": "macrocycle_geometry_qc",
+          "task_zh": "环肽几何与闭环质控"
+        }
+      ],
+      "object_tags": [
+        "cyclic_peptide",
+        "macrocycle",
+        "环肽"
+      ],
+      "produces": {
+        "entity_type": "macrocycle_geometry_qc_report",
+        "modifies_receptor": false
+      },
+      "acts_on": {
+        "fixed_receptor": true,
+        "evaluated_entity": "cyclic_peptide_binder"
+      }
     }
   ]
 }

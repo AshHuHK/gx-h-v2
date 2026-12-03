@@ -1,0 +1,29 @@
+{
+  "id": "org.gx.macrocycle-stage1-filter",
+  "version": "1.5.0",
+  "api_version": "1.0",
+  "kind": "bundle",
+  "entrypoint": "plugin:register",
+  "gx_compat": ">=3.0,<4.0",
+  "dependencies": [],
+  "labels": {
+    "gx_capability_collections": "macrocycle_design",
+    "gx_capability_tags": "macrocycle_closure_validation,macrocycle_design,peptide_design,biophys_filter,structure_validation,fixed_receptor_conservation",
+    "gx_capability_tags_zh": "\u5927\u73af\u95ed\u5408\u9a8c\u8bc1,\u5927\u73af\u80bd\u8bbe\u8ba1,\u591a\u80bd\u8bbe\u8ba1,\u751f\u7269\u7269\u7406\u8fc7\u6ee4,\u7ed3\u6784\u9a8c\u8bc1,\u56fa\u5b9a\u53d7\u4f53\u5b88\u6052",
+    "gx_required_governed_roles": "target_spec",
+    "gx_science_io": "gx.target_spec/1|2 + structure (+ required parent_cohort for generated inputs) -> gx.candidate_cohort/4 + passing-candidate.cif + stage1-qc.json"
+  },
+  "extensions": [
+    {
+      "id": "macrocycle-stage1-filter",
+      "contract": "capability",
+      "version": "6.0"
+    },
+    {
+      "id": "macrocycle-stage1-filter-binding",
+      "contract": "goal_method",
+      "version": "6.0"
+    }
+  ],
+  "description": "Authoritative Stage-1 macrocycle QC filter (@7): passes declared closure endpoints & topology into gx_struct_math, hard-rejects missing required receptor chains (CONTRADICTED) and unmapped non-empty forbidden_residues (UNASSESSED), and blocks omitted-sidechain non-Gly all-atom promotion."
+}

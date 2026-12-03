@@ -191,28 +191,32 @@ def resolve_with_receipt(
         }
         return prior_ver, [], None, receipt
 
-    # 2b. Check formal routing / quarantine policy BEFORE single-version short-circuit!
+    # 2b. Check quarantine policy BEFORE single-version short-circuit!
+    # Both default (`formal_on=False`) and formal (`formal_on=True`) configs enforce explicit
+    # `quarantined_versions` for unpinned new tasks (`not historical`), while explicit `@version`
+    # pins and historical replay ALWAYS preserve their original bound versions.
     # Guardrail #1: ONLY explicitly quarantined or compatibility-unverified versions are blocked;
     # normal signed single-version plugins pass straight through with zero extra config.
-    fam = (
+    fam_cfg = (
         routing_config(routing_overrides).get("families", {}).get(requested_cap)
-        if (formal_on and not historical)
+        if not historical
         else None
     )
+    fam = fam_cfg if formal_on else None
     quarantined: set[str] = set()
     quarantined_reasons: dict[str, list[str]] = {}
-    if isinstance(fam, dict):
-        for qv in fam.get("quarantined_versions") or ():
+    if isinstance(fam_cfg, dict):
+        for qv in fam_cfg.get("quarantined_versions") or ():
             if isinstance(qv, str) and qv:
                 quarantined.add(qv)
-        if isinstance(fam.get("quarantined_reasons"), dict):
-            for k, v in fam["quarantined_reasons"].items():
+        if isinstance(fam_cfg.get("quarantined_reasons"), dict):
+            for k, v in fam_cfg["quarantined_reasons"].items():
                 if isinstance(v, list):
                     quarantined_reasons[str(k)] = [str(x) for x in v]
-        if fam.get("compatibility_confirmed") is False:
-            cand_new = fam.get("candidate_newer_version")
-            if isinstance(cand_new, str) and cand_new:
-                quarantined.add(cand_new)
+    if isinstance(fam, dict) and fam.get("compatibility_confirmed") is False:
+        cand_new = fam.get("candidate_newer_version")
+        if isinstance(cand_new, str) and cand_new:
+            quarantined.add(cand_new)
 
     unquarantined = [m for m in matches if m not in quarantined]
 
@@ -220,8 +224,8 @@ def resolve_with_receipt(
         reasons: list[str] = []
         for bv in blocked_versions:
             reasons.extend(quarantined_reasons.get(bv, []))
-        if not reasons and isinstance(fam, dict):
-            reasons.extend(str(x) for x in (fam.get("gaps") or ()))
+        if not reasons and isinstance(fam_cfg, dict):
+            reasons.extend(str(x) for x in (fam_cfg.get("gaps") or ()))
         if not reasons:
             reasons.append(f"unverified_or_quarantined_versions:{','.join(blocked_versions)}")
         return {
@@ -232,7 +236,7 @@ def resolve_with_receipt(
                 "rejected_candidate_versions": blocked_versions,
                 "compatibility_confirmed": False,
                 "summary": (
-                    (fam.get("verification_summary") if isinstance(fam, dict) else None)
+                    (fam_cfg.get("verification_summary") if isinstance(fam_cfg, dict) else None)
                     or f"No verified default version available for {requested_cap}; visible version(s) {blocked_versions} failed compatibility verification."
                 ),
                 "gaps": reasons,
@@ -240,22 +244,22 @@ def resolve_with_receipt(
         }
 
     # If every visible version in scope is quarantined/unverified, refuse instead of short-circuiting!
-    if formal_on and not historical and matches and not unquarantined:
+    if not historical and matches and not unquarantined:
         return None, [], "no_verified_default_version", _quarantine_refusal_receipt(matches)
 
-    # 2b-single. Only a single authorized version exists (and it is NOT quarantined)
-    if len(matches) == 1:
+    # 2b-single. Only a single non-quarantined authorized version exists
+    if len(unquarantined) == 1 and len(matches) == 1:
         source = "historical_replay_pin" if historical else "single_authorized_version"
         if isinstance(fam, dict) and bool(fam.get("compatibility_confirmed")):
             vdef = fam.get("verified_default_version") or fam.get("candidate_newer_version")
-            if matches[0] == vdef:
+            if unquarantined[0] == vdef:
                 source = "verified_default_route"
         receipt = {
             "requested_capability": requested_cap,
-            "resolved_capability": matches[0],
+            "resolved_capability": unquarantined[0],
             "resolution_source": source,
         }
-        return matches[0], [], None, receipt
+        return unquarantined[0], [], None, receipt
 
     # 2c. Formal version routing table (when flag is ON and NOT historical replay)
     if formal_on and not historical and isinstance(fam, dict):
@@ -269,8 +273,20 @@ def resolve_with_receipt(
                     "resolution_source": "verified_default_route",
                 }
                 return target_ver, [], None, receipt
-            # Scope does not include newest verified default (e.g. only legacy @4 + quarantined @5):
-            # fall back honestly to legacy_verified_version with gap report for quarantined version(s).
+            # Scope does not include newest verified default (e.g. only @4/@5/@6 without @7,
+            # or only @4 + quarantined @5): check ordered verified_fallback_versions first!
+            fallback_candidates = [
+                v for v in (fam.get("verified_fallback_versions") or ())
+                if isinstance(v, str) and v in unquarantined
+            ]
+            if fallback_candidates:
+                chosen_fb = fallback_candidates[0]
+                receipt = {
+                    "requested_capability": requested_cap,
+                    "resolved_capability": chosen_fb,
+                    "resolution_source": "verified_default_route",
+                }
+                return chosen_fb, [], None, receipt
             legacy_ver = fam.get("legacy_verified_version")
             if isinstance(legacy_ver, str) and legacy_ver in unquarantined:
                 blocked = [m for m in matches if m in quarantined]
@@ -307,10 +323,10 @@ def resolve_with_receipt(
                 }
                 return fallback_ver, [], None, receipt
 
-    # 2d. Fallback to existing site unique default (excluding quarantined versions when formal_on)
+    # 2d. Fallback to existing site unique default (always excluding quarantined versions on new tasks)
     from . import atomic_select
 
-    candidate_pool = unquarantined if (formal_on and not historical) else matches
+    candidate_pool = unquarantined if not historical else matches
     site_versions = atomic_select._site_access_default_versions().get(requested_cap, set())
     site_matches = sorted(m for m in candidate_pool if m in site_versions)
     if len(site_matches) == 1:

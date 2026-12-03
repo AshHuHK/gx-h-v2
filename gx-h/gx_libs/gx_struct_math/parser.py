@@ -38,11 +38,21 @@ D_AA_3TO1: dict[str, str] = {
 
 ALL_AA_3TO1: dict[str, str] = {**L_AA_3TO1, **D_AA_3TO1}
 
-# Expected sidechain heavy atom counts for canonical standard amino acids (optional diagnostic)
+# Expected sidechain heavy atom counts for canonical L-AAs, D-AAs, and common CCD residues
 CANONICAL_SIDECHAIN_HEAVY: dict[str, int] = {
+    # Standard L-amino acids
     "GLY": 0, "ALA": 1, "SER": 2, "CYS": 2, "VAL": 3, "THR": 3, "PRO": 3,
     "ILE": 4, "LEU": 4, "ASP": 4, "ASN": 4, "MET": 4, "GLU": 5, "GLN": 5,
     "LYS": 5, "HIS": 6, "PHE": 7, "ARG": 7, "TYR": 8, "TRP": 10,
+    "MSE": 4, "SEC": 2, "PYL": 12,
+    # D-amino acids (PDB CCD)
+    "DAL": 1, "DSN": 2, "DSE": 2, "DCY": 2, "DVA": 3, "DTH": 3, "DPR": 3,
+    "DIL": 4, "DLE": 4, "DAS": 4, "DSG": 4, "MED": 4, "DME": 4, "DGL": 5,
+    "DGN": 5, "DLY": 5, "DHI": 6, "DPN": 7, "DPH": 7, "DAR": 7, "DTY": 8,
+    "DTR": 10,
+    # Common non-canonical / modified CCD amino acids
+    "NLE": 4, "ORN": 4, "DAB": 3, "AIB": 2, "SAR": 1, "HYP": 4,
+    "MLY": 7, "M3L": 8, "SEP": 6, "TPO": 7, "PTR": 12, "CSO": 3, "ABA": 2,
 }
 
 
@@ -137,6 +147,9 @@ class ChainRecord:
     valid_backbone_fraction: float = 0.0
     valid_sidechain_heavy_atoms: int = 0
     total_sidechain_heavy_atoms: int = 0
+    expected_sidechain_heavy_atoms: int = 0
+    omitted_sidechain_heavy_atoms: int = 0
+    backbone_only_non_gly_residues: int = 0
     origin_unplaced_sidechain_atoms: int = 0
     valid_sidechain_atom_fraction: float | None = None
     occupancy_zero_backbone_atoms: int = 0
@@ -409,6 +422,9 @@ def _finalize_chains(
         ch_expected_bb = 0
         ch_valid_sc = 0
         ch_total_sc = 0
+        ch_expected_sc = 0
+        ch_omitted_sc = 0
+        ch_bb_only_nongly = 0
         ch_origin_sc = 0
         ch_occ0_bb = 0
 
@@ -444,9 +460,13 @@ def _finalize_chains(
                 ins_code=ins_code,
             )
 
+            res_valid_sc = 0
+            res_present_sc = 0
             for aname, atom in chosen_by_name.items():
                 if aname == "OXT":
                     res.has_oxt = True
+                    res.atoms[aname] = atom
+                    continue
                 if atom.is_backbone:
                     if atom.occupancy <= 0.0:
                         res.occupancy_zero_backbone_atoms += 1
@@ -457,6 +477,7 @@ def _finalize_chains(
                 else:
                     if not atom.is_hydrogen:
                         ch_total_sc += 1
+                        res_present_sc += 1
                         is_origin_unplaced = False
                         if strip_origin_sidechains and _norm3(atom.coord) <= origin_tol:
                             if ca_coord is not None and not ca_at_origin and _dist3(atom.coord, ca_coord) >= origin_ca_min_dist:
@@ -468,24 +489,38 @@ def _finalize_chains(
                         else:
                             res.atoms[aname] = atom
                             ch_valid_sc += 1
+                            res_valid_sc += 1
                     else:
                         res.atoms[aname] = atom
 
             # Only include polymer/peptide residues (must have at least one backbone atom or be a known AA)
             if any(a in res.atoms for a in BACKBONE_ATOMS) or comp_id.upper() in ALL_AA_3TO1:
                 ch_expected_bb += 4
+                theo_sc = CANONICAL_SIDECHAIN_HEAVY.get(comp_id.upper())
+                if theo_sc is not None:
+                    res_exp_sc = max(theo_sc, res_present_sc)
+                else:
+                    res_exp_sc = res_present_sc
+                ch_expected_sc += res_exp_sc
+                if res_exp_sc > res_present_sc:
+                    ch_omitted_sc += (res_exp_sc - res_present_sc)
+                if res_exp_sc > 0 and res_valid_sc == 0:
+                    ch_bb_only_nongly += 1
                 residues.append(res)
 
         if not residues:
             continue
 
         valid_bb_frac = (ch_valid_bb / ch_expected_bb) if ch_expected_bb > 0 else 0.0
-        if ch_total_sc > 0:
-            valid_sc_frac: float | None = ch_valid_sc / ch_total_sc
-            all_atom_ok = (valid_sc_frac > 0.0)
+        sc_denom = max(ch_total_sc, ch_expected_sc)
+        if sc_denom > 0:
+            valid_sc_frac: float | None = ch_valid_sc / sc_denom
+            # All-atom clash assessment requires placed sidechains AND no non-Gly residues
+            # stripped down to backbone-only (whether via origin placeholders or omitted rows).
+            all_atom_ok = (valid_sc_frac > 0.0 and ch_bb_only_nongly == 0)
         else:
             valid_sc_frac = None
-            all_atom_ok = True  # e.g. poly-Gly has no sidechain heavy atoms
+            all_atom_ok = True  # e.g. poly-Gly has 0 theoretical sidechain heavy atoms
 
         chains[cid] = ChainRecord(
             chain_id=cid,
@@ -496,6 +531,9 @@ def _finalize_chains(
             valid_backbone_fraction=round(valid_bb_frac, 6),
             valid_sidechain_heavy_atoms=ch_valid_sc,
             total_sidechain_heavy_atoms=ch_total_sc,
+            expected_sidechain_heavy_atoms=sc_denom,
+            omitted_sidechain_heavy_atoms=ch_omitted_sc,
+            backbone_only_non_gly_residues=ch_bb_only_nongly,
             origin_unplaced_sidechain_atoms=ch_origin_sc,
             valid_sidechain_atom_fraction=(round(valid_sc_frac, 6) if valid_sc_frac is not None else None),
             occupancy_zero_backbone_atoms=ch_occ0_bb,

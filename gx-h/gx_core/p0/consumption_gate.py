@@ -31,18 +31,57 @@ BLOCKED_STATUSES = frozenset({"INELIGIBLE_REJECTED", "INELIGIBLE_CONTRADICTED", 
 PURPOSE_GENERAL = "general_downstream"
 PURPOSE_BACKBONE = "backbone_downstream"
 PURPOSE_AUDIT_READONLY = "audit_readonly"
+PURPOSE_DIAGNOSTIC = "diagnostic_readonly"
 
-_BACKBONE_CAPABILITY_PREFIXES = (
-    "mpnn-sequence-design",
-    "rosetta-macrocycle-bridge",
-    "macrocycle-stage1-filter",
-)
+# Versioned binding metadata for immutable legacy & published plugins whose manifests
+# do not declare an explicit `port_purposes` block. Keyed by exact capability@version
+# (never by capability-name substring guessing).
+VERSIONED_PORT_METADATA: dict[str, dict[str, Any]] = {
+    # Read-only / audit / target-prep utilities
+    "eval-macrocycle-profile-freeze@1": {"default_purpose": PURPOSE_AUDIT_READONLY, "governed_structural": False},
+    "macrocycle-target-prep@1": {"default_purpose": PURPOSE_AUDIT_READONLY, "governed_structural": False},
+    "macrocycle-target-prep@2": {"default_purpose": PURPOSE_AUDIT_READONLY, "governed_structural": False},
+    "arxiv-search@1": {"default_purpose": PURPOSE_AUDIT_READONLY, "governed_structural": False},
+    "arxiv-fetch@1": {"default_purpose": PURPOSE_AUDIT_READONLY, "governed_structural": False},
+    "social-workflow-search@1": {"default_purpose": PURPOSE_AUDIT_READONLY, "governed_structural": False},
+    # Backbone-compatible sequence design / bridge / stage1 capabilities
+    "mpnn-sequence-design@1": {"default_purpose": PURPOSE_BACKBONE, "governed_structural": True},
+    "mpnn-sequence-design@2": {"default_purpose": PURPOSE_BACKBONE, "governed_structural": True},
+    "mpnn-sequence-design@3": {"default_purpose": PURPOSE_BACKBONE, "governed_structural": True},
+    "rosetta-macrocycle-bridge@1": {"default_purpose": PURPOSE_BACKBONE, "governed_structural": True},
+    "macrocycle-stage1-filter@4": {"default_purpose": PURPOSE_BACKBONE, "governed_structural": True},
+    "macrocycle-stage1-filter@5": {"default_purpose": PURPOSE_BACKBONE, "governed_structural": True},
+    "macrocycle-stage1-filter@6": {"default_purpose": PURPOSE_BACKBONE, "governed_structural": True},
+    "macrocycle-stage1-filter@7": {"default_purpose": PURPOSE_BACKBONE, "governed_structural": True},
+    # Formal all-atom / refolding / scoring / consensus consumers
+    "af2-macrocycle-cofold-eval@1": {"default_purpose": PURPOSE_GENERAL, "governed_structural": True},
+    "af3-macrocycle-cofold-eval@1": {"default_purpose": PURPOSE_GENERAL, "governed_structural": True},
+    "af3-macrocycle-cofold-eval@2": {"default_purpose": PURPOSE_GENERAL, "governed_structural": True},
+    "macrocycle-boltz2-cofold-eval@5": {"default_purpose": PURPOSE_GENERAL, "governed_structural": True},
+    "protenix-macrocycle-cofold-eval@1": {"default_purpose": PURPOSE_GENERAL, "governed_structural": True},
+    "protenix-20250630-macrocycle-cofold-eval@2": {"default_purpose": PURPOSE_GENERAL, "governed_structural": True},
+    "rosetta-interface-filter@1": {"default_purpose": PURPOSE_GENERAL, "governed_structural": True},
+    "rosetta-interface-filter@2": {"default_purpose": PURPOSE_GENERAL, "governed_structural": True},
+    "rosetta-interface-filter@3": {"default_purpose": PURPOSE_GENERAL, "governed_structural": True},
+    "eval-macrocycle-orthogonal-consensus@1": {"default_purpose": PURPOSE_GENERAL, "governed_structural": True},
+    "eval-macrocycle-orthogonal-consensus@2": {"default_purpose": PURPOSE_GENERAL, "governed_structural": True},
+    "eval-macrocycle-orthogonal-consensus@3": {"default_purpose": PURPOSE_GENERAL, "governed_structural": True},
+    "eval-macrocycle-interface-developability@1": {"default_purpose": PURPOSE_GENERAL, "governed_structural": True},
+    "eval-macrocycle-interface-developability@2": {"default_purpose": PURPOSE_GENERAL, "governed_structural": True},
+    "eval-macrocycle-interface-developability@3": {"default_purpose": PURPOSE_GENERAL, "governed_structural": True},
+    "eval-protein-binder-standard@1": {"default_purpose": PURPOSE_GENERAL, "governed_structural": True},
+    "eval-protein-binder-standard@2": {"default_purpose": PURPOSE_GENERAL, "governed_structural": True},
+    "eval-protein-binder-standard@3": {"default_purpose": PURPOSE_GENERAL, "governed_structural": True},
+    "apnovo-motif-scaffold@1": {"default_purpose": PURPOSE_GENERAL, "governed_structural": True},
+    "apnovo-motif-scaffold@2": {"default_purpose": PURPOSE_GENERAL, "governed_structural": True},
+    "apnovo-motif-scaffold@3": {"default_purpose": PURPOSE_GENERAL, "governed_structural": True},
+    "apnovo-motif-scaffold@4": {"default_purpose": PURPOSE_GENERAL, "governed_structural": True},
+}
 
-# Read-only / audit / freeze utilities that inspect metadata without claiming candidate promotion
-_AUDIT_ONLY_CAPABILITIES = (
-    "eval-macrocycle-profile-freeze",
-    "macrocycle-target-prep",
-)
+_NON_GOVERNED_PORT_ROLES = frozenset({
+    "target_spec", "evaluation_criteria", "criteria", "controls", "msa_features",
+    "literature_attachment", "diagnostic_input", "audit_input",
+})
 
 
 class ConsumptionEligibilityBlocked(DependencyUnmet):
@@ -103,18 +142,76 @@ def _has_table(conn: sqlite3.Connection, table_name: str) -> bool:
     return row is not None
 
 
-def downstream_purpose_for_capability(capability: str | None) -> str:
-    """Map a downstream scientific capability to its required eligibility purpose."""
-    cap_base = str(capability or "").split("@", 1)[0].strip().lower()
-    if cap_base in _AUDIT_ONLY_CAPABILITIES:
-        return PURPOSE_AUDIT_READONLY
-    if any(cap_base.startswith(p) for p in _BACKBONE_CAPABILITY_PREFIXES):
-        return PURPOSE_BACKBONE
-    return PURPOSE_GENERAL
+def resolve_port_purpose(
+    capability: str | None,
+    *,
+    port_role: str | None = None,
+    manifest_doc: Mapping[str, Any] | None = None,
+    explicit_purpose: str | None = None,
+) -> tuple[str, bool]:
+    """Resolve `(downstream_purpose, is_governed_structural_port)` strictly from contract metadata.
+
+    Resolution priority (zero capability-name substring guessing):
+    1. Explicit caller/port purpose (e.g. `diagnostic_readonly`, `audit_readonly`, `backbone_downstream`).
+    2. Consumer method manifest declarations (`port_purposes[port_role]`, `inputs[].purpose`, `method_card`).
+    3. Exact versioned binding metadata table (`VERSIONED_PORT_METADATA`) for legacy immutable plugins.
+    4. Conservative default (`PURPOSE_GENERAL`, governed only if port_role is a structural/cohort role).
+    """
+    if explicit_purpose in (PURPOSE_GENERAL, PURPOSE_BACKBONE, PURPOSE_AUDIT_READONLY, PURPOSE_DIAGNOSTIC):
+        is_gov = explicit_purpose in (PURPOSE_GENERAL, PURPOSE_BACKBONE)
+        return explicit_purpose, is_gov
+
+    role_low = str(port_role or "").strip().lower()
+    if role_low in _NON_GOVERNED_PORT_ROLES:
+        return PURPOSE_AUDIT_READONLY, False
+
+    if isinstance(manifest_doc, Mapping):
+        pp = manifest_doc.get("port_purposes")
+        if isinstance(pp, Mapping):
+            if role_low and role_low in pp:
+                val = str(pp[role_low])
+                return val, val in (PURPOSE_GENERAL, PURPOSE_BACKBONE)
+            if "default" in pp:
+                val = str(pp["default"])
+                return val, val in (PURPOSE_GENERAL, PURPOSE_BACKBONE)
+        for inp in manifest_doc.get("inputs") or ():
+            if isinstance(inp, Mapping) and str(inp.get("role") or "").lower() == role_low:
+                if inp.get("downstream_purpose"):
+                    val = str(inp["downstream_purpose"])
+                    return val, val in (PURPOSE_GENERAL, PURPOSE_BACKBONE)
+        mc = manifest_doc.get("method_card") if isinstance(manifest_doc.get("method_card"), Mapping) else {}
+        if mc.get("diagnostic_only") is True or mc.get("audit_readonly") is True:
+            return PURPOSE_AUDIT_READONLY, False
+        if mc.get("accepts_backbone_only") is True:
+            return PURPOSE_BACKBONE, True
+
+    cap_exact = str(capability or "").strip()
+    meta = VERSIONED_PORT_METADATA.get(cap_exact)
+    if meta is not None:
+        return str(meta["default_purpose"]), bool(meta["governed_structural"])
+
+    return PURPOSE_GENERAL, (role_low in ("structure", "candidate_cohort", "primary_structure", "secondary_structure", "primary_cohort", "secondary_cohort", "parent_cohort", ""))
+
+
+def downstream_purpose_for_capability(
+    capability: str | None,
+    *,
+    port_role: str | None = None,
+    manifest_doc: Mapping[str, Any] | None = None,
+    explicit_purpose: str | None = None,
+) -> str:
+    """Resolve required eligibility purpose strictly from port/manifest/versioned metadata."""
+    purpose, _ = resolve_port_purpose(
+        capability,
+        port_role=port_role,
+        manifest_doc=manifest_doc,
+        explicit_purpose=explicit_purpose,
+    )
+    return purpose
 
 
 def _status_allows_purpose(status: str, purpose: str) -> bool:
-    if purpose == PURPOSE_AUDIT_READONLY:
+    if purpose in (PURPOSE_AUDIT_READONLY, PURPOSE_DIAGNOSTIC):
         return True
     if status == "ELIGIBLE":
         return True

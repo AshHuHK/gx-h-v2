@@ -1977,52 +1977,56 @@ class JobService:
                     staged_files_map[f"{name}.json"] = (prep.staged_path, prep.sha256)
                     if isinstance(document, Mapping):
                         staged_docs_map[f"{name}.json"] = document
-                # Three-layer scientific verification receipt (outside write lock)
+                # Three-layer scientific verification receipt (outside write lock; fast-path skips
+                # non-scientific literature/text/attachment jobs with 0 coordinate/schema reads!)
                 if row["run_id"] and (staged_files_map or staged_docs_map):
                     from ..p0 import sci_verification
                     cap_ver = str(intent.get("capability_version") or f"{row['capability_id']}@{row['capability_version']}")
-                    candidate_receipt = sci_verification.verify_staged_job_outputs(
-                        conn=self.conn,
-                        run_id=row["run_id"],
-                        job_id=job_id,
-                        capability=cap_ver,
-                        admission=admission,
-                        staged_files=staged_files_map,
-                        staged_docs=staged_docs_map,
-                    )
-                    l2 = candidate_receipt.get("layer2_model_actual_read") or {}
-                    l3 = candidate_receipt.get("layer3_coordinate_recomputation") or {}
-                    sv = candidate_receipt.get("schema_validation") or {}
-                    is_scientific = bool(
-                        l3.get("structure_count")
-                        or sv.get("checked_count")
-                        or candidate_receipt.get("consumption_eligibility")
-                        or l2.get("boltz_preflight")
-                        or l2.get("af3_sampling")
-                        or l2.get("msa_actual_read")
-                    )
-                    if is_scientific:
-                        sci_receipt_doc = candidate_receipt
-                        prepared_sci_receipt = self.artifacts.stage_bytes(
-                            namespace=namespace,
-                            rel_path="verification/sci-verification-receipt.json",
-                            kind="sci_verification_receipt",
-                            data=ids.canonical_json(sci_receipt_doc),
-                            media_type="application/json",
-                            provenance={
-                                "job_id": job_id,
-                                "capability_version": cap_ver,
-                                "operator_version": sci_receipt_doc.get("operator_version"),
-                                "overall_scientific_verdict": sci_receipt_doc.get("overall_scientific_verdict"),
-                            },
+                    if sci_verification.should_run_scientific_verification(
+                        cap_ver, admission, raw_outputs, documents_out
+                    ):
+                        candidate_receipt = sci_verification.verify_staged_job_outputs(
+                            conn=self.conn,
                             run_id=row["run_id"],
-                            path_id=row["path_id"],
-                            task_id=row["task_id"],
                             job_id=job_id,
-                            actor=self.actor,
-                            origin="BACKEND",
+                            capability=cap_ver,
+                            admission=admission,
+                            staged_files=staged_files_map,
+                            staged_docs=staged_docs_map,
                         )
-                        all_prepared.append(prepared_sci_receipt)
+                        l2 = candidate_receipt.get("layer2_model_actual_read") or {}
+                        l3 = candidate_receipt.get("layer3_coordinate_recomputation") or {}
+                        sv = candidate_receipt.get("schema_validation") or {}
+                        is_scientific = bool(
+                            l3.get("structure_count")
+                            or sv.get("checked_count")
+                            or candidate_receipt.get("consumption_eligibility")
+                            or l2.get("boltz_preflight")
+                            or l2.get("af3_sampling")
+                            or l2.get("msa_actual_read")
+                        )
+                        if is_scientific:
+                            sci_receipt_doc = candidate_receipt
+                            prepared_sci_receipt = self.artifacts.stage_bytes(
+                                namespace=namespace,
+                                rel_path="verification/sci-verification-receipt.json",
+                                kind="sci_verification_receipt",
+                                data=ids.canonical_json(sci_receipt_doc),
+                                media_type="application/json",
+                                provenance={
+                                    "job_id": job_id,
+                                    "capability_version": cap_ver,
+                                    "operator_version": sci_receipt_doc.get("operator_version"),
+                                    "overall_scientific_verdict": sci_receipt_doc.get("overall_scientific_verdict"),
+                                },
+                                run_id=row["run_id"],
+                                path_id=row["path_id"],
+                                task_id=row["task_id"],
+                                job_id=job_id,
+                                actor=self.actor,
+                                origin="BACKEND",
+                            )
+                            all_prepared.append(prepared_sci_receipt)
             else:
                 runner_hashes = {}
 

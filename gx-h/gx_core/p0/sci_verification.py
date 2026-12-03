@@ -34,6 +34,118 @@ from . import consumption_gate
 
 RECEIPT_SCHEMA = "gx.sci_verification_receipt/1"
 
+# Observable telemetry counters for offline fast-path & benchmark audits
+_SETTLE_VERIFICATION_STATS: dict[str, int] = {
+    "fast_path_skips": 0,
+    "verified_jobs": 0,
+    "coordinate_files_scanned": 0,
+    "schema_docs_checked": 0,
+}
+
+
+def get_settle_verification_stats() -> dict[str, int]:
+    return dict(_SETTLE_VERIFICATION_STATS)
+
+
+def reset_settle_verification_stats() -> None:
+    for k in _SETTLE_VERIFICATION_STATS:
+        _SETTLE_VERIFICATION_STATS[k] = 0
+
+
+_NON_STRUCTURAL_ARCHIVE_CAPABILITIES: frozenset[str] = frozenset({
+    "arxiv-search", "arxiv-fetch", "pubmed-search", "pubmed-fetch",
+    "europepmc-search", "europepmc-fetch", "literature-search", "literature-fetch",
+    "literature-archive", "social-workflow-search", "yeast-enzyme-evidence",
+    "yeast-enzyme-lookup", "yeast-enzyme-index", "yeast-enzyme-mcp",
+    "yeast-enzyme-uniprot", "text-archive", "document-archive",
+})
+
+_NON_STRUCTURAL_ARTIFACT_KINDS: frozenset[str] = frozenset({
+    "literature_record", "literature_attachment", "paper_attachment",
+    "article_attachment", "document_archive", "text_archive", "citation_bundle",
+    "search_results", "web_extract", "markdown_report", "plain_text",
+})
+
+_GOVERNED_SCIENTIFIC_KINDS: frozenset[str] = frozenset({
+    "gx_candidate_cohort", "candidate_cohort", "gx_target_spec",
+    "gx_evaluation_criteria", "mmcif_structure", "pdb_structure",
+    "predicted_structure", "refolded_complex", "designed_structure",
+    "consensus_verdict", "interface_metrics", "stage1_qc",
+})
+
+
+def should_run_scientific_verification(
+    capability: str,
+    admission: Mapping[str, Any] | None,
+    raw_outputs: Sequence[Mapping[str, Any]] | None,
+    documents_out: Mapping[str, tuple[str, Any]] | None,
+) -> bool:
+    """Contract-driven fast-path classifier executed BEFORE reading any staged coordinate or schema.
+
+    - Literature, text, citation, search, or attachment archive jobs settle on the fast path
+      with 0 coordinate reads, 0 structure schema scans, and 0 model calls — even if an article
+      carries an attached .pdb/.cif file or its path/text mentions a target or plugin name.
+    - Governed structural / sequence-design / evaluation jobs run full 3-layer verification.
+    """
+    cap_base = str(capability or "").strip().split("@")[0].lower()
+    if cap_base in _NON_STRUCTURAL_ARCHIVE_CAPABILITIES:
+        _SETTLE_VERIFICATION_STATS["fast_path_skips"] += 1
+        return False
+
+    # Check declared output port roles / artifact kinds from producer contract
+    out_kinds: set[str] = set()
+    has_non_archive_struct = False
+    for item in raw_outputs or ():
+        if not isinstance(item, Mapping):
+            continue
+        kind = str(item.get("artifact_kind") or item.get("kind") or "").strip().lower()
+        role = str(item.get("output_role") or item.get("role") or "").strip().lower()
+        if kind:
+            out_kinds.add(kind)
+        if kind in _NON_STRUCTURAL_ARTIFACT_KINDS or role in ("literature_attachment", "text_archive", "attachment"):
+            continue
+        if kind in _GOVERNED_SCIENTIFIC_KINDS:
+            has_non_archive_struct = True
+        name = str(item.get("name") or "").lower()
+        if name.endswith(("boltz-parse-verification.json", "candidate-cohort.json", "consensus-verdict.json", "stage1-qc.json")):
+            has_non_archive_struct = True
+        if name.endswith((".cif", ".mmcif", ".pdb")) and kind not in _NON_STRUCTURAL_ARTIFACT_KINDS:
+            has_non_archive_struct = True
+
+    for doc_name, entry in (documents_out or {}).items():
+        kind = str(entry[0] if isinstance(entry, tuple) and entry else "").strip().lower()
+        doc = entry[1] if isinstance(entry, tuple) and len(entry) > 1 else None
+        if kind:
+            out_kinds.add(kind)
+        if kind in _NON_STRUCTURAL_ARTIFACT_KINDS:
+            continue
+        if kind in _GOVERNED_SCIENTIFIC_KINDS:
+            has_non_archive_struct = True
+        if isinstance(doc, Mapping):
+            sch = str(doc.get("schema") or "")
+            if sch.startswith(("gx.candidate_cohort/", "gx.target_spec/", "gx.evaluation_criteria/", "gx.boltz_parse_verification/")):
+                has_non_archive_struct = True
+        if str(doc_name).lower().endswith(("boltz-parse-verification", "candidate-cohort", "consensus-verdict", "stage1-qc")):
+            has_non_archive_struct = True
+
+    if has_non_archive_struct:
+        return True
+
+    # If admission inputs explicitly declare a governed target_spec / evaluation_criteria and
+    # outputs are not pure non-structural archive kinds, verify.
+    if out_kinds and out_kinds <= _NON_STRUCTURAL_ARTIFACT_KINDS:
+        _SETTLE_VERIFICATION_STATS["fast_path_skips"] += 1
+        return False
+    adm_inputs = (admission or {}).get("inputs") if isinstance(admission, Mapping) else ()
+    if any(
+        isinstance(inp, Mapping) and str(inp.get("role") or "").lower() in ("target_spec", "evaluation_criteria", "parent_cohort")
+        for inp in (adm_inputs or ())
+    ) and not (out_kinds and out_kinds <= _NON_STRUCTURAL_ARTIFACT_KINDS):
+        return True
+
+    _SETTLE_VERIFICATION_STATS["fast_path_skips"] += 1
+    return False
+
 
 @lru_cache(maxsize=2)
 def _load_science_io_schema() -> dict[str, Any]:
@@ -142,12 +254,21 @@ def _extract_target_intent(target_spec: Mapping[str, Any] | None) -> dict[str, A
             locked_receptors[ch] = seq
     hotspots = list(target_spec.get("hotspot_residues") or target_spec.get("hotspots") or ())
     dc = target_spec.get("design_constraints") if isinstance(target_spec.get("design_constraints"), Mapping) else {}
+    endpoint_a = None
+    endpoint_b = None
+    if isinstance(dc, Mapping):
+        ce = dc.get("closure_endpoints") if isinstance(dc.get("closure_endpoints"), Mapping) else {}
+        endpoint_a = dc.get("endpoint_a") or ce.get("endpoint_a") or ce.get("a")
+        endpoint_b = dc.get("endpoint_b") or ce.get("endpoint_b") or ce.get("b")
     return {
         "target_id": target_spec.get("target_id"),
         "locked_receptors": locked_receptors,
         "hotspots": hotspots,
         "chemistry": dc.get("chemistry") if isinstance(dc, Mapping) else None,
         "declared_chiralities": dc.get("declared_chiralities") if isinstance(dc, Mapping) else None,
+        "endpoint_a": endpoint_a,
+        "endpoint_b": endpoint_b,
+        "fixed_receptor_required": bool(locked_receptors),
     }
 
 
@@ -198,18 +319,33 @@ def _collect_layer2_model_actual_read(
         "af3_sampling": None,
         "msa_actual_read": None,
     }
-    # 1. Boltz@5 parse preflight
+    # 1. Boltz@5 parse preflight (`boltz-parse-verification.json`)
     for name, (fpath, sha) in staged_files.items():
         if name.endswith("boltz-parse-verification.json"):
-            doc = _safe_load_json_file(fpath)
-            if doc:
+            doc = staged_docs.get(name) or _safe_load_json_file(fpath)
+            if isinstance(doc, Mapping):
+                pgc = doc.get("parse_graph_confirmed")
+                if pgc is None:
+                    pgc = doc.get("verified", doc.get("ok"))
+                parsed_chains = doc.get("parsed_chains")
+                parsed_bonds = doc.get("parsed_bonds")
+                explicit_bonds = doc.get("expected_bonds", doc.get("explicit_bonds"))
+                issues = list(doc.get("issues") or ())
                 layer2["boltz_preflight"] = {
                     "file": name,
                     "sha256": sha,
-                    "verified": doc.get("verified", doc.get("ok")),
+                    "parse_graph_confirmed": bool(pgc) if pgc is not None else None,
+                    "verified": bool(pgc) if pgc is not None else None,
+                    "parser_pin_matched": doc.get("parser_pin_matched"),
+                    "same_sequence_entity_collision": doc.get("same_sequence_entity_collision"),
+                    "parsed_chains": parsed_chains,
+                    "parsed_bonds": parsed_bonds,
+                    "expected_chains": doc.get("expected_chains"),
+                    "expected_bonds": explicit_bonds,
+                    "explicit_bonds": explicit_bonds,
                     "proxy_substitutions": doc.get("proxy_substitutions"),
                     "cyclic_period": doc.get("cyclic_period"),
-                    "explicit_bonds": doc.get("explicit_bonds"),
+                    "issues": issues,
                 }
         elif name.endswith(("inference.json", "search.json")):
             doc = _safe_load_json_file(fpath)
@@ -420,6 +556,9 @@ def verify_staged_job_outputs(
                 if not res["valid"]:
                     all_schema_errors.extend(f"{name}: {e}" for e in res["errors"])
 
+    _SETTLE_VERIFICATION_STATS["verified_jobs"] += 1
+    _SETTLE_VERIFICATION_STATS["schema_docs_checked"] += len(schema_checks)
+
     schema_validation = {
         "valid": len(all_schema_errors) == 0,
         "checked_count": len(schema_checks),
@@ -476,7 +615,17 @@ def verify_staged_job_outputs(
     min_hs = criteria_intent["min_hotspot_hits"]
     chain_mapping = cohort_doc.get("chain_mapping") if isinstance(cohort_doc, Mapping) else None
 
+    boltz_preflight = layer2.get("boltz_preflight") if isinstance(layer2.get("boltz_preflight"), Mapping) else None
+    boltz_preflight_failed = bool(
+        boltz_preflight is not None
+        and (
+            boltz_preflight.get("parse_graph_confirmed") is False
+            or boltz_preflight.get("same_sequence_entity_collision") is True
+        )
+    )
+
     for out_name, fpath, sha in struct_outputs:
+        _SETTLE_VERIFICATION_STATS["coordinate_files_scanned"] += 1
         try:
             parsed = sm.parse_structure_file(fpath)
         except Exception as exc:
@@ -486,6 +635,35 @@ def verify_staged_job_outputs(
                 "parse_ok": False,
                 "error": str(exc),
             })
+            member_id = Path(out_name).stem
+            for purpose in (consumption_gate.PURPOSE_GENERAL, consumption_gate.PURPOSE_BACKBONE):
+                eligibility_rows.append({
+                    "member_id": str(member_id),
+                    "structure_sha256": sha,
+                    "output_name": out_name,
+                    "downstream_purpose": purpose,
+                    "eligibility_status": "INELIGIBLE_UNASSESSED",
+                    "reason": f"structure_parse_failed({exc})",
+                })
+            continue
+
+        if not parsed.chains:
+            struct_reports.append({
+                "output_name": out_name,
+                "sha256": sha,
+                "parse_ok": False,
+                "error": "empty_structure_zero_atoms",
+            })
+            member_id = Path(out_name).stem
+            for purpose in (consumption_gate.PURPOSE_GENERAL, consumption_gate.PURPOSE_BACKBONE):
+                eligibility_rows.append({
+                    "member_id": str(member_id),
+                    "structure_sha256": sha,
+                    "output_name": out_name,
+                    "downstream_purpose": purpose,
+                    "eligibility_status": "INELIGIBLE_REJECTED",
+                    "reason": "empty_structure_zero_atoms",
+                })
             continue
 
         matched_cand = cand_by_sha.get(sha)
@@ -551,10 +729,21 @@ def verify_staged_job_outputs(
             total_chiral_inversions += chiral_inv
 
             cand_chem = (matched_cand.get("chemistry") if isinstance(matched_cand, Mapping) else None) or chemistry
+            if isinstance(cand_chem, Mapping):
+                cand_chem = cand_chem.get("kind") or cand_chem.get("chemistry") or chemistry
+            cand_ce = (
+                matched_cand.get("closure_endpoints")
+                if isinstance(matched_cand, Mapping) and isinstance(matched_cand.get("closure_endpoints"), Mapping)
+                else {}
+            )
+            ep_a = cand_ce.get("endpoint_a") or cand_ce.get("a") or target_intent.get("endpoint_a")
+            ep_b = cand_ce.get("endpoint_b") or cand_ce.get("b") or target_intent.get("endpoint_b")
             closure_rep = sm.check_specified_closure(
                 parsed,
                 lig_id,
                 chemistry=str(cand_chem),
+                endpoint_a=ep_a,
+                endpoint_b=ep_b,
                 bond_range_angstrom=bond_range,
                 require_struct_conn=False,  # Record actual conn count faithfully without hiding bond_length
             )
@@ -614,7 +803,7 @@ def verify_staged_job_outputs(
         )
 
         # Determine eligibility for general_downstream and backbone_downstream
-        if chiral_inv > 0 or rec_mutations > 0 or proxy_subs > 0 or chem_proxy_fail:
+        if chiral_inv > 0 or rec_mutations > 0 or proxy_subs > 0 or chem_proxy_fail or boltz_preflight_failed:
             reasons = []
             if chiral_inv > 0:
                 reasons.append(f"chiral_volume_sign_inversion({chiral_inv}/{chirality_rep['evaluated_centers'] if chirality_rep else '?'})")
@@ -622,6 +811,10 @@ def verify_staged_job_outputs(
                 reasons.append(f"chemical_identity_or_proxy_contradiction(proxy_subs={proxy_subs})")
             if rec_mutations > 0:
                 reasons.append(f"locked_receptor_mutated({rec_mutations})")
+            if boltz_preflight_failed:
+                reasons.append(
+                    f"boltz_parse_graph_unconfirmed(issues={(boltz_preflight or {}).get('issues')})"
+                )
             reason_str = "; ".join(reasons)
             gen_status = "INELIGIBLE_CONTRADICTED"
             bb_status = "INELIGIBLE_CONTRADICTED"
@@ -658,28 +851,81 @@ def verify_staged_job_outputs(
                 "reason": reason_str,
             })
 
-    # Also check MPNN / sequence-design cohorts that have no structure outputs for receptor mutations!
-    if not struct_outputs and isinstance(cohort_doc, Mapping) and target_intent["locked_receptors"]:
+    # Also check MPNN / sequence-design cohorts that have no structure outputs for receptor mutations
+    # (including legacy MPNN@1 slash-delimited `seqA/seqB` format, even when schema_valid == False!).
+    if not struct_outputs and isinstance(cohort_doc, Mapping):
+        cohort_file_sha = staged_files["candidate-cohort.json"][1] if "candidate-cohort.json" in staged_files else None
+        model_id_meta = (
+            (cohort_doc.get("produced_by") or {}).get("model_identity")
+            if isinstance(cohort_doc.get("produced_by"), Mapping)
+            else {}
+        )
+        designed_chains_str = str((model_id_meta or {}).get("designed_chains") or "")
+        declared_chain_order = [c.strip() for c in designed_chains_str.split(",") if c.strip()]
+        ts_entity_order = [
+            str(e.get("chain") or "").strip()
+            for e in (target_spec_doc.get("entities") or ())
+            if isinstance(e, Mapping) and str(e.get("chain") or "").strip()
+        ] if isinstance(target_spec_doc, Mapping) else []
+
         for idx, cand in enumerate(cand_list):
             member_id = str(cand.get("member_id") or cand.get("candidate_id") or f"cand-{idx:03d}")
             verdicts = cand.get("verdicts") if isinstance(cand.get("verdicts"), Mapping) else {}
             plugin_overall = str(verdicts.get("overall_verdict") or "").upper()
-            # Check if candidate mutated any locked receptor chain in sequence_by_chain or chain_sequences
-            seq_map = cand.get("chain_sequences") or cand.get("sequences_by_chain") or {}
+            # 1) Explicit chain sequence map (`chain_sequences` / `sequences_by_chain`)
+            seq_map: dict[str, str] = {}
+            raw_seq_map = cand.get("chain_sequences") or cand.get("sequences_by_chain")
+            if isinstance(raw_seq_map, Mapping):
+                for k, v in raw_seq_map.items():
+                    if isinstance(v, str) and v.strip():
+                        seq_map[str(k).strip()] = v.strip().upper()
+
+            # 2) Legacy MPNN@1 slash-delimited sequence (`seqA/seqB`) parsing
+            raw_seq = str(cand.get("sequence") or "").strip().upper()
+            if "/" in raw_seq and target_intent["locked_receptors"]:
+                parts = [p.strip() for p in raw_seq.split("/") if p.strip()]
+                # Match by declared chain order if lengths match; otherwise match by exact chain order or length
+                mapped_from_slash: dict[str, str] = {}
+                for chain_order in (declared_chain_order, sorted(declared_chain_order), ts_entity_order, sorted(target_intent["locked_receptors"])):
+                    if chain_order and len(chain_order) == len(parts):
+                        for ch_name, seg in zip(chain_order, parts):
+                            mapped_from_slash.setdefault(ch_name, seg)
+                        break
+                if not mapped_from_slash:
+                    # Fallback: align any slash segment whose length matches a locked receptor chain
+                    used_parts: set[int] = set()
+                    for rec_ch_id, ref_seq in sorted(target_intent["locked_receptors"].items()):
+                        for pi, seg in enumerate(parts):
+                            if pi not in used_parts and len(seg) == len(ref_seq):
+                                mapped_from_slash[rec_ch_id] = seg
+                                used_parts.add(pi)
+                                break
+                    # If still unmatched and locked receptor is chain A (first chain), check parts[0]
+                    if not mapped_from_slash and parts:
+                        first_rec = sorted(target_intent["locked_receptors"])[0]
+                        mapped_from_slash[first_rec] = parts[0]
+                for k, v in mapped_from_slash.items():
+                    seq_map.setdefault(k, v)
+
             mut_count = 0
-            if isinstance(seq_map, Mapping):
+            mutated_chains: list[str] = []
+            if target_intent["locked_receptors"] and seq_map:
                 for rec_ch_id, ref_seq in target_intent["locked_receptors"].items():
                     obs_seq = seq_map.get(rec_ch_id)
                     if isinstance(obs_seq, str) and obs_seq:
                         diffs = sum(1 for a, b in zip(ref_seq, obs_seq) if a != b) + abs(len(ref_seq) - len(obs_seq))
-                        mut_count += diffs
+                        if diffs > 0:
+                            mut_count += diffs
+                            mutated_chains.append(f"{rec_ch_id}:{diffs}/{len(ref_seq)}")
+
+            s_sha = (
+                (cand.get("structure") or {}).get("sha256")
+                or (cand.get("evaluation_lineage") or {}).get("input_structure_sha256")
+                or cohort_file_sha
+                or hashlib.sha256(f"{job_id}:{member_id}".encode()).hexdigest()
+            )
             if mut_count > 0:
                 total_receptor_mutations += mut_count
-                s_sha = (
-                    (cand.get("structure") or {}).get("sha256")
-                    or (cand.get("evaluation_lineage") or {}).get("input_structure_sha256")
-                    or hashlib.sha256(f"{job_id}:{member_id}".encode()).hexdigest()
-                )
                 for purpose in (consumption_gate.PURPOSE_GENERAL, consumption_gate.PURPOSE_BACKBONE):
                     eligibility_rows.append({
                         "member_id": member_id,
@@ -687,14 +933,9 @@ def verify_staged_job_outputs(
                         "output_name": "candidate-cohort.json",
                         "downstream_purpose": purpose,
                         "eligibility_status": "INELIGIBLE_CONTRADICTED",
-                        "reason": f"locked_receptor_mutated({mut_count})",
+                        "reason": f"locked_receptor_mutated({mut_count}; {', '.join(mutated_chains)})",
                     })
-            elif plugin_overall in ("REJECTED", "CONTRADICTED", "INSUFFICIENT_EVIDENCE"):
-                s_sha = (
-                    (cand.get("structure") or {}).get("sha256")
-                    or (cand.get("evaluation_lineage") or {}).get("input_structure_sha256")
-                    or hashlib.sha256(f"{job_id}:{member_id}".encode()).hexdigest()
-                )
+            elif plugin_overall in ("REJECTED", "CONTRADICTED", "INSUFFICIENT_EVIDENCE", "UNASSESSED"):
                 status = (
                     "INELIGIBLE_CONTRADICTED" if plugin_overall == "CONTRADICTED"
                     else ("INELIGIBLE_REJECTED" if plugin_overall == "REJECTED" else "INELIGIBLE_UNASSESSED")
@@ -707,6 +948,26 @@ def verify_staged_job_outputs(
                         "downstream_purpose": purpose,
                         "eligibility_status": status,
                         "reason": f"plugin_verdict={plugin_overall}",
+                    })
+            elif not schema_validation["valid"]:
+                for purpose in (consumption_gate.PURPOSE_GENERAL, consumption_gate.PURPOSE_BACKBONE):
+                    eligibility_rows.append({
+                        "member_id": member_id,
+                        "structure_sha256": s_sha,
+                        "output_name": "candidate-cohort.json",
+                        "downstream_purpose": purpose,
+                        "eligibility_status": "INELIGIBLE_UNASSESSED",
+                        "reason": f"schema_validation_failed({'; '.join(schema_validation['errors'][:3])})",
+                    })
+            else:
+                for purpose in (consumption_gate.PURPOSE_GENERAL, consumption_gate.PURPOSE_BACKBONE):
+                    eligibility_rows.append({
+                        "member_id": member_id,
+                        "structure_sha256": s_sha,
+                        "output_name": "candidate-cohort.json",
+                        "downstream_purpose": purpose,
+                        "eligibility_status": "ELIGIBLE",
+                        "reason": "verified_sequence_cohort_eligible",
                     })
 
     # Overall scientific verdict for the receipt

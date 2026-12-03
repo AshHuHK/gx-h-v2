@@ -198,18 +198,44 @@ def validate_node(conn, run_id, spec, *, node_ids=(), limits=None, pending_bindi
                 exc.details.setdefault("parameter", name)
                 exc.details.setdefault("parameter_defaults", dict(method.get("parameter_defaults") or {}))
                 raise
-    declared_roles = manifest.input_roles(method)
-    if len(declared_roles) == len(spec["inputs"]):
-        _forbid_derived_on_prediction_ports(conn, run_id, capability, method, declared_roles, spec["inputs"], producers)
+    # Preflight and formal binding share the exact actual consumed ports (argv_template order or provider.bind mapping).
+    ordered_roles = manifest.ordered_input_roles(method)
+    bound_roles: list[str] = []
+    bound_refs: list[str] = []
+    if provider and provider.bind and not any(ref in producers for ref in spec["inputs"]):
+        try:
+            actual_bindings, _ = bind_inputs(
+                conn, run_id, capability, view, spec["inputs"], parameters, writable=False, module_binding=local
+            )
+            if isinstance(actual_bindings, dict) and actual_bindings:
+                # Preserve argv_template ordering first, followed by any extra bound keys
+                seen_r = set()
+                for r in ordered_roles:
+                    if r in actual_bindings:
+                        bound_roles.append(r)
+                        bound_refs.append(actual_bindings[r])
+                        seen_r.add(r)
+                for r, ref in actual_bindings.items():
+                    if r not in seen_r:
+                        bound_roles.append(r)
+                        bound_refs.append(ref)
+        except ScopeDenied as error:
+            if error.details.get("reason") != "binding_needs_materialization":
+                raise
+    if not bound_roles and len(ordered_roles) >= len(spec["inputs"]):
+        bound_roles = list(ordered_roles[:len(spec["inputs"])])
+        bound_refs = list(spec["inputs"])
+    if bound_roles:
+        _forbid_derived_on_prediction_ports(conn, run_id, capability, method, bound_roles, bound_refs, producers)
         from . import prerequisites
-        prerequisites.validate_port_contracts(conn, run_id, capability, method, declared_roles, spec["inputs"], producers)
+        prerequisites.validate_port_contracts(conn, run_id, capability, method, bound_roles, bound_refs, producers)
     domains = input_domain.declarations(method["method_card"].get("applicable_domain"), method.get("applicable_domain"))
     if domains:
         if not (provider and provider.bind):
             bindings = dict(zip(_roles(method, len(spec["inputs"])), spec["inputs"], strict=True))
             available = {role: ref for role, ref in bindings.items() if ref not in producers}
             input_domain.require(domains, available, input_domain.InputFacts(assets, run_id), resolved=len(available) == len(bindings))
-        elif not any(ref in producers for ref in spec["inputs"]):
+        elif not any(ref in producers for ref in spec["inputs"]) and not bound_roles:
             try:
                 bind_inputs(conn, run_id, capability, view, spec["inputs"], parameters, writable=False, module_binding=local)
             except ScopeDenied as error:

@@ -583,6 +583,13 @@ def prepare_shorthand(
                     t_item = _mut()["adopt_governing_versions"][idx]
                     t_item.pop(sha_key, None)
 
+    # 6) Ordinary PI inquiries default to asynchronous (blocking=False) when omitted.
+    pi_questions = body.get("pi_questions")
+    if isinstance(pi_questions, list):
+        for idx, item in enumerate(pi_questions):
+            if isinstance(item, dict) and "blocking" not in item:
+                _mut()["pi_questions"][idx]["blocking"] = False
+
     return edited if edited is not None else body
 
 

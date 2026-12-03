@@ -679,7 +679,10 @@ def _run_wakes(conn, rid, prior, events):
             continue
         if prior["survey_cursor"] is not None and row["kind"] in catalog_survey.UPDATES:
             return True
-        if (row["kind"] in {"research.join.ready", research_dialogue.FEEDBACK, research_dialogue.ANSWER, "v6.intent.changed", "research.capabilities.changed", "v62.module.wake", "v62.module.invalidated", "v621.material.assigned", "v625.prerequisite.missing", "v625.prerequisite.blocked", "v625.module.needs_guidance"} or _operator_evidence(conn, rid, row)
+        if (row["kind"] in {"research.join.ready", research_dialogue.FEEDBACK, research_dialogue.ANSWER, "research.capabilities.changed", "v62.module.wake", "v62.module.invalidated", "v621.material.assigned", "v625.prerequisite.missing", "v625.prerequisite.blocked", "v625.module.needs_guidance"} or _operator_evidence(conn, rid, row)
+                or (row["kind"] == "v6.intent.changed" and (
+                    "affected_scopes" not in payload or "run" in (payload.get("affected_scopes") or ())
+                ))
                 or row["kind"] == "v6.decision.superseded" and payload.get("scope") == "run"
                 or row["kind"] == "v62.round.settled" and payload.get("reconsider")
                 or row["kind"] == "v62.claim.reassessed" and payload.get("critical_counterevidence")
@@ -702,14 +705,19 @@ def _open(conn, rid):
 def _ready_task_stale_for_pi(conn, run_id, task):
     if task["status"] != "READY":
         return False
-    return (
-        conn.execute(
-            "SELECT 1 FROM events WHERE run_id=? AND event_id>? "
-            "AND kind IN ('research.pi.feedback','research.pi.answered','v6.intent.changed','v625.module.needs_guidance') LIMIT 1",
-            (run_id, task["event_cursor"]),
-        ).fetchone()
-        is not None
-    )
+    rows = conn.execute(
+        "SELECT kind, payload_json FROM events WHERE run_id=? AND event_id>? "
+        "AND kind IN ('research.pi.feedback','research.pi.answered','v6.intent.changed','v625.module.needs_guidance') "
+        "ORDER BY event_id",
+        (run_id, task["event_cursor"]),
+    ).fetchall()
+    for row in rows:
+        if row["kind"] != "v6.intent.changed":
+            return True
+        payload = store.loads(row, "payload_json")
+        if "affected_scopes" not in payload or task["scope"] in (payload.get("affected_scopes") or ()):
+            return True
+    return False
 
 
 def _latest(conn, rid):
@@ -1453,6 +1461,213 @@ def cancel_decision(conn, rid, tid, *, reason):
     )
 
 
+def _cap_overlap(caps, changed):
+    for cap in caps:
+        if not isinstance(cap, str) or not cap:
+            continue
+        fam = cap.partition("@")[0]
+        if cap in changed or fam in changed:
+            return True
+        for ch in changed:
+            if "@" not in cap and ch.partition("@")[0] == cap:
+                return True
+    return False
+
+
+def _local_condition_scopes(edit, modules_by_branch, modules_by_id, known_branches):
+    raw_targets = []
+    for val in (edit.get("new_value"), edit.get("old_value")):
+        if isinstance(val, dict):
+            for key in ("scope", "branch_id", "branch", "module_instance_id", "target_scope", "target_branch"):
+                v = val.get(key)
+                if isinstance(v, str) and v.strip():
+                    raw_targets.append(v.strip())
+            for key in ("scopes", "branches", "target_branches", "target_scopes"):
+                vs = val.get(key)
+                if isinstance(vs, list):
+                    raw_targets.extend(x.strip() for x in vs if isinstance(x, str) and x.strip())
+    item_id = str(edit.get("item_id") or "")
+    if item_id.startswith("branch:"):
+        seg = item_id.split(":", 2)[1]
+        if seg:
+            raw_targets.append("branch:" + seg)
+    elif item_id.startswith("module:"):
+        seg = item_id.split(":", 2)[1]
+        if seg:
+            raw_targets.append("module:" + seg)
+    elif ":" in item_id:
+        prefix = item_id.split(":", 1)[0]
+        if prefix in known_branches or prefix in modules_by_branch:
+            raw_targets.append(prefix)
+        elif prefix in modules_by_id:
+            raw_targets.append("module:" + prefix)
+
+    scopes = set()
+    for target in raw_targets:
+        if target == "run":
+            scopes.add("run")
+            continue
+        if target.startswith("module:"):
+            mid = target.removeprefix("module:")
+            scopes.add("module:" + mid)
+            mod = modules_by_id.get(mid)
+            if mod and mod["branch_id"]:
+                scopes.add("branch:" + mod["branch_id"])
+            continue
+        bid = target.removeprefix("branch:")
+        if bid in modules_by_id:
+            scopes.add("module:" + bid)
+            mod = modules_by_id[bid]
+            if mod["branch_id"]:
+                scopes.add("branch:" + mod["branch_id"])
+            continue
+        scopes.add("branch:" + bid)
+        for mod in modules_by_branch.get(bid, ()):
+            scopes.add(mod["scope"])
+    return scopes
+
+
+def _impacted_open_tasks(conn, rid, edits, open_tasks):
+    """Determine which open decision tasks and scopes are actually impacted by PI Intent edits."""
+    from . import intent
+
+    modules = conn.execute(
+        "SELECT module_instance_id, scope, branch_id, budget_ref, grant_json FROM v62_modules "
+        "WHERE run_id=? AND status='OPEN'",
+        (rid,),
+    ).fetchall()
+    modules_by_scope = {m["scope"]: m for m in modules}
+    modules_by_id = {m["module_instance_id"]: m for m in modules}
+    modules_by_branch = {}
+    for m in modules:
+        modules_by_branch.setdefault(m["branch_id"], []).append(m)
+
+    branches = {
+        b["branch_id"]: store.loads(b, "spec_json", {})
+        for b in conn.execute("SELECT branch_id, spec_json FROM v6_branches WHERE run_id=? AND status='OPEN'", (rid,))
+    }
+    branch_caps = {}
+    for nrow in conn.execute(
+        "SELECT branch_id, spec_json FROM v6_nodes WHERE run_id=? AND status NOT IN ('CANCELLED')", (rid,)
+    ):
+        spec = store.loads(nrow, "spec_json", {})
+        cap = spec.get("capability") if isinstance(spec, dict) else None
+        if isinstance(cap, str) and cap:
+            branch_caps.setdefault(nrow["branch_id"], set()).add(cap)
+
+    impacted_ids = set()
+    affected_scopes = set()
+    all_task_ids = {t["task_id"] for t in open_tasks}
+
+    for edit in edits:
+        kind = edit["item_type"]
+        if kind == "soft_preference":
+            continue
+        if kind in {"objective", "goal_withdrawal"} or edit["item_id"] == "objective":
+            impacted_ids.update(all_task_ids)
+            affected_scopes.add("run")
+            affected_scopes.update(t["scope"] for t in open_tasks)
+            continue
+
+        dep_tasks = {
+            r[0]
+            for r in conn.execute(
+                "SELECT object_id FROM p0_intent_dependencies WHERE run_id=? AND object_type='task' AND item_id=?",
+                (rid, edit["item_id"]),
+            )
+        }
+
+        if kind in intent.BAN_TYPES:
+            before = set((edit.get("old_value") or {}).get("forbidden_capabilities", ()))
+            after = set((edit.get("new_value") or {}).get("forbidden_capabilities", ()))
+            changed_caps = before ^ after
+            if not changed_caps:
+                continue
+            affected_scopes.add("run")
+            for t in open_tasks:
+                scope = t["scope"]
+                if scope == "run" or t["task_id"] in dep_tasks:
+                    impacted_ids.add(t["task_id"])
+                    affected_scopes.add(scope)
+                elif scope in modules_by_scope:
+                    mod = modules_by_scope[scope]
+                    grant = store.loads(mod, "grant_json", {})
+                    caps = set(grant.get("capabilities") or ())
+                    opts = grant.get("method_options")
+                    if isinstance(opts, dict):
+                        caps.update(opts.keys())
+                    elif isinstance(opts, list):
+                        caps.update(opts)
+                    caps.update(branch_caps.get(mod["branch_id"], ()))
+                    if _cap_overlap(caps, changed_caps):
+                        impacted_ids.add(t["task_id"])
+                        affected_scopes.add(scope)
+                elif scope.startswith("branch:"):
+                    bid = scope.removeprefix("branch:")
+                    caps = set(branch_caps.get(bid, ()))
+                    bspec = branches.get(bid) or {}
+                    mf = bspec.get("method_family")
+                    if isinstance(mf, str) and mf:
+                        caps.add(mf)
+                    if _cap_overlap(caps, changed_caps):
+                        impacted_ids.add(t["task_id"])
+                        affected_scopes.add(scope)
+            continue
+
+        if kind == "resource_limit":
+            old_val, new_val = edit.get("old_value"), edit.get("new_value")
+            changed_resources = {
+                v["resource"] for v in (old_val, new_val) if isinstance(v, dict) and v.get("resource")
+            }
+            if not changed_resources:
+                continue
+            affected_scopes.add("run")
+            for t in open_tasks:
+                scope = t["scope"]
+                if scope == "run" or t["task_id"] in dep_tasks:
+                    impacted_ids.add(t["task_id"])
+                    affected_scopes.add(scope)
+                elif scope in modules_by_scope:
+                    mod = modules_by_scope[scope]
+                    m_limits = budgets.state(conn, mod["budget_ref"])["limits"]
+                    has_wait = conn.execute(
+                        "SELECT 1 FROM v6_node_waits w JOIN v6_nodes n USING(node_id) "
+                        "WHERE n.run_id=? AND n.branch_id=? AND json_extract(w.wait_json,'$.code')='BUDGET_EXCEEDED' LIMIT 1",
+                        (rid, mod["branch_id"]),
+                    ).fetchone() is not None
+                    if has_wait or any(m_limits.get(res, 0) > 0 for res in changed_resources):
+                        impacted_ids.add(t["task_id"])
+                        affected_scopes.add(scope)
+                elif scope.startswith("branch:"):
+                    bid = scope.removeprefix("branch:")
+                    b_limits = (branches.get(bid) or {}).get("budget_limits") or {}
+                    has_wait = conn.execute(
+                        "SELECT 1 FROM v6_node_waits w JOIN v6_nodes n USING(node_id) "
+                        "WHERE n.run_id=? AND n.branch_id=? AND json_extract(w.wait_json,'$.code')='BUDGET_EXCEEDED' LIMIT 1",
+                        (rid, bid),
+                    ).fetchone() is not None
+                    if has_wait or any(b_limits.get(res, 0) > 0 for res in changed_resources):
+                        impacted_ids.add(t["task_id"])
+                        affected_scopes.add(scope)
+            continue
+
+        # Local condition edits (evaluation_spec, data_source, optimization_target, priority, quantitative_commitment)
+        local_scopes = _local_condition_scopes(edit, modules_by_branch, modules_by_id, set(branches))
+        if local_scopes or dep_tasks:
+            affected_scopes.update(local_scopes)
+            for t in open_tasks:
+                if t["scope"] in local_scopes or t["task_id"] in dep_tasks:
+                    impacted_ids.add(t["task_id"])
+                    affected_scopes.add(t["scope"])
+        else:
+            affected_scopes.add("run")
+            for t in open_tasks:
+                if t["scope"] == "run":
+                    impacted_ids.add(t["task_id"])
+
+    return [t for t in open_tasks if t["task_id"] in impacted_ids], sorted(affected_scopes)
+
+
 def impact(conn, rid, edits, *, commit):
     """Fence the previous brief and unaccepted delegations in the PI's Intent transaction."""
     goal = conn.execute("SELECT * FROM v6_goals WHERE run_id=?", (rid,)).fetchone()
@@ -1487,15 +1702,17 @@ def impact(conn, rid, edits, *, commit):
         }
         for n in nodes
     ]
-    open_tasks = conn.execute(
-        "SELECT t.task_id FROM v6_decision_tasks d JOIN tasks t USING(task_id) "
+    all_open_tasks = conn.execute(
+        "SELECT t.task_id, d.scope, t.status FROM v6_decision_tasks d JOIN tasks t USING(task_id) "
         "WHERE d.run_id=? AND t.status NOT IN ('CANCELLED','ACCEPTED') ORDER BY t.task_id",
         (rid,),
     ).fetchall()
+    open_tasks, affected_scopes = _impacted_open_tasks(conn, rid, edits, all_open_tasks)
     report.extend(
         {
             "object_type": "task",
             "object_id": t["task_id"],
+            "scope": t["scope"],
             "action": "interrupt",
             "consequence": "The previous Scientific Lead brief will be superseded.",
         }
@@ -1525,7 +1742,10 @@ def impact(conn, rid, edits, *, commit):
         subject_id=rid,
         actor="operator",
         evidence_level="EXECUTION_OBSERVED",
-        payload={"items": [{"item_id": e["item_id"], "version": e["new_version"]} for e in edits]},
+        payload={
+            "items": [{"item_id": e["item_id"], "version": e["new_version"]} for e in edits],
+            "affected_scopes": affected_scopes,
+        },
     )
     return report
 

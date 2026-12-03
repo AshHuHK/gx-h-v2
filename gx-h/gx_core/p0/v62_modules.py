@@ -297,6 +297,14 @@ def _brief(conn, row, nodes, proofs):
         else None
     )
     predecessor_handoff = grant.get("predecessor_handoff") or snapshot.get("predecessor_handoff")
+    from . import intent as p0_intent
+    live_intent = dict(snapshot["intent"]) if isinstance(snapshot.get("intent"), dict) else {}
+    for item_id, item in p0_intent.active_items(conn, row["run_id"]).items():
+        live_intent[item_id] = {
+            "item_type": item["item_type"],
+            "version": item["version"],
+            "value": item["value"],
+        }
     brief_dict = {
         **({"harness_policy": marker} if modern else {}),
         **({"subscribed_topics": subscriptions} if subscriptions else {}),
@@ -316,7 +324,7 @@ def _brief(conn, row, nodes, proofs):
         "module_version": row["module_version"],
         "goal_version": row["goal_version"],
         "head": v6_decisions.head(conn, row["run_id"]),
-        "intent": snapshot["intent"],
+        "intent": live_intent,
         "module_instructions": snapshot["instructions"],
         "expected_delivery": row["expected_delivery"],
         "allowed_tools": grant["tools"],
@@ -456,10 +464,25 @@ def _material_handoff(conn, module, task):
     ).fetchone()
 
 
+def _intent_refresh_handoff(conn, module, task):
+    """Find a local PI intent refresh that interrupted this module's task under the same Goal."""
+    if not task or task["status"] != "CANCELLED":
+        return None
+    return conn.execute(
+        """SELECT stop.event_id FROM events stop
+           WHERE stop.subject_kind='task' AND stop.subject_id=? AND stop.run_id=?
+             AND stop.kind='task.transition' AND stop.new_state='CANCELLED'
+             AND stop.reason='Formal Intent superseded the decision brief' AND stop.actor=?
+           ORDER BY stop.event_id DESC LIMIT 1""",
+        (task["task_id"], module["run_id"], v6_goal.ACTOR),
+    ).fetchone()
+
+
 def worker_slot_exhausted(conn, module, task):
     from . import v62_budget
     return (v62_budget.remaining(conn, module["budget_ref"]).get("worker_tasks", 0) < 1
-            and not _material_handoff(conn, module, task))
+            and not _material_handoff(conn, module, task)
+            and not _intent_refresh_handoff(conn, module, task))
 
 
 def _new_task(tx, row, *, previous=None, verified_nodes=None, proofs=()):
@@ -517,7 +540,7 @@ def _new_task(tx, row, *, previous=None, verified_nodes=None, proofs=()):
         row["budget_ref"],
         seat_spec=seat_spec,
     )
-    handoff = _material_handoff(tx, row, current)
+    handoff = _material_handoff(tx, row, current) or _intent_refresh_handoff(tx, row, current)
     if handoff:
         store.append_event(tx, run_id=rid, kind="v62.module.worker_task_continued", actor=OWNER,
                            subject_kind="task", subject_id=tid, payload={"previous_task_id": previous,

@@ -135,7 +135,12 @@ def _contract_profile(method: dict[str, Any], role: str) -> dict[str, Any]:
     expects_structure = any(tok in lower for tok in ("mmcif", ".cif", "pdb", "structure", "coordinate"))
     expects_sequence = any(tok in lower for tok in ("fasta", "a3m", "sequence"))
     expects_literature = any(tok in lower for tok in ("literature", "citation", "paper", "article", "webpage", "url", "social"))
-    strict_json_only = expects_json and not expects_structure and not expects_sequence
+    expects_text_source = (
+        role.lower() in ("source", "text", "document", "passage", "manuscript", "paper", "article", "literature", "notes")
+        or any(tok in lower for tok in ("text/plain", "text/markdown", "text source", "plain text", "markdown"))
+        or expects_literature
+    ) and not expects_structure
+    strict_json_only = expects_json and not expects_structure and not expects_sequence and not expects_text_source
     is_prediction_port = (
         role in ("prediction", "model_prediction", "predicted_structure", "prediction_evidence")
         or role_info.get("requires_nature") == "model_prediction"
@@ -149,6 +154,7 @@ def _contract_profile(method: dict[str, Any], role: str) -> dict[str, Any]:
         "expects_structure": expects_structure,
         "expects_sequence": expects_sequence,
         "expects_literature": expects_literature,
+        "expects_text_source": expects_text_source,
         "is_prediction_port": is_prediction_port,
         "family": (method.get("method_card") or {}).get("family") or "",
     }
@@ -174,6 +180,37 @@ def validate_port_contracts(
         ext = Path(filename).suffix.lower()
         media = (meta.get("media_type") or "").partition(";")[0].strip().lower()
 
+        if profile["expects_structure"] and not profile["expects_text_source"] and not profile["expects_sequence"] and not profile["expects_json"]:
+            kind_l = (meta.get("kind") or "").lower()
+            fname_l = filename.lower()
+            is_struct_ext = fname_l.endswith((".cif", ".mmcif", ".pdb", ".ent", ".cif.gz", ".mmcif.gz", ".pdb.gz"))
+            is_struct_media = any(tok in media for tok in ("mmcif", "pdb", "cif"))
+            if kind_l in _LITERATURE_KINDS or (not is_struct_ext and not is_struct_media):
+                raw_head = b""
+                try:
+                    raw_head = assets.read_bytes(ref, expected_sha256=meta["sha256"])[:4096]
+                except Exception:
+                    raw_head = b""
+                head_txt = raw_head.decode("utf-8", errors="ignore")
+                has_coord_markers = (
+                    "_atom_site." in head_txt
+                    or head_txt.lstrip().startswith("data_")
+                    or any(line.startswith(("ATOM  ", "HETATM", "HEADER", "CRYST1", "MODEL ")) for line in head_txt.splitlines()[:40])
+                )
+                if not has_coord_markers:
+                    raise SchemaInvalid(
+                        f"{capability} port {profile['input_port']} expects structure coordinates (mmCIF/PDB), "
+                        f"but {ref} ({filename or kind_l}, {media or ext or 'non-structure'}) is not a coordinate file.",
+                        details={
+                            "reason": "input_contract_mismatch",
+                            "capability": capability,
+                            "role": role,
+                            "input_port": profile["input_port"],
+                            "input_index": idx,
+                            "artifact_ref": ref,
+                            "expected_contract": profile["accepts"],
+                        },
+                    )
         if profile["strict_json_only"]:
             is_json_meta = media == "application/json" or media.endswith("+json") or ext == ".json"
             raw = assets.read_bytes(ref, expected_sha256=meta["sha256"])

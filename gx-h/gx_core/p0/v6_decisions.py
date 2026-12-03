@@ -513,6 +513,15 @@ def prepare(conn, *, run_id, task_id, lease_id, thread_id, turn_id, call_id, dec
                          if task["scope"] == "run" else deepcopy(wire_body))
             harness_policy.inferable_fields(wire_body)
         issues = [] if updated else None
+        if isinstance(decision, dict) and isinstance(decision.get("pi_questions"), list):
+            if any(isinstance(q, dict) and "blocking" not in q for q in decision["pi_questions"]):
+                decision = {
+                    **decision,
+                    "pi_questions": [
+                        ({**q, "blocking": False} if isinstance(q, dict) and "blocking" not in q else q)
+                        for q in decision["pi_questions"]
+                    ],
+                }
         try:
             v6_graph._shape(decision, wire_body, budget_issues=issues)
         except SchemaInvalid as exc:

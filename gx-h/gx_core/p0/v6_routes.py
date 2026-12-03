@@ -72,12 +72,22 @@ def with_operations(body, *, reinterpretation=False):
                             "For a previously cited original, provide a passage-specific reinterpretation. "
                             "The reopened route remains exploratory.")
             changes = ("segment_id", "original_claim", "revised_claim", "original_method", "revised_method")
+            optional_row = {
+                "table_row": TEXT,
+                "row_ref": TEXT,
+                "correction_kind": {"type": "string", "enum": ["unit", "denominator", "unit_and_denominator", "row_reading", "method"]},
+                "original_unit": TEXT,
+                "revised_unit": TEXT,
+                "original_denominator": TEXT,
+                "revised_denominator": TEXT,
+            }
             fields["reinterpretation"] = {
                 "type": "object", "additionalProperties": False, "required": list(changes),
-                "description": ("Identify the exact gx_read_source paragraph or table cell, what you first "
-                                "concluded and now conclude, and what changes in the analysis or comparison. "
-                                "GX infers source_ref when the operation cites one source."),
-                "properties": {"source_ref": TEXT, **{name: TEXT for name in changes}},
+                "description": ("Identify the exact gx_read_source paragraph or table cell/row, what you first "
+                                "concluded and now conclude, and what changes in the analysis or comparison "
+                                "(or point to a specific table row with a unit/denominator correction to reopen "
+                                "under the same method). GX infers source_ref when the operation cites one source."),
+                "properties": {"source_ref": TEXT, **{name: TEXT for name in changes}, **optional_row},
             }
         variants.append({"type": "object", "description": description, "additionalProperties": False,
                          "required": ["op", "intent", *required],
@@ -148,22 +158,53 @@ def _same_source_change(conn, rid, route, spec, previous_identities):
     passage = v62_sources.located_passage(conn, rid, ref, change["segment_id"])
 
     def normalized(name):
-        return " ".join(change[name].split()).casefold().rstrip(" .!?。！？")
+        return " ".join(str(change[name]).split()).casefold().rstrip(" .!?。！？")
+
+    def opt_norm(name):
+        val = change.get(name)
+        return " ".join(str(val).split()).casefold().rstrip(" .!?。！？") if isinstance(val, str) and val.strip() else ""
 
     claims = [normalized(name) for name in ("original_claim", "revised_claim")]
     if claims[0] == claims[1]:
         raise SchemaInvalid("Describe how the prior claim changes on this passage")
     methods = [normalized(name) for name in ("original_method", "revised_method")]
-    if methods[0] == methods[1]:
+
+    row_pointer = opt_norm("table_row") or opt_norm("row_ref")
+    corr_kind = opt_norm("correction_kind")
+    unit_pair = [opt_norm("original_unit"), opt_norm("revised_unit")]
+    denom_pair = [opt_norm("original_denominator"), opt_norm("revised_denominator")]
+    unit_changed = bool((unit_pair[0] or unit_pair[1]) and unit_pair[0] != unit_pair[1])
+    denom_changed = bool((denom_pair[0] or denom_pair[1]) and denom_pair[0] != denom_pair[1])
+    is_tabular_unit_or_denom_correction = bool(
+        corr_kind in ("unit", "denominator", "unit_and_denominator", "row_reading")
+        or unit_changed
+        or denom_changed
+        or (row_pointer and any(tok in (claims[0] + " " + claims[1]) for tok in ("unit", "denominator", "单位", "分母", "/", "nm", "um", "μm", "mm", "%", "kcal", "kj")))
+    )
+    if methods[0] == methods[1] and not is_tabular_unit_or_denom_correction:
         raise SchemaInvalid("Identify the change in method, comparison or interpretation of the measurement")
-    key = ids.sha256_of_obj([passage["source_sha256"], passage["segment_id"], passage["text_sha256"], claims, methods])
+
+    key_parts = [passage["source_sha256"], passage["segment_id"], passage["text_sha256"], claims, methods]
+    if row_pointer or corr_kind or unit_changed or denom_changed:
+        key_parts.extend([row_pointer, corr_kind, unit_pair, denom_pair])
+    key = ids.sha256_of_obj(key_parts)
     earlier = conn.execute("""SELECT json_extract(payload_json,'$.decision_ref') FROM events
         WHERE run_id=? AND subject_kind='research_intent' AND subject_id=? AND kind='v6.route.revised'
           AND json_extract(payload_json,'$.reopen_basis.change_key')=? LIMIT 1""", (rid, route["intent"], key)).fetchone()
     if earlier:
         raise SchemaInvalid("This route already reopened on that passage, claim revision and methodological change",
                             details={"prior_reopen_decision": earlier[0]})
-    return {**change, **passage, "kind": "same_source_reinterpretation", "status": "exploratory", "change_key": key}
+    result = {**change, **passage, "kind": "same_source_reinterpretation", "status": "exploratory", "change_key": key}
+    if is_tabular_unit_or_denom_correction and methods[0] == methods[1]:
+        result["same_method_correction"] = True
+        result["prior_interpretation"] = {
+            "claim": change["original_claim"],
+            "method": change["original_method"],
+            **({"unit": change["original_unit"]} if "original_unit" in change else {}),
+            **({"denominator": change["original_denominator"]} if "original_denominator" in change else {}),
+            **({"table_row": change.get("table_row") or change.get("row_ref")} if row_pointer else {}),
+        }
+    return result
 
 
 def _new_basis(conn, request, route, spec):

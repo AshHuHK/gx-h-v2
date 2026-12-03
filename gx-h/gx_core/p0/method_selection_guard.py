@@ -40,6 +40,24 @@ _BINDER_TERMS = (
     "表面结合",
 )
 
+_LINEAR_CONTROL_TERMS = (
+    "linear control",
+    "linear peptide",
+    "linear binder",
+    "linear_control",
+    "linear_peptide",
+    "linear_binder",
+    "non-cyclic",
+    "noncyclic",
+    "acyclic",
+    "线性对照",
+    "线性肽",
+    "线性结合",
+    "线性基线",
+    "非环",
+    "开环对照",
+)
+
 _SCAFFOLD_AROUND_MOTIF_TERMS = (
     "motif scaffold",
     "motif-scaffold",
@@ -125,16 +143,18 @@ def assess_node_selection(
     question: str = "",
     branch_hypothesis: str = "",
     target_spec_doc: dict[str, Any] | None = None,
+    input_roles: list[str] | tuple[str, ...] = (),
     installed_cards: list[dict[str, Any]] | tuple[dict[str, Any], ...] = (),
     authorized_caps: set[str] | None = None,
 ) -> dict[str, Any]:
     """Evaluate one `add_node` selection into `match`, `conflict`, or `uncertain`.
 
     Rules:
+    - Applicability is judged from THIS node's own input roles, bound ports, TargetSpec,
+      node question, and committed product — NEVER from parent branch hypothesis keyword bleed
+      (e.g., when parent branch says '比较环肽与线性对照', a valid linear control node is allowed).
     - Missing `produces`/`acts_on` -> `uncertain` (allowed without ceremony).
-    - Explicit product contradiction (e.g. a motif-scaffolding generator producing a protein
-      scaffold around a positive conditioning motif invoked for cyclic-peptide binder design
-      against a fixed receptor with forbidden sites) -> `conflict`.
+    - Explicit product contradiction -> `conflict`.
     """
     produces = card_meta.get("produces") if isinstance(card_meta, dict) else None
     acts_on = card_meta.get("acts_on") if isinstance(card_meta, dict) else None
@@ -145,9 +165,8 @@ def assess_node_selection(
             "reason": "Card has no fine-grained produces/acts_on classification; authorized exploration permitted.",
         }
 
+    # Judge by THIS node's own question & bound inputs (not parent branch prose bleed!).
     q_fold = catalog_taxonomy.fold_term(question)
-    h_fold = catalog_taxonomy.fold_term(branch_hypothesis)
-    combined_text = f"{q_fold} {h_fold}".strip()
 
     ts_constraints = (target_spec_doc or {}).get("design_constraints") if isinstance(target_spec_doc, dict) else None
     ts_constraints = ts_constraints if isinstance(ts_constraints, dict) else {}
@@ -167,13 +186,18 @@ def assess_node_selection(
     )
 
     node_wants_scaffold_around_motif = any(t in q_fold for t in _SCAFFOLD_AROUND_MOTIF_TERMS)
-    text_wants_cyclic = any(t in combined_text for t in _CYCLIC_TERMS)
-    ts_wants_cyclic = (
+    node_wants_linear_control = (
+        any(t in q_fold for t in _LINEAR_CONTROL_TERMS)
+        or ts_chemistry == "linear"
+        or ts_cyclization == "linear"
+    )
+    text_wants_cyclic = (not node_wants_linear_control) and any(t in q_fold for t in _CYCLIC_TERMS)
+    ts_wants_cyclic = (not node_wants_linear_control) and (
         any(k in ts_chemistry for k in ("cyclic", "macrocycle", "head_to_tail", "disulfide", "lactam"))
         or any(k in ts_cyclization for k in ("head_to_tail", "disulfide", "lactam", "cyclic", "macrocycle", "thioether"))
     )
     node_wants_cyclic_binder = (text_wants_cyclic or ts_wants_cyclic) and (
-        any(t in combined_text for t in _BINDER_TERMS) or has_fixed_target or has_forbidden_sites or ts_wants_cyclic
+        any(t in q_fold for t in _BINDER_TERMS) or has_fixed_target or has_forbidden_sites or ts_wants_cyclic
     )
 
     entity_type = produces.get("entity_type")
@@ -188,7 +212,7 @@ def assess_node_selection(
                 "produces": produces,
                 "acts_on": acts_on,
             }
-        if node_wants_cyclic_binder or (has_fixed_target and has_forbidden_sites and not node_wants_scaffold_around_motif):
+        if node_wants_cyclic_binder or (has_fixed_target and has_forbidden_sites and not node_wants_scaffold_around_motif and not node_wants_linear_control):
             alts = _suggest_alternatives(
                 installed_cards,
                 desired_entity_type="cyclic_peptide_binder",
@@ -222,7 +246,7 @@ def assess_node_selection(
         }
 
     # Explicit conflict check 2: linear-only de novo binder generator declaring strict_cyclic_conflict
-    if produces.get("strict_cyclic_conflict") is True and (ts_wants_cyclic or (text_wants_cyclic and not node_wants_scaffold_around_motif)):
+    if produces.get("strict_cyclic_conflict") is True and not node_wants_linear_control and (ts_wants_cyclic or (text_wants_cyclic and not node_wants_scaffold_around_motif)):
         alts = _suggest_alternatives(
             installed_cards,
             desired_entity_type="cyclic_peptide_binder",

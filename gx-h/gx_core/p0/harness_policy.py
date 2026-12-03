@@ -35,4 +35,18 @@ def inferable_fields(decision_body):
         elif kind == "open_intent":
             variant["properties"]["intent"] = dict(variant["properties"]["intent"],
                                                    description="New local: label. Optional when this is the only operation.")
+    pi_q = decision_body.get("properties", {}).get("pi_questions")
+    if isinstance(pi_q, dict) and isinstance(pi_q.get("items"), dict):
+        req = pi_q["items"].get("required")
+        if isinstance(req, list) and "blocking" in req:
+            req.remove("blocking")
+        props = pi_q["items"].get("properties")
+        if isinstance(props, dict) and isinstance(props.get("blocking"), dict):
+            props["blocking"] = dict(
+                props["blocking"],
+                description=(
+                    "Optional; defaults to false (asynchronous/non-blocking) for ordinary PI inquiries. "
+                    "Set true only when work strictly blocks on the PI answer."
+                ),
+            )
     return decision_body

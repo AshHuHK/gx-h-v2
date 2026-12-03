@@ -86,7 +86,7 @@ def ask(conn, rid, task, root, receipt, items):
             raise ScopeDenied("A PI question must concern an authorized open branch")
         question = item["question"].strip()
         choices = item.get("choices", [])
-        blocking = item["blocking"]
+        blocking = bool(item.get("blocking", False))
         version = task["goal_version"]
         key = "piq_" + ids.sha256_of_obj([rid, version, scope, receipt["decision_ref"], question])[:32]
         prior = next((q for q in questions(conn, rid, version) if q["status"] == "OPEN" and

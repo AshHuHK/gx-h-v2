@@ -556,39 +556,99 @@ def set_publication(claim, *, proposed_level, proposal_ref):
                         "direction": direction, "claim_revision_id": claim["claim_revision_id"]}
 
 
-def _module_report_counterevidence(conn, run_id, refs):
-    """Collect counterevidence source refs from cited module report receipts in SQLite."""
-    found = []
+def _module_report_counterevidence(conn, run_id, refs, *, visible_refs=None, report_cache=None):
+    """Project counterevidence from published module report full findings (not empty receipt_json)."""
+    from . import v62_reports
+    found_refs = []
+    records = []
     if not refs:
-        return found
+        return found_refs, records
+    unique_refs = list(dict.fromkeys(r for r in refs if isinstance(r, str) and r))
+    if not unique_refs:
+        return found_refs, records
     rows = conn.execute(
-        "SELECT report_ref, receipt_json FROM v62_module_reports WHERE run_id=? "
-        "AND report_ref IN (SELECT value FROM json_each(?))",
-        (run_id, ids.canonical_json(list(dict.fromkeys(refs)))),
+        """SELECT r.report_ref, r.module_instance_id, r.receipt_json, m.scope, m.goal_version
+           FROM v62_module_reports r
+           LEFT JOIN v62_modules m ON m.run_id=r.run_id AND m.module_instance_id=r.module_instance_id
+           WHERE r.run_id=? AND r.report_ref IN (SELECT value FROM json_each(?))""",
+        (run_id, ids.canonical_json(unique_refs)),
     ).fetchall()
+    if not rows:
+        return found_refs, records
+    assets = ArtifactService(conn)
     for row in rows:
-        try:
-            rec = json.loads(row["receipt_json"])
-        except Exception:
-            continue
-        counters = rec.get("counterevidence") or ()
-        if counters:
-            found.append(row["report_ref"])
-            for item in counters:
+        report_ref = row["report_ref"]
+        bundle = None
+        if report_cache is not None and report_ref in report_cache:
+            bundle = report_cache[report_ref]
+        else:
+            try:
+                bundle = assets.read_json(report_ref)
+            except Exception:
+                bundle = None
+            if report_cache is not None:
+                report_cache[report_ref] = bundle
+        projected = v62_reports.project_counterevidence(
+            bundle,
+            report_ref=report_ref,
+            scope=row["scope"],
+            visible_refs=visible_refs,
+            include_metadata=True,
+        ) if isinstance(bundle, dict) else []
+        if not projected:
+            # Backward-compatible fallback only for synthetic receipts lacking a bundle artifact.
+            try:
+                rec = json.loads(row["receipt_json"])
+            except Exception:
+                rec = {}
+            for item in rec.get("counterevidence") or ():
                 if isinstance(item, dict):
-                    for sref in item.get("source_refs") or ():
-                        if isinstance(sref, str) and sref:
-                            found.append(sref)
-    return found
+                    raw_srefs = [s for s in (item.get("source_refs") or ()) if isinstance(s, str) and s]
+                    if visible_refs is not None:
+                        shown = [s for s in raw_srefs if s in visible_refs]
+                        redacted = len(raw_srefs) - len(shown)
+                    else:
+                        shown, redacted = raw_srefs, 0
+                    projected.append({
+                        "report_ref": report_ref,
+                        "module_instance_id": row["module_instance_id"],
+                        "text": item.get("text") or "",
+                        "source_refs": shown,
+                        **({"evidence_status": item["evidence_status"]} if "evidence_status" in item else {}),
+                        "visibility_scope": {"scope": row["scope"], "redacted_out_of_scope_refs": redacted},
+                    })
+        if projected:
+            if visible_refs is None or report_ref in visible_refs:
+                found_refs.append(report_ref)
+            for item in projected:
+                records.append(item)
+                for sref in item.get("source_refs") or ():
+                    found_refs.append(sref)
+    return list(dict.fromkeys(found_refs)), records
 
 
-def _collect_claim_chain(conn, run_id, claim_obj, *, sources=None, seen=None):
+def _dedup_counterevidence_records(records):
+    seen = set()
+    out = []
+    for rec in records or ():
+        key = ids.sha256_of_obj(rec)
+        if key not in seen:
+            seen.add(key)
+            out.append(rec)
+    return out
+
+
+def _collect_claim_chain(conn, run_id, claim_obj, *, sources=None, seen=None, visible_refs=None, report_cache=None):
     """Walk a staged draft or adopted revision and its previous_claim_ref chain for audit lineage."""
     seen = set() if seen is None else seen
     evidence = []
     counter = []
+    counter_records = []
+    hyp_ids = set()
     if not isinstance(claim_obj, dict):
-        return evidence, counter
+        return evidence, counter, counter_records, hyp_ids
+    if isinstance(claim_obj.get("hypothesis_id"), str) and claim_obj["hypothesis_id"]:
+        hyp_ids.add(claim_obj["hypothesis_id"])
     for ref in claim_obj.get("evidence_refs") or ():
         if isinstance(ref, str) and ref:
             evidence.append(ref)
@@ -603,6 +663,9 @@ def _collect_claim_chain(conn, run_id, claim_obj, *, sources=None, seen=None):
     for ref in claim_obj.get("inherited_counterevidence_refs") or ():
         if isinstance(ref, str) and ref:
             counter.append(ref)
+    for rec in claim_obj.get("inherited_counterevidence") or ():
+        if isinstance(rec, dict):
+            counter_records.append(rec)
     for block in (claim_obj.get("publication"), claim_obj.get("maturity")):
         if isinstance(block, dict):
             for ref in block.get("opposing_refs") or ():
@@ -618,42 +681,86 @@ def _collect_claim_chain(conn, run_id, claim_obj, *, sources=None, seen=None):
         seen.add(prev_ref)
         prev = read_revision(conn, run_id, prev_ref)
         if prev:
-            p_ev, p_cnt = _collect_claim_chain(conn, run_id, prev, seen=seen)
+            p_ev, p_cnt, p_recs, p_hids = _collect_claim_chain(
+                conn, run_id, prev, seen=seen, visible_refs=visible_refs, report_cache=report_cache
+            )
             evidence.extend(p_ev)
             counter.extend(p_cnt)
-    counter.extend(_module_report_counterevidence(conn, run_id, evidence))
-    return list(dict.fromkeys(evidence)), list(dict.fromkeys(counter))
+            counter_records.extend(p_recs)
+            hyp_ids.update(p_hids)
+    mr_refs, mr_recs = _module_report_counterevidence(
+        conn, run_id, evidence, visible_refs=visible_refs, report_cache=report_cache
+    )
+    counter.extend(mr_refs)
+    counter_records.extend(mr_recs)
+    return (
+        list(dict.fromkeys(evidence)),
+        list(dict.fromkeys(counter)),
+        _dedup_counterevidence_records(counter_records),
+        hyp_ids,
+    )
 
 
-def collect_lineage(conn, run_id, task_id, lease_id, context_ref, decision, *, goal_version=None):
-    """Collect independent historical evidence/counterevidence lineage for adopted & adopting claims."""
+def collect_lineage(conn, run_id, task_id, lease_id, context_ref, decision, *,
+                    goal_version=None, include_goal_claims=None, visible_refs=None):
+    """Collect independent historical evidence/counterevidence lineage for claims.
+
+    For ordinary dispatches (include_goal_claims=False), process ONLY claims referenced in
+    this decision and their necessary previous_claim_ref predecessors.
+    For closeout (include_goal_claims=True), also merge goal-version adopted claims & published
+    module report counterevidence.
+    """
+    if include_goal_claims is None:
+        include_goal_claims = goal_version is not None
     cited = set(decision.get("evidence_refs") or ())
     requested = cited | {ref for op in decision.get("ops") or () for ref in op.get("claim_refs") or ()}
     drafts = _drafts(conn, run_id, task_id, lease_id, context_ref, requested) if requested else {}
     inherited_ev = []
     inherited_cnt = []
+    counter_records = []
     claim_refs = []
+    by_claim = {}
+    relevant_hyp_ids = set()
+    report_cache = {}
     seen_claims = set()
     for ref, draft in drafts.items():
         claim_refs.append(ref)
         seen_claims.add(ref)
         claim = {**draft["claim"], **draft.get("rendered_claim_fields", {})}
-        ev, cnt = _collect_claim_chain(conn, run_id, claim, sources=draft.get("sources"), seen=seen_claims)
+        ev, cnt, recs, hids = _collect_claim_chain(
+            conn, run_id, claim, sources=draft.get("sources"), seen=set(seen_claims),
+            visible_refs=visible_refs, report_cache=report_cache,
+        )
+        by_claim[ref] = {"evidence": ev, "counterevidence": cnt, "counterevidence_records": recs}
         inherited_ev.extend(ev)
         inherited_cnt.extend(cnt)
+        counter_records.extend(recs)
+        relevant_hyp_ids.update(hids)
     for ref in sorted(requested - set(drafts)):
         rev = read_revision(conn, run_id, ref)
         if rev:
             claim_refs.append(ref)
             seen_claims.add(ref)
-            ev, cnt = _collect_claim_chain(conn, run_id, rev, seen=seen_claims)
+            ev, cnt, recs, hids = _collect_claim_chain(
+                conn, run_id, rev, seen=set(seen_claims), visible_refs=visible_refs, report_cache=report_cache,
+            )
+            by_claim[ref] = {"evidence": ev, "counterevidence": cnt, "counterevidence_records": recs}
             inherited_ev.extend(ev)
             inherited_cnt.extend(cnt)
+            counter_records.extend(recs)
+            relevant_hyp_ids.update(hids)
+    # Also project counterevidence from directly cited module reports even if no claim wraps them.
+    direct_mr_refs, direct_mr_recs = _module_report_counterevidence(
+        conn, run_id, sorted(cited), visible_refs=visible_refs, report_cache=report_cache
+    )
+    inherited_cnt.extend(direct_mr_refs)
+    counter_records.extend(direct_mr_recs)
+
     covered = list(dict.fromkeys([*inherited_ev, *inherited_cnt]))
-    # Also include lineage of claims already adopted under the same Goal version for process-lineage dedup.
-    if goal_version is not None:
+    # Only scan full goal_version claims during closeout (never on ordinary dispatches!).
+    if include_goal_claims and goal_version is not None:
         rows = conn.execute(
-            """SELECT r.document_json FROM hypotheses h
+            """SELECT h.hypothesis_id, r.document_json FROM hypotheses h
                JOIN hypothesis_revisions r ON h.hypothesis_id=r.hypothesis_id AND h.head_revision=r.revision
                LEFT JOIN v6_decisions d ON d.run_id=h.run_id AND d.decision_ref=json_extract(r.document_json,'$.decision_id')
                LEFT JOIN v6_decision_tasks t ON t.task_id=d.task_id AND t.run_id=h.run_id
@@ -662,22 +769,210 @@ def collect_lineage(conn, run_id, task_id, lease_id, context_ref, decision, *, g
             (run_id, SCHEMA, goal_version),
         ).fetchall()
         for row in rows:
+            relevant_hyp_ids.add(row["hypothesis_id"])
             try:
-                rev = json.loads(row[0])
+                rev = json.loads(row["document_json"])
             except Exception:
                 continue
-            ev, cnt = _collect_claim_chain(conn, run_id, rev, seen=set())
+            ev, cnt, recs, hids = _collect_claim_chain(
+                conn, run_id, rev, seen=set(), visible_refs=visible_refs, report_cache=report_cache,
+            )
             covered.extend(ev)
             covered.extend(cnt)
+            inherited_cnt.extend(cnt)
+            counter_records.extend(recs)
+            relevant_hyp_ids.update(hids)
     return {
         "claim_refs": list(dict.fromkeys(claim_refs)),
         "inherited_evidence_refs": list(dict.fromkeys(inherited_ev)),
         "inherited_counterevidence_refs": list(dict.fromkeys(inherited_cnt)),
+        "counterevidence_records": _dedup_counterevidence_records(counter_records),
         "covered_evidence_refs": list(dict.fromkeys(covered)),
+        "by_claim": by_claim,
+        "relevant_hypothesis_ids": sorted(relevant_hyp_ids),
     }
 
 
-def adopt(conn, run_id, task_id, lease_id, context_ref, decision_ref, decision):
+def _snapshot_hypotheses(conn, run_id, *, goal_version=None, hypothesis_ids=None):
+    """Fast indexed snapshot of hypothesis head revisions."""
+    if hypothesis_ids is not None:
+        ids_list = sorted(set(hypothesis_ids))
+        if not ids_list:
+            return {}
+        rows = conn.execute(
+            "SELECT hypothesis_id, head_revision FROM hypotheses "
+            "WHERE run_id=? AND hypothesis_id IN (SELECT value FROM json_each(?))",
+            (run_id, ids.canonical_json(ids_list)),
+        ).fetchall()
+        return {r["hypothesis_id"]: int(r["head_revision"]) for r in rows}
+    rows = conn.execute(
+        """SELECT h.hypothesis_id, h.head_revision FROM hypotheses h
+           JOIN hypothesis_revisions r ON h.hypothesis_id=r.hypothesis_id AND h.head_revision=r.revision
+           LEFT JOIN v6_decisions d ON d.run_id=h.run_id AND d.decision_ref=json_extract(r.document_json,'$.decision_id')
+           LEFT JOIN v6_decision_tasks t ON t.task_id=d.task_id AND t.run_id=h.run_id
+           WHERE h.run_id=? AND json_extract(r.document_json,'$.schema')=?
+             AND (? IS NULL OR t.goal_version IS NULL OR t.goal_version=?)""",
+        (run_id, SCHEMA, goal_version, goal_version),
+    ).fetchall()
+    return {r["hypothesis_id"]: int(r["head_revision"]) for r in rows}
+
+
+def _snapshot_reports(conn, run_id, *, goal_version=None, report_refs=None):
+    """Fast indexed snapshot of published module reports."""
+    if report_refs is not None:
+        refs_list = sorted(set(report_refs))
+        if not refs_list:
+            return {}
+        rows = conn.execute(
+            "SELECT report_ref, module_instance_id, request_sha256 FROM v62_module_reports "
+            "WHERE run_id=? AND report_ref IN (SELECT value FROM json_each(?))",
+            (run_id, ids.canonical_json(refs_list)),
+        ).fetchall()
+        return {r["report_ref"]: (r["module_instance_id"], r["request_sha256"]) for r in rows}
+    rows = conn.execute(
+        """SELECT r.report_ref, r.module_instance_id, r.request_sha256
+           FROM v62_module_reports r
+           LEFT JOIN v62_modules m ON m.run_id=r.run_id AND m.module_instance_id=r.module_instance_id
+           WHERE r.run_id=? AND (? IS NULL OR m.goal_version IS NULL OR m.goal_version=?)""",
+        (run_id, goal_version, goal_version),
+    ).fetchall()
+    return {r["report_ref"]: (r["module_instance_id"], r["request_sha256"]) for r in rows}
+
+
+def prepare_lineage(conn, run_id, task_id, lease_id, context_ref, decision, *,
+                    goal_version=None, closing=False, visible_refs=None):
+    """Precompute claim/counterevidence lineage and its consistency pin inside a read SAVEPOINT."""
+    sp = "v6_claim_lineage_snap"
+    conn.execute(f"SAVEPOINT {sp}")
+    try:
+        lineage = collect_lineage(
+            conn, run_id, task_id, lease_id, context_ref, decision,
+            goal_version=goal_version if closing else None,
+            include_goal_claims=bool(closing),
+            visible_refs=visible_refs,
+        )
+        cited_reports = [
+            r for r in (
+                *decision.get("evidence_refs", ()),
+                *lineage["inherited_evidence_refs"],
+                *lineage["inherited_counterevidence_refs"],
+            )
+            if isinstance(r, str) and r
+        ]
+        if closing:
+            hyp_heads = _snapshot_hypotheses(conn, run_id, goal_version=goal_version)
+            reports = _snapshot_reports(conn, run_id, goal_version=goal_version)
+        else:
+            hyp_heads = _snapshot_hypotheses(conn, run_id, hypothesis_ids=lineage["relevant_hypothesis_ids"])
+            reports = _snapshot_reports(conn, run_id, report_refs=cited_reports)
+        snapshot = {
+            "closing": bool(closing),
+            "goal_version": goal_version,
+            "hypothesis_heads": hyp_heads,
+            "reports": reports,
+            "counterevidence_refs": set(lineage["inherited_counterevidence_refs"]),
+            "visible_refs": set(visible_refs) if visible_refs is not None else None,
+        }
+        return lineage, snapshot
+    finally:
+        conn.execute(f"RELEASE {sp}")
+
+
+def _revision_counterevidence_refs(conn, run_id, hypothesis_id, head_revision):
+    """Extract opposing/counterevidence refs from a single newly arrived hypothesis revision."""
+    row = conn.execute(
+        "SELECT document_json FROM hypothesis_revisions WHERE hypothesis_id=? AND revision=?",
+        (hypothesis_id, head_revision),
+    ).fetchone()
+    if not row:
+        return []
+    try:
+        doc = json.loads(row[0])
+    except Exception:
+        return []
+    found = []
+    for ref in doc.get("inherited_counterevidence_refs") or ():
+        if isinstance(ref, str) and ref:
+            found.append(ref)
+    for block in (doc.get("publication"), doc.get("maturity")):
+        if isinstance(block, dict):
+            for ref in block.get("opposing_refs") or ():
+                if isinstance(ref, str) and ref:
+                    found.append(ref)
+            if block.get("direction") in ("opposed", "mixed") or doc.get("level") == "contested":
+                if isinstance(doc.get("claim_ref"), str) and doc["claim_ref"]:
+                    found.append(doc["claim_ref"])
+    return list(dict.fromkeys(found))
+
+
+def check_lineage_freshness(conn, run_id, snapshot):
+    """Verify inside the short write transaction whether relevant claims/reports changed.
+
+    Returns:
+      - {"status": "fresh"} when nothing relevant changed (unrelated DB updates pass cleanly);
+      - {"status": "new_counterevidence", ...} when substantive new counterevidence arrived after prepare();
+      - {"status": "recompute", ...} when only auto-recomputable non-counterevidence lineage drifted.
+    """
+    if not snapshot:
+        return {"status": "fresh"}
+    closing = bool(snapshot.get("closing"))
+    goal_version = snapshot.get("goal_version")
+    old_hyps = snapshot.get("hypothesis_heads") or {}
+    old_reports = snapshot.get("reports") or {}
+    known_cnt = set(snapshot.get("counterevidence_refs") or ())
+    visible_refs = snapshot.get("visible_refs")
+
+    if closing:
+        cur_hyps = _snapshot_hypotheses(conn, run_id, goal_version=goal_version)
+        cur_reports = _snapshot_reports(conn, run_id, goal_version=goal_version)
+    else:
+        cur_hyps = _snapshot_hypotheses(conn, run_id, hypothesis_ids=list(old_hyps))
+        cur_reports = _snapshot_reports(conn, run_id, report_refs=list(old_reports))
+
+    if cur_hyps == old_hyps and cur_reports == old_reports:
+        return {"status": "fresh"}
+
+    # Inspect ONLY the delta (changed/new reports and changed/new hypotheses) for substantive counterevidence.
+    new_cnt_refs = []
+    new_cnt_reports = []
+    delta_reports = [ref for ref, meta in cur_reports.items() if old_reports.get(ref) != meta]
+    if delta_reports:
+        mr_refs, mr_recs = _module_report_counterevidence(
+            conn, run_id, delta_reports, visible_refs=None
+        )
+        if mr_recs:
+            for rec in mr_recs:
+                rref = rec.get("report_ref")
+                if rref and rref not in new_cnt_reports:
+                    new_cnt_reports.append(rref)
+            for ref in mr_refs:
+                if ref not in known_cnt:
+                    new_cnt_refs.append(ref)
+    delta_hyps = [(hid, rev) for hid, rev in cur_hyps.items() if old_hyps.get(hid) != rev]
+    for hid, rev in delta_hyps:
+        for ref in _revision_counterevidence_refs(conn, run_id, hid, rev):
+            if ref not in known_cnt:
+                new_cnt_refs.append(ref)
+
+    if new_cnt_refs or new_cnt_reports:
+        latest_ev = conn.execute(
+            "SELECT COALESCE(MAX(event_id), 0) FROM events WHERE run_id=?", (run_id,)
+        ).fetchone()[0]
+        return {
+            "status": "new_counterevidence",
+            "event_id": latest_ev,
+            "counterevidence_refs": list(dict.fromkeys(new_cnt_refs)),
+            "counterevidence_reports": list(dict.fromkeys(new_cnt_reports)),
+            "goal_version": goal_version,
+        }
+    return {
+        "status": "recompute",
+        "changed_hypotheses": [hid for hid, _ in delta_hyps],
+        "changed_reports": delta_reports,
+    }
+
+
+def adopt(conn, run_id, task_id, lease_id, context_ref, decision_ref, decision, *, precomputed_by_claim=None):
     """Called in the same CAS transaction as the accepted decision and outbox."""
     if not conn.in_transaction:
         raise RuntimeError('claim adoption requires the decision adoption transaction')
@@ -690,11 +985,16 @@ def adopt(conn, run_id, task_id, lease_id, context_ref, decision_ref, decision):
     for ref, draft in drafts.items():
         claim = {**draft['claim'], **draft.get('rendered_claim_fields', {})}
         previous = read_revision(conn, run_id, claim['previous_claim_ref']) if 'previous_claim_ref' in claim else None
-        # Automatically inherit the staged claim's complete historical evidence and counterevidence
-        # into dedicated audit lineage fields without mutating decision['evidence_refs'].
-        inherited_evidence, inherited_counterevidence = _collect_claim_chain(
-            conn, run_id, claim, sources=draft.get('sources')
-        )
+        # Reuse precomputed historical evidence/counterevidence when available so commit stays short.
+        if precomputed_by_claim and ref in precomputed_by_claim:
+            entry = precomputed_by_claim[ref]
+            inherited_evidence = list(entry.get("evidence") or ())
+            inherited_counterevidence = list(entry.get("counterevidence") or ())
+            inherited_counter_records = list(entry.get("counterevidence_records") or ())
+        else:
+            inherited_evidence, inherited_counterevidence, inherited_counter_records, _ = _collect_claim_chain(
+                conn, run_id, claim, sources=draft.get('sources')
+            )
         principal = draft['thread_id']
         # Adoption's caller verifies the current Goal, graph head, task, scope and lease before this call.
         now = clock.now_iso()
@@ -718,6 +1018,7 @@ def adopt(conn, run_id, task_id, lease_id, context_ref, decision_ref, decision):
                        criteria_sha256=ids.sha256_of_obj(claim['criteria']), source_records=draft['sources'],
                        inherited_evidence_refs=inherited_evidence,
                        inherited_counterevidence_refs=inherited_counterevidence,
+                       **({'inherited_counterevidence': inherited_counter_records} if inherited_counter_records else {}),
                        science=science, **claim)
         if 'evidence_grade_receipt' in draft:
             receipt['evidence_grade_receipt'] = draft['evidence_grade_receipt']

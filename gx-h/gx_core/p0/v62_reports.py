@@ -840,6 +840,55 @@ def _excerpt(text, limit=240):
     return text if len(raw) <= limit else raw[:limit - 3].decode("utf-8", errors="ignore") + "…"
 
 
+def project_counterevidence(bundle, *, report_ref=None, scope=None, visible_refs=None, include_metadata=False):
+    """Project counterevidence findings from a full published module report bundle.
+
+    Preserves original source_refs, evidence_status, and visibility scope while applying
+    existing endpoint/unverified text redaction rules.
+    """
+    if not isinstance(bundle, dict):
+        return []
+    pending_endpoints = (
+        bundle.get("schema") == "gx.v623.module_report_bundle.1"
+        and bool(bundle.get("verified_metrics"))
+    )
+    visible_set = set(visible_refs) if visible_refs is not None else None
+    projected = []
+    for finding in bundle.get("findings") or ():
+        if not isinstance(finding, dict) or finding.get("kind") != "counterevidence":
+            continue
+        raw_refs = [r for r in (finding.get("source_refs") or ()) if isinstance(r, str) and r]
+        text = ("A named measurement was flagged for review." if finding.get("metric_refs")
+                else _excerpt(finding.get("text") or ""))
+        if pending_endpoints and finding.get("evidence_status") == "UNVERIFIED":
+            text = "A qualitative note flags this source for review."
+        entry = {"text": text, "source_refs": list(raw_refs)}
+        if "evidence_status" in finding:
+            entry["evidence_status"] = finding["evidence_status"]
+        if include_metadata:
+            if visible_set is not None:
+                shown_refs = [r for r in raw_refs if r in visible_set]
+                redacted = len(raw_refs) - len(shown_refs)
+                entry["source_refs"] = shown_refs
+                entry["visibility_scope"] = {
+                    "scope": scope or bundle.get("scope"),
+                    "redacted_out_of_scope_refs": redacted,
+                }
+            else:
+                entry["visibility_scope"] = {
+                    "scope": scope or bundle.get("scope"),
+                    "redacted_out_of_scope_refs": 0,
+                }
+            if report_ref:
+                entry["report_ref"] = report_ref
+            if bundle.get("module_instance_id"):
+                entry["module_instance_id"] = bundle["module_instance_id"]
+            if finding.get("metric_refs"):
+                entry["has_metric_refs"] = True
+        projected.append(entry)
+    return projected
+
+
 def _index_entry(bundle, ref):
     # All released counterevidence and its original citation links remain discoverable by
     # the Lead, even when the native packet cannot fit one summary per report.
@@ -854,16 +903,9 @@ def _index_entry(bundle, ref):
         facts.update(commission=bundle["commission"], author_kind=bundle["author"]["kind"], status=bundle["status"])
         if bundle.get("query_records"):
             facts["query_records"] = bundle["query_records"]
-    counters = [{"text": ("A named measurement was flagged for review." if finding.get("metric_refs")
-                          else _excerpt(finding["text"])), "source_refs": finding["source_refs"],
-                 **({"evidence_status": finding["evidence_status"]} if "evidence_status" in finding else {})}
-                for finding in bundle["findings"] if finding.get("kind") == "counterevidence"]
     if bundle.get("schema") == "gx.v623.module_report_bundle.1":
         entry.update(endpoint_total=len(bundle["verified_metrics"]), pending_endpoints=bool(bundle["verified_metrics"]))
-    if entry.get("pending_endpoints"):
-        for counter in counters:
-            if counter.get("evidence_status") == "UNVERIFIED":
-                counter["text"] = "A qualitative note flags this source for review."
+    counters = project_counterevidence(bundle, report_ref=ref, include_metadata=False)
     if counters:
         entry["counterevidence"] = counters
     return entry

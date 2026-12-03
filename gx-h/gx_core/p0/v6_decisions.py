@@ -87,6 +87,9 @@ class Prepared:
     closeout_presentation_zh: bool = True
     formal_readings: tuple = ()
     formal_reading_audit: dict | None = None
+    claim_lineage: dict | None = None
+    claim_lineage_snapshot: dict | None = None
+    precomputed_read_process_refs: frozenset | None = None
 
 
 def authority(conn, *, run_id, task_id, lease_id, thread_id, turn_id):
@@ -777,8 +780,23 @@ def prepare(conn, *, run_id, task_id, lease_id, thread_id, turn_id, call_id, dec
     closeout_presentation_zh = True
     formal_readings = ()
     formal_reading_audit = None
-    if any(item["spec"]["op"] == "close_run" for item in ops):
-        from . import evidence_audit_closeout, report_language, upgrade_flags
+    is_closing = any(item["spec"]["op"] == "close_run" for item in ops)
+    from . import v6_claims
+    claim_lineage, claim_lineage_snapshot = v6_claims.prepare_lineage(
+        conn,
+        run_id,
+        task_id,
+        lease_id,
+        task["context_ref"],
+        decision,
+        goal_version=task["goal_version"],
+        closing=is_closing,
+        visible_refs=refs,
+    )
+    precomputed_read_process_refs = None
+    if is_closing:
+        from . import evidence_audit_closeout, report_language, upgrade_flags, v623_endpoint_use as _v623_use
+        precomputed_read_process_refs = frozenset(_v623_use.lead_read_sources(conn, task, root))
         pref = report_language.current(conn, run_id)
         if isinstance(pref, dict) and pref.get("language"):
             closeout_presentation_zh = pref["language"] == "zh"
@@ -809,7 +827,8 @@ def prepare(conn, *, run_id, task_id, lease_id, thread_id, turn_id, call_id, dec
                     comparison, selected, observed_prompt, quantity_progress, governing_adoptions,
                     pending_selections, env_notices, tuple(requested_named_slots),
                     tuple(resolved_routing_receipts), closeout_evidence_table, closeout_presentation_zh,
-                    formal_readings, formal_reading_audit)
+                    formal_readings, formal_reading_audit, claim_lineage, claim_lineage_snapshot,
+                    precomputed_read_process_refs)
 
 
 def _probe_node_environments(conn, run_id, ops, *, pending_bindings=None, visible_refs=()):
@@ -1295,15 +1314,34 @@ def commit(conn, plan):
                                              "field": "comparison_id", "brief_cursor": task["event_cursor"]})
         if decision_facts:
             decision_facts.update(rationale=decision["rationale"], evidence_refs=decision["evidence_refs"])
-        claim_lineage = v6_claims.collect_lineage(
-            conn, run_id, task_id, lease_id, request["context_ref"], decision,
-            goal_version=task["goal_version"],
-        )
+        if plan.claim_lineage is not None and plan.claim_lineage_snapshot is not None:
+            freshness = v6_claims.check_lineage_freshness(conn, run_id, plan.claim_lineage_snapshot)
+            if freshness["status"] == "new_counterevidence":
+                raise StaleRevision(
+                    "Substantive new counterevidence arrived after preparation; refresh and evaluate before adopting.",
+                    details={
+                        "reason": "new_counterevidence_arrived",
+                        "event_id": freshness.get("event_id"),
+                        "counterevidence_refs": freshness.get("counterevidence_refs", []),
+                        "counterevidence_reports": freshness.get("counterevidence_reports", []),
+                        "goal_version": freshness.get("goal_version", task["goal_version"]),
+                        "brief_cursor": task["event_cursor"],
+                    },
+                )
+            if freshness["status"] == "recompute":
+                raise GraphAdvanced(plan)
+            claim_lineage = plan.claim_lineage
+        else:
+            claim_lineage = v6_claims.collect_lineage(
+                conn, run_id, task_id, lease_id, request["context_ref"], decision,
+                goal_version=task["goal_version"] if close_context is not None else None,
+                include_goal_claims=close_context is not None,
+            )
         if plan.endpoint_inventory is not None:
             read_process_refs = (
-                v623_endpoint_use.lead_read_sources(conn, task, root)
-                if close_context is not None
-                else None
+                plan.precomputed_read_process_refs
+                if plan.precomputed_read_process_refs is not None
+                else (v623_endpoint_use.lead_read_sources(conn, task, root) if close_context is not None else None)
             )
             endpoint_use = v623_endpoint_use.verify(
                 conn, task, root, plan.turn_id, decision, plan.endpoint_inventory,
@@ -1431,7 +1469,8 @@ def commit(conn, plan):
         from . import prerequisites, v62_rounds
         convergence = v62_rounds.adopt(conn, request, decision_ref, task)
         claims = v6_claims.adopt(conn, run_id, task_id, lease_id, request["context_ref"],
-                                 decision_ref, request["decision"])
+                                 decision_ref, request["decision"],
+                                 precomputed_by_claim=claim_lineage.get("by_claim"))
         # Record independent claim-inherited historical evidence & counterevidence for audit traceability
         # (never stuffed into decision['evidence_refs'] before v623_endpoint_use.verify).
         inherited_ev = list(dict.fromkeys([
@@ -1442,6 +1481,10 @@ def commit(conn, plan):
             *claim_lineage["inherited_counterevidence_refs"],
             *(r for c in claims for r in c.get("inherited_counterevidence_refs") or ()),
         ]))
+        inherited_cnt_records = v6_claims._dedup_counterevidence_records([
+            *(claim_lineage.get("counterevidence_records") or ()),
+            *(rec for c in claims for rec in c.get("inherited_counterevidence") or ()),
+        ])
         if inherited_ev:
             decision_facts["inherited_claim_evidence_refs"] = inherited_ev
             if close_context is not None:
@@ -1450,6 +1493,10 @@ def commit(conn, plan):
             decision_facts["inherited_claim_counterevidence_refs"] = inherited_cnt
             if close_context is not None:
                 close_context["inherited_claim_counterevidence_refs"] = inherited_cnt
+        if inherited_cnt_records:
+            decision_facts["inherited_claim_counterevidence"] = inherited_cnt_records
+            if close_context is not None:
+                close_context["inherited_claim_counterevidence"] = inherited_cnt_records
         checkpoint, dispatches = None, []
         if request["decision"]["mode"] == "amend":
             result = plan.result_head
@@ -1607,7 +1654,8 @@ def commit(conn, plan):
 def reconsider_module_conflict(conn, identity, error):
     """After rollback retire the authenticated brief that can no longer support this decision."""
     reason = error.details.get("reason")
-    if reason in ("convergence_context_changed", "close_context_changed", "comparison_context_changed"):
+    if reason in ("convergence_context_changed", "close_context_changed",
+                  "comparison_context_changed", "new_counterevidence_arrived"):
         from . import v62_rounds
         return v62_rounds.refresh(conn, identity, error)
     if reason not in ("module_graph_conflict", "lead_graph_conflict", "unseen_module_report"):

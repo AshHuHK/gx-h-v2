@@ -660,9 +660,15 @@ def refresh(conn, identity, error):
             _, task, _, _ = v6_decisions.authority(conn, **native)
         except GxError:
             return
-        if task["scope"] != "run" or not late_evidence(conn, rid, task["event_cursor"]):
+        if task["scope"] != "run":
+            return
+        is_counterevidence = error.details.get("reason") == "new_counterevidence_arrived"
+        if not is_counterevidence and not late_evidence(conn, rid, task["event_cursor"]):
             return
         v6_goal.cancel_decision(conn, rid, task["task_id"], reason=error.message)
+        if is_counterevidence:
+            from . import v62_reports
+            v62_reports.release_parent_rounds(conn, rid, task["task_id"])
         store.append_event(conn, run_id=rid, kind="v6.decision.superseded", actor=OWNER,
                            subject_kind="task", subject_id=task["task_id"],
                            payload={"scope": "run", **error.details})

@@ -1407,16 +1407,37 @@ def _build_closeout_evidence_record(conn, run_id, task, decision, close_context,
         (run_id,),
     ).fetchall()
     executed_jobs = [r for r in node_rows if r["job_id"] is not None]
+    job_statuses = {}
+    if executed_jobs:
+        jids = [r["job_id"] for r in executed_jobs if r["job_id"]]
+        if jids:
+            for jrow in conn.execute(
+                "SELECT job_id, status FROM jobs WHERE run_id=? AND job_id IN (SELECT value FROM json_each(?))",
+                (run_id, ids.canonical_json(jids)),
+            ).fetchall():
+                job_statuses[jrow["job_id"]] = str(jrow["status"] or "").upper()
     succeeded_jobs = [r for r in executed_jobs if r["status"] in ("SUCCEEDED", "REUSED")]
-    failed_jobs = [r for r in executed_jobs if r["status"] == "FAILED"]
+    failed_jobs = [
+        r for r in executed_jobs
+        if r["status"] == "FAILED" and job_statuses.get(r["job_id"], "FAILED") not in ("CANCELLED", "CANCELED", "WITHDRAWN")
+    ]
+    cancelled_or_withdrawn_jobs = [
+        r for r in executed_jobs
+        if r not in succeeded_jobs and r not in failed_jobs
+    ]
     unexecuted_scheduled = [
-        {"node_id": r["node_id"], "capability": r["cap"], "status": r["status"]}
+        {"node_id": r["node_id"], "capability": r["cap"], "status": r["status"],
+         **({"job_id": r["job_id"]} if r["job_id"] else {})}
         for r in node_rows
-        if r["job_id"] is None and r["status"] in ("PENDING", "FAILED", "CANCEL_REQUESTED", "CANCELLED")
+        if (
+            (r["job_id"] is None and r["status"] in ("PENDING", "FAILED", "CANCEL_REQUESTED", "CANCELLED", "BLOCKED"))
+            or r in cancelled_or_withdrawn_jobs
+        )
     ]
     failed_classifications = [_classify_failed_job(conn, run_id, r) for r in failed_jobs]
     technical_failures = [c for c in failed_classifications if c["is_technical_failure"]]
     scientific_negatives = [c for c in failed_classifications if not c["is_technical_failure"]]
+    completed_jobs_count = len(succeeded_jobs) + len(failed_jobs)
 
     cited_refs = list(dict.fromkeys(decision.get("evidence_refs") or ()))
     read_sources_count = int(
@@ -1455,6 +1476,7 @@ def _build_closeout_evidence_record(conn, run_id, task, decision, close_context,
     all_failed_technically = bool(failed_jobs) and len(technical_failures) == len(failed_jobs) and not succeeded_jobs
 
     if unexecuted_scheduled and not succeeded_jobs and not failed_jobs:
+        # Scheduled, withdrawn, or pre-start cancelled jobs NEVER establish a scientific negative!
         execution_status = "scheduled_compute_unexecuted"
         term_class = "scheduled_compute_unexecuted"
         support_class = "literature_or_qualitative_only" if has_qualitative_or_lit else "no_executed_compute_evidence"
@@ -1463,7 +1485,7 @@ def _build_closeout_evidence_record(conn, run_id, task, decision, close_context,
         execution_status = (
             "all_jobs_failed_technically"
             if all_failed_technically
-            else ("jobs_executed" if executed_jobs else "no_jobs_executed")
+            else ("jobs_executed" if completed_jobs_count else "no_jobs_executed")
         )
         term_class = "technical_failure_unassessed" if all_failed_technically else "insufficient_evidence"
         support_class = "unassessed_technical_failure" if all_failed_technically else "insufficient_evidence"
@@ -1478,12 +1500,13 @@ def _build_closeout_evidence_record(conn, run_id, task, decision, close_context,
             else "unassessed_technical_failure"
         )
         sci_neg_established = False
-    elif executed_jobs and not succeeded_jobs:
+    elif scientific_negatives and not succeeded_jobs:
+        # ONLY actual completed scientific-negative evaluations may establish `scientific_negative_established=True`!
         execution_status = "jobs_failed_scientific_exclusion"
         term_class = "executed_negative"
         support_class = "executed_negative"
         sci_neg_established = True
-    elif not executed_jobs:
+    elif not completed_jobs_count:
         execution_status = "no_jobs_executed"
         if has_qualitative_or_lit:
             term_class = "literature_or_qualitative_supported"
@@ -1500,9 +1523,10 @@ def _build_closeout_evidence_record(conn, run_id, task, decision, close_context,
 
     execution_summary = {
         "execution_status": execution_status,
-        "executed_jobs_count": len(executed_jobs),
+        "executed_jobs_count": completed_jobs_count,
         "succeeded_jobs_count": len(succeeded_jobs),
         "failed_jobs_count": len(failed_jobs),
+        "cancelled_or_withdrawn_jobs_count": len(cancelled_or_withdrawn_jobs),
         "technical_failure_jobs_count": len(technical_failures),
         "scientific_negative_jobs_count": len(scientific_negatives),
         "unexecuted_scheduled_nodes": unexecuted_scheduled[:10],

@@ -878,11 +878,29 @@ _MOLECULAR_MEASUREMENT_KEYS = frozenset({
 })
 
 
+_HEX64_RE = re.compile(r"^[0-9a-fA-F]{64}$")
+_MOLECULAR_VERDICT_TOKENS = (
+    "pose", "rmsd", "hotspot", "bond", "clash", "ec4", "interface", "cycliz",
+    "developability", "orthogonal", "criteria", "receptor", "ligand", "peptide",
+    "macrocycle", "iptm", "plddt", "pae", "sasa", "ddg",
+)
+_MOLECULAR_LINEAGE_KEYS = frozenset({
+    "chemistry", "target_spec_sha256", "criteria_sha256", "evaluation_criteria_sha256",
+    "conformer_structure_sha256", "annotated_structure_sha256", "raw_structure_sha256",
+    "reference_structure_sha256", "input_structure_sha256", "parent_cohort_artifact_ref",
+})
+
+
+def _is_hex64(val: Any) -> bool:
+    return isinstance(val, str) and bool(_HEX64_RE.match(val.strip()))
+
+
 def _is_molecular_cohort_artifact(kind: str | None, cap_id: str | None, doc: Mapping[str, Any]) -> bool:
     """Return True only when an artifact with `candidates` is a genuine molecular/macrocycle evaluation cohort.
 
-    Protects ordinary literature reports or non-molecular summaries whose JSON happens to contain a
-    `candidates` list from being misclassified as macrocycle promotion cohorts or injected with EC4 / wet-lab Kd.
+    Protects ordinary literature reports or non-molecular summaries whose JSON happens to contain generic
+    keys like `target_id` and `candidates` from being misclassified as macrocycle promotion cohorts or
+    injected with EC4 / wet-lab Kd / '0 candidates promotable' rewrites.
     """
     kind_l = str(kind or "").strip().lower()
     cap_l = str(cap_id or "").strip().lower()
@@ -901,7 +919,7 @@ def _is_molecular_cohort_artifact(kind: str | None, cap_id: str | None, doc: Map
         return False
     if any(tok in cap_l for tok in _MOLECULAR_CAP_TOKENS):
         return True
-    if doc.get("target_spec_sha256") or doc.get("evaluation_criteria_sha256") or doc.get("target_id"):
+    if _is_hex64(doc.get("target_spec_sha256")) or _is_hex64(doc.get("evaluation_criteria_sha256")):
         return True
 
     cands = doc.get("candidates")
@@ -910,9 +928,13 @@ def _is_molecular_cohort_artifact(kind: str | None, cap_id: str | None, doc: Map
     for cand in cands:
         if not isinstance(cand, Mapping):
             continue
-        if isinstance(cand.get("verdicts"), Mapping) and cand["verdicts"]:
-            return True
-        if isinstance(cand.get("evaluation_lineage"), Mapping) and cand["evaluation_lineage"]:
+        verdicts = cand.get("verdicts")
+        if isinstance(verdicts, Mapping) and verdicts:
+            v_keys = " ".join(str(k).lower() for k in verdicts.keys())
+            if any(tok in v_keys for tok in _MOLECULAR_VERDICT_TOKENS):
+                return True
+        lineage = cand.get("evaluation_lineage")
+        if isinstance(lineage, Mapping) and (set(lineage.keys()) & _MOLECULAR_LINEAGE_KEYS):
             return True
         if cand.get("chemistry"):
             return True
@@ -920,8 +942,15 @@ def _is_molecular_cohort_artifact(kind: str | None, cap_id: str | None, doc: Map
         if canon.startswith(("cyclo(", "peptide:", "macrocycle:", "mol:", "smiles:")):
             return True
         struct = cand.get("structure")
-        if isinstance(struct, Mapping) and (struct.get("sha256") or struct.get("artifact_ref") or struct.get("path")):
-            return True
+        if isinstance(struct, Mapping):
+            fmt = str(struct.get("format") or "").strip().lower()
+            s_path = str(struct.get("path") or struct.get("rel_path") or struct.get("filename") or "").strip().lower()
+            if (
+                fmt in ("mmcif", "cif", "pdb", "sdf", "mol2")
+                or s_path.endswith((".cif", ".mmcif", ".pdb", ".sdf", ".mol2"))
+                or _is_hex64(struct.get("sha256"))
+            ):
+                return True
         raw_m = cand.get("raw_measurements")
         if isinstance(raw_m, Mapping) and raw_m:
             lower_keys = {str(k).strip().lower() for k in raw_m}

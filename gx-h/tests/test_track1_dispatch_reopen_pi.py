@@ -85,6 +85,10 @@ class Track1DispatchReopenPITests(unittest.TestCase):
                 text_method = {
                     "capability_id": "text-analyzer",
                     "version": "1",
+                    "entry": {"argv_template": ["python3", "run.py", "--in", "{in.source}"]},
+                    "inputs": [{"role": "source", "required": True}],
+                    "parameters": [],
+                    "method_card": {},
                     "input_roles": {
                         "source": {
                             "description": "Text source or literature passage document (plain text or JSON)",
@@ -94,6 +98,10 @@ class Track1DispatchReopenPITests(unittest.TestCase):
                 struct_method = {
                     "capability_id": "bindcraft-binder-campaign",
                     "version": "2",
+                    "entry": {"argv_template": ["python3", "run.py", "--pdb", "{in.target_pdb}"]},
+                    "inputs": [{"role": "target_pdb", "required": True}],
+                    "parameters": [],
+                    "method_card": {},
                     "input_roles": {
                         "target_pdb": {
                             "description": "Target protein PDB or mmCIF coordinate structure file",
@@ -101,12 +109,18 @@ class Track1DispatchReopenPITests(unittest.TestCase):
                     },
                 }
 
-                # 1) Valid literature attachment passes a text `source` port (even if description mentions JSON)
+                from gx_core.p0 import v6_jobs
+
+                # 1) Valid literature attachment passes a text `source` port in BOTH preflight AND formal binding!
                 prerequisites.validate_port_contracts(
                     conn, run_id, "text-analyzer@1", text_method, ["source"], [lit_ref], {}
                 )
+                bound_text, _ = v6_jobs.bind_inputs(
+                    conn, run_id, "text-analyzer@1", {"manifest": text_method}, [lit_ref], {}, writable=False
+                )
+                self.assertEqual(bound_text, {"source": lit_ref})
 
-                # 2) Same literature attachment is REJECTED on a structure coordinate port
+                # 2) Same literature attachment is REJECTED on a structure coordinate port in BOTH preflight AND formal binding!
                 with self.assertRaises(SchemaInvalid) as err:
                     prerequisites.validate_port_contracts(
                         conn,
@@ -120,7 +134,20 @@ class Track1DispatchReopenPITests(unittest.TestCase):
                 self.assertEqual(err.exception.details["reason"], "input_contract_mismatch")
                 self.assertEqual(err.exception.details["role"], "target_pdb")
 
-                # 3) Genuine PDB structure passes the coordinate port
+                with self.assertRaises(SchemaInvalid) as err_bind:
+                    v6_jobs.bind_inputs(
+                        conn,
+                        run_id,
+                        "bindcraft-binder-campaign@2",
+                        {"manifest": struct_method},
+                        [lit_ref],
+                        {},
+                        writable=False,
+                    )
+                self.assertEqual(err_bind.exception.details["reason"], "input_contract_mismatch")
+                self.assertEqual(err_bind.exception.details["role"], "target_pdb")
+
+                # 3) Genuine PDB structure passes the coordinate port in BOTH preflight AND formal binding!
                 prerequisites.validate_port_contracts(
                     conn,
                     run_id,
@@ -130,6 +157,16 @@ class Track1DispatchReopenPITests(unittest.TestCase):
                     [pdb_ref],
                     {},
                 )
+                bound_pdb, _ = v6_jobs.bind_inputs(
+                    conn,
+                    run_id,
+                    "bindcraft-binder-campaign@2",
+                    {"manifest": struct_method},
+                    [pdb_ref],
+                    {},
+                    writable=False,
+                )
+                self.assertEqual(bound_pdb, {"target_pdb": pdb_ref})
 
     def test_03_same_table_row_unit_or_denominator_correction_allows_same_method_and_dedupes(self):
         with tempfile.TemporaryDirectory() as tmp:

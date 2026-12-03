@@ -61,6 +61,10 @@ _LITERATURE_KINDS = frozenset({
     "source_blob",
     "literature_summary",
     "literature_record",
+    "literature_note",
+    "literature_attachment",
+    "paper_attachment",
+    "text_archive",
     "social_source",
 })
 
@@ -120,29 +124,43 @@ def _contract_profile(method: dict[str, Any], role: str) -> dict[str, Any]:
     """Derive generic contract traits purely from the capability manifest (zero domain hardcoding)."""
     card_domain = (method.get("method_card") or {}).get("applicable_domain") or {}
     prov_domain = method.get("applicable_domain") or {}
-    role_info = {}
-    if isinstance(card_domain, dict) and isinstance(card_domain.get(role), dict):
-        role_info.update(card_domain[role])
-    if isinstance(prov_domain, dict) and isinstance(prov_domain.get(role), dict):
-        role_info.update(prov_domain[role])
-    accepts = str(role_info.get("accepts") or "").strip()
-    lower = f"{role} {accepts}".lower()
+    role_info: dict[str, Any] = {}
+    raw_roles = method.get("input_roles")
+    if isinstance(raw_roles, dict) and isinstance(raw_roles.get(role), dict):
+        role_info.update(raw_roles[role])
+    elif isinstance(raw_roles, list):
+        for entry in raw_roles:
+            if isinstance(entry, dict) and (entry.get("role") == role or entry.get("name") == role):
+                role_info.update(entry)
+                break
+    for dom in (card_domain, prov_domain):
+        if not isinstance(dom, dict):
+            continue
+        if isinstance(dom.get(role), dict):
+            role_info.update(dom[role])
+        if isinstance(dom.get("inputs"), dict) and isinstance(dom["inputs"].get(role), dict):
+            role_info.update(dom["inputs"][role])
+    accepts = str(role_info.get("accepts") or role_info.get("description") or "").strip()
+    media_hint = str(role_info.get("media_type") or "") + " " + str(role_info.get("media_types") or "")
+    lower = f"{role} {accepts} {media_hint}".lower()
     expects_json = (
         "json" in lower
         or role_info.get("media_type") == "application/json"
-        or "application/json" in str(role_info.get("media_types") or "").lower()
+        or "application/json" in media_hint.lower()
     )
+    expects_literature = any(tok in lower for tok in ("literature", "citation", "paper", "article", "webpage", "url", "social"))
     _NON_STRUCT_JSON_ROLES = {"parent_cohort", "cohort", "target_spec", "evaluation_criteria", "criteria", "request", "config", "manifest"}
+    _TEXT_SOURCE_ROLES = {"source", "text", "document", "passage", "manuscript", "paper", "article", "literature", "notes", "text_source", "literature_source"}
     expects_structure = (
         role.lower() not in _NON_STRUCT_JSON_ROLES
+        and role.lower() not in _TEXT_SOURCE_ROLES
         and not expects_json
         and any(tok in lower for tok in ("mmcif", ".cif", "pdb", "structure", "coordinate"))
     )
     expects_sequence = any(tok in lower for tok in ("fasta", "a3m", "sequence"))
-    expects_literature = any(tok in lower for tok in ("literature", "citation", "paper", "article", "webpage", "url", "social"))
     expects_text_source = (
-        role.lower() in ("source", "text", "document", "passage", "manuscript", "paper", "article", "literature", "notes")
-        or any(tok in lower for tok in ("text/plain", "text/markdown", "text source", "plain text", "markdown"))
+        role.lower() in _TEXT_SOURCE_ROLES
+        or any(tok in lower for tok in ("text/plain", "text/markdown", "text source", "plain text", "markdown", "passage", "document"))
         or expects_literature
     ) and not expects_structure
     strict_json_only = expects_json and not expects_structure and not expects_sequence and not expects_text_source

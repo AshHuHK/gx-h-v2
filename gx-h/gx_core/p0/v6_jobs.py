@@ -76,6 +76,34 @@ def _roles(method, count):
     return roles
 
 
+def _effective_bound_ports(method, actual_bindings, caller_inputs):
+    """Align actual bound role->ref entries with argv_template order, skipping padded optional aliases."""
+    ordered_roles = manifest.ordered_input_roles(method)
+    if not isinstance(actual_bindings, dict) or not actual_bindings:
+        return [], []
+    caller_counts = Counter(caller_inputs)
+    used_counts: Counter[str] = Counter()
+    is_padded_optional = len(actual_bindings) > len(caller_inputs)
+    ordered_items: list[tuple[str, str]] = []
+    seen_r: set[str] = set()
+    for r in ordered_roles:
+        if r in actual_bindings:
+            ordered_items.append((r, actual_bindings[r]))
+            seen_r.add(r)
+    for r, ref in actual_bindings.items():
+        if r not in seen_r:
+            ordered_items.append((r, ref))
+    bound_roles: list[str] = []
+    bound_refs: list[str] = []
+    for r, ref in ordered_items:
+        if is_padded_optional and used_counts[ref] >= caller_counts.get(ref, 0):
+            continue
+        bound_roles.append(r)
+        bound_refs.append(ref)
+        used_counts[ref] += 1
+    return bound_roles, bound_refs
+
+
 def _forbid_derived_on_prediction_ports(conn, run_id, capability, method, roles, refs, producers):
     """Only real scientific model Job outputs may satisfy prediction-evidence ports."""
     from . import prerequisites, python_transform
@@ -207,30 +235,7 @@ def validate_node(conn, run_id, spec, *, node_ids=(), limits=None, pending_bindi
             actual_bindings, _ = bind_inputs(
                 conn, run_id, capability, view, spec["inputs"], parameters, writable=False, module_binding=local
             )
-            if isinstance(actual_bindings, dict) and actual_bindings:
-                # Preserve argv_template ordering first, followed by any extra bound keys.
-                # Skip optional sentinel/placeholder aliases emitted by provider.bind when
-                # len(actual_bindings) > len(spec["inputs"]) and a later role duplicates a ref
-                # already accounted for by earlier roles (e.g. af3-msa-template-search@2 binding
-                # optional target_spec=refs[0] when caller only supplied [target.cif]).
-                caller_counts = Counter(spec["inputs"])
-                used_counts: Counter[str] = Counter()
-                is_padded_optional = len(actual_bindings) > len(spec["inputs"])
-                ordered_items: list[tuple[str, str]] = []
-                seen_r: set[str] = set()
-                for r in ordered_roles:
-                    if r in actual_bindings:
-                        ordered_items.append((r, actual_bindings[r]))
-                        seen_r.add(r)
-                for r, ref in actual_bindings.items():
-                    if r not in seen_r:
-                        ordered_items.append((r, ref))
-                for r, ref in ordered_items:
-                    if is_padded_optional and used_counts[ref] >= caller_counts.get(ref, 0):
-                        continue
-                    bound_roles.append(r)
-                    bound_refs.append(ref)
-                    used_counts[ref] += 1
+            bound_roles, bound_refs = _effective_bound_ports(method, actual_bindings, spec["inputs"])
         except ScopeDenied as error:
             if error.details.get("reason") != "binding_needs_materialization":
                 raise
@@ -664,7 +669,11 @@ def bind_inputs(conn, run_id, cap, method, refs, parameters, *, writable, module
     else:
         bound = dict(zip(_roles(method["manifest"], len(refs)), refs, strict=True))
     declared = method["manifest"]
-    _forbid_derived_on_prediction_ports(conn, run_id, cap, declared, list(bound.keys()), list(bound.values()), {})
+    eff_roles, eff_refs = _effective_bound_ports(declared, bound, refs)
+    if eff_roles:
+        _forbid_derived_on_prediction_ports(conn, run_id, cap, declared, eff_roles, eff_refs, {})
+        from . import prerequisites
+        prerequisites.validate_port_contracts(conn, run_id, cap, declared, eff_roles, eff_refs, {})
     from . import consumption_gate
     member_hint = params.get("parent_member_id") if isinstance(params, dict) else None
     for role, ref in list(bound.items()):

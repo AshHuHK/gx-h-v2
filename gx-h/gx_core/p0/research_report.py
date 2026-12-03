@@ -82,6 +82,7 @@ def closing_decision(conn, rid, close):
     proposal = json.loads(d["request_json"])["decision"]
     readings = decision_readings(conn, rid, d, adopted)
     return {**({"report_presentation":adopted["report_presentation"]} if "report_presentation" in adopted else {}),
+            **({"closeout_evidence_record":adopted["closeout_evidence_record"]} if "closeout_evidence_record" in adopted else {}),
             "decision_ref":d["decision_ref"], "task_id":d["task_id"], "thread_id":d["thread_id"],
             "turn_id":d["turn_id"], "rationale":proposal["rationale"], "reason":close["operation"]["reason"],
             "unresolved":close["operation"].get("unresolved", []), "claim_refs":close["operation"].get("claim_refs", []),
@@ -206,6 +207,12 @@ def export(conn, rid, directory, invocation):
     result = {"schema":"gx.research-result/1", "run_id":rid, "goal":goal, "goal_status":"CLOSED",
               "goal_version":close["goal_version"], "closure":close, "final_decision":final,
               **science, "routes":work, "post_read_actions":actions, "rejected_decisions":rejected, "invocation":invocation}
+    if cer := final.get("closeout_evidence_record"):
+        result["closeout_evidence_record"] = cer
+        if isinstance(cer.get("execution_summary"), dict):
+            result["execution_summary"] = cer["execution_summary"]
+        if isinstance(cer.get("evidence_support"), dict):
+            result["evidence_support"] = cer["evidence_support"]
     from . import research_closeout
     if pi_signature := research_closeout.signoff_status(conn, rid):
         result["pi_signoff"] = pi_signature

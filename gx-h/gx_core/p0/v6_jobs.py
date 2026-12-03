@@ -222,7 +222,7 @@ def validate_node(conn, run_id, spec, *, node_ids=(), limits=None, pending_bindi
         except ScopeDenied as error:
             if error.details.get("reason") != "binding_needs_materialization":
                 raise
-    if not bound_roles and len(ordered_roles) >= len(spec["inputs"]):
+    if not bound_roles and not (provider and provider.bind) and len(ordered_roles) >= len(spec["inputs"]):
         bound_roles = list(ordered_roles[:len(spec["inputs"])])
         bound_refs = list(spec["inputs"])
     if bound_roles:

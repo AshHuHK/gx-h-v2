@@ -1318,6 +1318,200 @@ def _record_decision_handoffs_and_versions(
         )
 
 
+def _classify_failed_job(conn, run_id, node_row):
+    """Distinguish technical/runtime job failures from verified scientific exclusions."""
+    job_id = node_row["job_id"]
+    node_id = node_row["node_id"]
+    reason_code = None
+    summary = None
+    scientific_exclusion = False
+
+    if job_id:
+        jrow = conn.execute(
+            "SELECT status, outcome_json FROM jobs WHERE run_id=? AND job_id=?",
+            (run_id, job_id),
+        ).fetchone()
+        if jrow is not None and jrow["outcome_json"]:
+            try:
+                outcome = json.loads(jrow["outcome_json"])
+            except Exception:
+                outcome = {}
+            if isinstance(outcome, dict):
+                failure = outcome.get("failure") if isinstance(outcome.get("failure"), dict) else {}
+                detail = failure.get("decision_detail") if isinstance(failure.get("decision_detail"), dict) else {}
+                if detail.get("scientific_exclusion") is True or failure.get("kind") == "scientific_negative":
+                    scientific_exclusion = True
+                reason_code = (
+                    detail.get("reason_code")
+                    or failure.get("reason_code")
+                    or failure.get("code")
+                    or failure.get("observed")
+                    or outcome.get("error_code")
+                )
+                summary = detail.get("summary") or failure.get("message") or failure.get("summary")
+
+    settled = conn.execute(
+        "SELECT payload_json FROM events WHERE run_id=? AND subject_kind='node' AND subject_id=? "
+        "AND kind='v6.node.settled' AND new_state='FAILED' ORDER BY event_id DESC LIMIT 1",
+        (run_id, node_id),
+    ).fetchone()
+    if settled is not None:
+        try:
+            sp = json.loads(settled["payload_json"])
+        except Exception:
+            sp = {}
+        if isinstance(sp, dict):
+            finfo = sp.get("failure") if isinstance(sp.get("failure"), dict) else {}
+            if finfo.get("scientific_exclusion") is True or finfo.get("kind") == "scientific_negative":
+                scientific_exclusion = True
+            reason_code = reason_code or finfo.get("reason_code") or finfo.get("code") or sp.get("reason")
+            summary = summary or finfo.get("summary") or finfo.get("message")
+
+    is_technical = not scientific_exclusion
+    return {
+        "node_id": node_id,
+        "job_id": job_id,
+        "capability": node_row["cap"],
+        "is_technical_failure": bool(is_technical),
+        "reason_code": str(reason_code or "runtime_failure"),
+        **({"summary": str(summary)} if summary else {}),
+    }
+
+
+def _build_closeout_evidence_record(conn, run_id, task, decision, close_context, *, wp_close):
+    """Build a structured closeout record separating what executed from what evidence supports."""
+    node_rows = conn.execute(
+        "SELECT node_id, status, job_id, result_ref, json_extract(spec_json,'$.capability') AS cap "
+        "FROM v6_nodes WHERE run_id=? ORDER BY rowid",
+        (run_id,),
+    ).fetchall()
+    executed_jobs = [r for r in node_rows if r["job_id"] is not None]
+    succeeded_jobs = [r for r in executed_jobs if r["status"] in ("SUCCEEDED", "REUSED")]
+    failed_jobs = [r for r in executed_jobs if r["status"] == "FAILED"]
+    unexecuted_scheduled = [
+        {"node_id": r["node_id"], "capability": r["cap"], "status": r["status"]}
+        for r in node_rows
+        if r["job_id"] is None and r["status"] in ("PENDING", "FAILED", "CANCEL_REQUESTED", "CANCELLED")
+    ]
+    failed_classifications = [_classify_failed_job(conn, run_id, r) for r in failed_jobs]
+    technical_failures = [c for c in failed_classifications if c["is_technical_failure"]]
+    scientific_negatives = [c for c in failed_classifications if not c["is_technical_failure"]]
+
+    cited_refs = list(dict.fromkeys(decision.get("evidence_refs") or ()))
+    read_sources_count = int(
+        conn.execute(
+            "SELECT count(*) FROM events WHERE run_id=? AND kind IN ('v62.source.read','v62.source.extracted','v623.endpoints.received')",
+            (run_id,),
+        ).fetchone()[0]
+    )
+    reviewed_sources_count = int(
+        conn.execute(
+            "SELECT count(*) FROM events WHERE run_id=? AND kind IN ('v62.source.reviewed','v6.observation.added')",
+            (run_id,),
+        ).fetchone()[0]
+    )
+    module_reports_count = int(
+        conn.execute(
+            "SELECT count(*) FROM v62_module_reports WHERE run_id=?",
+            (run_id,),
+        ).fetchone()[0]
+    )
+    claims_count = int(
+        conn.execute(
+            "SELECT count(*) FROM events WHERE run_id=? AND kind='v6.claim.adopted'",
+            (run_id,),
+        ).fetchone()[0]
+    )
+    has_qualitative_or_lit = bool(
+        cited_refs
+        or read_sources_count > 0
+        or reviewed_sources_count > 0
+        or module_reports_count > 0
+        or claims_count > 0
+    )
+
+    stop_reason = decision.get("stop_reason") or close_context.get("stop_reason")
+    all_failed_technically = bool(failed_jobs) and len(technical_failures) == len(failed_jobs) and not succeeded_jobs
+
+    if unexecuted_scheduled and not succeeded_jobs and not failed_jobs:
+        execution_status = "scheduled_compute_unexecuted"
+        term_class = "scheduled_compute_unexecuted"
+        support_class = "literature_or_qualitative_only" if has_qualitative_or_lit else "no_executed_compute_evidence"
+        sci_neg_established = False
+    elif stop_reason in ("INSUFFICIENT_DATA", "UNREAD_EVIDENCE"):
+        execution_status = (
+            "all_jobs_failed_technically"
+            if all_failed_technically
+            else ("jobs_executed" if executed_jobs else "no_jobs_executed")
+        )
+        term_class = "technical_failure_unassessed" if all_failed_technically else "insufficient_evidence"
+        support_class = "unassessed_technical_failure" if all_failed_technically else "insufficient_evidence"
+        sci_neg_established = False
+    elif all_failed_technically:
+        # Pure technical failures must NEVER be misclassified as scientific negative (`executed_negative`).
+        execution_status = "all_jobs_failed_technically"
+        term_class = "technical_failure_unassessed"
+        support_class = (
+            "literature_or_qualitative_supported_with_technical_failure"
+            if (has_qualitative_or_lit and stop_reason == "SCIENTIFIC_COMPLETION")
+            else "unassessed_technical_failure"
+        )
+        sci_neg_established = False
+    elif executed_jobs and not succeeded_jobs:
+        execution_status = "jobs_failed_scientific_exclusion"
+        term_class = "executed_negative"
+        support_class = "executed_negative"
+        sci_neg_established = True
+    elif not executed_jobs:
+        execution_status = "no_jobs_executed"
+        if has_qualitative_or_lit:
+            term_class = "literature_or_qualitative_supported"
+            support_class = "literature_or_qualitative_supported"
+        else:
+            term_class = "insufficient_evidence"
+            support_class = "insufficient_evidence"
+        sci_neg_established = False
+    else:
+        execution_status = "partial_technical_failure" if technical_failures else "jobs_executed"
+        term_class = "executed_supported"
+        support_class = "executed_supported"
+        sci_neg_established = False
+
+    execution_summary = {
+        "execution_status": execution_status,
+        "executed_jobs_count": len(executed_jobs),
+        "succeeded_jobs_count": len(succeeded_jobs),
+        "failed_jobs_count": len(failed_jobs),
+        "technical_failure_jobs_count": len(technical_failures),
+        "scientific_negative_jobs_count": len(scientific_negatives),
+        "unexecuted_scheduled_nodes": unexecuted_scheduled[:10],
+        **({"technical_failures": technical_failures[:10]} if technical_failures else {}),
+    }
+    evidence_support = {
+        "support_class": support_class,
+        "has_qualitative_or_literature_evidence": has_qualitative_or_lit,
+        "scientific_negative_established": sci_neg_established,
+        "cited_evidence_refs_count": len(cited_refs),
+        "read_sources_count": read_sources_count,
+        "reviewed_sources_count": reviewed_sources_count,
+        "module_reports_count": module_reports_count,
+        "claims_count": claims_count,
+    }
+    return {
+        "terminal_evidence_class": term_class,
+        "stop_reason": stop_reason,
+        "executed_jobs_count": len(executed_jobs),
+        "succeeded_jobs_count": len(succeeded_jobs),
+        "failed_jobs_count": len(failed_jobs),
+        "technical_failure_jobs_count": len(technical_failures),
+        "scientific_negative_jobs_count": len(scientific_negatives),
+        "unexecuted_scheduled_nodes": unexecuted_scheduled[:10],
+        "execution_summary": execution_summary,
+        "evidence_support": evidence_support,
+        "non_blocking_close": bool(wp_close),
+    }
+
+
 def commit(conn, plan):
     """Fence the prepared result and write only durable identities, receipts and dispatch intents."""
     from . import v6_claims
@@ -1436,42 +1630,9 @@ def commit(conn, plan):
             if harness_policy.active(conn, run_id) and (fact := research_closeout.maybe_prompt(
                     conn, task, decision, already_observed=plan.observed_close_prompt, quantity_progress=plan.quantity_progress)):
                 return fact
-            if wp_close:
-                # Non-blocking close: attach factual evidence classification directly to receipt without
-                # intercepting close_run or forcing an extra mandatory review turn.
-                node_rows = conn.execute(
-                    "SELECT node_id, status, job_id, json_extract(spec_json,'$.capability') AS cap "
-                    "FROM v6_nodes WHERE run_id=? ORDER BY rowid",
-                    (run_id,),
-                ).fetchall()
-                executed_jobs = [r for r in node_rows if r["job_id"] is not None]
-                succeeded_jobs = [r for r in executed_jobs if r["status"] in ("SUCCEEDED", "REUSED")]
-                failed_jobs = [r for r in executed_jobs if r["status"] == "FAILED"]
-                unexecuted_scheduled = [
-                    {"node_id": r["node_id"], "capability": r["cap"], "status": r["status"]}
-                    for r in node_rows
-                    if r["job_id"] is None and r["status"] in ("PENDING", "FAILED", "CANCEL_REQUESTED", "CANCELLED")
-                ]
-                stop_reason = decision.get("stop_reason") or close_context.get("stop_reason")
-                if unexecuted_scheduled and not succeeded_jobs:
-                    term_class = "scheduled_compute_unexecuted"
-                elif stop_reason in ("INSUFFICIENT_DATA", "UNREAD_EVIDENCE"):
-                    term_class = "insufficient_evidence"
-                elif executed_jobs and not succeeded_jobs:
-                    term_class = "executed_negative"
-                elif stop_reason == "SCIENTIFIC_COMPLETION" and not executed_jobs:
-                    term_class = "insufficient_evidence"
-                else:
-                    term_class = "executed_supported"
-                closeout_evidence_record = {
-                    "terminal_evidence_class": term_class,
-                    "stop_reason": stop_reason,
-                    "executed_jobs_count": len(executed_jobs),
-                    "succeeded_jobs_count": len(succeeded_jobs),
-                    "failed_jobs_count": len(failed_jobs),
-                    "unexecuted_scheduled_nodes": unexecuted_scheduled[:10],
-                    "non_blocking_close": True,
-                }
+            closeout_evidence_record = _build_closeout_evidence_record(
+                conn, run_id, task, decision, close_context, wp_close=wp_close
+            )
         decision_ref, = delivery.register_manifest(ArtifactService(conn), plan.manifest, actor=plan.thread_id)
         atomic_selected = None
         if plan.pending_selections is not None:

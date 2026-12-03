@@ -393,6 +393,44 @@ def page(result):
     else:
         lines.extend([tr("No prospective scientific prediction was registered.", "本题未预先登记科学预测。"), ""])
 
+    exec_sum = result.get("execution_summary")
+    ev_sup = result.get("evidence_support")
+    if isinstance(exec_sum, dict) and isinstance(ev_sup, dict):
+        ex_n = int(exec_sum.get("executed_jobs_count", 0))
+        ok_n = int(exec_sum.get("succeeded_jobs_count", 0))
+        tf_n = int(exec_sum.get("technical_failure_jobs_count", 0))
+        ex_st = str(exec_sum.get("execution_status") or "")
+        sup_cls = str(ev_sup.get("support_class") or "")
+        if ex_st == "all_jobs_failed_technically":
+            exec_line = tr(
+                f"Executed: {ex_n} job(s) ran and all {tf_n} failed due to technical/runtime faults (0 succeeded).",
+                f"执行情况：共运行 {ex_n} 项作业，其中 {tf_n} 项因技术故障失败（成功 0 项）。",
+            )
+            sup_line = tr(
+                "Evidence support: technical failure leaves the scientific hypothesis UNASSESSED (not established as scientific negative).",
+                "证据支持：技术故障未确立科学阴性结论（相关计算维度未评估）。",
+            )
+        elif ex_st == "no_jobs_executed" and ev_sup.get("has_qualitative_or_literature_evidence"):
+            cited_n = int(ev_sup.get("cited_evidence_refs_count", 0))
+            exec_line = tr(
+                "Executed: 0 compute jobs executed.",
+                "执行情况：未执行计算作业（0 项作业）。",
+            )
+            sup_line = tr(
+                f"Evidence support: supported by qualitative/literature evidence ({cited_n} cited reference(s); class={sup_cls}).",
+                f"证据支持：由定性/文献证据支持（引用证据 {cited_n} 项；类别={sup_cls}）。",
+            )
+        else:
+            exec_line = tr(
+                f"Executed: {ex_n} job(s) ({ok_n} succeeded, {tf_n} technical failure(s); status={ex_st}).",
+                f"执行情况：共执行 {ex_n} 项作业（成功 {ok_n} 项，技术失败 {tf_n} 项；状态={ex_st}）。",
+            )
+            sup_line = tr(
+                f"Evidence support: {sup_cls}.",
+                f"证据支持：{sup_cls}。",
+            )
+        lines.extend([tr("## Execution and Evidence Support", "## 执行情况与证据支持"), "", f"- {exec_line}", f"- {sup_line}", ""])
+
     evaluations = [job for job in result["jobs"] if job.get("recipe_evaluation")]
     if evaluations:
         lines.extend([tr("## Held-out evaluations", "## 留出评估"), ""])

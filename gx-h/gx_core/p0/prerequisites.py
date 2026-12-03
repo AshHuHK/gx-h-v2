@@ -132,7 +132,12 @@ def _contract_profile(method: dict[str, Any], role: str) -> dict[str, Any]:
         or role_info.get("media_type") == "application/json"
         or "application/json" in str(role_info.get("media_types") or "").lower()
     )
-    expects_structure = any(tok in lower for tok in ("mmcif", ".cif", "pdb", "structure", "coordinate"))
+    _NON_STRUCT_JSON_ROLES = {"parent_cohort", "cohort", "target_spec", "evaluation_criteria", "criteria", "request", "config", "manifest"}
+    expects_structure = (
+        role.lower() not in _NON_STRUCT_JSON_ROLES
+        and not expects_json
+        and any(tok in lower for tok in ("mmcif", ".cif", "pdb", "structure", "coordinate"))
+    )
     expects_sequence = any(tok in lower for tok in ("fasta", "a3m", "sequence"))
     expects_literature = any(tok in lower for tok in ("literature", "citation", "paper", "article", "webpage", "url", "social"))
     expects_text_source = (

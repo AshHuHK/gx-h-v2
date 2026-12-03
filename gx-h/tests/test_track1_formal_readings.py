@@ -234,6 +234,41 @@ class TestTrack1FormalReadings(unittest.TestCase):
         )
         self.assertFalse(audit_cmp["overclaim_detected"])
 
+        # Decimal value in the same clause must NOT split the subject from the explicit citation,
+        # and Chinese/English noun-prefixed misbindings must be rejected when 乙 has no row in DB.
+        cite_a = f"{src_a}#{'c' * 12}"
+        dec_ok_decimal = {
+            "rationale": f"样本甲的实测结果为 1.36 au（见 {cite_a}）。",
+            "evidence_refs": [src_a],
+            "metric_refs": [m_a],
+            "ops": [{"op": "close_run", "reason": f"样本甲的实测结果为 1.36 au（见 {cite_a}）。", "claim_refs": [], "unresolved": []}],
+        }
+        v623_endpoint_use.verify_cross_candidate_attribution(conn, rid, dec_ok_decimal, selected_a, metric_details, inventory)
+
+        dec_bad_zh_decimal = {
+            "rationale": f"样本乙的实测结果为 1.36 au（见 {cite_a}）。",
+            "evidence_refs": [src_a],
+            "metric_refs": [m_a],
+            "ops": [{"op": "close_run", "reason": f"样本乙的实测结果为 1.36 au（见 {cite_a}）。", "claim_refs": [], "unresolved": []}],
+        }
+        with self.assertRaises(SchemaInvalid) as exc_zh:
+            v623_endpoint_use.verify_cross_candidate_attribution(conn, rid, dec_bad_zh_decimal, selected_a, metric_details, inventory)
+        self.assertEqual(exc_zh.exception.details["reason"], "cross_candidate_metric_mismatch")
+        self.assertEqual(exc_zh.exception.details["mismatches"][0]["row_objects"], ["甲"])
+        self.assertEqual(exc_zh.exception.details["mismatches"][0]["claimed_objects"], ["乙"])
+
+        dec_bad_en_decimal = {
+            "rationale": f"Sample B measured 1.36 au (see {cite_a}).",
+            "evidence_refs": [src_a],
+            "metric_refs": [m_a],
+            "ops": [{"op": "close_run", "reason": f"Sample B measured 1.36 au (see {cite_a}).", "claim_refs": [], "unresolved": []}],
+        }
+        with self.assertRaises(SchemaInvalid) as exc_en:
+            v623_endpoint_use.verify_cross_candidate_attribution(conn, rid, dec_bad_en_decimal, selected_a, metric_details, inventory)
+        self.assertEqual(exc_en.exception.details["reason"], "cross_candidate_metric_mismatch")
+        self.assertEqual(exc_en.exception.details["mismatches"][0]["row_objects"], ["甲"])
+        self.assertEqual(exc_en.exception.details["mismatches"][0]["claimed_objects"], ["B"])
+
     def test_process_material_reuses_read_receipt_without_row_retyping_while_unread_stays_blocked(self):
         from unittest.mock import patch
         from gx_core.p0 import v623_exposure

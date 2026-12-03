@@ -54,11 +54,14 @@ _GENERIC_SUBJECT_TOKENS = frozenset({
     "TRUE", "FALSE", "UNKNOWN", "RUN", "JOB", "OUTPUT", "RESULT", "SUMMARY",
     "SAMPLE", "OBJECT", "SUBJECT", "SPECIMEN", "RECORD", "ENTRY", "ROW", "ITEM",
     "ALL", "BOTH", "EACH", "TOTAL", "MEAN", "MEDIAN", "MIN", "MAX",
+    "VALUE", "SCORE", "METRIC", "RATE", "YIELD", "RMSD", "PLDDT", "IPTM", "PAE",
     "结果", "汇总", "总结", "未知", "无", "全部", "均", "都", "样本", "样品", "候选", "对象",
+    "实测", "测得", "数值", "读数", "得分", "评分", "指标", "偏差", "距离", "键长", "覆盖",
+    "比例", "总计", "合计", "均值", "中位", "当前", "本轮", "下轮", "其中", "分别",
 })
 _METRIC_PLACEHOLDER_RE = re.compile(r"\{\{metric:([^:}]+):([^}]+)\}\}")
 _ROW_CITATION_RE = re.compile(r"\b(gxa_[A-Za-z0-9_-]+)#([A-Za-z0-9_.-]+)\b")
-_CLAUSE_SPLIT_RE = re.compile(r"[。！？.!?\n;；,，]+")
+_CLAUSE_SPLIT_RE = re.compile(r"(?:[。！？!?\n;；,，]+|(?<!\d)\.(?!\d))")
 _QUANT_VALUE_RE = re.compile(
     r"(?:"
     r"\b\d+\.\d+\s*(?:Å|angstrom|nm|kcal|kJ|%|eV|ms|μM|uM|nM|mM|pM|au|AU|mg|mL|L|K|°C|deg|°)?\b"
@@ -605,6 +608,36 @@ def _extract_joint_unbacked_cosubjects(clause, selected_objs, obj_labels):
     return list(dict.fromkeys(found))
 
 
+def _extract_explicit_clause_subject(prefix_text):
+    """Extract an explicitly named subject (e.g. '样本乙的实测结果', '乙实测', 'Sample B measured')
+    immediately preceding an explicit metric citation when the subject isn't already in token_to_obj."""
+    if not isinstance(prefix_text, str) or not prefix_text.strip():
+        return None
+    patterns = (
+        # Chinese noun + identifier: "样本乙的实测结果为...", "候选B的读数为..."
+        r"(?:样本|样品|候选|对象|材料|分子|设计|变体)\s*([^\W\d_的]{1,3}?|[A-Za-z0-9][A-Za-z0-9_-]{0,19})\s*(?:的)?(?:实测|测得|结果|读数|数值|得分|评分|指标|为|是|等于|[:=：])",
+        # Direct short Chinese/ASCII subject before measurement verb: "乙实测...", "乙的实测结果为..."
+        r"^\s*([^\W\d_的]{1,3}?|[A-Za-z][A-Za-z0-9_-]{1,20})\s*(?:的)?(?:实测|测得)(?:结果|读数|数值|得分|评分)?",
+        # Direct 1-2 char subject or ASCII ID immediately before copula: "乙为...", "SampleB: ..."
+        r"^\s*([^\W\d_的]{1,2}?|[A-Za-z][A-Za-z0-9_-]{1,20})\s*(?:为|是|[:=：])",
+        # English noun + identifier: "Sample B measured...", "Candidate X scored..."
+        r"\b(?:sample|candidate|specimen|object|variant|compound|material)\s+([A-Za-z0-9_-]{1,20})\b",
+        # English identifier + verb: "SampleB measured..."
+        r"^\s*([A-Za-z][A-Za-z0-9_-]{1,20})\s+(?:measured|scored|yielded|achieved|equals?|=|:)",
+    )
+    for pat in patterns:
+        m = re.search(pat, prefix_text, re.IGNORECASE)
+        if not m:
+            continue
+        raw = m.group(1).strip()
+        if not raw or raw in _GENERIC_SUBJECT_TOKENS or raw.upper() in _GENERIC_SUBJECT_TOKENS:
+            continue
+        tok = _normalize_subject_token(raw, allow_single_ascii=True)
+        if tok and tok not in _GENERIC_SUBJECT_TOKENS and tok.upper() not in _GENERIC_SUBJECT_TOKENS:
+            return tok
+    return None
+
+
 def verify_cross_candidate_attribution(conn, run_id, decision, selected, metric_details, inventory):
     """Reject explicit misbinding of object A's row to object B with concrete mismatch details,
     while permitting free prose comparisons, hypotheses, plans, and exploratory recommendations."""
@@ -712,14 +745,9 @@ def verify_cross_candidate_attribution(conn, run_id, decision, selected, metric_
                 )
                 claimed_here = set(clause_objs)
                 if not claimed_here and ref_objs:
-                    prefix_m = re.match(
-                        r"^\s*([\u3400-\u9fff]{1,4}|[A-Za-z][A-Za-z0-9_-]{1,20})\s*(?:实测|测得|为|是|[:=：])",
-                        clause[:m.start()],
-                    )
-                    if prefix_m:
-                        cand_tok = _normalize_subject_token(prefix_m.group(1), allow_single_ascii=True)
-                        if cand_tok and cand_tok not in ref_objs:
-                            claimed_here.add(cand_tok)
+                    cand_tok = _extract_explicit_clause_subject(clause[:m.start()])
+                    if cand_tok and cand_tok not in ref_objs:
+                        claimed_here.add(cand_tok)
                 if ref_objs and claimed_here and not (claimed_here & ref_objs):
                     info = _row_summary(mref or f"{src}:{mid}", citation=m.group(0))
                     info["row_objects"] = sorted(obj_labels.get(o, o) for o in ref_objs)
@@ -735,14 +763,9 @@ def verify_cross_candidate_attribution(conn, run_id, decision, selected, metric_
                 )
                 claimed_here = set(clause_objs)
                 if not claimed_here and ref_objs:
-                    prefix_m = re.match(
-                        r"^\s*([\u3400-\u9fff]{1,4}|[A-Za-z][A-Za-z0-9_-]{1,20})\s*(?:实测|测得|为|是|[:=：])",
-                        clause[:m.start()],
-                    )
-                    if prefix_m:
-                        cand_tok = _normalize_subject_token(prefix_m.group(1), allow_single_ascii=True)
-                        if cand_tok and cand_tok not in ref_objs:
-                            claimed_here.add(cand_tok)
+                    cand_tok = _extract_explicit_clause_subject(clause[:m.start()])
+                    if cand_tok and cand_tok not in ref_objs:
+                        claimed_here.add(cand_tok)
                 if ref_objs and claimed_here and not (claimed_here & ref_objs):
                     info = _row_summary(mref or m.group(0), citation=m.group(0))
                     info["row_objects"] = sorted(obj_labels.get(o, o) for o in ref_objs)

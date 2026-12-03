@@ -1648,6 +1648,90 @@ class SiteRsiStore:
             "retract_reason": reason,
         }
 
+    def record_consultation_prior(
+        self,
+        *,
+        capability_id: str,
+        capability_version: str,
+        input_conditions: Mapping[str, Any],
+        hint_title: str,
+        hint_body: str,
+        source_run_id: str,
+        source_report_ref: str,
+        source_module_instance_id: str | None = None,
+        controls_verified: Mapping[str, bool] | None = None,
+        requested_status: str = "shadow",
+    ) -> dict[str, Any]:
+        """Record a sourced L2 consultation ToolPrior candidate into `site_rsi.db` (`shadow` by default).
+
+        Observe-only in `shadow` mode; surfaces to future seats ONLY after explicit rollout promotion
+        (`canary`/`active` with verified positive/boundary/legitimate_heterogeneous controls).
+        """
+        if not source_run_id or not source_report_ref or not capability_id or not capability_version or not hint_body:
+            raise ValueError("Consultation ToolPrior requires capability, hint_body, source_run_id, and source_report_ref")
+        conds = dict(input_conditions or {})
+        exp_id = "cprior_" + ids.sha256_of_obj([capability_id, capability_version, conds, hint_title])[:20]
+        return self.extract_experience(
+            experience_id=exp_id,
+            experience_version=1,
+            kind="ToolPrior",
+            capability_id=capability_id,
+            capability_version=capability_version,
+            handoff_edge=None,
+            applicability=conds,
+            hint_title=hint_title[:160],
+            hint_body=hint_body[:600],
+            source_run_id=source_run_id,
+            source_failed_job_id=source_module_instance_id,
+            source_recovery_job_id=source_report_ref,
+            explicit_retry_link_verified=True,
+            chain_integrity_verified=True,
+            distinct_runs=1,
+            distinct_original_objects=1,
+            derived_same_origin_samples=0,
+            verifier_explanation=f"consultation_report:{source_report_ref}",
+            controls_verified=controls_verified,
+            requested_status=requested_status,
+        )
+
+    def promote_experience(
+        self,
+        *,
+        experience_id: str,
+        experience_version: int = 1,
+        target_status: str,
+        controls_verified: Mapping[str, bool] | None = None,
+    ) -> dict[str, Any]:
+        """Promote a shadow experience to canary/active once controls are verified."""
+        if target_status not in ("shadow", "canary", "active"):
+            raise ValueError(f"Unsupported promotion target {target_status!r}")
+        ctrl = dict(controls_verified or {})
+        controls_ok = (
+            bool(ctrl.get("positive"))
+            and bool(ctrl.get("boundary"))
+            and bool(ctrl.get("legitimate_heterogeneous"))
+        )
+        eff_status = target_status if (target_status == "shadow" or controls_ok) else "shadow"
+        conn = _connect_site_db(self.db_path, create=False)
+        if conn is None:
+            raise RuntimeError(f"Site RSI store unavailable at {self.db_path}")
+        now = clock.now_iso()
+        with closing(conn):
+            with conn:
+                cur = conn.execute(
+                    "UPDATE rsi_experiences SET status=?, controls_verified_json=?, updated_at=? "
+                    "WHERE experience_id=? AND experience_version=? AND status != 'retracted'",
+                    (eff_status, ids.canonical_json(ctrl), now, experience_id, int(experience_version)),
+                )
+                if cur.rowcount == 0:
+                    raise ValueError(f"Unknown or retracted experience {experience_id}@{experience_version}")
+        return {
+            "experience_id": experience_id,
+            "experience_version": int(experience_version),
+            "status": eff_status,
+            "controls_verified": ctrl,
+        }
+
     def trace_chain(self, experience_id: str, experience_version: int | None = None) -> dict[str, Any]:
         """Return full closed-loop audit chain: source_run -> experience -> exposures -> outcomes."""
         conn = _connect_site_db(self.db_path, create=False)
@@ -1742,3 +1826,87 @@ def infer_input_conditions_from_materials(
             except Exception:
                 pass
     return conds
+
+
+_CAP_VER_PATTERN = re.compile(r"\b([a-z][a-z0-9_.-]+@[0-9]+(?:\.[0-9]+)*)\b")
+
+
+def record_priors_from_consultation_report(
+    conn: sqlite3.Connection,
+    run_id: str,
+    *,
+    module_instance_id: str,
+    report_ref: str,
+    site_db_path: str | Path,
+) -> list[dict[str, Any]]:
+    """Extract candidate ToolPriors from a sourced L2 consultation report into `site_rsi.db` in `shadow` mode.
+
+    Runs outside the per-run SQLite write transaction; never mutates per-run execution graphs or budgets.
+    """
+    if conn.in_transaction or not report_ref or not site_db_path:
+        return []
+    from ..artifacts import ArtifactService
+    from . import module_hierarchy
+
+    if not module_hierarchy.is_consultation_worker(conn, module_instance_id):
+        return []
+    try:
+        bundle = ArtifactService(conn).read_json(report_ref)
+    except Exception:
+        return []
+    if not isinstance(bundle, dict):
+        return []
+    mrow = conn.execute(
+        "SELECT snapshot_json, focus FROM v62_modules WHERE run_id=? AND module_instance_id=?",
+        (run_id, module_instance_id),
+    ).fetchone()
+    if mrow is None:
+        return []
+    try:
+        snap = json.loads(mrow["snapshot_json"] or "{}")
+    except ValueError:
+        snap = {}
+    materials = snap.get("materials") if isinstance(snap, dict) else ()
+    conds = infer_input_conditions_from_materials(conn, run_id, materials or ())
+    known_caps: set[str] = set()
+    try:
+        from ..plugins import goal as goal_plugins
+        known_caps = {str(c.get("capability_version")) for c in goal_plugins.catalog(conn, run_id) if c.get("capability_version")}
+    except Exception:
+        known_caps = set()
+
+    store_rsi = SiteRsiStore(site_db_path)
+    recorded: list[dict[str, Any]] = []
+    seen_pairs: set[tuple[str, str]] = set()
+    for finding in bundle.get("findings") or ():
+        if not isinstance(finding, dict):
+            continue
+        text = str(finding.get("text") or "").strip()
+        if not text or not finding.get("source_refs"):
+            continue
+        matches = _CAP_VER_PATTERN.findall(text)
+        for cap_ver in matches:
+            if known_caps and cap_ver not in known_caps:
+                continue
+            cap_id = cap_ver.rpartition("@")[0]
+            title = f"Consultation prior for {cap_ver}: {str(mrow['focus'] or 'method guidance')[:80]}"
+            pair = (cap_ver, title)
+            if pair in seen_pairs:
+                continue
+            seen_pairs.add(pair)
+            try:
+                rec = store_rsi.record_consultation_prior(
+                    capability_id=cap_id,
+                    capability_version=cap_ver,
+                    input_conditions=conds,
+                    hint_title=title,
+                    hint_body=text,
+                    source_run_id=run_id,
+                    source_report_ref=report_ref,
+                    source_module_instance_id=module_instance_id,
+                    requested_status="shadow",
+                )
+                recorded.append(rec)
+            except Exception:
+                continue
+    return recorded

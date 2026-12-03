@@ -111,6 +111,36 @@ def _module_evidence(conn, module):
                 **{k: output[k] for k in ("output_name", "nature") if k in output},
                 output_sha256=output["sha256"], admission_sha256=manifest["admission_hash"],
                 manifest_sha256=manifest["manifest_hash"]))
+    from . import module_hierarchy
+    for wake in module_hierarchy.child_wakes_for_parent(conn, rid, module["module_instance_id"]):
+        rref = wake.get("report_ref")
+        if not rref:
+            continue
+        rrow = conn.execute(
+            "SELECT receipt_json FROM v62_module_reports WHERE run_id=? AND report_ref=?",
+            (rid, rref),
+        ).fetchone()
+        if rrow is None:
+            continue
+        rec = json.loads(rrow["receipt_json"])
+        cid = wake["child_module_instance_id"]
+        c_refs = {rref, *(r for r in (rec.get("source_refs") or ()) if isinstance(r, str) and r)}
+        if private.intersection(c_refs):
+            restricted_reads.update(c_refs & private)
+            continue
+        proofs.setdefault(rref, []).append({
+            "tool": "child_module_report",
+            "child_module_instance_id": cid,
+            "report_ref": rref,
+            "source_sha256": rec.get("report_sha256"),
+        })
+        for sref in rec.get("source_refs") or ():
+            if isinstance(sref, str) and sref and sref != rref:
+                proofs.setdefault(sref, []).append({
+                    "tool": "child_module_report",
+                    "child_module_instance_id": cid,
+                    "report_ref": rref,
+                })
     return proofs, restricted_reads
 
 
@@ -313,29 +343,57 @@ def release_parent_rounds(conn, run_id, task_id):
 
 def reconcile_rounds(conn, run_id):
     """Recover unpublished reports when a delegating task terminated by another path."""
-    from . import harness_policy
+    from . import harness_policy, module_hierarchy
     if harness_policy.active(conn, run_id):
         # Each completed instance is delivered to the Lead in the publication transaction.
         # This recovery scan also covers previously persisted reports without their wake.
+        # Ordinary L2 consultation workers report only to their parent L1 and do NOT wake L0.
         missing = conn.execute("""SELECT m.run_id,m.goal_version,m.round,r.module_instance_id,r.report_ref
             FROM v62_module_reports r JOIN v62_modules m USING(run_id,module_instance_id)
             WHERE m.run_id=? AND NOT EXISTS(SELECT 1 FROM v62_module_wakes w
                 WHERE w.run_id=m.run_id AND w.wake_key='module:'||m.module_instance_id)""", (run_id,)).fetchall()
-        if not missing:
+        eligible = []
+        for member in missing:
+            mid = member["module_instance_id"]
+            parent_mid = module_hierarchy.parent_of(conn, mid)
+            if parent_mid is not None:
+                is_critical = not module_hierarchy.is_ordinary_consultation(conn, mid)
+                has_ce = module_hierarchy.report_has_counterevidence(conn, run_id, member["report_ref"])
+                if not is_critical:
+                    if not has_ce:
+                        continue
+                    prow = conn.execute(
+                        "SELECT status FROM v62_modules WHERE run_id=? AND module_instance_id=?",
+                        (run_id, parent_mid),
+                    ).fetchone()
+                    if prow is not None and prow["status"] == "OPEN":
+                        continue
+            eligible.append(member)
+        if not eligible:
             return False
         with store.transaction(conn, transaction_owner="ResearchModule", operation="recover_module_delivery", run_id=run_id):
-            for member in missing:
+            for member in eligible:
                 _wake(conn, member, "module:" + member["module_instance_id"], "report_delivered", [member])
         return True
     active = ",".join("?" for _ in v6_goal.ACTIVE_TASKS)
     from . import v621_policy
     scoped = v621_policy.enabled(conn, run_id)
+    l2_filter = (
+        " AND NOT EXISTS(SELECT 1 FROM p0_module_hierarchy h WHERE h.module_instance_id=m.module_instance_id AND h.depth>=2)"
+        if module_hierarchy.has_tables(conn)
+        else ""
+    )
+    peer_l2_filter = (
+        " AND NOT EXISTS(SELECT 1 FROM p0_module_hierarchy hp WHERE hp.module_instance_id=peer.module_instance_id AND hp.depth>=2)"
+        if module_hierarchy.has_tables(conn)
+        else ""
+    )
     rounds = conn.execute(f"""SELECT DISTINCT m.run_id,m.goal_version,m.round FROM v62_module_reports r
         JOIN v62_modules m USING(run_id,module_instance_id) JOIN tasks t ON t.task_id=m.parent_task_id
-        WHERE m.run_id=? AND t.status NOT IN ({active})
+        WHERE m.run_id=? AND t.status NOT IN ({active}){l2_filter}
         AND NOT EXISTS(SELECT 1 FROM v62_modules peer
                         WHERE peer.run_id=m.run_id AND peer.round=m.round AND peer.status='OPEN'
-                          AND (NOT ? OR peer.goal_version=m.goal_version))
+                          AND (NOT ? OR peer.goal_version=m.goal_version){peer_l2_filter})
         AND NOT EXISTS(SELECT 1 FROM v62_module_wakes w WHERE w.run_id=m.run_id AND
                        (w.wake_key='early:'||m.module_instance_id OR w.wake_key=
                         CASE WHEN ? AND m.goal_version>1 THEN 'goal:'||m.goal_version||':round:'||m.round
@@ -353,8 +411,10 @@ def release_round(conn, module, *, publishing=None):
     """Called under the publication/cancellation transaction once a member changes status."""
     if not conn.in_transaction:
         raise RuntimeError("Release the round in the member's state-change transaction")
-    from . import harness_policy, v621_policy
+    from . import harness_policy, module_hierarchy, v621_policy
     rid, number = module["run_id"], module["round"]
+    if "module_instance_id" in module.keys() and module_hierarchy.parent_of(conn, module["module_instance_id"]) is not None:
+        return None
     if harness_policy.active(conn, rid):
         if publishing:
             return _wake(conn, module, "module:" + publishing["module_instance_id"], "report_delivered", [publishing])
@@ -363,15 +423,20 @@ def release_round(conn, module, *, publishing=None):
     # The Lead may be about to delegate another member of this round. Its durable task
     # yields membership with its decision even across native reconnects or GX restart.
     active = ",".join("?" for _ in v6_goal.ACTIVE_TASKS)
+    l2_filter = (
+        " AND NOT EXISTS(SELECT 1 FROM p0_module_hierarchy h WHERE h.module_instance_id=m.module_instance_id AND h.depth>=2)"
+        if module_hierarchy.has_tables(conn)
+        else ""
+    )
     if conn.execute(f"""SELECT 1 FROM v62_modules m JOIN tasks t ON t.task_id=m.parent_task_id
                     WHERE m.run_id=? AND m.round=? AND (? IS NULL OR m.goal_version=?)
-                      AND (m.status='OPEN' OR t.status IN ({active})) LIMIT 1""",
+                      AND (m.status='OPEN' OR t.status IN ({active})){l2_filter} LIMIT 1""",
                     (rid, number, version, version, *v6_goal.ACTIVE_TASKS)).fetchone():
         return None
     released = _released(conn, rid, number)
-    rows = conn.execute("SELECT r.module_instance_id,r.report_ref FROM v62_module_reports r "
-                        "JOIN v62_modules m USING(module_instance_id,run_id) "
-                        "WHERE m.run_id=? AND m.round=? AND (? IS NULL OR m.goal_version=?) ORDER BY r.rowid",
+    rows = conn.execute(f"SELECT r.module_instance_id,r.report_ref FROM v62_module_reports r "
+                        f"JOIN v62_modules m USING(module_instance_id,run_id) "
+                        f"WHERE m.run_id=? AND m.round=? AND (? IS NULL OR m.goal_version=?){l2_filter} ORDER BY r.rowid",
                         (rid, number, version, version))
     undisclosed = [r for r in rows if r["module_instance_id"] not in released]
     if publishing:
@@ -554,10 +619,12 @@ def exhausted_report_repairs(conn, task):
 
 
 def _partial_reason(conn, module):
-    from . import v62_budget, v62_modules
+    from . import module_hierarchy, v62_budget, v62_modules
     task = v62_modules._task(conn, module)
     if reason := v62_budget.exhausted(conn, module) or exhausted_report_repairs(conn, task):
         return reason
+    if module_hierarchy.open_children(conn, module["run_id"], module["module_instance_id"]):
+        return None
     if conn.execute("SELECT 1 FROM budget_reservations WHERE budget_ref=? AND status='HELD' LIMIT 1",
                     (module["budget_ref"],)).fetchone():
         return None
@@ -635,27 +702,115 @@ def commit_report(conn, plan):
         receipt["event_id"] = store.append_event(conn, run_id=rid, kind="v62.module.reported", actor=(
             identity["thread_id"] if identity else "GX"), subject_kind="module", subject_id=mid,
             payload=receipt, evidence_level="EXECUTION_OBSERVED")
-        from . import fault_triage
+        from . import fault_triage, module_hierarchy
         fault_triage.resolve_incidents_on_success(
             conn,
             rid,
             action_keys=("gx_submit_module_report", f"gx_submit_module_report:{module['scope']}", mid),
             event_id=receipt["event_id"],
+            branch_id=module["branch_id"],
+            scope=module["scope"],
         )
         if identity and payload.get("pi_dispositions"):
             from . import research_dialogue
             receipt["pi_dispositions"] = research_dialogue.dispose(conn, rid, root, identity["turn_id"], task,
                 payload["pi_dispositions"], product_ref=ref, product_kind="report", event_id=receipt["event_id"],
                 evidence_refs=receipt["source_refs"], effects=[])
-        # Current research delivers each report as it arrives. Frozen legacy studies retain their round barrier.
-        wake = release_round(conn, module, publishing=receipt)
-        reason = _early_reason(module, plan.bundle)
-        if wake is None and not reason:
-            from . import v62_rounds
-            reason = v62_rounds.early_reason(conn, module, plan.bundle)
-        if wake is None and reason and mid not in _released(conn, rid, module["round"]):
-            wake = _wake(conn, module, "early:" + mid, reason, [receipt])
-        receipt["wake_event_id"] = wake
+        parent_mid = module_hierarchy.parent_of(conn, mid)
+        has_counterevidence = any(
+            isinstance(f, dict) and f.get("kind") == "counterevidence"
+            for f in (plan.bundle.get("findings") or ())
+        )
+        if parent_mid is not None:
+            # L2 consultation worker delivers its concise sourced answer directly to its parent L1.
+            # Ordinary completion needs NO Run Lead (L0) countersignature; only critical_dependency
+            # or substantive counterevidence whose parent L1 is already closed escalates immediately to L0.
+            child_payload = {
+                "parent_module_instance_id": parent_mid,
+                "parent_scope": f"module:{parent_mid}",
+                "scope": f"module:{parent_mid}",
+                "child_module_instance_id": mid,
+                "child_scope": module["scope"],
+                "status": receipt["status"],
+                "report_ref": ref,
+                "source_refs": list(receipt["source_refs"]),
+                "has_counterevidence": has_counterevidence,
+                "findings_count": len(plan.bundle.get("findings") or ()),
+                "gaps_count": len(plan.bundle.get("gaps") or ()),
+            }
+            child_ev_id = store.append_event(
+                conn,
+                run_id=rid,
+                kind=module_hierarchy.EVENT_CHILD_REPORTED,
+                actor=identity["thread_id"] if identity else "GX",
+                subject_kind="module",
+                subject_id=parent_mid,
+                payload=child_payload,
+                evidence_level="EXECUTION_OBSERVED",
+            )
+            parent_row = conn.execute(
+                "SELECT status FROM v62_modules WHERE run_id=? AND module_instance_id=?",
+                (rid, parent_mid),
+            ).fetchone()
+            parent_closed = parent_row is None or parent_row["status"] != "OPEN"
+            is_critical = not module_hierarchy.is_ordinary_consultation(conn, mid)
+            escalated = False
+            wake = None
+            if is_critical or (has_counterevidence and parent_closed):
+                wake_reason = "counterevidence_from_consultation" if has_counterevidence else "report_delivered"
+                wake = _wake(conn, module, "module:" + mid, wake_reason, [receipt])
+                escalated = True
+            module_hierarchy.record_child_wake(
+                conn,
+                run_id=rid,
+                parent_module_instance_id=parent_mid,
+                child_module_instance_id=mid,
+                child_status=receipt["status"],
+                report_ref=ref,
+                event_id=child_ev_id,
+                has_counterevidence=has_counterevidence,
+                counterevidence_escalated_to_run=escalated,
+            )
+            receipt["parent_module_instance_id"] = parent_mid
+            receipt["child_delivery_event_id"] = child_ev_id
+            receipt["has_counterevidence"] = has_counterevidence
+            receipt["wake_event_id"] = wake
+        else:
+            # Current research delivers each L1 report as it arrives. Frozen legacy studies retain their round barrier.
+            wake = release_round(conn, module, publishing=receipt)
+            reason = _early_reason(module, plan.bundle)
+            if wake is None and not reason:
+                from . import v62_rounds
+                reason = v62_rounds.early_reason(conn, module, plan.bundle)
+            if wake is None and reason and mid not in _released(conn, rid, module["round"]):
+                wake = _wake(conn, module, "early:" + mid, reason, [receipt])
+            receipt["wake_event_id"] = wake
+            # If any child L2 worker found substantive counterevidence that L1's report did NOT cite,
+            # escalate that child counterevidence directly to L0 so closeout cannot miss it.
+            cited_set = set(receipt["source_refs"])
+            for cwake in module_hierarchy.child_wakes_for_parent(conn, rid, mid):
+                if (
+                    int(cwake.get("has_counterevidence") or 0) == 1
+                    and int(cwake.get("counterevidence_escalated_to_run") or 0) == 0
+                    and cwake.get("report_ref")
+                    and cwake["report_ref"] not in cited_set
+                ):
+                    cmid = cwake["child_module_instance_id"]
+                    cmod = conn.execute(
+                        "SELECT * FROM v62_modules WHERE run_id=? AND module_instance_id=?",
+                        (rid, cmid),
+                    ).fetchone()
+                    crep = conn.execute(
+                        "SELECT receipt_json FROM v62_module_reports WHERE run_id=? AND module_instance_id=?",
+                        (rid, cmid),
+                    ).fetchone()
+                    if cmod is not None and crep is not None:
+                        _wake(conn, cmod, "module:" + cmid, "counterevidence_from_consultation", [json.loads(crep["receipt_json"])])
+                        conn.execute(
+                            "UPDATE p0_module_child_wakes SET counterevidence_escalated_to_run=1 "
+                            "WHERE run_id=? AND parent_module_instance_id=? AND child_module_instance_id=?",
+                            (rid, mid, cmid),
+                        )
         if identity and harness_policy.current(conn, rid):
             from . import research_report_facts
             advisory = research_report_facts.module_advisory(conn, plan.task, current, ref)

@@ -1478,7 +1478,7 @@ def _local_condition_scopes(edit, modules_by_branch, modules_by_id, known_branch
     raw_targets = []
     for val in (edit.get("new_value"), edit.get("old_value")):
         if isinstance(val, dict):
-            for key in ("scope", "branch_id", "branch", "module_instance_id", "target_scope", "target_branch"):
+            for key in ("scope", "branch_id", "branch", "module_instance_id", "module", "target_scope", "target_branch"):
                 v = val.get(key)
                 if isinstance(v, str) and v.strip():
                     raw_targets.append(v.strip())
@@ -1525,6 +1525,79 @@ def _local_condition_scopes(edit, modules_by_branch, modules_by_id, known_branch
         for mod in modules_by_branch.get(bid, ()):
             scopes.add(mod["scope"])
     return scopes
+
+
+def filter_intent_for_scope(
+    conn,
+    rid,
+    items,
+    *,
+    scope,
+    branch_id=None,
+    module_instance_id=None,
+    isolated=False,
+):
+    """Filter active PI intent items by authorized branch/module scope and isolated blind-review boundary.
+
+    Guarantees:
+    - Any PI hint/priority/preference explicitly scoped to another branch/module is NEVER delivered
+      to a different branch or module seat.
+    - Isolated blind-review seats (`communication='isolated'`) receive zero cross-branch PI
+      ranking/priority hints, even if embedded in free-text values naming another branch/module.
+    """
+    if scope == "run":
+        return dict(items)
+    modules = conn.execute(
+        "SELECT module_instance_id, scope, branch_id FROM v62_modules WHERE run_id=?",
+        (rid,),
+    ).fetchall()
+    modules_by_id = {m["module_instance_id"]: m for m in modules}
+    modules_by_branch = {}
+    for m in modules:
+        modules_by_branch.setdefault(m["branch_id"], []).append(m)
+    known_branches = {
+        r[0] for r in conn.execute("SELECT branch_id FROM v6_branches WHERE run_id=?", (rid,))
+    } | set(modules_by_branch.keys())
+    own_scopes = {scope}
+    own_tokens = {scope}
+    if branch_id:
+        own_scopes.add("branch:" + branch_id)
+        own_tokens.add(branch_id)
+    if module_instance_id:
+        own_scopes.add("module:" + module_instance_id)
+        own_tokens.add(module_instance_id)
+    foreign_tokens = (
+        (known_branches | set(modules_by_id) | {f"branch:{b}" for b in known_branches} | {f"module:{m}" for m in modules_by_id})
+        - own_tokens
+        - own_scopes
+    )
+    _GLOBAL_SAFE_TYPES = {"objective", "method_ban", "hard_constraint", "resource_limit", "goal_withdrawal"}
+    _RANKING_HINT_TYPES = {"priority", "soft_preference", "optimization_target"}
+
+    filtered = {}
+    for item_id, item in items.items():
+        if not isinstance(item, dict):
+            continue
+        item_type = item.get("item_type")
+        val = item.get("value")
+        edit_like = {"item_id": item_id, "item_type": item_type, "new_value": val}
+        target_scopes = _local_condition_scopes(edit_like, modules_by_branch, modules_by_id, known_branches)
+        if target_scopes:
+            if not (target_scopes & own_scopes):
+                continue
+            filtered[item_id] = item
+            continue
+        # No explicit dict/prefix target scope. Check foreign branch/module mentions inside key or serialized text.
+        if foreign_tokens and item_type not in _GLOBAL_SAFE_TYPES:
+            serialized = f"{item_id}\n{json.dumps(val, ensure_ascii=False)}"
+            if any(tok and tok in serialized for tok in foreign_tokens):
+                continue
+        if isolated:
+            # Isolated blind-review seats must NOT inherit unscoped cross-branch ranking/priority hints.
+            if item_type in _RANKING_HINT_TYPES:
+                continue
+        filtered[item_id] = item
+    return filtered
 
 
 def _impacted_open_tasks(conn, rid, edits, open_tasks):

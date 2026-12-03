@@ -220,11 +220,17 @@ class TestTrack1NormalizationAndTriage(unittest.TestCase):
         self.assertTrue(any(h.get("incident_id") == inc["incident_id"] and h["status"] == "RESOLVED" for h in hist))
 
     def test_lead_active_help_request_and_both_closeout_paths_open_and_unseen_report(self):
+        # Track 1.1 Item 2:
+        # 1) Pure read-only diagnostic seats do NOT block gx_close_run when OPEN (auto-cancelled on close)
+        #    OR when completed-unseen without counterevidence.
+        # 2) Non-diagnostic scientific modules STILL block gx_close_run on BOTH paths
+        #    (open_modules_pending when OPEN, unseen_module_report when completed-unseen).
+        # 3) A diagnostic seat reporting substantive counterevidence STILL blocks close_run until delivered.
         study = _open_wave25_study(self)
         conn, rid = study.conn, study.run_id
         lead = study.lead
 
-        # 1) Lead actively requests read-only diagnostic help via request_diagnostic_help!
+        # Case A: Lead actively requests read-only diagnostic help and closes while it is still OPEN -> succeeds & auto-cancels!
         res = study.call(
             lead,
             v6_native.DECIDE,
@@ -247,42 +253,92 @@ class TestTrack1NormalizationAndTriage(unittest.TestCase):
         self.assertTrue(res["diagnostic_help"]["readonly_diagnostic"])
         self.assertEqual(res["diagnostic_help"]["capabilities"], [])
 
-        # 2) Closeout path A: OPEN module blocks close_run with ScopeDenied (open_modules_pending)!
         from gx_core.p0 import v6_goal
         v6_goal.record_observation(conn, rid, study.materials[0], source="wake-lead-for-close")
         lead_open = study.next_actor("run")
         c_dec = close_decision([])
         c_dec["stop_reason"] = "INSUFFICIENT_DATA"
-        with self.assertRaises(ScopeDenied) as exc_open:
-            study.call(lead_open, v6_native.DECIDE, {"decision": c_dec}, "close-while-open")
-        self.assertEqual(exc_open.exception.details.get("reason"), "open_modules_pending")
-        self.assertIn(diag_id, exc_open.exception.details.get("open_module_ids", []))
+        closed_open_diag = study.call(lead_open, v6_native.DECIDE, {"decision": c_dec}, "close-while-diag-open")
+        self.assertEqual(closed_open_diag["task_status"], "ACCEPTED")
+        self.assertEqual(
+            conn.execute("SELECT status FROM v62_modules WHERE module_instance_id=?", (diag_id,)).fetchone()[0],
+            "CANCELLED",
+        )
+        study.advance()
+        self.assertEqual(study.rows("SELECT status FROM v6_goals"), [{"status": "CLOSED"}])
 
-        # 3) Diagnostic sub-seat completes and submits its report, BEFORE lead_open has seen it!
-        dw = study.next_actor(res["diagnostic_help"]["scope"])
-        study.call(dw, "gx_read_artifact", {"ref": study.materials[0]}, "diag-read-mat")
-        study.call(
-            dw,
+        # Case B: Diagnostic seat completes WITHOUT counterevidence while Lead hasn't refreshed -> close_run succeeds!
+        study2 = _open_wave25_study(self)
+        res2 = study2.call(
+            study2.lead,
+            v6_native.DECIDE,
+            {
+                "decision": {
+                    "rationale": "Request background technical diagnostic check.",
+                    "evidence_refs": [],
+                    "ops": [],
+                    "request_diagnostic_help": {
+                        "reason": "Inspect input mmCIF numbering anomalies.",
+                        "input_refs": [study2.materials[0]],
+                    },
+                }
+            },
+            "lead-active-help-2",
+        )
+        v6_goal.record_observation(study2.conn, study2.run_id, study2.materials[0], source="wake-lead-2")
+        lead2_stale = study2.next_actor("run")
+        dw2 = study2.next_actor(res2["diagnostic_help"]["scope"])
+        study2.call(dw2, "gx_read_artifact", {"ref": study2.materials[0]}, "diag2-read-mat")
+        study2.call(
+            dw2,
             v62_native.REPORT,
             {
-                "operation_key": "diag-help-rep-1",
+                "operation_key": "diag-help-rep-2",
                 "root_cause": "Leading negative residue numbering in author scheme",
                 "failing_handoff": "input_structure:author_seq_id",
             },
-            "diag-submit-help",
+            "diag2-submit-help",
         )
-        # Closeout path B: completed module report NOT yet delivered to lead_open -> StaleRevision(unseen_module_report)!
-        with self.assertRaises(StaleRevision) as exc_unseen:
-            study.call(lead_open, v6_native.DECIDE, {"decision": c_dec}, "close-unseen-report")
-        self.assertEqual(exc_unseen.exception.details.get("reason"), "unseen_module_report")
-        self.assertEqual(exc_unseen.exception.details.get("module_instance_id"), diag_id)
+        closed_unseen_diag = study2.call(lead2_stale, v6_native.DECIDE, {"decision": c_dec}, "close-unseen-diag")
+        self.assertEqual(closed_unseen_diag["task_status"], "ACCEPTED")
+        study2.advance()
+        self.assertEqual(study2.rows("SELECT status FROM v6_goals"), [{"status": "CLOSED"}])
 
-        # After Lead refreshes and receives the delivered report -> closes cleanly!
-        lead_final = study.next_actor("run")
-        closed = study.call(lead_final, v6_native.DECIDE, {"decision": c_dec}, "close-after-delivery")
-        self.assertEqual(closed["task_status"], "ACCEPTED")
-        study.advance()
-        self.assertEqual(study.rows("SELECT status FROM v6_goals"), [{"status": "CLOSED"}])
+        # Case C: Non-diagnostic scientific L1 module STILL blocks BOTH closeout paths
+        # (open_modules_pending when OPEN; unseen_module_report when completed-unseen)!
+        study3 = _open_wave25_study(self)
+        sci_mod = _open_adhoc_module(study3, "sci-l1-close-guard", inputs=study3.materials)
+        sci_id = sci_mod["module_instance_id"]
+        with self.assertRaises(ScopeDenied) as exc_open:
+            study3.call(study3.lead, v6_native.DECIDE, {"decision": c_dec}, "close-while-sci-open")
+        self.assertEqual(exc_open.exception.details.get("reason"), "open_modules_pending")
+        self.assertIn(sci_id, exc_open.exception.details.get("open_module_ids", []))
+
+        sw = study3.next_actor(sci_mod["scope"])
+        study3.call(sw, "gx_read_artifact", {"ref": study3.materials[0]}, "sci-read-mat")
+        study3.call(
+            sw,
+            v62_native.REPORT,
+            {
+                "operation_key": "sci-rep-1",
+                "status": "COMPLETE",
+                "findings": [{"text": "Evaluated target material.", "source_refs": [study3.materials[0]]}],
+                "artifact_refs": [study3.materials[0]],
+                "gaps": [],
+                "next_steps": ["Proceed to closeout."],
+            },
+            "sci-submit-rep",
+        )
+        with self.assertRaises(StaleRevision) as exc_unseen:
+            study3.call(study3.lead, v6_native.DECIDE, {"decision": c_dec}, "close-while-sci-unseen")
+        self.assertEqual(exc_unseen.exception.details.get("reason"), "unseen_module_report")
+        self.assertEqual(exc_unseen.exception.details.get("module_instance_id"), sci_id)
+
+        lead3_final = study3.next_actor("run")
+        closed3 = study3.call(lead3_final, v6_native.DECIDE, {"decision": c_dec}, "close-after-sci-delivery")
+        self.assertEqual(closed3["task_status"], "ACCEPTED")
+        study3.advance()
+        self.assertEqual(study3.rows("SELECT status FROM v6_goals"), [{"status": "CLOSED"}])
 
 
 if __name__ == "__main__":

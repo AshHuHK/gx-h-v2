@@ -41,19 +41,30 @@ def _key(kind, basis):
 
 
 def _waiting(conn, rid):
+    from . import module_hierarchy, v62_reports
     version = v621_goal_scope.active(conn, rid)
     # A private module is represented by its delegated identity, even when it has internal Jobs.
-    items = [dict(kind="module", module_instance_id=m[0], round=m[1]) for m in conn.execute(
-        "SELECT module_instance_id,round FROM v62_modules WHERE run_id=? AND status='OPEN' "
-        "AND (? IS NULL OR goal_version=?) ORDER BY rowid", (rid, version, version)
-    )]
-    from . import v62_reports
+    # Pure read-only diagnostic seats and ordinary L2 consultation workers without counterevidence
+    # do not stall Run convergence or closeout.
+    items = [
+        dict(kind="module", module_instance_id=m["module_instance_id"], round=m["round"])
+        for m in conn.execute(
+            "SELECT * FROM v62_modules WHERE run_id=? AND status='OPEN' "
+            "AND (? IS NULL OR goal_version=?) ORDER BY rowid", (rid, version, version)
+        )
+        if not module_hierarchy.exempt_from_run_closeout(conn, rid, m)
+    ]
     released = v62_reports._released(conn, rid)
-    items.extend(dict(kind="report_release", module_instance_id=m[0], round=m[1]) for m in conn.execute(
-        """SELECT m.module_instance_id,m.round FROM v62_modules m JOIN v62_module_reports r
-           USING(module_instance_id,run_id) WHERE m.run_id=? AND (? IS NULL OR m.goal_version=?)
-           ORDER BY m.rowid""", (rid, version, version)
-    ) if m[0] not in released)
+    items.extend(
+        dict(kind="report_release", module_instance_id=m["module_instance_id"], round=m["round"])
+        for m in conn.execute(
+            """SELECT m.*, r.report_ref FROM v62_modules m JOIN v62_module_reports r
+               USING(module_instance_id,run_id) WHERE m.run_id=? AND (? IS NULL OR m.goal_version=?)
+               ORDER BY m.rowid""", (rid, version, version)
+        )
+        if m["module_instance_id"] not in released
+        and not module_hierarchy.exempt_from_run_closeout(conn, rid, m, report_ref=m["report_ref"])
+    )
     items.extend(dict(kind="node", node_id=n[0], status=n[1]) for n in conn.execute(
         """SELECT n.node_id,n.status FROM v6_nodes n WHERE n.run_id=?
            AND n.status IN ('PENDING','RUNNING','CANCEL_REQUESTED')
@@ -531,12 +542,31 @@ def brief(conn, rid, cursor):
 
 def late_evidence(conn, rid, cursor):
     """The normal Lead event view excludes historical Goals, private workers and accounting."""
-    from . import harness_policy, research_dialogue, v6_goal, v62_lead, v621_policy
+    from . import harness_policy, module_hierarchy, research_dialogue, v6_goal, v62_lead, v621_policy
     private = v62_lead.branch_ids(conn, rid)
     for row in v6_goal._events(conn, rid, cursor):
         kind = row["kind"]
         if kind in ("v62.module.wake", "v6.node.settled", "v6.observation.added", "v62.claim.reassessed",
                     "v62.source.reviewed", "v6.claim.adopted", "v6.intent.changed"):
+            if kind == "v62.module.wake":
+                w_payload = store.loads(row, "payload_json")
+                w_mids = list(w_payload.get("module_instance_ids") or ())
+                w_refs = list(w_payload.get("report_refs") or ())
+                if w_mids:
+                    all_exempt = True
+                    for idx, w_mid in enumerate(w_mids):
+                        mrow = conn.execute(
+                            "SELECT * FROM v62_modules WHERE run_id=? AND module_instance_id=?",
+                            (rid, w_mid),
+                        ).fetchone()
+                        rref = w_refs[idx] if idx < len(w_refs) else None
+                        if mrow is None or not module_hierarchy.exempt_from_run_closeout(
+                            conn, rid, mrow, report_ref=rref
+                        ):
+                            all_exempt = False
+                            break
+                    if all_exempt:
+                        continue
             if not v62_lead.internal_event(row, private):
                 return row["event_id"]
         if kind == "v621.material.assigned" and v621_policy.current(conn, rid):

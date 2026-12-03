@@ -1127,6 +1127,7 @@ def _finish(conn, node, status, *, result=None, job_id=None, source=None, job_st
                     capability=cap_str,
                     action_keys=(cap_str, f"add_node:{cap_str}"),
                     node_id=node["node_id"],
+                    branch_id=current["branch_id"],
                     job_id=job_id,
                     event_id=ev_id,
                 )

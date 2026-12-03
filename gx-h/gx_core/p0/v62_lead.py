@@ -9,6 +9,8 @@ def internal_event(row, branches):
     p = store.loads(row, "payload_json")
     if row["kind"] == "v6.decision.superseded":
         return str(p.get("cause_scope", "")).startswith("module:")
+    if row["kind"] == "v62.module.invalidated":
+        return str(p.get("scope", "")).startswith("module:")
     if row["kind"] not in {"v6.node.settled", "v6.observation.added", "v6.claim.adopted"}:
         return False
     return p.get("branch_id") in branches or p.get("scope") in branches or str(p.get("scope", "")).startswith("module:")

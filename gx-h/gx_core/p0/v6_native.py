@@ -1079,6 +1079,21 @@ def _call(roots, p, original=None):
                         )
             except Exception:
                 pass
+        # Post-commit (outside SQLite write tx!): record shadow ToolPrior candidates from L2 consultation reports!
+        if tool == v62_native.REPORT and isinstance(answer, dict) and answer.get("report_ref") and answer.get("module_instance_id"):
+            try:
+                from . import cross_run_rsi, upgrade_flags
+                rsi_pol = upgrade_flags.rsi_rollout_policy(roots.conn, roots.run_id)
+                if rsi_pol.get("enabled") and rsi_pol.get("site_db_path"):
+                    cross_run_rsi.record_priors_from_consultation_report(
+                        roots.conn,
+                        roots.run_id,
+                        module_instance_id=str(answer["module_instance_id"]),
+                        report_ref=str(answer["report_ref"]),
+                        site_db_path=rsi_pol["site_db_path"],
+                    )
+            except Exception:
+                pass
         return answer
     except StaleRevision as exc:
         if tool == DECIDE:

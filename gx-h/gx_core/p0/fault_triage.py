@@ -1009,6 +1009,7 @@ def record_node_failure(
     receipt_obj = {
         "node_id": node_id,
         "branch_id": node_dict.get("branch_id"),
+        "node_branches": ({node_id: str(node_dict["branch_id"])} if node_dict.get("branch_id") else {}),
         "job_id": node_dict.get("job_id"),
         "decision_ref": cur_origin.get("decision_ref"),
         "goal_version": cur_gv,
@@ -1071,6 +1072,16 @@ def record_node_failure(
         affected = json.loads(existing["affected_node_ids_json"] or "[]")
         if node_id not in affected:
             affected.append(node_id)
+        try:
+            prev_receipt = json.loads(existing["latest_receipt_json"] or "{}")
+        except ValueError:
+            prev_receipt = {}
+        merged_nb = dict(prev_receipt.get("node_branches") or {}) if isinstance(prev_receipt, dict) else {}
+        if isinstance(prev_receipt, dict) and prev_receipt.get("node_id") and prev_receipt.get("branch_id"):
+            merged_nb.setdefault(str(prev_receipt["node_id"]), str(prev_receipt["branch_id"]))
+        if node_dict.get("branch_id"):
+            merged_nb[node_id] = str(node_dict["branch_id"])
+        receipt_obj["node_branches"] = merged_nb
         new_count = len(affected)
         prev_sig = existing["latest_input_signature"]
         substantive_fix = _is_causal_post_fix_recurrence(
@@ -2340,6 +2351,70 @@ def open_diagnostic_for_help_request(
         return None
 
 
+def _incident_node_branches(conn: sqlite3.Connection, run_id: str, inc_row: Mapping[str, Any]) -> dict[str, str]:
+    """Map each affected node_id of an incident to its branch_id."""
+    node_ids: list[str] = []
+    raw_affected = inc_row["affected_node_ids_json"] if "affected_node_ids_json" in inc_row.keys() else None
+    if raw_affected:
+        try:
+            for nid in json.loads(raw_affected) or ():
+                if isinstance(nid, str) and nid and nid not in node_ids:
+                    node_ids.append(nid)
+        except ValueError:
+            pass
+    for field in ("first_node_id", "latest_node_id"):
+        nid = inc_row[field] if field in inc_row.keys() else None
+        if isinstance(nid, str) and nid and nid not in node_ids:
+            node_ids.append(nid)
+    mapping: dict[str, str] = {}
+    if node_ids and _has_table(conn, "v6_nodes"):
+        rows = conn.execute(
+            "SELECT node_id, branch_id FROM v6_nodes WHERE run_id=? AND node_id IN (SELECT value FROM json_each(?))",
+            (run_id, ids.canonical_json(node_ids)),
+        ).fetchall()
+        for r in rows:
+            if r["branch_id"]:
+                mapping[str(r["node_id"])] = str(r["branch_id"])
+    raw_receipt = inc_row["latest_receipt_json"] if "latest_receipt_json" in inc_row.keys() else None
+    if raw_receipt:
+        try:
+            rec = json.loads(raw_receipt)
+            if isinstance(rec, dict):
+                nb_map = rec.get("node_branches")
+                if isinstance(nb_map, dict):
+                    for k, v in nb_map.items():
+                        if isinstance(k, str) and isinstance(v, str) and k in node_ids and v:
+                            mapping.setdefault(k, v)
+                if isinstance(rec.get("branch_id"), str) and rec["branch_id"]:
+                    rnid = str(rec.get("node_id") or (node_ids[-1] if node_ids else "__receipt__"))
+                    if not node_ids or rnid in node_ids:
+                        mapping.setdefault(rnid, rec["branch_id"])
+        except ValueError:
+            pass
+    return mapping
+
+
+def _retry_lineage_targets(conn: sqlite3.Connection, run_id: str, node_id: str | None) -> set[str]:
+    """Return node_ids explicitly linked as retry targets of `node_id` via p0_node_retry_links."""
+    if not node_id or not _has_table(conn, "p0_node_retry_links"):
+        return set()
+    targets: set[str] = set()
+    frontier = {node_id}
+    while frontier:
+        rows = conn.execute(
+            "SELECT retry_of_node_id FROM p0_node_retry_links WHERE run_id=? AND node_id IN (SELECT value FROM json_each(?))",
+            (run_id, ids.canonical_json(sorted(frontier))),
+        ).fetchall()
+        nxt = {
+            str(r["retry_of_node_id"])
+            for r in rows
+            if r["retry_of_node_id"] and str(r["retry_of_node_id"]) not in targets
+        }
+        targets.update(nxt)
+        frontier = nxt
+    return targets
+
+
 def resolve_incidents_on_success(
     conn: sqlite3.Connection,
     run_id: str,
@@ -2349,9 +2424,16 @@ def resolve_incidents_on_success(
     node_id: str | None = None,
     job_id: str | None = None,
     event_id: int | None = None,
+    branch_id: str | None = None,
+    scope: str | None = None,
+    incident_id: str | None = None,
 ) -> dict[str, Any]:
-    """When the original operation succeeds, auto-close any orphaned diagnostic seat and move
-    ordinary technical alerts into history (NEVER hiding or altering substantive counterevidence)."""
+    """When the original operation succeeds on the SAME causal branch/retry chain, auto-close its
+    orphaned diagnostic seat and archive its technical alert into history.
+
+    Strictly forbids cross-branch dismissal: an unrelated branch C succeeding with the same
+    capability NEVER clears pending faults belonging to branch A or branch B.
+    """
     from . import v62_modules
     now = clock.now_iso()
     closed_modules: list[str] = []
@@ -2359,13 +2441,65 @@ def resolve_incidents_on_success(
     resolved_trackers: list[str] = []
 
     def _run(tx: sqlite3.Connection) -> None:
-        if capability and _has_table(tx, "p0_fault_incidents"):
-            rows = tx.execute(
-                "SELECT incident_id, triage_module_id FROM p0_fault_incidents "
-                "WHERE run_id=? AND capability_id=? AND status NOT IN ('RESOLVED', 'RECOVERED')",
-                (run_id, capability),
-            ).fetchall()
+        eff_branch = branch_id
+        if eff_branch is None and node_id and _has_table(tx, "v6_nodes"):
+            nrow = tx.execute(
+                "SELECT branch_id FROM v6_nodes WHERE run_id=? AND node_id=?",
+                (run_id, node_id),
+            ).fetchone()
+            if nrow is not None and nrow["branch_id"]:
+                eff_branch = str(nrow["branch_id"])
+        eff_scope = scope
+        if eff_scope is None and eff_branch and _has_table(tx, "v62_modules"):
+            mrow = tx.execute(
+                "SELECT scope FROM v62_modules WHERE run_id=? AND branch_id=? LIMIT 1",
+                (run_id, eff_branch),
+            ).fetchone()
+            eff_scope = str(mrow["scope"]) if mrow is not None else f"branch:{eff_branch}"
+        retry_targets = _retry_lineage_targets(tx, run_id, node_id)
+
+        if (capability or incident_id) and _has_table(tx, "p0_fault_incidents"):
+            if incident_id:
+                rows = tx.execute(
+                    "SELECT incident_id, triage_module_id, first_node_id, latest_node_id, affected_node_ids_json, latest_receipt_json "
+                    "FROM p0_fault_incidents WHERE run_id=? AND incident_id=? AND status NOT IN ('RESOLVED', 'RECOVERED')",
+                    (run_id, incident_id),
+                ).fetchall()
+            else:
+                rows = tx.execute(
+                    "SELECT incident_id, triage_module_id, first_node_id, latest_node_id, affected_node_ids_json, latest_receipt_json "
+                    "FROM p0_fault_incidents WHERE run_id=? AND capability_id=? AND status NOT IN ('RESOLVED', 'RECOVERED')",
+                    (run_id, capability),
+                ).fetchall()
             for r in rows:
+                if incident_id is None and (eff_branch is not None or retry_targets):
+                    node_branches = _incident_node_branches(tx, run_id, r)
+                    inc_branches = set(node_branches.values())
+                    matched_by_branch = eff_branch is not None and eff_branch in inc_branches
+                    matched_by_retry = bool(retry_targets and (retry_targets & set(node_branches.keys())))
+                    if node_branches and not (matched_by_branch or matched_by_retry):
+                        # Strictly block cross-branch fault dismissal!
+                        continue
+                    # If this incident coalesced failures from multiple distinct branches, only clear
+                    # the nodes belonging to the recovering branch/retry chain; keep other branches active!
+                    if len(inc_branches) > 1:
+                        remaining_nodes = [
+                            nid for nid, bid in node_branches.items()
+                            if bid != eff_branch and nid not in retry_targets
+                        ]
+                        if remaining_nodes:
+                            tx.execute(
+                                "UPDATE p0_fault_incidents SET affected_node_ids_json=?, "
+                                "first_node_id=?, latest_node_id=?, updated_at=? WHERE incident_id=?",
+                                (
+                                    ids.canonical_json(remaining_nodes),
+                                    remaining_nodes[0],
+                                    remaining_nodes[-1],
+                                    now,
+                                    r["incident_id"],
+                                ),
+                            )
+                            continue
                 resolved_incidents.append(r["incident_id"])
                 tx.execute(
                     "UPDATE p0_fault_incidents SET status='RESOLVED', "
@@ -2376,7 +2510,10 @@ def resolve_incidents_on_success(
                 )
                 tmod = r["triage_module_id"]
                 if tmod and _has_table(tx, "v62_modules"):
-                    mrow = tx.execute("SELECT * FROM v62_modules WHERE run_id=? AND module_instance_id=? AND status='OPEN'", (run_id, tmod)).fetchone()
+                    mrow = tx.execute(
+                        "SELECT * FROM v62_modules WHERE run_id=? AND module_instance_id=? AND status='OPEN'",
+                        (run_id, tmod),
+                    ).fetchone()
                     if mrow is not None:
                         try:
                             g = json.loads(mrow["grant_json"] or "{}")
@@ -2387,11 +2524,19 @@ def resolve_incidents_on_success(
                                 closed_modules.append(tmod)
         keys = list(dict.fromkeys([*(action_keys or ()), *([capability] if capability else [])]))
         if keys and _has_table(tx, "p0_decision_fault_tracker"):
-            rows = tx.execute(
-                "SELECT tracker_id, diagnostic_module_id FROM p0_decision_fault_tracker "
-                "WHERE run_id=? AND status != 'RESOLVED' AND action_key IN (SELECT value FROM json_each(?))",
-                (run_id, ids.canonical_json(keys)),
-            ).fetchall()
+            if eff_scope is not None:
+                rows = tx.execute(
+                    "SELECT tracker_id, scope, diagnostic_module_id FROM p0_decision_fault_tracker "
+                    "WHERE run_id=? AND status != 'RESOLVED' AND scope=? "
+                    "AND action_key IN (SELECT value FROM json_each(?))",
+                    (run_id, eff_scope, ids.canonical_json(keys)),
+                ).fetchall()
+            else:
+                rows = tx.execute(
+                    "SELECT tracker_id, scope, diagnostic_module_id FROM p0_decision_fault_tracker "
+                    "WHERE run_id=? AND status != 'RESOLVED' AND action_key IN (SELECT value FROM json_each(?))",
+                    (run_id, ids.canonical_json(keys)),
+                ).fetchall()
             for r in rows:
                 resolved_trackers.append(r["tracker_id"])
                 tx.execute(
@@ -2400,7 +2545,10 @@ def resolve_incidents_on_success(
                 )
                 tmod = r["diagnostic_module_id"]
                 if tmod and tmod not in closed_modules and _has_table(tx, "v62_modules"):
-                    mrow = tx.execute("SELECT * FROM v62_modules WHERE run_id=? AND module_instance_id=? AND status='OPEN'", (run_id, tmod)).fetchone()
+                    mrow = tx.execute(
+                        "SELECT * FROM v62_modules WHERE run_id=? AND module_instance_id=? AND status='OPEN'",
+                        (run_id, tmod),
+                    ).fetchone()
                     if mrow is not None:
                         try:
                             g = json.loads(mrow["grant_json"] or "{}")

@@ -52,7 +52,16 @@ def _branch_brief(conn, task, branch, question):
     """Project only the parent snapshot's shared inputs and this branch's recorded evidence."""
     parent = store.loads(task, "snapshot_json")
     rid, scope, branch_id = task["run_id"], "branch:" + branch["branch_id"], branch["branch_id"]
-    scoped = {key: parent[key] for key in ("run_id", "goal", "goal_version", "head", "intent", "materials", "capabilities")}
+    from . import intent as p0_intent, v6_goal
+    active_intent = p0_intent.active_items(conn, rid)
+    scoped_intent = v6_goal.filter_intent_for_scope(
+        conn, rid, active_intent, scope=scope, branch_id=branch_id, isolated=False
+    )
+    scoped = {key: parent[key] for key in ("run_id", "goal", "goal_version", "head", "materials", "capabilities")}
+    scoped["intent"] = {
+        k: {"value": v["value"], "version": v["version"]}
+        for k, v in scoped_intent.items()
+    }
     nodes = [{key: n[key] for key in ("node_id", "branch_id", "version", "status", "job_id", "result_ref", "outputs")
               if key in n}
              for n in parent["nodes"] if n["branch_id"] == branch_id]

@@ -1079,23 +1079,44 @@ def _own_close_reviews(conn, task, root, turn_id, decision):
 def _require_close_context(conn, run_id, task, root, turn_id, decision):
     # Early watches and sealed rounds are the only ways a module report enters a Run brief.
     # A report may already exist even while its commissioning Lead keeps the round unsealed.
-    from . import v621_goal_scope
+    # Pure read-only diagnostic seats and ordinary L2 consultation workers do NOT block closeout
+    # unless their report contains substantive counterevidence not yet delivered to Run Lead.
+    from . import module_hierarchy, v621_goal_scope
     version = v621_goal_scope.active(conn, run_id)
-    unseen = conn.execute("""
-        SELECT m.module_instance_id FROM v62_modules m JOIN v62_module_reports r USING(module_instance_id)
+    unseen_rows = conn.execute("""
+        SELECT m.*, r.report_ref FROM v62_modules m JOIN v62_module_reports r USING(module_instance_id)
         WHERE m.run_id=? AND (? IS NULL OR m.goal_version=?) AND NOT EXISTS (
             SELECT 1 FROM v62_module_wakes w JOIN events e USING(event_id), json_each(e.payload_json,'$.module_instance_ids') member
             WHERE w.run_id=m.run_id AND w.round=m.round AND w.event_id<=? AND member.value=m.module_instance_id
-        ) LIMIT 1""", (run_id, version, version, task["event_cursor"])).fetchone()
-    if unseen:
+        ) ORDER BY m.rowid""", (run_id, version, version, task["event_cursor"])).fetchall()
+    for urow in unseen_rows:
+        if module_hierarchy.exempt_from_run_closeout(conn, run_id, urow, report_ref=urow["report_ref"]):
+            continue
+        parent_mid = module_hierarchy.parent_of(conn, urow["module_instance_id"])
+        if parent_mid is not None:
+            parent_seen = conn.execute("""
+                SELECT r.receipt_json FROM v62_module_reports r
+                JOIN v62_modules pm USING(run_id, module_instance_id)
+                WHERE r.run_id=? AND r.module_instance_id=?
+                  AND EXISTS (
+                      SELECT 1 FROM v62_module_wakes w JOIN events e USING(event_id),
+                               json_each(e.payload_json,'$.module_instance_ids') member
+                      WHERE w.run_id=pm.run_id AND w.round=pm.round AND w.event_id<=?
+                        AND member.value=pm.module_instance_id
+                  ) LIMIT 1""", (run_id, parent_mid, task["event_cursor"])).fetchone()
+            if parent_seen is not None:
+                prec = json.loads(parent_seen["receipt_json"])
+                if urow["report_ref"] in (prec.get("source_refs") or ()):
+                    continue
         raise StaleRevision("A completed module report needs a fresh Lead decision before closure",
-                            details={"reason": "unseen_module_report", "module_instance_id": unseen[0],
+                            details={"reason": "unseen_module_report", "module_instance_id": urow["module_instance_id"],
                                      "brief_cursor": task["event_cursor"]})
     open_mods = [
-        r[0] for r in conn.execute(
-            "SELECT module_instance_id FROM v62_modules WHERE run_id=? AND status='OPEN' "
+        r["module_instance_id"] for r in conn.execute(
+            "SELECT * FROM v62_modules WHERE run_id=? AND status='OPEN' "
             "AND (? IS NULL OR goal_version=?) ORDER BY rowid", (run_id, version, version)
         ).fetchall()
+        if not module_hierarchy.exempt_from_run_closeout(conn, run_id, r)
     ]
     if open_mods:
         raise ScopeDenied(
@@ -1730,12 +1751,17 @@ def commit(conn, plan):
                 from . import fault_triage
                 action_keys = [k for c in admitted_caps for k in (c, f"add_node:{c}")]
                 fault_triage.resolve_incidents_on_success(
-                    conn, run_id, action_keys=action_keys, event_id=None,
+                    conn,
+                    run_id,
+                    action_keys=action_keys,
+                    event_id=None,
+                    scope=task["scope"],
+                    branch_id=module["branch_id"] if module is not None else None,
                 )
             if close_context is not None:
                 from . import fault_triage
                 fault_triage.resolve_incidents_on_success(
-                    conn, run_id, action_keys=("close_run",), event_id=None,
+                    conn, run_id, action_keys=("close_run",), event_id=None, scope=task["scope"],
                 )
         if request["decision"].get("approve_nodes"):
             from . import v62_evidence
@@ -1822,6 +1848,8 @@ def commit(conn, plan):
             run_id,
             action_keys=("gx_decide_revision", f"decide:{task['scope']}", "close_run" if close_context is not None else "decide"),
             event_id=receipt["event_id"],
+            scope=task["scope"],
+            branch_id=module["branch_id"] if module is not None else None,
         )
         from . import research_dialogue, v621_policy
         if decision.get("pi_questions"):
@@ -1870,6 +1898,21 @@ def commit(conn, plan):
                 if op["op"] == "stop_branch":
                     from . import v62_modules
                     v62_modules.cancel_for_graph(conn, run_id, op["branch"], reason=op["reason"])
+                elif op["op"] == "close_run":
+                    from . import module_hierarchy, v62_modules, v621_goal_scope
+                    c_ver = v621_goal_scope.active(conn, run_id)
+                    for mrow in conn.execute(
+                        "SELECT * FROM v62_modules WHERE run_id=? AND status='OPEN' "
+                        "AND (? IS NULL OR goal_version=?) ORDER BY rowid",
+                        (run_id, c_ver, c_ver),
+                    ).fetchall():
+                        if module_hierarchy.exempt_from_run_closeout(conn, run_id, mrow):
+                            v62_modules._end(
+                                conn,
+                                mrow,
+                                "CANCELLED",
+                                "Run closed; exempt diagnostic or consultation module auto-settled",
+                            )
         if task["scope"] == "run":
             from . import v62_reports
             v62_reports.release_parent_rounds(conn, run_id, task_id)

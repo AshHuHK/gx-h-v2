@@ -453,3 +453,149 @@ def has_unseen_child_wake(
             (run_id, parent_module_instance_id, int(after_event_id)),
         ).fetchone()
     )
+
+
+def is_readonly_diagnostic(module_row: Any) -> bool:
+    if module_row is None:
+        return False
+    try:
+        grant = json.loads(module_row["grant_json"] or "{}")
+    except (ValueError, KeyError, TypeError):
+        return False
+    return bool(isinstance(grant, dict) and grant.get("diagnostic_readonly"))
+
+
+def report_has_counterevidence(
+    conn: sqlite3.Connection,
+    run_id: str,
+    report_ref: str | None,
+) -> bool:
+    """Return True iff the published module report bundle contains substantive counterevidence."""
+    if not report_ref:
+        return False
+    if has_tables(conn):
+        wrow = conn.execute(
+            "SELECT has_counterevidence FROM p0_module_child_wakes WHERE run_id=? AND report_ref=? LIMIT 1",
+            (run_id, report_ref),
+        ).fetchone()
+        if wrow is not None and int(wrow["has_counterevidence"] or 0) == 1:
+            return True
+    try:
+        from ..artifacts import ArtifactService
+        bundle = ArtifactService(conn).read_json(report_ref)
+    except Exception:
+        return False
+    if not isinstance(bundle, dict):
+        return False
+    return any(
+        isinstance(f, dict) and f.get("kind") == "counterevidence"
+        for f in (bundle.get("findings") or ())
+    )
+
+
+def exempt_from_run_closeout(
+    conn: sqlite3.Connection,
+    run_id: str,
+    module_row: Any,
+    *,
+    report_ref: str | None = None,
+) -> bool:
+    """Pure read-only diagnostic seats and ordinary L2 consultation workers do not block Run closeout,
+    UNLESS a completed report contains substantive counterevidence affecting scientific conclusions."""
+    if module_row is None:
+        return False
+    mid = module_row["module_instance_id"]
+    is_exempt_role = is_readonly_diagnostic(module_row) or is_ordinary_consultation(conn, mid)
+    if not is_exempt_role:
+        return False
+    if report_ref is not None and report_has_counterevidence(conn, run_id, report_ref):
+        return False
+    return True
+
+
+def child_report_summaries(
+    conn: sqlite3.Connection,
+    run_id: str,
+    parent_module_instance_id: str,
+) -> list[dict[str, Any]]:
+    """Build concise, traceable short-answer summaries of completed child L2 workers for parent L1's brief."""
+    from ..artifacts import ArtifactService
+    from . import v62_reports
+
+    wakes = child_wakes_for_parent(conn, run_id, parent_module_instance_id)
+    if not wakes:
+        return []
+    assets = ArtifactService(conn)
+    out: list[dict[str, Any]] = []
+    for wake in wakes:
+        cid = wake["child_module_instance_id"]
+        mrow = conn.execute(
+            "SELECT module_instance_id, focus, expected_delivery, status, grant_json "
+            "FROM v62_modules WHERE run_id=? AND module_instance_id=?",
+            (run_id, cid),
+        ).fetchone()
+        if mrow is None:
+            continue
+        entry: dict[str, Any] = {
+            "module_instance_id": cid,
+            "focus": mrow["focus"],
+            "status": wake["child_status"] or mrow["status"],
+            "event_id": wake["event_id"],
+            "has_counterevidence": bool(wake["has_counterevidence"]),
+        }
+        rref = wake.get("report_ref")
+        if rref:
+            entry["report_ref"] = rref
+            rrow = conn.execute(
+                "SELECT receipt_json FROM v62_module_reports WHERE run_id=? AND report_ref=?",
+                (run_id, rref),
+            ).fetchone()
+            if rrow is not None:
+                rec = json.loads(rrow["receipt_json"])
+                entry["source_refs"] = list(rec.get("source_refs") or ())
+            try:
+                bundle = assets.read_json(rref)
+                if isinstance(bundle, dict):
+                    entry["findings"] = [
+                        {k: f[k] for k in ("text", "source_refs", "kind") if k in f}
+                        for f in (bundle.get("findings") or ())
+                        if isinstance(f, dict)
+                    ]
+                    if bundle.get("gaps"):
+                        entry["gaps"] = list(bundle["gaps"])
+                    if bundle.get("next_steps"):
+                        entry["next_steps"] = list(bundle["next_steps"])
+                    if bundle.get("artifact_refs"):
+                        entry["artifact_refs"] = list(bundle["artifact_refs"])
+                    ce = v62_reports.project_counterevidence(bundle, report_ref=rref, include_metadata=True)
+                    if ce:
+                        entry["counterevidence"] = ce
+                        entry["has_counterevidence"] = True
+            except Exception:
+                pass
+        out.append(entry)
+    return out
+
+
+def delivered_child_refs(
+    conn: sqlite3.Connection,
+    run_id: str,
+    parent_module_instance_id: str,
+) -> list[str]:
+    """Return report_refs and released source_refs from completed child L2 workers visible to parent L1."""
+    refs: list[str] = []
+    for wake in child_wakes_for_parent(conn, run_id, parent_module_instance_id):
+        rref = wake.get("report_ref")
+        if not rref:
+            continue
+        refs.append(rref)
+        rrow = conn.execute(
+            "SELECT receipt_json FROM v62_module_reports WHERE run_id=? AND report_ref=?",
+            (run_id, rref),
+        ).fetchone()
+        if rrow is not None:
+            rec = json.loads(rrow["receipt_json"])
+            for sref in rec.get("source_refs") or ():
+                if isinstance(sref, str) and sref:
+                    refs.append(sref)
+    return list(dict.fromkeys(refs))

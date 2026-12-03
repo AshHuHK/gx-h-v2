@@ -132,12 +132,13 @@ def _operations(conn, row):
 
 
 def visible_refs(conn, row, *, verified_jobs=None):
-    from . import python_transform, v621_assignment
+    from . import module_hierarchy, python_transform, v621_assignment
     grant = json.loads(row["grant_json"])
     refs = list(grant["input_refs"])
     refs.extend(grant.get("guidance_attachment_refs", ()))
     refs.extend(m["artifact_ref"] for m in v621_assignment.for_module(conn, row))
     refs.extend(python_transform.scope_refs(conn, row["run_id"], row["scope"]))
+    refs.extend(module_hierarchy.delivered_child_refs(conn, row["run_id"], row["module_instance_id"]))
     refs.extend(n["result_ref"] for n in _nodes(conn, row) if n["result_ref"])
     if verified_jobs is None:
         # Authority is attached to the collector's frozen task, including after a cold claim.
@@ -313,13 +314,34 @@ def _brief(conn, row, nodes, proofs):
     )
     predecessor_handoff = grant.get("predecessor_handoff") or snapshot.get("predecessor_handoff")
     from . import intent as p0_intent
-    live_intent = dict(snapshot["intent"]) if isinstance(snapshot.get("intent"), dict) else {}
+    is_isolated = grant.get("communication") == "isolated"
+    merged_intent = dict(snapshot["intent"]) if isinstance(snapshot.get("intent"), dict) else {}
     for item_id, item in p0_intent.active_items(conn, row["run_id"]).items():
-        live_intent[item_id] = {
+        merged_intent[item_id] = {
             "item_type": item["item_type"],
             "version": item["version"],
             "value": item["value"],
         }
+    live_intent = v6_goal.filter_intent_for_scope(
+        conn,
+        row["run_id"],
+        merged_intent,
+        scope=row["scope"],
+        branch_id=row["branch_id"],
+        module_instance_id=row["module_instance_id"],
+        isolated=is_isolated,
+    )
+    child_reports = module_hierarchy.child_report_summaries(conn, row["run_id"], row["module_instance_id"])
+    open_child_mods = [
+        {
+            "module_instance_id": c["module_instance_id"],
+            "scope": c["scope"],
+            "focus": c["focus"],
+            "status": c["status"],
+            "consultation_kind": c.get("consultation_kind"),
+        }
+        for c in module_hierarchy.open_children(conn, row["run_id"], row["module_instance_id"])
+    ]
     brief_dict = {
         **({"harness_policy": marker} if modern else {}),
         **({"subscribed_topics": subscriptions} if subscriptions else {}),
@@ -328,6 +350,8 @@ def _brief(conn, row, nodes, proofs):
         **({"latest_guidance_reply": latest_guidance_reply} if latest_guidance_reply else {}),
         **({"predecessor_handoff": predecessor_handoff} if predecessor_handoff else {}),
         **({"fault_triage_context": triage_ctx} if triage_ctx else {}),
+        **({"child_module_reports": child_reports} if child_reports else {}),
+        **({"open_child_modules": open_child_mods} if open_child_mods else {}),
         **({"researcher_handoff": True, "peer_hints": research_handoff.inbox(conn, row["run_id"], row["scope"])}
            if handoff else {}),
         "run_id": row["run_id"],
@@ -434,12 +458,24 @@ def _brief(conn, row, nodes, proofs):
 
 
 def _pending_input(conn, row, task):
-    from . import harness_policy, research_topics
-    if not task or not harness_policy.active(conn,row["run_id"]):
+    from . import harness_policy, module_hierarchy, research_topics
+    if not task:
         return False
     cursor = conn.execute("SELECT event_cursor FROM research_contexts WHERE context_ref=?",
                           (task["context_ref"],)).fetchone()
     if not cursor:
+        return False
+    if module_hierarchy.has_unseen_child_wake(
+        conn, row["run_id"], row["module_instance_id"], after_event_id=cursor[0]
+    ):
+        return True
+    if conn.execute(
+        "SELECT 1 FROM events WHERE run_id=? AND event_id>? AND kind='v6.node.settled' "
+        "AND json_extract(payload_json,'$.branch_id')=? LIMIT 1",
+        (row["run_id"], cursor[0], row["branch_id"]),
+    ).fetchone():
+        return True
+    if not harness_policy.active(conn, row["run_id"]):
         return False
     if research_topics.pending(conn, row, after=cursor[0]):
         return True
@@ -508,7 +544,12 @@ def _new_task(tx, row, *, previous=None, verified_nodes=None, proofs=()):
     if current and (current["status"] in v6_goal.ACTIVE_TASKS or current["task_id"] != previous):
         return None
     nodes = _nodes(tx, row)
-    if any(n["status"] not in v6_jobs.NODE_TERMINAL for n in nodes) and not _pending_input(tx, row, current):
+    from . import module_hierarchy
+    has_inflight_work = (
+        any(n["status"] not in v6_jobs.NODE_TERMINAL for n in nodes)
+        or bool(module_hierarchy.open_children(tx, rid, row["module_instance_id"]))
+    )
+    if has_inflight_work and not _pending_input(tx, row, current):
         return None
     if verified_nodes is not None and verified_nodes != nodes:
         return None
@@ -1562,7 +1603,12 @@ def commit_open(conn, plan):
         )
         from . import fault_triage
         fault_triage.resolve_incidents_on_success(
-            tx, rid, action_keys=("gx_open_module",), event_id=open_event_id
+            tx,
+            rid,
+            action_keys=("gx_open_module",),
+            event_id=open_event_id,
+            scope=parent["scope"],
+            branch_id=parent_mod["branch_id"] if parent_mod is not None else None,
         )
         return answer
 
@@ -1641,6 +1687,30 @@ def _end(tx, row, status, reason):
             evidence_level="EXECUTION_OBSERVED",
         )
     else:
+        for cwake in module_hierarchy.child_wakes_for_parent(tx, rid, instance):
+            if (
+                int(cwake.get("has_counterevidence") or 0) == 1
+                and int(cwake.get("counterevidence_escalated_to_run") or 0) == 0
+                and cwake.get("report_ref")
+            ):
+                cmid = cwake["child_module_instance_id"]
+                cmod = tx.execute(
+                    "SELECT * FROM v62_modules WHERE run_id=? AND module_instance_id=?",
+                    (rid, cmid),
+                ).fetchone()
+                crep = tx.execute(
+                    "SELECT receipt_json FROM v62_module_reports WHERE run_id=? AND module_instance_id=?",
+                    (rid, cmid),
+                ).fetchone()
+                if cmod is not None and crep is not None:
+                    v62_reports._wake(
+                        tx, cmod, "module:" + cmid, "counterevidence_from_consultation", [json.loads(crep["receipt_json"])]
+                    )
+                    tx.execute(
+                        "UPDATE p0_module_child_wakes SET counterevidence_escalated_to_run=1 "
+                        "WHERE run_id=? AND parent_module_instance_id=? AND child_module_instance_id=?",
+                        (rid, instance, cmid),
+                    )
         v62_reports.release_round(tx, row)
     v62_budget.close_if_settled(tx, row["budget_ref"])
     return True
@@ -1724,8 +1794,12 @@ def _progress(conn, row):
     reason = v62_budget.exhausted(conn, row) or v62_reports.exhausted_report_repairs(conn, task)
     if not reason and task and task["status"] in v6_goal.ACTIVE_TASKS:
         return False
-    if (not reason and any(n["status"] not in v6_jobs.NODE_TERMINAL for n in _nodes(conn, row))
-            and not _pending_input(conn, row, task)):
+    from . import module_hierarchy
+    has_inflight_work = (
+        any(n["status"] not in v6_jobs.NODE_TERMINAL for n in _nodes(conn, row))
+        or bool(module_hierarchy.open_children(conn, rid, row["module_instance_id"]))
+    )
+    if not reason and has_inflight_work and not _pending_input(conn, row, task):
         return False
     if not reason and worker_slot_exhausted(conn, row, task):
         reason = "module worker task allowance exhausted"

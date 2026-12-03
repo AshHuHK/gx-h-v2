@@ -1738,6 +1738,9 @@ class Roots:
                 if out.get("reason") == "endpoint_use_unspecified":
                     out.update({key: exc.details[key] for key in ("missing_fields", "more_missing_fields")
                                 if key in exc.details})
+                if out.get("reason") == "cross_candidate_metric_mismatch":
+                    out.update({key: exc.details[key] for key in ("selected_objects", "claimed_objects", "mismatches")
+                                if key in exc.details})
             elif isinstance(exc, GxError) and p.get("tool") in ("gx_reply_module", "gx_request_guidance"):
                 status = exc.code
                 out.update(code=exc.code, **{key: exc.details[key] for key in (

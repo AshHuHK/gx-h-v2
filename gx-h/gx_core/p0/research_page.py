@@ -192,18 +192,31 @@ def complete_decision(result):
     if rendered["unresolved"]:
         lines.extend([label("## Limitations", "## 适用范围与未决问题"), "",
                       *("- " + item for item in rendered["unresolved"]), ""])
-    readings = decision.get("used_endpoints", [])
+    readings = decision.get("formal_readings") or decision.get("used_endpoints", [])
     if readings:
         lines.extend([label("## Cited readings", "## 决定引用的读数"), ""])
         for item in readings:
-            reading = item["reading"]
-            metric = reading.get("metric_id") or reading["observable"]
-            value = reading.get("display")
-            if value is None:
-                value = " ".join(str(x) for x in (reading["value"], reading.get("unit")) if x is not None)
-            lines.append(f"- {metric} · {value} · "
-                         f"{reading.get('output_name') or item['source_ref']} · "
-                         f"{label('delivery event', '送达事件')} {item['event_id']}")
+            if "reading" in item:
+                reading = item["reading"]
+                metric = reading.get("metric_id") or reading["observable"]
+                value = reading.get("display")
+                if value is None:
+                    value = " ".join(str(x) for x in (reading["value"], reading.get("unit")) if x is not None)
+                src_label = reading.get("output_name") or item["source_ref"]
+                ev_id = item["event_id"]
+                obj_prefix = ""
+            else:
+                metric = item.get("metric_id") or "metric"
+                value = item.get("display")
+                if value is None:
+                    unit = item.get("unit")
+                    value = " ".join(str(x) for x in (item.get("value"), unit) if x is not None and x != "1")
+                src_label = item.get("cite") or item.get("output_name") or item.get("source_ref")
+                ev_id = item.get("delivery_event_id")
+                obj_prefix = f"{item['object']} · " if item.get("object") else ""
+            lines.append(f"- {obj_prefix}{metric} · {value} · "
+                         f"{src_label} · "
+                         f"{label('delivery event', '送达事件')} {ev_id}")
         lines.append("")
     if decision.get("evidence_refs"):
         lines.extend([label("## Evidence", "## 依据"), "",
@@ -212,6 +225,34 @@ def complete_decision(result):
                   f"{label('closed at event', '结题事件')} {result['closure']['closed_event']}",
                   "", label("[Scientific record](result.json)", "[原始研究记录](result.json)")])
     return "\n".join(lines) + "\n"
+
+
+def _formal_readings_table(readings, zh):
+    if not readings:
+        return []
+    has_obj = any(r.get("object") for r in readings)
+    lines = ["## 正式读数" if zh else "## Formal readings", ""]
+    if has_obj:
+        lines.extend([
+            "| 对象 | 指标 | 数值 | 单位 | 来源引用 |" if zh else "| Object | Metric | Value | Unit | Citation |",
+            "|---|---|---|---|---|",
+        ])
+    else:
+        lines.extend([
+            "| 指标 | 数值 | 单位 | 来源引用 |" if zh else "| Metric | Value | Unit | Citation |",
+            "|---|---|---|---|",
+        ])
+    for r in readings:
+        metric = _cell(r.get("metric_id") or "metric")
+        val = r.get("display") if r.get("display") is not None else r.get("value")
+        unit = r.get("unit") or ""
+        cite = r.get("cite") or r.get("source_ref") or ""
+        if has_obj:
+            lines.append(f"| {_cell(r.get('object') or '—')} | {metric} | {_cell(val)} | {_cell(unit)} | `{_cell(cite)}` |")
+        else:
+            lines.append(f"| {metric} | {_cell(val)} | {_cell(unit)} | `{_cell(cite)}` |")
+    lines.append("")
+    return lines
 
 
 def page(result):
@@ -232,6 +273,8 @@ def page(result):
     gp = result.get("grounded_presentation")
     ev_table = result.get("evidence_table")
     enzyme_summary = result.get("enzyme_formal_summary")
+    formal_readings = result.get("formal_readings") or []
+    formal_audit = result.get("formal_reading_audit") or {}
     if isinstance(enzyme_summary, dict) and not (isinstance(gp, dict) and gp.get("grounded_from_evidence_table")):
         from . import enzyme_report_projection
         lines = [tr("# Research findings", "# 研究结论"), ""]
@@ -257,24 +300,51 @@ def page(result):
     elif isinstance(gp, dict) and isinstance(ev_table, dict):
         from . import evidence_audit_closeout
         lines = [gp.get("title") or tr("# Research findings", "# 研究结论"), ""]
-        for text in dict.fromkeys([gp.get("summary") or "", gp.get("core_conclusion") or ""]):
-            if text:
-                lines.extend([text, ""])
-        table_md = evidence_audit_closeout.render_evidence_table_markdown(ev_table, zh=zh)
-        if table_md:
-            lines.extend([table_md.rstrip("\n"), ""])
-        if isinstance(enzyme_summary, dict):
-            from . import enzyme_report_projection
-            lines.extend([enzyme_report_projection.render_markdown(enzyme_summary, zh=zh).rstrip("\n"), ""])
-        hyp_text = (gp.get("hypotheses_and_next_steps") or "").strip()
-        if hyp_text:
+        if formal_readings and formal_audit.get("overclaim_detected") and not gp.get("grounded_from_evidence_table"):
+            lines.extend([formal_audit.get("formal_summary") or "", ""])
+            lines.extend(_formal_readings_table(formal_readings, zh))
+            orig_bits = [p for p in dict.fromkeys([final["reason"].strip(), final["rationale"].strip()]) if p]
+            if orig_bits:
+                lines.extend([
+                    tr("## Original Lead Narrative (Unendorsed for Unbacked Objects)", "## 原始结题叙述（未获正式读数背书部分已隔离）"),
+                    "",
+                    *orig_bits,
+                    "",
+                ])
+            finding = formal_audit.get("formal_summary") or ""
+        else:
+            for text in dict.fromkeys([gp.get("summary") or "", gp.get("core_conclusion") or ""]):
+                if text:
+                    lines.extend([text, ""])
+            if formal_readings:
+                lines.extend(_formal_readings_table(formal_readings, zh))
+            table_md = evidence_audit_closeout.render_evidence_table_markdown(ev_table, zh=zh)
+            if table_md:
+                lines.extend([table_md.rstrip("\n"), ""])
+            if isinstance(enzyme_summary, dict):
+                from . import enzyme_report_projection
+                lines.extend([enzyme_report_projection.render_markdown(enzyme_summary, zh=zh).rstrip("\n"), ""])
+            hyp_text = (gp.get("hypotheses_and_next_steps") or "").strip()
+            if hyp_text:
+                lines.extend([
+                    gp.get("hypotheses_heading") or tr("## Hypotheses & Next-Step Recommendations", "## 假设与下一步建议"),
+                    "",
+                    hyp_text,
+                    "",
+                ])
+            finding = gp.get("core_conclusion") or ""
+    elif formal_readings and formal_audit.get("overclaim_detected"):
+        lines = [tr("# Research findings", "# 研究结论"), "", formal_audit.get("formal_summary") or "", ""]
+        lines.extend(_formal_readings_table(formal_readings, zh))
+        orig_bits = [p for p in dict.fromkeys([final["reason"].strip(), final["rationale"].strip()]) if p]
+        if orig_bits:
             lines.extend([
-                gp.get("hypotheses_heading") or tr("## Hypotheses & Next-Step Recommendations", "## 假设与下一步建议"),
+                tr("## Original Lead Narrative (Unendorsed for Unbacked Objects)", "## 原始结题叙述（未获正式读数背书部分已隔离）"),
                 "",
-                hyp_text,
+                *orig_bits,
                 "",
             ])
-        finding = gp.get("core_conclusion") or ""
+        finding = formal_audit.get("formal_summary") or ""
     else:
         lines = [tr("# Research findings", "# 研究结论"), ""]
         reason = _excerpt(final["reason"], 133 if zh else 230)
@@ -282,6 +352,8 @@ def page(result):
         for text in dict.fromkeys([reason, finding]):
             if text:
                 lines.extend([text, ""])
+        if formal_readings:
+            lines.extend(_formal_readings_table(formal_readings, zh))
     predictions = result["predictions"]
     if predictions:
         lines.extend([tr("## Original predictions", "## 原始预测"), "",

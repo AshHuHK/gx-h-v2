@@ -21,6 +21,49 @@ def registered(conn, run_id, source_ref):
             if m.get("schema") == v621_metrics.SCHEMA]
 
 
+_ROW_OBJECT_KEYS = (
+    "sample",
+    "sample_id",
+    "object",
+    "object_id",
+    "subject",
+    "candidate",
+    "candidate_id",
+    "sequence",
+    "binder_sequence",
+    "specimen",
+    "member_id",
+    "variant",
+    "design_id",
+    "entry",
+    "record_id",
+    "compound",
+    "compound_id",
+    "material",
+    "name",
+    "label",
+)
+
+
+def row_object_label(metric):
+    """Return a concise sample/candidate/object label for a metric row when present."""
+    if not isinstance(metric, dict):
+        return None
+    for container_key in ("scope", "selectors"):
+        container = metric.get(container_key)
+        if not isinstance(container, dict):
+            continue
+        for key in _ROW_OBJECT_KEYS:
+            val = container.get(key)
+            if isinstance(val, str) and val.strip():
+                return val.strip()
+    for key in ("object", "subject", "sample", "candidate", "label"):
+        val = metric.get(key)
+        if isinstance(val, str) and val.strip():
+            return val.strip()
+    return None
+
+
 def compact_rows(metrics, source_ref=None):
     # Report/Job namespace plus digest prefix identifies even repeated names across specimens.
     # Expand colliding prefixes rather than silently mapping an alias to the wrong measurement.
@@ -28,14 +71,19 @@ def compact_rows(metrics, source_ref=None):
     for m in metrics:
         digest = m["metric_ref"].removeprefix("metric_")
         prefixes.setdefault(digest[:12], []).append(digest)
+    labels = [row_object_label(m) for m in metrics]
+    distinct_labels = {lbl for lbl in labels if lbl}
+    include_object = len(distinct_labels) > 1
     result = []
-    for m in metrics:
+    for m, obj_label in zip(metrics, labels, strict=True):
         digest = m["metric_ref"].removeprefix("metric_")
         length = 12
         while any(other != digest and other[:length] == digest[:length] for other in prefixes[digest[:12]]):
             length += 1
         key = digest[:length]
         row = {"key": key, "id": m["metric_id"], "value": m["display"], "unit": m["unit"]}
+        if include_object and obj_label:
+            row["object"] = obj_label
         if source_ref:
             row["cite"] = f"{source_ref}#{key}"
         result.append(row)

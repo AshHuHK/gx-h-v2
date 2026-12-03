@@ -217,6 +217,41 @@ def export(conn, rid, directory, invocation):
         result["presentation"] = preference
     lang_pref = (preference or {}).get("language") if isinstance(preference, dict) else None
     zh = (lang_pref == "zh") if lang_pref else bool(re.search(r"[\u3400-\u9fff]", str(goal or "")))
+    if final.get("used_endpoints"):
+        from . import v623_endpoint_use
+        formal_readings = v623_endpoint_use.build_formal_readings_from_used_endpoints(
+            conn, rid, final["used_endpoints"]
+        )
+        run_metric_details = {}
+        run_by_source = {}
+        for job in science.get("jobs", ()):
+            for out_item in job.get("outputs", ()):
+                art = out_item.get("artifact_ref")
+                for m in out_item.get("metrics", ()):
+                    if isinstance(m, dict) and m.get("metric_ref"):
+                        run_metric_details[m["metric_ref"]] = m
+                        if art:
+                            run_by_source.setdefault(art, set()).add(m["metric_ref"])
+        for used_item in final["used_endpoints"]:
+            mref = used_item.get("metric_ref")
+            src = used_item.get("source_ref")
+            if mref and isinstance(used_item.get("reading"), dict):
+                run_metric_details.setdefault(mref, used_item["reading"])
+                if src:
+                    run_by_source.setdefault(src, set()).add(mref)
+        formal_audit = v623_endpoint_use.audit_formal_reading_endorsement(
+            conn,
+            rid,
+            texts=[final["rendered"]["reason"], final["rendered"]["rationale"]],
+            formal_readings=formal_readings,
+            metric_details=run_metric_details,
+            by_source=run_by_source,
+            extra_artifact_refs=final.get("evidence_refs", ()),
+            zh=zh,
+        )
+        final["formal_readings"] = formal_readings
+        result["formal_readings"] = formal_readings
+        result["formal_reading_audit"] = formal_audit
     from . import enzyme_report_projection
     enzyme_summary = enzyme_report_projection.build_projection(
         conn,

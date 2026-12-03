@@ -85,6 +85,8 @@ class Prepared:
     routing_receipts: tuple = ()
     closeout_evidence_table: dict | None = None
     closeout_presentation_zh: bool = True
+    formal_readings: tuple = ()
+    formal_reading_audit: dict | None = None
 
 
 def authority(conn, *, run_id, task_id, lease_id, thread_id, turn_id):
@@ -773,21 +775,41 @@ def prepare(conn, *, run_id, task_id, lease_id, thread_id, turn_id, call_id, dec
             resolved_routing_receipts.append((node_id, dict(rec)))
     closeout_evidence_table = None
     closeout_presentation_zh = True
+    formal_readings = ()
+    formal_reading_audit = None
     if any(item["spec"]["op"] == "close_run" for item in ops):
         from . import evidence_audit_closeout, report_language, upgrade_flags
+        pref = report_language.current(conn, run_id)
+        if isinstance(pref, dict) and pref.get("language"):
+            closeout_presentation_zh = pref["language"] == "zh"
+        else:
+            import re as _re
+            closeout_presentation_zh = bool(_re.search(r"[\u3400-\u9fff]", str(goal["goal"] or "")))
         if upgrade_flags.evidence_table_and_async_audit(conn, run_id):
             closeout_evidence_table = evidence_audit_closeout.build_evidence_table(conn, run_id)
-            pref = report_language.current(conn, run_id)
-            if isinstance(pref, dict) and pref.get("language"):
-                closeout_presentation_zh = pref["language"] == "zh"
-            else:
-                import re as _re
-                closeout_presentation_zh = bool(_re.search(r"[\u3400-\u9fff]", str(goal["goal"] or "")))
+        if selected and inventory is not None:
+            fr = v623_endpoint_use.build_formal_readings(conn, run_id, selected, metrics, inventory)
+            formal_readings = tuple(fr)
+            close_texts = [
+                decision.get("rationale") or "",
+                *(item["spec"].get("reason") or "" for item in ops if item["spec"]["op"] == "close_run"),
+            ]
+            formal_reading_audit = v623_endpoint_use.audit_formal_reading_endorsement(
+                conn,
+                run_id,
+                texts=close_texts,
+                formal_readings=fr,
+                metric_details=metrics,
+                by_source=inventory[0],
+                extra_artifact_refs=decision.get("evidence_refs", ()),
+                zh=closeout_presentation_zh,
+            )
     return Prepared(request, thread_id, turn_id, call_id, manifest, ids.canonical_json(graph), result, ops,
                     aliases, watches, funding, terms, config_pin, cap_pins, costs, dependencies, inventory,
                     comparison, selected, observed_prompt, quantity_progress, governing_adoptions,
                     pending_selections, env_notices, tuple(requested_named_slots),
-                    tuple(resolved_routing_receipts), closeout_evidence_table, closeout_presentation_zh)
+                    tuple(resolved_routing_receipts), closeout_evidence_table, closeout_presentation_zh,
+                    formal_readings, formal_reading_audit)
 
 
 def _probe_node_environments(conn, run_id, ops, *, pending_bindings=None, visible_refs=()):
@@ -1280,7 +1302,7 @@ def commit(conn, plan):
         if plan.endpoint_inventory is not None:
             read_process_refs = (
                 v623_endpoint_use.lead_read_sources(conn, task, root)
-                if close_context is not None and claim_lineage["covered_evidence_refs"]
+                if close_context is not None
                 else None
             )
             endpoint_use = v623_endpoint_use.verify(
@@ -1289,6 +1311,10 @@ def commit(conn, plan):
                 claim_covered_refs=claim_lineage["covered_evidence_refs"] or None,
                 read_process_refs=read_process_refs,
             )
+            if close_context is not None and plan.formal_readings:
+                endpoint_use["formal_readings"] = list(plan.formal_readings)
+                if plan.formal_reading_audit is not None:
+                    endpoint_use["formal_reading_audit"] = dict(plan.formal_reading_audit)
             decision_facts["endpoint_use"] = endpoint_use
             if close_context is not None:
                 close_context.update({k: v for k, v in endpoint_use.items() if k != "receipts"})

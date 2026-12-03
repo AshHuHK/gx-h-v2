@@ -524,6 +524,10 @@ class Roots:
                 if isinstance(gc, dict) and gc.get("guidance_id"):
                     if delivered["event_id"] != f"guidance:{gc['guidance_id']}":
                         return
+                mc = t_input.get("module_continuation") if isinstance(t_input, dict) else None
+                if isinstance(mc, dict) and mc.get("module_instance_id"):
+                    if delivered["event_id"] != f"module_turn:{row['task_id']}:a{row['attempt']}":
+                        return
             from ..research.records import record_attempt_failure
             clean = turn.get("status") == "completed"
             failure = "agent_execution_failure" if clean else "infrastructure_failure"
@@ -854,7 +858,167 @@ class Roots:
                 rebound = self._rebind_for_guidance(task, lease["lease_id"], attempt, gc)
                 if rebound is not None:
                     return rebound
+            mc = self._resolve_module_continuation(task, attempt, seat)
+            if isinstance(mc, dict) and mc.get("resume_thread_id"):
+                rebound = self._rebind_for_module(task, lease["lease_id"], attempt, mc)
+                if rebound is not None:
+                    return rebound
             return self._new_row(task=task, lease=lease["lease_id"], attempt=attempt)
+
+    def _task_module_continuation(self, row):
+        if not row or not row.get("task_id"):
+            return None
+        trow = self.conn.execute("SELECT input_json FROM tasks WHERE task_id=?", (row["task_id"],)).fetchone()
+        if not trow:
+            return None
+        t_input = store.loads(trow, "input_json", {})
+        mc = t_input.get("module_continuation") if isinstance(t_input, dict) else None
+        if not isinstance(mc, dict) or not mc.get("module_instance_id"):
+            return None
+        return mc
+
+    def _resolve_module_continuation(self, task, attempt, seat):
+        if not self.mode.decision_task(task) or not harness_policy.active(self.conn, self.run_id):
+            return None
+        t_input = store.loads(task, "input_json", {})
+        if not isinstance(t_input, dict):
+            return None
+        brief_obj = t_input.get("brief")
+        if not isinstance(brief_obj, dict) or not v62_native.module_scope(brief_obj):
+            return None
+        mc = t_input.get("module_continuation")
+        if isinstance(mc, dict) and mc.get("resume_thread_id"):
+            return mc
+        if attempt <= 1:
+            return None
+        from . import module_hierarchy
+        mid = module_hierarchy.module_instance_from_scope(brief_obj.get("scope"))
+        if not mid:
+            return None
+        resumable = module_hierarchy.last_resumable_thread(
+            self.conn, self.run_id, mid, expected_pool_id=seat.get("pool_id") if isinstance(seat, dict) else None
+        )
+        if resumable is None:
+            return None
+        return {
+            "module_instance_id": mid,
+            "previous_task_id": task["task_id"],
+            "resume_thread_id": resumable["thread_id"],
+            "resume_pool_id": resumable["pool_id"] or (seat.get("pool_id") if isinstance(seat, dict) else None),
+            "interrupted_recovery": True,
+        }
+
+    def _rebind_for_module(self, task, lease_id, attempt, mc):
+        """Rebind an OPEN module's existing live thread in-place to preserve identity and conversation."""
+        orig_tid = mc.get("resume_thread_id")
+        orig_pool = mc.get("resume_pool_id")
+        mid = mc.get("module_instance_id")
+        if not orig_tid or not mid:
+            return None
+        orig = self._binding(orig_tid)
+        if orig is None or orig["state"] == "archived_main":
+            return None
+        if orig_pool and self._pool_for_row(orig) != orig_pool:
+            return None
+        if orig.get("wait_job_id"):
+            return None
+        if self.conn.execute("SELECT 1 FROM p0_root_terminals WHERE thread_id=?", (orig_tid,)).fetchone():
+            return None
+        if orig.get("lease_id"):
+            live_lease = self.conn.execute(
+                "SELECT 1 FROM leases l JOIN tasks t ON t.task_id=l.task_id "
+                "WHERE l.lease_id=? AND l.released_at IS NULL AND t.status IN ('CLAIMED','RUNNING') AND t.task_id<>?",
+                (orig["lease_id"], task["task_id"]),
+            ).fetchone()
+            if live_lease is not None:
+                return None
+        t_input = store.loads(task, "input_json", {})
+        frozen = t_input["brief"]
+        if attempt > 1 and v62_native.module_scope(frozen):
+            from . import v62_modules
+            frozen = v62_modules.recovery_context(self.conn, self.run_id, frozen)
+            t_input["brief"] = frozen
+        mc_saved = {**mc, "resumed_attempt": int(attempt), "resume_pool_id": orig_pool or self._pool_for_row(orig)}
+        t_input["module_continuation"] = mc_saved
+        self.conn.execute("UPDATE tasks SET input_json=? WHERE task_id=?", (store._j(t_input), task["task_id"]))
+        tool_names = [tool["name"] for tool in v6_native.tool_specs(WORKER_TOOLS, frozen, conn=self.conn, run_id=self.run_id)]
+        brief = v6_native.PREFIX + ids.canonical_json(frozen)
+        encoded_tools = ids.canonical_json(tool_names)
+        prev_snapshot = {
+            "root_key": orig["root_key"],
+            "task_id": orig["task_id"],
+            "attempt": orig["attempt"],
+            "lease_id": orig["lease_id"],
+            "brief": orig["brief"],
+            "tool_names_json": orig.get("tool_names_json"),
+            "cwd": orig["cwd"],
+            "pool_id": self._pool_for_row(orig),
+        }
+        from . import module_hierarchy
+        module_hierarchy.save_previous_root_snapshot(self.conn, mid, prev_snapshot)
+        self.conn.execute(
+            "UPDATE p0_roots SET task_id=?, attempt=?, lease_id=?, brief=?, tool_names_json=?, state='bound', goal_desired=NULL "
+            "WHERE root_key=?",
+            (task["task_id"], attempt, lease_id, brief, encoded_tools, orig["root_key"]),
+        )
+        self.conn.execute(
+            "UPDATE leases SET principal=? WHERE lease_id=? AND released_at IS NULL",
+            (orig_tid, lease_id),
+        )
+        module_hierarchy.record_thread_binding(
+            self.conn,
+            run_id=self.run_id,
+            scope=frozen.get("scope"),
+            thread_id=orig_tid,
+            pool_id=self._pool_for_row(orig),
+            root_key=orig["root_key"],
+        )
+        self._allow_refs(orig["root_key"], frozen.get("evidence_refs", ()))
+        return self._row(orig["root_key"])
+
+    def _fallback_module_row(self, row, mc, reason_text):
+        """Restore the previous module root row and allocate a fresh same-pool thread carrying full module context."""
+        from . import module_hierarchy
+        mid = mc["module_instance_id"]
+        with store.transaction(self.conn, transaction_owner="NativeRoot", operation="module_resume_fallback", run_id=self.run_id):
+            prev = module_hierarchy.load_previous_root_snapshot(self.conn, mid)
+            task = self.conn.execute("SELECT * FROM tasks WHERE task_id=?", (row["task_id"],)).fetchone()
+            lease_id = row["lease_id"]
+            attempt = row["attempt"]
+            if prev.get("root_key") == row["root_key"]:
+                self.conn.execute(
+                    "UPDATE p0_roots SET task_id=?, attempt=?, lease_id=?, brief=?, tool_names_json=? WHERE root_key=?",
+                    (
+                        prev.get("task_id"),
+                        prev.get("attempt"),
+                        prev.get("lease_id"),
+                        prev.get("brief") or row["brief"],
+                        prev.get("tool_names_json"),
+                        row["root_key"],
+                    ),
+                )
+                self.conn.execute(
+                    "UPDATE leases SET principal=NULL WHERE lease_id=? AND released_at IS NULL",
+                    (lease_id,),
+                )
+            t_input = store.loads(task, "input_json", {})
+            brief_obj = dict(t_input.get("brief") or {})
+            brief_obj["module_recovery_context"] = {
+                "continuation_mode": "fallback_new_thread",
+                "module_instance_id": mid,
+                "original_thread_id": mc.get("resume_thread_id"),
+                "pool_id": mc.get("resume_pool_id"),
+                "fallback_reason": reason_text,
+            }
+            t_input["brief"] = brief_obj
+            t_input["module_continuation"] = {**mc, "fallback_used": True}
+            self.conn.execute("UPDATE tasks SET input_json=? WHERE task_id=?", (store._j(t_input), task["task_id"]))
+            refreshed_task = self.conn.execute("SELECT * FROM tasks WHERE task_id=?", (task["task_id"],)).fetchone()
+            fresh = self._new_row(task=refreshed_task, lease=lease_id, attempt=attempt)
+            if mc.get("resume_pool_id") and seat_routing.roots_has_pool_columns(self.conn):
+                self.conn.execute("UPDATE p0_roots SET pool_id=? WHERE root_key=?", (mc["resume_pool_id"], fresh["root_key"]))
+                fresh = self._row(fresh["root_key"])
+            return fresh
 
     def _task_guidance_continuation(self, row, *, include_resumed=False):
         if not row or not row.get("task_id"):
@@ -1175,6 +1339,21 @@ class Roots:
             if row["lease_id"]:
                 self.conn.execute("UPDATE leases SET principal=? WHERE lease_id=? AND released_at IS NULL",
                                   (tid,row["lease_id"]))
+            if row["task_id"]:
+                drow = self.conn.execute(
+                    "SELECT scope FROM v6_decision_tasks WHERE run_id=? AND task_id=?",
+                    (self.run_id, row["task_id"]),
+                ).fetchone()
+                if drow and drow["scope"] and str(drow["scope"]).startswith("module:"):
+                    from . import module_hierarchy
+                    module_hierarchy.record_thread_binding(
+                        self.conn,
+                        run_id=self.run_id,
+                        scope=drow["scope"],
+                        thread_id=tid,
+                        pool_id=self._pool_for_row(row),
+                        root_key=row["root_key"],
+                    )
         return tid
 
     def _verify_settings(self, row, response, settings=None):
@@ -1282,6 +1461,7 @@ class Roots:
 
     def _materialize(self, row, *, fallback_reason=None):
         gc = self._task_guidance_continuation(row)
+        mc = None if gc is not None else self._task_module_continuation(row)
         if row["thread_id"]:
             tid = row["thread_id"]
             try:
@@ -1290,6 +1470,10 @@ class Roots:
                 if gc is not None and tid == gc.get("resume_thread_id"):
                     reason_text = str(exc)[:500]
                     fresh = self._fallback_guidance_row(row, gc, reason_text)
+                    return self._materialize(fresh, fallback_reason=reason_text)
+                if mc is not None and tid == mc.get("resume_thread_id"):
+                    reason_text = str(exc)[:500]
+                    fresh = self._fallback_module_row(row, mc, reason_text)
                     return self._materialize(fresh, fallback_reason=reason_text)
                 if not _missing_thread(exc, tid):
                     raise
@@ -1306,6 +1490,19 @@ class Roots:
                     guidance_id=gc["guidance_id"],
                     continuation_mode="resumed_same_thread",
                     resumed_thread_id=tid,
+                    pool_id=self._pool_for_row(row),
+                )
+            elif mc is not None and tid == mc.get("resume_thread_id"):
+                from . import module_hierarchy
+                module_hierarchy.record_thread_resumed(
+                    self.conn,
+                    run_id=self.run_id,
+                    module_instance_id=mc["module_instance_id"],
+                    task_id=row["task_id"],
+                    attempt=row["attempt"],
+                    continuation_mode="resumed_same_thread",
+                    thread_id=tid,
+                    original_thread_id=tid,
                     pool_id=self._pool_for_row(row),
                 )
             if row["task_id"] is None and self._main_needs_new_tools(row) and tid not in self.active_turns:
@@ -1356,6 +1553,20 @@ class Roots:
                 resumed_thread_id=tid,
                 pool_id=self._pool_for_row(row),
                 fallback_reason=fallback_reason or "original_root_unavailable",
+            )
+        elif mc is not None:
+            from . import module_hierarchy
+            module_hierarchy.record_thread_resumed(
+                self.conn,
+                run_id=self.run_id,
+                module_instance_id=mc["module_instance_id"],
+                task_id=row["task_id"],
+                attempt=row["attempt"],
+                continuation_mode="fallback_new_thread",
+                thread_id=tid,
+                original_thread_id=mc.get("resume_thread_id"),
+                pool_id=self._pool_for_row(row),
+                fallback_reason=fallback_reason or "original_thread_unavailable",
             )
         return tid
 
@@ -1525,6 +1736,18 @@ class Roots:
         gc = self._task_guidance_continuation(row, include_resumed=True)
         if gc is not None:
             event_id = f"guidance:{gc['guidance_id']}"
+            existing_turn = self.conn.execute(
+                "SELECT turn_id FROM p0_root_deliveries WHERE thread_id=? AND event_id=? "
+                "AND method='turn/start' AND state='acknowledged' ORDER BY rowid DESC LIMIT 1",
+                (tid, event_id),
+            ).fetchone()
+            if existing_turn and existing_turn["turn_id"]:
+                return {**self._binding(tid), "turn_id": existing_turn["turn_id"]}
+            receipt = self.deliver(tid, row["brief"], event_id=event_id)
+            return {**self._binding(tid), "turn_id": receipt["turn_id"]}
+        mc = self._task_module_continuation(row)
+        if mc is not None:
+            event_id = f"module_turn:{row['task_id']}:a{row['attempt']}"
             existing_turn = self.conn.execute(
                 "SELECT turn_id FROM p0_root_deliveries WHERE thread_id=? AND event_id=? "
                 "AND method='turn/start' AND state='acknowledged' ORDER BY rowid DESC LIMIT 1",

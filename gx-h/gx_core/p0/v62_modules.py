@@ -245,9 +245,23 @@ def _brief(conn, row, nodes, proofs):
         "goal_version",
     )
     module = {k: row[k] for k in fields}
-    for field in ("researcher", "route_intent", "communication"):
+    for field in ("researcher", "route_intent", "communication", "deliverable_stage"):
         if field in grant:
             module[field] = grant[field]
+    from . import module_hierarchy
+    hinfo = module_hierarchy.get_hierarchy(conn, row["module_instance_id"])
+    mod_depth = int(hinfo["depth"]) if hinfo else int(grant.get("depth", 1))
+    mod_role = (hinfo["module_role"] if hinfo else grant.get("module_role")) or module_hierarchy.ROLE_STAGE_LEAD
+    module["depth"] = mod_depth
+    module["module_role"] = mod_role
+    parent_mid = (hinfo["parent_module_instance_id"] if hinfo else grant.get("parent_module_instance_id"))
+    if parent_mid:
+        module["parent_module_instance_id"] = parent_mid
+        module["parent_scope"] = (hinfo["parent_scope"] if hinfo else grant.get("parent_scope")) or f"module:{parent_mid}"
+    else:
+        module["parent_scope"] = "run"
+    if hinfo and hinfo.get("deliverable_stage") and "deliverable_stage" not in module:
+        module["deliverable_stage"] = hinfo["deliverable_stage"]
     from . import budget_pool, prerequisites, v62_budget
     if budget_pool.enabled(conn, row["run_id"]):
         funds = v62_budget.view_for_scope(conn, row["run_id"], row["scope"])
@@ -540,6 +554,22 @@ def _new_task(tx, row, *, previous=None, verified_nodes=None, proofs=()):
         row["budget_ref"],
         seat_spec=seat_spec,
     )
+    from . import harness_policy, module_hierarchy
+    if previous is not None and harness_policy.active(tx, rid):
+        resumable = module_hierarchy.last_resumable_thread(
+            tx, rid, row["module_instance_id"], expected_pool_id=seat_spec.get("pool_id") if seat_spec else None
+        )
+        if resumable is not None:
+            t_row = tx.execute("SELECT input_json FROM tasks WHERE task_id=?", (tid,)).fetchone()
+            if t_row is not None:
+                t_in = json.loads(t_row["input_json"])
+                t_in["module_continuation"] = {
+                    "module_instance_id": row["module_instance_id"],
+                    "previous_task_id": previous,
+                    "resume_thread_id": resumable["thread_id"],
+                    "resume_pool_id": resumable["pool_id"] or (seat_spec.get("pool_id") if seat_spec else None),
+                }
+                tx.execute("UPDATE tasks SET input_json=? WHERE task_id=?", (store._j(t_in), tid))
     handoff = _material_handoff(tx, row, current) or _intent_refresh_handoff(tx, row, current)
     if handoff:
         store.append_event(tx, run_id=rid, kind="v62.module.worker_task_continued", actor=OWNER,
@@ -898,7 +928,8 @@ def prepare_open(conn, *, run_id, task_id, lease_id, thread_id, turn_id, call_id
     from . import harness_policy
     autonomous = harness_policy.active(conn, run_id)
     extra = (
-        {"researcher", "method_choices", "communication", "route_intent", "budget_estimates", "predecessor_module_instance_id"}
+        {"researcher", "method_choices", "communication", "route_intent", "budget_estimates",
+         "predecessor_module_instance_id", "deliverable_stage"}
         if autonomous else set()
     )
     required = {
@@ -924,7 +955,7 @@ def prepare_open(conn, *, run_id, task_id, lease_id, thread_id, turn_id, call_id
     if not required <= payload.keys():
         raise SchemaInvalid("Invalid fields for a module delegation")
     _strings(payload, ["module_id", "module_version", "focus", "expected_delivery", "operation_key"])
-    _strings(payload, [k for k in ("researcher", "route_intent", "seat_category", "predecessor_module_instance_id") if k in payload])
+    _strings(payload, [k for k in ("researcher", "route_intent", "seat_category", "predecessor_module_instance_id", "deliverable_stage") if k in payload])
     if payload.get("communication", "shared") not in ("shared", "isolated"):
         raise SchemaInvalid("communication must be shared or isolated")
     refs = _list(payload["input_refs"], "input_refs")
@@ -1020,7 +1051,10 @@ def prepare_open(conn, *, run_id, task_id, lease_id, thread_id, turn_id, call_id
         grant["method_options"] = local_choices
         if "method_choices" in payload:
             grant["explicit_method_choices"] = True
-    grant.update({k: payload[k] for k in ("researcher", "communication", "route_intent", "budget_estimates", "predecessor_module_instance_id") if k in payload})
+    grant.update({k: payload[k] for k in ("researcher", "communication", "route_intent", "budget_estimates", "predecessor_module_instance_id", "deliverable_stage") if k in payload})
+    grant.setdefault("depth", 1)
+    grant.setdefault("module_role", "stage_lead")
+    grant.setdefault("parent_scope", "run")
     if handoffs:
         grant["predecessor_handoff"] = handoffs
     if decl.get("method_profiles"):
@@ -1127,6 +1161,18 @@ def commit_open(conn, plan):
                 store._j(plan.snapshot),
                 store._j(p.get("wake_on", [])),
             ),
+        )
+        from . import module_hierarchy
+        module_hierarchy.record_hierarchy(
+            tx,
+            module_instance_id=instance,
+            run_id=rid,
+            parent_module_instance_id=plan.grant.get("parent_module_instance_id"),
+            parent_scope=plan.grant.get("parent_scope", "run"),
+            depth=int(plan.grant.get("depth", 1)),
+            module_role=str(plan.grant.get("module_role", module_hierarchy.ROLE_STAGE_LEAD)),
+            deliverable_stage=plan.grant.get("deliverable_stage"),
+            consultation_kind=plan.grant.get("consultation_kind"),
         )
         from . import seat_routing
         from ..plugins import goal as providers

@@ -231,7 +231,30 @@ def page(result):
               "mixed":tr("Mixed evidence", "证据不一致"), "undetermined":tr("Undetermined", "未定")}
     gp = result.get("grounded_presentation")
     ev_table = result.get("evidence_table")
-    if isinstance(gp, dict) and isinstance(ev_table, dict):
+    enzyme_summary = result.get("enzyme_formal_summary")
+    if isinstance(enzyme_summary, dict) and not (isinstance(gp, dict) and gp.get("grounded_from_evidence_table")):
+        from . import enzyme_report_projection
+        lines = [tr("# Research findings", "# 研究结论"), ""]
+        if enzyme_summary.get("overclaim_detected"):
+            lines.extend([enzyme_summary.get("grounded_summary") or "", ""])
+            lines.extend([enzyme_report_projection.render_markdown(enzyme_summary, zh=zh).rstrip("\n"), ""])
+            orig_bits = [p for p in dict.fromkeys([final["reason"].strip(), final["rationale"].strip()]) if p]
+            if orig_bits:
+                lines.extend([
+                    tr("## Original Closing Narrative & Next-Step Recommendations", "## 原始结题说明与后续建议"),
+                    "",
+                    *orig_bits,
+                    "",
+                ])
+            finding = enzyme_summary.get("grounded_summary") or ""
+        else:
+            reason = _excerpt(final["reason"], 133 if zh else 230)
+            finding = _finding(final["rationale"], 185 if zh else 350)
+            for text in dict.fromkeys([reason, finding]):
+                if text:
+                    lines.extend([text, ""])
+            lines.extend([enzyme_report_projection.render_markdown(enzyme_summary, zh=zh).rstrip("\n"), ""])
+    elif isinstance(gp, dict) and isinstance(ev_table, dict):
         from . import evidence_audit_closeout
         lines = [gp.get("title") or tr("# Research findings", "# 研究结论"), ""]
         for text in dict.fromkeys([gp.get("summary") or "", gp.get("core_conclusion") or ""]):
@@ -240,6 +263,9 @@ def page(result):
         table_md = evidence_audit_closeout.render_evidence_table_markdown(ev_table, zh=zh)
         if table_md:
             lines.extend([table_md.rstrip("\n"), ""])
+        if isinstance(enzyme_summary, dict):
+            from . import enzyme_report_projection
+            lines.extend([enzyme_report_projection.render_markdown(enzyme_summary, zh=zh).rstrip("\n"), ""])
         hyp_text = (gp.get("hypotheses_and_next_steps") or "").strip()
         if hyp_text:
             lines.extend([

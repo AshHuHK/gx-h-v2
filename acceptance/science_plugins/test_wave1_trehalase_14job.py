@@ -5,18 +5,133 @@ same-run-key reopen (+0 Job / +0 Turn).
 from __future__ import annotations
 
 from contextlib import closing
+import copy
+import hashlib
 import json
 import os
 from pathlib import Path
+import runpy
 import subprocess
 import sys
 import tempfile
 import time
+from types import SimpleNamespace
 import unittest
 
 ROOT = Path(__file__).resolve().parents[2]
 SITE_ROOT = os.environ.get("GX_ASH_PROJ_ROOT")
 TRE_LIVE = ROOT / "acceptance/science_plugins/trehalase_design/live"
+P26208_LIVE = ROOT / "acceptance/science_plugins/enzyme_activity/live"
+P26208_DATA = ROOT / "acceptance/science_plugins/enzyme_activity/p26208"
+PLUGINS = ROOT / "gx-h/plugins/installed"
+
+LEGAL_POINT_ESTIMATE_PATTERNS = frozenset({
+    "concordant_favorable",
+    "concordant_unfavorable",
+    "mixed_or_tied",
+})
+
+
+def summarize_activity_review(
+    review_doc: dict,
+    *,
+    endpoint_rows: list[dict] | None = None,
+    completed_job_count: int | None = None,
+    artifact_ref: str | None = None,
+) -> dict:
+    """Validate producer point_estimate_pattern enum, read registered metrics by key,
+    extract per-endpoint cohorts[].n_paired, and build factual closing wording."""
+    rows = review_doc.get("rows")
+    if not isinstance(rows, list) or not rows:
+        raise ValueError("Activity review report is missing a non-empty 'rows' list.")
+    pattern_counts = {k: 0 for k in sorted(LEGAL_POINT_ESTIMATE_PATTERNS)}
+    favorable_ids: list[str] = []
+    for idx, row in enumerate(rows):
+        vid = row.get("id") if isinstance(row, dict) else f"row[{idx}]"
+        if not isinstance(row, dict) or "point_estimate_pattern" not in row or row["point_estimate_pattern"] is None:
+            raise ValueError(
+                f"Activity review row {idx} (variant={vid!r}) is missing required field 'point_estimate_pattern'."
+            )
+        pat = row["point_estimate_pattern"]
+        if pat not in LEGAL_POINT_ESTIMATE_PATTERNS:
+            raise ValueError(
+                f"Activity review row {idx} (variant={vid!r}) has illegal point_estimate_pattern={pat!r}; "
+                f"expected one of {sorted(LEGAL_POINT_ESTIMATE_PATTERNS)}."
+            )
+        pattern_counts[pat] += 1
+        if pat == "concordant_favorable":
+            favorable_ids.append(str(vid))
+
+    if "n_variants" not in review_doc or "n_observed_variants" not in review_doc:
+        raise ValueError("Activity review report must declare 'n_variants' and 'n_observed_variants'.")
+    n_variants = int(review_doc["n_variants"])
+    n_observed_variants = int(review_doc["n_observed_variants"])
+    if n_variants != len(rows):
+        raise ValueError(f"Activity review n_variants={n_variants} disagrees with len(rows)={len(rows)}.")
+
+    metric_refs: list[str] = []
+    registered_values: dict[str, int] = {}
+    if endpoint_rows is not None:
+        by_id = {row.get("id"): row for row in endpoint_rows if isinstance(row, dict) and row.get("id")}
+        for metric_id, expected_val in (
+            ("n_variants", n_variants),
+            ("n_observed_variants", n_observed_variants),
+        ):
+            if metric_id not in by_id:
+                raise ValueError(
+                    f"Registered endpoint metric {metric_id!r} missing from endpoint_rows "
+                    f"(available={sorted(by_id)})."
+                )
+            entry = by_id[metric_id]
+            raw_val = entry.get("value")
+            parsed = int(str(raw_val).split()[0])
+            if parsed != expected_val:
+                raise ValueError(
+                    f"Registered endpoint {metric_id!r}={parsed} disagrees with report value {expected_val}."
+                )
+            registered_values[metric_id] = parsed
+            if artifact_ref and entry.get("key"):
+                metric_refs.append(f"{artifact_ref}#{entry['key']}")
+
+    cohorts = review_doc.get("cohorts")
+    if not isinstance(cohorts, list):
+        raise ValueError("Activity review report must contain a 'cohorts' list.")
+    per_endpoint_paired: dict[str, int] = {}
+    for cidx, cohort in enumerate(cohorts):
+        if not isinstance(cohort, dict) or "endpoint" not in cohort or "n_paired" not in cohort:
+            raise ValueError(f"Activity review cohorts[{cidx}] is missing 'endpoint' or 'n_paired'.")
+        per_endpoint_paired[str(cohort["endpoint"])] = int(cohort["n_paired"])
+
+    n_favorable = pattern_counts["concordant_favorable"]
+    parent_id = review_doc.get("parent_id", "unknown")
+    temp_c = review_doc.get("temperature_c")
+    ph = review_doc.get("ph")
+    dur = review_doc.get("duration_minutes")
+    per_ep_desc = (
+        ", ".join(f"{ep}={cnt}" for ep, cnt in sorted(per_endpoint_paired.items()))
+        if per_endpoint_paired
+        else "none (0 cohorts)"
+    )
+    job_prefix = f"Completed jobs: {completed_job_count}. " if completed_job_count is not None else ""
+    closing_reason = (
+        f"{job_prefix}Parent {parent_id}: {n_variants} variants evaluated; "
+        f"{n_favorable}/{n_variants} concordant_favorable under formal joint model gate; "
+        f"{n_observed_variants}/{n_variants} unique variants with paired experimental observations "
+        f"at {temp_c} C / pH {ph} / {dur} min (per-endpoint n_paired: {per_ep_desc})."
+    )
+    return {
+        "parent_id": parent_id,
+        "completed_job_count": completed_job_count,
+        "n_variants": n_variants,
+        "n_observed_variants": n_observed_variants,
+        "n_favorable": n_favorable,
+        "favorable_ids": favorable_ids,
+        "pattern_counts": pattern_counts,
+        "per_endpoint_paired": per_endpoint_paired,
+        "registered_values": registered_values,
+        "metric_refs": metric_refs,
+        "closing_reason": closing_reason,
+    }
 
 EXPECTED_14_LOGICAL_JOBS = [
     ("n01_horizyn", "horizyn1-author-search@1"),
@@ -404,34 +519,44 @@ class Wave1Trehalase14JobTests(unittest.TestCase):
                 self.assertEqual(in_by_role["panel"], panel_sha)
                 self.assertEqual(in_by_role["assay"], assay_sha)
 
-            # Verify combined review output matches original scientific observations (0/6 strict pass, 0 paired observed)
+            # Verify combined review output via producer point_estimate_pattern enum & registered metrics by key
             review_out = job_map["n14_act_review"]["outputs"]["report.json"]
             review_doc = json.loads(assets.read_bytes(review_out["artifact_ref"], expected_sha256=review_out["sha256"]))
             self.assertEqual(len(review_doc["rows"]), 6)
             self.assertEqual({r["id"] for r in review_doc["rows"]}, {"R375K", "D508N", "A530D", "R610E", "K461E", "F388M"})
-            self.assertEqual(sum(1 for r in review_doc["rows"] if r.get("combined_verdict") == "supported_for_followup"), 0)
 
             # Close Run and verify same-run-key reopen adds +0 jobs
             v6_goal.ensure_task(db, rid)
             call_close = lead(db, rid, state)
             call_close("gx_read_artifact", {"ref": review_out["artifact_ref"]})
             ep_page = call_close("gx_read_artifact", {"ref": review_out["artifact_ref"], "endpoint_offset": 0})
-            metric_refs = [
-                f"{review_out['artifact_ref']}#{row['key']}"
-                for row in (ep_page.get("endpoint_rows") or [])[:1]
-            ]
+            summary = summarize_activity_review(
+                review_doc,
+                endpoint_rows=ep_page.get("endpoint_rows") or [],
+                completed_job_count=len(all_jobs),
+                artifact_ref=review_out["artifact_ref"],
+            )
+            self.assertEqual(summary["completed_job_count"], 14)
+            self.assertEqual(summary["n_variants"], 6)
+            self.assertEqual(summary["n_favorable"], 0)
+            self.assertEqual(summary["n_observed_variants"], 0)
+            self.assertEqual(summary["per_endpoint_paired"], {})
+            self.assertEqual(summary["registered_values"], {"n_variants": 6, "n_observed_variants": 0})
+            self.assertEqual(len(summary["metric_refs"]), 2)
             close_decision = {
                 "ops": [{
                     "op": "close_run",
-                    "reason": "All 14 trehalase jobs succeeded on Nth1 (P32356); 0/6 passed strict joint model gate; 0/6 have paired 60C/30min experimental retention measurements.",
+                    "reason": summary["closing_reason"],
                     "claim_refs": [],
-                    "unresolved": ["Experimental 60 C / pH 7 / 30 min residual activity for all 6 Nth1 variants remains unmeasured."],
+                    "unresolved": [
+                        f"Experimental 60 C / pH 7 / 30 min catalytic observations remain unmeasured "
+                        f"({summary['n_observed_variants']}/{summary['n_variants']} variants paired)."
+                    ],
                 }],
                 "evidence_refs": [review_out["artifact_ref"]],
+                "metric_refs": summary["metric_refs"],
                 "rationale": "Complete 14-Job Wave 1C verification.",
             }
-            if metric_refs:
-                close_decision["metric_refs"] = metric_refs
             call_close("gx_decide_revision", {"decision": close_decision})
             v6_jobs.advance(db, rid)
 
@@ -459,7 +584,305 @@ class Wave1Trehalase14JobTests(unittest.TestCase):
                     },
                     "jobs": job_map,
                     "review_report": review_doc,
+                    "review_summary": summary,
                 }, indent=2, default=str) + "\n", encoding="utf-8")
+
+    def test_03_archived_nth1_review_patterns_zero_null_km_and_unique_variant_counts(self):
+        """Phase A.1 + A.2 CPU offline acceptance reusing real archived 14-job & P26208 artifacts."""
+        receipt = json.loads((TRE_LIVE / "receipt.json").read_bytes())
+        archived_result = json.loads((TRE_LIVE / "result.json").read_bytes())
+        archived_jobs = archived_result.get("jobs") or []
+        self.assertEqual(len(archived_jobs), 14)
+
+        archived_review = json.loads((TRE_LIVE / "glycosidase-activity-review-report.json").read_bytes())
+        summary = summarize_activity_review(
+            archived_review,
+            endpoint_rows=[
+                {"id": "n_variants", "key": "k_nv", "value": f"{archived_review['n_variants']} variants"},
+                {"id": "n_observed_variants", "key": "k_no", "value": f"{archived_review['n_observed_variants']} variants"},
+            ],
+            completed_job_count=len(archived_jobs),
+            artifact_ref="gxa_archived_nth1_review",
+        )
+        self.assertEqual(summary["completed_job_count"], 14)
+        self.assertEqual(summary["n_variants"], 6)
+        self.assertEqual(summary["n_favorable"], 0)
+        self.assertEqual(summary["n_observed_variants"], 0)
+        self.assertEqual(summary["per_endpoint_paired"], {})
+        self.assertEqual(summary["registered_values"], {"n_variants": 6, "n_observed_variants": 0})
+        self.assertIn("Completed jobs: 14.", summary["closing_reason"])
+        self.assertIn("0/6 concordant_favorable", summary["closing_reason"])
+        self.assertEqual(
+            summary["metric_refs"],
+            ["gxa_archived_nth1_review#k_nv", "gxa_archived_nth1_review#k_no"],
+        )
+
+        # In-memory flip of ONE row to concordant_favorable must yield count == 1 and updated closing text
+        flipped = copy.deepcopy(archived_review)
+        flipped["rows"][0]["point_estimate_pattern"] = "concordant_favorable"
+        flipped_summary = summarize_activity_review(flipped, completed_job_count=14)
+        self.assertEqual(flipped_summary["n_favorable"], 1)
+        self.assertEqual(flipped_summary["favorable_ids"], [flipped["rows"][0]["id"]])
+        self.assertIn("1/6 concordant_favorable", flipped_summary["closing_reason"])
+
+        # Missing field or illegal enum must raise locatable diagnostic naming the variant & field
+        missing_pat = copy.deepcopy(archived_review)
+        target_vid = missing_pat["rows"][2]["id"]
+        del missing_pat["rows"][2]["point_estimate_pattern"]
+        with self.assertRaisesRegex(ValueError, rf"{target_vid}.*point_estimate_pattern"):
+            summarize_activity_review(missing_pat)
+
+        illegal_pat = copy.deepcopy(archived_review)
+        illegal_pat["rows"][1]["point_estimate_pattern"] = "supported_for_followup"
+        with self.assertRaisesRegex(ValueError, r"illegal point_estimate_pattern"):
+            summarize_activity_review(illegal_pat)
+
+        # Re-execute real @2 review.py on archived Nth1 5 inputs: verify legal zero rate, null missing,
+        # illegal Km==0, and cross-endpoint unique variant counting
+        review_mod = runpy.run_path(str(PLUGINS / "org.gx.glycosidase-activity/1.1.0/job-scripts/review.py"))
+        spearman = runpy.run_path(str(PLUGINS / "org.gx.glycosidase-stability/1.1.0/job-scripts/compare.py"))["spearman"]
+        parents = json.loads((PLUGINS / "org.gx.glycosidase-stability/1.1.0/parents.json").read_bytes())
+        substrates = json.loads((PLUGINS / "org.gx.glycosidase-activity/1.1.0/substrates.json").read_bytes())
+
+        reports = [
+            json.loads((TRE_LIVE / "catapro-activity-report.json").read_bytes()),
+            json.loads((TRE_LIVE / "catpred-activity-report.json").read_bytes()),
+            json.loads((TRE_LIVE / "dltkcat-activity-report.json").read_bytes()),
+        ]
+        stability = json.loads((TRE_LIVE / "glycosidase-stability-compare-report.json").read_bytes())
+        base_meas = json.loads((TRE_LIVE / "trehalase-assay-materials-activity-measurements.json").read_bytes())
+        base_cond = {"substrate_id": "CHEBI:16551", "temperature_c": 60, "ph": 7.0, "duration_minutes": 30}
+
+        # Exact archive replay matches 6 variants, 0 favorable, 0 observed
+        replayed = review_mod["review"](reports, stability, base_meas, parents, substrates, spearman)
+        replayed_summary = summarize_activity_review(replayed)
+        self.assertEqual((replayed_summary["n_variants"], replayed_summary["n_favorable"], replayed_summary["n_observed_variants"]), (6, 0, 0))
+
+        # Legal zero rate (kcat=0.0) counts as observed; null counts as missing
+        zero_and_null_meas = copy.deepcopy(base_meas)
+        zero_and_null_meas["cohorts"] = [{
+            "endpoint": "kcat",
+            "unit": "s^-1",
+            "conditions": base_cond,
+            "source": "synthetic:zero-and-null",
+            "selection": "unit control",
+            "wt": 10.0,
+            "variants": {"R375K": 0.0, "D508N": None},
+        }]
+        zero_res = review_mod["review"](reports, stability, zero_and_null_meas, parents, substrates, spearman)
+        self.assertEqual(zero_res["n_observed_variants"], 1)
+        self.assertEqual(zero_res["cohorts"][0]["n_paired"], 1)
+        self.assertEqual(zero_res["cohorts"][0]["observed_zero_ids"], ["R375K"])
+        self.assertIsNone(zero_res["cohorts"][0]["observed_log2_ratio_to_wt"]["R375K"])
+        self.assertIn("D508N", zero_res["cohorts"][0]["missing_ids"])
+        self.assertEqual(zero_res["cohorts"][0]["by_method"]["catapro-activity@2"]["n_paired"], 1)
+        self.assertEqual(zero_res["cohorts"][0]["by_method"]["catapro-activity@2"]["n_log_errors"], 0)
+
+        # Illegal Km == 0 must raise ValueError
+        bad_km_meas = copy.deepcopy(base_meas)
+        bad_km_meas["cohorts"] = [{
+            "endpoint": "Km",
+            "unit": "mM",
+            "conditions": base_cond,
+            "source": "synthetic:bad-km-zero",
+            "selection": "unit control",
+            "wt": 2.0,
+            "variants": {"R375K": 0.0},
+        }]
+        with self.assertRaisesRegex(ValueError, "Invalid experimental kinetic value"):
+            review_mod["review"](reports, stability, bad_km_meas, parents, substrates, spearman)
+
+        # Same variant appearing across all 3 endpoints still counts ONLY ONCE in n_observed_variants
+        three_ep_meas = copy.deepcopy(base_meas)
+        three_ep_meas["cohorts"] = [
+            {"endpoint": "kcat", "unit": "s^-1", "conditions": base_cond, "source": "synthetic:3ep", "selection": "control", "wt": 10.0, "variants": {"R375K": 8.0}},
+            {"endpoint": "Km", "unit": "mM", "conditions": base_cond, "source": "synthetic:3ep", "selection": "control", "wt": 2.0, "variants": {"R375K": 2.5}},
+            {"endpoint": "kcat_over_Km", "unit": "mM^-1 s^-1", "conditions": base_cond, "source": "synthetic:3ep", "selection": "control", "wt": 5.0, "variants": {"R375K": 3.2}},
+        ]
+        three_ep_res = review_mod["review"](reports, stability, three_ep_meas, parents, substrates, spearman)
+        three_ep_summary = summarize_activity_review(three_ep_res)
+        self.assertEqual(three_ep_summary["n_observed_variants"], 1)
+        self.assertEqual(three_ep_summary["per_endpoint_paired"], {"Km": 1, "kcat": 1, "kcat_over_Km": 1})
+
+        # Also check real P26208 archived review: 3 variants across 3 endpoints -> unique count == 3, 1 favorable (T105V)
+        p26208_review = json.loads((P26208_LIVE / "glycosidase-activity-review-report.json").read_bytes())
+        p26208_summary = summarize_activity_review(p26208_review)
+        self.assertEqual(p26208_summary["n_variants"], 6)
+        self.assertEqual(p26208_summary["n_observed_variants"], 3)
+        self.assertEqual(p26208_summary["n_favorable"], 1)
+        self.assertEqual(p26208_summary["favorable_ids"], ["T105V"])
+        self.assertEqual(p26208_summary["per_endpoint_paired"], {"Km": 3, "kcat": 3, "kcat_over_Km": 3})
+
+    def test_04_parent_selector_reversed_order_sha_mismatch_and_full_fasta(self):
+        """Phase A.3: current parent selector returns P32356 even when shortlist/FASTA order opposes EzHit rank,
+        rejects sequence SHA mismatch, keeps full FASTA consumable, and confirms 0 blind first-line consumers."""
+        shortlist_orig = json.loads((TRE_LIVE / "glycosidase-yeast-shortlist-report.json").read_bytes())
+        rerank_orig = json.loads((TRE_LIVE / "enzyme-ezhit-report.json").read_bytes())
+        thermal_orig = json.loads((TRE_LIVE / "enzyme-thermal-evidence-report.json").read_bytes())
+        conditions_orig = json.loads((TRE_LIVE / "conditions.json").read_bytes())
+
+        # Put P32356 LAST in shortlist/FASTA order (opposite to EzHit rank #1)
+        by_acc = {r["accession"]: r for r in shortlist_orig["ranking"]}
+        reversed_order = ["P35172", "P48016", "P32356"]
+        shortlist_rev = copy.deepcopy(shortlist_orig)
+        shortlist_rev["ranking"] = [
+            {**by_acc[acc], "rank": idx + 1} for idx, acc in enumerate(reversed_order)
+        ]
+        rerank_rev = copy.deepcopy(rerank_orig)
+        rerank_rev["query"]["accessions"] = list(reversed_order)
+        rerank_rev["requested"] = list(reversed_order)
+        # EzHit ranking still ranks P32356 #1 (opposite to shortlist/FASTA order!)
+        self.assertEqual(rerank_rev["ranking"][0]["accession"], "P32356")
+
+        for pkg_ver in ("1.0.0", "1.1.0"):
+            pkg = PLUGINS / f"org.gx.food-trehalase-design/{pkg_ver}"
+            spec = json.loads((pkg / "methods/parent.json").read_bytes())
+            entry = pkg / spec["entry_script"]
+            harness = ROOT / "gx-h"
+            literature, parents, structure, contract = (
+                Path(p.replace("{harness}", str(harness))) for p in spec["manifest"]["required_data"]
+            )
+            lit_ref = json.loads(literature.read_bytes())["reference"]
+            shortlist_pkg = copy.deepcopy(shortlist_rev)
+            shortlist_pkg["reference"] = lit_ref
+            rerank_pkg = copy.deepcopy(rerank_rev)
+            rerank_pkg["source_pool"] = lit_ref
+            with tempfile.TemporaryDirectory(prefix=f"gx-parent-order-{pkg_ver}-") as td:
+                work = Path(td)
+                s_path = work / "shortlist.json"
+                r_path = work / "rerank.json"
+                t_path = work / "thermal.json"
+                c_path = work / "conditions.json"
+                out_ok = work / "out_ok"
+                s_path.write_text(json.dumps(shortlist_pkg), encoding="utf-8")
+                r_bytes = json.dumps(rerank_pkg).encode("utf-8")
+                r_path.write_bytes(r_bytes)
+                c_bytes = json.dumps(conditions_orig).encode("utf-8")
+                c_path.write_bytes(c_bytes)
+                thermal_rev = copy.deepcopy(thermal_orig)
+                thermal_rev["candidate_input_sha256"] = hashlib.sha256(r_bytes).hexdigest()
+                thermal_rev["conditions_input_sha256"] = hashlib.sha256(c_bytes).hexdigest()
+                t_path.write_text(json.dumps(thermal_rev), encoding="utf-8")
+
+                proc = subprocess.run(
+                    [
+                        sys.executable, "-I", "-B", str(entry),
+                        "--shortlist", str(s_path), "--rerank", str(r_path),
+                        "--thermal", str(t_path), "--conditions", str(c_path),
+                        "--literature", str(literature), "--parents", str(parents),
+                        "--structure", str(structure), "--contract", str(contract),
+                        "--out", str(out_ok),
+                    ],
+                    capture_output=True, text=True, timeout=30,
+                )
+                self.assertEqual(proc.returncode, 0, (pkg_ver, proc.stderr))
+                parent_doc = json.loads((out_ok / "parent.json").read_bytes())
+                self.assertEqual(parent_doc["accession"], "P32356")
+                self.assertEqual([c["accession"] for c in parent_doc["comparisons"]], reversed_order)
+
+                # Sequence SHA mismatch on P32356 must be rejected (zero parent.json written)
+                s_bad = copy.deepcopy(shortlist_pkg)
+                r_bad = copy.deepcopy(rerank_pkg)
+                t_bad = copy.deepcopy(thermal_rev)
+                bad_sha = "0" * 64
+                for row in s_bad["ranking"]:
+                    if row["accession"] == "P32356":
+                        row["sequence_sha256"] = bad_sha
+                for row in r_bad["ranking"]:
+                    if row["accession"] == "P32356":
+                        row["sequence_sha256"] = bad_sha
+                for row in t_bad["candidates"]:
+                    if row["accession"] == "P32356":
+                        row["sequence_sha256"] = bad_sha
+                s_bad_p, r_bad_p, t_bad_p = work / "s_bad.json", work / "r_bad.json", work / "t_bad.json"
+                out_bad = work / "out_bad"
+                s_bad_p.write_text(json.dumps(s_bad), encoding="utf-8")
+                rb = json.dumps(r_bad).encode("utf-8")
+                r_bad_p.write_bytes(rb)
+                t_bad["candidate_input_sha256"] = hashlib.sha256(rb).hexdigest()
+                t_bad_p.write_text(json.dumps(t_bad), encoding="utf-8")
+                bad_proc = subprocess.run(
+                    [
+                        sys.executable, "-I", "-B", str(entry),
+                        "--shortlist", str(s_bad_p), "--rerank", str(r_bad_p),
+                        "--thermal", str(t_bad_p), "--conditions", str(c_path),
+                        "--literature", str(literature), "--parents", str(parents),
+                        "--structure", str(structure), "--contract", str(contract),
+                        "--out", str(out_bad),
+                    ],
+                    capture_output=True, text=True, timeout=30,
+                )
+                self.assertNotEqual(bad_proc.returncode, 0)
+                self.assertIn("sequence differs", bad_proc.stderr)
+                self.assertFalse((out_bad / "parent.json").exists())
+
+        # Full multi-entry FASTA remains consumable by accession (with reversed order P35172, P48016, P32356)
+        parents_doc = json.loads((PLUGINS / "org.gx.glycosidase-stability/1.1.0/parents.json").read_bytes())
+        nth1_seq = parents_doc["parents"]["P32356"]["sequence"]
+        with tempfile.TemporaryDirectory(prefix="gx-full-fasta-") as td:
+            work = Path(td)
+            fasta_path = work / "selected.fasta"
+            fasta_path.write_text(
+                f">P35172 NTH2\nMAAAA\n>P48016 ATH1\nMCCCC\n>P32356 NTH1\n{nth1_seq}\n",
+                encoding="ascii",
+            )
+            parsed = {}
+            cur_acc, cur_chunks = None, []
+            for raw_line in fasta_path.read_text(encoding="ascii").splitlines():
+                line = raw_line.strip()
+                if not line:
+                    continue
+                if line.startswith(">"):
+                    if cur_acc is not None:
+                        parsed[cur_acc] = "".join(cur_chunks)
+                    cur_acc = line[1:].split()[0]
+                    cur_chunks = []
+                else:
+                    cur_chunks.append(line)
+            if cur_acc is not None:
+                parsed[cur_acc] = "".join(cur_chunks)
+            self.assertEqual(list(parsed.keys()), reversed_order)
+            self.assertEqual(parsed["P32356"], nth1_seq)
+            self.assertEqual(
+                hashlib.sha256(parsed["P32356"].encode("ascii")).hexdigest(),
+                "2a7c15974d2c490d8e7f2b6c8f03c389a6ab330535f65de5fd1c85336b4a3c9b",
+            )
+            # Reuse shortlist.py:yeast_sequences sequence-SHA mismatch exclusion with local FASTA reader
+            reader_py = work / "fasta_reader.py"
+            reader_py.write_text(
+                "def fasta(path):\n"
+                "    hdr, seq = None, []\n"
+                "    with open(path, encoding='ascii') as fh:\n"
+                "        for raw in fh:\n"
+                "            line = raw.strip()\n"
+                "            if not line: continue\n"
+                "            if line.startswith('>'):\n"
+                "                if hdr is not None: yield hdr, ''.join(seq)\n"
+                "                hdr, seq = line[1:], []\n"
+                "            else: seq.append(line)\n"
+                "    if hdr is not None: yield hdr, ''.join(seq)\n",
+                encoding="ascii",
+            )
+            yeast_fa, author_fa, src_js = work / "yeast.fa", work / "author.fa", work / "src.json"
+            yeast_fa.write_text(">A1 SV=2\nACDE\n>B2 SV=1\nFGHI\n", encoding="ascii")
+            author_fa.write_text(">A1\nACDF\n>B2\nFGHI\n", encoding="ascii")
+            ydig = hashlib.sha256(yeast_fa.read_bytes()).hexdigest()
+            adig = hashlib.sha256(author_fa.read_bytes()).hexdigest()
+            src_js.write_text(json.dumps({"taxid": 559292, "pool_id": "test-s288c", "pool_sha256": ydig, "pool_count": 2}), encoding="utf-8")
+            sargs = SimpleNamespace(fasta_reader=reader_py, yeast_fasta=yeast_fa, author_fasta=author_fa, yeast_source=src_js)
+            check_fn = runpy.run_path(str(PLUGINS / "org.gx.food-trehalase-design/1.0.0/job-scripts/shortlist.py"))["yeast_sequences"]
+            _, _, ranked_ids, exact, mismatched = check_fn(
+                sargs, {"pool_sha256": adig}, {"POOLS": {"s288c": ("test-s288c", ydig), "horizyn_author": ("test-author", adig)}}
+            )
+            self.assertEqual((ranked_ids, exact, mismatched), ({"A1", "B2"}, {"B2"}, ["A1"]))
+
+        # Confirm zero installed enzyme plugins blindly take line 1 of selected.fasta
+        selected_fasta_readers = []
+        for py_file in PLUGINS.glob("org.gx.*/*/job-scripts/*.py"):
+            txt = py_file.read_text(encoding="utf-8", errors="ignore")
+            if "selected.fasta" in txt and "open" in txt and '"w"' not in txt:
+                selected_fasta_readers.append(str(py_file))
+        self.assertEqual(selected_fasta_readers, [])
 
 
 if __name__ == "__main__":

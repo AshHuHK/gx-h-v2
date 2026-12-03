@@ -302,6 +302,9 @@
       "catpred-activity@2",
       "dltkcat-activity@2",
       "glycosidase-activity-review@2"
+    ],
+    "org.gx.glycosidase-activity@1.2.0": [
+      "glycosidase-activity-review@3"
     ]
   },
   "trehalase_design": {

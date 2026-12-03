@@ -1,0 +1,118 @@
+{
+  "manifest": {
+    "capability_id": "glycosidase-activity-review",
+    "version": "3",
+    "kind": "SCIENTIFIC_TOOL",
+    "env_id": "control-plane-python",
+    "entry": {
+      "argv_template": [
+        "{env.python}",
+        "-I",
+        "-B",
+        "{entry_script}",
+        "--activity-a",
+        "{in.activity_a}",
+        "--activity-b",
+        "{in.activity_b}",
+        "--temperature-model",
+        "{in.temperature_model}",
+        "--stability",
+        "{in.stability}",
+        "--measurements",
+        "{in.measurements}",
+        "--review-context",
+        "{in.review_context}",
+        "--assay",
+        "{in.assay}",
+        "--statistics",
+        "{data.0}",
+        "--parents",
+        "{data.1}",
+        "--substrates",
+        "{data.2}",
+        "--out",
+        "{out.dir}"
+      ]
+    },
+    "method_card": {
+      "family": "enzyme_activity",
+      "objective": "Stage-aware joint review of paired mutant/WT substrate-kinetic predictions, folding changes, and matched experiments for registered food glycosidases, separating initial-rate kinetics, post-preheat residual activity, continuous timepoint rate, and cumulative yield.",
+      "mechanism": "Backward-compatible with the 5 legacy inputs (CataPro and CatPred report.json in either order, DLTKcat report.json, folding comparison report.json, and kinetic measurements JSON) with empty parameters; optionally accepts review_context (gx.enzyme_review_context/1, trehalase assay materials/parent, or assay.json) and/or raw assay.json (also auto-resolved from upstream Jobs when omitted). Verifies identity digests, checks raw assay bytes when received, separates original vs target-endpoint paired denominators and legal zero rates vs missing entries, classifies per-model training overlap, tracks prospective holdout denominators, and keeps optional exploratory sensitivity analyses outside the formal gate.",
+      "estimator": "Per-endpoint tied-rank Spearman correlation, directional agreement, mean absolute log2-ratio error vs constant-WT baseline, unique observed variant count (n_observed_variants), target-endpoint matched variant count (n_target_observed_variants), verifiable holdout denominator, formal point_estimate_pattern counts, and separate optional exploratory sensitivity summaries.",
+      "training_data_lineage": "Deterministic CPU review of released model outputs and endpoint-specific experimental observations. Per-model training overlap is reported from recorded model and context evidence."
+    },
+    "source": {
+      "path": "{harness}/plugins/installed/org.gx.glycosidase-activity/1.2.0/job-scripts/review.py",
+      "sha256": "2c78b68e83a69d77d69203b790c8a6079a70ff72112b98400a5531d09950dcbb"
+    },
+    "licence": "GX release source. Predictions and experimental data retain their upstream terms.",
+    "licence_basis": "GX Python standard library implementation and release-local ranked comparison.",
+    "resources": {
+      "cpu_threads": 1,
+      "memory_mib": 512,
+      "wall_seconds": 120
+    },
+    "weights": [],
+    "required_data": [
+      "{harness}/plugins/installed/org.gx.glycosidase-stability/1.1.0/job-scripts/compare.py",
+      "{harness}/plugins/installed/org.gx.glycosidase-stability/1.1.0/parents.json",
+      "{harness}/plugins/installed/org.gx.glycosidase-activity/1.1.0/substrates.json"
+    ],
+    "outputs": [
+      {
+        "name": "report.json",
+        "kind": "file:glycosidase_activity_review",
+        "required": true,
+        "nature": "analysis",
+        "media_type": "application/json",
+        "source_roles": [
+          "activity_a",
+          "activity_b",
+          "temperature_model",
+          "stability",
+          "measurements"
+        ],
+        "metric_specs": {
+          "n_variants": {
+            "reader": "json/1",
+            "op": "integer/1",
+            "pointer": "/n_variants",
+            "unit": "variants",
+            "places": 0,
+            "scope": {
+              "panel": "/panel_sha256",
+              "parent": "/parent_id",
+              "assay": "/assay_sha256"
+            }
+          },
+          "n_observed_variants": {
+            "reader": "json/1",
+            "op": "integer/1",
+            "pointer": "/n_observed_variants",
+            "unit": "variants",
+            "places": 0,
+            "scope": {
+              "panel": "/panel_sha256",
+              "parent": "/parent_id",
+              "assay": "/assay_sha256"
+            }
+          },
+          "n_target_observed_variants": {
+            "reader": "json/1",
+            "op": "integer/1",
+            "pointer": "/n_target_observed_variants",
+            "unit": "variants",
+            "places": 0,
+            "scope": {
+              "panel": "/panel_sha256",
+              "parent": "/parent_id",
+              "assay": "/assay_sha256"
+            }
+          }
+        }
+      }
+    ],
+    "limitations": "An uncalibrated numerical sign indicates the direction of a point estimate. Initial-rate kinetics, post-preheat residual activity, continuous timepoint catalysis, and cumulative yield require separate stage-verified evidence; identical units or durations never establish stage equivalence. Optional exploratory sensitivity thresholds remain separate from the formal joint model gate."
+  },
+  "entry_script": "job-scripts/review.py"
+}

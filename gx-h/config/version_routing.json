@@ -121,6 +121,17 @@
       "compatibility_confirmed": true,
       "verification_summary": "macrocycle-design-playbook@2.1.0 (org.gx.knowledge.macrocycle-design-playbook@2.1.0) replaces stale hardcoded @2/@5/@1 references with verified defaults (mpnn-sequence-design@3, macrocycle-stage1-filter@7, eval-macrocycle-orthogonal-consensus@3, eval-macrocycle-interface-developability@3, eval-protein-binder-standard@3) and excludes quarantined versions from active recommendations.",
       "historical_bindings_preserved": true
+    },
+    "glycosidase-activity-review": {
+      "candidate_newer_version": "glycosidase-activity-review@3",
+      "verified_default_version": "glycosidase-activity-review@3",
+      "verified_fallback_versions": [
+        "glycosidase-activity-review@2"
+      ],
+      "legacy_verified_version": "glycosidase-activity-review@1",
+      "compatibility_confirmed": true,
+      "verification_summary": "glycosidase-activity-review@3 (org.gx.glycosidase-activity@1.2.0) preserves 5-input legacy dispatch compatibility while adding stage/dimension-aware target-endpoint verification across initial-rate, post-preheat residual, continuous timepoint rate, and cumulative yield stages, raw assay byte verification when received, dual observed denominators, verifiable holdout denominator, per-model training-overlap classification, and optional exploratory sensitivity analyses; @2 and @1 remain authorized for explicit pins and historical replay.",
+      "historical_bindings_preserved": true
     }
   }
 }

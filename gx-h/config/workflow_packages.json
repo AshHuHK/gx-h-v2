@@ -281,6 +281,10 @@
       "sha256": "b25d3c6f757e6739757243fbf2aa276003e258c8c80ebd4ae19d7a85edd1ff6d"
     },
     {
+      "path": "org.gx.glycosidase-activity/1.2.0",
+      "sha256": "e61420aadba33a72de5f52d87e4474c4a9443e63d3aacf28b9eb958134f15f96"
+    },
+    {
       "path": "org.gx.food-trehalase-design/1.0.0",
       "sha256": "daf2da3fd7e307565ce41f1d448ceb9a069825ca5059367d0ea801aefa617728"
     },
@@ -858,6 +862,9 @@
         "catpred-activity@2",
         "dltkcat-activity@2",
         "glycosidase-activity-review@2"
+      ],
+      "org.gx.glycosidase-activity@1.2.0": [
+        "glycosidase-activity-review@3"
       ]
     },
     "trehalase_design": {

@@ -215,13 +215,24 @@ def export(conn, rid, directory, invocation):
         result["publication_coverage"] = coverage
     if preference := final.get("report_presentation"):
         result["presentation"] = preference
+    lang_pref = (preference or {}).get("language") if isinstance(preference, dict) else None
+    zh = (lang_pref == "zh") if lang_pref else bool(re.search(r"[\u3400-\u9fff]", str(goal or "")))
+    from . import enzyme_report_projection
+    enzyme_summary = enzyme_report_projection.build_projection(
+        conn,
+        rid,
+        through_event=close["closed_event"],
+        draft_reason=final["rendered"]["reason"],
+        draft_rationale=final["rendered"]["rationale"],
+        zh=zh,
+    )
+    if enzyme_summary is not None:
+        result["enzyme_formal_summary"] = enzyme_summary
     from . import evidence_audit_closeout, upgrade_flags
     if upgrade_flags.evidence_table_and_async_audit(conn, rid):
         ev_table = evidence_audit_closeout.build_evidence_table(
             conn, rid, through_event=close["closed_event"]
         )
-        lang_pref = (preference or {}).get("language") if isinstance(preference, dict) else None
-        zh = (lang_pref == "zh") if lang_pref else bool(re.search(r"[\u3400-\u9fff]", str(goal or "")))
         grounded = evidence_audit_closeout.enforce_evidence_grounded_presentation(
             draft_title=None,
             draft_summary=final["rendered"]["reason"],

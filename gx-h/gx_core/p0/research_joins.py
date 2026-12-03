@@ -223,6 +223,17 @@ def _source_result(conn, rid, alt):
             if out["output_name"] == name:
                 return dict(basic, state="AVAILABLE", evidence=[dict(out, node_id=node["node_id"], job_id=node["job_id"])])
         return dict(basic, state="MISSING", reason="requested_port_absent_in_published_job")
+    if node["status"] == "SKIPPED_UPSTREAM_EMPTY":
+        evt = conn.execute("""SELECT reason,payload_json FROM events WHERE subject_kind='node' AND subject_id=?
+                           AND kind='v6.node.settled' ORDER BY event_id DESC LIMIT 1""", (node["node_id"],)).fetchone()
+        details = store.loads(evt, "payload_json") if evt else {}
+        return dict(
+            basic,
+            state="SKIPPED_UPSTREAM_EMPTY",
+            reason=evt["reason"] if evt and evt["reason"] else "upstream_zero_eligible",
+            empty_set_settled=True,
+            **{k: details[k] for k in ("failure", "condition", "dependency", "empty_reason") if k in details},
+        )
     if node["status"] in {"BLOCKED", "FAILED", "CANCELLED"}:
         evt = conn.execute("""SELECT reason,payload_json FROM events WHERE subject_kind='node' AND subject_id=?
                            AND kind='v6.node.settled' ORDER BY event_id DESC LIMIT 1""", (node["node_id"],)).fetchone()
@@ -314,7 +325,14 @@ def _evaluate(conn, rid, row, now, *, verify=False):
                 cache[source] = result
             sources.append({**alt, **cache[source]})
         evidence = [proof for src in sources if src["state"] == "AVAILABLE" for proof in src["evidence"]]
-        state = "AVAILABLE" if evidence else "PENDING" if any(s["state"] == "PENDING" for s in sources) else "MISSING"
+        if evidence:
+            state = "AVAILABLE"
+        elif any(s["state"] == "PENDING" for s in sources):
+            state = "PENDING"
+        elif sources and all(s["state"] == "SKIPPED_UPSTREAM_EMPTY" for s in sources):
+            state = "SKIPPED_UPSTREAM_EMPTY"
+        else:
+            state = "MISSING"
         ports.append({"slot": port["slot"], "required": port["required"], "state": state, "evidence": evidence,
                       "sources": [{k: v for k,v in src.items() if k != "evidence"} for src in sources]})
     need = {"all": len(ports), "any": 1}.get(spec["mode"], spec.get("k"))
@@ -323,6 +341,9 @@ def _evaluate(conn, rid, row, now, *, verify=False):
     have = len(delivered)
     pending = len(possible) - have
     required = {i for i, p in enumerate(ports) if p["required"]}
+    empty_settled = {i for i, p in enumerate(ports) if p["state"] == "SKIPPED_UPSTREAM_EMPTY" and i not in delivered}
+    settled_or_delivered = set(delivered.keys()) | empty_settled
+    possible_or_empty = set(possible.keys()) | empty_settled
     for index, port in enumerate(ports):
         if index in delivered:
             port["counted_artifact_ref"] = delivered[index]
@@ -331,7 +352,9 @@ def _evaluate(conn, rid, row, now, *, verify=False):
             port["reason"] = "same_delivery_already_counted"
     if have >= need and required <= delivered.keys():
         state = "SATISFIED"
-    elif len(possible) < need or not required <= possible.keys():
+    elif pending == 0 and empty_settled and len(settled_or_delivered) >= need and required <= settled_or_delivered:
+        state = "SATISFIED"
+    elif len(possible_or_empty) < need or not required <= possible_or_empty:
         state = "UNREACHABLE"
     elif row["deadline"] is not None and now >= row["deadline"]:
         state = "DEADLINE"
@@ -341,8 +364,13 @@ def _evaluate(conn, rid, row, now, *, verify=False):
     # when the decision can actually be delivered, before obtaining the commit write lock.
     if have and not verify:
         return _evaluate(conn, rid, row, now, verify=True)
-    return {"state": state, "question": spec["question"], "needed": need, "satisfied_count": have,
-            "still_possible_count": pending, "ports": ports}
+    outcome = {"state": state, "question": spec["question"], "needed": need, "satisfied_count": have,
+               "still_possible_count": pending, "ports": ports}
+    if empty_settled:
+        outcome["empty_settled_count"] = len(empty_settled)
+        outcome["empty_settled_ports"] = [ports[i]["slot"] for i in sorted(empty_settled)]
+        outcome["converged_with_empty_branches"] = (state == "SATISFIED")
+    return outcome
 
 
 def tick(conn, run_id, *, now=None):

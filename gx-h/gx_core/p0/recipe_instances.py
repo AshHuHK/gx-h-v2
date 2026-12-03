@@ -219,6 +219,8 @@ class Producers:
             status = node["status"]
             if status in ("SUCCEEDED","REUSED"):
                 return dict(where,state="AVAILABLE",status=status,evidence=[])
+            if status == "SKIPPED_UPSTREAM_EMPTY":
+                return dict(where,state="SKIPPED_UPSTREAM_EMPTY",status=status,reason="upstream_zero_eligible",empty_set_settled=True)
             if status in ("BLOCKED","FAILED","CANCELLED"):
                 return dict(where,state="MISSING",reason=status)
             return dict(where,state="PENDING",status=status,job_id=node["job_id"])
@@ -235,6 +237,9 @@ class Producers:
                 research_joins._check_deliveries(ArtifactService(self.conn),observation,{})
             if observation["state"] != "AVAILABLE":
                 waiting.append({**dependency,**{k:v for k,v in observation.items() if k!="evidence"}})
+        if waiting and all(item["state"] == "SKIPPED_UPSTREAM_EMPTY" for item in waiting):
+            return dict(recipe_slot=slot,planned_module=slot in self.instance["modules"],state="SKIPPED_UPSTREAM_EMPTY",waiting_on=waiting,
+                        reason="upstream_zero_eligible",empty_set_settled=True)
         missing = any(item["state"] != "PENDING" for item in waiting)
         return dict(recipe_slot=slot,planned_module=slot in self.instance["modules"],state="MISSING" if missing else "PENDING",waiting_on=waiting,
                     reason="prerequisite_unreachable" if missing else "awaiting_commission")

@@ -32,8 +32,8 @@
       "historical_bindings_preserved": true
     },
     "eval-macrocycle-orthogonal-consensus": {
-      "candidate_newer_version": "eval-macrocycle-orthogonal-consensus@2",
-      "verified_default_version": "eval-macrocycle-orthogonal-consensus@2",
+      "candidate_newer_version": "eval-macrocycle-orthogonal-consensus@3",
+      "verified_default_version": "eval-macrocycle-orthogonal-consensus@3",
       "compatibility_confirmed": true,
       "quarantined_versions": [
         "eval-macrocycle-orthogonal-consensus@1"
@@ -45,21 +45,30 @@
         ]
       },
       "verification_summary": "eval-macrocycle-orthogonal-consensus@2 binds predicted complex .cif coordinates directly via gx_struct_math (with minimal 2-input auto-resolution in bind_consensus_v2), enforces row-order invariance and zero promotion on missing data.",
-      "historical_bindings_preserved": true
+      "historical_bindings_preserved": true,
+      "verified_fallback_versions": [
+        "eval-macrocycle-orthogonal-consensus@2"
+      ]
     },
     "eval-macrocycle-interface-developability": {
-      "candidate_newer_version": "eval-macrocycle-interface-developability@2",
-      "verified_default_version": "eval-macrocycle-interface-developability@2",
+      "candidate_newer_version": "eval-macrocycle-interface-developability@3",
+      "verified_default_version": "eval-macrocycle-interface-developability@3",
       "compatibility_confirmed": true,
       "verification_summary": "eval-macrocycle-interface-developability@2 forbids passing interface gates on monomer SAP=false or failed PyRosetta cyclization.",
-      "historical_bindings_preserved": true
+      "historical_bindings_preserved": true,
+      "verified_fallback_versions": [
+        "eval-macrocycle-interface-developability@2"
+      ]
     },
     "eval-protein-binder-standard": {
-      "candidate_newer_version": "eval-protein-binder-standard@2",
-      "verified_default_version": "eval-protein-binder-standard@2",
+      "candidate_newer_version": "eval-protein-binder-standard@3",
+      "verified_default_version": "eval-protein-binder-standard@3",
       "compatibility_confirmed": true,
       "verification_summary": "eval-protein-binder-standard@2 requires core interface metrics for PASS and removes max_pae->iPAE fallback.",
-      "historical_bindings_preserved": true
+      "historical_bindings_preserved": true,
+      "verified_fallback_versions": [
+        "eval-protein-binder-standard@2"
+      ]
     },
     "apnovo-motif-scaffold": {
       "candidate_newer_version": "apnovo-motif-scaffold@4",

@@ -5471,6 +5471,115 @@
         "fixed_receptor": true,
         "evaluated_entity": "cyclic_peptide_binder"
       }
+    },
+    {
+      "views": [
+        "evaluation"
+      ],
+      "resource_form": "evaluation",
+      "implementation_mode": "deterministic_algorithm",
+      "step_purposes": [
+        "eval_card",
+        "orthogonal_consensus",
+        "anti_circular_validation"
+      ],
+      "taxonomy_paths": [
+        {
+          "domain": "protein_engineering",
+          "domain_zh": "蛋白工程",
+          "activity": "structure_evaluation",
+          "activity_zh": "结构评测",
+          "task": "macrocycle_orthogonal_consensus",
+          "task_zh": "环肽跨架构正交共识评测卡"
+        }
+      ],
+      "object_tags": [
+        "cyclic_peptide",
+        "macrocycle",
+        "orthogonal",
+        "eval_card",
+        "评测卡"
+      ],
+      "produces": {
+        "entity_type": "orthogonal_consensus_verdict"
+      },
+      "acts_on": {
+        "evaluated_entity": "multi_engine_cohorts"
+      },
+      "selection_weight": 94,
+      "selection_tier": "primary_eval_card",
+      "optional_input_roles": [
+        "tertiary_cohort"
+      ],
+      "capability_version": "eval-macrocycle-orthogonal-consensus@3",
+      "provider": "org.gx.eval-cards.macrocycle@1.2.0",
+      "portable_sha256": "86cd6fce6c127ccabd9710afa538a04235d5a0b9932c16797f790dd40565144f",
+      "provider_sha256": "f556520f5ab66be165fcaf9e40ec87bb7b4294f496c40ec31d5cdea4b81f488f"
+    },
+    {
+      "capability_version": "eval-macrocycle-interface-developability@3",
+      "provider": "org.gx.eval-cards.macrocycle@1.2.0",
+      "portable_sha256": "f2f51068601fe2d21bf1aefdc775a89554428274799272ad8c6e2ab8e60afa19",
+      "provider_sha256": "f556520f5ab66be165fcaf9e40ec87bb7b4294f496c40ec31d5cdea4b81f488f",
+      "errata_version": "wave3.1",
+      "independent_dimension": "interface_physics_and_spps_developability",
+      "cannot_override_pose_rmsd_failure": true,
+      "acts_on": {
+        "evaluated_entity": "cyclic_peptide_complex",
+        "fixed_receptor": true,
+        "provides_non_folding_dimensions": [
+          "pyrosetta_cyclic_ddg",
+          "dsasa",
+          "sc",
+          "binder_sap",
+          "buns",
+          "spps_bro5"
+        ]
+      },
+      "eval_card": {
+        "independent_dimension": "interface_physics_and_spps_developability",
+        "cannot_override_pose_rmsd_failure": true,
+        "advisory_rule": "EC4 supplies independent PyRosetta cyclic-aware interface physics and SPPS/bRo5 developability orthogonal to folding models; passing EC4 NEVER overrides an unmet cross-model pose RMSD gate (e.g. 2.097 A > 2.0 A)."
+      }
+    },
+    {
+      "views": [
+        "evaluation"
+      ],
+      "resource_form": "evaluation",
+      "implementation_mode": "deterministic_algorithm",
+      "step_purposes": [
+        "eval_card",
+        "protein_binder_gate"
+      ],
+      "taxonomy_paths": [
+        {
+          "domain": "protein_engineering",
+          "domain_zh": "蛋白工程",
+          "activity": "structure_evaluation",
+          "activity_zh": "结构评测",
+          "task": "globular_protein_binder_eval_card",
+          "task_zh": "球状蛋白结合剂评测卡"
+        }
+      ],
+      "object_tags": [
+        "protein_binder",
+        "蛋白结合剂",
+        "eval_card",
+        "评测卡"
+      ],
+      "produces": {
+        "entity_type": "eval_card_verdict"
+      },
+      "acts_on": {
+        "evaluated_entity": "linear_protein_binder_report"
+      },
+      "selection_weight": 60,
+      "selection_tier": "primary_eval_card",
+      "capability_version": "eval-protein-binder-standard@3",
+      "provider": "org.gx.eval-cards.macrocycle@1.2.0",
+      "portable_sha256": "3b27032f6c19a3b5d7f485bd1c7172e08ddbee4e7178305b76de150c081a89ed",
+      "provider_sha256": "f556520f5ab66be165fcaf9e40ec87bb7b4294f496c40ec31d5cdea4b81f488f"
     }
   ]
 }

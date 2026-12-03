@@ -677,17 +677,28 @@ def verify_staged_job_outputs(
             chain_mapping=cand_cm,
         )
 
-        # Receptor conservation check against TargetSpec locked sequences
+        # Receptor conservation check against TargetSpec locked sequences (fail-closed if required chain absent!)
         rec_report = None
         rec_mutations = 0
-        if rec_id and rec_id in target_intent["locked_receptors"]:
-            rec_ch = parsed.chain(rec_id)
-            if rec_ch is not None:
-                rec_report = sm.check_receptor_conservation(
-                    rec_ch, expected_sequence=target_intent["locked_receptors"][rec_id]
-                )
-                rec_mutations = int(rec_report.get("mutation_count") or 0) + int(rec_report.get("length_difference") or 0)
-                total_receptor_mutations += rec_mutations
+        missing_locked_receptors: list[str] = []
+        if target_intent["locked_receptors"]:
+            for lock_ch, lock_seq in sorted(target_intent["locked_receptors"].items()):
+                rec_ch = parsed.chain(lock_ch)
+                if rec_ch is None:
+                    missing_locked_receptors.append(lock_ch)
+                    rec_mutations += max(1, len(lock_seq))
+                else:
+                    rc_one = sm.check_receptor_conservation(rec_ch, expected_sequence=lock_seq)
+                    if rec_id == lock_ch or rec_report is None:
+                        rec_report = rc_one
+                    rec_mutations += int(rc_one.get("mutation_count") or 0) + int(rc_one.get("length_difference") or 0)
+            if missing_locked_receptors and rec_report is None:
+                rec_report = {
+                    "conserved": False,
+                    "mutation_count": rec_mutations,
+                    "missing_chains": missing_locked_receptors,
+                }
+            total_receptor_mutations += rec_mutations
 
         # Ligand chirality, closure, masking, clashes & hotspots
         chirality_rep = None
@@ -738,6 +749,16 @@ def verify_staged_job_outputs(
             )
             ep_a = cand_ce.get("endpoint_a") or cand_ce.get("a") or target_intent.get("endpoint_a")
             ep_b = cand_ce.get("endpoint_b") or cand_ce.get("b") or target_intent.get("endpoint_b")
+            cap_base_l = str(capability or "").split("@")[0].lower()
+            is_raw_backbone_gen = cap_base_l in (
+                "rfd4-macrocycle-design", "rfd4-binder-design",
+                "macrocycle-boltzgen-generate", "rfpeptides-macrocycle-design",
+            )
+            require_conn_here = (str(cand_chem).lower() != "linear") and (not is_raw_backbone_gen)
+            if isinstance(criteria_doc, Mapping):
+                gdim = (criteria_doc.get("dimensions") or {}).get("geometry") or {}
+                if isinstance(gdim, Mapping) and gdim.get("require_struct_conn") is not None:
+                    require_conn_here = bool(gdim["require_struct_conn"])
             closure_rep = sm.check_specified_closure(
                 parsed,
                 lig_id,
@@ -745,7 +766,7 @@ def verify_staged_job_outputs(
                 endpoint_a=ep_a,
                 endpoint_b=ep_b,
                 bond_range_angstrom=bond_range,
-                require_struct_conn=False,  # Record actual conn count faithfully without hiding bond_length
+                require_struct_conn=require_conn_here,
             )
 
             clash_rep = sm.check_clashes_and_hotspots(
@@ -802,7 +823,32 @@ def verify_staged_job_outputs(
             or chem_id.get("same_sequence_entity_collision") is True
         )
 
-        # Determine eligibility for general_downstream and backbone_downstream
+        # Determine purpose-aware fail-closed eligibility for general_downstream and backbone_downstream
+        criteria_sha_bound = str(layer1.get("evaluation_criteria_sha256") or "")
+        closure_verdict = str((closure_rep or {}).get("verdict") or "").upper()
+        closure_chem = str((closure_rep or {}).get("chemistry") or "").lower()
+        closure_required = bool(closure_rep is not None and closure_chem not in ("", "linear"))
+        closure_failed = bool(closure_required and closure_verdict == "FAIL")
+        closure_unassessed = bool(closure_required and closure_verdict == "UNASSESSED")
+        bb_clash_failed = bool(clash_rep and clash_rep.get("backbone_clash_status") == "FAIL")
+        lig_all_atom_ok = bool(lig_summary and lig_summary.get("all_atom_assessable") is True)
+        missing_dims: list[str] = []
+        verified_dims: list[str] = []
+        if rec_report is not None and rec_mutations == 0:
+            verified_dims.append("receptor_conservation")
+        if chirality_rep is not None and chiral_inv == 0:
+            verified_dims.append("chirality")
+        if closure_rep is not None and closure_verdict == "PASS":
+            verified_dims.append("closure")
+        if not schema_validation["valid"]:
+            missing_dims.append("schema_validation")
+        if lig_id is None:
+            missing_dims.append("ligand_chain_unresolved")
+        if closure_unassessed:
+            missing_dims.append("closure_endpoints")
+        if lig_summary is not None and not lig_all_atom_ok:
+            missing_dims.append("all_atom_sidechains")
+
         if chiral_inv > 0 or rec_mutations > 0 or proxy_subs > 0 or chem_proxy_fail or boltz_preflight_failed:
             reasons = []
             if chiral_inv > 0:
@@ -810,7 +856,11 @@ def verify_staged_job_outputs(
             if proxy_subs > 0 or chem_proxy_fail:
                 reasons.append(f"chemical_identity_or_proxy_contradiction(proxy_subs={proxy_subs})")
             if rec_mutations > 0:
-                reasons.append(f"locked_receptor_mutated({rec_mutations})")
+                reasons.append(
+                    f"locked_receptor_mutated({rec_mutations}"
+                    + (f"; missing={missing_locked_receptors}" if missing_locked_receptors else "")
+                    + ")"
+                )
             if boltz_preflight_failed:
                 reasons.append(
                     f"boltz_parse_graph_unconfirmed(issues={(boltz_preflight or {}).get('issues')})"
@@ -822,17 +872,53 @@ def verify_staged_job_outputs(
             reason_str = f"plugin_verdict={plugin_overall} ({'; '.join(verdicts.get('rejection_reasons') or ()) or 'rejected'})"
             gen_status = "INELIGIBLE_CONTRADICTED" if plugin_overall == "CONTRADICTED" else "INELIGIBLE_REJECTED"
             bb_status = gen_status
-        elif plugin_overall == "INSUFFICIENT_EVIDENCE":
-            reason_str = f"plugin_verdict=INSUFFICIENT_EVIDENCE ({'; '.join(verdicts.get('insufficient_evidence_reasons') or ()) or 'insufficient_evidence'})"
+        elif closure_failed:
+            c_reasons = []
+            if not (closure_rep or {}).get("bond_length_in_range"):
+                c_reasons.append(f"closure_bond_out_of_range({(closure_rep or {}).get('bond_length_angstrom')})")
+            if (closure_rep or {}).get("struct_conn_ok") is False:
+                c_reasons.append("missing_required_struct_conn")
+            if (closure_rep or {}).get("residual_oxt_present"):
+                c_reasons.append("residual_oxt_present")
+            reason_str = "; ".join(c_reasons) or "closure_geometry_failed"
+            gen_status = "INELIGIBLE_REJECTED"
+            bb_status = "INELIGIBLE_REJECTED"
+        elif bb_clash_failed:
+            reason_str = f"intra_ring_backbone_clashes({clash_rep.get('intra_ring_backbone_clash_count')})"
+            gen_status = "INELIGIBLE_REJECTED"
+            bb_status = "INELIGIBLE_REJECTED"
+        elif not schema_validation["valid"]:
+            reason_str = f"schema_validation_failed({'; '.join(schema_validation['errors'][:3])})"
+            gen_status = "INELIGIBLE_UNASSESSED"
+            bb_status = "INELIGIBLE_UNASSESSED"
+        elif lig_id is None:
+            reason_str = "required_ligand_chain_unresolved"
+            gen_status = "INELIGIBLE_UNASSESSED"
+            bb_status = "INELIGIBLE_UNASSESSED"
+        elif closure_unassessed:
+            reason_str = f"closure_unassessed({(closure_rep or {}).get('reason') or closure_chem})"
+            gen_status = "INELIGIBLE_UNASSESSED"
+            bb_status = "INELIGIBLE_UNASSESSED"
+        elif plugin_overall in ("INSUFFICIENT_EVIDENCE", "UNASSESSED"):
+            reason_str = f"plugin_verdict={plugin_overall} ({'; '.join(verdicts.get('insufficient_evidence_reasons') or ()) or 'insufficient_evidence'})"
             gen_status = "INELIGIBLE_UNASSESSED"
             bb_status = "INELIGIBLE_UNASSESSED"
         elif valid_sc_frac is not None and valid_sc_frac == 0.0 and (valid_bb_frac or 0.0) >= 0.99:
+            # Legitimate backbone-only intermediate (conserved intact backbone, only sidechains unplaced):
+            # eligible ONLY for backbone_downstream, blocked for general all-atom downstream!
             reason_str = (
-                f"origin_unplaced_sidechains({origin_sc}); valid_backbone_fraction={valid_bb_frac}; "
+                f"unplaced_sidechains(origin={origin_sc}); valid_backbone_fraction={valid_bb_frac}; "
                 "all_atom_clash=UNASSESSED; eligible for backbone_downstream only"
             )
             gen_status = "BACKBONE_ONLY_ELIGIBLE"
             bb_status = "BACKBONE_ONLY_ELIGIBLE"
+        elif lig_summary is not None and not lig_all_atom_ok:
+            reason_str = (
+                f"incomplete_sidechain_atoms(valid_sidechain_atom_fraction={valid_sc_frac}); "
+                "all_atom_clash=UNASSESSED"
+            )
+            gen_status = "INELIGIBLE_UNASSESSED"
+            bb_status = "BACKBONE_ONLY_ELIGIBLE" if (valid_bb_frac or 0.0) >= 0.99 else "INELIGIBLE_UNASSESSED"
         else:
             reason_str = "verified_eligible"
             gen_status = "ELIGIBLE"
@@ -845,10 +931,13 @@ def verify_staged_job_outputs(
             eligibility_rows.append({
                 "member_id": str(member_id),
                 "structure_sha256": sha,
+                "criteria_sha256": criteria_sha_bound,
                 "output_name": out_name,
                 "downstream_purpose": purpose,
                 "eligibility_status": status,
                 "reason": reason_str,
+                "missing_dimensions": list(missing_dims),
+                "verified_dimensions": list(verified_dims),
             })
 
     # Also check MPNN / sequence-design cohorts that have no structure outputs for receptor mutations
@@ -970,6 +1059,27 @@ def verify_staged_job_outputs(
                         "reason": "verified_sequence_cohort_eligible",
                     })
 
+    # Handle native empty cohort (`candidates == []`) explicitly so downstream converges to SKIPPED_UPSTREAM_EMPTY!
+    if not struct_outputs and isinstance(cohort_doc, Mapping) and len(cand_list) == 0:
+        cohort_file_sha = (
+            staged_files["candidate-cohort.json"][1]
+            if "candidate-cohort.json" in staged_files
+            else hashlib.sha256(f"{job_id}:native_empty".encode()).hexdigest()
+        )
+        criteria_sha_bound = str(layer1.get("evaluation_criteria_sha256") or "")
+        for purpose in (consumption_gate.PURPOSE_GENERAL, consumption_gate.PURPOSE_BACKBONE):
+            eligibility_rows.append({
+                "member_id": "__NATIVE_EMPTY_COHORT__",
+                "structure_sha256": cohort_file_sha,
+                "criteria_sha256": criteria_sha_bound,
+                "output_name": "candidate-cohort.json",
+                "downstream_purpose": purpose,
+                "eligibility_status": consumption_gate.NATIVE_EMPTY_STATUS,
+                "reason": "native_empty_cohort_zero_candidates",
+                "missing_dimensions": [],
+                "verified_dimensions": [],
+            })
+
     # Overall scientific verdict for the receipt
     gen_statuses = [
         r["eligibility_status"]
@@ -982,6 +1092,8 @@ def verify_staged_job_outputs(
             overall_verdict = "VERIFIED"
         else:
             overall_verdict = "CONTRADICTED"
+    elif gen_statuses and all(s == consumption_gate.NATIVE_EMPTY_STATUS for s in gen_statuses):
+        overall_verdict = "NATIVE_EMPTY_COHORT"
     elif gen_statuses and all(s == "INELIGIBLE_REJECTED" for s in gen_statuses):
         overall_verdict = "REJECTED"
     elif gen_statuses and all(s == "BACKBONE_ONLY_ELIGIBLE" for s in gen_statuses):

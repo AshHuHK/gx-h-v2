@@ -155,6 +155,19 @@ def _parse_criteria_doc(doc: Mapping[str, Any], *, ref: str | None = None, sha: 
     max_inter_model = None
     if isinstance(cons, dict) and isinstance(cons.get("max_inter_model_rmsd_angstrom"), (int, float)):
         max_inter_model = float(cons["max_inter_model_rmsd_angstrom"])
+    min_indep = None
+    for raw_mi in (
+        doc.get("min_independent_architectures"),
+        doc.get("required_independent_models"),
+        cons.get("min_independent_architectures") if isinstance(cons, dict) else None,
+        (dims.get("orthogonality") or {}).get("min_independent_architectures") if isinstance(dims.get("orthogonality"), dict) else None,
+    ):
+        if isinstance(raw_mi, int) and not isinstance(raw_mi, bool) and raw_mi >= 1:
+            min_indep = raw_mi
+            break
+    task_mode = str(doc.get("task_mode") or "").strip().lower() or None
+    if min_indep is None and task_mode in ("single_model", "single_model_exploratory", "exploratory_single_model"):
+        min_indep = 1
     gates = doc.get("confidence_gates")
     return {
         "source_ref": ref,
@@ -167,6 +180,9 @@ def _parse_criteria_doc(doc: Mapping[str, Any], *, ref: str | None = None, sha: 
         "bond_range_angstrom": bond_range,
         "min_clash_angstrom": min_clash,
         "max_inter_model_rmsd_angstrom": max_inter_model,
+        "min_independent_architectures": min_indep,
+        "task_mode": task_mode,
+        "criteria_unresolved": False,
         "confidence_gates": gates if isinstance(gates, list) else [],
         "raw_dimensions": dims,
     }
@@ -191,6 +207,9 @@ def _extract_criteria_index(
         "bond_range_angstrom": None,
         "min_clash_angstrom": 2.0,
         "max_inter_model_rmsd_angstrom": None,
+        "min_independent_architectures": None,
+        "task_mode": None,
+        "criteria_unresolved": False,
         "confidence_gates": [],
         "raw_dimensions": {},
     }
@@ -426,6 +445,54 @@ def _model_diagnostic_window(capability: str, frozen_bond_range: list[float] | N
     }
 
 
+def _job_settled_through_event(conn: sqlite3.Connection, run_id: str, job_id: str | None, through_event: int | None) -> bool:
+    """Return True if `job_id` has reached terminal SUCCEEDED by `through_event` (or has no job-transition events)."""
+    if through_event is None or not job_id:
+        return True
+    try:
+        has_terminal = conn.execute(
+            """SELECT 1 FROM events
+               WHERE run_id=? AND subject_id=? AND kind='job.transition'
+                 AND new_state IN ('SUCCEEDED', 'FAILED', 'CANCELLED')
+               LIMIT 1""",
+            (run_id, job_id),
+        ).fetchone()
+        if has_terminal is None:
+            # Also check if any v6.node.settled event exists for this job
+            has_node_settled = conn.execute(
+                """SELECT 1 FROM events e
+                   LEFT JOIN v6_nodes n ON n.run_id=e.run_id AND n.node_id=e.subject_id
+                   WHERE e.run_id=? AND e.kind='v6.node.settled'
+                     AND (e.subject_id=? OR n.job_id=? OR json_extract(e.payload_json, '$.job_id')=?)
+                   LIMIT 1""",
+                (run_id, job_id, job_id, job_id),
+            ).fetchone()
+            if has_node_settled is None:
+                return True
+        ok_job = conn.execute(
+            """SELECT 1 FROM events
+               WHERE run_id=? AND subject_id=? AND kind='job.transition'
+                 AND new_state='SUCCEEDED' AND event_id<=?
+               LIMIT 1""",
+            (run_id, job_id, int(through_event)),
+        ).fetchone()
+        if ok_job is not None:
+            return True
+        ok_node = conn.execute(
+            """SELECT 1 FROM events e
+               LEFT JOIN v6_nodes n ON n.run_id=e.run_id AND n.node_id=e.subject_id
+               WHERE e.run_id=? AND e.kind='v6.node.settled'
+                 AND e.new_state IN ('SUCCEEDED', 'REUSED')
+                 AND (e.subject_id=? OR n.job_id=? OR json_extract(e.payload_json, '$.job_id')=?)
+                 AND e.event_id<=?
+               LIMIT 1""",
+            (run_id, job_id, job_id, job_id, int(through_event)),
+        ).fetchone()
+        return ok_node is not None
+    except sqlite3.Error:
+        return True
+
+
 def _load_sci_receipts_by_job(
     conn: sqlite3.Connection,
     run_id: str,
@@ -443,13 +510,17 @@ def _load_sci_receipts_by_job(
     except sqlite3.Error:
         return out
     for r in rows:
-        if through_event is not None and r[1]:
-            ev = conn.execute(
-                "SELECT 1 FROM events WHERE run_id=? AND kind='artifact.published' "
-                "AND subject_id=? AND event_id<=? LIMIT 1",
-                (run_id, r[1], int(through_event)),
-            ).fetchone()
-            if not ev:
+        jid = str(r[0]) if r[0] else None
+        if through_event is not None:
+            if r[1]:
+                ev = conn.execute(
+                    "SELECT 1 FROM events WHERE run_id=? AND kind='artifact.published' "
+                    "AND subject_id=? AND event_id<=? LIMIT 1",
+                    (run_id, r[1], int(through_event)),
+                ).fetchone()
+                if not ev:
+                    continue
+            if jid and not _job_settled_through_event(conn, run_id, jid, through_event):
                 continue
         summary = {}
         if r[5]:
@@ -479,12 +550,16 @@ def _audit_job_structure_hotspots(
     run_id: str,
     job_id: str | None,
     *,
+    candidate_struct_sha: str | None = None,
+    candidate_struct_path: str | None = None,
     contact_cutoff: float = 4.0,
     clash_cutoff: float = 2.0,
     through_event: int | None = None,
 ) -> dict[str, Any] | None:
-    """Independently compute clash-filtered hotspot hits from published complex coordinates (outside write tx)."""
+    """Independently compute clash-filtered hotspot hits from that candidate's bound coordinates (outside write tx)."""
     if _sm is None or not job_id or conn.in_transaction:
+        return None
+    if through_event is not None and not _job_settled_through_event(conn, run_id, job_id, through_event):
         return None
     inputs = _read_admission_inputs(conn, job_id)
     ts_inp = inputs.get("target_spec")
@@ -514,12 +589,57 @@ def _audit_job_structure_hotspots(
                ORDER BY rowid ASC""",
             (job_id,),
         ).fetchall()
-    if not crows:
-        return None
-    chosen = next(
-        (r for r in crows if str(r[2]).endswith(("refolded-complex.cif", "passing-candidate.cif", "bridged-candidate.cif"))),
-        crows[0],
-    )
+    chosen = None
+    # Strictly bind to this candidate's own structure file when declared (never share crows[0] across distinct candidates!)
+    if candidate_struct_sha:
+        chosen = next((r for r in crows if str(r[1]) == str(candidate_struct_sha)), None)
+        if chosen is None:
+            # Look up by exact SHA across the run (respecting through_event)
+            if through_event is not None:
+                chosen = conn.execute(
+                    """SELECT a.artifact_ref, a.sha256, a.rel_path FROM artifacts a
+                       WHERE a.run_id=? AND a.sha256=? AND a.published=1
+                         AND (a.rel_path LIKE '%.cif' OR a.rel_path LIKE '%.pdb' OR a.kind='mmcif_structure')
+                         AND EXISTS (
+                             SELECT 1 FROM events e
+                             WHERE e.run_id=a.run_id AND e.kind='artifact.published'
+                               AND e.subject_id=a.artifact_ref AND e.event_id<=?
+                         )
+                       ORDER BY a.rowid ASC LIMIT 1""",
+                    (run_id, str(candidate_struct_sha), int(through_event)),
+                ).fetchone()
+            else:
+                chosen = conn.execute(
+                    """SELECT artifact_ref, sha256, rel_path FROM artifacts
+                       WHERE run_id=? AND sha256=? AND published=1
+                         AND (rel_path LIKE '%.cif' OR rel_path LIKE '%.pdb' OR kind='mmcif_structure')
+                       ORDER BY rowid ASC LIMIT 1""",
+                    (run_id, str(candidate_struct_sha)),
+                ).fetchone()
+            if chosen is None:
+                # Candidate explicitly declared a specific structure SHA that isn't published/visible -> do NOT borrow another candidate's structure!
+                return None
+    if chosen is None and candidate_struct_path:
+        base_name = str(candidate_struct_path).replace("\\", "/").rsplit("/", 1)[-1]
+        if base_name:
+            chosen = next(
+                (r for r in crows if str(r[2]).replace("\\", "/").endswith("/" + base_name) or str(r[2]) == base_name),
+                None,
+            )
+            if chosen is None and len(crows) > 1:
+                return None
+    if chosen is None:
+        if not crows:
+            return None
+        if len(crows) > 1:
+            chosen = next(
+                (r for r in crows if str(r[2]).endswith(("refolded-complex.cif", "passing-candidate.cif", "bridged-candidate.cif"))),
+                None,
+            )
+            if chosen is None:
+                return None
+        else:
+            chosen = crows[0]
     try:
         raw_text = assets.read_bytes(chosen[0], expected_sha256=chosen[1]).decode("utf-8", errors="replace")
         parsed = _sm.parse_structure_text(raw_text, source_path=str(chosen[2]), strip_origin_sidechains=True)
@@ -605,28 +725,83 @@ def build_evidence_table(
     pose_met_by_model: dict[str, set[str]] = {}
     pose_models_seen: dict[str, set[str]] = {}
 
-    def _resolve_eval_criteria(job_id: str | None, lineage: Mapping[str, Any]) -> dict[str, Any]:
-        # Each evaluation strictly reads its OWN bound criteria_sha (never blindly first criteria in run!)
+    def _unresolved_criteria_stub(cited_sha: str | None) -> dict[str, Any]:
+        return {
+            "source_ref": None,
+            "criteria_sha256": cited_sha,
+            "target_spec_sha256": None,
+            "pose_rmsd_max_angstrom": None,
+            "min_hotspot_hits": None,
+            "min_hotspot_contacts": None,
+            "contact_cutoff_angstrom": 4.0,
+            "bond_range_angstrom": None,
+            "min_clash_angstrom": 2.0,
+            "max_inter_model_rmsd_angstrom": None,
+            "min_independent_architectures": None,
+            "task_mode": None,
+            "criteria_unresolved": True,
+            "confidence_gates": [],
+            "raw_dimensions": {},
+        }
+
+    def _resolve_eval_criteria(
+        job_id: str | None,
+        lineage: Mapping[str, Any],
+        *,
+        explicit_criteria_sha: str | None = None,
+    ) -> dict[str, Any]:
+        # Each evaluation strictly reads its OWN bound criteria_sha (never silently falls back to newer looser criteria!)
         inputs = _read_admission_inputs(conn, job_id)
         crit_inp = inputs.get("evaluation_criteria")
+        cited_sha: str | None = None
         if isinstance(crit_inp, dict):
             c_sha = crit_inp.get("sha256")
             c_ref = crit_inp.get("artifact_ref")
-            if c_sha and c_sha in criteria_by_sha:
-                return criteria_by_sha[c_sha]
-            if c_ref and c_ref in criteria_by_ref:
-                return criteria_by_ref[c_ref]
-            if c_ref:
-                cdoc = _load_published_json(conn, assets, run_id, c_ref, c_sha)
-                if cdoc:
-                    parsed_c = _parse_criteria_doc(cdoc, ref=c_ref, sha=c_sha)
-                    if c_sha:
-                        criteria_by_sha[c_sha] = parsed_c
-                    criteria_by_ref[c_ref] = parsed_c
-                    return parsed_c
-        lin_sha = lineage.get("evaluation_criteria_sha256")
-        if isinstance(lin_sha, str) and lin_sha in criteria_by_sha:
-            return criteria_by_sha[lin_sha]
+            if isinstance(c_sha, str) and c_sha.strip():
+                cited_sha = c_sha.strip()
+                if cited_sha in criteria_by_sha:
+                    return criteria_by_sha[cited_sha]
+            if isinstance(c_ref, str) and c_ref.strip():
+                if c_ref in criteria_by_ref:
+                    found = criteria_by_ref[c_ref]
+                    if not cited_sha or found.get("criteria_sha256") == cited_sha:
+                        return found
+                # Respect through_event strictly before loading from disk
+                visible = True
+                if through_event is not None:
+                    ev = conn.execute(
+                        "SELECT 1 FROM events WHERE run_id=? AND kind='artifact.published' "
+                        "AND subject_id=? AND event_id<=? LIMIT 1",
+                        (run_id, c_ref, int(through_event)),
+                    ).fetchone()
+                    visible = ev is not None
+                if visible:
+                    cdoc = _load_published_json(conn, assets, run_id, c_ref, cited_sha)
+                    if cdoc:
+                        parsed_c = _parse_criteria_doc(cdoc, ref=c_ref, sha=cited_sha)
+                        if cited_sha:
+                            criteria_by_sha[cited_sha] = parsed_c
+                        criteria_by_ref[c_ref] = parsed_c
+                        return parsed_c
+        lin_sha = (
+            explicit_criteria_sha
+            or lineage.get("evaluation_criteria_sha256")
+            or lineage.get("criteria_sha256")
+        )
+        if isinstance(lin_sha, str) and lin_sha.strip():
+            lin_sha = lin_sha.strip()
+            if lin_sha in criteria_by_sha:
+                return criteria_by_sha[lin_sha]
+            cited_sha = cited_sha or lin_sha
+        if cited_sha:
+            # Allow explicit frozen_criteria_override only if it explicitly matches cited_sha
+            if (
+                isinstance(frozen_criteria_override, Mapping)
+                and frozen_criteria_override.get("criteria_sha256") == cited_sha
+            ):
+                return frozen
+            # Historical criteria lock: NEVER fall back to a newer/different frozen criteria in the run!
+            return _unresolved_criteria_stub(cited_sha)
         return frozen
 
     # 1. Inspect explicit observations OR sealed artifacts visible up to `through_event`
@@ -659,6 +834,8 @@ def build_evidence_table(
             ).fetchall()
 
         for aref, sha, kind, cap_id, cap_ver, job_id in art_rows:
+            if through_event is not None and job_id and not _job_settled_through_event(conn, run_id, job_id, through_event):
+                continue
             cap = f"{cap_id}@{cap_ver}" if cap_id and cap_ver else (cap_id or kind)
             if cap_id == "eval-macrocycle-interface-developability":
                 ec4_executed = True
@@ -666,35 +843,107 @@ def build_evidence_table(
             doc = _load_published_json(conn, assets, run_id, aref, sha)
             if not doc:
                 continue
-            # Also ingest EC3@2 consensus reports (`gx.eval_card_consensus/2`)
-            if doc.get("schema") == "gx.eval_card_consensus/2":
+            # Ingest EC3@2 and EC3@3 consensus reports into BOTH rows AND atomic evaluation_records!
+            if doc.get("schema") in ("gx.eval_card_consensus/2", "gx.eval_card_consensus/3"):
                 for mol in doc.get("molecules") or ():
                     if not isinstance(mol, dict):
                         continue
                     key = str(mol.get("canonical_entity_key") or "").strip()
                     if not key:
                         continue
+                    cand_label = str(mol.get("sequence") or mol.get("candidate") or key).strip()
                     rmsd_val = mol.get("direct_inter_model_ligand_rmsd_angstrom")
-                    thr_val = mol.get("inter_model_rmsd_threshold_angstrom")
-                    obs_list.append({
-                        "candidate": key,
+                    mol_crit_sha = mol.get("criteria_sha256") or doc.get("evaluation_criteria_sha256")
+                    ec3_criteria = _resolve_eval_criteria(
+                        job_id,
+                        {"evaluation_criteria_sha256": mol_crit_sha},
+                        explicit_criteria_sha=mol_crit_sha,
+                    )
+                    crit_unresolved = bool(ec3_criteria.get("criteria_unresolved"))
+                    thr_val = None if crit_unresolved else mol.get("inter_model_rmsd_threshold_angstrom")
+                    if thr_val is None and not crit_unresolved:
+                        thr_val = ec3_criteria.get("max_inter_model_rmsd_angstrom")
+                    disp = str(mol.get("consensus_disposition") or "").upper()
+                    raw_stat = str(mol.get("inter_model_rmsd_status") or "").upper()
+                    status_override = None
+                    note_txt = None
+                    if crit_unresolved:
+                        ec3_status = "UNASSESSED"
+                        status_override = "UNASSESSED"
+                        note_txt = f"CRITERIA_UNRESOLVED: criteria_sha256={mol_crit_sha}"
+                    elif disp == "CONTRADICTED" or raw_stat == "CONTRADICTED":
+                        ec3_status = "CONTRADICTED"
+                        status_override = "CONTRADICTED"
+                    elif rmsd_val is not None and isinstance(rmsd_val, (int, float)) and math.isfinite(float(rmsd_val)):
+                        if thr_val is not None:
+                            ec3_status = "MET" if _compare(float(rmsd_val), "<=", float(thr_val)) else "UNMET"
+                        elif disp == "CONSENSUS_REJECTED":
+                            ec3_status = "UNMET"
+                            status_override = "UNMET"
+                        elif disp in ("UNASSESSED", "INSUFFICIENT_EVIDENCE"):
+                            ec3_status = "UNASSESSED"
+                            status_override = "UNASSESSED"
+                        else:
+                            ec3_status = "OBSERVED_NO_THRESHOLD"
+                    else:
+                        ec3_status = "UNMET" if disp == "CONSENSUS_REJECTED" else "UNASSESSED"
+                        status_override = ec3_status
+
+                    mol_ts_sha = mol.get("target_spec_sha256") or doc.get("target_spec_sha256") or ec3_criteria.get("target_spec_sha256")
+                    obs_entry: dict[str, Any] = {
+                        "candidate": cand_label,
                         "canonical_entity_key": key,
-                        "chemistry": "head_to_tail_amide",
+                        "chemistry": str(mol.get("chemistry") or "head_to_tail_amide"),
                         "dimension": "inter_model_consensus",
                         "capability": cap,
                         "job_id": job_id,
                         "metric_id": "direct_inter_model_ligand_rmsd_angstrom",
-                        "value": rmsd_val,
+                        "value": float(rmsd_val) if isinstance(rmsd_val, (int, float)) and math.isfinite(float(rmsd_val)) else None,
                         "unit": "angstrom",
-                        "operator": "<=" if thr_val is not None else None,
-                        "threshold": thr_val,
+                        "operator": "<=" if thr_val is not None and not crit_unresolved else None,
+                        "threshold": float(thr_val) if thr_val is not None and not crit_unresolved else None,
                         "reference_pose_ref": mol.get("secondary_structure_sha256"),
                         "source_artifact_ref": aref,
-                        "criteria_sha256": doc.get("evaluation_criteria_sha256"),
-                        "target_spec_sha256": doc.get("target_spec_sha256"),
+                        "criteria_sha256": ec3_criteria.get("criteria_sha256") or mol_crit_sha,
+                        "target_spec_sha256": mol_ts_sha,
                         "origin_kind": "de_novo",
                         "eval_role": "candidate_eval",
                         "reported_verdict": mol.get("consensus_disposition"),
+                    }
+                    if status_override is not None:
+                        obs_entry["status_override"] = status_override
+                    if note_txt:
+                        obs_entry["note"] = note_txt
+                    obs_list.append(obs_entry)
+                    evaluation_records.append({
+                        "evaluation_id": str(mol.get("evaluation_id") or f"{job_id or aref}:ec3:{key}"),
+                        "job_id": job_id,
+                        "source_artifact_ref": aref,
+                        "capability": cap,
+                        "architecture_family": "gx_consensus",
+                        "lineage_chain": _trace_lineage_chain(conn, job_id, cap),
+                        "canonical_entity_key": key,
+                        "candidate": cand_label,
+                        "chemistry": str(mol.get("chemistry") or "head_to_tail_amide"),
+                        "conformer_structure_sha256": mol.get("primary_structure_sha256"),
+                        "secondary_structure_sha256": mol.get("secondary_structure_sha256"),
+                        "target_spec_sha256": mol_ts_sha,
+                        "criteria_sha256": ec3_criteria.get("criteria_sha256") or mol_crit_sha,
+                        "criteria_unresolved": crit_unresolved,
+                        "origin_kind": "de_novo",
+                        "eval_role": "candidate_eval",
+                        "dual_window": _model_diagnostic_window(cap, ec3_criteria.get("bond_range_angstrom")),
+                        "hotspot_audit": None,
+                        "scientific_receipt": sci_receipts.get(str(job_id)) if job_id else None,
+                        "reported_verdict": mol.get("consensus_disposition"),
+                        "metrics": [{
+                            "metric_id": "direct_inter_model_ligand_rmsd_angstrom",
+                            "value": float(rmsd_val) if isinstance(rmsd_val, (int, float)) and math.isfinite(float(rmsd_val)) else None,
+                            "threshold": float(thr_val) if thr_val is not None and not crit_unresolved else None,
+                            "status": ec3_status,
+                            "consensus_disposition": mol.get("consensus_disposition"),
+                            **({"note": note_txt} if note_txt else {}),
+                        }],
                     })
                 continue
 
@@ -716,14 +965,26 @@ def build_evidence_table(
                 verdicts = cand.get("verdicts") if isinstance(cand.get("verdicts"), dict) else {}
                 lineage = cand.get("evaluation_lineage") if isinstance(cand.get("evaluation_lineage"), dict) else {}
                 canon_key = str(cand.get("canonical_entity_key") or lineage.get("canonical_entity_key") or seq)
-                eval_criteria = _resolve_eval_criteria(job_id, lineage)
-                crit_sha = eval_criteria.get("criteria_sha256") or lineage.get("evaluation_criteria_sha256")
-                ts_sha = lineage.get("target_spec_sha256") or eval_criteria.get("target_spec_sha256")
-                conf_sha = (
-                    lineage.get("conformer_structure_sha256")
+                explicit_crit_sha = cand.get("criteria_sha256") or doc.get("evaluation_criteria_sha256")
+                eval_criteria = _resolve_eval_criteria(job_id, lineage, explicit_criteria_sha=explicit_crit_sha)
+                crit_unresolved = bool(eval_criteria.get("criteria_unresolved"))
+                crit_sha = eval_criteria.get("criteria_sha256") or lineage.get("evaluation_criteria_sha256") or explicit_crit_sha
+                ts_sha = lineage.get("target_spec_sha256") or eval_criteria.get("target_spec_sha256") or doc.get("target_spec_sha256")
+                struct_info = cand.get("structure") if isinstance(cand.get("structure"), dict) else {}
+                pred_struct_sha = (
+                    struct_info.get("sha256")
                     or lineage.get("annotated_structure_sha256")
                     or lineage.get("raw_structure_sha256")
-                    or (cand.get("structure") or {}).get("sha256")
+                )
+                conf_sha = (
+                    pred_struct_sha
+                    or lineage.get("conformer_structure_sha256")
+                )
+                conf_path = (
+                    struct_info.get("artifact_ref")
+                    or struct_info.get("path")
+                    or struct_info.get("rel_path")
+                    or cand.get("structure_path")
                 )
                 cand_chain = cand.get("lineage_chain") if isinstance(cand.get("lineage_chain"), list) else doc_chain
                 full_chain = _trace_lineage_chain(conn, job_id, cap, explicit_chain=cand_chain)
@@ -748,12 +1009,14 @@ def build_evidence_table(
                     or (cand.get("pose_alignment") or {}).get("reference_ref")
                 )
 
-                # Clash-filtered hotspot verification on predicted structure (if readable)
+                # Clash-filtered hotspot verification strictly on THIS candidate's bound structure file
                 hs_audit = _audit_job_structure_hotspots(
                     conn,
                     assets,
                     run_id,
                     job_id,
+                    candidate_struct_sha=conf_sha,
+                    candidate_struct_path=conf_path,
                     contact_cutoff=float(eval_criteria.get("contact_cutoff_angstrom") or 4.0),
                     clash_cutoff=float(eval_criteria.get("min_clash_angstrom") or 2.0),
                     through_event=through_event,
@@ -801,47 +1064,84 @@ def build_evidence_table(
                             pose_rmsd = sc.get("value")
                             break
                 if isinstance(pose_rmsd, (int, float)) and math.isfinite(float(pose_rmsd)):
-                    thr_pose = None if eval_role == "reference_creation" else eval_criteria.get("pose_rmsd_max_angstrom")
-                    op_pose = None if eval_role == "reference_creation" else "<="
-                    obs_list.append({
-                        "candidate": seq,
-                        "canonical_entity_key": canon_key,
-                        "chemistry": chem,
-                        "dimension": "cross_model_pose_rmsd",
-                        "capability": cap,
-                        "job_id": job_id,
-                        "metric_id": "complex_binder_pose_rmsd_angstrom",
-                        "value": float(pose_rmsd),
-                        "unit": "angstrom",
-                        "operator": op_pose,
-                        "threshold": thr_pose,
-                        "reference_pose_ref": ref_pose,
-                        "source_artifact_ref": aref,
-                        "criteria_sha256": crit_sha,
-                        "target_spec_sha256": ts_sha,
-                        "origin_kind": origin_kind,
-                        "eval_role": eval_role,
-                        "reported_verdict": verdicts.get("overall_verdict"),
-                    })
-                    pose_status = (
-                        "OBSERVED_NO_THRESHOLD"
-                        if thr_pose is None
-                        else ("MET" if _compare(float(pose_rmsd), "<=", float(thr_pose)) else "UNMET")
-                    )
+                    if crit_unresolved:
+                        thr_pose = None
+                        op_pose = None
+                        pose_status = "UNASSESSED"
+                        pose_obs = {
+                            "candidate": seq,
+                            "canonical_entity_key": canon_key,
+                            "chemistry": chem,
+                            "dimension": "cross_model_pose_rmsd",
+                            "capability": cap,
+                            "job_id": job_id,
+                            "metric_id": "complex_binder_pose_rmsd_angstrom",
+                            "value": float(pose_rmsd),
+                            "unit": "angstrom",
+                            "operator": None,
+                            "threshold": None,
+                            "status_override": "UNASSESSED",
+                            "note": f"CRITERIA_UNRESOLVED: criteria_sha256={crit_sha}",
+                            "reference_pose_ref": ref_pose,
+                            "source_artifact_ref": aref,
+                            "criteria_sha256": crit_sha,
+                            "target_spec_sha256": ts_sha,
+                            "origin_kind": origin_kind,
+                            "eval_role": eval_role,
+                            "reported_verdict": verdicts.get("overall_verdict"),
+                        }
+                    else:
+                        thr_pose = None if eval_role == "reference_creation" else eval_criteria.get("pose_rmsd_max_angstrom")
+                        op_pose = None if eval_role == "reference_creation" else "<="
+                        pose_status = (
+                            "OBSERVED_NO_THRESHOLD"
+                            if thr_pose is None
+                            else ("MET" if _compare(float(pose_rmsd), "<=", float(thr_pose)) else "UNMET")
+                        )
+                        pose_obs = {
+                            "candidate": seq,
+                            "canonical_entity_key": canon_key,
+                            "chemistry": chem,
+                            "dimension": "cross_model_pose_rmsd",
+                            "capability": cap,
+                            "job_id": job_id,
+                            "metric_id": "complex_binder_pose_rmsd_angstrom",
+                            "value": float(pose_rmsd),
+                            "unit": "angstrom",
+                            "operator": op_pose,
+                            "threshold": thr_pose,
+                            "reference_pose_ref": ref_pose,
+                            "source_artifact_ref": aref,
+                            "criteria_sha256": crit_sha,
+                            "target_spec_sha256": ts_sha,
+                            "origin_kind": origin_kind,
+                            "eval_role": eval_role,
+                            "reported_verdict": verdicts.get("overall_verdict"),
+                        }
+                    obs_list.append(pose_obs)
                     eval_metrics.append({
                         "metric_id": "complex_binder_pose_rmsd_angstrom",
                         "value": float(pose_rmsd),
                         "threshold": thr_pose,
                         "status": pose_status,
+                        **({"note": f"CRITERIA_UNRESOLVED: criteria_sha256={crit_sha}"} if crit_unresolved else {}),
                     })
 
                 # Effective clash-filtered hotspot hits vs `min_hotspot_hits`
-                min_hs_thr = eval_criteria.get("min_hotspot_hits")
+                min_hs_thr = None if crit_unresolved else eval_criteria.get("min_hotspot_hits")
                 if hs_audit is not None:
                     eff_hits = int(hs_audit["effective_hotspot_hits"])
                     raw_hits = int(hs_audit["raw_hotspot_hits"])
                     severe_clashes = int(hs_audit["cross_interface_severe_clash_count"])
                     excl_by_clash = max(0, raw_hits - eff_hits)
+                    hs_note = (
+                        f"CRITERIA_UNRESOLVED: criteria_sha256={crit_sha}; "
+                        if crit_unresolved else ""
+                    ) + (
+                        f"raw_hotspot_hits={raw_hits}, "
+                        f"cross_interface_severe_clashes={severe_clashes}, "
+                        f"excluded_by_clash={excl_by_clash}"
+                    )
                     obs_list.append({
                         "candidate": seq,
                         "canonical_entity_key": canon_key,
@@ -854,6 +1154,7 @@ def build_evidence_table(
                         "unit": "1",
                         "operator": ">=" if min_hs_thr is not None else None,
                         "threshold": float(min_hs_thr) if min_hs_thr is not None else None,
+                        **({"status_override": "UNASSESSED"} if crit_unresolved else {}),
                         "reference_pose_ref": hs_audit.get("structure_sha256"),
                         "source_artifact_ref": aref,
                         "criteria_sha256": crit_sha,
@@ -861,16 +1162,16 @@ def build_evidence_table(
                         "origin_kind": origin_kind,
                         "eval_role": eval_role,
                         "reported_verdict": verdicts.get("site_contact_verdict"),
-                        "note": (
-                            f"raw_hotspot_hits={raw_hits}, "
-                            f"cross_interface_severe_clashes={severe_clashes}, "
-                            f"excluded_by_clash={excl_by_clash}"
-                        ),
+                        "note": hs_note,
                     })
                     hs_status = (
-                        "OBSERVED_NO_THRESHOLD"
-                        if min_hs_thr is None
-                        else ("MET" if eff_hits >= int(min_hs_thr) else "UNMET")
+                        "UNASSESSED"
+                        if crit_unresolved
+                        else (
+                            "OBSERVED_NO_THRESHOLD"
+                            if min_hs_thr is None
+                            else ("MET" if eff_hits >= int(min_hs_thr) else "UNMET")
+                        )
                     )
                     eval_metrics.append({
                         "metric_id": "effective_hotspot_hits",
@@ -931,6 +1232,7 @@ def build_evidence_table(
                     "conformer_structure_sha256": conf_sha,
                     "target_spec_sha256": ts_sha,
                     "criteria_sha256": crit_sha,
+                    "criteria_unresolved": crit_unresolved,
                     "origin_kind": origin_kind,
                     "eval_role": eval_role,
                     "dual_window": dual_win,
@@ -940,20 +1242,31 @@ def build_evidence_table(
                     "metrics": eval_metrics,
                 })
 
-    # Also check if any EC4 job succeeded in jobs table (bounded by `through_event`)
+    # Also check if any EC4 job reached terminal SUCCEEDED by `through_event` (never match pre-settlement RUNNING!)
     try:
         if through_event is not None:
             ec4_job = conn.execute(
                 """SELECT j.job_id FROM jobs j
                    WHERE j.run_id=? AND j.capability_id='eval-macrocycle-interface-developability'
                      AND j.status='SUCCEEDED'
-                     AND EXISTS (
-                         SELECT 1 FROM events e
-                         WHERE e.run_id=j.run_id AND e.subject_id=j.job_id
-                           AND e.kind IN ('job.transition', 'v6.node.settled') AND e.event_id<=?
+                     AND (
+                         EXISTS (
+                             SELECT 1 FROM events e
+                             WHERE e.run_id=j.run_id AND e.subject_id=j.job_id
+                               AND e.kind='job.transition' AND e.new_state='SUCCEEDED'
+                               AND e.event_id<=?
+                         )
+                         OR EXISTS (
+                             SELECT 1 FROM events e
+                             LEFT JOIN v6_nodes n ON n.run_id=e.run_id AND n.node_id=e.subject_id
+                             WHERE e.run_id=j.run_id AND e.kind='v6.node.settled'
+                               AND e.new_state IN ('SUCCEEDED', 'REUSED')
+                               AND (e.subject_id=j.job_id OR n.job_id=j.job_id OR json_extract(e.payload_json, '$.job_id')=j.job_id)
+                               AND e.event_id<=?
+                         )
                      )
                    LIMIT 1""",
-                (run_id, int(through_event)),
+                (run_id, int(through_event), int(through_event)),
             ).fetchone()
         else:
             ec4_job = conn.execute(
@@ -1127,21 +1440,41 @@ def build_evidence_table(
         })
 
     # Top layer: MoleculeAdjudication grouped by (canonical_entity_key, target_spec_sha256, criteria_sha256)
+    # Harmonize missing target_spec_sha256 on same (canonical_entity_key, criteria_sha256) when unique non-empty exists
+    known_ts_per_mc: dict[tuple[str, str], set[str]] = {}
+    for rec in evaluation_records:
+        mk = str(rec.get("canonical_entity_key") or rec.get("candidate") or "")
+        ck = str(rec.get("criteria_sha256") or "")
+        tk = str(rec.get("target_spec_sha256") or "")
+        if tk:
+            known_ts_per_mc.setdefault((mk, ck), set()).add(tk)
+
     mol_groups: dict[tuple[str, str, str], list[dict[str, Any]]] = {}
     for rec in evaluation_records:
-        gkey = (
-            str(rec.get("canonical_entity_key") or rec.get("candidate") or ""),
-            str(rec.get("target_spec_sha256") or ""),
-            str(rec.get("criteria_sha256") or ""),
-        )
+        mk = str(rec.get("canonical_entity_key") or rec.get("candidate") or "")
+        ck = str(rec.get("criteria_sha256") or "")
+        tk = str(rec.get("target_spec_sha256") or "")
+        if not tk and len(known_ts_per_mc.get((mk, ck), ())) == 1:
+            tk = next(iter(known_ts_per_mc[(mk, ck)]))
+        gkey = (mk, tk, ck)
         mol_groups.setdefault(gkey, []).append(rec)
 
+    _NON_FOLDING_EVAL_FAMILIES = frozenset({
+        "", "unknown", "rosetta", "gx_stage1", "proteinmpnn",
+        "gx_consensus", "gx_ec3", "gx_ec4", "gx_ec5",
+    })
     molecule_adjudications: list[dict[str, Any]] = []
     for (mkey, ts_sha, cr_sha), recs in sorted(mol_groups.items()):
         cand_evals = [r for r in recs if r.get("eval_role") == "candidate_eval"]
         ref_creations = [r for r in recs if r.get("eval_role") == "reference_creation"]
         parent_baselines = [r for r in recs if r.get("eval_role") == "parent_baseline"]
         pos_controls = [r for r in recs if r.get("eval_role") == "positive_control"]
+
+        group_criteria = criteria_by_sha.get(cr_sha) if cr_sha and cr_sha in criteria_by_sha else frozen
+        any_criteria_unresolved = any(bool(r.get("criteria_unresolved")) for r in cand_evals)
+        min_indep = group_criteria.get("min_independent_architectures") if isinstance(group_criteria, Mapping) else None
+        if not isinstance(min_indep, int) or min_indep < 1:
+            min_indep = 2
 
         # Full append-only lineage_chain orthogonality across candidate_eval records!
         if _sm is not None and cand_evals:
@@ -1152,7 +1485,7 @@ def build_evidence_table(
             for r in cand_evals:
                 lchain = r.get("lineage_chain") or []
                 ef = str(r.get("architecture_family") or "unknown")
-                if ef not in ("", "unknown", "rosetta", "gx_stage1", "proteinmpnn") and ef not in eval_fams:
+                if ef not in _NON_FOLDING_EVAL_FAMILIES and ef not in eval_fams:
                     eval_fams.append(ef)
                 for gf in _sm.generator_families_in_lineage(lchain):
                     if gf not in gen_fams_all:
@@ -1162,12 +1495,15 @@ def build_evidence_table(
                 if o.get("orthogonality_status") == "same_architecture_heldout_weights":
                     circular = True
             independent_eval_fams = [f for f in eval_fams if f not in gen_fams_all]
-            # Require either >=2 distinct non-circular evaluator families, or an evaluator orthogonal to all generators
-            is_ortho = (len(eval_fams) >= 2 and not (circular and not independent_eval_fams))
+            if min_indep <= 1:
+                is_ortho = len(eval_fams) >= 1 and not (circular and not independent_eval_fams)
+            else:
+                is_ortho = (len(eval_fams) >= min_indep and not (circular and not independent_eval_fams))
             ortho = {
                 "unique_model_families": eval_fams,
                 "generator_families": gen_fams_all,
                 "independent_evaluator_families": independent_eval_fams,
+                "min_independent_architectures": min_indep,
                 "is_orthogonal": is_ortho,
                 "circular_validation_risk": circular,
                 "per_evaluation": per_eval_ortho,
@@ -1177,6 +1513,7 @@ def build_evidence_table(
                 "unique_model_families": [],
                 "generator_families": [],
                 "independent_evaluator_families": [],
+                "min_independent_architectures": min_indep,
                 "is_orthogonal": False,
                 "circular_validation_risk": False,
                 "per_evaluation": [],
@@ -1191,20 +1528,27 @@ def build_evidence_table(
             mol_verdict = "CONTRADICTED"
         elif state_counts["UNMET"] > 0:
             mol_verdict = "UNMET"
-        elif not cand_evals:
+        elif any_criteria_unresolved or not cand_evals:
             mol_verdict = "UNASSESSED"
-        elif not ortho.get("is_orthogonal") and len(ortho.get("unique_model_families") or ()) < 2:
+        elif min_indep >= 2 and (not ortho.get("is_orthogonal") or len(ortho.get("unique_model_families") or ()) < min_indep):
             mol_verdict = "UNASSESSED"
         elif state_counts["MET"] > 0 and state_counts["UNASSESSED"] == 0:
             mol_verdict = "PROMOTABLE"
         else:
             mol_verdict = "UNASSESSED"
 
+        # Prefer sequence-like candidate display name over canonical_entity_key prefix if available
+        cand_display = next(
+            (str(r.get("candidate")) for r in recs if r.get("candidate") and ":" not in str(r.get("candidate"))),
+            recs[0].get("candidate") if recs else mkey,
+        )
         molecule_adjudications.append({
             "canonical_entity_key": mkey,
-            "candidate": recs[0].get("candidate") if recs else mkey,
+            "candidate": cand_display,
             "target_spec_sha256": ts_sha or None,
             "criteria_sha256": cr_sha or None,
+            "criteria_unresolved": any_criteria_unresolved,
+            "min_independent_architectures": min_indep,
             "origin_kinds": sorted({str(r.get("origin_kind") or "de_novo") for r in recs}),
             "candidate_eval_count": len(cand_evals),
             "excluded_non_candidate_evals": {
@@ -1218,14 +1562,24 @@ def build_evidence_table(
             "evaluation_ids": [r["evaluation_id"] for r in cand_evals],
         })
 
-    # Candidate promotion strictly obeys frozen criteria on `candidate_eval` only;
-    # EC4 NEVER overrides an UNMET pose RMSD, and `parent_baseline`/`reference_creation` NEVER count!
-    promotable_candidates: list[str] = []
+    # SINGLE SOURCE OF TRUTH: `promotable_candidates` projects directly from `molecule_adjudications`!
+    # Never compute a divergent second promotion list.
+    blocked_mol_keys = {
+        m["canonical_entity_key"]
+        for m in molecule_adjudications
+        if m["molecule_verdict"] in ("CONTRADICTED", "UNMET")
+    }
+    promotable_candidates: list[str] = sorted({
+        str(m["candidate"])
+        for m in molecule_adjudications
+        if m["molecule_verdict"] == "PROMOTABLE"
+        and m["canonical_entity_key"] not in blocked_mol_keys
+    })
+
+    # Track divergence & blocked EC4 override attempts strictly for transparency/diagnostics
     divergent_candidates: list[str] = []
     ec4_override_blocked = 0
     for cand in sorted(candidate_ids):
-        if cand in contradicted_candidates:
-            continue
         if cand in pose_unmet_candidates:
             if any(
                 r["candidate"] == cand
@@ -1237,18 +1591,6 @@ def build_evidence_table(
                 ec4_override_blocked += 1
             if cand in pose_met_by_model:
                 divergent_candidates.append(cand)
-            continue
-        models_met = pose_met_by_model.get(cand, set())
-        models_all = pose_models_seen.get(cand, set())
-        if models_met and models_met == models_all:
-            other_bad = any(
-                r["candidate"] == cand
-                and r.get("eval_role") == "candidate_eval"
-                and r["status"] in ("UNMET", "CONTRADICTED")
-                for r in rows
-            )
-            if not other_bad:
-                promotable_candidates.append(cand)
 
     contradicted_rows = [r for r in rows if r["status"] == "CONTRADICTED" and r.get("eval_role") == "candidate_eval"]
     unmet_rows = [r for r in rows if r["status"] == "UNMET" and r.get("eval_role") == "candidate_eval"]
@@ -1423,6 +1765,7 @@ def enforce_evidence_grounded_presentation(
         hyp_heading = "## Hypotheses & Next-Step Recommendations"
 
     # Preserve Lead's exploratory reasoning strictly in the Hypotheses / Next Steps section
+    mol_adjs = list(evidence_table.get("molecule_adjudications") or ())
     if overclaim_detected:
         title = grounded_title
         summary = grounded_summary
@@ -1435,8 +1778,19 @@ def enforce_evidence_grounded_presentation(
             )
             + (draft_summary.strip() or draft_rationale.strip())
         )
+    elif mol_adjs:
+        # Tasks using molecule_adjudications ALWAYS project title, summary, and core conclusion
+        # directly from the unique formal molecule_adjudications snapshot; Lead exploratory nominations
+        # belong in Hypotheses / Next-Step Recommendations without altering formal promotability.
+        title = grounded_title
+        summary = grounded_summary
+        core_conclusion = grounded_core
+        lead_notes = "\n\n".join(
+            p for p in dict.fromkeys([draft_summary.strip(), draft_rationale.strip()]) if p
+        )
+        exploratory_text = lead_notes
     else:
-        # Even without overclaim, keep title/summary strictly aligned with same-source evidence_table
+        # Other tasks (non-molecule-adjudication) follow their own declared reporting narrative
         title = grounded_title
         summary = grounded_summary
         core_conclusion = draft_summary.strip() if draft_summary and draft_summary.strip() else grounded_core
@@ -1448,6 +1802,8 @@ def enforce_evidence_grounded_presentation(
         "title": title,
         "summary": summary,
         "core_conclusion": core_conclusion,
+        "promotable_candidates": list(promotable),
+        "molecule_adjudications": mol_adjs,
         "hypotheses_heading": hyp_heading,
         "hypotheses_and_next_steps": exploratory_text,
         "overclaim_detected": overclaim_detected,
@@ -1458,29 +1814,50 @@ def enforce_evidence_grounded_presentation(
 
 def render_evidence_table_markdown(evidence_table: Mapping[str, Any], *, zh: bool = True) -> str:
     rows = list(evidence_table.get("rows") or ())
-    if not rows:
+    mol_adjs = list(evidence_table.get("molecule_adjudications") or ())
+    if not rows and not mol_adjs:
         return ""
-    header = "## 客观证据表（同源事实）" if zh else "## Programmatic Evidence Table (Same-Source Facts)"
-    cols = (
-        "| 候选 | 维度 / 工具 | 指标 | 实测值 | 参照姿态 | 冻结判据 | 状态 | 来源原件 |"
-        if zh
-        else "| Candidate | Dimension / Tool | Metric | Observed | Ref Pose | Frozen Rule | Status | Source Artifact |"
-    )
-    lines = [header, "", cols, "|---|---|---|---|---|---|---|---|"]
-    for r in rows:
-        rule = (
-            f"{r['operator']} {r['threshold']} {r.get('unit', '')}".strip()
-            if r.get("threshold") is not None and r.get("operator")
-            else ("无冻结通过线" if zh else "No frozen cutoff")
+    lines: list[str] = []
+    if mol_adjs:
+        prom = list((evidence_table.get("summary_facts") or {}).get("promotable_candidates") or ())
+        lines.extend([
+            "## 分子裁决清单（唯一晋级事实源）" if zh else "## Molecule Adjudications (Single Source of Truth)",
+            "",
+            (f"可晋级候选（{len(prom)}）：{', '.join(prom) if prom else '无（0）'}"
+             if zh else f"Promotable candidates ({len(prom)}): {', '.join(prom) if prom else 'None (0)'}"),
+            "",
+            "| 分子 / 候选 | 正交模型家族 | 指标计数 (MET/UNMET/CONTRADICTED/UNASSESSED) | 正式裁决 |"
+            if zh else "| Molecule / Candidate | Independent Model Families | Metric Counts (MET/UNMET/CONTRADICTED/UNASSESSED) | Formal Verdict |",
+            "|---|---|---|---|",
+        ])
+        for m in mol_adjs:
+            fams = ", ".join((m.get("orthogonality") or {}).get("unique_model_families") or ()) or "—"
+            sc = m.get("metric_state_counts") or {}
+            cnt_txt = f"{sc.get('MET', 0)}/{sc.get('UNMET', 0)}/{sc.get('CONTRADICTED', 0)}/{sc.get('UNASSESSED', 0)}"
+            lines.append(f"| {m.get('candidate') or m.get('canonical_entity_key')} | {fams} | {cnt_txt} | **{m.get('molecule_verdict')}** |")
+        lines.append("")
+    if rows:
+        header = "## 客观证据表（同源事实）" if zh else "## Programmatic Evidence Table (Same-Source Facts)"
+        cols = (
+            "| 候选 | 维度 / 工具 | 指标 | 实测值 | 参照姿态 | 冻结判据 | 状态 | 来源原件 |"
+            if zh
+            else "| Candidate | Dimension / Tool | Metric | Observed | Ref Pose | Frozen Rule | Status | Source Artifact |"
         )
-        val_txt = r.get("raw_display") or ("UNASSESSED" if r.get("value") is None else str(r.get("value")))
-        ref_pose = r.get("reference_pose_ref") or "—"
-        src = r.get("source_artifact_ref") or "—"
-        dim_tool = f"{r.get('dimension', '')} · {r.get('capability', '')}".strip(" ·")
-        lines.append(
-            f"| {r.get('candidate', '')} | {dim_tool} | {r.get('metric_id', '')} | {val_txt} | {ref_pose} | {rule} | **{r.get('status', '')}** | {src} |"
-        )
-    lines.append("")
+        lines.extend([header, "", cols, "|---|---|---|---|---|---|---|---|"])
+        for r in rows:
+            rule = (
+                f"{r['operator']} {r['threshold']} {r.get('unit', '')}".strip()
+                if r.get("threshold") is not None and r.get("operator")
+                else ("无冻结通过线" if zh else "No frozen cutoff")
+            )
+            val_txt = r.get("raw_display") or ("UNASSESSED" if r.get("value") is None else str(r.get("value")))
+            ref_pose = r.get("reference_pose_ref") or "—"
+            src = r.get("source_artifact_ref") or "—"
+            dim_tool = f"{r.get('dimension', '')} · {r.get('capability', '')}".strip(" ·")
+            lines.append(
+                f"| {r.get('candidate', '')} | {dim_tool} | {r.get('metric_id', '')} | {val_txt} | {ref_pose} | {rule} | **{r.get('status', '')}** | {src} |"
+            )
+        lines.append("")
     digest = str(evidence_table.get("evidence_table_digest") or "")[:16]
     lines.append(
         (f"证据表摘要：`{digest}` · EC4 独立物理/可开发性不可覆盖跨模型姿态 RMSD 未达标。"
@@ -1488,6 +1865,139 @@ def render_evidence_table_markdown(evidence_table: Mapping[str, Any], *, zh: boo
     )
     lines.append("")
     return "\n".join(lines)
+
+
+def verify_gate11_snapshot_integrity(
+    conn: sqlite3.Connection,
+    run_id: str,
+    *,
+    claimed_result: Mapping[str, Any],
+    through_event: int | None = None,
+) -> dict[str, Any]:
+    """Gate 11 offline independent recomputation to detect tampering of promotable_candidates or adjudication digest.
+
+    Formal report export NEVER calls this to fabricate a second set of conclusions; this is strictly an
+    independent offline integrity audit against frozen criteria and original evidence at the exact `through_event`.
+    """
+    recomputed = build_evidence_table(conn, run_id, through_event=through_event)
+    expected_prom = list(recomputed["summary_facts"]["promotable_candidates"])
+    expected_adjs = list(recomputed["molecule_adjudications"])
+    expected_digest = str(recomputed["evidence_table_digest"])
+
+    claimed_et = claimed_result.get("evidence_table") if isinstance(claimed_result.get("evidence_table"), Mapping) else {}
+    claimed_facts = claimed_et.get("summary_facts") if isinstance(claimed_et.get("summary_facts"), Mapping) else {}
+    claimed_prom = claimed_result.get("promotable_candidates")
+    if claimed_prom is None:
+        claimed_prom = claimed_facts.get("promotable_candidates")
+    claimed_prom_list = sorted(str(x) for x in (claimed_prom or ()))
+
+    claimed_adjs = claimed_result.get("molecule_adjudications")
+    if claimed_adjs is None:
+        claimed_adjs = claimed_et.get("molecule_adjudications")
+    claimed_digest = str(
+        claimed_result.get("evidence_table_digest")
+        or claimed_et.get("evidence_table_digest")
+        or ""
+    )
+
+    mismatches: list[dict[str, Any]] = []
+    if claimed_prom_list != sorted(expected_prom):
+        mismatches.append({
+            "field": "promotable_candidates",
+            "claimed": claimed_prom_list,
+            "recomputed": sorted(expected_prom),
+        })
+    if claimed_adjs is not None and list(claimed_adjs) != expected_adjs:
+        mismatches.append({
+            "field": "molecule_adjudications",
+            "claimed_verdicts": [(m.get("canonical_entity_key"), m.get("molecule_verdict")) for m in claimed_adjs if isinstance(m, Mapping)],
+            "recomputed_verdicts": [(m.get("canonical_entity_key"), m.get("molecule_verdict")) for m in expected_adjs],
+        })
+    if claimed_digest and claimed_digest != expected_digest:
+        mismatches.append({
+            "field": "evidence_table_digest",
+            "claimed": claimed_digest,
+            "recomputed": expected_digest,
+        })
+    return {
+        "gate": "Gate11_OfflineIndependentRecomputation",
+        "run_id": run_id,
+        "through_event": through_event,
+        "integrity_ok": not mismatches,
+        "tamper_detected": bool(mismatches),
+        "mismatches": mismatches,
+        "recomputed_digest": expected_digest,
+        "recomputed_promotable_candidates": expected_prom,
+        "recomputed_molecule_adjudications": expected_adjs,
+    }
+
+
+def coalesce_contradiction_verifier_triggers(
+    triggers: list[Mapping[str, Any]],
+    *,
+    snapshot_digest: str,
+) -> dict[str, Any]:
+    """Coalesce unknown, conclusion-changing original contradictions by `(root_cause, snapshot_digest)`.
+
+    - Known deterministic errors, missing inputs, clear failures, and normal zero-pass NEVER wake Verifier.
+    - Multiple members sharing the same `(root_cause, snapshot_digest)` wake read-only Verifier AT MOST ONCE,
+      suspending ONLY the disputed `(purpose, claim)` while unrelated branches & confirmable reports continue.
+    """
+    grouped: dict[tuple[str, str], dict[str, Any]] = {}
+    suppressed_known: list[dict[str, Any]] = []
+    for item in triggers or ():
+        if not isinstance(item, Mapping):
+            continue
+        if bool(item.get("known_deterministic")) or not bool(item.get("changes_formal_conclusion", True)):
+            suppressed_known.append(dict(item))
+            continue
+        rc = str(item.get("root_cause") or "unexplained_original_contradiction").strip()
+        snap = str(item.get("snapshot_digest") or snapshot_digest or "").strip()
+        key = (rc, snap)
+        grp = grouped.setdefault(key, {
+            "wakeup_id": "ver_" + ids.sha256_of_obj([rc, snap])[:20],
+            "root_cause": rc,
+            "snapshot_digest": snap,
+            "affected_members": set(),
+            "suspended_purposes": set(),
+            "suspended_claims": set(),
+            "evidence_refs": set(),
+            "raw_trigger_count": 0,
+            "unaffected_branches_continue": True,
+            "verifier_mode": "read_only",
+        })
+        grp["raw_trigger_count"] += 1
+        if item.get("member_id"):
+            grp["affected_members"].add(str(item["member_id"]))
+        if item.get("disputed_purpose"):
+            grp["suspended_purposes"].add(str(item["disputed_purpose"]))
+        if item.get("disputed_claim"):
+            grp["suspended_claims"].add(str(item["disputed_claim"]))
+        for ref in item.get("evidence_refs") or ():
+            if ref:
+                grp["evidence_refs"].add(str(ref))
+
+    wakeups: list[dict[str, Any]] = []
+    for _, grp in sorted(grouped.items()):
+        wakeups.append({
+            "wakeup_id": grp["wakeup_id"],
+            "root_cause": grp["root_cause"],
+            "snapshot_digest": grp["snapshot_digest"],
+            "affected_members": sorted(grp["affected_members"]),
+            "suspended_purposes": sorted(grp["suspended_purposes"]),
+            "suspended_claims": sorted(grp["suspended_claims"]),
+            "evidence_refs": sorted(grp["evidence_refs"]),
+            "raw_trigger_count": grp["raw_trigger_count"],
+            "unaffected_branches_continue": True,
+            "verifier_mode": "read_only",
+        })
+    return {
+        "snapshot_digest": snapshot_digest,
+        "verifier_wakeup_count": len(wakeups),
+        "wakeups": wakeups,
+        "suppressed_deterministic_count": len(suppressed_known),
+        "global_run_paused": False,
+    }
 
 
 # ---------------------------------------------------------------------------

@@ -231,6 +231,8 @@ def export(conn, rid, directory, invocation):
         )
         result["evidence_table"] = ev_table
         result["evidence_table_digest"] = ev_table["evidence_table_digest"]
+        result["molecule_adjudications"] = list(ev_table.get("molecule_adjudications") or ())
+        result["promotable_candidates"] = list((ev_table.get("summary_facts") or {}).get("promotable_candidates") or ())
         result["grounded_presentation"] = grounded
     predecessor = conn.execute("SELECT json_extract(inputs_json,'$.inputs.p0_spec.predecessor') "
                                "FROM runs WHERE run_id=?", (rid,)).fetchone()[0]

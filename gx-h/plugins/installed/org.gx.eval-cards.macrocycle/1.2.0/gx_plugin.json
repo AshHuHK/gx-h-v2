@@ -1,0 +1,49 @@
+{
+  "id": "org.gx.eval-cards.macrocycle",
+  "version": "1.2.0",
+  "api_version": "1.0",
+  "kind": "bundle",
+  "entrypoint": "plugin:register",
+  "gx_compat": ">=3.0,<4.0",
+  "dependencies": [],
+  "labels": {
+    "gx_capability_collections": "macrocycle_design,protein_design",
+    "gx_catalog_aliases": "Macrocycle Eval Cards v2,\u5927\u73af\u80bd\u8bc4\u6d4b\u5361v2,\u86cb\u767d\u8bbe\u8ba1\u8bc4\u6d4b\u5361v2,eval-macrocycle,eval-protein-binder",
+    "gx_capability_tags": "eval_card,macrocycle_evaluation,macrocycle_design,protein_design,orthogonal_consensus,interface_physics,developability,spps,bro5,anti_circular_validation",
+    "gx_capability_tags_zh": "\u8bc4\u6d4b\u5361,\u73af\u80bd\u8bc4\u6d4b\u6807\u51c6,\u5927\u73af\u80bd\u8bc4\u6d4b,\u86cb\u767d\u7ed3\u5408\u5242\u8bc4\u6d4b,\u6b63\u4ea4\u5171\u8bc6\u88c1\u51b3,\u754c\u9762\u7269\u7406\u6253\u5206,\u53ef\u5f00\u53d1\u6027\u8bc4\u4f30",
+    "gx_science_io": "gx.candidate_cohort/4 + predicted complex .cif pair + gx.target_spec/2 + gx.evaluation_criteria/2 -> gx.eval_card_consensus/2 | gx.eval_card_developability/2 | gx.eval_card_verdict/2"
+  },
+  "extensions": [
+    {
+      "id": "eval-macrocycle-orthogonal-consensus",
+      "contract": "capability",
+      "version": "2.0"
+    },
+    {
+      "id": "eval-macrocycle-orthogonal-consensus-binding",
+      "contract": "goal_method",
+      "version": "2.0"
+    },
+    {
+      "id": "eval-macrocycle-interface-developability",
+      "contract": "capability",
+      "version": "2.0"
+    },
+    {
+      "id": "eval-macrocycle-interface-developability-binding",
+      "contract": "goal_method",
+      "version": "2.0"
+    },
+    {
+      "id": "eval-protein-binder-standard",
+      "contract": "capability",
+      "version": "2.0"
+    },
+    {
+      "id": "eval-protein-binder-standard-binding",
+      "contract": "goal_method",
+      "version": "2.0"
+    }
+  ],
+  "description": "Upgraded Eval Cards (@3): EC3@3 full 5-tuple grouping, conservative conflict resolution, structure/criteria SHA match & affirmative orthogonal lineage proof; EC4@3 interface/developability; EC5@3 full multi-member cohort traversal."
+}

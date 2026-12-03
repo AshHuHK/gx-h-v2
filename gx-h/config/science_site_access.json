@@ -196,6 +196,10 @@
     ],
     "org.gx.macrocycle-stage1-filter@1.5.0": [
       "macrocycle-stage1-filter@7"
+    ],
+    "org.gx.eval-cards.macrocycle@1.2.0": [
+      "eval-macrocycle-orthogonal-consensus@3",
+      "eval-macrocycle-interface-developability@3"
     ]
   },
   "enzyme_mining": {
@@ -368,6 +372,9 @@
     ],
     "org.gx.model-apnovo@1.3.0": [
       "apnovo-motif-scaffold@4"
+    ],
+    "org.gx.eval-cards.macrocycle@1.2.0": [
+      "eval-protein-binder-standard@3"
     ]
   }
 }

@@ -366,7 +366,7 @@ def _dependencies(conn, node, spec, *, check_all=False):
         if index not in ports:
             target_ref = dep["result_ref"] if dep else ref
             if isinstance(target_ref, str) and target_ref.startswith("gxa_"):
-                consumption_gate.check_artifact_consumable(
+                gate = consumption_gate.check_artifact_consumable(
                     conn,
                     node["run_id"],
                     target_ref,
@@ -375,6 +375,10 @@ def _dependencies(conn, node, spec, *, check_all=False):
                     member_id=member_hint,
                     upstream_node_id=ref if dep else None,
                 )
+                if gate.get("mixed_cohort_requires_slicing"):
+                    target_ref = consumption_gate.materialize_filtered_cohort_if_needed(
+                        conn, node["run_id"], target_ref, gate, purpose=gate.get("purpose")
+                    )
             refs.append(target_ref)
             continue
         if not dep or not dep["job_id"]:
@@ -393,8 +397,8 @@ def _dependencies(conn, node, spec, *, check_all=False):
                                            "output": ports[index],
                                            "recorded_outputs": sorted(row["output_name"] for row in outputs[ref])})
         chosen_ref = matching[0]["artifact_ref"]
-        # Path 1 hard-check: gate named output port (e.g. Stage-1@5 passing-candidate.cif on REJECTED branch)
-        consumption_gate.check_artifact_consumable(
+        # Path 1 hard-check: gate named output port & physically slice mixed cohorts!
+        gate = consumption_gate.check_artifact_consumable(
             conn,
             node["run_id"],
             chosen_ref,
@@ -404,6 +408,10 @@ def _dependencies(conn, node, spec, *, check_all=False):
             upstream_node_id=ref,
             output_name=ports[index],
         )
+        if gate.get("mixed_cohort_requires_slicing"):
+            chosen_ref = consumption_gate.materialize_filtered_cohort_if_needed(
+                conn, node["run_id"], chosen_ref, gate, purpose=gate.get("purpose")
+            )
         refs.append(chosen_ref)
     return refs
 
@@ -608,9 +616,9 @@ def bind_inputs(conn, run_id, cap, method, refs, parameters, *, writable, module
     _forbid_derived_on_prediction_ports(conn, run_id, cap, declared, list(bound.keys()), list(bound.values()), {})
     from . import consumption_gate
     member_hint = params.get("parent_member_id") if isinstance(params, dict) else None
-    for role, ref in bound.items():
+    for role, ref in list(bound.items()):
         if isinstance(ref, str) and ref.startswith("gxa_"):
-            consumption_gate.check_artifact_consumable(
+            gate = consumption_gate.check_artifact_consumable(
                 conn,
                 run_id,
                 ref,
@@ -618,7 +626,12 @@ def bind_inputs(conn, run_id, cap, method, refs, parameters, *, writable, module
                 consumption_path="direct_artifact_ref",
                 member_id=member_hint,
                 output_name=role,
+                manifest_doc=declared,
             )
+            if gate.get("mixed_cohort_requires_slicing") and writable:
+                bound[role] = consumption_gate.materialize_filtered_cohort_if_needed(
+                    conn, run_id, ref, gate, purpose=gate.get("purpose")
+                )
     domains = input_domain.declarations(declared["method_card"].get("applicable_domain"), declared.get("applicable_domain"))
     if domains:
         input_domain.require(domains, bound, input_domain.InputFacts(storage.artifact_service(conn), run_id), resolved=True)

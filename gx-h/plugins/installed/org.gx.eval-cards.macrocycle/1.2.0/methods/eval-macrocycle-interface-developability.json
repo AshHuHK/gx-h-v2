@@ -1,0 +1,112 @@
+{
+  "entry_script": "job-scripts/eval_macrocycle_interface_developability_v3.py",
+  "manifest": {
+    "capability_id": "eval-macrocycle-interface-developability",
+    "version": "3",
+    "kind": "SCIENTIFIC_TOOL",
+    "env_id": "gx-rosetta-mcp",
+    "entry": {
+      "argv_template": [
+        "{env.python}",
+        "-I",
+        "-B",
+        "{entry_script}",
+        "--structure",
+        "{in.structure}",
+        "--target-spec",
+        "{in.target_spec}",
+        "--binder-chain={param.binder_chain}",
+        "--max-ddg-reu={param.max_ddg_reu}",
+        "--min-dsasa-a2",
+        "{param.min_dsasa_a2}",
+        "--min-sc",
+        "{param.min_sc}",
+        "--max-sap",
+        "{param.max_sap}",
+        "--max-buns",
+        "{param.max_buns}",
+        "--out",
+        "{out.dir}"
+      ],
+      "launch_env": {
+        "NUMPY_MADVISE_HUGEPAGE": "0"
+      }
+    },
+    "parameter_defaults": {
+      "binder_chain": "",
+      "max_ddg_reu": -15.0,
+      "min_dsasa_a2": 450.0,
+      "min_sc": 0.6,
+      "max_sap": 30.0,
+      "max_buns": 3
+    },
+    "method_card": {
+      "family": "interface_scoring",
+      "objective": "Executable Eval Card #4 (@2): PyRosetta cyclic-aware interface physics and developability gate with strict monomer/cyclization non-conflation.",
+      "mechanism": "Applies PeptideCyclizeMover / DeclareBond before ref2015 InterfaceAnalyzerMover, ShapeComplementarity, and SAP scoring. Explicitly forbids passing interface gates (passed=0, interface_passed=0) whenever the structure is a monomer (even if SAP passes -> MONOMER_DEVELOPABILITY_ONLY, and FAIL if SAP fails), whenever cyclic closure failed in PyRosetta (cyclized_in_pyrosetta=False), or whenever any required complex interface metric is missing.",
+      "estimator": "Emits developability-report.json (gx.eval_card_developability/2) with passed (0/1), interface_passed (0/1), disposition, checks, failures, and interface_physics.",
+      "training_data_lineage": "PyRosetta ref2015 physics energy function + deterministic rule engine.",
+      "applicable_domain": {
+        "structure": {
+          "accepts": "Cyclic macrocycle complex (or monomer for monomer-only developability diagnostics) in mmCIF or PDB format.",
+          "randomness": {
+            "mode": "deterministic"
+          }
+        },
+        "target_spec": {
+          "accepts": "Governed gx.target_spec/1|2 with screening.decision='permitted'."
+        }
+      }
+    },
+    "source": {
+      "path": "{harness}/plugins/installed/org.gx.eval-cards.macrocycle/1.2.0/job-scripts/eval_macrocycle_interface_developability_v3.py",
+      "sha256": "827dc179062b1a83c0bf8952abdc504e6be57dadf374277b292fbcccecd1af09"
+    },
+    "licence": "GX release source. PyRosetta is used locally under academic license.",
+    "licence_basis": "Local PyRosetta academic runtime.",
+    "resources": {
+      "cpu_threads": 2,
+      "wall_seconds": 300,
+      "memory_mib": 8192
+    },
+    "outputs": [
+      {
+        "name": "developability-report.json",
+        "kind": "file:json_report",
+        "required": true,
+        "nature": "observed",
+        "source_roles": [
+          "structure",
+          "target_spec"
+        ],
+        "metric_specs": {
+          "passed": {
+            "reader": "json/1",
+            "op": "integer/1",
+            "pointer": "/passed",
+            "unit": "1",
+            "places": 0,
+            "scope": {
+              "eval_card": "/eval_card",
+              "structure": "/structure_sha256"
+            }
+          },
+          "interface_passed": {
+            "reader": "json/1",
+            "op": "integer/1",
+            "pointer": "/interface_passed",
+            "unit": "1",
+            "places": 0,
+            "scope": {
+              "eval_card": "/eval_card",
+              "structure": "/structure_sha256"
+            }
+          }
+        }
+      }
+    ],
+    "limitations": "Monomer inputs can never pass interface gates (passed=0, interface_passed=0); failed cyclization always yields FAIL.",
+    "weights": [],
+    "required_data": []
+  }
+}

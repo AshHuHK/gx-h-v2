@@ -455,6 +455,10 @@
     {
       "path": "org.gx.macrocycle-stage1-filter/1.5.0",
       "sha256": "745c9a4c92befb011c6bc7c913de91b52705de7c9109c3d9bd97cba5b2ee4a03"
+    },
+    {
+      "path": "org.gx.eval-cards.macrocycle/1.2.0",
+      "sha256": "f556520f5ab66be165fcaf9e40ec87bb7b4294f496c40ec31d5cdea4b81f488f"
     }
   ],
   "packages": [
@@ -744,6 +748,10 @@
       ],
       "org.gx.macrocycle-stage1-filter@1.5.0": [
         "macrocycle-stage1-filter@7"
+      ],
+      "org.gx.eval-cards.macrocycle@1.2.0": [
+        "eval-macrocycle-orthogonal-consensus@3",
+        "eval-macrocycle-interface-developability@3"
       ]
     },
     "enzyme_mining": {
@@ -916,6 +924,9 @@
       ],
       "org.gx.model-apnovo@1.3.0": [
         "apnovo-motif-scaffold@4"
+      ],
+      "org.gx.eval-cards.macrocycle@1.2.0": [
+        "eval-protein-binder-standard@3"
       ]
     }
   },

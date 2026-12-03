@@ -1,0 +1,88 @@
+{
+  "entry_script": "job-scripts/eval_protein_binder_standard_v3.py",
+  "manifest": {
+    "capability_id": "eval-protein-binder-standard",
+    "version": "3",
+    "kind": "SCIENTIFIC_TOOL",
+    "env_id": "control-plane-python",
+    "entry": {
+      "argv_template": [
+        "{env.python}",
+        "-I",
+        "-B",
+        "{entry_script}",
+        "--report-json",
+        "{in.report_json}",
+        "--min-length",
+        "{param.min_length}",
+        "--min-plddt",
+        "{param.min_plddt}",
+        "--min-iptm",
+        "{param.min_iptm}",
+        "--max-ipae-angstrom",
+        "{param.max_ipae_angstrom}",
+        "--out",
+        "{out.dir}"
+      ]
+    },
+    "parameter_defaults": {
+      "min_length": 40,
+      "min_plddt": 80.0,
+      "min_iptm": 0.8,
+      "max_ipae_angstrom": 10.85
+    },
+    "method_card": {
+      "family": "structure_qc",
+      "objective": "Executable Eval Card #5 (@2): strict linear globular protein binder gate requiring core interface metrics and forbidding max_pae substitution for iPAE.",
+      "mechanism": "Refuses cyclic chemistry or short peptides (< min_length aa). Requires core confidence and interface metrics (plddt and iptm/ipae) to award PASS: receptor_mutation_count=0 alone can NEVER return PASS and returns INSUFFICIENT_EVIDENCE instead. Strictly ignores max_pae rather than substituting it for interface iPAE.",
+      "estimator": "Emits eval-verdict.json (gx.eval_card_verdict/2) with disposition (PASS/REJECTED/INSUFFICIENT_EVIDENCE), passed (0/1), checks, failures, missing_core_interface_metrics, and max_pae_ignored_not_ipae.",
+      "training_data_lineage": "Deterministic rule engine grounded in BindCraft default_filters.json and Bennett et al. (2023).",
+      "applicable_domain": {
+        "report_json": {
+          "accepts": "Linear protein binder design or refolding JSON report (binder_length >= 40 aa).",
+          "randomness": {
+            "mode": "deterministic"
+          }
+        }
+      }
+    },
+    "source": {
+      "path": "{harness}/plugins/installed/org.gx.eval-cards.macrocycle/1.2.0/job-scripts/eval_protein_binder_standard_v3.py",
+      "sha256": "f686ff9a746a5c19b279b874f398c8b49b7bf0c02beee8ccf25ad57b0e125704"
+    },
+    "licence": "GX release source.",
+    "licence_basis": "Pure Python stdlib.",
+    "resources": {
+      "cpu_threads": 1,
+      "wall_seconds": 60,
+      "memory_mib": 1024
+    },
+    "outputs": [
+      {
+        "name": "eval-verdict.json",
+        "kind": "file:json_report",
+        "required": true,
+        "nature": "observed",
+        "source_roles": [
+          "report_json"
+        ],
+        "metric_specs": {
+          "passed": {
+            "reader": "json/1",
+            "op": "integer/1",
+            "pointer": "/passed",
+            "unit": "1",
+            "places": 0,
+            "scope": {
+              "eval_card": "/eval_card",
+              "source": "/source_report_sha256"
+            }
+          }
+        }
+      }
+    ],
+    "limitations": "Strictly for linear globular protein binders (>= 40 aa); requires core interface/confidence metrics for PASS and never substitutes max_pae for iPAE.",
+    "weights": [],
+    "required_data": []
+  }
+}

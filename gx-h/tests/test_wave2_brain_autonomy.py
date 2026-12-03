@@ -3801,6 +3801,62 @@ class Wave25BrainAutonomyTests(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             v62_modules.create_guidance_continuation_task(study.conn, mod_row, grow)
 
+    def test_20_effort_guidance_scale_seeds_candidates_convergence_and_compact_delivery(self):
+        """Effort tiers (quick/medium/deep) encode exploration scale, multi-seed stability,
+        candidate batch/screening/re-evaluation breadth, targeted controls/ablations, and
+        autonomous convergence without rigid counts, and survive brief pagination."""
+        from gx_core.p0 import v62_lead
+
+        # 1) Developer instructions direct Lead to the brief's effort_guidance
+        self.assertIn("effort_guidance", v6_native.RESEARCH_INSTRUCTIONS)
+        self.assertIn("effort_guidance", v6_native.RUN_CLOSE_INSTRUCTIONS)
+
+        # 2) Live working-plan briefs populate tier-specific effort_guidance for quick, medium, deep
+        briefs = {}
+        for effort in ("quick", "medium", "deep"):
+            study = _open_wave25_study(self, extra_spec={"research_effort": effort})
+            brief = study.brief(study.lead)
+            self.assertEqual(brief.get("research_effort"), effort)
+            guidance = brief.get("effort_guidance", "")
+            self.assertEqual(guidance, v6_goal.effort_guidance_for(effort))
+            # Shared autonomous scaling & convergence rules across all tiers
+            self.assertIn(f"PI effort={effort}:", guidance)
+            self.assertIn("autonomously adjusts exploration volume", guidance)
+            self.assertIn("Deterministic steps do not need repetition", guidance)
+            self.assertIn("converge once conclusions stabilize", guidance)
+            self.assertIn("no fixed tool count, channel count, or required order", guidance)
+            briefs[effort] = (study, brief)
+
+        # quick: focused primary route, lean sampling
+        self.assertIn("focused primary route", briefs["quick"][1]["effort_guidance"])
+
+        # medium: representative routes, multi-seed stability, candidate batch/screen/diverse re-eval, targeted controls/ablations
+        med = briefs["medium"][1]["effort_guidance"]
+        self.assertIn("representative number of methods, models, or routes", med)
+        self.assertIn("multiple distinct seeds", med)
+        self.assertIn("explore a batch of candidates", med)
+        self.assertIn("top-performing and representatively diverse candidates", med)
+        self.assertIn("targeted controls or ablations", med)
+
+        # deep: more distinct hypotheses/methods/routes, more seeds & expanded sampling, top/route/disagreement re-eval, validity conditions
+        deep = briefs["deep"][1]["effort_guidance"]
+        self.assertIn("more substantively distinct hypotheses, methods, and routes", deep)
+        self.assertIn("more distinct seeds and expand sampling", deep)
+        self.assertIn("high-scoring candidates, representatives from distinct routes, and candidates where models clearly disagree", deep)
+        self.assertIn("consensus across independent methods, cross-seed stability, and necessary ablations", deep)
+        self.assertIn("under which conditions conclusions hold", deep)
+
+        # 3) Compact paginated delivery preserves effort_guidance intact while staying within brief_bytes
+        deep_study, deep_brief = briefs["deep"]
+        oversized = dict(deep_brief)
+        oversized["goal"] = deep_brief["goal"] + (" Extended experimental specification." * 250)
+        full, delivered = v62_lead.deliver(deep_study.conn, oversized, 8192)
+        self.assertIn("full_brief_ref", delivered)
+        self.assertEqual(delivered.get("effort_guidance"), deep)
+        wire = v6_native.PREFIX + store._j(delivered)
+        self.assertLessEqual(len(wire.encode("utf-8")), 8192)
+        self.assertEqual(full.get("effort_guidance"), deep)
+
 
 if __name__ == "__main__":
     unittest.main()

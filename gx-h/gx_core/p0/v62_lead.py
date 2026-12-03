@@ -266,6 +266,10 @@ def deliver(conn, brief, limit):
     # JSON escaping can expand the goal beyond its UTF-8 excerpt size.
     if _size(packet) > room:
         packet["goal"] = _excerpt(brief["goal"], 96)
+    if brief.get("effort_guidance"):
+        packet["effort_guidance"] = brief["effort_guidance"]
+        if _size(packet) > room:
+            packet.pop("effort_guidance", None)
 
     def append(key, value, *, owner=packet):
         owner[key].append(value)

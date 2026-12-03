@@ -15,6 +15,46 @@ INSTANCE_ID = "gx.v6.instance"
 ACTOR = "gx-v6"
 ACTIVE_TASKS = ("PENDING", "READY", "CLAIMED", "RUNNING", "BLOCKED", "RETRYABLE", "SUBMITTED", "VALIDATING")
 
+_EFFORT_COMMON_GUIDANCE = (
+    "Lead autonomously adjusts exploration volume based on the task, budget, and accumulated evidence "
+    "(adding, replacing, or stopping routes as intermediate evidence warrants). "
+    "Deterministic steps do not need repetition; converge once conclusions stabilize or additional "
+    "exploration is unlikely to change the choice. "
+    "All efforts share PI-granted permissions and budget, with no fixed tool count, channel count, or required order."
+)
+
+EFFORT_GUIDANCE = {
+    "quick": (
+        "PI effort=quick: prioritize obtaining the first usable direct evidence on a focused primary route; "
+        "keep branching and sampling lean unless an error or key ambiguity prevents a usable answer. "
+        + _EFFORT_COMMON_GUIDANCE
+    ),
+    "medium": (
+        "PI effort=medium: at key choice points that affect outcomes, compare a representative number of "
+        "methods, models, or routes (e.g., ~2+ complementary routes where helpful). "
+        "For strongly stochastic steps, check result stability across multiple distinct seeds. "
+        "For candidate-generating tasks, explore a batch of candidates, screen them with task-appropriate "
+        "metrics, and retain top-performing and representatively diverse candidates for re-evaluation. "
+        "When independent methods diverge in ways that affect selection, run targeted controls or ablations. "
+        + _EFFORT_COMMON_GUIDANCE
+    ),
+    "deep": (
+        "PI effort=deep: across multiple key choice points, explore more substantively distinct hypotheses, "
+        "methods, and routes. "
+        "For stochastic steps that affect conclusions, use more distinct seeds and expand sampling during "
+        "candidate generation. "
+        "In re-evaluation, cover high-scoring candidates, representatives from distinct routes, and candidates "
+        "where models clearly disagree. "
+        "Combine task-appropriate metrics, consensus across independent methods, cross-seed stability, and "
+        "necessary ablations to determine under which conditions conclusions hold. "
+        + _EFFORT_COMMON_GUIDANCE
+    ),
+}
+
+
+def effort_guidance_for(effort_level: str | None) -> str:
+    return EFFORT_GUIDANCE.get(str(effort_level or "quick"), "")
+
 
 def cli_spec(args):
     raw = json.loads(args.goal_config.read_text()) if args.goal_config else {}
@@ -1041,21 +1081,7 @@ def _brief(conn, run, goal, head, events, cursor, prior):
             ledger = capability_summary.visibility_ledger(conn, rid)
             brief["catalog_discovery"]["shown_in_brief"] = True
             brief["catalog_discovery"]["queried_explicitly"] = ledger["queried_explicitly"]
-            effort_level = str(brief.get("research_effort") or "quick")
-            brief["effort_guidance"] = {
-                "quick": (
-                    "PI effort=quick: prioritize obtaining the first usable direct evidence. "
-                    "All efforts share PI-granted permissions and budget, with no fixed tool count, channel count, or required order."
-                ),
-                "medium": (
-                    "PI effort=medium: prefer exploring at least ~2 complementary routes where helpful; "
-                    "add, replace, or stop routes based on intermediate evidence. No fixed tool count, channel count, or required order."
-                ),
-                "deep": (
-                    "PI effort=deep: when multiple methods exist, broaden real computation where helpful to explain discrepancies "
-                    "or fill key evidence gaps; add, replace, or stop routes based on intermediate evidence. No fixed tool count, channel count, or required order."
-                ),
-            }.get(effort_level, "")
+            brief["effort_guidance"] = effort_guidance_for(brief.get("research_effort"))
             # Optional, strictly non-blocking factual reminder when all settled jobs failed/empty with >30% budget left
             all_nodes = brief.get("nodes", ())
             settled_nodes = [n for n in all_nodes if n.get("status") in ("SUCCEEDED", "FAILED", "REUSED")]

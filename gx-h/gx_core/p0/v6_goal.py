@@ -1121,6 +1121,19 @@ def _brief(conn, run, goal, head, events, cursor, prior):
                             "further or close directly; GX will not block close_run for an extra confirmation round."
                         ),
                     }
+    try:
+        from . import design_charter
+        archive_path = design_charter.default_site_archive_path(conn)
+        if archive_path is not None and archive_path.is_file():
+            archived_refs = design_charter.retrieve_archived_charters(
+                archive_path,
+                exclude_run_id=rid,
+                limit=3,
+            )
+            if archived_refs:
+                brief["archived_charter_references"] = archived_refs
+    except Exception:
+        pass
     return brief
 
 

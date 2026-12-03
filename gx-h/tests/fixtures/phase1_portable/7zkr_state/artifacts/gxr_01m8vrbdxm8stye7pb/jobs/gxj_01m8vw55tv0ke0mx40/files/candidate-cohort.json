@@ -1,0 +1,452 @@
+{
+  "schema": "gx.candidate_cohort/4",
+  "cohort_id": "boltz2-bccaae0a24ff46639fcd5a4403e1031a-s202",
+  "target_id": "7ZKR_GABARAP",
+  "produced_by": {
+    "capability": "macrocycle-boltz2-cofold-eval@5",
+    "env_id": "boltz2_latest",
+    "model_identity": {
+      "model": "boltz2",
+      "mode": "complex",
+      "applicable_scope": "complex_site_and_pose",
+      "cyclic": true,
+      "msa": "empty",
+      "use_potentials": true,
+      "no_kernels": true,
+      "recycling_steps": 3,
+      "sampling_steps": 50,
+      "diffusion_samples": 1,
+      "binder_chain": "P",
+      "target_chains": "A",
+      "d_amino_acids_mapped_to_l": 0,
+      "forbidden_clearance_angstrom": 4.0,
+      "site_contact_required": true,
+      "pose_preservation_required": true
+    },
+    "randomness": {
+      "mode": "seeded",
+      "seed": 202
+    }
+  },
+  "candidates": [
+    {
+      "candidate_id": "boltz2-000",
+      "member_id": "boltz2-000",
+      "evaluation_id": "eval-6def1b1cf35e86310248de5e",
+      "chemistry": "head_to_tail_amide",
+      "sequence": "MPAAWEVLAPPVP",
+      "length": 13,
+      "canonical_entity_key": "head_tail:AAWEVLAPPVPMP",
+      "evaluation_lineage": {
+        "parent_match_type": "standalone",
+        "parent_match_evidence": null,
+        "conformer_structure_sha256": "3add248d354a1f46c08c5e3144b1e85db18b560bf1c87f804d2480d1fb432b85",
+        "evaluation_id": "eval-6def1b1cf35e86310248de5e",
+        "stage": "stage2_cofold",
+        "canonical_entity_key": "head_tail:AAWEVLAPPVPMP",
+        "member_id": "boltz2-000",
+        "input_structure_sha256": "3add248d354a1f46c08c5e3144b1e85db18b560bf1c87f804d2480d1fb432b85",
+        "target_spec_sha256": "4294d9e3a4f4bed24ec2d6d11166c745f1119702a71621afb2c2bb28007e616f",
+        "parent_cohort_artifact_ref": null,
+        "parent_cohort_sha256": null,
+        "evaluation_criteria_sha256": "cd799e21b313a307c5d7dcc158eedb04da3838cd0150200655717700c66ebc42",
+        "raw_structure_sha256": "d5106af5f46f8d5821ad7c46970ed916160e296d4b094b16015ca84f80581724",
+        "annotated_structure_sha256": "43d8e73d4d0cd58378338340fdb2489c944707bc6aeff590ba7feaaaa209d85c"
+      },
+      "closure": {
+        "declared_connections": 1,
+        "bond_length_in_range": true,
+        "accepted_range_angstrom": [
+          1.28,
+          1.38
+        ],
+        "bond_length_angstrom": 1.356813985297911
+      },
+      "topology_evidence": {
+        "input_closure_requirement": {
+          "chemistry": "head_to_tail_amide",
+          "cyclic_requested": true,
+          "source": "target_spec.design_constraints.chemistry",
+          "details": "Boltz-2 YAML cyclic=true, --use_potentials"
+        },
+        "raw_model_connectivity": {
+          "present": false,
+          "declared_connections": 0,
+          "connection_ids": [],
+          "inspected_before_gx_annotation": true,
+          "source_artifact": "cofold_input_model_0.cif",
+          "origin_stage": "macrocycle-boltz2-cofold-eval@5",
+          "origin_raw_model_connectivity": false,
+          "raw_structure_sha256": "d5106af5f46f8d5821ad7c46970ed916160e296d4b094b16015ca84f80581724",
+          "annotated_structure_sha256": "43d8e73d4d0cd58378338340fdb2489c944707bc6aeff590ba7feaaaa209d85c",
+          "inherited_from_upstream_cohort": false,
+          "input_file_had_gx_annotation": false,
+          "gx_annotated_connection_ids": [
+            "covale_gx1"
+          ]
+        },
+        "gx_added_annotation": {
+          "appended": true,
+          "counts_as_independent_evidence": false,
+          "origin_stage": "macrocycle-boltz2-cofold-eval@5",
+          "annotation_marker": "GX_DERIVED_CLOSURE_ANNOTATION",
+          "reason": "GX appended GX-tagged head-to-tail _struct_conn (covale_gx1, GX_DERIVED_CLOSURE_ANNOTATION) after raw coordinate closure check passed; GX annotation is convenience metadata only and never counts as independent model connectivity evidence"
+        },
+        "coordinate_measured_closure": {
+          "atom_pair": "C_last-N_first",
+          "raw_bond_length_angstrom": 1.356813985297911,
+          "accepted_range_angstrom": [
+            1.28,
+            1.38
+          ],
+          "in_range": true,
+          "chemical_geometry_checks": {
+            "oxt_absent_at_c_terminus": true,
+            "ca_c_n_angle_deg": 116.22787573529831,
+            "c_n_ca_angle_deg": 121.51956492924813,
+            "o_c_n_angle_deg": 123.05483258444934,
+            "closing_ca_distance_angstrom": 3.8117704059137667,
+            "angles_valid": true,
+            "passed": true,
+            "issues": []
+          }
+        }
+      },
+      "chemical_identity": {
+        "confirmed": true,
+        "confirmed_flag": 1,
+        "proxy_substitution_count": 0,
+        "proxy_substitutions": [],
+        "required_endpoints_present": true,
+        "required_endpoints_present_flag": 1,
+        "missing_bond_endpoints": [],
+        "explicit_bonds": [
+          {
+            "kind": "head_to_tail_amide",
+            "atom1": [
+              "P",
+              13,
+              "C"
+            ],
+            "atom2": [
+              "P",
+              1,
+              "N"
+            ],
+            "source": "head_to_tail_cyclic_definition"
+          }
+        ],
+        "receptor_present": true,
+        "receptor_present_flag": 1,
+        "parse_verification_artifact": "boltz-parse-verification.json",
+        "parse_verification_sha256": "b77ea35ffe47cbd9c3007ffebd9ca7d54443b804d759c1daa69af9073db8371b",
+        "parser_module_sha256": "c0dae4c89c4c4a22175a433b5a0c68860329d2a292c76224328bdde19b73b743",
+        "parser_pin_matched": true,
+        "same_sequence_entity_collision": false,
+        "parse_graph_confirmed": true,
+        "output_chirality": {
+          "checked_chiral_residues": 13,
+          "decidable": true,
+          "matches_expected": true,
+          "inverted_residues": [],
+          "undecidable_residues": []
+        },
+        "issues": []
+      },
+      "verdicts": {
+        "geometry_verdict": "PASS",
+        "site_contact_verdict": "PASS",
+        "pose_preservation_verdict": "FAIL",
+        "confidence_gate_verdict": "N/A",
+        "chemical_identity_verdict": "PASS",
+        "overall_verdict": "REJECTED",
+        "passed_all": false,
+        "applicable_scope": "complex_site_and_pose",
+        "required_dimensions": [
+          "geometry",
+          "site_contact",
+          "pose_preservation"
+        ],
+        "rejection_reasons": [
+          "Raw complex binder pose RMSD 11.549814294078063 A > 2.0 A"
+        ],
+        "insufficient_evidence_reasons": [],
+        "criteria_provenance": {
+          "criteria_version": "1.2.1",
+          "frozen_at_goal_version": 1,
+          "frozen_at_branch_revision": "",
+          "target_spec_sha256": "4294d9e3a4f4bed24ec2d6d11166c745f1119702a71621afb2c2bb28007e616f",
+          "criteria_source": "evaluation_criteria_artifact",
+          "hotspot_origin": "researcher_explicit",
+          "confidence_gates_applied": false
+        }
+      },
+      "mapping_denominators": {
+        "site_contact": {
+          "requested_count": 5,
+          "mapped_count": 5,
+          "evaluable_count": 5,
+          "hit_count": 4,
+          "unmapped_reasons": []
+        },
+        "forbidden_clearance": {
+          "requested_count": 0,
+          "mapped_count": 0,
+          "evaluable_count": 0,
+          "hit_count": 0,
+          "unmapped_reasons": []
+        },
+        "pose_alignment": {
+          "requested_count": 115,
+          "mapped_count": 115,
+          "evaluable_count": 115,
+          "hit_count": 115,
+          "unmapped_reasons": []
+        }
+      },
+      "raw_measurements": {
+        "closure_bond_length_angstrom": 1.356813985297911,
+        "min_forbidden_clearance_angstrom": null,
+        "hotspot_coverage_fraction": 0.8,
+        "complex_binder_pose_rmsd_angstrom": 11.549814294078063,
+        "binder_backbone_rmsd_angstrom": 3.6973061762892767,
+        "delta_sasa_angstrom2": 1267.0526430832324,
+        "binder_mean_plddt": 69.20524331239554,
+        "complex_plddt": 87.07449436187744,
+        "iptm": 0.7127842903137207,
+        "ptm": 0.8313568830490112,
+        "mean_ipae_angstrom": 9.071175140361722
+      },
+      "structure": {
+        "artifact_ref": "refolded-complex.cif",
+        "format": "mmcif",
+        "sha256": "43d8e73d4d0cd58378338340fdb2489c944707bc6aeff590ba7feaaaa209d85c"
+      },
+      "provenance_routes": [
+        {
+          "stage": "fold_evaluation",
+          "capability": "macrocycle-boltz2-cofold-eval@5",
+          "note": "Boltz-2 complex refold (cyclic=True, seed=202, post_closed=True)"
+        },
+        {
+          "stage": "interface_evaluation",
+          "capability": "macrocycle-boltz2-cofold-eval@5",
+          "note": "3-column verdict: geom=PASS, site=PASS, pose=FAIL -> REJECTED"
+        }
+      ],
+      "scores": [
+        {
+          "metric": "post_refold_closed",
+          "value": 1,
+          "unit": "1",
+          "capability": "macrocycle-boltz2-cofold-eval@5",
+          "higher_is_better": true,
+          "scope": {
+            "mode": "complex",
+            "chemistry": "head_to_tail_amide"
+          }
+        },
+        {
+          "metric": "binder_backbone_rmsd_angstrom",
+          "value": 3.6973061762892767,
+          "unit": "angstrom",
+          "capability": "macrocycle-boltz2-cofold-eval@5",
+          "higher_is_better": false,
+          "scope": {
+            "alignment": "binder_CA",
+            "binder_chain": "P"
+          }
+        },
+        {
+          "metric": "binder_mean_plddt",
+          "value": 69.20524331239554,
+          "unit": "1",
+          "capability": "macrocycle-boltz2-cofold-eval@5",
+          "higher_is_better": true,
+          "scope": {
+            "scale": "0_to_100",
+            "binder_chain": "P"
+          }
+        },
+        {
+          "metric": "iptm",
+          "value": 0.7127842903137207,
+          "unit": "1",
+          "capability": "macrocycle-boltz2-cofold-eval@5",
+          "higher_is_better": true,
+          "scope": {
+            "mode": "complex"
+          }
+        },
+        {
+          "metric": "mean_ipae_angstrom",
+          "value": 9.071175140361722,
+          "unit": "angstrom",
+          "capability": "macrocycle-boltz2-cofold-eval@5",
+          "higher_is_better": false,
+          "scope": {
+            "mode": "complex"
+          }
+        },
+        {
+          "metric": "delta_sasa_angstrom2",
+          "value": 1267.0526430832324,
+          "unit": "angstrom2",
+          "capability": "macrocycle-boltz2-cofold-eval@5",
+          "higher_is_better": true,
+          "scope": {
+            "mode": "complex",
+            "probe_angstrom": 1.4
+          }
+        },
+        {
+          "metric": "hotspot_coverage_fraction",
+          "value": 0.8,
+          "unit": "1",
+          "capability": "macrocycle-boltz2-cofold-eval@5",
+          "higher_is_better": true,
+          "scope": {
+            "cutoff_angstrom": 4.0,
+            "hotspot_count": 5
+          }
+        },
+        {
+          "metric": "post_refold_min_forbidden_clearance_angstrom",
+          "value": null,
+          "unit": "angstrom",
+          "capability": "macrocycle-boltz2-cofold-eval@5",
+          "higher_is_better": true,
+          "scope": {
+            "threshold_angstrom": 4.0,
+            "forbidden_count": 0
+          }
+        },
+        {
+          "metric": "complex_binder_pose_rmsd_angstrom",
+          "value": 11.549814294078063,
+          "unit": "angstrom",
+          "capability": "macrocycle-boltz2-cofold-eval@5",
+          "higher_is_better": false,
+          "scope": {
+            "alignment": "target_CA",
+            "mode": "complex"
+          }
+        },
+        {
+          "metric": "complex_plddt",
+          "value": 87.07449436187744,
+          "unit": "1",
+          "capability": "macrocycle-boltz2-cofold-eval@5",
+          "higher_is_better": true,
+          "scope": {
+            "scale": "0_to_100"
+          }
+        },
+        {
+          "metric": "ptm",
+          "value": 0.8313568830490112,
+          "unit": "1",
+          "capability": "macrocycle-boltz2-cofold-eval@5",
+          "higher_is_better": true,
+          "scope": {
+            "mode": "complex"
+          }
+        },
+        {
+          "metric": "hotspot_contacts_count",
+          "value": 4,
+          "unit": "1",
+          "capability": "macrocycle-boltz2-cofold-eval@5",
+          "higher_is_better": true,
+          "scope": {
+            "cutoff_angstrom": 4.0
+          }
+        },
+        {
+          "metric": "intra_ring_clash_count",
+          "value": 0,
+          "unit": "1",
+          "capability": "macrocycle-boltz2-cofold-eval@5",
+          "higher_is_better": false,
+          "scope": {
+            "clash_cutoff_angstrom": 2.0,
+            "binder_chain": "P"
+          }
+        }
+      ],
+      "filters": [
+        {
+          "filter": "post_refold_closure",
+          "passed": true,
+          "capability": "macrocycle-boltz2-cofold-eval@5",
+          "measured": 1.356813985297911,
+          "threshold": "[1.28, 1.38] A",
+          "reason": "Post-refold raw bond = 1.356813985297911 A (raw model _struct_conn=0, gx_appended=True)"
+        },
+        {
+          "filter": "post_refold_closing_chemical_geometry",
+          "passed": true,
+          "capability": "macrocycle-boltz2-cofold-eval@5",
+          "measured": "OXT_absent=True, CA-C-N=116.22787573529831, C-N-CA=121.51956492924813, O-C-N=123.05483258444934, CA-CA=3.8117704059137667",
+          "threshold": "OXT absent; CA-C-N in [85.0, 155.0] deg; C-N-CA in [85.0, 180.0] deg; O-C-N in [85.0, 160.0] deg; CA-CA >= 2.2 A",
+          "reason": "Post-refold head-to-tail amide chemical geometry checks passed"
+        },
+        {
+          "filter": "post_refold_intra_ring_clash",
+          "passed": true,
+          "capability": "macrocycle-boltz2-cofold-eval@5",
+          "measured": 0,
+          "threshold": 0,
+          "reason": "0 non-adjacent heavy-atom pair(s) < 2.0 A"
+        },
+        {
+          "filter": "post_refold_forbidden_clearance",
+          "passed": true,
+          "capability": "macrocycle-boltz2-cofold-eval@5",
+          "measured": null,
+          "threshold": null,
+          "reason": "No forbidden residues declared on TargetSpec (N/A)"
+        },
+        {
+          "filter": "site_contact_gate",
+          "passed": true,
+          "capability": "macrocycle-boltz2-cofold-eval@5",
+          "measured": 0.8,
+          "threshold": "hits >= 2, coverage >= 0.0 @ <= 4.0 A",
+          "reason": "Required site_contact PASS: 4/5 hotspots contacted (coverage=0.8 >= 0.0, hits >= 2)"
+        },
+        {
+          "filter": "pose_preservation_gate",
+          "passed": false,
+          "capability": "macrocycle-boltz2-cofold-eval@5",
+          "measured": 11.549814294078063,
+          "threshold": 2.0,
+          "reason": "Raw complex binder pose RMSD 11.549814294078063 A > 2.0 A"
+        }
+      ]
+    }
+  ],
+  "denominators": {
+    "generated": 1,
+    "distinct_entities": 1,
+    "evaluated": 1,
+    "passed": 0,
+    "promotable": 0,
+    "rejected": 1,
+    "insufficient_evidence": 0,
+    "interface_passed": 0,
+    "stage_counts": [
+      {
+        "stage": "fold_evaluation",
+        "entered": 1,
+        "survived": 1
+      },
+      {
+        "stage": "interface_evaluation",
+        "entered": 1,
+        "survived": 0
+      }
+    ]
+  },
+  "limitations": "Boltz-2 orthogonal refolding ran in single-sequence mode (msa: empty) with explicit cyclic: true on the macrocycle chain. Threshold comparisons used raw unrounded finite floats. GX-appended _struct_conn annotations (tagged GX_DERIVED_CLOSURE_ANNOTATION) never count as independent model connectivity evidence. Computational co-folding confidence (pLDDT, ipTM, iPAE, RMSD, delta-SASA) evaluates structural compatibility only and never demonstrates experimental binding affinity, permeability, stability, or biological activity."
+}

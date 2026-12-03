@@ -819,6 +819,20 @@ def _call(roots, p, original=None):
                     result = v62_catalog.query(roots.conn, roots.run_id, packet, arguments)
                     if pre_rsi_hints and isinstance(result, dict) and result.get("kind") == "method" and "rsi_hints" not in result:
                         result["rsi_hints"] = list(pre_rsi_hints)
+                    if isinstance(result, dict) and packet.get("scope") == "run":
+                        try:
+                            from . import design_charter
+                            arch_path = design_charter.default_site_archive_path(roots.conn)
+                            if arch_path is not None and arch_path.is_file():
+                                arch_refs = design_charter.retrieve_archived_charters(
+                                    arch_path,
+                                    exclude_run_id=roots.run_id,
+                                    limit=3,
+                                )
+                                if arch_refs and "archived_charter_references" not in result:
+                                    result["archived_charter_references"] = arch_refs
+                        except Exception:
+                            pass
                     if packet.get("pi_method_scope") and packet.get("scope") == "run":
                         result["pi_method_scope"] = pi_method_scope.description(roots.conn, roots.run_id)
                         if wp_policy:
@@ -868,7 +882,80 @@ def _call(roots, p, original=None):
             record_call(roots.conn, p)
             roots.conn.execute("INSERT INTO p0_root_calls VALUES(?,?,?,?,?)",
                                (thread, call_id, turn, request_sha, ids.canonical_json(answer)))
-            return answer
+        # Post-commit (outside SQLite write tx!): mint distinct per-node RSI exposures for admitted sibling nodes!
+        if tool == DECIDE and isinstance(answer, dict) and answer.get("task_status") == "ACCEPTED":
+            try:
+                from . import cross_run_rsi, upgrade_flags
+                rsi_pol = upgrade_flags.rsi_rollout_policy(roots.conn, roots.run_id)
+                if rsi_pol.get("enabled") and rsi_pol.get("site_db_path"):
+                    aliases = answer.get("aliases") if isinstance(answer.get("aliases"), dict) else {}
+                    rr_by_node = {
+                        str(r.get("node_id")): str(r.get("resolved_capability") or "")
+                        for r in (answer.get("routing_receipts") or ())
+                        if isinstance(r, dict) and r.get("node_id")
+                    }
+                    admitted_nodes: list[dict[str, object]] = []
+                    for item in answer.get("resolved_ops") or ():
+                        spec_op = item.get("spec") if isinstance(item, dict) else None
+                        if not isinstance(spec_op, dict) or spec_op.get("op") != "add_node":
+                            continue
+                        raw_nid = str(spec_op.get("node") or "")
+                        durable_nid = str(aliases.get(raw_nid, raw_nid))
+                        res_cap = rr_by_node.get(durable_nid) or str(spec_op.get("capability") or "")
+                        cap_id_only = res_cap.rpartition("@")[0] if "@" in res_cap else res_cap
+                        # Derive handoff_edge deterministically from upstream producer capability if any
+                        edge = None
+                        for dep_id in spec_op.get("depends_on") or ():
+                            dep_durable = str(aliases.get(dep_id, dep_id))
+                            up_row = roots.conn.execute(
+                                "SELECT json_extract(spec_json,'$.capability') FROM v6_nodes WHERE run_id=? AND node_id=?",
+                                (roots.run_id, dep_durable),
+                            ).fetchone()
+                            if up_row and up_row[0]:
+                                up_cid = str(up_row[0]).rpartition("@")[0] if "@" in str(up_row[0]) else str(up_row[0])
+                                edge = f"{up_cid}->{cap_id_only}"
+                                break
+                        if edge is None:
+                            raw_inputs = spec_op.get("inputs")
+                            inp_refs: list[str] = []
+                            if isinstance(raw_inputs, list):
+                                inp_refs = [str(x) for x in raw_inputs if isinstance(x, str)]
+                            elif isinstance(raw_inputs, dict):
+                                inp_refs = [str(v) for v in raw_inputs.values() if isinstance(v, str)]
+                            for iref in inp_refs:
+                                if not iref.startswith("gxa_"):
+                                    continue
+                                up_j = roots.conn.execute(
+                                    "SELECT j.capability_id FROM artifacts a JOIN jobs j ON j.job_id=a.job_id "
+                                    "WHERE a.run_id=? AND a.artifact_ref=?",
+                                    (roots.run_id, iref),
+                                ).fetchone()
+                                if up_j and up_j[0]:
+                                    edge = f"{up_j[0]}->{cap_id_only}"
+                                    break
+                        admitted_nodes.append({
+                            "node_ref": durable_nid,
+                            "resolved_capability": res_cap,
+                            "handoff_edge": edge,
+                        })
+                    if admitted_nodes:
+                        pkt_post = brief(row)
+                        mats_post = pkt_post.get("materials") or ()
+                        conds_post = cross_run_rsi.infer_input_conditions_from_materials(
+                            roots.conn, roots.run_id, mats_post
+                        )
+                        cross_run_rsi.SiteRsiStore(rsi_pol["site_db_path"]).split_or_record_node_exposures(
+                            run_id=roots.run_id,
+                            task_ref=str(row["task_id"]),
+                            seat_scope=str(pkt_post.get("scope") or "run"),
+                            nodes=admitted_nodes,
+                            input_conditions=conds_post,
+                            rollout_policy=rsi_pol,
+                            exposure_event_seq=int(answer.get("event_id") or 0),
+                        )
+            except Exception:
+                pass
+        return answer
     except StaleRevision as exc:
         if tool == DECIDE:
             v6_decisions.reconsider_module_conflict(roots.conn, identity, exc)

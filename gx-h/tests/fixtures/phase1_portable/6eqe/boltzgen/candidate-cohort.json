@@ -1,0 +1,1043 @@
+{
+  "schema": "gx.candidate_cohort/4",
+  "cohort_id": "boltzgen-20261201T131016Z-s42",
+  "target_id": "target",
+  "produced_by": {
+    "capability": "macrocycle-boltzgen-generate@4",
+    "env_id": "gx-boltzgen",
+    "model_identity": {
+      "protocol": "peptide-anything",
+      "design_checkpoint": "boltzgen1_diverse.ckpt",
+      "inverse_fold_checkpoint": "boltzgen1_ifold.ckpt",
+      "folding_checkpoint": "boltz2_conf_final.ckpt",
+      "affinity_checkpoint": "boltz2_aff.ckpt",
+      "num_designs_requested": 4,
+      "length_range": "8..14",
+      "forbidden_clearance_angstrom": 4.0,
+      "inverse_fold_avoid": "CYS",
+      "step_scale": 2.0,
+      "noise_scale": 0.88,
+      "optional_cli_flags_applied": "inverse_fold_avoid,step_scale,noise_scale",
+      "target_chains": "A",
+      "binder_chain_requested": "B"
+    },
+    "randomness": {
+      "mode": "seeded",
+      "seed": 42
+    }
+  },
+  "candidates": [
+    {
+      "candidate_id": "boltzgen-001",
+      "member_id": "boltzgen-001",
+      "conformer_members": [
+        {
+          "member_id": "boltzgen-001",
+          "canonical_entity_key": "head_tail:DPNGPNNPN",
+          "evaluation_id": "eval-50d97fe56118a59100811fff",
+          "evaluation_lineage": {
+            "evaluation_id": "eval-50d97fe56118a59100811fff",
+            "stage": "generation",
+            "parent_match_type": "standalone",
+            "parent_match_evidence": null,
+            "conformer_structure_sha256": "65947ae584666fbae320ba35c219ce0c9a82837058254dd03e59c2d5d1435089",
+            "canonical_entity_key": "head_tail:DPNGPNNPN",
+            "member_id": "boltzgen-001",
+            "input_structure_sha256": "a3efb4f1439de0285527805feba435663864e653675a0591209e92d8900e7bd1",
+            "target_spec_sha256": "1d8b637f6653767045f9ab1a45c10dd5d6bae1f3acca4285c80ae633fbf11c19",
+            "parent_cohort_artifact_ref": null,
+            "parent_cohort_sha256": null,
+            "evaluation_criteria_sha256": null,
+            "raw_structure_sha256": "b5a8ebc43474f8a43d8adc3e74315693a2e682b23c5a45e975dc470f96b777a6",
+            "annotated_structure_sha256": "65947ae584666fbae320ba35c219ce0c9a82837058254dd03e59c2d5d1435089"
+          },
+          "topology_evidence": {
+            "input_closure_requirement": {
+              "chemistry": "head_to_tail_amide",
+              "cyclic_requested": true,
+              "source": "target_spec.design_constraints.chemistry",
+              "details": "BoltzGen peptide-anything YAML cyclic=true"
+            },
+            "raw_model_connectivity": {
+              "present": true,
+              "declared_connections": 1,
+              "connection_ids": [
+                "covale1"
+              ],
+              "inspected_before_gx_annotation": true,
+              "source_artifact": "boltzgen_spec_1.cif",
+              "origin_stage": "macrocycle-boltzgen-generate@4",
+              "origin_raw_model_connectivity": true,
+              "raw_structure_sha256": "b5a8ebc43474f8a43d8adc3e74315693a2e682b23c5a45e975dc470f96b777a6",
+              "annotated_structure_sha256": "65947ae584666fbae320ba35c219ce0c9a82837058254dd03e59c2d5d1435089",
+              "inherited_from_upstream_cohort": false,
+              "input_file_had_gx_annotation": false,
+              "gx_annotated_connection_ids": []
+            },
+            "gx_added_annotation": {
+              "appended": false,
+              "counts_as_independent_evidence": false,
+              "origin_stage": null,
+              "annotation_marker": null,
+              "reason": "Raw model already contained head-to-tail _struct_conn"
+            },
+            "coordinate_measured_closure": {
+              "atom_pair": "C_last-N_first",
+              "raw_bond_length_angstrom": 1.3294377293516084,
+              "accepted_range_angstrom": [
+                1.28,
+                1.38
+              ],
+              "in_range": true
+            }
+          },
+          "conformer_structure_sha256": "65947ae584666fbae320ba35c219ce0c9a82837058254dd03e59c2d5d1435089",
+          "structure": {
+            "artifact_ref": "structures/boltzgen-001.cif",
+            "format": "mmcif",
+            "sha256": "65947ae584666fbae320ba35c219ce0c9a82837058254dd03e59c2d5d1435089"
+          }
+        }
+      ],
+      "evaluation_id": "eval-50d97fe56118a59100811fff",
+      "chemistry": "head_to_tail_amide",
+      "sequence": "NPNDPNGPN",
+      "length": 9,
+      "canonical_entity_key": "head_tail:DPNGPNNPN",
+      "evaluation_lineage": {
+        "evaluation_id": "eval-50d97fe56118a59100811fff",
+        "stage": "generation",
+        "parent_match_type": "standalone",
+        "parent_match_evidence": null,
+        "conformer_structure_sha256": "65947ae584666fbae320ba35c219ce0c9a82837058254dd03e59c2d5d1435089",
+        "canonical_entity_key": "head_tail:DPNGPNNPN",
+        "member_id": "boltzgen-001",
+        "input_structure_sha256": "a3efb4f1439de0285527805feba435663864e653675a0591209e92d8900e7bd1",
+        "target_spec_sha256": "1d8b637f6653767045f9ab1a45c10dd5d6bae1f3acca4285c80ae633fbf11c19",
+        "parent_cohort_artifact_ref": null,
+        "parent_cohort_sha256": null,
+        "evaluation_criteria_sha256": null,
+        "raw_structure_sha256": "b5a8ebc43474f8a43d8adc3e74315693a2e682b23c5a45e975dc470f96b777a6",
+        "annotated_structure_sha256": "65947ae584666fbae320ba35c219ce0c9a82837058254dd03e59c2d5d1435089"
+      },
+      "closure": {
+        "declared_connections": 1,
+        "bond_length_in_range": true,
+        "accepted_range_angstrom": [
+          1.28,
+          1.38
+        ],
+        "bond_length_angstrom": 1.3294377293516084
+      },
+      "topology_evidence": {
+        "input_closure_requirement": {
+          "chemistry": "head_to_tail_amide",
+          "cyclic_requested": true,
+          "source": "target_spec.design_constraints.chemistry",
+          "details": "BoltzGen peptide-anything YAML cyclic=true"
+        },
+        "raw_model_connectivity": {
+          "present": true,
+          "declared_connections": 1,
+          "connection_ids": [
+            "covale1"
+          ],
+          "inspected_before_gx_annotation": true,
+          "source_artifact": "boltzgen_spec_1.cif",
+          "origin_stage": "macrocycle-boltzgen-generate@4",
+          "origin_raw_model_connectivity": true,
+          "raw_structure_sha256": "b5a8ebc43474f8a43d8adc3e74315693a2e682b23c5a45e975dc470f96b777a6",
+          "annotated_structure_sha256": "65947ae584666fbae320ba35c219ce0c9a82837058254dd03e59c2d5d1435089",
+          "inherited_from_upstream_cohort": false,
+          "input_file_had_gx_annotation": false,
+          "gx_annotated_connection_ids": []
+        },
+        "gx_added_annotation": {
+          "appended": false,
+          "counts_as_independent_evidence": false,
+          "origin_stage": null,
+          "annotation_marker": null,
+          "reason": "Raw model already contained head-to-tail _struct_conn"
+        },
+        "coordinate_measured_closure": {
+          "atom_pair": "C_last-N_first",
+          "raw_bond_length_angstrom": 1.3294377293516084,
+          "accepted_range_angstrom": [
+            1.28,
+            1.38
+          ],
+          "in_range": true
+        }
+      },
+      "verdicts": {
+        "geometry_verdict": "PASS",
+        "site_contact_verdict": "N/A",
+        "pose_preservation_verdict": "N/A",
+        "confidence_gate_verdict": "N/A",
+        "overall_verdict": "PROMOTABLE",
+        "passed_all": true,
+        "applicable_scope": "stage1_geometry",
+        "required_dimensions": [
+          "geometry"
+        ],
+        "rejection_reasons": [],
+        "insufficient_evidence_reasons": [],
+        "criteria_provenance": {
+          "criteria_version": "1.2.1",
+          "frozen_at_goal_version": 1,
+          "frozen_at_branch_revision": "",
+          "target_spec_sha256": "1d8b637f6653767045f9ab1a45c10dd5d6bae1f3acca4285c80ae633fbf11c19",
+          "criteria_source": "target_spec.evaluation_criteria",
+          "hotspot_origin": "researcher_explicit",
+          "confidence_gates_applied": false
+        }
+      },
+      "mapping_denominators": {
+        "site_contact": {
+          "requested_count": 6,
+          "mapped_count": 0,
+          "evaluable_count": 0,
+          "hit_count": 0,
+          "unmapped_reasons": [
+            "Site contact is evaluated after orthogonal co-folding, not during generation"
+          ]
+        },
+        "forbidden_clearance": {
+          "requested_count": 10,
+          "mapped_count": 10,
+          "evaluable_count": 10,
+          "hit_count": 0,
+          "unmapped_reasons": []
+        },
+        "pose_alignment": {
+          "requested_count": 0,
+          "mapped_count": 0,
+          "evaluable_count": 0,
+          "hit_count": 0,
+          "unmapped_reasons": [
+            "Pose alignment is evaluated after orthogonal co-folding, not during generation"
+          ]
+        }
+      },
+      "raw_measurements": {
+        "closure_bond_length_angstrom": 1.3294377293516084,
+        "min_forbidden_clearance_angstrom": 18.24006088988673,
+        "hotspot_coverage_fraction": null,
+        "complex_binder_pose_rmsd_angstrom": null,
+        "binder_backbone_rmsd_angstrom": null
+      },
+      "structure": {
+        "artifact_ref": "structures/boltzgen-001.cif",
+        "format": "mmcif",
+        "sha256": "65947ae584666fbae320ba35c219ce0c9a82837058254dd03e59c2d5d1435089"
+      },
+      "provenance_routes": [
+        {
+          "stage": "generation",
+          "capability": "macrocycle-boltzgen-generate@4",
+          "note": "BoltzGen peptide-anything (boltzgen_spec_1.cif), binder chain B, seed 42"
+        }
+      ],
+      "scores": [
+        {
+          "metric": "closure_bond_length_angstrom",
+          "value": 1.3294377293516084,
+          "unit": "angstrom",
+          "capability": "macrocycle-boltzgen-generate@4",
+          "higher_is_better": false,
+          "scope": {
+            "binder_chain": "B",
+            "ideal_angstrom": 1.33
+          }
+        },
+        {
+          "metric": "min_forbidden_clearance_angstrom",
+          "value": 18.24006088988673,
+          "unit": "angstrom",
+          "capability": "macrocycle-boltzgen-generate@4",
+          "higher_is_better": true,
+          "scope": {
+            "forbidden_count": 10,
+            "threshold_angstrom": 4.0
+          }
+        }
+      ],
+      "filters": [
+        {
+          "filter": "head_to_tail_closure_bond",
+          "passed": true,
+          "capability": "macrocycle-boltzgen-generate@4",
+          "measured": 1.3294377293516084,
+          "threshold": "[1.28, 1.38] A",
+          "reason": "C_last-N_first = 1.3294377293516084 A (raw model _struct_conn=1, gx_appended=False)"
+        }
+      ]
+    },
+    {
+      "candidate_id": "boltzgen-003",
+      "member_id": "boltzgen-003",
+      "conformer_members": [
+        {
+          "member_id": "boltzgen-003",
+          "canonical_entity_key": "head_tail:AGNGGTGNG",
+          "evaluation_id": "eval-179c268aed3ba42897c406a0",
+          "evaluation_lineage": {
+            "evaluation_id": "eval-179c268aed3ba42897c406a0",
+            "stage": "generation",
+            "parent_match_type": "standalone",
+            "parent_match_evidence": null,
+            "conformer_structure_sha256": "9d044168fd433bfaed05f923ac6e32b8a0a9de8b38a840c736bf56a4a8bcce94",
+            "canonical_entity_key": "head_tail:AGNGGTGNG",
+            "member_id": "boltzgen-003",
+            "input_structure_sha256": "a3efb4f1439de0285527805feba435663864e653675a0591209e92d8900e7bd1",
+            "target_spec_sha256": "1d8b637f6653767045f9ab1a45c10dd5d6bae1f3acca4285c80ae633fbf11c19",
+            "parent_cohort_artifact_ref": null,
+            "parent_cohort_sha256": null,
+            "evaluation_criteria_sha256": null,
+            "raw_structure_sha256": "efe896ebab1a5fba897c449ee8867bcfb83c565f0e56951f039ae63b8237812b",
+            "annotated_structure_sha256": "9d044168fd433bfaed05f923ac6e32b8a0a9de8b38a840c736bf56a4a8bcce94"
+          },
+          "topology_evidence": {
+            "input_closure_requirement": {
+              "chemistry": "head_to_tail_amide",
+              "cyclic_requested": true,
+              "source": "target_spec.design_constraints.chemistry",
+              "details": "BoltzGen peptide-anything YAML cyclic=true"
+            },
+            "raw_model_connectivity": {
+              "present": true,
+              "declared_connections": 1,
+              "connection_ids": [
+                "covale1"
+              ],
+              "inspected_before_gx_annotation": true,
+              "source_artifact": "boltzgen_spec_3.cif",
+              "origin_stage": "macrocycle-boltzgen-generate@4",
+              "origin_raw_model_connectivity": true,
+              "raw_structure_sha256": "efe896ebab1a5fba897c449ee8867bcfb83c565f0e56951f039ae63b8237812b",
+              "annotated_structure_sha256": "9d044168fd433bfaed05f923ac6e32b8a0a9de8b38a840c736bf56a4a8bcce94",
+              "inherited_from_upstream_cohort": false,
+              "input_file_had_gx_annotation": false,
+              "gx_annotated_connection_ids": []
+            },
+            "gx_added_annotation": {
+              "appended": false,
+              "counts_as_independent_evidence": false,
+              "origin_stage": null,
+              "annotation_marker": null,
+              "reason": "Raw model already contained head-to-tail _struct_conn"
+            },
+            "coordinate_measured_closure": {
+              "atom_pair": "C_last-N_first",
+              "raw_bond_length_angstrom": 1.3308529158610964,
+              "accepted_range_angstrom": [
+                1.28,
+                1.38
+              ],
+              "in_range": true
+            }
+          },
+          "conformer_structure_sha256": "9d044168fd433bfaed05f923ac6e32b8a0a9de8b38a840c736bf56a4a8bcce94",
+          "structure": {
+            "artifact_ref": "structures/boltzgen-003.cif",
+            "format": "mmcif",
+            "sha256": "9d044168fd433bfaed05f923ac6e32b8a0a9de8b38a840c736bf56a4a8bcce94"
+          }
+        }
+      ],
+      "evaluation_id": "eval-179c268aed3ba42897c406a0",
+      "chemistry": "head_to_tail_amide",
+      "sequence": "GAGNGGTGN",
+      "length": 9,
+      "canonical_entity_key": "head_tail:AGNGGTGNG",
+      "evaluation_lineage": {
+        "evaluation_id": "eval-179c268aed3ba42897c406a0",
+        "stage": "generation",
+        "parent_match_type": "standalone",
+        "parent_match_evidence": null,
+        "conformer_structure_sha256": "9d044168fd433bfaed05f923ac6e32b8a0a9de8b38a840c736bf56a4a8bcce94",
+        "canonical_entity_key": "head_tail:AGNGGTGNG",
+        "member_id": "boltzgen-003",
+        "input_structure_sha256": "a3efb4f1439de0285527805feba435663864e653675a0591209e92d8900e7bd1",
+        "target_spec_sha256": "1d8b637f6653767045f9ab1a45c10dd5d6bae1f3acca4285c80ae633fbf11c19",
+        "parent_cohort_artifact_ref": null,
+        "parent_cohort_sha256": null,
+        "evaluation_criteria_sha256": null,
+        "raw_structure_sha256": "efe896ebab1a5fba897c449ee8867bcfb83c565f0e56951f039ae63b8237812b",
+        "annotated_structure_sha256": "9d044168fd433bfaed05f923ac6e32b8a0a9de8b38a840c736bf56a4a8bcce94"
+      },
+      "closure": {
+        "declared_connections": 1,
+        "bond_length_in_range": true,
+        "accepted_range_angstrom": [
+          1.28,
+          1.38
+        ],
+        "bond_length_angstrom": 1.3308529158610964
+      },
+      "topology_evidence": {
+        "input_closure_requirement": {
+          "chemistry": "head_to_tail_amide",
+          "cyclic_requested": true,
+          "source": "target_spec.design_constraints.chemistry",
+          "details": "BoltzGen peptide-anything YAML cyclic=true"
+        },
+        "raw_model_connectivity": {
+          "present": true,
+          "declared_connections": 1,
+          "connection_ids": [
+            "covale1"
+          ],
+          "inspected_before_gx_annotation": true,
+          "source_artifact": "boltzgen_spec_3.cif",
+          "origin_stage": "macrocycle-boltzgen-generate@4",
+          "origin_raw_model_connectivity": true,
+          "raw_structure_sha256": "efe896ebab1a5fba897c449ee8867bcfb83c565f0e56951f039ae63b8237812b",
+          "annotated_structure_sha256": "9d044168fd433bfaed05f923ac6e32b8a0a9de8b38a840c736bf56a4a8bcce94",
+          "inherited_from_upstream_cohort": false,
+          "input_file_had_gx_annotation": false,
+          "gx_annotated_connection_ids": []
+        },
+        "gx_added_annotation": {
+          "appended": false,
+          "counts_as_independent_evidence": false,
+          "origin_stage": null,
+          "annotation_marker": null,
+          "reason": "Raw model already contained head-to-tail _struct_conn"
+        },
+        "coordinate_measured_closure": {
+          "atom_pair": "C_last-N_first",
+          "raw_bond_length_angstrom": 1.3308529158610964,
+          "accepted_range_angstrom": [
+            1.28,
+            1.38
+          ],
+          "in_range": true
+        }
+      },
+      "verdicts": {
+        "geometry_verdict": "PASS",
+        "site_contact_verdict": "N/A",
+        "pose_preservation_verdict": "N/A",
+        "confidence_gate_verdict": "N/A",
+        "overall_verdict": "PROMOTABLE",
+        "passed_all": true,
+        "applicable_scope": "stage1_geometry",
+        "required_dimensions": [
+          "geometry"
+        ],
+        "rejection_reasons": [],
+        "insufficient_evidence_reasons": [],
+        "criteria_provenance": {
+          "criteria_version": "1.2.1",
+          "frozen_at_goal_version": 1,
+          "frozen_at_branch_revision": "",
+          "target_spec_sha256": "1d8b637f6653767045f9ab1a45c10dd5d6bae1f3acca4285c80ae633fbf11c19",
+          "criteria_source": "target_spec.evaluation_criteria",
+          "hotspot_origin": "researcher_explicit",
+          "confidence_gates_applied": false
+        }
+      },
+      "mapping_denominators": {
+        "site_contact": {
+          "requested_count": 6,
+          "mapped_count": 0,
+          "evaluable_count": 0,
+          "hit_count": 0,
+          "unmapped_reasons": [
+            "Site contact is evaluated after orthogonal co-folding, not during generation"
+          ]
+        },
+        "forbidden_clearance": {
+          "requested_count": 10,
+          "mapped_count": 10,
+          "evaluable_count": 10,
+          "hit_count": 0,
+          "unmapped_reasons": []
+        },
+        "pose_alignment": {
+          "requested_count": 0,
+          "mapped_count": 0,
+          "evaluable_count": 0,
+          "hit_count": 0,
+          "unmapped_reasons": [
+            "Pose alignment is evaluated after orthogonal co-folding, not during generation"
+          ]
+        }
+      },
+      "raw_measurements": {
+        "closure_bond_length_angstrom": 1.3308529158610964,
+        "min_forbidden_clearance_angstrom": 9.267091124085947,
+        "hotspot_coverage_fraction": null,
+        "complex_binder_pose_rmsd_angstrom": null,
+        "binder_backbone_rmsd_angstrom": null
+      },
+      "structure": {
+        "artifact_ref": "structures/boltzgen-003.cif",
+        "format": "mmcif",
+        "sha256": "9d044168fd433bfaed05f923ac6e32b8a0a9de8b38a840c736bf56a4a8bcce94"
+      },
+      "provenance_routes": [
+        {
+          "stage": "generation",
+          "capability": "macrocycle-boltzgen-generate@4",
+          "note": "BoltzGen peptide-anything (boltzgen_spec_3.cif), binder chain B, seed 42"
+        }
+      ],
+      "scores": [
+        {
+          "metric": "closure_bond_length_angstrom",
+          "value": 1.3308529158610964,
+          "unit": "angstrom",
+          "capability": "macrocycle-boltzgen-generate@4",
+          "higher_is_better": false,
+          "scope": {
+            "binder_chain": "B",
+            "ideal_angstrom": 1.33
+          }
+        },
+        {
+          "metric": "min_forbidden_clearance_angstrom",
+          "value": 9.267091124085947,
+          "unit": "angstrom",
+          "capability": "macrocycle-boltzgen-generate@4",
+          "higher_is_better": true,
+          "scope": {
+            "forbidden_count": 10,
+            "threshold_angstrom": 4.0
+          }
+        }
+      ],
+      "filters": [
+        {
+          "filter": "head_to_tail_closure_bond",
+          "passed": true,
+          "capability": "macrocycle-boltzgen-generate@4",
+          "measured": 1.3308529158610964,
+          "threshold": "[1.28, 1.38] A",
+          "reason": "C_last-N_first = 1.3308529158610964 A (raw model _struct_conn=1, gx_appended=False)"
+        }
+      ]
+    },
+    {
+      "candidate_id": "boltzgen-002",
+      "member_id": "boltzgen-002",
+      "conformer_members": [
+        {
+          "member_id": "boltzgen-002",
+          "canonical_entity_key": "head_tail:DNPLENTNP",
+          "evaluation_id": "eval-05b8a2fc0362a05479fff157",
+          "evaluation_lineage": {
+            "evaluation_id": "eval-05b8a2fc0362a05479fff157",
+            "stage": "generation",
+            "parent_match_type": "standalone",
+            "parent_match_evidence": null,
+            "conformer_structure_sha256": "e76000c5ce1ed15effe480233a003e5a1de5b5899ba8f9a992f05b58933ee80d",
+            "canonical_entity_key": "head_tail:DNPLENTNP",
+            "member_id": "boltzgen-002",
+            "input_structure_sha256": "a3efb4f1439de0285527805feba435663864e653675a0591209e92d8900e7bd1",
+            "target_spec_sha256": "1d8b637f6653767045f9ab1a45c10dd5d6bae1f3acca4285c80ae633fbf11c19",
+            "parent_cohort_artifact_ref": null,
+            "parent_cohort_sha256": null,
+            "evaluation_criteria_sha256": null,
+            "raw_structure_sha256": "6c2758641a518729511c7c52be288cdc74f0ac99c82dc545ee986916b68a2bf9",
+            "annotated_structure_sha256": "e76000c5ce1ed15effe480233a003e5a1de5b5899ba8f9a992f05b58933ee80d"
+          },
+          "topology_evidence": {
+            "input_closure_requirement": {
+              "chemistry": "head_to_tail_amide",
+              "cyclic_requested": true,
+              "source": "target_spec.design_constraints.chemistry",
+              "details": "BoltzGen peptide-anything YAML cyclic=true"
+            },
+            "raw_model_connectivity": {
+              "present": true,
+              "declared_connections": 1,
+              "connection_ids": [
+                "covale1"
+              ],
+              "inspected_before_gx_annotation": true,
+              "source_artifact": "boltzgen_spec_2.cif",
+              "origin_stage": "macrocycle-boltzgen-generate@4",
+              "origin_raw_model_connectivity": true,
+              "raw_structure_sha256": "6c2758641a518729511c7c52be288cdc74f0ac99c82dc545ee986916b68a2bf9",
+              "annotated_structure_sha256": "e76000c5ce1ed15effe480233a003e5a1de5b5899ba8f9a992f05b58933ee80d",
+              "inherited_from_upstream_cohort": false,
+              "input_file_had_gx_annotation": false,
+              "gx_annotated_connection_ids": []
+            },
+            "gx_added_annotation": {
+              "appended": false,
+              "counts_as_independent_evidence": false,
+              "origin_stage": null,
+              "annotation_marker": null,
+              "reason": "Raw model already contained head-to-tail _struct_conn"
+            },
+            "coordinate_measured_closure": {
+              "atom_pair": "C_last-N_first",
+              "raw_bond_length_angstrom": 1.331060208985062,
+              "accepted_range_angstrom": [
+                1.28,
+                1.38
+              ],
+              "in_range": true
+            }
+          },
+          "conformer_structure_sha256": "e76000c5ce1ed15effe480233a003e5a1de5b5899ba8f9a992f05b58933ee80d",
+          "structure": {
+            "artifact_ref": "structures/boltzgen-002.cif",
+            "format": "mmcif",
+            "sha256": "e76000c5ce1ed15effe480233a003e5a1de5b5899ba8f9a992f05b58933ee80d"
+          }
+        }
+      ],
+      "evaluation_id": "eval-05b8a2fc0362a05479fff157",
+      "chemistry": "head_to_tail_amide",
+      "sequence": "TNPDNPLEN",
+      "length": 9,
+      "canonical_entity_key": "head_tail:DNPLENTNP",
+      "evaluation_lineage": {
+        "evaluation_id": "eval-05b8a2fc0362a05479fff157",
+        "stage": "generation",
+        "parent_match_type": "standalone",
+        "parent_match_evidence": null,
+        "conformer_structure_sha256": "e76000c5ce1ed15effe480233a003e5a1de5b5899ba8f9a992f05b58933ee80d",
+        "canonical_entity_key": "head_tail:DNPLENTNP",
+        "member_id": "boltzgen-002",
+        "input_structure_sha256": "a3efb4f1439de0285527805feba435663864e653675a0591209e92d8900e7bd1",
+        "target_spec_sha256": "1d8b637f6653767045f9ab1a45c10dd5d6bae1f3acca4285c80ae633fbf11c19",
+        "parent_cohort_artifact_ref": null,
+        "parent_cohort_sha256": null,
+        "evaluation_criteria_sha256": null,
+        "raw_structure_sha256": "6c2758641a518729511c7c52be288cdc74f0ac99c82dc545ee986916b68a2bf9",
+        "annotated_structure_sha256": "e76000c5ce1ed15effe480233a003e5a1de5b5899ba8f9a992f05b58933ee80d"
+      },
+      "closure": {
+        "declared_connections": 1,
+        "bond_length_in_range": true,
+        "accepted_range_angstrom": [
+          1.28,
+          1.38
+        ],
+        "bond_length_angstrom": 1.331060208985062
+      },
+      "topology_evidence": {
+        "input_closure_requirement": {
+          "chemistry": "head_to_tail_amide",
+          "cyclic_requested": true,
+          "source": "target_spec.design_constraints.chemistry",
+          "details": "BoltzGen peptide-anything YAML cyclic=true"
+        },
+        "raw_model_connectivity": {
+          "present": true,
+          "declared_connections": 1,
+          "connection_ids": [
+            "covale1"
+          ],
+          "inspected_before_gx_annotation": true,
+          "source_artifact": "boltzgen_spec_2.cif",
+          "origin_stage": "macrocycle-boltzgen-generate@4",
+          "origin_raw_model_connectivity": true,
+          "raw_structure_sha256": "6c2758641a518729511c7c52be288cdc74f0ac99c82dc545ee986916b68a2bf9",
+          "annotated_structure_sha256": "e76000c5ce1ed15effe480233a003e5a1de5b5899ba8f9a992f05b58933ee80d",
+          "inherited_from_upstream_cohort": false,
+          "input_file_had_gx_annotation": false,
+          "gx_annotated_connection_ids": []
+        },
+        "gx_added_annotation": {
+          "appended": false,
+          "counts_as_independent_evidence": false,
+          "origin_stage": null,
+          "annotation_marker": null,
+          "reason": "Raw model already contained head-to-tail _struct_conn"
+        },
+        "coordinate_measured_closure": {
+          "atom_pair": "C_last-N_first",
+          "raw_bond_length_angstrom": 1.331060208985062,
+          "accepted_range_angstrom": [
+            1.28,
+            1.38
+          ],
+          "in_range": true
+        }
+      },
+      "verdicts": {
+        "geometry_verdict": "PASS",
+        "site_contact_verdict": "N/A",
+        "pose_preservation_verdict": "N/A",
+        "confidence_gate_verdict": "N/A",
+        "overall_verdict": "PROMOTABLE",
+        "passed_all": true,
+        "applicable_scope": "stage1_geometry",
+        "required_dimensions": [
+          "geometry"
+        ],
+        "rejection_reasons": [],
+        "insufficient_evidence_reasons": [],
+        "criteria_provenance": {
+          "criteria_version": "1.2.1",
+          "frozen_at_goal_version": 1,
+          "frozen_at_branch_revision": "",
+          "target_spec_sha256": "1d8b637f6653767045f9ab1a45c10dd5d6bae1f3acca4285c80ae633fbf11c19",
+          "criteria_source": "target_spec.evaluation_criteria",
+          "hotspot_origin": "researcher_explicit",
+          "confidence_gates_applied": false
+        }
+      },
+      "mapping_denominators": {
+        "site_contact": {
+          "requested_count": 6,
+          "mapped_count": 0,
+          "evaluable_count": 0,
+          "hit_count": 0,
+          "unmapped_reasons": [
+            "Site contact is evaluated after orthogonal co-folding, not during generation"
+          ]
+        },
+        "forbidden_clearance": {
+          "requested_count": 10,
+          "mapped_count": 10,
+          "evaluable_count": 10,
+          "hit_count": 0,
+          "unmapped_reasons": []
+        },
+        "pose_alignment": {
+          "requested_count": 0,
+          "mapped_count": 0,
+          "evaluable_count": 0,
+          "hit_count": 0,
+          "unmapped_reasons": [
+            "Pose alignment is evaluated after orthogonal co-folding, not during generation"
+          ]
+        }
+      },
+      "raw_measurements": {
+        "closure_bond_length_angstrom": 1.331060208985062,
+        "min_forbidden_clearance_angstrom": 11.329788942016338,
+        "hotspot_coverage_fraction": null,
+        "complex_binder_pose_rmsd_angstrom": null,
+        "binder_backbone_rmsd_angstrom": null
+      },
+      "structure": {
+        "artifact_ref": "structures/boltzgen-002.cif",
+        "format": "mmcif",
+        "sha256": "e76000c5ce1ed15effe480233a003e5a1de5b5899ba8f9a992f05b58933ee80d"
+      },
+      "provenance_routes": [
+        {
+          "stage": "generation",
+          "capability": "macrocycle-boltzgen-generate@4",
+          "note": "BoltzGen peptide-anything (boltzgen_spec_2.cif), binder chain B, seed 42"
+        }
+      ],
+      "scores": [
+        {
+          "metric": "closure_bond_length_angstrom",
+          "value": 1.331060208985062,
+          "unit": "angstrom",
+          "capability": "macrocycle-boltzgen-generate@4",
+          "higher_is_better": false,
+          "scope": {
+            "binder_chain": "B",
+            "ideal_angstrom": 1.33
+          }
+        },
+        {
+          "metric": "min_forbidden_clearance_angstrom",
+          "value": 11.329788942016338,
+          "unit": "angstrom",
+          "capability": "macrocycle-boltzgen-generate@4",
+          "higher_is_better": true,
+          "scope": {
+            "forbidden_count": 10,
+            "threshold_angstrom": 4.0
+          }
+        }
+      ],
+      "filters": [
+        {
+          "filter": "head_to_tail_closure_bond",
+          "passed": true,
+          "capability": "macrocycle-boltzgen-generate@4",
+          "measured": 1.331060208985062,
+          "threshold": "[1.28, 1.38] A",
+          "reason": "C_last-N_first = 1.331060208985062 A (raw model _struct_conn=1, gx_appended=False)"
+        }
+      ]
+    },
+    {
+      "candidate_id": "boltzgen-000",
+      "member_id": "boltzgen-000",
+      "conformer_members": [
+        {
+          "member_id": "boltzgen-000",
+          "canonical_entity_key": "head_tail:DPNDPTRNM",
+          "evaluation_id": "eval-f52cdd1a71494b7593a1d3f2",
+          "evaluation_lineage": {
+            "evaluation_id": "eval-f52cdd1a71494b7593a1d3f2",
+            "stage": "generation",
+            "parent_match_type": "standalone",
+            "parent_match_evidence": null,
+            "conformer_structure_sha256": "ec8e2a536ced6b623a121a7a414dc75b51d52861b967d19b66e1fd2dce2bb1ee",
+            "canonical_entity_key": "head_tail:DPNDPTRNM",
+            "member_id": "boltzgen-000",
+            "input_structure_sha256": "a3efb4f1439de0285527805feba435663864e653675a0591209e92d8900e7bd1",
+            "target_spec_sha256": "1d8b637f6653767045f9ab1a45c10dd5d6bae1f3acca4285c80ae633fbf11c19",
+            "parent_cohort_artifact_ref": null,
+            "parent_cohort_sha256": null,
+            "evaluation_criteria_sha256": null,
+            "raw_structure_sha256": "15930eb165a3119731d321109e47e12143ae537551bf82d17c3c282903e88367",
+            "annotated_structure_sha256": "ec8e2a536ced6b623a121a7a414dc75b51d52861b967d19b66e1fd2dce2bb1ee"
+          },
+          "topology_evidence": {
+            "input_closure_requirement": {
+              "chemistry": "head_to_tail_amide",
+              "cyclic_requested": true,
+              "source": "target_spec.design_constraints.chemistry",
+              "details": "BoltzGen peptide-anything YAML cyclic=true"
+            },
+            "raw_model_connectivity": {
+              "present": true,
+              "declared_connections": 1,
+              "connection_ids": [
+                "covale1"
+              ],
+              "inspected_before_gx_annotation": true,
+              "source_artifact": "boltzgen_spec_0.cif",
+              "origin_stage": "macrocycle-boltzgen-generate@4",
+              "origin_raw_model_connectivity": true,
+              "raw_structure_sha256": "15930eb165a3119731d321109e47e12143ae537551bf82d17c3c282903e88367",
+              "annotated_structure_sha256": "ec8e2a536ced6b623a121a7a414dc75b51d52861b967d19b66e1fd2dce2bb1ee",
+              "inherited_from_upstream_cohort": false,
+              "input_file_had_gx_annotation": false,
+              "gx_annotated_connection_ids": []
+            },
+            "gx_added_annotation": {
+              "appended": false,
+              "counts_as_independent_evidence": false,
+              "origin_stage": null,
+              "annotation_marker": null,
+              "reason": "Raw model already contained head-to-tail _struct_conn"
+            },
+            "coordinate_measured_closure": {
+              "atom_pair": "C_last-N_first",
+              "raw_bond_length_angstrom": 1.3345123460837318,
+              "accepted_range_angstrom": [
+                1.28,
+                1.38
+              ],
+              "in_range": true
+            }
+          },
+          "conformer_structure_sha256": "ec8e2a536ced6b623a121a7a414dc75b51d52861b967d19b66e1fd2dce2bb1ee",
+          "structure": {
+            "artifact_ref": "structures/boltzgen-000.cif",
+            "format": "mmcif",
+            "sha256": "ec8e2a536ced6b623a121a7a414dc75b51d52861b967d19b66e1fd2dce2bb1ee"
+          }
+        }
+      ],
+      "evaluation_id": "eval-f52cdd1a71494b7593a1d3f2",
+      "chemistry": "head_to_tail_amide",
+      "sequence": "MDPNDPTRN",
+      "length": 9,
+      "canonical_entity_key": "head_tail:DPNDPTRNM",
+      "evaluation_lineage": {
+        "evaluation_id": "eval-f52cdd1a71494b7593a1d3f2",
+        "stage": "generation",
+        "parent_match_type": "standalone",
+        "parent_match_evidence": null,
+        "conformer_structure_sha256": "ec8e2a536ced6b623a121a7a414dc75b51d52861b967d19b66e1fd2dce2bb1ee",
+        "canonical_entity_key": "head_tail:DPNDPTRNM",
+        "member_id": "boltzgen-000",
+        "input_structure_sha256": "a3efb4f1439de0285527805feba435663864e653675a0591209e92d8900e7bd1",
+        "target_spec_sha256": "1d8b637f6653767045f9ab1a45c10dd5d6bae1f3acca4285c80ae633fbf11c19",
+        "parent_cohort_artifact_ref": null,
+        "parent_cohort_sha256": null,
+        "evaluation_criteria_sha256": null,
+        "raw_structure_sha256": "15930eb165a3119731d321109e47e12143ae537551bf82d17c3c282903e88367",
+        "annotated_structure_sha256": "ec8e2a536ced6b623a121a7a414dc75b51d52861b967d19b66e1fd2dce2bb1ee"
+      },
+      "closure": {
+        "declared_connections": 1,
+        "bond_length_in_range": true,
+        "accepted_range_angstrom": [
+          1.28,
+          1.38
+        ],
+        "bond_length_angstrom": 1.3345123460837318
+      },
+      "topology_evidence": {
+        "input_closure_requirement": {
+          "chemistry": "head_to_tail_amide",
+          "cyclic_requested": true,
+          "source": "target_spec.design_constraints.chemistry",
+          "details": "BoltzGen peptide-anything YAML cyclic=true"
+        },
+        "raw_model_connectivity": {
+          "present": true,
+          "declared_connections": 1,
+          "connection_ids": [
+            "covale1"
+          ],
+          "inspected_before_gx_annotation": true,
+          "source_artifact": "boltzgen_spec_0.cif",
+          "origin_stage": "macrocycle-boltzgen-generate@4",
+          "origin_raw_model_connectivity": true,
+          "raw_structure_sha256": "15930eb165a3119731d321109e47e12143ae537551bf82d17c3c282903e88367",
+          "annotated_structure_sha256": "ec8e2a536ced6b623a121a7a414dc75b51d52861b967d19b66e1fd2dce2bb1ee",
+          "inherited_from_upstream_cohort": false,
+          "input_file_had_gx_annotation": false,
+          "gx_annotated_connection_ids": []
+        },
+        "gx_added_annotation": {
+          "appended": false,
+          "counts_as_independent_evidence": false,
+          "origin_stage": null,
+          "annotation_marker": null,
+          "reason": "Raw model already contained head-to-tail _struct_conn"
+        },
+        "coordinate_measured_closure": {
+          "atom_pair": "C_last-N_first",
+          "raw_bond_length_angstrom": 1.3345123460837318,
+          "accepted_range_angstrom": [
+            1.28,
+            1.38
+          ],
+          "in_range": true
+        }
+      },
+      "verdicts": {
+        "geometry_verdict": "PASS",
+        "site_contact_verdict": "N/A",
+        "pose_preservation_verdict": "N/A",
+        "confidence_gate_verdict": "N/A",
+        "overall_verdict": "PROMOTABLE",
+        "passed_all": true,
+        "applicable_scope": "stage1_geometry",
+        "required_dimensions": [
+          "geometry"
+        ],
+        "rejection_reasons": [],
+        "insufficient_evidence_reasons": [],
+        "criteria_provenance": {
+          "criteria_version": "1.2.1",
+          "frozen_at_goal_version": 1,
+          "frozen_at_branch_revision": "",
+          "target_spec_sha256": "1d8b637f6653767045f9ab1a45c10dd5d6bae1f3acca4285c80ae633fbf11c19",
+          "criteria_source": "target_spec.evaluation_criteria",
+          "hotspot_origin": "researcher_explicit",
+          "confidence_gates_applied": false
+        }
+      },
+      "mapping_denominators": {
+        "site_contact": {
+          "requested_count": 6,
+          "mapped_count": 0,
+          "evaluable_count": 0,
+          "hit_count": 0,
+          "unmapped_reasons": [
+            "Site contact is evaluated after orthogonal co-folding, not during generation"
+          ]
+        },
+        "forbidden_clearance": {
+          "requested_count": 10,
+          "mapped_count": 10,
+          "evaluable_count": 10,
+          "hit_count": 0,
+          "unmapped_reasons": []
+        },
+        "pose_alignment": {
+          "requested_count": 0,
+          "mapped_count": 0,
+          "evaluable_count": 0,
+          "hit_count": 0,
+          "unmapped_reasons": [
+            "Pose alignment is evaluated after orthogonal co-folding, not during generation"
+          ]
+        }
+      },
+      "raw_measurements": {
+        "closure_bond_length_angstrom": 1.3345123460837318,
+        "min_forbidden_clearance_angstrom": 16.982983051909663,
+        "hotspot_coverage_fraction": null,
+        "complex_binder_pose_rmsd_angstrom": null,
+        "binder_backbone_rmsd_angstrom": null
+      },
+      "structure": {
+        "artifact_ref": "structures/boltzgen-000.cif",
+        "format": "mmcif",
+        "sha256": "ec8e2a536ced6b623a121a7a414dc75b51d52861b967d19b66e1fd2dce2bb1ee"
+      },
+      "provenance_routes": [
+        {
+          "stage": "generation",
+          "capability": "macrocycle-boltzgen-generate@4",
+          "note": "BoltzGen peptide-anything (boltzgen_spec_0.cif), binder chain B, seed 42"
+        }
+      ],
+      "scores": [
+        {
+          "metric": "closure_bond_length_angstrom",
+          "value": 1.3345123460837318,
+          "unit": "angstrom",
+          "capability": "macrocycle-boltzgen-generate@4",
+          "higher_is_better": false,
+          "scope": {
+            "binder_chain": "B",
+            "ideal_angstrom": 1.33
+          }
+        },
+        {
+          "metric": "min_forbidden_clearance_angstrom",
+          "value": 16.982983051909663,
+          "unit": "angstrom",
+          "capability": "macrocycle-boltzgen-generate@4",
+          "higher_is_better": true,
+          "scope": {
+            "forbidden_count": 10,
+            "threshold_angstrom": 4.0
+          }
+        }
+      ],
+      "filters": [
+        {
+          "filter": "head_to_tail_closure_bond",
+          "passed": true,
+          "capability": "macrocycle-boltzgen-generate@4",
+          "measured": 1.3345123460837318,
+          "threshold": "[1.28, 1.38] A",
+          "reason": "C_last-N_first = 1.3345123460837318 A (raw model _struct_conn=1, gx_appended=False)"
+        }
+      ]
+    }
+  ],
+  "denominators": {
+    "generated": 4,
+    "distinct_entities": 4,
+    "evaluated": 4,
+    "passed": 4,
+    "promotable": 4,
+    "rejected": 0,
+    "insufficient_evidence": 0,
+    "interface_passed": 0,
+    "stage_counts": [
+      {
+        "stage": "generation",
+        "entered": 4,
+        "survived": 4
+      },
+      {
+        "stage": "dedup",
+        "entered": 4,
+        "survived": 4
+      },
+      {
+        "stage": "biophysical_filter",
+        "entered": 4,
+        "survived": 4
+      }
+    ]
+  },
+  "limitations": "BoltzGen-generated cyclic backbones and BoltzIF inverse-folded sequences have not yet passed deterministic Stage-1 QC (macrocycle-stage1-filter@4) or orthogonal topology-preserving co-folding (macrocycle-boltz2-cofold-eval@4). GX-appended _struct_conn records (tagged with GX_DERIVED_CLOSURE_ANNOTATION) on closed rings do not count as independent model connectivity evidence. Computational design output never establishes wet-lab binding, membrane permeability, stability, or biological activity."
+}

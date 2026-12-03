@@ -1,0 +1,316 @@
+{
+  "schema": "gx.candidate_cohort/4",
+  "cohort_id": "af3-mc-20261201T000450Z",
+  "target_id": "macrocycle-6ben-wave2-smoke",
+  "produced_by": {
+    "capability": "af3-macrocycle-cofold-eval@1",
+    "env_id": "control-plane-python",
+    "model_identity": {
+      "runner_sha256": "f8aba1ff09cc34dc986a2a4533c79680d688c710c22da6b3ec727549c8cdb526",
+      "weights_sha256": "74d0258616917cd122f5eab6d076afe4a8930e96823851e65e4f777dfb1f33ff",
+      "mode": "monomer",
+      "cyclic_enforced": true,
+      "diffusion_samples": 1,
+      "recycles": 3,
+      "buckets": "256"
+    },
+    "randomness": {
+      "mode": "seeded",
+      "seed": 1
+    }
+  },
+  "msa_reuse": {
+    "used": false,
+    "source": null,
+    "target_unpaired_msa_depth": 0,
+    "target_templates": 0,
+    "peptide_msa": "empty"
+  },
+  "highfold4_connectivity": {
+    "preparer": "highfold4_compatible_af3_dehydrated_userccd_graph",
+    "binder_chain_id": "P",
+    "base_ccd_codes": [
+      "DAR",
+      "GLN",
+      "DPR",
+      "DGN",
+      "ARG",
+      "DGL",
+      "PRO",
+      "GLN"
+    ],
+    "ccd_codes": [
+      "GX_DAR",
+      "GX_GLN",
+      "GX_DPR",
+      "GX_DGN",
+      "GX_ARG",
+      "GX_DGL",
+      "GX_PRO",
+      "GX_GLN"
+    ],
+    "user_ccd_dehydrated_components": [
+      "GX_ARG",
+      "GX_DAR",
+      "GX_DGL",
+      "GX_DGN",
+      "GX_DPR",
+      "GX_GLN",
+      "GX_PRO"
+    ],
+    "highfold4_closure_bonds_1based": [
+      [
+        1,
+        "N",
+        8,
+        "C"
+      ]
+    ],
+    "af3_bonded_atom_pairs_count": 8,
+    "cyclic_enforced": true,
+    "peptide_msa": "empty",
+    "peptide_templates": 0
+  },
+  "output_terms": "TERMS_OF_USE.md",
+  "candidates": [
+    {
+      "candidate_id": "af3-mc-000",
+      "member_id": "af3-mc-000",
+      "evaluation_id": "eval-4d85620c518ac72e9ba51d5d",
+      "chemistry": "head_to_tail_amide",
+      "sequence": "RQPQREPQ",
+      "length": 8,
+      "canonical_entity_key": "head_tail:EPQRQPQR",
+      "evaluation_lineage": {
+        "evaluation_id": "eval-4d85620c518ac72e9ba51d5d",
+        "stage": "orthogonal_refold",
+        "input_structure_sha256": "000c14272535e109760ccd3bdf11bdf1abc33176ee7831d5e5db5ae7d6d017d2",
+        "target_spec_sha256": "232a1303570cd2a567719f29fd74c32feac4b7f6f4abac8376d934408a69df2c",
+        "evaluation_criteria_sha256": "7ed9521f07eb86b2923280b87785613fb43128b0bace3858f9879e53a9063aaf",
+        "raw_structure_sha256": "d8d554de63e926fd7fde2917613819e7f30da0b1c5602e1f309cd49d80e76ffe",
+        "annotated_structure_sha256": "d8d554de63e926fd7fde2917613819e7f30da0b1c5602e1f309cd49d80e76ffe"
+      },
+      "closure": {
+        "declared_connections": 1,
+        "bond_length_angstrom": 1.3216190827920127,
+        "bond_length_in_range": true,
+        "accepted_range_angstrom": [
+          1.28,
+          1.38
+        ],
+        "oxt_absent_at_c_terminus": true
+      },
+      "topology_evidence": {
+        "cyclic_enforced": true,
+        "highfold4_connectivity": {
+          "preparer": "highfold4_compatible_af3_dehydrated_userccd_graph",
+          "binder_chain_id": "P",
+          "base_ccd_codes": [
+            "DAR",
+            "GLN",
+            "DPR",
+            "DGN",
+            "ARG",
+            "DGL",
+            "PRO",
+            "GLN"
+          ],
+          "ccd_codes": [
+            "GX_DAR",
+            "GX_GLN",
+            "GX_DPR",
+            "GX_DGN",
+            "GX_ARG",
+            "GX_DGL",
+            "GX_PRO",
+            "GX_GLN"
+          ],
+          "user_ccd_dehydrated_components": [
+            "GX_ARG",
+            "GX_DAR",
+            "GX_DGL",
+            "GX_DGN",
+            "GX_DPR",
+            "GX_GLN",
+            "GX_PRO"
+          ],
+          "highfold4_closure_bonds_1based": [
+            [
+              1,
+              "N",
+              8,
+              "C"
+            ]
+          ],
+          "af3_bonded_atom_pairs_count": 8,
+          "cyclic_enforced": true,
+          "peptide_msa": "empty",
+          "peptide_templates": 0
+        },
+        "raw_model_connectivity": {
+          "present": true,
+          "declared_connections": 1,
+          "connection_ids": [
+            "covale8"
+          ],
+          "raw_structure_sha256": "d8d554de63e926fd7fde2917613819e7f30da0b1c5602e1f309cd49d80e76ffe",
+          "annotated_structure_sha256": "d8d554de63e926fd7fde2917613819e7f30da0b1c5602e1f309cd49d80e76ffe"
+        },
+        "gx_added_annotation": {
+          "appended": false,
+          "counts_as_independent_evidence": false,
+          "annotation_marker": null
+        },
+        "coordinate_measured_closure": {
+          "atom_pair": "C_last-N_first",
+          "raw_bond_length_angstrom": 1.3216190827920127,
+          "in_range": true,
+          "oxt_absent_at_c_terminus": true,
+          "ca_c_n_angle_deg": 115.17578323223498,
+          "c_n_ca_angle_deg": 121.92879077045104,
+          "o_c_n_angle_deg": 123.5885993920639,
+          "closing_ca_distance_angstrom": 3.7523355393674485
+        }
+      },
+      "verdicts": {
+        "geometry_verdict": "PASS",
+        "site_contact_verdict": "N/A",
+        "pose_preservation_verdict": "N/A",
+        "overall_verdict": "PROMOTABLE",
+        "passed_all": true,
+        "rejection_reasons": []
+      },
+      "raw_measurements": {
+        "closure_bond_length_angstrom": 1.3216190827920127,
+        "binder_backbone_rmsd_angstrom": 2.0841437540885246,
+        "complex_binder_pose_rmsd_angstrom": null,
+        "binder_mean_plddt": 84.72555555555556,
+        "complex_plddt": 84.72555555555556,
+        "iptm": null,
+        "ptm": 0.7,
+        "ranking_score": 0.7,
+        "mean_ipae_angstrom": null,
+        "hotspot_contacts_count": 0,
+        "hotspot_coverage_fraction": null,
+        "min_forbidden_clearance_angstrom": null,
+        "intra_ring_clash_count": 0
+      },
+      "structure": {
+        "artifact_ref": "refolded-complex.cif",
+        "format": "mmcif",
+        "sha256": "d8d554de63e926fd7fde2917613819e7f30da0b1c5602e1f309cd49d80e76ffe"
+      },
+      "scores": [
+        {
+          "metric": "post_refold_closed",
+          "value": 1,
+          "unit": "1",
+          "capability": "af3-macrocycle-cofold-eval@1",
+          "higher_is_better": true
+        },
+        {
+          "metric": "binder_backbone_rmsd_angstrom",
+          "value": 2.0841437540885246,
+          "unit": "angstrom",
+          "capability": "af3-macrocycle-cofold-eval@1",
+          "higher_is_better": false
+        },
+        {
+          "metric": "binder_mean_plddt",
+          "value": 84.72555555555556,
+          "unit": "1",
+          "capability": "af3-macrocycle-cofold-eval@1",
+          "higher_is_better": true
+        },
+        {
+          "metric": "iptm",
+          "value": null,
+          "unit": "1",
+          "capability": "af3-macrocycle-cofold-eval@1",
+          "higher_is_better": true
+        },
+        {
+          "metric": "mean_ipae_angstrom",
+          "value": null,
+          "unit": "angstrom",
+          "capability": "af3-macrocycle-cofold-eval@1",
+          "higher_is_better": false
+        },
+        {
+          "metric": "hotspot_coverage_fraction",
+          "value": null,
+          "unit": "1",
+          "capability": "af3-macrocycle-cofold-eval@1",
+          "higher_is_better": true
+        },
+        {
+          "metric": "post_refold_min_forbidden_clearance_angstrom",
+          "value": null,
+          "unit": "angstrom",
+          "capability": "af3-macrocycle-cofold-eval@1",
+          "higher_is_better": true
+        },
+        {
+          "metric": "complex_binder_pose_rmsd_angstrom",
+          "value": null,
+          "unit": "angstrom",
+          "capability": "af3-macrocycle-cofold-eval@1",
+          "higher_is_better": false
+        },
+        {
+          "metric": "complex_plddt",
+          "value": 84.72555555555556,
+          "unit": "1",
+          "capability": "af3-macrocycle-cofold-eval@1",
+          "higher_is_better": true
+        },
+        {
+          "metric": "ptm",
+          "value": 0.7,
+          "unit": "1",
+          "capability": "af3-macrocycle-cofold-eval@1",
+          "higher_is_better": true
+        },
+        {
+          "metric": "hotspot_contacts_count",
+          "value": 0,
+          "unit": "1",
+          "capability": "af3-macrocycle-cofold-eval@1",
+          "higher_is_better": true
+        },
+        {
+          "metric": "intra_ring_clash_count",
+          "value": 0,
+          "unit": "1",
+          "capability": "af3-macrocycle-cofold-eval@1",
+          "higher_is_better": false
+        }
+      ],
+      "provenance_routes": [
+        {
+          "stage": "orthogonal_refold",
+          "capability": "af3-macrocycle-cofold-eval@1",
+          "note": "AF3 + HighFold4-compatible multi-CCD bondedAtomPairs cyclic=True mode=monomer seed=1"
+        }
+      ]
+    }
+  ],
+  "denominators": {
+    "generated": 1,
+    "distinct_entities": 1,
+    "evaluated": 1,
+    "passed": 1,
+    "promotable": 1,
+    "rejected": 0,
+    "insufficient_evidence": 0,
+    "interface_passed": 0,
+    "stage_counts": [
+      {
+        "stage": "orthogonal_refold",
+        "entered": 1,
+        "survived": 1
+      }
+    ]
+  },
+  "limitations": "Independent AlphaFold 3 prediction with HighFold4-compatible multi-CCD bondedAtomPairs covalent closure (preserving native L- and D-amino acids) and empty peptide MSA. AlphaFold 3 output terms forbid using predictions to train AF3-like models; TERMS_OF_USE.md is published beside the prediction."
+}

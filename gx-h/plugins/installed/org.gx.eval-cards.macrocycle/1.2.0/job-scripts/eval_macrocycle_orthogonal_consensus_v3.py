@@ -16,14 +16,28 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import os
 import sys
 from pathlib import Path
 from typing import Any, Mapping
 
-_REPO_HARNESS = Path(__file__).resolve().parents[4]
-_GX_LIBS = _REPO_HARNESS / "gx_libs"
-if _GX_LIBS.is_dir() and str(_GX_LIBS) not in sys.path:
-    sys.path.insert(0, str(_GX_LIBS))
+
+def _mount_gx_struct_math() -> None:
+    env_dir = os.environ.get("GX_STRUCT_MATH_DIR")
+    if env_dir and (Path(env_dir) / "gx_struct_math").is_dir():
+        if env_dir not in sys.path:
+            sys.path.insert(0, env_dir)
+        return
+    here = Path(__file__).resolve()
+    for parent in here.parents:
+        cand = parent / "gx_libs"
+        if (cand / "gx_struct_math").is_dir():
+            if str(cand) not in sys.path:
+                sys.path.insert(0, str(cand))
+            return
+
+
+_mount_gx_struct_math()
 
 import gx_struct_math as sm
 
@@ -441,7 +455,15 @@ def main() -> int:
             and s["architecture_family"] not in ("", "unknown")
             and s["orthogonality"].get("is_cross_architecture_orthogonal") is True
         })
-        if len(arch_fams) < args.min_independent_architectures:
+        unknown_eval_fams = [
+            label for label, s in (("primary", side1), ("secondary", side2))
+            if not s["architecture_family"] or s["architecture_family"] == "unknown"
+        ]
+        if unknown_eval_fams:
+            missing_requirements.append(
+                f"unknown_evaluator_architecture_family({','.join(unknown_eval_fams)})"
+            )
+        elif len(arch_fams) < args.min_independent_architectures:
             reasons.append(f"insufficient_independent_architectures({len(arch_fams)} < {args.min_independent_architectures})")
         if o1 is False and o2 is False:
             reasons.append("all_engines_same_architecture_as_generator_lineage")

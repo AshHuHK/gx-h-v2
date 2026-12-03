@@ -331,7 +331,26 @@ def _collect_layer2_model_actual_read(
                 parsed_bonds = doc.get("parsed_bonds")
                 explicit_bonds = doc.get("expected_bonds", doc.get("explicit_bonds"))
                 issues = list(doc.get("issues") or ())
+                parsed_chain_names: list[str] = []
+                cyclic_periods_by_chain: dict[str, int] = {}
+                if isinstance(parsed_chains, list):
+                    for item in parsed_chains:
+                        if isinstance(item, Mapping) and item.get("name"):
+                            cname = str(item["name"])
+                            parsed_chain_names.append(cname)
+                            if item.get("cyclic_period") is not None:
+                                try:
+                                    cyclic_periods_by_chain[cname] = int(item["cyclic_period"])
+                                except (TypeError, ValueError):
+                                    pass
+                        elif isinstance(item, str) and item.strip():
+                            parsed_chain_names.append(item.strip())
+                top_cyclic_period = doc.get("cyclic_period")
+                if top_cyclic_period is None and cyclic_periods_by_chain:
+                    non_zero = [v for v in cyclic_periods_by_chain.values() if v > 0]
+                    top_cyclic_period = non_zero[0] if non_zero else 0
                 layer2["boltz_preflight"] = {
+                    "schema": doc.get("schema"),
                     "file": name,
                     "sha256": sha,
                     "parse_graph_confirmed": bool(pgc) if pgc is not None else None,
@@ -339,12 +358,14 @@ def _collect_layer2_model_actual_read(
                     "parser_pin_matched": doc.get("parser_pin_matched"),
                     "same_sequence_entity_collision": doc.get("same_sequence_entity_collision"),
                     "parsed_chains": parsed_chains,
+                    "parsed_chain_names": parsed_chain_names,
                     "parsed_bonds": parsed_bonds,
                     "expected_chains": doc.get("expected_chains"),
                     "expected_bonds": explicit_bonds,
                     "explicit_bonds": explicit_bonds,
                     "proxy_substitutions": doc.get("proxy_substitutions"),
-                    "cyclic_period": doc.get("cyclic_period"),
+                    "cyclic_period": top_cyclic_period,
+                    "cyclic_periods_by_chain": cyclic_periods_by_chain,
                     "issues": issues,
                 }
         elif name.endswith(("inference.json", "search.json")):
@@ -619,7 +640,8 @@ def verify_staged_job_outputs(
     boltz_preflight_failed = bool(
         boltz_preflight is not None
         and (
-            boltz_preflight.get("parse_graph_confirmed") is False
+            boltz_preflight.get("parse_graph_confirmed") is not True
+            or boltz_preflight.get("parser_pin_matched") is False
             or boltz_preflight.get("same_sequence_entity_collision") is True
         )
     )

@@ -1,0 +1,21 @@
+{
+  "schema": "gx.target_spec/2",
+  "target_id": "macrocycle-6ben-wave2-smoke",
+  "entities": [
+    {
+      "chain": "A",
+      "role": "binder",
+      "molecule": "cyclic_peptide"
+    }
+  ],
+  "design_constraints": {
+    "chemistry": "head_to_tail_amide",
+    "length_min": 8,
+    "length_max": 16
+  },
+  "screening": {
+    "decision": "permitted",
+    "owner": "wave2-smoke-operator",
+    "basis": "Public wwPDB cyclic peptide benchmark 6BEN; non-pathogenic control."
+  }
+}

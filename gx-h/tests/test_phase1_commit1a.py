@@ -49,7 +49,14 @@ import unittest
 
 ROOT = Path(__file__).resolve().parents[2]
 GX_H = ROOT / "gx-h"
+PORTABLE = GX_H / "tests/fixtures/phase1_portable"
 WORKSPACE = Path("/inspire/ssd/project/sais-lifescience/public/linzq_hzh")
+
+
+def _pick_path(ssd_path: Path, portable_rel: str) -> Path:
+    if os.environ.get("GX_PORTABLE_FIXTURES_ONLY") == "1" or not ssd_path.exists():
+        return PORTABLE / portable_rel
+    return ssd_path
 if str(GX_H) not in sys.path:
     sys.path.insert(0, str(GX_H))
 
@@ -76,7 +83,7 @@ EC3_V2_PLUGIN = GX_H / "plugins/installed/org.gx.eval-cards.macrocycle/1.1.0/plu
 EC4_V2_SCRIPT = GX_H / "plugins/installed/org.gx.eval-cards.macrocycle/1.1.0/job-scripts/eval_macrocycle_interface_developability_v2.py"
 EC5_V2_SCRIPT = GX_H / "plugins/installed/org.gx.eval-cards.macrocycle/1.1.0/job-scripts/eval_protein_binder_standard_v2.py"
 APNOVO_V3_SCRIPT = GX_H / "plugins/installed/org.gx.model-apnovo/1.2.0/job-scripts/apnovo_scaffold_v3.py"
-CONTROLS_DIR = GX_H / "var/science-data/cyclic-closure-controls"
+CONTROLS_DIR = _pick_path(GX_H / "var/science-data/cyclic-closure-controls", "cyclic_closure_controls")
 
 
 def _sha256_file(path: Path) -> str:
@@ -179,12 +186,12 @@ class TestCommit1AHistoricalDatasets(unittest.TestCase):
     # ------------------------------------------------------------------
     def test_6ben_chirality_contradicted_blocks_all_4_paths_and_positive_passes(self) -> None:
         root = WORKSPACE / "gx_working_history/wt-full-var/wave2-h800-smoke"
-        ref_cif = root / "c1a-protenix-6ben-cyclic/state/artifacts/gxr_01m8qdveyp1830anfk/inputs/000c14272535e109760ccd3b/6BEN.cif"
-        ptx_cif = root / "c1a-protenix-6ben-cyclic/state/artifacts/gxr_01m8qdveyp1830anfk/jobs/gxj_01m8qdvf4939mcq8nb/files/refolded-complex.cif"
-        af3_cif = root / "c2a-af3-6ben-cyclic/state/artifacts/gxr_01m8qep6e7q83cnv5v/jobs/gxj_01m8qep6n2fkfj5jz8/files/refolded-complex.cif"
-        ptx_cohort = root / "c1a-protenix-6ben-cyclic/state/artifacts/gxr_01m8qdveyp1830anfk/jobs/gxj_01m8qdvf4939mcq8nb/files/candidate-cohort.json"
-        af3_cohort = root / "c2a-af3-6ben-cyclic/state/artifacts/gxr_01m8qep6e7q83cnv5v/jobs/gxj_01m8qep6n2fkfj5jz8/files/candidate-cohort.json"
-        spec_file = root / "c1a-protenix-6ben-cyclic/state/artifacts/gxr_01m8qdveyp1830anfk/inputs/232a1303570cd2a567719f29/target-6ben.json"
+        ref_cif = _pick_path(root / "c1a-protenix-6ben-cyclic/state/artifacts/gxr_01m8qdveyp1830anfk/inputs/000c14272535e109760ccd3b/6BEN.cif", "6ben/6BEN.cif")
+        ptx_cif = _pick_path(root / "c1a-protenix-6ben-cyclic/state/artifacts/gxr_01m8qdveyp1830anfk/jobs/gxj_01m8qdvf4939mcq8nb/files/refolded-complex.cif", "6ben/protenix_refolded.cif")
+        af3_cif = _pick_path(root / "c2a-af3-6ben-cyclic/state/artifacts/gxr_01m8qep6e7q83cnv5v/jobs/gxj_01m8qep6n2fkfj5jz8/files/refolded-complex.cif", "6ben/af3_refolded.cif")
+        ptx_cohort = _pick_path(root / "c1a-protenix-6ben-cyclic/state/artifacts/gxr_01m8qdveyp1830anfk/jobs/gxj_01m8qdvf4939mcq8nb/files/candidate-cohort.json", "6ben/protenix_cohort.json")
+        af3_cohort = _pick_path(root / "c2a-af3-6ben-cyclic/state/artifacts/gxr_01m8qep6e7q83cnv5v/jobs/gxj_01m8qep6n2fkfj5jz8/files/candidate-cohort.json", "6ben/af3_cohort.json")
+        spec_file = _pick_path(root / "c1a-protenix-6ben-cyclic/state/artifacts/gxr_01m8qdveyp1830anfk/inputs/232a1303570cd2a567719f29/target-6ben.json", "6ben/target-6ben.json")
 
         self.assertTrue(all(p.is_file() for p in (ref_cif, ptx_cif, af3_cif, ptx_cohort, af3_cohort, spec_file)))
 
@@ -343,9 +350,9 @@ class TestCommit1AHistoricalDatasets(unittest.TestCase):
     # ------------------------------------------------------------------
     def test_6eqe_stage1_v6_rfd4_boltzgen_spoof_block_and_v5_4path_isolation(self) -> None:
         live_v4 = WORKSPACE / "gx_working_history/wt-full-var/wave2-ispetase-6eqe-live-v4"
-        rfd4_job_dir = live_v4 / "artifacts/gxr_01m8rtxs7tfrj3vwhw/jobs/gxj_01m8rvmcqxwtbb9ya9/files"
-        bg_job_dir = live_v4 / "artifacts/gxr_01m8rtxs7tfrj3vwhw/jobs/gxj_01m8rvmcbebwq1wp2y/files"
-        ts_6eqe = live_v4 / "successor-inputs/1d8b637f6653767045f9ab1a45c10dd5d6bae1f3acca4285c80ae633fbf11c19/target-spec.json"
+        rfd4_job_dir = _pick_path(live_v4 / "artifacts/gxr_01m8rtxs7tfrj3vwhw/jobs/gxj_01m8rvmcqxwtbb9ya9/files", "6eqe/rfd4")
+        bg_job_dir = _pick_path(live_v4 / "artifacts/gxr_01m8rtxs7tfrj3vwhw/jobs/gxj_01m8rvmcbebwq1wp2y/files", "6eqe/boltzgen")
+        ts_6eqe = _pick_path(live_v4 / "successor-inputs/1d8b637f6653767045f9ab1a45c10dd5d6bae1f3acca4285c80ae633fbf11c19/target-spec.json", "6eqe/target-spec.json")
         self.assertTrue(rfd4_job_dir.is_dir() and bg_job_dir.is_dir() and ts_6eqe.is_file())
 
         with tempfile.TemporaryDirectory(prefix="gx-1a-6eqe-") as td:
@@ -576,7 +583,7 @@ class TestCommit1AHistoricalDatasets(unittest.TestCase):
     #       2.0965 A candidate_eval UNMET, ColabDesign->Rosetta->AF2 circular)
     # ------------------------------------------------------------------
     def test_7zkr_ec3_v2_and_readonly_two_layer_ledger(self) -> None:
-        zkr_state = WORKSPACE / "gx/results/auto-gabarap-macrocycle-20261202/state"
+        zkr_state = _pick_path(WORKSPACE / "gx/results/auto-gabarap-macrocycle-20261202/state", "7zkr_state")
         zkr_jobs = zkr_state / "artifacts/gxr_01m8vrbdxm8stye7pb/jobs"
         af2_coh = zkr_jobs / "gxj_01m8vwdb90n9sj4pnf/files/candidate-cohort.json"
         af2_cif = zkr_jobs / "gxj_01m8vwdb90n9sj4pnf/files/refolded-complex.cif"
@@ -710,7 +717,7 @@ class TestCommit1AHistoricalDatasets(unittest.TestCase):
     # ------------------------------------------------------------------
     def test_1qys_receptor_mutation_isolation_and_rosetta_parent_baseline(self) -> None:
         # Use real 1QYS crystal structure on SSD (`gx/data/references/1qys.cif`, 92-aa chain A)
-        ref_1qys = WORKSPACE / "gx/data/references/1qys.cif"
+        ref_1qys = _pick_path(WORKSPACE / "gx/data/references/1qys.cif", "1qys/1qys.cif")
         self.assertTrue(ref_1qys.is_file())
         s_ref = sm.parse_structure_file(ref_1qys)
         rec_a = s_ref.chain("A")

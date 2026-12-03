@@ -1,0 +1,1128 @@
+{
+  "schema": "gx.candidate_cohort/4",
+  "cohort_id": "rfd4-mc-20261201T131235Z-s37",
+  "target_id": "target",
+  "produced_by": {
+    "capability": "rfd4-macrocycle-design@1",
+    "env_id": "gx-rfd4-proteina",
+    "model_identity": {
+      "weights_sha256": "5b549dd61adb2f6c6b5cb95bda13f40f5e31556b4e6c755edc0ca6f011c68fb0",
+      "weights_path": "/tmp/gx-wave1/wt-full/gx-h/var/science-weights/rfd4/model.safetensors",
+      "recycle_strategy": "medium/front_loaded",
+      "nsteps": 60,
+      "compile_lengths": null,
+      "length_plan": [
+        [
+          8,
+          1
+        ],
+        [
+          10,
+          1
+        ],
+        [
+          12,
+          1
+        ],
+        [
+          14,
+          1
+        ]
+      ]
+    },
+    "randomness": {
+      "mode": "seeded",
+      "seed": 37
+    }
+  },
+  "conditioning_applied": {
+    "target_chains": [
+      "A"
+    ],
+    "binder_chain": "P",
+    "chemistry": "head_to_tail_amide",
+    "backbone_coord_atoms": [
+      "N",
+      "CA",
+      "C",
+      "O"
+    ],
+    "hotspots_conditioned": [
+      "A:36",
+      "A:37",
+      "A:38",
+      "A:39",
+      "A:40",
+      "A:41"
+    ],
+    "hotspots_not_found": [],
+    "annotated_inputs": [
+      {
+        "annotated_cif": "/tmp/gx-wave1/wt-full/var/wave2-ispetase-6eqe-live-v4/artifacts/.staging/jobs/gxj_01m8rvmcqxwtbb9ya9/stg_ukfy0y1u/annotated_inputs/cyclic_head_to_tail_amide_L08.cif",
+        "binder_chain": "P",
+        "peptide_length": 8,
+        "target_atoms_crd_fixed": 1060,
+        "target_atoms_seq_fixed": 3824,
+        "hotspot_atoms": 76,
+        "hotspot_residues_applied": 6
+      },
+      {
+        "annotated_cif": "/tmp/gx-wave1/wt-full/var/wave2-ispetase-6eqe-live-v4/artifacts/.staging/jobs/gxj_01m8rvmcqxwtbb9ya9/stg_ukfy0y1u/annotated_inputs/cyclic_head_to_tail_amide_L10.cif",
+        "binder_chain": "P",
+        "peptide_length": 10,
+        "target_atoms_crd_fixed": 1060,
+        "target_atoms_seq_fixed": 3824,
+        "hotspot_atoms": 76,
+        "hotspot_residues_applied": 6
+      },
+      {
+        "annotated_cif": "/tmp/gx-wave1/wt-full/var/wave2-ispetase-6eqe-live-v4/artifacts/.staging/jobs/gxj_01m8rvmcqxwtbb9ya9/stg_ukfy0y1u/annotated_inputs/cyclic_head_to_tail_amide_L12.cif",
+        "binder_chain": "P",
+        "peptide_length": 12,
+        "target_atoms_crd_fixed": 1060,
+        "target_atoms_seq_fixed": 3824,
+        "hotspot_atoms": 76,
+        "hotspot_residues_applied": 6
+      },
+      {
+        "annotated_cif": "/tmp/gx-wave1/wt-full/var/wave2-ispetase-6eqe-live-v4/artifacts/.staging/jobs/gxj_01m8rvmcqxwtbb9ya9/stg_ukfy0y1u/annotated_inputs/cyclic_head_to_tail_amide_L14.cif",
+        "binder_chain": "P",
+        "peptide_length": 14,
+        "target_atoms_crd_fixed": 1060,
+        "target_atoms_seq_fixed": 3824,
+        "hotspot_atoms": 76,
+        "hotspot_residues_applied": 6
+      }
+    ]
+  },
+  "receptor_immutability": {
+    "verified_zero_mutations": true,
+    "target_chains_checked": [
+      "A"
+    ],
+    "designs_checked": 4
+  },
+  "candidates": [
+    {
+      "candidate_id": "rfd4-mc-002",
+      "member_id": "rfd4-mc-002",
+      "conformer_members": [
+        {
+          "member_id": "rfd4-mc-002",
+          "canonical_entity_key": "head_tail:AASTAHTAYSST",
+          "evaluation_id": "eval-5262b4259f69c750cf5f00b7",
+          "evaluation_lineage": {
+            "evaluation_id": "eval-5262b4259f69c750cf5f00b7",
+            "stage": "generation",
+            "parent_match_type": "standalone",
+            "parent_match_evidence": null,
+            "conformer_structure_sha256": "969930bca4a3cf19217fe0900cba3103321e8fbdfbff80401d5aead16c8f7cb7",
+            "canonical_entity_key": "head_tail:AASTAHTAYSST",
+            "member_id": "rfd4-mc-002",
+            "input_structure_sha256": "a3efb4f1439de0285527805feba435663864e653675a0591209e92d8900e7bd1",
+            "target_spec_sha256": "1d8b637f6653767045f9ab1a45c10dd5d6bae1f3acca4285c80ae633fbf11c19",
+            "parent_cohort_artifact_ref": null,
+            "parent_cohort_sha256": null,
+            "evaluation_criteria_sha256": null,
+            "raw_structure_sha256": "682ac2823bd335615f787a2716e1e333ce30a7d096b6daacde34c9fe131202c7",
+            "annotated_structure_sha256": "969930bca4a3cf19217fe0900cba3103321e8fbdfbff80401d5aead16c8f7cb7"
+          },
+          "topology_evidence": {
+            "input_closure_requirement": {
+              "chemistry": "head_to_tail_amide",
+              "cyclic_requested": true,
+              "source": "target_spec.design_constraints.chemistry",
+              "details": "RFD4-Proteina PR #82 annotated mmCIF with explicit _struct_conn covale C_last-N_first and expseg=-1"
+            },
+            "raw_model_connectivity": {
+              "present": true,
+              "declared_connections": 1,
+              "connection_ids": [
+                "1"
+              ],
+              "inspected_before_gx_annotation": true,
+              "source_artifact": "cyclic_head_to_tail_amide_L12_generated.cif",
+              "origin_stage": "rfd4-macrocycle-design@1",
+              "origin_raw_model_connectivity": true,
+              "raw_structure_sha256": "682ac2823bd335615f787a2716e1e333ce30a7d096b6daacde34c9fe131202c7",
+              "annotated_structure_sha256": "969930bca4a3cf19217fe0900cba3103321e8fbdfbff80401d5aead16c8f7cb7",
+              "inherited_from_upstream_cohort": false,
+              "input_file_had_gx_annotation": false,
+              "gx_annotated_connection_ids": []
+            },
+            "gx_added_annotation": {
+              "appended": false,
+              "counts_as_independent_evidence": false,
+              "origin_stage": null,
+              "annotation_marker": null,
+              "reason": "Raw RFD4 output already contained native head-to-tail _struct_conn"
+            },
+            "coordinate_measured_closure": {
+              "atom_pair": "C_last-N_first",
+              "raw_bond_length_angstrom": 1.332067190497536,
+              "accepted_range_angstrom": [
+                1.28,
+                1.38
+              ],
+              "in_range": true,
+              "oxt_absent_at_c_terminus": true
+            }
+          },
+          "conformer_structure_sha256": "969930bca4a3cf19217fe0900cba3103321e8fbdfbff80401d5aead16c8f7cb7",
+          "structure": {
+            "artifact_ref": "structures/rfd4-mc-002.cif",
+            "format": "mmcif",
+            "sha256": "969930bca4a3cf19217fe0900cba3103321e8fbdfbff80401d5aead16c8f7cb7"
+          }
+        }
+      ],
+      "evaluation_id": "eval-5262b4259f69c750cf5f00b7",
+      "chemistry": "head_to_tail_amide",
+      "sequence": "TAASTAHTAYSS",
+      "length": 12,
+      "canonical_entity_key": "head_tail:AASTAHTAYSST",
+      "evaluation_lineage": {
+        "evaluation_id": "eval-5262b4259f69c750cf5f00b7",
+        "stage": "generation",
+        "parent_match_type": "standalone",
+        "parent_match_evidence": null,
+        "conformer_structure_sha256": "969930bca4a3cf19217fe0900cba3103321e8fbdfbff80401d5aead16c8f7cb7",
+        "canonical_entity_key": "head_tail:AASTAHTAYSST",
+        "member_id": "rfd4-mc-002",
+        "input_structure_sha256": "a3efb4f1439de0285527805feba435663864e653675a0591209e92d8900e7bd1",
+        "target_spec_sha256": "1d8b637f6653767045f9ab1a45c10dd5d6bae1f3acca4285c80ae633fbf11c19",
+        "parent_cohort_artifact_ref": null,
+        "parent_cohort_sha256": null,
+        "evaluation_criteria_sha256": null,
+        "raw_structure_sha256": "682ac2823bd335615f787a2716e1e333ce30a7d096b6daacde34c9fe131202c7",
+        "annotated_structure_sha256": "969930bca4a3cf19217fe0900cba3103321e8fbdfbff80401d5aead16c8f7cb7"
+      },
+      "closure": {
+        "declared_connections": 1,
+        "bond_length_in_range": true,
+        "accepted_range_angstrom": [
+          1.28,
+          1.38
+        ],
+        "bond_length_angstrom": 1.332067190497536
+      },
+      "topology_evidence": {
+        "input_closure_requirement": {
+          "chemistry": "head_to_tail_amide",
+          "cyclic_requested": true,
+          "source": "target_spec.design_constraints.chemistry",
+          "details": "RFD4-Proteina PR #82 annotated mmCIF with explicit _struct_conn covale C_last-N_first and expseg=-1"
+        },
+        "raw_model_connectivity": {
+          "present": true,
+          "declared_connections": 1,
+          "connection_ids": [
+            "1"
+          ],
+          "inspected_before_gx_annotation": true,
+          "source_artifact": "cyclic_head_to_tail_amide_L12_generated.cif",
+          "origin_stage": "rfd4-macrocycle-design@1",
+          "origin_raw_model_connectivity": true,
+          "raw_structure_sha256": "682ac2823bd335615f787a2716e1e333ce30a7d096b6daacde34c9fe131202c7",
+          "annotated_structure_sha256": "969930bca4a3cf19217fe0900cba3103321e8fbdfbff80401d5aead16c8f7cb7",
+          "inherited_from_upstream_cohort": false,
+          "input_file_had_gx_annotation": false,
+          "gx_annotated_connection_ids": []
+        },
+        "gx_added_annotation": {
+          "appended": false,
+          "counts_as_independent_evidence": false,
+          "origin_stage": null,
+          "annotation_marker": null,
+          "reason": "Raw RFD4 output already contained native head-to-tail _struct_conn"
+        },
+        "coordinate_measured_closure": {
+          "atom_pair": "C_last-N_first",
+          "raw_bond_length_angstrom": 1.332067190497536,
+          "accepted_range_angstrom": [
+            1.28,
+            1.38
+          ],
+          "in_range": true,
+          "oxt_absent_at_c_terminus": true
+        }
+      },
+      "verdicts": {
+        "geometry_verdict": "PASS",
+        "site_contact_verdict": "N/A",
+        "pose_preservation_verdict": "N/A",
+        "confidence_gate_verdict": "N/A",
+        "overall_verdict": "PROMOTABLE",
+        "passed_all": true,
+        "applicable_scope": "stage1_geometry",
+        "required_dimensions": [
+          "geometry"
+        ],
+        "rejection_reasons": [],
+        "insufficient_evidence_reasons": [],
+        "criteria_provenance": {
+          "criteria_version": "1.2.1",
+          "target_spec_sha256": "1d8b637f6653767045f9ab1a45c10dd5d6bae1f3acca4285c80ae633fbf11c19",
+          "criteria_source": "target_spec.evaluation_criteria",
+          "hotspot_origin": "researcher_explicit",
+          "confidence_gates_applied": false
+        }
+      },
+      "mapping_denominators": {
+        "site_contact": {
+          "requested_count": 6,
+          "mapped_count": 6,
+          "evaluable_count": 0,
+          "hit_count": 0,
+          "unmapped_reasons": [
+            "Site contact is evaluated after orthogonal co-folding"
+          ]
+        },
+        "forbidden_clearance": {
+          "requested_count": 10,
+          "mapped_count": 10,
+          "evaluable_count": 10,
+          "hit_count": 0,
+          "unmapped_reasons": []
+        },
+        "pose_alignment": {
+          "requested_count": 0,
+          "mapped_count": 0,
+          "evaluable_count": 0,
+          "hit_count": 0,
+          "unmapped_reasons": [
+            "Pose alignment is evaluated after orthogonal co-folding"
+          ]
+        }
+      },
+      "raw_measurements": {
+        "closure_bond_length_angstrom": 1.332067190497536,
+        "min_forbidden_clearance_angstrom": 9.475823236004352,
+        "hotspot_coverage_fraction": null,
+        "complex_binder_pose_rmsd_angstrom": null,
+        "binder_backbone_rmsd_angstrom": null
+      },
+      "structure": {
+        "artifact_ref": "structures/rfd4-mc-002.cif",
+        "format": "mmcif",
+        "sha256": "969930bca4a3cf19217fe0900cba3103321e8fbdfbff80401d5aead16c8f7cb7"
+      },
+      "provenance_routes": [
+        {
+          "stage": "generation",
+          "capability": "rfd4-macrocycle-design@1",
+          "note": "RFD4-Proteina cyclic (cyclic_head_to_tail_amide_L12_generated.cif), binder chain P, recycle=medium/front_loaded, seed=37"
+        }
+      ],
+      "scores": [
+        {
+          "metric": "closure_bond_length_angstrom",
+          "value": 1.332067190497536,
+          "unit": "angstrom",
+          "capability": "rfd4-macrocycle-design@1",
+          "higher_is_better": false,
+          "scope": {
+            "binder_chain": "P",
+            "ideal_angstrom": 1.33
+          }
+        },
+        {
+          "metric": "min_forbidden_clearance_angstrom",
+          "value": 9.475823236004352,
+          "unit": "angstrom",
+          "capability": "rfd4-macrocycle-design@1",
+          "higher_is_better": true,
+          "scope": {
+            "forbidden_count": 10,
+            "threshold_angstrom": 4.0
+          }
+        }
+      ],
+      "filters": [
+        {
+          "filter": "head_to_tail_amide_closure_bond",
+          "passed": true,
+          "capability": "rfd4-macrocycle-design@1",
+          "measured": 1.332067190497536,
+          "threshold": "[1.28, 1.38] A",
+          "reason": "measured=1.332067190497536 A; raw_struct_conn=1"
+        }
+      ]
+    },
+    {
+      "candidate_id": "rfd4-mc-001",
+      "member_id": "rfd4-mc-001",
+      "conformer_members": [
+        {
+          "member_id": "rfd4-mc-001",
+          "canonical_entity_key": "head_tail:DSSNLGGSGS",
+          "evaluation_id": "eval-aa00bcb00785a4fe50646d24",
+          "evaluation_lineage": {
+            "evaluation_id": "eval-aa00bcb00785a4fe50646d24",
+            "stage": "generation",
+            "parent_match_type": "standalone",
+            "parent_match_evidence": null,
+            "conformer_structure_sha256": "df789647c6ad2dcc1dc9571473d5e9a0535c4be49f883cbd78df85d3684a07c2",
+            "canonical_entity_key": "head_tail:DSSNLGGSGS",
+            "member_id": "rfd4-mc-001",
+            "input_structure_sha256": "a3efb4f1439de0285527805feba435663864e653675a0591209e92d8900e7bd1",
+            "target_spec_sha256": "1d8b637f6653767045f9ab1a45c10dd5d6bae1f3acca4285c80ae633fbf11c19",
+            "parent_cohort_artifact_ref": null,
+            "parent_cohort_sha256": null,
+            "evaluation_criteria_sha256": null,
+            "raw_structure_sha256": "c7666cf7dbbab40a57d42f6252d7b06045a17104648b6cf3e7a9e237340a5db2",
+            "annotated_structure_sha256": "df789647c6ad2dcc1dc9571473d5e9a0535c4be49f883cbd78df85d3684a07c2"
+          },
+          "topology_evidence": {
+            "input_closure_requirement": {
+              "chemistry": "head_to_tail_amide",
+              "cyclic_requested": true,
+              "source": "target_spec.design_constraints.chemistry",
+              "details": "RFD4-Proteina PR #82 annotated mmCIF with explicit _struct_conn covale C_last-N_first and expseg=-1"
+            },
+            "raw_model_connectivity": {
+              "present": true,
+              "declared_connections": 1,
+              "connection_ids": [
+                "1"
+              ],
+              "inspected_before_gx_annotation": true,
+              "source_artifact": "cyclic_head_to_tail_amide_L10_generated.cif",
+              "origin_stage": "rfd4-macrocycle-design@1",
+              "origin_raw_model_connectivity": true,
+              "raw_structure_sha256": "c7666cf7dbbab40a57d42f6252d7b06045a17104648b6cf3e7a9e237340a5db2",
+              "annotated_structure_sha256": "df789647c6ad2dcc1dc9571473d5e9a0535c4be49f883cbd78df85d3684a07c2",
+              "inherited_from_upstream_cohort": false,
+              "input_file_had_gx_annotation": false,
+              "gx_annotated_connection_ids": []
+            },
+            "gx_added_annotation": {
+              "appended": false,
+              "counts_as_independent_evidence": false,
+              "origin_stage": null,
+              "annotation_marker": null,
+              "reason": "Raw RFD4 output already contained native head-to-tail _struct_conn"
+            },
+            "coordinate_measured_closure": {
+              "atom_pair": "C_last-N_first",
+              "raw_bond_length_angstrom": 1.3394987868602204,
+              "accepted_range_angstrom": [
+                1.28,
+                1.38
+              ],
+              "in_range": true,
+              "oxt_absent_at_c_terminus": true
+            }
+          },
+          "conformer_structure_sha256": "df789647c6ad2dcc1dc9571473d5e9a0535c4be49f883cbd78df85d3684a07c2",
+          "structure": {
+            "artifact_ref": "structures/rfd4-mc-001.cif",
+            "format": "mmcif",
+            "sha256": "df789647c6ad2dcc1dc9571473d5e9a0535c4be49f883cbd78df85d3684a07c2"
+          }
+        }
+      ],
+      "evaluation_id": "eval-aa00bcb00785a4fe50646d24",
+      "chemistry": "head_to_tail_amide",
+      "sequence": "SGSDSSNLGG",
+      "length": 10,
+      "canonical_entity_key": "head_tail:DSSNLGGSGS",
+      "evaluation_lineage": {
+        "evaluation_id": "eval-aa00bcb00785a4fe50646d24",
+        "stage": "generation",
+        "parent_match_type": "standalone",
+        "parent_match_evidence": null,
+        "conformer_structure_sha256": "df789647c6ad2dcc1dc9571473d5e9a0535c4be49f883cbd78df85d3684a07c2",
+        "canonical_entity_key": "head_tail:DSSNLGGSGS",
+        "member_id": "rfd4-mc-001",
+        "input_structure_sha256": "a3efb4f1439de0285527805feba435663864e653675a0591209e92d8900e7bd1",
+        "target_spec_sha256": "1d8b637f6653767045f9ab1a45c10dd5d6bae1f3acca4285c80ae633fbf11c19",
+        "parent_cohort_artifact_ref": null,
+        "parent_cohort_sha256": null,
+        "evaluation_criteria_sha256": null,
+        "raw_structure_sha256": "c7666cf7dbbab40a57d42f6252d7b06045a17104648b6cf3e7a9e237340a5db2",
+        "annotated_structure_sha256": "df789647c6ad2dcc1dc9571473d5e9a0535c4be49f883cbd78df85d3684a07c2"
+      },
+      "closure": {
+        "declared_connections": 1,
+        "bond_length_in_range": true,
+        "accepted_range_angstrom": [
+          1.28,
+          1.38
+        ],
+        "bond_length_angstrom": 1.3394987868602204
+      },
+      "topology_evidence": {
+        "input_closure_requirement": {
+          "chemistry": "head_to_tail_amide",
+          "cyclic_requested": true,
+          "source": "target_spec.design_constraints.chemistry",
+          "details": "RFD4-Proteina PR #82 annotated mmCIF with explicit _struct_conn covale C_last-N_first and expseg=-1"
+        },
+        "raw_model_connectivity": {
+          "present": true,
+          "declared_connections": 1,
+          "connection_ids": [
+            "1"
+          ],
+          "inspected_before_gx_annotation": true,
+          "source_artifact": "cyclic_head_to_tail_amide_L10_generated.cif",
+          "origin_stage": "rfd4-macrocycle-design@1",
+          "origin_raw_model_connectivity": true,
+          "raw_structure_sha256": "c7666cf7dbbab40a57d42f6252d7b06045a17104648b6cf3e7a9e237340a5db2",
+          "annotated_structure_sha256": "df789647c6ad2dcc1dc9571473d5e9a0535c4be49f883cbd78df85d3684a07c2",
+          "inherited_from_upstream_cohort": false,
+          "input_file_had_gx_annotation": false,
+          "gx_annotated_connection_ids": []
+        },
+        "gx_added_annotation": {
+          "appended": false,
+          "counts_as_independent_evidence": false,
+          "origin_stage": null,
+          "annotation_marker": null,
+          "reason": "Raw RFD4 output already contained native head-to-tail _struct_conn"
+        },
+        "coordinate_measured_closure": {
+          "atom_pair": "C_last-N_first",
+          "raw_bond_length_angstrom": 1.3394987868602204,
+          "accepted_range_angstrom": [
+            1.28,
+            1.38
+          ],
+          "in_range": true,
+          "oxt_absent_at_c_terminus": true
+        }
+      },
+      "verdicts": {
+        "geometry_verdict": "PASS",
+        "site_contact_verdict": "N/A",
+        "pose_preservation_verdict": "N/A",
+        "confidence_gate_verdict": "N/A",
+        "overall_verdict": "PROMOTABLE",
+        "passed_all": true,
+        "applicable_scope": "stage1_geometry",
+        "required_dimensions": [
+          "geometry"
+        ],
+        "rejection_reasons": [],
+        "insufficient_evidence_reasons": [],
+        "criteria_provenance": {
+          "criteria_version": "1.2.1",
+          "target_spec_sha256": "1d8b637f6653767045f9ab1a45c10dd5d6bae1f3acca4285c80ae633fbf11c19",
+          "criteria_source": "target_spec.evaluation_criteria",
+          "hotspot_origin": "researcher_explicit",
+          "confidence_gates_applied": false
+        }
+      },
+      "mapping_denominators": {
+        "site_contact": {
+          "requested_count": 6,
+          "mapped_count": 6,
+          "evaluable_count": 0,
+          "hit_count": 0,
+          "unmapped_reasons": [
+            "Site contact is evaluated after orthogonal co-folding"
+          ]
+        },
+        "forbidden_clearance": {
+          "requested_count": 10,
+          "mapped_count": 10,
+          "evaluable_count": 10,
+          "hit_count": 0,
+          "unmapped_reasons": []
+        },
+        "pose_alignment": {
+          "requested_count": 0,
+          "mapped_count": 0,
+          "evaluable_count": 0,
+          "hit_count": 0,
+          "unmapped_reasons": [
+            "Pose alignment is evaluated after orthogonal co-folding"
+          ]
+        }
+      },
+      "raw_measurements": {
+        "closure_bond_length_angstrom": 1.3394987868602204,
+        "min_forbidden_clearance_angstrom": 11.67736387203893,
+        "hotspot_coverage_fraction": null,
+        "complex_binder_pose_rmsd_angstrom": null,
+        "binder_backbone_rmsd_angstrom": null
+      },
+      "structure": {
+        "artifact_ref": "structures/rfd4-mc-001.cif",
+        "format": "mmcif",
+        "sha256": "df789647c6ad2dcc1dc9571473d5e9a0535c4be49f883cbd78df85d3684a07c2"
+      },
+      "provenance_routes": [
+        {
+          "stage": "generation",
+          "capability": "rfd4-macrocycle-design@1",
+          "note": "RFD4-Proteina cyclic (cyclic_head_to_tail_amide_L10_generated.cif), binder chain P, recycle=medium/front_loaded, seed=37"
+        }
+      ],
+      "scores": [
+        {
+          "metric": "closure_bond_length_angstrom",
+          "value": 1.3394987868602204,
+          "unit": "angstrom",
+          "capability": "rfd4-macrocycle-design@1",
+          "higher_is_better": false,
+          "scope": {
+            "binder_chain": "P",
+            "ideal_angstrom": 1.33
+          }
+        },
+        {
+          "metric": "min_forbidden_clearance_angstrom",
+          "value": 11.67736387203893,
+          "unit": "angstrom",
+          "capability": "rfd4-macrocycle-design@1",
+          "higher_is_better": true,
+          "scope": {
+            "forbidden_count": 10,
+            "threshold_angstrom": 4.0
+          }
+        }
+      ],
+      "filters": [
+        {
+          "filter": "head_to_tail_amide_closure_bond",
+          "passed": true,
+          "capability": "rfd4-macrocycle-design@1",
+          "measured": 1.3394987868602204,
+          "threshold": "[1.28, 1.38] A",
+          "reason": "measured=1.3394987868602204 A; raw_struct_conn=1"
+        }
+      ]
+    },
+    {
+      "candidate_id": "rfd4-mc-003",
+      "member_id": "rfd4-mc-003",
+      "conformer_members": [
+        {
+          "member_id": "rfd4-mc-003",
+          "canonical_entity_key": "head_tail:ADSTGTGPGSYTGS",
+          "evaluation_id": "eval-872f2134725910751ea326f8",
+          "evaluation_lineage": {
+            "evaluation_id": "eval-872f2134725910751ea326f8",
+            "stage": "generation",
+            "parent_match_type": "standalone",
+            "parent_match_evidence": null,
+            "conformer_structure_sha256": "8aa5ff54a1e2d02d98b1d3f82f216176b830f99970e1098c6f14b1055e25b035",
+            "canonical_entity_key": "head_tail:ADSTGTGPGSYTGS",
+            "member_id": "rfd4-mc-003",
+            "input_structure_sha256": "a3efb4f1439de0285527805feba435663864e653675a0591209e92d8900e7bd1",
+            "target_spec_sha256": "1d8b637f6653767045f9ab1a45c10dd5d6bae1f3acca4285c80ae633fbf11c19",
+            "parent_cohort_artifact_ref": null,
+            "parent_cohort_sha256": null,
+            "evaluation_criteria_sha256": null,
+            "raw_structure_sha256": "c376d07f940f6b092510092e3c67254b91142058d722846429424d7adf4c7811",
+            "annotated_structure_sha256": "8aa5ff54a1e2d02d98b1d3f82f216176b830f99970e1098c6f14b1055e25b035"
+          },
+          "topology_evidence": {
+            "input_closure_requirement": {
+              "chemistry": "head_to_tail_amide",
+              "cyclic_requested": true,
+              "source": "target_spec.design_constraints.chemistry",
+              "details": "RFD4-Proteina PR #82 annotated mmCIF with explicit _struct_conn covale C_last-N_first and expseg=-1"
+            },
+            "raw_model_connectivity": {
+              "present": true,
+              "declared_connections": 1,
+              "connection_ids": [
+                "1"
+              ],
+              "inspected_before_gx_annotation": true,
+              "source_artifact": "cyclic_head_to_tail_amide_L14_generated.cif",
+              "origin_stage": "rfd4-macrocycle-design@1",
+              "origin_raw_model_connectivity": true,
+              "raw_structure_sha256": "c376d07f940f6b092510092e3c67254b91142058d722846429424d7adf4c7811",
+              "annotated_structure_sha256": "8aa5ff54a1e2d02d98b1d3f82f216176b830f99970e1098c6f14b1055e25b035",
+              "inherited_from_upstream_cohort": false,
+              "input_file_had_gx_annotation": false,
+              "gx_annotated_connection_ids": []
+            },
+            "gx_added_annotation": {
+              "appended": false,
+              "counts_as_independent_evidence": false,
+              "origin_stage": null,
+              "annotation_marker": null,
+              "reason": "Raw RFD4 output already contained native head-to-tail _struct_conn"
+            },
+            "coordinate_measured_closure": {
+              "atom_pair": "C_last-N_first",
+              "raw_bond_length_angstrom": 1.378512241512568,
+              "accepted_range_angstrom": [
+                1.28,
+                1.38
+              ],
+              "in_range": true,
+              "oxt_absent_at_c_terminus": true
+            }
+          },
+          "conformer_structure_sha256": "8aa5ff54a1e2d02d98b1d3f82f216176b830f99970e1098c6f14b1055e25b035",
+          "structure": {
+            "artifact_ref": "structures/rfd4-mc-003.cif",
+            "format": "mmcif",
+            "sha256": "8aa5ff54a1e2d02d98b1d3f82f216176b830f99970e1098c6f14b1055e25b035"
+          }
+        }
+      ],
+      "evaluation_id": "eval-872f2134725910751ea326f8",
+      "chemistry": "head_to_tail_amide",
+      "sequence": "TGPGSYTGSADSTG",
+      "length": 14,
+      "canonical_entity_key": "head_tail:ADSTGTGPGSYTGS",
+      "evaluation_lineage": {
+        "evaluation_id": "eval-872f2134725910751ea326f8",
+        "stage": "generation",
+        "parent_match_type": "standalone",
+        "parent_match_evidence": null,
+        "conformer_structure_sha256": "8aa5ff54a1e2d02d98b1d3f82f216176b830f99970e1098c6f14b1055e25b035",
+        "canonical_entity_key": "head_tail:ADSTGTGPGSYTGS",
+        "member_id": "rfd4-mc-003",
+        "input_structure_sha256": "a3efb4f1439de0285527805feba435663864e653675a0591209e92d8900e7bd1",
+        "target_spec_sha256": "1d8b637f6653767045f9ab1a45c10dd5d6bae1f3acca4285c80ae633fbf11c19",
+        "parent_cohort_artifact_ref": null,
+        "parent_cohort_sha256": null,
+        "evaluation_criteria_sha256": null,
+        "raw_structure_sha256": "c376d07f940f6b092510092e3c67254b91142058d722846429424d7adf4c7811",
+        "annotated_structure_sha256": "8aa5ff54a1e2d02d98b1d3f82f216176b830f99970e1098c6f14b1055e25b035"
+      },
+      "closure": {
+        "declared_connections": 1,
+        "bond_length_in_range": true,
+        "accepted_range_angstrom": [
+          1.28,
+          1.38
+        ],
+        "bond_length_angstrom": 1.378512241512568
+      },
+      "topology_evidence": {
+        "input_closure_requirement": {
+          "chemistry": "head_to_tail_amide",
+          "cyclic_requested": true,
+          "source": "target_spec.design_constraints.chemistry",
+          "details": "RFD4-Proteina PR #82 annotated mmCIF with explicit _struct_conn covale C_last-N_first and expseg=-1"
+        },
+        "raw_model_connectivity": {
+          "present": true,
+          "declared_connections": 1,
+          "connection_ids": [
+            "1"
+          ],
+          "inspected_before_gx_annotation": true,
+          "source_artifact": "cyclic_head_to_tail_amide_L14_generated.cif",
+          "origin_stage": "rfd4-macrocycle-design@1",
+          "origin_raw_model_connectivity": true,
+          "raw_structure_sha256": "c376d07f940f6b092510092e3c67254b91142058d722846429424d7adf4c7811",
+          "annotated_structure_sha256": "8aa5ff54a1e2d02d98b1d3f82f216176b830f99970e1098c6f14b1055e25b035",
+          "inherited_from_upstream_cohort": false,
+          "input_file_had_gx_annotation": false,
+          "gx_annotated_connection_ids": []
+        },
+        "gx_added_annotation": {
+          "appended": false,
+          "counts_as_independent_evidence": false,
+          "origin_stage": null,
+          "annotation_marker": null,
+          "reason": "Raw RFD4 output already contained native head-to-tail _struct_conn"
+        },
+        "coordinate_measured_closure": {
+          "atom_pair": "C_last-N_first",
+          "raw_bond_length_angstrom": 1.378512241512568,
+          "accepted_range_angstrom": [
+            1.28,
+            1.38
+          ],
+          "in_range": true,
+          "oxt_absent_at_c_terminus": true
+        }
+      },
+      "verdicts": {
+        "geometry_verdict": "PASS",
+        "site_contact_verdict": "N/A",
+        "pose_preservation_verdict": "N/A",
+        "confidence_gate_verdict": "N/A",
+        "overall_verdict": "PROMOTABLE",
+        "passed_all": true,
+        "applicable_scope": "stage1_geometry",
+        "required_dimensions": [
+          "geometry"
+        ],
+        "rejection_reasons": [],
+        "insufficient_evidence_reasons": [],
+        "criteria_provenance": {
+          "criteria_version": "1.2.1",
+          "target_spec_sha256": "1d8b637f6653767045f9ab1a45c10dd5d6bae1f3acca4285c80ae633fbf11c19",
+          "criteria_source": "target_spec.evaluation_criteria",
+          "hotspot_origin": "researcher_explicit",
+          "confidence_gates_applied": false
+        }
+      },
+      "mapping_denominators": {
+        "site_contact": {
+          "requested_count": 6,
+          "mapped_count": 6,
+          "evaluable_count": 0,
+          "hit_count": 0,
+          "unmapped_reasons": [
+            "Site contact is evaluated after orthogonal co-folding"
+          ]
+        },
+        "forbidden_clearance": {
+          "requested_count": 10,
+          "mapped_count": 10,
+          "evaluable_count": 10,
+          "hit_count": 0,
+          "unmapped_reasons": []
+        },
+        "pose_alignment": {
+          "requested_count": 0,
+          "mapped_count": 0,
+          "evaluable_count": 0,
+          "hit_count": 0,
+          "unmapped_reasons": [
+            "Pose alignment is evaluated after orthogonal co-folding"
+          ]
+        }
+      },
+      "raw_measurements": {
+        "closure_bond_length_angstrom": 1.378512241512568,
+        "min_forbidden_clearance_angstrom": 9.240163093798724,
+        "hotspot_coverage_fraction": null,
+        "complex_binder_pose_rmsd_angstrom": null,
+        "binder_backbone_rmsd_angstrom": null
+      },
+      "structure": {
+        "artifact_ref": "structures/rfd4-mc-003.cif",
+        "format": "mmcif",
+        "sha256": "8aa5ff54a1e2d02d98b1d3f82f216176b830f99970e1098c6f14b1055e25b035"
+      },
+      "provenance_routes": [
+        {
+          "stage": "generation",
+          "capability": "rfd4-macrocycle-design@1",
+          "note": "RFD4-Proteina cyclic (cyclic_head_to_tail_amide_L14_generated.cif), binder chain P, recycle=medium/front_loaded, seed=37"
+        }
+      ],
+      "scores": [
+        {
+          "metric": "closure_bond_length_angstrom",
+          "value": 1.378512241512568,
+          "unit": "angstrom",
+          "capability": "rfd4-macrocycle-design@1",
+          "higher_is_better": false,
+          "scope": {
+            "binder_chain": "P",
+            "ideal_angstrom": 1.33
+          }
+        },
+        {
+          "metric": "min_forbidden_clearance_angstrom",
+          "value": 9.240163093798724,
+          "unit": "angstrom",
+          "capability": "rfd4-macrocycle-design@1",
+          "higher_is_better": true,
+          "scope": {
+            "forbidden_count": 10,
+            "threshold_angstrom": 4.0
+          }
+        }
+      ],
+      "filters": [
+        {
+          "filter": "head_to_tail_amide_closure_bond",
+          "passed": true,
+          "capability": "rfd4-macrocycle-design@1",
+          "measured": 1.378512241512568,
+          "threshold": "[1.28, 1.38] A",
+          "reason": "measured=1.378512241512568 A; raw_struct_conn=1"
+        }
+      ]
+    },
+    {
+      "candidate_id": "rfd4-mc-000",
+      "member_id": "rfd4-mc-000",
+      "conformer_members": [
+        {
+          "member_id": "rfd4-mc-000",
+          "canonical_entity_key": "head_tail:AASGNTVG",
+          "evaluation_id": "eval-2208b7f317663864d4a09802",
+          "evaluation_lineage": {
+            "evaluation_id": "eval-2208b7f317663864d4a09802",
+            "stage": "generation",
+            "parent_match_type": "standalone",
+            "parent_match_evidence": null,
+            "conformer_structure_sha256": "c28a84e3ea589f48d77e1efeb8136b581216d5c8a637c9ffe9ed19d01ae79fc2",
+            "canonical_entity_key": "head_tail:AASGNTVG",
+            "member_id": "rfd4-mc-000",
+            "input_structure_sha256": "a3efb4f1439de0285527805feba435663864e653675a0591209e92d8900e7bd1",
+            "target_spec_sha256": "1d8b637f6653767045f9ab1a45c10dd5d6bae1f3acca4285c80ae633fbf11c19",
+            "parent_cohort_artifact_ref": null,
+            "parent_cohort_sha256": null,
+            "evaluation_criteria_sha256": null,
+            "raw_structure_sha256": "1bcb7285badaec3a918ae809279d4aaea8cdd000e42d5882a401559944c34397",
+            "annotated_structure_sha256": "c28a84e3ea589f48d77e1efeb8136b581216d5c8a637c9ffe9ed19d01ae79fc2"
+          },
+          "topology_evidence": {
+            "input_closure_requirement": {
+              "chemistry": "head_to_tail_amide",
+              "cyclic_requested": true,
+              "source": "target_spec.design_constraints.chemistry",
+              "details": "RFD4-Proteina PR #82 annotated mmCIF with explicit _struct_conn covale C_last-N_first and expseg=-1"
+            },
+            "raw_model_connectivity": {
+              "present": true,
+              "declared_connections": 1,
+              "connection_ids": [
+                "1"
+              ],
+              "inspected_before_gx_annotation": true,
+              "source_artifact": "cyclic_head_to_tail_amide_L08_generated.cif",
+              "origin_stage": "rfd4-macrocycle-design@1",
+              "origin_raw_model_connectivity": true,
+              "raw_structure_sha256": "1bcb7285badaec3a918ae809279d4aaea8cdd000e42d5882a401559944c34397",
+              "annotated_structure_sha256": "c28a84e3ea589f48d77e1efeb8136b581216d5c8a637c9ffe9ed19d01ae79fc2",
+              "inherited_from_upstream_cohort": false,
+              "input_file_had_gx_annotation": false,
+              "gx_annotated_connection_ids": []
+            },
+            "gx_added_annotation": {
+              "appended": false,
+              "counts_as_independent_evidence": false,
+              "origin_stage": null,
+              "annotation_marker": null,
+              "reason": "Raw RFD4 output already contained native head-to-tail _struct_conn"
+            },
+            "coordinate_measured_closure": {
+              "atom_pair": "C_last-N_first",
+              "raw_bond_length_angstrom": 1.3868071242966704,
+              "accepted_range_angstrom": [
+                1.28,
+                1.38
+              ],
+              "in_range": false,
+              "oxt_absent_at_c_terminus": true
+            }
+          },
+          "conformer_structure_sha256": "c28a84e3ea589f48d77e1efeb8136b581216d5c8a637c9ffe9ed19d01ae79fc2",
+          "structure": {
+            "artifact_ref": "structures/rfd4-mc-000.cif",
+            "format": "mmcif",
+            "sha256": "c28a84e3ea589f48d77e1efeb8136b581216d5c8a637c9ffe9ed19d01ae79fc2"
+          }
+        }
+      ],
+      "evaluation_id": "eval-2208b7f317663864d4a09802",
+      "chemistry": "head_to_tail_amide",
+      "sequence": "NTVGAASG",
+      "length": 8,
+      "canonical_entity_key": "head_tail:AASGNTVG",
+      "evaluation_lineage": {
+        "evaluation_id": "eval-2208b7f317663864d4a09802",
+        "stage": "generation",
+        "parent_match_type": "standalone",
+        "parent_match_evidence": null,
+        "conformer_structure_sha256": "c28a84e3ea589f48d77e1efeb8136b581216d5c8a637c9ffe9ed19d01ae79fc2",
+        "canonical_entity_key": "head_tail:AASGNTVG",
+        "member_id": "rfd4-mc-000",
+        "input_structure_sha256": "a3efb4f1439de0285527805feba435663864e653675a0591209e92d8900e7bd1",
+        "target_spec_sha256": "1d8b637f6653767045f9ab1a45c10dd5d6bae1f3acca4285c80ae633fbf11c19",
+        "parent_cohort_artifact_ref": null,
+        "parent_cohort_sha256": null,
+        "evaluation_criteria_sha256": null,
+        "raw_structure_sha256": "1bcb7285badaec3a918ae809279d4aaea8cdd000e42d5882a401559944c34397",
+        "annotated_structure_sha256": "c28a84e3ea589f48d77e1efeb8136b581216d5c8a637c9ffe9ed19d01ae79fc2"
+      },
+      "closure": {
+        "declared_connections": 1,
+        "bond_length_in_range": false,
+        "accepted_range_angstrom": [
+          1.28,
+          1.38
+        ],
+        "bond_length_angstrom": 1.3868071242966704
+      },
+      "topology_evidence": {
+        "input_closure_requirement": {
+          "chemistry": "head_to_tail_amide",
+          "cyclic_requested": true,
+          "source": "target_spec.design_constraints.chemistry",
+          "details": "RFD4-Proteina PR #82 annotated mmCIF with explicit _struct_conn covale C_last-N_first and expseg=-1"
+        },
+        "raw_model_connectivity": {
+          "present": true,
+          "declared_connections": 1,
+          "connection_ids": [
+            "1"
+          ],
+          "inspected_before_gx_annotation": true,
+          "source_artifact": "cyclic_head_to_tail_amide_L08_generated.cif",
+          "origin_stage": "rfd4-macrocycle-design@1",
+          "origin_raw_model_connectivity": true,
+          "raw_structure_sha256": "1bcb7285badaec3a918ae809279d4aaea8cdd000e42d5882a401559944c34397",
+          "annotated_structure_sha256": "c28a84e3ea589f48d77e1efeb8136b581216d5c8a637c9ffe9ed19d01ae79fc2",
+          "inherited_from_upstream_cohort": false,
+          "input_file_had_gx_annotation": false,
+          "gx_annotated_connection_ids": []
+        },
+        "gx_added_annotation": {
+          "appended": false,
+          "counts_as_independent_evidence": false,
+          "origin_stage": null,
+          "annotation_marker": null,
+          "reason": "Raw RFD4 output already contained native head-to-tail _struct_conn"
+        },
+        "coordinate_measured_closure": {
+          "atom_pair": "C_last-N_first",
+          "raw_bond_length_angstrom": 1.3868071242966704,
+          "accepted_range_angstrom": [
+            1.28,
+            1.38
+          ],
+          "in_range": false,
+          "oxt_absent_at_c_terminus": true
+        }
+      },
+      "verdicts": {
+        "geometry_verdict": "FAIL",
+        "site_contact_verdict": "N/A",
+        "pose_preservation_verdict": "N/A",
+        "confidence_gate_verdict": "N/A",
+        "overall_verdict": "REJECTED",
+        "passed_all": false,
+        "applicable_scope": "stage1_geometry",
+        "required_dimensions": [
+          "geometry"
+        ],
+        "rejection_reasons": [
+          "Closing C_last-N_first distance 1.3868071242966704 A outside [1.28, 1.38] A or OXT present (oxt_absent=True)"
+        ],
+        "insufficient_evidence_reasons": [],
+        "criteria_provenance": {
+          "criteria_version": "1.2.1",
+          "target_spec_sha256": "1d8b637f6653767045f9ab1a45c10dd5d6bae1f3acca4285c80ae633fbf11c19",
+          "criteria_source": "target_spec.evaluation_criteria",
+          "hotspot_origin": "researcher_explicit",
+          "confidence_gates_applied": false
+        }
+      },
+      "mapping_denominators": {
+        "site_contact": {
+          "requested_count": 6,
+          "mapped_count": 6,
+          "evaluable_count": 0,
+          "hit_count": 0,
+          "unmapped_reasons": [
+            "Site contact is evaluated after orthogonal co-folding"
+          ]
+        },
+        "forbidden_clearance": {
+          "requested_count": 10,
+          "mapped_count": 10,
+          "evaluable_count": 10,
+          "hit_count": 0,
+          "unmapped_reasons": []
+        },
+        "pose_alignment": {
+          "requested_count": 0,
+          "mapped_count": 0,
+          "evaluable_count": 0,
+          "hit_count": 0,
+          "unmapped_reasons": [
+            "Pose alignment is evaluated after orthogonal co-folding"
+          ]
+        }
+      },
+      "raw_measurements": {
+        "closure_bond_length_angstrom": 1.3868071242966704,
+        "min_forbidden_clearance_angstrom": 11.062658360448449,
+        "hotspot_coverage_fraction": null,
+        "complex_binder_pose_rmsd_angstrom": null,
+        "binder_backbone_rmsd_angstrom": null
+      },
+      "structure": {
+        "artifact_ref": "structures/rfd4-mc-000.cif",
+        "format": "mmcif",
+        "sha256": "c28a84e3ea589f48d77e1efeb8136b581216d5c8a637c9ffe9ed19d01ae79fc2"
+      },
+      "provenance_routes": [
+        {
+          "stage": "generation",
+          "capability": "rfd4-macrocycle-design@1",
+          "note": "RFD4-Proteina cyclic (cyclic_head_to_tail_amide_L08_generated.cif), binder chain P, recycle=medium/front_loaded, seed=37"
+        }
+      ],
+      "scores": [
+        {
+          "metric": "closure_bond_length_angstrom",
+          "value": 1.3868071242966704,
+          "unit": "angstrom",
+          "capability": "rfd4-macrocycle-design@1",
+          "higher_is_better": false,
+          "scope": {
+            "binder_chain": "P",
+            "ideal_angstrom": 1.33
+          }
+        },
+        {
+          "metric": "min_forbidden_clearance_angstrom",
+          "value": 11.062658360448449,
+          "unit": "angstrom",
+          "capability": "rfd4-macrocycle-design@1",
+          "higher_is_better": true,
+          "scope": {
+            "forbidden_count": 10,
+            "threshold_angstrom": 4.0
+          }
+        }
+      ],
+      "filters": [
+        {
+          "filter": "head_to_tail_amide_closure_bond",
+          "passed": false,
+          "capability": "rfd4-macrocycle-design@1",
+          "measured": 1.3868071242966704,
+          "threshold": "[1.28, 1.38] A",
+          "reason": "measured=1.3868071242966704 A; raw_struct_conn=1"
+        }
+      ]
+    }
+  ],
+  "denominators": {
+    "generated": 4,
+    "distinct_entities": 4,
+    "evaluated": 4,
+    "passed": 3,
+    "promotable": 3,
+    "rejected": 1,
+    "insufficient_evidence": 0,
+    "hotspots_requested": 6,
+    "hotspots_conditioned": 6,
+    "interface_passed": 0,
+    "stage_counts": [
+      {
+        "stage": "generation",
+        "entered": 4,
+        "survived": 4
+      },
+      {
+        "stage": "dedup",
+        "entered": 4,
+        "survived": 4
+      },
+      {
+        "stage": "biophysical_filter",
+        "entered": 4,
+        "survived": 3
+      }
+    ]
+  },
+  "timing": {
+    "started": "2026-12-01T13:12:35.077752+00:00",
+    "finished": "2026-12-01T13:14:52.989882+00:00",
+    "wall_seconds": 137.9
+  },
+  "limitations": "RFD4-Proteina cyclic macrocycle designs have not yet passed Stage-1 QC (macrocycle-stage1-filter@4) or orthogonal multi-engine refolding (Boltz-2 / Protenix / AF3). GX-appended _struct_conn annotations never count as independent model connectivity evidence."
+}

@@ -1,0 +1,147 @@
+data_ptx_mc_cyc_sample_0_predicted_by_protenix
+#
+_entry.id   ptx_mc_cyc
+#
+loop_
+_chem_comp.id 
+_chem_comp.type 
+_chem_comp.mon_nstd_flag 
+_chem_comp.name 
+_chem_comp.pdbx_synonyms 
+_chem_comp.formula 
+_chem_comp.formula_weight 
+ARG 'L-PEPTIDE LINKING' y ARGININE        ? 'C6 H15 N4 O2' 175.209
+GLN 'L-PEPTIDE LINKING' y GLUTAMINE       ? 'C5 H10 N2 O3' 146.144
+GLU 'L-PEPTIDE LINKING' y 'GLUTAMIC ACID' ? 'C5 H9 N O4'   147.129
+PRO 'L-PEPTIDE LINKING' y PROLINE         ? 'C5 H9 N O2'   115.130
+#
+_entity.id                 1
+_entity.pdbx_description   .
+_entity.type               polymer
+#
+_entity_poly.entity_id        1
+_entity_poly.pdbx_strand_id   A
+_entity_poly.type             polypeptide(L)
+#
+loop_
+_entity_poly_seq.entity_id 
+_entity_poly_seq.hetero 
+_entity_poly_seq.mon_id 
+_entity_poly_seq.num 
+1 n ARG 1
+1 n GLN 2
+1 n PRO 3
+1 n GLN 4
+1 n ARG 5
+1 n GLU 6
+1 n PRO 7
+1 n GLN 8
+#
+_struct_conn.id                        1
+_struct_conn.conn_type_id              covale
+_struct_conn.pdbx_value_order          sing
+_struct_conn.ptnr1_label_asym_id       A
+_struct_conn.ptnr2_label_asym_id       A
+_struct_conn.ptnr1_label_comp_id       ARG
+_struct_conn.ptnr2_label_comp_id       GLN
+_struct_conn.ptnr1_label_seq_id        1
+_struct_conn.ptnr2_label_seq_id        8
+_struct_conn.ptnr1_label_atom_id       N
+_struct_conn.ptnr2_label_atom_id       C
+_struct_conn.pdbx_ptnr1_PDB_ins_code   .
+_struct_conn.pdbx_ptnr2_PDB_ins_code   .
+#
+loop_
+_atom_site.group_PDB 
+_atom_site.type_symbol 
+_atom_site.label_atom_id 
+_atom_site.label_alt_id 
+_atom_site.label_comp_id 
+_atom_site.label_asym_id 
+_atom_site.label_entity_id 
+_atom_site.label_seq_id 
+_atom_site.pdbx_PDB_ins_code 
+_atom_site.auth_seq_id 
+_atom_site.auth_comp_id 
+_atom_site.auth_asym_id 
+_atom_site.auth_atom_id 
+_atom_site.B_iso_or_equiv 
+_atom_site.Cartn_x 
+_atom_site.Cartn_y 
+_atom_site.Cartn_z 
+_atom_site.pdbx_PDB_model_num 
+_atom_site.id 
+_atom_site.occupancy 
+ATOM N N   . ARG A 1 1 . 1 ARG A N   93.83 -0.93818694 -2.6375132   -0.92208326 1 1  1.0
+ATOM C CA  . ARG A 1 1 . 1 ARG A CA  92.96 0.35067692  -3.2285428   -1.2874488  1 2  1.0
+ATOM C C   . ARG A 1 1 . 1 ARG A C   92.35 1.2297285   -2.318094    -2.1388533  1 3  1.0
+ATOM O O   . ARG A 1 1 . 1 ARG A O   90.65 2.1070178   -2.7821681   -2.859133   1 4  1.0
+ATOM C CB  . ARG A 1 1 . 1 ARG A CB  92.45 0.1519861   -4.5786777   -1.9780831  1 5  1.0
+ATOM C CG  . ARG A 1 1 . 1 ARG A CG  88.97 -0.5491123  -5.5701556   -1.0947337  1 6  1.0
+ATOM C CD  . ARG A 1 1 . 1 ARG A CD  84.67 -0.64031506 -6.9149284   -1.7375741  1 7  1.0
+ATOM N NE  . ARG A 1 1 . 1 ARG A NE  76.72 -1.3299899  -7.855307    -0.87204677 1 8  1.0
+ATOM C CZ  . ARG A 1 1 . 1 ARG A CZ  68.96 -1.6062498  -9.099865    -1.2179309  1 9  1.0
+ATOM N NH1 . ARG A 1 1 . 1 ARG A NH1 63.64 -1.2505378  -9.560821    -2.4184337  1 10 1.0
+ATOM N NH2 . ARG A 1 1 . 1 ARG A NH2 64.98 -2.246788   -9.904699    -0.3905832  1 11 1.0
+ATOM N N   . GLN A 1 2 . 2 GLN A N   84.95 1.1129436   -1.1329157   -2.0080733  1 12 1.0
+ATOM C CA  . GLN A 1 2 . 2 GLN A CA  83.13 2.0146909   -0.1230238   -2.5562603  1 13 1.0
+ATOM C C   . GLN A 1 2 . 2 GLN A C   81.5  2.9301453   0.37585285   -1.4379312  1 14 1.0
+ATOM O O   . GLN A 1 2 . 2 GLN A O   80.0  2.5918696   0.22496772   -0.26179275 1 15 1.0
+ATOM C CB  . GLN A 1 2 . 2 GLN A CB  83.41 1.2135901   1.0393689    -3.1550014  1 16 1.0
+ATOM C CG  . GLN A 1 2 . 2 GLN A CG  81.58 0.23973396  0.6100693    -4.2425094  1 17 1.0
+ATOM C CD  . GLN A 1 2 . 2 GLN A CD  82.12 0.9271075   -0.024811948 -5.426129   1 18 1.0
+ATOM O OE1 . GLN A 1 2 . 2 GLN A OE1 72.28 1.9287755   0.48424876   -5.933471   1 19 1.0
+ATOM N NE2 . GLN A 1 2 . 2 GLN A NE2 71.02 0.40328127  -1.1407449   -5.867482   1 20 1.0
+ATOM N N   . PRO A 1 3 . 3 PRO A N   96.24 4.002203    0.9117671    -1.8069172  1 21 1.0
+ATOM C CA  . PRO A 1 3 . 3 PRO A CA  94.03 4.9191356   1.4078796    -0.7654926  1 22 1.0
+ATOM C C   . PRO A 1 3 . 3 PRO A C   92.64 4.2167144   2.3413658    0.21678768  1 23 1.0
+ATOM O O   . PRO A 1 3 . 3 PRO A O   90.2  3.5861726   3.3352556    -0.19093573 1 24 1.0
+ATOM C CB  . PRO A 1 3 . 3 PRO A CB  92.55 6.0074387   2.1374464    -1.5640392  1 25 1.0
+ATOM C CG  . PRO A 1 3 . 3 PRO A CG  85.03 6.02619     1.4559933    -2.8941464  1 26 1.0
+ATOM C CD  . PRO A 1 3 . 3 PRO A CD  93.51 4.600252    1.0982659    -3.177824   1 27 1.0
+ATOM N N   . GLN A 1 4 . 4 GLN A N   95.0  4.2686806   1.9450076    1.4534523   1 28 1.0
+ATOM C CA  . GLN A 1 4 . 4 GLN A CA  93.51 3.6766229   2.7335367    2.5230713   1 29 1.0
+ATOM C C   . GLN A 1 4 . 4 GLN A C   91.84 2.1650834   2.9485304    2.3753057   1 30 1.0
+ATOM O O   . GLN A 1 4 . 4 GLN A O   88.73 1.6307323   3.9230192    2.9113698   1 31 1.0
+ATOM C CB  . GLN A 1 4 . 4 GLN A CB  93.33 4.389238    4.0690727    2.6638432   1 32 1.0
+ATOM C CG  . GLN A 1 4 . 4 GLN A CG  88.72 5.8715897   3.9127996    2.9947767   1 33 1.0
+ATOM C CD  . GLN A 1 4 . 4 GLN A CD  84.46 6.5524735   5.2448044    3.164952    1 34 1.0
+ATOM O OE1 . GLN A 1 4 . 4 GLN A OE1 74.96 5.9898176   6.289511     2.8596454   1 35 1.0
+ATOM N NE2 . GLN A 1 4 . 4 GLN A NE2 72.53 7.7780867   5.212861     3.6453388   1 36 1.0
+ATOM N N   . ARG A 1 5 . 5 ARG A N   92.66 1.552943    2.0051303    1.6927118   1 37 1.0
+ATOM C CA  . ARG A 1 5 . 5 ARG A CA  91.79 0.12489599  2.0939643    1.4673194   1 38 1.0
+ATOM C C   . ARG A 1 5 . 5 ARG A C   91.86 -0.55734974 0.75866395   1.7262677   1 39 1.0
+ATOM O O   . ARG A 1 5 . 5 ARG A O   89.67 -1.2615827  0.23385744   0.8540106   1 40 1.0
+ATOM C CB  . ARG A 1 5 . 5 ARG A CB  90.49 -0.20118403 2.5844057    0.057946198 1 41 1.0
+ATOM C CG  . ARG A 1 5 . 5 ARG A CG  87.28 0.16048348  4.024646     -0.2145713  1 42 1.0
+ATOM C CD  . ARG A 1 5 . 5 ARG A CD  82.97 -0.43338603 4.449051     -1.5238173  1 43 1.0
+ATOM N NE  . ARG A 1 5 . 5 ARG A NE  74.64 -0.18270023 5.867862     -1.8189156  1 44 1.0
+ATOM C CZ  . ARG A 1 5 . 5 ARG A CZ  69.58 -0.8085562  6.537945     -2.7719374  1 45 1.0
+ATOM N NH1 . ARG A 1 5 . 5 ARG A NH1 65.68 -1.7257538  5.9377513    -3.535438   1 46 1.0
+ATOM N NH2 . ARG A 1 5 . 5 ARG A NH2 65.91 -0.53807557 7.817015     -2.9757442  1 47 1.0
+ATOM N N   . GLU A 1 6 . 6 GLU A N   87.29 -0.48740402 0.29932642   2.852406    1 48 1.0
+ATOM C CA  . GLU A 1 6 . 6 GLU A CA  85.46 -1.3015149  -0.8574319   3.2224567   1 49 1.0
+ATOM C C   . GLU A 1 6 . 6 GLU A C   83.96 -2.746548   -0.42136002  3.4285524   1 50 1.0
+ATOM O O   . GLU A 1 6 . 6 GLU A O   83.87 -2.9702969  0.71590817   3.8609004   1 51 1.0
+ATOM C CB  . GLU A 1 6 . 6 GLU A CB  86.01 -0.7995776  -1.4838969   4.5247207   1 52 1.0
+ATOM C CG  . GLU A 1 6 . 6 GLU A CG  81.76 0.6811041   -1.8288631   4.52791     1 53 1.0
+ATOM C CD  . GLU A 1 6 . 6 GLU A CD  85.32 1.0525708   -3.158137    3.9233687   1 54 1.0
+ATOM O OE1 . GLU A 1 6 . 6 GLU A OE1 74.17 0.43454185  -3.5832572   2.983925    1 55 1.0
+ATOM O OE2 . GLU A 1 6 . 6 GLU A OE2 71.65 1.9885772   -3.762633    4.399206    1 56 1.0
+ATOM N N   . PRO A 1 7 . 7 PRO A N   96.32 -3.5993738  -1.3698878   3.039115    1 57 1.0
+ATOM C CA  . PRO A 1 7 . 7 PRO A CA  94.87 -3.5091915  -2.7498524   2.5335078   1 58 1.0
+ATOM C C   . PRO A 1 7 . 7 PRO A C   94.24 -3.5024738  -2.900478    1.0162594   1 59 1.0
+ATOM O O   . PRO A 1 7 . 7 PRO A O   92.99 -3.7013988  -4.0034566   0.5115194   1 60 1.0
+ATOM C CB  . PRO A 1 7 . 7 PRO A CB  93.66 -4.7585287  -3.412356    3.1252568   1 61 1.0
+ATOM C CG  . PRO A 1 7 . 7 PRO A CG  87.38 -5.7773433  -2.3326693   3.1461134   1 62 1.0
+ATOM C CD  . PRO A 1 7 . 7 PRO A CD  95.6  -5.0161476  -1.0681288   3.4746194   1 63 1.0
+ATOM N N   . GLN A 1 8 . 8 GLN A N   91.92 -3.2610724  -1.8484704   0.28776598  1 64 1.0
+ATOM C CA  . GLN A 1 8 . 8 GLN A CA  89.38 -3.2635567  -1.9374152   -1.1750603  1 65 1.0
+ATOM C C   . GLN A 1 8 . 8 GLN A C   84.81 -1.9523249  -2.476594    -1.7338209  1 66 1.0
+ATOM O O   . GLN A 1 8 . 8 GLN A O   83.64 -1.8311123  -2.6588633   -2.9417233  1 67 1.0
+ATOM C CB  . GLN A 1 8 . 8 GLN A CB  91.42 -3.5278175  -0.56238663  -1.7776304  1 68 1.0
+ATOM C CG  . GLN A 1 8 . 8 GLN A CG  91.3  -4.9568634  -0.06005304  -1.5493803  1 69 1.0
+ATOM C CD  . GLN A 1 8 . 8 GLN A CD  90.02 -5.1670837  0.57370496   -0.20590056 1 70 1.0
+ATOM O OE1 . GLN A 1 8 . 8 GLN A OE1 82.84 -4.210617   0.8205929    0.54209447  1 71 1.0
+ATOM N NE2 . GLN A 1 8 . 8 GLN A NE2 78.27 -6.4022546  0.82932734   0.14339393  1 72 1.0
+#

@@ -37,7 +37,14 @@ import unittest
 
 ROOT = Path(__file__).resolve().parents[2]
 GX_H = ROOT / "gx-h"
+PORTABLE = GX_H / "tests/fixtures/phase1_portable"
 WORKSPACE = Path("/inspire/ssd/project/sais-lifescience/public/linzq_hzh")
+
+
+def _pick_path(ssd_path: Path, portable_rel: str) -> Path:
+    if os.environ.get("GX_PORTABLE_FIXTURES_ONLY") == "1" or not ssd_path.exists():
+        return PORTABLE / portable_rel
+    return ssd_path
 for p in (str(ROOT), str(GX_H)):
     if p not in sys.path:
         sys.path.insert(0, p)
@@ -119,8 +126,8 @@ def _seed_run(conn: sqlite3.Connection, run_id: str) -> None:
 class TestCommit1BPythonTransformStructMath(unittest.TestCase):
     def test_real_python_transform_imports_struct_math_blocks_gx_core_and_verifies_formal_metrics(self) -> None:
         zkr_jobs = WORKSPACE / "gx/results/auto-gabarap-macrocycle-20261202/state/artifacts/gxr_01m8vrbdxm8stye7pb/jobs"
-        af2_cif = zkr_jobs / "gxj_01m8vwdb90n9sj4pnf/files/refolded-complex.cif"
-        btz_cif = zkr_jobs / "gxj_01m8vwrpkjk7cys856/files/refolded-complex.cif"
+        af2_cif = _pick_path(zkr_jobs / "gxj_01m8vwdb90n9sj4pnf/files/refolded-complex.cif", "7zkr/af2_egsl.cif")
+        btz_cif = _pick_path(zkr_jobs / "gxj_01m8vwrpkjk7cys856/files/refolded-complex.cif", "7zkr/boltz2_egsl.cif")
         self.assertTrue(af2_cif.is_file() and btz_cif.is_file())
 
         # Copy to temp dir with distinct basenames so both files are cleanly exposed as inputs
@@ -559,6 +566,14 @@ class TestCommit1BRsiSiblingIsolation(unittest.TestCase):
                         subject_id="node_sib_contra", prev_state="RUNNING", new_state="SUCCEEDED", payload={"node_id": "node_sib_contra"},
                     )
                     consumption_gate.ensure_tables(tx)
+                    # Passing scientific verification receipts for verified Sibling 1 & Sibling 2 retry
+                    for ok_jid in ("gxj_good", "gxj_retry_ok"):
+                        tx.execute(
+                            "INSERT INTO p0_sci_verification_receipts(job_id, run_id, capability, receipt_sha256, "
+                            "overall_scientific_verdict, schema_valid, chiral_inversion_count, receptor_mutation_count, "
+                            "operator_version, summary_json, recorded_at) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+                            (ok_jid, rid, "mpnn-sequence-design@2", "a" * 64, "VERIFIED", 1, 0, 0, sm.OPERATOR_VERSION, "{}", now),
+                        )
                     tx.execute(
                         "INSERT INTO p0_sci_verification_receipts(job_id, run_id, capability, receipt_sha256, "
                         "overall_scientific_verdict, schema_valid, chiral_inversion_count, receptor_mutation_count, "

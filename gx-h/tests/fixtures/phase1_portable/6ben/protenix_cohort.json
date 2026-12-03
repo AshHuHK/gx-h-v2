@@ -1,0 +1,240 @@
+{
+  "schema": "gx.candidate_cohort/4",
+  "cohort_id": "ptx-mc-20261130T235014Z",
+  "target_id": "macrocycle-6ben-wave2-smoke",
+  "produced_by": {
+    "capability": "protenix-macrocycle-cofold-eval@1",
+    "env_id": "gx-protenix",
+    "model_identity": {
+      "model_name": "protenix-v2",
+      "weights_sha256": "8f931f9774a396b67033d0e58628e1834f4a1448165e04254b40a780b0c0d599",
+      "training_cutoff": "2021-09-30",
+      "mode": "monomer",
+      "cyclic_enforced": true,
+      "covalent_bonds_count": 1,
+      "cycle": 3,
+      "step": 20,
+      "samples": 1,
+      "d_amino_acid_proxy_note": "D-amino acids mapped to L-1-letter proxies"
+    },
+    "randomness": {
+      "mode": "seeded",
+      "seeds": [
+        "101"
+      ]
+    }
+  },
+  "msa_reuse": {
+    "used": false,
+    "source": null,
+    "depth": 0,
+    "peptide_msa": "empty"
+  },
+  "candidates": [
+    {
+      "candidate_id": "protenix-mc-000",
+      "member_id": "protenix-mc-000",
+      "evaluation_id": "eval-b1fb83a5a7e62c7913ed6015",
+      "chemistry": "head_to_tail_amide",
+      "sequence": "RQPQREPQ",
+      "length": 8,
+      "canonical_entity_key": "head_tail:EPQRQPQR",
+      "evaluation_lineage": {
+        "evaluation_id": "eval-b1fb83a5a7e62c7913ed6015",
+        "stage": "orthogonal_refold",
+        "input_structure_sha256": "000c14272535e109760ccd3bdf11bdf1abc33176ee7831d5e5db5ae7d6d017d2",
+        "target_spec_sha256": "232a1303570cd2a567719f29fd74c32feac4b7f6f4abac8376d934408a69df2c",
+        "evaluation_criteria_sha256": "7ed9521f07eb86b2923280b87785613fb43128b0bace3858f9879e53a9063aaf",
+        "raw_structure_sha256": "a829fc6dbcaa942c414e064d8f3c374ff7eb52b3502aff18e0e8bf540f3ab97b",
+        "annotated_structure_sha256": "a829fc6dbcaa942c414e064d8f3c374ff7eb52b3502aff18e0e8bf540f3ab97b"
+      },
+      "closure": {
+        "declared_connections": 1,
+        "bond_length_angstrom": 1.3089265781679167,
+        "bond_length_in_range": true,
+        "accepted_range_angstrom": [
+          1.28,
+          1.38
+        ],
+        "oxt_absent_at_c_terminus": true
+      },
+      "topology_evidence": {
+        "cyclic_enforced": true,
+        "covalent_bonds_submitted": [
+          {
+            "entity1": 1,
+            "copy1": 1,
+            "position1": 1,
+            "atom1": "N",
+            "entity2": 1,
+            "copy2": 1,
+            "position2": 8,
+            "atom2": "C"
+          }
+        ],
+        "raw_model_connectivity": {
+          "present": true,
+          "declared_connections": 1,
+          "connection_ids": [
+            "1"
+          ],
+          "raw_structure_sha256": "a829fc6dbcaa942c414e064d8f3c374ff7eb52b3502aff18e0e8bf540f3ab97b",
+          "annotated_structure_sha256": "a829fc6dbcaa942c414e064d8f3c374ff7eb52b3502aff18e0e8bf540f3ab97b"
+        },
+        "gx_added_annotation": {
+          "appended": false,
+          "counts_as_independent_evidence": false,
+          "annotation_marker": null
+        },
+        "coordinate_measured_closure": {
+          "atom_pair": "C_last-N_first",
+          "raw_bond_length_angstrom": 1.3089265781679167,
+          "in_range": true,
+          "oxt_absent_at_c_terminus": true,
+          "ca_c_n_angle_deg": 118.86653474140806,
+          "c_n_ca_angle_deg": 125.23066317584833,
+          "o_c_n_angle_deg": 121.02813474474192,
+          "closing_ca_distance_angstrom": 3.8395737151866633
+        }
+      },
+      "verdicts": {
+        "geometry_verdict": "PASS",
+        "site_contact_verdict": "N/A",
+        "pose_preservation_verdict": "N/A",
+        "overall_verdict": "PROMOTABLE",
+        "passed_all": true,
+        "rejection_reasons": []
+      },
+      "raw_measurements": {
+        "closure_bond_length_angstrom": 1.3089265781679167,
+        "binder_backbone_rmsd_angstrom": 0.8542022201864737,
+        "complex_binder_pose_rmsd_angstrom": null,
+        "binder_mean_plddt": 85.25180555555556,
+        "complex_plddt": 85.25133514404297,
+        "iptm": 0.0,
+        "ptm": 0.15014463663101196,
+        "gpde": 0.4310038983821869,
+        "hotspot_contacts_count": 0,
+        "hotspot_coverage_fraction": null,
+        "min_forbidden_clearance_angstrom": null,
+        "intra_ring_clash_count": 0
+      },
+      "structure": {
+        "artifact_ref": "refolded-complex.cif",
+        "format": "mmcif",
+        "sha256": "a829fc6dbcaa942c414e064d8f3c374ff7eb52b3502aff18e0e8bf540f3ab97b"
+      },
+      "scores": [
+        {
+          "metric": "post_refold_closed",
+          "value": 1,
+          "unit": "1",
+          "capability": "protenix-macrocycle-cofold-eval@1",
+          "higher_is_better": true
+        },
+        {
+          "metric": "binder_backbone_rmsd_angstrom",
+          "value": 0.8542022201864737,
+          "unit": "angstrom",
+          "capability": "protenix-macrocycle-cofold-eval@1",
+          "higher_is_better": false
+        },
+        {
+          "metric": "binder_mean_plddt",
+          "value": 85.25180555555556,
+          "unit": "1",
+          "capability": "protenix-macrocycle-cofold-eval@1",
+          "higher_is_better": true
+        },
+        {
+          "metric": "iptm",
+          "value": 0.0,
+          "unit": "1",
+          "capability": "protenix-macrocycle-cofold-eval@1",
+          "higher_is_better": true
+        },
+        {
+          "metric": "gpde",
+          "value": 0.4310038983821869,
+          "unit": "angstrom",
+          "capability": "protenix-macrocycle-cofold-eval@1",
+          "higher_is_better": false
+        },
+        {
+          "metric": "hotspot_coverage_fraction",
+          "value": null,
+          "unit": "1",
+          "capability": "protenix-macrocycle-cofold-eval@1",
+          "higher_is_better": true
+        },
+        {
+          "metric": "post_refold_min_forbidden_clearance_angstrom",
+          "value": null,
+          "unit": "angstrom",
+          "capability": "protenix-macrocycle-cofold-eval@1",
+          "higher_is_better": true
+        },
+        {
+          "metric": "complex_binder_pose_rmsd_angstrom",
+          "value": null,
+          "unit": "angstrom",
+          "capability": "protenix-macrocycle-cofold-eval@1",
+          "higher_is_better": false
+        },
+        {
+          "metric": "complex_plddt",
+          "value": 85.25133514404297,
+          "unit": "1",
+          "capability": "protenix-macrocycle-cofold-eval@1",
+          "higher_is_better": true
+        },
+        {
+          "metric": "ptm",
+          "value": 0.15014463663101196,
+          "unit": "1",
+          "capability": "protenix-macrocycle-cofold-eval@1",
+          "higher_is_better": true
+        },
+        {
+          "metric": "hotspot_contacts_count",
+          "value": 0,
+          "unit": "1",
+          "capability": "protenix-macrocycle-cofold-eval@1",
+          "higher_is_better": true
+        },
+        {
+          "metric": "intra_ring_clash_count",
+          "value": 0,
+          "unit": "1",
+          "capability": "protenix-macrocycle-cofold-eval@1",
+          "higher_is_better": false
+        }
+      ],
+      "provenance_routes": [
+        {
+          "stage": "orthogonal_refold",
+          "capability": "protenix-macrocycle-cofold-eval@1",
+          "note": "Protenix v2 cyclic=True mode=monomer use_msa=False seeds=101"
+        }
+      ]
+    }
+  ],
+  "denominators": {
+    "generated": 1,
+    "distinct_entities": 1,
+    "evaluated": 1,
+    "passed": 1,
+    "promotable": 1,
+    "rejected": 0,
+    "insufficient_evidence": 0,
+    "interface_passed": 0,
+    "stage_counts": [
+      {
+        "stage": "orthogonal_refold",
+        "entered": 1,
+        "survived": 1
+      }
+    ]
+  },
+  "limitations": "Independent Protenix v2 prediction using covalent_bonds closure (when cyclic=true) and shared target MSA with empty peptide MSA. Computational refolding does not establish wet-lab binding. Note: input D-amino acids mapped to L-1-letter proxies."
+}

@@ -1350,13 +1350,29 @@ class TestModule3And4SelfCorrectionAndClosedLoopRsi(unittest.TestCase):
         with store.transaction(study_on.conn, transaction_owner="T", operation="sim_on_ok", run_id=study_on.run_id) as tx:
             _seed_graph_version(tx, study_on.run_id, "dec_on")
             _seed_artifact_row(tx, study_on.run_id, "gxa_on_mpnn_seq_1", kind="gx_candidate_cohort")
+            _seed_artifact_row(tx, study_on.run_id, "gxa_on_mpnn_in_1", kind="input_manifest")
+            tx.execute(
+                "INSERT INTO jobs(job_id, run_id, capability_id, capability_version, env_id, status, "
+                "idempotency_key, submit_intent_json, scheduler_kind, input_manifest_ref, resources_json, "
+                "preflight_json, side_effect_status, timeout_seconds, created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                ("gxj_on_mpnn_1", study_on.run_id, "mpnn-sequence-design", "2", "control-plane-python", "SUCCEEDED",
+                 "ik_on_mpnn_1", "{}", "LOCAL_SUBPROCESS", "gxa_on_mpnn_in_1", "{}", "{}", "NONE", 60, now),
+            )
+            from gx_core.p0 import consumption_gate
+            consumption_gate.ensure_tables(tx)
+            tx.execute(
+                "INSERT INTO p0_sci_verification_receipts(job_id, run_id, capability, receipt_sha256, "
+                "overall_scientific_verdict, schema_valid, chiral_inversion_count, receptor_mutation_count, "
+                "operator_version, summary_json, recorded_at) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+                ("gxj_on_mpnn_1", study_on.run_id, "mpnn-sequence-design@2", "a" * 64, "VERIFIED", 1, 0, 0, "gx_struct_math/1.0.0", "{}", now),
+            )
             tx.execute(
                 "INSERT INTO v6_branches(branch_id, run_id, decision_ref, spec_json) VALUES(?,?,?,?)",
                 ("branch_on", study_on.run_id, "dec_on", json.dumps({"op": "open_branch", "budget_limits": {}})),
             )
             tx.execute(
-                "INSERT INTO v6_nodes(node_id, run_id, branch_id, version, decision_ref, spec_json, operation_key, status, result_ref) "
-                "VALUES(?,?,?,?,?,?,?,?,?)",
+                "INSERT INTO v6_nodes(node_id, run_id, branch_id, version, decision_ref, spec_json, operation_key, status, job_id, result_ref) "
+                "VALUES(?,?,?,?,?,?,?,?,?,?)",
                 (
                     "node_on_1",
                     study_on.run_id,
@@ -1366,6 +1382,7 @@ class TestModule3And4SelfCorrectionAndClosedLoopRsi(unittest.TestCase):
                     json.dumps({"op": "add_node", "capability": "mpnn-sequence-design@2", "parameters": {"binder_chain": "P"}}),
                     "op_on_1",
                     "SUCCEEDED",
+                    "gxj_on_mpnn_1",
                     "gxa_on_mpnn_seq_1",
                 ),
             )

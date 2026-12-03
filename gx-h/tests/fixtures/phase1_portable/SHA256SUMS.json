@@ -1,0 +1,209 @@
+{
+  "schema": "gx.fixture_sha256sums/1",
+  "files": [
+    {
+      "rel_path": "1qys/1qys.cif",
+      "sha256": "d66b95ad11410ee8ff8b407abc3ea89c5401825170c9cc519556a382334c81bd",
+      "bytes": 119624,
+      "origin_source": "/inspire/ssd/project/sais-lifescience/public/linzq_hzh/gx/data/references/1qys.cif"
+    },
+    {
+      "rel_path": "1qys/1qys_mpnn_v1_slash_cohort.json",
+      "sha256": "34a8393155d6c5903c547480388f93e0f2921dd0ada693408260b0b4b26c29c4",
+      "bytes": 2285,
+      "origin_source": "authentic org.gx.seq-mpnn/1.0.0 gx.candidate_cohort/1 slash-delimited seqA/seqB shape on 1qys.cif (49/92 & 50/92 A-chain mutations)"
+    },
+    {
+      "rel_path": "1qys/1qys_target_spec.json",
+      "sha256": "1c2f38b754b01502688ffbc8945da00e02f8e64297fcb13d18f5077c5359a9ed",
+      "bytes": 378,
+      "origin_source": "derived from real 1qys.cif chain A (92 aa)"
+    },
+    {
+      "rel_path": "6ben/6BEN.cif",
+      "sha256": "000c14272535e109760ccd3bdf11bdf1abc33176ee7831d5e5db5ae7d6d017d2",
+      "bytes": 272904,
+      "origin_source": "/inspire/ssd/project/sais-lifescience/public/linzq_hzh/gx_working_history/wt-full-var/wave2-h800-smoke/c1a-protenix-6ben-cyclic/state/artifacts/gxr_01m8qdveyp1830anfk/inputs/000c14272535e109760ccd3b/6BEN.cif"
+    },
+    {
+      "rel_path": "6ben/af3_cohort.json",
+      "sha256": "a769d3f73397c9274e77c107c476a015a68a01521829e421f3c6eb55f22e4450",
+      "bytes": 9461,
+      "origin_source": "/inspire/ssd/project/sais-lifescience/public/linzq_hzh/gx_working_history/wt-full-var/wave2-h800-smoke/c2a-af3-6ben-cyclic/state/artifacts/gxr_01m8qep6e7q83cnv5v/jobs/gxj_01m8qep6n2fkfj5jz8/files/candidate-cohort.json"
+    },
+    {
+      "rel_path": "6ben/af3_refolded.cif",
+      "sha256": "d8d554de63e926fd7fde2917613819e7f30da0b1c5602e1f309cd49d80e76ffe",
+      "bytes": 12956,
+      "origin_source": "/inspire/ssd/project/sais-lifescience/public/linzq_hzh/gx_working_history/wt-full-var/wave2-h800-smoke/c2a-af3-6ben-cyclic/state/artifacts/gxr_01m8qep6e7q83cnv5v/jobs/gxj_01m8qep6n2fkfj5jz8/files/refolded-complex.cif"
+    },
+    {
+      "rel_path": "6ben/protenix_cohort.json",
+      "sha256": "5c403d5e7b14828f467a7c2f520a6b0bd9affea4b4e63d5e6c293468b8517c38",
+      "bytes": 7859,
+      "origin_source": "/inspire/ssd/project/sais-lifescience/public/linzq_hzh/gx_working_history/wt-full-var/wave2-h800-smoke/c1a-protenix-6ben-cyclic/state/artifacts/gxr_01m8qdveyp1830anfk/jobs/gxj_01m8qdvf4939mcq8nb/files/candidate-cohort.json"
+    },
+    {
+      "rel_path": "6ben/protenix_refolded.cif",
+      "sha256": "a829fc6dbcaa942c414e064d8f3c374ff7eb52b3502aff18e0e8bf540f3ab97b",
+      "bytes": 8341,
+      "origin_source": "/inspire/ssd/project/sais-lifescience/public/linzq_hzh/gx_working_history/wt-full-var/wave2-h800-smoke/c1a-protenix-6ben-cyclic/state/artifacts/gxr_01m8qdveyp1830anfk/jobs/gxj_01m8qdvf4939mcq8nb/files/refolded-complex.cif"
+    },
+    {
+      "rel_path": "6ben/target-6ben.json",
+      "sha256": "232a1303570cd2a567719f29fd74c32feac4b7f6f4abac8376d934408a69df2c",
+      "bytes": 476,
+      "origin_source": "/inspire/ssd/project/sais-lifescience/public/linzq_hzh/gx_working_history/wt-full-var/wave2-h800-smoke/c1a-protenix-6ben-cyclic/state/artifacts/gxr_01m8qdveyp1830anfk/inputs/232a1303570cd2a567719f29/target-6ben.json"
+    },
+    {
+      "rel_path": "6eqe/boltzgen/candidate-cohort.json",
+      "sha256": "73f7d8a4251b271a46c5bd394299cf09fe9e3a1a8622e48b98bce7eaa9d98e3a",
+      "bytes": 41226,
+      "origin_source": "/inspire/ssd/project/sais-lifescience/public/linzq_hzh/gx_working_history/wt-full-var/wave2-ispetase-6eqe-live-v4/artifacts/gxr_01m8rtxs7tfrj3vwhw/jobs/gxj_01m8rvmcbebwq1wp2y/files/candidate-cohort.json"
+    },
+    {
+      "rel_path": "6eqe/boltzgen/structures/boltzgen-000.cif",
+      "sha256": "ec8e2a536ced6b623a121a7a414dc75b51d52861b967d19b66e1fd2dce2bb1ee",
+      "bytes": 178434,
+      "origin_source": "/inspire/ssd/project/sais-lifescience/public/linzq_hzh/gx_working_history/wt-full-var/wave2-ispetase-6eqe-live-v4/artifacts/gxr_01m8rtxs7tfrj3vwhw/jobs/gxj_01m8rvmcbebwq1wp2y/files/structures/boltzgen-000.cif"
+    },
+    {
+      "rel_path": "6eqe/boltzgen/structures/boltzgen-001.cif",
+      "sha256": "65947ae584666fbae320ba35c219ce0c9a82837058254dd03e59c2d5d1435089",
+      "bytes": 178114,
+      "origin_source": "/inspire/ssd/project/sais-lifescience/public/linzq_hzh/gx_working_history/wt-full-var/wave2-ispetase-6eqe-live-v4/artifacts/gxr_01m8rtxs7tfrj3vwhw/jobs/gxj_01m8rvmcbebwq1wp2y/files/structures/boltzgen-001.cif"
+    },
+    {
+      "rel_path": "6eqe/boltzgen/structures/boltzgen-002.cif",
+      "sha256": "e76000c5ce1ed15effe480233a003e5a1de5b5899ba8f9a992f05b58933ee80d",
+      "bytes": 178293,
+      "origin_source": "/inspire/ssd/project/sais-lifescience/public/linzq_hzh/gx_working_history/wt-full-var/wave2-ispetase-6eqe-live-v4/artifacts/gxr_01m8rtxs7tfrj3vwhw/jobs/gxj_01m8rvmcbebwq1wp2y/files/structures/boltzgen-002.cif"
+    },
+    {
+      "rel_path": "6eqe/boltzgen/structures/boltzgen-003.cif",
+      "sha256": "9d044168fd433bfaed05f923ac6e32b8a0a9de8b38a840c736bf56a4a8bcce94",
+      "bytes": 177248,
+      "origin_source": "/inspire/ssd/project/sais-lifescience/public/linzq_hzh/gx_working_history/wt-full-var/wave2-ispetase-6eqe-live-v4/artifacts/gxr_01m8rtxs7tfrj3vwhw/jobs/gxj_01m8rvmcbebwq1wp2y/files/structures/boltzgen-003.cif"
+    },
+    {
+      "rel_path": "6eqe/rfd4/candidate-cohort.json",
+      "sha256": "af1bba6b2b6712f1dd8684886d82b1dfb2e05598c212e74a79ef4818abe9ae01",
+      "bytes": 43943,
+      "origin_source": "/inspire/ssd/project/sais-lifescience/public/linzq_hzh/gx_working_history/wt-full-var/wave2-ispetase-6eqe-live-v4/artifacts/gxr_01m8rtxs7tfrj3vwhw/jobs/gxj_01m8rvmcqxwtbb9ya9/files/candidate-cohort.json"
+    },
+    {
+      "rel_path": "6eqe/rfd4/structures/rfd4-mc-000.cif",
+      "sha256": "c28a84e3ea589f48d77e1efeb8136b581216d5c8a637c9ffe9ed19d01ae79fc2",
+      "bytes": 766210,
+      "origin_source": "/inspire/ssd/project/sais-lifescience/public/linzq_hzh/gx_working_history/wt-full-var/wave2-ispetase-6eqe-live-v4/artifacts/gxr_01m8rtxs7tfrj3vwhw/jobs/gxj_01m8rvmcqxwtbb9ya9/files/structures/rfd4-mc-000.cif"
+    },
+    {
+      "rel_path": "6eqe/rfd4/structures/rfd4-mc-001.cif",
+      "sha256": "df789647c6ad2dcc1dc9571473d5e9a0535c4be49f883cbd78df85d3684a07c2",
+      "bytes": 771310,
+      "origin_source": "/inspire/ssd/project/sais-lifescience/public/linzq_hzh/gx_working_history/wt-full-var/wave2-ispetase-6eqe-live-v4/artifacts/gxr_01m8rtxs7tfrj3vwhw/jobs/gxj_01m8rvmcqxwtbb9ya9/files/structures/rfd4-mc-001.cif"
+    },
+    {
+      "rel_path": "6eqe/rfd4/structures/rfd4-mc-002.cif",
+      "sha256": "969930bca4a3cf19217fe0900cba3103321e8fbdfbff80401d5aead16c8f7cb7",
+      "bytes": 779027,
+      "origin_source": "/inspire/ssd/project/sais-lifescience/public/linzq_hzh/gx_working_history/wt-full-var/wave2-ispetase-6eqe-live-v4/artifacts/gxr_01m8rtxs7tfrj3vwhw/jobs/gxj_01m8rvmcqxwtbb9ya9/files/structures/rfd4-mc-002.cif"
+    },
+    {
+      "rel_path": "6eqe/rfd4/structures/rfd4-mc-003.cif",
+      "sha256": "8aa5ff54a1e2d02d98b1d3f82f216176b830f99970e1098c6f14b1055e25b035",
+      "bytes": 781271,
+      "origin_source": "/inspire/ssd/project/sais-lifescience/public/linzq_hzh/gx_working_history/wt-full-var/wave2-ispetase-6eqe-live-v4/artifacts/gxr_01m8rtxs7tfrj3vwhw/jobs/gxj_01m8rvmcqxwtbb9ya9/files/structures/rfd4-mc-003.cif"
+    },
+    {
+      "rel_path": "6eqe/target-spec.json",
+      "sha256": "1d8b637f6653767045f9ab1a45c10dd5d6bae1f3acca4285c80ae633fbf11c19",
+      "bytes": 4089,
+      "origin_source": "/inspire/ssd/project/sais-lifescience/public/linzq_hzh/gx_working_history/wt-full-var/wave2-ispetase-6eqe-live-v4/successor-inputs/1d8b637f6653767045f9ab1a45c10dd5d6bae1f3acca4285c80ae633fbf11c19/target-spec.json"
+    },
+    {
+      "rel_path": "7zkr/af2_2097_cohort.json",
+      "sha256": "21d1a48cd5e895d4d13dbdf4c7eec032f395e4448e38bda5604e699e39a959df",
+      "bytes": 12977,
+      "origin_source": "/inspire/ssd/project/sais-lifescience/public/linzq_hzh/gx/results/auto-gabarap-macrocycle-20261202/state/artifacts/gxr_01m8vrbdxm8stye7pb/jobs/gxj_01m8vx5b6yfg2c2f6r/files/candidate-cohort.json"
+    },
+    {
+      "rel_path": "7zkr/af2_egsl.cif",
+      "sha256": "b9ab0a13e4f0ce45560dd990399826bb330636cd9a412459f870d0451d84302e",
+      "bytes": 79194,
+      "origin_source": "/inspire/ssd/project/sais-lifescience/public/linzq_hzh/gx/results/auto-gabarap-macrocycle-20261202/state/artifacts/gxr_01m8vrbdxm8stye7pb/jobs/gxj_01m8vwdb90n9sj4pnf/files/refolded-complex.cif"
+    },
+    {
+      "rel_path": "7zkr/af2_egsl_cohort.json",
+      "sha256": "598276b10a0506c3bf731b721f166f6290e97430b11fbe00ee1398fbc9d8fc4c",
+      "bytes": 13328,
+      "origin_source": "/inspire/ssd/project/sais-lifescience/public/linzq_hzh/gx/results/auto-gabarap-macrocycle-20261202/state/artifacts/gxr_01m8vrbdxm8stye7pb/jobs/gxj_01m8vwdb90n9sj4pnf/files/candidate-cohort.json"
+    },
+    {
+      "rel_path": "7zkr/af2_ffdd.cif",
+      "sha256": "8a3c2b927782591bbecc79a5f8daa19763d5a63de5c734038bf199404a10afe8",
+      "bytes": 81733,
+      "origin_source": "/inspire/ssd/project/sais-lifescience/public/linzq_hzh/gx/results/auto-gabarap-macrocycle-20261202/state/artifacts/gxr_01m8vrbdxm8stye7pb/jobs/gxj_01m8vx3ybn04qz5kc4/files/refolded-complex.cif"
+    },
+    {
+      "rel_path": "7zkr/af2_ffdd_cohort.json",
+      "sha256": "5064acf907035c2887ef89a103433b4b909354c99c8314074ff6fa1a95d6b57e",
+      "bytes": 12965,
+      "origin_source": "/inspire/ssd/project/sais-lifescience/public/linzq_hzh/gx/results/auto-gabarap-macrocycle-20261202/state/artifacts/gxr_01m8vrbdxm8stye7pb/jobs/gxj_01m8vx3ybn04qz5kc4/files/candidate-cohort.json"
+    },
+    {
+      "rel_path": "7zkr/boltz2_egsl.cif",
+      "sha256": "5967efe0770487d6ffab3bfd449a3df5531fbe8bfc18b3634de2dd144cca487a",
+      "bytes": 93383,
+      "origin_source": "/inspire/ssd/project/sais-lifescience/public/linzq_hzh/gx/results/auto-gabarap-macrocycle-20261202/state/artifacts/gxr_01m8vrbdxm8stye7pb/jobs/gxj_01m8vwrpkjk7cys856/files/refolded-complex.cif"
+    },
+    {
+      "rel_path": "7zkr/boltz2_egsl_cohort.json",
+      "sha256": "4069dea755e1ad736239566cd1562f0de92a64cbca1ec48f23e4db01c3086d97",
+      "bytes": 16411,
+      "origin_source": "/inspire/ssd/project/sais-lifescience/public/linzq_hzh/gx/results/auto-gabarap-macrocycle-20261202/state/artifacts/gxr_01m8vrbdxm8stye7pb/jobs/gxj_01m8vwrpkjk7cys856/files/candidate-cohort.json"
+    },
+    {
+      "rel_path": "7zkr/evaluation-criteria.json",
+      "sha256": "cd799e21b313a307c5d7dcc158eedb04da3838cd0150200655717700c66ebc42",
+      "bytes": 1258,
+      "origin_source": "/inspire/ssd/project/sais-lifescience/public/linzq_hzh/gx/results/auto-gabarap-macrocycle-20261202/state/artifacts/gxr_01m8vrbdxm8stye7pb/jobs/gxj_01m8vre05wk30xj6w7/files/evaluation-criteria.json"
+    },
+    {
+      "rel_path": "7zkr/ref_create_cohort.json",
+      "sha256": "ba078b759309e53347a1a316c139dac8c13a99b4751b94f9ad046eed39b795df",
+      "bytes": 15982,
+      "origin_source": "/inspire/ssd/project/sais-lifescience/public/linzq_hzh/gx/results/auto-gabarap-macrocycle-20261202/state/artifacts/gxr_01m8vrbdxm8stye7pb/jobs/gxj_01m8vw55tv0ke0mx40/files/candidate-cohort.json"
+    },
+    {
+      "rel_path": "7zkr/target-spec.json",
+      "sha256": "4294d9e3a4f4bed24ec2d6d11166c745f1119702a71621afb2c2bb28007e616f",
+      "bytes": 2703,
+      "origin_source": "/inspire/ssd/project/sais-lifescience/public/linzq_hzh/gx/results/auto-gabarap-macrocycle-20261202/state/artifacts/gxr_01m8vrbdxm8stye7pb/jobs/gxj_01m8vre05wk30xj6w7/files/target-spec.json"
+    },
+    {
+      "rel_path": "7zkr_state/gx.db",
+      "sha256": "e255e3958acf84410269d087fda7e0250145fcdc5569953df0553314ff436580",
+      "bytes": 2379776,
+      "origin_source": "/inspire/ssd/project/sais-lifescience/public/linzq_hzh/gx/results/auto-gabarap-macrocycle-20261202/state/gx.db (minimal 10-job slice, 12 artifact files)"
+    },
+    {
+      "rel_path": "cyclic_closure_controls/cpsea_disulfide_7bob.cif.gz",
+      "sha256": "1c75b5e2d42114f1e29e808d9d91be1f5f09c7de9ffc63cc1192942e59fb9de0",
+      "bytes": 2821,
+      "origin_source": "/inspire/ssd/project/sais-lifescience/public/linzq_hzh/GX-harness/external/scientific/rfd4-proteina/tests/data/cyclic_peptides/cpsea_disulfide_7bob.cif.gz"
+    },
+    {
+      "rel_path": "cyclic_closure_controls/cpsea_head_tail_4djs.cif.gz",
+      "sha256": "17b9cef1a41d53fb8514ec45ae4f9353803a58960caa96076155323689c908ad",
+      "bytes": 2680,
+      "origin_source": "/inspire/ssd/project/sais-lifescience/public/linzq_hzh/GX-harness/external/scientific/rfd4-proteina/tests/data/cyclic_peptides/cpsea_head_tail_4djs.cif.gz"
+    },
+    {
+      "rel_path": "cyclic_closure_controls/cpsea_isopeptide_6rlv.cif.gz",
+      "sha256": "71e46d167fa75ca1c5e09009540693852b660556d477f9b05afddd0c211ad818",
+      "bytes": 2807,
+      "origin_source": "/inspire/ssd/project/sais-lifescience/public/linzq_hzh/GX-harness/external/scientific/rfd4-proteina/tests/data/cyclic_peptides/cpsea_isopeptide_6rlv.cif.gz"
+    }
+  ]
+}

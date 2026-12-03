@@ -66,7 +66,7 @@
     },
     "source": {
       "path": "{harness}/plugins/installed/org.gx.eval-cards.macrocycle/1.2.0/job-scripts/eval_macrocycle_orthogonal_consensus_v3.py",
-      "sha256": "a8b59b82a2c098ccfd9278c03c5eb2c58b2d8290056bb5ed788754a9b06076bb"
+      "sha256": "f9451d1f60841ec6f502123ecde2ed7d55bd2a54661f37fc89b74d9b92cec45b"
     },
     "licence": "GX release source.",
     "licence_basis": "Pure Python stdlib + gx_struct_math.",

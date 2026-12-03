@@ -1,0 +1,73 @@
+{
+  "candidates": [
+    {
+      "candidate_id": "mpnn-0001",
+      "canonical_entity_key": "linear:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAGAAAAAAITARTKKEAEKFAAILIKVFAELGYNDINVTFDGDTVTVEGQL/EELKKLLEELKKLLEELKKLLEELKKLLEELKKLLEELKKLLEELKKLLE",
+      "chemistry": "linear",
+      "length": 143,
+      "provenance_routes": [
+        {
+          "capability": "mpnn-sequence-design@1",
+          "note": "temperature 0.1, sample 1",
+          "stage": "sequence_design"
+        }
+      ],
+      "scores": [
+        {
+          "capability": "mpnn-sequence-design@1",
+          "higher_is_better": false,
+          "metric": "mpnn_score",
+          "unit": "1",
+          "value": 1.12
+        }
+      ],
+      "sequence": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAGAAAAAAITARTKKEAEKFAAILIKVFAELGYNDINVTFDGDTVTVEGQL/EELKKLLEELKKLLEELKKLLEELKKLLEELKKLLEELKKLLEELKKLLE"
+    },
+    {
+      "candidate_id": "mpnn-0002",
+      "canonical_entity_key": "linear:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAGAAAAAAATARTKKEAEKFAAILIKVFAELGYNDINVTFDGDTVTVEGQL/EELKKLLEELKKLLEELKKLLEELKKLLEELKKLLEELKKLLEELKKLLE",
+      "chemistry": "linear",
+      "length": 143,
+      "provenance_routes": [
+        {
+          "capability": "mpnn-sequence-design@1",
+          "note": "temperature 0.1, sample 2",
+          "stage": "sequence_design"
+        }
+      ],
+      "scores": [
+        {
+          "capability": "mpnn-sequence-design@1",
+          "higher_is_better": false,
+          "metric": "mpnn_score",
+          "unit": "1",
+          "value": 1.09
+        }
+      ],
+      "sequence": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAGAAAAAAATARTKKEAEKFAAILIKVFAELGYNDINVTFDGDTVTVEGQL/EELKKLLEELKKLLEELKKLLEELKKLLEELKKLLEELKKLLEELKKLLE"
+    }
+  ],
+  "cohort_id": "mpnn-42-2",
+  "denominators": {
+    "distinct_entities": 2,
+    "evaluated": 2,
+    "generated": 2
+  },
+  "produced_by": {
+    "capability": "mpnn-sequence-design@1",
+    "env_id": "ligandmpnn",
+    "model_identity": {
+      "designed_chains": "A,B",
+      "fixed_positions": null,
+      "model_name": "proteinmpnn_v_48_020",
+      "sampling_temp": 0.1,
+      "weights_set": "protein_mpnn_v_48_020"
+    },
+    "randomness": {
+      "mode": "seeded",
+      "seed": 42
+    }
+  },
+  "schema": "gx.candidate_cohort/1",
+  "target_id": "1QYS"
+}

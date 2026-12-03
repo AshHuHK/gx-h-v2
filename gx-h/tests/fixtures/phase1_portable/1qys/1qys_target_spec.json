@@ -1,0 +1,16 @@
+{
+  "schema": "gx.target_spec/2",
+  "target_id": "1QYS",
+  "entities": [
+    {
+      "chain": "A",
+      "role": "receptor",
+      "sequence": "DIQVQVNIDDNGKNFDYTYTVTTESELQKVLNELMDYIKKQGAKRVRISITARTKKEAEKFAAILIKVFAELGYNDINVTFDGDTVTVEGQL"
+    },
+    {
+      "chain": "B",
+      "role": "binder",
+      "sequence": "EELKKLLEELKKLLEELKKLLEELKKLLEELKKLLEELKKLLEELKKLLE"
+    }
+  ]
+}

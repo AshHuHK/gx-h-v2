@@ -4,12 +4,20 @@ and manually verified crystal/historical coordinates (never self-generated expec
 from __future__ import annotations
 
 import math
+import os
 from pathlib import Path
 import unittest
 
 import gx_struct_math as sm
 
+PORTABLE = Path(__file__).resolve().parent / "fixtures/phase1_portable"
 WORKSPACE = Path("/inspire/ssd/project/sais-lifescience/public/linzq_hzh")
+
+
+def _pick_path(ssd_path: Path, portable_rel: str) -> Path:
+    if os.environ.get("GX_PORTABLE_FIXTURES_ONLY") == "1" or not ssd_path.exists():
+        return PORTABLE / portable_rel
+    return ssd_path
 
 
 class TestGxStructMathAnalytical(unittest.TestCase):
@@ -230,9 +238,9 @@ covale1 covale B 2 ALA C B 1 ALA N
 class TestGxStructMathHistoricalCrystals(unittest.TestCase):
     def test_6ben_crystal_and_inversions(self) -> None:
         root = WORKSPACE / "gx_working_history/wt-full-var/wave2-h800-smoke"
-        ref_p = root / "c1a-protenix-6ben-cyclic/state/artifacts/gxr_01m8qdveyp1830anfk/inputs/000c14272535e109760ccd3b/6BEN.cif"
-        ptx_p = root / "c1a-protenix-6ben-cyclic/state/artifacts/gxr_01m8qdveyp1830anfk/jobs/gxj_01m8qdvf4939mcq8nb/files/refolded-complex.cif"
-        af3_p = root / "c2a-af3-6ben-cyclic/state/artifacts/gxr_01m8qep6e7q83cnv5v/jobs/gxj_01m8qep6n2fkfj5jz8/files/refolded-complex.cif"
+        ref_p = _pick_path(root / "c1a-protenix-6ben-cyclic/state/artifacts/gxr_01m8qdveyp1830anfk/inputs/000c14272535e109760ccd3b/6BEN.cif", "6ben/6BEN.cif")
+        ptx_p = _pick_path(root / "c1a-protenix-6ben-cyclic/state/artifacts/gxr_01m8qdveyp1830anfk/jobs/gxj_01m8qdvf4939mcq8nb/files/refolded-complex.cif", "6ben/protenix_refolded.cif")
+        af3_p = _pick_path(root / "c2a-af3-6ben-cyclic/state/artifacts/gxr_01m8qep6e7q83cnv5v/jobs/gxj_01m8qep6n2fkfj5jz8/files/refolded-complex.cif", "6ben/af3_refolded.cif")
         self.assertTrue(ref_p.is_file() and ptx_p.is_file() and af3_p.is_file())
 
         s_ref = sm.parse_structure_file(ref_p)
@@ -268,7 +276,10 @@ class TestGxStructMathHistoricalCrystals(unittest.TestCase):
         self.assertEqual(af3_ch["inverted_centers"], 4)
 
     def test_6eqe_rfd4_occupancy_zero_and_boltzgen_origin_sidechains(self) -> None:
-        rfd4_dir = WORKSPACE / "gx_working_history/wt-full-var/wave2-ispetase-6eqe-live-v4/artifacts/gxr_01m8rtxs7tfrj3vwhw/jobs/gxj_01m8rvmcqxwtbb9ya9/files/structures"
+        rfd4_dir = _pick_path(
+            WORKSPACE / "gx_working_history/wt-full-var/wave2-ispetase-6eqe-live-v4/artifacts/gxr_01m8rtxs7tfrj3vwhw/jobs/gxj_01m8rvmcqxwtbb9ya9/files/structures",
+            "6eqe/rfd4/structures",
+        )
         expected = {
             "rfd4-mc-000.cif": ("NTVGAASG", 8),
             "rfd4-mc-001.cif": ("SGSDSSNLGG", 10),
@@ -284,7 +295,10 @@ class TestGxStructMathHistoricalCrystals(unittest.TestCase):
             self.assertEqual(lig.valid_backbone_fraction, 1.0)
             self.assertGreater(lig.occupancy_zero_backbone_atoms, 0)
 
-        bg_dir = WORKSPACE / "gx_working_history/wt-full-var/wave2-ispetase-6eqe-live-v4/artifacts/gxr_01m8rtxs7tfrj3vwhw/jobs/gxj_01m8rvmcbebwq1wp2y/files/structures"
+        bg_dir = _pick_path(
+            WORKSPACE / "gx_working_history/wt-full-var/wave2-ispetase-6eqe-live-v4/artifacts/gxr_01m8rtxs7tfrj3vwhw/jobs/gxj_01m8rvmcbebwq1wp2y/files/structures",
+            "6eqe/boltzgen/structures",
+        )
         counts = []
         for idx in range(4):
             s = sm.parse_structure_file(bg_dir / f"boltzgen-00{idx}.cif")
@@ -301,15 +315,15 @@ class TestGxStructMathHistoricalCrystals(unittest.TestCase):
 
     def test_7zkr_egsl_direct_rmsd_and_clash_filtered_hotspots(self) -> None:
         zkr = WORKSPACE / "gx/results/auto-gabarap-macrocycle-20261202/state/artifacts/gxr_01m8vrbdxm8stye7pb/jobs"
-        s_af2 = sm.parse_structure_file(zkr / "gxj_01m8vwdb90n9sj4pnf/files/refolded-complex.cif")
-        s_btz = sm.parse_structure_file(zkr / "gxj_01m8vwrpkjk7cys856/files/refolded-complex.cif")
+        s_af2 = sm.parse_structure_file(_pick_path(zkr / "gxj_01m8vwdb90n9sj4pnf/files/refolded-complex.cif", "7zkr/af2_egsl.cif"))
+        s_btz = sm.parse_structure_file(_pick_path(zkr / "gxj_01m8vwrpkjk7cys856/files/refolded-complex.cif", "7zkr/boltz2_egsl.cif"))
         res = sm.receptor_aligned_ligand_rmsd(
             s_af2, s_btz, receptor_chain_a="A", receptor_chain_b="A", ligand_chain_a="P", ligand_chain_b="P"
         )
         self.assertAlmostEqual(res["ligand_rmsd_angstrom"], 10.0304, places=3)
 
         hotspots = [{"chain": "A", "number": n} for n in (51, 52, 62, 65, 66)]
-        s_ffdd = sm.parse_structure_file(zkr / "gxj_01m8vx3ybn04qz5kc4/files/refolded-complex.cif")
+        s_ffdd = sm.parse_structure_file(_pick_path(zkr / "gxj_01m8vx3ybn04qz5kc4/files/refolded-complex.cif", "7zkr/af2_ffdd.cif"))
         ch = sm.check_clashes_and_hotspots(
             s_ffdd, ligand_chain_id="B", receptor_chain_id="A", hotspots=hotspots, min_hotspot_hits=2
         )

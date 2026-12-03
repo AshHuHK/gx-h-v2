@@ -17,6 +17,7 @@ from __future__ import annotations
 
 from contextlib import closing
 import json
+import os
 from pathlib import Path
 import sqlite3
 from typing import Any, Mapping
@@ -41,8 +42,8 @@ KNOWN_PRESETS: dict[str, dict[str, Any]] = {
         "applicable_scope": "complex_site_and_pose",
         "operator_versions": {
             "gx_struct_math": _sm.OPERATOR_VERSION if _sm else "gx_struct_math/1.0.0",
-            "stage1": "macrocycle-stage1-filter@6",
-            "consensus": "eval-macrocycle-orthogonal-consensus@2",
+            "stage1": "macrocycle-stage1-filter@7",
+            "consensus": "eval-macrocycle-orthogonal-consensus@3",
         },
     },
     "macrocycle_disulfide_fixed_receptor": {
@@ -51,8 +52,8 @@ KNOWN_PRESETS: dict[str, dict[str, Any]] = {
         "applicable_scope": "complex_site_and_pose",
         "operator_versions": {
             "gx_struct_math": _sm.OPERATOR_VERSION if _sm else "gx_struct_math/1.0.0",
-            "stage1": "macrocycle-stage1-filter@6",
-            "consensus": "eval-macrocycle-orthogonal-consensus@2",
+            "stage1": "macrocycle-stage1-filter@7",
+            "consensus": "eval-macrocycle-orthogonal-consensus@3",
         },
     },
     "linear_protein_binder_fixed_receptor": {
@@ -61,7 +62,7 @@ KNOWN_PRESETS: dict[str, dict[str, Any]] = {
         "applicable_scope": "globular_protein_binder",
         "operator_versions": {
             "gx_struct_math": _sm.OPERATOR_VERSION if _sm else "gx_struct_math/1.0.0",
-            "eval_card": "eval-protein-binder-standard@2",
+            "eval_card": "eval-protein-binder-standard@3",
         },
     },
 }
@@ -116,6 +117,94 @@ CREATE INDEX IF NOT EXISTS idx_site_charter_archive_scope
 
 def ensure_run_tables(conn: sqlite3.Connection) -> None:
     conn.execute(_RUN_DDL)
+
+
+def default_site_archive_path(conn: sqlite3.Connection | None = None) -> Path | None:
+    """Resolve the default site-level `site_charters.db` path without requiring manual user config.
+
+    Priority:
+    1. Explicit `GX_CHARTER_ARCHIVE_PATH` environment variable (if set).
+    2. Sibling `site_charters.db` next to the active SQLite `gx.db` file (from `PRAGMA database_list`).
+    3. `GX_STATE_DIR/site_charters.db` (if `GX_STATE_DIR` is set).
+    """
+    env_override = os.environ.get("GX_CHARTER_ARCHIVE_PATH", "").strip()
+    if env_override:
+        return Path(env_override)
+    if conn is not None:
+        try:
+            for row in conn.execute("PRAGMA database_list").fetchall():
+                db_name = str(row[1] or "")
+                db_file = str(row[2] or "").strip()
+                if db_name == "main" and db_file and db_file != ":memory:":
+                    return Path(db_file).resolve().parent / "site_charters.db"
+        except sqlite3.Error:
+            pass
+    state_dir = os.environ.get("GX_STATE_DIR", "").strip()
+    if state_dir:
+        return Path(state_dir).resolve() / "site_charters.db"
+    return None
+
+
+def _synthesize_charter_from_run_metadata(conn: sqlite3.Connection, run_id: str) -> dict[str, Any] | None:
+    """Deterministically materialize a 5-slot pointer charter from existing run artifacts/goal (0 LLM tokens)."""
+    ts_row = conn.execute(
+        """SELECT artifact_ref, sha256 FROM artifacts
+           WHERE run_id=? AND published=1 AND kind IN ('gx_target_spec', 'target_spec')
+           ORDER BY rowid DESC LIMIT 1""",
+        (run_id,),
+    ).fetchone()
+    ec_row = conn.execute(
+        """SELECT artifact_ref, sha256 FROM artifacts
+           WHERE run_id=? AND published=1 AND kind IN ('gx_evaluation_criteria', 'evaluation_criteria')
+           ORDER BY rowid DESC LIMIT 1""",
+        (run_id,),
+    ).fetchone()
+    goal_row = None
+    try:
+        goal_row = conn.execute("SELECT goal FROM v6_goals WHERE run_id=?", (run_id,)).fetchone()
+    except sqlite3.Error:
+        goal_row = None
+    if ts_row is None and ec_row is None and goal_row is None:
+        return None
+
+    goal_text = str(goal_row[0] or "").lower() if goal_row else ""
+    if "disulfide" in goal_text or "二硫键" in goal_text:
+        chemistry = "disulfide"
+        scope = "complex_site_and_pose"
+    elif any(tok in goal_text for tok in ("macrocycle", "cyclic", "环肽", "大环")):
+        chemistry = "head_to_tail_amide"
+        scope = "complex_site_and_pose"
+    elif any(tok in goal_text for tok in ("binder", "protein", "蛋白", "结合体", "scaffold", "motif")):
+        chemistry = "linear"
+        scope = "globular_protein_binder"
+    else:
+        chemistry = "head_to_tail_amide" if (ts_row or ec_row) else "general"
+        scope = "complex_site_and_pose" if (ts_row or ec_row) else "general_research"
+
+    # Collect actually used capability versions in this run (0 disk reads)
+    ops: dict[str, str] = {"gx_struct_math": _sm.OPERATOR_VERSION if _sm else "gx_struct_math/1.0.0"}
+    try:
+        for cid, cver in conn.execute(
+            "SELECT DISTINCT capability_id, capability_version FROM jobs WHERE run_id=? AND status='SUCCEEDED' ORDER BY rowid ASC",
+            (run_id,),
+        ).fetchall():
+            if cid and cver:
+                ops[str(cid)] = f"{cid}@{cver}"
+    except sqlite3.Error:
+        pass
+
+    return create_pointer_charter(
+        conn,
+        run_id,
+        target_spec_ref=str(ts_row[0]) if ts_row else None,
+        target_spec_sha256=str(ts_row[1]) if ts_row else None,
+        evaluation_criteria_ref=str(ec_row[0]) if ec_row else None,
+        evaluation_criteria_sha256=str(ec_row[1]) if ec_row else None,
+        chemistry=chemistry,
+        fixed_receptor=(chemistry in ("head_to_tail_amide", "disulfide", "linear")),
+        applicable_scope=scope,
+        operator_versions=ops,
+    )
 
 
 def _connect_archive(db_path: str | Path, *, create: bool = True) -> sqlite3.Connection | None:
@@ -345,18 +434,35 @@ def archive_on_closeout(
     conn: sqlite3.Connection,
     run_id: str,
     *,
-    site_archive_path: str | Path,
+    site_archive_path: str | Path | None = None,
     evidence_table: Mapping[str, Any] | None = None,
+    auto_synthesize: bool = True,
 ) -> dict[str, Any] | None:
-    """0-token programmatic auto-archival on first-run closeout.
+    """0-token programmatic auto-archival on closeout with graceful degradation & idempotent backfill.
 
     Records charter config, operator versions, applicability scope, and positive/negative hit counts
     into `site_charters.db` with `promotion_status='archived_candidate'` (NEVER auto-promoted to
     domain default without cross-run attribution proof).
+
+    If `site_archive_path` is temporarily unavailable, records a deferred status event (`wait_ms=0`,
+    does not block closeout) so `backfill_archived_charters_from_closeout` can idempotently replay it.
     """
     charter = get_charter(conn, run_id)
+    if charter is None and auto_synthesize:
+        charter = _synthesize_charter_from_run_metadata(conn, run_id)
     if charter is None:
         return None
+
+    resolved_path = Path(site_archive_path) if site_archive_path else default_site_archive_path(conn)
+    if resolved_path is None:
+        return {
+            "status": "DEFERRED_NO_ARCHIVE_PATH",
+            "archived": False,
+            "charter_id": charter["charter_id"],
+            "source_run_id": run_id,
+            "wait_ms": 0,
+            "tokens_used": 0,
+        }
 
     pos_hits = 0
     neg_hits = 0
@@ -372,9 +478,44 @@ def archive_on_closeout(
     archive_id = "arch_" + ids.sha256_of_obj([charter["charter_id"], run_id])[:24]
     now = clock.now_iso()
     slots = charter["slots"]
-    site_conn = _connect_archive(site_archive_path, create=True)
+    site_conn = _connect_archive(resolved_path, create=True)
     if site_conn is None:
-        return None
+        # Cross-run index temporarily unavailable: record deferred status, NEVER block closeout!
+        try:
+            def _defer(tx: sqlite3.Connection) -> None:
+                store.append_event(
+                    tx,
+                    run_id=run_id,
+                    kind="v63.charter.archive_deferred",
+                    actor="gx:design_charter",
+                    subject_kind="design_charter",
+                    subject_id=charter["charter_id"],
+                    payload={
+                        "archive_id": archive_id,
+                        "charter_id": charter["charter_id"],
+                        "site_archive_path": str(resolved_path),
+                        "reason": "site_archive_unavailable",
+                        "wait_ms": 0,
+                        "tokens_used": 0,
+                    },
+                )
+            if conn.in_transaction:
+                _defer(conn)
+            else:
+                with store.transaction(conn, transaction_owner="DesignCharter", operation="defer_archive", run_id=run_id) as tx:
+                    _defer(tx)
+        except Exception:
+            pass
+        return {
+            "status": "DEFERRED_ARCHIVE_UNAVAILABLE",
+            "archived": False,
+            "archive_id": archive_id,
+            "charter_id": charter["charter_id"],
+            "source_run_id": run_id,
+            "site_archive_path": str(resolved_path),
+            "wait_ms": 0,
+            "tokens_used": 0,
+        }
     with closing(site_conn):
         with site_conn:
             site_conn.execute(
@@ -418,12 +559,16 @@ def archive_on_closeout(
             _mark(tx)
 
     return {
+        "status": "ARCHIVED",
+        "archived": True,
         "archive_id": archive_id,
         "charter_id": charter["charter_id"],
         "source_run_id": run_id,
+        "site_archive_path": str(resolved_path),
         "promotion_status": "archived_candidate",
         "auto_promoted_to_domain_default": False,
         "tokens_used": 0,
+        "wait_ms": 0,
         "positive_hit_count": pos_hits,
         "negative_hit_count": neg_hits,
         "operator_versions": slots["operator_versions"],
@@ -431,16 +576,48 @@ def archive_on_closeout(
     }
 
 
+def backfill_archived_charters_from_closeout(
+    conn: sqlite3.Connection,
+    run_id: str,
+    *,
+    site_archive_path: str | Path | None = None,
+    evidence_table: Mapping[str, Any] | None = None,
+) -> dict[str, Any] | None:
+    """Idempotently backfill a closed run's DesignCharter into `site_charters.db` from its closeout event."""
+    close_ev = conn.execute(
+        """SELECT event_id FROM events
+           WHERE run_id=? AND kind IN ('v6.run.closed', 'v6.run.close_requested', 'v6.decision.committed', 'v63.charter.archive_deferred')
+           ORDER BY event_id DESC LIMIT 1""",
+        (run_id,),
+    ).fetchone()
+    if close_ev is None and get_charter(conn, run_id) is None:
+        return None
+    res = archive_on_closeout(
+        conn,
+        run_id,
+        site_archive_path=site_archive_path,
+        evidence_table=evidence_table,
+        auto_synthesize=True,
+    )
+    if isinstance(res, dict):
+        res["backfilled_from_event_id"] = int(close_ev[0]) if close_ev else None
+    return res
+
+
 def retrieve_archived_charters(
-    site_archive_path: str | Path,
+    site_archive_path: str | Path | None,
     *,
     chemistry: str | None = None,
     fixed_receptor: bool | None = None,
     applicable_scope: str | None = None,
     preset_id: str | None = None,
     include_candidates: bool = True,
+    exclude_run_id: str | None = None,
+    limit: int | None = None,
 ) -> list[dict[str, Any]]:
-    """Retrieve matching archived charters for a subsequent run (0 tokens, read-only)."""
+    """Retrieve matching archived charters for a subsequent run (0 tokens, read-only, advisory only)."""
+    if site_archive_path is None:
+        return []
     site_conn = _connect_archive(site_archive_path, create=False)
     if site_conn is None:
         return []
@@ -453,6 +630,8 @@ def retrieve_archived_charters(
             statuses,
         ).fetchall()
         for r in rows:
+            if exclude_run_id and str(r["source_run_id"]) == str(exclude_run_id):
+                continue
             scope = json.loads(r["applicability_scope_json"])
             if preset_id is not None and r["preset_id"] != preset_id:
                 continue
@@ -469,6 +648,8 @@ def retrieve_archived_charters(
                 "preset_id": r["preset_id"],
                 "promotion_status": r["promotion_status"],
                 "is_domain_default": r["promotion_status"] == "domain_default",
+                "advisory_only": True,
+                "governs_current_run": False,
                 "charter_config": json.loads(r["charter_config_json"]),
                 "operator_versions": json.loads(r["operator_versions_json"]),
                 "applicability_scope": scope,
@@ -477,6 +658,8 @@ def retrieve_archived_charters(
                 "tokens_used": int(r["tokens_used"]),
                 "archived_at": r["archived_at"],
             })
+            if limit is not None and len(out) >= int(limit):
+                break
     return out
 
 

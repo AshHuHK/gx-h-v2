@@ -334,6 +334,26 @@ def deliver(conn, brief, limit):
 
     if brief.get("capability_summary") and limit >= 16384:
         _pack_capability_summary()
+    if brief.get("archived_charter_references"):
+        compact_charters = [
+            {
+                "archive_id": c.get("archive_id"),
+                "charter_id": c.get("charter_id"),
+                "source_run_id": c.get("source_run_id"),
+                "preset_id": c.get("preset_id"),
+                "promotion_status": c.get("promotion_status"),
+                "advisory_only": True,
+                "governs_current_run": False,
+                "operator_versions": c.get("operator_versions"),
+                "applicability_scope": c.get("applicability_scope"),
+            }
+            for c in brief["archived_charter_references"][:3]
+            if isinstance(c, dict)
+        ]
+        if compact_charters:
+            packet["archived_charter_references"] = compact_charters
+            if _size(packet) > room:
+                packet.pop("archived_charter_references", None)
     if survey := brief.get("catalog_discovery"):
         preview = packet["catalog_discovery"]
         # Keep the current PI condition and a representative input/output on the first page.

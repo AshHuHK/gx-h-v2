@@ -2127,20 +2127,9 @@ class JobService:
                                       "bytes": artifact.bytes, "validated": False})
 
                 sci_receipt_meta = None
+                sci_art = None
                 if prepared_sci_receipt is not None and sci_receipt_doc is not None and row["run_id"]:
                     sci_art = self.artifacts.install_prepared(prepared_sci_receipt)
-                    from ..p0 import consumption_gate
-                    cap_ver = str(intent.get("capability_version") or f"{row['capability_id']}@{row['capability_version']}")
-                    consumption_gate.record_receipt_and_eligibility(
-                        txn,
-                        run_id=row["run_id"],
-                        job_id=job_id,
-                        capability=cap_ver,
-                        receipt_artifact_ref=sci_art.artifact_ref,
-                        receipt_sha256=sci_art.sha256,
-                        receipt_doc=sci_receipt_doc,
-                        published_by_name=published_by_name,
-                    )
                     sci_receipt_meta = {
                         "artifact_ref": sci_art.artifact_ref,
                         "sha256": sci_art.sha256,
@@ -2188,6 +2177,25 @@ class JobService:
                              "outputs": [item["artifact_ref"] for item in published],
                              "measured": measured},
                 )
+                if sci_art is not None and sci_receipt_doc is not None and row["run_id"]:
+                    from ..p0 import consumption_gate
+                    cap_ver = str(intent.get("capability_version") or f"{row['capability_id']}@{row['capability_version']}")
+                    ev_row = txn.execute(
+                        "SELECT MAX(event_id) FROM events WHERE run_id=? AND subject_id=? AND kind='job.transition'",
+                        (row["run_id"], job_id),
+                    ).fetchone()
+                    settle_ev_id = int(ev_row[0]) if ev_row and ev_row[0] is not None else None
+                    consumption_gate.record_receipt_and_eligibility(
+                        txn,
+                        run_id=row["run_id"],
+                        job_id=job_id,
+                        capability=cap_ver,
+                        receipt_artifact_ref=sci_art.artifact_ref,
+                        receipt_sha256=sci_art.sha256,
+                        receipt_doc=sci_receipt_doc,
+                        published_by_name=published_by_name,
+                        settlement_event_id=settle_ev_id,
+                    )
                 if row["reservation_ref"]:
                     try:
                         if never_started:

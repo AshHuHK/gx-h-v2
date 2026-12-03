@@ -311,28 +311,47 @@ def _merge_eligibility_group(rows: Sequence[Mapping[str, Any]]) -> dict[str, Any
     if native_empty and len(native_empty) == len(ordered):
         return dict(native_empty[-1])
 
+    unassessed_rows = [r for r in ordered if r.get("eligibility_status") == "INELIGIBLE_UNASSESSED"]
+    had_unassessed = bool(unassessed_rows)
     unassessed_receipt_shas = {
         str(r.get("receipt_sha256") or "")
-        for r in ordered
-        if r.get("eligibility_status") == "INELIGIBLE_UNASSESSED" and r.get("receipt_sha256")
+        for r in unassessed_rows
+        if r.get("receipt_sha256")
     }
-    had_unassessed = any(r.get("eligibility_status") == "INELIGIBLE_UNASSESSED" for r in ordered)
+    had_unassessed_receipt_ref = any(bool(r.get("receipt_artifact_ref")) for r in unassessed_rows)
 
+    def _parse_dim_list(raw: Any) -> list[str]:
+        try:
+            vals = json.loads(raw) if isinstance(raw, str) else list(raw or ())
+            return [str(v) for v in vals if v]
+        except Exception:
+            return []
+
+    required_missing_dims: set[str] = set()
+    for u in unassessed_rows:
+        required_missing_dims.update(_parse_dim_list(u.get("missing_dimensions_json")))
+
+    new_verified_dims: set[str] = set()
     latest_grant: dict[str, Any] | None = None
     for r in ordered:
+        r_sha = str(r.get("receipt_sha256") or "")
+        r_miss = _parse_dim_list(r.get("missing_dimensions_json"))
+        r_ver = _parse_dim_list(r.get("verified_dimensions_json"))
+        if r_sha and r_sha not in unassessed_receipt_shas:
+            if not had_unassessed_receipt_ref or bool(r.get("receipt_artifact_ref")):
+                new_verified_dims.update(r_ver)
         st = r.get("eligibility_status")
         if st not in ELIGIBLE_STATUSES:
             continue
-        raw_miss = r.get("missing_dimensions_json")
-        try:
-            miss = json.loads(raw_miss) if isinstance(raw_miss, str) else list(raw_miss or ())
-        except Exception:
-            miss = []
-        if miss:
+        if r_miss:
             continue
-        r_sha = str(r.get("receipt_sha256") or "")
-        if had_unassessed and (not r_sha or r_sha in unassessed_receipt_shas):
-            continue
+        if had_unassessed:
+            if not r_sha or r_sha in unassessed_receipt_shas:
+                continue
+            if had_unassessed_receipt_ref and not r.get("receipt_artifact_ref"):
+                continue
+            if required_missing_dims and not required_missing_dims.issubset(new_verified_dims):
+                continue
         latest_grant = dict(r)
         latest_grant["history_count"] = len(ordered)
         if had_unassessed:
@@ -371,7 +390,7 @@ def record_receipt_and_eligibility(
         except sqlite3.Error:
             settlement_event_id = 0
     layer1 = receipt_doc.get("layer1_frozen_intent") or {}
-    default_criteria_sha = str(layer1.get("evaluation_criteria_sha256") or "")
+    default_criteria_sha = str(layer1.get("evaluation_criteria_sha256") or receipt_doc.get("criteria_sha256") or "")
     layer3 = receipt_doc.get("layer3_coordinate_recomputation") or {}
     schema_val = receipt_doc.get("schema_validation") or {}
     summary = {
@@ -490,6 +509,8 @@ def record_receipt_and_eligibility(
             (run_id, member_id, struct_sha, criteria_sha, purpose),
         ).fetchall()
         merged = _merge_eligibility_group([dict(r) for r in group_rows])
+        merged_status = str(merged["eligibility_status"])
+        legacy_status = "INELIGIBLE_REJECTED" if merged_status == NATIVE_EMPTY_STATUS else merged_status
 
         tx.execute(
             """
@@ -543,7 +564,7 @@ def record_receipt_and_eligibility(
                 art_ref or merged.get("artifact_ref"),
                 out_name or merged.get("output_name"),
                 cohort_ref or merged.get("cohort_artifact_ref"),
-                str(merged["eligibility_status"]),
+                legacy_status,
                 str(merged["reason"]),
                 merged.get("receipt_artifact_ref"),
                 merged.get("receipt_sha256"),

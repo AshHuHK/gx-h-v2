@@ -361,6 +361,9 @@ CREATE TABLE IF NOT EXISTS rsi_outcomes (
     recovery_rounds INTEGER NOT NULL DEFAULT 0,
     legitimate_input_false_blocks INTEGER,
     legitimate_input_false_blocks_status TEXT NOT NULL DEFAULT 'UNKNOWN',
+    technical_execution_succeeded INTEGER,
+    scientific_acceptance_applicable INTEGER NOT NULL DEFAULT 1,
+    scientific_acceptance_status TEXT NOT NULL DEFAULT 'UNKNOWN',
     final_artifact_accepted INTEGER,
     scientific_rejection_detected INTEGER NOT NULL DEFAULT 0,
     linked_event_ids_json TEXT NOT NULL DEFAULT '[]',
@@ -371,7 +374,7 @@ CREATE TABLE IF NOT EXISTS rsi_outcomes (
 
 
 def _ensure_site_schema_upgrades(conn: sqlite3.Connection) -> None:
-    """Idempotently add Phase 1B attribution columns to existing site_rsi.db tables."""
+    """Idempotently upgrade legacy `site_rsi.db` schemas including SQLite table rebuild for NOT NULL removal."""
     exp_cols = {r[1] for r in conn.execute("PRAGMA table_info(rsi_exposures)").fetchall()}
     for col, ddl in (
         ("node_ref", "TEXT"),
@@ -381,10 +384,103 @@ def _ensure_site_schema_upgrades(conn: sqlite3.Connection) -> None:
     ):
         if col not in exp_cols:
             conn.execute(f"ALTER TABLE rsi_exposures ADD COLUMN {col} {ddl}")
-    out_cols = {r[1] for r in conn.execute("PRAGMA table_info(rsi_outcomes)").fetchall()}
+
+    out_info = {
+        str(r[1]): {"notnull": int(r[3] or 0), "type": str(r[2] or "")}
+        for r in conn.execute("PRAGMA table_info(rsi_outcomes)").fetchall()
+    }
+    needs_rebuild = (
+        out_info.get("legitimate_input_false_blocks", {}).get("notnull", 0) == 1
+        or out_info.get("final_artifact_accepted", {}).get("notnull", 0) == 1
+    )
+    if needs_rebuild:
+        fk_row = conn.execute("PRAGMA foreign_keys").fetchone()
+        fk_prev = int(fk_row[0]) if fk_row else 1
+        conn.execute("PRAGMA foreign_keys=OFF")
+        try:
+            with conn:
+                conn.execute("DROP TABLE IF EXISTS rsi_outcomes__v1c_rebuild")
+                conn.execute(
+                    """CREATE TABLE rsi_outcomes__v1c_rebuild (
+                        exposure_id TEXT PRIMARY KEY,
+                        experience_id TEXT NOT NULL,
+                        experience_version INTEGER NOT NULL,
+                        run_id TEXT NOT NULL,
+                        task_ref TEXT NOT NULL,
+                        node_ref TEXT,
+                        first_valid_dispatch_succeeded INTEGER,
+                        recovery_rounds INTEGER NOT NULL DEFAULT 0,
+                        legitimate_input_false_blocks INTEGER,
+                        legitimate_input_false_blocks_status TEXT NOT NULL DEFAULT 'UNKNOWN',
+                        technical_execution_succeeded INTEGER,
+                        scientific_acceptance_applicable INTEGER NOT NULL DEFAULT 1,
+                        scientific_acceptance_status TEXT NOT NULL DEFAULT 'UNKNOWN',
+                        final_artifact_accepted INTEGER,
+                        scientific_rejection_detected INTEGER NOT NULL DEFAULT 0,
+                        linked_event_ids_json TEXT NOT NULL DEFAULT '[]',
+                        recorded_at TEXT NOT NULL,
+                        FOREIGN KEY (exposure_id) REFERENCES rsi_exposures(exposure_id) ON DELETE CASCADE
+                    )"""
+                )
+                existing = set(out_info.keys())
+                sel_node = "node_ref" if "node_ref" in existing else "NULL"
+                sel_fb_st = (
+                    "legitimate_input_false_blocks_status"
+                    if "legitimate_input_false_blocks_status" in existing
+                    else "'UNKNOWN'"
+                )
+                sel_tech = (
+                    "technical_execution_succeeded"
+                    if "technical_execution_succeeded" in existing
+                    else "final_artifact_accepted"
+                )
+                sel_sci_app = (
+                    "scientific_acceptance_applicable"
+                    if "scientific_acceptance_applicable" in existing
+                    else "1"
+                )
+                sel_sci_st = (
+                    "scientific_acceptance_status"
+                    if "scientific_acceptance_status" in existing
+                    else "CASE WHEN final_artifact_accepted=1 THEN 'ACCEPTED' WHEN final_artifact_accepted=0 THEN 'REJECTED' ELSE 'UNKNOWN' END"
+                )
+                sel_sci_rej = (
+                    "scientific_rejection_detected"
+                    if "scientific_rejection_detected" in existing
+                    else "0"
+                )
+                conn.execute(
+                    f"""INSERT INTO rsi_outcomes__v1c_rebuild(
+                        exposure_id, experience_id, experience_version, run_id, task_ref, node_ref,
+                        first_valid_dispatch_succeeded, recovery_rounds,
+                        legitimate_input_false_blocks, legitimate_input_false_blocks_status,
+                        technical_execution_succeeded, scientific_acceptance_applicable,
+                        scientific_acceptance_status, final_artifact_accepted,
+                        scientific_rejection_detected, linked_event_ids_json, recorded_at
+                    ) SELECT
+                        exposure_id, experience_id, experience_version, run_id, task_ref, {sel_node},
+                        first_valid_dispatch_succeeded, recovery_rounds,
+                        legitimate_input_false_blocks, {sel_fb_st},
+                        {sel_tech}, {sel_sci_app}, {sel_sci_st}, final_artifact_accepted,
+                        {sel_sci_rej}, linked_event_ids_json, recorded_at
+                    FROM rsi_outcomes"""
+                )
+                conn.execute("DROP TABLE rsi_outcomes")
+                conn.execute("ALTER TABLE rsi_outcomes__v1c_rebuild RENAME TO rsi_outcomes")
+        finally:
+            conn.execute(f"PRAGMA foreign_keys={'ON' if fk_prev else 'OFF'}")
+        out_info = {
+            str(r[1]): {"notnull": int(r[3] or 0), "type": str(r[2] or "")}
+            for r in conn.execute("PRAGMA table_info(rsi_outcomes)").fetchall()
+        }
+
+    out_cols = set(out_info.keys())
     for col, ddl in (
         ("node_ref", "TEXT"),
         ("legitimate_input_false_blocks_status", "TEXT NOT NULL DEFAULT 'UNKNOWN'"),
+        ("technical_execution_succeeded", "INTEGER"),
+        ("scientific_acceptance_applicable", "INTEGER NOT NULL DEFAULT 1"),
+        ("scientific_acceptance_status", "TEXT NOT NULL DEFAULT 'UNKNOWN'"),
         ("scientific_rejection_detected", "INTEGER NOT NULL DEFAULT 0"),
     ):
         if col not in out_cols:
@@ -729,6 +825,68 @@ class SiteRsiStore:
                         })
         return {"hints": displayed, "exposures": exposures, "mode": mode}
 
+    def split_or_record_node_exposures(
+        self,
+        *,
+        run_id: str,
+        task_ref: str,
+        seat_scope: str,
+        nodes: list[Mapping[str, Any]],
+        input_conditions: Mapping[str, Any],
+        rollout_policy: Mapping[str, Any],
+        exposure_event_seq: int = 0,
+    ) -> list[dict[str, Any]]:
+        """Mint distinct per-node exposures for sibling nodes spawned from a task/catalog query.
+
+        When a single catalog query leads to N sibling nodes sharing the same capability,
+        replaces any unsplit `node_ref IS NULL` preview exposure for that `(run_id, task_ref,
+        experience_id, resolved_capability)` with N distinct `(node_ref, handoff_edge,
+        resolved_capability)` exposure records so sibling outcomes NEVER cross-credit.
+        """
+        if not nodes or not rollout_policy.get("enabled") or rollout_policy.get("mode") == "off":
+            return []
+        minted: list[dict[str, Any]] = []
+        minted_keys: set[tuple[str, str]] = set()
+        for item in nodes:
+            n_ref = str(item.get("node_ref") or "").strip()
+            cap = str(item.get("resolved_capability") or item.get("capability") or "").strip()
+            if not n_ref or not cap:
+                continue
+            edge = item.get("handoff_edge")
+            res = self.match_hints_for_seat(
+                run_id=run_id,
+                task_ref=task_ref,
+                seat_scope=seat_scope,
+                capability_version=cap,
+                resolved_capability=cap,
+                node_ref=n_ref,
+                handoff_edge=str(edge) if edge else None,
+                exposure_event_seq=int(exposure_event_seq or 0),
+                input_conditions=input_conditions,
+                rollout_policy=rollout_policy,
+            )
+            for exp in res.get("exposures") or ():
+                minted.append(exp)
+                minted_keys.add((str(exp["experience_id"]), str(exp["resolved_capability"])))
+
+        if minted_keys:
+            conn = _connect_site_db(self.db_path, create=False)
+            if conn is not None:
+                with closing(conn):
+                    with conn:
+                        for exp_id_key, res_cap in minted_keys:
+                            conn.execute(
+                                """DELETE FROM rsi_exposures
+                                   WHERE run_id=? AND experience_id=?
+                                     AND (resolved_capability=? OR capability_version=?)
+                                     AND node_ref IS NULL
+                                     AND NOT EXISTS (
+                                         SELECT 1 FROM rsi_outcomes o WHERE o.exposure_id=rsi_exposures.exposure_id
+                                     )""",
+                                (run_id, exp_id_key, res_cap, res_cap),
+                            )
+        return minted
+
     def record_outcome_from_run_events(
         self,
         *,
@@ -736,14 +894,19 @@ class SiteRsiStore:
         first_valid_dispatch_succeeded: bool,
         recovery_rounds: int,
         legitimate_input_false_blocks: int | None,
-        final_artifact_accepted: bool,
+        final_artifact_accepted: bool | None,
         linked_event_ids: list[int] | tuple[int, ...] = (),
         scientific_rejection_detected: bool = False,
+        technical_execution_succeeded: bool | None = None,
+        scientific_acceptance_applicable: bool = True,
+        scientific_acceptance_status: str | None = None,
     ) -> dict[str, Any]:
         """Automatically link post-use task outcome from run events (zero Lead rating).
 
-        `legitimate_input_false_blocks` is stored as NULL (`status='UNKNOWN'`) whenever no
-        legitimate-input control was observed — never silently hardcoded to `0`.
+        - Separates `technical_execution_succeeded` from `final_artifact_accepted`.
+        - `legitimate_input_false_blocks` is stored as SQL `NULL` (`status='UNKNOWN'`) whenever unobserved.
+        - `final_artifact_accepted` is stored as SQL `NULL` whenever `UNKNOWN` (missing receipt / `UNASSESSED`)
+          or `NOT_APPLICABLE` (non-scientific literature/text/archive nodes excluded from scientific denominator).
         """
         conn = _connect_site_db(self.db_path, create=False)
         if conn is None:
@@ -751,6 +914,27 @@ class SiteRsiStore:
         now = clock.now_iso()
         fb_val = int(legitimate_input_false_blocks) if legitimate_input_false_blocks is not None else None
         fb_status = "OBSERVED" if fb_val is not None else "UNKNOWN"
+        faa_val = (1 if final_artifact_accepted else 0) if final_artifact_accepted is not None else None
+        tech_val = (
+            (1 if technical_execution_succeeded else 0)
+            if technical_execution_succeeded is not None
+            else (1 if (final_artifact_accepted or first_valid_dispatch_succeeded) else 0)
+        )
+        sci_app = bool(scientific_acceptance_applicable)
+        if scientific_acceptance_status is None:
+            if not sci_app:
+                sci_status = "NOT_APPLICABLE"
+                faa_val = None
+            elif final_artifact_accepted is True:
+                sci_status = "ACCEPTED"
+            elif final_artifact_accepted is False:
+                sci_status = "CONTRADICTED" if scientific_rejection_detected else "REJECTED"
+            else:
+                sci_status = "UNKNOWN"
+        else:
+            sci_status = str(scientific_acceptance_status)
+            if not sci_app:
+                faa_val = None
         with closing(conn):
             row = conn.execute("SELECT * FROM rsi_exposures WHERE exposure_id=?", (exposure_id,)).fetchone()
             if row is None:
@@ -762,15 +946,19 @@ class SiteRsiStore:
                         exposure_id, experience_id, experience_version, run_id, task_ref, node_ref,
                         first_valid_dispatch_succeeded, recovery_rounds,
                         legitimate_input_false_blocks, legitimate_input_false_blocks_status,
-                        final_artifact_accepted, scientific_rejection_detected,
-                        linked_event_ids_json, recorded_at
-                    ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                        technical_execution_succeeded, scientific_acceptance_applicable,
+                        scientific_acceptance_status, final_artifact_accepted,
+                        scientific_rejection_detected, linked_event_ids_json, recorded_at
+                    ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
                     ON CONFLICT(exposure_id) DO UPDATE SET
                         node_ref=excluded.node_ref,
                         first_valid_dispatch_succeeded=excluded.first_valid_dispatch_succeeded,
                         recovery_rounds=excluded.recovery_rounds,
                         legitimate_input_false_blocks=excluded.legitimate_input_false_blocks,
                         legitimate_input_false_blocks_status=excluded.legitimate_input_false_blocks_status,
+                        technical_execution_succeeded=excluded.technical_execution_succeeded,
+                        scientific_acceptance_applicable=excluded.scientific_acceptance_applicable,
+                        scientific_acceptance_status=excluded.scientific_acceptance_status,
                         final_artifact_accepted=excluded.final_artifact_accepted,
                         scientific_rejection_detected=excluded.scientific_rejection_detected,
                         linked_event_ids_json=excluded.linked_event_ids_json,
@@ -786,7 +974,10 @@ class SiteRsiStore:
                         int(recovery_rounds),
                         fb_val,
                         fb_status,
-                        1 if final_artifact_accepted else 0,
+                        tech_val,
+                        1 if sci_app else 0,
+                        sci_status,
+                        faa_val,
                         1 if scientific_rejection_detected else 0,
                         ids.canonical_json(list(linked_event_ids)),
                         now,
@@ -803,9 +994,67 @@ class SiteRsiStore:
             "recovery_rounds": int(recovery_rounds),
             "legitimate_input_false_blocks": fb_val,
             "legitimate_input_false_blocks_status": fb_status,
-            "final_artifact_accepted": bool(final_artifact_accepted),
+            "technical_execution_succeeded": bool(tech_val),
+            "scientific_acceptance_applicable": sci_app,
+            "scientific_acceptance_status": sci_status,
+            "final_artifact_accepted": (bool(faa_val) if faa_val is not None else None),
             "scientific_rejection_detected": bool(scientific_rejection_detected),
             "linked_event_ids": list(linked_event_ids),
+        }
+
+    def summarize_experience_outcomes(
+        self,
+        *,
+        experience_id: str,
+        experience_version: int | None = None,
+    ) -> dict[str, Any]:
+        """Aggregate outcomes excluding `NOT_APPLICABLE` nodes from the scientific acceptance denominator."""
+        conn = _connect_site_db(self.db_path, create=False)
+        if conn is None:
+            return {
+                "total_outcomes": 0,
+                "scientific_denominator": 0,
+                "scientific_accepted": 0,
+                "scientific_rejected": 0,
+                "scientific_unknown": 0,
+                "non_scientific_excluded": 0,
+            }
+        with closing(conn):
+            if experience_version is not None:
+                rows = conn.execute(
+                    "SELECT * FROM rsi_outcomes WHERE experience_id=? AND experience_version=?",
+                    (experience_id, int(experience_version)),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    "SELECT * FROM rsi_outcomes WHERE experience_id=?",
+                    (experience_id,),
+                ).fetchall()
+        sci_denom = 0
+        sci_acc = 0
+        sci_rej = 0
+        sci_unk = 0
+        non_sci = 0
+        for r in rows:
+            app = bool(r["scientific_acceptance_applicable"]) if "scientific_acceptance_applicable" in r.keys() else True
+            if not app:
+                non_sci += 1
+                continue
+            sci_denom += 1
+            val = r["final_artifact_accepted"]
+            if val == 1:
+                sci_acc += 1
+            elif val == 0:
+                sci_rej += 1
+            else:
+                sci_unk += 1
+        return {
+            "total_outcomes": len(rows),
+            "scientific_denominator": sci_denom,
+            "scientific_accepted": sci_acc,
+            "scientific_rejected": sci_rej,
+            "scientific_unknown": sci_unk,
+            "non_scientific_excluded": non_sci,
         }
 
     @staticmethod
@@ -832,32 +1081,76 @@ class SiteRsiStore:
         return expanded
 
     @staticmethod
-    def _node_scientifically_accepted(
+    def _evaluate_node_scientific_acceptance(
         run_conn: sqlite3.Connection,
         run_id: str,
         *,
+        capability: str | None,
         job_id: str | None,
         result_ref: str | None,
-    ) -> tuple[bool, bool]:
-        """Return `(accepted, scientific_rejection_detected)` checking receipts and eligibility."""
-        if not result_ref:
-            return False, False
-        # 1. Check p0_sci_verification_receipts for job_id
+    ) -> dict[str, Any]:
+        """Separate technical completion from contract-governed scientific acceptance.
+
+        Returns dict:
+        - `applicable`: True for governed scientific capabilities; False for literature/text/archive nodes.
+        - `accepted`: True ONLY on affirmative passing same-object/purpose receipt;
+                      False on CONTRADICTED/REJECTED;
+                      None on missing receipt / UNASSESSED / NOT_APPLICABLE.
+        - `status`: 'ACCEPTED' | 'CONTRADICTED' | 'REJECTED' | 'UNKNOWN' | 'NOT_APPLICABLE'.
+        - `rejected`: True iff scientific contradiction/rejection was detected.
+        """
+        from . import consumption_gate, sci_verification
+
+        cap_str = str(capability or "").strip()
+        cap_id, _, cap_ver = cap_str.partition("@")
+
+        # Check contract-driven applicability first (0 manual forms!)
+        meta = consumption_gate.VERSIONED_PORT_METADATA.get(cap_str)
+        if meta is not None:
+            applicable = bool(meta.get("governed_structural"))
+        else:
+            applicable = bool(
+                cap_id
+                and sci_verification.should_run_scientific_verification(cap_str, None, (), {})
+            )
+
+        # Check if a sci-verification receipt row explicitly exists for this job
+        rec_row = None
         if job_id:
             try:
                 has_rec = run_conn.execute(
                     "SELECT 1 FROM sqlite_master WHERE type='table' AND name='p0_sci_verification_receipts'"
                 ).fetchone()
                 if has_rec:
-                    r = run_conn.execute(
-                        "SELECT overall_scientific_verdict FROM p0_sci_verification_receipts WHERE job_id=?",
-                        (job_id,),
+                    rec_row = run_conn.execute(
+                        "SELECT overall_scientific_verdict, schema_valid, summary_json "
+                        "FROM p0_sci_verification_receipts WHERE job_id=? AND run_id=?",
+                        (job_id, run_id),
                     ).fetchone()
-                    if r and str(r[0] or "").upper() in ("CONTRADICTED", "REJECTED"):
-                        return False, True
             except sqlite3.Error:
-                pass
-        # 2. Check p0_consumption_eligibility for result_ref / job_id
+                rec_row = None
+
+        if rec_row is not None:
+            applicable = True
+
+        if not applicable:
+            return {
+                "applicable": False,
+                "accepted": None,
+                "status": "NOT_APPLICABLE",
+                "rejected": False,
+            }
+
+        if not result_ref:
+            return {
+                "applicable": True,
+                "accepted": False if rec_row and str(rec_row[0] or "").upper() in ("CONTRADICTED", "REJECTED") else None,
+                "status": str(rec_row[0] or "UNKNOWN").upper() if rec_row else "UNKNOWN",
+                "rejected": bool(rec_row and str(rec_row[0] or "").upper() in ("CONTRADICTED", "REJECTED")),
+            }
+
+        # Check eligibility ledger (monotonic CONTRADICTED/REJECTED cannot be ignored)
+        elig_statuses: list[str] = []
         try:
             has_elig = run_conn.execute(
                 "SELECT 1 FROM sqlite_master WHERE type='table' AND name='p0_consumption_eligibility'"
@@ -865,18 +1158,51 @@ class SiteRsiStore:
             if has_elig:
                 erows = run_conn.execute(
                     "SELECT eligibility_status FROM p0_consumption_eligibility "
-                    "WHERE run_id=? AND downstream_purpose='general_downstream' AND (artifact_ref=? OR cohort_artifact_ref=? OR (? IS NOT NULL AND job_id=?))",
+                    "WHERE run_id=? AND (artifact_ref=? OR cohort_artifact_ref=? OR (? IS NOT NULL AND job_id=?))",
                     (run_id, result_ref, result_ref, job_id, job_id),
                 ).fetchall()
-                if erows:
-                    statuses = [str(x[0] or "") for x in erows]
-                    if not any(s == "ELIGIBLE" for s in statuses) and any(
-                        s in ("INELIGIBLE_CONTRADICTED", "INELIGIBLE_REJECTED") for s in statuses
-                    ):
-                        return False, True
+                elig_statuses = [str(x[0] or "").upper() for x in erows]
         except sqlite3.Error:
-            pass
-        return True, False
+            elig_statuses = []
+
+        has_elig_contra = any(s == "INELIGIBLE_CONTRADICTED" for s in elig_statuses)
+        has_elig_rej = any(s == "INELIGIBLE_REJECTED" for s in elig_statuses)
+        has_elig_pass = any(s == "ELIGIBLE" for s in elig_statuses)
+
+        if rec_row is not None:
+            verdict = str(rec_row[0] or "").upper()
+            schema_ok = int(rec_row[1] if rec_row[1] is not None else 1) != 0
+            if verdict in ("CONTRADICTED", "REJECTED", "FAIL", "FAILED") or not schema_ok:
+                st = "CONTRADICTED" if verdict == "CONTRADICTED" else "REJECTED"
+                return {"applicable": True, "accepted": False, "status": st, "rejected": True}
+            if has_elig_contra or (has_elig_rej and not has_elig_pass):
+                st = "CONTRADICTED" if has_elig_contra else "REJECTED"
+                return {"applicable": True, "accepted": False, "status": st, "rejected": True}
+            if verdict in ("VERIFIED", "PASS", "PASSED", "ELIGIBLE"):
+                return {"applicable": True, "accepted": True, "status": "ACCEPTED", "rejected": False}
+            return {"applicable": True, "accepted": None, "status": "UNKNOWN", "rejected": False}
+
+        # No receipt recorded for this scientific node!
+        if has_elig_contra or (has_elig_rej and not has_elig_pass):
+            st = "CONTRADICTED" if has_elig_contra else "REJECTED"
+            return {"applicable": True, "accepted": False, "status": st, "rejected": True}
+        # Missing receipt for a scientific node -> UNKNOWN (`None`), NEVER credit as accepted!
+        return {"applicable": True, "accepted": None, "status": "UNKNOWN", "rejected": False}
+
+    @staticmethod
+    def _node_scientifically_accepted(
+        run_conn: sqlite3.Connection,
+        run_id: str,
+        *,
+        job_id: str | None,
+        result_ref: str | None,
+        capability: str | None = None,
+    ) -> tuple[bool | None, bool]:
+        """Backward-compatible wrapper returning `(accepted_or_none, scientific_rejection_detected)`."""
+        res = SiteRsiStore._evaluate_node_scientific_acceptance(
+            run_conn, run_id, capability=capability, job_id=job_id, result_ref=result_ref
+        )
+        return res["accepted"], res["rejected"]
 
     def reconcile_outcomes_from_run_db(self, run_conn: sqlite3.Connection, run_id: str) -> list[dict[str, Any]]:
         """Passively derive isolated post-use outcomes per exposure from post-exposure events only.
@@ -970,27 +1296,71 @@ class SiteRsiStore:
 
             first_row = ev_rows[0]
             first_exec_ok = first_row["new_state"] in ("SUCCEEDED", "REUSED")
-            first_sci_ok, first_sci_rej = (
-                self._node_scientifically_accepted(
-                    run_conn, run_id, job_id=first_row["job_id"], result_ref=first_row["result_ref"]
+            first_eval = (
+                self._evaluate_node_scientific_acceptance(
+                    run_conn,
+                    run_id,
+                    capability=res_cap,
+                    job_id=first_row["job_id"],
+                    result_ref=first_row["result_ref"],
                 )
                 if first_exec_ok
-                else (False, False)
+                else {"applicable": True, "accepted": False, "status": "FAILED", "rejected": False}
             )
-            first_ok = bool(first_exec_ok and first_sci_ok)
+            if first_exec_ok and not first_eval["applicable"]:
+                first_ok = True
+            else:
+                first_ok = bool(first_exec_ok and first_eval["accepted"] is True)
 
             failed_count = sum(1 for r in ev_rows if r["new_state"] == "FAILED")
+            any_exec_ok = any(r["new_state"] in ("SUCCEEDED", "REUSED") for r in ev_rows)
+            any_sci_applicable = False
             any_accepted = False
-            any_sci_rejected = first_sci_rej
+            any_sci_rejected = bool(first_eval["rejected"])
+            any_sci_unknown = False
             for r in ev_rows:
-                if r["new_state"] in ("SUCCEEDED", "REUSED") and r["result_ref"]:
-                    ok_s, rej_s = self._node_scientifically_accepted(
-                        run_conn, run_id, job_id=r["job_id"], result_ref=r["result_ref"]
+                if r["new_state"] in ("SUCCEEDED", "REUSED"):
+                    ev_s = self._evaluate_node_scientific_acceptance(
+                        run_conn,
+                        run_id,
+                        capability=res_cap,
+                        job_id=r["job_id"],
+                        result_ref=r["result_ref"],
                     )
-                    if rej_s:
-                        any_sci_rejected = True
-                    if ok_s:
-                        any_accepted = True
+                    if ev_s["applicable"]:
+                        any_sci_applicable = True
+                        if ev_s["rejected"]:
+                            any_sci_rejected = True
+                        if ev_s["accepted"] is True:
+                            any_accepted = True
+                        elif ev_s["accepted"] is None:
+                            any_sci_unknown = True
+
+            if not any_exec_ok:
+                # Never succeeded technically
+                final_acc: bool | None = False if any_sci_applicable else None
+                sci_app_flag = True
+                sci_status_out = "REJECTED" if any_sci_rejected else "UNKNOWN"
+            elif not any_sci_applicable:
+                final_acc = None
+                sci_app_flag = False
+                sci_status_out = "NOT_APPLICABLE"
+            elif any_accepted:
+                final_acc = True
+                sci_app_flag = True
+                sci_status_out = "ACCEPTED"
+            elif any_sci_rejected:
+                final_acc = False
+                sci_app_flag = True
+                sci_status_out = "CONTRADICTED"
+            elif any_sci_unknown:
+                final_acc = None
+                sci_app_flag = True
+                sci_status_out = "UNKNOWN"
+            else:
+                final_acc = None
+                sci_app_flag = True
+                sci_status_out = "UNKNOWN"
 
             # Check if an explicit legitimate-control false-block observation exists in run events;
             # NEVER hardcode 0 when unobserved -> leave None (UNKNOWN)!
@@ -1019,7 +1389,10 @@ class SiteRsiStore:
                 first_valid_dispatch_succeeded=first_ok,
                 recovery_rounds=failed_count,
                 legitimate_input_false_blocks=fb_observed,
-                final_artifact_accepted=any_accepted,
+                final_artifact_accepted=final_acc,
+                technical_execution_succeeded=any_exec_ok,
+                scientific_acceptance_applicable=sci_app_flag,
+                scientific_acceptance_status=sci_status_out,
                 scientific_rejection_detected=any_sci_rejected,
                 linked_event_ids=[int(r["event_id"]) for r in ev_rows],
             )

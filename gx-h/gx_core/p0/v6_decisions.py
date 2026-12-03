@@ -1440,7 +1440,7 @@ def commit(conn, plan):
         if closeout_evidence_record is not None:
             receipt["closeout_evidence_record"] = closeout_evidence_record
         if close_context is not None and plan.closeout_evidence_table is not None:
-            from . import evidence_audit_closeout
+            from . import design_charter, evidence_audit_closeout
             close_op = next(
                 (item["spec"] for item in plan.resolved_ops if item["spec"]["op"] == "close_run"),
                 {},
@@ -1454,9 +1454,26 @@ def commit(conn, plan):
                 draft_summary=str(close_op.get("reason") or decision.get("rationale") or ""),
                 draft_rationale=str(decision.get("rationale") or ""),
                 zh=bool(plan.closeout_presentation_zh),
+                site_charter_archive_path=design_charter.default_site_archive_path(conn),
             )
             receipt["closeout_audit"] = closeout_audit
             receipt["evidence_table_digest"] = plan.closeout_evidence_table["evidence_table_digest"]
+            if closeout_audit.get("charter_archived") is not None:
+                receipt["charter_archived"] = closeout_audit["charter_archived"]
+        elif close_context is not None:
+            # Even when evidence_table flag is off, auto-archive run's confirmed pointer charter with 0 tokens / 0 wait!
+            try:
+                from . import design_charter
+                archived = design_charter.archive_on_closeout(
+                    conn,
+                    run_id,
+                    site_archive_path=design_charter.default_site_archive_path(conn),
+                    evidence_table=None,
+                )
+                if archived is not None:
+                    receipt["charter_archived"] = archived
+            except Exception:
+                pass
         if plan.routing_receipts:
             from . import upgrade_flags
             if upgrade_flags.formal_version_routing(conn, run_id):

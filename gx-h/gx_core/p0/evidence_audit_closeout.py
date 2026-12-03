@@ -2320,17 +2320,18 @@ def consume_for_closeout(
         overclaim_detected=grounded["overclaim_detected"],
     )
     charter_archived = None
-    if site_charter_archive_path:
-        try:
-            from . import design_charter
+    try:
+        from . import design_charter
+        resolved_archive = site_charter_archive_path or design_charter.default_site_archive_path(conn)
+        if resolved_archive:
             charter_archived = design_charter.archive_on_closeout(
                 conn,
                 run_id,
-                site_archive_path=site_charter_archive_path,
+                site_archive_path=resolved_archive,
                 evidence_table=evidence_table,
             )
-        except Exception:
-            charter_archived = None
+    except Exception:
+        charter_archived = None
 
     return {
         "enabled": True,

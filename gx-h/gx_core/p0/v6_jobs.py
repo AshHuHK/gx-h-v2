@@ -208,17 +208,29 @@ def validate_node(conn, run_id, spec, *, node_ids=(), limits=None, pending_bindi
                 conn, run_id, capability, view, spec["inputs"], parameters, writable=False, module_binding=local
             )
             if isinstance(actual_bindings, dict) and actual_bindings:
-                # Preserve argv_template ordering first, followed by any extra bound keys
-                seen_r = set()
+                # Preserve argv_template ordering first, followed by any extra bound keys.
+                # Skip optional sentinel/placeholder aliases emitted by provider.bind when
+                # len(actual_bindings) > len(spec["inputs"]) and a later role duplicates a ref
+                # already accounted for by earlier roles (e.g. af3-msa-template-search@2 binding
+                # optional target_spec=refs[0] when caller only supplied [target.cif]).
+                caller_counts = Counter(spec["inputs"])
+                used_counts: Counter[str] = Counter()
+                is_padded_optional = len(actual_bindings) > len(spec["inputs"])
+                ordered_items: list[tuple[str, str]] = []
+                seen_r: set[str] = set()
                 for r in ordered_roles:
                     if r in actual_bindings:
-                        bound_roles.append(r)
-                        bound_refs.append(actual_bindings[r])
+                        ordered_items.append((r, actual_bindings[r]))
                         seen_r.add(r)
                 for r, ref in actual_bindings.items():
                     if r not in seen_r:
-                        bound_roles.append(r)
-                        bound_refs.append(ref)
+                        ordered_items.append((r, ref))
+                for r, ref in ordered_items:
+                    if is_padded_optional and used_counts[ref] >= caller_counts.get(ref, 0):
+                        continue
+                    bound_roles.append(r)
+                    bound_refs.append(ref)
+                    used_counts[ref] += 1
         except ScopeDenied as error:
             if error.details.get("reason") != "binding_needs_materialization":
                 raise

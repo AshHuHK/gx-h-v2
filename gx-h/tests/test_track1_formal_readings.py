@@ -318,6 +318,203 @@ class TestTrack1FormalReadings(unittest.TestCase):
         self.assertEqual(exc.exception.details["reason"], "endpoint_use_unspecified")
         self.assertEqual(exc.exception.details["source_refs"], [src_proc_unread])
 
+    def test_json_pointer_binds_own_container_never_crosses_sibling_arrays_track11_item4(self):
+        """Track 1.1 Item 4: /samples/0/score in a JSON containing both `candidates` and `samples`
+        MUST bind to Sample-B (samples[0]) and NEVER cross over to candidates[0] (Control-X)."""
+        conn, rid, assets = self._setup_db()
+        mixed_ref = assets.put(
+            run_id=rid,
+            kind="json_report",
+            media_type="application/json",
+            content=ids.canonical_json({
+                "candidates": [{"name": "Control-X", "score": 1.10}],
+                "samples": [{"sample_id": "Sample-B", "score": 2.80}],
+                "summary": {"mean_score": 1.95},
+            }),
+            origin="JOB_OUTPUT",
+            put_by="test",
+        ).artifact_ref
+
+        m_sample_b = "metric_" + "d" * 64
+        m_control_x = "metric_" + "e" * 64
+        m_summary = "metric_" + "f" * 64
+        metric_details = {
+            m_sample_b: {
+                "schema": "gx.verified_metric/1",
+                "metric_ref": m_sample_b,
+                "artifact_ref": mixed_ref,
+                "metric_id": "score",
+                "value": 2.80,
+                "display": "2.80",
+                "unit": "au",
+                "selectors": {"json_pointer": "/samples/0/score"},
+                "output_name": "mixed.json",
+            },
+            m_control_x: {
+                "schema": "gx.verified_metric/1",
+                "metric_ref": m_control_x,
+                "artifact_ref": mixed_ref,
+                "metric_id": "score",
+                "value": 1.10,
+                "display": "1.10",
+                "unit": "au",
+                "selectors": {"json_pointer": "/candidates/0/score"},
+                "output_name": "mixed.json",
+            },
+            m_summary: {
+                "schema": "gx.verified_metric/1",
+                "metric_ref": m_summary,
+                "artifact_ref": mixed_ref,
+                "metric_id": "mean_score",
+                "value": 1.95,
+                "display": "1.95",
+                "unit": "au",
+                "selectors": {"json_pointer": "/summary/mean_score"},
+                "output_name": "mixed.json",
+            },
+        }
+        aliases = {
+            f"{mixed_ref}#{'d' * 12}": m_sample_b,
+            f"{mixed_ref}#{'e' * 12}": m_control_x,
+            f"{mixed_ref}#{'f' * 12}": m_summary,
+        }
+        inventory = ({mixed_ref: {m_sample_b, m_control_x, m_summary}}, aliases)
+
+        # /samples/0/score MUST attribute strictly to Sample-B, NEVER Control-X!
+        formal_b = v623_endpoint_use.build_formal_readings(
+            conn, rid, {m_sample_b: {"source_ref": mixed_ref, "event_id": 7}}, metric_details, inventory
+        )
+        self.assertEqual(len(formal_b), 1)
+        self.assertEqual(formal_b[0]["object"], "Sample-B")
+        self.assertEqual(formal_b[0]["value"], 2.80)
+
+        # /candidates/0/score attributes strictly to Control-X!
+        formal_x = v623_endpoint_use.build_formal_readings(
+            conn, rid, {m_control_x: {"source_ref": mixed_ref, "event_id": 8}}, metric_details, inventory
+        )
+        self.assertEqual(formal_x[0]["object"], "Control-X")
+        self.assertEqual(formal_x[0]["value"], 1.10)
+
+        # /summary/mean_score has NO object identity -> stays None (never falls back to Control-X!)
+        formal_s = v623_endpoint_use.build_formal_readings(
+            conn, rid, {m_summary: {"source_ref": mixed_ref, "event_id": 9}}, metric_details, inventory
+        )
+        self.assertIsNone(formal_s[0]["object"])
+
+        # Attributing Sample-B's /samples/0/score row to Control-X MUST raise cross_candidate_metric_mismatch!
+        dec_misbind = {
+            "rationale": f"Control-X measured 2.80 ({mixed_ref}#{'d' * 12}).",
+            "evidence_refs": [mixed_ref],
+            "metric_refs": [m_sample_b],
+            "ops": [{"op": "close_run", "reason": f"Control-X scored 2.80 ({mixed_ref}#{'d' * 12}).", "claim_refs": [], "unresolved": []}],
+        }
+        with self.assertRaises(SchemaInvalid) as exc:
+            v623_endpoint_use.verify_cross_candidate_attribution(
+                conn, rid, dec_misbind, {m_sample_b: {"source_ref": mixed_ref, "event_id": 7}}, metric_details, inventory
+            )
+        self.assertEqual(exc.exception.details["reason"], "cross_candidate_metric_mismatch")
+        self.assertEqual(exc.exception.details["mismatches"][0]["row_objects"], ["Sample-B"])
+        self.assertEqual(exc.exception.details["mismatches"][0]["claimed_objects"], ["Control-X"])
+
+    def test_target_keyword_never_skips_achieved_overclaim_while_allowing_future_plan_track11_item4(self):
+        """Track 1.1 Item 4: '甲乙均达到目标值 1.36' MUST isolate unbacked 乙 instead of skipping on '目标',
+        while genuine future plan '甲实测 1.36，乙下轮目标是 3' continues to pass cleanly."""
+        conn, rid, assets = self._setup_db()
+        src_ref = assets.put(
+            run_id=rid,
+            kind="json_report",
+            media_type="application/json",
+            content=ids.canonical_json({
+                "samples": [
+                    {"sample_id": "甲", "score": 1.36},
+                    {"sample_id": "乙", "score": 2.80},
+                ]
+            }),
+            origin="JOB_OUTPUT",
+            put_by="test",
+        ).artifact_ref
+        m_a = "metric_" + "9" * 64
+        metric_details = {
+            m_a: {
+                "schema": "gx.verified_metric/1",
+                "metric_ref": m_a,
+                "artifact_ref": src_ref,
+                "metric_id": "score",
+                "value": 1.36,
+                "display": "1.36",
+                "unit": "au",
+                "selectors": {"json_pointer": "/samples/0/score"},
+                "output_name": "res.json",
+            }
+        }
+        inventory = ({src_ref: {m_a}}, {f"{src_ref}#{'9' * 12}": m_a})
+        formal = v623_endpoint_use.build_formal_readings(
+            conn, rid, {m_a: {"source_ref": src_ref, "event_id": 11}}, metric_details, inventory
+        )
+        self.assertEqual(formal[0]["object"], "甲")
+
+        # 1) Counterexample: '甲乙均达到目标值 1.36' -> MUST detect overclaim on 乙!
+        for bad_prose in (
+            "甲乙均达到目标值 1.36",
+            "甲乙均达到目标值 3",
+            "甲、乙均已满足阈值 1.36",
+            "乙已达到目标值 1.36",
+        ):
+            audit = v623_endpoint_use.audit_formal_reading_endorsement(
+                conn, rid, texts=[bad_prose], formal_readings=formal,
+                metric_details=metric_details, by_source=inventory[0], zh=True,
+            )
+            self.assertTrue(audit["overclaim_detected"], msg=f"Should detect overclaim for: {bad_prose}")
+            self.assertEqual(audit["endorsed_objects"], ["甲"])
+            self.assertIn("乙", audit["unendorsed_narrative_objects"], msg=f"Should isolate 乙 for: {bad_prose}")
+
+        # 2) English counterexample: 'Both SampleA and SampleB reached the target value of 1.36'
+        src_en = assets.put(
+            run_id=rid,
+            kind="json_report",
+            media_type="application/json",
+            content=ids.canonical_json({"samples": [{"sample_id": "SampleA", "score": 1.36}]}),
+            origin="JOB_OUTPUT",
+            put_by="test",
+        ).artifact_ref
+        m_en = "metric_" + "8" * 64
+        md_en = {
+            m_en: {
+                "schema": "gx.verified_metric/1",
+                "metric_ref": m_en,
+                "artifact_ref": src_en,
+                "metric_id": "score",
+                "value": 1.36,
+                "display": "1.36",
+                "unit": "au",
+                "selectors": {"json_pointer": "/samples/0/score"},
+                "output_name": "en.json",
+            }
+        }
+        formal_en = v623_endpoint_use.build_formal_readings(
+            conn, rid, {m_en: {"source_ref": src_en, "event_id": 12}}, md_en, ({src_en: {m_en}}, {})
+        )
+        audit_en = v623_endpoint_use.audit_formal_reading_endorsement(
+            conn, rid,
+            texts=["Both SampleA and SampleB reached the target value of 1.36."],
+            formal_readings=formal_en, metric_details=md_en, by_source={src_en: {m_en}}, zh=False,
+        )
+        self.assertTrue(audit_en["overclaim_detected"])
+        self.assertIn("SampleB", audit_en["unendorsed_narrative_objects"])
+
+        # 3) Genuine forward plans MUST continue to pass without overclaim!
+        for ok_prose in (
+            "甲实测 1.36，乙下轮目标是 3",
+            "甲实测 1.36，乙的目标是 3，建议后续补充测定。",
+            "甲实测 1.36，如果乙下轮实测达到 3，再纳入候选。",
+        ):
+            audit_ok = v623_endpoint_use.audit_formal_reading_endorsement(
+                conn, rid, texts=[ok_prose], formal_readings=formal,
+                metric_details=metric_details, by_source=inventory[0], zh=True,
+            )
+            self.assertFalse(audit_ok["overclaim_detected"], msg=f"Should allow genuine plan: {ok_prose}")
+            self.assertEqual(audit_ok["unendorsed_narrative_objects"], [])
+
 
 if __name__ == "__main__":
     unittest.main()

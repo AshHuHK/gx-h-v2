@@ -73,8 +73,31 @@ _QUANT_VALUE_RE = re.compile(
 )
 _PROSPECTIVE_OR_EXPLORATORY_RE = re.compile(
     r"(?:"
-    r"下轮|下一轮|后续|目标|计划|拟定?|预期|假设|猜想|建议|探索|待测|待验|待复核|期望|有望|预计|若|如果|阈值|标准|参考值|希望"
-    r"|\b(?:next\s+round|next\s+step|target|goal|plan|planned|planning|hypothes\w*|expect\w*|recommend\w*|explorat\w*|follow[- ]?up|aim\w*|propos\w*|project\w*|cutoff|threshold|should|would|could|if|will\s+(?:aim|test|target|reach|evaluate|measure))\b"
+    r"下轮|下一轮|后续|未来|计划|拟定?|拟于|假设|猜想|建议|探索|待测|待验|待复核|期望|有望|预计|希望|准备"
+    r"|\b(?:next\s+round|next\s+step|plan(?:ned|ning)?|hypothes\w*|recommend\w*|explorat\w*|follow[- ]?up|propos\w*|should|would|could|will\s+(?:aim|test|target|reach|evaluate|measure|try))\b"
+    r")",
+    re.IGNORECASE,
+)
+_GOAL_SETTING_PREDICATE_RE = re.compile(
+    r"(?:"
+    r"(?:下轮|下一轮|后续|未来)?(?:目标|期望值|预期值|设定目标|目标值)\s*(?:为|是|定为|设为|[:=：])"
+    r"|\b(?:target|goal|aim)(?:\s+(?:value|score))?(?:\s+for\s+[\w-]+)?\s*(?:is|are|set\s+to|[:=])\s*"
+    r")",
+    re.IGNORECASE,
+)
+_CONDITIONAL_PROSPECTIVE_RE = re.compile(
+    r"(?:"
+    r"(?:^|[，,；;\s])(?:如果|若|倘若|假如|一旦).{0,24}(?:下轮|下一轮|后续|未来|将|能|可|再)"
+    r"|\b(?:if|assuming|suppose)\b.{0,32}\b(?:next\s+round|will|would|could|can)\b"
+    r")",
+    re.IGNORECASE,
+)
+_ACTUALIZED_CLAIM_RE = re.compile(
+    r"(?:"
+    r"实测|测得|测出|已测|已达|达到|达标|达成|满足|符合|实现|取得|获得|超过"
+    r"|(?:均|都|同|皆)(?:已)?(?:为|是|达|达到|达成|满足|符合|超过|测得|实测为?|实现|获得|取得|等于|=)"
+    r"|\b(?:measured|achieved|reached|attained|obtained|scored|yielded|met|exceeded|passed|satisfied)\b"
+    r"|\b(?:both|all|each)\b.{0,24}\b(?:are|is|were|was|measured|achieved|scored|reached|met|exceeded|satisfied|attained|obtained|equal|equals|have|show|yielded)\b"
     r")",
     re.IGNORECASE,
 )
@@ -84,18 +107,19 @@ _COMPARISON_OP_RE = re.compile(
     re.IGNORECASE,
 )
 _JOINT_EQUATING_ZH_RE = re.compile(
-    r"(?:均|都|同|皆)(?:为|是|达|达到|测得|实测为?|实现|获得|等于|=)"
+    r"(?:均|都|同|皆)(?:已)?(?:为|是|达|达到|达成|满足|符合|超过|测得|实测为?|实现|获得|取得|等于|=)"
 )
 _JOINT_EQUATING_EN_RE = re.compile(
-    r"\b(?:both|all|each)\b.{0,24}\b(?:are|is|were|was|measured|achieved|scored|reached|equal|equals|have|show|yielded)\b",
+    r"\b(?:both|all|each)\b.{0,24}\b(?:are|is|were|was|measured|achieved|scored|reached|met|exceeded|satisfied|attained|obtained|equal|equals|have|show|yielded)\b",
     re.IGNORECASE,
 )
 _CJK_RE = re.compile(r"[\u3400-\u9fff]")
-_CAND_POINTER_RE = re.compile(
-    r"^/(?:candidates|entries|members|samples|specimens|objects|items|records|rows|subjects|variants)/(\d+)(?:/|$)"
-)
 _DIRECT_MEASURED_NUM_RE = re.compile(
-    r"(?:实测|测得|均为|都为|都是|同为|皆为|为|是|等于|=|:|：|\b(?:is|are|was|were|measured|achieved|scored|reached|equals?)\b)\s*[-]?\d+(?:\.\d+)?",
+    r"(?:"
+    r"(?:实测|测得|测出|均为|都为|都是|同为|皆为|为|是|等于|=|:|：|\b(?:is|are|was|were|measured|achieved|scored|reached|met|exceeded|attained|obtained|equals?)\b)\s*[-]?\d+(?:\.\d+)?"
+    r"|(?:已?达到|已?达成|已?满足|已?符合|已?超过|已?实现|已?取得|已?获得|实测|测得)\s*(?:了)?(?:目标值?|阈值|标准|参考值|预期值?)?\s*[-]?\d+(?:\.\d+)?"
+    r"|\b(?:measured|achieved|reached|met|exceeded|attained|obtained|scored)\s+(?:the\s+)?(?:target(?:\s+value)?|threshold|goal|cutoff)?\s*(?:of\s+)?[-]?\d+(?:\.\d+)?"
+    r")",
     re.IGNORECASE,
 )
 
@@ -246,6 +270,38 @@ def _entry_tokens(entry):
     return pairs
 
 
+def _resolve_json_pointer_ancestors(doc, pointer):
+    """Walk an RFC 6901 JSON Pointer inside `doc`, returning ancestor nodes from nearest container outward.
+
+    Strictly follows the pointer's own path (e.g. `/samples/0/score` -> `[doc['samples'][0], doc['samples'], doc]`),
+    so object attribution binds to `samples[0]` and NEVER crosses over to sibling arrays such as `candidates`.
+    """
+    if not isinstance(doc, (dict, list)) or not isinstance(pointer, str) or not pointer.startswith("/"):
+        return None
+    tokens = [
+        part.replace("~1", "/").replace("~0", "~")
+        for part in pointer.lstrip("/").split("/")
+    ]
+    if not tokens:
+        return None
+    chain = [doc]
+    cur = doc
+    for tok in tokens:
+        if isinstance(cur, dict) and tok in cur:
+            cur = cur[tok]
+            chain.append(cur)
+        elif isinstance(cur, list) and tok.isdigit():
+            idx = int(tok)
+            if 0 <= idx < len(cur):
+                cur = cur[idx]
+                chain.append(cur)
+            else:
+                return None
+        else:
+            return None
+    return list(reversed(chain))
+
+
 def _extract_subject_index(conn, run_id, metric_details, by_source, *, extra_artifact_refs=()):
     """Map visible metrics and sources to their unambiguous candidate/sample/specimen identities."""
     assets = ArtifactService(conn)
@@ -277,19 +333,20 @@ def _extract_subject_index(conn, run_id, metric_details, by_source, *, extra_art
         obj_labels.setdefault(primary, label)
 
     def _register_doc_containers(doc):
-        """Register all candidate/sample entries present in a container doc into the run object universe."""
+        """Register ALL candidate/sample lists present in a container doc into the run object universe."""
         if not isinstance(doc, dict):
-            return None
+            return {}
+        found_lists = {}
         for key in _CONTAINER_LIST_KEYS:
             val = doc.get(key)
             if isinstance(val, list) and val and all(isinstance(x, dict) for x in val):
+                found_lists[key] = val
                 for item in val:
                     pairs = _entry_tokens(item)
                     if pairs:
                         primary, label = pairs[0]
                         _register_obj(primary, label, [p[0] for p in pairs])
-                return val
-        return None
+        return found_lists
 
     for metric_ref, metric in (metric_details or {}).items():
         if not isinstance(metric, dict):
@@ -298,32 +355,67 @@ def _extract_subject_index(conn, run_id, metric_details, by_source, *, extra_art
         first_label = None
         art_ref = metric.get("artifact_ref")
         doc = _load_doc(art_ref) if art_ref else None
-        cands = _register_doc_containers(doc) if isinstance(doc, dict) else None
+        container_lists = _register_doc_containers(doc) if isinstance(doc, dict) else {}
 
-        # 1) Exact row pointer in selectors (distinguishes multiple samples inside the same source!).
+        # 1) Exact JSON Pointer parent container in selectors/metric (strictly binds to pointer's own path,
+        #    NEVER falling back across sibling arrays such as `samples` -> `candidates[0]`).
         selectors = metric.get("selectors") or {}
-        if cands and isinstance(selectors, dict):
-            selected_cands = None
-            for sel_val in selectors.values():
-                if isinstance(sel_val, str):
-                    m = _CAND_POINTER_RE.match(sel_val)
-                    if m:
-                        idx = int(m.group(1))
-                        if 0 <= idx < len(cands):
-                            selected_cands = [cands[idx]]
-                            break
-                elif isinstance(sel_val, int) and not isinstance(sel_val, bool):
-                    if 0 <= sel_val < len(cands):
-                        selected_cands = [cands[sel_val]]
-                        break
-            if selected_cands:
-                for cand in selected_cands:
-                    pairs = _entry_tokens(cand)
-                    if pairs:
-                        primary, label = pairs[0]
+        has_explicit_pointer = False
+        pointer_candidates = []
+        if isinstance(selectors, dict):
+            for pkey in ("json_pointer", "pointer", "path"):
+                pval = selectors.get(pkey)
+                if isinstance(pval, str) and pval.startswith("/"):
+                    pointer_candidates.append(pval)
+            for pval in selectors.values():
+                if isinstance(pval, str) and pval.startswith("/") and pval not in pointer_candidates:
+                    pointer_candidates.append(pval)
+        for pkey in ("json_pointer", "pointer"):
+            pval = metric.get(pkey)
+            if isinstance(pval, str) and pval.startswith("/") and pval not in pointer_candidates:
+                pointer_candidates.append(pval)
+
+        if pointer_candidates:
+            has_explicit_pointer = True
+            if isinstance(doc, dict):
+                for ptr in pointer_candidates:
+                    ancestors = _resolve_json_pointer_ancestors(doc, ptr)
+                    if not ancestors:
+                        continue
+                    # Walk from nearest container outward, checking non-root dict ancestors first.
+                    non_root = ancestors[:-1]
+                    matched_pairs = None
+                    for node in non_root:
+                        if isinstance(node, dict):
+                            pairs = _entry_tokens(node)
+                            if pairs:
+                                matched_pairs = pairs
+                                break
+                    # Only inspect root doc itself if it does NOT contain multiple sibling container lists.
+                    if not matched_pairs and len(container_lists) <= 1 and isinstance(doc, dict):
+                        root_pairs = _entry_tokens(doc)
+                        if root_pairs:
+                            matched_pairs = root_pairs
+                    if matched_pairs:
+                        primary, label = matched_pairs[0]
                         objs_for_metric.add(primary)
                         first_label = first_label or label
-                        _register_obj(primary, label, [p[0] for p in pairs])
+                        _register_obj(primary, label, [p[0] for p in matched_pairs])
+                        break
+
+        # Legacy bare integer index selector ONLY when the document has exactly one unambiguous container list.
+        if not objs_for_metric and not has_explicit_pointer and len(container_lists) == 1 and isinstance(selectors, dict):
+            only_list = next(iter(container_lists.values()))
+            for sel_val in selectors.values():
+                if isinstance(sel_val, int) and not isinstance(sel_val, bool):
+                    if 0 <= sel_val < len(only_list):
+                        pairs = _entry_tokens(only_list[sel_val])
+                        if pairs:
+                            primary, label = pairs[0]
+                            objs_for_metric.add(primary)
+                            first_label = first_label or label
+                            _register_obj(primary, label, [p[0] for p in pairs])
+                            break
 
         # 2) Explicit per-row scope/selector object identity (e.g. scope={"sample": "甲"}).
         if not objs_for_metric:
@@ -358,9 +450,10 @@ def _extract_subject_index(conn, run_id, metric_details, by_source, *, extra_art
                     _register_obj(tok, raw_val.strip(), [tok])
                     break
 
-        # 4) Container doc fallback ONLY when metric itself carried no row-level identity.
-        if not objs_for_metric and cands:
-            for cand in cands:
+        # 4) Container doc fallback ONLY when metric carried NO explicit JSON Pointer AND the doc has
+        #    exactly one container list (never crossing over sibling arrays such as candidates vs samples).
+        if not objs_for_metric and not has_explicit_pointer and len(container_lists) == 1:
+            for cand in next(iter(container_lists.values())):
                 pairs = _entry_tokens(cand)
                 if pairs:
                     primary, label = pairs[0]
@@ -452,8 +545,24 @@ def _clause_has_quantitative_claim(clause, selected_displays):
     return False
 
 
+def _has_actualized_claim(clause):
+    """True when a clause asserts an already-achieved/measured value (never exempted by '目标'/'target')."""
+    if not clause:
+        return False
+    if _CONDITIONAL_PROSPECTIVE_RE.search(clause):
+        return False
+    return bool(_ACTUALIZED_CLAIM_RE.search(clause))
+
+
 def _is_prospective_clause(clause):
-    return bool(clause and _PROSPECTIVE_OR_EXPLORATORY_RE.search(clause))
+    """True ONLY for genuine forward plans/hypotheses/goal-setting predicates — NEVER skips actualized claims."""
+    if not clause:
+        return False
+    if _CONDITIONAL_PROSPECTIVE_RE.search(clause):
+        return True
+    if _has_actualized_claim(clause):
+        return False
+    return bool(_PROSPECTIVE_OR_EXPLORATORY_RE.search(clause) or _GOAL_SETTING_PREDICATE_RE.search(clause))
 
 
 def _selected_display_tokens(selected, metric_details):
@@ -572,20 +681,20 @@ def _extract_joint_unbacked_cosubjects(clause, selected_objs, obj_labels):
             if not lbl or lbl not in clause:
                 continue
             esc = re.escape(lbl)
-            # Pattern 1: "<A>[、和与及,]?<B>(?:实测|测得|得分|评分|结果)?(?:均|都|同|皆)(?:为|是|达|测得|实现|获得|等于|=)"
+            # Pattern 1: "<A>[、和与及,]?<B>(?:实测|测得|得分|评分|结果)?(?:均|都|同|皆)(?:已)?(?:为|是|达|达到|达成|满足|...)"
             m1 = re.search(
                 rf"{esc}[、和与及,\s]{{0,2}}([\u3400-\u9fff]{{1,4}}|[A-Za-z][A-Za-z0-9_-]{{0,18}}?)"
-                rf"(?:实测|测得|得分|评分|结果|读数|数值)?(?:均|都|同|皆)(?:为|是|达|达到|测得|实测为?|实现|获得|等于|=)",
+                rf"(?:实测|测得|得分|评分|结果|读数|数值)?(?:均|都|同|皆)(?:已)?(?:为|是|达|达到|达成|满足|符合|超过|测得|实测为?|实现|获得|取得|等于|=)",
                 clause,
             )
             if m1:
                 other = m1.group(1).strip()
                 if other and other not in sel_labels and other.upper() not in _GENERIC_SUBJECT_TOKENS and other not in _GENERIC_SUBJECT_TOKENS:
                     found.append(other)
-            # Pattern 2: "<B>[、和与及,]?<A>(?:实测|...)?(?:均|都|同|皆)..."
+            # Pattern 2: "<B>[、和与及,]?<A>(?:实测|...)?(?:均|都|同|皆)(?:已)?..."
             m2 = re.search(
                 rf"(?:^|[，,；;\s])([\u3400-\u9fff]{{1,4}}|[A-Za-z][A-Za-z0-9_-]{{0,18}}?)[、和与及,\s]{{0,2}}{esc}"
-                rf"(?:实测|测得|得分|评分|结果|读数|数值)?(?:均|都|同|皆)(?:为|是|达|达到|测得|实测为?|实现|获得|等于|=)",
+                rf"(?:实测|测得|得分|评分|结果|读数|数值)?(?:均|都|同|皆)(?:已)?(?:为|是|达|达到|达成|满足|符合|超过|测得|实测为?|实现|获得|取得|等于|=)",
                 clause,
             )
             if m2:
@@ -885,7 +994,11 @@ def audit_formal_reading_endorsement(
                         # Check if unbacked object itself is directly paired with a measured number
                         for o in sorted(unbacked_in_clause):
                             lbl = obj_labels.get(o, o)
-                            if re.search(rf"{re.escape(lbl)}\s*(?:实测|测得|为|是|=|:|：)\s*[-]?\d", clause, re.IGNORECASE):
+                            if re.search(
+                                rf"{re.escape(lbl)}\s*(?:也|亦)?(?:已?达到|已?达成|已?满足|已?符合|已?实现|已?超过|实测|测得|为|是|=|:|：|\b(?:measured|achieved|reached|met|scored|attained|is|are|was|were)\b)\s*(?:了)?(?:目标值?|阈值|标准|参考值|(?:the\s+)?(?:target(?:\s+value)?|threshold))?\s*(?:of\s+)?[-]?\d",
+                                clause,
+                                re.IGNORECASE,
+                            ):
                                 unendorsed.append(lbl)
 
     unendorsed = list(dict.fromkeys(unendorsed))

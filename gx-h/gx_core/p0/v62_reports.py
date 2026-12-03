@@ -885,7 +885,7 @@ def _preview(bundle, index, limit):
     from . import v623_endpoints as endpoints
     automatic = bundle.get("schema") == endpoints.REPORT
     if automatic:
-        rows = endpoints.compact_rows(bundle["verified_metrics"])
+        rows = endpoints.compact_rows(bundle["verified_metrics"], source_ref=index["report_ref"])
         preferred = set(index.get("comparison_endpoint_keys", ()))
         rows.sort(key=lambda r: r["key"] not in preferred)
         full.update(endpoint_total=len(rows), endpoint_rows=rows, pending_endpoints=False)

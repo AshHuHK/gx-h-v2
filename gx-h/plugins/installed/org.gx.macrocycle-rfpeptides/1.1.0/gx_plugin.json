@@ -1,0 +1,30 @@
+{
+  "id": "org.gx.macrocycle-rfpeptides",
+  "version": "1.1.0",
+  "api_version": "1.0",
+  "kind": "bundle",
+  "entrypoint": "plugin:register",
+  "gx_compat": ">=3.0,<4.0",
+  "dependencies": [],
+  "labels": {
+    "gx_capability_collections": "macrocycle_design,protein_design",
+    "gx_catalog_aliases": "RFpeptides,RFdiffusion,RFdiffusion-rfpeptides,RFpeptides环肽,RFpeptides環肽,环肽设计,環肽設計,大环主链生成",
+    "gx_capability_tags": "rfpeptides,rfdiffusion,macrocycle_backbone_generation,macrocycle_design,cyclic_peptide,peptide_design,binder_interface_design,structure_generation",
+    "gx_capability_tags_zh": "RFpeptides环肽设计,环肽设计,大环主链生成,大环肽设计,多肽设计,结合剂界面设计",
+    "gx_required_governed_roles": "target_spec",
+    "gx_science_io": "gx.target_spec/1|2 + structure -> gx.candidate_cohort/4 + top-candidate.cif + structures/ + trb-remapping-summary.json"
+  },
+  "extensions": [
+    {
+      "id": "rfpeptides-macrocycle-design",
+      "contract": "capability",
+      "version": "2.0"
+    },
+    {
+      "id": "rfpeptides-macrocycle-design-binding",
+      "contract": "goal_method",
+      "version": "2.0"
+    }
+  ],
+  "description": "RosettaCommons/RFdiffusion@rfpeptides cyclic macrocycle backbone generator (@2) reusing the unified gx_struct_math target residue map with chain-break-preserving temporary positive-integer numbering for negative/zero/insertion-code targets, synchronized hotspot mapping, exact per-design .trb restoration of original residue identities and author numbers, and zero receptor mutations."
+}

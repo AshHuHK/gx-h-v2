@@ -159,7 +159,7 @@ def _deliveries(conn, rid, metrics_by_source, through_event):
             compact = proof.get("row")
             if compact:
                 known = keys[ref].get(compact["key"])
-                metric = known[1] if known and known[0] == compact else None
+                metric = known[1] if known and v623_endpoints.row_matches(known[0], compact) else None
             endpoints.append({**proof, "metric_ref": metric})
             if metric and event["scope"]:
                 received = lead_events if event["scope"] == "run" else module_events

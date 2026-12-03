@@ -571,7 +571,11 @@ def prepare(conn, *, run_id, task_id, lease_id, thread_id, turn_id, call_id, dec
             if decision.get("metric_refs") or any(op["op"] == "close_run" for op in decision["ops"]):
                 inventory = v623_endpoint_use.prepare(conn, task, metric_details=metrics)
                 selected = v623_endpoint_use.resolve_delivered(conn, task, root, turn_id, decision, inventory,
-                                                               received_metrics=received)
+                                                               received_metrics=received, metric_details=metrics)
+                if selected and any(op["op"] == "close_run" for op in decision["ops"]):
+                    v623_endpoint_use.verify_cross_candidate_attribution(
+                        conn, run_id, decision, selected, metrics, inventory
+                    )
             delivered = v6_native.acknowledged_brief(conn, root, turn_id)
             decision = v624_comparison.normalize(conn, task, decision, metrics, received,
                                                  packet=delivered[0] if delivered else {}, precise=updated)
@@ -1269,9 +1273,22 @@ def commit(conn, plan):
                                              "field": "comparison_id", "brief_cursor": task["event_cursor"]})
         if decision_facts:
             decision_facts.update(rationale=decision["rationale"], evidence_refs=decision["evidence_refs"])
+        claim_lineage = v6_claims.collect_lineage(
+            conn, run_id, task_id, lease_id, request["context_ref"], decision,
+            goal_version=task["goal_version"],
+        )
         if plan.endpoint_inventory is not None:
-            endpoint_use = v623_endpoint_use.verify(conn, task, root, plan.turn_id, decision, plan.endpoint_inventory,
-                                                    closing=close_context is not None, selected=plan.selected_receipts)
+            read_process_refs = (
+                v623_endpoint_use.lead_read_sources(conn, task, root)
+                if close_context is not None and claim_lineage["covered_evidence_refs"]
+                else None
+            )
+            endpoint_use = v623_endpoint_use.verify(
+                conn, task, root, plan.turn_id, decision, plan.endpoint_inventory,
+                closing=close_context is not None, selected=plan.selected_receipts,
+                claim_covered_refs=claim_lineage["covered_evidence_refs"] or None,
+                read_process_refs=read_process_refs,
+            )
             decision_facts["endpoint_use"] = endpoint_use
             if close_context is not None:
                 close_context.update({k: v for k, v in endpoint_use.items() if k != "receipts"})
@@ -1389,6 +1406,24 @@ def commit(conn, plan):
         convergence = v62_rounds.adopt(conn, request, decision_ref, task)
         claims = v6_claims.adopt(conn, run_id, task_id, lease_id, request["context_ref"],
                                  decision_ref, request["decision"])
+        # Record independent claim-inherited historical evidence & counterevidence for audit traceability
+        # (never stuffed into decision['evidence_refs'] before v623_endpoint_use.verify).
+        inherited_ev = list(dict.fromkeys([
+            *claim_lineage["inherited_evidence_refs"],
+            *(r for c in claims for r in c.get("inherited_evidence_refs") or ()),
+        ]))
+        inherited_cnt = list(dict.fromkeys([
+            *claim_lineage["inherited_counterevidence_refs"],
+            *(r for c in claims for r in c.get("inherited_counterevidence_refs") or ()),
+        ]))
+        if inherited_ev:
+            decision_facts["inherited_claim_evidence_refs"] = inherited_ev
+            if close_context is not None:
+                close_context["inherited_claim_evidence_refs"] = inherited_ev
+        if inherited_cnt:
+            decision_facts["inherited_claim_counterevidence_refs"] = inherited_cnt
+            if close_context is not None:
+                close_context["inherited_claim_counterevidence_refs"] = inherited_cnt
         checkpoint, dispatches = None, []
         if request["decision"]["mode"] == "amend":
             result = plan.result_head

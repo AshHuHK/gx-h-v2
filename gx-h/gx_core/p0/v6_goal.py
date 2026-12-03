@@ -26,33 +26,39 @@ _EFFORT_COMMON_GUIDANCE = (
 EFFORT_PROTEIN_DESIGN_TARGETS = {
     "quick": {
         "min_structures": None,
-        "min_methods_per_stage": 1,
-        "min_total_distinct_methods": 1,
+        "min_methods_per_stage": None,
+        "min_total_distinct_methods": None,
         "multi_seed": False,
         "beyond_top1": True,
         "retain_multi_model_structures": True,
-        "min_retained_structures_per_model_run": 3,
+        "min_retained_structures_per_model_run": None,
         "evaluate_before_filtering": True,
+        "route_coverage": "focused_primary",
+        "sampling_scale": "lean",
     },
     "medium": {
-        "min_structures": 50,
-        "min_methods_per_stage": 3,
-        "min_total_distinct_methods": 3,
+        "min_structures": None,
+        "min_methods_per_stage": None,
+        "min_total_distinct_methods": None,
         "multi_seed": True,
         "beyond_top1": True,
         "retain_multi_model_structures": True,
-        "min_retained_structures_per_model_run": 5,
+        "min_retained_structures_per_model_run": None,
         "evaluate_before_filtering": True,
+        "route_coverage": "representative_routes",
+        "sampling_scale": "representative_diverse",
     },
     "deep": {
-        "min_structures": 100,
-        "min_methods_per_stage": 3,
-        "min_total_distinct_methods": 7,  # strictly >6 distinct methods unless fewer compatible methods exist
+        "min_structures": None,
+        "min_methods_per_stage": None,
+        "min_total_distinct_methods": None,
         "multi_seed": True,
         "beyond_top1": True,
         "retain_multi_model_structures": True,
-        "min_retained_structures_per_model_run": 5,
+        "min_retained_structures_per_model_run": None,
         "evaluate_before_filtering": True,
+        "route_coverage": "broad_routes_and_disagreement",
+        "sampling_scale": "broad_until_stable",
     },
 }
 
@@ -60,40 +66,43 @@ EFFORT_GUIDANCE = {
     "quick": (
         "PI effort=quick: prioritize obtaining the first usable direct evidence on a focused primary route; "
         "keep branching and sampling lean unless an error or key ambiguity prevents a usable answer. "
-        "For protein design or structure prediction/refolding tasks, still avoid keeping only a model's top-1 output "
-        "structure: retain multiple model output structures/samples where supported (e.g., >=3 models/samples or "
-        "full structures/ and cohort outputs) and screen them via downstream evaluation rather than pre-truncating to top-1. "
+        "For protein design or structure prediction/refolding tasks, avoid keeping only a model's top-1 output "
+        "structure: retain multiple model output structures/samples where supported (e.g., full structures/ or "
+        "cohort outputs) and screen them via downstream evaluation rather than pre-truncating to top-1. "
+        "Leave receptor MSA choices to applicable multi-chain methods and task needs, and apply concrete "
+        "numeric sample counts only when an explicit single-run task asks for a specific scale. "
         + _EFFORT_COMMON_GUIDANCE
     ),
     "medium": (
-        "PI effort=medium: at key choice points that affect outcomes, compare a representative number of "
-        "methods, models, or routes (e.g., ~2+ complementary routes where helpful). "
+        "PI effort=medium: at key choice points that affect outcomes, compare representative complementary "
+        "methods, models, or routes and retain diverse candidates rather than narrowing to top-1 only. "
         "For strongly stochastic steps, check result stability across multiple distinct seeds. "
-        "For candidate-generating tasks, explore a batch of candidates, screen them with task-appropriate "
-        "metrics, and retain top-performing and representatively diverse candidates for re-evaluation "
-        "(do not narrow to top-1 only). "
+        "For candidate-generating tasks, explore a representative batch of candidates, screen them with "
+        "task-appropriate metrics, and retain top-performing and representatively diverse candidates for "
+        "re-evaluation. "
         "For protein-design or refolding tasks (protein, binder, peptide, macrocycle, or enzyme design/refolding): "
-        "generate/evaluate at least >=50 candidate structures/designs, do not retain only each model's top-1 output "
-        "structure (request multi-model/multi-sample/multi-seed outputs where supported, retain multiple output "
-        "structures from structures/ or cohort batches, and evaluate before filtering), carry multiple top and diverse "
-        "candidates forward rather than only top-1, use multiple distinct seeds, and compare >=3 distinct "
-        "methods/models at each key stage where compatible methods exist (unless fewer methods are available). "
+        "compare representative routes where compatible methods exist, do not retain only each model's top-1 "
+        "output structure (retain multiple output structures from structures/ or cohort batches and evaluate "
+        "before filtering), and carry multiple top and diverse candidates forward across distinct seeds. "
+        "Leave receptor MSA decisions to applicable multi-chain methods and task requirements; apply explicit "
+        "sample-count targets only when a specific run explicitly requests scale. "
         "When independent methods diverge in ways that affect selection, run targeted controls or ablations. "
         + _EFFORT_COMMON_GUIDANCE
     ),
     "deep": (
-        "PI effort=deep: across multiple key choice points, explore more substantively distinct hypotheses, "
-        "methods, and routes. "
-        "For stochastic steps that affect conclusions, use more distinct seeds and expand sampling during "
-        "candidate generation. "
+        "PI effort=deep: across key choice points, achieve broader coverage of substantively distinct routes, "
+        "stochasticity, and model disagreements, and converge once accumulated evidence stabilizes. "
+        "For stochastic steps that affect conclusions, use multiple distinct seeds and broader sampling during "
+        "candidate generation where informative. "
         "In re-evaluation, cover high-scoring candidates, representatives from distinct routes, and candidates "
         "where models clearly disagree (do not narrow to top-1 only). "
         "For protein-design or refolding tasks (protein, binder, peptide, macrocycle, or enzyme design/refolding): "
-        "generate/evaluate at least >=100 candidate structures/results across multiple distinct seeds and "
-        "routes, do not retain only each model's top-1 output structure (request multi-model/multi-sample/multi-seed "
-        "outputs where supported, retain multiple output structures from structures/ or cohort batches, and evaluate "
-        "before filtering), carry multiple top, diverse, and model-disagreement candidates forward rather than only top-1, "
-        "and deploy >6 distinct methods/models across the campaign (unless fewer compatible methods are available). "
+        "cover broader complementary generation and refolding routes where compatible methods exist, do not "
+        "retain only each model's top-1 output structure (retain multiple output structures from structures/ "
+        "or cohort batches and evaluate before filtering), and carry top, diverse, and model-disagreement "
+        "candidates forward across distinct seeds until conclusions stabilize. "
+        "Leave receptor MSA decisions to applicable multi-chain methods and task requirements; apply concrete "
+        "numeric sample-count floors only when an explicit single-run task requests specific scale. "
         "Combine task-appropriate metrics, consensus across independent methods, cross-seed stability, and "
         "necessary ablations to determine under which conditions conclusions hold. "
         + _EFFORT_COMMON_GUIDANCE
@@ -105,7 +114,7 @@ def effort_guidance_for(effort_level: str | None) -> str:
     return EFFORT_GUIDANCE.get(str(effort_level or "quick"), "")
 
 
-def effort_targets_for(effort_level: str | None) -> dict[str, int | bool | None]:
+def effort_targets_for(effort_level: str | None) -> dict[str, int | bool | str | None]:
     return dict(EFFORT_PROTEIN_DESIGN_TARGETS.get(str(effort_level or "quick"), EFFORT_PROTEIN_DESIGN_TARGETS["quick"]))
 
 
@@ -797,7 +806,7 @@ def _brief(conn, run, goal, head, events, cursor, prior):
                         if data["inputs"].get("evidence_policy") in v621_policy.LIVE_SCIENCE:
                             from . import v623_endpoints
                             valid = facts["verified_metrics"]
-                            facts.update(endpoint_rows=v623_endpoints.compact_rows(valid),
+                            facts.update(endpoint_rows=v623_endpoints.compact_rows(valid, source_ref=ref),
                                          endpoint_total=len(valid), pending_endpoints=False)
                         facts["metrics"] = metrics
                 elif not _is_json_artifact(meta):
@@ -1069,7 +1078,7 @@ def _brief(conn, run, goal, head, events, cursor, prior):
                             if extra != node["result_ref"] and (valid := v623_endpoints.registered(conn,rid,extra)):
                                 observations.append({**{k:settled[k] for k in ("event","event_id","node_id","source_job_id","branch_id","status")},
                                                      "artifact_ref":extra, "sha256":valid[0]["sha256"], "output_name":valid[0]["output_name"],
-                                                     "verified_metrics":valid, "endpoint_rows":v623_endpoints.compact_rows(valid),
+                                                     "verified_metrics":valid, "endpoint_rows":v623_endpoints.compact_rows(valid, source_ref=extra),
                                                      "endpoint_total":len(valid), "pending_endpoints":False})
         brief["evidence_refs"] = list(visible)
     if data["inputs"].get("evidence_policy") in v621_policy.LIVE_SCIENCE:

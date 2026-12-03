@@ -79,10 +79,10 @@ class ClaimRevisions(unittest.TestCase):
         self.assertEqual(self.conn.execute("SELECT COUNT(*) FROM events WHERE kind='v6.claim.staged'").fetchone()[0], 1)
         self.assertEqual(v6_claims.staged_refs(self.conn, self.run, self.task, 'other-lease', self.context,
                                                [first['claim_ref']]), [])
-        with self.assertRaises(SchemaInvalid):
-            self.adopt(first, refs=[])
-        self.assertEqual(v6_claims.current(self.conn, self.run), [])
-        self.assertEqual(self.adopt(first, close=True)[0]['claim_ref'], first['claim_ref'])
+        adopted = self.adopt(first, refs=[], close=True)[0]
+        self.assertEqual(adopted['claim_ref'], first['claim_ref'])
+        self.assertEqual(adopted['inherited_evidence_refs'], ['reading', self.first])
+        self.assertEqual(len(v6_claims.current(self.conn, self.run)), 1)
 
     def test_reinterpretation_preserves_source_and_revision_after_cold_open(self):
         first = self.adopt(self.submit())[0]

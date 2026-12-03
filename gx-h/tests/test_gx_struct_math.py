@@ -333,5 +333,167 @@ class TestGxStructMathHistoricalCrystals(unittest.TestCase):
         self.assertEqual(ch["hotspot_verdict"], "UNMET")
 
 
+class TestUnifiedResidueResolver(unittest.TestCase):
+    @staticmethod
+    def _build_cif(rec_rows: list[tuple[int, str, int, str, float, float, float]], lig_xyz: tuple[float, float, float]) -> str:
+        """Build a minimal valid mmCIF with receptor chain A and 2-residue ligand chain B."""
+        lines = [
+            "data_TEST",
+            "loop_",
+            "_atom_site.group_PDB",
+            "_atom_site.id",
+            "_atom_site.type_symbol",
+            "_atom_site.label_atom_id",
+            "_atom_site.label_comp_id",
+            "_atom_site.label_asym_id",
+            "_atom_site.label_seq_id",
+            "_atom_site.pdbx_PDB_ins_code",
+            "_atom_site.auth_asym_id",
+            "_atom_site.auth_seq_id",
+            "_atom_site.Cartn_x",
+            "_atom_site.Cartn_y",
+            "_atom_site.Cartn_z",
+            "_atom_site.occupancy",
+        ]
+        serial = 1
+        for auth_i, ins, label_i, comp, x, y, z in rec_rows:
+            ins_tok = ins if ins else "?"
+            lines.append(f"ATOM {serial} C CA {comp} A {label_i} {ins_tok} A {auth_i} {x:.3f} {y:.3f} {z:.3f} 1.0")
+            serial += 1
+        lx, ly, lz = lig_xyz
+        lines.append(f"ATOM {serial} C CA ALA B 1 ? B 1 {lx:.3f} {ly:.3f} {lz:.3f} 1.0")
+        serial += 1
+        lines.append(f"ATOM {serial} C CA GLY B 2 ? B 2 {lx + 3.8:.3f} {ly:.3f} {lz:.3f} 1.0")
+        lines.append("#")
+        return "\n".join(lines) + "\n"
+
+    def test_same_aa_shift_single_contact_never_double_counted(self) -> None:
+        # Target chain has author numbers -1..8 (offset=-2 vs 1-based label 1..10):
+        # sequence: G(-1) S(0) M(1) D(2) L(3) K(4) A(5) K(6) Y(7) F(8)
+        # Model renumbers output to 1..10 so auth=label:
+        #   label 6 (K) == target K4, label 8 (K) == target K6!
+        # Without whole-chain alignment, querying K4 -> label 6 and K6 -> auth 6 (also LYS!)
+        # would double-count label 6 as 2 hits even though ligand ONLY touches K4 (label 6)!
+        seq3 = ["GLY", "SER", "MET", "ASP", "LEU", "LYS", "ALA", "LYS", "TYR", "PHE"]
+        ref_rows = [(i - 1, "", i + 1, comp, float(i * 10), 0.0, 0.0) for i, comp in enumerate(seq3)]
+        pred_rows = [(i + 1, "", i + 1, comp, float(i * 10), 0.0, 0.0) for i, comp in enumerate(seq3)]
+        # Place ligand 3.0 A from index 5 (target K4, pred label 6 at x=50.0), far from index 7 (target K6, x=70.0)
+        ref_s = sm.parse_mmcif_text(self._build_cif(ref_rows, (50.0, 3.0, 0.0)))
+        pred_s = sm.parse_mmcif_text(self._build_cif(pred_rows, (50.0, 3.0, 0.0)))
+        spec = {
+            "entities": [{"chain": "A", "role": "target", "sequence": "GSMDLKAKYF"}],
+            "numbering": [{"chain": "A", "from_scheme": "label", "to_scheme": "author", "valid_over": [{"start": 1, "end": 10}], "offset": -2}],
+            "hotspot_residues": [
+                {"chain": "A", "number": 4, "scheme": "author", "expected_residue": "LYS"},
+                {"chain": "A", "number": 6, "scheme": "author", "expected_residue": "LYS"},
+            ],
+        }
+        res = sm.check_clashes_and_hotspots(
+            pred_s,
+            ligand_chain_id="B",
+            receptor_chain_id="A",
+            hotspots=spec["hotspot_residues"],
+            min_hotspot_hits=2,
+            target_spec=spec,
+            reference_structure=ref_s,
+        )
+        self.assertEqual(res["raw_hotspot_hits"], 1)
+        self.assertEqual(res["effective_hotspot_hits"], 1)
+        self.assertEqual(res["unresolved_hotspot_count"], 0)
+        self.assertEqual(res["hotspot_verdict"], "UNMET")
+        by_decl = {d["declared_number"]: d for d in res["hotspot_details"]}
+        self.assertEqual(by_decl[4]["resolved_label_seq_id"], 6)
+        self.assertTrue(by_decl[4]["effective_hit"])
+        self.assertEqual(by_decl[6]["resolved_label_seq_id"], 8)
+        self.assertFalse(by_decl[6]["effective_hit"])
+
+    def test_starts_at_1_with_internal_gap_both_preserved_and_squashed(self) -> None:
+        # Target starts at 1 with an internal missing-residue gap (1..5, missing 6..10, 11..15).
+        # Must NOT misdiagnose "starts at 1" as dense 1..N without gap!
+        seg1 = ["MET", "ALA", "VAL", "ASP", "GLU"]
+        seg2 = ["TRP", "TYR", "PHE", "HIS", "ARG"]
+        ref_rows = (
+            [(i + 1, "", i + 1, c, float(i * 10), 0.0, 0.0) for i, c in enumerate(seg1)]
+            + [(i + 11, "", i + 11, c, float((i + 10) * 10), 0.0, 0.0) for i, c in enumerate(seg2)]
+        )
+        # Ligand touches author 12 (TYR at x=110) and author 14 (HIS at x=130) — put ligand at (120, 0, 0) wait:
+        # Put 12 (TYR) and 14 (HIS) close to ligand (3.0 A), others far away.
+        ref_rows_pos = [
+            (1, "", 1, "MET", 0.0, 0.0, 0.0),
+            (2, "", 2, "ALA", 10.0, 0.0, 0.0),
+            (3, "", 3, "VAL", 20.0, 0.0, 0.0),
+            (4, "", 4, "ASP", 30.0, 0.0, 0.0),
+            (5, "", 5, "GLU", 40.0, 0.0, 0.0),
+            # gap 6..10
+            (11, "", 11, "TRP", 50.0, 0.0, 0.0),
+            (12, "", 12, "TYR", 100.0, 0.0, 0.0),
+            (13, "", 13, "PHE", 70.0, 0.0, 0.0),
+            (14, "", 14, "HIS", 100.0, 6.0, 0.0),
+            (15, "", 15, "ARG", 90.0, 0.0, 0.0),
+        ]
+        # Case A: predicted structure preserves author numbering 1..5, 11..15 (starts at 1 with gap!)
+        ref_s = sm.parse_mmcif_text(self._build_cif(ref_rows_pos, (100.0, 3.0, 0.0)))
+        hotspots = [
+            {"chain": "A", "number": 12, "scheme": "author", "expected_residue": "TYR"},
+            {"chain": "A", "number": 14, "scheme": "author", "expected_residue": "HIS"},
+        ]
+        res_preserved = sm.check_clashes_and_hotspots(
+            ref_s, ligand_chain_id="B", receptor_chain_id="A",
+            hotspots=hotspots, min_hotspot_hits=2, reference_structure=ref_s,
+        )
+        self.assertEqual(res_preserved["hotspot_resolution_strategy"], "direct_author")
+        self.assertEqual(res_preserved["effective_hotspot_hits"], 2)
+        self.assertEqual(res_preserved["hotspot_verdict"], "MET")
+
+        # Case B: model squashed gap into contiguous 1..10 while still starting at 1!
+        squashed_rows = [
+            (idx + 1, "", idx + 1, comp, x, y, z)
+            for idx, (_a, _i, _l, comp, x, y, z) in enumerate(ref_rows_pos)
+        ]
+        pred_squashed = sm.parse_mmcif_text(self._build_cif(squashed_rows, (100.0, 3.0, 0.0)))
+        res_squashed = sm.check_clashes_and_hotspots(
+            pred_squashed, ligand_chain_id="B", receptor_chain_id="A",
+            hotspots=hotspots, min_hotspot_hits=2, reference_structure=ref_s,
+        )
+        self.assertIn(res_squashed["hotspot_resolution_strategy"], ("exact_sequence_bijection", "sequence_alignment"))
+        self.assertEqual(res_squashed["effective_hotspot_hits"], 2)
+        self.assertEqual(res_squashed["hotspot_verdict"], "MET")
+        by_decl = {d["declared_number"]: d for d in res_squashed["hotspot_details"]}
+        self.assertEqual(by_decl[12]["resolved_auth_seq_id"], 7)
+        self.assertEqual(by_decl[14]["resolved_auth_seq_id"], 9)
+
+    def test_missing_or_conflicting_hotspot_marks_unassessed_when_affecting_gate(self) -> None:
+        # 10-residue target; predicted structure deletes hotspot residue 7 (TYR) and mutates residue 8 (PHE->ALA).
+        # With min_hotspot_hits=2, 1 resolved hit + 2 unresolved -> UNASSESSED (never false UNMET!).
+        ref_rows = [
+            (1, "", 1, "MET", 0.0, 0.0, 0.0),
+            (2, "", 2, "ALA", 10.0, 0.0, 0.0),
+            (3, "", 3, "VAL", 20.0, 0.0, 0.0),
+            (4, "", 4, "ASP", 30.0, 0.0, 0.0),
+            (5, "", 5, "GLU", 40.0, 0.0, 0.0),
+            (6, "", 6, "LYS", 100.0, 0.0, 0.0),   # contacts ligand at (100, 3, 0)
+            (7, "", 7, "TYR", 100.0, 6.0, 0.0),   # deleted in pred
+            (8, "", 8, "PHE", 100.0, -6.0, 0.0),  # mutated to ALA in pred
+            (9, "", 9, "HIS", 80.0, 0.0, 0.0),
+            (10, "", 10, "ARG", 90.0, 0.0, 0.0),
+        ]
+        pred_rows = [r for r in ref_rows if r[0] != 7]
+        pred_rows = [(8, "", 8, "ALA", 100.0, -6.0, 0.0) if r[0] == 8 else r for r in pred_rows]
+        ref_s = sm.parse_mmcif_text(self._build_cif(ref_rows, (100.0, 3.0, 0.0)))
+        pred_s = sm.parse_mmcif_text(self._build_cif(pred_rows, (100.0, 3.0, 0.0)))
+        hotspots = [
+            {"chain": "A", "number": 6, "scheme": "author", "expected_residue": "LYS"},
+            {"chain": "A", "number": 7, "scheme": "author", "expected_residue": "TYR"},
+            {"chain": "A", "number": 8, "scheme": "author", "expected_residue": "PHE"},
+        ]
+        res = sm.check_clashes_and_hotspots(
+            pred_s, ligand_chain_id="B", receptor_chain_id="A",
+            hotspots=hotspots, min_hotspot_hits=2, reference_structure=ref_s,
+        )
+        self.assertEqual(res["effective_hotspot_hits"], 1)
+        self.assertEqual(res["unresolved_hotspot_count"], 2)
+        self.assertEqual(res["hotspot_verdict"], "UNASSESSED")
+
+
 if __name__ == "__main__":
     unittest.main()

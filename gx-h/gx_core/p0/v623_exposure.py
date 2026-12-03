@@ -143,7 +143,7 @@ def received(conn, *, run_id, task_id, lease_id, thread_id, turn_id, aliases=Non
                     metrics = endpoints.registered(conn, run_id, source)
                     cache[source] = {m["metric_ref"]: row for m, row in zip(metrics, endpoints.compact_rows(metrics))}
                 ref = next((r for r, row in cache[source].items()
-                            if r == proof.get("metric_ref") or row == proof.get("row")), None)
+                            if r == proof.get("metric_ref") or endpoints.row_matches(row, proof.get("row"))), None)
             if ref:
                 key = (source, ref) if by_source else ref
                 result[key] = delivery

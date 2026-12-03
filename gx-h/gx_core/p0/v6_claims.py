@@ -556,6 +556,127 @@ def set_publication(claim, *, proposed_level, proposal_ref):
                         "direction": direction, "claim_revision_id": claim["claim_revision_id"]}
 
 
+def _module_report_counterevidence(conn, run_id, refs):
+    """Collect counterevidence source refs from cited module report receipts in SQLite."""
+    found = []
+    if not refs:
+        return found
+    rows = conn.execute(
+        "SELECT report_ref, receipt_json FROM v62_module_reports WHERE run_id=? "
+        "AND report_ref IN (SELECT value FROM json_each(?))",
+        (run_id, ids.canonical_json(list(dict.fromkeys(refs)))),
+    ).fetchall()
+    for row in rows:
+        try:
+            rec = json.loads(row["receipt_json"])
+        except Exception:
+            continue
+        counters = rec.get("counterevidence") or ()
+        if counters:
+            found.append(row["report_ref"])
+            for item in counters:
+                if isinstance(item, dict):
+                    for sref in item.get("source_refs") or ():
+                        if isinstance(sref, str) and sref:
+                            found.append(sref)
+    return found
+
+
+def _collect_claim_chain(conn, run_id, claim_obj, *, sources=None, seen=None):
+    """Walk a staged draft or adopted revision and its previous_claim_ref chain for audit lineage."""
+    seen = set() if seen is None else seen
+    evidence = []
+    counter = []
+    if not isinstance(claim_obj, dict):
+        return evidence, counter
+    for ref in claim_obj.get("evidence_refs") or ():
+        if isinstance(ref, str) and ref:
+            evidence.append(ref)
+    for src in (sources or claim_obj.get("source_records") or ()):
+        if isinstance(src, dict):
+            aref = src.get("artifact_ref")
+            if isinstance(aref, str) and aref:
+                evidence.append(aref)
+    for ref in claim_obj.get("inherited_evidence_refs") or ():
+        if isinstance(ref, str) and ref:
+            evidence.append(ref)
+    for ref in claim_obj.get("inherited_counterevidence_refs") or ():
+        if isinstance(ref, str) and ref:
+            counter.append(ref)
+    for block in (claim_obj.get("publication"), claim_obj.get("maturity")):
+        if isinstance(block, dict):
+            for ref in block.get("opposing_refs") or ():
+                if isinstance(ref, str) and ref:
+                    counter.append(ref)
+            for cov in block.get("material_coverage") or ():
+                if isinstance(cov, dict):
+                    for ref in cov.get("opposing_refs") or ():
+                        if isinstance(ref, str) and ref:
+                            counter.append(ref)
+    prev_ref = claim_obj.get("previous_claim_ref")
+    if isinstance(prev_ref, str) and prev_ref and prev_ref not in seen:
+        seen.add(prev_ref)
+        prev = read_revision(conn, run_id, prev_ref)
+        if prev:
+            p_ev, p_cnt = _collect_claim_chain(conn, run_id, prev, seen=seen)
+            evidence.extend(p_ev)
+            counter.extend(p_cnt)
+    counter.extend(_module_report_counterevidence(conn, run_id, evidence))
+    return list(dict.fromkeys(evidence)), list(dict.fromkeys(counter))
+
+
+def collect_lineage(conn, run_id, task_id, lease_id, context_ref, decision, *, goal_version=None):
+    """Collect independent historical evidence/counterevidence lineage for adopted & adopting claims."""
+    cited = set(decision.get("evidence_refs") or ())
+    requested = cited | {ref for op in decision.get("ops") or () for ref in op.get("claim_refs") or ()}
+    drafts = _drafts(conn, run_id, task_id, lease_id, context_ref, requested) if requested else {}
+    inherited_ev = []
+    inherited_cnt = []
+    claim_refs = []
+    seen_claims = set()
+    for ref, draft in drafts.items():
+        claim_refs.append(ref)
+        seen_claims.add(ref)
+        claim = {**draft["claim"], **draft.get("rendered_claim_fields", {})}
+        ev, cnt = _collect_claim_chain(conn, run_id, claim, sources=draft.get("sources"), seen=seen_claims)
+        inherited_ev.extend(ev)
+        inherited_cnt.extend(cnt)
+    for ref in sorted(requested - set(drafts)):
+        rev = read_revision(conn, run_id, ref)
+        if rev:
+            claim_refs.append(ref)
+            seen_claims.add(ref)
+            ev, cnt = _collect_claim_chain(conn, run_id, rev, seen=seen_claims)
+            inherited_ev.extend(ev)
+            inherited_cnt.extend(cnt)
+    covered = list(dict.fromkeys([*inherited_ev, *inherited_cnt]))
+    # Also include lineage of claims already adopted under the same Goal version for process-lineage dedup.
+    if goal_version is not None:
+        rows = conn.execute(
+            """SELECT r.document_json FROM hypotheses h
+               JOIN hypothesis_revisions r ON h.hypothesis_id=r.hypothesis_id AND h.head_revision=r.revision
+               LEFT JOIN v6_decisions d ON d.run_id=h.run_id AND d.decision_ref=json_extract(r.document_json,'$.decision_id')
+               LEFT JOIN v6_decision_tasks t ON t.task_id=d.task_id AND t.run_id=h.run_id
+               WHERE h.run_id=? AND json_extract(r.document_json,'$.schema')=?
+                 AND (t.goal_version IS NULL OR t.goal_version=?)""",
+            (run_id, SCHEMA, goal_version),
+        ).fetchall()
+        for row in rows:
+            try:
+                rev = json.loads(row[0])
+            except Exception:
+                continue
+            ev, cnt = _collect_claim_chain(conn, run_id, rev, seen=set())
+            covered.extend(ev)
+            covered.extend(cnt)
+    return {
+        "claim_refs": list(dict.fromkeys(claim_refs)),
+        "inherited_evidence_refs": list(dict.fromkeys(inherited_ev)),
+        "inherited_counterevidence_refs": list(dict.fromkeys(inherited_cnt)),
+        "covered_evidence_refs": list(dict.fromkeys(covered)),
+    }
+
+
 def adopt(conn, run_id, task_id, lease_id, context_ref, decision_ref, decision):
     """Called in the same CAS transaction as the accepted decision and outbox."""
     if not conn.in_transaction:
@@ -568,9 +689,12 @@ def adopt(conn, run_id, task_id, lease_id, context_ref, decision_ref, decision):
     receipts = []
     for ref, draft in drafts.items():
         claim = {**draft['claim'], **draft.get('rendered_claim_fields', {})}
-        if not set(claim['evidence_refs']) <= cited:
-            raise SchemaInvalid('an adopted claim must cite its original evidence in this decision')
         previous = read_revision(conn, run_id, claim['previous_claim_ref']) if 'previous_claim_ref' in claim else None
+        # Automatically inherit the staged claim's complete historical evidence and counterevidence
+        # into dedicated audit lineage fields without mutating decision['evidence_refs'].
+        inherited_evidence, inherited_counterevidence = _collect_claim_chain(
+            conn, run_id, claim, sources=draft.get('sources')
+        )
         principal = draft['thread_id']
         # Adoption's caller verifies the current Goal, graph head, task, scope and lease before this call.
         now = clock.now_iso()
@@ -592,6 +716,8 @@ def adopt(conn, run_id, task_id, lease_id, context_ref, decision_ref, decision):
                        claim_ref=ref, decision_id=decision_ref, decision_scope=draft['decision_scope'],
                        context_ref=draft['context_ref'], event_cursor=draft['event_cursor'],
                        criteria_sha256=ids.sha256_of_obj(claim['criteria']), source_records=draft['sources'],
+                       inherited_evidence_refs=inherited_evidence,
+                       inherited_counterevidence_refs=inherited_counterevidence,
                        science=science, **claim)
         if 'evidence_grade_receipt' in draft:
             receipt['evidence_grade_receipt'] = draft['evidence_grade_receipt']
@@ -600,7 +726,9 @@ def adopt(conn, run_id, task_id, lease_id, context_ref, decision_ref, decision):
         event_id = store.append_event(conn, run_id=run_id, kind='v6.claim.adopted', actor=principal, subject_kind='hypothesis',
                            subject_id=hid, prev_revision=parent, new_revision=revision,
                            payload={'decision_ref': decision_ref, 'claim_revision_id': receipt['claim_revision_id'],
-                                    'claim_ref': ref, 'evidence_refs': claim['evidence_refs']})
+                                    'claim_ref': ref, 'evidence_refs': claim['evidence_refs'],
+                                    'inherited_evidence_refs': inherited_evidence,
+                                    'inherited_counterevidence_refs': inherited_counterevidence})
         if 'verified_metrics' in draft:
             for field in ('verified_metrics', 'qualitative_notes', 'statement_role'):
                 receipt[field] = draft[field]
@@ -616,6 +744,13 @@ def adopt(conn, run_id, task_id, lease_id, context_ref, decision_ref, decision):
                                 draft.get('prediction_method'), event_id)
             if v621_policy.enabled(conn, run_id):
                 set_publication(receipt, proposed_level=claim['level'], proposal_ref=ref)
+            # Capture any opposing refs newly attached by maturity/publication into audit lineage.
+            pub_opposing = list((receipt.get('publication') or {}).get('opposing_refs') or ())
+            mat_opposing = list((receipt.get('maturity') or {}).get('opposing_refs') or ())
+            if pub_opposing or mat_opposing:
+                receipt['inherited_counterevidence_refs'] = list(
+                    dict.fromkeys([*receipt['inherited_counterevidence_refs'], *pub_opposing, *mat_opposing])
+                )
         elif v621_policy.current(conn, run_id):
             proposed = claim["level"]
             published = proposed if proposed in ("open", "insufficient") else "insufficient"

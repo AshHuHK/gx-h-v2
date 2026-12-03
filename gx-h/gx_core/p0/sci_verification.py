@@ -891,6 +891,32 @@ def verify_staged_job_outputs(
     target_intent = _extract_target_intent(target_spec_doc)
     criteria_intent = _extract_criteria_intent(criteria_doc)
 
+    # Load bound prepared target structure (e.g., prepared-target.cif) for unified residue resolution
+    bound_target_struct: sm.ParsedStructure | None = None
+    if assets is not None and conn is not None and isinstance(target_spec_doc, Mapping):
+        ts_struct = target_spec_doc.get("structure")
+        ts_sha_hint = str(ts_struct.get("sha256") or "").strip() if isinstance(ts_struct, Mapping) else ""
+        if ts_sha_hint:
+            try:
+                trow = conn.execute(
+                    """SELECT artifact_ref, sha256, rel_path FROM artifacts
+                       WHERE run_id=? AND sha256=? AND published=1
+                         AND (rel_path LIKE '%.cif' OR rel_path LIKE '%.pdb' OR kind='mmcif_structure')
+                       ORDER BY rowid ASC LIMIT 1""",
+                    (run_id, ts_sha_hint),
+                ).fetchone()
+                if trow:
+                    tbytes = assets.read_bytes(trow[0], expected_sha256=trow[1])
+                    bound_target_struct = sm.parse_structure_text(
+                        tbytes.decode("utf-8", errors="replace"),
+                        source_path=str(trow[2]),
+                        strip_origin_sidechains=False,
+                    )
+            except Exception:
+                bound_target_struct = None
+    if bound_target_struct is None and ref_struct_parsed is not None:
+        bound_target_struct = ref_struct_parsed
+
     # Resolve bound TargetSpec & EvaluationCriteria SHA-256 for Layer 1 and eligibility rows
     target_spec_sha_bound = (
         str(input_pins.get("target_spec", {}).get("sha256") or "").strip()
@@ -1268,6 +1294,8 @@ def verify_staged_job_outputs(
                 clash_cutoff_angstrom=clash_cutoff,
                 hotspot_contact_cutoff_angstrom=contact_cutoff,
                 min_hotspot_hits=min_hs,
+                target_spec=target_spec_doc,
+                reference_structure=bound_target_struct,
             )
             total_cross_clashes += int(clash_rep["cross_interface_severe_clash_count"])
             lig_summary = {

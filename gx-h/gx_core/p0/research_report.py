@@ -66,7 +66,7 @@ def decision_readings(conn, rid, d, adopted):
             if entry.get("external_endpoint", {}).get("metric_ref") == metric_ref:
                 found = entry["external_endpoint"]
                 break
-            if metric and (entry.get("metric_ref") == metric_ref or compact == entry.get("row")):
+            if metric and (entry.get("metric_ref") == metric_ref or v623_endpoints.row_matches(compact, entry.get("row"))):
                 found = metric
                 break
         if found is None:

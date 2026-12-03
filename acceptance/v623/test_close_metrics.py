@@ -313,7 +313,7 @@ class EndpointClose(unittest.TestCase):
                 params = {"tool": v6_native.DECIDE, "namespace": "gx", "callId": f"bounded-{count}",
                           "threadId": lead.thread, "turnId": lead.turn, "arguments": {"decision": decision}}
 
-                def verify(call):
+                def verify(call, pool_id=None):
                     return v623_endpoint_use.verify(s.conn, {"task_id": lead.task_id}, root, lead.turn,
                         call["arguments"]["decision"], (registered, {}), closing=True)
 

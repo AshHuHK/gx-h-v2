@@ -132,6 +132,14 @@
       "compatibility_confirmed": true,
       "verification_summary": "glycosidase-activity-review@3 (org.gx.glycosidase-activity@1.2.0) preserves 5-input legacy dispatch compatibility while adding stage/dimension-aware target-endpoint verification across initial-rate, post-preheat residual, continuous timepoint rate, and cumulative yield stages, raw assay byte verification when received, dual observed denominators, verifiable holdout denominator, per-model training-overlap classification, and optional exploratory sensitivity analyses; @2 and @1 remain authorized for explicit pins and historical replay.",
       "historical_bindings_preserved": true
+    },
+    "rfpeptides-macrocycle-design": {
+      "candidate_newer_version": "rfpeptides-macrocycle-design@2",
+      "verified_default_version": "rfpeptides-macrocycle-design@2",
+      "legacy_verified_version": "rfpeptides-macrocycle-design@1",
+      "compatibility_confirmed": true,
+      "verification_summary": "rfpeptides-macrocycle-design@2 (org.gx.macrocycle-rfpeptides@1.1.0) reuses gx_struct_math's unified target residue map, builds chain-break-preserving positive-integer temporary PDB copies for targets with negative/zero author numbers, insertion codes, or internal chain breaks (emitting intra-chain jump contigs), maps hotspots synchronously, and restores exact original residue identities and author numbers via .trb; explicit @1 pins and historical replays remain preserved.",
+      "historical_bindings_preserved": true
     }
   }
 }

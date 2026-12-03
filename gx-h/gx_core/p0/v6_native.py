@@ -152,7 +152,9 @@ def _close_tool():
     return {
         "type": "function", "name": CLOSE,
         "description": ("Close the Run with your scientific conclusion. Cite supporting observations and reviews "
-                        "in evidence_refs, formal claims in claim_refs and remaining limits in unresolved. "
+                        "in evidence_refs, formal claims in claim_refs (their historical evidence is auto-inherited "
+                        "for audit lineage), copyable endpoint cite keys (source#key) or unique delivered "
+                        "source#metric_id in metric_refs, and remaining limits in unresolved. "
                         "Use gx_decide_revision for actions on a registered comparison."),
         "inputSchema": {
             "type": "object", "required": ["conclusion", "evidence_refs"], "additionalProperties": False,

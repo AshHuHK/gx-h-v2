@@ -21,7 +21,7 @@ def registered(conn, run_id, source_ref):
             if m.get("schema") == v621_metrics.SCHEMA]
 
 
-def compact_rows(metrics):
+def compact_rows(metrics, source_ref=None):
     # Report/Job namespace plus digest prefix identifies even repeated names across specimens.
     # Expand colliding prefixes rather than silently mapping an alias to the wrong measurement.
     prefixes = {}
@@ -34,8 +34,19 @@ def compact_rows(metrics):
         length = 12
         while any(other != digest and other[:length] == digest[:length] for other in prefixes[digest[:12]]):
             length += 1
-        result.append({"key": digest[:length], "id": m["metric_id"], "value": m["display"], "unit": m["unit"]})
+        key = digest[:length]
+        row = {"key": key, "id": m["metric_id"], "value": m["display"], "unit": m["unit"]}
+        if source_ref:
+            row["cite"] = f"{source_ref}#{key}"
+        result.append(row)
     return result
+
+
+def row_matches(expected, observed):
+    """Compare compact endpoint row identity fields across legacy and cite-annotated rows."""
+    if not isinstance(expected, dict) or not isinstance(observed, dict):
+        return False
+    return all(observed.get(k) == expected.get(k) for k in ("key", "id", "value", "unit"))
 
 
 def comparison_keys(conn, metrics, comparisons):
@@ -87,7 +98,7 @@ def page(conn, run_id, source, start):
     metrics = registered(conn, run_id, source)
     if start > len(metrics):
         raise SchemaInvalid("endpoint_offset exceeds the number of registered endpoints")
-    rows = compact_rows(metrics)
+    rows = compact_rows(metrics, source_ref=source)
     result = dict(schema=PAGE, source_ref=source, endpoint_offset=start, endpoint_total=len(rows),
                   endpoint_rows=[], verified_metrics=[], next_endpoint_offset=None)
     for i in range(start, min(start + 3, len(rows))):

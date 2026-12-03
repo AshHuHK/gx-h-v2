@@ -39,6 +39,18 @@ from .parser import (
     parse_structure_file,
     parse_structure_text,
 )
+from .residue_resolver import (
+    ChainAlignmentResult,
+    ResidueMappingEntry,
+    TargetChainMap,
+    TargetResidue,
+    aa_compatible,
+    build_target_chain_map,
+    comp_to_one_letter,
+    map_target_to_observed_chain,
+    normalize_ins_code,
+    resolve_hotspots_on_chain,
+)
 
 OPERATOR_VERSION = "gx_struct_math/1.0.0"
 
@@ -119,6 +131,7 @@ def _op_clashes_and_hotspots(
         hotspot_contact_cutoff_angstrom=float(params.get("hotspot_contact_cutoff_angstrom", 4.0)),
         min_hotspot_hits=params.get("min_hotspot_hits"),
         crosswalk=params.get("crosswalk"),
+        target_spec=params.get("target_spec"),
     )
 
 
@@ -160,4 +173,14 @@ __all__ = [
     "append_lineage_chain",
     "generator_families_in_lineage",
     "check_orthogonality",
+    "TargetResidue",
+    "TargetChainMap",
+    "ResidueMappingEntry",
+    "ChainAlignmentResult",
+    "aa_compatible",
+    "comp_to_one_letter",
+    "normalize_ins_code",
+    "build_target_chain_map",
+    "map_target_to_observed_chain",
+    "resolve_hotspots_on_chain",
 ]

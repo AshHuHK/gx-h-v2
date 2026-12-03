@@ -544,6 +544,125 @@ def _load_sci_receipts_by_job(
     return out
 
 
+def _load_bound_target_structure(
+    conn: sqlite3.Connection,
+    assets: ArtifactService,
+    run_id: str,
+    spec: Mapping[str, Any],
+    *,
+    through_event: int | None = None,
+):
+    """Load the bound target structure (`target_spec.structure.sha256`, e.g. prepared-target.cif) outside write tx."""
+    if _sm is None or conn.in_transaction or not isinstance(spec, Mapping):
+        return None
+    ts_struct = spec.get("structure")
+    ts_sha = str(ts_struct.get("sha256") or "").strip() if isinstance(ts_struct, Mapping) else ""
+    if not ts_sha:
+        return None
+    try:
+        if through_event is not None:
+            row = conn.execute(
+                """SELECT a.artifact_ref, a.sha256, a.rel_path FROM artifacts a
+                   WHERE a.run_id=? AND a.sha256=? AND a.published=1
+                     AND (a.rel_path LIKE '%.cif' OR a.rel_path LIKE '%.pdb' OR a.kind='mmcif_structure')
+                     AND EXISTS (
+                         SELECT 1 FROM events e
+                         WHERE e.run_id=a.run_id AND e.kind='artifact.published'
+                           AND e.subject_id=a.artifact_ref AND e.event_id<=?
+                     )
+                   ORDER BY a.rowid ASC LIMIT 1""",
+                (run_id, ts_sha, int(through_event)),
+            ).fetchone()
+        else:
+            row = conn.execute(
+                """SELECT artifact_ref, sha256, rel_path FROM artifacts
+                   WHERE run_id=? AND sha256=? AND published=1
+                     AND (rel_path LIKE '%.cif' OR rel_path LIKE '%.pdb' OR kind='mmcif_structure')
+                   ORDER BY rowid ASC LIMIT 1""",
+                (run_id, ts_sha),
+            ).fetchone()
+        if not row:
+            return None
+        raw = assets.read_bytes(row[0], expected_sha256=row[1]).decode("utf-8", errors="replace")
+        return _sm.parse_structure_text(raw, source_path=str(row[2]), strip_origin_sidechains=False)
+    except Exception:
+        return None
+
+
+_MSA_INPUT_ROLES = frozenset({"target_msa", "receptor_msa", "msa", "msa_json", "af3_msa", "a3m", "msa_a3m"})
+_TEMPLATE_INPUT_ROLES = frozenset({"template", "templates", "receptor_template", "template_cif", "template_pdb"})
+_MSA_CAPABLE_TOKENS = ("protenix", "af2", "af3", "alphafold", "boltz", "colabfold", "cofold", "fold")
+
+
+def _extract_job_execution_conditions(
+    conn: sqlite3.Connection,
+    run_id: str,
+    job_id: str | None,
+    capability: str,
+    doc: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Extract purely objective execution conditions from a job's existing admission manifest (no causal prose)."""
+    cap_str = str(capability or "")
+    cap_low = cap_str.lower()
+    inputs = _read_admission_inputs(conn, job_id)
+    ts_ref = str((inputs.get("target_spec") or {}).get("artifact_ref") or "").strip()
+
+    def _is_real_bound(role_names: frozenset[str]) -> tuple[bool | None, str | None]:
+        matched_role = None
+        for rname, pin in inputs.items():
+            if str(rname).lower() in role_names and isinstance(pin, dict):
+                matched_role = (rname, pin)
+                break
+        if matched_role is None:
+            return None, None
+        _, pin = matched_role
+        aref = str(pin.get("artifact_ref") or "").strip()
+        if not aref or (ts_ref and aref == ts_ref):
+            # Placeholder sentinel pointing at target_spec.json itself -> not a bound MSA/template artifact
+            return False, None
+        try:
+            arow = conn.execute(
+                "SELECT kind, rel_path FROM artifacts WHERE run_id=? AND artifact_ref=? LIMIT 1",
+                (run_id, aref),
+            ).fetchone()
+            if arow and str(arow[0] or "").lower() in ("gx_target_spec", "target_spec", "gx_evaluation_criteria"):
+                return False, None
+        except sqlite3.Error:
+            pass
+        return True, aref
+
+    msa_bound, msa_ref = _is_real_bound(_MSA_INPUT_ROLES)
+    tpl_bound, tpl_ref = _is_real_bound(_TEMPLATE_INPUT_ROLES)
+
+    # Corroborate with objective msa_reuse field in cohort document when present
+    if isinstance(doc, Mapping) and isinstance(doc.get("msa_reuse"), Mapping):
+        used_flag = doc["msa_reuse"].get("used")
+        if isinstance(used_flag, bool):
+            msa_bound = used_flag
+
+    tags_zh: list[str] = []
+    tags_en: list[str] = []
+    if msa_bound is True:
+        tags_zh.append("含受体MSA")
+        tags_en.append("receptor_msa=bound")
+    elif msa_bound is False:
+        tags_zh.append("无受体MSA")
+        tags_en.append("receptor_msa=none")
+    if tpl_bound is True:
+        tags_zh.append("含模板")
+        tags_en.append("template=bound")
+
+    return {
+        "capability": cap_str,
+        "receptor_msa_bound": msa_bound,
+        "receptor_msa_ref": msa_ref,
+        "template_bound": tpl_bound,
+        "template_ref": tpl_ref,
+        "summary_zh": "、".join(tags_zh),
+        "summary_en": ", ".join(tags_en),
+    }
+
+
 def _audit_job_structure_hotspots(
     conn: sqlite3.Connection,
     assets: ArtifactService,
@@ -554,7 +673,9 @@ def _audit_job_structure_hotspots(
     candidate_struct_path: str | None = None,
     contact_cutoff: float = 4.0,
     clash_cutoff: float = 2.0,
+    min_hotspot_hits: int | None = None,
     through_event: int | None = None,
+    target_struct_cache: dict[str, Any] | None = None,
 ) -> dict[str, Any] | None:
     """Independently compute clash-filtered hotspot hits from that candidate's bound coordinates (outside write tx)."""
     if _sm is None or not job_id or conn.in_transaction:
@@ -660,6 +781,13 @@ def _audit_job_structure_hotspots(
         rec_chain = parsed.chain(rec_id)
         if rec_chain is None:
             return None
+        ts_struct_sha = str((spec.get("structure") or {}).get("sha256") or "").strip() if isinstance(spec.get("structure"), Mapping) else ""
+        if target_struct_cache is not None and ts_struct_sha and ts_struct_sha in target_struct_cache:
+            bound_target_struct = target_struct_cache[ts_struct_sha]
+        else:
+            bound_target_struct = _load_bound_target_structure(conn, assets, run_id, spec, through_event=through_event)
+            if target_struct_cache is not None and ts_struct_sha:
+                target_struct_cache[ts_struct_sha] = bound_target_struct
         audit = _sm.check_clashes_and_hotspots(
             parsed,
             ligand_chain_id=lig_chain.chain_id,
@@ -667,6 +795,9 @@ def _audit_job_structure_hotspots(
             hotspots=spec.get("hotspot_residues") or (),
             clash_cutoff_angstrom=clash_cutoff,
             hotspot_contact_cutoff_angstrom=contact_cutoff,
+            min_hotspot_hits=min_hotspot_hits,
+            target_spec=spec,
+            reference_structure=bound_target_struct,
         )
         audit["structure_artifact_ref"] = chosen[0]
         audit["structure_sha256"] = chosen[1]
@@ -713,6 +844,8 @@ def build_evidence_table(
             frozen["min_hotspot_hits"] = frozen_criteria_override["min_hotspot_contacts"]
 
     sci_receipts = _load_sci_receipts_by_job(conn, run_id, through_event=through_event)
+    target_struct_cache: dict[str, Any] = {}
+    job_conditions_cache: dict[str, dict[str, Any]] = {}
 
     rows: list[dict[str, Any]] = []
     evaluation_records: list[dict[str, Any]] = []
@@ -1054,6 +1187,10 @@ def build_evidence_table(
                 continue
 
             job_receipt = sci_receipts.get(str(job_id)) if job_id else None
+            cond_key = f"{job_id or ''}|{cap}|{aref}"
+            if cond_key not in job_conditions_cache:
+                job_conditions_cache[cond_key] = _extract_job_execution_conditions(conn, run_id, job_id, cap, doc=doc)
+            exec_conds = job_conditions_cache[cond_key]
             target_id = doc.get("target_id")
             doc_chain = doc.get("lineage_chain") if isinstance(doc.get("lineage_chain"), list) else None
 
@@ -1113,6 +1250,7 @@ def build_evidence_table(
                 )
 
                 # Clash-filtered hotspot verification strictly on THIS candidate's bound structure file
+                min_hs_for_audit = None if crit_unresolved else eval_criteria.get("min_hotspot_hits")
                 hs_audit = _audit_job_structure_hotspots(
                     conn,
                     assets,
@@ -1122,7 +1260,9 @@ def build_evidence_table(
                     candidate_struct_path=conf_path,
                     contact_cutoff=float(eval_criteria.get("contact_cutoff_angstrom") or 4.0),
                     clash_cutoff=float(eval_criteria.get("min_clash_angstrom") or 2.0),
+                    min_hotspot_hits=int(min_hs_for_audit) if min_hs_for_audit is not None else None,
                     through_event=through_event,
+                    target_struct_cache=target_struct_cache,
                 )
                 eval_metrics: list[dict[str, Any]] = []
 
@@ -1220,6 +1360,7 @@ def build_evidence_table(
                             "origin_kind": origin_kind,
                             "eval_role": eval_role,
                             "reported_verdict": verdicts.get("overall_verdict"),
+                            "execution_conditions": exec_conds,
                         }
                     obs_list.append(pose_obs)
                     eval_metrics.append({
@@ -1236,7 +1377,11 @@ def build_evidence_table(
                     eff_hits = int(hs_audit["effective_hotspot_hits"])
                     raw_hits = int(hs_audit["raw_hotspot_hits"])
                     severe_clashes = int(hs_audit["cross_interface_severe_clash_count"])
+                    unresolved_hs = int(hs_audit.get("unresolved_hotspot_count") or 0)
+                    audit_verdict = str(hs_audit.get("hotspot_verdict") or "")
+                    res_strategy = str(hs_audit.get("hotspot_resolution_strategy") or "")
                     excl_by_clash = max(0, raw_hits - eff_hits)
+                    hs_unresolved_affects_gate = (not crit_unresolved) and (audit_verdict == "UNASSESSED")
                     hs_note = (
                         f"CRITERIA_UNRESOLVED: criteria_sha256={crit_sha}; "
                         if crit_unresolved else ""
@@ -1245,6 +1390,10 @@ def build_evidence_table(
                         f"cross_interface_severe_clashes={severe_clashes}, "
                         f"excluded_by_clash={excl_by_clash}"
                     )
+                    if unresolved_hs > 0:
+                        hs_note += f", unresolved_hotspots={unresolved_hs}"
+                    if res_strategy:
+                        hs_note += f", resolution={res_strategy}"
                     obs_list.append({
                         "candidate": seq,
                         "canonical_entity_key": canon_key,
@@ -1257,7 +1406,7 @@ def build_evidence_table(
                         "unit": "1",
                         "operator": ">=" if min_hs_thr is not None else None,
                         "threshold": float(min_hs_thr) if min_hs_thr is not None else None,
-                        **({"status_override": "UNASSESSED"} if crit_unresolved else {}),
+                        **({"status_override": "UNASSESSED"} if (crit_unresolved or hs_unresolved_affects_gate) else {}),
                         "reference_pose_ref": hs_audit.get("structure_sha256"),
                         "source_artifact_ref": aref,
                         "criteria_sha256": crit_sha,
@@ -1265,11 +1414,12 @@ def build_evidence_table(
                         "origin_kind": origin_kind,
                         "eval_role": eval_role,
                         "reported_verdict": verdicts.get("site_contact_verdict"),
+                        "execution_conditions": exec_conds,
                         "note": hs_note,
                     })
                     hs_status = (
                         "UNASSESSED"
-                        if crit_unresolved
+                        if (crit_unresolved or hs_unresolved_affects_gate)
                         else (
                             "OBSERVED_NO_THRESHOLD"
                             if min_hs_thr is None
@@ -1281,6 +1431,8 @@ def build_evidence_table(
                         "value": eff_hits,
                         "raw_hotspot_hits": raw_hits,
                         "cross_interface_severe_clash_count": severe_clashes,
+                        "unresolved_hotspot_count": unresolved_hs,
+                        "hotspot_resolution_strategy": res_strategy or None,
                         "threshold": min_hs_thr,
                         "status": hs_status,
                     })
@@ -1339,6 +1491,7 @@ def build_evidence_table(
                     "origin_kind": origin_kind,
                     "eval_role": eval_role,
                     "dual_window": dual_win,
+                    "execution_conditions": exec_conds,
                     "hotspot_audit": hs_audit,
                     "scientific_receipt": job_receipt,
                     "reported_verdict": verdicts.get("overall_verdict"),
@@ -1552,6 +1705,8 @@ def build_evidence_table(
         }
         if obs.get("note"):
             row["note"] = str(obs["note"])
+        if isinstance(obs.get("execution_conditions"), Mapping):
+            row["execution_conditions"] = dict(obs["execution_conditions"])
         rows.append(row)
 
         if erole == "candidate_eval":
@@ -1950,15 +2105,27 @@ def enforce_evidence_grounded_presentation(
     no_thr_rows = [r for r in rows if r.get("status") == "OBSERVED_NO_THRESHOLD"]
     promotable = list(facts.get("promotable_candidates") or ())
 
+    def _cond_tag(row: Mapping[str, Any]) -> str:
+        ec = row.get("execution_conditions")
+        if not isinstance(ec, Mapping):
+            return ""
+        txt = str(ec.get("summary_zh" if zh else "summary_en") or "").strip()
+        return f" [{txt}]" if txt else ""
+
     # Build deterministic factual snippets strictly from evidence_table
     unmet_bits = [
-        f"{r['candidate']} ({r['capability'] or r['dimension']}: {r['metric_id']}={r['value']} {r['unit']} "
+        f"{r['candidate']} ({r['capability'] or r['dimension']}{_cond_tag(r)}: {r['metric_id']}={r['value']} {r['unit']} "
         f"vs {r['operator']} {r['threshold']} {r['unit']}, ref={r.get('reference_pose_ref') or 'N/A'} -> UNMET)"
         for r in unmet_rows[:4]
     ]
     unassessed_bits = [
-        f"{r['dimension']} ({r['capability']} -> UNASSESSED)"
-        for r in unassessed_rows[:4]
+        (
+            f"{r['candidate']} ({r['capability'] or r['dimension']}{_cond_tag(r)}: {r['metric_id']} -> UNASSESSED)"
+            if (r.get("candidate") and "," not in str(r.get("candidate")) and r.get("candidate") != "ALL"
+                and r.get("dimension") not in ("interface_developability_ec4", "experimental_binding_kd"))
+            else f"{r['dimension']} ({r['capability']} -> UNASSESSED)"
+        )
+        for r in unassessed_rows[:6]
     ]
     no_thr_bits = [
         f"{r['candidate']} {r['metric_id']}={r['raw_display']} (source={r.get('source_artifact_ref') or 'N/A'}, OBSERVED_NO_THRESHOLD)"
@@ -2099,7 +2266,11 @@ def render_evidence_table_markdown(evidence_table: Mapping[str, Any], *, zh: boo
             val_txt = r.get("raw_display") or ("UNASSESSED" if r.get("value") is None else str(r.get("value")))
             ref_pose = r.get("reference_pose_ref") or "—"
             src = r.get("source_artifact_ref") or "—"
+            ec = r.get("execution_conditions") if isinstance(r.get("execution_conditions"), Mapping) else None
+            cond_txt = str(ec.get("summary_zh" if zh else "summary_en") or "").strip() if ec else ""
             dim_tool = f"{r.get('dimension', '')} · {r.get('capability', '')}".strip(" ·")
+            if cond_txt:
+                dim_tool = f"{dim_tool} [{cond_txt}]"
             lines.append(
                 f"| {r.get('candidate', '')} | {dim_tool} | {r.get('metric_id', '')} | {val_txt} | {ref_pose} | {rule} | **{r.get('status', '')}** | {src} |"
             )

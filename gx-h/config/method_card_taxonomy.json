@@ -2778,7 +2778,7 @@
         "primary_generator": "rfd4-macrocycle-design@1",
         "generator_priority_order": [
           "rfd4-macrocycle-design@1",
-          "rfpeptides-macrocycle-design@1",
+          "rfpeptides-macrocycle-design@2",
           "colabdesign-macrocycle-design@1",
           "macrocycle-boltzgen-generate@4"
         ],
@@ -2860,7 +2860,7 @@
           },
           {
             "id": "wf-macrocycle-rfpeptides",
-            "generator": "rfpeptides-macrocycle-design@1",
+            "generator": "rfpeptides-macrocycle-design@2",
             "sequence_designer": "mpnn-sequence-design@3",
             "bridge": "rosetta-macrocycle-bridge@1",
             "stage1_filter": "macrocycle-stage1-filter@7",
@@ -4273,6 +4273,60 @@
         "forbidden_sites_role": "steric_exclusion"
       },
       "selection_weight": 72,
+      "selection_tier": "secondary_macrocycle_generator"
+    },
+    {
+      "capability_version": "rfpeptides-macrocycle-design@2",
+      "provider": "org.gx.macrocycle-rfpeptides@1.1.0",
+      "portable_sha256": "909905ff3e40095f6fa608cee4c0d66b89cf98cf717ccf1dcb16f55569edae72",
+      "provider_sha256": "540643c65b06eff189f5a012e954ec5aea45702f14fdbc08393020f21bebd806",
+      "views": [
+        "model"
+      ],
+      "resource_form": "model",
+      "implementation_mode": "deep_learning_model",
+      "step_purposes": [
+        "generation",
+        "backbone_design"
+      ],
+      "taxonomy_paths": [
+        {
+          "domain": "protein_engineering",
+          "domain_zh": "蛋白工程",
+          "activity": "de_novo_design",
+          "activity_zh": "从头设计",
+          "task": "cyclic_peptide_binder_generation",
+          "task_zh": "环肽结合剂生成"
+        },
+        {
+          "domain": "peptide_design",
+          "domain_zh": "多肽设计",
+          "activity": "macrocycle_design",
+          "activity_zh": "大环肽设计",
+          "task": "receptor_targeted_macrocycle_generation",
+          "task_zh": "靶向受体的环肽生成"
+        }
+      ],
+      "object_tags": [
+        "cyclic_peptide",
+        "macrocycle",
+        "环肽",
+        "大环肽",
+        "protein_complex"
+      ],
+      "produces": {
+        "entity_type": "cyclic_peptide_binder",
+        "topology": "cyclic",
+        "modifies_receptor": false,
+        "produces_cyclic_peptide_binder": true
+      },
+      "acts_on": {
+        "fixed_receptor": true,
+        "designed_entity": "cyclic_peptide_binder",
+        "hotspot_role": "binding_interface",
+        "forbidden_sites_role": "steric_exclusion"
+      },
+      "selection_weight": 76,
       "selection_tier": "secondary_macrocycle_generator"
     },
     {

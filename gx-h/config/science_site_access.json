@@ -104,6 +104,9 @@
     "org.gx.macrocycle-rfpeptides@1.0.0": [
       "rfpeptides-macrocycle-design@1"
     ],
+    "org.gx.macrocycle-rfpeptides@1.1.0": [
+      "rfpeptides-macrocycle-design@2"
+    ],
     "org.gx.seq-mpnn@1.1.0": [
       "mpnn-sequence-design@2"
     ],
@@ -328,6 +331,9 @@
     ],
     "org.gx.macrocycle-rfpeptides@1.0.0": [
       "rfpeptides-macrocycle-design@1"
+    ],
+    "org.gx.macrocycle-rfpeptides@1.1.0": [
+      "rfpeptides-macrocycle-design@2"
     ],
     "org.gx.model-apnovo@1.1.0": [
       "apnovo-motif-scaffold@2"

@@ -20,6 +20,7 @@ from .parser import (
     ResidueRecord,
     StructConnRecord,
 )
+from .residue_resolver import TargetChainMap, normalize_ins_code, resolve_hotspots_on_chain
 
 
 def _dist(a: Vec3, b: Vec3) -> float:
@@ -485,6 +486,9 @@ def check_clashes_and_hotspots(
     hotspot_contact_cutoff_angstrom: float = 4.0,
     min_hotspot_hits: int | None = None,
     crosswalk: Sequence[Mapping[str, Any]] | None = None,
+    target_spec: Mapping[str, Any] | None = None,
+    reference_structure: ParsedStructure | None = None,
+    target_chain_map: TargetChainMap | None = None,
 ) -> dict[str, Any]:
     """Decoupled intra-ring clash, cross-interface severe clash (< 2.0 A), and
     clash-filtered hotspot contact (< 4.0 A excluding < 2.0 A interpenetration).
@@ -566,50 +570,48 @@ def check_clashes_and_hotspots(
                         clashing_receptor_auth_seqs.add(rr.auth_seq_id)
                         clashing_receptor_label_seqs.add(rr.label_seq_id)
 
-    # 3) Clash-filtered hotspot hits (< 4.0 A AND NOT clashing < 2.0 A)
+    # 3) Clash-filtered hotspot hits (< 4.0 A AND NOT clashing < 2.0 A) via unified residue resolver
     hotspot_details: list[dict[str, Any]] = []
     raw_hits = 0
     effective_hits = 0
     clashing_hotspots: list[dict[str, Any]] = []
+    unresolved_hotspots: list[dict[str, Any]] = []
+    resolution_strategy = "none"
 
     if rec is not None and hotspots:
-        by_auth = rec.by_auth_seq()
-        by_label = rec.by_label_seq()
-        # Build optional author->label crosswalk lookup
-        auth_to_label: dict[int, int] = {}
-        if crosswalk:
-            for row in crosswalk:
-                anum = row.get("auth_seq_id", row.get("author_number"))
-                lnum = row.get("label_seq_id", row.get("label_number"))
-                if anum is not None and lnum is not None:
-                    auth_to_label[int(anum)] = int(lnum)
-
+        resolved_items, resolution_strategy = resolve_hotspots_on_chain(
+            rec,
+            hotspots,
+            target_spec=target_spec,
+            reference_structure=reference_structure,
+            crosswalk=crosswalk,
+            target_chain_map=target_chain_map,
+        )
         lig_heavy = [a for r in lig.residues for a in r.heavy_atoms(include_backbone=True, include_sidechain=True)]
 
-        for hs in hotspots:
-            hs_num = hs.get("number", hs.get("auth_seq_id", hs.get("residue_number")))
-            if hs_num is None:
-                continue
-            hs_num_i = int(hs_num)
-            expected_res = str(hs.get("expected_residue") or hs.get("comp_id") or "").upper()
-            rr = by_auth.get(hs_num_i)
-            # If receptor in predicted file was renumbered to 1..N (label numbering), fall back via crosswalk
-            if rr is None or (expected_res and rr.comp_id.upper() != expected_res and rr.one_letter != expected_res):
-                mapped_label = auth_to_label.get(hs_num_i)
-                if mapped_label is not None and mapped_label in by_label:
-                    cand = by_label[mapped_label]
-                    if not expected_res or cand.comp_id.upper() == expected_res or cand.one_letter == expected_res:
-                        rr = cand
-            if rr is None:
-                hotspot_details.append({
+        for item in resolved_items:
+            hs_num_i = item["declared_number"]
+            hs_ins = item["declared_ins_code"]
+            expected_res = item["expected_residue"]
+            rr = item["observed_residue"]
+            res_status = item["status"]
+            res_note = item["note"]
+
+            if res_status != "RESOLVED" or rr is None:
+                entry = {
                     "declared_number": hs_num_i,
+                    "declared_ins_code": hs_ins or None,
                     "expected_residue": expected_res or None,
                     "resolved": False,
+                    "resolution_status": res_status,
+                    "resolution_note": res_note,
                     "min_distance_angstrom": None,
                     "raw_hit": False,
                     "severe_clash": False,
                     "effective_hit": False,
-                })
+                }
+                hotspot_details.append(entry)
+                unresolved_hotspots.append(entry)
                 continue
 
             min_d = float("inf")
@@ -634,11 +636,15 @@ def check_clashes_and_hotspots(
                 effective_hits += 1
             entry = {
                 "declared_number": hs_num_i,
+                "declared_ins_code": hs_ins or None,
                 "resolved_auth_seq_id": rr.auth_seq_id,
+                "resolved_ins_code": normalize_ins_code(rr.ins_code) or None,
                 "resolved_label_seq_id": rr.label_seq_id,
                 "comp_id": rr.comp_id,
                 "expected_residue": expected_res or None,
                 "resolved": True,
+                "resolution_status": "RESOLVED",
+                "resolution_note": res_note,
                 "min_distance_angstrom": round(min_d, 4) if math.isfinite(min_d) else None,
                 "raw_hit": raw_hit,
                 "severe_clash": has_severe_clash,
@@ -648,13 +654,21 @@ def check_clashes_and_hotspots(
             if has_severe_clash:
                 clashing_hotspots.append(entry)
 
+    unresolved_count = len(unresolved_hotspots)
     hotspot_verdict: str
     if not hotspots or rec is None:
         hotspot_verdict = "UNASSESSED"
     elif min_hotspot_hits is None:
-        hotspot_verdict = "OBSERVED_NO_THRESHOLD"
+        hotspot_verdict = (
+            "UNASSESSED"
+            if (unresolved_count > 0 and unresolved_count == len(hotspot_details))
+            else "OBSERVED_NO_THRESHOLD"
+        )
     elif effective_hits >= int(min_hotspot_hits):
         hotspot_verdict = "MET"
+    elif unresolved_count > 0 and (effective_hits + unresolved_count) >= int(min_hotspot_hits):
+        # Unresolved site(s) could alter pass/fail outcome: report honestly as UNASSESSED, never false UNMET!
+        hotspot_verdict = "UNASSESSED"
     else:
         hotspot_verdict = "UNMET"
 
@@ -676,6 +690,9 @@ def check_clashes_and_hotspots(
         "effective_hotspot_hits": effective_hits,
         "clashing_hotspot_count": len(clashing_hotspots),
         "clashing_hotspots": clashing_hotspots,
+        "unresolved_hotspot_count": unresolved_count,
+        "unresolved_hotspots": unresolved_hotspots,
+        "hotspot_resolution_strategy": resolution_strategy,
         "min_hotspot_hits": min_hotspot_hits,
         "hotspot_verdict": hotspot_verdict,
         "hotspot_details": hotspot_details,

@@ -266,7 +266,7 @@ def deliver(conn, brief, limit):
     # JSON escaping can expand the goal beyond its UTF-8 excerpt size.
     if _size(packet) > room:
         packet["goal"] = _excerpt(brief["goal"], 96)
-    if brief.get("effort_guidance"):
+    if brief.get("effort_guidance") and limit >= 16384:
         packet["effort_guidance"] = brief["effort_guidance"]
         if _size(packet) > room:
             packet.pop("effort_guidance", None)
@@ -453,6 +453,10 @@ def deliver(conn, brief, limit):
         _pack_pinned_header(max_floor=min(room // 4, 8192))
     if brief.get("capability_summary") and limit < 16384:
         _pack_capability_summary()
+    if brief.get("effort_guidance") and limit < 16384:
+        packet["effort_guidance"] = brief["effort_guidance"]
+        if _size(packet) > room:
+            packet.pop("effort_guidance", None)
     for report in [*adverse, *ordinary]:
         if report["report_ref"] in placed:
             continue

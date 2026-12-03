@@ -23,10 +23,46 @@ _EFFORT_COMMON_GUIDANCE = (
     "All efforts share PI-granted permissions and budget, with no fixed tool count, channel count, or required order."
 )
 
+EFFORT_PROTEIN_DESIGN_TARGETS = {
+    "quick": {
+        "min_structures": None,
+        "min_methods_per_stage": 1,
+        "min_total_distinct_methods": 1,
+        "multi_seed": False,
+        "beyond_top1": True,
+        "retain_multi_model_structures": True,
+        "min_retained_structures_per_model_run": 3,
+        "evaluate_before_filtering": True,
+    },
+    "medium": {
+        "min_structures": 50,
+        "min_methods_per_stage": 3,
+        "min_total_distinct_methods": 3,
+        "multi_seed": True,
+        "beyond_top1": True,
+        "retain_multi_model_structures": True,
+        "min_retained_structures_per_model_run": 5,
+        "evaluate_before_filtering": True,
+    },
+    "deep": {
+        "min_structures": 100,
+        "min_methods_per_stage": 3,
+        "min_total_distinct_methods": 7,  # strictly >6 distinct methods unless fewer compatible methods exist
+        "multi_seed": True,
+        "beyond_top1": True,
+        "retain_multi_model_structures": True,
+        "min_retained_structures_per_model_run": 5,
+        "evaluate_before_filtering": True,
+    },
+}
+
 EFFORT_GUIDANCE = {
     "quick": (
         "PI effort=quick: prioritize obtaining the first usable direct evidence on a focused primary route; "
         "keep branching and sampling lean unless an error or key ambiguity prevents a usable answer. "
+        "For protein design or structure prediction/refolding tasks, still avoid keeping only a model's top-1 output "
+        "structure: retain multiple model output structures/samples where supported (e.g., >=3 models/samples or "
+        "full structures/ and cohort outputs) and screen them via downstream evaluation rather than pre-truncating to top-1. "
         + _EFFORT_COMMON_GUIDANCE
     ),
     "medium": (
@@ -34,7 +70,14 @@ EFFORT_GUIDANCE = {
         "methods, models, or routes (e.g., ~2+ complementary routes where helpful). "
         "For strongly stochastic steps, check result stability across multiple distinct seeds. "
         "For candidate-generating tasks, explore a batch of candidates, screen them with task-appropriate "
-        "metrics, and retain top-performing and representatively diverse candidates for re-evaluation. "
+        "metrics, and retain top-performing and representatively diverse candidates for re-evaluation "
+        "(do not narrow to top-1 only). "
+        "For protein-design or refolding tasks (protein, binder, peptide, macrocycle, or enzyme design/refolding): "
+        "generate/evaluate at least >=50 candidate structures/designs, do not retain only each model's top-1 output "
+        "structure (request multi-model/multi-sample/multi-seed outputs where supported, retain multiple output "
+        "structures from structures/ or cohort batches, and evaluate before filtering), carry multiple top and diverse "
+        "candidates forward rather than only top-1, use multiple distinct seeds, and compare >=3 distinct "
+        "methods/models at each key stage where compatible methods exist (unless fewer methods are available). "
         "When independent methods diverge in ways that affect selection, run targeted controls or ablations. "
         + _EFFORT_COMMON_GUIDANCE
     ),
@@ -44,7 +87,13 @@ EFFORT_GUIDANCE = {
         "For stochastic steps that affect conclusions, use more distinct seeds and expand sampling during "
         "candidate generation. "
         "In re-evaluation, cover high-scoring candidates, representatives from distinct routes, and candidates "
-        "where models clearly disagree. "
+        "where models clearly disagree (do not narrow to top-1 only). "
+        "For protein-design or refolding tasks (protein, binder, peptide, macrocycle, or enzyme design/refolding): "
+        "generate/evaluate at least >=100 candidate structures/results across multiple distinct seeds and "
+        "routes, do not retain only each model's top-1 output structure (request multi-model/multi-sample/multi-seed "
+        "outputs where supported, retain multiple output structures from structures/ or cohort batches, and evaluate "
+        "before filtering), carry multiple top, diverse, and model-disagreement candidates forward rather than only top-1, "
+        "and deploy >6 distinct methods/models across the campaign (unless fewer compatible methods are available). "
         "Combine task-appropriate metrics, consensus across independent methods, cross-seed stability, and "
         "necessary ablations to determine under which conditions conclusions hold. "
         + _EFFORT_COMMON_GUIDANCE
@@ -54,6 +103,10 @@ EFFORT_GUIDANCE = {
 
 def effort_guidance_for(effort_level: str | None) -> str:
     return EFFORT_GUIDANCE.get(str(effort_level or "quick"), "")
+
+
+def effort_targets_for(effort_level: str | None) -> dict[str, int | bool | None]:
+    return dict(EFFORT_PROTEIN_DESIGN_TARGETS.get(str(effort_level or "quick"), EFFORT_PROTEIN_DESIGN_TARGETS["quick"]))
 
 
 def cli_spec(args):

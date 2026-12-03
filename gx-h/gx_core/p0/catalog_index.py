@@ -177,7 +177,18 @@ def _installed(root, directory, revisions):
                 **({"catalog_kind": declared_kind} if declared_kind in ("research", "database") else {}),
             )
             if tax:
-                row_entry.update(tax)
+                extra_aliases = tax.get("extra_aliases") or ()
+                extra_tags = tax.get("extra_tags") or ()
+                extra_tags_zh = tax.get("extra_tags_zh") or ()
+                row_entry.update({k: v for k, v in tax.items() if k not in ("extra_aliases", "extra_tags", "extra_tags_zh")})
+                if extra_aliases:
+                    row_entry["aliases"] = list(dict.fromkeys([*row_entry["aliases"], *extra_aliases]))
+                if extra_tags:
+                    row_entry["gx_capability_tags"] = list(dict.fromkeys([*row_entry["gx_capability_tags"], *extra_tags]))
+                if extra_tags_zh:
+                    row_entry["gx_capability_tags_zh"] = list(dict.fromkeys([*row_entry["gx_capability_tags_zh"], *extra_tags_zh]))
+                if extra_tags or extra_tags_zh:
+                    row_entry["capability_tags"] = list(dict.fromkeys([*row_entry["gx_capability_tags"], *row_entry["gx_capability_tags_zh"]]))
             rows.append(row_entry)
             provided.add(cap)
     rows.extend(dict(card, provider=None, collections=[], aliases=[],
@@ -418,7 +429,7 @@ _EQUIVALENTS = (
     ("復折疊", "复折叠", "複折疊", "共折疊", "共折叠", "正交共折疊", "正交共折叠", "正交重折", "重折",
      "正交結構驗證", "正交结构验证", "cofold", "co-fold", "co_folding", "refold", "orthogonal_refold", "fold_orthogonal"),
     ("結構預測", "结构预测", "structure_prediction", "structure prediction"),
-    ("多序列比對", "多序列比对", "msa", "msa搜索", "msa_search", "multiple sequence alignment", "multiple sequence alignments"),
+    ("多序列比對", "多序列比对", "msa", "msa搜索", "msa_search", "mmseqs", "mmseqs2", "multiple sequence alignment", "multiple sequence alignments"),
     ("模板搜索", "模板檢索", "template_search", "template search"),
     ("閉環", "闭环", "閉合", "闭合", "環化", "环化", "首尾成環", "首尾成环", "共價閉環", "共价闭环",
      "closure", "cyclization", "cyclic"),
@@ -1091,7 +1102,7 @@ def query(conn, run_id, brief, args, inputs):
                         break
         sel_weight = int(row.get("selection_weight") or 50)
         priority_bonus = (
-            max(0.0, (sel_weight - 50) * 0.6)
+            (sel_weight - 50) * 0.6
             if (not superseded and not item["missing"] and item["domain_fit"] != "unsupported")
             else 0.0
         )

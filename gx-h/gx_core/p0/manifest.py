@@ -1,4 +1,5 @@
 """Freeze the execution inputs at Job admission and attach the detached runner's outcome."""
+import json
 import platform
 import re
 from pathlib import Path
@@ -295,14 +296,14 @@ def _resolve_required_governed_roles(conn, run_id, cap, *, local=None, bundle=No
     return None
 
 
-def _verify_cohort_lineage(conn, run_id, branch_id, entry, *, explicitly_adopted=False):
+def _verify_cohort_lineage(conn, run_id, branch_id, entry, *, explicitly_adopted=False, _seen=frozenset()):
     """Verify upstream lineage for candidate_cohort / parent_cohort inputs within this Run."""
     from . import seat_routing
 
     art_ref = entry["artifact_ref"]
     supplied_sha = entry["sha256"]
     art_row = conn.execute(
-        "SELECT run_id, job_id, sha256, origin FROM artifacts WHERE artifact_ref=? AND run_id=?",
+        "SELECT run_id, job_id, sha256, origin, namespace, kind, provenance_json FROM artifacts WHERE artifact_ref=? AND run_id=?",
         (art_ref, run_id),
     ).fetchone()
     if art_row is None or art_row["sha256"] != supplied_sha:
@@ -317,6 +318,38 @@ def _verify_cohort_lineage(conn, run_id, branch_id, entry, *, explicitly_adopted
         )
     origin = (art_row["origin"] or "").strip().upper()
     job_id = art_row["job_id"]
+    if (
+        origin == "BACKEND"
+        and art_row["namespace"] == f"{run_id}/filtered_views"
+        and art_row["kind"] == "gx_candidate_cohort"
+        and art_ref not in _seen
+    ):
+        try:
+            prov = json.loads(art_row["provenance_json"] or "{}")
+        except ValueError:
+            prov = {}
+        parent_ref = prov.get("parent_cohort_artifact_ref") if isinstance(prov, dict) else None
+        parent_sha = prov.get("parent_cohort_sha256") if isinstance(prov, dict) else None
+        if isinstance(parent_ref, str) and parent_ref and isinstance(parent_sha, str) and parent_sha:
+            parent_lineage = _verify_cohort_lineage(
+                conn,
+                run_id,
+                branch_id,
+                {"artifact_ref": parent_ref, "sha256": parent_sha, "role": entry.get("role")},
+                explicitly_adopted=explicitly_adopted,
+                _seen=_seen | {art_ref},
+            )
+            return {
+                "role": "candidate_cohort",
+                "input_role": entry.get("role"),
+                "artifact_ref": art_ref,
+                "sha256": supplied_sha,
+                "origin": origin,
+                "parent_cohort_artifact_ref": parent_ref,
+                "parent_cohort_sha256": parent_sha,
+                "parent_lineage": parent_lineage,
+                "lineage_status": "verified_filtered_cohort_view",
+            }
     if origin == "JOB_OUTPUT":
         if not job_id:
             _refuse(

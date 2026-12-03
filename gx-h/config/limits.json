@@ -104,7 +104,7 @@
     "max_concurrent_active_paths": 2,
     "max_literature_replanning_rounds": 3,
     "paid_external_calls": 0,
-    "automatic_gpu_job_budget": 32,
+    "automatic_gpu_job_budget": 256,
     "automatic_new_weight_downloads": 0
   },
   "task_budget": {
@@ -139,6 +139,16 @@
       "api_calls": 300,
       "tokens": 9007199254740991,
       "wall_hours": 24
+    },
+    "oauth_deep_large": {
+      "worker_tasks": 2000,
+      "job_submissions": 1000,
+      "cpu_seconds": 1000000,
+      "gpu_jobs": 256,
+      "gpu_minutes": 5120,
+      "api_calls": 2000,
+      "tokens": 9007199254740991,
+      "wall_hours": 72
     },
     "p0_extended": {
       "worker_tasks": 120,

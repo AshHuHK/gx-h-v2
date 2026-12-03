@@ -64,8 +64,8 @@
         "designed_entity": null,
         "evaluated_entity": "protein_structure"
       },
-      "selection_weight": 65,
-      "selection_tier": "orthogonal_tertiary",
+      "selection_weight": 35,
+      "selection_tier": "orthogonal_fallback",
       "optional_input_roles": [
         "msa_features"
       ]
@@ -106,7 +106,7 @@
         "designed_entity": null,
         "evaluated_entity": "protein_structure"
       },
-      "selection_weight": 50,
+      "selection_weight": 25,
       "selection_tier": "superseded_orthogonal"
     },
     {
@@ -156,8 +156,8 @@
         "fixed_receptor": true,
         "evaluated_entity": "cyclic_peptide_binder"
       },
-      "selection_weight": 65,
-      "selection_tier": "orthogonal_tertiary",
+      "selection_weight": 40,
+      "selection_tier": "orthogonal_fallback",
       "optional_input_roles": [
         "evaluation_criteria",
         "parent_cohort",
@@ -211,7 +211,7 @@
         "fixed_receptor": true,
         "evaluated_entity": "cyclic_peptide_binder"
       },
-      "selection_weight": 50,
+      "selection_weight": 25,
       "selection_tier": "superseded_orthogonal",
       "optional_input_roles": [
         "evaluation_criteria",
@@ -255,8 +255,8 @@
       "acts_on": {
         "evaluated_entity": "protein_sequence"
       },
-      "selection_weight": 90,
-      "selection_tier": "primary_feature_pipeline"
+      "selection_weight": 35,
+      "selection_tier": "fallback_slow_msa_search"
     },
     {
       "capability_version": "af3-msa-template-search@2",
@@ -294,7 +294,9 @@
       },
       "acts_on": {
         "evaluated_entity": "protein_sequence"
-      }
+      },
+      "selection_weight": 30,
+      "selection_tier": "superseded_fallback_msa"
     },
     {
       "capability_version": "af3-msa-template-search@1",
@@ -332,7 +334,9 @@
       },
       "acts_on": {
         "evaluated_entity": "protein_sequence"
-      }
+      },
+      "selection_weight": 25,
+      "selection_tier": "superseded_fallback_msa"
     },
     {
       "capability_version": "apnovo-motif-scaffold@3",
@@ -1011,7 +1015,8 @@
         "designed_entity": null,
         "evaluated_entity": "protein_structure"
       },
-      "selection_weight": 50,
+      "errata_version": "wave3.2",
+      "selection_weight": 75,
       "selection_tier": "superseded_primary",
       "optional_input_roles": [
         "msa_a3m"
@@ -1022,6 +1027,7 @@
       "provider": "org.gx.model-colabfold@1.0.0",
       "portable_sha256": "6fdf5f70cf953d0f6c4c517453a9352f6bf7d63c3489880d92128e3fa3f81847",
       "provider_sha256": "599a0753c3940ad1fb1ce379bbec854e918bfbeca9b5eb1a756473470078827a",
+      "errata_version": "wave3.2",
       "views": [
         "feature"
       ],
@@ -1055,7 +1061,28 @@
       },
       "acts_on": {
         "evaluated_entity": "protein_sequence"
-      }
+      },
+      "selection_weight": 115,
+      "selection_tier": "primary_feature_pipeline",
+      "default_route": "primary_protein_msa_search",
+      "extra_aliases": [
+        "MSA",
+        "MSA搜索",
+        "多序列比对",
+        "多序列比對",
+        "MMseqs2 MSA",
+        "ColabFold MSA"
+      ],
+      "extra_tags": [
+        "msa",
+        "msa_search",
+        "template_search"
+      ],
+      "extra_tags_zh": [
+        "多序列比对",
+        "MSA搜索",
+        "模板检索"
+      ]
     },
     {
       "capability_version": "deposited-backbone-qc@1",
@@ -5812,6 +5839,43 @@
       "provider": "org.gx.eval-cards.macrocycle@1.2.0",
       "portable_sha256": "3b27032f6c19a3b5d7f485bd1c7172e08ddbee4e7178305b76de150c081a89ed",
       "provider_sha256": "2350321e279eb9c99f29f5a8146c8dfb803321f14109dd19525b7d23ec78a23a"
+    },
+    {
+      "capability_version": "colabfold-af2-fold@2",
+      "provider": "org.gx.model-colabfold@1.1.0",
+      "portable_sha256": "87ee26677db11faec0d69d7a8a1c489e0bb90509c0e1cfbd6071afb2accd840a",
+      "provider_sha256": "73241e180a95528c24e533cba6665736a9ef867293d1cc898897ece493750f4d",
+      "errata_version": "wave3.2",
+      "selection_weight": 120,
+      "selection_tier": "primary_default",
+      "default_route": "primary_protein_af2_fold",
+      "extra_aliases": [
+        "复折叠",
+        "復折疊",
+        "正交复折叠",
+        "正交復折疊",
+        "蛋白折叠",
+        "蛋白结构预测"
+      ],
+      "extra_tags_zh": [
+        "复折叠",
+        "正交复折叠",
+        "蛋白折叠",
+        "蛋白结构预测"
+      ]
+    },
+    {
+      "capability_version": "af2-macrocycle-cofold-eval@1",
+      "provider": "org.gx.model-af2-macrocycle@1.0.0",
+      "portable_sha256": "ede6f9845d0e909562e85cecdde8cf52f096e2fbec4ad5ab93ca043cba0f35fb",
+      "provider_sha256": "dc09dcec864a6c592f83f564fd556eed48586475d89b9850ff65286ba84214c8",
+      "errata_version": "wave3.2",
+      "selection_weight": 100,
+      "selection_tier": "primary_default",
+      "extra_aliases": [
+        "复折叠",
+        "復折疊"
+      ]
     }
   ]
 }

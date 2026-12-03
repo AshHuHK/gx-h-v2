@@ -894,15 +894,17 @@ class Wave25BrainAutonomyTests(unittest.TestCase):
         self.assertEqual(meta_ts["chain_selection_source"], "target_spec.target_chain_id")
         self.assertEqual(resolved_via_ts["sequences"][0]["protein"]["sequence"], "MAGSTV")
 
-        # 5) Simplified & Traditional Chinese catalog discovery finds af3-msa-template-search@3 top-ranked
-        #    while keeping historical af3-msa-template-search@1/@2 directly inspectable and runnable.
+        # 5) Simplified & Traditional Chinese catalog discovery ranks fast colabfold-mmseqs-search@1 #1
+        #    ahead of slow af3-msa-template-search@3 while keeping historical @1/@2 directly inspectable and runnable.
         study = _open_wave25_study(self)
         q_trad = study.call(study.lead, "gx_query_catalog", {"kind": "all", "query": "多序列比對", "limit": 15}, "q-trad")
         q_simp = study.call(study.lead, "gx_query_catalog", {"kind": "all", "query": "多序列比对", "limit": 15}, "q-simp")
         refs_trad = [item["reference"] for item in q_trad["items"]]
         refs_simp = [item["reference"] for item in q_simp["items"]]
         self.assertEqual(refs_trad, refs_simp)
-        self.assertEqual(refs_trad[0], "af3-msa-template-search@3")
+        self.assertEqual(refs_trad[0], "colabfold-mmseqs-search@1")
+        self.assertIn("af3-msa-template-search@3", refs_trad[:6])
+        self.assertLess(refs_trad.index("colabfold-mmseqs-search@1"), refs_trad.index("af3-msa-template-search@3"))
         self.assertIn("protenix-v2-fold-msa@1", refs_trad[:4])
         q_v1 = study.call(
             study.lead, "gx_query_catalog",
@@ -3807,9 +3809,11 @@ class Wave25BrainAutonomyTests(unittest.TestCase):
         autonomous convergence without rigid counts, and survive brief pagination."""
         from gx_core.p0 import v62_lead
 
-        # 1) Developer instructions direct Lead to the brief's effort_guidance
+        # 1) Developer instructions direct Lead to effort_guidance and multi-structure retention before screening
         self.assertIn("effort_guidance", v6_native.RESEARCH_INSTRUCTIONS)
         self.assertIn("effort_guidance", v6_native.RUN_CLOSE_INSTRUCTIONS)
+        self.assertIn("do not keep only a model's top-1 output structure", v6_native.RESEARCH_INSTRUCTIONS)
+        self.assertIn("retain multiple output structures from each model run", v6_native.RUN_CLOSE_INSTRUCTIONS)
 
         # 2) Live working-plan briefs populate tier-specific effort_guidance for quick, medium, deep
         briefs = {}
@@ -3827,8 +3831,14 @@ class Wave25BrainAutonomyTests(unittest.TestCase):
             self.assertIn("no fixed tool count, channel count, or required order", guidance)
             briefs[effort] = (study, brief)
 
-        # quick: focused primary route, lean sampling
-        self.assertIn("focused primary route", briefs["quick"][1]["effort_guidance"])
+        # quick: focused primary route, lean sampling, still retains multiple model structures before filtering
+        quick_text = briefs["quick"][1]["effort_guidance"]
+        self.assertIn("focused primary route", quick_text)
+        self.assertIn("avoid keeping only a model's top-1 output structure", quick_text)
+        quick_targets = v6_goal.effort_targets_for("quick")
+        self.assertTrue(quick_targets["retain_multi_model_structures"])
+        self.assertTrue(quick_targets["evaluate_before_filtering"])
+        self.assertGreaterEqual(quick_targets["min_retained_structures_per_model_run"], 3)
 
         # medium: representative routes, multi-seed stability, candidate batch/screen/diverse re-eval, targeted controls/ablations
         med = briefs["medium"][1]["effort_guidance"]
@@ -3837,6 +3847,19 @@ class Wave25BrainAutonomyTests(unittest.TestCase):
         self.assertIn("explore a batch of candidates", med)
         self.assertIn("top-performing and representatively diverse candidates", med)
         self.assertIn("targeted controls or ablations", med)
+        self.assertIn(">=50 candidate structures", med)
+        self.assertIn("do not retain only each model's top-1 output structure", med)
+        self.assertIn("evaluate before filtering", med)
+        self.assertIn("rather than only top-1", med)
+        self.assertIn(">=3 distinct methods/models", med)
+        med_targets = v6_goal.effort_targets_for("medium")
+        self.assertEqual(med_targets["min_structures"], 50)
+        self.assertEqual(med_targets["min_methods_per_stage"], 3)
+        self.assertTrue(med_targets["multi_seed"])
+        self.assertTrue(med_targets["beyond_top1"])
+        self.assertTrue(med_targets["retain_multi_model_structures"])
+        self.assertTrue(med_targets["evaluate_before_filtering"])
+        self.assertGreaterEqual(med_targets["min_retained_structures_per_model_run"], 5)
 
         # deep: more distinct hypotheses/methods/routes, more seeds & expanded sampling, top/route/disagreement re-eval, validity conditions
         deep = briefs["deep"][1]["effort_guidance"]
@@ -3845,6 +3868,18 @@ class Wave25BrainAutonomyTests(unittest.TestCase):
         self.assertIn("high-scoring candidates, representatives from distinct routes, and candidates where models clearly disagree", deep)
         self.assertIn("consensus across independent methods, cross-seed stability, and necessary ablations", deep)
         self.assertIn("under which conditions conclusions hold", deep)
+        self.assertIn(">=100 candidate structures/results", deep)
+        self.assertIn("do not retain only each model's top-1 output structure", deep)
+        self.assertIn("evaluate before filtering", deep)
+        self.assertIn(">6 distinct methods/models", deep)
+        deep_targets = v6_goal.effort_targets_for("deep")
+        self.assertEqual(deep_targets["min_structures"], 100)
+        self.assertGreater(deep_targets["min_total_distinct_methods"], 6)
+        self.assertTrue(deep_targets["multi_seed"])
+        self.assertTrue(deep_targets["beyond_top1"])
+        self.assertTrue(deep_targets["retain_multi_model_structures"])
+        self.assertTrue(deep_targets["evaluate_before_filtering"])
+        self.assertGreaterEqual(deep_targets["min_retained_structures_per_model_run"], 5)
 
         # 3) Compact paginated delivery preserves effort_guidance intact while staying within brief_bytes
         deep_study, deep_brief = briefs["deep"]

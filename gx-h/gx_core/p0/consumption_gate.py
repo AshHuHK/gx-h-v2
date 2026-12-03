@@ -1310,7 +1310,7 @@ def materialize_filtered_cohort_if_needed(
             "excluded_members": blocked_list,
         },
     }
-    payload_bytes = ids.canonical_json(sliced)
+    payload_bytes = ids.canonical_json(sliced).encode("utf-8")
     slice_key = hashlib.sha256(
         f"{parent_sha}|{eff_purpose}|{snap_digest}".encode("utf-8")
     ).hexdigest()[:16]

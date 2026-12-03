@@ -199,7 +199,7 @@ def resolve_method_taxonomy(
                     "selection_weight", "selection_tier", "optional_input_roles",
                     "default_route", "eval_card", "workflow_card", "acts_on", "produces",
                     "errata_version", "independent_dimension", "cannot_override_pose_rmsd_failure",
-                    "compatibility_status",
+                    "compatibility_status", "extra_aliases", "extra_tags", "extra_tags_zh",
                 ):
                     if key in companion_match and companion_match[key] is not None:
                         if isinstance(merged.get(key), dict) and isinstance(companion_match[key], dict):
@@ -261,6 +261,11 @@ def _clean_taxonomy_record(entry: dict[str, Any], *, source: str) -> dict[str, A
         out["optional_input_roles"] = list(dict.fromkeys(
             str(r).strip() for r in entry["optional_input_roles"] if isinstance(r, str) and r.strip()
         ))
+    for list_key in ("extra_aliases", "extra_tags", "extra_tags_zh"):
+        if isinstance(entry.get(list_key), (list, tuple)):
+            vals = list(dict.fromkeys(str(v).strip() for v in entry[list_key] if isinstance(v, str) and v.strip()))
+            if vals:
+                out[list_key] = vals
     return out
 
 

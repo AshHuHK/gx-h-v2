@@ -46,6 +46,7 @@ def cli_spec(args):
         "method_scope_policy",
         "disabled_capabilities",
         "paused_capabilities",
+        "feature_flags",
     }
     if not isinstance(raw, dict) or set(raw) - allowed:
         raise SchemaInvalid("Goal config accepts only " + ", ".join(sorted(allowed)))

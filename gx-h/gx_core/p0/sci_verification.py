@@ -30,7 +30,8 @@ import gx_struct_math as sm
 
 from .. import config
 from ..artifacts import ArtifactService
-from . import consumption_gate
+from ..domain import ids
+from . import consumption_gate, handoff_adapters
 
 RECEIPT_SCHEMA = "gx.sci_verification_receipt/1"
 
@@ -239,11 +240,17 @@ def _extract_target_intent(target_spec: Mapping[str, Any] | None) -> dict[str, A
         return {
             "target_id": None,
             "locked_receptors": {},
+            "binder_chains": [],
             "hotspots": [],
             "chemistry": None,
+            "cyclic_requested": False,
             "declared_chiralities": None,
+            "endpoint_a": None,
+            "endpoint_b": None,
+            "fixed_receptor_required": False,
         }
     locked_receptors: dict[str, str] = {}
+    binder_chains: list[str] = []
     for ent in target_spec.get("entities") or ():
         if not isinstance(ent, Mapping):
             continue
@@ -252,6 +259,8 @@ def _extract_target_intent(target_spec: Mapping[str, Any] | None) -> dict[str, A
         seq = str(ent.get("sequence") or "").strip()
         if role in ("target", "receptor") and ch and seq:
             locked_receptors[ch] = seq
+        elif role in ("binder", "design", "designed", "ligand", "ligand_protein") and ch:
+            binder_chains.append(ch)
     hotspots = list(target_spec.get("hotspot_residues") or target_spec.get("hotspots") or ())
     dc = target_spec.get("design_constraints") if isinstance(target_spec.get("design_constraints"), Mapping) else {}
     endpoint_a = None
@@ -260,11 +269,16 @@ def _extract_target_intent(target_spec: Mapping[str, Any] | None) -> dict[str, A
         ce = dc.get("closure_endpoints") if isinstance(dc.get("closure_endpoints"), Mapping) else {}
         endpoint_a = dc.get("endpoint_a") or ce.get("endpoint_a") or ce.get("a")
         endpoint_b = dc.get("endpoint_b") or ce.get("endpoint_b") or ce.get("b")
+    raw_chem = dc.get("chemistry") if isinstance(dc, Mapping) else None
+    chem_kind = handoff_adapters.extract_chemistry_kind(raw_chem)
+    cyclic_req = bool(isinstance(dc, Mapping) and dc.get("cyclic") is True)
     return {
         "target_id": target_spec.get("target_id"),
         "locked_receptors": locked_receptors,
+        "binder_chains": binder_chains,
         "hotspots": hotspots,
-        "chemistry": dc.get("chemistry") if isinstance(dc, Mapping) else None,
+        "chemistry": chem_kind,
+        "cyclic_requested": cyclic_req,
         "declared_chiralities": dc.get("declared_chiralities") if isinstance(dc, Mapping) else None,
         "endpoint_a": endpoint_a,
         "endpoint_b": endpoint_b,
@@ -282,6 +296,7 @@ def _extract_criteria_intent(criteria: Mapping[str, Any] | None) -> dict[str, An
             "max_pose_rmsd_angstrom": None,
             "max_inter_model_rmsd_angstrom": None,
             "chemistry": None,
+            "closure_required": None,
         }
     dims = criteria.get("dimensions") if isinstance(criteria.get("dimensions"), Mapping) else {}
     geom = dims.get("geometry") if isinstance(dims.get("geometry"), Mapping) else {}
@@ -290,6 +305,7 @@ def _extract_criteria_intent(criteria: Mapping[str, Any] | None) -> dict[str, An
     cons = dims.get("inter_model_consensus") if isinstance(dims.get("inter_model_consensus"), Mapping) else {}
     br = geom.get("bond_range_angstrom")
     bond_range = (float(br[0]), float(br[1])) if isinstance(br, (list, tuple)) and len(br) == 2 else None
+    closure_req = geom.get("closure_required")
     return {
         "bond_range_angstrom": bond_range,
         "clash_cutoff_angstrom": float(geom.get("min_clash_angstrom") or 2.0),
@@ -301,8 +317,341 @@ def _extract_criteria_intent(criteria: Mapping[str, Any] | None) -> dict[str, An
             if cons.get("max_inter_model_rmsd_angstrom") is not None
             else None
         ),
-        "chemistry": geom.get("chemistry"),
+        "chemistry": handoff_adapters.extract_chemistry_kind(geom.get("chemistry")),
+        "closure_required": bool(closure_req) if isinstance(closure_req, bool) else None,
     }
+
+
+_CYCLIC_CAPABILITY_BASES: frozenset[str] = frozenset({
+    "rfd4-macrocycle-design",
+    "rfpeptides-macrocycle-design",
+    "macrocycle-boltzgen-generate",
+    "colabdesign-macrocycle-design",
+    "rosetta-macrocycle-bridge",
+    "macrocycle-stage1-filter",
+    "macrocycle-closure-check",
+    "af2-macrocycle-cofold-eval",
+    "af3-macrocycle-cofold-eval",
+    "macrocycle-boltz2-cofold-eval",
+    "protenix-macrocycle-cofold-eval",
+    "protenix-20250630-macrocycle-cofold-eval",
+    "eval-macrocycle-topology-chem",
+    "eval-macrocycle-af2-cyclic-refold",
+    "eval-macrocycle-orthogonal-consensus",
+    "eval-macrocycle-interface-developability",
+    "deposited-macrocycle-qc",
+})
+
+_NON_CYCLIC_CHEMISTRIES: frozenset[str] = frozenset({
+    "linear", "complex", "protein", "globular", "monomer", "heterodimer", "multimer",
+    "protein_complex", "acyclic", "none",
+})
+
+_BENIGN_COMP_ALIASES: dict[str, str] = {
+    "HID": "HIS", "HIE": "HIS", "HIP": "HIS",
+    "CYX": "CYS", "CYM": "CYS",
+    "MSE": "MET",
+}
+
+
+def _norm_comp_id(comp: Any) -> str:
+    tok = str(comp or "").strip().upper()
+    return _BENIGN_COMP_ALIASES.get(tok, tok)
+
+
+def _is_hex_sha256(val: Any) -> bool:
+    if not isinstance(val, str) or len(val) != 64:
+        return False
+    return all(ch in "0123456789abcdefABCDEF" for ch in val)
+
+
+def _candidate_declared_shas(cd: Mapping[str, Any]) -> tuple[str | None, set[str]]:
+    """Return `(primary_declared_sha, all_declared_shas)` for a cohort candidate."""
+    s_obj = cd.get("structure") if isinstance(cd.get("structure"), Mapping) else {}
+    el = cd.get("evaluation_lineage") if isinstance(cd.get("evaluation_lineage"), Mapping) else {}
+    ordered: list[str] = []
+    for raw in (
+        s_obj.get("sha256"),
+        cd.get("structure_sha256"),
+        s_obj.get("post_relax_structure_sha256"),
+        el.get("annotated_structure_sha256"),
+        el.get("raw_structure_sha256"),
+        el.get("conformer_structure_sha256"),
+        el.get("post_relax_structure_sha256"),
+    ):
+        if _is_hex_sha256(raw):
+            low = str(raw).lower()
+            if low not in ordered:
+                ordered.append(low)
+    for cm in cd.get("conformer_members") or ():
+        if isinstance(cm, Mapping):
+            for raw in (
+                cm.get("conformer_structure_sha256"),
+                (cm.get("structure") or {}).get("sha256") if isinstance(cm.get("structure"), Mapping) else None,
+            ):
+                if _is_hex_sha256(raw):
+                    low = str(raw).lower()
+                    if low not in ordered:
+                        ordered.append(low)
+    primary = ordered[0] if ordered else None
+    return primary, set(ordered)
+
+
+def _resolve_closure_requirement(
+    capability: str,
+    target_intent: Mapping[str, Any],
+    criteria_intent: Mapping[str, Any],
+    matched_cand: Mapping[str, Any] | None,
+    boltz_preflight: Mapping[str, Any] | None,
+) -> tuple[str, bool]:
+    """Resolve `(chemistry_label, cyclic_closure_required)` without falsely defaulting linear proteins to cyclic.
+
+    Only enforces cyclic closure when explicitly required by evaluation criteria, TargetSpec,
+    candidate declaration, Boltz cyclic parse graph, or an explicitly cyclic/macrocycle method contract.
+    """
+    cand_chem = None
+    cand_topo_cyclic = None
+    if isinstance(matched_cand, Mapping):
+        cand_chem = handoff_adapters.extract_chemistry_kind(matched_cand.get("chemistry"))
+        topo = matched_cand.get("topology_evidence")
+        if isinstance(topo, Mapping):
+            icr = topo.get("input_closure_requirement")
+            if isinstance(icr, Mapping):
+                if isinstance(icr.get("cyclic_requested"), bool):
+                    cand_topo_cyclic = icr["cyclic_requested"]
+                if not cand_chem:
+                    cand_chem = handoff_adapters.extract_chemistry_kind(icr.get("chemistry"))
+
+    crit_chem = criteria_intent.get("chemistry")
+    crit_closure_req = criteria_intent.get("closure_required")
+    targ_chem = target_intent.get("chemistry")
+    targ_cyclic = bool(target_intent.get("cyclic_requested"))
+
+    # 1. Explicit evaluation_criteria closure_required boolean takes priority when set
+    if crit_closure_req is True:
+        chem = next(
+            (c for c in (crit_chem, cand_chem, targ_chem) if c and c.lower() not in _NON_CYCLIC_CHEMISTRIES),
+            "head_to_tail_amide",
+        )
+        return str(chem), True
+    if crit_closure_req is False:
+        preserved = next((c.strip() for c in (cand_chem, crit_chem, targ_chem) if isinstance(c, str) and c.strip()), "linear")
+        return preserved, False
+
+    # 2. Explicit chemistry declarations on candidate / criteria / TargetSpec
+    # Preserve producer intent verbatim (e.g. Rosetta@3 "complex") instead of rewriting it into "linear".
+    for explicit in (cand_chem, crit_chem, targ_chem):
+        if isinstance(explicit, str) and explicit.strip():
+            low = explicit.strip().lower()
+            if low in _NON_CYCLIC_CHEMISTRIES:
+                return explicit.strip(), False
+            return explicit.strip(), True
+
+    if cand_topo_cyclic is True or targ_cyclic:
+        return "head_to_tail_amide", True
+    if cand_topo_cyclic is False:
+        return "linear", False
+
+    # 3. Boltz preflight explicit cyclic declaration
+    if isinstance(boltz_preflight, Mapping):
+        exp_chains = boltz_preflight.get("expected_chains")
+        has_exp_cyclic = isinstance(exp_chains, Mapping) and any(
+            isinstance(v, Mapping) and (v.get("cyclic") is True or int(v.get("cyclic_period") or 0) > 0)
+            for v in exp_chains.values()
+        )
+        has_parsed_cyclic = int(boltz_preflight.get("cyclic_period") or 0) > 0
+        has_exp_bonds = bool(boltz_preflight.get("expected_bonds"))
+        if has_exp_cyclic or has_parsed_cyclic or has_exp_bonds:
+            return "head_to_tail_amide", True
+
+    # 4. Method contract fallback: ONLY cyclic/macrocycle capabilities imply cyclic closure when chemistry omitted
+    cap_base = str(capability or "").split("@")[0].strip().lower()
+    if cap_base in _CYCLIC_CAPABILITY_BASES or "macrocycle" in cap_base or "cyclic" in cap_base:
+        return "head_to_tail_amide", True
+
+    # 5. Ordinary linear proteins omitting optional chemistry NEVER default to cyclic closure checks
+    return "linear", False
+
+
+def _validate_boltz_preflight_self_consistency(
+    boltz_preflight: Mapping[str, Any] | None,
+    parsed: sm.ParsedStructure,
+    *,
+    cyclic_required: bool,
+    chemistry_label: str = "",
+    ligand_chain_id: str | None = None,
+) -> list[str]:
+    """Cross-check Boltz@5 parse verification receipt for internal self-consistency AND coordinate agreement.
+
+    Distinguishes cyclization mechanisms:
+    - Head-to-tail cyclic peptides (`head_to_tail_amide`) use Boltz-2's `cyclic: true` / `cyclic_period == N`:
+      when the corresponding peptide chain in `parsed_chains` has `cyclic_period > 0` matching its length,
+      `parsed_bonds == []` is permitted (and Layer 3 independently verifies output coordinate closure).
+    - Non-head-to-tail cyclic chemistries requiring explicit bond constraints (e.g. `disulfide`,
+      `sidechain_lactam`, `thioether`) OR `cyclic_period == 0` strictly require non-empty `parsed_bonds`.
+    """
+    if not isinstance(boltz_preflight, Mapping):
+        return []
+    problems: list[str] = []
+    if boltz_preflight.get("parse_graph_confirmed") is not True:
+        problems.append("parse_graph_confirmed_not_true")
+    if boltz_preflight.get("parser_pin_matched") is False:
+        problems.append("parser_pin_mismatch")
+    if boltz_preflight.get("same_sequence_entity_collision") is True:
+        problems.append("same_sequence_entity_collision")
+    raw_issues = [str(x) for x in (boltz_preflight.get("issues") or ()) if str(x).strip()]
+    if raw_issues:
+        problems.append(f"reported_issues({'; '.join(raw_issues[:3])})")
+
+    parsed_chains = boltz_preflight.get("parsed_chains")
+    parsed_bonds = boltz_preflight.get("parsed_bonds")
+    exp_chains = boltz_preflight.get("expected_chains")
+    exp_bonds = boltz_preflight.get("expected_bonds")
+
+    if not isinstance(parsed_chains, list) or len(parsed_chains) == 0:
+        problems.append("boltz_parsed_chains_empty")
+    else:
+        valid_chain_entries = [
+            c for c in parsed_chains
+            if (isinstance(c, Mapping) and str(c.get("name") or "").strip())
+            or (isinstance(c, str) and c.strip())
+        ]
+        if not valid_chain_entries:
+            problems.append("boltz_parsed_chains_empty")
+
+    # Cross-check expected_chains cyclic_period against parsed_chains
+    p_by_name: dict[str, Mapping[str, Any]] = {}
+    if isinstance(parsed_chains, list):
+        p_by_name = {
+            str(c["name"]).strip(): c
+            for c in parsed_chains
+            if isinstance(c, Mapping) and str(c.get("name") or "").strip()
+        }
+    if isinstance(exp_chains, Mapping) and isinstance(parsed_chains, list):
+        for cname, ec in exp_chains.items():
+            if not isinstance(ec, Mapping):
+                continue
+            pc = p_by_name.get(str(cname).strip())
+            if pc is None:
+                problems.append(f"boltz_expected_chain_missing({cname})")
+                continue
+            exp_cp = int(ec.get("cyclic_period") or 0)
+            obs_cp = int(pc.get("cyclic_period") or 0)
+            if exp_cp > 0 and obs_cp != exp_cp:
+                problems.append(f"boltz_cyclic_period_mismatch(chain={cname}, expected={exp_cp}, parsed={obs_cp})")
+
+    # Cross-check parsed_chains residue identities AND cyclic_period lengths against actual output coordinates!
+    valid_cyclic_period_chains: set[str] = set()
+    if isinstance(parsed_chains, list) and parsed.chains:
+        only_coord_ch = next(iter(parsed.chains.values())) if len(parsed.chains) == 1 else None
+        for pc in parsed_chains:
+            if not isinstance(pc, Mapping):
+                continue
+            cname = str(pc.get("name") or "").strip()
+            rec_res = pc.get("residues")
+            obs_cp = int(pc.get("cyclic_period") or 0)
+            coord_ch = parsed.chain(cname) if cname else None
+            if coord_ch is None and len(parsed_chains) == 1 and only_coord_ch is not None:
+                coord_ch = only_coord_ch
+            if obs_cp > 0:
+                res_len_ok = True
+                coord_len_ok = True
+                if isinstance(rec_res, list) and rec_res and obs_cp != len(rec_res):
+                    res_len_ok = False
+                    problems.append(
+                        f"boltz_cyclic_period_length_mismatch(chain={cname}, cyclic_period={obs_cp}, residues={len(rec_res)})"
+                    )
+                if coord_ch is not None and obs_cp != coord_ch.length:
+                    coord_len_ok = False
+                    problems.append(
+                        f"boltz_cyclic_period_coord_length_mismatch(chain={cname}, cyclic_period={obs_cp}, coords={coord_ch.length})"
+                    )
+                if res_len_ok and coord_len_ok and (coord_ch is not None or (isinstance(rec_res, list) and len(rec_res) > 0)):
+                    valid_cyclic_period_chains.add(cname)
+
+            if not cname or not isinstance(rec_res, list) or not rec_res:
+                continue
+            if coord_ch is None:
+                problems.append(f"boltz_parsed_chain_absent_in_coords(chain={cname})")
+                continue
+            exp_comps = [_norm_comp_id(x) for x in rec_res]
+            obs_comps = [_norm_comp_id(r.comp_id) for r in coord_ch.residues]
+            if len(exp_comps) != len(obs_comps):
+                problems.append(
+                    f"boltz_chain_length_conflict(chain={cname}, receipt={len(exp_comps)}, coords={len(obs_comps)})"
+                )
+                continue
+            mismatches = [
+                (pos, ec, oc)
+                for pos, (ec, oc) in enumerate(zip(exp_comps, obs_comps), start=1)
+                if ec != oc
+            ]
+            if mismatches:
+                sample = ", ".join(f"{pos}:{ec}!={oc}" for pos, ec, oc in mismatches[:4])
+                problems.append(
+                    f"boltz_receipt_coordinate_residue_conflict(chain={cname}, {len(mismatches)}/{len(exp_comps)}: {sample})"
+                )
+
+    # Cyclization-mechanism check on `parsed_bonds` vs `cyclic_period`:
+    exp_cyclic_any = isinstance(exp_chains, Mapping) and any(
+        isinstance(v, Mapping) and (v.get("cyclic") is True or int(v.get("cyclic_period") or 0) > 0)
+        for v in exp_chains.values()
+    )
+    parsed_cyclic_any = isinstance(parsed_chains, list) and any(
+        isinstance(c, Mapping) and int(c.get("cyclic_period") or 0) > 0
+        for c in parsed_chains
+    )
+    has_non_ht_exp_bonds = isinstance(exp_bonds, list) and any(
+        not (
+            isinstance(b, Mapping)
+            and str(b.get("kind") or "").strip().lower() in ("head_to_tail_amide", "head_to_tail")
+        )
+        for b in exp_bonds
+    )
+    chem_low = str(chemistry_label or "").strip().lower()
+    is_head_to_tail = chem_low in ("", "head_to_tail_amide", "head_to_tail") and not has_non_ht_exp_bonds
+    needs_cyclic_constraint = bool(
+        cyclic_required or exp_cyclic_any or parsed_cyclic_any or (isinstance(exp_bonds, list) and len(exp_bonds) > 0)
+    )
+    if needs_cyclic_constraint:
+        head_to_tail_period_confirmed = False
+        if is_head_to_tail:
+            if ligand_chain_id and ligand_chain_id in p_by_name:
+                head_to_tail_period_confirmed = ligand_chain_id in valid_cyclic_period_chains
+            else:
+                head_to_tail_period_confirmed = bool(valid_cyclic_period_chains)
+        if not head_to_tail_period_confirmed:
+            if not isinstance(parsed_bonds, list) or len(parsed_bonds) == 0:
+                problems.append("boltz_cyclic_bonds_empty")
+
+    # Cross-check parsed_bonds endpoint residue identities against actual coordinates!
+    if isinstance(parsed_bonds, list) and parsed.chains:
+        only_coord_ch = next(iter(parsed.chains.values())) if len(parsed.chains) == 1 else None
+        for b in parsed_bonds:
+            if not isinstance(b, list) or len(b) != 2:
+                continue
+            for ep in b:
+                if not isinstance(ep, list) or len(ep) < 3:
+                    continue
+                b_ch = str(ep[0] or "").strip()
+                try:
+                    b_pos = int(ep[1])
+                except (TypeError, ValueError):
+                    continue
+                b_comp = _norm_comp_id(ep[2])
+                coord_ch = parsed.chain(b_ch)
+                if coord_ch is None and only_coord_ch is not None:
+                    coord_ch = only_coord_ch
+                if coord_ch is None or not (1 <= b_pos <= coord_ch.length):
+                    problems.append(f"boltz_bond_endpoint_out_of_range({b_ch}:{b_pos})")
+                    continue
+                obs_comp = _norm_comp_id(coord_ch.residues[b_pos - 1].comp_id)
+                if b_comp and obs_comp and b_comp != obs_comp:
+                    problems.append(
+                        f"boltz_bond_residue_conflict({b_ch}:{b_pos} receipt={b_comp} != coords={obs_comp})"
+                    )
+
+    return problems
 
 
 def _collect_layer2_model_actual_read(
@@ -542,12 +891,50 @@ def verify_staged_job_outputs(
     target_intent = _extract_target_intent(target_spec_doc)
     criteria_intent = _extract_criteria_intent(criteria_doc)
 
+    # Resolve bound TargetSpec & EvaluationCriteria SHA-256 for Layer 1 and eligibility rows
+    target_spec_sha_bound = (
+        str(input_pins.get("target_spec", {}).get("sha256") or "").strip()
+        or (str(target_spec_doc.get("target_spec_sha256") or "").strip() if isinstance(target_spec_doc, Mapping) else "")
+        or None
+    )
+    criteria_sha_bound_default = str(input_pins.get("evaluation_criteria", {}).get("sha256") or "").strip()
+    if not criteria_sha_bound_default and isinstance(explicit_criteria, Mapping):
+        criteria_sha_bound_default = str(
+            explicit_criteria.get("criteria_sha256")
+            or explicit_criteria.get("evaluation_criteria_sha256")
+            or ""
+        ).strip()
+        if not criteria_sha_bound_default:
+            criteria_sha_bound_default = ids.sha256_of_obj(dict(explicit_criteria))
+    if not criteria_sha_bound_default and isinstance(criteria_doc, Mapping):
+        criteria_sha_bound_default = str(
+            criteria_doc.get("criteria_sha256")
+            or criteria_doc.get("evaluation_criteria_sha256")
+            or ""
+        ).strip()
+        if not criteria_sha_bound_default:
+            criteria_sha_bound_default = ids.sha256_of_obj(dict(criteria_doc))
+
+    cohort_doc_preview = staged_docs.get("candidate-cohort.json")
+    if cohort_doc_preview is None and "candidate-cohort.json" in staged_files:
+        cohort_doc_preview = _safe_load_json_file(staged_files["candidate-cohort.json"][0])
+    if not criteria_sha_bound_default and isinstance(cohort_doc_preview, Mapping):
+        top_csha = str(
+            cohort_doc_preview.get("evaluation_criteria_sha256")
+            or cohort_doc_preview.get("criteria_sha256")
+            or ""
+        ).strip()
+        if _is_hex_sha256(top_csha):
+            criteria_sha_bound_default = top_csha.lower()
+
     layer1 = {
         "input_pins": {
             role: {"artifact_ref": pin.get("artifact_ref"), "sha256": pin.get("sha256")}
             for role, pin in sorted(input_pins.items())
         },
         "target_id": target_intent["target_id"],
+        "target_spec_sha256": target_spec_sha_bound,
+        "evaluation_criteria_sha256": criteria_sha_bound_default or None,
         "locked_receptor_chains": sorted(target_intent["locked_receptors"].keys()),
         "hotspot_count": len(target_intent["hotspots"]),
         "chemistry": criteria_intent["chemistry"] or target_intent["chemistry"],
@@ -557,12 +944,18 @@ def verify_staged_job_outputs(
     }
 
     # ── Schema Validation (Draft 2020-12) ───────────────────────────────────────
+    # Known native outputs of Rosetta@3, AP.Novo@4, and RFD4 undergo deterministic in-memory
+    # view translation in `handoff_adapters` WITHOUT altering archived bytes or `science_io.schema.json`.
     schema_checks: list[dict[str, Any]] = []
     all_schema_errors: list[str] = []
     for name, doc in sorted(staged_docs.items()):
-        res = validate_science_io_document(doc)
+        doc_for_val, adapter_meta = handoff_adapters.adapt_output_document_for_validation(capability, name, doc)
+        res = validate_science_io_document(doc_for_val)
         if res["checked"]:
-            schema_checks.append({"output_name": name, **res})
+            entry_chk = {"output_name": name, **res}
+            if adapter_meta is not None:
+                entry_chk["handoff_adapter"] = adapter_meta
+            schema_checks.append(entry_chk)
             if not res["valid"]:
                 all_schema_errors.extend(f"{name}: {e}" for e in res["errors"])
     # Also validate JSON files in staged_files that declare a science_io schema
@@ -571,9 +964,13 @@ def verify_staged_job_outputs(
             continue
         doc = _safe_load_json_file(fpath)
         if doc is not None:
-            res = validate_science_io_document(doc)
+            doc_for_val, adapter_meta = handoff_adapters.adapt_output_document_for_validation(capability, name, doc)
+            res = validate_science_io_document(doc_for_val)
             if res["checked"]:
-                schema_checks.append({"output_name": name, **res})
+                entry_chk = {"output_name": name, **res}
+                if adapter_meta is not None:
+                    entry_chk["handoff_adapter"] = adapter_meta
+                schema_checks.append(entry_chk)
                 if not res["valid"]:
                     all_schema_errors.extend(f"{name}: {e}" for e in res["errors"])
 
@@ -591,12 +988,11 @@ def verify_staged_job_outputs(
     layer2 = _collect_layer2_model_actual_read(staged_files, staged_docs)
 
     # ── Layer 3: Independent Coordinate Recomputation (`gx_struct_math`) ────────
-    cohort_doc = staged_docs.get("candidate-cohort.json")
-    if cohort_doc is None and "candidate-cohort.json" in staged_files:
-        cohort_doc = _safe_load_json_file(staged_files["candidate-cohort.json"][0])
+    cohort_doc = cohort_doc_preview
 
-    # Build lookup of candidate verdicts/metadata by structure SHA & filename
-    cand_by_sha: dict[str, dict[str, Any]] = {}
+    # Build lookup of candidate verdicts/metadata strictly by declared structure SHA & explicit filename
+    cand_by_sha: dict[str, list[dict[str, Any]]] = {}
+    cand_by_basename: dict[str, list[dict[str, Any]]] = {}
     cand_list: list[dict[str, Any]] = []
     if isinstance(cohort_doc, Mapping):
         for idx, c in enumerate(cohort_doc.get("candidates") or ()):
@@ -604,16 +1000,24 @@ def verify_staged_job_outputs(
                 continue
             cd = dict(c)
             cd.setdefault("_index", idx)
-            cand_list.append(cd)
+            primary_decl_sha, all_decl_shas = _candidate_declared_shas(cd)
+            cd["_primary_declared_sha"] = primary_decl_sha
+            cd["_all_declared_shas"] = all_decl_shas
             s_obj = cd.get("structure") if isinstance(cd.get("structure"), Mapping) else {}
-            s_sha = s_obj.get("sha256")
-            if isinstance(s_sha, str) and len(s_sha) == 64:
-                cand_by_sha[s_sha] = cd
-            el = cd.get("evaluation_lineage") if isinstance(cd.get("evaluation_lineage"), Mapping) else {}
-            for k in ("annotated_structure_sha256", "raw_structure_sha256", "conformer_structure_sha256"):
-                v = el.get(k)
-                if isinstance(v, str) and len(v) == 64 and v not in cand_by_sha:
-                    cand_by_sha[v] = cd
+            bnames: set[str] = set()
+            for pfield in (s_obj.get("path"), s_obj.get("artifact_ref"), cd.get("structure_path")):
+                if isinstance(pfield, str) and pfield.strip():
+                    bname = Path(pfield.strip()).name
+                    if bname:
+                        bnames.add(bname)
+                        cand_by_basename.setdefault(bname, []).append(cd)
+            cd["_basenames"] = bnames
+            cand_list.append(cd)
+            for dsha in sorted(all_decl_shas):
+                cand_by_sha.setdefault(dsha, []).append(cd)
+
+    matched_cand_indices: set[int] = set()
+    sha_mismatched_cand_indices: set[int] = set()
 
     struct_reports: list[dict[str, Any]] = []
     eligibility_rows: list[dict[str, Any]] = []
@@ -628,26 +1032,27 @@ def verify_staged_job_outputs(
         for name, (fpath, sha) in sorted(staged_files.items())
         if name.lower().endswith((".cif", ".pdb", ".mmcif"))
     ]
+    all_staged_struct_shas = {str(sha).lower() for _, _, sha in struct_outputs}
 
-    chemistry = str(layer1["chemistry"] or "head_to_tail_amide")
     bond_range = criteria_intent["bond_range_angstrom"]
     clash_cutoff = criteria_intent["clash_cutoff_angstrom"]
     contact_cutoff = criteria_intent["contact_cutoff_angstrom"]
     min_hs = criteria_intent["min_hotspot_hits"]
     chain_mapping = cohort_doc.get("chain_mapping") if isinstance(cohort_doc, Mapping) else None
+    if chain_mapping is None and isinstance(cohort_doc, Mapping):
+        sp = cohort_doc.get("scoring_protocol")
+        if isinstance(sp, Mapping) and isinstance(sp.get("chain_mapping"), Mapping):
+            sp_cm = sp["chain_mapping"]
+            chain_mapping = {
+                "receptor_chains": [sp_cm["target"]] if sp_cm.get("target") else [],
+                "binder_chain": sp_cm.get("binder"),
+            }
 
     boltz_preflight = layer2.get("boltz_preflight") if isinstance(layer2.get("boltz_preflight"), Mapping) else None
-    boltz_preflight_failed = bool(
-        boltz_preflight is not None
-        and (
-            boltz_preflight.get("parse_graph_confirmed") is not True
-            or boltz_preflight.get("parser_pin_matched") is False
-            or boltz_preflight.get("same_sequence_entity_collision") is True
-        )
-    )
 
     for out_name, fpath, sha in struct_outputs:
         _SETTLE_VERIFICATION_STATS["coordinate_files_scanned"] += 1
+        sha_low = str(sha).lower()
         try:
             parsed = sm.parse_structure_file(fpath)
         except Exception as exc:
@@ -662,10 +1067,13 @@ def verify_staged_job_outputs(
                 eligibility_rows.append({
                     "member_id": str(member_id),
                     "structure_sha256": sha,
+                    "criteria_sha256": criteria_sha_bound_default,
                     "output_name": out_name,
                     "downstream_purpose": purpose,
                     "eligibility_status": "INELIGIBLE_UNASSESSED",
                     "reason": f"structure_parse_failed({exc})",
+                    "missing_dimensions": ["structure_parse"],
+                    "verified_dimensions": [],
                 })
             continue
 
@@ -681,16 +1089,53 @@ def verify_staged_job_outputs(
                 eligibility_rows.append({
                     "member_id": str(member_id),
                     "structure_sha256": sha,
+                    "criteria_sha256": criteria_sha_bound_default,
                     "output_name": out_name,
                     "downstream_purpose": purpose,
                     "eligibility_status": "INELIGIBLE_REJECTED",
                     "reason": "empty_structure_zero_atoms",
+                    "missing_dimensions": [],
+                    "verified_dimensions": [],
                 })
             continue
 
-        matched_cand = cand_by_sha.get(sha)
-        if matched_cand is None and len(cand_list) == 1:
-            matched_cand = cand_list[0]
+        out_basename = Path(out_name).name
+        sha_hits = cand_by_sha.get(sha_low, [])
+        matched_cand: dict[str, Any] | None = None
+        if len(sha_hits) == 1:
+            matched_cand = sha_hits[0]
+        elif len(sha_hits) > 1:
+            # Prefer the candidate whose declared basename also matches out_name
+            matched_cand = next((c for c in sha_hits if out_basename in (c.get("_basenames") or set())), sha_hits[0])
+        sha_mismatch_detail: dict[str, Any] | None = None
+        if matched_cand is None:
+            by_name = cand_by_basename.get(out_basename, [])
+            probe_cand: dict[str, Any] | None = None
+            explicit_name_hit = False
+            if len(by_name) == 1:
+                probe_cand = by_name[0]
+                explicit_name_hit = True
+            elif len(cand_list) == 1:
+                probe_cand = cand_list[0]
+            if probe_cand is not None:
+                decl_shas: set[str] = probe_cand.get("_all_declared_shas") or set()
+                primary_decl = probe_cand.get("_primary_declared_sha")
+                if decl_shas:
+                    # Candidate explicitly declared structure_sha256 and it does NOT match actual file SHA!
+                    # NEVER fallback-assign even when cohort has only 1 member; block ONLY this member directly.
+                    other_file_matched = bool(decl_shas & all_staged_struct_shas)
+                    if explicit_name_hit or not other_file_matched:
+                        sha_mismatched_cand_indices.add(int(probe_cand["_index"]))
+                        sha_mismatch_detail = {
+                            "candidate_id": str(probe_cand.get("member_id") or probe_cand.get("candidate_id") or Path(out_name).stem),
+                            "declared_structure_sha256": primary_decl or sorted(decl_shas)[0],
+                            "actual_structure_sha256": sha_low,
+                            "output_name": out_name,
+                        }
+                elif explicit_name_hit or len(struct_outputs) == 1:
+                    matched_cand = probe_cand
+        if matched_cand is not None:
+            matched_cand_indices.add(int(matched_cand["_index"]))
 
         cand_cm = (matched_cand.get("chain_mapping") if isinstance(matched_cand, Mapping) else None) or chain_mapping
         rec_id, lig_id = _infer_ligand_and_receptor_chains(
@@ -722,7 +1167,20 @@ def verify_staged_job_outputs(
                 }
             total_receptor_mutations += rec_mutations
 
-        # Ligand chirality, closure, masking, clashes & hotspots
+        # Determine whether cyclic closure is actually required for this structure
+        cand_chem_label, cyclic_required = _resolve_closure_requirement(
+            capability, target_intent, criteria_intent, matched_cand, boltz_preflight
+        )
+        boltz_problems = _validate_boltz_preflight_self_consistency(
+            boltz_preflight,
+            parsed,
+            cyclic_required=cyclic_required,
+            chemistry_label=cand_chem_label,
+            ligand_chain_id=lig_id,
+        )
+        boltz_preflight_failed = bool(boltz_problems)
+
+        # Ligand (or single-chain linear protein) chirality, closure, masking, clashes & hotspots
         chirality_rep = None
         closure_rep = None
         clash_rep = None
@@ -733,22 +1191,34 @@ def verify_staged_job_outputs(
         valid_bb_frac = None
         valid_sc_frac = None
 
-        if lig_id and parsed.chain(lig_id) is not None:
-            lig_ch = parsed.chain(lig_id)
+        # For single-chain linear protein QC where the sole chain IS the target (no binder chain declared),
+        # inspect backbone/sidechain completeness & chirality on that chain instead of failing ligand_unresolved.
+        single_chain_target_only = bool(
+            lig_id is None
+            and rec_id is not None
+            and len(parsed.chains) == 1
+            and not cyclic_required
+            and not target_intent.get("binder_chains")
+        )
+        eval_chain_id = lig_id or (rec_id if single_chain_target_only else None)
+
+        if eval_chain_id and parsed.chain(eval_chain_id) is not None:
+            lig_ch = parsed.chain(eval_chain_id)
             assert lig_ch is not None
             valid_bb_frac = lig_ch.valid_backbone_fraction
             valid_sc_frac = lig_ch.valid_sidechain_atom_fraction
             origin_sc = lig_ch.origin_unplaced_sidechain_atoms
             total_origin_unplaced_sc += origin_sc
 
-            # Find reference ligand chain if reference structure is available
+            # Find reference chain if reference structure is available
             ref_lig_ch = None
             if ref_struct_parsed is not None:
-                _, ref_lig_id = _infer_ligand_and_receptor_chains(
+                ref_rec_id, ref_lig_id = _infer_ligand_and_receptor_chains(
                     ref_struct_parsed, locked_receptors=target_intent["locked_receptors"]
                 )
-                if ref_lig_id:
-                    cand_ref = ref_struct_parsed.chain(ref_lig_id)
+                ref_pick = ref_rec_id if single_chain_target_only else ref_lig_id
+                if ref_pick:
+                    cand_ref = ref_struct_parsed.chain(ref_pick)
                     if cand_ref is not None and cand_ref.length == lig_ch.length:
                         ref_lig_ch = cand_ref
 
@@ -761,9 +1231,6 @@ def verify_staged_job_outputs(
             proxy_subs = int(chirality_rep["proxy_residue_substitution_count"])
             total_chiral_inversions += chiral_inv
 
-            cand_chem = (matched_cand.get("chemistry") if isinstance(matched_cand, Mapping) else None) or chemistry
-            if isinstance(cand_chem, Mapping):
-                cand_chem = cand_chem.get("kind") or cand_chem.get("chemistry") or chemistry
             cand_ce = (
                 matched_cand.get("closure_endpoints")
                 if isinstance(matched_cand, Mapping) and isinstance(matched_cand.get("closure_endpoints"), Mapping)
@@ -776,25 +1243,27 @@ def verify_staged_job_outputs(
                 "rfd4-macrocycle-design", "rfd4-binder-design",
                 "macrocycle-boltzgen-generate", "rfpeptides-macrocycle-design",
             )
-            require_conn_here = (str(cand_chem).lower() != "linear") and (not is_raw_backbone_gen)
+            require_conn_here = cyclic_required and (not is_raw_backbone_gen)
             if isinstance(criteria_doc, Mapping):
                 gdim = (criteria_doc.get("dimensions") or {}).get("geometry") or {}
                 if isinstance(gdim, Mapping) and gdim.get("require_struct_conn") is not None:
-                    require_conn_here = bool(gdim["require_struct_conn"])
+                    require_conn_here = bool(gdim["require_struct_conn"]) and cyclic_required
             closure_rep = sm.check_specified_closure(
                 parsed,
-                lig_id,
-                chemistry=str(cand_chem),
+                eval_chain_id,
+                chemistry=str(cand_chem_label if cyclic_required else "linear"),
                 endpoint_a=ep_a,
                 endpoint_b=ep_b,
                 bond_range_angstrom=bond_range,
                 require_struct_conn=require_conn_here,
             )
+            if isinstance(closure_rep, dict) and not cyclic_required and cand_chem_label.lower() != "linear":
+                closure_rep["producer_chemistry"] = cand_chem_label
 
             clash_rep = sm.check_clashes_and_hotspots(
                 parsed,
-                ligand_chain_id=lig_id,
-                receptor_chain_id=rec_id,
+                ligand_chain_id=eval_chain_id,
+                receptor_chain_id=None if single_chain_target_only else rec_id,
                 hotspots=target_intent["hotspots"],
                 clash_cutoff_angstrom=clash_cutoff,
                 hotspot_contact_cutoff_angstrom=contact_cutoff,
@@ -802,7 +1271,7 @@ def verify_staged_job_outputs(
             )
             total_cross_clashes += int(clash_rep["cross_interface_severe_clash_count"])
             lig_summary = {
-                "chain_id": lig_id,
+                "chain_id": eval_chain_id,
                 "length": lig_ch.length,
                 "sequence": lig_ch.sequence,
                 "comp_ids": lig_ch.comp_ids,
@@ -819,6 +1288,10 @@ def verify_staged_job_outputs(
             "parse_ok": True,
             "receptor_chain": rec_id,
             "ligand_chain": lig_id,
+            "cyclic_required": cyclic_required,
+            "resolved_chemistry": cand_chem_label,
+            "structure_sha_mismatch": sha_mismatch_detail,
+            "boltz_self_consistency_issues": boltz_problems,
             "ligand_summary": lig_summary,
             "receptor_conservation": rec_report,
             "chirality": {k: v for k, v in chirality_rep.items() if k != "per_residue"} if chirality_rep else None,
@@ -831,11 +1304,14 @@ def verify_staged_job_outputs(
         })
 
         # Compute consumption eligibility for this exact (member_id, structure_sha256, downstream_purpose)
-        member_id = (
-            (matched_cand.get("member_id") or matched_cand.get("candidate_id"))
-            if isinstance(matched_cand, Mapping)
-            else None
-        ) or Path(out_name).stem
+        if sha_mismatch_detail is not None:
+            member_id = sha_mismatch_detail["candidate_id"]
+        else:
+            member_id = (
+                (matched_cand.get("member_id") or matched_cand.get("candidate_id"))
+                if isinstance(matched_cand, Mapping)
+                else None
+            ) or Path(out_name).stem
         verdicts = matched_cand.get("verdicts") if isinstance(matched_cand, Mapping) and isinstance(matched_cand.get("verdicts"), Mapping) else {}
         plugin_overall = str(verdicts.get("overall_verdict") or "").upper()
         chem_id = matched_cand.get("chemical_identity") if isinstance(matched_cand, Mapping) and isinstance(matched_cand.get("chemical_identity"), Mapping) else {}
@@ -846,10 +1322,22 @@ def verify_staged_job_outputs(
         )
 
         # Determine purpose-aware fail-closed eligibility for general_downstream and backbone_downstream
-        criteria_sha_bound = str(layer1.get("evaluation_criteria_sha256") or "")
+        cand_lin = (
+            matched_cand.get("evaluation_lineage")
+            if isinstance(matched_cand, Mapping) and isinstance(matched_cand.get("evaluation_lineage"), Mapping)
+            else {}
+        )
+        criteria_sha_bound = (
+            str(
+                cand_lin.get("evaluation_criteria_sha256")
+                or (matched_cand.get("criteria_sha256") if isinstance(matched_cand, Mapping) else "")
+                or layer1.get("evaluation_criteria_sha256")
+                or ""
+            ).strip()
+        )
         closure_verdict = str((closure_rep or {}).get("verdict") or "").upper()
         closure_chem = str((closure_rep or {}).get("chemistry") or "").lower()
-        closure_required = bool(closure_rep is not None and closure_chem not in ("", "linear"))
+        closure_required = bool(cyclic_required and closure_rep is not None and closure_chem not in ("", "linear"))
         closure_failed = bool(closure_required and closure_verdict == "FAIL")
         closure_unassessed = bool(closure_required and closure_verdict == "UNASSESSED")
         bb_clash_failed = bool(clash_rep and clash_rep.get("backbone_clash_status") == "FAIL")
@@ -860,19 +1348,32 @@ def verify_staged_job_outputs(
             verified_dims.append("receptor_conservation")
         if chirality_rep is not None and chiral_inv == 0:
             verified_dims.append("chirality")
-        if closure_rep is not None and closure_verdict == "PASS":
+        if closure_rep is not None and (closure_verdict == "PASS" or not closure_required):
             verified_dims.append("closure")
         if not schema_validation["valid"]:
             missing_dims.append("schema_validation")
-        if lig_id is None:
+        if eval_chain_id is None:
             missing_dims.append("ligand_chain_unresolved")
         if closure_unassessed:
             missing_dims.append("closure_endpoints")
         if lig_summary is not None and not lig_all_atom_ok:
             missing_dims.append("all_atom_sidechains")
 
-        if chiral_inv > 0 or rec_mutations > 0 or proxy_subs > 0 or chem_proxy_fail or boltz_preflight_failed:
+        if (
+            sha_mismatch_detail is not None
+            or chiral_inv > 0
+            or rec_mutations > 0
+            or proxy_subs > 0
+            or chem_proxy_fail
+            or boltz_preflight_failed
+        ):
             reasons = []
+            if sha_mismatch_detail is not None:
+                reasons.append(
+                    f"declared_structure_sha_mismatch(candidate={sha_mismatch_detail['candidate_id']}, "
+                    f"expected={sha_mismatch_detail['declared_structure_sha256'][:12]}, "
+                    f"actual={sha_mismatch_detail['actual_structure_sha256'][:12]})"
+                )
             if chiral_inv > 0:
                 reasons.append(f"chiral_volume_sign_inversion({chiral_inv}/{chirality_rep['evaluated_centers'] if chirality_rep else '?'})")
             if proxy_subs > 0 or chem_proxy_fail:
@@ -885,7 +1386,7 @@ def verify_staged_job_outputs(
                 )
             if boltz_preflight_failed:
                 reasons.append(
-                    f"boltz_parse_graph_unconfirmed(issues={(boltz_preflight or {}).get('issues')})"
+                    f"boltz_parse_verification_failed({'; '.join(boltz_problems[:4])})"
                 )
             reason_str = "; ".join(reasons)
             gen_status = "INELIGIBLE_CONTRADICTED"
@@ -913,7 +1414,7 @@ def verify_staged_job_outputs(
             reason_str = f"schema_validation_failed({'; '.join(schema_validation['errors'][:3])})"
             gen_status = "INELIGIBLE_UNASSESSED"
             bb_status = "INELIGIBLE_UNASSESSED"
-        elif lig_id is None:
+        elif eval_chain_id is None:
             reason_str = "required_ligand_chain_unresolved"
             gen_status = "INELIGIBLE_UNASSESSED"
             bb_status = "INELIGIBLE_UNASSESSED"
@@ -961,6 +1462,50 @@ def verify_staged_job_outputs(
                 "missing_dimensions": list(missing_dims),
                 "verified_dimensions": list(verified_dims),
             })
+
+    # Strict single-candidate isolation for unmatched cohort members in a structural cohort:
+    # If candidate B in a structural batch declared an unmatched structure SHA or lacks coordinates
+    # altogether, block ONLY B with an explicit per-member reason (never tainting healthy sibling A,
+    # and never substituting outer candidate-cohort.json SHA to let a coordinate-less member pass).
+    if struct_outputs and cand_list:
+        for cand in cand_list:
+            cidx = int(cand["_index"])
+            if cidx in matched_cand_indices or cidx in sha_mismatched_cand_indices:
+                continue
+            mid = str(cand.get("member_id") or cand.get("candidate_id") or f"cand-{cidx:03d}")
+            primary_decl = cand.get("_primary_declared_sha")
+            c_lin = cand.get("evaluation_lineage") if isinstance(cand.get("evaluation_lineage"), Mapping) else {}
+            c_crit = str(
+                c_lin.get("evaluation_criteria_sha256")
+                or cand.get("criteria_sha256")
+                or layer1.get("evaluation_criteria_sha256")
+                or ""
+            ).strip()
+            if primary_decl:
+                status = "INELIGIBLE_CONTRADICTED"
+                s_sha_val = str(primary_decl)
+                reason_val = (
+                    f"declared_structure_sha_missing_or_mismatch(candidate={mid}, "
+                    f"expected={str(primary_decl)[:12]})"
+                )
+                missing_d = ["structure_sha_match"]
+            else:
+                status = "INELIGIBLE_UNASSESSED"
+                s_sha_val = ""
+                reason_val = f"missing_structure_coordinates(candidate={mid})"
+                missing_d = ["structure_coordinates"]
+            for purpose in (consumption_gate.PURPOSE_GENERAL, consumption_gate.PURPOSE_BACKBONE):
+                eligibility_rows.append({
+                    "member_id": mid,
+                    "structure_sha256": s_sha_val,
+                    "criteria_sha256": c_crit,
+                    "output_name": "candidate-cohort.json",
+                    "downstream_purpose": purpose,
+                    "eligibility_status": status,
+                    "reason": reason_val,
+                    "missing_dimensions": list(missing_d),
+                    "verified_dimensions": [],
+                })
 
     # Also check MPNN / sequence-design cohorts that have no structure outputs for receptor mutations
     # (including legacy MPNN@1 slash-delimited `seqA/seqB` format, even when schema_valid == False!).
@@ -1035,12 +1580,20 @@ def verify_staged_job_outputs(
                 or cohort_file_sha
                 or hashlib.sha256(f"{job_id}:{member_id}".encode()).hexdigest()
             )
+            seq_cand_lin = cand.get("evaluation_lineage") if isinstance(cand.get("evaluation_lineage"), Mapping) else {}
+            seq_crit_sha = str(
+                seq_cand_lin.get("evaluation_criteria_sha256")
+                or cand.get("criteria_sha256")
+                or layer1.get("evaluation_criteria_sha256")
+                or ""
+            ).strip()
             if mut_count > 0:
                 total_receptor_mutations += mut_count
                 for purpose in (consumption_gate.PURPOSE_GENERAL, consumption_gate.PURPOSE_BACKBONE):
                     eligibility_rows.append({
                         "member_id": member_id,
                         "structure_sha256": s_sha,
+                        "criteria_sha256": seq_crit_sha,
                         "output_name": "candidate-cohort.json",
                         "downstream_purpose": purpose,
                         "eligibility_status": "INELIGIBLE_CONTRADICTED",
@@ -1055,6 +1608,7 @@ def verify_staged_job_outputs(
                     eligibility_rows.append({
                         "member_id": member_id,
                         "structure_sha256": s_sha,
+                        "criteria_sha256": seq_crit_sha,
                         "output_name": "candidate-cohort.json",
                         "downstream_purpose": purpose,
                         "eligibility_status": status,
@@ -1065,6 +1619,7 @@ def verify_staged_job_outputs(
                     eligibility_rows.append({
                         "member_id": member_id,
                         "structure_sha256": s_sha,
+                        "criteria_sha256": seq_crit_sha,
                         "output_name": "candidate-cohort.json",
                         "downstream_purpose": purpose,
                         "eligibility_status": "INELIGIBLE_UNASSESSED",
@@ -1075,6 +1630,7 @@ def verify_staged_job_outputs(
                     eligibility_rows.append({
                         "member_id": member_id,
                         "structure_sha256": s_sha,
+                        "criteria_sha256": seq_crit_sha,
                         "output_name": "candidate-cohort.json",
                         "downstream_purpose": purpose,
                         "eligibility_status": "ELIGIBLE",

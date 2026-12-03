@@ -1,0 +1,41 @@
+{
+  "schema": "gx.knowledge-skill/1",
+  "reference": "macrocycle-design-playbook@2.1.0",
+  "category": "macrocycle_design",
+  "title": "Macrocycle Method-Specific Workflow Cards, Effort-Driven Model Scaling, Verified Default Routing & AF2-Cyclic Refolding (2.1.0)",
+  "purpose": "Autonomously scale macrocycle generator and refolding models using GX research_effort (quick=1 route defaulting to RFD4 primary + AF2-cyclic; medium=2 routes + AF2-cyclic & non-AF2 orthogonal; deep=3-4 routes + >=2 orthogonal refolders), freeze exact Eval Cards before generation, route onto verified default versions (@3 / @7 / @3) or bare capability names via version_routing.json, run AF2-cyclic as primary refolder (selection_weight=100), enforce cross-architecture orthogonal consensus & anti-circular-validation, and score cyclic-aware PyRosetta interface + SPPS/bRo5 developability.",
+  "inputs": [
+    "Governed gx.target_spec/2 from macrocycle-target-prep@4 (screening.decision='permitted')",
+    "Frozen gx.evaluation_criteria/2 from eval-macrocycle-profile-freeze@1 binding selected_eval_cards",
+    "Method-specific generator cohorts (rfd4 primary, rfpeptides, boltzgen, colabdesign-macrocycle-design@1)"
+  ],
+  "outputs": [
+    "Effort-appropriate method-specific workflow execution trace bound to verified Eval Cards (EC1-EC5)",
+    "Cross-architecture adjudicated candidate cohort (AF2-cyclic primary + non-AF2 orthogonal refolder) + cyclic-aware PyRosetta/SPPS developability report"
+  ],
+  "instructions": [
+    "Step 0 (Effort-Driven Portfolio Decision & Freeze Eval Cards): Inspect the run's research_effort. For quick (low effort), choose 1 generator route autonomously — defaulting to WF1 wf-macrocycle-rfd4 (primary) with AF2-cyclic refolding (or switch autonomously if target/chemistry warrants). For medium, run 2 generator routes (WF1 rfd4 primary + 1 complementary from rfpeptides/colabdesign/boltzgen) + AF2-cyclic & 1 non-AF2 orthogonal refolder. For deep, run 3-4 generator routes + AF2-cyclic & >=2 orthogonal refolders. Freeze gx.evaluation_criteria/2 via eval-macrocycle-profile-freeze@1 before generation.",
+    "Step 1 (Method-Specific Generation): Primary default WF1 rfd4-macrocycle-design@1 (+ mpnn-sequence-design@3 + rosetta-macrocycle-bridge@1); complementary WF2 rfpeptides-macrocycle-design@1 (+ mpnn-sequence-design@3 + rosetta-macrocycle-bridge@1), WF3 macrocycle-boltzgen-generate@4, WF4 colabdesign-macrocycle-design@1 (+ rosetta-macrocycle-bridge@1), or WF5 non-canonical route. Prefer bare capability names or verified defaults.",
+    "Step 2 (EC1 Topology/Chem Gate): Run macrocycle-stage1-filter@7 (eval-macrocycle-topology-chem@1) for per-chemistry closure validation, fixed-receptor conservation check, PDB->mmCIF conversion, stereochemistry L-AA audit, non-Gly sidechain completeness gating, and forbidden-site clearance.",
+    "Step 3 (Primary AF2-Cyclic Refold + EC2): For canonical L-AA macrocycles, run af2-macrocycle-cofold-eval@1 (selection_weight=100; auto cross-weight holdout for ColabDesign parents; peptide MSA strictly empty) and audit via eval-macrocycle-af2-cyclic-refold@1.",
+    "Step 4 (Orthogonal Non-AF2 Refold + EC3): Required for medium/deep effort AND mandatory whenever WF4 ColabDesign is used. Run protenix-20250630-macrocycle-cofold-eval@2 (weight=75) or macrocycle-boltz2-cofold-eval@5 (weight=70) or af3-macrocycle-cofold-eval@2 (weight=65), then adjudicate cross-architecture agreement & anti-circular-validation via eval-macrocycle-orthogonal-consensus@3.",
+    "Step 5 (EC4 Interface & Developability): Score surviving complexes with eval-macrocycle-interface-developability@3 (PyRosetta PeptideCyclizeMover/DeclareBond BEFORE ref2015 ddG/Sc/SAP/BUNs + SPPS/bRo5 diagnostics). Keep globular binders isolated on eval-protein-binder-standard@3 (EC5)."
+  ],
+  "limitations": "Knowledge-only workflow playbook; grants no execution authority. Computational scores, cyclic-offset refolding, and PyRosetta energetics do not replace wet-lab SPR/ITC affinity, synthesis yield, or structural validation. AF2-cyclic cannot promote D-AA/N-Me macrocycles (hard-gated to INSUFFICIENT_EVIDENCE). Quarantined legacy versions (stage1-filter@5, mpnn@1, consensus@1, protenix-macrocycle@1) are excluded from new runs.",
+  "aliases": [
+    "macrocycle-workflow-cards",
+    "wf-macrocycle-rfpeptides",
+    "wf-macrocycle-boltzgen",
+    "wf-macrocycle-rfd4",
+    "wf-macrocycle-colabdesign",
+    "wf-macrocycle-noncanonical",
+    "macrocycle-sop-v2.1"
+  ],
+  "source": {
+    "origin": "GX Station Macrocycle Workflow & Eval Card Playbook 2.1.0",
+    "locator": "source.txt, sections 1-5",
+    "sha256": "19cff2f6631322c4276405a4f6e43f9a6f97388463c1013dd00d72afe69de55f",
+    "char_start": 0,
+    "quote": "GX Macrocycle Design Workflows, Effort-Driven Multi-Model Scaling, RFD4 Primary Backbone Route, Primary AF2-Cyclic Refolding Priority, Verified Default Routing, and Eval Card Binding Playbook (2.1.0)."
+  }
+}

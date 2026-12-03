@@ -113,6 +113,14 @@
       "compatibility_confirmed": true,
       "verification_summary": "rosetta-interface-filter@3 (org.gx.biophys-filter@1.3.0) requires explicit candidate member_id and matching derived structure_sha256 for scoring_role=derived_candidate, blocking unattributed PROMOTABLE even when sequences match.",
       "historical_bindings_preserved": true
+    },
+    "macrocycle-design-playbook": {
+      "candidate_newer_version": "macrocycle-design-playbook@2.1.0",
+      "verified_default_version": "macrocycle-design-playbook@2.1.0",
+      "legacy_verified_version": "macrocycle-design-playbook@2.0.0",
+      "compatibility_confirmed": true,
+      "verification_summary": "macrocycle-design-playbook@2.1.0 (org.gx.knowledge.macrocycle-design-playbook@2.1.0) replaces stale hardcoded @2/@5/@1 references with verified defaults (mpnn-sequence-design@3, macrocycle-stage1-filter@7, eval-macrocycle-orthogonal-consensus@3, eval-macrocycle-interface-developability@3, eval-protein-binder-standard@3) and excludes quarantined versions from active recommendations.",
+      "historical_bindings_preserved": true
     }
   }
 }

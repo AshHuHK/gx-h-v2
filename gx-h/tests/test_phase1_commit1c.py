@@ -32,7 +32,7 @@ for _p in (str(ROOT), str(GX_H)):
         sys.path.insert(0, _p)
 
 import gx_struct_math as sm
-from gx_core import contracts
+from gx_core import contracts, native_release
 from gx_core.artifacts import ArtifactService
 from gx_core.capabilities import environments, registry, storage
 from gx_core.context import Ctx, Principal
@@ -145,10 +145,25 @@ def _open_fresh_study(
         spec.update(extra_spec)
     cfg = work / "grant.json"
     cfg.write_text(json.dumps(spec), encoding="utf-8")
+    state_dir = work / "state"
+    # Register portable environments inside official native_state BEFORE `bin/gx-p0 research`
+    # attaches goal plugins, so Groups 1 and 12 work in clean portable worktrees with host env vars unset.
+    with native_release.native_state(state_dir, env={}) as ns:
+        pre_conn = store.open_store(ns.db_path)
+        try:
+            p0_schema.install(pre_conn)
+            for eid in ("control-plane-python", "ligandmpnn", "gx-rfd4-proteina", "gx-rfpeptides"):
+                environments.register(
+                    pre_conn,
+                    {"env_id": eid, "kind": "SYSTEM_BINARY", "python_executable": sys.executable, "requirements": {}},
+                    actor="test1c",
+                )
+        finally:
+            pre_conn.close()
     proc = subprocess.run(
         [
             sys.executable, "-B", str(ROOT / "bin/gx-p0"), "research",
-            "--state", str(work / "state"),
+            "--state", str(state_dir),
             "--run-key", run_key,
             "--goal", goal,
             "--goal-config", str(cfg),
@@ -160,12 +175,6 @@ def _open_fresh_study(
     test_case.assertEqual(proc.returncode, 75, proc.stdout + proc.stderr)
     study = test_case.enterContext(SurveyedStudy(work, reopen=True))
     study.next_actor("run")
-    for eid in ("control-plane-python", "ligandmpnn", "gx-rfd4-proteina", "gx-rfpeptides"):
-        environments.register(
-            study.conn,
-            {"env_id": eid, "kind": "SYSTEM_BINARY", "python_executable": sys.executable, "requirements": {}},
-            actor="test1c",
-        )
     if feature_flags is not None:
         raw_in = json.loads(study.conn.execute("SELECT inputs_json FROM runs WHERE run_id=?", (study.run_id,)).fetchone()[0])
         raw_in.setdefault("inputs", {})["feature_flags"] = dict(feature_flags)
@@ -989,11 +998,17 @@ class TestPhase1Commit1CProductionMatrix(unittest.TestCase):
 
                 # 4E. Authentic Boltz@5 `gx.boltz_parse_verification/1` format (chain objects + 2-endpoint-array bonds):
                 #     verify producer schema -> real JobService._settle receipt -> formal consumption gate!
-                ben_residues = ["LYS", "DLE", "LYS", "DLE", "LYS", "DLE", "LYS", "DLE"]
-                ben_mods = [{"position": p, "ccd": "DLE"} for p in (2, 4, 6, 8)]
+                #     Uses true 6BEN.cif residue identities (DAR-GLN-DPR-DGN-ARG-DGL-PRO-GLN).
+                ben_residues = ["DAR", "GLN", "DPR", "DGN", "ARG", "DGL", "PRO", "GLN"]
+                ben_mods = [
+                    {"position": 1, "ccd": "DAR"},
+                    {"position": 3, "ccd": "DPR"},
+                    {"position": 4, "ccd": "DGN"},
+                    {"position": 6, "ccd": "DGL"},
+                ]
                 ben_expected_chains = {
                     "A": {
-                        "sequence": "KLKLKLKL",
+                        "sequence": "RQPQREPQ",
                         "cyclic": True,
                         "cyclic_period": 8,
                         "modifications": ben_mods,
@@ -1061,7 +1076,7 @@ class TestPhase1Commit1CProductionMatrix(unittest.TestCase):
                     }],
                     "expected_bonds": ben_expected_bonds,
                     "parsed_bonds": [
-                        [["A", 8, "DLE", "C"], ["A", 1, "LYS", "N"]],
+                        [["A", 8, "GLN", "C"], ["A", 1, "DAR", "N"]],
                     ],
                     "issues": [],
                 }), encoding="utf-8")
@@ -1077,7 +1092,7 @@ class TestPhase1Commit1CProductionMatrix(unittest.TestCase):
                 self.assertEqual(l2_ok.get("parsed_chain_names"), ["A"])
                 self.assertEqual(l2_ok["parsed_chains"][0]["cyclic_period"], 8)
                 self.assertEqual(l2_ok["parsed_chains"][0]["residues"], ben_residues)
-                self.assertEqual(l2_ok["parsed_bonds"], [[["A", 8, "DLE", "C"], ["A", 1, "LYS", "N"]]])
+                self.assertEqual(l2_ok["parsed_bonds"], [[["A", 8, "GLN", "C"], ["A", 1, "DAR", "N"]]])
                 v_ok = consumption_gate.check_artifact_consumable(conn, rid, ref_bok, consumer_capability="eval-macrocycle-interface-developability@3", consumption_path="direct_artifact_ref")
                 self.assertTrue(v_ok["eligible"])
             finally:

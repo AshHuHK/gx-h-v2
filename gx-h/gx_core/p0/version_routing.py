@@ -99,15 +99,19 @@ def _run_is_historical_or_bound(
         return False, None
     historical = False
     try:
-        row = conn.execute("SELECT inputs_json FROM runs WHERE run_id=?", (run_id,)).fetchone()
-        if row and row[0]:
-            doc = json.loads(row[0])
-            inputs = doc.get("inputs") if isinstance(doc, dict) else {}
-            if isinstance(inputs, dict) and (
-                inputs.get("historical_replay")
-                or (isinstance(inputs.get("p0_spec"), dict) and inputs["p0_spec"].get("historical_replay"))
-            ):
+        row = conn.execute("SELECT inputs_json, status FROM runs WHERE run_id=?", (run_id,)).fetchone()
+        if row:
+            if row[1] and str(row[1]).upper() in ("CLOSED", "ARCHIVED", "COMPLETED"):
                 historical = True
+            if row[0]:
+                doc = json.loads(row[0])
+                inputs = doc.get("inputs") if isinstance(doc, dict) else {}
+                if isinstance(inputs, dict) and (
+                    inputs.get("historical_replay")
+                    or str(inputs.get("study_class") or "").lower() == "historical_replay"
+                    or (isinstance(inputs.get("p0_spec"), dict) and inputs["p0_spec"].get("historical_replay"))
+                ):
+                    historical = True
     except (sqlite3.Error, ValueError):
         pass
     # Check if this run already pinned/executed a specific version of this capability family
@@ -181,9 +185,12 @@ def resolve_with_receipt(
             return None, [], "explicitly_disabled", None
         return None, [], "outside_scope", None
 
-    # 2a. Historical replay / resumed run that already bound a version of this family
+    # 2a. Historical replay / sealed archive recovery that already bound a version of this family.
+    # NEVER trigger `historical_replay_pin` for an active new run (`historical=False`) so a single-node
+    # explicit trial of a quarantined/legacy version (e.g. `macrocycle-stage1-filter@5`) does NOT
+    # contaminate subsequent sibling nodes' unpinned bare-capability requests (which still route to @7).
     historical, prior_ver = _run_is_historical_or_bound(conn, run_id, requested_cap)
-    if (formal_on or historical) and prior_ver and prior_ver in eligible:
+    if historical and prior_ver and prior_ver in eligible:
         receipt = {
             "requested_capability": requested_cap,
             "resolved_capability": prior_ver,

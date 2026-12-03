@@ -1931,7 +1931,8 @@ class JobService:
         recovery = None
         if to_state != SUCCEEDED and self._side_effect(outcome) != "NONE" and row["staging_ref"]:
             recovery = retained.inventory(storage.store_dir(self.conn), row, intent, outcome)
-            recovery.update(terminal_status=to_state, runner_result=result, exit_code=exit_code)
+            if recovery is not None:
+                recovery.update(terminal_status=to_state, runner_result=result, exit_code=exit_code)
 
         # Finalize ALL file staging, SHA-256 hashing, Draft 2020-12 Schema validation,
         # and independent 3D geometry verification STRICTLY BEFORE entering the SQLite write lock.

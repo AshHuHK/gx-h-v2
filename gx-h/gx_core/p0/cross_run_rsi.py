@@ -1088,21 +1088,24 @@ class SiteRsiStore:
         capability: str | None,
         job_id: str | None,
         result_ref: str | None,
+        member_id: str | None = None,
+        structure_sha256: str | None = None,
     ) -> dict[str, Any]:
-        """Separate technical completion from contract-governed scientific acceptance.
+        """Separate technical completion from contract-governed scientific acceptance at member/artifact granularity.
 
         Returns dict:
         - `applicable`: True for governed scientific capabilities; False for literature/text/archive nodes.
-        - `accepted`: True ONLY on affirmative passing same-object/purpose receipt;
+        - `accepted`: True ONLY on affirmative passing same-member/artifact receipt;
                       False on CONTRADICTED/REJECTED;
                       None on missing receipt / UNASSESSED / NOT_APPLICABLE.
         - `status`: 'ACCEPTED' | 'CONTRADICTED' | 'REJECTED' | 'UNKNOWN' | 'NOT_APPLICABLE'.
-        - `rejected`: True iff scientific contradiction/rejection was detected.
+        - `rejected`: True iff scientific contradiction/rejection was detected for this member/artifact.
+        - `attribution_scope`: 'member' | 'artifact' | 'job_receipt' | 'not_applicable'.
         """
         from . import consumption_gate, sci_verification
 
         cap_str = str(capability or "").strip()
-        cap_id, _, cap_ver = cap_str.partition("@")
+        cap_id, _, _ = cap_str.partition("@")
 
         # Check contract-driven applicability first (0 manual forms!)
         meta = consumption_gate.VERSIONED_PORT_METADATA.get(cap_str)
@@ -1139,55 +1142,208 @@ class SiteRsiStore:
                 "accepted": None,
                 "status": "NOT_APPLICABLE",
                 "rejected": False,
+                "attribution_scope": "not_applicable",
+                "member_id": member_id,
+                "artifact_ref": result_ref,
+                "structure_sha256": structure_sha256,
             }
 
-        if not result_ref:
+        if not result_ref and not structure_sha256:
             return {
                 "applicable": True,
                 "accepted": False if rec_row and str(rec_row[0] or "").upper() in ("CONTRADICTED", "REJECTED") else None,
                 "status": str(rec_row[0] or "UNKNOWN").upper() if rec_row else "UNKNOWN",
                 "rejected": bool(rec_row and str(rec_row[0] or "").upper() in ("CONTRADICTED", "REJECTED")),
+                "attribution_scope": "job_receipt" if rec_row else "artifact",
+                "member_id": member_id,
+                "artifact_ref": result_ref,
+                "structure_sha256": structure_sha256,
             }
 
-        # Check eligibility ledger (monotonic CONTRADICTED/REJECTED cannot be ignored)
-        elig_statuses: list[str] = []
-        try:
-            has_elig = run_conn.execute(
-                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='p0_consumption_eligibility'"
-            ).fetchone()
-            if has_elig:
-                erows = run_conn.execute(
-                    "SELECT eligibility_status FROM p0_consumption_eligibility "
-                    "WHERE run_id=? AND (artifact_ref=? OR cohort_artifact_ref=? OR (? IS NOT NULL AND job_id=?))",
-                    (run_id, result_ref, result_ref, job_id, job_id),
-                ).fetchall()
-                elig_statuses = [str(x[0] or "").upper() for x in erows]
-        except sqlite3.Error:
-            elig_statuses = []
+        # Resolve exact artifact SHA/kind so attribution stays strictly member/artifact-scoped
+        # (NEVER sweep unrelated sibling artifacts from the same job_id!).
+        art_sha = structure_sha256
+        is_cohort_art = False
+        if result_ref:
+            try:
+                arow = run_conn.execute(
+                    "SELECT sha256, kind, rel_path FROM artifacts WHERE run_id=? AND artifact_ref=?",
+                    (run_id, result_ref),
+                ).fetchone()
+                if arow is not None:
+                    akind = str(arow[1] or "").lower()
+                    arel = str(arow[2] or "").lower()
+                    is_cohort_art = (
+                        akind in ("gx_candidate_cohort", "candidate_cohort")
+                        or arel.endswith("candidate-cohort.json")
+                    )
+                    if not art_sha and not is_cohort_art and arow[0]:
+                        art_sha = str(arow[0])
+            except sqlite3.Error:
+                pass
 
+        purpose, _ = consumption_gate.resolve_port_purpose(cap_str)
+        if purpose in (consumption_gate.PURPOSE_AUDIT_READONLY, consumption_gate.PURPOSE_DIAGNOSTIC):
+            purpose = consumption_gate.PURPOSE_GENERAL
+
+        # Query authoritative append-only eligibility ledger strictly scoped to THIS artifact / SHA / member
+        elig_rows: list[dict[str, Any]] = []
+        try:
+            if consumption_gate._has_table(run_conn, "p0_consumption_eligibility_log") or consumption_gate._has_table(run_conn, "p0_consumption_eligibility"):
+                elig_rows = consumption_gate._query_eligibility_rows(
+                    run_conn,
+                    run_id,
+                    artifact_ref=result_ref,
+                    structure_sha256=None if is_cohort_art else art_sha,
+                    job_id=None,  # Strictly forbid job-wide cross-artifact sweep!
+                    purpose=purpose,
+                    member_id=member_id,
+                )
+                if not elig_rows and art_sha and not is_cohort_art:
+                    elig_rows = consumption_gate._query_eligibility_rows(
+                        run_conn,
+                        run_id,
+                        structure_sha256=art_sha,
+                        purpose=purpose,
+                        member_id=member_id,
+                    )
+                if not elig_rows and purpose != consumption_gate.PURPOSE_GENERAL:
+                    elig_rows = consumption_gate._query_eligibility_rows(
+                        run_conn,
+                        run_id,
+                        artifact_ref=result_ref,
+                        structure_sha256=None if is_cohort_art else art_sha,
+                        job_id=None,
+                        purpose=consumption_gate.PURPOSE_GENERAL,
+                        member_id=member_id,
+                    )
+        except sqlite3.Error:
+            elig_rows = []
+
+        scope_label = "member" if member_id else ("artifact" if elig_rows else "job_receipt")
+        elig_statuses = [str(r.get("eligibility_status") or "").upper() for r in elig_rows]
         has_elig_contra = any(s == "INELIGIBLE_CONTRADICTED" for s in elig_statuses)
         has_elig_rej = any(s == "INELIGIBLE_REJECTED" for s in elig_statuses)
-        has_elig_pass = any(s == "ELIGIBLE" for s in elig_statuses)
+        has_elig_pass = any(consumption_gate._status_allows_purpose(s, purpose) for s in elig_statuses)
+        schema_ok = True if rec_row is None else (int(rec_row[1] if rec_row[1] is not None else 1) != 0)
 
+        if elig_rows:
+            # Authoritative member/artifact-level verdict overrides coarse job-level verdict!
+            if has_elig_contra:
+                return {
+                    "applicable": True,
+                    "accepted": False,
+                    "status": "CONTRADICTED",
+                    "rejected": True,
+                    "attribution_scope": scope_label,
+                    "member_id": member_id,
+                    "artifact_ref": result_ref,
+                    "structure_sha256": art_sha,
+                }
+            if has_elig_rej and (member_id or not is_cohort_art or not has_elig_pass):
+                return {
+                    "applicable": True,
+                    "accepted": False,
+                    "status": "REJECTED",
+                    "rejected": True,
+                    "attribution_scope": scope_label,
+                    "member_id": member_id,
+                    "artifact_ref": result_ref,
+                    "structure_sha256": art_sha,
+                }
+            if not schema_ok:
+                return {
+                    "applicable": True,
+                    "accepted": False,
+                    "status": "REJECTED",
+                    "rejected": True,
+                    "attribution_scope": scope_label,
+                    "member_id": member_id,
+                    "artifact_ref": result_ref,
+                    "structure_sha256": art_sha,
+                }
+            if has_elig_pass and not has_elig_rej:
+                return {
+                    "applicable": True,
+                    "accepted": True,
+                    "status": "ACCEPTED",
+                    "rejected": False,
+                    "attribution_scope": scope_label,
+                    "member_id": member_id,
+                    "artifact_ref": result_ref,
+                    "structure_sha256": art_sha,
+                }
+            return {
+                "applicable": True,
+                "accepted": None,
+                "status": "UNKNOWN",
+                "rejected": False,
+                "attribution_scope": scope_label,
+                "member_id": member_id,
+                "artifact_ref": result_ref,
+                "structure_sha256": art_sha,
+            }
+
+        # Fallback to job-level receipt ONLY when no member/artifact eligibility rows were recorded
+        if member_id:
+            # Explicit member requested with 0 verified eligibility rows -> UNKNOWN (never borrow sibling/job pass!)
+            return {
+                "applicable": True,
+                "accepted": None,
+                "status": "UNKNOWN",
+                "rejected": False,
+                "attribution_scope": "member",
+                "member_id": member_id,
+                "artifact_ref": result_ref,
+                "structure_sha256": art_sha,
+            }
         if rec_row is not None:
             verdict = str(rec_row[0] or "").upper()
-            schema_ok = int(rec_row[1] if rec_row[1] is not None else 1) != 0
             if verdict in ("CONTRADICTED", "REJECTED", "FAIL", "FAILED") or not schema_ok:
                 st = "CONTRADICTED" if verdict == "CONTRADICTED" else "REJECTED"
-                return {"applicable": True, "accepted": False, "status": st, "rejected": True}
-            if has_elig_contra or (has_elig_rej and not has_elig_pass):
-                st = "CONTRADICTED" if has_elig_contra else "REJECTED"
-                return {"applicable": True, "accepted": False, "status": st, "rejected": True}
+                return {
+                    "applicable": True,
+                    "accepted": False,
+                    "status": st,
+                    "rejected": True,
+                    "attribution_scope": "job_receipt",
+                    "member_id": member_id,
+                    "artifact_ref": result_ref,
+                    "structure_sha256": art_sha,
+                }
             if verdict in ("VERIFIED", "PASS", "PASSED", "ELIGIBLE"):
-                return {"applicable": True, "accepted": True, "status": "ACCEPTED", "rejected": False}
-            return {"applicable": True, "accepted": None, "status": "UNKNOWN", "rejected": False}
+                return {
+                    "applicable": True,
+                    "accepted": True,
+                    "status": "ACCEPTED",
+                    "rejected": False,
+                    "attribution_scope": "job_receipt",
+                    "member_id": member_id,
+                    "artifact_ref": result_ref,
+                    "structure_sha256": art_sha,
+                }
+            return {
+                "applicable": True,
+                "accepted": None,
+                "status": "UNKNOWN",
+                "rejected": False,
+                "attribution_scope": "job_receipt",
+                "member_id": member_id,
+                "artifact_ref": result_ref,
+                "structure_sha256": art_sha,
+            }
 
-        # No receipt recorded for this scientific node!
-        if has_elig_contra or (has_elig_rej and not has_elig_pass):
-            st = "CONTRADICTED" if has_elig_contra else "REJECTED"
-            return {"applicable": True, "accepted": False, "status": st, "rejected": True}
-        # Missing receipt for a scientific node -> UNKNOWN (`None`), NEVER credit as accepted!
-        return {"applicable": True, "accepted": None, "status": "UNKNOWN", "rejected": False}
+        # Missing receipt & missing eligibility for a scientific node -> UNKNOWN (`None`), NEVER credit as accepted!
+        return {
+            "applicable": True,
+            "accepted": None,
+            "status": "UNKNOWN",
+            "rejected": False,
+            "attribution_scope": "artifact",
+            "member_id": member_id,
+            "artifact_ref": result_ref,
+            "structure_sha256": art_sha,
+        }
 
     @staticmethod
     def _node_scientifically_accepted(

@@ -453,18 +453,18 @@ def record_receipt_and_eligibility(
         struct_sha = str(entry.get("structure_sha256") or "")
         purpose = str(entry.get("downstream_purpose") or PURPOSE_GENERAL)
         criteria_sha = str(entry.get("criteria_sha256") or default_criteria_sha or "")
-        if not member_id or not struct_sha:
+        status_str = str(entry.get("eligibility_status") or "INELIGIBLE_UNASSESSED")
+        if not member_id or (not struct_sha and status_str not in BLOCKED_STATUSES):
             continue
         out_name = entry.get("output_name")
         pub_match = published_by_name.get(str(out_name)) if out_name else None
         art_ref = (pub_match.get("artifact_ref") if isinstance(pub_match, Mapping) else None) or entry.get("artifact_ref")
-        if not art_ref:
+        if not art_ref and struct_sha:
             for pname, pinfo in published_by_name.items():
                 if isinstance(pinfo, Mapping) and pinfo.get("sha256") == struct_sha:
                     art_ref = pinfo.get("artifact_ref")
                     out_name = out_name or pname
                     break
-        status_str = str(entry.get("eligibility_status") or "INELIGIBLE_UNASSESSED")
         reason_str = str(entry.get("reason") or "Recorded by scientific verification receipt")
         miss_json = json.dumps(list(entry.get("missing_dimensions") or ()), sort_keys=True)
         ver_json = json.dumps(list(entry.get("verified_dimensions") or ()), sort_keys=True)
@@ -602,10 +602,11 @@ def _query_eligibility_rows(
     criteria_sha256: str | None = None,
 ) -> list[dict[str, Any]]:
     has_log = _has_table(conn, "p0_consumption_eligibility_log")
+    strict_filter = (through_event is not None) or bool(criteria_sha256)
     if has_log:
         ev_clause = " AND settlement_event_id <= ?" if through_event is not None else ""
         ev_args: tuple[Any, ...] = (int(through_event),) if through_event is not None else ()
-        cr_clause = " AND (criteria_sha256 = ? OR criteria_sha256 = '')" if criteria_sha256 else ""
+        cr_clause = " AND criteria_sha256 = ?" if criteria_sha256 else ""
         cr_args: tuple[Any, ...] = (str(criteria_sha256),) if criteria_sha256 else ()
 
         raw_rows: list[sqlite3.Row] = []
@@ -660,10 +661,13 @@ def _query_eligibility_rows(
                     grouped[(mid, ssha, csha)] = [dict(x) for x in all_for_key]
             merged_out = [_merge_eligibility_group(v) for v in grouped.values()]
             if member_id:
-                filtered = [r for r in merged_out if r["member_id"] == member_id]
-                if filtered:
-                    return filtered
+                return [r for r in merged_out if r["member_id"] == member_id]
             return merged_out
+
+    # NEVER fall back to the legacy projection when caller explicitly constrained `through_event`
+    # or `criteria_sha256`: the legacy table lacks event-cursor and criteria_sha256 columns!
+    if strict_filter:
+        return []
 
     if not _has_table(conn, "p0_consumption_eligibility"):
         return []
@@ -697,10 +701,34 @@ def _query_eligibility_rows(
         ).fetchall()
     out = [dict(r) for r in rows]
     if member_id:
-        filtered = [r for r in out if r["member_id"] == member_id]
-        if filtered:
-            return filtered
+        return [r for r in out if r["member_id"] == member_id]
     return out
+
+
+def _candidate_effective_structure_sha(cand: Mapping[str, Any]) -> str:
+    s_obj = cand.get("structure") if isinstance(cand.get("structure"), Mapping) else {}
+    el = cand.get("evaluation_lineage") if isinstance(cand.get("evaluation_lineage"), Mapping) else {}
+    for raw in (
+        s_obj.get("sha256"),
+        cand.get("structure_sha256"),
+        s_obj.get("post_relax_structure_sha256"),
+        el.get("conformer_structure_sha256"),
+        el.get("annotated_structure_sha256"),
+        el.get("raw_structure_sha256"),
+    ):
+        if isinstance(raw, str) and raw.strip():
+            return raw.strip().lower()
+    return ""
+
+
+def _read_cohort_doc_safe(conn: sqlite3.Connection, art_row: sqlite3.Row) -> dict[str, Any] | None:
+    try:
+        from ..artifacts import ArtifactService
+        raw = ArtifactService(conn).read_bytes(art_row["artifact_ref"], expected_sha256=art_row["sha256"])
+        doc = json.loads(raw.decode("utf-8"))
+        return doc if isinstance(doc, dict) else None
+    except Exception:
+        return None
 
 
 def _artifact_producer_info(conn: sqlite3.Connection, art_row: sqlite3.Row) -> tuple[str | None, str | None]:
@@ -820,6 +848,23 @@ def check_artifact_consumable(
             )
 
     if not rows:
+        if (through_event is not None or criteria_sha256) and not _is_historical_cold_replay(conn, run_id):
+            if is_governed_port or is_cohort or is_struct_file:
+                raise ConsumptionEligibilityBlocked(
+                    f"No verified eligibility record exists for {artifact_ref} matching explicit "
+                    f"through_event={through_event!r} / criteria_sha256={criteria_sha256!r} (purpose={purpose}); "
+                    f"refusing fallback to unconstrained legacy projection.",
+                    details={
+                        "reason": "no_eligibility_matching_event_or_criteria_bound",
+                        "consumption_path": consumption_path,
+                        "consumer_capability": consumer_capability,
+                        "downstream_purpose": purpose,
+                        "artifact_ref": artifact_ref,
+                        "through_event": through_event,
+                        "criteria_sha256": criteria_sha256,
+                        "eligibility_status": "INELIGIBLE_UNASSESSED",
+                    },
+                )
         if is_governed_port and not _is_historical_cold_replay(conn, run_id):
             prod_base, prod_ver = _artifact_producer_info(conn, art)
             from_non_sci = bool(prod_base and prod_base.lower() in _NON_STRUCTURAL_PRODUCERS)
@@ -879,7 +924,148 @@ def check_artifact_consumable(
 
         eligible_members = [r for r in rows if _status_allows_purpose(r["eligibility_status"], purpose)]
         blocked_members = [r for r in rows if not _status_allows_purpose(r["eligibility_status"], purpose)]
-        if eligible_members:
+
+        # Strict intersection between the full cohort candidates list and verified ELIGIBLE
+        # `(member_id, structure_sha256)` pairs: even if a rejected/unverified member B has NO
+        # coordinate file and NO eligibility row at all, formal downstream MUST slice to A only!
+        eligible_pair_set: set[tuple[str, str]] = {
+            (str(r["member_id"]), str(r["structure_sha256"]).lower()) for r in eligible_members
+        }
+        blocked_pair_set: set[tuple[str, str]] = {
+            (str(r["member_id"]), str(r["structure_sha256"]).lower()) for r in blocked_members
+        }
+        blocked_mids: set[str] = {str(r["member_id"]) for r in blocked_members}
+        blocked_entries: list[dict[str, Any]] = [
+            {
+                "member_id": r["member_id"],
+                "structure_sha256": r["structure_sha256"],
+                "eligibility_status": r["eligibility_status"],
+                "reason": r["reason"],
+                "receipt_artifact_ref": r.get("receipt_artifact_ref"),
+            }
+            for r in blocked_members
+        ]
+        cohort_doc = _read_cohort_doc_safe(conn, art)
+        cohort_sha_low = str(art["sha256"] or "").lower()
+        kept_pairs: list[tuple[str, str]] = []
+        unverified_missing_members: list[dict[str, Any]] = []
+        cohort_candidates = (
+            cohort_doc.get("candidates")
+            if isinstance(cohort_doc, dict) and isinstance(cohort_doc.get("candidates"), list)
+            else None
+        )
+        if cohort_candidates is not None and len(cohort_candidates) > 0:
+            # Distinguish genuine sequence-only cohorts (e.g. MPNN where no candidate has coordinate
+            # files) from structural cohorts so outer cohort file SHA can NEVER pass a coordinate-less member!
+            prod_base, prod_ver = _artifact_producer_info(conn, art)
+            is_sequence_only_producer = bool(
+                prod_base and prod_base.lower() in ("mpnn-sequence-design", "ligandmpnn-design")
+            )
+            has_any_struct_member = any(
+                isinstance(c, Mapping) and (
+                    bool(_candidate_effective_structure_sha(c))
+                    or (isinstance(c.get("structure"), Mapping) and bool(c["structure"]))
+                )
+                for c in cohort_candidates
+            )
+            has_any_struct_row = any(
+                str(r.get("output_name") or "").lower().endswith((".cif", ".mmcif", ".pdb"))
+                for r in rows
+            )
+            is_structural_cohort = has_any_struct_member or has_any_struct_row or (
+                not is_sequence_only_producer
+                and bool(prod_ver and VERSIONED_PORT_METADATA.get(prod_ver, {}).get("governed_structural") is True)
+            )
+            seq_cohort_eligible_mids = {
+                str(r["member_id"])
+                for r in eligible_members
+                if str(r.get("output_name") or "").lower().endswith("candidate-cohort.json")
+                and str(r.get("reason") or "") == "verified_sequence_cohort_eligible"
+            }
+
+            for idx, cand in enumerate(cohort_candidates):
+                if not isinstance(cand, Mapping):
+                    continue
+                mid = str(cand.get("member_id") or cand.get("candidate_id") or f"cand-{idx:03d}")
+                c_sha = _candidate_effective_structure_sha(cand)
+                c_lin = cand.get("evaluation_lineage") if isinstance(cand.get("evaluation_lineage"), Mapping) else {}
+                c_in_sha = str(c_lin.get("input_structure_sha256") or "").strip().lower()
+                c_verdict = str(((cand.get("verdicts") or {}).get("overall_verdict")) or "").upper()
+                matched_sha: str | None = None
+                if c_verdict not in ("REJECTED", "CONTRADICTED"):
+                    if c_sha:
+                        if (mid, c_sha) in eligible_pair_set and (mid, c_sha) not in blocked_pair_set:
+                            matched_sha = c_sha
+                    elif not is_structural_cohort:
+                        if (
+                            cohort_sha_low
+                            and mid in seq_cohort_eligible_mids
+                            and (mid, cohort_sha_low) in eligible_pair_set
+                            and (mid, cohort_sha_low) not in blocked_pair_set
+                        ):
+                            matched_sha = cohort_sha_low
+                        elif (
+                            c_in_sha
+                            and mid in seq_cohort_eligible_mids
+                            and (mid, c_in_sha) in eligible_pair_set
+                            and (mid, c_in_sha) not in blocked_pair_set
+                        ):
+                            matched_sha = c_in_sha
+                if matched_sha is not None:
+                    kept_pairs.append((mid, matched_sha))
+                else:
+                    if mid not in blocked_mids and (mid, c_sha) not in blocked_pair_set:
+                        if c_verdict in ("REJECTED", "CONTRADICTED"):
+                            miss_reason = f"cohort_member_verdict={c_verdict}_missing_verified_eligibility"
+                        elif is_structural_cohort and not c_sha:
+                            miss_reason = "cohort_member_missing_structure_coordinates"
+                        else:
+                            miss_reason = "cohort_member_missing_verified_eligibility_or_coordinates"
+                        unverified_missing_members.append({
+                            "member_id": mid,
+                            "structure_sha256": c_sha,
+                            "eligibility_status": (
+                                "INELIGIBLE_CONTRADICTED" if c_verdict == "CONTRADICTED"
+                                else ("INELIGIBLE_REJECTED" if c_verdict == "REJECTED" else "INELIGIBLE_UNASSESSED")
+                            ),
+                            "reason": miss_reason,
+                            "receipt_artifact_ref": None,
+                        })
+            all_excluded = blocked_entries + unverified_missing_members
+            if kept_pairs:
+                needs_slicing = (len(kept_pairs) < len(cohort_candidates)) or bool(all_excluded)
+                snap_digest = ids.sha256_of_obj({
+                    "rows": [
+                        (r["member_id"], r["structure_sha256"], r["eligibility_status"], r.get("receipt_sha256"))
+                        for r in sorted(rows, key=lambda x: (x["member_id"], x["structure_sha256"]))
+                    ],
+                    "kept_pairs": sorted(kept_pairs),
+                    "excluded": sorted((e["member_id"], e["structure_sha256"], e["eligibility_status"]) for e in all_excluded),
+                })
+                return {
+                    "eligible": True,
+                    "purpose": purpose,
+                    "checked": True,
+                    "is_cohort": True,
+                    "mixed_cohort_requires_slicing": needs_slicing,
+                    "eligibility_snapshot_digest": snap_digest,
+                    "eligible_members": [m for m, _ in kept_pairs],
+                    "eligible_structure_shas": [s for _, s in kept_pairs],
+                    "eligible_member_pairs": [[m, s] for m, s in kept_pairs],
+                    "blocked_members": all_excluded,
+                }
+            # Zero cohort candidates survived the verified (member_id, structure_sha256) intersection!
+            blocked_members = blocked_members + [
+                {
+                    "member_id": u["member_id"],
+                    "structure_sha256": u["structure_sha256"],
+                    "eligibility_status": u["eligibility_status"],
+                    "reason": u["reason"],
+                    "receipt_artifact_ref": None,
+                }
+                for u in unverified_missing_members
+            ]
+        elif eligible_members:
             snap_digest = ids.sha256_of_obj([
                 (r["member_id"], r["structure_sha256"], r["eligibility_status"], r.get("receipt_sha256"))
                 for r in sorted(rows, key=lambda x: (x["member_id"], x["structure_sha256"]))
@@ -893,16 +1079,8 @@ def check_artifact_consumable(
                 "eligibility_snapshot_digest": snap_digest,
                 "eligible_members": [r["member_id"] for r in eligible_members],
                 "eligible_structure_shas": [r["structure_sha256"] for r in eligible_members],
-                "blocked_members": [
-                    {
-                        "member_id": r["member_id"],
-                        "structure_sha256": r["structure_sha256"],
-                        "eligibility_status": r["eligibility_status"],
-                        "reason": r["reason"],
-                        "receipt_artifact_ref": r.get("receipt_artifact_ref"),
-                    }
-                    for r in blocked_members
-                ],
+                "eligible_member_pairs": [[r["member_id"], r["structure_sha256"]] for r in eligible_members],
+                "blocked_members": blocked_entries,
             }
 
         first = next((r for r in blocked_members if r["eligibility_status"] == "INELIGIBLE_CONTRADICTED"), blocked_members[0])
@@ -1032,22 +1210,73 @@ def materialize_filtered_cohort_if_needed(
         return artifact_ref
 
     eligible_ids = set(str(m) for m in (gate_result.get("eligible_members") or ()))
+    raw_pairs = gate_result.get("eligible_member_pairs")
+    if isinstance(raw_pairs, (list, tuple)) and raw_pairs:
+        eligible_pair_set = {(str(p[0]), str(p[1]).lower()) for p in raw_pairs if isinstance(p, (list, tuple)) and len(p) == 2}
+    else:
+        e_mems = list(gate_result.get("eligible_members") or ())
+        e_shas = list(gate_result.get("eligible_structure_shas") or ())
+        eligible_pair_set = {
+            (str(m), str(s).lower()) for m, s in zip(e_mems, e_shas)
+        } if len(e_mems) == len(e_shas) and e_mems else set()
     blocked_list = list(gate_result.get("blocked_members") or ())
     blocked_ids = {str(b.get("member_id") or "") for b in blocked_list}
-    blocked_shas = {str(b.get("structure_sha256") or "") for b in blocked_list if b.get("structure_sha256")}
+    blocked_pairs = {
+        (str(b.get("member_id") or ""), str(b.get("structure_sha256") or "").lower())
+        for b in blocked_list
+    }
+    blocked_shas = {str(b.get("structure_sha256") or "").lower() for b in blocked_list if b.get("structure_sha256")}
     snap_digest = str(gate_result.get("eligibility_snapshot_digest") or "")
+    parent_sha_low = str(parent_sha or "").lower()
+
+    is_structural_cohort = any(
+        isinstance(c, Mapping) and (
+            bool(_candidate_effective_structure_sha(c))
+            or (isinstance(c.get("structure"), Mapping) and bool(c["structure"]))
+        )
+        for c in doc["candidates"]
+    ) or any(s != parent_sha_low and bool(s) for _, s in eligible_pair_set)
 
     kept: list[dict[str, Any]] = []
+    kept_shas: list[str] = []
     removed_ids: list[str] = []
     for idx, cand in enumerate(doc["candidates"]):
         if not isinstance(cand, dict):
             continue
         mid = str(cand.get("member_id") or cand.get("candidate_id") or f"cand-{idx:03d}")
-        c_sha = str((cand.get("structure") or {}).get("sha256") or "")
-        if mid in blocked_ids or (c_sha and c_sha in blocked_shas) or (eligible_ids and mid not in eligible_ids):
+        c_sha = _candidate_effective_structure_sha(cand)
+        c_lin = cand.get("evaluation_lineage") if isinstance(cand.get("evaluation_lineage"), Mapping) else {}
+        c_in_sha = str(c_lin.get("input_structure_sha256") or "").strip().lower()
+        c_verdict = str(((cand.get("verdicts") or {}).get("overall_verdict")) or "").upper()
+        if c_verdict in ("REJECTED", "CONTRADICTED"):
+            removed_ids.append(mid)
+            continue
+        resolved_sha = c_sha
+        if eligible_pair_set:
+            if c_sha:
+                is_kept = ((mid, c_sha) in eligible_pair_set) and ((mid, c_sha) not in blocked_pairs) and (c_sha not in blocked_shas)
+            elif not is_structural_cohort:
+                if (mid, parent_sha_low) in eligible_pair_set and (mid, parent_sha_low) not in blocked_pairs:
+                    is_kept = True
+                    resolved_sha = parent_sha_low
+                elif bool(c_in_sha) and (mid, c_in_sha) in eligible_pair_set and (mid, c_in_sha) not in blocked_pairs:
+                    is_kept = True
+                    resolved_sha = c_in_sha
+                else:
+                    is_kept = False
+            else:
+                is_kept = False
+            if not is_kept:
+                removed_ids.append(mid)
+                continue
+        elif mid in blocked_ids or (c_sha and c_sha in blocked_shas) or (eligible_ids and mid not in eligible_ids):
+            removed_ids.append(mid)
+            continue
+        elif is_structural_cohort and not c_sha:
             removed_ids.append(mid)
             continue
         kept.append(cand)
+        kept_shas.append(resolved_sha)
 
     if not kept:
         raise ConsumptionEligibilityBlocked(
@@ -1114,9 +1343,11 @@ def materialize_filtered_cohort_if_needed(
         )
         art_obj = assets.install_prepared(prep)
         sliced_ref = art_obj.artifact_ref
-        for cand in kept:
+        for cand, k_sha in zip(kept, kept_shas):
             mid = str(cand.get("member_id") or cand.get("candidate_id") or "")
-            c_sha = str((cand.get("structure") or {}).get("sha256") or art_obj.sha256)
+            c_sha = k_sha or _candidate_effective_structure_sha(cand) or ("" if is_structural_cohort else art_obj.sha256)
+            c_lin = cand.get("evaluation_lineage") if isinstance(cand.get("evaluation_lineage"), Mapping) else {}
+            c_crit = str(c_lin.get("evaluation_criteria_sha256") or cand.get("criteria_sha256") or doc.get("evaluation_criteria_sha256") or "")
             conn.execute(
                 """
                 INSERT INTO p0_consumption_eligibility_log(
@@ -1127,7 +1358,7 @@ def materialize_filtered_cohort_if_needed(
                 ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
                 """,
                 (
-                    run_id, mid, c_sha, "", eff_purpose,
+                    run_id, mid, c_sha, c_crit, eff_purpose,
                     str(meta.get("job_id") or "filtered_slice"), sliced_ref, rel_path, sliced_ref,
                     "ELIGIBLE", f"filtered_eligible_view_from:{artifact_ref}", "[]", "[]",
                     None, snap_digest, 0, clock.now_iso(),
@@ -1156,9 +1387,11 @@ def materialize_filtered_cohort_if_needed(
         ensure_tables(tx)
         ev_row = tx.execute("SELECT COALESCE(MAX(event_id), 0) FROM events WHERE run_id=?", (run_id,)).fetchone()
         ev_id = int(ev_row[0]) if ev_row else 0
-        for cand in kept:
+        for cand, k_sha in zip(kept, kept_shas):
             mid = str(cand.get("member_id") or cand.get("candidate_id") or "")
-            c_sha = str((cand.get("structure") or {}).get("sha256") or art_obj.sha256)
+            c_sha = k_sha or _candidate_effective_structure_sha(cand) or ("" if is_structural_cohort else art_obj.sha256)
+            c_lin = cand.get("evaluation_lineage") if isinstance(cand.get("evaluation_lineage"), Mapping) else {}
+            c_crit = str(c_lin.get("evaluation_criteria_sha256") or cand.get("criteria_sha256") or doc.get("evaluation_criteria_sha256") or "")
             tx.execute(
                 """
                 INSERT INTO p0_consumption_eligibility_log(
@@ -1169,7 +1402,7 @@ def materialize_filtered_cohort_if_needed(
                 ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
                 """,
                 (
-                    run_id, mid, c_sha, "", eff_purpose,
+                    run_id, mid, c_sha, c_crit, eff_purpose,
                     str(meta.get("job_id") or "filtered_slice"), art_obj.artifact_ref, rel_path, art_obj.artifact_ref,
                     "ELIGIBLE", f"filtered_eligible_view_from:{artifact_ref}", "[]", "[]",
                     None, snap_digest, ev_id, clock.now_iso(),

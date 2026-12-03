@@ -26,7 +26,7 @@ from .. import metrics
 from ..artifacts import ArtifactService
 from ..domain import clock, ids
 from ..persistence import store
-from . import upgrade_flags
+from . import handoff_adapters, upgrade_flags
 
 try:
     import gx_struct_math as _sm
@@ -845,6 +845,9 @@ def build_evidence_table(
                 continue
             # Ingest EC3@2 and EC3@3 consensus reports into BOTH rows AND atomic evaluation_records!
             if doc.get("schema") in ("gx.eval_card_consensus/2", "gx.eval_card_consensus/3"):
+                def _is_sha64(v: Any) -> bool:
+                    return isinstance(v, str) and len(v.strip()) == 64 and all(c in "0123456789abcdefABCDEF" for c in v.strip())
+
                 for mol in doc.get("molecules") or ():
                     if not isinstance(mol, dict):
                         continue
@@ -853,7 +856,51 @@ def build_evidence_table(
                         continue
                     cand_label = str(mol.get("sequence") or mol.get("candidate") or key).strip()
                     rmsd_val = mol.get("direct_inter_model_ligand_rmsd_angstrom")
-                    mol_crit_sha = mol.get("criteria_sha256") or doc.get("evaluation_criteria_sha256")
+
+                    p_eng = mol.get("primary_engine") if isinstance(mol.get("primary_engine"), dict) else {}
+                    s_eng = mol.get("secondary_engine") if isinstance(mol.get("secondary_engine"), dict) else {}
+
+                    p_struct_sha_raw = p_eng.get("structure_sha256") or mol.get("primary_structure_sha256") or doc.get("primary_structure_sha256")
+                    s_struct_sha_raw = s_eng.get("structure_sha256") or mol.get("secondary_structure_sha256") or doc.get("secondary_structure_sha256")
+                    p_struct_sha = p_struct_sha_raw.strip().lower() if _is_sha64(p_struct_sha_raw) else None
+                    s_struct_sha = s_struct_sha_raw.strip().lower() if _is_sha64(s_struct_sha_raw) else None
+
+                    p_decl_shas = [
+                        str(x).strip().lower()
+                        for x in (
+                            p_eng.get("all_declared_structure_shas")
+                            if isinstance(p_eng.get("all_declared_structure_shas"), list)
+                            else ([p_eng.get("declared_structure_sha256")] if p_eng.get("declared_structure_sha256") else [])
+                        )
+                        if _is_sha64(x)
+                    ]
+                    s_decl_shas = [
+                        str(x).strip().lower()
+                        for x in (
+                            s_eng.get("all_declared_structure_shas")
+                            if isinstance(s_eng.get("all_declared_structure_shas"), list)
+                            else ([s_eng.get("declared_structure_sha256")] if s_eng.get("declared_structure_sha256") else [])
+                        )
+                        if _is_sha64(x)
+                    ]
+
+                    p_crit_list = [str(x).strip().lower() for x in (p_eng.get("all_criteria_shas") or ()) if _is_sha64(x)]
+                    if not p_crit_list and _is_sha64(p_eng.get("evaluation_criteria_sha256")):
+                        p_crit_list = [str(p_eng["evaluation_criteria_sha256"]).strip().lower()]
+                    if not p_crit_list and _is_sha64(mol.get("primary_criteria_sha256")):
+                        p_crit_list = [str(mol["primary_criteria_sha256"]).strip().lower()]
+
+                    s_crit_list = [str(x).strip().lower() for x in (s_eng.get("all_criteria_shas") or ()) if _is_sha64(x)]
+                    if not s_crit_list and _is_sha64(s_eng.get("evaluation_criteria_sha256")):
+                        s_crit_list = [str(s_eng["evaluation_criteria_sha256"]).strip().lower()]
+                    if not s_crit_list and _is_sha64(mol.get("secondary_criteria_sha256")):
+                        s_crit_list = [str(mol["secondary_criteria_sha256"]).strip().lower()]
+
+                    mol_crit_raw = mol.get("criteria_sha256") or mol.get("evaluation_criteria_sha256") or doc.get("evaluation_criteria_sha256")
+                    mol_crit_sha = mol_crit_raw.strip().lower() if _is_sha64(mol_crit_raw) else (
+                        p_crit_list[0] if (len(p_crit_list) == 1 and p_crit_list == s_crit_list) else None
+                    )
+
                     ec3_criteria = _resolve_eval_criteria(
                         job_id,
                         {"evaluation_criteria_sha256": mol_crit_sha},
@@ -865,44 +912,89 @@ def build_evidence_table(
                         thr_val = ec3_criteria.get("max_inter_model_rmsd_angstrom")
                     disp = str(mol.get("consensus_disposition") or "").upper()
                     raw_stat = str(mol.get("inter_model_rmsd_status") or "").upper()
+
+                    # Strict proof completeness & conformer-SHA binding checks on BOTH sides
+                    ec3_proof_gaps: list[str] = []
+                    if not mol_crit_sha:
+                        ec3_proof_gaps.append("missing_criteria_sha256")
+                    if p_eng or ("primary_criteria_sha256" in mol):
+                        if not p_crit_list:
+                            ec3_proof_gaps.append("missing_primary_criteria_sha256")
+                        elif len(set(p_crit_list)) > 1:
+                            ec3_proof_gaps.append("conflicting_primary_criteria_sha256")
+                    if s_eng or ("secondary_criteria_sha256" in mol):
+                        if not s_crit_list:
+                            ec3_proof_gaps.append("missing_secondary_criteria_sha256")
+                        elif len(set(s_crit_list)) > 1:
+                            ec3_proof_gaps.append("conflicting_secondary_criteria_sha256")
+                    if p_crit_list and s_crit_list and p_crit_list[0] != s_crit_list[0]:
+                        ec3_proof_gaps.append("side_criteria_sha256_mismatch")
+                    if mol_crit_sha and p_crit_list and p_crit_list[0] != mol_crit_sha:
+                        ec3_proof_gaps.append("primary_criteria_sha256_mismatch")
+                    if mol_crit_sha and s_crit_list and s_crit_list[0] != mol_crit_sha:
+                        ec3_proof_gaps.append("secondary_criteria_sha256_mismatch")
+                    if not p_struct_sha:
+                        ec3_proof_gaps.append("missing_primary_structure_sha256")
+                    if not s_struct_sha:
+                        ec3_proof_gaps.append("missing_secondary_structure_sha256")
+                    if p_struct_sha and p_decl_shas and (len(set(p_decl_shas)) > 1 or p_struct_sha not in p_decl_shas):
+                        ec3_proof_gaps.append("primary_conformer_structure_sha_mismatch")
+                    if s_struct_sha and s_decl_shas and (len(set(s_decl_shas)) > 1 or s_struct_sha not in s_decl_shas):
+                        ec3_proof_gaps.append("secondary_conformer_structure_sha_mismatch")
+
                     status_override = None
                     note_txt = None
-                    if crit_unresolved:
+                    measured_unmet = bool(
+                        rmsd_val is not None
+                        and isinstance(rmsd_val, (int, float))
+                        and math.isfinite(float(rmsd_val))
+                        and thr_val is not None
+                        and not crit_unresolved
+                        and not _compare(float(rmsd_val), "<=", float(thr_val))
+                    )
+                    if disp == "CONTRADICTED" or raw_stat == "CONTRADICTED":
+                        ec3_status = "CONTRADICTED"
+                        status_override = "CONTRADICTED"
+                    elif measured_unmet or disp == "CONSENSUS_REJECTED" or raw_stat == "UNMET":
+                        # Measured refutation is monotonically preserved (never weakened to UNASSESSED)
+                        ec3_status = "UNMET"
+                        status_override = "UNMET"
+                    elif crit_unresolved:
                         ec3_status = "UNASSESSED"
                         status_override = "UNASSESSED"
                         note_txt = f"CRITERIA_UNRESOLVED: criteria_sha256={mol_crit_sha}"
-                    elif disp == "CONTRADICTED" or raw_stat == "CONTRADICTED":
-                        ec3_status = "CONTRADICTED"
-                        status_override = "CONTRADICTED"
+                    elif ec3_proof_gaps:
+                        ec3_status = "UNASSESSED"
+                        status_override = "UNASSESSED"
+                        note_txt = f"EC3_PROOF_INCOMPLETE: {'; '.join(ec3_proof_gaps)}"
                     elif rmsd_val is not None and isinstance(rmsd_val, (int, float)) and math.isfinite(float(rmsd_val)):
                         if thr_val is not None:
                             ec3_status = "MET" if _compare(float(rmsd_val), "<=", float(thr_val)) else "UNMET"
-                        elif disp == "CONSENSUS_REJECTED":
-                            ec3_status = "UNMET"
-                            status_override = "UNMET"
                         elif disp in ("UNASSESSED", "INSUFFICIENT_EVIDENCE"):
                             ec3_status = "UNASSESSED"
                             status_override = "UNASSESSED"
                         else:
                             ec3_status = "OBSERVED_NO_THRESHOLD"
                     else:
-                        ec3_status = "UNMET" if disp == "CONSENSUS_REJECTED" else "UNASSESSED"
-                        status_override = ec3_status
+                        ec3_status = "UNASSESSED"
+                        status_override = "UNASSESSED"
 
                     mol_ts_sha = mol.get("target_spec_sha256") or doc.get("target_spec_sha256") or ec3_criteria.get("target_spec_sha256")
+                    ec3_eval_id = str(mol.get("evaluation_id") or f"{job_id or aref}:ec3:{key}")
                     obs_entry: dict[str, Any] = {
+                        "evaluation_id": ec3_eval_id,
                         "candidate": cand_label,
                         "canonical_entity_key": key,
-                        "chemistry": str(mol.get("chemistry") or "head_to_tail_amide"),
+                        "chemistry": handoff_adapters.extract_chemistry_kind(mol.get("chemistry")) or "head_to_tail_amide",
                         "dimension": "inter_model_consensus",
                         "capability": cap,
                         "job_id": job_id,
                         "metric_id": "direct_inter_model_ligand_rmsd_angstrom",
                         "value": float(rmsd_val) if isinstance(rmsd_val, (int, float)) and math.isfinite(float(rmsd_val)) else None,
                         "unit": "angstrom",
-                        "operator": "<=" if thr_val is not None and not crit_unresolved else None,
-                        "threshold": float(thr_val) if thr_val is not None and not crit_unresolved else None,
-                        "reference_pose_ref": mol.get("secondary_structure_sha256"),
+                        "operator": "<=" if thr_val is not None and not crit_unresolved and not ec3_proof_gaps else None,
+                        "threshold": float(thr_val) if thr_val is not None and not crit_unresolved and not ec3_proof_gaps else None,
+                        "reference_pose_ref": s_struct_sha,
                         "source_artifact_ref": aref,
                         "criteria_sha256": ec3_criteria.get("criteria_sha256") or mol_crit_sha,
                         "target_spec_sha256": mol_ts_sha,
@@ -916,7 +1008,7 @@ def build_evidence_table(
                         obs_entry["note"] = note_txt
                     obs_list.append(obs_entry)
                     evaluation_records.append({
-                        "evaluation_id": str(mol.get("evaluation_id") or f"{job_id or aref}:ec3:{key}"),
+                        "evaluation_id": ec3_eval_id,
                         "job_id": job_id,
                         "source_artifact_ref": aref,
                         "capability": cap,
@@ -924,9 +1016,20 @@ def build_evidence_table(
                         "lineage_chain": _trace_lineage_chain(conn, job_id, cap),
                         "canonical_entity_key": key,
                         "candidate": cand_label,
-                        "chemistry": str(mol.get("chemistry") or "head_to_tail_amide"),
-                        "conformer_structure_sha256": mol.get("primary_structure_sha256"),
-                        "secondary_structure_sha256": mol.get("secondary_structure_sha256"),
+                        "chemistry": handoff_adapters.extract_chemistry_kind(mol.get("chemistry")) or "head_to_tail_amide",
+                        "conformer_structure_sha256": p_struct_sha,
+                        "secondary_structure_sha256": s_struct_sha,
+                        "ec3_side_provenance": {
+                            "primary_capability": p_eng.get("capability"),
+                            "primary_family": p_eng.get("architecture_family"),
+                            "primary_structure_sha256": p_struct_sha,
+                            "primary_criteria_sha256": p_crit_list[0] if p_crit_list else None,
+                            "secondary_capability": s_eng.get("capability"),
+                            "secondary_family": s_eng.get("architecture_family"),
+                            "secondary_structure_sha256": s_struct_sha,
+                            "secondary_criteria_sha256": s_crit_list[0] if s_crit_list else None,
+                            "proof_gaps": ec3_proof_gaps,
+                        },
                         "target_spec_sha256": mol_ts_sha,
                         "criteria_sha256": ec3_criteria.get("criteria_sha256") or mol_crit_sha,
                         "criteria_unresolved": crit_unresolved,
@@ -939,7 +1042,7 @@ def build_evidence_table(
                         "metrics": [{
                             "metric_id": "direct_inter_model_ligand_rmsd_angstrom",
                             "value": float(rmsd_val) if isinstance(rmsd_val, (int, float)) and math.isfinite(float(rmsd_val)) else None,
-                            "threshold": float(thr_val) if thr_val is not None and not crit_unresolved else None,
+                            "threshold": float(thr_val) if thr_val is not None and not crit_unresolved and not ec3_proof_gaps else None,
                             "status": ec3_status,
                             "consensus_disposition": mol.get("consensus_disposition"),
                             **({"note": note_txt} if note_txt else {}),
@@ -960,7 +1063,7 @@ def build_evidence_table(
                 seq = str(cand.get("sequence") or cand.get("candidate_id") or "").strip()
                 if not seq:
                     continue
-                chem = str(cand.get("chemistry") or "head_to_tail_amide")
+                chem = handoff_adapters.extract_chemistry_kind(cand.get("chemistry")) or "head_to_tail_amide"
                 raw_m = cand.get("raw_measurements") if isinstance(cand.get("raw_measurements"), dict) else {}
                 verdicts = cand.get("verdicts") if isinstance(cand.get("verdicts"), dict) else {}
                 lineage = cand.get("evaluation_lineage") if isinstance(cand.get("evaluation_lineage"), dict) else {}
@@ -1330,6 +1433,71 @@ def build_evidence_table(
                 }],
             })
 
+    # Cross-check EC3 conformer structure SHAs against non-EC3 candidate evaluations for the
+    # same canonical molecule: borrowing a different conformer's SHA -> UNASSESSED (never promote!).
+    non_ec3_shas_by_mol_cap: dict[tuple[str, str], set[str]] = {}
+    non_ec3_shas_by_mol_fam: dict[tuple[str, str], set[str]] = {}
+    non_ec3_shas_by_mol_all: dict[str, set[str]] = {}
+    for rec in evaluation_records:
+        if rec.get("architecture_family") == "gx_consensus" or rec.get("eval_role") != "candidate_eval":
+            continue
+        mk = str(rec.get("canonical_entity_key") or rec.get("candidate") or "")
+        csha = str(rec.get("conformer_structure_sha256") or "").strip().lower()
+        if not mk or not csha:
+            continue
+        non_ec3_shas_by_mol_all.setdefault(mk, set()).add(csha)
+        if rec.get("capability"):
+            non_ec3_shas_by_mol_cap.setdefault((mk, str(rec["capability"])), set()).add(csha)
+        if rec.get("architecture_family"):
+            non_ec3_shas_by_mol_fam.setdefault((mk, str(rec["architecture_family"])), set()).add(csha)
+
+    downgraded_ec3_evals: dict[str, str] = {}
+    for rec in evaluation_records:
+        if rec.get("architecture_family") != "gx_consensus":
+            continue
+        sp = rec.get("ec3_side_provenance") if isinstance(rec.get("ec3_side_provenance"), Mapping) else {}
+        if not sp:
+            continue
+        mk = str(rec.get("canonical_entity_key") or rec.get("candidate") or "")
+        p_sha = str(sp.get("primary_structure_sha256") or "").strip().lower()
+        s_sha = str(sp.get("secondary_structure_sha256") or "").strip().lower()
+        p_cap = str(sp.get("primary_capability") or "").strip()
+        s_cap = str(sp.get("secondary_capability") or "").strip()
+        p_fam = str(sp.get("primary_family") or "").strip()
+        s_fam = str(sp.get("secondary_family") or "").strip()
+
+        borrow_reasons: list[str] = []
+        p_expected = non_ec3_shas_by_mol_cap.get((mk, p_cap)) or non_ec3_shas_by_mol_fam.get((mk, p_fam)) or set()
+        s_expected = non_ec3_shas_by_mol_cap.get((mk, s_cap)) or non_ec3_shas_by_mol_fam.get((mk, s_fam)) or set()
+        all_known = non_ec3_shas_by_mol_all.get(mk) or set()
+
+        if p_sha and p_expected and p_sha not in p_expected:
+            borrow_reasons.append(f"primary_conformer_sha_borrowed({p_sha[:12]} not in {sorted(x[:12] for x in p_expected)})")
+        if s_sha and s_expected and s_sha not in s_expected:
+            borrow_reasons.append(f"secondary_conformer_sha_borrowed({s_sha[:12]} not in {sorted(x[:12] for x in s_expected)})")
+        if not p_expected and not s_expected and all_known:
+            if p_sha and p_sha not in all_known:
+                borrow_reasons.append(f"primary_conformer_sha_unknown_for_molecule({p_sha[:12]})")
+            if s_sha and s_sha not in all_known:
+                borrow_reasons.append(f"secondary_conformer_sha_unknown_for_molecule({s_sha[:12]})")
+        if p_sha and s_sha and p_sha == s_sha and p_expected and s_expected and p_expected.isdisjoint(s_expected):
+            borrow_reasons.append("cross_side_duplicate_borrowed_conformer_sha")
+
+        if borrow_reasons:
+            reason_txt = "EC3_CONFORMER_SHA_MISMATCH: " + "; ".join(borrow_reasons)
+            for m in rec.get("metrics") or ():
+                if m.get("status") not in ("CONTRADICTED", "UNMET"):
+                    m["status"] = "UNASSESSED"
+                    m["note"] = reason_txt
+                    downgraded_ec3_evals[str(rec.get("evaluation_id") or "")] = reason_txt
+
+    if downgraded_ec3_evals:
+        for obs in obs_list:
+            eid = str(obs.get("evaluation_id") or "")
+            if eid in downgraded_ec3_evals and obs.get("status_override") not in ("CONTRADICTED", "UNMET"):
+                obs["status_override"] = "UNASSESSED"
+                obs["note"] = downgraded_ec3_evals[eid]
+
     for obs in obs_list:
         cand = str(obs.get("candidate") or "").strip()
         if not cand:
@@ -1396,48 +1564,59 @@ def build_evidence_table(
                 elif status == "MET":
                     pose_met_by_model.setdefault(cand, set()).add(cap or "unknown")
 
-    # Add explicit UNASSESSED rows for unexecuted required/independent dimensions
+    # Add explicit UNASSESSED rows for unexecuted required/independent dimensions ONLY on tasks
+    # that actually have molecular promotion candidates or frozen molecular evaluation criteria
+    # (never stamp macrocycle EC4 / wet-lab KD boilerplate onto literature surveys or non-molecular tasks!).
+    has_molecular_promotion_criteria = bool(
+        candidate_ids
+        or evaluation_records
+        or frozen.get("criteria_sha256")
+        or frozen.get("pose_rmsd_max_angstrom") is not None
+        or frozen.get("max_inter_model_rmsd_angstrom") is not None
+        or ec4_executed
+    )
     unassessed_dimensions: list[str] = []
-    if not ec4_executed:
-        unassessed_dimensions.append("interface_developability_ec4")
-        rows.append({
-            "candidate": ",".join(sorted(candidate_ids)) if candidate_ids else "ALL",
-            "chemistry": "macrocycle",
-            "dimension": "interface_developability_ec4",
-            "capability": "eval-macrocycle-interface-developability@1",
-            "metric_id": "pyrosetta_cyclic_interface_and_spps_developability",
-            "value": None,
-            "unit": "",
-            "raw_display": "UNASSESSED",
-            "operator": None,
-            "threshold": None,
-            "reference_pose_ref": None,
-            "source_artifact_ref": None,
-            "origin_kind": "de_novo",
-            "eval_role": "candidate_eval",
-            "status": "UNASSESSED",
-            "note": "EC4 not executed and no equivalent cyclic-aware interface physics/SPPS evidence exists.",
-        })
-    if not wetlab_kd_executed:
-        unassessed_dimensions.append("experimental_binding_kd")
-        rows.append({
-            "candidate": ",".join(sorted(candidate_ids)) if candidate_ids else "ALL",
-            "chemistry": "macrocycle",
-            "dimension": "experimental_binding_kd",
-            "capability": "wet_lab_spr_or_itc",
-            "metric_id": "experimental_kd",
-            "value": None,
-            "unit": "nM",
-            "raw_display": "UNASSESSED",
-            "operator": None,
-            "threshold": None,
-            "reference_pose_ref": None,
-            "source_artifact_ref": None,
-            "origin_kind": "de_novo",
-            "eval_role": "candidate_eval",
-            "status": "UNASSESSED",
-            "note": "No experimental binding KD measured in this run.",
-        })
+    if has_molecular_promotion_criteria:
+        if not ec4_executed:
+            unassessed_dimensions.append("interface_developability_ec4")
+            rows.append({
+                "candidate": ",".join(sorted(candidate_ids)) if candidate_ids else "ALL",
+                "chemistry": "macrocycle",
+                "dimension": "interface_developability_ec4",
+                "capability": "eval-macrocycle-interface-developability@1",
+                "metric_id": "pyrosetta_cyclic_interface_and_spps_developability",
+                "value": None,
+                "unit": "",
+                "raw_display": "UNASSESSED",
+                "operator": None,
+                "threshold": None,
+                "reference_pose_ref": None,
+                "source_artifact_ref": None,
+                "origin_kind": "de_novo",
+                "eval_role": "candidate_eval",
+                "status": "UNASSESSED",
+                "note": "EC4 not executed and no equivalent cyclic-aware interface physics/SPPS evidence exists.",
+            })
+        if not wetlab_kd_executed:
+            unassessed_dimensions.append("experimental_binding_kd")
+            rows.append({
+                "candidate": ",".join(sorted(candidate_ids)) if candidate_ids else "ALL",
+                "chemistry": "macrocycle",
+                "dimension": "experimental_binding_kd",
+                "capability": "wet_lab_spr_or_itc",
+                "metric_id": "experimental_kd",
+                "value": None,
+                "unit": "nM",
+                "raw_display": "UNASSESSED",
+                "operator": None,
+                "threshold": None,
+                "reference_pose_ref": None,
+                "source_artifact_ref": None,
+                "origin_kind": "de_novo",
+                "eval_role": "candidate_eval",
+                "status": "UNASSESSED",
+                "note": "No experimental binding KD measured in this run.",
+            })
 
     # Top layer: MoleculeAdjudication grouped by (canonical_entity_key, target_spec_sha256, criteria_sha256)
     # Harmonize missing target_spec_sha256 on same (canonical_entity_key, criteria_sha256) when unique non-empty exists
@@ -1463,6 +1642,24 @@ def build_evidence_table(
         "", "unknown", "rosetta", "gx_stage1", "proteinmpnn",
         "gx_consensus", "gx_ec3", "gx_ec4", "gx_ec5",
     })
+    # Track EC3 consensus proof status per (canonical_entity_key, target_spec_sha256) so an
+    # incomplete/borrowed EC3 (e.g. missing criteria_sha256 or structure_sha256) blocks promotion
+    # even if its missing criteria_sha256 caused it to group separately from upstream refold cohorts!
+    ec3_met_mol_targets: set[tuple[str, str | None]] = set()
+    ec3_unassessed_mol_targets: set[tuple[str, str | None]] = set()
+    for rec in evaluation_records:
+        if rec.get("architecture_family") != "gx_consensus":
+            continue
+        rmk = str(rec.get("canonical_entity_key") or rec.get("candidate") or "")
+        rts = rec.get("target_spec_sha256")
+        if not rmk:
+            continue
+        m_stats = {str(m.get("status") or "") for m in (rec.get("metrics") or ())}
+        if "MET" in m_stats and "UNASSESSED" not in m_stats and "UNMET" not in m_stats and "CONTRADICTED" not in m_stats:
+            ec3_met_mol_targets.add((rmk, rts))
+        elif "UNASSESSED" in m_stats:
+            ec3_unassessed_mol_targets.add((rmk, rts))
+
     molecule_adjudications: list[dict[str, Any]] = []
     for (mkey, ts_sha, cr_sha), recs in sorted(mol_groups.items()):
         cand_evals = [r for r in recs if r.get("eval_role") == "candidate_eval"]
@@ -1533,7 +1730,15 @@ def build_evidence_table(
         elif min_indep >= 2 and (not ortho.get("is_orthogonal") or len(ortho.get("unique_model_families") or ()) < min_indep):
             mol_verdict = "UNASSESSED"
         elif state_counts["MET"] > 0 and state_counts["UNASSESSED"] == 0:
-            mol_verdict = "PROMOTABLE"
+            has_unassessed_ec3 = (
+                (mkey, ts_sha or None) in ec3_unassessed_mol_targets
+                or (mkey, None) in ec3_unassessed_mol_targets
+            )
+            has_valid_ec3 = (
+                (mkey, ts_sha or None) in ec3_met_mol_targets
+                or (mkey, None) in ec3_met_mol_targets
+            )
+            mol_verdict = "UNASSESSED" if (has_unassessed_ec3 and not has_valid_ec3) else "PROMOTABLE"
         else:
             mol_verdict = "UNASSESSED"
 
@@ -1597,7 +1802,9 @@ def build_evidence_table(
     unassessed_rows = [r for r in rows if r["status"] == "UNASSESSED"]
     no_thr_rows = [r for r in rows if r["status"] == "OBSERVED_NO_THRESHOLD"]
 
-    if contradicted_rows:
+    if not has_molecular_promotion_criteria:
+        overall_gate = "NON_MOLECULAR_TASK"
+    elif contradicted_rows:
         overall_gate = "CONTRADICTED"
     elif promotable_candidates and not unmet_rows and not unassessed_rows:
         overall_gate = "ALL_FROZEN_CRITERIA_MET"
@@ -1618,12 +1825,13 @@ def build_evidence_table(
         "molecule_adjudications": molecule_adjudications,
         "ec4_independence": {
             "executed": ec4_executed,
-            "status": "ASSESSED" if ec4_executed else "UNASSESSED",
+            "status": "ASSESSED" if ec4_executed else ("NOT_APPLICABLE" if not has_molecular_promotion_criteria else "UNASSESSED"),
             "artifact_refs": ec4_artifact_refs,
             "cannot_override_pose_rmsd_failure": True,
             "override_attempts_blocked": ec4_override_blocked,
         },
         "summary_facts": {
+            "has_molecular_promotion_criteria": has_molecular_promotion_criteria,
             "total_candidates": len(candidate_ids),
             "promotable_candidates": promotable_candidates,
             "divergent_candidates": divergent_candidates,
@@ -1695,6 +1903,44 @@ def enforce_evidence_grounded_presentation(
     """
     facts = evidence_table.get("summary_facts") or {}
     rows = list(evidence_table.get("rows") or ())
+    mol_adjs = list(evidence_table.get("molecule_adjudications") or ())
+    frozen_c = evidence_table.get("frozen_criteria") or {}
+    has_mol_criteria = bool(
+        mol_adjs
+        or facts.get("has_molecular_promotion_criteria")
+        or facts.get("total_candidates")
+        or frozen_c.get("criteria_sha256")
+        or frozen_c.get("pose_rmsd_max_angstrom") is not None
+        or frozen_c.get("max_inter_model_rmsd_angstrom") is not None
+    )
+    if not has_mol_criteria:
+        # Tasks without molecule promotion criteria (e.g. literature survey, pure structure QC)
+        # preserve their native research summary instead of stamping molecular-promotion boilerplate.
+        native_title = (
+            draft_title.strip()
+            if isinstance(draft_title, str) and draft_title.strip()
+            else ("# 研究结论" if zh else "# Research Findings")
+        )
+        native_summary = (draft_summary or "").strip()
+        native_rationale = (draft_rationale or "").strip()
+        core = native_summary or native_rationale
+        extra = native_rationale if (native_rationale and native_rationale != core) else ""
+        return {
+            "schema": "gx.grounded_presentation/1",
+            "evidence_table_digest": evidence_table.get("evidence_table_digest"),
+            "title": native_title,
+            "summary": native_summary,
+            "core_conclusion": core,
+            "promotable_candidates": [],
+            "molecule_adjudications": [],
+            "hypotheses_heading": "## 分析与依据" if zh else "## Analysis & Rationale",
+            "hypotheses_and_next_steps": extra,
+            "overclaim_detected": False,
+            "overclaim_findings": [],
+            "grounded_from_evidence_table": False,
+            "non_molecular_native_preserved": True,
+        }
+
     combined = "\n".join(p for p in (draft_title or "", draft_summary or "", draft_rationale or "") if p)
     overclaims = detect_overclaims(combined, evidence_table)
     overclaim_detected = bool(overclaims)

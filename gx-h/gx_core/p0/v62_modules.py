@@ -1,5 +1,6 @@
 """Durable research modules use many ordinary, immutable Goal decision tasks."""
 
+from collections import Counter
 import json
 from dataclasses import dataclass
 
@@ -660,6 +661,47 @@ class Opening:
     policy: dict
     context_ref: str
     goal_version: int
+    depth: int = 1
+    parent_module_instance_id: str | None = None
+    parent_budget_ref: str | None = None
+    parent_closeout_reserve: dict | None = None
+    minimal_caller_sha: str | None = None
+
+
+def _delegation_parent(conn, identity, *, allow_l1=True):
+    """Authorize Run Lead (L0, depth 0) or Stage Lead (L1, depth 1) for module delegation; block depth >= 2."""
+    from . import module_hierarchy
+
+    _, task, goal, _ = v6_decisions.authority(conn, **identity)
+    if task["scope"] == "run":
+        return task, goal, None, 0
+    if allow_l1 and str(task["scope"]).startswith("module:"):
+        parent_mod = require_active(conn, identity["run_id"], task["scope"])
+        mid = parent_mod["module_instance_id"]
+        parent_depth = module_hierarchy.depth_of(conn, mid)
+        if parent_depth >= module_hierarchy.MAX_DELEGATION_DEPTH:
+            raise ScopeDenied(
+                "Delegation depth ceiling reached (L0 -> L1 -> L2); consultation workers (L2) cannot open child modules.",
+                details={
+                    "reason": "max_delegation_depth_exceeded",
+                    "depth": parent_depth,
+                    "max_depth": module_hierarchy.MAX_DELEGATION_DEPTH,
+                    "scope": task["scope"],
+                },
+            )
+        parent_grant = json.loads(parent_mod["grant_json"] or "{}")
+        if parent_grant.get("diagnostic_readonly"):
+            raise ScopeDenied(
+                "Read-only diagnostic modules cannot delegate child modules",
+                details={"reason": "diagnostic_readonly_no_delegation", "scope": task["scope"]},
+            )
+        if "gx_open_module" not in parent_grant.get("tools", ()):
+            raise ScopeDenied(
+                "This module's grant does not authorize child delegation",
+                details={"reason": "delegation_not_granted", "scope": task["scope"]},
+            )
+        return task, goal, parent_mod, parent_depth
+    raise ScopeDenied("A Run Lead or Stage Lead (L1) decision is required to manage delegated modules")
 
 
 def _lead(conn, identity):
@@ -669,7 +711,24 @@ def _lead(conn, identity):
     return task, goal
 
 
-def _open_authority(conn, identity, key, digest):
+def _is_gpu_capability(conn, cap_version):
+    from ..capabilities import manifest as cap_manifest, registry as cap_registry
+    from ..jobs.service import JobService
+    try:
+        view = cap_registry.candidate(conn, cap_version)
+        method = view["manifest"]
+    except Exception:
+        return False
+    res = cap_manifest.effective_resources(method, {})
+    amounts = JobService._budget_amounts(res)
+    if amounts.get("gpu_jobs", 0) > 0 or amounts.get("gpu_minutes", 0) > 0:
+        return True
+    if res.get("gpu") or str(res.get("cost_class") or "").lower() == "gpu":
+        return True
+    return False
+
+
+def _open_authority(conn, identity, key, digest, *, minimal_caller_sha=None):
     """Only the acknowledged parent may replay its call after its assignment ends."""
     row = conn.execute(
         "SELECT request_sha256,receipt_json FROM v62_modules WHERE run_id=? AND open_key=?",
@@ -677,18 +736,39 @@ def _open_authority(conn, identity, key, digest):
     ).fetchone()
     receipt = json.loads(row["receipt_json"]) if row else None
     original = receipt is not None and all(
-        receipt[field] == identity[name] for field, name in (
+        receipt.get(field) == identity[name] for field, name in (
             ("parent_task_id", "task_id"), ("parent_lease_id", "lease_id"),
             ("thread_id", "thread_id"), ("turn_id", "turn_id")
         )
     )
-    task, goal = (None, None) if original else _lead(conn, identity)
-    if row and row["request_sha256"] != digest:
-        raise IdempotencyConflict("Module operation key was already used with different content")
-    return receipt, task, goal
+    if original:
+        task, goal, parent_mod, parent_depth = None, None, None, 0
+    else:
+        task, goal, parent_mod, parent_depth = _delegation_parent(conn, identity)
+    if row is not None:
+        minimal_match = (
+            minimal_caller_sha is not None
+            and receipt is not None
+            and receipt.get("auto_minimal_caller_sha256") == minimal_caller_sha
+        )
+        if not minimal_match and row["request_sha256"] != digest:
+            raise IdempotencyConflict("Module operation key was already used with different content")
+    return receipt, task, goal, parent_mod, parent_depth
 
 
-def delegation_options(conn, run_id, declaration):
+_L2_ALLOWED_TOOLS = frozenset({
+    "gx_task_context",
+    "gx_query_catalog",
+    "gx_read_artifact",
+    "gx_read_source",
+    "gx_extract_evidence",
+    "gx_review_evidence",
+    "gx_python_transform",
+    "gx_submit_module_report",
+})
+
+
+def delegation_options(conn, run_id, declaration, *, depth=1):
     """Intersect the template's research methods with frozen site/PI choices and current bans."""
     from . import capability_views, catalog_index, harness_policy, intent, python_transform, v62_catalog, v62_native
 
@@ -696,15 +776,21 @@ def delegation_options(conn, run_id, declaration):
     if "gx_read_artifact" in tools and "gx_read_source" not in tools:
         tools.append("gx_read_source")
     if (v62_native.SKILL_READERS.issubset(tools) and v62_native.PROPOSE_SKILL not in tools
-            and harness_policy.current(conn, run_id)):
+            and harness_policy.current(conn, run_id) and depth < 2):
         tools.append(v62_native.PROPOSE_SKILL)
     if (harness_policy.active(conn, run_id) and "gx_decide_revision" in tools
             and python_transform.TOOL_NAME not in tools):
         tools.append(python_transform.TOOL_NAME)
-    if harness_policy.active(conn, run_id) and "gx_submit_module_report" in tools:
+    if harness_policy.active(conn, run_id) and "gx_submit_module_report" in tools and depth < 2:
         from . import module_guidance
         if module_guidance.REQUEST_TOOL not in tools:
             tools.append(module_guidance.REQUEST_TOOL)
+        if v62_native.OPEN not in tools:
+            tools.append(v62_native.OPEN)
+        if v62_native.CANCEL not in tools:
+            tools.append(v62_native.CANCEL)
+    if depth >= 2:
+        tools = [t for t in tools if t not in (v62_native.OPEN, v62_native.CANCEL, v62_native.PROPOSE_SKILL, "gx_request_guidance")]
     if "gx_decide_revision" not in tools:
         return tools, {}
     choices = capability_views.active_options(conn, run_id, v62_catalog._inputs(conn, run_id))
@@ -722,25 +808,62 @@ def delegation_options(conn, run_id, declaration):
         else:
             eligible = set(declaration.get("declared_capabilities", declaration["capabilities"]))
         choices = {cap: pin for cap, pin in choices.items() if cap in eligible}
-    if choices and "gx_select_capability" not in tools:
+    if choices and "gx_select_capability" not in tools and depth < 2:
         tools.append("gx_select_capability")
     return tools, choices
 
 
 _RESERVE_LEAD_API_CALLS = 2
 _RESERVE_LEAD_WORKER_TASKS = 1
+_RESERVE_L1_API_CALLS = 1
+_RESERVE_L1_WORKER_TASKS = 1
 _DEFAULT_MINIMAL_MAX_API_CALLS = 6
 _DEFAULT_MINIMAL_MAX_WORKER_TASKS = 4
+_DEFAULT_L2_MAX_API_CALLS = 3
+_DEFAULT_L2_MAX_WORKER_TASKS = 2
+
+
+def _parallel_slot_error(open_count, max_parallel, *, caller_scope="run"):
+    if caller_scope == "run":
+        msg = (
+            f"Maximum concurrent delegated module limit reached ({open_count}/{max_parallel}). "
+            "Wait for an open module to report, cancel an unneeded module, or run simple work directly via add_node."
+        )
+        actions = [
+            "Run simple computation directly via add_node on the Run Lead.",
+            "Wait for an open module report or close with current evidence.",
+        ]
+    else:
+        msg = (
+            f"Maximum concurrent delegated module limit reached ({open_count}/{max_parallel}). "
+            "Do not stall waiting for a consultation worker slot: inspect catalog/materials directly "
+            "or advance independent jobs on your own stage branch via gx_decide_revision."
+        )
+        actions = [
+            "Inspect authorized catalog cards and materials directly in this stage sub-Lead.",
+            "Advance independent jobs on this stage branch via gx_decide_revision.",
+            "Retry opening a consultation worker once another module finishes and frees a slot.",
+        ]
+    return BudgetExceeded(
+        msg,
+        details={
+            "reason": "insufficient_delegation_parallel_slots",
+            "open_modules": open_count,
+            "max_parallel": max_parallel,
+            "caller_scope": caller_scope,
+            "suggested_actions": actions,
+        },
+    )
 
 
 def _derive_minimal_open_fields(conn, run_id, ident, raw_payload, *, autonomous):
     """Expand minimalist 3-field `{question, expected_output, input_refs}` (with optional overrides)
-    while preserving full legacy 9-field calls, explicit zero quotas, and PI restrictions."""
+    for both L0 -> L1 and L1 -> L2, normalizing the canonical idempotency key BEFORE mutable checks."""
     from . import budget_pool, v62_budget, v62_catalog, v621_goal_scope
 
     is_minimal = "question" in raw_payload or "expected_output" in raw_payload
     if not is_minimal:
-        return dict(raw_payload), None, None
+        return dict(raw_payload), None, None, False
 
     payload = dict(raw_payload)
     question = payload.pop("question", None)
@@ -768,12 +891,11 @@ def _derive_minimal_open_fields(conn, run_id, ident, raw_payload, *, autonomous)
         )
     refs = _list(payload["input_refs"], "input_refs")
 
-    # Verify Run Lead authority first so we have goal_version and task_id for deterministic key & budget derivation.
-    task, goal = _lead(conn, ident)
+    # Resolve module_id / module_version and task metadata purely from immutable records FIRST
+    # so retries remain idempotent across the full child lifecycle (OPEN, COMPLETE, PARTIAL, CANCELLED)
+    # and even after the parent's decision turn ends.
     inputs_doc = v62_catalog._inputs(conn, run_id)
     catalog = inputs_doc.get("research_catalog") or {}
-    policy = v62_catalog.policy(conn, run_id)
-
     if "module_id" not in payload or "module_version" not in payload:
         if catalog.get("ad_hoc_delegation"):
             payload.setdefault("module_id", "ad_hoc")
@@ -788,59 +910,81 @@ def _derive_minimal_open_fields(conn, run_id, ident, raw_payload, *, autonomous)
         else:
             raise ScopeDenied("No delegated research module is enabled in this Run's grant")
 
-    if "round" not in payload:
-        version = v621_goal_scope.active(conn, run_id)
-        latest = conn.execute(
-            "SELECT round, parent_task_id FROM v62_modules WHERE run_id=? AND (? IS NULL OR goal_version=?) "
-            "ORDER BY round DESC LIMIT 1",
-            (run_id, version, version),
-        ).fetchone()
-        if autonomous:
-            payload["round"] = int(latest["round"]) if latest and int(latest["round"]) >= 1 else 1
-        elif latest is None:
-            payload["round"] = 1
-        elif latest["parent_task_id"] == ident["task_id"]:
-            payload["round"] = int(latest["round"])
-        else:
-            payload["round"] = int(latest["round"]) + 1
-
     if "capabilities" not in payload:
         payload["capabilities"] = []
     caps = _list(payload["capabilities"], "capabilities")
 
-    # Build deterministic caller fingerprint STRICTLY from caller-supplied fields (excluding mutable budget headroom)
-    # so retrying the exact same 3-field call NEVER conflicts after the first call reserves budget!
+    explicit_round = payload.get("round")
     explicit_sub_budget = payload.get("sub_budget")
     caller_static = {
         "module_id": payload["module_id"],
         "module_version": payload["module_version"],
         "focus": payload["focus"],
         "expected_delivery": payload["expected_delivery"],
-        "round": payload["round"],
         "input_refs": sorted(refs),
         "capabilities": sorted(caps),
+        **({"explicit_round": explicit_round} if explicit_round is not None else {}),
         **({k: payload[k] for k in ("seat_category", "researcher", "communication", "route_intent",
                                     "predecessor_module_instance_id", "method_choices", "tools",
-                                    "wake_on", "target_claim_refs", "budget_estimates") if k in payload}),
+                                    "wake_on", "target_claim_refs", "budget_estimates",
+                                    "deliverable_stage", "consultation_kind") if k in payload}),
         **({"explicit_sub_budget": explicit_sub_budget} if explicit_sub_budget is not None else {}),
     }
     caller_sha = ids.sha256_of_obj(caller_static)
+
+    task_meta = conn.execute(
+        "SELECT goal_version, scope FROM v6_decision_tasks WHERE run_id=? AND task_id=?",
+        (run_id, ident["task_id"]),
+    ).fetchone()
     if "operation_key" not in payload:
+        gv = task_meta["goal_version"] if task_meta is not None else 0
         payload["operation_key"] = "auto-mod-" + ids.sha256_of_obj(
-            [run_id, goal["goal_version"], task["task_id"], caller_sha]
+            [run_id, gv, ident["task_id"], caller_sha]
         )[:24]
 
-    # Check idempotent replay BEFORE inspecting mutable root budget headroom!
+    # Check idempotent replay BEFORE live authority, mutable slots, or budget checks!
     existing = conn.execute(
         "SELECT request_sha256, receipt_json FROM v62_modules WHERE run_id=? AND open_key=?",
         (run_id, payload["operation_key"]),
     ).fetchone()
     if existing is not None:
         prior_receipt = json.loads(existing["receipt_json"])
+        is_original = all(
+            prior_receipt.get(field) == ident[name] for field, name in (
+                ("parent_task_id", "task_id"), ("parent_lease_id", "lease_id"),
+                ("thread_id", "thread_id"), ("turn_id", "turn_id")
+            )
+        )
+        if not is_original:
+            _delegation_parent(conn, ident)
         if prior_receipt.get("auto_minimal_caller_sha256") == caller_sha:
-            return payload, prior_receipt, caller_sha
+            return payload, prior_receipt, caller_sha, False
+        raise IdempotencyConflict("Module operation key was already used with different content")
 
-    # Check parallel limit early with actionable guidance
+    # Brand new open: verify live parent authority (L0 or L1; rejects L2 depth >= 2!).
+    task, goal, parent_mod, parent_depth = _delegation_parent(conn, ident)
+    policy = v62_catalog.policy(conn, run_id)
+
+    if "round" not in payload:
+        if parent_mod is not None:
+            payload["round"] = int(parent_mod["round"])
+        else:
+            version = v621_goal_scope.active(conn, run_id)
+            latest = conn.execute(
+                "SELECT round, parent_task_id FROM v62_modules WHERE run_id=? AND (? IS NULL OR goal_version=?) "
+                "ORDER BY round DESC LIMIT 1",
+                (run_id, version, version),
+            ).fetchone()
+            if autonomous:
+                payload["round"] = int(latest["round"]) if latest and int(latest["round"]) >= 1 else 1
+            elif latest is None:
+                payload["round"] = 1
+            elif latest["parent_task_id"] == ident["task_id"]:
+                payload["round"] = int(latest["round"])
+            else:
+                payload["round"] = int(latest["round"]) + 1
+
+    # Check parallel limit early with actionable guidance (re-checked atomically in commit_open).
     version = v621_goal_scope.active(conn, run_id)
     open_count = int(
         conn.execute(
@@ -849,66 +993,70 @@ def _derive_minimal_open_fields(conn, run_id, ident, raw_payload, *, autonomous)
         ).fetchone()[0]
     )
     if not policy["max_parallel"] or open_count >= policy["max_parallel"]:
-        raise BudgetExceeded(
-            f"Maximum concurrent delegated module limit reached ({open_count}/{policy['max_parallel']}). "
-            "Wait for an open module to report, cancel an unneeded module, or run simple work directly via add_node.",
-            details={
-                "reason": "insufficient_delegation_parallel_slots",
-                "open_modules": open_count,
-                "max_parallel": policy["max_parallel"],
-                "suggested_actions": [
-                    "Run simple computation directly via add_node on the Run Lead.",
-                    "Wait for an open module report or close with current evidence.",
-                ],
-            },
-        )
+        raise _parallel_slot_error(open_count, policy["max_parallel"], caller_scope=task["scope"])
 
-    # Derive working sub_budget from remaining unallocated root headroom while reserving Lead closeout headroom.
-    if explicit_sub_budget is None:
-        parent = budgets.budget_for(conn, run_id=run_id)
-        promises = v62_budget._branch_promises(conn, run_id)
+    auto_budget = explicit_sub_budget is None
+    # Derive working sub_budget from the TRUE parent's remaining unallocated headroom while preserving closeout headroom.
+    if auto_budget:
+        is_l2 = parent_mod is not None
+        parent_ref = parent_mod["budget_ref"] if is_l2 else budgets.budget_for(conn, run_id=run_id)
+        promises = Counter() if is_l2 else v62_budget._branch_promises(conn, run_id)
         probe = {"api_calls": 1, "worker_tasks": 1}
-        room, _ = v62_budget._unallocated(conn, run_id, parent, probe)
+        room, _ = v62_budget._unallocated(conn, run_id, parent_ref, probe)
         avail_api = max(0, int(room.get("api_calls", 0) - promises.get("api_calls", 0)))
         avail_tasks = max(0, int(room.get("worker_tasks", 0) - promises.get("worker_tasks", 0)))
-        usable_api = avail_api - _RESERVE_LEAD_API_CALLS
-        usable_tasks = avail_tasks - _RESERVE_LEAD_WORKER_TASKS
+        reserve_api = _RESERVE_L1_API_CALLS if is_l2 else _RESERVE_LEAD_API_CALLS
+        reserve_tasks = _RESERVE_L1_WORKER_TASKS if is_l2 else _RESERVE_LEAD_WORKER_TASKS
+        usable_api = avail_api - reserve_api
+        usable_tasks = avail_tasks - reserve_tasks
         if usable_api < 1 or usable_tasks < 1:
+            reserve_key = "reserved_for_parent_closeout" if is_l2 else "reserved_for_lead_closeout"
+            owner_label = "parent module" if is_l2 else "Run"
+            lead_label = "parent sub-Lead" if is_l2 else "Run Lead"
             raise BudgetExceeded(
-                f"Insufficient unallocated Run budget to open a working delegated module while preserving "
-                f"Run Lead closeout headroom (available api_calls={avail_api}, reserve={_RESERVE_LEAD_API_CALLS}; "
-                f"available worker_tasks={avail_tasks}, reserve={_RESERVE_LEAD_WORKER_TASKS}). "
-                "Run simple work directly via add_node as Run Lead, close with current evidence, "
-                "or pass an explicit sub_budget.",
+                f"Insufficient unallocated {owner_label} budget to open a working delegated module while preserving "
+                f"{lead_label} closeout headroom (available api_calls={avail_api}, reserve={reserve_api}; "
+                f"available worker_tasks={avail_tasks}, reserve={reserve_tasks}).",
                 details={
                     "reason": "insufficient_delegation_budget",
+                    "budget_ref": parent_ref,
                     "available": {"api_calls": avail_api, "worker_tasks": avail_tasks},
-                    "reserved_for_lead_closeout": {
-                        "api_calls": _RESERVE_LEAD_API_CALLS,
-                        "worker_tasks": _RESERVE_LEAD_WORKER_TASKS,
-                    },
+                    reserve_key: {"api_calls": reserve_api, "worker_tasks": reserve_tasks},
                     "usable_for_module": {
                         "api_calls": max(0, usable_api),
                         "worker_tasks": max(0, usable_tasks),
                     },
-                    "suggested_actions": [
-                        "Execute directly via add_node or read sources on the Run Lead without opening a module.",
-                        "Close the run with gx_close_run if existing evidence is sufficient.",
-                        "Request additional api_calls/worker_tasks from the PI or specify an explicit sub_budget.",
-                    ],
+                    "suggested_actions": (
+                        [
+                            "Inspect authorized catalog cards and materials directly in this stage sub-Lead.",
+                            "Advance independent jobs on this stage branch via gx_decide_revision.",
+                            "Submit your stage report with current evidence or specify an explicit bounded sub_budget.",
+                        ]
+                        if is_l2
+                        else [
+                            "Execute directly via add_node or read sources on the Run Lead without opening a module.",
+                            "Close the run with gx_close_run if existing evidence is sufficient.",
+                            "Request additional api_calls/worker_tasks from the PI or specify an explicit sub_budget.",
+                        ]
+                    ),
                 },
             )
-        alloc_api = min(_DEFAULT_MINIMAL_MAX_API_CALLS, usable_api // 2 if usable_api >= 4 else usable_api)
+        max_api = _DEFAULT_L2_MAX_API_CALLS if is_l2 else _DEFAULT_MINIMAL_MAX_API_CALLS
+        max_tasks = _DEFAULT_L2_MAX_WORKER_TASKS if is_l2 else _DEFAULT_MINIMAL_MAX_WORKER_TASKS
+        alloc_api = min(max_api, usable_api // 2 if usable_api >= (2 if is_l2 else 4) else usable_api)
         alloc_api = max(1, alloc_api)
         alloc_tasks = min(
-            _DEFAULT_MINIMAL_MAX_WORKER_TASKS,
-            usable_tasks // 2 if usable_tasks >= 4 else usable_tasks,
+            max_tasks,
+            usable_tasks // 2 if usable_tasks >= (2 if is_l2 else 4) else usable_tasks,
             alloc_api,
         )
         alloc_tasks = max(1, alloc_tasks)
         derived_budget = {"api_calls": alloc_api, "worker_tasks": alloc_tasks}
-        # In runs without root budget_pool, also share bounded CPU/job headroom when non-zero & safe
-        if not budget_pool.enabled(conn, run_id):
+        if is_l2:
+            # L2 consultation workers strictly have zero GPU dispatch quota.
+            derived_budget["gpu_jobs"] = 0
+            derived_budget["gpu_minutes"] = 0
+        elif not budget_pool.enabled(conn, run_id):
             avail_jobs = max(0, int(room.get("job_submissions", 0) - promises.get("job_submissions", 0)))
             avail_cpu = max(0, int(room.get("cpu_seconds", 0) - promises.get("cpu_seconds", 0)))
             if avail_jobs >= 2:
@@ -917,11 +1065,11 @@ def _derive_minimal_open_fields(conn, run_id, ident, raw_payload, *, autonomous)
                 derived_budget["cpu_seconds"] = min(300, max(60, (avail_cpu - 60) // 2 or 60))
         payload["sub_budget"] = derived_budget
 
-    return payload, None, caller_sha
+    return payload, None, caller_sha, auto_budget
 
 
 def prepare_open(conn, *, run_id, task_id, lease_id, thread_id, turn_id, call_id, payload):
-    from . import v62_catalog, v62_rounds
+    from . import module_hierarchy, v62_catalog, v62_rounds
 
     if conn.in_transaction:
         raise RuntimeError("Prepare module inputs and provider declaration before acquiring the writer")
@@ -929,7 +1077,7 @@ def prepare_open(conn, *, run_id, task_id, lease_id, thread_id, turn_id, call_id
     autonomous = harness_policy.active(conn, run_id)
     extra = (
         {"researcher", "method_choices", "communication", "route_intent", "budget_estimates",
-         "predecessor_module_instance_id", "deliverable_stage"}
+         "predecessor_module_instance_id", "deliverable_stage", "consultation_kind"}
         if autonomous else set()
     )
     required = {
@@ -947,7 +1095,7 @@ def prepare_open(conn, *, run_id, task_id, lease_id, thread_id, turn_id, call_id
     if not isinstance(payload, dict) or (payload.keys() - allowed_keys):
         raise SchemaInvalid("Invalid fields for a module delegation")
     ident = dict(run_id=run_id, task_id=task_id, lease_id=lease_id, thread_id=thread_id, turn_id=turn_id)
-    payload, minimal_replay, minimal_caller_sha = _derive_minimal_open_fields(
+    payload, minimal_replay, minimal_caller_sha, auto_budget = _derive_minimal_open_fields(
         conn, run_id, ident, payload, autonomous=autonomous
     )
     if minimal_replay is not None:
@@ -955,9 +1103,14 @@ def prepare_open(conn, *, run_id, task_id, lease_id, thread_id, turn_id, call_id
     if not required <= payload.keys():
         raise SchemaInvalid("Invalid fields for a module delegation")
     _strings(payload, ["module_id", "module_version", "focus", "expected_delivery", "operation_key"])
-    _strings(payload, [k for k in ("researcher", "route_intent", "seat_category", "predecessor_module_instance_id", "deliverable_stage") if k in payload])
+    _strings(payload, [k for k in ("researcher", "route_intent", "seat_category", "predecessor_module_instance_id",
+                                   "deliverable_stage", "consultation_kind") if k in payload])
     if payload.get("communication", "shared") not in ("shared", "isolated"):
         raise SchemaInvalid("communication must be shared or isolated")
+    if "consultation_kind" in payload and payload["consultation_kind"] not in (
+        module_hierarchy.CONSULTATION_ORDINARY, module_hierarchy.CONSULTATION_CRITICAL
+    ):
+        raise SchemaInvalid("consultation_kind must be consultation or critical_dependency")
     refs = _list(payload["input_refs"], "input_refs")
     caps = _list(payload["capabilities"], "capabilities")
     target_refs = _list(payload.get("target_claim_refs", []), "target_claim_refs")
@@ -970,11 +1123,40 @@ def prepare_open(conn, *, run_id, task_id, lease_id, thread_id, turn_id, call_id
     if "budget_estimates" in payload:
         budgets.check_amounts(payload["budget_estimates"], what="module budget_estimates")
     sha = ids.sha256_of_obj(payload)
-    prior, task, goal = _open_authority(conn, ident, payload["operation_key"], sha)
+    prior, task, goal, parent_mod, parent_depth = _open_authority(
+        conn, ident, payload["operation_key"], sha, minimal_caller_sha=minimal_caller_sha
+    )
     if prior is not None:
         return prior
+    child_depth = parent_depth + 1
+    is_l2 = parent_mod is not None
+    parent_grant = json.loads(parent_mod["grant_json"] or "{}") if is_l2 else {}
+    parent_snapshot = json.loads(parent_mod["snapshot_json"] or "{}") if is_l2 else {}
+
+    # Enforce L2 consultation worker boundaries BEFORE further preparation.
+    if is_l2:
+        sub_budget = dict(payload["sub_budget"])
+        if sub_budget.get("gpu_jobs", 0) > 0 or sub_budget.get("gpu_minutes", 0) > 0:
+            raise ScopeDenied(
+                "Consultation workers (L2) have zero GPU dispatch quota (gpu_jobs=0, gpu_minutes=0).",
+                details={"reason": "consultation_gpu_forbidden", "requested_sub_budget": sub_budget},
+            )
+        sub_budget["gpu_jobs"] = 0
+        sub_budget["gpu_minutes"] = 0
+        payload = {**payload, "sub_budget": sub_budget}
+        # Blind isolation inheritance: an isolated parent cannot open a shared child.
+        if parent_grant.get("communication") == "isolated":
+            if payload.get("communication") == "shared":
+                raise ScopeDenied(
+                    "An isolated (blind) parent module cannot open a shared consultation worker",
+                    details={"reason": "blind_isolation_violation"},
+                )
+            payload["communication"] = "isolated"
+        sha = ids.sha256_of_obj(payload)
+
     exploration = {"route_intent": payload["route_intent"]} if "route_intent" in payload else {}
-    v62_rounds.require_exploration(conn, run_id, **exploration)
+    if not is_l2:
+        v62_rounds.require_exploration(conn, run_id, **exploration)
     policy = v62_catalog.policy(conn, run_id)
     if policy.get("explicit_module_calls") and "api_calls" not in payload["sub_budget"]:
         raise SchemaInvalid(
@@ -983,21 +1165,95 @@ def prepare_open(conn, *, run_id, task_id, lease_id, thread_id, turn_id, call_id
             "same operation_key. The module has not opened.",
             details={"reason": "module_call_budget_missing", "field": "sub_budget.api_calls"},
         )
-    round_limited = not autonomous or policy.get("explicit_round_limit")
+    round_limited = (not autonomous or policy.get("explicit_round_limit")) and not is_l2
     if not policy["max_parallel"] or (round_limited and payload["round"] > policy["max_rounds"]):
         raise ScopeDenied("This research effort does not grant this module round")
     decl = v62_catalog.resolve(conn, run_id, payload["module_id"], payload["module_version"])
     available_tools = list(decl["tools"])
     local_choices = {}
     if autonomous:
-        available_tools, eligible = delegation_options(conn, run_id, decl)
-        selected = _list(payload["method_choices"], "method_choices") if "method_choices" in payload else eligible
-        if set(selected) - eligible.keys():
-            raise ScopeDenied("Requested method choices exceed the site, PI or local role grant")
-        local_choices = {cap: eligible[cap] for cap in sorted(selected)}
+        available_tools, eligible = delegation_options(conn, run_id, decl, depth=child_depth)
+        if is_l2:
+            # Restrict L2 eligible methods to non-GPU subset of parent L1's grant.
+            from .v62_catalog import effective_methods
+            parent_eff = effective_methods(conn, run_id, parent_grant)
+            parent_opts = set(parent_grant.get("method_options", {}).keys()) | set(parent_eff)
+            if "method_choices" in payload:
+                req_choices = _list(payload["method_choices"], "method_choices")
+                gpu_choices = [c for c in req_choices if _is_gpu_capability(conn, c)]
+                if gpu_choices:
+                    raise ScopeDenied(
+                        "Consultation workers (L2) cannot be granted GPU capabilities.",
+                        details={"reason": "consultation_gpu_forbidden", "gpu_capabilities": gpu_choices},
+                    )
+                if set(req_choices) - (set(eligible) & parent_opts):
+                    raise ScopeDenied(
+                        "Consultation worker method choices exceed the parent L1 module's authorized grant",
+                        details={"reason": "capability_exceeds_parent_grant"},
+                    )
+                selected = req_choices
+            else:
+                selected = []
+            local_choices = {cap: eligible[cap] for cap in sorted(selected)}
+        else:
+            selected = _list(payload["method_choices"], "method_choices") if "method_choices" in payload else eligible
+            if set(selected) - eligible.keys():
+                raise ScopeDenied("Requested method choices exceed the site, PI or local role grant")
+            local_choices = {cap: eligible[cap] for cap in sorted(selected)}
         if not local_choices and "gx_select_capability" in available_tools:
             available_tools.remove("gx_select_capability")
-    tools = _list(payload["tools"], "tools") if "tools" in payload else available_tools
+
+    if is_l2:
+        # Validate L2 capabilities strictly against parent grant and GPU=0 prohibition.
+        if caps:
+            gpu_caps = [c for c in caps if _is_gpu_capability(conn, c)]
+            if gpu_caps:
+                raise ScopeDenied(
+                    "Consultation workers (L2) cannot be granted GPU capabilities.",
+                    details={"reason": "consultation_gpu_forbidden", "gpu_capabilities": gpu_caps},
+                )
+            from .v62_catalog import effective_methods
+            parent_allowed_caps = effective_methods(conn, run_id, parent_grant) | set(
+                parent_grant.get("method_options", {}).keys()
+            )
+            if set(caps) - parent_allowed_caps:
+                raise ScopeDenied(
+                    "Consultation worker capabilities exceed the parent L1 module's authorized grant",
+                    details={"reason": "capability_exceeds_parent_grant", "unauthorized": sorted(set(caps) - parent_allowed_caps)},
+                )
+        parent_tools = set(parent_grant.get("tools", ()))
+        # L2 may only receive gx_decide_revision when parent explicitly authorizes CPU probe capabilities
+        # (and parent itself holds gx_decide_revision). Otherwise L2 stays read-only + optional python_transform.
+        cpu_probe_requested = bool(caps or local_choices or ("tools" in payload and "gx_decide_revision" in (payload.get("tools") or ())))
+        if cpu_probe_requested and "gx_decide_revision" not in parent_tools:
+            raise ScopeDenied(
+                "Parent module lacks gx_decide_revision authority to grant a CPU probe to its consultation worker",
+                details={"reason": "tool_exceeds_parent_grant"},
+            )
+        if cpu_probe_requested and not (caps or local_choices):
+            raise ScopeDenied(
+                "A CPU probe on a consultation worker (L2) requires explicit non-GPU CPU capability grant",
+                details={"reason": "cpu_probe_capability_required"},
+            )
+        l2_tool_ceiling = (parent_tools & _L2_ALLOWED_TOOLS) | {"gx_submit_module_report"}
+        if cpu_probe_requested:
+            l2_tool_ceiling = l2_tool_ceiling | {"gx_decide_revision"}
+            if local_choices:
+                l2_tool_ceiling = l2_tool_ceiling | {"gx_select_capability"}
+        if "tools" in payload:
+            req_tools = _list(payload["tools"], "tools")
+            forbidden = set(req_tools) - (l2_tool_ceiling & set(available_tools))
+            if forbidden:
+                raise ScopeDenied(
+                    "Requested consultation worker tool(s) exceed parent L1 grant or L2 boundaries",
+                    details={"reason": "tool_exceeds_parent_grant", "forbidden_tools": sorted(forbidden)},
+                )
+            tools = req_tools
+        else:
+            tools = [t for t in available_tools if t in l2_tool_ceiling]
+    else:
+        tools = _list(payload["tools"], "tools") if "tools" in payload else available_tools
+
     from . import v62_native
     if v62_native.PROPOSE_SKILL in tools and not v62_native.SKILL_READERS.issubset(tools):
         raise ScopeDenied("Delegate gx_read_source and gx_query_catalog with a knowledge Skill proposal")
@@ -1016,7 +1272,7 @@ def prepare_open(conn, *, run_id, task_id, lease_id, thread_id, turn_id, call_id
             predecessor_module_instance_id=payload.get("predecessor_module_instance_id"),
             input_refs=refs,
         )
-        if autonomous
+        if autonomous and not is_l2
         else []
     )
     if handoffs:
@@ -1025,8 +1281,18 @@ def prepare_open(conn, *, run_id, task_id, lease_id, thread_id, turn_id, call_id
             rep = h.get("report_ref")
             if rep and rep in lead_visible and rep not in refs:
                 refs.append(rep)
-    materials = v62b_handoff.select_materials(conn, task, frozen, refs, decl["input_roles"],
-                                             published_only=decl.get("published_inputs_only", False))
+    extra_visible = visible_refs(conn, parent_mod) if is_l2 else None
+    materials = v62b_handoff.select_materials(
+        conn,
+        task,
+        frozen,
+        refs,
+        decl["input_roles"],
+        published_only=decl.get("published_inputs_only", False),
+        extra_visible=extra_visible,
+        parent_module=parent_mod,
+        parent_materials=parent_snapshot.get("materials") if is_l2 else None,
+    )
     if "gx_review_evidence" in tools and frozen.get("catalog_discovery"):
         from . import research_handoff
         research_handoff.review_materials(conn, run_id, materials)
@@ -1051,10 +1317,19 @@ def prepare_open(conn, *, run_id, task_id, lease_id, thread_id, turn_id, call_id
         grant["method_options"] = local_choices
         if "method_choices" in payload:
             grant["explicit_method_choices"] = True
-    grant.update({k: payload[k] for k in ("researcher", "communication", "route_intent", "budget_estimates", "predecessor_module_instance_id", "deliverable_stage") if k in payload})
-    grant.setdefault("depth", 1)
-    grant.setdefault("module_role", "stage_lead")
-    grant.setdefault("parent_scope", "run")
+    grant.update({k: payload[k] for k in ("researcher", "communication", "route_intent", "budget_estimates",
+                                          "predecessor_module_instance_id", "deliverable_stage") if k in payload})
+    grant["depth"] = child_depth
+    if is_l2:
+        grant["module_role"] = module_hierarchy.ROLE_CONSULTATION_WORKER
+        grant["parent_module_instance_id"] = parent_mod["module_instance_id"]
+        grant["parent_scope"] = parent_mod["scope"]
+        grant["consultation_kind"] = payload.get("consultation_kind", module_hierarchy.CONSULTATION_ORDINARY)
+        if parent_grant.get("deliverable_stage") and "deliverable_stage" not in grant:
+            grant["deliverable_stage"] = parent_grant["deliverable_stage"]
+    else:
+        grant["module_role"] = module_hierarchy.ROLE_STAGE_LEAD
+        grant["parent_scope"] = "run"
     if handoffs:
         grant["predecessor_handoff"] = handoffs
     if decl.get("method_profiles"):
@@ -1081,6 +1356,11 @@ def prepare_open(conn, *, run_id, task_id, lease_id, thread_id, turn_id, call_id
         snapshot["predecessor_handoff"] = handoffs
     if minimal_caller_sha:
         snapshot["auto_minimal_caller_sha256"] = minimal_caller_sha
+    closeout_reserve = None
+    if is_l2:
+        closeout_reserve = {"api_calls": _RESERVE_L1_API_CALLS, "worker_tasks": _RESERVE_L1_WORKER_TASKS}
+    elif auto_budget:
+        closeout_reserve = {"api_calls": _RESERVE_LEAD_API_CALLS, "worker_tasks": _RESERVE_LEAD_WORKER_TASKS}
     return Opening(
         dict(ident, call_id=call_id),
         json.loads(store._j(payload)),
@@ -1090,6 +1370,11 @@ def prepare_open(conn, *, run_id, task_id, lease_id, thread_id, turn_id, call_id
         policy,
         task["context_ref"],
         task["goal_version"],
+        depth=child_depth,
+        parent_module_instance_id=parent_mod["module_instance_id"] if is_l2 else None,
+        parent_budget_ref=parent_mod["budget_ref"] if is_l2 else None,
+        parent_closeout_reserve=closeout_reserve,
+        minimal_caller_sha=minimal_caller_sha,
     )
 
 
@@ -1102,25 +1387,28 @@ def commit_open(conn, plan):
     call_id = ident.pop("call_id")
     p, rid = plan.payload, ident["run_id"]
     with store.transaction(conn, transaction_owner=OWNER, operation="open_module", run_id=rid) as tx:
-        prior, parent, goal = _open_authority(tx, ident, p["operation_key"], plan.request_sha)
+        prior, parent, goal, parent_mod, _ = _open_authority(
+            tx, ident, p["operation_key"], plan.request_sha, minimal_caller_sha=plan.minimal_caller_sha
+        )
         if prior is not None:
             return prior
         exploration = {"route_intent": p["route_intent"]} if "route_intent" in p else {}
-        v62_rounds.require_exploration(tx, rid, **exploration)
+        if parent_mod is None:
+            v62_rounds.require_exploration(tx, rid, **exploration)
         if parent["context_ref"] != plan.context_ref:
             raise StaleRevision("The delegating context changed")
         _assert_sources(tx, rid, plan.goal_version, plan.grant, plan.snapshot, opening=True)
         version = v621_goal_scope.active(tx, rid)
-        if (
+        open_count = int(
             tx.execute(
                 "SELECT count(*) FROM v62_modules WHERE run_id=? AND status='OPEN' "
                 "AND (? IS NULL OR goal_version=?)", (rid, version, version)
             ).fetchone()[0]
-            >= plan.policy["max_parallel"]
-        ):
-            raise BudgetExceeded("The maximum concurrent module count was reached")
+        )
+        if open_count >= plan.policy["max_parallel"]:
+            raise _parallel_slot_error(open_count, plan.policy["max_parallel"], caller_scope=parent["scope"])
         from . import harness_policy
-        if not harness_policy.active(tx, rid):
+        if not harness_policy.active(tx, rid) and parent_mod is None:
             latest = tx.execute(
                 "SELECT round,parent_task_id FROM v62_modules WHERE run_id=? AND (? IS NULL OR goal_version=?) "
                 "ORDER BY round DESC LIMIT 1", (rid, version, version)
@@ -1133,7 +1421,15 @@ def commit_open(conn, plan):
             from . import recipe_holdout
             recipe_holdout.check_adopted_module(tx, rid, p["operation_key"], instance, plan.grant["input_refs"])
         scope, branch = "module:" + instance, "branch_" + ids.sha256_of_obj([rid, instance])[:32]
-        account = v62_budget.open_child(tx, rid, instance, p["sub_budget"], ident["thread_id"])
+        account = v62_budget.open_child(
+            tx,
+            rid,
+            instance,
+            p["sub_budget"],
+            ident["thread_id"],
+            parent_budget_ref=plan.parent_budget_ref,
+            reserve_parent_closeout=plan.parent_closeout_reserve,
+        )
         tx.execute(
             """INSERT INTO v62_modules(module_instance_id,run_id,scope,branch_id,module_id,module_version,
             goal_version,round,focus,expected_delivery,status,parent_task_id,parent_context_ref,open_key,
@@ -1231,6 +1527,13 @@ def commit_open(conn, plan):
             budget_ref=account,
             effective_grant=plan.grant,
             seat_spec=seat_spec,
+            depth=plan.depth,
+            module_role=plan.grant.get("module_role", module_hierarchy.ROLE_STAGE_LEAD),
+            parent_scope=plan.grant.get("parent_scope", "run"),
+            **({"parent_module_instance_id": plan.parent_module_instance_id} if plan.parent_module_instance_id else {}),
+            **({"parent_budget_ref": plan.parent_budget_ref} if plan.parent_budget_ref else {}),
+            **({"consultation_kind": plan.grant["consultation_kind"]} if plan.grant.get("consultation_kind") else {}),
+            **({"deliverable_stage": plan.grant["deliverable_stage"]} if plan.grant.get("deliverable_stage") else {}),
             **exploration,
             request_sha256=plan.request_sha,
         )
@@ -1269,11 +1572,15 @@ def open_module(conn, **native):
 
 
 def _end(tx, row, status, reason):
-    from . import v62_budget, v62_reports, v621_policy
+    from . import module_hierarchy, v62_budget, v62_reports, v621_policy
 
     if row["status"] != "OPEN":
         return False
     instance, rid = row["module_instance_id"], row["run_id"]
+    # Cascade to open descendants FIRST (bottom-up) so child budgets release back into this module cleanly.
+    for child in module_hierarchy.all_descendants(tx, rid, instance):
+        if child["status"] == "OPEN":
+            _end(tx, child, status, f"Parent module {instance} ended ({status}): {reason}")
     tx.execute("UPDATE v62_modules SET status=? WHERE module_instance_id=?", (status, instance))
     from . import module_guidance
     module_guidance.cancel_open_for_module(tx, instance)
@@ -1286,7 +1593,9 @@ def _end(tx, row, status, reason):
         "AND status IN ('PENDING','RUNNING')",
         (rid, row["branch_id"]),
     )
-    store.append_event(
+    parent_mid = module_hierarchy.parent_of(tx, instance)
+    is_l2 = parent_mid is not None
+    ev_id = store.append_event(
         tx,
         run_id=rid,
         kind="v62.module.invalidated" if status == "STALE" else "v62.module.cancelled",
@@ -1298,13 +1607,41 @@ def _end(tx, row, status, reason):
         reason=reason,
         payload={
             "module_instance_id": instance,
-            "scope": "run",
+            "scope": f"module:{parent_mid}" if is_l2 else "run",
             "module_scope": row["scope"],
+            **({"parent_module_instance_id": parent_mid} if is_l2 else {}),
             **({"goal_version": row["goal_version"]} if v621_policy.enabled(tx, rid) else {}),
             "reason": reason,
         },
     )
-    v62_reports.release_round(tx, row)
+    if is_l2:
+        module_hierarchy.record_child_wake(
+            tx,
+            run_id=rid,
+            parent_module_instance_id=parent_mid,
+            child_module_instance_id=instance,
+            child_status=status,
+            report_ref=None,
+            event_id=ev_id,
+            has_counterevidence=False,
+        )
+        store.append_event(
+            tx,
+            run_id=rid,
+            kind=module_hierarchy.EVENT_CHILD_ENDED,
+            actor=OWNER,
+            subject_kind="module",
+            subject_id=parent_mid,
+            payload={
+                "parent_module_instance_id": parent_mid,
+                "child_module_instance_id": instance,
+                "child_status": status,
+                "reason": reason,
+            },
+            evidence_level="EXECUTION_OBSERVED",
+        )
+    else:
+        v62_reports.release_round(tx, row)
     v62_budget.close_if_settled(tx, row["budget_ref"])
     return True
 
@@ -1321,17 +1658,30 @@ def cancel_for_graph(conn, run_id, branch_id=None, *, reason):
 
 
 def cancel_module(conn, *, run_id, task_id, lease_id, thread_id, turn_id, call_id, payload):
+    from . import module_hierarchy
+
     if not isinstance(payload, dict) or set(payload) != {"module_instance_id", "operation_key", "reason"}:
         raise SchemaInvalid("Module cancellation needs its instance, reason and operation key")
     _strings(payload, list(payload))
     ident = dict(run_id=run_id, task_id=task_id, lease_id=lease_id, thread_id=thread_id, turn_id=turn_id)
     key = "v62.cancel:" + ids.sha256_of_obj([run_id, payload["operation_key"]])
     with store.transaction(conn, transaction_owner=OWNER, operation="cancel_module", run_id=run_id) as tx:
-        _lead(tx, ident)
+        _, _, caller_mod, _ = _delegation_parent(tx, ident, allow_l1=True)
         record = store.begin_idempotent(tx, key, run_id, payload)
         if record.replay:
             return record.response
         row = _module(tx, run_id, "module:" + payload["module_instance_id"])
+        if caller_mod is not None:
+            target_parent = module_hierarchy.parent_of(tx, row["module_instance_id"])
+            if target_parent != caller_mod["module_instance_id"]:
+                raise ScopeDenied(
+                    "A stage sub-Lead (L1) may only cancel its own direct consultation workers",
+                    details={
+                        "reason": "cancel_out_of_scope",
+                        "caller_module_instance_id": caller_mod["module_instance_id"],
+                        "target_module_instance_id": row["module_instance_id"],
+                    },
+                )
         if not _end(tx, row, "CANCELLED", payload["reason"]):
             raise ScopeDenied("Only an open module can be cancelled")
         receipt = {

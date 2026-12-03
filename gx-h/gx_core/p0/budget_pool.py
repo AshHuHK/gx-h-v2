@@ -62,6 +62,33 @@ def enabled(conn: sqlite3.Connection, run_id: str | None) -> bool:
     return policy(conn, run_id) == POLICY
 
 
+def _funding_ancestor_for_key(
+    conn: sqlite3.Connection,
+    start_parent_ref: str | None,
+    key: str,
+) -> tuple[str | None, bool]:
+    """Walk up ancestors from ``start_parent_ref`` to find the nearest ancestor owning ``key``.
+
+    Returns ``(ancestor_ref, is_root)``. If an intermediate parent module sets an explicit cap
+    on ``key`` (including ``0``), it stops there so a grandchild can never bypass its parent's cap.
+    """
+    cur_ref = start_parent_ref
+    seen: set[str] = set()
+    while cur_ref and cur_ref not in seen:
+        seen.add(cur_ref)
+        row = conn.execute(
+            "SELECT budget_ref, parent_ref, limits_json FROM budgets WHERE budget_ref=?",
+            (cur_ref,),
+        ).fetchone()
+        if row is None:
+            return None, False
+        anc_limits = json.loads(row["limits_json"] or "{}")
+        if key in anc_limits or row["parent_ref"] is None:
+            return row["budget_ref"], row["parent_ref"] is None
+        cur_ref = row["parent_ref"]
+    return None, False
+
+
 def is_pooled_child_line(
     conn: sqlite3.Connection,
     budget_row: sqlite3.Row | Mapping[str, Any],
@@ -69,7 +96,7 @@ def is_pooled_child_line(
     *,
     limits: Mapping[str, Any] | None = None,
 ) -> bool:
-    """Return True iff ``key`` is omitted from a child research_module's hard caps and eligible for root pooling."""
+    """Return True iff ``key`` is omitted from a child research_module's hard caps and eligible for ancestor/root pooling."""
     if key == "tokens":
         effective = limits if limits is not None else json.loads(budget_row["limits_json"] or "{}")
         return key not in effective and bool(budget_row["parent_ref"])
@@ -86,7 +113,10 @@ def is_pooled_child_line(
         "SELECT 1 FROM budget_reservations WHERE reservation_ref=? AND subject_kind='research_module' AND status='HELD'",
         (budgets.FUND_PREFIX + budget_row["budget_ref"],),
     ).fetchone()
-    return row is not None
+    if row is None:
+        return False
+    anc_ref, _ = _funding_ancestor_for_key(conn, budget_row["parent_ref"], key)
+    return anc_ref is not None
 
 
 def shared_module_funding(
@@ -140,44 +170,62 @@ def root_pool_headroom(
     parent_ref: str,
     keys: Mapping[str, Any] | set[str] | tuple[str, ...],
 ) -> dict[str, dict[str, Any]]:
-    """Single source of truth for unallocated root headroom per requested line.
+    """Single source of truth for unallocated ancestor/root headroom per requested line.
 
-    Accounts for:
-    - parent spent & reserved (which already includes every sibling module's ``fund:<sibling>``
-      hold for both explicit sibling caps and sibling root-pooled reservations);
-    - non-module Lead open_branch promises not yet reserved on the parent;
-    - any open child overruns beyond their funding hold.
+    For nested modules (L2 under L1), each key resolves to the nearest ancestor owning that
+    line (L1 if L1 set an explicit cap including 0; otherwise the Run root pool).
     """
     from . import v62_budget
 
-    parent = conn.execute(
-        "SELECT limits_json, spent_json, reserved_json FROM budgets WHERE budget_ref=?",
-        (parent_ref,),
-    ).fetchone()
-    if parent is None:
-        return {k: {"limit": None, "spent": 0, "reserved": 0, "branch_promises": 0, "available": 0} for k in keys}
-    p_limits = json.loads(parent["limits_json"] or "{}")
-    p_spent = json.loads(parent["spent_json"] or "{}")
-    p_reserved = json.loads(parent["reserved_json"] or "{}")
-    probe = {k: 1 for k in keys}
-    unallocated, _earmarked = v62_budget._unallocated(conn, run_id, parent_ref, probe)
-    promises = v62_budget._branch_promises(conn, run_id)
-    out: dict[str, dict[str, Any]] = {}
+    root_ref = budgets.budget_for(conn, run_id=run_id) if run_id else None
+    promises_root = v62_budget._branch_promises(conn, run_id) if run_id else {}
+    by_owner: dict[str, list[str]] = {}
+    owner_is_root: dict[str, bool] = {}
+    missing_keys: list[str] = []
     for key in keys:
-        limit = p_limits.get(key)
-        if limit is None:
-            avail = 0
+        anc_ref, is_root = _funding_ancestor_for_key(conn, parent_ref, key)
+        if anc_ref is None:
+            missing_keys.append(key)
         else:
-            raw_avail = unallocated.get(key, 0) - promises[key]
-            avail = _clean(max(0, raw_avail))
-        out[key] = {
-            "limit": limit,
-            "spent": p_spent.get(key, 0),
-            "reserved": p_reserved.get(key, 0),
-            "branch_promises": promises[key],
-            "available": avail,
-            "funding_source": "root_pool",
-        }
+            by_owner.setdefault(anc_ref, []).append(key)
+            owner_is_root[anc_ref] = is_root or (anc_ref == root_ref)
+
+    out: dict[str, dict[str, Any]] = {}
+    for key in missing_keys:
+        out[key] = {"limit": None, "spent": 0, "reserved": 0, "branch_promises": 0, "available": 0, "funding_source": "root_pool"}
+
+    for owner_ref, owner_keys in by_owner.items():
+        owner = conn.execute(
+            "SELECT limits_json, spent_json, reserved_json FROM budgets WHERE budget_ref=?",
+            (owner_ref,),
+        ).fetchone()
+        if owner is None:
+            for key in owner_keys:
+                out[key] = {"limit": None, "spent": 0, "reserved": 0, "branch_promises": 0, "available": 0, "funding_source": "root_pool"}
+            continue
+        p_limits = json.loads(owner["limits_json"] or "{}")
+        p_spent = json.loads(owner["spent_json"] or "{}")
+        p_reserved = json.loads(owner["reserved_json"] or "{}")
+        probe = {k: 1 for k in owner_keys}
+        unallocated, _earmarked = v62_budget._unallocated(conn, run_id, owner_ref, probe)
+        is_root = owner_is_root.get(owner_ref, False)
+        for key in owner_keys:
+            limit = p_limits.get(key)
+            bp = promises_root[key] if is_root and key in promises_root else 0
+            if limit is None:
+                avail = 0
+            else:
+                raw_avail = unallocated.get(key, 0) - bp
+                avail = _clean(max(0, raw_avail))
+            out[key] = {
+                "limit": limit,
+                "spent": p_spent.get(key, 0),
+                "reserved": p_reserved.get(key, 0),
+                "branch_promises": bp,
+                "available": avail,
+                "funding_source": "root_pool" if is_root else "parent_module",
+                "owner_budget_ref": owner_ref,
+            }
     return out
 
 

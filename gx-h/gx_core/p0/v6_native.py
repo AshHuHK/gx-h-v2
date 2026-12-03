@@ -347,6 +347,10 @@ def tool_specs(read_tools, brief=None, *, conn=None, run_id=None):
                 "branch. For a local Job provide its granted capability, input refs and scientific question. "
                 "GX supplies unique branch/node fields and wakes on the result.")
         catalog = v62_native.module_tools(read_tools, brief, _research_decision_tool(decision, brief))
+        catalog = [
+            _open_tool_with_seat(spec) if spec["name"] == v62_native.OPEN else spec
+            for spec in catalog
+        ]
         return catalog + ([contracts.native_goal_tool_spec(research_closeout.LINK)] if harness_policy.enabled(brief) else [])
     catalog = [spec for spec in read_tools if spec["name"] in ("gx_read_artifact", "gx_task_context")]
     if harness_policy.enabled(brief or {}) and brief.get("scope","run") == "run":

@@ -302,7 +302,22 @@ def _inputs(conn, run_id):
 
 def policy(conn, run_id):
     catalog = _inputs(conn, run_id).get("research_catalog")
-    return dict(catalog["policy"] if catalog else _QUICK)
+    pol = dict(catalog["policy"] if catalog else _QUICK)
+    # Honor active PI concurrency overrides (e.g. intent item_id='max_parallel' or resource_limit dict).
+    active = intent.active_items(conn, run_id)
+    for item_id, item in active.items():
+        val = item.get("value")
+        override = None
+        if item_id in ("max_parallel", "max_parallel_modules") and type(val) is int and val >= 0:
+            override = val
+        elif isinstance(val, dict):
+            for k in ("max_parallel", "max_parallel_modules"):
+                if type(val.get(k)) is int and val[k] >= 0:
+                    override = val[k]
+                    break
+        if override is not None:
+            pol["max_parallel"] = override
+    return pol
 
 
 @lru_cache(maxsize=128)

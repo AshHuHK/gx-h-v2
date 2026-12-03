@@ -177,6 +177,12 @@ def module_instructions(brief):
         instructions.append("Before submitting your final report, if you need direction, clarification, or additional "
                             "materials from the Run Lead, call gx_request_guidance and end your turn; GX keeps this "
                             "module OPEN and resumes this conversation with Lead's reply (multiple rounds supported).")
+    if OPEN in tools and mod_depth == 1:
+        instructions.append("You may execute familiar authorized methods directly, or use gx_open_module "
+                            "({question, expected_output, input_refs} or full parameters) to spawn one or more "
+                            "lightweight consultation workers (L2, zero GPU quota) to inspect current-version repos, "
+                            "adapters, I/O contracts, and pitfalls. Wait only for answers that change your current "
+                            "decision; if parallel slots are full, inspect materials directly or advance independent jobs.")
     if brief.get("predecessor_handoff"):
         instructions.append("Your brief carries predecessor_handoff summarizing the prior finalized module's report "
                             "and guidance history; build directly on its findings and cited report_ref.")
@@ -315,6 +321,15 @@ def module_tools(read_tools, brief, decide):
     if "gx_request_guidance" in allowed:
         from . import module_guidance
         available.append(module_guidance.request_tool_spec())
+    mod_meta = brief.get("module") if isinstance(brief.get("module"), dict) else {}
+    mod_depth = int(mod_meta.get("depth", 1))
+    if mod_depth < 2:
+        if OPEN in allowed:
+            available.append(open_tool(brief))
+        if CANCEL in allowed:
+            available.append(contracts.native_goal_tool_spec(CANCEL))
+    else:
+        allowed = allowed - {OPEN, CANCEL}
     searchable = brief.get("researcher_handoff") or harness_policy.enabled(brief)
     available.extend(source_spec(name, searchable=searchable) for name in SOURCE_TOOLS if name in allowed)
     menu = [tool for tool in available if tool["name"] in allowed]
@@ -361,6 +376,7 @@ def open_tool(brief):
     fields.update(
         researcher={"type": "string", "minLength": 1, "description": "Responsible researcher or role for this assignment."},
         deliverable_stage={"type": "string", "minLength": 1, "description": "Deliverable stage owned by this sub-Lead (e.g. macrocycle_design, refolding, evaluation, or another domain stage)."},
+        consultation_kind={"enum": ["consultation", "critical_dependency"], "description": "Optional kind for L2 child workers (default 'consultation': ordinary completion does not require Run Lead countersignature)."},
         method_choices={"type": "array", "uniqueItems": True, "items": {"type":"string", "minLength":1},
                         "description":"Optional ceiling on the methods this instance may select. Inherits its eligible choices when omitted."},
         communication={"enum":["shared", "isolated"], "description":"Use isolated for a blind assessment without peer messages."},

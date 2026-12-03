@@ -55,9 +55,9 @@ def require_claims(conn, run_id, targets):
             raise StaleRevision("The delegated target claim version changed")
 
 
-def _publications(conn, run_id, cursor, visible):
+def _publications(conn, run_id, cursor, visible, *, parent_module_instance_id=None):
     """A's immutable receipts enumerate the selected originals, including contrary findings."""
-    from . import v62_reports
+    from . import module_hierarchy, v62_reports
 
     anchors = {}
     reports = {}
@@ -71,17 +71,57 @@ def _publications(conn, run_id, cursor, visible):
             if ref in visible:
                 anchors.setdefault(ref, report_ref)
         anchors[report_ref] = report_ref
+    if parent_module_instance_id and module_hierarchy.has_tables(conn):
+        for wake in module_hierarchy.child_wakes_for_parent(conn, run_id, parent_module_instance_id):
+            report_ref = wake.get("report_ref")
+            if not report_ref or report_ref not in visible or report_ref in reports:
+                continue
+            rrow = conn.execute(
+                "SELECT receipt_json FROM v62_module_reports WHERE run_id=? AND report_ref=?",
+                (run_id, report_ref),
+            ).fetchone()
+            if rrow is None:
+                continue
+            receipt = json.loads(rrow["receipt_json"])
+            reports[report_ref] = receipt
+            for ref in receipt.get("source_refs", ()):
+                if ref in visible:
+                    anchors.setdefault(ref, report_ref)
+            anchors[report_ref] = report_ref
     return reports, anchors
 
 
-def _other_publication(conn, task, frozen, ref):
-    """A frozen artifact can also be a Run/branch observation or a completed public Job."""
+def _other_publication(conn, task, frozen, ref, *, parent_module=None):
+    """A frozen artifact can also be a Run/branch observation, completed Job, or parent-owned derived artifact."""
     from . import manifest
 
-    for node in frozen["nodes"]:
-        if node["status"] not in ("SUCCEEDED", "REUSED"):
+    candidate_nodes = list(frozen.get("nodes") or ())
+    if parent_module is not None:
+        existing_ids = {n.get("node_id") for n in candidate_nodes if isinstance(n, dict)}
+        for nrow in conn.execute(
+            "SELECT node_id, status, job_id, result_ref FROM v6_nodes WHERE run_id=? AND branch_id=? "
+            "AND status IN ('SUCCEEDED','REUSED')",
+            (task["run_id"], parent_module["branch_id"]),
+        ).fetchall():
+            if nrow["node_id"] not in existing_ids:
+                candidate_nodes.append(dict(nrow))
+
+    for node in candidate_nodes:
+        if node["status"] not in ("SUCCEEDED", "REUSED") or not node.get("job_id"):
             continue
-        if node.get("result_ref") != ref and not any(r["artifact_ref"] == ref for r in node.get("outputs", ())):
+        matched = node.get("result_ref") == ref or any(r["artifact_ref"] == ref for r in node.get("outputs", ()))
+        if not matched and parent_module is not None:
+            record = manifest.read_manifest(conn, node["job_id"])
+            end = record["completion"]
+            if (
+                record["admission"]["run_id"] == task["run_id"]
+                and end
+                and end["status"] == "SUCCEEDED"
+                and any(o["artifact_ref"] == ref for o in end["outputs"])
+            ):
+                return {"node_id": node["node_id"], "job_id": node["job_id"], "completion_sha256": record["manifest_hash"]}
+            continue
+        if not matched:
             continue
         record = manifest.read_manifest(conn, node["job_id"])
         end = record["completion"]
@@ -89,6 +129,19 @@ def _other_publication(conn, task, frozen, ref):
                 or not any(o["artifact_ref"] == ref for o in end["outputs"])):
             raise StaleRevision("The frozen Job result differs from its completion receipt")
         return {"node_id": node["node_id"], "job_id": node["job_id"], "completion_sha256": record["manifest_hash"]}
+    # Check derived_transform artifacts created by this delegating scope (e.g. L1 python_transform output).
+    if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='p0_derived_transforms'").fetchone():
+        xform = conn.execute(
+            "SELECT transform_id, artifact_sha256 FROM p0_derived_transforms "
+            "WHERE run_id=? AND scope=? AND artifact_ref=? LIMIT 1",
+            (task["run_id"], task["scope"], ref),
+        ).fetchone()
+        if xform is not None:
+            return {
+                "derived_transform": xform["transform_id"],
+                "scope": task["scope"],
+                "sha256": xform["artifact_sha256"],
+            }
     observation = conn.execute(
         """SELECT event_id FROM events e WHERE e.run_id=? AND e.kind='v6.observation.added'
            AND e.event_id<=? AND json_extract(e.payload_json,'$.artifact_ref')=?
@@ -98,9 +151,21 @@ def _other_publication(conn, task, frozen, ref):
     if observation:
         return {"observation_event": observation[0]}
     from . import v62_sources
-    owned = v62_sources._owned(conn, task["run_id"], ref, cursor=task["event_cursor"])
-    if owned and json.loads(owned["payload_json"])["scope"] == "run":
-        return {"source_event": owned["event_id"]}
+    owned = v62_sources._owned(conn, task["run_id"], ref, cursor=task["event_cursor"] if parent_module is None else None)
+    if owned:
+        owned_scope = json.loads(owned["payload_json"]).get("scope")
+        if owned_scope in ("run", task["scope"]):
+            return {"source_event": owned["event_id"], "source_scope": owned_scope}
+    if parent_module is not None:
+        tool_ev = conn.execute(
+            "SELECT event_id FROM events WHERE run_id=? AND subject_kind='module' AND subject_id=? "
+            "AND kind='v62.module.tool_completed' AND EXISTS ("
+            "SELECT 1 FROM json_each(payload_json, '$.artifact_refs') WHERE value=?) "
+            "ORDER BY event_id DESC LIMIT 1",
+            (task["run_id"], parent_module["module_instance_id"], ref),
+        ).fetchone()
+        if tool_ev is not None:
+            return {"tool_event": tool_ev["event_id"], "module_instance_id": parent_module["module_instance_id"]}
     raise ScopeDenied("The selected input is outside the Lead's published scientific results")
 
 
@@ -118,16 +183,46 @@ def _description(conn, run_id, ref, meta, pin, cursor):
     return {"role": _PUBLISHED_ROLES.get(meta["kind"], meta["kind"])}
 
 
-def select_materials(conn, task, frozen, requested, roles, *, published_only=False):
+def select_materials(
+    conn,
+    task,
+    frozen,
+    requested,
+    roles,
+    *,
+    published_only=False,
+    extra_visible=None,
+    parent_module=None,
+    parent_materials=None,
+):
     """Expand a selected report only to its released sources allowed by the recipient's role grant."""
     originals = {m["artifact_ref"]: m for m in frozen["materials"]}
+    if parent_materials:
+        for pm in parent_materials:
+            if isinstance(pm, dict) and pm.get("artifact_ref"):
+                originals[pm["artifact_ref"]] = pm
     visible = set(json.loads(task["visible_refs_json"]))
+    if extra_visible:
+        visible |= set(extra_visible)
     explicit = set(requested)
     if not explicit <= visible:
-        raise ScopeDenied("The selected input is outside the delegating Lead's frozen evidence")
+        raise ScopeDenied(
+            "The selected input is outside the delegating Lead's frozen evidence",
+            details={"reason": "input_outside_parent_visibility", "missing_refs": sorted(explicit - visible)},
+        )
     reports, anchors = ({}, {})
-    if published_only or explicit - originals.keys() or any(originals.get(ref, {}).get("role") in _GX_RESULT_ROLES for ref in explicit):
-        reports, anchors = _publications(conn, task["run_id"], task["event_cursor"], visible)
+    if (
+        published_only
+        or explicit - originals.keys()
+        or any(originals.get(ref, {}).get("role") in _GX_RESULT_ROLES for ref in explicit)
+    ):
+        reports, anchors = _publications(
+            conn,
+            task["run_id"],
+            task["event_cursor"],
+            visible,
+            parent_module_instance_id=parent_module["module_instance_id"] if parent_module is not None else None,
+        )
     selected = dict.fromkeys(requested)
     for ref in requested:
         if ref in reports:
@@ -155,12 +250,19 @@ def select_materials(conn, task, frozen, requested, roles, *, published_only=Fal
     materials = []
     for ref in selected:
         supplied = originals.get(ref)
-        if supplied and not published_only and supplied["role"] not in _GX_RESULT_ROLES:
+        if supplied and supplied.get("publication") is not None and not published_only:
+            # Inherit exact verified publication pin from parent module's snapshot.
+            material = dict(supplied)
+        elif supplied and not published_only and supplied["role"] not in _GX_RESULT_ROLES:
             material = supplied
         elif supplied and supplied["role"] in _GX_RESULT_ROLES and not published_only and "*" in roles:
             material = {**supplied, "role": "material", "record_kind": "operator_input"}
         else:
-            pin = ({"report_ref": anchors[ref]} if ref in anchors else _other_publication(conn, task, frozen, ref))
+            pin = (
+                {"report_ref": anchors[ref]}
+                if ref in anchors
+                else _other_publication(conn, task, frozen, ref, parent_module=parent_module)
+            )
             meta = service.describe(ref)
             if meta["run_id"] != task["run_id"]:
                 raise ScopeDenied("The selected publication belongs to another Run")
@@ -215,10 +317,24 @@ def require_materials(conn, run_id, original_refs, materials):
                                    "WHERE n.run_id=? AND n.node_id=? AND n.job_id=? AND m.completion_sha256=? "
                                    "AND n.status IN ('SUCCEEDED','REUSED')",
                                    (run_id, pin["node_id"], pin["job_id"], pin["completion_sha256"])).fetchone()
+        elif "derived_transform" in pin:
+            current = conn.execute(
+                "SELECT 1 FROM p0_derived_transforms WHERE run_id=? AND transform_id=? AND artifact_ref=? "
+                "AND artifact_sha256=?",
+                (run_id, pin["derived_transform"], ref, pin["sha256"]),
+            ).fetchone()
+        elif "tool_event" in pin:
+            current = conn.execute(
+                "SELECT 1 FROM events WHERE run_id=? AND event_id=? AND subject_kind='module' "
+                "AND subject_id=? AND kind='v62.module.tool_completed'",
+                (run_id, pin["tool_event"], pin["module_instance_id"]),
+            ).fetchone()
         elif "source_event" in pin:
+            expected_scope = pin.get("source_scope", "run")
             current = conn.execute("SELECT 1 FROM events WHERE run_id=? AND event_id=? AND subject_id=? "
                                    "AND kind IN ('v62.source.extracted','v62.source.reviewed') "
-                                   "AND json_extract(payload_json,'$.scope')='run'", (run_id, pin["source_event"], ref)).fetchone()
+                                   "AND json_extract(payload_json,'$.scope')=?",
+                                   (run_id, pin["source_event"], ref, expected_scope)).fetchone()
         else:
             current = conn.execute("SELECT 1 FROM events WHERE run_id=? AND event_id=? AND kind='v6.observation.added' "
                                    "AND json_extract(payload_json,'$.artifact_ref')=?", (run_id, pin["observation_event"], ref)).fetchone()

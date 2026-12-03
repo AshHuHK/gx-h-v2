@@ -21,22 +21,89 @@ def owning_module(conn, run_id, branch_id):
                         (run_id, branch_id)).fetchone()
 
 
-def open_child(conn, run_id, instance_id, limits, actor):
+def open_child(
+    conn,
+    run_id,
+    instance_id,
+    limits,
+    actor,
+    *,
+    parent_budget_ref=None,
+    reserve_parent_closeout=False,
+):
     """Called in the module-opening transaction, before a module can receive a task."""
+    from . import budget_pool
+
     allocation = budgets.check_amounts(limits, what="module allowance")
-    parent = budgets.budget_for(conn, run_id=run_id)
-    promises = _branch_promises(conn, run_id)
+    root_ref = budgets.budget_for(conn, run_id=run_id)
+    parent = parent_budget_ref or root_ref
+    is_root = parent == root_ref
+    promises = _branch_promises(conn, run_id) if is_root else Counter()
+    parent_row = conn.execute("SELECT * FROM budgets WHERE budget_ref=?", (parent,)).fetchone()
+    if parent_row is None:
+        raise ScopeDenied("Parent module funding no longer exists")
+    parent_limits = json.loads(parent_row["limits_json"] or "{}")
     room, earmarked = _unallocated(conn, run_id, parent, allocation)
     shortfalls = []
     for key, amount in allocation.items():
+        if not amount:
+            continue
+        if not is_root and key not in parent_limits and budget_pool.is_pooled_child_line(
+            conn, parent_row, key, limits=parent_limits
+        ):
+            headroom = budget_pool.root_pool_headroom(conn, run_id, parent_row["parent_ref"], {key}).get(key, {})
+            available = headroom.get("available", 0)
+            if amount > available:
+                shortfalls.append({
+                    "key": key,
+                    "requested": amount,
+                    "available": available,
+                    "short_by": amount - available,
+                    "funding_source": headroom.get("funding_source", "root_pool"),
+                })
+            continue
         available = room.get(key, 0) - promises[key]
-        if amount and amount > available:
+        if amount > available:
             shortfalls.append({"key": key, "requested": amount, "available": available,
                                "short_by": amount - available, "outstanding_branch_allowances": promises[key]})
     if shortfalls:
-        raise BudgetExceeded("Unallocated Run budget cannot fund this module", details={
+        scope_label = "Run" if is_root else "parent module"
+        raise BudgetExceeded(f"Unallocated {scope_label} budget cannot fund this module", details={
             **shortfalls[0], "budget_ref": parent, "shortfalls": shortfalls,
+            **({"reason": "insufficient_delegation_budget"} if not is_root else {}),
             "held_reservations": budgets.held_details(conn, parent, {line["key"] for line in shortfalls})})
+    if reserve_parent_closeout:
+        reserve_map = (
+            dict(reserve_parent_closeout)
+            if isinstance(reserve_parent_closeout, dict)
+            else {"api_calls": 1, "worker_tasks": 1}
+        )
+        # Preserve parent closeout headroom atomically inside the SQLite write transaction.
+        headroom_short = []
+        for key, min_left in reserve_map.items():
+            req = allocation.get(key, 0)
+            if req and key in parent_limits:
+                avail = room.get(key, 0) - promises[key]
+                if avail - req < min_left:
+                    headroom_short.append({
+                        "key": key,
+                        "requested": req,
+                        "available": avail,
+                        "reserved_for_parent_closeout": min_left,
+                        "usable_for_child": max(0, avail - min_left),
+                    })
+        if headroom_short:
+            label = "Run Lead" if is_root else "Parent module"
+            reserve_field = "reserved_for_lead_closeout" if is_root else "reserved_for_parent_closeout"
+            raise BudgetExceeded(
+                f"{label} must retain closeout headroom ({reserve_map}) when allocating a child module budget",
+                details={
+                    "reason": "insufficient_delegation_budget",
+                    "budget_ref": parent,
+                    reserve_field: reserve_map,
+                    "shortfalls": headroom_short,
+                },
+            )
     requested = {k: v + promises[k] + earmarked[k] for k, v in allocation.items() if v}
     for error in budgets._project_reservation_errors(conn, parent, requested):
         raise error
@@ -94,19 +161,43 @@ def close_if_settled(conn, budget_ref):
 
 
 def release_finished(conn, run_id):
-    """Roll up final turn and Job charges even after the scientific Run has closed."""
-    rows = conn.execute("""SELECT m.budget_ref FROM v62_modules m JOIN budget_reservations f
-            ON f.reservation_ref=? || m.budget_ref
-            WHERE m.run_id=? AND m.status!='OPEN' AND f.status='HELD' AND NOT EXISTS
-            (SELECT 1 FROM budget_reservations r WHERE r.budget_ref=m.budget_ref AND r.status='HELD')""",
-            (budgets.FUND_PREFIX, run_id)).fetchall()
-    if not rows:
+    """Roll up final turn and Job charges bottom-up (children before parents) even after the Run has closed."""
+    from . import module_hierarchy
+
+    def _ready_rows(c):
+        if module_hierarchy.has_tables(c):
+            return c.execute(
+                """SELECT m.budget_ref FROM v62_modules m
+                   LEFT JOIN p0_module_hierarchy h USING(module_instance_id)
+                   JOIN budget_reservations f ON f.reservation_ref=? || m.budget_ref
+                   WHERE m.run_id=? AND m.status!='OPEN' AND f.status='HELD' AND NOT EXISTS
+                   (SELECT 1 FROM budget_reservations r WHERE r.budget_ref=m.budget_ref AND r.status='HELD')
+                   ORDER BY COALESCE(h.depth, 1) DESC, m.rowid DESC""",
+                (budgets.FUND_PREFIX, run_id),
+            ).fetchall()
+        return c.execute(
+            """SELECT m.budget_ref FROM v62_modules m JOIN budget_reservations f
+               ON f.reservation_ref=? || m.budget_ref
+               WHERE m.run_id=? AND m.status!='OPEN' AND f.status='HELD' AND NOT EXISTS
+               (SELECT 1 FROM budget_reservations r WHERE r.budget_ref=m.budget_ref AND r.status='HELD')""",
+            (budgets.FUND_PREFIX, run_id),
+        ).fetchall()
+
+    if not _ready_rows(conn):
         return False
     with store.transaction(conn, transaction_owner="ModuleBudget", operation="return_module_balance",
                            run_id=run_id) as tx:
         changed = False
-        for row in rows:
-            changed = close_if_settled(tx, row["budget_ref"]) or changed
+        while True:
+            rows = _ready_rows(tx)
+            if not rows:
+                break
+            step = False
+            for row in rows:
+                step = close_if_settled(tx, row["budget_ref"]) or step
+            if not step:
+                break
+            changed = True
         return changed
 
 
@@ -130,14 +221,18 @@ def view_for_scope(conn, run_id, scope):
     account["native_exposure"] = next(meter_limits.scopes(conn, run_id, module["budget_ref"]))
     if "tokens" not in account["limits"]:
         account["token_funding"] = "shared_run"
-        account["available"]["tokens"] = _shared_token_room(conn, run_id)
+        account["available"]["tokens"] = _shared_token_room(conn, run_id, budget_ref=module["budget_ref"])
     if budget_pool.enabled(conn, run_id):
-        pooled = [k for k in budget_pool.SHARED_ROOT_LINES if k not in account["limits"]]
+        budget_row = conn.execute("SELECT * FROM budgets WHERE budget_ref=?", (module["budget_ref"],)).fetchone()
+        pooled = [
+            k for k in budget_pool.SHARED_ROOT_LINES
+            if k not in account["limits"] and budget_row is not None
+            and budget_pool.is_pooled_child_line(conn, budget_row, k, limits=account["limits"])
+        ]
         account["budget_pool_policy"] = budget_pool.POLICY
         account["root_pooled_lines"] = pooled
-        if pooled:
-            parent = budgets.budget_for(conn, run_id=run_id)
-            headroom = budget_pool.root_pool_headroom(conn, run_id, parent, pooled)
+        if pooled and budget_row is not None:
+            headroom = budget_pool.root_pool_headroom(conn, run_id, budget_row["parent_ref"], pooled)
             for key in pooled:
                 account["available"][key] = headroom[key]["available"]
     grant = json.loads(module["grant_json"])
@@ -167,17 +262,26 @@ def job_funding(conn, request, fallback):
     return _open_ref(module) if module else fallback
 
 
-def _shared_token_room(conn, run_id):
-    parent = budgets.budget_for(conn, run_id=run_id)
-    unallocated, _ = _unallocated(conn, run_id, parent, {"tokens": 1})
-    return max(0, unallocated.get("tokens", 0) - _branch_promises(conn, run_id)["tokens"])
+def _shared_token_room(conn, run_id, *, budget_ref=None):
+    root_ref = budgets.budget_for(conn, run_id=run_id)
+    owner = root_ref
+    if budget_ref is not None:
+        from . import budget_pool
+        brow = conn.execute("SELECT parent_ref FROM budgets WHERE budget_ref=?", (budget_ref,)).fetchone()
+        if brow is not None and brow["parent_ref"]:
+            anc_ref, _ = budget_pool._funding_ancestor_for_key(conn, brow["parent_ref"], "tokens")
+            if anc_ref:
+                owner = anc_ref
+    unallocated, _ = _unallocated(conn, run_id, owner, {"tokens": 1})
+    bp = _branch_promises(conn, run_id)["tokens"] if owner == root_ref else 0
+    return max(0, unallocated.get("tokens", 0) - bp)
 
 
 def available_tokens(conn, run_id, scope, available):
     ref = _open_ref(_for_scope(conn, run_id, scope))
     room = remaining(conn, ref)
     if "tokens" not in room:
-        room["tokens"] = _shared_token_room(conn, run_id)
+        room["tokens"] = _shared_token_room(conn, run_id, budget_ref=ref)
     for key in ("tokens", "api_calls"):
         if room.get(key, 0) < 1:
             raise HoldActive("Module cannot fund another native decision",

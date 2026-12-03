@@ -127,32 +127,64 @@ def _write(conn: sqlite3.Connection, budget_ref: str, *, spent: Mapping[str, Any
     touched = set(spent or ()) | set(reserved or ())
     if touched:
         from ..p0 import budget_pool
-        updates = budget_pool.shared_module_funding(conn, budget_ref, touched)
         now = clock.now_iso()
-        for item in updates:
-            delta = item["delta"]
-            if delta:
-                path = "$." + item["key"]
-                conn.execute(
-                    "UPDATE budgets SET reserved_json=json_set(reserved_json, ?, "
-                    "coalesce(json_extract(reserved_json, ?), 0)+?), updated_at=? WHERE budget_ref=?",
-                    (path, path, delta, now, item["parent_ref"]),
-                )
-                conn.execute(
-                    "UPDATE budget_reservations SET amounts_json=json_set(amounts_json, ?, ?) "
-                    "WHERE reservation_ref=?",
-                    (path, item["committed"], item["reservation_ref"]),
-                )
+        cur_ref: str | None = budget_ref
+        cur_keys = set(touched)
+        seen: set[str] = set()
+        while cur_ref and cur_keys and cur_ref not in seen:
+            seen.add(cur_ref)
+            updates = budget_pool.shared_module_funding(conn, cur_ref, cur_keys)
+            next_ref: str | None = None
+            next_keys: set[str] = set()
+            for item in updates:
+                delta = item["delta"]
+                if delta:
+                    path = "$." + item["key"]
+                    conn.execute(
+                        "UPDATE budgets SET reserved_json=json_set(reserved_json, ?, "
+                        "coalesce(json_extract(reserved_json, ?), 0)+?), updated_at=? WHERE budget_ref=?",
+                        (path, path, delta, now, item["parent_ref"]),
+                    )
+                    conn.execute(
+                        "UPDATE budget_reservations SET amounts_json=json_set(amounts_json, ?, ?) "
+                        "WHERE reservation_ref=?",
+                        (path, item["committed"], item["reservation_ref"]),
+                    )
+                    next_ref = item["parent_ref"]
+                    next_keys.add(item["key"])
+            cur_ref, cur_keys = next_ref, next_keys
 
 
 def _shared_module_tokens(conn, budget_ref):
-    """A module without a local token ceiling draws on its open Run funding hold."""
-    return conn.execute("""SELECT c.parent_ref,f.reservation_ref,
+    """A module without a local token ceiling draws on its nearest ancestor owning a token line."""
+    first = conn.execute("""SELECT c.parent_ref,f.reservation_ref,
         coalesce(json_extract(f.amounts_json,'$.tokens'),0) AS funded,
         coalesce(json_extract(c.spent_json,'$.tokens'),0) + coalesce(json_extract(c.reserved_json,'$.tokens'),0) AS committed
         FROM budgets c JOIN budget_reservations f ON f.reservation_ref=? || c.budget_ref
         WHERE c.budget_ref=? AND f.subject_kind='research_module' AND f.status='HELD'
           AND json_type(c.limits_json,'$.tokens') IS NULL""", (FUND_PREFIX, budget_ref)).fetchone()
+    if first is None:
+        return None
+    # Walk up ancestor chain until we locate the nearest ancestor that defines a 'tokens' ceiling.
+    cur_ref = first["parent_ref"]
+    seen = {budget_ref}
+    while cur_ref and cur_ref not in seen:
+        seen.add(cur_ref)
+        anc = conn.execute(
+            "SELECT budget_ref, parent_ref, limits_json FROM budgets WHERE budget_ref=?",
+            (cur_ref,),
+        ).fetchone()
+        if anc is None:
+            break
+        if "tokens" in store.loads(anc, "limits_json", {}):
+            return {
+                "parent_ref": anc["budget_ref"],
+                "reservation_ref": first["reservation_ref"],
+                "funded": first["funded"],
+                "committed": first["committed"],
+            }
+        cur_ref = anc["parent_ref"]
+    return dict(first)
 
 
 def _clean(value: float) -> float | int:
@@ -601,6 +633,7 @@ def _reserve(conn: sqlite3.Connection, budget: sqlite3.Row, *, reservation_ref: 
                                        "spent": spent.get(key, 0), "reserved": reserved.get(key, 0),
                                        "available": _clean(left), "why": "not enough left"})
     else:
+        is_child_fund = reservation_ref is not None and reservation_ref.startswith(FUND_PREFIX)
         for key, requested in amounts.items():
             if key == "tokens" and shared is not None:
                 parent = _row(conn, shared["parent_ref"])
@@ -614,6 +647,27 @@ def _reserve(conn: sqlite3.Connection, budget: sqlite3.Row, *, reservation_ref: 
                                        "why": "the Run cannot fund the module's native token hold"})
                 continue
             if key not in limits:
+                if is_child_fund and requested == 0 and key in PROJECT_LINES:
+                    # An explicit zero hard cap on a child budget costs 0 units from its parent.
+                    continue
+                if is_child_fund and requested > 0 and budget["parent_ref"] is not None:
+                    from ..p0 import budget_pool
+                    if budget_pool.is_pooled_child_line(conn, budget, key, limits=limits):
+                        headroom = budget_pool.root_pool_headroom(
+                            conn, budget["run_id"], budget["parent_ref"], {key}
+                        ).get(key)
+                        if headroom and headroom.get("limit") is not None and requested <= headroom["available"]:
+                            continue
+                        shortfalls.append({
+                            "key": key,
+                            "requested": requested,
+                            "limit": headroom["limit"] if headroom else None,
+                            "spent": headroom["spent"] if headroom else 0,
+                            "reserved": headroom["reserved"] if headroom else 0,
+                            "available": headroom["available"] if headroom else 0,
+                            "why": "not enough unallocated headroom left in the Run root pool",
+                        })
+                        continue
                 shortfalls.append({"key": key, "requested": requested, "limit": None,
                                    "why": "the budget has no line for this resource"})
                 continue

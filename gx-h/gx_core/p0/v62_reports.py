@@ -635,6 +635,13 @@ def commit_report(conn, plan):
         receipt["event_id"] = store.append_event(conn, run_id=rid, kind="v62.module.reported", actor=(
             identity["thread_id"] if identity else "GX"), subject_kind="module", subject_id=mid,
             payload=receipt, evidence_level="EXECUTION_OBSERVED")
+        from . import fault_triage
+        fault_triage.resolve_incidents_on_success(
+            conn,
+            rid,
+            action_keys=("gx_submit_module_report", f"gx_submit_module_report:{module['scope']}", mid),
+            event_id=receipt["event_id"],
+        )
         if identity and payload.get("pi_dispositions"):
             from . import research_dialogue
             receipt["pi_dispositions"] = research_dialogue.dispose(conn, rid, root, identity["turn_id"], task,

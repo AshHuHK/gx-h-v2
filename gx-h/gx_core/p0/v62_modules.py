@@ -697,6 +697,199 @@ def delegation_options(conn, run_id, declaration):
     return tools, choices
 
 
+_RESERVE_LEAD_API_CALLS = 2
+_RESERVE_LEAD_WORKER_TASKS = 1
+_DEFAULT_MINIMAL_MAX_API_CALLS = 6
+_DEFAULT_MINIMAL_MAX_WORKER_TASKS = 4
+
+
+def _derive_minimal_open_fields(conn, run_id, ident, raw_payload, *, autonomous):
+    """Expand minimalist 3-field `{question, expected_output, input_refs}` (with optional overrides)
+    while preserving full legacy 9-field calls, explicit zero quotas, and PI restrictions."""
+    from . import budget_pool, v62_budget, v62_catalog, v621_goal_scope
+
+    is_minimal = "question" in raw_payload or "expected_output" in raw_payload
+    if not is_minimal:
+        return dict(raw_payload), None, None
+
+    payload = dict(raw_payload)
+    question = payload.pop("question", None)
+    expected_output = payload.pop("expected_output", None)
+    if question is not None:
+        if not isinstance(question, str) or not question.strip():
+            raise SchemaInvalid("question must be a nonempty string", details={"field": "question"})
+        if "focus" in payload and str(payload["focus"]).strip() != question.strip():
+            raise SchemaInvalid("Conflicting question and focus fields in gx_open_module", details={"field": "question"})
+        payload["focus"] = question.strip()
+    if expected_output is not None:
+        if not isinstance(expected_output, str) or not expected_output.strip():
+            raise SchemaInvalid("expected_output must be a nonempty string", details={"field": "expected_output"})
+        if "expected_delivery" in payload and str(payload["expected_delivery"]).strip() != expected_output.strip():
+            raise SchemaInvalid(
+                "Conflicting expected_output and expected_delivery fields in gx_open_module",
+                details={"field": "expected_output"},
+            )
+        payload["expected_delivery"] = expected_output.strip()
+
+    if "input_refs" not in payload or not payload.get("focus") or not payload.get("expected_delivery"):
+        raise SchemaInvalid(
+            "Minimal gx_open_module requires question, expected_output, and input_refs",
+            details={"reason": "minimal_open_fields_missing"},
+        )
+    refs = _list(payload["input_refs"], "input_refs")
+
+    # Verify Run Lead authority first so we have goal_version and task_id for deterministic key & budget derivation.
+    task, goal = _lead(conn, ident)
+    inputs_doc = v62_catalog._inputs(conn, run_id)
+    catalog = inputs_doc.get("research_catalog") or {}
+    policy = v62_catalog.policy(conn, run_id)
+
+    if "module_id" not in payload or "module_version" not in payload:
+        if catalog.get("ad_hoc_delegation"):
+            payload.setdefault("module_id", "ad_hoc")
+            payload.setdefault("module_version", "1")
+        elif catalog.get("modules"):
+            chosen_mod = next(
+                (m for m in catalog["modules"] if "*" in (m.get("input_roles") or ())),
+                catalog["modules"][0],
+            )
+            payload.setdefault("module_id", chosen_mod["module_id"])
+            payload.setdefault("module_version", chosen_mod["version"])
+        else:
+            raise ScopeDenied("No delegated research module is enabled in this Run's grant")
+
+    if "round" not in payload:
+        version = v621_goal_scope.active(conn, run_id)
+        latest = conn.execute(
+            "SELECT round, parent_task_id FROM v62_modules WHERE run_id=? AND (? IS NULL OR goal_version=?) "
+            "ORDER BY round DESC LIMIT 1",
+            (run_id, version, version),
+        ).fetchone()
+        if autonomous:
+            payload["round"] = int(latest["round"]) if latest and int(latest["round"]) >= 1 else 1
+        elif latest is None:
+            payload["round"] = 1
+        elif latest["parent_task_id"] == ident["task_id"]:
+            payload["round"] = int(latest["round"])
+        else:
+            payload["round"] = int(latest["round"]) + 1
+
+    if "capabilities" not in payload:
+        payload["capabilities"] = []
+    caps = _list(payload["capabilities"], "capabilities")
+
+    # Build deterministic caller fingerprint STRICTLY from caller-supplied fields (excluding mutable budget headroom)
+    # so retrying the exact same 3-field call NEVER conflicts after the first call reserves budget!
+    explicit_sub_budget = payload.get("sub_budget")
+    caller_static = {
+        "module_id": payload["module_id"],
+        "module_version": payload["module_version"],
+        "focus": payload["focus"],
+        "expected_delivery": payload["expected_delivery"],
+        "round": payload["round"],
+        "input_refs": sorted(refs),
+        "capabilities": sorted(caps),
+        **({k: payload[k] for k in ("seat_category", "researcher", "communication", "route_intent",
+                                    "predecessor_module_instance_id", "method_choices", "tools",
+                                    "wake_on", "target_claim_refs", "budget_estimates") if k in payload}),
+        **({"explicit_sub_budget": explicit_sub_budget} if explicit_sub_budget is not None else {}),
+    }
+    caller_sha = ids.sha256_of_obj(caller_static)
+    if "operation_key" not in payload:
+        payload["operation_key"] = "auto-mod-" + ids.sha256_of_obj(
+            [run_id, goal["goal_version"], task["task_id"], caller_sha]
+        )[:24]
+
+    # Check idempotent replay BEFORE inspecting mutable root budget headroom!
+    existing = conn.execute(
+        "SELECT request_sha256, receipt_json FROM v62_modules WHERE run_id=? AND open_key=?",
+        (run_id, payload["operation_key"]),
+    ).fetchone()
+    if existing is not None:
+        prior_receipt = json.loads(existing["receipt_json"])
+        if prior_receipt.get("auto_minimal_caller_sha256") == caller_sha:
+            return payload, prior_receipt, caller_sha
+
+    # Check parallel limit early with actionable guidance
+    version = v621_goal_scope.active(conn, run_id)
+    open_count = int(
+        conn.execute(
+            "SELECT count(*) FROM v62_modules WHERE run_id=? AND status='OPEN' AND (? IS NULL OR goal_version=?)",
+            (run_id, version, version),
+        ).fetchone()[0]
+    )
+    if not policy["max_parallel"] or open_count >= policy["max_parallel"]:
+        raise BudgetExceeded(
+            f"Maximum concurrent delegated module limit reached ({open_count}/{policy['max_parallel']}). "
+            "Wait for an open module to report, cancel an unneeded module, or run simple work directly via add_node.",
+            details={
+                "reason": "insufficient_delegation_parallel_slots",
+                "open_modules": open_count,
+                "max_parallel": policy["max_parallel"],
+                "suggested_actions": [
+                    "Run simple computation directly via add_node on the Run Lead.",
+                    "Wait for an open module report or close with current evidence.",
+                ],
+            },
+        )
+
+    # Derive working sub_budget from remaining unallocated root headroom while reserving Lead closeout headroom.
+    if explicit_sub_budget is None:
+        parent = budgets.budget_for(conn, run_id=run_id)
+        promises = v62_budget._branch_promises(conn, run_id)
+        probe = {"api_calls": 1, "worker_tasks": 1}
+        room, _ = v62_budget._unallocated(conn, run_id, parent, probe)
+        avail_api = max(0, int(room.get("api_calls", 0) - promises.get("api_calls", 0)))
+        avail_tasks = max(0, int(room.get("worker_tasks", 0) - promises.get("worker_tasks", 0)))
+        usable_api = avail_api - _RESERVE_LEAD_API_CALLS
+        usable_tasks = avail_tasks - _RESERVE_LEAD_WORKER_TASKS
+        if usable_api < 1 or usable_tasks < 1:
+            raise BudgetExceeded(
+                f"Insufficient unallocated Run budget to open a working delegated module while preserving "
+                f"Run Lead closeout headroom (available api_calls={avail_api}, reserve={_RESERVE_LEAD_API_CALLS}; "
+                f"available worker_tasks={avail_tasks}, reserve={_RESERVE_LEAD_WORKER_TASKS}). "
+                "Run simple work directly via add_node as Run Lead, close with current evidence, "
+                "or pass an explicit sub_budget.",
+                details={
+                    "reason": "insufficient_delegation_budget",
+                    "available": {"api_calls": avail_api, "worker_tasks": avail_tasks},
+                    "reserved_for_lead_closeout": {
+                        "api_calls": _RESERVE_LEAD_API_CALLS,
+                        "worker_tasks": _RESERVE_LEAD_WORKER_TASKS,
+                    },
+                    "usable_for_module": {
+                        "api_calls": max(0, usable_api),
+                        "worker_tasks": max(0, usable_tasks),
+                    },
+                    "suggested_actions": [
+                        "Execute directly via add_node or read sources on the Run Lead without opening a module.",
+                        "Close the run with gx_close_run if existing evidence is sufficient.",
+                        "Request additional api_calls/worker_tasks from the PI or specify an explicit sub_budget.",
+                    ],
+                },
+            )
+        alloc_api = min(_DEFAULT_MINIMAL_MAX_API_CALLS, usable_api // 2 if usable_api >= 4 else usable_api)
+        alloc_api = max(1, alloc_api)
+        alloc_tasks = min(
+            _DEFAULT_MINIMAL_MAX_WORKER_TASKS,
+            usable_tasks // 2 if usable_tasks >= 4 else usable_tasks,
+            alloc_api,
+        )
+        alloc_tasks = max(1, alloc_tasks)
+        derived_budget = {"api_calls": alloc_api, "worker_tasks": alloc_tasks}
+        # In runs without root budget_pool, also share bounded CPU/job headroom when non-zero & safe
+        if not budget_pool.enabled(conn, run_id):
+            avail_jobs = max(0, int(room.get("job_submissions", 0) - promises.get("job_submissions", 0)))
+            avail_cpu = max(0, int(room.get("cpu_seconds", 0) - promises.get("cpu_seconds", 0)))
+            if avail_jobs >= 2:
+                derived_budget["job_submissions"] = min(4, max(1, (avail_jobs - 1) // 2 or 1))
+            if avail_cpu >= 120:
+                derived_budget["cpu_seconds"] = min(300, max(60, (avail_cpu - 60) // 2 or 60))
+        payload["sub_budget"] = derived_budget
+
+    return payload, None, caller_sha
+
+
 def prepare_open(conn, *, run_id, task_id, lease_id, thread_id, turn_id, call_id, payload):
     from . import v62_catalog, v62_rounds
 
@@ -719,11 +912,16 @@ def prepare_open(conn, *, run_id, task_id, lease_id, thread_id, turn_id, call_id
         "sub_budget",
         "operation_key",
     }
-    if (
-        not isinstance(payload, dict)
-        or not required <= payload.keys()
-        or payload.keys() - required - {"wake_on", "tools", "target_claim_refs", "seat_category"} - extra
-    ):
+    allowed_keys = required | {"wake_on", "tools", "target_claim_refs", "seat_category", "question", "expected_output"} | extra
+    if not isinstance(payload, dict) or (payload.keys() - allowed_keys):
+        raise SchemaInvalid("Invalid fields for a module delegation")
+    ident = dict(run_id=run_id, task_id=task_id, lease_id=lease_id, thread_id=thread_id, turn_id=turn_id)
+    payload, minimal_replay, minimal_caller_sha = _derive_minimal_open_fields(
+        conn, run_id, ident, payload, autonomous=autonomous
+    )
+    if minimal_replay is not None:
+        return minimal_replay
+    if not required <= payload.keys():
         raise SchemaInvalid("Invalid fields for a module delegation")
     _strings(payload, ["module_id", "module_version", "focus", "expected_delivery", "operation_key"])
     _strings(payload, [k for k in ("researcher", "route_intent", "seat_category", "predecessor_module_instance_id") if k in payload])
@@ -740,7 +938,6 @@ def prepare_open(conn, *, run_id, task_id, lease_id, thread_id, turn_id, call_id
     budgets.check_amounts(payload["sub_budget"], what="module sub_budget")
     if "budget_estimates" in payload:
         budgets.check_amounts(payload["budget_estimates"], what="module budget_estimates")
-    ident = dict(run_id=run_id, task_id=task_id, lease_id=lease_id, thread_id=thread_id, turn_id=turn_id)
     sha = ids.sha256_of_obj(payload)
     prior, task, goal = _open_authority(conn, ident, payload["operation_key"], sha)
     if prior is not None:
@@ -848,6 +1045,8 @@ def prepare_open(conn, *, run_id, task_id, lease_id, thread_id, turn_id, call_id
         snapshot["target_claims"] = targets
     if handoffs:
         snapshot["predecessor_handoff"] = handoffs
+    if minimal_caller_sha:
+        snapshot["auto_minimal_caller_sha256"] = minimal_caller_sha
     return Opening(
         dict(ident, call_id=call_id),
         json.loads(store._j(payload)),
@@ -989,6 +1188,9 @@ def commit_open(conn, plan):
             **exploration,
             request_sha256=plan.request_sha,
         )
+        if plan.snapshot.get("auto_minimal_caller_sha256"):
+            answer["auto_minimal_caller_sha256"] = plan.snapshot["auto_minimal_caller_sha256"]
+            answer["allocated_sub_budget"] = dict(p["sub_budget"])
         if p["sub_budget"].get("api_calls", 0) == 0 and harness_policy.current(tx, rid):
             qualifier = "omitted" if "api_calls" not in p["sub_budget"] else "explicitly zero"
             answer["api_calls_notice"] = (
@@ -999,7 +1201,7 @@ def commit_open(conn, plan):
         tx.execute(
             "UPDATE v62_modules SET receipt_json=? WHERE module_instance_id=?", (store._j(answer), instance)
         )
-        store.append_event(
+        open_event_id = store.append_event(
             tx,
             run_id=rid,
             kind="v62.module.opened",
@@ -1008,6 +1210,10 @@ def commit_open(conn, plan):
             subject_id=instance,
             payload=answer,
             evidence_level="EXECUTION_OBSERVED",
+        )
+        from . import fault_triage
+        fault_triage.resolve_incidents_on_success(
+            tx, rid, action_keys=("gx_open_module",), event_id=open_event_id
         )
         return answer
 

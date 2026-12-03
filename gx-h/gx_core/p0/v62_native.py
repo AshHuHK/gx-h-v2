@@ -311,9 +311,28 @@ def module_tools(read_tools, brief, decide):
 def open_tool(brief):
     from . import harness_policy
     spec = contracts.native_goal_tool_spec(OPEN)
-    if not harness_policy.enabled(brief):
-        return spec
     fields = dict(spec["inputSchema"]["properties"])
+    fields["question"] = {
+        "type": "string",
+        "minLength": 1,
+        "description": "Minimalist delegation question (maps to focus). Use with expected_output and input_refs.",
+    }
+    fields["expected_output"] = {
+        "type": "string",
+        "minLength": 1,
+        "description": "Minimalist expected deliverable (maps to expected_delivery). Use with question and input_refs.",
+    }
+    minimal_hint = (
+        " Minimal 3-field call: {question, expected_output, input_refs} — GX derives module_id, round, "
+        "deterministic operation_key, and a working sub_budget from remaining headroom while reserving "
+        "Run Lead closeout headroom. Full explicit calls and explicit zero quotas remain supported."
+    )
+    if not harness_policy.enabled(brief):
+        return {
+            **spec,
+            "description": spec["description"] + minimal_hint,
+            "inputSchema": {**spec["inputSchema"], "required": ["input_refs"], "properties": fields},
+        }
     if brief.get("explicit_module_calls"):
         fields["sub_budget"] = {**fields["sub_budget"], "properties": {
             "api_calls": {"type": "integer", "minimum": 0, "description":
@@ -333,11 +352,11 @@ def open_tool(brief):
                                         "description": "Optional finalized predecessor module_instance_id to inherit report context and same-pool affinity."},
         budget_estimates={"type": "object", "additionalProperties": {"type": "number", "minimum": 0},
                           "description": "Optional non-binding compute estimates; omit sub_budget compute lines to reserve on-demand from the Run root pool."})
-    description = spec["description"] + (
+    description = spec["description"] + minimal_hint + (
         " You can commission a researcher with module_id ad_hoc, module_version 1, your own focus, "
         "expected_delivery and sub_budget. capabilities may be empty; the researcher can select their own eligible methods."
         if brief.get("ad_hoc_delegation") else "")
-    return {**spec, "description": description, "inputSchema": {**spec["inputSchema"], "properties": fields}}
+    return {**spec, "description": description, "inputSchema": {**spec["inputSchema"], "required": ["input_refs"], "properties": fields}}
 
 
 def lead_tools(brief):

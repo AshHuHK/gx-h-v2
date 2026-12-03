@@ -621,7 +621,38 @@ def _call(roots, p, original=None):
         failures = schema.validate(args, spec["inputSchema"])
         if failures:
             details = {"category": "module_report_structure"} if tool == v62_native.REPORT else {}
-            raise SchemaInvalid("Invalid arguments to " + tool + ": " + ", ".join(failures), details=details)
+            msg = "Invalid arguments to " + tool + ": " + ", ".join(failures)
+            if tool in (v62_native.OPEN, v62_native.REPORT):
+                from . import fault_triage
+                t_row = roots.conn.execute(
+                    "SELECT goal_version, scope FROM v6_decision_tasks WHERE task_id=?", (row["task_id"],)
+                ).fetchone()
+                if t_row is not None:
+                    action_key = (
+                        "gx_open_module"
+                        if tool == v62_native.OPEN
+                        else f"gx_submit_module_report:{t_row['scope']}"
+                    )
+                    cause_key = (
+                        "open_module_format_error"
+                        if tool == v62_native.OPEN
+                        else "module_report_format_error"
+                    )
+                    fault_triage.record_decision_refusal(
+                        roots.conn,
+                        run_id=roots.run_id,
+                        goal_version=int(t_row["goal_version"]),
+                        scope=str(t_row["scope"]),
+                        action_key=action_key,
+                        cause_key=cause_key,
+                        attempt_sha=request_sha,
+                        call_id=call_id,
+                        turn_id=p["turnId"],
+                        task_id=row["task_id"],
+                        message=msg,
+                        auto_wake_before_exhaustion=False,
+                    )
+            raise SchemaInvalid(msg, details=details)
     if tool == v62_native.QUERY:
         from . import catalog_index, catalog_survey
         opted_in = roots.conn.execute("SELECT json_extract(inputs_json,'$.inputs.discovery_policy') "
@@ -686,11 +717,53 @@ def _call(roots, p, original=None):
                 _explain_wait_refusal(row, args["decision"], exc)
             raise
     elif tool == v62_native.OPEN:
-        from . import v62_modules
-        prepared = v62_modules.prepare_open(roots.conn, **identity, payload=args)
+        from . import fault_triage, v62_modules
+        try:
+            prepared = v62_modules.prepare_open(roots.conn, **identity, payload=args)
+        except SchemaInvalid as exc:
+            t_row = roots.conn.execute(
+                "SELECT goal_version, scope FROM v6_decision_tasks WHERE task_id=?", (row["task_id"],)
+            ).fetchone()
+            if t_row is not None:
+                fault_triage.record_decision_refusal(
+                    roots.conn,
+                    run_id=roots.run_id,
+                    goal_version=int(t_row["goal_version"]),
+                    scope=str(t_row["scope"]),
+                    action_key="gx_open_module",
+                    cause_key=str((exc.details or {}).get("reason") or "open_module_format_error"),
+                    attempt_sha=request_sha,
+                    call_id=call_id,
+                    turn_id=p["turnId"],
+                    task_id=row["task_id"],
+                    message=exc.message,
+                    auto_wake_before_exhaustion=False,
+                )
+            raise
     elif tool == v62_native.REPORT:
-        from . import v62_reports
-        prepared = v62_reports.prepare_report(roots.conn, **identity, payload=args)
+        from . import fault_triage, v62_reports
+        try:
+            prepared = v62_reports.prepare_report(roots.conn, **identity, payload=args)
+        except SchemaInvalid as exc:
+            t_row = roots.conn.execute(
+                "SELECT goal_version, scope FROM v6_decision_tasks WHERE task_id=?", (row["task_id"],)
+            ).fetchone()
+            if t_row is not None:
+                fault_triage.record_decision_refusal(
+                    roots.conn,
+                    run_id=roots.run_id,
+                    goal_version=int(t_row["goal_version"]),
+                    scope=str(t_row["scope"]),
+                    action_key=f"gx_submit_module_report:{t_row['scope']}",
+                    cause_key=str((exc.details or {}).get("reason") or "module_report_format_error"),
+                    attempt_sha=request_sha,
+                    call_id=call_id,
+                    turn_id=p["turnId"],
+                    task_id=row["task_id"],
+                    message=exc.message,
+                    auto_wake_before_exhaustion=False,
+                )
+            raise
     elif tool == v6_recipes.WATCH:
         v6_recipes.authorize(roots.conn, identity, tool, args)
     elif tool in (v6_recipes.SAVE, v6_recipes.INSTANTIATE):
@@ -756,7 +829,7 @@ def _call(roots, p, original=None):
 
     adoptions = []
     recipe_action = (
-        (tool == v62_native.OPEN and args["operation_key"].startswith("recipe-"))
+        (tool == v62_native.OPEN and str(args.get("operation_key") or "").startswith("recipe-"))
         or (tool == DECIDE and any(op.get("recipe_decision") for op in args["decision"].get("ops", [])))
         or (tool == v6_recipes.INSTANTIATE and args.get("adopt"))
     )

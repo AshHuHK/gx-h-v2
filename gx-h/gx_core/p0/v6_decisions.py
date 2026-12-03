@@ -1806,6 +1806,13 @@ def commit(conn, plan):
             payload=dict(decision_id=decision_ref, result_head=plan.result_head, task_id=task_id,
                          turn_id=plan.turn_id, call_id=plan.call_id, draft_sha256=request["draft_sha256"],
                          **decision_facts))
+        from . import fault_triage
+        fault_triage.resolve_incidents_on_success(
+            conn,
+            run_id,
+            action_keys=("gx_decide_revision", f"decide:{task['scope']}", "close_run" if close_context is not None else "decide"),
+            event_id=receipt["event_id"],
+        )
         from . import research_dialogue, v621_policy
         if decision.get("pi_questions"):
             receipt["pi_questions"] = research_dialogue.ask(conn, run_id, task, root, receipt, decision["pi_questions"])

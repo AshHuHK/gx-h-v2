@@ -58,6 +58,19 @@ def _roles(method, count):
                     "correction": "Set inputs=[] for this capability.",
                 },
             )
+        missing = roles[count:] if count < len(roles) else []
+        if missing:
+            raise SchemaInvalid(
+                f"Capability requires missing input role(s) {missing} (ordered input roles: {roles})",
+                details={
+                    "reason": "missing_input_role",
+                    "role": missing[0],
+                    "missing_roles": missing,
+                    "declared_input_roles": roles,
+                    "input_count": count,
+                    "correction": f"Supply missing required input role(s) {missing} in order.",
+                },
+            )
         raise SchemaInvalid(f"Capability requires the ordered input roles {roles}", details={
             "declared_input_roles": roles, "input_count": count, "correction": "Supply each required role in order."})
     return roles
@@ -1067,6 +1080,18 @@ def _finish(conn, node, status, *, result=None, job_id=None, source=None, job_st
             fault_triage.notify_triage_downstream_progress(
                 tx, node["run_id"], current, job_id=job_id, observed_status=status
             )
+            spec_obj = json.loads(current["spec_json"] or "{}")
+            cap_str = str(spec_obj.get("capability") or "")
+            if cap_str:
+                fault_triage.resolve_incidents_on_success(
+                    tx,
+                    node["run_id"],
+                    capability=cap_str,
+                    action_keys=(cap_str, f"add_node:{cap_str}"),
+                    node_id=node["node_id"],
+                    job_id=job_id,
+                    event_id=ev_id,
+                )
     if incident_out and incident_out.get("diagnostic_eligible"):
         fault_triage.maybe_open_triage_module(conn, node["run_id"], incident_out["incident_id"])
     if status in ("SUCCEEDED", "REUSED", "FAILED"):

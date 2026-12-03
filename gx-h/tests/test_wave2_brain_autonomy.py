@@ -555,6 +555,8 @@ class Wave25BrainAutonomyTests(unittest.TestCase):
         m = _open_adhoc_module(study, "typo-seat", inputs=study.materials)
         w = study.next_actor(m["scope"])
 
+        # Unambiguous field aliases & spellings normalize in-place in the SAME request before
+        # original authorization, material, budget, and idempotency checks!
         misspelled = {
             "rationale": "Run normalized MSA search.",
             "ops": [
@@ -567,16 +569,33 @@ class Wave25BrainAutonomyTests(unittest.TestCase):
                 }
             ],
         }
-        with self.assertRaises(SchemaInvalid) as err:
-            study.call(w, v6_native.DECIDE, {"decision": misspelled}, "typo-1")
-        self.assertEqual(err.exception.details["reason"], "field_spelling_error")
-        valid_syntax = err.exception.details["valid_syntax"]
-        self.assertEqual(valid_syntax["ops"][0]["op"], "add_node")
-        self.assertEqual(valid_syntax["ops"][0]["capability"], "af3-msa-template-search@2")
-        self.assertEqual(valid_syntax["ops"][0]["inputs"], [cif_ref])
-        # Submitting the returned valid_syntax succeeds immediately!
-        ok = study.call(w, v6_native.DECIDE, {"decision": valid_syntax}, "typo-fixed")
+        ok = study.call(w, v6_native.DECIDE, {"decision": misspelled}, "typo-1")
         self.assertEqual(ok["task_status"], "ACCEPTED")
+        self.assertEqual(ok["resolved_ops"][0]["spec"]["op"], "add_node")
+        self.assertEqual(ok["resolved_ops"][0]["spec"]["capability"], "af3-msa-template-search@2")
+        self.assertEqual(ok["resolved_ops"][0]["spec"]["inputs"], [cif_ref])
+        # Exact replay preserves idempotency cleanly!
+        replay = study.call(w, v6_native.DECIDE, {"decision": misspelled}, "typo-1")
+        self.assertEqual(replay, ok)
+
+        # Conflicting aliases MUST NOT be guessed — still rejected with ambiguous_field_alias!
+        m2 = _open_adhoc_module(study, "typo-conflict-seat", inputs=study.materials)
+        w2 = study.next_actor(m2["scope"])
+        conflicting = {
+            "rationale": "Conflicting alias test.",
+            "ops": [
+                {
+                    "op": "add_node",
+                    "capability": "af3-msa-template-search@2",
+                    "capability_id": "af3-msa-template-search@1",
+                    "inputs": [cif_ref],
+                    "question": "Conflict check.",
+                }
+            ],
+        }
+        with self.assertRaises(SchemaInvalid) as err:
+            study.call(w2, v6_native.DECIDE, {"decision": conflicting}, "typo-conflict")
+        self.assertEqual(err.exception.details["reason"], "ambiguous_field_alias")
 
     def test_04_atomic_select_version_disambiguation_bans_disables_and_rollback(self):
         study = _open_wave25_study(self)

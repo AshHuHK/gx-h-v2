@@ -30,6 +30,146 @@ _WATCH_EVENT_ALIASES = {
 }
 
 
+_TOP_LEVEL_FIELD_ALIASES = {
+    "reason": "rationale",
+    "summary": "rationale",
+    "explanation": "rationale",
+    "operations": "ops",
+    "actions": "ops",
+    "evidence": "evidence_refs",
+    "metrics": "metric_refs",
+    "watches": "reconsider_when",
+}
+
+_OP_NAME_ALIASES = {
+    "run_job": "add_node",
+    "run_node": "add_node",
+    "submit_job": "add_node",
+    "dispatch": "add_node",
+    "dispatch_node": "add_node",
+    "create_node": "add_node",
+    "add_job": "add_node",
+    "add-node": "add_node",
+    "create_branch": "open_branch",
+    "add_branch": "open_branch",
+    "open-branch": "open_branch",
+    "stop-branch": "stop_branch",
+    "cancel-node": "cancel_node",
+    "close": "close_run",
+    "close-run": "close_run",
+}
+
+_ADD_NODE_FIELD_ALIASES = {
+    "capability_id": "capability",
+    "method": "capability",
+    "method_id": "capability",
+    "tool": "capability",
+    "params": "parameters",
+    "args": "parameters",
+    "arguments": "parameters",
+    "input_refs": "inputs",
+    "input_artifacts": "inputs",
+    "input": "inputs",
+    "files": "inputs",
+    "branch_id": "branch",
+    "node_id": "node",
+    "deps": "depends_on",
+    "dependencies": "depends_on",
+    "scientific_question": "question",
+    "purpose": "question",
+}
+
+_OTHER_OP_FIELD_ALIASES = {
+    "open_branch": {"branch_id": "branch"},
+    "stop_branch": {"branch_id": "branch", "rationale": "reason"},
+    "cancel_node": {"node_id": "node", "rationale": "reason"},
+    "close_run": {"conclusion": "reason", "summary": "reason", "claims": "claim_refs"},
+}
+
+_LIST_TARGET_FIELDS = frozenset({"inputs", "depends_on", "evidence_refs", "metric_refs", "claim_refs"})
+
+
+def _apply_alias_map(obj, alias_map, *, field_prefix=""):
+    """Normalize uniquely determinable field aliases in-place; refuse conflicting aliases."""
+    if not isinstance(obj, dict):
+        return obj, False
+    grouped = {}
+    for raw_k in list(obj):
+        if not isinstance(raw_k, str):
+            continue
+        norm_k = raw_k.strip().lower().replace("-", "_")
+        target = alias_map.get(raw_k) or alias_map.get(norm_k)
+        if target and target != raw_k:
+            grouped.setdefault(target, []).append(raw_k)
+    if not grouped:
+        return obj, False
+    out = dict(obj)
+    changed = False
+    for target, raw_keys in grouped.items():
+        candidates = []
+        if target in out:
+            candidates.append((target, out[target]))
+        for rk in raw_keys:
+            val = out[rk]
+            if target in _LIST_TARGET_FIELDS and isinstance(val, str) and val.strip():
+                val = [val.strip()]
+            candidates.append((rk, val))
+        # Ensure all supplied spellings agree; refuse ambiguous conflict rather than guessing!
+        first_val = candidates[0][1]
+        if any(v != first_val for _, v in candidates[1:]):
+            raise SchemaInvalid(
+                f"Conflicting values supplied for {field_prefix}{target} via aliases {[k for k, _ in candidates]}",
+                details={
+                    "field": f"{field_prefix}{target}",
+                    "reason": "ambiguous_field_alias",
+                    "conflicting_fields": [k for k, _ in candidates],
+                },
+            )
+        for rk in raw_keys:
+            out.pop(rk, None)
+        out[target] = first_val
+        changed = True
+    return out, changed
+
+
+def normalize_unambiguous_aliases(body):
+    """Normalize uniquely determinable field aliases and op spellings in the same request."""
+    if not isinstance(body, dict):
+        return body
+    top, top_changed = _apply_alias_map(body, _TOP_LEVEL_FIELD_ALIASES, field_prefix="")
+    ops = top.get("ops")
+    ops_changed = False
+    if isinstance(ops, list):
+        new_ops = []
+        for idx, raw_op in enumerate(ops):
+            if not isinstance(raw_op, dict):
+                new_ops.append(raw_op)
+                continue
+            op = dict(raw_op)
+            op_name = op.get("op")
+            if isinstance(op_name, str):
+                cleaned = op_name.strip().lower()
+                mapped_op = _OP_NAME_ALIASES.get(op_name) or _OP_NAME_ALIASES.get(cleaned)
+                if mapped_op and mapped_op != op_name:
+                    op["op"] = mapped_op
+                    op_name = mapped_op
+                    ops_changed = True
+            if op_name is None and isinstance(op.get("capability") or op.get("capability_id") or op.get("method") or op.get("method_id"), str) and "hypothesis" not in op:
+                op["op"] = "add_node"
+                op_name = "add_node"
+                ops_changed = True
+            if op_name == "add_node":
+                op, c = _apply_alias_map(op, _ADD_NODE_FIELD_ALIASES, field_prefix=f"ops[{idx}].")
+                ops_changed = ops_changed or c
+            elif op_name in _OTHER_OP_FIELD_ALIASES:
+                op, c = _apply_alias_map(op, _OTHER_OP_FIELD_ALIASES[op_name], field_prefix=f"ops[{idx}].")
+                ops_changed = ops_changed or c
+            new_ops.append(op)
+        if ops_changed:
+            top = {**top, "ops": new_ops}
+    return top if (top_changed or ops_changed) else body
+
+
 def canonical_labels(body):
     """Accept unambiguous field aliases (local labels, branch_id on add_node/stop_branch, omitted add_node op)."""
     if not isinstance(body, dict) or not isinstance(body.get("ops"), list):
@@ -211,16 +351,60 @@ def _normalize_named_inputs(conn, run_id, op, index, *, scope_info=None, working
         )
 
     supplied_indices = [i for i, r in enumerate(ordered_roles) if r in by_role]
+    # Determine explicitly required vs optional roles cleanly without rejecting trailing optional roles
+    # accepted by provider.bind() (e.g. parent_cohort, target_msa_data, af3-msa-template-search@2 target_spec).
+    optional_roles = set()
+    try:
+        from . import catalog_index
+        tax_entry = catalog_index.taxonomy_for_capability(cap)
+        if isinstance(tax_entry, dict):
+            optional_roles.update(r for r in (tax_entry.get("optional_input_roles") or ()) if isinstance(r, str))
+    except Exception:
+        pass
+    for opt_src in (method.get("optional_input_roles"), (method.get("method_card") or {}).get("optional_input_roles")):
+        if isinstance(opt_src, (list, tuple)):
+            optional_roles.update(r for r in opt_src if isinstance(r, str))
+    for role in ordered_roles:
+        if role in ("evaluation_criteria", "parent_cohort", "msa_features", "target_msa", "target_msa_data"):
+            optional_roles.add(role)
+    explicit_required = {ordered_roles[0]}
+    try:
+        provider = goal_plugins.method(conn, run_id, cap)
+        if provider is not None and provider.describe:
+            desc = provider.describe(cap) or {}
+            for rr in desc.get("required_governed_roles") or ():
+                if isinstance(rr, str) and rr in ordered_roles:
+                    explicit_required.add(rr)
+    except Exception:
+        pass
+    explicit_required -= optional_roles
+
     if 0 not in supplied_indices:
         # Primary slot 0 (e.g. structure/input) cannot be silently fabricated
+        missing_roles = [r for r in ordered_roles if r in explicit_required and r not in by_role] or [ordered_roles[0]]
         raise SchemaInvalid(
-            f"Missing primary input role {ordered_roles[0]!r} for {cap}; expected roles {ordered_roles}",
+            f"Missing required input role {missing_roles[0]!r} for {cap}; expected roles {ordered_roles}",
             details={
                 "field": f"ops[{index}].inputs",
                 "reason": "missing_input_role",
+                "role": missing_roles[0],
                 "capability": cap,
                 "declared_input_roles": ordered_roles,
-                "missing_roles": [r for r in ordered_roles if r not in by_role],
+                "missing_roles": missing_roles,
+            },
+        )
+
+    missing_required = [r for r in ordered_roles if r in explicit_required and r not in by_role]
+    if missing_required:
+        raise SchemaInvalid(
+            f"Missing required input role(s) {missing_required} for {cap}; expected roles {ordered_roles}",
+            details={
+                "field": f"ops[{index}].inputs",
+                "reason": "missing_input_role",
+                "role": missing_required[0],
+                "capability": cap,
+                "declared_input_roles": ordered_roles,
+                "missing_roles": missing_required,
             },
         )
 
@@ -259,6 +443,7 @@ def prepare_shorthand(
     Preserves all semantic refusals (unknown mode, ambiguous roles, digest mismatch,
     PI bans, budget limits, invalid parameters).
     """
+    body = normalize_unambiguous_aliases(body)
     body = draft_fields(body)
     if not isinstance(body, dict):
         return body

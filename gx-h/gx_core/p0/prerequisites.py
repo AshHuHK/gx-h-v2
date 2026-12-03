@@ -690,14 +690,28 @@ def _extract_failing_add_node(
     if not cap:
         return None
     role = str(details.get("role") or "")
+    if not role and isinstance(details.get("missing_roles"), list) and details["missing_roles"]:
+        role = str(details["missing_roles"][0])
     if not role and isinstance(details.get("declared_input_roles"), list) and details["declared_input_roles"]:
         roles = details["declared_input_roles"]
-        supplied_count = int(details.get("input_count") or len(op.get("inputs") or []))
-        role = roles[min(supplied_count, len(roles) - 1)]
+        raw_inputs = op.get("inputs")
+        if isinstance(raw_inputs, dict):
+            missing_named = [r for r in roles if r not in raw_inputs]
+            role = str(missing_named[0]) if missing_named else str(roles[0])
+        else:
+            supplied_count = int(details.get("input_count") if details.get("input_count") is not None else len(raw_inputs or []))
+            role = roles[min(supplied_count, len(roles) - 1)]
     if not role and isinstance(details.get("choices"), list):
         for ch in details["choices"]:
             if isinstance(ch, dict) and str(ch.get("field", "")).endswith(".inputs") and ch.get("roles"):
-                role = str(ch["roles"][0])
+                ch_roles = list(ch["roles"])
+                raw_inputs = op.get("inputs")
+                if isinstance(raw_inputs, dict):
+                    missing_named = [r for r in ch_roles if r not in raw_inputs]
+                    role = str(missing_named[0]) if missing_named else str(ch_roles[0])
+                else:
+                    supplied_count = len(raw_inputs) if isinstance(raw_inputs, list) else 0
+                    role = str(ch_roles[min(supplied_count, len(ch_roles) - 1)])
                 break
     return target_idx, op, cap, role
 
@@ -729,7 +743,7 @@ def is_prerequisite_error(error: SchemaInvalid) -> bool:
     msg = (error.message or "").lower()
     if any(tok in msg for tok in ("expects parameters", "invalid parameter", "unknown parameter", "takes no input artifacts")):
         return False
-    if reason in ("input_contract_mismatch", "prerequisite_blocked"):
+    if reason in ("input_contract_mismatch", "prerequisite_blocked", "missing_input_role"):
         return True
     if reason == "selection_required" and field.endswith(".inputs"):
         return True

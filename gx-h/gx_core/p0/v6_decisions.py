@@ -90,6 +90,7 @@ class Prepared:
     claim_lineage: dict | None = None
     claim_lineage_snapshot: dict | None = None
     precomputed_read_process_refs: frozenset | None = None
+    diagnostic_help_request: dict | None = None
 
 
 def authority(conn, *, run_id, task_id, lease_id, thread_id, turn_id):
@@ -466,6 +467,7 @@ def prepare(conn, *, run_id, task_id, lease_id, thread_id, turn_id, call_id, dec
     early_visible = set(json.loads(task["visible_refs_json"])) | set(python_transform.scope_refs(conn, run_id, task["scope"]))
     named_inputs_map: dict[int, dict[str, str]] = {}
     routing_receipts_map: dict[str, dict] = {}
+    diagnostic_help_request = None
     if execution:
         from . import v624_operations, v62_native, v6_native
         wire = v62_native.evidence_tool(v6_native.DECIDE, v621_policy.VERSION)
@@ -480,14 +482,32 @@ def prepare(conn, *, run_id, task_id, lease_id, thread_id, turn_id, call_id, dec
                 has_xform = python_transform.TOOL_NAME in json.loads(module["grant_json"]).get("tools", ())
             else:
                 has_xform = task["scope"] == "run"
-            decision = v624_operations.prepare_shorthand(
-                conn,
-                run_id,
-                decision,
-                scope_info=scope_info,
-                working_plan_policy=wp_policy,
-                named_inputs_out=named_inputs_map,
-            )
+            if isinstance(decision, dict) and "request_diagnostic_help" in decision:
+                raw_help = decision.get("request_diagnostic_help")
+                if not isinstance(raw_help, dict) or not isinstance(raw_help.get("reason"), str) or not raw_help["reason"].strip():
+                    raise SchemaInvalid(
+                        "request_diagnostic_help must be an object with a nonempty 'reason' string",
+                        details={"field": "request_diagnostic_help", "reason": "invalid_diagnostic_help"},
+                    )
+                diagnostic_help_request = dict(raw_help)
+                decision = {k: v for k, v in decision.items() if k != "request_diagnostic_help"}
+            try:
+                decision = v624_operations.prepare_shorthand(
+                    conn,
+                    run_id,
+                    decision,
+                    scope_info=scope_info,
+                    working_plan_policy=wp_policy,
+                    named_inputs_out=named_inputs_map,
+                )
+            except SchemaInvalid as exc:
+                if scope_info is not None and prerequisites.is_prerequisite_error(exc):
+                    exc = prerequisites.enrich_and_record_miss(
+                        conn, run_id=run_id, task=task, goal_row=goal, module=module,
+                        decision=decision, error=exc, visible_refs=early_visible,
+                        scope_info=scope_info, has_python_transform=has_xform, actor=thread_id,
+                    )
+                raise exc
             from copy import deepcopy
             wire_body = (v6_routes.with_operations(wire_body, reinterpretation=reinterpretation)
                          if task["scope"] == "run" else deepcopy(wire_body))
@@ -828,7 +848,7 @@ def prepare(conn, *, run_id, task_id, lease_id, thread_id, turn_id, call_id, dec
                     pending_selections, env_notices, tuple(requested_named_slots),
                     tuple(resolved_routing_receipts), closeout_evidence_table, closeout_presentation_zh,
                     formal_readings, formal_reading_audit, claim_lineage, claim_lineage_snapshot,
-                    precomputed_read_process_refs)
+                    precomputed_read_process_refs, diagnostic_help_request)
 
 
 def _probe_node_environments(conn, run_id, ops, *, pending_bindings=None, visible_refs=()):
@@ -1062,9 +1082,17 @@ def _require_close_context(conn, run_id, task, root, turn_id, decision):
         raise StaleRevision("A completed module report needs a fresh Lead decision before closure",
                             details={"reason": "unseen_module_report", "module_instance_id": unseen[0],
                                      "brief_cursor": task["event_cursor"]})
-    if conn.execute("SELECT 1 FROM v62_modules WHERE run_id=? AND status='OPEN' "
-                    "AND (? IS NULL OR goal_version=?) LIMIT 1", (run_id, version, version)).fetchone():
-        raise ScopeDenied("Collect pending module reports or explicitly cancel their delegations before closure")
+    open_mods = [
+        r[0] for r in conn.execute(
+            "SELECT module_instance_id FROM v62_modules WHERE run_id=? AND status='OPEN' "
+            "AND (? IS NULL OR goal_version=?) ORDER BY rowid", (run_id, version, version)
+        ).fetchall()
+    ]
+    if open_mods:
+        raise ScopeDenied(
+            "Collect pending module reports or explicitly cancel their delegations before closure",
+            details={"reason": "open_modules_pending", "open_module_ids": open_mods},
+        )
     from . import v621_policy, v62_rounds, v6_native
     if v621_policy.current(conn, run_id):
         delivered = v6_native.acknowledged_brief(conn, root, turn_id)
@@ -1524,6 +1552,16 @@ def commit(conn, plan):
             admitted_caps = {item["spec"]["capability"] for item in plan.resolved_ops if item["spec"]["op"] == "add_node"}
             if admitted_caps:
                 prerequisites.clear_resolved_for_caps(conn, run_id=run_id, capabilities=admitted_caps)
+                from . import fault_triage
+                action_keys = [k for c in admitted_caps for k in (c, f"add_node:{c}")]
+                fault_triage.resolve_incidents_on_success(
+                    conn, run_id, action_keys=action_keys, event_id=None,
+                )
+            if close_context is not None:
+                from . import fault_triage
+                fault_triage.resolve_incidents_on_success(
+                    conn, run_id, action_keys=("close_run",), event_id=None,
+                )
         if request["decision"].get("approve_nodes"):
             from . import v62_evidence
             v62_evidence.record_approvals(conn, request, decision_ref)

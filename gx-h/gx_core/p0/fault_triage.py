@@ -134,12 +134,43 @@ def ensure_tables(conn: sqlite3.Connection) -> None:
         ("latest_evidence_digest", "TEXT"),
         ("last_diagnosed_evidence_digest", "TEXT"),
         ("diagnostic_wake_count", "INTEGER NOT NULL DEFAULT 0"),
+        ("goal_version", "INTEGER"),
     ):
         if col_name not in existing_cols:
             conn.execute(f"ALTER TABLE p0_fault_incidents ADD COLUMN {col_name} {col_ddl}")
     conn.execute(
         """CREATE INDEX IF NOT EXISTS idx_p0_fault_incidents_run
         ON p0_fault_incidents(run_id, status)"""
+    )
+    conn.execute(
+        """CREATE TABLE IF NOT EXISTS p0_decision_fault_tracker (
+            tracker_id TEXT PRIMARY KEY,
+            run_id TEXT NOT NULL,
+            goal_version INTEGER NOT NULL DEFAULT 1,
+            scope TEXT NOT NULL,
+            action_key TEXT NOT NULL,
+            cause_key TEXT NOT NULL,
+            status TEXT NOT NULL DEFAULT 'ACTIVE',
+            occurrence_count INTEGER NOT NULL DEFAULT 1,
+            post_fix_recurrences INTEGER NOT NULL DEFAULT 0,
+            last_attempt_sha TEXT,
+            last_call_id TEXT,
+            last_turn_id TEXT,
+            last_task_id TEXT,
+            latest_message TEXT,
+            first_event_id INTEGER,
+            latest_event_id INTEGER,
+            diagnostic_module_id TEXT,
+            diagnostic_wake_count INTEGER NOT NULL DEFAULT 0,
+            resolved_event_id INTEGER,
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL,
+            UNIQUE(run_id, goal_version, scope, action_key, cause_key)
+        )"""
+    )
+    conn.execute(
+        """CREATE INDEX IF NOT EXISTS idx_p0_decision_fault_tracker_run
+        ON p0_decision_fault_tracker(run_id, status)"""
     )
 
 
@@ -789,6 +820,109 @@ def isolate_blast_radius(
     }
 
 
+def _node_causal_origin(tx: sqlite3.Connection, run_id: str, node_dict: Mapping[str, Any]) -> dict[str, Any]:
+    """Resolve a node's goal_version and commissioning decision metadata for causal recurrence checks."""
+    dec_ref = node_dict.get("decision_ref")
+    info: dict[str, Any] = {
+        "decision_ref": dec_ref,
+        "decision_event_id": None,
+        "task_id": None,
+        "thread_id": None,
+        "turn_id": None,
+        "event_cursor": None,
+        "goal_version": None,
+    }
+    if dec_ref and _has_table(tx, "v6_decisions"):
+        row = tx.execute(
+            """SELECT d.decision_ref, d.task_id, d.thread_id, d.turn_id,
+                      json_extract(d.receipt_json, '$.event_id') AS decision_event_id,
+                      t.goal_version, c.event_cursor
+               FROM v6_decisions d
+               LEFT JOIN v6_decision_tasks t ON t.run_id=d.run_id AND t.task_id=d.task_id
+               LEFT JOIN research_contexts c ON c.context_ref=t.context_ref
+               WHERE d.run_id=? AND d.decision_ref=? LIMIT 1""",
+            (run_id, dec_ref),
+        ).fetchone()
+        if row is not None:
+            info.update({
+                "decision_ref": row["decision_ref"],
+                "decision_event_id": int(row["decision_event_id"]) if row["decision_event_id"] is not None else None,
+                "task_id": row["task_id"],
+                "thread_id": row["thread_id"],
+                "turn_id": row["turn_id"],
+                "event_cursor": int(row["event_cursor"]) if row["event_cursor"] is not None else None,
+                "goal_version": int(row["goal_version"]) if row["goal_version"] is not None else None,
+            })
+    if info["goal_version"] is None and _has_table(tx, "v6_goals"):
+        g = tx.execute("SELECT goal_version FROM v6_goals WHERE run_id=?", (run_id,)).fetchone()
+        if g is not None and g[0] is not None:
+            info["goal_version"] = int(g[0])
+    return info
+
+
+def _is_causal_post_fix_recurrence(
+    tx: sqlite3.Connection,
+    run_id: str,
+    existing: sqlite3.Row,
+    cur_origin: Mapping[str, Any],
+    *,
+    prev_sig: str | None,
+    input_sig: str,
+    detail_map: Mapping[str, Any],
+) -> bool:
+    """Count 'post_fix_recurrence' ONLY when the actor received failure feedback, took a corrective
+    action, and a job issued FROM that correction failed again for the same cause.
+    A concurrently pre-queued sibling seed failing later NEVER counts as recurrence.
+    """
+    if detail_map.get("substantive_fix_attempted") is True:
+        return True
+    if detail_map.get("pre_queued_sibling") is True:
+        return False
+    if not prev_sig or prev_sig == input_sig:
+        return False
+
+    prior_fail_ev = int(existing["first_event_id"] or 0)
+    prior_node_id = existing["latest_node_id"] or existing["first_node_id"]
+    prior_dec_ref = None
+    if prior_node_id and _has_table(tx, "v6_nodes"):
+        prow = tx.execute(
+            "SELECT decision_ref FROM v6_nodes WHERE run_id=? AND node_id=?",
+            (run_id, prior_node_id),
+        ).fetchone()
+        if prow is not None:
+            prior_dec_ref = prow["decision_ref"]
+
+    cur_dec_ref = cur_origin.get("decision_ref")
+    cur_dec_ev = cur_origin.get("decision_event_id")
+    cur_cursor = cur_origin.get("event_cursor")
+
+    # If real decision lineage is present, strictly require the 3-step causal chain:
+    # (1) different later decision committed AFTER the prior failure event,
+    # (2) deciding actor received feedback (brief cursor >= prior_fail_ev or acknowledged delivery after it),
+    # (3) corrective change (prev_sig != input_sig, already verified above).
+    if cur_dec_ref is not None or prior_dec_ref is not None:
+        if cur_dec_ref is None or cur_dec_ref == prior_dec_ref:
+            return False
+        if prior_fail_ev > 0:
+            if cur_dec_ev is None or cur_dec_ev <= prior_fail_ev:
+                return False
+            feedback_seen = (cur_cursor is not None and cur_cursor >= prior_fail_ev)
+            if not feedback_seen and cur_origin.get("thread_id") and _has_table(tx, "p0_root_deliveries"):
+                ack = tx.execute(
+                    """SELECT 1 FROM p0_root_deliveries
+                       WHERE run_id=? AND thread_id=? AND method='turn/start' AND state='acknowledged'
+                         AND event_id>? AND event_id<? LIMIT 1""",
+                    (run_id, cur_origin["thread_id"], prior_fail_ev, cur_dec_ev),
+                ).fetchone()
+                feedback_seen = ack is not None
+            if not feedback_seen:
+                return False
+        return True
+
+    # Pure synthetic direct-call fallback (no v6_decisions rows exist in test DB)
+    return True
+
+
 def record_node_failure(
     tx: sqlite3.Connection,
     run_id: str,
@@ -804,6 +938,8 @@ def record_node_failure(
     ensure_tables(tx)
     node_dict = dict(node)
     node_id = str(node_dict["node_id"])
+    cur_origin = _node_causal_origin(tx, run_id, node_dict)
+    cur_gv = cur_origin.get("goal_version")
     fcode = _extract_failure_code(reason, failure_detail)
     detail_map = dict(failure_detail) if isinstance(failure_detail, Mapping) else {}
     coalescing_5tuple = None
@@ -874,6 +1010,8 @@ def record_node_failure(
         "node_id": node_id,
         "branch_id": node_dict.get("branch_id"),
         "job_id": node_dict.get("job_id"),
+        "decision_ref": cur_origin.get("decision_ref"),
+        "goal_version": cur_gv,
         "capability": capability,
         "failure_code": fcode,
         "reason": str(reason or "")[:600],
@@ -887,13 +1025,57 @@ def record_node_failure(
         (run_id, capability, fcode, fp),
     ).fetchone()
     if existing is not None:
+        existing_gv = existing["goal_version"] if "goal_version" in existing.keys() else None
+        same_goal_version = (existing_gv is None or cur_gv is None or int(existing_gv) == int(cur_gv))
+        previously_resolved = existing["status"] in ("RESOLVED", "RECOVERED")
+        if not same_goal_version or previously_resolved:
+            # New goal_version or fresh episode after resolution starts clean (0 fix_attempts).
+            affected = [node_id]
+            tx.execute(
+                """UPDATE p0_fault_incidents
+                   SET occurrence_count=1, affected_node_ids_json=?, first_node_id=?, latest_node_id=?,
+                       first_event_id=?, latest_event_id=?,
+                       slot_ledger_json=COALESCE(?, slot_ledger_json),
+                       latest_receipt_json=?, classification=?, status=?,
+                       diagnosis=?, recommended_action=?,
+                       fix_attempts=0, latest_input_signature=?, latest_evidence_digest=?,
+                       goal_version=?, updated_at=?
+                   WHERE incident_id=?""",
+                (
+                    ids.canonical_json(affected), node_id, node_id, event_id, event_id,
+                    ids.canonical_json(ledger) if ledger else None,
+                    ids.canonical_json(receipt_obj), classification, status, diagnosis, action,
+                    input_sig, ev_digest, cur_gv, now, existing["incident_id"],
+                ),
+            )
+            return {
+                "incident_id": existing["incident_id"],
+                "coalesced": False,
+                "occurrence_count": 1,
+                "affected_node_ids": affected,
+                "capability_id": capability,
+                "failure_code": fcode,
+                "diagnostic_fingerprint": fp,
+                "classification": classification,
+                "status": status,
+                "diagnosis": diagnosis,
+                "recommended_action": action,
+                "triage_module_id": existing["triage_module_id"],
+                "fix_attempts": 0,
+                "evidence_digest": ev_digest,
+                "diagnostic_wake_count": int(existing["diagnostic_wake_count"] or 0),
+                "diagnostic_eligible": classification in DIAGNOSTIC_ELIGIBLE_CLASSIFICATIONS,
+                **({"coalescing_key_5tuple": coalescing_5tuple} if coalescing_5tuple is not None else {}),
+            }
+
         affected = json.loads(existing["affected_node_ids_json"] or "[]")
         if node_id not in affected:
             affected.append(node_id)
         new_count = len(affected)
         prev_sig = existing["latest_input_signature"]
-        substantive_fix = bool(detail_map.get("substantive_fix_attempted")) or (
-            bool(prev_sig) and prev_sig != input_sig
+        substantive_fix = _is_causal_post_fix_recurrence(
+            tx, run_id, existing, cur_origin,
+            prev_sig=prev_sig, input_sig=input_sig, detail_map=detail_map,
         )
         new_fix_attempts = int(existing["fix_attempts"] or 0) + (1 if substantive_fix else 0)
         eff_classification = existing["classification"]
@@ -930,6 +1112,7 @@ def record_node_failure(
                    latest_receipt_json=?, classification=?, status=?,
                    diagnosis=?, recommended_action=?,
                    fix_attempts=?, latest_input_signature=?, latest_evidence_digest=?,
+                   goal_version=COALESCE(?, goal_version),
                    updated_at=?
                WHERE incident_id=?""",
             (
@@ -946,6 +1129,7 @@ def record_node_failure(
                 new_fix_attempts,
                 input_sig,
                 ev_digest,
+                cur_gv,
                 now,
                 existing["incident_id"],
             ),
@@ -986,9 +1170,9 @@ def record_node_failure(
             affected_node_ids_json, first_node_id, latest_node_id, first_event_id,
             latest_event_id, slot_ledger_json, latest_receipt_json,
             fix_attempts, latest_input_signature, latest_evidence_digest,
-            last_diagnosed_evidence_digest, diagnostic_wake_count,
+            last_diagnosed_evidence_digest, diagnostic_wake_count, goal_version,
             created_at, updated_at
-        ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+        ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
         (
             inc_id,
             run_id,
@@ -1012,6 +1196,7 @@ def record_node_failure(
             ev_digest,
             None,
             0,
+            cur_gv,
             now,
             now,
         ),
@@ -1624,12 +1809,19 @@ def mark_diagnostic_reported(
     except ValueError:
         return
     inc_id = grant.get("fault_triage_incident_id")
-    if not inc_id or not grant.get("diagnostic_readonly"):
+    tracker_id = grant.get("fault_triage_tracker_id")
+    if not grant.get("diagnostic_readonly"):
         return
-    tx.execute(
-        "UPDATE p0_fault_incidents SET status='DIAGNOSED', updated_at=? WHERE run_id=? AND incident_id=? AND status='DIAGNOSING'",
-        (clock.now_iso(), run_id, inc_id),
-    )
+    if inc_id and _has_table(tx, "p0_fault_incidents"):
+        tx.execute(
+            "UPDATE p0_fault_incidents SET status='DIAGNOSED', updated_at=? WHERE run_id=? AND incident_id=? AND status='DIAGNOSING'",
+            (clock.now_iso(), run_id, inc_id),
+        )
+    if tracker_id and _has_table(tx, "p0_decision_fault_tracker"):
+        tx.execute(
+            "UPDATE p0_decision_fault_tracker SET status='DIAGNOSED', updated_at=? WHERE run_id=? AND tracker_id=? AND status='DIAGNOSING'",
+            (clock.now_iso(), run_id, tracker_id),
+        )
 
 
 def notify_triage_downstream_progress(
@@ -1706,46 +1898,555 @@ def notify_triage_downstream_progress(
 # Brief projections (zero extra keys when no incidents exist)
 # ---------------------------------------------------------------------------
 
-def brief_incidents(conn: sqlite3.Connection, run_id: str) -> list[dict[str, Any]]:
-    """Coalesced incident summaries for Run Lead's brief (empty list on normal runs)."""
-    if not _has_table(conn, "p0_fault_incidents"):
-        return []
-    rows = conn.execute(
-        "SELECT * FROM p0_fault_incidents WHERE run_id=? ORDER BY rowid DESC LIMIT 12",
-        (run_id,),
-    ).fetchall()
-    out = []
-    for r in rows:
-        r_dict = dict(r)
-        affected = json.loads(r_dict["affected_node_ids_json"] or "[]")
-        ledger = json.loads(r_dict["slot_ledger_json"]) if r_dict["slot_ledger_json"] else None
-        out.append({
-            "incident_id": r_dict["incident_id"],
-            "capability_id": r_dict["capability_id"],
-            "failure_code": r_dict["failure_code"],
-            "classification": r_dict["classification"],
-            "status": r_dict["status"],
-            "occurrence_count": r_dict["occurrence_count"],
-            "fix_attempts": int(r_dict.get("fix_attempts") or 0),
-            "diagnostic_wake_count": int(r_dict.get("diagnostic_wake_count") or 0),
-            "affected_node_ids": affected[:8],
-            "diagnosis": r_dict["diagnosis"],
-            "recommended_action": r_dict["recommended_action"],
-            **({"slot_reconciliation": ledger} if ledger else {}),
-            **({"triage_module_id": r_dict["triage_module_id"]} if r_dict["triage_module_id"] else {}),
-            **({
-                "recovered_node_id": r_dict["recovered_node_id"],
-                "recovered_job_id": r_dict["recovered_job_id"],
-                "recovered_status": r_dict["recovered_status"],
-            } if r_dict["recovered_node_id"] else {}),
-        })
+def brief_incidents(conn: sqlite3.Connection, run_id: str, *, include_resolved: bool = False) -> list[dict[str, Any]]:
+    """Active coalesced technical incident & refusal summaries for Run Lead's brief.
+
+    Resolved/recovered ordinary technical alerts move to history and are excluded from active
+    alerts by default (substantive counterevidence is NEVER filtered here).
+    """
+    out: list[dict[str, Any]] = []
+    if _has_table(conn, "p0_fault_incidents"):
+        query = (
+            "SELECT * FROM p0_fault_incidents WHERE run_id=? ORDER BY rowid DESC LIMIT 12"
+            if include_resolved
+            else "SELECT * FROM p0_fault_incidents WHERE run_id=? AND status NOT IN ('RESOLVED', 'RECOVERED') ORDER BY rowid DESC LIMIT 12"
+        )
+        rows = conn.execute(query, (run_id,)).fetchall()
+        for r in rows:
+            r_dict = dict(r)
+            affected = json.loads(r_dict["affected_node_ids_json"] or "[]")
+            ledger = json.loads(r_dict["slot_ledger_json"]) if r_dict["slot_ledger_json"] else None
+            out.append({
+                "incident_id": r_dict["incident_id"],
+                "capability_id": r_dict["capability_id"],
+                "failure_code": r_dict["failure_code"],
+                "classification": r_dict["classification"],
+                "status": r_dict["status"],
+                "occurrence_count": r_dict["occurrence_count"],
+                "fix_attempts": int(r_dict.get("fix_attempts") or 0),
+                "diagnostic_wake_count": int(r_dict.get("diagnostic_wake_count") or 0),
+                "affected_node_ids": affected[:8],
+                "diagnosis": r_dict["diagnosis"],
+                "recommended_action": r_dict["recommended_action"],
+                **({"slot_reconciliation": ledger} if ledger else {}),
+                **({"triage_module_id": r_dict["triage_module_id"]} if r_dict["triage_module_id"] else {}),
+                **({
+                    "recovered_node_id": r_dict["recovered_node_id"],
+                    "recovered_job_id": r_dict["recovered_job_id"],
+                    "recovered_status": r_dict["recovered_status"],
+                } if r_dict["recovered_node_id"] else {}),
+            })
+    if _has_table(conn, "p0_decision_fault_tracker"):
+        q2 = (
+            "SELECT * FROM p0_decision_fault_tracker WHERE run_id=? ORDER BY rowid DESC LIMIT 8"
+            if include_resolved
+            else "SELECT * FROM p0_decision_fault_tracker WHERE run_id=? AND status != 'RESOLVED' ORDER BY rowid DESC LIMIT 8"
+        )
+        for tr in conn.execute(q2, (run_id,)).fetchall():
+            d = dict(tr)
+            out.append({
+                "tracker_id": d["tracker_id"],
+                "kind": "coalesced_decision_block",
+                "goal_version": d["goal_version"],
+                "scope": d["scope"],
+                "action_key": d["action_key"],
+                "cause_key": d["cause_key"],
+                "status": d["status"],
+                "occurrence_count": d["occurrence_count"],
+                "post_fix_recurrences": d["post_fix_recurrences"],
+                "latest_message": d["latest_message"],
+                **({"diagnostic_module_id": d["diagnostic_module_id"]} if d["diagnostic_module_id"] else {}),
+            })
     return out
+
+
+def brief_incident_history(conn: sqlite3.Connection, run_id: str) -> list[dict[str, Any]]:
+    """Return archived/resolved ordinary technical alerts moved into history after success."""
+    hist: list[dict[str, Any]] = []
+    if _has_table(conn, "p0_fault_incidents"):
+        for r in conn.execute(
+            "SELECT * FROM p0_fault_incidents WHERE run_id=? AND status IN ('RESOLVED', 'RECOVERED') ORDER BY rowid DESC LIMIT 20",
+            (run_id,),
+        ).fetchall():
+            d = dict(r)
+            hist.append({
+                "incident_id": d["incident_id"],
+                "capability_id": d["capability_id"],
+                "failure_code": d["failure_code"],
+                "status": d["status"],
+                "occurrence_count": d["occurrence_count"],
+                "recovered_node_id": d["recovered_node_id"],
+            })
+    if _has_table(conn, "p0_decision_fault_tracker"):
+        for r in conn.execute(
+            "SELECT * FROM p0_decision_fault_tracker WHERE run_id=? AND status='RESOLVED' ORDER BY rowid DESC LIMIT 20",
+            (run_id,),
+        ).fetchall():
+            d = dict(r)
+            hist.append({
+                "tracker_id": d["tracker_id"],
+                "action_key": d["action_key"],
+                "cause_key": d["cause_key"],
+                "status": d["status"],
+                "occurrence_count": d["occurrence_count"],
+                "resolved_event_id": d["resolved_event_id"],
+            })
+    return hist
+
+
+def record_decision_refusal(
+    conn: sqlite3.Connection,
+    run_id: str,
+    *,
+    goal_version: int,
+    scope: str,
+    action_key: str,
+    cause_key: str,
+    attempt_sha: str,
+    call_id: str,
+    turn_id: str | None = None,
+    task_id: str | None = None,
+    message: str = "",
+    event_id: int | None = None,
+    auto_wake_before_exhaustion: bool = True,
+    max_attempts: int = 2,
+    input_refs: tuple[str, ...] = (),
+) -> dict[str, Any]:
+    """Coalesce repeated decision/prerequisite refusals across turns per (goal_version, action, cause).
+
+    Counts post_fix_recurrences ONLY when the actor received prior failure feedback and submitted
+    a modified retry (different call_id and attempt_sha) that still failed for the same cause.
+    When warranted before attempts exhaust, wakes ONE existing read-only diagnostic sub-seat.
+    """
+    now = clock.now_iso()
+    def _upsert(tx: sqlite3.Connection) -> dict[str, Any]:
+        ensure_tables(tx)
+        existing = tx.execute(
+            "SELECT * FROM p0_decision_fault_tracker WHERE run_id=? AND goal_version=? AND scope=? AND action_key=? AND cause_key=?",
+            (run_id, int(goal_version), scope, action_key, cause_key),
+        ).fetchone()
+        if existing is not None and existing["status"] != "RESOLVED":
+            same_call = (existing["last_call_id"] == call_id)
+            if same_call:
+                return dict(existing)
+            is_post_fix = bool(existing["last_attempt_sha"] and existing["last_attempt_sha"] != attempt_sha)
+            new_occ = int(existing["occurrence_count"] or 0) + 1
+            new_rec = int(existing["post_fix_recurrences"] or 0) + (1 if is_post_fix else 0)
+            tx.execute(
+                """UPDATE p0_decision_fault_tracker
+                   SET occurrence_count=?, post_fix_recurrences=?, last_attempt_sha=?,
+                       last_call_id=?, last_turn_id=?, last_task_id=?, latest_message=?,
+                       latest_event_id=COALESCE(?, latest_event_id), updated_at=?
+                   WHERE tracker_id=?""",
+                (new_occ, new_rec, attempt_sha, call_id, turn_id, task_id,
+                 str(message or "")[:400], event_id, now, existing["tracker_id"]),
+            )
+            return {
+                **dict(existing),
+                "occurrence_count": new_occ,
+                "post_fix_recurrences": new_rec,
+                "last_attempt_sha": attempt_sha,
+                "last_call_id": call_id,
+            }
+        tid = "dft_" + ids.sha256_of_obj([run_id, int(goal_version), scope, action_key, cause_key])[:24]
+        if existing is not None:
+            tx.execute(
+                """UPDATE p0_decision_fault_tracker
+                   SET status='ACTIVE', occurrence_count=1, post_fix_recurrences=0,
+                       last_attempt_sha=?, last_call_id=?, last_turn_id=?, last_task_id=?,
+                       latest_message=?, first_event_id=?, latest_event_id=?,
+                       diagnostic_module_id=NULL, resolved_event_id=NULL, updated_at=?
+                   WHERE tracker_id=?""",
+                (attempt_sha, call_id, turn_id, task_id, str(message or "")[:400],
+                 event_id, event_id, now, existing["tracker_id"]),
+            )
+            tid = existing["tracker_id"]
+        else:
+            tx.execute(
+                """INSERT INTO p0_decision_fault_tracker(
+                    tracker_id, run_id, goal_version, scope, action_key, cause_key, status,
+                    occurrence_count, post_fix_recurrences, last_attempt_sha, last_call_id,
+                    last_turn_id, last_task_id, latest_message, first_event_id, latest_event_id,
+                    diagnostic_module_id, diagnostic_wake_count, resolved_event_id, created_at, updated_at
+                ) VALUES(?,?,?,?,?,?,'ACTIVE',1,0,?,?,?,?,?,?,?,NULL,0,NULL,?,?)""",
+                (tid, run_id, int(goal_version), scope, action_key, cause_key,
+                 attempt_sha, call_id, turn_id, task_id, str(message or "")[:400],
+                 event_id, event_id, now, now),
+            )
+        return {
+            "tracker_id": tid, "run_id": run_id, "goal_version": int(goal_version),
+            "scope": scope, "action_key": action_key, "cause_key": cause_key,
+            "status": "ACTIVE", "occurrence_count": 1, "post_fix_recurrences": 0,
+            "diagnostic_wake_count": 0, "diagnostic_module_id": None,
+        }
+
+    if conn.in_transaction:
+        rec = _upsert(conn)
+    else:
+        with store.transaction(conn, transaction_owner="FaultTriage", operation="record_decision_refusal", run_id=run_id) as tx:
+            rec = _upsert(tx)
+
+    # Auto-wake existing read-only diagnostic sub-seat ONCE right before attempts exhaust!
+    if (
+        auto_wake_before_exhaustion
+        and not conn.in_transaction
+        and int(rec.get("post_fix_recurrences") or 0) >= max(1, max_attempts - 1)
+        and int(rec.get("diagnostic_wake_count") or 0) == 0
+        and not rec.get("diagnostic_module_id")
+    ):
+        opened = open_diagnostic_for_help_request(
+            conn,
+            run_id,
+            reason=f"Repeated same-cause block on {action_key} ({cause_key}): {message[:200]}",
+            help_key=f"decision-block-{rec['tracker_id']}",
+            tracker_id=rec["tracker_id"],
+            input_refs=input_refs,
+            actor="gx:fault_diagnostic",
+        )
+        if opened:
+            rec["diagnostic_module_id"] = opened["module_instance_id"]
+            rec["diagnostic_wake_count"] = 1
+    return rec
+
+
+def open_diagnostic_for_help_request(
+    conn: sqlite3.Connection,
+    run_id: str,
+    *,
+    reason: str,
+    incident_id: str | None = None,
+    node_id: str | None = None,
+    capability: str | None = None,
+    input_refs: tuple[str, ...] | list[str] = (),
+    help_key: str | None = None,
+    tracker_id: str | None = None,
+    actor: str = "lead",
+    max_turns: int = DEFAULT_DIAGNOSTIC_MAX_TURNS,
+) -> dict[str, Any] | None:
+    """Open ONE bounded strictly read-only diagnostic seat for active Lead help or pre-exhaustion wake.
+
+    Reuses the exact existing read-only diagnostic seat mechanism (capabilities=[], zero job-dispatch
+    authority, explicit 0 GPU/job caps, max 3 turns). Idempotent per help_key; never stacks duplicates.
+    """
+    if conn.in_transaction:
+        raise RuntimeError("Open read-only diagnostic seat outside an active transaction")
+    from . import harness_policy, seat_routing, v62_budget, v62_catalog, v62_modules, v6_decisions
+
+    if not harness_policy.active(conn, run_id):
+        return None
+    run = conn.execute("SELECT status, budget_ref, inputs_json FROM runs WHERE run_id=?", (run_id,)).fetchone()
+    goal = conn.execute("SELECT * FROM v6_goals WHERE run_id=?", (run_id,)).fetchone()
+    if run is None or goal is None or run["status"] != "ACTIVE" or goal["status"] != "OPEN":
+        return None
+    ensure_tables(conn)
+
+    # If tied to an existing eligible incident, prefer delegating to maybe_open_triage_module
+    if incident_id:
+        inc = conn.execute("SELECT * FROM p0_fault_incidents WHERE run_id=? AND incident_id=?", (run_id, incident_id)).fetchone()
+        if inc is not None:
+            if inc["classification"] in DIAGNOSTIC_ELIGIBLE_CLASSIFICATIONS:
+                res = maybe_open_triage_module(conn, run_id, incident_id, max_turns=max_turns)
+                if res is not None:
+                    return res
+            if inc["triage_module_id"]:
+                still_open = conn.execute(
+                    "SELECT module_instance_id, scope, branch_id, receipt_json FROM v62_modules WHERE run_id=? AND module_instance_id=? AND status='OPEN'",
+                    (run_id, inc["triage_module_id"]),
+                ).fetchone()
+                if still_open:
+                    return json.loads(still_open["receipt_json"] or "{}") or {"module_instance_id": still_open["module_instance_id"], "scope": still_open["scope"]}
+
+    parent_task = conn.execute(
+        "SELECT task_id, context_ref, goal_version FROM v6_decision_tasks WHERE run_id=? AND scope='run' ORDER BY rowid DESC LIMIT 1",
+        (run_id,),
+    ).fetchone()
+    if parent_task is None:
+        return None
+    try:
+        decl = v62_catalog.resolve(conn, run_id, "ad_hoc", "1")
+    except Exception:
+        return None
+
+    # Idempotency check on help_key
+    eff_key = help_key or f"lead-help-{ids.sha256_of_obj([run_id, goal['goal_version'], incident_id, node_id, capability, reason.strip()])[:16]}"
+    open_key = f"fault-diagnostic-{eff_key}"
+    existing_mod = conn.execute(
+        "SELECT module_instance_id, scope, status, receipt_json FROM v62_modules WHERE run_id=? AND open_key=?",
+        (run_id, open_key),
+    ).fetchone()
+    if existing_mod is not None:
+        if existing_mod["receipt_json"] and existing_mod["receipt_json"] != "{}":
+            return json.loads(existing_mod["receipt_json"])
+        return {"module_instance_id": existing_mod["module_instance_id"], "scope": existing_mod["scope"], "status": existing_mod["status"]}
+
+    # Collect valid readable artifact refs
+    refs: list[str] = [r for r in (input_refs or ()) if isinstance(r, str) and r]
+    if node_id:
+        nrow = conn.execute("SELECT spec_json, result_ref FROM v6_nodes WHERE run_id=? AND node_id=?", (run_id, node_id)).fetchone()
+        if nrow:
+            spec = json.loads(nrow["spec_json"] or "{}")
+            raw_in = spec.get("inputs") or ()
+            for r in (raw_in.values() if isinstance(raw_in, Mapping) else raw_in):
+                if isinstance(r, str) and r.startswith("gxa_") and r not in refs:
+                    refs.append(r)
+    live_originals = set(json.loads(goal["materials_json"] or "[]"))
+    if not refs:
+        refs = sorted(live_originals)[:6]
+    materials = []
+    for ref in refs:
+        arow = conn.execute(
+            "SELECT artifact_ref, kind, media_type, rel_path, sha256, bytes FROM artifacts WHERE artifact_ref=? AND (run_id=? OR run_id IS NULL)",
+            (ref, run_id),
+        ).fetchone()
+        if not arow:
+            continue
+        item: dict[str, Any] = {
+            "artifact_ref": arow["artifact_ref"],
+            "kind": arow["kind"],
+            "role": arow["kind"] or "artifact",
+            "name": arow["rel_path"] or arow["artifact_ref"],
+            "media_type": arow["media_type"],
+            "sha256": arow["sha256"],
+            "bytes": arow["bytes"],
+        }
+        if ref not in live_originals:
+            pub_obs = conn.execute(
+                "SELECT event_id FROM events WHERE run_id=? AND kind='v6.observation.added' AND json_extract(payload_json,'$.artifact_ref')=? ORDER BY event_id DESC LIMIT 1",
+                (run_id, ref),
+            ).fetchone()
+            if pub_obs:
+                item["publication"] = {"observation_event": pub_obs["event_id"]}
+            else:
+                pub_node = conn.execute(
+                    "SELECT n.node_id, n.job_id, m.completion_sha256 FROM v6_nodes n JOIN p0_execution_manifests m USING(job_id) WHERE n.run_id=? AND n.result_ref=? AND n.status IN ('SUCCEEDED','REUSED') ORDER BY n.rowid DESC LIMIT 1",
+                    (run_id, ref),
+                ).fetchone()
+                if pub_node and pub_node["completion_sha256"]:
+                    item["publication"] = {"node_id": pub_node["node_id"], "job_id": pub_node["job_id"], "completion_sha256": pub_node["completion_sha256"]}
+                else:
+                    continue
+        materials.append(item)
+
+    root_state = budgets.state(conn, run["budget_ref"])
+    root_limits = root_state.get("limits") or {}
+    promises = v62_budget._branch_promises(conn, run_id)
+    room, _ = v62_budget._unallocated(conn, run_id, run["budget_ref"], {"api_calls": 1, "worker_tasks": 1})
+    free_api = int(room.get("api_calls", 0) - promises.get("api_calls", 0))
+    free_wt = int(room.get("worker_tasks", 0) - promises.get("worker_tasks", 0))
+    if free_api < 1 or free_wt < 1:
+        return None
+    turn_cap = max(1, min(int(max_turns or DEFAULT_DIAGNOSTIC_MAX_TURNS), free_api))
+    wt_cap = max(1, min(turn_cap, free_wt))
+    sub_budget: dict[str, int] = {"api_calls": turn_cap, "worker_tasks": wt_cap}
+    for zero_line in ("job_submissions", "gpu_jobs", "gpu_minutes", "cpu_seconds"):
+        if zero_line in root_limits:
+            sub_budget[zero_line] = 0
+
+    allowed_decl_tools = set(decl["tools"]) | {"gx_read_source", "gx_request_guidance"}
+    diagnostic_tools = [
+        t for t in ("gx_task_context", "gx_read_artifact", "gx_query_catalog", "gx_read_source", "gx_request_guidance", "gx_submit_module_report")
+        if t in allowed_decl_tools
+    ]
+    instance = "module_" + ids.sha256_of_obj([run_id, open_key])[:32]
+    scope = "module:" + instance
+    branch = "branch_" + ids.sha256_of_obj([run_id, instance])[:32]
+    focus = f"Read-only diagnostic help requested ({capability or node_id or incident_id or 'run'}): {str(reason)[:280]}"
+    expected_delivery = "Return a minimal read-only diagnostic report ({operation_key, root_cause, failing_handoff, recovery_artifact?}) via gx_submit_module_report."
+    grant = {
+        "input_refs": [m["artifact_ref"] for m in materials],
+        "capabilities": [],
+        "tools": diagnostic_tools,
+        "plugin": decl["plugin"],
+        "declaration_sha256": decl["declaration_sha256"],
+        "researcher": "fault_diagnostic",
+        "communication": "shared",
+        "diagnostic_readonly": True,
+        **({"fault_triage_incident_id": incident_id} if incident_id else {}),
+        **({"fault_triage_tracker_id": tracker_id} if tracker_id else {}),
+        "diagnostic_help_key": eff_key,
+        "diagnostic_max_turns": turn_cap,
+    }
+    snapshot = {
+        "module_id": "ad_hoc",
+        "module_version": "1",
+        "materials": materials,
+        "capabilities": [],
+        "method_pins": {},
+        "asset_pins": {},
+        "goal": goal["goal"],
+        "intent": {"objective": {"value": goal["goal"], "version": goal["goal_version"]}},
+        "instructions": "Read-only diagnostic seat (zero job-dispatch authority). Inspect originals/receipts and submit minimal diagnostic report.",
+        "opened_base": v6_decisions.head(conn, run_id),
+    }
+    req_sha = ids.sha256_of_obj({"help_key": eff_key, "reason": reason, "inputs": grant["input_refs"], "readonly": True})
+    try:
+        with store.transaction(conn, transaction_owner="FaultTriage", operation="open_diagnostic_help", run_id=run_id) as tx:
+            policy = v62_catalog.policy(tx, run_id)
+            open_mods = tx.execute("SELECT count(*) FROM v62_modules WHERE run_id=? AND status='OPEN'", (run_id,)).fetchone()[0]
+            if open_mods >= max(1, int(policy.get("max_parallel") or 1)):
+                return None
+            account = v62_budget.open_child(tx, run_id, instance, sub_budget, actor)
+            tx.execute(
+                """INSERT INTO v62_modules(module_instance_id,run_id,scope,branch_id,module_id,module_version,
+                goal_version,round,focus,expected_delivery,status,parent_task_id,parent_context_ref,open_key,
+                request_sha256,receipt_json,grant_json,budget_ref,budget_json,snapshot_json,wake_json)
+                VALUES(?,?,?,?,?,?,?,?,?,?,'OPEN',?,?,?,?,?,?,?,?,?,?)""",
+                (
+                    instance, run_id, scope, branch, "ad_hoc", "1", parent_task["goal_version"], 1,
+                    focus, expected_delivery, parent_task["task_id"], parent_task["context_ref"],
+                    open_key, req_sha, "{}", store._j(grant), account, store._j(sub_budget),
+                    store._j(snapshot), "[]",
+                ),
+            )
+            seat_routing.resolve_and_persist_scope_seat(
+                tx, run_id, scope, module_id="ad_hoc", capabilities=[], capability_cards=[],
+                tools=diagnostic_tools, requested_seat_category="science_analysis",
+            )
+            mod_row = tx.execute("SELECT * FROM v62_modules WHERE module_instance_id=?", (instance,)).fetchone()
+            task = v62_modules._new_task(tx, mod_row)
+            receipt = {
+                "module_instance_id": instance,
+                "scope": scope,
+                "branch_id": branch,
+                "help_key": eff_key,
+                "incident_id": incident_id,
+                "tracker_id": tracker_id,
+                "readonly_diagnostic": True,
+                "capabilities": [],
+                "tools": diagnostic_tools,
+                "sub_budget": sub_budget,
+                "task_id": task["task_id"],
+                "budget_ref": account,
+            }
+            tx.execute("UPDATE v62_modules SET receipt_json=? WHERE module_instance_id=?", (store._j(receipt), instance))
+            if tracker_id:
+                tx.execute(
+                    "UPDATE p0_decision_fault_tracker SET status='DIAGNOSING', diagnostic_module_id=?, "
+                    "diagnostic_wake_count=diagnostic_wake_count+1, updated_at=? WHERE tracker_id=?",
+                    (instance, clock.now_iso(), tracker_id),
+                )
+            if incident_id:
+                tx.execute(
+                    "UPDATE p0_fault_incidents SET status='DIAGNOSING', triage_module_id=?, "
+                    "diagnostic_wake_count=diagnostic_wake_count+1, updated_at=? WHERE incident_id=?",
+                    (instance, clock.now_iso(), incident_id),
+                )
+            store.append_event(
+                tx, kind=EVENT_TRIAGE_OPENED, actor=actor, run_id=run_id,
+                subject_kind="diagnostic_help", subject_id=eff_key, payload=receipt,
+            )
+            return receipt
+    except (BudgetExceeded, GxError, sqlite3.Error):
+        return None
+
+
+def resolve_incidents_on_success(
+    conn: sqlite3.Connection,
+    run_id: str,
+    *,
+    capability: str | None = None,
+    action_keys: tuple[str, ...] | list[str] = (),
+    node_id: str | None = None,
+    job_id: str | None = None,
+    event_id: int | None = None,
+) -> dict[str, Any]:
+    """When the original operation succeeds, auto-close any orphaned diagnostic seat and move
+    ordinary technical alerts into history (NEVER hiding or altering substantive counterevidence)."""
+    from . import v62_modules
+    now = clock.now_iso()
+    closed_modules: list[str] = []
+    resolved_incidents: list[str] = []
+    resolved_trackers: list[str] = []
+
+    def _run(tx: sqlite3.Connection) -> None:
+        if capability and _has_table(tx, "p0_fault_incidents"):
+            rows = tx.execute(
+                "SELECT incident_id, triage_module_id FROM p0_fault_incidents "
+                "WHERE run_id=? AND capability_id=? AND status NOT IN ('RESOLVED', 'RECOVERED')",
+                (run_id, capability),
+            ).fetchall()
+            for r in rows:
+                resolved_incidents.append(r["incident_id"])
+                tx.execute(
+                    "UPDATE p0_fault_incidents SET status='RESOLVED', "
+                    "recovered_node_id=COALESCE(?, recovered_node_id), "
+                    "recovered_job_id=COALESCE(?, recovered_job_id), "
+                    "recovered_status='SUCCEEDED', updated_at=? WHERE incident_id=?",
+                    (node_id, job_id, now, r["incident_id"]),
+                )
+                tmod = r["triage_module_id"]
+                if tmod and _has_table(tx, "v62_modules"):
+                    mrow = tx.execute("SELECT * FROM v62_modules WHERE run_id=? AND module_instance_id=? AND status='OPEN'", (run_id, tmod)).fetchone()
+                    if mrow is not None:
+                        try:
+                            g = json.loads(mrow["grant_json"] or "{}")
+                        except ValueError:
+                            g = {}
+                        if g.get("diagnostic_readonly"):
+                            if v62_modules._end(tx, mrow, "CANCELLED", "Original operation succeeded; diagnostic sub-seat auto-closed"):
+                                closed_modules.append(tmod)
+        keys = list(dict.fromkeys([*(action_keys or ()), *([capability] if capability else [])]))
+        if keys and _has_table(tx, "p0_decision_fault_tracker"):
+            rows = tx.execute(
+                "SELECT tracker_id, diagnostic_module_id FROM p0_decision_fault_tracker "
+                "WHERE run_id=? AND status != 'RESOLVED' AND action_key IN (SELECT value FROM json_each(?))",
+                (run_id, ids.canonical_json(keys)),
+            ).fetchall()
+            for r in rows:
+                resolved_trackers.append(r["tracker_id"])
+                tx.execute(
+                    "UPDATE p0_decision_fault_tracker SET status='RESOLVED', resolved_event_id=?, updated_at=? WHERE tracker_id=?",
+                    (event_id, now, r["tracker_id"]),
+                )
+                tmod = r["diagnostic_module_id"]
+                if tmod and tmod not in closed_modules and _has_table(tx, "v62_modules"):
+                    mrow = tx.execute("SELECT * FROM v62_modules WHERE run_id=? AND module_instance_id=? AND status='OPEN'", (run_id, tmod)).fetchone()
+                    if mrow is not None:
+                        try:
+                            g = json.loads(mrow["grant_json"] or "{}")
+                        except ValueError:
+                            g = {}
+                        if g.get("diagnostic_readonly"):
+                            if v62_modules._end(tx, mrow, "CANCELLED", "Original operation succeeded; diagnostic sub-seat auto-closed"):
+                                closed_modules.append(tmod)
+
+    if conn.in_transaction:
+        _run(conn)
+    else:
+        with store.transaction(conn, transaction_owner="FaultTriage", operation="resolve_on_success", run_id=run_id) as tx:
+            _run(tx)
+    return {
+        "resolved_incidents": resolved_incidents,
+        "resolved_trackers": resolved_trackers,
+        "auto_closed_diagnostic_modules": closed_modules,
+    }
 
 
 def triage_context_for_module(conn: sqlite3.Connection, run_id: str, grant: Mapping[str, Any]) -> dict[str, Any] | None:
     """Return structured diagnostic brief context ONLY for on-demand diagnostic sub-seat modules."""
     inc_id = grant.get("fault_triage_incident_id")
-    if not inc_id or not _has_table(conn, "p0_fault_incidents"):
+    readonly = bool(grant.get("diagnostic_readonly"))
+    if not inc_id and not readonly:
+        return None
+    if not inc_id and readonly:
+        return {
+            "incident_id": None,
+            "tracker_id": grant.get("fault_triage_tracker_id"),
+            "help_key": grant.get("diagnostic_help_key"),
+            "readonly_diagnostic": True,
+            "do_not_rerun_upstream_generation": True,
+            "max_turns": int(grant.get("diagnostic_max_turns") or DEFAULT_DIAGNOSTIC_MAX_TURNS),
+            "minimal_report_fields": {
+                "required": ["operation_key", "root_cause", "failing_handoff"],
+                "optional": ["recovery_artifact", "notes"],
+                "note": "Outer report fields and authentic source receipts are auto-assembled by GX from your read receipts.",
+            },
+            "exit_condition": (
+                "Read-only diagnosis only (zero job-dispatch authority). Submit minimal report with "
+                "root_cause (or 'unknown'), failing_handoff, and optional recovery_artifact."
+            ),
+        }
+    if not _has_table(conn, "p0_fault_incidents"):
         return None
     row = conn.execute(
         "SELECT * FROM p0_fault_incidents WHERE run_id=? AND incident_id=?", (run_id, inc_id)

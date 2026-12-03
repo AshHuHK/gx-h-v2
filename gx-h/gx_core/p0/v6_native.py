@@ -248,6 +248,24 @@ def _research_decision_tool(spec, brief):
         from . import v6_routes
         body = v6_routes.with_operations(body, reinterpretation=brief.get("harness_policy") == harness_policy.VERSION)
     fields["decision"] = harness_policy.inferable_fields(body)
+    if brief.get("scope") == "run":
+        props = fields["decision"].get("properties")
+        if isinstance(props, dict) and "request_diagnostic_help" not in props:
+            props["request_diagnostic_help"] = {
+                "type": "object",
+                "required": ["reason"],
+                "properties": {
+                    "reason": {"type": "string", "minLength": 1},
+                    "incident_id": {"type": "string"},
+                    "node_id": {"type": "string"},
+                    "capability": {"type": "string"},
+                    "input_refs": {"type": "array", "items": {"type": "string"}},
+                },
+                "description": (
+                    "Optional active help request: opens ONE bounded strictly read-only diagnostic "
+                    "sub-seat (zero job-dispatch authority) to inspect originals and receipts."
+                ),
+            }
     return projected
 
 
@@ -891,6 +909,26 @@ def _call(roots, p, original=None):
             record_call(roots.conn, p)
             roots.conn.execute("INSERT INTO p0_root_calls VALUES(?,?,?,?,?)",
                                (thread, call_id, turn, request_sha, ids.canonical_json(answer)))
+        # Post-commit (outside SQLite write tx!): if Lead actively requested read-only diagnostic help, open it once!
+        if tool == DECIDE and isinstance(answer, dict) and answer.get("task_status") == "ACCEPTED":
+            help_req = getattr(prepared, "diagnostic_help_request", None) if not isinstance(prepared, dict) else None
+            if isinstance(help_req, dict):
+                try:
+                    from . import fault_triage
+                    diag_receipt = fault_triage.open_diagnostic_for_help_request(
+                        roots.conn,
+                        roots.run_id,
+                        reason=str(help_req["reason"]),
+                        incident_id=help_req.get("incident_id"),
+                        node_id=help_req.get("node_id"),
+                        capability=help_req.get("capability"),
+                        input_refs=tuple(help_req.get("input_refs") or ()),
+                        actor=thread,
+                    )
+                    if diag_receipt:
+                        answer["diagnostic_help"] = diag_receipt
+                except Exception:
+                    pass
         # Post-commit (outside SQLite write tx!): mint distinct per-node RSI exposures for admitted sibling nodes!
         if tool == DECIDE and isinstance(answer, dict) and answer.get("task_status") == "ACCEPTED":
             try:
@@ -1058,3 +1096,46 @@ def remember_refusal(roots, params, request_sha, error, *, publish=False, confli
             # Keep the original refusal replayable once this brief loses its lease.
             from . import v6_decisions
             v6_decisions.reconsider_module_conflict(roots.conn, conflicted_lead, error)
+    # Coalesce decision-level refusal feedback across turns & auto-wake read-only diagnostic seat
+    # once right before attempts exhaust (strictly outside the write transaction).
+    if publish and not roots.conn.in_transaction and isinstance(error, SchemaInvalid):
+        try:
+            from . import fault_triage
+            r_row = roots._binding(thread)
+            t_row = (
+                roots.conn.execute(
+                    "SELECT goal_version, scope, task_id FROM v6_decision_tasks WHERE task_id=?",
+                    (r_row["task_id"],),
+                ).fetchone()
+                if r_row is not None else None
+            )
+            if t_row is not None:
+                d_args = (params.get("arguments") or {}).get("decision") or {}
+                d_ops = d_args.get("ops") if isinstance(d_args, dict) else None
+                act_cap = error.details.get("capability")
+                if not act_cap and isinstance(d_ops, list) and d_ops and isinstance(d_ops[0], dict):
+                    act_cap = d_ops[0].get("capability") or d_ops[0].get("op")
+                action_key = f"add_node:{act_cap}" if act_cap and "@" in str(act_cap) else str(act_cap or params.get("tool") or "decision")
+                cause_key = str(error.details.get("reason") or error.code)
+                # Do not auto-wake on single-shot known-conversion prerequisite misses unless a real
+                # repeated post-fix recurrence occurs before exhaustion; keep prerequisite_blocked / repeated blocks coalesced.
+                auto_wake = cause_key not in ("endpoint_use_unspecified", "endpoint_ambiguous", "selection_required", "branch_selection_required")
+                tracker_res = fault_triage.record_decision_refusal(
+                    roots.conn,
+                    roots.run_id,
+                    goal_version=int(t_row["goal_version"] or 1),
+                    scope=str(t_row["scope"] or "run"),
+                    action_key=action_key,
+                    cause_key=cause_key,
+                    attempt_sha=request_sha,
+                    call_id=call_id,
+                    turn_id=turn,
+                    task_id=t_row["task_id"],
+                    message=error.message,
+                    auto_wake_before_exhaustion=auto_wake,
+                    max_attempts=2,
+                )
+                if tracker_res.get("diagnostic_module_id"):
+                    error.details["diagnostic_module_id"] = tracker_res["diagnostic_module_id"]
+        except Exception:
+            pass

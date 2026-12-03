@@ -1729,6 +1729,10 @@ class Roots:
                     "allowed_parameters",
                     "parameter_defaults",
                     "allowed_events",
+                    "missing_roles",
+                    "conflicting_fields",
+                    "diagnostic_module_id",
+                    "open_module_ids",
                 )
                 out.update(code=exc.code, **{key: exc.details[key] for key in forward_keys if key in exc.details})
                 if (out.get("reason") in ("uncited_own_reviews", "field_spelling_error", "prerequisite_missing", "prerequisite_blocked", "unexpected_inputs", "invalid_parameter")

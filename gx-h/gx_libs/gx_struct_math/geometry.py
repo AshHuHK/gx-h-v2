@@ -20,7 +20,12 @@ from .parser import (
     ResidueRecord,
     StructConnRecord,
 )
-from .residue_resolver import TargetChainMap, normalize_ins_code, resolve_hotspots_on_chain
+from .residue_resolver import (
+    TargetChainMap,
+    normalize_ins_code,
+    resolve_hotspots_on_chain,
+    resolve_hotspots_on_structure,
+)
 
 
 def _dist(a: Vec3, b: Vec3) -> float:
@@ -539,36 +544,53 @@ def check_clashes_and_hotspots(
 
     backbone_clash_status = "FAIL" if intra_backbone_only else "PASS"
 
-    # 2) Cross-interface severe clashes (< clash_cutoff_angstrom)
+    # 2) Cross-interface severe clashes (< clash_cutoff_angstrom) across ligand & receptor chain(s)
     cross_clashes: list[dict[str, Any]] = []
     clashing_receptor_auth_seqs: set[int] = set()
     clashing_receptor_label_seqs: set[int] = set()
     rec = struct.chain(receptor_chain_id) if receptor_chain_id else None
 
-    if rec is not None:
+    # Pre-resolve hotspots across single- or multi-chain receptor(s) via unified residue resolver
+    resolved_items: list[dict[str, Any]] = []
+    resolution_strategy = "none"
+    involved_receptor_chains: list[ChainRecord] = [rec] if rec is not None else []
+    if hotspots and (rec is not None or any(isinstance(h, Mapping) and h.get("chain") for h in hotspots)):
+        resolved_items, resolution_strategy, involved_receptor_chains = resolve_hotspots_on_structure(
+            struct,
+            receptor_chain_id,
+            hotspots,
+            ligand_chain_id=ligand_chain_id,
+            target_spec=target_spec,
+            reference_structure=reference_structure,
+            crosswalk=crosswalk,
+            target_chain_map=target_chain_map,
+        )
+
+    if involved_receptor_chains:
         lig_all_heavy: list[tuple[ResidueRecord, AtomRecord]] = [
             (r, a) for r in lig.residues for a in r.heavy_atoms(include_backbone=True, include_sidechain=True)
         ]
-        for rr in rec.residues:
-            r_heavy = rr.heavy_atoms(include_backbone=True, include_sidechain=True)
-            for ra in r_heavy:
-                for lr, la in lig_all_heavy:
-                    d = _dist(ra.coord, la.coord)
-                    if d < clash_cutoff_angstrom:
-                        cross_clashes.append({
-                            "receptor_chain": rr.auth_asym_id,
-                            "receptor_auth_seq_id": rr.auth_seq_id,
-                            "receptor_label_seq_id": rr.label_seq_id,
-                            "receptor_comp_id": rr.comp_id,
-                            "receptor_atom": ra.atom_name,
-                            "ligand_chain": lr.auth_asym_id,
-                            "ligand_auth_seq_id": lr.auth_seq_id,
-                            "ligand_comp_id": lr.comp_id,
-                            "ligand_atom": la.atom_name,
-                            "distance_angstrom": round(d, 4),
-                        })
-                        clashing_receptor_auth_seqs.add(rr.auth_seq_id)
-                        clashing_receptor_label_seqs.add(rr.label_seq_id)
+        for rec_ch in involved_receptor_chains:
+            for rr in rec_ch.residues:
+                r_heavy = rr.heavy_atoms(include_backbone=True, include_sidechain=True)
+                for ra in r_heavy:
+                    for lr, la in lig_all_heavy:
+                        d = _dist(ra.coord, la.coord)
+                        if d < clash_cutoff_angstrom:
+                            cross_clashes.append({
+                                "receptor_chain": rr.auth_asym_id,
+                                "receptor_auth_seq_id": rr.auth_seq_id,
+                                "receptor_label_seq_id": rr.label_seq_id,
+                                "receptor_comp_id": rr.comp_id,
+                                "receptor_atom": ra.atom_name,
+                                "ligand_chain": lr.auth_asym_id,
+                                "ligand_auth_seq_id": lr.auth_seq_id,
+                                "ligand_comp_id": lr.comp_id,
+                                "ligand_atom": la.atom_name,
+                                "distance_angstrom": round(d, 4),
+                            })
+                            clashing_receptor_auth_seqs.add(rr.auth_seq_id)
+                            clashing_receptor_label_seqs.add(rr.label_seq_id)
 
     # 3) Clash-filtered hotspot hits (< 4.0 A AND NOT clashing < 2.0 A) via unified residue resolver
     hotspot_details: list[dict[str, Any]] = []
@@ -576,29 +598,27 @@ def check_clashes_and_hotspots(
     effective_hits = 0
     clashing_hotspots: list[dict[str, Any]] = []
     unresolved_hotspots: list[dict[str, Any]] = []
-    resolution_strategy = "none"
+    counted_physical_keys: set[tuple[str, int]] = set()
 
-    if rec is not None and hotspots:
-        resolved_items, resolution_strategy = resolve_hotspots_on_chain(
-            rec,
-            hotspots,
-            target_spec=target_spec,
-            reference_structure=reference_structure,
-            crosswalk=crosswalk,
-            target_chain_map=target_chain_map,
-        )
+    if resolved_items:
         lig_heavy = [a for r in lig.residues for a in r.heavy_atoms(include_backbone=True, include_sidechain=True)]
 
         for item in resolved_items:
+            hs_chain = item.get("declared_chain")
+            hs_scheme = item.get("declared_scheme")
             hs_num_i = item["declared_number"]
             hs_ins = item["declared_ins_code"]
             expected_res = item["expected_residue"]
             rr = item["observed_residue"]
             res_status = item["status"]
             res_note = item["note"]
+            dup_phys = bool(item.get("duplicate_of_physical_residue"))
+            phys_key = item.get("physical_residue_key")
 
             if res_status != "RESOLVED" or rr is None:
                 entry = {
+                    "declared_chain": hs_chain,
+                    "declared_scheme": hs_scheme,
                     "declared_number": hs_num_i,
                     "declared_ins_code": hs_ins or None,
                     "expected_residue": expected_res or None,
@@ -609,6 +629,8 @@ def check_clashes_and_hotspots(
                     "raw_hit": False,
                     "severe_clash": False,
                     "effective_hit": False,
+                    "duplicate_of_physical_residue": False,
+                    "counted_for_hits": False,
                 }
                 hotspot_details.append(entry)
                 unresolved_hotspots.append(entry)
@@ -630,13 +652,24 @@ def check_clashes_and_hotspots(
             raw_hit = (min_d < hotspot_contact_cutoff_angstrom)
             # Strict decoupling: a hotspot with severe interpenetration (< 2.0 A) MUST NOT count as a valid hotspot hit
             eff_hit = bool(raw_hit and not has_severe_clash and has_valid_non_clashing_contact)
-            if raw_hit:
-                raw_hits += 1
-            if eff_hit:
-                effective_hits += 1
+            count_this = bool(item.get("counted_for_hits", not dup_phys))
+            if phys_key is not None:
+                if phys_key in counted_physical_keys:
+                    count_this = False
+                    dup_phys = True
+                elif count_this:
+                    counted_physical_keys.add(phys_key)
+            if count_this:
+                if raw_hit:
+                    raw_hits += 1
+                if eff_hit:
+                    effective_hits += 1
             entry = {
+                "declared_chain": hs_chain,
+                "declared_scheme": hs_scheme,
                 "declared_number": hs_num_i,
                 "declared_ins_code": hs_ins or None,
+                "resolved_chain": rr.auth_asym_id,
                 "resolved_auth_seq_id": rr.auth_seq_id,
                 "resolved_ins_code": normalize_ins_code(rr.ins_code) or None,
                 "resolved_label_seq_id": rr.label_seq_id,
@@ -649,14 +682,16 @@ def check_clashes_and_hotspots(
                 "raw_hit": raw_hit,
                 "severe_clash": has_severe_clash,
                 "effective_hit": eff_hit,
+                "duplicate_of_physical_residue": dup_phys,
+                "counted_for_hits": count_this,
             }
             hotspot_details.append(entry)
-            if has_severe_clash:
+            if has_severe_clash and count_this:
                 clashing_hotspots.append(entry)
 
     unresolved_count = len(unresolved_hotspots)
     hotspot_verdict: str
-    if not hotspots or rec is None:
+    if not hotspots or not involved_receptor_chains:
         hotspot_verdict = "UNASSESSED"
     elif min_hotspot_hits is None:
         hotspot_verdict = (

@@ -49,6 +49,52 @@ def normalize_ins_code(val: Any) -> str:
     return "" if s in ("", ".", "?") else s
 
 
+def parse_residue_token(raw_num: Any, explicit_ins: Any = None) -> tuple[int, str] | None:
+    """Parse an integer or string residue locator (e.g. -1, '52', '52A') + optional insertion code."""
+    if raw_num is None or isinstance(raw_num, bool):
+        return None
+    ins = normalize_ins_code(explicit_ins)
+    if isinstance(raw_num, int):
+        return raw_num, ins
+    s = str(raw_num).strip()
+    if not s:
+        return None
+    try:
+        return int(s), ins
+    except ValueError:
+        pass
+    # Handle forms like "52A", "-1B", "100a"
+    i = 0
+    if s[0] in ("+", "-"):
+        i = 1
+    while i < len(s) and s[i].isdigit():
+        i += 1
+    if i == 0 or (i == 1 and s[0] in ("+", "-")):
+        return None
+    num_part = s[:i]
+    ins_part = normalize_ins_code(s[i:])
+    if ins and ins_part and ins != ins_part:
+        return None
+    return int(num_part), (ins or ins_part)
+
+
+def _normalize_scheme(raw: Any, default: str = "author") -> str:
+    if raw is None:
+        return default
+    s = str(raw).strip().lower()
+    if not s:
+        return default
+    if s in ("auth", "author", "pdb", "pdb_author"):
+        return "author"
+    if s in ("label", "label_seq", "seq", "sequence", "mmcif_label"):
+        return "label"
+    if s in ("uniprot", "uniprot_canonical", "sp"):
+        return "uniprot"
+    if s in ("imgt", "imgt_unique"):
+        return "imgt"
+    return s
+
+
 def comp_to_one_letter(comp_id: str | None) -> str:
     if not comp_id:
         return "X"
@@ -108,6 +154,8 @@ class TargetChainMap:
     has_author_numbers: bool = True
     has_chemical_identities: bool = True
     source: str = "target_spec"
+    scheme_maps: dict[str, dict[tuple[int, str], list[TargetResidue]]] = field(default_factory=dict)
+    ambiguous_scheme_keys: dict[str, set[tuple[int, str]]] = field(default_factory=dict)
     _by_auth_ins: dict[tuple[int, str], TargetResidue] = field(default_factory=dict, repr=False)
     _by_label: dict[int, TargetResidue] = field(default_factory=dict, repr=False)
 
@@ -132,8 +180,11 @@ class TargetChainMap:
     def resolve_spec_residue(self, ref: Mapping[str, Any]) -> tuple[TargetResidue | None, str]:
         """Resolve a hotspot/forbidden spec entry to a canonical `TargetResidue`.
 
+        Supports `author`, `label`, `uniprot`, `imgt`, and explicit scheme mappings without
+        ever silently falling back from an unmapped/ambiguous `uniprot`/`imgt` locator to author numbers.
+
         Returns `(residue_or_None, status)` where status is one of:
-        `RESOLVED`, `UNRESOLVED_MISSING`, `UNRESOLVED_CONFLICT`, `UNRESOLVED_INVALID`.
+        `RESOLVED`, `UNRESOLVED_MISSING`, `UNRESOLVED_CONFLICT`, `UNRESOLVED_AMBIGUOUS`, `UNRESOLVED_INVALID`.
         """
         raw_num = ref.get("number")
         if raw_num is None:
@@ -142,21 +193,25 @@ class TargetChainMap:
             raw_num = ref.get("residue_number")
         if raw_num is None and ref.get("label_seq_id") is not None:
             raw_num = ref.get("label_seq_id")
-        if raw_num is None or isinstance(raw_num, bool):
+        parsed_tok = parse_residue_token(raw_num, ref.get("ins_code") or ref.get("insertion_code"))
+        if parsed_tok is None:
             return None, "UNRESOLVED_INVALID"
-        try:
-            num = int(raw_num)
-        except (TypeError, ValueError):
-            return None, "UNRESOLVED_INVALID"
+        num, ins = parsed_tok
 
-        scheme = str(ref.get("scheme") or ("label" if ("label_seq_id" in ref and "number" not in ref and "auth_seq_id" not in ref) else "author")).strip().lower()
-        ins = normalize_ins_code(ref.get("ins_code") or ref.get("insertion_code"))
+        default_scheme = (
+            "label"
+            if ("label_seq_id" in ref and "number" not in ref and "auth_seq_id" not in ref and "scheme" not in ref)
+            else "author"
+        )
+        scheme = _normalize_scheme(ref.get("scheme"), default=default_scheme)
         expected = str(ref.get("expected_residue") or ref.get("comp_id") or ref.get("residue") or "").strip().upper()
 
         hit: TargetResidue | None = None
         if scheme == "label":
             hit = self.by_label(num)
-        else:
+            if hit is not None and ins and hit.ins_code and hit.ins_code != ins:
+                return None, "UNRESOLVED_MISSING"
+        elif scheme == "author":
             hit = self.by_auth(num, ins)
             # If caller did not specify ins_code and exact ("", num) missed, do NOT guess across multiple ins_codes
             if hit is None and not ins:
@@ -165,6 +220,26 @@ class TargetChainMap:
                     hit = candidates[0]
                 elif len(candidates) > 1:
                     return None, "UNRESOLVED_AMBIGUOUS"
+        else:
+            # Named external/domain numbering scheme (e.g. uniprot, imgt): NEVER silently fall back to author numbering!
+            amb_keys = self.ambiguous_scheme_keys.get(scheme) or set()
+            if (num, ins) in amb_keys or (not ins and any(k[0] == num for k in amb_keys)):
+                return None, "UNRESOLVED_AMBIGUOUS"
+            smap = self.scheme_maps.get(scheme)
+            if not smap:
+                return None, "UNRESOLVED_MISSING"
+            matched = list(smap.get((num, ins)) or ())
+            if not matched and not ins:
+                for (k_num, _k_ins), res_list in smap.items():
+                    if k_num == num:
+                        matched.extend(res_list)
+            # Deduplicate by physical residue index on this chain
+            uniq_by_idx: dict[int, TargetResidue] = {r.index: r for r in matched}
+            if not uniq_by_idx:
+                return None, "UNRESOLVED_MISSING"
+            if len(uniq_by_idx) > 1:
+                return None, "UNRESOLVED_AMBIGUOUS"
+            hit = next(iter(uniq_by_idx.values()))
 
         if hit is None:
             return None, "UNRESOLVED_MISSING"
@@ -197,12 +272,76 @@ class ChainAlignmentResult:
         )
 
 
+def _iter_explicit_map_pairs(raw_map: Any) -> list[tuple[tuple[int, str], list[tuple[int, str]], str, bool]]:
+    """Parse preprocessor `explicit_map` (list of `{from, to}` dicts OR `{from: to}` mapping).
+
+    Returns list of `((from_num, from_ins), [(to_num, to_ins), ...], comp_id, explicit_ambiguous)`.
+    """
+    parsed: list[tuple[tuple[int, str], list[tuple[int, str]], str, bool]] = []
+    if isinstance(raw_map, list):
+        for row in raw_map:
+            if not isinstance(row, Mapping):
+                continue
+            f_tok = parse_residue_token(
+                row.get("from", row.get("src", row.get("source"))),
+                row.get("from_ins_code") or row.get("src_ins_code"),
+            )
+            if f_tok is None:
+                continue
+            amb = bool(row.get("ambiguous"))
+            comp = str(row.get("comp_id") or row.get("residue") or row.get("expected_residue") or "").strip().upper()
+            raw_to = row.get("to", row.get("dst", row.get("target")))
+            to_ins = row.get("to_ins_code") or row.get("dst_ins_code") or row.get("ins_code") or row.get("insertion_code")
+            to_toks: list[tuple[int, str]] = []
+            if isinstance(raw_to, list):
+                for item in raw_to:
+                    t_tok = parse_residue_token(item, to_ins)
+                    if t_tok is not None:
+                        to_toks.append(t_tok)
+                if len(to_toks) > 1:
+                    amb = True
+            else:
+                t_tok = parse_residue_token(raw_to, to_ins)
+                if t_tok is not None:
+                    to_toks.append(t_tok)
+            if to_toks or amb:
+                parsed.append((f_tok, to_toks, comp, amb))
+    elif isinstance(raw_map, Mapping):
+        for k, v in raw_map.items():
+            f_tok = parse_residue_token(k)
+            if f_tok is None:
+                continue
+            to_toks = []
+            amb = False
+            if isinstance(v, list):
+                for item in v:
+                    t_tok = parse_residue_token(item)
+                    if t_tok is not None:
+                        to_toks.append(t_tok)
+                if len(to_toks) > 1:
+                    amb = True
+            else:
+                t_tok = parse_residue_token(v)
+                if t_tok is not None:
+                    to_toks.append(t_tok)
+            if to_toks or amb:
+                parsed.append((f_tok, to_toks, "", amb))
+    return parsed
+
+
 def _extract_numbering_residues(
     chain_id: str,
     numbering: Sequence[Mapping[str, Any]],
     sequence: str,
 ) -> list[TargetResidue]:
-    """Expand `target_spec["numbering"]` entries for `chain_id` into ordered `TargetResidue`s."""
+    """Expand `target_spec["numbering"]` entries for `chain_id` into ordered `TargetResidue`s.
+
+    Supports:
+      1. Explicit per-residue crosswalk lists (`residues` / `crosswalk`).
+      2. Preprocessor non-uniform `explicit_map` (`[{"from": ..., "to": ...}]` or `{from: to}`)
+         in BOTH directions (`label -> author` and `author -> label`), preserving insertion codes and gaps.
+      3. Uniform / piecewise `offset` + `valid_over` segments in BOTH directions.
+    """
     chain_entries = [
         e for e in (numbering or ())
         if isinstance(e, Mapping) and str(e.get("chain") or "").strip() == chain_id
@@ -225,9 +364,11 @@ def _extract_numbering_residues(
                 lnum = row.get("label_seq_id", row.get("label_number", row.get("label")))
                 if anum is None and lnum is None:
                     continue
-                auth_i = int(anum) if anum is not None else int(lnum)
+                a_tok = parse_residue_token(anum if anum is not None else lnum, row.get("ins_code") or row.get("insertion_code"))
+                if a_tok is None:
+                    continue
+                auth_i, ins = a_tok
                 label_i = int(lnum) if lnum is not None else None
-                ins = normalize_ins_code(row.get("ins_code") or row.get("insertion_code"))
                 comp = str(row.get("comp_id") or row.get("residue") or row.get("expected_residue") or "").strip().upper()
                 aa1 = comp_to_one_letter(comp)
                 if aa1 == "X" and label_i is not None and 1 <= label_i <= len(sequence):
@@ -251,13 +392,32 @@ def _extract_numbering_residues(
     if out:
         return out
 
-    # 2) Segment / offset rules (`from_scheme="label"`, `to_scheme="author"`, `valid_over`)
-    label_offset_pairs: list[tuple[int, int]] = []
+    # 2) Preprocessor non-uniform `explicit_map` (label <-> author) AND segment/offset rules
+    # Store tuples `(label_seq_id, auth_seq_id, ins_code, explicit_comp)`
+    label_auth_rows: list[tuple[int, int, str, str]] = []
     for entry in chain_entries:
-        from_s = str(entry.get("from_scheme") or "label").strip().lower()
-        to_s = str(entry.get("to_scheme") or "author").strip().lower()
+        from_s = _normalize_scheme(entry.get("from_scheme"), default="label")
+        to_s = _normalize_scheme(entry.get("to_scheme"), default="author")
         if not ((from_s == "label" and to_s == "author") or (from_s == "author" and to_s == "label")):
             continue
+
+        raw_emap = entry.get("explicit_map")
+        if raw_emap:
+            for (f_num, f_ins), to_toks, comp, _amb in _iter_explicit_map_pairs(raw_emap):
+                if len(to_toks) != 1:
+                    continue
+                t_num, t_ins = to_toks[0]
+                if from_s == "label" and to_s == "author":
+                    l_i, a_i, ins = f_num, t_num, t_ins
+                else:
+                    a_i, ins, l_i = f_num, f_ins, t_num
+                if (a_i, ins) in seen_auth or l_i in seen_labels:
+                    continue
+                seen_auth.add((a_i, ins))
+                seen_labels.add(l_i)
+                label_auth_rows.append((l_i, a_i, ins, comp))
+            continue
+
         base_offset = entry.get("offset")
         segs = entry.get("valid_over") or entry.get("segments")
         if isinstance(segs, list) and segs:
@@ -271,56 +431,184 @@ def _extract_numbering_residues(
                 seg_off = seg.get("offset", base_offset)
                 if seg_off is None and seg.get("author_start") is not None:
                     seg_off = int(seg["author_start"]) - int(st)
-                off_i = int(seg_off or 0)
+                if seg_off is None:
+                    continue
+                off_i = int(seg_off)
                 if from_s == "author" and to_s == "label":
-                    off_i = -off_i
+                    # `to = from + offset` -> label = author + off_i
                     for a_i in range(int(st), int(en) + 1):
-                        l_i = a_i - off_i
-                        if l_i not in seen_labels:
+                        l_i = a_i + off_i
+                        if l_i not in seen_labels and (a_i, "") not in seen_auth:
                             seen_labels.add(l_i)
-                            label_offset_pairs.append((l_i, a_i))
+                            seen_auth.add((a_i, ""))
+                            label_auth_rows.append((l_i, a_i, "", ""))
                 else:
                     for l_i in range(int(st), int(en) + 1):
-                        if l_i not in seen_labels:
+                        a_i = l_i + off_i
+                        if l_i not in seen_labels and (a_i, "") not in seen_auth:
                             seen_labels.add(l_i)
-                            label_offset_pairs.append((l_i, l_i + off_i))
+                            seen_auth.add((a_i, ""))
+                            label_auth_rows.append((l_i, a_i, "", ""))
         elif base_offset is not None and sequence:
             off_i = int(base_offset)
             if from_s == "author" and to_s == "label":
+                # `label = author + offset` => `author = label - offset`
                 off_i = -off_i
             for l_i in range(1, len(sequence) + 1):
-                if l_i not in seen_labels:
+                a_i = l_i + off_i
+                if l_i not in seen_labels and (a_i, "") not in seen_auth:
                     seen_labels.add(l_i)
-                    label_offset_pairs.append((l_i, l_i + off_i))
+                    seen_auth.add((a_i, ""))
+                    label_auth_rows.append((l_i, a_i, "", ""))
 
-    if not label_offset_pairs:
+    if not label_auth_rows:
         return []
 
-    label_offset_pairs.sort(key=lambda pair: pair[0])
+    label_auth_rows.sort(key=lambda row: row[0])
     # Distinguish observed-only sequence (`len(seq) == len(pairs)`) vs full-length sequence indexed by label_seq_id
-    seq_matches_count = bool(sequence) and len(sequence) == len(label_offset_pairs)
-    max_lbl = label_offset_pairs[-1][0]
+    seq_matches_count = bool(sequence) and len(sequence) == len(label_auth_rows)
+    max_lbl = label_auth_rows[-1][0]
     seq_covers_labels = bool(sequence) and len(sequence) >= max_lbl
 
-    for idx, (l_i, a_i) in enumerate(label_offset_pairs):
-        if seq_matches_count:
-            aa1 = sequence[idx]
-        elif seq_covers_labels and l_i >= 1:
-            aa1 = sequence[l_i - 1]
-        else:
-            aa1 = "X"
-        comp = _AA1_TO_3.get(aa1, "")
+    for idx, (l_i, a_i, ins, explicit_comp) in enumerate(label_auth_rows):
+        aa1 = comp_to_one_letter(explicit_comp) if explicit_comp else "X"
+        if aa1 == "X":
+            if seq_matches_count:
+                aa1 = sequence[idx]
+            elif seq_covers_labels and l_i >= 1:
+                aa1 = sequence[l_i - 1]
+        comp = explicit_comp or _AA1_TO_3.get(aa1, "")
         out.append(TargetResidue(
             chain_id=chain_id,
             index=idx,
             auth_seq_id=a_i,
-            ins_code="",
+            ins_code=ins,
             label_seq_id=l_i,
             comp_id=comp,
             one_letter=aa1,
             source="target_spec_numbering",
         ))
     return out
+
+
+def _attach_auxiliary_scheme_maps(
+    tmap: TargetChainMap,
+    numbering: Sequence[Mapping[str, Any]],
+) -> TargetChainMap:
+    """Populate `uniprot`, `imgt`, and other auxiliary scheme crosswalks on `tmap` in either direction."""
+    chain_entries = [
+        e for e in (numbering or ())
+        if isinstance(e, Mapping) and str(e.get("chain") or "").strip() == tmap.chain_id
+    ]
+    if not chain_entries:
+        return tmap
+
+    def _lookup_anchor(anchor_scheme: str, tok: tuple[int, str]) -> list[TargetResidue]:
+        num, ins = tok
+        if anchor_scheme == "author":
+            r = tmap.by_auth(num, ins)
+            if r is not None:
+                return [r]
+            if not ins:
+                return [x for x in tmap.residues if x.auth_seq_id == num]
+            return []
+        if anchor_scheme == "label":
+            r = tmap.by_label(num)
+            return [r] if r is not None else []
+        return list((tmap.scheme_maps.get(anchor_scheme) or {}).get(tok) or ())
+
+    def _record(ext_scheme: str, ext_tok: tuple[int, str], targets: list[TargetResidue], amb: bool) -> None:
+        if amb:
+            tmap.ambiguous_scheme_keys.setdefault(ext_scheme, set()).add(ext_tok)
+        if not targets:
+            return
+        bucket = tmap.scheme_maps.setdefault(ext_scheme, {}).setdefault(ext_tok, [])
+        existing_idx = {r.index for r in bucket}
+        for r in targets:
+            if r.index not in existing_idx:
+                bucket.append(r)
+                existing_idx.add(r.index)
+
+    # Two passes so transitive mappings (e.g., imgt -> uniprot -> author) also resolve if present
+    for _pass in range(2):
+        for entry in chain_entries:
+            from_s = _normalize_scheme(entry.get("from_scheme"), default="label")
+            to_s = _normalize_scheme(entry.get("to_scheme"), default="author")
+            if {from_s, to_s} <= {"author", "label"}:
+                continue
+
+            # Determine which side is external scheme and which side is anchored in tmap
+            # Note: either `from_s` is external (e.g. uniprot -> author/label) OR `to_s` is external (author/label -> uniprot)
+            raw_emap = entry.get("explicit_map")
+            if raw_emap:
+                for f_tok, to_toks, _comp, amb in _iter_explicit_map_pairs(raw_emap):
+                    if from_s not in ("author", "label") and to_s in ("author", "label", *tmap.scheme_maps):
+                        targets = [r for t in to_toks for r in _lookup_anchor(to_s, t)]
+                        _record(from_s, f_tok, targets, amb or len(to_toks) > 1)
+                    elif to_s not in ("author", "label") and from_s in ("author", "label", *tmap.scheme_maps):
+                        anchors = _lookup_anchor(from_s, f_tok)
+                        for t_tok in to_toks:
+                            _record(to_s, t_tok, anchors, amb)
+                continue
+
+            # Check per-residue explicit crosswalk rows containing `uniprot` / `imgt` fields
+            explicit_rows = entry.get("residues") or entry.get("crosswalk")
+            if isinstance(explicit_rows, list) and explicit_rows:
+                for row in explicit_rows:
+                    if not isinstance(row, Mapping):
+                        continue
+                    ext_s = from_s if from_s not in ("author", "label") else to_s
+                    ext_tok = parse_residue_token(row.get(ext_s) or row.get(f"{ext_s}_number") or row.get(f"{ext_s}_seq_id"))
+                    if ext_tok is None:
+                        continue
+                    anc_targets: list[TargetResidue] = []
+                    anum = row.get("auth_seq_id", row.get("author_number", row.get("author")))
+                    lnum = row.get("label_seq_id", row.get("label_number", row.get("label")))
+                    if anum is not None:
+                        at = parse_residue_token(anum, row.get("ins_code") or row.get("insertion_code"))
+                        if at is not None:
+                            anc_targets = _lookup_anchor("author", at)
+                    elif lnum is not None:
+                        lt = parse_residue_token(lnum)
+                        if lt is not None:
+                            anc_targets = _lookup_anchor("label", lt)
+                    _record(ext_s, ext_tok, anc_targets, bool(row.get("ambiguous")))
+                continue
+
+            # Offset / valid_over segments
+            base_offset = entry.get("offset")
+            segs = entry.get("valid_over") or entry.get("segments")
+            if isinstance(segs, list) and segs:
+                for seg in segs:
+                    if not isinstance(seg, Mapping):
+                        continue
+                    st = seg.get("start")
+                    en = seg.get("end")
+                    seg_off = seg.get("offset", base_offset)
+                    if st is None or en is None or seg_off is None:
+                        continue
+                    off_i = int(seg_off)
+                    if from_s not in ("author", "label") and to_s in ("author", "label", *tmap.scheme_maps):
+                        for u_i in range(int(st), int(en) + 1):
+                            targets = _lookup_anchor(to_s, (u_i + off_i, ""))
+                            _record(from_s, (u_i, ""), targets, False)
+                    elif to_s not in ("author", "label") and from_s in ("author", "label", *tmap.scheme_maps):
+                        for a_i in range(int(st), int(en) + 1):
+                            anchors = _lookup_anchor(from_s, (a_i, ""))
+                            _record(to_s, (a_i + off_i, ""), anchors, False)
+            elif base_offset is not None:
+                off_i = int(base_offset)
+                if from_s not in ("author", "label") and to_s in ("author", "label"):
+                    for r in tmap.residues:
+                        anc_num = r.auth_seq_id if to_s == "author" else r.label_seq_id
+                        if anc_num is not None:
+                            _record(from_s, (anc_num - off_i, r.ins_code if to_s == "author" else ""), [r], False)
+                elif to_s not in ("author", "label") and from_s in ("author", "label"):
+                    for r in tmap.residues:
+                        anc_num = r.auth_seq_id if from_s == "author" else r.label_seq_id
+                        if anc_num is not None:
+                            _record(to_s, (anc_num + off_i, r.ins_code if from_s == "author" else ""), [r], False)
+    return tmap
 
 
 def build_target_chain_map(
@@ -375,13 +663,16 @@ def build_target_chain_map(
                     one_letter=comp_to_one_letter(rr.comp_id),
                     source="reference_structure",
                 ))
-            return TargetChainMap(
+            tmap_ref = TargetChainMap(
                 chain_id=ref_ch.chain_id,
                 residues=residues,
                 has_author_numbers=True,
                 has_chemical_identities=any(r.one_letter != "X" for r in residues),
                 source="reference_structure",
             )
+            if isinstance(target_spec, Mapping) and target_spec.get("numbering"):
+                _attach_auxiliary_scheme_maps(tmap_ref, target_spec.get("numbering") or ())
+            return tmap_ref
 
     # 2) target_spec entities + numbering
     if isinstance(target_spec, Mapping):
@@ -394,15 +685,17 @@ def build_target_chain_map(
             if ec == cid or el == cid:
                 ent_seq = str(ent.get("sequence") or "").strip().upper()
                 break
-        num_rows = _extract_numbering_residues(cid, target_spec.get("numbering") or (), ent_seq)
+        numbering = target_spec.get("numbering") or ()
+        num_rows = _extract_numbering_residues(cid, numbering, ent_seq)
         if num_rows:
-            return TargetChainMap(
+            tmap_num = TargetChainMap(
                 chain_id=cid,
                 residues=num_rows,
                 has_author_numbers=True,
                 has_chemical_identities=any(r.one_letter != "X" for r in num_rows),
                 source="target_spec_numbering",
             )
+            return _attach_auxiliary_scheme_maps(tmap_num, numbering)
         if ent_seq:
             residues = [
                 TargetResidue(
@@ -417,13 +710,14 @@ def build_target_chain_map(
                 )
                 for idx, aa in enumerate(ent_seq)
             ]
-            return TargetChainMap(
+            tmap_seq = TargetChainMap(
                 chain_id=cid,
                 residues=residues,
                 has_author_numbers=False,
                 has_chemical_identities=True,
                 source="target_spec_sequence_only",
             )
+            return _attach_auxiliary_scheme_maps(tmap_seq, numbering)
 
     # 3) Explicit crosswalk rows (legacy callers)
     if crosswalk:
@@ -867,39 +1161,68 @@ def resolve_hotspots_on_chain(
     )
 
     if tmap is None:
-        # No TargetSpec / reference_structure / crosswalk supplied: direct author lookup on observed chain
+        # No TargetSpec / reference_structure / crosswalk supplied: direct author/label lookup on observed chain
         # preserving insertion codes and verifying expected_residue strictly.
         obs_by_auth_ins = {(r.auth_seq_id, normalize_ins_code(r.ins_code)): r for r in observed_chain.residues}
         obs_by_label = {r.label_seq_id: r for r in observed_chain.residues}
         results: list[dict[str, Any]] = []
-        claimed: set[int] = set()
+        claimed_physical: dict[int, tuple[str, int, str]] = {}
         for hs in hotspots:
-            raw_num = hs.get("number", hs.get("auth_seq_id", hs.get("residue_number")))
-            if raw_num is None or isinstance(raw_num, bool):
+            hs_chain = hs.get("chain")
+            if hs_chain is not None and str(hs_chain).strip() and str(hs_chain).strip() not in (
+                observed_chain.chain_id,
+                observed_chain.label_asym_id,
+            ):
                 continue
-            num = int(raw_num)
-            ins = normalize_ins_code(hs.get("ins_code") or hs.get("insertion_code"))
+            raw_num = hs.get("number", hs.get("auth_seq_id", hs.get("residue_number")))
+            if raw_num is None and hs.get("label_seq_id") is not None:
+                raw_num = hs.get("label_seq_id")
+            parsed_tok = parse_residue_token(raw_num, hs.get("ins_code") or hs.get("insertion_code"))
+            if parsed_tok is None:
+                continue
+            num, ins = parsed_tok
             expected = str(hs.get("expected_residue") or hs.get("comp_id") or "").strip().upper() or None
-            scheme = str(hs.get("scheme") or "author").strip().lower()
-            ob = obs_by_label.get(num) if scheme == "label" else obs_by_auth_ins.get((num, ins))
-            if ob is None:
-                status, note = "UNRESOLVED_MISSING", "residue absent in observed chain"
-            elif expected and not aa_compatible(expected, ob.comp_id, ob.one_letter):
-                status, note = "UNRESOLVED_CONFLICT", f"expected {expected}, got {ob.comp_id}"
+            default_scheme = (
+                "label"
+                if ("label_seq_id" in hs and "number" not in hs and "auth_seq_id" not in hs and "scheme" not in hs)
+                else "author"
+            )
+            scheme = _normalize_scheme(hs.get("scheme"), default=default_scheme)
+            duplicate_phys = False
+            if scheme not in ("author", "label"):
                 ob = None
-            elif ob.index in claimed:
-                status, note = "UNRESOLVED_AMBIGUOUS", f"duplicate hotspot mapping onto observed index {ob.index}"
-                ob = None
+                status, note = "UNRESOLVED_MISSING", f"no {scheme} numbering mapping available"
             else:
-                claimed.add(ob.index)
-                status, note = "RESOLVED", "direct_no_target_map"
+                ob = obs_by_label.get(num) if scheme == "label" else obs_by_auth_ins.get((num, ins))
+                if ob is None:
+                    status, note = "UNRESOLVED_MISSING", "residue absent in observed chain"
+                elif expected and not aa_compatible(expected, ob.comp_id, ob.one_letter):
+                    status, note = "UNRESOLVED_CONFLICT", f"expected {expected}, got {ob.comp_id}"
+                    ob = None
+                elif ob.index in claimed_physical:
+                    prev_scheme, prev_num, prev_ins = claimed_physical[ob.index]
+                    # Same physical residue specified via both author & label (or repeated) -> deduplicate (count once!)
+                    duplicate_phys = True
+                    status = "RESOLVED"
+                    note = (
+                        f"duplicate specification of physical residue {observed_chain.chain_id}:{ob.auth_seq_id}"
+                        f"{normalize_ins_code(ob.ins_code)} (already counted via {prev_scheme}:{prev_num}{prev_ins})"
+                    )
+                else:
+                    claimed_physical[ob.index] = (scheme, num, ins)
+                    status, note = "RESOLVED", "direct_no_target_map"
             results.append({
                 "hotspot": hs,
+                "declared_chain": observed_chain.chain_id,
+                "declared_scheme": scheme,
                 "declared_number": num,
                 "declared_ins_code": ins,
                 "expected_residue": expected,
                 "target_residue": None,
                 "observed_residue": ob,
+                "physical_residue_key": (observed_chain.chain_id, ob.index) if ob is not None else None,
+                "duplicate_of_physical_residue": duplicate_phys,
+                "counted_for_hits": bool(status == "RESOLVED" and ob is not None and not duplicate_phys),
                 "status": status,
                 "note": note,
             })
@@ -907,15 +1230,23 @@ def resolve_hotspots_on_chain(
 
     alignment = map_target_to_observed_chain(tmap, observed_chain)
     results = []
-    claimed_obs_indices: dict[int, tuple[int, str]] = {}
+    claimed_obs_indices: dict[int, tuple[tuple[int, str], str]] = {}
 
     for hs in hotspots:
         raw_num = hs.get("number", hs.get("auth_seq_id", hs.get("residue_number")))
-        if raw_num is None or isinstance(raw_num, bool):
+        if raw_num is None and hs.get("label_seq_id") is not None:
+            raw_num = hs.get("label_seq_id")
+        parsed_tok = parse_residue_token(raw_num, hs.get("ins_code") or hs.get("insertion_code"))
+        if parsed_tok is None:
             continue
-        num = int(raw_num)
-        ins = normalize_ins_code(hs.get("ins_code") or hs.get("insertion_code"))
+        num, ins = parsed_tok
         expected = str(hs.get("expected_residue") or hs.get("comp_id") or "").strip().upper() or None
+        default_scheme = (
+            "label"
+            if ("label_seq_id" in hs and "number" not in hs and "auth_seq_id" not in hs and "scheme" not in hs)
+            else "author"
+        )
+        scheme = _normalize_scheme(hs.get("scheme"), default=default_scheme)
 
         # Skip hotspots declared for a different chain
         hs_chain = hs.get("chain")
@@ -930,13 +1261,18 @@ def resolve_hotspots_on_chain(
         if tres is None:
             results.append({
                 "hotspot": hs,
+                "declared_chain": observed_chain.chain_id,
+                "declared_scheme": scheme,
                 "declared_number": num,
                 "declared_ins_code": ins,
                 "expected_residue": expected,
                 "target_residue": None,
                 "observed_residue": None,
+                "physical_residue_key": None,
+                "duplicate_of_physical_residue": False,
+                "counted_for_hits": False,
                 "status": tstatus,
-                "note": f"target_spec residue lookup failed ({tstatus})",
+                "note": f"target_spec {scheme} residue lookup failed ({tstatus})",
             })
             continue
 
@@ -944,29 +1280,135 @@ def resolve_hotspots_on_chain(
         ob = entry.observed_residue
         status = entry.status
         note = entry.note
+        duplicate_phys = False
 
         if status == "RESOLVED" and ob is not None:
             if expected and not aa_compatible(expected, ob.comp_id, ob.one_letter):
                 status = "UNRESOLVED_CONFLICT"
                 note = f"mapped residue {ob.auth_seq_id}{normalize_ins_code(ob.ins_code)} is {ob.comp_id}, expected {expected}"
                 ob = None
-            elif ob.index in claimed_obs_indices and claimed_obs_indices[ob.index] != tres.auth_key:
-                # Two distinct target hotspots collided onto the exact same observed residue!
-                status = "UNRESOLVED_AMBIGUOUS"
-                note = f"collision: observed residue index {ob.index} already claimed by target {claimed_obs_indices[ob.index]}"
-                ob = None
+            elif ob.index in claimed_obs_indices:
+                prev_auth_key, prev_desc = claimed_obs_indices[ob.index]
+                if prev_auth_key != tres.auth_key:
+                    # Two distinct target hotspots collided onto the exact same observed residue!
+                    status = "UNRESOLVED_AMBIGUOUS"
+                    note = f"collision: observed residue index {ob.index} already claimed by target {prev_auth_key}"
+                    ob = None
+                else:
+                    # Exact same physical target residue referenced again (e.g. author=46 + label=48):
+                    # resolve transparently but count ONLY ONCE!
+                    duplicate_phys = True
+                    note = (
+                        f"duplicate specification of physical residue {observed_chain.chain_id}:"
+                        f"{tres.auth_seq_id}{tres.ins_code} (already counted via {prev_desc})"
+                    )
             else:
-                claimed_obs_indices[ob.index] = tres.auth_key
+                claimed_obs_indices[ob.index] = (tres.auth_key, f"{scheme}:{num}{ins}")
 
         results.append({
             "hotspot": hs,
+            "declared_chain": observed_chain.chain_id,
+            "declared_scheme": scheme,
             "declared_number": num,
             "declared_ins_code": ins,
             "expected_residue": expected or (tres.comp_id or None),
             "target_residue": tres,
             "observed_residue": ob,
+            "physical_residue_key": (observed_chain.chain_id, ob.index) if ob is not None else None,
+            "duplicate_of_physical_residue": duplicate_phys,
+            "counted_for_hits": bool(status == "RESOLVED" and ob is not None and not duplicate_phys),
             "status": status,
             "note": note,
         })
 
     return results, alignment.strategy
+
+
+def resolve_hotspots_on_structure(
+    struct: ParsedStructure,
+    default_receptor_chain_id: str | None,
+    hotspots: Sequence[Mapping[str, Any]],
+    *,
+    ligand_chain_id: str | None = None,
+    target_spec: Mapping[str, Any] | None = None,
+    reference_structure: ParsedStructure | None = None,
+    crosswalk: Sequence[Mapping[str, Any]] | None = None,
+    target_chain_map: TargetChainMap | None = None,
+) -> tuple[list[dict[str, Any]], str, list[ChainRecord]]:
+    """Resolve hotspots across single- or multi-chain receptors, deduplicating each physical `(chain_id, index)`.
+
+    - Same physical residue specified via both author number and label number on the same chain is counted ONCE.
+    - Distinct chains (e.g. `A:46` vs `B:46`) and distinct insertion codes (e.g. `A:52` vs `A:52A`) stay independent.
+    - Missing/ambiguous `uniprot`/`imgt` mappings report `UNRESOLVED_MISSING`/`UNRESOLVED_AMBIGUOUS` per site.
+    """
+    if not hotspots:
+        rec = struct.chain(default_receptor_chain_id) if default_receptor_chain_id else None
+        return [], "none", ([rec] if rec is not None else [])
+
+    # Partition hotspots by target receptor chain while preserving declaration order
+    chain_buckets: dict[str, list[tuple[int, Mapping[str, Any]]]] = {}
+    missing_chain_items: list[tuple[int, dict[str, Any]]] = []
+    chains_used: dict[str, ChainRecord] = {}
+
+    default_rec = struct.chain(default_receptor_chain_id) if default_receptor_chain_id else None
+    if default_rec is not None:
+        chains_used[default_rec.chain_id] = default_rec
+
+    for pos, hs in enumerate(hotspots):
+        if not isinstance(hs, Mapping):
+            continue
+        req_chain = str(hs.get("chain") or "").strip()
+        if req_chain:
+            ch = struct.chain(req_chain)
+            if ch is not None and ch.chain_id != ligand_chain_id:
+                chains_used[ch.chain_id] = ch
+                chain_buckets.setdefault(ch.chain_id, []).append((pos, hs))
+            elif default_rec is not None and req_chain in (default_rec.chain_id, default_rec.label_asym_id):
+                chain_buckets.setdefault(default_rec.chain_id, []).append((pos, hs))
+            else:
+                raw_num = hs.get("number", hs.get("auth_seq_id", hs.get("residue_number")))
+                if raw_num is None and hs.get("label_seq_id") is not None:
+                    raw_num = hs.get("label_seq_id")
+                tok = parse_residue_token(raw_num, hs.get("ins_code") or hs.get("insertion_code"))
+                missing_chain_items.append((
+                    pos,
+                    {
+                        "hotspot": hs,
+                        "declared_chain": req_chain,
+                        "declared_scheme": _normalize_scheme(hs.get("scheme"), default="author"),
+                        "declared_number": tok[0] if tok else None,
+                        "declared_ins_code": tok[1] if tok else "",
+                        "expected_residue": str(hs.get("expected_residue") or hs.get("comp_id") or "").strip().upper() or None,
+                        "target_residue": None,
+                        "observed_residue": None,
+                        "physical_residue_key": None,
+                        "duplicate_of_physical_residue": False,
+                        "counted_for_hits": False,
+                        "status": "UNRESOLVED_MISSING",
+                        "note": f"declared receptor chain {req_chain!r} absent in observed structure",
+                    },
+                ))
+        elif default_rec is not None:
+            chain_buckets.setdefault(default_rec.chain_id, []).append((pos, hs))
+
+    ordered_out: list[tuple[int, dict[str, Any]]] = list(missing_chain_items)
+    strategies: list[str] = []
+    for cid, indexed_hs in chain_buckets.items():
+        obs_ch = chains_used[cid]
+        tcm = target_chain_map if (target_chain_map is not None and target_chain_map.chain_id == cid) else None
+        resolved, strat = resolve_hotspots_on_chain(
+            obs_ch,
+            [h for _, h in indexed_hs],
+            target_spec=target_spec,
+            reference_structure=reference_structure,
+            crosswalk=crosswalk,
+            target_chain_map=tcm,
+        )
+        if strat and strat not in strategies:
+            strategies.append(strat)
+        for (orig_pos, _), item in zip(indexed_hs, resolved):
+            ordered_out.append((orig_pos, item))
+
+    ordered_out.sort(key=lambda pair: pair[0])
+    strategy_str = strategies[0] if len(strategies) == 1 else (",".join(strategies) if strategies else "none")
+    return [item for _, item in ordered_out], strategy_str, list(chains_used.values())

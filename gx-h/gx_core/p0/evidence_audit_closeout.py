@@ -774,7 +774,10 @@ def _audit_job_structure_hotspots(
         rec_id = next((c for c in rec_chains if parsed.chain(c) is not None), None)
         if rec_id is None:
             return None
-        other_chains = [c for cid, c in parsed.chains.items() if cid != rec_id]
+        rec_chain_set = set(rec_chains)
+        other_chains = [c for cid, c in parsed.chains.items() if cid not in rec_chain_set]
+        if not other_chains:
+            other_chains = [c for cid, c in parsed.chains.items() if cid != rec_id]
         if not other_chains:
             return None
         lig_chain = min(other_chains, key=lambda c: c.length)

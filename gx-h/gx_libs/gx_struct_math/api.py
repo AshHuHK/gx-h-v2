@@ -49,7 +49,9 @@ from .residue_resolver import (
     comp_to_one_letter,
     map_target_to_observed_chain,
     normalize_ins_code,
+    parse_residue_token,
     resolve_hotspots_on_chain,
+    resolve_hotspots_on_structure,
 )
 
 OPERATOR_VERSION = "gx_struct_math/1.0.0"
@@ -180,7 +182,9 @@ __all__ = [
     "aa_compatible",
     "comp_to_one_letter",
     "normalize_ins_code",
+    "parse_residue_token",
     "build_target_chain_map",
     "map_target_to_observed_chain",
     "resolve_hotspots_on_chain",
+    "resolve_hotspots_on_structure",
 ]

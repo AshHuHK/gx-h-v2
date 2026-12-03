@@ -1298,7 +1298,8 @@ class TestHotfix1C1(unittest.TestCase):
         ):
             self.assertIn(fresh, pb21_text)
         vr_cfg = version_routing.routing_config().get("families", {}).get("macrocycle-design-playbook", {})
-        self.assertEqual(vr_cfg.get("verified_default_version"), "macrocycle-design-playbook@2.1.0")
+        self.assertEqual(vr_cfg.get("verified_default_version"), "macrocycle-design-playbook@2.2.0")
+        self.assertIn("macrocycle-design-playbook@2.1.0", vr_cfg.get("verified_fallback_versions", []))
         self.assertTrue(vr_cfg.get("compatibility_confirmed"))
 
     def test_10_failed_job_with_empty_staging_settles_cleanly_without_none_recovery_crash(self) -> None:

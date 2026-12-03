@@ -1709,9 +1709,14 @@ def commit(conn, plan):
                     fault_triage.record_requested_slots(conn, run_id, n_id, n_cap, n_map)
             if plan.routing_receipts:
                 from . import upgrade_flags, version_routing
-                if upgrade_flags.formal_version_routing(conn, run_id):
+                emit_rr = upgrade_flags.formal_version_routing(conn, run_id)
+                active_rrs = [
+                    (n_id, rr) for n_id, rr in plan.routing_receipts
+                    if emit_rr or rr.get("resolution_source") == "verified_default_route"
+                ]
+                if active_rrs:
                     rr_by_node = {}
-                    for n_id, rr in plan.routing_receipts:
+                    for n_id, rr in active_rrs:
                         version_routing.record_routing_receipt(conn, run_id, n_id, rr)
                         rr_by_node[n_id] = dict(rr)
                     for d_item in dispatches:
@@ -1792,9 +1797,14 @@ def commit(conn, plan):
                 pass
         if plan.routing_receipts:
             from . import upgrade_flags
-            if upgrade_flags.formal_version_routing(conn, run_id):
+            emit_rr = upgrade_flags.formal_version_routing(conn, run_id)
+            active_rrs = [
+                (n_id, rr) for n_id, rr in plan.routing_receipts
+                if emit_rr or rr.get("resolution_source") == "verified_default_route"
+            ]
+            if active_rrs:
                 receipt["routing_receipts"] = [
-                    {"node_id": n_id, **dict(rr)} for n_id, rr in plan.routing_receipts
+                    {"node_id": n_id, **dict(rr)} for n_id, rr in active_rrs
                 ]
         if convergence is not None:
             receipt["convergence"] = convergence

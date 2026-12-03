@@ -178,9 +178,16 @@ def resolve_with_receipt(
     # 2. Unpinned capability_id
     if is_banned(requested_cap):
         return None, [], "banned", None
-    matches = sorted(k for k in eligible if k.rpartition("@")[0] == requested_cap)
+    unavailable = set(scope_info.get("unavailable") or ())
+    raw_matches = sorted(k for k in eligible if k.rpartition("@")[0] == requested_cap)
+    matches = [k for k in raw_matches if k not in disabled and not is_banned(k) and k not in unavailable]
     if not matches:
-        disabled_matches = sorted(k for k in disabled if k.rpartition("@")[0] == requested_cap)
+        if raw_matches and all(is_banned(k) for k in raw_matches):
+            return None, [], "banned", None
+        disabled_matches = sorted(
+            k for k in (disabled | {k for k in raw_matches if k in disabled})
+            if k.rpartition("@")[0] == requested_cap
+        )
         if disabled_matches:
             return None, [], "explicitly_disabled", None
         return None, [], "outside_scope", None
@@ -190,7 +197,7 @@ def resolve_with_receipt(
     # explicit trial of a quarantined/legacy version (e.g. `macrocycle-stage1-filter@5`) does NOT
     # contaminate subsequent sibling nodes' unpinned bare-capability requests (which still route to @7).
     historical, prior_ver = _run_is_historical_or_bound(conn, run_id, requested_cap)
-    if historical and prior_ver and prior_ver in eligible:
+    if historical and prior_ver and prior_ver in eligible and prior_ver not in disabled and not is_banned(prior_ver):
         receipt = {
             "requested_capability": requested_cap,
             "resolved_capability": prior_ver,
@@ -209,7 +216,8 @@ def resolve_with_receipt(
         if not historical
         else None
     )
-    fam = fam_cfg if formal_on else None
+    default_when_flag_off = isinstance(fam_cfg, dict) and bool(fam_cfg.get("default_when_flag_off"))
+    fam = fam_cfg if (formal_on or default_when_flag_off) else None
     quarantined: set[str] = set()
     quarantined_reasons: dict[str, list[str]] = {}
     if isinstance(fam_cfg, dict):
@@ -268,8 +276,8 @@ def resolve_with_receipt(
         }
         return unquarantined[0], [], None, receipt
 
-    # 2c. Formal version routing table (when flag is ON and NOT historical replay)
-    if formal_on and not historical and isinstance(fam, dict):
+    # 2c. Formal version routing table (when flag is ON, or family explicitly opts into default_when_flag_off)
+    if (formal_on or default_when_flag_off) and not historical and isinstance(fam, dict):
         confirmed = bool(fam.get("compatibility_confirmed"))
         if confirmed:
             target_ver = fam.get("verified_default_version") or fam.get("candidate_newer_version")

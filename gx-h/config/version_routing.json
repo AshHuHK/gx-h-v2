@@ -115,11 +115,14 @@
       "historical_bindings_preserved": true
     },
     "macrocycle-design-playbook": {
-      "candidate_newer_version": "macrocycle-design-playbook@2.1.0",
-      "verified_default_version": "macrocycle-design-playbook@2.1.0",
+      "candidate_newer_version": "macrocycle-design-playbook@2.2.0",
+      "verified_default_version": "macrocycle-design-playbook@2.2.0",
+      "verified_fallback_versions": [
+        "macrocycle-design-playbook@2.1.0"
+      ],
       "legacy_verified_version": "macrocycle-design-playbook@2.0.0",
       "compatibility_confirmed": true,
-      "verification_summary": "macrocycle-design-playbook@2.1.0 (org.gx.knowledge.macrocycle-design-playbook@2.1.0) replaces stale hardcoded @2/@5/@1 references with verified defaults (mpnn-sequence-design@3, macrocycle-stage1-filter@7, eval-macrocycle-orthogonal-consensus@3, eval-macrocycle-interface-developability@3, eval-protein-binder-standard@3) and excludes quarantined versions from active recommendations.",
+      "verification_summary": "macrocycle-design-playbook@2.2.0 (org.gx.knowledge.macrocycle-design-playbook@2.2.0) updates RFpeptides workflow card signposts from @1 to verified default rfpeptides-macrocycle-design@2 alongside verified defaults (mpnn-sequence-design@3, macrocycle-stage1-filter@7, eval-macrocycle-orthogonal-consensus@3, eval-macrocycle-interface-developability@3, eval-protein-binder-standard@3), excludes quarantined versions from active recommendations, and keeps 2.1.0/2.0.0 immutable.",
       "historical_bindings_preserved": true
     },
     "glycosidase-activity-review": {
@@ -138,7 +141,8 @@
       "verified_default_version": "rfpeptides-macrocycle-design@2",
       "legacy_verified_version": "rfpeptides-macrocycle-design@1",
       "compatibility_confirmed": true,
-      "verification_summary": "rfpeptides-macrocycle-design@2 (org.gx.macrocycle-rfpeptides@1.1.0) reuses gx_struct_math's unified target residue map, builds chain-break-preserving positive-integer temporary PDB copies for targets with negative/zero author numbers, insertion codes, or internal chain breaks (emitting intra-chain jump contigs), maps hotspots synchronously, and restores exact original residue identities and author numbers via .trb; explicit @1 pins and historical replays remain preserved.",
+      "default_when_flag_off": true,
+      "verification_summary": "rfpeptides-macrocycle-design@2 (org.gx.macrocycle-rfpeptides@1.1.0) reuses gx_struct_math's unified target residue map, builds chain-break-preserving positive-integer temporary PDB copies for targets with negative/zero author numbers, insertion codes, or internal chain breaks (emitting intra-chain jump contigs), maps hotspots synchronously, and restores exact original residue identities and author numbers via .trb; auto-selected for bare new runs even under default flags when @1/@2 are authorized and @2 is available, while explicit @1 pins, historical replays, missing authorization, and other families preserve existing rules.",
       "historical_bindings_preserved": true
     }
   }

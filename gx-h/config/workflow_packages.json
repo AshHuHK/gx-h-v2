@@ -471,6 +471,10 @@
     {
       "path": "org.gx.knowledge.macrocycle-design-playbook/2.1.0",
       "sha256": "f7dcc07abf17b98b6ddb7bf178531cb21c4fde68c33ccadcc0f659c37490960b"
+    },
+    {
+      "path": "org.gx.knowledge.macrocycle-design-playbook/2.2.0",
+      "sha256": "498442507d79b7a467968a97b24d873c8ee5714ee6ab2c3612d26b0fa48a6855"
     }
   ],
   "packages": [

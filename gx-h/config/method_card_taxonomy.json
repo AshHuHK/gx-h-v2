@@ -2744,6 +2744,202 @@
       }
     },
     {
+      "capability_version": "macrocycle-design-playbook@2.2.0",
+      "provider": "org.gx.knowledge.macrocycle-design-playbook@2.2.0",
+      "provider_sha256": "498442507d79b7a467968a97b24d873c8ee5714ee6ab2c3612d26b0fa48a6855",
+      "selection_weight": 98,
+      "selection_tier": "primary_workflow_playbook",
+      "views": [
+        "workflow"
+      ],
+      "resource_form": "knowledge_playbook",
+      "taxonomy_paths": [
+        {
+          "domain": "protein_engineering",
+          "domain_zh": "蛋白工程",
+          "activity": "workflow_orchestration",
+          "activity_zh": "工作流编排",
+          "task": "macrocycle_design_workflows",
+          "task_zh": "环肽方法专属工作流与评测卡绑定"
+        }
+      ],
+      "object_tags": [
+        "cyclic_peptide",
+        "macrocycle",
+        "环肽",
+        "workflow_card",
+        "eval_card",
+        "af2",
+        "colabdesign",
+        "rfpeptides",
+        "version_routing"
+      ],
+      "workflow_card": {
+        "default_primary_workflow": "wf-macrocycle-rfd4",
+        "primary_generator": "rfd4-macrocycle-design@1",
+        "generator_priority_order": [
+          "rfd4-macrocycle-design@1",
+          "rfpeptides-macrocycle-design@2",
+          "colabdesign-macrocycle-design@1",
+          "macrocycle-boltzgen-generate@4"
+        ],
+        "primary_refolder": "af2-macrocycle-cofold-eval@1",
+        "refolder_priority_order": [
+          "af2-macrocycle-cofold-eval@1",
+          "protenix-20250630-macrocycle-cofold-eval@2",
+          "macrocycle-boltz2-cofold-eval@5",
+          "af3-macrocycle-cofold-eval@2"
+        ],
+        "effort_scaling_policy": {
+          "quick": {
+            "generator_routes": 1,
+            "default_workflows": [
+              "wf-macrocycle-rfd4"
+            ],
+            "autonomous_override_allowed": true,
+            "refolders": 1,
+            "default_refolders": [
+              "af2-macrocycle-cofold-eval@1"
+            ],
+            "note": "Single primary route autonomously selected by the Brain; defaults to wf-macrocycle-rfd4 with AF2-cyclic primary refolding and verified defaults (@2 / @3 / @7 / @3)."
+          },
+          "medium": {
+            "generator_routes": 2,
+            "default_workflows": [
+              "wf-macrocycle-rfd4",
+              "wf-macrocycle-colabdesign"
+            ],
+            "complementary_choices": [
+              "wf-macrocycle-colabdesign",
+              "wf-macrocycle-rfpeptides",
+              "wf-macrocycle-boltzgen"
+            ],
+            "refolders": 2,
+            "default_refolders": [
+              "af2-macrocycle-cofold-eval@1",
+              "protenix-20250630-macrocycle-cofold-eval@2"
+            ],
+            "note": "Primary RFD4 workflow + 1 complementary generator route autonomously chosen by the Brain (with rfpeptides-macrocycle-design@2 default), validated by AF2-cyclic primary + 1 non-AF2 orthogonal refolder + EC3 (eval-macrocycle-orthogonal-consensus@3)."
+          },
+          "deep": {
+            "generator_routes": 4,
+            "default_workflows": [
+              "wf-macrocycle-rfd4",
+              "wf-macrocycle-rfpeptides",
+              "wf-macrocycle-colabdesign",
+              "wf-macrocycle-boltzgen"
+            ],
+            "refolders": 3,
+            "default_refolders": [
+              "af2-macrocycle-cofold-eval@1",
+              "protenix-20250630-macrocycle-cofold-eval@2",
+              "macrocycle-boltz2-cofold-eval@5"
+            ],
+            "note": "Full multi-model portfolio (RFD4 primary + RFpeptides@2 + ColabDesign + BoltzGen, plus noncanonical branch if needed) with AF2-cyclic + >=2 orthogonal refolders and multi-round redesign."
+          }
+        },
+        "workflows": [
+          {
+            "id": "wf-macrocycle-rfd4",
+            "is_primary_default": true,
+            "generator": "rfd4-macrocycle-design@1",
+            "sequence_designer": "mpnn-sequence-design@3",
+            "bridge": "rosetta-macrocycle-bridge@1",
+            "stage1_filter": "macrocycle-stage1-filter@7",
+            "primary_refolder": "af2-macrocycle-cofold-eval@1",
+            "orthogonal_refolders": [
+              "protenix-20250630-macrocycle-cofold-eval@2",
+              "macrocycle-boltz2-cofold-eval@5"
+            ],
+            "criteria_profile": "macrocycle_strict_rfpeptides",
+            "selected_eval_cards": [
+              "eval-macrocycle-topology-chem@1",
+              "eval-macrocycle-af2-cyclic-refold@1",
+              "eval-macrocycle-orthogonal-consensus@3",
+              "eval-macrocycle-interface-developability@3"
+            ]
+          },
+          {
+            "id": "wf-macrocycle-rfpeptides",
+            "generator": "rfpeptides-macrocycle-design@2",
+            "sequence_designer": "mpnn-sequence-design@3",
+            "bridge": "rosetta-macrocycle-bridge@1",
+            "stage1_filter": "macrocycle-stage1-filter@7",
+            "primary_refolder": "af2-macrocycle-cofold-eval@1",
+            "orthogonal_refolders": [
+              "protenix-20250630-macrocycle-cofold-eval@2",
+              "macrocycle-boltz2-cofold-eval@5"
+            ],
+            "criteria_profile": "macrocycle_strict_rfpeptides",
+            "selected_eval_cards": [
+              "eval-macrocycle-topology-chem@1",
+              "eval-macrocycle-af2-cyclic-refold@1",
+              "eval-macrocycle-orthogonal-consensus@3",
+              "eval-macrocycle-interface-developability@3"
+            ]
+          },
+          {
+            "id": "wf-macrocycle-boltzgen",
+            "generator": "macrocycle-boltzgen-generate@4",
+            "sequence_designer": null,
+            "bridge": null,
+            "stage1_filter": "macrocycle-stage1-filter@7",
+            "primary_refolder": "af2-macrocycle-cofold-eval@1",
+            "orthogonal_refolders": [
+              "protenix-20250630-macrocycle-cofold-eval@2",
+              "macrocycle-boltz2-cofold-eval@5"
+            ],
+            "criteria_profile": "macrocycle_strict_rfpeptides",
+            "selected_eval_cards": [
+              "eval-macrocycle-topology-chem@1",
+              "eval-macrocycle-af2-cyclic-refold@1",
+              "eval-macrocycle-orthogonal-consensus@3",
+              "eval-macrocycle-interface-developability@3"
+            ]
+          },
+          {
+            "id": "wf-macrocycle-colabdesign",
+            "generator": "colabdesign-macrocycle-design@1",
+            "sequence_designer": null,
+            "bridge": "rosetta-macrocycle-bridge@1",
+            "stage1_filter": "macrocycle-stage1-filter@7",
+            "primary_refolder": "af2-macrocycle-cofold-eval@1",
+            "primary_refolder_holdout_required": true,
+            "non_af2_orthogonal_mandatory": true,
+            "orthogonal_refolders": [
+              "protenix-20250630-macrocycle-cofold-eval@2",
+              "macrocycle-boltz2-cofold-eval@5",
+              "af3-macrocycle-cofold-eval@2"
+            ],
+            "criteria_profile": "macrocycle_colabdesign_antigaming",
+            "selected_eval_cards": [
+              "eval-macrocycle-topology-chem@1",
+              "eval-macrocycle-af2-cyclic-refold@1",
+              "eval-macrocycle-orthogonal-consensus@3",
+              "eval-macrocycle-interface-developability@3"
+            ]
+          },
+          {
+            "id": "wf-macrocycle-noncanonical",
+            "generator": "noncanonical_cyclic_generator",
+            "stage1_filter": "macrocycle-stage1-filter@7",
+            "af2_promotion_ineligible": true,
+            "primary_refolder": "macrocycle-boltz2-cofold-eval@5",
+            "orthogonal_refolders": [
+              "protenix-20250630-macrocycle-cofold-eval@2",
+              "af3-macrocycle-cofold-eval@2"
+            ],
+            "criteria_profile": "macrocycle_noncanonical_boltz2_protenix",
+            "selected_eval_cards": [
+              "eval-macrocycle-topology-chem@1",
+              "eval-macrocycle-orthogonal-consensus@3",
+              "eval-macrocycle-interface-developability@3"
+            ]
+          }
+        ]
+      }
+    },
+    {
       "capability_version": "macrocycle-design-playbook@2.1.0",
       "provider": "org.gx.knowledge.macrocycle-design-playbook@2.1.0",
       "provider_sha256": "f7dcc07abf17b98b6ddb7bf178531cb21c4fde68c33ccadcc0f659c37490960b",

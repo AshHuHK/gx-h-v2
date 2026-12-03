@@ -1,0 +1,16 @@
+{
+  "id": "org.gx.knowledge.macrocycle-design-playbook",
+  "version": "2.2.0",
+  "api_version": "1.0",
+  "kind": "knowledge",
+  "gx_compat": ">=3.0,<4.0",
+  "dependencies": [],
+  "extensions": [],
+  "labels": {
+    "gx_capability_collections": "macrocycle_design,protein_design",
+    "gx_catalog_aliases": "macrocycle-workflow-cards,wf-macrocycle-rfpeptides,wf-macrocycle-boltzgen,wf-macrocycle-rfd4,wf-macrocycle-colabdesign,wf-macrocycle-noncanonical,大环肽工作流卡,环肽设计SOP",
+    "gx_capability_tags": "macrocycle_design,workflow_card,eval_card,af2_cyclic,colabdesign,rfpeptides,boltzgen,rfd4,noncanonical,anti_circular_validation,playbook,sop,version_routing",
+    "gx_capability_tags_zh": "大环肽设计,环肽设计,工作流卡,评测卡,AF2复折叠优先,ColabDesign,RFpeptides,BoltzGen,RFD4,非天然环肽,标准操作规程,版本路由"
+  },
+  "description": "GX Macrocycle Workflow Cards & Eval Card Binding Playbook (2.2.0): updates RFpeptides workflow card signposts from rfpeptides-macrocycle-design@1 to verified default rfpeptides-macrocycle-design@2 alongside verified defaults (mpnn-sequence-design@3, macrocycle-stage1-filter@7, eval-macrocycle-orthogonal-consensus@3, eval-macrocycle-interface-developability@3, eval-protein-binder-standard@3), removes quarantined versions from active recommendations, and supports bare-capability default version routing."
+}

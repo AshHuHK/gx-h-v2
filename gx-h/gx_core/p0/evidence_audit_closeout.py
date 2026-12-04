@@ -1875,12 +1875,25 @@ def build_evidence_table(
     # Add explicit UNASSESSED rows for unexecuted required/independent dimensions ONLY on tasks
     # whose actual evaluation purpose involves molecular promotion / frozen molecular criteria
     # (never stamp macrocycle EC4 / wet-lab KD boilerplate onto literature surveys or pure sequence-inventory runs!).
-    has_molecular_promotion_criteria = bool(
-        frozen.get("raw_dimensions") or frozen.get("confidence_gates")
-        or any(frozen.get(key) is not None for key in (
+    def has_promotion_rule(criteria):
+        return bool(criteria.get("confidence_gates") or any(criteria.get(key) is not None for key in (
             "pose_rmsd_max_angstrom", "max_inter_model_rmsd_angstrom", "min_iptm", "min_plddt",
-            "min_hotspot_hits", "bond_range_angstrom", "min_independent_architectures"))
-        or any(rec.get("criteria_sha256") in criteria_by_sha for rec in evaluation_records)
+            "min_hotspot_hits", "bond_range_angstrom", "min_independent_architectures")))
+
+    # An attachment can be useful reference material without commissioning any candidate evaluation.
+    # A candidate's own comparison also establishes an applied rule in older event exports without a criteria SHA.
+    promotion_dimensions = {
+        "cross_model_pose_rmsd", "inter_model_consensus", "site_contact_clash_filtered",
+        "interface_developability_ec4", "experimental_binding_kd", "scientific_verification",
+    }
+    has_molecular_promotion_criteria = bool(
+        frozen_criteria_override and has_promotion_rule(frozen_criteria_override)
+        or any(
+            row["eval_role"] == "candidate_eval" and row["dimension"] in promotion_dimensions
+            and ((row["operator"] and row["threshold"] is not None)
+                 or has_promotion_rule(criteria_by_sha.get(row.get("criteria_sha256"), {})))
+            for row in rows
+        )
     )
     unassessed_dimensions: list[str] = []
     if has_molecular_promotion_criteria:
@@ -2224,8 +2237,8 @@ def enforce_evidence_grounded_presentation(
         inventory = evidence_table.get("structure_inventory") or []
         if inventory or rows:
             title = "# 研究结论" if zh else "# Research findings"
-            summary = (f"已登记 {len(inventory)} 份候选结构附件，记录了 {len(rows)} 项评价读数。" if zh else
-                       f"Recorded {len(inventory)} candidate structure attachments and {len(rows)} assessment readings.")
+            summary = (f"已登记 {len(inventory)} 份候选结构附件。结构证据表收录 {len(rows)} 项评价读数。" if zh else
+                       f"Recorded {len(inventory)} candidate structure attachments. The structure evidence table contains {len(rows)} assessment readings.")
             return {"schema": "gx.grounded_presentation/1", "title": title, "summary": summary,
                     "core_conclusion": summary, "evidence_table_digest": evidence_table.get("evidence_table_digest"),
                     "grounded_from_evidence_table": True, "overclaim_detected": False, "overclaim_findings": [],

@@ -504,7 +504,16 @@ def page(result):
                 ])
             finding = formal_audit.get("formal_summary") or ""
         else:
-            for text in dict.fromkeys([gp.get("summary") or "", gp.get("core_conclusion") or ""]):
+            summaries = [gp.get("summary"), gp.get("core_conclusion")]
+            if ev_table.get("structure_inventory") and not (
+                ev_table.get("summary_facts") or {}
+            ).get("has_molecular_promotion_criteria"):
+                summaries = [
+                    enzyme_summary.get("grounded_summary") if isinstance(enzyme_summary, dict) else None,
+                    formal_audit.get("formal_summary") if formal_readings else None,
+                    *summaries,
+                ]
+            for text in dict.fromkeys(summaries):
                 if text:
                     lines.extend([text, ""])
             if formal_readings:

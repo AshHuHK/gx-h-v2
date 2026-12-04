@@ -39,3 +39,51 @@ class ReportEvidence(unittest.TestCase):
         self.assertIn("实测 0/3", first)
         self.assertNotIn(claim, first)
         self.assertIn(claim, page)
+
+    def test_unused_criteria_attachment_does_not_select_a_promotion_objective(self):
+        with tempfile.TemporaryDirectory() as tmp, CloseStudy(Path(tmp)) as study:
+            assets = ArtifactService(study.conn)
+            for filename, kind, doc in [
+                ("optional.json", "gx_evaluation_criteria", {"schema":"gx.evaluation_criteria/2",
+                    "dimensions":{"pose_preservation":{"max_rmsd_angstrom":2.0}}}),
+                ("inventory.json", "json_report", {"candidates":[{"candidate_id":"S1",
+                    "structure":{"path":"archive/s1.cif"}}]}),
+            ]:
+                assets.publish_bytes(namespace=study.run_id, rel_path=filename, kind=kind,
+                    data=json.dumps(doc), run_id=study.run_id, actor="test", provenance={})
+            table = audit.build_evidence_table(study.conn, study.run_id)
+            self.assertFalse(table["summary_facts"]["has_molecular_promotion_criteria"])
+            self.assertEqual(table["rows"], [])
+            rendered = audit.render_evidence_table_markdown(table)
+            self.assertIn("archive/s1.cif", rendered)
+            for irrelevant in ("EC4", "Kd", "可晋级"):
+                self.assertNotIn(irrelevant, rendered)
+            quality = dict(candidate="S1", dimension="file_integrity", metric_id="readable_bytes", value=24,
+                           operator=">=", threshold=1, source_artifact_ref=table["structure_inventory"][0]["source_artifact_ref"])
+            observed = audit.build_evidence_table(study.conn, study.run_id, explicit_observations=[quality])
+            self.assertEqual(observed["rows"][0]["status"], "MET")
+            self.assertFalse(observed["summary_facts"]["has_molecular_promotion_criteria"])
+
+    def test_formal_enzyme_result_precedes_inventory_and_retains_both_sources(self):
+        with tempfile.TemporaryDirectory() as tmp, CloseStudy(Path(tmp)) as study:
+            receipt = ArtifactService(study.conn).publish_bytes(namespace=study.run_id, rel_path="assets.json",
+                kind="json_report", data=json.dumps({"candidates":[{"candidate_id":"S1","structure":{"path":"s1.cif"}}]}),
+                run_id=study.run_id, actor="test", provenance={})
+            table = audit.build_evidence_table(study.conn, study.run_id)
+            claim = "该变体已通过实验证实。"
+            grounded = audit.enforce_evidence_grounded_presentation(evidence_table=table, draft_title=None,
+                draft_summary=claim, draft_rationale="待复测", zh=True)
+            result = dict(goal="酶的热稳定性", materials=[], jobs=[], claims=[], predictions=[], decisions=[], reports=[],
+                post_read_actions=[], rejected_decisions=[], revisions=[],
+                closure={"decision_ref":"d","committed_event":1,"closed_event":2,"operation":{"unresolved":[]}},
+                final_decision={"rendered":{"reason":claim,"rationale":"待复测","unresolved":[]},"evidence_refs":[]},
+                grounded_presentation=grounded, evidence_table=table,
+                enzyme_formal_summary={"grounded_summary":"目标工况配对实测 0/3（UNASSESSED）。", "reviews":[],
+                                      "epistasis_reviews":[],"literature_attributions":[]})
+            page = research_page.page(result)
+            first = page.split("## ",1)[0]
+            self.assertIn("配对实测 0/3", first)
+            self.assertNotIn(claim, first)
+            self.assertLess(first.index("配对实测 0/3"), first.index("候选结构附件"))
+            self.assertIn(receipt.artifact_ref,page)
+            self.assertIn(claim,page)

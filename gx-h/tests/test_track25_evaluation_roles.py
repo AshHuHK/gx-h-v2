@@ -70,7 +70,12 @@ class RoleEvidenceExport(unittest.TestCase):
 
     def test_conflict_across_job_publications_excludes_only_that_evaluation(self):
         s,work=self.study()
+        # This frozen rule also requires two site contacts. Supply the independent
+        # measurement in each clean evaluation so this scenario still isolates the role conflict.
+        clean = self.row("X", "different", "candidate_eval")
+        clean["scores"] = [{"metric":"hotspot_hits","value":2,"capability":"colabfold-af2-fold@25"}]
         disputed = self.row("X","reused")
+        second = dict(disputed, scores=[{"metric":"hotspot_hits","value":2,"capability":"boltz2-fold@25"}])
         control = dict(disputed,eval_role="positive_control")
         richer = self.cohort([control])
         richer["produced_by"] = {"capability":"colabfold-af2-fold@25", "env_id":"control-plane-python",
@@ -78,16 +83,16 @@ class RoleEvidenceExport(unittest.TestCase):
         self.validate(richer)
         refs=self.settle(s,"gxj_first","colabfold-af2-fold",{
             "candidate.json":self.cohort([disputed], "candidate_eval"), "controls.json":richer,
-            "clean.json":self.cohort([self.row("X","different","candidate_eval")])})
+            "clean.json":self.cohort([clean])})
         self.settle(s,"gxj_second","boltz2-fold",{
-            "separate-job.json":self.cohort([disputed],"candidate_eval"),
+            "separate-job.json":self.cohort([second],"candidate_eval"),
             "standalone.json":self.cohort([self.row("C","standard","positive_control")])})
         first,second=refs["candidate.json"],refs["controls.json"]
         result,md=self.export(s,work)
         t=result["evidence_table"]
         x=next(m for m in t["molecule_adjudications"] if m["candidate"]=="X")
         self.assertEqual(x["candidate_eval_count"],2)
-        self.assertEqual(x["metric_state_counts"]["MET"],2)
+        self.assertEqual(x["metric_state_counts"]["MET"],4)
         self.assertEqual(result["promotable_candidates"],["X"])
         self.assertEqual([m["candidate"] for m in t["control_results"]],["C"])
         conflict,=t["role_conflicts"]

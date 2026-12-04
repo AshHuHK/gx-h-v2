@@ -17,6 +17,7 @@ Design invariants:
 from __future__ import annotations
 
 import gzip
+from functools import lru_cache
 import json
 import math
 import re
@@ -26,8 +27,9 @@ from typing import Any, Mapping
 from .. import metrics
 from ..artifacts import ArtifactService
 from ..domain import clock, ids
+from ..errors import GxError
 from ..persistence import store
-from . import evaluation_roles, handoff_adapters, upgrade_flags
+from . import evaluation_roles, handoff_adapters, manifest, molecule_adjudication, upgrade_flags
 
 try:
     import gx_struct_math as _sm
@@ -203,6 +205,8 @@ def _parse_criteria_doc(doc: Mapping[str, Any], *, ref: str | None = None, sha: 
         "criteria_unresolved": False,
         "confidence_gates": gates if isinstance(gates, list) else [],
         "raw_dimensions": dims,
+        **({"divergence_adjudication_policy": molecule_adjudication.SCOPED}
+           if doc.get("divergence_adjudication_policy") == molecule_adjudication.SCOPED else {}),
     }
 
 
@@ -708,6 +712,31 @@ def _published_model_structure(conn, assets, job_id, structure, sha, through_eve
         return None
 
 
+_SITE_METRICS = ("effective_hotspot_hits", "hotspot_contacts_count", "hotspot_hits", "site_contact_hits")
+_POSE_METRIC = "complex_binder_pose_rmsd_angstrom"
+
+
+def _required_readings(criteria):
+    """Only an explicitly binding, numerically comparable rule requires a measurement."""
+    dims = criteria.get("raw_dimensions") or {}
+    rules = {}
+    for name, metrics, operator, key, unit in (
+        ("site_contact", _SITE_METRICS, ">=", "min_hotspot_hits", "1"),
+        ("pose_preservation", (_POSE_METRIC,), "<=", "max_pose_rmsd_angstrom", "angstrom"),
+    ):
+        dim = dims.get(name) or {}
+        threshold = dim.get(key)
+        valid = type(threshold) in (int, float) and math.isfinite(threshold)
+        if valid:
+            valid = (threshold >= 0 and threshold == int(threshold)) if name == "site_contact" else threshold > 0
+        if dim.get("required") is True and valid:
+            rules[name] = (metrics, operator, threshold, unit)
+    if criteria.get("direct_rmsd_required"):
+        rules["inter_model_consensus"] = (("direct_inter_model_ligand_rmsd_angstrom",), "<=",
+                                          criteria["max_inter_model_rmsd_angstrom"], "angstrom")
+    return rules
+
+
 def _audit_job_structure_hotspots(
     conn: sqlite3.Connection,
     assets: ArtifactService,
@@ -1047,6 +1076,7 @@ def build_evidence_table(
 
     rows: list[dict[str, Any]] = []
     structure_inventory = []
+    parent_bindings = {}
     evaluation_records: list[dict[str, Any]] = []
     role_sources = evaluation_roles.Publications(conn, run_id, through_event,
         lambda ref, sha: _load_published_json(conn, assets, run_id, ref, sha), EVAL_ROLES)
@@ -1613,6 +1643,12 @@ def build_evidence_table(
                     res_strategy = str(hs_audit.get("hotspot_resolution_strategy") or "")
                     excl_by_clash = max(0, raw_hits - eff_hits)
                     hs_unresolved_affects_gate = (not crit_unresolved) and (audit_verdict == "UNASSESSED")
+                    site_value = eff_hits
+                    if ("site_contact" in _required_readings(eval_criteria) and
+                            (unresolved_hs or audit_verdict == "UNASSESSED") and
+                            not any(detail.get("resolved") for detail in hs_audit.get("hotspot_details") or ())):
+                        site_value = None
+                        hs_unresolved_affects_gate = True
                     hs_note = (
                         f"CRITERIA_UNRESOLVED: criteria_sha256={crit_sha}; "
                         if crit_unresolved else ""
@@ -1633,7 +1669,7 @@ def build_evidence_table(
                         "capability": cap,
                         "job_id": job_id,
                         "metric_id": "effective_hotspot_hits",
-                        "value": float(eff_hits),
+                        "value": float(site_value) if site_value is not None else None,
                         "unit": "1",
                         "operator": ">=" if min_hs_thr is not None else None,
                         "threshold": float(min_hs_thr) if min_hs_thr is not None else None,
@@ -1659,7 +1695,7 @@ def build_evidence_table(
                     )
                     eval_metrics.append({
                         "metric_id": "effective_hotspot_hits",
-                        "value": eff_hits,
+                        "value": site_value,
                         "raw_hotspot_hits": raw_hits,
                         "cross_interface_severe_clash_count": severe_clashes,
                         "unresolved_hotspot_count": unresolved_hs,
@@ -1681,7 +1717,7 @@ def build_evidence_table(
                     dim = "interface_developability_ec4" if cap_id == "eval-macrocycle-interface-developability" else "auxiliary_score"
                     thr = None
                     op = None
-                    if mid in ("hotspot_contacts_count", "hotspot_hits", "site_contact_hits") and min_hs_thr is not None and hs_audit is None:
+                    if mid in _SITE_METRICS[1:] and min_hs_thr is not None and hs_audit is None:
                         thr = float(min_hs_thr)
                         op = ">="
                     obs_list.append({
@@ -1705,9 +1741,7 @@ def build_evidence_table(
                         "reported_verdict": verdicts.get("overall_verdict"),
                     })
 
-                    # A measured frozen site comparison remains binding when the reference pose is advisory.
-                    if (thr is not None and eval_criteria.get("pose_required") is False
-                            and (eval_criteria.get("raw_dimensions", {}).get("site_contact") or {}).get("required") is True):
+                    if thr is not None and "site_contact" in _required_readings(eval_criteria):
                         eval_metrics.append({"metric_id": mid, "value": float(val), "threshold": thr,
                                              "status": "MET" if _compare(float(val), op, thr) else "UNMET"})
 
@@ -1751,6 +1785,8 @@ def build_evidence_table(
                     **({"observed_structure_ref": structure_evidence} if structure_evidence else {}),
                 })
                 role_group["records"].append((evaluation_records[-1], obs_list[first_observation:]))
+                rec = evaluation_records[-1]
+                parent_bindings[id(rec)] = (lineage, cand, (doc.get("produced_by") or {}).get("model_identity") or {})
                 if job_id:
                     aliases = [aref]
                     published_evaluations[identity] = aliases
@@ -2129,6 +2165,110 @@ def build_evidence_table(
         elif "UNASSESSED" in m_stats:
             ec3_unassessed_mol_targets.add((rmk, rts))
 
+    @lru_cache(maxsize=None)
+    def conformer_output(job, digest):
+        return _published_model_structure(conn, assets, job, {}, digest, through_event) if digest else None
+
+    @lru_cache(maxsize=None)
+    def visible_pin(ref, digest):
+        return conn.execute("""SELECT a.job_id, j.capability_id, a.created_at, j.created_at, a.bytes
+            FROM artifacts a LEFT JOIN jobs j USING(job_id)
+            WHERE a.run_id=? AND a.artifact_ref=? AND a.sha256=? AND a.published=1
+            AND EXISTS (SELECT 1 FROM events e WHERE e.run_id=a.run_id AND e.kind='artifact.published'
+                        AND e.subject_id=a.artifact_ref AND (? IS NULL OR e.event_id<=?))""",
+            (run_id, ref, digest, through_event, through_event)).fetchone()
+
+    @lru_cache(maxsize=None)
+    def bound_parent(ref, digest):
+        return _load_published_json(conn, assets, run_id, ref, digest) if visible_pin(ref, digest) else None
+
+    @lru_cache(maxsize=None)
+    def sealed_job(job):
+        if not job or not _job_settled_through_event(conn, run_id, job, through_event):
+            return {}
+        try:
+            proof = manifest.read_manifest(conn, job, missing_ok=True) or {}
+        except GxError:
+            return {}
+        if (proof.get("admission") or {}).get("run_id") != run_id or (proof.get("completion") or {}).get("status") != "SUCCEEDED":
+            return {}
+        return proof
+
+    def certified(ref, digest):
+        pin = visible_pin(ref, digest)
+        if not pin:
+            return False
+        return any(o.get("artifact_ref") == ref and o.get("sha256") == digest == o.get("runner_sha256")
+                   and o.get("bytes") == pin[4] for o in sealed_job(pin[0]).get("completion", {}).get("outputs", ()))
+
+    def sealed_inputs(job):
+        return {p["role"]: p for p in sealed_job(job).get("admission", {}).get("inputs", ())}
+
+    def proven_scope(rec, rule, cand, lineage):
+        # Use only the admitted structure and cohort at this cutoff. A predicted output
+        # structure is a separate coordinate system from the parent's declared conformer.
+        inputs = sealed_inputs(rec.get("job_id"))
+        structure, criterion, target = (inputs.get(k) or {} for k in ("structure", "evaluation_criteria", "target_spec"))
+        parent = inputs.get("parent_cohort") or inputs.get("candidate_cohort") or {}
+        member = cand.get("member_id") or lineage.get("member_id") or cand.get("candidate_id")
+        d = structure.get("sha256")
+        match = lineage.get("parent_match_evidence") or {}
+        key = rec["canonical_entity_key"]
+        if not (d and molecule_adjudication.SHA256.fullmatch(d) and member and
+                d == lineage.get("input_structure_sha256") == lineage.get("conformer_structure_sha256") == match.get("matched_sha256")
+                and lineage.get("parent_match_type") == "exact_structure_sha256"
+                and match.get("member_id") == member and match.get("canonical_entity_key") == key
+                and parent.get("sha256") == lineage.get("parent_cohort_sha256")
+                and lineage.get("parent_cohort_artifact_ref", parent.get("artifact_ref")) == parent.get("artifact_ref")
+                and rule.get("source_ref") == criterion.get("artifact_ref") and rule.get("criteria_sha256") == criterion.get("sha256")
+                and rule.get("target_spec_sha256") == target.get("sha256")
+                and all(visible_pin(p.get("artifact_ref"), p.get("sha256")) for p in (structure,parent,criterion,target))):
+            return None
+        parent_doc = bound_parent(parent["artifact_ref"], parent["sha256"])
+        if not parent_doc:
+            return None
+        source_sha = conn.execute("SELECT sha256 FROM artifacts WHERE artifact_ref=? AND run_id=?",
+                                  (rec.get("source_artifact_ref"), run_id)).fetchone()
+        if not source_sha or not certified(rec["source_artifact_ref"], source_sha[0]):
+            return None
+        if not certified(parent["artifact_ref"], parent["sha256"]):
+            return None
+        hint = sealed_job(rec["job_id"]).get("admission", {}).get("parameters", {}).get("parent_member_id")
+        try:
+            members = {pair for k, row in molecule_adjudication._candidates(parent_doc) if k == key
+                       for pair in molecule_adjudication._member_pairs(key, row) if pair[1] == d and (not hint or pair[0] == hint)}
+        except GxError:
+            return None
+        if members != {(member, d, match.get("parent_evaluation_id"))}:
+            return None
+        # The scoped policy must already have been bound before generation, including
+        # the native profile-freeze and target-prep forms used by historic Runs.
+        source = visible_pin(parent["artifact_ref"], parent["sha256"])
+        generators = {source[0]} if molecule_adjudication.STAGES.get(source[1]) == "generation" else set()
+        for other in evaluations_by_key.get(key, ()):
+            if molecule_adjudication.STAGES.get(str(other.get("capability", "")).split("@")[0]) == "generation":
+                generators.add(other.get("job_id"))
+        frozen = visible_pin(criterion["artifact_ref"], criterion["sha256"])
+        target_source = visible_pin(target["artifact_ref"], target["sha256"])
+        special_freeze = (frozen[0] and certified(criterion["artifact_ref"], criterion["sha256"]) and (
+            (frozen[1] == "macrocycle-target-prep" and frozen[0] == target_source[0]
+             and certified(target["artifact_ref"], target["sha256"])) or
+            (frozen[1] == "eval-macrocycle-profile-freeze" and sealed_inputs(frozen[0]).get("target_spec") == target)))
+        if not generators:
+            return None
+        for gen in generators:
+            gen_inputs = sealed_inputs(gen)
+            created = conn.execute("SELECT created_at FROM jobs WHERE run_id=? AND job_id=?", (run_id,gen)).fetchone()
+            if (not created or not frozen[2] or frozen[2] > created[0] or gen_inputs.get("target_spec") != target
+                    or (gen_inputs.get("evaluation_criteria") != criterion and not special_freeze)):
+                return None
+        return {"member_id": member, "conformer_structure_sha256": d, "parent_identity_verified": True,
+                "target_spec_sha256": target["sha256"], "pre_frozen_policy": molecule_adjudication.SCOPED,
+                "evaluation_criteria_artifact_ref": criterion["artifact_ref"], "evaluation_criteria_sha256": criterion["sha256"]}
+
+    evaluations_by_key = {}
+    for record in evaluation_records:
+        evaluations_by_key.setdefault(record.get("canonical_entity_key"), []).append(record)
     molecule_adjudications: list[dict[str, Any]] = []
     unresolved_locks = set()
     for (mkey, ts_sha, cr_sha), recs in sorted(mol_groups.items()):
@@ -2236,14 +2376,87 @@ def build_evidence_table(
                     if st in state_counts and (len(group) == 1 or key not in seen_states):
                         state_counts[st] += 1
                     seen_states.add(key)
-        # Both the report and the verdict use the molecule, target and frozen criteria for this group.
-        # A family count or a direct observation from a different group cannot fill a required measurement.
+        required_readings = _required_readings(group_criteria)
+        local_rules = {name: rule for name, rule in required_readings.items() if name != "inter_model_consensus"}
+        scoped = group_criteria.get("divergence_adjudication_policy") == molecule_adjudication.SCOPED
+        scope_records, certified_scopes = {}, {}
+        for index, group in enumerate(candidate_groups):
+            group = [r for r in group if not r.get("ec3_side_provenance") and r.get("affects_promotion") is not False
+                     and not r.get("adjudication_exclusion")]
+            if not local_rules or not group:
+                continue
+            rec = group[0]
+            stage = _sm.infer_architecture_family(rec.get("capability"))[1] if _sm is not None else "unknown"
+            if stage not in ("unknown", "stage2"):
+                continue
+            lineage, candidate, model = parent_bindings.get(id(rec), ({}, {}, {}))
+            proof = proven_scope(rec, group_criteria, candidate, lineage) if scoped and len(candidate_groups) > 1 else None
+            # Different jobs can publish a common coordinate without having permission to
+            # select a divergent conformer. The exception additionally requires proven_scope.
+            d = rec.get("conformer_structure_sha256")
+            verified = None
+            if proof:
+                verified = proof["conformer_structure_sha256"]
+            elif len(candidate_groups) > 1:
+                bound = sealed_inputs(rec.get("job_id")).get("structure") or {}
+                claimed = lineage.get("conformer_structure_sha256") or lineage.get("input_structure_sha256")
+                if claimed and claimed == bound.get("sha256") and visible_pin(bound.get("artifact_ref"), claimed):
+                    verified = claimed
+                elif not claimed and d and conformer_output(rec.get("job_id"), d):
+                    verified = d
+            source = rec.get("evaluation_source_id") or f"{rec.get('source_artifact_ref')}:{rec['evaluation_id']}:{index}"
+            coord = verified or f"evaluation:{source}"
+            scope_records.setdefault(coord, []).extend(group)
+            certified_scopes.setdefault(coord, []).append((proof, rec, candidate, model))
+
+        if local_rules and not scope_records and any(r.get("ec3_side_provenance") for r in cand_evals):
+            scope_records["candidate"] = []
+
+        missing_readings, scoped_dispositions = {}, []
+        non_orthogonal = set()
+        locally_covered = {mid for ids_, _, _, _ in local_rules.values() for mid in ids_}
+        for scope, records in scope_records.items():
+            states = {}
+            for name, (metric_ids, operator, threshold, unit) in local_rules.items():
+                states[name] = {m.get("status") for r in records for m in r.get("metrics", ())
+                                if m.get("metric_id") in metric_ids and m.get("affects_promotion") is not False
+                                and not m.get("adjudication_exclusion")}
+                if not states[name]:
+                    missing_readings.setdefault(name, []).append(scope)
+            if scoped and len(scope_records) > 1:
+                families = {r.get("architecture_family") for r in records} & set(ortho["independent_evaluator_families"])
+                complete = all(s == {"MET"} for s in states.values())
+                if consensus_required and len(families) < min_indep:
+                    complete = False
+                for proof, rec, cand, model in certified_scopes.get(scope, ()):
+                    chemistry = cand.get("chemical_identity") or {}
+                    raw = cand.get("raw_measurements") or {}
+                    invalid = (any(chemistry.get(key) is False for key in ("confirmed", "required_endpoints_present", "receptor_present"))
+                               or bool(chemistry.get("proxy_substitution_count") or chemistry.get("same_sequence_entity_collision"))
+                               or any(raw.get(key) == 0 for key in ("chemical_identity_confirmed_flag",
+                                          "required_endpoints_present_flag", "receptor_present_flag"))
+                               or bool(raw.get("proxy_substitution_count") or raw.get("same_sequence_entity_collision_flag")))
+                    if (raw.get("orthogonality_non_af2_required_flag") or
+                            model.get("orthogonality_status") == "same_architecture_heldout_weights"):
+                        non_orthogonal.add(rec["evaluation_id"])
+                    reported = rec.get("reported_verdict")
+                    disposition = ("REJECTED" if reported == "REJECTED" else "PROMOTABLE"
+                            if reported == "PROMOTABLE" and complete and not invalid else "INSUFFICIENT_EVIDENCE")
+                    info = dict(proof or {}, canonical_entity_key=mkey, evaluation_id=rec["evaluation_id"],
+                                stage="stage2", disposition=disposition)
+                    scoped_dispositions.append(info)
+                    if any("MET" in s and "UNMET" in s for s in states.values()):
+                        scoped_dispositions.append(dict(info, disposition="REJECTED"))
+
+        # Direct RMSD is a comparison across engines on this molecule, target and rule.
+        # The pose/site checks above retain the scope of each evaluated conformer.
         direct_missing = group_criteria.get("direct_rmsd_required") is True and bool(cand_evals) and not any(
             _participates_in_adjudication(r) and r.get("ec3_side_provenance") and cr_sha and r.get("criteria_sha256") == cr_sha
             and ts_sha and r.get("target_spec_sha256") == ts_sha for r in cand_evals
         )
         if direct_missing:
-            state_counts["UNASSESSED"] += 1
+            missing_readings["inter_model_consensus"] = []
+        state_counts["UNASSESSED"] += len(missing_readings)
         if state_counts["CONTRADICTED"] > 0:
             mol_verdict = "CONTRADICTED"
         elif state_counts["UNMET"] > 0:
@@ -2270,18 +2483,43 @@ def build_evidence_table(
         else:
             mol_verdict = "UNASSESSED"
 
+        promoted_conformers = []
+        if (scoped_dispositions and mol_verdict != "PROMOTABLE" and not direct_missing
+                and not family_gate_missing and not any_criteria_unresolved and not state_counts["CONTRADICTED"]):
+            other_block = any(m.get("status") in {"UNMET", "UNASSESSED", "CONTRADICTED"}
+                for r in cand_evals if r.get("affects_promotion") is not False and not r.get("adjudication_exclusion")
+                for m in r.get("metrics", ()) if m.get("affects_promotion") is not False
+                and m.get("metric_id") not in locally_covered)
+            if not other_block:
+                for rec in cand_evals:
+                    cap = str(rec.get("capability") or "").split("@")[0]
+                    if molecule_adjudication.STAGES.get(cap) == "stage1":
+                        raw = rec.get("reported_verdict") or "INSUFFICIENT_EVIDENCE"
+                        lineage, _, _ = parent_bindings.get(id(rec), ({}, {}, {}))
+                        scoped_dispositions.append({"canonical_entity_key": mkey, "stage": "stage1",
+                            "evaluation_id": rec["evaluation_id"], "conformer_structure_sha256": lineage.get("conformer_structure_sha256"),
+                            "disposition": "STAGE1_PASSED" if raw == "PROMOTABLE" else raw})
+                scoped_result = molecule_adjudication.adjudicate(scoped_dispositions, [mkey], non_orthogonal_eval_ids=non_orthogonal)
+                promoted_conformers = scoped_result["unique_molecules"][0]["promoted_conformers"]
+            if promoted_conformers:
+                mol_verdict = "PROMOTABLE"
+
         # Prefer sequence-like candidate display name over canonical_entity_key prefix if available
         cand_display = next(
             (str(r.get("candidate")) for r in recs if r.get("candidate") and ":" not in str(r.get("candidate"))),
             recs[0].get("candidate") if recs else mkey,
         )
-        if direct_missing:
+        for name, scopes in missing_readings.items():
+            metric_ids, operator, threshold, unit = required_readings[name]
             rows.append({
-                "candidate": cand_display, "canonical_entity_key": mkey, "dimension": "inter_model_consensus",
-                "capability": "frozen_evaluation_criteria", "metric_id": "direct_inter_model_ligand_rmsd_angstrom",
-                "value": None, "unit": "angstrom", "operator": "<=", "threshold": group_criteria["max_inter_model_rmsd_angstrom"],
+                "candidate": cand_display, "canonical_entity_key": mkey,
+                "dimension": {"site_contact": "site_contact_clash_filtered", "pose_preservation": "cross_model_pose_rmsd",
+                              "inter_model_consensus": "inter_model_consensus"}[name],
+                "capability": "frozen_evaluation_criteria", "metric_id": metric_ids[0],
+                "value": None, "unit": unit, "operator": operator, "threshold": threshold,
                 "source_artifact_ref": None, "criteria_sha256": cr_sha, "target_spec_sha256": ts_sha,
                 "raw_display": "UNASSESSED", "eval_role": "candidate_eval", "status": "UNASSESSED",
+                "criteria_source_ref": group_criteria.get("source_ref"), "uncovered_scopes": scopes,
             })
         if formal_consensus and cand_evals:
             rows.append({
@@ -2310,6 +2548,8 @@ def build_evidence_table(
             "orthogonality": ortho,
             "metric_state_counts": state_counts,
             "molecule_verdict": mol_verdict,
+            **({"adjudication_basis": "pre_frozen:" + molecule_adjudication.SCOPED,
+                "promoted_conformers": promoted_conformers} if promoted_conformers else {}),
             "evaluation_ids": [group[0]["evaluation_id"] for group in candidate_groups],
         })
 
@@ -2687,7 +2927,11 @@ def render_evidence_table_markdown(evidence_table: Mapping[str, Any], *, zh: boo
                 fams = f"{len(qualified)}/{ortho['min_independent_families']} · {role} · {', '.join(qualified) or '—'}"
             sc = m.get("metric_state_counts") or {}
             cnt_txt = f"{sc.get('MET', 0)}/{sc.get('UNMET', 0)}/{sc.get('CONTRADICTED', 0)}/{sc.get('UNASSESSED', 0)}"
-            lines.append(f"| {m.get('candidate') or m.get('canonical_entity_key')} | {fams} | {cnt_txt} | **{m.get('molecule_verdict')}** |")
+            scope = ", ".join(f"{c['member_id']} ({c['conformer_structure_sha256']})" for c in m.get("promoted_conformers", ()))
+            verdict = f"**{m.get('molecule_verdict')}**"
+            if scope:
+                verdict += (" · 通过构象 " if zh else " · passing conformer ") + scope
+            lines.append(f"| {m.get('candidate') or m.get('canonical_entity_key')} | {fams} | {cnt_txt} | {verdict} |")
         lines.append("")
     if rows:
         header = "## 客观证据表（同源事实）" if zh else "## Programmatic Evidence Table (Same-Source Facts)"
@@ -2710,7 +2954,10 @@ def render_evidence_table_markdown(evidence_table: Mapping[str, Any], *, zh: boo
                     rule += " (仅参考)" if zh else " (reference only)"
             val_txt = r.get("raw_display") or ("UNASSESSED" if r.get("value") is None else str(r.get("value")))
             ref_pose = r.get("reference_pose_ref") or "—"
-            src = ", ".join(r.get("source_artifact_refs") or ()) or r.get("source_artifact_ref") or "—"
+            src = ", ".join(r.get("source_artifact_refs") or ()) or r.get("source_artifact_ref")
+            if not src:
+                source_rule = r.get("criteria_source_ref")
+                src = (("冻结判据 " if zh else "frozen criteria ") + source_rule) if source_rule else "—"
             ec = r.get("execution_conditions") if isinstance(r.get("execution_conditions"), Mapping) else None
             cond_txt = str(ec.get("summary_zh" if zh else "summary_en") or "").strip() if ec else ""
             dim_tool = f"{r.get('dimension', '')} · {r.get('capability', '')}".strip(" ·")

@@ -111,8 +111,10 @@ class FrozenPoseTests(unittest.TestCase):
                 for name, value, raw_status in (("above", 3, "UNMET"), ("below", 1, "MET"), ("missing", None, "UNASSESSED")):
                     readings = [r for r in table["rows"] if r["candidate"] == name and r["metric_id"] == POSE]
                     if required and value is None:
-                        # Missing mandatory reference poses retain the historical export semantics.
-                        self.assertFalse(readings)
+                        # A binding pose comparison now reports its missing measurement once.
+                        missing, = readings
+                        self.assertEqual((missing["value"], missing["threshold"], missing["criteria_sha256"]), (None, 2, pin))
+                        self.assertEqual(missing["status"], "UNASSESSED")
                         self.assertEqual(by_name[name]["molecule_verdict"], "UNASSESSED")
                         continue
                     row, = readings

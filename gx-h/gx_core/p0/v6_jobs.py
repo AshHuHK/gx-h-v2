@@ -1187,6 +1187,8 @@ def _record_wait(conn, node, error):
         # A node now parked on a non-CPU precondition (e.g., budget, hold, env) must not hold
         # the head of job_cpu_waits and head-of-line deadlock runnable CPU nodes behind it.
         _release_cpu_wait(conn, node)
+        if details.get("rule") == "gpu_queue_wait":
+            wait = reason
     encoded = ids.canonical_json(wait)
     prior = conn.execute("SELECT wait_json FROM v6_node_waits WHERE node_id=?", (node["node_id"],)).fetchone()
     if prior and prior[0] == encoded:
@@ -1195,6 +1197,15 @@ def _record_wait(conn, node, error):
         cur = _node(tx, node["run_id"], node["node_id"])
         if cur["status"] not in ("PENDING", "RUNNING"):
             return
+        if details.get("rule") == "gpu_queue_wait":
+            # Keep the latest estimate, but emit an event only when entering this wait.
+            refreshed = tx.execute(
+                "UPDATE v6_node_waits SET wait_json=? WHERE node_id=? "
+                "AND json_extract(wait_json,'$.details.rule')='gpu_queue_wait'",
+                (encoded, node["node_id"]),
+            )
+            if refreshed.rowcount:
+                return
         changed = tx.execute(
             "INSERT INTO v6_node_waits VALUES(?,?) ON CONFLICT(node_id) DO UPDATE "
             "SET wait_json=excluded.wait_json WHERE wait_json<>excluded.wait_json",

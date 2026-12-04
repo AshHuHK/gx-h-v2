@@ -322,6 +322,8 @@ CREATE TABLE IF NOT EXISTS rsi_experiences (
     derived_same_origin_samples INTEGER NOT NULL DEFAULT 0,
     verifier_explanation TEXT,
     controls_verified_json TEXT,
+    provenance_json TEXT,
+    verified_at TEXT,
     retract_reason TEXT,
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL,
@@ -375,6 +377,13 @@ CREATE TABLE IF NOT EXISTS rsi_outcomes (
 
 def _ensure_site_schema_upgrades(conn: sqlite3.Connection) -> None:
     """Idempotently upgrade legacy `site_rsi.db` schemas including SQLite table rebuild for NOT NULL removal."""
+    rx_cols = {r[1] for r in conn.execute("PRAGMA table_info(rsi_experiences)").fetchall()}
+    for col, ddl in (
+        ("provenance_json", "TEXT"),
+        ("verified_at", "TEXT"),
+    ):
+        if col not in rx_cols:
+            conn.execute(f"ALTER TABLE rsi_experiences ADD COLUMN {col} {ddl}")
     exp_cols = {r[1] for r in conn.execute("PRAGMA table_info(rsi_exposures)").fetchall()}
     for col, ddl in (
         ("node_ref", "TEXT"),
@@ -550,6 +559,31 @@ def _canary_allows(canary_rules: list[dict[str, Any]], cap_id: str, cap_ver: str
     return False
 
 
+def _normalize_provenance(
+    *,
+    source_run_id: str,
+    source_recovery_job_id: str | None = None,
+    source_failed_job_id: str | None = None,
+    verifier_explanation: str | None = None,
+    provenance: Mapping[str, Any] | str | None = None,
+) -> dict[str, Any]:
+    prov: dict[str, Any] = {"source_run_id": str(source_run_id)}
+    if source_recovery_job_id:
+        prov["source_ref"] = str(source_recovery_job_id)
+    if source_failed_job_id:
+        prov["source_context_id"] = str(source_failed_job_id)
+    if verifier_explanation:
+        prov["verifier_explanation"] = str(verifier_explanation)
+    if isinstance(provenance, Mapping):
+        for k, v in provenance.items():
+            if v is not None and k != "provenance_key":
+                prov[str(k)] = v
+    elif isinstance(provenance, str) and provenance.strip():
+        prov["source_label"] = provenance.strip()
+    prov["provenance_key"] = ids.sha256_of_obj(prov)[:16]
+    return prov
+
+
 class SiteRsiStore:
     """Site-level experience store separated from per-run execution graphs."""
 
@@ -580,13 +614,17 @@ class SiteRsiStore:
         macro_spec: Mapping[str, Any] | None = None,
         controls_verified: Mapping[str, bool] | None = None,
         requested_status: str = "shadow",
+        provenance: Mapping[str, Any] | str | None = None,
     ) -> dict[str, Any]:
-        """Register an extracted experience with strict anti-blind-pairing provenance checks.
+        """Register an extracted experience with strict anti-blind-pairing & multi-provenance coexistence.
 
-        If `explicit_retry_link_verified` OR `chain_integrity_verified` is False, status is
-        forced to `pending_verification` (never promoted by temporal proximity alone).
-        Promotion to `shadow` / `canary` / `active` also requires verified positive, boundary,
-        and legitimate-control checks when `requested_status` is `canary` or `active`.
+        - If `explicit_retry_link_verified` OR `chain_integrity_verified` is False, status is
+          forced to `pending_verification` (never promoted by temporal proximity alone).
+        - Promotion to `canary` / `active` requires verified positive, boundary, and
+          legitimate-heterogeneous controls.
+        - For `ToolPrior`: distinct `(capability_version, applicability, provenance)` records
+          NEVER overwrite older evidence sources; colliding IDs from distinct provenances or
+          conditions coexist under a provenance-qualified ID while leaving prior records intact.
         """
         if kind not in EXPERIENCE_KINDS:
             raise ValueError(f"Unsupported experience kind {kind!r}")
@@ -609,12 +647,56 @@ class SiteRsiStore:
             effective_status = requested_status
             quarantine_reason = None
 
+        prov = _normalize_provenance(
+            source_run_id=source_run_id,
+            source_recovery_job_id=source_recovery_job_id,
+            source_failed_job_id=source_failed_job_id,
+            verifier_explanation=verifier_explanation,
+            provenance=provenance,
+        )
+        app_json = ids.canonical_json(dict(applicability))
         now = clock.now_iso()
+        verified_at = now if effective_status in ("canary", "active") else None
+        eff_experience_id = experience_id
+        coexisting_with: list[str] = []
+
         conn = _connect_site_db(self.db_path, create=True)
         if conn is None:
             raise RuntimeError(f"Unable to open site RSI store at {self.db_path}")
         with closing(conn):
             with conn:
+                if kind == "ToolPrior":
+                    existing = conn.execute(
+                        "SELECT * FROM rsi_experiences WHERE experience_id=? AND experience_version=?",
+                        (eff_experience_id, int(experience_version)),
+                    ).fetchone()
+                    if existing is not None:
+                        old_prov_raw = existing["provenance_json"] if "provenance_json" in existing.keys() else None
+                        try:
+                            old_prov = json.loads(old_prov_raw) if old_prov_raw else {}
+                        except ValueError:
+                            old_prov = {}
+                        old_pkey = old_prov.get("provenance_key") or ids.sha256_of_obj([
+                            existing["source_run_id"],
+                            existing["source_recovery_job_id"],
+                            existing["verifier_explanation"],
+                        ])[:16]
+                        different_identity = (
+                            old_pkey != prov["provenance_key"]
+                            or existing["source_run_id"] != source_run_id
+                            or (existing["source_recovery_job_id"] or "") != (source_recovery_job_id or "")
+                            or existing["capability_version"] != capability_version
+                            or existing["applicability_json"] != app_json
+                        )
+                        if different_identity:
+                            # Coexist cleanly rather than overwriting the older evidence source!
+                            coexisting_with.append(eff_experience_id)
+                            eff_experience_id = f"{experience_id}__p_{prov['provenance_key'][:12]}"
+                        elif existing["status"] in ("active", "canary") and effective_status in ("shadow", "pending_verification"):
+                            # Never silently downgrade an already verified prior back to shadow
+                            effective_status = existing["status"]
+                            verified_at = (existing["verified_at"] if "verified_at" in existing.keys() else None) or now
+
                 conn.execute(
                     """INSERT INTO rsi_experiences(
                         experience_id, experience_version, kind, status,
@@ -623,8 +705,9 @@ class SiteRsiStore:
                         source_run_id, source_failed_job_id, source_recovery_job_id,
                         explicit_retry_link_verified, chain_integrity_verified,
                         distinct_runs, distinct_original_objects, derived_same_origin_samples,
-                        verifier_explanation, controls_verified_json, created_at, updated_at
-                    ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                        verifier_explanation, controls_verified_json, provenance_json, verified_at,
+                        created_at, updated_at
+                    ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
                     ON CONFLICT(experience_id, experience_version) DO UPDATE SET
                         status=excluded.status,
                         applicability_json=excluded.applicability_json,
@@ -638,16 +721,18 @@ class SiteRsiStore:
                         derived_same_origin_samples=excluded.derived_same_origin_samples,
                         verifier_explanation=excluded.verifier_explanation,
                         controls_verified_json=excluded.controls_verified_json,
+                        provenance_json=excluded.provenance_json,
+                        verified_at=COALESCE(excluded.verified_at, rsi_experiences.verified_at),
                         updated_at=excluded.updated_at""",
                     (
-                        experience_id,
+                        eff_experience_id,
                         int(experience_version),
                         kind,
                         effective_status,
                         capability_id,
                         capability_version,
                         handoff_edge,
-                        ids.canonical_json(dict(applicability)),
+                        app_json,
                         hint_title,
                         hint_body,
                         ids.canonical_json(dict(macro_spec)) if macro_spec is not None else None,
@@ -661,6 +746,8 @@ class SiteRsiStore:
                         int(derived_same_origin_samples),
                         verifier_explanation,
                         ids.canonical_json(ctrl),
+                        ids.canonical_json(prov),
+                        verified_at,
                         now,
                         now,
                     ),
@@ -669,16 +756,21 @@ class SiteRsiStore:
             "rsi_experience_extracted",
             run_id=source_run_id,
             telemetry_purpose=TELEMETRY_PURPOSE_EXTRACT,
-            experience_id=experience_id,
+            experience_id=eff_experience_id,
             experience_version=int(experience_version),
             effective_status=effective_status,
         )
         return {
-            "experience_id": experience_id,
+            "experience_id": eff_experience_id,
             "experience_version": int(experience_version),
             "kind": kind,
             "status": effective_status,
             "quarantine_reason": quarantine_reason,
+            "capability_version": capability_version,
+            "applicability": dict(applicability),
+            "provenance": prov,
+            "verified_at": verified_at,
+            **({"coexisting_with": coexisting_with} if coexisting_with else {}),
             "denominators": {
                 "distinct_runs": int(distinct_runs),
                 "distinct_original_objects": int(distinct_original_objects),
@@ -734,12 +826,23 @@ class SiteRsiStore:
                    WHERE (capability_version=? OR (capability_id=? AND capability_version='*'))
                      AND status IN ('active', 'canary', 'shadow')
                      AND explicit_retry_link_verified=1
-                     AND chain_integrity_verified=1
-                   ORDER BY CASE status WHEN 'active' THEN 0 WHEN 'canary' THEN 1 ELSE 2 END,
-                            experience_version DESC, experience_id ASC""",
+                     AND chain_integrity_verified=1""",
                 (eff_resolved_cap, cap_id),
             ).fetchall()
-            matched_rows = []
+            # Preload post-use outcome counts per (experience_id, experience_version) for verified ranking.
+            outcome_stats: dict[tuple[str, int], tuple[int, int]] = {}
+            for orow in conn.execute(
+                """SELECT experience_id, experience_version,
+                          SUM(CASE WHEN scientific_acceptance_applicable=1 AND final_artifact_accepted=1 THEN 1 ELSE 0 END) AS acc,
+                          SUM(CASE WHEN scientific_acceptance_applicable=1 AND (final_artifact_accepted=0 OR scientific_rejection_detected=1) THEN 1 ELSE 0 END) AS rej
+                   FROM rsi_outcomes GROUP BY experience_id, experience_version"""
+            ).fetchall():
+                outcome_stats[(orow["experience_id"], int(orow["experience_version"]))] = (
+                    int(orow["acc"] or 0),
+                    int(orow["rej"] or 0),
+                )
+
+            candidates: list[tuple[Any, dict[str, Any], dict[str, Any]]] = []
             for r in rows:
                 if handoff_edge and r["handoff_edge"] and r["handoff_edge"] != handoff_edge:
                     continue
@@ -749,18 +852,73 @@ class SiteRsiStore:
                     continue
                 if not isinstance(app, dict):
                     continue
-                if _matches_conditions(app, input_conditions):
-                    matched_rows.append((r, app))
-                if len(matched_rows) >= cap_limit:
-                    break
+                if not _matches_conditions(app, input_conditions):
+                    continue
+                rkeys = set(r.keys())
+                raw_prov = r["provenance_json"] if "provenance_json" in rkeys else None
+                try:
+                    prov = json.loads(raw_prov) if raw_prov else {}
+                except ValueError:
+                    prov = {}
+                if not isinstance(prov, dict):
+                    prov = {}
+                prov.setdefault("source_run_id", r["source_run_id"])
+                if r["source_recovery_job_id"]:
+                    prov.setdefault("source_ref", r["source_recovery_job_id"])
+                if r["verifier_explanation"]:
+                    prov.setdefault("verifier_explanation", r["verifier_explanation"])
+                candidates.append((r, app, prov))
+
+            def _rank_key(item: tuple[Any, dict[str, Any], dict[str, Any]]) -> tuple[Any, ...]:
+                r, app, _ = item
+                st = r["status"]
+                status_tier = 0 if st == "active" else (1 if st == "canary" else 2)
+                acc, rej = outcome_stats.get((r["experience_id"], int(r["experience_version"])), (0, 0))
+                rkeys = set(r.keys())
+                ver_ts = str((r["verified_at"] if "verified_at" in rkeys else None) or "")
+                upd_ts = str(r["updated_at"] or "")
+                # Rank verified experiences strictly ahead of unverified shadow; among verified priors,
+                # prefer zero rejections, stronger verified acceptance, more distinct runs, higher condition
+                # specificity, and more recently verified evidence (only after verification!).
+                return (
+                    status_tier,
+                    1 if rej > 0 else 0,
+                    -acc,
+                    -int(r["distinct_runs"] or 0),
+                    -len(app),
+                    "" if status_tier == 2 else ("~" if not ver_ts else ""),
+                    tuple(-ord(c) for c in (ver_ts if status_tier < 2 else upd_ts)),
+                    -int(r["experience_version"]),
+                    str(r["experience_id"]),
+                )
+
+            candidates.sort(key=_rank_key)
+
+            # Separate verified display slots from shadow observation logging so unverified shadow
+            # experiences NEVER displace verified recommendations or consume display slots.
+            matched_rows: list[tuple[Any, dict[str, Any], dict[str, Any], bool]] = []
+            display_slots = 0
+            shadow_slots = 0
+            shadow_cap = max(cap_limit, MAX_HINTS_PER_SEAT)
+            for r, app, prov in candidates:
+                can_display = False
+                if mode == "on" and r["status"] in ("active", "canary"):
+                    can_display = True
+                elif mode == "canary" and r["status"] in ("active", "canary"):
+                    can_display = _canary_allows(canary_rules, cap_id, eff_resolved_cap, input_conditions)
+                if can_display:
+                    if display_slots >= cap_limit:
+                        continue
+                    display_slots += 1
+                    matched_rows.append((r, app, prov, True))
+                else:
+                    if shadow_slots >= shadow_cap:
+                        continue
+                    shadow_slots += 1
+                    matched_rows.append((r, app, prov, False))
 
             with conn:
-                for r, app in matched_rows:
-                    can_display = False
-                    if mode == "on" and r["status"] in ("active", "canary"):
-                        can_display = True
-                    elif mode == "canary" and r["status"] in ("active", "canary"):
-                        can_display = _canary_allows(canary_rules, cap_id, eff_resolved_cap, input_conditions)
+                for r, app, prov, can_display in matched_rows:
                     # mode == "shadow" OR r["status"] == "shadow" -> log exposure only, displayed_to_seat=0!
                     eff_edge = handoff_edge or r["handoff_edge"]
                     hash_parts: list[Any] = [
@@ -808,14 +966,20 @@ class SiteRsiStore:
                         "rollout_mode": mode,
                     })
                     if can_display:
+                        rkeys = set(r.keys())
                         displayed.append({
                             "experience_id": r["experience_id"],
                             "experience_version": int(r["experience_version"]),
                             "kind": r["kind"],
+                            "status": r["status"],
+                            "capability_version": r["capability_version"],
+                            "applicability": app,
                             "title": r["hint_title"],
                             "hint": r["hint_body"],
                             "macro_spec": json.loads(r["macro_spec_json"]) if r["macro_spec_json"] else None,
                             "source_run_id": r["source_run_id"],
+                            "provenance": prov,
+                            "verified_at": r["verified_at"] if "verified_at" in rkeys else None,
                             "denominators": {
                                 "distinct_runs": int(r["distinct_runs"]),
                                 "distinct_original_objects": int(r["distinct_original_objects"]),
@@ -1661,16 +1825,34 @@ class SiteRsiStore:
         source_module_instance_id: str | None = None,
         controls_verified: Mapping[str, bool] | None = None,
         requested_status: str = "shadow",
+        provenance: Mapping[str, Any] | str | None = None,
     ) -> dict[str, Any]:
-        """Record a sourced L2 consultation ToolPrior candidate into `site_rsi.db` (`shadow` by default).
+        """Record a sourced consultation ToolPrior into `site_rsi.db` (`shadow` by default).
 
-        Observe-only in `shadow` mode; surfaces to future seats ONLY after explicit rollout promotion
-        (`canary`/`active` with verified positive/boundary/legitimate_heterogeneous controls).
+        Track 2.1 multi-provenance coexistence:
+        - Keyed by `(capability_id, capability_version, input_conditions, hint_title, provenance_key)`
+          so records from distinct runs, reports, or provenance sources coexist side-by-side
+          without overwriting older evidence.
+        - Observe-only in `shadow` mode; adjusts active recommendations ONLY after explicit
+          verification and promotion (`canary`/`active` with verified controls).
         """
         if not source_run_id or not source_report_ref or not capability_id or not capability_version or not hint_body:
             raise ValueError("Consultation ToolPrior requires capability, hint_body, source_run_id, and source_report_ref")
         conds = dict(input_conditions or {})
-        exp_id = "cprior_" + ids.sha256_of_obj([capability_id, capability_version, conds, hint_title])[:20]
+        prov = _normalize_provenance(
+            source_run_id=source_run_id,
+            source_recovery_job_id=source_report_ref,
+            source_failed_job_id=source_module_instance_id,
+            verifier_explanation=f"consultation_report:{source_report_ref}",
+            provenance=provenance,
+        )
+        exp_id = "cprior_" + ids.sha256_of_obj([
+            capability_id,
+            capability_version,
+            conds,
+            hint_title,
+            prov["provenance_key"],
+        ])[:20]
         return self.extract_experience(
             experience_id=exp_id,
             experience_version=1,
@@ -1692,7 +1874,69 @@ class SiteRsiStore:
             verifier_explanation=f"consultation_report:{source_report_ref}",
             controls_verified=controls_verified,
             requested_status=requested_status,
+            provenance=provenance,
         )
+
+    def list_tool_priors(
+        self,
+        *,
+        capability_version: str | None = None,
+        capability_id: str | None = None,
+        input_conditions: Mapping[str, Any] | None = None,
+        include_unverified: bool = True,
+    ) -> list[dict[str, Any]]:
+        """List coexisting ToolPrior records preserving method version, applicability conditions, and provenance."""
+        conn = _connect_site_db(self.db_path, create=False)
+        if conn is None:
+            return []
+        clauses = ["kind='ToolPrior'", "status != 'retracted'"]
+        params: list[Any] = []
+        if capability_version:
+            clauses.append("capability_version=?")
+            params.append(capability_version)
+        if capability_id:
+            clauses.append("capability_id=?")
+            params.append(capability_id)
+        if not include_unverified:
+            clauses.append("status IN ('active', 'canary')")
+        sql = f"SELECT * FROM rsi_experiences WHERE {' AND '.join(clauses)} ORDER BY created_at ASC, experience_id ASC"
+        out: list[dict[str, Any]] = []
+        with closing(conn):
+            for r in conn.execute(sql, params).fetchall():
+                try:
+                    app = json.loads(r["applicability_json"] or "{}")
+                except ValueError:
+                    app = {}
+                if input_conditions is not None and isinstance(app, dict) and not _matches_conditions(app, input_conditions):
+                    continue
+                rkeys = set(r.keys())
+                raw_prov = r["provenance_json"] if "provenance_json" in rkeys else None
+                try:
+                    prov = json.loads(raw_prov) if raw_prov else {}
+                except ValueError:
+                    prov = {}
+                if not isinstance(prov, dict):
+                    prov = {}
+                prov.setdefault("source_run_id", r["source_run_id"])
+                if r["source_recovery_job_id"]:
+                    prov.setdefault("source_ref", r["source_recovery_job_id"])
+                out.append({
+                    "experience_id": r["experience_id"],
+                    "experience_version": int(r["experience_version"]),
+                    "capability_id": r["capability_id"],
+                    "capability_version": r["capability_version"],
+                    "status": r["status"],
+                    "applicability": app,
+                    "hint_title": r["hint_title"],
+                    "hint_body": r["hint_body"],
+                    "source_run_id": r["source_run_id"],
+                    "source_report_ref": r["source_recovery_job_id"],
+                    "provenance": prov,
+                    "verified_at": r["verified_at"] if "verified_at" in rkeys else None,
+                    "created_at": r["created_at"],
+                    "updated_at": r["updated_at"],
+                })
+        return out
 
     def promote_experience(
         self,
@@ -1716,12 +1960,14 @@ class SiteRsiStore:
         if conn is None:
             raise RuntimeError(f"Site RSI store unavailable at {self.db_path}")
         now = clock.now_iso()
+        verified_at = now if eff_status in ("canary", "active") else None
         with closing(conn):
             with conn:
                 cur = conn.execute(
-                    "UPDATE rsi_experiences SET status=?, controls_verified_json=?, updated_at=? "
+                    "UPDATE rsi_experiences SET status=?, controls_verified_json=?, "
+                    "verified_at=COALESCE(?, verified_at), updated_at=? "
                     "WHERE experience_id=? AND experience_version=? AND status != 'retracted'",
-                    (eff_status, ids.canonical_json(ctrl), now, experience_id, int(experience_version)),
+                    (eff_status, ids.canonical_json(ctrl), verified_at, now, experience_id, int(experience_version)),
                 )
                 if cur.rowcount == 0:
                     raise ValueError(f"Unknown or retracted experience {experience_id}@{experience_version}")
@@ -1729,6 +1975,7 @@ class SiteRsiStore:
             "experience_id": experience_id,
             "experience_version": int(experience_version),
             "status": eff_status,
+            "verified_at": verified_at,
             "controls_verified": ctrl,
         }
 
@@ -1905,6 +2152,7 @@ def record_priors_from_consultation_report(
                     source_report_ref=report_ref,
                     source_module_instance_id=module_instance_id,
                     requested_status="shadow",
+                    provenance={"cited_source_refs": list(finding.get("source_refs") or ())},
                 )
                 recorded.append(rec)
             except Exception:

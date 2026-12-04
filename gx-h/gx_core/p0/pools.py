@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 from pathlib import Path
 import tempfile
 import tomllib
@@ -543,6 +544,11 @@ _COMPUTE_PURPOSE_PHRASES = (
     "分子对接",
     "分子动力学",
     "上位性计算",
+    "自举",
+    "重采样",
+    "预测结构",
+    "bootstrap",
+    "resample",
     "run compute",
     "run computation",
     "run job",
@@ -581,8 +587,21 @@ def _purpose_requires_compute(
     if any(marker in text for marker in _NON_COMPUTE_PURPOSE_MARKERS):
         return False
     # A named operation inside a paper title or review topic is not the requested action.
-    if any(field.startswith(_COMPUTE_PURPOSE_PHRASES) or field.endswith("计算") for field in fields):
-        return True
+    review_action = re.compile(r"^(?:请|please\s+)?(?:综述|概述|总结|审阅|review\b|summari[sz]e\b|survey\b)")
+    for field in fields:
+        if review_action.match(field):
+            continue
+        if field.startswith(_COMPUTE_PURPOSE_PHRASES):
+            return True
+        # Object-first instructions identify the requested operation after the object.
+        if re.match(r"^(?:请)?(?:对|为|将|用|针对)", field) and any(
+            operation in field for operation in _COMPUTE_PURPOSE_PHRASES
+        ):
+            return True
+        if re.search(r"\b(?:run|perform|carry out)\s+(?:a\s+)?", field) and any(
+            operation in field for operation in _COMPUTE_PURPOSE_PHRASES
+        ):
+            return True
     for cap in inherited_capabilities or ():
         if not isinstance(cap, str) or _is_non_compute_capability_id(cap):
             continue
@@ -631,20 +650,7 @@ def classify_seat_category(
     explicit_caps = () if capabilities_inherited else caps
     explicit_cards = () if capabilities_inherited else cards
     if isinstance(requested_seat_category, str) and requested_seat_category.strip():
-        req_cat = requested_seat_category.strip()
-        if (
-            req_cat == "science_analysis"
-            and (scope_text.startswith("module:") or mod)
-            and _is_compute_design(
-                mod,
-                explicit_caps,
-                explicit_cards,
-                compute_modules=comp_modules,
-                compute_tags=comp_tags,
-            )
-        ):
-            return "compute_design"
-        return req_cat
+        return requested_seat_category.strip()
     if scope_text == "run":
         return "run_lead"
     if scope_text.startswith("branch:"):
@@ -660,6 +666,12 @@ def classify_seat_category(
         tool_set = {t for t in (tools or ()) if isinstance(t, str)}
         if mod == "evidence_audit":
             return "evidence_audit"
+        for purpose in (deliverable_stage, route_intent):
+            stage = (purpose or "").strip().lower()
+            if stage in _ANALYSIS_PURPOSE_STAGES:
+                return "science_analysis"
+            if stage in _COMPUTE_PURPOSE_STAGES:
+                return "compute_design"
         if _is_compute_design(
             mod,
             explicit_caps,

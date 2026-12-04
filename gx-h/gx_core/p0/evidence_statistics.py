@@ -69,7 +69,7 @@ def describe(row, zh):
                                                                if reference.get(k) is not None))
     if row.get("directions"):
         parts.append(str(row["directions"]))
-    if row.get("independence"):
+    if isinstance(row.get("independence"), str) and row["independence"]:
         parts.append(row["independence"])
     rep = row.get("representative")
     ident = rep or row
@@ -78,7 +78,7 @@ def describe(row, zh):
     parts.extend(str(ident[k]) for k in ("member_id", "evaluation_id", "conformer", "model") if ident.get(k))
     if ident.get("seed") is not None:
         parts.append(f"seed {ident['seed']}")
-    if rep and rep.get("selection_basis"):
+    if rep and isinstance(rep.get("selection_basis"), str) and rep["selection_basis"]:
         parts.append(rep["selection_basis"])
     parts.append(f"`{row['artifact_ref']}#{row['pointer']}`")
     return " · ".join(parts)

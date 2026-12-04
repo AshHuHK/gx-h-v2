@@ -63,3 +63,10 @@ class StatisticsExport(unittest.TestCase):
                 proof=v62_modules._verified_jobs(conn,{"run_id":rid},[node])
                 output=next(o for o in proof[0]["outputs"] if o["artifact_ref"]==job["result_ref"])
                 self.assertEqual(output["evidence_summary"][0],rate)
+
+    def test_nontext_optional_explanation_does_not_break_a_published_statistic(self):
+        from gx_core.p0 import evidence_statistics
+        for extra in ({"independence":7},{"representative":{"member_id":"S1","selection_basis":True}}):
+            row,=evidence_statistics.project({"evidence_summary":[{"statistic":"mean","value":3.5,**extra}]},"report")
+            self.assertIn("3.5",evidence_statistics.describe(row,False))
+            self.assertIn("report#/evidence_summary/0",evidence_statistics.describe(row,True))

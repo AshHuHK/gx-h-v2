@@ -26,6 +26,7 @@ from . import compute
 from . import harness_policy, pools, profiles, research_closeout, seat_routing, v6_native, v62_native, v621_policy
 from ..orchestration.service import hooks_for_run
 from . import activity, terminal_products, waits
+from .root_delivery import RootDelivery
 
 
 def _tool(name, description, key, schema):
@@ -123,10 +124,23 @@ def _seat_rule_entries(value):
                 yield from _seat_rule_entries(child)
 
 
+class _TaskRootDelivery(RootDelivery):
+    def _try_prepare(self, thread_id, text, event_id, human, interrupt, client_id, active):
+        # A live owner's recovery message may only steer its original turn. If it
+        # goes idle between the two host calls, recheck termination and the lease.
+        if event_id.startswith("transport:"):
+            _, target, _, original_turn = event_id.split(":", 3)
+            row = self._get(event_id)
+            if not row or row["state"] == "ready":
+                expected = original_turn if target == "steer" else None
+                if active != expected:
+                    raise HoldActive("The native turn changed; reconcile the task owner again")
+        return super()._try_prepare(thread_id, text, event_id, human, interrupt, client_id, active)
+
+
 class Roots:
     def __init__(self, conn, *, run_id, cwd, argv=None, env=None, token_budget=None,
                  worker_tools=(), worker_call=None, worker_prepare=None, main_tools=(), main_call=None):
-        from .root_delivery import RootDelivery
         self.conn, self.run_id = conn, run_id
         self.run = conn.execute("SELECT * FROM runs WHERE run_id=?",(run_id,)).fetchone()
         if not self.run:
@@ -157,7 +171,7 @@ class Roots:
         self._ordinary_forks = set()
         self._goal_queue = set()
         self._pause_turns = set()
-        self.delivery = RootDelivery(self)
+        self.delivery = _TaskRootDelivery(self)
         terminal_delivery = self.mode.decision_tools or self._role_tools
         self.terminal_products = terminal_products.TerminalProducts(self) if terminal_delivery else None
         self._product_tool_config = terminal_products.direct_tool_config({}) if self.terminal_products else {}
@@ -515,7 +529,7 @@ class Roots:
                                           "AND turn_id=? AND method='turn/start'", (thread_id,turn["id"])).fetchone()
             if not delivered:
                 return
-            if self.conn.execute(
+            if not delivered["event_id"].startswith("transport:") and self.conn.execute(
                 "SELECT 1 FROM sqlite_master WHERE type='table' AND name='p0_module_guidance'"
             ).fetchone():
                 if self.conn.execute(
@@ -2079,6 +2093,112 @@ class Roots:
             on_started(thread,turn,message_id)
         return turn
 
+    def _restore_transport_turn(self, row):
+        """Reconcile a disconnected, previously acknowledged turn of this exact task owner."""
+        thread = row["thread_id"]
+        latest = self.conn.execute("""SELECT d.turn_id,d.event_id,b.created_at FROM p0_root_deliveries d
+            JOIN budget_reservations b USING(reservation_ref) WHERE d.run_id=? AND d.thread_id=?
+            AND d.method='turn/start' AND d.state='acknowledged' ORDER BY d.rowid DESC LIMIT 1""",
+            (self.run_id, thread)).fetchone()
+        if not latest:
+            return None
+        turn = latest["turn_id"]
+        reissued = self.conn.execute("""SELECT payload_json FROM events WHERE run_id=?
+            AND kind='p0.transport.lease_reissued' AND subject_id=?""",
+            (self.run_id, row["lease_id"])).fetchone()
+        handoff = store.loads(reissued, "payload_json", {}) if reissued else {}
+        if handoff.get("turn_id") == turn:
+            # The new lease committed before the recovery message was acknowledged.
+            return self._send_saved_turn(row, turn, handoff["calls"], terminal=True)
+        signalled = self.conn.execute("""SELECT 1 FROM p0_attempt_waits w JOIN leases l ON l.lease_id=?
+            WHERE w.root_key=? AND w.wait_key=? AND w.started_at>=? AND l.issued_at<=? LIMIT 1""",
+            (row["lease_id"], row["root_key"], "transport:"+row["root_key"], latest["created_at"],
+             latest["created_at"])).fetchone()
+        if not signalled:
+            # Prefer a recovered continuation over a pre-disconnect start ACK.
+            if handoff and latest["event_id"].startswith("transport:"):
+                return {**row, "turn_id":turn}
+            return None
+        if self.terminal_products and self.terminal_products.is_terminal(thread, turn):
+            return None
+        turns = self.delivery._pages("thread/turns/list", {"threadId":thread, "sortDirection":"desc",
+                                                           "itemsView":"notLoaded", "limit":32})
+        official = next((item for item in turns if item["id"] == turn), None)
+        if not official:
+            raise HoldActive("The disconnected turn has no official status yet")
+        terminal = official["status"] in ("completed", "interrupted", "failed")
+        if (not terminal and official["status"] != "inProgress") or (
+                terminal and official.get("completedAt") is None and official["status"] == "interrupted"):
+            raise HoldActive("The disconnected turn is still settling")
+        items = self.delivery._pages("thread/items/list", {"threadId":thread, "turnId":turn,
+            "sortDirection":"asc", "limit":64, "deferOutput":{"commandExecution":True,"mcpToolCall":True}})
+        received, unconfirmed = set(), []
+        for entry in items:
+            if entry.get("turnId") != turn:
+                raise OutcomeUnknown("Codex returned a tool item from a different turn")
+            item = entry["item"]
+            if item.get("type") != "dynamicToolCall" or not isinstance(item.get("id"), str):
+                continue
+            if item.get("status") == "completed" and item.get("success") is True:
+                received.add(item["id"])
+            elif item.get("status") == "failed" and item.get("contentItems") == []:
+                unconfirmed.append(item["id"])
+        saved = self.conn.execute("""SELECT call_id FROM p0_root_calls WHERE thread_id=? AND turn_id=?
+            AND json_type(result_json,'$.decision_refusal') IS NULL ORDER BY rowid""", (thread, turn))
+        calls = [r["call_id"] for r in saved if r["call_id"] not in received]
+        if not terminal and not calls:
+            return {**row, "turn_id":turn}
+        current = self.delivery.active(thread)
+        if current and current != turn or terminal and current:
+            raise HoldActive("The original transport turn is not the current writable turn")
+        if not terminal and current != turn:
+            raise HoldActive("The original transport turn has not published an active target")
+        if terminal:
+            with store.transaction(self.conn, transaction_owner="NativeRoot", operation="restore_transport_turn",
+                                   run_id=self.run_id):
+                owner = require_binding(self.conn, self.run_id, thread)
+                if owner["lease_id"] != row["lease_id"] or owner["task_id"] != row["task_id"]:
+                    raise ScopeDenied("The interrupted turn no longer owns this task")
+                old = store.validate_lease(self.conn, row["lease_id"], task_id=row["task_id"])
+                store.release_lease(self.conn, old["lease_id"])
+                lease = store.issue_lease(self.conn, task_id=row["task_id"], owner=old["owner"],
+                    principal=thread, worker_role=old["worker_role"], attempt=old["attempt"],
+                    seconds=default_lease_seconds())
+                self.conn.execute("UPDATE tasks SET lease_id=? WHERE task_id=? AND lease_id=?",
+                                  (lease["lease_id"], row["task_id"], old["lease_id"]))
+                self.conn.execute("UPDATE p0_roots SET lease_id=? WHERE root_key=?",
+                                  (lease["lease_id"], row["root_key"]))
+                store.append_event(self.conn, run_id=self.run_id, kind="p0.transport.lease_reissued",
+                    actor="gx", subject_kind="lease", subject_id=lease["lease_id"],
+                    payload={"turn_id":turn,"prior_lease":old["lease_id"],"task_id":row["task_id"],
+                             "thread_id":thread,"calls":calls,"unconfirmed_calls":unconfirmed})
+            row = self._binding(thread)
+        return self._send_saved_turn(row, turn, calls, terminal=terminal)
+
+    def _send_saved_turn(self, row, turn, calls, *, terminal):
+        thread = row["thread_id"]
+        receipts = []
+        for call_id in calls:
+            saved = self.conn.execute("SELECT result_json FROM p0_root_calls WHERE thread_id=? "
+                                      "AND turn_id=? AND call_id=?", (thread,turn,call_id)).fetchone()
+            if saved:
+                receipts.append({"call_id":call_id, "result":json.loads(saved[0])})
+        target = "start" if terminal else "steer"
+        event = f"transport:{target}:{ids.sha256_of_obj(calls)}:{turn}"
+        text = ("GX recovered this task on its original thread. Continue from the committed results below. "
+                "Check the GX ledger before repeating any operation whose outcome is unknown.\n" +
+                ids.canonical_json(receipts))
+        owner = require_binding(self.conn, self.run_id, thread)
+        if (owner["task_id"], owner["lease_id"]) != (row["task_id"], row["lease_id"]):
+            raise ScopeDenied("The recovery receipt belongs to another task attempt")
+        receipt = self.delivery.deliver(thread, text, event_id=event)
+        from . import v623_exposure
+        record_reads = getattr(v623_exposure, "recovered_reads", None)
+        if record_reads:
+            with store.transaction(self.conn):
+                record_reads(self.conn, row, self.delivery._get(event), turn, calls, text)
+        return {**row, "turn_id":receipt["turn_id"]}
+
     def dispatch(self, task_id, *, wait_for_settle=False):
         row = self._claim(task_id, wait_for_settle=wait_for_settle)
         if row is None:
@@ -2093,6 +2213,9 @@ class Roots:
                 wake = self.wake_job(task_id,row["wait_job_id"])
                 return {**self._binding(tid),"turn_id":wake["turn_id"]}
             return {**self._binding(tid), "turn_id":None}
+        restored = self._restore_transport_turn(row)
+        if restored:
+            return restored
         gc = self._task_guidance_continuation(row, include_resumed=True)
         if gc is not None:
             event_id = f"guidance:{gc['guidance_id']}"

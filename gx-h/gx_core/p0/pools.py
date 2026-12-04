@@ -568,17 +568,20 @@ def _purpose_requires_compute(
     """Inspect a delegation's actual work purpose separately from its inherited permission ceiling."""
     stage = (deliverable_stage or "").strip().lower()
     route = (route_intent or "").strip().lower()
-    if stage in _ANALYSIS_PURPOSE_STAGES or route in _ANALYSIS_PURPOSE_STAGES:
-        return False
-    if stage in _COMPUTE_PURPOSE_STAGES or route in _COMPUTE_PURPOSE_STAGES:
-        return True
+    for purpose in (stage, route):
+        if purpose in _ANALYSIS_PURPOSE_STAGES:
+            return False
+        if purpose in _COMPUTE_PURPOSE_STAGES:
+            return True
 
-    text = f"{focus or ''} {expected_delivery or ''}".strip().lower()
+    fields = [(value or "").strip().lower().rstrip("。.?!？！") for value in (focus, expected_delivery)]
+    text = " ".join(fields).strip()
     if not text:
         return False
     if any(marker in text for marker in _NON_COMPUTE_PURPOSE_MARKERS):
         return False
-    if any(phrase in text for phrase in _COMPUTE_PURPOSE_PHRASES):
+    # A named operation inside a paper title or review topic is not the requested action.
+    if any(field.startswith(_COMPUTE_PURPOSE_PHRASES) or field.endswith("计算") for field in fields):
         return True
     for cap in inherited_capabilities or ():
         if not isinstance(cap, str) or _is_non_compute_capability_id(cap):

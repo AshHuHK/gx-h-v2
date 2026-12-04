@@ -726,13 +726,26 @@ def _run_wakes(conn, rid, prior, events):
 
 def _pending_brief_corrections(conn, rid, prior):
     """Find corrections omitted by the most recent adopted brief at this decision seat."""
-    snapshot = conn.execute("SELECT json_extract(snapshot_json,'$.substantive_counterevidence'), "
-                            "json_extract(snapshot_json,'$.goal_version') FROM research_contexts WHERE context_ref=?",
-                            (prior["context_ref"],)).fetchone()
-    if snapshot and snapshot[0]:
-        from . import v62_reports
-        return v62_reports.undelivered_corrections(conn, rid, "run", snapshot[1], json.loads(snapshot[0]))
-    return []
+    snapshot = conn.execute("""SELECT json_extract(snapshot_json,'$.substantive_counterevidence') AS contents,
+        json_extract(snapshot_json,'$.goal_version') AS goal_version,
+        (EXISTS(SELECT 1 FROM json_each(snapshot_json,'$.module_reports')
+                WHERE json_array_length(value,'$.counterevidence')>0) OR
+         EXISTS(SELECT 1 FROM json_each(snapshot_json,'$.module_report_index')
+                WHERE json_array_length(value,'$.counterevidence')>0)) AS has_report_corrections
+        FROM research_contexts WHERE context_ref=?""", (prior["context_ref"],)).fetchone()
+    if not snapshot:
+        return []
+    from . import v62_reports
+    version = snapshot["goal_version"]
+    if snapshot["contents"]:
+        items = json.loads(snapshot["contents"])
+    elif snapshot["has_report_corrections"]:
+        items = v62_reports.substantive_counterevidence(conn, rid, scope="run", goal_version=version,
+                                                       through_cursor=prior["event_cursor"])
+    else:
+        return []
+    return v62_reports.undelivered_corrections(conn, rid, "run", version, items)
+
 
 
 def _open(conn, rid):
@@ -1143,11 +1156,8 @@ def _brief(conn, run, goal, head, events, cursor, prior):
         brief["pi_dialogue"] = dialogue
     if recipe_decisions:
         brief["recipe_decisions"] = recipe_decisions
-    if harness_policy.enabled(brief):
-        from . import fault_triage, module_guidance, module_hierarchy, prerequisites, python_transform, research_topics, v62_reports
-        findings = research_topics.lead_preview(conn, rid, goal["goal_version"], brief["evidence_refs"])
-        if findings:
-            brief["research_topic_findings"] = findings
+    if "module_reports" in brief or harness_policy.enabled(brief):
+        from . import v62_reports
         sub_ce = v62_reports.substantive_counterevidence(
             conn, rid, scope="run", goal_version=goal["goal_version"], through_cursor=cursor
         )
@@ -1158,6 +1168,11 @@ def _brief(conn, run, goal, head, events, cursor, prior):
             )
             if ce_refs:
                 brief["evidence_refs"] = list(dict.fromkeys([*brief["evidence_refs"], *ce_refs]))
+    if harness_policy.enabled(brief):
+        from . import fault_triage, module_guidance, module_hierarchy, prerequisites, python_transform, research_topics
+        findings = research_topics.lead_preview(conn, rid, goal["goal_version"], brief["evidence_refs"])
+        if findings:
+            brief["research_topic_findings"] = findings
         if prior is not None:
             cc = module_hierarchy.reconstruct_continuity_context(
                 conn,

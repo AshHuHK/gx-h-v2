@@ -1701,7 +1701,8 @@ def record_correction_read(conn, root, turn, call_id, args, owned_kind, body):
             AND json_extract(c.snapshot_json,'$.full_brief_ref')=? LIMIT 1""",
             (root["run_id"], scope, version, ref)).fetchone():
             return
-        items = body.get("substantive_counterevidence", ())
+        record_brief_corrections(conn, root, turn, call_id, body, ref=ref)
+        return
     else:
         if not any(f.get("kind") == "counterevidence" for f in body.get("findings", ()) if isinstance(f,dict)):
             return
@@ -1711,6 +1712,34 @@ def record_correction_read(conn, root, turn, call_id, args, owned_kind, body):
                  if item["summary"] in texts
                  for source in item["independent_sources"] if source.get("report_ref") == ref]
     record_correction_receipt(conn, root, turn, call_id, scope, version, items, ref=ref)
+
+
+def record_brief_corrections(conn, root, turn, receipt, packet, *, ref=None):
+    """Match content in an acknowledged packet, including older immutable report previews."""
+    scope, version = packet["scope"], packet["goal_version"]
+    proofs = list(packet.get("substantive_counterevidence", ()))
+    findings = set()
+    for report in (*packet.get("module_reports", ()), *packet.get("module_report_index", ())):
+        report_ref = report.get("report_ref")
+        projections = list(report.get("counterevidence", ()))
+        for section in (report, report.get("qualitative_notes") or {}):
+            projections.extend(finding for finding in section.get("findings", ()) if finding.get("kind") == "counterevidence")
+        for finding in projections:
+            if report_ref and finding.get("text") and finding.get("source_refs"):
+                findings.add((report_ref, finding["text"], finding.get("affected_object"), frozenset(finding["source_refs"])))
+    for item in proofs:
+        for source in item.get("independent_sources", ()):
+            findings.discard((source.get("report_ref"), item["summary"], item.get("affected_object"),
+                              frozenset(item.get("source_refs", ()))))
+    if findings:
+        expected = substantive_counterevidence(conn, root["run_id"], scope=scope, goal_version=version,
+                                               through_cursor=packet["trigger"]["through_cursor"])
+        for item in expected:
+            for source in item["independent_sources"]:
+                key = (source.get("report_ref"), item["summary"], item.get("affected_object"), frozenset(item["source_refs"]))
+                if key in findings:
+                    proofs.append(dict(item, version=source["event_id"]))
+    record_correction_receipt(conn, root, turn, receipt, scope, version, proofs, ref=ref)
 
 
 def record_correction_receipt(conn, root, turn, receipt, scope, version, items, *, ref=None):

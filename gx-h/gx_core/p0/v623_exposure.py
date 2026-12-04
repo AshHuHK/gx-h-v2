@@ -48,10 +48,9 @@ def brief_ack(conn, root, delivery):
     if hashlib.sha256(root["brief"].encode()).hexdigest() != delivery["text_sha256"]:
         return
     packet = v6_native.brief(root)
-    if corrections := packet.get("substantive_counterevidence"):
+    if any(packet.get(k) for k in ("substantive_counterevidence", "module_reports", "module_report_index")):
         from . import v62_reports
-        v62_reports.record_correction_receipt(conn, root, delivery["turn_id"], delivery["event_id"],
-                                             packet["scope"], packet["goal_version"], corrections)
+        v62_reports.record_brief_corrections(conn, root, delivery["turn_id"], delivery["event_id"], packet)
     if packet.get("evidence_policy") in v621_policy.LIVE_SCIENCE:
         _save(conn, root, delivery["turn_id"], delivery["event_id"], "brief", _packet(conn, packet))
 
@@ -64,7 +63,9 @@ def pending_reads(conn, run_id, thread_id):
         JOIN artifacts a ON a.artifact_ref=json_extract(n.request_json,'$.arguments.ref')
         WHERE n.thread_id=? AND a.run_id=? AND json_extract(n.request_json,'$.tool')='gx_read_artifact'
         AND length(CAST(c.result_json AS BLOB))<=? AND (a.kind='counterevidence_flag'
-          OR (a.kind='research_brief' AND json_array_length(c.result_json,'$.substantive_counterevidence')>0)
+          OR (a.kind='research_brief' AND (json_array_length(c.result_json,'$.substantive_counterevidence')>0
+               OR EXISTS (SELECT 1 FROM json_each(c.result_json,'$.module_reports')
+                          WHERE json_array_length(value,'$.counterevidence')>0)))
           OR (a.kind='module_report_bundle' AND EXISTS (SELECT 1 FROM json_each(c.result_json,'$.findings')
                WHERE json_extract(value,'$.kind')='counterevidence')))
         AND NOT EXISTS (SELECT 1 FROM events e WHERE e.run_id=a.run_id AND e.actor=n.thread_id AND e.kind=?

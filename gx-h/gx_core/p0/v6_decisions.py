@@ -1588,12 +1588,11 @@ def commit(conn, plan):
         root, task, goal, base, module = _authority(conn, run_id=run_id, task_id=task_id, lease_id=lease_id,
                                             thread_id=plan.thread_id, turn_id=plan.turn_id)
         # Older bindings may already have a native ACK without a correction receipt.
-        if '"substantive_counterevidence"' in root["brief"]:
+        if '"substantive_counterevidence"' in root["brief"] or '"counterevidence"' in root["brief"]:
             from . import v6_native, v62_reports
             if acknowledged := v6_native.acknowledged_brief(conn, root, plan.turn_id):
                 packet, native_receipt = acknowledged
-                v62_reports.record_correction_receipt(conn, root, native_receipt["turn_id"], native_receipt["event_id"],
-                    task["scope"], task["goal_version"], packet.get("substantive_counterevidence", ()))
+                v62_reports.record_brief_corrections(conn, root, native_receipt["turn_id"], native_receipt["event_id"], packet)
         close_context = None
         report_preference = None
         if any(item["spec"]["op"] == "close_run" for item in plan.resolved_ops):

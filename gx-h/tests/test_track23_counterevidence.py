@@ -117,3 +117,57 @@ class DecidingInputTests(unittest.TestCase):
         v623_exposure.recovered_reads(s.conn,root,row,a.turn,["lost-read"],text)
         reply = s.call(a,v6_native.DECIDE,{"decision":close_decision([self.ref])},"received-recovery")
         self.assertEqual(reply["task_status"],"ACCEPTED")
+
+
+class PublishedReportInputTests(unittest.TestCase):
+    def test_archived_packet_counts_only_the_correction_visible_in_the_report_preview(self):
+        import tempfile
+        from pathlib import Path
+        from unittest.mock import patch
+        from acceptance.v62a.interleavings_fixture import Scenario, draft
+        from gx_core.p0 import v62_lead
+
+        for clipped in (True, False):
+            with self.subTest(clipped=clipped), tempfile.TemporaryDirectory() as tmp, Scenario(Path(tmp)) as s:
+                source = s.materials[0]
+                writer = s.bind(s.open("reader", inputs=[source], wake_on=["counterevidence"])["task_id"])
+                s.call(writer, "gx_read_artifact", {"ref": source}, "read")
+                correction = "The records disagree for the second sample."
+                original = v62_lead.deliver
+
+                def historical_wire(db, brief, limit):
+                    full, actual = original(db, brief, limit)
+                    encoded = json.dumps(actual)
+                    if clipped:
+                        encoded = encoded.replace(correction, "The records disagree…")
+                    packet = json.loads(encoded)
+                    packet.pop("substantive_counterevidence", None)
+                    historical = dict(full)
+                    historical.pop("substantive_counterevidence", None)
+                    return historical, packet
+
+                with patch.object(v62_lead, "deliver", historical_wire):
+                    report = s.report(writer, source, findings=[
+                        {"kind": "counterevidence", "text": correction, "source_refs": [source]}])
+                    close = {"op":"close_run", "reason":"Close the inventory.", "claim_refs":[],
+                             "unresolved":["The source records disagree."]}
+                    with self.assertRaises(StaleRevision):
+                        s.call(s.lead, v6_native.DECIDE, {"decision":draft(close)}, "unpublished-close")
+                    lead = s.next_actor("run")
+                actual, _ = v6_native.acknowledged_brief(s.conn, s.roots._binding(lead.thread), lead.turn)
+                self.assertNotIn("substantive_counterevidence", actual)
+                self.assertEqual(correction in json.dumps(actual), not clipped)
+                args = {"decision":draft(close, evidence=[report["report_ref"]])}
+                if clipped:
+                    with self.assertRaises(StaleRevision) as denied:
+                        s.call(lead,v6_native.DECIDE,args,"clipped-close")
+                    self.assertEqual(denied.exception.details["reason"], "unseen_counterevidence")
+                    s.call(lead, v6_native.DECIDE, {"decision": draft()}, "wait-for-full-report")
+                    _complete_turn(s.roots, lead.thread, lead.turn)
+                    s.advance()
+                    later = s.next_actor("run")
+                    wire, _ = v6_native.acknowledged_brief(s.conn, s.roots._binding(later.thread), later.turn)
+                    self.assertIn(correction, [r["summary"] for r in wire["substantive_counterevidence"]])
+                    self.assertEqual(s.call(later, v6_native.DECIDE, args, "complete-close")["outcome"], "adopted")
+                else:
+                    self.assertEqual(s.call(lead,v6_native.DECIDE,args,"informed-close")["outcome"],"adopted")

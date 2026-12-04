@@ -172,31 +172,40 @@
       ]
     },
     "enzyme-catapro": {
-      "candidate_newer_version": "enzyme-catapro@3",
-      "verified_default_version": "enzyme-catapro@3",
+      "candidate_newer_version": "enzyme-catapro@4",
+      "verified_default_version": "enzyme-catapro@4",
       "legacy_verified_version": "enzyme-catapro@1",
       "compatibility_confirmed": true,
       "default_when_flag_off": true,
-      "verification_summary": "The new binding checks input materials before dispatch; explicitly versioned historical jobs retain their original binding.",
-      "historical_bindings_preserved": true
+      "verification_summary": "Verified new input and evidence handling; earlier explicit and historical bindings remain available.",
+      "historical_bindings_preserved": true,
+      "verified_fallback_versions": [
+        "enzyme-catapro@3"
+      ]
     },
     "enzyme-catpred": {
-      "candidate_newer_version": "enzyme-catpred@3",
-      "verified_default_version": "enzyme-catpred@3",
+      "candidate_newer_version": "enzyme-catpred@4",
+      "verified_default_version": "enzyme-catpred@4",
       "legacy_verified_version": "enzyme-catpred@1",
       "compatibility_confirmed": true,
       "default_when_flag_off": true,
-      "verification_summary": "The new binding checks input materials before dispatch; explicitly versioned historical jobs retain their original binding.",
-      "historical_bindings_preserved": true
+      "verification_summary": "Verified new input and evidence handling; earlier explicit and historical bindings remain available.",
+      "historical_bindings_preserved": true,
+      "verified_fallback_versions": [
+        "enzyme-catpred@3"
+      ]
     },
     "enzyme-dltkcat": {
-      "candidate_newer_version": "enzyme-dltkcat@3",
-      "verified_default_version": "enzyme-dltkcat@3",
+      "candidate_newer_version": "enzyme-dltkcat@4",
+      "verified_default_version": "enzyme-dltkcat@4",
       "legacy_verified_version": "enzyme-dltkcat@1",
       "compatibility_confirmed": true,
       "default_when_flag_off": true,
-      "verification_summary": "The new binding checks input materials before dispatch; explicitly versioned historical jobs retain their original binding.",
-      "historical_bindings_preserved": true
+      "verification_summary": "Verified new input and evidence handling; earlier explicit and historical bindings remain available.",
+      "historical_bindings_preserved": true,
+      "verified_fallback_versions": [
+        "enzyme-dltkcat@3"
+      ]
     },
     "horizyn1-author-search": {
       "candidate_newer_version": "horizyn1-author-search@3",

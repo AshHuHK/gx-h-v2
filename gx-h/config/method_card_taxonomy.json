@@ -7264,6 +7264,62 @@
       ]
     },
     {
+      "capability_version": "enzyme-catapro@4",
+      "provider": "org.gx.enzyme-epistasis@1.6.0",
+      "portable_sha256": "8483c513a7476f5d95f6833ab5ed0bd5f84ae260dc9fbbf43bd9e9e1f218f101",
+      "provider_sha256": "fbe7eedc8b654fac69956cbf7c4393c48a72f9da0be442b831e9ff91bb872f46",
+      "views": [
+        "model",
+        "evaluation"
+      ],
+      "resource_form": "model",
+      "implementation_mode": "deep_learning_model",
+      "step_purposes": [
+        "catalytic_activity_prediction"
+      ],
+      "taxonomy_paths": [
+        {
+          "domain": "biocatalysis_and_enzyme_engineering",
+          "domain_zh": "生物催化与酶工程",
+          "activity": "catalytic_structure_and_activity_evaluation",
+          "activity_zh": "催化结构与活性评测",
+          "task": "multi_mutation_kinetics_prediction",
+          "task_zh": "多点突变酶动力学预测"
+        }
+      ],
+      "object_tags": [
+        "enzyme",
+        "酶",
+        "kinetics",
+        "kcat",
+        "Km",
+        "multi_mutation"
+      ],
+      "acts_on": {
+        "designed_entity": null,
+        "evaluated_entity": "enzyme_variant_panel"
+      },
+      "produces": {
+        "entity_type": "enzyme_activity_scores"
+      },
+      "extra_aliases": [
+        "CataPro多点突变",
+        "通用CataPro",
+        "enzyme catapro"
+      ],
+      "extra_tags": [
+        "catapro",
+        "kinetics",
+        "multi_mutation",
+        "arbitrary_substrate"
+      ],
+      "extra_tags_zh": [
+        "酶活性预测",
+        "多点突变动力学",
+        "任意底物"
+      ]
+    },
+    {
       "capability_version": "enzyme-catpred@3",
       "provider": "org.gx.enzyme-epistasis@1.3.0",
       "portable_sha256": "9113e499f62a9d47ef03a70e4a211c48f7a51c3741b3e38e205890d656f57bfe",
@@ -7320,10 +7376,120 @@
       ]
     },
     {
+      "capability_version": "enzyme-catpred@4",
+      "provider": "org.gx.enzyme-epistasis@1.6.0",
+      "portable_sha256": "d37b9ce420c50677f53650a42787e5a906563e348a586f516da91ee286ed26f4",
+      "provider_sha256": "fbe7eedc8b654fac69956cbf7c4393c48a72f9da0be442b831e9ff91bb872f46",
+      "views": [
+        "model",
+        "evaluation"
+      ],
+      "resource_form": "model",
+      "implementation_mode": "deep_learning_model",
+      "step_purposes": [
+        "catalytic_activity_prediction"
+      ],
+      "taxonomy_paths": [
+        {
+          "domain": "biocatalysis_and_enzyme_engineering",
+          "domain_zh": "生物催化与酶工程",
+          "activity": "catalytic_structure_and_activity_evaluation",
+          "activity_zh": "催化结构与活性评测",
+          "task": "multi_mutation_kinetics_prediction",
+          "task_zh": "多点突变酶动力学预测"
+        }
+      ],
+      "object_tags": [
+        "enzyme",
+        "酶",
+        "kinetics",
+        "kcat",
+        "Km",
+        "multi_mutation"
+      ],
+      "acts_on": {
+        "designed_entity": null,
+        "evaluated_entity": "enzyme_variant_panel"
+      },
+      "produces": {
+        "entity_type": "enzyme_activity_scores"
+      },
+      "extra_aliases": [
+        "CatPred多点突变",
+        "通用CatPred",
+        "enzyme catpred"
+      ],
+      "extra_tags": [
+        "catpred",
+        "kinetics",
+        "multi_mutation",
+        "arbitrary_substrate"
+      ],
+      "extra_tags_zh": [
+        "酶活性预测",
+        "多点突变动力学",
+        "任意底物"
+      ]
+    },
+    {
       "capability_version": "enzyme-dltkcat@3",
       "provider": "org.gx.enzyme-epistasis@1.3.0",
       "portable_sha256": "1476da86a3d6a2a08a8f1722b36c4aae63c50a2f1ce668aee3ba74bc33b1fee4",
       "provider_sha256": "6daa90a96806ba143fdbe8477f25201ab8108d7f6f7884b8fe7ead36389f11fa",
+      "views": [
+        "model",
+        "evaluation"
+      ],
+      "resource_form": "model",
+      "implementation_mode": "deep_learning_model",
+      "step_purposes": [
+        "temperature_conditioned_kinetics"
+      ],
+      "taxonomy_paths": [
+        {
+          "domain": "biocatalysis_and_enzyme_engineering",
+          "domain_zh": "生物催化与酶工程",
+          "activity": "catalytic_structure_and_activity_evaluation",
+          "activity_zh": "催化结构与活性评测",
+          "task": "temperature_kinetics_prediction",
+          "task_zh": "温度条件化多点突变动力学预测"
+        }
+      ],
+      "object_tags": [
+        "enzyme",
+        "酶",
+        "kinetics",
+        "temperature",
+        "multi_mutation"
+      ],
+      "acts_on": {
+        "designed_entity": null,
+        "evaluated_entity": "enzyme_variant_panel"
+      },
+      "produces": {
+        "entity_type": "enzyme_activity_scores"
+      },
+      "extra_aliases": [
+        "DLTKcat多点突变",
+        "通用DLTKcat",
+        "enzyme dltkcat"
+      ],
+      "extra_tags": [
+        "dltkcat",
+        "temperature_kinetics",
+        "multi_mutation"
+      ],
+      "extra_tags_zh": [
+        "高温催化预测",
+        "温度动力学",
+        "多点突变"
+      ]
+    },
+    {
+      "capability_version": "enzyme-dltkcat@4",
+      "provider": "org.gx.enzyme-epistasis@1.6.0",
+      "portable_sha256": "c8826b3bb6886d2e5cfb4c6ccae6ee2e4a9ac3d2b160ce2c48f09b1c87f2f5b7",
+      "provider_sha256": "fbe7eedc8b654fac69956cbf7c4393c48a72f9da0be442b831e9ff91bb872f46",
       "views": [
         "model",
         "evaluation"

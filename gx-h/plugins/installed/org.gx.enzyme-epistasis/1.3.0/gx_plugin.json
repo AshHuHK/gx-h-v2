@@ -13,9 +13,9 @@
   ],
   "labels": {
     "gx_capability_collections": "enzyme_activity",
-    "gx_catalog_aliases": "enzyme-epistasis,multi-mutation scoring,epistasis review,LigandMPNN Joint-NLL,上位效应联评,多点突变打分,双点组合评审,任意亲本酶打分",
-    "gx_capability_tags": "enzyme_epistasis,multi_mutation,joint_nll,catapro,catpred,dltkcat,sa_mpnn,thermompnn,stage_aware_review",
-    "gx_capability_tags_zh": "上位效应,多点突变,双点突变,联合负对数似然,酶活性预测,酶热稳定性,四阶段终点联评"
+    "gx_catalog_aliases": "CataPro,CatPred,DLTKcat",
+    "gx_capability_tags": "kinetics,catapro,catpred,dltkcat",
+    "gx_capability_tags_zh": "酶活性预测,多点突变动力学"
   },
   "extensions": [
     {

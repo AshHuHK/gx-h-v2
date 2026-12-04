@@ -28,6 +28,13 @@ class ReviewProvenance(unittest.TestCase):
         self.assertEqual(v62_reports.review_provenance_counts(items),
                          {"reviewer_count":2, "original_document_count":2, "independent_experiment_count":None})
 
+    def test_missing_legacy_identity_does_not_claim_a_full_count(self):
+        counts = v62_reports.review_provenance_counts([
+            {"independent_sources":[{"actor_id":"reader"}], "source_refs":["table"]},
+            {"independent_sources":[{"flag_ref":"legacy-flag"}], "source_refs":["table"]}])
+        self.assertEqual(counts, {"reviewer_count":None, "original_document_count":1,
+                                  "independent_experiment_count":None})
+
     def test_export_counts_two_host_reviewers_and_keeps_each_observation(self):
         work = Path(self.enterContext(tempfile.TemporaryDirectory()))
         table = work / "observations.tsv"

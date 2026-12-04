@@ -1896,11 +1896,12 @@ def flagged_counterevidence_refs(conn, run_id, *, scope=None, goal_version=None,
 
 def review_provenance_counts(items):
     """Count identified reviewers and cited original artifacts, without inferring experiments."""
-    reviewers = {entry["actor_id"] for item in items for entry in item.get("independent_sources", ())
-                 if entry.get("actor_id")}
-    refs = {ref for item in items for ref in item.get("source_refs", ()) if ref}
-    return {"reviewer_count": len(reviewers) if reviewers else None,
-            "original_document_count": len(refs) if refs else None,
+    reviewers, references = set(), set()
+    for item in items:
+        reviewers.update(entry.get("actor_id") for entry in item.get("independent_sources") or [{}])
+        references.update(item.get("source_refs") or [None])
+    return {"reviewer_count": len(reviewers) if reviewers and None not in reviewers else None,
+            "original_document_count": len(references) if references and None not in references else None,
             "independent_experiment_count": None}
 
 
@@ -1910,7 +1911,7 @@ def substantive_counterevidence(conn, run_id, *, scope="run", goal_version=None,
     - Preserves verbatim meaning and original source citations from both native-assistant flags
       (`v62.counterevidence.flagged`) and module reports (`kind == 'counterevidence'`).
     - Coalesces duplicate reports of the same `(source_shas, affected_object, summary)` while preserving every
-      distinct independent source (`independent_sources`, `independent_source_count`).
+      reporting actor and receipt (the legacy `independent_sources` fields identify reporters).
     - Intermediate 'ack/read' never erases substantive counterevidence before decision authority.
     """
     from . import module_hierarchy

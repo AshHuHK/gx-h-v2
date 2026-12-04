@@ -117,6 +117,24 @@ class AppServerClientTests(unittest.TestCase):
         self.assertEqual(transport.writes, [{"id": 77, "result": {"done": True}}])
         self.assertEqual(transport.close_count, 0)
 
+    @unittest.skipUnless(hasattr(__import__("signal"), "setitimer"), "POSIX GX main-thread timer")
+    def test_tool_processing_has_its_own_finite_window(self):
+        from threading import Event
+        from time import monotonic
+        writes = []
+        def stall(received):
+            writes.append("already-committed")
+            Event().wait(2)
+        pipe = MemoryTransport([{"id":5,"method":"item/tool/call","params":{}}])
+        with app.AppServerClient(transport=pipe, on_server_request=stall,
+                                 default_timeout=1, tool_processing_timeout=.04) as client:
+            started = monotonic()
+            with self.assertRaises(app.AppServerToolTimeout):
+                client.run_until(lambda _: True, timeout=.4)
+            self.assertLess(monotonic() - started, 1)
+            self.assertEqual(writes, ["already-committed"])
+            self.assertFalse(pipe.writes)
+
     def test_slow_tool_returns_once_on_original_healthy_connection(self):
         now = [100.0]
         committed = []

@@ -15,7 +15,9 @@ import json
 import math
 import os
 import selectors
+import signal
 import subprocess
+import threading
 import time
 from typing import Any, Protocol
 
@@ -42,6 +44,10 @@ class AppServerTimeout(AppServerError, TimeoutError):
         super().__init__(message)
         self.request_id = request_id
         self.pending_ids = pending_ids
+
+
+class AppServerToolTimeout(AppServerTimeout):
+    """The local synchronous handler exceeded its processing window; its business outcome must be reconciled."""
 
 
 class AppServerDisconnected(AppServerError):
@@ -382,7 +388,8 @@ class AppServerClient:
                  transport: Transport | None = None,
                  on_notification: Callable[[ReceivedMessage], None] | None = None,
                  on_server_request: Callable[[ReceivedMessage], Any] | None = None,
-                 default_timeout: float = 30.0, max_message_bytes: int = 16 * 1024 * 1024,
+                 default_timeout: float = 30.0, tool_processing_timeout: float = 300.0,
+                 max_message_bytes: int = 16 * 1024 * 1024,
                  max_inbound_message_bytes: int | None = None,
                  max_pending: int = 256, max_events: int = 4096):
         if (argv is None) == (transport is None):
@@ -402,6 +409,7 @@ class AppServerClient:
         self.on_notification = on_notification
         self.on_server_request = on_server_request
         self.default_timeout = _duration(default_timeout)
+        self.tool_processing_timeout = _duration(tool_processing_timeout)
         self.max_message_bytes, self.max_pending, self.max_events = max_message_bytes, max_pending, max_events
         self.max_inbound_message_bytes = max_inbound_message_bytes
         self._started = self._closed = self._in_callback = False
@@ -680,6 +688,32 @@ class AppServerClient:
         self._deliver_callback(received, deadline)
         return True
 
+    def _process_tool(self, callback, received):
+        # GX drives its stdio client on the main thread, sharing the callback's SQLite
+        # connection. Interrupt locally so active store transactions can roll back.
+        # An embedding that already owns the process alarm retains it.
+        deadline = self._deadline(self.tool_processing_timeout)
+
+        def expired(*_):
+            raise AppServerToolTimeout("GX synchronous tool processing deadline exceeded",
+                                       request_id=received.message["id"], pending_ids=self.pending_ids)
+
+        own_alarm = (threading.current_thread() is threading.main_thread() and hasattr(signal, "setitimer")
+                     and signal.getitimer(signal.ITIMER_REAL) == (0.0, 0.0))
+        if own_alarm:
+            previous = signal.signal(signal.SIGALRM, expired)
+        try:
+            if own_alarm:
+                signal.setitimer(signal.ITIMER_REAL, self.tool_processing_timeout)
+            result = callback(received)
+            if time.monotonic() >= deadline:
+                expired()
+            return result
+        finally:
+            if own_alarm:
+                signal.setitimer(signal.ITIMER_REAL, 0)
+                signal.signal(signal.SIGALRM, previous)
+
     def _deliver_callback(self, received: ReceivedMessage, deadline: float) -> None:
         message = received.message
         callback = self.on_server_request if "id" in message else self.on_notification
@@ -694,7 +728,15 @@ class AppServerClient:
         try:
             self._in_callback = True
             if callback is not None:
-                result = callback(received)
+                if "id" in message and message["method"] == "item/tool/call":
+                    result = self._process_tool(callback, received)
+                else:
+                    result = callback(received)
+        except AppServerToolTimeout as exc:
+            # A committed operation may already exist. The owner reconciles its
+            # durable journal and the native turn before deciding whether to retry.
+            self._close_preserving(exc)
+            raise
         except Exception as exc:
             primary = AppServerCallbackError("App Server callback failed", **metadata, stage="handler")
             if "id" in message:

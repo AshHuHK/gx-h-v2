@@ -863,6 +863,11 @@ class Roots:
                 rebound = self._rebind_for_module(task, lease["lease_id"], attempt, mc)
                 if rebound is not None:
                     return rebound
+            lc = None if mc is not None else self._resolve_lead_continuation(task, attempt, seat)
+            if isinstance(lc, dict) and lc.get("resume_thread_id"):
+                rebound = self._rebind_for_lead(task, lease["lease_id"], attempt, lc)
+                if rebound is not None:
+                    return rebound
             return self._new_row(task=task, lease=lease["lease_id"], attempt=attempt)
 
     def _task_module_continuation(self, row):
@@ -896,7 +901,11 @@ class Roots:
         if not mid:
             return None
         resumable = module_hierarchy.last_resumable_thread(
-            self.conn, self.run_id, mid, expected_pool_id=seat.get("pool_id") if isinstance(seat, dict) else None
+            self.conn,
+            self.run_id,
+            mid,
+            expected_pool_id=seat.get("pool_id") if isinstance(seat, dict) else None,
+            exclude_task_id=task["task_id"],
         )
         if resumable is None:
             return None
@@ -907,6 +916,200 @@ class Roots:
             "resume_pool_id": resumable["pool_id"] or (seat.get("pool_id") if isinstance(seat, dict) else None),
             "interrupted_recovery": True,
         }
+
+    def _task_lead_continuation(self, row):
+        if not row or not row.get("task_id"):
+            return None
+        trow = self.conn.execute("SELECT input_json FROM tasks WHERE task_id=?", (row["task_id"],)).fetchone()
+        if not trow:
+            return None
+        t_input = store.loads(trow, "input_json", {})
+        lc = t_input.get("lead_continuation") if isinstance(t_input, dict) else None
+        if not isinstance(lc, dict) or not lc.get("resume_thread_id"):
+            return None
+        return lc
+
+    def _resolve_lead_continuation(self, task, attempt, seat):
+        if not self.mode.decision_task(task) or not harness_policy.active(self.conn, self.run_id):
+            return None
+        t_input = store.loads(task, "input_json", {})
+        if not isinstance(t_input, dict):
+            return None
+        brief_obj = t_input.get("brief")
+        if not isinstance(brief_obj, dict) or brief_obj.get("scope") != "run":
+            return None
+        lc = t_input.get("lead_continuation")
+        if isinstance(lc, dict) and lc.get("resume_thread_id") and not lc.get("fallback_used"):
+            return lc
+        from . import module_hierarchy
+        resumable = module_hierarchy.last_resumable_thread_for_scope(
+            self.conn,
+            self.run_id,
+            "run",
+            expected_pool_id=seat.get("pool_id") if isinstance(seat, dict) else None,
+            goal_version=brief_obj.get("goal_version"),
+            exclude_task_id=task["task_id"],
+        )
+        if resumable is None:
+            return None
+        return {
+            "scope": "run",
+            "previous_task_id": resumable.get("previous_task_id"),
+            "resume_thread_id": resumable["thread_id"],
+            "resume_pool_id": resumable["pool_id"] or (seat.get("pool_id") if isinstance(seat, dict) else None),
+        }
+
+    def _clear_settled_terminal_for_resume(self, orig_tid):
+        """If orig_tid ended cleanly on a settled GX_ACCEPTED turn, detach its old terminal row for reuse."""
+        from . import module_hierarchy
+        ok_term, prev_term = module_hierarchy._resumable_terminal_state(self.conn, orig_tid)
+        if not ok_term:
+            return False, None
+        if orig_tid in self.active_turns:
+            return False, None
+        if prev_term is not None and self.terminal_products is not None:
+            key = (orig_tid, prev_term["turn_id"])
+            if key in self.terminal_products.due or key in self.terminal_products.fresh:
+                return False, None
+            self.conn.execute("DELETE FROM p0_root_terminals WHERE thread_id=?", (orig_tid,))
+        return True, prev_term
+
+    def _restore_prev_terminal(self, orig_tid, prev_term):
+        if not prev_term or not orig_tid:
+            return
+        self.conn.execute(
+            "INSERT OR REPLACE INTO p0_root_terminals("
+            "thread_id,turn_id,call_id,reason,recorded_at,goal_checked_at,interrupt_ack_at,"
+            "goal_last_error,interrupt_last_error,interrupt_attempts) VALUES(?,?,?,?,?,?,?,?,?,?)",
+            (
+                orig_tid,
+                prev_term["turn_id"],
+                prev_term["call_id"],
+                prev_term["reason"],
+                prev_term["recorded_at"],
+                prev_term.get("goal_checked_at"),
+                prev_term.get("interrupt_ack_at"),
+                prev_term.get("goal_last_error"),
+                prev_term.get("interrupt_last_error"),
+                prev_term.get("interrupt_attempts", 0),
+            ),
+        )
+
+    def _rebind_for_lead(self, task, lease_id, attempt, lc):
+        """Rebind Run Lead's previous idle same-pool thread in-place so L0 keeps conversation continuity."""
+        orig_tid = lc.get("resume_thread_id")
+        orig_pool = lc.get("resume_pool_id")
+        if not orig_tid:
+            return None
+        orig = self._binding(orig_tid)
+        if orig is None or orig["state"] == "archived_main":
+            return None
+        if orig_pool and self._pool_for_row(orig) != orig_pool:
+            return None
+        if orig.get("wait_job_id"):
+            return None
+        if orig.get("lease_id"):
+            live_lease = self.conn.execute(
+                "SELECT 1 FROM leases l JOIN tasks t ON t.task_id=l.task_id "
+                "WHERE l.lease_id=? AND l.released_at IS NULL AND t.status IN ('CLAIMED','RUNNING') AND t.task_id<>?",
+                (orig["lease_id"], task["task_id"]),
+            ).fetchone()
+            if live_lease is not None:
+                return None
+        t_input = store.loads(task, "input_json", {})
+        frozen = t_input["brief"]
+        new_tool_names = [tool["name"] for tool in v6_native.tool_specs(WORKER_TOOLS, frozen, conn=self.conn, run_id=self.run_id)]
+        orig_tool_names = json.loads(orig["tool_names_json"] or "[]")
+        optional_dynamic = {"gx_save_recipe", "gx_delegate_branch"}
+        if set(new_tool_names) - set(orig_tool_names) - optional_dynamic:
+            # A genuinely required new tool appeared that was not registered on the original Codex thread.
+            return None
+        ok_term, prev_term = self._clear_settled_terminal_for_resume(orig_tid)
+        if not ok_term:
+            return None
+        prev_snapshot = {
+            "root_key": orig["root_key"],
+            "task_id": orig["task_id"],
+            "attempt": orig["attempt"],
+            "lease_id": orig["lease_id"],
+            "brief": orig["brief"],
+            "tool_names_json": orig.get("tool_names_json"),
+            "cwd": orig["cwd"],
+            "pool_id": self._pool_for_row(orig),
+            **({"prev_terminal": prev_term} if prev_term is not None else {}),
+        }
+        lc_saved = {
+            **lc,
+            "resumed_attempt": int(attempt),
+            "resume_pool_id": orig_pool or self._pool_for_row(orig),
+            "previous_root": prev_snapshot,
+        }
+        t_input["lead_continuation"] = lc_saved
+        self.conn.execute("UPDATE tasks SET input_json=? WHERE task_id=?", (store._j(t_input), task["task_id"]))
+        brief = v6_native.PREFIX + ids.canonical_json(frozen)
+        self.conn.execute(
+            "UPDATE p0_roots SET task_id=?, attempt=?, lease_id=?, brief=?, tool_names_json=?, state='bound', goal_desired=NULL "
+            "WHERE root_key=?",
+            (task["task_id"], attempt, lease_id, brief, orig.get("tool_names_json"), orig["root_key"]),
+        )
+        self.conn.execute(
+            "UPDATE leases SET principal=? WHERE lease_id=? AND released_at IS NULL",
+            (orig_tid, lease_id),
+        )
+        self._allow_refs(orig["root_key"], frozen.get("evidence_refs", ()))
+        return self._row(orig["root_key"])
+
+    def _fallback_lead_row(self, row, lc, reason_text):
+        """Restore the previous Run Lead root row and allocate a fresh same-pool thread with 4-item continuity."""
+        from . import module_hierarchy
+        with store.transaction(self.conn, transaction_owner="NativeRoot", operation="lead_resume_fallback", run_id=self.run_id):
+            prev = lc.get("previous_root") or {}
+            task = self.conn.execute("SELECT * FROM tasks WHERE task_id=?", (row["task_id"],)).fetchone()
+            lease_id = row["lease_id"]
+            attempt = row["attempt"]
+            if prev.get("root_key") == row["root_key"]:
+                self.conn.execute(
+                    "UPDATE p0_roots SET task_id=?, attempt=?, lease_id=?, brief=?, tool_names_json=? WHERE root_key=?",
+                    (
+                        prev.get("task_id"),
+                        prev.get("attempt"),
+                        prev.get("lease_id"),
+                        prev.get("brief") or row["brief"],
+                        prev.get("tool_names_json"),
+                        row["root_key"],
+                    ),
+                )
+                if prev.get("prev_terminal"):
+                    self._restore_prev_terminal(lc.get("resume_thread_id"), prev["prev_terminal"])
+                self.conn.execute(
+                    "UPDATE leases SET principal=NULL WHERE lease_id=? AND released_at IS NULL",
+                    (lease_id,),
+                )
+            t_input = store.loads(task, "input_json", {})
+            brief_obj = dict(t_input.get("brief") or {})
+            brief_obj["lead_recovery_context"] = {
+                "continuation_mode": "fallback_new_thread",
+                "scope": "run",
+                "original_thread_id": lc.get("resume_thread_id"),
+                "pool_id": lc.get("resume_pool_id"),
+                "fallback_reason": reason_text,
+            }
+            brief_obj["continuity_context"] = module_hierarchy.reconstruct_continuity_context(
+                self.conn,
+                self.run_id,
+                "run",
+                goal_version=brief_obj.get("goal_version"),
+                through_cursor=(brief_obj.get("trigger") or {}).get("through_cursor"),
+            )
+            t_input["brief"] = brief_obj
+            t_input["lead_continuation"] = {**lc, "fallback_used": True}
+            self.conn.execute("UPDATE tasks SET input_json=? WHERE task_id=?", (store._j(t_input), task["task_id"]))
+            refreshed_task = self.conn.execute("SELECT * FROM tasks WHERE task_id=?", (task["task_id"],)).fetchone()
+            fresh = self._new_row(task=refreshed_task, lease=lease_id, attempt=attempt)
+            if lc.get("resume_pool_id") and seat_routing.roots_has_pool_columns(self.conn):
+                self.conn.execute("UPDATE p0_roots SET pool_id=? WHERE root_key=?", (lc["resume_pool_id"], fresh["root_key"]))
+                fresh = self._row(fresh["root_key"])
+            return fresh
 
     def _rebind_for_module(self, task, lease_id, attempt, mc):
         """Rebind an OPEN module's existing live thread in-place to preserve identity and conversation."""
@@ -922,8 +1125,6 @@ class Roots:
             return None
         if orig.get("wait_job_id"):
             return None
-        if self.conn.execute("SELECT 1 FROM p0_root_terminals WHERE thread_id=?", (orig_tid,)).fetchone():
-            return None
         if orig.get("lease_id"):
             live_lease = self.conn.execute(
                 "SELECT 1 FROM leases l JOIN tasks t ON t.task_id=l.task_id "
@@ -932,6 +1133,9 @@ class Roots:
             ).fetchone()
             if live_lease is not None:
                 return None
+        ok_term, prev_term = self._clear_settled_terminal_for_resume(orig_tid)
+        if not ok_term:
+            return None
         t_input = store.loads(task, "input_json", {})
         frozen = t_input["brief"]
         if attempt > 1 and v62_native.module_scope(frozen):
@@ -953,6 +1157,7 @@ class Roots:
             "tool_names_json": orig.get("tool_names_json"),
             "cwd": orig["cwd"],
             "pool_id": self._pool_for_row(orig),
+            **({"prev_terminal": prev_term} if prev_term is not None else {}),
         }
         from . import module_hierarchy
         module_hierarchy.save_previous_root_snapshot(self.conn, mid, prev_snapshot)
@@ -997,6 +1202,8 @@ class Roots:
                         row["root_key"],
                     ),
                 )
+                if prev.get("prev_terminal"):
+                    self._restore_prev_terminal(mc.get("resume_thread_id"), prev["prev_terminal"])
                 self.conn.execute(
                     "UPDATE leases SET principal=NULL WHERE lease_id=? AND released_at IS NULL",
                     (lease_id,),
@@ -1010,6 +1217,12 @@ class Roots:
                 "pool_id": mc.get("resume_pool_id"),
                 "fallback_reason": reason_text,
             }
+            brief_obj["continuity_context"] = module_hierarchy.reconstruct_continuity_context(
+                self.conn,
+                self.run_id,
+                f"module:{mid}",
+                goal_version=brief_obj.get("goal_version"),
+            )
             t_input["brief"] = brief_obj
             t_input["module_continuation"] = {**mc, "fallback_used": True}
             self.conn.execute("UPDATE tasks SET input_json=? WHERE task_id=?", (store._j(t_input), task["task_id"]))
@@ -1115,6 +1328,7 @@ class Roots:
                 )
             t_input = store.loads(task, "input_json", {})
             brief_obj = dict(t_input.get("brief") or {})
+            from . import module_hierarchy
             brief_obj["guidance_fallback_context"] = {
                 "continuation_mode": "fallback_successor_thread",
                 "original_thread_id": gc.get("resume_thread_id"),
@@ -1124,6 +1338,13 @@ class Roots:
                 "reply_message": gc.get("reply_message"),
                 "attachment_refs": gc.get("attachment_refs") or [],
             }
+            if brief_obj.get("scope"):
+                brief_obj["continuity_context"] = module_hierarchy.reconstruct_continuity_context(
+                    self.conn,
+                    self.run_id,
+                    brief_obj["scope"],
+                    goal_version=brief_obj.get("goal_version"),
+                )
             t_input["brief"] = brief_obj
             self.conn.execute("UPDATE tasks SET input_json=? WHERE task_id=?", (store._j(t_input), task["task_id"]))
             refreshed_task = self.conn.execute("SELECT * FROM tasks WHERE task_id=?", (task["task_id"],)).fetchone()
@@ -1158,6 +1379,25 @@ class Roots:
         return [_tool(tool["name"], tool["description"] + paging, "product", schema)
                 if tool["name"] == "gx_submit_product" else tool for tool in tools]
 
+    def _lead_allows_native_multi_agent(self, row, packet, seat):
+        """Determine whether a Run Lead or Stage Lead seat is authorized for same-pool native subagents."""
+        if not isinstance(seat, dict):
+            seat = {}
+        if seat.get("seat_category") == "evidence_audit":
+            return False
+        if v62_native.module_scope(packet):
+            mod = packet.get("module") if isinstance(packet.get("module"), dict) else {}
+            if mod.get("communication") == "isolated":
+                return False
+            if (packet.get("fault_triage_context") or {}).get("readonly_diagnostic"):
+                return False
+            if int(mod.get("depth", 1)) >= 2 or mod.get("module_role") == "consultation_worker":
+                return False
+        explicit = seat.get("multi_agent")
+        if explicit is not None:
+            return bool(explicit)
+        return bool(harness_policy.enabled(packet))
+
     def _settings(self, row, *, new):
         main = row["task_id"] is None
         tools = self._tools_for(row) if new or self.terminal_products else []
@@ -1180,8 +1420,9 @@ class Roots:
                   "mcp_servers":disabled_mcp,"web_search":"disabled","model_reasoning_effort":row["effort"]}
         if lead:
             packet = v6_native.brief(row)
-            delegate = bool(seat.get("multi_agent") is True)
+            delegate = self._lead_allows_native_multi_agent(row, packet, seat)
             config.update(v6_native.access_config())
+        use_v2 = False
         if delegate is not None:
             # 0.169 also consults the model catalog's multi_agent_version when agents.enabled is true.
             use_v2 = delegate and pool_id != pools.KIMI_POOL
@@ -1222,12 +1463,29 @@ class Roots:
             granted_tools = json.loads(row["tool_names_json"] or "[]")
             if v62_native.module_scope(packet):
                 v62_native.check_workspace(row)
-                params["developerInstructions"] = v62_native.module_instructions(packet)
+                params["developerInstructions"] = v62_native.module_instructions(
+                    packet, native_v2_available=use_v2, pool_id=pool_id
+                )
             elif packet.get("scope", "").startswith("branch:"):
                 params["developerInstructions"] = v6_native.BRANCH_INSTRUCTIONS
             elif harness_policy.enabled(packet):
                 params["developerInstructions"] = (v6_native.RUN_CLOSE_INSTRUCTIONS if v6_native.CLOSE in granted_tools
                                                     else v6_native.RESEARCH_INSTRUCTIONS)
+                if use_v2:
+                    params["developerInstructions"] += (
+                        " For quick same-pool lookups (checking method cards, field formats, repo adapters, or pitfalls), "
+                        "prefer a Codex native subagent: ask once and receive plain-text 'answer + citation' directly with "
+                        "zero formal GX module and zero six-field report (invoke gx_flag_counterevidence ONLY if inspecting "
+                        "originals/calibration tables reveals substantive counterevidence such as sample/label swap or "
+                        "coordinate error). Reserve gx_open_module for stage Leads (L1), independent compute/parallel routes, "
+                        "cross-pool specialists, or isolated blind review."
+                    )
+                elif pool_id == pools.KIMI_POOL and v62_native.OPEN in granted_tools:
+                    params["developerInstructions"] += (
+                        " For quick short lookups needing GX method cards or artifact reads without opening a stage Lead "
+                        "or shell L1, call gx_open_module directly with consultation_kind='consultation' (zero GPU quota, "
+                        "inline answer + citation, zero six-field report, zero closeout block)."
+                    )
                 if packet.get("pi_quantity_scope", {}).get("status") == "pending":
                     params["developerInstructions"] += (
                         " In your first gx_query_catalog overview, bind explicit quantitative PI requirements "
@@ -1462,6 +1720,7 @@ class Roots:
     def _materialize(self, row, *, fallback_reason=None):
         gc = self._task_guidance_continuation(row)
         mc = None if gc is not None else self._task_module_continuation(row)
+        lc = None if (gc is not None or mc is not None) else self._task_lead_continuation(row)
         if row["thread_id"]:
             tid = row["thread_id"]
             try:
@@ -1474,6 +1733,10 @@ class Roots:
                 if mc is not None and tid == mc.get("resume_thread_id"):
                     reason_text = str(exc)[:500]
                     fresh = self._fallback_module_row(row, mc, reason_text)
+                    return self._materialize(fresh, fallback_reason=reason_text)
+                if lc is not None and tid == lc.get("resume_thread_id"):
+                    reason_text = str(exc)[:500]
+                    fresh = self._fallback_lead_row(row, lc, reason_text)
                     return self._materialize(fresh, fallback_reason=reason_text)
                 if not _missing_thread(exc, tid):
                     raise
@@ -1498,6 +1761,19 @@ class Roots:
                     self.conn,
                     run_id=self.run_id,
                     module_instance_id=mc["module_instance_id"],
+                    task_id=row["task_id"],
+                    attempt=row["attempt"],
+                    continuation_mode="resumed_same_thread",
+                    thread_id=tid,
+                    original_thread_id=tid,
+                    pool_id=self._pool_for_row(row),
+                )
+            elif lc is not None and tid == lc.get("resume_thread_id"):
+                from . import module_hierarchy
+                module_hierarchy.record_lead_thread_resumed(
+                    self.conn,
+                    run_id=self.run_id,
+                    scope=lc.get("scope", "run"),
                     task_id=row["task_id"],
                     attempt=row["attempt"],
                     continuation_mode="resumed_same_thread",
@@ -1565,6 +1841,20 @@ class Roots:
                 continuation_mode="fallback_new_thread",
                 thread_id=tid,
                 original_thread_id=mc.get("resume_thread_id"),
+                pool_id=self._pool_for_row(row),
+                fallback_reason=fallback_reason or "original_thread_unavailable",
+            )
+        elif lc is not None:
+            from . import module_hierarchy
+            module_hierarchy.record_lead_thread_resumed(
+                self.conn,
+                run_id=self.run_id,
+                scope=lc.get("scope", "run"),
+                task_id=row["task_id"],
+                attempt=row["attempt"],
+                continuation_mode="fallback_new_thread",
+                thread_id=tid,
+                original_thread_id=lc.get("resume_thread_id"),
                 pool_id=self._pool_for_row(row),
                 fallback_reason=fallback_reason or "original_thread_unavailable",
             )
@@ -1748,6 +2038,18 @@ class Roots:
         mc = self._task_module_continuation(row)
         if mc is not None:
             event_id = f"module_turn:{row['task_id']}:a{row['attempt']}"
+            existing_turn = self.conn.execute(
+                "SELECT turn_id FROM p0_root_deliveries WHERE thread_id=? AND event_id=? "
+                "AND method='turn/start' AND state='acknowledged' ORDER BY rowid DESC LIMIT 1",
+                (tid, event_id),
+            ).fetchone()
+            if existing_turn and existing_turn["turn_id"]:
+                return {**self._binding(tid), "turn_id": existing_turn["turn_id"]}
+            receipt = self.deliver(tid, row["brief"], event_id=event_id)
+            return {**self._binding(tid), "turn_id": receipt["turn_id"]}
+        lc = self._task_lead_continuation(row)
+        if lc is not None:
+            event_id = f"lead_turn:{row['task_id']}:a{row['attempt']}"
             existing_turn = self.conn.execute(
                 "SELECT turn_id FROM p0_root_deliveries WHERE thread_id=? AND event_id=? "
                 "AND method='turn/start' AND state='acknowledged' ORDER BY rowid DESC LIMIT 1",
@@ -1994,22 +2296,23 @@ class Roots:
         "gx_read_source",
         "gx_task_context",
         "gx_python_transform",
+        "gx_flag_counterevidence",
     })
 
     def _parent_allows_native_child(self, parent):
         if not self.mode.decision_root(parent):
             return True
         packet = v6_native.brief(parent)
-        if not v62_native.module_scope(packet):
-            return True
         run_row = getattr(self, "run", None)
         if run_row is None:
             run_row = self.conn.execute("SELECT * FROM runs WHERE run_id=?", (self.run_id,)).fetchone()
         task_row = self.conn.execute("SELECT * FROM tasks WHERE task_id=?", (parent["task_id"],)).fetchone()
-        if run_row is not None and task_row is not None:
-            seat = seat_routing.seat_for_task(self.conn, run_row, task_row)
-            return seat.get("multi_agent") is True
-        return False
+        seat = (
+            seat_routing.seat_for_task(self.conn, run_row, task_row)
+            if (run_row is not None and task_row is not None)
+            else {}
+        )
+        return self._lead_allows_native_multi_agent(parent, packet, seat)
 
     def _verify_native_child_parent(self, tid, turn, tool, *, pool_id=None):
         if tool not in self._NATIVE_CHILD_TOOLS:
@@ -2152,6 +2455,22 @@ class Roots:
                     child_turn_id=turn,
                     child_call_id=call_id,
                 )
+            if tool == "gx_flag_counterevidence":
+                from . import v62_reports
+                parent_turn = self.active_turns.get(parent["thread_id"]) or meter["owner_turn"]
+                answer = v62_reports.flag_counterevidence(
+                    self.conn,
+                    run_id=self.run_id,
+                    actor_thread_id=tid,
+                    actor_kind="native_subagent",
+                    parent_root=parent,
+                    parent_turn_id=parent_turn,
+                    call_id=call_id,
+                    args=args,
+                )
+                if answer.get("flag_ref"):
+                    self._allow_refs(parent["root_key"], [answer["flag_ref"]])
+                return answer
             raise ScopeDenied("only the assigned GX root may call this tool")
 
     def _call(self, p, *, pool_id=None):

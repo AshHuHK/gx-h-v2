@@ -10,35 +10,40 @@
       "provider": "openai",
       "model": "gpt-6.2-astra",
       "effort": "ultra",
-      "role": "planner"
+      "role": "planner",
+      "multi_agent": true
     },
     "branch_lead": {
       "pool_id": "oauth",
       "provider": "openai",
       "model": "gpt-6.2-astra",
       "effort": "ultra",
-      "role": "planner"
+      "role": "planner",
+      "multi_agent": true
     },
     "science_analysis": {
       "pool_id": "oauth",
       "provider": "openai",
       "model": "gpt-6.2-astra",
       "effort": "max",
-      "role": "researcher"
+      "role": "researcher",
+      "multi_agent": true
     },
     "evidence_audit": {
       "pool_id": "oauth",
       "provider": "openai",
       "model": "gpt-6.2-astra",
       "effort": "max",
-      "role": "evidence_reviewer"
+      "role": "evidence_reviewer",
+      "multi_agent": false
     },
     "compute_design": {
       "pool_id": "oauth",
       "provider": "openai",
       "model": "gpt-6.2-astra",
       "effort": "max",
-      "role": "executor"
+      "role": "executor",
+      "multi_agent": true
     },
     "worker": {
       "pool_id": "oauth",
@@ -52,7 +57,8 @@
       "provider": "openai",
       "model": "gpt-6.2-astra",
       "effort": "ultra",
-      "role": "main"
+      "role": "main",
+      "multi_agent": true
     }
   }
 }

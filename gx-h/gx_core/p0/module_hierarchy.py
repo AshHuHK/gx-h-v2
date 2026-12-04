@@ -16,8 +16,10 @@ CONSULTATION_ORDINARY = "consultation"
 CONSULTATION_CRITICAL = "critical_dependency"
 
 EVENT_THREAD_RESUMED = "v62.module.thread_resumed"
+EVENT_LEAD_THREAD_RESUMED = "v6.lead.thread_resumed"
 EVENT_CHILD_REPORTED = "v62.module.child_reported"
 EVENT_CHILD_ENDED = "v62.module.child_ended"
+EVENT_COUNTEREVIDENCE_FLAGGED = "v62.counterevidence.flagged"
 
 # Well-known deliverable stages (advisory metadata; arbitrary non-protein stages are equally valid).
 KNOWN_DELIVERABLE_STAGES = (
@@ -252,14 +254,112 @@ def load_previous_root_snapshot(conn: sqlite3.Connection, module_instance_id: st
     return {}
 
 
+def _resumable_terminal_state(conn: sqlite3.Connection, tid: str) -> tuple[bool, dict[str, Any] | None]:
+    """Check whether a thread's terminal/settlement state allows safe same-thread continuation.
+
+    - Any thread with a 'sending' delivery or HELD reservation is NOT yet idle/resumable.
+    - No terminal row (interrupted or paused for guidance): resumable once settled.
+    - Terminal row with reason='GX_ACCEPTED' whose previous turn has fully terminated: resumable.
+    - Terminal row with GX_REPAIR_LIMIT or GX_TERMINAL_REJECTED: NEVER resumable.
+    """
+    if conn.execute(
+        "SELECT 1 FROM p0_root_deliveries WHERE thread_id=? AND state='sending' LIMIT 1",
+        (tid,),
+    ).fetchone():
+        return False, None
+    if conn.execute(
+        "SELECT 1 FROM p0_root_deliveries d JOIN budget_reservations r USING(reservation_ref) "
+        "WHERE d.thread_id=? AND r.status='HELD' LIMIT 1",
+        (tid,),
+    ).fetchone():
+        return False, None
+    term = conn.execute("SELECT * FROM p0_root_terminals WHERE thread_id=?", (tid,)).fetchone()
+    if term is None:
+        return True, None
+    if term["reason"] != "GX_ACCEPTED":
+        return False, None
+    usage = conn.execute(
+        "SELECT terminal_status FROM p0_root_turn_usage WHERE thread_id=? AND turn_id=?",
+        (tid, term["turn_id"]),
+    ).fetchone()
+    if usage is None or not usage["terminal_status"]:
+        return False, None
+    return True, dict(term)
+
+
+def last_resumable_thread_for_scope(
+    conn: sqlite3.Connection,
+    run_id: str,
+    scope: str,
+    *,
+    expected_pool_id: str | None = None,
+    goal_version: int | None = None,
+    exclude_task_id: str | None = None,
+) -> dict[str, Any] | None:
+    """Return the most recent idle, non-broken thread for a Run Lead ('run') or module scope."""
+    mid = module_instance_from_scope(scope)
+    if mid is not None:
+        return last_resumable_thread(
+            conn, run_id, mid, expected_pool_id=expected_pool_id, exclude_task_id=exclude_task_id
+        )
+    has_pool_col = any(
+        r["name"] == "pool_id" for r in conn.execute("PRAGMA table_info(p0_roots)").fetchall()
+    )
+    pool_sel = "r.pool_id" if has_pool_col else "NULL AS pool_id"
+    params: list[Any] = [run_id, scope]
+    gv_clause = ""
+    if goal_version is not None:
+        gv_clause = " AND d.goal_version=?"
+        params.append(int(goal_version))
+    ex_clause = ""
+    if exclude_task_id:
+        ex_clause = " AND r.task_id<>?"
+        params.append(exclude_task_id)
+    rrow = conn.execute(
+        f"SELECT r.root_key, r.thread_id, r.state, r.task_id, r.lease_id, r.wait_job_id, {pool_sel} "
+        "FROM p0_roots r JOIN v6_decision_tasks d ON d.run_id=r.run_id AND d.task_id=r.task_id "
+        f"WHERE r.run_id=? AND d.scope=? AND r.thread_id IS NOT NULL AND r.state<>'archived_main'{gv_clause}{ex_clause} "
+        "ORDER BY r.rowid DESC LIMIT 1",
+        params,
+    ).fetchone()
+    if rrow is None or not rrow["thread_id"]:
+        return None
+    tid = rrow["thread_id"]
+    pool_id = rrow["pool_id"]
+    if expected_pool_id and pool_id and pool_id != expected_pool_id:
+        return None
+    if rrow["wait_job_id"]:
+        return None
+    ok_term, prev_term = _resumable_terminal_state(conn, tid)
+    if not ok_term:
+        return None
+    if rrow["lease_id"]:
+        live_lease = conn.execute(
+            "SELECT 1 FROM leases l JOIN tasks t ON t.task_id=l.task_id "
+            "WHERE l.lease_id=? AND l.released_at IS NULL AND t.status IN ('CLAIMED','RUNNING')"
+            + (" AND t.task_id<>?" if exclude_task_id else ""),
+            (rrow["lease_id"], exclude_task_id) if exclude_task_id else (rrow["lease_id"],),
+        ).fetchone()
+        if live_lease is not None:
+            return None
+    return {
+        "thread_id": tid,
+        "pool_id": pool_id,
+        "root_key": rrow["root_key"],
+        "previous_task_id": rrow["task_id"],
+        **({"prev_terminal": prev_term} if prev_term is not None else {}),
+    }
+
+
 def last_resumable_thread(
     conn: sqlite3.Connection,
     run_id: str,
     module_instance_id: str,
     *,
     expected_pool_id: str | None = None,
+    exclude_task_id: str | None = None,
 ) -> dict[str, Any] | None:
-    """Return the module's most recent live, non-terminal thread suitable for in-place thread/resume."""
+    """Return the module's most recent live, resumable thread suitable for in-place thread/resume."""
     scope = f"module:{module_instance_id}"
     candidate_tid = None
     candidate_pool = None
@@ -301,14 +401,16 @@ def last_resumable_thread(
         return None
     if rrow["wait_job_id"]:
         return None
-    if conn.execute("SELECT 1 FROM p0_root_terminals WHERE thread_id=?", (tid,)).fetchone():
+    ok_term, prev_term = _resumable_terminal_state(conn, tid)
+    if not ok_term:
         return None
     # Never hijack a thread whose lease is still unreleased on a live claimed/running task.
     if rrow["lease_id"]:
         live_lease = conn.execute(
             "SELECT 1 FROM leases l JOIN tasks t ON t.task_id=l.task_id "
-            "WHERE l.lease_id=? AND l.released_at IS NULL AND t.status IN ('CLAIMED','RUNNING')",
-            (rrow["lease_id"],),
+            "WHERE l.lease_id=? AND l.released_at IS NULL AND t.status IN ('CLAIMED','RUNNING')"
+            + (" AND t.task_id<>?" if exclude_task_id else ""),
+            (rrow["lease_id"], exclude_task_id) if exclude_task_id else (rrow["lease_id"],),
         ).fetchone()
         if live_lease is not None:
             return None
@@ -316,6 +418,286 @@ def last_resumable_thread(
         "thread_id": tid,
         "pool_id": pool_id,
         "root_key": rrow["root_key"] or candidate_root_key,
+        **({"prev_terminal": prev_term} if prev_term is not None else {}),
+    }
+
+
+def record_lead_thread_resumed(
+    conn: sqlite3.Connection,
+    *,
+    run_id: str,
+    scope: str,
+    task_id: str,
+    attempt: int,
+    continuation_mode: str,
+    thread_id: str,
+    original_thread_id: str | None = None,
+    pool_id: str | None = None,
+    fallback_reason: str | None = None,
+) -> int | None:
+    """Idempotently record how Run Lead (or a non-module scope) continued across wakes."""
+    existing = conn.execute(
+        "SELECT event_id FROM events WHERE run_id=? AND kind=? AND subject_id=? "
+        "AND json_extract(payload_json,'$.task_id')=? AND json_extract(payload_json,'$.attempt')=? "
+        "ORDER BY event_id DESC LIMIT 1",
+        (run_id, EVENT_LEAD_THREAD_RESUMED, scope, task_id, int(attempt)),
+    ).fetchone()
+    if existing is not None:
+        return int(existing["event_id"])
+    payload: dict[str, Any] = {
+        "scope": scope,
+        "task_id": task_id,
+        "attempt": int(attempt),
+        "continuation_mode": continuation_mode,
+        "thread_id": thread_id,
+    }
+    if original_thread_id:
+        payload["original_thread_id"] = original_thread_id
+    if pool_id:
+        payload["pool_id"] = pool_id
+    if fallback_reason:
+        payload["fallback_reason"] = fallback_reason
+    with store.transaction(
+        conn, transaction_owner="ModuleHierarchy", operation="record_lead_thread_resumed", run_id=run_id
+    ) as tx:
+        return store.append_event(
+            tx,
+            run_id=run_id,
+            kind=EVENT_LEAD_THREAD_RESUMED,
+            actor="gx:lead",
+            subject_kind="run",
+            subject_id=scope,
+            payload=payload,
+            evidence_level="EXECUTION_OBSERVED",
+        )
+
+
+def reconstruct_continuity_context(
+    conn: sqlite3.Connection,
+    run_id: str,
+    scope: str,
+    *,
+    goal_version: int | None = None,
+    through_cursor: int | None = None,
+) -> dict[str, Any]:
+    """Reconstruct the four continuity items from durable SQLite records when resuming or switching threads:
+    1. prior_decisions (what was decided / modified / excluded)
+    2. decision_rationale_and_evidence (why it was decided & cited refs)
+    3. open_questions_to_verify (pending jobs by job_id, open modules, gaps, unresolved questions)
+    4. newly_arrived_answers (newly settled jobs by job_id, short answers, guidance replies, counterevidence)
+    """
+    from . import v62_native, v62_reports
+
+    mid = module_instance_from_scope(scope)
+    mod_row = (
+        conn.execute(
+            "SELECT * FROM v62_modules WHERE run_id=? AND module_instance_id=?",
+            (run_id, mid),
+        ).fetchone()
+        if mid
+        else None
+    )
+    branch_id = mod_row["branch_id"] if mod_row is not None else None
+
+    # 1 & 2: Prior accepted decisions and their rationale/evidence in this scope.
+    dec_params: list[Any] = [run_id, scope]
+    gv_sql = ""
+    if goal_version is not None:
+        gv_sql = " AND t.goal_version=?"
+        dec_params.append(int(goal_version))
+    dec_rows = conn.execute(
+        "SELECT d.decision_ref, d.request_json, d.receipt_json, c.event_cursor "
+        "FROM v6_decisions d JOIN v6_decision_tasks t USING(task_id) "
+        "JOIN research_contexts c ON c.context_ref=t.context_ref "
+        f"WHERE d.run_id=? AND t.scope=?{gv_sql} ORDER BY d.rowid DESC LIMIT 5",
+        dec_params,
+    ).fetchall()
+    prior_decisions: list[dict[str, Any]] = []
+    latest_cursor = 0
+    latest_rationale: dict[str, Any] = {}
+    for idx, drow in enumerate(reversed(dec_rows)):
+        try:
+            req = json.loads(drow["request_json"] or "{}")
+            rec = json.loads(drow["receipt_json"] or "{}")
+        except ValueError:
+            continue
+        body = req.get("decision") if isinstance(req.get("decision"), dict) else {}
+        ops = body.get("ops") or []
+        ops_summary = []
+        for op in ops[:8]:
+            if not isinstance(op, dict):
+                continue
+            item = {"op": op.get("op")}
+            for k in ("branch", "node", "capability", "reason", "question"):
+                if op.get(k):
+                    val = str(op[k])
+                    item[k] = val if len(val) <= 160 else val[:157] + "..."
+            ops_summary.append(item)
+        rat = str(body.get("rationale") or "").strip()
+        ev_refs = list(body.get("evidence_refs") or ())[:12]
+        entry = {
+            "decision_ref": drow["decision_ref"],
+            "outcome": rec.get("outcome"),
+            "event_cursor": int(drow["event_cursor"] or 0),
+            "rationale": rat if len(rat) <= 400 else rat[:397] + "...",
+            "evidence_refs": ev_refs,
+            "ops_summary": ops_summary,
+        }
+        prior_decisions.append(entry)
+        if int(drow["event_cursor"] or 0) > latest_cursor:
+            latest_cursor = int(drow["event_cursor"] or 0)
+        if idx == len(dec_rows) - 1:
+            latest_rationale = {
+                "decision_ref": drow["decision_ref"],
+                "rationale": rat if len(rat) <= 800 else rat[:797] + "...",
+                "evidence_refs": ev_refs,
+            }
+    if mid and not latest_rationale:
+        ops_rec = v62_native.operation_receipts(conn, run_id, mid)
+        if ops_rec:
+            latest_rationale = {
+                "recent_operations": [
+                    {
+                        "tool": op.get("tool"),
+                        "source_refs": list(op.get("source_refs") or ())[:4],
+                        "artifact_refs": list(op.get("artifact_refs") or ())[:4],
+                    }
+                    for op in ops_rec[-6:]
+                ]
+            }
+
+    # 3: Open questions to verify (waiting/running jobs with original job_id, open child/stage modules, open gaps)
+    open_questions: list[dict[str, Any]] = []
+    if branch_id:
+        active_nodes = conn.execute(
+            "SELECT node_id, job_id, status, spec_json FROM v6_nodes "
+            "WHERE run_id=? AND branch_id=? AND status IN ('PENDING','RUNNING','CANCEL_REQUESTED') ORDER BY rowid",
+            (run_id, branch_id),
+        ).fetchall()
+    else:
+        active_nodes = conn.execute(
+            "SELECT node_id, job_id, status, spec_json FROM v6_nodes "
+            "WHERE run_id=? AND status IN ('PENDING','RUNNING','CANCEL_REQUESTED') ORDER BY rowid LIMIT 12",
+            (run_id,),
+        ).fetchall()
+    for nrow in active_nodes:
+        spec = json.loads(nrow["spec_json"] or "{}")
+        open_questions.append({
+            "kind": "in_flight_job",
+            "node_id": nrow["node_id"],
+            "job_id": nrow["job_id"],
+            "status": nrow["status"],
+            "capability": spec.get("capability"),
+            "question": spec.get("question"),
+        })
+    if mid:
+        for child in open_children(conn, run_id, mid):
+            open_questions.append({
+                "kind": "open_consultation",
+                "module_instance_id": child["module_instance_id"],
+                "question": child["focus"],
+                "status": child["status"],
+            })
+    else:
+        open_mod_rows = conn.execute(
+            "SELECT module_instance_id, focus, expected_delivery, status FROM v62_modules "
+            "WHERE run_id=? AND status='OPEN'"
+            + (" AND goal_version=?" if goal_version is not None else "")
+            + " ORDER BY rowid LIMIT 12",
+            (run_id, int(goal_version)) if goal_version is not None else (run_id,),
+        ).fetchall()
+        for m in open_mod_rows:
+            open_questions.append({
+                "kind": "open_module",
+                "module_instance_id": m["module_instance_id"],
+                "question": m["focus"],
+                "expected_delivery": m["expected_delivery"],
+            })
+    # Open gaps from recent decisions/reports
+    if not mid:
+        for grow in conn.execute(
+            "SELECT gap_ref, description FROM v621_gaps WHERE run_id=? AND status='OPEN' ORDER BY rowid DESC LIMIT 6",
+            (run_id,),
+        ).fetchall() if conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='v621_gaps'"
+        ).fetchone() else ():
+            open_questions.append({
+                "kind": "open_gap",
+                "gap_ref": grow["gap_ref"],
+                "description": grow["description"],
+            })
+
+    # 4: Newly arrived answers (settled jobs with original job_id, short answers, guidance replies, counterevidence)
+    newly_arrived: list[dict[str, Any]] = []
+    cursor_bound = through_cursor if through_cursor is not None else int(
+        conn.execute("SELECT COALESCE(MAX(event_id), 0) FROM events WHERE run_id=?", (run_id,)).fetchone()[0]
+    )
+    node_ev_rows = conn.execute(
+        "SELECT event_id, subject_id, payload_json FROM events "
+        "WHERE run_id=? AND kind='v6.node.settled' AND event_id>? AND event_id<=? ORDER BY event_id",
+        (run_id, latest_cursor, cursor_bound),
+    ).fetchall()
+    for erow in node_ev_rows:
+        p = json.loads(erow["payload_json"] or "{}")
+        if branch_id and p.get("branch_id") != branch_id:
+            continue
+        newly_arrived.append({
+            "kind": "settled_job",
+            "event_id": erow["event_id"],
+            "node_id": p.get("node_id") or erow["subject_id"],
+            "job_id": p.get("job_id"),
+            "status": p.get("status"),
+            "result_ref": p.get("result_ref"),
+            **({"failure": p["failure"]} if p.get("failure") else {}),
+        })
+    if mid:
+        for child_rep in child_report_summaries(conn, run_id, mid):
+            if int(child_rep.get("event_id") or 0) > latest_cursor:
+                newly_arrived.append({
+                    "kind": "consultation_answer",
+                    "module_instance_id": child_rep["module_instance_id"],
+                    "question": child_rep.get("focus"),
+                    "answer": child_rep.get("answer"),
+                    "source_refs": child_rep.get("source_refs") or [],
+                    "report_ref": child_rep.get("report_ref"),
+                    "has_counterevidence": bool(child_rep.get("has_counterevidence")),
+                })
+        from . import module_guidance
+        for gitem in module_guidance.history_for_module(conn, run_id, mid):
+            if gitem.get("status") == "REPLIED" and gitem.get("reply"):
+                newly_arrived.append({
+                    "kind": "guidance_reply",
+                    "guidance_id": gitem.get("guidance_id"),
+                    "reply": gitem["reply"],
+                })
+    else:
+        for ans in v62_reports.consultation_short_answers(
+            conn, run_id, through_cursor=cursor_bound, after_event_id=latest_cursor
+        ):
+            newly_arrived.append({
+                "kind": "consultation_answer",
+                **ans,
+            })
+    ce_items = v62_reports.substantive_counterevidence(
+        conn, run_id, scope=scope, goal_version=goal_version, through_cursor=cursor_bound
+    )
+    for ce in ce_items:
+        if int(ce.get("latest_event_id") or 0) > latest_cursor:
+            newly_arrived.append({
+                "kind": "substantive_counterevidence",
+                "summary": ce.get("summary"),
+                "source_refs": ce.get("source_refs") or [],
+                "origin_kind": ce.get("origin_kind"),
+                "flag_ref": ce.get("flag_ref"),
+                "report_ref": ce.get("report_ref"),
+            })
+
+    return {
+        "scope": scope,
+        "prior_decisions": prior_decisions,
+        "decision_rationale_and_evidence": latest_rationale,
+        "open_questions_to_verify": open_questions,
+        "newly_arrived_answers": newly_arrived,
     }
 
 
@@ -556,11 +938,22 @@ def child_report_summaries(
             try:
                 bundle = assets.read_json(rref)
                 if isinstance(bundle, dict):
-                    entry["findings"] = [
+                    findings_list = [
                         {k: f[k] for k in ("text", "source_refs", "kind") if k in f}
                         for f in (bundle.get("findings") or ())
                         if isinstance(f, dict)
                     ]
+                    entry["findings"] = findings_list
+                    sa = bundle.get("short_answer") if isinstance(bundle.get("short_answer"), dict) else None
+                    if sa and isinstance(sa.get("answer"), str) and sa["answer"].strip():
+                        entry["answer"] = sa["answer"].strip()
+                        if sa.get("source_refs"):
+                            entry["source_refs"] = list(dict.fromkeys([*(entry.get("source_refs") or ()), *sa["source_refs"]]))
+                    elif findings_list:
+                        entry["answer"] = " ".join(
+                            str(f["text"]).strip() for f in findings_list if isinstance(f.get("text"), str) and f["text"].strip()
+                        )
+                    entry["question"] = mrow["focus"]
                     if bundle.get("gaps"):
                         entry["gaps"] = list(bundle["gaps"])
                     if bundle.get("next_steps"):

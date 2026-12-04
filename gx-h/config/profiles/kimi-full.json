@@ -78,28 +78,32 @@
       "provider": "kimi",
       "model": "kimi-k3.1-pro",
       "effort": "max",
-      "role": "planner"
+      "role": "planner",
+      "multi_agent": true
     },
     "science_analysis": {
       "pool_id": "kimi",
       "provider": "kimi",
       "model": "kimi-k3.1-pro",
       "effort": "max",
-      "role": "researcher"
+      "role": "researcher",
+      "multi_agent": true
     },
     "evidence_audit": {
       "pool_id": "kimi",
       "provider": "kimi",
       "model": "kimi-k3.1-pro",
       "effort": "max",
-      "role": "evidence_reviewer"
+      "role": "evidence_reviewer",
+      "multi_agent": false
     },
     "compute_design": {
       "pool_id": "kimi",
       "provider": "kimi",
       "model": "kimi-k3.1-pro",
       "effort": "max",
-      "role": "executor"
+      "role": "executor",
+      "multi_agent": true
     },
     "worker": {
       "pool_id": "kimi",

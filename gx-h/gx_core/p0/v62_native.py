@@ -101,7 +101,7 @@ def evidence_tool(name, version):
     return spec
 
 
-def module_instructions(brief):
+def module_instructions(brief, *, native_v2_available=None, pool_id=None):
     tools = set(brief["allowed_tools"])
     instructions = [
         "You own the delegated local research module in the frozen GX brief. Work within its focus, "
@@ -109,19 +109,24 @@ def module_instructions(brief):
     ]
     mod_meta = brief.get("module") if isinstance(brief.get("module"), dict) else {}
     mod_depth = int(mod_meta.get("depth", 1))
-    if mod_depth == 1 and "gx_decide_revision" in tools and not (brief.get("fault_triage_context") or {}).get("readonly_diagnostic"):
+    mod_role = str(mod_meta.get("module_role") or "")
+    is_consultation = mod_depth >= 2 or mod_role == "consultation_worker"
+    is_readonly_diag = bool((brief.get("fault_triage_context") or {}).get("readonly_diagnostic"))
+    if mod_depth == 1 and not is_consultation and "gx_decide_revision" in tools and not is_readonly_diag:
         stage_label = mod_meta.get("deliverable_stage") or mod_meta.get("researcher") or brief.get("module_id")
         instructions.append(
-            f"As the stage sub-Lead (L1, stage={stage_label}), you own method selection within your grant, "
-            "retaining multiple candidates, parameter preparation, job dispatch, controls, and error correction "
+            f"As the stage sub-Lead (L1, stage={stage_label}), you own autonomous method selection within your grant, "
+            "retaining multiple high-scoring or representatively diverse candidates and multiple conformers before screening "
+            "(never pre-truncating to Top 1), parameter preparation, job dispatch, controls, and self-correction "
             "for this deliverable stage while the Run Lead owns overall budget, cross-stage trade-offs, and final closure."
         )
-    elif mod_depth >= 2:
+    elif is_consultation:
         instructions.append(
-            "You are a lightweight consultation worker (L2) serving your parent stage sub-Lead (L1). "
-            "GPU dispatch quota is strictly zero. Read authorized materials, inspect versions/adapters/I/O/pitfalls, "
-            "and return a concise sourced answer via gx_submit_module_report (flagging genuine counterevidence if found). "
-            "Do not attempt further delegation."
+            "You are a lightweight short-answer consultation worker (zero GPU dispatch quota). "
+            "Read authorized materials and method cards, inspect versions/adapters/I/O/pitfalls, "
+            "and return a concise sourced answer via gx_submit_module_report using the lightweight shortcut "
+            "{operation_key, answer, source_refs} (no six-field report needed; add counterevidence only if "
+            "originals reveal substantive contradictions affecting scientific conclusions). Do not attempt further delegation."
         )
     if brief.get("researcher_handoff"):
         instructions.append("Choose reading depth by relevance and decision impact. For disputed conditions, compare "
@@ -177,19 +182,37 @@ def module_instructions(brief):
         instructions.append("Before submitting your final report, if you need direction, clarification, or additional "
                             "materials from the Run Lead, call gx_request_guidance and end your turn; GX keeps this "
                             "module OPEN and resumes this conversation with Lead's reply (multiple rounds supported).")
-    if OPEN in tools and mod_depth == 1:
-        instructions.append("You may execute familiar authorized methods directly, or use gx_open_module "
-                            "({question, expected_output, input_refs} or full parameters) to spawn one or more "
-                            "lightweight consultation workers (L2, zero GPU quota) to inspect current-version repos, "
-                            "adapters, I/O contracts, and pitfalls. Wait only for answers that change your current "
-                            "decision; if parallel slots are full, inspect materials directly or advance independent jobs.")
+    if OPEN in tools and mod_depth == 1 and not is_consultation and not is_readonly_diag:
+        use_native_short = (native_v2_available is True) or (native_v2_available is None and pool_id != "kimi")
+        if use_native_short and mod_meta.get("communication") != "isolated":
+            instructions.append(
+                "For routine same-pool short lookups (checking method cards, repos, adapters, field formats, or pitfalls), "
+                "prefer a Codex native subagent: ask once and receive plain-text 'answer + citation' directly with zero "
+                "formal GX module and zero six-field report (invoke gx_flag_counterevidence ONLY if inspecting originals or "
+                "calibration tables reveals substantive counterevidence such as a sample/label swap or coordinate error). "
+                "You may execute familiar methods and simple checks directly without any waiver reason; reserve "
+                "gx_open_module for cross-pool specialists, isolated blind review, or when native subagents are unavailable."
+            )
+        else:
+            instructions.append(
+                "You may execute familiar authorized methods and simple checks directly without any waiver reason, or use "
+                "gx_open_module ({question, expected_output, input_refs}, consultation_kind='consultation', zero GPU quota) "
+                "for lightweight short-answer lookups that return inline 'answer + citation' without a six-field report. "
+                "Wait only for answers that change your current decision; if slots are full, inspect materials directly "
+                "or advance independent jobs."
+            )
     if brief.get("predecessor_handoff"):
         instructions.append("Your brief carries predecessor_handoff summarizing the prior finalized module's report "
                             "and guidance history; build directly on its findings and cited report_ref.")
-    instructions.append("Use gx_submit_module_report to deliver this assignment to the Run Lead. Choose COMPLETE "
-                        "when the requested work is complete, including a supported negative finding, or PARTIAL "
-                        "when work is incomplete. Cite exact source references, preserve contrary observations, "
-                        "and give gaps and next steps. Only the Run Lead closes the Run.")
+    if is_consultation:
+        instructions.append("Submit your concise answer with {operation_key, answer, source_refs} via "
+                            "gx_submit_module_report (full report fields are optional for consultation workers). "
+                            "Only the Run Lead closes the Run.")
+    else:
+        instructions.append("Use gx_submit_module_report to deliver this assignment to the Run Lead. Choose COMPLETE "
+                            "when the requested work is complete, including a supported negative finding, or PARTIAL "
+                            "when work is incomplete. Cite exact source references, preserve contrary observations, "
+                            "and give gaps and next steps. Only the Run Lead closes the Run.")
     from . import v621_policy
     if brief.get("evidence_policy") == v621_policy.VERSION:
         instructions.append("You may ask the PI a specific scientific question in a decision's pi_questions. "
@@ -276,6 +299,9 @@ def query_tool(brief):
 
 def report_tool(brief):
     report = evidence_tool(REPORT, brief.get("evidence_policy"))
+    mod_meta = brief.get("module") if isinstance(brief.get("module"), dict) else {}
+    mod_depth = int(mod_meta.get("depth", 1))
+    is_consultation = mod_depth >= 2 or mod_meta.get("module_role") == "consultation_worker"
     if (brief.get("fault_triage_context") or {}).get("readonly_diagnostic"):
         report = deepcopy(report)
         rprops = report["inputSchema"]["properties"]
@@ -289,6 +315,34 @@ def report_tool(brief):
         report["description"] += (
             " Read-only diagnostic sub-seat shortcut: supply ONLY {operation_key, root_cause, failing_handoff, "
             "recovery_artifact?}; GX auto-assembles status, findings, gaps, next_steps, and authentic sources from your read receipts."
+        )
+    elif is_consultation:
+        report = deepcopy(report)
+        rprops = report["inputSchema"]["properties"]
+        rprops.update({
+            "answer": {"type": "string", "minLength": 1, "description": "Direct concise answer to the consultation question."},
+            "source_refs": {
+                "type": "array",
+                "items": {"type": "string", "minLength": 1},
+                "description": "Original artifact/source references supporting the answer (auto-inferred from read receipts if omitted).",
+            },
+            "counterevidence": {
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "required": ["text", "source_refs"],
+                    "properties": {
+                        "text": {"type": "string", "minLength": 1},
+                        "source_refs": {"type": "array", "minItems": 1, "items": {"type": "string", "minLength": 1}},
+                    },
+                },
+                "description": "Optional ONLY if inspecting originals reveals substantive counterevidence affecting conclusions.",
+            },
+        })
+        report["inputSchema"]["required"] = ["operation_key"]
+        report["description"] += (
+            " Lightweight consultation short-answer shortcut: supply ONLY {operation_key, answer, source_refs?, "
+            "counterevidence?}; GX auto-assembles status and delivers answer + citations inline without six-field ceremony."
         )
     return report
 
@@ -323,7 +377,8 @@ def module_tools(read_tools, brief, decide):
         available.append(module_guidance.request_tool_spec())
     mod_meta = brief.get("module") if isinstance(brief.get("module"), dict) else {}
     mod_depth = int(mod_meta.get("depth", 1))
-    if mod_depth < 2:
+    is_consultation = mod_depth >= 2 or mod_meta.get("module_role") == "consultation_worker"
+    if not is_consultation:
         if OPEN in allowed:
             available.append(open_tool(brief))
         if CANCEL in allowed:
@@ -336,6 +391,14 @@ def module_tools(read_tools, brief, decide):
     if brief.get("researcher_handoff") and "gx_task_context" in allowed:
         from . import research_handoff
         menu.append(research_handoff.hint_spec(brief))
+    if (
+        harness_policy.enabled(brief)
+        and not is_consultation
+        and mod_meta.get("communication") != "isolated"
+        and not (brief.get("fault_triage_context") or {}).get("readonly_diagnostic")
+    ):
+        from . import v62_reports
+        menu.append(v62_reports.flag_counterevidence_tool_spec())
     return menu
 
 
@@ -376,7 +439,7 @@ def open_tool(brief):
     fields.update(
         researcher={"type": "string", "minLength": 1, "description": "Responsible researcher or role for this assignment."},
         deliverable_stage={"type": "string", "minLength": 1, "description": "Deliverable stage owned by this sub-Lead (e.g. macrocycle_design, refolding, evaluation, or another domain stage)."},
-        consultation_kind={"enum": ["consultation", "critical_dependency"], "description": "Optional kind for L2 child workers (default 'consultation': ordinary completion does not require Run Lead countersignature)."},
+        consultation_kind={"enum": ["consultation", "critical_dependency"], "description": "Set 'consultation' from Run Lead (L0, zero-nesting without a shell L1) or Stage Lead (L1 -> L2) for a zero-GPU lightweight short-answer lookup whose ordinary completion delivers inline and does not block Run closeout."},
         method_choices={"type": "array", "uniqueItems": True, "items": {"type":"string", "minLength":1},
                         "description":"Optional ceiling on the methods this instance may select. Inherits its eligible choices when omitted."},
         communication={"enum":["shared", "isolated"], "description":"Use isolated for a blind assessment without peer messages."},

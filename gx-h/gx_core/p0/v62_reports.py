@@ -181,7 +181,7 @@ class Report:
     manifest: delivery.PreparedManifest
 
 
-def _stage(conn, module, task, identity, payload, evidence, restricted_reads, *, attempt, partial_handoff=None, diagnostic_summary=None, request_sha=None):
+def _stage(conn, module, task, identity, payload, evidence, restricted_reads, *, attempt, partial_handoff=None, diagnostic_summary=None, short_answer=None, request_sha=None):
     binds = {"kind": "MODULE" if identity else "GX", "task_id": task["task_id"],
              "context_ref": task["context_ref"], **(identity or {})}
     sources = set(payload["artifact_refs"])
@@ -203,6 +203,8 @@ def _stage(conn, module, task, identity, payload, evidence, restricted_reads, *,
         bundle["partial_handoff"] = partial_handoff
     if diagnostic_summary is not None:
         bundle["diagnostic_summary"] = diagnostic_summary
+    if short_answer is not None:
+        bundle["short_answer"] = short_answer
     from . import research_handoff, v621_metrics, v621_policy
     if research_handoff.active(conn, module["run_id"]):
         bundle["researcher_statement"] = research_handoff.author_statement(payload) if identity else {}
@@ -243,10 +245,78 @@ def _report_authority(conn, identity, module):
     return root, task
 
 
+def is_short_answer_payload(payload):
+    """Detect lightweight short-answer shortcut `{operation_key, answer, source_refs?, counterevidence?}`."""
+    return (
+        isinstance(payload, dict)
+        and "answer" in payload
+        and "status" not in payload
+        and "findings" not in payload
+    )
+
+
+def assemble_short_answer_report(module, payload, evidence):
+    """Assemble a valid report bundle from a consultation worker's lightweight `{answer, source_refs}` payload."""
+    allowed = {"operation_key", "answer", "source_refs", "counterevidence"}
+    if not isinstance(payload, dict) or (set(payload) - allowed):
+        raise SchemaInvalid("Short-answer consultation report accepts operation_key, answer, source_refs, and optional counterevidence")
+    op_key = payload.get("operation_key")
+    answer = payload.get("answer")
+    if not isinstance(op_key, str) or not op_key.strip():
+        raise SchemaInvalid("operation_key must be a nonempty string")
+    if not isinstance(answer, str) or not answer.strip():
+        raise SchemaInvalid("answer must be a nonempty string")
+    raw_refs = payload.get("source_refs")
+    if raw_refs is None:
+        resolved_refs = sorted(evidence.keys())
+    else:
+        if not _strings(raw_refs):
+            raise SchemaInvalid("source_refs must be a list of nonempty strings")
+        resolved_refs = list(dict.fromkeys(r.strip() for r in raw_refs))
+    if not resolved_refs:
+        raise SchemaInvalid("Read at least one authorized source or supply verified source_refs for the short answer")
+    findings = [{"text": answer.strip(), "source_refs": resolved_refs, "kind": "observation"}]
+    ce_list = payload.get("counterevidence") or []
+    if not isinstance(ce_list, list):
+        raise SchemaInvalid("counterevidence must be a list of {text, source_refs} objects")
+    ce_refs = []
+    ce_summaries = []
+    for item in ce_list:
+        if (
+            not isinstance(item, dict)
+            or not isinstance(item.get("text"), str)
+            or not item["text"].strip()
+            or not _strings(item.get("source_refs"))
+            or not item["source_refs"]
+        ):
+            raise SchemaInvalid("Each counterevidence item requires nonempty text and source_refs")
+        irefs = list(dict.fromkeys(r.strip() for r in item["source_refs"]))
+        findings.append({"text": item["text"].strip(), "source_refs": irefs, "kind": "counterevidence"})
+        ce_refs.extend(irefs)
+        ce_summaries.append({"text": item["text"].strip(), "source_refs": irefs})
+    all_refs = sorted(set(resolved_refs) | set(ce_refs))
+    assembled = {
+        "operation_key": op_key.strip(),
+        "status": "COMPLETE",
+        "findings": findings,
+        "artifact_refs": all_refs,
+        "gaps": [],
+        "next_steps": [],
+    }
+    short_answer = {
+        "question": module["focus"],
+        "answer": answer.strip(),
+        "source_refs": resolved_refs,
+        "has_counterevidence": bool(ce_summaries),
+        **({"counterevidence": ce_summaries} if ce_summaries else {}),
+    }
+    return assembled, short_answer
+
+
 def prepare_report(conn, *, run_id, task_id, lease_id, thread_id, turn_id, call_id, payload):
     if conn.in_transaction:
         raise RuntimeError("Prepare report bytes and verify original evidence outside the write transaction")
-    from . import fault_triage, v621_policy
+    from . import fault_triage, module_hierarchy, v621_policy
     identity = dict(run_id=run_id, task_id=task_id, lease_id=lease_id, thread_id=thread_id, turn_id=turn_id)
     module = None
     minimal_diag = False
@@ -281,6 +351,35 @@ def prepare_report(conn, *, run_id, task_id, lease_id, thread_id, turn_id, call_
             diagnostic_summary=diagnostic_summary,
             request_sha=caller_sha,
         )
+    if is_short_answer_payload(payload):
+        module = module or _task_module(conn, run_id, task_id)
+        if module_hierarchy.is_consultation_worker(conn, module["module_instance_id"]):
+            caller_sha = ids.sha256_of_obj(payload)
+            op_key = payload.get("operation_key") if isinstance(payload, dict) else None
+            if isinstance(op_key, str) and op_key.strip():
+                saved = _replay(conn, module["module_instance_id"], op_key.strip(), caller_sha, identity)
+                if saved:
+                    return saved
+            root, task = _report_authority(conn, identity, module)
+            evidence, restricted_reads = _module_evidence(conn, module)
+            try:
+                assembled, short_answer = assemble_short_answer_report(module, payload, evidence)
+                _validate(assembled, current=v621_policy.current(conn, run_id))
+            except SchemaInvalid as exc:
+                exc.details["category"] = "module_report_structure"
+                raise
+            return _stage(
+                conn,
+                module,
+                task,
+                dict(identity, call_id=call_id),
+                assembled,
+                evidence,
+                restricted_reads,
+                attempt=root["attempt"],
+                short_answer=short_answer,
+                request_sha=caller_sha,
+            )
     try:
         _validate(payload, current=v621_policy.current(conn, run_id))
     except SchemaInvalid as exc:
@@ -341,6 +440,29 @@ def release_parent_rounds(conn, run_id, task_id):
         release_round(conn, member)
 
 
+def _run_has_inflight_work(conn, run_id, *, exclude_module_id=None):
+    """True if Run Lead already has an active task, non-module running/pending jobs, or open stage modules."""
+    from . import module_hierarchy, v62_lead
+    if v6_goal._open(conn, run_id) is not None:
+        return True
+    mod_branches = v62_lead.branch_ids(conn, run_id)
+    for row in conn.execute(
+        "SELECT branch_id FROM v6_nodes WHERE run_id=? AND status IN ('PENDING','RUNNING','CANCEL_REQUESTED')",
+        (run_id,),
+    ).fetchall():
+        if row["branch_id"] not in mod_branches:
+            return True
+    for row in conn.execute(
+        "SELECT module_instance_id, grant_json FROM v62_modules WHERE run_id=? AND status='OPEN'",
+        (run_id,),
+    ).fetchall():
+        if exclude_module_id and row["module_instance_id"] == exclude_module_id:
+            continue
+        if not module_hierarchy.is_ordinary_consultation(conn, row["module_instance_id"]):
+            return True
+    return False
+
+
 def reconcile_rounds(conn, run_id):
     """Recover unpublished reports when a delegating task terminated by another path."""
     from . import harness_policy, module_hierarchy
@@ -348,6 +470,8 @@ def reconcile_rounds(conn, run_id):
         # Each completed instance is delivered to the Lead in the publication transaction.
         # This recovery scan also covers previously persisted reports without their wake.
         # Ordinary L2 consultation workers report only to their parent L1 and do NOT wake L0.
+        # Ordinary L0 consultation workers without counterevidence ride inline into the next
+        # natural brief while independent work is in flight, and wake L0 once idle.
         missing = conn.execute("""SELECT m.run_id,m.goal_version,m.round,r.module_instance_id,r.report_ref
             FROM v62_module_reports r JOIN v62_modules m USING(run_id,module_instance_id)
             WHERE m.run_id=? AND NOT EXISTS(SELECT 1 FROM v62_module_wakes w
@@ -356,10 +480,10 @@ def reconcile_rounds(conn, run_id):
         for member in missing:
             mid = member["module_instance_id"]
             parent_mid = module_hierarchy.parent_of(conn, mid)
+            is_ordinary = module_hierarchy.is_ordinary_consultation(conn, mid)
+            has_ce = module_hierarchy.report_has_counterevidence(conn, run_id, member["report_ref"])
             if parent_mid is not None:
-                is_critical = not module_hierarchy.is_ordinary_consultation(conn, mid)
-                has_ce = module_hierarchy.report_has_counterevidence(conn, run_id, member["report_ref"])
-                if not is_critical:
+                if is_ordinary:
                     if not has_ce:
                         continue
                     prow = conn.execute(
@@ -368,6 +492,9 @@ def reconcile_rounds(conn, run_id):
                     ).fetchone()
                     if prow is not None and prow["status"] == "OPEN":
                         continue
+            elif is_ordinary and not has_ce:
+                if _run_has_inflight_work(conn, run_id, exclude_module_id=mid):
+                    continue
             eligible.append(member)
         if not eligible:
             return False
@@ -777,14 +904,24 @@ def commit_report(conn, plan):
             receipt["wake_event_id"] = wake
         else:
             # Current research delivers each L1 report as it arrives. Frozen legacy studies retain their round barrier.
-            wake = release_round(conn, module, publishing=receipt)
-            reason = _early_reason(module, plan.bundle)
-            if wake is None and not reason:
-                from . import v62_rounds
-                reason = v62_rounds.early_reason(conn, module, plan.bundle)
-            if wake is None and reason and mid not in _released(conn, rid, module["round"]):
-                wake = _wake(conn, module, "early:" + mid, reason, [receipt])
+            # Ordinary zero-nesting L0 consultation workers without counterevidence do not burn a standalone wake
+            # when other Run Lead tasks, jobs, or stage modules are already in flight (answer rides inline).
+            is_l0_ordinary = module_hierarchy.is_ordinary_consultation(conn, mid)
+            if is_l0_ordinary and not has_counterevidence and _run_has_inflight_work(conn, rid, exclude_module_id=mid):
+                wake = None
+                receipt["deferred_inline_delivery"] = True
+            else:
+                wake = release_round(conn, module, publishing=receipt)
+                reason = _early_reason(module, plan.bundle)
+                if wake is None and not reason:
+                    from . import v62_rounds
+                    reason = v62_rounds.early_reason(conn, module, plan.bundle)
+                if wake is None and reason and mid not in _released(conn, rid, module["round"]):
+                    wake = _wake(conn, module, "early:" + mid, reason, [receipt])
             receipt["wake_event_id"] = wake
+            receipt["has_counterevidence"] = has_counterevidence
+            if isinstance(plan.bundle.get("short_answer"), dict):
+                receipt["short_answer"] = plan.bundle["short_answer"]
             # If any child L2 worker found substantive counterevidence that L1's report did NOT cite,
             # escalate that child counterevidence directly to L0 so closeout cannot miss it.
             cited_set = set(receipt["source_refs"])
@@ -1067,6 +1204,8 @@ def _index_entry(bundle, ref):
             facts["query_records"] = bundle["query_records"]
     if bundle.get("schema") == "gx.v623.module_report_bundle.1":
         entry.update(endpoint_total=len(bundle["verified_metrics"]), pending_endpoints=bool(bundle["verified_metrics"]))
+    if isinstance(bundle.get("short_answer"), dict):
+        entry["short_answer"] = bundle["short_answer"]
     counters = project_counterevidence(bundle, report_ref=ref, include_metadata=False)
     if counters:
         entry["counterevidence"] = counters
@@ -1102,6 +1241,8 @@ def _preview(bundle, index, limit):
     if "researcher_message" in index:
         full["researcher_message"] = index["researcher_message"]
         full["gx_facts"] = index["gx_facts"]
+    if "short_answer" in index:
+        full["short_answer"] = index["short_answer"]
     if index.get("counterevidence"):
         full["counterevidence"] = index["counterevidence"]
     if _size(full) <= limit:
@@ -1187,13 +1328,407 @@ def _preview(bundle, index, limit):
 
 
 def _released_rows(conn, rid, through_cursor):
+    from . import module_hierarchy, v621_goal_scope
     visible = _released(conn, rid, through_cursor=through_cursor)
-    from . import v621_goal_scope
     version = v621_goal_scope.active(conn, rid)
     rows = conn.execute("""SELECT r.module_instance_id,r.report_ref,r.receipt_json FROM v62_module_reports r
         JOIN v62_modules m USING(module_instance_id,run_id) WHERE r.run_id=? AND (? IS NULL OR m.goal_version=?)
-        ORDER BY r.rowid""", (rid, version, version))
-    return [row for row in rows if row["module_instance_id"] in visible]
+        ORDER BY r.rowid""", (rid, version, version)).fetchall()
+    out = []
+    for row in rows:
+        mid = row["module_instance_id"]
+        if mid in visible:
+            out.append(row)
+            continue
+        # Zero-nesting L0 ordinary consultation workers may complete without emitting a standalone wake
+        # while independent work is in flight; deliver them inline as soon as their report event <= cursor.
+        if module_hierarchy.parent_of(conn, mid) is None and module_hierarchy.is_ordinary_consultation(conn, mid):
+            rec = store.loads(row, "receipt_json")
+            ev_id = int(rec.get("event_id") or 0)
+            if through_cursor is None or (ev_id > 0 and ev_id <= through_cursor):
+                out.append(row)
+    return out
+
+
+def consultation_short_answers(conn, run_id, *, through_cursor=None, after_event_id=None):
+    """Return inline `{question, answer, source_refs, report_ref}` summaries for L0 consultation workers."""
+    from . import module_hierarchy
+    assets = ArtifactService(conn)
+    out = []
+    for row in _released_rows(conn, run_id, through_cursor):
+        mid = row["module_instance_id"]
+        if not module_hierarchy.is_consultation_worker(conn, mid):
+            continue
+        rec = store.loads(row, "receipt_json")
+        ev_id = int(rec.get("event_id") or 0)
+        if after_event_id is not None and ev_id <= int(after_event_id):
+            continue
+        mrow = conn.execute(
+            "SELECT focus, status FROM v62_modules WHERE run_id=? AND module_instance_id=?",
+            (run_id, mid),
+        ).fetchone()
+        sa = rec.get("short_answer") if isinstance(rec.get("short_answer"), dict) else None
+        answer_text = sa.get("answer") if sa else None
+        src_refs = list(sa.get("source_refs") or ()) if sa else list(rec.get("source_refs") or ())
+        if not answer_text:
+            try:
+                bundle = assets.read_json(row["report_ref"])
+                if isinstance(bundle, dict):
+                    bsa = bundle.get("short_answer") if isinstance(bundle.get("short_answer"), dict) else None
+                    if bsa and bsa.get("answer"):
+                        answer_text = bsa["answer"]
+                        src_refs = list(bsa.get("source_refs") or src_refs)
+                    elif bundle.get("findings"):
+                        answer_text = " ".join(
+                            str(f["text"]).strip() for f in bundle["findings"]
+                            if isinstance(f, dict) and isinstance(f.get("text"), str) and f["text"].strip()
+                        )
+            except Exception:
+                pass
+        if answer_text:
+            out.append({
+                "module_instance_id": mid,
+                "question": mrow["focus"] if mrow else "",
+                "answer": answer_text,
+                "source_refs": list(dict.fromkeys(src_refs)),
+                "report_ref": row["report_ref"],
+                "event_id": ev_id,
+                "has_counterevidence": bool(rec.get("has_counterevidence")),
+            })
+    return out
+
+
+FLAG_COUNTEREVIDENCE_TOOL = "gx_flag_counterevidence"
+
+
+def flag_counterevidence_tool_spec():
+    return {
+        "type": "function",
+        "name": FLAG_COUNTEREVIDENCE_TOOL,
+        "description": (
+            "Lightweight counterevidence registration ONLY when inspecting originals or calibration tables "
+            "reveals substantive counterevidence (e.g., sample/label swap, coordinate mismatch, failed control) "
+            "that could alter scientific conclusions. Do NOT call this for routine consultations (plain-text "
+            "answer + citation ends ordinary lookups with zero forms). Delivers verbatim meaning and original "
+            "source citations directly to decision-making Lead(s) with zero approval gates."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "required": ["summary", "source_refs"],
+            "additionalProperties": False,
+            "properties": {
+                "summary": {
+                    "type": "string",
+                    "minLength": 1,
+                    "description": "Verbatim summary of the substantive counterevidence that may change scientific conclusions.",
+                },
+                "source_refs": {
+                    "type": "array",
+                    "minItems": 1,
+                    "items": {"type": "string", "minLength": 1},
+                    "description": "Original artifact/source references substantiating this counterevidence.",
+                },
+                "affected_object": {
+                    "type": "string",
+                    "minLength": 1,
+                    "description": "Optional affected sample, candidate, claim, or table identifier.",
+                },
+                "operation_key": {
+                    "type": "string",
+                    "minLength": 1,
+                    "description": "Optional idempotency key.",
+                },
+            },
+        },
+    }
+
+
+def flag_counterevidence(
+    conn,
+    *,
+    run_id,
+    actor_thread_id,
+    actor_kind,
+    parent_root,
+    parent_turn_id,
+    call_id,
+    args,
+):
+    """Verify cited originals and deliver substantive counterevidence directly to deciding Lead(s)."""
+    from . import module_hierarchy
+
+    if not conn.in_transaction:
+        raise RuntimeError("Counterevidence registration requires an active transaction")
+    allowed = {"summary", "source_refs", "affected_object", "operation_key"}
+    if not isinstance(args, dict) or (set(args) - allowed):
+        raise SchemaInvalid("gx_flag_counterevidence accepts summary, source_refs, optional affected_object and operation_key")
+    summary = args.get("summary")
+    source_refs = args.get("source_refs")
+    affected_object = args.get("affected_object")
+    if not isinstance(summary, str) or not summary.strip():
+        raise SchemaInvalid("summary must be a nonempty string")
+    if not _strings(source_refs) or not source_refs:
+        raise SchemaInvalid("source_refs must be a nonempty list of artifact references")
+    if affected_object is not None and (not isinstance(affected_object, str) or not affected_object.strip()):
+        raise SchemaInvalid("affected_object must be a nonempty string when provided")
+    summary = summary.strip()
+    affected_object = affected_object.strip() if isinstance(affected_object, str) else None
+    unique_refs = list(dict.fromkeys(r.strip() for r in source_refs))
+
+    assets = ArtifactService(conn)
+    source_shas = {}
+    for ref in unique_refs:
+        allowed_row = conn.execute(
+            "SELECT a.sha256, a.run_id FROM p0_root_artifact_reads r JOIN artifacts a USING(artifact_ref) "
+            "WHERE r.root_key=? AND r.artifact_ref=? AND (a.run_id=? OR a.run_id IS NULL)",
+            (parent_root["root_key"], ref, run_id),
+        ).fetchone()
+        if allowed_row is None:
+            raise ScopeDenied(
+                "Counterevidence source_ref is outside the parent root's authorized visible references",
+                details={"artifact_ref": ref},
+            )
+        checked = assets.verify(ref)
+        if not checked["ok"]:
+            raise ArtifactHashMismatch("Cited counterevidence source bytes differ from registered digest")
+        source_shas[ref] = allowed_row["sha256"]
+
+    task_row = conn.execute(
+        "SELECT scope, goal_version FROM v6_decision_tasks WHERE run_id=? AND task_id=?",
+        (run_id, parent_root["task_id"]),
+    ).fetchone()
+    parent_scope = str(task_row["scope"]) if task_row else "run"
+    goal_version = int(task_row["goal_version"]) if task_row else 1
+    parent_mid = module_hierarchy.module_instance_from_scope(parent_scope)
+    target_scopes = [parent_scope, "run"] if parent_scope != "run" else ["run"]
+
+    norm_summary = " ".join(summary.split()).lower()
+    norm_obj = (affected_object or "").strip().lower()
+    fingerprint = ids.sha256_of_obj([sorted(source_shas.values()), norm_obj, norm_summary])
+
+    doc = {
+        "schema": "gx.counterevidence_flag/1",
+        "run_id": run_id,
+        "goal_version": goal_version,
+        "fingerprint": fingerprint,
+        "summary": summary,
+        "source_refs": unique_refs,
+        "source_shas": source_shas,
+        **({"affected_object": affected_object} if affected_object else {}),
+        "origin_kind": actor_kind,
+        "actor_thread_id": actor_thread_id,
+        "parent_thread_id": parent_root["thread_id"],
+        "parent_turn_id": parent_turn_id,
+        "parent_scope": parent_scope,
+        **({"parent_module_instance_id": parent_mid} if parent_mid else {}),
+        "target_scopes": target_scopes,
+        "call_id": call_id,
+    }
+    raw = ids.canonical_json(doc)
+    sha = ids.sha256_of_obj(doc)
+    artifact = assets.publish_bytes(
+        namespace=run_id + "/counterevidence",
+        rel_path=sha + ".json",
+        kind="counterevidence_flag",
+        data=raw,
+        expected_sha256=sha,
+        media_type="application/json",
+        run_id=run_id,
+        actor=actor_thread_id,
+        provenance={"origin_kind": actor_kind, "parent_scope": parent_scope, "fingerprint": fingerprint},
+    )
+    flag_ref = artifact.artifact_ref
+    payload = {**doc, "flag_ref": flag_ref}
+    event_id = store.append_event(
+        conn,
+        run_id=run_id,
+        kind=module_hierarchy.EVENT_COUNTEREVIDENCE_FLAGGED,
+        actor=actor_thread_id,
+        subject_kind="artifact",
+        subject_id=flag_ref,
+        payload=payload,
+        evidence_level="EXECUTION_OBSERVED",
+    )
+    return {
+        "flagged": True,
+        "flag_ref": flag_ref,
+        "event_id": event_id,
+        "fingerprint": fingerprint,
+        "summary": summary,
+        "source_refs": unique_refs,
+        **({"affected_object": affected_object} if affected_object else {}),
+        "target_scopes": target_scopes,
+        "direct_to_lead": True,
+    }
+
+
+def flagged_counterevidence_refs(conn, run_id, *, scope=None, goal_version=None, through_cursor=None):
+    """Return artifact refs of flagged counterevidence events visible to `scope`."""
+    from . import module_hierarchy
+    params = [run_id, module_hierarchy.EVENT_COUNTEREVIDENCE_FLAGGED]
+    sql = "SELECT subject_id, payload_json FROM events WHERE run_id=? AND kind=?"
+    if through_cursor is not None:
+        sql += " AND event_id<=?"
+        params.append(int(through_cursor))
+    sql += " ORDER BY event_id"
+    refs = []
+    for row in conn.execute(sql, params).fetchall():
+        p = json.loads(row["payload_json"] or "{}")
+        if goal_version is not None and p.get("goal_version") not in (None, int(goal_version)):
+            continue
+        targets = p.get("target_scopes") or ["run"]
+        if scope is not None and scope != "run" and scope not in targets and p.get("parent_scope") != scope:
+            continue
+        if row["subject_id"]:
+            refs.append(row["subject_id"])
+        for sref in p.get("source_refs") or ():
+            if isinstance(sref, str) and sref:
+                refs.append(sref)
+    return list(dict.fromkeys(refs))
+
+
+def substantive_counterevidence(conn, run_id, *, scope="run", goal_version=None, through_cursor=None):
+    """Direct substantive counterevidence view for decision-making Leads (L0 or L1).
+
+    - Preserves verbatim meaning and original source citations from both native-assistant flags
+      (`v62.counterevidence.flagged`) and module reports (`kind == 'counterevidence'`).
+    - Coalesces duplicate reports of the same `(source_shas, summary)` while preserving every
+      distinct independent source (`independent_sources`, `independent_source_count`).
+    - Intermediate 'ack/read' never erases substantive counterevidence before decision authority.
+    """
+    from . import module_hierarchy
+
+    merged = {}
+    order = []
+
+    def _add_item(dedup_key, *, summary, source_refs, affected_object, origin_kind, source_entry, event_id):
+        if dedup_key not in merged:
+            merged[dedup_key] = {
+                "summary": summary,
+                "source_refs": list(dict.fromkeys(source_refs)),
+                **({"affected_object": affected_object} if affected_object else {}),
+                "origin_kind": origin_kind,
+                "independent_sources": [source_entry],
+                "independent_source_count": 1,
+                "latest_event_id": int(event_id or 0),
+                **({"flag_ref": source_entry["flag_ref"]} if source_entry.get("flag_ref") else {}),
+                **({"report_ref": source_entry["report_ref"]} if source_entry.get("report_ref") else {}),
+            }
+            order.append(dedup_key)
+        else:
+            bucket = merged[dedup_key]
+            bucket["source_refs"] = list(dict.fromkeys([*bucket["source_refs"], *source_refs]))
+            existing_ids = {
+                (s.get("origin_kind"), s.get("actor_id"), s.get("flag_ref"), s.get("report_ref"))
+                for s in bucket["independent_sources"]
+            }
+            sig = (
+                source_entry.get("origin_kind"),
+                source_entry.get("actor_id"),
+                source_entry.get("flag_ref"),
+                source_entry.get("report_ref"),
+            )
+            if sig not in existing_ids:
+                bucket["independent_sources"].append(source_entry)
+                bucket["independent_source_count"] = len(bucket["independent_sources"])
+            if int(event_id or 0) > bucket["latest_event_id"]:
+                bucket["latest_event_id"] = int(event_id or 0)
+
+    # 1. Native-assistant / Lead lightweight counterevidence flags (`v62.counterevidence.flagged`)
+    params = [run_id, module_hierarchy.EVENT_COUNTEREVIDENCE_FLAGGED]
+    sql = "SELECT event_id, subject_id, payload_json FROM events WHERE run_id=? AND kind=?"
+    if through_cursor is not None:
+        sql += " AND event_id<=?"
+        params.append(int(through_cursor))
+    sql += " ORDER BY event_id"
+    for row in conn.execute(sql, params).fetchall():
+        p = json.loads(row["payload_json"] or "{}")
+        if goal_version is not None and p.get("goal_version") not in (None, int(goal_version)):
+            continue
+        targets = p.get("target_scopes") or ["run"]
+        if scope != "run" and scope not in targets and p.get("parent_scope") != scope:
+            continue
+        summary = str(p.get("summary") or "").strip()
+        srefs = [r for r in (p.get("source_refs") or ()) if isinstance(r, str) and r]
+        if not summary or not srefs:
+            continue
+        fp = p.get("fingerprint") or ids.sha256_of_obj([sorted(srefs), " ".join(summary.split()).lower()])
+        _add_item(
+            fp,
+            summary=summary,
+            source_refs=srefs,
+            affected_object=p.get("affected_object"),
+            origin_kind=p.get("origin_kind") or "native_subagent",
+            source_entry={
+                "origin_kind": p.get("origin_kind") or "native_subagent",
+                "actor_id": p.get("actor_thread_id"),
+                "parent_scope": p.get("parent_scope"),
+                "flag_ref": p.get("flag_ref") or row["subject_id"],
+                "event_id": row["event_id"],
+            },
+            event_id=row["event_id"],
+        )
+
+    # 2. Published module report counterevidence visible to this scope
+    assets = ArtifactService(conn)
+    if scope == "run":
+        report_rows = _released_rows(conn, run_id, through_cursor)
+    else:
+        mid = module_hierarchy.module_instance_from_scope(scope)
+        report_rows = []
+        if mid:
+            for wake in module_hierarchy.child_wakes_for_parent(conn, run_id, mid):
+                if through_cursor is not None and int(wake.get("event_id") or 0) > int(through_cursor):
+                    continue
+                if wake.get("report_ref"):
+                    rrow = conn.execute(
+                        "SELECT module_instance_id, report_ref, receipt_json FROM v62_module_reports "
+                        "WHERE run_id=? AND report_ref=?",
+                        (run_id, wake["report_ref"]),
+                    ).fetchone()
+                    if rrow is not None:
+                        report_rows.append(rrow)
+    for rrow in report_rows:
+        rref = rrow["report_ref"]
+        rec = store.loads(rrow, "receipt_json")
+        ev_id = int(rec.get("event_id") or 0)
+        try:
+            bundle = assets.read_json(rref)
+        except Exception:
+            continue
+        if not isinstance(bundle, dict):
+            continue
+        sha_map = {
+            s["artifact_ref"]: s["sha256"]
+            for s in (bundle.get("sources") or ())
+            if isinstance(s, dict) and s.get("artifact_ref") and s.get("sha256")
+        }
+        for finding in bundle.get("findings") or ():
+            if not isinstance(finding, dict) or finding.get("kind") != "counterevidence":
+                continue
+            text = str(finding.get("text") or "").strip()
+            frefs = [r for r in (finding.get("source_refs") or ()) if isinstance(r, str) and r]
+            if not text or not frefs:
+                continue
+            key_shas = sorted(sha_map.get(r, r) for r in frefs)
+            fp = ids.sha256_of_obj([key_shas, "", " ".join(text.split()).lower()])
+            _add_item(
+                fp,
+                summary=text,
+                source_refs=frefs,
+                affected_object=None,
+                origin_kind="module_report",
+                source_entry={
+                    "origin_kind": "module_report",
+                    "actor_id": rrow["module_instance_id"],
+                    "module_instance_id": rrow["module_instance_id"],
+                    "report_ref": rref,
+                    "event_id": ev_id,
+                },
+                event_id=ev_id,
+            )
+
+    return [merged[k] for k in order]
 
 
 def released_report_refs(conn, run_id, through_cursor=None):

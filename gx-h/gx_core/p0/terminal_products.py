@@ -71,7 +71,10 @@ class TerminalProducts:
 
     def record(self, thread, turn, call, reason):
         self.conn.execute(
-            "INSERT INTO p0_root_terminals(thread_id,turn_id,call_id,reason,recorded_at) VALUES(?,?,?,?,?)",
+            "INSERT INTO p0_root_terminals(thread_id,turn_id,call_id,reason,recorded_at) VALUES(?,?,?,?,?) "
+            "ON CONFLICT(thread_id) DO UPDATE SET turn_id=excluded.turn_id, call_id=excluded.call_id, "
+            "reason=excluded.reason, recorded_at=excluded.recorded_at, goal_checked_at=NULL, "
+            "interrupt_ack_at=NULL, goal_last_error=NULL, interrupt_last_error=NULL, interrupt_attempts=0",
             (thread, turn, call, reason, clock.now_iso()))
         self.conn.execute("UPDATE p0_roots SET goal_desired='complete' WHERE thread_id=?", (thread,))
 

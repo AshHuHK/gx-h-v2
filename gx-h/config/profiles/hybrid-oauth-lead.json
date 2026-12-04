@@ -1,0 +1,65 @@
+{
+  "brain_mode": "mode-a",
+  "default": {
+    "provider": "openai",
+    "model": "gpt-6.2-astra",
+    "effort": "max"
+  },
+  "seat_rules": {
+    "run_lead": {
+      "pool_id": "oauth",
+      "provider": "openai",
+      "model": "gpt-6.2-astra",
+      "effort": "ultra",
+      "role": "planner",
+      "multi_agent": true
+    },
+    "branch_lead": {
+      "pool_id": "oauth",
+      "provider": "openai",
+      "model": "gpt-6.2-astra",
+      "effort": "ultra",
+      "role": "planner",
+      "multi_agent": true
+    },
+    "science_analysis": {
+      "pool_id": "oauth",
+      "provider": "openai",
+      "model": "gpt-6.2-astra",
+      "effort": "max",
+      "role": "researcher",
+      "multi_agent": true
+    },
+    "evidence_audit": {
+      "pool_id": "oauth",
+      "provider": "openai",
+      "model": "gpt-6.2-astra",
+      "effort": "max",
+      "role": "evidence_reviewer",
+      "multi_agent": false
+    },
+    "compute_design": {
+      "pool_id": "kimi",
+      "provider": "kimi",
+      "model": "kimi-k3.1-pro",
+      "effort": "max",
+      "role": "executor",
+      "multi_agent": true
+    },
+    "worker": {
+      "pool_id": "kimi",
+      "provider": "kimi",
+      "model": "kimi-k3.1-pro",
+      "effort": "max",
+      "role": "executor"
+    },
+    "main": {
+      "pool_id": "oauth",
+      "provider": "openai",
+      "model": "gpt-6.2-astra",
+      "effort": "ultra",
+      "role": "main",
+      "multi_agent": true
+    }
+  }
+}

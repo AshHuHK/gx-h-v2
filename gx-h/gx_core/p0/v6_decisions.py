@@ -1111,6 +1111,34 @@ def _require_close_context(conn, run_id, task, root, turn_id, decision):
         raise StaleRevision("A completed module report needs a fresh Lead decision before closure",
                             details={"reason": "unseen_module_report", "module_instance_id": urow["module_instance_id"],
                                      "brief_cursor": task["event_cursor"]})
+    # Substantive counterevidence flagged by a native subagent (or module seat) must reach the deciding Lead before closure.
+    cited_ev = set(decision.get("evidence_refs") or ())
+    for frow in conn.execute(
+        "SELECT event_id, subject_id, payload_json FROM events "
+        "WHERE run_id=? AND kind=? AND event_id>? ORDER BY event_id",
+        (run_id, module_hierarchy.EVENT_COUNTEREVIDENCE_FLAGGED, task["event_cursor"]),
+    ).fetchall():
+        fp = json.loads(frow["payload_json"] or "{}")
+        if version is not None and fp.get("goal_version") not in (None, version):
+            continue
+        fref = fp.get("flag_ref") or frow["subject_id"]
+        fsrefs = [r for r in (fp.get("source_refs") or ()) if isinstance(r, str) and r]
+        same_turn_own = (
+            root is not None
+            and fp.get("parent_thread_id") == root["thread_id"]
+            and fp.get("parent_turn_id") == turn_id
+        )
+        if same_turn_own and ((fref and fref in cited_ev) or any(r in cited_ev for r in fsrefs)):
+            continue
+        raise StaleRevision(
+            "Substantive counterevidence was flagged after this Lead brief; inspect substantive_counterevidence before closing",
+            details={
+                "reason": "unseen_counterevidence",
+                "flag_ref": fref,
+                "source_refs": fsrefs,
+                "brief_cursor": task["event_cursor"],
+            },
+        )
     open_mods = [
         r["module_instance_id"] for r in conn.execute(
             "SELECT * FROM v62_modules WHERE run_id=? AND status='OPEN' "

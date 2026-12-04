@@ -49,6 +49,9 @@ def attach_reports(conn, brief, cursor, policy):
     brief["module_reports"] = reports
     if report_index:
         brief["module_report_index"] = report_index
+    short_answers = v62_reports.consultation_short_answers(conn, brief["run_id"], through_cursor=cursor)
+    if short_answers:
+        brief["consultation_answers"] = short_answers
     released = v62_reports.released_evidence_refs(conn, brief["run_id"], through_cursor=cursor)
     brief["evidence_refs"] = list(dict.fromkeys([*brief["evidence_refs"], *released]))
     escalations = v62_reports.subagent_rejection_escalations(conn, brief["run_id"], through_cursor=cursor)
@@ -185,6 +188,12 @@ def deliver(conn, brief, limit):
         packet["working_plan"] = brief["working_plan"]
     if brief.get("pending_guidance_requests"):
         packet["pending_guidance_requests"] = brief["pending_guidance_requests"]
+    if brief.get("substantive_counterevidence"):
+        packet["substantive_counterevidence"] = brief["substantive_counterevidence"]
+    if brief.get("consultation_answers"):
+        packet["consultation_answers"] = brief["consultation_answers"]
+    if brief.get("continuity_context"):
+        packet["continuity_context"] = brief["continuity_context"]
     if brief.get("recycle_option"):
         packet["recycle_option"] = brief["recycle_option"]
     if "capability_view" in brief:
@@ -268,6 +277,21 @@ def deliver(conn, brief, limit):
     # JSON escaping can expand the goal beyond its UTF-8 excerpt size.
     if _size(packet) > room:
         packet["goal"] = _excerpt(brief["goal"], 96)
+    for shrink_key in ("continuity_context", "consultation_answers"):
+        if _size(packet) > room and shrink_key in packet:
+            packet.pop(shrink_key, None)
+    if _size(packet) > room and "substantive_counterevidence" in packet:
+        packet["substantive_counterevidence"] = [
+            {
+                "summary": _excerpt(str(item.get("summary") or ""), 200),
+                "source_refs": list(item.get("source_refs") or ())[:2],
+                **({"flag_ref": item["flag_ref"]} if item.get("flag_ref") else {}),
+                **({"report_ref": item["report_ref"]} if item.get("report_ref") else {}),
+            }
+            for item in (brief.get("substantive_counterevidence") or ())[:3]
+        ]
+        if _size(packet) > room:
+            packet.pop("substantive_counterevidence", None)
     if brief.get("effort_guidance") and limit >= 16384:
         packet["effort_guidance"] = brief["effort_guidance"]
         if _size(packet) > room:
@@ -465,6 +489,8 @@ def deliver(conn, brief, limit):
         summary = {k: report[k] for k in ("module_instance_id", "status", "report_ref") if k in report}
         if report.get("applicability"):
             summary["applicability"] = report["applicability"]
+        if report.get("short_answer"):
+            summary["short_answer"] = report["short_answer"]
         contrary = report.get("counterevidence", [])
         if contrary:
             first = contrary[0]

@@ -933,8 +933,10 @@ def render_report(conn, rid, bundle, *, current=False, auto_endpoints=False, met
                     if current and "metric" not in error.details:
                         error.details["category"] = "module_report_structure"
                     raise
-            elif auto_endpoints and entries and not cited_spans and "{{metric:" not in finding["text"]:
-                # Free observations, including an incorrect literal, stay available as notes.
+            elif (auto_endpoints and entries and not cited_spans and "{{metric:" not in finding["text"]) or (
+                isinstance(bundle.get("short_answer"), dict) and "{{metric:" not in finding["text"]
+            ):
+                # Free observations and lightweight consultation short answers stay available as notes.
                 # Their formatting need not consume another model attempt.
                 text = finding["text"]
             else:

@@ -490,7 +490,7 @@ def _events(conn, rid, after, budget_ref=None):
         WHERE event_id>? AND (
           (run_id=? AND (kind IN ('v6.node.settled','v6.observation.added','v6.intent.changed',
                                   'v6.claim.adopted','v6.route.revised','v6.decision.superseded','v6.prospective.opening_wait','v6.governing_version.adopted','v62.round.settled',
-                                  'v62.claim.reassessed','v62.module.wake','v62.module.invalidated','v621.material.assigned',
+                                  'v62.claim.reassessed','v62.module.wake','v62.module.invalidated','v62.counterevidence.flagged','v621.material.assigned',
                                   'research.pi.feedback','research.pi.answered','research.capabilities.changed','research.catalog.updated','research.capability.ready','research.join.ready',
                                   'v625.prerequisite.missing','v625.prerequisite.blocked','v625.module.needs_guidance') OR
           (kind='v6.node.waiting' AND (json_extract(payload_json,'$.funding_scope') IS NOT NULL
@@ -563,6 +563,7 @@ def _matches(row, watches, rid):
         "v62.claim.reassessed": {"claim_changed"},
         "v62.round.settled": set(),
         "v62.module.wake": {"module_report"},
+        "v62.counterevidence.flagged": {"evidence_added"},
         "v62.source.extracted": {"evidence_added"},
         "v62.source.reviewed": {"evidence_added"},
         "run.transition": {"operator_reopened"},
@@ -679,7 +680,7 @@ def _run_wakes(conn, rid, prior, events):
             continue
         if prior["survey_cursor"] is not None and row["kind"] in catalog_survey.UPDATES:
             return True
-        if (row["kind"] in {"research.join.ready", research_dialogue.FEEDBACK, research_dialogue.ANSWER, "research.capabilities.changed", "v62.module.wake", "v62.module.invalidated", "v621.material.assigned", "v625.prerequisite.missing", "v625.prerequisite.blocked", "v625.module.needs_guidance"} or _operator_evidence(conn, rid, row)
+        if (row["kind"] in {"research.join.ready", research_dialogue.FEEDBACK, research_dialogue.ANSWER, "research.capabilities.changed", "v62.module.wake", "v62.module.invalidated", "v62.counterevidence.flagged", "v621.material.assigned", "v625.prerequisite.missing", "v625.prerequisite.blocked", "v625.module.needs_guidance"} or _operator_evidence(conn, rid, row)
                 or (row["kind"] == "v6.intent.changed" and (
                     "affected_scopes" not in payload or "run" in (payload.get("affected_scopes") or ())
                 ))
@@ -748,7 +749,7 @@ def _brief(conn, run, goal, head, events, cursor, prior):
     observations = []
     refs = [f["artifact_ref"] for f in files]
     for row in events:
-        if row["kind"] in {"v6.route.revised", "research.join.ready", research_dialogue.ANSWER, research_dialogue.FEEDBACK, "v621.material.assigned", "v6.prospective.opening_wait", "v6.governing_version.adopted", catalog_survey.INVENTORY, capability_wait.READY, "v625.prerequisite.missing", "v625.prerequisite.blocked", "v625.module.needs_guidance"}:
+        if row["kind"] in {"v6.route.revised", "research.join.ready", research_dialogue.ANSWER, research_dialogue.FEEDBACK, "v621.material.assigned", "v6.prospective.opening_wait", "v6.governing_version.adopted", catalog_survey.INVENTORY, capability_wait.READY, "v625.prerequisite.missing", "v625.prerequisite.blocked", "v625.module.needs_guidance", "v62.counterevidence.flagged"}:
             continue  # Assignment already has an acquisition. An opening wait supplies no evidence.
         p = store.loads(row, "payload_json")
         ref = p.get("result_ref") or p.get("artifact_ref")
@@ -1100,10 +1101,26 @@ def _brief(conn, run, goal, head, events, cursor, prior):
     if recipe_decisions:
         brief["recipe_decisions"] = recipe_decisions
     if harness_policy.enabled(brief):
-        from . import fault_triage, module_guidance, prerequisites, python_transform, research_topics
+        from . import fault_triage, module_guidance, module_hierarchy, prerequisites, python_transform, research_topics, v62_reports
         findings = research_topics.lead_preview(conn, rid, goal["goal_version"], brief["evidence_refs"])
         if findings:
             brief["research_topic_findings"] = findings
+        sub_ce = v62_reports.substantive_counterevidence(
+            conn, rid, scope="run", goal_version=goal["goal_version"], through_cursor=cursor
+        )
+        if sub_ce:
+            brief["substantive_counterevidence"] = sub_ce
+            ce_refs = v62_reports.flagged_counterevidence_refs(
+                conn, rid, scope="run", goal_version=goal["goal_version"], through_cursor=cursor
+            )
+            if ce_refs:
+                brief["evidence_refs"] = list(dict.fromkeys([*brief["evidence_refs"], *ce_refs]))
+        if prior is not None:
+            cc = module_hierarchy.reconstruct_continuity_context(
+                conn, rid, "run", goal_version=goal["goal_version"], through_cursor=cursor
+            )
+            if cc.get("prior_decisions") or cc.get("newly_arrived_answers") or cc.get("open_questions_to_verify"):
+                brief["continuity_context"] = cc
         prereq_receipts = prerequisites.active_receipts(conn, rid)
         if prereq_receipts:
             brief["prerequisite_receipts"] = prereq_receipts

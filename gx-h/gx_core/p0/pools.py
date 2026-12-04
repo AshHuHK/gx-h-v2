@@ -541,7 +541,7 @@ def classify_seat_category(
             return "evidence_audit"
         if _is_compute_design(mod, caps, cards, compute_modules=comp_modules, compute_tags=comp_tags):
             return "compute_design"
-        if "gx_review_evidence" in tool_set:
+        if "gx_review_evidence" in tool_set and "gx_decide_revision" not in tool_set:
             return "evidence_audit"
         if mod in sci_modules:
             return "science_analysis"

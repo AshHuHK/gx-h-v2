@@ -94,6 +94,9 @@ COMPACT_INSTRUCTIONS = (
 
 _RESEARCH_INSTRUCTIONS = (
     "You lead this research. The PI sets the question, constraints and explicit commitments. "
+    "进入有独立交付、需要持续选法纠错、或产出供下游依赖的大模块时，优先委派或续用一位阶段负责人；紧密关联的步骤可由同一负责人跟到底，简单任务可直接完成。"
+    " This delegation principle applies across protein/macrocycle design, refolding, evaluation, enzyme research, "
+    "literature, and data analysis; simple tasks handled directly require no waiver reason. "
     "Choose freely how to decompose the question, whether to read papers/codebases first or launch ready "
     "computations immediately (or in parallel), and when each route is ready to advance. Parallel researchers "
     "may exchange findings directly. Choose the people and methods the question warrants. Revisit a local "
@@ -194,8 +197,13 @@ def _legacy_goal_tools(version=None):
 
 
 def callback_for(name, *, conn=None, run_id=None):
-    from . import module_guidance, python_transform
-    if name in (python_transform.TOOL_NAME, module_guidance.REQUEST_TOOL, module_guidance.REPLY_TOOL):
+    from . import module_guidance, python_transform, v62_reports
+    if name in (
+        python_transform.TOOL_NAME,
+        module_guidance.REQUEST_TOOL,
+        module_guidance.REPLY_TOOL,
+        v62_reports.FLAG_COUNTEREVIDENCE_TOOL,
+    ):
         return call
     handler = registry.native_goal_handler_for(DECIDE if name == CLOSE else name)
     if handler:
@@ -403,10 +411,11 @@ def tool_specs(read_tools, brief=None, *, conn=None, run_id=None):
             catalog.append(_instantiate_tool(brief))
 
     if harness_policy.enabled(brief):
-        from . import python_transform
+        from . import python_transform, v62_reports
         catalog.append(contracts.native_goal_tool_spec(research_closeout.LINK))
         if (brief or {}).get("scope", "run") == "run":
             catalog.append(python_transform.tool_spec())
+            catalog.append(v62_reports.flag_counterevidence_tool_spec())
     return catalog
 
 
@@ -794,6 +803,8 @@ def _call(roots, p, original=None):
                                  allowed_refs=task_refs(roots.conn, row))
     elif tool == module_guidance.REPLY_TOOL:
         prepared = module_guidance.prepare_reply(roots.conn, run_id=roots.run_id, payload=args)
+    elif tool == "gx_flag_counterevidence":
+        pass
     elif tool not in (v62_native.CANCEL, v62_native.QUERY, v62_native.PROPOSE_SKILL, "gx_select_capability",
                       module_guidance.REQUEST_TOOL, module_guidance.REPLY_TOOL) and tool not in v62_native.SOURCE_TOOLS:
         task = roots.conn.execute("SELECT context_ref FROM v6_decision_tasks WHERE task_id=?", (row["task_id"],)).fetchone()
@@ -878,6 +889,22 @@ def _call(roots, p, original=None):
                 answer = v62_reports.commit_report(roots.conn, prepared)
                 if answer["author"]["call_id"] == call_id:
                     roots.terminal_products.record(thread, turn, call_id, "GX_ACCEPTED")
+            elif tool == "gx_flag_counterevidence":
+                from . import v62_reports
+                packet = brief(require_binding(roots.conn, roots.run_id, thread))
+                actor_kind = "module" if v62_native.module_scope(packet) else "lead"
+                answer = v62_reports.flag_counterevidence(
+                    roots.conn,
+                    run_id=roots.run_id,
+                    actor_thread_id=thread,
+                    actor_kind=actor_kind,
+                    parent_root=row,
+                    parent_turn_id=turn,
+                    call_id=call_id,
+                    args=args,
+                )
+                if answer.get("flag_ref"):
+                    roots._allow_refs(row["root_key"], [answer["flag_ref"]])
             elif tool == v62_native.CANCEL:
                 from . import v62_modules
                 answer = v62_modules.cancel_module(roots.conn, **identity, payload=args)

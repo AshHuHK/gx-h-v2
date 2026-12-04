@@ -39,8 +39,9 @@ class CloseStudy(Scenario):
             assert method == "turn/start" and params["input"][0]["text"] == text
             return {"turn":{"id":turn}}
 
+        event_id = f"turn:{task_id}:a{row['attempt']}" if row["thread_id"] else ("start:" + row["root_key"])
         with patch.object(self.roots, "_request", respond):
-            delivered = self.roots.delivery.deliver(thread, text, event_id="start:" + row["root_key"])
+            delivered = self.roots.delivery.deliver(thread, text, event_id=event_id)
         assert delivered["turn_id"] == turn
         self.roots.active_turns[thread] = turn
         scope, = self.conn.execute("SELECT scope FROM v6_decision_tasks WHERE task_id=?", (task_id,)).fetchone()
@@ -62,7 +63,7 @@ class SurveyedStudy(CloseStudy):
             if survey and (not survey.get("survey_event") or pending):
                 # This fixture's neutral Goal has no PI method clauses.
                 args = {"kind": "all", **({"pi_method_scope": []} if pending else {})}
-                self.call(actor, "gx_query_catalog", args, "scripted-catalog-survey")
+                self.call(actor, "gx_query_catalog", args, f"scripted-catalog-survey-{actor.lease_id}")
         return actor
 
 

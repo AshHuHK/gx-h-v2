@@ -2133,7 +2133,7 @@ class Roots:
         handoff = store.loads(reissued, "payload_json", {}) if reissued else {}
         if handoff.get("turn_id") == turn:
             # The new lease committed before the recovery message was acknowledged.
-            return self._send_saved_turn(row, turn, handoff["calls"], terminal=True)
+            return self._send_saved_turn(row, turn, handoff["calls"], handoff.get("unconfirmed_calls", ()), terminal=True)
         signalled = self.conn.execute("""SELECT 1 FROM p0_attempt_waits w JOIN leases l ON l.lease_id=?
             WHERE w.root_key=? AND w.wait_key=? AND w.started_at>=? AND l.issued_at<=? LIMIT 1""",
             (row["lease_id"], row["root_key"], "transport:"+row["root_key"], latest["created_at"],
@@ -2165,12 +2165,14 @@ class Roots:
                 continue
             if item.get("status") == "completed" and item.get("success") is True:
                 received.add(item["id"])
-            elif item.get("status") == "failed" and item.get("contentItems") == []:
-                unconfirmed.append(item["id"])
+            elif item.get("status") in ("inProgress", "pending") or (
+                    item.get("status") == "failed" and not item.get("contentItems")):
+                unconfirmed.append({"call_id": item["id"], "status": item["status"]})
         saved = self.conn.execute("""SELECT call_id FROM p0_root_calls WHERE thread_id=? AND turn_id=?
             AND json_type(result_json,'$.decision_refusal') IS NULL ORDER BY rowid""", (thread, turn))
         calls = [r["call_id"] for r in saved if r["call_id"] not in received]
-        if not terminal and not calls:
+        unconfirmed = [entry for entry in unconfirmed if entry["call_id"] not in calls]
+        if not terminal and not calls and not unconfirmed:
             return {**row, "turn_id":turn}
         current = self.delivery.active(thread)
         if current and current != turn or terminal and current:
@@ -2197,9 +2199,9 @@ class Roots:
                     payload={"turn_id":turn,"prior_lease":old["lease_id"],"task_id":row["task_id"],
                              "thread_id":thread,"calls":calls,"unconfirmed_calls":unconfirmed})
             row = self._binding(thread)
-        return self._send_saved_turn(row, turn, calls, terminal=terminal)
+        return self._send_saved_turn(row, turn, calls, unconfirmed, terminal=terminal)
 
-    def _send_saved_turn(self, row, turn, calls, *, terminal):
+    def _send_saved_turn(self, row, turn, calls, unconfirmed=(), *, terminal):
         thread = row["thread_id"]
         receipts = []
         for call_id in calls:
@@ -2208,10 +2210,20 @@ class Roots:
             if saved:
                 receipts.append({"call_id":call_id, "result":json.loads(saved[0])})
         target = "start" if terminal else "steer"
-        event = f"transport:{target}:{ids.sha256_of_obj(calls)}:{turn}"
+        # Older lease handoffs stored bare failed call IDs. Retain their original
+        # idempotency key if that message was already submitted before upgrade.
+        legacy_event = f"transport:{target}:{ids.sha256_of_obj(calls)}:{turn}"
+        unresolved = [({"call_id": entry, "status": "failed"} if isinstance(entry, str) else entry)
+                      for entry in unconfirmed]
+        unresolved = [entry for entry in unresolved if entry["call_id"] not in calls]
+        event = legacy_event
+        if unresolved and not (any(isinstance(entry, str) for entry in unconfirmed)
+                               and self.delivery._get(legacy_event)):
+            event = f"transport:{target}:{ids.sha256_of_obj([calls, unresolved])}:{turn}"
         text = ("GX recovered this task on its original thread. Continue from the committed results below. "
                 "Check the GX ledger before repeating any operation whose outcome is unknown.\n" +
-                ids.canonical_json(receipts))
+                ("Unconfirmed calls on this turn (host status): " + ids.canonical_json(unresolved) + "\n"
+                 if unresolved and event != legacy_event else "") + ids.canonical_json(receipts))
         owner = require_binding(self.conn, self.run_id, thread)
         if (owner["task_id"], owner["lease_id"]) != (row["task_id"], row["lease_id"]):
             raise ScopeDenied("The recovery receipt belongs to another task attempt")

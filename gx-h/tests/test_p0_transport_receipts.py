@@ -64,6 +64,12 @@ class TransportReceiptTests(unittest.TestCase):
         clock.advance(2)
         original["items"].append({"type":"dynamicToolCall", "id":"measurement-call", "tool":"measurement",
                                   "arguments":{}, "status":"failed", "success":False, "contentItems":[]})
+        original["items"].extend([
+            {"type": "dynamicToolCall", "id": "unsettled-call", "tool": "measurement",
+             "arguments": {"private": "sensitive argument"}, "status": "inProgress"},
+            {"type": "dynamicToolCall", "id": "dropped-call", "tool": "measurement",
+             "arguments": {"private": "sensitive argument"}, "status": "failed", "contentItems": []},
+        ])
         if terminal:
             original.update(status="interrupted", completedAt=123)
             f.roots.delivery.observe("rawResponse/completed", {"threadId":f.thread, "turnId":old_turn,
@@ -81,6 +87,11 @@ class TransportReceiptTests(unittest.TestCase):
                     if item["type"] == "userMessage" and "created-once" in item["content"][0]["text"]]
         self.assertEqual(len(messages), 1, "the owner must receive the saved result")
         self.assertIn('"value":17', messages[0]["content"][0]["text"])
+        message = messages[0]["content"][0]["text"]
+        self.assertIn('"call_id":"unsettled-call","status":"inProgress"', message)
+        self.assertIn('"call_id":"dropped-call","status":"failed"', message)
+        self.assertNotIn("sensitive argument", message)
+        self.assertEqual(message.count('"call_id":"measurement-call"'), 1)
         self.assertEqual(recovered["thread_id"], f.thread)
         self.assertEqual(f.db.execute("select count(*) from jobs").fetchone()[0], 1)
         released = f.db.execute("select released_at from leases where lease_id=?", (old_lease,)).fetchone()[0]

@@ -933,6 +933,12 @@ class TestHotfix1C1(unittest.TestCase):
                     rid = f"gxr_ec3_{tag}"
                     _seed_run(conn, rid, flags={upgrade_flags.FLAG_EVIDENCE_TABLE_AND_ASYNC_AUDIT: True})
                     crit_doc = json.loads((PORTABLE / "7zkr/evaluation-criteria.json").read_text())
+                    # This fixture commissions a direct comparison and individual poses for this target.
+                    crit_doc["target_spec_sha256"] = "3" * 64
+                    crit_doc["dimensions"]["inter_model_consensus"] = {"required": True, "min_independent_families": 2,
+                                                                      "max_inter_model_rmsd_angstrom": 2.0}
+                    for dimension in ("site_contact", "geometry"):
+                        crit_doc["dimensions"][dimension]["required"] = False
                     crit_bytes = json.dumps(crit_doc).encode("utf-8")
                     crit_art = assets.publish_bytes(
                         namespace=f"{rid}/inputs", rel_path="evaluation-criteria.json",
@@ -1059,10 +1065,13 @@ class TestHotfix1C1(unittest.TestCase):
         self.assertEqual(et_valid["summary_facts"]["promotable_candidates"], ["GGGGGGGG"])
         self.assertEqual(et_valid["molecule_adjudications"][0]["molecule_verdict"], "PROMOTABLE")
 
-        # Measured refutation stays UNMET even when missing SHAs
+        # An adverse source value without the participating structures or frozen lock remains visible.
         et_refute = _build_ec3_run("refute", include_criteria_sha=False, include_struct_sha=False, borrow_other_sha=False, passed=False)
         self.assertEqual(et_refute["summary_facts"]["promotable_candidates"], [])
-        self.assertEqual(et_refute["molecule_adjudications"][0]["molecule_verdict"], "UNMET")
+        self.assertEqual(et_refute["molecule_adjudications"][0]["molecule_verdict"], "UNASSESSED")
+        recorded, = [r for r in et_refute["rows"] if r["metric_id"] == "direct_inter_model_ligand_rmsd_angstrom" and r["source_artifact_ref"]]
+        self.assertEqual((recorded["value"], recorded["status"], recorded["affects_promotion"]), (8.5, "UNMET", False))
+        self.assertIn("missing_criteria_sha256", recorded["adjudication_exclusion"])
 
     def test_07_cross_run_rsi_member_artifact_granularity_in_shadow_mode(self) -> None:
         with tempfile.TemporaryDirectory(prefix="gx-1c1-t7-") as td:

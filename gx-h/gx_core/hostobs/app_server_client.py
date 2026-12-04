@@ -685,6 +685,11 @@ class AppServerClient:
         callback = self.on_server_request if "id" in message else self.on_notification
         metadata = {"callback_method": message["method"], "receive_seq": received.receive_seq,
                     "callback_kind": "request" if "id" in message else "notification"}
+        # Tool handlers may commit a Job while the caller is polling for events.
+        # Returning that result is a new, bounded write on the same connection.
+        def reply_deadline():
+            return self._deadline(None) if message["method"] == "item/tool/call" else deadline
+
         result = None
         try:
             self._in_callback = True
@@ -695,7 +700,7 @@ class AppServerClient:
             if "id" in message:
                 try:
                     self._write({"id": message["id"], "error": {"code": -32603,
-                        "message": "Client callback failed"}}, deadline)
+                        "message": "Client callback failed"}}, reply_deadline())
                 except Exception as reply_error:
                     # A failed error reply must not erase the original handler
                     # cause or imply that its business effects were undone.
@@ -709,7 +714,7 @@ class AppServerClient:
             response = {"id": message["id"], "result": result} if callback is not None else {
                 "id": message["id"], "error": {"code": -32601, "message": "No client handler for server request"}}
             try:
-                self._write(response, deadline)
+                self._write(response, reply_deadline())
             except ValueError as exc:
                 primary = AppServerCallbackError("server callback returned invalid JSON",
                     **metadata, stage="result_encoding")

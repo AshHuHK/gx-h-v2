@@ -117,6 +117,22 @@ class AppServerClientTests(unittest.TestCase):
         self.assertEqual(transport.writes, [{"id": 77, "result": {"done": True}}])
         self.assertEqual(transport.close_count, 0)
 
+    def test_slow_tool_returns_once_on_original_healthy_connection(self):
+        now = [100.0]
+        committed = []
+        def handle(frame):
+            committed.append(frame.message["id"])
+            now[0] += 1.21
+            return {"job_id": "job-1"}
+        client, transport = self.client([{"id": 77, "method": "item/tool/call", "params": {}}],
+                                        on_server_request=handle)
+        with mock.patch.object(app.time, "monotonic", side_effect=lambda: now[0]):
+            reply = client.run_until(lambda _: True, timeout=1.10, poll_interval=0.10)
+        self.assertEqual(reply.message["id"], 77)
+        self.assertEqual(committed, [77])
+        self.assertEqual(transport.writes, [{"id": 77, "result": {"job_id": "job-1"}}])
+        self.assertEqual(transport.close_count, 0)
+
     def peer(self, source, **kwargs):
         client = app.AppServerClient([sys.executable, "-I", "-S", "-B", "-u", "-c", PEER + source], **kwargs)
         client.start()

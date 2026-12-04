@@ -991,6 +991,11 @@ def build_evidence_table(
     rows: list[dict[str, Any]] = []
     structure_inventory = []
     evaluation_records: list[dict[str, Any]] = []
+    selected_criteria_shas = set()
+    promotion_dimensions = {
+        "cross_model_pose_rmsd", "inter_model_consensus", "site_contact_clash_filtered",
+        "interface_developability_ec4", "experimental_binding_kd", "scientific_verification",
+    }
     ec4_executed = False
     ec4_artifact_refs: list[str] = []
     wetlab_kd_executed = False
@@ -1176,6 +1181,8 @@ def build_evidence_table(
                         p_crit_list[0] if (len(p_crit_list) == 1 and p_crit_list == s_crit_list) else None
                     )
 
+                    if mol_crit_sha:
+                        selected_criteria_shas.add(mol_crit_sha)
                     ec3_criteria = _resolve_eval_criteria(
                         job_id,
                         {"evaluation_criteria_sha256": mol_crit_sha},
@@ -1394,6 +1401,9 @@ def build_evidence_table(
                     candidate=cand,
                     cohort_doc=doc,
                 )
+                if eval_role == "candidate_eval" and (explicit_crit_sha or lineage.get("evaluation_criteria_sha256")
+                                                      or lineage.get("criteria_sha256")):
+                    selected_criteria_shas.add(crit_sha)
                 dual_win = _model_diagnostic_window(cap, eval_criteria.get("bond_range_angstrom"))
                 ref_pose = (
                     lineage.get("reference_structure_sha256")
@@ -1700,6 +1710,8 @@ def build_evidence_table(
                 _sm.append_lineage_chain([], {"capability": cap}) if _sm is not None and cap else []
             )
             erole = str(obs.get("eval_role") or "candidate_eval")
+            if erole == "candidate_eval" and obs.get("dimension") in promotion_dimensions and obs.get("criteria_sha256"):
+                selected_criteria_shas.add(obs["criteria_sha256"])
             okind = str(obs.get("origin_kind") or "de_novo")
             val = obs.get("value")
             thr = obs.get("threshold")
@@ -1882,19 +1894,32 @@ def build_evidence_table(
 
     # An attachment can be useful reference material without commissioning any candidate evaluation.
     # A candidate's own comparison also establishes an applied rule in older event exports without a criteria SHA.
-    promotion_dimensions = {
-        "cross_model_pose_rmsd", "inter_model_consensus", "site_contact_clash_filtered",
-        "interface_developability_ec4", "experimental_binding_kd", "scientific_verification",
-    }
+    candidate_comparisons = [row for row in rows
+                             if row["eval_role"] == "candidate_eval" and row["dimension"] in promotion_dimensions]
     has_molecular_promotion_criteria = bool(
         frozen_criteria_override and has_promotion_rule(frozen_criteria_override)
-        or any(
-            row["eval_role"] == "candidate_eval" and row["dimension"] in promotion_dimensions
-            and ((row["operator"] and row["threshold"] is not None)
-                 or has_promotion_rule(criteria_by_sha.get(row.get("criteria_sha256"), {})))
-            for row in rows
-        )
+        or any((row["operator"] and row["threshold"] is not None)
+               or (row.get("criteria_sha256") in selected_criteria_shas
+                   and has_promotion_rule(criteria_by_sha.get(row["criteria_sha256"], {})))
+               for row in candidate_comparisons)
     )
+    if (not has_molecular_promotion_criteria and criteria_by_ref and conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='p0_execution_manifests'"
+    ).fetchone()):
+        # Before results arrive, a job's immutable admission can establish which rule the Run selected.
+        pins = conn.execute("""SELECT j.capability_id, json_extract(pin.value,'$.artifact_ref') AS ref,
+            json_extract(pin.value,'$.sha256') AS sha FROM jobs j JOIN p0_execution_manifests m USING(job_id),
+            json_each(m.admission_json,'$.inputs') pin WHERE j.run_id=? AND json_extract(pin.value,'$.role')='evaluation_criteria'
+            AND (? IS NULL OR EXISTS(SELECT 1 FROM events e WHERE e.run_id=j.run_id AND e.subject_kind='job'
+                AND e.subject_id=j.job_id AND e.kind IN ('job.created','job.transition') AND e.event_id<=?))
+            ORDER BY j.rowid DESC""", (run_id, through_event, through_event))
+        for pin in pins:
+            rule = criteria_by_ref.get(pin["ref"]) if pin["ref"] else criteria_by_sha.get(pin["sha"])
+            if (rule and (not pin["sha"] or pin["sha"] == rule["criteria_sha256"]) and has_promotion_rule(rule)
+                    and _is_molecular_cohort_artifact(None, pin["capability_id"], {})):
+                frozen = rule
+                has_molecular_promotion_criteria = True
+                break
     unassessed_dimensions: list[str] = []
     if has_molecular_promotion_criteria:
         if not ec4_executed:
@@ -1981,16 +2006,21 @@ def build_evidence_table(
             ec3_unassessed_mol_targets.add((rmk, rts))
 
     molecule_adjudications: list[dict[str, Any]] = []
+    unresolved_locks = set()
     for (mkey, ts_sha, cr_sha), recs in sorted(mol_groups.items()):
-        if not has_molecular_promotion_criteria:
-            continue
         cand_evals = [r for r in recs if r.get("eval_role") == "candidate_eval"]
+        any_criteria_unresolved = any(bool(r.get("criteria_unresolved")) for r in cand_evals)
+        if any_criteria_unresolved and any(row.get("criteria_sha256") == cr_sha for row in candidate_comparisons):
+            unresolved_locks.add(cr_sha)
+        elif not has_molecular_promotion_criteria:
+            continue
         ref_creations = [r for r in recs if r.get("eval_role") == "reference_creation"]
         parent_baselines = [r for r in recs if r.get("eval_role") == "parent_baseline"]
         pos_controls = [r for r in recs if r.get("eval_role") == "positive_control"]
 
         group_criteria = criteria_by_sha.get(cr_sha) if cr_sha and cr_sha in criteria_by_sha else frozen
-        any_criteria_unresolved = any(bool(r.get("criteria_unresolved")) for r in cand_evals)
+        if any_criteria_unresolved:
+            group_criteria = _unresolved_criteria_stub(cr_sha)
         min_indep = group_criteria.get("min_independent_architectures") if isinstance(group_criteria, Mapping) else None
         if not isinstance(min_indep, int) or min_indep < 1:
             min_indep = 2
@@ -2125,7 +2155,9 @@ def build_evidence_table(
     no_thr_rows = [r for r in rows if r["status"] == "OBSERVED_NO_THRESHOLD"]
 
     if not has_molecular_promotion_criteria:
-        overall_gate = "NON_MOLECULAR_TASK"
+        overall_gate = "UNMET_OR_UNASSESSED" if unresolved_locks else "NON_MOLECULAR_TASK"
+        if unresolved_locks:
+            frozen = _unresolved_criteria_stub(next(iter(unresolved_locks)) if len(unresolved_locks) == 1 else None)
     elif contradicted_rows:
         overall_gate = "CONTRADICTED"
     elif promotable_candidates and not unmet_rows and not unassessed_rows:
@@ -2148,7 +2180,7 @@ def build_evidence_table(
         "molecule_adjudications": molecule_adjudications,
         "ec4_independence": {
             "executed": ec4_executed,
-            "status": "ASSESSED" if ec4_executed else ("NOT_APPLICABLE" if not has_molecular_promotion_criteria else "UNASSESSED"),
+            "status": "ASSESSED" if ec4_executed else ("UNASSESSED" if has_molecular_promotion_criteria or unresolved_locks else "NOT_APPLICABLE"),
             "artifact_refs": ec4_artifact_refs,
             "cannot_override_pose_rmsd_failure": True,
             "override_attempts_blocked": ec4_override_blocked,

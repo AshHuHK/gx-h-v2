@@ -49,8 +49,10 @@ class ReportEvidence(unittest.TestCase):
                 ("inventory.json", "json_report", {"candidates":[{"candidate_id":"S1",
                     "structure":{"path":"archive/s1.cif"}}]}),
             ]:
-                assets.publish_bytes(namespace=study.run_id, rel_path=filename, kind=kind,
+                artifact = assets.publish_bytes(namespace=study.run_id, rel_path=filename, kind=kind,
                     data=json.dumps(doc), run_id=study.run_id, actor="test", provenance={})
+                if kind == "gx_evaluation_criteria":
+                    reference_sha = artifact.sha256
             table = audit.build_evidence_table(study.conn, study.run_id)
             self.assertFalse(table["summary_facts"]["has_molecular_promotion_criteria"])
             self.assertEqual(table["rows"], [])
@@ -58,7 +60,8 @@ class ReportEvidence(unittest.TestCase):
             self.assertIn("archive/s1.cif", rendered)
             for irrelevant in ("EC4", "Kd", "可晋级"):
                 self.assertNotIn(irrelevant, rendered)
-            quality = dict(candidate="S1", dimension="file_integrity", metric_id="readable_bytes", value=24,
+            quality = dict(candidate="S1", dimension="file_integrity", criteria_sha256=reference_sha,
+                           metric_id="readable_bytes", value=24,
                            operator=">=", threshold=1, source_artifact_ref=table["structure_inventory"][0]["source_artifact_ref"])
             observed = audit.build_evidence_table(study.conn, study.run_id, explicit_observations=[quality])
             self.assertEqual(observed["rows"][0]["status"], "MET")
@@ -87,3 +90,49 @@ class ReportEvidence(unittest.TestCase):
             self.assertLess(first.index("配对实测 0/3"), first.index("候选结构附件"))
             self.assertIn(receipt.artifact_ref,page)
             self.assertIn(claim,page)
+
+    def test_pinned_job_selects_criteria_before_results_only_after_admission(self):
+        from gx_core.persistence import store
+        from .test_phase1_commit1c import _open_temp_db, _seed_job_for_settle, _seed_run
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            conn, assets = _open_temp_db(work)
+            self.addCleanup(conn.close)
+            rid = "gxr_frozen_objective"
+            _seed_run(conn, rid)
+            rule = assets.publish_bytes(namespace=rid, rel_path="criteria.json", kind="gx_evaluation_criteria",
+                data=json.dumps({"schema":"gx.evaluation_criteria/2","dimensions":{"pose":{"max_rmsd_angstrom":2}}}),
+                run_id=rid,actor="test",provenance={})
+            before = conn.execute("SELECT MAX(event_id) FROM events WHERE run_id=?", (rid,)).fetchone()[0]
+            _seed_job_for_settle(conn, assets, run_id=rid, job_id="gxj_pending", capability_id="macrocycle-af2-cofold-eval",
+                capability_version="1", admission_inputs=[{"role":"evaluation_criteria","sha256":rule.sha256,
+                "artifact_ref":rule.artifact_ref}], outputs_contract=[], staging_dir=work/"staging",status="RUNNING")
+            with store.transaction(conn):
+                after = store.append_event(conn,run_id=rid,actor="test",subject_kind="job",subject_id="gxj_pending",
+                    kind="job.created",new_state="CREATED",payload={})
+            for cursor, expected in ((after, True), (before, False)):
+                snapshot = audit.build_evidence_table(conn,rid,through_event=cursor)
+                self.assertEqual(snapshot["summary_facts"]["has_molecular_promotion_criteria"], expected)
+                self.assertEqual(snapshot["evaluation_records"], [])
+                self.assertFalse(snapshot["ec4_independence"]["executed"])
+
+    def test_missing_selected_digest_keeps_evaluation_unassessed_with_no_promotion_claim(self):
+        with tempfile.TemporaryDirectory() as tmp, CloseStudy(Path(tmp)) as study:
+            assets = ArtifactService(study.conn)
+            locked = "ab" * 32
+            cohort = {"schema":"gx.candidate_cohort/4", "candidates":[{"candidate_id":"S1",
+                "evaluation_lineage":{"evaluation_criteria_sha256":locked},
+                "raw_measurements":{"complex_binder_pose_rmsd_angstrom":3.5}}]}
+            for filename, kind, doc in [("cohort.json","gx_candidate_cohort",cohort),
+                ("unused.json","gx_evaluation_criteria",{"schema":"gx.evaluation_criteria/2",
+                  "dimensions":{"pose":{"max_rmsd_angstrom":10}}})]:
+                assets.publish_bytes(namespace=study.run_id, rel_path=filename, kind=kind, data=json.dumps(doc),
+                                     run_id=study.run_id,actor="test",provenance={})
+            table = audit.build_evidence_table(study.conn, study.run_id)
+            self.assertFalse(table["summary_facts"]["has_molecular_promotion_criteria"])
+            self.assertEqual(table["frozen_criteria"]["criteria_sha256"], locked)
+            self.assertIsNone(table["frozen_criteria"]["pose_rmsd_max_angstrom"])
+            self.assertEqual(table["ec4_independence"]["status"], "UNASSESSED")
+            self.assertEqual(table["molecule_adjudications"][0]["molecule_verdict"], "UNASSESSED")
+            self.assertFalse(any(row["status"]=="MET" for row in table["rows"]))
+            self.assertNotIn("可晋级",audit.render_evidence_table_markdown(table))

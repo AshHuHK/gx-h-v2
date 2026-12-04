@@ -484,8 +484,12 @@ class Roots:
             if thread not in self._meter_only and self._binding(thread)["goal_desired"] == "active":
                 self._goal_queue.add(thread)
         elif method == "turn/completed":
-            if self.active_turns.get(thread) == p["turn"]["id"]:
+            turn_id = p["turn"]["id"]
+            if self.active_turns.get(thread) == turn_id:
                 self.active_turns.pop(thread, None)
+            if self.terminal_products and (thread, turn_id) in self.terminal_products.due:
+                # Wake terminal_products.flush() immediately instead of waiting out the 2s retry timer.
+                self.terminal_products.due[(thread, turn_id)] = 0.0
         self.delivery.observe(method, p)
         if method in activity.PROGRESS:
             self.heartbeats.observed(thread, p.get("turnId") or (p.get("turn") or {}).get("id"))
@@ -527,6 +531,10 @@ class Roots:
                 mc = t_input.get("module_continuation") if isinstance(t_input, dict) else None
                 if isinstance(mc, dict) and mc.get("module_instance_id"):
                     if delivered["event_id"] != f"module_turn:{row['task_id']}:a{row['attempt']}":
+                        return
+                lc = t_input.get("lead_continuation") if isinstance(t_input, dict) else None
+                if isinstance(lc, dict) and lc.get("resume_thread_id") and not lc.get("fallback_used"):
+                    if delivered["event_id"] != f"lead_turn:{row['task_id']}:a{row['attempt']}":
                         return
             from ..research.records import record_attempt_failure
             clean = turn.get("status") == "completed"
@@ -777,16 +785,18 @@ class Roots:
                               "FROM artifacts WHERE artifact_ref=? AND (run_id=? OR run_id IS NULL)",
                               (root_key, ref, self.run_id))
 
-    def _claim(self, task_id):
-        decision = self._claim_once(task_id)
+    _supports_settle_wait = True
+
+    def _claim(self, task_id, *, wait_for_settle=False):
+        decision = self._claim_once(task_id, wait_for_settle=wait_for_settle)
         if not isinstance(decision, DispatchPreparation):
             return decision
         if self.conn.in_transaction:
             raise RuntimeError("finish the GX writer before preparing a scientific assignment")
         prepared = decision.prepare()
-        return self._claim_once(task_id, preparation=(decision.basis, prepared))
+        return self._claim_once(task_id, preparation=(decision.basis, prepared), wait_for_settle=wait_for_settle)
 
-    def _claim_once(self, task_id, *, preparation=None):
+    def _claim_once(self, task_id, *, preparation=None, wait_for_settle=False):
         with store.transaction(self.conn):
             recovered = False
             task = self.conn.execute("SELECT * FROM tasks WHERE task_id=? AND run_id=?",
@@ -846,6 +856,13 @@ class Roots:
             task = self.conn.execute("SELECT * FROM tasks WHERE task_id=?", (task_id,)).fetchone()
             if task["status"] != "READY" or not records.dependencies_satisfied(self.conn, task_id)[0]:
                 return None
+            if wait_for_settle:
+                settling_tid = self._predecessor_thread_settling(task, seat)
+                if settling_tid is not None:
+                    raise HoldActive(
+                        "waiting for predecessor thread to settle before same-thread resume",
+                        details={"reason": "lead_resume_settling", "thread_id": settling_tid, "task_id": task_id},
+                    )
             attempt = task["attempt"]+1
             lease = store.issue_lease(self.conn, task_id=task_id, owner="gx:p0-dispatch", worker_role=task["role"],
                                       seconds=default_lease_seconds(), attempt=attempt)
@@ -959,6 +976,57 @@ class Roots:
             "resume_pool_id": resumable["pool_id"] or (seat.get("pool_id") if isinstance(seat, dict) else None),
         }
 
+    def _predecessor_thread_settling(self, task, seat):
+        """Return predecessor thread_id if this scope's latest same-pool GX_ACCEPTED thread is still actively settling."""
+        if self.terminal_products is None:
+            return None
+        if not self.mode.decision_task(task) or not harness_policy.active(self.conn, self.run_id):
+            return None
+        t_input = store.loads(task, "input_json", {})
+        if not isinstance(t_input, dict):
+            return None
+        brief_obj = t_input.get("brief")
+        if not isinstance(brief_obj, dict):
+            return None
+        scope = brief_obj.get("scope")
+        if not isinstance(scope, str) or not (scope == "run" or scope.startswith("module:")):
+            return None
+        expected_pool = seat.get("pool_id") if isinstance(seat, dict) else None
+        has_pool_col = seat_routing.roots_has_pool_columns(self.conn)
+        pool_sel = "r.pool_id" if has_pool_col else "NULL AS pool_id"
+        params = [self.run_id, scope, task["task_id"]]
+        gv_clause = ""
+        if scope == "run" and brief_obj.get("goal_version") is not None:
+            gv_clause = " AND d.goal_version=?"
+            params.append(int(brief_obj["goal_version"]))
+        rrow = self.conn.execute(
+            f"SELECT r.thread_id, r.wait_job_id, {pool_sel} "
+            "FROM p0_roots r JOIN v6_decision_tasks d ON d.run_id=r.run_id AND d.task_id=r.task_id "
+            f"WHERE r.run_id=? AND d.scope=? AND r.task_id<>? AND r.thread_id IS NOT NULL "
+            f"AND r.state<>'archived_main'{gv_clause} "
+            "ORDER BY r.rowid DESC LIMIT 1",
+            params,
+        ).fetchone()
+        if rrow is None or not rrow["thread_id"] or rrow["wait_job_id"]:
+            return None
+        tid = rrow["thread_id"]
+        if expected_pool and rrow["pool_id"] and rrow["pool_id"] != expected_pool:
+            return None
+        term = self.conn.execute("SELECT * FROM p0_root_terminals WHERE thread_id=?", (tid,)).fetchone()
+        if term is None or term["reason"] != "GX_ACCEPTED":
+            return None
+        age = clock.age_seconds(term["recorded_at"]) if term["recorded_at"] else 999.0
+        if age < 0 or age >= 5.0:
+            return None
+        from . import module_hierarchy
+        ok_term, prev_term = module_hierarchy._resumable_terminal_state(self.conn, tid)
+        if ok_term and tid not in self.active_turns and (prev_term is None or prev_term.get("goal_checked_at")):
+            return None
+        key = (tid, term["turn_id"])
+        if tid in self.active_turns or key in self.terminal_products.due or key in self.terminal_products.fresh:
+            return tid
+        return None
+
     def _clear_settled_terminal_for_resume(self, orig_tid):
         """If orig_tid ended cleanly on a settled GX_ACCEPTED turn, detach its old terminal row for reuse."""
         from . import module_hierarchy
@@ -970,7 +1038,9 @@ class Roots:
         if prev_term is not None and self.terminal_products is not None:
             key = (orig_tid, prev_term["turn_id"])
             if key in self.terminal_products.due or key in self.terminal_products.fresh:
-                return False, None
+                if not prev_term.get("goal_checked_at"):
+                    return False, None
+                self.terminal_products.retire_settled(orig_tid, prev_term["turn_id"])
             self.conn.execute("DELETE FROM p0_root_terminals WHERE thread_id=?", (orig_tid,))
         return True, prev_term
 
@@ -1020,7 +1090,7 @@ class Roots:
         frozen = t_input["brief"]
         new_tool_names = [tool["name"] for tool in v6_native.tool_specs(WORKER_TOOLS, frozen, conn=self.conn, run_id=self.run_id)]
         orig_tool_names = json.loads(orig["tool_names_json"] or "[]")
-        optional_dynamic = {"gx_save_recipe", "gx_delegate_branch"}
+        optional_dynamic = {"gx_save_recipe", "gx_delegate_branch", "gx_instantiate_recipe"}
         if set(new_tool_names) - set(orig_tool_names) - optional_dynamic:
             # A genuinely required new tool appeared that was not registered on the original Codex thread.
             return None
@@ -2009,8 +2079,8 @@ class Roots:
             on_started(thread,turn,message_id)
         return turn
 
-    def dispatch(self, task_id):
-        row = self._claim(task_id)
+    def dispatch(self, task_id, *, wait_for_settle=False):
+        row = self._claim(task_id, wait_for_settle=wait_for_settle)
         if row is None:
             return {"waiting_for_review":True,"task_id":task_id}
         tid = self._materialize(row)

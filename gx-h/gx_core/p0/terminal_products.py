@@ -265,6 +265,18 @@ class TerminalProducts:
             if owner == thread and ((method == "turn/interrupt" and target == turn) or method == "thread/turns/list"):
                 self._retire(rpc_key)
 
+    def retire_settled(self, thread, turn):
+        """Retire an already-settled terminal entry so a clean GX_ACCEPTED thread can resume immediately."""
+        key = (thread, turn)
+        self._turn_closed(thread, turn)
+        self.due.pop(key, None)
+        self.fresh.pop(key, None)
+        self.cursors.pop(key, None)
+        self.late_results = {op: result for op, result in self.late_results.items() if op[1] != thread}
+        for rpc_key, op in tuple(self.late_rpcs.items()):
+            if op[1] == thread:
+                self._retire(rpc_key)
+
     def _turn(self, thread, turn):
         params = {"threadId": thread, "sortDirection": "desc", "itemsView": "notLoaded", "limit": 32}
         key = (thread, turn)

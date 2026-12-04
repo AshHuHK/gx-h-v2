@@ -634,6 +634,29 @@ def _operator_evidence(conn, rid, row):
     ).fetchone() is not None
 
 
+def _own_committed_run_counterevidence(conn, rid, row, payload):
+    """Skip redundant self-wake when a Run Lead turn's own native child flagged counterevidence before that turn committed."""
+    if row["kind"] != "v62.counterevidence.flagged":
+        return False
+    if payload.get("parent_scope") != "run":
+        return False
+    p_thread = payload.get("parent_thread_id")
+    p_turn = payload.get("parent_turn_id")
+    if not p_thread or not p_turn:
+        return False
+    dec = conn.execute(
+        "SELECT d.receipt_json FROM v6_decisions d "
+        "JOIN v6_decision_tasks t USING(task_id) "
+        "WHERE d.run_id=? AND t.scope='run' AND d.thread_id=? AND d.turn_id=? "
+        "ORDER BY d.rowid DESC LIMIT 1",
+        (rid, p_thread, p_turn),
+    ).fetchone()
+    if dec is None:
+        return False
+    dec_ev = json.loads(dec["receipt_json"] or "{}").get("event_id")
+    return isinstance(dec_ev, int) and int(row["event_id"]) < dec_ev
+
+
 def _run_wakes(conn, rid, prior, events):
     watches = store.loads(prior, "receipt_json")["reconsider_when"]
     for row in events:
@@ -643,6 +666,8 @@ def _run_wakes(conn, rid, prior, events):
                 return True
             continue
         payload = store.loads(row, "payload_json")
+        if _own_committed_run_counterevidence(conn, rid, row, payload):
+            continue
         if row["kind"] == "v6.node.waiting" and (payload.get("funding_scope") or payload.get("env_missing_scope")):
             return True
         if row["kind"] == "v6.route.revised":

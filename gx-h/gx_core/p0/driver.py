@@ -838,7 +838,15 @@ class Driver:
                         started = time.monotonic_ns()
                         with metrics.identity(run_id=self.rid, task_id=t["task_id"]):
                             try:
-                                receipt = self._native_call("task", t["task_id"], lambda n: n.dispatch(t["task_id"]))
+                                receipt = self._native_call(
+                                    "task",
+                                    t["task_id"],
+                                    lambda n: (
+                                        n.dispatch(t["task_id"], wait_for_settle=True)
+                                        if getattr(n, "_supports_settle_wait", False)
+                                        else n.dispatch(t["task_id"])
+                                    ),
+                                )
                             finally:
                                 metrics.record("p0_dispatch", started=started)
                     except (IllegalTransition, LeaseExpired, ScopeDenied):
@@ -853,7 +861,10 @@ class Driver:
                         raise
                     except HoldActive as exc:
                         if t["status"] == "READY":
-                            defer_admission(key, getattr(exc, "slot_watch", None))
+                            if (exc.details or {}).get("reason") == "lead_resume_settling":
+                                admission_retries[key] = (0.05, time.monotonic() + 0.05, None)
+                            else:
+                                defer_admission(key, getattr(exc, "slot_watch", None))
                         continue
                     except BudgetExceeded as exc:
                         self._exhausted[t["task_id"]] = exc

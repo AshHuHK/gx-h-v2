@@ -1223,7 +1223,9 @@ def build_evidence_table(
                     s_decl_shas = _declared_shas(s_eng.get("all_declared_structure_shas"), s_eng.get("declared_structure_sha256"))
                     p_crit_list = _declared_shas(p_eng.get("all_criteria_shas"), p_eng.get("evaluation_criteria_sha256"), mol.get("primary_criteria_sha256"))
                     s_crit_list = _declared_shas(s_eng.get("all_criteria_shas"), s_eng.get("evaluation_criteria_sha256"), mol.get("secondary_criteria_sha256"))
-                    criteria_declarations = _declared_shas(mol.get("criteria_sha256"), mol.get("evaluation_criteria_sha256"), doc.get("evaluation_criteria_sha256"))
+                    molecule_criteria = _declared_shas(mol.get("criteria_sha256"), mol.get("evaluation_criteria_sha256"))
+                    report_criteria = _declared_shas(doc.get("evaluation_criteria_sha256"))
+                    criteria_declarations = list(dict.fromkeys(molecule_criteria + report_criteria))
                     mol_crit_sha = next(iter(criteria_declarations), None)
                     if not mol_crit_sha and len(p_crit_list) == 1 and p_crit_list == s_crit_list:
                         mol_crit_sha = p_crit_list[0]
@@ -1389,7 +1391,8 @@ def build_evidence_table(
                             "secondary_family": s_eng.get("architecture_family"),
                             "secondary_structure_sha256": s_struct_sha,
                             "secondary_criteria_sha256": s_crit_list[0] if s_crit_list else None,
-                            "report_criteria_sha256": mol_crit_sha,
+                            "report_criteria_sha256": next(iter(report_criteria), None),
+                            **({"molecule_criteria_sha256": molecule_criteria[0]} if molecule_criteria else {}),
                             "proof_gaps": ec3_proof_gaps,
                         },
                         "target_spec_sha256": mol_ts_sha,

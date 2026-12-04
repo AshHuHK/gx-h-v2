@@ -120,6 +120,12 @@ class ConsensusIdentityExport(unittest.TestCase):
                         self.assertIs(row.get("affects_promotion"), False)
                         self.assertIn(ref + "#/molecules/0", line)
                         self.assertEqual(row["reported_metric_status"], status)
+                        if problem == "rule_alias":
+                            record, = [rec for rec in table["evaluation_records"] if rec["source_artifact_ref"] == ref]
+                            provenance = record["ec3_side_provenance"]
+                            self.assertEqual(provenance["report_criteria_sha256"], older)
+                            self.assertEqual(provenance["molecule_criteria_sha256"], pin)
+                            self.assertEqual(record["criteria_sha256"], pin)
                         reasons = row["adjudication_exclusion"]
                         self.assertTrue(reasons)
                         self.assertTrue(all(reason in line for reason in reasons))

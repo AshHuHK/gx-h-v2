@@ -156,7 +156,9 @@ def _parse_criteria_doc(doc: Mapping[str, Any], *, ref: str | None = None, sha: 
     if isinstance(cons, dict) and isinstance(cons.get("max_inter_model_rmsd_angstrom"), (int, float)):
         max_inter_model = float(cons["max_inter_model_rmsd_angstrom"])
     min_indep = None
+    formal_consensus = isinstance(cons, dict) and ("min_independent_families" in cons or "required" in cons)
     for raw_mi in (
+        cons.get("min_independent_families") if isinstance(cons, dict) else None,
         doc.get("min_independent_architectures"),
         doc.get("required_independent_models"),
         cons.get("min_independent_architectures") if isinstance(cons, dict) else None,
@@ -168,6 +170,8 @@ def _parse_criteria_doc(doc: Mapping[str, Any], *, ref: str | None = None, sha: 
     task_mode = str(doc.get("task_mode") or "").strip().lower() or None
     if min_indep is None and task_mode in ("single_model", "single_model_exploratory", "exploratory_single_model"):
         min_indep = 1
+    if formal_consensus and min_indep is None:
+        min_indep = 2
     gates = doc.get("confidence_gates")
     return {
         "source_ref": ref,
@@ -181,6 +185,8 @@ def _parse_criteria_doc(doc: Mapping[str, Any], *, ref: str | None = None, sha: 
         "min_clash_angstrom": min_clash,
         "max_inter_model_rmsd_angstrom": max_inter_model,
         "min_independent_architectures": min_indep,
+        **({"min_independent_families": min_indep, "consensus_required": cons.get("required", True)}
+           if formal_consensus else {}),
         "task_mode": task_mode,
         "criteria_unresolved": False,
         "confidence_gates": gates if isinstance(gates, list) else [],
@@ -1307,6 +1313,9 @@ def build_evidence_table(
                         "eval_role": "candidate_eval",
                         "reported_verdict": mol.get("consensus_disposition"),
                     }
+                    reference_only = ec3_criteria.get("consensus_required") is False and ec3_status != "CONTRADICTED"
+                    if reference_only:
+                        obs_entry["affects_promotion"] = False
                     if status_override is not None:
                         obs_entry["status_override"] = status_override
                     if note_txt:
@@ -1318,6 +1327,7 @@ def build_evidence_table(
                         "source_artifact_ref": aref,
                         "capability": cap,
                         "architecture_family": "gx_consensus",
+                        **({"affects_promotion": False} if reference_only else {}),
                         "lineage_chain": _trace_lineage_chain(conn, job_id, cap),
                         "canonical_entity_key": key,
                         "candidate": cand_label,
@@ -1912,6 +1922,8 @@ def build_evidence_table(
             "eval_role": erole,
             "status": status,
         }
+        if obs.get("affects_promotion") is False:
+            row["affects_promotion"] = False
         if obs.get("source_artifact_refs"):
             row["source_artifact_refs"] = obs["source_artifact_refs"]
         if obs.get("note"):
@@ -2039,7 +2051,7 @@ def build_evidence_table(
     ec3_met_mol_targets: set[tuple[str, str | None]] = set()
     ec3_unassessed_mol_targets: set[tuple[str, str | None]] = set()
     for rec in evaluation_records:
-        if rec.get("architecture_family") != "gx_consensus":
+        if rec.get("architecture_family") != "gx_consensus" or rec.get("affects_promotion") is False:
             continue
         rmk = str(rec.get("canonical_entity_key") or rec.get("candidate") or "")
         rts = rec.get("target_spec_sha256")
@@ -2071,6 +2083,9 @@ def build_evidence_table(
         if not isinstance(min_indep, int) or min_indep < 1:
             min_indep = 2
 
+        formal_consensus = "consensus_required" in group_criteria
+        consensus_required = group_criteria.get("consensus_required", True)
+        qualified_families = set()
         # Full append-only lineage_chain orthogonality across candidate_eval records!
         if _sm is not None and cand_evals:
             eval_fams: list[str] = []
@@ -2086,6 +2101,13 @@ def build_evidence_table(
                     if gf not in gen_fams_all:
                         gen_fams_all.append(gf)
                 o = _sm.check_orthogonality(lchain, evaluator_capability=r.get("capability"), evaluator_family=ef)
+                if formal_consensus:
+                    _, stage = _sm.infer_architecture_family(r.get("capability"))
+                    if stage == "stage2" and r.get("metrics"):
+                        qualified_families.add(ef)
+                    if stage != "stage2" or ef == "unknown":
+                        o.update(orthogonality_status="unconfirmed_evaluator_family",
+                                 is_cross_architecture_orthogonal=None, requires_additional_independent_family=True)
                 per_eval_ortho.append(o)
                 if o.get("orthogonality_status") == "same_architecture_heldout_weights":
                     circular = True
@@ -2113,8 +2135,21 @@ def build_evidence_table(
                 "circular_validation_risk": False,
                 "per_evaluation": [],
             }
+        if formal_consensus:
+            # Repeated publications, conformers and seeds do not establish new families.
+            qualified_families.intersection_update(ortho["independent_evaluator_families"])
+            enough_families = len(qualified_families) >= min_indep
+            ortho.update(required=consensus_required, min_independent_families=min_indep,
+                         qualified_families=sorted(qualified_families),
+                         independent_evaluator_families=sorted(qualified_families), is_orthogonal=enough_families)
+            family_gate_missing = consensus_required and not enough_families
+        else:
+            # Historical flattened rules allowed exploratory single-model evidence without a family pin.
+            family_gate_missing = min_indep >= 2 and not ortho["is_orthogonal"]
         state_counts = {s: 0 for s in METRIC_STATES}
         for r in cand_evals:
+            if r.get("affects_promotion") is False:
+                continue
             for m in r.get("metrics") or ():
                 st = str(m.get("status") or "UNASSESSED")
                 if st in state_counts:
@@ -2125,7 +2160,7 @@ def build_evidence_table(
             mol_verdict = "UNMET"
         elif any_criteria_unresolved or not cand_evals or any(r.get("eval_role_conflict") for r in cand_evals):
             mol_verdict = "UNASSESSED"
-        elif min_indep >= 2 and (not ortho.get("is_orthogonal") or len(ortho.get("unique_model_families") or ()) < min_indep):
+        elif family_gate_missing:
             mol_verdict = "UNASSESSED"
         elif state_counts["MET"] > 0 and state_counts["UNASSESSED"] == 0:
             has_unassessed_ec3 = (
@@ -2136,7 +2171,7 @@ def build_evidence_table(
                 (mkey, ts_sha or None) in ec3_met_mol_targets
                 or (mkey, None) in ec3_met_mol_targets
             )
-            mol_verdict = "UNASSESSED" if (has_unassessed_ec3 and not has_valid_ec3) else "PROMOTABLE"
+            mol_verdict = "UNASSESSED" if (consensus_required and has_unassessed_ec3 and not has_valid_ec3) else "PROMOTABLE"
         else:
             mol_verdict = "UNASSESSED"
 
@@ -2145,6 +2180,16 @@ def build_evidence_table(
             (str(r.get("candidate")) for r in recs if r.get("candidate") and ":" not in str(r.get("candidate"))),
             recs[0].get("candidate") if recs else mkey,
         )
+        if formal_consensus and cand_evals:
+            rows.append({
+                "candidate": cand_display, "canonical_entity_key": mkey, "dimension": "inter_model_consensus",
+                "capability": "frozen_evaluation_criteria", "metric_id": "independent_evaluator_families",
+                "value": len(ortho["qualified_families"]), "unit": "families", "operator": ">=", "threshold": min_indep,
+                "raw_display": f"{len(ortho['qualified_families'])}/{min_indep}",
+                "qualified_families": ortho["qualified_families"], "affects_promotion": consensus_required,
+                "status": "MET" if ortho["is_orthogonal"] else "UNASSESSED", "eval_role": "candidate_eval",
+                "source_artifact_ref": group_criteria.get("source_ref"), "criteria_sha256": cr_sha, "target_spec_sha256": ts_sha,
+            })
         molecule_adjudications.append({
             "canonical_entity_key": mkey,
             "candidate": cand_display,
@@ -2195,9 +2240,10 @@ def build_evidence_table(
             if cand in pose_met_by_model:
                 divergent_candidates.append(cand)
 
-    contradicted_rows = [r for r in rows if r["status"] == "CONTRADICTED" and r.get("eval_role") == "candidate_eval"]
-    unmet_rows = [r for r in rows if r["status"] == "UNMET" and r.get("eval_role") == "candidate_eval"]
-    unassessed_rows = [r for r in rows if r["status"] == "UNASSESSED"]
+    governing_rows = [r for r in rows if r.get("affects_promotion") is not False]
+    contradicted_rows = [r for r in governing_rows if r["status"] == "CONTRADICTED" and r.get("eval_role") == "candidate_eval"]
+    unmet_rows = [r for r in governing_rows if r["status"] == "UNMET" and r.get("eval_role") == "candidate_eval"]
+    unassessed_rows = [r for r in governing_rows if r["status"] == "UNASSESSED"]
     no_thr_rows = [r for r in rows if r["status"] == "OBSERVED_NO_THRESHOLD"]
 
     if not has_molecular_promotion_criteria:
@@ -2354,8 +2400,9 @@ def enforce_evidence_grounded_presentation(
     overclaims = detect_overclaims(combined, evidence_table)
     overclaim_detected = bool(overclaims)
 
-    unmet_rows = [r for r in rows if r.get("status") == "UNMET"]
-    unassessed_rows = [r for r in rows if r.get("status") == "UNASSESSED"]
+    governing_rows = [r for r in rows if r.get("affects_promotion") is not False]
+    unmet_rows = [r for r in governing_rows if r.get("status") == "UNMET"]
+    unassessed_rows = [r for r in governing_rows if r.get("status") == "UNASSESSED"]
     no_thr_rows = [r for r in rows if r.get("status") == "OBSERVED_NO_THRESHOLD"]
     promotable = list(facts.get("promotable_candidates") or ())
 
@@ -2514,7 +2561,12 @@ def render_evidence_table_markdown(evidence_table: Mapping[str, Any], *, zh: boo
             "|---|---|---|---|",
         ])
         for m in mol_adjs:
-            fams = ", ".join((m.get("orthogonality") or {}).get("unique_model_families") or ()) or "—"
+            ortho = m.get("orthogonality") or {}
+            fams = ", ".join(ortho.get("unique_model_families") or ()) or "—"
+            if "qualified_families" in ortho:
+                qualified = ortho["qualified_families"]
+                role = ("必需" if zh else "required") if ortho["required"] else ("参考" if zh else "reference only")
+                fams = f"{len(qualified)}/{ortho['min_independent_families']} · {role} · {', '.join(qualified) or '—'}"
             sc = m.get("metric_state_counts") or {}
             cnt_txt = f"{sc.get('MET', 0)}/{sc.get('UNMET', 0)}/{sc.get('CONTRADICTED', 0)}/{sc.get('UNASSESSED', 0)}"
             lines.append(f"| {m.get('candidate') or m.get('canonical_entity_key')} | {fams} | {cnt_txt} | **{m.get('molecule_verdict')}** |")
@@ -2533,6 +2585,8 @@ def render_evidence_table_markdown(evidence_table: Mapping[str, Any], *, zh: boo
                 if r.get("threshold") is not None and r.get("operator")
                 else ("无冻结通过线" if zh else "No frozen cutoff")
             )
+            if r.get("affects_promotion") is False:
+                rule += " (仅参考)" if zh else " (reference only)"
             val_txt = r.get("raw_display") or ("UNASSESSED" if r.get("value") is None else str(r.get("value")))
             ref_pose = r.get("reference_pose_ref") or "—"
             src = ", ".join(r.get("source_artifact_refs") or ()) or r.get("source_artifact_ref") or "—"

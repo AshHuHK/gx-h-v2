@@ -935,9 +935,11 @@ def render_report(conn, rid, bundle, *, current=False, auto_endpoints=False, met
                     raise
             elif (auto_endpoints and entries and not cited_spans and "{{metric:" not in finding["text"]) or (
                 isinstance(bundle.get("short_answer"), dict) and "{{metric:" not in finding["text"]
+            ) or (
+                finding.get("kind") == "counterevidence" and not entries and "{{metric:" not in finding["text"]
             ):
-                # Free observations and lightweight consultation short answers stay available as notes.
-                # Their formatting need not consume another model attempt.
+                # Free observations, lightweight consultation short answers, and substantive counterevidence
+                # citing raw non-metric sources stay verbatim (tagged UNVERIFIED) without burning a retry.
                 text = finding["text"]
             else:
                 if current and "metric" not in error.details:
@@ -966,8 +968,9 @@ def render_report(conn, rid, bundle, *, current=False, auto_endpoints=False, met
         elif not entries:
             findings.append({**finding, "text": text, "evidence_status": "UNVERIFIED"})
         elif not used and finding.get("kind") == "counterevidence":
-            findings.append({**finding, "text": "A qualitative note flags this source for review.",
-                             "evidence_status": "UNVERIFIED"})
+            # Preserve verbatim substantive counterevidence meaning and original source citations
+            # instead of overwriting with generic boilerplate; keep UNVERIFIED status tag intact.
+            findings.append({**finding, "text": text, "evidence_status": "UNVERIFIED"})
     if quotations:
         bundle["source_quotations"] = quotations
     bundle.update(schema="gx.v621.module_report_bundle.1", metrics=metrics,
@@ -975,8 +978,7 @@ def render_report(conn, rid, bundle, *, current=False, auto_endpoints=False, met
     if current:
         for note in qualitative_notes:
             if note.get("kind") == "counterevidence":
-                fields.setdefault("findings", []).append({**note, "text": "A qualitative note flags this source for review.",
-                                                         "evidence_status": "UNVERIFIED"})
+                fields.setdefault("findings", []).append({**note, "evidence_status": "UNVERIFIED"})
         presented = set(selected)
         for selector in metric_refs:
             ref, name = selector["artifact_ref"], selector["metric_id"]

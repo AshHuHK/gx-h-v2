@@ -1106,7 +1106,10 @@ def _require_close_context(conn, run_id, task, root, turn_id, decision):
                   ) LIMIT 1""", (run_id, parent_mid, task["event_cursor"])).fetchone()
             if parent_seen is not None:
                 prec = json.loads(parent_seen["receipt_json"])
-                if urow["report_ref"] in (prec.get("source_refs") or ()):
+                child_has_ce = module_hierarchy.report_has_counterevidence(conn, run_id, urow["report_ref"])
+                if urow["report_ref"] in (prec.get("source_refs") or ()) and (
+                    not child_has_ce or prec.get("has_counterevidence")
+                ):
                     continue
         raise StaleRevision("A completed module report needs a fresh Lead decision before closure",
                             details={"reason": "unseen_module_report", "module_instance_id": urow["module_instance_id"],

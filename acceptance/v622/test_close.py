@@ -39,7 +39,14 @@ class CloseStudy(Scenario):
             assert method == "turn/start" and params["input"][0]["text"] == text
             return {"turn":{"id":turn}}
 
-        event_id = f"turn:{task_id}:a{row['attempt']}" if row["thread_id"] else ("start:" + row["root_key"])
+        mc = self.roots._task_module_continuation(row)
+        lc = None if mc is not None else self.roots._task_lead_continuation(row)
+        if mc is not None:
+            event_id = f"module_turn:{task_id}:a{row['attempt']}"
+        elif lc is not None:
+            event_id = f"lead_turn:{task_id}:a{row['attempt']}"
+        else:
+            event_id = "start:" + row["root_key"]
         with patch.object(self.roots, "_request", respond):
             delivered = self.roots.delivery.deliver(thread, text, event_id=event_id)
         assert delivered["turn_id"] == turn

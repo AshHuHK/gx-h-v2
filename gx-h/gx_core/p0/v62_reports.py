@@ -922,15 +922,17 @@ def commit_report(conn, plan):
             receipt["has_counterevidence"] = has_counterevidence
             if isinstance(plan.bundle.get("short_answer"), dict):
                 receipt["short_answer"] = plan.bundle["short_answer"]
-            # If any child L2 worker found substantive counterevidence that L1's report did NOT cite,
-            # escalate that child counterevidence directly to L0 so closeout cannot miss it.
+            # If any child L2 worker found substantive counterevidence that L1 did NOT itself carry forward
+            # as substantive counterevidence (e.g., L1 omitted it OR merely wrote "已阅"/"acknowledged" while
+            # listing the child ref), escalate the child's original counterevidence directly to L0 so closeout
+            # and deciding Leads always receive the verbatim finding and original citations.
             cited_set = set(receipt["source_refs"])
             for cwake in module_hierarchy.child_wakes_for_parent(conn, rid, mid):
                 if (
                     int(cwake.get("has_counterevidence") or 0) == 1
                     and int(cwake.get("counterevidence_escalated_to_run") or 0) == 0
                     and cwake.get("report_ref")
-                    and cwake["report_ref"] not in cited_set
+                    and not (has_counterevidence and cwake["report_ref"] in cited_set)
                 ):
                     cmid = cwake["child_module_instance_id"]
                     cmod = conn.execute(
@@ -1157,10 +1159,11 @@ def project_counterevidence(bundle, *, report_ref=None, scope=None, visible_refs
         if not isinstance(finding, dict) or finding.get("kind") != "counterevidence":
             continue
         raw_refs = [r for r in (finding.get("source_refs") or ()) if isinstance(r, str) and r]
-        text = ("A named measurement was flagged for review." if finding.get("metric_refs")
-                else _excerpt(finding.get("text") or ""))
-        if pending_endpoints and finding.get("evidence_status") == "UNVERIFIED":
-            text = "A qualitative note flags this source for review."
+        raw_text = _excerpt(finding.get("text") or "", limit=400).strip()
+        text = raw_text or (
+            "A named measurement was flagged for review." if finding.get("metric_refs")
+            else "Counterevidence flagged for review."
+        )
         entry = {"text": text, "source_refs": list(raw_refs)}
         if "evidence_status" in finding:
             entry["evidence_status"] = finding["evidence_status"]
@@ -1618,6 +1621,8 @@ def substantive_counterevidence(conn, run_id, *, scope="run", goal_version=None,
         else:
             bucket = merged[dedup_key]
             bucket["source_refs"] = list(dict.fromkeys([*bucket["source_refs"], *source_refs]))
+            if affected_object and not bucket.get("affected_object"):
+                bucket["affected_object"] = affected_object
             existing_ids = {
                 (s.get("origin_kind"), s.get("actor_id"), s.get("flag_ref"), s.get("report_ref"))
                 for s in bucket["independent_sources"]
@@ -1652,7 +1657,9 @@ def substantive_counterevidence(conn, run_id, *, scope="run", goal_version=None,
         srefs = [r for r in (p.get("source_refs") or ()) if isinstance(r, str) and r]
         if not summary or not srefs:
             continue
-        fp = p.get("fingerprint") or ids.sha256_of_obj([sorted(srefs), " ".join(summary.split()).lower()])
+        sshas = p.get("source_shas") if isinstance(p.get("source_shas"), dict) else {}
+        key_shas = sorted(sshas.get(r, r) for r in srefs)
+        fp = ids.sha256_of_obj([key_shas, " ".join(summary.split()).lower()])
         _add_item(
             fp,
             summary=summary,
@@ -1669,10 +1676,31 @@ def substantive_counterevidence(conn, run_id, *, scope="run", goal_version=None,
             event_id=row["event_id"],
         )
 
-    # 2. Published module report counterevidence visible to this scope
+    # 2. Published module report counterevidence visible to this scope (including direct L2 child
+    #    counterevidence on Run scope so an intermediate L1 writing only "已阅" can never erase it).
     assets = ArtifactService(conn)
     if scope == "run":
-        report_rows = _released_rows(conn, run_id, through_cursor)
+        report_rows = list(_released_rows(conn, run_id, through_cursor))
+        seen_rrefs = {r["report_ref"] for r in report_rows}
+        c_sql = (
+            "SELECT r.module_instance_id, r.report_ref, r.receipt_json "
+            "FROM p0_module_child_wakes w "
+            "JOIN v62_module_reports r ON r.run_id=w.run_id AND r.report_ref=w.report_ref "
+            "JOIN v62_modules m ON m.run_id=r.run_id AND m.module_instance_id=r.module_instance_id "
+            "WHERE w.run_id=? AND w.has_counterevidence=1"
+        )
+        c_params = [run_id]
+        if goal_version is not None:
+            c_sql += " AND m.goal_version=?"
+            c_params.append(int(goal_version))
+        if through_cursor is not None:
+            c_sql += " AND w.event_id<=?"
+            c_params.append(int(through_cursor))
+        c_sql += " ORDER BY w.event_id"
+        for crow in conn.execute(c_sql, c_params).fetchall():
+            if crow["report_ref"] not in seen_rrefs:
+                seen_rrefs.add(crow["report_ref"])
+                report_rows.append(crow)
     else:
         mid = module_hierarchy.module_instance_from_scope(scope)
         report_rows = []
@@ -1711,7 +1739,7 @@ def substantive_counterevidence(conn, run_id, *, scope="run", goal_version=None,
             if not text or not frefs:
                 continue
             key_shas = sorted(sha_map.get(r, r) for r in frefs)
-            fp = ids.sha256_of_obj([key_shas, "", " ".join(text.split()).lower()])
+            fp = ids.sha256_of_obj([key_shas, " ".join(text.split()).lower()])
             _add_item(
                 fp,
                 summary=text,

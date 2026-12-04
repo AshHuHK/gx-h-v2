@@ -270,6 +270,12 @@ def export(conn, rid, directory, invocation):
     )
     if enzyme_summary is not None:
         result["enzyme_formal_summary"] = enzyme_summary
+    from . import v62_reports
+    sub_ce = v62_reports.substantive_counterevidence(
+        conn, rid, scope="run", goal_version=close["goal_version"], through_cursor=close["closed_event"]
+    )
+    if sub_ce:
+        result["substantive_counterevidence"] = sub_ce
     from . import evidence_audit_closeout, upgrade_flags
     if upgrade_flags.evidence_table_and_async_audit(conn, rid):
         ev_table = evidence_audit_closeout.build_evidence_table(

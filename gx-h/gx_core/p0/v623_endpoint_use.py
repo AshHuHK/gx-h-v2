@@ -256,13 +256,14 @@ def _entry_tokens(entry):
         "sample", "sample_id", "object", "object_id", "subject",
         "candidate_id", "design_id", "member_id", "specimen",
         "record_id", "entry", "compound_id", "compound", "material",
-        "id", "name", "label", "variant",
+        "id", "name", "label", "variant", "variant_id",
     ):
         raw = entry.get(key)
         if not isinstance(raw, str) or not raw.strip():
             continue
         allow_single = key in ("sample", "sample_id", "object", "object_id", "subject",
-                               "candidate", "candidate_id", "specimen", "name", "label", "id")
+                               "candidate", "candidate_id", "specimen", "name", "label", "id",
+                               "variant", "variant_id")
         tok = _normalize_subject_token(raw, allow_single_ascii=allow_single)
         if tok and tok not in seen:
             seen.add(tok)
@@ -428,7 +429,8 @@ def _extract_subject_index(conn, run_id, metric_details, by_source, *, extra_art
                     if not isinstance(raw_val, str) or not raw_val.strip():
                         continue
                     allow_single = key in ("sample", "sample_id", "object", "object_id", "subject",
-                                           "candidate", "candidate_id", "specimen", "name", "label")
+                                           "candidate", "candidate_id", "specimen", "name", "label",
+                                           "variant", "variant_id")
                     tok = _normalize_subject_token(raw_val, allow_single_ascii=allow_single)
                     if tok:
                         raw_pairs.append((tok, raw_val.strip()))
@@ -583,8 +585,290 @@ def _selected_display_tokens(selected, metric_details):
     return selected_displays
 
 
+_OBJECT_SCOPE_KEYS = frozenset({
+    "sample", "sample_id", "object", "object_id", "subject",
+    "candidate", "candidate_id", "sequence", "binder_sequence",
+    "specimen", "member_id", "variant", "variant_id", "design_id",
+    "entry", "record_id", "compound", "compound_id", "material",
+    "name", "label",
+})
+
+_CONDITION_KEYS = (
+    "stage", "measurement_stage", "target_stage",
+    "substrate_id", "substrate", "substrate_name",
+    "temperature_c", "temperature", "ph",
+    "duration_minutes", "timepoint_minutes", "timepoint",
+    "condition_key", "assay", "endpoint", "target_endpoint",
+    "buffer", "concentration", "mask", "chain", "block_index",
+    "model_preset", "msa_mode", "num_recycles", "seed",
+)
+
+_MODEL_CAPABILITY_PREFIXES = (
+    "enzyme-dltkcat", "enzyme-catapro", "enzyme-catpred",
+    "enzyme-mpnn-epistasis", "enzyme-thermompnn", "enzyme-sa-mpnn",
+    "dltkcat", "catapro", "catpred", "thermompnn",
+    "boltz", "protenix", "rfpeptides", "rfdiffusion", "alphafold",
+    "esmfold", "chai", "ligandmpnn", "proteinmpnn", "openfold",
+)
+
+
+def _normalize_source_type(raw):
+    if not isinstance(raw, str) or not raw.strip():
+        return None
+    low = raw.strip().lower()
+    if low in ("model_prediction", "prediction", "predicted", "model", "in_silico"):
+        return "model_prediction"
+    if low in ("experimental_measurement", "observed", "experimental", "experimental_observation", "wet_lab", "measured", "instrument_measurement"):
+        return "experimental_measurement"
+    if low in ("derived_analysis", "analysis", "derived_transform"):
+        return "derived_analysis"
+    if low in ("literature_extraction", "literature"):
+        return "literature_extraction"
+    if low == "unclassified":
+        return "unclassified"
+    return None
+
+
+def _resolve_pointer_container(doc, pointer):
+    """Return the enclosing dict/row referenced by a JSON pointer (read-only, no recomputation)."""
+    if not isinstance(doc, (dict, list)) or not isinstance(pointer, str) or not pointer.startswith("/"):
+        return None
+    parts = [p.replace("~1", "/").replace("~0", "~") for p in pointer.lstrip("/").split("/") if p != ""]
+    if not parts:
+        return doc if isinstance(doc, dict) else None
+    cur = doc
+    last_dict = doc if isinstance(doc, dict) else None
+    for part in parts[:-1]:
+        if isinstance(cur, dict) and part in cur:
+            cur = cur[part]
+        elif isinstance(cur, list) and part.isdigit() and 0 <= int(part) < len(cur):
+            cur = cur[int(part)]
+        else:
+            break
+        if isinstance(cur, dict):
+            last_dict = cur
+    return last_dict
+
+
+def _resolve_reading_provenance(conn, run_id, detail, src, *, manifest_cache, artifact_cache, doc_cache):
+    """Derive multidimensional provenance (source_type, scale, conditions, operands, capability) read-only."""
+    from ..artifacts import ArtifactService
+    from . import manifest as p0_manifest
+
+    art_ref = detail.get("artifact_ref") or src or ""
+    job_id = detail.get("job_id")
+    output_name = detail.get("output_name")
+    metric_id = detail.get("metric_id") or detail.get("observable") or ""
+
+    if art_ref and art_ref not in artifact_cache:
+        row = conn.execute(
+            "SELECT artifact_ref, origin, kind, job_id, media_type, provenance_json FROM artifacts WHERE artifact_ref=? AND (run_id=? OR run_id IS NULL)",
+            (art_ref, run_id),
+        ).fetchone()
+        artifact_cache[art_ref] = dict(row) if row else {}
+    art_meta = artifact_cache.get(art_ref) or {}
+    if not job_id and art_meta.get("job_id"):
+        job_id = art_meta["job_id"]
+
+    job_record = None
+    if job_id:
+        if job_id not in manifest_cache:
+            manifest_cache[job_id] = p0_manifest.read_manifest(conn, job_id, missing_ok=True)
+        job_record = manifest_cache[job_id]
+
+    art_doc = None
+    if art_ref:
+        if art_ref not in doc_cache:
+            loaded = None
+            try:
+                if (art_meta.get("media_type") or "").startswith("application/json") or (art_meta.get("kind") or "").endswith("json") or art_meta:
+                    loaded = ArtifactService(conn).read_json(art_ref)
+            except Exception:
+                loaded = None
+            doc_cache[art_ref] = loaded if isinstance(loaded, dict) else None
+        art_doc = doc_cache[art_ref]
+
+    selectors = detail.get("selectors") if isinstance(detail.get("selectors"), dict) else {}
+    primary_ptr = (
+        selectors.get("pointer")
+        or selectors.get("json_pointer")
+        or next((v for v in selectors.values() if isinstance(v, str) and v.startswith("/")), None)
+    )
+    row_doc = _resolve_pointer_container(art_doc, primary_ptr) if (art_doc is not None and primary_ptr) else None
+
+    decl = {}
+    metric_spec = {}
+    capability = None
+    adm = (job_record or {}).get("admission") if isinstance(job_record, dict) else None
+    if isinstance(adm, dict):
+        cap_obj = adm.get("capability")
+        if isinstance(cap_obj, dict) and cap_obj.get("id"):
+            capability = f"{cap_obj['id']}@{cap_obj.get('version', '')}".rstrip("@")
+        for d in adm.get("output_declarations") or ():
+            if isinstance(d, dict) and (d.get("name") == output_name or (not output_name and len(adm.get("output_declarations") or ()) == 1)):
+                decl = d
+                break
+        mspecs = decl.get("metric_specs")
+        if isinstance(mspecs, dict) and metric_id in mspecs and isinstance(mspecs[metric_id], dict):
+            metric_spec = mspecs[metric_id]
+    if not capability and isinstance(detail.get("method"), dict) and detail["method"].get("id"):
+        m_obj = detail["method"]
+        capability = f"{m_obj['id']}@{m_obj.get('version', '')}".rstrip("@")
+
+    # 1) Authoritative source_type: strictly separates model_prediction vs experimental_measurement vs derived_analysis.
+    source_type = (
+        _normalize_source_type(detail.get("source_type"))
+        or _normalize_source_type(detail.get("nature"))
+        or (_normalize_source_type(detail.get("scope", {}).get("source_type")) if isinstance(detail.get("scope"), dict) else None)
+        or (_normalize_source_type(row_doc.get("source_type")) if isinstance(row_doc, dict) else None)
+    )
+    if source_type is None:
+        decl_nature = decl.get("nature")
+        if decl_nature == "model_prediction":
+            source_type = "model_prediction"
+        elif decl_nature == "observed":
+            source_type = "experimental_measurement"
+        elif decl_nature == "analysis":
+            ptr_low = str(primary_ptr or "").lower()
+            mid_low = str(metric_id or "").lower()
+            if any(tok in ptr_low for tok in ("/activity_models", "/coupled_stability", "/formal_model", "/model_pred")) or mid_low.startswith(("predicted_", "model_")):
+                source_type = "model_prediction"
+            elif any(tok in ptr_low for tok in ("/experimental", "/observed", "/measurements")) or mid_low in ("n_observed_variants", "n_target_observed_variants") or mid_low.startswith(("observed_", "measured_", "experimental_")):
+                source_type = "experimental_measurement"
+            else:
+                source_type = "derived_analysis"
+    if source_type is None:
+        origin = art_meta.get("origin")
+        kind = str(art_meta.get("kind") or "").lower()
+        if kind in ("v62_source_extraction", "v62_evidence_review"):
+            source_type = "literature_extraction"
+        elif kind in ("instrument_measurement", "experimental_observation", "experimental_data", "assay_result", "wet_lab_measurement"):
+            source_type = "experimental_measurement"
+        elif origin == "INGEST" and art_ref:
+            obs_row = conn.execute(
+                "SELECT payload_json FROM events WHERE run_id=? AND kind='v6.observation.added' "
+                "AND json_extract(payload_json,'$.artifact_ref')=? ORDER BY event_id DESC LIMIT 1",
+                (run_id, art_ref),
+            ).fetchone()
+            if obs_row:
+                obs_payload = json.loads(obs_row["payload_json"] or "{}")
+                acq = obs_payload.get("acquisition") if isinstance(obs_payload.get("acquisition"), dict) else {}
+                source_type = "derived_analysis" if acq.get("derived_from") else "experimental_measurement"
+        if source_type is None and kind in ("enzyme_activity_scores", "enzyme_stability_scores", "enzyme_mpnn_epistasis", "model_prediction"):
+            source_type = "model_prediction"
+        if source_type is None and kind == "derived_transform":
+            source_type = "derived_analysis"
+        if source_type is None and isinstance(art_doc, dict):
+            source_type = _normalize_source_type(art_doc.get("source_type") or art_doc.get("nature"))
+        if source_type is None and capability:
+            cap_base = capability.split("@", 1)[0].lower()
+            if cap_base.startswith(_MODEL_CAPABILITY_PREFIXES):
+                source_type = "model_prediction"
+        if source_type is None:
+            source_type = "unclassified"
+
+    # 2) Dimensional scale & display precision (no recomputation).
+    scale = {}
+    unit = detail.get("unit")
+    if unit is not None:
+        scale["unit"] = unit
+    src_unit = detail.get("source_unit") or metric_spec.get("source_unit")
+    if src_unit:
+        scale["source_unit"] = src_unit
+    scale_factor = detail.get("scale") if "scale" in detail and not isinstance(detail.get("scale"), dict) else metric_spec.get("scale")
+    if scale_factor is not None:
+        scale["scale_factor"] = scale_factor
+    places = detail.get("places") if detail.get("places") is not None else metric_spec.get("places")
+    if places is not None:
+        scale["places"] = places
+    op_name = detail.get("op") or metric_spec.get("op")
+    if op_name:
+        scale["op"] = op_name
+    scale_label = None
+    if isinstance(detail.get("scale"), dict) and detail["scale"].get("label"):
+        scale_label = detail["scale"]["label"]
+    elif isinstance(detail.get("scale_label"), str) and detail["scale_label"].strip():
+        scale_label = detail["scale_label"].strip()
+    elif isinstance(row_doc, dict) and isinstance(row_doc.get("scale"), str) and row_doc["scale"].strip():
+        scale_label = row_doc["scale"].strip()
+    if scale_label:
+        scale["label"] = scale_label
+
+    # 3) Experimental / run conditions (only recorded metadata, never fabricated).
+    conditions = {}
+    if isinstance(detail.get("conditions"), dict):
+        for k, v in detail["conditions"].items():
+            if v is not None and v != "":
+                conditions[str(k)] = v
+    if isinstance(detail.get("scope"), dict):
+        for k, v in detail["scope"].items():
+            if k in _OBJECT_SCOPE_KEYS or k == "source_type" or v is None or v == "":
+                continue
+            conditions.setdefault(str(k), v)
+    if isinstance(row_doc, dict):
+        for k in _CONDITION_KEYS:
+            if k in row_doc and row_doc[k] is not None and row_doc[k] != "":
+                conditions.setdefault(k, row_doc[k])
+        if isinstance(row_doc.get("conditions"), dict):
+            for k, v in row_doc["conditions"].items():
+                if v is not None and v != "":
+                    conditions.setdefault(str(k), v)
+    if isinstance(art_doc, dict):
+        for k in _CONDITION_KEYS:
+            if k in art_doc and art_doc[k] is not None and art_doc[k] != "":
+                conditions.setdefault(k, art_doc[k])
+        if isinstance(art_doc.get("conditions"), dict):
+            for k, v in art_doc["conditions"].items():
+                if v is not None and v != "":
+                    conditions.setdefault(str(k), v)
+    if isinstance(adm, dict) and isinstance(adm.get("parameters"), dict):
+        for k in _CONDITION_KEYS:
+            v = adm["parameters"].get(k)
+            if v is not None and v != "" and isinstance(v, (str, int, float, bool)):
+                conditions.setdefault(k, v)
+
+    # 4) Operands (reuse plugin-derived operands & selectors; never fabricate multi-operands or recompute).
+    operands = None
+    if "numerator" in detail and "denominator" in detail:
+        operands = {
+            "op": op_name or "ratio/1",
+            "numerator": detail["numerator"],
+            "denominator": detail["denominator"],
+            **({"selectors": dict(selectors)} if selectors else {}),
+        }
+    elif "left" in detail and "right" in detail:
+        operands = {
+            "op": op_name or "difference/1",
+            "left": detail["left"],
+            "right": detail["right"],
+            **({"selectors": dict(selectors)} if selectors else {}),
+        }
+    elif isinstance(detail.get("operands"), dict) and detail["operands"]:
+        operands = dict(detail["operands"])
+    elif isinstance(detail.get("denominators"), dict) and detail["denominators"]:
+        operands = dict(detail["denominators"])
+    elif isinstance(row_doc, dict) and isinstance(row_doc.get("operands"), dict) and row_doc["operands"]:
+        operands = dict(row_doc["operands"])
+    elif isinstance(row_doc, dict) and {"wt", "a", "b", "ab"} <= set(row_doc.keys()):
+        operands = {k: row_doc[k] for k in ("wt", "a", "b", "ab", "delta_a", "delta_b", "delta_ab", "epsilon") if k in row_doc}
+    elif selectors:
+        operands = {"selectors": dict(selectors), **({"op": op_name} if op_name else {})}
+
+    return {
+        "source_type": source_type,
+        "scale": scale,
+        "conditions": conditions,
+        "operands": operands,
+        "capability": capability,
+    }
+
+
 def build_formal_readings(conn, run_id, selected, metric_details, inventory):
-    """Build structured formal readings strictly from concrete selected, delivered metric rows."""
+    """Build structured formal readings strictly from concrete selected, delivered metric rows.
+
+    Preserves multidimensional provenance (`source_type`, `scale`, `conditions`, `operands`, `capability`)
+    directly from verified metric metadata and sealed outputs without recomputing or fabricating operands.
+    """
     if not selected:
         return []
     by_source, aliases = inventory
@@ -595,6 +879,7 @@ def build_formal_readings(conn, run_id, selected, metric_details, inventory):
     metric_to_objs, _, _, _, obj_labels, metric_obj_label = _extract_subject_index(
         conn, run_id, metric_details, by_source
     )
+    manifest_cache, artifact_cache, doc_cache = {}, {}, {}
     readings = []
     for mref, proof in selected.items():
         detail = (metric_details or {}).get(mref) or {}
@@ -605,6 +890,15 @@ def build_formal_readings(conn, run_id, selected, metric_details, inventory):
         objs = metric_to_objs.get(mref, frozenset())
         obj_key = next(iter(objs)) if len(objs) == 1 else None
         obj_label = metric_obj_label.get(mref) or (obj_labels.get(obj_key) if obj_key else None)
+        prov = _resolve_reading_provenance(
+            conn,
+            run_id,
+            detail,
+            src,
+            manifest_cache=manifest_cache,
+            artifact_cache=artifact_cache,
+            doc_cache=doc_cache,
+        )
         readings.append({
             "metric_ref": mref,
             "source_ref": src,
@@ -615,6 +909,11 @@ def build_formal_readings(conn, run_id, selected, metric_details, inventory):
             "value": detail.get("value"),
             "display": detail.get("display"),
             "unit": detail.get("unit"),
+            "source_type": prov["source_type"],
+            "scale": prov["scale"],
+            "conditions": prov["conditions"],
+            "operands": prov["operands"],
+            **({"capability": prov["capability"]} if prov["capability"] else {}),
             "output_name": detail.get("output_name"),
             "delivery_event_id": proof.get("event_id"),
         })
@@ -748,20 +1047,26 @@ def _extract_explicit_clause_subject(prefix_text):
 
 
 def verify_cross_candidate_attribution(conn, run_id, decision, selected, metric_details, inventory):
-    """Reject explicit misbinding of object A's row to object B with concrete mismatch details,
-    while permitting free prose comparisons, hypotheses, plans, and exploratory recommendations."""
+    """Validate optional explicit structured `formal_bindings` / `metric_bindings` without intercepting free text.
+
+    Track 2.1: Closeout NEVER runs clause-splitting or keyword heuristics over free-text `rationale` / `reason`.
+    Leads may freely write hypotheses, disagreements, comparisons, and next-round quantitative targets at closeout;
+    formal quantitative tables are derived strictly from concrete selected, delivered metric rows.
+    """
     if not selected or decision.get("stop_reason") in INCOMPLETE_STOPS:
         return
     if not any(op.get("op") == "close_run" for op in decision.get("ops", ())):
         return
+    has_structured = any(isinstance(decision.get(f), list) and decision.get(f) for f in ("formal_bindings", "metric_bindings"))
+    if not has_structured:
+        return
     by_source, aliases = inventory
-    metric_to_objs, source_to_objs, token_to_obj, all_objs, obj_labels, metric_obj_label = _extract_subject_index(
+    metric_to_objs, source_to_objs, token_to_obj, _, obj_labels, _ = _extract_subject_index(
         conn, run_id, metric_details, by_source, extra_artifact_refs=decision.get("evidence_refs", ())
     )
     selected_objs = set().union(*(metric_to_objs.get(ref, ()) for ref in selected))
     if not selected_objs:
         return
-    selected_displays = _selected_display_tokens(selected, metric_details)
 
     def _row_summary(mref, citation=None):
         det = (metric_details or {}).get(mref) or {}
@@ -789,8 +1094,8 @@ def verify_cross_candidate_attribution(conn, run_id, decision, selected, metric_
                 f"Selected delivered metric(s) belong to {sel_names}, not {claim_names or ['unspecified']}."
             )
         raise SchemaInvalid(
-            "A direct quantitative conclusion for an object or specimen must bind a delivered metric "
-            f"row belonging to that same object. {detail_msg}",
+            "A structured formal binding must reference a delivered metric row belonging to that same object. "
+            f"{detail_msg}",
             details={
                 "reason": "cross_candidate_metric_mismatch",
                 "field": "metric_refs",
@@ -800,7 +1105,7 @@ def verify_cross_candidate_attribution(conn, run_id, decision, selected, metric_
             },
         )
 
-    # 0) Optional explicit structured formal_bindings / metric_bindings if supplied on the decision.
+    # Optional explicit structured formal_bindings / metric_bindings if supplied on the decision.
     for binding_field in ("formal_bindings", "metric_bindings"):
         bindings = decision.get(binding_field)
         if not isinstance(bindings, list):
@@ -826,99 +1131,6 @@ def verify_cross_candidate_attribution(conn, run_id, decision, selected, metric_
                 info = _row_summary(resolved_ref or cit, citation=cit)
                 info["claimed_objects"] = [target_raw.strip()]
                 _reject([info], claimed_objs=[target_obj])
-
-    texts = []
-    for raw in (
-        decision.get("rationale"),
-        *(op.get("reason") for op in decision.get("ops", ()) if op.get("op") == "close_run"),
-    ):
-        if isinstance(raw, str) and raw.strip() and raw.strip() not in texts:
-            texts.append(raw.strip())
-    if not texts:
-        return
-
-    any_quant = False
-    all_quant_objs = set()
-    for text in texts:
-        for clause in _CLAUSE_SPLIT_RE.split(text):
-            clause = clause.strip()
-            if not clause:
-                continue
-            clause_objs = _mentioned_objects(clause, token_to_obj)
-            # 1) Explicit {{metric:<src>:<metric_id>}} attached to a different object in the same clause.
-            for m in _METRIC_PLACEHOLDER_RE.finditer(clause):
-                src = m.group(1).strip()
-                mid = m.group(2).strip()
-                ref_objs, mref, _ = _resolve_citation_row_objs(
-                    src, mid, aliases, by_source, metric_details, metric_to_objs, source_to_objs
-                )
-                claimed_here = set(clause_objs)
-                if not claimed_here and ref_objs:
-                    cand_tok = _extract_explicit_clause_subject(clause[:m.start()])
-                    if cand_tok and cand_tok not in ref_objs:
-                        claimed_here.add(cand_tok)
-                if ref_objs and claimed_here and not (claimed_here & ref_objs):
-                    info = _row_summary(mref or f"{src}:{mid}", citation=m.group(0))
-                    info["row_objects"] = sorted(obj_labels.get(o, o) for o in ref_objs)
-                    info["claimed_objects"] = sorted(obj_labels.get(o, o) for o in claimed_here)
-                    _reject([info], claimed_objs=claimed_here)
-            # 2) Explicit source#key or source#metric_id row citation attached to a different object in the same clause
-            #    (strictly resolved per-row so multiple samples in the SAME source are distinguished!).
-            for m in _ROW_CITATION_RE.finditer(clause):
-                src = m.group(1).strip()
-                row_tok = m.group(2).strip()
-                ref_objs, mref, _ = _resolve_citation_row_objs(
-                    src, row_tok, aliases, by_source, metric_details, metric_to_objs, source_to_objs
-                )
-                claimed_here = set(clause_objs)
-                if not claimed_here and ref_objs:
-                    cand_tok = _extract_explicit_clause_subject(clause[:m.start()])
-                    if cand_tok and cand_tok not in ref_objs:
-                        claimed_here.add(cand_tok)
-                if ref_objs and claimed_here and not (claimed_here & ref_objs):
-                    info = _row_summary(mref or m.group(0), citation=m.group(0))
-                    info["row_objects"] = sorted(obj_labels.get(o, o) for o in ref_objs)
-                    info["claimed_objects"] = sorted(obj_labels.get(o, o) for o in claimed_here)
-                    _reject([info], claimed_objs=claimed_here)
-            # 3) Prospective/plan/target/hypothesis/exploratory clauses are free prose and never trigger rejection.
-            if _is_prospective_clause(clause):
-                continue
-            if _clause_has_quantitative_claim(clause, selected_displays):
-                any_quant = True
-                if clause_objs:
-                    all_quant_objs.update(clause_objs)
-                    # Reject when a clause attributes a measured reading solely to an unbacked object
-                    # AND there are no backed objects in the closing decision or this clause directly borrows
-                    # a selected display value for an unbacked object alone.
-                    if not (clause_objs & selected_objs) and len(all_objs) >= 2:
-                        # If the decision as a whole does NOT back any claimed object, or this standalone
-                        # measured clause directly copies a selected reading onto an unbacked object, reject
-                        # with concrete mismatch details; shared prose like "甲乙均为 1.36" is handled by
-                        # audit_formal_reading_endorsement so B never enters formal results or summary endorsement.
-                        borrows_selected_val = any(disp in clause for disp in selected_displays if len(disp) >= 3)
-                        if borrows_selected_val:
-                            mismatches = []
-                            for sref in selected:
-                                info = _row_summary(sref)
-                                info["claimed_objects"] = sorted(obj_labels.get(o, o) for o in clause_objs)
-                                mismatches.append(info)
-                            _reject(mismatches, claimed_objs=clause_objs)
-    if any_quant and len(all_objs) >= 2:
-        if all_quant_objs and not (all_quant_objs & selected_objs):
-            mismatches = []
-            for sref in selected:
-                info = _row_summary(sref)
-                info["claimed_objects"] = sorted(obj_labels.get(o, o) for o in all_quant_objs)
-                mismatches.append(info)
-            _reject(mismatches, claimed_objs=all_quant_objs)
-        all_mentioned = _mentioned_objects("\n".join(texts), token_to_obj)
-        if all_mentioned and not (all_mentioned & selected_objs):
-            mismatches = []
-            for sref in selected:
-                info = _row_summary(sref)
-                info["claimed_objects"] = sorted(obj_labels.get(o, o) for o in all_mentioned)
-                mismatches.append(info)
-            _reject(mismatches, claimed_objs=all_mentioned)
 
 
 def audit_formal_reading_endorsement(

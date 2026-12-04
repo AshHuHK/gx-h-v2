@@ -2431,11 +2431,21 @@ def render_evidence_table_markdown(evidence_table: Mapping[str, Any], *, zh: boo
                 f"| {r.get('candidate', '')} | {dim_tool} | {r.get('metric_id', '')} | {val_txt} | {ref_pose} | {rule} | **{r.get('status', '')}** | {src} |"
             )
         lines.append("")
-    digest = str(evidence_table.get("evidence_table_digest") or "")[:16]
-    lines.append(
-        (f"证据表摘要：`{digest}` · EC4 独立物理/可开发性不可覆盖跨模型姿态 RMSD 未达标。"
-         if zh else f"Evidence table digest: `{digest}` · EC4 independent physics/developability never overrides an unmet pose RMSD gate.")
+    has_mol = bool(
+        mol_adjs
+        or (evidence_table.get("summary_facts") or {}).get("has_molecular_promotion_criteria")
     )
+    digest = str(evidence_table.get("evidence_table_digest") or "")[:16]
+    if has_mol:
+        lines.append(
+            (f"证据表摘要：`{digest}` · EC4 独立物理/可开发性不可覆盖跨模型姿态 RMSD 未达标。"
+             if zh else f"Evidence table digest: `{digest}` · EC4 independent physics/developability never overrides an unmet pose RMSD gate.")
+        )
+    else:
+        lines.append(
+            (f"证据表摘要：`{digest}`。"
+             if zh else f"Evidence table digest: `{digest}`.")
+        )
     lines.append("")
     return "\n".join(lines)
 

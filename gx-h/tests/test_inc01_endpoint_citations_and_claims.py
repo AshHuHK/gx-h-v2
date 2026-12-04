@@ -122,12 +122,22 @@ class TestInc01EndpointCitationsAndClaims(unittest.TestCase):
             inventory = ({art_a: {m_a}, art_b: {m_b}}, {f"{art_a}#{'1'*12}": m_a, f"{art_b}#{'2'*12}": m_b})
             selected_a = {m_a: {"source_ref": art_a}}
 
-            # 1) Borrowing Candidate A's reading to assert Candidate B's RMSD -> BLOCKED!
-            dec_borrow = {
-                "rationale": "Candidate LEDGWVDLETGKE achieves RMSD 1.366 angstrom in Protenix cofold.",
+            # 1) Track 2.1: Free-text rationale/reason is NEVER blocked by clause heuristics;
+            #    explicit structured formal_bindings misbinding Candidate A's row to Candidate B IS blocked!
+            dec_free = {
+                "rationale": "Candidate LEDGWVDLETGKE hypothesis target is RMSD 1.366 angstrom; disagreement noted.",
                 "evidence_refs": [art_a],
                 "metric_refs": [m_a],
-                "ops": [{"op": "close_run", "reason": "LEDGWVDLETGKE RMSD is 1.366 angstrom.", "claim_refs": [], "unresolved": []}],
+                "ops": [{"op": "close_run", "reason": "LEDGWVDLETGKE target RMSD is 1.366 angstrom.", "claim_refs": [], "unresolved": []}],
+            }
+            v623_endpoint_use.verify_cross_candidate_attribution(conn, rid, dec_free, selected_a, metric_details, inventory)
+
+            dec_borrow = {
+                "rationale": "Structured binding mismatch test.",
+                "evidence_refs": [art_a],
+                "metric_refs": [m_a],
+                "formal_bindings": [{"object": "LEDGWVDLETGKE", "cite": f"{art_a}#{'1'*12}"}],
+                "ops": [{"op": "close_run", "reason": "Close.", "claim_refs": [], "unresolved": []}],
             }
             with self.assertRaises(SchemaInvalid) as exc:
                 v623_endpoint_use.verify_cross_candidate_attribution(conn, rid, dec_borrow, selected_a, metric_details, inventory)

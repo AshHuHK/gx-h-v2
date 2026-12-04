@@ -112,6 +112,11 @@ def _summarize_review_artifact(ref: str, sha256: str, doc: Mapping[str, Any]) ->
         for c in (doc.get("cohorts") or ())
         if isinstance(c, dict) and "endpoint" in c and "n_paired" in c
     }
+    conditions = {
+        k: doc[k]
+        for k in ("substrate_id", "temperature_c", "ph", "duration_minutes")
+        if doc.get(k) is not None
+    }
     return {
         "artifact_ref": ref,
         "sha256": sha256,
@@ -121,6 +126,11 @@ def _summarize_review_artifact(ref: str, sha256: str, doc: Mapping[str, Any]) ->
         "temperature_c": doc.get("temperature_c"),
         "ph": doc.get("ph"),
         "duration_minutes": doc.get("duration_minutes"),
+        "conditions": conditions,
+        "source_type_distinction": {
+            "formal_model_counts": "model_prediction",
+            "paired_observations": "experimental_measurement",
+        },
         "n_variants": n_variants,
         "n_concordant_favorable": n_fav,
         "concordant_favorable_ids": fav_ids,
@@ -135,6 +145,87 @@ def _summarize_review_artifact(ref: str, sha256: str, doc: Mapping[str, Any]) ->
         "prospective_holdout_evaluation": doc.get("prospective_holdout_evaluation"),
         "training_overlap_by_method": doc.get("training_overlap_by_method"),
         "exploratory_analyses": exploratory,
+    }
+
+
+def _summarize_epistasis_artifact(ref: str, sha256: str, doc: Mapping[str, Any]) -> dict[str, Any]:
+    """Project plugin-derived {WT, A, B, AB} epistasis review without recomputation, keeping model vs experimental distinct."""
+    conditions = {
+        k: doc[k]
+        for k in ("substrate_id", "temperature_c", "ph", "duration_minutes", "target_stage")
+        if doc.get(k) is not None
+    }
+    quads = []
+    for q in doc.get("epistasis_quads") or ():
+        if not isinstance(q, dict):
+            continue
+        objects = [q.get("wt_id") or "WT", q.get("single_a_id"), q.get("single_b_id"), q.get("combined_id")]
+        model_entries = []
+        for mname, mval in (q.get("coupled_stability_epistasis") or {}).items():
+            if isinstance(mval, dict):
+                model_entries.append({
+                    "source_type": "model_prediction",
+                    "method": mname,
+                    "metric": "coupled_stability_epistasis",
+                    "scale": mval.get("unit"),
+                    "epsilon": mval.get("epsilon"),
+                    "beats_best_single": mval.get("beats_best_single"),
+                    "epistasis_class": mval.get("epistasis_class"),
+                    "operands": {k: mval[k] for k in ("wt", "a", "b", "ab") if k in mval},
+                })
+        for mname, ep_map in (q.get("activity_models_epistasis") or {}).items():
+            if not isinstance(ep_map, dict):
+                continue
+            for ep_name, ep_val in ep_map.items():
+                if isinstance(ep_val, dict):
+                    model_entries.append({
+                        "source_type": "model_prediction",
+                        "method": mname,
+                        "metric": ep_name,
+                        "scale": ep_val.get("unit"),
+                        "epsilon": ep_val.get("epsilon"),
+                        "beats_best_single": ep_val.get("beats_best_single"),
+                        "epistasis_class": ep_val.get("epistasis_class"),
+                        "operands": {k: ep_val[k] for k in ("wt", "a", "b", "ab") if k in ep_val},
+                    })
+        experimental_entries = []
+        for exp in q.get("experimental_epistasis") or ():
+            if isinstance(exp, dict):
+                experimental_entries.append({
+                    "source_type": "experimental_measurement",
+                    "stage": exp.get("stage"),
+                    "condition_key": exp.get("condition_key"),
+                    "matches_target_stage": bool(exp.get("matches_target_stage")),
+                    "metric": exp.get("endpoint"),
+                    "scale": exp.get("unit"),
+                    "epsilon": exp.get("epsilon"),
+                    "beats_best_single": exp.get("beats_best_single"),
+                    "epistasis_class": exp.get("epistasis_class"),
+                    "operands": {k: exp[k] for k in ("wt", "a", "b", "ab") if k in exp},
+                })
+        quads.append({
+            "group_id": q.get("group_id"),
+            "objects": [o for o in objects if o],
+            "combined_canonical_id": q.get("combined_canonical_id"),
+            "min_pair_distance_angstrom": q.get("min_pair_distance_angstrom"),
+            "model_predictions": model_entries,
+            "experimental_measurements": experimental_entries,
+            "summary": dict(q.get("summary") or {}),
+        })
+    t_eval = doc.get("target_endpoint_evaluation") if isinstance(doc.get("target_endpoint_evaluation"), dict) else {}
+    return {
+        "artifact_ref": ref,
+        "sha256": sha256,
+        "schema": doc.get("schema"),
+        "parent_id": doc.get("parent_id"),
+        "conditions": conditions,
+        "n_variants": int(doc.get("n_variants", 0)),
+        "n_epistasis_quads": int(doc.get("n_epistasis_quads", len(quads))),
+        "n_observed_variants": int(doc.get("n_observed_variants", 0)),
+        "n_target_observed_variants": int(doc.get("n_target_observed_variants", 0)),
+        "target_endpoint_status": str(t_eval.get("status") or "UNASSESSED"),
+        "target_endpoint_reason_code": str(t_eval.get("reason_code") or "time_stage_unverified"),
+        "quads": quads,
     }
 
 
@@ -208,9 +299,9 @@ def build_projection(
     """
     assets = ArtifactService(conn)
 
-    # 1. Declared glycosidase_activity_review job outputs settled at event_id <= through_event
+    # 1. Declared glycosidase_activity_review / enzyme_epistasis_review job outputs settled at event_id <= through_event
     review_rows = conn.execute(
-        """SELECT DISTINCT a.artifact_ref, a.sha256, MIN(e.event_id) AS first_event
+        """SELECT DISTINCT a.artifact_ref, a.sha256, a.kind, MIN(e.event_id) AS first_event
            FROM events e
            JOIN artifacts a ON a.run_id = e.run_id
                             AND a.artifact_ref = COALESCE(
@@ -223,25 +314,26 @@ def build_projection(
              AND e.kind = 'v6.node.settled'
              AND json_extract(e.payload_json, '$.status') IN ('SUCCEEDED', 'REUSED')
              AND a.published = 1
-             AND a.kind = 'glycosidase_activity_review'
+             AND a.kind IN ('glycosidase_activity_review', 'enzyme_epistasis_review')
              AND (a.job_id IS NULL OR j.status = 'SUCCEEDED')
-           GROUP BY a.artifact_ref, a.sha256
+           GROUP BY a.artifact_ref, a.sha256, a.kind
            ORDER BY first_event ASC, a.artifact_ref ASC""",
         (run_id, through_event),
     ).fetchall()
 
     reviews: list[dict[str, Any]] = []
+    epistasis_reviews: list[dict[str, Any]] = []
     for row in review_rows:
         try:
             doc = json.loads(assets.read_bytes(row["artifact_ref"], expected_sha256=row["sha256"]))
         except Exception:
             continue
-        if not isinstance(doc, dict) or doc.get("schema") not in (
-            "gx.glycosidase_activity_review/1",
-            "gx.glycosidase_activity_review/2",
-        ):
+        if not isinstance(doc, dict):
             continue
-        reviews.append(_summarize_review_artifact(row["artifact_ref"], row["sha256"], doc))
+        if doc.get("schema") in ("gx.glycosidase_activity_review/1", "gx.glycosidase_activity_review/2"):
+            reviews.append(_summarize_review_artifact(row["artifact_ref"], row["sha256"], doc))
+        elif doc.get("schema") == "gx.enzyme_epistasis_review/1":
+            epistasis_reviews.append(_summarize_epistasis_artifact(row["artifact_ref"], row["sha256"], doc))
 
     # 2. Anchored enzyme literature extractions/reviews recorded at event_id <= through_event
     ev_rows = conn.execute(
@@ -284,7 +376,7 @@ def build_projection(
             "limitations": doc.get("limitations"),
         })
 
-    if not reviews and not attributions:
+    if not reviews and not epistasis_reviews and not attributions:
         return None
 
     combined_draft = "\n".join(p for p in (draft_reason or "", draft_rationale or "") if p)
@@ -347,11 +439,31 @@ def build_projection(
                 f"{single_cnt} single-enzyme attribution(s)."
             )
 
+    if epistasis_reviews:
+        for erev in epistasis_reviews:
+            cond_parts = [f"{k}={v}" for k, v in (erev.get("conditions") or {}).items()]
+            cond_str = ", ".join(cond_parts)
+            if zh:
+                summary_parts.append(
+                    f"亲本 {erev['parent_id']}（{cond_str}）：{erev['n_epistasis_quads']} 组 {{WT, A, B, AB}} 上位性四元组；"
+                    f"原终点实测 {erev['n_observed_variants']}/{erev['n_variants']}；"
+                    f"目标阶段实测 {erev['n_target_observed_variants']}/{erev['n_variants']}（{erev['target_endpoint_status']}）。"
+                    f"模型预测值与实验测定值按来源类型严格分列。"
+                )
+            else:
+                summary_parts.append(
+                    f"Parent {erev['parent_id']} ({cond_str}): {erev['n_epistasis_quads']} {{WT, A, B, AB}} epistasis quad(s); "
+                    f"observed {erev['n_observed_variants']}/{erev['n_variants']}; "
+                    f"target-stage paired {erev['n_target_observed_variants']}/{erev['n_variants']} ({erev['target_endpoint_status']}). "
+                    f"Model predictions and experimental measurements are strictly separated by source_type."
+                )
+
     body = {
         "schema": "gx.enzyme_formal_summary/1",
         "run_id": run_id,
         "through_event": through_event,
         "reviews": reviews,
+        **({"epistasis_reviews": epistasis_reviews} if epistasis_reviews else {}),
         "literature_attributions": attributions,
         "overclaim_detected": overclaim_detected,
         "overclaim_findings": overclaims,
@@ -396,6 +508,39 @@ def render_markdown(summary: Mapping[str, Any], *, zh: bool = True) -> str:
                     f"({', '.join(exp.get('matching_ids') or ()) or 'none'}) · formal_gate=False · calibrated={exp.get('calibrated')}",
                     "",
                 ])
+
+    epistasis_reviews = list(summary.get("epistasis_reviews") or ())
+    if epistasis_reviews:
+        lines.extend([
+            "### 上位性四元组（模型预测 vs 实验测定分列）" if zh else "### Epistasis Quads (Model Prediction vs Experimental Measurement)",
+            "",
+            "| 四元组对象 | 来源类型 | 方法 / 指标 | ε | 尺度 | 条件 | 操作数 (WT/A/B/AB) | 来源产物 |"
+            if zh else "| Quad Objects | Source Type | Method / Metric | ε | Scale | Conditions | Operands (WT/A/B/AB) | Artifact |",
+            "|---|---|---|---|---|---|---|---|",
+        ])
+        for erev in epistasis_reviews:
+            cond_txt = ", ".join(f"{k}={v}" for k, v in (erev.get("conditions") or {}).items()) or "—"
+            art = erev["artifact_ref"]
+            for q in erev.get("quads") or ():
+                obj_txt = "/".join(str(o) for o in (q.get("objects") or ()))
+                for mp in q.get("model_predictions") or ():
+                    ops = mp.get("operands") or {}
+                    op_txt = "/".join(f"{k}={ops[k]}" for k in ("wt", "a", "b", "ab") if k in ops) or "—"
+                    lines.append(
+                        f"| {obj_txt} | {'模型预测' if zh else 'Model prediction'} | "
+                        f"{mp.get('method')} · {mp.get('metric')} | {mp.get('epsilon')} | "
+                        f"{mp.get('scale') or '—'} | {cond_txt} | {op_txt} | `{art}` |"
+                    )
+                for em in q.get("experimental_measurements") or ():
+                    ops = em.get("operands") or {}
+                    op_txt = "/".join(f"{k}={ops[k]}" for k in ("wt", "a", "b", "ab") if k in ops) or "—"
+                    ec = ", ".join(p for p in (f"stage={em.get('stage')}" if em.get("stage") else "", f"cond={em.get('condition_key')}" if em.get("condition_key") else "", cond_txt) if p and p != "—") or "—"
+                    lines.append(
+                        f"| {obj_txt} | {'实验测定' if zh else 'Experimental measurement'} | "
+                        f"{em.get('metric')} | {em.get('epsilon')} | "
+                        f"{em.get('scale') or '—'} | {ec} | {op_txt} | `{art}` |"
+                    )
+        lines.append("")
 
     attributions = list(summary.get("literature_attributions") or ())
     if attributions:

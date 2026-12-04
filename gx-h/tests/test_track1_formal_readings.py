@@ -153,24 +153,18 @@ class TestTrack1FormalReadings(unittest.TestCase):
         self.assertIn("| 甲 | score | 1.36 au | au |", headline_block)
         self.assertNotIn("| 乙 |", headline_block)
 
-        # 3) Explicit binding of 甲's row to 乙 inside the SAME source -> MUST fail with concrete mismatch details!
+        # 3) Track 2.1: Free-text prose in rationale/reason NEVER blocks close_run, even with explicit
+        #    cross-object text or hypotheses/disagreements; formal readings remain strictly backed by selected rows
+        #    and audit_formal_reading_endorsement isolates any unendorsed object in REPORT.md!
         dec_explicit_row = {
             "rationale": f"乙实测 1.36 ({table_ref}#{'a' * 12})。",
             "evidence_refs": [table_ref],
             "metric_refs": [m_a],
             "ops": [{"op": "close_run", "reason": f"乙得分见 {table_ref}#{'a' * 12}。", "claim_refs": [], "unresolved": []}],
         }
-        with self.assertRaises(SchemaInvalid) as exc_row:
-            v623_endpoint_use.verify_cross_candidate_attribution(conn, rid, dec_explicit_row, selected_a, metric_details, inventory)
-        self.assertEqual(exc_row.exception.details["reason"], "cross_candidate_metric_mismatch")
-        mismatches = exc_row.exception.details["mismatches"]
-        self.assertEqual(len(mismatches), 1)
-        self.assertEqual(mismatches[0]["row_objects"], ["甲"])
-        self.assertEqual(mismatches[0]["claimed_objects"], ["乙"])
-        self.assertEqual(mismatches[0]["metric_id"], "score")
-        self.assertEqual(mismatches[0]["value"], "1.36 au")
+        v623_endpoint_use.verify_cross_candidate_attribution(conn, rid, dec_explicit_row, selected_a, metric_details, inventory)
 
-        # 4) Explicit structured formal_bindings misbinding 甲's row to 乙 -> concrete mismatch!
+        # 4) Explicit structured formal_bindings misbinding 甲's row to 乙 -> STILL raises concrete mismatch!
         dec_struct_bind = {
             "rationale": "甲实测 1.36。",
             "evidence_refs": [table_ref],
@@ -234,8 +228,8 @@ class TestTrack1FormalReadings(unittest.TestCase):
         )
         self.assertFalse(audit_cmp["overclaim_detected"])
 
-        # Decimal value in the same clause must NOT split the subject from the explicit citation,
-        # and Chinese/English noun-prefixed misbindings must be rejected when 乙 has no row in DB.
+        # Track 2.1: Free prose in rationale/reason NEVER blocks close_run; explicit structured
+        # formal_bindings misbinding STILL raises cross_candidate_metric_mismatch.
         cite_a = f"{src_a}#{'c' * 12}"
         dec_ok_decimal = {
             "rationale": f"样本甲的实测结果为 1.36 au（见 {cite_a}）。",
@@ -245,29 +239,26 @@ class TestTrack1FormalReadings(unittest.TestCase):
         }
         v623_endpoint_use.verify_cross_candidate_attribution(conn, rid, dec_ok_decimal, selected_a, metric_details, inventory)
 
-        dec_bad_zh_decimal = {
-            "rationale": f"样本乙的实测结果为 1.36 au（见 {cite_a}）。",
+        dec_free_zh = {
+            "rationale": f"样本乙的假说目标或分歧记录为 1.36 au（对比 {cite_a}）。",
             "evidence_refs": [src_a],
             "metric_refs": [m_a],
-            "ops": [{"op": "close_run", "reason": f"样本乙的实测结果为 1.36 au（见 {cite_a}）。", "claim_refs": [], "unresolved": []}],
+            "ops": [{"op": "close_run", "reason": f"样本乙的对比说明（参考 {cite_a}）。", "claim_refs": [], "unresolved": []}],
         }
-        with self.assertRaises(SchemaInvalid) as exc_zh:
-            v623_endpoint_use.verify_cross_candidate_attribution(conn, rid, dec_bad_zh_decimal, selected_a, metric_details, inventory)
-        self.assertEqual(exc_zh.exception.details["reason"], "cross_candidate_metric_mismatch")
-        self.assertEqual(exc_zh.exception.details["mismatches"][0]["row_objects"], ["甲"])
-        self.assertEqual(exc_zh.exception.details["mismatches"][0]["claimed_objects"], ["乙"])
+        v623_endpoint_use.verify_cross_candidate_attribution(conn, rid, dec_free_zh, selected_a, metric_details, inventory)
 
-        dec_bad_en_decimal = {
-            "rationale": f"Sample B measured 1.36 au (see {cite_a}).",
+        dec_bad_struct_en = {
+            "rationale": f"Sample A measured 1.36 au (see {cite_a}).",
             "evidence_refs": [src_a],
             "metric_refs": [m_a],
-            "ops": [{"op": "close_run", "reason": f"Sample B measured 1.36 au (see {cite_a}).", "claim_refs": [], "unresolved": []}],
+            "formal_bindings": [{"object": "Sample B", "cite": cite_a}],
+            "ops": [{"op": "close_run", "reason": "Close.", "claim_refs": [], "unresolved": []}],
         }
         with self.assertRaises(SchemaInvalid) as exc_en:
-            v623_endpoint_use.verify_cross_candidate_attribution(conn, rid, dec_bad_en_decimal, selected_a, metric_details, inventory)
+            v623_endpoint_use.verify_cross_candidate_attribution(conn, rid, dec_bad_struct_en, selected_a, metric_details, inventory)
         self.assertEqual(exc_en.exception.details["reason"], "cross_candidate_metric_mismatch")
         self.assertEqual(exc_en.exception.details["mismatches"][0]["row_objects"], ["甲"])
-        self.assertEqual(exc_en.exception.details["mismatches"][0]["claimed_objects"], ["B"])
+        self.assertEqual(exc_en.exception.details["mismatches"][0]["claimed_objects"], ["Sample B"])
 
     def test_process_material_reuses_read_receipt_without_row_retyping_while_unread_stays_blocked(self):
         from unittest.mock import patch
@@ -401,12 +392,23 @@ class TestTrack1FormalReadings(unittest.TestCase):
         )
         self.assertIsNone(formal_s[0]["object"])
 
-        # Attributing Sample-B's /samples/0/score row to Control-X MUST raise cross_candidate_metric_mismatch!
-        dec_misbind = {
-            "rationale": f"Control-X measured 2.80 ({mixed_ref}#{'d' * 12}).",
+        # Structured binding of Sample-B's /samples/0/score row to Control-X MUST raise cross_candidate_metric_mismatch,
+        # while free-text rationale/reason prose is never intercepted!
+        dec_free = {
+            "rationale": f"Comparing Control-X against Sample-B's 2.80 ({mixed_ref}#{'d' * 12}) for next-round planning.",
             "evidence_refs": [mixed_ref],
             "metric_refs": [m_sample_b],
-            "ops": [{"op": "close_run", "reason": f"Control-X scored 2.80 ({mixed_ref}#{'d' * 12}).", "claim_refs": [], "unresolved": []}],
+            "ops": [{"op": "close_run", "reason": f"Control-X next target > 2.80 (ref {mixed_ref}#{'d' * 12}).", "claim_refs": [], "unresolved": []}],
+        }
+        v623_endpoint_use.verify_cross_candidate_attribution(
+            conn, rid, dec_free, {m_sample_b: {"source_ref": mixed_ref, "event_id": 7}}, metric_details, inventory
+        )
+        dec_misbind = {
+            "rationale": "Structured binding test.",
+            "evidence_refs": [mixed_ref],
+            "metric_refs": [m_sample_b],
+            "formal_bindings": [{"object": "Control-X", "cite": f"{mixed_ref}#{'d' * 12}"}],
+            "ops": [{"op": "close_run", "reason": "Close.", "claim_refs": [], "unresolved": []}],
         }
         with self.assertRaises(SchemaInvalid) as exc:
             v623_endpoint_use.verify_cross_candidate_attribution(

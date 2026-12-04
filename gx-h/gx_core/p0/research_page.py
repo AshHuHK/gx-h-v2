@@ -226,7 +226,8 @@ def complete_decision(result):
                 src_label = item.get("cite") or item.get("output_name") or item.get("source_ref")
                 ev_id = item.get("delivery_event_id")
                 obj_prefix = f"{item['object']} · " if item.get("object") else ""
-            lines.append(f"- {obj_prefix}{metric} · {value} · "
+            st_suffix = f" · [{_source_type_label(item.get('source_type'), chinese)}]" if item.get("source_type") else ""
+            lines.append(f"- {obj_prefix}{metric} · {value}{st_suffix} · "
                          f"{src_label} · "
                          f"{label('delivery event', '送达事件')} {ev_id}")
         lines.append("")
@@ -239,30 +240,126 @@ def complete_decision(result):
     return "\n".join(lines) + "\n"
 
 
+_SOURCE_TYPE_LABELS = {
+    "model_prediction": ("Model prediction", "模型预测"),
+    "experimental_measurement": ("Experimental measurement", "实验测定"),
+    "derived_analysis": ("Derived analysis", "派生分析"),
+    "literature_extraction": ("Literature extraction", "文献提取"),
+    "unclassified": ("Unclassified", "未分类"),
+}
+
+
+def _source_type_label(source_type, zh):
+    pair = _SOURCE_TYPE_LABELS.get(str(source_type or "unclassified"), ("Unclassified", "未分类"))
+    return pair[1] if zh else pair[0]
+
+
+def _format_scale(scale):
+    if not isinstance(scale, dict) or not scale:
+        return ""
+    bits = []
+    if scale.get("label"):
+        bits.append(str(scale["label"]))
+    if scale.get("source_unit"):
+        factor = scale.get("scale_factor")
+        if factor is not None:
+            bits.append(f"{scale['source_unit']}×{factor}→{scale.get('unit', '')}")
+        else:
+            bits.append(f"{scale['source_unit']}→{scale.get('unit', '')}")
+    if scale.get("op") in ("ratio/1", "difference/1"):
+        bits.append(str(scale["op"]))
+    return "; ".join(bits)
+
+
+def _format_conditions(conditions):
+    if not isinstance(conditions, dict) or not conditions:
+        return ""
+    return ", ".join(f"{k}={v}" for k, v in conditions.items() if v is not None and v != "")
+
+
+def _format_operands(operands):
+    if not isinstance(operands, dict) or not operands:
+        return ""
+    if "numerator" in operands and "denominator" in operands:
+        return f"{operands['numerator']}/{operands['denominator']}"
+    if "left" in operands and "right" in operands:
+        return f"{operands['left']} − {operands['right']}"
+    if {"wt", "a", "b", "ab"} <= set(operands.keys()):
+        return ", ".join(f"{k}={operands[k]}" for k in ("wt", "a", "b", "ab") if k in operands)
+    non_sel = {k: v for k, v in operands.items() if k not in ("selectors", "op")}
+    if non_sel:
+        return ", ".join(f"{k}={v}" for k, v in non_sel.items())
+    return ""
+
+
 def _formal_readings_table(readings, zh):
     if not readings:
         return []
     has_obj = any(r.get("object") for r in readings)
-    lines = ["## 正式读数" if zh else "## Formal readings", ""]
+    has_source_type = any(r.get("source_type") for r in readings)
+    has_scale = any(_format_scale(r.get("scale")) for r in readings)
+    has_cond = any(_format_conditions(r.get("conditions")) for r in readings)
+    has_ops = any(_format_operands(r.get("operands")) for r in readings)
+
+    headers = []
     if has_obj:
-        lines.extend([
-            "| 对象 | 指标 | 数值 | 单位 | 来源引用 |" if zh else "| Object | Metric | Value | Unit | Citation |",
-            "|---|---|---|---|---|",
-        ])
-    else:
-        lines.extend([
-            "| 指标 | 数值 | 单位 | 来源引用 |" if zh else "| Metric | Value | Unit | Citation |",
-            "|---|---|---|---|",
-        ])
+        headers.append("对象" if zh else "Object")
+    headers.extend(["指标", "数值", "单位"] if zh else ["Metric", "Value", "Unit"])
+    if has_source_type:
+        headers.append("来源类型" if zh else "Source Type")
+    if has_scale:
+        headers.append("尺度" if zh else "Scale")
+    if has_cond:
+        headers.append("条件" if zh else "Conditions")
+    if has_ops:
+        headers.append("操作数" if zh else "Operands")
+    headers.append("来源引用" if zh else "Citation")
+
+    lines = [
+        "## 正式读数" if zh else "## Formal readings",
+        "",
+        "| " + " | ".join(headers) + " |",
+        "|" + "|".join(["---"] * len(headers)) + "|",
+    ]
     for r in readings:
+        cells = []
+        if has_obj:
+            cells.append(_cell(r.get("object") or "—"))
         metric = _cell(r.get("metric_id") or "metric")
         val = r.get("display") if r.get("display") is not None else r.get("value")
         unit = r.get("unit") or ""
         cite = r.get("cite") or r.get("source_ref") or ""
-        if has_obj:
-            lines.append(f"| {_cell(r.get('object') or '—')} | {metric} | {_cell(val)} | {_cell(unit)} | `{_cell(cite)}` |")
-        else:
-            lines.append(f"| {metric} | {_cell(val)} | {_cell(unit)} | `{_cell(cite)}` |")
+        cells.extend([metric, _cell(val), _cell(unit)])
+        if has_source_type:
+            st_lbl = _source_type_label(r.get("source_type"), zh)
+            if r.get("capability"):
+                st_lbl = f"{st_lbl} ({r['capability']})"
+            cells.append(_cell(st_lbl))
+        if has_scale:
+            cells.append(_cell(_format_scale(r.get("scale")) or "—"))
+        if has_cond:
+            cells.append(_cell(_format_conditions(r.get("conditions")) or "—"))
+        if has_ops:
+            cells.append(_cell(_format_operands(r.get("operands")) or "—"))
+        cells.append(f"`{_cell(cite)}`")
+        lines.append("| " + " | ".join(cells) + " |")
+    lines.append("")
+    return lines
+
+
+def _substantive_counterevidence_section(items, zh):
+    if not items:
+        return []
+    lines = ["## 实质反证记录" if zh else "## Substantive Counterevidence", ""]
+    for item in items:
+        summary = str(item.get("summary") or "").strip()
+        if not summary:
+            continue
+        refs = ", ".join(f"`{r}`" for r in (item.get("source_refs") or ()))
+        obj = f"[{item['affected_object']}] " if item.get("affected_object") else ""
+        cnt = int(item.get("independent_source_count") or len(item.get("independent_sources") or ()) or 1)
+        src_note = (f"独立来源 {cnt} 处" if zh else f"{cnt} independent source(s)")
+        lines.append(f"- {obj}{summary} ({src_note}" + (f" · {refs}" if refs else "") + ")")
     lines.append("")
     return lines
 
@@ -372,6 +469,9 @@ def page(result):
                 lines.extend([text, ""])
         if formal_readings:
             lines.extend(_formal_readings_table(formal_readings, zh))
+    if result.get("substantive_counterevidence"):
+        lines.extend(_substantive_counterevidence_section(result["substantive_counterevidence"], zh))
+
     predictions = result["predictions"]
     if predictions:
         lines.extend([tr("## Original predictions", "## 原始预测"), "",

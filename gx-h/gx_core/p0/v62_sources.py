@@ -181,6 +181,29 @@ def persist_index(conn, run_id, ref, digest, name, fmt, length, provenance, inde
     return sid
 
 
+def publication_citation(conn, run_id, supplied, visible):
+    """Resolve only exact aliases of parsed, visible originals. Preserve unknown references for normal scope checks."""
+    if not isinstance(supplied, str) or supplied in visible or supplied.startswith("gxa_"):
+        return supplied
+    rows = conn.execute("""SELECT s.source_id,s.blob_artifact_ref,s.blob_sha256,s.provenance_json FROM sources s
+        JOIN json_each(?) granted ON granted.value=s.blob_artifact_ref WHERE s.namespace=?
+        AND s.status='PARSED' AND s.retraction_status IS NOT 'RETRACTED' AND s.kind='jats'""",
+        (ids.canonical_json(sorted(visible)), run_id))
+    matches = set()
+    for row in rows:
+        external = json.loads(row["provenance_json"]).get("external_source") or {}
+        if external.get("kind") != "article":
+            continue
+        accession = external["accession"]
+        if (supplied in (row["source_id"], external["url"], external["version"], "EuropePMC:"+accession)
+                or supplied.upper() == accession):
+            matches.add(row["blob_artifact_ref"])
+    if len(matches) > 1:
+        raise SchemaInvalid("This publication citation has multiple authorized originals; choose an exact artifact",
+                            details={"reason":"ambiguous_publication_citation", "artifacts":sorted(matches)})
+    return next(iter(matches), supplied)
+
+
 def _source(conn, run_id, ref, *, verify=False, cursor=None, require_index=False):
     # Only original inputs admitted by the Goal owner participate. A supplied output,
     # report or arbitrary path cannot masquerade as a registered publication.
@@ -600,7 +623,9 @@ def call_tool(conn, tool, payload, *, run_id, task_id, lease_id, thread_id, turn
             extract = _document(conn, eref, owned)
             sref = extract['source_ref']
         else:
-            sref = payload['source_ref']
+            sref = publication_citation(conn, run_id, payload['source_ref'], visible)
+            if sref != payload['source_ref']:
+                payload = {**payload, 'source_ref':sref}
         if sref not in visible:
             raise ScopeDenied('The original source is outside the frozen inputs of this assignment')
         if module:

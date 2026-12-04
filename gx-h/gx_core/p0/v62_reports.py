@@ -4,6 +4,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 import json
 from pathlib import Path
+import re
 from tempfile import NamedTemporaryFile
 
 from ..artifacts import ArtifactService, delivery
@@ -179,6 +180,37 @@ class Report:
     request_sha: str
     bundle: dict
     manifest: delivery.PreparedManifest
+
+
+def _publication_citations(conn, run_id, payload, evidence):
+    from . import v62_sources
+    def resolve(ref):
+        return v62_sources.publication_citation(conn, run_id, ref, evidence)
+    def finding(item):
+        if not isinstance(item, dict):
+            return item
+        refs = item.get("source_refs")
+        if refs is None or refs == []:
+            # Text can supply an exact identifier. Guessing from a seat's only other
+            # artifact would erroneously attach unrelated evidence to a statement.
+            ids_in_text = set(re.findall(r"\bPMC[1-9][0-9]{0,11}\b", str(item.get("text", "")), re.I))
+            if len(ids_in_text) == 1:
+                alias, = ids_in_text
+                explicit = resolve(alias)
+                if explicit in evidence:
+                    return {**item, "source_refs":[explicit]}
+        if not _strings(refs):
+            return item
+        return {**item, "source_refs":[resolve(ref) for ref in refs]}
+    if not isinstance(payload, dict):
+        return payload
+    result = dict(payload)
+    if _strings(result.get("artifact_refs")):
+        result["artifact_refs"] = [resolve(ref) for ref in result["artifact_refs"]]
+    for key in ("findings", "qualitative_notes"):
+        if isinstance(result.get(key), list):
+            result[key] = [finding(item) for item in result[key]]
+    return result
 
 
 def _stage(conn, module, task, identity, payload, evidence, restricted_reads, *, attempt, partial_handoff=None, diagnostic_summary=None, short_answer=None, request_sha=None):
@@ -363,6 +395,10 @@ def prepare_report(conn, *, run_id, task_id, lease_id, thread_id, turn_id, call_
             root, task = _report_authority(conn, identity, module)
             evidence, restricted_reads = _module_evidence(conn, module)
             try:
+                from . import v62_sources
+                if isinstance(payload.get("source_refs"), list):
+                    payload = {**payload, "source_refs":[v62_sources.publication_citation(conn, run_id, ref, evidence)
+                                                        for ref in payload["source_refs"]]}
                 assembled, short_answer = assemble_short_answer_report(module, payload, evidence)
                 _validate(assembled, current=v621_policy.current(conn, run_id))
             except SchemaInvalid as exc:
@@ -380,19 +416,22 @@ def prepare_report(conn, *, run_id, task_id, lease_id, thread_id, turn_id, call_
                 short_answer=short_answer,
                 request_sha=caller_sha,
             )
+    module = module or _task_module(conn, run_id, task_id)
+    caller_sha = ids.sha256_of_obj(payload)
+    if isinstance(payload, dict) and isinstance(payload.get("operation_key"), str):
+        saved = _replay(conn, module["module_instance_id"], payload["operation_key"], caller_sha, identity)
+        if saved:
+            return saved
+    root, task = _report_authority(conn, identity, module)
+    evidence, restricted_reads = _module_evidence(conn, module)
     try:
+        payload = _publication_citations(conn, run_id, payload, evidence)
         _validate(payload, current=v621_policy.current(conn, run_id))
     except SchemaInvalid as exc:
         exc.details["category"] = "module_report_structure"
         raise
-    module = module or _task_module(conn, run_id, task_id)
-    saved = _replay(conn, module["module_instance_id"], payload["operation_key"], ids.sha256_of_obj(payload), identity)
-    if saved:
-        return saved
-    root, task = _report_authority(conn, identity, module)
-    evidence, restricted_reads = _module_evidence(conn, module)
     return _stage(conn, module, task, dict(identity, call_id=call_id), payload, evidence, restricted_reads,
-                  attempt=root["attempt"])
+                  attempt=root["attempt"], request_sha=caller_sha)
 
 
 def _released(conn, rid, round_number=None, through_cursor=None):

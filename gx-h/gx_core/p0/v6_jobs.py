@@ -698,6 +698,86 @@ def bind_inputs(conn, run_id, cap, method, refs, parameters, *, writable, module
     return bound, params
 
 
+def _paper_record(page, accession):
+    """Match only a single open Europe PMC record, ignoring page order and search ranks."""
+    if page.get("schema") != "gx.scholarly-candidates/1":
+        return None
+    hits = [row for row in page.get("candidates", ()) if accession in row.get("fetchable_pmcids", ())]
+    if len(hits) != 1:
+        return None
+    records = [rec for rec in hits[0].get("records", ()) if rec.get("provider") == "europepmc"
+               and rec.get("open_jats_candidate") is True and rec.get("identifiers", {}).get("pmcid") == accession]
+    versions = {ids.canonical_json({k:v for k,v in rec.items() if k != "rank"}) for rec in records}
+    return next(iter(versions)) if len(versions) == 1 else None
+
+
+def _original_receipt(conn, node, page_ref, identity):
+    """Select an already acquired, byte-pinned article within the commissioning seat's scope."""
+    accession = identity["parameters"]["pmcid"].upper()
+    assets = storage.artifact_service(conn)
+    selected = _paper_record(assets.read_json(page_ref), accession)
+    if selected is None:
+        return None
+    owner = conn.execute("""SELECT t.scope,t.visible_refs_json FROM v6_decisions d
+        JOIN v6_decision_tasks t USING(task_id,run_id) WHERE d.run_id=? AND d.decision_ref=?""",
+        (node["run_id"], node["decision_ref"])).fetchone()
+    if not owner:
+        return None
+    visible = set(json.loads(owner["visible_refs_json"]))
+    rows = conn.execute("""SELECT n.node_id,n.branch_id,n.job_id,n.result_ref,t.scope,a.request_json,
+        a.identity_json,s.blob_sha256,s.version,s.provenance_json FROM v6_nodes n
+        JOIN v6_job_attempts a USING(run_id,node_id) JOIN v6_decisions d USING(run_id,decision_ref)
+        JOIN v6_decision_tasks t USING(run_id,task_id) JOIN sources s ON s.namespace=n.run_id
+        AND s.blob_artifact_ref=n.result_ref AND json_extract(s.provenance_json,'$.job_id')=n.job_id
+        WHERE n.run_id=? AND n.status='SUCCEEDED' AND a.reused_from IS NULL AND s.origin='JOB_OUTPUT'
+        AND s.status='PARSED' AND s.retraction_status IS NOT 'RETRACTED'
+        AND json_extract(n.spec_json,'$.capability')='literature-original@1'
+        AND json_extract(s.provenance_json,'$.external_source.accession')=? ORDER BY n.rowid""",
+        (node["run_id"], accession))
+    matches = {}
+    for row in rows:
+        provenance = json.loads(row["provenance_json"])
+        same_owner = (row["branch_id"], row["scope"]) == (node["branch_id"], owner["scope"])
+        if not same_owner and not {row["result_ref"], provenance["descriptor_ref"]} <= visible:
+            continue
+        original = json.loads(row["identity_json"])
+        scope_keys = {"roles", "private_branch", "public_inputs", "independent_node"}
+        if ({k:v for k,v in original.items() if k not in scope_keys}
+                != {k:v for k,v in identity.items() if k not in scope_keys}):
+            continue
+        request = json.loads(row["request_json"])
+        entries = assets.read_input_manifest(request["input_manifest_ref"])["entries"]
+        if len(entries) != 1 or entries[0]["role"] != "candidates":
+            continue
+        prior_page = entries[0]["artifact_ref"]
+        if not same_owner and prior_page not in visible:
+            continue
+        if _paper_record(assets.read_json(prior_page), accession) != selected:
+            continue
+        descriptor = assets.read_json(provenance["descriptor_ref"])
+        external = provenance["external_source"]
+        digest = row["blob_sha256"]
+        url = f"https://www.ebi.ac.uk/europepmc/webservices/rest/{accession}/fullTextXML"
+        if (provenance.get("source_identity_status") != "matched_accession"
+                or external != descriptor.get("external_source")
+                or (external.get("kind"), external.get("version"), external.get("url"))
+                != ("article", "sha256:" + digest, url)
+                or descriptor.get("source") != "EuropePMC:" + accession
+                or descriptor.get("data") != url + "#sha256=" + digest
+                or not (descriptor.get("sha256") == digest == row["version"])
+                or not assets.verify(row["result_ref"])["ok"]):
+            continue
+        matches.setdefault(digest, dict(node_id=row["node_id"], article_ref=row["result_ref"], sha256=digest,
+                                        candidates_ref=prior_page, requested_candidates_ref=page_ref,
+                                        requested_candidates_sha256=identity["roles"][0][1],
+                                        input_manifest_ref=request["input_manifest_ref"], identity=original))
+    if len(matches) > 1:
+        raise SchemaInvalid("Multiple authorized versions of this publication exist; choose the exact article artifact",
+                            details={"reason":"ambiguous_publication_version",
+                                     "artifacts":[m["article_ref"] for m in matches.values()]})
+    return next(iter(matches.values()), None)
+
+
 def _compile(conn, node, refs):
     from . import fault_triage
 
@@ -751,6 +831,14 @@ def _compile(conn, node, refs):
         identity.update(_reuse_scope(conn, node, refs, identity))
     elif spec.get("independent_repeat"):
         identity["independent_node"] = node["node_id"]
+    original = None
+    if cap == "literature-original@1" and identity["version"] == 2 and not spec.get("independent_repeat"):
+        original = _original_receipt(conn, node, inputs["candidates"], identity)
+        if original:
+            # The physical execution used the prior search page. Preserve both selections
+            # and keep its actual admission identity intact for downstream output verification.
+            identity = original["identity"]
+            inputs_ref = original["input_manifest_ref"]
     exec_key = ids.sha256_of_obj(identity)
     plan_key = ids.sha256_of_obj(
         {"run": node["run_id"], "graph": node["version"], "node": node["node_id"], "spec": spec}
@@ -763,6 +851,8 @@ def _compile(conn, node, refs):
         "plan_key": plan_key,
         "exec_key": exec_key,
     }
+    if original:
+        binding["publication_receipt"] = {k:v for k,v in original.items() if k not in ("identity","input_manifest_ref")}
     request = {
         "run_id": node["run_id"],
         "path_id": None,
@@ -1423,6 +1513,15 @@ def _run_node(conn, node, service, window):
         "AND j.status <> 'CREATED'))) ORDER BY (n.result_ref IS NULL),n.rowid LIMIT 1",
         (node["run_id"], node["node_id"], attempt["exec_key"], current_contract, current_contract),
     ).fetchone()
+    if paper := request["binding"].get("publication_receipt"):
+        source = conn.execute("""SELECT n.*,a.reused_from FROM v6_nodes n JOIN v6_job_attempts a USING(node_id)
+            WHERE n.run_id=? AND n.node_id=? AND n.status='SUCCEEDED' AND n.result_ref=? AND n.exec_key=?""",
+            (node["run_id"], paper["node_id"], paper["article_ref"], attempt["exec_key"])).fetchone()
+        if not source:
+            raise SchemaInvalid("The selected publication is no longer available on its original receipt")
+    elif current_contract and spec["capability"] == "literature-original@1":
+        # A matching search page alone does not prove a current, authorized original.
+        source = None
     # A large mutable repository or directory has no byte pin. A successful
     # earlier result cannot establish that this node would use the same data.
     if source:

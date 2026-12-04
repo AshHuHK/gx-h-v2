@@ -53,6 +53,50 @@ class DecidingInputTests(unittest.TestCase):
         closed = s.call(next_actor, v6_native.DECIDE, {"decision": close_decision([self.ref])}, "free-close")
         self.assertEqual(closed["task_status"], "ACCEPTED")
 
+    def test_acknowledged_overlapping_pages_cover_only_the_same_deciding_source(self):
+        from unittest.mock import patch
+        from gx_core.artifacts import ArtifactService
+        from gx_core.p0 import v623_exposure
+        s, a = self.study, self.lead
+        text = "corrected instrument response " + "1234567890" * 314 + " — use row 8"
+        first, other = self.flag("D17", text), self.flag("E18", text)
+        root = s.roots._binding(a.thread)
+        real_get = ArtifactService.get
+        def small(assets, ref, **kwargs):
+            return real_get(assets, ref, **{**kwargs, "max_bytes": 470})
+        def read(ref, offset, label):
+            args = {"ref": ref, "offset": offset}
+            page = s.call(a, "gx_read_artifact", args, label)
+            saved = s.conn.execute("SELECT result_json FROM p0_root_calls WHERE thread_id=? AND call_id=?",
+                                   (a.thread,label)).fetchone()[0]
+            return page, dict(type="dynamicToolCall", tool="gx_read_artifact", id=label, status="completed",
+                              success=True, arguments=args, contentItems=[dict(type="inputText", text=saved)])
+        def received(flag):
+            return not v62_reports.undelivered_corrections(s.conn,s.run_id,"run",1,[dict(flag,version=flag["event_id"])])
+        with patch.object(ArtifactService, "get", small):
+            pages, offset = [], 0
+            while offset is not None:
+                page, item = read(first["flag_ref"],offset,f"page-{offset}")
+                pages.append(item)
+                offset = page["metadata"]["next_offset"]
+            missing = len(pages)//2
+            mid = pages[missing]["arguments"]["offset"]
+            _, wrong_source = read(other["flag_ref"],mid,"wrong-source")
+            _, overlap = read(first["flag_ref"],mid+36,"overlap")
+        self.assertGreater(len(pages), 3)
+        for index in reversed(range(len(pages))):
+            if index != missing:
+                s.roots.delivery._arrived(a.thread,a.turn,pages[index])
+        s.roots.delivery._arrived(a.thread,a.turn,wrong_source)
+        s.roots.delivery._arrived(a.thread,a.turn,overlap)
+        s.roots.delivery._arrived(a.thread,a.turn,dict(pages[missing],success=False))
+        v623_exposure.read_completed(s.conn,dict(root,thread_id="another-seat"),a.turn,pages[missing])
+        self.assertFalse(received(first))
+        self.assertFalse(received(other))
+        s.roots.delivery._arrived(a.thread,a.turn,pages[missing])
+        self.assertTrue(received(first))
+        self.assertFalse(received(other))
+
     def test_exact_official_read_unblocks_deciding_seat(self):
         s, a = self.study, self.lead
         flag = self.flag("D17")

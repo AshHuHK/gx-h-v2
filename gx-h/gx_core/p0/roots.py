@@ -3020,7 +3020,9 @@ class Roots:
                 "eof": True,
             }
         else:
-            if self.terminal_products and offset is not None and allowed["kind"] == self.worker.schema_page_kind:
+            from . import v62_reports
+            if offset is not None and (allowed["kind"] in v62_reports.CORRECTION_ARTIFACTS or
+                                       self.terminal_products and allowed["kind"] == self.worker.schema_page_kind):
                 # Codex truncates large dynamic tool outputs a second time after GX returns them.
                 result = assets.get(ref, offset=offset, max_bytes=4096, max_encoded_bytes=4096)
             else:

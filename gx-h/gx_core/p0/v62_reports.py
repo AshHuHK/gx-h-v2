@@ -1644,6 +1644,8 @@ def flag_counterevidence(
 
 
 COUNTEREVIDENCE_RECEIVED = "v62.counterevidence.received"
+COUNTEREVIDENCE_PAGE = "v62.counterevidence.page_received"
+CORRECTION_ARTIFACTS = ("counterevidence_flag", "research_brief", "module_report_bundle")
 
 
 def _correction_key(item):
@@ -1669,16 +1671,82 @@ def undelivered_corrections(conn, run_id, scope, goal_version, items):
     return [item for item in items if delivered.get(_correction_key(item), -1) < item["version"]]
 
 
+def _correction_page(conn, root, turn, receipt, task, args, kind, page):
+    """Only native-acknowledged byte intervals of one authorized immutable version can combine."""
+    meta, text = page.get("metadata", {}), page.get("content")
+    ref, start, sha = args["ref"], args["offset"], page.get("sha256")
+    if (not isinstance(meta, dict) or meta.get("verified") is not True or not isinstance(text, str)
+            or (meta.get("artifact_ref"), meta.get("run_id"), meta.get("offset")) != (ref, root["run_id"], start)
+            or type(start) is not int or start < 0 or not text):
+        return None
+    length = len(text.encode())
+    total = meta.get("bytes")
+    if meta.get("returned_bytes") != length or type(total) is not int or start + length > total:
+        return None
+    pin = conn.execute("SELECT sha256,bytes FROM artifacts WHERE artifact_ref=? AND run_id=?",
+                       (ref, root["run_id"])).fetchone()
+    if not pin or tuple(pin) != (sha, total):
+        return None
+    subject = ids.sha256_of_obj([task["scope"],task["goal_version"],ref,sha])
+    query = "SELECT payload_json FROM events WHERE run_id=? AND kind=? AND subject_id=?"
+    params = (root["run_id"], COUNTEREVIDENCE_PAGE, subject)
+    previous = [json.loads(row[0]) for row in conn.execute(query,params)]
+    if any(row["receipt"] == receipt and row["thread_id"] == root["thread_id"] for row in previous):
+        return None
+    end = start + length
+    store.append_event(conn,run_id=root["run_id"],kind=COUNTEREVIDENCE_PAGE,actor=root["thread_id"],
+                       subject_kind="correction_delivery",subject_id=subject,
+                       payload=dict(scope=task["scope"],goal_version=task["goal_version"],artifact_ref=ref,sha256=sha,
+                                    start=start,end=end,receipt=receipt,thread_id=root["thread_id"],turn_id=turn))
+    ranges = sorted([(row["start"], row["end"]) for row in previous] + [(start, end)])
+    merged = []
+    for left, right in ranges:
+        if merged and merged[-1][1] >= left:
+            merged[-1][1] = max(merged[-1][1], right)
+        else:
+            merged.append([left,right])
+    # The artifact service verified these same bytes when producing each native page.
+    # Inspect just this selected original to locate the decisive fields in its actual encoding.
+    raw = ArtifactService(conn).read_bytes(ref, expected_sha256=sha)
+    document = json.loads(raw)
+    if merged == [[0,total]]:
+        return document
+
+    def saw(encoded):
+        at = raw.find(encoded)
+        while at >= 0:
+            if any(left <= at and at + len(encoded) <= right for left,right in merged):
+                return True
+            at = raw.find(encoded, at+1)
+        return False
+
+    if kind == "counterevidence_flag":
+        keys = ["summary","source_refs"] + (["affected_object"] if document.get("affected_object") else [])
+        if all(saw(ids.canonical_json({key: document[key]}).encode()[1:-1]) for key in keys):
+            return document
+    elif kind == "module_report_bundle":
+        findings = [finding for finding in document.get("findings", ()) if finding.get("kind") == "counterevidence"
+                    and saw(ids.canonical_json(finding).encode())]
+        return {"findings":findings}
+    elif kind == "research_brief":
+        items = [item for item in document.get("substantive_counterevidence", ())
+                 if saw(ids.canonical_json(item).encode())]
+        return {key: document[key] for key in ("scope","goal_version","trigger")} | {"substantive_counterevidence":items}
+    return None
+
+
 def record_correction_read(conn, root, turn, call_id, args, owned_kind, body):
     """Called only for bytes confirmed in an official read result or an acknowledged recovery input."""
-    if "offset" in args or "endpoint_offset" in args:
-        return
-    if owned_kind not in ("counterevidence_flag", "research_brief", "module_report_bundle"):
+    if "endpoint_offset" in args or owned_kind not in CORRECTION_ARTIFACTS:
         return
     task = conn.execute("SELECT scope,goal_version FROM v6_decision_tasks WHERE run_id=? AND task_id=?",
                         (root["run_id"],root["task_id"])).fetchone()
     if not task:
         return
+    if "offset" in args:
+        body = _correction_page(conn, root, turn, call_id, task, args, owned_kind, body)
+        if not body:
+            return
     scope, version = task["scope"], task["goal_version"]
     ref = args["ref"]
     if owned_kind == "counterevidence_flag":
@@ -1706,10 +1774,11 @@ def record_correction_read(conn, root, turn, call_id, args, owned_kind, body):
     else:
         if not any(f.get("kind") == "counterevidence" for f in body.get("findings", ()) if isinstance(f,dict)):
             return
-        texts = {f["text"] for f in body["findings"] if isinstance(f, dict) and f.get("kind") == "counterevidence"}
+        findings = {(f["text"], frozenset(f.get("source_refs", ()))) for f in body["findings"]
+                    if isinstance(f, dict) and f.get("kind") == "counterevidence"}
         items = [dict(item, version=source["event_id"])
                  for item in substantive_counterevidence(conn, root["run_id"], scope=scope, goal_version=version)
-                 if item["summary"] in texts
+                 if (item["summary"],frozenset(item["source_refs"])) in findings
                  for source in item["independent_sources"] if source.get("report_ref") == ref]
     record_correction_receipt(conn, root, turn, call_id, scope, version, items, ref=ref)
 
@@ -1718,6 +1787,12 @@ def record_brief_corrections(conn, root, turn, receipt, packet, *, ref=None):
     """Match content in an acknowledged packet, including older immutable report previews."""
     scope, version = packet["scope"], packet["goal_version"]
     proofs = list(packet.get("substantive_counterevidence", ()))
+    if any(not item.get("independent_sources") for item in proofs):
+        expected = substantive_counterevidence(conn, root["run_id"], scope=scope, goal_version=version,
+                                               through_cursor=packet["trigger"]["through_cursor"])
+        signatures = {(_correction_key(item), item["version"], frozenset(item["source_refs"])) for item in expected}
+        proofs = [item for item in proofs if item.get("independent_sources") or
+                  (_correction_key(item), item["version"], frozenset(item.get("source_refs", ()))) in signatures]
     findings = set()
     for report in (*packet.get("module_reports", ()), *packet.get("module_report_index", ())):
         report_ref = report.get("report_ref")

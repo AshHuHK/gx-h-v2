@@ -63,14 +63,16 @@ def pending_reads(conn, run_id, thread_id):
         JOIN artifacts a ON a.artifact_ref=json_extract(n.request_json,'$.arguments.ref')
         WHERE n.thread_id=? AND a.run_id=? AND json_extract(n.request_json,'$.tool')='gx_read_artifact'
         AND length(CAST(c.result_json AS BLOB))<=? AND (a.kind='counterevidence_flag'
+          OR (a.kind IN ('research_brief','module_report_bundle')
+              AND json_type(n.request_json,'$.arguments.offset')='integer' AND json_type(c.result_json,'$.content')='text')
           OR (a.kind='research_brief' AND (json_array_length(c.result_json,'$.substantive_counterevidence')>0
                OR EXISTS (SELECT 1 FROM json_each(c.result_json,'$.module_reports')
                           WHERE json_array_length(value,'$.counterevidence')>0)))
           OR (a.kind='module_report_bundle' AND EXISTS (SELECT 1 FROM json_each(c.result_json,'$.findings')
                WHERE json_extract(value,'$.kind')='counterevidence')))
-        AND NOT EXISTS (SELECT 1 FROM events e WHERE e.run_id=a.run_id AND e.actor=n.thread_id AND e.kind=?
+        AND NOT EXISTS (SELECT 1 FROM events e WHERE e.run_id=a.run_id AND e.actor=n.thread_id AND e.kind IN (?,?)
              AND json_extract(e.payload_json,'$.receipt')=n.call_id)""",
-        (thread_id, run_id, endpoints.PAGE_BYTES*2, v62_reports.COUNTEREVIDENCE_RECEIVED))}
+        (thread_id, run_id, endpoints.PAGE_BYTES*2, v62_reports.COUNTEREVIDENCE_RECEIVED, v62_reports.COUNTEREVIDENCE_PAGE))}
     if not v621_policy.live_science(conn, run_id):
         return correction_turns
     rows = conn.execute("""SELECT c.turn_id FROM p0_v6_native_calls n JOIN p0_root_calls c

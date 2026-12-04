@@ -289,7 +289,7 @@ def deliver(conn, brief, limit):
         for item in sorted(items, key=lambda r: r["fingerprint"] not in pending):
             correction = {k: item[k] for k in ("summary", "affected_object", "version", "fingerprint",
                                                 "flag_ref", "report_ref") if k in item}
-            correction["source_refs"] = item["source_refs"][:1]
+            correction["source_refs"] = item["source_refs"]
             packet["substantive_counterevidence"].append(correction)
             if _size(packet) > room:
                 packet["substantive_counterevidence"].pop()

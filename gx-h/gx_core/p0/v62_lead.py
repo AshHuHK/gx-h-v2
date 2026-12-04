@@ -544,6 +544,7 @@ def deliver(conn, brief, limit):
                 row["gx_facts"] = original["gx_facts"]
                 if _size(packet) > room:
                     del row["gx_facts"]
+    shown_statistics_observations = set()
     # Established counterevidence, report text and named endpoint priorities come first.
     for group, key in (("module_reports", "report_ref"), ("observations", "artifact_ref")):
         for original in reversed(brief.get(group, ())):
@@ -551,15 +552,30 @@ def deliver(conn, brief, limit):
                 continue
             ref = original[key]
             summary = next((r for r in packet[group] if r.get(key) == ref), None)
-            if summary is None:
+            if group == "observations" and ref not in placed:
+                if append(group, original):
+                    shown_statistics_observations.add(id(original))
+                    continue
+                summary = {name: original[name] for name in (
+                    key, "event", "event_id", "node_id", "branch_id", "source_job_id", "status", "sha256"
+                ) if name in original}
+                if not append(group, summary):
+                    continue
+                observed = original.get("observation")
+                if isinstance(observed, dict):
+                    warning = {k: observed[k] for k in ("warning", "warnings") if k in observed}
+                    if warning:
+                        summary["observation"] = warning
+                        if _size(packet) > room:
+                            del summary["observation"]
+                shown_statistics_observations.add(id(original))
+            elif summary is None:
                 summary = {key: ref}
                 if not append(group, summary):
                     continue
             from . import evidence_statistics
             evidence_statistics.fit(summary, original["evidence_summary"], lambda: _size(packet) <= room)
-            if summary.get("evidence_summary"):
-                placed[ref] = summary
-            elif len(summary) == 1:
+            if not summary.get("evidence_summary") and len(summary) == 1:
                 packet[group].remove(summary)
     if progress:
         projected = packet["research_progress"]
@@ -644,7 +660,7 @@ def deliver(conn, brief, limit):
         for item in brief.get(key, []):
             if key == "nodes" and item.get("node_id") in shown_failures:
                 continue
-            if key == "observations" and item.get("artifact_ref") in placed:
+            if key == "observations" and (item.get("artifact_ref") in placed or id(item) in shown_statistics_observations):
                 continue
             if not append(key, item):
                 break

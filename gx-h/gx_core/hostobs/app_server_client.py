@@ -44,6 +44,8 @@ class AppServerTimeout(AppServerError, TimeoutError):
         super().__init__(message)
         self.request_id = request_id
         self.pending_ids = pending_ids
+        self.rpc_method: str | None = None
+        self.timeout_stage: str | None = None
 
 
 class AppServerToolTimeout(AppServerTimeout):
@@ -416,7 +418,7 @@ class AppServerClient:
         self._cleanup_complete = False
         self.cleanup_error: AppServerCleanupError | None = None
         self._next_id = 1
-        self._pending: set[int] = set()
+        self._pending: dict[int, str] = {}
         self._responses: dict[int, ReceivedMessage] = {}
         self._history: dict[int, ReceivedMessage] = {}
         self._retired: dict[int, None] = {}
@@ -491,7 +493,7 @@ class AppServerClient:
     def _deadline(self, timeout: float | None) -> float:
         return time.monotonic() + _duration(self.default_timeout if timeout is None else timeout)
 
-    def _write(self, message: dict[str, Any], deadline: float) -> None:
+    def _write(self, message: dict[str, Any], deadline: float, *, callback_method=None) -> None:
         # Encode before entering transport: an invalid local object was never sent.
         try:
             line = json.dumps(message, ensure_ascii=False, allow_nan=False, separators=(",", ":")).encode("utf-8") + b"\n"
@@ -502,6 +504,9 @@ class AppServerClient:
         try:
             self._transport.write_line(line, _remaining(deadline))
         except AppServerError as exc:
+            if isinstance(exc, AppServerTimeout):
+                exc.rpc_method = message.get("method") or ("item/tool/call" if callback_method == "item/tool/call" else None)
+                exc.timeout_stage = "write"
             if isinstance(exc, (AppServerDisconnected, AppServerTimeout)):
                 exc.pending_ids = self.pending_ids
             self._close_preserving(exc)
@@ -528,11 +533,11 @@ class AppServerClient:
             raise AppServerProtocolError("too many outstanding App Server requests")
         request_id = self._next_id
         self._next_id += 1
-        self._pending.add(request_id)
+        self._pending[request_id] = method
         try:
             self._write({"id": request_id, "method": method, "params": {} if params is None else params}, deadline)
         except ValueError:
-            self._pending.remove(request_id)
+            del self._pending[request_id]
             raise
         except AppServerError as exc:
             exc.request_id = request_id
@@ -568,7 +573,7 @@ class AppServerClient:
         self._ready()
         if type(request_id) is not int or request_id not in self._pending:
             return False
-        self._pending.remove(request_id)
+        del self._pending[request_id]
         if self._responses.pop(request_id, None) is None:
             self._retired[request_id] = None
             if len(self._retired) > self.max_events:
@@ -633,6 +638,7 @@ class AppServerClient:
             self.last_received = received
             return received
         except AppServerTimeout as exc:
+            exc.timeout_stage = "read"
             exc.pending_ids = self.pending_ids
             raise
         except BaseException as exc:
@@ -733,6 +739,8 @@ class AppServerClient:
                 else:
                     result = callback(received)
         except AppServerToolTimeout as exc:
+            exc.rpc_method = "item/tool/call"
+            exc.timeout_stage = "processing"
             # A committed operation may already exist. The owner reconciles its
             # durable journal and the native turn before deciding whether to retry.
             self._close_preserving(exc)
@@ -742,7 +750,7 @@ class AppServerClient:
             if "id" in message:
                 try:
                     self._write({"id": message["id"], "error": {"code": -32603,
-                        "message": "Client callback failed"}}, reply_deadline())
+                        "message": "Client callback failed"}}, reply_deadline(), callback_method=message["method"])
                 except Exception as reply_error:
                     # A failed error reply must not erase the original handler
                     # cause or imply that its business effects were undone.
@@ -756,7 +764,7 @@ class AppServerClient:
             response = {"id": message["id"], "result": result} if callback is not None else {
                 "id": message["id"], "error": {"code": -32601, "message": "No client handler for server request"}}
             try:
-                self._write(response, reply_deadline())
+                self._write(response, reply_deadline(), callback_method=message["method"])
             except ValueError as exc:
                 primary = AppServerCallbackError("server callback returned invalid JSON",
                     **metadata, stage="result_encoding")
@@ -773,11 +781,13 @@ class AppServerClient:
             while request_id not in self._responses:
                 self._pump(deadline)
         except AppServerError as exc:
+            if isinstance(exc, AppServerTimeout) and exc.timeout_stage == "read":
+                exc.rpc_method = self._pending[request_id]
             exc.request_id = request_id
             exc.pending_ids = self.pending_ids
             raise
         received = self._responses.pop(request_id)
-        self._pending.remove(request_id)
+        del self._pending[request_id]
         if "error" in received.message:
             raise AppServerResponseError(received)
         return received.message["result"]

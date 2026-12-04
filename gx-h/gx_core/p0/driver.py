@@ -258,7 +258,7 @@ class Driver:
             return True
         return self.conn.execute(query, (self.rid, ref)).fetchone() is not None
 
-    def _defer_native(self, key, reason, retry_at, *, disconnected, attempted=False):
+    def _defer_native(self, key, reason, retry_at, *, disconnected, attempted=False, timeout_info=None):
         prior = self._waits.get(key)
         if not attempted and prior and (prior["reason"], prior["next_retry_at"]) == (reason, retry_at):
             return retry_at
@@ -278,6 +278,8 @@ class Driver:
             data = {"run_id": self.rid, "owner": owner, "reference": ref, "reason": reason,
                     "since": prior["since"] if prior else clock.now_iso(), "next_retry_at": retry_at,
                     "disconnected": disconnected, "attempts": attempts}
+            if timeout_info:
+                data.update(timeout_info)
             if owner == "task":
                 root = self.conn.execute("SELECT r.root_key,r.lease_id,r.attempt FROM p0_roots r JOIN tasks t ON t.lease_id=r.lease_id "
                     "WHERE t.task_id=? AND r.run_id=? AND t.status IN ('CLAIMED','RUNNING')", (ref,self.rid)).fetchone()
@@ -361,7 +363,11 @@ class Driver:
                 reason += " " + str(exc.code)
             if isinstance(exc.__cause__, OSError):
                 reason += " during startup (" + type(exc.__cause__).__name__ + ")"
-            retry_at = self._defer_native(key, reason, None, disconnected=disconnected, attempted=True)
+            timeout_info = None
+            if isinstance(exc, AppServerTimeout):
+                timeout_info = {"timeout_stage": exc.timeout_stage, "rpc_method": exc.rpc_method}
+            retry_at = self._defer_native(key, reason, None, disconnected=disconnected, attempted=True,
+                                          timeout_info=timeout_info)
             if disconnected:
                 self._backoff = retry_at
                 # Preserve any already-dispatched, still-owned attempts on this connection across a long outage.
@@ -369,7 +375,8 @@ class Driver:
                     current = self.conn.execute("SELECT 1 FROM tasks WHERE task_id=? AND run_id=? AND attempt=? "
                         "AND status IN ('CLAIMED','RUNNING')", (task_id,self.rid,attempt_id)).fetchone()
                     if current and key != ("task", task_id):
-                        self._defer_native(("task", task_id), reason, retry_at, disconnected=True)
+                        self._defer_native(("task", task_id), reason, retry_at, disconnected=True,
+                                           timeout_info=timeout_info)
                 self._sent.clear()
                 self._checked_costs.clear()
                 self.close()

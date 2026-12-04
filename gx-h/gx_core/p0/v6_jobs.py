@@ -32,6 +32,7 @@ from . import manifest as execution
 from . import harness_policy, module_methods, research_window, v6_method_context, v6_prospective, v62_evidence
 from ..plugins import goal as goal_plugins
 
+PUBLICATION_ORIGINAL_METHODS = frozenset({"literature-original@1", "literature-original@2"})
 NODE_TERMINAL = {"SUCCEEDED", "FAILED", "CANCELLED", "REUSED", "BLOCKED", "SKIPPED_UPSTREAM_EMPTY"}
 
 
@@ -738,9 +739,9 @@ def _original_receipt(conn, node, page_ref, identity):
         AND s.blob_artifact_ref=n.result_ref AND json_extract(s.provenance_json,'$.job_id')=n.job_id
         WHERE n.run_id=? AND n.status='SUCCEEDED' AND a.reused_from IS NULL AND s.origin='JOB_OUTPUT'
         AND s.status='PARSED' AND s.retraction_status IS NOT 'RETRACTED'
-        AND json_extract(n.spec_json,'$.capability')='literature-original@1'
+        AND json_extract(n.spec_json,'$.capability')=?
         AND json_extract(s.provenance_json,'$.external_source.accession')=? ORDER BY n.rowid""",
-        (node["run_id"], accession))
+        (node["run_id"], identity["capability"], accession))
     matches = {}
     for row in rows:
         provenance = json.loads(row["provenance_json"])
@@ -748,7 +749,11 @@ def _original_receipt(conn, node, page_ref, identity):
         if not same_owner and not {row["result_ref"], provenance["descriptor_ref"]} <= visible:
             continue
         original = json.loads(row["identity_json"])
-        scope_keys = {"roles", "private_branch", "public_inputs", "independent_node"}
+        original_params = original.get("parameters", {})
+        if (set(original_params) != {"pmcid"} or set(identity["parameters"]) != {"pmcid"}
+                or original_params["pmcid"].upper() != accession):
+            continue
+        scope_keys = {"roles", "parameters", "private_branch", "public_inputs", "independent_node"}
         if ({k:v for k,v in original.items() if k not in scope_keys}
                 != {k:v for k,v in identity.items() if k not in scope_keys}):
             continue
@@ -771,8 +776,10 @@ def _original_receipt(conn, node, page_ref, identity):
                 != ("article", "sha256:" + digest, url)
                 or descriptor.get("source") != "EuropePMC:" + accession
                 or descriptor.get("data") != url + "#sha256=" + digest
-                or not (descriptor.get("sha256") == digest == row["version"])
-                or not assets.verify(row["result_ref"])["ok"]):
+                or not (descriptor.get("sha256") == digest == row["version"])):
+            continue
+        verified = assets.verify(row["result_ref"])
+        if not verified["ok"] or verified["observed_sha256"] != digest:
             continue
         matches.setdefault(digest, dict(node_id=row["node_id"], article_ref=row["result_ref"], sha256=digest,
                                         candidates_ref=prior_page, requested_candidates_ref=page_ref,
@@ -839,12 +846,13 @@ def _compile(conn, node, refs):
     elif spec.get("independent_repeat"):
         identity["independent_node"] = node["node_id"]
     original = None
-    if cap == "literature-original@1" and identity["version"] == 2 and not spec.get("independent_repeat"):
+    if cap in PUBLICATION_ORIGINAL_METHODS and identity["version"] == 2 and not spec.get("independent_repeat"):
         original = _original_receipt(conn, node, inputs["candidates"], identity)
         if original:
             # The physical execution used the prior search page. Preserve both selections
             # and keep its actual admission identity intact for downstream output verification.
             identity = original["identity"]
+            params = identity["parameters"]
             inputs_ref = original["input_manifest_ref"]
     exec_key = ids.sha256_of_obj(identity)
     plan_key = ids.sha256_of_obj(
@@ -1526,7 +1534,7 @@ def _run_node(conn, node, service, window):
             (node["run_id"], paper["node_id"], paper["article_ref"], attempt["exec_key"])).fetchone()
         if not source:
             raise SchemaInvalid("The selected publication is no longer available on its original receipt")
-    elif current_contract and spec["capability"] == "literature-original@1":
+    elif current_contract and spec["capability"] in PUBLICATION_ORIGINAL_METHODS:
         # A matching search page alone does not prove a current, authorized original.
         source = None
     # A large mutable repository or directory has no byte pin. A successful

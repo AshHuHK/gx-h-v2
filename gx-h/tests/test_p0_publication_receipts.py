@@ -1,16 +1,20 @@
 """Frozen candidate pages may point to one exact, authorized full-text acquisition."""
 from contextlib import ExitStack, nullcontext
+from pathlib import Path
 import json
 import sqlite3
 import unittest
 from unittest.mock import Mock, patch
 
+from gx_core import config
 from gx_core.domain import ids
 from gx_core.errors import SchemaInvalid
 from gx_core.p0 import v6_jobs, v62_reports, v62_sources
 
 
 class PublicationReceipts(unittest.TestCase):
+    method = "literature-original@1"
+
     def setUp(self):
         self.db = sqlite3.connect(":memory:")
         self.db.row_factory = sqlite3.Row
@@ -26,13 +30,13 @@ class PublicationReceipts(unittest.TestCase):
             INSERT INTO v6_decision_tasks VALUES('run','before','module:first','[]'),('run','now','module:first','[]');
         """)
         self.node = dict(run_id="run", branch_id="branch", decision_ref="d2")
-        self.identity = dict(capability="literature-original@1", parameters={"pmcid":"PMC42"},
+        self.identity = dict(capability=self.method, parameters={"pmcid":"PMC42"},
                              roles=[["candidates","new-page-hash"]])
         self.content = {}
         self.assets = Mock()
         self.assets.read_json.side_effect = self.content.__getitem__
         self.assets.read_input_manifest.return_value = {"entries":[{"role":"candidates","artifact_ref":"prior-page"}]}
-        self.assets.verify.return_value = {"ok":True}
+        self.assets.verify.side_effect = lambda ref: {"ok":True, "observed_sha256":ref[-1] * 64}
         replacement = patch.object(v6_jobs.storage, "artifact_service", return_value=self.assets)
         replacement.start()
         self.addCleanup(replacement.stop)
@@ -56,7 +60,7 @@ class PublicationReceipts(unittest.TestCase):
         self.db.execute("INSERT INTO sources VALUES('run',?,'jats',?,?,?,?, 'JOB_OUTPUT','PARSED',NULL)",
                         ("source-"+key,article,digest,digest,json.dumps(provenance)))
         self.db.execute("INSERT INTO v6_nodes VALUES('run',?,'branch','d1',?,?,'SUCCEEDED',?)",
-                        (key,key,article,json.dumps({"capability":"literature-original@1"})))
+                        (key,key,article,json.dumps({"capability":self.method})))
         original = {**self.identity,"roles":[["candidates","prior-page-hash"]]}
         self.db.execute("INSERT INTO v6_job_attempts VALUES('run',?,?,?,NULL)",
                         (key,json.dumps({"input_manifest_ref":"old-manifest"}),json.dumps(original)))
@@ -85,7 +89,7 @@ class PublicationReceipts(unittest.TestCase):
         self.identity["version"] = 2
         prior = {**self.identity, "roles":[["candidates","old-hash"]], "independent_node":"a"}
         self.db.execute("UPDATE v6_job_attempts SET identity_json=? WHERE node_id='a'",(json.dumps(prior),))
-        spec = dict(capability="literature-original@1", parameters={"pmcid":"PMC42"},inputs=["new-page"])
+        spec = dict(capability=self.method, parameters={"pmcid":"PMC42"},inputs=["new-page"])
         node = dict(self.node, node_id="second", status="PENDING", branch_status="OPEN",goal_status="OPEN",
                     operation_key="second",version=2,spec_json=json.dumps(spec))
         self.db.execute("INSERT INTO v6_nodes(run_id,node_id,branch_id,decision_ref,status,spec_json)"
@@ -133,3 +137,55 @@ class PublicationReceipts(unittest.TestCase):
         self.assertEqual(v62_sources.publication_citation(self.db,"run","PMC42",set()),"PMC42")
         with self.assertRaisesRegex(SchemaInvalid,"multiple authorized originals"):
             v62_reports._publication_citations(self.db,"run",payload,{"gxa_article_a":[],"gxa_article_b":[]})
+
+class DefaultPublicationReceipts(PublicationReceipts):
+    @classmethod
+    def setUpClass(cls):
+        from gx_core.p0 import capability_views, harness_policy, version_routing
+        frozen = capability_views.freeze_scope({"harness_policy":harness_policy.VERSION,
+                                                "discovery_policy":capability_views.DISCOVERY_POLICY})
+        options = {item["method"] for item in frozen["capability_options"]}
+        scope = dict(enabled=set(), selectable=options, disabled=set(), is_banned=lambda _: False)
+        cls.method = version_routing.resolve_with_receipt("literature-original", scope)[0]
+        if cls.method != "literature-original@2":
+            raise AssertionError(f"Frozen ordinary site scope resolved publication reader to {cls.method}")
+
+    def test_an_earlier_reader_cannot_supply_the_current_physical_job_receipt(self):
+        self.db.execute("UPDATE v6_nodes SET spec_json=?",(json.dumps({"capability":"literature-original@1"}),))
+        self.db.execute("UPDATE v6_job_attempts SET identity_json=json_set(identity_json,'$.capability',?)",
+                        ("literature-original@1",))
+        self.assertIsNone(self.select())
+
+    def test_default_reader_reuses_its_native_pages_and_exact_acquisition_descriptor(self):
+        import runpy
+        installed = config.HARNESS_ROOT / "plugins/installed"
+        method = installed / "org.gx.publication-discovery/1.1.0/methods"
+        wrapper = runpy.run_path(str(method / "publications.py"))
+        bundle = json.loads((method / "literature-original.json").read_bytes())["manifest"]
+        base_path, page_path = [Path(path.replace("{harness}", str(config.HARNESS_ROOT)))
+                                for path in bundle["required_data"]]
+        base = wrapper["load_reader"](base_path, wrapper["SOURCES_SHA"])
+        pages = wrapper["load_reader"](page_path, wrapper["PAGES_SHA"])
+        paper = dict(id="42", source="MED",title="Rain gauge measurements",pmcid="PMC42",
+                     doi="10.1/article",isOpenAccess="Y",inEPMC="Y")
+        other = {**paper,"id":"99","pmcid":"PMC99","doi":"10.1/other"}
+        for key,rows in (("prior-page",[paper]),("new-page",[other,paper])):
+            def catalog(url):
+                data = ({"hitCount":len(rows),"resultList":{"result":rows}} if "ebi.ac.uk" in url else
+                        {"message":{"total-results":0,"items":[]}})
+                return json.dumps(data).encode()
+            self.content[key], _ = pages["discover"](base,{"schema":pages["REQUEST"]},key,"first",download=catalog)
+        raw = (b'<article><front><article-meta><article-id pub-id-type="pmc">42</article-id>'
+               b'</article-meta></front><body><p>Rain gauge measurements.</p></body></article>')
+        _, descriptor = base["fetch"](self.content["prior-page"], "PMC42", download=lambda url: raw)
+        self.content["gxa_descriptor_a"] = descriptor
+        self.assets.verify.side_effect = lambda ref: {"ok":True, "observed_sha256":descriptor["sha256"]}
+        self.identity["parameters"]["pmcid"] = "pmc42"
+        self.db.execute("""UPDATE sources SET blob_sha256=?, version=?,
+                            provenance_json=json_set(provenance_json,'$.external_source',json(?))""",
+                        (descriptor["sha256"],descriptor["sha256"],json.dumps(descriptor["external_source"])))
+        receipt = self.select()
+        self.assertEqual(receipt["sha256"], descriptor["sha256"])
+        self.assertEqual(receipt["requested_candidates_ref"],"new-page")
+        self.assets.verify.side_effect = lambda ref: {"ok":True, "observed_sha256":"0" * 64}
+        self.assertIsNone(self.select())

@@ -1,0 +1,119 @@
+{
+  "entry_script": "job-scripts/enzyme_mpnn_epistasis.py",
+  "manifest": {
+    "capability_id": "enzyme-mpnn-epistasis",
+    "version": "1",
+    "kind": "SCIENTIFIC_TOOL",
+    "env_id": "ligandmpnn",
+    "entry": {
+      "argv_template": [
+        "{env.python}",
+        "-I",
+        "-B",
+        "{entry_script}",
+        "--panel",
+        "{in.panel}",
+        "--structure",
+        "{in.structure}",
+        "--shared",
+        "{data.0}",
+        "--ligandmpnn-dir",
+        "{data.1}",
+        "--checkpoint-ligand",
+        "{weights.0}",
+        "--checkpoint-protein",
+        "{weights.1}",
+        "--model-type",
+        "{param.model_type}",
+        "--num-orders",
+        "{param.num_orders}",
+        "--seed",
+        "{param.seed}",
+        "--out",
+        "{out.dir}"
+      ],
+      "cwd": "{out.dir}"
+    },
+    "parameter_defaults": {
+      "model_type": "auto",
+      "num_orders": 8,
+      "seed": 37
+    },
+    "method_card": {
+      "family": "enzyme_stability",
+      "objective": "Compute true coupled multi-mutation autoregressive delta-Joint-NLL(v vs WT) and non-additive epistasis epsilon across {WT, A, B, AB} panels on any parent structure (including ligand/metal HETATM context when present) using LigandMPNN/ProteinMPNN.",
+      "mechanism": "Fixes unmutated background residues (chain_mask=0), decodes mutated positions autoregressively (chain_mask=1) with use_sequence=True across order-balanced forward/reverse permutations (u and 1.1-u) so site A conditions site B and vice versa, automatically activating LigandMPNN atomic context when HETATM ligands/metals are present.",
+      "estimator": "delta_joint_nll = Joint-NLL(variant) - Joint-NLL(WT) in nats (lower is more favorable), plus non-additive epistasis epsilon = dNLL(AB) - [dNLL(A) + dNLL(B)].",
+      "training_data_lineage": "Upstream LigandMPNN (ligandmpnn_v_32_020_25.pt) and ProteinMPNN (proteinmpnn_v_48_020.pt) trained on PDB assemblies."
+    },
+    "source": {
+      "path": "{harness}/plugins/installed/org.gx.enzyme-epistasis/1.0.0/job-scripts/enzyme_mpnn_epistasis.py",
+      "sha256": "88d170723c14c7ee8df0d5d64c9e6f3786f99941334330e37fcf531d8313aa2c"
+    },
+    "licence": "GX release source + MIT LigandMPNN.",
+    "licence_basis": "LigandMPNN MIT License held locally under science-code/ligandmpnn.",
+    "resources": {
+      "cpu_threads": 2,
+      "memory_mib": 6144,
+      "wall_seconds": 600
+    },
+    "weights": [
+      {
+        "path": "{harness}/var/science-code/ligandmpnn/model_params/ligandmpnn_v_32_020_25.pt",
+        "sha256": "42caaa5cdb380867d2b31c30de4ab53ea89171279b3a0732ddf94bc4d3cb6981",
+        "bytes": 10541943,
+        "load_mode": "NATIVE_FORMAT"
+      },
+      {
+        "path": "{harness}/var/science-code/ligandmpnn/model_params/proteinmpnn_v_48_020.pt",
+        "sha256": "c9cb4a671d79604111231f8dbfc7c590e06f1197453b7a6854ac6661a642f5bd",
+        "bytes": 6681301,
+        "load_mode": "NATIVE_FORMAT"
+      }
+    ],
+    "required_data": [
+      "{harness}/plugins/installed/org.gx.enzyme-panel/1.0.0/enzyme_panel_lib.py",
+      "{harness}/var/science-code/ligandmpnn",
+      "{harness}/var/science-code/ligandmpnn/model_utils.py",
+      "{harness}/var/science-code/ligandmpnn/data_utils.py"
+    ],
+    "outputs": [
+      {
+        "name": "report.json",
+        "kind": "file:enzyme_stability_scores",
+        "required": true,
+        "nature": "model_prediction",
+        "media_type": "application/json",
+        "source_roles": [
+          "panel",
+          "structure"
+        ],
+        "metric_specs": {
+          "n_scored": {
+            "reader": "json/1",
+            "op": "integer/1",
+            "pointer": "/n_scored",
+            "unit": "variants",
+            "places": 0,
+            "scope": {
+              "parent": "/parent_id",
+              "panel": "/panel_sha256"
+            }
+          },
+          "n_epistasis_quads_scored": {
+            "reader": "json/1",
+            "op": "integer/1",
+            "pointer": "/n_epistasis_quads_scored",
+            "unit": "quads",
+            "places": 0,
+            "scope": {
+              "parent": "/parent_id",
+              "panel": "/panel_sha256"
+            }
+          }
+        }
+      }
+    ],
+    "limitations": "Fixed-backbone autoregressive conditional log-likelihood (nats); captures 3D structural and ligand-context sequence coupling but does not model large backbone rearrangements or thermal kinetics."
+  }
+}

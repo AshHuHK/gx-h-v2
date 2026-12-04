@@ -6164,6 +6164,737 @@
         "复折叠",
         "復折疊"
       ]
+    },
+    {
+      "capability_version": "enzyme-panel-build@1",
+      "provider": "org.gx.enzyme-panel@1.0.0",
+      "portable_sha256": "dc7634ff4773881439d14520f057e5f42a6b58af6df46deb31ab3fa4bf6925f5",
+      "provider_sha256": "fdbf73873be711fd73db204d9e8174f88c4547df7e347f8cb04a3e1ff589ccac",
+      "views": [
+        "data_processing"
+      ],
+      "resource_form": "tool",
+      "implementation_mode": "deterministic_algorithm",
+      "step_purposes": [
+        "variant_panel_preparation",
+        "epistasis_design"
+      ],
+      "taxonomy_paths": [
+        {
+          "domain": "biocatalysis_and_enzyme_engineering",
+          "domain_zh": "生物催化与酶工程",
+          "activity": "rational_enzyme_engineering",
+          "activity_zh": "天然酶理性改造",
+          "task": "multi_mutation_panel_construction",
+          "task_zh": "通用多点突变面板与上位对照构建"
+        }
+      ],
+      "object_tags": [
+        "enzyme",
+        "酶",
+        "variant_panel",
+        "multi_mutation",
+        "epistasis"
+      ],
+      "acts_on": {
+        "designed_entity": "enzyme_variant_panel",
+        "evaluated_entity": "enzyme_structure"
+      },
+      "produces": {
+        "entity_type": "enzyme_variant_panel"
+      },
+      "optional_input_roles": [
+        "catalytic_motif"
+      ],
+      "extra_aliases": [
+        "通用酶变体面板",
+        "通用酶變體面板",
+        "多点突变面板",
+        "多點突變面板",
+        "双点上位效应面板",
+        "雙點上位效應面板",
+        "enzyme panel build"
+      ],
+      "extra_tags": [
+        "enzyme_panel",
+        "multi_mutation",
+        "epistasis",
+        "construct_crosswalk"
+      ],
+      "extra_tags_zh": [
+        "通用酶面板",
+        "多点突变",
+        "上位效应",
+        "任意亲本酶"
+      ]
+    },
+    {
+      "capability_version": "enzyme-catapro@1",
+      "provider": "org.gx.enzyme-epistasis@1.0.0",
+      "portable_sha256": "48cbdf536991aae002c18999c4b2600c0773c8669dec329a858274262ace3fa5",
+      "provider_sha256": "fad2863c704b8c652bd051db3f836a1ab37baf55b707220e36484775286de3f9",
+      "views": [
+        "model",
+        "evaluation"
+      ],
+      "resource_form": "model",
+      "implementation_mode": "deep_learning_model",
+      "step_purposes": [
+        "catalytic_activity_prediction"
+      ],
+      "taxonomy_paths": [
+        {
+          "domain": "biocatalysis_and_enzyme_engineering",
+          "domain_zh": "生物催化与酶工程",
+          "activity": "catalytic_structure_and_activity_evaluation",
+          "activity_zh": "催化结构与活性评测",
+          "task": "multi_mutation_kinetics_prediction",
+          "task_zh": "多点突变酶动力学预测"
+        }
+      ],
+      "object_tags": [
+        "enzyme",
+        "酶",
+        "kinetics",
+        "kcat",
+        "Km",
+        "multi_mutation"
+      ],
+      "acts_on": {
+        "designed_entity": null,
+        "evaluated_entity": "enzyme_variant_panel"
+      },
+      "produces": {
+        "entity_type": "enzyme_activity_scores"
+      },
+      "extra_aliases": [
+        "CataPro多点突变",
+        "通用CataPro",
+        "enzyme catapro"
+      ],
+      "extra_tags": [
+        "catapro",
+        "kinetics",
+        "multi_mutation",
+        "arbitrary_substrate"
+      ],
+      "extra_tags_zh": [
+        "酶活性预测",
+        "多点突变动力学",
+        "任意底物"
+      ]
+    },
+    {
+      "capability_version": "enzyme-catpred@1",
+      "provider": "org.gx.enzyme-epistasis@1.0.0",
+      "portable_sha256": "cb1c9e63bef48812d2d6e742518302ed0a1bd7b5dddb3e77b63853213042ad8f",
+      "provider_sha256": "fad2863c704b8c652bd051db3f836a1ab37baf55b707220e36484775286de3f9",
+      "views": [
+        "model",
+        "evaluation"
+      ],
+      "resource_form": "model",
+      "implementation_mode": "deep_learning_model",
+      "step_purposes": [
+        "catalytic_activity_prediction"
+      ],
+      "taxonomy_paths": [
+        {
+          "domain": "biocatalysis_and_enzyme_engineering",
+          "domain_zh": "生物催化与酶工程",
+          "activity": "catalytic_structure_and_activity_evaluation",
+          "activity_zh": "催化结构与活性评测",
+          "task": "multi_mutation_kinetics_prediction",
+          "task_zh": "多点突变酶动力学预测"
+        }
+      ],
+      "object_tags": [
+        "enzyme",
+        "酶",
+        "kinetics",
+        "kcat",
+        "Km",
+        "multi_mutation"
+      ],
+      "acts_on": {
+        "designed_entity": null,
+        "evaluated_entity": "enzyme_variant_panel"
+      },
+      "produces": {
+        "entity_type": "enzyme_activity_scores"
+      },
+      "extra_aliases": [
+        "CatPred多点突变",
+        "通用CatPred",
+        "enzyme catpred"
+      ],
+      "extra_tags": [
+        "catpred",
+        "kinetics",
+        "multi_mutation",
+        "arbitrary_substrate"
+      ],
+      "extra_tags_zh": [
+        "酶活性预测",
+        "多点突变动力学",
+        "任意底物"
+      ]
+    },
+    {
+      "capability_version": "enzyme-dltkcat@1",
+      "provider": "org.gx.enzyme-epistasis@1.0.0",
+      "portable_sha256": "8cdb78b50680753a6b967090a3f52079a1a5335f1f8e5049ace64a44659c3bad",
+      "provider_sha256": "fad2863c704b8c652bd051db3f836a1ab37baf55b707220e36484775286de3f9",
+      "views": [
+        "model",
+        "evaluation"
+      ],
+      "resource_form": "model",
+      "implementation_mode": "deep_learning_model",
+      "step_purposes": [
+        "temperature_conditioned_kinetics"
+      ],
+      "taxonomy_paths": [
+        {
+          "domain": "biocatalysis_and_enzyme_engineering",
+          "domain_zh": "生物催化与酶工程",
+          "activity": "catalytic_structure_and_activity_evaluation",
+          "activity_zh": "催化结构与活性评测",
+          "task": "temperature_kinetics_prediction",
+          "task_zh": "温度条件化多点突变动力学预测"
+        }
+      ],
+      "object_tags": [
+        "enzyme",
+        "酶",
+        "kinetics",
+        "temperature",
+        "multi_mutation"
+      ],
+      "acts_on": {
+        "designed_entity": null,
+        "evaluated_entity": "enzyme_variant_panel"
+      },
+      "produces": {
+        "entity_type": "enzyme_activity_scores"
+      },
+      "extra_aliases": [
+        "DLTKcat多点突变",
+        "通用DLTKcat",
+        "enzyme dltkcat"
+      ],
+      "extra_tags": [
+        "dltkcat",
+        "temperature_kinetics",
+        "multi_mutation"
+      ],
+      "extra_tags_zh": [
+        "高温催化预测",
+        "温度动力学",
+        "多点突变"
+      ]
+    },
+    {
+      "capability_version": "enzyme-sa-mpnn@1",
+      "provider": "org.gx.enzyme-epistasis@1.0.0",
+      "portable_sha256": "794efce3de07a3a072d43bacc49a2c4bfa139746d99f2cc097da465222b579db",
+      "provider_sha256": "fad2863c704b8c652bd051db3f836a1ab37baf55b707220e36484775286de3f9",
+      "views": [
+        "model",
+        "evaluation"
+      ],
+      "resource_form": "model",
+      "implementation_mode": "deep_learning_model",
+      "step_purposes": [
+        "single_site_stability_prediction"
+      ],
+      "taxonomy_paths": [
+        {
+          "domain": "biocatalysis_and_enzyme_engineering",
+          "domain_zh": "生物催化与酶工程",
+          "activity": "rational_enzyme_engineering",
+          "activity_zh": "天然酶理性改造",
+          "task": "single_site_stability_scoring",
+          "task_zh": "通用单点折叠热稳定性打分"
+        }
+      ],
+      "object_tags": [
+        "enzyme",
+        "酶",
+        "thermostability",
+        "single_site_only"
+      ],
+      "acts_on": {
+        "designed_entity": null,
+        "evaluated_entity": "enzyme_variant_panel"
+      },
+      "produces": {
+        "entity_type": "enzyme_stability_scores"
+      },
+      "extra_aliases": [
+        "通用SA-MPNN",
+        "任意亲本SA-MPNN"
+      ],
+      "extra_tags": [
+        "sa_mpnn",
+        "thermostability",
+        "single_site_bounded"
+      ],
+      "extra_tags_zh": [
+        "热稳定性打分",
+        "单点稳定性"
+      ]
+    },
+    {
+      "capability_version": "enzyme-thermompnn@1",
+      "provider": "org.gx.enzyme-epistasis@1.0.0",
+      "portable_sha256": "2df6ddf78a82dfe643f2373643dabb9309876a7dcb932f50b41d8d621cf5adcd",
+      "provider_sha256": "fad2863c704b8c652bd051db3f836a1ab37baf55b707220e36484775286de3f9",
+      "views": [
+        "model",
+        "evaluation"
+      ],
+      "resource_form": "model",
+      "implementation_mode": "deep_learning_model",
+      "step_purposes": [
+        "single_site_stability_prediction"
+      ],
+      "taxonomy_paths": [
+        {
+          "domain": "biocatalysis_and_enzyme_engineering",
+          "domain_zh": "生物催化与酶工程",
+          "activity": "rational_enzyme_engineering",
+          "activity_zh": "天然酶理性改造",
+          "task": "single_site_stability_scoring",
+          "task_zh": "通用单点折叠热稳定性打分"
+        }
+      ],
+      "object_tags": [
+        "enzyme",
+        "酶",
+        "thermostability",
+        "single_site_only"
+      ],
+      "acts_on": {
+        "designed_entity": null,
+        "evaluated_entity": "enzyme_variant_panel"
+      },
+      "produces": {
+        "entity_type": "enzyme_stability_scores"
+      },
+      "extra_aliases": [
+        "通用ThermoMPNN",
+        "任意亲本ThermoMPNN"
+      ],
+      "extra_tags": [
+        "thermompnn",
+        "thermostability",
+        "single_site_bounded"
+      ],
+      "extra_tags_zh": [
+        "热稳定性打分",
+        "单点稳定性"
+      ]
+    },
+    {
+      "capability_version": "enzyme-mpnn-epistasis@1",
+      "provider": "org.gx.enzyme-epistasis@1.0.0",
+      "portable_sha256": "3038b61ffd78ee267a9c0546e299ed435c3bb3af0e22e77f2de910c2ef37f786",
+      "provider_sha256": "fad2863c704b8c652bd051db3f836a1ab37baf55b707220e36484775286de3f9",
+      "views": [
+        "model",
+        "evaluation"
+      ],
+      "resource_form": "model",
+      "implementation_mode": "deep_learning_model",
+      "step_purposes": [
+        "multi_mutation_epistasis_scoring"
+      ],
+      "taxonomy_paths": [
+        {
+          "domain": "biocatalysis_and_enzyme_engineering",
+          "domain_zh": "生物催化与酶工程",
+          "activity": "rational_enzyme_engineering",
+          "activity_zh": "天然酶理性改造",
+          "task": "epistasis_coupled_stability_scoring",
+          "task_zh": "多点突变联合似然上位效应评分"
+        },
+        {
+          "domain": "biocatalysis_and_enzyme_engineering",
+          "domain_zh": "生物催化与酶工程",
+          "activity": "catalytic_structure_and_activity_evaluation",
+          "activity_zh": "催化结构与活性评测",
+          "task": "epistasis_coupled_stability_scoring",
+          "task_zh": "多点突变联合似然上位效应评分"
+        }
+      ],
+      "object_tags": [
+        "enzyme",
+        "酶",
+        "epistasis",
+        "multi_mutation",
+        "joint_nll",
+        "ligand_context"
+      ],
+      "acts_on": {
+        "designed_entity": null,
+        "evaluated_entity": "enzyme_variant_panel"
+      },
+      "produces": {
+        "entity_type": "enzyme_stability_scores"
+      },
+      "extra_aliases": [
+        "上位效应打分",
+        "上位效應打分",
+        "联合负对数似然",
+        "聯合負對數似然",
+        "LigandMPNN epistasis",
+        "delta-Joint-NLL"
+      ],
+      "extra_tags": [
+        "epistasis",
+        "joint_nll",
+        "ligandmpnn",
+        "multi_mutation"
+      ],
+      "extra_tags_zh": [
+        "上位效应",
+        "双点突变耦合",
+        "联合负对数似然"
+      ]
+    },
+    {
+      "capability_version": "enzyme-epistasis-review@1",
+      "provider": "org.gx.enzyme-epistasis@1.0.0",
+      "portable_sha256": "95eba243536046118fd6ce0300ad0940bce90fe7032f78647d9c0e9c7a9f3fd9",
+      "provider_sha256": "fad2863c704b8c652bd051db3f836a1ab37baf55b707220e36484775286de3f9",
+      "views": [
+        "evaluation"
+      ],
+      "resource_form": "evaluator",
+      "implementation_mode": "deterministic_algorithm",
+      "step_purposes": [
+        "epistasis_joint_adjudication"
+      ],
+      "taxonomy_paths": [
+        {
+          "domain": "biocatalysis_and_enzyme_engineering",
+          "domain_zh": "生物催化与酶工程",
+          "activity": "catalytic_structure_and_activity_evaluation",
+          "activity_zh": "催化结构与活性评测",
+          "task": "epistasis_and_stage_aware_review",
+          "task_zh": "上位效应与四阶段终点综合联评"
+        }
+      ],
+      "object_tags": [
+        "enzyme",
+        "酶",
+        "epistasis",
+        "beats_best_single",
+        "stage_aware_review"
+      ],
+      "acts_on": {
+        "designed_entity": null,
+        "evaluated_entity": "enzyme_variant_panel"
+      },
+      "produces": {
+        "entity_type": "enzyme_epistasis_review"
+      },
+      "optional_input_roles": [
+        "single_site_a",
+        "single_site_b"
+      ],
+      "extra_aliases": [
+        "上位效应联评",
+        "上位效應聯評",
+        "多点突变综合评审",
+        "多點突變綜合評審",
+        "enzyme epistasis review"
+      ],
+      "extra_tags": [
+        "epistasis_review",
+        "beats_best_single",
+        "stage_aware_review"
+      ],
+      "extra_tags_zh": [
+        "上位效应联评",
+        "双点优于最佳单点",
+        "四阶段终点区分"
+      ]
+    },
+    {
+      "capability_version": "enzyme-atlas-search@1",
+      "provider": "org.gx.enzyme-atlas@1.0.0",
+      "portable_sha256": "175daccb7bd1fb82b0ff497ad3a6efbaa2cf8eb730822e95c0ef566bf8789e58",
+      "provider_sha256": "4d23ac7c79032475747cdcdc8f3029f53f4bbda616a9307214874947ae066697",
+      "views": [
+        "data_retrieval"
+      ],
+      "resource_form": "database",
+      "implementation_mode": "database_query",
+      "step_purposes": [
+        "cross_species_reaction_mining"
+      ],
+      "taxonomy_paths": [
+        {
+          "domain": "biocatalysis_and_enzyme_engineering",
+          "domain_zh": "生物催化与酶工程",
+          "activity": "reaction_mining",
+          "activity_zh": "反应检索与挖酶",
+          "task": "cross_species_reaction_and_kinetics_search",
+          "task_zh": "按反应跨物种挖酶与实测动力学检索"
+        }
+      ],
+      "object_tags": [
+        "enzyme",
+        "酶",
+        "reaction",
+        "rhea",
+        "catlog",
+        "brenda",
+        "sabio_rk"
+      ],
+      "acts_on": {
+        "designed_entity": null,
+        "evaluated_entity": "chemical_reaction"
+      },
+      "produces": {
+        "entity_type": "enzyme_atlas_search"
+      },
+      "extra_aliases": [
+        "按反应挖酶",
+        "按反應挖酶",
+        "跨物种挖酶",
+        "跨物種挖酶",
+        "enzyme atlas search",
+        "Rhea CatLog search"
+      ],
+      "extra_tags": [
+        "reaction_mining",
+        "enzyme_atlas",
+        "cross_species",
+        "rhea",
+        "catlog"
+      ],
+      "extra_tags_zh": [
+        "按反应挖酶",
+        "跨物种酶检索",
+        "纯化酶实测证据"
+      ]
+    },
+    {
+      "capability_version": "enzyme-catalytic-motif-extract@1",
+      "provider": "org.gx.enzyme-atlas@1.0.0",
+      "portable_sha256": "499a013f358dd47326f51cf69efa029de870d83efaa1cb1e546cd78dfd6fa860",
+      "provider_sha256": "4d23ac7c79032475747cdcdc8f3029f53f4bbda616a9307214874947ae066697",
+      "views": [
+        "data_processing",
+        "feature"
+      ],
+      "resource_form": "tool",
+      "implementation_mode": "deterministic_algorithm",
+      "step_purposes": [
+        "catalytic_motif_extraction"
+      ],
+      "taxonomy_paths": [
+        {
+          "domain": "biocatalysis_and_enzyme_engineering",
+          "domain_zh": "生物催化与酶工程",
+          "activity": "reaction_mining",
+          "activity_zh": "反应检索与挖酶",
+          "task": "catalytic_motif_and_core_extraction",
+          "task_zh": "催化三联体与三维催化基序提取"
+        },
+        {
+          "domain": "biocatalysis_and_enzyme_engineering",
+          "domain_zh": "生物催化与酶工程",
+          "activity": "de_novo_enzyme_design",
+          "activity_zh": "从头酶支架设计",
+          "task": "theozyme_motif_preparation",
+          "task_zh": "从头造酶理论酶基序提取"
+        }
+      ],
+      "object_tags": [
+        "enzyme",
+        "酶",
+        "catalytic_motif",
+        "theozyme",
+        "mcsa",
+        "active_site"
+      ],
+      "acts_on": {
+        "designed_entity": "catalytic_motif",
+        "evaluated_entity": "enzyme_structure"
+      },
+      "produces": {
+        "entity_type": "catalytic_motif"
+      },
+      "extra_aliases": [
+        "提取催化三联体基序",
+        "提取催化三聯體基序",
+        "催化基序提取",
+        "extract catalytic triad motif",
+        "theozyme extraction"
+      ],
+      "extra_tags": [
+        "catalytic_motif",
+        "theozyme",
+        "catalytic_triad",
+        "mcsa",
+        "active_site_protection"
+      ],
+      "extra_tags_zh": [
+        "提取催化三联体基序",
+        "催化基序",
+        "催化核心保护",
+        "从头酶设计"
+      ]
+    },
+    {
+      "capability_version": "ligandmpnn-enzyme-design@1",
+      "provider": "org.gx.seq-ligandmpnn@1.0.0",
+      "portable_sha256": "31ae1484c91693b88db0fd6d8a43818ee3352ced45d1ba7caae15e809db887b0",
+      "provider_sha256": "c0cb72efe0df73f26c38c7f95c05005c4102fd32998c27d9a1c08138a28720ab",
+      "views": [
+        "model"
+      ],
+      "resource_form": "model",
+      "implementation_mode": "deep_learning_model",
+      "step_purposes": [
+        "ligand_aware_sequence_design"
+      ],
+      "taxonomy_paths": [
+        {
+          "domain": "biocatalysis_and_enzyme_engineering",
+          "domain_zh": "生物催化与酶工程",
+          "activity": "de_novo_enzyme_design",
+          "activity_zh": "从头酶支架设计",
+          "task": "ligand_and_metal_aware_inverse_folding",
+          "task_zh": "带底物与金属辅因子感知的逆折叠序列设计"
+        },
+        {
+          "domain": "biocatalysis_and_enzyme_engineering",
+          "domain_zh": "生物催化与酶工程",
+          "activity": "rational_enzyme_engineering",
+          "activity_zh": "天然酶理性改造",
+          "task": "second_shell_pocket_sequence_design",
+          "task_zh": "催化位点锁定的第二层口袋序列设计"
+        }
+      ],
+      "object_tags": [
+        "enzyme",
+        "酶",
+        "ligand",
+        "metal_cofactor",
+        "de_novo_enzyme",
+        "inverse_folding"
+      ],
+      "acts_on": {
+        "designed_entity": "enzyme_sequence",
+        "evaluated_entity": "holo_enzyme_backbone"
+      },
+      "produces": {
+        "entity_type": "enzyme_designed_sequences"
+      },
+      "extra_aliases": [
+        "带配体序列设计",
+        "帶配體序列設計",
+        "配体感知逆折叠",
+        "配體感知逆折疊",
+        "从头酶设计",
+        "從頭酶設計",
+        "從頭造酶",
+        "ligand-aware sequence design",
+        "de novo enzyme design"
+      ],
+      "extra_tags": [
+        "ligandmpnn",
+        "ligand_aware_sequence_design",
+        "de_novo_enzyme",
+        "metal_cofactor",
+        "catalytic_conservation"
+      ],
+      "extra_tags_zh": [
+        "带配体序列设计",
+        "从头酶设计",
+        "从头造酶",
+        "金属辅因子感知",
+        "催化位点守恒"
+      ]
+    },
+    {
+      "capability_version": "eval-enzyme-holo@1",
+      "provider": "org.gx.eval-enzyme-holo@1.0.0",
+      "portable_sha256": "d85135e71078fe4f291ded1f8d8b7bc6c65b46b98b54a4b8df90b0a5ba9c6b3b",
+      "provider_sha256": "094533fa06d26ae7293fc387c8a2a792accec14771db390f5fb799c22403d6fd",
+      "views": [
+        "evaluation"
+      ],
+      "resource_form": "evaluator",
+      "implementation_mode": "deterministic_algorithm",
+      "step_purposes": [
+        "holo_catalytic_geometry_evaluation"
+      ],
+      "taxonomy_paths": [
+        {
+          "domain": "biocatalysis_and_enzyme_engineering",
+          "domain_zh": "生物催化与酶工程",
+          "activity": "catalytic_structure_and_activity_evaluation",
+          "activity_zh": "催化结构与活性评测",
+          "task": "holo_cofold_and_nac_geometry_audit",
+          "task_zh": "全酶Holo共折叠与准催化态NAC几何评测"
+        },
+        {
+          "domain": "biocatalysis_and_enzyme_engineering",
+          "domain_zh": "生物催化与酶工程",
+          "activity": "de_novo_enzyme_design",
+          "activity_zh": "从头酶支架设计",
+          "task": "de_novo_enzyme_blind_fold_audit",
+          "task_zh": "从头造酶无模板共折叠催化几何评测"
+        }
+      ],
+      "object_tags": [
+        "enzyme",
+        "酶",
+        "holo_enzyme",
+        "nac_geometry",
+        "catalytic_motif",
+        "de_novo_enzyme"
+      ],
+      "acts_on": {
+        "designed_entity": null,
+        "evaluated_entity": "holo_enzyme_structure"
+      },
+      "produces": {
+        "entity_type": "eval_enzyme_holo"
+      },
+      "optional_input_roles": [
+        "apo_structure"
+      ],
+      "extra_aliases": [
+        "酶底物共折叠催化几何",
+        "酶底物共折疊催化幾何",
+        "全酶共折叠评测",
+        "全酶共折疊評測",
+        "准催化态几何评测",
+        "準催化態幾何評測",
+        "enzyme substrate cofold catalytic geometry",
+        "holo NAC eval"
+      ],
+      "extra_tags": [
+        "eval_enzyme_holo",
+        "nac_geometry",
+        "motif_preorganization",
+        "blind_fold_audit",
+        "de_novo_enzyme"
+      ],
+      "extra_tags_zh": [
+        "酶底物共折叠催化几何",
+        "准催化态几何评测",
+        "催化基序预组织",
+        "从头酶设计",
+        "无模板盲折审计"
+      ]
     }
   ]
 }

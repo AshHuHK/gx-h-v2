@@ -1,0 +1,36 @@
+{
+  "schema": "gx.knowledge-skill/1",
+  "reference": "enzyme-discovery-design-playbook@1.0.0",
+  "category": "enzyme_engineering",
+  "title": "Dual-Track Enzyme Discovery, Multi-Mutation Epistasis & De Novo Catalytic Scaffold Playbook (1.0.0)",
+  "purpose": "Guide optional autonomous selection or parallel branching between Track A (natural enzyme mining, whitelist-free multi-mutation rational engineering, and {WT, A, B, AB} epistasis adjudication) and Track B (3D catalytic-motif-seeded de novo scaffold generation, ligand/metal-aware LigandMPNN sequence design, and blind template-free Holo NAC geometric evaluation) for any target chemical reaction.",
+  "inputs": [
+    "Target chemical reaction (Rhea ID / EC / substrate SMILES / reaction direction) and operating window",
+    "Optional parent structure/FASTA or curated 3D catalytic motif specification"
+  ],
+  "outputs": [
+    "Side-by-side Track A natural variant recommendation (lowest wet-lab risk) and optional Track B de novo catalytic scaffold candidate with explicit geometric vs experimental evidence boundaries"
+  ],
+  "instructions": [
+    "Track A (Natural Mining & Multi-Mutation Engineering): Mine cross-species candidates via enzyme-atlas-search@1 (Rhea 143 x Swiss-Prot, CatLog, BRENDA/SABIO-RK) alongside Horizyn-1/EzHit; separate purified-enzyme measurements from annotations.",
+    "Protect Catalytic Core: Extract catalytic-motif.json via enzyme-catalytic-motif-extract@1 and pass protected_residues to enzyme-panel-build@1 so catalytic residues remain locked unless constructing an explicit knockout control.",
+    "Build Whitelist-Free Multi-Mutation Panel: Use enzyme-panel-build@1 for any parent FASTA/JSON, PDB/mmCIF structure, construct_crosswalk offset, arbitrary substrate SMILES, and 1..K mutations including {WT, A, B, AB} quads.",
+    "Honest Multi-Model Scoring & Epistasis Review: Score WT/A/B/AB with full-sequence enzyme-catapro@1, enzyme-catpred@1, enzyme-dltkcat@1 and coupled structural enzyme-mpnn-epistasis@1 (delta-Joint-NLL); keep single-site enzyme-sa-mpnn@1 and enzyme-thermompnn@1 quarantined as UNASSESSED (single_site_model_scope) on multi-mutants; adjudicate epsilon and beats_best_single via enzyme-epistasis-review@1.",
+    "Track B (Optional Parallel De Novo Enzyme Branch): Seed AP.Novo@4 or RFD4 with catalytic-motif.json -> design sequence with substrate/metal context via ligandmpnn-enzyme-design@1 (0 catalytic mutations exit audit) -> blind Holo co-fold with templates=off and design_msa=empty -> evaluate 4 segregated tiers via eval-enzyme-holo@1.",
+    "Honest Local Host Asset Status: CLIPZyme (gx-clipzyme-mcp), local M-CSA/SIFTS/FireProtDB2/EnzEngDB database dumps, and gx-esm are L1_UNCONFIGURED_BLOCKED on this host and must never be fabricated."
+  ],
+  "limitations": "Knowledge-only reference card; grants no execution authority and imposes no mandatory DAG. Computational folding confidence, LigandMPNN Joint-NLL, kinetic point estimates, and Holo NAC geometry never establish experimental catalytic activity.",
+  "aliases": [
+    "enzyme-discovery-design-playbook",
+    "dual-track-enzyme-playbook",
+    "de-novo-enzyme-playbook",
+    "enzyme-epistasis-sop"
+  ],
+  "source": {
+    "origin": "GX Dual-Track Enzyme Discovery & De Novo Design Playbook 1.0.0",
+    "locator": "source.txt, sections 1-3",
+    "sha256": "ac349eb6ae3746aa40c2a75808f47deb6330abd1da41d86a9abe6c72fc1c52ff",
+    "char_start": 0,
+    "quote": "GX Dual-Track Enzyme Discovery, Multi-Mutation Epistasis, and De Novo Catalytic Scaffold Playbook (1.0.0)."
+  }
+}

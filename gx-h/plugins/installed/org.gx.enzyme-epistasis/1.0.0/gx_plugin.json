@@ -1,0 +1,45 @@
+{
+  "id": "org.gx.enzyme-epistasis",
+  "version": "1.0.0",
+  "api_version": "1.0",
+  "kind": "bundle",
+  "entrypoint": "plugin:register",
+  "gx_compat": ">=3.0,<4.0",
+  "dependencies": [
+    {
+      "id": "org.gx.enzyme-panel",
+      "version": "1.0.0"
+    },
+    {
+      "id": "org.gx.glycosidase-stability",
+      "version": "1.0.0"
+    },
+    {
+      "id": "org.gx.glycosidase-activity",
+      "version": "1.0.0"
+    }
+  ],
+  "labels": {
+    "gx_capability_collections": "enzyme_stability,enzyme_activity",
+    "gx_catalog_aliases": "enzyme-epistasis,multi-mutation scoring,epistasis review,LigandMPNN Joint-NLL,上位效应联评,多点突变打分,双点组合评审,任意亲本酶打分",
+    "gx_capability_tags": "enzyme_epistasis,multi_mutation,joint_nll,catapro,catpred,dltkcat,sa_mpnn,thermompnn,stage_aware_review",
+    "gx_capability_tags_zh": "上位效应,多点突变,双点突变,联合负对数似然,酶活性预测,酶热稳定性,四阶段终点联评"
+  },
+  "extensions": [
+    {"id": "enzyme-catapro", "contract": "capability", "version": "1.0"},
+    {"id": "enzyme-catapro-binding", "contract": "goal_method", "version": "1.0"},
+    {"id": "enzyme-catpred", "contract": "capability", "version": "1.0"},
+    {"id": "enzyme-catpred-binding", "contract": "goal_method", "version": "1.0"},
+    {"id": "enzyme-dltkcat", "contract": "capability", "version": "1.0"},
+    {"id": "enzyme-dltkcat-binding", "contract": "goal_method", "version": "1.0"},
+    {"id": "enzyme-sa-mpnn", "contract": "capability", "version": "1.0"},
+    {"id": "enzyme-sa-mpnn-binding", "contract": "goal_method", "version": "1.0"},
+    {"id": "enzyme-thermompnn", "contract": "capability", "version": "1.0"},
+    {"id": "enzyme-thermompnn-binding", "contract": "goal_method", "version": "1.0"},
+    {"id": "enzyme-mpnn-epistasis", "contract": "capability", "version": "1.0"},
+    {"id": "enzyme-mpnn-epistasis-binding", "contract": "goal_method", "version": "1.0"},
+    {"id": "enzyme-epistasis-review", "contract": "capability", "version": "1.0"},
+    {"id": "enzyme-epistasis-review-binding", "contract": "goal_method", "version": "1.0"}
+  ],
+  "description": "Whitelist-free multi-mutation (1..K) enzyme activity/stability scoring and epistasis joint review: full-sequence CataPro/CatPred/DLTKcat, single-site-bounded SA-MPNN/ThermoMPNN (strictly UNASSESSED for multi-mutants), true coupled LigandMPNN/ProteinMPNN delta-Joint-NLL, and stage-aware {WT, A, B, AB} epistasis review."
+}

@@ -10,6 +10,16 @@ def _excerpt(text, limit):
     sentences = list(re.finditer(r"[。！？]|[.!?](?=\s|$)", part))
     if sentences:
         return part[:sentences[-1].end()] + " …"
+    # Avoid hacking a single long sentence mid-clause or mid-number: finish within a bounded lookahead
+    # or fall back to a clean clause/whitespace boundary.
+    ext = text[:limit + 60]
+    next_sent = re.search(r"[。！？]|[.!?](?=\s|$)", ext[limit:])
+    if next_sent:
+        end_pos = limit + next_sent.end()
+        return text[:end_pos] + (" …" if end_pos < len(text) else "")
+    clauses = list(re.finditer(r"[；;，,、]|\s+", part))
+    if clauses and clauses[-1].start() >= limit // 2:
+        return part[:clauses[-1].start()].rstrip("；;，,、 ") + "…"
     return part.rstrip() + "…"
 
 
@@ -187,8 +197,10 @@ def complete_decision(result):
     chinese = language == "zh" if language else bool(re.search(r"[\u3400-\u9fff]", result["goal"]))
     def label(en, zh):
         return zh if chinese else en
-    lines = [label("# Closing decision", "# 完整结题决定"), "",
-             rendered["reason"], "", rendered["rationale"], ""]
+    opening = [p for p in dict.fromkeys([rendered["reason"].strip(), rendered["rationale"].strip()]) if p]
+    lines = [label("# Closing decision", "# 完整结题决定"), ""]
+    for para in opening:
+        lines.extend([para, ""])
     if rendered["unresolved"]:
         lines.extend([label("## Limitations", "## 适用范围与未决问题"), "",
                       *("- " + item for item in rendered["unresolved"]), ""])
@@ -275,9 +287,15 @@ def page(result):
     enzyme_summary = result.get("enzyme_formal_summary")
     formal_readings = result.get("formal_readings") or []
     formal_audit = result.get("formal_reading_audit") or {}
+    goal_text = " ".join(str(result.get("goal") or "").split())
+    goal_header = (
+        [f"> {tr('Objective', '研究目标')}{tr(': ', '：')}{_excerpt(goal_text, 180 if zh else 260)}", ""]
+        if goal_text
+        else []
+    )
     if isinstance(enzyme_summary, dict) and not (isinstance(gp, dict) and gp.get("grounded_from_evidence_table")):
         from . import enzyme_report_projection
-        lines = [tr("# Research findings", "# 研究结论"), ""]
+        lines = [tr("# Research findings", "# 研究结论"), "", *goal_header]
         if enzyme_summary.get("overclaim_detected"):
             lines.extend([enzyme_summary.get("grounded_summary") or "", ""])
             lines.extend([enzyme_report_projection.render_markdown(enzyme_summary, zh=zh).rstrip("\n"), ""])
@@ -299,7 +317,7 @@ def page(result):
             lines.extend([enzyme_report_projection.render_markdown(enzyme_summary, zh=zh).rstrip("\n"), ""])
     elif isinstance(gp, dict) and isinstance(ev_table, dict):
         from . import evidence_audit_closeout
-        lines = [gp.get("title") or tr("# Research findings", "# 研究结论"), ""]
+        lines = [gp.get("title") or tr("# Research findings", "# 研究结论"), "", *goal_header]
         if formal_readings and formal_audit.get("overclaim_detected") and not gp.get("grounded_from_evidence_table"):
             lines.extend([formal_audit.get("formal_summary") or "", ""])
             lines.extend(_formal_readings_table(formal_readings, zh))
@@ -334,7 +352,7 @@ def page(result):
                 ])
             finding = gp.get("core_conclusion") or ""
     elif formal_readings and formal_audit.get("overclaim_detected"):
-        lines = [tr("# Research findings", "# 研究结论"), "", formal_audit.get("formal_summary") or "", ""]
+        lines = [tr("# Research findings", "# 研究结论"), "", *goal_header, formal_audit.get("formal_summary") or "", ""]
         lines.extend(_formal_readings_table(formal_readings, zh))
         orig_bits = [p for p in dict.fromkeys([final["reason"].strip(), final["rationale"].strip()]) if p]
         if orig_bits:
@@ -346,7 +364,7 @@ def page(result):
             ])
         finding = formal_audit.get("formal_summary") or ""
     else:
-        lines = [tr("# Research findings", "# 研究结论"), ""]
+        lines = [tr("# Research findings", "# 研究结论"), "", *goal_header]
         reason = _excerpt(final["reason"], 133 if zh else 230)
         finding = _finding(final["rationale"], 185 if zh else 350)
         for text in dict.fromkeys([reason, finding]):

@@ -1,0 +1,90 @@
+{
+  "entry_script": "job-scripts/atlas_search.py",
+  "manifest": {
+    "capability_id": "enzyme-atlas-search",
+    "version": "1",
+    "kind": "SCIENTIFIC_TOOL",
+    "env_id": "control-plane-python",
+    "entry": {
+      "argv_template": [
+        "{env.python}",
+        "-I",
+        "-B",
+        "{entry_script}",
+        "--query",
+        "{in.query}",
+        "--rhea-db",
+        "{data.0}",
+        "--sprot-db",
+        "{data.1}",
+        "--brenda-db",
+        "{data.2}",
+        "--catlog-gz",
+        "{data.3}",
+        "--out",
+        "{out.dir}"
+      ],
+      "cwd": "{out.dir}"
+    },
+    "method_card": {
+      "family": "enzyme_mining",
+      "objective": "Search cross-species natural enzymes, reactions, and experimental kinetics across local Rhea 143 x Swiss-Prot, CatLog, and BRENDA 2026.1 / SABIO-RK indexes by reaction, EC number, substrate name/SMILES, organism, UniProt ID, or sequence motif.",
+      "mechanism": "Queries portable mounted SQLite and JSONL.GZ enzyme databases offline, distinguishes purified-enzyme measurements from crude extracts and database annotations, and transparently records local L3 vs L1 asset readiness.",
+      "estimator": "Deterministic SQLite/JSONL retrieval and evidence-tier classification.",
+      "training_data_lineage": "Local public Rhea 143, Swiss-Prot, CatLog snapshot_20261030, BRENDA 2026.1, and SABIO-RK snapshots."
+    },
+    "source": {
+      "path": "{harness}/plugins/installed/org.gx.enzyme-atlas/1.0.0/job-scripts/atlas_search.py",
+      "sha256": "c001e4ba55d1b3daec943f18dba17c8bff5ae01499b451a5b13306bc50a4c2ae"
+    },
+    "licence": "GX release source; underlying public enzyme databases retain upstream licenses.",
+    "licence_basis": "Public Rhea/UniProt/CatLog/BRENDA/SABIO-RK snapshots mounted under science-assets.",
+    "resources": {
+      "cpu_threads": 1,
+      "memory_mib": 1024,
+      "wall_seconds": 120
+    },
+    "weights": [],
+    "required_data": [
+      "{harness}/var/science-assets/yeast-archive-20261202/indexes/reaction-names/rhea143.sqlite",
+      "{harness}/var/science-assets/yeast-archive-20261202/indexes/rhea143-sprot2026_04/lookup.sqlite",
+      "{harness}/var/science-assets/yeast-archive-20261202/kinetics/brenda2026.1-sabio20261202-v2.sqlite",
+      "{harness}/var/science-assets/catlog/catlog-enriched.f1dcc9087f9c.jsonl.gz"
+    ],
+    "outputs": [
+      {
+        "name": "report.json",
+        "kind": "file:enzyme_atlas_search",
+        "required": true,
+        "nature": "observed",
+        "media_type": "application/json",
+        "source_roles": [
+          "query"
+        ],
+        "metric_specs": {
+          "n_catlog_records": {
+            "reader": "json/1",
+            "op": "integer/1",
+            "pointer": "/summary/n_catlog_records",
+            "unit": "records",
+            "places": 0,
+            "scope": {
+              "schema": "/schema"
+            }
+          },
+          "n_rhea_reactions": {
+            "reader": "json/1",
+            "op": "integer/1",
+            "pointer": "/summary/n_rhea_reactions",
+            "unit": "reactions",
+            "places": 0,
+            "scope": {
+              "schema": "/schema"
+            }
+          }
+        }
+      }
+    ],
+    "limitations": "Offline snapshot coverage only; local M-CSA, SIFTS, FireProtDB2, and EnzEngDB dumps are L1_UNCONFIGURED_BLOCKED on this host."
+  }
+}

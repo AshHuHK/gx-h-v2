@@ -1,0 +1,16 @@
+{
+  "id": "org.gx.knowledge.enzyme-discovery-design-playbook",
+  "version": "1.0.0",
+  "api_version": "1.0",
+  "kind": "knowledge",
+  "gx_compat": ">=3.0,<4.0",
+  "dependencies": [],
+  "extensions": [],
+  "labels": {
+    "gx_capability_collections": "enzyme_mining,enzyme_stability,enzyme_activity",
+    "gx_catalog_aliases": "enzyme-playbook,dual-track enzyme design,de novo enzyme design,从头酶设计,从头造酶,挖酶改酶双轨指南,酶工程SOP",
+    "gx_capability_tags": "enzyme_engineering,de_novo_enzyme,dual_track,epistasis,catalytic_motif,ligandmpnn,holo_nac,playbook,knowledge_only",
+    "gx_capability_tags_zh": "从头造酶,从头酶设计,按反应挖酶,天然酶改造,上位效应,催化基序,带配体序列设计,酶底物共折叠催化几何,双轨指南"
+  },
+  "description": "GX Dual-Track Enzyme Discovery, Multi-Mutation Epistasis & De Novo Catalytic Scaffold Playbook (1.0.0): non-mandatory cognitive reference card connecting Track A (enzyme-atlas-search@1, enzyme-panel-build@1, multi-mutation CataPro/CatPred/DLTKcat, LigandMPNN delta-Joint-NLL, enzyme-epistasis-review@1) and Track B (enzyme-catalytic-motif-extract@1, AP.Novo@4/RFD4, ligandmpnn-enzyme-design@1, blind Holo co-fold + eval-enzyme-holo@1) with honest local asset boundaries."
+}

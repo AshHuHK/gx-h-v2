@@ -390,11 +390,16 @@ class EnzymePipelineV3Tests(unittest.TestCase):
                 self.assertEqual(rep_auto["target_endpoint_evaluation"]["status"], "UNASSESSED")
                 self.assertEqual(rep_auto["target_endpoint_evaluation"]["reason_code"], "time_stage_unverified")
 
-                # Registered endpoints n_variants, n_observed_variants, n_target_observed_variants readable by key
+                # Registered endpoints n_variants, n_observed_variants, n_target_observed_variants readable across pages
                 v6_goal.ensure_task(db, rid)
                 call_read = lead(db, rid, state)
-                ep_page = call_read("gx_read_artifact", {"ref": row_ext["result_ref"], "endpoint_offset": 0})
-                by_id = {r["id"]: int(str(r["value"]).split()[0]) for r in ep_page["endpoint_rows"]}
+                by_id = {}
+                offset = 0
+                while offset is not None:
+                    ep_page = call_read("gx_read_artifact", {"ref": row_ext["result_ref"], "endpoint_offset": offset})
+                    for r in ep_page["endpoint_rows"]:
+                        by_id[r["id"]] = int(str(r["value"]).split()[0])
+                    offset = ep_page.get("next_endpoint_offset")
                 self.assertEqual(by_id["n_variants"], 6)
                 self.assertEqual(by_id["n_observed_variants"], 0)
                 self.assertEqual(by_id["n_target_observed_variants"], 0)

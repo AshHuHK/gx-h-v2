@@ -1,0 +1,74 @@
+{
+  "entry_script": "job-scripts/motif_extract.py",
+  "manifest": {
+    "capability_id": "enzyme-catalytic-motif-extract",
+    "version": "1",
+    "kind": "SCIENTIFIC_TOOL",
+    "env_id": "control-plane-python",
+    "entry": {
+      "argv_template": [
+        "{env.python}",
+        "-I",
+        "-B",
+        "{entry_script}",
+        "--structure",
+        "{in.structure}",
+        "--motif-spec",
+        "{in.motif_spec}",
+        "--shared",
+        "{data.0}",
+        "--out",
+        "{out.dir}"
+      ],
+      "cwd": "{out.dir}"
+    },
+    "method_card": {
+      "family": "enzyme_mining",
+      "objective": "Extract a standardized dual-use 3D catalytic motif (gx.catalytic_motif/1) from a PDB/mmCIF structure and M-CSA/UniProt/explicit catalytic-site annotations for both natural-enzyme catalytic-core protection (Track A) and de novo theozyme scaffold seeding (Track B).",
+      "mechanism": "Maps catalytic residues (nucleophile, general acid/base, oxyanion hole, metal ligands) onto real structure coordinates, verifies residue identity and active atoms, captures substrate/cofactor/metal HETATM coordinates and NAC constraints, and fails closed with L1_UNCONFIGURED_BLOCKED if an unprovisioned local M-CSA DB lookup is requested without explicit annotations.",
+      "estimator": "Deterministic 3D coordinate extraction and residue identity verification.",
+      "training_data_lineage": "Deterministic geometric extraction; no ML weights."
+    },
+    "source": {
+      "path": "{harness}/plugins/installed/org.gx.enzyme-atlas/1.0.0/job-scripts/motif_extract.py",
+      "sha256": "57ad5d83e48afd872e3a430d73500ff0f1682527a9c2870253443635e8854f3e"
+    },
+    "licence": "GX release source.",
+    "licence_basis": "GX Python standard library implementation.",
+    "resources": {
+      "cpu_threads": 1,
+      "memory_mib": 512,
+      "wall_seconds": 60
+    },
+    "weights": [],
+    "required_data": [
+      "{harness}/plugins/installed/org.gx.enzyme-panel/1.0.0/enzyme_panel_lib.py"
+    ],
+    "outputs": [
+      {
+        "name": "catalytic-motif.json",
+        "kind": "file:catalytic_motif",
+        "required": true,
+        "nature": "analysis",
+        "media_type": "application/json",
+        "source_roles": [
+          "structure",
+          "motif_spec"
+        ],
+        "metric_specs": {
+          "n_catalytic_residues": {
+            "reader": "json/1",
+            "op": "integer/1",
+            "pointer": "/n_catalytic_residues",
+            "unit": "residues",
+            "places": 0,
+            "scope": {
+              "motif": "/motif_id"
+            }
+          }
+        }
+      }
+    ],
+    "limitations": "Local M-CSA/SIFTS DB snapshots are L1_UNCONFIGURED_BLOCKED on this host; requires supplied M-CSA JSON, UniProt active-site features, or explicit catalytic_residues alongside a 3D structure."
+  }
+}

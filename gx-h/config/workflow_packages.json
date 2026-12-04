@@ -479,6 +479,30 @@
     {
       "path": "org.gx.knowledge.macrocycle-design-playbook/2.2.0",
       "sha256": "498442507d79b7a467968a97b24d873c8ee5714ee6ab2c3612d26b0fa48a6855"
+    },
+    {
+      "path": "org.gx.enzyme-panel/1.0.0",
+      "sha256": "fdbf73873be711fd73db204d9e8174f88c4547df7e347f8cb04a3e1ff589ccac"
+    },
+    {
+      "path": "org.gx.enzyme-epistasis/1.0.0",
+      "sha256": "fad2863c704b8c652bd051db3f836a1ab37baf55b707220e36484775286de3f9"
+    },
+    {
+      "path": "org.gx.enzyme-atlas/1.0.0",
+      "sha256": "4d23ac7c79032475747cdcdc8f3029f53f4bbda616a9307214874947ae066697"
+    },
+    {
+      "path": "org.gx.seq-ligandmpnn/1.0.0",
+      "sha256": "c0cb72efe0df73f26c38c7f95c05005c4102fd32998c27d9a1c08138a28720ab"
+    },
+    {
+      "path": "org.gx.eval-enzyme-holo/1.0.0",
+      "sha256": "094533fa06d26ae7293fc387c8a2a792accec14771db390f5fb799c22403d6fd"
+    },
+    {
+      "path": "org.gx.knowledge.enzyme-discovery-design-playbook/1.0.0",
+      "sha256": "bd6c007cfe848ce0e1434f307472899ff1b9542794dc2c26d49d36c380c9430c"
     }
   ],
   "packages": [
@@ -618,6 +642,10 @@
         "yeast-reaction-index@3",
         "yeast-uniprot-record@3",
         "yeast-enzyme-mcp@3"
+      ],
+      "org.gx.enzyme-atlas@1.0.0": [
+        "enzyme-atlas-search@1",
+        "enzyme-catalytic-motif-extract@1"
       ]
     },
     "cpu_analysis": {
@@ -802,6 +830,10 @@
       ],
       "org.gx.enzyme-thermal@1.1.0": [
         "enzyme-thermal-evidence@2"
+      ],
+      "org.gx.enzyme-atlas@1.0.0": [
+        "enzyme-atlas-search@1",
+        "enzyme-catalytic-motif-extract@1"
       ]
     },
     "fold_orthogonal": {
@@ -866,6 +898,20 @@
         "sa-mpnn-stability@2",
         "thermompnn-stability@2",
         "glycosidase-stability-compare@2"
+      ],
+      "org.gx.enzyme-panel@1.0.0": [
+        "enzyme-panel-build@1"
+      ],
+      "org.gx.enzyme-epistasis@1.0.0": [
+        "enzyme-sa-mpnn@1",
+        "enzyme-thermompnn@1",
+        "enzyme-mpnn-epistasis@1"
+      ],
+      "org.gx.seq-ligandmpnn@1.0.0": [
+        "ligandmpnn-enzyme-design@1"
+      ],
+      "org.gx.eval-enzyme-holo@1.0.0": [
+        "eval-enzyme-holo@1"
       ]
     },
     "enzyme_activity": {
@@ -883,6 +929,21 @@
       ],
       "org.gx.glycosidase-activity@1.2.0": [
         "glycosidase-activity-review@3"
+      ],
+      "org.gx.enzyme-panel@1.0.0": [
+        "enzyme-panel-build@1"
+      ],
+      "org.gx.enzyme-epistasis@1.0.0": [
+        "enzyme-catapro@1",
+        "enzyme-catpred@1",
+        "enzyme-dltkcat@1",
+        "enzyme-epistasis-review@1"
+      ],
+      "org.gx.seq-ligandmpnn@1.0.0": [
+        "ligandmpnn-enzyme-design@1"
+      ],
+      "org.gx.eval-enzyme-holo@1.0.0": [
+        "eval-enzyme-holo@1"
       ]
     },
     "trehalase_design": {

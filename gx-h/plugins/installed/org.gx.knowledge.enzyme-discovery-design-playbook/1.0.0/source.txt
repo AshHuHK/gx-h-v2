@@ -1,0 +1,23 @@
+GX Dual-Track Enzyme Discovery, Multi-Mutation Epistasis, and De Novo Catalytic Scaffold Playbook (1.0.0).
+
+This knowledge-only reference card outlines an optional dual-track paradigm for tackling any target chemical reaction autonomously. It grants no execution lock-in and imposes zero mandatory DAGs: Run Lead decides whether to run Track A alone, Track B alone, or both tracks in parallel via open_branch based on the scientific question, effort tier, budget, and intermediate findings.
+
+1. Track A — Natural Enzyme Mining, Rational Engineering & Multi-Mutation Epistasis:
+   - Step A1 (Cross-Species Reaction Mining): Query enzyme-atlas-search@1 (Rhea 143 x Swiss-Prot, CatLog cross-species kinetics, BRENDA 2026.1 / SABIO-RK) alongside Horizyn-1 / EzHit / literature tools. Separate purified-enzyme measurements from crude extracts and database annotations.
+   - Step A2 (Catalytic Core Protection): Extract catalytic-motif.json via enzyme-catalytic-motif-extract@1 from the parent structure + UniProt active-site / M-CSA annotations so catalytic nucleophiles, acid/base pairs, oxyanion holes, and metal ligands are protected against unintended mutagenesis.
+   - Step A3 (Whitelist-Free Panel & Combinatorial Epistasis): Build a SHA-256-bound gx.enzyme_variant_panel/2 via enzyme-panel-build@1 supporting any parent sequence, PDB/mmCIF structure, construct_crosswalk offset, arbitrary substrate SMILES, and 1..K mutation combinations including {WT, A, B, AB} quads.
+   - Step A4 (Honest Multi-Model Scoring):
+     * Full-sequence kinetic models (enzyme-catapro@1, enzyme-catpred@1, enzyme-dltkcat@1): pass full reconstructed SHA-verified WT, single, and multi-mutant sequences directly.
+     * Coupled structural/sequence interaction scorer (enzyme-mpnn-epistasis@1): computes autoregressive delta-Joint-NLL(v vs WT) with ligand/metal context when present and genuine non-additive coupling epsilon.
+     * Single-site stability models (enzyme-sa-mpnn@1, enzyme-thermompnn@1): score single mutations natively; multi-point variants stay strictly UNASSESSED (single_site_model_scope) with additive_reference_only segregated.
+   - Step A5 (Stage-Aware & Epistasis Joint Review): Run enzyme-epistasis-review@1 to evaluate epsilon = M(AB) - [M(A)+M(B)-M(WT)] and beats_best_single separately across model predictions and same-stage experimental records (initial-rate, post-preheat residual, continuous timepoint rate, cumulative yield).
+
+2. Track B — Motif-Seeded De Novo Enzyme Design (Optional Parallel Branch):
+   - Step B1 (3D Catalytic Motif Extraction): Reuse catalytic-motif.json from Track A or a curated theozyme structure via enzyme-catalytic-motif-extract@1.
+   - Step B2 (De Novo Scaffold Generation): Generate compact scaffolds around the 3D catalytic motif using apnovo-motif-scaffold@4 or RFD4.
+   - Step B3 (Ligand- and Metal-Aware Inverse Folding): Run ligandmpnn-enzyme-design@1 with explicit substrate/TSA/cofactor/metal HETATM coordinates; catalytic residues are automatically locked and exit-audited for 0 mutations.
+   - Step B4 (Blind Holo Co-Fold & Four-Tier NAC Audit): Fold candidate scaffolds with AF3 / Boltz-2 / Protenix strictly under templates=off and design_msa=empty, then audit via eval-enzyme-holo@1 across four segregated tiers: global_scaffold_fold, symmetry-aware motif_preorganization (Apo vs Holo), holo_nac_geometry (metal coordination, clash < 2.0 A rejection, NAC distance/angle windows; UNASSESSED if Apo-only), and independent experimental_catalysis.
+
+3. Unified Side-by-Side Delivery & Host Asset Transparency:
+   - Present Track A ("lowest-risk fastest wet-lab natural variant candidate") alongside Track B ("high-novelty de novo catalytic scaffold candidate") with explicit geometric vs experimental evidence boundaries; computational geometry never proves experimental catalytic activity.
+   - Current host L1-blocked assets (unavailable offline; never fabricated): CLIPZyme (gx-clipzyme-mcp), local M-CSA/SIFTS/FireProtDB2/EnzEngDB database dumps, and gx-esm.

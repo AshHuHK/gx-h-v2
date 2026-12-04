@@ -1,0 +1,25 @@
+{
+  "id": "org.gx.eval-enzyme-holo",
+  "version": "1.0.0",
+  "api_version": "1.0",
+  "kind": "bundle",
+  "entrypoint": "plugin:register",
+  "gx_compat": ">=3.0,<4.0",
+  "dependencies": [
+    {
+      "id": "org.gx.enzyme-panel",
+      "version": "1.0.0"
+    }
+  ],
+  "labels": {
+    "gx_capability_collections": "enzyme_activity,enzyme_stability",
+    "gx_catalog_aliases": "eval-enzyme-holo,holo enzyme evaluation,NAC geometry,catalytic motif preorganization,酶底物共折叠催化几何,全酶共折叠评测,准催化态几何评测,催化基序预组织",
+    "gx_capability_tags": "enzyme_holo_eval,nac_geometry,motif_preorganization,de_novo_enzyme,blind_fold_audit,catalytic_geometry",
+    "gx_capability_tags_zh": "酶底物共折叠催化几何,准催化态评测,催化基序预组织,全酶共折叠评测,无模板盲折审计,金属配位核验"
+  },
+  "extensions": [
+    {"id": "eval-enzyme-holo", "contract": "capability", "version": "1.0"},
+    {"id": "eval-enzyme-holo-binding", "contract": "goal_method", "version": "1.0"}
+  ],
+  "description": "Four-tier Holo enzyme co-fold and Near-Attack Conformation (NAC) geometric evaluator: enforces template-free / empty-MSA anti-cheat audits on de novo scaffolds, computes symmetry-aware SO(3) catalytic motif heavy-atom RMSD (+ Apo vs Holo preorganization), checks metal/cofactor coordination, steric clashes (<2.0 A), and NAC attack geometry (honestly UNASSESSED on Apo-only structures), and separates experimental catalysis denominators."
+}

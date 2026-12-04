@@ -2,6 +2,7 @@
 
 from collections import Counter
 import json
+import re
 from dataclasses import dataclass
 
 from .. import budgets
@@ -926,6 +927,76 @@ def _parallel_slot_error(open_count, max_parallel, *, caller_scope="run"):
     )
 
 
+NATIVE_COMMISSION = "v62.native.consultation.commission"
+
+
+def _commission_question(text):
+    return ids.sha256_of_obj(" ".join(text.strip(" .!?;。！？；\n").casefold().split()))
+
+
+def _commission_prompt(text):
+    # Retain question and material identities, without logging a native assistant's prompt.
+    refs = set(re.findall(r"gxa_[0-9a-z]+", text))
+    for ref in refs:
+        text = text.replace(ref, "")
+    parts = [text, *re.split(r"[。！？；\n]|(?<=[.!?;])\s+", text)]
+    return dict(questions=sorted({_commission_question(part) for part in parts if part.strip()}),
+                material_refs=sorted(refs))
+
+
+def observe_native_commission(conn, run_id, method, params):
+    """Join the official spawn request and child activity by parent, turn and child task name."""
+    item = params.get("item") or {}
+    parent, turn = params.get("threadId"), params.get("turnId")
+    if not parent or not turn:
+        return
+    facts = []
+    if (method == "rawResponseItem/completed" and item.get("type") == "function_call"
+            and item.get("name") == "spawn_agent" and item.get("namespace") in (None, "collaboration", "multi_agent")):
+        try:
+            args = json.loads(item.get("arguments") or "{}")
+        except (ValueError, TypeError):
+            return
+        if isinstance(args, dict) and args.get("task_name") and isinstance(args.get("message"), str):
+            facts.append(dict(task_name=args["task_name"], **_commission_prompt(args["message"])))
+    elif method in ("item/started", "item/completed"):
+        if item.get("type") == "subAgentActivity" and item.get("kind") == "started":
+            path = item.get("agentPath") or ""
+            if path and item.get("agentThreadId"):
+                facts.append(dict(task_name=path.rsplit("/", 1)[-1], child=item["agentThreadId"]))
+        elif (item.get("type") == "collabAgentToolCall" and item.get("tool") in ("spawnAgent","spawn_agent")
+              and isinstance(item.get("prompt"), str)):
+            facts.extend(dict(child=child, **_commission_prompt(item["prompt"]))
+                         for child in item.get("receiverThreadIds", ()))
+    for fact in facts:
+        if not conn.execute("SELECT 1 FROM p0_roots WHERE run_id=? AND thread_id=?", (run_id, parent)).fetchone():
+            return
+        key = ids.sha256_of_obj([parent,turn,fact])
+        if not conn.execute("SELECT 1 FROM events WHERE run_id=? AND kind=? AND subject_id=?",
+                            (run_id,NATIVE_COMMISSION,key)).fetchone():
+            store.append_event(conn, run_id=run_id, kind=NATIVE_COMMISSION, actor=parent,
+                               subject_kind="native_delegation", subject_id=key, payload=dict(turn=turn, **fact))
+
+
+def _same_native_commission(conn, run_id, parent, child, turn, question, refs):
+    rows = conn.execute("""SELECT payload_json FROM events WHERE run_id=? AND actor=? AND kind=?
+        AND json_extract(payload_json,'$.turn')=? ORDER BY event_id""", (run_id,parent,NATIVE_COMMISSION,turn))
+    facts = [store.loads(row, "payload_json") for row in rows]
+    links = [f for f in facts if f.get("child") == child]
+    if not links:
+        # Earlier host versions kept only the active native-child meter.
+        return True
+    names = {f["task_name"] for f in links if f.get("task_name")}
+    question_key = _commission_question(question)
+    for fact in facts:
+        if not (fact.get("child") == child or fact.get("task_name") in names):
+            continue
+        named_refs = set(fact.get("material_refs", ()))
+        if (not named_refs or named_refs == set(refs)) and question_key in fact.get("questions", ()):
+            return True
+    return False
+
+
 def check_existing_delegation_status(
     conn,
     run_id,
@@ -936,6 +1007,8 @@ def check_existing_delegation_status(
     goal_version=None,
     caller_sha=None,
     accepted_caller_shas=None,
+    question=None,
+    input_refs=(),
 ):
     """Inspect existing delegated module records and live native subagents before opening a fallback or retry."""
     existing_module = None
@@ -978,7 +1051,8 @@ def check_existing_delegation_status(
             is_done = bool(cr["turn_count"] > 0 and cr["all_terminal"] and not cr["awaiting_turn"])
             if is_done:
                 completed_native_children += 1
-            elif is_active:
+            elif is_active and (question is None or _same_native_commission(
+                    conn, run_id, parent_thread_id, cr["child_id"], cr["owner_turn"], question, input_refs)):
                 active_native_children.append({
                     "child_id": cr["child_id"],
                     "owner_turn": cr["owner_turn"],
@@ -1170,6 +1244,7 @@ def _derive_minimal_open_fields(conn, run_id, ident, raw_payload, *, autonomous)
             goal_version=task_meta["goal_version"],
             caller_sha=caller_sha,
             accepted_caller_shas=accepted_caller_sha_tuple,
+            question=payload["focus"], input_refs=refs,
         )
         if status_check["existing_module"] is not None:
             _delegation_parent(conn, ident)

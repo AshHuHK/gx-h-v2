@@ -475,6 +475,9 @@ class Roots:
             if sender_pool is not None and sender_pool != pool_id:
                 return
         self.delivery.observe_descendant(method,p)
+        if method in ("rawResponseItem/completed", "item/started", "item/completed"):
+            from . import v62_modules
+            v62_modules.observe_native_commission(self.conn, self.run_id, method, p)
         if method == "thread/started":
             item = p["thread"]
             row = self.conn.execute("SELECT * FROM p0_roots WHERE run_id=? AND cwd=? AND state='creating'",

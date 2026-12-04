@@ -14,6 +14,6 @@ class DecidingGuidanceTests(unittest.TestCase):
             for new in (True, False):
                 with self.subTest(seat=actor.scope, new=new):
                     settings = study.roots._settings(study.roots._binding(actor.thread), new=new)
-                    self.assertIn("发现可能改变结论的证据时，当前负责人可直接复核、重算和修订，也可委派已有 Eval 子 Lead 或临时助手；"
-                                  "将受影响的判断和来源送达最终决策人，由其自主决定改判、补测或带分歧结题。",
-                                  settings["developerInstructions"])
+                    guide = settings["developerInstructions"]
+                    for decision in ("亲自或委派助手", "可续用已有 Eval", "最终决策人", "补测或带分歧结题"):
+                        self.assertIn(decision, guide)

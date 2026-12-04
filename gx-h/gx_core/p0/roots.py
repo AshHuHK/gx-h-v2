@@ -1568,9 +1568,8 @@ class Roots:
                                                     else v6_native.RESEARCH_INSTRUCTIONS)
                 if use_v2:
                     params["developerInstructions"] += (
-                        " For a short original-record check, give a same-pool native assistant the exact authorized refs. "
-                        "For quick same-pool lookups (checking method cards, field formats, repo adapters, or pitfalls), "
-                        "prefer a Codex native subagent: ask once and receive plain-text 'answer + citation' directly with "
+                        " For short checks of original records, method cards, formats or adapters, give a same-pool "
+                        "Codex native subagent the authorized refs and ask once for plain-text 'answer + citation' with "
                         "zero formal GX module and zero six-field report (invoke gx_flag_counterevidence ONLY if inspecting "
                         "originals/calibration tables reveals substantive counterevidence such as sample/label swap or "
                         "coordinate error). Reserve gx_open_module for stage Leads (L1), independent compute/parallel routes, "
@@ -1626,8 +1625,7 @@ class Roots:
                     " 批量使用陌生材料、证据发生分歧，或准备根据成功作业确定首选及重要定量结论时，"
                     "若判断依赖尚未核过的汇总，可亲自或委派助手从最可能改变决定的一项原始记录独立核对。"
                     "复用已有的同版本核查，让无关工作继续，由负责人决定重算、改判或保留分歧。"
-                    " 发现可能改变结论的证据时，当前负责人可直接复核、重算和修订，也可委派已有 Eval 子 Lead 或临时助手；"
-                    "将受影响的判断和来源送达最终决策人，由其自主决定改判、补测或带分歧结题。"
+                    " 可续用已有 Eval 核查。将实质反证、出处及受影响的判断送达最终决策人，由其决定补测或带分歧结题。"
                     " 如需更正，可发布附原件出处的修订产物，沿现有授权只复算受影响的下游，保留原作业及其版本。"
                 )
             if v62_native.PROPOSE_SKILL in granted_tools:

@@ -940,6 +940,18 @@ def _is_hex64(val: Any) -> bool:
     return isinstance(val, str) and bool(_HEX64_RE.match(val.strip()))
 
 
+def _declared_shas(*fields: Any) -> list[str]:
+    """Keep every distinct SHA declared for one input, including aggregate side receipts."""
+    shas = []
+    for field in fields:
+        for value in (field if isinstance(field, list) else (field,)):
+            if _is_hex64(value):
+                digest = value.strip().lower()
+                if digest not in shas:
+                    shas.append(digest)
+    return shas
+
+
 def _is_molecular_cohort_artifact(kind: str | None, cap_id: str | None, doc: Mapping[str, Any]) -> bool:
     """Return True only when an artifact with `candidates` is a genuine molecular/macrocycle evaluation cohort.
 
@@ -1191,9 +1203,6 @@ def build_evidence_table(
                 continue
             # Ingest EC3@2 and EC3@3 consensus reports into BOTH rows AND atomic evaluation_records!
             if doc.get("schema") in ("gx.eval_card_consensus/2", "gx.eval_card_consensus/3"):
-                def _is_sha64(v: Any) -> bool:
-                    return isinstance(v, str) and len(v.strip()) == 64 and all(c in "0123456789abcdefABCDEF" for c in v.strip())
-
                 for mol_index, mol in enumerate(doc.get("molecules") or ()):
                     if not isinstance(mol, dict):
                         continue
@@ -1206,46 +1215,18 @@ def build_evidence_table(
                     p_eng = mol.get("primary_engine") if isinstance(mol.get("primary_engine"), dict) else {}
                     s_eng = mol.get("secondary_engine") if isinstance(mol.get("secondary_engine"), dict) else {}
 
-                    p_struct_sha_raw = p_eng.get("structure_sha256") or mol.get("primary_structure_sha256") or doc.get("primary_structure_sha256")
-                    s_struct_sha_raw = s_eng.get("structure_sha256") or mol.get("secondary_structure_sha256") or doc.get("secondary_structure_sha256")
-                    p_struct_sha = p_struct_sha_raw.strip().lower() if _is_sha64(p_struct_sha_raw) else None
-                    s_struct_sha = s_struct_sha_raw.strip().lower() if _is_sha64(s_struct_sha_raw) else None
-
-                    p_decl_shas = [
-                        str(x).strip().lower()
-                        for x in (
-                            p_eng.get("all_declared_structure_shas")
-                            if isinstance(p_eng.get("all_declared_structure_shas"), list)
-                            else ([p_eng.get("declared_structure_sha256")] if p_eng.get("declared_structure_sha256") else [])
-                        )
-                        if _is_sha64(x)
-                    ]
-                    s_decl_shas = [
-                        str(x).strip().lower()
-                        for x in (
-                            s_eng.get("all_declared_structure_shas")
-                            if isinstance(s_eng.get("all_declared_structure_shas"), list)
-                            else ([s_eng.get("declared_structure_sha256")] if s_eng.get("declared_structure_sha256") else [])
-                        )
-                        if _is_sha64(x)
-                    ]
-
-                    p_crit_list = [str(x).strip().lower() for x in (p_eng.get("all_criteria_shas") or ()) if _is_sha64(x)]
-                    if not p_crit_list and _is_sha64(p_eng.get("evaluation_criteria_sha256")):
-                        p_crit_list = [str(p_eng["evaluation_criteria_sha256"]).strip().lower()]
-                    if not p_crit_list and _is_sha64(mol.get("primary_criteria_sha256")):
-                        p_crit_list = [str(mol["primary_criteria_sha256"]).strip().lower()]
-
-                    s_crit_list = [str(x).strip().lower() for x in (s_eng.get("all_criteria_shas") or ()) if _is_sha64(x)]
-                    if not s_crit_list and _is_sha64(s_eng.get("evaluation_criteria_sha256")):
-                        s_crit_list = [str(s_eng["evaluation_criteria_sha256"]).strip().lower()]
-                    if not s_crit_list and _is_sha64(mol.get("secondary_criteria_sha256")):
-                        s_crit_list = [str(mol["secondary_criteria_sha256"]).strip().lower()]
-
-                    mol_crit_raw = mol.get("criteria_sha256") or mol.get("evaluation_criteria_sha256") or doc.get("evaluation_criteria_sha256")
-                    mol_crit_sha = mol_crit_raw.strip().lower() if _is_sha64(mol_crit_raw) else (
-                        p_crit_list[0] if (len(p_crit_list) == 1 and p_crit_list == s_crit_list) else None
-                    )
+                    p_structures = _declared_shas(p_eng.get("structure_sha256"), mol.get("primary_structure_sha256"), doc.get("primary_structure_sha256"))
+                    s_structures = _declared_shas(s_eng.get("structure_sha256"), mol.get("secondary_structure_sha256"), doc.get("secondary_structure_sha256"))
+                    p_struct_sha = next(iter(p_structures), None)
+                    s_struct_sha = next(iter(s_structures), None)
+                    p_decl_shas = _declared_shas(p_eng.get("all_declared_structure_shas"), p_eng.get("declared_structure_sha256"))
+                    s_decl_shas = _declared_shas(s_eng.get("all_declared_structure_shas"), s_eng.get("declared_structure_sha256"))
+                    p_crit_list = _declared_shas(p_eng.get("all_criteria_shas"), p_eng.get("evaluation_criteria_sha256"), mol.get("primary_criteria_sha256"))
+                    s_crit_list = _declared_shas(s_eng.get("all_criteria_shas"), s_eng.get("evaluation_criteria_sha256"), mol.get("secondary_criteria_sha256"))
+                    criteria_declarations = _declared_shas(mol.get("criteria_sha256"), mol.get("evaluation_criteria_sha256"), doc.get("evaluation_criteria_sha256"))
+                    mol_crit_sha = next(iter(criteria_declarations), None)
+                    if not mol_crit_sha and len(p_crit_list) == 1 and p_crit_list == s_crit_list:
+                        mol_crit_sha = p_crit_list[0]
 
                     if mol_crit_sha:
                         selected_criteria_shas.add(mol_crit_sha)
@@ -1268,8 +1249,16 @@ def build_evidence_table(
                         ec3_proof_gaps.append(f"unresolved_frozen_criteria({ec3_criteria.get('criteria_sha256')})")
                     if not mol_crit_sha:
                         ec3_proof_gaps.append("missing_criteria_sha256")
-                    elif not crit_unresolved and mol_crit_sha != ec3_criteria.get("criteria_sha256"):
-                        ec3_proof_gaps.append(f"report_criteria_differs_from_job_pin({mol_crit_sha} != {ec3_criteria['criteria_sha256']})")
+                    elif not crit_unresolved:
+                        bound_criteria = ec3_criteria.get("criteria_sha256")
+                        for sha in criteria_declarations or [mol_crit_sha]:
+                            if sha != bound_criteria:
+                                ec3_proof_gaps.append(f"report_criteria_differs_from_bound_criteria({sha} != {bound_criteria})")
+                    if len(criteria_declarations) > 1:
+                        ec3_proof_gaps.append(f"conflicting_report_criteria_sha256({', '.join(criteria_declarations)})")
+                    for side, shas in (("primary", p_structures), ("secondary", s_structures)):
+                        if len(shas) > 1:
+                            ec3_proof_gaps.append(f"conflicting_{side}_structure_sha256({', '.join(shas)})")
                     if p_eng or ("primary_criteria_sha256" in mol):
                         if not p_crit_list:
                             ec3_proof_gaps.append("missing_primary_criteria_sha256")
@@ -1295,8 +1284,13 @@ def build_evidence_table(
                     if s_struct_sha and s_decl_shas and (len(set(s_decl_shas)) > 1 or s_struct_sha not in s_decl_shas):
                         ec3_proof_gaps.append("secondary_conformer_structure_sha_mismatch")
 
-                    declared_target = mol.get("target_spec_sha256") or doc.get("target_spec_sha256")
+                    target_declarations = _declared_shas(mol.get("target_spec_sha256"), doc.get("target_spec_sha256"))
+                    if len(target_declarations) > 1:
+                        ec3_proof_gaps.append(f"conflicting_target_spec_sha256({', '.join(target_declarations)})")
+                    declared_target = next(iter(target_declarations), mol.get("target_spec_sha256") or doc.get("target_spec_sha256"))
                     bound_target = ec3_criteria.get("target_spec_sha256")
+                    if _is_hex64(bound_target):
+                        bound_target = bound_target.strip().lower()
                     mol_ts_sha = declared_target or bound_target
                     if direct_required and declared_target and bound_target and declared_target != bound_target:
                         ec3_proof_gaps.append(f"report_target_differs_from_frozen_target({declared_target} != {bound_target})")

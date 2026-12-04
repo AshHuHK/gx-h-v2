@@ -22,6 +22,7 @@ class ConsensusIdentityExport(unittest.TestCase):
         s, work = self.study()
         assets = ArtifactService(s.conn)
         frozen = criteria(3, True)
+        frozen["target_spec_sha256"] = "d"*64
         old = self.publish(s, "old-rule.json", self.validate(dict(frozen, criteria_version="older")), "gx_evaluation_criteria")
         self.criteria = self.publish(s, "bound-rule.json", self.validate(frozen), "gx_evaluation_criteria")
         pin = assets.describe(self.criteria)["sha256"]
@@ -36,6 +37,10 @@ class ConsensusIdentityExport(unittest.TestCase):
                  "genuine_high":([good, bad], "UNMET"), "genuine_refutation":([good, refuted], "CONTRADICTED"),
                  "other_target":([good, ("other_target", "UNMET", 3.2)], "PROMOTABLE"),
                  "other_version":([good, ("separate_version", "CONTRADICTED", 1.3)], "PROMOTABLE"),
+                 "engine_and_row":([("structure_alias", "UNMET", 3.2)], "UNASSESSED"),
+                 "report_and_row":([good, ("rule_alias", "CONTRADICTED", 1.3)], "PROMOTABLE"),
+                 "equivalent_case":([("uppercase", "MET", 1.3)], "PROMOTABLE"),
+                 "trusted_partial":([good, ("own", "UNASSESSED", None)], "UNASSESSED"),
                  "trusted_unassessed":([("own", "UNASSESSED", None)], "UNASSESSED")}
         for problem, status, value in wrong:
             cases[f"only_{problem}_{status}"] = ([(problem, status, value)], "UNASSESSED")
@@ -55,6 +60,17 @@ class ConsensusIdentityExport(unittest.TestCase):
                 mol.update(primary_structure_sha256="a"*64, secondary_structure_sha256=("f" if problem == "hash" else "b")*64)
                 if problem == "no_hash":
                     del mol["secondary_structure_sha256"]
+                if problem == "structure_alias":
+                    mol["primary_engine"] = {"structure_sha256":"a"*64, "evaluation_criteria_sha256":pin}
+                    mol["primary_structure_sha256"] = "f"*64
+                if problem == "rule_alias":
+                    mol["criteria_sha256"] = pin
+                    doc["evaluation_criteria_sha256"] = older
+                if problem == "uppercase":
+                    mol["primary_engine"] = {"structure_sha256":"A"*64, "evaluation_criteria_sha256":pin.upper()}
+                    mol["criteria_sha256"] = pin.upper()
+                    mol["target_spec_sha256"] = "D"*64
+                    doc["target_spec_sha256"] = "d"*64
                 if problem == "other_target":
                     mol["target_spec_sha256"] = "4" * 64
                 if value is not None:
@@ -88,7 +104,7 @@ class ConsensusIdentityExport(unittest.TestCase):
                                     for line in markdown.splitlines()))
                 source_rows = [r for r in direct if r["candidate"] == name]
                 missing = [r for r in source_rows if not r.get("source_artifact_ref")]
-                self.assertEqual(len(missing), int(not any(item[0] == "own" for item in specs)))
+                self.assertEqual(len(missing), int(not any(item[0] in ("own","uppercase") for item in specs)))
                 self.assertTrue(all(r["status"] == "UNASSESSED" for r in missing))
                 for i, (problem, status, value) in enumerate(specs):
                     ref = refs[f"{name}-{i}.json"]
@@ -98,7 +114,7 @@ class ConsensusIdentityExport(unittest.TestCase):
                     self.assertIn("**" + status + "**", line)
                     if value is not None:
                         self.assertIn(str(value), line)
-                    if problem == "own":
+                    if problem in ("own","uppercase"):
                         self.assertIsNot(row.get("affects_promotion"), False)
                     else:
                         self.assertIs(row.get("affects_promotion"), False)
@@ -111,6 +127,6 @@ class ConsensusIdentityExport(unittest.TestCase):
                     self.assertEqual(adjudicated["candidate_eval_count"], 4)
                     states = adjudicated["metric_state_counts"]
                     self.assertEqual((states["MET"], states["UNMET"], states["CONTRADICTED"], states["UNASSESSED"]), (4, 0, 0, 0))
-        self.assertEqual(set(result["promotable_candidates"]), {"clean", "mixed", "other_target", "other_version"})
+        self.assertEqual(set(result["promotable_candidates"]), {"clean", "mixed", "other_target", "other_version", "report_and_row", "equivalent_case"})
         self.assertEqual(table["summary_facts"]["unmet_checks_count"], 1)
         self.assertEqual(table["summary_facts"]["contradicted_checks_count"], 1)

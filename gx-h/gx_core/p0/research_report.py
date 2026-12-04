@@ -276,6 +276,7 @@ def export(conn, rid, directory, invocation):
     )
     if sub_ce:
         result["substantive_counterevidence"] = sub_ce
+        result["counterevidence_provenance"] = v62_reports.review_provenance_counts(sub_ce)
     from . import evidence_audit_closeout, upgrade_flags
     if upgrade_flags.evidence_table_and_async_audit(conn, rid):
         ev_table = evidence_audit_closeout.build_evidence_table(

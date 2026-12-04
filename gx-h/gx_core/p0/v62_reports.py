@@ -1794,6 +1794,16 @@ def flagged_counterevidence_refs(conn, run_id, *, scope=None, goal_version=None,
     return list(dict.fromkeys(refs))
 
 
+def review_provenance_counts(items):
+    """Count identified reviewers and cited original artifacts, without inferring experiments."""
+    reviewers = {entry["actor_id"] for item in items for entry in item.get("independent_sources", ())
+                 if entry.get("actor_id")}
+    refs = {ref for item in items for ref in item.get("source_refs", ()) if ref}
+    return {"reviewer_count": len(reviewers) if reviewers else None,
+            "original_document_count": len(refs) if refs else None,
+            "independent_experiment_count": None}
+
+
 def substantive_counterevidence(conn, run_id, *, scope="run", goal_version=None, through_cursor=None):
     """Direct substantive counterevidence view for decision-making Leads (L0 or L1).
 

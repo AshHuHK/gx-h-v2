@@ -403,16 +403,23 @@ def _formal_readings_table(readings, zh):
 def _substantive_counterevidence_section(items, zh):
     if not items:
         return []
-    lines = ["## 实质反证记录" if zh else "## Substantive Counterevidence", ""]
+    from .v62_reports import review_provenance_counts
+    counts = review_provenance_counts(items)
+    reviewers = counts["reviewer_count"] if counts["reviewer_count"] is not None else ("未知" if zh else "unknown")
+    originals = counts["original_document_count"] if counts["original_document_count"] is not None else ("未知" if zh else "unknown")
+    lines = ["## 实质反证记录" if zh else "## Substantive Counterevidence", "",
+             f"{reviewers} 名核验者、{originals} 份原件。独立实验数未知。" if zh else
+             f"{reviewers} reviewer(s), {originals} source document(s). Independent experiment count unknown.", ""]
     for item in items:
         summary = str(item.get("summary") or "").strip()
         if not summary:
             continue
         refs = ", ".join(f"`{r}`" for r in (item.get("source_refs") or ()))
         obj = f"[{item['affected_object']}] " if item.get("affected_object") else ""
-        cnt = int(item.get("independent_source_count") or len(item.get("independent_sources") or ()) or 1)
-        src_note = (f"独立来源 {cnt} 处" if zh else f"{cnt} independent source(s)")
-        lines.append(f"- {obj}{summary} ({src_note}" + (f" · {refs}" if refs else "") + ")")
+        actors = ", ".join(dict.fromkeys(str(entry["actor_id"]) for entry in item.get("independent_sources", ())
+                                         if entry.get("actor_id")))
+        details = " · ".join(value for value in (actors, refs) if value)
+        lines.append(f"- {obj}{summary}" + (f" ({details})" if details else ""))
     lines.append("")
     return lines
 

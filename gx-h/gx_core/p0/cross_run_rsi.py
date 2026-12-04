@@ -935,7 +935,8 @@ class SiteRsiStore:
             # Separate verified display slots from shadow observation logging so unverified shadow
             # experiences NEVER displace verified recommendations or consume display slots.
             matched_rows: list[tuple[Any, dict[str, Any], dict[str, Any], bool]] = []
-            display_slots = 0
+            display_candidates = []
+            relays_by_advice = {}
             shadow_slots = 0
             shadow_cap = max(cap_limit, MAX_HINTS_PER_SEAT)
             for r, app, prov in candidates:
@@ -945,15 +946,36 @@ class SiteRsiStore:
                 elif mode == "canary" and r["status"] in ("active", "canary"):
                     can_display = _canary_allows(canary_rules, cap_id, eff_resolved_cap, input_conditions)
                 if can_display:
-                    if display_slots >= cap_limit:
-                        continue
-                    display_slots += 1
-                    matched_rows.append((r, app, prov, True))
+                    sources = prov.get("cited_source_refs")
+                    origins = (tuple(sorted({ref for ref in sources if isinstance(ref, str) and ref}))
+                               if r["kind"] == "ToolPrior" and isinstance(sources, list) else ())
+                    if origins:
+                        advice = prov.get("finding_id") or prov.get("finding_digest") or " ".join(r["hint_body"].split())
+                        key = (r["capability_version"], ids.canonical_json(app), origins, str(advice))
+                        report = {"report_ref": prov.get("source_ref"), "experience_id": r["experience_id"],
+                                  "version": r["experience_version"]}
+                        if key in relays_by_advice:
+                            relays_by_advice[key].append(report)
+                            continue
+                        relays_by_advice[key] = [report]
+                        prov["corroborating_reports"] = relays_by_advice[key]
+                    display_candidates.append((r, app, prov, origins))
                 else:
                     if shadow_slots >= shadow_cap:
                         continue
                     shadow_slots += 1
                     matched_rows.append((r, app, prov, False))
+
+            # Reports sometimes paraphrase an original without a shared finding ID. Retain those
+            # records and prefer a second applicable original while the existing slots are limited.
+            seen_origins = set()
+            distinct, remaining = [], []
+            for row, applicability, provenance, origins in display_candidates:
+                batch = remaining if origins and origins in seen_origins else distinct
+                batch.append((row, applicability, provenance, True))
+                if origins:
+                    seen_origins.add(origins)
+            matched_rows[:0] = (distinct + remaining)[:cap_limit]
 
             def _build_exposure_and_hint(r, app, prov, can_display, *, write_db: bool):
                 eff_edge = handoff_edge or r["handoff_edge"]

@@ -1551,7 +1551,7 @@ class Roots:
             if v62_native.module_scope(packet):
                 v62_native.check_workspace(row)
                 params["developerInstructions"] = v62_native.module_instructions(
-                    packet, native_v2_available=use_v2, pool_id=pool_id
+                    packet, native_v2_available=use_v2, pool_id=pool_id, seat_category=seat.get("seat_category")
                 )
             elif packet.get("scope", "").startswith("branch:"):
                 params["developerInstructions"] = v6_native.BRANCH_INSTRUCTIONS
@@ -1560,7 +1560,8 @@ class Roots:
                                                     else v6_native.RESEARCH_INSTRUCTIONS)
                 if use_v2:
                     params["developerInstructions"] += (
-                        " For quick same-pool lookups (checking method cards, field formats, repo adapters, or pitfalls), "
+                        " For a short original-record check, give a same-pool native assistant the exact authorized refs. "
+                        "For quick same-pool lookups (checking method cards, field formats, repo adapters, or pitfalls), "
                         "prefer a Codex native subagent: ask once and receive plain-text 'answer + citation' directly with "
                         "zero formal GX module and zero six-field report (invoke gx_flag_counterevidence ONLY if inspecting "
                         "originals/calibration tables reveals substantive counterevidence such as sample/label swap or "
@@ -1569,7 +1570,8 @@ class Roots:
                     )
                 elif pool_id == pools.KIMI_POOL and v62_native.OPEN in granted_tools:
                     params["developerInstructions"] += (
-                        " For quick short lookups needing GX method cards or artifact reads without opening a stage Lead "
+                        " Read authorized originals directly or continue an appropriate authorized stage Lead. "
+                        "For quick short lookups needing GX method cards or artifact reads without opening a stage Lead "
                         "or shell L1, call gx_open_module directly with consultation_kind='consultation' (zero GPU quota, "
                         "inline answer + citation, zero six-field report, zero closeout block)."
                     )
@@ -1601,10 +1603,25 @@ class Roots:
                             "count duplicate interfaces to one original once. Choose the depth by decision impact.")
                 if packet.get("research_evidence_version"):
                     params["developerInstructions"] += v6_native.EVIDENCE_INSTRUCTIONS
-            params["developerInstructions"] += (
-                " 发现可能改变结论的证据时，当前负责人可直接复核、重算和修订，也可委派已有 Eval 子 Lead 或临时助手；"
-                "将受影响的判断和来源送达最终决策人，由其自主决定改判、补测或带分歧结题。"
-            )
+            module = packet.get("module") or {}
+            personal_review = (seat.get("seat_category") == "evidence_audit" or packet.get("module_id") == "evidence_audit"
+                               or module.get("communication") == "isolated" or module.get("module_role") == "consultation_worker"
+                               or int(module.get("depth", 1)) >= 2
+                               or (packet.get("fault_triage_context") or {}).get("readonly_diagnostic"))
+            if personal_review:
+                params["developerInstructions"] += (
+                    " 若判断依赖尚未核过的汇总，请在本席授权范围内亲自核对最可能改变决定的原件，复用已有的同版本核查。"
+                    "将纠正、受影响的判断与原件出处交回负责人。"
+                )
+            else:
+                params["developerInstructions"] += (
+                    " 批量使用陌生材料、证据发生分歧，或准备根据成功作业确定首选及重要定量结论时，"
+                    "若判断依赖尚未核过的汇总，可亲自或委派助手从最可能改变决定的一项原始记录独立核对。"
+                    "复用已有的同版本核查，让无关工作继续，由负责人决定重算、改判或保留分歧。"
+                    " 发现可能改变结论的证据时，当前负责人可直接复核、重算和修订，也可委派已有 Eval 子 Lead 或临时助手；"
+                    "将受影响的判断和来源送达最终决策人，由其自主决定改判、补测或带分歧结题。"
+                    " 如需更正，可发布附原件出处的修订产物，沿现有授权只复算受影响的下游，保留原作业及其版本。"
+                )
             if v62_native.PROPOSE_SKILL in granted_tools:
                 params["developerInstructions"] += (
                     " When a reusable procedure is missing, a specialist can distill it from an original passage. "

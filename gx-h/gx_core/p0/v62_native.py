@@ -101,7 +101,7 @@ def evidence_tool(name, version):
     return spec
 
 
-def module_instructions(brief, *, native_v2_available=None, pool_id=None):
+def module_instructions(brief, *, native_v2_available=None, pool_id=None, seat_category=None):
     tools = set(brief["allowed_tools"])
     instructions = [
         "You own the delegated local research module in the frozen GX brief. Work within its focus, "
@@ -182,9 +182,11 @@ def module_instructions(brief, *, native_v2_available=None, pool_id=None):
         instructions.append("Before submitting your final report, if you need direction, clarification, or additional "
                             "materials from the Run Lead, call gx_request_guidance and end your turn; GX keeps this "
                             "module OPEN and resumes this conversation with Lead's reply (multiple rounds supported).")
-    if OPEN in tools and mod_depth == 1 and not is_consultation and not is_readonly_diag:
+    if (OPEN in tools and mod_depth == 1 and not is_consultation and not is_readonly_diag
+            and mod_meta.get("communication") != "isolated" and seat_category != "evidence_audit"
+            and brief.get("module_id") != "evidence_audit"):
         use_native_short = (native_v2_available is True) or (native_v2_available is None and pool_id != "kimi")
-        if use_native_short and mod_meta.get("communication") != "isolated":
+        if use_native_short:
             instructions.append(
                 "For routine same-pool short lookups (checking method cards, repos, adapters, field formats, or pitfalls), "
                 "prefer a Codex native subagent: ask once and receive plain-text 'answer + citation' directly with zero "

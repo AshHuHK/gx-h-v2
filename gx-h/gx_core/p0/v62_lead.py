@@ -293,6 +293,11 @@ def deliver(conn, brief, limit):
             packet["substantive_counterevidence"].append(correction)
             if _size(packet) > room:
                 packet["substantive_counterevidence"].pop()
+                # Waiting for a quieter brief cannot fix an individually oversized
+                # entry. Freeze its identity for a bounded follow-up on this seat.
+                if (item["fingerprint"] in pending and
+                        _size({**packet,"substantive_counterevidence":[correction]}) > room):
+                    full.setdefault("oversized_corrections", []).append(item["fingerprint"])
         if not packet["substantive_counterevidence"]:
             packet.pop("substantive_counterevidence")
     if brief.get("effort_guidance") and limit >= 16384:

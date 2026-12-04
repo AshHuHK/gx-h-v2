@@ -1,6 +1,7 @@
 """GX durable Tasks run on independent official Codex root threads over one stdio client."""
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import os
@@ -135,6 +136,13 @@ class _TaskRootDelivery(RootDelivery):
                 expected = original_turn if target == "steer" else None
                 if active != expected:
                     raise HoldActive("The native turn changed; reconcile the task owner again")
+        if event_id.startswith("correction:"):
+            _, task_id, _, original_turn = event_id.split(":", 3)
+            row = self._get(event_id)
+            if not row or row["state"] == "ready":
+                owner = require_binding(self.conn, self.run_id, thread_id)
+                if owner["task_id"] != task_id or active != original_turn:
+                    raise HoldActive("The correction awaits its owning decision turn")
         return super()._try_prepare(thread_id, text, event_id, human, interrupt, client_id, active)
 
 
@@ -2236,6 +2244,47 @@ class Roots:
         return {**row, "turn_id":receipt["turn_id"]}
 
     def dispatch(self, task_id, *, wait_for_settle=False):
+        result = self._dispatch_task(task_id, wait_for_settle=wait_for_settle)
+        if result.get("turn_id") and '"full_brief_ref"' in (result.get("brief") or ""):
+            self._deliver_oversized_corrections(task_id, result["thread_id"], result["turn_id"])
+        return result
+
+    def _deliver_oversized_corrections(self, task_id, thread, turn):
+        from . import v62_catalog, v62_reports
+        task = self.conn.execute("""SELECT t.scope,t.goal_version,
+            json_extract(c.snapshot_json,'$.oversized_corrections') AS oversized FROM v6_decision_tasks t
+            JOIN research_contexts c USING(context_ref,run_id) WHERE t.task_id=? AND t.run_id=?""",
+            (task_id, self.run_id)).fetchone()
+        if not task or not task["oversized"]:
+            return
+        expected = set(json.loads(task["oversized"]))
+        items = [json.loads(row[0]) for row in self.conn.execute("""SELECT item.value FROM v6_decision_tasks t
+            JOIN research_contexts c USING(context_ref,run_id),json_each(c.snapshot_json,'$.substantive_counterevidence') item
+            WHERE t.task_id=? AND t.run_id=?""", (task_id,self.run_id))]
+        pending = v62_reports.undelivered_corrections(self.conn, self.run_id, task["scope"], task["goal_version"],
+                                                       [item for item in items if item["fingerprint"] in expected])
+        if not pending:
+            return
+        root = require_binding(self.conn, self.run_id, thread)
+        if root["task_id"] != task_id or not v6_native.acknowledged_brief(self.conn, root, turn):
+            return
+        limit = v62_catalog.policy(self.conn, self.run_id)["brief_bytes"]
+        for item in pending:
+            last = None
+            for part in v62_reports.correction_messages(item, limit):
+                digest = hashlib.sha256(part.encode()).hexdigest()
+                event = f"correction:{task_id}:{digest}:{turn}"
+                actual = self.delivery.deliver(thread, part, event_id=event)
+                if (actual["state"], actual["method"], actual["thread_id"], actual["turn_id"]) != (
+                        "acknowledged", "turn/steer", thread, turn):
+                    return
+                last = event
+            if last:
+                with store.transaction(self.conn):
+                    v62_reports.record_correction_receipt(self.conn, root, turn, last, task["scope"], task["goal_version"],
+                                                          [item], ref=item.get("flag_ref") or item.get("report_ref"))
+
+    def _dispatch_task(self, task_id, *, wait_for_settle=False):
         row = self._claim(task_id, wait_for_settle=wait_for_settle)
         if row is None:
             return {"waiting_for_review":True,"task_id":task_id}

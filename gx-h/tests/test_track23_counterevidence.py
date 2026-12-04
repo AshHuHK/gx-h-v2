@@ -114,6 +114,60 @@ class DecidingInputTests(unittest.TestCase):
         closed = s.call(a, v6_native.DECIDE, {"decision": close_decision([self.ref])}, "received-close")
         self.assertEqual(closed["task_status"], "ACCEPTED")
 
+    def test_oversized_corrections_reach_the_same_turn_without_another_start(self):
+        from unittest.mock import patch
+        from .test_p0_root_delivery import Peer
+        s, a = self.study, self.lead
+        ascii_text = "changed " + "x" * 3182
+        self.assertEqual(len(ascii_text.encode()), 3190)
+        flags = [self.flag("B4", ascii_text), self.flag("C5", "原始读数" * 760)]
+        s.call(a, v6_native.DECIDE, {"decision": {"rationale": "Await the instrument corrections.",
+            "evidence_refs": [self.ref], "ops": [],
+            "reconsider_when": [{"event": "evidence_added", "subject_ref": "run"}]}}, "await")
+        _complete_turn(s.roots, a.thread, a.turn)
+        s.advance()
+        a = s.next_actor("run")
+        root = s.roots._binding(a.thread)
+        self.assertLessEqual(len(root["brief"].encode()), 4096)
+        peer = Peer(s.conn,s.run_id)
+        peer.turns = [{"id":a.turn,"status":"inProgress","items":[]}]
+        drop_once = [True]
+        def wire(method, params):
+            if method == "turn/steer" and drop_once:
+                drop_once.pop()
+                peer.drop = True
+                try:
+                    return peer._request(method,params)
+                finally:
+                    peer.drop = False
+            if method == "thread/read":
+                return {"thread":{"id":a.thread,"status":{"type":"active"}}}
+            return peer._request(method,params)
+        with patch.object(s.roots,"_claim",return_value=root), patch.object(s.roots,"_materialize",return_value=a.thread), \
+                patch.object(s.roots,"_restore_transport_turn",return_value=dict(root,turn_id=a.turn)), \
+                patch.object(s.roots,"_request",side_effect=wire):
+            with self.assertRaises(EOFError):
+                s.roots.dispatch(a.task_id)
+            self.assertFalse(v62_reports.delivered_corrections(s.conn,s.run_id,"run",1))
+            s.roots.dispatch(a.task_id)
+            before = len(peer.sent)
+            s.roots.dispatch(a.task_id)
+            self.assertEqual(len(peer.sent), before)
+        self.assertGreaterEqual(len(peer.sent), 3)
+        bodies = {}
+        for method, params in peer.sent:
+            self.assertEqual((method, params["expectedTurnId"]), ("turn/steer", a.turn))
+            message = params["input"][0]["text"]
+            self.assertLessEqual(len(message.encode()), 4096)
+            header, fragment = message.split("\n", 1)
+            info = json.loads(header)
+            bodies.setdefault(info["sha256"], []).append((info["offset"],fragment))
+        actual = [json.loads("".join(text for _,text in sorted(parts))) for parts in bodies.values()]
+        self.assertEqual({(entry["summary"],entry["affected_object"],tuple(entry["source_refs"])) for entry in actual},
+                         {(f["summary"],f["affected_object"],(self.ref,)) for f in flags})
+        closed = s.call(a, v6_native.DECIDE, {"decision": close_decision([self.ref])}, "informed-close")
+        self.assertEqual(closed["task_status"], "ACCEPTED")
+
     def test_fourth_clipped_correction_is_automatically_delivered_in_full(self):
         s, a = self.study, self.lead
         flag_rows = [self.flag(obj, "Original calibration annotation: " + "complete observation " * 42 +

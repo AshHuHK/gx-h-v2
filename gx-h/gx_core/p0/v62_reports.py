@@ -1744,6 +1744,9 @@ def record_correction_read(conn, root, turn, call_id, args, owned_kind, body):
     if not task:
         return
     if "offset" in args:
+        from . import v6_native
+        if "brief" not in root.keys() or not v6_native.acknowledged_brief(conn, root, turn):
+            return
         body = _correction_page(conn, root, turn, call_id, task, args, owned_kind, body)
         if not body:
             return
@@ -1781,6 +1784,24 @@ def record_correction_read(conn, root, turn, call_id, args, owned_kind, body):
                  if (item["summary"],frozenset(item["source_refs"])) in findings
                  for source in item["independent_sources"] if source.get("report_ref") == ref]
     record_correction_receipt(conn, root, turn, call_id, scope, version, items, ref=ref)
+
+
+def correction_messages(item, limit):
+    """A directly readable correction, split only at UTF-8 boundaries if necessary."""
+    body = {key:item[key] for key in ("fingerprint","version","affected_object","summary","source_refs",
+                                      "report_ref","flag_ref") if key in item}
+    raw = ids.canonical_json(body).encode()
+    digest = ids.sha256_of_obj(body)
+    offset = 0
+    while offset < len(raw):
+        header = ids.canonical_json({"type":"gx.counterevidence.segment","sha256":digest,
+                                    "offset":offset,"total_bytes":len(raw)}) + "\n"
+        capacity = limit - len(header.encode())
+        fragment = raw[offset:offset+max(0, capacity)].decode("utf-8", errors="ignore")
+        if not fragment:
+            raise SchemaInvalid("The correction segment cannot fit the configured brief")
+        yield header + fragment
+        offset += len(fragment.encode())
 
 
 def record_brief_corrections(conn, root, turn, receipt, packet, *, ref=None):

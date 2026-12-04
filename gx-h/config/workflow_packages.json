@@ -505,6 +505,10 @@
       "sha256": "daa9c63812ab61d73a8994cf3f015b93755201b381f93b00880a7dd9a68f0846"
     },
     {
+      "path": "org.gx.enzyme-epistasis/1.3.0",
+      "sha256": "20d21324ea48a84d93b8f8c8f31974686189761ddd2d7e7b5b3b6a0e6fbe58f2"
+    },
+    {
       "path": "org.gx.enzyme-atlas/1.0.0",
       "sha256": "4d23ac7c79032475747cdcdc8f3029f53f4bbda616a9307214874947ae066697"
     },
@@ -972,6 +976,11 @@
       ],
       "org.gx.enzyme-epistasis@1.2.0": [
         "enzyme-epistasis-review@3"
+      ],
+      "org.gx.enzyme-epistasis@1.3.0": [
+        "enzyme-catapro@3",
+        "enzyme-catpred@3",
+        "enzyme-dltkcat@3"
       ]
     },
     "trehalase_design": {

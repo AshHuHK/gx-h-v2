@@ -1598,6 +1598,10 @@ class Roots:
                             "count duplicate interfaces to one original once. Choose the depth by decision impact.")
                 if packet.get("research_evidence_version"):
                     params["developerInstructions"] += v6_native.EVIDENCE_INSTRUCTIONS
+            params["developerInstructions"] += (
+                " 发现可能改变结论的证据时，当前负责人可直接复核、重算和修订，也可委派已有 Eval 子 Lead 或临时助手；"
+                "将受影响的判断和来源送达最终决策人，由其自主决定改判、补测或带分歧结题。"
+            )
             if v62_native.PROPOSE_SKILL in granted_tools:
                 params["developerInstructions"] += (
                     " When a reusable procedure is missing, a specialist can distill it from an original passage. "

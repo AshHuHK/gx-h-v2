@@ -513,7 +513,7 @@ class DualPoolAndModeATests(unittest.TestCase):
                             requested_seat_category="science_analysis",
                         )
                         self.assertEqual(combo_seat["pool_id"], "oauth")
-                        self.assertNotEqual(combo_seat["model_provider"], "kimi")
+                        self.assertEqual(combo_seat["model_provider"], "openai")
                         self.assertEqual(combo_seat["seat_category"], "science_analysis")
 
     def test_downstream_module_pinned_header_artifact_lineage_and_holdout_safety(self):

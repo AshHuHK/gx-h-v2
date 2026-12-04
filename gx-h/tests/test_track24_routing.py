@@ -23,3 +23,5 @@ class CommissionRouting(unittest.TestCase):
                   focus="对 10 个变体进行结构预测")
         self.assertEqual(pools.classify_seat_category(**kw, requested_seat_category="science_analysis"), "science_analysis")
         self.assertEqual(pools.classify_seat_category(**kw, deliverable_stage="review"), "science_analysis")
+        kw["focus"] = "综述 mpnn-sequence-design@1 论文里的热力学计算"
+        self.assertEqual(pools.classify_seat_category(**kw), "science_analysis")

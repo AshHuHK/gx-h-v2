@@ -563,53 +563,53 @@ _COMPUTE_PURPOSE_PHRASES = (
 )
 
 
-def _purpose_requires_compute(
+def _commission_category(
     *,
     focus: str | None,
     expected_delivery: str | None,
     deliverable_stage: str | None,
     route_intent: str | None,
-    inherited_capabilities: Iterable[str] = (),
-) -> bool:
+    permitted_capabilities: Iterable[str] = (),
+) -> str | None:
     """Inspect a delegation's actual work purpose separately from its inherited permission ceiling."""
     stage = (deliverable_stage or "").strip().lower()
     route = (route_intent or "").strip().lower()
     for purpose in (stage, route):
         if purpose in _ANALYSIS_PURPOSE_STAGES:
-            return False
+            return "science_analysis"
         if purpose in _COMPUTE_PURPOSE_STAGES:
-            return True
+            return "compute_design"
 
     fields = [(value or "").strip().lower().rstrip("。.?!？！") for value in (focus, expected_delivery)]
     text = " ".join(fields).strip()
     if not text:
-        return False
+        return None
     if any(marker in text for marker in _NON_COMPUTE_PURPOSE_MARKERS):
-        return False
+        return "science_analysis"
     # A named operation inside a paper title or review topic is not the requested action.
     review_action = re.compile(r"^(?:请|please\s+)?(?:综述|概述|总结|审阅|review\b|summari[sz]e\b|survey\b)")
+    if review_action.match(fields[0]):
+        return "science_analysis"
     for field in fields:
-        if review_action.match(field):
-            continue
         if field.startswith(_COMPUTE_PURPOSE_PHRASES):
-            return True
+            return "compute_design"
         # Object-first instructions identify the requested operation after the object.
         if re.match(r"^(?:请)?(?:对|为|将|用|针对)", field) and any(
             operation in field for operation in _COMPUTE_PURPOSE_PHRASES
         ):
-            return True
+            return "compute_design"
         if re.search(r"\b(?:run|perform|carry out)\s+(?:a\s+)?", field) and any(
             operation in field for operation in _COMPUTE_PURPOSE_PHRASES
         ):
-            return True
-    for cap in inherited_capabilities or ():
+            return "compute_design"
+    for cap in permitted_capabilities or ():
         if not isinstance(cap, str) or _is_non_compute_capability_id(cap):
             continue
         low_cap = cap.strip().lower()
         base_cap = low_cap.rsplit("@", 1)[0]
         if (low_cap and low_cap in text) or (len(base_cap) >= 5 and base_cap in text):
-            return True
-    return False
+            return "compute_design"
+    return None
 
 
 def classify_seat_category(
@@ -666,12 +666,13 @@ def classify_seat_category(
         tool_set = {t for t in (tools or ()) if isinstance(t, str)}
         if mod == "evidence_audit":
             return "evidence_audit"
-        for purpose in (deliverable_stage, route_intent):
-            stage = (purpose or "").strip().lower()
-            if stage in _ANALYSIS_PURPOSE_STAGES:
-                return "science_analysis"
-            if stage in _COMPUTE_PURPOSE_STAGES:
-                return "compute_design"
+        if "gx_review_evidence" in tool_set and "gx_decide_revision" not in tool_set:
+            return "evidence_audit"
+        purpose = _commission_category(focus=focus, expected_delivery=expected_delivery,
+                                      deliverable_stage=deliverable_stage, route_intent=route_intent,
+                                      permitted_capabilities=caps)
+        if purpose:
+            return purpose
         if _is_compute_design(
             mod,
             explicit_caps,
@@ -680,19 +681,7 @@ def classify_seat_category(
             compute_tags=comp_tags,
         ):
             return "compute_design"
-        if "gx_review_evidence" in tool_set and "gx_decide_revision" not in tool_set:
-            return "evidence_audit"
-        if mod in sci_modules:
-            return "science_analysis"
-        if capabilities_inherited:
-            if _purpose_requires_compute(
-                focus=focus,
-                expected_delivery=expected_delivery,
-                deliverable_stage=deliverable_stage,
-                route_intent=route_intent,
-                inherited_capabilities=caps,
-            ):
-                return "compute_design"
+        if mod in sci_modules or capabilities_inherited:
             return "science_analysis"
         non_excluded_caps = any(not _is_non_compute_capability_id(c) for c in explicit_caps if isinstance(c, str))
         non_excluded_cards = any(

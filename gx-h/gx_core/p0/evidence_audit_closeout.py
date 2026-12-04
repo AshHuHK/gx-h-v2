@@ -1135,6 +1135,7 @@ def build_evidence_table(
                 (run_id,),
             ).fetchall()
 
+        published_evaluations = {}
         for aref, sha, kind, cap_id, cap_ver, job_id in art_rows:
             if through_event is not None and job_id and not _job_settled_through_event(conn, run_id, job_id, through_event):
                 continue
@@ -1427,6 +1428,18 @@ def build_evidence_table(
                 if eval_role == "candidate_eval" and (explicit_crit_sha or lineage.get("evaluation_criteria_sha256")
                                                       or lineage.get("criteria_sha256")):
                     selected_criteria_shas.add(crit_sha)
+                # Two output names can carry the very same evaluation from a settled job.
+                # Rows with different conformers, seeds, values, criteria or roles remain distinct.
+                explicit_id = cand.get("evaluation_id") or lineage.get("evaluation_id")
+                identity = ids.sha256_of_obj([job_id, explicit_id or [sha, row_index], cand, target_id,
+                                              ts_sha, crit_sha, origin_kind, eval_role, doc_chain,
+                                              doc.get("produced_by"), doc.get("model_identity"), doc.get("seed")])
+                if job_id and identity in published_evaluations:
+                    aliases = published_evaluations[identity]
+                    if aref not in aliases:
+                        aliases.append(aref)
+                    continue
+                first_observation = len(obs_list)
                 dual_win = _model_diagnostic_window(cap, eval_criteria.get("bond_range_angstrom"))
                 ref_pose = (
                     lineage.get("reference_structure_sha256")
@@ -1684,6 +1697,13 @@ def build_evidence_table(
                     "reported_verdict": verdicts.get("overall_verdict"),
                     "metrics": eval_metrics,
                 })
+                if job_id:
+                    aliases = [aref]
+                    published_evaluations[identity] = aliases
+                    evaluation_records[-1]["source_artifact_refs"] = aliases
+                    for observation in obs_list[first_observation:]:
+                        observation["source_artifact_refs"] = aliases
+
 
     # Also check if any EC4 job reached terminal SUCCEEDED by `through_event` (never match pre-settlement RUNNING!)
     try:
@@ -1892,6 +1912,8 @@ def build_evidence_table(
             "eval_role": erole,
             "status": status,
         }
+        if obs.get("source_artifact_refs"):
+            row["source_artifact_refs"] = obs["source_artifact_refs"]
         if obs.get("note"):
             row["note"] = str(obs["note"])
         if isinstance(obs.get("execution_conditions"), Mapping):
@@ -2513,7 +2535,7 @@ def render_evidence_table_markdown(evidence_table: Mapping[str, Any], *, zh: boo
             )
             val_txt = r.get("raw_display") or ("UNASSESSED" if r.get("value") is None else str(r.get("value")))
             ref_pose = r.get("reference_pose_ref") or "—"
-            src = r.get("source_artifact_ref") or "—"
+            src = ", ".join(r.get("source_artifact_refs") or ()) or r.get("source_artifact_ref") or "—"
             ec = r.get("execution_conditions") if isinstance(r.get("execution_conditions"), Mapping) else None
             cond_txt = str(ec.get("summary_zh" if zh else "summary_en") or "").strip() if ec else ""
             dim_tool = f"{r.get('dimension', '')} · {r.get('capability', '')}".strip(" ·")

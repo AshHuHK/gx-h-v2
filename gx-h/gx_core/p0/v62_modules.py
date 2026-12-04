@@ -945,15 +945,12 @@ def _commission_prompt(text):
     refs = set(re.findall(r"gxa_[0-9a-z]+", text))
     for ref in refs:
         text = text.replace(ref, "")
-    parts = [text, *re.split(r"[。！？；\n]|(?<=[.!?;])\s+", text)]
-    # Keep the commissioned subject (e.g. "check calibration units"), never the prompt itself.
-    subjects = set()
-    for part in parts[1:]:
-        words = re.findall(r"[\w-]+", part.casefold())
-        if len(words) >= 3:
-            subjects.add((len(words) - 1, _commission_question(" ".join(words[1:]))))
-    return dict(subjects=sorted(subjects),
-                questions=sorted({_commission_question(part) for part in parts if part.strip()}),
+    # Delivery instructions shared by different commissions are not research questions.
+    principal = next((part.strip() for part in re.split(r"[。！？；\n]|(?<=[.!?;])\s+", text) if part.strip()), "")
+    words = re.findall(r"[\w-]+", principal.casefold())
+    subjects = [(len(words) - 1, _commission_question(" ".join(words[1:])))] if len(words) >= 3 else []
+    return dict(subjects=subjects,
+                questions=sorted({_commission_question(part) for part in (text, principal) if part.strip()}),
                 material_refs=sorted(refs))
 
 
@@ -976,12 +973,17 @@ def observe_native_commission(conn, run_id, method, params):
     elif method == "rawResponseItem/completed" and item.get("call_id"):
         call_id = item["call_id"]
         if (item.get("type") == "function_call" and item.get("name") == "wait_agent"
-                and item.get("namespace") in (None, "collaboration", "multi_agent")):
+                and item.get("namespace") in (None, "collaboration", "multi_agent", "multi_agent_v1")):
             try:
                 args = json.loads(item.get("arguments") or "{}")
             except (ValueError, TypeError):
                 return
-            targets = args.get("targets") if isinstance(args, dict) else None
+            namespace = item.get("namespace")
+            if not isinstance(args, dict) or (namespace == "collaboration" and "targets" in args):
+                return
+            targets = args.get("targets")
+            if namespace == "multi_agent_v1" and not (isinstance(targets, list) and targets):
+                return
             facts.append(dict(wait_request=call_id, targets=targets if isinstance(targets, list) else []))
         elif item.get("type") == "function_call_output":
             req = conn.execute("""SELECT payload_json FROM events WHERE run_id=? AND actor=? AND kind=?
@@ -1002,14 +1004,15 @@ def observe_native_commission(conn, run_id, method, params):
             # V2 waits on the entire mailbox. Attribute its timeout only to a unique live child.
             children = check_existing_delegation_status(conn, run_id, parent_thread_id=parent)["active_native_children"]
             children = [child for child in children if not targets or child["child_id"] in targets]
-            if len(children) == 1:
-                facts.append(dict(wait_call_id=call_id, child=children[0]["child_id"],
-                                  commission_turn=children[0]["owner_turn"]))
+            if targets or len(children) == 1:
+                facts.extend(dict(wait_call_id=call_id, child=child["child_id"], commission_turn=child["owner_turn"])
+                             for child in children)
     elif method in ("item/started", "item/completed"):
         if item.get("type") == "subAgentActivity" and item.get("kind") == "started":
             path = item.get("agentPath") or ""
             if path and item.get("agentThreadId"):
-                facts.append(dict(task_name=path.rsplit("/", 1)[-1], child=item["agentThreadId"]))
+                facts.append(dict(task_name=path.rsplit("/", 1)[-1], child=item["agentThreadId"],
+                                  activity_call_id=item.get("id")))
         elif (item.get("type") == "collabAgentToolCall" and item.get("tool") in ("spawnAgent","spawn_agent")
               and isinstance(item.get("prompt"), str)):
             facts.extend(dict(child=child, spawn_call_id=item.get("id"), **_commission_prompt(item["prompt"]))
@@ -1034,12 +1037,20 @@ def _same_native_commission(conn, run_id, parent, child, turn, question, refs):
         # Earlier host versions kept only the active native-child meter.
         return {}
     names = {f["task_name"] for f in links if f.get("task_name")}
+    # Current V2 activity uses the raw spawn call ID. Older archives only kept the child name.
+    known_spawns = {f["spawn_call_id"] for f in facts if f.get("spawn_call_id")}
+    linked_calls = {f.get("activity_call_id") for f in links} & known_spawns
     wait_call = next((f["wait_call_id"] for f in reversed(links) if f.get("wait_call_id")), None)
     question_key = _commission_question(question)
     words = re.findall(r"[\w-]+", question.casefold())
     for fact in facts:
-        if not (fact.get("child") == child or fact.get("task_name") in names) or not fact.get("questions"):
+        if not fact.get("questions"):
             continue
+        if fact.get("child") != child:
+            if linked_calls and fact.get("spawn_call_id") not in linked_calls:
+                continue
+            if not linked_calls and fact.get("task_name") not in names:
+                continue
         named_refs = set(fact.get("material_refs", ()))
         if named_refs and named_refs != set(refs):
             continue
@@ -1047,14 +1058,16 @@ def _same_native_commission(conn, run_id, parent, child, turn, question, refs):
         identity = {k:v for k,v in (("spawn_call_id", spawn_call), ("wait_call_id", wait_call)) if v}
         if question_key in fact["questions"]:
             return identity
-        if named_refs and any(re.search(r"(?<![\w-])" + re.escape(handle) + r"(?![\w-])", question)
-                              for handle in [child, spawn_call, *names] if handle):
+        if named_refs and any(
+                re.search(r"(?:\b(?:continue|resume|retry|follow[ -]?up(?: on)?)\s+|继续\s*|重试\s*)"
+                          + re.escape(handle) + r"(?![\w-])", question, re.IGNORECASE)
+                for handle in (child, spawn_call, *names) if handle):
             return identity
-        if named_refs and wait_call:
-            for size, digest in fact.get("subjects", ()):
-                if any(_commission_question(" ".join(words[i:i+size])) == digest
-                       for i in range(len(words) - size + 1)):
-                    return identity
+        subjects = fact.get("subjects") or ()
+        if named_refs and wait_call and len(subjects) == 1:
+            size, digest = subjects[0]
+            if len(words) > size and _commission_question(" ".join(words[1:1 + size])) == digest:
+                return identity
     return None
 
 

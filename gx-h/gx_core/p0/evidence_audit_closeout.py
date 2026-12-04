@@ -16,6 +16,7 @@ Design invariants:
 """
 from __future__ import annotations
 
+import gzip
 import json
 import math
 import re
@@ -178,6 +179,8 @@ def _parse_criteria_doc(doc: Mapping[str, Any], *, ref: str | None = None, sha: 
         "criteria_sha256": sha,
         "target_spec_sha256": doc.get("target_spec_sha256"),
         "pose_rmsd_max_angstrom": pose_max,
+        **({"pose_required": False} if isinstance(dims.get("pose_preservation"), dict)
+           and dims["pose_preservation"].get("required") is False else {}),
         "min_hotspot_hits": min_hs,
         "min_hotspot_contacts": min_hs,
         "contact_cutoff_angstrom": contact_cutoff,
@@ -667,6 +670,33 @@ def _extract_job_execution_conditions(
         "summary_zh": "、".join(tags_zh),
         "summary_en": ", ".join(tags_en),
     }
+
+
+def _published_model_structure(conn, assets, job_id, structure, sha, through_event):
+    """Identify a real coordinate output bound to this candidate and the same evaluator job."""
+    ref = structure.get("artifact_ref")
+    path = structure.get("path") or structure.get("rel_path")
+    if not job_id or not (ref or sha or path) or conn.in_transaction:
+        return None
+    row = conn.execute("""
+        SELECT a.artifact_ref, a.sha256, a.rel_path FROM artifacts a
+        WHERE a.job_id=? AND a.published=1
+          AND (? IS NULL OR a.artifact_ref=?) AND (? IS NULL OR a.sha256=?)
+          AND (? IS NULL OR a.rel_path IN (?, 'files/' || ?))
+          AND (? IS NULL OR EXISTS (SELECT 1 FROM events e WHERE e.run_id=a.run_id
+               AND e.kind='artifact.published' AND e.subject_id=a.artifact_ref AND e.event_id<=?))
+        ORDER BY a.rowid LIMIT 1""",
+        (job_id, ref, ref, sha, sha, path, path, path, through_event, through_event)).fetchone()
+    if row is None:
+        return None
+    try:
+        raw = assets.read_bytes(row[0], expected_sha256=row[1])
+        if raw.startswith(b"\x1f\x8b"):
+            raw = gzip.decompress(raw)
+        parsed = _sm.parse_structure_text(raw.decode("utf-8"), source_path=str(row[2]).removesuffix(".gz"))
+        return row[0] if parsed.chains else None
+    except Exception:
+        return None
 
 
 def _audit_job_structure_hotspots(
@@ -1515,70 +1545,38 @@ def build_evidence_table(
                         if isinstance(sc, dict) and sc.get("metric") == "complex_binder_pose_rmsd_angstrom":
                             pose_rmsd = sc.get("value")
                             break
-                if isinstance(pose_rmsd, (int, float)) and math.isfinite(float(pose_rmsd)):
-                    if crit_unresolved:
-                        thr_pose = None
-                        op_pose = None
+                pose_value = (float(pose_rmsd) if isinstance(pose_rmsd, (int, float))
+                              and math.isfinite(float(pose_rmsd)) else None)
+                # Only a candidate evaluation on an applied pose comparison can lack that measurement.
+                # A generator or a structure inventory need not have measured a pose at all.
+                missing_pose = (pose_value is None and eval_criteria.get("pose_required") is False
+                                and eval_role == "candidate_eval" and _sm is not None and _sm.infer_architecture_family(cap)[1] == "stage2")
+                if pose_value is not None or missing_pose:
+                    thr_pose = None if crit_unresolved or eval_role == "reference_creation" else eval_criteria.get("pose_rmsd_max_angstrom")
+                    if crit_unresolved or missing_pose:
                         pose_status = "UNASSESSED"
-                        pose_obs = {
-                            "candidate": seq,
-                            "canonical_entity_key": canon_key,
-                            "chemistry": chem,
-                            "dimension": "cross_model_pose_rmsd",
-                            "capability": cap,
-                            "job_id": job_id,
-                            "metric_id": "complex_binder_pose_rmsd_angstrom",
-                            "value": float(pose_rmsd),
-                            "unit": "angstrom",
-                            "operator": None,
-                            "threshold": None,
-                            "status_override": "UNASSESSED",
-                            "note": f"CRITERIA_UNRESOLVED: criteria_sha256={crit_sha}",
-                            "reference_pose_ref": ref_pose,
-                            "source_artifact_ref": aref,
-                            "criteria_sha256": crit_sha,
-                            "target_spec_sha256": ts_sha,
-                            "origin_kind": origin_kind,
-                            "eval_role": eval_role,
-                            "reported_verdict": verdicts.get("overall_verdict"),
-                        }
+                    elif thr_pose is None:
+                        pose_status = "OBSERVED_NO_THRESHOLD"
                     else:
-                        thr_pose = None if eval_role == "reference_creation" else eval_criteria.get("pose_rmsd_max_angstrom")
-                        op_pose = None if eval_role == "reference_creation" else "<="
-                        pose_status = (
-                            "OBSERVED_NO_THRESHOLD"
-                            if thr_pose is None
-                            else ("MET" if _compare(float(pose_rmsd), "<=", float(thr_pose)) else "UNMET")
-                        )
-                        pose_obs = {
-                            "candidate": seq,
-                            "canonical_entity_key": canon_key,
-                            "chemistry": chem,
-                            "dimension": "cross_model_pose_rmsd",
-                            "capability": cap,
-                            "job_id": job_id,
-                            "metric_id": "complex_binder_pose_rmsd_angstrom",
-                            "value": float(pose_rmsd),
-                            "unit": "angstrom",
-                            "operator": op_pose,
-                            "threshold": thr_pose,
-                            "reference_pose_ref": ref_pose,
-                            "source_artifact_ref": aref,
-                            "criteria_sha256": crit_sha,
-                            "target_spec_sha256": ts_sha,
-                            "origin_kind": origin_kind,
-                            "eval_role": eval_role,
-                            "reported_verdict": verdicts.get("overall_verdict"),
-                            "execution_conditions": exec_conds,
-                        }
-                    obs_list.append(pose_obs)
-                    eval_metrics.append({
-                        "metric_id": "complex_binder_pose_rmsd_angstrom",
-                        "value": float(pose_rmsd),
-                        "threshold": thr_pose,
-                        "status": pose_status,
-                        **({"note": f"CRITERIA_UNRESOLVED: criteria_sha256={crit_sha}"} if crit_unresolved else {}),
+                        pose_status = "MET" if pose_value <= thr_pose else "UNMET"
+                    policy = {"affects_promotion": False} if eval_criteria.get("pose_required") is False else {}
+                    if crit_unresolved:
+                        policy["note"] = f"CRITERIA_UNRESOLVED: criteria_sha256={crit_sha}"
+                    metric = {"metric_id": "complex_binder_pose_rmsd_angstrom", "value": pose_value,
+                              "threshold": thr_pose, **policy}
+                    obs_list.append({
+                        **metric,
+                        "candidate": seq, "canonical_entity_key": canon_key, "chemistry": chem,
+                        "dimension": "cross_model_pose_rmsd", "capability": cap, "job_id": job_id,
+                        "unit": "angstrom", "operator": None if crit_unresolved or eval_role == "reference_creation" else "<=",
+                        **({"status_override": "UNASSESSED"} if crit_unresolved else {}),
+                        "reference_pose_ref": ref_pose,
+                        "source_artifact_ref": aref, "criteria_sha256": crit_sha, "target_spec_sha256": ts_sha,
+                        "origin_kind": origin_kind, "eval_role": eval_role,
+                        "reported_verdict": verdicts.get("overall_verdict"),
+                        **({"execution_conditions": exec_conds} if not crit_unresolved else {}),
                     })
+                    eval_metrics.append({**metric, "status": pose_status})
 
                 # Effective clash-filtered hotspot hits vs `min_hotspot_hits`
                 min_hs_thr = None if crit_unresolved else eval_criteria.get("min_hotspot_hits")
@@ -1683,6 +1681,26 @@ def build_evidence_table(
                         "reported_verdict": verdicts.get("overall_verdict"),
                     })
 
+                    # A measured frozen site comparison remains binding when the reference pose is advisory.
+                    if (thr is not None and eval_criteria.get("pose_required") is False
+                            and (eval_criteria.get("raw_dimensions", {}).get("site_contact") or {}).get("required") is True):
+                        eval_metrics.append({"metric_id": mid, "value": float(val), "threshold": thr,
+                                             "status": "MET" if _compare(float(val), op, thr) else "UNMET"})
+
+                # An explicit missing-pose row is not evidence that a folding family ran.
+                # Independent numerical output still identifies an assessed model when no pose was available.
+                structure_evidence = None
+                if missing_pose:
+                    other_observed = any(isinstance(v, (int, float)) and math.isfinite(v) for v in raw_m.values())
+                    other_observed = other_observed or any(
+                        obs["metric_id"] != "complex_binder_pose_rmsd_angstrom" and obs.get("value") is not None
+                        for obs in obs_list[first_observation:]
+                    )
+                    if not other_observed:
+                        structure_evidence = _published_model_structure(
+                            conn, assets, job_id, struct_info, conf_sha, through_event)
+                        other_observed = structure_evidence is not None
+
                 evaluation_records.append({
                     "evaluation_id": str(cand.get("evaluation_id") or lineage.get("evaluation_id") or f"{job_id or aref}:{seq}"),
                     "job_id": job_id,
@@ -1705,6 +1723,8 @@ def build_evidence_table(
                     "scientific_receipt": job_receipt,
                     "reported_verdict": verdicts.get("overall_verdict"),
                     "metrics": eval_metrics,
+                    **({"observed_model_output": other_observed} if missing_pose else {}),
+                    **({"observed_structure_ref": structure_evidence} if structure_evidence else {}),
                 })
                 role_group["records"].append((evaluation_records[-1], obs_list[first_observation:]))
                 if job_id:
@@ -1941,7 +1961,7 @@ def build_evidence_table(
         if erole == "candidate_eval" and not obs.get("role_assessment"):
             if status == "CONTRADICTED":
                 contradicted_candidates.add(cand)
-            if dim == "cross_model_pose_rmsd":
+            if dim == "cross_model_pose_rmsd" and obs.get("affects_promotion") is not False:
                 pose_models_seen.setdefault(cand, set()).add(cap or "unknown")
                 if status == "UNMET":
                     pose_unmet_candidates.add(cand)
@@ -1952,6 +1972,12 @@ def build_evidence_table(
     # whose actual evaluation purpose involves molecular promotion / frozen molecular criteria
     # (never stamp macrocycle EC4 / wet-lab KD boilerplate onto literature surveys or pure sequence-inventory runs!).
     def has_promotion_rule(criteria):
+        if criteria.get("pose_required") is False:
+            dimensions = criteria.get("raw_dimensions") or {}
+            return bool(any(gate.get("required", True) for gate in criteria.get("confidence_gates", ()) if isinstance(gate, dict)) or any(
+                isinstance(rule, dict) and rule.get("required", True) and bool(rule)
+                for name, rule in dimensions.items() if name != "pose_preservation"
+            ))
         return bool(criteria.get("confidence_gates") or any(criteria.get(key) is not None for key in (
             "pose_rmsd_max_angstrom", "max_inter_model_rmsd_angstrom", "min_iptm", "min_plddt",
             "min_hotspot_hits", "bond_range_angstrom", "min_independent_architectures")))
@@ -1962,7 +1988,7 @@ def build_evidence_table(
                              if row["eval_role"] == "candidate_eval" and row["dimension"] in promotion_dimensions]
     has_molecular_promotion_criteria = bool(
         frozen_criteria_override and has_promotion_rule(frozen_criteria_override)
-        or any((row["operator"] and row["threshold"] is not None)
+        or any((row["operator"] and row["threshold"] is not None and row.get("affects_promotion") is not False)
                or (row.get("criteria_sha256") in selected_criteria_shas
                    and has_promotion_rule(criteria_by_sha.get(row["criteria_sha256"], {})))
                for row in candidate_comparisons)
@@ -2111,7 +2137,7 @@ def build_evidence_table(
                 o = _sm.check_orthogonality(lchain, evaluator_capability=r.get("capability"), evaluator_family=ef)
                 if formal_consensus:
                     _, stage = _sm.infer_architecture_family(r.get("capability"))
-                    if stage == "stage2" and r.get("metrics"):
+                    if stage == "stage2" and r.get("observed_model_output", bool(r.get("metrics"))):
                         qualified_families.add(ef)
                     if stage != "stage2" or ef == "unknown":
                         o.update(orthogonality_status="unconfirmed_evaluator_family",
@@ -2169,6 +2195,8 @@ def build_evidence_table(
                 if rec.get("affects_promotion") is False:
                     continue
                 for metric in rec.get("metrics") or ():
+                    if metric.get("affects_promotion") is False:
+                        continue
                     st = str(metric.get("status") or "UNASSESSED")
                     key = (metric.get("metric_id"), st)
                     if st in state_counts and (len(group) == 1 or key not in seen_states):
@@ -2182,7 +2210,10 @@ def build_evidence_table(
             mol_verdict = "UNASSESSED"
         elif family_gate_missing:
             mol_verdict = "UNASSESSED"
-        elif state_counts["MET"] > 0 and state_counts["UNASSESSED"] == 0:
+        elif state_counts["UNASSESSED"] == 0 and (state_counts["MET"] > 0 or (
+            group_criteria.get("pose_required") is False and formal_consensus
+            and consensus_required and ortho["is_orthogonal"]
+        )):
             has_unassessed_ec3 = (
                 (mkey, ts_sha or None) in ec3_unassessed_mol_targets
                 or (mkey, None) in ec3_unassessed_mol_targets

@@ -369,6 +369,9 @@
       "enzyme-catapro@3",
       "enzyme-catpred@3",
       "enzyme-dltkcat@3"
+    ],
+    "org.gx.enzyme-epistasis@1.5.0": [
+      "enzyme-epistasis-review@4"
     ]
   },
   "trehalase_design": {

@@ -7075,6 +7075,65 @@
       ]
     },
     {
+      "capability_version": "enzyme-epistasis-review@4",
+      "provider": "org.gx.enzyme-epistasis@1.5.0",
+      "portable_sha256": "58924e22eab659480380ac99b6b614e8b95d976c3d7304f40b845b8b3bb7fa8e",
+      "provider_sha256": "34bc5c1319746d4864a5d2ac56d0c19f30b082b037909b504d4f5cfd446833b4",
+      "views": [
+        "evaluation"
+      ],
+      "resource_form": "evaluator",
+      "implementation_mode": "deterministic_algorithm",
+      "step_purposes": [
+        "epistasis_joint_adjudication"
+      ],
+      "taxonomy_paths": [
+        {
+          "domain": "biocatalysis_and_enzyme_engineering",
+          "domain_zh": "生物催化与酶工程",
+          "activity": "catalytic_structure_and_activity_evaluation",
+          "activity_zh": "催化结构与活性评测",
+          "task": "epistasis_and_stage_aware_review",
+          "task_zh": "上位效应与四阶段终点综合联评"
+        }
+      ],
+      "object_tags": [
+        "enzyme",
+        "酶",
+        "epistasis",
+        "beats_best_single",
+        "stage_aware_review"
+      ],
+      "acts_on": {
+        "designed_entity": null,
+        "evaluated_entity": "enzyme_variant_panel"
+      },
+      "produces": {
+        "entity_type": "enzyme_epistasis_review"
+      },
+      "optional_input_roles": [
+        "single_site_a",
+        "single_site_b"
+      ],
+      "extra_aliases": [
+        "上位效应联评",
+        "上位效應聯評",
+        "多点突变综合评审",
+        "多點突變綜合評審",
+        "enzyme epistasis review"
+      ],
+      "extra_tags": [
+        "epistasis_review",
+        "beats_best_single",
+        "stage_aware_review"
+      ],
+      "extra_tags_zh": [
+        "上位效应联评",
+        "双点优于最佳单点",
+        "四阶段终点区分"
+      ]
+    },
+    {
       "capability_version": "enzyme-catapro@3",
       "provider": "org.gx.enzyme-epistasis@1.3.0",
       "portable_sha256": "aeb64b2af2a07d37b7bd802de4e326056354d33fe4bc80a13991cdd562d13eaf",

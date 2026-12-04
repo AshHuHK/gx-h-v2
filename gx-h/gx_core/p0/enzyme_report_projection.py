@@ -121,6 +121,7 @@ def _summarize_review_artifact(ref: str, sha256: str, doc: Mapping[str, Any]) ->
         "artifact_ref": ref,
         "sha256": sha256,
         "schema": doc.get("schema"),
+        "evidence_summary": list(doc.get("evidence_summary") or ()),
         "parent_id": doc.get("parent_id"),
         "substrate_id": doc.get("substrate_id"),
         "temperature_c": doc.get("temperature_c"),
@@ -205,7 +206,7 @@ def _summarize_epistasis_artifact(ref: str, sha256: str, doc: Mapping[str, Any])
                     any_unverified_legacy_units = True
                 experimental_entries.append({
                     "source_type": "experimental_measurement",
-                    **({k: exp[k] for k in ("observations_by_variant", "replicate_aggregation") if k in exp}),
+                    **({k: exp[k] for k in ("observations_by_variant", "replicate_aggregation", "operand_statistics") if k in exp}),
                     "stage": exp.get("stage"),
                     "condition_key": exp.get("condition_key"),
                     "matches_target_stage": bool(exp.get("matches_target_stage")),
@@ -233,6 +234,7 @@ def _summarize_epistasis_artifact(ref: str, sha256: str, doc: Mapping[str, Any])
         "artifact_ref": ref,
         "sha256": sha256,
         "schema": schema_name,
+        "evidence_summary": list(doc.get("evidence_summary") or ()),
         "capability_version": cap_version,
         "has_unverified_legacy_units": any_unverified_legacy_units,
         "parent_id": doc.get("parent_id"),
@@ -302,6 +304,22 @@ def _detect_enzyme_overclaims(
     return findings
 
 
+def _statistic_text(row, zh):
+    text = f"{row['subject']} / {row['metric']} ({row.get('condition_key') or row.get('stage') or '—'})"
+    if row.get("statistic") == "mean":
+        if zh:
+            text += (f"：收到 {row['n_received']} 行，定位 {row['n_located']} 行，采用 {row['n_used']} 行，"
+                     f"均值 {row['value']:.6g}，范围 {row['min']:.6g}–{row['max']:.6g} {row.get('unit') or ''}")
+        else:
+            text += (f": received {row['n_received']}, located {row['n_located']}, used {row['n_used']}; "
+                     f"mean {row['value']:.6g}, range {row['min']:.6g}–{row['max']:.6g} {row.get('unit') or ''}")
+    if row.get("directions"):
+        text += f" ({', '.join(row['directions'])})"
+    if row.get("judgment_note"):
+        text += " — " + row["judgment_note"]
+    return text
+
+
 def build_projection(
     conn,
     run_id: str,
@@ -350,7 +368,7 @@ def build_projection(
             continue
         if doc.get("schema") in ("gx.glycosidase_activity_review/1", "gx.glycosidase_activity_review/2"):
             reviews.append(_summarize_review_artifact(row["artifact_ref"], row["sha256"], doc))
-        elif doc.get("schema") in ("gx.enzyme_epistasis_review/1", "gx.enzyme_epistasis_review/2", "gx.enzyme_epistasis_review/3"):
+        elif doc.get("schema") in ("gx.enzyme_epistasis_review/1", "gx.enzyme_epistasis_review/2", "gx.enzyme_epistasis_review/3", "gx.enzyme_epistasis_review/4"):
             epistasis_reviews.append(_summarize_epistasis_artifact(row["artifact_ref"], row["sha256"], doc))
 
     # 2. Anchored enzyme literature extractions/reviews recorded at event_id <= through_event
@@ -479,6 +497,12 @@ def build_projection(
                     f"Model predictions and experimental measurements are strictly separated by source_type.{legacy_note_en}"
                 )
 
+    for review in [*reviews, *epistasis_reviews]:
+        for row in review.get("evidence_summary") or ():
+            if row.get("n_received", 0) > 1:
+                summary_parts.append(_statistic_text(row, zh) + f" [{review['artifact_ref']}]")
+                break
+
     body = {
         "schema": "gx.enzyme_formal_summary/1",
         "run_id": run_id,
@@ -500,6 +524,15 @@ def render_markdown(summary: Mapping[str, Any], *, zh: bool = True) -> str:
         "",
     ]
     reviews = list(summary.get("reviews") or ())
+    for review in [*reviews, *(summary.get("epistasis_reviews") or ())]:
+        if review.get("evidence_summary"):
+            lines.extend(["### 实测读数与原始行" if zh else "### Measurement values and original rows", ""])
+            for row in review["evidence_summary"]:
+                sources = ", ".join(
+                    "#".join(str(loc[k]) for k in ("source_ref", "row_id", "measurement_id") if loc.get(k) is not None)
+                    for loc in row.get("source_rows", ()) if isinstance(loc, dict))
+                lines.append(f"- {_statistic_text(row, zh)} · {sources or 'unknown'} · {review['artifact_ref']}")
+            lines.append("")
     if reviews:
         if zh:
             lines.extend([

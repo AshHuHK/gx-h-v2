@@ -155,14 +155,15 @@
       "historical_bindings_preserved": true
     },
     "enzyme-epistasis-review": {
-      "candidate_newer_version": "enzyme-epistasis-review@3",
-      "verified_default_version": "enzyme-epistasis-review@3",
+      "candidate_newer_version": "enzyme-epistasis-review@4",
+      "verified_default_version": "enzyme-epistasis-review@4",
       "legacy_verified_version": "enzyme-epistasis-review@1",
       "compatibility_confirmed": true,
       "default_when_flag_off": true,
-      "verification_summary": "Verified default for new authorized requests. Retains repeated observations with their provenance and projects the actual conditions used. Explicit historical version pins remain unchanged.",
+      "verification_summary": "Verified new input and evidence handling; earlier explicit and historical bindings remain available.",
       "historical_bindings_preserved": true,
       "verified_fallback_versions": [
+        "enzyme-epistasis-review@3",
         "enzyme-epistasis-review@2"
       ]
     },

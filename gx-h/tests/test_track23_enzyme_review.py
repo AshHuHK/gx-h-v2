@@ -44,7 +44,7 @@ class DuplicateReview(unittest.TestCase):
                                             inputs=[refs[k] for k in paths], branch_name="review", node_name="review_node")
                     job = db.execute("SELECT status,capability_version FROM jobs WHERE run_id=? AND job_id=?",
                                      (rid, node["job_id"])).fetchone()
-                    self.assertEqual(tuple(job), ("SUCCEEDED", "3"))
+                    self.assertEqual(tuple(job), ("SUCCEEDED", "4"))
                     v6_goal.ensure_task(db, rid)
                     call = lead(db, rid, state)
                     call("gx_read_artifact", {"ref": node["result_ref"], "endpoint_offset": 0})
@@ -56,7 +56,7 @@ class DuplicateReview(unittest.TestCase):
                     research_report.export(db, rid, out, {"command": "gx-p0 research"})
                     out = out / "research" / rid
                     md = (out / "REPORT.md").read_text()
-                    for marker in ("enzyme-epistasis-review@3", "plate-low", "plate-high", "temperature_c", "unknown"):
+                    for marker in ("enzyme-epistasis-review@4", "plate-low", "plate-high", "temperature_c", "unknown"):
                         self.assertIn(marker, md)
                     summary = json.loads((out / "result.json").read_bytes())
                     formal = summary["enzyme_formal_summary"]

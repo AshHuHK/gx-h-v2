@@ -1,0 +1,120 @@
+{
+  "entry_script": "job-scripts/enzyme_epistasis_review.py",
+  "manifest": {
+    "capability_id": "enzyme-epistasis-review",
+    "version": "4",
+    "kind": "SCIENTIFIC_TOOL",
+    "env_id": "control-plane-python",
+    "entry": {
+      "argv_template": [
+        "{env.python}",
+        "-I",
+        "-B",
+        "{entry_script}",
+        "--panel",
+        "{in.panel}",
+        "--activity-a",
+        "{in.activity_a}",
+        "--activity-b",
+        "{in.activity_b}",
+        "--temperature-model",
+        "{in.temperature_model}",
+        "--coupled-stability",
+        "{in.coupled_stability}",
+        "--measurements",
+        "{in.measurements}",
+        "--single-site-a",
+        "{in.single_site_a}",
+        "--single-site-b",
+        "{in.single_site_b}",
+        "--out",
+        "{out.dir}"
+      ],
+      "cwd": "{out.dir}"
+    },
+    "method_card": {
+      "family": "enzyme_activity",
+      "objective": "Unit-normalized and condition-order-invariant stage-aware CPU epistasis joint review (@3) for arbitrary enzyme parents and {WT, A, B, AB} panels: verifies sequence/variant identity, harmonizes convertible experimental units before computing epsilon and beats_best_single (refusing silent unit mixing), aggregates all same-stage experimental conditions order-invariantly, and quarantines single-site stability references.",
+      "mechanism": "Consumes gx.enzyme_variant_panel/2, three full-sequence kinetic score reports (CataPro, CatPred, DLTKcat), one true coupled structural epistasis report (enzyme-mpnn-epistasis@1), stage-tagged experimental measurements, and optional single-site stability reports (SA-MPNN, ThermoMPNN). Blocks synergistic promotion whenever AB exhibits negative epistasis, clash, or experimental degradation.",
+      "estimator": "Per-quad unit-harmonized delta(A), delta(B), delta(AB), epsilon = M(AB) - [M(A)+M(B)-M(WT)], direction-aware epistasis_class, order-invariant multi-condition target-stage adjudication (model vs experimental), and dual observed denominators. Retains the source of each repeated observation and uses the per-object arithmetic mean after unit conversion.",
+      "training_data_lineage": "Deterministic CPU adjudication over upstream model outputs and paired stage-verified measurements."
+    },
+    "source": {
+      "path": "{harness}/plugins/installed/org.gx.enzyme-epistasis/1.5.0/job-scripts/enzyme_epistasis_review.py",
+      "sha256": "b7fa2f38298b6261ab97c30484b11731822f8d1336ce97c14e45fb6d0f82e586"
+    },
+    "licence": "GX release source.",
+    "licence_basis": "GX Python standard library implementation.",
+    "resources": {
+      "cpu_threads": 1,
+      "memory_mib": 512,
+      "wall_seconds": 120
+    },
+    "weights": [],
+    "required_data": [],
+    "outputs": [
+      {
+        "name": "report.json",
+        "kind": "file:enzyme_epistasis_review",
+        "required": true,
+        "nature": "analysis",
+        "media_type": "application/json",
+        "source_roles": [
+          "panel",
+          "activity_a",
+          "activity_b",
+          "temperature_model",
+          "coupled_stability",
+          "measurements"
+        ],
+        "metric_specs": {
+          "n_variants": {
+            "reader": "json/1",
+            "op": "integer/1",
+            "pointer": "/n_variants",
+            "unit": "variants",
+            "places": 0,
+            "scope": {
+              "parent": "/parent_id",
+              "panel": "/panel_sha256"
+            }
+          },
+          "n_epistasis_quads": {
+            "reader": "json/1",
+            "op": "integer/1",
+            "pointer": "/n_epistasis_quads",
+            "unit": "quads",
+            "places": 0,
+            "scope": {
+              "parent": "/parent_id",
+              "panel": "/panel_sha256"
+            }
+          },
+          "n_observed_variants": {
+            "reader": "json/1",
+            "op": "integer/1",
+            "pointer": "/n_observed_variants",
+            "unit": "variants",
+            "places": 0,
+            "scope": {
+              "parent": "/parent_id",
+              "panel": "/panel_sha256"
+            }
+          },
+          "n_target_observed_variants": {
+            "reader": "json/1",
+            "op": "integer/1",
+            "pointer": "/n_target_observed_variants",
+            "unit": "variants",
+            "places": 0,
+            "scope": {
+              "parent": "/parent_id",
+              "panel": "/panel_sha256"
+            }
+          }
+        }
+      }
+    ],
+    "limitations": "Model-predicted beats_best_single and positive epistasis remain hypotheses until verified by paired same-stage experimental measurements."
+  }
+}

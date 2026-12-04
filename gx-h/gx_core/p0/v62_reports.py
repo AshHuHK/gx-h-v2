@@ -1643,77 +1643,101 @@ def flag_counterevidence(
     }
 
 
-def counterevidence_entered_model_input(
-    conn,
-    run_id,
-    *,
-    event_id,
-    flag_ref,
-    parent_thread_id,
-    parent_turn_id,
-    thread_id,
-    turn_id,
-    task_cursor,
-    cited_refs=(),
-):
-    """Confirm whether a counterevidence correction actually entered the deciding Lead's model input.
+COUNTEREVIDENCE_RECEIVED = "v62.counterevidence.received"
 
-    Proven delivery paths (never satisfied by merely citing an original raw source ref):
-    1. Event was included in this turn's acknowledged frozen brief (`event_id <= task_cursor`),
-       which embeds `brief['substantive_counterevidence']` verbatim.
-    2. Deciding Lead explicitly read `flag_ref` via `gx_read_artifact` on `(thread_id, turn_id)`
-       and received a non-error JSON body in its tool output.
-    3. On the same parent turn (`parent_thread_id == thread_id and parent_turn_id == turn_id`),
-       deciding Lead explicitly cited the newly minted unguessable `flag_ref` itself.
-    """
-    if event_id is not None and task_cursor is not None and int(event_id) <= int(task_cursor):
-        return True
-    if not flag_ref:
+
+def _correction_key(item):
+    return (item.get("fingerprint"), item.get("affected_object"), item.get("summary"))
+
+
+def delivered_corrections(conn, run_id, scope, goal_version):
+    """Reconstruct exposure at this decision authority from exact native packets and tool receipts."""
+    delivered = {}
+    for row in conn.execute("""SELECT payload_json FROM events WHERE run_id=? AND kind=?
+        AND json_extract(payload_json,'$.scope')=? AND json_extract(payload_json,'$.goal_version')=?""",
+        (run_id,COUNTEREVIDENCE_RECEIVED,scope,goal_version)):
+        for item in store.loads(row, "payload_json")["corrections"]:
+            key = _correction_key(item)
+            delivered[key] = max(delivered.get(key, -1), item["version"])
+    return delivered
+
+
+def undelivered_corrections(conn, run_id, scope, goal_version, items):
+    if not items:
+        return []
+    delivered = delivered_corrections(conn, run_id, scope, goal_version)
+    return [item for item in items if delivered.get(_correction_key(item), -1) < item["version"]]
+
+
+def record_correction_read(conn, root, turn, call_id, args, owned_kind, body):
+    """Called only for bytes confirmed in an official read result or an acknowledged recovery input."""
+    if "offset" in args or "endpoint_offset" in args:
+        return
+    if owned_kind not in ("counterevidence_flag", "research_brief", "module_report_bundle"):
+        return
+    task = conn.execute("SELECT scope,goal_version FROM v6_decision_tasks WHERE run_id=? AND task_id=?",
+                        (root["run_id"],root["task_id"])).fetchone()
+    if not task:
+        return
+    scope, version = task["scope"], task["goal_version"]
+    ref = args["ref"]
+    if owned_kind == "counterevidence_flag":
+        from . import module_hierarchy
+        row = conn.execute("SELECT event_id,payload_json FROM events WHERE run_id=? AND kind=? AND subject_id=?",
+                           (root["run_id"],module_hierarchy.EVENT_COUNTEREVIDENCE_FLAGGED,ref)).fetchone()
+        if not row:
+            return
+        flag = store.loads(row,"payload_json")
+        if flag.get("goal_version") != version or scope not in flag.get("target_scopes", ()):
+            return
+        if _correction_key(body) != _correction_key(flag):
+            return
+        items = [dict(body, version=row["event_id"])]
+    elif owned_kind == "research_brief":
+        if body.get("scope") != scope or body.get("goal_version") != version:
+            return
+        if not conn.execute("""SELECT 1 FROM v6_decision_tasks t JOIN research_contexts c USING(context_ref)
+            WHERE t.run_id=? AND t.scope=? AND t.goal_version=?
+            AND json_extract(c.snapshot_json,'$.full_brief_ref')=? LIMIT 1""",
+            (root["run_id"], scope, version, ref)).fetchone():
+            return
+        items = body.get("substantive_counterevidence", ())
+    else:
+        if not any(f.get("kind") == "counterevidence" for f in body.get("findings", ()) if isinstance(f,dict)):
+            return
+        texts = {f["text"] for f in body["findings"] if isinstance(f, dict) and f.get("kind") == "counterevidence"}
+        items = [dict(item, version=source["event_id"])
+                 for item in substantive_counterevidence(conn, root["run_id"], scope=scope, goal_version=version)
+                 if item["summary"] in texts
+                 for source in item["independent_sources"] if source.get("report_ref") == ref]
+    record_correction_receipt(conn, root, turn, call_id, scope, version, items, ref=ref)
+
+
+def record_correction_receipt(conn, root, turn, receipt, scope, version, items, *, ref=None):
+    proofs = [{k: i[k] for k in ("summary", "affected_object", "fingerprint", "version") if k in i}
+              for i in items if isinstance(i, dict) and i.get("summary") and i.get("fingerprint") and i.get("version")]
+    if not proofs:
+        return
+    key = ids.sha256_of_obj([root["thread_id"], turn, receipt, ref])
+    if conn.execute("SELECT 1 FROM events WHERE run_id=? AND kind=? AND subject_id=?",
+                    (root["run_id"], COUNTEREVIDENCE_RECEIVED, key)).fetchone():
+        return
+    store.append_event(conn, run_id=root["run_id"], kind=COUNTEREVIDENCE_RECEIVED, actor=root["thread_id"],
+                       subject_kind="correction_delivery", subject_id=key,
+                       payload=dict(scope=scope, goal_version=version, receipt=receipt, turn_id=turn,
+                                    artifact_ref=ref, corrections=proofs))
+
+
+def counterevidence_entered_model_input(conn, run_id, *, event_id, flag_ref, thread_id):
+    from . import module_hierarchy
+    row = conn.execute("SELECT payload_json FROM events WHERE run_id=? AND event_id=? AND kind=? AND subject_id=?",
+                       (run_id,event_id,module_hierarchy.EVENT_COUNTEREVIDENCE_FLAGGED,flag_ref)).fetchone()
+    task = conn.execute("""SELECT t.scope,t.goal_version FROM p0_roots r JOIN v6_decision_tasks t USING(task_id)
+        WHERE r.run_id=? AND r.thread_id=?""", (run_id,thread_id)).fetchone()
+    if not row or not task:
         return False
-    same_turn_own = bool(
-        thread_id
-        and turn_id
-        and parent_thread_id == thread_id
-        and parent_turn_id == turn_id
-    )
-    if same_turn_own and flag_ref in set(cited_refs or ()):
-        return True
-    if thread_id and turn_id:
-        try:
-            read_rows = conn.execute(
-                """SELECT c.result_json
-                   FROM p0_v6_native_calls n
-                   JOIN p0_root_calls c USING(thread_id, turn_id, call_id)
-                   WHERE n.thread_id=? AND n.turn_id=?
-                     AND json_extract(n.request_json, '$.tool')='gx_read_artifact'
-                     AND json_extract(n.request_json, '$.arguments.ref')=?""",
-                (thread_id, turn_id, flag_ref),
-            ).fetchall()
-        except Exception:
-            read_rows = ()
-        for rrow in read_rows:
-            try:
-                body = json.loads(rrow["result_json"]) if rrow["result_json"] else None
-            except Exception:
-                body = None
-            if isinstance(body, dict) and not body.get("error") and not body.get("decision_refusal"):
-                return True
-        try:
-            has_facts = conn.execute(
-                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='p0_report_handoff_facts'"
-            ).fetchone()
-            if has_facts:
-                fact_row = conn.execute(
-                    "SELECT 1 FROM p0_report_handoff_facts "
-                    "WHERE run_id=? AND fact_kind='explicit_body_read' AND actor_kind IN ('lead','module') "
-                    "AND thread_id=? AND turn_id=? AND artifact_ref=? LIMIT 1",
-                    (run_id, thread_id, turn_id, flag_ref),
-                ).fetchone()
-                if fact_row is not None:
-                    return True
-        except Exception:
-            pass
-    return False
+    flag = dict(store.loads(row,"payload_json"), version=event_id)
+    return not undelivered_corrections(conn,run_id,task["scope"],task["goal_version"],[flag])
 
 
 def flagged_counterevidence_refs(conn, run_id, *, scope=None, goal_version=None, through_cursor=None):
@@ -1746,7 +1770,7 @@ def substantive_counterevidence(conn, run_id, *, scope="run", goal_version=None,
 
     - Preserves verbatim meaning and original source citations from both native-assistant flags
       (`v62.counterevidence.flagged`) and module reports (`kind == 'counterevidence'`).
-    - Coalesces duplicate reports of the same `(source_shas, summary)` while preserving every
+    - Coalesces duplicate reports of the same `(source_shas, affected_object, summary)` while preserving every
       distinct independent source (`independent_sources`, `independent_source_count`).
     - Intermediate 'ack/read' never erases substantive counterevidence before decision authority.
     """
@@ -1810,7 +1834,8 @@ def substantive_counterevidence(conn, run_id, *, scope="run", goal_version=None,
             continue
         sshas = p.get("source_shas") if isinstance(p.get("source_shas"), dict) else {}
         key_shas = sorted(sshas.get(r, r) for r in srefs)
-        fp = ids.sha256_of_obj([key_shas, " ".join(summary.split()).lower()])
+        fp = ids.sha256_of_obj([key_shas, (p.get("affected_object") or "").strip().lower(),
+                                " ".join(summary.split()).lower()])
         _add_item(
             fp,
             summary=summary,
@@ -1870,6 +1895,8 @@ def substantive_counterevidence(conn, run_id, *, scope="run", goal_version=None,
     for rrow in report_rows:
         rref = rrow["report_ref"]
         rec = store.loads(rrow, "receipt_json")
+        if rec.get("has_counterevidence") is False:
+            continue
         ev_id = int(rec.get("event_id") or 0)
         try:
             bundle = assets.read_json(rref)
@@ -1890,7 +1917,7 @@ def substantive_counterevidence(conn, run_id, *, scope="run", goal_version=None,
             if not text or not frefs:
                 continue
             key_shas = sorted(sha_map.get(r, r) for r in frefs)
-            fp = ids.sha256_of_obj([key_shas, " ".join(text.split()).lower()])
+            fp = ids.sha256_of_obj([key_shas, "", " ".join(text.split()).lower()])
             _add_item(
                 fp,
                 summary=text,

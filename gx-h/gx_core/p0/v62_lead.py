@@ -281,17 +281,20 @@ def deliver(conn, brief, limit):
         if _size(packet) > room and shrink_key in packet:
             packet.pop(shrink_key, None)
     if _size(packet) > room and "substantive_counterevidence" in packet:
-        packet["substantive_counterevidence"] = [
-            {
-                "summary": _excerpt(str(item.get("summary") or ""), 200),
-                "source_refs": list(item.get("source_refs") or ())[:2],
-                **({"flag_ref": item["flag_ref"]} if item.get("flag_ref") else {}),
-                **({"report_ref": item["report_ref"]} if item.get("report_ref") else {}),
-            }
-            for item in (brief.get("substantive_counterevidence") or ())[:3]
-        ]
-        if _size(packet) > room:
-            packet.pop("substantive_counterevidence", None)
+        from . import v62_reports
+        items = brief["substantive_counterevidence"]
+        missing = v62_reports.undelivered_corrections(conn, brief["run_id"], brief["scope"], brief["goal_version"], items)
+        pending = {r["fingerprint"] for r in missing}
+        packet["substantive_counterevidence"] = []
+        for item in sorted(items, key=lambda r: r["fingerprint"] not in pending):
+            correction = {k: item[k] for k in ("summary", "affected_object", "version", "fingerprint",
+                                                "flag_ref", "report_ref") if k in item}
+            correction["source_refs"] = item["source_refs"][:1]
+            packet["substantive_counterevidence"].append(correction)
+            if _size(packet) > room:
+                packet["substantive_counterevidence"].pop()
+        if not packet["substantive_counterevidence"]:
+            packet.pop("substantive_counterevidence")
     if brief.get("effort_guidance") and limit >= 16384:
         packet["effort_guidance"] = brief["effort_guidance"]
         if _size(packet) > room:

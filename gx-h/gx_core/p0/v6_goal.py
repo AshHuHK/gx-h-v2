@@ -659,21 +659,9 @@ def _own_committed_run_counterevidence(conn, rid, row, payload):
     if not (isinstance(dec_ev, int) and int(row["event_id"]) < dec_ev):
         return False
     from . import v62_reports
-    req = json.loads(dec["request_json"] or "{}")
-    cited_ev = (req.get("decision") or {}).get("evidence_refs") or ()
-    fref = payload.get("flag_ref") or row["subject_id"]
     return v62_reports.counterevidence_entered_model_input(
-        conn,
-        rid,
-        event_id=row["event_id"],
-        flag_ref=fref,
-        parent_thread_id=p_thread,
-        parent_turn_id=p_turn,
-        thread_id=p_thread,
-        turn_id=p_turn,
-        task_cursor=dec["event_cursor"],
-        cited_refs=cited_ev,
-    )
+        conn, rid, event_id=row["event_id"], flag_ref=payload.get("flag_ref") or row["subject_id"], thread_id=p_thread)
+
 
 
 def _run_wakes(conn, rid, prior, events):
@@ -733,7 +721,18 @@ def _run_wakes(conn, rid, prior, events):
                 or row["kind"] == "v62.claim.reassessed" and payload.get("critical_counterevidence")
                 or _matches(row, watches, rid)):
             return True
-    return False
+    return bool(_pending_brief_corrections(conn, rid, prior))
+
+
+def _pending_brief_corrections(conn, rid, prior):
+    """Find corrections omitted by the most recent adopted brief at this decision seat."""
+    snapshot = conn.execute("SELECT json_extract(snapshot_json,'$.substantive_counterevidence'), "
+                            "json_extract(snapshot_json,'$.goal_version') FROM research_contexts WHERE context_ref=?",
+                            (prior["context_ref"],)).fetchone()
+    if snapshot and snapshot[0]:
+        from . import v62_reports
+        return v62_reports.undelivered_corrections(conn, rid, "run", snapshot[1], json.loads(snapshot[0]))
+    return []
 
 
 def _open(conn, rid):
@@ -1418,7 +1417,10 @@ def _prepare_brief(conn, run_id):
         return None
     head = v6_decisions.head(conn, run_id)
     cursor = events[-1]["event_id"] if events else last
-    key = ids.sha256_of_obj([goal["goal_version"], head, cursor])
+    identity = [goal["goal_version"], head, cursor]
+    if prior and not changed and (missing := _pending_brief_corrections(conn, run_id, prior)):
+        identity.append([(item["fingerprint"], item["version"]) for item in missing])
+    key = ids.sha256_of_obj(identity)
     if conn.execute(
         "SELECT 1 FROM v6_decision_tasks WHERE run_id=? AND scope='run' AND event_key=?", (run_id, key)
     ).fetchone():

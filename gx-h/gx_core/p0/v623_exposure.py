@@ -48,14 +48,30 @@ def brief_ack(conn, root, delivery):
     if hashlib.sha256(root["brief"].encode()).hexdigest() != delivery["text_sha256"]:
         return
     packet = v6_native.brief(root)
+    if corrections := packet.get("substantive_counterevidence"):
+        from . import v62_reports
+        v62_reports.record_correction_receipt(conn, root, delivery["turn_id"], delivery["event_id"],
+                                             packet["scope"], packet["goal_version"], corrections)
     if packet.get("evidence_policy") in v621_policy.LIVE_SCIENCE:
         _save(conn, root, delivery["turn_id"], delivery["event_id"], "brief", _packet(conn, packet))
 
 
 def pending_reads(conn, run_id, thread_id):
     """Only unresolved analytical reads need official item-history reconciliation."""
+    from . import v62_reports
+    correction_turns = {r[0] for r in conn.execute("""SELECT c.turn_id FROM p0_root_calls c
+        JOIN p0_v6_native_calls n USING(thread_id,turn_id,call_id)
+        JOIN artifacts a ON a.artifact_ref=json_extract(n.request_json,'$.arguments.ref')
+        WHERE n.thread_id=? AND a.run_id=? AND json_extract(n.request_json,'$.tool')='gx_read_artifact'
+        AND length(CAST(c.result_json AS BLOB))<=? AND (a.kind='counterevidence_flag'
+          OR (a.kind='research_brief' AND json_array_length(c.result_json,'$.substantive_counterevidence')>0)
+          OR (a.kind='module_report_bundle' AND EXISTS (SELECT 1 FROM json_each(c.result_json,'$.findings')
+               WHERE json_extract(value,'$.kind')='counterevidence')))
+        AND NOT EXISTS (SELECT 1 FROM events e WHERE e.run_id=a.run_id AND e.actor=n.thread_id AND e.kind=?
+             AND json_extract(e.payload_json,'$.receipt')=n.call_id)""",
+        (thread_id, run_id, endpoints.PAGE_BYTES*2, v62_reports.COUNTEREVIDENCE_RECEIVED))}
     if not v621_policy.live_science(conn, run_id):
-        return set()
+        return correction_turns
     rows = conn.execute("""SELECT c.turn_id FROM p0_v6_native_calls n JOIN p0_root_calls c
         USING(thread_id,turn_id,call_id) JOIN artifacts a ON a.artifact_ref=json_extract(n.request_json,'$.arguments.ref')
         WHERE n.thread_id=? AND a.run_id=? AND json_extract(n.request_json,'$.tool')='gx_read_artifact'
@@ -68,7 +84,7 @@ def pending_reads(conn, run_id, thread_id):
         AND NOT EXISTS(SELECT 1 FROM events e WHERE e.run_id=a.run_id AND e.actor=n.thread_id
           AND e.kind=? AND json_extract(e.payload_json,'$.receipt')=n.call_id)""",
         (thread_id, run_id, endpoints.PAGE_BYTES*2, EVENT))
-    return {r[0] for r in rows}
+    return correction_turns | {r[0] for r in rows}
 
 
 def read_completed(conn, root, turn, item):
@@ -76,8 +92,6 @@ def read_completed(conn, root, turn, item):
     if not root or item.get("tool") != "gx_read_artifact" or item.get("type") != "dynamicToolCall":
         return
     if item.get("status") != "completed" or item.get("success") is not True:
-        return
-    if not v621_policy.live_science(conn, root["run_id"]):
         return
     call = conn.execute("""SELECT c.result_json,n.request_json FROM p0_root_calls c JOIN p0_v6_native_calls n
         USING(thread_id,turn_id,call_id) WHERE c.thread_id=? AND c.turn_id=? AND c.call_id=?""",
@@ -101,6 +115,10 @@ def read_completed(conn, root, turn, item):
     body = json.loads(call["result_json"])
     if not isinstance(body, dict):
         return
+    from . import v62_reports
+    v62_reports.record_correction_read(conn, root, turn, item["id"], args, owned["kind"], body)
+    if not v621_policy.live_science(conn, root["run_id"]):
+        return
     if "endpoint_offset" in args and body.get("schema") == endpoints.PAGE and body.get("source_ref") == ref:
         proofs = _delivered(body, ref)
     elif "offset" not in args and owned["kind"] == "module_report_bundle" and body.get("schema") == endpoints.REPORT:
@@ -116,6 +134,31 @@ def read_completed(conn, root, turn, item):
     else:
         return
     _save(conn, root, turn, item["id"], "artifact_read", proofs)
+
+
+def recovered_reads(conn, root, delivery, original_turn, call_ids, text):
+    """Record reads from the exact recovery message acknowledged by the same native thread."""
+    from . import v62_reports
+    if (not root or delivery["state"] != "acknowledged" or delivery["thread_id"] != root["thread_id"]
+            or delivery["run_id"] != root["run_id"] or delivery["method"] not in ("turn/start","turn/steer")
+            or hashlib.sha256(text.encode()).hexdigest() != delivery["text_sha256"]):
+        return
+    entries = json.loads(text.rsplit("\n", 1)[-1])
+    if [r["call_id"] for r in entries] != list(call_ids):
+        return
+    for entry in entries:
+        row = conn.execute("""SELECT c.result_json,n.request_json,a.kind FROM p0_root_calls c
+            JOIN p0_v6_native_calls n USING(thread_id,turn_id,call_id)
+            JOIN artifacts a ON a.artifact_ref=json_extract(n.request_json,'$.arguments.ref')
+            WHERE c.thread_id=? AND c.turn_id=? AND c.call_id=? AND a.run_id=?
+            AND json_extract(n.request_json,'$.tool')='gx_read_artifact'""",
+            (root["thread_id"],original_turn,entry["call_id"],root["run_id"])).fetchone()
+        if not row:
+            continue
+        body = json.loads(row["result_json"])
+        if isinstance(body, dict) and entry["result"] == body:
+            v62_reports.record_correction_read(conn,root,delivery["turn_id"],entry["call_id"],
+                                              json.loads(row["request_json"])["arguments"],row["kind"],body)
 
 
 def received(conn, *, run_id, task_id, lease_id, thread_id, turn_id, aliases=None, by_source=False):

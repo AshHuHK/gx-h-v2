@@ -1114,44 +1114,19 @@ def _require_close_context(conn, run_id, task, root, turn_id, decision):
         raise StaleRevision("A completed module report needs a fresh Lead decision before closure",
                             details={"reason": "unseen_module_report", "module_instance_id": urow["module_instance_id"],
                                      "brief_cursor": task["event_cursor"]})
-    # Substantive counterevidence flagged by a native subagent (or module seat) must actually enter the deciding
-    # Lead's model input before closure (citing an original raw table ref does NOT prove seeing the correction).
     from . import v62_reports
-    cited_ev = set(decision.get("evidence_refs") or ())
-    for frow in conn.execute(
-        "SELECT event_id, subject_id, payload_json FROM events "
-        "WHERE run_id=? AND kind=? AND event_id>? ORDER BY event_id",
-        (run_id, module_hierarchy.EVENT_COUNTEREVIDENCE_FLAGGED, task["event_cursor"]),
-    ).fetchall():
-        fp = json.loads(frow["payload_json"] or "{}")
-        if version is not None and fp.get("goal_version") not in (None, version):
-            continue
-        fref = fp.get("flag_ref") or frow["subject_id"]
-        fsrefs = [r for r in (fp.get("source_refs") or ()) if isinstance(r, str) and r]
-        if v62_reports.counterevidence_entered_model_input(
-            conn,
-            run_id,
-            event_id=frow["event_id"],
-            flag_ref=fref,
-            parent_thread_id=fp.get("parent_thread_id"),
-            parent_turn_id=fp.get("parent_turn_id"),
-            thread_id=root["thread_id"] if root is not None else None,
-            turn_id=turn_id,
-            task_cursor=task["event_cursor"],
-            cited_refs=cited_ev,
-        ):
-            continue
+    items = v62_reports.substantive_counterevidence(conn, run_id, scope="run", goal_version=task["goal_version"])
+    pending = v62_reports.undelivered_corrections(conn, run_id, "run", task["goal_version"], items)
+    if pending:
+        item = pending[0]
         raise StaleRevision(
-            "Substantive counterevidence was flagged after this Lead brief; inspect substantive_counterevidence before closing",
-            details={
-                "reason": "unseen_counterevidence",
-                "flag_ref": fref,
-                "fingerprint": fp.get("fingerprint"),
-                "version": int(frow["event_id"]),
-                "source_refs": fsrefs,
-                "brief_cursor": task["event_cursor"],
-            },
+            "A substantive correction needs to reach the deciding Lead before closure",
+            details={"reason": "unseen_counterevidence", "version": item["version"],
+                     "fingerprint": item["fingerprint"], "source_refs": item["source_refs"],
+                     "brief_cursor": task["event_cursor"],
+                     **{k: item[k] for k in ("flag_ref", "report_ref") if k in item}},
         )
+
     open_mods = [
         r["module_instance_id"] for r in conn.execute(
             "SELECT * FROM v62_modules WHERE run_id=? AND status='OPEN' "
@@ -1612,6 +1587,13 @@ def commit(conn, plan):
             return saved
         root, task, goal, base, module = _authority(conn, run_id=run_id, task_id=task_id, lease_id=lease_id,
                                             thread_id=plan.thread_id, turn_id=plan.turn_id)
+        # Older bindings may already have a native ACK without a correction receipt.
+        if '"substantive_counterevidence"' in root["brief"]:
+            from . import v6_native, v62_reports
+            if acknowledged := v6_native.acknowledged_brief(conn, root, plan.turn_id):
+                packet, native_receipt = acknowledged
+                v62_reports.record_correction_receipt(conn, root, native_receipt["turn_id"], native_receipt["event_id"],
+                    task["scope"], task["goal_version"], packet.get("substantive_counterevidence", ()))
         close_context = None
         report_preference = None
         if any(item["spec"]["op"] == "close_run" for item in plan.resolved_ops):

@@ -23,7 +23,7 @@ class ActivityObservations(unittest.TestCase):
         low["conditions"]["substrate_concentration_mM"] = 20
         high = dict(deepcopy(low), source="fixture:independent-follow-up", locator="record-2", variants={"T105V": 200})
         copy = dict(deepcopy(low), **({"source": "fixture:different-assay", "locator": "record-3"} if independent else {}))
-        readings = [low, high, copy]
+        readings = [low, copy, high]
         measurement["cohorts"] = readings[::-1] if reverse else readings
         paths["measurements"] = work / "controlled-measurements.json"
         paths["measurements"].write_text(json.dumps(measurement))

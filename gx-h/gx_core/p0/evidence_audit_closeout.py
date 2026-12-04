@@ -105,6 +105,12 @@ def _participates_in_adjudication(record: Mapping[str, Any]) -> bool:
             and record.get("affects_promotion") is not False)
 
 
+def _exclude_unattributed(reasons, records):
+    for record in records:
+        record["adjudication_exclusion"] = reasons
+        record["affects_promotion"] = False
+
+
 def _compare(value: float, operator: str, threshold: float) -> bool:
     op = str(operator or "").strip().lower()
     if op in ("<=", "le"):
@@ -1470,6 +1476,7 @@ def build_evidence_table(
             target_id = doc.get("target_id")
             doc_chain = doc.get("lineage_chain") if isinstance(doc.get("lineage_chain"), list) else None
 
+            job_rule = _read_admission_inputs(conn, job_id).get("evaluation_criteria") or {}
             for row_index, cand in enumerate(doc["candidates"]):
                 if not isinstance(cand, dict):
                     continue
@@ -1484,6 +1491,7 @@ def build_evidence_table(
                 explicit_crit_sha = cand.get("criteria_sha256") or doc.get("evaluation_criteria_sha256")
                 eval_criteria = _resolve_eval_criteria(job_id, lineage, explicit_criteria_sha=explicit_crit_sha)
                 crit_unresolved = bool(eval_criteria.get("criteria_unresolved"))
+                required_metrics = _required_readings(eval_criteria)
                 crit_sha = eval_criteria.get("criteria_sha256") or lineage.get("evaluation_criteria_sha256") or explicit_crit_sha
                 ts_sha = lineage.get("target_spec_sha256") or eval_criteria.get("target_spec_sha256") or doc.get("target_spec_sha256")
                 struct_info = cand.get("structure") if isinstance(cand.get("structure"), dict) else {}
@@ -1644,7 +1652,7 @@ def build_evidence_table(
                     excl_by_clash = max(0, raw_hits - eff_hits)
                     hs_unresolved_affects_gate = (not crit_unresolved) and (audit_verdict == "UNASSESSED")
                     site_value = eff_hits
-                    if ("site_contact" in _required_readings(eval_criteria) and
+                    if ("site_contact" in required_metrics and
                             (unresolved_hs or audit_verdict == "UNASSESSED") and
                             not any(detail.get("resolved") for detail in hs_audit.get("hotspot_details") or ())):
                         site_value = None
@@ -1741,7 +1749,7 @@ def build_evidence_table(
                         "reported_verdict": verdicts.get("overall_verdict"),
                     })
 
-                    if thr is not None and "site_contact" in _required_readings(eval_criteria):
+                    if thr is not None and "site_contact" in required_metrics:
                         eval_metrics.append({"metric_id": mid, "value": float(val), "threshold": thr,
                                              "status": "MET" if _compare(float(val), op, thr) else "UNMET"})
 
@@ -1784,8 +1792,28 @@ def build_evidence_table(
                     **({"observed_model_output": other_observed} if missing_pose else {}),
                     **({"observed_structure_ref": structure_evidence} if structure_evidence else {}),
                 })
-                role_group["records"].append((evaluation_records[-1], obs_list[first_observation:]))
                 rec = evaluation_records[-1]
+                observations = obs_list[first_observation:]
+                role_group["records"].append((rec, observations))
+                # A named rule on an evaluation must agree with the job that produced it.
+                if (eval_role == "candidate_eval" and crit_sha and job_rule.get("sha256") == crit_sha
+                        and required_metrics.keys() & {"site_contact", "pose_preservation"}):
+                    declared = _declared_shas(lineage.get("evaluation_criteria_sha256"), lineage.get("criteria_sha256"),
+                                              cand.get("criteria_sha256"), doc.get("evaluation_criteria_sha256"))
+                    conflicts = [sha for sha in declared if sha != crit_sha.lower()]
+                    if conflicts:
+                        reasons = [f"report_criteria_differs_from_job_pin({sha} != {crit_sha})" for sha in conflicts]
+                        rec["job_criteria_sha256"] = crit_sha
+                        rec["source_pointer"] = f"/candidates/{row_index}"
+                        rec["reported_verdicts"] = verdicts
+                        for observation in observations:
+                            observation["source_pointer"] = rec["source_pointer"]
+                            metric_id = observation["metric_id"]
+                            if metric_id == _POSE_METRIC:
+                                observation["reported_metric_status"] = verdicts.get("pose_preservation_verdict")
+                            elif metric_id in _SITE_METRICS:
+                                observation["reported_metric_status"] = verdicts.get("site_contact_verdict")
+                        _exclude_unattributed(reasons, [rec, *eval_metrics, *observations])
                 parent_bindings[id(rec)] = (lineage, cand, (doc.get("produced_by") or {}).get("model_identity") or {})
                 if job_id:
                     aliases = [aref]
@@ -1897,7 +1925,8 @@ def build_evidence_table(
                 rec.get("target_spec_sha256"), rec.get("criteria_sha256"))
 
     for rec in evaluation_records:
-        if rec.get("role_assessment") or rec.get("architecture_family") == "gx_consensus" or rec.get("eval_role") != "candidate_eval":
+        if (rec.get("role_assessment") or rec.get("adjudication_exclusion")
+                or rec.get("architecture_family") == "gx_consensus" or rec.get("eval_role") != "candidate_eval"):
             continue
         mk = str(rec.get("canonical_entity_key") or rec.get("candidate") or "")
         if mk:
@@ -1949,10 +1978,11 @@ def build_evidence_table(
             if source_status in METRIC_STATES and rec.get("reported_verdict") != "CONTRADICTED":
                 metric["status"] = source_status
             obs["status_override"] = metric["status"]
-            for item in (rec, metric, obs):
-                item["adjudication_exclusion"] = borrow_reasons
-                item["affects_promotion"] = False
+            _exclude_unattributed(borrow_reasons, (rec, metric, obs))
 
+    # The evaluation job pins its object and rule even if the published readings cite a different rule.
+    candidate_ids.update(r["candidate"] for r in evaluation_records
+                         if r.get("job_criteria_sha256") and not r.get("role_assessment"))
     for obs in obs_list:
         cand = str(obs.get("candidate") or "").strip()
         if not cand:
@@ -2055,7 +2085,8 @@ def build_evidence_table(
     # An attachment can be useful reference material without commissioning any candidate evaluation.
     # A candidate's own comparison also establishes an applied rule in older event exports without a criteria SHA.
     candidate_comparisons = [row for row in rows
-                             if row["eval_role"] == "candidate_eval" and row["dimension"] in promotion_dimensions]
+                             if row["eval_role"] == "candidate_eval" and row["dimension"] in promotion_dimensions
+                             and not row.get("adjudication_exclusion")]
     has_molecular_promotion_criteria = bool(
         frozen_criteria_override and has_promotion_rule(frozen_criteria_override)
         or any((row["operator"] and row["threshold"] is not None and row.get("affects_promotion") is not False)
@@ -2130,7 +2161,7 @@ def build_evidence_table(
         mk = str(rec.get("canonical_entity_key") or rec.get("candidate") or "")
         ck = str(rec.get("criteria_sha256") or "")
         tk = str(rec.get("target_spec_sha256") or "")
-        if tk:
+        if tk and not rec.get("adjudication_exclusion"):
             known_ts_per_mc.setdefault((mk, ck), set()).add(tk)
 
     mol_groups: dict[tuple[str, str, str], list[dict[str, Any]]] = {}
@@ -2381,8 +2412,7 @@ def build_evidence_table(
         scoped = group_criteria.get("divergence_adjudication_policy") == molecule_adjudication.SCOPED
         scope_records, certified_scopes = {}, {}
         for index, group in enumerate(candidate_groups):
-            group = [r for r in group if not r.get("ec3_side_provenance") and r.get("affects_promotion") is not False
-                     and not r.get("adjudication_exclusion")]
+            group = [r for r in group if not r.get("ec3_side_provenance") and _participates_in_adjudication(r)]
             if not local_rules or not group:
                 continue
             rec = group[0]
@@ -2409,7 +2439,9 @@ def build_evidence_table(
             scope_records.setdefault(coord, []).extend(group)
             certified_scopes.setdefault(coord, []).append((proof, rec, candidate, model))
 
-        if local_rules and not scope_records and any(r.get("ec3_side_provenance") for r in cand_evals):
+        bound_candidate = any(r.get("job_criteria_sha256") == cr_sha and not r.get("role_assessment")
+                              for r in recs if r.get("job_criteria_sha256"))
+        if local_rules and not scope_records and (bound_candidate or any(r.get("ec3_side_provenance") for r in cand_evals)):
             scope_records["candidate"] = []
 
         missing_readings, scoped_dispositions = {}, []
@@ -2419,8 +2451,7 @@ def build_evidence_table(
             states = {}
             for name, (metric_ids, operator, threshold, unit) in local_rules.items():
                 states[name] = {m.get("status") for r in records for m in r.get("metrics", ())
-                                if m.get("metric_id") in metric_ids and m.get("affects_promotion") is not False
-                                and not m.get("adjudication_exclusion")}
+                                if m.get("metric_id") in metric_ids and _participates_in_adjudication(m)}
                 if not states[name]:
                     missing_readings.setdefault(name, []).append(scope)
             if scoped and len(scope_records) > 1:
@@ -2450,7 +2481,7 @@ def build_evidence_table(
 
         # Direct RMSD is a comparison across engines on this molecule, target and rule.
         # The pose/site checks above retain the scope of each evaluated conformer.
-        direct_missing = group_criteria.get("direct_rmsd_required") is True and bool(cand_evals) and not any(
+        direct_missing = "inter_model_consensus" in required_readings and (bool(cand_evals) or bound_candidate) and not any(
             _participates_in_adjudication(r) and r.get("ec3_side_provenance") and cr_sha and r.get("criteria_sha256") == cr_sha
             and ts_sha and r.get("target_spec_sha256") == ts_sha for r in cand_evals
         )
@@ -2487,8 +2518,8 @@ def build_evidence_table(
         if (scoped_dispositions and mol_verdict != "PROMOTABLE" and not direct_missing
                 and not family_gate_missing and not any_criteria_unresolved and not state_counts["CONTRADICTED"]):
             other_block = any(m.get("status") in {"UNMET", "UNASSESSED", "CONTRADICTED"}
-                for r in cand_evals if r.get("affects_promotion") is not False and not r.get("adjudication_exclusion")
-                for m in r.get("metrics", ()) if m.get("affects_promotion") is not False
+                for r in cand_evals if _participates_in_adjudication(r)
+                for m in r.get("metrics", ()) if _participates_in_adjudication(m)
                 and m.get("metric_id") not in locally_covered)
             if not other_block:
                 for rec in cand_evals:
@@ -2970,6 +3001,9 @@ def render_evidence_table_markdown(evidence_table: Mapping[str, Any], *, zh: boo
                     src += "#" + r["source_pointer"]
                 reason = ", ".join(r["adjudication_exclusion"])
                 dim_tool += (" · 归属不符或未核实：" if zh else " · Attribution excluded: ") + reason
+                original = r.get("reported_metric_status")
+                if original and original != r["status"]:
+                    dim_tool += (" · 原件判定 " if zh else " · Source verdict ") + original
             lines.append(
                 f"| {r.get('candidate', '')} | {dim_tool} | {r.get('metric_id', '')} | {val_txt} | {ref_pose} | {rule} | **{r.get('status', '')}** | {src} |"
             )

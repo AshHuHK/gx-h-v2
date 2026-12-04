@@ -7,7 +7,7 @@ import unittest
 from gx_core.artifacts import ArtifactService
 from .test_phase1_commit1c import _run_real_job_settle
 from .test_track25_consensus_families import criteria, ec3_report
-from .test_track25_evaluation_roles import RoleEvidenceExport
+from . import test_track25_evaluation_roles as fixtures
 
 
 SITE = "effective_hotspot_hits"
@@ -16,7 +16,7 @@ POSE = "complex_binder_pose_rmsd_angstrom"
 
 class RequiredCoverageTests(unittest.TestCase):
     def study(self, policy, *, site_required=True, pose_required=True, direct=False):
-        fixture = RoleEvidenceExport()
+        fixture = fixtures.RoleEvidenceExport()
         self.addCleanup(fixture.doCleanups)
         study, work = fixture.study()
         comp = criteria(1, True)

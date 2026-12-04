@@ -26,7 +26,7 @@ from .. import metrics
 from ..artifacts import ArtifactService
 from ..domain import clock, ids
 from ..persistence import store
-from . import handoff_adapters, upgrade_flags
+from . import evaluation_roles, handoff_adapters, upgrade_flags
 
 try:
     import gx_struct_math as _sm
@@ -346,28 +346,6 @@ def _trace_lineage_chain(
     if current_cap and not any(s.get("capability") == current_cap and s.get("job_id") == job_id for s in chain):
         chain = _sm.append_lineage_chain(chain, {"capability": current_cap, "job_id": job_id})
     return chain
-
-
-def _cohort_role(candidate, cohort, source_ref, index):
-    # CandidateCohortV4 makes the batch role a default. An explicit row override is normal in mixed batches.
-    pointer = f"/candidates/{index}"
-    declared = candidate.get("eval_role")
-    if declared in EVAL_ROLES:
-        fields = [(declared, pointer + "/eval_role")]
-    else:
-        declared = cohort.get("eval_role")
-        fields = [(declared, "/eval_role")] if declared in EVAL_ROLES else []
-    lineage = candidate.get("evaluation_lineage")
-    for value, path in (
-        (candidate.get("control_role"), pointer + "/control_role"),
-        (lineage.get("control_role") if isinstance(lineage, Mapping) else None, pointer + "/evaluation_lineage/control_role"),
-        ("positive_control" if candidate.get("is_positive_control") is True else None, pointer + "/is_positive_control"),
-    ):
-        if value in EVAL_ROLES:
-            fields.append((value, path))
-    conflict = ([{"role": value, "source_ref": source_ref, "pointer": path} for value, path in fields]
-                if len({value for value, _ in fields}) > 1 else [])
-    return declared, conflict
 
 
 def _classify_origin_and_eval_role(
@@ -1019,6 +997,8 @@ def build_evidence_table(
     rows: list[dict[str, Any]] = []
     structure_inventory = []
     evaluation_records: list[dict[str, Any]] = []
+    role_sources = evaluation_roles.Publications(conn, run_id, through_event,
+        lambda ref, sha: _load_published_json(conn, assets, run_id, ref, sha), EVAL_ROLES)
     selected_criteria_shas = set()
     promotion_dimensions = {
         "cross_model_pose_rmsd", "inter_model_consensus", "site_contact_clash_filtered",
@@ -1142,6 +1122,23 @@ def build_evidence_table(
             ).fetchall()
 
         published_evaluations = {}
+        transform_parents = {}
+        if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='p0_derived_transforms'").fetchone():
+            # Only Lead-owned or officially released transforms may contribute their cohort declarations.
+            from . import v62_reports
+            shared = set(v62_reports.released_evidence_refs(conn, run_id, through_cursor=through_event))
+            role_sources.granted.update(shared)
+            for r in conn.execute("""SELECT t.artifact_ref,t.artifact_sha256,t.parent_sha256s_json,t.scope
+                    FROM p0_derived_transforms t JOIN artifacts a ON a.artifact_ref=t.artifact_ref AND a.run_id=t.run_id
+                    JOIN events e ON e.run_id=t.run_id AND e.subject_id=t.artifact_ref AND e.kind='artifact.published'
+                    WHERE t.run_id=? AND a.published=1 AND a.sha256=t.artifact_sha256
+                    AND t.media_type='application/json' AND (? IS NULL OR e.event_id<=?) ORDER BY e.event_id""",
+                    (run_id, through_event, through_event)):
+                if r[3] == "run" or r[0] in shared:
+                    pins = json.loads(r[2])
+                    transform_parents[r[0]] = pins if r[3] == "run" else {p:h for p,h in pins.items() if p in role_sources.granted}
+                    role_sources.granted.add(r[0])
+                    art_rows.append((r[0],r[1],"derived_transform",None,None,None))
         for aref, sha, kind, cap_id, cap_ver, job_id in art_rows:
             if through_event is not None and job_id and not _job_settled_through_event(conn, run_id, job_id, through_event):
                 continue
@@ -1365,6 +1362,8 @@ def build_evidence_table(
                     })
                 continue
 
+            if kind == "derived_transform" and doc.get("schema") != "gx.candidate_cohort/4":
+                continue
             if not isinstance(doc.get("candidates"), list):
                 continue
             for cand in doc["candidates"]:
@@ -1422,7 +1421,8 @@ def build_evidence_table(
                 cand_chain = cand.get("lineage_chain") if isinstance(cand.get("lineage_chain"), list) else doc_chain
                 full_chain = _trace_lineage_chain(conn, job_id, cap, explicit_chain=cand_chain)
                 arch_fam = _sm.infer_architecture_family(cap)[0] if _sm is not None else "unknown"
-                declared_role, role_conflict = _cohort_role(cand, doc, aref, row_index)
+                declared_role, role_group = role_sources.collect(
+                    cand, doc, aref, row_index, job_id, transform_parents.get(aref, {}))
                 origin_kind, eval_role = _classify_origin_and_eval_role(
                     conn,
                     job_id=job_id,
@@ -1699,7 +1699,6 @@ def build_evidence_table(
                     "criteria_unresolved": crit_unresolved,
                     "origin_kind": origin_kind,
                     "eval_role": eval_role,
-                    **({"eval_role_conflict": role_conflict} if role_conflict else {}),
                     "dual_window": dual_win,
                     "execution_conditions": exec_conds,
                     "hotspot_audit": hs_audit,
@@ -1707,6 +1706,7 @@ def build_evidence_table(
                     "reported_verdict": verdicts.get("overall_verdict"),
                     "metrics": eval_metrics,
                 })
+                role_group["records"].append((evaluation_records[-1], obs_list[first_observation:]))
                 if job_id:
                     aliases = [aref]
                     published_evaluations[identity] = aliases
@@ -1714,6 +1714,8 @@ def build_evidence_table(
                     for observation in obs_list[first_observation:]:
                         observation["source_artifact_refs"] = aliases
 
+
+    role_conflicts, unknown_identity = role_sources.resolve()
 
     # Also check if any EC4 job reached terminal SUCCEEDED by `through_event` (never match pre-settlement RUNNING!)
     try:
@@ -1811,7 +1813,7 @@ def build_evidence_table(
     non_ec3_shas_by_mol_fam: dict[tuple[str, str], set[str]] = {}
     non_ec3_shas_by_mol_all: dict[str, set[str]] = {}
     for rec in evaluation_records:
-        if rec.get("architecture_family") == "gx_consensus" or rec.get("eval_role") != "candidate_eval":
+        if rec.get("role_assessment") or rec.get("architecture_family") == "gx_consensus" or rec.get("eval_role") != "candidate_eval":
             continue
         mk = str(rec.get("canonical_entity_key") or rec.get("candidate") or "")
         csha = str(rec.get("conformer_structure_sha256") or "").strip().lower()
@@ -1876,7 +1878,7 @@ def build_evidence_table(
             continue
         erole = str(obs.get("eval_role") or "candidate_eval")
         okind = str(obs.get("origin_kind") or "de_novo")
-        if erole == "candidate_eval":
+        if erole == "candidate_eval" and not obs.get("role_assessment"):
             candidate_ids.add(cand)
         dim = str(obs.get("dimension") or "measurement")
         cap = str(obs.get("capability") or "")
@@ -1924,6 +1926,10 @@ def build_evidence_table(
         }
         if obs.get("affects_promotion") is False:
             row["affects_promotion"] = False
+        if obs.get("evaluation_source_id"):
+            row["evaluation_source_id"] = obs["evaluation_source_id"]
+        if obs.get("role_assessment"):
+            row["role_assessment"] = obs["role_assessment"]
         if obs.get("source_artifact_refs"):
             row["source_artifact_refs"] = obs["source_artifact_refs"]
         if obs.get("note"):
@@ -1932,7 +1938,7 @@ def build_evidence_table(
             row["execution_conditions"] = dict(obs["execution_conditions"])
         rows.append(row)
 
-        if erole == "candidate_eval":
+        if erole == "candidate_eval" and not obs.get("role_assessment"):
             if status == "CONTRADICTED":
                 contradicted_candidates.add(cand)
             if dim == "cross_model_pose_rmsd":
@@ -2066,15 +2072,16 @@ def build_evidence_table(
     molecule_adjudications: list[dict[str, Any]] = []
     unresolved_locks = set()
     for (mkey, ts_sha, cr_sha), recs in sorted(mol_groups.items()):
-        cand_evals = [r for r in recs if r.get("eval_role") == "candidate_eval"]
+        eligible = [r for r in recs if not r.get("role_assessment")]
+        cand_evals = [r for r in eligible if r.get("eval_role") == "candidate_eval"]
         any_criteria_unresolved = any(bool(r.get("criteria_unresolved")) for r in cand_evals)
         if any_criteria_unresolved and any(row.get("criteria_sha256") == cr_sha for row in candidate_comparisons):
             unresolved_locks.add(cr_sha)
         elif not has_molecular_promotion_criteria:
             continue
-        ref_creations = [r for r in recs if r.get("eval_role") == "reference_creation"]
-        parent_baselines = [r for r in recs if r.get("eval_role") == "parent_baseline"]
-        pos_controls = [r for r in recs if r.get("eval_role") == "positive_control"]
+        ref_creations = [r for r in eligible if r.get("eval_role") == "reference_creation"]
+        parent_baselines = [r for r in eligible if r.get("eval_role") == "parent_baseline"]
+        pos_controls = [r for r in eligible if r.get("eval_role") == "positive_control"]
 
         group_criteria = criteria_by_sha.get(cr_sha) if cr_sha and cr_sha in criteria_by_sha else frozen
         if any_criteria_unresolved:
@@ -2092,6 +2099,7 @@ def build_evidence_table(
             gen_fams_all: list[str] = []
             circular = False
             per_eval_ortho: list[dict[str, Any]] = []
+            seen_source_checks = set()
             for r in cand_evals:
                 lchain = r.get("lineage_chain") or []
                 ef = str(r.get("architecture_family") or "unknown")
@@ -2108,7 +2116,14 @@ def build_evidence_table(
                     if stage != "stage2" or ef == "unknown":
                         o.update(orthogonality_status="unconfirmed_evaluator_family",
                                  is_cross_architecture_orthogonal=None, requires_additional_independent_family=True)
-                per_eval_ortho.append(o)
+                source_id = r.get("evaluation_source_id")
+                if source_id:
+                    source_check = (source_id, ids.sha256_of_obj(o))
+                    if source_check not in seen_source_checks:
+                        per_eval_ortho.append(dict(o, evaluation_source_id=source_id))
+                        seen_source_checks.add(source_check)
+                else:
+                    per_eval_ortho.append(o)
                 if o.get("orthogonality_status") == "same_architecture_heldout_weights":
                     circular = True
             independent_eval_fams = [f for f in eval_fams if f not in gen_fams_all]
@@ -2147,18 +2162,23 @@ def build_evidence_table(
             # Historical flattened rules allowed exploratory single-model evidence without a family pin.
             family_gate_missing = min_indep >= 2 and not ortho["is_orthogonal"]
         state_counts = {s: 0 for s in METRIC_STATES}
-        for r in cand_evals:
-            if r.get("affects_promotion") is False:
-                continue
-            for m in r.get("metrics") or ():
-                st = str(m.get("status") or "UNASSESSED")
-                if st in state_counts:
-                    state_counts[st] += 1
+        candidate_groups = evaluation_roles.grouped_evaluations(cand_evals)
+        for group in candidate_groups:
+            seen_states = set()
+            for rec in group:
+                if rec.get("affects_promotion") is False:
+                    continue
+                for metric in rec.get("metrics") or ():
+                    st = str(metric.get("status") or "UNASSESSED")
+                    key = (metric.get("metric_id"), st)
+                    if st in state_counts and (len(group) == 1 or key not in seen_states):
+                        state_counts[st] += 1
+                    seen_states.add(key)
         if state_counts["CONTRADICTED"] > 0:
             mol_verdict = "CONTRADICTED"
         elif state_counts["UNMET"] > 0:
             mol_verdict = "UNMET"
-        elif any_criteria_unresolved or not cand_evals or any(r.get("eval_role_conflict") for r in cand_evals):
+        elif any_criteria_unresolved or not cand_evals:
             mol_verdict = "UNASSESSED"
         elif family_gate_missing:
             mol_verdict = "UNASSESSED"
@@ -2198,16 +2218,16 @@ def build_evidence_table(
             "criteria_unresolved": any_criteria_unresolved,
             "min_independent_architectures": min_indep,
             "origin_kinds": sorted({str(r.get("origin_kind") or "de_novo") for r in recs}),
-            "candidate_eval_count": len(cand_evals),
+            "candidate_eval_count": len(candidate_groups),
             "excluded_non_candidate_evals": {
-                "reference_creation": len(ref_creations),
-                "parent_baseline": len(parent_baselines),
-                "positive_control": len(pos_controls),
+                "reference_creation": len(evaluation_roles.grouped_evaluations(ref_creations)),
+                "parent_baseline": len(evaluation_roles.grouped_evaluations(parent_baselines)),
+                "positive_control": len(evaluation_roles.grouped_evaluations(pos_controls)),
             },
             "orthogonality": ortho,
             "metric_state_counts": state_counts,
             "molecule_verdict": mol_verdict,
-            "evaluation_ids": [r["evaluation_id"] for r in cand_evals],
+            "evaluation_ids": [group[0]["evaluation_id"] for group in candidate_groups],
         })
 
     # SINGLE SOURCE OF TRUTH: `promotable_candidates` projects directly from `molecule_adjudications`!
@@ -2240,11 +2260,12 @@ def build_evidence_table(
             if cand in pose_met_by_model:
                 divergent_candidates.append(cand)
 
-    governing_rows = [r for r in rows if r.get("affects_promotion") is not False]
+    counted_rows = [r for r in rows if not r.get("role_assessment")]
+    governing_rows = [r for r in counted_rows if r.get("affects_promotion") is not False]
     contradicted_rows = [r for r in governing_rows if r["status"] == "CONTRADICTED" and r.get("eval_role") == "candidate_eval"]
     unmet_rows = [r for r in governing_rows if r["status"] == "UNMET" and r.get("eval_role") == "candidate_eval"]
     unassessed_rows = [r for r in governing_rows if r["status"] == "UNASSESSED"]
-    no_thr_rows = [r for r in rows if r["status"] == "OBSERVED_NO_THRESHOLD"]
+    no_thr_rows = [r for r in counted_rows if r["status"] == "OBSERVED_NO_THRESHOLD"]
 
     if not has_molecular_promotion_criteria:
         overall_gate = "UNMET_OR_UNASSESSED" if unresolved_locks else "NON_MOLECULAR_TASK"
@@ -2261,8 +2282,7 @@ def build_evidence_table(
     else:
         overall_gate = "NEGATIVE_OR_INSUFFICIENT"
 
-    control_results = [{k: rec[k] for k in ("candidate", "eval_role", "evaluation_id", "source_artifact_ref", "metrics")}
-                       for rec in evaluation_records if rec.get("eval_role") in ("positive_control", "parent_baseline")]
+    control_results = evaluation_roles.control_results(evaluation_records)
     canonical_body = {
         "schema": EVIDENCE_TABLE_SCHEMA,
         "run_id": run_id,
@@ -2273,6 +2293,8 @@ def build_evidence_table(
         "evaluation_records": evaluation_records,
         "molecule_adjudications": molecule_adjudications,
         **({"control_results": control_results} if control_results else {}),
+        **({"role_conflicts": role_conflicts} if role_conflicts else {}),
+        **({"uncertain_evaluation_identities": unknown_identity} if unknown_identity else {}),
         "ec4_independence": {
             "executed": ec4_executed,
             "status": "ASSESSED" if ec4_executed else ("UNASSESSED" if has_molecular_promotion_criteria or unresolved_locks else "NOT_APPLICABLE"),
@@ -2400,10 +2422,11 @@ def enforce_evidence_grounded_presentation(
     overclaims = detect_overclaims(combined, evidence_table)
     overclaim_detected = bool(overclaims)
 
-    governing_rows = [r for r in rows if r.get("affects_promotion") is not False]
+    counted_rows = [r for r in rows if not r.get("role_assessment")]
+    governing_rows = [r for r in counted_rows if r.get("affects_promotion") is not False]
     unmet_rows = [r for r in governing_rows if r.get("status") == "UNMET"]
     unassessed_rows = [r for r in governing_rows if r.get("status") == "UNASSESSED"]
-    no_thr_rows = [r for r in rows if r.get("status") == "OBSERVED_NO_THRESHOLD"]
+    no_thr_rows = [r for r in counted_rows if r.get("status") == "OBSERVED_NO_THRESHOLD"]
     promotable = list(facts.get("promotable_candidates") or ())
 
     def _cond_tag(row: Mapping[str, Any]) -> str:
@@ -2530,18 +2553,30 @@ def render_evidence_table_markdown(evidence_table: Mapping[str, Any], *, zh: boo
     rows = list(evidence_table.get("rows") or ())
     mol_adjs = list(evidence_table.get("molecule_adjudications") or ())
     inventory = evidence_table.get("structure_inventory") or []
-    if not rows and not mol_adjs and not inventory:
+    if not rows and not mol_adjs and not inventory and not evidence_table.get("role_conflicts") and not evidence_table.get("uncertain_evaluation_identities"):
         return ""
     lines: list[str] = []
     if controls := evidence_table.get("control_results"):
         lines.extend(["## 对照结果" if zh else "## Control results", ""])
         for item in controls:
-            lines.append(f"- {item['candidate']} · {item['eval_role']} · {item['evaluation_id']} · `{item['source_artifact_ref']}`")
+            refs = ", ".join(f"`{ref}`" for ref in (item.get("source_artifact_refs") or [item["source_artifact_ref"]]))
+            lines.append(f"- {item['candidate']} · {item['eval_role']} · {item['evaluation_id']} · {refs}")
         lines.append("")
-    for item in evidence_table.get("evaluation_records", ()):
-        if conflict := item.get("eval_role_conflict"):
-            location = ", ".join(f"{r['role']} (`{r['source_ref']}#{r['pointer']}`)" for r in conflict)
-            lines.append(("评价角色出处冲突" if zh else "Conflicting evaluation roles") + f" · {item['candidate']} · {location}")
+    conflicts = evidence_table.get("role_conflicts")
+    if conflicts is None:  # Archived tables recorded only the declarations on each evaluation.
+        conflicts = [{"candidate":r["candidate"], "evaluation_id":r.get("evaluation_id"), "declarations":r["eval_role_conflict"]}
+                     for r in evidence_table.get("evaluation_records", ()) if r.get("eval_role_conflict")]
+    for item in conflicts:
+        location = ", ".join(f"{r['role']} (`{r['source_ref']}#{r['pointer']}`)" for r in item["declarations"])
+        reason = "此次评价排除于正式候选和对照计数" if zh else "evaluation excluded from candidate and control counts"
+        job = f" · {item['job_id']}" if item.get("job_id") else ""
+        lines.append(("评价角色出处冲突" if zh else "Conflicting evaluation roles")
+                     + f" · {item['candidate']} · {item['evaluation_id'] or '—'}{job} · {reason} · {location}")
+    for item in evidence_table.get("uncertain_evaluation_identities", ()):
+        lines.append(("独立评价数未知" if zh else "Independent evaluation count unknown")
+                     + f" · {item['candidate']} · " + ", ".join(item["source_refs"]))
+        for source in item.get("declarations", ()):
+            lines.append(f"- {source['role']} · `{source['source_ref']}#{source['pointer']}`")
     if inventory:
         lines.extend(["## 候选结构附件" if zh else "## Candidate structure attachments", ""])
         for item in inventory:
@@ -2595,6 +2630,8 @@ def render_evidence_table_markdown(evidence_table: Mapping[str, Any], *, zh: boo
             dim_tool = f"{r.get('dimension', '')} · {r.get('capability', '')}".strip(" ·")
             if cond_txt:
                 dim_tool = f"{dim_tool} [{cond_txt}]"
+            if r.get("role_assessment"):
+                dim_tool += " · " + r["role_assessment"]
             lines.append(
                 f"| {r.get('candidate', '')} | {dim_tool} | {r.get('metric_id', '')} | {val_txt} | {ref_pose} | {rule} | **{r.get('status', '')}** | {src} |"
             )

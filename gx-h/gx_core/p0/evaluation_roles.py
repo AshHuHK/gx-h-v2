@@ -1,0 +1,254 @@
+"""Reconcile declarations about one cohort evaluation against its published execution or original row."""
+from collections import defaultdict
+import json
+
+from ..domain import ids
+
+
+def _mapping(value):
+    return value if isinstance(value, dict) else {}
+
+
+def declarations(candidate, cohort, ref, index, allowed):
+    pointer = f"/candidates/{index}"
+    role = candidate.get("eval_role")
+    declared_at = pointer + "/eval_role"
+    if role not in allowed:
+        role = cohort.get("eval_role")
+        declared_at = "/eval_role"
+    lineage = _mapping(candidate.get("evaluation_lineage"))
+    fields = [(role, declared_at), (candidate.get("control_role"), pointer + "/control_role"),
+              (lineage.get("control_role"), pointer + "/evaluation_lineage/control_role"),
+              ("positive_control" if candidate.get("is_positive_control") is True else None, pointer + "/is_positive_control")]
+    return role, [{"role": value, "source_ref": ref, "pointer": path} for value, path in fields if value in allowed]
+
+
+def _record_key(cand):
+    lineage = _mapping(cand.get("evaluation_lineage"))
+    return (cand.get("canonical_entity_key") or lineage.get("canonical_entity_key") or cand.get("sequence") or cand.get("candidate_id"),
+            cand.get("evaluation_id") or lineage.get("evaluation_id"))
+
+
+def _conditions(cand, doc):
+    lineage = _mapping(cand.get("evaluation_lineage"))
+    structure = _mapping(cand.get("structure"))
+    producer = _mapping(doc.get("produced_by"))
+    model = _mapping(producer.get("model_identity"))
+    randomness = _mapping(producer.get("randomness"))
+    # An extra description or a second filename for the same coordinates does not identify a new evaluation.
+    values = {"target":doc.get("target_id"), "member":cand.get("member_id") or lineage.get("member_id"),
+              "measurement":lineage.get("measurement_id"),
+              "conformer":cand.get("conformer_id") or lineage.get("conformer_id"),
+              "structure_sha256":structure.get("sha256") or lineage.get("conformer_structure_sha256"),
+              "seed":lineage.get("seed", cand.get("seed", randomness.get("seed", model.get("seed")))),
+              "model":model.get("model_id") or model.get("model_name") or model.get("name"),
+              "stage":lineage.get("stage")}
+    return {k:v for k,v in values.items() if v is not None}
+
+
+def _compatible(left, right):
+    return all(left[k] == right[k] for k in left.keys() & right.keys())
+
+
+class Publications:
+    def __init__(self, conn, run_id, through_event, load_document, allowed_roles):
+        self.conn = conn
+        self.rid = run_id
+        self.cutoff = through_event
+        self.load = load_document
+        self.roles = allowed_roles
+        self.originals = {}
+        self.groups = {}
+        self.uncertain = defaultdict(list)
+        self.job_parts = defaultdict(set)
+        self.source_rows = {}
+        self.granted = set()
+        self.ambiguous_sources = {}
+        latest = conn.execute("""SELECT d.visible_refs_json FROM v6_decision_tasks d
+            JOIN research_contexts c USING(context_ref) WHERE d.run_id=? AND d.scope='run'
+            AND (? IS NULL OR c.event_cursor<=?) ORDER BY c.event_cursor DESC,d.rowid DESC LIMIT 1""",
+            (run_id, through_event, through_event)).fetchone() if conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='v6_decision_tasks'").fetchone() else None
+        if latest:
+            self.granted.update(json.loads(latest[0]))
+
+    def _original(self, ref, sha):
+        pair = (ref, sha)
+        if pair not in self.originals:
+            published = self.conn.execute("""SELECT a.job_id FROM artifacts a JOIN events e ON e.run_id=a.run_id
+                AND e.subject_id=a.artifact_ref AND e.kind='artifact.published'
+                WHERE a.run_id=? AND a.artifact_ref=? AND a.sha256=? AND a.published=1
+                AND json_extract(a.provenance_json,'$.pi_private_branch') IS NULL
+                AND (? IS NULL OR e.event_id<=?) LIMIT 1""", (self.rid, ref, sha, self.cutoff, self.cutoff)).fetchone()
+            doc = self.load(ref, sha) if published else None
+            indexed = defaultdict(list)
+            if doc and isinstance(doc.get("candidates"), list):
+                for index, row in enumerate(doc["candidates"]):
+                    if isinstance(row, dict):
+                        indexed[_record_key(row)].append((index, row))
+            self.originals[pair] = doc, published[0] if published else None, indexed
+        return self.originals[pair]
+
+    def collect(self, cand, doc, ref, index, job, parents):
+        key = _record_key(cand)
+        lineage = _mapping(cand.get("evaluation_lineage"))
+        eid = cand.get("evaluation_id") or lineage.get("evaluation_id")
+        conditions = _conditions(cand, doc)
+        execution = job if job and eid else None
+        owner = ("record", ref, index)
+        confirmed = bool(execution)
+        declared_role, claims = declarations(cand, doc, ref, index, self.roles)
+        if not job:
+            pins = dict(parents)
+            if lineage.get("parent_cohort_artifact_ref") in self.granted and lineage.get("parent_cohort_sha256"):
+                pins[lineage["parent_cohort_artifact_ref"]] = lineage["parent_cohort_sha256"]
+            matches = []
+            for parent_ref, parent_sha in pins.items():
+                original, parent_job, indexed = self._original(parent_ref, parent_sha)
+                for i, row in indexed.get(key, ()):
+                    if (_compatible(conditions, _conditions(row, original))
+                            and (eid or row.get("raw_measurements") == cand.get("raw_measurements"))):
+                        matches.append((parent_ref, i, parent_job, row, original))
+            if len(matches) > 1:
+                self.ambiguous_sources[owner] = [{"source_ref": m[0], "pointer": f"/candidates/{m[1]}"} for m in matches]
+            if len(matches) == 1:
+                parent_ref, i, parent_job, row, original = matches[0]
+                # The immutable input and a unique matching original record jointly locate the measurement.
+                owner = self.source_rows.get((parent_ref, i), ("record", parent_ref, i))
+                execution = parent_job if parent_job and eid else None
+                if owner[0] == "job":
+                    execution = owner[1]
+                conditions = {**_conditions(row, original), **conditions}
+                confirmed = True
+                _, parent_claims = declarations(row, original, parent_ref, i, self.roles)
+                claims.extend(parent_claims)
+        if execution:
+            owner = ("job", execution, key, ids.sha256_of_obj(conditions))
+            self.job_parts[(execution,key)].add(owner)
+        self.source_rows[(ref, index)] = owner
+        group = self.groups.setdefault(owner, {"candidate": cand.get("sequence") or cand.get("candidate_id"),
+                                                "evaluation_id": eid, "job_id": execution, "conditions": conditions, "sources": [], "records": [], "confirmed": False})
+        group["confirmed"] |= confirmed
+        if not confirmed:
+            possible = ids.sha256_of_obj([job, key, conditions])
+            self.uncertain[possible].append(owner)
+        for claim in claims:
+            if claim not in group["sources"]:
+                group["sources"].append(claim)
+        return declared_role, group
+
+    def resolve(self):
+        conflicts, unknown = [], []
+        # Missing metadata may refine a single known execution. If it fits two genuinely
+        # different seeds/conformers, do not let the sparse row bridge those evaluations.
+        for owners in self.job_parts.values():
+            if len(owners) < 2 or len({frozenset(self.groups[o]["conditions"]) for o in owners}) == 1:
+                # Equal sets of populated fields already partition exact profiles by value.
+                continue
+            choices = {owner:{other for other in owners if _compatible(self.groups[owner]["conditions"],
+                                                                       self.groups[other]["conditions"])} for owner in owners}
+            ambiguous = {o for o, neighbors in choices.items() if any(not neighbors <= choices[n] for n in neighbors)}
+            for owner in ambiguous:
+                g = self.groups[owner]
+                unknown.append({"candidate":g["candidate"], "evaluation_id":g["evaluation_id"],
+                                "source_refs":[r["source_artifact_ref"] for r,_ in g["records"]], "independent_measurements":None})
+                for rec, records in g["records"]:
+                    for item in (rec, *records):
+                        item["role_assessment"] = "UNRESOLVED_IDENTITY"
+            while remaining := owners - ambiguous:
+                owner = min(remaining, key=str)
+                group = self.groups[owner]
+                linked = choices[owner] & remaining
+                for alias in sorted(linked - {owner}, key=str):
+                    other = self.groups.pop(alias)
+                    group["records"].extend(other["records"])
+                    group["sources"].extend(d for d in other["sources"] if d not in group["sources"])
+                owners = owners - linked
+        for owner, originals in self.ambiguous_sources.items():
+            group = self.groups[owner]
+            unknown.append({"candidate":group["candidate"], "evaluation_id":group["evaluation_id"],
+                            "source_refs":list(dict.fromkeys([owner[1], *(r["source_ref"] for r in originals)])),
+                            "possible_original_rows":originals, "independent_measurements":None})
+            for rec, rows in group["records"]:
+                for r in (rec,*rows):
+                    r["role_assessment"] = "UNRESOLVED_IDENTITY"
+        for owner, group in self.groups.items():
+            roles = {d["role"] for d in group["sources"]}
+            if len(roles) > 1:
+                conflict = {"candidate": group["candidate"], "evaluation_id": group["evaluation_id"],
+                            "job_id":group["job_id"], "declarations": group["sources"]}
+                conflicts.append(conflict)
+                for rec, rows in group["records"]:
+                    rec["eval_role_conflict"] = group["sources"]
+                    for item in (rec, *rows):
+                        item["role_assessment"] = "CONFLICT"
+            elif roles:
+                role, = roles
+                for rec, rows in group["records"]:
+                    for item in (rec, *rows):
+                        item["eval_role"] = role
+            # One execution or original row can be published more than once with the same role.
+            seen = {}
+            if group["confirmed"] and len(roles) <= 1:
+                source_id = ids.sha256_of_obj(owner) if len(group["records"]) > 1 else None
+                for rec, rows in group["records"]:
+                    if source_id:
+                        for item in (rec, *rows):
+                            item["evaluation_source_id"] = source_id
+                    readings = ids.sha256_of_obj([rec["eval_role"], rec["metrics"], rec["criteria_sha256"], rec["target_spec_sha256"]])
+                    if readings not in seen:
+                        seen[readings] = (rec, rows)
+                        continue
+                    original, original_rows = seen[readings]
+                    refs = original.setdefault("source_artifact_refs", [original["source_artifact_ref"]])
+                    if rec["source_artifact_ref"] not in refs:
+                        refs.append(rec["source_artifact_ref"])
+                    for original_row in original_rows:
+                        original_row["source_artifact_refs"] = refs
+                    for item in (rec, *rows):
+                        item["role_assessment"] = "REPEATED_PUBLICATION"
+        for owners in self.uncertain.values():
+            groups = [self.groups[k] for k in dict.fromkeys(owners) if not self.groups[k]["confirmed"]]
+            if len(groups) <= 1:
+                continue
+            entries = [(r, rows) for g in groups for r, rows in g["records"]]
+            if len(entries) < 2:
+                continue
+            refs = list(dict.fromkeys(r["source_artifact_ref"] for r, _ in entries))
+            unknown.append({"candidate": groups[0]["candidate"], "evaluation_id": groups[0]["evaluation_id"],
+                            "source_refs": refs, "declarations":[d for g in groups for d in g["sources"]],
+                            "independent_measurements": None})
+            # If roles disagree and the sources cannot be distinguished, neither role is established.
+            # For concordant roles one recorded observation remains; the raw possible copies remain visible.
+            identical = len({ids.sha256_of_obj([r["eval_role"],r["metrics"],r["criteria_sha256"],r["target_spec_sha256"]])
+                             for r,_ in entries}) == 1
+            start = 1 if identical else 0
+            for rec, rows in entries[start:]:
+                for item in (rec, *rows):
+                    item.setdefault("role_assessment", "UNRESOLVED_IDENTITY")
+        return conflicts, unknown
+
+def grouped_evaluations(records):
+    """Group only readings with a verified shared physical source. Unmarked records stay distinct."""
+    groups = {}
+    for index, record in enumerate(records):
+        key = record.get("evaluation_source_id") or index
+        groups.setdefault(key, []).append(record)
+    return groups.values()
+
+
+def control_results(records):
+    eligible = (r for r in records if not r.get("role_assessment") and r["eval_role"] in ("positive_control", "parent_baseline"))
+    controls = []
+    for group in grouped_evaluations(eligible):
+        first = group[0]
+        control = {k:first[k] for k in ("candidate", "eval_role", "evaluation_id", "source_artifact_ref", "metrics")}
+        refs = list(dict.fromkeys(ref for r in group for ref in (r.get("source_artifact_refs") or [r["source_artifact_ref"]])))
+        if len(refs) > 1:
+            control["source_artifact_refs"] = refs
+        if len(group) > 1:
+            control["published_readings"] = [{"source_artifact_refs":r.get("source_artifact_refs") or [r["source_artifact_ref"]],
+                                              "metrics":r["metrics"]} for r in group]
+            control["metrics"] = [metric for r in group for metric in r["metrics"]]
+        controls.append(control)
+    return controls

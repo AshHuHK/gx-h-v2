@@ -156,6 +156,9 @@ def _parse_criteria_doc(doc: Mapping[str, Any], *, ref: str | None = None, sha: 
     max_inter_model = None
     if isinstance(cons, dict) and isinstance(cons.get("max_inter_model_rmsd_angstrom"), (int, float)):
         max_inter_model = float(cons["max_inter_model_rmsd_angstrom"])
+    direct_required = (isinstance(cons, dict) and cons.get("required") is True
+                       and not isinstance(cons.get("max_inter_model_rmsd_angstrom"), bool)
+                       and max_inter_model is not None and math.isfinite(max_inter_model) and max_inter_model > 0)
     min_indep = None
     formal_consensus = isinstance(cons, dict) and ("min_independent_families" in cons or "required" in cons)
     for raw_mi in (
@@ -187,6 +190,7 @@ def _parse_criteria_doc(doc: Mapping[str, Any], *, ref: str | None = None, sha: 
         "bond_range_angstrom": bond_range,
         "min_clash_angstrom": min_clash,
         "max_inter_model_rmsd_angstrom": max_inter_model,
+        **({"direct_rmsd_required": True} if direct_required else {}),
         "min_independent_architectures": min_indep,
         **({"min_independent_families": min_indep, "consensus_required": cons.get("required", True)}
            if formal_consensus else {}),
@@ -1246,7 +1250,8 @@ def build_evidence_table(
                     )
                     crit_unresolved = bool(ec3_criteria.get("criteria_unresolved"))
                     thr_val = None if crit_unresolved else mol.get("inter_model_rmsd_threshold_angstrom")
-                    if thr_val is None and not crit_unresolved:
+                    direct_required = ec3_criteria.get("direct_rmsd_required") is True
+                    if not crit_unresolved and (thr_val is None or direct_required):
                         thr_val = ec3_criteria.get("max_inter_model_rmsd_angstrom")
                     disp = str(mol.get("consensus_disposition") or "").upper()
                     raw_stat = str(mol.get("inter_model_rmsd_status") or "").upper()
@@ -1255,6 +1260,8 @@ def build_evidence_table(
                     ec3_proof_gaps: list[str] = []
                     if not mol_crit_sha:
                         ec3_proof_gaps.append("missing_criteria_sha256")
+                    elif direct_required and mol_crit_sha != ec3_criteria.get("criteria_sha256"):
+                        ec3_proof_gaps.append("report_criteria_differs_from_job_pin")
                     if p_eng or ("primary_criteria_sha256" in mol):
                         if not p_crit_list:
                             ec3_proof_gaps.append("missing_primary_criteria_sha256")
@@ -1282,10 +1289,10 @@ def build_evidence_table(
 
                     status_override = None
                     note_txt = None
+                    valid_rmsd = (isinstance(rmsd_val, (int, float)) and math.isfinite(float(rmsd_val))
+                                  and (not direct_required or not isinstance(rmsd_val, bool) and rmsd_val >= 0))
                     measured_unmet = bool(
-                        rmsd_val is not None
-                        and isinstance(rmsd_val, (int, float))
-                        and math.isfinite(float(rmsd_val))
+                        valid_rmsd
                         and thr_val is not None
                         and not crit_unresolved
                         and not _compare(float(rmsd_val), "<=", float(thr_val))
@@ -1301,11 +1308,14 @@ def build_evidence_table(
                         ec3_status = "UNASSESSED"
                         status_override = "UNASSESSED"
                         note_txt = f"CRITERIA_UNRESOLVED: criteria_sha256={mol_crit_sha}"
+                    elif direct_required and (raw_stat == "UNASSESSED" or disp in ("UNASSESSED", "INSUFFICIENT_EVIDENCE")):
+                        ec3_status = "UNASSESSED"
+                        status_override = "UNASSESSED"
                     elif ec3_proof_gaps:
                         ec3_status = "UNASSESSED"
                         status_override = "UNASSESSED"
                         note_txt = f"EC3_PROOF_INCOMPLETE: {'; '.join(ec3_proof_gaps)}"
-                    elif rmsd_val is not None and isinstance(rmsd_val, (int, float)) and math.isfinite(float(rmsd_val)):
+                    elif valid_rmsd:
                         if thr_val is not None:
                             ec3_status = "MET" if _compare(float(rmsd_val), "<=", float(thr_val)) else "UNMET"
                         elif disp in ("UNASSESSED", "INSUFFICIENT_EVIDENCE"):
@@ -1328,7 +1338,7 @@ def build_evidence_table(
                         "capability": cap,
                         "job_id": job_id,
                         "metric_id": "direct_inter_model_ligand_rmsd_angstrom",
-                        "value": float(rmsd_val) if isinstance(rmsd_val, (int, float)) and math.isfinite(float(rmsd_val)) else None,
+                        "value": float(rmsd_val) if valid_rmsd else None,
                         "unit": "angstrom",
                         "operator": "<=" if thr_val is not None and not crit_unresolved and not ec3_proof_gaps else None,
                         "threshold": float(thr_val) if thr_val is not None and not crit_unresolved and not ec3_proof_gaps else None,
@@ -1341,6 +1351,8 @@ def build_evidence_table(
                         "reported_verdict": mol.get("consensus_disposition"),
                     }
                     reference_only = ec3_criteria.get("consensus_required") is False and ec3_status != "CONTRADICTED"
+                    if "consensus_required" in ec3_criteria and not direct_required and ec3_status == "UNASSESSED":
+                        reference_only = True
                     if reference_only:
                         obs_entry["affects_promotion"] = False
                     if status_override is not None:
@@ -1383,7 +1395,7 @@ def build_evidence_table(
                         "reported_verdict": mol.get("consensus_disposition"),
                         "metrics": [{
                             "metric_id": "direct_inter_model_ligand_rmsd_angstrom",
-                            "value": float(rmsd_val) if isinstance(rmsd_val, (int, float)) and math.isfinite(float(rmsd_val)) else None,
+                            "value": float(rmsd_val) if valid_rmsd else None,
                             "threshold": float(thr_val) if thr_val is not None and not crit_unresolved and not ec3_proof_gaps else None,
                             "status": ec3_status,
                             "consensus_disposition": mol.get("consensus_disposition"),
@@ -1829,9 +1841,11 @@ def build_evidence_table(
 
     # Cross-check EC3 conformer structure SHAs against non-EC3 candidate evaluations for the
     # same canonical molecule: borrowing a different conformer's SHA -> UNASSESSED (never promote!).
-    non_ec3_shas_by_mol_cap: dict[tuple[str, str], set[str]] = {}
-    non_ec3_shas_by_mol_fam: dict[tuple[str, str], set[str]] = {}
-    non_ec3_shas_by_mol_all: dict[str, set[str]] = {}
+    known_conformers = {}
+    def conformer_scope(rec):
+        return (rec.get("canonical_entity_key") or rec.get("candidate"),
+                rec.get("target_spec_sha256"), rec.get("criteria_sha256"))
+
     for rec in evaluation_records:
         if rec.get("role_assessment") or rec.get("architecture_family") == "gx_consensus" or rec.get("eval_role") != "candidate_eval":
             continue
@@ -1839,13 +1853,16 @@ def build_evidence_table(
         csha = str(rec.get("conformer_structure_sha256") or "").strip().lower()
         if not mk or not csha:
             continue
-        non_ec3_shas_by_mol_all.setdefault(mk, set()).add(csha)
-        if rec.get("capability"):
-            non_ec3_shas_by_mol_cap.setdefault((mk, str(rec["capability"])), set()).add(csha)
-        if rec.get("architecture_family"):
-            non_ec3_shas_by_mol_fam.setdefault((mk, str(rec["architecture_family"])), set()).add(csha)
+        for scope in ((mk,), conformer_scope(rec)):
+            known_conformers.setdefault((scope, "all"), set()).add(csha)
+            for field in ("capability", "architecture_family"):
+                if rec.get(field):
+                    known_conformers.setdefault((scope, field, rec[field]), set()).add(csha)
 
-    downgraded_ec3_evals: dict[str, str] = {}
+    def ec3_observation_key(record):
+        return (record.get("source_artifact_ref"), record.get("evaluation_id"), conformer_scope(record))
+
+    downgraded_ec3_evals = {}
     for rec in evaluation_records:
         if rec.get("architecture_family") != "gx_consensus":
             continue
@@ -1861,9 +1878,11 @@ def build_evidence_table(
         s_fam = str(sp.get("secondary_family") or "").strip()
 
         borrow_reasons: list[str] = []
-        p_expected = non_ec3_shas_by_mol_cap.get((mk, p_cap)) or non_ec3_shas_by_mol_fam.get((mk, p_fam)) or set()
-        s_expected = non_ec3_shas_by_mol_cap.get((mk, s_cap)) or non_ec3_shas_by_mol_fam.get((mk, s_fam)) or set()
-        all_known = non_ec3_shas_by_mol_all.get(mk) or set()
+        rule = criteria_by_sha.get(rec.get("criteria_sha256")) or {}
+        scope = conformer_scope(rec) if rule.get("direct_rmsd_required") else (mk,)
+        p_expected = known_conformers.get((scope, "capability", p_cap)) or known_conformers.get((scope, "architecture_family", p_fam)) or set()
+        s_expected = known_conformers.get((scope, "capability", s_cap)) or known_conformers.get((scope, "architecture_family", s_fam)) or set()
+        all_known = known_conformers.get((scope, "all")) or set()
 
         if p_sha and p_expected and p_sha not in p_expected:
             borrow_reasons.append(f"primary_conformer_sha_borrowed({p_sha[:12]} not in {sorted(x[:12] for x in p_expected)})")
@@ -1883,14 +1902,14 @@ def build_evidence_table(
                 if m.get("status") not in ("CONTRADICTED", "UNMET"):
                     m["status"] = "UNASSESSED"
                     m["note"] = reason_txt
-                    downgraded_ec3_evals[str(rec.get("evaluation_id") or "")] = reason_txt
+                    downgraded_ec3_evals[ec3_observation_key(rec)] = reason_txt
 
     if downgraded_ec3_evals:
         for obs in obs_list:
-            eid = str(obs.get("evaluation_id") or "")
-            if eid in downgraded_ec3_evals and obs.get("status_override") not in ("CONTRADICTED", "UNMET"):
+            reason = downgraded_ec3_evals.get(ec3_observation_key(obs))
+            if reason and obs.get("status_override") not in ("CONTRADICTED", "UNMET"):
                 obs["status_override"] = "UNASSESSED"
-                obs["note"] = downgraded_ec3_evals[eid]
+                obs["note"] = reason
 
     for obs in obs_list:
         cand = str(obs.get("candidate") or "").strip()
@@ -2202,6 +2221,14 @@ def build_evidence_table(
                     if st in state_counts and (len(group) == 1 or key not in seen_states):
                         state_counts[st] += 1
                     seen_states.add(key)
+        # Both the report and the verdict use the molecule, target and frozen criteria for this group.
+        # A family count or a direct observation from a different group cannot fill a required measurement.
+        direct_missing = group_criteria.get("direct_rmsd_required") is True and bool(cand_evals) and not any(
+            r.get("ec3_side_provenance") and cr_sha and r.get("criteria_sha256") == cr_sha
+            and ts_sha and r.get("target_spec_sha256") == ts_sha for r in cand_evals
+        )
+        if direct_missing:
+            state_counts["UNASSESSED"] += 1
         if state_counts["CONTRADICTED"] > 0:
             mol_verdict = "CONTRADICTED"
         elif state_counts["UNMET"] > 0:
@@ -2210,10 +2237,11 @@ def build_evidence_table(
             mol_verdict = "UNASSESSED"
         elif family_gate_missing:
             mol_verdict = "UNASSESSED"
-        elif state_counts["UNASSESSED"] == 0 and (state_counts["MET"] > 0 or (
-            group_criteria.get("pose_required") is False and formal_consensus
-            and consensus_required and ortho["is_orthogonal"]
-        )):
+        elif formal_consensus:
+            family_pass = group_criteria.get("pose_required") is False and consensus_required and ortho["is_orthogonal"]
+            has_support = state_counts["MET"] > 0 or family_pass
+            mol_verdict = "PROMOTABLE" if has_support and not state_counts["UNASSESSED"] else "UNASSESSED"
+        elif state_counts["MET"] > 0 and state_counts["UNASSESSED"] == 0:
             has_unassessed_ec3 = (
                 (mkey, ts_sha or None) in ec3_unassessed_mol_targets
                 or (mkey, None) in ec3_unassessed_mol_targets
@@ -2231,6 +2259,14 @@ def build_evidence_table(
             (str(r.get("candidate")) for r in recs if r.get("candidate") and ":" not in str(r.get("candidate"))),
             recs[0].get("candidate") if recs else mkey,
         )
+        if direct_missing:
+            rows.append({
+                "candidate": cand_display, "canonical_entity_key": mkey, "dimension": "inter_model_consensus",
+                "capability": "frozen_evaluation_criteria", "metric_id": "direct_inter_model_ligand_rmsd_angstrom",
+                "value": None, "unit": "angstrom", "operator": "<=", "threshold": group_criteria["max_inter_model_rmsd_angstrom"],
+                "source_artifact_ref": None, "criteria_sha256": cr_sha, "target_spec_sha256": ts_sha,
+                "raw_display": "UNASSESSED", "eval_role": "candidate_eval", "status": "UNASSESSED",
+            })
         if formal_consensus and cand_evals:
             rows.append({
                 "candidate": cand_display, "canonical_entity_key": mkey, "dimension": "inter_model_consensus",

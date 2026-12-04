@@ -10,7 +10,7 @@ from .test_phase1_commit1c import _run_real_job_settle
 from .test_wave3_integrated_upgrade import _attach_run_flags, _insert_published_json_artifact, _open_fresh_study
 
 
-def criteria(minimum, required):
+def criteria(minimum, required, direct=True):
     return {
         "schema": "gx.evaluation_criteria/2", "criteria_version": "audit",
         "frozen_at_goal_version": 1, "frozen_at_branch_revision": "audit",
@@ -22,7 +22,7 @@ def criteria(minimum, required):
                              "contact_cutoff_angstrom": 4, "min_hotspot_hits": 0, "min_hotspot_coverage": 0},
             "pose_preservation": {"required": True, "max_pose_rmsd_angstrom": 2},
             "inter_model_consensus": {"required": required, "min_independent_families": minimum,
-                                      "max_inter_model_rmsd_angstrom": 2},
+                                      **({"max_inter_model_rmsd_angstrom": 2} if direct else {})},
         },
     }
 
@@ -89,9 +89,9 @@ class ConsensusFamilyExportTests(unittest.TestCase):
         outputs = {role: {} for role in capabilities}
         pins = {}
         for name, models, minimum, required, observation, ec3, _ in cases:
-            key = (minimum, required)
+            key = (minimum, required, bool(ec3))
             if key not in pins:
-                rule = criteria(minimum, required)
+                rule = criteria(*key)
                 valid = sci_verification.validate_science_io_document(rule)
                 self.assertTrue(valid["valid"], valid["errors"])
                 ref = _insert_published_json_artifact(conn, run, filename=f"criteria-{name}.json",

@@ -222,7 +222,7 @@ def calculate(spec, document):
                     **{k: _json_number(v) for k, v in values.items() if k != "pointer"})
 
 
-def from_output(conn, rid, ref):
+def from_output(conn, rid, ref, *, evidence_summary=None):
     """Called only after the owning scope has admitted this ref for reading."""
     from . import v62_outputs
     assets = ArtifactService(conn)
@@ -242,7 +242,8 @@ def from_output(conn, rid, ref):
     name = output["output_name"]
     decl = next((d for d in adm.get("output_declarations", []) if d["name"] == name), {})
     specs = decl.get("metric_specs")
-    if not specs:
+    if not specs and (evidence_summary is None or not decl or "declaration_name" not in output
+                      or meta["bytes"] > 32_768 or not name.endswith(".json")):
         return []
     if adm["run_id"] != rid or meta["sha256"] != output["sha256"]:
         raise SchemaInvalid("Metric publication differs from original named output")
@@ -250,6 +251,16 @@ def from_output(conn, rid, ref):
     if (output.get("runner_sha256", output["sha256"]) != output["sha256"] or
             any(output.get(k) != v for k, v in binding.items())):
         raise SchemaInvalid("Metric publication differs from admitted output binding")
+    if not specs:
+        # Small optional job reports need no numerical endpoint declaration. Large reports use
+        # the JSON already opened by a declared reader, without a separate artifact scan.
+        from . import evidence_statistics
+        try:
+            doc = json.loads(assets.read_bytes(ref, expected_sha256=output["sha256"], max_bytes=32_768))
+        except (GxError, UnicodeError, ValueError):
+            return []
+        evidence_summary.extend(evidence_statistics.project(doc, ref))
+        return []
     proof = dict(artifact_ref=ref, sha256=meta["sha256"], job_id=job_id, output_name=name,
                  method=adm["capability"], admission_sha256=sealed["admission_hash"],
                  manifest_sha256=sealed["manifest_hash"], provenance_cursor=adm.get("provenance_cursor"),
@@ -274,10 +285,13 @@ def from_output(conn, rid, ref):
             item.update(schema=MISSING, reason=str(exc), reader=spec["reader"])
         item["metric_ref"] = "metric_" + ids.sha256_of_obj(item)
         metrics.append(item)
+    if evidence_summary is not None and "json/1" in readers:
+        from . import evidence_statistics
+        evidence_summary.extend(evidence_statistics.project(readers["json/1"], ref))
     return metrics
 
 
-def _cited(conn, rid, refs, cache=None):
+def _cited(conn, rid, refs, cache=None, *, evidence_summary=None):
     assets = ArtifactService(conn)
     found = {}
     cache = {} if cache is None else cache
@@ -299,9 +313,12 @@ def _cited(conn, rid, refs, cache=None):
             receipt = json.loads(record[0])
             raw = assets.read_bytes(ref, expected_sha256=receipt["report_sha256"])
             doc = json.loads(raw)
+            if evidence_summary is not None:
+                from . import evidence_statistics
+                evidence_summary.extend(evidence_statistics.project(doc, ref))
             entries = doc.get("verified_metrics", []) if doc.get("schema") in (REPORT_SCHEMA, "gx.v623.module_report_bundle.1") else doc.get("metrics", [])
         else:
-            entries = from_output(conn, rid, ref)
+            entries = from_output(conn, rid, ref, evidence_summary=evidence_summary)
         cache[ref] = {e["metric_ref"]: e for e in entries}
         found.update(cache[ref])
     return list(found.values())
@@ -892,7 +909,10 @@ def render_report(conn, rid, bundle, *, current=False, auto_endpoints=False, met
     quotations = []
     reads = None
     source_refs = {source["artifact_ref"] for source in bundle["sources"]}
-    metrics = _cited(conn, rid, [s["artifact_ref"] for s in bundle["sources"]], cache)
+    stats = []
+    metrics = _cited(conn, rid, [s["artifact_ref"] for s in bundle["sources"]], cache, evidence_summary=stats)
+    if stats:
+        bundle["evidence_summary"] = stats
     source_spans = _report_source_spans(conn, rid, bundle, metrics, live=auto_endpoints)
     struct_cache = {}
     bundle_structural_context = _build_structural_context(conn, rid, source_refs, struct_cache)

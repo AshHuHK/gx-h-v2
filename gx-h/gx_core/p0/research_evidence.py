@@ -85,7 +85,7 @@ def _comparisons(conn, rid):
     return list(plans.values())
 
 
-def _jobs(conn, rid):
+def _jobs(conn, rid, through_event=None):
     jobs, metrics_by_source = [], {}
     assets = ArtifactService(conn)
     for row in conn.execute("""SELECT job_id,status,capability_id,capability_version FROM jobs
@@ -124,6 +124,14 @@ def _jobs(conn, rid):
                     and meta["bytes"] <= v621_metrics.METRIC_READER_BYTES):
                 document = json.loads(assets.read_bytes(ref, expected_sha256=output["sha256"]))
                 if isinstance(document, dict):
+                    from . import evidence_statistics
+                    if stats := evidence_statistics.project(document, ref):
+                        published = through_event is None or conn.execute(
+                            "SELECT 1 FROM events WHERE run_id=? AND kind='artifact.published' "
+                            "AND subject_id=? AND event_id<=? LIMIT 1", (rid, ref, through_event)
+                        ).fetchone()
+                        if published:
+                            item["evidence_summary"] = stats
                     item["summary"] = {k: v for k, v in document.items()
                                        if not isinstance(v, (dict, list)) or (isinstance(v, list) and len(v) <= 16
                                            and all(not isinstance(x, (dict, list)) for x in v))}
@@ -171,7 +179,7 @@ def _deliveries(conn, rid, metrics_by_source, through_event):
 
 def evidence(conn, rid, *, through_event=None):
     predictions, exploratory = _claims(conn, rid)
-    jobs, metrics = _jobs(conn, rid)
+    jobs, metrics = _jobs(conn, rid, through_event)
     deliveries, lead, modules = _deliveries(conn, rid, metrics, through_event)
     for job in jobs:
         for output in job["outputs"]:

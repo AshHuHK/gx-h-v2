@@ -544,6 +544,23 @@ def deliver(conn, brief, limit):
                 row["gx_facts"] = original["gx_facts"]
                 if _size(packet) > room:
                     del row["gx_facts"]
+    # Established counterevidence, report text and named endpoint priorities come first.
+    for group, key in (("module_reports", "report_ref"), ("observations", "artifact_ref")):
+        for original in reversed(brief.get(group, ())):
+            if not original.get("evidence_summary"):
+                continue
+            ref = original[key]
+            summary = next((r for r in packet[group] if r.get(key) == ref), None)
+            if summary is None:
+                summary = {key: ref}
+                if not append(group, summary):
+                    continue
+            from . import evidence_statistics
+            evidence_statistics.fit(summary, original["evidence_summary"], lambda: _size(packet) <= room)
+            if summary.get("evidence_summary"):
+                placed[ref] = summary
+            elif len(summary) == 1:
+                packet[group].remove(summary)
     if progress:
         projected = packet["research_progress"]
         for key in ("waiting_for", "open_gaps"):

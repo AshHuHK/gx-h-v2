@@ -1268,6 +1268,9 @@ def _preview(bundle, index, limit):
     full = {**base, **{k: bundle[k] for k in ("findings", "gaps", "next_steps", "artifact_refs")},
             "truncated": False}
     from . import v623_endpoints as endpoints
+    from . import evidence_statistics
+    if stats := evidence_statistics.project(bundle, index["report_ref"]):
+        full["evidence_summary"] = stats
     automatic = bundle.get("schema") == endpoints.REPORT
     if automatic:
         rows = endpoints.compact_rows(bundle["verified_metrics"], source_ref=index["report_ref"])
@@ -1366,6 +1369,7 @@ def _preview(bundle, index, limit):
         preview["qualitative_notes"] = notes
         if _size(preview) > limit:
             del preview["qualitative_notes"]
+    evidence_statistics.fit(preview, full.get("evidence_summary"), lambda: _size(preview) <= limit)
     return preview
 
 

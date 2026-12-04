@@ -190,7 +190,7 @@ def job_outputs(conn, run_id, node, execution):
 
 def _verified_jobs(conn, module, nodes):
     """Validate previous Job identities, recorded environment, inputs and completed bytes outside the writer."""
-    from . import manifest
+    from . import evidence_statistics, manifest, v621_metrics, v62_catalog
 
     artifacts = ArtifactService(conn)
     proofs = []
@@ -205,6 +205,12 @@ def _verified_jobs(conn, module, nodes):
             checked = artifacts.verify(output["artifact_ref"])
             if not checked["ok"] or checked["observed_sha256"] != output["sha256"]:
                 raise StaleRevision("An artifact in a confirmed module Job changed")
+            if output.get("metric_ids") or output.get("output_name", "").endswith(".json"):
+                stats = []
+                v621_metrics.from_output(conn, module["run_id"], output["artifact_ref"], evidence_summary=stats)
+                if stats:
+                    room = v62_catalog.policy(conn, module["run_id"])["report_bytes"]
+                    evidence_statistics.fit(output, stats, lambda: len(ids.canonical_json(output).encode()) <= room)
         primary = next(item for item in outputs if item["artifact_ref"] == ref)
         manifest.require_current(conn, job_id)
         proofs.append(

@@ -864,7 +864,10 @@ def _brief(conn, run, goal, head, events, cursor, prior):
             from . import v621_metrics
             if current_policy:
                 if row["kind"] == "v6.node.settled":
-                    metrics = v621_metrics.from_output(conn, rid, ref)
+                    stats = []
+                    metrics = v621_metrics.from_output(conn, rid, ref, evidence_summary=stats)
+                    if stats:
+                        facts["evidence_summary"] = stats
                     if metrics:
                         if data["inputs"].get("evidence_policy") in v621_policy.TYPED:
                             facts["verified_metrics"] = [m for m in metrics if m["schema"] == v621_metrics.SCHEMA]

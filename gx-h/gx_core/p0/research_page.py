@@ -562,6 +562,16 @@ def page(result):
                 lines.extend([text, ""])
         if formal_readings:
             lines.extend(_formal_readings_table(formal_readings, zh))
+    stats = [s for job in result["jobs"] for out in job["outputs"] for s in out.get("evidence_summary", ())]
+    if stats:
+        from . import evidence_statistics
+        # Domain summaries retain their own first paragraph. Other reports can lead with a published aggregate.
+        aggregate = next((r for r in stats if r.get("denominator") is not None), None)
+        if aggregate and not enzyme_summary and not (ev_table or {}).get("summary_facts", {}).get("has_molecular_promotion_criteria"):
+            lines[2+len(goal_header):2+len(goal_header)] = [evidence_statistics.describe(aggregate, zh), ""]
+        lines.extend([tr("## Published evidence statistics", "## 已发布的证据统计"), ""])
+        lines.extend("- " + evidence_statistics.describe(r, zh) for r in stats)
+        lines.append("")
     if result.get("substantive_counterevidence"):
         lines.extend(_substantive_counterevidence_section(result["substantive_counterevidence"], zh))
 

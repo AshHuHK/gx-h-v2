@@ -481,22 +481,23 @@ def page(result):
                 ])
             finding = grounded_text
         else:
-            reason = _excerpt(final["reason"], 133 if zh else 230)
-            finding = _finding(final["rationale"], 185 if zh else 350)
-            for text in dict.fromkeys([reason, finding]):
-                if text:
-                    lines.extend([text, ""])
-            lines.extend([enzyme_report_projection.render_markdown(enzyme_summary, zh=zh).rstrip("\n"), ""])
+            finding = enzyme_summary.get("grounded_summary") or ""
+            lines.extend([finding, "", enzyme_report_projection.render_markdown(enzyme_summary, zh=zh).rstrip("\n"), ""])
+            if formal_readings:
+                lines.extend(_formal_readings_table(formal_readings, zh))
+            lines.extend([tr("## Analysis and rationale", "## 分析与依据"), "",
+                          *dict.fromkeys(t for t in (final["reason"].strip(), final["rationale"].strip()) if t), ""])
     elif isinstance(gp, dict) and isinstance(ev_table, dict):
         from . import evidence_audit_closeout
         lines = [gp.get("title") or tr("# Research findings", "# 研究结论"), "", *goal_header]
-        if formal_readings and formal_audit.get("overclaim_detected") and not gp.get("grounded_from_evidence_table"):
+        if formal_readings and formal_audit.get("formal_summary") and not gp.get("grounded_from_evidence_table"):
             lines.extend([formal_audit.get("formal_summary") or "", ""])
             lines.extend(_formal_readings_table(formal_readings, zh))
             orig_bits = [p for p in dict.fromkeys([final["reason"].strip(), final["rationale"].strip()]) if p]
             if orig_bits:
                 lines.extend([
-                    tr("## Original Lead Narrative (Unendorsed for Unbacked Objects)", "## 原始结题叙述（未获正式读数背书部分已隔离）"),
+                    (tr("## Original Lead Narrative (Unendorsed for Unbacked Objects)", "## 原始结题叙述（未获正式读数背书部分已隔离）")
+                     if formal_audit.get("overclaim_detected") else tr("## Analysis and rationale", "## 分析与依据")),
                     "",
                     *orig_bits,
                     "",
@@ -523,13 +524,14 @@ def page(result):
                     "",
                 ])
             finding = gp.get("core_conclusion") or ""
-    elif formal_readings and formal_audit.get("overclaim_detected"):
+    elif formal_readings and formal_audit.get("formal_summary"):
         lines = [tr("# Research findings", "# 研究结论"), "", *goal_header, formal_audit.get("formal_summary") or "", ""]
         lines.extend(_formal_readings_table(formal_readings, zh))
         orig_bits = [p for p in dict.fromkeys([final["reason"].strip(), final["rationale"].strip()]) if p]
         if orig_bits:
             lines.extend([
-                tr("## Original Lead Narrative (Unendorsed for Unbacked Objects)", "## 原始结题叙述（未获正式读数背书部分已隔离）"),
+                (tr("## Original Lead Narrative (Unendorsed for Unbacked Objects)", "## 原始结题叙述（未获正式读数背书部分已隔离）")
+                     if formal_audit.get("overclaim_detected") else tr("## Analysis and rationale", "## 分析与依据")),
                 "",
                 *orig_bits,
                 "",

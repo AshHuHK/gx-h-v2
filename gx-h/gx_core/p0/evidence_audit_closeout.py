@@ -936,16 +936,6 @@ def _is_molecular_cohort_artifact(kind: str | None, cap_id: str | None, doc: Map
         lineage = cand.get("evaluation_lineage")
         if isinstance(lineage, Mapping) and (set(lineage.keys()) & _MOLECULAR_LINEAGE_KEYS):
             return True
-        struct = cand.get("structure")
-        if isinstance(struct, Mapping):
-            fmt = str(struct.get("format") or "").strip().lower()
-            s_path = str(struct.get("path") or struct.get("rel_path") or struct.get("filename") or "").strip().lower()
-            if (
-                fmt in ("mmcif", "cif", "pdb", "sdf", "mol2")
-                or s_path.endswith((".cif", ".mmcif", ".pdb", ".sdf", ".mol2"))
-                or _is_hex64(struct.get("sha256"))
-            ):
-                return True
         raw_m = cand.get("raw_measurements")
         if isinstance(raw_m, Mapping) and raw_m:
             lower_keys = {str(k).strip().lower() for k in raw_m}
@@ -999,6 +989,7 @@ def build_evidence_table(
     job_conditions_cache: dict[str, dict[str, Any]] = {}
 
     rows: list[dict[str, Any]] = []
+    structure_inventory = []
     evaluation_records: list[dict[str, Any]] = []
     ec4_executed = False
     ec4_artifact_refs: list[str] = []
@@ -1334,7 +1325,18 @@ def build_evidence_table(
                     })
                 continue
 
-            if not isinstance(doc.get("candidates"), list) or not _is_molecular_cohort_artifact(kind, cap_id, doc):
+            if not isinstance(doc.get("candidates"), list):
+                continue
+            for cand in doc["candidates"]:
+                if not isinstance(cand, dict) or not isinstance(cand.get("structure"), dict):
+                    continue
+                structure = cand["structure"]
+                path = structure.get("path") or structure.get("rel_path") or structure.get("filename")
+                if isinstance(path, str) and (path.lower().endswith((".cif", ".mmcif", ".pdb", ".sdf", ".mol2"))
+                                              or structure.get("format") in ("mmcif", "cif", "pdb", "sdf", "mol2")):
+                    structure_inventory.append({"candidate": cand.get("candidate_id") or cand.get("sequence"),
+                                                "path": path, "source_artifact_ref": aref})
+            if not _is_molecular_cohort_artifact(kind, cap_id, doc):
                 continue
 
             job_receipt = sci_receipts.get(str(job_id)) if job_id else None
@@ -1873,20 +1875,12 @@ def build_evidence_table(
     # Add explicit UNASSESSED rows for unexecuted required/independent dimensions ONLY on tasks
     # whose actual evaluation purpose involves molecular promotion / frozen molecular criteria
     # (never stamp macrocycle EC4 / wet-lab KD boilerplate onto literature surveys or pure sequence-inventory runs!).
-    has_frozen_promotion_criteria = bool(
-        frozen.get("criteria_sha256")
-        or frozen.get("target_spec_sha256")
-        or frozen.get("pose_rmsd_max_angstrom") is not None
-        or frozen.get("max_inter_model_rmsd_angstrom") is not None
-        or frozen.get("min_iptm") is not None
-        or frozen.get("min_plddt") is not None
-        or frozen.get("min_hotspot_hits") is not None
-    )
     has_molecular_promotion_criteria = bool(
-        has_frozen_promotion_criteria
-        or evaluation_records
-        or rows
-        or ec4_executed
+        frozen.get("raw_dimensions") or frozen.get("confidence_gates")
+        or any(frozen.get(key) is not None for key in (
+            "pose_rmsd_max_angstrom", "max_inter_model_rmsd_angstrom", "min_iptm", "min_plddt",
+            "min_hotspot_hits", "bond_range_angstrom", "min_independent_architectures"))
+        or any(rec.get("criteria_sha256") in criteria_by_sha for rec in evaluation_records)
     )
     unassessed_dimensions: list[str] = []
     if has_molecular_promotion_criteria:
@@ -1975,6 +1969,8 @@ def build_evidence_table(
 
     molecule_adjudications: list[dict[str, Any]] = []
     for (mkey, ts_sha, cr_sha), recs in sorted(mol_groups.items()):
+        if not has_molecular_promotion_criteria:
+            continue
         cand_evals = [r for r in recs if r.get("eval_role") == "candidate_eval"]
         ref_creations = [r for r in recs if r.get("eval_role") == "reference_creation"]
         parent_baselines = [r for r in recs if r.get("eval_role") == "parent_baseline"]
@@ -2134,6 +2130,7 @@ def build_evidence_table(
         "through_event": through_event,
         "frozen_criteria": frozen,
         "rows": rows,
+        **({"structure_inventory": structure_inventory} if structure_inventory else {}),
         "evaluation_records": evaluation_records,
         "molecule_adjudications": molecule_adjudications,
         "ec4_independence": {
@@ -2218,17 +2215,22 @@ def enforce_evidence_grounded_presentation(
     rows = list(evidence_table.get("rows") or ())
     mol_adjs = list(evidence_table.get("molecule_adjudications") or ())
     frozen_c = evidence_table.get("frozen_criteria") or {}
-    has_mol_criteria = bool(
-        mol_adjs
-        or facts.get("has_molecular_promotion_criteria")
-        or frozen_c.get("criteria_sha256")
-        or frozen_c.get("target_spec_sha256")
-        or frozen_c.get("pose_rmsd_max_angstrom") is not None
-        or frozen_c.get("max_inter_model_rmsd_angstrom") is not None
-    )
+    has_mol_criteria = facts.get("has_molecular_promotion_criteria")
+    if has_mol_criteria is None:  # archived evidence tables predating applicability
+        has_mol_criteria = bool(mol_adjs or frozen_c.get("criteria_sha256"))
     if not has_mol_criteria:
         # Tasks without molecule promotion criteria (e.g. literature survey, pure structure QC)
         # preserve their native research summary instead of stamping molecular-promotion boilerplate.
+        inventory = evidence_table.get("structure_inventory") or []
+        if inventory or rows:
+            title = "# 研究结论" if zh else "# Research findings"
+            summary = (f"已登记 {len(inventory)} 份候选结构附件，记录了 {len(rows)} 项评价读数。" if zh else
+                       f"Recorded {len(inventory)} candidate structure attachments and {len(rows)} assessment readings.")
+            return {"schema": "gx.grounded_presentation/1", "title": title, "summary": summary,
+                    "core_conclusion": summary, "evidence_table_digest": evidence_table.get("evidence_table_digest"),
+                    "grounded_from_evidence_table": True, "overclaim_detected": False, "overclaim_findings": [],
+                    "hypotheses_heading": "## 分析与依据" if zh else "## Analysis and rationale",
+                    "hypotheses_and_next_steps": "\n\n".join(dict.fromkeys(t for t in (draft_summary, draft_rationale) if t))}
         native_title = (
             draft_title.strip()
             if isinstance(draft_title, str) and draft_title.strip()
@@ -2386,10 +2388,17 @@ def enforce_evidence_grounded_presentation(
 def render_evidence_table_markdown(evidence_table: Mapping[str, Any], *, zh: bool = True) -> str:
     rows = list(evidence_table.get("rows") or ())
     mol_adjs = list(evidence_table.get("molecule_adjudications") or ())
-    if not rows and not mol_adjs:
+    inventory = evidence_table.get("structure_inventory") or []
+    if not rows and not mol_adjs and not inventory:
         return ""
     lines: list[str] = []
-    if mol_adjs:
+    if inventory:
+        lines.extend(["## 候选结构附件" if zh else "## Candidate structure attachments", ""])
+        for item in inventory:
+            lines.append(f"- {item['candidate'] or '—'} · `{item['path']}` · `{item['source_artifact_ref']}`")
+        lines.append("")
+    applicable = (evidence_table.get("summary_facts") or {}).get("has_molecular_promotion_criteria", bool(mol_adjs))
+    if applicable and mol_adjs:
         prom = list((evidence_table.get("summary_facts") or {}).get("promotable_candidates") or ())
         lines.extend([
             "## 分子裁决清单（唯一晋级事实源）" if zh else "## Molecule Adjudications (Single Source of Truth)",
@@ -2433,12 +2442,8 @@ def render_evidence_table_markdown(evidence_table: Mapping[str, Any], *, zh: boo
                 f"| {r.get('candidate', '')} | {dim_tool} | {r.get('metric_id', '')} | {val_txt} | {ref_pose} | {rule} | **{r.get('status', '')}** | {src} |"
             )
         lines.append("")
-    has_mol = bool(
-        mol_adjs
-        or (evidence_table.get("summary_facts") or {}).get("has_molecular_promotion_criteria")
-    )
     digest = str(evidence_table.get("evidence_table_digest") or "")[:16]
-    if has_mol:
+    if applicable:
         lines.append(
             (f"证据表摘要：`{digest}` · EC4 独立物理/可开发性不可覆盖跨模型姿态 RMSD 未达标。"
              if zh else f"Evidence table digest: `{digest}` · EC4 independent physics/developability never overrides an unmet pose RMSD gate.")

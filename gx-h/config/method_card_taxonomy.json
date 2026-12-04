@@ -6191,8 +6191,8 @@
     {
       "capability_version": "colabfold-af2-fold@3",
       "provider": "org.gx.model-colabfold@1.2.0",
-      "portable_sha256": "6ce05890d3256d4e331a81cb1caee1cca39531b125e3fe2ea91a327e674d56e5",
-      "provider_sha256": "6212501bd6fc9e7d3e19763d4489d12194ca5dc5dcb065f005cfbf1b416b0302",
+      "portable_sha256": "e61c1a7db82b677321fe9be7ed374210feb06cce44f439eee0836c8818a8cd57",
+      "provider_sha256": "0fe7b082069b0fe6ac42e325a76914783b8a54d6d079e6aa2ed19d646b58cc21",
       "errata_version": "wave3.2",
       "selection_weight": 120,
       "selection_tier": "primary_default",

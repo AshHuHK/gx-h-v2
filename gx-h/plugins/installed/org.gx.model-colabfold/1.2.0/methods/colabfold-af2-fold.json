@@ -73,7 +73,7 @@
     },
     "source": {
       "path": "{harness}/plugins/installed/org.gx.model-colabfold/1.2.0/job-scripts/colabfold_af2_fold.py",
-      "sha256": "c59f6d148ba430d648a76d0485a274ec6890efe540291bc3ee148011727a54f0"
+      "sha256": "2ab894d17ed984a6aaa6994694320025c67f54d211b1bd931cdf912fb5030f5a"
     },
     "licence": "GX release source. ColabFold (MIT), AlphaFold 2.3.2 (Apache-2.0), and AF2 parameters (CC BY 4.0) are used offline.",
     "licence_basis": "AlphaFold 2 code is Apache-2.0, ColabFold is MIT, and AlphaFold 2 parameters are CC BY 4.0 held locally offline under science-weights/af2.",

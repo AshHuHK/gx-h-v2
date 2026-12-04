@@ -546,7 +546,7 @@ def main() -> int:
             ln for ln in log_text.splitlines()
             if ("Downloading" in ln or "api.colabfold.com" in ln)
         ]
-        relax_failed = amber_relax and ("amber_minimize" in log_text or "Minimization failed after" in log_text)
+        relax_failed = amber_relax and re.search(r"\bMinimization failed after \d+ attempts?\b", log_text) is not None
         missing_relaxed = amber_relax and not any(pred_dir.glob("*_relaxed_rank_001_*.pdb"))
         if not downloads and (relax_failed or (missing_relaxed and proc.returncode == 0)):
             chains = qseq.split(":")
@@ -559,9 +559,10 @@ def main() -> int:
                         chains.extend([qseq[offset:offset+length]] * count)
                         offset += length
             retain_unrelaxed(pred_dir, args.out, qname, chains)
-        if proc.returncode != 0 or downloads or missing_relaxed:
+        if proc.returncode != 0 or downloads or missing_relaxed or relax_failed:
             raise Refused(
-                f"colabfold_batch failed (rc={proc.returncode}, downloads={len(downloads)}, missing_relaxed={missing_relaxed}); "
+                f"colabfold_batch failed (rc={proc.returncode}, downloads={len(downloads)}, "
+                f"missing_relaxed={missing_relaxed}, relaxation_failed={relax_failed}); "
                 f"log tail:\n{log_text[-1500:]}"
             )
 

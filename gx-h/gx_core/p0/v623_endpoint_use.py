@@ -379,6 +379,7 @@ def _extract_subject_index(conn, run_id, metric_details, by_source, *, extra_art
         if pointer_candidates:
             has_explicit_pointer = True
             if isinstance(doc, dict):
+                multi_ptr = len(pointer_candidates) > 1
                 for ptr in pointer_candidates:
                     ancestors = _resolve_json_pointer_ancestors(doc, ptr)
                     if not ancestors:
@@ -402,7 +403,8 @@ def _extract_subject_index(conn, run_id, metric_details, by_source, *, extra_art
                         objs_for_metric.add(primary)
                         first_label = first_label or label
                         _register_obj(primary, label, [p[0] for p in matched_pairs])
-                        break
+                        if not multi_ptr:
+                            break
 
         # Legacy bare integer index selector ONLY when the document has exactly one unambiguous container list.
         if not objs_for_metric and not has_explicit_pointer and len(container_lists) == 1 and isinstance(selectors, dict):
@@ -650,6 +652,61 @@ def _resolve_pointer_container(doc, pointer):
     return last_dict
 
 
+_PIPELINE_SUMMARY_STAT_IDS = frozenset({
+    "n_variants", "n_observed_variants", "n_target_observed_variants",
+    "n_epistasis_quads", "n_jobs", "n_candidates", "n_passing", "n_failed",
+    "n_rows", "n_samples", "n_records", "n_models", "n_cohorts",
+    "total_variants", "observed_variants_count", "target_observed_variants_count",
+    "concordant_favorable", "n_concordant_favorable", "n_target_paired_variants",
+})
+
+_PIPELINE_SUMMARY_UNITS = frozenset({
+    "variants", "quads", "jobs", "candidates", "records", "rows", "models", "cohorts",
+})
+
+
+def _extract_doc_conditions(doc):
+    conds = {}
+    if not isinstance(doc, dict):
+        return conds
+    for k in _CONDITION_KEYS:
+        if k in doc and doc[k] is not None and doc[k] != "":
+            conds[k] = doc[k]
+    if isinstance(doc.get("conditions"), dict):
+        for k, v in doc["conditions"].items():
+            if v is not None and v != "":
+                conds.setdefault(str(k), v)
+    return conds
+
+
+def _extract_operand_provenance(art_doc, ptr, value, *, role, default_unit=None, source_ref=None):
+    """Extract per-operand object, conditions, unit, and source from an operand JSON pointer."""
+    op_doc = _resolve_pointer_container(art_doc, ptr) if (art_doc is not None and isinstance(ptr, str) and ptr.startswith("/")) else None
+    obj_label = None
+    if isinstance(op_doc, dict):
+        pairs = _entry_tokens(op_doc)
+        if pairs:
+            obj_label = pairs[0][1]
+    conds = _extract_doc_conditions(op_doc)
+    unit = None
+    if isinstance(op_doc, dict):
+        raw_u = op_doc.get("unit") or op_doc.get("units")
+        if isinstance(raw_u, str) and raw_u.strip():
+            unit = raw_u.strip()
+    if unit is None and isinstance(default_unit, str) and default_unit.strip():
+        unit = default_unit.strip()
+    op_src = (op_doc.get("source_ref") if isinstance(op_doc, dict) else None) or source_ref
+    return {
+        "role": role,
+        "value": value,
+        **({"pointer": ptr} if ptr else {}),
+        **({"object": obj_label} if obj_label else {}),
+        **({"conditions": conds} if conds else {}),
+        **({"unit": unit} if unit else {}),
+        **({"source_ref": op_src} if op_src else {}),
+    }
+
+
 def _resolve_reading_provenance(conn, run_id, detail, src, *, manifest_cache, artifact_cache, doc_cache):
     """Derive multidimensional provenance (source_type, scale, conditions, operands, capability) read-only."""
     from ..artifacts import ArtifactService
@@ -689,10 +746,18 @@ def _resolve_reading_provenance(conn, run_id, detail, src, *, manifest_cache, ar
         art_doc = doc_cache[art_ref]
 
     selectors = detail.get("selectors") if isinstance(detail.get("selectors"), dict) else {}
+    operand_roles = ()
+    if "left" in detail and "right" in detail:
+        operand_roles = ("left", "right")
+    elif "numerator" in detail and "denominator" in detail:
+        operand_roles = ("numerator", "denominator")
+    is_multi_operand = bool(operand_roles) or sum(
+        1 for v in selectors.values() if isinstance(v, str) and v.startswith("/")
+    ) > 1
     primary_ptr = (
         selectors.get("pointer")
         or selectors.get("json_pointer")
-        or next((v for v in selectors.values() if isinstance(v, str) and v.startswith("/")), None)
+        or (None if is_multi_operand else next((v for v in selectors.values() if isinstance(v, str) and v.startswith("/")), None))
     )
     row_doc = _resolve_pointer_container(art_doc, primary_ptr) if (art_doc is not None and primary_ptr) else None
 
@@ -731,9 +796,17 @@ def _resolve_reading_provenance(conn, run_id, detail, src, *, manifest_cache, ar
         elif decl_nature == "analysis":
             ptr_low = str(primary_ptr or "").lower()
             mid_low = str(metric_id or "").lower()
-            if any(tok in ptr_low for tok in ("/activity_models", "/coupled_stability", "/formal_model", "/model_pred")) or mid_low.startswith(("predicted_", "model_")):
+            unit_low = str(detail.get("unit") or metric_spec.get("unit") or "").strip().lower()
+            op_low = str(detail.get("op") or metric_spec.get("op") or "").strip().lower()
+            is_pipeline_stat = (
+                mid_low in _PIPELINE_SUMMARY_STAT_IDS
+                or (op_low == "integer/1" and unit_low in _PIPELINE_SUMMARY_UNITS)
+            )
+            if is_pipeline_stat:
+                source_type = "derived_analysis"
+            elif any(tok in ptr_low for tok in ("/activity_models", "/coupled_stability", "/formal_model", "/model_pred")) or mid_low.startswith(("predicted_", "model_")):
                 source_type = "model_prediction"
-            elif any(tok in ptr_low for tok in ("/experimental", "/observed", "/measurements")) or mid_low in ("n_observed_variants", "n_target_observed_variants") or mid_low.startswith(("observed_", "measured_", "experimental_")):
+            elif any(tok in ptr_low for tok in ("/experimental_epistasis", "/experimental_measurements", "/experimental/", "/measurements/")) or mid_low.startswith(("measured_", "experimental_")):
                 source_type = "experimental_measurement"
             else:
                 source_type = "derived_analysis"
@@ -794,7 +867,39 @@ def _resolve_reading_provenance(conn, run_id, detail, src, *, manifest_cache, ar
     if scale_label:
         scale["label"] = scale_label
 
-    # 3) Experimental / run conditions (only recorded metadata, never fabricated).
+    # 3) Build per-operand provenance FIRST so multi-operand readings preserve each operand's own
+    #    object, conditions, unit, and source without conflating operand A's conditions onto the whole result.
+    operand_items = []
+    default_op_unit = src_unit or (unit if op_name != "ratio/1" else None)
+    if operand_roles:
+        for role in operand_roles:
+            ptr = selectors.get(role) if isinstance(selectors, dict) else None
+            operand_items.append(
+                _extract_operand_provenance(
+                    art_doc,
+                    ptr,
+                    detail[role],
+                    role=role,
+                    default_unit=default_op_unit,
+                    source_ref=art_ref or src or None,
+                )
+            )
+    elif is_multi_operand and isinstance(selectors, dict):
+        for role, ptr in selectors.items():
+            if isinstance(ptr, str) and ptr.startswith("/"):
+                operand_items.append(
+                    _extract_operand_provenance(
+                        art_doc,
+                        ptr,
+                        detail.get(role),
+                        role=str(role),
+                        default_unit=default_op_unit,
+                        source_ref=art_ref or src or None,
+                    )
+                )
+
+    # 4) Experimental / run conditions (only shared recorded metadata; never assign operand A's unique
+    #    condition as the top-level condition of an A - B cross-condition reading).
     conditions = {}
     if isinstance(detail.get("conditions"), dict):
         for k, v in detail["conditions"].items():
@@ -805,29 +910,38 @@ def _resolve_reading_provenance(conn, run_id, detail, src, *, manifest_cache, ar
             if k in _OBJECT_SCOPE_KEYS or k == "source_type" or v is None or v == "":
                 continue
             conditions.setdefault(str(k), v)
-    if isinstance(row_doc, dict):
-        for k in _CONDITION_KEYS:
-            if k in row_doc and row_doc[k] is not None and row_doc[k] != "":
-                conditions.setdefault(k, row_doc[k])
-        if isinstance(row_doc.get("conditions"), dict):
-            for k, v in row_doc["conditions"].items():
-                if v is not None and v != "":
-                    conditions.setdefault(str(k), v)
+    if operand_items:
+        # Lift ONLY conditions shared identically across every operand into top-level `conditions`.
+        all_op_conds = [item.get("conditions") or {} for item in operand_items]
+        if all_op_conds and all(all_op_conds):
+            common_keys = set(all_op_conds[0].keys())
+            for c in all_op_conds[1:]:
+                common_keys &= set(c.keys())
+            for k in sorted(common_keys):
+                vals = [c[k] for c in all_op_conds]
+                if all(v == vals[0] for v in vals[1:]):
+                    conditions.setdefault(k, vals[0])
+        conflicting_keys = {
+            k
+            for k in set().union(*(c.keys() for c in all_op_conds))
+            if len({json.dumps(c[k], sort_keys=True) for c in all_op_conds if k in c}) > 1
+        }
+    else:
+        conflicting_keys = set()
+        if isinstance(row_doc, dict):
+            for k, v in _extract_doc_conditions(row_doc).items():
+                conditions.setdefault(k, v)
     if isinstance(art_doc, dict):
-        for k in _CONDITION_KEYS:
-            if k in art_doc and art_doc[k] is not None and art_doc[k] != "":
-                conditions.setdefault(k, art_doc[k])
-        if isinstance(art_doc.get("conditions"), dict):
-            for k, v in art_doc["conditions"].items():
-                if v is not None and v != "":
-                    conditions.setdefault(str(k), v)
+        for k, v in _extract_doc_conditions(art_doc).items():
+            if k not in conflicting_keys:
+                conditions.setdefault(k, v)
     if isinstance(adm, dict) and isinstance(adm.get("parameters"), dict):
         for k in _CONDITION_KEYS:
             v = adm["parameters"].get(k)
-            if v is not None and v != "" and isinstance(v, (str, int, float, bool)):
+            if v is not None and v != "" and isinstance(v, (str, int, float, bool)) and k not in conflicting_keys:
                 conditions.setdefault(k, v)
 
-    # 4) Operands (reuse plugin-derived operands & selectors; never fabricate multi-operands or recompute).
+    # 5) Operands (reuse plugin-derived operands & selectors; never fabricate multi-operands or recompute).
     operands = None
     if "numerator" in detail and "denominator" in detail:
         operands = {
@@ -835,14 +949,20 @@ def _resolve_reading_provenance(conn, run_id, detail, src, *, manifest_cache, ar
             "numerator": detail["numerator"],
             "denominator": detail["denominator"],
             **({"selectors": dict(selectors)} if selectors else {}),
+            **({"items": operand_items} if operand_items else {}),
         }
+        for item in operand_items:
+            operands[f"{item['role']}_detail"] = item
     elif "left" in detail and "right" in detail:
         operands = {
             "op": op_name or "difference/1",
             "left": detail["left"],
             "right": detail["right"],
             **({"selectors": dict(selectors)} if selectors else {}),
+            **({"items": operand_items} if operand_items else {}),
         }
+        for item in operand_items:
+            operands[f"{item['role']}_detail"] = item
     elif isinstance(detail.get("operands"), dict) and detail["operands"]:
         operands = dict(detail["operands"])
     elif isinstance(detail.get("denominators"), dict) and detail["denominators"]:
@@ -851,6 +971,12 @@ def _resolve_reading_provenance(conn, run_id, detail, src, *, manifest_cache, ar
         operands = dict(row_doc["operands"])
     elif isinstance(row_doc, dict) and {"wt", "a", "b", "ab"} <= set(row_doc.keys()):
         operands = {k: row_doc[k] for k in ("wt", "a", "b", "ab", "delta_a", "delta_b", "delta_ab", "epsilon") if k in row_doc}
+    elif operand_items:
+        operands = {
+            **({"op": op_name} if op_name else {}),
+            "selectors": dict(selectors),
+            "items": operand_items,
+        }
     elif selectors:
         operands = {"selectors": dict(selectors), **({"op": op_name} if op_name else {})}
 
@@ -888,8 +1014,6 @@ def build_formal_readings(conn, run_id, selected, metric_details, inventory):
         if not cite and src and isinstance(mref, str):
             cite = f"{src}#{mref.removeprefix('metric_')[:12]}"
         objs = metric_to_objs.get(mref, frozenset())
-        obj_key = next(iter(objs)) if len(objs) == 1 else None
-        obj_label = metric_obj_label.get(mref) or (obj_labels.get(obj_key) if obj_key else None)
         prov = _resolve_reading_provenance(
             conn,
             run_id,
@@ -899,12 +1023,23 @@ def build_formal_readings(conn, run_id, selected, metric_details, inventory):
             artifact_cache=artifact_cache,
             doc_cache=doc_cache,
         )
+        op_items = (prov.get("operands") or {}).get("items") if isinstance(prov.get("operands"), dict) else None
+        op_objs = list(dict.fromkeys(item["object"] for item in (op_items or ()) if item.get("object")))
+        if len(op_objs) > 1 or len(objs) > 1:
+            obj_key = None
+            obj_label = None
+            multi_objects = op_objs if op_objs else sorted(obj_labels.get(o, o) for o in objs)
+        else:
+            obj_key = next(iter(objs)) if len(objs) == 1 else None
+            obj_label = metric_obj_label.get(mref) or (obj_labels.get(obj_key) if obj_key else (op_objs[0] if len(op_objs) == 1 else None))
+            multi_objects = None
         readings.append({
             "metric_ref": mref,
             "source_ref": src,
             "cite": cite,
             "object": obj_label,
             "object_key": obj_key,
+            **({"objects": multi_objects} if multi_objects else {}),
             "metric_id": detail.get("metric_id") or detail.get("observable"),
             "value": detail.get("value"),
             "display": detail.get("display"),

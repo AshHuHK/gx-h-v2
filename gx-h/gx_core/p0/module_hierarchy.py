@@ -479,6 +479,7 @@ def reconstruct_continuity_context(
     *,
     goal_version: int | None = None,
     through_cursor: int | None = None,
+    excluded_branch_ids: set[str] | frozenset[str] | None = None,
 ) -> dict[str, Any]:
     """Reconstruct the four continuity items from durable SQLite records when resuming or switching threads:
     1. prior_decisions (what was decided / modified / excluded)
@@ -566,21 +567,33 @@ def reconstruct_continuity_context(
                 ]
             }
 
-    # 3: Open questions to verify (waiting/running jobs with original job_id, open child/stage modules, open gaps)
+    # 3: Open questions to verify (strictly aligned with the formal brief's visibility scope:
+    #    Run Lead NEVER sees unpublished private/isolated module job questions, parameters, or results).
+    from . import v62_lead
+    hidden_branches = (
+        set(excluded_branch_ids)
+        if excluded_branch_ids is not None
+        else (v62_lead.branch_ids(conn, run_id) if not mid and not branch_id else set())
+    )
     open_questions: list[dict[str, Any]] = []
     if branch_id:
         active_nodes = conn.execute(
-            "SELECT node_id, job_id, status, spec_json FROM v6_nodes "
+            "SELECT node_id, branch_id, job_id, status, spec_json FROM v6_nodes "
             "WHERE run_id=? AND branch_id=? AND status IN ('PENDING','RUNNING','CANCEL_REQUESTED') ORDER BY rowid",
             (run_id, branch_id),
         ).fetchall()
     else:
         active_nodes = conn.execute(
-            "SELECT node_id, job_id, status, spec_json FROM v6_nodes "
-            "WHERE run_id=? AND status IN ('PENDING','RUNNING','CANCEL_REQUESTED') ORDER BY rowid LIMIT 12",
+            "SELECT node_id, branch_id, job_id, status, spec_json FROM v6_nodes "
+            "WHERE run_id=? AND status IN ('PENDING','RUNNING','CANCEL_REQUESTED') ORDER BY rowid",
             (run_id,),
         ).fetchall()
+    in_flight_added = 0
     for nrow in active_nodes:
+        if hidden_branches and nrow["branch_id"] in hidden_branches:
+            continue
+        if not branch_id and in_flight_added >= 12:
+            break
         spec = json.loads(nrow["spec_json"] or "{}")
         open_questions.append({
             "kind": "in_flight_job",
@@ -590,6 +603,7 @@ def reconstruct_continuity_context(
             "capability": spec.get("capability"),
             "question": spec.get("question"),
         })
+        in_flight_added += 1
     if mid:
         for child in open_children(conn, run_id, mid):
             open_questions.append({
@@ -599,20 +613,35 @@ def reconstruct_continuity_context(
                 "status": child["status"],
             })
     else:
+        hier_filter = (
+            " AND NOT EXISTS (SELECT 1 FROM p0_module_hierarchy h "
+            "WHERE h.module_instance_id=v62_modules.module_instance_id AND h.depth>=2)"
+            if has_tables(conn) else ""
+        )
         open_mod_rows = conn.execute(
-            "SELECT module_instance_id, focus, expected_delivery, status FROM v62_modules "
+            "SELECT module_instance_id, focus, expected_delivery, status, grant_json FROM v62_modules "
             "WHERE run_id=? AND status='OPEN'"
             + (" AND goal_version=?" if goal_version is not None else "")
+            + hier_filter
             + " ORDER BY rowid LIMIT 12",
             (run_id, int(goal_version)) if goal_version is not None else (run_id,),
         ).fetchall()
         for m in open_mod_rows:
-            open_questions.append({
-                "kind": "open_module",
-                "module_instance_id": m["module_instance_id"],
-                "question": m["focus"],
-                "expected_delivery": m["expected_delivery"],
-            })
+            grant = json.loads(m["grant_json"] or "{}")
+            if grant.get("communication") == "isolated":
+                open_questions.append({
+                    "kind": "open_module",
+                    "module_instance_id": m["module_instance_id"],
+                    "status": m["status"],
+                    "communication": "isolated",
+                })
+            else:
+                open_questions.append({
+                    "kind": "open_module",
+                    "module_instance_id": m["module_instance_id"],
+                    "question": m["focus"],
+                    "expected_delivery": m["expected_delivery"],
+                })
     # Open gaps from recent decisions/reports
     if not mid:
         for grow in conn.execute(
@@ -640,6 +669,8 @@ def reconstruct_continuity_context(
     for erow in node_ev_rows:
         p = json.loads(erow["payload_json"] or "{}")
         if branch_id and p.get("branch_id") != branch_id:
+            continue
+        if hidden_branches and p.get("branch_id") in hidden_branches:
             continue
         newly_arrived.append({
             "kind": "settled_job",

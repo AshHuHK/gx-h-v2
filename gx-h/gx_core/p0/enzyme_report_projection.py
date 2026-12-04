@@ -149,13 +149,19 @@ def _summarize_review_artifact(ref: str, sha256: str, doc: Mapping[str, Any]) ->
 
 
 def _summarize_epistasis_artifact(ref: str, sha256: str, doc: Mapping[str, Any]) -> dict[str, Any]:
-    """Project plugin-derived {WT, A, B, AB} epistasis review without recomputation, keeping model vs experimental distinct."""
+    """Project plugin-derived {WT, A, B, AB} epistasis review strictly read-only, keeping model vs experimental and @1 vs @2 distinct."""
+    schema_name = str(doc.get("schema") or "gx.enzyme_epistasis_review/1")
+    cap_version = str(
+        doc.get("capability_version")
+        or ("enzyme-epistasis-review@2" if schema_name == "gx.enzyme_epistasis_review/2" else "enzyme-epistasis-review@1")
+    )
     conditions = {
         k: doc[k]
         for k in ("substrate_id", "temperature_c", "ph", "duration_minutes", "target_stage")
         if doc.get(k) is not None
     }
     quads = []
+    any_unverified_legacy_units = False
     for q in doc.get("epistasis_quads") or ():
         if not isinstance(q, dict):
             continue
@@ -191,6 +197,9 @@ def _summarize_epistasis_artifact(ref: str, sha256: str, doc: Mapping[str, Any])
         experimental_entries = []
         for exp in q.get("experimental_epistasis") or ():
             if isinstance(exp, dict):
+                unit_verified = bool(exp.get("unit_verified") is True)
+                if not unit_verified:
+                    any_unverified_legacy_units = True
                 experimental_entries.append({
                     "source_type": "experimental_measurement",
                     "stage": exp.get("stage"),
@@ -198,6 +207,9 @@ def _summarize_epistasis_artifact(ref: str, sha256: str, doc: Mapping[str, Any])
                     "matches_target_stage": bool(exp.get("matches_target_stage")),
                     "metric": exp.get("endpoint"),
                     "scale": exp.get("unit"),
+                    "unit_verified": unit_verified,
+                    **({"unit_audit_note": "unverified_units_legacy_v1"} if not unit_verified else {}),
+                    **({"raw_units_by_variant": dict(exp["raw_units_by_variant"])} if isinstance(exp.get("raw_units_by_variant"), dict) else {}),
                     "epsilon": exp.get("epsilon"),
                     "beats_best_single": exp.get("beats_best_single"),
                     "epistasis_class": exp.get("epistasis_class"),
@@ -216,7 +228,9 @@ def _summarize_epistasis_artifact(ref: str, sha256: str, doc: Mapping[str, Any])
     return {
         "artifact_ref": ref,
         "sha256": sha256,
-        "schema": doc.get("schema"),
+        "schema": schema_name,
+        "capability_version": cap_version,
+        "has_unverified_legacy_units": any_unverified_legacy_units,
         "parent_id": doc.get("parent_id"),
         "conditions": conditions,
         "n_variants": int(doc.get("n_variants", 0)),
@@ -332,7 +346,7 @@ def build_projection(
             continue
         if doc.get("schema") in ("gx.glycosidase_activity_review/1", "gx.glycosidase_activity_review/2"):
             reviews.append(_summarize_review_artifact(row["artifact_ref"], row["sha256"], doc))
-        elif doc.get("schema") == "gx.enzyme_epistasis_review/1":
+        elif doc.get("schema") in ("gx.enzyme_epistasis_review/1", "gx.enzyme_epistasis_review/2"):
             epistasis_reviews.append(_summarize_epistasis_artifact(row["artifact_ref"], row["sha256"], doc))
 
     # 2. Anchored enzyme literature extractions/reviews recorded at event_id <= through_event
@@ -443,19 +457,22 @@ def build_projection(
         for erev in epistasis_reviews:
             cond_parts = [f"{k}={v}" for k, v in (erev.get("conditions") or {}).items()]
             cond_str = ", ".join(cond_parts)
+            ver = erev.get("capability_version") or "enzyme-epistasis-review@1"
+            legacy_note_zh = "（历史 @1 汇总缺失逐条单位，实验派生结论未经单位复核。）" if erev.get("has_unverified_legacy_units") else ""
+            legacy_note_en = " (Legacy @1 summary lacks per-record unit verification; experimental derived conclusion is unverified for units.)" if erev.get("has_unverified_legacy_units") else ""
             if zh:
                 summary_parts.append(
-                    f"亲本 {erev['parent_id']}（{cond_str}）：{erev['n_epistasis_quads']} 组 {{WT, A, B, AB}} 上位性四元组；"
+                    f"亲本 {erev['parent_id']}（{ver}，{cond_str}）：{erev['n_epistasis_quads']} 组 {{WT, A, B, AB}} 上位性四元组；"
                     f"原终点实测 {erev['n_observed_variants']}/{erev['n_variants']}；"
                     f"目标阶段实测 {erev['n_target_observed_variants']}/{erev['n_variants']}（{erev['target_endpoint_status']}）。"
-                    f"模型预测值与实验测定值按来源类型严格分列。"
+                    f"模型预测值与实验测定值按来源类型严格分列。{legacy_note_zh}"
                 )
             else:
                 summary_parts.append(
-                    f"Parent {erev['parent_id']} ({cond_str}): {erev['n_epistasis_quads']} {{WT, A, B, AB}} epistasis quad(s); "
+                    f"Parent {erev['parent_id']} ({ver}, {cond_str}): {erev['n_epistasis_quads']} {{WT, A, B, AB}} epistasis quad(s); "
                     f"observed {erev['n_observed_variants']}/{erev['n_variants']}; "
                     f"target-stage paired {erev['n_target_observed_variants']}/{erev['n_variants']} ({erev['target_endpoint_status']}). "
-                    f"Model predictions and experimental measurements are strictly separated by source_type."
+                    f"Model predictions and experimental measurements are strictly separated by source_type.{legacy_note_en}"
                 )
 
     body = {
@@ -521,6 +538,8 @@ def render_markdown(summary: Mapping[str, Any], *, zh: bool = True) -> str:
         for erev in epistasis_reviews:
             cond_txt = ", ".join(f"{k}={v}" for k, v in (erev.get("conditions") or {}).items()) or "—"
             art = erev["artifact_ref"]
+            ver = erev.get("capability_version") or "enzyme-epistasis-review@1"
+            art_disp = f"`{art}` (`{ver}`)"
             for q in erev.get("quads") or ():
                 obj_txt = "/".join(str(o) for o in (q.get("objects") or ()))
                 for mp in q.get("model_predictions") or ():
@@ -529,16 +548,19 @@ def render_markdown(summary: Mapping[str, Any], *, zh: bool = True) -> str:
                     lines.append(
                         f"| {obj_txt} | {'模型预测' if zh else 'Model prediction'} | "
                         f"{mp.get('method')} · {mp.get('metric')} | {mp.get('epsilon')} | "
-                        f"{mp.get('scale') or '—'} | {cond_txt} | {op_txt} | `{art}` |"
+                        f"{mp.get('scale') or '—'} | {cond_txt} | {op_txt} | {art_disp} |"
                     )
                 for em in q.get("experimental_measurements") or ():
                     ops = em.get("operands") or {}
                     op_txt = "/".join(f"{k}={ops[k]}" for k in ("wt", "a", "b", "ab") if k in ops) or "—"
                     ec = ", ".join(p for p in (f"stage={em.get('stage')}" if em.get("stage") else "", f"cond={em.get('condition_key')}" if em.get("condition_key") else "", cond_txt) if p and p != "—") or "—"
+                    scale_disp = em.get("scale") or "—"
+                    if em.get("unit_verified") is False:
+                        scale_disp += " [未经单位复核]" if zh else " [units unverified]"
                     lines.append(
                         f"| {obj_txt} | {'实验测定' if zh else 'Experimental measurement'} | "
                         f"{em.get('metric')} | {em.get('epsilon')} | "
-                        f"{em.get('scale') or '—'} | {ec} | {op_txt} | `{art}` |"
+                        f"{scale_disp} | {ec} | {op_txt} | {art_disp} |"
                     )
         lines.append("")
 

@@ -1114,7 +1114,9 @@ def _require_close_context(conn, run_id, task, root, turn_id, decision):
         raise StaleRevision("A completed module report needs a fresh Lead decision before closure",
                             details={"reason": "unseen_module_report", "module_instance_id": urow["module_instance_id"],
                                      "brief_cursor": task["event_cursor"]})
-    # Substantive counterevidence flagged by a native subagent (or module seat) must reach the deciding Lead before closure.
+    # Substantive counterevidence flagged by a native subagent (or module seat) must actually enter the deciding
+    # Lead's model input before closure (citing an original raw table ref does NOT prove seeing the correction).
+    from . import v62_reports
     cited_ev = set(decision.get("evidence_refs") or ())
     for frow in conn.execute(
         "SELECT event_id, subject_id, payload_json FROM events "
@@ -1126,18 +1128,26 @@ def _require_close_context(conn, run_id, task, root, turn_id, decision):
             continue
         fref = fp.get("flag_ref") or frow["subject_id"]
         fsrefs = [r for r in (fp.get("source_refs") or ()) if isinstance(r, str) and r]
-        same_turn_own = (
-            root is not None
-            and fp.get("parent_thread_id") == root["thread_id"]
-            and fp.get("parent_turn_id") == turn_id
-        )
-        if same_turn_own and ((fref and fref in cited_ev) or any(r in cited_ev for r in fsrefs)):
+        if v62_reports.counterevidence_entered_model_input(
+            conn,
+            run_id,
+            event_id=frow["event_id"],
+            flag_ref=fref,
+            parent_thread_id=fp.get("parent_thread_id"),
+            parent_turn_id=fp.get("parent_turn_id"),
+            thread_id=root["thread_id"] if root is not None else None,
+            turn_id=turn_id,
+            task_cursor=task["event_cursor"],
+            cited_refs=cited_ev,
+        ):
             continue
         raise StaleRevision(
             "Substantive counterevidence was flagged after this Lead brief; inspect substantive_counterevidence before closing",
             details={
                 "reason": "unseen_counterevidence",
                 "flag_ref": fref,
+                "fingerprint": fp.get("fingerprint"),
+                "version": int(frow["event_id"]),
                 "source_refs": fsrefs,
                 "brief_cursor": task["event_cursor"],
             },

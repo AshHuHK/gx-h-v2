@@ -153,6 +153,15 @@
       "default_when_flag_off": true,
       "verification_summary": "macrocycle-target-prep@5 (org.gx.macrocycle-target-prep@1.2.2) preserves PDB insertion codes (e.g., 52 vs 52A) end-to-end in target-spec.json explicit_map, hotspot_residues, forbidden_residues, prepared-target.cif, and residue-crosswalk.json without flattening insertion codes to duplicate integers or collapsing insertion-code chains onto scalar offsets; auto-selected for bare new runs even under default flags when @5 is authorized and available, while explicit @4 pins and historical replays preserve @4 verbatim.",
       "historical_bindings_preserved": true
+    },
+    "enzyme-epistasis-review": {
+      "candidate_newer_version": "enzyme-epistasis-review@2",
+      "verified_default_version": "enzyme-epistasis-review@2",
+      "legacy_verified_version": "enzyme-epistasis-review@1",
+      "compatibility_confirmed": true,
+      "default_when_flag_off": true,
+      "verification_summary": "enzyme-epistasis-review@2 (org.gx.enzyme-epistasis@1.1.0) normalizes convertible experimental units (e.g., s^-1 vs min^-1) before computing {WT, A, B, AB} epistasis epsilon and beats_best_single, refuses silent mixing of incompatible units, and aggregates all target-stage experimental condition groups order-invariantly; @1 remains 0-byte immutable for explicit pins and read-only historical replay.",
+      "historical_bindings_preserved": true
     }
   }
 }

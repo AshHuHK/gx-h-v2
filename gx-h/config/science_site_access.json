@@ -348,6 +348,9 @@
     ],
     "org.gx.eval-enzyme-holo@1.0.0": [
       "eval-enzyme-holo@1"
+    ],
+    "org.gx.enzyme-epistasis@1.1.0": [
+      "enzyme-epistasis-review@2"
     ]
   },
   "trehalase_design": {

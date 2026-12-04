@@ -635,7 +635,7 @@ def _operator_evidence(conn, rid, row):
 
 
 def _own_committed_run_counterevidence(conn, rid, row, payload):
-    """Skip redundant self-wake when a Run Lead turn's own native child flagged counterevidence before that turn committed."""
+    """Skip redundant self-wake ONLY when the counterevidence actually entered the committed Run Lead turn's model input."""
     if row["kind"] != "v62.counterevidence.flagged":
         return False
     if payload.get("parent_scope") != "run":
@@ -645,8 +645,10 @@ def _own_committed_run_counterevidence(conn, rid, row, payload):
     if not p_thread or not p_turn:
         return False
     dec = conn.execute(
-        "SELECT d.receipt_json FROM v6_decisions d "
+        "SELECT d.request_json, d.receipt_json, c.event_cursor "
+        "FROM v6_decisions d "
         "JOIN v6_decision_tasks t USING(task_id) "
+        "JOIN research_contexts c ON c.context_ref=d.context_ref "
         "WHERE d.run_id=? AND t.scope='run' AND d.thread_id=? AND d.turn_id=? "
         "ORDER BY d.rowid DESC LIMIT 1",
         (rid, p_thread, p_turn),
@@ -654,7 +656,24 @@ def _own_committed_run_counterevidence(conn, rid, row, payload):
     if dec is None:
         return False
     dec_ev = json.loads(dec["receipt_json"] or "{}").get("event_id")
-    return isinstance(dec_ev, int) and int(row["event_id"]) < dec_ev
+    if not (isinstance(dec_ev, int) and int(row["event_id"]) < dec_ev):
+        return False
+    from . import v62_reports
+    req = json.loads(dec["request_json"] or "{}")
+    cited_ev = (req.get("decision") or {}).get("evidence_refs") or ()
+    fref = payload.get("flag_ref") or row["subject_id"]
+    return v62_reports.counterevidence_entered_model_input(
+        conn,
+        rid,
+        event_id=row["event_id"],
+        flag_ref=fref,
+        parent_thread_id=p_thread,
+        parent_turn_id=p_turn,
+        thread_id=p_thread,
+        turn_id=p_turn,
+        task_cursor=dec["event_cursor"],
+        cited_refs=cited_ev,
+    )
 
 
 def _run_wakes(conn, rid, prior, events):
@@ -858,7 +877,7 @@ def _brief(conn, run, goal, head, events, cursor, prior):
     ]
     from . import v62_catalog, v62_lead
     research = data["inputs"].get("research_catalog")
-    module_branches = v62_lead.branch_ids(conn, rid) if research else set()
+    module_branches = v62_lead.branch_ids(conn, rid)
     recipe_decisions = []
     for node in nodes:
         spec = json.loads(node.pop("spec_json"))
@@ -1142,7 +1161,12 @@ def _brief(conn, run, goal, head, events, cursor, prior):
                 brief["evidence_refs"] = list(dict.fromkeys([*brief["evidence_refs"], *ce_refs]))
         if prior is not None:
             cc = module_hierarchy.reconstruct_continuity_context(
-                conn, rid, "run", goal_version=goal["goal_version"], through_cursor=cursor
+                conn,
+                rid,
+                "run",
+                goal_version=goal["goal_version"],
+                through_cursor=cursor,
+                excluded_branch_ids=module_branches,
             )
             if cc.get("prior_decisions") or cc.get("newly_arrived_answers") or cc.get("open_questions_to_verify"):
                 brief["continuity_context"] = cc

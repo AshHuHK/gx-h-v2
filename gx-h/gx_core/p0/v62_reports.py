@@ -1468,14 +1468,18 @@ def flag_counterevidence(
     summary = args.get("summary")
     source_refs = args.get("source_refs")
     affected_object = args.get("affected_object")
+    operation_key = args.get("operation_key")
     if not isinstance(summary, str) or not summary.strip():
         raise SchemaInvalid("summary must be a nonempty string")
     if not _strings(source_refs) or not source_refs:
         raise SchemaInvalid("source_refs must be a nonempty list of artifact references")
     if affected_object is not None and (not isinstance(affected_object, str) or not affected_object.strip()):
         raise SchemaInvalid("affected_object must be a nonempty string when provided")
+    if operation_key is not None and (not isinstance(operation_key, str) or not operation_key.strip()):
+        raise SchemaInvalid("operation_key must be a nonempty string when provided")
     summary = summary.strip()
     affected_object = affected_object.strip() if isinstance(affected_object, str) else None
+    operation_key = operation_key.strip() if isinstance(operation_key, str) else None
     unique_refs = list(dict.fromkeys(r.strip() for r in source_refs))
 
     assets = ArtifactService(conn)
@@ -1509,6 +1513,40 @@ def flag_counterevidence(
     norm_obj = (affected_object or "").strip().lower()
     fingerprint = ids.sha256_of_obj([sorted(source_shas.values()), norm_obj, norm_summary])
 
+    # Idempotent reuse: the same assistant retrying the same business finding (same operation_key or
+    # same content fingerprint under a different transport call_id) reuses the original artifact & event
+    # rather than publishing duplicates or inflating independent_source_count.
+    existing_rows = conn.execute(
+        "SELECT event_id, subject_id, payload_json FROM events "
+        "WHERE run_id=? AND kind=? AND actor=? ORDER BY event_id",
+        (run_id, module_hierarchy.EVENT_COUNTEREVIDENCE_FLAGGED, actor_thread_id),
+    ).fetchall()
+    for erow in existing_rows:
+        ep = json.loads(erow["payload_json"] or "{}")
+        if ep.get("goal_version") not in (None, goal_version) or ep.get("parent_scope") != parent_scope:
+            continue
+        same_op = bool(operation_key and ep.get("operation_key") == operation_key)
+        same_fp = ep.get("fingerprint") == fingerprint
+        if same_op and not same_fp:
+            raise IdempotencyConflict(
+                "operation_key was already used for a different counterevidence finding by this assistant"
+            )
+        if same_op or same_fp:
+            existing_ref = ep.get("flag_ref") or erow["subject_id"]
+            return {
+                "flagged": True,
+                "reused": True,
+                "flag_ref": existing_ref,
+                "event_id": int(erow["event_id"]),
+                "fingerprint": ep.get("fingerprint") or fingerprint,
+                "summary": ep.get("summary") or summary,
+                "source_refs": list(ep.get("source_refs") or unique_refs),
+                **({"affected_object": ep["affected_object"]} if ep.get("affected_object") else {}),
+                **({"operation_key": ep["operation_key"]} if ep.get("operation_key") else {}),
+                "target_scopes": list(ep.get("target_scopes") or target_scopes),
+                "direct_to_lead": True,
+            }
+
     doc = {
         "schema": "gx.counterevidence_flag/1",
         "run_id": run_id,
@@ -1518,6 +1556,7 @@ def flag_counterevidence(
         "source_refs": unique_refs,
         "source_shas": source_shas,
         **({"affected_object": affected_object} if affected_object else {}),
+        **({"operation_key": operation_key} if operation_key else {}),
         "origin_kind": actor_kind,
         "actor_thread_id": actor_thread_id,
         "parent_thread_id": parent_root["thread_id"],
@@ -1565,6 +1604,79 @@ def flag_counterevidence(
     }
 
 
+def counterevidence_entered_model_input(
+    conn,
+    run_id,
+    *,
+    event_id,
+    flag_ref,
+    parent_thread_id,
+    parent_turn_id,
+    thread_id,
+    turn_id,
+    task_cursor,
+    cited_refs=(),
+):
+    """Confirm whether a counterevidence correction actually entered the deciding Lead's model input.
+
+    Proven delivery paths (never satisfied by merely citing an original raw source ref):
+    1. Event was included in this turn's acknowledged frozen brief (`event_id <= task_cursor`),
+       which embeds `brief['substantive_counterevidence']` verbatim.
+    2. Deciding Lead explicitly read `flag_ref` via `gx_read_artifact` on `(thread_id, turn_id)`
+       and received a non-error JSON body in its tool output.
+    3. On the same parent turn (`parent_thread_id == thread_id and parent_turn_id == turn_id`),
+       deciding Lead explicitly cited the newly minted unguessable `flag_ref` itself.
+    """
+    if event_id is not None and task_cursor is not None and int(event_id) <= int(task_cursor):
+        return True
+    if not flag_ref:
+        return False
+    same_turn_own = bool(
+        thread_id
+        and turn_id
+        and parent_thread_id == thread_id
+        and parent_turn_id == turn_id
+    )
+    if same_turn_own and flag_ref in set(cited_refs or ()):
+        return True
+    if thread_id and turn_id:
+        try:
+            read_rows = conn.execute(
+                """SELECT c.result_json
+                   FROM p0_v6_native_calls n
+                   JOIN p0_root_calls c USING(thread_id, turn_id, call_id)
+                   WHERE n.thread_id=? AND n.turn_id=?
+                     AND json_extract(n.request_json, '$.tool')='gx_read_artifact'
+                     AND json_extract(n.request_json, '$.arguments.ref')=?""",
+                (thread_id, turn_id, flag_ref),
+            ).fetchall()
+        except Exception:
+            read_rows = ()
+        for rrow in read_rows:
+            try:
+                body = json.loads(rrow["result_json"]) if rrow["result_json"] else None
+            except Exception:
+                body = None
+            if isinstance(body, dict) and not body.get("error") and not body.get("decision_refusal"):
+                return True
+        try:
+            has_facts = conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='p0_report_handoff_facts'"
+            ).fetchone()
+            if has_facts:
+                fact_row = conn.execute(
+                    "SELECT 1 FROM p0_report_handoff_facts "
+                    "WHERE run_id=? AND fact_kind='explicit_body_read' AND actor_kind IN ('lead','module') "
+                    "AND thread_id=? AND turn_id=? AND artifact_ref=? LIMIT 1",
+                    (run_id, thread_id, turn_id, flag_ref),
+                ).fetchone()
+                if fact_row is not None:
+                    return True
+        except Exception:
+            pass
+    return False
+
+
 def flagged_counterevidence_refs(conn, run_id, *, scope=None, goal_version=None, through_cursor=None):
     """Return artifact refs of flagged counterevidence events visible to `scope`."""
     from . import module_hierarchy
@@ -1605,6 +1717,11 @@ def substantive_counterevidence(conn, run_id, *, scope="run", goal_version=None,
     order = []
 
     def _add_item(dedup_key, *, summary, source_refs, affected_object, origin_kind, source_entry, event_id):
+        def _source_identity(entry):
+            if entry.get("actor_id"):
+                return (entry.get("origin_kind"), entry.get("actor_id"))
+            return (entry.get("origin_kind"), entry.get("flag_ref"), entry.get("report_ref"))
+
         if dedup_key not in merged:
             merged[dedup_key] = {
                 "summary": summary,
@@ -1614,6 +1731,8 @@ def substantive_counterevidence(conn, run_id, *, scope="run", goal_version=None,
                 "independent_sources": [source_entry],
                 "independent_source_count": 1,
                 "latest_event_id": int(event_id or 0),
+                "version": int(event_id or 0),
+                "fingerprint": dedup_key,
                 **({"flag_ref": source_entry["flag_ref"]} if source_entry.get("flag_ref") else {}),
                 **({"report_ref": source_entry["report_ref"]} if source_entry.get("report_ref") else {}),
             }
@@ -1623,21 +1742,14 @@ def substantive_counterevidence(conn, run_id, *, scope="run", goal_version=None,
             bucket["source_refs"] = list(dict.fromkeys([*bucket["source_refs"], *source_refs]))
             if affected_object and not bucket.get("affected_object"):
                 bucket["affected_object"] = affected_object
-            existing_ids = {
-                (s.get("origin_kind"), s.get("actor_id"), s.get("flag_ref"), s.get("report_ref"))
-                for s in bucket["independent_sources"]
-            }
-            sig = (
-                source_entry.get("origin_kind"),
-                source_entry.get("actor_id"),
-                source_entry.get("flag_ref"),
-                source_entry.get("report_ref"),
-            )
+            existing_ids = {_source_identity(s) for s in bucket["independent_sources"]}
+            sig = _source_identity(source_entry)
             if sig not in existing_ids:
                 bucket["independent_sources"].append(source_entry)
                 bucket["independent_source_count"] = len(bucket["independent_sources"])
             if int(event_id or 0) > bucket["latest_event_id"]:
                 bucket["latest_event_id"] = int(event_id or 0)
+                bucket["version"] = int(event_id or 0)
 
     # 1. Native-assistant / Lead lightweight counterevidence flags (`v62.counterevidence.flagged`)
     params = [run_id, module_hierarchy.EVENT_COUNTEREVIDENCE_FLAGGED]

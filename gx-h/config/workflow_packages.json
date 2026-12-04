@@ -489,6 +489,10 @@
       "sha256": "fad2863c704b8c652bd051db3f836a1ab37baf55b707220e36484775286de3f9"
     },
     {
+      "path": "org.gx.enzyme-epistasis/1.1.0",
+      "sha256": "d65102a1a17af3bc6d25a12d34ccd013e87925c9a13a8ad5b08819168b09fb70"
+    },
+    {
       "path": "org.gx.enzyme-atlas/1.0.0",
       "sha256": "4d23ac7c79032475747cdcdc8f3029f53f4bbda616a9307214874947ae066697"
     },
@@ -944,6 +948,9 @@
       ],
       "org.gx.eval-enzyme-holo@1.0.0": [
         "eval-enzyme-holo@1"
+      ],
+      "org.gx.enzyme-epistasis@1.1.0": [
+        "enzyme-epistasis-review@2"
       ]
     },
     "trehalase_design": {

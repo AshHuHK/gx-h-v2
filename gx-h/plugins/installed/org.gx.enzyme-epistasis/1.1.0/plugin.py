@@ -1,0 +1,58 @@
+"""Register single-capability upgraded enzyme-epistasis-review@2 (preserving @1 models untouched)."""
+from __future__ import annotations
+
+METHODS = {
+    "enzyme-epistasis-review@2": "methods/enzyme-epistasis-review.json",
+}
+
+ROLE_MAP = {
+    "enzyme-epistasis-review@2": (
+        "panel",
+        "activity_a",
+        "activity_b",
+        "temperature_model",
+        "coupled_stability",
+        "measurements",
+        "single_site_a",
+        "single_site_b",
+    ),
+}
+
+REVIEW_REQUIRED = ("panel", "activity_a", "activity_b", "temperature_model", "coupled_stability", "measurements")
+
+
+def roles(capability):
+    if capability not in ROLE_MAP:
+        raise ValueError(f"Unknown capability {capability!r}")
+    return ROLE_MAP[capability]
+
+
+def validate(ctx, capability, inputs, parameters, *, producers):
+    if capability not in ROLE_MAP:
+        raise ValueError(f"Unknown capability {capability!r}")
+    expected = ROLE_MAP[capability]
+    if parameters:
+        raise ValueError("enzyme-epistasis-review@2 expects empty parameters.")
+    if not (len(REVIEW_REQUIRED) <= len(inputs) <= len(expected)):
+        raise ValueError(
+            f"Supply 6 to 8 inputs in order {expected} (last two single_site_a, single_site_b are optional)."
+        )
+    if len(set(inputs)) != len(inputs):
+        raise ValueError("Supply distinct input artifacts to enzyme-epistasis-review@2.")
+
+
+def bind(ctx, capability, refs, parameters):
+    validate(ctx, capability, refs, parameters, producers={})
+    expected = ROLE_MAP[capability]
+    m_ref = refs[5]
+    bound = dict(zip(expected, refs))
+    for opt in ("single_site_a", "single_site_b"):
+        if opt not in bound:
+            bound[opt] = m_ref
+    return bound, {}
+
+
+def register(ctx):
+    for method, manifest_path in METHODS.items():
+        ctx.capabilities.add_manifest(manifest_path)
+        ctx.goal_methods.register(method, validate=validate, bind=bind)

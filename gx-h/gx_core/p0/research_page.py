@@ -280,6 +280,26 @@ def _format_conditions(conditions):
 def _format_operands(operands):
     if not isinstance(operands, dict) or not operands:
         return ""
+    items = operands.get("items")
+    if isinstance(items, list) and items:
+        def _fmt_item(it):
+            parts = []
+            if it.get("object"):
+                parts.append(str(it["object"]))
+            cond_s = _format_conditions(it.get("conditions"))
+            if cond_s:
+                parts.append(f"({cond_s})")
+            val_s = str(it.get("value"))
+            if it.get("unit") and str(it["unit"]) != "1":
+                val_s = f"{val_s} {it['unit']}"
+            head = " ".join(parts)
+            return f"{head}={val_s}" if head else val_s
+        op = operands.get("op")
+        if op == "difference/1" and len(items) == 2:
+            return f"{_fmt_item(items[0])} − {_fmt_item(items[1])}"
+        if op == "ratio/1" and len(items) == 2:
+            return f"{_fmt_item(items[0])} / {_fmt_item(items[1])}"
+        return "; ".join(f"{it.get('role', '')}:{_fmt_item(it)}" for it in items)
     if "numerator" in operands and "denominator" in operands:
         return f"{operands['numerator']}/{operands['denominator']}"
     if "left" in operands and "right" in operands:
@@ -292,10 +312,42 @@ def _format_operands(operands):
     return ""
 
 
+def _has_experimental_provenance(result):
+    """Strictly check structured experimental provenance without keyword scanning of free analysis text."""
+    for r in result.get("formal_readings") or ():
+        if isinstance(r, dict) and r.get("source_type") == "experimental_measurement":
+            return True
+    enz = result.get("enzyme_formal_summary")
+    if isinstance(enz, dict):
+        for rev in enz.get("reviews") or ():
+            if isinstance(rev, dict) and (
+                int(rev.get("n_observed_variants") or 0) > 0
+                or int(rev.get("n_target_observed_variants") or 0) > 0
+            ):
+                return True
+        for erev in enz.get("epistasis_reviews") or ():
+            if isinstance(erev, dict):
+                if int(erev.get("n_target_observed_variants") or 0) > 0:
+                    return True
+                for q in erev.get("quads") or ():
+                    if isinstance(q, dict) and (q.get("experimental_measurements") or ()):
+                        return True
+    ev_table = result.get("evidence_table")
+    if isinstance(ev_table, dict):
+        for row in ev_table.get("rows") or ():
+            if (
+                isinstance(row, dict)
+                and row.get("dimension") == "experimental_binding_kd"
+                and row.get("status") not in (None, "UNASSESSED")
+            ):
+                return True
+    return False
+
+
 def _formal_readings_table(readings, zh):
     if not readings:
         return []
-    has_obj = any(r.get("object") for r in readings)
+    has_obj = any(r.get("object") or r.get("objects") for r in readings)
     has_source_type = any(r.get("source_type") for r in readings)
     has_scale = any(_format_scale(r.get("scale")) for r in readings)
     has_cond = any(_format_conditions(r.get("conditions")) for r in readings)
@@ -324,7 +376,8 @@ def _formal_readings_table(readings, zh):
     for r in readings:
         cells = []
         if has_obj:
-            cells.append(_cell(r.get("object") or "—"))
+            obj_disp = r.get("object") or (" / ".join(str(x) for x in (r.get("objects") or ())) or "—")
+            cells.append(_cell(obj_disp))
         metric = _cell(r.get("metric_id") or "metric")
         val = r.get("display") if r.get("display") is not None else r.get("value")
         unit = r.get("unit") or ""
@@ -393,9 +446,31 @@ def page(result):
     if isinstance(enzyme_summary, dict) and not (isinstance(gp, dict) and gp.get("grounded_from_evidence_table")):
         from . import enzyme_report_projection
         lines = [tr("# Research findings", "# 研究结论"), "", *goal_header]
-        if enzyme_summary.get("overclaim_detected"):
-            lines.extend([enzyme_summary.get("grounded_summary") or "", ""])
+        general_overclaim = bool(
+            (isinstance(gp, dict) and gp.get("overclaim_detected"))
+            or (isinstance(formal_audit, dict) and formal_audit.get("overclaim_detected"))
+        )
+        formal_exp_unbacked = bool(
+            (isinstance(gp, dict) and gp.get("experimental_confirmation_claimed"))
+            and not _has_experimental_provenance(result)
+        )
+        if enzyme_summary.get("overclaim_detected") or general_overclaim or formal_exp_unbacked:
+            summary_bits = [enzyme_summary.get("grounded_summary") or ""]
+            if isinstance(formal_audit, dict) and formal_audit.get("overclaim_detected") and formal_audit.get("formal_summary"):
+                if formal_audit["formal_summary"] not in summary_bits:
+                    summary_bits.append(formal_audit["formal_summary"])
+            if not _has_experimental_provenance(result):
+                summary_bits.append(
+                    tr(
+                        "Formal conclusion provenance check: no matching experimental measurement exists in this run; only programmatic formal facts are endorsed above.",
+                        "正式结论出处核验：本局无匹配实验测定出处，正式结论区仅背书程序化正式事实表。",
+                    )
+                )
+            grounded_text = " ".join(b.strip() for b in summary_bits if b and b.strip())
+            lines.extend([grounded_text, ""])
             lines.extend([enzyme_report_projection.render_markdown(enzyme_summary, zh=zh).rstrip("\n"), ""])
+            if formal_readings:
+                lines.extend(_formal_readings_table(formal_readings, zh))
             orig_bits = [p for p in dict.fromkeys([final["reason"].strip(), final["rationale"].strip()]) if p]
             if orig_bits:
                 lines.extend([
@@ -404,7 +479,7 @@ def page(result):
                     *orig_bits,
                     "",
                 ])
-            finding = enzyme_summary.get("grounded_summary") or ""
+            finding = grounded_text
         else:
             reason = _excerpt(final["reason"], 133 if zh else 230)
             finding = _finding(final["rationale"], 185 if zh else 350)

@@ -936,11 +936,6 @@ def _is_molecular_cohort_artifact(kind: str | None, cap_id: str | None, doc: Map
         lineage = cand.get("evaluation_lineage")
         if isinstance(lineage, Mapping) and (set(lineage.keys()) & _MOLECULAR_LINEAGE_KEYS):
             return True
-        if cand.get("chemistry"):
-            return True
-        canon = str(cand.get("canonical_entity_key") or "").strip().lower()
-        if canon.startswith(("cyclo(", "peptide:", "macrocycle:", "mol:", "smiles:")):
-            return True
         struct = cand.get("structure")
         if isinstance(struct, Mapping):
             fmt = str(struct.get("format") or "").strip().lower()
@@ -1876,14 +1871,21 @@ def build_evidence_table(
                     pose_met_by_model.setdefault(cand, set()).add(cap or "unknown")
 
     # Add explicit UNASSESSED rows for unexecuted required/independent dimensions ONLY on tasks
-    # that actually have molecular promotion candidates or frozen molecular evaluation criteria
-    # (never stamp macrocycle EC4 / wet-lab KD boilerplate onto literature surveys or non-molecular tasks!).
-    has_molecular_promotion_criteria = bool(
-        candidate_ids
-        or evaluation_records
-        or frozen.get("criteria_sha256")
+    # whose actual evaluation purpose involves molecular promotion / frozen molecular criteria
+    # (never stamp macrocycle EC4 / wet-lab KD boilerplate onto literature surveys or pure sequence-inventory runs!).
+    has_frozen_promotion_criteria = bool(
+        frozen.get("criteria_sha256")
+        or frozen.get("target_spec_sha256")
         or frozen.get("pose_rmsd_max_angstrom") is not None
         or frozen.get("max_inter_model_rmsd_angstrom") is not None
+        or frozen.get("min_iptm") is not None
+        or frozen.get("min_plddt") is not None
+        or frozen.get("min_hotspot_hits") is not None
+    )
+    has_molecular_promotion_criteria = bool(
+        has_frozen_promotion_criteria
+        or evaluation_records
+        or rows
         or ec4_executed
     )
     unassessed_dimensions: list[str] = []
@@ -2219,8 +2221,8 @@ def enforce_evidence_grounded_presentation(
     has_mol_criteria = bool(
         mol_adjs
         or facts.get("has_molecular_promotion_criteria")
-        or facts.get("total_candidates")
         or frozen_c.get("criteria_sha256")
+        or frozen_c.get("target_spec_sha256")
         or frozen_c.get("pose_rmsd_max_angstrom") is not None
         or frozen_c.get("max_inter_model_rmsd_angstrom") is not None
     )

@@ -1,4 +1,6 @@
 """Recovery after a committed dynamic tool result is dropped by the transport."""
+from contextlib import nullcontext
+from threading import Event
 import unittest
 from unittest.mock import patch
 
@@ -11,7 +13,7 @@ from tests import test_app_server_client, test_p0_wait_leases
 
 
 class TransportReceiptTests(unittest.TestCase):
-    def exercise_disconnect(self, terminal):
+    def exercise_disconnect(self, terminal, *, processing_timeout=False):
         f = test_p0_wait_leases.WaitLeases()
         self.addCleanup(f.doCleanups)
         f.setUp()
@@ -35,8 +37,17 @@ class TransportReceiptTests(unittest.TestCase):
         params = {"tool": "measurement", "arguments": {}, "threadId": f.thread,
                   "turnId": old_turn, "callId": "measurement-call"}
         pipe = test_app_server_client.MemoryTransport([{"id": 4, "method": "item/tool/call", "params": params}])
-        with app.AppServerClient(transport=pipe, on_server_request=f.roots._callback) as client:
-            with patch.object(pipe, "write_line", side_effect=app.AppServerDisconnected("reply lost")):
+        def callback(received):
+            result = f.roots._callback(received)
+            if processing_timeout:
+                Event().wait(2)  # Operation and its journal receipt already committed.
+            return result
+
+        settings = {"tool_processing_timeout": .2} if processing_timeout else {}
+        failure = (nullcontext() if processing_timeout else
+                   patch.object(pipe, "write_line", side_effect=app.AppServerDisconnected("reply lost")))
+        with app.AppServerClient(transport=pipe, on_server_request=callback, **settings) as client:
+            with failure:
                 first_driver = driver.Driver(f.db, f.directory, f.run)
                 first_driver._native, first_driver.offline = f.roots, False
                 try:
@@ -89,3 +100,7 @@ class TransportReceiptTests(unittest.TestCase):
 
     def test_dropped_reply_returns_to_owner_after_exact_turn_termination(self):
         self.exercise_disconnect(True)
+
+    @unittest.skipUnless(hasattr(__import__("signal"), "setitimer"), "POSIX GX main-thread timer")
+    def test_processing_timeout_after_commit_recovers_job_id_on_original_owner(self):
+        self.exercise_disconnect(False, processing_timeout=True)

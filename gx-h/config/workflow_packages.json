@@ -481,6 +481,10 @@
       "sha256": "2350321e279eb9c99f29f5a8146c8dfb803321f14109dd19525b7d23ec78a23a"
     },
     {
+      "path": "org.gx.eval-cards.macrocycle/1.3.0",
+      "sha256": "b99440169d69e97b04b93dab611643906184cd8f687bf4f7d1abba2f496bcc52"
+    },
+    {
       "path": "org.gx.knowledge.macrocycle-design-playbook/2.1.0",
       "sha256": "f7dcc07abf17b98b6ddb7bf178531cb21c4fde68c33ccadcc0f659c37490960b"
     },
@@ -1072,6 +1076,9 @@
       ],
       "org.gx.eval-cards.macrocycle@1.2.0": [
         "eval-protein-binder-standard@3"
+      ],
+      "org.gx.eval-cards.macrocycle@1.3.0": [
+        "eval-protein-binder-standard@4"
       ]
     }
   },

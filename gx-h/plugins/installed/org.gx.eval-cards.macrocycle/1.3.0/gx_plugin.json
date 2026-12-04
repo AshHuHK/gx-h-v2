@@ -1,0 +1,28 @@
+{
+  "id": "org.gx.eval-cards.macrocycle",
+  "version": "1.3.0",
+  "api_version": "1.0",
+  "kind": "bundle",
+  "entrypoint": "plugin:register",
+  "gx_compat": ">=3.0,<4.0",
+  "dependencies": [],
+  "labels": {
+    "gx_capability_collections": "protein_design",
+    "gx_catalog_aliases": "protein binder evaluation,蛋白结合剂评测",
+    "gx_capability_tags": "eval_card,protein_design,structure_qc",
+    "gx_science_io": "gx.candidate_cohort/4 -> gx.eval_card_verdict/4"
+  },
+  "extensions": [
+    {
+      "id": "eval-protein-binder-standard",
+      "contract": "capability",
+      "version": "2.0"
+    },
+    {
+      "id": "eval-protein-binder-standard-binding",
+      "contract": "goal_method",
+      "version": "2.0"
+    }
+  ],
+  "description": "Protein binder evaluation with evaluation-level denominators and source-bound member readings."
+}

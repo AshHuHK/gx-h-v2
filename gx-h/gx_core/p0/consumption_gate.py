@@ -90,6 +90,7 @@ VERSIONED_PORT_METADATA: dict[str, dict[str, Any]] = {
     "eval-protein-binder-standard@1": {"default_purpose": PURPOSE_GENERAL, "governed_structural": True},
     "eval-protein-binder-standard@2": {"default_purpose": PURPOSE_GENERAL, "governed_structural": True},
     "eval-protein-binder-standard@3": {"default_purpose": PURPOSE_GENERAL, "governed_structural": True},
+    "eval-protein-binder-standard@4": {"default_purpose": PURPOSE_GENERAL, "governed_structural": True},
     "apnovo-motif-scaffold@1": {"default_purpose": PURPOSE_GENERAL, "governed_structural": True},
     "apnovo-motif-scaffold@2": {"default_purpose": PURPOSE_GENERAL, "governed_structural": True},
     "apnovo-motif-scaffold@3": {"default_purpose": PURPOSE_GENERAL, "governed_structural": True},

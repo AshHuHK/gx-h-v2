@@ -6165,6 +6165,45 @@
       "provider_sha256": "2350321e279eb9c99f29f5a8146c8dfb803321f14109dd19525b7d23ec78a23a"
     },
     {
+      "views": [
+        "evaluation"
+      ],
+      "resource_form": "evaluation",
+      "implementation_mode": "deterministic_algorithm",
+      "step_purposes": [
+        "eval_card",
+        "protein_binder_gate"
+      ],
+      "taxonomy_paths": [
+        {
+          "domain": "protein_engineering",
+          "domain_zh": "蛋白工程",
+          "activity": "structure_evaluation",
+          "activity_zh": "结构评测",
+          "task": "globular_protein_binder_eval_card",
+          "task_zh": "球状蛋白结合剂评测卡"
+        }
+      ],
+      "object_tags": [
+        "protein_binder",
+        "蛋白结合剂",
+        "eval_card",
+        "评测卡"
+      ],
+      "produces": {
+        "entity_type": "eval_card_verdict"
+      },
+      "acts_on": {
+        "evaluated_entity": "linear_protein_binder_report"
+      },
+      "selection_weight": 60,
+      "selection_tier": "primary_eval_card",
+      "capability_version": "eval-protein-binder-standard@4",
+      "provider": "org.gx.eval-cards.macrocycle@1.3.0",
+      "portable_sha256": "21e10916120d1fa04f48bd4ba15d14aa9f034bd9bfbc52f2e5bba0679edc4509",
+      "provider_sha256": "b99440169d69e97b04b93dab611643906184cd8f687bf4f7d1abba2f496bcc52"
+    },
+    {
       "capability_version": "colabfold-af2-fold@2",
       "provider": "org.gx.model-colabfold@1.1.0",
       "portable_sha256": "87ee26677db11faec0d69d7a8a1c489e0bb90509c0e1cfbd6071afb2accd840a",

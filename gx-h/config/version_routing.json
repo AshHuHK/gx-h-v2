@@ -61,12 +61,14 @@
       ]
     },
     "eval-protein-binder-standard": {
-      "candidate_newer_version": "eval-protein-binder-standard@3",
-      "verified_default_version": "eval-protein-binder-standard@3",
+      "default_when_flag_off": true,
+      "candidate_newer_version": "eval-protein-binder-standard@4",
+      "verified_default_version": "eval-protein-binder-standard@4",
       "compatibility_confirmed": true,
-      "verification_summary": "eval-protein-binder-standard@2 requires core interface metrics for PASS and removes max_pae->iPAE fallback.",
+      "verification_summary": "Counts distinct reported member evaluations; preserves per-conformer readings, original locators and representative selection.",
       "historical_bindings_preserved": true,
       "verified_fallback_versions": [
+        "eval-protein-binder-standard@3",
         "eval-protein-binder-standard@2"
       ]
     },

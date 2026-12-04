@@ -62,7 +62,7 @@ KNOWN_PRESETS: dict[str, dict[str, Any]] = {
         "applicable_scope": "globular_protein_binder",
         "operator_versions": {
             "gx_struct_math": _sm.OPERATOR_VERSION if _sm else "gx_struct_math/1.0.0",
-            "eval_card": "eval-protein-binder-standard@3",
+            "eval_card": "eval-protein-binder-standard@4",
         },
     },
 }

@@ -1,0 +1,29 @@
+{
+  "id": "org.gx.macrocycle-target-prep",
+  "version": "1.2.2",
+  "api_version": "1.0",
+  "kind": "bundle",
+  "entrypoint": "plugin:register",
+  "gx_compat": ">=3.0,<4.0",
+  "dependencies": [],
+  "labels": {
+    "gx_capability_collections": "macrocycle_design",
+    "gx_capability_tags": "target_structure_preparation,residue_offset_alignment,insertion_code_preservation,structure_validation,evaluation_criteria",
+    "gx_capability_tags_zh": "靶标结构准备,残基编号对齐,插入码保留,结构验证,评估标准冻结",
+    "gx_required_governed_roles": "",
+    "gx_science_io": "structure -> gx.target_spec/2 + gx.evaluation_criteria/2 + prepared-target.cif + residue-crosswalk.json"
+  },
+  "extensions": [
+    {
+      "id": "macrocycle-target-prep",
+      "contract": "capability",
+      "version": "5.0"
+    },
+    {
+      "id": "macrocycle-target-prep-binding",
+      "contract": "goal_method",
+      "version": "5.0"
+    }
+  ],
+  "description": "Prepare any protein target structure (mmCIF or PDB) for cyclic macrocycle design (v5 / @5): extract model 1 polymer chains (ATOM and backbone-bearing HETATM including D-amino/modified residues), build exact residue-offset crosswalks while preserving PDB insertion codes (e.g., 52 vs 52A) in target-spec.json explicit_map, hotspot_residues, forbidden_residues, prepared-target.cif, and residue-crosswalk.json without flattening insertion codes into duplicate integers, enforce explicit hotspot_origin provenance without promoting auto_surface_heuristic to a site-contact hard gate, freeze pre-observation gx.evaluation_criteria/2 bound to target_spec_sha256, declare required_governed_roles=[], and publish prepared-target.cif plus gx.target_spec/2."
+}

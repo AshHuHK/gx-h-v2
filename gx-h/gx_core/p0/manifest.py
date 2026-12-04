@@ -171,6 +171,7 @@ _BUILTIN_REQUIRED_GOVERNED_ROLES = {
     "macrocycle-target-prep@2": (),
     "macrocycle-target-prep@3": (),
     "macrocycle-target-prep@4": (),
+    "macrocycle-target-prep@5": (),
     "macrocycle-boltzgen-generate@2": ("target_spec",),
     "macrocycle-boltzgen-generate@3": ("target_spec",),
     "macrocycle-boltzgen-generate@4": ("target_spec",),

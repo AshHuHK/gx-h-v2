@@ -92,6 +92,9 @@
     ]
   },
   "macrocycle_design": {
+    "org.gx.macrocycle-target-prep@1.2.2": [
+      "macrocycle-target-prep@5"
+    ],
     "org.gx.macrocycle-target-prep@1.2.1": [
       "macrocycle-target-prep@4"
     ],

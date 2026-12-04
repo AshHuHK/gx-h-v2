@@ -3520,6 +3520,44 @@
       }
     },
     {
+      "capability_version": "macrocycle-target-prep@5",
+      "provider": "org.gx.macrocycle-target-prep@1.2.2",
+      "portable_sha256": "5f1ece5a0a59116a7f53f2466683571896e7c473e6574cdcf6f42187fde702e1",
+      "provider_sha256": "f233ce6cc7479997666e666fbd3b783320bc769cdc6fa7823f0824a9d9e65197",
+      "views": [
+        "data_processing"
+      ],
+      "resource_form": "tool",
+      "implementation_mode": "deterministic_algorithm",
+      "step_purposes": [
+        "target_preparation",
+        "spec_freezing"
+      ],
+      "taxonomy_paths": [
+        {
+          "domain": "protein_engineering",
+          "domain_zh": "蛋白工程",
+          "activity": "target_preparation",
+          "activity_zh": "靶点准备",
+          "task": "macrocycle_target_spec_freezing",
+          "task_zh": "环肽靶点规格与评判标准冻结"
+        }
+      ],
+      "object_tags": [
+        "cyclic_peptide",
+        "macrocycle",
+        "环肽",
+        "enzyme",
+        "酶"
+      ],
+      "produces": {
+        "entity_type": "frozen_target_spec_and_criteria"
+      },
+      "acts_on": {
+        "fixed_receptor": true
+      }
+    },
+    {
       "capability_version": "macrocycle-target-prep@4",
       "provider": "org.gx.macrocycle-target-prep@1.2.1",
       "portable_sha256": "76998b4b75be2874a57ba65add41446c1889fb08db95ef2b282711bfd3bc984e",

@@ -241,6 +241,10 @@
       "sha256": "42c62e6b0e16d3d7e4aba96cd9b004b7d99a0a480f44845216635af6464a2bef"
     },
     {
+      "path": "org.gx.macrocycle-target-prep/1.2.2",
+      "sha256": "f233ce6cc7479997666e666fbd3b783320bc769cdc6fa7823f0824a9d9e65197"
+    },
+    {
       "path": "org.gx.knowledge.macrocycle-design-playbook/1.2.1",
       "sha256": "81af818f0c82d44bb01151a1aa60ed6c29a5df789c1ed849ca0e91fa357f32aa"
     },
@@ -660,6 +664,9 @@
       ]
     },
     "macrocycle_design": {
+      "org.gx.macrocycle-target-prep@1.2.2": [
+        "macrocycle-target-prep@5"
+      ],
       "org.gx.macrocycle-target-prep@1.2.1": [
         "macrocycle-target-prep@4"
       ],

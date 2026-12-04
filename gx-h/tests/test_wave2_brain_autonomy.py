@@ -607,11 +607,13 @@ class Wave25BrainAutonomyTests(unittest.TestCase):
         resolved, choices, reason = atomic_select.resolve_capability_ref("rfd4-macrocycle-design", scope_info)
         self.assertEqual((resolved, choices, reason), ("rfd4-macrocycle-design@1", [], None))
 
-        # 2) Co-equal multiple versions return choices list instead of guessing
-        resolved2, choices2, reason2 = atomic_select.resolve_capability_ref("macrocycle-target-prep", scope_info)
+        # 2) Verified default-routed family binds directly to @5 while co-equal unrouted families return choices list
+        resolved_tp, choices_tp, reason_tp = atomic_select.resolve_capability_ref("macrocycle-target-prep", scope_info)
+        self.assertEqual((resolved_tp, choices_tp, reason_tp), ("macrocycle-target-prep@5", [], None))
+        resolved2, choices2, reason2 = atomic_select.resolve_capability_ref("macrocycle-boltzgen-generate", scope_info)
         self.assertIsNone(resolved2)
         self.assertEqual(reason2, "selection_required")
-        self.assertTrue({"macrocycle-target-prep@2", "macrocycle-target-prep@3", "macrocycle-target-prep@4"}.issubset(set(choices2)))
+        self.assertTrue({"macrocycle-boltzgen-generate@2", "macrocycle-boltzgen-generate@3", "macrocycle-boltzgen-generate@4"}.issubset(set(choices2)))
 
         # 3) Rollback atomicity: invalid op alongside an unselected method leaves method NOT enabled
         m = _open_adhoc_module(study, "rollback-seat", inputs=study.materials)

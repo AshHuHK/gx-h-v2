@@ -1,14 +1,18 @@
 """Track 1 Item 7A tests: shared residue_resolver.py (chains, schemes, ins_codes, explicit_map, uniprot/imgt, runtime/closeout parity)."""
 
 import json
+import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
 
+from gx_core import config as gx_config
 from gx_core.artifacts import ArtifactService
 from gx_core.native_release import native_state
-from gx_core.p0 import evidence_audit_closeout, manifest, sci_verification, upgrade_flags
+from gx_core.p0 import evidence_audit_closeout, handoff_adapters, manifest, sci_verification, upgrade_flags, version_routing
 from gx_core.persistence import records, store
+from gx_core.plugins.catalog import digest_files, read_package
 from gx_libs import gx_struct_math as sm
 
 
@@ -528,6 +532,220 @@ class Track1ResidueResolverTests(unittest.TestCase):
                 self.assertEqual(rt_ch["hotspot_verdict"], "UNASSESSED")
                 self.assertEqual(cl_audit["hotspot_verdict"], "UNASSESSED")
                 self.assertEqual(hs_row["status"], "UNASSESSED")
+
+    def test_05_real_target_prep_v5_preserves_insertion_codes_without_reference_structure(self):
+        """Track 1.1 Item 6: run REAL macrocycle-target-prep@5 subprocess and feed its untouched
+        target-spec.json straight into residue_resolver/check_clashes_and_hotspots with reference_structure=None.
+        """
+        plugins_root = gx_config.HARNESS_ROOT / "plugins" / "installed"
+        v4_dir = plugins_root / "org.gx.macrocycle-target-prep" / "1.2.1"
+        v5_dir = plugins_root / "org.gx.macrocycle-target-prep" / "1.2.2"
+        v4_script = v4_dir / "job-scripts" / "target_prep.py"
+        v5_script = v5_dir / "job-scripts" / "target_prep.py"
+
+        # Baseline 1.2.1 (@4) MUST remain 0-byte immutable!
+        self.assertEqual(
+            digest_files(read_package(v4_dir)),
+            "42c62e6b0e16d3d7e4aba96cd9b004b7d99a0a480f44845216635af6464a2bef",
+        )
+        self.assertTrue(v5_script.is_file())
+
+        with tempfile.TemporaryDirectory(prefix="gx-t11-prep5-") as td:
+            work = Path(td)
+            in_pdb = work / "receptor_ins.pdb"
+            in_pdb.write_text(_build_multichain_ins_pdb(), encoding="utf-8")
+
+            # 1) Run REAL macrocycle-target-prep@5 subprocess (with hotspots A:1, A:52, A:52A + UniProt sequence)
+            out_v5 = work / "out_v5"
+            proc_v5 = subprocess.run(
+                [
+                    sys.executable, "-I", "-B", str(v5_script),
+                    "--structure", str(in_pdb),
+                    "--target-id", "INS_CODE_TARGET",
+                    "--target-chains", "A",
+                    "--hotspots", "A:1:LYS,A:52:TYR,A:52A:SER",
+                    "--forbidden-residues", "",
+                    "--forbidden-clearance-angstrom", "4.0",
+                    "--chemistry", "head_to_tail_amide",
+                    "--length-min", "8",
+                    "--length-max", "14",
+                    "--excluded-amino-acids", "C",
+                    "--target-sequence", "GGGMAKLYSVPPP",
+                    "--numbering-scheme", "author",
+                    "--hotspot-origin", "pi_specified",
+                    "--require-site-contact", "true",
+                    "--min-hotspot-hits", "3",
+                    "--out", str(out_v5),
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(proc_v5.returncode, 0, f"target_prep@5 failed: {proc_v5.stderr}")
+
+            # Read REAL untouched target-spec.json & residue-crosswalk.json (NO hand edits!)
+            real_target_spec = json.loads((out_v5 / "target-spec.json").read_text(encoding="utf-8"))
+            real_crosswalk = json.loads((out_v5 / "residue-crosswalk.json").read_text(encoding="utf-8"))
+
+            lbl_entries = [
+                n for n in real_target_spec["numbering"]
+                if n.get("chain") == "A" and n.get("from_scheme") == "label" and n.get("to_scheme") == "author"
+            ]
+            self.assertEqual(len(lbl_entries), 1, real_target_spec["numbering"])
+            lbl_entry = lbl_entries[0]
+            self.assertNotIn("offset", lbl_entry)
+            self.assertEqual(
+                lbl_entry["explicit_map"],
+                [
+                    {"from": 1, "to": -1},
+                    {"from": 2, "to": 0},
+                    {"from": 3, "to": 1},
+                    {"from": 4, "to": 2},
+                    {"from": 5, "to": 52},
+                    {"from": 6, "to": "52A"},
+                    {"from": 7, "to": 53},
+                ],
+            )
+            # UniProt crosswalk also preserves insertion code "52A"
+            uni_entries = [
+                n for n in real_target_spec["numbering"]
+                if n.get("chain") == "A" and n.get("from_scheme") == "uniprot" and n.get("to_scheme") == "author"
+            ]
+            self.assertEqual(len(uni_entries), 1)
+            self.assertNotIn("offset", uni_entries[0])
+            self.assertIn({"from": 8, "to": 52}, uni_entries[0]["explicit_map"])
+            self.assertIn({"from": 9, "to": "52A"}, uni_entries[0]["explicit_map"])
+
+            # Crosswalk preserves insertion_code_count and per-hotspot ins_code
+            self.assertEqual(real_crosswalk["chains"]["A"]["insertion_code_count"], 1)
+            self.assertEqual(
+                [(h["auth_seq_id"], h["ins_code"]) for h in real_crosswalk["hotspots_resolved"]],
+                [(1, ""), (52, ""), (52, "A")],
+            )
+
+            # 2) Draft 2020-12 schema validation via handoff_adapters passes WITHOUT mutating raw target-spec.json
+            adapted_view, adapter_meta = handoff_adapters.adapt_output_document_for_validation(
+                "macrocycle-target-prep@5", "target-spec.json", real_target_spec
+            )
+            self.assertIsNotNone(adapter_meta)
+            self.assertTrue(adapter_meta["applied"])
+            self.assertTrue(adapter_meta["raw_bytes_preserved"])
+            self.assertIn("52A", adapter_meta["preserved_insertion_tokens"])
+            val_res = sci_verification.validate_science_io_document(adapted_view)
+            self.assertTrue(val_res["valid"], val_res)
+            # Raw real_target_spec still has "52A" untouched!
+            self.assertEqual(lbl_entry["explicit_map"][5]["to"], "52A")
+
+            # 3) Feed REAL target-spec.json DIRECTLY into residue_resolver / check_clashes_and_hotspots
+            #    against a renumbered 1..7 predicted mmCIF WITH reference_structure=None!
+            pred = sm.parse_structure_text(_build_renumbered_1_to_n_cif(), source_path="pred.cif")
+            rep = sm.check_clashes_and_hotspots(
+                pred,
+                ligand_chain_id="C",
+                receptor_chain_id="A",
+                hotspots=real_target_spec["hotspot_residues"],
+                min_hotspot_hits=3,
+                target_spec=real_target_spec,
+                reference_structure=None,
+            )
+            self.assertEqual(rep["effective_hotspot_hits"], 3, rep)
+            self.assertEqual(rep["raw_hotspot_hits"], 3, rep)
+            self.assertEqual(rep["unresolved_hotspot_count"], 0, rep)
+            self.assertEqual(rep["hotspot_verdict"], "MET", rep)
+            resolved_rows = [
+                (d["declared_number"], d["declared_ins_code"] or "", d["resolved_auth_seq_id"], d["comp_id"])
+                for d in rep["hotspot_details"]
+            ]
+            self.assertEqual(
+                resolved_rows,
+                [
+                    (1, "", 3, "LYS"),
+                    (52, "", 5, "TYR"),
+                    (52, "A", 6, "SER"),
+                ],
+            )
+
+            # 4) Historical contrast: untouched @4 flattens 52A -> 52 in explicit_map
+            out_v4 = work / "out_v4"
+            proc_v4 = subprocess.run(
+                [
+                    sys.executable, "-I", "-B", str(v4_script),
+                    "--structure", str(in_pdb),
+                    "--target-id", "INS_CODE_TARGET",
+                    "--target-chains", "A",
+                    "--hotspots", "A:1:LYS,A:52:TYR,A:52A:SER",
+                    "--forbidden-residues", "",
+                    "--forbidden-clearance-angstrom", "4.0",
+                    "--chemistry", "head_to_tail_amide",
+                    "--length-min", "8",
+                    "--length-max", "14",
+                    "--excluded-amino-acids", "C",
+                    "--target-sequence", "",
+                    "--numbering-scheme", "author",
+                    "--hotspot-origin", "pi_specified",
+                    "--require-site-contact", "true",
+                    "--min-hotspot-hits", "3",
+                    "--out", str(out_v4),
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(proc_v4.returncode, 0, proc_v4.stderr)
+            v4_spec = json.loads((out_v4 / "target-spec.json").read_text(encoding="utf-8"))
+            v4_map = v4_spec["numbering"][0]["explicit_map"]
+            self.assertEqual(v4_map[4], {"from": 5, "to": 52})
+            self.assertEqual(v4_map[5], {"from": 6, "to": 52})  # Legacy @4 bug preserved untouched in @4
+
+    def test_06_target_prep_v5_default_routing_preserves_explicit_v4_and_historical_replay(self):
+        """Bare macrocycle-target-prep routes to @5 under default flags while preserving explicit @4 and historical replays."""
+        all_vers = {"macrocycle-target-prep@2", "macrocycle-target-prep@3", "macrocycle-target-prep@4", "macrocycle-target-prep@5"}
+        scope = {
+            "enabled": set(all_vers),
+            "selectable": {},
+            "disabled": set(),
+            "is_banned": lambda c: False,
+        }
+        # 1) Bare new run under default flags -> @5 (verified_default_route)
+        res, choices, refusal, receipt = version_routing.resolve_with_receipt("macrocycle-target-prep", scope)
+        self.assertEqual(res, "macrocycle-target-prep@5")
+        self.assertEqual(choices, [])
+        self.assertIsNone(refusal)
+        self.assertEqual(receipt["resolution_source"], "verified_default_route")
+
+        # 2) Explicit @4 pin -> @4 (explicit_pin)
+        res_pin, _, refusal_pin, rec_pin = version_routing.resolve_with_receipt("macrocycle-target-prep@4", scope)
+        self.assertEqual(res_pin, "macrocycle-target-prep@4")
+        self.assertIsNone(refusal_pin)
+        self.assertEqual(rec_pin["resolution_source"], "explicit_pin")
+
+        # 3) Historical replay run that previously executed @4 -> @4 (historical_replay_pin)
+        with tempfile.TemporaryDirectory(prefix="gx-t11-replay-") as td:
+            state_dir = Path(td) / "state"
+            with native_state(state_dir):
+                conn = store.open_store(state_dir / "gx.db")
+                self.addCleanup(conn.close)
+                with store.transaction(conn):
+                    run_id = records.create_run(
+                        conn,
+                        objective="Historical replay test",
+                        actor="test",
+                        project_ref="test",
+                        inputs={"historical_replay": True},
+                    )
+                    conn.execute(
+                        "INSERT INTO jobs(job_id, run_id, capability_id, capability_version, status, "
+                        "idempotency_key, submit_intent_json, input_manifest_ref, created_at) "
+                        "VALUES(?,?,?,?,?,?,?,?,?)",
+                        ("gxj_hist_tp4", run_id, "macrocycle-target-prep", "4", "SUCCEEDED",
+                         "idem_hist_tp4", "{}", "gxa_hist_tp4", "2026-12-03T00:00:00Z"),
+                    )
+                res_hist, _, refusal_hist, rec_hist = version_routing.resolve_with_receipt(
+                    "macrocycle-target-prep", scope, conn=conn, run_id=run_id
+                )
+                self.assertEqual(res_hist, "macrocycle-target-prep@4")
+                self.assertIsNone(refusal_hist)
+                self.assertEqual(rec_hist["resolution_source"], "historical_replay_pin")
 
 
 if __name__ == "__main__":

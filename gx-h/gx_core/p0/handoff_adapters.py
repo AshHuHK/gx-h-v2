@@ -13,6 +13,7 @@ Design invariants:
 from __future__ import annotations
 
 from copy import deepcopy
+import re
 from typing import Any, Mapping
 
 ADAPTED_CAPABILITIES: frozenset[str] = frozenset({
@@ -21,7 +22,10 @@ ADAPTED_CAPABILITIES: frozenset[str] = frozenset({
     "rfd4-binder-design@2",
     "rfd4-binder-design@1",
     "rfd4-macrocycle-design@1",
+    "macrocycle-target-prep@5",
 })
+
+_INS_CODE_TOKEN_RE = re.compile(r"^(-?\d+)([A-Za-z]+)$")
 
 _VALID_CHEMISTRY_STRINGS: frozenset[str] = frozenset({
     "linear",
@@ -502,12 +506,59 @@ def _adapt_rfd4_macrocycle(doc: Mapping[str, Any], capability: str) -> tuple[dic
     return view, meta
 
 
+def _adapt_target_prep_v5(doc: Mapping[str, Any], capability: str) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Build an ephemeral Draft 2020-12 schema-validation view for macrocycle-target-prep@5 target-spec.json.
+
+    `contracts/science_io.schema.json` is frozen with integer `explicit_map[].to`;
+    `macrocycle-target-prep@5` preserves PDB insertion codes (e.g. "52A") verbatim on disk
+    so downstream `residue_resolver` distinguishes 52 vs 52A without the reference structure.
+    Only valid `(-?\\d+)([A-Za-z]+)` insertion-code tokens are projected to their integer residue
+    number in this in-memory validation view; invalid non-residue strings remain untouched so
+    Draft 2020-12 still rejects them.
+    """
+    view = deepcopy(dict(doc))
+    normalized_fields: list[str] = []
+    preserved_ins_tokens: list[str] = []
+
+    numbering = view.get("numbering")
+    if isinstance(numbering, list):
+        for entry in numbering:
+            if not isinstance(entry, dict):
+                continue
+            emap = entry.get("explicit_map")
+            if not isinstance(emap, list):
+                continue
+            for item in emap:
+                if not isinstance(item, dict):
+                    continue
+                raw_to = item.get("to")
+                if isinstance(raw_to, str):
+                    m = _INS_CODE_TOKEN_RE.match(raw_to.strip())
+                    if m:
+                        item["to"] = int(m.group(1))
+                        preserved_ins_tokens.append(raw_to.strip())
+                        normalized_fields.append("numbering[].explicit_map[].to(ins_code_validation_view)")
+
+    meta = {
+        "applied": True,
+        "adapter_id": "macrocycle_target_prep_v5_handoff_view/1",
+        "capability": capability,
+        "source_schema": str(doc.get("schema") or ""),
+        "raw_bytes_preserved": True,
+        "validation_view_only": True,
+        "preserves_insertion_codes": True,
+        "preserved_insertion_tokens": preserved_ins_tokens[:50],
+        "normalized_fields": sorted(set(normalized_fields)),
+    }
+    return view, meta
+
+
 def adapt_output_document_for_validation(
     capability: str,
     output_name: str,
     doc: Any,
 ) -> tuple[Any, dict[str, Any] | None]:
-    """Deterministically adapt a known native plugin cohort into a strict science_io validation view.
+    """Deterministically adapt a known native plugin output into a strict science_io validation view.
 
     Returns `(doc_for_validation, adapter_meta_or_none)`.
     Raw sealed files are NEVER modified; non-allowlisted capabilities pass through untouched.
@@ -519,6 +570,8 @@ def adapt_output_document_for_validation(
     if cap_clean not in ADAPTED_CAPABILITIES:
         return doc, None
     schema_id = str(doc.get("schema") or "")
+    if cap_clean == "macrocycle-target-prep@5" and schema_id == "gx.target_spec/2":
+        return _adapt_target_prep_v5(doc, cap_clean)
     if not schema_id.startswith("gx.candidate_cohort/"):
         return doc, None
     pb = doc.get("produced_by")

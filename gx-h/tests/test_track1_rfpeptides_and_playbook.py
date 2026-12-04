@@ -241,7 +241,7 @@ class TestTrack1RfpeptidesAndPlaybook(unittest.TestCase):
         # 1e. Other families under default flags retain original behavior (selection_required when multiple unquarantined)
         for fam, vers in (
             ("macrocycle-stage1-filter", {"macrocycle-stage1-filter@4", "macrocycle-stage1-filter@6", "macrocycle-stage1-filter@7"}),
-            ("macrocycle-target-prep", {"macrocycle-target-prep@3", "macrocycle-target-prep@4"}),
+            ("macrocycle-boltzgen-generate", {"macrocycle-boltzgen-generate@3", "macrocycle-boltzgen-generate@4"}),
             ("glycosidase-activity-review", {"glycosidase-activity-review@2", "glycosidase-activity-review@3"}),
         ):
             sc = {"enabled": vers, "selectable": {}, "disabled": set(), "is_banned": lambda c: False}

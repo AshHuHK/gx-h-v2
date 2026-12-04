@@ -144,6 +144,15 @@
       "default_when_flag_off": true,
       "verification_summary": "rfpeptides-macrocycle-design@2 (org.gx.macrocycle-rfpeptides@1.1.0) reuses gx_struct_math's unified target residue map, builds chain-break-preserving positive-integer temporary PDB copies for targets with negative/zero author numbers, insertion codes, or internal chain breaks (emitting intra-chain jump contigs), maps hotspots synchronously, and restores exact original residue identities and author numbers via .trb; auto-selected for bare new runs even under default flags when @1/@2 are authorized and @2 is available, while explicit @1 pins, historical replays, missing authorization, and other families preserve existing rules.",
       "historical_bindings_preserved": true
+    },
+    "macrocycle-target-prep": {
+      "candidate_newer_version": "macrocycle-target-prep@5",
+      "verified_default_version": "macrocycle-target-prep@5",
+      "legacy_verified_version": "macrocycle-target-prep@4",
+      "compatibility_confirmed": true,
+      "default_when_flag_off": true,
+      "verification_summary": "macrocycle-target-prep@5 (org.gx.macrocycle-target-prep@1.2.2) preserves PDB insertion codes (e.g., 52 vs 52A) end-to-end in target-spec.json explicit_map, hotspot_residues, forbidden_residues, prepared-target.cif, and residue-crosswalk.json without flattening insertion codes to duplicate integers or collapsing insertion-code chains onto scalar offsets; auto-selected for bare new runs even under default flags when @5 is authorized and available, while explicit @4 pins and historical replays preserve @4 verbatim.",
+      "historical_bindings_preserved": true
     }
   }
 }

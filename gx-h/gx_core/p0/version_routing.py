@@ -105,13 +105,14 @@ def _run_is_historical_or_bound(
                 historical = True
             if row[0]:
                 doc = json.loads(row[0])
-                inputs = doc.get("inputs") if isinstance(doc, dict) else {}
-                if isinstance(inputs, dict) and (
-                    inputs.get("historical_replay")
-                    or str(inputs.get("study_class") or "").lower() == "historical_replay"
-                    or (isinstance(inputs.get("p0_spec"), dict) and inputs["p0_spec"].get("historical_replay"))
-                ):
-                    historical = True
+                for cand in (doc, doc.get("inputs") if isinstance(doc, dict) else None):
+                    if isinstance(cand, dict) and (
+                        cand.get("historical_replay")
+                        or str(cand.get("study_class") or "").lower() == "historical_replay"
+                        or (isinstance(cand.get("p0_spec"), dict) and cand["p0_spec"].get("historical_replay"))
+                    ):
+                        historical = True
+                        break
     except (sqlite3.Error, ValueError):
         pass
     # Check if this run already pinned/executed a specific version of this capability family

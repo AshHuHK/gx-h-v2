@@ -263,6 +263,9 @@ def compile_graph(conn, request, previous, visible_refs, capabilities, *, module
                 pending_bindings=pending_bindings,
                 budget_ref=module["budget_ref"] if module is not None else None,
                 visible_refs=visible_refs,
+                material_dependencies=[dep for dep in spec["depends_on"]
+                                       if nodes[dep]["branch"] == spec["branch"] or
+                                       not branches[nodes[dep]["branch"]].get("module_instance_id")],
             )
         except (SchemaInvalid, ScopeDenied) as exc:
             exc.details.setdefault("node", decision["ops"][item["source_index"]]["node"])

@@ -851,6 +851,12 @@ def prepare(conn, *, run_id, task_id, lease_id, thread_id, turn_id, call_id, dec
                 extra_artifact_refs=decision.get("evidence_refs", ()),
                 zh=closeout_presentation_zh,
             )
+    if any(item["spec"]["op"] == "add_node" for item in ops):
+        extra = sorted(refs - set(json.loads(task["visible_refs_json"])))
+        if extra:
+            # The immutable task contains the base grant. Freeze only additional
+            # same-seat grants available at adoption, before any later transforms.
+            request = dict(request, binding_extra_refs=extra)
     return Prepared(request, thread_id, turn_id, call_id, manifest, ids.canonical_json(graph), result, ops,
                     aliases, watches, funding, terms, config_pin, cap_pins, costs, dependencies, inventory,
                     comparison, selected, observed_prompt, quantity_progress, governing_adoptions,

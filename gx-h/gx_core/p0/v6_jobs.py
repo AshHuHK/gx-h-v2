@@ -129,7 +129,8 @@ def _forbid_derived_on_prediction_ports(conn, run_id, capability, method, roles,
             )
 
 
-def validate_node(conn, run_id, spec, *, node_ids=(), limits=None, pending_bindings=None, budget_ref=None, visible_refs=()):
+def validate_node(conn, run_id, spec, *, node_ids=(), limits=None, pending_bindings=None, budget_ref=None,
+                  visible_refs=(), material_dependencies=()):
     """Check the declared call before adoption. The decision owner checks reference visibility."""
     capability = spec["capability"]
     local = module_methods.for_spec(conn, run_id, spec)
@@ -231,13 +232,28 @@ def validate_node(conn, run_id, spec, *, node_ids=(), limits=None, pending_bindi
     ordered_roles = manifest.ordered_input_roles(method)
     bound_roles: list[str] = []
     bound_refs: list[str] = []
+    def material_scope():
+        return _binding_materials(conn, run_id, spec["branch"], material_dependencies, visible_refs)
+
+    deferred = False
     if provider and provider.bind and not any(ref in producers for ref in spec["inputs"]):
         try:
             actual_bindings, _ = bind_inputs(
                 conn, run_id, capability, view, spec["inputs"], parameters, writable=False, module_binding=local,
-                visible_refs=visible_refs
+                visible_refs=material_scope
             )
             bound_roles, bound_refs = _effective_bound_ports(method, actual_bindings, spec["inputs"])
+        except SchemaInvalid as error:
+            # Only an omitted material with no current matches may still be
+            # produced. Explicit wrong identities and ambiguous matches stand.
+            if (not material_dependencies or len(spec["inputs"]) >= len(ordered_roles)
+                    or error.details.get("options") != [] or error.details.get("field") not in ordered_roles):
+                raise
+            deferred = any(not conn.execute(
+                "SELECT 1 FROM v6_nodes WHERE run_id=? AND node_id=? AND status IN ('SUCCEEDED','REUSED')",
+                (run_id, dep)).fetchone() for dep in material_dependencies)
+            if not deferred:
+                raise
         except ScopeDenied as error:
             if error.details.get("reason") != "binding_needs_materialization":
                 raise
@@ -254,9 +270,10 @@ def validate_node(conn, run_id, spec, *, node_ids=(), limits=None, pending_bindi
             bindings = dict(zip(_roles(method, len(spec["inputs"])), spec["inputs"], strict=True))
             available = {role: ref for role, ref in bindings.items() if ref not in producers}
             input_domain.require(domains, available, input_domain.InputFacts(assets, run_id), resolved=len(available) == len(bindings))
-        elif not any(ref in producers for ref in spec["inputs"]) and not bound_roles:
+        elif not deferred and not any(ref in producers for ref in spec["inputs"]) and not bound_roles:
             try:
-                bind_inputs(conn, run_id, capability, view, spec["inputs"], parameters, writable=False, module_binding=local)
+                bind_inputs(conn, run_id, capability, view, spec["inputs"], parameters, writable=False,
+                            module_binding=local, visible_refs=material_scope)
             except ScopeDenied as error:
                 if error.details.get("reason") != "binding_needs_materialization":
                     raise
@@ -792,6 +809,25 @@ def _original_receipt(conn, node, page_ref, identity):
     return next(iter(matches.values()), None)
 
 
+def _binding_materials(conn, run_id, branch, dependencies, visible):
+    """Only declared, authorized graph producers can supply later physical materials."""
+    from . import v62_outputs
+    materials = set(visible)
+    for dep in dependencies:
+        upstream = conn.execute("""SELECT n.job_id FROM v6_nodes n LEFT JOIN v62_modules m
+            ON m.run_id=n.run_id AND m.branch_id=n.branch_id WHERE n.run_id=? AND n.node_id=?
+            AND n.status IN ('SUCCEEDED','REUSED') AND (n.branch_id=? OR m.module_instance_id IS NULL)""",
+            (run_id, dep, branch)).fetchone()
+        if not upstream or not upstream["job_id"]:
+            continue
+        proof = execution.read_manifest(conn, upstream["job_id"])
+        confirmed_result_identity(conn, dep, proof)
+        outputs, _ = v62_outputs.recorded_outputs(conn, run_id, upstream["job_id"], record=proof,
+                                                  check_publications=True)
+        materials.update(o["artifact_ref"] for o in outputs if o.get("runner_sha256", o["sha256"]) == o["sha256"])
+    return materials
+
+
 def _compile(conn, node, refs):
     from . import fault_triage
 
@@ -799,7 +835,17 @@ def _compile(conn, node, refs):
     cap = spec["capability"]
     method = registry.candidate(conn, cap)
     local = module_methods.for_spec(conn, node["run_id"], spec)
-    inputs, params = bind_inputs(conn, node["run_id"], cap, method, refs, spec["parameters"], writable=True, module_binding=local)
+    def material_scope():
+        owner = conn.execute("""SELECT t.visible_refs_json,json_extract(d.request_json,'$.binding_extra_refs') AS extra
+            FROM v6_decisions d JOIN v6_decision_tasks t USING(run_id,task_id)
+            WHERE d.run_id=? AND d.decision_ref=?""", (node["run_id"], node["decision_ref"])).fetchone()
+        if not owner:
+            return set()
+        granted = set(json.loads(owner["visible_refs_json"])) | set(json.loads(owner["extra"] or "[]"))
+        return _binding_materials(conn, node["run_id"], node["branch_id"], spec.get("depends_on", ()), granted)
+
+    inputs, params = bind_inputs(conn, node["run_id"], cap, method, refs, spec["parameters"], writable=True,
+                                 module_binding=local, visible_refs=material_scope)
 
     # Three-way slot reconciliation check BEFORE job submission:
     # verify every caller-requested named role R actually landed in bound slot R.

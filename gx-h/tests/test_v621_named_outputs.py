@@ -12,7 +12,7 @@ from acceptance.v62a.interleavings_fixture import Scenario, draft
 from gx_core.artifacts import ArtifactService
 from gx_core.errors import ArtifactHashMismatch, ScopeDenied
 from gx_core.native_release import native_state
-from gx_core.p0 import manifest, v6_native
+from gx_core.p0 import manifest, v6_jobs, v6_native
 from gx_core.persistence import store
 from tests import test_v62_outputs as series
 
@@ -89,6 +89,12 @@ class NamedModuleOutputs(unittest.TestCase):
             self.assertEqual(set(completed), {"mean.json", "next.json", "range.json"})
             prediction, spread = (completed[n]["artifact_ref"] for n in ("next.json", "range.json"))
             self.assertEqual(node["result_ref"], completed["mean.json"]["artifact_ref"])
+            # The original grant predates these outputs. A commissioned dependency
+            # confers the verified products only within its authorized branch.
+            scope = lambda branch, deps: v6_jobs._binding_materials(s.conn, run, branch, deps, {raw})
+            self.assertEqual(scope(first["branch_id"], [node["node_id"]]), {raw, *(r["artifact_ref"] for r in completed.values())})
+            self.assertEqual(scope(peer["branch_id"], [node["node_id"]]), {raw})
+            self.assertEqual(scope(first["branch_id"], []), {raw})
             with self.assertRaises(ScopeDenied):
                 read(s, neighbor, prediction)
             # Record a real peer report to allow batched release after the owning module publishes.

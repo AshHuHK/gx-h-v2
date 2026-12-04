@@ -9,6 +9,7 @@ import unittest
 from unittest.mock import patch
 
 from acceptance.harness_refactor.modules.research_study import ResearchStudy
+from gx_core.artifacts import ArtifactService
 from gx_core.capabilities import shipped
 from gx_core.errors import SchemaInvalid
 from gx_core.p0 import catalog_index, v6_jobs, v6_native, version_routing
@@ -109,3 +110,30 @@ class AuthorizedStructureIdentity(unittest.TestCase):
             node_id = adopted["aliases"]["local:" + cap.split("@")[0]]
             record = study.conn.execute("SELECT spec_json FROM v6_nodes WHERE node_id=?", (node_id,)).fetchone()
             self.assertEqual(json.loads(record[0])["inputs"], [refs["panel"], refs["backbone"]])
+        # An independent, blind decision can plan both methods before the named
+        # upstream result exists. The formal binder receives its resolved panel.
+        deferred = study.call(study.lead, "gx_open_module", {
+            "question": "Check the panel supplied by a declared upstream instrument.",
+            "expected_output": "Two original identity receipts.", "input_refs": granted, "capabilities": versions,
+            "sub_budget": {"job_submissions": 3, "cpu_seconds": 20000, "worker_tasks": 4, "api_calls": 5},
+            "communication": "isolated", "operation_key": "deferred-coordinate-audit",
+        }, "open-deferred")
+        second = study.bind(deferred["task_id"])
+        producer = dict(node(versions[0], [refs["panel"], refs["backbone"]]), branch=deferred["branch_id"], node="local:producer")
+        deferred_ops = [dict(node(cap, ["local:producer"]), branch=deferred["branch_id"], depends_on=["local:producer"])
+                        for cap in versions]
+        planned = study.call(second, v6_native.DECIDE, {"decision": {"ops": [producer, *deferred_ops],
+                             "rationale": "Use the declared upstream instrument."}}, "plan-before-panel")
+        for cap in versions:
+            node_id = planned["aliases"]["local:" + cap.split("@")[0]]
+            persisted = v6_jobs._node(study.conn, study.run_id, node_id)
+            self.assertEqual(json.loads(persisted["spec_json"])["inputs"], [planned["aliases"]["local:producer"]])
+            wrong_inputs = [refs["panel"], refs["holo"]]
+            with self.assertRaises(SchemaInvalid) as error:
+                v6_jobs._compile(study.conn, persisted, wrong_inputs)
+            self.assertEqual(error.exception.details["options"], [refs["backbone"]])
+            v6_jobs._compile(study.conn, persisted, [refs["panel"]])
+            attempt = study.conn.execute("SELECT request_json FROM v6_job_attempts WHERE node_id=?", (node_id,)).fetchone()
+            manifest = ArtifactService(study.conn).read_input_manifest(json.loads(attempt[0])["input_manifest_ref"])
+            self.assertEqual({e["role"]: e["artifact_ref"] for e in manifest["entries"]},
+                             {"panel": refs["panel"], "structure": refs["backbone"]})

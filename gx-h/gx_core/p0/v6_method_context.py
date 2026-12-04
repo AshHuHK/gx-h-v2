@@ -46,6 +46,8 @@ class MethodContext:
     def matching_materials(self, digests):
         """Offer original material identities only inside the decision's frozen visibility."""
         values = sorted({v for v in digests if isinstance(v, str) and len(v) == 64})
+        if callable(self._visible_refs):
+            self._visible_refs = self._visible_refs()
         if not self._visible_refs or not values:
             return []
         placeholders = ",".join("?" for _ in values)

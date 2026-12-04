@@ -153,13 +153,14 @@ def _summarize_epistasis_artifact(ref: str, sha256: str, doc: Mapping[str, Any])
     schema_name = str(doc.get("schema") or "gx.enzyme_epistasis_review/1")
     cap_version = str(
         doc.get("capability_version")
-        or ("enzyme-epistasis-review@2" if schema_name == "gx.enzyme_epistasis_review/2" else "enzyme-epistasis-review@1")
+        or "enzyme-epistasis-review@" + schema_name.rsplit("/", 1)[-1]
     )
     conditions = {
         k: doc[k]
         for k in ("substrate_id", "temperature_c", "ph", "duration_minutes", "target_stage")
         if doc.get(k) is not None
     }
+    recorded = doc.get("conditioned_on_by_method") or {}
     quads = []
     any_unverified_legacy_units = False
     for q in doc.get("epistasis_quads") or ():
@@ -171,6 +172,7 @@ def _summarize_epistasis_artifact(ref: str, sha256: str, doc: Mapping[str, Any])
             if isinstance(mval, dict):
                 model_entries.append({
                     "source_type": "model_prediction",
+                    "conditioned_on": recorded.get(mname, "unknown"),
                     "method": mname,
                     "metric": "coupled_stability_epistasis",
                     "scale": mval.get("unit"),
@@ -186,6 +188,7 @@ def _summarize_epistasis_artifact(ref: str, sha256: str, doc: Mapping[str, Any])
                 if isinstance(ep_val, dict):
                     model_entries.append({
                         "source_type": "model_prediction",
+                        "conditioned_on": recorded.get(mname, "unknown"),
                         "method": mname,
                         "metric": ep_name,
                         "scale": ep_val.get("unit"),
@@ -202,6 +205,7 @@ def _summarize_epistasis_artifact(ref: str, sha256: str, doc: Mapping[str, Any])
                     any_unverified_legacy_units = True
                 experimental_entries.append({
                     "source_type": "experimental_measurement",
+                    **({k: exp[k] for k in ("observations_by_variant", "replicate_aggregation") if k in exp}),
                     "stage": exp.get("stage"),
                     "condition_key": exp.get("condition_key"),
                     "matches_target_stage": bool(exp.get("matches_target_stage")),
@@ -346,7 +350,7 @@ def build_projection(
             continue
         if doc.get("schema") in ("gx.glycosidase_activity_review/1", "gx.glycosidase_activity_review/2"):
             reviews.append(_summarize_review_artifact(row["artifact_ref"], row["sha256"], doc))
-        elif doc.get("schema") in ("gx.enzyme_epistasis_review/1", "gx.enzyme_epistasis_review/2"):
+        elif doc.get("schema") in ("gx.enzyme_epistasis_review/1", "gx.enzyme_epistasis_review/2", "gx.enzyme_epistasis_review/3"):
             epistasis_reviews.append(_summarize_epistasis_artifact(row["artifact_ref"], row["sha256"], doc))
 
     # 2. Anchored enzyme literature extractions/reviews recorded at event_id <= through_event
@@ -545,15 +549,21 @@ def render_markdown(summary: Mapping[str, Any], *, zh: bool = True) -> str:
                 for mp in q.get("model_predictions") or ():
                     ops = mp.get("operands") or {}
                     op_txt = "/".join(f"{k}={ops[k]}" for k in ("wt", "a", "b", "ab") if k in ops) or "—"
+                    actual = mp.get("conditioned_on", "unknown")
+                    used = (", ".join(actual) or "none") if isinstance(actual, list) else "unknown"
                     lines.append(
                         f"| {obj_txt} | {'模型预测' if zh else 'Model prediction'} | "
                         f"{mp.get('method')} · {mp.get('metric')} | {mp.get('epsilon')} | "
-                        f"{mp.get('scale') or '—'} | {cond_txt} | {op_txt} | {art_disp} |"
+                        f"{mp.get('scale') or '—'} | conditioned_on={used} | {op_txt} | {art_disp} |"
                     )
                 for em in q.get("experimental_measurements") or ():
                     ops = em.get("operands") or {}
                     op_txt = "/".join(f"{k}={ops[k]}" for k in ("wt", "a", "b", "ab") if k in ops) or "—"
                     ec = ", ".join(p for p in (f"stage={em.get('stage')}" if em.get("stage") else "", f"cond={em.get('condition_key')}" if em.get("condition_key") else "", cond_txt) if p and p != "—") or "—"
+                    for operand, records in (em.get("observations_by_variant") or {}).items():
+                        for observation in records:
+                            source = observation.get("source_ref") or "unknown"
+                            op_txt += f"; {operand}={observation.get('value')} {observation.get('unit') or ''} [{source}]"
                     scale_disp = em.get("scale") or "—"
                     if em.get("unit_verified") is False:
                         scale_disp += " [未经单位复核]" if zh else " [units unverified]"

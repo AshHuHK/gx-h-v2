@@ -1,0 +1,33 @@
+{
+  "id": "org.gx.enzyme-epistasis",
+  "version": "1.2.0",
+  "api_version": "1.0",
+  "kind": "bundle",
+  "entrypoint": "plugin:register",
+  "gx_compat": ">=3.0,<4.0",
+  "dependencies": [
+    {
+      "id": "org.gx.enzyme-epistasis",
+      "version": "1.1.0"
+    }
+  ],
+  "labels": {
+    "gx_capability_collections": "enzyme_activity",
+    "gx_catalog_aliases": "enzyme-epistasis-review,epistasis review,上位效应联评,双点组合评审,多点突变综合评审",
+    "gx_capability_tags": "enzyme_epistasis,stage_aware_review,unit_normalized,order_invariant",
+    "gx_capability_tags_zh": "上位效应,上位效应联评,四阶段终点联评,单位归一化,条件序无关"
+  },
+  "extensions": [
+    {
+      "id": "enzyme-epistasis-review",
+      "contract": "capability",
+      "version": "3.0"
+    },
+    {
+      "id": "enzyme-epistasis-review-binding",
+      "contract": "goal_method",
+      "version": "3.0"
+    }
+  ],
+  "description": "Preserves repeated observations and their sources, averages comparable readings after unit conversion, and reports each model's actual conditioning. Earlier version bindings remain available."
+}

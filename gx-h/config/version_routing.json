@@ -155,12 +155,12 @@
       "historical_bindings_preserved": true
     },
     "enzyme-epistasis-review": {
-      "candidate_newer_version": "enzyme-epistasis-review@2",
-      "verified_default_version": "enzyme-epistasis-review@2",
+      "candidate_newer_version": "enzyme-epistasis-review@3",
+      "verified_default_version": "enzyme-epistasis-review@3",
       "legacy_verified_version": "enzyme-epistasis-review@1",
       "compatibility_confirmed": true,
       "default_when_flag_off": true,
-      "verification_summary": "enzyme-epistasis-review@2 (org.gx.enzyme-epistasis@1.1.0) normalizes convertible experimental units (e.g., s^-1 vs min^-1) before computing {WT, A, B, AB} epistasis epsilon and beats_best_single, refuses silent mixing of incompatible units, and aggregates all target-stage experimental condition groups order-invariantly; @1 remains 0-byte immutable for explicit pins and read-only historical replay.",
+      "verification_summary": "Verified default for new authorized requests. Retains repeated observations with their provenance and projects the actual conditions used. Explicit historical version pins remain unchanged.",
       "historical_bindings_preserved": true
     }
   }

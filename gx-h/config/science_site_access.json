@@ -351,6 +351,9 @@
     ],
     "org.gx.enzyme-epistasis@1.1.0": [
       "enzyme-epistasis-review@2"
+    ],
+    "org.gx.enzyme-epistasis@1.2.0": [
+      "enzyme-epistasis-review@3"
     ]
   },
   "trehalase_design": {

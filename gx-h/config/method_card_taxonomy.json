@@ -6189,6 +6189,30 @@
       ]
     },
     {
+      "capability_version": "colabfold-af2-fold@3",
+      "provider": "org.gx.model-colabfold@1.2.0",
+      "portable_sha256": "6ce05890d3256d4e331a81cb1caee1cca39531b125e3fe2ea91a327e674d56e5",
+      "provider_sha256": "6212501bd6fc9e7d3e19763d4489d12194ca5dc5dcb065f005cfbf1b416b0302",
+      "errata_version": "wave3.2",
+      "selection_weight": 120,
+      "selection_tier": "primary_default",
+      "default_route": "primary_protein_af2_fold",
+      "extra_aliases": [
+        "复折叠",
+        "復折疊",
+        "正交复折叠",
+        "正交復折疊",
+        "蛋白折叠",
+        "蛋白结构预测"
+      ],
+      "extra_tags_zh": [
+        "复折叠",
+        "正交复折叠",
+        "蛋白折叠",
+        "蛋白结构预测"
+      ]
+    },
+    {
       "capability_version": "af2-macrocycle-cofold-eval@1",
       "provider": "org.gx.model-af2-macrocycle@1.0.0",
       "portable_sha256": "ede6f9845d0e909562e85cecdde8cf52f096e2fbec4ad5ab93ca043cba0f35fb",

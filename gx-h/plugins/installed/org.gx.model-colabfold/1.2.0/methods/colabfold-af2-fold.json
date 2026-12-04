@@ -1,0 +1,258 @@
+{
+  "entry_script": "job-scripts/colabfold_af2_fold.py",
+  "manifest": {
+    "capability_id": "colabfold-af2-fold",
+    "version": "3",
+    "kind": "SCIENTIFIC_TOOL",
+    "env_id": "colabfold-af2",
+    "entry": {
+      "argv_template": [
+        "{env.python}",
+        "-I",
+        "-B",
+        "{entry_script}",
+        "--input",
+        "{in.input}",
+        "--msa-a3m",
+        "{in.msa_a3m}",
+        "--data-dir",
+        "{data.0}",
+        "--model-type",
+        "{param.model_type}",
+        "--num-models",
+        "{param.num_models}",
+        "--num-recycles",
+        "{param.num_recycles}",
+        "--num-seeds",
+        "{param.num_seeds}",
+        "--random-seed",
+        "{param.random_seed}",
+        "--amber-relax",
+        "{param.amber_relax}",
+        "--use-gpu-relax",
+        "{param.use_gpu_relax}",
+        "--chain-id={param.chain_id}",
+        "--out",
+        "{out.dir}"
+      ],
+      "launch_env": {
+        "XLA_PYTHON_CLIENT_PREALLOCATE": "false",
+        "TF_CPP_MIN_LOG_LEVEL": "2",
+        "MPLBACKEND": "Agg",
+        "NUMPY_MADVISE_HUGEPAGE": "0"
+      }
+    },
+    "parameter_defaults": {
+      "model_type": "auto",
+      "num_models": 3,
+      "num_recycles": 3,
+      "num_seeds": 1,
+      "random_seed": 0,
+      "amber_relax": "false",
+      "use_gpu_relax": "false",
+      "chain_id": ""
+    },
+    "method_card": {
+      "family": "structure_prediction",
+      "objective": "Primary highest-priority offline AlphaFold 2.3.2 / ColabFold 1.6.2 structure & multimer predictor (@3) with all 10 AF2 weights SHA-256 verified, exact homomer/heteromer A3M stoichiometry validation, unique prediction completeness enforcement, rank-0 faithful best metrics, and strict refusal of D-AA/non-canonical polymer residues.",
+      "mechanism": "Runs strictly offline inside SSD GPU environment colabfold-af2 (JAX 0.6.2 CUDA, alphafold 2.3.2, colabfold 1.6.2, OpenMM 8.2) verifying all 10 AF2 parameter files before execution. Supports 1 input (FASTA/A3M/PDB/mmCIF/JSON) or 2 inputs [input, msa_a3m], verifying homomer `#L\\tN` and heteromer `#L1,L2\\tN1,N2` A3M headers, ensuring unique (rank, model, seed) predictions match num_models * num_seeds, and setting best metrics directly from ranked_0.pdb.",
+      "estimator": "Exports ranked_0.pdb, per-model PDBs + score JSONs in structures/, and inference.json with entries_predicted, unique predictions_written, and rank-0 matched best_plddt/best_ptm/best_iptm. Failed requested Amber relaxation can retain sequence- and confidence-checked unrelaxed references in recovery staging.",
+      "training_data_lineage": "All 10 official DeepMind AlphaFold 2.3.2 parameter files (model_1..5_ptm + model_1..5_multimer_v3) verified by SHA-256 and byte length offline under science-weights/af2/params.",
+      "applicable_domain": {
+        "input": {
+          "accepts": "FASTA, pre-searched A3M (.a3m), plain canonical L-AA sequence, mmCIF/PDB structure (model 1, primary altloc, canonical L-AA only), TargetSpec JSON, or Protenix/AF3 request JSON.",
+          "randomness": {
+            "mode": "seeded",
+            "seed_parameter": "random_seed"
+          }
+        },
+        "msa_a3m": {
+          "accepts": "Optional pre-searched A3M alignment (monomer, homomer, or heteromer) matching input query sequence and stoichiometry."
+        }
+      }
+    },
+    "source": {
+      "path": "{harness}/plugins/installed/org.gx.model-colabfold/1.2.0/job-scripts/colabfold_af2_fold.py",
+      "sha256": "c59f6d148ba430d648a76d0485a274ec6890efe540291bc3ee148011727a54f0"
+    },
+    "licence": "GX release source. ColabFold (MIT), AlphaFold 2.3.2 (Apache-2.0), and AF2 parameters (CC BY 4.0) are used offline.",
+    "licence_basis": "AlphaFold 2 code is Apache-2.0, ColabFold is MIT, and AlphaFold 2 parameters are CC BY 4.0 held locally offline under science-weights/af2.",
+    "resources": {
+      "cpu_threads": 4,
+      "wall_seconds": 1200,
+      "memory_mib": 32768,
+      "gpu": {
+        "scope": "fold_orthogonal",
+        "memory_mib": 16384
+      }
+    },
+    "weights": [
+      {
+        "path": "{harness}/var/science-weights/af2/params/params_model_1_ptm.npz",
+        "sha256": "5e564f79af5bcd54ccef6e2a6bb0ff01015d01650ebc41d4575e35f0de9ecc84",
+        "bytes": 373103340,
+        "load_mode": "NATIVE_FORMAT",
+        "upstream_digest": "Observed SHA-256 of local AF2 model_1_ptm."
+      },
+      {
+        "path": "{harness}/var/science-weights/af2/params/params_model_2_ptm.npz",
+        "sha256": "23645d9a82c4af2ed54cd48a7b3c1c2575dc6aa9fe931adb4d7203ca5f0dc398",
+        "bytes": 373103340,
+        "load_mode": "NATIVE_FORMAT",
+        "upstream_digest": "Observed SHA-256 of local AF2 model_2_ptm."
+      },
+      {
+        "path": "{harness}/var/science-weights/af2/params/params_model_3_ptm.npz",
+        "sha256": "b53a724294cdd46a45d530b306bced8e429ffee74a4f9a2a897551b30966c415",
+        "bytes": 371746284,
+        "load_mode": "NATIVE_FORMAT",
+        "upstream_digest": "Observed SHA-256 of local AF2 model_3_ptm."
+      },
+      {
+        "path": "{harness}/var/science-weights/af2/params/params_model_4_ptm.npz",
+        "sha256": "07d0e285ad1406ce3d91a2f6633a8ce9ee99155a53d24ee7783f8fd1e89f5d3a",
+        "bytes": 371746284,
+        "load_mode": "NATIVE_FORMAT",
+        "upstream_digest": "Observed SHA-256 of local AF2 model_4_ptm."
+      },
+      {
+        "path": "{harness}/var/science-weights/af2/params/params_model_5_ptm.npz",
+        "sha256": "2f8d0bd193e7d6e837958ba92acdc3f02b23b61bf841fa043fc076ee0e1996a5",
+        "bytes": 371746284,
+        "load_mode": "NATIVE_FORMAT",
+        "upstream_digest": "Observed SHA-256 of local AF2 model_5_ptm."
+      },
+      {
+        "path": "{harness}/var/science-weights/af2/params/params_model_1_multimer_v3.npz",
+        "sha256": "611da8fc7478928f68de12e8b226260ef1f4ce62bcc29b008572e52f4f212959",
+        "bytes": 373043148,
+        "load_mode": "NATIVE_FORMAT",
+        "upstream_digest": "Observed SHA-256 of local AF2 model_1_multimer_v3."
+      },
+      {
+        "path": "{harness}/var/science-weights/af2/params/params_model_2_multimer_v3.npz",
+        "sha256": "51362b0844382ae0f5720c59b81dd13a43eea40fbf9995dd2573bdab88865378",
+        "bytes": 373043148,
+        "load_mode": "NATIVE_FORMAT",
+        "upstream_digest": "Observed SHA-256 of local AF2 model_2_multimer_v3."
+      },
+      {
+        "path": "{harness}/var/science-weights/af2/params/params_model_3_multimer_v3.npz",
+        "sha256": "46d9bcad288edc7ad5a6362ee8e5f84307a69712e00e6c36b1ef9daf96ebc9ce",
+        "bytes": 373043148,
+        "load_mode": "NATIVE_FORMAT",
+        "upstream_digest": "Observed SHA-256 of local AF2 model_3_multimer_v3."
+      },
+      {
+        "path": "{harness}/var/science-weights/af2/params/params_model_4_multimer_v3.npz",
+        "sha256": "59bdabd2d69c07fe26b37882d544acbd1b9f89f196828f4220da49e0610b572c",
+        "bytes": 373043148,
+        "load_mode": "NATIVE_FORMAT",
+        "upstream_digest": "Observed SHA-256 of local AF2 model_4_multimer_v3."
+      },
+      {
+        "path": "{harness}/var/science-weights/af2/params/params_model_5_multimer_v3.npz",
+        "sha256": "917742be5a105d6b80f13f1f13f20459f27ec3fdcd34ea088b359f4502d6177f",
+        "bytes": 373043148,
+        "load_mode": "NATIVE_FORMAT",
+        "upstream_digest": "Observed SHA-256 of local AF2 model_5_multimer_v3."
+      }
+    ],
+    "required_data": [
+      "{harness}/var/science-weights/af2"
+    ],
+    "outputs": [
+      {
+        "name": "inference.json",
+        "kind": "file:model_execution",
+        "required": true,
+        "nature": "model_prediction",
+        "source_roles": [
+          "input",
+          "msa_a3m"
+        ],
+        "metric_specs": {
+          "entries_predicted": {
+            "reader": "json/1",
+            "op": "integer/1",
+            "pointer": "/denominators/entries_predicted",
+            "unit": "1",
+            "places": 0,
+            "scope": {
+              "model": "/model_type",
+              "request": "/request_sha256",
+              "capability": "/schema"
+            }
+          },
+          "predictions_written": {
+            "reader": "json/1",
+            "op": "integer/1",
+            "pointer": "/denominators/predictions_written",
+            "unit": "1",
+            "places": 0,
+            "scope": {
+              "model": "/model_type",
+              "request": "/request_sha256",
+              "capability": "/schema"
+            }
+          },
+          "best_plddt": {
+            "reader": "json/1",
+            "op": "decimal/1",
+            "pointer": "/best/plddt",
+            "unit": "1",
+            "places": 4,
+            "scope": {
+              "model": "/model_type",
+              "request": "/request_sha256",
+              "capability": "/schema"
+            }
+          },
+          "best_ptm": {
+            "reader": "json/1",
+            "op": "decimal/1",
+            "pointer": "/best/ptm",
+            "unit": "1",
+            "places": 4,
+            "scope": {
+              "model": "/model_type",
+              "request": "/request_sha256",
+              "capability": "/schema"
+            }
+          }
+        }
+      },
+      {
+        "name": "ranked_0.pdb",
+        "kind": "file:pdb_structure",
+        "required": true,
+        "nature": "model_prediction",
+        "source_roles": [
+          "input",
+          "msa_a3m"
+        ]
+      },
+      {
+        "name": "structures",
+        "kind": "dir:pdb_structure",
+        "required": false,
+        "nature": "model_prediction",
+        "source_roles": [
+          "input",
+          "msa_a3m"
+        ]
+      },
+      {
+        "name": "upstream-run.log",
+        "kind": "file:upstream_log",
+        "required": true,
+        "nature": "observed",
+        "source_roles": [
+          "input",
+          "msa_a3m"
+        ]
+      }
+    ],
+    "limitations": "Needs NVIDIA CUDA GPU under fold_orthogonal and all 10 local AF2 weights. Models canonical L-amino-acid proteins and protein-protein multimers only; refuses D-AA/non-canonical polymer residues. For cyclic macrocycles use af2-macrocycle-cofold-eval@1."
+  }
+}

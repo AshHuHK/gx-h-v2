@@ -1,0 +1,29 @@
+{
+  "id": "org.gx.model-colabfold",
+  "version": "1.2.0",
+  "api_version": "1.0",
+  "kind": "bundle",
+  "entrypoint": "plugin:register",
+  "gx_compat": ">=3.0,<4.0",
+  "dependencies": [],
+  "labels": {
+    "gx_capability_collections": "fold_orthogonal",
+    "gx_catalog_aliases": "AF2,AlphaFold2,AlphaFold 2,ColabFold,ColabFold折叠,AF2折叠,主复折叠模型",
+    "gx_capability_tags": "af2,alphafold2,colabfold,structure_prediction,protein_folding,multimer_folding,orthogonal_refold,primary_refolder",
+    "gx_capability_tags_zh": "AlphaFold2,ColabFold,结构预测,蛋白折叠,复合物折叠,正交重折,复折叠",
+    "gx_science_io": "FASTA/A3M/structure/TargetSpec (+ msa_a3m?) -> ranked_0.pdb + inference.json"
+  },
+  "extensions": [
+    {
+      "id": "colabfold-af2-fold",
+      "contract": "capability",
+      "version": "3.0"
+    },
+    {
+      "id": "colabfold-af2-fold-binding",
+      "contract": "goal_method",
+      "version": "3.0"
+    }
+  ],
+  "description": "Primary highest-priority offline AlphaFold 2.3.2 + ColabFold 1.6.2 folding plugin (@3): pins all 10 AF2 weights SHA-256, fixes homomer A3M stoichiometry, exact unique prediction count, best=ranked_0, CIF model_num/altloc/ins_code/D-AA refusal, and NUMPY_MADVISE_HUGEPAGE=0. Retains verified unrelaxed references on failed Amber relaxation."
+}

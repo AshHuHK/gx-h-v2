@@ -2730,6 +2730,7 @@ class Roots:
                     child_thread_id=tid,
                     child_turn_id=turn,
                     child_call_id=call_id,
+                    can_read_artifact=lambda ref: self._can_read_artifact_body(parent, ref),
                 )
             if tool == "gx_flag_counterevidence":
                 from . import v62_reports
@@ -3008,6 +3009,39 @@ class Roots:
     def _record_lead_report_read(self, binding, ref, **kwargs):
         self._record_explicit_body_read(binding, ref, **kwargs)
 
+    def _artifact_body(self, allowed, ref, offset=None):
+        """Return the verified native response and whether it is a parsed JSON value."""
+        media = (allowed["media_type"] or "").partition(";")[0].strip().lower()
+        is_json = media == "application/json" or media.endswith("+json") or (
+            not media and Path(allowed["rel_path"]).suffix.lower() == ".json")
+        assets = ArtifactService(self.conn)
+        if is_json and offset is None:
+            return assets.read_json(ref), True
+        from . import v62_reports
+        if offset is not None and (allowed["kind"] in v62_reports.CORRECTION_ARTIFACTS or
+                                   self.terminal_products and allowed["kind"] == self.worker.schema_page_kind):
+            # Codex truncates large dynamic tool outputs a second time after GX returns them.
+            return assets.get(ref, offset=offset, max_bytes=4096, max_encoded_bytes=4096), False
+        return assets.get(ref, offset=offset), False
+
+    def _can_read_artifact_body(self, binding, ref, module_turn=None):
+        """Check whether the suggested default call can deliver content, without signing a read."""
+        try:
+            if "gx_read_artifact" not in {spec["name"] for spec in self._tools_for(binding)}:
+                return False
+            packet = v6_native.brief(binding)
+            if module_turn is not None and v62_native.module_scope(packet):
+                v62_native.authorize_read(self.conn, binding, packet, "gx_read_artifact", module_turn, ref)
+            allowed = self._artifact_access(binding, ref, metadata=True)
+            body, is_json = self._artifact_body(allowed, ref)
+            if is_json:
+                # A JSON escape can decode to a lone surrogate that the native UTF-8 receipt cannot carry.
+                ids.canonical_json(body).encode("utf-8")
+                return True
+            return body["content"] is not None
+        except (GxError, OSError, ValueError, RecursionError):
+            return False
+
     def _read_artifact(
         self,
         binding,
@@ -3052,12 +3086,8 @@ class Roots:
                 "offset" in args and (type(offset) is not int or offset < 0)):
             raise SchemaInvalid("gx_read_artifact requires a reference and accepts a nonnegative byte offset")
         allowed = self._artifact_access(binding, ref, metadata=True)
-        assets = ArtifactService(self.conn)
-        media = (allowed["media_type"] or "").partition(";")[0].strip().lower()
-        is_json = media == "application/json" or media.endswith("+json") or (
-            not media and Path(allowed["rel_path"]).suffix.lower() == ".json")
-        if is_json and offset is None:
-            result = assets.read_json(ref)
+        result, is_json = self._artifact_body(allowed, ref, offset)
+        if is_json:
             total_bytes = int(allowed["bytes"])
             read_scope = "full"
             page_range = {
@@ -3067,13 +3097,6 @@ class Roots:
                 "eof": True,
             }
         else:
-            from . import v62_reports
-            if offset is not None and (allowed["kind"] in v62_reports.CORRECTION_ARTIFACTS or
-                                       self.terminal_products and allowed["kind"] == self.worker.schema_page_kind):
-                # Codex truncates large dynamic tool outputs a second time after GX returns them.
-                result = assets.get(ref, offset=offset, max_bytes=4096, max_encoded_bytes=4096)
-            else:
-                result = assets.get(ref, offset=offset)
             meta = result.get("metadata") if isinstance(result, dict) else {}
             start = int(meta.get("offset", offset or 0))
             returned = int(meta.get("returned_bytes", 0))

@@ -204,7 +204,7 @@ def publication_citation(conn, run_id, supplied, visible):
     return next(iter(matches), supplied)
 
 
-def _source(conn, run_id, ref, *, verify=False, cursor=None, require_index=False):
+def _source(conn, run_id, ref, *, verify=False, cursor=None, require_index=False, can_read_artifact=None):
     # Only original inputs admitted by the Goal owner participate. A supplied output,
     # report or arbitrary path cannot masquerade as a registered publication.
     material = conn.execute("""SELECT a.*,json_extract(f.value,'$.role') AS role,
@@ -235,10 +235,12 @@ def _source(conn, run_id, ref, *, verify=False, cursor=None, require_index=False
             raise ScopeDenied('Source must be an original, registered material of this Goal')
     path = Path(material['input_path'])
     fmt = FORMATS.get(path.suffix.lower())
-    if not fmt:
-        raise SchemaInvalid('This registered file has no paragraph or record reader')
-    if fmt == 'json' and material['origin'] != 'JOB_OUTPUT':
-        raise SchemaInvalid('JSON record reads require a registered database original')
+    if not fmt or (fmt == 'json' and material['origin'] != 'JOB_OUTPUT'):
+        reason = ('This registered file has no paragraph or record reader' if not fmt
+                  else 'JSON record reads require a registered database original')
+        if can_read_artifact and can_read_artifact(ref):
+            reason += '. Read this attachment with gx_read_artifact(' + ids.canonical_json({'ref': ref}) + ').'
+        raise SchemaInvalid(reason)
     digest = material['sha256']
     sid = 'gxs_' + ids.sha256_of_obj([run_id, ref, digest, PARSER])[:32]
     old_sid = 'gxs_' + ids.sha256_of_obj([run_id, ref, digest, LEGACY_PARSER])[:32]
@@ -577,7 +579,7 @@ def _review(conn, src, extract, args, identity):
             'record_nature':doc['record_nature'], 'scope':identity['scope']}
 
 
-def call_tool(conn, tool, payload, *, run_id, task_id, lease_id, thread_id, turn_id, call_id):
+def call_tool(conn, tool, payload, *, run_id, task_id, lease_id, thread_id, turn_id, call_id, can_read_artifact=None):
     """Act only for the live, frozen Goal assignment. The transport owns callback identity/replay."""
     from ..errors import OutcomeUnknown
     if tool not in TOOL_NAMES:
@@ -641,7 +643,8 @@ def call_tool(conn, tool, payload, *, run_id, task_id, lease_id, thread_id, turn
             return idem.response
         if not idem.fresh:
             raise OutcomeUnknown('The original scoped evidence operation is awaiting reconciliation')
-        src = _source(conn, run_id, sref, cursor=task['event_cursor'], verify=tool == READ and 'segment_id' in payload)
+        src = _source(conn, run_id, sref, cursor=task['event_cursor'], verify=tool == READ and 'segment_id' in payload,
+                      can_read_artifact=can_read_artifact if tool == READ else None)
         if tool == READ:
             answer = _read(conn, src, payload, identity)
         elif tool == EXTRACT:
@@ -679,6 +682,7 @@ def read_for_subagent(
     child_thread_id,
     child_turn_id,
     child_call_id,
+    can_read_artifact=None,
 ):
     """Strictly read-only gx_read_source for a verified direct same-pool native subagent."""
     from . import harness_policy, research_handoff
@@ -735,7 +739,8 @@ def read_for_subagent(
         'scope': scope,
         'context_ref': task['context_ref'],
     }
-    src = _source(conn, run_id, sref, cursor=task['event_cursor'], verify='segment_id' in payload)
+    src = _source(conn, run_id, sref, cursor=task['event_cursor'], verify='segment_id' in payload,
+                  can_read_artifact=can_read_artifact)
     answer = _read(conn, src, payload, identity)
     store.append_event(
         conn,

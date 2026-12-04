@@ -522,7 +522,8 @@ def perform_source(roots, row, params):
         raise RuntimeError("Source evidence must share the native callback receipt transaction")
     answer = v62_sources.call_tool(roots.conn, params["tool"], params["arguments"], run_id=row["run_id"],
                                    task_id=row["task_id"], lease_id=row["lease_id"], thread_id=params["threadId"],
-                                   turn_id=params["turnId"], call_id=params["callId"])
+                                   turn_id=params["turnId"], call_id=params["callId"],
+                                   can_read_artifact=lambda ref: roots._can_read_artifact_body(row, ref, params["turnId"]))
     if answer.get("artifact_ref"):
         roots._allow_refs(row["root_key"], answer["artifact_ref"])
     return answer

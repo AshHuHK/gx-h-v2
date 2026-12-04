@@ -322,6 +322,10 @@
     ],
     "org.gx.eval-enzyme-holo@1.0.0": [
       "eval-enzyme-holo@1"
+    ],
+    "org.gx.enzyme-epistasis@1.4.0": [
+      "enzyme-sa-mpnn@3",
+      "enzyme-thermompnn@3"
     ]
   },
   "enzyme_activity": {

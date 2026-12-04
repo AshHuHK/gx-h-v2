@@ -208,6 +208,24 @@
       "default_when_flag_off": true,
       "verification_summary": "The diagnostic release retains checked unrelaxed coordinates when requested relaxation fails.",
       "historical_bindings_preserved": true
+    },
+    "enzyme-sa-mpnn": {
+      "candidate_newer_version": "enzyme-sa-mpnn@3",
+      "verified_default_version": "enzyme-sa-mpnn@3",
+      "legacy_verified_version": "enzyme-sa-mpnn@1",
+      "compatibility_confirmed": true,
+      "default_when_flag_off": true,
+      "verification_summary": "The new binding checks input materials before dispatch; explicitly versioned historical jobs retain their original binding.",
+      "historical_bindings_preserved": true
+    },
+    "enzyme-thermompnn": {
+      "candidate_newer_version": "enzyme-thermompnn@3",
+      "verified_default_version": "enzyme-thermompnn@3",
+      "legacy_verified_version": "enzyme-thermompnn@1",
+      "compatibility_confirmed": true,
+      "default_when_flag_off": true,
+      "verification_summary": "The new binding checks input materials before dispatch; explicitly versioned historical jobs retain their original binding.",
+      "historical_bindings_preserved": true
     }
   }
 }

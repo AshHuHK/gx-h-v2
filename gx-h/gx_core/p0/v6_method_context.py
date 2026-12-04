@@ -23,7 +23,7 @@ class Evaluation:
 
 
 class MethodContext:
-    def __init__(self, conn, run_id, refs, *, writable=False, tool_capability=None, authority=None):
+    def __init__(self, conn, run_id, refs, *, writable=False, tool_capability=None, authority=None, visible_refs=()):
         self._conn = conn
         self._run = run_id
         self._writable = writable
@@ -31,6 +31,8 @@ class MethodContext:
         self._authority = authority
         self._verified_outputs = set()
         self._refs = set(refs)
+        self._visible_refs = visible_refs
+        self.matched_refs = set()
         self._assets = ArtifactService(conn)
 
     def describe(self, ref):
@@ -40,6 +42,23 @@ class MethodContext:
         if row["run_id"] != self._run:
             raise SchemaInvalid("Method input belongs to a different Run")
         return row
+
+    def matching_materials(self, digests):
+        """Offer original material identities only inside the decision's frozen visibility."""
+        values = sorted({v for v in digests if isinstance(v, str) and len(v) == 64})
+        if not self._visible_refs or not values:
+            return []
+        placeholders = ",".join("?" for _ in values)
+        rows = self._conn.execute(
+            f"SELECT artifact_ref FROM artifacts WHERE run_id=? AND published=1 AND sha256 IN ({placeholders}) "
+            "ORDER BY artifact_ref", (self._run, *values))
+        matches = [ref for (ref,) in rows if ref in self._visible_refs and self._assets.verify(ref)["ok"]]
+        self.matched_refs.update(matches)
+        return matches
+
+    def binding_error(self, field, message, options):
+        allowed = [ref for ref in options if ref in self.matched_refs and ref in self._visible_refs]
+        raise SchemaInvalid(message, details={"field": field, "options": allowed})
 
     def read_bytes(self, ref, *, expected_sha256=None):
         info = self.describe(ref)

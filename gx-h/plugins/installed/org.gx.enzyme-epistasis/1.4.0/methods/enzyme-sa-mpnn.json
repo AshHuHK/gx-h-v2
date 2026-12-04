@@ -1,0 +1,112 @@
+{
+  "entry_script": "job-scripts/enzyme_sa_mpnn.py",
+  "manifest": {
+    "capability_id": "enzyme-sa-mpnn",
+    "version": "3",
+    "kind": "SCIENTIFIC_TOOL",
+    "env_id": "glycosidase-sa-mpnn",
+    "entry": {
+      "argv_template": [
+        "{env.python}",
+        "-I",
+        "-B",
+        "{entry_script}",
+        "--panel",
+        "{in.panel}",
+        "--structure",
+        "{in.structure}",
+        "--shared",
+        "{data.0}",
+        "--implementation",
+        "{data.1}",
+        "--source",
+        "{data.2}",
+        "--checkpoint",
+        "{weights.0}",
+        "--esm",
+        "{weights.1}",
+        "--out",
+        "{out.dir}"
+      ],
+      "cwd": "{out.dir}"
+    },
+    "method_card": {
+      "family": "enzyme_stability",
+      "objective": "Score single substitutions on any parent enzyme backbone with SA-MPNN while strictly quarantining multi-point variants as UNASSESSED (single_site_model_scope) so additive sums are never masqueraded as coupled multi-mutant predictions.",
+      "mechanism": "Normalizes arbitrary parent PDB/mmCIF backbone via construct_crosswalk, runs native SA-MPNN on single-site substitutions, and sets multi-point rows to score=null, model_scope_status='UNASSESSED (single_site_model_scope)', segregating additive_reference_only. Does not model temperature, pH or exposure duration. Accepts the panel’s original coordinate SHA-256 or its registered normalized backbone SHA-256.",
+      "estimator": "Single-substitution folding ddG (kcal/mol, lower is more stable). Multi-mutant coupled score is strictly UNASSESSED.",
+      "training_data_lineage": "SA-MPNN v1.0.0 trained on Megascale single-mutant folding stability data."
+    },
+    "source": {
+      "path": "{harness}/plugins/installed/org.gx.enzyme-epistasis/1.4.0/job-scripts/enzyme_sa_mpnn.py",
+      "sha256": "87f33d88399b419a3279d8d5a9f22cba2ed3b026ad9b485cd590c10e6b6345e7"
+    },
+    "licence": "Author-hosted SA-MPNN source and v1.0.0 weights. The pinned repository has no explicit licence file.",
+    "licence_basis": "SA-MPNN is obtained directly from the authors for local research. ESM and ProteinMPNN retain their respective upstream terms.",
+    "resources": {
+      "cpu_threads": 2,
+      "memory_mib": 8192,
+      "wall_seconds": 1200
+    },
+    "weights": [
+      {
+        "path": "{harness}/var/science-assets/glycosidase-stability/sa-mpnn/best_SA_MPNN.ckpt",
+        "sha256": "6057efcc166a15d7dcfdd7673da03de75aa6f7a5d5801c70bb235d8e5144e70b",
+        "bytes": 646866885,
+        "load_mode": "WEIGHTS_ONLY"
+      },
+      {
+        "path": "{harness}/var/science-assets/glycosidase-stability/sa-mpnn/esm2_t30_150M_UR50D.pt",
+        "sha256": "881c7176cf198ef8dec26a3c375d40eb58d0c33df95c22562ca6cc6d3f812c62",
+        "bytes": 592774773,
+        "load_mode": "NATIVE_FORMAT"
+      },
+      {
+        "path": "{harness}/var/science-assets/glycosidase-stability/sa-mpnn/esm2_t30_150M_UR50D-contact-regression.pt",
+        "sha256": "6a604b96722ed052eef8a094ad90b275ba2e987d406315dbed0bdc6b3c4238a7",
+        "bytes": 3431,
+        "load_mode": "NATIVE_FORMAT"
+      },
+      {
+        "path": "{harness}/var/science-assets/glycosidase-stability/sa-mpnn/SA-MPNN-0a2200122905a616c577a0782265772dee78028a/vanilla_model_weights/v_48_020.pt",
+        "sha256": "c9cb4a671d79604111231f8dbfc7c590e06f1197453b7a6854ac6661a642f5bd",
+        "bytes": 6681301,
+        "load_mode": "NATIVE_FORMAT"
+      }
+    ],
+    "required_data": [
+      "{harness}/plugins/installed/org.gx.enzyme-panel/1.0.0/enzyme_panel_lib.py",
+      "{harness}/plugins/installed/org.gx.glycosidase-stability/1.0.0/job-scripts/sa_mpnn.py",
+      "{harness}/var/science-assets/glycosidase-stability/sa-mpnn/SA-MPNN-0a2200122905a616c577a0782265772dee78028a/transfer_model_self.py",
+      "{harness}/var/science-assets/glycosidase-stability/sa-mpnn/SA-MPNN-0a2200122905a616c577a0782265772dee78028a/model_utils.py",
+      "{harness}/var/science-assets/glycosidase-stability/sa-mpnn/SA-MPNN-0a2200122905a616c577a0782265772dee78028a/protein_mpnn_utils.py"
+    ],
+    "outputs": [
+      {
+        "name": "report.json",
+        "kind": "file:enzyme_stability_scores",
+        "required": true,
+        "nature": "model_prediction",
+        "media_type": "application/json",
+        "source_roles": [
+          "panel",
+          "structure"
+        ],
+        "metric_specs": {
+          "n_scored": {
+            "reader": "json/1",
+            "op": "integer/1",
+            "pointer": "/n_scored",
+            "unit": "variants",
+            "places": 0,
+            "scope": {
+              "parent": "/parent_id",
+              "panel": "/panel_sha256"
+            }
+          }
+        }
+      }
+    ],
+    "limitations": "Single-site folding stability predictor only. Multi-point rows are strictly UNASSESSED (single_site_model_scope); additive_reference_only is never a coupled epistasis prediction."
+  }
+}

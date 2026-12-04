@@ -509,6 +509,10 @@
       "sha256": "20d21324ea48a84d93b8f8c8f31974686189761ddd2d7e7b5b3b6a0e6fbe58f2"
     },
     {
+      "path": "org.gx.enzyme-epistasis/1.4.0",
+      "sha256": "3058ce7c7e0ed860a4ee315c2d0fdbcdb1a2b90150480237da7c63769e3841a1"
+    },
+    {
       "path": "org.gx.enzyme-atlas/1.0.0",
       "sha256": "4d23ac7c79032475747cdcdc8f3029f53f4bbda616a9307214874947ae066697"
     },
@@ -938,6 +942,10 @@
       ],
       "org.gx.eval-enzyme-holo@1.0.0": [
         "eval-enzyme-holo@1"
+      ],
+      "org.gx.enzyme-epistasis@1.4.0": [
+        "enzyme-sa-mpnn@3",
+        "enzyme-thermompnn@3"
       ]
     },
     "enzyme_activity": {

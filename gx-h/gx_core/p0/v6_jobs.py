@@ -128,7 +128,7 @@ def _forbid_derived_on_prediction_ports(conn, run_id, capability, method, roles,
             )
 
 
-def validate_node(conn, run_id, spec, *, node_ids=(), limits=None, pending_bindings=None, budget_ref=None):
+def validate_node(conn, run_id, spec, *, node_ids=(), limits=None, pending_bindings=None, budget_ref=None, visible_refs=()):
     """Check the declared call before adoption. The decision owner checks reference visibility."""
     capability = spec["capability"]
     local = module_methods.for_spec(conn, run_id, spec)
@@ -233,7 +233,8 @@ def validate_node(conn, run_id, spec, *, node_ids=(), limits=None, pending_bindi
     if provider and provider.bind and not any(ref in producers for ref in spec["inputs"]):
         try:
             actual_bindings, _ = bind_inputs(
-                conn, run_id, capability, view, spec["inputs"], parameters, writable=False, module_binding=local
+                conn, run_id, capability, view, spec["inputs"], parameters, writable=False, module_binding=local,
+                visible_refs=visible_refs
             )
             bound_roles, bound_refs = _effective_bound_ports(method, actual_bindings, spec["inputs"])
         except ScopeDenied as error:
@@ -660,12 +661,18 @@ def _reuse_scope(conn, node, refs, identity):
     return {"public_inputs": list(refs)}
 
 
-def bind_inputs(conn, run_id, cap, method, refs, parameters, *, writable, module_binding=None):
+def bind_inputs(conn, run_id, cap, method, refs, parameters, *, writable, module_binding=None, visible_refs=()):
     params = manifest.effective_parameters(method["manifest"], parameters)
     provider = goal_plugins.method(conn, run_id, cap, module_binding=module_binding)
     if provider and provider.bind:
-        ctx = v6_method_context.MethodContext(conn, run_id, refs, writable=writable)
+        ctx = v6_method_context.MethodContext(conn, run_id, refs, writable=writable, visible_refs=visible_refs)
         bound, params = v6_method_context.invoke(provider.bind, ctx, cap, refs, params)
+        # Freeze a uniquely selected visible material as an ordinary explicit node input.
+        # Formal dispatch rechecks it with the original plugin and artifact identity.
+        if ctx.matched_refs:
+            for ref in bound.values():
+                if ref in ctx.matched_refs and ref not in refs:
+                    refs.append(ref)
     else:
         bound = dict(zip(_roles(method["manifest"], len(refs)), refs, strict=True))
     declared = method["manifest"]

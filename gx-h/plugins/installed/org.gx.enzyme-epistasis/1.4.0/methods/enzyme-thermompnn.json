@@ -1,0 +1,104 @@
+{
+  "entry_script": "job-scripts/enzyme_thermompnn.py",
+  "manifest": {
+    "capability_id": "enzyme-thermompnn",
+    "version": "3",
+    "kind": "SCIENTIFIC_TOOL",
+    "env_id": "glycosidase-thermompnn",
+    "entry": {
+      "argv_template": [
+        "{env.python}",
+        "-I",
+        "-B",
+        "{entry_script}",
+        "--panel",
+        "{in.panel}",
+        "--structure",
+        "{in.structure}",
+        "--shared",
+        "{data.0}",
+        "--implementation",
+        "{data.1}",
+        "--source",
+        "{data.2}",
+        "--config",
+        "{data.3}",
+        "--checkpoint",
+        "{weights.0}",
+        "--backbone",
+        "{weights.1}",
+        "--out",
+        "{out.dir}"
+      ],
+      "cwd": "{out.dir}"
+    },
+    "method_card": {
+      "family": "enzyme_stability",
+      "objective": "Score single substitutions on any parent enzyme backbone with ThermoMPNN while strictly quarantining multi-point variants as UNASSESSED (single_site_model_scope).",
+      "mechanism": "Normalizes arbitrary parent PDB/mmCIF backbone via construct_crosswalk, runs native ThermoMPNN on single-site substitutions, and marks multi-point variants score=null with additive_reference_only segregated. Does not model temperature, pH or exposure duration. Accepts the panel’s original coordinate SHA-256 or its registered normalized backbone SHA-256.",
+      "estimator": "Single-substitution ddG_pred (kcal/mol, lower is more stable). Multi-mutant coupled score is strictly UNASSESSED.",
+      "training_data_lineage": "ThermoMPNN trained on Tsuboyama et al. Mega-scale single-mutant stability data."
+    },
+    "source": {
+      "path": "{harness}/plugins/installed/org.gx.enzyme-epistasis/1.4.0/job-scripts/enzyme_thermompnn.py",
+      "sha256": "70b6c7111eef1448125121adcf41b97890e92482f53f14161d87bd322c8dfd26"
+    },
+    "licence": "MIT",
+    "licence_basis": "ThermoMPNN code and bundled model assets are distributed in Kuhlman-Lab/ThermoMPNN under its MIT license.",
+    "resources": {
+      "cpu_threads": 2,
+      "wall_seconds": 600,
+      "memory_mib": 4096
+    },
+    "weights": [
+      {
+        "path": "{harness}/var/science-assets/glycosidase-stability/thermompnn/models/thermoMPNN_default.pt",
+        "sha256": "af449118ccfb4e34971d802321907ed82a8a035ae80f055bf8fc56009a4a838a",
+        "bytes": 38894003,
+        "load_mode": "WEIGHTS_ONLY"
+      },
+      {
+        "path": "{harness}/var/science-assets/glycosidase-stability/thermompnn/vanilla_model_weights/v_48_020.pt",
+        "sha256": "c9cb4a671d79604111231f8dbfc7c590e06f1197453b7a6854ac6661a642f5bd",
+        "bytes": 6681301,
+        "load_mode": "WEIGHTS_ONLY"
+      }
+    ],
+    "required_data": [
+      "{harness}/plugins/installed/org.gx.enzyme-panel/1.0.0/enzyme_panel_lib.py",
+      "{harness}/plugins/installed/org.gx.glycosidase-stability/1.0.0/job-scripts/thermompnn.py",
+      "{harness}/var/science-assets/glycosidase-stability/thermompnn/transfer_model.py",
+      "{harness}/var/science-assets/glycosidase-stability/thermompnn/config.yaml",
+      "{harness}/var/science-assets/glycosidase-stability/thermompnn/protein_mpnn_utils.py",
+      "{harness}/var/science-assets/glycosidase-stability/thermompnn/model_utils.py",
+      "{harness}/plugins/installed/org.gx.enzyme-epistasis/1.0.0/job-scripts/enzyme_sa_mpnn.py"
+    ],
+    "outputs": [
+      {
+        "name": "report.json",
+        "kind": "file:enzyme_stability_scores",
+        "required": true,
+        "nature": "model_prediction",
+        "media_type": "application/json",
+        "source_roles": [
+          "panel",
+          "structure"
+        ],
+        "metric_specs": {
+          "n_scored": {
+            "reader": "json/1",
+            "op": "integer/1",
+            "pointer": "/n_scored",
+            "unit": "variants",
+            "places": 0,
+            "scope": {
+              "parent": "/parent_id",
+              "panel": "/panel_sha256"
+            }
+          }
+        }
+      }
+    ],
+    "limitations": "Single-site folding stability predictor only. Multi-point rows are strictly UNASSESSED (single_site_model_scope)."
+  }
+}

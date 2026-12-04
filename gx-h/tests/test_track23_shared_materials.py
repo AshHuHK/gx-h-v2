@@ -1,6 +1,7 @@
 """Run the normal decision, material binding, process and receipt path with fixed instrument output."""
 from contextlib import closing
 import json
+from functools import lru_cache
 from pathlib import Path
 import sys
 import tempfile
@@ -11,7 +12,7 @@ from unittest.mock import patch
 from gx_core.capabilities import shipped
 from gx_core.errors import SchemaInvalid
 from gx_core.jobs.service import JobService
-from gx_core.p0 import v6_goal, v6_jobs
+from gx_core.p0 import catalog_index, v6_goal, v6_jobs
 from gx_core.persistence import store
 from test_enzyme_pipeline_v3 import _admit_study, lead, native_state
 
@@ -61,6 +62,9 @@ class SharedMaterialPreflight(unittest.TestCase):
                     "{env.python}", "-I", "-B", "{entry_script}", "{in.panel}", "{in.assay}", "{out.dir}"]
             return bundle
 
+        # Keep this fixture's manifest digests inside its own catalogue cache.
+        private_catalog = lru_cache(maxsize=2)(catalog_index._installed.__wrapped__)
+        self.enterContext(patch.object(catalog_index, "_installed", private_catalog))
         self.enterContext(patch.object(shipped, "_package_bundle", fixture_bundle))
         self.state, self.rid = _admit_study(
             work, run_key="control", goal="Check instrument fixture admission.", input_files=files,
@@ -92,7 +96,8 @@ class SharedMaterialPreflight(unittest.TestCase):
             spec = original_spec(service, *args)
             spec["argv"] = [
                 sys.executable, "-I", "-B", "-c",
-                """from pathlib import Path; Path("report.json").write_text('{"n_scored": 1}')""",
+                """from functools import lru_cache
+from pathlib import Path; Path("report.json").write_text('{"n_scored": 1}')""",
             ]
             return spec
 

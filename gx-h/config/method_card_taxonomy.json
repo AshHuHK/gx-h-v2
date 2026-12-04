@@ -7239,6 +7239,108 @@
         "温度动力学",
         "多点突变"
       ]
+    },
+    {
+      "capability_version": "enzyme-sa-mpnn@3",
+      "provider": "org.gx.enzyme-epistasis@1.4.0",
+      "portable_sha256": "237be7e374d52700f2daee309dccadbce5966b23df1518b42e6b10c2aedb2ef7",
+      "provider_sha256": "3058ce7c7e0ed860a4ee315c2d0fdbcdb1a2b90150480237da7c63769e3841a1",
+      "views": [
+        "model",
+        "evaluation"
+      ],
+      "resource_form": "model",
+      "implementation_mode": "deep_learning_model",
+      "step_purposes": [
+        "single_site_stability_prediction"
+      ],
+      "taxonomy_paths": [
+        {
+          "domain": "biocatalysis_and_enzyme_engineering",
+          "domain_zh": "生物催化与酶工程",
+          "activity": "rational_enzyme_engineering",
+          "activity_zh": "天然酶理性改造",
+          "task": "single_site_stability_scoring",
+          "task_zh": "通用单点折叠热稳定性打分"
+        }
+      ],
+      "object_tags": [
+        "enzyme",
+        "酶",
+        "thermostability",
+        "single_site_only"
+      ],
+      "acts_on": {
+        "designed_entity": null,
+        "evaluated_entity": "enzyme_variant_panel"
+      },
+      "produces": {
+        "entity_type": "enzyme_stability_scores"
+      },
+      "extra_aliases": [
+        "通用SA-MPNN",
+        "任意亲本SA-MPNN"
+      ],
+      "extra_tags": [
+        "sa_mpnn",
+        "thermostability",
+        "single_site_bounded"
+      ],
+      "extra_tags_zh": [
+        "热稳定性打分",
+        "单点稳定性"
+      ]
+    },
+    {
+      "capability_version": "enzyme-thermompnn@3",
+      "provider": "org.gx.enzyme-epistasis@1.4.0",
+      "portable_sha256": "8125ce9219c147143a370368ffa68440514882b0d36b35414ecb346fe61985ee",
+      "provider_sha256": "3058ce7c7e0ed860a4ee315c2d0fdbcdb1a2b90150480237da7c63769e3841a1",
+      "views": [
+        "model",
+        "evaluation"
+      ],
+      "resource_form": "model",
+      "implementation_mode": "deep_learning_model",
+      "step_purposes": [
+        "single_site_stability_prediction"
+      ],
+      "taxonomy_paths": [
+        {
+          "domain": "biocatalysis_and_enzyme_engineering",
+          "domain_zh": "生物催化与酶工程",
+          "activity": "rational_enzyme_engineering",
+          "activity_zh": "天然酶理性改造",
+          "task": "single_site_stability_scoring",
+          "task_zh": "通用单点折叠热稳定性打分"
+        }
+      ],
+      "object_tags": [
+        "enzyme",
+        "酶",
+        "thermostability",
+        "single_site_only"
+      ],
+      "acts_on": {
+        "designed_entity": null,
+        "evaluated_entity": "enzyme_variant_panel"
+      },
+      "produces": {
+        "entity_type": "enzyme_stability_scores"
+      },
+      "extra_aliases": [
+        "通用ThermoMPNN",
+        "任意亲本ThermoMPNN"
+      ],
+      "extra_tags": [
+        "thermompnn",
+        "thermostability",
+        "single_site_bounded"
+      ],
+      "extra_tags_zh": [
+        "热稳定性打分",
+        "单点稳定性"
+      ]
     }
   ]
 }

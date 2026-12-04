@@ -143,23 +143,42 @@ def _contract_profile(method: dict[str, Any], role: str) -> dict[str, Any]:
     accepts = str(role_info.get("accepts") or role_info.get("description") or "").strip()
     media_hint = str(role_info.get("media_type") or "") + " " + str(role_info.get("media_types") or "")
     lower = f"{role} {accepts} {media_hint}".lower()
-    expects_json = (
-        "json" in lower
-        or role_info.get("media_type") == "application/json"
+    role_l = role.lower()
+    explicit_json_media = (
+        role_info.get("media_type") == "application/json"
         or "application/json" in media_hint.lower()
     )
+    _NON_STRUCT_JSON_ROLES = {
+        "parent_cohort", "cohort", "candidate_cohort", "target_spec",
+        "evaluation_criteria", "criteria", "request", "config", "manifest",
+        "target_msa_data", "msa_data", "data_json",
+    }
+    _EXPLICIT_STRUCTURE_ROLES = {
+        "structure", "target_structure", "predicted_structure", "refolded_complex",
+        "complex", "coordinate", "coordinates", "pdb", "mmcif", "cif",
+        "receptor_structure", "binder_structure", "backbone",
+    }
+    _TEXT_SOURCE_ROLES = {
+        "source", "text", "document", "passage", "manuscript", "paper",
+        "article", "literature", "notes", "text_source", "literature_source",
+    }
     expects_literature = any(tok in lower for tok in ("literature", "citation", "paper", "article", "webpage", "url", "social"))
-    _NON_STRUCT_JSON_ROLES = {"parent_cohort", "cohort", "target_spec", "evaluation_criteria", "criteria", "request", "config", "manifest"}
-    _TEXT_SOURCE_ROLES = {"source", "text", "document", "passage", "manuscript", "paper", "article", "literature", "notes", "text_source", "literature_source"}
-    expects_structure = (
-        role.lower() not in _NON_STRUCT_JSON_ROLES
-        and role.lower() not in _TEXT_SOURCE_ROLES
+    # Explicit coordinate structure ports (e.g. in.structure on af3-macrocycle-cofold-eval@1)
+    # remain structure ports even when their prose mentions companion files like "optional data.json".
+    is_explicit_struct_port = (role_l in _EXPLICIT_STRUCTURE_ROLES) and not explicit_json_media
+    expects_json = (
+        explicit_json_media
+        or (not is_explicit_struct_port and "json" in lower)
+    )
+    expects_structure = is_explicit_struct_port or (
+        role_l not in _NON_STRUCT_JSON_ROLES
+        and role_l not in _TEXT_SOURCE_ROLES
         and not expects_json
         and any(tok in lower for tok in ("mmcif", ".cif", "pdb", "structure", "coordinate"))
     )
     expects_sequence = any(tok in lower for tok in ("fasta", "a3m", "sequence"))
     expects_text_source = (
-        role.lower() in _TEXT_SOURCE_ROLES
+        role_l in _TEXT_SOURCE_ROLES
         or any(tok in lower for tok in ("text/plain", "text/markdown", "text source", "plain text", "markdown", "passage", "document"))
         or expects_literature
     ) and not expects_structure

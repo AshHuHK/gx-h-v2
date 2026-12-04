@@ -238,6 +238,9 @@
     "org.gx.enzyme-atlas@1.0.0": [
       "enzyme-atlas-search@1",
       "enzyme-catalytic-motif-extract@1"
+    ],
+    "org.gx.enzyme-horizyn-author-public@1.1.0": [
+      "horizyn1-author-search@3"
     ]
   },
   "fold_orthogonal": {

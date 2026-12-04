@@ -1931,6 +1931,42 @@
       }
     },
     {
+      "capability_version": "horizyn1-author-search@3",
+      "provider": "org.gx.enzyme-horizyn-author-public@1.1.0",
+      "portable_sha256": "ca68d360caae16c7344926f7ca524d7bf6cf6577d0c523dec2caf78d838c136e",
+      "provider_sha256": "bc6738d26d3d6a836150cf24162a7a13c1328071f36a4f5eb132ecbe57808314",
+      "views": [
+        "model",
+        "data_retrieval"
+      ],
+      "resource_form": "model",
+      "implementation_mode": "deep_learning_model",
+      "step_purposes": [
+        "enzyme_mining",
+        "candidate_retrieval"
+      ],
+      "taxonomy_paths": [
+        {
+          "domain": "enzyme_engineering",
+          "domain_zh": "酶工程",
+          "activity": "enzyme_discovery",
+          "activity_zh": "酶挖掘",
+          "task": "reaction_to_enzyme_mining",
+          "task_zh": "基于反应的酶候选挖掘"
+        }
+      ],
+      "object_tags": [
+        "enzyme",
+        "酶"
+      ],
+      "produces": {
+        "entity_type": "enzyme_candidate_hits"
+      },
+      "acts_on": {
+        "evaluated_entity": "reaction_query"
+      }
+    },
+    {
       "capability_version": "horizyn1-author-search@1",
       "provider": "org.gx.enzyme-horizyn@1.0.0",
       "portable_sha256": "81fc4ce1971061d8967ee2ea87241eb31d9cb5b0e9036fdc826f1408805a7869",

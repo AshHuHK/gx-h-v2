@@ -1,0 +1,27 @@
+{
+  "id": "org.gx.enzyme-horizyn-author-public",
+  "version": "1.1.0",
+  "api_version": "1.0",
+  "kind": "bundle",
+  "entrypoint": "plugin:register",
+  "gx_compat": ">=3.0,<4.0",
+  "dependencies": [],
+  "labels": {
+    "gx_capability_collections": "enzyme_mining",
+    "gx_capability_tags": "enzyme_mining,reaction_screening,natural_enzyme,horizyn",
+    "gx_capability_tags_zh": "酶挖掘,反应找酶,天然酶,Horizyn-1"
+  },
+  "extensions": [
+    {
+      "id": "horizyn1-author-search",
+      "contract": "capability",
+      "version": "3.0"
+    },
+    {
+      "id": "horizyn1-author-search-binding",
+      "contract": "goal_method",
+      "version": "3.0"
+    }
+  ],
+  "description": "Score selected natural S288C proteins or search the published 216,132-protein Horizyn-1 reference pool for supported forward food-sugar hydrolyses. Independent public-20261202 reconstruction; UniProt 2026_04; old frozen methods retained. Reports stage timing for the native author-library search."
+}

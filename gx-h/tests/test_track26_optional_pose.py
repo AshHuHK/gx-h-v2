@@ -22,7 +22,7 @@ class FrozenPoseTests(unittest.TestCase):
         self.assertTrue(check["valid"], check["errors"])
         return obj
 
-    def study(self, tag, required, *, include_failure=False, consensus=True):
+    def study(self, tag, required, *, include_failure=False, consensus=True, unobserved_site=False):
         tmp = Path(self.enterContext(tempfile.TemporaryDirectory()))
         note = tmp / "inventory.txt"
         note.write_text("Synthetic evaluator readings for a software test.")
@@ -36,6 +36,8 @@ class FrozenPoseTests(unittest.TestCase):
         if not include_failure:
             del rule["dimensions"]["inter_model_consensus"]["max_inter_model_rmsd_angstrom"]
         else:
+            rule["dimensions"]["site_contact"].update(required=True, min_hotspot_hits=1)
+        if unobserved_site:
             rule["dimensions"]["site_contact"].update(required=True, min_hotspot_hits=1)
         pin_ref = _insert_published_json_artifact(conn, run, filename="criteria.json", kind="gx_evaluation_criteria",
                                                   payload=self.valid(rule))
@@ -130,6 +132,10 @@ class FrozenPoseTests(unittest.TestCase):
                     self.assertIn(raw_status, md_row)
                     self.assertEqual("reference only" in md_row, not required)
                 if not required:
+                    chinese = evidence_audit_closeout.render_evidence_table_markdown(table, zh=True)
+                    above = next(line for line in chinese.splitlines() if line.startswith("| above |") and POSE in line)
+                    self.assertIn("3 angstrom", above)
+                    self.assertIn("<= 2.0 angstrom（仅供参考）", above)
                     self.assertEqual(by_name["missing_structure"]["orthogonality"]["qualified_families"], ["alphafold2"])
                     for name in ("empty", "missing_unbound"):
                         self.assertEqual(by_name[name]["orthogonality"]["qualified_families"], [])
@@ -148,6 +154,13 @@ class FrozenPoseTests(unittest.TestCase):
         self.assertEqual(table["summary_facts"]["overall_gate_status"], "CONTRADICTED")
         self.assertIn("coordinate_verification_contradiction", md)
         self.assertIn("direct_inter_model_ligand_rmsd_angstrom", md)
+
+    def test_qualified_family_alone_cannot_establish_other_binding_criteria(self):
+        result, _, _ = self.study("pose-unobserved-site", False, unobserved_site=True)
+        adjudications = {r["candidate"]: r for r in result["molecule_adjudications"]}
+        self.assertEqual(adjudications["above"]["orthogonality"]["qualified_families"], ["alphafold2"])
+        self.assertEqual(adjudications["above"]["molecule_verdict"], "UNASSESSED")
+        self.assertEqual(result["promotable_candidates"], [])
 
     def test_optional_pose_alone_is_insufficient(self):
         result, _, _ = self.study("pose-reference-only", False, consensus=False)

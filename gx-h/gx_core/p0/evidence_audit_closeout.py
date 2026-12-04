@@ -1990,13 +1990,16 @@ def build_evidence_table(
     # Add explicit UNASSESSED rows for unexecuted required/independent dimensions ONLY on tasks
     # whose actual evaluation purpose involves molecular promotion / frozen molecular criteria
     # (never stamp macrocycle EC4 / wet-lab KD boilerplate onto literature surveys or pure sequence-inventory runs!).
+    def has_other_frozen_rule(criteria, excluded_dimensions):
+        gates = criteria.get("confidence_gates") or ()
+        if any(gate.get("required", True) for gate in gates if isinstance(gate, dict)):
+            return True
+        return any(isinstance(rule, dict) and rule and rule.get("required", True)
+                   for name, rule in (criteria.get("raw_dimensions") or {}).items() if name not in excluded_dimensions)
+
     def has_promotion_rule(criteria):
         if criteria.get("pose_required") is False:
-            dimensions = criteria.get("raw_dimensions") or {}
-            return bool(any(gate.get("required", True) for gate in criteria.get("confidence_gates", ()) if isinstance(gate, dict)) or any(
-                isinstance(rule, dict) and rule.get("required", True) and bool(rule)
-                for name, rule in dimensions.items() if name != "pose_preservation"
-            ))
+            return has_other_frozen_rule(criteria, {"pose_preservation"})
         return bool(criteria.get("confidence_gates") or any(criteria.get(key) is not None for key in (
             "pose_rmsd_max_angstrom", "max_inter_model_rmsd_angstrom", "min_iptm", "min_plddt",
             "min_hotspot_hits", "bond_range_angstrom", "min_independent_architectures")))
@@ -2238,7 +2241,8 @@ def build_evidence_table(
         elif family_gate_missing:
             mol_verdict = "UNASSESSED"
         elif formal_consensus:
-            family_pass = group_criteria.get("pose_required") is False and consensus_required and ortho["is_orthogonal"]
+            family_pass = (group_criteria.get("pose_required") is False and consensus_required and ortho["is_orthogonal"]
+                           and not has_other_frozen_rule(group_criteria, {"pose_preservation", "inter_model_consensus"}))
             has_support = state_counts["MET"] > 0 or family_pass
             mol_verdict = "PROMOTABLE" if has_support and not state_counts["UNASSESSED"] else "UNASSESSED"
         elif state_counts["MET"] > 0 and state_counts["UNASSESSED"] == 0:
@@ -2688,7 +2692,10 @@ def render_evidence_table_markdown(evidence_table: Mapping[str, Any], *, zh: boo
                 else ("无冻结通过线" if zh else "No frozen cutoff")
             )
             if r.get("affects_promotion") is False:
-                rule += " (仅参考)" if zh else " (reference only)"
+                if zh and r.get("dimension") == "cross_model_pose_rmsd":
+                    rule += "（仅供参考）"
+                else:
+                    rule += " (仅参考)" if zh else " (reference only)"
             val_txt = r.get("raw_display") or ("UNASSESSED" if r.get("value") is None else str(r.get("value")))
             ref_pose = r.get("reference_pose_ref") or "—"
             src = ", ".join(r.get("source_artifact_refs") or ()) or r.get("source_artifact_ref") or "—"

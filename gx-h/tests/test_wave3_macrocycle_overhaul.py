@@ -134,17 +134,17 @@ class Wave3MacrocycleOverhaulTests(unittest.TestCase):
                         f"AF2 should outrank {competitor} for {q!r}: {refs[:10]}",
                     )
 
-        # General protein folding queries must put colabfold-af2-fold@2 #1 well ahead of Protenix/AF3
+        # General protein folding queries must put colabfold-af2-fold@3 #1 well ahead of Protenix/AF3
         for fq in ("structure prediction fold", "蛋白折叠", "蛋白结构预测", "protein folding"):
             fold_res = catalog_index.query(conn, run_id, brief, {"kind": "method", "query": fq, "limit": 25}, inputs)
             fold_refs = [item["reference"] for item in fold_res.get("items", [])]
-            self.assertTrue(fold_refs and fold_refs[0] == "colabfold-af2-fold@2", f"Query {fq!r} top5={fold_refs[:5]}")
+            self.assertTrue(fold_refs and fold_refs[0] == "colabfold-af2-fold@3", f"Query {fq!r} top5={fold_refs[:5]}")
             for other in ("protenix-20250630-fold-msa@2", "af3-fold@2", "protenix-v2-fold@1"):
                 if other in fold_refs:
                     self.assertLess(
-                        fold_refs.index("colabfold-af2-fold@2"),
+                        fold_refs.index("colabfold-af2-fold@3"),
                         fold_refs.index(other),
-                        f"colabfold-af2-fold@2 should outrank {other} for {fq!r}: {fold_refs[:10]}",
+                        f"colabfold-af2-fold@3 should outrank {other} for {fq!r}: {fold_refs[:10]}",
                     )
 
         # Generic MSA queries must put colabfold-mmseqs-search@1 #1 far ahead of slow af3-msa-template-search@3

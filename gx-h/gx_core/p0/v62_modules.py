@@ -940,7 +940,14 @@ def _commission_prompt(text):
     for ref in refs:
         text = text.replace(ref, "")
     parts = [text, *re.split(r"[。！？；\n]|(?<=[.!?;])\s+", text)]
-    return dict(questions=sorted({_commission_question(part) for part in parts if part.strip()}),
+    # Keep the commissioned subject (e.g. "check calibration units"), never the prompt itself.
+    subjects = set()
+    for part in parts[1:]:
+        words = re.findall(r"[\w-]+", part.casefold())
+        if len(words) >= 3:
+            subjects.add((len(words) - 1, _commission_question(" ".join(words[1:]))))
+    return dict(subjects=sorted(subjects),
+                questions=sorted({_commission_question(part) for part in parts if part.strip()}),
                 material_refs=sorted(refs))
 
 
@@ -958,7 +965,40 @@ def observe_native_commission(conn, run_id, method, params):
         except (ValueError, TypeError):
             return
         if isinstance(args, dict) and args.get("task_name") and isinstance(args.get("message"), str):
-            facts.append(dict(task_name=args["task_name"], **_commission_prompt(args["message"])))
+            facts.append(dict(task_name=args["task_name"], spawn_call_id=item.get("call_id"),
+                              **_commission_prompt(args["message"])))
+    elif method == "rawResponseItem/completed" and item.get("call_id"):
+        call_id = item["call_id"]
+        if (item.get("type") == "function_call" and item.get("name") == "wait_agent"
+                and item.get("namespace") in (None, "collaboration", "multi_agent")):
+            try:
+                args = json.loads(item.get("arguments") or "{}")
+            except (ValueError, TypeError):
+                return
+            targets = args.get("targets") if isinstance(args, dict) else None
+            facts.append(dict(wait_request=call_id, targets=targets if isinstance(targets, list) else []))
+        elif item.get("type") == "function_call_output":
+            req = conn.execute("""SELECT payload_json FROM events WHERE run_id=? AND actor=? AND kind=?
+                AND json_extract(payload_json,'$.turn')=? AND json_extract(payload_json,'$.wait_request')=?
+                LIMIT 1""", (run_id, parent, NATIVE_COMMISSION, turn, call_id)).fetchone()
+            if req is None:
+                return
+            output = item.get("output")
+            if isinstance(output, list) and len(output) == 1 and isinstance(output[0], dict):
+                output = output[0].get("text")
+            try:
+                result = json.loads(output) if isinstance(output, str) else output
+            except ValueError:
+                return
+            if not isinstance(result, dict) or result.get("timed_out") is not True:
+                return
+            targets = store.loads(req, "payload_json").get("targets", [])
+            # V2 waits on the entire mailbox. Attribute its timeout only to a unique live child.
+            children = check_existing_delegation_status(conn, run_id, parent_thread_id=parent)["active_native_children"]
+            children = [child for child in children if not targets or child["child_id"] in targets]
+            if len(children) == 1:
+                facts.append(dict(wait_call_id=call_id, child=children[0]["child_id"],
+                                  commission_turn=children[0]["owner_turn"]))
     elif method in ("item/started", "item/completed"):
         if item.get("type") == "subAgentActivity" and item.get("kind") == "started":
             path = item.get("agentPath") or ""
@@ -966,7 +1006,7 @@ def observe_native_commission(conn, run_id, method, params):
                 facts.append(dict(task_name=path.rsplit("/", 1)[-1], child=item["agentThreadId"]))
         elif (item.get("type") == "collabAgentToolCall" and item.get("tool") in ("spawnAgent","spawn_agent")
               and isinstance(item.get("prompt"), str)):
-            facts.extend(dict(child=child, **_commission_prompt(item["prompt"]))
+            facts.extend(dict(child=child, spawn_call_id=item.get("id"), **_commission_prompt(item["prompt"]))
                          for child in item.get("receiverThreadIds", ()))
     for fact in facts:
         if not conn.execute("SELECT 1 FROM p0_roots WHERE run_id=? AND thread_id=?", (run_id, parent)).fetchone():
@@ -980,21 +1020,36 @@ def observe_native_commission(conn, run_id, method, params):
 
 def _same_native_commission(conn, run_id, parent, child, turn, question, refs):
     rows = conn.execute("""SELECT payload_json FROM events WHERE run_id=? AND actor=? AND kind=?
-        AND json_extract(payload_json,'$.turn')=? ORDER BY event_id""", (run_id,parent,NATIVE_COMMISSION,turn))
+        AND (json_extract(payload_json,'$.turn')=? OR json_extract(payload_json,'$.commission_turn')=?)
+        ORDER BY event_id""", (run_id,parent,NATIVE_COMMISSION,turn,turn))
     facts = [store.loads(row, "payload_json") for row in rows]
     links = [f for f in facts if f.get("child") == child]
     if not links:
         # Earlier host versions kept only the active native-child meter.
-        return True
+        return {}
     names = {f["task_name"] for f in links if f.get("task_name")}
+    wait_call = next((f["wait_call_id"] for f in reversed(links) if f.get("wait_call_id")), None)
     question_key = _commission_question(question)
+    words = re.findall(r"[\w-]+", question.casefold())
     for fact in facts:
-        if not (fact.get("child") == child or fact.get("task_name") in names):
+        if not (fact.get("child") == child or fact.get("task_name") in names) or not fact.get("questions"):
             continue
         named_refs = set(fact.get("material_refs", ()))
-        if (not named_refs or named_refs == set(refs)) and question_key in fact.get("questions", ()):
-            return True
-    return False
+        if named_refs and named_refs != set(refs):
+            continue
+        spawn_call = fact.get("spawn_call_id")
+        identity = {k:v for k,v in (("spawn_call_id", spawn_call), ("wait_call_id", wait_call)) if v}
+        if question_key in fact["questions"]:
+            return identity
+        if named_refs and any(re.search(r"(?<![\w-])" + re.escape(handle) + r"(?![\w-])", question)
+                              for handle in [child, spawn_call, *names] if handle):
+            return identity
+        if named_refs and wait_call:
+            for size, digest in fact.get("subjects", ()):
+                if any(_commission_question(" ".join(words[i:i+size])) == digest
+                       for i in range(len(words) - size + 1)):
+                    return identity
+    return None
 
 
 def check_existing_delegation_status(
@@ -1051,9 +1106,13 @@ def check_existing_delegation_status(
             is_done = bool(cr["turn_count"] > 0 and cr["all_terminal"] and not cr["awaiting_turn"])
             if is_done:
                 completed_native_children += 1
-            elif is_active and (question is None or _same_native_commission(
-                    conn, run_id, parent_thread_id, cr["child_id"], cr["owner_turn"], question, input_refs)):
+            elif is_active:
+                identity = {} if question is None else _same_native_commission(
+                    conn, run_id, parent_thread_id, cr["child_id"], cr["owner_turn"], question, input_refs)
+                if identity is None:
+                    continue
                 active_native_children.append({
+                    **identity,
                     "child_id": cr["child_id"],
                     "owner_turn": cr["owner_turn"],
                     "awaiting_turn": bool(cr["awaiting_turn"]),

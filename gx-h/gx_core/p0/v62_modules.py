@@ -731,6 +731,8 @@ class Opening:
     parent_budget_ref: str | None = None
     parent_closeout_reserve: dict | None = None
     minimal_caller_sha: str | None = None
+    minimal_caller_shas: tuple[str, ...] = ()
+    capabilities_inherited: bool = False
 
 
 def _delegation_parent(conn, identity, *, allow_l1=True):
@@ -793,7 +795,7 @@ def _is_gpu_capability(conn, cap_version):
     return False
 
 
-def _open_authority(conn, identity, key, digest, *, minimal_caller_sha=None):
+def _open_authority(conn, identity, key, digest, *, minimal_caller_sha=None, minimal_caller_shas=None):
     """Only the acknowledged parent may replay its call after its assignment ends."""
     row = conn.execute(
         "SELECT request_sha256,receipt_json FROM v62_modules WHERE run_id=? AND open_key=?",
@@ -811,10 +813,13 @@ def _open_authority(conn, identity, key, digest, *, minimal_caller_sha=None):
     else:
         task, goal, parent_mod, parent_depth = _delegation_parent(conn, identity)
     if row is not None:
+        accepted_shas = set(minimal_caller_shas or ())
+        if minimal_caller_sha is not None:
+            accepted_shas.add(minimal_caller_sha)
         minimal_match = (
-            minimal_caller_sha is not None
+            bool(accepted_shas)
             and receipt is not None
-            and receipt.get("auto_minimal_caller_sha256") == minimal_caller_sha
+            and receipt.get("auto_minimal_caller_sha256") in accepted_shas
         )
         if not minimal_match and row["request_sha256"] != digest:
             raise IdempotencyConflict("Module operation key was already used with different content")
@@ -930,10 +935,14 @@ def check_existing_delegation_status(
     parent_context_ref=None,
     goal_version=None,
     caller_sha=None,
+    accepted_caller_shas=None,
 ):
     """Inspect existing delegated module records and live native subagents before opening a fallback or retry."""
     existing_module = None
-    if caller_sha and parent_context_ref:
+    caller_sha_set = set(accepted_caller_shas or ())
+    if caller_sha:
+        caller_sha_set.add(caller_sha)
+    if caller_sha_set and parent_context_ref:
         rows = conn.execute(
             "SELECT module_instance_id, status, receipt_json FROM v62_modules "
             "WHERE run_id=? AND parent_context_ref=? AND (? IS NULL OR goal_version=?) ORDER BY rowid DESC",
@@ -945,7 +954,7 @@ def check_existing_delegation_status(
             except ValueError:
                 continue
             if (
-                rec.get("auto_minimal_caller_sha256") == caller_sha
+                rec.get("auto_minimal_caller_sha256") in caller_sha_set
                 and (parent_scope is None or rec.get("parent_scope") == parent_scope)
             ):
                 existing_module = rec
@@ -957,6 +966,7 @@ def check_existing_delegation_status(
     ).fetchone():
         crows = conn.execute(
             "SELECT m.child_id, m.owner_turn, m.awaiting_turn, m.metadata_verified, "
+            "COALESCE(MIN(u.terminal), 0) AS all_terminal, "
             "COALESCE(MAX(u.terminal), 0) AS any_terminal, COUNT(u.turn_id) AS turn_count "
             "FROM p0_native_child_meters m "
             "LEFT JOIN p0_native_child_usage u ON u.child_id=m.child_id "
@@ -964,10 +974,11 @@ def check_existing_delegation_status(
             (run_id, parent_thread_id),
         ).fetchall()
         for cr in crows:
-            is_done = bool(cr["turn_count"] > 0 and cr["any_terminal"] and not cr["awaiting_turn"])
+            is_active = bool(cr["awaiting_turn"]) or (cr["turn_count"] > 0 and not cr["all_terminal"])
+            is_done = bool(cr["turn_count"] > 0 and cr["all_terminal"] and not cr["awaiting_turn"])
             if is_done:
                 completed_native_children += 1
-            else:
+            elif is_active:
                 active_native_children.append({
                     "child_id": cr["child_id"],
                     "owner_turn": cr["owner_turn"],
@@ -1017,7 +1028,7 @@ def _derive_minimal_open_fields(conn, run_id, ident, raw_payload, *, autonomous)
 
     is_minimal = "question" in raw_payload or "expected_output" in raw_payload
     if not is_minimal:
-        return dict(raw_payload), None, None, False
+        return dict(raw_payload), None, None, (), False, False
 
     payload = dict(raw_payload)
     question = payload.pop("question", None)
@@ -1087,22 +1098,46 @@ def _derive_minimal_open_fields(conn, run_id, ident, raw_payload, *, autonomous)
         **({"explicit_sub_budget": explicit_sub_budget} if explicit_sub_budget is not None else {}),
     }
     caller_sha = ids.sha256_of_obj(caller_static)
+    accepted_caller_shas = [caller_sha]
+    legacy_caller_sha = None
+    if capabilities_omitted:
+        # Minimal two-generation fallback: pre-Track-2.1 minimal opens hashed `"capabilities": []`.
+        legacy_static = dict(caller_static)
+        legacy_static.pop("capabilities_omitted", None)
+        legacy_static["capabilities"] = []
+        legacy_caller_sha = ids.sha256_of_obj(legacy_static)
+        if legacy_caller_sha != caller_sha:
+            accepted_caller_shas.append(legacy_caller_sha)
+    accepted_caller_sha_tuple = tuple(accepted_caller_shas)
+    accepted_caller_sha_set = set(accepted_caller_sha_tuple)
 
     task_meta = conn.execute(
         "SELECT goal_version, scope, context_ref FROM v6_decision_tasks WHERE run_id=? AND task_id=?",
         (run_id, ident["task_id"]),
     ).fetchone()
+    legacy_operation_key = None
     if not explicit_operation_key:
         gv = task_meta["goal_version"] if task_meta is not None else 0
         payload["operation_key"] = "auto-mod-" + ids.sha256_of_obj(
             [run_id, gv, ident["task_id"], caller_sha]
         )[:24]
+        if legacy_caller_sha is not None:
+            legacy_operation_key = "auto-mod-" + ids.sha256_of_obj(
+                [run_id, gv, ident["task_id"], legacy_caller_sha]
+            )[:24]
 
     # Check idempotent replay BEFORE live authority, mutable slots, or budget checks!
     existing = conn.execute(
-        "SELECT request_sha256, receipt_json FROM v62_modules WHERE run_id=? AND open_key=?",
+        "SELECT open_key, request_sha256, receipt_json FROM v62_modules WHERE run_id=? AND open_key=?",
         (run_id, payload["operation_key"]),
     ).fetchone()
+    if existing is None and legacy_operation_key is not None:
+        existing = conn.execute(
+            "SELECT open_key, request_sha256, receipt_json FROM v62_modules WHERE run_id=? AND open_key=?",
+            (run_id, legacy_operation_key),
+        ).fetchone()
+        if existing is not None:
+            payload["operation_key"] = existing["open_key"]
     if existing is not None:
         prior_receipt = json.loads(existing["receipt_json"])
         is_original = all(
@@ -1113,12 +1148,13 @@ def _derive_minimal_open_fields(conn, run_id, ident, raw_payload, *, autonomous)
         )
         if not is_original:
             _delegation_parent(conn, ident)
-        if prior_receipt.get("auto_minimal_caller_sha256") == caller_sha:
-            return payload, prior_receipt, caller_sha, False
+        if prior_receipt.get("auto_minimal_caller_sha256") in accepted_caller_sha_set:
+            return payload, prior_receipt, caller_sha, accepted_caller_sha_tuple, False, False
         raise IdempotencyConflict("Module operation key was already used with different content")
 
     # Before switching to a fallback or retrying after timeout on the exact same frozen context_ref
-    # without an explicit distinct operation_key, verify whether an identical delegation already exists.
+    # without an explicit distinct operation_key, verify whether an identical delegation or active
+    # native subagent for this same delegation already exists.
     if (
         not explicit_operation_key
         and task_meta is not None
@@ -1133,10 +1169,46 @@ def _derive_minimal_open_fields(conn, run_id, ident, raw_payload, *, autonomous)
             parent_context_ref=task_meta["context_ref"],
             goal_version=task_meta["goal_version"],
             caller_sha=caller_sha,
+            accepted_caller_shas=accepted_caller_sha_tuple,
         )
         if status_check["existing_module"] is not None:
             _delegation_parent(conn, ident)
-            return payload, status_check["existing_module"], caller_sha, False
+            return payload, status_check["existing_module"], caller_sha, accepted_caller_sha_tuple, False, False
+        is_l1_scope = str(task_meta["scope"]).startswith("module:")
+        is_critical = payload.get("consultation_kind") == module_hierarchy.CONSULTATION_CRITICAL
+        is_explicit_formal_module = (
+            not is_l1_scope
+            and payload.get("consultation_kind") != module_hierarchy.CONSULTATION_ORDINARY
+            and (
+                "module_id" in raw_payload
+                or "capabilities" in raw_payload
+                or "method_choices" in raw_payload
+                or payload.get("seat_category") == "compute_design"
+                or bool(payload.get("deliverable_stage"))
+            )
+        )
+        if (
+            status_check["active_native_children"]
+            and not is_critical
+            and not is_explicit_formal_module
+        ):
+            _delegation_parent(conn, ident)
+            raise ScopeDenied(
+                "A native subagent for this delegation is still active; wait for it to finish before "
+                "opening a duplicate paid GX fallback seat. To intentionally launch a separate "
+                "independent review of the same question, set communication='isolated' or supply "
+                "a distinct operation_key.",
+                details={
+                    "reason": "native_subagent_still_active",
+                    "active_native_children": status_check["active_native_children"],
+                    "parent_thread_id": ident.get("thread_id"),
+                    "parent_turn_id": ident.get("turn_id"),
+                    "suggested_actions": [
+                        "Wait for the active native subagent to finish and deliver its inline answer.",
+                        "To request an independent second review explicitly, set communication='isolated' or a distinct operation_key.",
+                    ],
+                },
+            )
 
     # Brand new open: verify live parent authority (L0 or L1; rejects consultation workers / depth >= 2!).
     task, goal, parent_mod, parent_depth = _delegation_parent(conn, ident)
@@ -1145,10 +1217,13 @@ def _derive_minimal_open_fields(conn, run_id, ident, raw_payload, *, autonomous)
     is_l0_consultation = (not is_l2) and (payload.get("consultation_kind") == module_hierarchy.CONSULTATION_ORDINARY)
     is_consultation = is_l2 or is_l0_consultation
 
-    # Formal Stage Lead (L1) 3-field delegation omitting capabilities inherits parent-authorized, role-permitted methods.
+    # Formal Stage Lead (L1) 3-field delegation omitting capabilities inherits parent-authorized, role-permitted methods
+    # as its permission ceiling, while seat routing separately reflects the task's actual work purpose.
+    capabilities_inherited = False
     if capabilities_omitted and not is_consultation:
         decl = v62_catalog.resolve(conn, run_id, payload["module_id"], payload["module_version"])
         payload["capabilities"] = _inherit_parent_capabilities(conn, run_id, goal, decl)
+        capabilities_inherited = "method_choices" not in raw_payload
 
     if "round" not in payload:
         if parent_mod is not None:
@@ -1249,7 +1324,7 @@ def _derive_minimal_open_fields(conn, run_id, ident, raw_payload, *, autonomous)
                 derived_budget["cpu_seconds"] = min(300, max(60, (avail_cpu - 60) // 2 or 60))
         payload["sub_budget"] = derived_budget
 
-    return payload, None, caller_sha, auto_budget
+    return payload, None, caller_sha, accepted_caller_sha_tuple, auto_budget, capabilities_inherited
 
 
 def prepare_open(conn, *, run_id, task_id, lease_id, thread_id, turn_id, call_id, payload):
@@ -1279,8 +1354,8 @@ def prepare_open(conn, *, run_id, task_id, lease_id, thread_id, turn_id, call_id
     if not isinstance(payload, dict) or (payload.keys() - allowed_keys):
         raise SchemaInvalid("Invalid fields for a module delegation")
     ident = dict(run_id=run_id, task_id=task_id, lease_id=lease_id, thread_id=thread_id, turn_id=turn_id)
-    payload, minimal_replay, minimal_caller_sha, auto_budget = _derive_minimal_open_fields(
-        conn, run_id, ident, payload, autonomous=autonomous
+    payload, minimal_replay, minimal_caller_sha, minimal_caller_shas, auto_budget, capabilities_inherited = (
+        _derive_minimal_open_fields(conn, run_id, ident, payload, autonomous=autonomous)
     )
     if minimal_replay is not None:
         return minimal_replay
@@ -1308,7 +1383,12 @@ def prepare_open(conn, *, run_id, task_id, lease_id, thread_id, turn_id, call_id
         budgets.check_amounts(payload["budget_estimates"], what="module budget_estimates")
     sha = ids.sha256_of_obj(payload)
     prior, task, goal, parent_mod, parent_depth = _open_authority(
-        conn, ident, payload["operation_key"], sha, minimal_caller_sha=minimal_caller_sha
+        conn,
+        ident,
+        payload["operation_key"],
+        sha,
+        minimal_caller_sha=minimal_caller_sha,
+        minimal_caller_shas=minimal_caller_shas,
     )
     if prior is not None:
         return prior
@@ -1572,6 +1652,8 @@ def prepare_open(conn, *, run_id, task_id, lease_id, thread_id, turn_id, call_id
         parent_budget_ref=parent_mod["budget_ref"] if is_l2 else None,
         parent_closeout_reserve=closeout_reserve,
         minimal_caller_sha=minimal_caller_sha,
+        minimal_caller_shas=tuple(minimal_caller_shas),
+        capabilities_inherited=capabilities_inherited,
     )
 
 
@@ -1585,7 +1667,12 @@ def commit_open(conn, plan):
     p, rid = plan.payload, ident["run_id"]
     with store.transaction(conn, transaction_owner=OWNER, operation="open_module", run_id=rid) as tx:
         prior, parent, goal, parent_mod, _ = _open_authority(
-            tx, ident, p["operation_key"], plan.request_sha, minimal_caller_sha=plan.minimal_caller_sha
+            tx,
+            ident,
+            p["operation_key"],
+            plan.request_sha,
+            minimal_caller_sha=plan.minimal_caller_sha,
+            minimal_caller_shas=plan.minimal_caller_shas,
         )
         if prior is not None:
             return prior
@@ -1701,6 +1788,11 @@ def commit_open(conn, plan):
             capability_cards=cards_for_seat,
             tools=plan.grant["tools"],
             requested_seat_category=p.get("seat_category") or handoff_seat_category,
+            capabilities_inherited=plan.capabilities_inherited,
+            focus=p.get("focus"),
+            expected_delivery=p.get("expected_delivery"),
+            deliverable_stage=p.get("deliverable_stage"),
+            route_intent=p.get("route_intent"),
         )
         task = _new_task(tx, _module(tx, rid, scope))
         answer = dict(

@@ -659,6 +659,8 @@ class SiteRsiStore:
         verified_at = now if effective_status in ("canary", "active") else None
         eff_experience_id = experience_id
         coexisting_with: list[str] = []
+        preserved_retracted = False
+        preserved_retract_reason: str | None = None
 
         conn = _connect_site_db(self.db_path, create=True)
         if conn is None:
@@ -691,67 +693,91 @@ class SiteRsiStore:
                         if different_identity:
                             # Coexist cleanly rather than overwriting the older evidence source!
                             coexisting_with.append(eff_experience_id)
-                            eff_experience_id = f"{experience_id}__p_{prov['provenance_key'][:12]}"
-                        elif existing["status"] in ("active", "canary") and effective_status in ("shadow", "pending_verification"):
-                            # Never silently downgrade an already verified prior back to shadow
-                            effective_status = existing["status"]
-                            verified_at = (existing["verified_at"] if "verified_at" in existing.keys() else None) or now
+                            ident_sig = ids.sha256_of_obj([
+                                capability_version,
+                                app_json,
+                                prov["provenance_key"],
+                            ])[:12]
+                            eff_experience_id = f"{experience_id}__p_{ident_sig}"
 
-                conn.execute(
-                    """INSERT INTO rsi_experiences(
-                        experience_id, experience_version, kind, status,
-                        capability_id, capability_version, handoff_edge, applicability_json,
-                        hint_title, hint_body, macro_spec_json,
-                        source_run_id, source_failed_job_id, source_recovery_job_id,
-                        explicit_retry_link_verified, chain_integrity_verified,
-                        distinct_runs, distinct_original_objects, derived_same_origin_samples,
-                        verifier_explanation, controls_verified_json, provenance_json, verified_at,
-                        created_at, updated_at
-                    ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
-                    ON CONFLICT(experience_id, experience_version) DO UPDATE SET
-                        status=excluded.status,
-                        applicability_json=excluded.applicability_json,
-                        hint_title=excluded.hint_title,
-                        hint_body=excluded.hint_body,
-                        macro_spec_json=excluded.macro_spec_json,
-                        explicit_retry_link_verified=excluded.explicit_retry_link_verified,
-                        chain_integrity_verified=excluded.chain_integrity_verified,
-                        distinct_runs=excluded.distinct_runs,
-                        distinct_original_objects=excluded.distinct_original_objects,
-                        derived_same_origin_samples=excluded.derived_same_origin_samples,
-                        verifier_explanation=excluded.verifier_explanation,
-                        controls_verified_json=excluded.controls_verified_json,
-                        provenance_json=excluded.provenance_json,
-                        verified_at=COALESCE(excluded.verified_at, rsi_experiences.verified_at),
-                        updated_at=excluded.updated_at""",
-                    (
-                        eff_experience_id,
-                        int(experience_version),
-                        kind,
-                        effective_status,
-                        capability_id,
-                        capability_version,
-                        handoff_edge,
-                        app_json,
-                        hint_title,
-                        hint_body,
-                        ids.canonical_json(dict(macro_spec)) if macro_spec is not None else None,
-                        source_run_id,
-                        source_failed_job_id,
-                        source_recovery_job_id,
-                        1 if explicit_retry_link_verified else 0,
-                        1 if chain_integrity_verified else 0,
-                        int(distinct_runs),
-                        int(distinct_original_objects),
-                        int(derived_same_origin_samples),
-                        verifier_explanation,
-                        ids.canonical_json(ctrl),
-                        ids.canonical_json(prov),
-                        verified_at,
-                        now,
-                        now,
-                    ),
-                )
+                existing_final = conn.execute(
+                    "SELECT * FROM rsi_experiences WHERE experience_id=? AND experience_version=?",
+                    (eff_experience_id, int(experience_version)),
+                ).fetchone()
+                if existing_final is not None:
+                    ekeys = set(existing_final.keys())
+                    if existing_final["status"] == "retracted":
+                        # Idempotent resubmission MUST NEVER resurrect a retracted experience!
+                        preserved_retracted = True
+                        effective_status = "retracted"
+                        preserved_retract_reason = (
+                            existing_final["retract_reason"] if "retract_reason" in ekeys else None
+                        )
+                        verified_at = existing_final["verified_at"] if "verified_at" in ekeys else None
+                    elif existing_final["status"] in ("active", "canary") and effective_status in ("shadow", "pending_verification"):
+                        # Never silently downgrade an already verified prior back to shadow/pending_verification.
+                        effective_status = existing_final["status"]
+                        verified_at = (existing_final["verified_at"] if "verified_at" in ekeys else None) or now
+                    elif existing_final["status"] == "narrowed" and effective_status in ("shadow", "pending_verification"):
+                        effective_status = "narrowed"
+                        verified_at = existing_final["verified_at"] if "verified_at" in ekeys else None
+
+                if not preserved_retracted:
+                    conn.execute(
+                        """INSERT INTO rsi_experiences(
+                            experience_id, experience_version, kind, status,
+                            capability_id, capability_version, handoff_edge, applicability_json,
+                            hint_title, hint_body, macro_spec_json,
+                            source_run_id, source_failed_job_id, source_recovery_job_id,
+                            explicit_retry_link_verified, chain_integrity_verified,
+                            distinct_runs, distinct_original_objects, derived_same_origin_samples,
+                            verifier_explanation, controls_verified_json, provenance_json, verified_at,
+                            created_at, updated_at
+                        ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                        ON CONFLICT(experience_id, experience_version) DO UPDATE SET
+                            status=CASE WHEN rsi_experiences.status='retracted' THEN 'retracted' ELSE excluded.status END,
+                            applicability_json=excluded.applicability_json,
+                            hint_title=excluded.hint_title,
+                            hint_body=excluded.hint_body,
+                            macro_spec_json=excluded.macro_spec_json,
+                            explicit_retry_link_verified=excluded.explicit_retry_link_verified,
+                            chain_integrity_verified=excluded.chain_integrity_verified,
+                            distinct_runs=excluded.distinct_runs,
+                            distinct_original_objects=excluded.distinct_original_objects,
+                            derived_same_origin_samples=excluded.derived_same_origin_samples,
+                            verifier_explanation=excluded.verifier_explanation,
+                            controls_verified_json=excluded.controls_verified_json,
+                            provenance_json=excluded.provenance_json,
+                            verified_at=COALESCE(excluded.verified_at, rsi_experiences.verified_at),
+                            updated_at=excluded.updated_at""",
+                        (
+                            eff_experience_id,
+                            int(experience_version),
+                            kind,
+                            effective_status,
+                            capability_id,
+                            capability_version,
+                            handoff_edge,
+                            app_json,
+                            hint_title,
+                            hint_body,
+                            ids.canonical_json(dict(macro_spec)) if macro_spec is not None else None,
+                            source_run_id,
+                            source_failed_job_id,
+                            source_recovery_job_id,
+                            1 if explicit_retry_link_verified else 0,
+                            1 if chain_integrity_verified else 0,
+                            int(distinct_runs),
+                            int(distinct_original_objects),
+                            int(derived_same_origin_samples),
+                            verifier_explanation,
+                            ids.canonical_json(ctrl),
+                            ids.canonical_json(prov),
+                            verified_at,
+                            now,
+                            now,
+                        ),
+                    )
         metrics.record(
             "rsi_experience_extracted",
             run_id=source_run_id,
@@ -769,7 +795,15 @@ class SiteRsiStore:
             "capability_version": capability_version,
             "applicability": dict(applicability),
             "provenance": prov,
+            "identity": {
+                "experience_id": eff_experience_id,
+                "experience_version": int(experience_version),
+                "capability_version": capability_version,
+                "applicability": dict(applicability),
+                "provenance_key": prov["provenance_key"],
+            },
             "verified_at": verified_at,
+            **({"preserved_retracted": True, "retract_reason": preserved_retract_reason} if preserved_retracted else {}),
             **({"coexisting_with": coexisting_with} if coexisting_with else {}),
             "denominators": {
                 "distinct_runs": int(distinct_runs),
@@ -795,6 +829,8 @@ class SiteRsiStore:
         handoff_edge: str | None = None,
         resolved_capability: str | None = None,
         exposure_event_seq: int = 0,
+        record_exposures: bool = True,
+        displayed_only_keys: set[tuple[str, int]] | frozenset[tuple[str, int]] | None = None,
     ) -> dict[str, Any]:
         """Match up to 2 applicable hints per seat with exact `(run_id, task/node_ref, handoff_edge,
         resolved_capability, exposure_event_seq)` binding and zero rating ceremony.
@@ -867,6 +903,8 @@ class SiteRsiStore:
                     prov.setdefault("source_ref", r["source_recovery_job_id"])
                 if r["verifier_explanation"]:
                     prov.setdefault("verifier_explanation", r["verifier_explanation"])
+                if not prov.get("provenance_key"):
+                    prov["provenance_key"] = ids.sha256_of_obj(prov)[:16]
                 candidates.append((r, app, prov))
 
             def _rank_key(item: tuple[Any, dict[str, Any], dict[str, Any]]) -> tuple[Any, ...]:
@@ -917,25 +955,30 @@ class SiteRsiStore:
                     shadow_slots += 1
                     matched_rows.append((r, app, prov, False))
 
-            with conn:
-                for r, app, prov, can_display in matched_rows:
-                    # mode == "shadow" OR r["status"] == "shadow" -> log exposure only, displayed_to_seat=0!
-                    eff_edge = handoff_edge or r["handoff_edge"]
-                    hash_parts: list[Any] = [
-                        r["experience_id"], r["experience_version"], run_id, task_ref, seat_scope, eff_resolved_cap
-                    ]
-                    if node_ref:
-                        hash_parts.append(node_ref)
-                    if eff_edge and node_ref:
-                        hash_parts.append(eff_edge)
-                    exp_id = "exp_" + ids.sha256_of_obj(hash_parts)[:24]
+            def _build_exposure_and_hint(r, app, prov, can_display, *, write_db: bool):
+                eff_edge = handoff_edge or r["handoff_edge"]
+                hash_parts: list[Any] = [
+                    r["experience_id"], r["experience_version"], run_id, task_ref, seat_scope, eff_resolved_cap
+                ]
+                if node_ref:
+                    hash_parts.append(node_ref)
+                if eff_edge and node_ref:
+                    hash_parts.append(eff_edge)
+                exp_id = "exp_" + ids.sha256_of_obj(hash_parts)[:24]
+                exp_key = (str(r["experience_id"]), int(r["experience_version"]))
+                actual_displayed = bool(
+                    can_display and (displayed_only_keys is None or exp_key in displayed_only_keys)
+                )
+                if write_db:
                     conn.execute(
-                        """INSERT OR IGNORE INTO rsi_exposures(
+                        """INSERT INTO rsi_exposures(
                             exposure_id, experience_id, experience_version, run_id, task_ref,
                             node_ref, handoff_edge, resolved_capability, exposure_event_seq,
                             seat_scope, capability_version, rollout_mode, displayed_to_seat,
                             matched_conditions_json, exposed_at
-                        ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                        ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                        ON CONFLICT(exposure_id) DO UPDATE SET
+                            displayed_to_seat=MAX(rsi_exposures.displayed_to_seat, excluded.displayed_to_seat)""",
                         (
                             exp_id,
                             r["experience_id"],
@@ -949,44 +992,59 @@ class SiteRsiStore:
                             seat_scope,
                             eff_resolved_cap,
                             mode,
-                            1 if can_display else 0,
+                            1 if actual_displayed else 0,
                             ids.canonical_json(app),
                             now,
                         ),
                     )
-                    exposures.append({
-                        "exposure_id": exp_id,
+                exposures.append({
+                    "exposure_id": exp_id,
+                    "experience_id": r["experience_id"],
+                    "experience_version": int(r["experience_version"]),
+                    "node_ref": node_ref,
+                    "handoff_edge": eff_edge,
+                    "resolved_capability": eff_resolved_cap,
+                    "exposure_event_seq": int(exposure_event_seq or 0),
+                    "displayed_to_seat": actual_displayed,
+                    "rollout_mode": mode,
+                })
+                if actual_displayed:
+                    rkeys = set(r.keys())
+                    displayed.append({
                         "experience_id": r["experience_id"],
                         "experience_version": int(r["experience_version"]),
-                        "node_ref": node_ref,
-                        "handoff_edge": eff_edge,
-                        "resolved_capability": eff_resolved_cap,
-                        "exposure_event_seq": int(exposure_event_seq or 0),
-                        "displayed_to_seat": can_display,
-                        "rollout_mode": mode,
-                    })
-                    if can_display:
-                        rkeys = set(r.keys())
-                        displayed.append({
+                        "kind": r["kind"],
+                        "status": r["status"],
+                        "capability_version": r["capability_version"],
+                        "applicability": app,
+                        "title": r["hint_title"],
+                        "hint": r["hint_body"],
+                        "macro_spec": json.loads(r["macro_spec_json"]) if r["macro_spec_json"] else None,
+                        "source_run_id": r["source_run_id"],
+                        "provenance": prov,
+                        "identity": {
                             "experience_id": r["experience_id"],
                             "experience_version": int(r["experience_version"]),
-                            "kind": r["kind"],
-                            "status": r["status"],
                             "capability_version": r["capability_version"],
                             "applicability": app,
-                            "title": r["hint_title"],
-                            "hint": r["hint_body"],
-                            "macro_spec": json.loads(r["macro_spec_json"]) if r["macro_spec_json"] else None,
-                            "source_run_id": r["source_run_id"],
-                            "provenance": prov,
-                            "verified_at": r["verified_at"] if "verified_at" in rkeys else None,
-                            "denominators": {
-                                "distinct_runs": int(r["distinct_runs"]),
-                                "distinct_original_objects": int(r["distinct_original_objects"]),
-                                "derived_same_origin_samples": int(r["derived_same_origin_samples"]),
-                            },
-                            "exposure_id": exp_id,
-                        })
+                            "provenance_key": prov.get("provenance_key"),
+                        },
+                        "verified_at": r["verified_at"] if "verified_at" in rkeys else None,
+                        "denominators": {
+                            "distinct_runs": int(r["distinct_runs"]),
+                            "distinct_original_objects": int(r["distinct_original_objects"]),
+                            "derived_same_origin_samples": int(r["derived_same_origin_samples"]),
+                        },
+                        "exposure_id": exp_id,
+                    })
+
+            if record_exposures:
+                with conn:
+                    for r, app, prov, can_display in matched_rows:
+                        _build_exposure_and_hint(r, app, prov, can_display, write_db=True)
+            else:
+                for r, app, prov, can_display in matched_rows:
+                    _build_exposure_and_hint(r, app, prov, can_display, write_db=False)
         return {"hints": displayed, "exposures": exposures, "mode": mode}
 
     def split_or_record_node_exposures(
@@ -1920,6 +1978,8 @@ class SiteRsiStore:
                 prov.setdefault("source_run_id", r["source_run_id"])
                 if r["source_recovery_job_id"]:
                     prov.setdefault("source_ref", r["source_recovery_job_id"])
+                if not prov.get("provenance_key"):
+                    prov["provenance_key"] = ids.sha256_of_obj(prov)[:16]
                 out.append({
                     "experience_id": r["experience_id"],
                     "experience_version": int(r["experience_version"]),
@@ -1932,6 +1992,13 @@ class SiteRsiStore:
                     "source_run_id": r["source_run_id"],
                     "source_report_ref": r["source_recovery_job_id"],
                     "provenance": prov,
+                    "identity": {
+                        "experience_id": r["experience_id"],
+                        "experience_version": int(r["experience_version"]),
+                        "capability_version": r["capability_version"],
+                        "applicability": app,
+                        "provenance_key": prov.get("provenance_key"),
+                    },
                     "verified_at": r["verified_at"] if "verified_at" in rkeys else None,
                     "created_at": r["created_at"],
                     "updated_at": r["updated_at"],
@@ -2124,35 +2191,52 @@ def record_priors_from_consultation_report(
 
     store_rsi = SiteRsiStore(site_db_path)
     recorded: list[dict[str, Any]] = []
-    seen_pairs: set[tuple[str, str]] = set()
+    seen_identities: set[tuple[str, str, tuple[str, ...], str]] = set()
     for finding in bundle.get("findings") or ():
         if not isinstance(finding, dict):
             continue
         text = str(finding.get("text") or "").strip()
-        if not text or not finding.get("source_refs"):
+        raw_sources = finding.get("source_refs") or ()
+        cited_refs = sorted(str(ref).strip() for ref in raw_sources if isinstance(ref, str) and ref.strip())
+        if not text or not cited_refs:
             continue
-        matches = _CAP_VER_PATTERN.findall(text)
+        finding_conds = dict(conds)
+        for ckey in ("applicability", "conditions"):
+            extra_c = finding.get(ckey)
+            if isinstance(extra_c, Mapping):
+                for k, v in extra_c.items():
+                    if isinstance(k, str) and k.strip():
+                        finding_conds[k.strip()] = v
+        conds_canon = ids.canonical_json(finding_conds)
+        text_digest = ids.sha256_of_obj(text)[:16]
+        matches = list(dict.fromkeys(_CAP_VER_PATTERN.findall(text)))
         for cap_ver in matches:
             if known_caps and cap_ver not in known_caps:
                 continue
             cap_id = cap_ver.rpartition("@")[0]
-            title = f"Consultation prior for {cap_ver}: {str(mrow['focus'] or 'method guidance')[:80]}"
-            pair = (cap_ver, title)
-            if pair in seen_pairs:
+            dedup_key = (cap_ver, conds_canon, tuple(cited_refs), text_digest)
+            if dedup_key in seen_identities:
                 continue
-            seen_pairs.add(pair)
+            seen_identities.add(dedup_key)
+            title = f"Consultation prior for {cap_ver}: {str(mrow['focus'] or 'method guidance')[:80]}"
+            prov_payload: dict[str, Any] = {
+                "cited_source_refs": cited_refs,
+                "finding_digest": text_digest,
+            }
+            if finding.get("finding_id"):
+                prov_payload["finding_id"] = str(finding["finding_id"])
             try:
                 rec = store_rsi.record_consultation_prior(
                     capability_id=cap_id,
                     capability_version=cap_ver,
-                    input_conditions=conds,
+                    input_conditions=finding_conds,
                     hint_title=title,
                     hint_body=text,
                     source_run_id=run_id,
                     source_report_ref=report_ref,
                     source_module_instance_id=module_instance_id,
                     requested_status="shadow",
-                    provenance={"cited_source_refs": list(finding.get("source_refs") or ())},
+                    provenance=prov_payload,
                 )
                 recorded.append(rec)
             except Exception:

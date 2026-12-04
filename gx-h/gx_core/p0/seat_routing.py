@@ -196,6 +196,11 @@ def resolve_and_persist_scope_seat(
     capability_cards=(),
     tools=(),
     requested_seat_category: str | None = None,
+    capabilities_inherited: bool = False,
+    focus: str | None = None,
+    expected_delivery: str | None = None,
+    deliverable_stage: str | None = None,
+    route_intent: str | None = None,
 ) -> dict[str, Any]:
     existing = load_scope_seat(tx, run_id, scope)
     if existing is not None:
@@ -212,6 +217,11 @@ def resolve_and_persist_scope_seat(
         capability_cards=capability_cards,
         tools=tools,
         requested_seat_category=requested_seat_category,
+        capabilities_inherited=capabilities_inherited,
+        focus=focus,
+        expected_delivery=expected_delivery,
+        deliverable_stage=deliverable_stage,
+        route_intent=route_intent,
     )
     return persist_scope_seat(tx, run_id, scope, spec)
 

@@ -811,32 +811,59 @@ def _call(roots, p, original=None):
         answer = v6_method_context.call_tool(roots.conn, tool, args, context_ref=task[0], **identity)
 
     pre_rsi_hints = []
+    pre_rsi_meta = None
     if tool == v62_native.QUERY and isinstance(args.get("reference"), str) and args["reference"].strip():
         try:
             from . import cross_run_rsi, upgrade_flags
             rsi_pol = upgrade_flags.rsi_rollout_policy(roots.conn, roots.run_id)
             if rsi_pol.get("enabled") and rsi_pol.get("site_db_path"):
                 pkt_pre = brief(row)
-                mats_pre = pkt_pre.get("materials") or ()
+                if pkt_pre.get("catalog_discovery") and pkt_pre.get("full_brief_ref"):
+                    snap_row = roots.conn.execute(
+                        "SELECT c.snapshot_json FROM research_contexts c "
+                        "JOIN v6_decision_tasks t USING(context_ref) WHERE t.task_id=?",
+                        (row["task_id"],),
+                    ).fetchone()
+                    if snap_row is not None:
+                        pkt_pre = {**pkt_pre, "catalog_discovery": json.loads(snap_row[0]).get("catalog_discovery")}
+                mats_pre = (
+                    (pkt_pre.get("catalog_discovery") or {}).get("available_inputs")
+                    or pkt_pre.get("materials")
+                    or ()
+                )
                 conds_pre = cross_run_rsi.infer_input_conditions_from_materials(roots.conn, roots.run_id, mats_pre)
                 cur_ev_row = roots.conn.execute(
                     "SELECT COALESCE(MAX(event_id), 0) FROM events WHERE run_id=?", (roots.run_id,)
                 ).fetchone()
                 cur_ev_seq = int(cur_ev_row[0]) if cur_ev_row else 0
                 ref_cap = args["reference"].strip()
+                seat_scope_pre = str(pkt_pre.get("scope") or "run")
+                # Preview matching hints WITHOUT premature displayed_to_seat=1 writes; exposures are recorded
+                # post-commit strictly from the actual receipt returned to the model.
                 match_res = cross_run_rsi.SiteRsiStore(rsi_pol["site_db_path"]).match_hints_for_seat(
                     run_id=roots.run_id,
                     task_ref=str(row["task_id"]),
-                    seat_scope=str(pkt_pre.get("scope") or "run"),
+                    seat_scope=seat_scope_pre,
                     capability_version=ref_cap,
                     resolved_capability=ref_cap,
                     exposure_event_seq=cur_ev_seq,
                     input_conditions=conds_pre,
                     rollout_policy=rsi_pol,
+                    record_exposures=False,
                 )
                 pre_rsi_hints = list(match_res.get("hints") or ())
+                pre_rsi_meta = {
+                    "site_db_path": rsi_pol["site_db_path"],
+                    "rsi_pol": rsi_pol,
+                    "task_ref": str(row["task_id"]),
+                    "seat_scope": seat_scope_pre,
+                    "ref_cap": ref_cap,
+                    "cur_ev_seq": cur_ev_seq,
+                    "conds": conds_pre,
+                }
         except Exception:
             pre_rsi_hints = []
+            pre_rsi_meta = None
 
     if (tool in (v62_native.OPEN, v62_native.REPORT)
             and not isinstance(prepared, dict) and roots.active_turns.get(thread) != turn):
@@ -948,7 +975,9 @@ def _call(roots, p, original=None):
                     args = {k:v for k,v in args.items() if k != "pi_quantities"}
                 def query(arguments):
                     result = v62_catalog.query(roots.conn, roots.run_id, packet, arguments)
-                    if pre_rsi_hints and isinstance(result, dict) and result.get("kind") == "method" and "rsi_hints" not in result:
+                    if pre_rsi_hints and isinstance(result, dict) and result.get("kind") == "method":
+                        # Always attach the full condition-matched verified hints (dedicated + general)
+                        # instead of keeping a generic-only or partial list.
                         result["rsi_hints"] = list(pre_rsi_hints)
                     if isinstance(result, dict) and packet.get("scope") == "run":
                         try:
@@ -1104,6 +1133,30 @@ def _call(roots, p, original=None):
                             rollout_policy=rsi_pol,
                             exposure_event_seq=int(answer.get("event_id") or 0),
                         )
+            except Exception:
+                pass
+        # Post-commit (outside SQLite write tx!): record catalog RSI exposures strictly from the actual
+        # receipt returned to the model (zero phantom displayed_to_seat=1 records).
+        if pre_rsi_meta is not None and isinstance(answer, dict) and answer.get("kind") == "method":
+            try:
+                from . import cross_run_rsi
+                actual_displayed_keys = {
+                    (str(h["experience_id"]), int(h["experience_version"]))
+                    for h in (answer.get("rsi_hints") or ())
+                    if isinstance(h, dict) and h.get("experience_id")
+                }
+                cross_run_rsi.SiteRsiStore(pre_rsi_meta["site_db_path"]).match_hints_for_seat(
+                    run_id=roots.run_id,
+                    task_ref=pre_rsi_meta["task_ref"],
+                    seat_scope=pre_rsi_meta["seat_scope"],
+                    capability_version=pre_rsi_meta["ref_cap"],
+                    resolved_capability=pre_rsi_meta["ref_cap"],
+                    exposure_event_seq=pre_rsi_meta["cur_ev_seq"],
+                    input_conditions=pre_rsi_meta["conds"],
+                    rollout_policy=pre_rsi_meta["rsi_pol"],
+                    record_exposures=True,
+                    displayed_only_keys=actual_displayed_keys,
+                )
             except Exception:
                 pass
         # Post-commit (outside SQLite write tx!): record shadow ToolPrior candidates from L2 consultation reports!

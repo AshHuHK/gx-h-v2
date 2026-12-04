@@ -486,6 +486,110 @@ def _is_compute_design(
     return False
 
 
+_NON_COMPUTE_PURPOSE_MARKERS = (
+    "无需计算",
+    "不需要计算",
+    "不跑计算",
+    "不做计算",
+    "不运行计算",
+    "仅文献",
+    "只做文献",
+    "只读",
+    "no compute",
+    "no computation",
+    "without compute",
+    "without computation",
+    "read-only",
+    "read only",
+    "literature only",
+    "literature-only",
+    "analysis only",
+)
+_COMPUTE_PURPOSE_STAGES = frozenset({
+    "compute",
+    "compute_design",
+    "design",
+    "backbone_generation",
+    "sequence_design",
+    "refold",
+    "cofold",
+    "structure_prediction",
+    "docking",
+    "simulation",
+    "screening",
+    "workflow_execution",
+})
+_ANALYSIS_PURPOSE_STAGES = frozenset({
+    "literature",
+    "literature_research",
+    "analysis",
+    "science_analysis",
+    "evidence_audit",
+    "audit",
+    "review",
+    "inventory",
+    "synthesis",
+})
+_COMPUTE_PURPOSE_PHRASES = (
+    "运行计算",
+    "执行计算",
+    "提交作业",
+    "结构预测",
+    "复折叠",
+    "共折叠",
+    "从头设计",
+    "序列设计",
+    "环肽设计",
+    "分子对接",
+    "分子动力学",
+    "上位性计算",
+    "run compute",
+    "run computation",
+    "run job",
+    "submit job",
+    "structure prediction",
+    "de novo design",
+    "sequence design",
+    "macrocycle design",
+    "cyclic peptide design",
+    "molecular docking",
+    "md simulation",
+)
+
+
+def _purpose_requires_compute(
+    *,
+    focus: str | None,
+    expected_delivery: str | None,
+    deliverable_stage: str | None,
+    route_intent: str | None,
+    inherited_capabilities: Iterable[str] = (),
+) -> bool:
+    """Inspect a delegation's actual work purpose separately from its inherited permission ceiling."""
+    stage = (deliverable_stage or "").strip().lower()
+    route = (route_intent or "").strip().lower()
+    if stage in _ANALYSIS_PURPOSE_STAGES or route in _ANALYSIS_PURPOSE_STAGES:
+        return False
+    if stage in _COMPUTE_PURPOSE_STAGES or route in _COMPUTE_PURPOSE_STAGES:
+        return True
+
+    text = f"{focus or ''} {expected_delivery or ''}".strip().lower()
+    if not text:
+        return False
+    if any(marker in text for marker in _NON_COMPUTE_PURPOSE_MARKERS):
+        return False
+    if any(phrase in text for phrase in _COMPUTE_PURPOSE_PHRASES):
+        return True
+    for cap in inherited_capabilities or ():
+        if not isinstance(cap, str) or _is_non_compute_capability_id(cap):
+            continue
+        low_cap = cap.strip().lower()
+        base_cap = low_cap.rsplit("@", 1)[0]
+        if (low_cap and low_cap in text) or (len(base_cap) >= 5 and base_cap in text):
+            return True
+    return False
+
+
 def classify_seat_category(
     *,
     scope: str,
@@ -499,6 +603,11 @@ def classify_seat_category(
     compute_design_modules: Iterable[str] | None = None,
     compute_design_tags: Iterable[str] | None = None,
     science_analysis_modules: Iterable[str] | None = None,
+    capabilities_inherited: bool = False,
+    focus: str | None = None,
+    expected_delivery: str | None = None,
+    deliverable_stage: str | None = None,
+    route_intent: str | None = None,
 ) -> str:
     del seat_rules  # Reserved for profile-aware classification hooks.
     scope_text = (scope or "").strip()
@@ -515,12 +624,21 @@ def classify_seat_category(
     )
     caps = tuple(capabilities or ())
     cards = tuple(capability_cards or ())
+    # Separate inherited permission ceiling from explicitly requested task capabilities.
+    explicit_caps = () if capabilities_inherited else caps
+    explicit_cards = () if capabilities_inherited else cards
     if isinstance(requested_seat_category, str) and requested_seat_category.strip():
         req_cat = requested_seat_category.strip()
         if (
             req_cat == "science_analysis"
             and (scope_text.startswith("module:") or mod)
-            and _is_compute_design(mod, caps, cards, compute_modules=comp_modules, compute_tags=comp_tags)
+            and _is_compute_design(
+                mod,
+                explicit_caps,
+                explicit_cards,
+                compute_modules=comp_modules,
+                compute_tags=comp_tags,
+            )
         ):
             return "compute_design"
         return req_cat
@@ -539,22 +657,38 @@ def classify_seat_category(
         tool_set = {t for t in (tools or ()) if isinstance(t, str)}
         if mod == "evidence_audit":
             return "evidence_audit"
-        if _is_compute_design(mod, caps, cards, compute_modules=comp_modules, compute_tags=comp_tags):
+        if _is_compute_design(
+            mod,
+            explicit_caps,
+            explicit_cards,
+            compute_modules=comp_modules,
+            compute_tags=comp_tags,
+        ):
             return "compute_design"
         if "gx_review_evidence" in tool_set and "gx_decide_revision" not in tool_set:
             return "evidence_audit"
         if mod in sci_modules:
             return "science_analysis"
-        non_excluded_caps = any(not _is_non_compute_capability_id(c) for c in caps if isinstance(c, str))
+        if capabilities_inherited:
+            if _purpose_requires_compute(
+                focus=focus,
+                expected_delivery=expected_delivery,
+                deliverable_stage=deliverable_stage,
+                route_intent=route_intent,
+                inherited_capabilities=caps,
+            ):
+                return "compute_design"
+            return "science_analysis"
+        non_excluded_caps = any(not _is_non_compute_capability_id(c) for c in explicit_caps if isinstance(c, str))
         non_excluded_cards = any(
             isinstance(card, Mapping)
             and not any(
                 _is_non_compute_capability_id(card.get(k))
                 for k in ("capability_version", "capability_id", "id", "name")
             )
-            for card in cards
+            for card in explicit_cards
         )
-        if "gx_decide_revision" in tool_set and (non_excluded_caps or (not caps and non_excluded_cards)):
+        if "gx_decide_revision" in tool_set and (non_excluded_caps or (not explicit_caps and non_excluded_cards)):
             return "compute_design"
         return "science_analysis"
     return "worker"
@@ -570,6 +704,11 @@ def resolve_seat_spec(
     capability_cards: Iterable[Mapping[str, Any]] = (),
     tools: Iterable[str] = (),
     requested_seat_category: str | None = None,
+    capabilities_inherited: bool = False,
+    focus: str | None = None,
+    expected_delivery: str | None = None,
+    deliverable_stage: str | None = None,
+    route_intent: str | None = None,
 ) -> dict[str, Any]:
     from ..hostobs import host_policy
     from . import profiles
@@ -604,6 +743,11 @@ def resolve_seat_spec(
         compute_design_modules=classification.get("compute_design_modules"),
         compute_design_tags=classification.get("compute_design_tags"),
         science_analysis_modules=classification.get("science_analysis_modules"),
+        capabilities_inherited=capabilities_inherited,
+        focus=focus,
+        expected_delivery=expected_delivery,
+        deliverable_stage=deliverable_stage,
+        route_intent=route_intent,
     )
 
     rule = seat_rules.get(seat_category)

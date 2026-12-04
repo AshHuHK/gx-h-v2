@@ -977,7 +977,7 @@ def query(conn, run_id, brief, args, inputs):
             if k in row and row[k] is not None:
                 extra_meta[k] = row[k]
         rsi_hints = []
-        if row["kind"] == "method":
+        if row["kind"] == "method" and not conn.in_transaction:
             try:
                 from . import cross_run_rsi, upgrade_flags
                 rsi_pol = upgrade_flags.rsi_rollout_policy(conn, run_id)

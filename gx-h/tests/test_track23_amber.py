@@ -17,6 +17,14 @@ def job_script(package, filename):
 
 
 class AmberDiagnostics(unittest.TestCase):
+    def test_new_work_selects_the_diagnostic_version_and_honors_an_explicit_pin(self):
+        from gx_core.p0.version_routing import resolve_with_receipt
+
+        family = "colabfold-af2-fold"
+        scope = dict(enabled={family + "@2", family + "@3"}, selectable=set(), disabled=set(), is_banned=lambda _: False)
+        self.assertEqual(resolve_with_receipt(family, scope)[0], family + "@3")
+        self.assertEqual(resolve_with_receipt(family + "@2", scope)[0], family + "@2")
+
     def test_amber_failure_retains_only_matching_unrelaxed_coordinates(self):
         script = job_script('org.gx.model-colabfold','colabfold_af2_fold.py')
         spec = importlib.util.spec_from_file_location('gx_test_colabfold',script)

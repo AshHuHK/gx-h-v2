@@ -161,7 +161,10 @@
       "compatibility_confirmed": true,
       "default_when_flag_off": true,
       "verification_summary": "Verified default for new authorized requests. Retains repeated observations with their provenance and projects the actual conditions used. Explicit historical version pins remain unchanged.",
-      "historical_bindings_preserved": true
+      "historical_bindings_preserved": true,
+      "verified_fallback_versions": [
+        "enzyme-epistasis-review@2"
+      ]
     },
     "enzyme-catapro": {
       "candidate_newer_version": "enzyme-catapro@3",
@@ -188,6 +191,22 @@
       "compatibility_confirmed": true,
       "default_when_flag_off": true,
       "verification_summary": "The new binding checks input materials before dispatch; explicitly versioned historical jobs retain their original binding.",
+      "historical_bindings_preserved": true
+    },
+    "horizyn1-author-search": {
+      "candidate_newer_version": "horizyn1-author-search@3",
+      "verified_default_version": "horizyn1-author-search@3",
+      "compatibility_confirmed": true,
+      "default_when_flag_off": true,
+      "verification_summary": "The diagnostic release records native stage timing and requires an actual ranking.",
+      "historical_bindings_preserved": true
+    },
+    "colabfold-af2-fold": {
+      "candidate_newer_version": "colabfold-af2-fold@3",
+      "verified_default_version": "colabfold-af2-fold@3",
+      "compatibility_confirmed": true,
+      "default_when_flag_off": true,
+      "verification_summary": "The diagnostic release retains checked unrelaxed coordinates when requested relaxation fails.",
       "historical_bindings_preserved": true
     }
   }

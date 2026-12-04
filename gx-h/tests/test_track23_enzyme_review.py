@@ -12,6 +12,13 @@ from gx_core.persistence import store
 
 
 class DuplicateReview(unittest.TestCase):
+    def test_earlier_authorization_keeps_its_verified_review_version(self):
+        from gx_core.p0.version_routing import resolve_with_receipt
+
+        family = "enzyme-epistasis-review"
+        scope = dict(enabled={family + "@1", family + "@2"}, selectable=set(), disabled=set(), is_banned=lambda _: False)
+        self.assertEqual(resolve_with_receipt(family, scope)[0], family + "@2")
+
     def test_default_review_job_exports_both_observations_in_either_order(self):
         observed = [{"variant_id": ident, "stage": "initial_rate_kinetics", "endpoint": "kcat",
                      "value": value, "unit": "s^-1", "condition_key": "one", "source_ref": source}

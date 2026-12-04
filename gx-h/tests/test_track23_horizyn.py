@@ -17,6 +17,14 @@ def job_script(package, filename):
 
 
 class PredictionDiagnostics(unittest.TestCase):
+    def test_new_work_selects_the_diagnostic_version_and_honors_an_explicit_pin(self):
+        from gx_core.p0.version_routing import resolve_with_receipt
+
+        family = "horizyn1-author-search"
+        scope = dict(enabled={family + "@2", family + "@3"}, selectable=set(), disabled=set(), is_banned=lambda _: False)
+        self.assertEqual(resolve_with_receipt(family, scope)[0], family + "@3")
+        self.assertEqual(resolve_with_receipt(family + "@2", scope)[0], family + "@2")
+
     def test_timeout_records_last_stage_without_publishing_a_ranking(self):
         from threading import Event, Thread
         with tempfile.TemporaryDirectory() as tmp:

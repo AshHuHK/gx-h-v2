@@ -112,6 +112,11 @@ def _summarize_review_artifact(ref: str, sha256: str, doc: Mapping[str, Any]) ->
         for c in (doc.get("cohorts") or ())
         if isinstance(c, dict) and "endpoint" in c and "n_paired" in c
     }
+    if doc.get("schema") == "gx.glycosidase_activity_review/3":
+        paired = {}
+        for c in doc.get("cohorts") or ():
+            paired.setdefault(c["endpoint"], set()).update(c.get("observed_log2_ratio_to_wt") or {})
+        cohorts_paired = {ep: len(subjects) for ep, subjects in paired.items()}
     conditions = {
         k: doc[k]
         for k in ("substrate_id", "temperature_c", "ph", "duration_minutes")
@@ -141,6 +146,8 @@ def _summarize_review_artifact(ref: str, sha256: str, doc: Mapping[str, Any]) ->
         "target_endpoint_status": target_status,
         "target_endpoint_reason_code": target_reason,
         "target_endpoint": target_ep,
+        **({"unmatched_cohorts": list(target_eval.get("unmatched_cohorts") or ())}
+           if target_eval and doc.get("schema") == "gx.glycosidase_activity_review/3" else {}),
         "per_endpoint_paired": cohorts_paired,
         "favorable_vs_observed": fvo,
         "prospective_holdout_evaluation": doc.get("prospective_holdout_evaluation"),
@@ -313,6 +320,9 @@ def _statistic_text(row, zh):
         else:
             text += (f": received {row['n_received']}, located {row['n_located']}, used {row['n_used']}; "
                      f"mean {row['value']:.6g}, range {row['min']:.6g}–{row['max']:.6g} {row.get('unit') or ''}")
+    reference = row.get("reference")
+    if isinstance(reference, dict) and isinstance(reference.get("value"), (int, float)):
+        text += f" (vs {reference.get('subject') or 'reference'} {reference['value']:.6g} {reference.get('unit') or ''})"
     if row.get("directions"):
         text += f" ({', '.join(row['directions'])})"
     if row.get("judgment_note"):
@@ -366,7 +376,7 @@ def build_projection(
             continue
         if not isinstance(doc, dict):
             continue
-        if doc.get("schema") in ("gx.glycosidase_activity_review/1", "gx.glycosidase_activity_review/2"):
+        if doc.get("schema") in ("gx.glycosidase_activity_review/1", "gx.glycosidase_activity_review/2", "gx.glycosidase_activity_review/3"):
             reviews.append(_summarize_review_artifact(row["artifact_ref"], row["sha256"], doc))
         elif doc.get("schema") in ("gx.enzyme_epistasis_review/1", "gx.enzyme_epistasis_review/2", "gx.enzyme_epistasis_review/3", "gx.enzyme_epistasis_review/4"):
             epistasis_reviews.append(_summarize_epistasis_artifact(row["artifact_ref"], row["sha256"], doc))
@@ -553,6 +563,12 @@ def render_markdown(summary: Mapping[str, Any], *, zh: bool = True) -> str:
             )
         lines.append("")
         for r in reviews:
+            for mismatch in r.get("unmatched_cohorts", ()):
+                lines.append(f"- {mismatch['endpoint']} · {' / '.join(mismatch.get('differences', []))} · {r['artifact_ref']}")
+            if r.get("schema") == "gx.glycosidase_activity_review/3":
+                for method, audit in (r.get("training_overlap_by_method") or {}).items():
+                    sources = ", ".join(audit.get("evidence_sources") or ()) or "unknown"
+                    lines.append(f"- {method} · training overlap {audit['status']} · {audit.get('recorded_note') or '—'} · {sources}")
             for exp in r.get("exploratory_analyses") or ():
                 heading = "### 探索性敏感度分析（非正式门槛）" if zh else "### Exploratory Sensitivity Analysis (Non-Formal)"
                 lines.extend([

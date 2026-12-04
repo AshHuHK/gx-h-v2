@@ -289,6 +289,10 @@
       "sha256": "e61420aadba33a72de5f52d87e4474c4a9443e63d3aacf28b9eb958134f15f96"
     },
     {
+      "path": "org.gx.glycosidase-activity/1.3.0",
+      "sha256": "2d22db91b052e5552889325ea1e058964a71b50f6607c753bf07573e8cc1727c"
+    },
+    {
       "path": "org.gx.food-trehalase-design/1.0.0",
       "sha256": "daf2da3fd7e307565ce41f1d448ceb9a069825ca5059367d0ea801aefa617728"
     },
@@ -1000,6 +1004,9 @@
       ],
       "org.gx.enzyme-epistasis@1.5.0": [
         "enzyme-epistasis-review@4"
+      ],
+      "org.gx.glycosidase-activity@1.3.0": [
+        "glycosidase-activity-review@4"
       ]
     },
     "trehalase_design": {

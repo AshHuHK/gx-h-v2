@@ -217,7 +217,9 @@ def resolve_with_receipt(
         if not historical
         else None
     )
-    default_when_flag_off = isinstance(fam_cfg, dict) and bool(fam_cfg.get("default_when_flag_off"))
+    off_setting = fam_cfg.get("default_when_flag_off") if isinstance(fam_cfg, dict) else False
+    # A newly opted-in family may leave an older authorization on its original selection policy.
+    default_when_flag_off = off_setting in eligible if isinstance(off_setting, str) else bool(off_setting)
     fam = fam_cfg if (formal_on or default_when_flag_off) else None
     quarantined: set[str] = set()
     quarantined_reasons: dict[str, list[str]] = {}

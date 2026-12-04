@@ -1,0 +1,36 @@
+{
+  "id": "org.gx.glycosidase-activity",
+  "version": "1.3.0",
+  "api_version": "1.0",
+  "kind": "bundle",
+  "entrypoint": "plugin:register",
+  "gx_compat": ">=3.0,<4.0",
+  "dependencies": [
+    {
+      "id": "org.gx.glycosidase-stability",
+      "version": "1.1.0"
+    },
+    {
+      "id": "org.gx.glycosidase-activity",
+      "version": "1.1.0"
+    }
+  ],
+  "labels": {
+    "gx_capability_collections": "enzyme_activity",
+    "gx_catalog_aliases": "enzyme activity review,glycosidase review,酶活性联评,酶突变体综合评审",
+    "gx_capability_tags": "enzyme_activity,kinetics,glycosidase,paired_mutations,stage_aware_review"
+  },
+  "extensions": [
+    {
+      "id": "glycosidase-activity-review",
+      "contract": "capability",
+      "version": "4.0"
+    },
+    {
+      "id": "glycosidase-activity-review-binding",
+      "contract": "goal_method",
+      "version": "4.0"
+    }
+  ],
+  "description": "Stage-aware enzyme CPU joint review (@3): backward-compatible 5-input dispatch plus optional review context and raw assay verification, separating initial-rate kinetics, post-preheat residual activity, continuous timepoint rate, and cumulative yield, with dual observed denominators, holdout evidence accounting, per-model training overlap status, and optional exploratory sensitivity analyses."
+}

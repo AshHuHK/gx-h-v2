@@ -128,15 +128,17 @@
       "historical_bindings_preserved": true
     },
     "glycosidase-activity-review": {
-      "candidate_newer_version": "glycosidase-activity-review@3",
-      "verified_default_version": "glycosidase-activity-review@3",
+      "candidate_newer_version": "glycosidase-activity-review@4",
+      "verified_default_version": "glycosidase-activity-review@4",
       "verified_fallback_versions": [
+        "glycosidase-activity-review@3",
         "glycosidase-activity-review@2"
       ],
       "legacy_verified_version": "glycosidase-activity-review@1",
       "compatibility_confirmed": true,
-      "verification_summary": "glycosidase-activity-review@3 (org.gx.glycosidase-activity@1.2.0) preserves 5-input legacy dispatch compatibility while adding stage/dimension-aware target-endpoint verification across initial-rate, post-preheat residual, continuous timepoint rate, and cumulative yield stages, raw assay byte verification when received, dual observed denominators, verifiable holdout denominator, per-model training-overlap classification, and optional exploratory sensitivity analyses; @2 and @1 remain authorized for explicit pins and historical replay.",
-      "historical_bindings_preserved": true
+      "verification_summary": "Verified new input and evidence handling; earlier explicit and historical bindings remain available.",
+      "historical_bindings_preserved": true,
+      "default_when_flag_off": "glycosidase-activity-review@4"
     },
     "rfpeptides-macrocycle-design": {
       "candidate_newer_version": "rfpeptides-macrocycle-design@2",

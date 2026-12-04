@@ -1685,6 +1685,41 @@
       }
     },
     {
+      "capability_version": "glycosidase-activity-review@4",
+      "provider": "org.gx.glycosidase-activity@1.3.0",
+      "portable_sha256": "8092f32927eb08bf1d417477e101d608cb07878db63f4dbad8a4315ee38ac6ae",
+      "provider_sha256": "2d22db91b052e5552889325ea1e058964a71b50f6607c753bf07573e8cc1727c",
+      "views": [
+        "evaluation"
+      ],
+      "resource_form": "evaluation",
+      "implementation_mode": "deterministic_algorithm",
+      "step_purposes": [
+        "comparison",
+        "review"
+      ],
+      "taxonomy_paths": [
+        {
+          "domain": "enzyme_engineering",
+          "domain_zh": "酶工程",
+          "activity": "variant_evaluation",
+          "activity_zh": "突变体综合评测",
+          "task": "multi_model_enzyme_review",
+          "task_zh": "多模型酶评测汇总"
+        }
+      ],
+      "object_tags": [
+        "enzyme",
+        "酶"
+      ],
+      "produces": {
+        "entity_type": "enzyme_evaluation_summary"
+      },
+      "acts_on": {
+        "evaluated_entity": "enzyme_variants"
+      }
+    },
+    {
       "capability_version": "glycosidase-activity-review@2",
       "provider": "org.gx.glycosidase-activity@1.1.0",
       "portable_sha256": "ed0681094d2d3829dad7dff449a0ce169724ee15eb2f4ae034dfdc35c32eed84",

@@ -21,6 +21,8 @@ from ..persistence import store
 EVENT = "gx.evidence.delivered"
 SUBJECT = "evidence_delivery"
 BYTE_VIEW = "gx.artifact.text/1"
+MESSAGE_VIEW = "gx.handoff.message/2"
+ARTIFACT_REF = re.compile(r"\bgxa_[a-zA-Z0-9_-]+")
 
 
 def _digest(text):
@@ -287,9 +289,9 @@ def _covers(ranges, start, stop):
     return False
 
 
-def original_inspected(conn, scope, cursor, recipient, ref, segment=None):
-    """Check actual coverage using indexed metadata. Safe while composing a brief or closing."""
-    facts = receipt_metadata(conn, scope, cursor, recipient, ref, kinds=("RAW_SPAN", "DOCUMENT"))
+def original_inspected(conn, scope, cursor, recipient, ref, segment=None, *, metadata=None):
+    """Check actual coverage using indexed metadata. A summary is never an original read."""
+    facts = metadata if metadata is not None else receipt_metadata(conn, scope, cursor, recipient, ref)
     if not facts:
         return False
     if any(f["range_spec"]["unit"] == "json" for f in facts):
@@ -317,6 +319,14 @@ def original_inspected(conn, scope, cursor, recipient, ref, segment=None):
         if bounds and _covers(byte_ranges, *json.loads(bounds)):
             return True
     return False
+
+
+def material_review(conn, scope, cursor, recipient, ref, segment):
+    facts = receipt_metadata(conn, scope, cursor, recipient, ref)
+    if original_inspected(conn, scope, cursor, recipient, ref, segment, metadata=facts):
+        return "inspected"
+    if segment is None and any(f["delivery_kind"] == "SUMMARY" and f["parser_version"] == MESSAGE_VIEW for f in facts):
+        return "delegated_summary_received"
 
 
 def _prose(meta):
@@ -493,8 +503,39 @@ def source_passages(conn, receipts):
     return list(unique.values())
 
 
-def _mentioned_refs(text):
-    return set(re.findall(r"\bgxa_[a-zA-Z0-9_-]+", text))
+def _block_label(line):
+    """Return a block's leading source label and the content following it on this line."""
+    line = line.lstrip()
+    marker, space, body = line.partition(" ")
+    if space and (marker in ("-", "*", "+") or marker[:-1].isdecimal() and marker[-1:] in (".", ")")):
+        line = body.lstrip()
+    match = ARTIFACT_REF.match(line)
+    if match:
+        rest = line[match.end():].lstrip()
+        if not rest or rest.startswith((":", "：")):
+            return match.group(), rest[1:].strip()
+    return None, line
+
+
+def _message_blocks(text):
+    """Unwrap Markdown quote containers before identifying the single owner of a block."""
+    lines, label, depth, has_content = [], None, 0, False
+    for line in [*text.splitlines(), ""]:
+        body, level = line, 0
+        while body.lstrip(" ").startswith(">"):
+            body = body.lstrip(" ")[1:].removeprefix(" ")
+            level += 1
+        next_label, content = _block_label(body)
+        if lines and (not body.strip() or next_label or depth != level):
+            block = "\n".join(lines)
+            if has_content:
+                yield block, {label} if label else set()
+            lines, label, has_content = [], None, False
+        if body.strip():
+            lines.append(body)
+            label = next_label or label
+            has_content = has_content or bool(content.strip())
+        depth = level
 
 
 def _page_text(conn, fact):
@@ -545,11 +586,9 @@ def _read_quotations(conn, meta, reads):
                 yield literal, spec, fact
 
 
-def record_message(conn, root, turn, message_id, reader, text, refs, *, module_report=None, as_of_seq=None,
-                   source_quotations=(), stage="PARENT_RECEIVED"):
-    """One accepted message can establish several independently replayable delivery facts."""
-    if not text or not reader or not root["task_id"]:
-        return
+def _record_block(conn, root, turn, message_id, reader, text, refs, *, module_report, as_of_seq,
+                  source_quotations, stage):
+    """Use the cited block or sealed finding as the common basis for both kinds of receipt."""
     run, recipient = root["run_id"], root["thread_id"]
     from .v62_sources import head_seq
     cursor = head_seq(conn) if as_of_seq is None else as_of_seq
@@ -561,7 +600,7 @@ def record_message(conn, root, turn, message_id, reader, text, refs, *, module_r
     # Uncited ordinary answers may still transmit a uniquely attributable complete read passage.
     candidates = cited or {row[0] for row in conn.execute("""SELECT DISTINCT subject_id FROM events
         WHERE run_id=? AND kind=? AND actor=? AND event_id<=?""", (run, EVENT, reader, cursor))}
-    matches, summaries = {}, {}
+    matches, summaries, inspected = {}, {}, {}
     for ref in sorted(candidates):
         if not module_report and ref not in visible:
             continue
@@ -569,10 +608,26 @@ def record_message(conn, root, turn, message_id, reader, text, refs, *, module_r
                             (run,ref)).fetchone()
         if not meta:
             continue
-        reads = receipt_metadata(conn, run, cursor, reader, ref)
+        reads = [r for r in receipt_metadata(conn, run, cursor, reader, ref)
+                 if r["reader_id"] == reader and
+                 (r["delivery_kind"] == "RAW_SPAN" or r["range_spec"]["unit"] == "json")]
+        if reads:
+            inspected[ref] = meta["sha256"]
         if ref in cited and (reads or ref == module_report):
             summaries[ref] = meta["sha256"]
         matches.setdefault(ref, []).extend(_read_quotations(conn, meta, reads))
+    if not module_report and not cited:
+        # Without a label, use uniquely attributable words or the sole inspected original.
+        owners = {ref for ref, quotes in matches.items() if any(words in text for words, _, _ in quotes)}
+        if not owners:
+            owners = set(ARTIFACT_REF.findall(text)) or inspected.keys()
+        if len(owners) != 1:
+            return
+        owner, = owners
+        if owner not in inspected:
+            return
+        summaries[owner] = inspected[owner]
+        matches = {owner: matches[owner]}
     for literal, spec, fact in source_quotations:
         matches.setdefault(fact["artifact_ref"], []).append((literal, spec, fact))
     options_by_literal = {}
@@ -585,9 +640,9 @@ def record_message(conn, root, turn, message_id, reader, text, refs, *, module_r
         pinned = [(fact, spec) for words, spec, fact in source_quotations if words == literal]
         refs = {key[0] for key in options}
         if len(refs) > 1:
-            # A bound finding or an explicit label can resolve words shared by independent originals.
-            refs = {fact["artifact_ref"] for fact,_ in pinned if fact.get("evidence_ref")} or {
-                ref for ref in refs if re.search(re.escape(ref) + r"""[\s:："“']+""" + re.escape(literal), text)}
+            # Native labels already selected the candidates. A signed finding can
+            # additionally pinpoint a passage shared by distinct source instances.
+            refs = {fact["artifact_ref"] for fact,_ in pinned if fact.get("evidence_ref")}
         for ref in refs:
             by_view = {}
             for (source, parser, _), (fact, spec) in options.items():
@@ -606,7 +661,18 @@ def record_message(conn, root, turn, message_id, reader, text, refs, *, module_r
                         "RAW_SPAN", fact["parser_version"], spec, via=spec.get("receipt_id") or fact["event_seq"], stage=stage)
     for ref, sha in summaries.items():
         _record(conn, run, ref, sha, reader, recipient, root["task_id"], turn, message_id, "SUMMARY",
-                "gx.handoff.message/1", {"unit": "document"}, text=text, via=module_report, stage=stage)
+                MESSAGE_VIEW, {"unit": "document"}, text=text, via=module_report, stage=stage)
+
+
+def record_message(conn, root, turn, message_id, reader, text, refs=(), *, module_report=None, as_of_seq=None,
+                   source_quotations=(), stage="PARENT_RECEIVED"):
+    """Native prose and the typed fields of a signed report use the same evidence ledger."""
+    if not text or not reader or not root["task_id"]:
+        return
+    blocks = ((text, refs),) if module_report else _message_blocks(text)
+    for body, sources in blocks:
+        _record_block(conn, root, turn, message_id, reader, body, sources, module_report=module_report,
+                      as_of_seq=as_of_seq, source_quotations=source_quotations, stage=stage)
 
 
 def _report_quotations(conn, run, scope, quotes):
@@ -710,4 +776,4 @@ def record_native_message(conn, root, turn, item):
                 kind="gx.native_message.received", subject_kind="native_message", subject_id=key,
                 payload=dict(sender=child, recipient=parent, turn_id=turn, message_id=message_id,
                              content_sha256=_digest(body), observed_stage="PARENT_RECEIVED", model_input_status="UNOBSERVED"))
-            record_message(conn, root, turn, message_id, child, body, _mentioned_refs(body), as_of_seq=cursor)
+            record_message(conn, root, turn, message_id, child, body, as_of_seq=cursor)

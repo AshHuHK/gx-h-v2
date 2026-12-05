@@ -467,26 +467,28 @@ def supplement(conn, run_id, source_id):
     else:
         origin = {"kind": "UNKNOWN", "reason_code": "ORIGIN_UNPROVEN", "history_complete": False}
     assets = ArtifactService(conn)
-    out = assets.publish_bytes(
-        namespace=run_id + "/sources",
-        rel_path=source_id + ".json",
-        kind="operator_source",
-        data=ids.canonical_json(document),
-        run_id=run_id,
-        actor="operator",
-        media_type="application/json",
-        provenance={"source_id": source_id},
-        evidence_origin=origin,
-        origin="INGEST",
-    )
-    record_observation(conn, run_id, out.artifact_ref, source=source_id)
-    conn.execute(
-        "UPDATE sources SET provenance_json=json_set(provenance_json,'$.review_artifact_ref',?), "
-        "blob_artifact_ref=CASE WHEN blob_sha256 IS NULL THEN coalesce(blob_artifact_ref,?) ELSE blob_artifact_ref END, "
-        "blob_sha256=CASE WHEN blob_artifact_ref IS NULL THEN coalesce(blob_sha256,?) ELSE blob_sha256 END "
-        "WHERE source_id=?",
-        (out.artifact_ref, out.artifact_ref, out.sha256, source_id),
-    )
+    with store.transaction(conn):
+        out = assets.publish_bytes(
+            namespace=run_id + "/sources",
+            rel_path=source_id + ".json",
+            kind="operator_source",
+            data=ids.canonical_json(document),
+            run_id=run_id,
+            actor="operator",
+            media_type="application/json",
+            provenance={"source_id": source_id},
+            evidence_origin=origin,
+            origin="INGEST",
+        )
+        assets.discard_on_rollback(out)
+        record_observation(conn, run_id, out.artifact_ref, source=source_id)
+        conn.execute(
+            "UPDATE sources SET provenance_json=json_set(provenance_json,'$.review_artifact_ref',?), "
+            "blob_artifact_ref=CASE WHEN blob_sha256 IS NULL THEN coalesce(blob_artifact_ref,?) ELSE blob_artifact_ref END, "
+            "blob_sha256=CASE WHEN blob_artifact_ref IS NULL THEN coalesce(blob_sha256,?) ELSE blob_sha256 END "
+            "WHERE source_id=?",
+            (out.artifact_ref, out.artifact_ref, out.sha256, source_id),
+        )
     return {"artifact_ref": out.artifact_ref, "review_status": "pending"}
 
 

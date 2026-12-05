@@ -280,6 +280,7 @@ class EvidenceQuery:
         self._nodes = {}
         self._measurement_rows = None
         self._endpoint_rows = {}
+        self.prepare_slice_origins = False
 
     @classmethod
     def current(cls, conn, scope_id, recipient_seat):
@@ -358,7 +359,7 @@ class EvidenceQuery:
         return self._nodes[ref]
 
     def _read_node(self, ref):
-        row = self.conn.execute("""SELECT a.run_id,a.job_id,a.origin,a.sha256,a.provenance_json,e.event_id,
+        row = self.conn.execute("""SELECT a.run_id,a.job_id,a.origin,a.sha256,a.provenance_json,a.put_by,e.event_id,
             json_extract(e.payload_json,'$.evidence_origin') FROM artifacts a JOIN events e
             ON e.subject_kind='artifact' AND e.subject_id=a.artifact_ref AND e.run_id=a.run_id
             AND e.kind='artifact.published' AND e.event_id<=? WHERE a.artifact_ref=? AND a.published=1
@@ -366,7 +367,7 @@ class EvidenceQuery:
             (self.as_of_seq, ref)).fetchone()
         if row is None:
             return None
-        scope, job, origin, blob_sha, provenance, seq, recorded = row
+        scope, job, origin, blob_sha, provenance, publisher, seq, recorded = row
         snap_seq, snapshot = self._snapshot(scope)
         fact = json.loads(recorded) if recorded else self._legacy_origin(
             ref, scope, job, origin, blob_sha, json.loads(provenance or "{}"), snapshot)
@@ -375,6 +376,12 @@ class EvidenceQuery:
                 fact = self._settled_origin(scope, ref) or fact
             elif origin == "INGEST":
                 fact = self._observed_origin(scope, ref, blob_sha) or fact
+        if publisher == "gx_consumption_gate" and "member_source_groups" not in fact:
+            details = json.loads(provenance or "{}")
+            if details.get("parent_cohort_artifact_ref") in fact.get("parents", ()):
+                from .consumption_gate import archived_slice_origin
+                fact.update(archived_slice_origin(self.conn, scope, ref, blob_sha, details, seq,
+                                                  prepare=self.prepare_slice_origins))
         node = {"artifact_ref": ref, "scope_id": scope, "blob_sha": blob_sha, "published_seq": seq, **fact}
         flags = self.conn.execute("""SELECT s.status,s.retraction_status,e.event_id,e.kind
             FROM sources s LEFT JOIN events e ON e.subject_kind='source' AND e.subject_id=s.source_id
@@ -403,7 +410,14 @@ class EvidenceQuery:
                     node["source_state"] = "HISTORY_INCOMPLETE"
         return node
 
-    def _source(self, ref):
+    def _alternative_state(self, group, scope, examining):
+        # An unopened or partly withdrawn alternative set cannot identify the original instance.
+        for candidate in group:
+            if candidate in examining or self._source(candidate, examining, scope=scope).reason_code != "SOURCE_RETRACTED":
+                return "ORIGIN_UNPROVEN"
+        return "SOURCE_RETRACTED" if group else "ORIGIN_UNPROVEN"
+
+    def _source(self, ref, examining=frozenset(), *, scope=None):
         basis = {"scope_id": self.scope_id, "as_of_seq": self.as_of_seq, "rule_version": self.rule_version,
                  "recipient_seat": self.recipient_seat, "artifact_ref": ref, "lineage": []}
         seen, rooted, dependents, gaps = set(), set(), {}, []
@@ -414,14 +428,16 @@ class EvidenceQuery:
                 continue
             seen.add(name)
             node = self._node(name)
-            if not node or (name == ref and node["scope_id"] != self.scope_id):
+            if not node or (name == ref and node["scope_id"] != (scope or self.scope_id)):
                 gaps.append("ORIGIN_UNPROVEN")
                 continue
             basis["lineage"].append(node)
             if state := node.get("source_state"):
                 gaps.append(state)
             if node.get("kind") == "DERIVED_SAME_SOURCE":
-                parents = [*(node.get("parents") or []), *(node.get("member_artifact_refs") or [])]
+                parents = [*node.get("parents", ()), *node.get("member_artifact_refs", ())]
+                for group in node.get("member_source_groups", ()):
+                    gaps.append(self._alternative_state(group, node["scope_id"], examining | {name}))
                 if not parents:
                     gaps.append("ORIGIN_UNPROVEN")
                 for parent in parents:

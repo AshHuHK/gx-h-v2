@@ -346,7 +346,7 @@ def attach(conn, brief, files, grant, cursor):
     for join in brief.get("research_joins", ()):
         join["question_id"] = index.joins[join["key"]]
     for item in items:
-        state = item.get("_outstanding") or _state(conn, brief, item, visible, as_of_seq=cursor)
+        state = item.get("_outstanding") or _material_state(conn, brief, item, visible, as_of_seq=cursor)
         item["state"] = state[0] if state else "inspected"
     if items:
         brief["core_materials"] = [{k:item[k] for k in (
@@ -363,7 +363,19 @@ def _reads(conn, rid, scope, ref, segment, visible, *, as_of_seq=None):
 
 
 def _state(conn, task, item, visible, *, as_of_seq=None):
+    """Return only the outstanding material state for the one-time closeout reminder."""
+    state = _material_state(conn, task, item, visible, as_of_seq=as_of_seq)
+    if state and state[0] not in ("inspected", "delegated_summary_received"):
+        return state
+
+
+def _material_state(conn, task, item, visible, *, as_of_seq=None):
+    from . import evidence_delivery, v62_sources
     rid, ref = task["run_id"], item["ref"]
+    cursor = v62_sources.head_seq(conn) if as_of_seq is None else as_of_seq
+    recipient = "LEAD" if task["scope"] == "run" else task["scope"]
+    def review(source):
+        return evidence_delivery.material_review(conn, rid, cursor, recipient, source, item.get("segment_id"))
     if item.get("identifiers"):
         if ref not in visible:
             return None
@@ -376,8 +388,8 @@ def _state(conn, task, item, visible, *, as_of_seq=None):
                 if provenance.get("source_identity_status") == "matched_accession":
                     original_ids.add(provenance.get("external_source", {}).get("accession", ""))
                 if aliases.intersection(str(x).casefold() for x in original_ids):
-                    if _reads(conn, rid, task["scope"], r[0], item.get("segment_id"), visible, as_of_seq=as_of_seq):
-                        return None
+                    if status := review(r[0]):
+                        return status, r[0]
                     acquired.append(r[0])
         if acquired:
             return ("acquired_unread", acquired[0])
@@ -393,8 +405,8 @@ def _state(conn, task, item, visible, *, as_of_seq=None):
             or window.get("has_more") or (window.get("has_more") is None and window.get("next_cursor"))
             for window in record.get("sources", []))):
         return ("query_incomplete", ref)
-    if _reads(conn, rid, task["scope"], ref, item.get("segment_id"), visible, as_of_seq=as_of_seq):
-        return None
+    if status := review(ref):
+        return status, ref
     is_report = conn.execute("SELECT 1 FROM v62_module_reports WHERE run_id=? AND report_ref=?",
                                         (rid,ref)).fetchone()
     return ("report_delivered_unread" if is_report else "acquired_unread",ref)

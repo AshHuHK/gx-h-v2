@@ -21,6 +21,8 @@ class NativeEvidenceHistory(RuleBasedStateMachine):
         self.messages = []
         self.step = 0
         for ref in self.refs:
+            # These named PI paragraphs must have an index for byte-to-segment comparison.
+            v62_sources._source(self.study.conn, self.study.run_id, ref)
             self.oracle.add(self.cursor(), "publish", ref, [], ref, True)
 
     def cursor(self):
@@ -40,16 +42,22 @@ class NativeEvidenceHistory(RuleBasedStateMachine):
         for i in range(3) if page else [paragraph]:
             self.oracle.add(self.cursor(), "receive", ref, self.child, "RAW_SPAN", self.paragraphs[i])
 
-    @rule(index=st.integers(0,1), paragraph=st.integers(0,2), cite=st.booleans(),
+    @rule(index=st.integers(0,1), paragraph=st.integers(0,2),
+          attribution=st.sampled_from(("single_label", "plain", "joint_mention")),
           quote=st.booleans(), wait=st.booleans())
-    def assistant_returns(self, index, paragraph, cite, quote, wait):
+    def assistant_returns(self, index, paragraph, attribution, quote, wait):
         ref = self.refs[index]
         words = self.paragraphs[paragraph] if quote else "I recommend reviewing the route."
-        text = ref + "\n" + words if cite else words
+        read = {r for r in self.refs if self.received(r, self.child)}
+        if attribution == "single_label":
+            text, candidates = ref + "\n" + words, read & {ref}
+        elif attribution == "joint_mention":
+            text, candidates = f"Re {self.refs[0]} and {self.refs[1]}: {words}", read
+        else:
+            text, candidates = words, read
         key = self.key()
-        matching = {r for r in self.refs if ("RAW_SPAN",words) in self.received(r,self.child)}
-        eligible = matching & {ref} if cite else matching
-        summarized = {ref} if cite and self.received(ref,self.child) else set()
+        eligible = {r for r in candidates if ("RAW_SPAN", words) in self.received(r, self.child)}
+        summarized = candidates.copy() if len(candidates) == 1 and attribution != "joint_mention" else set()
         notify(self.study, self.child, key, text, wait=wait)
         if len(eligible) == 1:
             (target,) = eligible
@@ -85,6 +93,12 @@ class NativeEvidenceHistory(RuleBasedStateMachine):
             assert all(r["reader_seat"]=="ASSISTANT" and r["recipient_seat"]=="LEAD" for r in rows)
             assert research_closeout._reads(s.conn,s.run_id,"run",ref,None,set(self.refs)) == any(
                 kind=="RAW_SPAN" for kind,_ in receipts)
+            task = {"run_id": s.run_id, "scope": "run"}
+            state = research_closeout._state(s.conn, task, {"ref": ref}, self.refs)
+            assert state == (None if receipts else ("acquired_unread", ref))
+            for i, text in enumerate(self.paragraphs, 1):
+                state = research_closeout._state(s.conn, task, {"ref": ref, "segment_id": f"p{i}"}, self.refs)
+                assert state == (None if ("RAW_SPAN", text) in receipts else ("acquired_unread", ref))
 
     def teardown(self):
         s = self.study

@@ -431,7 +431,8 @@ def export(conn, rid, directory, invocation, *, as_of_seq=None):
     # Serialize destination selection and immutable publication for this Run. The
     # report may be exported from multiple processes, including read-only replays.
     out.mkdir(parents=True, exist_ok=True)
-    run_fd = os.open(out, os.O_RDONLY | os.O_DIRECTORY)
+    run_dir = out
+    run_fd = os.open(run_dir, os.O_RDONLY | os.O_DIRECTORY)
     try:
         fcntl.flock(run_fd, fcntl.LOCK_EX)
         if review_requested or differs(out):
@@ -443,12 +444,12 @@ def export(conn, rid, directory, invocation, *, as_of_seq=None):
                 if not differs(out):
                     break
                 out = reviews / f"{version}.{revision}"
-        out.mkdir(parents=True, exist_ok=True)
-        with TemporaryDirectory(prefix=".gx-report-", dir=out) as temporary:
+        with TemporaryDirectory(prefix=".gx-report-", dir=run_dir) as temporary:
             staged = Path(temporary)
             for name, data in files.items():
                 write_native_bytes(staged / name, data.encode("utf-8"))
             verify_export(view, staged / "result.json", staged / "REPORT.md", regions=regions, files=files)
+            out.mkdir(parents=True, exist_ok=True)
             # Existing files here have identical bytes. On an interrupted publish,
             # roll back only the new directory entries installed by this attempt.
             installed = []

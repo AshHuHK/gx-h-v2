@@ -132,7 +132,7 @@ def verify_export(view: ReportView, result_file: Path, report_file: Path, *, reg
     if regions is None:
         from .research_page import page as render_page
         regions = {}
-        files = {"REPORT.md": render_page(view, regions=regions), **(files or {})}
+        files = {report_file.name: render_page(view, regions=regions), **(files or {})}
 
     def interval(key):
         if key not in regions:

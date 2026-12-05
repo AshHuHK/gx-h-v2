@@ -426,6 +426,32 @@ def _merge_eligibility_group(rows: Sequence[Mapping[str, Any]]) -> dict[str, Any
     return last
 
 
+def _receipt_member_groups(conn, run_id, receipt, outputs, cohort_ref):
+    """Keep the alternatives in one original settlement. Aliased output names may share one instance."""
+    groups = {}
+    default_criteria = (receipt.get("layer1_frozen_intent") or {}).get("evaluation_criteria_sha256") or receipt.get("criteria_sha256") or ""
+    for entry in receipt.get("consumption_eligibility") or ():
+        mid, sha = entry.get("member_id"), entry.get("structure_sha256")
+        if not mid or not sha:
+            continue
+        key = (mid, sha, entry.get("criteria_sha256") or default_criteria, entry.get("downstream_purpose") or PURPOSE_GENERAL)
+        ref = entry.get("artifact_ref")
+        name = entry.get("output_name")
+        if ref:
+            bound = ref == cohort_ref or conn.execute(
+                "SELECT 1 FROM artifacts WHERE run_id=? AND artifact_ref=? AND sha256=? AND published=1",
+                (run_id, ref, sha)).fetchone()
+            choices = {ref} if bound else set()
+        else:
+            matches = (outputs.get(name),) if name else outputs.values()
+            choices = {m["artifact_ref"] for m in matches if m and m.get("artifact_ref") and m.get("sha256") == sha}
+        # Every original declaration must be accounted for to prove the entire set.
+        previous = groups.get(key)
+        groups[key] = choices if previous is None else (previous | choices if previous and choices else set())
+    return [{"member_id": m, "sha256": sha, "criteria": criteria, "purpose": purpose, "refs": sorted(refs)}
+            for (m, sha, criteria, purpose), refs in groups.items()]
+
+
 def record_receipt_and_eligibility(
     tx: sqlite3.Connection,
     *,
@@ -453,7 +479,15 @@ def record_receipt_and_eligibility(
     default_criteria_sha = str(layer1.get("evaluation_criteria_sha256") or receipt_doc.get("criteria_sha256") or "")
     layer3 = receipt_doc.get("layer3_coordinate_recomputation") or {}
     schema_val = receipt_doc.get("schema_validation") or {}
+    # The scientific receipt pins the cohort it actually assessed, including a
+    # registered port with a provider-specific name. Older receipts used the canonical name.
+    cohort_name = layer1.get("cohort_output_name", "candidate-cohort.json")
+    cohort_pub = published_by_name.get(cohort_name) if cohort_name else None
+    cohort_ref = cohort_pub.get("artifact_ref") if isinstance(cohort_pub, Mapping) else None
+
     summary = {
+        "member_sources": _receipt_member_groups(tx, run_id, receipt_doc, published_by_name, cohort_ref),
+        "settlement_event_id": settlement_event_id,
         **({"unassessed_measurements": receipt_doc["unassessed_measurements"]}
            if receipt_doc.get("unassessed_measurements") else {}),
         "overall_scientific_verdict": receipt_doc.get("overall_scientific_verdict"),
@@ -508,12 +542,6 @@ def record_receipt_and_eligibility(
         ),
     )
 
-    # The scientific receipt pins the cohort it actually assessed, including a
-    # registered port with a provider-specific name. Older receipts used the canonical name.
-    cohort_name = layer1.get("cohort_output_name", "candidate-cohort.json")
-    cohort_pub = published_by_name.get(cohort_name) if cohort_name else None
-    cohort_ref = cohort_pub.get("artifact_ref") if isinstance(cohort_pub, Mapping) else None
-
     for entry in receipt_doc.get("consumption_eligibility") or ():
         member_id = str(entry.get("member_id") or "")
         struct_sha = str(entry.get("structure_sha256") or "")
@@ -525,12 +553,11 @@ def record_receipt_and_eligibility(
         out_name = entry.get("output_name")
         pub_match = published_by_name.get(str(out_name)) if out_name else None
         art_ref = (pub_match.get("artifact_ref") if isinstance(pub_match, Mapping) else None) or entry.get("artifact_ref")
-        if not art_ref and struct_sha:
-            for pname, pinfo in published_by_name.items():
-                if isinstance(pinfo, Mapping) and pinfo.get("sha256") == struct_sha:
-                    art_ref = pinfo.get("artifact_ref")
-                    out_name = out_name or pname
-                    break
+        if not art_ref and not out_name and struct_sha:
+            matches = {p["artifact_ref"] for p in published_by_name.values()
+                       if p.get("sha256") == struct_sha and p.get("artifact_ref")}
+            if len(matches) == 1:
+                art_ref, = matches
         reason_str = str(entry.get("reason") or "Recorded by scientific verification receipt")
         miss_json = json.dumps(list(entry.get("missing_dimensions") or ()), sort_keys=True)
         ver_json = json.dumps(list(entry.get("verified_dimensions") or ()), sort_keys=True)
@@ -1035,7 +1062,7 @@ def check_artifact_consumable(
     slice_parent = None
     if art["put_by"] == "gx_consumption_gate":
         slice_parent = json.loads(art["provenance_json"]).get("parent_cohort_artifact_ref")
-        _require_current_slice(conn, run_id, artifact_ref, through_event)
+        _require_current_slice(conn, run_id, artifact_ref, through_event, prepare=through_event is None and not conn.in_transaction)
 
     rows = _query_eligibility_rows(
         conn,
@@ -1414,11 +1441,110 @@ def check_artifact_consumable(
     }
 
 
-def _require_current_slice(conn, run_id, ref, cursor=None):
+def _settled_member_groups(conn, run_id, parent_ref, row):
+    """Recover the original selectors and the output list of this exact settlement."""
+    from .v62_sources import permits_evidence_io
+    summary = conn.execute("""SELECT summary_json FROM p0_sci_verification_receipts
+        WHERE run_id=? AND job_id=? AND receipt_sha256=? AND receipt_artifact_ref IS ?""",
+        (run_id, row["job_id"], row["receipt_sha256"], row["receipt_artifact_ref"])).fetchone()
+    facts = json.loads(summary[0]) if summary else {}
+    if facts.get("settlement_event_id") == row["settlement_event_id"] and "member_sources" in facts:
+        return facts["member_sources"]
+    if (not permits_evidence_io(conn) or not row["receipt_artifact_ref"] or not row["receipt_sha256"]):
+        return []
+    receipt = _read_cohort_doc_safe(conn, {"artifact_ref": row["receipt_artifact_ref"], "sha256": row["receipt_sha256"]})
+    if not receipt:
+        return []
+    settled = conn.execute("""SELECT json_extract(payload_json,'$.outputs') FROM events
+        WHERE event_id=? AND run_id=? AND subject_kind='job' AND subject_id=? AND kind='job.transition'
+        AND new_state='SUCCEEDED' AND json_type(payload_json,'$.outputs')='array'""",
+        (row["settlement_event_id"], run_id, row["job_id"])).fetchone()
+    outputs = {}
+    if settled:
+        items = conn.execute("""SELECT a.artifact_ref,a.sha256,a.rel_path,json_extract(a.provenance_json,'$.output_name') AS name
+            FROM json_each(?) item LEFT JOIN artifacts a ON a.artifact_ref=item.value AND a.run_id=?
+            AND a.job_id=? AND a.published=1""", (settled[0], run_id, row["job_id"])).fetchall()
+        if all(item["artifact_ref"] for item in items):
+            for item in items:
+                outputs[item["name"] or item["artifact_ref"]] = outputs[item["rel_path"]] = dict(item)
+    return _receipt_member_groups(conn, run_id, receipt, outputs, parent_ref)
+
+
+def _slice_member_groups(conn, run_id, parent, purpose, members, created):
+    """The creation cursor chooses the receipts. A later withdrawal only changes their current status."""
+    receipts = {}
+    groups = []
+    for mid, sha, criteria, explicit in members:
+        if explicit:
+            matched = conn.execute("""SELECT 1 FROM events WHERE run_id=? AND kind='artifact.published'
+                AND subject_id=? AND event_id<=? AND json_extract(payload_json,'$.sha256')=?""",
+                (run_id, explicit, created, sha)).fetchone()
+            groups.append([explicit] if matched else [])
+            continue
+        rows = conn.execute("""SELECT DISTINCT job_id,receipt_artifact_ref,receipt_sha256,settlement_event_id
+            FROM p0_consumption_eligibility_log WHERE run_id=? AND cohort_artifact_ref=? AND member_id=?
+            AND structure_sha256=? AND criteria_sha256=? AND downstream_purpose=? AND settlement_event_id<=?""",
+            (run_id, parent, mid, sha, criteria, purpose, created))
+        alternatives = []
+        for row in rows:
+            key = tuple(row)
+            if key not in receipts:
+                proofs = _settled_member_groups(conn, run_id, parent, row)
+                receipts[key] = {(g["member_id"], g["sha256"], g["criteria"], g["purpose"]): g["refs"] for g in proofs}
+            alternatives.append(receipts[key].get((mid, sha, criteria, purpose), []))
+        groups.append(sorted({r for alt in alternatives for r in alt}) if all(alternatives) else [])
+    return groups or [[]]
+
+
+def _slice_origin(groups):
+    return {"member_artifact_refs": sorted({group[0] for group in groups if len(group) == 1}),
+            "member_source_groups": [group for group in groups if len(group) != 1]}
+
+
+def archived_slice_origin(conn, run_id, ref, sha, provenance, created, *, prepare=False):
+    """Rebuild the immutable member origin; evaluate withdrawals individually at the query cursor."""
+    from .v62_sources import permits_evidence_io
+    from ..artifacts import ArtifactService
+    from ..artifacts.service import STAGING_DIRNAME
+    from ..jobs.runner import read_json
+    from ..native_release import write_native_bytes
+    assets = ArtifactService(conn)
+    cache_key = ids.sha256_of_obj([ref, sha, provenance, created])
+    cache = assets.root / STAGING_DIRNAME / run_id / "filtered_views" / ("origin-" + cache_key + ".json")
+    cached = read_json(str(cache))
+    if cached is not None:
+        return cached
+    origin = _slice_origin([[]])
+    if permits_evidence_io(conn) and _has_table(conn, "p0_consumption_eligibility_log"):
+        doc = _read_cohort_doc_safe(conn, {"artifact_ref": ref, "sha256": sha}) or {}
+        members = []
+        for candidate in doc.get("candidates", ()):
+            if not isinstance(candidate, Mapping):
+                return _slice_origin([[]])
+            structure = candidate.get("structure") or {}
+            member_sha = _candidate_effective_structure_sha(candidate) or provenance["parent_cohort_sha256"]
+            members.append((candidate.get("member_id") or candidate.get("candidate_id"), member_sha,
+                            _member_criteria(candidate, doc), structure.get("artifact_ref") if isinstance(structure, Mapping) else None))
+        origin = _slice_origin(_slice_member_groups(conn, run_id, provenance["parent_cohort_artifact_ref"],
+                                                     provenance.get("downstream_purpose"), members, created))
+        if prepare and (origin["member_artifact_refs"] or any(origin["member_source_groups"])):
+            cache.parent.mkdir(parents=True, exist_ok=True)
+            write_native_bytes(cache, ids.canonical_json(origin).encode())
+    return origin
+
+
+def _member_criteria(candidate, doc):
+    lineage = candidate.get("evaluation_lineage") or {}
+    return str(lineage.get("evaluation_criteria_sha256") or candidate.get("criteria_sha256")
+               or doc.get("evaluation_criteria_sha256") or "")
+
+
+def _require_current_slice(conn, run_id, ref, cursor=None, *, prepare=False):
     """A cached instance follows the same sources as the first publication, including subsequent withdrawals."""
     from . import v62_sources, v621_policy
     query = v62_sources.EvidenceQuery(conn, run_id, v62_sources.head_seq(conn) if cursor is None else cursor,
                                       v621_policy.pinned(conn, run_id), "LEAD")
+    query.prepare_slice_origins = prepare
     custody = query.source(ref)
     if custody.reason_code == "SOURCE_RETRACTED":
         raise ConsumptionEligibilityBlocked(f"Source withdrawn for filtered cohort {ref}",
@@ -1428,7 +1554,7 @@ def _require_current_slice(conn, run_id, ref, cursor=None):
 
 def _slice_locations(assets, run_id, ref, purpose, decision):
     namespace = f"{run_id}/filtered_views"
-    key = ids.sha256_of_obj([ref, purpose, decision.get("eligibility_snapshot_digest")])
+    key = ids.sha256_of_obj(["receipt-member-groups/1", ref, purpose, decision.get("eligibility_snapshot_digest")])
     return namespace, assets.staging_root() / namespace / ("prepared-" + key)
 
 
@@ -1453,7 +1579,8 @@ def _checked_slice(conn, run_id, art, decision, document, through_event):
         assets = ArtifactService(conn)
         ref, purpose = art["artifact_ref"], decision["purpose"]
         _, folder = _slice_locations(assets, run_id, ref, purpose, decision)
-        if _published_slice(conn, run_id, ref, purpose, decision):
+        if existing := _published_slice(conn, run_id, ref, purpose, decision):
+            _require_current_slice(conn, run_id, existing, prepare=True)
             if folder.is_dir():
                 shutil.rmtree(folder, ignore_errors=True)
         elif not folder.is_dir():
@@ -1571,23 +1698,13 @@ def _prepare_slice(conn, assets, run_id, artifact_ref, gate_result, eff_purpose,
     payload_bytes = ids.canonical_json(sliced).encode("utf-8")
     digest = hashlib.sha256(payload_bytes).hexdigest()
     members = []
-    source_members = []
+    member_inputs = []
     for candidate, sha in zip(kept, kept_shas):
         mid = str(candidate.get("member_id") or candidate.get("candidate_id") or "")
         member_sha = sha or _candidate_effective_structure_sha(candidate) or ("" if is_structural_cohort else digest)
         structure = candidate.get("structure") or {}
-        # A SHA pins an already identified member. It never selects an independent source.
-        ref = structure.get("artifact_ref") if isinstance(structure, dict) else None
-        basis = conn.execute("""SELECT a.artifact_ref FROM artifacts a WHERE a.run_id=? AND a.sha256=?
-            AND a.artifact_ref<>? AND (a.artifact_ref=? OR (? IS NULL AND EXISTS (
-                SELECT 1 FROM p0_consumption_eligibility_log l WHERE l.run_id=a.run_id
-                AND l.cohort_artifact_ref=? AND l.member_id=? AND l.structure_sha256=a.sha256
-                AND l.artifact_ref=a.artifact_ref AND l.downstream_purpose=?)))""",
-            (run_id, member_sha, artifact_ref, ref, ref, artifact_ref, mid, eff_purpose)).fetchall()
-        if len(basis) == 1:
-            source_members.append(basis[0][0])
-        lineage = candidate.get("evaluation_lineage") or {}
-        criteria = str(lineage.get("evaluation_criteria_sha256") or candidate.get("criteria_sha256") or doc.get("evaluation_criteria_sha256") or "")
+        criteria = _member_criteria(candidate, doc)
+        member_inputs.append((mid, member_sha, criteria, structure.get("artifact_ref") if isinstance(structure, Mapping) else None))
         members.append((mid, member_sha, criteria))
     prepared = assets.stage_bytes(namespace=f"{run_id}/filtered_views", rel_path=f"cohort-slice-{digest}.json",
         kind="gx_candidate_cohort", run_id=run_id, media_type="application/json", data=payload_bytes,
@@ -1596,7 +1713,9 @@ def _prepare_slice(conn, assets, run_id, artifact_ref, gate_result, eff_purpose,
         # The same verified stage can be adopted by another connection/process after a replay or rollback.
         write_json_atomic(str(prepared.staging_dir / "plan.json"), {
             "sha256": digest, "bytes": prepared.bytes, "members": members, "job": meta["job_id"],
-            "member_artifact_refs": sorted(set(source_members)), "parent_sha": parent_sha})
+            "member_source_groups": _slice_member_groups(conn, run_id, artifact_ref, eff_purpose, member_inputs,
+                                                         conn.execute("SELECT max(event_id) FROM events").fetchone()[0]),
+            "parent_sha": parent_sha})
         sync_directory_chain(prepared.staging_dir, prepared.staging_dir)
         try:
             prepared.staging_dir.rename(folder)
@@ -1656,7 +1775,7 @@ def materialize_filtered_cohort_if_needed(conn, run_id, artifact_ref, gate_resul
                 provenance={"parent_cohort_artifact_ref": artifact_ref, "parent_cohort_sha256": plan["parent_sha"],
                             "downstream_purpose": purpose, "eligibility_snapshot_digest": gate_result["eligibility_snapshot_digest"]},
                 evidence_origin={"kind": "DERIVED_SAME_SOURCE", "parents": [artifact_ref],
-                                 "member_artifact_refs": plan["member_artifact_refs"]})
+                                 **(_slice_origin(plan["member_source_groups"]) if "member_source_groups" in plan else {})})
             # A raw outer transaction has no end callback. Its immutable inode is reusable,
             # and a rollback removes the artifact, custody event and membership rows together.
             managed = store.manages_transaction(conn)

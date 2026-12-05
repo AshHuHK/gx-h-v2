@@ -831,6 +831,8 @@ def commit(conn, prepared: dict[str, Any]) -> dict[str, Any]:
         origin="BACKEND",
         actor=eff_thread,
         provenance=provenance,
+        evidence_origin={"kind": "DERIVED_SAME_SOURCE", "activity_id": transform_id,
+                         "parents": prepared["parent_artifact_refs"]},
     )
     assets.discard_on_rollback(art)
     now = clock.now_iso()

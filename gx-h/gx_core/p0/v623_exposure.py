@@ -48,6 +48,11 @@ def brief_ack(conn, root, delivery):
     if hashlib.sha256(root["brief"].encode()).hexdigest() != delivery["text_sha256"]:
         return
     packet = v6_native.brief(root)
+    from . import evidence_delivery
+    pinned = packet.get("pinned_handoff_header") or {}
+    for report in (*packet.get("module_reports", ()), *packet.get("module_report_index", ()),
+                   *packet.get("substantive_counterevidence", ()), *pinned.get("signed_module_handoffs", ())):
+        evidence_delivery.record_report(conn, root, delivery["turn_id"], delivery["event_id"], report)
     if any(packet.get(k) for k in ("substantive_counterevidence", "module_reports", "module_report_index")):
         from . import v62_reports
         v62_reports.record_brief_corrections(conn, root, delivery["turn_id"], delivery["event_id"], packet)
@@ -107,7 +112,8 @@ def read_completed(conn, root, turn, item):
         return
     if len(call["result_json"].encode()) > endpoints.PAGE_BYTES*2:
         return  # A large native tool result may be clipped again before model inference.
-    if item.get("contentItems") != [{"type": "inputText", "text": call["result_json"]}]:
+    # The sealed reading is the first item. A separate source-state advisory can accompany it.
+    if (item.get("contentItems") or [])[:1] != [{"type": "inputText", "text": call["result_json"]}]:
         return
     # An original JSON document can contain arbitrary researcher-defined keys. Only GX-owned
     # document structures or a GX endpoint page can confer a measurement receipt.

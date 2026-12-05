@@ -52,13 +52,13 @@ class SourceRetractionAtClose(unittest.TestCase):
             store.transition(study.conn, machine="source", subject_id=source_id, to_state="RETRACTED",
                              actor="curator", run_id=study.run_id, reason=self.explanation, bump=False)
 
-    def assert_review(self, decision, heading, ref, at_close):
+    def assert_review(self, decision, heading, ref, at_close, *, at_head=False):
         review, = decision["source_retraction_review"]
         self.assertEqual((review["source_ref"], review["at_close"], review["current"]),
                          (ref, at_close, "RETRACTED"))
         findings = decision.get("qualitative_findings", [])
-        eligible = at_close == "NOT_RETRACTED"
-        self.assertIs(review["eligible"], eligible)
+        self.assertIs(review["eligible"], at_close == "NOT_RETRACTED")
+        eligible = at_close == "NOT_RETRACTED" and not at_head
         self.assertEqual([r["source_ref"] for r in findings], [ref] if eligible else [])
         if eligible:
             self.assertIn(self.statement, heading)
@@ -89,7 +89,7 @@ class SourceRetractionAtClose(unittest.TestCase):
         sealed = [path.read_bytes() for path in archives]
         self.mark_withdrawn(study, ref)
         decision, heading, reviewed = self.export(study, directory)
-        self.assert_review(decision, heading, ref, "NOT_RETRACTED")
+        self.assert_review(decision, heading, ref, "NOT_RETRACTED", at_head=True)
         self.assertNotEqual(reviewed, archives)
         self.assertEqual([path.read_bytes() for path in archives], sealed)
         before = [(path.read_bytes(), path.stat().st_mtime_ns) for path in reviewed]
@@ -186,4 +186,5 @@ class SourceRetractionAtClose(unittest.TestCase):
                     self.transition(study, ref)
                 self.mark_withdrawn(study, ref)
                 decision, heading, _ = self.export(study, directory)
-                self.assert_review(decision, heading, ref, "RETRACTED" if when == "before" else "NOT_RETRACTED")
+                self.assert_review(decision, heading, ref, "RETRACTED" if when == "before" else "NOT_RETRACTED",
+                                   at_head=when == "after")

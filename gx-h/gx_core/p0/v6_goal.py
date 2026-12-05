@@ -4,6 +4,7 @@ import json
 from pathlib import Path
 import uuid
 
+from ..artifacts.tabular import parsed_content_type
 from .. import budgets
 from ..artifacts import ArtifactService
 from ..domain import clock, ids, machines
@@ -341,7 +342,8 @@ def start(conn, spec, *, run_key, current):
             ),
         )
         if spec.get("predecessor"):
-            successor.record_transfer(conn, rid, spec["predecessor"], store.loads(run, "inputs_json")["files"])
+            from . import research_handoff
+            research_handoff.record_transfer(conn, rid, spec["predecessor"], store.loads(run, "inputs_json")["files"])
         for state in ("PLANNING", "ACTIVE"):
             store.transition(
                 conn,
@@ -381,7 +383,7 @@ def start(conn, spec, *, run_key, current):
 
 
 def _is_json_artifact(meta):
-    media = (meta["media_type"] or "").partition(";")[0].strip().lower()
+    media = parsed_content_type(meta["media_type"]).get_content_type()
     return media == "application/json" or media.endswith("+json") or (
         not media and Path(meta["rel_path"]).suffix.lower() == ".json"
     )

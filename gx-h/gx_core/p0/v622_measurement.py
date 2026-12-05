@@ -133,7 +133,8 @@ def match(conn, registration, fact, *, chronology_only=False):
         assets = ArtifactService(conn)
         meta = assets.describe(ref)
         raw = assets.read_bytes(ref, expected_sha256=metric["sha256"], max_bytes=v621_metrics.METRIC_READER_BYTES)
-        document = v621_metrics._read(raw, metric["reader"], metric["output_name"], meta["media_type"])
+        document = v621_metrics._read(raw, metric["reader"], metric["output_name"], meta["media_type"],
+                                     assets=assets, verified_sha=metric["sha256"])
         document_schema = document.get("schema") if isinstance(document, dict) else None
         if spec["measurement_schema"] is not None and spec["measurement_schema"] != document_schema:
             return "missing_observable_or_schema", None

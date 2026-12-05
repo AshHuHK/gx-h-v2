@@ -125,7 +125,8 @@ def _assign(conn, run_id, *, after_decision, actor, source, name, sha256, role, 
         assets = ArtifactService(conn)
         original = assets.publish_bytes(namespace=run_id + "/assignments", rel_path=ids.sha256_of_obj([source, sha256]),
             kind=service.INPUT_KIND, data=raw, run_id=run_id, media_type=media_type, expected_sha256=sha256,
-            origin="INGEST", actor=actor, provenance={"role": role, "name": name, "source": source})
+            origin="INGEST", actor=actor, provenance={"role": role, "name": name, "source": source},
+            evidence_origin={"kind": "PRIMARY_ACQUIRED", "history_complete": True})
         assets.discard_on_rollback(original)
         observation = v6_goal.record_observation(conn, run_id, original.artifact_ref, source=source,
                                                   acquisition=metadata, prepared_identity=identity)

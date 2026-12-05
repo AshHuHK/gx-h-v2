@@ -11,6 +11,7 @@ import time
 import uuid
 from pathlib import Path
 
+from ..artifacts.tabular import parsed_content_type
 from .. import metrics
 from ..artifacts.service import ArtifactService
 from ..domain import clock, ids, machines
@@ -504,6 +505,12 @@ class Roots:
             return
         if pool_id is not None and self._pool_for_row(bound) != pool_id:
             return
+        if (method == "item/completed" and (p.get("item") or {}).get("type") == "collabAgentToolCall" or
+                method == "rawResponseItem/completed" and (p.get("item") or {}).get("type") == "agent_message"):
+            from . import evidence_delivery
+            with store.transaction(self.conn, transaction_owner="RootDelivery", operation="received_agent_message",
+                                   run_id=self.run_id):
+                evidence_delivery.record_native_message(self.conn, bound, p.get("turnId"), p["item"])
         if method == "turn/started":
             self.active_turns[thread] = p["turn"]["id"]
             if thread not in self._meter_only and self._binding(thread)["goal_desired"] == "active":
@@ -2508,7 +2515,14 @@ class Roots:
                     if self.terminal_products:
                         suppress = True
                         return NO_TOOL_RESPONSE
-            return {"success":True,"contentItems":[{"type":"inputText","text":ids.canonical_json(out)}]}
+            items = [{"type":"inputText","text":ids.canonical_json(out)}]
+            if p.get("tool") in ("gx_read_source", "gx_read_artifact"):
+                from .evidence_delivery import read_advisory
+                ref = out["source_ref"] if p["tool"] == "gx_read_source" else p["arguments"]["ref"]
+                advisory = read_advisory(self.conn, self.run_id, p["threadId"], ref)
+                if advisory:
+                    items.append({"type":"inputText", "text":ids.canonical_json({"source_diagnostic":advisory})})
+            return {"success":True, "contentItems":items}
         except (GxError, KeyError, ValueError, TypeError) as exc:
             if (self.terminal_products and received.message["method"] == "item/tool/call"
                     and isinstance(p.get("threadId"), str) and isinstance(p.get("turnId"), str)
@@ -3029,7 +3043,7 @@ class Roots:
 
     def _artifact_body(self, allowed, ref, offset=None):
         """Return the verified native response and whether it is a parsed JSON value."""
-        media = (allowed["media_type"] or "").partition(";")[0].strip().lower()
+        media = parsed_content_type(allowed["media_type"]).get_content_type()
         is_json = media == "application/json" or media.endswith("+json") or (
             not media and Path(allowed["rel_path"]).suffix.lower() == ".json")
         assets = ArtifactService(self.conn)
@@ -3072,6 +3086,7 @@ class Roots:
         call_id=None,
         pool_id=None,
     ):
+        from . import evidence_delivery
         ref, offset = args.get("ref"), args.get("offset")
         if "endpoint_offset" in args:
             if set(args) != {"ref", "endpoint_offset"} or not isinstance(ref, str) or not v621_policy.live_science(self.conn, self.run_id):
@@ -3086,6 +3101,8 @@ class Roots:
                 "next_endpoint_offset": result.get("next_endpoint_offset"),
                 "eof": result.get("next_endpoint_offset") is None,
             }
+            evidence_delivery.record_artifact_read(self.conn, binding, ref, allowed["sha256"],
+                thread_id or binding["thread_id"], turn_id, call_id, result, view="endpoint", page_range=page_range)
             self._record_explicit_body_read(
                 binding,
                 ref,
@@ -3105,6 +3122,11 @@ class Roots:
             raise SchemaInvalid("gx_read_artifact requires a reference and accepts a nonnegative byte offset")
         allowed = self._artifact_access(binding, ref, metadata=True)
         result, is_json = self._artifact_body(allowed, ref, offset)
+        evidence_delivery.record_artifact_read(self.conn, binding, ref, allowed["sha256"],
+            thread_id or binding["thread_id"], turn_id, call_id, result, view="json" if is_json else "bytes")
+        if (is_json and allowed["kind"] == "module_report_bundle" and isinstance(result, dict)
+                and (thread_id or binding["thread_id"]) == binding["thread_id"]):
+            evidence_delivery.record_report(self.conn, binding, turn_id, call_id, {**result, "report_ref": ref})
         if is_json:
             total_bytes = int(allowed["bytes"])
             read_scope = "full"

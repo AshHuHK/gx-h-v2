@@ -27,6 +27,7 @@ import re
 import sqlite3
 from typing import Any
 
+from ..artifacts.tabular import parsed_content_type
 from .. import budgets
 from ..artifacts import ArtifactService
 from ..capabilities import manifest, registry
@@ -220,7 +221,7 @@ def validate_port_contracts(
         profile = _contract_profile(method, role)
         filename = Path(meta.get("rel_path") or "").name
         ext = Path(filename).suffix.lower()
-        media = (meta.get("media_type") or "").partition(";")[0].strip().lower()
+        media = parsed_content_type(meta.get("media_type")).get_content_type()
 
         if profile["expects_structure"] and not profile["expects_text_source"] and not profile["expects_sequence"] and not profile["expects_json"]:
             kind_l = (meta.get("kind") or "").lower()

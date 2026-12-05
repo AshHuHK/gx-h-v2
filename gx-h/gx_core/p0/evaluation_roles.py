@@ -9,8 +9,14 @@ def _mapping(value):
     return value if isinstance(value, dict) else {}
 
 
-def _published_fields(cohort, member):
-    return ids.canonical_json([{k: v for k, v in cohort.items() if k != "candidates"}, member])
+def identify_readings(record, readings, *, activity, binding):
+    """A readout belongs to a particular activity, object binding and local metric."""
+    record["measurement_activity_id"] = activity
+    record["object_binding"] = binding
+    for row in readings:
+        key = [row["dimension"], row["metric_id"], row.get("source_pointer", "").split("/", 3)[-1]]
+        row.update(measurement_activity_id=activity, object_binding=binding, measurement_row_key=key,
+                   measurement_key=ids.sha256_of_obj([activity, binding, key]))
 
 
 def declarations(candidate, cohort, ref, index, allowed):
@@ -46,7 +52,9 @@ def _conditions(cand, doc):
               "structure_sha256":structure.get("sha256") or lineage.get("conformer_structure_sha256"),
               "seed":lineage.get("seed", cand.get("seed", randomness.get("seed", model.get("seed")))),
               "model":model.get("model_id") or model.get("model_name") or model.get("name"),
-              "stage":lineage.get("stage")}
+              "stage":lineage.get("stage"), "target_spec_sha256":lineage.get("target_spec_sha256") or doc.get("target_spec_sha256"),
+              "criteria_sha256":cand.get("criteria_sha256") or lineage.get("evaluation_criteria_sha256")
+                               or doc.get("evaluation_criteria_sha256")}
     return {k:v for k,v in values.items() if v is not None}
 
 
@@ -68,6 +76,7 @@ class Publications:
         self.source_rows = {}
         self.granted = set()
         self.ambiguous_sources = {}
+        self.changed_bindings = {}
         latest = conn.execute("""SELECT d.visible_refs_json FROM v6_decision_tasks d
             JOIN research_contexts c USING(context_ref) WHERE d.run_id=? AND d.scope='run'
             AND (? IS NULL OR c.event_cursor<=?) ORDER BY c.event_cursor DESC,d.rowid DESC LIMIT 1""",
@@ -107,20 +116,27 @@ class Publications:
             pins = dict(parents)
             if lineage.get("parent_cohort_artifact_ref") in self.granted and lineage.get("parent_cohort_sha256"):
                 pins[lineage["parent_cohort_artifact_ref"]] = lineage["parent_cohort_sha256"]
-            matches = []
+            matches, changed = [], []
             for parent_ref, parent_sha in pins.items():
                 original, parent_job, indexed = self._original(parent_ref, parent_sha)
                 for i, row in indexed.get(key, ()):
                     if (_compatible(conditions, _conditions(row, original))
                             and (eid or row.get("raw_measurements") == cand.get("raw_measurements"))):
                         matches.append((parent_ref, i, parent_job, row, original))
+                    else:
+                        changed.append((parent_ref, i))
+            if not matches and len(changed) == 1:
+                # The supplied object/reading changed on a copy of this evaluation.
+                # Retain its original row identity; there was no new execution.
+                same_record, = changed
+                self.changed_bindings[(ref, index)] = same_record
             if len(matches) > 1:
                 self.ambiguous_sources[owner] = [{"source_ref": m[0], "pointer": f"/candidates/{m[1]}"} for m in matches]
             if len(matches) == 1:
                 parent_ref, i, parent_job, row, original = matches[0]
-                # Reuse the host's measured rows only when the identified source row
-                # and the envelope in which it makes its claims are unchanged.
-                if _published_fields(doc, cand) == _published_fields(original, row):
+                # A transformation has no new evaluation activity. Its published
+                # narrative may change, but the measured rows belong to this binding.
+                if conditions == _conditions(row, original):
                     same_record = (parent_ref, i)
                 # The immutable input and a unique matching original record jointly locate the measurement.
                 owner = self.source_rows.get((parent_ref, i), ("record", parent_ref, i))
@@ -240,7 +256,8 @@ class Publications:
 
 def republished_reading(reading, source_index, ref, sha, index):
     """Retain the original adjudication with the location and bytes of this publication."""
-    result = dict(reading, source_artifact_ref=ref, source_sha256=sha)
+    result = dict(reading, source_artifact_ref=ref, source_sha256=sha,
+                  original_measurement_ref=reading.get("original_measurement_ref", reading["source_artifact_ref"]))
     result.pop("source_artifact_refs", None)
     if pointer := reading.get("source_pointer"):
         source = f"/candidates/{source_index}"
@@ -259,7 +276,8 @@ def grouped_evaluations(records):
 
 
 def control_results(records):
-    eligible = (r for r in records if not r.get("role_assessment") and r["eval_role"] in ("positive_control", "parent_baseline"))
+    eligible = (r for r in records if not (r.get("role_assessment") or r.get("adjudication_exclusion"))
+                and r["eval_role"] in ("positive_control", "parent_baseline"))
     controls = []
     for group in grouped_evaluations(eligible):
         first = group[0]

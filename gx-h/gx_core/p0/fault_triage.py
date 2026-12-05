@@ -24,6 +24,7 @@ import re
 import sqlite3
 from typing import Any, Mapping
 
+from ..artifacts.tabular import parsed_content_type
 from .. import budgets
 from ..artifacts import ArtifactService
 from ..capabilities import manifest as cap_manifest, registry
@@ -203,7 +204,7 @@ def _artifact_kind(conn: sqlite3.Connection, run_id: str, ref: str | None) -> st
     schema_ref = (row["schema_ref"] or "").strip().lower()
     if schema_ref:
         return schema_ref
-    media = (row["media_type"] or "").partition(";")[0].strip().lower()
+    media = parsed_content_type(row["media_type"]).get_content_type()
     rel = (row["rel_path"] or "").lower()
     if rel.endswith((".cif", ".mmcif")) or media in ("chemical/x-mmcif", "chemical/x-cif"):
         return "mmcif_structure"

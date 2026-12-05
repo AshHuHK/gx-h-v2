@@ -48,13 +48,16 @@ class ReportParagraphProjection(unittest.TestCase):
                 result = json.loads(Path(paths["result"]).read_bytes())
                 finding, = result["final_decision"]["qualitative_findings"]
                 self.assertEqual(finding["quote"], paragraph)
-                self.assertEqual(finding["statement"], lead_words)
-                self.assertEqual(finding["attribution"], "lead_interpretation")
+                self.assertEqual(result["report_view"]["interpretation"]["conclusion"], lead_words)
+                self.assertEqual(result["report_view"]["claims"], [])
+                self.assertNotIn("statement", finding)
+                self.assertEqual(finding["attribution"], "delivered_original")
                 self.assertEqual(finding["source_sha256"], hashlib.sha256(raw).hexdigest())
                 if tool == "gx_read_artifact":
                     self.assertEqual(finding["locator"], f"p2 · read bytes [{len(prefix)},{len(raw)})")
                 front = Path(paths["report"]).read_text().partition("## Analysis")[0]
-                for text in ("Lead interpretation", "Original passage", lead_words, paragraph, ref):
+                self.assertIn("Lead interpretation", Path(paths["report"]).read_text())
+                for text in ("Original passage", paragraph, ref):
                     self.assertIn(text, front)
 
     def test_joint_closing_citations_keep_each_original_with_its_author(self):
@@ -74,8 +77,10 @@ class ReportParagraphProjection(unittest.TestCase):
         final = json.loads(Path(paths["result"]).read_bytes())["final_decision"]
         self.assertEqual({r["source_ref"]: r["quote"] for r in final["qualitative_findings"]},
                          dict(zip(study.materials, papers)))
-        self.assertEqual(final["qualitative_summary"].count(interpretation), 1)
-        self.assertIn(final["qualitative_summary"], Path(paths["report"]).read_text().partition("## Analysis")[0])
+        self.assertNotIn(interpretation, final["qualitative_summary"])
+        self.assertEqual(final["rendered"]["reason"], interpretation)
+        self.assertEqual(json.loads(Path(paths["result"]).read_bytes())["report_view"]["claims"], [])
+        self.assertTrue(all(t in Path(paths["report"]).read_text().partition("## Analysis")[0] for t in papers))
 
     def test_domain_homepages_show_inventory_once_with_or_without_a_qualitative_finding(self):
         directory = Path(self.enterContext(tempfile.TemporaryDirectory()))
@@ -151,14 +156,15 @@ class ReportParagraphProjection(unittest.TestCase):
         paths = research_report.export(study.conn, study.run_id, directory, {})
         result = json.loads(Path(paths["result"]).read_bytes())
         finding, = result["final_decision"]["qualitative_findings"]
-        self.assertEqual((finding["statement"], finding["quote"], finding["attribution"]),
-                         (statement, paragraph, "lead_interpretation"))
+        self.assertEqual((result["report_view"]["interpretation"]["conclusion"], finding["quote"], finding["attribution"]),
+                         (statement, paragraph, "delivered_original"))
+        self.assertEqual(result["report_view"]["claims"], [])
         self.assertEqual(result["source_record_counts"], {inventory: 119})
         reading, = result["formal_readings"]
         self.assertEqual(reading["metric_id"], "coverage")
         self.assertIn("49/164 (0.299)", reading["display"])
         front = Path(paths["report"]).read_text().partition("## Analysis")[0]
         for headline in (front, result["grounded_presentation"]["summary"]):
-            for item in (statement, paragraph, source, reading["display"], result["source_inventory_summary"]):
+            for item in (paragraph, source, reading["display"], result["source_inventory_summary"]):
                 self.assertIn(item, headline)
             self.assertNotIn("120 records", headline)

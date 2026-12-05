@@ -127,8 +127,6 @@ def _compare(value: float, operator: str, threshold: float) -> bool:
 
 
 def _load_published_json(conn: sqlite3.Connection, assets: ArtifactService, run_id: str, ref: str, sha: str | None = None) -> dict[str, Any] | None:
-    if conn.in_transaction:
-        raise RuntimeError("Read sealed artifacts for evidence_table outside the SQLite writer")
     try:
         raw = assets.read_bytes(ref, expected_sha256=sha)
         doc = json.loads(raw.decode("utf-8"))
@@ -581,7 +579,7 @@ def _load_bound_target_structure(
     through_event: int | None = None,
 ):
     """Load the bound target structure (`target_spec.structure.sha256`, e.g. prepared-target.cif) outside write tx."""
-    if _sm is None or conn.in_transaction or not isinstance(spec, Mapping):
+    if _sm is None or not isinstance(spec, Mapping):
         return None
     ts_struct = spec.get("structure")
     ts_sha = str(ts_struct.get("sha256") or "").strip() if isinstance(ts_struct, Mapping) else ""
@@ -695,7 +693,7 @@ def _published_model_structure(conn, assets, job_id, structure, sha, through_eve
     """Identify a real coordinate output bound to this candidate and the same evaluator job."""
     ref = structure.get("artifact_ref")
     path = structure.get("path") or structure.get("rel_path")
-    if not job_id or not (ref or sha or path) or conn.in_transaction:
+    if not job_id or not (ref or sha or path):
         return None
     row = conn.execute("""
         SELECT a.artifact_ref, a.sha256, a.rel_path FROM artifacts a
@@ -758,7 +756,7 @@ def _audit_job_structure_hotspots(
     target_struct_cache: dict[str, Any] | None = None,
 ) -> dict[str, Any] | None:
     """Independently compute clash-filtered hotspot hits from that candidate's bound coordinates (outside write tx)."""
-    if _sm is None or not job_id or conn.in_transaction:
+    if _sm is None or not job_id:
         return None
     if through_event is not None and not _job_settled_through_event(conn, run_id, job_id, through_event):
         return None
@@ -1046,6 +1044,7 @@ def build_evidence_table(
     through_event: int | None = None,
     explicit_observations: list[dict[str, Any]] | None = None,
     frozen_criteria_override: dict[str, Any] | None = None,
+    evidence_query=None,
 ) -> dict[str, Any]:
     """Deterministically build the event-bounded two-layer evidence ledger outside SQLite write tx.
 
@@ -1062,8 +1061,13 @@ def build_evidence_table(
     Respects `through_event` strictly so two-timepoint replay exports produce identical digests at T
     and incrementally add new evidence under new `criteria_sha256` at T2.
     """
-    if conn.in_transaction:
+    if conn.in_transaction and evidence_query is None:
         raise RuntimeError("build_evidence_table must run outside the SQLite write transaction")
+    if evidence_query is None:
+        from .v62_sources import EvidenceQuery, head_seq
+        from .v621_policy import pinned
+        evidence_query = EvidenceQuery(conn, run_id, head_seq(conn) if through_event is None else through_event,
+                                       pinned(conn, run_id), "LEAD")
     assets = ArtifactService(conn)
     default_frozen, criteria_by_sha, criteria_by_ref = _extract_criteria_index(
         conn, assets, run_id, through_event=through_event
@@ -1450,7 +1454,11 @@ def build_evidence_table(
                             **({"note": note_txt} if note_txt else {}),
                         }],
                     })
-                    ec3_observations.append((evaluation_records[-1], obs_entry, raw_stat))
+                    comparison = evaluation_records[-1]
+                    evaluation_roles.identify_readings(comparison, [obs_entry], activity=job_id or aref,
+                        binding=[key, ec3_eval_id, mol_ts_sha, comparison["criteria_sha256"], p_struct_sha, s_struct_sha])
+                    obs_entry["source_sha256"] = sha
+                    ec3_observations.append((comparison, obs_entry, raw_stat))
                 continue
 
             if kind == "derived_transform" and doc.get("schema") != "gx.candidate_cohort/4":
@@ -1490,6 +1498,11 @@ def build_evidence_table(
                     original_index, original, readings = measured_rows[same_record]
                     rec, *observations = [evaluation_roles.republished_reading(r, original_index, aref, sha, row_index)
                                           for r in (original, *readings)]
+                    if (aref, row_index) in role_sources.changed_bindings:
+                        reason = "republished_binding_differs_from_original_evaluation"
+                        _exclude_unattributed([reason], [rec, *observations])
+                        for obs in observations:
+                            obs.update(status_override="UNASSESSED", value=None, note=reason)
                     measured_rows[(aref, row_index)] = (row_index, rec, observations)
                     role_group["records"].append((rec, observations))
                     evaluation_records.append(rec)
@@ -1754,7 +1767,8 @@ def build_evidence_table(
                         "job_id": job_id,
                         "metric_id": mid,
                         "value": None if gap else float(val),
-                        **({"status_override": "UNASSESSED", "note": gap, "source_pointer": pointer} if gap else {}),
+                        "source_pointer": pointer,
+                        **({"status_override": "UNASSESSED", "note": gap} if gap else {}),
                         "unit": str(sc.get("unit") or "1"),
                         "operator": op,
                         "threshold": thr,
@@ -1812,6 +1826,9 @@ def build_evidence_table(
                 })
                 rec = evaluation_records[-1]
                 observations = obs_list[first_observation:]
+                evaluation_roles.identify_readings(rec, observations, activity=job_id or aref,
+                    binding=[canon_key, explicit_id or row_index, ts_sha, crit_sha, conf_sha,
+                             role_group.get("conditions")])
                 rec["source_sha256"] = sha
                 for observation in observations:
                     observation["source_sha256"] = sha
@@ -1844,6 +1861,18 @@ def build_evidence_table(
                     for observation in obs_list[first_observation:]:
                         observation["source_artifact_refs"] = aliases
 
+
+    if explicit_observations is None:
+        eligibility_by_ref = {}
+        for item in (*evaluation_records, *obs_list):
+            ref = item.get("source_artifact_ref")
+            if not ref:
+                continue
+            if ref not in eligibility_by_ref:
+                eligibility_by_ref[ref] = evidence_query.assess(ref, "REPORT_FORMAL_METRIC")
+            verdict = eligibility_by_ref[ref]
+            if verdict.status != "ELIGIBLE":
+                _exclude_unattributed([*item.get("adjudication_exclusion", []), verdict.reason_code], [item])
 
     role_conflicts, unknown_identity = role_sources.resolve()
 
@@ -2059,8 +2088,12 @@ def build_evidence_table(
         }
         if obs.get("affects_promotion") is False:
             row["affects_promotion"] = False
+        if obs.get("measurement_key"):
+            row.update({k: obs[k] for k in ("measurement_key", "measurement_activity_id", "measurement_row_key", "object_binding")})
         if obs.get("source_sha256"):
             row["source_sha256"] = obs["source_sha256"]
+        if obs.get("original_measurement_ref"):
+            row["original_measurement_ref"] = obs["original_measurement_ref"]
         if obs.get("source_pointer"):
             row["source_pointer"] = obs["source_pointer"]
         if obs.get("adjudication_exclusion"):
@@ -2329,8 +2362,11 @@ def build_evidence_table(
     for (mkey, ts_sha, cr_sha), recs in sorted(mol_groups.items()):
         eligible = [r for r in recs if not r.get("role_assessment") and not r.get("adjudication_exclusion")]
         cand_evals = [r for r in eligible if r.get("eval_role") == "candidate_eval"]
-        any_criteria_unresolved = any(bool(r.get("criteria_unresolved")) for r in cand_evals)
-        if any_criteria_unresolved and any(row.get("criteria_sha256") == cr_sha for row in candidate_comparisons):
+        # Preserve the attempted frozen lock when no attributable reading survives.
+        # An unrelated available ruleset must not replace that unassessed comparison.
+        selected = cand_evals or [r for r in recs if r.get("eval_role") == "candidate_eval"]
+        any_criteria_unresolved = any(r.get("criteria_unresolved") for r in selected)
+        if any_criteria_unresolved and cr_sha in selected_criteria_shas:
             unresolved_locks.add(cr_sha)
         elif not has_molecular_promotion_criteria:
             continue
@@ -2638,6 +2674,8 @@ def build_evidence_table(
             if cand in pose_met_by_model:
                 divergent_candidates.append(cand)
 
+    if explicit_observations is None:
+        rows.extend(evidence_query.inherited_measurements())
     counted_rows = [r for r in rows if not r.get("role_assessment")]
     governing_rows = [r for r in counted_rows if _participates_in_adjudication(r)]
     contradicted_rows = [r for r in governing_rows if r["status"] == "CONTRADICTED" and r.get("eval_role") == "candidate_eval"]
@@ -2698,6 +2736,8 @@ def build_evidence_table(
             "overall_gate_status": overall_gate,
         },
     }
+    if explicit_observations is None:
+        evidence_query.index_scientific_rows(rows)
     digest = ids.sha256_of_obj(canonical_body)
     return {**canonical_body, "evidence_table_digest": digest}
 
@@ -2927,6 +2967,52 @@ def enforce_evidence_grounded_presentation(
     }
 
 
+MEASUREMENT_TABLE_SEPARATOR = "|---|---|---|---|---|---|---|---|"
+
+
+def measurement_table_cells(r, *, zh):
+    """Project the frozen row's eight ordered cells, retaining its object and bindings."""
+    rule = (
+        f"{r['operator']} {r['threshold']} {r.get('unit', '')}".strip()
+        if r.get("threshold") is not None and r.get("operator")
+        else ("无冻结通过线" if zh else "No frozen cutoff")
+    )
+    if r.get("affects_promotion") is False:
+        if zh and r.get("dimension") == "cross_model_pose_rmsd":
+            rule += "（仅供参考）"
+        else:
+            rule += " (仅参考)" if zh else " (reference only)"
+    val_txt = r.get("raw_display") or ("UNASSESSED" if r.get("value") is None else str(r.get("value")))
+    ref_pose = r.get("reference_pose_ref") or "—"
+    primary_ref = r.get("source_artifact_ref")
+    refs = r.get("source_artifact_refs") or ([primary_ref] if primary_ref else [])
+    src = ", ".join(f"{ref} (SHA-256 {r['source_sha256']})"
+                    if ref == primary_ref and r.get("evaluation_source_id") and r.get("source_sha256")
+                    else ref for ref in refs)
+    if not src:
+        source_rule = r.get("criteria_source_ref")
+        src = (("冻结判据 " if zh else "frozen criteria ") + source_rule) if source_rule else "—"
+    ec = r.get("execution_conditions") if isinstance(r.get("execution_conditions"), Mapping) else None
+    cond_txt = str(ec.get("summary_zh" if zh else "summary_en") or "").strip() if ec else ""
+    dim_tool = f"{r.get('dimension', '')} · {r.get('capability', '')}".strip(" ·")
+    if cond_txt:
+        dim_tool = f"{dim_tool} [{cond_txt}]"
+    if r.get("role_assessment"):
+        dim_tool += " · " + r["role_assessment"]
+    if r.get("source_pointer") and r.get("note") and r["status"] == "UNASSESSED":
+        dim_tool += " · " + r["note"]
+    if r.get("adjudication_exclusion"):
+        if r.get("source_pointer"):
+            src += "#" + r["source_pointer"]
+        reason = ", ".join(r["adjudication_exclusion"])
+        dim_tool += (" · 归属不符或未核实：" if zh else " · Attribution excluded: ") + reason
+        original = r.get("reported_metric_status")
+        if original and original != r["status"]:
+            dim_tool += (" · 原件判定 " if zh else " · Source verdict ") + original
+    return (str(r.get("candidate", "")), dim_tool, str(r.get("metric_id", "")), str(val_txt), str(ref_pose),
+            rule, f"**{r.get('status', '')}**", src)
+
+
 def render_evidence_table_markdown(evidence_table: Mapping[str, Any], *, zh: bool = True) -> str:
     rows = list(evidence_table.get("rows") or ())
     mol_adjs = list(evidence_table.get("molecule_adjudications") or ())
@@ -2995,48 +3081,8 @@ def render_evidence_table_markdown(evidence_table: Mapping[str, Any], *, zh: boo
             if zh
             else "| Candidate | Dimension / Tool | Metric | Observed | Ref Pose | Frozen Rule | Status | Source Artifact |"
         )
-        lines.extend([header, "", cols, "|---|---|---|---|---|---|---|---|"])
-        for r in rows:
-            rule = (
-                f"{r['operator']} {r['threshold']} {r.get('unit', '')}".strip()
-                if r.get("threshold") is not None and r.get("operator")
-                else ("无冻结通过线" if zh else "No frozen cutoff")
-            )
-            if r.get("affects_promotion") is False:
-                if zh and r.get("dimension") == "cross_model_pose_rmsd":
-                    rule += "（仅供参考）"
-                else:
-                    rule += " (仅参考)" if zh else " (reference only)"
-            val_txt = r.get("raw_display") or ("UNASSESSED" if r.get("value") is None else str(r.get("value")))
-            ref_pose = r.get("reference_pose_ref") or "—"
-            primary_ref = r.get("source_artifact_ref")
-            refs = r.get("source_artifact_refs") or ([primary_ref] if primary_ref else [])
-            src = ", ".join(f"{ref} (SHA-256 {r['source_sha256']})"
-                            if ref == primary_ref and r.get("evaluation_source_id") and r.get("source_sha256")
-                            else ref for ref in refs)
-            if not src:
-                source_rule = r.get("criteria_source_ref")
-                src = (("冻结判据 " if zh else "frozen criteria ") + source_rule) if source_rule else "—"
-            ec = r.get("execution_conditions") if isinstance(r.get("execution_conditions"), Mapping) else None
-            cond_txt = str(ec.get("summary_zh" if zh else "summary_en") or "").strip() if ec else ""
-            dim_tool = f"{r.get('dimension', '')} · {r.get('capability', '')}".strip(" ·")
-            if cond_txt:
-                dim_tool = f"{dim_tool} [{cond_txt}]"
-            if r.get("role_assessment"):
-                dim_tool += " · " + r["role_assessment"]
-            if r.get("source_pointer") and r.get("note") and r["status"] == "UNASSESSED":
-                dim_tool += " · " + r["note"]
-            if r.get("adjudication_exclusion"):
-                if r.get("source_pointer"):
-                    src += "#" + r["source_pointer"]
-                reason = ", ".join(r["adjudication_exclusion"])
-                dim_tool += (" · 归属不符或未核实：" if zh else " · Attribution excluded: ") + reason
-                original = r.get("reported_metric_status")
-                if original and original != r["status"]:
-                    dim_tool += (" · 原件判定 " if zh else " · Source verdict ") + original
-            lines.append(
-                f"| {r.get('candidate', '')} | {dim_tool} | {r.get('metric_id', '')} | {val_txt} | {ref_pose} | {rule} | **{r.get('status', '')}** | {src} |"
-            )
+        lines.extend([header, "", cols, MEASUREMENT_TABLE_SEPARATOR])
+        lines.extend("| " + " | ".join(measurement_table_cells(r, zh=zh)) + " |" for r in rows)
         lines.append("")
     digest = str(evidence_table.get("evidence_table_digest") or "")[:16]
     if applicable:

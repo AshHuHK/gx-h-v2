@@ -114,7 +114,7 @@ class TestTrack1FormalReadings(unittest.TestCase):
             "metric_refs": [m_a],
             "ops": [{"op": "close_run", "reason": "甲乙均为 1.36。", "claim_refs": [], "unresolved": []}],
         }
-        # Does not crash; formal readings stay strictly 甲 and audit catches 乙!
+        # The draft can mention both samples. Only 甲 has an endorsed reading.
         v623_endpoint_use.verify_cross_candidate_attribution(conn, rid, dec_both, selected_a, metric_details, inventory)
         audit_both = v623_endpoint_use.audit_formal_reading_endorsement(
             conn, rid,
@@ -124,9 +124,9 @@ class TestTrack1FormalReadings(unittest.TestCase):
             by_source=inventory[0],
             zh=True,
         )
-        self.assertTrue(audit_both["overclaim_detected"])
+        self.assertEqual(audit_both, audit_plan)
         self.assertEqual(audit_both["endorsed_objects"], ["甲"])
-        self.assertEqual(audit_both["unendorsed_narrative_objects"], ["乙"])
+        self.assertNotIn("乙", audit_both["formal_summary"])
         # Verify REPORT.md headline & formal table exclude 乙 from formal results and summary endorsement
         mock_result = {
             "goal": "比较样本甲与样本乙的得分",
@@ -147,7 +147,8 @@ class TestTrack1FormalReadings(unittest.TestCase):
             "rejected_decisions": [],
         }
         md = research_page.page(mock_result)
-        headline_block = md.split("## 原始结题叙述")[0]
+        headline_block, _, analysis = md.partition("<!-- gx:lead -->")
+        self.assertIn("甲乙均为 1.36", analysis)
         self.assertNotIn("甲乙均为 1.36", headline_block)
         self.assertIn("## 正式读数", headline_block)
         self.assertIn("| 甲 | score | 1.36 au | au |", headline_block)
@@ -155,7 +156,7 @@ class TestTrack1FormalReadings(unittest.TestCase):
 
         # 3) Track 2.1: Free-text prose in rationale/reason NEVER blocks close_run, even with explicit
         #    cross-object text or hypotheses/disagreements; formal readings remain strictly backed by selected rows
-        #    and audit_formal_reading_endorsement isolates any unendorsed object in REPORT.md!
+        #    and the report shows the complete signed interpretation separately.
         dec_explicit_row = {
             "rationale": f"乙实测 1.36 ({table_ref}#{'a' * 12})。",
             "evidence_refs": [table_ref],
@@ -178,7 +179,7 @@ class TestTrack1FormalReadings(unittest.TestCase):
         self.assertEqual(exc_bind.exception.details["mismatches"][0]["row_objects"], ["甲"])
         self.assertEqual(exc_bind.exception.details["mismatches"][0]["claimed_objects"], ["乙"])
 
-    def test_only_sample_a_exists_in_metrics_still_catches_joint_overclaim_and_allows_plan(self):
+    def test_only_sample_a_in_metrics_supports_only_sample_a_in_report(self):
         conn, rid, assets = self._setup_db()
         src_a = assets.put(
             run_id=rid,
@@ -213,13 +214,13 @@ class TestTrack1FormalReadings(unittest.TestCase):
         )
         self.assertFalse(audit_ok["overclaim_detected"])
 
-        # Joint overclaim even when 乙 has zero metrics in DB -> caught!
+        # A comparison with an unmeasured subject leaves the formal summary unchanged.
         audit_bad = v623_endpoint_use.audit_formal_reading_endorsement(
             conn, rid, texts=["甲乙均为 1.36"], formal_readings=formal,
             metric_details=metric_details, by_source=inventory[0], zh=True,
         )
-        self.assertTrue(audit_bad["overclaim_detected"])
-        self.assertEqual(audit_bad["unendorsed_narrative_objects"], ["乙"])
+        self.assertEqual(audit_bad, audit_ok)
+        self.assertNotIn("乙", audit_bad["formal_summary"])
 
         # Comparison prose ("甲的 1.36 优于乙") -> allowed freely without overclaim!
         audit_cmp = v623_endpoint_use.audit_formal_reading_endorsement(
@@ -418,7 +419,7 @@ class TestTrack1FormalReadings(unittest.TestCase):
         self.assertEqual(exc.exception.details["mismatches"][0]["row_objects"], ["Sample-B"])
         self.assertEqual(exc.exception.details["mismatches"][0]["claimed_objects"], ["Control-X"])
 
-    def test_target_keyword_never_skips_achieved_overclaim_while_allowing_future_plan_track11_item4(self):
+    def test_achieved_claims_and_forward_plans_share_the_same_formal_projection(self):
         """Track 1.1 Item 4: '甲乙均达到目标值 1.36' MUST isolate unbacked 乙 instead of skipping on '目标',
         while genuine future plan '甲实测 1.36，乙下轮目标是 3' continues to pass cleanly."""
         conn, rid, assets = self._setup_db()
@@ -455,7 +456,7 @@ class TestTrack1FormalReadings(unittest.TestCase):
         )
         self.assertEqual(formal[0]["object"], "甲")
 
-        # 1) Counterexample: '甲乙均达到目标值 1.36' -> MUST detect overclaim on 乙!
+        # 1) Different unsupported assertions must leave the documented readings identical.
         for bad_prose in (
             "甲乙均达到目标值 1.36",
             "甲乙均达到目标值 3",
@@ -466,9 +467,9 @@ class TestTrack1FormalReadings(unittest.TestCase):
                 conn, rid, texts=[bad_prose], formal_readings=formal,
                 metric_details=metric_details, by_source=inventory[0], zh=True,
             )
-            self.assertTrue(audit["overclaim_detected"], msg=f"Should detect overclaim for: {bad_prose}")
+            self.assertEqual(audit, v623_endpoint_use.formal_reading_summary(formal, zh=True), msg=bad_prose)
             self.assertEqual(audit["endorsed_objects"], ["甲"])
-            self.assertIn("乙", audit["unendorsed_narrative_objects"], msg=f"Should isolate 乙 for: {bad_prose}")
+            self.assertNotIn("乙", audit["formal_summary"], msg=bad_prose)
 
         # 2) English counterexample: 'Both SampleA and SampleB reached the target value of 1.36'
         src_en = assets.put(
@@ -501,8 +502,8 @@ class TestTrack1FormalReadings(unittest.TestCase):
             texts=["Both SampleA and SampleB reached the target value of 1.36."],
             formal_readings=formal_en, metric_details=md_en, by_source={src_en: {m_en}}, zh=False,
         )
-        self.assertTrue(audit_en["overclaim_detected"])
-        self.assertIn("SampleB", audit_en["unendorsed_narrative_objects"])
+        self.assertEqual(audit_en["endorsed_objects"], ["SampleA"])
+        self.assertNotIn("SampleB", audit_en["formal_summary"])
 
         # 3) Genuine forward plans MUST continue to pass without overclaim!
         for ok_prose in (

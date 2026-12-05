@@ -5,6 +5,7 @@ import json
 import sqlite3
 from typing import Any, Iterable, Mapping
 
+from ..artifacts.tabular import parsed_content_type
 from ..artifacts import ArtifactService
 from ..domain import clock, ids
 from ..hostobs import host_policy
@@ -1479,7 +1480,7 @@ def classify_governing_artifact_role(
         role = _role_from_schema_or_text(candidate)
         if role is not None:
             return role
-    media = (meta["media_type"] or "").partition(";")[0].strip().lower()
+    media = parsed_content_type(meta["media_type"]).get_content_type()
     rel_path = (meta["rel_path"] or "").lower()
     is_json = media == "application/json" or media.endswith("+json") or rel_path.endswith(".json")
     if is_json and (meta["bytes"] or 0) <= CONSTRAINT_JSON_MAX_BYTES:
@@ -1513,7 +1514,7 @@ def has_embedded_evaluation_criteria(
     ).fetchone()
     if meta is None or (meta["bytes"] or 0) > CONSTRAINT_JSON_MAX_BYTES:
         return False
-    media = (meta["media_type"] or "").partition(";")[0].strip().lower()
+    media = parsed_content_type(meta["media_type"]).get_content_type()
     rel_path = (meta["rel_path"] or "").lower()
     if not (media == "application/json" or media.endswith("+json") or rel_path.endswith(".json")):
         return False
@@ -1833,7 +1834,7 @@ def _extract_constraints(
             critical_refs.append(ref)
             if art_sha:
                 shas.setdefault(ref, art_sha)
-        media = (meta["media_type"] or "").partition(";")[0].strip().lower()
+        media = parsed_content_type(meta["media_type"]).get_content_type()
         is_json = media == "application/json" or media.endswith("+json") or (meta["rel_path"] or "").lower().endswith(".json")
         if is_json and (meta["bytes"] or 0) <= CONSTRAINT_JSON_MAX_BYTES and inspected < 8:
             inspected += 1

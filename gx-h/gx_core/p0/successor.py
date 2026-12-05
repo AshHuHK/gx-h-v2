@@ -265,25 +265,6 @@ def verify_admission(conn, run_key, spec):
         raise SchemaInvalid("The successor admission differs from the recorded PI request")
 
 
-def record_transfer(conn, rid, predecessor, materials):
-    """Pin the identity of publicly selected prior originals at the child's admission cut."""
-    transfers = []
-    for material, source in zip(materials, predecessor["selected_materials"], strict=True):
-        if source["sha256"] != material["sha256"]:
-            raise SchemaInvalid("Successor material changed during admission")
-        if source.get("parent_artifact_ref"):
-            transfer = {"parent_artifact_ref": source["parent_artifact_ref"], "artifact_ref": material["artifact_ref"],
-                        "sha256": source["sha256"]}
-            if origin := source.get("source_output"):
-                transfer["source_output"] = origin
-            transfers.append(transfer)
-    store.append_event(conn, run_id=rid, kind="v6.research.successor_opened", actor="gx-v6",
-                       subject_kind="message", subject_id=predecessor["request_message_id"],
-                       payload={"parent_run_id":predecessor["parent_run_id"],
-                                "parent_decision_ref":predecessor["parent_decision_ref"],
-                                "material_transfers":transfers})
-
-
 def request(conn, directory, parent_run_id, message_id, text, options, *, native_owner=False):
     """Resume a durable PI message after ingress, including after creation but before reply."""
     message = conn.execute("SELECT m.message_text, c.successor_json FROM p0_operator_messages m "

@@ -482,7 +482,7 @@ def _prepare_transfers(conn, files, predecessor, pending):
     return prepared
 
 
-def _install_transfer(arts, stage, item, namespace, rel_path, *, run_id, media_type, provenance, actor):
+def _install_transfer(arts, stage, item, namespace, rel_path, *, run_id, media_type, provenance, evidence_origin, actor):
     """Register the prepared file under its new Run, leaving the parent and other inputs independent."""
     target = arts.resolve_path(namespace, rel_path)
     target.parent.mkdir(parents=True, exist_ok=True)
@@ -493,7 +493,7 @@ def _install_transfer(arts, stage, item, namespace, rel_path, *, run_id, media_t
     try:
         sync_directory_chain(target.parent, arts.base)
         arts.register_materialized(record, run_id=run_id, task_id=None, actor=actor, origin="INGEST",
-                                   provenance=provenance)
+                                   provenance=provenance, evidence_origin=evidence_origin)
         arts.discard_on_rollback(record)
     except Exception:
         target.unlink(missing_ok=True)
@@ -684,20 +684,25 @@ def run_start(ctx: Ctx, args: Mapping[str, Any], *, prepare_p0=None, workspace_k
 
         arts = ArtifactService(tx)
         stored_files = []
+        material_paths = {}
         for index, item in enumerate(files):
             ref = None
             name = Path(item["path"]).name
             rel_path = f"{item['sha256'][:24]}/{name}"
             source = predecessor["selected_materials"][index] if predecessor else {}
-            if predecessor or "media_type" in item:
-                # Identical bytes may have distinct custody or declared formats.
-                rel_path = f"{index}/{rel_path}"
+            # Different named originals may have identical basenames and bytes.
+            # An exact retry of the same admission keeps the same sealed path.
+            material = (source.get("parent_artifact_ref") or item["path"], item.get("media_type"))
+            slot = material_paths.setdefault(material, index)
+            rel_path = f"{slot}/{rel_path}"
             original = arts.describe(source["parent_artifact_ref"]) if source.get("parent_artifact_ref") else {}
             provenance = {"path": item["path"], "role": item.get("role")}
+            evidence_origin = ({"kind": "DERIVED_SAME_SOURCE", "parents": [source["parent_artifact_ref"]]}
+                               if original else {"kind": "PRIMARY_ACQUIRED", "history_complete": True})
             if index in prepared_transfers:
                 ref = _install_transfer(arts, prepared_transfers[index], item, f"{run_id}/inputs", rel_path,
                                         run_id=run_id, media_type=original["media_type"],
-                                        provenance=provenance, actor=ctx.actor)
+                                        provenance=provenance, evidence_origin=evidence_origin, actor=ctx.actor)
             elif item["bytes"] <= MAX_COPIED_INPUT_BYTES:
                 raw = Path(item["path"]).read_bytes()
                 media_type = "chemical/x-mmcif" if Path(item["path"]).suffix.lower() in (".cif", ".mmcif") else None
@@ -713,6 +718,7 @@ def run_start(ctx: Ctx, args: Mapping[str, Any], *, prepare_p0=None, workspace_k
                     kind=INPUT_KIND, data=raw, run_id=run_id,
                     media_type=original.get("media_type") or item.get("media_type") or media_type,
                     provenance=provenance,
+                    evidence_origin=evidence_origin,
                     actor=ctx.actor, origin="INGEST",
                 )
                 if published.sha256 != item["sha256"]:

@@ -1,54 +1,6 @@
 """A short reading of the accepted conclusion, original predictions and subsequent decisions."""
+import json
 import re
-
-
-def _excerpt(text, limit):
-    text = " ".join(text.split())
-    if len(text) <= limit:
-        return text
-    part = text[:limit]
-    sentences = list(re.finditer(r"[。！？]|[.!?](?=\s|$)", part))
-    if sentences:
-        return part[:sentences[-1].end()] + " …"
-    # Avoid hacking a single long sentence mid-clause or mid-number: finish within a bounded lookahead
-    # or fall back to a clean clause/whitespace boundary.
-    ext = text[:limit + 60]
-    next_sent = re.search(r"[。！？]|[.!?](?=\s|$)", ext[limit:])
-    if next_sent:
-        end_pos = limit + next_sent.end()
-        return text[:end_pos] + (" …" if end_pos < len(text) else "")
-    clauses = list(re.finditer(r"[；;，,、]|\s+", part))
-    if clauses and clauses[-1].start() >= limit // 2:
-        return part[:clauses[-1].start()].rstrip("；;，,、 ") + "…"
-    return part.rstrip() + "…"
-
-
-_SENTENCE = re.compile(r"(?<=[。！？])|(?<=[.!?])\s+")
-_RECOMMEND = re.compile(r"须|应当|应单列|应分|优先|分别报告|建议|recommend|should|report separately", re.I)
-_CONTRAST = re.compile(r"反例|反驳|推翻|衰减|仅在|无法|反向|contradict|counterexample|only when|opposite", re.I)
-_MEASURE = re.compile(r"\d+\.\d+|\d+/\d+|\d+\s*(?:Å|°|deg|%)")
-_NARROWED = re.compile(r"依预登记收窄|撤回|推翻|counterexample|we (?:narrowed|withdrew|rejected)", re.I)
-_ACTION = re.compile(r"因此|故在|据此|这使|重新安排|另行登记|补读|追加|改用|转而|停止|收窄|委派|"
-                     r"therefore|we (?:will|chose|selected|stopped|narrowed)|follow.up", re.I)
-
-
-def _finding(text, limit):
-    """Keep a contiguous passage from one paragraph of the Lead's conclusion."""
-    if len(text) <= limit:
-        return text.strip()
-    passages = []
-    for paragraph in re.split(r"\n\s*\n", text):
-        sentences = [s.strip() for s in _SENTENCE.split(paragraph) if s.strip()]
-        for i, sentence in enumerate(sentences):
-            start = i
-            while start > max(0, i-2) and len(" ".join(sentences[start-1:i+1])) <= limit:
-                start -= 1
-            passage = re.sub(r"(?<=[。！？]) +", "", " ".join(sentences[start:i+1]))
-            advice = bool(_RECOMMEND.search(sentence))
-            measured = bool(_MEASURE.search(passage))
-            revised = bool(_NARROWED.search(sentence)) and start < i
-            passages.append(((revised, advice and measured, advice, bool(_CONTRAST.search(sentence)) and measured, measured), passage))
-    return _excerpt(max(passages, key=lambda p:p[0])[1], limit) if passages else ""
 
 
 def _target(item, zh):
@@ -85,7 +37,7 @@ def _target(item, zh):
             quantity = f"{mask} Δ{endpoint}".strip()
         statement = f"{window} · " + " ".join(filter(None, (pair, quantity)))
     else:
-        statement = _excerpt(statement, 50 if zh else 105)
+        statement = item["statement"]
     op = {"eq":"=", "ge":"≥", "gt":">", "le":"≤", "lt":"<"}.get(p.get("operator"), p.get("operator"))
     if op is not None and "threshold" in p:
         unit = method.get("unit")
@@ -103,23 +55,8 @@ def _action_rank(action, metric_methods):
     return (changed, len(methods) > 1, enacted, jobs, bool(methods), action["event_id"])
 
 
-def _action_text(action, limit):
-    sentences = [s.strip() for s in _SENTENCE.split(action["rendered_rationale"]) if s.strip()]
-    if action["objectives"] and any(j["job_id"] for j in action["jobs"]):
-        commissioned = re.compile(r"另行登记|补读|各测一次|we commissioned", re.I)
-        choice = next((s for s in sentences if commissioned.search(s) and len(s) <= limit and
-                       not re.search(r"若|如果|\bif\b", s, re.I)), None)
-        if choice:
-            return choice
-        question = _SENTENCE.split(action["objectives"][0])[0].strip()
-        if len(question) > limit and "是否" in question and "，" in question:
-            head, ask = question.split("是否", 1)
-            clause = ask.split("，", 1)[0]
-            if clause and len(head + clause) + 3 <= limit:
-                return head + "是否" + clause.rstrip("？?") + "？"
-        return _excerpt(question, limit)
-    choice = next((s for s in reversed(sentences) if _ACTION.search(s) and len(s) <= limit), None)
-    return choice or _excerpt(next(iter(action["objectives"]), action["rendered_rationale"]), limit)
+def _action_text(action, limit=None):
+    return "\n".join(dict.fromkeys(t for t in (action["rendered_rationale"], *action["objectives"]) if t))
 
 
 def _block_thresholds(predictions, zh):
@@ -180,7 +117,7 @@ def _observations(prediction, assessment, output_labels, materials, zh):
             value += f" ({num}/{den})" if num is not None else (f" (分母 {den})" if zh else f" (denominator {den})")
         observations.append(f"{label} {value}" if label else value)
     if observations:
-        return _excerpt(", ".join(observations), 220)
+        return ", ".join(observations)
     gaps = {g["kind"] for g in assessment.get("gaps", [])}
     if "out_of_scientific_scope" in gaps:
         return "登记范围与输出不匹配" if zh else "The output did not match the registered scope"
@@ -189,12 +126,16 @@ def _observations(prediction, assessment, output_labels, materials, zh):
     return "无合格读数" if zh else "No qualifying reading"
 
 
+def report_is_chinese(result):
+    language = result.get("presentation", {}).get("language")
+    return language == "zh" if language else bool(re.search(r"[\u3400-\u9fff]", result["goal"]))
+
+
 def complete_decision(result):
     """Display the entire rendered closing decision with the readings that decision used."""
     decision = result["final_decision"]
     rendered = decision["rendered"]
-    language = result.get("presentation", {}).get("language")
-    chinese = language == "zh" if language else bool(re.search(r"[\u3400-\u9fff]", result["goal"]))
+    chinese = report_is_chinese(result)
     def label(en, zh):
         return zh if chinese else en
     opening = [p for p in dict.fromkeys([rendered["reason"].strip(), rendered["rationale"].strip()]) if p]
@@ -204,7 +145,7 @@ def complete_decision(result):
     if rendered["unresolved"]:
         lines.extend([label("## Limitations", "## 适用范围与未决问题"), "",
                       *("- " + item for item in rendered["unresolved"]), ""])
-    readings = decision.get("formal_readings") or decision.get("used_endpoints", [])
+    readings = decision.get("formal_readings", decision.get("used_endpoints", []))
     if readings:
         lines.extend([label("## Cited readings", "## 决定引用的读数"), ""])
         for item in readings:
@@ -312,38 +253,6 @@ def _format_operands(operands):
     return ""
 
 
-def _has_experimental_provenance(result):
-    """Strictly check structured experimental provenance without keyword scanning of free analysis text."""
-    for r in result.get("formal_readings") or ():
-        if isinstance(r, dict) and r.get("source_type") == "experimental_measurement":
-            return True
-    enz = result.get("enzyme_formal_summary")
-    if isinstance(enz, dict):
-        for rev in enz.get("reviews") or ():
-            if isinstance(rev, dict) and (
-                int(rev.get("n_observed_variants") or 0) > 0
-                or int(rev.get("n_target_observed_variants") or 0) > 0
-            ):
-                return True
-        for erev in enz.get("epistasis_reviews") or ():
-            if isinstance(erev, dict):
-                if int(erev.get("n_target_observed_variants") or 0) > 0:
-                    return True
-                for q in erev.get("quads") or ():
-                    if isinstance(q, dict) and (q.get("experimental_measurements") or ()):
-                        return True
-    ev_table = result.get("evidence_table")
-    if isinstance(ev_table, dict):
-        for row in ev_table.get("rows") or ():
-            if (
-                isinstance(row, dict)
-                and row.get("dimension") == "experimental_binding_kd"
-                and row.get("status") not in (None, "UNASSESSED")
-            ):
-                return True
-    return False
-
-
 def _formal_readings_table(readings, zh):
     if not readings:
         return []
@@ -424,13 +333,15 @@ def _substantive_counterevidence_section(items, zh):
     return lines
 
 
-def page(result):
-    language = result.get("presentation", {}).get("language")
-    zh = language == "zh" if language else bool(re.search(r"[\u3400-\u9fff]", result["goal"]))
+def page(report):
+    from .report_view import ReportView
+    view = report if isinstance(report, ReportView) else ReportView.from_document(report)
+    result = view.record
+    sections = view.sections
+    zh = report_is_chinese(result)
     def tr(en, cn):
         return cn if zh else en
 
-    final = result["final_decision"]["rendered"]
     close = result["closure"]
     labels = {o["artifact_ref"]:o.get("summary", {}).get("entry") for j in result["jobs"] for o in j["outputs"]}
     materials = {}
@@ -442,147 +353,73 @@ def page(result):
     gp = result.get("grounded_presentation")
     ev_table = result.get("evidence_table")
     enzyme_summary = result.get("enzyme_formal_summary")
-    formal_readings = result.get("formal_readings") or []
     formal_audit = result.get("formal_reading_audit") or {}
-    formal_summary = result["final_decision"].get("formal_summary", formal_audit.get("formal_summary"))
-    goal_text = " ".join(str(result.get("goal") or "").split())
-    goal_header = (
-        [f"> {tr('Objective', '研究目标')}{tr(': ', '：')}{_excerpt(goal_text, 180 if zh else 260)}", ""]
-        if goal_text
-        else []
-    )
+    lines = [(gp or {}).get("title") or tr("# Research findings", "# 研究结论"), ""]
+    if result.get("goal"):
+        lines.extend([f"> {tr('Objective', '研究目标')} · {result['goal']}", ""])
     for item in result["final_decision"].get("source_retraction_review", ()):
         at_close = (tr("Status at close cannot be determined", "关单时状态不可判定") if item["at_close"] == "UNKNOWN"
                     else tr("At close", "关单时") + " " + item["at_close"])
-        goal_header.extend([f"{item['source_ref']} · {at_close} · {tr('Current', '当前')} {item['current']}", ""])
-    homepage = result["final_decision"].get("homepage_summary", formal_summary)
-    domain_projection = (gp or {}).get("grounded_from_evidence_table")
-    if domain_projection or enzyme_summary:
-        for section in (result["final_decision"].get("qualitative_summary"), result.get("source_inventory_summary")):
-            if section:
-                goal_header.extend([section, ""])
-    if isinstance(enzyme_summary, dict) and not domain_projection:
-        from . import enzyme_report_projection
-        lines = [tr("# Research findings", "# 研究结论"), "", *goal_header]
-        general_overclaim = bool(
-            (isinstance(gp, dict) and gp.get("overclaim_detected"))
-            or (isinstance(formal_audit, dict) and formal_audit.get("overclaim_detected"))
-        )
-        formal_exp_unbacked = bool(
-            (isinstance(gp, dict) and gp.get("experimental_confirmation_claimed"))
-            and not _has_experimental_provenance(result)
-        )
-        if enzyme_summary.get("overclaim_detected") or general_overclaim or formal_exp_unbacked:
-            summary_bits = [enzyme_summary.get("grounded_summary") or ""]
-            if isinstance(formal_audit, dict) and formal_audit.get("overclaim_detected") and formal_audit.get("formal_summary"):
-                if formal_audit["formal_summary"] not in summary_bits:
-                    summary_bits.append(formal_audit["formal_summary"])
-            if not _has_experimental_provenance(result):
-                summary_bits.append(
-                    tr(
-                        "Formal conclusion provenance check: no matching experimental measurement exists in this run; only programmatic formal facts are endorsed above.",
-                        "正式结论出处核验：本局无匹配实验测定出处，正式结论区仅背书程序化正式事实表。",
-                    )
-                )
-            grounded_text = " ".join(b.strip() for b in summary_bits if b and b.strip())
-            lines.extend([grounded_text, ""])
-            lines.extend([enzyme_report_projection.render_markdown(enzyme_summary, zh=zh).rstrip("\n"), ""])
-            if formal_readings:
-                lines.extend(_formal_readings_table(formal_readings, zh))
-            orig_bits = [p for p in dict.fromkeys([final["reason"].strip(), final["rationale"].strip()]) if p]
-            if orig_bits:
-                lines.extend([
-                    tr("## Original Closing Narrative & Next-Step Recommendations", "## 原始结题说明与后续建议"),
-                    "",
-                    *orig_bits,
-                    "",
-                ])
-            finding = grounded_text
-        else:
-            finding = enzyme_summary.get("grounded_summary") or ""
-            lines.extend([finding, "", enzyme_report_projection.render_markdown(enzyme_summary, zh=zh).rstrip("\n"), ""])
-            if formal_readings:
-                lines.extend(_formal_readings_table(formal_readings, zh))
-            lines.extend([tr("## Analysis and rationale", "## 分析与依据"), "",
-                          *dict.fromkeys(t for t in (final["reason"].strip(), final["rationale"].strip()) if t), ""])
-    elif isinstance(gp, dict) and isinstance(ev_table, dict):
-        from . import evidence_audit_closeout
-        lines = [gp.get("title") or tr("# Research findings", "# 研究结论"), "", *goal_header]
-        if formal_readings and formal_audit.get("formal_summary") and not gp.get("grounded_from_evidence_table"):
-            lines.extend([homepage or "", ""])
-            lines.extend(_formal_readings_table(formal_readings, zh))
-            orig_bits = [p for p in dict.fromkeys([final["reason"].strip(), final["rationale"].strip()]) if p]
-            if orig_bits:
-                lines.extend([
-                    (tr("## Original Lead Narrative (Unendorsed for Unbacked Objects)", "## 原始结题叙述（未获正式读数背书部分已隔离）")
-                     if formal_audit.get("overclaim_detected") else tr("## Analysis and rationale", "## 分析与依据")),
-                    "",
-                    *orig_bits,
-                    "",
-                ])
-            finding = formal_audit.get("formal_summary") or ""
-        else:
-            summaries = [gp.get("summary"), gp.get("core_conclusion")]
-            if ev_table.get("structure_inventory") and not (
-                ev_table.get("summary_facts") or {}
-            ).get("has_molecular_promotion_criteria"):
-                summaries = [
-                    enzyme_summary.get("grounded_summary") if isinstance(enzyme_summary, dict) else None,
-                    formal_audit.get("formal_summary") if formal_readings else None,
-                    *summaries,
-                ]
-            for text in dict.fromkeys(summaries):
-                if text:
-                    lines.extend([text, ""])
-            if formal_readings:
-                lines.extend(_formal_readings_table(formal_readings, zh))
-            table_md = evidence_audit_closeout.render_evidence_table_markdown(ev_table, zh=zh)
-            if table_md:
-                lines.extend([table_md.rstrip("\n"), ""])
-            if isinstance(enzyme_summary, dict):
-                from . import enzyme_report_projection
-                lines.extend([enzyme_report_projection.render_markdown(enzyme_summary, zh=zh).rstrip("\n"), ""])
-            hyp_text = (gp.get("hypotheses_and_next_steps") or "").strip()
-            if hyp_text:
-                lines.extend([
-                    gp.get("hypotheses_heading") or tr("## Hypotheses & Next-Step Recommendations", "## 假设与下一步建议"),
-                    "",
-                    hyp_text,
-                    "",
-                ])
-            finding = gp.get("core_conclusion") or ""
-    elif "formal_summary" in result["final_decision"] or (formal_readings and formal_summary):
-        finding = homepage or (gp or {}).get("core_conclusion", "")
-        lines = [tr("# Research findings", "# 研究结论"), "", *goal_header]
-        if finding:
-            lines.extend([finding, ""])
-        if formal_readings:
-            lines.extend(_formal_readings_table(formal_readings, zh))
-        orig_bits = [p for p in dict.fromkeys([final["reason"].strip(), final["rationale"].strip()]) if p]
-        if orig_bits:
-            lines.extend([
-                (tr("## Original Lead Narrative (Unendorsed for Unbacked Objects)", "## 原始结题叙述（未获正式读数背书部分已隔离）")
-                     if formal_audit.get("overclaim_detected") else tr("## Analysis and rationale", "## 分析与依据")),
-                "",
-                *orig_bits,
-                "",
-            ])
-    else:
-        lines = [tr("# Research findings", "# 研究结论"), "", *goal_header]
-        reason = _excerpt(final["reason"], 133 if zh else 230)
-        finding = _finding(final["rationale"], 185 if zh else 350)
-        for text in dict.fromkeys([reason, finding]):
-            if text:
-                lines.extend([text, ""])
-        if formal_readings:
-            lines.extend(_formal_readings_table(formal_readings, zh))
+        lines.extend([f"{item['source_ref']} · {at_close} · {tr('Current', '当前')} {item['current']}", ""])
+    lines.append("<!-- gx:metrics -->")
+    if sections.formal_summary:
+        lines.extend([sections.formal_summary, ""])
+    if sections.inventory_summary:
+        lines.extend([sections.inventory_summary, ""])
+    if sections.metrics:
+        lines.extend(_formal_readings_table([item.model_dump() for item in sections.metrics], zh))
+    lines.extend(["<!-- /gx:metrics -->", "", "<!-- gx:sources -->"])
+    def present_reference(r):
+        label = {"RAW_SPAN": tr("Original passage", "原件段落"), "SUMMARY": tr("Delivered summary", "已送达摘要"),
+                 "DOCUMENT": tr("Document reference", "文档引用")}[r.delivery_kind]
+        if r.delivery_kind == "RAW_SPAN" and r.quote is None:
+            label = tr("Delivered range", "已送达原件范围")
+        location = json.dumps(r.range_spec, sort_keys=True, ensure_ascii=False)
+        span = f" · bytes [{r.original_bytes[0]},{r.original_bytes[1]})" if r.original_bytes else ""
+        partial = tr(" · partial passage", " · 段落节选") if r.complete_paragraph is False else ""
+        return [f"{label} [{r.source_ref} · {r.locator}]{partial}", *([r.quote] if r.quote is not None else []),
+                f"SHA-256 {r.source_sha256} · {r.status} · {r.reason_code} · {r.reader_seat} → {r.recipient_seat}",
+                f"{r.parser_version or ''} · {location}{span} · {tr('event', '事件')} {r.event_seq}", ""]
+    for i, r in enumerate(sections.references):
+        if r.status == "ELIGIBLE":
+            lines.extend([f"<!-- gx:reference.{i} -->", *present_reference(r), f"<!-- /gx:reference.{i} -->", ""])
+    lines.extend(["<!-- /gx:sources -->", "", "<!-- gx:claims -->"])
+    if sections.claims:
+        lines.extend([tr("## Established claims and evidence", "## 已建立的主张与出处"), ""])
+    for i, link in enumerate(sections.claims):
+        lines.extend([f"<!-- gx:claim.{i} -->", link.claim, f"{link.record_ref} · {link.source_ref} · SHA-256 {link.source_sha256} · {link.locator} · {link.direction}"
+                      + (f" · {link.verdict}" if link.verdict else ""), f"<!-- /gx:claim.{i} -->", ""])
+    lines.extend(["<!-- /gx:claims -->", ""])
+    lead_heading = tr("## Analysis and rationale · Lead interpretation", "## 分析与依据 · Lead 解读")
+    if formal_audit.get("overclaim_detected"):
+        lines.extend([tr("The archived formal audit recorded missing matching experimental provenance.",
+                         "封存的正式核验记录标注无匹配实验测定出处。"), ""])
+        lead_heading = tr("## Original closing analysis and next steps", "## 原始结题说明与后续建议") + " · Lead"
+    lines.extend([lead_heading, "",
+                  "<!-- gx:lead -->", sections.interpretation.conclusion, "", sections.interpretation.rationale, ""])
+    if sections.interpretation.limitations:
+        lines.extend([tr("Limitations", "限定与未决问题"), "", *sections.interpretation.limitations, ""])
+    lines.extend(["<!-- /gx:lead -->", "", "<!-- gx:summaries -->"])
+    for i, r in enumerate(sections.references):
+        if r.summary:
+            lines.extend([f"<!-- gx:summary.{i} -->", f"{tr('Delivered summary', '已送达摘要')} · {r.reader_seat} · {r.source_ref}",
+                          r.summary, f"<!-- /gx:summary.{i} -->", ""])
+    lines.extend(["<!-- /gx:summaries -->", "", "<!-- gx:diagnostic -->"])
+    for i, r in enumerate(sections.references):
+        if r.status != "ELIGIBLE":
+            lines.extend([f"<!-- gx:reference.{i} -->", *present_reference(r), f"<!-- /gx:reference.{i} -->", ""])
+    lines.extend(["<!-- /gx:diagnostic -->", ""])
+    lines.append("<!-- gx:measurements -->")
+    if ev_table:
+        from .evidence_audit_closeout import render_evidence_table_markdown
+        lines.extend([render_evidence_table_markdown(ev_table, zh=zh).rstrip(), ""])
+    lines.extend(["<!-- /gx:measurements -->", ""])
+    if enzyme_summary:
+        from .enzyme_report_projection import render_markdown
+        lines.extend([render_markdown(enzyme_summary, zh=zh).rstrip(), ""])
     stats = [s for job in result["jobs"] for out in job["outputs"] for s in out.get("evidence_summary", ())]
     if stats:
         from . import evidence_statistics
-        # Domain summaries retain their own first paragraph. Other reports can lead with a published aggregate.
-        aggregate = next((r for r in stats if r.get("denominator") is not None), None)
-        if aggregate and not enzyme_summary and not (ev_table or {}).get("summary_facts", {}).get("has_molecular_promotion_criteria"):
-            lines[2+len(goal_header):2+len(goal_header)] = [evidence_statistics.describe(aggregate, zh), ""]
         lines.extend([tr("## Published evidence statistics", "## 已发布的证据统计"), ""])
         lines.extend("- " + evidence_statistics.describe(r, zh) for r in stats)
         lines.append("")
@@ -706,21 +543,6 @@ def page(result):
             lines.append(f"- {action['event_id']} ({sources}{commissioned}) · {effect}")
         lines.append("")
 
-    if final["unresolved"]:
-        lines.extend([tr("## Scope and open questions", "## 适用范围与未决问题"), ""])
-        coverage = next((s.strip() for s in _SENTENCE.split(final["rationale"])
-                         if re.search(r"\d+/\d+", s) and re.search(r"限于|缺少|不足|缺测|too few|insufficient|unavailable", s, re.I)), "")
-        if coverage and coverage not in final["unresolved"] and coverage not in finding:
-            lines.append("- " + _excerpt(coverage, 110 if zh else 170))
-        gaps = list(dict.fromkeys(final["unresolved"]))
-        visible = gaps if len(gaps) <= 3 else [*gaps[:2], gaps[-1]]
-        for item in visible:
-            lines.append("- " + _excerpt(item, 75 if zh else 155))
-        if len(visible) < len(gaps):
-            lines.extend(["", tr(f"Plus {len(gaps)-len(visible)} open questions in the full record.",
-                                 f"另有 {len(gaps)-len(visible)} 项未决问题，见完整记录。")])
-        lines.append("")
-
     if signature := result.get("pi_signoff"):
         signed = signature["status"] == "SIGNED"
         lines.extend([tr("## PI signoff", "## PI 签署"), "",
@@ -746,6 +568,4 @@ def page(result):
                            "该用途以实测距离评价几何。")
             lines.append(f'- {item["member_id"]} ({item["downstream_purpose"]}): {basis} '
                          f'{item["effective_status"]}. {item["prior_receipt_ref"]} → {item["review_receipt_ref"]}')
-    fallback = tr("Unresolved question (reference in result.json)", "未能还原的问题（索引见 result.json）")
-    return re.sub(r"gap:[0-9a-f]{64}", lambda m:result["final_decision"].get("gap_questions", {}).get(m[0], fallback),
-                  "\n".join(lines)) + "\n"
+    return "\n".join(lines) + "\n"

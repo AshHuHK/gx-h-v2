@@ -8,6 +8,7 @@ from __future__ import annotations
 import json
 from collections import defaultdict
 
+from ..artifacts.tabular import parsed_content_type
 from ..artifacts import ArtifactService
 from ..errors import GxError, SchemaInvalid
 from ..domain import ids
@@ -414,7 +415,7 @@ def _external_availability(conn, pred, pubs, records, acquisitions, intrinsic, b
         if not pub or pub["kind"] in ("test_fixture", "synthetic_observation") or pub["source_role"] in (
                 "fixture", "test_fixture", "synthetic_fixture"):
             return False
-        media = (pub["media_type"] or "").partition(";")[0].lower().strip()
+        media = parsed_content_type(pub["media_type"]).get_content_type()
         return media in ("application/json", "text/json") or media.endswith("+json") or pub["rel_path"].lower().endswith(".json")
 
     selected_origins = defaultdict(dict)

@@ -59,8 +59,6 @@ _GENERIC_SUBJECT_TOKENS = frozenset({
     "实测", "测得", "数值", "读数", "得分", "评分", "指标", "偏差", "距离", "键长", "覆盖",
     "比例", "总计", "合计", "均值", "中位", "当前", "本轮", "下轮", "其中", "分别",
 })
-_METRIC_PLACEHOLDER_RE = re.compile(r"\{\{metric:([^:}]+):([^}]+)\}\}")
-_ROW_CITATION_RE = re.compile(r"\b(gxa_[A-Za-z0-9_-]+)#([A-Za-z0-9_.-]+)\b")
 _CLAUSE_SPLIT_RE = re.compile(r"(?:[。！？!?\n;；,，]+|(?<!\d)\.(?!\d))")
 _QUANT_VALUE_RE = re.compile(
     r"(?:"
@@ -71,59 +69,7 @@ _QUANT_VALUE_RE = re.compile(
     r")",
     re.IGNORECASE,
 )
-_PROSPECTIVE_OR_EXPLORATORY_RE = re.compile(
-    r"(?:"
-    r"下轮|下一轮|后续|未来|计划|拟定?|拟于|假设|猜想|建议|探索|待测|待验|待复核|期望|有望|预计|希望|准备"
-    r"|\b(?:next\s+round|next\s+step|plan(?:ned|ning)?|hypothes\w*|recommend\w*|explorat\w*|follow[- ]?up|propos\w*|should|would|could|will\s+(?:aim|test|target|reach|evaluate|measure|try))\b"
-    r")",
-    re.IGNORECASE,
-)
-_GOAL_SETTING_PREDICATE_RE = re.compile(
-    r"(?:"
-    r"(?:下轮|下一轮|后续|未来)?(?:目标|期望值|预期值|设定目标|目标值)\s*(?:为|是|定为|设为|[:=：])"
-    r"|\b(?:target|goal|aim)(?:\s+(?:value|score))?(?:\s+for\s+[\w-]+)?\s*(?:is|are|set\s+to|[:=])\s*"
-    r")",
-    re.IGNORECASE,
-)
-_CONDITIONAL_PROSPECTIVE_RE = re.compile(
-    r"(?:"
-    r"(?:^|[，,；;\s])(?:如果|若|倘若|假如|一旦).{0,24}(?:下轮|下一轮|后续|未来|将|能|可|再)"
-    r"|\b(?:if|assuming|suppose)\b.{0,32}\b(?:next\s+round|will|would|could|can)\b"
-    r")",
-    re.IGNORECASE,
-)
-_ACTUALIZED_CLAIM_RE = re.compile(
-    r"(?:"
-    r"实测|测得|测出|已测|已达|达到|达标|达成|满足|符合|实现|取得|获得|超过"
-    r"|(?:均|都|同|皆)(?:已)?(?:为|是|达|达到|达成|满足|符合|超过|测得|实测为?|实现|获得|取得|等于|=)"
-    r"|\b(?:measured|achieved|reached|attained|obtained|scored|yielded|met|exceeded|passed|satisfied)\b"
-    r"|\b(?:both|all|each)\b.{0,24}\b(?:are|is|were|was|measured|achieved|scored|reached|met|exceeded|satisfied|attained|obtained|equal|equals|have|show|yielded)\b"
-    r")",
-    re.IGNORECASE,
-)
-_COMPARISON_OP_RE = re.compile(
-    r"(?:优于|高于|低于|胜过|差于|不如|超过|弱于|强于|相比|对比|对照|较|"
-    r"\b(?:outperform\w*|better\s+than|worse\s+than|higher\s+than|lower\s+than|above|below|exceed\w*|compared\s+(?:to|with)|versus|vs\.?)\b)",
-    re.IGNORECASE,
-)
-_JOINT_EQUATING_ZH_RE = re.compile(
-    r"(?:均|都|同|皆)(?:已)?(?:为|是|达|达到|达成|满足|符合|超过|测得|实测为?|实现|获得|取得|等于|=)"
-)
-_JOINT_EQUATING_EN_RE = re.compile(
-    r"\b(?:both|all|each)\b.{0,24}\b(?:are|is|were|was|measured|achieved|scored|reached|met|exceeded|satisfied|attained|obtained|equal|equals|have|show|yielded)\b",
-    re.IGNORECASE,
-)
 _CJK_RE = re.compile(r"[\u3400-\u9fff]")
-_DIRECT_MEASURED_NUM_RE = re.compile(
-    r"(?:"
-    r"(?:实测|测得|测出|均为|都为|都是|同为|皆为|为|是|等于|=|:|：|\b(?:is|are|was|were|measured|achieved|scored|reached|met|exceeded|attained|obtained|equals?)\b)\s*[-]?\d+(?:\.\d+)?"
-    r"|(?:已?达到|已?达成|已?满足|已?符合|已?超过|已?实现|已?取得|已?获得|实测|测得)\s*(?:了)?(?:目标值?|阈值|标准|参考值|预期值?)?\s*[-]?\d+(?:\.\d+)?"
-    r"|\b(?:measured|achieved|reached|met|exceeded|attained|obtained|scored)\s+(?:the\s+)?(?:target(?:\s+value)?|threshold|goal|cutoff)?\s*(?:of\s+)?[-]?\d+(?:\.\d+)?"
-    r")",
-    re.IGNORECASE,
-)
-
-
 def prepare(conn, task, *, metric_details=None):
     """Read immutable published outputs outside the writer, within the frozen task's scope."""
     from . import v623_endpoints
@@ -512,79 +458,6 @@ def _extract_subject_index(conn, run_id, metric_details, by_source, *, extra_art
         if objs:
             source_to_objs[source] = frozenset(objs)
     return metric_to_objs, source_to_objs, token_to_obj, set(obj_tokens), obj_labels, metric_obj_label
-
-
-def _mentioned_objects(text, token_to_obj):
-    if not text or not token_to_obj:
-        return set()
-    found = set()
-    for tok, obj in token_to_obj.items():
-        if _CJK_RE.search(tok):
-            if tok in text:
-                found.add(obj)
-        elif len(tok) == 1:
-            # Single ASCII letter (e.g., "A", "B"): case-sensitive boundary match, avoiding English article "A <lower>".
-            for m in re.finditer(rf"(?<![A-Za-z0-9_]){re.escape(tok)}(?![A-Za-z0-9_])", text):
-                after = text[m.end():m.end() + 3]
-                if tok == "A" and re.match(r"\s+[a-z]", after):
-                    continue
-                found.add(obj)
-                break
-        else:
-            if re.search(rf"(?<![A-Za-z0-9_]){re.escape(tok)}(?![A-Za-z0-9_])", text, re.IGNORECASE):
-                found.add(obj)
-    return found
-
-
-def _clause_has_quantitative_claim(clause, selected_displays):
-    if not clause:
-        return False
-    if _METRIC_PLACEHOLDER_RE.search(clause) or _ROW_CITATION_RE.search(clause):
-        return True
-    if _QUANT_VALUE_RE.search(clause) or _DIRECT_MEASURED_NUM_RE.search(clause):
-        return True
-    for disp in selected_displays:
-        if disp and len(disp) >= 3 and disp in clause:
-            return True
-    return False
-
-
-def _has_actualized_claim(clause):
-    """True when a clause asserts an already-achieved/measured value (never exempted by '目标'/'target')."""
-    if not clause:
-        return False
-    if _CONDITIONAL_PROSPECTIVE_RE.search(clause):
-        return False
-    return bool(_ACTUALIZED_CLAIM_RE.search(clause))
-
-
-def _is_prospective_clause(clause):
-    """True ONLY for genuine forward plans/hypotheses/goal-setting predicates — NEVER skips actualized claims."""
-    if not clause:
-        return False
-    if _CONDITIONAL_PROSPECTIVE_RE.search(clause):
-        return True
-    if _has_actualized_claim(clause):
-        return False
-    return bool(_PROSPECTIVE_OR_EXPLORATORY_RE.search(clause) or _GOAL_SETTING_PREDICATE_RE.search(clause))
-
-
-def _selected_display_tokens(selected, metric_details):
-    selected_displays = set()
-    for ref in selected or ():
-        detail = (metric_details or {}).get(ref) or {}
-        disp = detail.get("display")
-        if isinstance(disp, str) and disp.strip():
-            selected_displays.add(disp.strip())
-            num_head = disp.strip().split()[0]
-            if len(num_head) >= 3 and any(ch.isdigit() for ch in num_head):
-                selected_displays.add(num_head)
-        val = detail.get("value")
-        if isinstance(val, (int, float)) and not isinstance(val, bool):
-            sval = format(val, "g") if isinstance(val, float) else str(val)
-            if len(sval) >= 3:
-                selected_displays.add(sval)
-    return selected_displays
 
 
 _OBJECT_SCOPE_KEYS = frozenset({
@@ -1055,11 +928,19 @@ def build_formal_readings(conn, run_id, selected, metric_details, inventory):
     return readings
 
 
-def build_formal_readings_from_used_endpoints(conn, run_id, used_endpoints):
-    """Rebuild structured formal readings from exported research_report used_endpoints."""
+def build_formal_readings_from_used_endpoints(conn, run_id, used_endpoints, *, evidence_query=None):
+    """Resolve documented readings from the delivered selection under one evidence policy."""
     from . import v623_endpoints
+    from .v62_sources import EvidenceQuery
     if not used_endpoints:
         return []
+    if evidence_query is None:
+        # Rebuilding a single seat's delivered selection also applies to a module report.
+        receipt = conn.execute("SELECT actor FROM events WHERE run_id=? AND event_id=? AND kind='v623.endpoints.received'",
+                               (run_id, used_endpoints[0].get("event_id"))).fetchone()
+        if not receipt:
+            return []
+        evidence_query = EvidenceQuery.current(conn, run_id, receipt[0])
     metric_details = {}
     by_source = {}
     selected = {}
@@ -1068,7 +949,10 @@ def build_formal_readings_from_used_endpoints(conn, run_id, used_endpoints):
     for item in used_endpoints:
         mref = item["metric_ref"]
         src = item["source_ref"]
-        reading = item.get("reading") or {}
+        assessed = evidence_query.assess(src, "REPORT_FORMAL_METRIC", measurement=item)
+        if assessed.status != "ELIGIBLE":
+            continue
+        reading = assessed.provenance_basis["reading"]
         metric_details[mref] = reading
         by_source.setdefault(src, set()).add(mref)
         by_src_list.setdefault(src, []).append(reading)
@@ -1102,83 +986,6 @@ def _resolve_citation_row_objs(src, key_or_id, aliases, by_source, metric_detail
         objs = set().union(*(metric_to_objs.get(r, ()) for r in matched_refs))
         return objs, matched_refs[0], (metric_details or {}).get(matched_refs[0]) or {}
     return set(source_to_objs.get(src, ())), None, {}
-
-
-def _extract_joint_unbacked_cosubjects(clause, selected_objs, obj_labels):
-    """Catch prose like '甲乙均为 1.36' or 'SampleA and SampleB both measured 1.36' even if B has no metric yet."""
-    if not clause or not selected_objs:
-        return []
-    found = []
-    sel_labels = {obj_labels.get(o, o) for o in selected_objs} | set(selected_objs)
-    if _JOINT_EQUATING_ZH_RE.search(clause):
-        for lbl in sorted(sel_labels, key=len, reverse=True):
-            if not lbl or lbl not in clause:
-                continue
-            esc = re.escape(lbl)
-            # Pattern 1: "<A>[、和与及,]?<B>(?:实测|测得|得分|评分|结果)?(?:均|都|同|皆)(?:已)?(?:为|是|达|达到|达成|满足|...)"
-            m1 = re.search(
-                rf"{esc}[、和与及,\s]{{0,2}}([\u3400-\u9fff]{{1,4}}|[A-Za-z][A-Za-z0-9_-]{{0,18}}?)"
-                rf"(?:实测|测得|得分|评分|结果|读数|数值)?(?:均|都|同|皆)(?:已)?(?:为|是|达|达到|达成|满足|符合|超过|测得|实测为?|实现|获得|取得|等于|=)",
-                clause,
-            )
-            if m1:
-                other = m1.group(1).strip()
-                if other and other not in sel_labels and other.upper() not in _GENERIC_SUBJECT_TOKENS and other not in _GENERIC_SUBJECT_TOKENS:
-                    found.append(other)
-            # Pattern 2: "<B>[、和与及,]?<A>(?:实测|...)?(?:均|都|同|皆)(?:已)?..."
-            m2 = re.search(
-                rf"(?:^|[，,；;\s])([\u3400-\u9fff]{{1,4}}|[A-Za-z][A-Za-z0-9_-]{{0,18}}?)[、和与及,\s]{{0,2}}{esc}"
-                rf"(?:实测|测得|得分|评分|结果|读数|数值)?(?:均|都|同|皆)(?:已)?(?:为|是|达|达到|达成|满足|符合|超过|测得|实测为?|实现|获得|取得|等于|=)",
-                clause,
-            )
-            if m2:
-                other = m2.group(1).strip()
-                if other and other not in sel_labels and other.upper() not in _GENERIC_SUBJECT_TOKENS and other not in _GENERIC_SUBJECT_TOKENS:
-                    found.append(other)
-    if _JOINT_EQUATING_EN_RE.search(clause):
-        for lbl in sorted(sel_labels, key=len, reverse=True):
-            if not lbl:
-                continue
-            esc = re.escape(lbl)
-            for pat in (
-                rf"\b(?:both\s+)?{esc}\s+and\s+([A-Za-z][A-Za-z0-9_-]{{0,24}})\b",
-                rf"\b(?:both\s+)?([A-Za-z][A-Za-z0-9_-]{{0,24}})\s+and\s+{esc}\b",
-            ):
-                for m in re.finditer(pat, clause, re.IGNORECASE):
-                    other = m.group(1).strip()
-                    if other and other.upper() not in {s.upper() for s in sel_labels} and other.upper() not in _GENERIC_SUBJECT_TOKENS:
-                        found.append(other)
-    return list(dict.fromkeys(found))
-
-
-def _extract_explicit_clause_subject(prefix_text):
-    """Extract an explicitly named subject (e.g. '样本乙的实测结果', '乙实测', 'Sample B measured')
-    immediately preceding an explicit metric citation when the subject isn't already in token_to_obj."""
-    if not isinstance(prefix_text, str) or not prefix_text.strip():
-        return None
-    patterns = (
-        # Chinese noun + identifier: "样本乙的实测结果为...", "候选B的读数为..."
-        r"(?:样本|样品|候选|对象|材料|分子|设计|变体)\s*([^\W\d_的]{1,3}?|[A-Za-z0-9][A-Za-z0-9_-]{0,19})\s*(?:的)?(?:实测|测得|结果|读数|数值|得分|评分|指标|为|是|等于|[:=：])",
-        # Direct short Chinese/ASCII subject before measurement verb: "乙实测...", "乙的实测结果为..."
-        r"^\s*([^\W\d_的]{1,3}?|[A-Za-z][A-Za-z0-9_-]{1,20})\s*(?:的)?(?:实测|测得)(?:结果|读数|数值|得分|评分)?",
-        # Direct 1-2 char subject or ASCII ID immediately before copula: "乙为...", "SampleB: ..."
-        r"^\s*([^\W\d_的]{1,2}?|[A-Za-z][A-Za-z0-9_-]{1,20})\s*(?:为|是|[:=：])",
-        # English noun + identifier: "Sample B measured...", "Candidate X scored..."
-        r"\b(?:sample|candidate|specimen|object|variant|compound|material)\s+([A-Za-z0-9_-]{1,20})\b",
-        # English identifier + verb: "SampleB measured..."
-        r"^\s*([A-Za-z][A-Za-z0-9_-]{1,20})\s+(?:measured|scored|yielded|achieved|equals?|=|:)",
-    )
-    for pat in patterns:
-        m = re.search(pat, prefix_text, re.IGNORECASE)
-        if not m:
-            continue
-        raw = m.group(1).strip()
-        if not raw or raw in _GENERIC_SUBJECT_TOKENS or raw.upper() in _GENERIC_SUBJECT_TOKENS:
-            continue
-        tok = _normalize_subject_token(raw, allow_single_ascii=True)
-        if tok and tok not in _GENERIC_SUBJECT_TOKENS and tok.upper() not in _GENERIC_SUBJECT_TOKENS:
-            return tok
-    return None
 
 
 def verify_cross_candidate_attribution(conn, run_id, decision, selected, metric_details, inventory):
@@ -1279,78 +1086,13 @@ def audit_formal_reading_endorsement(
     extra_artifact_refs=(),
     zh=True,
 ):
-    """Audit whether closing prose asserts measured values for objects absent from concrete formal_readings.
+    """Compatibility projection for callers of the older report API."""
+    return formal_reading_summary(formal_readings, zh=zh)
 
-    Free prose plans/targets/hypotheses/comparisons (e.g. '甲实测 1.36，乙下轮目标是 3') pass without overclaim.
-    Unbacked measured claims (e.g. '甲乙均为 1.36' when only 甲 has a selected reading) keep 乙 out of
-    formal_readings and flag overclaim_detected=True with a grounded formal_summary mentioning only backed rows.
-    """
-    formal_readings = list(formal_readings or ())
-    selected_objs = {r["object_key"] for r in formal_readings if r.get("object_key")}
+
+def formal_reading_summary(formal_readings, *, zh):
+    """Render documented values from the selected readings independently of free prose."""
     endorsed_labels = list(dict.fromkeys(r["object"] for r in formal_readings if r.get("object")))
-
-    metric_to_objs, _, token_to_obj, _, obj_labels, _ = _extract_subject_index(
-        conn, run_id, metric_details or {}, by_source or {}, extra_artifact_refs=extra_artifact_refs
-    )
-    for r in formal_readings:
-        if r.get("object_key") and r.get("object"):
-            obj_labels.setdefault(r["object_key"], r["object"])
-            tok = _normalize_subject_token(r["object"], allow_single_ascii=True)
-            if tok and tok not in token_to_obj:
-                token_to_obj[tok] = r["object_key"]
-
-    selected_displays = set()
-    for r in formal_readings:
-        for raw in (r.get("display"), r.get("value")):
-            if isinstance(raw, str) and len(raw.strip()) >= 3:
-                selected_displays.add(raw.strip())
-                head = raw.strip().split()[0]
-                if len(head) >= 3 and any(c.isdigit() for c in head):
-                    selected_displays.add(head)
-            elif isinstance(raw, (int, float)) and not isinstance(raw, bool):
-                s = format(raw, "g") if isinstance(raw, float) else str(raw)
-                if len(s) >= 3:
-                    selected_displays.add(s)
-
-    unendorsed = []
-    if selected_objs:
-        for text in texts or ():
-            if not isinstance(text, str) or not text.strip():
-                continue
-            for clause in _CLAUSE_SPLIT_RE.split(text):
-                clause = clause.strip()
-                if not clause or _is_prospective_clause(clause):
-                    continue
-                if not _clause_has_quantitative_claim(clause, selected_displays):
-                    continue
-                clause_objs = _mentioned_objects(clause, token_to_obj)
-                unbacked_in_clause = clause_objs - selected_objs
-                joint_equating = bool(_JOINT_EQUATING_ZH_RE.search(clause) or _JOINT_EQUATING_EN_RE.search(clause))
-                if joint_equating:
-                    for o in sorted(unbacked_in_clause):
-                        unendorsed.append(obj_labels.get(o, o))
-                    for extra_co in _extract_joint_unbacked_cosubjects(clause, selected_objs, obj_labels):
-                        unendorsed.append(extra_co)
-                elif unbacked_in_clause:
-                    if not (clause_objs & selected_objs):
-                        # Clause asserts a measured number solely for unbacked object(s)
-                        for o in sorted(unbacked_in_clause):
-                            unendorsed.append(obj_labels.get(o, o))
-                    elif not _COMPARISON_OP_RE.search(clause):
-                        # Non-comparison clause naming both backed and unbacked objects with a measured value
-                        # Check if unbacked object itself is directly paired with a measured number
-                        for o in sorted(unbacked_in_clause):
-                            lbl = obj_labels.get(o, o)
-                            if re.search(
-                                rf"{re.escape(lbl)}\s*(?:也|亦)?(?:已?达到|已?达成|已?满足|已?符合|已?实现|已?超过|实测|测得|为|是|=|:|：|\b(?:measured|achieved|reached|met|scored|attained|is|are|was|were)\b)\s*(?:了)?(?:目标值?|阈值|标准|参考值|(?:the\s+)?(?:target(?:\s+value)?|threshold))?\s*(?:of\s+)?[-]?\d",
-                                clause,
-                                re.IGNORECASE,
-                            ):
-                                unendorsed.append(lbl)
-
-    unendorsed = list(dict.fromkeys(unendorsed))
-    overclaim = bool(unendorsed)
-
     # Generate concise formal summary strictly from concrete formal_readings.
     parts = []
     for r in formal_readings:
@@ -1367,22 +1109,18 @@ def audit_formal_reading_endorsement(
 
     if zh:
         base = "正式读数仅来自已选已送达指标行：" + "；".join(parts) + "。" if parts else "本次结题未绑定正式定量指标行。"
-        if overclaim:
-            base += f"自由叙述中涉及但缺少已选实测读数背书的对象（{'、'.join(unendorsed)}）未纳入正式结果。"
     else:
         base = ("Formal readings derived strictly from selected delivered metric rows: " + "; ".join(parts) + ".") if parts else "No formal quantitative metric rows were bound at closeout."
-        if overclaim:
-            base += f" Objects mentioned in narrative without selected delivered readings ({', '.join(unendorsed)}) are excluded from formal results."
 
     return {
         "endorsed_objects": endorsed_labels,
-        "unendorsed_narrative_objects": unendorsed,
-        "overclaim_detected": overclaim,
+        "unendorsed_narrative_objects": [],
+        "overclaim_detected": False,
         "formal_summary": base,
     }
 
 
-def lead_read_sources(conn, task, root):
+def lead_read_sources(conn, task, root, cited_refs):
     """Return sources previously delivered or read by a Run Lead under the same Goal version."""
     from . import v623_exposure
 
@@ -1391,6 +1129,13 @@ def lead_read_sources(conn, task, root):
     if not run_id:
         return set()
     read_refs = set()
+    from .evidence_delivery import recipient_receipts
+    from .v62_sources import head_seq
+    at = head_seq(conn)
+    for ref in cited_refs:
+        receipts = recipient_receipts(conn, run_id, at, "LEAD", ref)
+        if any(r["goal_version"] == goal_version for r in receipts):
+            read_refs.add(ref)
     # 1) Any endpoint delivery event on a Run-scope Lead task of the same Goal version with acknowledged turn.
     if goal_version is not None:
         rows = conn.execute(
@@ -1413,7 +1158,8 @@ def lead_read_sources(conn, task, root):
                 src = ep.get("source_ref")
                 if isinstance(src, str) and src:
                     read_refs.add(src)
-        # 2) Any completed gx_read_artifact call by a Run-scope Lead under the same Goal version.
+        # An open legacy run can lack event-timed evidence deliveries. Its existing
+        # process-reference permission predates them; never project these rows as quotations.
         call_rows = conn.execute(
             """SELECT json_extract(n.request_json,'$.arguments.ref') AS ref, c.result_json
                FROM p0_v6_native_calls n
@@ -1422,7 +1168,10 @@ def lead_read_sources(conn, task, root):
                JOIN v6_decision_tasks t ON t.task_id=r.task_id AND t.run_id=r.run_id
                WHERE t.scope='run' AND t.goal_version=?
                  AND json_extract(n.request_json,'$.tool')='gx_read_artifact'
-                 AND json_extract(n.request_json,'$.arguments.ref') IS NOT NULL""",
+                 AND EXISTS (SELECT 1 FROM events p WHERE p.subject_kind='artifact'
+                     AND p.subject_id=json_extract(n.request_json,'$.arguments.ref')
+                     AND p.run_id=r.run_id AND p.kind='artifact.published'
+                     AND json_type(p.payload_json,'$.evidence_origin') IS NULL)""",
             (run_id, goal_version),
         ).fetchall()
         for row in call_rows:

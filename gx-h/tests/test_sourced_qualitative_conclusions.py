@@ -49,9 +49,12 @@ class SourcedQualitativeConclusions(unittest.TestCase):
         self.assertEqual(result["goal_status"], "CLOSED")
         decision = result["final_decision"]
         self.assertEqual((decision["formal_summary"], decision["formal_readings"]), ("", []))
-        finding, = decision["qualitative_findings"]
-        self.assertEqual((finding["statement"], finding["source_ref"], finding["source_sha256"]),
-                         (text, ref, hashlib.sha256(source.read_bytes()).hexdigest()))
+        finding, = [r for r in decision["qualitative_findings"] if text in r["quote"]]
+        self.assertEqual((finding["source_ref"], finding["source_sha256"]),
+                         (ref, hashlib.sha256(source.read_bytes()).hexdigest()))
+        self.assertNotIn("statement", finding)
+        self.assertEqual(result["report_view"]["claims"], [])
+        self.assertEqual(result["report_view"]["interpretation"]["conclusion"], conclusion)
         self.assertTrue(finding["locator"])
         headline = decision["qualitative_summary"]
         self.assertIn(text, headline)
@@ -61,7 +64,7 @@ class SourcedQualitativeConclusions(unittest.TestCase):
         self.assertEqual("evidence_table" in result, evidence_table)
         first, section, analysis = Path(exports["report"]).read_text().partition("## Analysis")
         self.assertTrue(section)
-        self.assertIn(headline, first)
+        self.assertIn(finding["quote"], first)
         for note in (misleading, unsupported):
             self.assertNotIn(note, first)
             self.assertIn(note, analysis)
@@ -108,11 +111,11 @@ class SourcedQualitativeConclusions(unittest.TestCase):
         self.assertEqual(closed["outcome"], "adopted")
         study.advance()
         exports = research_report.export(study.conn, study.run_id, directory, {"command": "gx-p0 research"})
-        decision = json.loads(Path(exports["result"]).read_bytes())["final_decision"]
-        finding, = decision["qualitative_findings"]
-        self.assertEqual((finding["statement"], finding["quote"], finding["source_ref"]),
-                         (statement, read["text"], ref))
-        self.assertEqual(finding["review_ref"], review["review_ref"])
+        view = json.loads(Path(exports["result"]).read_bytes())["report_view"]
+        link, = view["claims"]
+        self.assertEqual((link["claim"], link["source_ref"], link["record_ref"]),
+                         (statement, ref, review["review_ref"]))
+        self.assertEqual({entry["quote"] for entry in view["references"]}, {read["text"]})
         self.assertIn(ref, Path(exports["report"]).read_text().partition("## Analysis")[0])
 
     def test_partial_text_page_and_partial_source_segment_keep_qualifiers(self):
@@ -135,5 +138,10 @@ class SourcedQualitativeConclusions(unittest.TestCase):
         study.advance()
         exports = research_report.export(study.conn, study.run_id, directory, {})
         result = json.loads(Path(exports["result"]).read_bytes())
-        self.assertNotIn("qualitative_findings", result["final_decision"])
-        self.assertNotIn(fragment, Path(exports["report"]).read_text().partition("## Analysis")[0])
+        view = result["report_view"]
+        self.assertEqual(view["claims"], [])
+        partial = [r for r in view["references"] if r["quote"]]
+        self.assertTrue(partial)
+        self.assertTrue(all(r["quote"] == fragment and not r["complete_paragraph"] for r in partial))
+        self.assertTrue(all(r["range_spec"] for r in partial))
+        self.assertIn(fragment, Path(exports["report"]).read_text())

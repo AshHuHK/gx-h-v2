@@ -24,7 +24,6 @@ from __future__ import annotations
 
 import codecs
 from contextlib import ExitStack, contextmanager
-from email.message import Message
 import errno
 import hashlib
 import json
@@ -50,18 +49,7 @@ from ..errors import (
     SchemaInvalid,
 )
 from ..persistence import store
-
-
-def parsed_content_type(media_type: str | None) -> Message:
-    declaration = Message()
-    declaration["Content-Type"] = media_type or "application/octet-stream"
-    return declaration
-
-
-def artifact_text_encoding(media_type: str | None) -> str:
-    declaration = parsed_content_type(media_type)
-    return declaration.get_content_charset() or (
-        "utf-8-sig" if declaration.get_content_type() in {"text/csv", "text/tab-separated-values"} else "utf-8")
+from .tabular import TableCache, TableFormat, artifact_text_encoding, parsed_content_type, table_view
 
 
 #: Directory under the artifact root that holds work in progress. It is not a
@@ -234,6 +222,12 @@ class ArtifactService:
             self.base = store.data_root(conn)
             self.root = (self.base / "artifacts").resolve()
         self.root.mkdir(parents=True, exist_ok=True)
+
+    def table_cache(self):
+        # Arbitrary connections include URI mode=ro/immutable archives. Only a live
+        # GX writer can populate the cache; a query-only connection may reuse it.
+        writable = isinstance(self.conn, store.WritableConnection) and not self.conn.execute("PRAGMA query_only").fetchone()[0]
+        return TableCache(store.data_root(self.conn) / "cache" / "table-views", bool(writable))
 
     # ------------------------------------------------------------ inbox and outbox
 
@@ -414,6 +408,7 @@ class ArtifactService:
         media_type: str | None = None,
         schema_ref: str | None = None,
         provenance: Mapping[str, Any] | None = None,
+        evidence_origin: Mapping[str, Any] | None = None,
         expected_sha256: str | None = None,
         validator: Callable[[Path], Any] | None = None,
         actor: str = "backend",
@@ -503,7 +498,7 @@ class ArtifactService:
             try:
                 self.register_materialized(published, run_id=run_id, path_id=path_id, task_id=task_id,
                                            job_id=job_id, schema_ref=schema_ref, provenance=provenance,
-                                           origin=origin, actor=actor, put_by=put_by)
+                                           origin=origin, actor=actor, put_by=put_by, evidence_origin=evidence_origin)
             except Exception:
                 # Still inside the writer, so this cannot unlink a concurrent winner.
                 target.unlink(missing_ok=True)
@@ -514,7 +509,7 @@ class ArtifactService:
         self, artifact: PublishedArtifact, *, run_id: str | None, task_id: str | None,
         actor: str, origin: str | None, provenance: Mapping[str, Any] | None = None,
         path_id: str | None = None, job_id: str | None = None, schema_ref: str | None = None,
-        put_by: str | None = None,
+        put_by: str | None = None, evidence_origin: Mapping[str, Any] | None = None,
     ) -> None:
         """Register already prepared immutable bytes in the caller's transaction."""
         if not self.conn.in_transaction:
@@ -529,12 +524,17 @@ class ArtifactService:
              artifact.sha256, schema_ref, origin, put_by or actor, _j(dict(provenance or {})),
              artifact.created_at),
         )
+        if origin == "JOB_OUTPUT" and job_id and evidence_origin is None:
+            evidence_origin = {"kind": "DERIVED_NEW_EVALUATION", "activity_id": job_id, "history_complete": True}
+        if evidence_origin:
+            evidence_origin = {"activity_id": artifact.artifact_ref, **evidence_origin}
         store.append_event(
             self.conn, kind="artifact.published", actor=actor, run_id=run_id,
             subject_kind="artifact", subject_id=artifact.artifact_ref, evidence_level="EXECUTION_OBSERVED",
             payload={"artifact_ref": artifact.artifact_ref, "namespace": artifact.namespace,
                      "rel_path": artifact.rel_path, "kind": artifact.kind, "sha256": artifact.sha256,
                      "bytes": artifact.bytes, "media_type": artifact.media_type, "origin": origin,
+                     **({"evidence_origin": evidence_origin} if evidence_origin else {}),
                      "task_id": task_id, **({"source_role": provenance["role"]} if origin == "INGEST" and
                                              provenance and provenance.get("role") else {})},
         )
@@ -1213,7 +1213,7 @@ class ArtifactService:
 
         requested = int(limit) if limit is not None else max_bytes
         window = max(0, min(requested, max_bytes))
-        encoding = artifact_text_encoding(row["media_type"]) if section is None else "utf-8"
+        encoding = artifact_text_encoding(row["media_type"], row["rel_path"]) if section is None else "utf-8"
         try:
             b"\0".decode(encoding, errors="replace")  # reject non-text codecs even for an empty page
         except (LookupError, UnicodeError):
@@ -1246,6 +1246,11 @@ class ArtifactService:
                 "truncated": truncated,
                 "sha256": row["sha256"],
             }
+            if start == 0 and section is None and not truncated:
+                fmt = TableFormat.for_artifact(row["media_type"], row["rel_path"])
+                if fmt is not None:
+                    page["metadata"]["table_view"] = table_view(raw, fmt, verified_sha=row["sha256"] if verify else None,
+                                                                 cache=self.table_cache() if verify else None).description()
             if max_encoded_bytes is None or window <= 256:
                 return page
             encoded = json.dumps(page, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
@@ -1298,7 +1303,7 @@ class ArtifactService:
     @staticmethod
     def _is_textual(media_type: str | None, rel_path: str) -> bool:
         if media_type:
-            media_type = media_type.partition(";")[0].strip().lower()
+            media_type = parsed_content_type(media_type).get_content_type()
             if media_type in _TEXT_MEDIA_TYPES:
                 return True
             if any(media_type.startswith(prefix) for prefix in _TEXT_MEDIA_PREFIXES):

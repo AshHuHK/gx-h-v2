@@ -1,6 +1,8 @@
 """Offline, versioned source reads and independent reviews for scoped Goal tasks."""
 from __future__ import annotations
 
+from contextlib import contextmanager
+from dataclasses import dataclass
 import hashlib
 import json
 from pathlib import Path
@@ -13,7 +15,7 @@ from ..artifacts import ArtifactService
 from ..domain import clock, ids
 from ..errors import SchemaInvalid, ScopeDenied, VersionImmutable
 from ..persistence import store
-from . import v6_decisions
+from . import v621_policy, v6_decisions
 
 READ, EXTRACT, REVIEW = TOOL_NAMES = ('gx_read_source', 'gx_extract_evidence', 'gx_review_evidence')
 EXTRACTION = 'v62_source_extraction'
@@ -208,48 +210,329 @@ def publication_citation(conn, run_id, supplied, visible, *, for_read=False):
     return next(iter(matches), supplied)
 
 
-_WITHDRAWN_ORIGINALS = """FROM sources s JOIN artifacts a ON a.run_id=s.namespace
-    AND a.artifact_ref=s.blob_artifact_ref AND a.sha256=s.blob_sha256
-    WHERE s.namespace=? AND (s.status='RETRACTED' OR s.retraction_status='RETRACTED')"""
+@dataclass(frozen=True)
+class Assessment:
+    status: str
+    reason_code: str
+    provenance_basis: dict
+
+
+@contextmanager
+def evidence_read(conn):
+    """Keep lookups, delivery receipts and the caller's projection on one snapshot."""
+    if conn.in_transaction:
+        yield
+        return
+    conn.execute("BEGIN")
+    try:
+        yield
+    finally:
+        conn.rollback()
+
+
+def head_seq(conn):
+    return conn.execute("SELECT coalesce(max(event_id),0) FROM events").fetchone()[0]
 
 
 def retracted_source_refs(conn, run_id):
-    """The complete withdrawal list for this Run at the instant the close event is sealed."""
-    return [row[0] for row in conn.execute(
-        "SELECT DISTINCT s.blob_artifact_ref " + _WITHDRAWN_ORIGINALS + " ORDER BY s.blob_artifact_ref", (run_id,))]
+    return [r[0] for r in conn.execute("""SELECT DISTINCT s.blob_artifact_ref FROM sources s
+        JOIN artifacts a ON a.run_id=s.namespace AND a.artifact_ref=s.blob_artifact_ref AND a.sha256=s.blob_sha256
+        WHERE s.namespace=? AND (s.status='RETRACTED' OR s.retraction_status='RETRACTED')
+        ORDER BY s.blob_artifact_ref""", (run_id,))]
 
 
-def close_retractions(conn, run_id, cursor):
-    """Return the recorded withdrawals, or None if the close predates snapshots."""
-    row = conn.execute("""SELECT json_extract(payload_json,'$.retracted_source_refs') FROM events
-        WHERE event_id=? AND run_id=? AND kind='v6.run.closed'""", (cursor, run_id)).fetchone()
-    return json.loads(row[0]) if row and row[0] is not None else None
+class EvidenceQuery:
+    """Assess one publication instance, its ancestry and delivery at a frozen cursor."""
+    def __init__(self, conn, scope_id, as_of_seq, rule_version, recipient_seat):
+        self.conn = conn
+        self.scope_id = scope_id
+        self.as_of_seq = as_of_seq
+        self.rule_version = rule_version
+        self.recipient_seat = recipient_seat
+        self._snapshots = {}
+        self._nodes = {}
+        self._measurement_rows = None
+        self._endpoint_rows = {}
+
+    @classmethod
+    def current(cls, conn, scope_id, recipient_seat):
+        return cls(conn, scope_id, head_seq(conn), v621_policy.pinned(conn, scope_id), recipient_seat)
+
+    def _snapshot(self, scope):
+        if scope not in self._snapshots:
+            row = self.conn.execute("""SELECT event_id,json_extract(payload_json,'$.retracted_source_refs')
+                FROM events WHERE run_id=? AND kind='v6.run.closed' AND event_id<=?
+                ORDER BY event_id DESC LIMIT 1""", (scope, self.as_of_seq)).fetchone()
+            self._snapshots[scope] = ((row[0], set(json.loads(row[1])) if row[1] is not None else None)
+                                      if row else (None, None))
+        return self._snapshots[scope]
+
+    def _legacy_origin(self, ref, scope, job, origin, blob_sha, provenance, snapshot):
+        # Follow the host's transfer receipt even when undoing that transfer produced the same bytes.
+        transfer = self.conn.execute("""SELECT json_extract(t.value,'$.parent_artifact_ref')
+            FROM events e,json_each(e.payload_json,'$.material_transfers') t WHERE e.run_id=?
+            AND e.kind='v6.research.successor_opened' AND e.event_id<=?
+            AND json_extract(t.value,'$.artifact_ref')=? AND json_extract(t.value,'$.sha256')=?""",
+            (scope, self.as_of_seq, ref, blob_sha)).fetchone()
+        if transfer:
+            return {"kind": "DERIVED_SAME_SOURCE", "parents": [transfer[0]], "activity_id": ref}
+        if provenance.get("transform_id") and provenance.get("parent_artifact_refs"):
+            return {"kind": "DERIVED_SAME_SOURCE", "parents": provenance["parent_artifact_refs"],
+                    "activity_id": provenance["transform_id"]}
+        if job and origin == "JOB_OUTPUT":
+            return {"kind": "DERIVED_NEW_EVALUATION", "activity_id": job, "history_complete": True}
+        if origin == "BACKEND":
+            settlement = self.conn.execute("""SELECT event_id FROM events WHERE run_id=? AND event_id<=?
+                AND kind='v6.node.settled' AND subject_kind='node' AND subject_id=json_extract(payload_json,'$.node_id')
+                AND json_extract(payload_json,'$.status')='SUCCEEDED' AND json_extract(payload_json,'$.result_ref')=?
+                ORDER BY event_id LIMIT 1""", (scope, self.as_of_seq, ref)).fetchone()
+            if settlement:
+                return {"kind": "DERIVED_NEW_EVALUATION", "activity_id": f"settlement:{settlement[0]}",
+                        "history_complete": True}
+        admitted = self.conn.execute("""SELECT 1 FROM runs r,json_each(r.inputs_json,'$.files') f
+            WHERE r.run_id=? AND json_extract(f.value,'$.artifact_ref')=? AND json_extract(f.value,'$.sha256')=?
+            UNION ALL SELECT 1 FROM events WHERE run_id=? AND event_id<=?
+            AND kind IN ('pi.attachment.registered','v621.material.assigned')
+            AND coalesce(json_extract(payload_json,'$.artifact_ref'),subject_id)=?
+            AND json_extract(payload_json,'$.sha256')=? LIMIT 1""",
+            (scope, ref, blob_sha, scope, self.as_of_seq, ref, blob_sha)).fetchone()
+        if admitted:
+            return {"kind": "PRIMARY_ACQUIRED", "activity_id": ref, "history_complete": snapshot is not None}
+        return {}
+
+    def _node(self, ref):
+        if ref not in self._nodes:
+            self._nodes[ref] = self._read_node(ref)
+        return self._nodes[ref]
+
+    def _read_node(self, ref):
+        row = self.conn.execute("""SELECT a.run_id,a.job_id,a.origin,a.sha256,a.provenance_json,e.event_id,
+            json_extract(e.payload_json,'$.evidence_origin') FROM artifacts a JOIN events e
+            ON e.subject_kind='artifact' AND e.subject_id=a.artifact_ref AND e.run_id=a.run_id
+            AND e.kind='artifact.published' AND e.event_id<=? WHERE a.artifact_ref=? AND a.published=1
+            AND a.sha256=json_extract(e.payload_json,'$.sha256') ORDER BY e.event_id LIMIT 1""",
+            (self.as_of_seq, ref)).fetchone()
+        if row is None:
+            return None
+        scope, job, origin, blob_sha, provenance, seq, recorded = row
+        snap_seq, snapshot = self._snapshot(scope)
+        fact = json.loads(recorded) if recorded else self._legacy_origin(
+            ref, scope, job, origin, blob_sha, json.loads(provenance or "{}"), snapshot)
+        node = {"artifact_ref": ref, "scope_id": scope, "blob_sha": blob_sha, "published_seq": seq, **fact}
+        flags = self.conn.execute("""SELECT s.status,s.retraction_status,e.event_id,e.kind
+            FROM sources s LEFT JOIN events e ON e.subject_kind='source' AND e.subject_id=s.source_id
+            AND (e.run_id IS NULL OR e.run_id=s.namespace) AND e.new_state='RETRACTED'
+            AND e.kind IN ('source.transition','evidence.withdrawal.observed')
+            WHERE s.namespace=? AND s.blob_artifact_ref=? AND s.blob_sha256=?""", (scope, ref, blob_sha))
+        dated = []
+        observed = []
+        currently_withdrawn = False
+        for state, flag, event, kind in flags:
+            currently_withdrawn |= _withdrawn(state, flag)
+            if event is not None:
+                (dated if kind == "source.transition" else observed).append(event)
+        if (snapshot is not None and ref in snapshot) or any(e <= self.as_of_seq for e in dated + observed):
+            node["source_state"] = "SOURCE_RETRACTED"
+        elif currently_withdrawn and not dated:
+            if not observed and self.as_of_seq == head_seq(self.conn) and snap_seq != self.as_of_seq:
+                node["source_state"] = "SOURCE_RETRACTED"
+            else:
+                # A dated observation cannot invalidate an intervening live cursor.
+                # Old close events without a withdrawal snapshot retain their uncertainty.
+                at_close = snap_seq == self.as_of_seq
+                known_at_cursor = (snapshot is not None if at_close else
+                                   bool(observed and (recorded or node.get("history_complete"))))
+                if not known_at_cursor:
+                    node["source_state"] = "HISTORY_INCOMPLETE"
+        return node
+
+    def _source(self, ref):
+        basis = {"scope_id": self.scope_id, "as_of_seq": self.as_of_seq, "rule_version": self.rule_version,
+                 "recipient_seat": self.recipient_seat, "artifact_ref": ref, "lineage": []}
+        seen, rooted, dependents, gaps = set(), set(), {}, []
+        work = [ref]
+        while work:
+            name = work.pop()
+            if name in seen:
+                continue
+            seen.add(name)
+            node = self._node(name)
+            if not node or (name == ref and node["scope_id"] != self.scope_id):
+                gaps.append("ORIGIN_UNPROVEN")
+                continue
+            basis["lineage"].append(node)
+            if state := node.get("source_state"):
+                gaps.append(state)
+            if node.get("kind") == "DERIVED_SAME_SOURCE":
+                parents = node.get("parents") or []
+                if not parents:
+                    gaps.append("ORIGIN_UNPROVEN")
+                for parent in parents:
+                    dependents.setdefault(parent, []).append(name)
+                work.extend(reversed(parents))
+            elif node.get("kind") not in ("PRIMARY_ACQUIRED", "DERIVED_NEW_EVALUATION"):
+                gaps.append("ORIGIN_UNPROVEN")
+            elif node.get("history_complete"):
+                rooted.add(name)
+            else:
+                gaps.append("HISTORY_INCOMPLETE")
+
+        # A back edge is not a custody break if the entire cycle reaches a known root.
+        # Every reachable branch, including leaves outside such cycles, must have one.
+        work = list(rooted)
+        while work:
+            for child in dependents.get(work.pop(), ()):
+                if child not in rooted:
+                    rooted.add(child)
+                    work.append(child)
+        if not gaps and seen != rooted:
+            gaps.append("UNROOTED_CYCLE")
+        if "SOURCE_RETRACTED" in gaps:
+            return Assessment("INELIGIBLE", "SOURCE_RETRACTED", basis)
+        return Assessment("UNKNOWN", gaps[0], basis) if gaps else Assessment("ELIGIBLE", "VERIFIED_ORIGIN", basis)
+
+    def source(self, artifact_ref):
+        with evidence_read(self.conn):
+            return self._source(artifact_ref)
+
+    def index_scientific_rows(self, rows):
+        self._measurement_rows = {}
+        for row in rows:
+            if key := row.get("measurement_key"):
+                self._measurement_rows.setdefault(row["source_artifact_ref"], {})[key] = row
+
+    def _scientific_rows(self, ref):
+        if self._measurement_rows is None:
+            from .evidence_audit_closeout import build_evidence_table
+            build_evidence_table(self.conn, self.scope_id, through_event=self.as_of_seq, evidence_query=self)
+        return self._measurement_rows.get(ref, {})
+
+    def inherited_measurements(self):
+        """A successor received an original, not a new commission to score its bytes."""
+        transfers = self.conn.execute("""SELECT e.event_id,e.payload_json FROM events e
+            WHERE run_id=? AND kind='v6.research.successor_opened' AND event_id<=? ORDER BY event_id""",
+            (self.scope_id, self.as_of_seq))
+        for transfer_seq, payload in transfers:
+            handoff = json.loads(payload)
+            parent = handoff["parent_run_id"]
+            close = self.conn.execute("""SELECT event_id FROM events WHERE run_id=? AND kind='v6.run.closed'
+                AND event_id<? AND json_extract(payload_json,'$.decision_id')=? ORDER BY event_id DESC LIMIT 1""",
+                (parent, transfer_seq, handoff["parent_decision_ref"])).fetchone()
+            if not close:
+                continue
+            donor = EvidenceQuery(self.conn, parent, close[0], v621_policy.pinned(self.conn, parent), self.recipient_seat)
+            for item in handoff["material_transfers"]:
+                child_ref, parent_ref = item["artifact_ref"], item["parent_artifact_ref"]
+                custody = self._source(child_ref)
+                lineage = {n["artifact_ref"]: n for n in custody.provenance_basis["lineage"]}
+                if (parent_ref not in lineage or lineage[parent_ref]["blob_sha"] != item["sha256"] or
+                    not any(n.get("kind") == "DERIVED_NEW_EVALUATION" for n in lineage.values())):
+                    continue
+                for row in donor._scientific_rows(parent_ref).values():
+                    copied = dict(row, source_artifact_ref=child_ref, source_sha256=item["sha256"],
+                                  original_measurement_ref=row.get("original_measurement_ref", parent_ref),
+                                  role_assessment=row.get("role_assessment") or "REPEATED_PUBLICATION")
+                    copied.pop("source_artifact_refs", None)
+                    if custody.status != "ELIGIBLE":
+                        copied.update(affects_promotion=False, adjudication_exclusion=[custody.reason_code])
+                    yield copied
+
+    def endpoint_reading(self, ref, metric_ref, event_id, *, decision=None, proof=None):
+        """Resolve the exact endpoint actually delivered to the requested seat at this cursor."""
+        from . import v623_endpoints
+        row = self.conn.execute("""SELECT e.payload_json FROM events e JOIN v6_decision_tasks t
+            ON t.run_id=e.run_id AND t.task_id=json_extract(e.payload_json,'$.task_id')
+            WHERE e.run_id=? AND e.event_id=? AND e.event_id<=? AND e.kind='v623.endpoints.received'
+            AND (e.actor=? OR t.scope=? OR CASE WHEN t.scope='run' THEN 'LEAD' ELSE 'ASSISTANT' END=?)""",
+            (self.scope_id, event_id, self.as_of_seq, self.recipient_seat, self.recipient_seat,
+             self.recipient_seat)).fetchone()
+        if not row:
+            return None
+        receipt = json.loads(row[0])
+        if decision is not None and (any(receipt.get(k) != decision[k] for k in ("task_id", "lease_id"))
+                or any(receipt.get(k) != proof.get(k) for k in ("turn_id", "receipt"))):
+            return None
+        if ref not in self._endpoint_rows:
+            metrics = v623_endpoints.registered(self.conn, self.scope_id, ref)
+            self._endpoint_rows[ref] = {m["metric_ref"]: (m, c) for m, c in
+                                        zip(metrics, v623_endpoints.compact_rows(metrics), strict=True)}
+        metric, compact = self._endpoint_rows[ref].get(metric_ref, ({}, None))
+        for delivered in receipt.get("endpoints", ()):
+            if delivered.get("source_ref") != ref:
+                continue
+            external = delivered.get("external_endpoint") or {}
+            if external.get("metric_ref") == metric_ref:
+                return external
+            if metric and (delivered.get("metric_ref") == metric_ref or
+                           v623_endpoints.row_matches(compact, delivered.get("row"))):
+                return metric
+        return None
+
+    def assess(self, artifact_ref, purpose, *, measurement=None):
+        with evidence_read(self.conn):
+            result = self._source(artifact_ref)
+            basis = {**result.provenance_basis, "purpose": purpose, "source_status": result.status,
+                     "source_reason": result.reason_code}
+            if purpose == "READ_OR_DIAGNOSE":
+                return (Assessment("ELIGIBLE", "ORIGINAL_AVAILABLE", basis) if basis["lineage"] else
+                        Assessment(result.status, result.reason_code, basis))
+            if purpose not in ("ENDORSE_QUALITATIVE", "REPORT_FORMAL_METRIC"):
+                raise ValueError(f"Unknown evidence purpose {purpose!r}")
+            if result.status != "ELIGIBLE":
+                return Assessment(result.status, result.reason_code, basis)
+            if self.rule_version != v621_policy.pinned(self.conn, self.scope_id):
+                return Assessment("UNKNOWN", "RULE_VERSION_MISMATCH", basis)
+            if purpose == "REPORT_FORMAL_METRIC" and measurement:
+                if key := measurement.get("measurement_key"):
+                    measured = self._scientific_rows(artifact_ref).get(key)
+                    if measured is None:
+                        return Assessment("UNKNOWN", "MEASUREMENT_UNBOUND", basis)
+                    basis.update(measurement_key=key, measurement_status=measured["status"], measurement=measured)
+                    if measured.get("role_assessment") in ("CONFLICT", "UNRESOLVED_IDENTITY"):
+                        return Assessment("UNKNOWN", "MEASUREMENT_ROLE_UNRESOLVED", basis)
+                    if measured["status"] == "UNASSESSED" or measured.get("adjudication_exclusion"):
+                        return Assessment("UNKNOWN", "MEASUREMENT_UNASSESSED", basis)
+                elif metric_ref := measurement.get("metric_ref"):
+                    actual = self.endpoint_reading(artifact_ref, metric_ref, measurement.get("event_id"))
+                    if actual is None:
+                        return Assessment("UNKNOWN", "ENDPOINT_UNBOUND", basis)
+                    basis["reading"] = actual
+                elif measurement.get("kind") != "source_record_count":
+                    return Assessment("UNKNOWN", "MEASUREMENT_UNBOUND", basis)
+            # The host can count a cited, admitted original directly. When the
+            # citation is a module report, prove delivery of that report instead.
+            delivery_ref = (measurement or {}).get("delivery_ref") or artifact_ref
+            if purpose == "ENDORSE_QUALITATIVE" or delivery_ref != artifact_ref:
+                from .evidence_delivery import recipient_receipts
+                basis["receipts"] = recipient_receipts(self.conn, self.scope_id, self.as_of_seq,
+                                                       self.recipient_seat, delivery_ref)
+                if not basis["receipts"]:
+                    return Assessment("INELIGIBLE", "NO_RECIPIENT_RECEIPT", basis)
+            return Assessment("ELIGIBLE", "VERIFIED_ORIGIN", basis)
 
 
-def source_endorsement(conn, run_id, cursor, ref):
-    """Replay the close snapshot. An undated withdrawal alone cannot date a historical decision."""
-    withdrawals = conn.execute("""SELECT
-        (SELECT CASE WHEN count(*)=1 THEN min(e.event_id) END FROM events e
-         WHERE e.subject_kind='source' AND e.subject_id=s.source_id AND (e.run_id IS NULL OR e.run_id=s.namespace)
-         AND e.kind='source.transition' AND e.new_state='RETRACTED') AS withdrawn_event """
-        + _WITHDRAWN_ORIGINALS + " AND s.blob_artifact_ref=?", (run_id, ref)).fetchall()
-    current = "RETRACTED" if withdrawals else "NOT_RETRACTED"
-    snapshot = close_retractions(conn, run_id, cursor)
-    if snapshot is not None:
-        at_close = "RETRACTED" if ref in snapshot else "NOT_RETRACTED"
-    else:
-        at_close = "NOT_RETRACTED"
-        for event, in withdrawals:
-            if event is not None and event <= cursor:
-                at_close = "RETRACTED"
-                break
-            if event is None:
-                at_close = "UNKNOWN"
-    return {"source_ref": ref, "at_close": at_close, "current": current, "eligible": at_close == "NOT_RETRACTED"}
+def source_endorsement(conn, run_id, cursor, ref, *, as_of_seq=None):
+    """Compatibility projection of the same instance at the requested and current ledger cursors."""
+    def label(outcome):
+        if outcome.reason_code == "SOURCE_RETRACTED":
+            return "RETRACTED"
+        return "NOT_RETRACTED" if outcome.status == "ELIGIBLE" else "UNKNOWN"
+
+    with evidence_read(conn):
+        version = v621_policy.pinned(conn, run_id)
+        at_close = EvidenceQuery(conn, run_id, cursor, version, "LEAD").source(ref)
+        current = EvidenceQuery(conn, run_id, head_seq(conn) if as_of_seq is None else as_of_seq,
+                                version, "LEAD").source(ref)
+    return {"source_ref": ref, "at_close": label(at_close), "current": label(current),
+            "eligible": at_close.status == "ELIGIBLE", "reason_code": at_close.reason_code}
+
+
+def _withdrawn(status, retraction_status):
+    return "RETRACTED" in (status, retraction_status)
 
 
 def _parsed_source(src, *, allow_retracted=False):
-    if src['status'] == 'RETRACTED' or src['retraction_status'] == 'RETRACTED':
+    if _withdrawn(src['status'], src['retraction_status']):
         return allow_retracted and src['status'] in ('PARSED', 'RETRACTED')
     return src['status'] == 'PARSED'
 
@@ -337,7 +620,7 @@ def _pin(src):
     provenance = store.loads(src, 'provenance_json', {})
     supplied = {k: provenance[k] for k in ('source_kind', 'source_message_id', 'external_source', 'job_id',
                                           'descriptor_ref', 'source_identity_status', 'parsing') if k in provenance}
-    if src['status'] == 'RETRACTED' or src['retraction_status'] == 'RETRACTED':
+    if _withdrawn(src['status'], src['retraction_status']):
         supplied['retraction_status'] = 'RETRACTED'
     return dict(**supplied, run_id=src['namespace'], source_id=src['source_id'], source_ref=src['blob_artifact_ref'], source_sha256=src['blob_sha256'],
                 source_version=src['version'], parser=src['parser'], text_coverage=src['text_coverage'])
@@ -693,13 +976,18 @@ def call_tool(conn, tool, payload, *, run_id, task_id, lease_id, thread_id, turn
         key = 'v62.source:' + operation
         idem = store.begin_idempotent(conn, key, 'v62.source', {'tool':tool, 'arguments':payload})
         if idem.replay:
+            if tool == READ:
+                from . import evidence_delivery
+                evidence_delivery.record_source_read(conn, identity, idem.response)
             return idem.response
         if not idem.fresh:
             raise OutcomeUnknown('The original scoped evidence operation is awaiting reconciliation')
         src = _source(conn, run_id, sref, cursor=task['event_cursor'], verify=tool == READ and 'segment_id' in payload,
                       can_read_artifact=can_read_artifact if tool == READ else None, allow_retracted=tool == READ)
         if tool == READ:
+            from . import evidence_delivery
             answer = _read(conn, src, payload, identity)
+            evidence_delivery.record_source_read(conn, identity, answer)
         elif tool == EXTRACT:
             answer = _extract(conn, src, payload, identity, task['event_cursor'], permitted_targets)
         else:
@@ -794,7 +1082,9 @@ def read_for_subagent(
     }
     src = _source(conn, run_id, sref, cursor=task['event_cursor'], verify='segment_id' in payload,
                   can_read_artifact=can_read_artifact, allow_retracted=True)
+    from . import evidence_delivery
     answer = _read(conn, src, payload, identity)
+    evidence_delivery.record_source_read(conn, identity, answer)
     store.append_event(
         conn,
         run_id=run_id,

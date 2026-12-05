@@ -8,6 +8,7 @@ import sqlite3
 from contextlib import closing
 from pathlib import Path
 
+from ..artifacts.tabular import parsed_content_type
 from ..artifacts import ArtifactService
 from ..native_release import native_state
 from ..persistence import store
@@ -32,7 +33,7 @@ def index_run(conn: sqlite3.Connection, run_id: str) -> dict[str, int]:
         "ORDER BY a.artifact_ref", (run_id,),
     )
     for row in rows:
-        media_type = (row["media_type"] or "").split(";", 1)[0].strip().lower()
+        media_type = parsed_content_type(row["media_type"]).get_content_type()
         if media_type not in {"application/json", "text/plain", "text/markdown"} or row["bytes"] > MAX_DOCUMENT_BYTES:
             counts["skipped"] += 1
             continue

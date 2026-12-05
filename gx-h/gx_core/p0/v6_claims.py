@@ -102,9 +102,11 @@ def evidence_grade(conn, task, claim):
               AND seg.text_sha256=r.text_sha256 AND seg.kind='body'
             JOIN v6_decision_tasks t ON t.task_id=r.task_id AND t.run_id=s.namespace
             WHERE {read_authority_sql('s.blob_artifact_ref')} AND r.receipt_id=? AND s.namespace=? AND s.blob_artifact_ref=? AND s.text_coverage='FULL_TEXT'
-              AND s.status='PARSED' AND s.retraction_status IS NOT 'RETRACTED'""",
+              AND s.status='PARSED'""",
                            (task["scope"], json.dumps(cited_reports), check["receipt_id"], rid, ref)).fetchone()
-        if not row or not _method_passage(conn, row, check["receipt_id"]):
+        from .v62_sources import EvidenceQuery
+        if (not row or not _method_passage(conn, row, check["receipt_id"])
+                or EvidenceQuery.current(conn, rid, task["scope"]).source(ref).status != "ELIGIBLE"):
             raise SchemaInvalid("Body-method grade requires a delivered body passage in a method section "
                                 "or its exact anchored method-detail extraction",
                                 details={"field":"evidence_check.receipt_id"})
@@ -422,7 +424,7 @@ def stage(conn, run_id, task_id, lease_id, context_ref, payload, *, allowed_refs
                                       'rationale': payload['rationale'], 'limitations': payload['limitations']}
         draft['verified_metrics'] = verified
         if v621_policy.live_science(conn, run_id):
-            counts = v621_metrics.source_record_counts(conn, run_id, [s['artifact_ref'] for s in sources])
+            counts = v621_metrics.source_record_counts(conn, run_id, [s['artifact_ref'] for s in sources], recipient=thread_id)
             if counts:
                 draft['source_record_counts'] = counts
         if metrics:

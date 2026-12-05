@@ -5,6 +5,7 @@ import re
 
 from adapters.scientific import published_documents
 
+from ..artifacts.tabular import parsed_content_type
 from ..artifacts import ArtifactService
 from ..errors import SchemaInvalid
 from ..persistence import store
@@ -39,7 +40,7 @@ def prepare(conn, node, job_id):
     if "external_source" in meta:
         name = decl["name"]
         fmt = v62_sources.FORMATS.get(Path(name).suffix.lower())
-        media = (pub["media_type"] or "").partition(";")[0].strip().lower()
+        media = parsed_content_type(pub["media_type"]).get_content_type()
         if fmt is None or (media != v62_sources.MEDIA[fmt] and not (fmt == "jats" and media == "text/xml")):
             raise SchemaInvalid("The original filename and registered document media type disagree")
         if meta.get("derived_from") or meta.get("transformation"):

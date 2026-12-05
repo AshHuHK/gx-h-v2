@@ -4,6 +4,12 @@
 
 GX 追蹤每項量測何時首次可得、哪位研究者實際收到，以及哪些數值進入正式結論。本版用兩份公開 mmCIF 原件檢查局部區段對幾何摘要的影響，並提供經官方 Codex 宿主執行的公開研究試點。[版本簽收](V623_ACCEPTANCE.md) · [真資料研究報告](acceptance/v623/V623_SCIENCE_REPORT.md) · [公開四格操作](acceptance/v623/oauth/README.md)
 
+本分支的結題報告使用 Pydantic v2。在已啟用的 CPython 3.11 Linux x86_64 環境中，可從隨庫的 wheels 安裝宿主依賴。狀態機測試另使用 Hypothesis 6。
+
+```bash
+python3 -B -m pip install --no-index --no-compile --require-hashes --find-links release-assets/python -r release-assets/python/requirements-evidence.lock
+```
+
 ## 科研能力插件
 
 給定已支援的糖水解反應，普通 Goal 可用 Horizyn-1 搜尋作者的 216,132 條蛋白，再把候選交給 EzHit 複評。已有酵母候選時，兩個方法也可對同一批蛋白各自評分。[適用反應、輸入與實跑回執](acceptance/science_plugins/enzyme_mining/README.md)

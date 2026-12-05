@@ -335,6 +335,7 @@ def build_projection(
     run_id: str,
     *,
     through_event: int,
+    evidence_query=None,
     draft_reason: str = "",
     draft_rationale: str = "",
     zh: bool = True,
@@ -367,9 +368,17 @@ def build_projection(
         (run_id, through_event),
     ).fetchall()
 
+    if evidence_query is None:
+        from .v62_sources import EvidenceQuery
+        from .v621_policy import pinned
+
+        evidence_query = EvidenceQuery(conn, run_id, through_event, pinned(conn, run_id), "LEAD")
+
     reviews: list[dict[str, Any]] = []
     epistasis_reviews: list[dict[str, Any]] = []
     for row in review_rows:
+        if evidence_query.assess(row["artifact_ref"], "REPORT_FORMAL_METRIC").status != "ELIGIBLE":
+            continue
         try:
             doc = json.loads(assets.read_bytes(row["artifact_ref"], expected_sha256=row["sha256"]))
         except Exception:
@@ -396,8 +405,6 @@ def build_projection(
         (run_id, through_event),
     ).fetchall()
 
-    from .v62_sources import source_endorsement
-
     attributions: list[dict[str, Any]] = []
     for row in ev_rows:
         try:
@@ -409,7 +416,7 @@ def build_projection(
         if doc.get("anchor_status") not in (None, "VERBATIM") and doc.get("verdict") != "SUPPORTED":
             continue
         attr_cls = _extract_attribution_class(doc)
-        if attr_cls is None or not source_endorsement(conn, run_id, through_event, doc.get("source_ref"))["eligible"]:
+        if attr_cls is None or evidence_query.assess(doc.get("source_ref"), "ENDORSE_QUALITATIVE").status != "ELIGIBLE":
             continue
         attributions.append({
             "evidence_ref": row["artifact_ref"],

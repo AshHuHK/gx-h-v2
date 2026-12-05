@@ -48,13 +48,17 @@ META_CONTRACT_SHA256 = "contract_sha256"
 
 # --------------------------------------------------------------------------- connect
 
+class WritableConnection(sqlite3.Connection):
+    """Connection explicitly opened by GX for writing the site."""
+
+
 def connect(path: str | Path | None = None, *, timeout: float = 30.0) -> sqlite3.Connection:
     from ..jobs.run_resources import process_observation
     process_observation()
     target = Path(path) if path is not None else config.db_path()
     if str(target) != ":memory:":
         target.parent.mkdir(parents=True, exist_ok=True)
-    conn = sqlite3.connect(str(target), timeout=timeout, isolation_level=None)
+    conn = sqlite3.connect(str(target), timeout=timeout, isolation_level=None, factory=WritableConnection)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA foreign_keys=ON")
     conn.execute(f"PRAGMA busy_timeout={int(timeout * 1000)}")

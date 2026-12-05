@@ -50,8 +50,11 @@ class HistoricalReportWithdrawal(unittest.TestCase):
                         WHERE kind='v6.run.closed' AND run_id=?""", (study.run_id,))
                 base, native, page = self.export(study, directory)
                 self.assertIn(self.statement, page.split("## ", 1)[0])
-                for field in ("source_retraction_review", "qualitative_summary", "formal_summary"):
-                    self.assertNotIn(field, native)
+                self.assertNotIn("source_retraction_review", native)
+                self.assertEqual(native["rendered"]["reason"], self.statement)
+                typed = json.loads((base / "result.json").read_bytes())["report_view"]
+                self.assertEqual(typed["rule_version"], "gx.evidence/6.2.2")
+                self.assertEqual(typed["claims"], [])
                 archived = {p: p.read_bytes() for p in base.iterdir() if p.is_file()}
                 study.conn.execute("UPDATE sources SET retraction_status='RETRACTED' WHERE blob_artifact_ref=?", (ref,))
                 review_path, decision, page = self.export(study, directory)
@@ -62,7 +65,7 @@ class HistoricalReportWithdrawal(unittest.TestCase):
                 self.assertEqual(archived, {p: p.read_bytes() for p in archived})
                 front = page.split("## ", 1)[0]
                 self.assertIn(ref, front)
-                self.assertEqual(self.statement in front, historical_snapshot)
+                self.assertNotIn(self.statement, front)
                 if not historical_snapshot:
                     self.assertIn("status at close cannot be determined", front.lower())
 

@@ -3,13 +3,12 @@ from __future__ import annotations
 
 import csv
 from decimal import Decimal, InvalidOperation, localcontext
-import io
 import json
 import math
 import re
 
 from ..artifacts import ArtifactService
-from ..artifacts.service import artifact_text_encoding, parsed_content_type
+from ..artifacts.tabular import TableFormat, parsed_content_type, table_view
 from ..domain import ids
 from ..errors import GxError, SchemaInvalid, ScopeDenied
 from . import manifest
@@ -150,17 +149,14 @@ def _number(v):
     return n
 
 
-def _read(raw, reader, name, media):
-    media = (media or "").split(";")[0].lower()
-    generic = media in ("", "application/octet-stream", "text/plain")
-    if reader == "json/1" and (media == "application/json" or media.endswith("+json") or generic and name.endswith(".json")):
+def _read(raw, reader, name, media, *, assets=None, verified_sha=None):
+    media_name = parsed_content_type(media).get_content_type()
+    generic = media_name in ("application/octet-stream", "text/plain")
+    if reader == "json/1" and (media_name == "application/json" or media_name.endswith("+json") or generic and name.endswith(".json")):
         return json.loads(raw, parse_float=Decimal)
-    if reader == "csv-row/1" and (media == "text/csv" or generic and name.endswith(".csv")):
-        rows = csv.reader(io.StringIO(raw.decode("utf-8"), newline=""), strict=True)
-        header, row = next(rows, []), next(rows, [])
-        if (not row or len(header) != len(row) or not all(header) or len(set(header)) != len(header)
-                or next(rows, None) is not None):
-            raise ValueError("single-record CSV projection requires one unambiguous header and record")
+    fmt = TableFormat.for_artifact(media, name)
+    if reader == "csv-row/1" and fmt and fmt.dialect == "excel":
+        record = table_view(raw, fmt, verified_sha=verified_sha, cache=assets.table_cache() if assets else None).named_record()
         def cell(v):
             if re.fullmatch(r"[+-]?\d+", v):
                 return int(v)
@@ -168,7 +164,7 @@ def _read(raw, reader, name, media):
                 return Decimal(v)
             except InvalidOperation:
                 return v
-        return {k: cell(v) for k, v in zip(header, row)}
+        return {k: cell(v) for k, v in record.items()}
     raise ValueError("no compatible metric reader for the output format")
 
 
@@ -280,7 +276,8 @@ def from_output(conn, rid, ref, *, evidence_summary=None):
             reader = spec["reader"]
             if reader not in readers:
                 readers[reader] = _read(assets.read_bytes(ref, max_bytes=METRIC_READER_BYTES,
-                                                       expected_sha256=output["sha256"]), reader, name, meta["media_type"])
+                                                       expected_sha256=output["sha256"]), reader, name, meta["media_type"],
+                                        assets=assets, verified_sha=output["sha256"])
             if reason := unassessed.get(spec.get("pointer")):
                 raise ValueError(reason)
             fields = calculate(spec, readers[reader])
@@ -598,7 +595,7 @@ def _build_structural_context(conn, rid, refs, cache=None):
                 (ref, rid),
             ).fetchone()
             if row is not None and (row["bytes"] or 0) <= METRIC_READER_BYTES:
-                media = (row["media_type"] or "").partition(";")[0].strip().lower()
+                media = parsed_content_type(row["media_type"]).get_content_type()
                 rel = (row["rel_path"] or "").lower()
                 kind = (row["kind"] or "").lower()
                 is_json = media == "application/json" or media.endswith("+json") or rel.endswith(".json")
@@ -800,36 +797,41 @@ def _source_record_count(assets, run_id, ref):
     content_type = parsed_content_type(meta["media_type"])
     media = content_type.get_content_type()
     try:
-        if media == "text/csv":
-            # RFC 4180 carries the header convention in the declared media type.
-            headers = {str(value).lower() for key, value in content_type.get_params() if key == "header"}
-            if headers not in ({"present"}, {"absent"}):
-                return None
-            delimiter, skip_header = ",", headers == {"present"}
-        elif media == "application/json" or media.endswith("+json") or name.endswith(".json"):
+        fmt = TableFormat.for_artifact(meta["media_type"], name)
+        if fmt is not None:
+            # Authorize the instance and verify its bytes before consulting the shared parse.
+            raw = assets.read_bytes(ref, expected_sha256=meta["sha256"])
+            return table_view(raw, fmt, verified_sha=meta["sha256"], cache=assets.table_cache()).observation_count
+        if media == "application/json" or media.endswith("+json") or name.endswith(".json"):
             doc = json.loads(assets.read_bytes(ref))
             if isinstance(doc, dict):
                 arrays = [doc[k] for k in ("records", "rows", "data", "items", "entries") if isinstance(doc.get(k), list)]
                 doc = arrays[0] if len(arrays) == 1 else None
             return len(doc) if isinstance(doc, list) else None
-        elif media == "text/tab-separated-values" or name.endswith(".tsv"):
-            delimiter, skip_header = "\t", True
-        else:
-            return None
-        raw = assets.read_bytes(ref).decode(artifact_text_encoding(meta["media_type"]))
-        rows = (r for r in csv.reader(io.StringIO(raw, newline=""), delimiter=delimiter, strict=True) if r)
-        if skip_header and next(rows, None) is None:
-            return None
-        return sum(1 for _ in rows)
+        return None
     except (ValueError, LookupError, csv.Error):
         return None
 
 
-def source_record_counts(conn, run_id, refs):
-    """Count records in each authorized original, independently of the author's narrative."""
+def source_record_counts(conn, run_id, refs, *, query=None, recipient="LEAD"):
+    """Project counts of originals with evidence delivered to the requesting seat.
+
+    For a released report, the mapping identifies which delivered artifact carried
+    the original's count. Direct reads use the original's own reference.
+    """
+    from .v62_sources import EvidenceQuery, evidence_read
     assets = ArtifactService(conn)
-    return {ref: count for ref in sorted(set(refs))
-            if (count := _source_record_count(assets, run_id, ref)) is not None}
+    deliveries = refs if isinstance(refs, dict) else {ref: ref for ref in refs}
+    with evidence_read(conn):
+        query = query or EvidenceQuery.current(conn, run_id, recipient)
+        counts = {}
+        for ref, via in sorted(deliveries.items()):
+            use = query.assess(ref, "REPORT_FORMAL_METRIC", measurement={"kind": "source_record_count", "delivery_ref": via})
+            if use.status == "ELIGIBLE":
+                count = _source_record_count(assets, run_id, ref)
+                if count is not None:
+                    counts[ref] = count
+        return counts
 
 
 def render_fields(conn, run_id, evidence_refs, text_fields, *, allowed_context=None, prediction=None, used=None,
@@ -901,9 +903,10 @@ def _report_source_spans(conn, rid, bundle, metrics, *, live, received):
             if ref not in bibliography:
                 bibliography[ref] = []
                 source = conn.execute("""SELECT blob_sha256 FROM sources WHERE namespace=? AND blob_artifact_ref=?
-                        AND kind='jats' AND status='PARSED' AND version=blob_sha256 AND retraction_status IS NOT 'RETRACTED'
+                        AND kind='jats' AND status='PARSED' AND version=blob_sha256
                         LIMIT 1""", (rid, ref)).fetchone()
-                if source:
+                from .v62_sources import EvidenceQuery
+                if source and EvidenceQuery.current(conn, rid, 'LEAD').source(ref).status == 'ELIGIBLE':
                     raw = ArtifactService(conn).read_bytes(ref, expected_sha256=source[0])
                     bibliography[ref] = published_documents.jats_citation_patterns(raw, source[0])
         yield from published_documents.cited_bibliography_spans(text, ((r,bibliography[r]) for r in refs))
@@ -1101,7 +1104,7 @@ def render_report(conn, rid, bundle, *, current=False, auto_endpoints=False, met
             bundle["formal_readings"] = v623_endpoint_use.build_formal_readings_from_used_endpoints(
                 conn, rid, used_endpoints
             )
-            counts = source_record_counts(conn, rid, originals)
+            counts = source_record_counts(conn, rid, originals, recipient=author.get("thread_id") or bundle["scope"])
             if counts:
                 bundle["source_record_counts"] = counts
             bundle["endpoint_total"] = len(selected)

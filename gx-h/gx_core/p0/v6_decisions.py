@@ -825,7 +825,7 @@ def prepare(conn, *, run_id, task_id, lease_id, thread_id, turn_id, call_id, dec
     precomputed_read_process_refs = None
     if is_closing:
         from . import evidence_audit_closeout, report_language, upgrade_flags, v623_endpoint_use as _v623_use
-        precomputed_read_process_refs = frozenset(_v623_use.lead_read_sources(conn, task, root))
+        precomputed_read_process_refs = frozenset(_v623_use.lead_read_sources(conn, task, root, decision["evidence_refs"]))
         pref = report_language.current(conn, run_id)
         if isinstance(pref, dict) and pref.get("language"):
             closeout_presentation_zh = pref["language"] == "zh"
@@ -835,22 +835,10 @@ def prepare(conn, *, run_id, task_id, lease_id, thread_id, turn_id, call_id, dec
         if upgrade_flags.evidence_table_and_async_audit(conn, run_id):
             closeout_evidence_table = evidence_audit_closeout.build_evidence_table(conn, run_id)
         if selected and inventory is not None:
-            fr = v623_endpoint_use.build_formal_readings(conn, run_id, selected, metrics, inventory)
-            formal_readings = tuple(fr)
-            close_texts = [
-                decision.get("rationale") or "",
-                *(item["spec"].get("reason") or "" for item in ops if item["spec"]["op"] == "close_run"),
-            ]
-            formal_reading_audit = v623_endpoint_use.audit_formal_reading_endorsement(
-                conn,
-                run_id,
-                texts=close_texts,
-                formal_readings=fr,
-                metric_details=metrics,
-                by_source=inventory[0],
-                extra_artifact_refs=decision.get("evidence_refs", ()),
-                zh=closeout_presentation_zh,
-            )
+            endpoints = [dict(metric_ref=ref, source_ref=proof["source_ref"], event_id=proof.get("event_id"),
+                              reading=metrics[ref]) for ref, proof in selected.items()]
+            formal_readings = tuple(v623_endpoint_use.build_formal_readings_from_used_endpoints(conn, run_id, endpoints))
+            formal_reading_audit = v623_endpoint_use.formal_reading_summary(formal_readings, zh=closeout_presentation_zh)
     if any(item["spec"]["op"] == "add_node" for item in ops):
         extra = sorted(refs - set(json.loads(task["visible_refs_json"])))
         if extra:
@@ -1645,7 +1633,7 @@ def commit(conn, plan):
             read_process_refs = (
                 plan.precomputed_read_process_refs
                 if plan.precomputed_read_process_refs is not None
-                else (v623_endpoint_use.lead_read_sources(conn, task, root) if close_context is not None else None)
+                else (v623_endpoint_use.lead_read_sources(conn, task, root, decision["evidence_refs"]) if close_context is not None else None)
             )
             endpoint_use = v623_endpoint_use.verify(
                 conn, task, root, plan.turn_id, decision, plan.endpoint_inventory,

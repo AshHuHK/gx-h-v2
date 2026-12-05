@@ -769,17 +769,19 @@ def _original_receipt(conn, node, page_ref, identity):
         return None
     visible = set(json.loads(owner["visible_refs_json"]))
     rows = conn.execute("""SELECT n.node_id,n.branch_id,n.job_id,n.result_ref,t.scope,a.request_json,
-        a.identity_json,s.blob_sha256,s.version,s.provenance_json FROM v6_nodes n
+        a.identity_json,s.blob_sha256,s.version,s.provenance_json,s.status,s.retraction_status FROM v6_nodes n
         JOIN v6_job_attempts a USING(run_id,node_id) JOIN v6_decisions d USING(run_id,decision_ref)
         JOIN v6_decision_tasks t USING(run_id,task_id) JOIN sources s ON s.namespace=n.run_id
         AND s.blob_artifact_ref=n.result_ref AND json_extract(s.provenance_json,'$.job_id')=n.job_id
         WHERE n.run_id=? AND n.status='SUCCEEDED' AND a.reused_from IS NULL AND s.origin='JOB_OUTPUT'
-        AND s.status='PARSED' AND s.retraction_status IS NOT 'RETRACTED'
         AND json_extract(n.spec_json,'$.capability')=?
         AND json_extract(s.provenance_json,'$.external_source.accession')=? ORDER BY n.rowid""",
         (node["run_id"], identity["capability"], accession))
+    from .v62_sources import _parsed_source
     matches = {}
     for row in rows:
+        if not _parsed_source(row):
+            continue
         provenance = json.loads(row["provenance_json"])
         same_owner = (row["branch_id"], row["scope"]) == (node["branch_id"], owner["scope"])
         if not same_owner and not {row["result_ref"], provenance["descriptor_ref"]} <= visible:

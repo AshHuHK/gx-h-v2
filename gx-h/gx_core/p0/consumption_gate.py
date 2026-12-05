@@ -21,6 +21,7 @@ from __future__ import annotations
 import hashlib
 import json
 import sqlite3
+from collections import ChainMap
 from typing import Any, Mapping, Sequence
 
 from ..capabilities import manifest as capability_manifest, registry
@@ -250,18 +251,18 @@ def resolve_port_purpose(
     role = str(port_role or "")
     role_low = role.strip().lower()
     declarations = capability_manifest.handoff_port_purposes(manifest_doc) if isinstance(manifest_doc, Mapping) else {}
-    # A declared default applies to structural inputs; an exact declaration can change a metadata port's use.
-    if role not in declarations and (role if declarations else role_low) in _READONLY_BY_DEFAULT:
-        return PURPOSE_AUDIT_READONLY, False
+    # Exact signed names override legacy reserved names; a declaration's default
+    # is a fallback for the remaining ports. Historical undeclared names fold case.
+    reserved = dict.fromkeys(_READONLY_BY_DEFAULT, PURPOSE_AUDIT_READONLY)
+    ports = ChainMap(declarations, reserved)
+    default = declarations.get("default")
+    if not role and default is None and len(set(declarations.values())) == 1:
+        default = next(iter(declarations.values()))
+    purpose = ports.get(role if declarations else role_low, default)
+    if purpose in HANDOFF_PURPOSES:
+        return purpose, purpose in (PURPOSE_GENERAL, PURPOSE_BACKBONE, PURPOSE_RAW_COVALENT)
 
     if isinstance(manifest_doc, Mapping):
-        purpose = declarations.get(role, declarations.get("default"))
-        if not role and purpose is None:
-            uses = set(declarations.values())
-            if len(uses) == 1:
-                purpose = uses.pop()
-        if purpose in HANDOFF_PURPOSES:
-            return purpose, purpose in (PURPOSE_GENERAL, PURPOSE_BACKBONE, PURPOSE_RAW_COVALENT)
         pp = manifest_doc.get("port_purposes")
         if isinstance(pp, Mapping):
             if role_low and role_low in pp:

@@ -76,7 +76,8 @@ def register(conn, run_id, message_id, *, branch_id, attachments):
             published = assets.publish_bytes(namespace=run_id + "/pi-inputs", rel_path=segment,
                 kind=service.INPUT_KIND, data=raw, run_id=run_id, media_type="text/plain; charset=utf-8",
                 provenance={"name": name, "role": "material", "source_message_id": message_id,
-                            "pi_private_branch": branch_id}, origin="INGEST", actor="PI")
+                            "pi_private_branch": branch_id}, origin="INGEST", actor="PI",
+                evidence_origin={"kind": "PRIMARY_ACQUIRED", "history_complete": True})
             assets.discard_on_rollback(published)
             ref = published.artifact_ref
             material = dict(name=name, role="material", sha256=published.sha256)

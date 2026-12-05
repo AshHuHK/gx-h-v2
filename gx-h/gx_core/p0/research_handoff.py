@@ -17,6 +17,25 @@ HINT_SPEC = {
 
 
 
+def record_transfer(conn, rid, predecessor, materials):
+    """Pin the identity of publicly selected prior originals at the child's admission cut."""
+    transfers = []
+    for material, source in zip(materials, predecessor["selected_materials"], strict=True):
+        if source["sha256"] != material["sha256"]:
+            raise SchemaInvalid("Successor material changed during admission")
+        if source.get("parent_artifact_ref"):
+            transfer = {"parent_artifact_ref": source["parent_artifact_ref"], "artifact_ref": material["artifact_ref"],
+                        "sha256": source["sha256"]}
+            if origin := source.get("source_output"):
+                transfer["source_output"] = origin
+            transfers.append(transfer)
+    store.append_event(conn, run_id=rid, kind="v6.research.successor_opened", actor="gx-v6",
+                       subject_kind="message", subject_id=predecessor["request_message_id"],
+                       payload={"parent_run_id":predecessor["parent_run_id"],
+                                "parent_decision_ref":predecessor["parent_decision_ref"],
+                                "material_transfers":transfers})
+
+
 def hint_spec(brief):
     from . import harness_policy
     if not harness_policy.enabled(brief):

@@ -11,7 +11,14 @@ from gx_core.p0 import v6_native
 from tests.test_v62_modules_catalog import HYPOTHESES, LITERATURE, PRODUCT, SURVEY, public_grant
 
 with patch.object(sys, "path", [str(PRODUCT), *sys.path]):
-    from acceptance.v62a.interleavings_fixture import Scenario, draft
+    from acceptance.v62a.interleavings_fixture import Scenario as NativeScenario, draft
+
+
+from tests.scripted_read_transport import ConfirmedReads
+
+
+class Scenario(ConfirmedReads, NativeScenario):
+    pass
 
 
 class ModulePublications(unittest.TestCase):

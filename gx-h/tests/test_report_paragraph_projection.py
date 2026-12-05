@@ -14,6 +14,7 @@ from gx_core import contracts
 from gx_core.artifacts import ArtifactService
 from gx_core.p0 import research_report, upgrade_flags, v6_native
 from tests.test_wave2_brain_autonomy import _open_wave25_study
+from tests.scripted_read_transport import ConfirmedCloseStudy
 
 
 class ReportParagraphProjection(unittest.TestCase):
@@ -136,7 +137,7 @@ class ReportParagraphProjection(unittest.TestCase):
         inputs = [{"role": "structure_2RE9", "path": str(PRODUCT / "gx-h/adapters/scientific/tl1a_geometry/data/2RE9.cif")},
                   {"role": "material", "path": str(records)}, {"role": "source", "path": str(notice),
                                                       "media_type": "text/plain; charset=iso-8859-1"}]
-        with patch("acceptance.v622.test_reports.Scenario", close_fixture.CloseStudy):
+        with patch("acceptance.v622.test_reports.Scenario", ConfirmedCloseStudy):
             study, _, _, _, output, worker = fixtures.ReportEvidence.measured_output(self, directory, input_files=inputs)
         row, = endpoints.EndpointClose.read_page(self, study, worker, output, 0, "worker-reading")["endpoint_rows"]
         receipt = study.report(worker, output, "measured", findings=[],

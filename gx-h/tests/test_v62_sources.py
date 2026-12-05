@@ -82,7 +82,8 @@ class SourceGoal(unittest.TestCase):
         envelope = {**actor, 'tool':tool, 'arguments':args, 'callId':key or ids.new_id('request')}
         if tool in self.roots.mode.decision_tools:
             envelope['namespace'] = 'gx'
-        return self.roots._call(envelope)
+        from tests.scripted_read_transport import call
+        return call(self.roots, envelope)
 
     def open(self, actor, inputs, number=1, target_claim_refs=()):
         args = {'module_id':'offline_literature_mechanism', 'module_version':'1',

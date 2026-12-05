@@ -727,16 +727,12 @@ def _read(conn, src, args, identity):
         raise SchemaInvalid('start applies to a listing, while segment_id reads one original paragraph')
     seg = _segment(conn, sid, args['segment_id'])
     receipt = ids.new_id('receipt')
-    conn.execute('INSERT INTO source_reads(receipt_id,source_id,segment_id,text_sha256,task_id,lease_id,principal,'
-                 'delivered_at) VALUES(?,?,?,?,?,?,?,?)',
-                 (receipt, sid, seg['segment_id'], seg['text_sha256'], identity['task_id'], identity['lease_id'],
-                  identity['thread_id'], clock.now_iso()))
     return {**_pin(src), 'segment_id':seg['segment_id'], 'label':seg['label'], 'text':seg['text'],
             'text_sha256':seg['text_sha256'], 'receipt_id':receipt, 'scope':identity['scope'],
             'task_id':identity['task_id'], 'lease_id':identity['lease_id'], 'principal':identity['thread_id']}
 
 
-def _receipt(conn, src, segment_id, receipt_id, identity):
+def _receipt(conn, src, segment_id, receipt_id, identity, *, required=True):
     seg = _segment(conn, src['source_id'], segment_id)
     delivery = conn.execute('SELECT 1 FROM source_reads r JOIN v6_decision_tasks d USING(task_id) '
                             'WHERE r.receipt_id=? AND r.source_id=? AND r.segment_id=? AND r.text_sha256=? '
@@ -744,6 +740,8 @@ def _receipt(conn, src, segment_id, receipt_id, identity):
                             (receipt_id, src['source_id'], segment_id, seg['text_sha256'], identity['task_id'],
                              identity['lease_id'], identity['thread_id'], identity['run_id'], identity['scope'])).fetchone()
     if not delivery:
+        if not required:
+            return None
         raise ScopeDenied('A read receipt from this task, principal and lease for this exact source paragraph is required')
     return seg
 
@@ -1054,18 +1052,13 @@ def call_tool(conn, tool, payload, *, run_id, task_id, lease_id, thread_id, turn
         key = 'v62.source:' + operation
         idem = store.begin_idempotent(conn, key, 'v62.source', {'tool':tool, 'arguments':payload})
         if idem.replay:
-            if tool == READ:
-                from . import evidence_delivery
-                evidence_delivery.record_source_read(conn, identity, idem.response)
             return idem.response
         if not idem.fresh:
             raise OutcomeUnknown('The original scoped evidence operation is awaiting reconciliation')
         src = _source(conn, run_id, sref, cursor=task['event_cursor'], verify=tool == READ and 'segment_id' in payload,
                       can_read_artifact=can_read_artifact if tool == READ else None, allow_retracted=tool == READ)
         if tool == READ:
-            from . import evidence_delivery
             answer = _read(conn, src, payload, identity)
-            evidence_delivery.record_source_read(conn, identity, answer)
         elif tool == EXTRACT:
             answer = _extract(conn, src, payload, identity, task['event_cursor'], permitted_targets)
         else:
@@ -1160,9 +1153,7 @@ def read_for_subagent(
     }
     src = _source(conn, run_id, sref, cursor=task['event_cursor'], verify='segment_id' in payload,
                   can_read_artifact=can_read_artifact, allow_retracted=True)
-    from . import evidence_delivery
     answer = _read(conn, src, payload, identity)
-    evidence_delivery.record_source_read(conn, identity, answer)
     store.append_event(
         conn,
         run_id=run_id,
@@ -1229,7 +1220,9 @@ def report_quotation(conn, run_id, scope, finding, reads):
             continue
         original = op['source_refs'][0]
         src = _source(conn, run_id, original)
-        seg = _receipt(conn, src, op['segment_id'], op['receipt_id'], op)
+        seg = _receipt(conn, src, op['segment_id'], op['receipt_id'], op, required=False)
+        if seg is None:
+            continue
         base = dict(schema='gx.source_quotation/1', **_pin(src), segment_id=seg['segment_id'],
                     text_sha256=seg['text_sha256'], receipt_id=op['receipt_id'], record_nature=_nature(src, reviewed=False))
         if text == seg['text']:

@@ -155,7 +155,7 @@ def _complete_turn(roots, thread_id, turn_id, cumulative_tokens, delta_tokens=10
     roots.active_turns.pop(thread_id, None)
 
 
-def _open_wave25_study(test_case, *, budget_pool_policy=None, extra_spec=None, input_files=None):
+def _open_wave25_study(test_case, *, budget_pool_policy=None, extra_spec=None, input_files=None, confirm_reads=True):
     import subprocess
     work = Path(test_case.enterContext(tempfile.TemporaryDirectory()))
     if input_files is None:
@@ -217,7 +217,9 @@ def _open_wave25_study(test_case, *, budget_pool_policy=None, extra_spec=None, i
         timeout=30,
     )
     test_case.assertEqual(proc.returncode, 75, proc.stdout + proc.stderr)
-    study = test_case.enterContext(SurveyedStudy(work, reopen=True))
+    from tests.scripted_read_transport import ConfirmedSurveyedStudy
+    scenario = ConfirmedSurveyedStudy if confirm_reads else SurveyedStudy
+    study = test_case.enterContext(scenario(work, reopen=True))
     study.next_actor("run")
     _register_test_envs(study.conn)
     return study

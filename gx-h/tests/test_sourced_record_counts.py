@@ -112,15 +112,16 @@ class SourcedRecordCounts(unittest.TestCase):
         from unittest.mock import patch
 
         from acceptance.v622 import test_reports as report_fixture
-        from acceptance.v622.test_close import CloseStudy, close_decision
+        from acceptance.v622.test_close import close_decision
         from acceptance.v623.test_close_metrics import EndpointClose
+        from tests.scripted_read_transport import ConfirmedCloseStudy
 
         directory = Path(self.enterContext(tempfile.TemporaryDirectory()))
         original = directory / "records.json"
         original.write_text(json.dumps([{}] * 119))
         inputs = [{"role": "structure_2RE9", "path": str(PRODUCT / "gx-h/adapters/scientific/tl1a_geometry/data/2RE9.cif")},
                   {"role": "material", "path": str(original)}]
-        with patch("acceptance.v622.test_reports.Scenario", CloseStudy):
+        with patch("acceptance.v622.test_reports.Scenario", ConfirmedCloseStudy):
             study, assets, _, _, output, worker = report_fixture.ReportEvidence.measured_output(
                 self, directory, input_files=inputs)
         page = EndpointClose.read_page(self, study, worker, output, 0, "worker-reading")

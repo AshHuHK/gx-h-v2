@@ -297,7 +297,8 @@ class RootDelivery:
             "(SELECT 1 FROM p0_root_terminals e WHERE e.thread_id=d.thread_id AND e.turn_id=d.turn_id)))",
             (thread_id,)).fetchall()
         from . import v623_exposure
-        targets = {row["turn_id"] for row in pending} | v623_exposure.pending_reads(self.conn,self.run_id,thread_id)
+        targets = {row["turn_id"] for row in pending} | v623_exposure.pending_reads(
+            self.conn,self.run_id,thread_id,pool_id=self._pool(thread_id))
         with store.transaction(
             self.conn, transaction_owner="RootDelivery", operation="attach_thread", run_id=self.run_id,
         ):
@@ -875,15 +876,23 @@ class RootDelivery:
                                            "reservation_ref", "token_budget")}
 
     def _arrived(self, thread_id, turn_id, item):
+        if item.get("type") == "dynamicToolCall" and item.get("tool") in ("gx_read_source","gx_read_artifact"):
+            from . import v623_exposure
+            root = self.roots._binding(thread_id)
+            if not root:
+                owner = self.conn.execute("SELECT root_id FROM p0_native_child_meters WHERE run_id=? "
+                    "AND child_id=? AND metadata_verified=1",(self.run_id,thread_id)).fetchone()
+                root = self.roots._binding(owner[0]) if owner else None
+            if root:
+                with store.transaction(self.conn):
+                    v623_exposure.read_completed(self.conn,root,turn_id,item,
+                        thread_id=thread_id,pool_id=self._pool(thread_id))
         # The official history omits the native error string but retains the precise
         # canceled item and its failed/empty outcome. Match the GX commit separately.
         if (item.get('type') == 'dynamicToolCall' and item.get('namespace') == 'gx'
                 and item.get('tool') in response_attribution.FINAL_TOOLS and item.get('status') == 'failed'
                 and item.get('success') is False and item.get('contentItems') == []):
             self._cancelled_products[thread_id, turn_id] = item.get('id')
-        if item.get("type") == "dynamicToolCall" and item.get("tool") == "gx_read_artifact":
-            from . import v623_exposure
-            v623_exposure.read_completed(self.conn, self.roots._binding(thread_id), turn_id, item)
         if item.get("type") != "userMessage" or not isinstance(item.get("clientId"), str):
             return
         content = item.get("content")
@@ -992,6 +1001,8 @@ class RootDelivery:
         if method == "item/completed" and item.get("type") in ("collabAgentToolCall", "dynamicToolCall", "mcpToolCall"):
             if isinstance(item.get("id"), str) and isinstance(item.get("status"), str):
                 self.attribution.model_outcome(sender, tid, item["id"], item["status"])
+            if item.get("type") == "dynamicToolCall" and not self.roots._binding(sender):
+                self._arrived(sender, tid, item)
         if activity and method == "item/completed" and item.get("type") == "agentMessage":
             from . import evidence_delivery
             if self.conn.execute("SELECT 1 FROM p0_native_child_meters WHERE child_id=? AND run_id=?",
@@ -1216,7 +1227,7 @@ class RootDelivery:
         from . import v623_exposure
         pool_id = self._pool(thread_id)
         self._archive_messages(thread_id, pool_id)
-        read_turns = v623_exposure.pending_reads(self.conn,self.run_id,thread_id)
+        read_turns = v623_exposure.pending_reads(self.conn,self.run_id,thread_id,pool_id=pool_id)
         native_turns = {row[0] for row in self.conn.execute(
             "SELECT owner_turn FROM p0_native_child_meters WHERE run_id=? AND parent_id=? "
             "UNION SELECT u.owner_turn FROM p0_native_child_usage u JOIN p0_native_child_meters m "

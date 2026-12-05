@@ -14,10 +14,11 @@ import re
 
 from ..artifacts import ArtifactService
 from ..artifacts.service import artifact_text_encoding, parsed_content_type
-from ..domain import ids
+from ..domain import clock, ids
 from ..errors import GxError
 from ..persistence import store
 
+PRODUCED = "gx.evidence.tool_result_produced"
 EVENT = "gx.evidence.delivered"
 SUBJECT = "evidence_delivery"
 BYTE_VIEW = "gx.artifact.text/1"
@@ -45,14 +46,16 @@ def read_advisory(conn, run_id, recipient, artifact_ref):
 
 
 def _record(conn, run, ref, sha, reader, recipient, task_id, turn, call, kind, parser, locator,
-            *, via=None, text=None, stage="TOOL_RESULT_PRODUCED", native_receipt=None, pool_id=None):
+            *, via=None, text=None, stage="PARENT_RECEIVED", native_receipt=None, pool_id=None,
+            root_thread_id=None):
     task = conn.execute("SELECT scope,goal_version FROM v6_decision_tasks WHERE run_id=? AND task_id=?",
                         (run, task_id)).fetchone()
     if not task:
         return
-    root = conn.execute("SELECT thread_id FROM p0_roots WHERE run_id=? AND task_id=? AND thread_id=?",
-                        (run, task_id, recipient)).fetchone()
-    seat = "LEAD" if task["scope"] == "run" and (root or native_receipt) else "ASSISTANT"
+    is_root = recipient == root_thread_id if root_thread_id else bool(native_receipt or conn.execute(
+        "SELECT 1 FROM p0_roots WHERE run_id=? AND task_id=? AND thread_id=?",
+        (run, task_id, recipient)).fetchone())
+    seat = "LEAD" if task["scope"] == "run" and is_root else "ASSISTANT"
     reader_seat = seat if reader == recipient else "ASSISTANT"
     fact = dict(scope_id=run, decision_scope=task["scope"], goal_version=task["goal_version"],
                 task_id=task_id, reader_id=reader, reader_seat=reader_seat, recipient_id=recipient,
@@ -88,18 +91,85 @@ def _source_view(parser, extractor):
     return f"{parser}; {extractor}" if extractor else parser
 
 
-def record_source_read(conn, identity, answer):
+def read_identity(pool_id, thread, turn, call):
+    return ids.sha256_of_obj([pool_id, thread, turn, call])
+
+
+def read_produced(conn, root, request, answer, pool_id):
+    """Freeze the effective native request and exact output, including a replayed operation."""
+    thread, turn, call, tool = (request[k] for k in ("threadId", "turnId", "callId", "tool"))
+    arguments = request["arguments"]
+    key = read_identity(pool_id, thread, turn, call)
+    if conn.execute("SELECT 1 FROM events WHERE subject_kind='tool_read' AND run_id=? AND kind=? AND subject_id=?",
+                    (root["run_id"], PRODUCED, key)).fetchone():
+        return
+    store.append_event(conn, run_id=root["run_id"], kind=PRODUCED, actor=thread,
+        subject_kind="tool_read", subject_id=key, payload=dict(
+            observed_stage="TOOL_RESULT_PRODUCED", pool_id=pool_id, thread_id=thread,
+            turn_id=turn, call_id=call, tool=tool, task_id=root["task_id"], parent_thread_id=root["thread_id"],
+            arguments_sha256=ids.sha256_of_obj(arguments), result_sha256=ids.sha256_of_obj(answer),
+            artifact_ref=answer["source_ref"] if tool == "gx_read_source" else arguments["ref"]),
+        evidence_level="EXECUTION_OBSERVED")
+
+
+def confirm_read(conn, run, key, fact, body, arguments):
+    """Project one exact typed completion into GX's existing scientific and seat receipts."""
+    thread, turn, call = (fact[k] for k in ("thread_id", "turn_id", "call_id"))
+    task, pool, ref = (fact[k] for k in ("task_id", "pool_id", "artifact_ref"))
+    root = dict(run_id=run, task_id=task, thread_id=fact["parent_thread_id"], pool_id=pool)
+    if fact["tool"] == "gx_read_source":
+        if body.get("receipt_id"):
+            conn.execute("""INSERT OR IGNORE INTO source_reads
+                (receipt_id,source_id,segment_id,text_sha256,task_id,lease_id,principal,delivered_at)
+                VALUES(?,?,?,?,?,?,?,?)""", (body["receipt_id"], body["source_id"], body["segment_id"],
+                body["text_sha256"], task, body["lease_id"], thread, clock.now_iso()))
+        record_source_read(conn, root, thread, turn, call, body, key=key)
+        return
+    from . import seat_routing, v6_goal
+    meta = conn.execute("SELECT sha256,bytes,kind,media_type,rel_path FROM artifacts WHERE artifact_ref=?", (ref,)).fetchone()
+    endpoint = "endpoint_offset" in arguments
+    is_json = not endpoint and "offset" not in arguments and v6_goal._is_json_artifact(meta)
+    if endpoint:
+        view = "endpoint"
+        bounds = dict(endpoint_offset=arguments["endpoint_offset"], endpoint_total=body.get("endpoint_total"),
+                      returned_rows=len(body.get("endpoint_rows") or ()), next_endpoint_offset=body.get("next_endpoint_offset"),
+                      eof=body.get("next_endpoint_offset") is None)
+        full = False
+    elif is_json:
+        view, full = "json", True
+        bounds = dict(offset=0, bytes=meta["bytes"], total_bytes=meta["bytes"], eof=True)
+    else:
+        view = "bytes"
+        page = body["metadata"]
+        full = page["offset"] == 0 and page["returned_bytes"] >= meta["bytes"] and not body["truncated"]
+        bounds = dict(offset=page["offset"], bytes=page["returned_bytes"], total_bytes=meta["bytes"],
+                      next_offset=page.get("next_offset"), eof=not body["truncated"] and page.get("next_offset") is None)
+    record_artifact_read(conn, root, ref, meta["sha256"], thread, turn, call, body,
+                         view=view, page_range=bounds if endpoint else None, key=key)
+    if meta["kind"] == "module_report_bundle":
+        scope = conn.execute("SELECT scope FROM v6_decision_tasks WHERE task_id=? AND run_id=?", (task, run)).fetchone()
+        child = thread != root["thread_id"]
+        actor = "native_subagent" if child else "lead" if scope and scope[0] == "run" else "module"
+        seat_routing.record_explicit_body_read(conn, run, ref, actor_kind=actor, actor_id=thread, pool_id=pool,
+            task_id=task, thread_id=thread, turn_id=turn, call_id=call, artifact_sha256=meta["sha256"],
+            read_scope="full" if full else "partial", page_range=bounds,
+            detail={"parent_thread_id":root["thread_id"]} if child else None)
+        if is_json and not child and isinstance(body, dict):
+            record_report(conn, root, turn, call, {**body, "report_ref":ref}, stage="TOOL_OUTPUT_CONFIRMED")
+
+
+def record_source_read(conn, root, thread, turn, call, answer, *, key):
     paragraph = answer.get("segment_id")
     locator = ({"unit": "segment", "id": paragraph, "source_id": answer["source_id"],
                 "text_sha256": answer["text_sha256"], "receipt_id": answer["receipt_id"]}
                if paragraph else {"unit": "index", "segments": [s["segment_id"] for s in answer.get("segments", ())]})
-    thread = identity["thread_id"]
-    _record(conn, identity["run_id"], answer["source_ref"], answer["source_sha256"], thread, thread,
-            identity["task_id"], identity.get("turn_id"), identity.get("call_id"),
-            "RAW_SPAN" if paragraph else "DOCUMENT", _source_view(answer["parser"], (answer.get("parsing") or {}).get("extractor")), locator)
+    _record(conn, root["run_id"], answer["source_ref"], answer["source_sha256"], thread, thread,
+            root["task_id"], turn, call,
+            "RAW_SPAN" if paragraph else "DOCUMENT", _source_view(answer["parser"], (answer.get("parsing") or {}).get("extractor")), locator,
+            via=key, pool_id=root["pool_id"], stage="TOOL_OUTPUT_CONFIRMED", root_thread_id=root["thread_id"])
 
 
-def record_artifact_read(conn, root, ref, sha, thread, turn, call, body, *, view, page_range=None):
+def record_artifact_read(conn, root, ref, sha, thread, turn, call, body, *, view, page_range=None, key):
     if not root or not thread:
         return
     locator = {"unit": view, **(page_range or {})}
@@ -111,6 +181,7 @@ def record_artifact_read(conn, root, ref, sha, thread, turn, call, body, *, view
         kind = "RAW_SPAN"
     parser = body["schema"] if page_range is not None else "gx.artifact.json/1" if view == "json" else BYTE_VIEW
     _record(conn, root["run_id"], ref, sha, thread, thread, root["task_id"], turn, call, kind, parser, locator,
+            via=key, pool_id=root["pool_id"], stage="TOOL_OUTPUT_CONFIRMED", root_thread_id=root["thread_id"],
             text=body["content"] if kind == "RAW_SPAN" and thread != root["thread_id"] else None)
 
 
@@ -184,7 +255,9 @@ def _archived_reads(conn, run, cursor, recipient, ref):
         THEN 'LEAD' ELSE 'ASSISTANT' END) AND ((json_extract(n.request_json,'$.tool')='gx_read_source'
         AND json_extract(c.result_json,'$.source_ref')=a.artifact_ref) OR
         (json_extract(n.request_json,'$.tool')='gx_read_artifact' AND json_extract(n.request_json,'$.arguments.ref')=a.artifact_ref))
-        ORDER BY c.rowid""", (version, decision_call, run,ref,recipient,recipient,recipient)):
+        AND NOT EXISTS (SELECT 1 FROM events p WHERE p.run_id=a.run_id AND p.actor=c.thread_id AND p.kind=?
+              AND json_extract(p.payload_json,'$.turn_id')=c.turn_id AND json_extract(p.payload_json,'$.call_id')=c.call_id)
+        ORDER BY c.rowid""", (version, decision_call, run,ref,recipient,recipient,recipient,PRODUCED)):
         kind, parser, loc = "DOCUMENT", BYTE_VIEW, {"unit":"document"}
         if row["tool"] == "gx_read_source":
             if row["source_sha"] != row["sha256"]:
@@ -259,8 +332,10 @@ def process_reference_receipts(conn, run, goal_version, cited_refs):
           AND t.scope='run' AND t.goal_version=? AND json_extract(n.request_json,'$.tool')='gx_read_artifact'
           AND json_extract(n.request_json,'$.arguments.ref')=p.subject_id AND json_type(c.result_json)='object'
           AND coalesce(json_extract(c.result_json,'$.error'),0)=0
-          AND coalesce(json_extract(c.result_json,'$.decision_refusal'),0)=0""",
-        (run, v623_exposure.EVENT, cursor, goal_version, pending, run, cursor, pending, goal_version))
+          AND coalesce(json_extract(c.result_json,'$.decision_refusal'),0)=0
+          AND NOT EXISTS (SELECT 1 FROM events u WHERE u.run_id=p.run_id AND u.actor=c.thread_id AND u.kind=?
+              AND json_extract(u.payload_json,'$.turn_id')=c.turn_id AND json_extract(u.payload_json,'$.call_id')=c.call_id)""",
+        (run, v623_exposure.EVENT, cursor, goal_version, pending, run, cursor, pending, goal_version, PRODUCED))
     received.update(row[0] for row in rows)
     return received
 
@@ -302,6 +377,11 @@ def _covers(ranges, start, stop):
 def original_inspected(conn, scope, cursor, recipient, ref, segment=None, *, metadata=None):
     """Check actual coverage using indexed metadata. A summary is never an original read."""
     facts = metadata if metadata is not None else receipt_metadata(conn, scope, cursor, recipient, ref)
+    return _covers_original(conn, scope, ref, segment, [f for f in facts if f["reader_id"] == f["recipient_id"]])
+
+
+def _covers_original(conn, scope, ref, segment, facts):
+    """Qualification of an actually delivered passage, including exact quotations forwarded to the recipient."""
     if not facts:
         return False
     if any(f["range_spec"]["unit"] == "json" for f in facts):
@@ -333,7 +413,7 @@ def original_inspected(conn, scope, cursor, recipient, ref, segment=None, *, met
 
 def material_review(conn, scope, cursor, recipient, ref, segment):
     facts = receipt_metadata(conn, scope, cursor, recipient, ref)
-    if original_inspected(conn, scope, cursor, recipient, ref, segment, metadata=facts):
+    if _covers_original(conn, scope, ref, segment, facts):
         return "inspected"
     if segment is None and any(f["delivery_kind"] == "SUMMARY" and f["parser_version"] == MESSAGE_VIEW for f in facts):
         return "delegated_summary_received"
@@ -519,11 +599,14 @@ def _block_label(line):
     marker, space, body = line.partition(" ")
     if space and (marker in ("-", "*", "+") or marker[:-1].isdecimal() and marker[-1:] in (".", ")")):
         line = body.lstrip()
-    match = ARTIFACT_REF.match(line)
-    if match:
-        rest = line[match.end():].lstrip()
-        if not rest or rest.startswith((":", "：")):
-            return match.group(), rest[1:].strip()
+    parts = re.split("[:：]", line, maxsplit=1)
+    label = parts[0].rstrip()
+    for wrapper in ("**", "__", "`", "_", "*"):
+        if label.startswith(wrapper) and label.endswith(wrapper):
+            label = label[len(wrapper):-len(wrapper)]
+            break
+    if ARTIFACT_REF.fullmatch(label):
+        return label, parts[1].strip() if len(parts) == 2 else ""
     return None, line
 
 
@@ -669,13 +752,13 @@ def _record_block(conn, root, turn, message_id, reader, text, refs, *, module_re
                 summaries[ref] = fact["sha256"]
                 _record(conn, run, ref, fact["sha256"], fact["reader_id"], recipient, root["task_id"], turn, message_id,
                         "RAW_SPAN", fact["parser_version"], spec, via=spec.get("receipt_id") or fact["event_seq"], stage=stage,
-                        native_receipt=root.get("native_receipt"), pool_id=root.get("pool_id"))
+                        native_receipt=root.get("native_receipt"), pool_id=root.get("pool_id"), root_thread_id=recipient)
     if not allow_summary:
         return
     for ref, sha in summaries.items():
         _record(conn, run, ref, sha, reader, recipient, root["task_id"], turn, message_id, "SUMMARY",
                 MESSAGE_VIEW, {"unit": "document"}, text=text, via=module_report, stage=stage,
-                native_receipt=root.get("native_receipt"), pool_id=root.get("pool_id"))
+                native_receipt=root.get("native_receipt"), pool_id=root.get("pool_id"), root_thread_id=recipient)
 
 
 def record_message(conn, root, turn, message_id, reader, text, refs=(), *, module_report=None, as_of_seq=None,
@@ -718,7 +801,7 @@ def _report_quotations(conn, run, scope, quotes):
                                   parser_version=_source_view(row["parser"], row["extractor"]))
 
 
-def record_report(conn, root, turn, message_id, report, *, stage="TOOL_RESULT_PRODUCED"):
+def record_report(conn, root, turn, message_id, report, *, stage):
     """Bind only fields present in the acknowledged packet or returned sealed report."""
     ref = report.get("report_ref")
     owner = conn.execute("""SELECT m.scope,json_extract(r.receipt_json,'$.author.thread_id'),
@@ -788,12 +871,15 @@ def _native_child(conn, receipt, *, require_verified=True):
     binding = json.loads(record[1]) if record else {}
     if named and not binding.get("child"):
         # Only a recorded assignment can be completed by a later binding.
-        if not binding:
+        call = binding.get("work_call_id") or binding.get("spawn_call_id")
+        if not call:
             return
         later = conn.execute("""SELECT payload_json FROM events WHERE run_id=? AND actor=? AND kind=? AND event_id>?
             AND COALESCE(json_extract(payload_json,'$.pool_id'),?)=? AND json_extract(payload_json,'$.task_name')=?
-            AND json_extract(payload_json,'$.turn')=? ORDER BY event_id LIMIT 1""",
-            (run, parent, NATIVE_COMMISSION, cursor, pool, pool, name, binding.get("turn"))).fetchone()
+            AND json_extract(payload_json,'$.turn')=? AND json_extract(payload_json,'$.child') IS NOT NULL
+            AND COALESCE(json_extract(payload_json,'$.work_call_id'),json_extract(payload_json,'$.activity_call_id'))=?
+            ORDER BY event_id LIMIT 1""",
+            (run, parent, NATIVE_COMMISSION, cursor, pool, pool, name, binding.get("turn"), call)).fetchone()
         binding = json.loads(later[0]) if later else binding
     child = binding.get("child") if named else author
     meter = conn.execute("""SELECT m.owner_turn FROM p0_native_child_meters m JOIN p0_roots r

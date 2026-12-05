@@ -3,6 +3,7 @@ import json
 from pathlib import Path
 from types import SimpleNamespace
 import unittest
+from tests import scripted_read_transport
 from unittest.mock import patch
 
 from gx_core.artifacts import ArtifactService
@@ -37,7 +38,7 @@ def notify(study, child, key, body, *, wait=False):
 
 def child_read(study, child, ref, which, *, page=False, call=None):
     args = {"ref": ref} if page else {"source_ref": ref, "segment_id": f"p{which+1}"}
-    return study.roots._call({"threadId": child, "turnId": "native-turn", "callId": call or f"read-{ref}-{which}",
+    return scripted_read_transport.call(study.roots, {"threadId": child, "turnId": "native-turn", "callId": call or f"read-{ref}-{which}",
                               "tool": "gx_read_artifact" if page else "gx_read_source", "arguments": args})
 
 

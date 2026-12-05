@@ -11,7 +11,7 @@ from .test_wave2_brain_autonomy import _open_wave25_study
 
 class DecidingInputTests(unittest.TestCase):
     def setUp(self):
-        self.study = _open_wave25_study(self, extra_spec={"module_policy": {"brief_bytes": 4096}})
+        self.study = _open_wave25_study(self, confirm_reads=False, extra_spec={"module_policy": {"brief_bytes": 4096}})
         s = self.study
         self.lead = s.lead
         self.ref = s.materials[0]

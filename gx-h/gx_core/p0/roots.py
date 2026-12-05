@@ -2797,6 +2797,19 @@ class Roots:
             raise ScopeDenied("only the assigned GX root may call this tool")
 
     def _call(self, p, *, pool_id=None):
+        if p.get("tool") not in ("gx_read_artifact", "gx_read_source"):
+            return self._perform_call(p, pool_id=pool_id)
+        from . import evidence_delivery
+        # Some tools prepare their scientific work outside the SQLite writer.
+        # The fact is durable before the server callback is allowed to return any bytes.
+        answer = self._perform_call(p, pool_id=pool_id)
+        with store.transaction(self.conn, transaction_owner="NativeRoot", operation="produce_read", run_id=self.run_id):
+            thread = p["threadId"]
+            binding = self._binding(thread) or self._binding(self._child_meter(thread)["parent_id"])
+            evidence_delivery.read_produced(self.conn, binding, p, answer, pool_id or self._pool_for_row(binding))
+            return answer
+
+    def _perform_call(self, p, *, pool_id=None):
         tid,turn,call_id,tool,args = (p[k] for k in ("threadId","turnId","callId","tool","arguments"))
         terminal_tool = tool == "gx_submit_product" or tool in self.mode.decision_tools
         namespace = terminal_products.NAMESPACE if self.terminal_products and terminal_tool else None
@@ -2985,76 +2998,6 @@ class Roots:
             raise ScopeDenied("The PI assigned this original to a different research route")
         return allowed
 
-    def _record_explicit_body_read(
-        self,
-        binding,
-        ref,
-        *,
-        actor_kind=None,
-        actor_id=None,
-        thread_id=None,
-        turn_id=None,
-        call_id=None,
-        pool_id=None,
-        artifact_sha256=None,
-        read_scope="full",
-        page_range=None,
-    ):
-        if not binding:
-            return
-        effective_actor_kind = actor_kind
-        if effective_actor_kind is None:
-            if binding.get("task_id") and self.mode.decision_root(binding):
-                scope_row = self.conn.execute(
-                    "SELECT scope FROM v6_decision_tasks WHERE run_id=? AND task_id=?",
-                    (self.run_id, binding["task_id"]),
-                ).fetchone()
-                if scope_row and scope_row["scope"] == "run":
-                    effective_actor_kind = "lead"
-                else:
-                    effective_actor_kind = "module"
-            else:
-                effective_actor_kind = "module" if binding.get("task_id") else "system"
-        effective_thread_id = thread_id or binding.get("thread_id")
-        effective_actor_id = actor_id or effective_thread_id or binding.get("task_id")
-        effective_turn_id = turn_id
-        if effective_turn_id is None and effective_thread_id:
-            if effective_actor_kind == "native_subagent":
-                effective_turn_id = self._child_turns.get(effective_thread_id)
-            else:
-                effective_turn_id = self.active_turns.get(effective_thread_id)
-        effective_pool = pool_id
-        if effective_pool is None:
-            if hasattr(self, "_pool_for_row"):
-                try:
-                    effective_pool = self._pool_for_row(binding)
-                except Exception:
-                    effective_pool = None
-            if effective_pool is None:
-                effective_pool = binding.get("pool_id")
-        detail = None
-        if effective_actor_kind == "native_subagent" and binding.get("thread_id"):
-            detail = {"parent_thread_id": binding.get("thread_id")}
-        seat_routing.record_explicit_body_read(
-            self.conn,
-            self.run_id,
-            ref,
-            actor_kind=effective_actor_kind,
-            actor_id=effective_actor_id,
-            pool_id=effective_pool,
-            task_id=binding.get("task_id"),
-            thread_id=effective_thread_id,
-            turn_id=effective_turn_id,
-            call_id=call_id,
-            artifact_sha256=artifact_sha256,
-            read_scope=read_scope,
-            page_range=page_range,
-            detail=detail,
-        )
-
-    def _record_lead_report_read(self, binding, ref, **kwargs):
-        self._record_explicit_body_read(binding, ref, **kwargs)
-
     def _artifact_body(self, allowed, ref, offset=None):
         """Return the verified native response and whether it is a parsed JSON value."""
         from .v6_goal import _is_json_artifact
@@ -3098,86 +3041,19 @@ class Roots:
         call_id=None,
         pool_id=None,
     ):
-        from . import evidence_delivery
         ref, offset = args.get("ref"), args.get("offset")
         if "endpoint_offset" in args:
             if set(args) != {"ref", "endpoint_offset"} or not isinstance(ref, str) or not v621_policy.live_science(self.conn, self.run_id):
                 raise SchemaInvalid("An endpoint page requires a scoped ref and endpoint_offset")
-            allowed = self._artifact_access(binding, ref, metadata=True)
+            self._artifact_access(binding, ref, metadata=True)
             from . import v623_endpoints
             result = v623_endpoints.page(self.conn, self.run_id, ref, args["endpoint_offset"])
-            page_range = {
-                "endpoint_offset": args["endpoint_offset"],
-                "endpoint_total": result.get("endpoint_total"),
-                "returned_rows": len(result.get("endpoint_rows") or ()),
-                "next_endpoint_offset": result.get("next_endpoint_offset"),
-                "eof": result.get("next_endpoint_offset") is None,
-            }
-            evidence_delivery.record_artifact_read(self.conn, binding, ref, allowed["sha256"],
-                thread_id or binding["thread_id"], turn_id, call_id, result, view="endpoint", page_range=page_range)
-            self._record_explicit_body_read(
-                binding,
-                ref,
-                actor_kind=actor_kind,
-                actor_id=actor_id,
-                thread_id=thread_id,
-                turn_id=turn_id,
-                call_id=call_id,
-                pool_id=pool_id,
-                artifact_sha256=allowed["sha256"],
-                read_scope="partial",
-                page_range=page_range,
-            )
-            return result
-        if not isinstance(ref, str) or args.keys() - {"ref", "offset"} or (
+        elif not isinstance(ref, str) or args.keys() - {"ref", "offset"} or (
                 "offset" in args and (type(offset) is not int or offset < 0)):
             raise SchemaInvalid("gx_read_artifact requires a reference and accepts a nonnegative byte offset")
-        allowed = self._artifact_access(binding, ref, metadata=True)
-        result, is_json = self._artifact_body(allowed, ref, offset)
-        evidence_delivery.record_artifact_read(self.conn, binding, ref, allowed["sha256"],
-            thread_id or binding["thread_id"], turn_id, call_id, result, view="json" if is_json else "bytes")
-        if (is_json and allowed["kind"] == "module_report_bundle" and isinstance(result, dict)
-                and (thread_id or binding["thread_id"]) == binding["thread_id"]):
-            evidence_delivery.record_report(self.conn, binding, turn_id, call_id, {**result, "report_ref": ref})
-        if is_json:
-            total_bytes = int(allowed["bytes"])
-            read_scope = "full"
-            page_range = {
-                "offset": 0,
-                "bytes": total_bytes,
-                "total_bytes": total_bytes,
-                "eof": True,
-            }
         else:
-            meta = result.get("metadata") if isinstance(result, dict) else {}
-            start = int(meta.get("offset", offset or 0))
-            returned = int(meta.get("returned_bytes", 0))
-            total_bytes = int(meta.get("bytes", allowed["bytes"] or 0))
-            truncated = bool(result.get("truncated")) if isinstance(result, dict) else False
-            next_offset = meta.get("next_offset")
-            eof = (not truncated) and (next_offset is None)
-            is_full = (start == 0) and eof and (returned >= total_bytes)
-            read_scope = "full" if is_full else "partial"
-            page_range = {
-                "offset": start,
-                "bytes": returned,
-                "total_bytes": total_bytes,
-                "next_offset": next_offset,
-                "eof": eof,
-            }
-        self._record_explicit_body_read(
-            binding,
-            ref,
-            actor_kind=actor_kind,
-            actor_id=actor_id,
-            thread_id=thread_id,
-            turn_id=turn_id,
-            call_id=call_id,
-            pool_id=pool_id,
-            artifact_sha256=allowed["sha256"],
-            read_scope=read_scope,
-            page_range=page_range,
-        )
+            allowed = self._artifact_access(binding, ref, metadata=True)
+            result, _ = self._artifact_body(allowed, ref, offset)
         return result
 
     def _submit(self, binding, product, envelope):

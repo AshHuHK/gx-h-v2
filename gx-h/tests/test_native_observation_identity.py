@@ -90,6 +90,20 @@ class NativeObservationIdentity(unittest.TestCase):
         self.assertEqual([(r["delivery_kind"],r["reader_id"]) for r in self.facts(self.a)],[("SUMMARY",self.child)])
         self.assertEqual(self.facts(self.b),[])
 
+    def test_late_child_binding_requires_the_original_native_call(self):
+        alias = "/root/reader"
+        def observe(method, item):
+            self.study.roots._observe(SimpleNamespace(message={"method":method,"params":{
+                "threadId":self.parent.thread,"turnId":self.parent.turn,"item":item}}))
+        observe("rawResponseItem/completed", {"type":"function_call","namespace":"collaboration",
+            "name":"spawn_agent","call_id":"original","arguments":json.dumps({"task_name":"reader"})})
+        self.native("amsg-late-work", [self.frame("MESSAGE", self.words[1], sender=alias)], author=alias)
+        for key, expected in (("replacement", []), ("original", ["RAW_SPAN"])):
+            observe("item/completed", {"type":"subAgentActivity","kind":"started","agentPath":alias,
+                                       "id":key,"agentThreadId":self.child})
+            delivery.resolve_native_messages(self.conn,self.run,self.pool,self.parent.thread)
+            self.assertEqual([r["delivery_kind"] for r in self.facts(self.a)], expected)
+
     def test_mixed_wait_and_repeated_observations_do_not_duplicate_work(self):
         other="failed-child"
         for key in ("wait-1","wait-2"):

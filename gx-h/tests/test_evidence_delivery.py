@@ -3,6 +3,7 @@ import json
 from pathlib import Path
 import tempfile
 import unittest
+from tests import scripted_read_transport
 from types import SimpleNamespace
 
 from gx_core.p0 import research_report
@@ -35,7 +36,7 @@ class EvidenceDelivery(unittest.TestCase):
     def child_read(self, study, child, tool):
         ref, = study.materials
         args = {"source_ref": ref, "segment_id": "p2"} if tool == "gx_read_source" else {"ref": ref}
-        return study.roots._call({"threadId": child, "turnId": "native-turn",
+        return scripted_read_transport.call(study.roots, {"threadId": child, "turnId": "native-turn",
                                   "callId": tool, "tool": tool, "arguments": args})
 
     def test_child_read_alone_does_not_supply_a_lead_quotation(self):
@@ -133,7 +134,7 @@ class EvidenceDelivery(unittest.TestCase):
         study.advance()
         head = v62_sources.head_seq(study.conn)
         # A private copy models an older installation with native callback receipts only.
-        study.conn.execute("DELETE FROM events WHERE kind=?", (evidence_delivery.EVENT,))
+        study.conn.execute("DELETE FROM events WHERE kind IN (?,?)", (evidence_delivery.EVENT, evidence_delivery.PRODUCED))
         study.conn.execute("UPDATE events SET payload_json=json_remove(payload_json,'$.evidence_origin') "
                            "WHERE run_id=? AND subject_id=? AND kind='artifact.published'", (study.run_id, ref))
         study.conn.execute("PRAGMA query_only=ON")
@@ -153,7 +154,7 @@ class EvidenceDelivery(unittest.TestCase):
         study, child, paragraphs, _ = self.open_study(duplicate=True)
         first, second = study.materials
         read = study.call(study.lead, "gx_read_source", {"source_ref": first, "segment_id":"p1"}, "first")
-        answer = study.roots._call({"threadId":child, "turnId":"native-turn", "callId":"second",
+        answer = scripted_read_transport.call(study.roots, {"threadId":child, "turnId":"native-turn", "callId":"second",
                                     "tool":"gx_read_source", "arguments":{"source_ref":second, "segment_id":"p2"}})
         self.assertEqual(read["source_sha256"], answer["source_sha256"])
         head = v62_sources.head_seq(study.conn)
@@ -231,7 +232,7 @@ class EvidenceDelivery(unittest.TestCase):
         start = len((paragraphs[0] + "\n\n").encode())
         limits = {**contracts.response_limits(), "max_response_bytes": 18}
         with patch.object(contracts, "response_limits", return_value=limits):
-            part = study.roots._call({"threadId":child, "turnId":"native-turn", "callId":"read-window",
+            part = scripted_read_transport.call(study.roots, {"threadId":child, "turnId":"native-turn", "callId":"read-window",
                                      "tool":"gx_read_artifact", "arguments":{"ref":ref, "offset":start}})
         text = part["content"]
         self.assertTrue(text and text != paragraphs[1] and paragraphs[1].startswith(text))

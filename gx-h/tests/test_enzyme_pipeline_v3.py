@@ -41,7 +41,8 @@ if str(ROOT) not in sys.path:
 if str(HARNESS) not in sys.path:
     sys.path.insert(0, str(HARNESS))
 
-from acceptance.science_capabilities.recipe_reuse import lead
+from acceptance.science_capabilities import recipe_reuse
+from tests.scripted_read_transport import complete
 from gx_core import config
 from gx_core.artifacts import ArtifactService
 from gx_core.errors import SchemaInvalid
@@ -71,6 +72,20 @@ PORTABLE_1QYS = HARNESS / "tests/fixtures/phase1_portable/1qys/1qys.cif"
 
 REVIEW_V3 = "glycosidase-activity-review@3"
 REVIEW_V2 = "glycosidase-activity-review@2"
+
+
+class ReadingPeer(recipe_reuse.Roots):
+    def _call(self, request, **kwargs):
+        body = super()._call(request, **kwargs)
+        if request["tool"] == "gx_read_source":
+            complete(self, request, body)
+        return body
+
+
+def lead(conn, run, workspace):
+    # The archived peer already acknowledges artifact reads on the wire.
+    with patch.object(recipe_reuse, "Roots", ReadingPeer):
+        return recipe_reuse.lead(conn, run, workspace)
 
 
 @contextmanager

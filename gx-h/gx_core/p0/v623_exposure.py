@@ -62,7 +62,21 @@ def brief_ack(conn, root, delivery):
         _save(conn, root, delivery["turn_id"], delivery["event_id"], "brief", _packet(conn, packet), stage="TURN_ACKNOWLEDGED")
 
 
-def pending_reads(conn, run_id, thread_id):
+def pending_reads(conn, run_id, thread_id, *, pool_id=None):
+    from . import evidence_delivery
+    unresolved = {r[0] for r in conn.execute("""SELECT json_extract(p.payload_json,'$.turn_id')
+        FROM events p WHERE p.run_id=? AND p.actor=? AND p.kind=?
+        AND (? IS NULL OR json_extract(p.payload_json,'$.pool_id')=?)
+        AND EXISTS (SELECT 1 FROM v6_decision_tasks t WHERE t.run_id=p.run_id
+            AND t.task_id=json_extract(p.payload_json,'$.task_id'))
+        AND NOT EXISTS (SELECT 1 FROM events d WHERE d.run_id=p.run_id AND d.kind=? AND d.actor=p.actor
+            AND d.subject_id=json_extract(p.payload_json,'$.artifact_ref')
+            AND json_extract(d.payload_json,'$.via')=p.subject_id)""",
+        (run_id, thread_id, evidence_delivery.PRODUCED, pool_id, pool_id, evidence_delivery.EVENT))}
+    return unresolved | _pending_analytical_reads(conn, run_id, thread_id)
+
+
+def _pending_analytical_reads(conn, run_id, thread_id):
     """Only unresolved analytical reads need official item-history reconciliation."""
     from . import v62_reports
     correction_turns = {r[0] for r in conn.execute("""SELECT c.turn_id FROM p0_root_calls c
@@ -97,25 +111,51 @@ def pending_reads(conn, run_id, thread_id):
     return correction_turns | {r[0] for r in rows}
 
 
-def read_completed(conn, root, turn, item):
-    """Only the successful exact content echoed by the official completed item may grant exposure."""
-    if not root or item.get("tool") != "gx_read_artifact" or item.get("type") != "dynamicToolCall":
+def _completed_text(item):
+    """The public typed item echoes the returned result as its first inputText part."""
+    if item.get("type") == "dynamicToolCall" and item.get("status") == "completed" and item.get("success") is True:
+        parts = item.get("contentItems") or ()
+        if parts and parts[0].get("type") == "inputText" and isinstance(parts[0].get("text"), str):
+            return parts[0]["text"]
+
+
+def read_completed(conn, root, turn, item, *, thread_id=None, pool_id=None):
+    """Confirm transport for both native read tools. Endpoint rules apply only to their own projection."""
+    from . import evidence_delivery, pools
+    if not root or item.get("tool") not in ("gx_read_source", "gx_read_artifact"):
         return
-    if item.get("status") != "completed" or item.get("success") is not True:
+    text = _completed_text(item)
+    if text is None:
+        return
+    encoded = text.encode()
+    root = dict(root)
+    thread = thread_id or root["thread_id"]
+    bound_pool = root.get("pool_id") or pools.pool_for_provider(root.get("provider"))
+    pool = pool_id or bound_pool
+    if pool != bound_pool:
+        return
+    args = item.get("arguments")
+    key = evidence_delivery.read_identity(pool, thread, turn, item.get("id"))
+    pending = conn.execute("""SELECT payload_json FROM events WHERE subject_kind='tool_read' AND run_id=? AND kind=? AND subject_id=?""",
+                           (root["run_id"], evidence_delivery.PRODUCED, key)).fetchone()
+    if pending:
+        fact = json.loads(pending[0])
+        if (fact["tool"] != item["tool"] or fact["arguments_sha256"] != ids.sha256_of_obj(args)
+                or fact["result_sha256"] != hashlib.sha256(encoded).hexdigest()):
+            return
+        with store.transaction(conn):
+            evidence_delivery.confirm_read(conn, root["run_id"], key, fact, json.loads(text), args)
+    # Historical endpoint-only material has its own signed callback. Ordinary originals
+    # and child reads finish above, regardless of byte offset, type or payload size.
+    if thread != root["thread_id"] or item["tool"] != "gx_read_artifact" or len(encoded) > endpoints.PAGE_BYTES*2:
         return
     call = conn.execute("""SELECT c.result_json,n.request_json FROM p0_root_calls c JOIN p0_v6_native_calls n
         USING(thread_id,turn_id,call_id) WHERE c.thread_id=? AND c.turn_id=? AND c.call_id=?""",
-        (root["thread_id"], turn, item.get("id"))).fetchone()
-    if not call:
+        (thread, turn, item.get("id"))).fetchone()
+    if not call or call["result_json"] != text:
         return
     request = json.loads(call["request_json"])
-    args = request["arguments"]
-    if item.get("arguments") != args or request["tool"] != "gx_read_artifact":
-        return
-    if len(call["result_json"].encode()) > endpoints.PAGE_BYTES*2:
-        return  # A large native tool result may be clipped again before model inference.
-    # The sealed reading is the first item. A separate source-state advisory can accompany it.
-    if (item.get("contentItems") or [])[:1] != [{"type": "inputText", "text": call["result_json"]}]:
+    if request["tool"] != item["tool"] or request["arguments"] != args:
         return
     # An original JSON document can contain arbitrary researcher-defined keys. Only GX-owned
     # document structures or a GX endpoint page can confer a measurement receipt.

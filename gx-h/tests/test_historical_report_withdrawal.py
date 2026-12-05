@@ -6,6 +6,7 @@ import unittest
 
 from acceptance.v622 import test_close as fixture
 from gx_core.p0 import research_report, v621_policy
+from tests.scripted_read_transport import ConfirmedCloseStudy
 
 
 class HistoricalReportWithdrawal(unittest.TestCase):
@@ -15,7 +16,7 @@ class HistoricalReportWithdrawal(unittest.TestCase):
         directory = Path(self.enterContext(tempfile.TemporaryDirectory()))
         path = directory / "notice.txt"
         path.write_text(self.statement)
-        study = self.enterContext(fixture.CloseStudy(directory / "run", spec_updates={
+        study = self.enterContext(ConfirmedCloseStudy(directory / "run", spec_updates={
             "historical_replay": True, "evidence_policy": "gx.evidence/6.2.2",
             "research_effort": "deep", "research_modules": ["scholarly_investigation@1"],
             "plugins": ["org.gx.scholarly-sources@1.0.0"], "capabilities": [],

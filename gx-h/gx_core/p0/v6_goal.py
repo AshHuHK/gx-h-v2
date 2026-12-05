@@ -383,7 +383,10 @@ def start(conn, spec, *, run_key, current):
 
 
 def _is_json_artifact(meta):
-    media = parsed_content_type(meta["media_type"]).get_content_type()
+    # The first MIME parameter is the declared type. get_content_type() invents
+    # a default for an empty header, hiding the filename fallback of older records.
+    raw = meta["media_type"]
+    media = parsed_content_type(raw).get_params()[0][0].lower() if raw else ""
     return media == "application/json" or media.endswith("+json") or (
         not media and Path(meta["rel_path"]).suffix.lower() == ".json"
     )

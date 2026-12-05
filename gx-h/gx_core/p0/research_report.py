@@ -142,7 +142,7 @@ def _decisions_after_reading(conn, rid, close, work, cache):
             objectives = [op.get("question") or op.get("reason") for op in operations]
         actions.append({"decision_ref":ref, "event_id":receipt["event_id"], "scope":row["scope"],
                         "outcome":receipt.get("outcome"), "metric_refs":metrics, "report_events":sorted(reports.get(ref, ())),
-                        "report_statuses":reports.get(ref, {}),
+                        "report_statuses":{str(event): status for event, status in reports.get(ref, {}).items()},
                         "operations":operations, "jobs":nodes,
                         "objectives":[render_decision(conn, rid, cache, ref, s) for s in objectives if s],
                         "claim_revisions":receipt.get("claim_revisions", []), "rationale":proposal["rationale"],

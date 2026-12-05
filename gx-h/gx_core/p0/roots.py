@@ -11,7 +11,6 @@ import time
 import uuid
 from pathlib import Path
 
-from ..artifacts.tabular import parsed_content_type
 from .. import metrics
 from ..artifacts.service import ArtifactService
 from ..domain import clock, ids, machines
@@ -3043,11 +3042,9 @@ class Roots:
 
     def _artifact_body(self, allowed, ref, offset=None):
         """Return the verified native response and whether it is a parsed JSON value."""
-        media = parsed_content_type(allowed["media_type"]).get_content_type()
-        is_json = media == "application/json" or media.endswith("+json") or (
-            not media and Path(allowed["rel_path"]).suffix.lower() == ".json")
+        from .v6_goal import _is_json_artifact
         assets = ArtifactService(self.conn)
-        if is_json and offset is None:
+        if offset is None and _is_json_artifact(allowed):
             return assets.read_json(ref), True
         from . import v62_reports
         if offset is not None and (allowed["kind"] in v62_reports.CORRECTION_ARTIFACTS or

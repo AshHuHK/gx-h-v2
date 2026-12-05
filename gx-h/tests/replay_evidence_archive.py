@@ -8,7 +8,8 @@ import shutil
 import sqlite3
 import tempfile
 
-from gx_core.p0 import research_report
+from gx_core.p0 import research_report, schema
+from gx_core.persistence import store
 
 
 def digest(path):
@@ -20,6 +21,36 @@ def fingerprint(root):
     files = [root / "gx.db", root / "gx.db-wal", *root.glob("research/*/result.json"),
              *root.glob("research/*/REPORT.md")]
     return {str(p.relative_to(root)): digest(p) for p in files if p.is_file()}
+
+
+def scientific_fingerprint(conn):
+    """Verify all original events, close cursors, frozen policy and Goal state across clone preparation."""
+    results = {}
+    for name, query in (
+        ("events", "SELECT * FROM events ORDER BY event_id"),
+        ("runs", "SELECT run_id,status,inputs_json FROM runs ORDER BY run_id"),
+        ("goals", "SELECT run_id,status,goal_version FROM v6_goals ORDER BY run_id"),
+        ("closes", "SELECT event_id,run_id,payload_json FROM events WHERE kind='v6.run.closed' ORDER BY event_id"),
+    ):
+        digest = hashlib.sha256()
+        rows = 0
+        for row in conn.execute(query):
+            digest.update((json.dumps(tuple(row), ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8"))
+            rows += 1
+        results[name] = {"rows": rows, "sha256": digest.hexdigest()}
+    return results
+
+
+def prepare_reader_clone(db):
+    # Apply the same versioned DDL used by the production store. The replay has no work to recover.
+    with closing(sqlite3.connect(db, isolation_level=None)) as writable:
+        writable.row_factory = sqlite3.Row
+        before = scientific_fingerprint(writable)
+        store.ensure_schema(writable)
+        schema.install(writable)
+        if scientific_fingerprint(writable) != before:
+            raise AssertionError("Private clone initialization changed recorded events, close cursors or frozen inputs")
+        return before
 
 
 def replay(original, dest):
@@ -34,6 +65,7 @@ def replay(original, dest):
                 shutil.copytree(p, clone / name)
             elif p.is_file():
                 shutil.copyfile(p, clone / name)
+        scientific_basis = prepare_reader_clone(clone / "gx.db")
         with closing(sqlite3.connect((clone / "gx.db").as_uri() + "?mode=ro", uri=True,
                                      isolation_level=None)) as conn:
             conn.row_factory = sqlite3.Row
@@ -66,7 +98,7 @@ def replay(original, dest):
                                  measurements=len(facts["measurements"]), result=digest(result), report=digest(page)))
     if fingerprint(original) != before:
         raise AssertionError(f"Sealed archive changed during replay: {original}")
-    return {"archive": str(original), "sealed_sha256": before, "runs": runs}
+    return {"archive": str(original), "sealed_sha256": before, "scientific_fingerprint": scientific_basis, "runs": runs}
 
 
 if __name__ == "__main__":

@@ -171,3 +171,36 @@ class TypedReportExport(unittest.TestCase):
                     verify_export(view, result, report)
         report.write_text(original_page)
         verify_export(view, result, report)
+
+    def test_adopted_module_report_retains_its_numeric_publication_event(self):
+        from acceptance.v62a.interleavings_fixture import draft
+        from gx_core.p0 import v6_goal, v6_native
+        from tests.test_wave2_brain_autonomy import _open_adhoc_module
+
+        work = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        source = work / "notice.txt"
+        source.write_text("The bridge reopened.")
+        study = _open_wave25_study(self, input_files=[{"path": str(source), "role": "source"}])
+        ref, = study.materials
+        module = _open_adhoc_module(study, "review", inputs=[ref])
+        worker = study.next_actor(module["scope"])
+        study.call(worker, "gx_read_artifact", {"ref": ref}, "read")
+        study.call(study.lead, v6_native.DECIDE, {"decision": draft()}, "wait")
+        report_ref = study.report(worker, ref, "report", text="The notice was reviewed.")["report_ref"]
+        lead = study.next_actor("run")
+        study.call(lead, "gx_read_artifact", {"ref": report_ref}, "receive-report")
+        adoption = study.call(lead, v6_native.DECIDE, {"decision": draft(evidence=[report_ref])}, "cite-report")
+        v6_goal.record_observation(study.conn, study.run_id, ref, source="recheck")
+        lead = study.next_actor("run")
+        study.call(lead, "gx_close_run", {"conclusion": "Review complete.", "evidence_refs": [ref],
+                                          "stop_reason": "SCIENTIFIC_COMPLETION", "unresolved": []}, "close")
+        study.advance()
+        files = research_report.export(study.conn, study.run_id, study.state, {})
+        result = json.loads(Path(files["result"]).read_bytes())
+        action, = [a for a in result["post_read_actions"] if a["decision_ref"] == adoption["decision_ref"]]
+        handoff, = [h for h in result["routes"]["handoffs"] if h.get("decision_ref") == adoption["decision_ref"]]
+        event = handoff["published_event"]
+        self.assertIs(type(event), int)
+        self.assertEqual(action["report_events"], [event])
+        self.assertEqual(action["report_statuses"], {str(event): handoff["status"]})
+        self.assertIn(str(event), Path(files["report"]).read_text())

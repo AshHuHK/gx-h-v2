@@ -1,0 +1,22 @@
+{
+  "id": "org.gx.model-protenix",
+  "version": "1.3.2",
+  "api_version": "1.0",
+  "kind": "bundle",
+  "entrypoint": "plugin:register",
+  "gx_compat": ">=3.0,<4.0",
+  "dependencies": [],
+  "labels": {
+    "gx_capability_collections": "macrocycle_design,fold_orthogonal",
+    "gx_catalog_aliases": "Protenix 20250630,protenix_base_20250630_v1.0.0,Protenix 20250630环肽复折叠",
+    "gx_capability_tags": "protenix,protenix_20250630,macrocycle_refold_evaluation,orthogonal_structure_validation,topological_refold,co_folding,structure_prediction,macrocycle_design,chemical_identity_verification",
+    "gx_capability_tags_zh": "Protenix 20250630环肽复折叠,环肽复折叠评估,正交复折叠,共折叠,结构预测",
+    "gx_required_governed_roles": "target_spec,evaluation_criteria",
+    "gx_science_io": "structure + gx.target_spec/1|2 (+ gx.evaluation_criteria/2 + target_msa? + parent_cohort?) -> gx.candidate_cohort/4 + refolded-complex.cif + interface-metrics.json"
+  },
+  "extensions": [
+    {"id": "protenix-20250630-macrocycle-cofold-eval", "contract": "capability", "version": "3.0"},
+    {"id": "protenix-20250630-macrocycle-cofold-eval-binding", "contract": "goal_method", "version": "3.0"}
+  ],
+  "description": "Audited orthogonal Protenix base 20250630 v1.0.0 macrocycle co-folding and interface evaluator (@3): fixes D-AA/N-Me chemical identity hard gate (A:P0-1/B:P0-06), disulfide/lactam closure, missing-receptor & confidence_gates & unmapped-forbidden fail-closed (B:P0-07), numbering crosswalk & Kabsch aa1 check (B:P0-08), strict Draft 2020-12 CandidateCohortV4 (B:P1-10), and NUMPY_MADVISE_HUGEPAGE=0."
+}

@@ -1,0 +1,40 @@
+{
+  "schema": "gx.plugin_catalog_taxonomy/1",
+  "methods": {
+    "macrocycle-closure-check@2": {
+      "views": [
+        "evaluation"
+      ],
+      "taxonomy_paths": [
+        {
+          "domain": "protein_engineering",
+          "domain_zh": "蛋白工程",
+          "activity": "structure_evaluation",
+          "activity_zh": "结构评测",
+          "task": "macrocycle_geometry_qc",
+          "task_zh": "环肽几何与闭环质控"
+        }
+      ],
+      "object_tags": [
+        "cyclic_peptide",
+        "macrocycle",
+        "环肽"
+      ],
+      "acts_on": {
+        "fixed_receptor": true,
+        "evaluated_entity": "cyclic_peptide_binder"
+      },
+      "resource_form": "evaluation",
+      "implementation_mode": "deterministic_algorithm",
+      "step_purposes": [
+        "geometry_qc",
+        "closure_verification",
+        "filtering"
+      ],
+      "produces": {
+        "entity_type": "macrocycle_geometry_qc_report",
+        "modifies_receptor": false
+      }
+    }
+  }
+}

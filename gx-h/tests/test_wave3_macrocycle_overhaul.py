@@ -117,19 +117,19 @@ class Wave3MacrocycleOverhaulTests(unittest.TestCase):
             refs = [item["reference"] for item in res.get("items", [])]
             self.assertTrue(refs, f"No results for {q!r}")
             self.assertEqual(
-                refs[0], "af2-macrocycle-cofold-eval@1",
-                f"Expected af2-macrocycle-cofold-eval@1 ranked #1 for {q!r}, got top5={refs[:5]}",
+                refs[0], "af2-macrocycle-cofold-eval@2",
+                f"Expected af2-macrocycle-cofold-eval@2 ranked #1 for {q!r}, got top5={refs[:5]}",
             )
             # Check relative order among refolders that appear
             for competitor in (
-                "protenix-20250630-macrocycle-cofold-eval@2",
-                "macrocycle-boltz2-cofold-eval@5",
+                "protenix-20250630-macrocycle-cofold-eval@3",
+                "macrocycle-boltz2-cofold-eval@6",
                 "af3-macrocycle-cofold-eval@2",
                 "protenix-macrocycle-cofold-eval@1",
             ):
                 if competitor in refs:
                     self.assertLess(
-                        refs.index("af2-macrocycle-cofold-eval@1"),
+                        refs.index("af2-macrocycle-cofold-eval@2"),
                         refs.index(competitor),
                         f"AF2 should outrank {competitor} for {q!r}: {refs[:10]}",
                     )
@@ -176,8 +176,8 @@ class Wave3MacrocycleOverhaulTests(unittest.TestCase):
         # Exact model queries must STILL preserve exact-model ranking #1
         for q, expected_first in (
             ("AF3 環肽復折疊", "af3-macrocycle-cofold-eval@2"),
-            ("Protenix 20250630 环肽复折叠", "protenix-20250630-macrocycle-cofold-eval@2"),
-            ("Boltz2 环肽复折叠", "macrocycle-boltz2-cofold-eval@5"),
+            ("Protenix 20250630 环肽复折叠", "protenix-20250630-macrocycle-cofold-eval@3"),
+            ("Boltz2 环肽复折叠", "macrocycle-boltz2-cofold-eval@6"),
         ):
             r = catalog_index.query(conn, run_id, brief, {"kind": "method", "query": q, "limit": 10}, inputs)
             refs = [item["reference"] for item in r.get("items", [])]

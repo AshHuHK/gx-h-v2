@@ -10,6 +10,19 @@ from __future__ import annotations
 
 from typing import Any, Mapping, Sequence
 
+
+def compare_declared_sequence(declared: str | None, observed: str | None, *, cyclic: bool = False) -> str:
+    """Compare a bound parent's sequence to a consumer request. A ring rotation identifies the
+    same sequence but does not establish a residue-to-coordinate correspondence for a pose."""
+    if not declared or not observed:
+        return "UNASSESSED"
+    if declared == observed:
+        return "MATCH"
+    if cyclic and len(declared) == len(observed) and observed in declared + declared:
+        return "MATCH_CYCLIC_ROTATION"
+    return "MISMATCH"
+
+
 # Canonical architecture family mapping across all GX generative & folding methods
 _CAPABILITY_FAMILY_MAP: tuple[tuple[str, str, str], ...] = (
     # (substring in capability/model_name, architecture_family, stage_role)

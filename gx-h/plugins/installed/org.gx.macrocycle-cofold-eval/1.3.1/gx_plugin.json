@@ -1,0 +1,30 @@
+{
+  "id": "org.gx.macrocycle-cofold-eval",
+  "version": "1.3.1",
+  "api_version": "1.0",
+  "kind": "bundle",
+  "entrypoint": "plugin:register",
+  "gx_compat": ">=3.0,<4.0",
+  "dependencies": [],
+  "labels": {
+    "gx_capability_collections": "macrocycle_design",
+    "gx_catalog_aliases": "Boltz2,Boltz-2,Boltz2复折叠,Boltz-2环肽共折叠,环肽正交复折叠",
+    "gx_capability_tags": "orthogonal_structure_validation,macrocycle_design,cyclic_peptide,fold_orthogonal,interface_scoring,chemical_identity_verification",
+    "gx_capability_tags_zh": "正交结构验证,大环肽设计,环肽设计,正交共折叠,结合界面打分,化学身份核验",
+    "gx_required_governed_roles": "target_spec,evaluation_criteria",
+    "gx_science_io": "gx.target_spec/1|2 + structure (+ optional gx.evaluation_criteria/1|2, optional parent_cohort) -> gx.candidate_cohort/4 + refolded-complex.cif + interface-metrics.json + boltz-parse-verification.json"
+  },
+  "extensions": [
+    {
+      "id": "macrocycle-boltz2-cofold-eval",
+      "contract": "capability",
+      "version": "6.0"
+    },
+    {
+      "id": "macrocycle-boltz2-cofold-eval-binding",
+      "contract": "goal_method",
+      "version": "6.0"
+    }
+  ],
+  "description": "Orthogonal topology- and chemical-identity-verified Boltz-2 macrocycle co-folding and interface evaluation (@6): pins local boltz/data/parse/schema.py SHA-256, verifies actual Boltz-2 input parse graphs (CCD modifications, explicit covalent bond constraints, anti-same-sequence-merge detection), checks output 3D chirality and exact specified bond endpoints without decoy fallback, blocks false promotion on proxy substitutions, missing endpoints, or missing receptor in complex mode (INSUFFICIENT_EVIDENCE), and exposes chemical identity flags directly in metric_specs."
+}

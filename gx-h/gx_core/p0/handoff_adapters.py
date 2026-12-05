@@ -593,6 +593,9 @@ def adapt_output_document_for_validation(
             return doc, None
 
     if cap_clean in ("rosetta-interface-filter@3", "rosetta-interface-filter@4") and schema_id == "gx.candidate_cohort/4":
+        if cap_clean == "rosetta-interface-filter@4" and not ("scoring_protocol" in doc or "coordinate_provenance" in doc):
+            # The no-score output already publishes a native cohort. Keep its zero denominators.
+            return doc, None
         return _adapt_rosetta_v3(doc, cap_clean)
     if cap_clean == "apnovo-motif-scaffold@4" and schema_id == "gx.candidate_cohort/1":
         return _adapt_apnovo_v4(doc, cap_clean)

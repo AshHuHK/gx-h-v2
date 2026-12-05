@@ -1,0 +1,29 @@
+{
+  "id": "org.gx.eval-cards.macrocycle",
+  "version": "1.4.0",
+  "api_version": "1.0",
+  "kind": "bundle",
+  "entrypoint": "plugin:register",
+  "gx_compat": ">=3.0,<4.0",
+  "dependencies": [],
+  "labels": {
+    "gx_capability_collections": "macrocycle_design,protein_design",
+    "gx_catalog_aliases": "evaluation profile freeze,评测标准冻结",
+    "gx_capability_tags": "eval_card,criteria_freeze,macrocycle_evaluation,protein_design",
+    "gx_capability_tags_zh": "评测卡,评测标准冻结",
+    "gx_science_io": "gx.target_spec/1|2 -> gx.evaluation_criteria/2"
+  },
+  "extensions": [
+    {
+      "id": "eval-macrocycle-profile-freeze",
+      "contract": "capability",
+      "version": "2.0"
+    },
+    {
+      "id": "eval-macrocycle-profile-freeze-binding",
+      "contract": "goal_method",
+      "version": "2.0"
+    }
+  ],
+  "description": "Register and bind the frozen evaluation profile with its explicit empty resource lists."
+}

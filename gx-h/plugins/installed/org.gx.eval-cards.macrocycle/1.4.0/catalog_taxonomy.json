@@ -1,0 +1,52 @@
+{
+  "schema": "gx.plugin_catalog_taxonomy/1",
+  "methods": {
+    "eval-macrocycle-profile-freeze@2": {
+      "selection_weight": 95,
+      "selection_tier": "primary_eval_card",
+      "default_route": "eval_criteria_freeze",
+      "views": [
+        "evaluation"
+      ],
+      "resource_form": "evaluation",
+      "implementation_mode": "deterministic_algorithm",
+      "step_purposes": [
+        "eval_card",
+        "criteria_freeze"
+      ],
+      "taxonomy_paths": [
+        {
+          "domain": "protein_engineering",
+          "domain_zh": "蛋白工程",
+          "activity": "structure_evaluation",
+          "activity_zh": "结构评测",
+          "task": "evaluation_criteria_freeze",
+          "task_zh": "评测标准卡冻结"
+        }
+      ],
+      "object_tags": [
+        "cyclic_peptide",
+        "macrocycle",
+        "protein_binder",
+        "eval_card",
+        "评测卡"
+      ],
+      "produces": {
+        "entity_type": "frozen_evaluation_criteria_v2"
+      },
+      "acts_on": {
+        "evaluated_entity": "target_spec"
+      },
+      "eval_card": {
+        "id": "eval-macrocycle-profile-freeze@2",
+        "profiles": [
+          "macrocycle_strict_rfpeptides",
+          "macrocycle_colabdesign_antigaming",
+          "macrocycle_monomer_afcycdesign",
+          "macrocycle_noncanonical_boltz2_protenix",
+          "protein_binder_bindcraft_standard"
+        ]
+      }
+    }
+  }
+}

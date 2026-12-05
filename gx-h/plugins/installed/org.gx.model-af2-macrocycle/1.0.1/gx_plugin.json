@@ -1,0 +1,30 @@
+{
+  "id": "org.gx.model-af2-macrocycle",
+  "version": "1.0.1",
+  "api_version": "1.0",
+  "kind": "bundle",
+  "entrypoint": "plugin:register",
+  "gx_compat": ">=3.0,<4.0",
+  "dependencies": [],
+  "labels": {
+    "gx_capability_collections": "macrocycle_design,fold_orthogonal",
+    "gx_catalog_aliases": "AF2环肽复折叠,AF2-cyclic,AlphaFold2 cyclic,AF2 macrocycle refold,ColabFold cyclic,大环肽AF2复折叠,正交复折叠",
+    "gx_capability_tags": "af2,af2_cyclic,alphafold2,colabfold,macrocycle_refold_evaluation,orthogonal_structure_validation,fold_orthogonal,co_folding,structure_prediction,macrocycle_design,cyclic_peptide,primary_refolder",
+    "gx_capability_tags_zh": "AF2环肽复折叠,环肽复折叠评估,正交复折叠,复折叠,共折叠,结构预测,环肽设计",
+    "gx_required_governed_roles": "target_spec,evaluation_criteria",
+    "gx_science_io": "structure + gx.target_spec/1|2 (+ gx.evaluation_criteria/2 + parent_cohort?) -> gx.candidate_cohort/4 + refolded-complex.cif + interface-metrics.json"
+  },
+  "extensions": [
+    {
+      "id": "af2-macrocycle-cofold-eval",
+      "contract": "capability",
+      "version": "2.0"
+    },
+    {
+      "id": "af2-macrocycle-cofold-eval-binding",
+      "contract": "goal_method",
+      "version": "2.0"
+    }
+  ],
+  "description": "Primary highest-priority offline AlphaFold 2.3.2 cyclic-offset macrocycle refolding and interface evaluation plugin (native ColabDesign batch['offset'] hook, multimer_v3 + ptm template holdout + 5-model monomer profiles, anti-circular-validation gate, D-AA/N-Me hard gate, all 10 AF2 weights SHA-256 verified)."
+}

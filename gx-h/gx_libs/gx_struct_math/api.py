@@ -20,6 +20,7 @@ from .kabsch import (
 from .lineage import (
     append_lineage_chain,
     check_orthogonality,
+    compare_declared_sequence,
     extract_lineage_chain,
     generator_families_in_lineage,
     infer_architecture_family,
@@ -171,6 +172,7 @@ __all__ = [
     "check_clashes_and_hotspots",
     "check_receptor_conservation",
     "infer_architecture_family",
+    "compare_declared_sequence",
     "extract_lineage_chain",
     "append_lineage_chain",
     "generator_families_in_lineage",

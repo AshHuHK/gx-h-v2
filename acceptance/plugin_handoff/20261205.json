@@ -1,0 +1,437 @@
+{
+  "baseline": "cb9f313c37a12be19f1b45ecf7b608747ad30a85",
+  "run_id": "gxr_01m91mwvh5nfaxgka6",
+  "method": "Offline verification on a private copy of the interrupted run. Native GX report delivery and decision with deterministic transport.",
+  "step_a": {
+    "source_run_state": "STOPPED",
+    "copy_goal_state": "CLOSED",
+    "unchanged_completed_jobs": 18,
+    "redispatches": 0,
+    "formal_readings_delivered": 39
+  },
+  "step_b": {
+    "prior_version_count": 136,
+    "byte_identical_original_plugin_files": 708,
+    "plugin_pyc_count": 0,
+    "verified_packages": 145,
+    "package_failures": {},
+    "new_package_dirs": [
+      "org.gx.biophys-filter/1.3.1",
+      "org.gx.eval-cards.macrocycle/1.4.0",
+      "org.gx.eval-cards.macrocycle/1.4.1",
+      "org.gx.eval-enzyme-holo/1.0.1",
+      "org.gx.macrocycle-closure/1.0.1",
+      "org.gx.macrocycle-cofold-eval/1.3.1",
+      "org.gx.model-af2-macrocycle/1.0.1",
+      "org.gx.model-protenix/1.3.2",
+      "org.gx.seq-ligandmpnn/1.0.1"
+    ],
+    "default_method_families": 95,
+    "structural_and_sequence_families": [
+      {
+        "family": "af2-macrocycle-cofold-eval",
+        "boundary": "current_worker_or_model_input"
+      },
+      {
+        "family": "af3-fold",
+        "boundary": "current_worker_or_model_input"
+      },
+      {
+        "family": "af3-macrocycle-cofold-eval",
+        "boundary": "current_worker_or_model_input"
+      },
+      {
+        "family": "af3-msa-template-search",
+        "boundary": "current_job_request_rebuilt_and_original_worker_evidence"
+      },
+      {
+        "family": "apnovo-motif-scaffold",
+        "boundary": "current_worker_or_model_input"
+      },
+      {
+        "family": "archival-fab-coverage",
+        "boundary": "current_worker_or_model_input"
+      },
+      {
+        "family": "archival-peptide-coverage",
+        "boundary": "current_worker_or_model_input"
+      },
+      {
+        "family": "archived-fold-calibration",
+        "boundary": "current_worker_or_model_input"
+      },
+      {
+        "family": "bindcraft-binder-campaign",
+        "boundary": "current_worker_or_model_input"
+      },
+      {
+        "family": "catapro-activity",
+        "boundary": "current_job_request_rebuilt_and_original_worker_evidence"
+      },
+      {
+        "family": "catpred-activity",
+        "boundary": "current_job_request_rebuilt_and_original_worker_evidence"
+      },
+      {
+        "family": "colabdesign-af2-design",
+        "boundary": "current_worker_or_model_input"
+      },
+      {
+        "family": "colabdesign-macrocycle-design",
+        "boundary": "current_job_request_rebuilt_and_original_worker_evidence"
+      },
+      {
+        "family": "colabdesign-protein-design",
+        "boundary": "current_worker_or_model_input"
+      },
+      {
+        "family": "colabfold-af2-fold",
+        "boundary": "current_job_request_rebuilt_and_original_worker_evidence"
+      },
+      {
+        "family": "colabfold-mmseqs-search",
+        "boundary": "current_job_request_rebuilt_and_original_worker_evidence"
+      },
+      {
+        "family": "deposited-backbone-qc",
+        "boundary": "current_worker_or_model_input"
+      },
+      {
+        "family": "deposited-block-influence",
+        "boundary": "current_worker_or_model_input"
+      },
+      {
+        "family": "deposited-block-signed",
+        "boundary": "current_worker_or_model_input"
+      },
+      {
+        "family": "deposited-chain-geometry",
+        "boundary": "current_worker_or_model_input"
+      },
+      {
+        "family": "deposited-macrocycle-qc",
+        "boundary": "current_worker_or_model_input"
+      },
+      {
+        "family": "deposited-polymer-record-qc",
+        "boundary": "current_worker_or_model_input"
+      },
+      {
+        "family": "dltkcat-activity",
+        "boundary": "current_job_request_rebuilt_and_original_worker_evidence"
+      },
+      {
+        "family": "enzyme-catalytic-motif-extract",
+        "boundary": "current_worker_or_model_input"
+      },
+      {
+        "family": "enzyme-catapro",
+        "boundary": "current_job_request_rebuilt_and_original_worker_evidence"
+      },
+      {
+        "family": "enzyme-catpred",
+        "boundary": "current_job_request_rebuilt_and_original_worker_evidence"
+      },
+      {
+        "family": "enzyme-dltkcat",
+        "boundary": "current_job_request_rebuilt_and_original_worker_evidence"
+      },
+      {
+        "family": "enzyme-mpnn-epistasis",
+        "boundary": "current_job_request_rebuilt_and_original_worker_evidence"
+      },
+      {
+        "family": "enzyme-panel-build",
+        "boundary": "current_job_request_rebuilt_and_original_worker_evidence"
+      },
+      {
+        "family": "enzyme-sa-mpnn",
+        "boundary": "current_worker_or_model_input"
+      },
+      {
+        "family": "enzyme-thermompnn",
+        "boundary": "current_worker_or_model_input"
+      },
+      {
+        "family": "eval-enzyme-holo",
+        "boundary": "current_worker_or_model_input"
+      },
+      {
+        "family": "eval-macrocycle-af2-cyclic-refold",
+        "boundary": "current_worker_or_model_input"
+      },
+      {
+        "family": "eval-macrocycle-interface-developability",
+        "boundary": "current_worker_or_model_input"
+      },
+      {
+        "family": "eval-macrocycle-orthogonal-consensus",
+        "boundary": "current_worker_or_model_input"
+      },
+      {
+        "family": "eval-macrocycle-profile-freeze",
+        "boundary": "current_worker_or_model_input"
+      },
+      {
+        "family": "eval-protein-binder-standard",
+        "boundary": "current_worker_or_model_input"
+      },
+      {
+        "family": "ligandmpnn-enzyme-design",
+        "boundary": "current_worker_or_model_input"
+      },
+      {
+        "family": "macrocycle-boltz2-cofold-eval",
+        "boundary": "current_worker_or_model_input"
+      },
+      {
+        "family": "macrocycle-boltzgen-generate",
+        "boundary": "current_job_request_rebuilt_and_original_worker_evidence"
+      },
+      {
+        "family": "macrocycle-closure-check",
+        "boundary": "current_worker_or_model_input"
+      },
+      {
+        "family": "macrocycle-stage1-filter",
+        "boundary": "current_worker_or_model_input"
+      },
+      {
+        "family": "macrocycle-target-prep",
+        "boundary": "current_job_request_rebuilt_and_original_worker_evidence"
+      },
+      {
+        "family": "mapped-structure-agreement",
+        "boundary": "current_worker_or_model_input"
+      },
+      {
+        "family": "mpnn-sequence-design",
+        "boundary": "current_worker_or_model_input"
+      },
+      {
+        "family": "natural-food-fold",
+        "boundary": "current_worker_or_model_input"
+      },
+      {
+        "family": "pcna-interface",
+        "boundary": "current_worker_or_model_input"
+      },
+      {
+        "family": "pcna-local-geometry",
+        "boundary": "current_worker_or_model_input"
+      },
+      {
+        "family": "protenix-20250630-fold",
+        "boundary": "current_job_request_rebuilt_and_original_worker_evidence"
+      },
+      {
+        "family": "protenix-20250630-fold-msa",
+        "boundary": "current_job_request_rebuilt_and_original_worker_evidence"
+      },
+      {
+        "family": "protenix-20250630-macrocycle-cofold-eval",
+        "boundary": "current_worker_or_model_input"
+      },
+      {
+        "family": "protenix-macrocycle-cofold-eval",
+        "boundary": "current_worker_or_model_input"
+      },
+      {
+        "family": "protenix-v2-fold",
+        "boundary": "current_worker_or_model_input"
+      },
+      {
+        "family": "protenix-v2-fold-msa",
+        "boundary": "current_worker_or_model_input"
+      },
+      {
+        "family": "rfd4-binder-design",
+        "boundary": "current_worker_or_model_input"
+      },
+      {
+        "family": "rfd4-macrocycle-design",
+        "boundary": "current_job_request_rebuilt_and_original_worker_evidence"
+      },
+      {
+        "family": "rfpeptides-macrocycle-design",
+        "boundary": "current_job_request_rebuilt_and_original_worker_evidence"
+      },
+      {
+        "family": "rosetta-interface-filter",
+        "boundary": "current_worker_or_model_input"
+      },
+      {
+        "family": "rosetta-macrocycle-bridge",
+        "boundary": "current_job_request_rebuilt_and_original_worker_evidence"
+      },
+      {
+        "family": "sa-mpnn-stability",
+        "boundary": "current_job_request_rebuilt_and_original_worker_evidence"
+      },
+      {
+        "family": "thermompnn-stability",
+        "boundary": "current_job_request_rebuilt_and_original_worker_evidence"
+      },
+      {
+        "family": "trehalase-assay-materials",
+        "boundary": "current_job_request_rebuilt_and_original_worker_evidence"
+      },
+      {
+        "family": "trehalase-parent-prepare",
+        "boundary": "current_job_request_rebuilt_and_original_worker_evidence"
+      },
+      {
+        "family": "trehalase-variant-proposal",
+        "boundary": "current_job_request_rebuilt_and_original_worker_evidence"
+      }
+    ],
+    "identical_native_argv": 44,
+    "rechecked_historical_argv": 45,
+    "remaining_argv_difference": "Four checkout paths differed in one command. Each path resolves to the same file SHA-256.",
+    "frozen_validator": "jsonschema.Draft202012Validator"
+  },
+  "step_c": {
+    "exported_scope_rows": 40,
+    "matched_human_scope_rows": 40,
+    "scope_results": {
+      "ELIGIBLE": 28,
+      "INELIGIBLE_UNASSESSED": 12
+    },
+    "by_scope": {
+      "old_closure_check_applied_to_linear_target": 2,
+      "geometry_use_does_not_require_original_connection_table": 38
+    },
+    "old_and_new_receipts_by_sha": 18,
+    "source_database_sha256": "d8fe78b17686b9f4198b4900baee4efa099739f5f1736a3bdb0f99e73ed4a5f8",
+    "export_hashes": {
+      "result.json": "ba96c30f2b0d3c9c36a88a7612508b167b7c9ee9018acf6f9cd9538d64ceb888",
+      "REPORT.md": "8c2c85c526fad972d5b1ca7c0a66480801cbf0ff61f149ab127ef9e74f675a15"
+    },
+    "adopted_attachment": {
+      "ref": "gxa_01m9207j63xq6pd7et",
+      "sha256": "68bd4c8628757d9f0c3f9386d1dce98d195170f1dac27425af8b38c654ff2b60",
+      "job_count": 18,
+      "original_measurements_recovered": 5,
+      "actual_changed_object": 1,
+      "af2_argument_provenance_separated": 6
+    },
+    "unchanged_atoms_in_native_transform_control": 1059,
+    "jobs": [
+      {
+        "ordinal": 1,
+        "job_id": "gxj_01m91n7157shq9d6xe",
+        "capability": "macrocycle-target-prep@5",
+        "handling": "PREPARATION_OR_GENERATION"
+      },
+      {
+        "ordinal": 2,
+        "job_id": "gxj_01m91nex4w7ez1qgb8",
+        "capability": "rfd4-macrocycle-design@1",
+        "handling": "PREPARATION_OR_GENERATION"
+      },
+      {
+        "ordinal": 3,
+        "job_id": "gxj_01m91nmqzj7497ntxe",
+        "capability": "rfd4-macrocycle-design@1",
+        "handling": "PREPARATION_OR_GENERATION"
+      },
+      {
+        "ordinal": 4,
+        "job_id": "gxj_01m91nmrd3sgc4x7kt",
+        "capability": "macrocycle-boltzgen-generate@4",
+        "handling": "PREPARATION_OR_GENERATION"
+      },
+      {
+        "ordinal": 5,
+        "job_id": "gxj_01m91nr991j9bk34xd",
+        "capability": "macrocycle-boltzgen-generate@4",
+        "handling": "PREPARATION_OR_GENERATION"
+      },
+      {
+        "ordinal": 6,
+        "job_id": "gxj_01m91nyn198g38t76v",
+        "capability": "macrocycle-boltz2-cofold-eval@5",
+        "handling": "ACTUAL_OBJECT_CHANGED"
+      },
+      {
+        "ordinal": 7,
+        "job_id": "gxj_01m91p27fvn65h056x",
+        "capability": "af2-macrocycle-cofold-eval@1",
+        "handling": "IDENTITY_MATCH_DIRECT_READING_PRESENT"
+      },
+      {
+        "ordinal": 8,
+        "job_id": "gxj_01m91pj1b8ck1ts227",
+        "capability": "macrocycle-boltz2-cofold-eval@5",
+        "handling": "IDENTITY_MATCH_HISTORICAL_COMPARISON_MISSING"
+      },
+      {
+        "ordinal": 9,
+        "job_id": "gxj_01m91ppr9k6e96m48q",
+        "capability": "af2-macrocycle-cofold-eval@1",
+        "handling": "IDENTITY_MATCH_DIRECT_READING_PRESENT"
+      },
+      {
+        "ordinal": 10,
+        "job_id": "gxj_01m91q72cqhwecfgg6",
+        "capability": "af2-macrocycle-cofold-eval@1",
+        "handling": "IDENTITY_MATCH_DIRECT_READING_PRESENT"
+      },
+      {
+        "ordinal": 11,
+        "job_id": "gxj_01m91q8gh5sv203q1x",
+        "capability": "macrocycle-boltz2-cofold-eval@5",
+        "handling": "IDENTITY_MATCH_HISTORICAL_COMPARISON_MISSING"
+      },
+      {
+        "ordinal": 12,
+        "job_id": "gxj_01m91q9qep8pzps938",
+        "capability": "af2-macrocycle-cofold-eval@1",
+        "handling": "IDENTITY_MATCH_DIRECT_READING_PRESENT"
+      },
+      {
+        "ordinal": 13,
+        "job_id": "gxj_01m91qeq8bghxxxmah",
+        "capability": "af2-macrocycle-cofold-eval@1",
+        "handling": "IDENTITY_MATCH_DIRECT_READING_PRESENT"
+      },
+      {
+        "ordinal": 14,
+        "job_id": "gxj_01m91qg45wyfe1bd4w",
+        "capability": "macrocycle-boltz2-cofold-eval@5",
+        "handling": "IDENTITY_MATCH_HISTORICAL_COMPARISON_MISSING"
+      },
+      {
+        "ordinal": 15,
+        "job_id": "gxj_01m91qh9xmeanvtrcv",
+        "capability": "macrocycle-boltz2-cofold-eval@5",
+        "handling": "IDENTITY_MATCH_HISTORICAL_COMPARISON_MISSING"
+      },
+      {
+        "ordinal": 16,
+        "job_id": "gxj_01m91qqw3avpk3n5pp",
+        "capability": "macrocycle-boltz2-cofold-eval@5",
+        "handling": "IDENTITY_MATCH_DIRECT_READING_PRESENT"
+      },
+      {
+        "ordinal": 17,
+        "job_id": "gxj_01m91qv1v1tph5kfbe",
+        "capability": "af2-macrocycle-cofold-eval@1",
+        "handling": "IDENTITY_MATCH_DIRECT_READING_PRESENT"
+      },
+      {
+        "ordinal": 18,
+        "job_id": "gxj_01m91r6kpv6nzpjrwh",
+        "capability": "macrocycle-boltz2-cofold-eval@5",
+        "handling": "IDENTITY_MATCH_HISTORICAL_COMPARISON_MISSING"
+      }
+    ]
+  },
+  "regression_modules": 38,
+  "passing_regressions": 196,
+  "separate_preexisting_failure": {
+    "test": "tests.test_catalog_cjk_discovery",
+    "same_failed_subtests": true
+  },
+  "scope": "Historical AF2 call arguments are deterministic reconstructions, not archived tensors. Request-boundary tests do not certify external platform deployment or new online autonomous model behavior."
+}

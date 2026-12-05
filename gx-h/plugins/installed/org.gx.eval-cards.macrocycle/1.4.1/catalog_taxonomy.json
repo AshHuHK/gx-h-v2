@@ -1,0 +1,29 @@
+{
+  "schema": "gx.plugin_catalog_taxonomy/1",
+  "methods": {
+    "eval-macrocycle-interface-developability@4": {
+      "views": [],
+      "taxonomy_paths": [],
+      "object_tags": [],
+      "acts_on": {
+        "evaluated_entity": "cyclic_peptide_complex",
+        "fixed_receptor": true,
+        "provides_non_folding_dimensions": [
+          "pyrosetta_cyclic_ddg",
+          "dsasa",
+          "sc",
+          "binder_sap",
+          "buns",
+          "spps_bro5"
+        ]
+      },
+      "eval_card": {
+        "independent_dimension": "interface_physics_and_spps_developability",
+        "cannot_override_pose_rmsd_failure": true,
+        "advisory_rule": "EC4 supplies independent PyRosetta cyclic-aware interface physics and SPPS/bRo5 developability orthogonal to folding models; passing EC4 NEVER overrides an unmet cross-model pose RMSD gate (e.g. 2.097 A > 2.0 A)."
+      },
+      "independent_dimension": "interface_physics_and_spps_developability",
+      "cannot_override_pose_rmsd_failure": true
+    }
+  }
+}

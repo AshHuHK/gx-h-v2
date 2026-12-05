@@ -1,0 +1,73 @@
+{
+  "schema": "gx.plugin_catalog_taxonomy/1",
+  "methods": {
+    "ligandmpnn-enzyme-design@2": {
+      "views": [
+        "model"
+      ],
+      "resource_form": "model",
+      "implementation_mode": "deep_learning_model",
+      "step_purposes": [
+        "ligand_aware_sequence_design"
+      ],
+      "taxonomy_paths": [
+        {
+          "domain": "biocatalysis_and_enzyme_engineering",
+          "domain_zh": "生物催化与酶工程",
+          "activity": "de_novo_enzyme_design",
+          "activity_zh": "从头酶支架设计",
+          "task": "ligand_and_metal_aware_inverse_folding",
+          "task_zh": "带底物与金属辅因子感知的逆折叠序列设计"
+        },
+        {
+          "domain": "biocatalysis_and_enzyme_engineering",
+          "domain_zh": "生物催化与酶工程",
+          "activity": "rational_enzyme_engineering",
+          "activity_zh": "天然酶理性改造",
+          "task": "second_shell_pocket_sequence_design",
+          "task_zh": "催化位点锁定的第二层口袋序列设计"
+        }
+      ],
+      "object_tags": [
+        "enzyme",
+        "酶",
+        "ligand",
+        "metal_cofactor",
+        "de_novo_enzyme",
+        "inverse_folding"
+      ],
+      "acts_on": {
+        "designed_entity": "enzyme_sequence",
+        "evaluated_entity": "holo_enzyme_backbone"
+      },
+      "produces": {
+        "entity_type": "enzyme_designed_sequences"
+      },
+      "extra_aliases": [
+        "带配体序列设计",
+        "帶配體序列設計",
+        "配体感知逆折叠",
+        "配體感知逆折疊",
+        "从头酶设计",
+        "從頭酶設計",
+        "從頭造酶",
+        "ligand-aware sequence design",
+        "de novo enzyme design"
+      ],
+      "extra_tags": [
+        "ligandmpnn",
+        "ligand_aware_sequence_design",
+        "de_novo_enzyme",
+        "metal_cofactor",
+        "catalytic_conservation"
+      ],
+      "extra_tags_zh": [
+        "带配体序列设计",
+        "从头酶设计",
+        "从头造酶",
+        "金属辅因子感知",
+        "催化位点守恒"
+      ]
+    }
+  }
+}

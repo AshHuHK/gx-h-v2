@@ -1,0 +1,25 @@
+{
+  "id": "org.gx.seq-ligandmpnn",
+  "version": "1.0.1",
+  "api_version": "1.0",
+  "kind": "bundle",
+  "entrypoint": "plugin:register",
+  "gx_compat": ">=3.0,<4.0",
+  "dependencies": [
+    {
+      "id": "org.gx.enzyme-panel",
+      "version": "1.0.0"
+    }
+  ],
+  "labels": {
+    "gx_capability_collections": "enzyme_stability,enzyme_activity",
+    "gx_catalog_aliases": "LigandMPNN,ligand-aware MPNN,enzyme inverse folding,带配体序列设计,配体感知逆折叠,金属辅因子序列设计,从头酶序列设计",
+    "gx_capability_tags": "ligandmpnn,enzyme_design,de_novo_enzyme,inverse_folding,ligand_context,metal_cofactor,catalytic_conservation",
+    "gx_capability_tags_zh": "带配体序列设计,配体感知逆折叠,金属辅因子感知,催化位点守恒,从头造酶,第二层口袋设计"
+  },
+  "extensions": [
+    {"id": "ligandmpnn-enzyme-design", "contract": "capability", "version": "2.0"},
+    {"id": "ligandmpnn-enzyme-design-binding", "contract": "goal_method", "version": "2.0"}
+  ],
+  "description": "True ligand- and metal-cofactor-aware inverse folding (LigandMPNN v_32_020_25) for natural enzyme pocket redesign and de novo catalytic scaffold sequence design: preserves full substrate/cofactor/metal HETATM atomic context, automatically locks catalytic residues from catalytic-motif.json or TargetSpec, supports optional second-shell redesign cutoff, and enforces exit-side 0-mutation catalytic conservation audit."
+}

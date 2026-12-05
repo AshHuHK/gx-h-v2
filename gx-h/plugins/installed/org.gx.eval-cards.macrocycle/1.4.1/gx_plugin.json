@@ -1,0 +1,29 @@
+{
+  "id": "org.gx.eval-cards.macrocycle",
+  "version": "1.4.1",
+  "api_version": "1.0",
+  "kind": "bundle",
+  "entrypoint": "plugin:register",
+  "gx_compat": ">=3.0,<4.0",
+  "dependencies": [],
+  "labels": {
+    "gx_capability_collections": "macrocycle_design,protein_design",
+    "gx_catalog_aliases": "Macrocycle Eval Cards v2,大环肽评测卡v2,蛋白设计评测卡v2,eval-macrocycle,eval-protein-binder",
+    "gx_capability_tags": "eval_card,macrocycle_evaluation,macrocycle_design,protein_design,orthogonal_consensus,interface_physics,developability,spps,bro5,anti_circular_validation",
+    "gx_capability_tags_zh": "评测卡,环肽评测标准,大环肽评测,蛋白结合剂评测,正交共识裁决,界面物理打分,可开发性评估",
+    "gx_science_io": "gx.candidate_cohort/4 + predicted complex .cif pair + gx.target_spec/2 + gx.evaluation_criteria/2 -> gx.eval_card_consensus/2 | gx.eval_card_developability/2 | gx.eval_card_verdict/2"
+  },
+  "extensions": [
+    {
+      "id": "eval-macrocycle-interface-developability",
+      "contract": "capability",
+      "version": "4.0"
+    },
+    {
+      "id": "eval-macrocycle-interface-developability-binding",
+      "contract": "goal_method",
+      "version": "4.0"
+    }
+  ],
+  "description": "Interface developability assessment using the original coordinates, including deposited zero-occupancy backbone atoms."
+}

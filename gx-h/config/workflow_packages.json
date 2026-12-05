@@ -149,6 +149,10 @@
       "sha256": "7f58c3cb5bbd572a7d0072098136f3ae5d57b1d4aab88aec69c893f7cc202dde"
     },
     {
+      "path": "org.gx.macrocycle-closure/1.0.1",
+      "sha256": "b8d8df4d20703a278ef1313240bd2e5fe5706f89fdcb5c709e9f73ff7706d692"
+    },
+    {
       "path": "org.gx.macrocycle-closure/1.0.0",
       "sha256": "b2fe7bd4ed4ee43e335faeb3d070b66a710a5b5e419b687167bf1c07488a56a5"
     },
@@ -353,6 +357,10 @@
       "sha256": "20954c387377bf6c15f75308f97720fe884ac40d5d351374fba87b87bb898b87"
     },
     {
+      "path": "org.gx.macrocycle-cofold-eval/1.3.1",
+      "sha256": "863e3dcba1ff76b23c5757528969f283ce3f312cf94654fd869c844cfabf3b29"
+    },
+    {
       "path": "org.gx.macrocycle-cofold-eval/1.3.0",
       "sha256": "536cdbe26389cd5f4364c27d13c7f172f4ec2362481c86fc6ee7295d22996085"
     },
@@ -417,6 +425,10 @@
       "sha256": "a8688e7e4bc068d1fc3ec2180334223f7333e55636db98f81b639c56fca9a07a"
     },
     {
+      "path": "org.gx.model-af2-macrocycle/1.0.1",
+      "sha256": "47ebcc539b5b184e100be690e0ebc31c99e9bda1070acc44d83c7b683a8f3650"
+    },
+    {
       "path": "org.gx.model-af2-macrocycle/1.0.0",
       "sha256": "dc09dcec864a6c592f83f564fd556eed48586475d89b9850ff65286ba84214c8"
     },
@@ -431,6 +443,10 @@
     {
       "path": "org.gx.model-protenix/1.2.1",
       "sha256": "f67fa49a90574c3d6fcbad9e2b969c81a4c57f08faba1bb774a68dd05ea590dc"
+    },
+    {
+      "path": "org.gx.model-protenix/1.3.2",
+      "sha256": "a0678adb65a1252cf55d1f5f73df9332e2b7365fa70119dca69d8c65d7ea3447"
     },
     {
       "path": "org.gx.model-protenix/1.3.1",
@@ -469,6 +485,10 @@
       "sha256": "9bc1efff2e933fc4f6b010caff9a7a613b6f6fd81617edcd2d2fcb32c9553b64"
     },
     {
+      "path": "org.gx.biophys-filter/1.3.1",
+      "sha256": "70aee5ab9c433c4c97d62ac83db7d240493cd6fe92202cb08075dfaf9fa91c92"
+    },
+    {
       "path": "org.gx.biophys-filter/1.3.0",
       "sha256": "92817160a86d79144aa1408e82be9e188c01e056b56e0a847a5279b755037f7e"
     },
@@ -481,8 +501,16 @@
       "sha256": "745c9a4c92befb011c6bc7c913de91b52705de7c9109c3d9bd97cba5b2ee4a03"
     },
     {
+      "path": "org.gx.eval-cards.macrocycle/1.4.1",
+      "sha256": "f55819c05aa49393e3ccb5c56bd988fafa24d15714f195ffbb7889b74db7a871"
+    },
+    {
       "path": "org.gx.eval-cards.macrocycle/1.2.0",
       "sha256": "2350321e279eb9c99f29f5a8146c8dfb803321f14109dd19525b7d23ec78a23a"
+    },
+    {
+      "path": "org.gx.eval-cards.macrocycle/1.4.0",
+      "sha256": "6ce43908877e029a98d4aea0bc0c5ef49bf3c6b45423cda7c7dbc55274f4dc40"
     },
     {
       "path": "org.gx.eval-cards.macrocycle/1.3.0",
@@ -533,8 +561,16 @@
       "sha256": "4d23ac7c79032475747cdcdc8f3029f53f4bbda616a9307214874947ae066697"
     },
     {
+      "path": "org.gx.seq-ligandmpnn/1.0.1",
+      "sha256": "1886534f8b06d604f34393a84d5807a2a9f5ae99e396384fb516b2a43ea79257"
+    },
+    {
       "path": "org.gx.seq-ligandmpnn/1.0.0",
       "sha256": "c0cb72efe0df73f26c38c7f95c05005c4102fd32998c27d9a1c08138a28720ab"
+    },
+    {
+      "path": "org.gx.eval-enzyme-holo/1.0.1",
+      "sha256": "00f798f370f347e29d5170663548936c0d739831f89e799c7e45ea41b682ba1a"
     },
     {
       "path": "org.gx.eval-enzyme-holo/1.0.0",
@@ -793,11 +829,17 @@
       "org.gx.macrocycle-cofold-eval@1.1.0": [
         "macrocycle-boltz2-cofold-eval@2"
       ],
+      "org.gx.macrocycle-closure@1.0.1": [
+        "macrocycle-closure-check@2"
+      ],
       "org.gx.macrocycle-closure@1.0.0": [
         "macrocycle-closure-check@1"
       ],
       "org.gx.biophys-filter@1.2.0": [
         "rosetta-interface-filter@2"
+      ],
+      "org.gx.macrocycle-cofold-eval@1.3.1": [
+        "macrocycle-boltz2-cofold-eval@6"
       ],
       "org.gx.macrocycle-cofold-eval@1.3.0": [
         "macrocycle-boltz2-cofold-eval@5"
@@ -809,8 +851,14 @@
       "org.gx.model-protenix@1.3.0": [
         "protenix-20250630-macrocycle-cofold-eval@1"
       ],
+      "org.gx.model-af2-macrocycle@1.0.1": [
+        "af2-macrocycle-cofold-eval@2"
+      ],
       "org.gx.model-af2-macrocycle@1.0.0": [
         "af2-macrocycle-cofold-eval@1"
+      ],
+      "org.gx.model-protenix@1.3.2": [
+        "protenix-20250630-macrocycle-cofold-eval@3"
       ],
       "org.gx.model-protenix@1.3.1": [
         "protenix-20250630-macrocycle-cofold-eval@2"
@@ -823,6 +871,9 @@
       ],
       "org.gx.macrocycle-stage1-filter@1.4.0": [
         "macrocycle-stage1-filter@6"
+      ],
+      "org.gx.eval-cards.macrocycle@1.4.0": [
+        "eval-macrocycle-profile-freeze@2"
       ],
       "org.gx.eval-cards.macrocycle@1.0.0": [
         "eval-macrocycle-profile-freeze@1",
@@ -837,11 +888,17 @@
       "org.gx.seq-mpnn@1.2.0": [
         "mpnn-sequence-design@3"
       ],
+      "org.gx.biophys-filter@1.3.1": [
+        "rosetta-interface-filter@4"
+      ],
       "org.gx.biophys-filter@1.3.0": [
         "rosetta-interface-filter@3"
       ],
       "org.gx.macrocycle-stage1-filter@1.5.0": [
         "macrocycle-stage1-filter@7"
+      ],
+      "org.gx.eval-cards.macrocycle@1.4.1": [
+        "eval-macrocycle-interface-developability@4"
       ],
       "org.gx.eval-cards.macrocycle@1.2.0": [
         "eval-macrocycle-orthogonal-consensus@3",
@@ -918,6 +975,9 @@
       "org.gx.archival-fold-calibration@1.1.0": [
         "archived-fold-calibration@2"
       ],
+      "org.gx.model-af2-macrocycle@1.0.1": [
+        "af2-macrocycle-cofold-eval@2"
+      ],
       "org.gx.model-af2-macrocycle@1.0.0": [
         "af2-macrocycle-cofold-eval@1"
       ],
@@ -926,6 +986,9 @@
       ],
       "org.gx.model-protenix@1.2.1": [
         "protenix-20250630-fold-msa@2"
+      ],
+      "org.gx.model-protenix@1.3.2": [
+        "protenix-20250630-macrocycle-cofold-eval@3"
       ],
       "org.gx.model-protenix@1.3.1": [
         "protenix-20250630-macrocycle-cofold-eval@2"
@@ -953,8 +1016,14 @@
         "enzyme-thermompnn@1",
         "enzyme-mpnn-epistasis@1"
       ],
+      "org.gx.seq-ligandmpnn@1.0.1": [
+        "ligandmpnn-enzyme-design@2"
+      ],
       "org.gx.seq-ligandmpnn@1.0.0": [
         "ligandmpnn-enzyme-design@1"
+      ],
+      "org.gx.eval-enzyme-holo@1.0.1": [
+        "eval-enzyme-holo@2"
       ],
       "org.gx.eval-enzyme-holo@1.0.0": [
         "eval-enzyme-holo@1"
@@ -989,8 +1058,14 @@
         "enzyme-dltkcat@1",
         "enzyme-epistasis-review@1"
       ],
+      "org.gx.seq-ligandmpnn@1.0.1": [
+        "ligandmpnn-enzyme-design@2"
+      ],
       "org.gx.seq-ligandmpnn@1.0.0": [
         "ligandmpnn-enzyme-design@1"
+      ],
+      "org.gx.eval-enzyme-holo@1.0.1": [
+        "eval-enzyme-holo@2"
       ],
       "org.gx.eval-enzyme-holo@1.0.0": [
         "eval-enzyme-holo@1"
@@ -1074,6 +1149,9 @@
         "colabdesign-protein-design@2",
         "colabdesign-macrocycle-design@1"
       ],
+      "org.gx.eval-cards.macrocycle@1.4.0": [
+        "eval-macrocycle-profile-freeze@2"
+      ],
       "org.gx.eval-cards.macrocycle@1.0.0": [
         "eval-macrocycle-profile-freeze@1",
         "eval-protein-binder-standard@1"
@@ -1083,6 +1161,9 @@
       ],
       "org.gx.seq-mpnn@1.2.0": [
         "mpnn-sequence-design@3"
+      ],
+      "org.gx.biophys-filter@1.3.1": [
+        "rosetta-interface-filter@4"
       ],
       "org.gx.biophys-filter@1.3.0": [
         "rosetta-interface-filter@3"

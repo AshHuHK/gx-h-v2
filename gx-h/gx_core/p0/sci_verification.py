@@ -30,7 +30,7 @@ from typing import Any, Collection, Mapping, Sequence
 import zlib
 
 import gx_struct_math as sm
-from gx_struct_math.parser import _extract_cif_loops
+from gx_struct_math.parser import _extract_cif_loops, _parse_int
 
 from .. import config
 from ..artifacts import ArtifactService
@@ -263,31 +263,50 @@ def _safe_load_json_file(path: Path) -> dict[str, Any] | None:
         return None
 
 
-def _deposited_chain_pairs(coordinates: Path | bytes) -> dict[str, set[str]]:
-    # ParsedStructure supports fallback names for single-ID historical callers. For an
-    # explicit pair, use the deposited columns themselves so a missing ID is never synthesized.
+def _closure_atoms(closure):
+    """Identify the two named atoms exactly as the closure receipt reports them."""
+    ends, names = closure.get("endpoints"), closure.get("atoms")
+    if (not isinstance(closure.get("source_chain"), str)
+            or not isinstance(ends, list) or len(ends) != 2 or not isinstance(names, list) or len(names) != 2
+            or not all(isinstance(e, list) and len(e) == 2 and isinstance(e[0], str)
+                       and isinstance(e[1], int) for e in ends) or not all(isinstance(n, str) for n in names)):
+        return ()
+    return tuple((closure["source_chain"], comp.upper(), seq, name) for (comp, seq), name in zip(ends, names))
+
+
+def _deposited_chain_pairs(coordinates: Path | bytes, named_atoms=()):
+    # The ordinary parser provides historical fallback names for absent columns. Dual
+    # declarations require the literal identifiers on the original atoms of the measured model.
     raw = coordinates.read_bytes() if isinstance(coordinates, Path) else coordinates
     if raw.startswith(b"\x1f\x8b"):
         try:
             raw = gzip.decompress(raw)
         except (EOFError, OSError, zlib.error):
-            return {}
+            return {}, {}, {}
     fields, rows = _extract_cif_loops(raw.decode("utf-8", errors="replace")).get("_atom_site", ([], []))
-    author, label = "_atom_site.auth_asym_id", "_atom_site.label_asym_id"
-    deposited: dict[str, set[str]] = {}
-    if author in fields and label in fields:
-        ai, li = fields.index(author), fields.index(label)
-        models = fields.index("_atom_site.pdbx_PDB_model_num") if "_atom_site.pdbx_PDB_model_num" in fields else None
-        first_model = None
-        for row in rows:
-            model = row[models] if models is not None else "1"
-            if model in (".", "?"):
-                model = "1"
-            if first_model is None:
-                first_model = model
-            if model == first_model:
-                deposited.setdefault(row[li], set()).add(row[ai])
-    return deposited
+    if not {"_atom_site.auth_asym_id", "_atom_site.label_asym_id"}.issubset(fields):
+        return {}, {}, {}
+    fields = [name.removeprefix("_atom_site.") for name in fields]
+    first_model = None
+    by_label, polymer_labels, measured_labels = {}, {}, {}
+    for row in rows:
+        site = {name: value for name, value in zip(fields, row) if value not in (".", "?")}
+        model = site.get("pdbx_PDB_model_num", "1")
+        if first_model is None:
+            first_model = model
+        if model != first_model:
+            continue
+        author, label = site.get("auth_asym_id"), site.get("label_asym_id")
+        by_label.setdefault(label, set()).add(author)
+        # label_seq_id identifies polymer rows including modified HETATM residues.
+        if site.get("label_seq_id"):
+            polymer_labels.setdefault(author, set()).add(label)
+        atom = (author, (site.get("label_comp_id") or site.get("auth_comp_id") or "").upper(),
+                _parse_int(site.get("auth_seq_id") or site.get("label_seq_id")),
+                site.get("label_atom_id") or site.get("auth_atom_id"))
+        if atom in named_atoms:
+            measured_labels.setdefault(atom, set()).add(label)
+    return by_label, polymer_labels, measured_labels
 
 
 def _unassessed_closure_readings(spec, cohort, coordinates, structure_sha):
@@ -309,17 +328,28 @@ def _unassessed_closure_readings(spec, cohort, coordinates, structure_sha):
                   and isinstance(c.get("structure"), Mapping) and c["structure"].get("sha256") == structure_sha]
     if not candidates:
         return {}
-    deposited = _deposited_chain_pairs(coordinates)
-    issues = [e for e in paired if e["chain"] in ("", ".", "?") or e["label_asym_id"] in ("", ".", "?")
-              or deposited.get(e["label_asym_id"]) != {e["chain"]}]
+    candidate_atoms = {i: _closure_atoms(c["closure"]) for i, c in candidates}
+    named_atoms = {a for keys in candidate_atoms.values() for a in keys}
+    deposited, polymer_labels, measured_labels = _deposited_chain_pairs(coordinates, named_atoms)
     pointers = {}
     for i, cand in candidates:
         source = cand["closure"].get("source_chain")
-        affected = [e for e in issues if role == "target" or len(subjects) == 1 or source in (e["chain"], e["label_asym_id"])]
+        affected = []
+        for entity in paired:
+            author, label = entity["chain"], entity["label_asym_id"]
+            if role != "target" and len(subjects) > 1 and source not in (author, label):
+                continue
+            matches = deposited.get(label) == {author}
+            if source == author and candidate_atoms[i]:
+                matches = matches and all(measured_labels.get(atom) == {label} for atom in candidate_atoms[i])
+            elif role == "target" and author in polymer_labels:
+                matches = matches and label in polymer_labels[author]
+            if not matches:
+                affected.append(entity)
         if not affected:
             continue
         pairs = ", ".join(f"chain={e['chain']}, label_asym_id={e['label_asym_id']}" for e in affected)
-        reason = f"No unique deposited chain for {pairs} in sealed structure {structure_sha}."
+        reason = f"The declared {pairs} does not uniquely identify the measured closure in sealed structure {structure_sha}."
         prefix = f"/candidates/{i}"
         pointers[prefix + "/closure/measured"] = reason
         for j, score in enumerate(cand.get("scores") or ()):

@@ -18,8 +18,8 @@ from tests.test_wave2_brain_autonomy import _open_wave25_study
 class HostClosureChainIdentity(unittest.TestCase):
     capability = "macrocycle-closure-check@4"
 
-    def measure(self, work, author, label):
-        structure = FIXTURES / "6ben/6BEN.cif"
+    def measure(self, work, author, label, *, structure=None, assessed=None):
+        structure = structure or FIXTURES / "6ben/6BEN.cif"
         sha = hashlib.sha256(structure.read_bytes()).hexdigest()
         spec = {"schema": "gx.target_spec/1", "target_id": "chain-control",
                 "entities": [{"role": "target", "chain": author, "label_asym_id": label}],
@@ -69,7 +69,7 @@ class HostClosureChainIdentity(unittest.TestCase):
         self.assertEqual(result["goal_status"], "CLOSED")
         used = {r["metric_id"] for r in result["formal_readings"]}
         self.assertIn("controls_passed", used)
-        self.assertEqual("closed_candidates" in used, author == label)
+        self.assertEqual("closed_candidates" in used, author == label if assessed is None else assessed)
         row, = (r for r in result["evidence_table"]["rows"] if r["metric_id"] == "closure_distance_angstrom")
         self.assertEqual(row["source_artifact_ref"], output["artifact_ref"])
         measures = {m["metric_id"]: m for m in v621_metrics.from_output(study.conn, study.run_id, output["artifact_ref"])}
@@ -107,12 +107,30 @@ class HostClosureChainIdentity(unittest.TestCase):
         self.assertIn("UNASSESSED", rendered)
         self.assertEqual(count["schema"], v621_metrics.MISSING)
 
+    def test_solvent_on_same_author_chain_cannot_identify_the_measured_peptide(self):
+        work = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        structure = work / "peptide-and-water.cif"
+        source = (FIXTURES / "6ben/6BEN.cif").read_text()
+        start = source.index("HETATM 1    N N    . DAR")
+        water = "HETATM 99001 O O . HOH Z 2 . ? 10.0 20.0 30.0 1.00 0.00 ? 401 HOH A O 1\n"
+        structure.write_text(source[:start] + water + source[start:])
+        raw, _, row, rendered, count = self.measure(work, "A", "Z", structure=structure, assessed=False)
+        self.assertEqual((raw["source_chain"], raw["measured"], raw["closed"]), ("A", 1.3351, True))
+        self.assertEqual((row["value"], row["status"]), (None, "UNASSESSED"))
+        self.assertIn("UNASSESSED", rendered)
+        self.assertEqual(count["schema"], v621_metrics.MISSING)
+        raw, _, row, rendered, count = self.measure(work, "A", "A", structure=structure, assessed=True)
+        self.assertEqual(raw["endpoints"], [["GLN", 8], ["DAR", 1]])
+        self.assertEqual((row["value"], row["status"]), (1.3351, "OBSERVED_NO_THRESHOLD"))
+        self.assertIn("1.3351 angstrom", rendered)
+        self.assertEqual(count["value"], 1)
+
     def test_deposited_identifiers_are_scoped_to_the_model_and_namespace(self):
         # Model two has A/A; the measured first model pairs author A with label X instead.
         cif = (b"data_pair\nloop_\n_atom_site.auth_asym_id\n_atom_site.label_asym_id\n"
                b"_atom_site.pdbx_PDB_model_num\nA X 1\nB A 1\nA A 2\n")
         expected = {"X": {"A"}, "A": {"B"}}
-        self.assertEqual(sci_verification._deposited_chain_pairs(cif), expected)
-        self.assertEqual(sci_verification._deposited_chain_pairs(gzip.compress(cif)), expected)
+        self.assertEqual(sci_verification._deposited_chain_pairs(cif)[0], expected)
+        self.assertEqual(sci_verification._deposited_chain_pairs(gzip.compress(cif))[0], expected)
         no_label = b"data_missing\nloop_\n_atom_site.auth_asym_id\nA\n"
-        self.assertEqual(sci_verification._deposited_chain_pairs(no_label), {})
+        self.assertEqual(sci_verification._deposited_chain_pairs(no_label), ({}, {}, {}))

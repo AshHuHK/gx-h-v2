@@ -783,14 +783,6 @@ def _criterion(text, prediction, metrics, methods=(), *, used=None):
         "{{criterion}}", f"{prediction['observable']} {symbol} {cutoff}")
 
 
-# The object of the count is the whole cited source, independent of a measured outcome.
-SOURCE_RECORD_COUNT = re.compile(
-    r"(?:\b(?:input|source|file|table|dataset)\s+(?:contains?|contained|has|had|with|consists? of)\s+(?:a total of\s+)?"
-    r"(?P<en>[0-9]+)\s+(?:records?|rows?|entries)\b|"
-    r"(?:输入|原件|附件|文件|来源|数据集|表格|数据表)(?:中)?\s*(?:包含|含有|含|共有|共计|有|共)\s*"
-    r"(?P<zh>[0-9]+)\s*(?:条记录|条数据|行记录|行数据|行))", re.I)
-
-
 def _source_record_count(assets, run_id, ref):
     meta = assets.describe(ref)
     if meta["run_id"] != run_id:
@@ -818,21 +810,11 @@ def _source_record_count(assets, run_id, ref):
         return None
 
 
-def _source_record_spans(conn, run_id, refs, text, cache):
-    matches = list(SOURCE_RECORD_COUNT.finditer(text))
-    if not matches:
-        return []
+def source_record_counts(conn, run_id, refs):
+    """Count records in each authorized original, independently of the author's narrative."""
     assets = ArtifactService(conn)
-    counts = set()
-    for ref in refs:
-        if ref not in cache:
-            cache[ref] = _source_record_count(assets, run_id, ref)
-        if cache[ref] is not None:
-            counts.add(cache[ref])
-    if len(counts) != 1:
-        return []
-    count = str(counts.pop())
-    return [match.span(match.lastgroup) for match in matches if (match[match.lastgroup].lstrip("0") or "0") == count]
+    return {ref: count for ref in sorted(set(refs))
+            if (count := _source_record_count(assets, run_id, ref)) is not None}
 
 
 def render_fields(conn, run_id, evidence_refs, text_fields, *, allowed_context=None, prediction=None, used=None,
@@ -842,8 +824,6 @@ def render_fields(conn, run_id, evidence_refs, text_fields, *, allowed_context=N
     methods = _method_identifiers(conn, run_id) if any("@" in field for field in text_fields.values()) else ()
     # Whole phrases can be independently established by the claim owner's source and scope checks.
     trusted = allowed_context or {}
-    structural = structure_notes and _build_structural_context(conn, run_id, evidence_refs)
-    record_counts = {}
     result = {}
     for key, value in text_fields.items():
         if key in trusted and trusted[key] == value:
@@ -855,14 +835,12 @@ def render_fields(conn, run_id, evidence_refs, text_fields, *, allowed_context=N
             if "{{criterion}}" in value:
                 raise SchemaInvalid("A criterion citation requires a prospective structured prediction")
             background = key in ("rationale", "limitations") or (key == "statement" and qualitative_statement)
-            if structural and background:
+            if structure_notes and background:
                 # Background stays in the existing qualitative lane. Explicit metric assertions
                 # still resolve their own source, value, unit and scope.
                 result[key] = _substitute_tags(value, metrics, TAG.sub("", value), used=used)
             else:
-                spans = (_source_record_spans(conn, run_id, evidence_refs, value, record_counts)
-                         if structure_notes and background else ())
-                result[key] = _render(value, metrics, methods, used=used, protected=spans)
+                result[key] = _render(value, metrics, methods, used=used)
     return result, metrics
 
 
@@ -897,7 +875,6 @@ def _report_source_spans(conn, rid, bundle, metrics, *, live, received):
     """Recognize delivered row citations, verified method coordinates and actual JSON paths."""
     allowed = None
     documents = {}
-    record_counts = {}
 
     # Only this finding's authorized references may supply its publication metadata.
     from . import harness_policy
@@ -935,7 +912,6 @@ def _report_source_spans(conn, rid, bundle, metrics, *, live, received):
                                     "row on the cited source", details={"pointer": pointer,
                                     "category": "module_report_structure"})
         proven = _scope_coordinates(text, source_refs, metrics)
-        proven.update(_source_record_spans(conn, rid, source_refs, text, record_counts))
         proven.update(match.span() for match in matches)
         if cite_originals and NUMBER.search(text):
             proven.update(bibliography_spans(text, source_refs))
@@ -974,12 +950,17 @@ def render_report(conn, rid, bundle, *, current=False, auto_endpoints=False, met
     metrics = _cited(conn, rid, [s["artifact_ref"] for s in bundle["sources"]], cache, evidence_summary=stats)
     if stats:
         bundle["evidence_summary"] = stats
-    from . import v623_exposure
+    from . import v62_native, v623_exposure
     author = bundle.get("author", {})
     identity = {k: author[k] for k in ("task_id", "lease_id", "thread_id", "turn_id") if k in author}
     received = (v623_exposure.received(conn, run_id=rid, **identity, by_source=True)
                 if auto_endpoints and len(identity) == 4 else {})
     source_spans = _report_source_spans(conn, rid, bundle, metrics, live=auto_endpoints, received=received)
+    # Registered quotations and catalog records carry their own attribution checks.
+    # Ordinary originals are free-form background unless a finding cites a specific metric row.
+    attributed_refs = {source["artifact_ref"] for source in bundle["sources"]
+                       if any(proof.get("tool") in (*v62_native.SOURCE_TOOLS, v62_native.QUERY)
+                              for proof in source.get("receipts", ()))}
     struct_cache = {}
     bundle_structural_context = _build_structural_context(conn, rid, source_refs, struct_cache)
     structural_refs = {s["artifact_ref"] for s in bundle["sources"]
@@ -1022,9 +1003,10 @@ def render_report(conn, rid, bundle, *, current=False, auto_endpoints=False, met
                     if current and "metric" not in error.details:
                         error.details["category"] = "module_report_structure"
                     raise
-            elif auto_endpoints and current and structural_refs.intersection(finding["source_refs"]):
-                # Structural interpretation is attributed prose. Only the source's metric
-                # templates enter the quantitative finding below.
+            elif auto_endpoints and current and (structural_refs.intersection(finding["source_refs"]) or
+                    (attributed_refs.isdisjoint(finding["source_refs"]) and not ROW_CITATION.search(finding["text"]))):
+                # The author owns this interpretation. Only explicit metric citations
+                # select readings, and must resolve on this finding's own source.
                 text = _substitute_tags(finding["text"], entries, TAG.sub("", finding["text"]), used=used)
             elif (auto_endpoints and entries and not cited_spans and "{{metric:" not in finding["text"]) or (
                 isinstance(bundle.get("short_answer"), dict) and "{{metric:" not in finding["text"]
@@ -1104,6 +1086,9 @@ def render_report(conn, rid, bundle, *, current=False, auto_endpoints=False, met
             bundle["formal_readings"] = v623_endpoint_use.build_formal_readings_from_used_endpoints(
                 conn, rid, used_endpoints
             )
+            counts = source_record_counts(conn, rid, originals)
+            if counts:
+                bundle["source_record_counts"] = counts
             bundle["endpoint_total"] = len(selected)
             bundle["endpoint_state"] = "AVAILABLE" if selected else "NO_VERIFIED_ENDPOINTS"
         bundle["metrics"] = bundle["verified_metrics"]
@@ -1119,7 +1104,7 @@ def render_report(conn, rid, bundle, *, current=False, auto_endpoints=False, met
             for index, part in enumerate(bundle[key]):
                 pointer = f"/{key}/{index}"
                 spans = source_spans(part, source_refs, pointer)
-                if current and auto_endpoints and structural_refs:
+                if current and auto_endpoints and (structural_refs or not ROW_CITATION.search(part)):
                     # These sections describe limitations and future work, not measured findings.
                     projected.append(_substitute_tags(part, metrics, TAG.sub("", part)))
                 else:

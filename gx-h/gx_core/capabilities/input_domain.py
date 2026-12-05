@@ -6,6 +6,13 @@ from ..errors import ArtifactHashMismatch, ArtifactNotFound, SchemaInvalid
 VERSION = "gx.science-domain/1"
 HANDOFF = "gx.science_handoff/1"
 
+PURPOSE_GENERAL = "general_downstream"
+PURPOSE_BACKBONE = "backbone_downstream"
+PURPOSE_RAW_COVALENT = "original_covalent_connectivity"
+PURPOSE_AUDIT_READONLY = "audit_readonly"
+PURPOSE_DIAGNOSTIC = "diagnostic_readonly"
+HANDOFF_PURPOSES = (PURPOSE_GENERAL, PURPOSE_BACKBONE, PURPOSE_RAW_COVALENT, PURPOSE_AUDIT_READONLY, PURPOSE_DIAGNOSTIC)
+
 
 def declarations(method, packaging):
     return {scope: info for scope, info in (("method", method), ("provider", packaging))

@@ -444,6 +444,7 @@ def page(result):
     enzyme_summary = result.get("enzyme_formal_summary")
     formal_readings = result.get("formal_readings") or []
     formal_audit = result.get("formal_reading_audit") or {}
+    formal_summary = result["final_decision"].get("formal_summary", formal_audit.get("formal_summary"))
     goal_text = " ".join(str(result.get("goal") or "").split())
     goal_header = (
         [f"> {tr('Objective', '研究目标')}{tr(': ', '：')}{_excerpt(goal_text, 180 if zh else 260)}", ""]
@@ -498,7 +499,7 @@ def page(result):
         from . import evidence_audit_closeout
         lines = [gp.get("title") or tr("# Research findings", "# 研究结论"), "", *goal_header]
         if formal_readings and formal_audit.get("formal_summary") and not gp.get("grounded_from_evidence_table"):
-            lines.extend([formal_audit.get("formal_summary") or "", ""])
+            lines.extend([formal_summary or "", ""])
             lines.extend(_formal_readings_table(formal_readings, zh))
             orig_bits = [p for p in dict.fromkeys([final["reason"].strip(), final["rationale"].strip()]) if p]
             if orig_bits:
@@ -540,9 +541,13 @@ def page(result):
                     "",
                 ])
             finding = gp.get("core_conclusion") or ""
-    elif formal_readings and formal_audit.get("formal_summary"):
-        lines = [tr("# Research findings", "# 研究结论"), "", *goal_header, formal_audit.get("formal_summary") or "", ""]
-        lines.extend(_formal_readings_table(formal_readings, zh))
+    elif "formal_summary" in result["final_decision"] or (formal_readings and formal_summary):
+        finding = formal_summary or ""
+        lines = [tr("# Research findings", "# 研究结论"), "", *goal_header]
+        if finding:
+            lines.extend([finding, ""])
+        if formal_readings:
+            lines.extend(_formal_readings_table(formal_readings, zh))
         orig_bits = [p for p in dict.fromkeys([final["reason"].strip(), final["rationale"].strip()]) if p]
         if orig_bits:
             lines.extend([
@@ -552,7 +557,6 @@ def page(result):
                 *orig_bits,
                 "",
             ])
-        finding = formal_audit.get("formal_summary") or ""
     else:
         lines = [tr("# Research findings", "# 研究结论"), "", *goal_header]
         reason = _excerpt(final["reason"], 133 if zh else 230)

@@ -243,6 +243,15 @@
     ],
     "org.gx.model-protenix@1.3.3": [
       "protenix-20250630-macrocycle-cofold-eval@4"
+    ],
+    "org.gx.macrocycle-closure@1.0.3": [
+      "macrocycle-closure-check@4"
+    ],
+    "org.gx.model-af2-macrocycle@1.0.3": [
+      "af2-macrocycle-cofold-eval@4"
+    ],
+    "org.gx.model-protenix@1.3.4": [
+      "protenix-20250630-macrocycle-cofold-eval@5"
     ]
   },
   "enzyme_mining": {
@@ -341,6 +350,12 @@
     ],
     "org.gx.model-protenix@1.3.3": [
       "protenix-20250630-macrocycle-cofold-eval@4"
+    ],
+    "org.gx.model-af2-macrocycle@1.0.3": [
+      "af2-macrocycle-cofold-eval@4"
+    ],
+    "org.gx.model-protenix@1.3.4": [
+      "protenix-20250630-macrocycle-cofold-eval@5"
     ]
   },
   "enzyme_stability": {

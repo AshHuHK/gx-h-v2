@@ -12,6 +12,7 @@ from types import MappingProxyType
 from typing import Iterable, Mapping
 
 from .. import config
+from ..capabilities.manifest import handoff_problems
 from .author_api import Contributions, RegistrationContext, _copy_schema
 from .knowledge import read_skill
 from .catalog import Catalog, Key, Package, Pin
@@ -80,6 +81,8 @@ def capability_references(package, contributions):
             name = ref
         else:
             method = json.loads(package.files[ref] if isinstance(package, Package) else package.read_file(ref))["manifest"]
+            if isinstance(package, Package) and (problems := handoff_problems(method)):
+                raise ValueError(f"{ref}: " + "; ".join(problems))
             name = method["capability_id"] + "@" + method["version"]
         if name in refs:
             raise ValueError(f"duplicate capability {name} in one plugin")

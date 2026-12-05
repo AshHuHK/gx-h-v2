@@ -153,7 +153,17 @@
         "tests.test_cofold_output_correspondence.OutputCorrespondence.test_protenix_pose_uses_common_positions",
         "tests.test_cofold_output_correspondence.OutputCorrespondence.test_af2_pose_uses_common_positions",
         "tests.test_sourced_record_counts.SourcedRecordCounts.test_inventory_of_sealed_json_and_table_sources",
-        "tests.test_consumer_release_routes.ConsumerReleaseRouting.test_current_defaults_and_explicit_historical_replays"
+        "tests.test_consumer_release_routes.ConsumerReleaseRouting.test_current_defaults_and_explicit_historical_replays",
+        "tests.test_closure_target_scope.ClosureTargetScope.test_declared_target_z_absent_from_sha_bound_chain_a",
+        "tests.test_closure_target_scope.ClosureTargetScope.test_declared_receptor_a_with_unique_candidate_p",
+        "tests.test_closure_target_scope.ClosureTargetScope.test_explicit_historical_worker_with_current_shared_library",
+        "tests.test_handoff_declaration_admission.HandoffDeclarationAdmission.test_identical_package_at_verify_and_mount",
+        "tests.test_cofold_output_correspondence.OutputCorrespondence.test_protenix_parent_preflight_at_prediction_subprocess",
+        "tests.test_cofold_output_correspondence.OutputCorrespondence.test_af2_parent_preflight_at_predict",
+        "tests.test_handoff_declaration_admission.HandoffDeclarationAdmission.test_partial_method_document_during_bootstrap",
+        "tests.test_sourced_record_counts.SourcedRecordCounts.test_unmeasured_background_stays_in_analysis_with_no_countable_original",
+        "tests.test_sourced_record_counts.SourcedRecordCounts.test_delivered_endpoint_precedes_inventory_in_the_formal_summary",
+        "tests.test_sourced_record_counts.SourcedRecordCounts.test_v623_replay_exports_the_same_sourced_count"
       ]
     }
   }

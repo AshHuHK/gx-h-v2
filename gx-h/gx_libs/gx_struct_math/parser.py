@@ -212,6 +212,18 @@ class ParsedStructure:
                 return ch
         return None
 
+    def declared_chains(self, names):
+        """Resolve declared author/label chain IDs and retain every unresolved name."""
+        resolved = set()
+        missing = []
+        for name in names:
+            chain = self.chain(name)
+            if chain is None:
+                missing.append(name)
+            else:
+                resolved.add(chain.chain_id)
+        return resolved, missing
+
 
 def _dist3(a: tuple[float, float, float], b: tuple[float, float, float]) -> float:
     return math.sqrt((a[0] - b[0]) ** 2 + (a[1] - b[1]) ** 2 + (a[2] - b[2]) ** 2)

@@ -24,6 +24,10 @@ import sqlite3
 from typing import Any, Mapping, Sequence
 
 from ..capabilities import manifest as capability_manifest, registry
+from ..capabilities.input_domain import (
+    HANDOFF_PURPOSES, PURPOSE_AUDIT_READONLY, PURPOSE_BACKBONE, PURPOSE_DIAGNOSTIC, PURPOSE_GENERAL,
+    PURPOSE_RAW_COVALENT,
+)
 from ..domain import clock, ids
 from ..errors import DependencyUnmet
 
@@ -46,12 +50,6 @@ _NON_STRUCTURAL_PRODUCERS = frozenset({
     "europepmc-search", "europepmc-fetch", "literature-search", "literature-fetch",
     "literature-archive", "social-workflow-search", "text-archive", "document-archive",
 })
-
-PURPOSE_GENERAL = "general_downstream"
-PURPOSE_BACKBONE = "backbone_downstream"
-PURPOSE_RAW_COVALENT = "original_covalent_connectivity"
-PURPOSE_AUDIT_READONLY = "audit_readonly"
-PURPOSE_DIAGNOSTIC = "diagnostic_readonly"
 
 # Versioned binding metadata for immutable legacy & published plugins whose manifests
 # do not declare an explicit `port_purposes` block. Keyed by exact capability@version
@@ -245,7 +243,7 @@ def resolve_port_purpose(
     3. Exact versioned binding metadata table (`VERSIONED_PORT_METADATA`) for legacy immutable plugins.
     4. Conservative default (`PURPOSE_GENERAL`, governed only if port_role is a structural/cohort role).
     """
-    if explicit_purpose in (PURPOSE_GENERAL, PURPOSE_BACKBONE, PURPOSE_RAW_COVALENT, PURPOSE_AUDIT_READONLY, PURPOSE_DIAGNOSTIC):
+    if explicit_purpose in HANDOFF_PURPOSES:
         is_gov = explicit_purpose in (PURPOSE_GENERAL, PURPOSE_BACKBONE, PURPOSE_RAW_COVALENT)
         return explicit_purpose, is_gov
 
@@ -260,7 +258,7 @@ def resolve_port_purpose(
             uses = {value for name, value in declarations.items() if name not in _NON_GOVERNED_PORT_ROLES}
             if len(uses) == 1:
                 purpose = uses.pop()
-        if purpose in (PURPOSE_GENERAL, PURPOSE_BACKBONE, PURPOSE_RAW_COVALENT, PURPOSE_AUDIT_READONLY, PURPOSE_DIAGNOSTIC):
+        if purpose in HANDOFF_PURPOSES:
             return purpose, purpose in (PURPOSE_GENERAL, PURPOSE_BACKBONE, PURPOSE_RAW_COVALENT)
         pp = manifest_doc.get("port_purposes")
         if isinstance(pp, Mapping):

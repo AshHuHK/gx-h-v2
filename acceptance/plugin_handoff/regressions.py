@@ -8,7 +8,7 @@ import sys
 
 ROOT = Path(__file__).resolve().parents[2]
 HOST_TESTS = ["test_registered_handoff_purposes", "test_declared_science_settlement", "test_sourced_record_counts",
-              "test_consumer_release_routes"]
+              "test_consumer_release_routes", "test_handoff_declaration_admission", "test_closure_target_scope"]
 WORKER_TESTS = ["test_cofold_output_correspondence"]
 
 

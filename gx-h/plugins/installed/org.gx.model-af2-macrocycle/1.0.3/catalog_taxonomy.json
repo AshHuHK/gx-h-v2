@@ -1,0 +1,69 @@
+{
+  "schema": "gx.plugin_catalog_taxonomy/1",
+  "methods": {
+    "af2-macrocycle-cofold-eval@4": {
+      "selection_weight": 100,
+      "selection_tier": "primary_default",
+      "default_route": "primary_macrocycle_refold_stage2a",
+      "optional_input_roles": ["evaluation_criteria", "parent_cohort"],
+      "views": ["model", "evaluation"],
+      "resource_form": "model_evaluation",
+      "implementation_mode": "deep_learning_model",
+      "step_purposes": [
+        "structure_prediction",
+        "primary_refolding",
+        "orthogonal_evaluation",
+        "chemical_identity_verification"
+      ],
+      "taxonomy_paths": [
+        {
+          "domain": "protein_engineering",
+          "domain_zh": "蛋白工程",
+          "activity": "structure_evaluation",
+          "activity_zh": "结构评测",
+          "task": "macrocycle_cofold_validation",
+          "task_zh": "环肽复折叠验证"
+        },
+        {
+          "domain": "structural_biology",
+          "domain_zh": "结构生物学",
+          "activity": "complex_structure_prediction",
+          "activity_zh": "复合物结构预测",
+          "task": "cyclic_peptide_complex_refold",
+          "task_zh": "环肽复合物共折叠"
+        }
+      ],
+      "object_tags": [
+        "cyclic_peptide",
+        "macrocycle",
+        "环肽",
+        "af2",
+        "protein_complex"
+      ],
+      "produces": {
+        "entity_type": "refolded_complex_evaluation",
+        "modifies_receptor": false,
+        "cyclization_mechanism": "af2_cyclic_relative_position_offset",
+        "enforces_anti_circular_validation": true,
+        "enforces_chemical_identity_gate": true
+      },
+      "acts_on": {
+        "fixed_receptor": true,
+        "evaluated_entity": "cyclic_peptide_binder",
+        "supports_canonical_l_amino_acids": true,
+        "supports_d_amino_acids_natively": false
+      },
+      "eval_card": {
+        "bound_eval_cards": [
+          "eval-macrocycle-af2-cyclic-refold@1",
+          "eval-macrocycle-orthogonal-consensus@1"
+        ],
+        "weight_profiles": [
+          "complex_multimer_default",
+          "complex_ptm_template_holdout",
+          "monomer_ptm_5model"
+        ]
+      }
+    }
+  }
+}

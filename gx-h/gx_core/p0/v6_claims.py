@@ -421,6 +421,10 @@ def stage(conn, run_id, task_id, lease_id, context_ref, payload, *, allowed_refs
         draft['qualitative_notes'] = {'status': 'UNVERIFIED', 'statement': payload['statement'],
                                       'rationale': payload['rationale'], 'limitations': payload['limitations']}
         draft['verified_metrics'] = verified
+        if v621_policy.live_science(conn, run_id):
+            counts = v621_metrics.source_record_counts(conn, run_id, [s['artifact_ref'] for s in sources])
+            if counts:
+                draft['source_record_counts'] = counts
         if metrics:
             draft['metrics'] = verified
         if registered:
@@ -1035,6 +1039,8 @@ def adopt(conn, run_id, task_id, lease_id, context_ref, decision_ref, decision, 
         if 'verified_metrics' in draft:
             for field in ('verified_metrics', 'qualitative_notes', 'statement_role'):
                 receipt[field] = draft[field]
+        if 'source_record_counts' in draft:
+            receipt['source_record_counts'] = draft['source_record_counts']
         if 'metrics' in draft:
             receipt['metrics'] = draft['metrics']
             science['metric_refs'] = [metric['metric_ref'] for metric in draft['metrics']]

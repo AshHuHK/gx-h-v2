@@ -259,6 +259,29 @@ def export(conn, rid, directory, invocation):
         final["formal_readings"] = formal_readings
         result["formal_readings"] = formal_readings
         result["formal_reading_audit"] = formal_audit
+    from . import v621_metrics, v621_policy
+    if v621_policy.live_science(conn, rid):
+        materials = {item["artifact_ref"] for item in science["materials"]}
+        cited = set(final["evidence_refs"])
+        originals = materials.intersection(cited)
+        received = {handoff["report_ref"] for handoff in work["handoffs"]
+                    if handoff.get("received_content") and handoff["receiver_scope"] == "run"}
+        received.intersection_update(cited)
+        for module in work["modules"]:
+            receipt = module.get("report") or {}
+            if receipt.get("report_ref") in received:
+                originals.update(receipt["source_refs"])
+        counts = v621_metrics.source_record_counts(conn, rid, originals)
+        if counts:
+            result["source_record_counts"] = counts
+            result["source_inventory_summary"] = " ".join(
+                (f"{ref} 含 {count} 条记录。" if zh else f"{ref} contains {count} records.")
+                for ref, count in counts.items()
+            )
+        summary = (result.get("formal_reading_audit") or {}).get("formal_summary")
+        final["formal_summary"] = "\n\n".join(filter(None, (summary, result.get("source_inventory_summary"))))
+        final.setdefault("formal_readings", [])
+        result.setdefault("formal_readings", [])
     from . import consumption_gate
     corrections = consumption_gate.reported_scope_corrections(conn, rid, close["closed_event"])
     if corrections:
@@ -297,7 +320,16 @@ def export(conn, rid, directory, invocation):
         result["evidence_table_digest"] = ev_table["evidence_table_digest"]
         result["molecule_adjudications"] = list(ev_table.get("molecule_adjudications") or ())
         result["promotable_candidates"] = list((ev_table.get("summary_facts") or {}).get("promotable_candidates") or ())
+        if grounded.get("non_molecular_native_preserved") and "formal_summary" in final:
+            grounded.update(summary=final["formal_summary"], core_conclusion=final["formal_summary"],
+                            hypotheses_and_next_steps="\n\n".join(dict.fromkeys(
+                                t for t in (final["rendered"]["reason"], final["rendered"]["rationale"]) if t)))
         result["grounded_presentation"] = grounded
+    if "formal_summary" in final:
+        grounded = result.get("grounded_presentation") or {}
+        summaries = (grounded.get("summary") if grounded.get("grounded_from_evidence_table") else None,
+                     (enzyme_summary or {}).get("grounded_summary"), final["formal_summary"])
+        final["formal_summary"] = "\n\n".join(dict.fromkeys(text for text in summaries if text))
     predecessor = conn.execute("SELECT json_extract(inputs_json,'$.inputs.p0_spec.predecessor') "
                                "FROM runs WHERE run_id=?", (rid,)).fetchone()[0]
     if predecessor:

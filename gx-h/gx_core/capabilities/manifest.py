@@ -57,6 +57,46 @@ ASSET_KIND = "TOOL_ADAPTER"
 
 HARNESS_ROOT = Path(__file__).resolve().parents[2]
 
+
+def _handoff_extensions(document):
+    for prefix, owner in (("method_card.", document.get("method_card")), ("", document)):
+        domain = owner.get("applicable_domain") if isinstance(owner, Mapping) else None
+        if isinstance(domain, Mapping) and input_domain.HANDOFF in domain:
+            yield prefix + "applicable_domain." + input_domain.HANDOFF, domain[input_domain.HANDOFF]
+
+
+def _declared_input(role, roles, grouped):
+    return role in roles or (grouped and GROUPED_ROLE.fullmatch(role) is not None)
+
+
+def handoff_problems(document):
+    """Check only the opted-in handoff extension against this method's actual argv inputs."""
+    found = []
+    for path, extension in _handoff_extensions(document):
+        if not isinstance(extension, Mapping):
+            found.append(f"{path}: expected an object")
+            continue
+        found.extend(f"{path}.{key}: unknown field" for key in extension if key != "port_purposes")
+        ports = extension.get("port_purposes", {})
+        if not isinstance(ports, Mapping):
+            found.append(f"{path}.port_purposes: expected an object")
+            continue
+        entry = document.get("entry")
+        argv = entry.get("argv_template") if isinstance(entry, Mapping) else None
+        if not isinstance(argv, list) or not all(isinstance(token, str) for token in argv):
+            found.append(f"{path}: resolving input ports requires manifest.entry.argv_template (array of strings)")
+            continue
+        roles = input_roles(document)
+        grouped = "{inputs.json}" in argv
+        for port, purpose in ports.items():
+            field = f"{path}.port_purposes.{port}"
+            if port != "default" and not _declared_input(port, roles, grouped):
+                found.append(f"{field}: unknown input port")
+            if purpose not in input_domain.HANDOFF_PURPOSES:
+                found.append(f"{field}: unknown purpose {purpose!r}")
+    return found
+
+
 def handoff_port_purposes(document: Mapping[str, Any] | None) -> dict[str, str]:
     """Read applicable_domain["gx.science_handoff/1"]["port_purposes"].
 
@@ -66,9 +106,7 @@ def handoff_port_purposes(document: Mapping[str, Any] | None) -> dict[str, str]:
     if not document:
         return {}
     result = {}
-    for owner in (document.get("method_card") or {}, document):
-        domain = owner.get("applicable_domain")
-        extension = domain.get(input_domain.HANDOFF) if isinstance(domain, Mapping) else None
+    for _, extension in _handoff_extensions(document):
         ports = extension.get("port_purposes") if isinstance(extension, Mapping) else None
         if isinstance(ports, Mapping):
             result.update({k.lower(): v for k, v in ports.items() if isinstance(k, str) and isinstance(v, str)})
@@ -256,6 +294,7 @@ def bundle_problems(bundle: Any) -> list[str]:
         found.extend(_rooted_path_problems(item, where=f"required_data[{index}]"))
     found.extend(_method_card_problems(manifest["method_card"]))
     found.extend(domain_problems(manifest))
+    found.extend(handoff_problems(manifest))
     found.extend(_resources_problems(manifest["resources"]))
     found.extend(_outputs_problems(manifest))
     found.extend(_rooted_path_problems(manifest["source"]["path"], where="source.path"))
@@ -444,7 +483,7 @@ def _outputs_problems(manifest: Mapping[str, Any]) -> list[str]:
                              "a material role and a separate required metadata output")
         origins = output.get("source_roles")
         if origins is not None and (not output.get("nature") or not origins or len(origins) != len(set(origins))
-                or any(role not in roles and not (grouped and GROUPED_ROLE.fullmatch(role)) for role in origins)):
+                or any(not _declared_input(role, roles, grouped) for role in origins)):
             found.append(f"outputs[{index}].source_roles must identify distinct input roles of a classified output")
         kind = output["kind"]
         prefixed = kind.startswith((RAW_OUTPUT_PREFIX + ":", DIR_OUTPUT_PREFIX + ":"))

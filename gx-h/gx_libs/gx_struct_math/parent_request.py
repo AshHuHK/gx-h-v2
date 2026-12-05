@@ -73,3 +73,32 @@ def assess_parent_request(cohort, parent_ref, parent_sha, input_sha, requested_m
     elif parent_sha:
         lineage["member_id"] = f"standalone-{input_sha[:16]}"
     return lineage, evidence
+
+
+class ParentRequestMismatch(ValueError):
+    """The submitted ligand conflicts with a uniquely bound parent declaration."""
+
+
+def preflight_parent_request(cohort, parent_ref, parent_sha, input_sha, requested_member, fallback_id,
+                             canonical_key, submitted_sequence, *, cyclic, out, request_source,
+                             serialized_request=None):
+    """Preserve the existing attribution and stop only a confirmed conflict before prediction."""
+    lineage, evidence = assess_parent_request(
+        cohort, parent_ref, parent_sha, input_sha, requested_member, fallback_id,
+        canonical_key, submitted_sequence, cyclic=cyclic,
+    )
+    if evidence["status"] == "MISMATCH":
+        declared = evidence["declarations"][0]
+        reason = (f"MISMATCH: bound parent {parent_ref} ({parent_sha}), member {declared['member_id']}, "
+                  f"declares sequences {declared['declared_sequences']} and keys {declared['canonical_keys']}. "
+                  f"The submitted ligand at {request_source} has sequence {submitted_sequence!r} "
+                  f"and key {canonical_key!r} (input structure {input_sha}).")
+        receipt = dict(evidence, reason=reason, parent_cohort_artifact_ref=parent_ref,
+                       request_source=request_source, submitted_canonical_entity_key=canonical_key)
+        if serialized_request is not None:
+            raw = serialized_request.read_bytes()
+            (out / serialized_request.name).write_bytes(raw)
+            receipt["serialized_request_sha256"] = hashlib.sha256(raw).hexdigest()
+        (out / "parent-request-preflight.json").write_text(json.dumps(receipt, indent=2) + "\n", encoding="utf-8")
+        raise ParentRequestMismatch(reason)
+    return lineage, evidence

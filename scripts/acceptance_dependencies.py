@@ -87,12 +87,13 @@ def runtime(root, work, *, python, node, env, pins):
 def inspect_python(venv, env, version, wheels):
     child = venv / "bin/python"
     measurement = json.loads(versions([child, "-I", "-c", """
-import importlib, json, platform, site, sqlite3, sys
+import importlib, importlib.metadata, json, platform, site, sqlite3, sys
 from pathlib import Path
 modules = {}
 for name in json.loads(sys.argv[1]):
-    module = importlib.import_module("Bio" if name == "biopython" else name)
-    modules[name] = {"version": module.__version__, "file": str(Path(module.__file__).resolve())}
+    import_name = {"biopython": "Bio", "rpds-py": "rpds"}.get(name, name.replace("-", "_"))
+    module = importlib.import_module(import_name)
+    modules[name] = {"version": importlib.metadata.version(name), "file": str(Path(module.__file__).resolve())}
 print(json.dumps({"version": platform.python_version(), "sqlite": sqlite3.sqlite_version,
                   "base_prefix": sys.base_prefix, "prefix": sys.prefix, "user_site": site.ENABLE_USER_SITE,
                   "modules": modules, "sys_path": sys.path}))

@@ -34,7 +34,7 @@
     "python": "3.11.9",
     "node": "22.17.0",
     "npm": "10.9.2",
-    "requirements_sha256": "31af081feabcb50453239d57c2d57411c8580b9a2907b6fe1583ccc4654c7e1a",
+    "requirements_sha256": "df430d24e3ce2f2a7c01d67d63083e00ce3f2aee3098ed25069bdcfd50f5b429",
     "cordis_lock_sha256": "a1dd6306154631d3c0a93a4d8a4813110d341799274422cc46d1af3f21d77afc"
   },
   "previous_p0": {
@@ -53,6 +53,41 @@
   "scientific_review": {
     "platform": "CPython 3.11, Linux x86_64, manylinux2014",
     "wheels": {
+      "attrs": {
+        "version": "23.1.0",
+        "file": "attrs-23.1.0-py3-none-any.whl",
+        "sha256": "1f28b4522cdc2fb4256ac1a020c78acf9cba2c6b461ccd2c126f3aa8e8335d04",
+        "record_sha256": "7d2f370f31ee611565c8aff7b38e742f227ff5775ba5fe77d8057a8f13787118",
+        "archive_origin": "Official PyPI wheel"
+      },
+      "jsonschema": {
+        "version": "4.19.2",
+        "file": "jsonschema-4.19.2-py3-none-any.whl",
+        "sha256": "eee9e502c788e89cb166d4d37f43084e3b64ab405c795c03d343a4dbc2c810fc",
+        "record_sha256": "59452bdb12d33655ce65a033ea887ff5139e1c2e0c6a46c28c63b062b804f1eb",
+        "archive_origin": "Official PyPI wheel"
+      },
+      "jsonschema-specifications": {
+        "version": "2023.7.1",
+        "file": "jsonschema_specifications-2023.7.1-py3-none-any.whl",
+        "sha256": "05adf340b659828a004220a9613be00fa3f223f2b82002e273dee62fd50524b1",
+        "record_sha256": "b30e78b6071f7766a0c2d2897aa655c8a74858ccedf325b11ba9ed65b4dfc474",
+        "archive_origin": "Official PyPI wheel"
+      },
+      "referencing": {
+        "version": "0.30.2",
+        "file": "referencing-0.30.2-py3-none-any.whl",
+        "sha256": "449b6669b6121a9e96a7f9e410b245d471e8d48964c67113ce9afe50c8dd7bdf",
+        "record_sha256": "2632922df9311f76083d82e5f7628609af78972cb18f9aa273c5274a998b89c2",
+        "archive_origin": "Official PyPI wheel"
+      },
+      "rpds-py": {
+        "version": "0.10.6",
+        "file": "rpds_py-0.10.6-cp311-cp311-manylinux_2_17_x86_64.manylinux2014_x86_64.whl",
+        "sha256": "7bf347b495b197992efc81a7408e9a83b931b2f056728529956a4d0858608b80",
+        "record_sha256": "fc2d4f7db588246357d16e1d0666c98abc653e185bb723bad7e1921ec545b45f",
+        "archive_origin": "Official PyPI wheel"
+      },
       "pypdf": {
         "version": "7.2.0",
         "file": "pypdf-7.2.0-py3-none-any.whl",

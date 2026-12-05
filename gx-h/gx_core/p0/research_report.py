@@ -259,6 +259,10 @@ def export(conn, rid, directory, invocation):
         final["formal_readings"] = formal_readings
         result["formal_readings"] = formal_readings
         result["formal_reading_audit"] = formal_audit
+    from . import consumption_gate
+    corrections = consumption_gate.reported_scope_corrections(conn, rid, close["closed_event"])
+    if corrections:
+        result["structure_scope_corrections"] = corrections
     from . import enzyme_report_projection
     enzyme_summary = enzyme_report_projection.build_projection(
         conn,

@@ -480,6 +480,18 @@ def _adapt_rfd4_macrocycle(doc: Mapping[str, Any], capability: str) -> tuple[dic
         for c in cands:
             if not isinstance(c, dict):
                 continue
+            members = c.get("conformer_members")
+            for member in members if isinstance(members, list) else ():
+                topology = member.get("topology_evidence") if isinstance(member, dict) else None
+                closure = topology.get("coordinate_measured_closure") if isinstance(topology, dict) else None
+                if isinstance(closure, dict) and isinstance(closure.get("oxt_absent_at_c_terminus"), bool):
+                    # RFD4 writes this Boolean on the candidate and member. Only the
+                    # V4 conformer schema closes this object. The archive retains both.
+                    del closure["oxt_absent_at_c_terminus"]
+                    normalized_fields.append(
+                        "candidates[].conformer_members[].topology_evidence."
+                        "coordinate_measured_closure.oxt_absent_at_c_terminus"
+                    )
             chem = c.get("chemistry")
             if isinstance(chem, Mapping):
                 kind = str(chem.get("kind") or "").strip().lower()
@@ -495,7 +507,7 @@ def _adapt_rfd4_macrocycle(doc: Mapping[str, Any], capability: str) -> tuple[dic
 
     meta = {
         "applied": True,
-        "adapter_id": "rfd4_macrocycle_handoff_view/1",
+        "adapter_id": "rfd4_macrocycle_handoff_view/2",
         "capability": capability,
         "source_schema": str(doc.get("schema") or ""),
         "raw_bytes_preserved": True,

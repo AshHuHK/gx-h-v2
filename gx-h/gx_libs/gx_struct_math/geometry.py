@@ -474,6 +474,10 @@ def check_specified_closure(
         "accepted_range_angstrom": [lo, hi],
         "bond_length_in_range": in_range,
         "matching_struct_conn_count": len(matching_conns),
+        "matching_original_struct_conn_count": sum(
+            c.conn_id != "covale_gx1" and c.details != "GX_DERIVED_CLOSURE_ANNOTATION"
+            for c in matching_conns
+        ),
         "struct_conn_required": require_struct_conn,
         "struct_conn_ok": conn_ok,
         "residual_oxt_present": residual_oxt,

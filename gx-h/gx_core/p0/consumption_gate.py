@@ -48,6 +48,7 @@ _NON_STRUCTURAL_PRODUCERS = frozenset({
 
 PURPOSE_GENERAL = "general_downstream"
 PURPOSE_BACKBONE = "backbone_downstream"
+PURPOSE_RAW_COVALENT = "original_covalent_connectivity"
 PURPOSE_AUDIT_READONLY = "audit_readonly"
 PURPOSE_DIAGNOSTIC = "diagnostic_readonly"
 
@@ -56,9 +57,13 @@ PURPOSE_DIAGNOSTIC = "diagnostic_readonly"
 # (never by capability-name substring guessing).
 VERSIONED_PORT_METADATA: dict[str, dict[str, Any]] = {
     # Read-only / audit / target-prep utilities
+    "eval-macrocycle-profile-freeze@2": {"default_purpose": PURPOSE_AUDIT_READONLY, "governed_structural": False},
     "eval-macrocycle-profile-freeze@1": {"default_purpose": PURPOSE_AUDIT_READONLY, "governed_structural": False},
     "macrocycle-target-prep@1": {"default_purpose": PURPOSE_AUDIT_READONLY, "governed_structural": False},
     "macrocycle-target-prep@2": {"default_purpose": PURPOSE_AUDIT_READONLY, "governed_structural": False},
+    "macrocycle-target-prep@3": {"default_purpose": PURPOSE_AUDIT_READONLY, "governed_structural": False},
+    "macrocycle-target-prep@4": {"default_purpose": PURPOSE_AUDIT_READONLY, "governed_structural": False},
+    "macrocycle-target-prep@5": {"default_purpose": PURPOSE_AUDIT_READONLY, "governed_structural": False},
     "arxiv-search@1": {"default_purpose": PURPOSE_AUDIT_READONLY, "governed_structural": False},
     "arxiv-fetch@1": {"default_purpose": PURPOSE_AUDIT_READONLY, "governed_structural": False},
     "social-workflow-search@1": {"default_purpose": PURPOSE_AUDIT_READONLY, "governed_structural": False},
@@ -71,22 +76,28 @@ VERSIONED_PORT_METADATA: dict[str, dict[str, Any]] = {
     "macrocycle-stage1-filter@5": {"default_purpose": PURPOSE_BACKBONE, "governed_structural": True},
     "macrocycle-stage1-filter@6": {"default_purpose": PURPOSE_BACKBONE, "governed_structural": True},
     "macrocycle-stage1-filter@7": {"default_purpose": PURPOSE_BACKBONE, "governed_structural": True},
+    "eval-macrocycle-topology-chem@1": {"default_purpose": PURPOSE_RAW_COVALENT, "governed_structural": True},
     # Formal all-atom / refolding / scoring / consensus consumers
     "af2-macrocycle-cofold-eval@1": {"default_purpose": PURPOSE_GENERAL, "governed_structural": True},
+    "af2-macrocycle-cofold-eval@2": {"default_purpose": PURPOSE_GENERAL, "governed_structural": True},
     "af3-macrocycle-cofold-eval@1": {"default_purpose": PURPOSE_GENERAL, "governed_structural": True},
     "af3-macrocycle-cofold-eval@2": {"default_purpose": PURPOSE_GENERAL, "governed_structural": True},
     "macrocycle-boltz2-cofold-eval@5": {"default_purpose": PURPOSE_GENERAL, "governed_structural": True},
+    "macrocycle-boltz2-cofold-eval@6": {"default_purpose": PURPOSE_GENERAL, "governed_structural": True},
     "protenix-macrocycle-cofold-eval@1": {"default_purpose": PURPOSE_GENERAL, "governed_structural": True},
     "protenix-20250630-macrocycle-cofold-eval@2": {"default_purpose": PURPOSE_GENERAL, "governed_structural": True},
+    "protenix-20250630-macrocycle-cofold-eval@3": {"default_purpose": PURPOSE_GENERAL, "governed_structural": True},
     "rosetta-interface-filter@1": {"default_purpose": PURPOSE_GENERAL, "governed_structural": True},
     "rosetta-interface-filter@2": {"default_purpose": PURPOSE_GENERAL, "governed_structural": True},
     "rosetta-interface-filter@3": {"default_purpose": PURPOSE_GENERAL, "governed_structural": True},
+    "rosetta-interface-filter@4": {"default_purpose": PURPOSE_GENERAL, "governed_structural": True},
     "eval-macrocycle-orthogonal-consensus@1": {"default_purpose": PURPOSE_GENERAL, "governed_structural": True},
     "eval-macrocycle-orthogonal-consensus@2": {"default_purpose": PURPOSE_GENERAL, "governed_structural": True},
     "eval-macrocycle-orthogonal-consensus@3": {"default_purpose": PURPOSE_GENERAL, "governed_structural": True},
-    "eval-macrocycle-interface-developability@1": {"default_purpose": PURPOSE_GENERAL, "governed_structural": True},
-    "eval-macrocycle-interface-developability@2": {"default_purpose": PURPOSE_GENERAL, "governed_structural": True},
-    "eval-macrocycle-interface-developability@3": {"default_purpose": PURPOSE_GENERAL, "governed_structural": True},
+    "eval-macrocycle-interface-developability@1": {"default_purpose": PURPOSE_RAW_COVALENT, "governed_structural": True},
+    "eval-macrocycle-interface-developability@2": {"default_purpose": PURPOSE_RAW_COVALENT, "governed_structural": True},
+    "eval-macrocycle-interface-developability@3": {"default_purpose": PURPOSE_RAW_COVALENT, "governed_structural": True},
+    "eval-macrocycle-interface-developability@4": {"default_purpose": PURPOSE_RAW_COVALENT, "governed_structural": True},
     "eval-protein-binder-standard@1": {"default_purpose": PURPOSE_GENERAL, "governed_structural": True},
     "eval-protein-binder-standard@2": {"default_purpose": PURPOSE_GENERAL, "governed_structural": True},
     "eval-protein-binder-standard@3": {"default_purpose": PURPOSE_GENERAL, "governed_structural": True},
@@ -175,6 +186,8 @@ def ensure_tables(conn: sqlite3.Connection) -> None:
         )
         """
     )
+    if "scope_correction_json" not in {r[1] for r in conn.execute("PRAGMA table_info(p0_consumption_eligibility_log)")}:
+        conn.execute("ALTER TABLE p0_consumption_eligibility_log ADD COLUMN scope_correction_json TEXT")
     conn.execute(
         """
         CREATE INDEX IF NOT EXISTS idx_p0_elig_log_lookup
@@ -212,8 +225,8 @@ def resolve_port_purpose(
     3. Exact versioned binding metadata table (`VERSIONED_PORT_METADATA`) for legacy immutable plugins.
     4. Conservative default (`PURPOSE_GENERAL`, governed only if port_role is a structural/cohort role).
     """
-    if explicit_purpose in (PURPOSE_GENERAL, PURPOSE_BACKBONE, PURPOSE_AUDIT_READONLY, PURPOSE_DIAGNOSTIC):
-        is_gov = explicit_purpose in (PURPOSE_GENERAL, PURPOSE_BACKBONE)
+    if explicit_purpose in (PURPOSE_GENERAL, PURPOSE_BACKBONE, PURPOSE_RAW_COVALENT, PURPOSE_AUDIT_READONLY, PURPOSE_DIAGNOSTIC):
+        is_gov = explicit_purpose in (PURPOSE_GENERAL, PURPOSE_BACKBONE, PURPOSE_RAW_COVALENT)
         return explicit_purpose, is_gov
 
     role_low = str(port_role or "").strip().lower()
@@ -225,15 +238,15 @@ def resolve_port_purpose(
         if isinstance(pp, Mapping):
             if role_low and role_low in pp:
                 val = str(pp[role_low])
-                return val, val in (PURPOSE_GENERAL, PURPOSE_BACKBONE)
+                return val, val in (PURPOSE_GENERAL, PURPOSE_BACKBONE, PURPOSE_RAW_COVALENT)
             if "default" in pp:
                 val = str(pp["default"])
-                return val, val in (PURPOSE_GENERAL, PURPOSE_BACKBONE)
+                return val, val in (PURPOSE_GENERAL, PURPOSE_BACKBONE, PURPOSE_RAW_COVALENT)
         for inp in manifest_doc.get("inputs") or ():
             if isinstance(inp, Mapping) and str(inp.get("role") or "").lower() == role_low:
                 if inp.get("downstream_purpose"):
                     val = str(inp["downstream_purpose"])
-                    return val, val in (PURPOSE_GENERAL, PURPOSE_BACKBONE)
+                    return val, val in (PURPOSE_GENERAL, PURPOSE_BACKBONE, PURPOSE_RAW_COVALENT)
         mc = manifest_doc.get("method_card") if isinstance(manifest_doc.get("method_card"), Mapping) else {}
         if mc.get("diagnostic_only") is True or mc.get("audit_readonly") is True:
             return PURPOSE_AUDIT_READONLY, False
@@ -301,7 +314,15 @@ def _merge_eligibility_group(rows: Sequence[Mapping[str, Any]]) -> dict[str, Any
         first["history_count"] = len(ordered)
         return first
 
-    rejected = [r for r in ordered if r.get("eligibility_status") == "INELIGIBLE_REJECTED"]
+    corrected = set()
+    for r in ordered:
+        if r.get("scope_correction_json"):
+            prior = json.loads(r["scope_correction_json"])
+            corrected.add((r["job_id"], prior["prior_receipt_sha256"], prior["prior_receipt_ref"], prior["prior_reason"]))
+    rejected = [
+        r for r in ordered if r.get("eligibility_status") == "INELIGIBLE_REJECTED"
+        and (r.get("job_id"), r.get("receipt_sha256"), r.get("receipt_artifact_ref"), r.get("reason")) not in corrected
+    ]
     if rejected:
         first = dict(rejected[0])
         first["monotonic_preserved"] = True
@@ -332,6 +353,10 @@ def _merge_eligibility_group(rows: Sequence[Mapping[str, Any]]) -> dict[str, Any
     for u in unassessed_rows:
         required_missing_dims.update(_parse_dim_list(u.get("missing_dimensions_json")))
 
+    backbone_use = ordered[0].get("downstream_purpose") == PURPOSE_BACKBONE
+    if backbone_use:
+        required_missing_dims.discard("all_atom_sidechains")
+
     new_verified_dims: set[str] = set()
     latest_grant: dict[str, Any] | None = None
     for r in ordered:
@@ -344,6 +369,8 @@ def _merge_eligibility_group(rows: Sequence[Mapping[str, Any]]) -> dict[str, Any
         st = r.get("eligibility_status")
         if st not in ELIGIBLE_STATUSES:
             continue
+        if st == "BACKBONE_ONLY_ELIGIBLE" and backbone_use:
+            r_miss = [dim for dim in r_miss if dim != "all_atom_sidechains"]
         if r_miss:
             continue
         if had_unassessed:
@@ -423,6 +450,7 @@ def record_receipt_and_eligibility(
         ON CONFLICT(job_id) DO UPDATE SET
             receipt_artifact_ref=excluded.receipt_artifact_ref,
             receipt_sha256=excluded.receipt_sha256,
+            operator_version=excluded.operator_version,
             overall_scientific_verdict=excluded.overall_scientific_verdict,
             schema_valid=excluded.schema_valid,
             chiral_inversion_count=excluded.chiral_inversion_count,
@@ -471,14 +499,16 @@ def record_receipt_and_eligibility(
         ver_json = json.dumps(list(entry.get("verified_dimensions") or ()), sort_keys=True)
         ev_id = int(entry.get("settlement_event_id") if entry.get("settlement_event_id") is not None else settlement_event_id)
 
+        correction = entry.get("scope_correction") if receipt_doc.get("scope_verifier_version") == "gx.scoped_structure/1" else None
+        correction = correction or {}
         tx.execute(
             """
             INSERT INTO p0_consumption_eligibility_log(
                 run_id, member_id, structure_sha256, criteria_sha256, downstream_purpose,
                 job_id, artifact_ref, output_name, cohort_artifact_ref,
                 eligibility_status, reason, missing_dimensions_json, verified_dimensions_json,
-                receipt_artifact_ref, receipt_sha256, settlement_event_id, recorded_at
-            ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                receipt_artifact_ref, receipt_sha256, settlement_event_id, recorded_at, scope_correction_json
+            ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
             """,
             (
                 run_id,
@@ -498,6 +528,7 @@ def record_receipt_and_eligibility(
                 receipt_sha256,
                 ev_id,
                 now,
+                json.dumps(correction, sort_keys=True) if correction else None,
             ),
         )
 
@@ -513,6 +544,12 @@ def record_receipt_and_eligibility(
         merged_status = str(merged["eligibility_status"])
         legacy_status = "INELIGIBLE_REJECTED" if merged_status == NATIVE_EMPTY_STATUS else merged_status
 
+        if correction.get("prior_receipt_sha256"):
+            tx.execute("""DELETE FROM p0_consumption_eligibility WHERE run_id=? AND member_id=?
+                          AND structure_sha256=? AND downstream_purpose=? AND job_id=? AND receipt_sha256=?
+                          AND receipt_artifact_ref=? AND reason=? AND eligibility_status='INELIGIBLE_REJECTED'""",
+                       (run_id, member_id, struct_sha, purpose, job_id, correction["prior_receipt_sha256"],
+                        correction["prior_receipt_ref"], correction["prior_reason"]))
         tx.execute(
             """
             INSERT INTO p0_consumption_eligibility(
@@ -590,6 +627,39 @@ def _is_historical_cold_replay(conn: sqlite3.Connection, run_id: str) -> bool:
     return False
 
 
+def reported_scope_corrections(conn, run_id, through_event):
+    """Project receipt corrections known at the report cursor, retaining the original decision."""
+    cols = {r[1] for r in conn.execute("PRAGMA table_info(p0_consumption_eligibility_log)")}
+    if "scope_correction_json" not in cols:
+        return []
+    results = []
+    for row in conn.execute(
+        """SELECT * FROM p0_consumption_eligibility_log
+           WHERE run_id=? AND settlement_event_id<=? AND scope_correction_json IS NOT NULL ORDER BY log_id""",
+        (run_id, through_event),
+    ):
+        key = ("job_id", "member_id", "structure_sha256", "criteria_sha256", "downstream_purpose")
+        history = conn.execute(
+            """SELECT * FROM p0_consumption_eligibility_log WHERE run_id=? AND member_id=?
+               AND structure_sha256=? AND criteria_sha256=? AND downstream_purpose=? AND settlement_event_id<=?""",
+            (run_id, row["member_id"], row["structure_sha256"], row["criteria_sha256"], row["downstream_purpose"], through_event),
+        )
+        current = _merge_eligibility_group([dict(r) for r in history])
+        results.append({**{k: row[k] for k in key}, **json.loads(row["scope_correction_json"]),
+                        "review_receipt_ref": row["receipt_artifact_ref"], "review_receipt_sha256": row["receipt_sha256"],
+                        "effective_status": current["eligibility_status"], "effective_reason": current["reason"]})
+    return results
+
+
+def _raw_connectivity_projection(row):
+    verified = set(json.loads(row.get("verified_dimensions_json") or "[]"))
+    if ("measured_cyclic_geometry" in verified and "original_covalent_connectivity" not in verified
+            and row["eligibility_status"] in ELIGIBLE_STATUSES):
+        return {**row, "downstream_purpose": PURPOSE_RAW_COVALENT,
+                "eligibility_status": "INELIGIBLE_UNASSESSED", "reason": "missing_original_covalent_connectivity"}
+    return {**row, "downstream_purpose": PURPOSE_RAW_COVALENT}
+
+
 def _query_eligibility_rows(
     conn: sqlite3.Connection,
     run_id: str,
@@ -602,6 +672,11 @@ def _query_eligibility_rows(
     through_event: int | None = None,
     criteria_sha256: str | None = None,
 ) -> list[dict[str, Any]]:
+    if purpose == PURPOSE_RAW_COVALENT:
+        general = _query_eligibility_rows(conn, run_id, artifact_ref=artifact_ref, structure_sha256=structure_sha256,
+                                          job_id=job_id, purpose=PURPOSE_GENERAL, member_id=member_id,
+                                          through_event=through_event, criteria_sha256=criteria_sha256)
+        return [_raw_connectivity_projection(row) for row in general]
     has_log = _has_table(conn, "p0_consumption_eligibility_log")
     strict_filter = (through_event is not None) or bool(criteria_sha256)
     if has_log:
@@ -761,6 +836,55 @@ def _check_sliced_parent_ref(conn: sqlite3.Connection, run_id: str, art_row: sql
     return None
 
 
+def _coordinate_identity(assets, artifact):
+    """Bind coordinate findings to atoms independently of file comments and annotation blocks."""
+    from gx_struct_math import parse_structure_text
+    data = assets.read_bytes(artifact["artifact_ref"], expected_sha256=artifact["sha256"])
+    parsed = parse_structure_text(data.decode("utf-8"), source_path=artifact["rel_path"], strip_origin_sidechains=False)
+    return frozenset(
+        (chain.chain_id, residue.auth_seq_id, residue.ins_code, residue.comp_id, atom.atom_name,
+         atom.element, atom.coord)
+        for chain in parsed.chains.values() for residue in chain.residues for atom in residue.atoms.values()
+    )
+
+
+def _coordinate_parent_refutations(conn, artifact, run_id, purpose, through_event, criteria_sha256):
+    from ..artifacts import ArtifactService
+    if not _has_table(conn, "p0_derived_transforms"):
+        return []
+    # Follow the host's registered transform inputs. The child's own positive
+    # receipt and the rendering of the new file cannot replace parent measurements.
+    parents = conn.execute("""
+        WITH RECURSIVE lineage(ref, sha) AS (
+            SELECT ?, ?
+            UNION
+            SELECT p.key, p.value
+            FROM lineage JOIN p0_derived_transforms d ON d.artifact_ref=lineage.ref AND d.artifact_sha256=lineage.sha
+            JOIN json_each(d.parent_sha256s_json) p
+            WHERE d.run_id=?
+        )
+        SELECT a.artifact_ref,a.sha256,a.rel_path FROM lineage
+        JOIN artifacts a ON a.artifact_ref=lineage.ref AND a.sha256=lineage.sha
+        WHERE a.run_id=? AND a.artifact_ref<>? AND a.published=1
+    """, (artifact["artifact_ref"], artifact["sha256"], run_id, run_id, artifact["artifact_ref"]))
+    assets = ArtifactService(conn)
+    child_atoms = None
+    inherited = []
+    for parent in parents:
+        if not str(parent["rel_path"]).lower().endswith((".pdb", ".cif", ".mmcif")):
+            continue
+        records = _query_eligibility_rows(conn, run_id, artifact_ref=parent["artifact_ref"],
+                                          structure_sha256=parent["sha256"], purpose=purpose,
+                                          through_event=through_event, criteria_sha256=criteria_sha256)
+        refutations = [r for r in records if r["eligibility_status"] in REFUTATION_STATUSES]
+        if refutations:
+            if child_atoms is None:
+                child_atoms = _coordinate_identity(assets, artifact)
+            if child_atoms and child_atoms == _coordinate_identity(assets, parent):
+                inherited.extend(refutations)
+    return inherited
+
+
 def check_artifact_consumable(
     conn: sqlite3.Connection,
     run_id: str,
@@ -835,6 +959,8 @@ def check_artifact_consumable(
             through_event=through_event,
             criteria_sha256=criteria_sha256,
         )
+    if art_kind == "derived_transform" and is_struct_file:
+        rows.extend(_coordinate_parent_refutations(conn, art, run_id, purpose, through_event, criteria_sha256))
     if not rows and is_cohort:
         parent_ref = _check_sliced_parent_ref(conn, run_id, art)
         if parent_ref:

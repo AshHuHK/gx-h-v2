@@ -20,17 +20,19 @@ Runs STRICTLY OUTSIDE SQLite write transactions (`assert not conn.in_transaction
 from __future__ import annotations
 
 from functools import lru_cache
+from itertools import islice
 import hashlib
 import json
 from pathlib import Path
 import sqlite3
-from typing import Any, Mapping, Sequence
+from typing import Any, Collection, Mapping, Sequence
 
 import gx_struct_math as sm
 
 from .. import config
 from ..artifacts import ArtifactService
 from ..domain import ids
+from ..errors import GxError
 from . import consumption_gate, handoff_adapters
 
 RECEIPT_SCHEMA = "gx.sci_verification_receipt/1"
@@ -156,18 +158,54 @@ def _load_science_io_schema() -> dict[str, Any]:
 
 @lru_cache(maxsize=2)
 def _draft202012_validator():
-    try:
-        import jsonschema  # type: ignore[import-untyped]
-    except ImportError:
-        return None
-    schema = _load_science_io_schema()
-    return jsonschema.Draft202012Validator(schema)
+    from jsonschema import Draft202012Validator
+
+    return Draft202012Validator(_load_science_io_schema())
+
+
+def _schema_error_lines(error):
+    # Draft errors on a closed object point at its parent. Give the consumer the
+    # unexpected field and its original value without embedding the entire document.
+    if error.validator == "additionalProperties" and not error.schema.get("patternProperties"):
+        for name in sorted(error.instance.keys() - error.schema.get("properties", {}).keys()):
+            part = str(name).replace("~", "~0").replace("/", "~1")
+            path = _schema_pointer(error.absolute_path) + "/" + part
+            yield f"{path}: expected no additional property; actual {repr(error.instance[name])[:100]}"
+        return
+    if error.context:
+        for child in error.context:
+            yield from _schema_error_lines(child)
+        return
+    path = _schema_pointer(error.absolute_path) or "/"
+    yield f"{path}: {error.message[:240]}"
+
+
+def _schema_pointer(path):
+    return "".join("/" + str(part).replace("~", "~0").replace("/", "~1") for part in path)
+
+
+def _science_schema_errors(validator, doc):
+    for error in validator.iter_errors(doc):
+        if error.validator != "oneOf" or error.path:
+            yield from _schema_error_lines(error)
+            continue
+        # Each released root branch has a distinct schema tag. Only that branch
+        # explains a malformed versioned document; the sibling errors are expected.
+        schema_id = doc["schema"]
+        branches = validator.schema["oneOf"]
+        for index, branch in enumerate(branches):
+            definition = validator.schema["$defs"][branch["$ref"].rsplit("/", 1)[1]]
+            if definition["properties"]["schema"]["const"] == schema_id:
+                for cause in error.context:
+                    if cause.relative_schema_path[0] == index:
+                        yield from _schema_error_lines(cause)
+                break
+        else:
+            yield f"/schema: expected a released science I/O schema; actual {schema_id!r}"
 
 
 def validate_science_io_document(doc: Any) -> dict[str, Any]:
-    """Validate a GX science I/O JSON document against `contracts/science_io.schema.json`
-    using Draft 2020-12 JSON Schema validation.
-    """
+    """Validate versioned scientific outputs against the released Draft 2020-12 schema."""
     if not isinstance(doc, Mapping):
         return {"checked": True, "validator": "draft_2020_12", "valid": False, "errors": ["Document is not a JSON object"]}
     schema_id = str(doc.get("schema") or "")
@@ -180,42 +218,13 @@ def validate_science_io_document(doc: Any) -> dict[str, Any]:
     )):
         return {"checked": False, "validator": "skipped_non_science_io", "valid": True, "errors": []}
 
-    validator = _draft202012_validator()
-    if validator is not None:
-        errors = []
-        for err in validator.iter_errors(dict(doc)):
-            path_str = ".".join(str(p) for p in err.path) or "$"
-            errors.append(f"{path_str}: {err.message[:240]}")
-        return {
-            "checked": True,
-            "validator": "jsonschema.Draft202012Validator",
-            "schema_id": schema_id,
-            "valid": len(errors) == 0,
-            "errors": errors[:25],
-        }
-
-    # Minimal stdlib structural check when running inside an interpreter without jsonschema installed
-    errors = []
-    if schema_id.startswith("gx.candidate_cohort/"):
-        for req in ("schema", "cohort_id", "target_id", "candidates"):
-            if req not in doc:
-                errors.append(f"$: missing required property {req!r}")
-        if not isinstance(doc.get("candidates"), list):
-            errors.append("$.candidates: must be a list")
-    elif schema_id.startswith("gx.target_spec/"):
-        for req in ("schema", "target_id", "entities"):
-            if req not in doc:
-                errors.append(f"$: missing required property {req!r}")
-    elif schema_id.startswith("gx.evaluation_criteria/"):
-        for req in ("schema", "criteria_version", "target_spec_sha256", "dimensions"):
-            if req not in doc:
-                errors.append(f"$: missing required property {req!r}")
+    errors = list(islice(_science_schema_errors(_draft202012_validator(), dict(doc)), 25))
     return {
         "checked": True,
-        "validator": "stdlib_fallback",
+        "validator": "jsonschema.Draft202012Validator",
         "schema_id": schema_id,
-        "valid": len(errors) == 0,
-        "errors": errors[:25],
+        "valid": not errors,
+        "errors": errors,
     }
 
 
@@ -239,6 +248,7 @@ def _extract_target_intent(target_spec: Mapping[str, Any] | None) -> dict[str, A
     if not isinstance(target_spec, Mapping):
         return {
             "target_id": None,
+            "target_chains": [],
             "locked_receptors": {},
             "binder_chains": [],
             "hotspots": [],
@@ -250,6 +260,7 @@ def _extract_target_intent(target_spec: Mapping[str, Any] | None) -> dict[str, A
             "fixed_receptor_required": False,
         }
     locked_receptors: dict[str, str] = {}
+    target_chains: list[str] = []
     binder_chains: list[str] = []
     for ent in target_spec.get("entities") or ():
         if not isinstance(ent, Mapping):
@@ -257,8 +268,10 @@ def _extract_target_intent(target_spec: Mapping[str, Any] | None) -> dict[str, A
         role = str(ent.get("role") or "").lower()
         ch = str(ent.get("chain") or "").strip()
         seq = str(ent.get("sequence") or "").strip()
-        if role in ("target", "receptor") and ch and seq:
-            locked_receptors[ch] = seq
+        if role in ("target", "receptor") and ch:
+            target_chains.append(ch)
+            if seq:
+                locked_receptors[ch] = seq
         elif role in ("binder", "design", "designed", "ligand", "ligand_protein") and ch:
             binder_chains.append(ch)
     hotspots = list(target_spec.get("hotspot_residues") or target_spec.get("hotspots") or ())
@@ -274,6 +287,7 @@ def _extract_target_intent(target_spec: Mapping[str, Any] | None) -> dict[str, A
     cyclic_req = bool(isinstance(dc, Mapping) and dc.get("cyclic") is True)
     return {
         "target_id": target_spec.get("target_id"),
+        "target_chains": target_chains,
         "locked_receptors": locked_receptors,
         "binder_chains": binder_chains,
         "hotspots": hotspots,
@@ -397,12 +411,35 @@ def _candidate_declared_shas(cd: Mapping[str, Any]) -> tuple[str | None, set[str
     return primary, set(ordered)
 
 
+def _coordinate_members(candidates):
+    for candidate in candidates:
+        if not isinstance(candidate, Mapping):
+            continue
+        members = [m for m in candidate.get("conformer_members", ()) if isinstance(m, Mapping)]
+        if not members:
+            yield candidate
+            continue
+        parent = dict(candidate)
+        parent.pop("conformer_members", None)
+        parent_sha, _ = _candidate_declared_shas(parent)
+        if parent_sha and not any(m.get("conformer_structure_sha256") == parent_sha for m in members):
+            yield parent
+        for member in members:
+            if member.get("evaluation_id") == parent.get("evaluation_id"):
+                yield {**parent, **member}
+            else:
+                shared = {k: parent[k] for k in ("candidate_id", "chemistry", "closure_endpoints", "chain_mapping")
+                          if k in parent}
+                yield {**shared, **member}
+
+
 def _resolve_closure_requirement(
     capability: str,
     target_intent: Mapping[str, Any],
     criteria_intent: Mapping[str, Any],
     matched_cand: Mapping[str, Any] | None,
     boltz_preflight: Mapping[str, Any] | None,
+    *, chain_id: str | None = None,
 ) -> tuple[str, bool]:
     """Resolve `(chemistry_label, cyclic_closure_required)` without falsely defaulting linear proteins to cyclic.
 
@@ -455,18 +492,24 @@ def _resolve_closure_requirement(
     # 3. Boltz preflight explicit cyclic declaration
     if isinstance(boltz_preflight, Mapping):
         exp_chains = boltz_preflight.get("expected_chains")
-        has_exp_cyclic = isinstance(exp_chains, Mapping) and any(
-            isinstance(v, Mapping) and (v.get("cyclic") is True or int(v.get("cyclic_period") or 0) > 0)
-            for v in exp_chains.values()
-        )
-        has_parsed_cyclic = int(boltz_preflight.get("cyclic_period") or 0) > 0
-        has_exp_bonds = bool(boltz_preflight.get("expected_bonds"))
-        if has_exp_cyclic or has_parsed_cyclic or has_exp_bonds:
-            return "head_to_tail_amide", True
+        if chain_id and isinstance(exp_chains, Mapping):
+            declared = exp_chains.get(chain_id)
+            if isinstance(declared, Mapping):
+                if declared.get("cyclic") or declared.get("cyclic_period"):
+                    return "head_to_tail_amide", True
+                if declared.get("cyclic") is False:
+                    return "linear", False
+        # Explicit endpoint pairs apply only to the chain carrying both endpoints.
+        for bond in boltz_preflight.get("expected_bonds") or ():
+            if not isinstance(bond, Mapping):
+                continue
+            ends = (bond.get("atom1"), bond.get("atom2"))
+            if chain_id and all(isinstance(e, (list, tuple)) and e and e[0] == chain_id for e in ends):
+                return str(bond.get("kind") or "head_to_tail_amide"), True
 
-    # 4. Method contract fallback: ONLY cyclic/macrocycle capabilities imply cyclic closure when chemistry omitted
+    # Known method contracts can supply a legacy candidate default.
     cap_base = str(capability or "").split("@")[0].strip().lower()
-    if cap_base in _CYCLIC_CAPABILITY_BASES or "macrocycle" in cap_base or "cyclic" in cap_base:
+    if cap_base in _CYCLIC_CAPABILITY_BASES:
         return "head_to_tail_amide", True
 
     # 5. Ordinary linear proteins omitting optional chemistry NEVER default to cyclic closure checks
@@ -593,36 +636,24 @@ def _validate_boltz_preflight_self_consistency(
                 )
 
     # Cyclization-mechanism check on `parsed_bonds` vs `cyclic_period`:
-    exp_cyclic_any = isinstance(exp_chains, Mapping) and any(
-        isinstance(v, Mapping) and (v.get("cyclic") is True or int(v.get("cyclic_period") or 0) > 0)
-        for v in exp_chains.values()
-    )
-    parsed_cyclic_any = isinstance(parsed_chains, list) and any(
-        isinstance(c, Mapping) and int(c.get("cyclic_period") or 0) > 0
-        for c in parsed_chains
-    )
-    has_non_ht_exp_bonds = isinstance(exp_bonds, list) and any(
-        not (
-            isinstance(b, Mapping)
-            and str(b.get("kind") or "").strip().lower() in ("head_to_tail_amide", "head_to_tail")
-        )
-        for b in exp_bonds
-    )
-    chem_low = str(chemistry_label or "").strip().lower()
-    is_head_to_tail = chem_low in ("", "head_to_tail_amide", "head_to_tail") and not has_non_ht_exp_bonds
-    needs_cyclic_constraint = bool(
-        cyclic_required or exp_cyclic_any or parsed_cyclic_any or (isinstance(exp_bonds, list) and len(exp_bonds) > 0)
-    )
-    if needs_cyclic_constraint:
-        head_to_tail_period_confirmed = False
-        if is_head_to_tail:
-            if ligand_chain_id and ligand_chain_id in p_by_name:
-                head_to_tail_period_confirmed = ligand_chain_id in valid_cyclic_period_chains
-            else:
-                head_to_tail_period_confirmed = bool(valid_cyclic_period_chains)
-        if not head_to_tail_period_confirmed:
-            if not isinstance(parsed_bonds, list) or len(parsed_bonds) == 0:
-                problems.append("boltz_cyclic_bonds_empty")
+    expected_for_chain = (exp_chains or {}).get(ligand_chain_id, {}) if isinstance(exp_chains, Mapping) else {}
+    parsed_for_chain = p_by_name.get(ligand_chain_id, {})
+    chain_bonds = []
+    for bond in exp_bonds or ():
+        ends = (bond.get("atom1"), bond.get("atom2")) if isinstance(bond, Mapping) else ()
+        if ends and all(isinstance(ep, (list, tuple)) and ep and ep[0] == ligand_chain_id for ep in ends):
+            chain_bonds.append(bond)
+    needs_constraint = (cyclic_required or expected_for_chain.get("cyclic") or expected_for_chain.get("cyclic_period")
+                        or parsed_for_chain.get("cyclic_period") or chain_bonds)
+    if needs_constraint:
+        head_tail = str(chemistry_label or "").lower() in ("", "head_to_tail_amide", "head_to_tail")
+        head_tail = head_tail and all(b.get("kind") in ("head_to_tail_amide", "head_to_tail") for b in chain_bonds)
+        native_period = head_tail and ligand_chain_id in valid_cyclic_period_chains
+        parsed_chain_bond = any(isinstance(b, list) and len(b) == 2 and
+                                all(isinstance(ep, list) and ep and ep[0] == ligand_chain_id for ep in b)
+                                for b in (parsed_bonds or ()))
+        if not native_period and not parsed_chain_bond:
+            problems.append("boltz_cyclic_bonds_empty")
 
     # Cross-check parsed_bonds endpoint residue identities against actual coordinates!
     if isinstance(parsed_bonds, list) and parsed.chains:
@@ -774,7 +805,7 @@ def _collect_layer2_model_actual_read(
 def _infer_ligand_and_receptor_chains(
     struct: sm.ParsedStructure,
     *,
-    locked_receptors: Mapping[str, str],
+    locked_receptors: Collection[str],
     chain_mapping: Mapping[str, Any] | None = None,
 ) -> tuple[str | None, str | None]:
     """Identify (receptor_chain_id, ligand_chain_id) cleanly without guessing over explicit mappings."""
@@ -812,10 +843,56 @@ def _infer_ligand_and_receptor_chains(
         lig_id = lig_id or ordered[0].chain_id
         rec_id = ordered[-1].chain_id if ordered[-1].chain_id != lig_id else None
     elif lig_id is None:
-        others = [c for cid, c in struct.chains.items() if cid != rec_id]
+        others = [c for cid, c in struct.chains.items()
+                  if cid != rec_id and cid not in locked_receptors and c.label_asym_id not in locked_receptors]
         if others:
             lig_id = min(others, key=lambda c: c.length).chain_id
     return rec_id, lig_id
+
+
+def _previous_scope_corrections(conn, assets, run_id, job_id, structures, rows):
+    if not conn or not consumption_gate._has_table(conn, "p0_sci_verification_receipts"):
+        return
+    previous = conn.execute(
+        "SELECT receipt_artifact_ref, receipt_sha256 FROM p0_sci_verification_receipts WHERE run_id=? AND job_id=?",
+        (run_id, job_id),
+    ).fetchone()
+    if not previous or not previous[0]:
+        return
+    try:
+        old = json.loads(assets.read_bytes(previous[0], expected_sha256=previous[1]))
+    except (GxError, OSError, ValueError):
+        # Unavailable historical bytes cannot support a correction.
+        return
+    if (not isinstance(old, Mapping) or old.get("scope_verifier_version") or old.get("operator_version") != sm.OPERATOR_VERSION
+            or old.get("run_id") != run_id or old.get("job_id") != job_id):
+        return
+    old_structures = {s["sha256"]: s for s in (old.get("layer3_coordinate_recomputation") or {}).get("structures", ())}
+    now = {s["sha256"]: s for s in structures}
+    def key(row):
+        return tuple(row.get(k) for k in ("structure_sha256", "output_name", "member_id",
+                                          "criteria_sha256", "downstream_purpose"))
+    old_rows = {key(row): row for row in old.get("consumption_eligibility", ())}
+    for row in rows:
+        prior = old_rows.get(key(row))
+        if not prior or prior["eligibility_status"] != "INELIGIBLE_REJECTED":
+            continue
+        sha = row["structure_sha256"]
+        old_s, new_s = old_structures.get(sha, {}), now.get(sha, {})
+        reason = prior.get("reason", "")
+        if (new_s.get("evaluated_role") == "target" and new_s.get("cyclic_required") is False
+                and old_s.get("ligand_chain") == new_s.get("receptor_chain") and old_s.get("cyclic_required")
+                and (old_s.get("closure") or {}).get("verdict") == "FAIL"
+                and all(r in {"missing_required_struct_conn", "residual_oxt_present"} or r.startswith("closure_bond_out_of_range(")
+                        for r in reason.split("; "))):
+            correction = "old_closure_check_applied_to_linear_target"
+        elif (reason == "missing_required_struct_conn" and (new_s.get("closure") or {}).get("verdict") == "PASS"
+                and (new_s.get("closure") or {}).get("struct_conn_required") is False):
+            correction = "geometry_use_does_not_require_original_connection_table"
+        else:
+            continue
+        row["scope_correction"] = {"prior_receipt_sha256": previous[1], "prior_receipt_ref": previous[0],
+                                   "basis": correction, "prior_reason": reason, "verifier_version": "gx.scoped_structure/1"}
 
 
 def verify_staged_job_outputs(
@@ -861,13 +938,25 @@ def verify_staged_job_outputs(
         except Exception:
             target_spec_doc = None
 
+    # Preparation publishes its TargetSpec in the same batch as the coordinates.
+    # Bind that declaration to the bytes it describes, even before publication.
+    output_spec = staged_docs.get("target-spec.json")
+    output_spec_path = staged_files.get("target-spec.json")
+    if output_spec is None and output_spec_path:
+        output_spec = _safe_load_json_file(output_spec_path[0])
+    declared_target = (output_spec or {}).get("structure") or {}
+    prep_sha = declared_target.get("sha256") if isinstance(declared_target, Mapping) else None
+    emitted_target = bool(prep_sha and any(sha == prep_sha for _, sha in staged_files.values()))
+    if target_spec_doc is None and emitted_target:
+        target_spec_doc = output_spec
+
     if criteria_doc is None and assets is not None and "evaluation_criteria" in input_pins:
         try:
             ec_pin = input_pins["evaluation_criteria"]
             criteria_doc = json.loads(assets.read_bytes(ec_pin["artifact_ref"], expected_sha256=ec_pin["sha256"]))
         except Exception:
             criteria_doc = None
-    if criteria_doc is None and isinstance(target_spec_doc, Mapping) and isinstance(target_spec_doc.get("evaluation_criteria"), Mapping):
+    if criteria_doc is None and not emitted_target and isinstance(target_spec_doc, Mapping) and isinstance(target_spec_doc.get("evaluation_criteria"), Mapping):
         criteria_doc = target_spec_doc["evaluation_criteria"]
 
     if explicit_reference_structure is not None and explicit_reference_structure.is_file():
@@ -889,6 +978,8 @@ def verify_staged_job_outputs(
                     pass
 
     target_intent = _extract_target_intent(target_spec_doc)
+    target_structure = (target_spec_doc or {}).get("structure") or {}
+    declared_target_sha = target_structure.get("sha256") if isinstance(target_structure, Mapping) else None
     criteria_intent = _extract_criteria_intent(criteria_doc)
 
     # Load bound prepared target structure (e.g., prepared-target.cif) for unified residue resolution
@@ -920,6 +1011,7 @@ def verify_staged_job_outputs(
     # Resolve bound TargetSpec & EvaluationCriteria SHA-256 for Layer 1 and eligibility rows
     target_spec_sha_bound = (
         str(input_pins.get("target_spec", {}).get("sha256") or "").strip()
+        or (output_spec_path[1] if emitted_target and output_spec_path else None)
         or (str(target_spec_doc.get("target_spec_sha256") or "").strip() if isinstance(target_spec_doc, Mapping) else "")
         or None
     )
@@ -1021,7 +1113,7 @@ def verify_staged_job_outputs(
     cand_by_basename: dict[str, list[dict[str, Any]]] = {}
     cand_list: list[dict[str, Any]] = []
     if isinstance(cohort_doc, Mapping):
-        for idx, c in enumerate(cohort_doc.get("candidates") or ()):
+        for idx, c in enumerate(_coordinate_members(cohort_doc.get("candidates") or ())):
             if not isinstance(c, Mapping):
                 continue
             cd = dict(c)
@@ -1043,6 +1135,7 @@ def verify_staged_job_outputs(
                 cand_by_sha.setdefault(dsha, []).append(cd)
 
     matched_cand_indices: set[int] = set()
+    ambiguous_indices: set[int] = set()
     sha_mismatched_cand_indices: set[int] = set()
 
     struct_reports: list[dict[str, Any]] = []
@@ -1132,9 +1225,15 @@ def verify_staged_job_outputs(
             matched_cand = sha_hits[0]
         elif len(sha_hits) > 1:
             # Prefer the candidate whose declared basename also matches out_name
-            matched_cand = next((c for c in sha_hits if out_basename in (c.get("_basenames") or set())), sha_hits[0])
+            named = [c for c in sha_hits if out_basename in c["_basenames"]]
+            primary = [c for c in (named or sha_hits) if c["_primary_declared_sha"] == sha_low]
+            candidates = primary or named or sha_hits
+            if len(candidates) == 1:
+                matched_cand = candidates[0]
+            else:
+                ambiguous_indices.update(c["_index"] for c in candidates)
         sha_mismatch_detail: dict[str, Any] | None = None
-        if matched_cand is None:
+        if matched_cand is None and not sha_hits:
             by_name = cand_by_basename.get(out_basename, [])
             probe_cand: dict[str, Any] | None = None
             explicit_name_hit = False
@@ -1166,7 +1265,7 @@ def verify_staged_job_outputs(
         cand_cm = (matched_cand.get("chain_mapping") if isinstance(matched_cand, Mapping) else None) or chain_mapping
         rec_id, lig_id = _infer_ligand_and_receptor_chains(
             parsed,
-            locked_receptors=target_intent["locked_receptors"],
+            locked_receptors=target_intent["target_chains"],
             chain_mapping=cand_cm,
         )
 
@@ -1193,10 +1292,33 @@ def verify_staged_job_outputs(
                 }
             total_receptor_mutations += rec_mutations
 
+        target_closures = {}
+        for target_chain in target_intent["target_chains"]:
+            source = bound_target_struct
+            if source is None and sha == declared_target_sha:
+                source = parsed
+            if source is None or source.chain(target_chain) is None:
+                continue
+            declared = sm.check_specified_closure(source, target_chain, require_struct_conn=True)
+            if declared.get("matching_original_struct_conn_count"):
+                target_closures[target_chain] = sm.check_specified_closure(
+                    parsed, target_chain, require_struct_conn=True
+                )
+                target_closure = target_closures[target_chain]
+                if target_closure.get("verdict") == "PASS" and not target_closure.get("matching_original_struct_conn_count"):
+                    target_closure.update(verdict="FAIL", struct_conn_ok=False, reason="missing_required_raw_struct_conn")
+
         # Determine whether cyclic closure is actually required for this structure
-        cand_chem_label, cyclic_required = _resolve_closure_requirement(
-            capability, target_intent, criteria_intent, matched_cand, boltz_preflight
-        )
+        target_only = bool(rec_id and not lig_id and sha == declared_target_sha and matched_cand is None)
+        if target_only:
+            # Only a declaration on these receptor endpoints binds the receptor.
+            # Design constraints in a preparation TargetSpec describe the future binder.
+            cyclic_required = rec_id in target_closures
+            cand_chem_label = "head_to_tail_amide" if cyclic_required else "linear"
+        else:
+            cand_chem_label, cyclic_required = _resolve_closure_requirement(
+                capability, target_intent, criteria_intent, matched_cand, boltz_preflight, chain_id=lig_id
+            )
         boltz_problems = _validate_boltz_preflight_self_consistency(
             boltz_preflight,
             parsed,
@@ -1223,8 +1345,7 @@ def verify_staged_job_outputs(
             lig_id is None
             and rec_id is not None
             and len(parsed.chains) == 1
-            and not cyclic_required
-            and not target_intent.get("binder_chains")
+            and (target_only or (not cyclic_required and not target_intent.get("binder_chains")))
         )
         eval_chain_id = lig_id or (rec_id if single_chain_target_only else None)
 
@@ -1240,7 +1361,7 @@ def verify_staged_job_outputs(
             ref_lig_ch = None
             if ref_struct_parsed is not None:
                 ref_rec_id, ref_lig_id = _infer_ligand_and_receptor_chains(
-                    ref_struct_parsed, locked_receptors=target_intent["locked_receptors"]
+                    ref_struct_parsed, locked_receptors=target_intent["target_chains"]
                 )
                 ref_pick = ref_rec_id if single_chain_target_only else ref_lig_id
                 if ref_pick:
@@ -1264,16 +1385,8 @@ def verify_staged_job_outputs(
             )
             ep_a = cand_ce.get("endpoint_a") or cand_ce.get("a") or target_intent.get("endpoint_a")
             ep_b = cand_ce.get("endpoint_b") or cand_ce.get("b") or target_intent.get("endpoint_b")
-            cap_base_l = str(capability or "").split("@")[0].lower()
-            is_raw_backbone_gen = cap_base_l in (
-                "rfd4-macrocycle-design", "rfd4-binder-design",
-                "macrocycle-boltzgen-generate", "rfpeptides-macrocycle-design",
-            )
-            require_conn_here = cyclic_required and (not is_raw_backbone_gen)
-            if isinstance(criteria_doc, Mapping):
-                gdim = (criteria_doc.get("dimensions") or {}).get("geometry") or {}
-                if isinstance(gdim, Mapping) and gdim.get("require_struct_conn") is not None:
-                    require_conn_here = bool(gdim["require_struct_conn"]) and cyclic_required
+            gdim = ((criteria_doc or {}).get("dimensions") or {}).get("geometry") or {}
+            require_conn_here = bool(cyclic_required and (target_only or gdim.get("require_struct_conn")))
             closure_rep = sm.check_specified_closure(
                 parsed,
                 eval_chain_id,
@@ -1283,6 +1396,22 @@ def verify_staged_job_outputs(
                 bond_range_angstrom=bond_range,
                 require_struct_conn=require_conn_here,
             )
+            topology = (matched_cand or {}).get("topology_evidence") or {}
+            raw_connectivity = topology.get("raw_model_connectivity") or {}
+            annotation = topology.get("gx_added_annotation") or {}
+            original_connection = bool(closure_rep.get("matching_original_struct_conn_count"))
+            if annotation.get("appended"):
+                raw_sha = ((matched_cand or {}).get("evaluation_lineage") or {}).get("raw_structure_sha256")
+                raw_path = next((path for path, digest in staged_files.values() if digest == raw_sha), None)
+                original_connection = False
+                if raw_path and raw_connectivity.get("present") is True:
+                    raw_structure = sm.parse_structure_file(raw_path)
+                    original_connection = bool(sm.check_specified_closure(
+                        raw_structure, eval_chain_id, chemistry=cand_chem_label, endpoint_a=ep_a, endpoint_b=ep_b,
+                        bond_range_angstrom=bond_range, require_struct_conn=True,
+                    ).get("matching_original_struct_conn_count"))
+            if require_conn_here and not original_connection and closure_rep.get("verdict") == "PASS":
+                closure_rep.update(verdict="FAIL", struct_conn_ok=False, reason="missing_required_raw_struct_conn")
             if isinstance(closure_rep, dict) and not cyclic_required and cand_chem_label.lower() != "linear":
                 closure_rep["producer_chemistry"] = cand_chem_label
 
@@ -1318,6 +1447,9 @@ def verify_staged_job_outputs(
             "ligand_chain": lig_id,
             "cyclic_required": cyclic_required,
             "resolved_chemistry": cand_chem_label,
+            "evaluated_role": "target" if target_only else "candidate" if lig_id else None,
+            "topology_evidence": (matched_cand or {}).get("topology_evidence"),
+            "target_closures": target_closures,
             "structure_sha_mismatch": sha_mismatch_detail,
             "boltz_self_consistency_issues": boltz_problems,
             "ligand_summary": lig_summary,
@@ -1378,7 +1510,15 @@ def verify_staged_job_outputs(
             verified_dims.append("chirality")
         if closure_rep is not None and (closure_verdict == "PASS" or not closure_required):
             verified_dims.append("closure")
-        if not schema_validation["valid"]:
+        if closure_required and closure_verdict == "PASS":
+            verified_dims.append("measured_cyclic_geometry")
+            if original_connection:
+                verified_dims.append("original_covalent_connectivity")
+        if lig_all_atom_ok:
+            verified_dims.append("all_atom_sidechains")
+        if schema_validation["valid"]:
+            verified_dims.append("schema_validation")
+        else:
             missing_dims.append("schema_validation")
         if eval_chain_id is None:
             missing_dims.append("ligand_chain_unresolved")
@@ -1423,6 +1563,9 @@ def verify_staged_job_outputs(
             reason_str = f"plugin_verdict={plugin_overall} ({'; '.join(verdicts.get('rejection_reasons') or ()) or 'rejected'})"
             gen_status = "INELIGIBLE_CONTRADICTED" if plugin_overall == "CONTRADICTED" else "INELIGIBLE_REJECTED"
             bb_status = gen_status
+        elif any(item.get("verdict") == "FAIL" for item in target_closures.values()):
+            reason_str = "declared_target_closure_failed"
+            gen_status = bb_status = "INELIGIBLE_REJECTED"
         elif closure_failed:
             c_reasons = []
             if not (closure_rep or {}).get("bond_length_in_range"):
@@ -1438,6 +1581,10 @@ def verify_staged_job_outputs(
             reason_str = f"intra_ring_backbone_clashes({clash_rep.get('intra_ring_backbone_clash_count')})"
             gen_status = "INELIGIBLE_REJECTED"
             bb_status = "INELIGIBLE_REJECTED"
+        elif sha_hits and matched_cand is None:
+            reason_str = "ambiguous_coordinate_member"
+            missing_dims.append("structure_member_attribution")
+            gen_status = bb_status = "INELIGIBLE_UNASSESSED"
         elif not schema_validation["valid"]:
             reason_str = f"schema_validation_failed({'; '.join(schema_validation['errors'][:3])})"
             gen_status = "INELIGIBLE_UNASSESSED"
@@ -1509,7 +1656,12 @@ def verify_staged_job_outputs(
                 or layer1.get("evaluation_criteria_sha256")
                 or ""
             ).strip()
-            if primary_decl:
+            if cidx in ambiguous_indices:
+                status = "INELIGIBLE_UNASSESSED"
+                s_sha_val = str(primary_decl or "")
+                reason_val = "ambiguous_coordinate_member"
+                missing_d = ["structure_member_attribution"]
+            elif primary_decl:
                 status = "INELIGIBLE_CONTRADICTED"
                 s_sha_val = str(primary_decl)
                 reason_val = (
@@ -1711,12 +1863,14 @@ def verify_staged_job_outputs(
     else:
         overall_verdict = "VERIFIED" if schema_validation["valid"] else "UNASSESSED"
 
+    _previous_scope_corrections(conn, assets, run_id, job_id, struct_reports, eligibility_rows)
     return {
         "schema": RECEIPT_SCHEMA,
         "job_id": job_id,
         "run_id": run_id,
         "capability": capability,
         "operator_version": sm.OPERATOR_VERSION,
+        "scope_verifier_version": "gx.scoped_structure/1",
         "published_outputs": [
             {"output_name": name, "sha256": sha}
             for name, (_, sha) in sorted(staged_files.items())

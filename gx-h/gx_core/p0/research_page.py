@@ -714,6 +714,18 @@ def page(result):
     lines.append(tr(f"Decision {event} closed this study at event {closed}.", f"结题决定 {event} 已在事件 {closed} 生效。")
                  + " " + tr("[Full measurements, decision history and sources](result.json)",
                             "[完整量测、修订历史与来源](result.json)"))
+    if result.get("structure_scope_corrections"):
+        lines.extend(["", tr("## Structural evidence corrections", "## 结构证据适用范围更正"), ""])
+        for item in result["structure_scope_corrections"]:
+            basis = item["basis"]
+            if basis == "old_closure_check_applied_to_linear_target":
+                basis = tr("The original closure check was applied to the linear target.",
+                           "原闭环检查套用于线性靶点。")
+            elif basis == "geometry_use_does_not_require_original_connection_table":
+                basis = tr("The geometry assessment requires a measured distance.",
+                           "该用途以实测距离评价几何。")
+            lines.append(f'- {item["member_id"]} ({item["downstream_purpose"]}): {basis} '
+                         f'{item["effective_status"]}. {item["prior_receipt_ref"]} → {item["review_receipt_ref"]}')
     fallback = tr("Unresolved question (reference in result.json)", "未能还原的问题（索引见 result.json）")
     return re.sub(r"gap:[0-9a-f]{64}", lambda m:result["final_decision"].get("gap_questions", {}).get(m[0], fallback),
                   "\n".join(lines)) + "\n"

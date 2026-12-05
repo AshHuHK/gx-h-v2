@@ -45,6 +45,8 @@ class HandoffDeclarationAdmission(unittest.TestCase):
                 "structure": "backbone_downstream", "default": "general_downstream"}}, False, None),
             ("valid grouped", True, {"port_purposes": {
                 "input_A": "backbone_downstream", "input_a": "diagnostic_readonly"}}, True, None),
+            ("explicit controls", False, {"port_purposes": {
+                "controls": "backbone_downstream", "structure": "backbone_downstream"}}, False, None),
             ("historical opt-out", False, None, False, None),
             ("misspelled port", False, {"port_purposes": {"struture": "general_downstream"}},
              False, f"{port_path}.struture: unknown input port"),
@@ -85,6 +87,8 @@ class HandoffDeclarationAdmission(unittest.TestCase):
                 domain = owner.setdefault("applicable_domain", {})
                 if declaration is not None:
                     domain[extension] = declaration
+                if label in ("explicit controls", "valid fixed and default"):
+                    document["entry"]["argv_template"].append("{in.controls}")
                 if grouped:
                     document["entry"]["argv_template"].append("{inputs.json}")
                 (source / ref).write_text(json.dumps(bundle))
@@ -124,6 +128,12 @@ class HandoffDeclarationAdmission(unittest.TestCase):
                         receipt = shipped.attach(ctx, ref, package=registered)
                         capability = receipt["capability_version"]
                         self.assertEqual(capability, method + "@42")
+                        if label == "explicit controls":
+                            self.check_explicit_controls(conn, capability)
+                        if label == "valid fixed and default":
+                            bound = consumption_gate.registered_manifest(conn, capability)
+                            self.assertEqual(consumption_gate.resolve_port_purpose(
+                                capability, port_role="controls", manifest_doc=bound), ("audit_readonly", False))
                         if grouped:
                             self.check_grouped_purposes(conn, capability, declaration["port_purposes"])
 
@@ -149,3 +159,22 @@ class HandoffDeclarationAdmission(unittest.TestCase):
         result = consumption_gate.check_artifact_consumable(conn, run, artifact.artifact_ref, output_name="input_a", **kwargs)
         self.assertTrue(result["eligible"])
         self.assertEqual(result["purpose"], "diagnostic_readonly")
+
+    def check_explicit_controls(self, conn, capability):
+        run = "gxr_declared_controls"
+        _seed_run(conn, run)
+        consumption_gate.ensure_tables(conn)
+        artifact = ArtifactService(conn).publish_bytes(namespace=run, run_id=run, rel_path="measurement.json",
+            kind="attachment", media_type="application/json", data=b"{}")
+        document = consumption_gate.registered_manifest(conn, capability)
+        self.assertTrue(consumption_gate.governed_structural_method(conn, capability, document))
+        for port in ("structure", "controls"):
+            with self.subTest(port=port):
+                self.assertTrue(sci_verification.should_run_scientific_verification(
+                    capability, {"inputs": [{"role": port}]}, [{"name": "analysis.json", "kind": "result_table"}],
+                    {}, manifest_doc=document))
+                with self.assertRaises(consumption_gate.ConsumptionEligibilityBlocked) as blocked:
+                    consumption_gate.check_artifact_consumable(conn, run, artifact.artifact_ref, output_name=port,
+                        consumer_capability=capability, consumption_path="direct_artifact_ref")
+                self.assertEqual(blocked.exception.details["downstream_purpose"], "backbone_downstream")
+        self.assertEqual(consumption_gate.resolve_port_purpose(None, port_role="controls"), ("audit_readonly", False))

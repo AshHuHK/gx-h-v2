@@ -451,7 +451,17 @@ def page(result):
         if goal_text
         else []
     )
-    if isinstance(enzyme_summary, dict) and not (isinstance(gp, dict) and gp.get("grounded_from_evidence_table")):
+    for item in result["final_decision"].get("source_retraction_review", ()):
+        at_close = (tr("Status at close cannot be determined", "关单时状态不可判定") if item["at_close"] == "UNKNOWN"
+                    else tr("At close", "关单时") + " " + item["at_close"])
+        goal_header.extend([f"{item['source_ref']} · {at_close} · {tr('Current', '当前')} {item['current']}", ""])
+    homepage = result["final_decision"].get("homepage_summary", formal_summary)
+    domain_projection = (gp or {}).get("grounded_from_evidence_table")
+    if domain_projection or enzyme_summary:
+        for section in (result["final_decision"].get("qualitative_summary"), result.get("source_inventory_summary")):
+            if section:
+                goal_header.extend([section, ""])
+    if isinstance(enzyme_summary, dict) and not domain_projection:
         from . import enzyme_report_projection
         lines = [tr("# Research findings", "# 研究结论"), "", *goal_header]
         general_overclaim = bool(
@@ -499,7 +509,7 @@ def page(result):
         from . import evidence_audit_closeout
         lines = [gp.get("title") or tr("# Research findings", "# 研究结论"), "", *goal_header]
         if formal_readings and formal_audit.get("formal_summary") and not gp.get("grounded_from_evidence_table"):
-            lines.extend([formal_summary or "", ""])
+            lines.extend([homepage or "", ""])
             lines.extend(_formal_readings_table(formal_readings, zh))
             orig_bits = [p for p in dict.fromkeys([final["reason"].strip(), final["rationale"].strip()]) if p]
             if orig_bits:
@@ -542,7 +552,7 @@ def page(result):
                 ])
             finding = gp.get("core_conclusion") or ""
     elif "formal_summary" in result["final_decision"] or (formal_readings and formal_summary):
-        finding = formal_summary or (gp or {}).get("core_conclusion", "")
+        finding = homepage or (gp or {}).get("core_conclusion", "")
         lines = [tr("# Research findings", "# 研究结论"), "", *goal_header]
         if finding:
             lines.extend([finding, ""])
@@ -641,10 +651,16 @@ def page(result):
                 "Executed: 0 compute jobs executed.",
                 "执行情况：未执行计算作业（0 项作业）。",
             )
-            sup_line = tr(
-                f"Evidence support: supported by qualitative/literature evidence ({cited_n} cited reference(s); class={sup_cls}).",
-                f"证据支持：由定性/文献证据支持（引用证据 {cited_n} 项；类别={sup_cls}）。",
-            )
+            if "formal_summary" in result["final_decision"]:
+                sup_line = tr(
+                    f"The closing record classified this run as {sup_cls} and listed {cited_n} evidence reference(s).",
+                    f"关单记录将本局归入 {sup_cls} 类，列有 {cited_n} 项证据引用。",
+                )
+            else:
+                sup_line = tr(
+                    f"Evidence support: supported by qualitative/literature evidence ({cited_n} cited reference(s); class={sup_cls}).",
+                    f"证据支持：由定性/文献证据支持（引用证据 {cited_n} 项；类别={sup_cls}）。",
+                )
         else:
             exec_line = tr(
                 f"Executed: {ex_n} job(s) ({ok_n} succeeded, {tf_n} technical failure(s); status={ex_st}).",

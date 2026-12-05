@@ -22,7 +22,9 @@ by :meth:`ArtifactService.resolve_path` with ``PATH_TRAVERSAL_DENIED``.
 
 from __future__ import annotations
 
+import codecs
 from contextlib import ExitStack, contextmanager
+from email.message import Message
 import errno
 import hashlib
 import json
@@ -48,6 +50,19 @@ from ..errors import (
     SchemaInvalid,
 )
 from ..persistence import store
+
+
+def parsed_content_type(media_type: str | None) -> Message:
+    declaration = Message()
+    declaration["Content-Type"] = media_type or "application/octet-stream"
+    return declaration
+
+
+def artifact_text_encoding(media_type: str | None) -> str:
+    declaration = parsed_content_type(media_type)
+    return declaration.get_content_charset() or (
+        "utf-8-sig" if declaration.get_content_type() in {"text/csv", "text/tab-separated-values"} else "utf-8")
+
 
 #: Directory under the artifact root that holds work in progress. It is not a
 #: namespace and can never be published into.
@@ -1198,26 +1213,36 @@ class ArtifactService:
 
         requested = int(limit) if limit is not None else max_bytes
         window = max(0, min(requested, max_bytes))
-        # One extra byte determines truncation and whether a UTF-8 character crosses the edge.
+        encoding = artifact_text_encoding(row["media_type"]) if section is None else "utf-8"
+        try:
+            b"\0".decode(encoding, errors="replace")  # reject non-text codecs even for an empty page
+        except (LookupError, UnicodeError):
+            encoding = "utf-8"
+        decoder = codecs.getincrementaldecoder(encoding)(errors="replace")
+        # BOM-selected byte order and shift state belong to the original stream.
+        # Reconstruct them from the verified prefix without retaining that prefix.
+        prefix = decoder if start and codecs.lookup(encoding).name not in {"utf-8", "ascii", "iso8859-1"} else None
         if section is None:
-            raw = self._read_slice(path, row, start, window + 1, verify=verify)
+            raw = self._read_slice(path, row, start, window + 1, verify=verify, prefix_decoder=prefix)
         else:
             document = self._read_slice(path, row, 0, None, verify=verify)
             raw = self._section_bytes(document, row, section)[start:start + window + 1]
             metadata["section"] = section
 
+        initial_state = decoder.getstate()
         while True:
             end = min(window, len(raw))
-            while 0 < end < len(raw) and (raw[end] & 0xC0) == 0x80:
-                end -= 1
+            decoder.setstate(initial_state)
+            content = decoder.decode(raw[:end], final=end == len(raw))
+            end = max(0, end - len(decoder.getstate()[0]))
             truncated = end < len(raw)
             if truncated and not end:
-                raise SchemaInvalid("the requested byte window cannot fit the next UTF-8 character; increase limit",
+                raise SchemaInvalid("the requested byte window cannot fit the next character; increase limit",
                                     details={"artifact_ref": artifact_ref, "offset": start, "limit": window})
             page = {
                 "metadata": {**metadata, "offset": start, "returned_bytes": end,
                              "next_offset": start + end if truncated else None},
-                "content": raw[:end].decode("utf-8", errors="replace"),
+                "content": content,
                 "truncated": truncated,
                 "sha256": row["sha256"],
             }
@@ -1230,20 +1255,30 @@ class ArtifactService:
 
     @staticmethod
     def _read_slice(path: Path, row: sqlite3.Row, start: int, length: int | None, *,
-                    verify: bool, copy_to: BinaryIO | None = None) -> bytes | bytearray:
+                    verify: bool, copy_to: BinaryIO | None = None,
+                    prefix_decoder: codecs.IncrementalDecoder | None = None) -> bytes | bytearray:
         """Hash the full artifact and keep the requested bytes from that same read."""
         with path.open("rb") as stream:
             if not verify:
                 size = os.fstat(stream.fileno()).st_size
                 if start >= size:
                     return b""
-                stream.seek(start)
+                if prefix_decoder is not None:
+                    while stream.tell() < start:
+                        block = stream.read(min(1 << 20, start - stream.tell()))
+                        if not block:
+                            return b""
+                        prefix_decoder.decode(block)
+                else:
+                    stream.seek(start)
                 return stream.read(-1 if length is None else min(length, size - start))
             digest = hashlib.sha256()
             data = bytearray()
             position = 0
             stop = int(row["bytes"]) if length is None else start + length
             for block in iter(lambda: stream.read(1 << 20), b""):
+                if prefix_decoder is not None and position < start:
+                    prefix_decoder.decode(block[:start - position])
                 if copy_to is not None:
                     copy_to.write(block)
                 if position < stop and position + len(block) > start:

@@ -396,6 +396,8 @@ def build_projection(
         (run_id, through_event),
     ).fetchall()
 
+    from .v62_sources import source_endorsement
+
     attributions: list[dict[str, Any]] = []
     for row in ev_rows:
         try:
@@ -407,7 +409,7 @@ def build_projection(
         if doc.get("anchor_status") not in (None, "VERBATIM") and doc.get("verdict") != "SUPPORTED":
             continue
         attr_cls = _extract_attribution_class(doc)
-        if attr_cls is None:
+        if attr_cls is None or not source_endorsement(conn, run_id, through_event, doc.get("source_ref"))["eligible"]:
             continue
         attributions.append({
             "evidence_ref": row["artifact_ref"],

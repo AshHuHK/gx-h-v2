@@ -44,6 +44,8 @@ def _pin(directory, name, raw):
 
 def freeze_files(directory, options):
     """Pin local operator inputs outside the inbox write lock, before acknowledging delivery."""
+    from .v6_goal import MATERIAL_INPUT_FIELDS
+
     local = options.get("input_files", [])
     if not isinstance(local, list):
         raise SchemaInvalid("Successor input_files must be a list")
@@ -52,9 +54,9 @@ def freeze_files(directory, options):
     stage = directory / "successor-inputs"
     prepared = []
     for item in local:
-        if (not isinstance(item, dict) or set(item) - {"path", "role", "sha256", "acquisition"}
+        if (not isinstance(item, dict) or set(item) - MATERIAL_INPUT_FIELDS
                 or not isinstance(item.get("path"), str) or not Path(item["path"]).is_absolute()):
-            raise SchemaInvalid("A new material requires an absolute local path and optional role, sha256, acquisition")
+            raise SchemaInvalid("A new material requires an absolute local path and optional role, sha256, acquisition, media_type")
         source = Path(item["path"])
         entry = _pin(stage, source.name, v621_assignment._bytes(source))
         if "sha256" in item and item["sha256"] != entry["sha256"]:
@@ -67,6 +69,8 @@ def freeze_files(directory, options):
         role = item.get("role", "material")
         if not isinstance(role, str) or not role.strip():
             raise SchemaInvalid("The selected material role must be text")
+        if "media_type" in item:
+            entry["media_type"] = item["media_type"]
         prepared.append({**entry, "role": role})
     return {**options, "input_files": prepared}
 
@@ -230,7 +234,7 @@ def _spec(conn, directory, parent, close, mid, text, options):
                          and Path(item["path"]).parent == stage / item["sha256"] for item in local):
         local = freeze_files(directory, options)["input_files"]
     for item in local:
-        material = {key: item[key] for key in ("path","role","sha256")}
+        material = {key: item[key] for key in ("path", "role", "sha256", "media_type") if key in item}
         if "acquisition" in item:
             acquisitions[str(len(files))] = item["acquisition"]
         files.append(material)

@@ -118,6 +118,9 @@ def effort_targets_for(effort_level: str | None) -> dict[str, int | bool | str |
     return dict(EFFORT_PROTEIN_DESIGN_TARGETS.get(str(effort_level or "quick"), EFFORT_PROTEIN_DESIGN_TARGETS["quick"]))
 
 
+MATERIAL_INPUT_FIELDS = frozenset({"path", "role", "sha256", "acquisition", "media_type"})
+
+
 def cli_spec(args):
     raw = json.loads(args.goal_config.read_text()) if args.goal_config else {}
     allowed = {
@@ -165,7 +168,7 @@ def cli_spec(args):
         if (
             not isinstance(entry, dict)
             or not isinstance(entry.get("path"), str)
-            or set(entry) - {"path", "role", "sha256", "acquisition", "media_type"}
+            or set(entry) - MATERIAL_INPUT_FIELDS
         ):
             raise SchemaInvalid("A material is {path, role?, sha256?, acquisition?, media_type?}")
         material = dict(entry)

@@ -107,7 +107,7 @@ VERSIONED_PORT_METADATA: dict[str, dict[str, Any]] = {
     "apnovo-motif-scaffold@4": {"default_purpose": PURPOSE_GENERAL, "governed_structural": True},
 }
 
-_NON_GOVERNED_PORT_ROLES = frozenset({
+_READONLY_BY_DEFAULT = frozenset({
     "target_spec", "evaluation_criteria", "criteria", "controls", "msa_features",
     "literature_attachment", "diagnostic_input", "audit_input",
 })
@@ -250,13 +250,14 @@ def resolve_port_purpose(
     role = str(port_role or "")
     role_low = role.strip().lower()
     declarations = capability_manifest.handoff_port_purposes(manifest_doc) if isinstance(manifest_doc, Mapping) else {}
-    if (role if declarations else role_low) in _NON_GOVERNED_PORT_ROLES:
+    # A declared default applies to structural inputs; an exact declaration can change a metadata port's use.
+    if role not in declarations and (role if declarations else role_low) in _READONLY_BY_DEFAULT:
         return PURPOSE_AUDIT_READONLY, False
 
     if isinstance(manifest_doc, Mapping):
         purpose = declarations.get(role, declarations.get("default"))
         if not role and purpose is None:
-            uses = {value for name, value in declarations.items() if name not in _NON_GOVERNED_PORT_ROLES}
+            uses = set(declarations.values())
             if len(uses) == 1:
                 purpose = uses.pop()
         if purpose in HANDOFF_PURPOSES:

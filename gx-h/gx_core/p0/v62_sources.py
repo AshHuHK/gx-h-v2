@@ -181,30 +181,81 @@ def persist_index(conn, run_id, ref, digest, name, fmt, length, provenance, inde
     return sid
 
 
-def publication_citation(conn, run_id, supplied, visible):
+def publication_citation(conn, run_id, supplied, visible, *, for_read=False):
     """Resolve only exact aliases of parsed, visible originals. Preserve unknown references for normal scope checks."""
     if not isinstance(supplied, str) or supplied in visible or supplied.startswith("gxa_"):
         return supplied
-    rows = conn.execute("""SELECT s.source_id,s.blob_artifact_ref,s.blob_sha256,s.provenance_json FROM sources s
+    rows = conn.execute("""SELECT s.source_id,s.blob_artifact_ref,s.blob_sha256,s.provenance_json,s.status,s.retraction_status FROM sources s
         JOIN json_each(?) granted ON granted.value=s.blob_artifact_ref WHERE s.namespace=?
-        AND s.status='PARSED' AND s.retraction_status IS NOT 'RETRACTED' AND s.kind='jats'""",
+        AND s.kind='jats'""",
         (ids.canonical_json(sorted(visible)), run_id))
-    matches = set()
+    matches, withdrawn = set(), set()
     for row in rows:
+        if not _parsed_source(row, allow_retracted=for_read):
+            continue
         external = json.loads(row["provenance_json"]).get("external_source") or {}
         if external.get("kind") != "article":
             continue
         accession = external["accession"]
         if (supplied in (row["source_id"], external["url"], external["version"], "EuropePMC:"+accession)
                 or supplied.upper() == accession):
-            matches.add(row["blob_artifact_ref"])
+            matched_sources = matches if _parsed_source(row) else withdrawn
+            matched_sources.add(row["blob_artifact_ref"])
+    matches = matches or withdrawn
     if len(matches) > 1:
         raise SchemaInvalid("This publication citation has multiple authorized originals; choose an exact artifact",
                             details={"reason":"ambiguous_publication_citation", "artifacts":sorted(matches)})
     return next(iter(matches), supplied)
 
 
-def _source(conn, run_id, ref, *, verify=False, cursor=None, require_index=False, can_read_artifact=None):
+_WITHDRAWN_ORIGINALS = """FROM sources s JOIN artifacts a ON a.run_id=s.namespace
+    AND a.artifact_ref=s.blob_artifact_ref AND a.sha256=s.blob_sha256
+    WHERE s.namespace=? AND (s.status='RETRACTED' OR s.retraction_status='RETRACTED')"""
+
+
+def retracted_source_refs(conn, run_id):
+    """The complete withdrawal list for this Run at the instant the close event is sealed."""
+    return [row[0] for row in conn.execute(
+        "SELECT DISTINCT s.blob_artifact_ref " + _WITHDRAWN_ORIGINALS + " ORDER BY s.blob_artifact_ref", (run_id,))]
+
+
+def close_retractions(conn, run_id, cursor):
+    """Return the recorded withdrawals, or None if the close predates snapshots."""
+    row = conn.execute("""SELECT json_extract(payload_json,'$.retracted_source_refs') FROM events
+        WHERE event_id=? AND run_id=? AND kind='v6.run.closed'""", (cursor, run_id)).fetchone()
+    return json.loads(row[0]) if row and row[0] is not None else None
+
+
+def source_endorsement(conn, run_id, cursor, ref):
+    """Replay the close snapshot. An undated withdrawal alone cannot date a historical decision."""
+    withdrawals = conn.execute("""SELECT
+        (SELECT CASE WHEN count(*)=1 THEN min(e.event_id) END FROM events e
+         WHERE e.subject_kind='source' AND e.subject_id=s.source_id AND (e.run_id IS NULL OR e.run_id=s.namespace)
+         AND e.kind='source.transition' AND e.new_state='RETRACTED') AS withdrawn_event """
+        + _WITHDRAWN_ORIGINALS + " AND s.blob_artifact_ref=?", (run_id, ref)).fetchall()
+    current = "RETRACTED" if withdrawals else "NOT_RETRACTED"
+    snapshot = close_retractions(conn, run_id, cursor)
+    if snapshot is not None:
+        at_close = "RETRACTED" if ref in snapshot else "NOT_RETRACTED"
+    else:
+        at_close = "NOT_RETRACTED"
+        for event, in withdrawals:
+            if event is not None and event <= cursor:
+                at_close = "RETRACTED"
+                break
+            if event is None:
+                at_close = "UNKNOWN"
+    return {"source_ref": ref, "at_close": at_close, "current": current, "eligible": at_close == "NOT_RETRACTED"}
+
+
+def _parsed_source(src, *, allow_retracted=False):
+    if src['status'] == 'RETRACTED' or src['retraction_status'] == 'RETRACTED':
+        return allow_retracted and src['status'] in ('PARSED', 'RETRACTED')
+    return src['status'] == 'PARSED'
+
+
+def _source(conn, run_id, ref, *, verify=False, cursor=None, require_index=False, can_read_artifact=None,
+            allow_retracted=False):
     # Only original inputs admitted by the Goal owner participate. A supplied output,
     # report or arbitrary path cannot masquerade as a registered publication.
     material = conn.execute("""SELECT a.*,json_extract(f.value,'$.role') AS role,
@@ -260,7 +311,7 @@ def _source(conn, run_id, ref, *, verify=False, cursor=None, require_index=False
         sid = persist_index(conn, run_id, ref, digest, path.name, fmt, len(raw), provenance, document_index(raw, fmt))
         row = conn.execute('SELECT * FROM sources WHERE source_id=?', (sid,)).fetchone()
     if ((row['namespace'], row['blob_artifact_ref'], row['blob_sha256'], row['version']) != (run_id, ref, digest, digest)
-            or row['status'] != 'PARSED' or row['retraction_status'] == 'RETRACTED'):
+            or not _parsed_source(row, allow_retracted=allow_retracted)):
         raise VersionImmutable('The named version is no longer an available, parsed source')
     return row
 
@@ -286,6 +337,8 @@ def _pin(src):
     provenance = store.loads(src, 'provenance_json', {})
     supplied = {k: provenance[k] for k in ('source_kind', 'source_message_id', 'external_source', 'job_id',
                                           'descriptor_ref', 'source_identity_status', 'parsing') if k in provenance}
+    if src['status'] == 'RETRACTED' or src['retraction_status'] == 'RETRACTED':
+        supplied['retraction_status'] = 'RETRACTED'
     return dict(**supplied, run_id=src['namespace'], source_id=src['source_id'], source_ref=src['blob_artifact_ref'], source_sha256=src['blob_sha256'],
                 source_version=src['version'], parser=src['parser'], text_coverage=src['text_coverage'])
 
@@ -625,7 +678,7 @@ def call_tool(conn, tool, payload, *, run_id, task_id, lease_id, thread_id, turn
             extract = _document(conn, eref, owned)
             sref = extract['source_ref']
         else:
-            sref = publication_citation(conn, run_id, payload['source_ref'], visible)
+            sref = publication_citation(conn, run_id, payload['source_ref'], visible, for_read=tool == READ)
             if sref != payload['source_ref']:
                 payload = {**payload, 'source_ref':sref}
         if sref not in visible:
@@ -644,7 +697,7 @@ def call_tool(conn, tool, payload, *, run_id, task_id, lease_id, thread_id, turn
         if not idem.fresh:
             raise OutcomeUnknown('The original scoped evidence operation is awaiting reconciliation')
         src = _source(conn, run_id, sref, cursor=task['event_cursor'], verify=tool == READ and 'segment_id' in payload,
-                      can_read_artifact=can_read_artifact if tool == READ else None)
+                      can_read_artifact=can_read_artifact if tool == READ else None, allow_retracted=tool == READ)
         if tool == READ:
             answer = _read(conn, src, payload, identity)
         elif tool == EXTRACT:
@@ -740,7 +793,7 @@ def read_for_subagent(
         'context_ref': task['context_ref'],
     }
     src = _source(conn, run_id, sref, cursor=task['event_cursor'], verify='segment_id' in payload,
-                  can_read_artifact=can_read_artifact)
+                  can_read_artifact=can_read_artifact, allow_retracted=True)
     answer = _read(conn, src, payload, identity)
     store.append_event(
         conn,
@@ -764,7 +817,7 @@ def read_for_subagent(
     return answer
 
 
-def claim_ground(conn, run_id, ref, decision_scope, event_cursor):
+def claim_ground(conn, run_id, ref, decision_scope, event_cursor, *, close=None):
     """Resolve a source record as of a frozen cursor, including the original and both signed reads."""
     owned = _owned(conn, run_id, ref, cursor=event_cursor)
     if not owned:
@@ -777,7 +830,7 @@ def claim_ground(conn, run_id, ref, decision_scope, event_cursor):
     source = conn.execute('SELECT * FROM sources WHERE source_id=? AND namespace=? AND version=? AND blob_sha256=? '
                           'AND blob_artifact_ref=?', (doc['source_id'], run_id, doc['source_version'], doc['source_sha256'],
                           doc['source_ref'])).fetchone()
-    if not source or source['status'] != 'PARSED' or source['retraction_status'] == 'RETRACTED':
+    if not source or not _parsed_source(source, allow_retracted=close is not None):
         raise VersionImmutable('The registered evidence source was withdrawn or changed')
     seg = _receipt(conn, source, doc['segment_id'], doc['extract_receipt_id'], doc['extractor'])
     if seg['text_sha256'] != doc['text_sha256'] or _sha(doc['quote']) != doc['quote_sha256']:
@@ -791,7 +844,8 @@ def claim_ground(conn, run_id, ref, decision_scope, event_cursor):
             doc['review_receipt_id'], doc['verdict'], doc['quote_sha256'], doc['independence']['level'])).fetchone()
         if not review or doc['independence']['level'] not in contracts.sufficient_independence():
             raise VersionImmutable('The evidence review differs from its independent signed judgment')
-    return {**doc, 'ref':ref, 'artifact_ref':ref, 'kind':owned['kind'], 'sha256':owned['sha256'],
+    return {**doc, **({'source_endorsement': source_endorsement(conn, run_id, event_cursor, doc['source_ref'])} if close else {}),
+            'ref':ref, 'artifact_ref':ref, 'kind':owned['kind'], 'sha256':owned['sha256'],
             'event_id':owned['event_id'], 'publication_event_id':publication, 'scope':ledger['scope'],
             'evidence_ref':doc.get('evidence_ref', ref), 'review_ref':ref if owned['kind'] == REVIEW_RECORD else None}
 

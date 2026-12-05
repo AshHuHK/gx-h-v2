@@ -1210,6 +1210,7 @@ def build_evidence_table(
             ).fetchall()
 
         published_evaluations = {}
+        measured_rows = {}
         transform_parents = {}
         if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='p0_derived_transforms'").fetchone():
             # Only Lead-owned or officially released transforms may contribute their cohort declarations.
@@ -1483,6 +1484,18 @@ def build_evidence_table(
                 seq = str(cand.get("sequence") or cand.get("candidate_id") or "").strip()
                 if not seq:
                     continue
+                declared_role, role_group, same_record = role_sources.collect(
+                    cand, doc, aref, row_index, job_id, transform_parents.get(aref, {}))
+                if same_record in measured_rows:
+                    original_index, original, readings = measured_rows[same_record]
+                    rec, *observations = [evaluation_roles.republished_reading(r, original_index, aref, sha, row_index)
+                                          for r in (original, *readings)]
+                    measured_rows[(aref, row_index)] = (row_index, rec, observations)
+                    role_group["records"].append((rec, observations))
+                    evaluation_records.append(rec)
+                    parent_bindings[id(rec)] = parent_bindings[id(original)]
+                    obs_list.extend(observations)
+                    continue
                 chem = handoff_adapters.extract_chemistry_kind(cand.get("chemistry")) or "head_to_tail_amide"
                 raw_m = cand.get("raw_measurements") if isinstance(cand.get("raw_measurements"), dict) else {}
                 verdicts = cand.get("verdicts") if isinstance(cand.get("verdicts"), dict) else {}
@@ -1513,8 +1526,6 @@ def build_evidence_table(
                 cand_chain = cand.get("lineage_chain") if isinstance(cand.get("lineage_chain"), list) else doc_chain
                 full_chain = _trace_lineage_chain(conn, job_id, cap, explicit_chain=cand_chain)
                 arch_fam = _sm.infer_architecture_family(cap)[0] if _sm is not None else "unknown"
-                declared_role, role_group = role_sources.collect(
-                    cand, doc, aref, row_index, job_id, transform_parents.get(aref, {}))
                 origin_kind, eval_role = _classify_origin_and_eval_role(
                     conn,
                     job_id=job_id,
@@ -1537,7 +1548,8 @@ def build_evidence_table(
                                               ts_sha, crit_sha, origin_kind, eval_role, doc_chain,
                                               doc.get("produced_by"), doc.get("model_identity"), doc.get("seed")])
                 if job_id and identity in published_evaluations:
-                    aliases = published_evaluations[identity]
+                    aliases, location = published_evaluations[identity]
+                    measured_rows[(aref, row_index)] = measured_rows[location]
                     if aref not in aliases:
                         aliases.append(aref)
                     continue
@@ -1800,6 +1812,10 @@ def build_evidence_table(
                 })
                 rec = evaluation_records[-1]
                 observations = obs_list[first_observation:]
+                rec["source_sha256"] = sha
+                for observation in observations:
+                    observation["source_sha256"] = sha
+                measured_rows[(aref, row_index)] = (row_index, rec, observations)
                 role_group["records"].append((rec, observations))
                 # A named rule on an evaluation must agree with the job that produced it.
                 if (eval_role == "candidate_eval" and crit_sha and job_rule.get("sha256") == crit_sha
@@ -1823,7 +1839,7 @@ def build_evidence_table(
                 parent_bindings[id(rec)] = (lineage, cand, (doc.get("produced_by") or {}).get("model_identity") or {})
                 if job_id:
                     aliases = [aref]
-                    published_evaluations[identity] = aliases
+                    published_evaluations[identity] = aliases, (aref, row_index)
                     evaluation_records[-1]["source_artifact_refs"] = aliases
                     for observation in obs_list[first_observation:]:
                         observation["source_artifact_refs"] = aliases
@@ -2043,6 +2059,8 @@ def build_evidence_table(
         }
         if obs.get("affects_promotion") is False:
             row["affects_promotion"] = False
+        if obs.get("source_sha256"):
+            row["source_sha256"] = obs["source_sha256"]
         if obs.get("source_pointer"):
             row["source_pointer"] = obs["source_pointer"]
         if obs.get("adjudication_exclusion"):
@@ -2991,7 +3009,11 @@ def render_evidence_table_markdown(evidence_table: Mapping[str, Any], *, zh: boo
                     rule += " (仅参考)" if zh else " (reference only)"
             val_txt = r.get("raw_display") or ("UNASSESSED" if r.get("value") is None else str(r.get("value")))
             ref_pose = r.get("reference_pose_ref") or "—"
-            src = ", ".join(r.get("source_artifact_refs") or ()) or r.get("source_artifact_ref")
+            primary_ref = r.get("source_artifact_ref")
+            refs = r.get("source_artifact_refs") or ([primary_ref] if primary_ref else [])
+            src = ", ".join(f"{ref} (SHA-256 {r['source_sha256']})"
+                            if ref == primary_ref and r.get("evaluation_source_id") and r.get("source_sha256")
+                            else ref for ref in refs)
             if not src:
                 source_rule = r.get("criteria_source_ref")
                 src = (("冻结判据 " if zh else "frozen criteria ") + source_rule) if source_rule else "—"
@@ -3002,6 +3024,8 @@ def render_evidence_table_markdown(evidence_table: Mapping[str, Any], *, zh: boo
                 dim_tool = f"{dim_tool} [{cond_txt}]"
             if r.get("role_assessment"):
                 dim_tool += " · " + r["role_assessment"]
+            if r.get("source_pointer") and r.get("note") and r["status"] == "UNASSESSED":
+                dim_tool += " · " + r["note"]
             if r.get("adjudication_exclusion"):
                 if r.get("source_pointer"):
                     src += "#" + r["source_pointer"]

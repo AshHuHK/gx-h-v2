@@ -9,6 +9,10 @@ def _mapping(value):
     return value if isinstance(value, dict) else {}
 
 
+def _published_fields(cohort, member):
+    return ids.canonical_json([{k: v for k, v in cohort.items() if k != "candidates"}, member])
+
+
 def declarations(candidate, cohort, ref, index, allowed):
     pointer = f"/candidates/{index}"
     role = candidate.get("eval_role")
@@ -98,6 +102,7 @@ class Publications:
         owner = ("record", ref, index)
         confirmed = bool(execution)
         declared_role, claims = declarations(cand, doc, ref, index, self.roles)
+        same_record = None
         if not job:
             pins = dict(parents)
             if lineage.get("parent_cohort_artifact_ref") in self.granted and lineage.get("parent_cohort_sha256"):
@@ -113,6 +118,10 @@ class Publications:
                 self.ambiguous_sources[owner] = [{"source_ref": m[0], "pointer": f"/candidates/{m[1]}"} for m in matches]
             if len(matches) == 1:
                 parent_ref, i, parent_job, row, original = matches[0]
+                # Reuse the host's measured rows only when the identified source row
+                # and the envelope in which it makes its claims are unchanged.
+                if _published_fields(doc, cand) == _published_fields(original, row):
+                    same_record = (parent_ref, i)
                 # The immutable input and a unique matching original record jointly locate the measurement.
                 owner = self.source_rows.get((parent_ref, i), ("record", parent_ref, i))
                 execution = parent_job if parent_job and eid else None
@@ -135,7 +144,7 @@ class Publications:
         for claim in claims:
             if claim not in group["sources"]:
                 group["sources"].append(claim)
-        return declared_role, group
+        return declared_role, group, same_record
 
     def resolve(self):
         conflicts, unknown = [], []
@@ -227,6 +236,18 @@ class Publications:
                 for item in (rec, *rows):
                     item.setdefault("role_assessment", "UNRESOLVED_IDENTITY")
         return conflicts, unknown
+
+
+def republished_reading(reading, source_index, ref, sha, index):
+    """Retain the original adjudication with the location and bytes of this publication."""
+    result = dict(reading, source_artifact_ref=ref, source_sha256=sha)
+    result.pop("source_artifact_refs", None)
+    if pointer := reading.get("source_pointer"):
+        source = f"/candidates/{source_index}"
+        if pointer == source or pointer.startswith(source + "/"):
+            result["source_pointer"] = f"/candidates/{index}" + pointer[len(source):]
+    return result
+
 
 def grouped_evaluations(records):
     """Group only readings with a verified shared physical source. Unmarked records stay distinct."""

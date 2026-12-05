@@ -66,6 +66,11 @@ def _handoff_extensions(document):
             yield prefix + "applicable_domain." + input_domain.HANDOFF, domain[input_domain.HANDOFF]
 
 
+def _handoff_ports(extension):
+    ports = extension.get("port_purposes") if isinstance(extension, Mapping) else None
+    return ports if isinstance(ports, Mapping) else {}
+
+
 def _declared_input(role, roles, grouped):
     return role in roles or (grouped and GROUPED_ROLE.fullmatch(role) is not None)
 
@@ -107,7 +112,7 @@ def handoff_problems(document):
             continue
         roles = input_roles(document)
         grouped = "{inputs.json}" in argv
-        for port in extension.get("port_purposes", {}):
+        for port in _handoff_ports(extension):
             if port != "default" and not _declared_input(port, roles, grouped):
                 found.append(f"{path}.port_purposes.{port}: unknown input port")
     return found
@@ -123,9 +128,8 @@ def handoff_port_purposes(document: Mapping[str, Any] | None) -> dict[str, str]:
         return {}
     result = {}
     for _, extension in _handoff_extensions(document):
-        ports = extension.get("port_purposes") if isinstance(extension, Mapping) else None
-        if isinstance(ports, Mapping):
-            result.update({k: v for k, v in ports.items() if isinstance(k, str) and isinstance(v, str)})
+        result.update({k: v for k, v in _handoff_ports(extension).items()
+                       if isinstance(k, str) and isinstance(v, str)})
     return result
 
 

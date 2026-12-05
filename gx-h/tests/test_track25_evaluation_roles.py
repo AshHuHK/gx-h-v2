@@ -102,6 +102,31 @@ class RoleEvidenceExport(unittest.TestCase):
             self.assertIn(ref,md)
         self.assertIn("Conflicting evaluation roles",md)
 
+    def test_independent_jobs_with_identical_output_count_as_two_sources_and_one_family(self):
+        study, work = self.study()
+        candidate = self.row("M", "reused-local-id", "candidate_eval")
+        candidate["scores"] = [{"metric":"hotspot_hits", "value":2, "capability":"colabfold-af2-fold@25"}]
+        cohort = self.cohort([candidate])
+        refs = [self.settle(study, job, "colabfold-af2-fold", {"measurement.json": cohort})["measurement.json"]
+                for job in ("gxj_independent_a", "gxj_independent_b")]
+        assets = ArtifactService(study.conn)
+        first, second = refs
+        self.assertNotEqual(first, second)
+        self.assertEqual(assets.read_bytes(first), assets.read_bytes(second))
+        result, markdown = self.export(study, work)
+        table = result["evidence_table"]
+        rows = [r for r in table["rows"] if r["metric_id"] == "complex_binder_pose_rmsd_angstrom"]
+        records = table["evaluation_records"]
+        self.assertEqual({r["source_artifact_ref"] for r in rows}, set(refs))
+        self.assertEqual({r["job_id"] for r in records}, {"gxj_independent_a", "gxj_independent_b"})
+        self.assertFalse(any(r.get("role_assessment") for r in [*rows, *records]))
+        adjudication, = result["molecule_adjudications"]
+        self.assertEqual(adjudication["candidate_eval_count"], 2)
+        self.assertEqual(adjudication["orthogonality"]["qualified_families"], ["alphafold2"])
+        self.assertEqual(adjudication["molecule_verdict"], "UNASSESSED")
+        self.assertIn("1/2", markdown)
+        self.assertTrue(all(ref in markdown for ref in refs))
+
     def test_verified_original_record_links_two_jobless_transforms(self):
         s,work=self.study(self.cohort([self.row("M","original-eval","candidate_eval")]))
         origin=s.materials[0]

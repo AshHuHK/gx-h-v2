@@ -3,13 +3,13 @@ from __future__ import annotations
 
 import csv
 from decimal import Decimal, InvalidOperation, localcontext
-from email.message import Message
 import io
 import json
 import math
 import re
 
 from ..artifacts import ArtifactService
+from ..artifacts.service import artifact_text_encoding, parsed_content_type
 from ..domain import ids
 from ..errors import GxError, SchemaInvalid, ScopeDenied
 from . import manifest
@@ -797,8 +797,7 @@ def _source_record_count(assets, run_id, ref):
     if meta["run_id"] != run_id:
         return None
     name = meta["rel_path"].lower()
-    content_type = Message()
-    content_type["Content-Type"] = meta["media_type"] or "application/octet-stream"
+    content_type = parsed_content_type(meta["media_type"])
     media = content_type.get_content_type()
     try:
         if media == "text/csv":
@@ -817,7 +816,7 @@ def _source_record_count(assets, run_id, ref):
             delimiter, skip_header = "\t", True
         else:
             return None
-        raw = assets.read_bytes(ref).decode(content_type.get_content_charset() or "utf-8-sig")
+        raw = assets.read_bytes(ref).decode(artifact_text_encoding(meta["media_type"]))
         rows = (r for r in csv.reader(io.StringIO(raw, newline=""), delimiter=delimiter, strict=True) if r)
         if skip_header and next(rows, None) is None:
             return None

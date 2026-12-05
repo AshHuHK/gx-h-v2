@@ -138,6 +138,17 @@ class PublicationReceipts(unittest.TestCase):
         with self.assertRaisesRegex(SchemaInvalid,"multiple authorized originals"):
             v62_reports._publication_citations(self.db,"run",payload,{"gxa_article_a":[],"gxa_article_b":[]})
 
+    def test_withdrawn_exact_alias_remains_readable_within_visible_originals(self):
+        self.add_receipt("b")
+        self.db.execute("UPDATE sources SET retraction_status='RETRACTED' WHERE source_id='source-a'")
+        alias = "EuropePMC:PMC42"
+        resolve = v62_sources.publication_citation
+        self.assertEqual(resolve(self.db, "run", alias, {"gxa_article_a"}, for_read=True), "gxa_article_a")
+        self.assertEqual(resolve(self.db, "run", alias, {"gxa_article_a"}), alias)
+        self.assertEqual(resolve(self.db, "run", alias, set(), for_read=True), alias)
+        self.assertEqual(resolve(self.db, "run", alias, {"gxa_article_a", "gxa_article_b"}, for_read=True), "gxa_article_b")
+
+
 class DefaultPublicationReceipts(PublicationReceipts):
     @classmethod
     def setUpClass(cls):

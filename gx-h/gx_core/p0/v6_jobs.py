@@ -1761,6 +1761,8 @@ def _finalize(conn, run_id):
                 (run_id,),
             ).fetchone()
             if stop:
+                from .v62_sources import retracted_source_refs
+
                 store.append_event(
                     tx,
                     kind="v6.run.closed",
@@ -1770,7 +1772,8 @@ def _finalize(conn, run_id):
                     subject_id=run_id,
                     prev_state="CLOSING",
                     new_state="CLOSED",
-                    payload={"decision_id": stop[0], "op_digest": stop[1]},
+                    payload={"decision_id": stop[0], "op_digest": stop[1],
+                             "retracted_source_refs": retracted_source_refs(tx, run_id)},
                 )
                 run_status = tx.execute("SELECT status FROM runs WHERE run_id=?", (run_id,)).fetchone()[0]
                 if run_status not in machines.terminal_states("run"):

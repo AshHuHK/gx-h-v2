@@ -18,7 +18,7 @@ from tests.test_wave2_brain_autonomy import _open_wave25_study
 class HostClosureChainIdentity(unittest.TestCase):
     capability = "macrocycle-closure-check@4"
 
-    def measure(self, work, author, label, *, structure=None, assessed=None):
+    def settled_measurement(self, work, author, label, structure=None):
         structure = structure or FIXTURES / "6ben/6BEN.cif"
         sha = hashlib.sha256(structure.read_bytes()).hexdigest()
         spec = {"schema": "gx.target_spec/1", "target_id": "chain-control",
@@ -55,7 +55,9 @@ class HostClosureChainIdentity(unittest.TestCase):
         data = assets.read_bytes(output["artifact_ref"], expected_sha256=output["sha256"])
         host = assets.read_json(completion["sci_verification_receipt"]["artifact_ref"])
 
-        lead = study.next_actor("run")
+        return study, output, json.loads(data)["candidates"][0]["closure"], host
+
+    def close_measurement(self, study, work, output, lead):
         from acceptance.v623.test_close_metrics import EndpointClose
         page = EndpointClose.read_page(self, study, lead, output["artifact_ref"], 0, "read-measurement")
         close = study.call(lead, "gx_close_run", {"conclusion": "The sealed structure and the declared chain were checked.",
@@ -67,6 +69,11 @@ class HostClosureChainIdentity(unittest.TestCase):
         paths = research_report.export(study.conn, study.run_id, work, {"command": "gx-p0 research"})
         result = json.loads(Path(paths["result"]).read_bytes())
         self.assertEqual(result["goal_status"], "CLOSED")
+        return result, Path(paths["report"]).read_text()
+
+    def measure(self, work, author, label, *, structure=None, assessed=None):
+        study, output, raw, host = self.settled_measurement(work, author, label, structure)
+        result, report = self.close_measurement(study, work, output, study.next_actor("run"))
         used = {r["metric_id"] for r in result["formal_readings"]}
         self.assertIn("controls_passed", used)
         self.assertEqual("closed_candidates" in used, author == label if assessed is None else assessed)
@@ -74,9 +81,38 @@ class HostClosureChainIdentity(unittest.TestCase):
         self.assertEqual(row["source_artifact_ref"], output["artifact_ref"])
         measures = {m["metric_id"]: m for m in v621_metrics.from_output(study.conn, study.run_id, output["artifact_ref"])}
         self.assertEqual(measures["controls_passed"]["value"], 3)
-        report = Path(paths["report"]).read_text()
         rendered, = (line for line in report.splitlines() if "| closure_distance_angstrom |" in line)
-        return json.loads(data)["candidates"][0]["closure"], host, row, rendered, measures["closed_candidates"]
+        return raw, host, row, rendered, measures["closed_candidates"]
+
+    def test_reformatted_measurement_inherits_original_chain_conflict(self):
+        work = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        study, output, raw, host = self.settled_measurement(work, "A", "Z")
+        self.assertEqual(raw["measured"], 1.3351)
+        lead = study.next_actor("run")
+        origin = output["artifact_ref"]
+        copied = study.call(lead, "gx_python_transform", {
+            "inputs": [origin], "output_filename": "reformatted.json",
+            "code": "import json\ndoc = json.load(open(INPUTS[0]['path']))\njson.dump(doc, open(OUTPUT_PATH, 'w'), indent=5)",
+        }, "reformat")["artifact_ref"]
+        assets = ArtifactService(study.conn)
+        self.assertEqual(assets.read_json(origin), assets.read_json(copied))
+        hashes = {ref: assets.describe(ref)["sha256"] for ref in (origin, copied)}
+        self.assertNotEqual(hashes[origin], hashes[copied])
+        result, report = self.close_measurement(study, work, output, lead)
+        rows = {r["source_artifact_ref"]: r for r in result["evidence_table"]["rows"]
+                if r["metric_id"] == "closure_distance_angstrom"}
+        self.assertEqual(set(rows), set(hashes))
+        self.assertEqual(rows[copied]["role_assessment"], "REPEATED_PUBLICATION")
+        self.assertEqual([(r["value"], r["status"]) for r in rows.values()], [(None, "UNASSESSED")] * 2)
+        for ref, row in rows.items():
+            self.assertEqual(row["source_sha256"], hashes[ref])
+            self.assertEqual(row["note"], host["unassessed_measurements"][hashes[origin]][row["source_pointer"]])
+        lines = [line for line in report.splitlines() if "| closure_distance_angstrom |" in line]
+        self.assertEqual(len(lines), 2)
+        self.assertTrue(all("UNASSESSED" in line and "label_asym_id=Z" in line and "1.3351" not in line
+                            for line in lines))
+        for ref, sha in hashes.items():
+            self.assertTrue(any(f"{ref} (SHA-256 {sha})" in line for line in lines))
 
     def test_matched_author_and_label_chain_retains_observed_distance(self):
         work = Path(self.enterContext(tempfile.TemporaryDirectory()))

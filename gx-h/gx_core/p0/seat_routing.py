@@ -1900,19 +1900,19 @@ def _extract_constraints(
     return found, list(dict.fromkeys(critical_refs))
 
 
-def _finding_excerpt(bundle: dict[str, Any]) -> str:
+def _finding_excerpt(bundle: dict[str, Any]) -> tuple[str, list[str]]:
     for finding in bundle.get("findings", ()):
         if isinstance(finding, dict) and isinstance(finding.get("text"), str) and finding["text"].strip():
-            return _excerpt(finding["text"], 220)
+            return _excerpt(finding["text"], 220), finding.get("source_refs", [])
     stmt = bundle.get("researcher_statement")
     if isinstance(stmt, dict):
         f = stmt.get("finding")
         if isinstance(f, dict) and isinstance(f.get("text"), str) and f["text"].strip():
-            return _excerpt(f["text"], 220)
+            return _excerpt(f["text"], 220), f.get("source_refs", [])
     for gap in bundle.get("gaps", ()):
         if isinstance(gap, str) and gap.strip():
-            return _excerpt(gap, 220)
-    return ""
+            return _excerpt(gap, 220), []
+    return "", []
 
 
 def _compact_commitment(item: Any) -> Any:
@@ -2090,6 +2090,7 @@ def fit_pinned_handoff_header(header: dict[str, Any], max_bytes: int) -> dict[st
     if _json_bytes(data) > max_bytes:
         for item in handoffs:
             item["finding_excerpt"] = ""
+            item.pop("finding_source_refs", None)
             item["structured_constraints"] = {}
             if _json_bytes(data) <= max_bytes:
                 break
@@ -2207,6 +2208,7 @@ def build_pinned_handoff_header(
 
         bundle = _load_bundle(report_ref)
         constraints, critical = _extract_constraints(conn, run_id, bundle, visible_refs, assets)
+        excerpt, finding_refs = _finding_excerpt(bundle)
         entry = {
             "module_instance_id": mid,
             "module_id": mod["module_id"],
@@ -2217,9 +2219,12 @@ def build_pinned_handoff_header(
             "seat_category": seat_category,
             "provider": provider,
             "model": model,
-            "finding_excerpt": _finding_excerpt(bundle),
+            "finding_excerpt": excerpt,
             "structured_constraints": constraints,
         }
+        cited = [ref for ref in finding_refs if not visible_refs or ref in visible_refs]
+        if cited:
+            entry["finding_source_refs"] = cited
         signed_handoffs.append(entry)
         if not visible_refs or report_ref in visible_refs:
             pinned_refs.append(report_ref)

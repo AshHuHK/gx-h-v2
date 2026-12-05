@@ -47,7 +47,7 @@ def read_advisory(conn, run_id, recipient, artifact_ref):
 
 def _record(conn, run, ref, sha, reader, recipient, task_id, turn, call, kind, parser, locator,
             *, via=None, text=None, stage="PARENT_RECEIVED", native_receipt=None, pool_id=None,
-            root_thread_id=None):
+            root_thread_id=None, delivery_identity=None):
     task = conn.execute("SELECT scope,goal_version FROM v6_decision_tasks WHERE run_id=? AND task_id=?",
                         (run, task_id)).fetchone()
     if not task:
@@ -75,7 +75,7 @@ def _record(conn, run, ref, sha, reader, recipient, task_id, turn, call, kind, p
     if kind == "SUMMARY":
         fact["text"] = text
     # Recovery and repeated host notifications carry the same delivery identity.
-    key = ids.sha256_of_obj(fact)
+    key = ids.sha256_of_obj(delivery_identity if delivery_identity is not None else fact)
     if text is not None:
         fact["text"] = text
     exists = conn.execute("""SELECT 1 FROM events WHERE subject_kind=? AND subject_id=? AND run_id=?
@@ -684,7 +684,7 @@ def _read_quotations(conn, meta, reads):
 
 
 def _record_block(conn, root, turn, message_id, reader, text, refs, *, module_report, as_of_seq,
-                  source_quotations, stage, allow_summary):
+                  source_quotations, stage, allow_summary, module_scope=None):
     """Use the cited block or sealed finding as the common basis for both kinds of receipt."""
     run, recipient = root["run_id"], root["thread_id"]
     from .v62_sources import head_seq
@@ -697,7 +697,7 @@ def _record_block(conn, root, turn, message_id, reader, text, refs, *, module_re
     # Uncited ordinary answers may still transmit a uniquely attributable complete read passage.
     candidates = cited or {row[0] for row in conn.execute("""SELECT DISTINCT subject_id FROM events
         WHERE run_id=? AND kind=? AND actor=? AND event_id<=?""", (run, EVENT, reader, cursor))}
-    matches, summaries, inspected = {}, {}, {}
+    matches, summaries, inspected, source_readers = {}, {}, {}, {}
     for ref in sorted(candidates):
         if not module_report and ref not in visible:
             continue
@@ -705,14 +705,27 @@ def _record_block(conn, root, turn, message_id, reader, text, refs, *, module_re
                             (run,ref)).fetchone()
         if not meta:
             continue
-        reads = [r for r in receipt_metadata(conn, run, cursor, reader, ref, pool_id=root.get("pool_id"))
-                 if r["reader_id"] == reader and
+        # A published module may have inspected the source in another pool or an earlier
+        # module turn. Resolve the reader in the author's scope, at publication.
+        reads = [r for r in receipt_metadata(conn, run, cursor, module_scope or reader, ref,
+                                             pool_id=None if module_scope else root.get("pool_id"))
+                 if r["reader_id"] == r["recipient_id"] and
                  (r["delivery_kind"] == "RAW_SPAN" or r["range_spec"]["unit"] == "json")]
+        if module_scope and reads:
+            by_reader = {}
+            for row in reads:
+                if row["decision_scope"] == module_scope:
+                    by_reader.setdefault(row["reader_id"], []).append(row)
+            readers = [who for who, facts in by_reader.items()
+                       if original_inspected(conn, run, cursor, who, ref, metadata=facts)]
+            if readers:
+                source_readers[ref] = reader if reader in readers else readers[0]
         if reads:
             inspected[ref] = meta["sha256"]
-        if ref in cited and (reads or ref == module_report):
+        if ref in cited and (ref == module_report or (ref in source_readers if module_scope else reads)):
             summaries[ref] = meta["sha256"]
-        matches.setdefault(ref, []).extend(_read_quotations(conn, meta, reads))
+        if not module_report or source_quotations:
+            matches.setdefault(ref, []).extend(_read_quotations(conn, meta, reads))
     if not module_report and not cited:
         # Without a label, use uniquely attributable words or the sole inspected original.
         owners = {ref for ref, quotes in matches.items() if any(words in text for words, _, _ in quotes)}
@@ -735,6 +748,8 @@ def _record_block(conn, root, turn, message_id, reader, text, refs, *, module_re
                 options_by_literal.setdefault(literal, {}).setdefault(key, (fact, spec))
     for literal, options in options_by_literal.items():
         pinned = [(fact, spec) for words, spec, fact in source_quotations if words == literal]
+        if module_report and not pinned:
+            continue
         refs = {key[0] for key in options}
         if len(refs) > 1:
             # Native labels already selected the candidates. A signed finding can
@@ -753,27 +768,34 @@ def _record_block(conn, root, turn, message_id, reader, text, refs, *, module_re
             else:
                 proven = [positions[0] for positions in by_view.values()]
             for fact, spec in proven:
-                summaries[ref] = fact["sha256"]
+                if not module_report:
+                    summaries[ref] = fact["sha256"]
                 _record(conn, run, ref, fact["sha256"], fact["reader_id"], recipient, root["task_id"], turn, message_id,
                         "RAW_SPAN", fact["parser_version"], spec, via=spec.get("receipt_id") or fact["event_seq"], stage=stage,
                         native_receipt=root.get("native_receipt"), pool_id=root.get("pool_id"), root_thread_id=recipient)
     if not allow_summary:
         return
     for ref, sha in summaries.items():
-        _record(conn, run, ref, sha, reader, recipient, root["task_id"], turn, message_id, "SUMMARY",
+        # ACK, replay and a later full read deliver the same signed finding's source
+        # attribution to this recipient. Preserve the first observed arrival.
+        identity = ([module_report, ref, sha, root.get("pool_id"), recipient, "SUMMARY"]
+                    if module_scope and ref != module_report else None)
+        _record(conn, run, ref, sha, source_readers.get(ref, reader), recipient, root["task_id"], turn, message_id, "SUMMARY",
                 MESSAGE_VIEW, {"unit": "document"}, text=text, via=module_report, stage=stage,
-                native_receipt=root.get("native_receipt"), pool_id=root.get("pool_id"), root_thread_id=recipient)
+                native_receipt=root.get("native_receipt"), pool_id=root.get("pool_id"), root_thread_id=recipient,
+                delivery_identity=identity)
 
 
 def record_message(conn, root, turn, message_id, reader, text, refs=(), *, module_report=None, as_of_seq=None,
-                   source_quotations=(), stage="PARENT_RECEIVED", allow_summary=True):
+                   source_quotations=(), stage="PARENT_RECEIVED", allow_summary=True, module_scope=None):
     """Native prose and the typed fields of a signed report use the same evidence ledger."""
     if not text or not reader or not root["task_id"]:
         return
     blocks = ((text, refs),) if module_report else _message_blocks(text)
     for body, sources in blocks:
         _record_block(conn, root, turn, message_id, reader, body, sources, module_report=module_report,
-                      as_of_seq=as_of_seq, source_quotations=source_quotations, stage=stage, allow_summary=allow_summary)
+                      as_of_seq=as_of_seq, source_quotations=source_quotations, stage=stage,
+                      allow_summary=allow_summary, module_scope=module_scope)
 
 
 def _report_quotations(conn, run, scope, quotes):
@@ -821,7 +843,7 @@ def record_report(conn, root, turn, message_id, report, *, stage):
     preview = (report.get("researcher_message") or {}).get("finding") or {}
     messages = [(short.get("answer"), short.get("source_refs", ())),
                 (preview.get("text"), preview.get("source_refs", ())),
-                (report.get("finding_excerpt"), ()), (report.get("summary"), report.get("source_refs", ()))]
+                (report.get("finding_excerpt"), report.get("finding_source_refs", ())), (report.get("summary"), ())]
     messages.extend((f.get("text"), f.get("source_refs", ())) for f in findings)
     quotations = list(_report_quotations(conn, root["run_id"], owner[0], report.get("source_quotations", ())))
     fields = [(None, text, refs) for text, refs in messages]
@@ -839,8 +861,9 @@ def record_report(conn, root, turn, message_id, report, *, stage):
                     isinstance(span, list) and len(span) == 2 and all(type(v) is int for v in span) and
                     0 <= span[0] < span[1] <= len(text) and text[slice(*span)] == words):
                 bound.append((words, spec, fact))
-        record_message(conn, root, turn, message_id, owner[1] or owner[0], text, [ref, *refs],
-                       module_report=ref, as_of_seq=owner[2], source_quotations=bound, stage=stage)
+        citations = refs if owner[1] else ()
+        record_message(conn, root, turn, message_id, owner[1] or owner[0], text, [ref, *citations],
+                       module_report=ref, module_scope=owner[0], as_of_seq=owner[2], source_quotations=bound, stage=stage)
 
 
 NATIVE_RECEIVED = "gx.native_message.received"

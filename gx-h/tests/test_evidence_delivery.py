@@ -195,10 +195,12 @@ class EvidenceDelivery(unittest.TestCase):
         lead = study.next_actor("run")
         prior = v62_sources.head_seq(study.conn)
         ref = handed["report_ref"]
+        before_open = evidence_delivery.recipient_receipts(study.conn, study.run_id, prior, "LEAD", source)
+        self.assertEqual([(r["delivery_kind"], r["via"], r["reader_id"]) for r in before_open],
+                         [("SUMMARY", ref, worker.thread)])
         study.call(lead, "gx_read_artifact", {"ref": ref}, "read-module-report")
         reads = evidence_delivery.recipient_receipts(study.conn, study.run_id, v62_sources.head_seq(study.conn), "LEAD", source)
-        self.assertTrue(any(r["delivery_kind"] == "SUMMARY" and r["via"] == ref and r["reader_id"] == worker.thread
-                            and r["event_seq"] > prior for r in reads))
+        self.assertEqual(reads, before_open)
         self.assertFalse(any(r["delivery_kind"] == "RAW_SPAN" for r in reads))
         study.call(lead, "gx_close_run", {"conclusion": "Schedules may change.", "evidence_refs": [ref],
                    "stop_reason": "SCIENTIFIC_COMPLETION", "unresolved": []}, "close")

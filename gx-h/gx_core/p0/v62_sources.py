@@ -376,7 +376,10 @@ class EvidenceQuery:
                 fact = self._settled_origin(scope, ref) or fact
             elif origin == "INGEST":
                 fact = self._observed_origin(scope, ref, blob_sha) or fact
-        if publisher == "gx_consumption_gate" and "member_source_groups" not in fact:
+        # Original receipt groups were already conclusive when every member was bound.
+        # Legacy projections can have an empty group because they looked up the derived purpose.
+        if publisher == "gx_consumption_gate" and "selected_members" not in fact and (
+                "member_source_groups" not in fact or [] in fact["member_source_groups"]):
             details = json.loads(provenance or "{}")
             if details.get("parent_cohort_artifact_ref") in fact.get("parents", ()):
                 from .consumption_gate import archived_slice_origin

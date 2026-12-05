@@ -768,7 +768,7 @@ def _original_connection_from_archive(conn, run_id, row):
 
 
 def _raw_connectivity_projection(conn, run_id, row):
-    projected = {**row, "downstream_purpose": PURPOSE_RAW_COVALENT}
+    projected = {**row, "receipt_purpose": row["downstream_purpose"], "downstream_purpose": PURPOSE_RAW_COVALENT}
     verified = json.loads(row.get("verified_dimensions_json") or "[]")
     if (row["eligibility_status"] in ELIGIBLE_STATUSES and PURPOSE_RAW_COVALENT not in verified
             and not _original_connection_from_archive(conn, run_id, row)):
@@ -1181,9 +1181,7 @@ def check_artifact_consumable(
         # Strict intersection between the full cohort candidates list and verified ELIGIBLE
         # `(member_id, structure_sha256)` pairs: even if a rejected/unverified member B has NO
         # coordinate file and NO eligibility row at all, formal downstream MUST slice to A only!
-        eligible_pair_set: set[tuple[str, str]] = {
-            (str(r["member_id"]), str(r["structure_sha256"]).lower()) for r in eligible_members
-        }
+        eligible_by_pair = _members_by_pair(eligible_members)
         blocked_pair_set: set[tuple[str, str]] = {
             (str(r["member_id"]), str(r["structure_sha256"]).lower()) for r in blocked_members
         }
@@ -1200,7 +1198,7 @@ def check_artifact_consumable(
         ]
         cohort_doc = _read_cohort_doc_safe(conn, art)
         cohort_sha_low = str(art["sha256"] or "").lower()
-        kept_pairs: list[tuple[str, str]] = []
+        selected = []
         unverified_missing_members: list[dict[str, Any]] = []
         cohort_candidates = (
             cohort_doc.get("candidates")
@@ -1250,25 +1248,25 @@ def check_artifact_consumable(
                 matched_sha: str | None = None
                 if c_verdict not in ("REJECTED", "CONTRADICTED"):
                     if c_sha:
-                        if (mid, c_sha) in eligible_pair_set and (mid, c_sha) not in blocked_pair_set:
+                        if (mid, c_sha) in eligible_by_pair and (mid, c_sha) not in blocked_pair_set:
                             matched_sha = c_sha
                     elif not is_structural_cohort:
                         if (
                             cohort_sha_low
                             and mid in seq_cohort_eligible_mids
-                            and (mid, cohort_sha_low) in eligible_pair_set
+                            and (mid, cohort_sha_low) in eligible_by_pair
                             and (mid, cohort_sha_low) not in blocked_pair_set
                         ):
                             matched_sha = cohort_sha_low
                         elif (
                             c_in_sha
                             and mid in seq_cohort_eligible_mids
-                            and (mid, c_in_sha) in eligible_pair_set
+                            and (mid, c_in_sha) in eligible_by_pair
                             and (mid, c_in_sha) not in blocked_pair_set
                         ):
                             matched_sha = c_in_sha
                 if matched_sha is not None:
-                    kept_pairs.append((mid, matched_sha))
+                    selected.append(_selected_member(idx, mid, matched_sha, cand, cohort_doc, eligible_by_pair))
                 else:
                     if mid not in blocked_mids and (mid, c_sha) not in blocked_pair_set:
                         if c_verdict in ("REJECTED", "CONTRADICTED"):
@@ -1288,14 +1286,15 @@ def check_artifact_consumable(
                             "receipt_artifact_ref": None,
                         })
             all_excluded = blocked_entries + unverified_missing_members
-            if kept_pairs:
+            if selected:
+                kept_pairs = [(m["member_id"], m["structure_sha256"]) for m in selected]
                 needs_slicing = (len(kept_pairs) < len(cohort_candidates)) or bool(all_excluded)
                 snap_digest = ids.sha256_of_obj({
                     "rows": [
                         (r["member_id"], r["structure_sha256"], r["eligibility_status"], r.get("receipt_sha256"))
                         for r in sorted(rows, key=lambda x: (x["member_id"], x["structure_sha256"]))
                     ],
-                    "kept_pairs": sorted(kept_pairs),
+                    "selected_members": selected,
                     "excluded": sorted((e["member_id"], e["structure_sha256"], e["eligibility_status"]) for e in all_excluded),
                 })
                 decision = {
@@ -1305,6 +1304,7 @@ def check_artifact_consumable(
                     "is_cohort": True,
                     "mixed_cohort_requires_slicing": needs_slicing,
                     "eligibility_snapshot_digest": snap_digest,
+                    "selected_members": selected,
                     "eligible_members": [m for m, _ in kept_pairs],
                     "eligible_structure_shas": [s for _, s in kept_pairs],
                     "eligible_member_pairs": [[m, s] for m, s in kept_pairs],
@@ -1470,28 +1470,49 @@ def _settled_member_groups(conn, run_id, parent_ref, row):
     return _receipt_member_groups(conn, run_id, receipt, outputs, parent_ref)
 
 
-def _slice_member_groups(conn, run_id, parent, purpose, members, created):
-    """The creation cursor chooses the receipts. A later withdrawal only changes their current status."""
+def _members_by_pair(rows):
+    pairs = {}
+    for row in rows:
+        pairs.setdefault((row["member_id"], row["structure_sha256"].lower()), []).append(row)
+    return pairs
+
+
+def _selected_member(index, mid, sha, candidate, doc, eligible):
+    criteria = _member_criteria(candidate, doc)
+    structure = candidate.get("structure")
+    receipts = []
+    for row in eligible.get((mid, sha), ()):
+        if criteria and row.get("criteria_sha256") != criteria:
+            continue
+        receipt = {k: row.get(k) for k in ("job_id", "cohort_artifact_ref", "receipt_artifact_ref",
+                                            "receipt_sha256", "settlement_event_id", "criteria_sha256")}
+        receipt["downstream_purpose"] = row.get("receipt_purpose", row["downstream_purpose"])
+        receipts.append(receipt)
+    return {"index": index, "member_id": mid, "structure_sha256": sha, "criteria_sha256": criteria,
+            "artifact_ref": structure.get("artifact_ref") if isinstance(structure, Mapping) else None,
+            "receipts": receipts}
+
+
+def _slice_member_groups(conn, run_id, parent, selected, created):
+    """Resolve the bindings of the selected receipts; never select eligibility rows a second time."""
     receipts = {}
     groups = []
-    for mid, sha, criteria, explicit in members:
+    for member in selected:
+        mid, sha, explicit = member["member_id"], member["structure_sha256"], member["artifact_ref"]
         if explicit:
             matched = conn.execute("""SELECT 1 FROM events WHERE run_id=? AND kind='artifact.published'
                 AND subject_id=? AND event_id<=? AND json_extract(payload_json,'$.sha256')=?""",
                 (run_id, explicit, created, sha)).fetchone()
             groups.append([explicit] if matched else [])
             continue
-        rows = conn.execute("""SELECT DISTINCT job_id,receipt_artifact_ref,receipt_sha256,settlement_event_id
-            FROM p0_consumption_eligibility_log WHERE run_id=? AND cohort_artifact_ref=? AND member_id=?
-            AND structure_sha256=? AND criteria_sha256=? AND downstream_purpose=? AND settlement_event_id<=?""",
-            (run_id, parent, mid, sha, criteria, purpose, created))
         alternatives = []
-        for row in rows:
-            key = tuple(row)
+        for row in member["receipts"]:
+            source_cohort = row["cohort_artifact_ref"] or parent
+            key = (source_cohort, row["job_id"], row["receipt_artifact_ref"], row["receipt_sha256"], row["settlement_event_id"])
             if key not in receipts:
-                proofs = _settled_member_groups(conn, run_id, parent, row)
+                proofs = _settled_member_groups(conn, run_id, source_cohort, row)
                 receipts[key] = {(g["member_id"], g["sha256"], g["criteria"], g["purpose"]): g["refs"] for g in proofs}
-            alternatives.append(receipts[key].get((mid, sha, criteria, purpose), []))
+            alternatives.append(receipts[key].get((mid, sha, row["criteria_sha256"] or "", row["downstream_purpose"]), []))
         groups.append(sorted({r for alt in alternatives for r in alt}) if all(alternatives) else [])
     return groups or [[]]
 
@@ -1509,7 +1530,7 @@ def archived_slice_origin(conn, run_id, ref, sha, provenance, created, *, prepar
     from ..jobs.runner import read_json
     from ..native_release import write_native_bytes
     assets = ArtifactService(conn)
-    cache_key = ids.sha256_of_obj([ref, sha, provenance, created])
+    cache_key = ids.sha256_of_obj(["selected-receipts/1", ref, sha, provenance, created])
     cache = assets.root / STAGING_DIRNAME / run_id / "filtered_views" / ("origin-" + cache_key + ".json")
     cached = read_json(str(cache))
     if cached is not None:
@@ -1517,16 +1538,17 @@ def archived_slice_origin(conn, run_id, ref, sha, provenance, created, *, prepar
     origin = _slice_origin([[]])
     if permits_evidence_io(conn) and _has_table(conn, "p0_consumption_eligibility_log"):
         doc = _read_cohort_doc_safe(conn, {"artifact_ref": ref, "sha256": sha}) or {}
-        members = []
-        for candidate in doc.get("candidates", ()):
+        parent, purpose = provenance["parent_cohort_artifact_ref"], provenance.get("downstream_purpose")
+        rows = _query_eligibility_rows(conn, run_id, artifact_ref=parent, purpose=purpose, through_event=created)
+        eligible = _members_by_pair(r for r in rows if _status_allows_purpose(r["eligibility_status"], purpose))
+        selected = []
+        for index, candidate in enumerate(doc.get("candidates", ())):
             if not isinstance(candidate, Mapping):
-                return _slice_origin([[]])
-            structure = candidate.get("structure") or {}
+                return origin
+            mid = candidate.get("member_id") or candidate.get("candidate_id") or f"cand-{index:03d}"
             member_sha = _candidate_effective_structure_sha(candidate) or provenance["parent_cohort_sha256"]
-            members.append((candidate.get("member_id") or candidate.get("candidate_id"), member_sha,
-                            _member_criteria(candidate, doc), structure.get("artifact_ref") if isinstance(structure, Mapping) else None))
-        origin = _slice_origin(_slice_member_groups(conn, run_id, provenance["parent_cohort_artifact_ref"],
-                                                     provenance.get("downstream_purpose"), members, created))
+            selected.append(_selected_member(index, mid, member_sha, candidate, doc, eligible))
+        origin = _slice_origin(_slice_member_groups(conn, run_id, parent, selected, created))
         if prepare and (origin["member_artifact_refs"] or any(origin["member_source_groups"])):
             cache.parent.mkdir(parents=True, exist_ok=True)
             write_native_bytes(cache, ids.canonical_json(origin).encode())
@@ -1554,7 +1576,7 @@ def _require_current_slice(conn, run_id, ref, cursor=None, *, prepare=False):
 
 def _slice_locations(assets, run_id, ref, purpose, decision):
     namespace = f"{run_id}/filtered_views"
-    key = ids.sha256_of_obj(["receipt-member-groups/1", ref, purpose, decision.get("eligibility_snapshot_digest")])
+    key = ids.sha256_of_obj(["selected-members/1", ref, purpose, decision.get("eligibility_snapshot_digest")])
     return namespace, assets.staging_root() / namespace / ("prepared-" + key)
 
 
@@ -1594,75 +1616,11 @@ def _prepare_slice(conn, assets, run_id, artifact_ref, gate_result, eff_purpose,
     if not isinstance(doc, dict) or not isinstance(doc.get("candidates"), list):
         return False
     parent_sha = meta["sha256"]
-    eligible_ids = set(str(m) for m in (gate_result.get("eligible_members") or ()))
-    raw_pairs = gate_result.get("eligible_member_pairs")
-    if isinstance(raw_pairs, (list, tuple)) and raw_pairs:
-        eligible_pair_set = {(str(p[0]), str(p[1]).lower()) for p in raw_pairs if isinstance(p, (list, tuple)) and len(p) == 2}
-    else:
-        e_mems = list(gate_result.get("eligible_members") or ())
-        e_shas = list(gate_result.get("eligible_structure_shas") or ())
-        eligible_pair_set = {
-            (str(m), str(s).lower()) for m, s in zip(e_mems, e_shas)
-        } if len(e_mems) == len(e_shas) and e_mems else set()
-    blocked_list = list(gate_result.get("blocked_members") or ())
-    blocked_ids = {str(b.get("member_id") or "") for b in blocked_list}
-    blocked_pairs = {
-        (str(b.get("member_id") or ""), str(b.get("structure_sha256") or "").lower())
-        for b in blocked_list
-    }
-    blocked_shas = {str(b.get("structure_sha256") or "").lower() for b in blocked_list if b.get("structure_sha256")}
-    snap_digest = str(gate_result.get("eligibility_snapshot_digest") or "")
-    parent_sha_low = str(parent_sha or "").lower()
-
-    is_structural_cohort = any(
-        isinstance(c, Mapping) and (
-            bool(_candidate_effective_structure_sha(c))
-            or (isinstance(c.get("structure"), Mapping) and bool(c["structure"]))
-        )
-        for c in doc["candidates"]
-    ) or any(s != parent_sha_low and bool(s) for _, s in eligible_pair_set)
-
-    kept: list[dict[str, Any]] = []
-    kept_shas: list[str] = []
-    removed_ids: list[str] = []
-    for idx, cand in enumerate(doc["candidates"]):
-        if not isinstance(cand, dict):
-            continue
-        mid = str(cand.get("member_id") or cand.get("candidate_id") or f"cand-{idx:03d}")
-        c_sha = _candidate_effective_structure_sha(cand)
-        c_lin = cand.get("evaluation_lineage") if isinstance(cand.get("evaluation_lineage"), Mapping) else {}
-        c_in_sha = str(c_lin.get("input_structure_sha256") or "").strip().lower()
-        c_verdict = str(((cand.get("verdicts") or {}).get("overall_verdict")) or "").upper()
-        if c_verdict in ("REJECTED", "CONTRADICTED"):
-            removed_ids.append(mid)
-            continue
-        resolved_sha = c_sha
-        if eligible_pair_set:
-            if c_sha:
-                is_kept = ((mid, c_sha) in eligible_pair_set) and ((mid, c_sha) not in blocked_pairs) and (c_sha not in blocked_shas)
-            elif not is_structural_cohort:
-                if (mid, parent_sha_low) in eligible_pair_set and (mid, parent_sha_low) not in blocked_pairs:
-                    is_kept = True
-                    resolved_sha = parent_sha_low
-                elif bool(c_in_sha) and (mid, c_in_sha) in eligible_pair_set and (mid, c_in_sha) not in blocked_pairs:
-                    is_kept = True
-                    resolved_sha = c_in_sha
-                else:
-                    is_kept = False
-            else:
-                is_kept = False
-            if not is_kept:
-                removed_ids.append(mid)
-                continue
-        elif mid in blocked_ids or (c_sha and c_sha in blocked_shas) or (eligible_ids and mid not in eligible_ids):
-            removed_ids.append(mid)
-            continue
-        elif is_structural_cohort and not c_sha:
-            removed_ids.append(mid)
-            continue
-        kept.append(cand)
-        kept_shas.append(resolved_sha)
-
+    selected = gate_result.get("selected_members") or []
+    kept = [doc["candidates"][m["index"]] for m in selected]
+    kept_indices = {m["index"] for m in selected}
+    removed_ids = [str(c.get("member_id") or c.get("candidate_id") or f"cand-{i:03d}")
+                   for i, c in enumerate(doc["candidates"]) if i not in kept_indices and isinstance(c, Mapping)]
     if not kept:
         raise ConsumptionEligibilityBlocked(
             f"Physical cohort slicing of {artifact_ref} left 0 eligible members after excluding {removed_ids}",
@@ -1688,32 +1646,23 @@ def _prepare_slice(conn, assets, run_id, artifact_ref, gate_result, eff_purpose,
         "parent_cohort_artifact_ref": artifact_ref,
         "parent_cohort_sha256": parent_sha,
         "downstream_purpose": eff_purpose,
-        "eligibility_snapshot_digest": snap_digest,
+        "eligibility_snapshot_digest": gate_result["eligibility_snapshot_digest"],
         "filter_mask": {
-            "eligible_member_ids": sorted(eligible_ids),
+            "eligible_member_ids": sorted({m["member_id"] for m in selected}),
             "excluded_member_ids": sorted(removed_ids),
-            "excluded_members": blocked_list,
+            "excluded_members": gate_result["blocked_members"],
         },
     }
     payload_bytes = ids.canonical_json(sliced).encode("utf-8")
     digest = hashlib.sha256(payload_bytes).hexdigest()
-    members = []
-    member_inputs = []
-    for candidate, sha in zip(kept, kept_shas):
-        mid = str(candidate.get("member_id") or candidate.get("candidate_id") or "")
-        member_sha = sha or _candidate_effective_structure_sha(candidate) or ("" if is_structural_cohort else digest)
-        structure = candidate.get("structure") or {}
-        criteria = _member_criteria(candidate, doc)
-        member_inputs.append((mid, member_sha, criteria, structure.get("artifact_ref") if isinstance(structure, Mapping) else None))
-        members.append((mid, member_sha, criteria))
     prepared = assets.stage_bytes(namespace=f"{run_id}/filtered_views", rel_path=f"cohort-slice-{digest}.json",
         kind="gx_candidate_cohort", run_id=run_id, media_type="application/json", data=payload_bytes,
         expected_sha256=digest, actor="gx_consumption_gate")
     try:
         # The same verified stage can be adopted by another connection/process after a replay or rollback.
         write_json_atomic(str(prepared.staging_dir / "plan.json"), {
-            "sha256": digest, "bytes": prepared.bytes, "members": members, "job": meta["job_id"],
-            "member_source_groups": _slice_member_groups(conn, run_id, artifact_ref, eff_purpose, member_inputs,
+            "sha256": digest, "bytes": prepared.bytes, "job": meta["job_id"], "selected_members": selected,
+            "member_source_groups": _slice_member_groups(conn, run_id, artifact_ref, selected,
                                                          conn.execute("SELECT max(event_id) FROM events").fetchone()[0]),
             "parent_sha": parent_sha})
         sync_directory_chain(prepared.staging_dir, prepared.staging_dir)
@@ -1775,7 +1724,8 @@ def materialize_filtered_cohort_if_needed(conn, run_id, artifact_ref, gate_resul
                 provenance={"parent_cohort_artifact_ref": artifact_ref, "parent_cohort_sha256": plan["parent_sha"],
                             "downstream_purpose": purpose, "eligibility_snapshot_digest": gate_result["eligibility_snapshot_digest"]},
                 evidence_origin={"kind": "DERIVED_SAME_SOURCE", "parents": [artifact_ref],
-                                 **(_slice_origin(plan["member_source_groups"]) if "member_source_groups" in plan else {})})
+                                 "selected_members": plan["selected_members"],
+                                 **_slice_origin(plan["member_source_groups"])})
             # A raw outer transaction has no end callback. Its immutable inode is reusable,
             # and a rollback removes the artifact, custody event and membership rows together.
             managed = store.manages_transaction(conn)
@@ -1793,9 +1743,10 @@ def materialize_filtered_cohort_if_needed(conn, run_id, artifact_ref, gate_resul
                 job_id, artifact_ref, output_name, cohort_artifact_ref, eligibility_status, reason,
                 missing_dimensions_json, verified_dimensions_json, receipt_artifact_ref, receipt_sha256,
                 settlement_event_id, recorded_at) VALUES(?,?,?,?,?,?,?,?,?,'ELIGIBLE',?,'[]','[]',NULL,?,?,?)""",
-                [(run_id, mid, sha, criteria, purpose, plan["job"] or "filtered_slice", artifact.artifact_ref,
-                  artifact.rel_path, artifact.artifact_ref, f"filtered_eligible_view_from:{artifact_ref}",
-                  gate_result["eligibility_snapshot_digest"], seq, clock.now_iso()) for mid, sha, criteria in plan["members"]])
+                [(run_id, m["member_id"], m["structure_sha256"], m["criteria_sha256"], purpose,
+                  plan["job"] or "filtered_slice", artifact.artifact_ref, artifact.rel_path, artifact.artifact_ref,
+                  f"filtered_eligible_view_from:{artifact_ref}", gate_result["eligibility_snapshot_digest"],
+                  seq, clock.now_iso()) for m in plan["selected_members"]])
     return artifact.artifact_ref
 
 

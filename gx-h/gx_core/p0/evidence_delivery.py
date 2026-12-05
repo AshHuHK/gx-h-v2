@@ -757,7 +757,8 @@ def record_native_message(conn, root, turn, item):
         if item.get("recipient") not in (parent, "/root") or not author:
             return
         matches = {r[0] for r in conn.execute("""SELECT json_extract(payload_json,'$.child') FROM events
-            WHERE run_id=? AND actor=? AND kind=? AND json_extract(payload_json,'$.task_name')=?""",
+            WHERE run_id=? AND actor=? AND kind=? AND json_extract(payload_json,'$.task_name')=?
+            AND json_extract(payload_json,'$.child') IS NOT NULL""",
             (run, parent, NATIVE_COMMISSION, author.removeprefix("/root/")))}
         child = next(iter(matches)) if len(matches) == 1 else author
         messages = [(child, p.get("text")) for p in item.get("content", ()) if p.get("type") == "input_text"]

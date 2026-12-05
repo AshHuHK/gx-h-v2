@@ -1500,6 +1500,7 @@ def verify_staged_job_outputs(
         closure_required = bool(cyclic_required and closure_rep is not None and closure_chem not in ("", "linear"))
         closure_failed = bool(closure_required and closure_verdict == "FAIL")
         closure_unassessed = bool(closure_required and closure_verdict == "UNASSESSED")
+        target_closure_unassessed = any(item.get("verdict") == "UNASSESSED" for item in target_closures.values())
         bb_clash_failed = bool(clash_rep and clash_rep.get("backbone_clash_status") == "FAIL")
         lig_all_atom_ok = bool(lig_summary and lig_summary.get("all_atom_assessable") is True)
         missing_dims: list[str] = []
@@ -1522,7 +1523,7 @@ def verify_staged_job_outputs(
             missing_dims.append("schema_validation")
         if eval_chain_id is None:
             missing_dims.append("ligand_chain_unresolved")
-        if closure_unassessed:
+        if closure_unassessed or target_closure_unassessed:
             missing_dims.append("closure_endpoints")
         if lig_summary is not None and not lig_all_atom_ok:
             missing_dims.append("all_atom_sidechains")
@@ -1593,8 +1594,9 @@ def verify_staged_job_outputs(
             reason_str = "required_ligand_chain_unresolved"
             gen_status = "INELIGIBLE_UNASSESSED"
             bb_status = "INELIGIBLE_UNASSESSED"
-        elif closure_unassessed:
-            reason_str = f"closure_unassessed({(closure_rep or {}).get('reason') or closure_chem})"
+        elif closure_unassessed or target_closure_unassessed:
+            reason_str = ("declared_target_closure_unassessed" if target_closure_unassessed
+                          else f"closure_unassessed({(closure_rep or {}).get('reason') or closure_chem})")
             gen_status = "INELIGIBLE_UNASSESSED"
             bb_status = "INELIGIBLE_UNASSESSED"
         elif plugin_overall in ("INSUFFICIENT_EVIDENCE", "UNASSESSED"):

@@ -69,6 +69,10 @@ class ScopedStructureTests(unittest.TestCase):
         self.assertEqual(original["bond_length_angstrom"], derived["bond_length_angstrom"])
         self.assertGreater(original["matching_original_struct_conn_count"], 0)
         self.assertEqual(derived["matching_original_struct_conn_count"], 0)
+        source.chain(chain).residues[-1].atoms.pop("C")
+        missing_coordinate = sm.check_specified_closure(source, chain)
+        self.assertEqual(missing_coordinate["verdict"], "UNASSESSED")
+        self.assertGreater(missing_coordinate["matching_original_struct_conn_count"], 0)
 
     def test_independent_refutation_survives_an_applicability_correction_and_later_grant(self):
         row = {"job_id": "j", "receipt_artifact_ref": "original", "receipt_sha256": "old",

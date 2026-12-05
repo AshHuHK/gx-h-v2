@@ -18,6 +18,7 @@ from typing import Any, Mapping
 
 ADAPTED_CAPABILITIES: frozenset[str] = frozenset({
     "rosetta-interface-filter@3",
+    "rosetta-interface-filter@4",
     "apnovo-motif-scaffold@4",
     "rfd4-binder-design@2",
     "rfd4-binder-design@1",
@@ -591,7 +592,7 @@ def adapt_output_document_for_validation(
         if str(pb.get("capability")).strip() != cap_clean:
             return doc, None
 
-    if cap_clean == "rosetta-interface-filter@3" and schema_id == "gx.candidate_cohort/4":
+    if cap_clean in ("rosetta-interface-filter@3", "rosetta-interface-filter@4") and schema_id == "gx.candidate_cohort/4":
         return _adapt_rosetta_v3(doc, cap_clean)
     if cap_clean == "apnovo-motif-scaffold@4" and schema_id == "gx.candidate_cohort/1":
         return _adapt_apnovo_v4(doc, cap_clean)

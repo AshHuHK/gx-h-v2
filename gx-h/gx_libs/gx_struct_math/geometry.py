@@ -424,6 +424,17 @@ def check_specified_closure(
             "residual_oxt_present": False,
         }
 
+    matching_conns = [
+        c for c in struct.struct_conns
+        if _conn_matches_pair(c, chain, res_a, atom_a_name, res_b, atom_b_name)
+    ]
+    connection_counts = {
+        "matching_struct_conn_count": len(matching_conns),
+        "matching_original_struct_conn_count": sum(
+            c.conn_id != "covale_gx1" and c.details != "GX_DERIVED_CLOSURE_ANNOTATION"
+            for c in matching_conns
+        ),
+    }
     aa = res_a.atoms.get(atom_a_name)
     ab = res_b.atoms.get(atom_b_name)
     if aa is None or ab is None:
@@ -439,17 +450,13 @@ def check_specified_closure(
             "endpoint_b": {"auth_seq_id": res_b.auth_seq_id, "comp_id": res_b.comp_id, "atom": atom_b_name},
             "bond_length_angstrom": None,
             "bond_length_in_range": False,
-            "matching_struct_conn_count": 0,
+            **connection_counts,
             "residual_oxt_present": bool(res_a.has_oxt),
         }
 
     bond_len = _dist(aa.coord, ab.coord)
     in_range = (lo <= bond_len <= hi)
 
-    matching_conns = [
-        c for c in struct.struct_conns
-        if _conn_matches_pair(c, chain, res_a, atom_a_name, res_b, atom_b_name)
-    ]
     conn_ok = (len(matching_conns) > 0) if require_struct_conn else True
     residual_oxt = bool(chem == "head_to_tail_amide" and res_a.has_oxt)
 
@@ -473,11 +480,7 @@ def check_specified_closure(
         "bond_length_angstrom": round(bond_len, 5),
         "accepted_range_angstrom": [lo, hi],
         "bond_length_in_range": in_range,
-        "matching_struct_conn_count": len(matching_conns),
-        "matching_original_struct_conn_count": sum(
-            c.conn_id != "covale_gx1" and c.details != "GX_DERIVED_CLOSURE_ANNOTATION"
-            for c in matching_conns
-        ),
+        **connection_counts,
         "struct_conn_required": require_struct_conn,
         "struct_conn_ok": conn_ok,
         "residual_oxt_present": residual_oxt,

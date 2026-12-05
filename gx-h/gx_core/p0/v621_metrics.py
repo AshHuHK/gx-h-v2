@@ -26,10 +26,12 @@ JSON_LOCATOR = re.compile(r"(?<![A-Za-z0-9_/])(?:/[A-Za-z0-9_~-]+){2,}")
 NUMBER = re.compile(r"(?<![a-zA-Z_\d])[+−-]?(?:\d+(?:\.\d+)?|\.\d+)(?:[eE][+-]?\d+)?")
 # File names, accessions, calendar years, entity refs and structural/workflow labels are not scientific measurements.
 IDENTIFIER = re.compile(
-    r"(?<!\w)(?:"
+    r"(?<![A-Za-z0-9_])(?:"
     r"[a-zA-Z0-9_.-]+\.(?:cif|pdb|csv|json|jsonl|txt|pdf|xml|yaml|yml|fasta|fa|tsv|md|py|sh|log|ckpt|pt|sdf|mol2)|"
-    r"[0-9][A-Z][A-Z0-9]{2}"
-    r")(?!\w)"
+    r"[0-9][A-Z][A-Z0-9]{2}|"
+    r"(?:arXiv:)?[0-9]{2}(?:0[1-9]|1[0-2])\.[0-9]{4,5}(?:v[1-9][0-9]*)?|"
+    r"[0-9]+(?:\.[0-9]+){2,}"
+    r")(?![A-Za-z0-9_]|\.\d)"
 )
 # Non-metric software, schema, entity, workflow-stage and structural-locator identifiers.
 # Never exempt bare scientific measurements, ratios (e.g. 149/164), decimal quantities, or bare ranges (e.g. 101-120).
@@ -77,7 +79,7 @@ HYPHEN_OR_UNDERSCORE_ID = re.compile(
     r"(?<![A-Za-z0-9_@-])(?P<prefix>[A-Za-z][A-Za-z0-9]*)(?P<rest>(?:[-_](?:[A-Za-z][A-Za-z0-9]*|[0-9]{1,6}))+)(?!\.\d)(?![A-Za-z0-9_@-])"
 )
 _UNIT_AFTER_ID = re.compile(
-    r"^\s*(?:Å|angstrom|angstroms|nm|pm|mV|kV|mA|kJ|kcal|mol|nM|uM|µM|mM|pM|fM|%|ms|min|hr|hrs|deg|°|kDa|Da|ppm|ppb|mg|ug|µg|ng|kg|mL|uL|µL)\b",
+    r"\s*(?:(?:Å|angstrom|angstroms|nm|pm|mV|kV|mA|kJ|kcal|mol|nM|uM|µM|mM|pM|fM|ms|min|hr|hrs|deg|kDa|Da|ppm|ppb|mg|ug|µg|ng|kg|mL|uL|µL|folds?)\b|[%°倍])",
     re.I,
 )
 # Metric-word tokens containing embedded digits (e.g. IC50, EC50, LD50, GI50, KI50, AC50, CC50, KD50)
@@ -665,7 +667,7 @@ def _strip_non_metric_identifiers(text, *, structural_context=None):
         prefix = match.group("prefix").lower()
         if prefix in _NON_ID_STOPWORDS:
             return token
-        if _UNIT_AFTER_ID.match(prose[match.end():]):
+        if _UNIT_AFTER_ID.match(prose, match.end()):
             return token
         # Reject if any non-numeric segment is a metric word (e.g. my-rmsd-2, binder-plddt-56, ld50-20, ec50_5)
         segments = re.split(r"[-_]", token)
@@ -675,6 +677,13 @@ def _strip_non_metric_identifiers(text, *, structural_context=None):
 
     prose = HYPHEN_OR_UNDERSCORE_ID.sub(_hyphen_or_underscore_id, prose)
     return prose
+
+
+def _quantity_context(text, match):
+    start = match.start()
+    while start and text[start - 1].isspace():
+        start -= 1
+    return (start > 0 and text[start - 1] in "=<>≤≥") or _UNIT_AFTER_ID.match(text, match.end())
 
 
 def _render(text, metrics, methods=(), *, protected=(), used=None, field=None, structural_context=None):
@@ -691,6 +700,8 @@ def _render(text, metrics, methods=(), *, protected=(), used=None, field=None, s
         prose = re.sub(r"(?<![\w.-])[A-Za-z][A-Za-z0-9_.-]*@[0-9]+(?:\.[0-9]+)*",
                        lambda m: "" if m[0] in methods else m[0], prose)
     def identifier(match):
+        if NUMBER.fullmatch(match[0]) and _quantity_context(prose, match):
+            return match[0]
         # An accession such as 2E19 is also a valid numeric literal; its use as an identifier needs context.
         if re.fullmatch(r"\d[Ee]\d{2}", match[0]) and not re.search(
                 r"\b(?:pdb|entry|structure|accession)\s+$", prose[:match.start()], flags=re.I):
@@ -888,6 +899,31 @@ def _scope_coordinates(text, source_refs, metrics):
     return spans
 
 
+def _background_numbers(text):
+    """A dimensional reading or equation needs its quoted context or a named metric."""
+    for match in NUMBER.finditer(text):
+        if not _quantity_context(text, match):
+            yield match[0], match.span()
+
+
+def _read_document_scalars(conn, use, ref, receipt_id):
+    """Only a confirmed original passage supplies literal quantities for an author's paraphrase."""
+    from . import evidence_delivery
+    source = conn.execute("""SELECT 1 FROM sources WHERE namespace=? AND blob_artifact_ref=?
+        AND version=blob_sha256 AND kind!='json'""", (use.scope_id, ref)).fetchone()
+    if not source:
+        return set()
+    assessment = use.assess(ref, "ENDORSE_QUALITATIVE")
+    if assessment.status != "ELIGIBLE":
+        return set()
+    receipts = [r for r in assessment.provenance_basis["receipts"]
+                if r["reader_id"] == r["recipient_id"] == use.recipient_seat and r["delivery_kind"] == "RAW_SPAN"
+                and (receipt_id is None or r["range_spec"].get("receipt_id") == receipt_id)]
+    rows = evidence_delivery.recipient_receipts(conn, use.scope_id, use.as_of_seq, use.recipient_seat,
+                                               ref, metadata=receipts)
+    return {key for row in rows for key, _ in _background_numbers(row["text"])}
+
+
 def _report_source_spans(conn, rid, bundle, metrics, *, live, received):
     """Recognize delivered row citations, verified method coordinates and actual JSON paths."""
     allowed = None
@@ -963,12 +999,15 @@ def render_report(conn, rid, bundle, *, current=False, auto_endpoints=False, met
     selected = {}
     quotations = []
     reads = None
+    document_scalars = {}
     source_refs = {source["artifact_ref"] for source in bundle["sources"]}
     stats = []
     metrics = _cited(conn, rid, [s["artifact_ref"] for s in bundle["sources"]], cache, evidence_summary=stats)
     if stats:
         bundle["evidence_summary"] = stats
-    from . import v62_native, v623_exposure
+    from . import v62_native, v62_sources, v623_exposure
+    bindings = {s["artifact_ref"] for s in bundle["sources"]
+                if s.get("kind") in (v62_sources.EXTRACTION, v62_sources.REVIEW_RECORD)}
     author = bundle.get("author", {})
     identity = {k: author[k] for k in ("task_id", "lease_id", "thread_id", "turn_id") if k in author}
     received = (v623_exposure.received(conn, run_id=rid, **identity, by_source=True)
@@ -1002,42 +1041,48 @@ def render_report(conn, rid, bundle, *, current=False, auto_endpoints=False, met
             )
         except SchemaInvalid as error:
             # A verified quotation is a source attribution, never an executed measurement.
-            from . import v62_native, v62_sources
             if reads is None:
                 reads = v62_native.operation_receipts(conn, rid, bundle["module_instance_id"])
             quote = v62_sources.report_quotation(conn, rid, bundle["scope"], finding, reads)
-            if quote:
-                try:
-                    text = _render(
-                        finding["text"],
-                        entries,
-                        methods,
-                        protected=[*cited_spans, quote["finding_span"]],
-                        used=used,
-                        field=pointer,
-                        structural_context=bundle_structural_context,
-                    )
-                except SchemaInvalid as error:
-                    if current and "metric" not in error.details:
-                        error.details["category"] = "module_report_structure"
-                    raise
-            elif auto_endpoints and current and (structural_refs.intersection(finding["source_refs"]) or
+            if not quote and auto_endpoints and current and (structural_refs.intersection(finding["source_refs"]) or
                     (attributed_refs.isdisjoint(finding["source_refs"]) and not ROW_CITATION.search(finding["text"]))):
                 # The author owns this interpretation. Only explicit metric citations
                 # select readings, and must resolve on this finding's own source.
                 text = _substitute_tags(finding["text"], entries, TAG.sub("", finding["text"]), used=used)
-            elif (auto_endpoints and entries and not cited_spans and "{{metric:" not in finding["text"]) or (
+            elif not quote and ((auto_endpoints and entries and not cited_spans and "{{metric:" not in finding["text"]) or (
                 isinstance(bundle.get("short_answer"), dict) and "{{metric:" not in finding["text"]
             ) or (
                 finding.get("kind") == "counterevidence" and not entries and "{{metric:" not in finding["text"]
-            ):
+            )):
                 # Free observations, lightweight consultation short answers, and substantive counterevidence
                 # citing raw non-metric sources stay verbatim (tagged UNVERIFIED) without burning a retry.
                 text = finding["text"]
             else:
                 if current and "metric" not in error.details:
                     error.details["category"] = "module_report_structure"
-                raise
+                spans = [quote["finding_span"]] if quote else []
+                if auto_endpoints and current and not entries and author.get("thread_id"):
+                    use = v62_sources.EvidenceQuery.current(conn, rid, author["thread_id"])
+                    known = set()
+                    passages = dict.fromkeys(finding["source_refs"])
+                    if bindings.intersection(passages):
+                        # A pinned extract cannot borrow numbers from other reads of the document.
+                        passages = ({quote["source_ref"]: quote["receipt_id"]}
+                                    if quote and quote.get("evidence_ref") in bindings else {})
+                    for item in passages.items():
+                        if item not in document_scalars:
+                            document_scalars[item] = _read_document_scalars(conn, use, *item)
+                        known.update(document_scalars[item])
+                    spans.extend(span for key, span in _background_numbers(finding["text"]) if key in known)
+                if not spans:
+                    raise
+                try:
+                    text = _render(finding["text"], entries, methods, protected=[*cited_spans, *spans], used=used,
+                                   field=pointer, structural_context=bundle_structural_context)
+                except SchemaInvalid as error:
+                    if current and "metric" not in error.details:
+                        error.details["category"] = "module_report_structure"
+                    raise
         if current and any(m["artifact_ref"] not in finding["source_refs"] for m in used.values()):
             raise ScopeDenied("A module measurement must cite its own authorized named output")
         selected.update(used)

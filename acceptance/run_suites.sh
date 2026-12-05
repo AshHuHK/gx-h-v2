@@ -66,10 +66,11 @@ declare -A SUITES=(
   [harness]="acceptance/harness_refactor/integration/regressions.py"
   [engineering]="acceptance/harness_integrity/deploy/regressions.py"
   [science_plugins]="acceptance/science_plugins/regressions.py"
+  [handoff_cpu]="acceptance/plugin_handoff/regressions.py"
   [dual_pool]="gx-h/tests/test_dual_pool_mode_a.py"
 )
 
-ORDER_STR="${GX_RUN_SUITES_ORDER:-historical harness engineering science_plugins dual_pool}"
+ORDER_STR="${GX_RUN_SUITES_ORDER:-historical harness engineering science_plugins dual_pool handoff_cpu}"
 read -r -a ORDER <<< "$ORDER_STR"
 
 summary="$LOG/summary.txt"
@@ -103,7 +104,7 @@ for name in "${ORDER[@]}"; do
   end=$(date -u +%s)
   dur=$((end - start))
 
-  parsed=$("$PY" - "$LOG/$name.log" "$name" "$runner" "$code" "$dur" <<'PY'
+  parsed=$("$PY" -B - "$LOG/$name.log" "$name" "$runner" "$code" "$dur" <<'PY'
 import json, re, sys
 from pathlib import Path
 
@@ -274,7 +275,7 @@ PY
   fi
 done
 
-"$PY" - "$LOG" "$overall_rc" "$STATION_GATE" "$GATE_MANIFEST" "${ORDER[@]}" <<'PY' | tee -a "$summary"
+"$PY" -B - "$LOG" "$overall_rc" "$STATION_GATE" "$GATE_MANIFEST" "${ORDER[@]}" <<'PY' | tee -a "$summary"
 import json, sys
 from pathlib import Path
 

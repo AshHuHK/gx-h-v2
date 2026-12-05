@@ -68,8 +68,8 @@ class Wave2MacrocycleCatalogTests(unittest.TestCase):
                 ("Protenix 環肽復折疊", {"protenix-macrocycle-cofold-eval@1"}),
                 ("AF3 環肽復折疊", {"af3-macrocycle-cofold-eval@1"}),
                 ("正交復折疊 環肽", {
-                    "macrocycle-boltz2-cofold-eval@6",
-                    "protenix-20250630-macrocycle-cofold-eval@3",
+                    "macrocycle-boltz2-cofold-eval@7",
+                    "protenix-20250630-macrocycle-cofold-eval@4",
                     "af3-macrocycle-cofold-eval@2",
                 }),
             ]

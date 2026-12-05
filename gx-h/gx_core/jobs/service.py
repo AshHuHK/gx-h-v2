@@ -1937,8 +1937,8 @@ class JobService:
         # Finalize ALL file staging, SHA-256 hashing, Draft 2020-12 Schema validation,
         # and independent 3D geometry verification STRICTLY BEFORE entering the SQLite write lock.
         all_prepared: list[Any] = []
-        prepared_raw: list[tuple[dict[str, Any], Any]] = []
-        prepared_docs: list[tuple[str, str, Any]] = []
+        prepared_outputs: list[tuple[dict[str, Any], Any, str]] = []
+        staged_bindings: dict[str, dict[str, Any]] = {}
         prepared_logs: list[tuple[str, Any]] = []
         prepared_recovery = None
         prepared_sci_receipt = None
@@ -1959,7 +1959,10 @@ class JobService:
                         **common,
                     )
                     all_prepared.append(prep)
-                    prepared_raw.append((item, prep))
+                    entry = {"output_name": item["name"], "kind": prep.kind, "sha256": prep.sha256,
+                             "bytes": prep.bytes, "validated": False, "runner_sha256": runner_hashes.get(item["name"])}
+                    prepared_outputs.append((entry, prep, item["name"]))
+                    staged_bindings[item["name"]] = entry
                     staged_files_map[item["name"]] = (prep.staged_path, prep.sha256)
                 for name, (kind, document) in documents_out.items():
                     prep = self.artifacts.stage_bytes(
@@ -1974,17 +1977,23 @@ class JobService:
                         **common,
                     )
                     all_prepared.append(prep)
-                    prepared_docs.append((name, kind, prep))
+                    entry = {"output_name": name, "kind": kind, "sha256": prep.sha256,
+                             "bytes": prep.bytes, "validated": validated.get(name, False)}
+                    prepared_outputs.append((entry, prep, f"{name}.json"))
+                    staged_bindings[f"{name}.json"] = entry
                     staged_files_map[f"{name}.json"] = (prep.staged_path, prep.sha256)
                     if isinstance(document, Mapping):
                         staged_docs_map[f"{name}.json"] = document
+                from ..p0.v62_outputs import bind_published
+                bound_outputs = [entry for entry, _, _ in prepared_outputs]
+                bind_published(admission, bound_outputs)
                 # Three-layer scientific verification receipt (outside write lock; fast-path skips
                 # non-scientific literature/text/attachment jobs with 0 coordinate/schema reads!)
                 if row["run_id"] and (staged_files_map or staged_docs_map):
                     from ..p0 import sci_verification
                     cap_ver = str(intent.get("capability_version") or f"{row['capability_id']}@{row['capability_version']}")
                     if sci_verification.should_run_scientific_verification(
-                        cap_ver, admission, raw_outputs, documents_out
+                        cap_ver, admission, raw_outputs, documents_out, manifest_doc=bundle["manifest"]
                     ):
                         candidate_receipt = sci_verification.verify_staged_job_outputs(
                             conn=self.conn,
@@ -1994,6 +2003,7 @@ class JobService:
                             admission=admission,
                             staged_files=staged_files_map,
                             staged_docs=staged_docs_map,
+                            bound_outputs=staged_bindings,
                         )
                         l2 = candidate_receipt.get("layer2_model_actual_read") or {}
                         l3 = candidate_receipt.get("layer3_coordinate_recomputation") or {}
@@ -2103,24 +2113,12 @@ class JobService:
                 published: list[dict[str, Any]] = []
                 published_by_name: dict[str, dict[str, Any]] = {}
                 if to_state == SUCCEEDED:
-                    for item, prep in prepared_raw:
+                    for entry, prep, receipt_name in prepared_outputs:
                         artifact = self.artifacts.install_prepared(prep)
-                        entry = {"output_name": item["name"], "artifact_ref": artifact.artifact_ref,
-                                 "kind": item["artifact_kind"], "sha256": artifact.sha256,
-                                 "bytes": artifact.bytes, "validated": False,
-                                 "runner_sha256": runner_hashes.get(item["name"])}
-                        published.append(entry)
-                        published_by_name[item["name"]] = entry
-                    for name, kind, prep in prepared_docs:
-                        artifact = self.artifacts.install_prepared(prep)
-                        entry = {"output_name": name, "artifact_ref": artifact.artifact_ref,
-                                 "kind": kind, "sha256": artifact.sha256, "bytes": artifact.bytes,
-                                 "validated": validated.get(name, False)}
-                        published.append(entry)
-                        published_by_name[f"{name}.json"] = entry
-                        published_by_name[name] = entry
-                    from ..p0.v62_outputs import bind_published
-                    bind_published(admission, published)
+                        entry["artifact_ref"] = artifact.artifact_ref
+                        published_by_name[receipt_name] = entry
+                        published_by_name[entry["output_name"]] = entry
+                    published.extend(bound_outputs)
                 for name, prep_log in prepared_logs:
                     artifact = self.artifacts.install_prepared(prep_log)
                     published.append({"output_name": name, "artifact_ref": artifact.artifact_ref,

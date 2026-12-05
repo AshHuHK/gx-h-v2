@@ -579,6 +579,22 @@
     {
       "path": "org.gx.knowledge.enzyme-discovery-design-playbook/1.0.0",
       "sha256": "bd6c007cfe848ce0e1434f307472899ff1b9542794dc2c26d49d36c380c9430c"
+    },
+    {
+      "path": "org.gx.macrocycle-cofold-eval/1.3.2",
+      "sha256": "9c75dbae3712b4b7470de0121316cdea4656a6f439d93c5d36611e3736f9c8fa"
+    },
+    {
+      "path": "org.gx.macrocycle-closure/1.0.2",
+      "sha256": "2c89cb064c830afc2330b995a1a454a25f3ad425d332a730e3d875ca16e067fc"
+    },
+    {
+      "path": "org.gx.model-af2-macrocycle/1.0.2",
+      "sha256": "993b1ea9396709cdd45099c62441fa6b905d3421e4630e0bf7cd7dc8edfcd029"
+    },
+    {
+      "path": "org.gx.model-protenix/1.3.3",
+      "sha256": "a568fe62390ac6db657f040c9735b08b341ed39dc6263ef5b3b64df329be7be2"
     }
   ],
   "packages": [
@@ -903,6 +919,18 @@
       "org.gx.eval-cards.macrocycle@1.2.0": [
         "eval-macrocycle-orthogonal-consensus@3",
         "eval-macrocycle-interface-developability@3"
+      ],
+      "org.gx.macrocycle-cofold-eval@1.3.2": [
+        "macrocycle-boltz2-cofold-eval@7"
+      ],
+      "org.gx.macrocycle-closure@1.0.2": [
+        "macrocycle-closure-check@3"
+      ],
+      "org.gx.model-af2-macrocycle@1.0.2": [
+        "af2-macrocycle-cofold-eval@3"
+      ],
+      "org.gx.model-protenix@1.3.3": [
+        "protenix-20250630-macrocycle-cofold-eval@4"
       ]
     },
     "enzyme_mining": {
@@ -995,6 +1023,12 @@
       ],
       "org.gx.model-colabfold@1.2.0": [
         "colabfold-af2-fold@3"
+      ],
+      "org.gx.model-af2-macrocycle@1.0.2": [
+        "af2-macrocycle-cofold-eval@3"
+      ],
+      "org.gx.model-protenix@1.3.3": [
+        "protenix-20250630-macrocycle-cofold-eval@4"
       ]
     },
     "enzyme_stability": {

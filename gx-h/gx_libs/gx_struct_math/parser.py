@@ -74,6 +74,7 @@ class AtomRecord:
     bfactor: float
     group_pdb: str = "ATOM"
     alt_id: str = ""
+    label_entity_id: str = ""
 
     @property
     def coord(self) -> tuple[float, float, float]:
@@ -616,6 +617,7 @@ def parse_mmcif_text(
                     bfactor=bfac,
                     group_pdb=group_pdb,
                     alt_id=alt_id,
+                    label_entity_id=_clean_str(get(row, "_atom_site.label_entity_id")),
                 )
             )
 

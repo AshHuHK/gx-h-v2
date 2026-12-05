@@ -22,7 +22,9 @@ def evaluation_structure(path, classify, annotation_markers):
                 continue
             aa1, kind = classify(residue.comp_id)
             heavy = [a for a in atoms if not a.is_hydrogen]
+            entity_ids = {a.label_entity_id for a in residue.atoms.values() if a.label_entity_id}
             residues.append({"chain": name, "label_asym_id": residue.label_asym_id,
+                             "label_entity_id": next(iter(entity_ids)) if len(entity_ids) == 1 else None,
                              "auth_seq_id": residue.auth_seq_id, "label_seq_id": residue.label_seq_id,
                              "ins_code": residue.ins_code, "comp_id": residue.comp_id, "aa1": aa1,
                              "chem_class": kind, "is_d_aa": kind == "d_aa", "atoms": coords,

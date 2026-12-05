@@ -32,48 +32,52 @@
       "historical_bindings_preserved": true
     },
     "af2-macrocycle-cofold-eval": {
-      "default_when_flag_off": "af2-macrocycle-cofold-eval@2",
-      "candidate_newer_version": "af2-macrocycle-cofold-eval@2",
-      "verified_default_version": "af2-macrocycle-cofold-eval@2",
+      "default_when_flag_off": "af2-macrocycle-cofold-eval@3",
+      "candidate_newer_version": "af2-macrocycle-cofold-eval@3",
+      "verified_default_version": "af2-macrocycle-cofold-eval@3",
       "verified_fallback_versions": [
+        "af2-macrocycle-cofold-eval@2",
         "af2-macrocycle-cofold-eval@1"
       ],
       "compatibility_confirmed": true,
       "historical_bindings_preserved": true,
-      "verification_summary": "The consumer checks the independent parent sequence before reporting confirmed chemical identity."
+      "verification_summary": "Pairs receptor anchors and binder coordinates by residue correspondence and reports paired coverage."
     },
     "protenix-20250630-macrocycle-cofold-eval": {
-      "default_when_flag_off": "protenix-20250630-macrocycle-cofold-eval@3",
-      "candidate_newer_version": "protenix-20250630-macrocycle-cofold-eval@3",
-      "verified_default_version": "protenix-20250630-macrocycle-cofold-eval@3",
+      "default_when_flag_off": "protenix-20250630-macrocycle-cofold-eval@4",
+      "candidate_newer_version": "protenix-20250630-macrocycle-cofold-eval@4",
+      "verified_default_version": "protenix-20250630-macrocycle-cofold-eval@4",
       "verified_fallback_versions": [
+        "protenix-20250630-macrocycle-cofold-eval@3",
         "protenix-20250630-macrocycle-cofold-eval@2"
       ],
       "compatibility_confirmed": true,
       "historical_bindings_preserved": true,
-      "verification_summary": "The consumer checks the independent parent sequence before reporting confirmed chemical identity."
+      "verification_summary": "Reads identity from model output and measures paired coordinates at corresponding residues."
     },
     "macrocycle-closure-check": {
-      "candidate_newer_version": "macrocycle-closure-check@2",
-      "verified_default_version": "macrocycle-closure-check@2",
+      "candidate_newer_version": "macrocycle-closure-check@3",
+      "verified_default_version": "macrocycle-closure-check@3",
       "verified_fallback_versions": [
+        "macrocycle-closure-check@2",
         "macrocycle-closure-check@1"
       ],
       "compatibility_confirmed": true,
-      "verification_summary": "Reads a unique declared closure from the coordinates when frozen TargetSpec declares no endpoint override; the three original calibration geometries and explicit endpoint readings are preserved.",
+      "verification_summary": "Selects and measures the original connection on the declared evaluated chain.",
       "historical_bindings_preserved": true,
-      "default_when_flag_off": "macrocycle-closure-check@2"
+      "default_when_flag_off": "macrocycle-closure-check@3"
     },
     "macrocycle-boltz2-cofold-eval": {
-      "default_when_flag_off": "macrocycle-boltz2-cofold-eval@6",
-      "candidate_newer_version": "macrocycle-boltz2-cofold-eval@6",
-      "verified_default_version": "macrocycle-boltz2-cofold-eval@6",
+      "default_when_flag_off": "macrocycle-boltz2-cofold-eval@7",
+      "candidate_newer_version": "macrocycle-boltz2-cofold-eval@7",
+      "verified_default_version": "macrocycle-boltz2-cofold-eval@7",
       "verified_fallback_versions": [
+        "macrocycle-boltz2-cofold-eval@6",
         "macrocycle-boltz2-cofold-eval@5"
       ],
       "compatibility_confirmed": true,
       "historical_bindings_preserved": true,
-      "verification_summary": "Compares the declared candidate with the serialized request and records paired coordinate coverage."
+      "verification_summary": "Checks a committed parent against the serialized model request before prediction."
     },
     "ligandmpnn-enzyme-design": {
       "default_when_flag_off": "ligandmpnn-enzyme-design@2",

@@ -783,6 +783,58 @@ def _criterion(text, prediction, metrics, methods=(), *, used=None):
         "{{criterion}}", f"{prediction['observable']} {symbol} {cutoff}")
 
 
+# The object of the count is the whole cited source, independent of a measured outcome.
+SOURCE_RECORD_COUNT = re.compile(
+    r"(?:\b(?:input|source|file|table|dataset)\s+(?:contains?|contained|has|had|with|consists? of)\s+(?:a total of\s+)?"
+    r"(?P<en>[0-9]+)\s+(?:records?|rows?|entries)\b|"
+    r"(?:输入|原件|附件|文件|来源|数据集|表格|数据表)(?:中)?\s*(?:包含|含有|含|共有|共计|有|共)\s*"
+    r"(?P<zh>[0-9]+)\s*(?:条记录|条数据|行记录|行数据|行))", re.I)
+
+
+def _source_record_count(assets, run_id, ref):
+    meta = assets.describe(ref)
+    if meta["run_id"] != run_id:
+        return None
+    name = meta["rel_path"].lower()
+    media = (meta["media_type"] or "").split(";")[0].lower()
+    try:
+        if media == "application/json" or media.endswith("+json") or name.endswith(".json"):
+            doc = json.loads(assets.read_bytes(ref))
+            if isinstance(doc, dict):
+                arrays = [doc[k] for k in ("records", "rows", "data", "items", "entries") if isinstance(doc.get(k), list)]
+                doc = arrays[0] if len(arrays) == 1 else None
+            return len(doc) if isinstance(doc, list) else None
+        if media == "text/csv" or name.endswith(".csv"):
+            delimiter = ","
+        elif media == "text/tab-separated-values" or name.endswith(".tsv"):
+            delimiter = "\t"
+        else:
+            return None
+        raw = assets.read_bytes(ref).decode("utf-8-sig")
+        rows = (r for r in csv.reader(io.StringIO(raw, newline=""), delimiter=delimiter, strict=True) if r)
+        header = next(rows, None)
+        return sum(1 for _ in rows) if header is not None else None
+    except (ValueError, csv.Error):
+        return None
+
+
+def _source_record_spans(conn, run_id, refs, text, cache):
+    matches = list(SOURCE_RECORD_COUNT.finditer(text))
+    if not matches:
+        return []
+    assets = ArtifactService(conn)
+    counts = set()
+    for ref in refs:
+        if ref not in cache:
+            cache[ref] = _source_record_count(assets, run_id, ref)
+        if cache[ref] is not None:
+            counts.add(cache[ref])
+    if len(counts) != 1:
+        return []
+    count = str(counts.pop())
+    return [match.span(match.lastgroup) for match in matches if (match[match.lastgroup].lstrip("0") or "0") == count]
+
+
 def render_fields(conn, run_id, evidence_refs, text_fields, *, allowed_context=None, prediction=None, used=None,
                   qualitative_statement=False, structure_notes=False):
     """Render already-authorized scientific prose from pinned metrics, retaining their full receipts."""
@@ -791,6 +843,7 @@ def render_fields(conn, run_id, evidence_refs, text_fields, *, allowed_context=N
     # Whole phrases can be independently established by the claim owner's source and scope checks.
     trusted = allowed_context or {}
     structural = structure_notes and _build_structural_context(conn, run_id, evidence_refs)
+    record_counts = {}
     result = {}
     for key, value in text_fields.items():
         if key in trusted and trusted[key] == value:
@@ -801,13 +854,15 @@ def render_fields(conn, run_id, evidence_refs, text_fields, *, allowed_context=N
         else:
             if "{{criterion}}" in value:
                 raise SchemaInvalid("A criterion citation requires a prospective structured prediction")
-            if structural and (key in ("rationale", "limitations") or
-                               (key == "statement" and qualitative_statement)):
+            background = key in ("rationale", "limitations") or (key == "statement" and qualitative_statement)
+            if structural and background:
                 # Background stays in the existing qualitative lane. Explicit metric assertions
                 # still resolve their own source, value, unit and scope.
                 result[key] = _substitute_tags(value, metrics, TAG.sub("", value), used=used)
             else:
-                result[key] = _render(value, metrics, methods, used=used)
+                spans = (_source_record_spans(conn, run_id, evidence_refs, value, record_counts)
+                         if structure_notes and background else ())
+                result[key] = _render(value, metrics, methods, used=used, protected=spans)
     return result, metrics
 
 
@@ -842,6 +897,7 @@ def _report_source_spans(conn, rid, bundle, metrics, *, live, received):
     """Recognize delivered row citations, verified method coordinates and actual JSON paths."""
     allowed = None
     documents = {}
+    record_counts = {}
 
     # Only this finding's authorized references may supply its publication metadata.
     from . import harness_policy
@@ -879,6 +935,7 @@ def _report_source_spans(conn, rid, bundle, metrics, *, live, received):
                                     "row on the cited source", details={"pointer": pointer,
                                     "category": "module_report_structure"})
         proven = _scope_coordinates(text, source_refs, metrics)
+        proven.update(_source_record_spans(conn, rid, source_refs, text, record_counts))
         proven.update(match.span() for match in matches)
         if cite_originals and NUMBER.search(text):
             proven.update(bibliography_spans(text, source_refs))

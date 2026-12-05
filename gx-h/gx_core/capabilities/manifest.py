@@ -57,6 +57,24 @@ ASSET_KIND = "TOOL_ADAPTER"
 
 HARNESS_ROOT = Path(__file__).resolve().parents[2]
 
+def handoff_port_purposes(document: Mapping[str, Any] | None) -> dict[str, str]:
+    """Read applicable_domain["gx.science_handoff/1"]["port_purposes"].
+
+    Keys are consuming input roles, with an optional "default" for other
+    structural inputs. The provider may refine its method's declaration.
+    """
+    if not document:
+        return {}
+    result = {}
+    for owner in (document.get("method_card") or {}, document):
+        domain = owner.get("applicable_domain")
+        extension = domain.get(input_domain.HANDOFF) if isinstance(domain, Mapping) else None
+        ports = extension.get("port_purposes") if isinstance(extension, Mapping) else None
+        if isinstance(ports, Mapping):
+            result.update({k.lower(): v for k, v in ports.items() if isinstance(k, str) and isinstance(v, str)})
+    return result
+
+
 CAPABILITY_ID = re.compile(r"[a-z0-9][a-z0-9_.-]{0,63}")
 VERSION = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.+-]{0,63}")
 NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]{0,63}")

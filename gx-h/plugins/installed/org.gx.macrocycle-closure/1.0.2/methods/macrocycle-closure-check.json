@@ -1,0 +1,103 @@
+{
+  "entry_script": "job-scripts/closure_check.py",
+  "manifest": {
+    "capability_id": "macrocycle-closure-check",
+    "version": "3",
+    "kind": "SCIENTIFIC_TOOL",
+    "env_id": "control-plane-python",
+    "entry": {
+      "argv_template": [
+        "{env.python}",
+        "-I",
+        "-B",
+        "{entry_script}",
+        "--structure",
+        "{in.structure}",
+        "--target-spec",
+        "{in.target_spec}",
+        "--controls",
+        "{data.0}",
+        "--out",
+        "{out.dir}"
+      ]
+    },
+    "parameter_defaults": {},
+    "method_card": {
+      "family": "macrocycle_closure_validation",
+      "objective": "Decide whether a structure presented as a macrocycle actually carries the closing bond its specification claims, and say by how much it misses when it does not.",
+      "mechanism": "Measures the separation of the two named atoms that form the closure, for the chemistry the TargetSpec declares, in the structure's author numbering. The three chemistries and their endpoint conventions come from upstream's own test matrix in tests/pipeline/test_canonical_polymer_ordering.py: head_tail closes C to N and is a backbone linkage, disulfide closes SG to SG, isopeptide closes NZ to CG. The chemistry is taken from the specification and never inferred from coordinates, because guessing it would pick the atom pair that happens to be closest and return a confident wrong verdict. mmCIF is read by field name, never by position. Both endpoints and their coordinates are resolved on the chain identified by the supplied role.",
+      "estimator": "Each reference distance is measured from upstream's known-closed fixture for that chemistry rather than asserted: 1.346 A for head_tail, 2.030 A for disulfide, 1.350 A for isopeptide. A closure counts as closed when it sits within 0.15 A of its reference, which spans the three controls and still rejects the archived 0.9942 A terminal C-N by more than twice the tolerance. An unmeasurable closure, such as a missing atom, is reported as unassessed. Every run re-measures all three controls first and refuses to emit a verdict if any fails, because a criterion that rejects a real cycle would otherwise report every design as open and that reads like a finding rather than a fault.",
+      "training_data_lineage": "No trained model. Deterministic geometry. The references are measurements of three public PDB entries as shipped in upstream's test data: 4DJS, 7BOB and 6RLV.",
+      "applicable_domain": {
+        "structure": {
+          "accepts": "Named chemical endpoints from the supplied specification, or one matching explicit connection in the coordinate file for the declared chemistry.",
+          "randomness": {
+            "mode": "deterministic",
+            "why": "Geometry only; no sampling."
+          }
+        }
+      }
+    },
+    "source": {
+      "path": "{harness}/plugins/installed/org.gx.macrocycle-closure/1.0.2/job-scripts/closure_check.py",
+      "sha256": "632740d916eced782a104c0df99d844ed82b5b21f66721193e9cfb2b1dbd3bcd"
+    },
+    "licence": "GX release source. The control structures are public PDB coordinates redistributed in upstream's test data.",
+    "licence_basis": "Public wwPDB archival coordinates are CC0. RFdiffusion4 / RFD4-Proteina is distributed by the Institute for Protein Design.",
+    "resources": {
+      "cpu_threads": 1,
+      "wall_seconds": 300,
+      "memory_mib": 2048
+    },
+    "weights": [],
+    "required_data": [
+      "{harness}/var/science-data/cyclic-closure-controls"
+    ],
+    "outputs": [
+      {
+        "name": "candidate-cohort.json",
+        "kind": "file:gx_candidate_cohort",
+        "required": true,
+        "nature": "model_prediction",
+        "source_roles": [
+          "structure",
+          "target_spec"
+        ],
+        "metric_specs": {
+          "controls_passed": {
+            "reader": "json/1",
+            "op": "integer/1",
+            "pointer": "/denominators/controls_passed",
+            "unit": "1",
+            "places": 0,
+            "scope": {
+              "cohort": "/cohort_id",
+              "target": "/target_id",
+              "capability": "/produced_by/capability"
+            }
+          },
+          "closed_candidates": {
+            "reader": "json/1",
+            "op": "integer/1",
+            "pointer": "/denominators/passed",
+            "unit": "1",
+            "places": 0,
+            "scope": {
+              "cohort": "/cohort_id",
+              "target": "/target_id",
+              "capability": "/produced_by/capability"
+            }
+          }
+        }
+      }
+    ],
+    "limitations": "One named bond per structure, judged on separation alone: no bond angles, chirality, ring strain or steric feasibility. A passing distance is necessary for closure, not sufficient for a synthesisable macrocycle. Needs the control fixtures mount, and refuses rather than proceeding if they are absent, because the self-check is what makes the verdict trustworthy.",
+    "applicable_domain": {
+      "gx.science_handoff/1": {
+        "port_purposes": {
+          "structure": "general_downstream"
+        }
+      }
+    }
+  }
+}

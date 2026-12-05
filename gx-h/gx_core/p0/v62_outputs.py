@@ -49,7 +49,7 @@ def _binding(admission, output):
 
 
 def bind_published(admission, outputs):
-    """Called by JobService after publishing the real files/documents, before sealing completion."""
+    """Bind finalized Job outputs to their admitted declarations before sealing completion."""
     if admission and "output_declarations" in admission:
         for item in outputs:
             item.update(_binding(admission, item))

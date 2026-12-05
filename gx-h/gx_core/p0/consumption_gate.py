@@ -23,6 +23,7 @@ import json
 import sqlite3
 from typing import Any, Mapping, Sequence
 
+from ..capabilities import manifest as capability_manifest, registry
 from ..domain import clock, ids
 from ..errors import DependencyUnmet
 
@@ -210,6 +211,25 @@ def _has_table(conn: sqlite3.Connection, table_name: str) -> bool:
     return row is not None
 
 
+def registered_manifest(conn, capability):
+    name, _, version = (capability or "").partition("@")
+    if not version or not _has_table(conn, "capabilities"):
+        return None
+    row = conn.execute("SELECT manifest_sha256 FROM capabilities WHERE capability_id=? AND version=?",
+                       (name, version)).fetchone()
+    if row:
+        return registry.load_bundle(conn, name, version, expected_sha256=row[0])["manifest"]
+    return None
+
+
+def governed_structural_method(conn, capability, document=None):
+    document = registered_manifest(conn, capability) if document is None else document
+    ports = capability_manifest.handoff_port_purposes(document)
+    if ports:
+        return any(resolve_port_purpose(capability, port_role=role, manifest_doc=document)[1] for role in ports)
+    return VERSIONED_PORT_METADATA.get(capability, {}).get("governed_structural")
+
+
 def resolve_port_purpose(
     capability: str | None,
     *,
@@ -234,6 +254,14 @@ def resolve_port_purpose(
         return PURPOSE_AUDIT_READONLY, False
 
     if isinstance(manifest_doc, Mapping):
+        declarations = capability_manifest.handoff_port_purposes(manifest_doc)
+        purpose = declarations.get(role_low, declarations.get("default"))
+        if not role_low and purpose is None:
+            uses = {value for name, value in declarations.items() if name not in _NON_GOVERNED_PORT_ROLES}
+            if len(uses) == 1:
+                purpose = uses.pop()
+        if purpose in (PURPOSE_GENERAL, PURPOSE_BACKBONE, PURPOSE_RAW_COVALENT, PURPOSE_AUDIT_READONLY, PURPOSE_DIAGNOSTIC):
+            return purpose, purpose in (PURPOSE_GENERAL, PURPOSE_BACKBONE, PURPOSE_RAW_COVALENT)
         pp = manifest_doc.get("port_purposes")
         if isinstance(pp, Mapping):
             if role_low and role_low in pp:
@@ -474,7 +502,10 @@ def record_receipt_and_eligibility(
         ),
     )
 
-    cohort_pub = published_by_name.get("candidate-cohort.json")
+    # The scientific receipt pins the cohort it actually assessed, including a
+    # registered port with a provider-specific name. Older receipts used the canonical name.
+    cohort_name = layer1.get("cohort_output_name", "candidate-cohort.json")
+    cohort_pub = published_by_name.get(cohort_name) if cohort_name else None
     cohort_ref = cohort_pub.get("artifact_ref") if isinstance(cohort_pub, Mapping) else None
 
     for entry in receipt_doc.get("consumption_eligibility") or ():
@@ -651,13 +682,65 @@ def reported_scope_corrections(conn, run_id, through_event):
     return results
 
 
-def _raw_connectivity_projection(row):
-    verified = set(json.loads(row.get("verified_dimensions_json") or "[]"))
-    if ("measured_cyclic_geometry" in verified and "original_covalent_connectivity" not in verified
-            and row["eligibility_status"] in ELIGIBLE_STATUSES):
-        return {**row, "downstream_purpose": PURPOSE_RAW_COVALENT,
-                "eligibility_status": "INELIGIBLE_UNASSESSED", "reason": "missing_original_covalent_connectivity"}
-    return {**row, "downstream_purpose": PURPOSE_RAW_COVALENT}
+def _original_connection_from_archive(conn, run_id, row):
+    """Recheck this member's original coordinates when a historical receipt lacks dimension evidence."""
+    from gx_struct_math import check_specified_closure, parse_structure_text
+    from ..artifacts import ArtifactService
+    from ..errors import GxError
+
+    if not _has_table(conn, "artifacts"):
+        return False
+    assets = ArtifactService(conn)
+    digest = row["structure_sha256"]
+    report = {}
+    try:
+        receipt_ref = row.get("receipt_artifact_ref")
+        if receipt_ref and row.get("receipt_sha256"):
+            if assets.describe(receipt_ref)["run_id"] != run_id:
+                return False
+            receipt = json.loads(assets.read_bytes(receipt_ref, expected_sha256=row["receipt_sha256"]))
+            layer3 = receipt.get("layer3_coordinate_recomputation") if isinstance(receipt, Mapping) else None
+            structures = layer3.get("structures") if isinstance(layer3, Mapping) else None
+            matches = [s for s in structures or () if isinstance(s, Mapping) and s.get("sha256") == digest]
+            if len(matches) > 1:
+                matches = [s for s in matches if s.get("output_name") == row.get("output_name")]
+            if len(matches) > 1:
+                return False
+            report = matches[0] if matches else {}
+        topology = report.get("topology_evidence") or {}
+        if (topology.get("gx_added_annotation") or {}).get("appended"):
+            digest = (topology.get("raw_model_connectivity") or {}).get("raw_structure_sha256")
+        original = conn.execute(
+            "SELECT artifact_ref FROM artifacts WHERE run_id=? AND sha256=? AND published=1 ORDER BY artifact_ref LIMIT 1",
+            (run_id, digest)).fetchone()
+        if not original:
+            return False
+        parsed = parse_structure_text(assets.read_bytes(original[0], expected_sha256=digest).decode("utf-8"))
+        chain = report.get("ligand_chain")
+        if not chain and report.get("evaluated_role") == "target":
+            if len(report.get("evaluated_target_chains") or ()) > 1:
+                return False
+            chain = report.get("receptor_chain")
+        if not chain and len(parsed.chains) == 1:
+            chain = next(iter(parsed.chains))
+        if not chain:
+            return False
+        closure = report.get("closure") or {}
+        evidence = check_specified_closure(
+            parsed, chain, chemistry=report.get("resolved_chemistry") or "head_to_tail_amide",
+            endpoint_a=closure.get("endpoint_a"), endpoint_b=closure.get("endpoint_b"))
+        return bool(evidence.get("matching_original_struct_conn_count"))
+    except (GxError, OSError, ValueError, KeyError, TypeError):
+        return False
+
+
+def _raw_connectivity_projection(conn, run_id, row):
+    projected = {**row, "downstream_purpose": PURPOSE_RAW_COVALENT}
+    verified = json.loads(row.get("verified_dimensions_json") or "[]")
+    if (row["eligibility_status"] in ELIGIBLE_STATUSES and PURPOSE_RAW_COVALENT not in verified
+            and not _original_connection_from_archive(conn, run_id, row)):
+        projected.update(eligibility_status="INELIGIBLE_UNASSESSED", reason="missing_original_covalent_connectivity")
+    return projected
 
 
 def _query_eligibility_rows(
@@ -676,7 +759,7 @@ def _query_eligibility_rows(
         general = _query_eligibility_rows(conn, run_id, artifact_ref=artifact_ref, structure_sha256=structure_sha256,
                                           job_id=job_id, purpose=PURPOSE_GENERAL, member_id=member_id,
                                           through_event=through_event, criteria_sha256=criteria_sha256)
-        return [_raw_connectivity_projection(row) for row in general]
+        return [_raw_connectivity_projection(conn, run_id, row) for row in general]
     has_log = _has_table(conn, "p0_consumption_eligibility_log")
     strict_filter = (through_event is not None) or bool(criteria_sha256)
     if has_log:
@@ -912,6 +995,8 @@ def check_artifact_consumable(
     - For mixed cohorts (`A` blocked + `B` eligible): flags `mixed_cohort_requires_slicing=True`
       so `v6_jobs` physically slices an immutable `B`-only cohort view for formal consumers!
     """
+    if manifest_doc is None:
+        manifest_doc = registered_manifest(conn, consumer_capability)
     purpose, is_governed_port = resolve_port_purpose(
         consumer_capability,
         port_role=output_name,
@@ -932,7 +1017,8 @@ def check_artifact_consumable(
 
     art_kind = str(art["kind"] or "").lower()
     rel_path = str(art["rel_path"] or "").lower()
-    is_cohort = (art_kind in ("gx_candidate_cohort", "candidate_cohort")) or rel_path.endswith("candidate-cohort.json")
+    is_cohort = art_kind in ("gx_candidate_cohort", "candidate_cohort") or (
+        art_kind not in _UNVERIFIED_ATTACHMENT_KINDS and rel_path.endswith("candidate-cohort.json"))
     is_struct_file = (
         art_kind in ("mmcif_structure", "pdb_structure", "predicted_structure", "refolded_complex", "designed_structure")
         or rel_path.endswith((".cif", ".mmcif", ".pdb"))
@@ -997,7 +1083,7 @@ def check_artifact_consumable(
             from_non_sci = bool(prod_base and prod_base.lower() in _NON_STRUCTURAL_PRODUCERS)
             is_unverified_attachment = (art_kind in _UNVERIFIED_ATTACHMENT_KINDS) or from_non_sci
             prod_is_governed_sci = bool(
-                prod_ver and VERSIONED_PORT_METADATA.get(prod_ver, {}).get("governed_structural") is True
+                prod_ver and governed_structural_method(conn, prod_ver)
             )
             if is_unverified_attachment:
                 raise ConsumptionEligibilityBlocked(
@@ -1101,13 +1187,15 @@ def check_artifact_consumable(
             )
             is_structural_cohort = has_any_struct_member or has_any_struct_row or (
                 not is_sequence_only_producer
-                and bool(prod_ver and VERSIONED_PORT_METADATA.get(prod_ver, {}).get("governed_structural") is True)
+                and bool(prod_ver and governed_structural_method(conn, prod_ver))
             )
             seq_cohort_eligible_mids = {
                 str(r["member_id"])
                 for r in eligible_members
-                if str(r.get("output_name") or "").lower().endswith("candidate-cohort.json")
-                and str(r.get("reason") or "") == "verified_sequence_cohort_eligible"
+                if r.get("reason") == "verified_sequence_cohort_eligible"
+                and (r.get("artifact_ref") == artifact_ref or r.get("cohort_artifact_ref") == artifact_ref
+                     or (not r.get("cohort_artifact_ref") and
+                         str(r.get("output_name") or "").lower().endswith("candidate-cohort.json")))
             }
 
             for idx, cand in enumerate(cohort_candidates):
@@ -1545,15 +1633,21 @@ def check_cache_reuse_consumable(
     source_node: Mapping[str, Any],
     consumer_capability: str,
     input_refs: Sequence[str],
+    bound_entries: Sequence[Mapping[str, Any]] = (),
+    manifest_doc: Mapping[str, Any] | None = None,
     member_id: str | None = None,
 ) -> dict[str, Any]:
     """Path 4 gate: refuse job cache reuse (`exec_key` hit) if the cached result OR any bound
     input candidate is `INELIGIBLE_REJECTED` or `INELIGIBLE_CONTRADICTED`.
     """
-    purpose = downstream_purpose_for_capability(consumer_capability)
-    if purpose == PURPOSE_AUDIT_READONLY or not _has_table(conn, "p0_consumption_eligibility"):
+    if manifest_doc is None:
+        manifest_doc = registered_manifest(conn, consumer_capability)
+    purpose = downstream_purpose_for_capability(consumer_capability, manifest_doc=manifest_doc)
+    if not _has_table(conn, "p0_consumption_eligibility"):
         return {"eligible": True, "checked": False}
-    for ref in input_refs:
+    inputs = ((e["role"], e["artifact_ref"]) for e in bound_entries) if bound_entries else (
+        (None, ref) for ref in input_refs)
+    for role, ref in inputs:
         if isinstance(ref, str) and ref.startswith("gxa_"):
             check_artifact_consumable(
                 conn,
@@ -1562,7 +1656,11 @@ def check_cache_reuse_consumable(
                 consumer_capability=consumer_capability,
                 consumption_path="job_cache_reuse",
                 member_id=member_id,
+                output_name=role,
+                manifest_doc=manifest_doc,
             )
+    if purpose in (PURPOSE_AUDIT_READONLY, PURPOSE_DIAGNOSTIC):
+        return {"eligible": True, "checked": False}
     res_ref = source_node.get("result_ref")
     if isinstance(res_ref, str) and res_ref.startswith("gxa_"):
         check_artifact_consumable(
@@ -1570,6 +1668,7 @@ def check_cache_reuse_consumable(
             run_id,
             res_ref,
             consumer_capability=consumer_capability,
+            manifest_doc=manifest_doc,
             consumption_path="job_cache_reuse",
             member_id=member_id,
         )

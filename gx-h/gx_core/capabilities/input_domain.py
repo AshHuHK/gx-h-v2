@@ -4,6 +4,7 @@ import re
 from ..errors import ArtifactHashMismatch, ArtifactNotFound, SchemaInvalid
 
 VERSION = "gx.science-domain/1"
+HANDOFF = "gx.science_handoff/1"
 
 
 def declarations(method, packaging):
@@ -20,7 +21,7 @@ def problems(document, roles, parameters):
     if not isinstance(document, dict) or document.get("schema") != VERSION:
         return []
     errors = []
-    if set(document) - {"schema", "inputs", "randomness"}:
+    if set(document) - {"schema", "inputs", "randomness", HANDOFF}:
         errors.append("unexpected scientific domain field")
     if "randomness" in document:
         random = document["randomness"]

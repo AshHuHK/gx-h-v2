@@ -431,7 +431,8 @@ def check_specified_closure(
     connection_counts = {
         "matching_struct_conn_count": len(matching_conns),
         "matching_original_struct_conn_count": sum(
-            c.conn_id != "covale_gx1" and c.details != "GX_DERIVED_CLOSURE_ANNOTATION"
+            (c.conn_type_id.startswith("covale") or c.conn_type_id == "disulf")
+            and c.conn_id != "covale_gx1" and c.details != "GX_DERIVED_CLOSURE_ANNOTATION"
             for c in matching_conns
         ),
     }

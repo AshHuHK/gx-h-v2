@@ -1,0 +1,28 @@
+{
+  "id": "org.gx.macrocycle-closure",
+  "version": "1.0.2",
+  "api_version": "1.0",
+  "kind": "bundle",
+  "entrypoint": "plugin:register",
+  "gx_compat": ">=3.0,<4.0",
+  "dependencies": [],
+  "labels": {
+    "gx_capability_collections": "macrocycle_design",
+    "gx_capability_tags": "macrocycle_closure_validation,macrocycle_design,peptide_design,structure_validation",
+    "gx_capability_tags_zh": "环肽闭环验证,大环设计,多肽设计,结构验证",
+    "gx_science_io": "gx.target_spec + structure -> gx.candidate_cohort/4"
+  },
+  "extensions": [
+    {
+      "id": "macrocycle-closure-check",
+      "contract": "capability",
+      "version": "3.0"
+    },
+    {
+      "id": "macrocycle-closure-check-binding",
+      "contract": "goal_method",
+      "version": "3.0"
+    }
+  ],
+  "description": "Decide whether a claimed macrocycle is chemically closed, measuring the named closing bond against a reference taken from upstream's own known-closed structure for that chemistry, and re-checking all three of those structures on every run so a broken criterion cannot report every design as open."
+}

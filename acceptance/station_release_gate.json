@@ -132,6 +132,29 @@
         "test_dual_pool_mode_a.DualPoolAndModeATests.test_effort_mapping_and_model_canonicalization",
         "test_dual_pool_mode_a.DualPoolAndModeATests.test_mode_a_seat_classification_and_persistence"
       ]
+    },
+    "handoff_cpu": {
+      "required_tests": [
+        "tests.test_registered_handoff_purposes.RegisteredHandoffPurposes.test_original_covalent_use_rechecks_original_bytes_on_the_scoped_chain",
+        "tests.test_registered_handoff_purposes.RegisteredHandoffPurposes.test_simulated_mpnn_upgrade_registers_and_resolves_declared_backbone_use",
+        "tests.test_declared_science_settlement.DeclaredTargetSettlement.test_published_two_chain_target_invariant_to_spec_filename",
+        "tests.test_declared_science_settlement.DeclaredTargetSettlement.test_conflicting_declarations_keep_attribution_unassessed",
+        "tests.test_declared_science_settlement.DeclaredTargetSettlement.test_ordinary_attachment_cannot_override_bound_cyclic_target",
+        "tests.test_declared_science_settlement.DeclaredTargetSettlement.test_declared_port_use_controls_settlement_applicability",
+        "tests.test_declared_science_settlement.DeclaredTargetSettlement.test_renamed_cohort_install_publishes_the_ledger_reference_readable_after_restart",
+        "tests.test_declared_consumer_preflight.DeclaredConsumerPreflight.test_boltz_request_conflict_stops_before_model_and_cites_both_inputs",
+        "tests.test_declared_consumer_preflight.DeclaredConsumerPreflight.test_swapping_roles_selects_declared_chain_for_bond_and_coordinates",
+        "tests.test_declared_consumer_preflight.DeclaredConsumerPreflight.test_connection_on_other_chain_cannot_fill_missing_declared_endpoint",
+        "tests.test_declared_consumer_preflight.DeclaredConsumerPreflight.test_receptor_only_design_spec_preserves_the_distinct_candidate",
+        "tests.test_declared_consumer_preflight.DeclaredConsumerPreflight.test_explicit_endpoints_remain_qualified_and_missing_role_is_not_guessed",
+        "tests.test_cofold_output_correspondence.OutputCorrespondence.test_ambiguous_entity_and_unknown_author_numbers_are_not_paired",
+        "tests.test_cofold_output_correspondence.OutputCorrespondence.test_protenix_reports_observed_identity_and_scope",
+        "tests.test_cofold_output_correspondence.OutputCorrespondence.test_af2_reports_observed_identity_and_scope",
+        "tests.test_cofold_output_correspondence.OutputCorrespondence.test_protenix_pose_uses_common_positions",
+        "tests.test_cofold_output_correspondence.OutputCorrespondence.test_af2_pose_uses_common_positions",
+        "tests.test_sourced_record_counts.SourcedRecordCounts.test_inventory_of_sealed_json_and_table_sources",
+        "tests.test_consumer_release_routes.ConsumerReleaseRouting.test_current_defaults_and_explicit_historical_replays"
+      ]
     }
   }
 }

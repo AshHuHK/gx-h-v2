@@ -66,15 +66,26 @@ _NON_STRUCTURAL_ARCHIVE_CAPABILITIES: frozenset[str] = frozenset({
 _NON_STRUCTURAL_ARTIFACT_KINDS: frozenset[str] = frozenset({
     "literature_record", "literature_attachment", "paper_attachment",
     "article_attachment", "document_archive", "text_archive", "citation_bundle",
-    "search_results", "web_extract", "markdown_report", "plain_text",
+    "search_results", "web_extract", "markdown_report", "plain_text", "attachment",
 })
 
-_GOVERNED_SCIENTIFIC_KINDS: frozenset[str] = frozenset({
-    "gx_candidate_cohort", "candidate_cohort", "gx_target_spec",
-    "gx_evaluation_criteria", "mmcif_structure", "pdb_structure",
-    "predicted_structure", "refolded_complex", "designed_structure",
-    "consensus_verdict", "interface_metrics", "stage1_qc",
+_COORDINATE_KINDS = frozenset({
+    "mmcif_structure", "pdb_structure", "predicted_structure", "refolded_complex",
+    "designed_structure", "predicted_mmcif", "pdb", "structure",
 })
+_GOVERNED_SCIENTIFIC_KINDS = _COORDINATE_KINDS | {
+    "gx_candidate_cohort", "candidate_cohort", "gx_target_spec", "gx_evaluation_criteria",
+    "consensus_verdict", "interface_metrics", "stage1_qc",
+}
+
+
+def _coordinate_output(name, kind):
+    if kind in _COORDINATE_KINDS:
+        return True
+    if kind in _NON_STRUCTURAL_ARTIFACT_KINDS or kind in _GOVERNED_SCIENTIFIC_KINDS or kind in ("json_report", "feature_bundle"):
+        return False
+    # Legacy generic or provider-specific file / directory declarations used a path.
+    return name.lower().endswith((".pdb", ".cif", ".mmcif"))
 
 
 def should_run_scientific_verification(
@@ -82,6 +93,7 @@ def should_run_scientific_verification(
     admission: Mapping[str, Any] | None,
     raw_outputs: Sequence[Mapping[str, Any]] | None,
     documents_out: Mapping[str, tuple[str, Any]] | None,
+    *, manifest_doc: Mapping[str, Any] | None = None,
 ) -> bool:
     """Contract-driven fast-path classifier executed BEFORE reading any staged coordinate or schema.
 
@@ -112,7 +124,7 @@ def should_run_scientific_verification(
         name = str(item.get("name") or "").lower()
         if name.endswith(("boltz-parse-verification.json", "candidate-cohort.json", "consensus-verdict.json", "stage1-qc.json")):
             has_non_archive_struct = True
-        if name.endswith((".cif", ".mmcif", ".pdb")) and kind not in _NON_STRUCTURAL_ARTIFACT_KINDS:
+        if _coordinate_output(name, kind):
             has_non_archive_struct = True
 
     for doc_name, entry in (documents_out or {}).items():
@@ -140,11 +152,15 @@ def should_run_scientific_verification(
         _SETTLE_VERIFICATION_STATS["fast_path_skips"] += 1
         return False
     adm_inputs = (admission or {}).get("inputs") if isinstance(admission, Mapping) else ()
-    if any(
-        isinstance(inp, Mapping) and str(inp.get("role") or "").lower() in ("target_spec", "evaluation_criteria", "parent_cohort")
-        for inp in (adm_inputs or ())
-    ) and not (out_kinds and out_kinds <= _NON_STRUCTURAL_ARTIFACT_KINDS):
-        return True
+    from ..capabilities.manifest import handoff_port_purposes
+    purposes = handoff_port_purposes(manifest_doc)
+    for inp in adm_inputs or ():
+        role = str(inp.get("role") or "").lower() if isinstance(inp, Mapping) else ""
+        if role in purposes or "default" in purposes:
+            if consumption_gate.resolve_port_purpose(capability, port_role=role, manifest_doc=manifest_doc)[1]:
+                return True
+        elif role in ("target_spec", "evaluation_criteria", "parent_cohort"):
+            return True
 
     _SETTLE_VERIFICATION_STATS["fast_path_skips"] += 1
     return False
@@ -688,6 +704,7 @@ def _validate_boltz_preflight_self_consistency(
 def _collect_layer2_model_actual_read(
     staged_files: Mapping[str, tuple[Path, str]],
     staged_docs: Mapping[str, Mapping[str, Any]],
+    cohort: Mapping[str, Any] | None,
 ) -> dict[str, Any]:
     """Inspect model-read telemetry from staged outputs:
     - Boltz@5 preflight (`boltz-parse-verification.json`)
@@ -790,7 +807,6 @@ def _collect_layer2_model_actual_read(
         layer2["af3_sampling"] = af3_info
 
     # Check embedded chemical_identity / model_identity in cohort doc as supplemental layer-2 signal
-    cohort = staged_docs.get("candidate-cohort.json")
     if isinstance(cohort, Mapping):
         produced_by = cohort.get("produced_by")
         if isinstance(produced_by, Mapping):
@@ -904,6 +920,7 @@ def verify_staged_job_outputs(
     admission: Mapping[str, Any] | None,
     staged_files: Mapping[str, tuple[Path, str]],
     staged_docs: Mapping[str, Mapping[str, Any]],
+    bound_outputs: Mapping[str, Mapping[str, Any]] | None = None,
     explicit_reference_structure: Path | None = None,
     explicit_target_spec: Mapping[str, Any] | None = None,
     explicit_criteria: Mapping[str, Any] | None = None,
@@ -940,15 +957,49 @@ def verify_staged_job_outputs(
 
     # Preparation publishes its TargetSpec in the same batch as the coordinates.
     # Bind that declaration to the bytes it describes, even before publication.
-    output_spec = staged_docs.get("target-spec.json")
-    output_spec_path = staged_files.get("target-spec.json")
-    if output_spec is None and output_spec_path:
-        output_spec = _safe_load_json_file(output_spec_path[0])
-    declared_target = (output_spec or {}).get("structure") or {}
-    prep_sha = declared_target.get("sha256") if isinstance(declared_target, Mapping) else None
-    emitted_target = bool(prep_sha and any(sha == prep_sha for _, sha in staged_files.values()))
-    if target_spec_doc is None and emitted_target:
-        target_spec_doc = output_spec
+    struct_outputs = []
+    output_target_specs: dict[str, dict[str, Mapping[str, Any]]] = {}
+    cohort_names: dict[str, str] = {}
+    loaded_docs = dict(staged_docs)
+    for name in sorted(staged_files.keys() | loaded_docs.keys()):
+        if name in staged_files:
+            path, sha = staged_files[name]
+        else:
+            path, sha = None, ids.sha256_of_obj(loaded_docs[name])
+        binding = (bound_outputs or {}).get(name, {})
+        kind = binding.get("kind")
+        if path is not None and _coordinate_output(name, kind):
+            struct_outputs.append((name, path, sha))
+        # Admission/2 attaches the frozen OutputDecl. Older Jobs still carry
+        # the kind collected from the exact, hash-pinned producer manifest.
+        untyped = kind in (None, "", "job_output_file")
+        if untyped:
+            if name not in loaded_docs and not name.lower().endswith(".json"):
+                continue
+        elif kind not in ("gx_target_spec", "gx_candidate_cohort", "candidate_cohort"):
+            continue
+        doc = loaded_docs.get(name)
+        if doc is None and path is not None:
+            doc = _safe_load_json_file(path)
+        if not isinstance(doc, Mapping):
+            continue
+        loaded_docs[name] = doc
+        schema_id = str(doc.get("schema") or "")
+        if schema_id.startswith("gx.candidate_cohort/") and (untyped or kind in ("gx_candidate_cohort", "candidate_cohort")):
+            cohort_names[sha] = name
+        if (untyped or kind == "gx_target_spec") and schema_id.startswith("gx.target_spec/"):
+            structure = doc.get("structure")
+            if isinstance(structure, Mapping) and _is_hex_sha256(structure.get("sha256")):
+                output_target_specs.setdefault(structure["sha256"].lower(), {})[sha] = doc
+
+    all_staged_struct_shas = {str(sha).lower() for _, _, sha in struct_outputs}
+    output_target_specs = {sha: specs for sha, specs in output_target_specs.items() if sha in all_staged_struct_shas}
+    emitted_target = bool(output_target_specs)
+    published_spec_sha = None
+    if target_spec_doc is None and len(output_target_specs) == 1:
+        specs = next(iter(output_target_specs.values()))
+        if len(specs) == 1:
+            published_spec_sha, target_spec_doc = next(iter(specs.items()))
 
     if criteria_doc is None and assets is not None and "evaluation_criteria" in input_pins:
         try:
@@ -978,8 +1029,6 @@ def verify_staged_job_outputs(
                     pass
 
     target_intent = _extract_target_intent(target_spec_doc)
-    target_structure = (target_spec_doc or {}).get("structure") or {}
-    declared_target_sha = target_structure.get("sha256") if isinstance(target_structure, Mapping) else None
     criteria_intent = _extract_criteria_intent(criteria_doc)
 
     # Load bound prepared target structure (e.g., prepared-target.cif) for unified residue resolution
@@ -1011,7 +1060,7 @@ def verify_staged_job_outputs(
     # Resolve bound TargetSpec & EvaluationCriteria SHA-256 for Layer 1 and eligibility rows
     target_spec_sha_bound = (
         str(input_pins.get("target_spec", {}).get("sha256") or "").strip()
-        or (output_spec_path[1] if emitted_target and output_spec_path else None)
+        or published_spec_sha
         or (str(target_spec_doc.get("target_spec_sha256") or "").strip() if isinstance(target_spec_doc, Mapping) else "")
         or None
     )
@@ -1033,9 +1082,13 @@ def verify_staged_job_outputs(
         if not criteria_sha_bound_default:
             criteria_sha_bound_default = ids.sha256_of_obj(dict(criteria_doc))
 
-    cohort_doc_preview = staged_docs.get("candidate-cohort.json")
-    if cohort_doc_preview is None and "candidate-cohort.json" in staged_files:
-        cohort_doc_preview = _safe_load_json_file(staged_files["candidate-cohort.json"][0])
+    cohort_name = None
+    if len(cohort_names) == 1:
+        cohort_name = next(iter(cohort_names.values()))
+    elif bound_outputs is None and "candidate-cohort.json" in loaded_docs:
+        # Old untyped material may lack both the admitted role and a versioned schema.
+        cohort_name = "candidate-cohort.json"
+    cohort_doc_preview = loaded_docs.get(cohort_name)
     if not criteria_sha_bound_default and isinstance(cohort_doc_preview, Mapping):
         top_csha = str(
             cohort_doc_preview.get("evaluation_criteria_sha256")
@@ -1051,6 +1104,7 @@ def verify_staged_job_outputs(
             for role, pin in sorted(input_pins.items())
         },
         "target_id": target_intent["target_id"],
+        "cohort_output_name": cohort_name,
         "target_spec_sha256": target_spec_sha_bound,
         "evaluation_criteria_sha256": criteria_sha_bound_default or None,
         "locked_receptor_chains": sorted(target_intent["locked_receptors"].keys()),
@@ -1066,7 +1120,15 @@ def verify_staged_job_outputs(
     # view translation in `handoff_adapters` WITHOUT altering archived bytes or `science_io.schema.json`.
     schema_checks: list[dict[str, Any]] = []
     all_schema_errors: list[str] = []
-    for name, doc in sorted(staged_docs.items()):
+    for name in sorted(staged_files.keys() | loaded_docs.keys()):
+        kind = (bound_outputs or {}).get(name, {}).get("kind")
+        if kind in _NON_STRUCTURAL_ARTIFACT_KINDS:
+            continue
+        doc = loaded_docs.get(name)
+        if doc is None and name.lower().endswith(".json") and name in staged_files:
+            doc = _safe_load_json_file(staged_files[name][0])
+        if doc is None:
+            continue
         doc_for_val, adapter_meta = handoff_adapters.adapt_output_document_for_validation(capability, name, doc)
         res = validate_science_io_document(doc_for_val)
         if res["checked"]:
@@ -1076,21 +1138,6 @@ def verify_staged_job_outputs(
             schema_checks.append(entry_chk)
             if not res["valid"]:
                 all_schema_errors.extend(f"{name}: {e}" for e in res["errors"])
-    # Also validate JSON files in staged_files that declare a science_io schema
-    for name, (fpath, _) in sorted(staged_files.items()):
-        if name in staged_docs or not name.endswith(".json"):
-            continue
-        doc = _safe_load_json_file(fpath)
-        if doc is not None:
-            doc_for_val, adapter_meta = handoff_adapters.adapt_output_document_for_validation(capability, name, doc)
-            res = validate_science_io_document(doc_for_val)
-            if res["checked"]:
-                entry_chk = {"output_name": name, **res}
-                if adapter_meta is not None:
-                    entry_chk["handoff_adapter"] = adapter_meta
-                schema_checks.append(entry_chk)
-                if not res["valid"]:
-                    all_schema_errors.extend(f"{name}: {e}" for e in res["errors"])
 
     _SETTLE_VERIFICATION_STATS["verified_jobs"] += 1
     _SETTLE_VERIFICATION_STATS["schema_docs_checked"] += len(schema_checks)
@@ -1103,7 +1150,7 @@ def verify_staged_job_outputs(
     }
 
     # ── Layer 2: Model Actual-Read Receipts ─────────────────────────────────────
-    layer2 = _collect_layer2_model_actual_read(staged_files, staged_docs)
+    layer2 = _collect_layer2_model_actual_read(staged_files, loaded_docs, cohort_doc_preview)
 
     # ── Layer 3: Independent Coordinate Recomputation (`gx_struct_math`) ────────
     cohort_doc = cohort_doc_preview
@@ -1144,14 +1191,6 @@ def verify_staged_job_outputs(
     total_receptor_mutations = 0
     total_origin_unplaced_sc = 0
     total_cross_clashes = 0
-
-    # Identify structure outputs to independently inspect
-    struct_outputs = [
-        (name, fpath, sha)
-        for name, (fpath, sha) in sorted(staged_files.items())
-        if name.lower().endswith((".cif", ".pdb", ".mmcif"))
-    ]
-    all_staged_struct_shas = {str(sha).lower() for _, _, sha in struct_outputs}
 
     bond_range = criteria_intent["bond_range_angstrom"]
     clash_cutoff = criteria_intent["clash_cutoff_angstrom"]
@@ -1262,10 +1301,20 @@ def verify_staged_job_outputs(
         if matched_cand is not None:
             matched_cand_indices.add(int(matched_cand["_index"]))
 
+        specs = output_target_specs.get(sha_low, {})
+        ambiguous_target = len(specs) > 1
+        object_target_doc = target_spec_doc
+        if len(specs) == 1:
+            object_target_doc = next(iter(specs.values()))
+        elif ambiguous_target:
+            object_target_doc = None
+        object_target_intent = target_intent if object_target_doc is target_spec_doc else _extract_target_intent(object_target_doc)
+        object_structure = (object_target_doc or {}).get("structure") or {}
+        object_target_sha = object_structure.get("sha256") if isinstance(object_structure, Mapping) else None
         cand_cm = (matched_cand.get("chain_mapping") if isinstance(matched_cand, Mapping) else None) or chain_mapping
         rec_id, lig_id = _infer_ligand_and_receptor_chains(
             parsed,
-            locked_receptors=target_intent["target_chains"],
+            locked_receptors=object_target_intent["target_chains"],
             chain_mapping=cand_cm,
         )
 
@@ -1273,8 +1322,8 @@ def verify_staged_job_outputs(
         rec_report = None
         rec_mutations = 0
         missing_locked_receptors: list[str] = []
-        if target_intent["locked_receptors"]:
-            for lock_ch, lock_seq in sorted(target_intent["locked_receptors"].items()):
+        if object_target_intent["locked_receptors"]:
+            for lock_ch, lock_seq in sorted(object_target_intent["locked_receptors"].items()):
                 rec_ch = parsed.chain(lock_ch)
                 if rec_ch is None:
                     missing_locked_receptors.append(lock_ch)
@@ -1293,9 +1342,9 @@ def verify_staged_job_outputs(
             total_receptor_mutations += rec_mutations
 
         target_closures = {}
-        for target_chain in target_intent["target_chains"]:
-            source = bound_target_struct
-            if source is None and sha == declared_target_sha:
+        for target_chain in object_target_intent["target_chains"]:
+            source = bound_target_struct if object_target_doc is target_spec_doc else None
+            if source is None and sha == object_target_sha:
                 source = parsed
             if source is None or source.chain(target_chain) is None:
                 continue
@@ -1309,15 +1358,17 @@ def verify_staged_job_outputs(
                     target_closure.update(verdict="FAIL", struct_conn_ok=False, reason="missing_required_raw_struct_conn")
 
         # Determine whether cyclic closure is actually required for this structure
-        target_only = bool(rec_id and not lig_id and sha == declared_target_sha and matched_cand is None)
+        if ambiguous_target:
+            rec_id = lig_id = None
+        target_only = bool(rec_id and not lig_id and sha == object_target_sha and matched_cand is None)
         if target_only:
             # Only a declaration on these receptor endpoints binds the receptor.
             # Design constraints in a preparation TargetSpec describe the future binder.
-            cyclic_required = rec_id in target_closures
+            cyclic_required = bool(target_closures)
             cand_chem_label = "head_to_tail_amide" if cyclic_required else "linear"
         else:
             cand_chem_label, cyclic_required = _resolve_closure_requirement(
-                capability, target_intent, criteria_intent, matched_cand, boltz_preflight, chain_id=lig_id
+                capability, object_target_intent, criteria_intent, matched_cand, boltz_preflight, chain_id=lig_id
             )
         boltz_problems = _validate_boltz_preflight_self_consistency(
             boltz_preflight,
@@ -1339,17 +1390,23 @@ def verify_staged_job_outputs(
         valid_bb_frac = None
         valid_sc_frac = None
 
-        # For single-chain linear protein QC where the sole chain IS the target (no binder chain declared),
-        # inspect backbone/sidechain completeness & chirality on that chain instead of failing ligand_unresolved.
-        single_chain_target_only = bool(
-            lig_id is None
-            and rec_id is not None
-            and len(parsed.chains) == 1
-            and (target_only or (not cyclic_required and not target_intent.get("binder_chains")))
-        )
-        eval_chain_id = lig_id or (rec_id if single_chain_target_only else None)
-
-        if eval_chain_id and parsed.chain(eval_chain_id) is not None:
+        # Pure prepared targets use every declared target chain. Actual complexes retain
+        # the candidate's ligand mapping and its separate receptor-conservation checks.
+        unresolved_targets = []
+        evaluate_chains = []
+        legacy_single_target = bool(rec_id and not lig_id and len(parsed.chains) == 1
+                                    and not cyclic_required and not object_target_intent["binder_chains"])
+        if target_only:
+            for chain_id in object_target_intent["target_chains"]:
+                chain = parsed.chain(chain_id)
+                if chain is None:
+                    unresolved_targets.append(chain_id)
+                elif chain.chain_id not in evaluate_chains:
+                    evaluate_chains.append(chain.chain_id)
+        elif lig_id or legacy_single_target:
+            evaluate_chains = [lig_id or rec_id]
+        target_reports = {}
+        for eval_chain_id in evaluate_chains:
             lig_ch = parsed.chain(eval_chain_id)
             assert lig_ch is not None
             valid_bb_frac = lig_ch.valid_backbone_fraction
@@ -1360,10 +1417,13 @@ def verify_staged_job_outputs(
             # Find reference chain if reference structure is available
             ref_lig_ch = None
             if ref_struct_parsed is not None:
-                ref_rec_id, ref_lig_id = _infer_ligand_and_receptor_chains(
-                    ref_struct_parsed, locked_receptors=target_intent["target_chains"]
-                )
-                ref_pick = ref_rec_id if single_chain_target_only else ref_lig_id
+                if target_only:
+                    ref_pick = eval_chain_id
+                else:
+                    ref_rec_id, ref_lig_id = _infer_ligand_and_receptor_chains(
+                        ref_struct_parsed, locked_receptors=object_target_intent["target_chains"]
+                    )
+                    ref_pick = ref_rec_id if legacy_single_target else ref_lig_id
                 if ref_pick:
                     cand_ref = ref_struct_parsed.chain(ref_pick)
                     if cand_ref is not None and cand_ref.length == lig_ch.length:
@@ -1372,7 +1432,7 @@ def verify_staged_job_outputs(
             chirality_rep = sm.check_chirality(
                 lig_ch,
                 ref_chain=ref_lig_ch,
-                declared_chiralities=target_intent["declared_chiralities"],
+                declared_chiralities=None if target_only else object_target_intent["declared_chiralities"],
             )
             chiral_inv = int(chirality_rep["inverted_centers"])
             proxy_subs = int(chirality_rep["proxy_residue_substitution_count"])
@@ -1383,16 +1443,17 @@ def verify_staged_job_outputs(
                 if isinstance(matched_cand, Mapping) and isinstance(matched_cand.get("closure_endpoints"), Mapping)
                 else {}
             )
-            ep_a = cand_ce.get("endpoint_a") or cand_ce.get("a") or target_intent.get("endpoint_a")
-            ep_b = cand_ce.get("endpoint_b") or cand_ce.get("b") or target_intent.get("endpoint_b")
+            ep_a = cand_ce.get("endpoint_a") or cand_ce.get("a") or object_target_intent.get("endpoint_a")
+            ep_b = cand_ce.get("endpoint_b") or cand_ce.get("b") or object_target_intent.get("endpoint_b")
             gdim = ((criteria_doc or {}).get("dimensions") or {}).get("geometry") or {}
-            require_conn_here = bool(cyclic_required and (target_only or gdim.get("require_struct_conn")))
+            chain_cyclic = eval_chain_id in target_closures if target_only else cyclic_required
+            require_conn_here = bool(chain_cyclic and (target_only or gdim.get("require_struct_conn")))
             closure_rep = sm.check_specified_closure(
                 parsed,
                 eval_chain_id,
-                chemistry=str(cand_chem_label if cyclic_required else "linear"),
-                endpoint_a=ep_a,
-                endpoint_b=ep_b,
+                chemistry=str(cand_chem_label if chain_cyclic else "linear"),
+                endpoint_a=None if target_only else ep_a,
+                endpoint_b=None if target_only else ep_b,
                 bond_range_angstrom=bond_range,
                 require_struct_conn=require_conn_here,
             )
@@ -1418,12 +1479,12 @@ def verify_staged_job_outputs(
             clash_rep = sm.check_clashes_and_hotspots(
                 parsed,
                 ligand_chain_id=eval_chain_id,
-                receptor_chain_id=None if single_chain_target_only else rec_id,
-                hotspots=target_intent["hotspots"],
+                receptor_chain_id=None if target_only or legacy_single_target else rec_id,
+                hotspots=object_target_intent["hotspots"],
                 clash_cutoff_angstrom=clash_cutoff,
                 hotspot_contact_cutoff_angstrom=contact_cutoff,
                 min_hotspot_hits=min_hs,
-                target_spec=target_spec_doc,
+                target_spec=object_target_doc,
                 reference_structure=bound_target_struct,
             )
             total_cross_clashes += int(clash_rep["cross_interface_severe_clash_count"])
@@ -1439,6 +1500,30 @@ def verify_staged_job_outputs(
                 "all_atom_assessable": lig_ch.all_atom_assessable,
             }
 
+            if target_only:
+                target_reports[eval_chain_id] = {
+                    "summary": lig_summary,
+                    "closure": closure_rep,
+                    "chirality": {k: v for k, v in chirality_rep.items() if k != "per_residue"},
+                    "backbone_clashes": clash_rep["intra_ring_backbone_clash_count"],
+                }
+
+        if len(target_reports) > 1:
+            reports = list(target_reports.values())
+            summaries = [r["summary"] for r in reports]
+            valid_bb_frac = min(r["valid_backbone_fraction"] for r in summaries)
+            valid_sc_frac = min(r["valid_sidechain_atom_fraction"] for r in summaries)
+            origin_sc = sum(r["origin_unplaced_sidechain_atoms"] for r in summaries)
+            lig_summary = {"all_atom_assessable": all(r["all_atom_assessable"] for r in summaries)}
+            chirality_rep = {key: sum(r["chirality"][key] for r in reports)
+                             for key in ("inverted_centers", "evaluated_centers", "proxy_residue_substitution_count")}
+            chiral_inv = chirality_rep["inverted_centers"]
+            proxy_subs = chirality_rep["proxy_residue_substitution_count"]
+            bb_clashes = sum(r["backbone_clashes"] for r in reports)
+            clash_rep = {"intra_ring_backbone_clash_count": bb_clashes, "backbone_clash_status": "FAIL" if bb_clashes else "PASS"}
+            # Each measured connection belongs to its own target chain.
+            closure_rep = None
+
         struct_reports.append({
             "output_name": out_name,
             "sha256": sha,
@@ -1450,6 +1535,8 @@ def verify_staged_job_outputs(
             "evaluated_role": "target" if target_only else "candidate" if lig_id else None,
             "topology_evidence": (matched_cand or {}).get("topology_evidence"),
             "target_closures": target_closures,
+            "evaluated_target_chains": target_reports,
+            "published_target_spec_sha256s": sorted(specs),
             "structure_sha_mismatch": sha_mismatch_detail,
             "boltz_self_consistency_issues": boltz_problems,
             "ligand_summary": lig_summary,
@@ -1521,7 +1608,9 @@ def verify_staged_job_outputs(
             verified_dims.append("schema_validation")
         else:
             missing_dims.append("schema_validation")
-        if eval_chain_id is None:
+        if unresolved_targets:
+            missing_dims.append("declared_target_chains")
+        elif not evaluate_chains and not ambiguous_target:
             missing_dims.append("ligand_chain_unresolved")
         if closure_unassessed or target_closure_unassessed:
             missing_dims.append("closure_endpoints")
@@ -1582,6 +1671,10 @@ def verify_staged_job_outputs(
             reason_str = f"intra_ring_backbone_clashes({clash_rep.get('intra_ring_backbone_clash_count')})"
             gen_status = "INELIGIBLE_REJECTED"
             bb_status = "INELIGIBLE_REJECTED"
+        elif ambiguous_target or (len(cohort_names) > 1 and cohort_name is None and not target_only):
+            reason_str = "ambiguous_target_spec" if ambiguous_target else "ambiguous_coordinate_cohort"
+            missing_dims.append("target_spec_attribution" if ambiguous_target else "cohort_attribution")
+            gen_status = bb_status = "INELIGIBLE_UNASSESSED"
         elif sha_hits and matched_cand is None:
             reason_str = "ambiguous_coordinate_member"
             missing_dims.append("structure_member_attribution")
@@ -1590,8 +1683,8 @@ def verify_staged_job_outputs(
             reason_str = f"schema_validation_failed({'; '.join(schema_validation['errors'][:3])})"
             gen_status = "INELIGIBLE_UNASSESSED"
             bb_status = "INELIGIBLE_UNASSESSED"
-        elif eval_chain_id is None:
-            reason_str = "required_ligand_chain_unresolved"
+        elif unresolved_targets or not evaluate_chains:
+            reason_str = "declared_target_chain_unresolved" if unresolved_targets else "required_ligand_chain_unresolved"
             gen_status = "INELIGIBLE_UNASSESSED"
             bb_status = "INELIGIBLE_UNASSESSED"
         elif closure_unassessed or target_closure_unassessed:
@@ -1681,7 +1774,7 @@ def verify_staged_job_outputs(
                     "member_id": mid,
                     "structure_sha256": s_sha_val,
                     "criteria_sha256": c_crit,
-                    "output_name": "candidate-cohort.json",
+                    "output_name": cohort_name,
                     "downstream_purpose": purpose,
                     "eligibility_status": status,
                     "reason": reason_val,
@@ -1692,7 +1785,7 @@ def verify_staged_job_outputs(
     # Also check MPNN / sequence-design cohorts that have no structure outputs for receptor mutations
     # (including legacy MPNN@1 slash-delimited `seqA/seqB` format, even when schema_valid == False!).
     if not struct_outputs and isinstance(cohort_doc, Mapping):
-        cohort_file_sha = staged_files["candidate-cohort.json"][1] if "candidate-cohort.json" in staged_files else None
+        cohort_file_sha = staged_files[cohort_name][1] if cohort_name in staged_files else None
         model_id_meta = (
             (cohort_doc.get("produced_by") or {}).get("model_identity")
             if isinstance(cohort_doc.get("produced_by"), Mapping)
@@ -1776,7 +1869,7 @@ def verify_staged_job_outputs(
                         "member_id": member_id,
                         "structure_sha256": s_sha,
                         "criteria_sha256": seq_crit_sha,
-                        "output_name": "candidate-cohort.json",
+                        "output_name": cohort_name,
                         "downstream_purpose": purpose,
                         "eligibility_status": "INELIGIBLE_CONTRADICTED",
                         "reason": f"locked_receptor_mutated({mut_count}; {', '.join(mutated_chains)})",
@@ -1791,7 +1884,7 @@ def verify_staged_job_outputs(
                         "member_id": member_id,
                         "structure_sha256": s_sha,
                         "criteria_sha256": seq_crit_sha,
-                        "output_name": "candidate-cohort.json",
+                        "output_name": cohort_name,
                         "downstream_purpose": purpose,
                         "eligibility_status": status,
                         "reason": f"plugin_verdict={plugin_overall}",
@@ -1802,7 +1895,7 @@ def verify_staged_job_outputs(
                         "member_id": member_id,
                         "structure_sha256": s_sha,
                         "criteria_sha256": seq_crit_sha,
-                        "output_name": "candidate-cohort.json",
+                        "output_name": cohort_name,
                         "downstream_purpose": purpose,
                         "eligibility_status": "INELIGIBLE_UNASSESSED",
                         "reason": f"schema_validation_failed({'; '.join(schema_validation['errors'][:3])})",
@@ -1813,7 +1906,7 @@ def verify_staged_job_outputs(
                         "member_id": member_id,
                         "structure_sha256": s_sha,
                         "criteria_sha256": seq_crit_sha,
-                        "output_name": "candidate-cohort.json",
+                        "output_name": cohort_name,
                         "downstream_purpose": purpose,
                         "eligibility_status": "ELIGIBLE",
                         "reason": "verified_sequence_cohort_eligible",
@@ -1822,8 +1915,8 @@ def verify_staged_job_outputs(
     # Handle native empty cohort (`candidates == []`) explicitly so downstream converges to SKIPPED_UPSTREAM_EMPTY!
     if not struct_outputs and isinstance(cohort_doc, Mapping) and len(cand_list) == 0:
         cohort_file_sha = (
-            staged_files["candidate-cohort.json"][1]
-            if "candidate-cohort.json" in staged_files
+            staged_files[cohort_name][1]
+            if cohort_name in staged_files
             else hashlib.sha256(f"{job_id}:native_empty".encode()).hexdigest()
         )
         criteria_sha_bound = str(layer1.get("evaluation_criteria_sha256") or "")
@@ -1832,7 +1925,7 @@ def verify_staged_job_outputs(
                 "member_id": "__NATIVE_EMPTY_COHORT__",
                 "structure_sha256": cohort_file_sha,
                 "criteria_sha256": criteria_sha_bound,
-                "output_name": "candidate-cohort.json",
+                "output_name": cohort_name,
                 "downstream_purpose": purpose,
                 "eligibility_status": consumption_gate.NATIVE_EMPTY_STATUS,
                 "reason": "native_empty_cohort_zero_candidates",

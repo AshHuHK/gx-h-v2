@@ -1352,9 +1352,10 @@ class SiteRsiStore:
         cap_id, _, _ = cap_str.partition("@")
 
         # Check contract-driven applicability first (0 manual forms!)
-        meta = consumption_gate.VERSIONED_PORT_METADATA.get(cap_str)
-        if meta is not None:
-            applicable = bool(meta.get("governed_structural"))
+        document = consumption_gate.registered_manifest(run_conn, cap_str)
+        governed = consumption_gate.governed_structural_method(run_conn, cap_str, document)
+        if governed is not None:
+            applicable = governed
         else:
             applicable = bool(
                 cap_id
@@ -1426,7 +1427,7 @@ class SiteRsiStore:
             except sqlite3.Error:
                 pass
 
-        purpose, _ = consumption_gate.resolve_port_purpose(cap_str)
+        purpose, _ = consumption_gate.resolve_port_purpose(cap_str, manifest_doc=document)
         if purpose in (consumption_gate.PURPOSE_AUDIT_READONLY, consumption_gate.PURPOSE_DIAGNOSTIC):
             purpose = consumption_gate.PURPOSE_GENERAL
 

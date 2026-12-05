@@ -1122,69 +1122,12 @@ def formal_reading_summary(formal_readings, *, zh):
 
 def lead_read_sources(conn, task, root, cited_refs):
     """Return sources previously delivered or read by a Run Lead under the same Goal version."""
-    from . import v623_exposure
-
-    run_id = root["run_id"] if hasattr(root, "keys") and "run_id" in root.keys() else None
-    goal_version = task["goal_version"] if hasattr(task, "keys") and "goal_version" in task.keys() else None
-    if not run_id:
+    from .evidence_delivery import process_reference_receipts
+    run = root["run_id"] if hasattr(root, "keys") and "run_id" in root.keys() else None
+    if not run:
         return set()
-    read_refs = set()
-    from .evidence_delivery import recipient_receipts
-    from .v62_sources import head_seq
-    at = head_seq(conn)
-    for ref in cited_refs:
-        receipts = recipient_receipts(conn, run_id, at, "LEAD", ref)
-        if any(r["goal_version"] == goal_version for r in receipts):
-            read_refs.add(ref)
-    # 1) Any endpoint delivery event on a Run-scope Lead task of the same Goal version with acknowledged turn.
-    if goal_version is not None:
-        rows = conn.execute(
-            """SELECT e.payload_json FROM events e
-               JOIN v6_decision_tasks t ON t.run_id=e.run_id
-                 AND t.task_id=json_extract(e.payload_json,'$.task_id')
-               WHERE e.run_id=? AND e.kind=? AND t.scope='run' AND t.goal_version=?
-                 AND EXISTS (SELECT 1 FROM p0_root_deliveries d
-                             WHERE d.run_id=e.run_id AND d.thread_id=e.actor
-                               AND d.turn_id=json_extract(e.payload_json,'$.turn_id')
-                               AND d.method='turn/start' AND d.state='acknowledged')""",
-            (run_id, v623_exposure.EVENT, goal_version),
-        ).fetchall()
-        for row in rows:
-            try:
-                payload = json.loads(row[0])
-            except Exception:
-                continue
-            for ep in payload.get("endpoints") or ():
-                src = ep.get("source_ref")
-                if isinstance(src, str) and src:
-                    read_refs.add(src)
-        # An open legacy run can lack event-timed evidence deliveries. Its existing
-        # process-reference permission predates them; never project these rows as quotations.
-        call_rows = conn.execute(
-            """SELECT json_extract(n.request_json,'$.arguments.ref') AS ref, c.result_json
-               FROM p0_v6_native_calls n
-               JOIN p0_root_calls c USING(thread_id,turn_id,call_id)
-               JOIN p0_roots r ON r.thread_id=n.thread_id AND r.run_id=?
-               JOIN v6_decision_tasks t ON t.task_id=r.task_id AND t.run_id=r.run_id
-               WHERE t.scope='run' AND t.goal_version=?
-                 AND json_extract(n.request_json,'$.tool')='gx_read_artifact'
-                 AND EXISTS (SELECT 1 FROM events p WHERE p.subject_kind='artifact'
-                     AND p.subject_id=json_extract(n.request_json,'$.arguments.ref')
-                     AND p.run_id=r.run_id AND p.kind='artifact.published'
-                     AND json_type(p.payload_json,'$.evidence_origin') IS NULL)""",
-            (run_id, goal_version),
-        ).fetchall()
-        for row in call_rows:
-            ref = row[0]
-            if not isinstance(ref, str) or not ref:
-                continue
-            try:
-                body = json.loads(row[1]) if row[1] else None
-            except Exception:
-                body = None
-            if isinstance(body, dict) and not body.get("error") and not body.get("decision_refusal"):
-                read_refs.add(ref)
-    return read_refs
+    version = task["goal_version"] if hasattr(task, "keys") and "goal_version" in task.keys() else None
+    return process_reference_receipts(conn, run, version, cited_refs)
 
 
 def _has_direct_quantitative_assertion(decision, source_ref):

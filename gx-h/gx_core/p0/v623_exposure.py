@@ -26,7 +26,7 @@ def _packet(conn, packet):
             for entry in packet.get(key, ()) for p in _delivered(entry, entry.get(source))]
 
 
-def _save(conn, root, turn, key, kind, proofs):
+def _save(conn, root, turn, key, kind, proofs, *, stage):
     if not proofs:
         return
     subject = ids.sha256_of_obj([root["thread_id"], turn, key, kind])
@@ -36,7 +36,8 @@ def _save(conn, root, turn, key, kind, proofs):
     store.append_event(conn, run_id=root["run_id"], kind=EVENT, actor=root["thread_id"],
                        subject_kind="endpoint_delivery", subject_id=subject,
                        payload=dict(task_id=root["task_id"], lease_id=root["lease_id"], thread_id=root["thread_id"],
-                                    turn_id=turn, delivery_kind=kind, receipt=key, endpoints=proofs))
+                                    turn_id=turn, delivery_kind=kind, receipt=key, endpoints=proofs,
+                                    observed_stage=stage, model_input_status="UNOBSERVED"))
 
 
 def brief_ack(conn, root, delivery):
@@ -52,12 +53,13 @@ def brief_ack(conn, root, delivery):
     pinned = packet.get("pinned_handoff_header") or {}
     for report in (*packet.get("module_reports", ()), *packet.get("module_report_index", ()),
                    *packet.get("substantive_counterevidence", ()), *pinned.get("signed_module_handoffs", ())):
-        evidence_delivery.record_report(conn, root, delivery["turn_id"], delivery["event_id"], report)
+        evidence_delivery.record_report(conn, root, delivery["turn_id"], delivery["event_id"], report,
+                                        stage="TURN_ACKNOWLEDGED")
     if any(packet.get(k) for k in ("substantive_counterevidence", "module_reports", "module_report_index")):
         from . import v62_reports
-        v62_reports.record_brief_corrections(conn, root, delivery["turn_id"], delivery["event_id"], packet)
+        v62_reports.record_brief_corrections(conn, root, delivery["turn_id"], delivery["event_id"], packet, stage="TURN_ACKNOWLEDGED")
     if packet.get("evidence_policy") in v621_policy.LIVE_SCIENCE:
-        _save(conn, root, delivery["turn_id"], delivery["event_id"], "brief", _packet(conn, packet))
+        _save(conn, root, delivery["turn_id"], delivery["event_id"], "brief", _packet(conn, packet), stage="TURN_ACKNOWLEDGED")
 
 
 def pending_reads(conn, run_id, thread_id):
@@ -125,7 +127,7 @@ def read_completed(conn, root, turn, item):
     if not isinstance(body, dict):
         return
     from . import v62_reports
-    v62_reports.record_correction_read(conn, root, turn, item["id"], args, owned["kind"], body)
+    v62_reports.record_correction_read(conn, root, turn, item["id"], args, owned["kind"], body, stage="TOOL_OUTPUT_CONFIRMED")
     if not v621_policy.live_science(conn, root["run_id"]):
         return
     if "endpoint_offset" in args and body.get("schema") == endpoints.PAGE and body.get("source_ref") == ref:
@@ -142,7 +144,7 @@ def read_completed(conn, root, turn, item):
         proofs = _packet(conn, body)
     else:
         return
-    _save(conn, root, turn, item["id"], "artifact_read", proofs)
+    _save(conn, root, turn, item["id"], "artifact_read", proofs, stage="TOOL_OUTPUT_CONFIRMED")
 
 
 def recovered_reads(conn, root, delivery, original_turn, call_ids, text):
@@ -167,7 +169,7 @@ def recovered_reads(conn, root, delivery, original_turn, call_ids, text):
         body = json.loads(row["result_json"])
         if isinstance(body, dict) and entry["result"] == body:
             v62_reports.record_correction_read(conn,root,delivery["turn_id"],entry["call_id"],
-                                              json.loads(row["request_json"])["arguments"],row["kind"],body)
+                                              json.loads(row["request_json"])["arguments"],row["kind"],body, stage="RECOVERY_INPUT_ACKNOWLEDGED")
 
 
 def received(conn, *, run_id, task_id, lease_id, thread_id, turn_id, aliases=None, by_source=False):

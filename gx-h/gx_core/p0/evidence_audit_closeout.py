@@ -16,6 +16,7 @@ Design invariants:
 """
 from __future__ import annotations
 
+from contextlib import nullcontext
 import gzip
 from functools import lru_cache
 import json
@@ -1061,7 +1062,8 @@ def build_evidence_table(
     Respects `through_event` strictly so two-timepoint replay exports produce identical digests at T
     and incrementally add new evidence under new `criteria_sha256` at T2.
     """
-    if conn.in_transaction and evidence_query is None:
+    from .v62_sources import permits_evidence_io
+    if not permits_evidence_io(conn):
         raise RuntimeError("build_evidence_table must run outside the SQLite write transaction")
     if evidence_query is None:
         from .v62_sources import EvidenceQuery, head_seq
@@ -3014,12 +3016,17 @@ def measurement_table_cells(r, *, zh):
 
 
 def render_evidence_table_markdown(evidence_table: Mapping[str, Any], *, zh: bool = True) -> str:
+    lines: list[str] = []
+    append_evidence_table_markdown(lines, evidence_table, zh=zh, row_section=nullcontext())
+    return "\n".join(lines)
+
+
+def append_evidence_table_markdown(lines, evidence_table: Mapping[str, Any], *, zh: bool, row_section):
     rows = list(evidence_table.get("rows") or ())
     mol_adjs = list(evidence_table.get("molecule_adjudications") or ())
     inventory = evidence_table.get("structure_inventory") or []
     if not rows and not mol_adjs and not inventory and not evidence_table.get("role_conflicts") and not evidence_table.get("uncertain_evaluation_identities"):
-        return ""
-    lines: list[str] = []
+        return
     if controls := evidence_table.get("control_results"):
         lines.extend(["## 对照结果" if zh else "## Control results", ""])
         for item in controls:
@@ -3082,7 +3089,8 @@ def render_evidence_table_markdown(evidence_table: Mapping[str, Any], *, zh: boo
             else "| Candidate | Dimension / Tool | Metric | Observed | Ref Pose | Frozen Rule | Status | Source Artifact |"
         )
         lines.extend([header, "", cols, MEASUREMENT_TABLE_SEPARATOR])
-        lines.extend("| " + " | ".join(measurement_table_cells(r, zh=zh)) + " |" for r in rows)
+        with row_section:
+            lines.extend("| " + " | ".join(measurement_table_cells(r, zh=zh)) + " |" for r in rows)
         lines.append("")
     digest = str(evidence_table.get("evidence_table_digest") or "")[:16]
     if applicable:
@@ -3096,7 +3104,6 @@ def render_evidence_table_markdown(evidence_table: Mapping[str, Any], *, zh: boo
              if zh else f"Evidence table digest: `{digest}`.")
         )
     lines.append("")
-    return "\n".join(lines)
 
 
 def verify_gate11_snapshot_integrity(

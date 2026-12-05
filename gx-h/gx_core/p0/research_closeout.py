@@ -287,7 +287,7 @@ def _collect(conn, brief, visible, files, grant, *, origin=None, withdrawals=(),
     items = []
     for item in designated:
         if "origin_goal_version" in item:
-            outstanding = _state(conn, brief, item, visible)
+            outstanding = _state(conn, brief, item, visible, as_of_seq=through)
             if not outstanding:
                 continue
             item["_outstanding"] = outstanding
@@ -346,7 +346,7 @@ def attach(conn, brief, files, grant, cursor):
     for join in brief.get("research_joins", ()):
         join["question_id"] = index.joins[join["key"]]
     for item in items:
-        state = item.get("_outstanding") or _state(conn, brief, item, visible)
+        state = item.get("_outstanding") or _state(conn, brief, item, visible, as_of_seq=cursor)
         item["state"] = state[0] if state else "inspected"
     if items:
         brief["core_materials"] = [{k:item[k] for k in (
@@ -354,78 +354,16 @@ def attach(conn, brief, files, grant, cursor):
             if k in item} for item in items]
 
 
-def read_authority_sql(column):
-    return f"""(t.scope=? OR EXISTS (SELECT 1 FROM v62_module_reports mr
-            JOIN v62_modules m USING(run_id,module_instance_id)
-            WHERE mr.run_id=t.run_id AND m.scope=t.scope AND mr.report_ref IN (SELECT value FROM json_each(?))
-              AND json_extract(mr.receipt_json,'$.author.kind')='MODULE'
-              AND EXISTS (SELECT 1 FROM json_each(mr.receipt_json,'$.source_refs') refs WHERE refs.value={column})))"""
+def _reads(conn, rid, scope, ref, segment, visible, *, as_of_seq=None):
+    """Inspect the delivered ranges for this exact original at the decision cursor."""
+    from . import evidence_delivery, v62_sources
+    cursor = v62_sources.head_seq(conn) if as_of_seq is None else as_of_seq
+    recipient = "LEAD" if scope == "run" else scope
+    return evidence_delivery.original_inspected(conn, rid, cursor, recipient, ref, segment)
 
 
-def _reads(conn, rid, scope, ref, segment, visible):
-    """Only credit another author's located read when their signed delivery released that source."""
-    releases = json.dumps(sorted(visible)) if scope == "run" else "[]"
-    digest = conn.execute("SELECT sha256 FROM artifacts WHERE artifact_ref=? AND run_id=?", (ref,rid)).fetchone()
-    if not digest:
-        return False
-    segment_read = conn.execute(f"""SELECT 1 FROM source_reads r JOIN sources s USING(source_id)
-        JOIN v6_decision_tasks t ON t.task_id=r.task_id AND t.run_id=s.namespace
-        JOIN source_segments seg ON seg.source_id=r.source_id AND seg.segment_id=r.segment_id
-            AND seg.text_sha256=r.text_sha256
-        WHERE {read_authority_sql('s.blob_artifact_ref')} AND s.namespace=? AND s.blob_sha256=? AND (r.segment_id=? OR (? IS NULL AND
-            (s.text_coverage!='FULL_TEXT' OR seg.kind='body'))) LIMIT 1""",
-                                (scope, releases, rid, digest[0], segment, segment)).fetchone()
-    if segment_read:
-        return True
-    if segment and conn.execute(f"""SELECT 1 FROM sources original JOIN source_segments wanted
-              ON wanted.source_id=original.source_id AND wanted.segment_id=?
-            JOIN source_reads r ON r.text_sha256=wanted.text_sha256
-            JOIN sources read ON read.source_id=r.source_id AND read.namespace=original.namespace
-            JOIN source_segments seen ON seen.source_id=r.source_id AND seen.segment_id=r.segment_id
-              AND seen.text_sha256=wanted.text_sha256 AND seen.kind=wanted.kind
-            JOIN v6_decision_tasks t ON t.task_id=r.task_id AND t.run_id=read.namespace
-            WHERE {read_authority_sql('read.blob_artifact_ref')} AND original.namespace=? AND original.blob_artifact_ref=?
-              AND EXISTS (SELECT 1 FROM json_each(original.provenance_json,'$.parsing.publication_identifiers') a
-                JOIN json_each(read.provenance_json,'$.parsing.publication_identifiers') b ON a.value=b.value)
-            LIMIT 1""", (segment,scope,releases,rid,ref)).fetchone():
-        return True
-    # Unpaged JSON is delivered as its entire value. For paged artifacts inspect the
-    # byte bounds in its stored native receipt, without loading large report bodies.
-    rows = conn.execute(f"""WITH reads AS (
-        SELECT t.scope,a.bytes,
-            ((coalesce(a.media_type,'') IN ('application/json','application/ld+json')
-              OR a.media_type LIKE '%+json' OR (coalesce(a.media_type,'')='' AND a.rel_path LIKE '%.json')
-              OR a.media_type LIKE 'application/json;%' OR a.media_type LIKE '%+json;%')
-               IS TRUE AND json_type(n.request_json,'$.arguments.offset') IS NULL) AS full_json,
-            c.result_json AS page
-        FROM p0_root_calls c JOIN p0_v6_native_calls n USING(thread_id,turn_id,call_id)
-        JOIN p0_roots p USING(thread_id) JOIN v6_decision_tasks t ON t.task_id=p.task_id
-        JOIN artifacts a ON a.artifact_ref=json_extract(n.request_json,'$.arguments.ref') AND a.run_id=t.run_id
-        WHERE {read_authority_sql('a.artifact_ref')} AND t.run_id=? AND a.sha256=? AND json_extract(n.request_json,'$.tool')='gx_read_artifact'
-          AND json_type(n.request_json,'$.arguments.endpoint_offset') IS NULL)
-        SELECT scope,bytes,full_json,CASE WHEN NOT full_json THEN json_extract(page,'$.metadata.offset') END,
-            CASE WHEN NOT full_json THEN json_extract(page,'$.metadata.returned_bytes') END FROM reads""",
-                        (scope, releases, rid, digest[0]))
-    ranges = {}
-    for author, size, full_json, start, length in rows:
-        if full_json:
-            return True
-        if length:
-            ranges.setdefault((author, size), []).append((start, start + length))
-    for (_, size), pages in ranges.items():
-        covered = 0
-        for start, end in sorted(pages):
-            if start > covered:
-                break
-            covered = max(covered, end)
-        if covered >= size:
-            return True
-    return False
-
-
-def _state(conn, task, item, visible):
+def _state(conn, task, item, visible, *, as_of_seq=None):
     rid, ref = task["run_id"], item["ref"]
-    released = visible if harness_policy.current(conn, rid) else ()
     if item.get("identifiers"):
         if ref not in visible:
             return None
@@ -438,7 +376,7 @@ def _state(conn, task, item, visible):
                 if provenance.get("source_identity_status") == "matched_accession":
                     original_ids.add(provenance.get("external_source", {}).get("accession", ""))
                 if aliases.intersection(str(x).casefold() for x in original_ids):
-                    if _reads(conn, rid, task["scope"], r[0], item.get("segment_id"), released):
+                    if _reads(conn, rid, task["scope"], r[0], item.get("segment_id"), visible, as_of_seq=as_of_seq):
                         return None
                     acquired.append(r[0])
         if acquired:
@@ -455,7 +393,7 @@ def _state(conn, task, item, visible):
             or window.get("has_more") or (window.get("has_more") is None and window.get("next_cursor"))
             for window in record.get("sources", []))):
         return ("query_incomplete", ref)
-    if _reads(conn, rid, task["scope"], ref, item.get("segment_id"), released):
+    if _reads(conn, rid, task["scope"], ref, item.get("segment_id"), visible, as_of_seq=as_of_seq):
         return None
     is_report = conn.execute("SELECT 1 FROM v62_module_reports WHERE run_id=? AND report_ref=?",
                                         (rid,ref)).fetchone()

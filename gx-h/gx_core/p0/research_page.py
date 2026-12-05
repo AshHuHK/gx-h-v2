@@ -1,4 +1,6 @@
 """A short reading of the accepted conclusion, original predictions and subsequent decisions."""
+from contextlib import contextmanager
+from itertools import accumulate
 import json
 import re
 
@@ -333,7 +335,8 @@ def _substantive_counterevidence_section(items, zh):
     return lines
 
 
-def page(report):
+def page(report, *, regions=None):
+    """Render Markdown and optionally record its half-open Unicode character ranges."""
     from .report_view import ReportView
     view = report if isinstance(report, ReportView) else ReportView.from_document(report)
     result = view.record
@@ -361,14 +364,22 @@ def page(report):
         at_close = (tr("Status at close cannot be determined", "关单时状态不可判定") if item["at_close"] == "UNKNOWN"
                     else tr("At close", "关单时") + " " + item["at_close"])
         lines.extend([f"{item['source_ref']} · {at_close} · {tr('Current', '当前')} {item['current']}", ""])
-    lines.append("<!-- gx:metrics -->")
-    if sections.formal_summary:
-        lines.extend([sections.formal_summary, ""])
-    if sections.inventory_summary:
-        lines.extend([sections.inventory_summary, ""])
-    if sections.metrics:
-        lines.extend(_formal_readings_table([item.model_dump() for item in sections.metrics], zh))
-    lines.extend(["<!-- /gx:metrics -->", "", "<!-- gx:sources -->"])
+    bounds = {}
+
+    @contextmanager
+    def section(name):
+        first = len(lines)
+        yield
+        bounds[name] = (first, len(lines))
+
+    with section("metrics"):
+        if sections.formal_summary:
+            lines.extend([sections.formal_summary, ""])
+        if sections.inventory_summary:
+            lines.extend([sections.inventory_summary, ""])
+        if sections.metrics:
+            lines.extend(_formal_readings_table([item.model_dump() for item in sections.metrics], zh))
+
     def present_reference(r):
         label = {"RAW_SPAN": tr("Original passage", "原件段落"), "SUMMARY": tr("Delivered summary", "已送达摘要"),
                  "DOCUMENT": tr("Document reference", "文档引用")}[r.delivery_kind]
@@ -380,40 +391,43 @@ def page(report):
         return [f"{label} [{r.source_ref} · {r.locator}]{partial}", *([r.quote] if r.quote is not None else []),
                 f"SHA-256 {r.source_sha256} · {r.status} · {r.reason_code} · {r.reader_seat} → {r.recipient_seat}",
                 f"{r.parser_version or ''} · {location}{span} · {tr('event', '事件')} {r.event_seq}", ""]
-    for i, r in enumerate(sections.references):
-        if r.status == "ELIGIBLE":
-            lines.extend([f"<!-- gx:reference.{i} -->", *present_reference(r), f"<!-- /gx:reference.{i} -->", ""])
-    lines.extend(["<!-- /gx:sources -->", "", "<!-- gx:claims -->"])
-    if sections.claims:
-        lines.extend([tr("## Established claims and evidence", "## 已建立的主张与出处"), ""])
-    for i, link in enumerate(sections.claims):
-        lines.extend([f"<!-- gx:claim.{i} -->", link.claim, f"{link.record_ref} · {link.source_ref} · SHA-256 {link.source_sha256} · {link.locator} · {link.direction}"
-                      + (f" · {link.verdict}" if link.verdict else ""), f"<!-- /gx:claim.{i} -->", ""])
-    lines.extend(["<!-- /gx:claims -->", ""])
+    def references(eligible):
+        for i, source in enumerate(sections.references):
+            if (source.status == "ELIGIBLE") == eligible:
+                with section(f"reference.{i}"):
+                    lines.extend(present_reference(source))
+
+    with section("sources"):
+        references(True)
+    with section("claims"):
+        if sections.claims:
+            lines.extend([tr("## Established claims and evidence", "## 已建立的主张与出处"), ""])
+        for i, link in enumerate(sections.claims):
+            with section(f"claim.{i}"):
+                lines.extend([link.claim, f"{link.record_ref} · {link.source_ref} · SHA-256 {link.source_sha256} · {link.locator} · {link.direction}"
+                              + (f" · {link.verdict}" if link.verdict else ""), ""])
     lead_heading = tr("## Analysis and rationale · Lead interpretation", "## 分析与依据 · Lead 解读")
     if formal_audit.get("overclaim_detected"):
         lines.extend([tr("The archived formal audit recorded missing matching experimental provenance.",
                          "封存的正式核验记录标注无匹配实验测定出处。"), ""])
         lead_heading = tr("## Original closing analysis and next steps", "## 原始结题说明与后续建议") + " · Lead"
-    lines.extend([lead_heading, "",
-                  "<!-- gx:lead -->", sections.interpretation.conclusion, "", sections.interpretation.rationale, ""])
-    if sections.interpretation.limitations:
-        lines.extend([tr("Limitations", "限定与未决问题"), "", *sections.interpretation.limitations, ""])
-    lines.extend(["<!-- /gx:lead -->", "", "<!-- gx:summaries -->"])
-    for i, r in enumerate(sections.references):
-        if r.summary:
-            lines.extend([f"<!-- gx:summary.{i} -->", f"{tr('Delivered summary', '已送达摘要')} · {r.reader_seat} · {r.source_ref}",
-                          r.summary, f"<!-- /gx:summary.{i} -->", ""])
-    lines.extend(["<!-- /gx:summaries -->", "", "<!-- gx:diagnostic -->"])
-    for i, r in enumerate(sections.references):
-        if r.status != "ELIGIBLE":
-            lines.extend([f"<!-- gx:reference.{i} -->", *present_reference(r), f"<!-- /gx:reference.{i} -->", ""])
-    lines.extend(["<!-- /gx:diagnostic -->", ""])
-    lines.append("<!-- gx:measurements -->")
-    if ev_table:
-        from .evidence_audit_closeout import render_evidence_table_markdown
-        lines.extend([render_evidence_table_markdown(ev_table, zh=zh).rstrip(), ""])
-    lines.extend(["<!-- /gx:measurements -->", ""])
+    lines.extend([lead_heading, ""])
+    with section("lead"):
+        lines.extend([sections.interpretation.conclusion, "", sections.interpretation.rationale, ""])
+        if sections.interpretation.limitations:
+            lines.extend([tr("Limitations", "限定与未决问题"), "", *sections.interpretation.limitations, ""])
+    with section("summaries"):
+        for i, source in enumerate(sections.references):
+            if source.summary:
+                with section(f"summary.{i}"):
+                    lines.extend([f"{tr('Delivered summary', '已送达摘要')} · {source.reader_seat} · {source.source_ref}",
+                                  source.summary, ""])
+    with section("diagnostic"):
+        references(False)
+    with section("measurements"):
+        if ev_table:
+            from .evidence_audit_closeout import append_evidence_table_markdown
+            append_evidence_table_markdown(lines, ev_table, zh=zh, row_section=section("measurement_rows"))
     if enzyme_summary:
         from .enzyme_report_projection import render_markdown
         lines.extend([render_markdown(enzyme_summary, zh=zh).rstrip(), ""])
@@ -568,4 +582,8 @@ def page(report):
                            "该用途以实测距离评价几何。")
             lines.append(f'- {item["member_id"]} ({item["downstream_purpose"]}): {basis} '
                          f'{item["effective_status"]}. {item["prior_receipt_ref"]} → {item["review_receipt_ref"]}')
+    if regions is not None:
+        offsets = list(accumulate((len(line) + 1 for line in lines), initial=0))
+        regions.clear()
+        regions.update((key, (offsets[first], offsets[last])) for key, (first, last) in bounds.items())
     return "\n".join(lines) + "\n"

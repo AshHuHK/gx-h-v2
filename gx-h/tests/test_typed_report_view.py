@@ -70,8 +70,11 @@ class TypedReportExport(unittest.TestCase):
         self.assertEqual(view["claims"], [])
         self.assertEqual({r["source_ref"]: r["quote"] for r in view["references"]}, dict(zip(study.materials, notices)))
         report = Path(paths["report"]).read_text()
-        self.assertIn(conclusion, report.partition("<!-- gx:lead -->")[2])
-        sources = report.partition("<!-- gx:sources -->")[2].partition("<!-- /gx:sources -->")[0]
+        from gx_core.p0.research_page import page
+        regions = {}
+        self.assertEqual(page(json.loads(Path(paths["result"]).read_bytes()), regions=regions), report)
+        self.assertIn(conclusion, report[slice(*regions["lead"])])
+        sources = report[slice(*regions["sources"])]
         self.assertTrue(all(text in sources for text in notices))
         self.assertNotIn("Only weekend services divert", sources)
 

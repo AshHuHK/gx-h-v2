@@ -116,7 +116,7 @@ class ReportView(ViewRecord):
         return {**self.record, "report_view": self.sections.model_dump(mode="json")}
 
 
-def verify_export(view: ReportView, result_file: Path, report_file: Path):
+def verify_export(view: ReportView, result_file: Path, report_file: Path, *, regions=None, files=None):
     """Check persisted data and the visible evidence sections, without querying the ledger."""
     result = json.loads(result_file.read_bytes())
     if ReportView.from_document(result) != view or "report_view" not in result:
@@ -129,33 +129,47 @@ def verify_export(view: ReportView, result_file: Path, report_file: Path):
             if term is not None and str(term) and str(term) not in text:
                 raise ValueError(f"Missing ReportView content in {report_file.name}: {str(term)[:80]}")
 
-    def block(key):
-        start, marker, rest = page.partition(f"<!-- gx:{key} -->\n")
-        content, end, _ = rest.partition(f"<!-- /gx:{key} -->")
-        if not marker or not end:
-            raise ValueError(f"Missing ReportView section {key}")
-        return content
+    if regions is None:
+        from .research_page import page as render_page
+        regions = {}
+        files = {"REPORT.md": render_page(view, regions=regions), **(files or {})}
 
+    def interval(key):
+        if key not in regions:
+            raise ValueError(f"Missing ReportView section {key}")
+        return regions[key]
+
+    def block(key):
+        start, end = interval(key)
+        return page[start:end]
+
+    def ordered(keys, parent=None):
+        cursor, stop = interval(parent) if parent else (0, len(page))
+        for key in keys:
+            start, end = interval(key)
+            if not cursor <= start <= end <= stop:
+                raise ValueError(f"Out of order ReportView section {key} in {parent or report_file.name}")
+            cursor = end
+
+    ordered(("metrics", "sources", "claims", "lead", "summaries", "diagnostic", "measurements"))
+    for area, eligible in (("sources", True), ("diagnostic", False)):
+        ordered((f"reference.{i}" for i, ref in enumerate(sections.references)
+                 if (ref.status == "ELIGIBLE") == eligible), area)
+    ordered((f"summary.{i}" for i, ref in enumerate(sections.references) if ref.summary), "summaries")
+    ordered((f"claim.{i}" for i in range(len(sections.claims))), "claims")
     author = block("lead")
     check(author, (sections.interpretation.conclusion, sections.interpretation.rationale,
                    *sections.interpretation.limitations))
     for i, source in enumerate(sections.references):
-        area = block("sources" if source.status == "ELIGIBLE" else "diagnostic")
         item = block(f"reference.{i}")
-        if item not in area:
-            raise ValueError(f"Reference {source.source_ref} is in the wrong report section")
         check(item, (source.source_ref, source.source_sha256, source.locator, source.status, source.reason_code,
                      source.quote, source.parser_version, source.event_seq,
                      json.dumps(source.range_spec, sort_keys=True, ensure_ascii=False)))
         if source.summary:
             delivered = block(f"summary.{i}")
-            if delivered not in block("summaries"):
-                raise ValueError(f"Delivered summary for {source.source_ref} lacks attribution")
             check(delivered, [source.source_ref, source.reader_seat, source.summary])
     for i, link in enumerate(sections.claims):
         binding = block(f"claim.{i}")
-        if binding not in block("claims"):
-            raise ValueError(f"Unbound report claim {link.record_ref}")
         check(binding, (link.claim, link.record_ref, link.source_ref, link.source_sha256,
                         link.locator, link.direction, link.verdict))
     metrics = block("metrics")
@@ -171,12 +185,12 @@ def verify_export(view: ReportView, result_file: Path, report_file: Path):
     for ref, count in sections.material_counts.items():
         if f"{ref} contains {count} records." not in metrics and f"{ref} 含 {count} 条记录。" not in metrics:
             raise ValueError(f"Missing material count for {ref}")
-    from .evidence_audit_closeout import MEASUREMENT_TABLE_SEPARATOR, measurement_table_cells
+    from .evidence_audit_closeout import measurement_table_cells
     from .research_page import report_is_chinese
-    measured = block("measurements")
-    _, separator, body = measured.partition(MEASUREMENT_TABLE_SEPARATOR + "\n")
-    if bool(sections.measurements) != bool(separator):
+    if bool(sections.measurements) != ("measurement_rows" in regions):
         raise ValueError("The formal measurement table differs from its ReportView")
+    ordered(("measurement_rows",) if sections.measurements else (), "measurements")
+    body = block("measurement_rows") if sections.measurements else ""
     cursor = 0
     zh = report_is_chinese(view.record)
     for row in sections.measurements:
@@ -185,5 +199,8 @@ def verify_export(view: ReportView, result_file: Path, report_file: Path):
         if not body.startswith(line, cursor):
             raise ValueError(f"Measurement {row.metric_id} is absent or changed in {report_file.name}")
         cursor += len(line)
-    if body.startswith("| ", cursor):
+    if cursor != len(body):
         raise ValueError("The formal measurement table contains additional rows")
+    for filename, expected in (files or {}).items():
+        if (report_file.parent / filename).read_bytes() != expected.encode("utf-8"):
+            raise ValueError(f"Staged {filename} differs from the rendered report")

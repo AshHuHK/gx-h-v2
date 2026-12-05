@@ -1926,8 +1926,9 @@ class JobService:
                 "summary": (f"the tool reported {gpu_measurement['tool_peak_reserved_mib']} MiB reserved, "
                             f"above its {gpu_measurement['limit_mib']} MiB allowance")}
         namespace = self._namespace(row)
+        evaluation_origin = {"kind": "DERIVED_NEW_EVALUATION", "activity_id": job_id, "history_complete": True}
         common = {"run_id": row["run_id"], "path_id": row["path_id"], "task_id": row["task_id"],
-                  "job_id": job_id, "actor": self.actor, "origin": "JOB_OUTPUT"}
+                  "job_id": job_id, "actor": self.actor, "origin": "JOB_OUTPUT", "evidence_origin": evaluation_origin}
         recovery = None
         if to_state != SUCCEEDED and self._side_effect(outcome) != "NONE" and row["staging_ref"]:
             recovery = retained.inventory(storage.store_dir(self.conn), row, intent, outcome)
@@ -2034,8 +2035,7 @@ class JobService:
                                 path_id=row["path_id"],
                                 task_id=row["task_id"],
                                 job_id=job_id,
-                                actor=self.actor,
-                                origin="BACKEND",
+                                actor=self.actor, origin="BACKEND", evidence_origin=evaluation_origin,
                             )
                             all_prepared.append(prepared_sci_receipt)
             else:
@@ -2070,7 +2070,7 @@ class JobService:
                     media_type="application/json",
                     provenance={"job_id": job_id, "validation": "UNVERIFIED"},
                     run_id=row["run_id"], path_id=row["path_id"], task_id=row["task_id"], job_id=job_id,
-                    actor=self.actor, origin="BACKEND",
+                    actor=self.actor, origin="BACKEND", evidence_origin=evaluation_origin,
                 )
                 all_prepared.append(prepared_recovery)
 

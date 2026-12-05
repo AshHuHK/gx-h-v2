@@ -7,7 +7,7 @@ from pathlib import Path
 import re
 from tempfile import NamedTemporaryFile
 
-from ..artifacts import ArtifactService, delivery
+from ..artifacts import ArtifactService, delivery, document_origin
 from ..domain import ids
 from ..errors import ArtifactHashMismatch, IdempotencyConflict, SchemaInvalid, ScopeDenied, StaleRevision
 from ..persistence import store
@@ -843,8 +843,9 @@ def commit_report(conn, plan):
         for source in plan.bundle["sources"]:
             if not all(item in evidence.get(source["artifact_ref"], []) for item in source["receipts"]):
                 raise StaleRevision("A source receipt changed before publication")
-        ref, = delivery.register_manifest(ArtifactService(conn), plan.manifest,
-                                         actor=identity["thread_id"] if identity else "GX")
+        ref, = delivery.register_manifest(
+            ArtifactService(conn), plan.manifest, actor=identity["thread_id"] if identity else "GX",
+            evidence_origin=document_origin(s["artifact_ref"] for s in plan.bundle["sources"]))
         conn.execute("UPDATE v62_modules SET status=? WHERE module_instance_id=?", (payload["status"], mid))
         if root:
             v6_decisions.accept_product(conn, root, plan.request_sha, ref)
@@ -1621,6 +1622,7 @@ def flag_counterevidence(
         run_id=run_id,
         actor=actor_thread_id,
         provenance={"origin_kind": actor_kind, "parent_scope": parent_scope, "fingerprint": fingerprint},
+        evidence_origin=document_origin(unique_refs),
     )
     flag_ref = artifact.artifact_ref
     payload = {**doc, "flag_ref": flag_ref}
@@ -1739,7 +1741,7 @@ def _correction_page(conn, root, turn, receipt, task, args, kind, page):
     return None
 
 
-def record_correction_read(conn, root, turn, call_id, args, owned_kind, body):
+def record_correction_read(conn, root, turn, call_id, args, owned_kind, body, *, stage):
     """Called only for bytes confirmed in an official read result or an acknowledged recovery input."""
     if "endpoint_offset" in args or owned_kind not in CORRECTION_ARTIFACTS:
         return
@@ -1776,7 +1778,7 @@ def record_correction_read(conn, root, turn, call_id, args, owned_kind, body):
             AND json_extract(c.snapshot_json,'$.full_brief_ref')=? LIMIT 1""",
             (root["run_id"], scope, version, ref)).fetchone():
             return
-        record_brief_corrections(conn, root, turn, call_id, body, ref=ref)
+        record_brief_corrections(conn, root, turn, call_id, body, ref=ref, stage=stage)
         return
     else:
         if not any(f.get("kind") == "counterevidence" for f in body.get("findings", ()) if isinstance(f,dict)):
@@ -1787,7 +1789,7 @@ def record_correction_read(conn, root, turn, call_id, args, owned_kind, body):
                  for item in substantive_counterevidence(conn, root["run_id"], scope=scope, goal_version=version)
                  if (item["summary"],frozenset(item["source_refs"])) in findings
                  for source in item["independent_sources"] if source.get("report_ref") == ref]
-    record_correction_receipt(conn, root, turn, call_id, scope, version, items, ref=ref)
+    record_correction_receipt(conn, root, turn, call_id, scope, version, items, ref=ref, stage=stage)
 
 
 def correction_messages(item, limit):
@@ -1808,7 +1810,7 @@ def correction_messages(item, limit):
         offset += len(fragment.encode())
 
 
-def record_brief_corrections(conn, root, turn, receipt, packet, *, ref=None):
+def record_brief_corrections(conn, root, turn, receipt, packet, *, stage, ref=None):
     """Match content in an acknowledged packet, including older immutable report previews."""
     scope, version = packet["scope"], packet["goal_version"]
     proofs = list(packet.get("substantive_counterevidence", ()))
@@ -1839,10 +1841,10 @@ def record_brief_corrections(conn, root, turn, receipt, packet, *, ref=None):
                 key = (source.get("report_ref"), item["summary"], item.get("affected_object"), frozenset(item["source_refs"]))
                 if key in findings:
                     proofs.append(dict(item, version=source["event_id"]))
-    record_correction_receipt(conn, root, turn, receipt, scope, version, proofs, ref=ref)
+    record_correction_receipt(conn, root, turn, receipt, scope, version, proofs, ref=ref, stage=stage)
 
 
-def record_correction_receipt(conn, root, turn, receipt, scope, version, items, *, ref=None):
+def record_correction_receipt(conn, root, turn, receipt, scope, version, items, *, stage, ref=None):
     proofs = [{k: i[k] for k in ("summary", "affected_object", "fingerprint", "version") if k in i}
               for i in items if isinstance(i, dict) and i.get("summary") and i.get("fingerprint") and i.get("version")]
     if not proofs:
@@ -1854,10 +1856,10 @@ def record_correction_receipt(conn, root, turn, receipt, scope, version, items, 
     store.append_event(conn, run_id=root["run_id"], kind=COUNTEREVIDENCE_RECEIVED, actor=root["thread_id"],
                        subject_kind="correction_delivery", subject_id=key,
                        payload=dict(scope=scope, goal_version=version, receipt=receipt, turn_id=turn,
-                                    artifact_ref=ref, corrections=proofs))
+                                    artifact_ref=ref, corrections=proofs, observed_stage=stage, model_input_status="UNOBSERVED"))
 
 
-def counterevidence_entered_model_input(conn, run_id, *, event_id, flag_ref, thread_id):
+def counterevidence_reached_decision_seat(conn, run_id, *, event_id, flag_ref, thread_id):
     from . import module_hierarchy
     row = conn.execute("SELECT payload_json FROM events WHERE run_id=? AND event_id=? AND kind=? AND subject_id=?",
                        (run_id,event_id,module_hierarchy.EVENT_COUNTEREVIDENCE_FLAGGED,flag_ref)).fetchone()

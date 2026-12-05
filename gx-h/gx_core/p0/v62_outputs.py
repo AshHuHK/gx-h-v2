@@ -142,6 +142,48 @@ def _known_derivative_or_fixture(conn, digest, cursor):
         "LIMIT 1", (cursor, digest)).fetchone() is not None
 
 
+def _dependency_axes(acquisition):
+    deps, unknown = {}, []
+    for axis in AXES:
+        item = acquisition.get(axis)
+        if item is None:
+            deps[axis] = []
+            unknown.append(axis)
+        elif item == [] and axis in {"publication", "processing"}:
+            deps[axis] = []  # The source owner expressly records none for this dependency.
+        else:
+            values = [item] if isinstance(item, str) else item
+            if (not isinstance(values, list) or not values
+                    or any(not isinstance(s, str) or not s.strip() or s != s.strip() for s in values)
+                    or len(values) != len(set(values))):
+                raise SchemaInvalid(f"Acquisition {axis} requires distinct stable identifiers or null for unknown")
+            deps[axis] = sorted(s for s in values if s.casefold() not in UNKNOWN)
+            if len(deps[axis]) < len(values):
+                unknown.append(axis)
+    if not (deps["acquisition"] or deps["source"]):
+        raise SchemaInvalid("An acquisition requires an identified acquisition or versioned source")
+    return deps, unknown
+
+
+def acquisition_activity(dependencies):
+    identifiers = dependencies.get("acquisition")
+    if identifiers:
+        return "acquisition:" + ids.sha256_of_obj([dependencies.get("source", []), identifiers])
+    return None
+
+
+def observation_identity(conn, run_id, scope, source, activity):
+    """New activities may share a source and bytes. Replay a previously bound legacy activity in place."""
+    components = [run_id, scope, source]
+    legacy_key = "v6-observation:" + ids.sha256_of_obj(components)
+    previous = store.stored_response(conn, legacy_key)
+    if activity and (not previous or activity != acquisition_activity(
+            previous.get("acquisition", {}).get("dependencies", {}))):
+        key = "v6-observation:" + ids.sha256_of_obj([*components, activity])
+        return key, store.stored_response(conn, key)
+    return legacy_key, previous
+
+
 def acquisition_receipt(conn, run_id, artifact_ref, acquisition, *, scope="run", source_id="", prepared_identity=None, acquired_job=None):
     """The trusted observation ingress binds source-owner metadata to exact ingested bytes."""
     from . import v621_policy, v622_sources
@@ -171,25 +213,7 @@ def acquisition_receipt(conn, run_id, artifact_ref, acquisition, *, scope="run",
     measurement_schema = document.get("schema") if isinstance(document, dict) else None
     if not isinstance(measurement_schema, str) or not measurement_schema.strip():
         measurement_schema = None
-    deps, unknown = {}, []
-    for axis in AXES:
-        item = acquisition.get(axis)
-        if item is None:
-            deps[axis] = []
-            unknown.append(axis)
-        elif item == [] and axis in {"publication", "processing"}:
-            deps[axis] = []  # The source owner expressly records none for this dependency.
-        else:
-            values = [item] if isinstance(item, str) else item
-            if (not isinstance(values, list) or not values
-                    or any(not isinstance(s, str) or not s.strip() or s != s.strip() for s in values)
-                    or len(values) != len(set(values))):
-                raise SchemaInvalid(f"Acquisition {axis} requires distinct stable identifiers or null for unknown")
-            deps[axis] = sorted(s for s in values if s.casefold() not in UNKNOWN)
-            if len(deps[axis]) < len(values):
-                unknown.append(axis)
-    if not (deps["acquisition"] or deps["source"]):
-        raise SchemaInvalid("An acquisition requires an identified acquisition or versioned source")
+    deps, unknown = _dependency_axes(acquisition)
     applicability = acquisition.get("applicability")
     if applicability is not None and (not isinstance(applicability, str) or not applicability.strip()):
         raise SchemaInvalid("Acquisition applicability must identify the scientific scope")
@@ -524,12 +548,29 @@ def ingest_measurement(conn, run_id, *, source, scope, path, metadata_path, acto
         raise SchemaInvalid("Supplied bytes differ from the expected SHA-256")
     from . import v622_sources
     identity = v622_sources.prepare(conn, run_id, source, acquisition, digest, media_type, raw=raw)
-    original_key = ids.sha256_of_obj([scope.removeprefix("branch:"), source, digest])
-    with store.transaction(conn, transaction_owner="GoalObservation", operation="ingest", run_id=run_id):
-        assets = ArtifactService(conn)
-        original = assets.publish_bytes(namespace=f"{run_id}/acquisitions", rel_path=f"{original_key}.{media_suffix[media_type]}",
-                                        kind="instrument_measurement", run_id=run_id, data=raw,
-                                        expected_sha256=digest, media_type=media_type, origin="INGEST", actor=actor)
-        assets.discard_on_rollback(original)
-        return v6_goal.record_observation(conn, run_id, original.artifact_ref, source=source,
-                                          scope=scope.removeprefix("branch:"), acquisition=acquisition, prepared_identity=identity)
+    if not isinstance(acquisition, dict):
+        raise SchemaInvalid("The acquisition descriptor must be an object")
+    dependencies, _ = _dependency_axes(acquisition)
+    activity = acquisition_activity(dependencies)
+    _, previous = observation_identity(conn, run_id, scope, source, activity)
+    if previous and previous["sha256"] == digest:
+        return v6_goal.record_observation(conn, run_id, previous["artifact_ref"], source=source, scope=scope,
+                                          acquisition=acquisition, prepared_identity=identity)
+    original_key = ids.sha256_of_obj([scope, source, digest, activity])
+    origin = {"kind": "PRIMARY_ACQUIRED", "history_complete": True}
+    if activity:
+        origin["activity_id"] = activity
+    if parents := acquisition.get("derived_from"):
+        origin = {"kind": "DERIVED_SAME_SOURCE", "parents": [pin["artifact_ref"] for pin in parents
+                  if isinstance(pin, dict) and isinstance(pin.get("artifact_ref"), str)]}
+    assets = ArtifactService(conn)
+    prepared = assets.stage_bytes(namespace=f"{run_id}/acquisitions", rel_path=f"{original_key}.{media_suffix[media_type]}",
+                                  kind="instrument_measurement", run_id=run_id, data=raw, evidence_origin=origin,
+                                  expected_sha256=digest, media_type=media_type, origin="INGEST", actor=actor)
+    try:
+        with store.transaction(conn, transaction_owner="GoalObservation", operation="ingest", run_id=run_id):
+            original = assets.install_prepared(prepared)
+            return v6_goal.record_observation(conn, run_id, original.artifact_ref, source=source, scope=scope,
+                                              acquisition=acquisition, prepared_identity=identity)
+    finally:
+        assets.cleanup_prepared([prepared])

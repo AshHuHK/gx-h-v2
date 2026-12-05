@@ -5,7 +5,7 @@ import os
 import re
 from contextlib import nullcontext
 
-from ..artifacts import ArtifactService
+from ..artifacts import ArtifactService, document_origin
 from ..capabilities import registry, shipped, storage
 from ..capabilities.tools import capability_inspect
 from ..context import Ctx, Principal
@@ -321,7 +321,8 @@ def _submit(conn, row, proposal):
                 raise SchemaInvalid("selected JSON artifacts exceed the 1 MiB combined limit")
             ref = artifacts.publish_bytes(namespace=row["run_id"]+"/analysis",rel_path=job_id+"/program.json",
                     kind="analysis_program",media_type="application/json",data=ids.canonical_json(args["analysis"]),
-                    run_id=row["run_id"],task_id=row["task_id"],actor=row["thread_id"]).artifact_ref
+                    run_id=row["run_id"],task_id=row["task_id"],actor=row["thread_id"],
+                    evidence_origin=document_origin(inputs.values(), activity_id=job_id)).artifact_ref
             inputs = {"spec":ref, **{"input_"+k:v for k,v in inputs.items()}}
         manifest = artifacts.make_input_manifest(namespace=row["run_id"]+"/compute/inputs",run_id=row["run_id"],
             task_id=row["task_id"],entries=[{"role":k,"artifact_ref":v} for k,v in sorted(inputs.items())])

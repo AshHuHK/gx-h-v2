@@ -1,5 +1,5 @@
 """Lead visibility and delivery size for a Goal with research modules."""
-from ..artifacts import ArtifactService
+from ..artifacts import ArtifactService, document_origin
 from ..domain import ids
 from ..persistence import store
 
@@ -163,6 +163,7 @@ def deliver(conn, brief, limit):
     artifact = ArtifactService(conn).publish_bytes(
         namespace=brief["run_id"] + "/briefs", rel_path=sha + ".json", kind="research_brief",
         data=raw, expected_sha256=sha, media_type="application/json", run_id=brief["run_id"],
+        evidence_origin=document_origin(brief["evidence_refs"]),
         provenance={"goal_version": brief["goal_version"], "scope": "run", "through_cursor": brief["trigger"]["through_cursor"]},
     )
     ref = artifact.artifact_ref

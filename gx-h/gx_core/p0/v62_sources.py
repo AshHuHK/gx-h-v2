@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass
 import hashlib
 import json
@@ -11,7 +12,7 @@ import re
 from adapters.scientific import published_documents
 
 from .. import contracts, schema
-from ..artifacts import ArtifactService
+from ..artifacts import ArtifactService, document_origin
 from ..domain import clock, ids
 from ..errors import SchemaInvalid, ScopeDenied, VersionImmutable
 from ..persistence import store
@@ -157,6 +158,15 @@ def document_index(raw, fmt):
             start, part = lo, part + 1
     if not segments and coverage != 'UNAVAILABLE':
         raise SchemaInvalid('The registered source contains no readable paragraphs')
+    if fmt in ("text", "markdown"):
+        # UTF-8 text segments are verbatim slices. Pin byte offsets now, while raw is available.
+        offsets, cursor = {}, 0
+        for ident, _, _, _, text, _, _ in segments:
+            data = text.encode("utf-8")
+            start = raw.index(data, cursor)
+            cursor = start + len(data)
+            offsets[ident] = [start, cursor]
+        details["segment_bytes"] = offsets
     return coverage, segments, details
 
 
@@ -217,17 +227,34 @@ class Assessment:
     provenance_basis: dict
 
 
+_evidence_snapshots = ContextVar("gx_evidence_snapshots", default=())
+
+
+def permits_evidence_io(conn):
+    """An existing transaction may read blobs only inside a host-owned SQLite read snapshot."""
+    return (not conn.in_transaction or
+            conn in _evidence_snapshots.get() and bool(conn.execute("PRAGMA query_only").fetchone()[0]))
+
+
 @contextmanager
 def evidence_read(conn):
-    """Keep lookups, delivery receipts and the caller's projection on one snapshot."""
+    """Pin reads together. A nested query in someone else's transaction never changes its mode."""
     if conn.in_transaction:
         yield
         return
-    conn.execute("BEGIN")
+    prior = conn.execute("PRAGMA query_only").fetchone()[0]
+    conn.execute("PRAGMA query_only=ON")
     try:
-        yield
+        conn.execute("BEGIN")
+        token = _evidence_snapshots.set((*_evidence_snapshots.get(), conn))
+        try:
+            yield
+        finally:
+            _evidence_snapshots.reset(token)
+            conn.rollback()
     finally:
-        conn.rollback()
+        if not prior:
+            conn.execute("PRAGMA query_only=OFF")
 
 
 def head_seq(conn):
@@ -267,6 +294,33 @@ class EvidenceQuery:
                                       if row else (None, None))
         return self._snapshots[scope]
 
+    def _settled_origin(self, scope, ref):
+        """Only a successful settlement visible at the reader's cursor proves this activity."""
+        settlement = self.conn.execute("""SELECT event_id FROM events WHERE run_id=? AND event_id<=?
+            AND kind='v6.node.settled' AND subject_kind='node' AND subject_id=json_extract(payload_json,'$.node_id')
+            AND json_extract(payload_json,'$.status')='SUCCEEDED' AND json_extract(payload_json,'$.result_ref')=?
+            ORDER BY event_id LIMIT 1""", (scope, self.as_of_seq, ref)).fetchone()
+        if settlement:
+            return {"kind": "DERIVED_NEW_EVALUATION", "activity_id": f"settlement:{settlement[0]}",
+                    "history_complete": True}
+        return None
+
+    def _observed_origin(self, scope, ref, sha):
+        """An existing intake can first acquire an attested measurement identity at observe time."""
+        from .v62_outputs import acquisition_activity
+        row = self.conn.execute("""SELECT json_extract(payload_json,'$.acquisition') FROM events
+            WHERE run_id=? AND event_id<=? AND kind='v6.observation.added' AND subject_kind='source'
+            AND json_extract(payload_json,'$.acquisition.artifact_ref')=? AND json_extract(payload_json,'$.acquisition.sha256')=?
+            AND json_extract(payload_json,'$.acquisition.schema') IN ('gx.acquisition/1','gx.acquisition/2')
+            ORDER BY event_id LIMIT 1""", (scope, self.as_of_seq, ref, sha)).fetchone()
+        if row:
+            receipt = json.loads(row[0])
+            if parents := receipt.get("derived_from"):
+                return {"kind": "DERIVED_SAME_SOURCE", "parents": [p["artifact_ref"] for p in parents], "activity_id": ref}
+            return {"kind": "PRIMARY_ACQUIRED", "history_complete": True,
+                    "activity_id": acquisition_activity(receipt["dependencies"]) or ref}
+        return None
+
     def _legacy_origin(self, ref, scope, job, origin, blob_sha, provenance, snapshot):
         # Follow the host's transfer receipt even when undoing that transfer produced the same bytes.
         transfer = self.conn.execute("""SELECT json_extract(t.value,'$.parent_artifact_ref')
@@ -276,19 +330,17 @@ class EvidenceQuery:
             (scope, self.as_of_seq, ref, blob_sha)).fetchone()
         if transfer:
             return {"kind": "DERIVED_SAME_SOURCE", "parents": [transfer[0]], "activity_id": ref}
+        parent = provenance.get("parent_cohort_artifact_ref")
+        if parent and self.conn.execute("""SELECT 1 FROM artifacts a JOIN artifacts p ON p.run_id=a.run_id
+                WHERE a.artifact_ref=? AND a.put_by='gx_consumption_gate' AND a.run_id=?
+                AND p.artifact_ref=? AND p.sha256=?""",
+                (ref, scope, parent, provenance.get("parent_cohort_sha256"))).fetchone():
+            return {"kind": "DERIVED_SAME_SOURCE", "parents": [parent], "activity_id": ref}
         if provenance.get("transform_id") and provenance.get("parent_artifact_refs"):
             return {"kind": "DERIVED_SAME_SOURCE", "parents": provenance["parent_artifact_refs"],
                     "activity_id": provenance["transform_id"]}
         if job and origin == "JOB_OUTPUT":
             return {"kind": "DERIVED_NEW_EVALUATION", "activity_id": job, "history_complete": True}
-        if origin == "BACKEND":
-            settlement = self.conn.execute("""SELECT event_id FROM events WHERE run_id=? AND event_id<=?
-                AND kind='v6.node.settled' AND subject_kind='node' AND subject_id=json_extract(payload_json,'$.node_id')
-                AND json_extract(payload_json,'$.status')='SUCCEEDED' AND json_extract(payload_json,'$.result_ref')=?
-                ORDER BY event_id LIMIT 1""", (scope, self.as_of_seq, ref)).fetchone()
-            if settlement:
-                return {"kind": "DERIVED_NEW_EVALUATION", "activity_id": f"settlement:{settlement[0]}",
-                        "history_complete": True}
         admitted = self.conn.execute("""SELECT 1 FROM runs r,json_each(r.inputs_json,'$.files') f
             WHERE r.run_id=? AND json_extract(f.value,'$.artifact_ref')=? AND json_extract(f.value,'$.sha256')=?
             UNION ALL SELECT 1 FROM events WHERE run_id=? AND event_id<=?
@@ -318,6 +370,11 @@ class EvidenceQuery:
         snap_seq, snapshot = self._snapshot(scope)
         fact = json.loads(recorded) if recorded else self._legacy_origin(
             ref, scope, job, origin, blob_sha, json.loads(provenance or "{}"), snapshot)
+        if not fact or fact.get("kind") == "UNKNOWN":
+            if origin == "BACKEND":
+                fact = self._settled_origin(scope, ref) or fact
+            elif origin == "INGEST":
+                fact = self._observed_origin(scope, ref, blob_sha) or fact
         node = {"artifact_ref": ref, "scope_id": scope, "blob_sha": blob_sha, "published_seq": seq, **fact}
         flags = self.conn.execute("""SELECT s.status,s.retraction_status,e.event_id,e.kind
             FROM sources s LEFT JOIN events e ON e.subject_kind='source' AND e.subject_id=s.source_id
@@ -364,7 +421,7 @@ class EvidenceQuery:
             if state := node.get("source_state"):
                 gaps.append(state)
             if node.get("kind") == "DERIVED_SAME_SOURCE":
-                parents = node.get("parents") or []
+                parents = [*(node.get("parents") or []), *(node.get("member_artifact_refs") or [])]
                 if not parents:
                     gaps.append("ORIGIN_UNPROVEN")
                 for parent in parents:
@@ -503,8 +560,8 @@ class EvidenceQuery:
             # citation is a module report, prove delivery of that report instead.
             delivery_ref = (measurement or {}).get("delivery_ref") or artifact_ref
             if purpose == "ENDORSE_QUALITATIVE" or delivery_ref != artifact_ref:
-                from .evidence_delivery import recipient_receipts
-                basis["receipts"] = recipient_receipts(self.conn, self.scope_id, self.as_of_seq,
+                from .evidence_delivery import receipt_metadata
+                basis["receipts"] = receipt_metadata(self.conn, self.scope_id, self.as_of_seq,
                                                        self.recipient_seat, delivery_ref)
                 if not basis["receipts"]:
                     return Assessment("INELIGIBLE", "NO_RECIPIENT_RECEIPT", basis)
@@ -677,7 +734,9 @@ def _save(conn, kind, doc, identity):
     digest = ids.sha256_of_obj(doc)
     result = service.publish_bytes(namespace=identity['run_id'] + '/source-evidence', rel_path=digest + '.json',
         kind=kind, data=ids.canonical_json(doc), expected_sha256=digest, media_type='application/json',
-        run_id=identity['run_id'], task_id=identity['task_id'], actor=identity['thread_id'], origin='BACKEND')
+        run_id=identity['run_id'], task_id=identity['task_id'], actor=identity['thread_id'], origin='BACKEND',
+        evidence_origin=document_origin([doc.get('evidence_ref') or doc['source_ref']],
+                                        activity_id=doc.get('review_id') or doc['evidence_id']))
     service.discard_on_rollback(result)
     event_kind = 'v62.source.reviewed' if kind == REVIEW_RECORD else 'v62.source.extracted'
     store.append_event(conn, run_id=identity['run_id'], kind=event_kind, actor=identity['thread_id'],

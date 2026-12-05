@@ -4,7 +4,7 @@ import json
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 
-from ..artifacts import ArtifactService, delivery
+from ..artifacts import ArtifactService, delivery, document_origin
 from ..domain import clock, ids
 from ..errors import BudgetExceeded, IdempotencyConflict, SchemaInvalid, ScopeDenied, StaleRevision
 from ..persistence import store
@@ -1586,7 +1586,8 @@ def commit(conn, plan):
             from . import v6_native, v62_reports
             if acknowledged := v6_native.acknowledged_brief(conn, root, plan.turn_id):
                 packet, native_receipt = acknowledged
-                v62_reports.record_brief_corrections(conn, root, native_receipt["turn_id"], native_receipt["event_id"], packet)
+                v62_reports.record_brief_corrections(conn, root, native_receipt["turn_id"], native_receipt["event_id"], packet,
+                                                     stage="TURN_ACKNOWLEDGED")
         close_context = None
         report_preference = None
         if any(item["spec"]["op"] == "close_run" for item in plan.resolved_ops):
@@ -1694,7 +1695,8 @@ def commit(conn, plan):
             closeout_evidence_record = _build_closeout_evidence_record(
                 conn, run_id, task, decision, close_context, wp_close=wp_close
             )
-        decision_ref, = delivery.register_manifest(ArtifactService(conn), plan.manifest, actor=plan.thread_id)
+        decision_ref, = delivery.register_manifest(ArtifactService(conn), plan.manifest, actor=plan.thread_id,
+                                                   evidence_origin=document_origin(decision["evidence_refs"]))
         atomic_selected = None
         if plan.pending_selections is not None:
             from . import atomic_select

@@ -1,5 +1,5 @@
 """Track 1 Item 1 tests: concrete formal closeout readings, multi-sample disambiguation,
-free prose plans/comparisons, overclaim quarantine, explicit misbinding mismatch details,
+free prose plans/comparisons, formal row attribution, explicit misbinding details,
 and process-material read-receipt reuse."""
 import json
 from pathlib import Path
@@ -146,8 +146,10 @@ class TestTrack1FormalReadings(unittest.TestCase):
             "post_read_actions": [],
             "rejected_decisions": [],
         }
-        md = research_page.page(mock_result)
-        headline_block, _, analysis = md.partition("<!-- gx:lead -->")
+        regions = {}
+        md = research_page.page(mock_result, regions=regions)
+        headline_block = md[:regions["lead"][0]]
+        analysis = md[slice(*regions["lead"])]
         self.assertIn("甲乙均为 1.36", analysis)
         self.assertNotIn("甲乙均为 1.36", headline_block)
         self.assertIn("## 正式读数", headline_block)
@@ -420,8 +422,7 @@ class TestTrack1FormalReadings(unittest.TestCase):
         self.assertEqual(exc.exception.details["mismatches"][0]["claimed_objects"], ["Control-X"])
 
     def test_achieved_claims_and_forward_plans_share_the_same_formal_projection(self):
-        """Track 1.1 Item 4: '甲乙均达到目标值 1.36' MUST isolate unbacked 乙 instead of skipping on '目标',
-        while genuine future plan '甲实测 1.36，乙下轮目标是 3' continues to pass cleanly."""
+        """Formal rows remain attributed to the measured sample under either narrative."""
         conn, rid, assets = self._setup_db()
         src_ref = assets.put(
             run_id=rid,

@@ -174,6 +174,7 @@ class PreparedPublication:
     actor: str = "backend"
     origin: str | None = "BACKEND"
     put_by: str | None = None
+    evidence_origin: Mapping[str, Any] | None = None
 
 
 @dataclass(frozen=True)
@@ -201,6 +202,16 @@ class PublishedArtifact:
             "created_at": self.created_at,
             "reused": self.reused,
         }
+
+
+def document_origin(parent_refs, *, activity_id=None):
+    """Record custody of an authored document and the original instances it actually cites."""
+    parents = list(dict.fromkeys(parent_refs))
+    origin = ({"kind": "DERIVED_SAME_SOURCE", "parents": parents} if parents else
+              {"kind": "PRIMARY_ACQUIRED", "history_complete": True})
+    if activity_id:
+        origin["activity_id"] = activity_id
+    return origin
 
 
 class ArtifactService:
@@ -526,15 +537,15 @@ class ArtifactService:
         )
         if origin == "JOB_OUTPUT" and job_id and evidence_origin is None:
             evidence_origin = {"kind": "DERIVED_NEW_EVALUATION", "activity_id": job_id, "history_complete": True}
-        if evidence_origin:
-            evidence_origin = {"activity_id": artifact.artifact_ref, **evidence_origin}
+        evidence_origin = {"activity_id": artifact.artifact_ref, **(evidence_origin or {
+            "kind": "UNKNOWN", "reason_code": "ORIGIN_UNPROVEN", "history_complete": False})}
         store.append_event(
             self.conn, kind="artifact.published", actor=actor, run_id=run_id,
             subject_kind="artifact", subject_id=artifact.artifact_ref, evidence_level="EXECUTION_OBSERVED",
             payload={"artifact_ref": artifact.artifact_ref, "namespace": artifact.namespace,
                      "rel_path": artifact.rel_path, "kind": artifact.kind, "sha256": artifact.sha256,
                      "bytes": artifact.bytes, "media_type": artifact.media_type, "origin": origin,
-                     **({"evidence_origin": evidence_origin} if evidence_origin else {}),
+                     "evidence_origin": evidence_origin,
                      "task_id": task_id, **({"source_role": provenance["role"]} if origin == "INGEST" and
                                              provenance and provenance.get("role") else {})},
         )
@@ -578,6 +589,7 @@ class ArtifactService:
         media_type: str | None = None,
         schema_ref: str | None = None,
         provenance: Mapping[str, Any] | None = None,
+        evidence_origin: Mapping[str, Any] | None = None,
         expected_sha256: str | None = None,
         actor: str = "backend",
         origin: str | None = "BACKEND",
@@ -624,7 +636,7 @@ class ArtifactService:
             staging_dir=scratch, target=target, sha256=sha256, bytes=size,
             media_type=media_type, schema_ref=schema_ref, provenance=dict(provenance or {}),
             run_id=run_id, path_id=path_id, task_id=task_id, job_id=job_id,
-            actor=actor, origin=origin, put_by=put_by,
+            actor=actor, origin=origin, put_by=put_by, evidence_origin=evidence_origin,
         )
 
     def stage_bytes(
@@ -641,6 +653,7 @@ class ArtifactService:
         media_type: str | None = None,
         schema_ref: str | None = None,
         provenance: Mapping[str, Any] | None = None,
+        evidence_origin: Mapping[str, Any] | None = None,
         expected_sha256: str | None = None,
         actor: str = "backend",
         origin: str | None = "BACKEND",
@@ -688,10 +701,10 @@ class ArtifactService:
             staging_dir=scratch, target=target, sha256=sha256, bytes=size,
             media_type=media_type, schema_ref=schema_ref, provenance=dict(provenance or {}),
             run_id=run_id, path_id=path_id, task_id=task_id, job_id=job_id,
-            actor=actor, origin=origin, put_by=put_by,
+            actor=actor, origin=origin, put_by=put_by, evidence_origin=evidence_origin,
         )
 
-    def install_prepared(self, prepared: PreparedPublication) -> PublishedArtifact:
+    def install_prepared(self, prepared: PreparedPublication, *, cleanup_on_rollback: bool = True) -> PublishedArtifact:
         """Atomically move an already staged & hashed publication into place inside an active write tx."""
         if not self.conn.in_transaction:
             raise RuntimeError("install_prepared requires an active SQLite write transaction")
@@ -730,11 +743,13 @@ class ArtifactService:
                 task_id=prepared.task_id, job_id=prepared.job_id,
                 schema_ref=prepared.schema_ref, provenance=prepared.provenance,
                 origin=prepared.origin, actor=prepared.actor, put_by=prepared.put_by,
+                evidence_origin=prepared.evidence_origin,
             )
         except Exception:
             prepared.target.unlink(missing_ok=True)
             raise
-        self.discard_on_rollback(published)
+        if cleanup_on_rollback:
+            self.discard_on_rollback(published)
         return published
 
     @staticmethod
@@ -1409,6 +1424,7 @@ class ArtifactService:
             data=ids.canonical_json(document), media_type="application/json",
             run_id=run_id, path_id=path_id, task_id=task_id, actor=actor,
             provenance={"entries": [item["artifact_ref"] for item in resolved]},
+            evidence_origin=document_origin(item["artifact_ref"] for item in resolved),
         )
 
     def read_input_manifest(self, manifest_ref: str, *, verify_entries: bool = False) -> dict[str, Any]:

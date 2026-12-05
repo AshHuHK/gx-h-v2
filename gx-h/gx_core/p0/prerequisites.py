@@ -112,6 +112,16 @@ _JSON_EXTS = frozenset({".json", ".jsonl"})
 _TABLE_EXTS = frozenset({".csv", ".tsv"})
 
 
+def _material_format(media_type):
+    subtype = parsed_content_type(media_type).get_content_subtype()
+    if subtype == "json" or subtype.endswith("+json"):
+        return "json"
+    # Common prefixes and vendor trees still denote the same coordinate representation.
+    if subtype.rsplit(".", 1)[-1].removeprefix("x-") in {"cif", "mmcif", "pdb", "pdbx"}:
+        return "structure"
+    return subtype
+
+
 def _table_exists(conn: sqlite3.Connection) -> bool:
     return (
         conn.execute(
@@ -142,13 +152,13 @@ def _contract_profile(method: dict[str, Any], role: str) -> dict[str, Any]:
         if isinstance(dom.get("inputs"), dict) and isinstance(dom["inputs"].get(role), dict):
             role_info.update(dom["inputs"][role])
     accepts = str(role_info.get("accepts") or role_info.get("description") or "").strip()
-    media_hint = str(role_info.get("media_type") or "") + " " + str(role_info.get("media_types") or "")
-    lower = f"{role} {accepts} {media_hint}".lower()
+    formats = role_info.get("media_types") or []
+    if isinstance(formats, str):
+        formats = [formats]
+    declared = [parsed_content_type(m).get_content_type() for m in [role_info.get("media_type"), *formats] if isinstance(m, str)]
+    lower = " ".join((role, accepts, *declared)).lower()
     role_l = role.lower()
-    explicit_json_media = (
-        role_info.get("media_type") == "application/json"
-        or "application/json" in media_hint.lower()
-    )
+    explicit_json_media = any(_material_format(m) == "json" for m in declared)
     _NON_STRUCT_JSON_ROLES = {
         "parent_cohort", "cohort", "candidate_cohort", "target_spec",
         "evaluation_criteria", "criteria", "request", "config", "manifest",
@@ -439,12 +449,12 @@ def _relevance_score(rec: dict[str, Any], profile: dict[str, Any]) -> tuple[int,
     score = 0
     ext = rec.get("ext", "")
     kind = (rec.get("kind") or "").lower()
-    media = (rec.get("media_type") or "").lower()
+    format_name = _material_format(rec.get("media_type"))
     if kind == python_transform.ARTIFACT_KIND:
         score += 40
-    if profile["expects_json"] and (ext in _JSON_EXTS or "json" in media):
+    if profile["expects_json"] and (ext in _JSON_EXTS or format_name == "json"):
         score += 50
-    if profile["expects_structure"] and (ext in _STRUCTURE_EXTS or "mmcif" in media or "pdb" in media):
+    if profile["expects_structure"] and (ext in _STRUCTURE_EXTS or format_name == "structure"):
         score += 50
     if profile["expects_sequence"] and (ext in _SEQUENCE_EXTS or ext == ".txt"):
         score += 40
@@ -472,14 +482,14 @@ def _method_accepts_material(method_card: dict[str, Any], rec: dict[str, Any]) -
     mechanism = str(method_info.get("mechanism") or "").lower()
     role_text = f"{first_role} {accepts} {objective} {mechanism}"
     ext = rec.get("ext", "")
-    media = (rec.get("media_type") or "").lower()
-    if ext in _STRUCTURE_EXTS or "mmcif" in media or "pdb" in media:
+    format_name = _material_format(rec.get("media_type"))
+    if ext in _STRUCTURE_EXTS or format_name == "structure":
         return any(tok in role_text for tok in ("mmcif", ".cif", "pdb", "structure", "coordinate"))
     if ext in _SEQUENCE_EXTS:
         return any(tok in role_text for tok in ("fasta", "sequence", "a3m"))
     if ext == ".txt":
         return any(tok in role_text for tok in ("fasta", "sequence", "text", "plain"))
-    if ext in _JSON_EXTS or "json" in media:
+    if ext in _JSON_EXTS or format_name == "json":
         return "json" in role_text or "target_spec" in role_text or "spec" in role_text or "request" in role_text
     return False
 

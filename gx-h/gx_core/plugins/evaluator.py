@@ -7,7 +7,7 @@ from pathlib import Path
 import sqlite3
 import subprocess
 
-from ..artifacts import ArtifactService
+from ..artifacts import ArtifactService, document_origin
 from ..domain import ids
 from ..errors import ArtifactNotFound, SchemaInvalid
 
@@ -52,7 +52,8 @@ def evaluate_scores(conn: sqlite3.Connection, *, run_id: str, attempt_id: str, p
     }
     namespace = f"{run_id}/evaluations/{ids.sha256_of_obj(attempt_id)}"
     location = dict(namespace=namespace, media_type="application/json", run_id=run_id,
-                    path_id=row["path_id"], job_id=row["job_id"], task_id=row["task_id"])
+                    path_id=row["path_id"], job_id=row["job_id"], task_id=row["task_id"],
+                    evidence_origin=document_origin([observations_ref], activity_id=attempt_id))
     stored = conn.execute("SELECT artifact_ref FROM artifacts WHERE namespace=? AND rel_path='plugin-lock.json'",
                           (namespace,)).fetchone()
     if stored:

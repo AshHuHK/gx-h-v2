@@ -9,7 +9,7 @@ import json
 import re
 
 from .. import contracts
-from ..artifacts.service import ArtifactService
+from ..artifacts.service import ArtifactService, document_origin
 from ..domain import clock, ids
 from ..errors import IdempotencyConflict, SchemaInvalid, ScopeDenied, StaleRevision
 from ..persistence import store
@@ -94,14 +94,17 @@ def evidence_grade(conn, task, claim):
         from . import research_report_facts
         return research_report_facts.completed_delivery(conn, task, check, refs=claim["evidence_refs"])
     if label == "body_method_checked":
-        from .research_closeout import read_authority_sql
         cited_reports = claim["evidence_refs"] if task["scope"] == "run" and harness_policy.current(conn, rid) else []
-        row = conn.execute(f"""SELECT s.blob_sha256,r.segment_id,r.text_sha256,seg.label,s.source_id,t.scope AS reader_scope
+        row = conn.execute("""SELECT s.blob_sha256,r.segment_id,r.text_sha256,seg.label,s.source_id,t.scope AS reader_scope
             FROM source_reads r JOIN sources s USING(source_id)
             JOIN source_segments seg ON seg.source_id=s.source_id AND seg.segment_id=r.segment_id
               AND seg.text_sha256=r.text_sha256 AND seg.kind='body'
             JOIN v6_decision_tasks t ON t.task_id=r.task_id AND t.run_id=s.namespace
-            WHERE {read_authority_sql('s.blob_artifact_ref')} AND r.receipt_id=? AND s.namespace=? AND s.blob_artifact_ref=? AND s.text_coverage='FULL_TEXT'
+            WHERE (t.scope=? OR EXISTS (SELECT 1 FROM v62_module_reports mr
+            JOIN v62_modules m USING(run_id,module_instance_id)
+            WHERE mr.run_id=t.run_id AND m.scope=t.scope AND mr.report_ref IN (SELECT value FROM json_each(?))
+              AND json_extract(mr.receipt_json,'$.author.kind')='MODULE'
+              AND EXISTS (SELECT 1 FROM json_each(mr.receipt_json,'$.source_refs') refs WHERE refs.value=s.blob_artifact_ref))) AND r.receipt_id=? AND s.namespace=? AND s.blob_artifact_ref=? AND s.text_coverage='FULL_TEXT'
               AND s.status='PARSED'""",
                            (task["scope"], json.dumps(cited_reports), check["receipt_id"], rid, ref)).fetchone()
         from .v62_sources import EvidenceQuery
@@ -448,7 +451,8 @@ def stage(conn, run_id, task_id, lease_id, context_ref, payload, *, allowed_refs
     # The artifact is inert until an authenticated staging event references it.
     artifact = ArtifactService(conn).publish_bytes(namespace=f'{run_id}/claims', rel_path=f'{digest}.json',
                   data=ids.canonical_json(draft), media_type='application/json', kind=DRAFT_KIND,
-                  run_id=run_id, task_id=task_id, actor=thread_id, origin='HOST_PUT')
+                  run_id=run_id, task_id=task_id, actor=thread_id, origin='HOST_PUT',
+                  evidence_origin=document_origin(s['artifact_ref'] for s in sources))
     with store.transaction(conn, transaction_owner='v6.claims', operation='stage', run_id=run_id):
         idem = store.begin_idempotent(conn, key, 'v6.stage_claim', request)
         if idem.replay:

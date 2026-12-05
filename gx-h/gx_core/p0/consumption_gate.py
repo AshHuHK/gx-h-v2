@@ -18,8 +18,11 @@ Key invariants:
 """
 from __future__ import annotations
 
+import errno
 import hashlib
 import json
+import os
+import shutil
 import sqlite3
 from collections import ChainMap
 from typing import Any, Mapping, Sequence
@@ -812,8 +815,10 @@ def _query_eligibility_rows(
             for mid, ssha, csha in sorted(keys):
                 all_for_key = conn.execute(
                     f"""
-                    SELECT * FROM p0_consumption_eligibility_log
+                    SELECT l.* FROM p0_consumption_eligibility_log AS l
                     WHERE run_id=? AND downstream_purpose=? AND member_id=? AND structure_sha256=? AND criteria_sha256=?
+                    AND NOT EXISTS (SELECT 1 FROM artifacts a WHERE a.artifact_ref=l.artifact_ref
+                                    AND a.put_by='gx_consumption_gate')
                     {ev_clause}
                     ORDER BY settlement_event_id ASC, log_id ASC
                     """,
@@ -1012,7 +1017,7 @@ def check_artifact_consumable(
         return {"eligible": True, "purpose": purpose, "checked": False}
 
     art = conn.execute(
-        "SELECT artifact_ref, sha256, kind, job_id, rel_path, origin FROM artifacts WHERE artifact_ref=? AND run_id=?",
+        "SELECT artifact_ref, sha256, kind, job_id, rel_path, origin, put_by, provenance_json FROM artifacts WHERE artifact_ref=? AND run_id=?",
         (artifact_ref, run_id),
     ).fetchone()
     if art is None:
@@ -1026,6 +1031,11 @@ def check_artifact_consumable(
         art_kind in ("mmcif_structure", "pdb_structure", "predicted_structure", "refolded_complex", "designed_structure")
         or rel_path.endswith((".cif", ".mmcif", ".pdb"))
     )
+
+    slice_parent = None
+    if art["put_by"] == "gx_consumption_gate":
+        slice_parent = json.loads(art["provenance_json"]).get("parent_cohort_artifact_ref")
+        _require_current_slice(conn, run_id, artifact_ref, through_event)
 
     rows = _query_eligibility_rows(
         conn,
@@ -1197,6 +1207,7 @@ def check_artifact_consumable(
                 for r in eligible_members
                 if r.get("reason") == "verified_sequence_cohort_eligible"
                 and (r.get("artifact_ref") == artifact_ref or r.get("cohort_artifact_ref") == artifact_ref
+                     or (slice_parent and r.get("cohort_artifact_ref") == slice_parent)
                      or (not r.get("cohort_artifact_ref") and
                          str(r.get("output_name") or "").lower().endswith("candidate-cohort.json")))
             }
@@ -1260,7 +1271,7 @@ def check_artifact_consumable(
                     "kept_pairs": sorted(kept_pairs),
                     "excluded": sorted((e["member_id"], e["structure_sha256"], e["eligibility_status"]) for e in all_excluded),
                 })
-                return {
+                decision = {
                     "eligible": True,
                     "purpose": purpose,
                     "checked": True,
@@ -1272,6 +1283,7 @@ def check_artifact_consumable(
                     "eligible_member_pairs": [[m, s] for m, s in kept_pairs],
                     "blocked_members": all_excluded,
                 }
+                return _checked_slice(conn, run_id, art, decision, cohort_doc, through_event)
             # Zero cohort candidates survived the verified (member_id, structure_sha256) intersection!
             blocked_members = blocked_members + [
                 {
@@ -1288,7 +1300,7 @@ def check_artifact_consumable(
                 (r["member_id"], r["structure_sha256"], r["eligibility_status"], r.get("receipt_sha256"))
                 for r in sorted(rows, key=lambda x: (x["member_id"], x["structure_sha256"]))
             ])
-            return {
+            decision = {
                 "eligible": True,
                 "purpose": purpose,
                 "checked": True,
@@ -1300,6 +1312,7 @@ def check_artifact_consumable(
                 "eligible_member_pairs": [[r["member_id"], r["structure_sha256"]] for r in eligible_members],
                 "blocked_members": blocked_entries,
             }
+            return _checked_slice(conn, run_id, art, decision, cohort_doc, through_event)
 
         first = next((r for r in blocked_members if r["eligibility_status"] == "INELIGIBLE_CONTRADICTED"), blocked_members[0])
         all_confirmed_refuted = all(r["eligibility_status"] in REFUTATION_STATUSES for r in blocked_members)
@@ -1401,32 +1414,59 @@ def check_artifact_consumable(
     }
 
 
-def materialize_filtered_cohort_if_needed(
-    conn: sqlite3.Connection,
-    run_id: str,
-    artifact_ref: str,
-    gate_result: Mapping[str, Any],
-    *,
-    purpose: str | None = None,
-) -> str:
-    """For a mixed cohort (`A` blocked + `B` eligible), physically materialize an immutable filtered
-    cohort JSON containing ONLY eligible members (`B`) and full parent SHA + filter mask provenance.
-    """
-    if not gate_result.get("mixed_cohort_requires_slicing"):
-        return artifact_ref
-    eff_purpose = str(purpose or gate_result.get("purpose") or PURPOSE_GENERAL)
-    if eff_purpose in (PURPOSE_AUDIT_READONLY, PURPOSE_DIAGNOSTIC):
-        return artifact_ref
+def _require_current_slice(conn, run_id, ref, cursor=None):
+    """A cached instance follows the same sources as the first publication, including subsequent withdrawals."""
+    from . import v62_sources, v621_policy
+    query = v62_sources.EvidenceQuery(conn, run_id, v62_sources.head_seq(conn) if cursor is None else cursor,
+                                      v621_policy.pinned(conn, run_id), "LEAD")
+    custody = query.source(ref)
+    if custody.reason_code == "SOURCE_RETRACTED":
+        raise ConsumptionEligibilityBlocked(f"Source withdrawn for filtered cohort {ref}",
+            details={"artifact_ref": ref, "reason": custody.reason_code, "provenance_basis": custody.provenance_basis})
+    return ref
 
+
+def _slice_locations(assets, run_id, ref, purpose, decision):
+    namespace = f"{run_id}/filtered_views"
+    key = ids.sha256_of_obj([ref, purpose, decision.get("eligibility_snapshot_digest")])
+    return namespace, assets.staging_root() / namespace / ("prepared-" + key)
+
+
+def _published_slice(conn, run_id, artifact_ref, purpose, decision):
+    row = conn.execute("""SELECT a.artifact_ref FROM artifacts a JOIN artifacts parent
+        ON parent.artifact_ref=json_extract(a.provenance_json,'$.parent_cohort_artifact_ref')
+        AND parent.run_id=a.run_id AND parent.sha256=json_extract(a.provenance_json,'$.parent_cohort_sha256')
+        WHERE a.run_id=? AND a.put_by='gx_consumption_gate'
+        AND a.published=1 AND a.namespace=? AND parent.artifact_ref=?
+        AND json_extract(a.provenance_json,'$.eligibility_snapshot_digest')=?
+        AND json_extract(a.provenance_json,'$.downstream_purpose')=?""",
+        (run_id, f"{run_id}/filtered_views", artifact_ref, decision.get("eligibility_snapshot_digest"), purpose)).fetchone()
+    return row[0] if row else None
+
+
+def _checked_slice(conn, run_id, art, decision, document, through_event):
+    """Seal a reopenable preflight in private staging. The gate reply remains a plain dictionary."""
     from ..artifacts import ArtifactService
-    assets = ArtifactService(conn)
-    meta = assets.describe(artifact_ref)
-    parent_sha = meta["sha256"]
-    raw_bytes = assets.read_bytes(artifact_ref, expected_sha256=parent_sha)
-    doc = json.loads(raw_bytes.decode("utf-8"))
-    if not isinstance(doc, dict) or not isinstance(doc.get("candidates"), list):
-        return artifact_ref
+    from ..persistence import store
+    if (decision["mixed_cohort_requires_slicing"] and through_event is None and not conn.in_transaction and
+            isinstance(conn, store.WritableConnection) and not conn.execute("PRAGMA query_only").fetchone()[0]):
+        assets = ArtifactService(conn)
+        ref, purpose = art["artifact_ref"], decision["purpose"]
+        _, folder = _slice_locations(assets, run_id, ref, purpose, decision)
+        if _published_slice(conn, run_id, ref, purpose, decision):
+            if folder.is_dir():
+                shutil.rmtree(folder, ignore_errors=True)
+        elif not folder.is_dir():
+            _prepare_slice(conn, assets, run_id, ref, decision, purpose, art, document, folder)
+    return decision
 
+
+def _prepare_slice(conn, assets, run_id, artifact_ref, gate_result, eff_purpose, meta, doc, folder):
+    from ..artifacts.service import sync_directory_chain
+    from ..jobs.runner import write_json_atomic
+    if not isinstance(doc, dict) or not isinstance(doc.get("candidates"), list):
+        return False
+    parent_sha = meta["sha256"]
     eligible_ids = set(str(m) for m in (gate_result.get("eligible_members") or ()))
     raw_pairs = gate_result.get("eligible_member_pairs")
     if isinstance(raw_pairs, (list, tuple)) and raw_pairs:
@@ -1529,104 +1569,116 @@ def materialize_filtered_cohort_if_needed(
         },
     }
     payload_bytes = ids.canonical_json(sliced).encode("utf-8")
-    slice_key = hashlib.sha256(
-        f"{parent_sha}|{eff_purpose}|{snap_digest}".encode("utf-8")
-    ).hexdigest()[:16]
-    rel_path = f"cohort-slice-{slice_key}.json"
-    ns = f"{run_id}/filtered_views"
+    digest = hashlib.sha256(payload_bytes).hexdigest()
+    members = []
+    source_members = []
+    for candidate, sha in zip(kept, kept_shas):
+        mid = str(candidate.get("member_id") or candidate.get("candidate_id") or "")
+        member_sha = sha or _candidate_effective_structure_sha(candidate) or ("" if is_structural_cohort else digest)
+        structure = candidate.get("structure") or {}
+        # A SHA pins an already identified member. It never selects an independent source.
+        ref = structure.get("artifact_ref") if isinstance(structure, dict) else None
+        basis = conn.execute("""SELECT a.artifact_ref FROM artifacts a WHERE a.run_id=? AND a.sha256=?
+            AND a.artifact_ref<>? AND (a.artifact_ref=? OR (? IS NULL AND EXISTS (
+                SELECT 1 FROM p0_consumption_eligibility_log l WHERE l.run_id=a.run_id
+                AND l.cohort_artifact_ref=? AND l.member_id=? AND l.structure_sha256=a.sha256
+                AND l.artifact_ref=a.artifact_ref AND l.downstream_purpose=?)))""",
+            (run_id, member_sha, artifact_ref, ref, ref, artifact_ref, mid, eff_purpose)).fetchall()
+        if len(basis) == 1:
+            source_members.append(basis[0][0])
+        lineage = candidate.get("evaluation_lineage") or {}
+        criteria = str(lineage.get("evaluation_criteria_sha256") or candidate.get("criteria_sha256") or doc.get("evaluation_criteria_sha256") or "")
+        members.append((mid, member_sha, criteria))
+    prepared = assets.stage_bytes(namespace=f"{run_id}/filtered_views", rel_path=f"cohort-slice-{digest}.json",
+        kind="gx_candidate_cohort", run_id=run_id, media_type="application/json", data=payload_bytes,
+        expected_sha256=digest, actor="gx_consumption_gate")
+    try:
+        # The same verified stage can be adopted by another connection/process after a replay or rollback.
+        write_json_atomic(str(prepared.staging_dir / "plan.json"), {
+            "sha256": digest, "bytes": prepared.bytes, "members": members, "job": meta["job_id"],
+            "member_artifact_refs": sorted(set(source_members)), "parent_sha": parent_sha})
+        sync_directory_chain(prepared.staging_dir, prepared.staging_dir)
+        try:
+            prepared.staging_dir.rename(folder)
+        except OSError as exc:
+            if exc.errno not in (errno.EEXIST, errno.ENOTEMPTY):
+                raise
+        sync_directory_chain(folder.parent, assets.staging_root())
+    finally:
+        assets.cleanup_prepared([prepared])
+    return True
 
-    existing = conn.execute(
-        "SELECT artifact_ref, sha256 FROM artifacts WHERE run_id=? AND namespace=? AND rel_path=? AND published=1 LIMIT 1",
-        (run_id, ns, rel_path),
-    ).fetchone()
-    if existing and existing["sha256"] == hashlib.sha256(payload_bytes).hexdigest():
-        return str(existing["artifact_ref"])
 
-    if conn.in_transaction:
-        prep = assets.stage_bytes(
-            namespace=ns,
-            rel_path=rel_path,
-            kind="gx_candidate_cohort",
-            data=payload_bytes,
-            media_type="application/json",
-            provenance={
-                "parent_cohort_artifact_ref": artifact_ref,
-                "parent_cohort_sha256": parent_sha,
-                "downstream_purpose": eff_purpose,
-                "eligibility_snapshot_digest": snap_digest,
-            },
-            run_id=run_id,
-            actor="gx_consumption_gate",
-            origin="BACKEND",
-        )
-        art_obj = assets.install_prepared(prep)
-        sliced_ref = art_obj.artifact_ref
-        for cand, k_sha in zip(kept, kept_shas):
-            mid = str(cand.get("member_id") or cand.get("candidate_id") or "")
-            c_sha = k_sha or _candidate_effective_structure_sha(cand) or ("" if is_structural_cohort else art_obj.sha256)
-            c_lin = cand.get("evaluation_lineage") if isinstance(cand.get("evaluation_lineage"), Mapping) else {}
-            c_crit = str(c_lin.get("evaluation_criteria_sha256") or cand.get("criteria_sha256") or doc.get("evaluation_criteria_sha256") or "")
-            conn.execute(
-                """
-                INSERT INTO p0_consumption_eligibility_log(
-                    run_id, member_id, structure_sha256, criteria_sha256, downstream_purpose,
-                    job_id, artifact_ref, output_name, cohort_artifact_ref,
-                    eligibility_status, reason, missing_dimensions_json, verified_dimensions_json,
-                    receipt_artifact_ref, receipt_sha256, settlement_event_id, recorded_at
-                ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
-                """,
-                (
-                    run_id, mid, c_sha, c_crit, eff_purpose,
-                    str(meta.get("job_id") or "filtered_slice"), sliced_ref, rel_path, sliced_ref,
-                    "ELIGIBLE", f"filtered_eligible_view_from:{artifact_ref}", "[]", "[]",
-                    None, snap_digest, 0, clock.now_iso(),
-                ),
-            )
-        return sliced_ref
+def materialize_filtered_cohort_if_needed(conn, run_id, artifact_ref, gate_result, *, purpose=None):
+    """Adopt the preflight without rereading or rewriting a cohort while holding SQLite's writer."""
+    from ..artifacts import ArtifactService, PreparedPublication
+    from ..persistence import store
+    purpose = str(purpose or gate_result.get("purpose") or PURPOSE_GENERAL)
+    if not gate_result.get("mixed_cohort_requires_slicing") or purpose in (PURPOSE_AUDIT_READONLY, PURPOSE_DIAGNOSTIC):
+        return artifact_ref
+    assets = ArtifactService(conn)
+    namespace, folder = _slice_locations(assets, run_id, artifact_ref, purpose, gate_result)
+    if not folder.is_dir():
+        existing = _published_slice(conn, run_id, artifact_ref, purpose, gate_result)
+        if existing:
+            return _require_current_slice(conn, run_id, existing)
+        # Rebuild an evicted/unprepared legacy reply from current, verified member receipts.
+        # Only the host's decision may populate staging, including after a process restart.
+        gate_result = check_artifact_consumable(conn, run_id, artifact_ref, consumer_capability="",
+            consumption_path="direct_artifact_ref", explicit_purpose=purpose)
+        if not gate_result.get("mixed_cohort_requires_slicing"):
+            return artifact_ref
+        namespace, folder = _slice_locations(assets, run_id, artifact_ref, purpose, gate_result)
+        if not folder.is_dir():
+            existing = _published_slice(conn, run_id, artifact_ref, purpose, gate_result)
+            if existing:
+                return _require_current_slice(conn, run_id, existing)
+            meta = assets.describe(artifact_ref)
+            if not _prepare_slice(conn, assets, run_id, artifact_ref, gate_result, purpose, meta,
+                                  assets.read_json(artifact_ref), folder):
+                return artifact_ref
+    with store.transaction(conn, transaction_owner="ConsumptionGate", operation="publish_slice", run_id=run_id):
+        existing = _published_slice(conn, run_id, artifact_ref, purpose, gate_result)
+        if existing:
+            return _require_current_slice(conn, run_id, existing)
+        plan = json.loads((folder / "plan.json").read_text(encoding="utf-8"))
+        digest = plan["sha256"]
+        rel_path = f"cohort-slice-{digest}.json"
+        scratch = assets.staging_dir(namespace)
+        try:
+            # A hard link is metadata-only. Keep the sealed stage for a concurrent adopter or rollback.
+            local = scratch / rel_path
+            os.link(folder / rel_path, local)
+            prepared = PreparedPublication(namespace=namespace, rel_path=rel_path, kind="gx_candidate_cohort",
+                staged_path=local, staging_dir=scratch, target=assets.resolve_path(namespace, rel_path),
+                sha256=digest, bytes=plan["bytes"], media_type="application/json", run_id=run_id,
+                actor="gx_consumption_gate", origin="BACKEND",
+                provenance={"parent_cohort_artifact_ref": artifact_ref, "parent_cohort_sha256": plan["parent_sha"],
+                            "downstream_purpose": purpose, "eligibility_snapshot_digest": gate_result["eligibility_snapshot_digest"]},
+                evidence_origin={"kind": "DERIVED_SAME_SOURCE", "parents": [artifact_ref],
+                                 "member_artifact_refs": plan["member_artifact_refs"]})
+            # A raw outer transaction has no end callback. Its immutable inode is reusable,
+            # and a rollback removes the artifact, custody event and membership rows together.
+            managed = store.manages_transaction(conn)
+            artifact = assets.install_prepared(prepared, cleanup_on_rollback=managed)
+        finally:
+            shutil.rmtree(scratch, ignore_errors=True)
+        _require_current_slice(conn, run_id, artifact.artifact_ref)
+        if managed:
+            store.on_transaction_end(conn, on_commit=lambda: shutil.rmtree(folder, ignore_errors=True))
+        if not artifact.reused:
+            ensure_tables(conn)
+            seq = conn.execute("SELECT max(event_id) FROM events WHERE run_id=?", (run_id,)).fetchone()[0]
+            conn.executemany("""INSERT INTO p0_consumption_eligibility_log(
+                run_id, member_id, structure_sha256, criteria_sha256, downstream_purpose,
+                job_id, artifact_ref, output_name, cohort_artifact_ref, eligibility_status, reason,
+                missing_dimensions_json, verified_dimensions_json, receipt_artifact_ref, receipt_sha256,
+                settlement_event_id, recorded_at) VALUES(?,?,?,?,?,?,?,?,?,'ELIGIBLE',?,'[]','[]',NULL,?,?,?)""",
+                [(run_id, mid, sha, criteria, purpose, plan["job"] or "filtered_slice", artifact.artifact_ref,
+                  artifact.rel_path, artifact.artifact_ref, f"filtered_eligible_view_from:{artifact_ref}",
+                  gate_result["eligibility_snapshot_digest"], seq, clock.now_iso()) for mid, sha, criteria in plan["members"]])
+    return artifact.artifact_ref
 
-    art_obj = assets.publish_bytes(
-        namespace=ns,
-        rel_path=rel_path,
-        kind="gx_candidate_cohort",
-        data=payload_bytes,
-        media_type="application/json",
-        provenance={
-            "parent_cohort_artifact_ref": artifact_ref,
-            "parent_cohort_sha256": parent_sha,
-            "downstream_purpose": eff_purpose,
-            "eligibility_snapshot_digest": snap_digest,
-        },
-        run_id=run_id,
-        actor="gx_consumption_gate",
-        origin="BACKEND",
-    )
-    from ..persistence import store as _store
-    with _store.transaction(conn, transaction_owner="ConsumptionGate", operation="record_slice_elig", run_id=run_id) as tx:
-        ensure_tables(tx)
-        ev_row = tx.execute("SELECT COALESCE(MAX(event_id), 0) FROM events WHERE run_id=?", (run_id,)).fetchone()
-        ev_id = int(ev_row[0]) if ev_row else 0
-        for cand, k_sha in zip(kept, kept_shas):
-            mid = str(cand.get("member_id") or cand.get("candidate_id") or "")
-            c_sha = k_sha or _candidate_effective_structure_sha(cand) or ("" if is_structural_cohort else art_obj.sha256)
-            c_lin = cand.get("evaluation_lineage") if isinstance(cand.get("evaluation_lineage"), Mapping) else {}
-            c_crit = str(c_lin.get("evaluation_criteria_sha256") or cand.get("criteria_sha256") or doc.get("evaluation_criteria_sha256") or "")
-            tx.execute(
-                """
-                INSERT INTO p0_consumption_eligibility_log(
-                    run_id, member_id, structure_sha256, criteria_sha256, downstream_purpose,
-                    job_id, artifact_ref, output_name, cohort_artifact_ref,
-                    eligibility_status, reason, missing_dimensions_json, verified_dimensions_json,
-                    receipt_artifact_ref, receipt_sha256, settlement_event_id, recorded_at
-                ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
-                """,
-                (
-                    run_id, mid, c_sha, c_crit, eff_purpose,
-                    str(meta.get("job_id") or "filtered_slice"), art_obj.artifact_ref, rel_path, art_obj.artifact_ref,
-                    "ELIGIBLE", f"filtered_eligible_view_from:{artifact_ref}", "[]", "[]",
-                    None, snap_digest, ev_id, clock.now_iso(),
-                ),
-            )
-    return art_obj.artifact_ref
 
 
 def check_cache_reuse_consumable(

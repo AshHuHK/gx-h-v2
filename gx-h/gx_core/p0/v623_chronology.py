@@ -400,11 +400,16 @@ def availability(conn, reg, through, *, bindings=None):
         pub = pubs.get(ref)
         if (pub is None or mats.key(ref) not in selected or pub["kind"] in ("test_fixture", "synthetic_observation")
                 or pub["source_role"] in ("fixture", "test_fixture", "synthetic_fixture")
-                or not (pub["media_type"] in ("application/json", "text/json") or pub["rel_path"].lower().endswith(".json"))):
+                or not _observation_json(pub)):
             continue
         if external_measurement(conn, ref, pred)[0] is not None:
             found(ref, pub["event_id"])
     return records
+
+
+def _observation_json(pub):
+    media = parsed_content_type(pub["media_type"]).get_content_type()
+    return media in ("application/json", "text/json") or media.endswith("+json") or pub["rel_path"].lower().endswith(".json")
 
 
 def _external_availability(conn, pred, pubs, records, acquisitions, intrinsic, bindings):
@@ -415,8 +420,7 @@ def _external_availability(conn, pred, pubs, records, acquisitions, intrinsic, b
         if not pub or pub["kind"] in ("test_fixture", "synthetic_observation") or pub["source_role"] in (
                 "fixture", "test_fixture", "synthetic_fixture"):
             return False
-        media = parsed_content_type(pub["media_type"]).get_content_type()
-        return media in ("application/json", "text/json") or media.endswith("+json") or pub["rel_path"].lower().endswith(".json")
+        return _observation_json(pub)
 
     selected_origins = defaultdict(dict)
     for ref in intrinsic:

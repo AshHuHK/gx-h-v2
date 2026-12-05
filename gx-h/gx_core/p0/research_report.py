@@ -194,11 +194,8 @@ def _reference_sections(query, originals, facts):
     references, links = [], []
     for ref in sorted(originals):
         use = query.assess(ref, "ENDORSE_QUALITATIVE")
-        receipt_rows = use.provenance_basis.get("receipts")
-        if receipt_rows is None:
-            # A withdrawn reference may still have been delivered for diagnosis.
-            receipt_rows = evidence_delivery.recipient_receipts(query.conn, query.scope_id, query.as_of_seq,
-                                                                query.recipient_seat, ref)
+        receipt_rows = evidence_delivery.recipient_receipts(query.conn, query.scope_id, query.as_of_seq,
+            query.recipient_seat, ref, metadata=use.provenance_basis.get("receipts"))
         passages = evidence_delivery.source_passages(query.conn, receipt_rows)
         for passage in passages:
             references.append(Reference(source_ref=ref, source_sha256=passage["source_sha256"],
@@ -376,6 +373,10 @@ def _build_view(conn, rid, directory, invocation, close, query):
 
 def export(conn, rid, directory, invocation, *, as_of_seq=None):
     from ..domain import ids
+    import fcntl
+    import os
+    from pathlib import Path
+    from tempfile import TemporaryDirectory
     from ..native_release import write_native_bytes
     from . import v621_policy
     from .v62_sources import EvidenceQuery, evidence_read, head_seq, source_endorsement
@@ -404,7 +405,8 @@ def export(conn, rid, directory, invocation, *, as_of_seq=None):
             (rid, close["closed_event"], final["decision_ref"]))]
     document = view.document()
     # Every historical document remains sealed. A rebuilt view gets its own reproducible path.
-    files = {"REPORT.md": page(view), "DECISION.md": complete_decision(view.record),
+    regions = {}
+    files = {"REPORT.md": page(view, regions=regions), "DECISION.md": complete_decision(view.record),
              "result.json": json.dumps(document, indent=2, ensure_ascii=False, allow_nan=False)+"\n"}
     readers = []
     for clause in translations:
@@ -426,22 +428,47 @@ def export(conn, rid, directory, invocation, *, as_of_seq=None):
         return any((folder/name).is_file() and (folder/name).read_bytes() != text.encode()
                    for name, text in files.items())
 
-    if review_requested or differs(out):
-        from itertools import count
-        reviews = out/"source-review"
-        version = ids.sha256_of_obj(document)
-        out = reviews/version
-        for revision in count(2):
-            if not differs(out):
-                break
-            out = reviews/f"{version}.{revision}"
+    # Serialize destination selection and immutable publication for this Run. The
+    # report may be exported from multiple processes, including read-only replays.
     out.mkdir(parents=True, exist_ok=True)
+    run_fd = os.open(out, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        fcntl.flock(run_fd, fcntl.LOCK_EX)
+        if review_requested or differs(out):
+            from itertools import count
+            reviews = out / "source-review"
+            version = ids.sha256_of_obj(document)
+            out = reviews / version
+            for revision in count(2):
+                if not differs(out):
+                    break
+                out = reviews / f"{version}.{revision}"
+        out.mkdir(parents=True, exist_ok=True)
+        with TemporaryDirectory(prefix=".gx-report-", dir=out) as temporary:
+            staged = Path(temporary)
+            for name, data in files.items():
+                write_native_bytes(staged / name, data.encode("utf-8"))
+            verify_export(view, staged / "result.json", staged / "REPORT.md", regions=regions, files=files)
+            # Existing files here have identical bytes. On an interrupted publish,
+            # roll back only the new directory entries installed by this attempt.
+            installed = []
+            try:
+                for name in files:
+                    target = out / name
+                    if not target.exists():
+                        os.replace(staged / name, target)
+                        installed.append(target)
+                destination_fd = os.open(out, os.O_RDONLY | os.O_DIRECTORY)
+                try:
+                    os.fsync(destination_fd)
+                finally:
+                    os.close(destination_fd)
+            except OSError:
+                for target in installed:
+                    target.unlink()
+                raise
+    finally:
+        os.close(run_fd)
     for reader in readers:
         reader["file"] = str(out/reader["file"])
-    for name, data in files.items():
-        target = out/name
-        encoded = data.encode()
-        if not target.is_file() or target.read_bytes() != encoded:
-            write_native_bytes(target, encoded)
-    verify_export(view, out/"result.json", out/"REPORT.md")
     return {**({"readers": readers} if readers else {}), "report":str(out/"REPORT.md"), "decision":str(out/"DECISION.md"), "result":str(out/"result.json"), "invocation":invocation}

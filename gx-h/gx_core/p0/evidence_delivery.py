@@ -43,7 +43,7 @@ def read_advisory(conn, run_id, recipient, artifact_ref):
 
 
 def _record(conn, run, ref, sha, reader, recipient, task_id, turn, call, kind, parser, locator,
-            *, via=None, text=None):
+            *, via=None, text=None, stage="TOOL_RESULT_PRODUCED"):
     task = conn.execute("SELECT scope,goal_version FROM v6_decision_tasks WHERE run_id=? AND task_id=?",
                         (run, task_id)).fetchone()
     if not task:
@@ -58,16 +58,19 @@ def _record(conn, run, ref, sha, reader, recipient, task_id, turn, call, kind, p
                 sha256=sha, delivery_kind=kind, parser_version=parser, range_spec=locator)
     if via:
         fact["via"] = via
-    if text is not None:
+    if kind == "SUMMARY":
         fact["text"] = text
     # Recovery and repeated host notifications carry the same delivery identity.
     key = ids.sha256_of_obj(fact)
+    if text is not None:
+        fact["text"] = text
     exists = conn.execute("""SELECT 1 FROM events WHERE subject_kind=? AND subject_id=? AND run_id=?
         AND kind=? AND actor=? AND json_extract(payload_json,'$.receipt_key')=? LIMIT 1""",
         (SUBJECT, ref, run, EVENT, recipient, key)).fetchone()
     if not exists:
         store.append_event(conn, run_id=run, kind=EVENT, subject_kind=SUBJECT, subject_id=ref,
-                           actor=recipient, payload={**fact, "receipt_key": key}, evidence_level="EXECUTION_OBSERVED")
+                           actor=recipient, payload={**fact, "receipt_key": key, "observed_stage": stage,
+                                                    "model_input_status": "UNOBSERVED"}, evidence_level="EXECUTION_OBSERVED")
 
 
 def _source_view(parser, extractor):
@@ -96,7 +99,8 @@ def record_artifact_read(conn, root, ref, sha, thread, turn, call, body, *, view
                        text_sha256=_digest(body["content"]))
         kind = "RAW_SPAN"
     parser = body["schema"] if page_range is not None else "gx.artifact.json/1" if view == "json" else BYTE_VIEW
-    _record(conn, root["run_id"], ref, sha, thread, thread, root["task_id"], turn, call, kind, parser, locator)
+    _record(conn, root["run_id"], ref, sha, thread, thread, root["task_id"], turn, call, kind, parser, locator,
+            text=body["content"] if kind == "RAW_SPAN" and thread != root["thread_id"] else None)
 
 
 def _segment(conn, receipt):
@@ -124,7 +128,17 @@ def _receipt_text(conn, receipt):
             length = loc["end"] - loc["start"]
             page = assets.get(receipt["artifact_ref"], offset=loc["start"], limit=length, max_bytes=length)
             text = page["content"]
-            if isinstance(text, str) and _digest(text) == loc["text_sha256"]:
+            if not isinstance(text, str):
+                return
+            if "text_sha256" in loc:
+                if _digest(text) == loc["text_sha256"]:
+                    return text[slice(*loc["characters"])] if "characters" in loc else text
+                return None
+            # Pre-delivery archives stored the returned page in the exact native callback.
+            old = conn.execute("""SELECT json_extract(result_json,'$.content') FROM p0_root_calls
+                WHERE thread_id=? AND turn_id=? AND call_id=?""", (receipt["recipient_id"], receipt["turn_id"],
+                                                                  receipt["call_id"])).fetchone()
+            if old and old[0] == text:
                 return text
 
 
@@ -143,33 +157,36 @@ def _archived_reads(conn, run, cursor, recipient, ref):
     if not boundary:
         return
     seq, version, decision_call = boundary
-    for row in conn.execute("""SELECT t.scope,t.task_id,c.thread_id,c.call_id,c.turn_id,c.result_json,
-        json_extract(n.request_json,'$.tool') AS tool,a.sha256 FROM artifacts a
-        JOIN v6_decision_tasks t ON t.run_id=a.run_id AND t.goal_version=?
+    for row in conn.execute("""SELECT t.scope,t.task_id,c.thread_id,c.call_id,c.turn_id,
+        json_extract(n.request_json,'$.tool') AS tool,a.sha256,
+        json_extract(c.result_json,'$.source_sha256') AS source_sha,
+        json_extract(c.result_json,'$.parser') AS parser,json_extract(c.result_json,'$.parsing.extractor') AS extractor,
+        json_extract(c.result_json,'$.receipt_id') AS receipt_id,json_extract(c.result_json,'$.principal') AS principal,
+        json_extract(c.result_json,'$.source_id') AS source_id,json_extract(c.result_json,'$.segment_id') AS segment_id,
+        json_extract(c.result_json,'$.text_sha256') AS text_sha,json_extract(c.result_json,'$.metadata.artifact_ref') AS page_ref,
+        json_extract(c.result_json,'$.sha256') AS page_sha,json_type(c.result_json,'$.content') AS page_kind,
+        json_extract(c.result_json,'$.metadata.offset') AS start,json_extract(c.result_json,'$.metadata.returned_bytes') AS length
+        FROM artifacts a JOIN v6_decision_tasks t ON t.run_id=a.run_id AND t.goal_version=?
         JOIN p0_roots p ON p.task_id=t.task_id JOIN p0_root_calls c ON c.thread_id=p.thread_id AND c.rowid<?
         JOIN p0_v6_native_calls n USING(thread_id,turn_id,call_id)
-        WHERE a.run_id=? AND a.artifact_ref=? AND (c.thread_id=? OR ?=CASE WHEN t.scope='run'
+        WHERE a.run_id=? AND a.artifact_ref=? AND (c.thread_id=? OR t.scope=? OR ?=CASE WHEN t.scope='run'
         THEN 'LEAD' ELSE 'ASSISTANT' END) AND ((json_extract(n.request_json,'$.tool')='gx_read_source'
         AND json_extract(c.result_json,'$.source_ref')=a.artifact_ref) OR
         (json_extract(n.request_json,'$.tool')='gx_read_artifact' AND json_extract(n.request_json,'$.arguments.ref')=a.artifact_ref))
-        ORDER BY c.rowid""", (version, decision_call, run,ref,recipient,recipient)):
-        result = json.loads(row["result_json"])
+        ORDER BY c.rowid""", (version, decision_call, run,ref,recipient,recipient,recipient)):
         kind, parser, loc = "DOCUMENT", BYTE_VIEW, {"unit":"document"}
         if row["tool"] == "gx_read_source":
-            if result.get("source_sha256") != row["sha256"]:
+            if row["source_sha"] != row["sha256"]:
                 continue
-            parser = _source_view(result["parser"], (result.get("parsing") or {}).get("extractor"))
-            if result.get("receipt_id"):
-                if result["principal"] != row["thread_id"]:
+            parser = _source_view(row["parser"], row["extractor"])
+            if row["receipt_id"]:
+                if row["principal"] != row["thread_id"]:
                     continue
-                kind, loc = "RAW_SPAN", dict(unit="segment", source_id=result["source_id"], id=result["segment_id"],
-                                             receipt_id=result["receipt_id"], text_sha256=result["text_sha256"])
-        elif isinstance(result,dict) and result.get("sha256") == row["sha256"]:
-            meta = result.get("metadata") or {}
-            if (meta.get("artifact_ref") == ref and isinstance(result.get("content"),str)
-                    and type(meta.get("offset")) is int and type(meta.get("returned_bytes")) is int):
-                kind, loc = "RAW_SPAN", dict(unit="bytes", start=meta["offset"], end=meta["offset"]+meta["returned_bytes"],
-                                             text_sha256=_digest(result["content"]))
+                kind, loc = "RAW_SPAN", dict(unit="segment", source_id=row["source_id"], id=row["segment_id"],
+                                             receipt_id=row["receipt_id"], text_sha256=row["text_sha"])
+        elif row["page_sha"] == row["sha256"] and row["page_ref"] == ref and row["page_kind"] == "text":
+            if type(row["start"]) is int and type(row["length"]) is int:
+                kind, loc = "RAW_SPAN", dict(unit="bytes", start=row["start"], end=row["start"]+row["length"])
         seat = "LEAD" if row["scope"] == "run" else "ASSISTANT"
         yield dict(scope_id=run, decision_scope=row["scope"], goal_version=version, task_id=row["task_id"],
                    reader_id=row["thread_id"],reader_seat=seat,recipient_id=row["thread_id"],recipient_seat=seat,
@@ -177,13 +194,16 @@ def _archived_reads(conn, run, cursor, recipient, ref):
                    artifact_ref=ref, sha256=row["sha256"], delivery_kind=kind, parser_version=parser, range_spec=loc)
 
 
-def recipient_receipts(conn, scope_id, as_of_seq, recipient_seat, artifact_ref):
-    """Exact instance/recipient facts visible at the requested log cursor."""
+def receipt_metadata(conn, scope_id, as_of_seq, recipient_seat, artifact_ref, *, kinds=()):
+    """Instance-level receipt locators and coverage at the cursor. Never load original bytes."""
     facts = []
-    for seq, payload in conn.execute("""SELECT event_id,payload_json FROM events WHERE subject_kind=?
-            AND subject_id=? AND run_id=? AND kind=? AND event_id<=?
-            AND (?=json_extract(payload_json,'$.recipient_seat') OR actor=?) ORDER BY event_id""",
-            (SUBJECT, artifact_ref, scope_id, EVENT, as_of_seq, recipient_seat, recipient_seat)):
+    for seq, payload in conn.execute("""SELECT event_id,json_remove(payload_json,'$.text') FROM events e
+            WHERE subject_kind=? AND subject_id=? AND run_id=? AND kind=? AND event_id<=?
+            AND (?=json_extract(payload_json,'$.recipient_seat') OR actor=? OR
+                (json_extract(payload_json,'$.decision_scope')=? AND EXISTS (SELECT 1 FROM p0_roots p
+                    WHERE p.run_id=e.run_id AND p.task_id=json_extract(e.payload_json,'$.task_id')
+                    AND p.thread_id=e.actor))) ORDER BY event_id""",
+            (SUBJECT, artifact_ref, scope_id, EVENT, as_of_seq, recipient_seat, recipient_seat, recipient_seat)):
         fact = json.loads(payload)
         fact["event_seq"] = seq
         facts.append(fact)
@@ -195,10 +215,56 @@ def recipient_receipts(conn, scope_id, as_of_seq, recipient_seat, artifact_ref):
         facts.extend(fact for fact in _archived_reads(conn, scope_id, as_of_seq, recipient_seat, artifact_ref)
                      if (fact["recipient_id"], fact["turn_id"], fact["call_id"]) not in known)
         facts.sort(key=lambda fact: fact["event_seq"])
+    return [fact for fact in facts if not kinds or fact["delivery_kind"] in kinds]
+
+
+def process_reference_receipts(conn, run, goal_version, cited_refs):
+    """Current Lead's receipt of an original or endpoint, for existing process citations."""
+    from . import v623_exposure
+    from .v62_sources import head_seq
+    cursor = head_seq(conn)
+    refs = list(dict.fromkeys(cited_refs))
+    received = {ref for ref in refs if any(f["goal_version"] == goal_version for f in
+                receipt_metadata(conn, run, cursor, "LEAD", ref))}
+    # Purpose is document-level process attribution. An endpoint or a historical
+    # untimed callback can support it without inventing a RAW_SPAN receipt.
+    pending = json.dumps([ref for ref in refs if ref not in received])
+    if len(received) == len(refs):
+        return received
+    rows = conn.execute("""SELECT DISTINCT json_extract(ep.value,'$.source_ref')
+        FROM events e JOIN v6_decision_tasks t ON t.run_id=e.run_id
+          AND t.task_id=json_extract(e.payload_json,'$.task_id'), json_each(e.payload_json,'$.endpoints') ep
+        WHERE e.run_id=? AND e.kind=? AND e.event_id<=? AND t.scope='run' AND t.goal_version=?
+          AND json_extract(ep.value,'$.source_ref') IN (SELECT value FROM json_each(?))
+          AND EXISTS (SELECT 1 FROM p0_root_deliveries d WHERE d.run_id=e.run_id AND d.thread_id=e.actor
+              AND d.turn_id=json_extract(e.payload_json,'$.turn_id') AND d.method='turn/start' AND d.state='acknowledged')
+        UNION SELECT DISTINCT p.subject_id FROM events p JOIN p0_roots r ON r.run_id=p.run_id
+        JOIN v6_decision_tasks t ON t.run_id=r.run_id AND t.task_id=r.task_id
+        JOIN p0_v6_native_calls n ON n.thread_id=r.thread_id JOIN p0_root_calls c
+          ON c.thread_id=n.thread_id AND c.turn_id=n.turn_id AND c.call_id=n.call_id
+        WHERE p.run_id=? AND p.kind='artifact.published' AND p.subject_kind='artifact' AND p.event_id<=?
+          AND p.subject_id IN (SELECT value FROM json_each(?)) AND json_type(p.payload_json,'$.evidence_origin') IS NULL
+          AND t.scope='run' AND t.goal_version=? AND json_extract(n.request_json,'$.tool')='gx_read_artifact'
+          AND json_extract(n.request_json,'$.arguments.ref')=p.subject_id AND json_type(c.result_json)='object'
+          AND coalesce(json_extract(c.result_json,'$.error'),0)=0
+          AND coalesce(json_extract(c.result_json,'$.decision_refusal'),0)=0""",
+        (run, v623_exposure.EVENT, cursor, goal_version, pending, run, cursor, pending, goal_version))
+    received.update(row[0] for row in rows)
+    return received
+
+
+def recipient_receipts(conn, scope_id, as_of_seq, recipient_seat, artifact_ref, *, metadata=None):
+    """Resolve the text for presentation after checking the indexed instance-level facts."""
+    facts = metadata if metadata is not None else receipt_metadata(conn, scope_id, as_of_seq, recipient_seat, artifact_ref)
     result = []
     for fact in facts:
         try:
-            content = _receipt_text(conn, fact)
+            if fact["delivery_kind"] == "SUMMARY":
+                row = conn.execute("SELECT json_extract(payload_json,'$.text') FROM events WHERE event_id=?",
+                                   (fact["event_seq"],)).fetchone()
+                content = row[0] if row else None
+            else:
+                content = _receipt_text(conn, fact)
         except (GxError, OSError):
             # A cold archive may have the delivery journal without its original blob.
             content = None
@@ -208,6 +274,49 @@ def recipient_receipts(conn, scope_id, as_of_seq, recipient_seat, artifact_ref):
             fact["text"] = content
         result.append(fact)
     return result
+
+
+def _covers(ranges, start, stop):
+    position = start
+    for left, right in sorted(ranges):
+        if left > position:
+            break
+        position = max(position, right)
+        if position >= stop:
+            return True
+    return False
+
+
+def original_inspected(conn, scope, cursor, recipient, ref, segment=None):
+    """Check actual coverage using indexed metadata. Safe while composing a brief or closing."""
+    facts = receipt_metadata(conn, scope, cursor, recipient, ref, kinds=("RAW_SPAN", "DOCUMENT"))
+    if not facts:
+        return False
+    if any(f["range_spec"]["unit"] == "json" for f in facts):
+        return True
+    byte_ranges = []
+    segment_ranges = {}
+    for fact in facts:
+        loc = fact["range_spec"]
+        if loc["unit"] == "bytes" and "characters" not in loc:
+            byte_ranges.append((loc["start"], loc["end"]))
+        elif loc["unit"] == "segment":
+            segment_ranges.setdefault((loc["source_id"], loc["id"], loc["text_sha256"]), []).append(loc)
+    size = conn.execute("SELECT bytes FROM artifacts WHERE run_id=? AND artifact_ref=?", (scope, ref)).fetchone()
+    if size and _covers(byte_ranges, 0, size[0]):
+        return True
+    rows = conn.execute("""SELECT s.source_id,g.segment_id,g.text_sha256,g.char_count,
+        json_extract(s.provenance_json,'$.parsing.segment_bytes."' || g.segment_id || '"') AS original_bytes
+        FROM sources s JOIN source_segments g USING(source_id)
+        WHERE s.namespace=? AND s.blob_artifact_ref=? AND (g.segment_id=?
+        OR (? IS NULL AND (s.text_coverage!='FULL_TEXT' OR g.kind='body')))""", (scope, ref, segment, segment))
+    for sid, seg, digest, chars, bounds in rows:
+        locators = segment_ranges.get((sid, seg, digest), ())
+        if _covers([loc.get("characters", (0, chars)) for loc in locators], 0, chars):
+            return True
+        if bounds and _covers(byte_ranges, *json.loads(bounds)):
+            return True
+    return False
 
 
 def _prose(meta):
@@ -290,11 +399,23 @@ def _byte_passages(rows, original):
         char += len(decoder.decode(raw[prev:pos], final=pos == len(raw)))
         chars[pos] = (char, bool(decoder.getstate()[0]))
         prev = pos
-    ranges = []
-    for row in sorted(rows, key=lambda r: r["range_spec"]["start"]):
+    intervals = []
+    for row in rows:
         start, end = row["range_spec"]["start"], row["range_spec"]["end"]
-        if chars[start][1] or document[chars[start][0]:chars[end][0]] != row["text"]:
+        if chars[start][1]:
             continue
+        if "characters" in row["range_spec"]:
+            a, b = (chars[start][0] + i for i in row["range_spec"]["characters"])
+            offsets = _original_bytes(raw, encoding, (a, b))
+            if a not in offsets or b not in offsets:
+                continue
+            start, end = offsets[a], offsets[b]
+            chars[start], chars[end] = (a, False), (b, False)
+        if document[chars[start][0]:chars[end][0]] != row["text"]:
+            continue
+        intervals.append((start, end, row))
+    ranges = []
+    for start, end, row in sorted(intervals, key=lambda item: item[:2]):
         if ranges and start <= ranges[-1][1]:
             left, right, earlier = ranges[-1]
             ranges[-1] = (left, max(right, end), max((earlier, row), key=lambda r: r["event_seq"]))
@@ -376,79 +497,128 @@ def _mentioned_refs(text):
     return set(re.findall(r"\bgxa_[a-zA-Z0-9_-]+", text))
 
 
-def record_message(conn, root, turn, message_id, reader, text, refs, *, module_report=None):
-    """A received author's message establishes a summary. Only transmitted original spans transfer."""
+def _page_text(conn, fact):
+    # Native child tool results have no p0_root_calls journal; the event keeps that page.
+    row = conn.execute("""SELECT COALESCE(json_extract(e.payload_json,'$.text'),
+            json_extract(c.result_json,'$.content')) FROM events e LEFT JOIN p0_root_calls c
+            ON c.thread_id=? AND c.turn_id=? AND c.call_id=? WHERE e.event_id=?""",
+            (fact["reader_id"], fact["turn_id"], fact["call_id"], fact["event_seq"])).fetchone()
+    return row[0] if row and isinstance(row[0], str) and _digest(row[0]) == fact["range_spec"].get("text_sha256") else None
+
+
+def _read_quotations(conn, meta, reads):
+    """Locate the sender's paragraphs in the received tool result, without reading the blob again."""
+    from . import v62_sources
+    for fact in reads:
+        loc = fact["range_spec"]
+        if fact["delivery_kind"] != "RAW_SPAN" or fact["reader_id"] != fact["recipient_id"]:
+            continue
+        if loc["unit"] == "segment":
+            text = _segment(conn, fact)
+            if text:
+                yield text, loc, fact
+        elif loc["unit"] == "bytes" and _prose(meta) in ("text", "markdown"):
+            text = _page_text(conn, fact)
+            if not text:
+                continue
+            _, blocks = v62_sources._blocks(text.encode("utf-8"), _prose(meta))
+            encoding = artifact_text_encoding(meta["media_type"], meta["rel_path"])
+            # A verified whole page allows exact original byte ranges even for BOM/stateful encodings.
+            try:
+                encoded = text.encode(encoding) if loc["start"] == 0 else None
+            except (LookupError, UnicodeError, TypeError):
+                encoded = None
+            entire = encoded is not None and hashlib.sha256(encoded).hexdigest() == fact["sha256"]
+            positions, pos = [], 0
+            for _, _, literal in blocks:
+                pos = text.index(literal, pos)
+                positions.append((pos, pos + len(literal), literal))
+                pos += len(literal)
+            byte_at = _original_bytes(encoded, encoding, [p for a,b,_ in positions for p in (a,b)]) if entire else {}
+            for a, b, literal in positions:
+                if a in byte_at and b in byte_at:
+                    spec = dict(unit="bytes", start=byte_at[a], end=byte_at[b], text_sha256=_digest(literal))
+                elif (a, b) == (0, len(text)):
+                    spec = loc
+                else:
+                    spec = {**loc, "characters": [a, b]}
+                yield literal, spec, fact
+
+
+def record_message(conn, root, turn, message_id, reader, text, refs, *, module_report=None, as_of_seq=None,
+                   source_quotations=(), stage="PARENT_RECEIVED"):
+    """One accepted message can establish several independently replayable delivery facts."""
     if not text or not reader or not root["task_id"]:
         return
     run, recipient = root["run_id"], root["thread_id"]
     from .v62_sources import head_seq
-    head = head_seq(conn)
+    cursor = head_seq(conn) if as_of_seq is None else as_of_seq
     task = conn.execute("SELECT visible_refs_json FROM v6_decision_tasks WHERE run_id=? AND task_id=?",
                         (run, root["task_id"])).fetchone()
-    if task is None:
+    if not task:
         return
-    visible = set(json.loads(task[0]))
-    possible = {}
-    for ref in sorted(set(refs)):
-        meta = conn.execute("SELECT sha256 FROM artifacts WHERE run_id=? AND artifact_ref=?", (run, ref)).fetchone()
-        if not meta or not module_report and ref not in visible:
+    visible, cited = set(json.loads(task[0])), set(refs)
+    # Uncited ordinary answers may still transmit a uniquely attributable complete read passage.
+    candidates = cited or {row[0] for row in conn.execute("""SELECT DISTINCT subject_id FROM events
+        WHERE run_id=? AND kind=? AND actor=? AND event_id<=?""", (run, EVENT, reader, cursor))}
+    matches, summaries = {}, {}
+    for ref in sorted(candidates):
+        if not module_report and ref not in visible:
             continue
-        reads = recipient_receipts(conn, run, head, reader, ref)
-        _record(conn, run, ref, meta[0], reader, recipient, root["task_id"], turn, message_id, "SUMMARY",
-                "gx.handoff.message/1", {"unit": "document"}, text=text, via=module_report)
-        # The sender's immutable read limits what an incoming verbatim quotation can attest.
-        for span in source_passages(conn, reads):
-            if span["quote"] in text:
-                possible.setdefault(span["quote"], []).append((span, reads))
-    for literal, matches in possible.items():
-        if len(matches) != 1:
-            continue  # The incoming words do not distinguish these different originals or positions.
-        (span, reads), = matches
-        spec, ref, sha = span["range_spec"], span["source_ref"], span["source_sha256"]
-        if spec["unit"] == "segment":
-            delivered = set(spec.get("segments") or [spec["id"]])
-            for original in reads:
-                loc = original["range_spec"]
-                if (loc.get("source_id") == spec["source_id"] and loc.get("id") in delivered
-                        and loc.get("characters") == spec.get("characters")):
-                    _record(conn, run, ref, sha, reader, recipient, root["task_id"], turn, message_id,
-                            "RAW_SPAN", original["parser_version"], loc, via=original["event_seq"])
-        else:
-            begin, end = spec["original_bytes"]
-            loc = dict(unit="bytes", start=begin, end=end, text_sha256=_digest(literal))
-            _record(conn, run, ref, sha, reader, recipient, root["task_id"], turn, message_id, "RAW_SPAN",
-                    BYTE_VIEW, loc, via=span["event_seq"])
+        meta = conn.execute("SELECT sha256,media_type,rel_path FROM artifacts WHERE run_id=? AND artifact_ref=?",
+                            (run,ref)).fetchone()
+        if not meta:
+            continue
+        reads = receipt_metadata(conn, run, cursor, reader, ref)
+        if ref in cited and (reads or ref == module_report):
+            summaries[ref] = meta["sha256"]
+        matches.setdefault(ref, []).extend(_read_quotations(conn, meta, reads))
+    for literal, spec, fact in source_quotations:
+        matches.setdefault(fact["artifact_ref"], []).append((literal, spec, fact))
+    options_by_literal = {}
+    for ref, quotes in matches.items():
+        for literal, spec, fact in quotes:
+            if literal in text:
+                key = (ref, fact["parser_version"], ids.canonical_json({k:v for k,v in spec.items() if k != "receipt_id"}))
+                options_by_literal.setdefault(literal, {}).setdefault(key, (fact, spec))
+    for literal, options in options_by_literal.items():
+        pinned = [(fact, spec) for words, spec, fact in source_quotations if words == literal]
+        refs = {key[0] for key in options}
+        if len(refs) > 1:
+            # A bound finding or an explicit label can resolve words shared by independent originals.
+            refs = {fact["artifact_ref"] for fact,_ in pinned if fact.get("evidence_ref")} or {
+                ref for ref in refs if re.search(re.escape(ref) + r"""[\s:："“']+""" + re.escape(literal), text)}
+        for ref in refs:
+            by_view = {}
+            for (source, parser, _), (fact, spec) in options.items():
+                if source == ref:
+                    by_view.setdefault(parser, []).append((fact, spec))
+            if any(len(positions) > 1 for positions in by_view.values()):
+                # Only a source locator bound to this specific finding resolves a repeated passage.
+                proven = [(fact,spec) for fact,spec in pinned if fact["artifact_ref"] == ref and fact.get("evidence_ref")]
+                if len(proven) != 1:
+                    continue
+            else:
+                proven = [positions[0] for positions in by_view.values()]
+            for fact, spec in proven:
+                summaries[ref] = fact["sha256"]
+                _record(conn, run, ref, fact["sha256"], fact["reader_id"], recipient, root["task_id"], turn, message_id,
+                        "RAW_SPAN", fact["parser_version"], spec, via=spec.get("receipt_id") or fact["event_seq"], stage=stage)
+    for ref, sha in summaries.items():
+        _record(conn, run, ref, sha, reader, recipient, root["task_id"], turn, message_id, "SUMMARY",
+                "gx.handoff.message/1", {"unit": "document"}, text=text, via=module_report, stage=stage)
 
 
-def record_report(conn, root, turn, message_id, report):
-    """Bind only fields present in the acknowledged packet or returned sealed report."""
-    ref = report.get("report_ref")
-    owner = conn.execute("""SELECT m.scope,json_extract(r.receipt_json,'$.author.thread_id') FROM v62_module_reports r
-        JOIN v62_modules m USING(module_instance_id)
-        WHERE r.run_id=? AND r.report_ref=?""", (root["run_id"], ref)).fetchone()
-    if not owner:
-        return
-    # Multiple successive module threads may author a report. The specific quotation's receipt
-    # identifies its reader. A summary is attributed to the delivered module report.
-    short = report.get("short_answer") or {}
-    findings = [*report.get("counterevidence", ()), *report.get("findings", ()),
-                *(report.get("qualitative_notes") or {}).get("findings", ())]
-    preview = (report.get("researcher_message") or {}).get("finding") or {}
-    messages = [(short.get("answer"), short.get("source_refs", ())),
-                (preview.get("text"), preview.get("source_refs", ())),
-                (report.get("finding_excerpt"), ()), (report.get("summary"), report.get("source_refs", ()))]
-    messages.extend((f.get("text"), f.get("source_refs", ())) for f in findings)
-    for text, refs in messages:
-        if isinstance(text, str):
-            record_message(conn, root, turn, message_id, owner[1] or owner[0], text, [ref, *refs], module_report=ref)
-    for quote in report.get("source_quotations", ()):
+def _report_quotations(conn, run, scope, quotes):
+    """The sealed report can pinpoint a verified reading, including one from an earlier module thread."""
+    for quote in quotes:
         source = quote.get("source_ref")
         row = conn.execute("""SELECT r.principal,s.parser,s.source_id,g.segment_id,g.text,g.text_sha256,
             json_extract(s.provenance_json,'$.parsing.extractor') AS extractor
             FROM source_reads r JOIN sources s USING(source_id) JOIN source_segments g USING(source_id,segment_id,text_sha256)
             JOIN v6_decision_tasks t ON t.task_id=r.task_id AND t.run_id=s.namespace
             WHERE s.namespace=? AND t.scope=? AND s.blob_artifact_ref=? AND s.blob_sha256=?
-            AND r.receipt_id=? AND g.segment_id=?""", (root["run_id"],owner[0],source,quote.get("source_sha256"),
+            AND r.receipt_id=? AND g.segment_id=?""", (run,scope,source,quote.get("source_sha256"),
                                                     quote.get("receipt_id"),quote.get("segment_id"))).fetchone()
         if not row:
             continue
@@ -457,16 +627,53 @@ def record_report(conn, root, turn, message_id, report):
                 and 0 <= bounds[0] < bounds[1] <= len(row["text"])):
             continue
         literal = row["text"][slice(*bounds)]
-        # A bare locator may be delivered without its words in a compacted brief.
-        if _digest(literal) != quote.get("quote_sha256") or not any(
-                isinstance(text,str) and literal in text for text, _ in messages):
+        if _digest(literal) != quote.get("quote_sha256"):
             continue
         loc = dict(unit="segment", source_id=row["source_id"], id=row["segment_id"], text_sha256=row["text_sha256"],
                    receipt_id=quote["receipt_id"])
         if bounds != [0, len(row["text"])]:
             loc["characters"] = bounds
-        _record(conn, root["run_id"], source, quote["source_sha256"], row["principal"], root["thread_id"],
-                root["task_id"], turn, message_id, "RAW_SPAN", _source_view(row["parser"], row["extractor"]), loc, via=ref)
+        yield literal, loc, dict(artifact_ref=source, sha256=quote["source_sha256"], reader_id=row["principal"],
+                                  finding_index=quote.get("finding_index"), finding_span=quote.get("finding_span"), evidence_ref=quote.get("evidence_ref"),
+                                  parser_version=_source_view(row["parser"], row["extractor"]))
+
+
+def record_report(conn, root, turn, message_id, report, *, stage="TOOL_RESULT_PRODUCED"):
+    """Bind only fields present in the acknowledged packet or returned sealed report."""
+    ref = report.get("report_ref")
+    owner = conn.execute("""SELECT m.scope,json_extract(r.receipt_json,'$.author.thread_id'),
+        json_extract(r.receipt_json,'$.event_id') FROM v62_module_reports r
+        JOIN v62_modules m USING(module_instance_id)
+        WHERE r.run_id=? AND r.report_ref=?""", (root["run_id"], ref)).fetchone()
+    if not owner:
+        return
+    # Multiple successive module threads may author a report. The specific quotation's receipt
+    # identifies its reader. A summary is attributed to the delivered module report.
+    short = report.get("short_answer") or {}
+    findings = [*report.get("counterevidence", ()), *(report.get("qualitative_notes") or {}).get("findings", ())]
+    preview = (report.get("researcher_message") or {}).get("finding") or {}
+    messages = [(short.get("answer"), short.get("source_refs", ())),
+                (preview.get("text"), preview.get("source_refs", ())),
+                (report.get("finding_excerpt"), ()), (report.get("summary"), report.get("source_refs", ()))]
+    messages.extend((f.get("text"), f.get("source_refs", ())) for f in findings)
+    quotations = list(_report_quotations(conn, root["run_id"], owner[0], report.get("source_quotations", ())))
+    fields = [(None, text, refs) for text, refs in messages]
+    fields.extend((i, f.get("text"), f.get("source_refs", ())) for i,f in enumerate(report.get("findings", ())))
+    for index, text, refs in fields:
+        if not isinstance(text, str):
+            continue
+        # A report-wide proof cache can survive compaction even when its own finding did not.
+        # Only the cited, indexed span of this transmitted finding inherits that locator.
+        bound = []
+        for words, spec, fact in quotations:
+            span = fact["finding_span"]
+            if (index is not None and fact["finding_index"] == index and fact["artifact_ref"] in refs and
+                    (not fact["evidence_ref"] or fact["evidence_ref"] in refs) and
+                    isinstance(span, list) and len(span) == 2 and all(type(v) is int for v in span) and
+                    0 <= span[0] < span[1] <= len(text) and text[slice(*span)] == words):
+                bound.append((words, spec, fact))
+        record_message(conn, root, turn, message_id, owner[1] or owner[0], text, [ref, *refs],
+                       module_report=ref, as_of_seq=owner[2], source_quotations=bound, stage=stage)
 
 
 def record_native_message(conn, root, turn, item):
@@ -493,4 +700,14 @@ def record_native_message(conn, root, turn, item):
     for child, body in messages:
         if isinstance(body,str) and conn.execute("""SELECT 1 FROM p0_native_child_meters
                 WHERE run_id=? AND child_id=? AND parent_id=? AND metadata_verified""", (run,child,parent)).fetchone():
-            record_message(conn, root, turn, item.get("id") or _digest(body), child, body, _mentioned_refs(body))
+            message_id = item.get("id") or _digest(body)
+            # Freeze the sender's reads at receipt. Re-observing the same transport notification
+            # after another read cannot change its basis; _record independently deduplicates each fact.
+            key = ids.sha256_of_obj([parent, child, turn, message_id, _digest(body)])
+            received = conn.execute("""SELECT event_id FROM events WHERE subject_kind='native_message'
+                AND subject_id=? AND run_id=? AND kind='gx.native_message.received'""", (key,run)).fetchone()
+            cursor = received[0] if received else store.append_event(conn, run_id=run, actor=parent,
+                kind="gx.native_message.received", subject_kind="native_message", subject_id=key,
+                payload=dict(sender=child, recipient=parent, turn_id=turn, message_id=message_id,
+                             content_sha256=_digest(body), observed_stage="PARENT_RECEIVED", model_input_status="UNOBSERVED"))
+            record_message(conn, root, turn, message_id, child, body, _mentioned_refs(body), as_of_seq=cursor)

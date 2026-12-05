@@ -2311,7 +2311,8 @@ class Roots:
             if last:
                 with store.transaction(self.conn):
                     v62_reports.record_correction_receipt(self.conn, root, turn, last, task["scope"], task["goal_version"],
-                                                          [item], ref=item.get("flag_ref") or item.get("report_ref"))
+                                                          [item], stage="TURN_ACKNOWLEDGED",
+                                                          ref=item.get("flag_ref") or item.get("report_ref"))
 
     def _dispatch_task(self, task_id, *, wait_for_settle=False):
         row = self._claim(task_id, wait_for_settle=wait_for_settle)

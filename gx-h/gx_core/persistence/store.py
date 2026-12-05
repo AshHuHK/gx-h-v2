@@ -524,6 +524,12 @@ def _notify_driver(conn: sqlite3.Connection) -> None:
         wakeup.notify(os.path.dirname(location))
 
 
+def manages_transaction(conn: sqlite3.Connection) -> bool:
+    """Whether GX owns the outer commit and can observe its outcome."""
+    stack = _TRANSACTION_END.get(id(conn))
+    return bool(stack and stack[0].owns_transaction)
+
+
 def on_transaction_end(
     conn: sqlite3.Connection, *, on_commit: Callable[[], None] | None = None,
     on_rollback: Callable[[], None] | None = None,
@@ -536,7 +542,7 @@ def on_transaction_end(
     cannot be observed here. Durable recovery remains the effect owner's responsibility.
     """
     stack = _TRANSACTION_END.get(id(conn), [])
-    if not stack or not stack[0].owns_transaction:
+    if not manages_transaction(conn):
         raise SchemaInvalid("a transactional effect needs an outer store.transaction, not a raw SQL transaction")
     if on_commit is not None:
         stack[-1].commit.append(on_commit)

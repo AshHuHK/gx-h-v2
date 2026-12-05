@@ -440,7 +440,9 @@ def record_observation(conn, run_id, artifact_ref, *, source, scope="run", obser
         )
         return {"event_id": eid, **payload}
 
-    key = "v6-observation:" + ids.sha256_of_obj([run_id, scope, source])
+    from .v62_outputs import acquisition_activity, observation_identity
+    activity = acquisition_activity(payload.get("acquisition", {}).get("dependencies", {}))
+    key, _ = observation_identity(conn, run_id, scope, source, activity)
     return store.run_idempotent(conn, key, "v6.observation", payload, save)[0]
 
 
@@ -448,7 +450,24 @@ def supplement(conn, run_id, source_id):
     from .science_inputs import _document
 
     document = _document(conn, run_id, source_id)
-    out = ArtifactService(conn).publish_bytes(
+    source = conn.execute("SELECT kind,origin,blob_artifact_ref,blob_sha256 FROM sources WHERE namespace=? AND source_id=?",
+                          (run_id, source_id)).fetchone()
+    cited = document["provenance"].get("source_ref")
+    original = source["blob_artifact_ref"]
+    if isinstance(cited, str) and cited:
+        parent = conn.execute("""SELECT artifact_ref FROM artifacts WHERE run_id=? AND artifact_ref=? AND published=1
+            UNION SELECT coalesce(blob_artifact_ref,json_extract(provenance_json,'$.review_artifact_ref'))
+            FROM sources WHERE namespace=? AND source_id=?""", (run_id, cited, run_id, cited)).fetchone()
+        original = parent[0] if parent else None
+    from ..artifacts.service import document_origin
+    if original:
+        origin = document_origin([original], activity_id=source_id)
+    elif source["origin"] == "human_input" and source["kind"] == "operator_note" and not cited:
+        origin = document_origin([], activity_id=source_id)
+    else:
+        origin = {"kind": "UNKNOWN", "reason_code": "ORIGIN_UNPROVEN", "history_complete": False}
+    assets = ArtifactService(conn)
+    out = assets.publish_bytes(
         namespace=run_id + "/sources",
         rel_path=source_id + ".json",
         kind="operator_source",
@@ -457,13 +476,16 @@ def supplement(conn, run_id, source_id):
         actor="operator",
         media_type="application/json",
         provenance={"source_id": source_id},
+        evidence_origin=origin,
         origin="INGEST",
     )
     record_observation(conn, run_id, out.artifact_ref, source=source_id)
     conn.execute(
-        "UPDATE sources SET provenance_json=json_set(provenance_json,'$.review_artifact_ref',?) "
+        "UPDATE sources SET provenance_json=json_set(provenance_json,'$.review_artifact_ref',?), "
+        "blob_artifact_ref=CASE WHEN blob_sha256 IS NULL THEN coalesce(blob_artifact_ref,?) ELSE blob_artifact_ref END, "
+        "blob_sha256=CASE WHEN blob_artifact_ref IS NULL THEN coalesce(blob_sha256,?) ELSE blob_sha256 END "
         "WHERE source_id=?",
-        (out.artifact_ref, source_id),
+        (out.artifact_ref, out.artifact_ref, out.sha256, source_id),
     )
     return {"artifact_ref": out.artifact_ref, "review_status": "pending"}
 
@@ -643,7 +665,7 @@ def _operator_evidence(conn, rid, row):
 
 
 def _own_committed_run_counterevidence(conn, rid, row, payload):
-    """Skip redundant self-wake ONLY when the counterevidence actually entered the committed Run Lead turn's model input."""
+    """Deduplicate a wake after the deciding seat acknowledged this correction version."""
     if row["kind"] != "v62.counterevidence.flagged":
         return False
     if payload.get("parent_scope") != "run":
@@ -667,7 +689,7 @@ def _own_committed_run_counterevidence(conn, rid, row, payload):
     if not (isinstance(dec_ev, int) and int(row["event_id"]) < dec_ev):
         return False
     from . import v62_reports
-    return v62_reports.counterevidence_entered_model_input(
+    return v62_reports.counterevidence_reached_decision_seat(
         conn, rid, event_id=row["event_id"], flag_ref=payload.get("flag_ref") or row["subject_id"], thread_id=p_thread)
 
 

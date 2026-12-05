@@ -3,7 +3,7 @@ import hashlib
 import json
 
 from .. import contracts, schema
-from ..artifacts import ArtifactService
+from ..artifacts import ArtifactService, document_origin
 from ..domain import ids
 from ..errors import SchemaInvalid, ScopeDenied
 from ..persistence import store
@@ -96,7 +96,8 @@ def propose(roots, row, packet, args, identity):
     service = ArtifactService(conn)
     result = service.publish_bytes(run_id=run_id, task_id=row["task_id"], namespace=run_id + "/skill-proposals",
         rel_path=sha + ".json", data=ids.canonical_json(body), expected_sha256=sha, kind=KIND,
-        origin="BACKEND", actor=identity["threadId"], media_type="application/json")
+        origin="BACKEND", actor=identity["threadId"], media_type="application/json",
+        evidence_origin=document_origin([ref]))
     service.discard_on_rollback(result)
     receipt = {"proposal_ref": result.artifact_ref, "reference": card["reference"], "provider": provider,
                "sha256": package_sha, "visibility": "source_scoped", "execution_granted": False}

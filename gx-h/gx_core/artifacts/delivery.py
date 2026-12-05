@@ -182,7 +182,7 @@ def load_manifest(artifacts: ArtifactService, manifest_ref: str, *, run_id: str,
     return PreparedManifest(manifest_ref, run_id, task_id, attempt, manifest["provenance"], tuple(entries))
 
 
-def register_manifest(artifacts: ArtifactService, prepared: PreparedManifest, *, actor: str) -> list[str]:
+def register_manifest(artifacts: ArtifactService, prepared: PreparedManifest, *, actor: str, evidence_origin=None) -> list[str]:
     """Install prepared rows; the owner commits the formal submission or rolls it all back."""
     if not artifacts.conn.in_transaction:
         raise RuntimeError("register delivery inside the finish transaction")
@@ -204,6 +204,7 @@ def register_manifest(artifacts: ArtifactService, prepared: PreparedManifest, *,
         artifacts.register_materialized(
             item, run_id=prepared.run_id, task_id=prepared.task_id, actor=actor, origin="HOST_PUT",
             provenance={**prepared.provenance, "attempt": prepared.attempt, "manifest_ref": prepared.manifest_ref},
+            evidence_origin=evidence_origin,
         )
     return [entry["artifact_ref"] for entry in prepared.entries]
 

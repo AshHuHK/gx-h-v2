@@ -971,11 +971,6 @@ class TestHotfix1C1(unittest.TestCase):
                                 "verdicts": {"overall_verdict": "PROMOTABLE", "passed_all": True},
                             }],
                         }
-                        ev_art = assets.publish_bytes(
-                            namespace=f"{rid}/jobs/{jid}", rel_path="candidate-cohort.json",
-                            kind="gx_candidate_cohort", data=json.dumps(coh_ev).encode("utf-8"),
-                            media_type="application/json", provenance={}, run_id=rid, actor="test1c1", origin="JOB_OUTPUT",
-                        )
                         with store.transaction(conn, transaction_owner="Test1C1", operation="seed_refold", run_id=rid) as tx:
                             tx.execute(
                                 "INSERT INTO jobs(job_id, run_id, capability_id, capability_version, env_id, status, "
@@ -986,7 +981,12 @@ class TestHotfix1C1(unittest.TestCase):
                                  f"ik_{jid}_{tag}", "{}", "LOCAL_SUBPROCESS", crit_art.artifact_ref,
                                  "{}", "{}", "APPLIED", 60, f"staging/{jid}", now),
                             )
-                            tx.execute("UPDATE artifacts SET job_id=? WHERE artifact_ref=?", (jid, ev_art.artifact_ref))
+                        # Production outputs bind their existing physical job at publication.
+                        assets.publish_bytes(
+                            namespace=f"{rid}/jobs/{jid}", rel_path="candidate-cohort.json",
+                            kind="gx_candidate_cohort", data=json.dumps(coh_ev).encode("utf-8"),
+                            media_type="application/json", provenance={}, run_id=rid, job_id=jid, actor="test1c1", origin="JOB_OUTPUT",
+                        )
 
                     p_eng: dict = {
                         "capability": "af2-macrocycle-cofold-eval@1",
@@ -1022,11 +1022,6 @@ class TestHotfix1C1(unittest.TestCase):
                     if include_criteria_sha:
                         ec3_doc["evaluation_criteria_sha256"] = crit_art.sha256
                         mol_entry["evaluation_criteria_sha256"] = crit_art.sha256
-                    ec3_art = assets.publish_bytes(
-                        namespace=f"{rid}/jobs/j_ec3", rel_path="consensus-verdict.json",
-                        kind="json_report", data=json.dumps(ec3_doc).encode("utf-8"),
-                        media_type="application/json", provenance={}, run_id=rid, actor="test1c1", origin="JOB_OUTPUT",
-                    )
                     with store.transaction(conn, transaction_owner="Test1C1", operation="seed_ec3", run_id=rid) as tx:
                         tx.execute(
                             "INSERT INTO jobs(job_id, run_id, capability_id, capability_version, env_id, status, "
@@ -1037,10 +1032,11 @@ class TestHotfix1C1(unittest.TestCase):
                              "control-plane-python", "SUCCEEDED", f"ik_ec3_{tag}", "{}",
                              "LOCAL_SUBPROCESS", crit_art.artifact_ref, "{}", "{}", "APPLIED", 60, "staging/ec3", now),
                         )
-                        tx.execute(
-                            "UPDATE artifacts SET job_id=? WHERE artifact_ref=?",
-                            ("gxj_ec3", ec3_art.artifact_ref),
-                        )
+                    assets.publish_bytes(
+                        namespace=f"{rid}/jobs/j_ec3", rel_path="consensus-verdict.json",
+                        kind="json_report", data=json.dumps(ec3_doc).encode("utf-8"),
+                        media_type="application/json", provenance={}, run_id=rid, job_id="gxj_ec3", actor="test1c1", origin="JOB_OUTPUT",
+                    )
                     return evidence_audit_closeout.build_evidence_table(conn, rid)
                 finally:
                     conn.close()

@@ -13,7 +13,7 @@ def enqueue(state, ident, text):
     with closing(sqlite3.connect(path)) as db, db:
         db.execute("""CREATE TABLE IF NOT EXISTS messages (
             id TEXT PRIMARY KEY, body TEXT NOT NULL, phase TEXT NOT NULL DEFAULT 'queued',
-            thread TEXT, turn TEXT)""")
+            thread TEXT, turn TEXT, client_id TEXT)""")
         db.execute("INSERT OR IGNORE INTO messages(id,body) VALUES(?,?)", (ident, text))
 
 
@@ -68,15 +68,16 @@ def take_for_turn(state, thread, *, steer_turn=None):
         return []
     with closing(db), db:
         db.execute("BEGIN IMMEDIATE")
-        # One live steer has one official clientUserMessageId. Ordinary turn
-        # starts retain the existing batched text and its legacy receipts.
+        # All additions in this turn/start share the first member's durable native client ID.
+        if not any(c[1] == "client_id" for c in db.execute("PRAGMA table_info(messages)")):
+            db.execute("ALTER TABLE messages ADD COLUMN client_id TEXT")
         rows = db.execute(
             "SELECT id,body FROM messages WHERE phase='queued' AND rowid>? ORDER BY rowid LIMIT ?",
             (_commission_start(state), 1 if steer_turn else 4),
         ).fetchall()
         db.executemany(
-            "UPDATE messages SET phase=?,thread=?,turn=? WHERE id=?",
-            [("steering" if steer_turn else "sending", thread, steer_turn, k) for k, _ in rows],
+            "UPDATE messages SET phase=?,thread=?,turn=?,client_id=? WHERE id=?",
+            [("steering" if steer_turn else "sending", thread, steer_turn, rows[0][0], k) for k, _ in rows],
         )
         return [{"id": k, "text": v} for k, v in rows]
 
@@ -138,71 +139,50 @@ def _saved_items(thread, turn, list_items):
             yield entry["item"]
 
 
-def _submitted_rows(item):
-    for content in item.get("content") or []:
-        text = content.get("text")
-        if not isinstance(text, str) or not text.startswith("项目用户追加要求。"):
-            continue
-        try:
-            submitted = json.loads(text.split("\n", 1)[1])
-        except (IndexError, ValueError):
-            continue
-        if isinstance(submitted, list):
-            yield from (r for r in submitted if isinstance(r, dict) and isinstance(r.get("id"), str))
+def turn_input(params, inputs, rows):
+    request = {**params, "input": attach_to_input(inputs, rows)}
+    if rows:
+        request["clientUserMessageId"] = rows[0]["id"]
+    return request
 
 
 def reconcile(state, thread, list_turns, list_items=None):
-    """Confirm a lost reply from this Root's persisted input, without replay."""
+    """Match persisted batch identities to native userMessage acknowledgments across all pages."""
     db = inbox(state)
     if db is None:
         return
     with closing(db):
-        batches = {}
-        targeted = {}
-        for key, body, phase, turn in db.execute(
-                "SELECT id,body,phase,turn FROM messages WHERE thread=? AND phase IN ('sending','steering','received')",
-                (thread,)):
-            if turn:
-                targeted.setdefault(turn, {})[key] = phase
-            else:
-                batches[key] = body
-        if not batches and not targeted:
+        column = "COALESCE(client_id,id)" if any(c[1] == "client_id" for c in db.execute(
+            "PRAGMA table_info(messages)")) else "id"
+        pending = {}
+        for key, client, phase, target in db.execute(
+                f"SELECT id,{column},phase,turn FROM messages WHERE thread=? "
+                "AND phase IN ('sending','steering','received')", (thread,)):
+            pending.setdefault(target, {}).setdefault(client, []).append((key, phase))
+        if not pending:
             return
         turns = _entries(list_turns, {"threadId": thread, "sortDirection": "desc",
             "limit": 100 if list_items else 2, "itemsView": "notLoaded" if list_items else "full"})
-        for index, turn in enumerate(turns):
-            turn_id = turn.get("id")
-            if not turn_id:
-                continue
-            # Unacknowledged batched turn/start inputs have no turn ID. Retain
-            # their existing eight-turn search and address steers by exact turn,
-            # including older ones, without loading intervening conversations.
-            scan_batch = bool(batches) and index < 8
-            messages = targeted.pop(turn_id, {})
-            if messages or scan_batch:
-                received = {k for k, phase in messages.items() if phase == "received"}
-                steering = messages.keys() - received
-                if steering or scan_batch:
-                    for item in _saved_items(thread, turn, list_items):
-                        if item.get("type") != "userMessage":
-                            continue
-                        key = item.get("clientId")
-                        if isinstance(key, str) and key in steering:
-                            received.add(key)
-                            steering.remove(key)
-                        if scan_batch:
-                            for row in _submitted_rows(item):
-                                key = row["id"]
-                                if key in batches and batches[key] == row.get("text"):
-                                    received.add(key)
-                                    del batches[key]
-                        if not steering and not (scan_batch and batches):
-                            break
+        for turn in turns:
+            tid = turn["id"]
+            targeted = pending.pop(tid, {})
+            unknown_turn = pending.get(None, {})
+            received = {key for rows in targeted.values() for key, phase in rows if phase == "received"}
+            if unknown_turn or any(phase != "received" for rows in targeted.values() for _, phase in rows):
+                for item in _saved_items(thread, turn, list_items):
+                    if item.get("type") == "userMessage" and (client := item.get("clientId")):
+                        received.update(key for key, _ in targeted.pop(client, ()))
+                        received.update(key for key, _ in unknown_turn.pop(client, ()))
+                    if not targeted and not unknown_turn:
+                        break
+            if received:
                 phase = "turn_completed" if turn.get("status") == "completed" else "received"
                 with db:
                     db.executemany("UPDATE messages SET phase=?,turn=? WHERE id=?",
-                                   [(phase, turn_id, k) for k in received])
-            if not targeted and (not batches or index >= 7):
+                                   [(phase, tid, key) for key in received])
+            if not unknown_turn:
+                pending.pop(None, None)
+            if not pending:
                 break
 
 

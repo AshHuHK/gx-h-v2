@@ -139,6 +139,20 @@ class EvidenceDelivery(unittest.TestCase):
                            "WHERE run_id=? AND subject_id=? AND kind='artifact.published'", (study.run_id, ref))
         study.conn.execute("PRAGMA query_only=ON")
         try:
+            # Neither the decision boundary nor the read may scan unrelated, large callback results.
+            statements = []
+            study.conn.set_trace_callback(statements.append)
+            try:
+                archived = list(evidence_delivery._archived_reads(study.conn, study.run_id, head, "LEAD", ref))
+            finally:
+                study.conn.set_trace_callback(None)
+            self.assertTrue(archived)
+            callback_plans = [list(study.conn.execute("EXPLAIN QUERY PLAN " + sql)) for sql in statements
+                              if "p0_root_calls" in sql]
+            self.assertEqual(len(callback_plans), 2)
+            for plan in callback_plans:
+                self.assertTrue(any("p0_root_calls" in r["detail"] and "thread_id=? AND call_id=?" in r["detail"]
+                                    for r in plan), [r["detail"] for r in plan])
             receipts = evidence_delivery.recipient_receipts(study.conn, study.run_id, head, "LEAD", ref)
             self.assertEqual({r["reader_id"] for r in receipts}, {study.lead.thread})
             self.assertEqual({r["range_spec"]["unit"] for r in receipts}, {"bytes", "segment"})

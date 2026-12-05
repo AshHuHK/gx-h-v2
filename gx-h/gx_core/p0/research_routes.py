@@ -9,6 +9,8 @@ from urllib.parse import urlsplit
 
 from ..artifacts import ArtifactService
 from . import seat_routing, v6_native, v621_metrics, v62_outputs
+from .pool_threads import native_id
+from .pools import KIMI_POOL, pool_for_provider
 
 _LOOPBACK_HOSTS = frozenset({'localhost', '127.0.0.1', '::1'})
 
@@ -37,17 +39,10 @@ def _is_real_provider(provider, selection):
     return True
 
 
-def _find_rollout(directory, thread):
+def _find_rollout(directory, thread, pool):
     base = Path(directory)
-    session_dirs = [
-        base / 'codex_home_kimi' / 'sessions',
-        base / 'threads' / 'codex_home_kimi' / 'sessions',
-        base / 'codex_home_oauth' / 'sessions',
-        base.parent / 'codex' / 'sessions',
-    ]
-    for root_dir in (base.parent, base, base / 'threads'):
-        if root_dir.is_dir():
-            session_dirs.extend(root_dir.glob('codex*/sessions'))
+    names = ('codex_home_kimi',) if pool == KIMI_POOL else ('codex_home_oauth', 'codex', 'codex_home')
+    session_dirs = (root / name / 'sessions' for root in (base.parent, base, base / 'threads') for name in names)
     found = {}
     for session_dir in session_dirs:
         if session_dir.is_dir():
@@ -153,11 +148,12 @@ def _turns(conn, rid, directory, root, *, selection=None):
         return []
     located = conn.execute('SELECT path FROM p0_usage_host_histories WHERE run_id=? AND root_id=? AND thread_id=?',
                            (rid, thread, thread)).fetchone()
+    pool = (root['pool_id'] if 'pool_id' in root.keys() else None) or pool_for_provider(root['provider'])
     path = Path(located[0]) if located else None
     if not path or not path.is_file():
         # Portable copies of releases retain the same official rollout filenames under the slot's codex home.
-        path = _find_rollout(directory, thread)
-    seen = _history_turns(path, root) if path else {}
+        path = _find_rollout(directory, native_id(thread), pool)
+    seen = _history_turns(path, {**dict(root), 'thread_id':native_id(thread)}) if path else {}
     known = dict(conn.execute('SELECT turn_id,terminal_status FROM p0_root_turn_usage WHERE thread_id=? ORDER BY rowid', (thread,)))
     for (tid,) in conn.execute("SELECT DISTINCT turn_id FROM p0_root_deliveries WHERE thread_id=? AND state='acknowledged' AND turn_id IS NOT NULL ORDER BY rowid", (thread,)):
         known.setdefault(tid, None)
@@ -298,8 +294,27 @@ def _effects(conn, rid, decision, cited, report, publisher_branch, lineage, uses
     return effects
 
 
-def _handoffs(conn, rid, modules, roots, decisions, turns, directory):
+def _turn_body_reads(conn, rid, ref, task, thread, turn, cursor):
+    """Resolve original reads to the task's own turn, including its delegated children."""
+    from .evidence_delivery import receipt_metadata
+    root_reads = receipt_metadata(conn, rid, cursor, thread, ref)
+    children = {(row[0], row[1]) for row in conn.execute("""SELECT m.child_id,u.turn_id
+        FROM p0_native_child_meters m JOIN p0_native_child_usage u USING(child_id)
+        WHERE m.run_id=? AND m.parent_id=? AND u.owner_turn=?""", (rid,thread,turn))}
+    def own_read(row):
+        return (row['task_id'] == task and row['reader_id'] == row['recipient_id']
+                and (row['delivery_kind'] == 'RAW_SPAN' or row['range_spec']['unit'] == 'json'))
+    direct = any(own_read(r) and (r['reader_id'],r['turn_id']) == (thread,turn) for r in root_reads)
+    delegated = bool(children) and any(
+        own_read(r) and (r['reader_id'],r['turn_id']) in children
+        for r in receipt_metadata(conn, rid, cursor, 'ASSISTANT', ref))
+    return direct, delegated
+
+
+def _handoffs(conn, rid, modules, roots, decisions, turns, directory, *, as_of_seq=None):
     result = []
+    from .v62_sources import head_seq
+    head = head_seq(conn) if as_of_seq is None else as_of_seq
     scopes = {m['scope']:m for m in modules}
     assets = ArtifactService(conn, Path(directory)/'artifacts')
 
@@ -351,8 +366,15 @@ def _handoffs(conn, rid, modules, roots, decisions, turns, directory):
                 if scope != 'run' and (scope not in scopes or ref not in scopes[scope]['delegated_reports']):
                     continue
                 thread = root['thread_id']
-                delivered = conn.execute("SELECT turn_id FROM p0_root_deliveries WHERE run_id=? AND thread_id=? AND state='acknowledged' AND method='turn/start' ORDER BY rowid", (rid,thread))
-                for (tid,) in delivered:
+                delivered = conn.execute("""SELECT d.turn_id,e.event_id,
+                    lead(e.event_id) OVER (ORDER BY d.rowid) AS next_assignment
+                    FROM p0_root_deliveries d LEFT JOIN events e ON e.run_id=d.run_id
+                    AND e.subject_kind='native_input' AND e.subject_id=d.event_id AND e.actor=d.thread_id
+                    AND e.kind='gx.native_input.assigned' WHERE d.run_id=? AND d.thread_id=?
+                    AND d.state='acknowledged' AND d.method='turn/start' ORDER BY d.rowid""",(rid,thread))
+                for tid, assignment, next_assignment in delivered:
+                    if assignment and assignment > head:
+                        continue
                     if not root['brief'].startswith(v6_native.PREFIX):
                         continue
                     ack = v6_native.acknowledged_brief(conn,root,tid)
@@ -382,31 +404,35 @@ def _handoffs(conn, rid, modules, roots, decisions, turns, directory):
                         or any(x.get('finding_excerpt') or x.get('structured_constraints') for x in pinned_entries)
                     )
                     in_brief = bool(ref in materials or cites.intersection(materials) or summaries or indexed or pinned_entries)
+                    d = decisions.get((thread, tid))
+                    cursor = min(head, d['event_id'] if d else head, next_assignment - 1 if next_assignment else head)
+                    decision_line = turn.get('tool_call_lines', {}).get(d['call_id']) if d else None
+                    if read_call and decision_line and read_call[1] >= decision_line:
+                        read_call = None
                     read = [r[0] for r in conn.execute('''SELECT e.event_id FROM events e WHERE e.run_id=? AND e.kind='v623.endpoints.received'
                         AND e.actor=? AND json_extract(e.payload_json,'$.turn_id')=? AND json_extract(e.payload_json,'$.task_id')=?
+                        AND json_extract(e.payload_json,'$.delivery_kind')='artifact_read'
                         AND EXISTS (SELECT 1 FROM json_each(e.payload_json,'$.endpoints') ep WHERE json_extract(ep.value,'$.source_ref')=?)
-                        AND e.event_id>? ORDER BY e.event_id''',(rid,thread,tid,root['task_id'],ref,pub['released_event']))]
-                    if not in_brief and not read and not read_call:
+                        AND e.event_id>? AND e.event_id<=? ORDER BY e.event_id''',
+                        (rid, thread, tid, root['task_id'], ref, pub['released_event'], cursor))]
+                    direct, delegated = _turn_body_reads(conn, rid, ref, root['task_id'], thread, tid, cursor)
+                    if not (in_brief or read or read_call or direct or delegated):
                         continue
-                    explicit_read_this_turn = bool(read or read_call)
+                    explicit_read_this_turn = bool(read or read_call or direct)
                     entry = dict(base, receiver_scope=scope,thread_id=thread,turn_id=tid,
                                  handoff_kind="MODULE_TO_LEAD" if scope == "run" else "MODULE_TO_MODULE",
                                  delivery_receipt=ack[1]['event_id'] if in_brief else None,endpoint_delivery_events=read,
-                                 received_content=bool(read or read_call or brief_content),
+                                 task_id=root['task_id'], receipt_cursor=cursor,
+                                 received_content=bool(explicit_read_this_turn or brief_content),
                                  received_read_call=read_call[0] if read_call else None, receiver_classification=turn.get('classification','UNVERIFIED'),
-                                 summary_delivered=bool(fact_flags.get('summary_delivered') or in_brief),
-                                 explicit_body_read=bool(fact_flags.get('explicit_body_read') or explicit_read_this_turn),
-                                 lead_explicit_body_read=bool(
-                                     fact_flags.get('lead_explicit_body_read')
-                                     or (scope == 'run' and explicit_read_this_turn)
-                                 ),
-                                 subagent_explicit_body_read=bool(fact_flags.get('subagent_explicit_body_read')),
+                                 summary_delivered=bool(brief_content and ack and ack[1]['turn_id'] == tid),
+                                 explicit_body_read=bool(explicit_read_this_turn or delegated),
+                                 lead_explicit_body_read=bool(scope == 'run' and explicit_read_this_turn),
+                                 subagent_explicit_body_read=delegated,
                                  status='DELIVERED',decision_ref=None,effects=[])
-                    d = decisions.get((thread,tid))
                     if d and d['event_id'] > pub['released_event'] and cites.intersection(d['evidence_refs']):
                         entry.update(status='CITED',decision_ref=d['decision_ref'],decision_event=d['event_id'],rationale=d['rationale'])
-                        observed_before = any(event < d['event_id'] for event in read)
-                        decision_line = turn.get('tool_call_lines',{}).get(d['call_id'])
+                        observed_before = direct or any(event < d['event_id'] for event in read)
                         read_before = bool(read_call and decision_line and read_call[1] < decision_line)
                         if read_before or observed_before or brief_content:
                             report = read_report(ref)
@@ -429,12 +455,8 @@ def _handoffs(conn, rid, modules, roots, decisions, turns, directory):
                             entry['status'] = 'ENACTED'
                             entry['effects'].append(dict(kind='SOURCED_FINDING_PUBLISHED',event_id=receiver_report['event_id'],
                                 report_ref=receiver_report['report_ref'],findings=findings))
-                    entry['decision_cited'] = bool(
-                        fact_flags.get('decision_cited') or entry['status'] in ('CITED', 'ENACTED')
-                    )
-                    entry['action_materialized'] = bool(
-                        fact_flags.get('action_materialized') or bool(entry['effects'])
-                    )
+                    entry['decision_cited'] = entry['status'] in ('CITED', 'ENACTED')
+                    entry['action_materialized'] = bool(entry['effects'])
                     entry['real_model_handoff'] = (entry['status'] == 'ENACTED' and
                         entry['publisher_classification'] == entry['receiver_classification'] == 'NATIVE_MODEL')
                     result.append(entry)
@@ -444,7 +466,7 @@ def _handoffs(conn, rid, modules, roots, decisions, turns, directory):
     return result
 
 
-def routes(conn, rid, directory, *, goal_version=None):
+def routes(conn, rid, directory, *, goal_version=None, as_of_seq=None):
     """Return the routes for the requested Goal version, defaulting to current work."""
     if goal_version is None:
         goal = conn.execute("SELECT goal_version FROM v6_goals WHERE run_id=?", (rid,)).fetchone()
@@ -503,7 +525,21 @@ def routes(conn, rid, directory, *, goal_version=None):
                 for (a,t),(b,u) in combinations(turns,2) if a != b and t['thread_id'] != u['thread_id'] and (seconds := _interval(t,u))]
     job_overlaps = [dict(job_id=j['job_id'],job_scope=m['scope'],turn_id=t['turn_id'],thread_id=t['thread_id'],turn_scope=scope,seconds=seconds)
                     for m in modules for j in m['nodes'] for scope,t in turns if m['scope'] != scope and (seconds := _interval(j,t))]
-    return dict(modules=modules,real_turn_overlaps=overlaps,job_turn_overlaps=job_overlaps,handoffs=_handoffs(conn,rid,modules,roots,decisions,turn_lookup,directory))
+    return dict(modules=modules,real_turn_overlaps=overlaps,job_turn_overlaps=job_overlaps,handoffs=_handoffs(conn,rid,modules,roots,decisions,turn_lookup,directory,as_of_seq=as_of_seq))
+
+
+def handoff_read_line(row, zh=False):
+    labels = [
+        (row.get('summary_delivered'), '已收到摘要', 'summary received'),
+        (row.get('lead_explicit_body_read'), 'Lead 已读报告原件', 'Lead opened the report'),
+        (row.get('subagent_explicit_body_read'), '助手已读报告原件', 'assistant opened the report'),
+    ]
+    if row.get('explicit_body_read') and not any(flag for flag, _, _ in labels[1:]):
+        labels.append((True, '模块已读报告原件', 'module opened the report'))
+    observed = ', '.join(cn if zh else en for flag, cn, en in labels if flag)
+    if not observed:
+        observed = '无原件阅读回执' if zh else 'no body-read receipt'
+    return f"- `{row['report_ref']}` · {'回合' if zh else 'Turn'} `{row['turn_id']}` · {observed}"
 
 
 def route_lines(data, render_decision=None):
@@ -537,6 +573,8 @@ def route_lines(data, render_decision=None):
     for item in data['handoffs']:
         lines.append(f"- {item['publisher']} → {item['receiver_scope'] or 'awaiting receipt'} · `{item['report_ref']}` · {item['status']} · source {item['publisher_classification']} / receiver {item.get('receiver_classification','unknown')}"
                      + (f" · `{item['decision_ref']}` · {rationale(item)}" if item['decision_ref'] else ''))
+        if item.get('turn_id'):
+            lines.append('  '+handoff_read_line(item))
         for effect in item['effects']:
             identity = effect.get('job_id') or effect.get('report_ref') or effect.get('subject')
             lines.append(f"  - {effect['kind']} · `{identity}`")

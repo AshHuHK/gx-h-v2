@@ -1754,7 +1754,7 @@ def run_session(prompt: str, *, state: NativeState, conn: sqlite3.Connection, pr
             router.settled_project_feedback = project_continuation and work["status"] == "TERMINAL"
             if router.settled_project_feedback or (additions and work["status"] not in ("READY", "EMPTY")):
                 inputs = [*inputs, {"type": "text", "text": _project_instruction(work)}]
-            params = {**turn_params, "input": project_messages.attach_to_input(inputs, additions)}
+            params = project_messages.turn_input(turn_params, inputs, additions)
             request_id = client.send("turn/start", params, timeout=remaining())
             metrics.record("root_turn_requested", run_id=project_run_id, thread_id=router.authority.root_thread_id,
                            work_status=work["status"] if project_continuation else None,

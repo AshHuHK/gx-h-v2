@@ -87,6 +87,23 @@ def _prepare_entry(artifacts, run_id, stage, index, spec):
             "bytes": target.stat().st_size}
 
 
+def publish_directory(staged: Path, destination: Path, *, base: Path) -> bool:
+    """Install the sealed group in one rename; an existing nonempty edition wins the race."""
+    with _directory_fd(staged) as fd:
+        os.fsync(fd)
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        os.rename(staged, destination)
+    except OSError as exc:
+        if exc.errno not in (errno.EEXIST, errno.ENOTEMPTY):
+            raise
+        installed = False
+    else:
+        installed = True
+    sync_directory_chain(destination.parent, base)
+    return installed
+
+
 def prepare_manifest(artifacts: ArtifactService, *, run_id: str, task_id: str, attempt: int,
                      entries, provenance: dict) -> str:
     """Freeze inbox outputs or existing artifact refs. Neither consumes the inbox nor writes DB rows."""
@@ -114,18 +131,10 @@ def prepare_manifest(artifacts: ArtifactService, *, run_id: str, task_id: str, a
                 writer.write(ids.canonical_json(manifest).encode())
                 writer.flush()
                 os.fsync(writer.fileno())
-            with _directory_fd(stage) as fd:
-                os.fsync(fd)
             target = artifacts.namespace_root(_namespace(run_id, task_id, digest))
-            target.parent.mkdir(parents=True, exist_ok=True)
-            try:
-                os.rename(stage, target)
-            except OSError as exc:
-                if exc.errno not in (errno.EEXIST, errno.ENOTEMPTY):
-                    raise
+            if not publish_directory(stage, target, base=artifacts.base):
                 if not (target / "manifest.json").is_file() or ids.sha256_of_file(target / "manifest.json") != digest:
-                    raise ArtifactHashMismatch("a previous delivery has an invalid manifest") from exc
-            sync_directory_chain(target.parent, artifacts.base)
+                    raise ArtifactHashMismatch("a previous delivery has an invalid manifest")
             return "sha256:" + digest
         finally:
             if stage.exists():

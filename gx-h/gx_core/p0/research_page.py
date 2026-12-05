@@ -557,6 +557,13 @@ def page(report, *, regions=None):
             lines.append(f"- {action['event_id']} ({sources}{commissioned}) · {effect}")
         lines.append("")
 
+    turns = [h for h in result.get("routes", {}).get("handoffs", ()) if h.get("turn_id")]
+    if turns:
+        from .research_routes import handoff_read_line
+        lines.extend([tr("## Report handoffs by turn", "## 各轮研究报告交接"), ""])
+        lines.extend(handoff_read_line(h, zh) for h in turns)
+        lines.append("")
+
     if signature := result.get("pi_signoff"):
         signed = signature["status"] == "SIGNED"
         lines.extend([tr("## PI signoff", "## PI 签署"), "",

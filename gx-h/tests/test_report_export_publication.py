@@ -1,8 +1,12 @@
 """Check authorship, evidence ranges and all-or-nothing validation through a real close."""
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
 import json
 import os
 from pathlib import Path
+import sqlite3
 import tempfile
+from threading import Barrier
 import unittest
 from unittest.mock import patch
 
@@ -86,7 +90,7 @@ class ReportPublication(unittest.TestCase):
             def reject(view, result, report, **kwargs):
                 self.assertEqual(result.parent, report.parent)
                 self.assertTrue((result.parent / "DECISION.md").is_file())
-                self.assertEqual(result.stat().st_dev, report_dir.stat().st_dev)
+                self.assertEqual(result.stat().st_dev, (root / "research").stat().st_dev)
                 self.assertNotEqual(result.parent, report_dir)
                 raise ValueError("verification interrupted")
             with patch("gx_core.p0.report_view.verify_export", side_effect=reject), self.assertRaisesRegex(
@@ -99,24 +103,87 @@ class ReportPublication(unittest.TestCase):
         study, directory = close_notice(self, "Weekend hours confirmed.", "Saturday hours apply.")
         prior = research_report.export(study.conn, study.run_id, directory, {})
         baseline = files_at(directory / "research")
-        installed = []
-        replace = os.replace
+        latest = Path(prior["latest_dir"])
+        self.assertEqual(latest.resolve(), Path(prior["report"]).parent)
+        verified = []
+        rename = os.rename
 
-        def stop_on_second(source, target):
+        def interrupt_directory_install(source, target):
             source, target = Path(source), Path(target)
-            if source.parent != target.parent:
-                if installed:
-                    raise OSError("interrupted replace")
-                installed.append(target)
-            replace(source, target)
+            if source.is_dir() and target.parent.name == "source-review":
+                self.assertFalse(target.exists())
+                self.assertEqual({p.name for p in source.iterdir()}, {"DECISION.md", "REPORT.md", "result.json"})
+                self.assertEqual(files_at(latest.resolve()), files_at(Path(prior["report"]).parent))
+                verified.append(target)
+                raise OSError("interrupted directory publish")
+            return rename(source, target)
 
-        with patch("os.replace", side_effect=stop_on_second), self.assertRaisesRegex(OSError, "interrupted replace"):
+        with patch("os.rename", side_effect=interrupt_directory_install), self.assertRaisesRegex(
+                OSError, "interrupted directory publish"):
             research_report.export(study.conn, study.run_id, directory, {"edition": 2})
-        self.assertEqual(len(installed), 1)
+        target, = verified
+        self.assertFalse(target.exists())
+        self.assertEqual(latest.resolve(), Path(prior["report"]).parent)
         self.assertEqual(files_at(directory / "research"), baseline)
         retried = research_report.export(study.conn, study.run_id, directory, {"edition": 2})
         self.assertNotEqual(prior["report"], retried["report"])
         check_sections(retried, "Weekend hours confirmed.", "Saturday hours apply.")
+        self.assertEqual(Path(retried["latest_dir"]), latest)
+        self.assertEqual(latest.resolve(), Path(retried["report"]).parent)
+        self.assertEqual(json.loads((latest / "result.json").read_bytes())["invocation"], {"edition": 2})
+        self.assertEqual(json.loads(Path(prior["result"]).read_bytes())["invocation"], {})
+
+
+
+    def test_named_second_edition_switches_only_after_every_file_is_ready(self):
+        study, directory = close_notice(self, "Measured with qualifications.", "Original archive.")
+        prior = research_report.export(study.conn, study.run_id, directory, {})
+        current = Path(prior["latest_dir"])
+        previous = current.resolve()
+        replace = os.replace
+
+        def interrupt_pointer(source, target):
+            if Path(target) == current:
+                staged = (current.parent / os.readlink(source)).resolve()
+                self.assertEqual(set(files_at(staged)), {"custom.md", "DECISION.md", "result.json"})
+                self.assertEqual(current.resolve(), previous)
+                raise OSError("interrupted latest pointer switch")
+            return replace(source, target)
+
+        with patch("os.replace", side_effect=interrupt_pointer), self.assertRaisesRegex(OSError, "pointer switch"):
+            research_report.export(study.conn, study.run_id, directory, {"edition": 2}, report_name="custom.md")
+        self.assertEqual(current.resolve(), previous)
+        self.assertTrue((current / "REPORT.md").is_file())
+        outputs = research_report.export(study.conn, study.run_id, directory, {"edition": 2}, report_name="custom.md")
+        self.assertEqual(Path(outputs["report"]).name, "custom.md")
+        self.assertEqual(current.resolve(), Path(outputs["report"]).parent)
+        self.assertEqual((current / "custom.md").read_bytes(), Path(outputs["report"]).read_bytes())
+        self.assertEqual(json.loads((current / "result.json").read_bytes())["invocation"], {"edition": 2})
+
+
+    def test_concurrent_first_exports_each_publish_one_intact_edition(self):
+        study, directory = close_notice(self, "A provisional result.", "The schedule is provisional.")
+        target = directory / "new-repository"
+        both_validated = Barrier(2)
+        from gx_core.p0.report_view import verify_export
+
+        def rendezvous(*args, **kwargs):
+            verify_export(*args, **kwargs)
+            both_validated.wait(timeout=20)
+
+        def export(edition):
+            uri = (study.state / "gx.db").as_uri() + "?mode=ro"
+            with closing(sqlite3.connect(uri, uri=True, isolation_level=None)) as reader:
+                reader.row_factory = sqlite3.Row
+                return research_report.export(reader, study.run_id, target, {"edition": edition})
+
+        with patch("gx_core.p0.report_view.verify_export", side_effect=rendezvous), ThreadPoolExecutor(2) as workers:
+            first, second = list(workers.map(export, (1, 2)))
+        self.assertNotEqual(first["result"], second["result"])
+        for edition, files in enumerate((first, second), start=1):
+            check_sections(files, "A provisional result.", "The schedule is provisional.")
+            self.assertEqual(json.loads(Path(files["result"]).read_bytes())["invocation"], {"edition": edition})
+        self.assertIn(Path(first["latest_dir"]).resolve(), {Path(files["result"]).parent for files in (first, second)})
 
 
 class ExportHistory(RuleBasedStateMachine):

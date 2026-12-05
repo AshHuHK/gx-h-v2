@@ -229,7 +229,7 @@ def _build_view(conn, rid, directory, invocation, close, query):
     final = closing_decision(conn, rid, close)
     goal = read_item(conn, rid, "objective", close["goal_version"])["value"]
     science = evidence(conn, rid, through_event=close["closed_event"])
-    work = routes(conn, rid, directory, goal_version=close["goal_version"])
+    work = routes(conn, rid, directory, goal_version=close["goal_version"], as_of_seq=query.as_of_seq)
     cache = {final["decision_ref"]: final["used_endpoints"]}
     actions = _decisions_after_reading(conn, rid, close, work, cache)
     texts = [text for item in actions for text in (item["rendered_rationale"], *item["objectives"])]
@@ -371,13 +371,15 @@ def _build_view(conn, rid, directory, invocation, close, query):
     return ReportView(sections=sections, record=result), originals
 
 
-def export(conn, rid, directory, invocation, *, as_of_seq=None):
+def export(conn, rid, directory, invocation, *, as_of_seq=None, report_name: str = "REPORT.md"):
     from ..domain import ids
-    import fcntl
     import os
     from pathlib import Path
     from tempfile import TemporaryDirectory
+    from urllib.parse import quote
     from ..native_release import write_native_bytes
+    from ..artifacts.delivery import publish_directory
+    from ..artifacts.service import sync_directory_chain
     from . import v621_policy
     from .v62_sources import EvidenceQuery, evidence_read, head_seq, source_endorsement
     from .research_page import complete_decision, page
@@ -406,8 +408,11 @@ def export(conn, rid, directory, invocation, *, as_of_seq=None):
     document = view.document()
     # Every historical document remains sealed. A rebuilt view gets its own reproducible path.
     regions = {}
-    files = {"REPORT.md": page(view, regions=regions), "DECISION.md": complete_decision(view.record),
+    files = {"DECISION.md": complete_decision(view.record),
              "result.json": json.dumps(document, indent=2, ensure_ascii=False, allow_nan=False)+"\n"}
+    if not report_name or Path(report_name).name != report_name or report_name in ("..", "source-review"):
+        raise ValueError("Use a filename within the report edition")
+    report_link = quote(report_name, safe="")
     readers = []
     for clause in translations:
         name = "READER." + clause["report_language"] + "." + clause["clause_id"] + ".md"
@@ -416,60 +421,51 @@ def export(conn, rid, directory, invocation, *, as_of_seq=None):
         lines = ["# 结题决定译读本" if zh else "# Translated closing decision", "",
                  translation["reason"], "", translation["rationale"], "",
                  *("- " + item for item in translation["unresolved"]), "",
-                 f"{final['decision_ref']} · " + ("[封存原报告](REPORT.md) · [原件与决定](result.json)" if zh else
-                                                   "[Sealed report](REPORT.md) · [Evidence and decision](result.json)")]
+                 f"{final['decision_ref']} · " + (f"[封存原报告]({report_link}) · [原件与决定](result.json)" if zh else
+                                                   f"[Sealed report]({report_link}) · [Evidence and decision](result.json)")]
         if final["evidence_refs"]:
             lines.extend(["", "原件与产物引用" if zh else "Evidence references", "",
                           *("- " + ref for ref in final["evidence_refs"])])
         files[name] = "\n".join(lines) + "\n"
         readers.append({"file": name, "source_message_id": clause["source_message_id"],
                         "language": clause["report_language"], "decision_ref": final["decision_ref"]})
-    def differs(folder):
-        return any((folder/name).is_file() and (folder/name).read_bytes() != text.encode()
-                   for name, text in files.items())
+    if report_name in files:
+        raise ValueError(f"The edition already contains a companion named {report_name}")
+    files[report_name] = page(view, regions=regions)
 
-    # Serialize destination selection and immutable publication for this Run. The
-    # report may be exported from multiple processes, including read-only replays.
-    out.mkdir(parents=True, exist_ok=True)
+    def matches(folder):
+        return ({p.name for p in folder.iterdir() if p.is_file()} == files.keys() and
+                all((folder / name).read_bytes() == data.encode("utf-8") for name, data in files.items()))
+
+    # Use content-stable editions. A racing publisher either sees the complete
+    # winning group or proceeds to the next edition; no reader observes a file-by-file install.
+    from itertools import chain, count
     run_dir = out
-    run_fd = os.open(run_dir, os.O_RDONLY | os.O_DIRECTORY)
-    try:
-        fcntl.flock(run_fd, fcntl.LOCK_EX)
-        if review_requested or differs(out):
-            from itertools import count
-            reviews = out / "source-review"
-            version = ids.sha256_of_obj(document)
-            out = reviews / version
-            for revision in count(2):
-                if not differs(out):
-                    break
-                out = reviews / f"{version}.{revision}"
-        with TemporaryDirectory(prefix=".gx-report-", dir=run_dir) as temporary:
-            staged = Path(temporary)
-            for name, data in files.items():
-                write_native_bytes(staged / name, data.encode("utf-8"))
-            verify_export(view, staged / "result.json", staged / "REPORT.md", regions=regions, files=files)
-            out.mkdir(parents=True, exist_ok=True)
-            # Existing files here have identical bytes. On an interrupted publish,
-            # roll back only the new directory entries installed by this attempt.
-            installed = []
-            try:
-                for name in files:
-                    target = out / name
-                    if not target.exists():
-                        os.replace(staged / name, target)
-                        installed.append(target)
-                destination_fd = os.open(out, os.O_RDONLY | os.O_DIRECTORY)
-                try:
-                    os.fsync(destination_fd)
-                finally:
-                    os.close(destination_fd)
-            except OSError:
-                for target in installed:
-                    target.unlink()
-                raise
-    finally:
-        os.close(run_fd)
+    catalog = run_dir.parent
+    catalog.mkdir(parents=True, exist_ok=True)
+    version = ids.sha256_of_obj(document)
+    reviews = run_dir / "source-review"
+    revisions = (reviews / (version if i == 1 else f"{version}.{i}") for i in count(1))
+    editions = revisions if review_requested else chain((run_dir,), revisions)
+    with TemporaryDirectory(prefix=".gx-report-", dir=catalog) as temporary:
+        workspace = Path(temporary)
+        staged = workspace / "edition"
+        staged.mkdir()
+        for name, data in files.items():
+            write_native_bytes(staged / name, data.encode("utf-8"))
+        verify_export(view, staged / "result.json", staged / report_name, regions=regions, files=files)
+        for out in editions:
+            if publish_directory(staged, out, base=catalog) or matches(out):
+                break
+        latest = catalog / "latest" / rid
+        if as_of_seq is None:
+            # The archive path continues to identify its immutable edition; clients
+            # following the latest export can resolve the directory pointer once.
+            latest.parent.mkdir(exist_ok=True)
+            pointer = workspace / "latest"
+            pointer.symlink_to(os.path.relpath(out, latest.parent), target_is_directory=True)
+            os.replace(pointer, latest)
+            sync_directory_chain(latest.parent, catalog)
     for reader in readers:
         reader["file"] = str(out/reader["file"])
-    return {**({"readers": readers} if readers else {}), "report":str(out/"REPORT.md"), "decision":str(out/"DECISION.md"), "result":str(out/"result.json"), "invocation":invocation}
+    return {**({"readers": readers} if readers else {}), **({"latest_dir": str(latest)} if as_of_seq is None else {}), "report":str(out/report_name), "decision":str(out/"DECISION.md"), "result":str(out/"result.json"), "invocation":invocation}

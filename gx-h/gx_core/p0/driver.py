@@ -482,26 +482,37 @@ class Driver:
                 return
         # The Intent owner rechecks the receipt in its own write transaction only when it has work.
         intent.finish_text(db, self.rid, mid)
-        if local_only:
-            return
-        def read_turn(native):
-            turns = native.delivery._pages("thread/turns/list", {"threadId":row["thread_id"],
-                    "sortDirection":"desc", "itemsView":"full", "limit":8})
-            return next((item for item in turns if item["id"] == row["turn_id"]), None)
-        turn = self._native_call("reply", mid, read_turn)
-        if turn is not None and turn is not _DEFERRED and turn["status"] in ("completed","failed","interrupted"):
-            messages = [item for item in turn.get("items", []) if item.get("type") == "agentMessage"]
-            final = [item for item in messages if item.get("phase") == "final_answer"]
-            if not final and turn["status"] == "completed":
-                final = [item for item in messages if item.get("phase") is None]
-            reply = "\n".join(item["text"] for item in final)
+        from .codex_message_adapter import final_message
+        thread, tid = row["thread_id"], row["turn_id"]
+        live = getattr(getattr(self._native, "delivery", None), "main_terminal_items", {})
+        item = live.get((thread, tid))
+        status = terminal[0]
+        if item is None:
+            if local_only:
+                return
+            def read_turn(native):
+                pool = native.pool_for_thread(thread)
+                turns = native.delivery._pages("thread/turns/list", {"threadId": thread,
+                    "sortDirection": "desc", "itemsView": "notLoaded", "limit": 64}, pool_id=pool)
+                turn = next((t for t in turns if t["id"] == tid), None)
+                if turn is not None:
+                    items = (entry["item"] for entry in native.delivery._turn_items(thread, tid, pool))
+                    return final_message(items), turn["status"]
+
+            recovered = self._native_call("reply", mid, read_turn)
+            if recovered is None or recovered is _DEFERRED:
+                return
+            item, status = recovered
+        if status in ("completed", "failed", "interrupted"):
+            reply = item["text"] if item and (status == "completed" or item.get("phase") == "final_answer") else ""
             with store.transaction(db, transaction_owner="Driver", operation="save_reply", run_id=self.rid) as tx:
                 inserted = tx.execute("INSERT OR IGNORE INTO p0_main_replies VALUES(?,?,?,?)",
-                           (mid, row["turn_id"], turn["status"], reply))
+                           (mid, row["turn_id"], status, reply))
                 if inserted.rowcount:
                     store.append_event(tx, kind="p0.conversation.replied", run_id=self.rid, actor="codex-main",
                         subject_kind="message", subject_id=mid, payload={"message_id":mid,"turn_id":row["turn_id"],
-                                                                       "has_text":bool(reply),"status":turn["status"]})
+                                                                       "has_text":bool(reply),"status":status})
+            live.pop((thread, tid), None)
 
     def deliveries(self, topics=_LOCAL_TOPICS + _NATIVE_TOPICS):
         marks = ",".join("?" for _ in topics)

@@ -17,9 +17,12 @@ class MessageObservation:
 
 def final_message(items):
     """The final assistant output in one native turn, including providers without phase."""
-    return next((item for item in reversed(items)
-                 if item.get("type") == "agentMessage" and item.get("phase") in (None, "final_answer")
-                 and (item.get("text_sha256") or (item.get("text") or "").strip())), None)
+    final = None
+    for item in items:
+        if (item.get("type") == "agentMessage" and item.get("phase") in (None, "final_answer")
+                and (item.get("text_sha256") or (item.get("text") or "").strip())):
+            final = item
+    return final
 
 
 def observations(parent, item):

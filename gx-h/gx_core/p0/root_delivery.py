@@ -215,6 +215,7 @@ class RootDelivery:
         self.attribution = response_attribution.Attribution(self.conn, self.run_id)
         self._verify_after = {}
         self._live = {}
+        self.main_terminal_items = {}
         self._paths = {}
         self._read_at = {}
         self._checked = {}
@@ -957,6 +958,13 @@ class RootDelivery:
                     metering.late_cumulative(self.conn,thread_id,turn_id)
                     meter_limits.check(self.conn,self.run_id,thread_id)
             elif method == "turn/completed" and params["turn"].get("status") in TERMINAL:
+                from .codex_message_adapter import final_message
+                if terminal_item := final_message(params["turn"].get("items", [])):
+                    human = self.conn.execute("""SELECT 1 FROM p0_root_deliveries
+                        WHERE run_id=? AND thread_id=? AND turn_id=? AND human=1""",
+                        (self.run_id, thread_id, turn_id)).fetchone()
+                    if human:
+                        self.main_terminal_items[thread_id, turn_id] = terminal_item
                 live = self._live.get((thread_id,turn_id))
                 aggregate = (params["turn"]["status"]=="completed" and live and not live.responses
                              and live.latest_total is not None and not live.repeated_total)

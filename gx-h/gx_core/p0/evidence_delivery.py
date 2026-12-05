@@ -233,12 +233,14 @@ def _archived_reads(conn, run, cursor, recipient, ref):
     boundary = conn.execute("""SELECT e.event_id,t.goal_version,c.rowid FROM v6_decisions d
         JOIN events e ON e.event_id=json_extract(d.receipt_json,'$.event_id') AND e.subject_id=d.decision_ref
         JOIN v6_decision_tasks t ON t.task_id=d.task_id JOIN p0_roots p ON p.task_id=t.task_id
-        JOIN p0_root_calls c ON c.thread_id=p.thread_id AND json_extract(c.result_json,'$.decision_ref')=d.decision_ref
+        JOIN p0_root_calls c ON c.thread_id=d.thread_id AND c.call_id=d.call_id AND c.turn_id=d.turn_id
+        AND c.thread_id=p.thread_id AND json_extract(c.result_json,'$.decision_ref')=d.decision_ref
         WHERE d.run_id=? AND e.kind='v6.decision.committed' AND e.event_id<=?
         ORDER BY e.event_id DESC,c.rowid LIMIT 1""", (run,cursor)).fetchone()
     if not boundary:
         return
     seq, version, decision_call = boundary
+    # Select reading calls from their small requests before accessing the corresponding sealed result.
     for row in conn.execute("""SELECT t.scope,t.task_id,c.thread_id,c.call_id,c.turn_id,
         json_extract(n.request_json,'$.tool') AS tool,a.sha256,
         json_extract(c.result_json,'$.source_sha256') AS source_sha,
@@ -249,9 +251,11 @@ def _archived_reads(conn, run, cursor, recipient, ref):
         json_extract(c.result_json,'$.sha256') AS page_sha,json_type(c.result_json,'$.content') AS page_kind,
         json_extract(c.result_json,'$.metadata.offset') AS start,json_extract(c.result_json,'$.metadata.returned_bytes') AS length
         FROM artifacts a JOIN v6_decision_tasks t ON t.run_id=a.run_id AND t.goal_version=?
-        JOIN p0_roots p ON p.task_id=t.task_id JOIN p0_root_calls c ON c.thread_id=p.thread_id AND c.rowid<?
-        JOIN p0_v6_native_calls n USING(thread_id,turn_id,call_id)
-        WHERE a.run_id=? AND a.artifact_ref=? AND (c.thread_id=? OR t.scope=? OR ?=CASE WHEN t.scope='run'
+        JOIN p0_roots p ON p.task_id=t.task_id
+        CROSS JOIN p0_v6_native_calls n ON n.thread_id=p.thread_id
+        CROSS JOIN p0_root_calls c ON c.thread_id=n.thread_id AND c.call_id=n.call_id AND c.turn_id=n.turn_id AND c.rowid<?
+        WHERE a.run_id=? AND a.artifact_ref=? AND json_extract(n.request_json,'$.tool') IN ('gx_read_source','gx_read_artifact')
+        AND (c.thread_id=? OR t.scope=? OR ?=CASE WHEN t.scope='run'
         THEN 'LEAD' ELSE 'ASSISTANT' END) AND ((json_extract(n.request_json,'$.tool')='gx_read_source'
         AND json_extract(c.result_json,'$.source_ref')=a.artifact_ref) OR
         (json_extract(n.request_json,'$.tool')='gx_read_artifact' AND json_extract(n.request_json,'$.arguments.ref')=a.artifact_ref))

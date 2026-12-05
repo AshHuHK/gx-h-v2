@@ -783,12 +783,14 @@ def _criterion(text, prediction, metrics, methods=(), *, used=None):
         "{{criterion}}", f"{prediction['observable']} {symbol} {cutoff}")
 
 
-def render_fields(conn, run_id, evidence_refs, text_fields, *, allowed_context=None, prediction=None, used=None):
+def render_fields(conn, run_id, evidence_refs, text_fields, *, allowed_context=None, prediction=None, used=None,
+                  qualitative_statement=False, structure_notes=False):
     """Render already-authorized scientific prose from pinned metrics, retaining their full receipts."""
     metrics = _cited(conn, run_id, evidence_refs)
     methods = _method_identifiers(conn, run_id) if any("@" in field for field in text_fields.values()) else ()
     # Whole phrases can be independently established by the claim owner's source and scope checks.
     trusted = allowed_context or {}
+    structural = structure_notes and _build_structural_context(conn, run_id, evidence_refs)
     result = {}
     for key, value in text_fields.items():
         if key in trusted and trusted[key] == value:
@@ -799,7 +801,13 @@ def render_fields(conn, run_id, evidence_refs, text_fields, *, allowed_context=N
         else:
             if "{{criterion}}" in value:
                 raise SchemaInvalid("A criterion citation requires a prospective structured prediction")
-            result[key] = _render(value, metrics, methods, used=used)
+            if structural and (key in ("rationale", "limitations") or
+                               (key == "statement" and qualitative_statement)):
+                # Background stays in the existing qualitative lane. Explicit metric assertions
+                # still resolve their own source, value, unit and scope.
+                result[key] = _substitute_tags(value, metrics, TAG.sub("", value), used=used)
+            else:
+                result[key] = _render(value, metrics, methods, used=used)
     return result, metrics
 
 
@@ -830,7 +838,7 @@ def _scope_coordinates(text, source_refs, metrics):
     return spans
 
 
-def _report_source_spans(conn, rid, bundle, metrics, *, live):
+def _report_source_spans(conn, rid, bundle, metrics, *, live, received):
     """Recognize delivered row citations, verified method coordinates and actual JSON paths."""
     allowed = None
     documents = {}
@@ -858,17 +866,13 @@ def _report_source_spans(conn, rid, bundle, metrics, *, live):
             return []
         matches = list(ROW_CITATION.finditer(text))
         if matches and allowed is None:
-            from . import v623_endpoints, v623_exposure
-            author = bundle["author"]
-            identity = {k: author[k] for k in ("task_id", "lease_id", "thread_id", "turn_id") if k in author}
+            from . import v623_endpoints
             allowed = set()
-            if len(identity) == 4:
-                received = v623_exposure.received(conn, run_id=rid, **identity, by_source=True)
-                for ref in {src for src, _ in received}:
-                    entries = v623_endpoints.registered(conn, rid, ref)
-                    rows = v623_endpoints.compact_rows(entries)
-                    allowed.update(ref + "#" + row["key"] for row, metric in zip(rows, entries, strict=True)
-                                   if (ref, metric["metric_ref"]) in received)
+            for ref in {src for src, _ in received}:
+                entries = v623_endpoints.registered(conn, rid, ref)
+                rows = v623_endpoints.compact_rows(entries)
+                allowed.update(ref + "#" + row["key"] for row, metric in zip(rows, entries, strict=True)
+                               if (ref, metric["metric_ref"]) in received)
         for match in matches:
             if match["source"] not in source_refs or match[0] not in allowed:
                 raise SchemaInvalid(f"At {pointer}, row citation {match[0]!r} must identify a received "
@@ -913,9 +917,17 @@ def render_report(conn, rid, bundle, *, current=False, auto_endpoints=False, met
     metrics = _cited(conn, rid, [s["artifact_ref"] for s in bundle["sources"]], cache, evidence_summary=stats)
     if stats:
         bundle["evidence_summary"] = stats
-    source_spans = _report_source_spans(conn, rid, bundle, metrics, live=auto_endpoints)
+    from . import v623_exposure
+    author = bundle.get("author", {})
+    identity = {k: author[k] for k in ("task_id", "lease_id", "thread_id", "turn_id") if k in author}
+    received = (v623_exposure.received(conn, run_id=rid, **identity, by_source=True)
+                if auto_endpoints and len(identity) == 4 else {})
+    source_spans = _report_source_spans(conn, rid, bundle, metrics, live=auto_endpoints, received=received)
     struct_cache = {}
     bundle_structural_context = _build_structural_context(conn, rid, source_refs, struct_cache)
+    structural_refs = {s["artifact_ref"] for s in bundle["sources"]
+                       if struct_cache.get(s["artifact_ref"]) or s.get("kind") in
+                       ("gx_target_spec", "gx_candidate_cohort", "candidate_cohort")}
     for index, finding in enumerate(bundle["findings"]):
         quote = None
         entries = _cited(conn, rid, finding["source_refs"], cache)
@@ -953,6 +965,10 @@ def render_report(conn, rid, bundle, *, current=False, auto_endpoints=False, met
                     if current and "metric" not in error.details:
                         error.details["category"] = "module_report_structure"
                     raise
+            elif auto_endpoints and current and structural_refs.intersection(finding["source_refs"]):
+                # Structural interpretation is attributed prose. Only the source's metric
+                # templates enter the quantitative finding below.
+                text = _substitute_tags(finding["text"], entries, TAG.sub("", finding["text"]), used=used)
             elif (auto_endpoints and entries and not cited_spans and "{{metric:" not in finding["text"]) or (
                 isinstance(bundle.get("short_answer"), dict) and "{{metric:" not in finding["text"]
             ) or (
@@ -1024,6 +1040,13 @@ def render_report(conn, rid, bundle, *, current=False, auto_endpoints=False, met
         bundle["schema"] = "gx.v623.module_report_bundle.1" if auto_endpoints else REPORT_SCHEMA
         bundle["verified_metrics"] = list(selected.values())
         if auto_endpoints:
+            from . import v623_endpoint_use
+            used_endpoints = [dict(source_ref=src, metric_ref=ref, event_id=proof["event_id"], reading=selected[ref])
+                              for (src, ref), proof in received.items()
+                              if ref in selected and selected[ref]["artifact_ref"] == src]
+            bundle["formal_readings"] = v623_endpoint_use.build_formal_readings_from_used_endpoints(
+                conn, rid, used_endpoints
+            )
             bundle["endpoint_total"] = len(selected)
             bundle["endpoint_state"] = "AVAILABLE" if selected else "NO_VERIFIED_ENDPOINTS"
         bundle["metrics"] = bundle["verified_metrics"]
@@ -1038,8 +1061,13 @@ def render_report(conn, rid, bundle, *, current=False, auto_endpoints=False, met
             projected = []
             for index, part in enumerate(bundle[key]):
                 pointer = f"/{key}/{index}"
-                projected.append(_render(part, metrics, methods, protected=source_spans(part, source_refs, pointer),
-                                         field=pointer, structural_context=bundle_structural_context))
+                spans = source_spans(part, source_refs, pointer)
+                if current and auto_endpoints and structural_refs:
+                    # These sections describe limitations and future work, not measured findings.
+                    projected.append(_substitute_tags(part, metrics, TAG.sub("", part)))
+                else:
+                    projected.append(_render(part, metrics, methods, protected=spans, field=pointer,
+                                             structural_context=bundle_structural_context))
             bundle[key] = projected
         except SchemaInvalid as error:
             if current and "metric" not in error.details:

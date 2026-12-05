@@ -161,7 +161,8 @@ class DurableRoots(unittest.TestCase):
         self.assertFalse(self.child_call(args={"ref": self.foreign})[0])
         self.assertFalse(self.child_call(args={"ref": self.source, "root_id": self.pid})[0])
         self.assertFalse(self.child_call(args={"ref": self.source, "offset": True})[0])
-        for tool in ("gx_submit_product", "gx_wait_job", "gx_task_context", "custom_worker_write"):
+        self.assertTrue(self.child_call(tool="gx_task_context", args={})[0])
+        for tool in ("gx_submit_product", "gx_wait_job", "custom_worker_write"):
             self.assertFalse(self.child_call(tool=tool, args={})[0])
         with patch.object(self.roots, "_tools_for", return_value=[]):
             self.assertFalse(self.child_call()[0])

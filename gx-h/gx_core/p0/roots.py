@@ -540,7 +540,7 @@ class Roots:
                                           "AND turn_id=? AND method='turn/start'", (thread_id,turn["id"])).fetchone()
             if not delivered:
                 return
-            if not delivered["event_id"].startswith("transport:") and self.conn.execute(
+            if self.conn.execute(
                 "SELECT 1 FROM sqlite_master WHERE type='table' AND name='p0_module_guidance'"
             ).fetchone():
                 if self.conn.execute(
@@ -550,17 +550,22 @@ class Roots:
                     return
                 t_input = store.loads(task, "input_json", {})
                 gc = t_input.get("guidance_continuation") if isinstance(t_input, dict) else None
-                if isinstance(gc, dict) and gc.get("guidance_id"):
-                    if delivered["event_id"] != f"guidance:{gc['guidance_id']}":
-                        return
                 mc = t_input.get("module_continuation") if isinstance(t_input, dict) else None
-                if isinstance(mc, dict) and mc.get("module_instance_id"):
-                    if delivered["event_id"] != f"module_turn:{row['task_id']}:a{row['attempt']}":
-                        return
                 lc = t_input.get("lead_continuation") if isinstance(t_input, dict) else None
-                if isinstance(lc, dict) and lc.get("resume_thread_id") and not lc.get("fallback_used"):
-                    if delivered["event_id"] != f"lead_turn:{row['task_id']}:a{row['attempt']}":
+                if delivered["event_id"].startswith("transport:"):
+                    if isinstance(gc, dict) and not self._sent_after_claim(row, delivered["event_id"]):
                         return
+                    expected = delivered["event_id"]
+                elif isinstance(gc, dict) and gc.get("guidance_id"):
+                    expected = self._guidance_delivery_id(row, gc["guidance_id"])
+                elif isinstance(mc, dict) and mc.get("module_instance_id"):
+                    expected = f"module_turn:{row['task_id']}:a{row['attempt']}"
+                elif isinstance(lc, dict) and lc.get("resume_thread_id") and not lc.get("fallback_used"):
+                    expected = f"lead_turn:{row['task_id']}:a{row['attempt']}"
+                else:
+                    expected = delivered["event_id"]
+                if delivered["event_id"] != expected:
+                    return
             from ..research.records import record_attempt_failure
             clean = turn.get("status") == "completed"
             failure = "agent_execution_failure" if clean else "infrastructure_failure"
@@ -1350,6 +1355,23 @@ class Roots:
                 return None
         return gc
 
+    def _guidance_delivery_id(self, row, guidance_id):
+        legacy = f"guidance:{guidance_id}"
+        if row["attempt"] == 1 or self._sent_after_claim(row, legacy):
+            return legacy
+        return f"{legacy}:a{row['attempt']}"
+
+    def _sent_after_claim(self, row, event_id):
+        """Attribute older delivery IDs without an attempt suffix using their committed admission."""
+        return self.conn.execute("""
+            SELECT 1 FROM p0_root_deliveries d JOIN events sent
+              ON sent.run_id=d.run_id AND sent.kind='budget.reserved'
+              AND json_extract(sent.payload_json,'$.reservation_ref')=d.reservation_ref
+            WHERE d.run_id=? AND d.event_id=? AND d.thread_id=? AND sent.event_id>(
+                SELECT max(event_id) FROM events WHERE run_id=d.run_id AND subject_id=?
+                    AND kind='task.transition' AND new_state='CLAIMED')
+        """, (self.run_id, event_id, row["thread_id"], row["task_id"])).fetchone() is not None
+
     def _rebind_for_guidance(self, task, lease_id, attempt, gc):
         """Rebind the original module's p0_roots row in-place to continue on the exact same thread_id."""
         orig_tid = gc.get("resume_thread_id")
@@ -1366,6 +1388,9 @@ class Roots:
         ).fetchone():
             return None
         frozen = store.loads(task, "input_json")["brief"]
+        if attempt > 1:
+            from . import v62_modules
+            frozen = v62_modules.recovery_context(self.conn, self.run_id, frozen)
         tool_names = [tool["name"] for tool in v6_native.tool_specs(WORKER_TOOLS, frozen, conn=self.conn, run_id=self.run_id)]
         brief = v6_native.PREFIX + ids.canonical_json(frozen)
         encoded_tools = ids.canonical_json(tool_names)
@@ -2301,14 +2326,7 @@ class Roots:
             return restored
         gc = self._task_guidance_continuation(row, include_resumed=True)
         if gc is not None:
-            event_id = f"guidance:{gc['guidance_id']}"
-            existing_turn = self.conn.execute(
-                "SELECT turn_id FROM p0_root_deliveries WHERE thread_id=? AND event_id=? "
-                "AND method='turn/start' AND state='acknowledged' ORDER BY rowid DESC LIMIT 1",
-                (tid, event_id),
-            ).fetchone()
-            if existing_turn and existing_turn["turn_id"]:
-                return {**self._binding(tid), "turn_id": existing_turn["turn_id"]}
+            event_id = self._guidance_delivery_id(row, gc["guidance_id"])
             receipt = self.deliver(tid, row["brief"], event_id=event_id)
             return {**self._binding(tid), "turn_id": receipt["turn_id"]}
         mc = self._task_module_continuation(row)

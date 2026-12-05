@@ -385,7 +385,9 @@ def stage(conn, run_id, task_id, lease_id, context_ref, payload, *, allowed_refs
                 trusted.update(statement=fact['claim'], scope=fact['applicability'])
         selected = {}
         rendered, metrics = v621_metrics.render_fields(conn, run_id, [f['artifact_ref'] for f in sources],
-                        text_fields, allowed_context=trusted, prediction=payload.get('prediction'), used=selected)
+                        text_fields, allowed_context=trusted, prediction=payload.get('prediction'), used=selected,
+                        structure_notes=v621_policy.live_science(conn, run_id),
+                        qualitative_statement=payload['level'] in ('open', 'insufficient') and not (prediction or prior))
     unassessed = not enriched and v621_policy.current(conn, run_id)
     if payload['level'] in ('limited_support', 'contested', 'mixed', 'refuted') and not unassessed:
         if enriched:

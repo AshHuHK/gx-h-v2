@@ -2009,7 +2009,7 @@ def preserve_premises(plan, original):
     return replace(plan, observed_close_prompt=original.observed_close_prompt)
 
 
-def _maybe_trigger_async_closeout_audit(conn, run_id, decision, receipt):
+def observe_convergence_draft(conn, run_id, decision, receipt):
     """Passively listen to Lead convergence recommendation events (zero new draft step, fail-open)."""
     if conn.in_transaction or not isinstance(receipt, dict) or not isinstance(decision, dict):
         return
@@ -2034,7 +2034,7 @@ def _maybe_trigger_async_closeout_audit(conn, run_id, decision, receipt):
             trigger_event_id=receipt.get("event_id"),
             draft_text=draft_text,
             draft_version=str(receipt.get("draft_sha256") or receipt.get("decision_ref") or ""),
-            evidence_table=ev_table,
+            evidence_table=ev_table, source_refs=decision.get("evidence_refs", ()),
         )
     except Exception:
         return
@@ -2046,7 +2046,7 @@ def adopt(conn, **native_call):
         try:
             plan = prepare(conn, **native_call)
             receipt = commit(conn, preserve_premises(plan, original))
-            _maybe_trigger_async_closeout_audit(
+            observe_convergence_draft(
                 conn,
                 native_call.get("run_id"),
                 native_call.get("decision"),

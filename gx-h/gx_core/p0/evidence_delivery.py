@@ -45,19 +45,28 @@ def read_advisory(conn, run_id, recipient, artifact_ref):
 
 
 def _record(conn, run, ref, sha, reader, recipient, task_id, turn, call, kind, parser, locator,
-            *, via=None, text=None, stage="TOOL_RESULT_PRODUCED"):
+            *, via=None, text=None, stage="TOOL_RESULT_PRODUCED", native_receipt=None, pool_id=None):
     task = conn.execute("SELECT scope,goal_version FROM v6_decision_tasks WHERE run_id=? AND task_id=?",
                         (run, task_id)).fetchone()
     if not task:
         return
     root = conn.execute("SELECT thread_id FROM p0_roots WHERE run_id=? AND task_id=? AND thread_id=?",
                         (run, task_id, recipient)).fetchone()
-    seat = "LEAD" if task["scope"] == "run" and root else "ASSISTANT"
+    seat = "LEAD" if task["scope"] == "run" and (root or native_receipt) else "ASSISTANT"
     reader_seat = seat if reader == recipient else "ASSISTANT"
     fact = dict(scope_id=run, decision_scope=task["scope"], goal_version=task["goal_version"],
                 task_id=task_id, reader_id=reader, reader_seat=reader_seat, recipient_id=recipient,
                 recipient_seat=seat, turn_id=turn, call_id=call, artifact_ref=ref,
                 sha256=sha, delivery_kind=kind, parser_version=parser, range_spec=locator)
+    if not pool_id:
+        route = conn.execute("SELECT pool_id,provider FROM p0_roots WHERE run_id=? AND task_id=? ORDER BY attempt DESC LIMIT 1",
+                             (run, task_id)).fetchone()
+        from .pools import pool_for_provider
+        pool_id = (route[0] or pool_for_provider(route[1])) if route else None
+    if pool_id:
+        fact["pool_id"] = pool_id
+    if native_receipt:
+        fact["native_receipt"] = native_receipt
     if via:
         fact["via"] = via
     if kind == "SUMMARY":
@@ -196,7 +205,7 @@ def _archived_reads(conn, run, cursor, recipient, ref):
                    artifact_ref=ref, sha256=row["sha256"], delivery_kind=kind, parser_version=parser, range_spec=loc)
 
 
-def receipt_metadata(conn, scope_id, as_of_seq, recipient_seat, artifact_ref, *, kinds=()):
+def receipt_metadata(conn, scope_id, as_of_seq, recipient_seat, artifact_ref, *, kinds=(), pool_id=None):
     """Instance-level receipt locators and coverage at the cursor. Never load original bytes."""
     facts = []
     for seq, payload in conn.execute("""SELECT event_id,json_remove(payload_json,'$.text') FROM events e
@@ -217,7 +226,8 @@ def receipt_metadata(conn, scope_id, as_of_seq, recipient_seat, artifact_ref, *,
         facts.extend(fact for fact in _archived_reads(conn, scope_id, as_of_seq, recipient_seat, artifact_ref)
                      if (fact["recipient_id"], fact["turn_id"], fact["call_id"]) not in known)
         facts.sort(key=lambda fact: fact["event_seq"])
-    return [fact for fact in facts if not kinds or fact["delivery_kind"] in kinds]
+    return [fact for fact in facts if (not kinds or fact["delivery_kind"] in kinds)
+            and (pool_id is None or fact.get("pool_id", pool_id) == pool_id)]
 
 
 def process_reference_receipts(conn, run, goal_version, cited_refs):
@@ -587,7 +597,7 @@ def _read_quotations(conn, meta, reads):
 
 
 def _record_block(conn, root, turn, message_id, reader, text, refs, *, module_report, as_of_seq,
-                  source_quotations, stage):
+                  source_quotations, stage, allow_summary):
     """Use the cited block or sealed finding as the common basis for both kinds of receipt."""
     run, recipient = root["run_id"], root["thread_id"]
     from .v62_sources import head_seq
@@ -608,7 +618,7 @@ def _record_block(conn, root, turn, message_id, reader, text, refs, *, module_re
                             (run,ref)).fetchone()
         if not meta:
             continue
-        reads = [r for r in receipt_metadata(conn, run, cursor, reader, ref)
+        reads = [r for r in receipt_metadata(conn, run, cursor, reader, ref, pool_id=root.get("pool_id"))
                  if r["reader_id"] == reader and
                  (r["delivery_kind"] == "RAW_SPAN" or r["range_spec"]["unit"] == "json")]
         if reads:
@@ -658,21 +668,25 @@ def _record_block(conn, root, turn, message_id, reader, text, refs, *, module_re
             for fact, spec in proven:
                 summaries[ref] = fact["sha256"]
                 _record(conn, run, ref, fact["sha256"], fact["reader_id"], recipient, root["task_id"], turn, message_id,
-                        "RAW_SPAN", fact["parser_version"], spec, via=spec.get("receipt_id") or fact["event_seq"], stage=stage)
+                        "RAW_SPAN", fact["parser_version"], spec, via=spec.get("receipt_id") or fact["event_seq"], stage=stage,
+                        native_receipt=root.get("native_receipt"), pool_id=root.get("pool_id"))
+    if not allow_summary:
+        return
     for ref, sha in summaries.items():
         _record(conn, run, ref, sha, reader, recipient, root["task_id"], turn, message_id, "SUMMARY",
-                MESSAGE_VIEW, {"unit": "document"}, text=text, via=module_report, stage=stage)
+                MESSAGE_VIEW, {"unit": "document"}, text=text, via=module_report, stage=stage,
+                native_receipt=root.get("native_receipt"), pool_id=root.get("pool_id"))
 
 
 def record_message(conn, root, turn, message_id, reader, text, refs=(), *, module_report=None, as_of_seq=None,
-                   source_quotations=(), stage="PARENT_RECEIVED"):
+                   source_quotations=(), stage="PARENT_RECEIVED", allow_summary=True):
     """Native prose and the typed fields of a signed report use the same evidence ledger."""
     if not text or not reader or not root["task_id"]:
         return
     blocks = ((text, refs),) if module_report else _message_blocks(text)
     for body, sources in blocks:
         _record_block(conn, root, turn, message_id, reader, body, sources, module_report=module_report,
-                      as_of_seq=as_of_seq, source_quotations=source_quotations, stage=stage)
+                      as_of_seq=as_of_seq, source_quotations=source_quotations, stage=stage, allow_summary=allow_summary)
 
 
 def _report_quotations(conn, run, scope, quotes):
@@ -742,39 +756,246 @@ def record_report(conn, root, turn, message_id, report, *, stage="TOOL_RESULT_PR
                        module_report=ref, as_of_seq=owner[2], source_quotations=bound, stage=stage)
 
 
-def record_native_message(conn, root, turn, item):
-    """Read incoming transport evidence at the parent thread, never the child's outgoing draft."""
-    parent, run = root["thread_id"], root["run_id"]
-    if item.get("type") == "collabAgentToolCall":
-        if (item.get("senderThreadId") != parent or item.get("status") != "completed" or
-                item.get("tool") not in {"wait", "waitAgent", "wait_agent"}):
-            return
-        messages = [(child, state.get("message")) for child,state in (item.get("agentsStates") or {}).items()
-                    if state.get("status") == "completed" and child in item.get("receiverThreadIds", ())]
-    elif item.get("type") == "agent_message":
-        from .v62_modules import NATIVE_COMMISSION
-        author = item.get("author")
-        if item.get("recipient") not in (parent, "/root") or not author:
-            return
-        matches = {r[0] for r in conn.execute("""SELECT json_extract(payload_json,'$.child') FROM events
-            WHERE run_id=? AND actor=? AND kind=? AND json_extract(payload_json,'$.task_name')=?
-            AND json_extract(payload_json,'$.child') IS NOT NULL""",
-            (run, parent, NATIVE_COMMISSION, author.removeprefix("/root/")))}
-        child = next(iter(matches)) if len(matches) == 1 else author
-        messages = [(child, p.get("text")) for p in item.get("content", ()) if p.get("type") == "input_text"]
-    else:
+NATIVE_RECEIVED = "gx.native_message.received"
+NATIVE_ATTRIBUTED = "gx.native_message.attributed"
+CHILD_TURN = "gx.native.turn.observed"
+CHILD_OUTPUT = "gx.native.output.observed"
+
+
+def _native_event(conn, run, subject, key, kind):
+    return conn.execute("""SELECT event_id,payload_json FROM events
+        WHERE subject_kind=? AND subject_id=? AND run_id=? AND kind=? ORDER BY event_id LIMIT 1""",
+        (subject, key, run, kind)).fetchone()
+
+
+def _native_child(conn, receipt, *, require_verified=True):
+    """Use the commission active at receipt. An outstanding named spawn may bind later."""
+    from .v62_modules import NATIVE_COMMISSION
+    parent, author, run = receipt["parent_thread_id"], receipt["author"], receipt["run_id"]
+    cursor, pool = receipt["receipt_cursor"], receipt["pool_id"]
+    if cursor is None:
         return
-    for child, body in messages:
-        if isinstance(body,str) and conn.execute("""SELECT 1 FROM p0_native_child_meters
-                WHERE run_id=? AND child_id=? AND parent_id=? AND metadata_verified""", (run,child,parent)).fetchone():
-            message_id = item.get("id") or _digest(body)
-            # Freeze the sender's reads at receipt. Re-observing the same transport notification
-            # after another read cannot change its basis; _record independently deduplicates each fact.
-            key = ids.sha256_of_obj([parent, child, turn, message_id, _digest(body)])
-            received = conn.execute("""SELECT event_id FROM events WHERE subject_kind='native_message'
-                AND subject_id=? AND run_id=? AND kind='gx.native_message.received'""", (key,run)).fetchone()
-            cursor = received[0] if received else store.append_event(conn, run_id=run, actor=parent,
-                kind="gx.native_message.received", subject_kind="native_message", subject_id=key,
-                payload=dict(sender=child, recipient=parent, turn_id=turn, message_id=message_id,
-                             content_sha256=_digest(body), observed_stage="PARENT_RECEIVED", model_input_status="UNOBSERVED"))
-            record_message(conn, root, turn, message_id, child, body, as_of_seq=cursor)
+    named = author.startswith("/")
+    name = author.rsplit("/", 1)[-1]
+    field = "task_name" if named else "child"
+    events = conn.execute(f"""SELECT event_id,payload_json FROM events WHERE run_id=? AND actor=? AND kind=?
+        AND COALESCE(json_extract(payload_json,'$.pool_id'),?)=?
+        AND json_extract(payload_json,'$.{field}')=? AND event_id<=?
+        AND (json_extract(payload_json,'$.work_kind') IS NOT NULL OR json_extract(payload_json,'$.activity_call_id') IS NOT NULL
+             OR json_extract(payload_json,'$.spawn_call_id') IS NOT NULL)
+        ORDER BY event_id DESC LIMIT 1""", (run, parent, NATIVE_COMMISSION, pool, pool, name if named else author, cursor))
+    record = next(iter(events), None)
+    binding = json.loads(record[1]) if record else {}
+    if named and not binding.get("child"):
+        # Only a recorded assignment can be completed by a later binding.
+        if not binding:
+            return
+        later = conn.execute("""SELECT payload_json FROM events WHERE run_id=? AND actor=? AND kind=? AND event_id>?
+            AND COALESCE(json_extract(payload_json,'$.pool_id'),?)=? AND json_extract(payload_json,'$.task_name')=?
+            AND json_extract(payload_json,'$.turn')=? ORDER BY event_id LIMIT 1""",
+            (run, parent, NATIVE_COMMISSION, cursor, pool, pool, name, binding.get("turn"))).fetchone()
+        binding = json.loads(later[0]) if later else binding
+    child = binding.get("child") if named else author
+    meter = conn.execute("""SELECT m.owner_turn FROM p0_native_child_meters m JOIN p0_roots r
+        ON r.run_id=m.run_id AND r.thread_id=m.root_id
+        WHERE m.run_id=? AND m.child_id=? AND m.parent_id=? AND (m.metadata_verified OR ?=0)
+        AND COALESCE(r.pool_id,?)=?""", (run, child, parent, int(require_verified), pool, pool)).fetchone()
+    if not meter:
+        return
+    return child, (binding.get("work_call_id") or binding.get("activity_call_id") or binding.get("spawn_call_id")), (
+        binding.get("turn") or receipt.get("owner_turn") or meter[0])
+
+
+def _child_turn_at(conn, receipt, child, assignment, owner_turn):
+    run, pool, cursor = receipt["run_id"], receipt["pool_id"], receipt["receipt_cursor"]
+    # The child and its successive work live in their own turn timeline. A parent may wait many times.
+    row = conn.execute("""SELECT json_extract(payload_json,'$.child_turn_id') FROM events
+        WHERE run_id=? AND subject_kind='native_child' AND subject_id=? AND kind IN (?,?)
+          AND json_extract(payload_json,'$.pool_id')=? AND event_id<=?
+          AND (? IS NULL OR json_extract(payload_json,'$.assignment')=?)
+        ORDER BY event_id DESC LIMIT 1""", (run, child, CHILD_TURN, CHILD_OUTPUT, pool, cursor, assignment, assignment)).fetchone()
+    if row:
+        return row[0]
+    # Pre-adapter native turns retain their owner in the metering ledger. Only a unique
+    # work turn is a reliable fallback; a later, unrelated turn must not win by row order.
+    turns = list(conn.execute("""SELECT turn_id FROM p0_native_child_usage
+        WHERE child_id=? AND owner_turn=? LIMIT 2""", (child, owner_turn)))
+    return turns[0][0] if len(turns)==1 else None
+
+
+def _child_final(conn, run, pool, child, turn):
+    from .codex_message_adapter import final_message
+    terminal = conn.execute("""SELECT 1 FROM events WHERE run_id=? AND subject_kind='native_child' AND subject_id=?
+        AND kind=? AND json_extract(payload_json,'$.pool_id')=? AND json_extract(payload_json,'$.child_turn_id')=?
+        AND json_extract(payload_json,'$.status')='completed'""", (run,child,CHILD_TURN,pool,turn)).fetchone()
+    if not terminal:
+        return
+    items = [json.loads(row[0]) for row in conn.execute("""SELECT payload_json FROM events
+        WHERE run_id=? AND subject_kind='native_child' AND subject_id=? AND kind=?
+          AND json_extract(payload_json,'$.pool_id')=? AND json_extract(payload_json,'$.child_turn_id')=?
+        ORDER BY event_id""", (run, child, CHILD_OUTPUT, pool, turn))]
+    return final_message(items)
+
+
+def _assignment(conn, run, pool, child, parent):
+    from .v62_modules import NATIVE_COMMISSION
+    row = conn.execute("""SELECT COALESCE(json_extract(payload_json,'$.work_call_id'),
+        json_extract(payload_json,'$.activity_call_id'),json_extract(payload_json,'$.spawn_call_id')) FROM events
+        WHERE run_id=? AND kind=? AND actor=? AND COALESCE(json_extract(payload_json,'$.pool_id'),?)=?
+        AND json_extract(payload_json,'$.child')=? AND COALESCE(json_extract(payload_json,'$.work_call_id'),
+        json_extract(payload_json,'$.activity_call_id'),json_extract(payload_json,'$.spawn_call_id')) IS NOT NULL
+        ORDER BY event_id DESC LIMIT 1""", (run, NATIVE_COMMISSION, parent, pool, pool, child)).fetchone()
+    return row[0] if row else None
+
+
+def record_child_item(conn, run, pool, child, turn, item):
+    """Keep the public output identity and its content digest for a subsequent completion."""
+    if item.get("type") != "agentMessage" or not item.get("id") or not (item.get("text") or "").strip():
+        return
+    parent = _child_observed(conn, run, pool, child, turn, CHILD_OUTPUT, item["id"],
+                             dict(type="agentMessage", phase=item.get("phase"), text_sha256=_digest(item["text"])))
+    if parent and _child_final(conn, run, pool, child, turn):
+        resolve_native_messages(conn, run, pool, parent)
+
+
+def _child_observed(conn, run, pool, child, turn, kind, item_id, fields):
+    parent = conn.execute("""SELECT m.parent_id FROM p0_native_child_meters m JOIN p0_roots r
+        ON r.run_id=m.run_id AND r.thread_id=m.root_id WHERE m.run_id=? AND m.child_id=?
+        AND COALESCE(r.pool_id,?)=?""", (run, child, pool, pool)).fetchone()
+    if not parent or not turn:
+        return
+    key = ids.sha256_of_obj([pool,child,turn,item_id])
+    exists = conn.execute("""SELECT 1 FROM events WHERE run_id=? AND subject_kind='native_child'
+        AND subject_id=? AND kind=? AND json_extract(payload_json,'$.entry_id')=?""",(run,child,kind,key)).fetchone()
+    if not exists:
+        store.append_event(conn, run_id=run, kind=kind, subject_kind="native_child", subject_id=child,
+            actor=child, payload=dict(pool_id=pool, child_turn_id=turn, entry_id=key,
+                                      assignment=_assignment(conn,run,pool,child,parent[0]), **fields))
+    return parent[0]
+
+
+def record_child_turn(conn, run_id, pool_id, child_thread_id, turn):
+    """Use public turn and output facts even when they arrive in separate notifications."""
+    child, tid, status = child_thread_id, turn.get("id"), turn.get("status")
+    if not tid or not status:
+        return
+    for item in turn.get("items", ()):
+        record_child_item(conn,run_id,pool_id,child,tid,item)
+    parent = _child_observed(conn,run_id,pool_id,child,tid,CHILD_TURN,status,dict(status=status))
+    if parent and status in ("completed", "failed", "interrupted"):
+        resolve_native_messages(conn, run_id, pool_id, parent)
+
+
+def _project_native(conn, key, receipt):
+    cursor = receipt["receipt_cursor"]
+    if cursor is None or receipt["content_visibility"] != "plaintext" or not (receipt["payload"] or "").strip():
+        return
+    owner = _native_child(conn, receipt)
+    if not owner:
+        return
+    child, assignment, owner_turn = owner
+    run, pool = receipt["run_id"], receipt["pool_id"]
+    child_turn = receipt.get("child_turn_id") or _child_turn_at(conn, receipt, child, assignment, owner_turn)
+    phase = receipt["phase"]
+    completed = phase == "completed"  # V1 reports per-child work status directly.
+    if phase in ("FINAL_ANSWER", "unframed"):
+        final = _child_final(conn, run, pool, child, child_turn)
+        completed = final is not None and final["text_sha256"] == _digest(receipt["payload"])
+        if phase == "FINAL_ANSWER" and not completed:
+            return
+    elif not completed and phase != "MESSAGE":
+        return
+    work = receipt.get("work_identity") or _work_id(receipt,child,assignment,child_turn,owner_turn)
+    if phase == "completed" and receipt.get("work_identity"):
+        first = conn.execute("""SELECT subject_id,payload_json FROM events WHERE run_id=? AND actor=? AND kind=?
+            AND json_extract(payload_json,'$.work_identity')=? AND json_extract(payload_json,'$.phase')='completed'
+            AND json_extract(payload_json,'$.receipt_cursor') IS NOT NULL ORDER BY event_id LIMIT 1""",
+            (run,receipt["parent_thread_id"],NATIVE_RECEIVED,work)).fetchone()
+        if first is not None and first[0] != key:
+            _project_native(conn, first[0], json.loads(first[1]))
+            return
+    identity = receipt["native_item_id"] or (work if phase == "completed" else key)
+    subject = ids.sha256_of_obj([pool,receipt["parent_thread_id"],child,identity])
+    if _native_event(conn,run,"native_work_result",subject,NATIVE_ATTRIBUTED):
+        return
+    root = dict(run_id=run, task_id=receipt["task_id"], thread_id=receipt["parent_thread_id"],
+                pool_id=pool, native_receipt=key)
+    record_message(conn,root,receipt["parent_turn_id"],receipt["native_item_id"] or receipt["call_id"] or identity,child,receipt["text"],as_of_seq=cursor,
+                   allow_summary=completed)
+    if phase == "unframed" and not completed:
+        # Its exact forwarded spans are deliverable now. A later native completion
+        # may prove it was the final answer using the same frozen receipt.
+        return
+    refs = [r[0] for r in conn.execute("""SELECT DISTINCT subject_id FROM events WHERE run_id=? AND actor=?
+        AND kind=? AND json_extract(payload_json,'$.native_receipt')=?""",(run, root["thread_id"], EVENT, key))]
+    store.append_event(conn,run_id=run,kind=NATIVE_ATTRIBUTED,subject_kind="native_work_result",subject_id=subject,
+        actor=root["thread_id"],payload=dict(observation_id=key, native_item_id=receipt["native_item_id"],
+        pool_id=pool,work_identity=work,sender_thread_id=child,child_turn_id=child_turn,
+        parent_thread_id=root["thread_id"],parent_turn_id=receipt["parent_turn_id"],task_id=root["task_id"],
+        receipt_cursor=cursor,artifact_refs=refs))
+
+
+def _work_id(receipt, child, assignment, child_turn, owner_turn):
+    return ids.sha256_of_obj([receipt["pool_id"], receipt["parent_thread_id"], child,
+                              assignment or child_turn or owner_turn])
+
+
+def record_native_message(conn, root, turn, item, *, pool_id=None, receipt_cursor=None, historical=False,
+                          observation_id=None):
+    """Freeze the receiving task and reading checkpoint on the first provable parent delivery."""
+    from .codex_message_adapter import observations
+    from .pools import OAUTH_POOL
+    from .v62_sources import head_seq
+    parent, run = root["thread_id"], root["run_id"]
+    pool = pool_id or root.get("pool_id") or OAUTH_POOL
+    if root.get("pool_id") and root["pool_id"] != pool:
+        return
+    for obs in observations(parent, item):
+        # No body-derived identities: id-less live observations are distinct facts.
+        token = obs.native_item_id or obs.call_id or observation_id or ids.new_id("host_event")
+        key = ids.sha256_of_obj([pool,parent,obs.sender if obs.call_id else None,
+                                 turn if obs.call_id else None,token])
+        old = _native_event(conn,run,"native_message",key,NATIVE_RECEIVED)
+        if not old and (obs.native_item_id or obs.call_id):
+            # An already-accounted pre-adapter item retains its original projection.
+            # Its explicit transport ID is still trustworthy within the old pool-bound thread.
+            legacy = conn.execute("""SELECT 1 FROM events WHERE run_id=? AND actor=? AND kind=?
+                AND json_type(payload_json,'$.pool_id') IS NULL AND json_extract(payload_json,'$.message_id')=?
+                AND (? IS NULL OR (json_extract(payload_json,'$.sender')=? AND json_extract(payload_json,'$.turn_id')=?))
+                LIMIT 1""", (run,parent,NATIVE_RECEIVED,obs.native_item_id or obs.call_id,obs.call_id,obs.sender,turn)).fetchone()
+            if legacy:
+                continue
+        if old:
+            receipt = json.loads(old[1])
+        else:
+            cursor = receipt_cursor if historical or receipt_cursor is not None else head_seq(conn)
+            receipt = dict(pool_id=pool,native_item_id=obs.native_item_id,call_id=obs.call_id,observation_id=key,
+                 run_id=run,task_id=root["task_id"],module_instance_id=root.get("module_instance_id"),
+                 parent_thread_id=parent, parent_turn_id=turn, receipt_cursor=cursor,author=obs.sender,
+                 phase=obs.phase,call_status=obs.call_status,content_visibility=obs.content_visibility,
+                 text=obs.text,payload=obs.payload,content_sha256=_digest(obs.text) if obs.text is not None else None,
+                 observed_stage="PARENT_RECEIVED",model_input_status="UNOBSERVED",
+                 recipient=parent,turn_id=turn,message_id=obs.native_item_id or obs.call_id,sender=obs.sender)
+            owner = _native_child(conn, receipt, require_verified=False)
+            receipt.update(work_identity=None, child_turn_id=None, sender_thread_id=None, artifact_refs=[])
+            if owner:
+                child, assignment, owner_turn = owner
+                child_turn = _child_turn_at(conn, receipt, child, assignment, owner_turn)
+                receipt.update(sender_thread_id=child, child_turn_id=child_turn, owner_turn=owner_turn,
+                               sender=child, work_identity=_work_id(receipt,child,assignment,child_turn,owner_turn))
+            store.append_event(conn,run_id=run,kind=NATIVE_RECEIVED,subject_kind="native_message",subject_id=key,
+                               actor=parent,payload=receipt)
+        _project_native(conn,key,receipt)
+
+
+def resolve_native_messages(conn, run_id, pool_id, parent_thread_id):
+    """A verified binding or terminal item can complete a previously observed receipt."""
+    for row in conn.execute("""SELECT e.subject_id,e.payload_json FROM events e WHERE e.run_id=? AND e.actor=?
+        AND e.kind=? AND json_extract(e.payload_json,'$.pool_id')=?
+        AND json_extract(e.payload_json,'$.content_visibility')='plaintext'
+        AND json_extract(e.payload_json,'$.receipt_cursor') IS NOT NULL
+        AND json_extract(e.payload_json,'$.phase') IN ('unframed','FINAL_ANSWER','completed','MESSAGE') AND NOT EXISTS
+        (SELECT 1 FROM events a WHERE a.run_id=e.run_id AND a.kind=?
+        AND json_extract(a.payload_json,'$.observation_id')=e.subject_id) ORDER BY e.event_id""",
+        (run_id, parent_thread_id,NATIVE_RECEIVED,pool_id,NATIVE_ATTRIBUTED)):
+        _project_native(conn, row[0], json.loads(row[1]))

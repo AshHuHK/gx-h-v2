@@ -112,17 +112,33 @@ def resolve_subject(conn, call, subject):
     return matches.pop()
 
 
+def work_activity(item, sender):
+    """Read the native parent activity's operation and target threads (V1/V2)."""
+    if item.get("type") == "subAgentActivity":
+        kind = {"started": "spawn", "interacted": "interaction"}.get(item.get("kind"))
+        targets = [item.get("agentThreadId")]
+    elif item.get("type") == "collabAgentToolCall" and item.get("senderThreadId", sender) == sender:
+        kind = {"spawnAgent": "spawn", "spawn_agent": "spawn",
+                "sendInput": "followup", "send_input": "followup",
+                "followupTask": "followup"}.get(item.get("tool"))
+        targets = item.get("receiverThreadIds") or item.get("receiver_thread_ids") or ()
+    else:
+        return None
+    if kind:
+        return kind, tuple(target for target in targets if _text(target) and target != sender)
+
+
 def observe(conn, *, project_ref, session_id, parent_thread_id, turn_id, item, phase):
     """Accept only official item frames or items read from their exact saved turn."""
     if not isinstance(item, Mapping):
         return None
-    collab = item.get("type") == "collabAgentToolCall" and item.get("tool") == "spawnAgent"
-    activity = item.get("type") == "subAgentActivity" and item.get("kind") == "started"
-    if not (collab or activity):
+    activity = work_activity(item, parent_thread_id)
+    if not activity or activity[0] != "spawn":
         return None
     item_id = item.get("id")
     if not all(map(_text, (project_ref, session_id, parent_thread_id, turn_id, item_id))):
         return None
+    collab = item["type"] == "collabAgentToolCall"
     if collab and item.get("senderThreadId") != parent_thread_id:
         return None
 
@@ -131,16 +147,10 @@ def observe(conn, *, project_ref, session_id, parent_thread_id, turn_id, item, p
     locator = {"parent_thread_id": parent_thread_id, "turn_id": turn_id, "item_id": item_id}
     requested = {k: ids.sha256_of_obj(item[k]) for k in ("prompt", "model", "reasoningEffort")
                  if collab and item.get(k) is not None}
-    child = None
-    if phase == "completed":
-        if activity:
-            child = item.get("agentThreadId")
-        elif item.get("status") == "completed":
-            receivers = item.get("receiverThreadIds")
-            if isinstance(receivers, list) and len(receivers) == 1:
-                child = receivers[0]
-    child = child if _text(child) and child not in (session_id, parent_thread_id) else None
-    path = _agent_path(item.get("agentPath")) if activity and child else None
+    targets = activity[1]
+    completed = phase == "completed" and (not collab or item.get("status") == "completed")
+    child = targets[0] if completed and len(targets) == 1 and targets[0] != session_id else None
+    path = _agent_path(item.get("agentPath")) if child else None
     state = "runtime_created" if child else "creation_pending" if phase == "started" else "outcome_unknown"
 
     with store.transaction(conn):

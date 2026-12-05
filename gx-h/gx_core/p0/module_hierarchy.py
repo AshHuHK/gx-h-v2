@@ -868,14 +868,14 @@ def has_unseen_child_wake(
     )
 
 
-def is_readonly_diagnostic(module_row: Any) -> bool:
+def is_readonly_background_seat(module_row: Any) -> bool:
     if module_row is None:
         return False
     try:
         grant = json.loads(module_row["grant_json"] or "{}")
     except (ValueError, KeyError, TypeError):
         return False
-    return bool(isinstance(grant, dict) and grant.get("diagnostic_readonly"))
+    return bool(isinstance(grant, dict) and (grant.get("diagnostic_readonly") or grant.get("closeout_audit")))
 
 
 def report_has_counterevidence(
@@ -918,7 +918,7 @@ def exempt_from_run_closeout(
     if module_row is None:
         return False
     mid = module_row["module_instance_id"]
-    is_exempt_role = is_readonly_diagnostic(module_row) or is_ordinary_consultation(conn, mid)
+    is_exempt_role = is_readonly_background_seat(module_row) or is_ordinary_consultation(conn, mid)
     if not is_exempt_role:
         return False
     if report_ref is not None and report_has_counterevidence(conn, run_id, report_ref):

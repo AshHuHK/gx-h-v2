@@ -16,6 +16,12 @@ def notify(study, child, key, body, *, wait=False):
     lead = study.lead
     if wait:
         method = "item/completed"
+        # This fixture submits a distinct child answer per key. A V1 wait only observes
+        # it; emitting the native work operation keeps repeated waits separate from new work.
+        study.roots._observe(SimpleNamespace(message={"method":method, "params":{
+            "threadId":lead.thread, "turnId":lead.turn, "item":{
+                "type":"collabAgentToolCall", "tool":"sendInput", "status":"completed",
+                "id":f"child-work-{key}", "senderThreadId":lead.thread, "receiverThreadIds":[child]}}}))
         item = {"type": "collabAgentToolCall", "tool": "wait", "status": "completed", "id": key,
                 "senderThreadId": lead.thread, "receiverThreadIds": [child],
                 "agentsStates": {child: {"status": "completed", "message": body}}}

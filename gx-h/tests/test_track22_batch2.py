@@ -5,9 +5,7 @@ Covers all Batch 2 fixes:
    ("整理文献、无需计算" 3-field delegation routes to OAuth science_analysis, not Kimi compute_design).
 2. Two-generation minimal idempotency key compatibility (pre-Track-2.1 keyless retry reserves 0 extra
    budget instead of 7+6=13; explicit-key same-param retry avoids false IdempotencyConflict).
-3. Active native subagent fallback guard blocking duplicate paid GX fallback while the same
-   delegation's native child is still active, while preserving Lead's freedom to launch a second
-   independent review (isolated / distinct operation_key / after child completion).
+3. Independent formal delegation while native work is active, with idempotent business-key replay.
 4. ToolPrior extraction & store divergence preservation (two manuals with opposite findings on the
    same method version both survive and coexist) and retracted-state preservation on resubmission.
 5. Catalog receipt returning BOTH verified dedicated and verified generic hints through the real
@@ -219,10 +217,8 @@ class Track22Batch2Tests(unittest.TestCase):
                 "open-legacy-exp-conflict",
             )
 
-    def test_03_active_native_subagent_blocks_duplicate_paid_fallback_while_preserving_independent_review(self):
-        """While a native subagent for the same delegation is still active, switching to a keyless paid
-        GX fallback seat is refused (0 duplicate modules/budget); Lead retains freedom to open an
-        independent review (isolated or explicit operation_key) or a new consultation after completion."""
+    def test_03_active_native_subagent_allows_independent_review_and_key_replay(self):
+        """An existing native worker does not veto a Lead delegation."""
         study = _open_wave25_study(self)
         _, txt_ref = study.materials[0], study.materials[1]
         lead = study.lead
@@ -244,15 +240,12 @@ class Track22Batch2Tests(unittest.TestCase):
             "input_refs": [txt_ref],
             "consultation_kind": "consultation",
         }
-        # (a) Keyless consultation fallback is blocked while native child is active
-        with self.assertRaises(ScopeDenied) as ctx:
-            study.call(lead, v62_native.OPEN, fallback_args, "fallback-while-active")
-        self.assertEqual(ctx.exception.details.get("reason"), "native_subagent_still_active")
-        self.assertEqual(
-            study.conn.execute("SELECT COUNT(*) FROM v62_modules WHERE run_id=?", (study.run_id,)).fetchone()[0],
-            0,
-        )
-        self.assertEqual(dict(budgets.state(study.conn, parent_budget_ref)["reserved"]), reserved_before)
+        fallback = study.call(lead, v62_native.OPEN, fallback_args, "fallback-while-active")
+        reserved_after = dict(budgets.state(study.conn, parent_budget_ref)["reserved"])
+        self.assertNotEqual(reserved_before, reserved_after)
+        replay = study.call(lead, v62_native.OPEN, fallback_args, "retry-while-active")
+        self.assertEqual(replay["module_instance_id"], fallback["module_instance_id"])
+        self.assertEqual(dict(budgets.state(study.conn, parent_budget_ref)["reserved"]), reserved_after)
 
         # (b) Lead's intentional independent second review on the same question is ALLOWED:
         #     (i) isolated blind review
@@ -294,7 +287,7 @@ class Track22Batch2Tests(unittest.TestCase):
             )
 
         after_done = study.call(lead, v62_native.OPEN, fallback_args, "fallback-after-native-done")
-        self.assertTrue(after_done["module_instance_id"].startswith("module_"))
+        self.assertEqual(after_done["module_instance_id"], fallback["module_instance_id"])
 
     def test_04_toolprior_two_manuals_divergence_and_retracted_preservation(self):
         """(a) Two manuals with opposite opinions on the same method version in one consultation report

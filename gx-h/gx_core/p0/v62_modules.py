@@ -2,7 +2,6 @@
 
 from collections import Counter
 import json
-import re
 from dataclasses import dataclass
 
 from .. import budgets
@@ -934,214 +933,80 @@ def _parallel_slot_error(open_count, max_parallel, *, caller_scope="run"):
 
 
 NATIVE_COMMISSION = "v62.native.consultation.commission"
+NATIVE_INTERACTION = "v62.native.consultation.interaction"
 
 
-def _commission_question(text):
-    return ids.sha256_of_obj(" ".join(text.strip(" .!?;。！？；\n").casefold().split()))
-
-
-def _commission_prompt(text):
-    # Retain question and material identities, without logging a native assistant's prompt.
-    refs = set(re.findall(r"gxa_[0-9a-z]+", text))
-    for ref in refs:
-        text = text.replace(ref, "")
-    # Delivery instructions shared by different commissions are not research questions.
-    principal = next((part.strip() for part in re.split(r"[。！？；\n]|(?<=[.!?;])\s+", text) if part.strip()), "")
-    words = re.findall(r"[\w-]+", principal.casefold())
-    subjects = [(len(words) - 1, _commission_question(" ".join(words[1:])))] if len(words) >= 3 else []
-    return dict(subjects=subjects,
-                questions=sorted({_commission_question(part) for part in (text, principal) if part.strip()}),
-                material_refs=sorted(refs))
-
-
-def observe_native_commission(conn, run_id, method, params):
-    """Join the official spawn request and child activity by parent, turn and child task name."""
-    item = params.get("item") or {}
+def observe_native_commission(conn, run_id, method, params, *, pool_id=None):
+    """Record native call and thread bindings; Codex owns dispatch and worker lifecycle."""
+    from ..hostobs.native_spawn import work_activity
+    from . import pools
     parent, turn = params.get("threadId"), params.get("turnId")
-    if not parent or not turn:
-        return
-    facts = []
-    if (method == "rawResponseItem/completed" and item.get("type") == "function_call"
-            and item.get("name") == "spawn_agent" and item.get("namespace") in (None, "collaboration", "multi_agent")):
+    item = params.get("item") or {}
+    if method == "rawResponseItem/completed" and item.get("type") == "function_call":
+        kind = {"spawn_agent": "spawn", "followup_task": "followup"}.get(item.get("name"))
+        if kind is None or item.get("namespace") not in (None, "collaboration", "multi_agent"):
+            return
         try:
             args = json.loads(item.get("arguments") or "{}")
         except (ValueError, TypeError):
             return
-        if isinstance(args, dict) and args.get("task_name") and isinstance(args.get("message"), str):
-            facts.append(dict(task_name=args["task_name"], spawn_call_id=item.get("call_id"),
-                              **_commission_prompt(args["message"])))
-    elif method == "rawResponseItem/completed" and item.get("call_id"):
-        call_id = item["call_id"]
-        if (item.get("type") == "function_call" and item.get("name") == "wait_agent"
-                and item.get("namespace") in (None, "collaboration", "multi_agent", "multi_agent_v1")):
-            try:
-                args = json.loads(item.get("arguments") or "{}")
-            except (ValueError, TypeError):
-                return
-            namespace = item.get("namespace")
-            if not isinstance(args, dict) or (namespace == "collaboration" and "targets" in args):
-                return
-            targets = args.get("targets")
-            if namespace == "multi_agent_v1" and not (isinstance(targets, list) and targets):
-                return
-            facts.append(dict(wait_request=call_id, targets=targets if isinstance(targets, list) else []))
-        elif item.get("type") == "function_call_output":
-            req = conn.execute("""SELECT payload_json FROM events WHERE run_id=? AND actor=? AND kind=?
-                AND json_extract(payload_json,'$.turn')=? AND json_extract(payload_json,'$.wait_request')=?
-                LIMIT 1""", (run_id, parent, NATIVE_COMMISSION, turn, call_id)).fetchone()
-            if req is None:
-                return
-            output = item.get("output")
-            if isinstance(output, list) and len(output) == 1 and isinstance(output[0], dict):
-                output = output[0].get("text")
-            try:
-                result = json.loads(output) if isinstance(output, str) else output
-            except ValueError:
-                return
-            if not isinstance(result, dict) or result.get("timed_out") is not True:
-                return
-            targets = store.loads(req, "payload_json").get("targets", [])
-            # V2 waits on the entire mailbox. Attribute its timeout only to a unique live child.
-            children = check_existing_delegation_status(conn, run_id, parent_thread_id=parent)["active_native_children"]
-            children = [child for child in children if not targets or child["child_id"] in targets]
-            if targets or len(children) == 1:
-                facts.extend(dict(wait_call_id=call_id, child=child["child_id"], commission_turn=child["owner_turn"])
-                             for child in children)
-    elif method in ("item/started", "item/completed"):
-        if item.get("type") == "subAgentActivity" and item.get("kind") == "started":
-            path = item.get("agentPath") or ""
-            if path and item.get("agentThreadId"):
-                facts.append(dict(task_name=path.rsplit("/", 1)[-1], child=item["agentThreadId"],
-                                  activity_call_id=item.get("id")))
-        elif (item.get("type") == "collabAgentToolCall" and item.get("tool") in ("spawnAgent","spawn_agent")
-              and isinstance(item.get("prompt"), str)):
-            facts.extend(dict(child=child, spawn_call_id=item.get("id"), **_commission_prompt(item["prompt"]))
-                         for child in item.get("receiverThreadIds", ()))
-    for fact in facts:
-        if not conn.execute("SELECT 1 FROM p0_roots WHERE run_id=? AND thread_id=?", (run_id, parent)).fetchone():
+        if not isinstance(args, dict):
             return
-        key = ids.sha256_of_obj([parent,turn,fact])
+        call_id = item.get("call_id")
+        target = args.get("target") if kind == "followup" else args.get("task_name")
+        name = target.rsplit("/", 1)[-1] if isinstance(target, str) else None
+        facts = [{"work_kind": kind, "work_call_id": call_id, "task_name": name,
+                  **({"spawn_call_id": call_id} if kind == "spawn" else {})}]
+    elif method in ("item/started", "item/completed"):
+        binding = work_activity(item, parent)
+        if not binding:
+            return
+        kind, children = binding
+        if item.get("type") == "collabAgentToolCall" and item.get("status") != "completed":
+            return
+        path = item.get("agentPath")
+        call_id = item.get("id")
+        facts = [dict(work_kind=kind, work_call_id=call_id, child=child, activity_call_id=call_id,
+                      task_name=path.rsplit("/", 1)[-1] if path else None,
+                      **({"agent_path": path} if path else {})) for child in children]
+    else:
+        return
+    if not parent or not turn or not call_id or not facts:
+        return
+    seats = conn.execute("SELECT pool_id,provider FROM p0_roots WHERE run_id=? AND thread_id=?",
+                         (run_id, parent))
+    allowed = {r[0] or pools.pool_for_provider(r[1]) for r in seats}
+    if pool_id is None and len(allowed) == 1:
+        pool_id, = allowed
+    if pool_id not in allowed:
+        return
+    locator = ids.sha256_of_obj([pool_id, parent, turn, call_id])
+
+    def append(event, fact):
+        key = locator if event == NATIVE_INTERACTION else ids.sha256_of_obj([locator, event, fact.get("child")])
         if not conn.execute("SELECT 1 FROM events WHERE run_id=? AND kind=? AND subject_id=?",
-                            (run_id,NATIVE_COMMISSION,key)).fetchone():
-            store.append_event(conn, run_id=run_id, kind=NATIVE_COMMISSION, actor=parent,
-                               subject_kind="native_delegation", subject_id=key, payload=dict(turn=turn, **fact))
+                            (run_id, event, key)).fetchone():
+            store.append_event(conn, run_id=run_id, kind=event, actor=parent,
+                               subject_kind="native_delegation", subject_id=key,
+                               payload={**fact, "pool_id": pool_id, "turn": turn})
 
-
-def _same_native_commission(conn, run_id, parent, child, turn, question, refs):
-    rows = conn.execute("""SELECT payload_json FROM events WHERE run_id=? AND actor=? AND kind=?
-        AND (json_extract(payload_json,'$.turn')=? OR json_extract(payload_json,'$.commission_turn')=?)
-        ORDER BY event_id""", (run_id,parent,NATIVE_COMMISSION,turn,turn))
-    facts = [store.loads(row, "payload_json") for row in rows]
-    links = [f for f in facts if f.get("child") == child]
-    if not links:
-        # Earlier host versions kept only the active native-child meter.
-        return {}
-    names = {f["task_name"] for f in links if f.get("task_name")}
-    # Current V2 activity uses the raw spawn call ID. Older archives only kept the child name.
-    known_spawns = {f["spawn_call_id"] for f in facts if f.get("spawn_call_id")}
-    linked_calls = {f.get("activity_call_id") for f in links} & known_spawns
-    wait_call = next((f["wait_call_id"] for f in reversed(links) if f.get("wait_call_id")), None)
-    question_key = _commission_question(question)
-    words = re.findall(r"[\w-]+", question.casefold())
-    for fact in facts:
-        if not fact.get("questions"):
-            continue
-        if fact.get("child") != child:
-            if linked_calls and fact.get("spawn_call_id") not in linked_calls:
-                continue
-            if not linked_calls and fact.get("task_name") not in names:
-                continue
-        named_refs = set(fact.get("material_refs", ()))
-        if named_refs and named_refs != set(refs):
-            continue
-        spawn_call = fact.get("spawn_call_id")
-        identity = {k:v for k,v in (("spawn_call_id", spawn_call), ("wait_call_id", wait_call)) if v}
-        if question_key in fact["questions"]:
-            return identity
-        if named_refs and any(
-                re.search(r"(?:\b(?:continue|resume|retry|follow[ -]?up(?: on)?)\s+|继续\s*|重试\s*)"
-                          + re.escape(handle) + r"(?![\w-])", question, re.IGNORECASE)
-                for handle in (child, spawn_call, *names) if handle):
-            return identity
-        subjects = fact.get("subjects") or ()
-        if named_refs and wait_call and len(subjects) == 1:
-            size, digest = subjects[0]
-            if len(words) > size and _commission_question(" ".join(words[1:1 + size])) == digest:
-                return identity
-    return None
-
-
-def check_existing_delegation_status(
-    conn,
-    run_id,
-    *,
-    parent_thread_id=None,
-    parent_scope=None,
-    parent_context_ref=None,
-    goal_version=None,
-    caller_sha=None,
-    accepted_caller_shas=None,
-    question=None,
-    input_refs=(),
-):
-    """Inspect existing delegated module records and live native subagents before opening a fallback or retry."""
-    existing_module = None
-    caller_sha_set = set(accepted_caller_shas or ())
-    if caller_sha:
-        caller_sha_set.add(caller_sha)
-    if caller_sha_set and parent_context_ref:
-        rows = conn.execute(
-            "SELECT module_instance_id, status, receipt_json FROM v62_modules "
-            "WHERE run_id=? AND parent_context_ref=? AND (? IS NULL OR goal_version=?) ORDER BY rowid DESC",
-            (run_id, parent_context_ref, goal_version, goal_version),
-        ).fetchall()
-        for r in rows:
-            try:
-                rec = json.loads(r["receipt_json"] or "{}")
-            except ValueError:
-                continue
-            if (
-                rec.get("auto_minimal_caller_sha256") in caller_sha_set
-                and (parent_scope is None or rec.get("parent_scope") == parent_scope)
-            ):
-                existing_module = rec
-                break
-    active_native_children = []
-    completed_native_children = 0
-    if parent_thread_id and conn.execute(
-        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='p0_native_child_meters'"
-    ).fetchone():
-        crows = conn.execute(
-            "SELECT m.child_id, m.owner_turn, m.awaiting_turn, m.metadata_verified, "
-            "COALESCE(MIN(u.terminal), 0) AS all_terminal, "
-            "COALESCE(MAX(u.terminal), 0) AS any_terminal, COUNT(u.turn_id) AS turn_count "
-            "FROM p0_native_child_meters m "
-            "LEFT JOIN p0_native_child_usage u ON u.child_id=m.child_id "
-            "WHERE m.run_id=? AND m.parent_id=? GROUP BY m.child_id",
-            (run_id, parent_thread_id),
-        ).fetchall()
-        for cr in crows:
-            is_active = bool(cr["awaiting_turn"]) or (cr["turn_count"] > 0 and not cr["all_terminal"])
-            is_done = bool(cr["turn_count"] > 0 and cr["all_terminal"] and not cr["awaiting_turn"])
-            if is_done:
-                completed_native_children += 1
-            elif is_active:
-                identity = {} if question is None else _same_native_commission(
-                    conn, run_id, parent_thread_id, cr["child_id"], cr["owner_turn"], question, input_refs)
-                if identity is None:
-                    continue
-                active_native_children.append({
-                    **identity,
-                    "child_id": cr["child_id"],
-                    "owner_turn": cr["owner_turn"],
-                    "awaiting_turn": bool(cr["awaiting_turn"]),
-                    "metadata_verified": bool(cr["metadata_verified"]),
-                })
-    return {
-        "existing_module": existing_module,
-        "active_native_children": active_native_children,
-        "completed_native_children": completed_native_children,
-    }
+    # V2 emits precisely the same typed interaction for send_message and followup_task.
+    # Join the two observed facts by native call identity, in either arrival order.
+    with store.transaction(conn, transaction_owner="NativeWork", operation="observe_binding", run_id=run_id):
+        event = NATIVE_INTERACTION if kind == "interaction" else NATIVE_COMMISSION
+        for fact in facts:
+            append(event, fact)
+        if kind not in ("interaction", "followup") or item.get("type") == "collabAgentToolCall":
+            return
+        intent_key = ids.sha256_of_obj([locator, NATIVE_COMMISSION, None])
+        assigned = conn.execute("SELECT 1 FROM events WHERE run_id=? AND kind=? AND subject_id=? "
+                                "AND json_extract(payload_json,'$.work_kind')='followup'",
+                                (run_id, NATIVE_COMMISSION, intent_key)).fetchone()
+        if assigned:
+            observed = conn.execute("SELECT payload_json FROM events WHERE run_id=? AND kind=? AND subject_id=?",
+                                    (run_id, NATIVE_INTERACTION, locator)).fetchone()
+            if observed:
+                append(NATIVE_COMMISSION, {**json.loads(observed[0]), "work_kind": "followup"})
 
 
 def _inherit_parent_capabilities(conn, run_id, goal, decl):
@@ -1303,65 +1168,6 @@ def _derive_minimal_open_fields(conn, run_id, ident, raw_payload, *, autonomous)
         if prior_receipt.get("auto_minimal_caller_sha256") in accepted_caller_sha_set:
             return payload, prior_receipt, caller_sha, accepted_caller_sha_tuple, False, False
         raise IdempotencyConflict("Module operation key was already used with different content")
-
-    # Before switching to a fallback or retrying after timeout on the exact same frozen context_ref
-    # without an explicit distinct operation_key, verify whether an identical delegation or active
-    # native subagent for this same delegation already exists.
-    if (
-        not explicit_operation_key
-        and task_meta is not None
-        and payload.get("communication", "shared") != "isolated"
-        and "researcher" not in payload
-    ):
-        status_check = check_existing_delegation_status(
-            conn,
-            run_id,
-            parent_thread_id=ident.get("thread_id"),
-            parent_scope=task_meta["scope"],
-            parent_context_ref=task_meta["context_ref"],
-            goal_version=task_meta["goal_version"],
-            caller_sha=caller_sha,
-            accepted_caller_shas=accepted_caller_sha_tuple,
-            question=payload["focus"], input_refs=refs,
-        )
-        if status_check["existing_module"] is not None:
-            _delegation_parent(conn, ident)
-            return payload, status_check["existing_module"], caller_sha, accepted_caller_sha_tuple, False, False
-        is_l1_scope = str(task_meta["scope"]).startswith("module:")
-        is_critical = payload.get("consultation_kind") == module_hierarchy.CONSULTATION_CRITICAL
-        is_explicit_formal_module = (
-            not is_l1_scope
-            and payload.get("consultation_kind") != module_hierarchy.CONSULTATION_ORDINARY
-            and (
-                "module_id" in raw_payload
-                or "capabilities" in raw_payload
-                or "method_choices" in raw_payload
-                or payload.get("seat_category") == "compute_design"
-                or bool(payload.get("deliverable_stage"))
-            )
-        )
-        if (
-            status_check["active_native_children"]
-            and not is_critical
-            and not is_explicit_formal_module
-        ):
-            _delegation_parent(conn, ident)
-            raise ScopeDenied(
-                "A native subagent for this delegation is still active; wait for it to finish before "
-                "opening a duplicate paid GX fallback seat. To intentionally launch a separate "
-                "independent review of the same question, set communication='isolated' or supply "
-                "a distinct operation_key.",
-                details={
-                    "reason": "native_subagent_still_active",
-                    "active_native_children": status_check["active_native_children"],
-                    "parent_thread_id": ident.get("thread_id"),
-                    "parent_turn_id": ident.get("turn_id"),
-                    "suggested_actions": [
-                        "Wait for the active native subagent to finish and deliver its inline answer.",
-                        "To request an independent second review explicitly, set communication='isolated' or a distinct operation_key.",
-                    ],
-                },
-            )
 
     # Brand new open: verify live parent authority (L0 or L1; rejects consultation workers / depth >= 2!).
     task, goal, parent_mod, parent_depth = _delegation_parent(conn, ident)
@@ -2231,9 +2037,9 @@ def _progress(conn, row):
 
 def advance(conn, run_id):
     """Reconcile admitted work before funding a fresh short decision or a model-free handback."""
-    from . import v62_budget, v62_reports
+    from . import evidence_audit_closeout, v62_budget, v62_reports
 
-    changed = False
+    changed = evidence_audit_closeout.dispatch_queued_audit(conn, run_id)
     rows = conn.execute(
         """SELECT m.* FROM v62_modules m JOIN runs r USING(run_id)
                            WHERE m.run_id=? AND m.status='OPEN' AND r.status='ACTIVE' ORDER BY m.rowid""",

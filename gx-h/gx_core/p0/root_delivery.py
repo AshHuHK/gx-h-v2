@@ -70,11 +70,12 @@ def _stored_child_session(thread, meter):
         with Path(thread["path"]).open("rb") as stream:
             header = json.loads(stream.readline())
         metadata = header["payload"]
+        from .pool_threads import native_id
         spawn = metadata["source"]["subagent"]["thread_spawn"]
         return (header["type"] == "session_meta" and metadata["cli_version"] == CODEX_VERSION
-                and metadata["id"] == meter["child_id"] and metadata["session_id"] == meter["root_id"]
-                and metadata["parent_thread_id"] == spawn["parent_thread_id"] == meter["parent_id"]
-                and metadata.get("forked_from_id") == thread.get("forkedFromId"))
+                and metadata["id"] == native_id(meter["child_id"]) and metadata["session_id"] == native_id(meter["root_id"])
+                and metadata["parent_thread_id"] == spawn["parent_thread_id"] == native_id(meter["parent_id"])
+                and metadata.get("forked_from_id") == native_id(thread.get("forkedFromId")))
     except (OSError, ValueError, TypeError, KeyError):
         return False
 
@@ -108,6 +109,8 @@ def _recorded_usage(path, thread_id, turn_id, session_id, owner_turn, start, *, 
     In that case Codex repeats the last cumulative value without a new
     TokenUsageRecord. Never turn this intermediate snapshot into a final bill.
     """
+    from .pool_threads import native_id
+    thread_id, session_id = native_id(thread_id), native_id(session_id)
     with path.open("rb") as stream:
         header = json.loads(stream.readline())
         if header.get("type") != "session_meta" or header["payload"].get("id") != thread_id:
@@ -217,6 +220,8 @@ class RootDelivery:
         self._checked = {}
         self._queued_messages = set()
         self._cancelled_products = {}
+        self._archive_seen = {}
+        self._recovered_parent_turns = set()
 
     def _queued(self, sender, turn_id, owner_turn, call_id):
         self._queued_messages.add((sender, turn_id, call_id))
@@ -299,6 +304,86 @@ class RootDelivery:
             for turn in thread.get("turns", []):
                 if turn["id"] in targets or None in targets:
                     self._history(thread_id, turn)
+
+    def _pool(self, thread):
+        resolver = getattr(self.roots, "pool_for_thread", None)
+        return resolver(thread) if resolver else None
+
+    def native_item(self, root, turn, item, *, pool_id=None, historical=False,
+                    receipt_cursor=None, observation_id=None):
+        from . import evidence_delivery
+        if not root or item.get("type") not in ("collabAgentToolCall", "agent_message"):
+            return
+        if historical:
+            # A reusable Lead thread may already be working on another task.
+            owning = self.conn.execute("""SELECT json_extract(e.payload_json,'$.task_id') FROM p0_root_deliveries d
+                JOIN events e ON e.run_id=d.run_id AND e.subject_kind='native_input'
+                  AND e.subject_id=d.event_id AND e.kind='gx.native_input.assigned' AND e.actor=d.thread_id
+                WHERE d.run_id=? AND d.thread_id=? AND d.turn_id=? AND d.state='acknowledged' AND d.method='turn/start'
+                UNION SELECT task_id FROM v6_decisions WHERE run_id=? AND thread_id=? AND turn_id=?""",
+                (self.run_id,root["thread_id"],turn)*2).fetchall()
+            root = {**root, "task_id": owning[0][0] if len(owning)==1 else None}
+        if root.get("task_id"):
+            scope = self.conn.execute("SELECT scope FROM v6_decision_tasks WHERE run_id=? AND task_id=?",
+                                      (self.run_id,root["task_id"])).fetchone()
+            root = {**root, "module_instance_id": scope[0][7:] if scope and scope[0].startswith("module:") else None}
+        with store.transaction(self.conn, transaction_owner="RootDelivery",
+                               operation="received_agent_message", run_id=self.run_id):
+            evidence_delivery.record_native_message(self.conn, root, turn, item,
+                pool_id=pool_id or self._pool(root["thread_id"]), historical=historical,
+                receipt_cursor=receipt_cursor, observation_id=observation_id)
+
+    def _archive_messages(self, thread_id, pool_id):
+        """Recover inbound messages from this parent's authorized local Codex history."""
+        from ..hostobs import codex_dispatch, codex_opaque_dispatch
+        from ..errors import GxError
+        from .pool_threads import native_id
+        import sqlite3
+        home = getattr(self.roots, "_pool_homes", {}).get(pool_id)
+        root = self.roots._binding(thread_id)
+        if not home or not root:
+            return
+        tid = native_id(thread_id)
+        try:
+            path = codex_opaque_dispatch._path(home, tid)
+            info = path.stat()
+            stamp = (info.st_ino, info.st_size, info.st_mtime_ns)
+            if self._archive_seen.get((pool_id, tid)) == stamp:
+                return
+            for line, entry in codex_dispatch._own_rows(path, tid):
+                item = entry["payload"]
+                if entry["type"] != "response_item" or item.get("type") != "agent_message":
+                    continue
+                meta = item.get("internal_chat_message_metadata_passthrough") or {}
+                turn = meta.get("turn_id")
+                if not turn or not item.get("id"):
+                    continue
+                ts = entry.get("timestamp")
+                cursor = self._history_cursor(ts)
+                self.native_item(root, turn, self.roots._from_pool(pool_id, item),
+                    pool_id=pool_id, historical=True, receipt_cursor=cursor,
+                    observation_id=f"rollout:{turn}:{item['id']}")
+            self._archive_seen[pool_id, tid] = stamp
+        except (OSError, ValueError, sqlite3.OperationalError, GxError):
+            # Remote and compacted histories may expose only the public turn status.
+            return
+
+    def _history_cursor(self, ts):
+        from datetime import datetime, timezone
+        if isinstance(ts, (float, int)):
+            ts = datetime.fromtimestamp(ts / 1000, timezone.utc).isoformat(timespec="milliseconds")
+        if not isinstance(ts, str):
+            return None
+        try:
+            parsed = datetime.fromisoformat(ts.replace("Z", "+00:00"))
+            if parsed.tzinfo is None:
+                return None
+            stamp = parsed.astimezone(timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
+        except ValueError:
+            return None
+        # Equal millisecond stamps cannot establish relative order.
+        return self.conn.execute("SELECT max(event_id) FROM events WHERE run_id=? AND ts<?",
+                                 (self.run_id, stamp)).fetchone()[0]
 
     def _terminal_call(self, root, turn):
         row = self.conn.execute("SELECT call_id FROM p0_root_terminals WHERE thread_id=? AND turn_id=?",
@@ -610,6 +695,10 @@ class RootDelivery:
                 self.conn.execute("INSERT INTO p0_root_deliveries(run_id,event_id,thread_id,client_id,text_sha256,"
                                   "human,interrupt,state) VALUES(?,?,?,?,?,?,?,'ready')",
                                   (self.run_id, event_id, thread_id, client_id, _digest(text), human, interrupt))
+                if binding.get("task_id") and not interrupt and not active:
+                    store.append_event(self.conn, run_id=self.run_id, kind="gx.native_input.assigned",
+                        subject_kind="native_input", subject_id=event_id, actor=thread_id,
+                        payload={"task_id":binding["task_id"],"pool_id":self._pool(thread_id)})
             method = "turn/interrupt" if interrupt else "turn/steer" if active else "turn/start"
             if not interrupt:
                 budgets.require_native_metering(self.conn, self.run_id)
@@ -903,14 +992,16 @@ class RootDelivery:
         if method == "item/completed" and item.get("type") in ("collabAgentToolCall", "dynamicToolCall", "mcpToolCall"):
             if isinstance(item.get("id"), str) and isinstance(item.get("status"), str):
                 self.attribution.model_outcome(sender, tid, item["id"], item["status"])
+        if activity and method == "item/completed" and item.get("type") == "agentMessage":
+            from . import evidence_delivery
+            if self.conn.execute("SELECT 1 FROM p0_native_child_meters WHERE child_id=? AND run_id=?",
+                                 (sender, self.run_id)).fetchone():
+                with store.transaction(self.conn):
+                    evidence_delivery.record_child_item(self.conn, self.run_id, self._pool(sender), sender, tid, item)
         if activity:
-            item_type = item.get("type")
-            v2_ok = item_type == "subAgentActivity" and item.get("kind") in ("started", "interacted")
-            v1_tool = item.get("tool") if item_type == "collabAgentToolCall" else None
-            v1_ok = item_type == "collabAgentToolCall" and v1_tool in (
-                "spawnAgent", "spawn_agent", "sendInput", "send_input", "resumeAgent", "resume_agent",
-            )
-            if not (v2_ok or v1_ok):
+            from ..hostobs.native_spawn import work_activity
+            work = work_activity(item, sender)
+            if not work:
                 return
         elif method not in ("turn/started", "turn/completed", "thread/tokenUsage/updated",
                             "rawResponse/completed", "rawResponseItem/completed"):
@@ -918,13 +1009,7 @@ class RootDelivery:
         child = self.conn.execute("SELECT * FROM p0_native_child_meters WHERE child_id=? AND run_id=?",
                                   (sender, self.run_id)).fetchone()
         if activity:
-            if item.get("type") == "subAgentActivity":
-                raw_targets = [item.get("agentThreadId")]
-                act_kind = item.get("kind")
-            else:
-                raw_targets = list(item.get("receiverThreadIds") or item.get("receiver_thread_ids") or ())
-                act_kind = "started" if item.get("tool") in ("spawnAgent", "spawn_agent") else "interacted"
-            targets = [t for t in raw_targets if isinstance(t, str) and t and t != sender]
+            work_kind, targets = work
             if not targets:
                 return
             if self.roots._binding(sender):
@@ -938,7 +1023,7 @@ class RootDelivery:
             else:
                 return
             for target in targets:
-                if act_kind == "started":
+                if work_kind == "spawn":
                     self.conn.execute("INSERT OR IGNORE INTO p0_native_child_meters "
                                       "(child_id,run_id,root_id,parent_id,owner_turn) VALUES(?,?,?,?,?)",
                                       (target, self.run_id, root_id, sender, owner_turn))
@@ -956,6 +1041,9 @@ class RootDelivery:
         with store.transaction(
             self.conn, transaction_owner="RootDelivery", operation="observe_descendant", run_id=self.run_id,
         ):
+            if method in ("turn/started", "turn/completed"):
+                from . import evidence_delivery
+                evidence_delivery.record_child_turn(self.conn, self.run_id, self._pool(sender), sender, turn)
             if method == "turn/started":
                 if self._child_start(child, turn):
                     self._evidence(method, params, sender, tid)
@@ -991,11 +1079,12 @@ class RootDelivery:
         """Verify accounting-only ancestry and recover terminal children without starting them."""
         meters = self.conn.execute(
             "SELECT m.* FROM p0_native_child_meters m WHERE run_id=? AND "
-            "(metadata_verified=0 OR EXISTS (SELECT 1 FROM p0_root_deliveries d "
+            "(metadata_verified=0 OR child_id IN (SELECT value FROM json_each(?)) OR EXISTS (SELECT 1 FROM p0_root_deliveries d "
             "JOIN budget_reservations r USING(reservation_ref) LEFT JOIN p0_meter_turns mt USING(reservation_ref) "
             "WHERE d.thread_id=m.root_id AND (r.status='HELD' OR mt.confidence='ESTIMATED') "
             "AND (d.turn_id=m.owner_turn OR EXISTS (SELECT 1 FROM p0_native_child_usage u WHERE "
-            "u.child_id=m.child_id AND u.owner_turn=d.turn_id)))) ORDER BY m.rowid", (self.run_id,)).fetchall()
+            "u.child_id=m.child_id AND u.owner_turn=d.turn_id)))) ORDER BY m.rowid",
+            (self.run_id,json.dumps(list(requested)))).fetchall()
         for meter in meters:
             child_id = meter["child_id"]
             now = time.monotonic()
@@ -1005,7 +1094,10 @@ class RootDelivery:
             thread = requested.get(child_id) if isinstance(requested, dict) else None
             if not thread:
                 try:
-                    thread = self.roots._request("thread/read", {"threadId": child_id, "includeTurns": True})["thread"]
+                    params = {"threadId": child_id}
+                    pid = self._pool(meter["root_id"])
+                    thread = (self.roots._request_pool(pid, "thread/read", params)
+                              if pid else self.roots._request("thread/read", params))["thread"]
                 except AppServerResponseError:
                     continue
             source = thread.get("source")
@@ -1016,6 +1108,19 @@ class RootDelivery:
                     or thread.get("forkedFromId") not in (None, expected)
                     or not isinstance(facts, dict) or facts.get("parent_thread_id") != expected):
                 continue
+            pid = self._pool(meter["root_id"])
+            if "turns" in thread and not thread["turns"]:
+                turns = self._pages("thread/turns/list", {"threadId": child_id, "sortDirection": "desc",
+                                    "itemsView": "notLoaded", "limit": 64}, pool_id=pid)
+                recovered = []
+                for turn in turns:
+                    if turn.get("rootTurnId") != meter["owner_turn"] and not self.conn.execute(
+                            "SELECT 1 FROM p0_native_child_usage WHERE child_id=? AND turn_id=?",
+                            (child_id, turn["id"])).fetchone():
+                        continue
+                    items = self._turn_items(child_id, turn["id"], pid)
+                    recovered.append({**turn, "itemsView": "full", "items": [e["item"] for e in items]})
+                thread = {**thread, "turns": recovered}
             if thread.get("sessionId") != meter["root_id"]:
                 # 0.169 reports the unloaded child's own ID as sessionId. Its
                 # completed Turn still names the original GX-funded root Turn.
@@ -1041,6 +1146,8 @@ class RootDelivery:
                     self._paths[child_id] = Path(thread["path"])
                     metering.remember_host_history(self.conn, self.run_id, meter["root_id"], child_id, thread)
                 for turn in thread.get("turns", []):
+                    from . import evidence_delivery
+                    evidence_delivery.record_child_turn(self.conn, self.run_id, pid, child_id, turn)
                     owner = self._child_start(meter, turn)
                     if not owner or turn.get("status") not in TERMINAL:
                         continue
@@ -1067,6 +1174,8 @@ class RootDelivery:
                                       "THEN total_tokens ELSE max(coalesce(total_tokens,0),?) END,"
                                       "children_known=max(children_known,?) WHERE child_id=? AND turn_id=?",
                                       (measured, cumulative, cumulative, int(known), child_id, turn["id"]))
+                from . import evidence_delivery
+                evidence_delivery.resolve_native_messages(self.conn, self.run_id, pid, meter["parent_id"])
                 for owner in self.conn.execute("SELECT DISTINCT owner_turn FROM p0_native_child_usage WHERE child_id=?",
                                                (child_id,)):
                     self._settle(meter["root_id"], owner["owner_turn"])
@@ -1088,6 +1197,14 @@ class RootDelivery:
             seen.add(cursor)
             params = {**params, "cursor": cursor}
 
+    def _turn_items(self, thread, turn, pool_id):
+        for entry in self._pages("thread/items/list", {"threadId": thread, "turnId": turn,
+                "sortDirection": "asc", "limit": 8,
+                "deferOutput": {"commandExecution": True, "mcpToolCall": True}}, pool_id=pool_id):
+            if entry.get("turnId") != turn:
+                raise OutcomeUnknown("Codex returned an item from a different turn")
+            yield entry
+
     def reconcile(self, thread_id):
         """Recover exact input receipts and terminal turns from the official history."""
         rows = self.conn.execute(
@@ -1097,32 +1214,38 @@ class RootDelivery:
             "(SELECT 1 FROM p0_root_terminals e WHERE e.thread_id=d.thread_id AND e.turn_id=d.turn_id)))",
             (self.run_id, thread_id)).fetchall()
         from . import v623_exposure
+        pool_id = self._pool(thread_id)
+        self._archive_messages(thread_id, pool_id)
         read_turns = v623_exposure.pending_reads(self.conn,self.run_id,thread_id)
-        if not rows and not read_turns:
+        native_turns = {row[0] for row in self.conn.execute(
+            "SELECT owner_turn FROM p0_native_child_meters WHERE run_id=? AND parent_id=? "
+            "UNION SELECT u.owner_turn FROM p0_native_child_usage u JOIN p0_native_child_meters m "
+            "USING(child_id) WHERE m.run_id=? AND m.parent_id=?",
+            (self.run_id, thread_id, self.run_id, thread_id))
+            if (thread_id, row[0]) not in self._recovered_parent_turns}
+        if not rows and not read_turns and not native_turns:
             return
         pending = {row["event_id"]: row["target_turn"] for row in rows if row["state"] == "sending"
                    and not row["interrupt"]}
         targets = {row["turn_id"] or row["target_turn"] for row in rows} - {None}
-        targets |= read_turns
+        targets |= read_turns | native_turns
         turns = self._pages("thread/turns/list", {"threadId": thread_id, "sortDirection": "desc",
-                                                 "itemsView": "notLoaded", "limit": 64})
+                                                 "itemsView": "notLoaded", "limit": 64}, pool_id=pool_id)
         try:
             for turn in turns:
                 tid = turn["id"]
                 terminal = turn["status"] in TERMINAL
-                inspect_items = tid in read_turns or tid in pending.values() or None in pending.values()
+                inspect_items = tid in read_turns or tid in native_turns or tid in pending.values() or None in pending.values()
                 if terminal and tid in targets:
                     inventory = self.conn.execute("SELECT children_known FROM p0_root_turn_usage "
                                                   "WHERE thread_id=? AND turn_id=?", (thread_id, tid)).fetchone()
                     inspect_items |= not inventory or not inventory["children_known"]
                 if inspect_items:
-                    items = self._pages("thread/items/list", {"threadId": thread_id, "turnId": tid,
-                                        "sortDirection": "asc", "limit": 64,
-                                        "deferOutput": {"commandExecution": True, "mcpToolCall": True}})
-                    for entry in items:
-                        if entry.get("turnId") != tid:
-                            raise OutcomeUnknown("Codex returned an item from a different turn")
+                    for entry in self._turn_items(thread_id, tid, pool_id):
                         item = entry["item"]
+                        self.native_item(self.roots._binding(thread_id), tid, item,
+                            pool_id=pool_id, receipt_cursor=self._history_cursor(entry.get("completedAtMs")),
+                            historical=True)
                         with store.transaction(
                             self.conn, transaction_owner="RootDelivery", operation="reconcile_item", run_id=self.run_id,
                         ):
@@ -1134,9 +1257,16 @@ class RootDelivery:
                         self.conn, transaction_owner="RootDelivery", operation="reconcile_turn", run_id=self.run_id,
                     ):
                         self._terminal(thread_id, turn, children_known=int(inspect_items))
+                    if tid in native_turns:
+                        self._recovered_parent_turns.add((thread_id, tid))
                 targets.discard(tid)
                 if not pending and not targets:
                     break
+            if native_turns and getattr(self.roots, "clients", None):
+                children = {r[0] for r in self.conn.execute(
+                    "SELECT child_id FROM p0_native_child_meters WHERE parent_id=? AND run_id=?",
+                    (thread_id,self.run_id))}
+                self.verify_descendants(requested=children)
         except AppServerResponseError as exc:
             if "not materialized yet" not in exc.message or "before first user message" not in exc.message:
                 raise

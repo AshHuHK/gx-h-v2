@@ -1010,6 +1010,11 @@ def commit_report(conn, plan):
             receipt["author"]["kind"],
             report_status=receipt["status"],
         )
+        ticket = json.loads(current["grant_json"]).get("closeout_audit")
+        if ticket:
+            from . import evidence_audit_closeout
+            evidence_audit_closeout.complete_async_closeout_audit(
+                conn, rid, **ticket, timed_out=receipt["status"] != "COMPLETE")
         fault_triage.mark_diagnostic_reported(conn, rid, current, ref)
         v62_budget.close_if_settled(conn, current["budget_ref"])
         return receipt
@@ -1018,18 +1023,25 @@ def commit_report(conn, plan):
 def submit_report(conn, **call):
     plan = prepare_report(conn, **call)
     receipt = commit_report(conn, plan)
+    observe_report_recommendation(conn, call.get("run_id"), plan, receipt)
+    return receipt
+
+
+def observe_report_recommendation(conn, run_id, plan, receipt):
+    """Both report entry points observe the same already-committed, public draft."""
     try:
-        run_id = call.get("run_id")
         if (
             run_id
             and not conn.in_transaction
             and isinstance(receipt, dict)
             and receipt.get("status") == "COMPLETE"
-            and not (isinstance(plan, Report) and isinstance(plan.bundle.get("diagnostic_summary"), dict))
+            and isinstance(plan, Report)
+            and not json.loads(plan.module["grant_json"]).get("closeout_audit")
+            and not isinstance(plan.bundle.get("diagnostic_summary"), dict)
         ):
             from . import evidence_audit_closeout, upgrade_flags
             if upgrade_flags.evidence_table_and_async_audit(conn, run_id):
-                payload = call.get("payload") if isinstance(call.get("payload"), dict) else {}
+                payload = plan.bundle
                 parts = []
                 for f in payload.get("findings") or ():
                     if isinstance(f, dict) and isinstance(f.get("text"), str):
@@ -1049,11 +1061,10 @@ def submit_report(conn, **call):
                         trigger_event_id=receipt.get("event_id"),
                         draft_text=draft_text,
                         draft_version=str(receipt.get("report_sha256") or receipt.get("report_ref") or ""),
-                        evidence_table=ev_table,
+                        evidence_table=ev_table, source_refs=receipt.get("source_refs", ()),
                     )
     except Exception:
         pass
-    return receipt
 
 
 def partial(conn, module, reason):

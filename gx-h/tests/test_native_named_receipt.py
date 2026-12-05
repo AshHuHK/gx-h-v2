@@ -46,13 +46,20 @@ class NativeNamedReceipt(unittest.TestCase):
                 "content": [{"type": "input_text", "text": body}],
                 "internal_chat_message_metadata_passthrough": {"turn_id": parent.turn,
                     "content_item_metadata": [{"provenance": {"type": "tool", "namespace": "collaboration"}}]}}
+        child_turn = {"id":"native-turn", "status":"completed", "items":[
+            {"type":"agentMessage", "id":"returned-answer", "phase":"final_answer", "text":"The route changes on Sundays."}]}
+        study.roots._observe(SimpleNamespace(message={"method":"turn/completed",
+            "params":{"threadId":child, "turn":child_turn}}))
         observe("rawResponseItem/completed", item)
         result = facts(first)
         self.assertEqual([(r["delivery_kind"], r["reader_id"], r["recipient_id"]) for r in result],
                          [("SUMMARY", child, parent.thread)])
         self.assertEqual(material(first), ("delegated_summary_received", first))
         self.assertFalse(research_closeout._reads(study.conn, study.run_id, "run", first, None, set(study.materials)))
-        child_read(study, child, second, 1)
+        study.roots._observe(SimpleNamespace(message={"method":"turn/started", "params":{
+            "threadId":child, "turn":{"id":"second-native-turn", "rootTurnId":parent.turn, "status":"inProgress"}}}))
+        study.roots._call({"threadId":child, "turnId":"second-native-turn", "callId":"read-second",
+                           "tool":"gx_read_source", "arguments":{"source_ref":second, "segment_id":"p2"}})
         observe("rawResponseItem/completed", item)
         self.assertEqual(facts(first), result)
         self.assertEqual(facts(second), [])

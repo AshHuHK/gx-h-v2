@@ -166,6 +166,7 @@ class Roots:
         self._plugin_tools = getattr(worker_call, "plugin_names", frozenset())
         self.client = None
         self.clients = {}
+        self._pool_homes = {}
         self.disabled_mcp = {}
         self._disabled_mcp_by_pool = {}
         self._product_tool_config_by_pool = {}
@@ -204,14 +205,14 @@ class Roots:
             return next(iter(self.clients))
         return pools.OAUTH_POOL
 
-    def pool_for_thread(self, thread_id):
+    def pool_for_thread(self, thread_id, *, across_runs=False):
         if not thread_id:
             return None
         has_cols = seat_routing.roots_has_pool_columns(self.conn)
         select_cols = "pool_id,provider" if has_cols else "NULL AS pool_id,provider"
         row = self.conn.execute(
-            f"SELECT {select_cols} FROM p0_roots WHERE thread_id=? AND run_id=?",
-            (thread_id, self.run_id),
+            f"SELECT {select_cols} FROM p0_roots WHERE thread_id=? AND (run_id=? OR ?)",
+            (thread_id, self.run_id, across_runs),
         ).fetchone()
         if row:
             return row["pool_id"] or (self.pool_for_provider(row["provider"]) if row["provider"] else None)
@@ -219,8 +220,8 @@ class Roots:
         child = self.conn.execute(
             f"SELECT {child_cols} FROM p0_native_child_meters m "
             "JOIN p0_roots r ON r.run_id=m.run_id AND r.thread_id=m.root_id "
-            "WHERE m.run_id=? AND m.child_id=?",
-            (self.run_id, thread_id),
+            "WHERE (m.run_id=? OR ?) AND m.child_id=?",
+            (self.run_id, across_runs, thread_id),
         ).fetchone()
         if child:
             return child["pool_id"] or (self.pool_for_provider(child["provider"]) if child["provider"] else None)
@@ -247,10 +248,10 @@ class Roots:
                 resolved = self.pool_for_provider(params["modelProvider"])
         if resolved is not None and resolved in self.clients:
             return self.clients[resolved]
-        if len(self.clients) == 1:
-            return next(iter(self.clients.values()))
         if resolved is not None:
             raise ScopeDenied(f"No Codex App Server client is open for pool {resolved}")
+        if len(self.clients) == 1:
+            return next(iter(self.clients.values()))
         return self.client
 
     @property
@@ -390,6 +391,7 @@ class Roots:
                     default_timeout=60,
                 )
                 self.clients[pool_id] = client
+                self._pool_homes[pool_id] = Path(p_env["CODEX_HOME"])
                 if self.client is None or pool_id == pools.OAUTH_POOL:
                     self.client = client
                 client.start()
@@ -443,13 +445,31 @@ class Roots:
         if first_err is not None and not exc[0]:
             raise first_err
 
+    def _thread_in_pool(self, pool_id, value):
+        # Existing IDs and their foreign keys retain their spelling. A colliding
+        # ID from the other physical home names a different SQLite entity.
+        if not pool_id or not isinstance(value, str):
+            return value
+        owner = self.pool_for_thread(value, across_runs=True)
+        return f"{pool_id}:{value}" if owner and owner != pool_id else value
+
+    def _from_pool(self, pool_id, fields, *, method=None):
+        from . import pool_threads
+        return pool_threads.translate(fields, lambda tid: self._thread_in_pool(pool_id, tid), data=method)
+
     def _request(self, method, params, *, timeout=None, pool_id=None):
         if self.conn.in_transaction:
             raise RuntimeError("commit GX before an external RPC")
         client = self._client_for(pool_id=pool_id, params=params)
-        if timeout is not None:
-            return client.request(method, params, timeout=timeout)
-        return client.request(method, params)
+        from . import pool_threads
+        pid = pool_id or next((p for p, c in self.clients.items() if c is client), None)
+        wire = dict(params)
+        if isinstance(wire.get("threadId"), str):
+            wire["threadId"] = pool_threads.native_id(wire["threadId"])
+        response = client.request(method, wire, **({"timeout": timeout} if timeout is not None else {}))
+        if method.startswith(("thread/", "turn/")) and pid:
+            return self._from_pool(pid, response, method=method)
+        return response
 
     def _request_pool(self, pool_id, method, params, *, timeout=None):
         if pool_id is not None and self.clients:
@@ -472,7 +492,8 @@ class Roots:
 
     def _observe(self, received, *, pool_id=None):
         msg = received.message
-        method, p = msg["method"], msg.get("params", {})
+        method = msg["method"]
+        p = self._from_pool(pool_id, msg.get("params", {})) if pool_id else msg.get("params", {})
         if method == "account/rateLimits/updated":
             acc_provider = self._pool_account_provider.get(pool_id, self.account_provider)
             activity.account_update(self.conn, acc_provider, p.get("rateLimits"))
@@ -485,7 +506,7 @@ class Roots:
         self.delivery.observe_descendant(method,p)
         if method in ("rawResponseItem/completed", "item/started", "item/completed"):
             from . import v62_modules
-            v62_modules.observe_native_commission(self.conn, self.run_id, method, p)
+            v62_modules.observe_native_commission(self.conn, self.run_id, method, p, pool_id=pool_id or self.pool_for_thread(thread))
         if method == "thread/started":
             item = p["thread"]
             row = self.conn.execute("SELECT * FROM p0_roots WHERE run_id=? AND cwd=? AND state='creating'",
@@ -504,12 +525,8 @@ class Roots:
             return
         if pool_id is not None and self._pool_for_row(bound) != pool_id:
             return
-        if (method == "item/completed" and (p.get("item") or {}).get("type") == "collabAgentToolCall" or
-                method == "rawResponseItem/completed" and (p.get("item") or {}).get("type") == "agent_message"):
-            from . import evidence_delivery
-            with store.transaction(self.conn, transaction_owner="RootDelivery", operation="received_agent_message",
-                                   run_id=self.run_id):
-                evidence_delivery.record_native_message(self.conn, bound, p.get("turnId"), p["item"])
+        if method in ("item/completed", "rawResponseItem/completed"):
+            self.delivery.native_item(bound, p.get("turnId"), p.get("item") or {}, pool_id=pool_id)
         if method == "turn/started":
             self.active_turns[thread] = p["turn"]["id"]
             if thread not in self._meter_only and self._binding(thread)["goal_desired"] == "active":
@@ -687,17 +704,9 @@ class Roots:
                 )
                 for entry_item in items:
                     item = entry_item["item"]
-                    is_v2_spawn = (
-                        item.get("type") == "subAgentActivity"
-                        and item.get("kind") == "started"
-                        and item.get("agentThreadId") == child_id
-                    )
-                    is_v1_spawn = (
-                        item.get("type") == "collabAgentToolCall"
-                        and item.get("tool") in ("spawnAgent", "spawn_agent")
-                        and child_id in (item.get("receiverThreadIds") or item.get("receiver_thread_ids") or ())
-                    )
-                    if is_v2_spawn or is_v1_spawn:
+                    from ..hostobs.native_spawn import work_activity
+                    work = work_activity(item, parent_id)
+                    if work and work[0] == "spawn" and child_id in work[1]:
                         self.delivery.observe_descendant("item/completed", {
                             "threadId": parent_id, "turnId": entry_item["turnId"], "item": item})
                         requested[child_id] = thread
@@ -2043,7 +2052,7 @@ class Roots:
                 # Attaching can wake a persisted active Goal before the resume reply arrives.
                 # Read the committed Root's history and let the terminal owner close its
                 # existing Goal through the official unloaded-thread API.
-                thread = self._request("thread/read", {"threadId": thread_id, "includeTurns": True})["thread"]
+                thread = self._request("thread/read", {"threadId": thread_id})["thread"]
                 if thread["id"] != thread_id or not self._matches(row, thread):
                     raise ScopeDenied("official history returned a different root")
                 self.delivery.attached(thread_id, thread)
@@ -2063,8 +2072,13 @@ class Roots:
             settings = self._settings(row, new=False)
             if terminal:
                 settings["config"]["features.goals"] = False
-            result = self._request("thread/resume", {**settings, "threadId": thread_id})
+            result = self._request("thread/resume", {**settings, "threadId": thread_id, "excludeTurns": True})
             thread = result["thread"]
+            if not thread.get("turns"):
+                newest = next(self.delivery._pages("thread/turns/list", {"threadId": thread_id,
+                    "sortDirection": "desc", "itemsView": "notLoaded", "limit": 1},
+                    pool_id=self._pool_for_row(row)), None)
+                thread = {**thread, "turns": [newest] if newest else []}
             if thread["id"] != thread_id or not self._matches(row,thread):
                 raise ScopeDenied("official resume returned a different root")
             if (self.mode.decision_root(row) and v621_policy.live_science(self.conn, self.run_id)
@@ -2466,7 +2480,7 @@ class Roots:
 
     def _callback(self, received, *, pool_id=None):
         started = time.monotonic_ns()
-        p = received.message.get("params") or {}
+        p = self._from_pool(pool_id, received.message.get("params") or {}) if pool_id else received.message.get("params") or {}
         status = "ERROR"
         suppress = False
         try:

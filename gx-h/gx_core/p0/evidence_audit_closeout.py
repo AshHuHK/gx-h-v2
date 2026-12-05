@@ -3293,6 +3293,7 @@ def trigger_async_closeout_audit(
     draft_version: str,
     evidence_table: Mapping[str, Any],
     flag_overrides: dict[str, Any] | None = None,
+    source_refs=(),
 ) -> dict[str, Any] | None:
     """Persistently claim the unique per-run closeout audit ticket on an existing recommendation event.
 
@@ -3358,6 +3359,7 @@ def trigger_async_closeout_audit(
             payload={
                 "audit_id": audit_id,
                 "status": status,
+                **({"draft_text": draft_text, "source_refs": list(source_refs)} if not template_only else {}),
                 "trigger_kind": trigger_kind,
                 "trigger_event_id": trigger_event_id,
                 "draft_version": str(draft_version),
@@ -3385,6 +3387,26 @@ def trigger_async_closeout_audit(
         "evidence_table_digest": et_digest,
         "telemetry_purpose": TELEMETRY_PURPOSE,
     }
+
+
+def dispatch_queued_audit(conn, run_id):
+    """Make the already-claimed ticket runnable through the normal read-only worker queue."""
+    if not upgrade_flags.evidence_table_and_async_audit(conn, run_id):
+        return False
+    row = conn.execute(
+        "SELECT a.audit_id,a.draft_version,a.evidence_table_digest,e.payload_json "
+        "FROM p0_async_closeout_audits a JOIN events e ON e.run_id=a.run_id AND e.subject_id=a.audit_id "
+        "WHERE a.run_id=? AND a.status='QUEUED' AND a.audit_module_id IS NULL AND e.kind=?",
+        (run_id, EVENT_AUDIT_QUEUED)).fetchone()
+    if not row:
+        return False
+    queued = json.loads(row["payload_json"])
+    if not queued.get("draft_text"):
+        return False  # Historical tickets without a recoverable draft stay in the audit trail.
+    from .fault_triage import open_readonly_worker
+    binding = {key: row[key] for key in ("audit_id", "draft_version", "evidence_table_digest")}
+    return bool(open_readonly_worker(conn, run_id, reason=queued["draft_text"], audit_ticket=binding,
+                                    input_refs=queued.get("source_refs", ()), actor="gx:closeout_audit"))
 
 
 def complete_async_closeout_audit(

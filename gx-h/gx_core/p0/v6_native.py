@@ -1042,6 +1042,10 @@ def _call(roots, p, original=None):
             record_call(roots.conn, p)
             roots.conn.execute("INSERT INTO p0_root_calls VALUES(?,?,?,?,?)",
                                (thread, call_id, turn, request_sha, ids.canonical_json(answer)))
+        if tool == v62_native.REPORT:
+            v62_reports.observe_report_recommendation(roots.conn, roots.run_id, prepared, answer)
+        elif tool == DECIDE and answer.get("task_status") == "ACCEPTED":
+            v6_decisions.observe_convergence_draft(roots.conn, roots.run_id, args["decision"], answer)
         # Post-commit (outside SQLite write tx!): if Lead actively requested read-only diagnostic help, open it once!
         if tool == DECIDE and isinstance(answer, dict) and answer.get("task_status") == "ACCEPTED":
             help_req = getattr(prepared, "diagnostic_help_request", None) if not isinstance(prepared, dict) else None

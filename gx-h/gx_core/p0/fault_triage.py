@@ -2121,7 +2121,11 @@ def record_decision_refusal(
     return rec
 
 
-def open_diagnostic_for_help_request(
+def open_diagnostic_for_help_request(conn, run_id, **request):
+    return open_readonly_worker(conn, run_id, **request)
+
+
+def open_readonly_worker(
     conn: sqlite3.Connection,
     run_id: str,
     *,
@@ -2134,12 +2138,9 @@ def open_diagnostic_for_help_request(
     tracker_id: str | None = None,
     actor: str = "lead",
     max_turns: int = DEFAULT_DIAGNOSTIC_MAX_TURNS,
+    audit_ticket: Mapping[str, str] | None = None,
 ) -> dict[str, Any] | None:
-    """Open ONE bounded strictly read-only diagnostic seat for active Lead help or pre-exhaustion wake.
-
-    Reuses the exact existing read-only diagnostic seat mechanism (capabilities=[], zero job-dispatch
-    authority, explicit 0 GPU/job caps, max 3 turns). Idempotent per help_key; never stacks duplicates.
-    """
+    """Admit an existing diagnostic request or draft-audit ticket through the read-only module executor."""
     if conn.in_transaction:
         raise RuntimeError("Open read-only diagnostic seat outside an active transaction")
     from . import harness_policy, seat_routing, v62_budget, v62_catalog, v62_modules, v6_decisions
@@ -2150,9 +2151,10 @@ def open_diagnostic_for_help_request(
     goal = conn.execute("SELECT * FROM v6_goals WHERE run_id=?", (run_id,)).fetchone()
     if run is None or goal is None or run["status"] != "ACTIVE" or goal["status"] != "OPEN":
         return None
-    ensure_tables(conn)
 
     # If tied to an existing eligible incident, prefer delegating to maybe_open_triage_module
+    if not audit_ticket:
+        ensure_tables(conn)
     if incident_id:
         inc = conn.execute("SELECT * FROM p0_fault_incidents WHERE run_id=? AND incident_id=?", (run_id, incident_id)).fetchone()
         if inc is not None:
@@ -2181,7 +2183,7 @@ def open_diagnostic_for_help_request(
 
     # Idempotency check on help_key
     eff_key = help_key or f"lead-help-{ids.sha256_of_obj([run_id, goal['goal_version'], incident_id, node_id, capability, reason.strip()])[:16]}"
-    open_key = f"fault-diagnostic-{eff_key}"
+    open_key = audit_ticket["audit_id"] if audit_ticket else f"fault-diagnostic-{eff_key}"
     existing_mod = conn.execute(
         "SELECT module_instance_id, scope, status, receipt_json FROM v62_modules WHERE run_id=? AND open_key=?",
         (run_id, open_key),
@@ -2264,19 +2266,26 @@ def open_diagnostic_for_help_request(
     branch = "branch_" + ids.sha256_of_obj([run_id, instance])[:32]
     focus = f"Read-only diagnostic help requested ({capability or node_id or incident_id or 'run'}): {str(reason)[:280]}"
     expected_delivery = "Return a minimal read-only diagnostic report ({operation_key, root_cause, failing_handoff, recovery_artifact?}) via gx_submit_module_report."
-    grant = {
-        "input_refs": [m["artifact_ref"] for m in materials],
-        "capabilities": [],
-        "tools": diagnostic_tools,
-        "plugin": decl["plugin"],
-        "declaration_sha256": decl["declaration_sha256"],
-        "researcher": "fault_diagnostic",
-        "communication": "shared",
-        "diagnostic_readonly": True,
+    instructions = "Read-only diagnostic seat (zero job-dispatch authority). Inspect originals/receipts and submit minimal diagnostic report."
+    seat_category = "science_analysis"
+    assignment = {
+        "researcher": "fault_diagnostic", "diagnostic_readonly": True,
         **({"fault_triage_incident_id": incident_id} if incident_id else {}),
         **({"fault_triage_tracker_id": tracker_id} if tracker_id else {}),
-        "diagnostic_help_key": eff_key,
-        "diagnostic_max_turns": turn_cap,
+        "diagnostic_help_key": eff_key, "diagnostic_max_turns": turn_cap,
+    }
+    if audit_ticket:
+        focus = "Review the recommendation against its cited evidence."
+        expected_delivery = "Return the evidence-supported finding to the Lead using gx_submit_module_report."
+        instructions = f"Read-only draft review. Check the proposed conclusion against the originals.\n\nDraft under review:\n{reason}"
+        seat_category = "evidence_audit"
+        assignment = {"researcher": "Verifier", "closeout_audit": dict(audit_ticket)}
+    grant = {
+        **assignment,
+        "input_refs": [m["artifact_ref"] for m in materials],
+        "capabilities": [], "tools": diagnostic_tools,
+        "plugin": decl["plugin"], "declaration_sha256": decl["declaration_sha256"],
+        "communication": "shared",
     }
     snapshot = {
         "module_id": "ad_hoc",
@@ -2287,12 +2296,12 @@ def open_diagnostic_for_help_request(
         "asset_pins": {},
         "goal": goal["goal"],
         "intent": {"objective": {"value": goal["goal"], "version": goal["goal_version"]}},
-        "instructions": "Read-only diagnostic seat (zero job-dispatch authority). Inspect originals/receipts and submit minimal diagnostic report.",
+        "instructions": instructions,
         "opened_base": v6_decisions.head(conn, run_id),
     }
     req_sha = ids.sha256_of_obj({"help_key": eff_key, "reason": reason, "inputs": grant["input_refs"], "readonly": True})
     try:
-        with store.transaction(conn, transaction_owner="FaultTriage", operation="open_diagnostic_help", run_id=run_id) as tx:
+        with store.transaction(conn, transaction_owner="ResearchModule", operation="open_readonly_worker", run_id=run_id) as tx:
             policy = v62_catalog.policy(tx, run_id)
             open_mods = tx.execute("SELECT count(*) FROM v62_modules WHERE run_id=? AND status='OPEN'", (run_id,)).fetchone()[0]
             if open_mods >= max(1, int(policy.get("max_parallel") or 1)):
@@ -2312,7 +2321,7 @@ def open_diagnostic_for_help_request(
             )
             seat_routing.resolve_and_persist_scope_seat(
                 tx, run_id, scope, module_id="ad_hoc", capabilities=[], capability_cards=[],
-                tools=diagnostic_tools, requested_seat_category="science_analysis",
+                tools=diagnostic_tools, requested_seat_category=seat_category,
             )
             mod_row = tx.execute("SELECT * FROM v62_modules WHERE module_instance_id=?", (instance,)).fetchone()
             task = v62_modules._new_task(tx, mod_row)
@@ -2320,10 +2329,10 @@ def open_diagnostic_for_help_request(
                 "module_instance_id": instance,
                 "scope": scope,
                 "branch_id": branch,
-                "help_key": eff_key,
-                "incident_id": incident_id,
-                "tracker_id": tracker_id,
-                "readonly_diagnostic": True,
+                **({"audit_id": open_key} if audit_ticket else {
+                    "help_key": eff_key, "incident_id": incident_id, "tracker_id": tracker_id,
+                    "readonly_diagnostic": True,
+                }),
                 "capabilities": [],
                 "tools": diagnostic_tools,
                 "sub_budget": sub_budget,
@@ -2343,9 +2352,12 @@ def open_diagnostic_for_help_request(
                     "diagnostic_wake_count=diagnostic_wake_count+1, updated_at=? WHERE incident_id=?",
                     (instance, clock.now_iso(), incident_id),
                 )
+            if audit_ticket:
+                tx.execute("UPDATE p0_async_closeout_audits SET audit_module_id=? WHERE run_id=? AND audit_id=?",
+                           (instance, run_id, open_key))
             store.append_event(
-                tx, kind=EVENT_TRIAGE_OPENED, actor=actor, run_id=run_id,
-                subject_kind="diagnostic_help", subject_id=eff_key, payload=receipt,
+                tx, kind="v62.module.opened" if audit_ticket else EVENT_TRIAGE_OPENED, actor=actor, run_id=run_id,
+                subject_kind="module" if audit_ticket else "diagnostic_help", subject_id=instance if audit_ticket else eff_key, payload=receipt,
             )
             return receipt
     except (BudgetExceeded, GxError, sqlite3.Error):

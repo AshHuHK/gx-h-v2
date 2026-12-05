@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import csv
 from decimal import Decimal, InvalidOperation, localcontext
+from email.message import Message
 import io
 import json
 import math
@@ -261,6 +262,12 @@ def from_output(conn, rid, ref, *, evidence_summary=None):
             return []
         evidence_summary.extend(evidence_statistics.project(doc, ref))
         return []
+    unassessed = {}
+    if sealed["completion"].get("sci_verification_receipt"):
+        row = conn.execute("SELECT summary_json FROM p0_sci_verification_receipts WHERE run_id=? AND job_id=?",
+                           (rid, job_id)).fetchone()
+        if row:
+            unassessed = json.loads(row[0]).get("unassessed_measurements", {}).get(output["sha256"], {})
     proof = dict(artifact_ref=ref, sha256=meta["sha256"], job_id=job_id, output_name=name,
                  method=adm["capability"], admission_sha256=sealed["admission_hash"],
                  manifest_sha256=sealed["manifest_hash"], provenance_cursor=adm.get("provenance_cursor"),
@@ -274,6 +281,8 @@ def from_output(conn, rid, ref, *, evidence_summary=None):
             if reader not in readers:
                 readers[reader] = _read(assets.read_bytes(ref, max_bytes=METRIC_READER_BYTES,
                                                        expected_sha256=output["sha256"]), reader, name, meta["media_type"])
+            if reason := unassessed.get(spec.get("pointer")):
+                raise ValueError(reason)
             fields = calculate(spec, readers[reader])
             if any(k in adm["parameters"] and adm["parameters"][k] != v for k, v in fields["scope"].items()):
                 raise ValueError("output scope differs from admitted method parameters")
@@ -788,25 +797,32 @@ def _source_record_count(assets, run_id, ref):
     if meta["run_id"] != run_id:
         return None
     name = meta["rel_path"].lower()
-    media = (meta["media_type"] or "").split(";")[0].lower()
+    content_type = Message()
+    content_type["Content-Type"] = meta["media_type"] or "application/octet-stream"
+    media = content_type.get_content_type()
     try:
-        if media == "application/json" or media.endswith("+json") or name.endswith(".json"):
+        if media == "text/csv":
+            # RFC 4180 carries the header convention in the declared media type.
+            headers = {str(value).lower() for key, value in content_type.get_params() if key == "header"}
+            if headers not in ({"present"}, {"absent"}):
+                return None
+            delimiter, skip_header = ",", headers == {"present"}
+        elif media == "application/json" or media.endswith("+json") or name.endswith(".json"):
             doc = json.loads(assets.read_bytes(ref))
             if isinstance(doc, dict):
                 arrays = [doc[k] for k in ("records", "rows", "data", "items", "entries") if isinstance(doc.get(k), list)]
                 doc = arrays[0] if len(arrays) == 1 else None
             return len(doc) if isinstance(doc, list) else None
-        if media == "text/csv" or name.endswith(".csv"):
-            delimiter = ","
         elif media == "text/tab-separated-values" or name.endswith(".tsv"):
-            delimiter = "\t"
+            delimiter, skip_header = "\t", True
         else:
             return None
-        raw = assets.read_bytes(ref).decode("utf-8-sig")
+        raw = assets.read_bytes(ref).decode(content_type.get_content_charset() or "utf-8-sig")
         rows = (r for r in csv.reader(io.StringIO(raw, newline=""), delimiter=delimiter, strict=True) if r)
-        header = next(rows, None)
-        return sum(1 for _ in rows) if header is not None else None
-    except (ValueError, csv.Error):
+        if skip_header and next(rows, None) is None:
+            return None
+        return sum(1 for _ in rows)
+    except (ValueError, LookupError, csv.Error):
         return None
 
 

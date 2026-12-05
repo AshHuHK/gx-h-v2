@@ -165,9 +165,9 @@ def cli_spec(args):
         if (
             not isinstance(entry, dict)
             or not isinstance(entry.get("path"), str)
-            or set(entry) - {"path", "role", "sha256", "acquisition"}
+            or set(entry) - {"path", "role", "sha256", "acquisition", "media_type"}
         ):
-            raise SchemaInvalid("A material is {path, role?, sha256?, acquisition?}")
+            raise SchemaInvalid("A material is {path, role?, sha256?, acquisition?, media_type?}")
         material = dict(entry)
         if "acquisition" in material:
             descriptor = material.pop("acquisition")

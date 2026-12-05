@@ -44,6 +44,7 @@ import hashlib
 import os
 import re
 from dataclasses import dataclass, field
+from functools import lru_cache
 from pathlib import Path
 from typing import Any, Mapping, Sequence
 
@@ -69,17 +70,35 @@ def _declared_input(role, roles, grouped):
     return role in roles or (grouped and GROUPED_ROLE.fullmatch(role) is not None)
 
 
+@lru_cache(maxsize=1)
+def _handoff_validator():
+    from jsonschema import Draft202012Validator
+
+    return Draft202012Validator({
+        "type": "object",
+        "properties": {
+            "port_purposes": {"type": "object",
+                              "additionalProperties": {"enum": list(input_domain.HANDOFF_PURPOSES)}},
+        },
+        "additionalProperties": False,
+    })
+
+
 def handoff_problems(document):
-    """Check only the opted-in handoff extension against this method's actual argv inputs."""
+    """Validate an opted-in declaration, then resolve its port names with the job binder."""
     found = []
     for path, extension in _handoff_extensions(document):
-        if not isinstance(extension, Mapping):
-            found.append(f"{path}: expected an object")
-            continue
-        found.extend(f"{path}.{key}: unknown field" for key in extension if key != "port_purposes")
-        ports = extension.get("port_purposes", {})
-        if not isinstance(ports, Mapping):
-            found.append(f"{path}.port_purposes: expected an object")
+        errors = list(_handoff_validator().iter_errors(extension))
+        for error in errors:
+            field = ".".join([path, *error.path])
+            if error.validator == "additionalProperties":
+                unknown = error.instance.keys() - error.schema["properties"].keys()
+                found.extend(f"{field}.{key}: unknown field" for key in sorted(unknown))
+            elif error.validator == "enum":
+                found.append(f"{field}: unknown purpose {error.instance!r}")
+            else:
+                found.append(f"{field}: expected an object")
+        if any(error.validator == "type" for error in errors):
             continue
         entry = document.get("entry")
         argv = entry.get("argv_template") if isinstance(entry, Mapping) else None
@@ -88,12 +107,9 @@ def handoff_problems(document):
             continue
         roles = input_roles(document)
         grouped = "{inputs.json}" in argv
-        for port, purpose in ports.items():
-            field = f"{path}.port_purposes.{port}"
+        for port in extension.get("port_purposes", {}):
             if port != "default" and not _declared_input(port, roles, grouped):
-                found.append(f"{field}: unknown input port")
-            if purpose not in input_domain.HANDOFF_PURPOSES:
-                found.append(f"{field}: unknown purpose {purpose!r}")
+                found.append(f"{path}.port_purposes.{port}: unknown input port")
     return found
 
 
@@ -109,7 +125,7 @@ def handoff_port_purposes(document: Mapping[str, Any] | None) -> dict[str, str]:
     for _, extension in _handoff_extensions(document):
         ports = extension.get("port_purposes") if isinstance(extension, Mapping) else None
         if isinstance(ports, Mapping):
-            result.update({k.lower(): v for k, v in ports.items() if isinstance(k, str) and isinstance(v, str)})
+            result.update({k: v for k, v in ports.items() if isinstance(k, str) and isinstance(v, str)})
     return result
 
 

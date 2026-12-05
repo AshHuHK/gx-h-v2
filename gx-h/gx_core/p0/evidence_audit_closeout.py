@@ -1713,14 +1713,19 @@ def build_evidence_table(
                     })
 
                 # Record additional computed scores (without fabricating MET if threshold is absent)
-                for sc in cand.get("scores") or ():
-                    if not isinstance(sc, dict):
-                        continue
+                unassessed = ((job_receipt or {}).get("summary") or {}).get("unassessed_measurements", {}).get(sha, {})
+                subject_pointer = f"/candidates/{row_index}/closure/measured"
+                scores = [(score, f"/candidates/{row_index}/scores/{j}/value")
+                          for j, score in enumerate(cand.get("scores") or ()) if isinstance(score, dict)]
+                if subject_pointer in unassessed and not any(s.get("metric") == "closure_distance_angstrom" for s, _ in scores):
+                    scores.append(({"metric": "closure_distance_angstrom", "unit": "angstrom"}, subject_pointer))
+                for sc, pointer in scores:
                     mid = str(sc.get("metric") or "").strip()
                     val = sc.get("value")
                     if not mid or mid == "complex_binder_pose_rmsd_angstrom":
                         continue
-                    if not isinstance(val, (int, float)) or not math.isfinite(float(val)):
+                    gap = unassessed.get(pointer)
+                    if not gap and (not isinstance(val, (int, float)) or not math.isfinite(float(val))):
                         continue
                     dim = "interface_developability_ec4" if cap_id == "eval-macrocycle-interface-developability" else "auxiliary_score"
                     thr = None
@@ -1736,7 +1741,8 @@ def build_evidence_table(
                         "capability": cap,
                         "job_id": job_id,
                         "metric_id": mid,
-                        "value": float(val),
+                        "value": None if gap else float(val),
+                        **({"status_override": "UNASSESSED", "note": gap, "source_pointer": pointer} if gap else {}),
                         "unit": str(sc.get("unit") or "1"),
                         "operator": op,
                         "threshold": thr,

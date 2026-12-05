@@ -542,7 +542,7 @@ def page(result):
                 ])
             finding = gp.get("core_conclusion") or ""
     elif "formal_summary" in result["final_decision"] or (formal_readings and formal_summary):
-        finding = formal_summary or ""
+        finding = formal_summary or (gp or {}).get("core_conclusion", "")
         lines = [tr("# Research findings", "# 研究结论"), "", *goal_header]
         if finding:
             lines.extend([finding, ""])

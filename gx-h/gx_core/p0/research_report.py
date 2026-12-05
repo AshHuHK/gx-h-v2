@@ -182,6 +182,101 @@ def _rejections(conn, rid, closed_event):
     return list(reversed(rejected))
 
 
+def _sourced_conclusions(conn, rid, close, final, originals):
+    """Attribute only the Lead's selected statements to a read passage or an adopted source judgment."""
+    from ..artifacts import ArtifactService
+    from ..errors import VersionImmutable
+    from . import v62_sources, v6_claims
+    from .research_page import _SENTENCE
+
+    def sentences(text):
+        return [s.strip() for paragraph in re.split(r"\n\s*\n", text) for s in _SENTENCE.split(paragraph) if s.strip()]
+
+    # Full sentence matches preserve qualifications and negation in the source.
+    chosen = {s.rstrip("。."): s for s in sentences(final["rendered"]["reason"])}
+    findings = {}
+
+    def record(statement, quote, ref, sha, locator, **binding):
+        key = statement.rstrip("。.")
+        if key in chosen and key not in findings:
+            findings[key] = dict(statement=chosen[key], quote=quote, source_ref=ref, source_sha256=sha, locator=locator, **binding)
+
+    def read_passage(text, start, end, ref, sha, locator):
+        # Split the complete original. A page may begin after a qualifier or end before one.
+        pos = 0
+        for sentence in sentences(text):
+            left = text.index(sentence, pos)
+            pos = left + len(sentence)
+            if start <= left and pos <= end:
+                record(sentence, sentence, ref, sha, locator)
+
+    cited = set(final["evidence_refs"])
+    for ref in final["claim_refs"]:
+        claim = v6_claims.read_revision(conn, rid, ref)
+        if claim and claim.get("statement_role") == "reviewed_source":
+            cited.update(claim["evidence_refs"])
+    direct = set(final["evidence_refs"])
+    for ref in sorted(cited):
+        try:
+            fact = v62_sources.claim_ground(conn, rid, ref, "run", close["closed_event"])
+        except VersionImmutable:
+            continue  # A withdrawn source cannot attest the conclusion.
+        if fact and fact["anchor_status"] == "VERBATIM":
+            direct.add(fact["source_ref"])
+            if fact.get("verdict") == "SUPPORTED" and fact.get("direction") == "supports":
+                # A reviewed interpretation can differ from the words of its source.
+                record(fact["claim"], fact["quote"], fact["source_ref"], fact["source_sha256"],
+                       fact["segment_id"], review_ref=ref)
+
+    refs = json.dumps(sorted(direct))
+    passages = conn.execute("""SELECT s.blob_artifact_ref, s.blob_sha256, s.source_id, g.segment_id, g.text
+        FROM source_reads r JOIN sources s USING(source_id) JOIN source_segments g USING(source_id,segment_id,text_sha256)
+        JOIN v6_decision_tasks t ON t.task_id=r.task_id AND t.run_id=s.namespace
+        WHERE s.namespace=? AND s.status='PARSED' AND s.retraction_status IS NOT 'RETRACTED'
+        AND t.scope='run' AND t.goal_version=?
+        AND r.delivered_at<=? AND s.blob_artifact_ref IN (SELECT value FROM json_each(?))
+        ORDER BY r.rowid""", (rid, close["goal_version"], close["closed_utc"], refs))
+    for ref, sha, source_id, segment, text in passages:
+        start, end = 0, len(text)
+        paragraph, sep, _ = segment.partition(".")
+        if sep:
+            parts = list(conn.execute("SELECT segment_id,text FROM source_segments WHERE source_id=? "
+                                      "AND segment_id GLOB ? ORDER BY ordinal", (source_id, paragraph + ".*")))
+            for part_id, part in parts:
+                if part_id == segment:
+                    break
+                start += len(part)
+            end = start + len(text)
+            text = "".join(part for _, part in parts)
+        read_passage(text, start, end, ref, sha, segment)
+
+    # An ordinary text attachment can be read directly, including by byte range.
+    pages = conn.execute("""SELECT a.artifact_ref, a.sha256, c.result_json
+        FROM p0_root_calls c JOIN p0_v6_native_calls n USING(thread_id,turn_id,call_id)
+        JOIN p0_roots p USING(thread_id) JOIN v6_decision_tasks t ON t.task_id=p.task_id
+        JOIN artifacts a ON a.artifact_ref=json_extract(n.request_json,'$.arguments.ref') AND a.run_id=t.run_id
+        WHERE a.run_id=? AND t.scope='run' AND t.goal_version=? AND json_extract(n.request_json,'$.tool')='gx_read_artifact'
+        AND a.artifact_ref IN (SELECT value FROM json_each(?))
+        AND json_extract(c.result_json,'$.metadata.artifact_ref')=a.artifact_ref
+        AND json_extract(c.result_json,'$.sha256')=a.sha256 AND json_type(c.result_json,'$.content')='text'
+        AND c.rowid < (SELECT min(rowid) FROM p0_root_calls WHERE thread_id=?
+                       AND json_extract(result_json,'$.decision_ref')=?) ORDER BY c.rowid""",
+        (rid, close["goal_version"], json.dumps(sorted(set(originals).intersection(cited))), final["thread_id"], final["decision_ref"]))
+    for ref, sha, raw in pages:
+        body = json.loads(raw)
+        text = body["content"]
+        start = body["metadata"]["offset"]
+        end = start + body["metadata"]["returned_bytes"]
+        char_start, char_end = 0, len(text)
+        if start or body["truncated"]:
+            sealed = ArtifactService(conn).read_bytes(ref, expected_sha256=sha)
+            char_start = len(sealed[:start].decode("utf-8", errors="replace"))
+            char_end = len(sealed[:end].decode("utf-8", errors="replace"))
+            text = sealed.decode("utf-8", errors="replace")
+        read_passage(text, char_start, char_end, ref, sha, f"bytes [{start},{end})")
+    return [findings[key] for key in chosen if key in findings]
+
+
 def export(conn, rid, directory, invocation):
     from ..native_release import write_native_bytes
     from .intent import read_item
@@ -280,6 +375,12 @@ def export(conn, rid, directory, invocation):
             )
         summary = (result.get("formal_reading_audit") or {}).get("formal_summary")
         final["formal_summary"] = "\n\n".join(filter(None, (summary, result.get("source_inventory_summary"))))
+        if not final["formal_summary"]:
+            findings = _sourced_conclusions(conn, rid, close, final, materials)
+            if findings:
+                final["qualitative_findings"] = findings
+                final["qualitative_summary"] = "\n\n".join(
+                    f"{item['statement']} [{item['source_ref']} · {item['locator']}]" for item in findings)
         final.setdefault("formal_readings", [])
         result.setdefault("formal_readings", [])
     from . import consumption_gate
@@ -321,10 +422,14 @@ def export(conn, rid, directory, invocation):
         result["molecule_adjudications"] = list(ev_table.get("molecule_adjudications") or ())
         result["promotable_candidates"] = list((ev_table.get("summary_facts") or {}).get("promotable_candidates") or ())
         if grounded.get("non_molecular_native_preserved") and "formal_summary" in final:
-            grounded.update(summary=final["formal_summary"], core_conclusion=final["formal_summary"],
+            headline = final["formal_summary"] or final.get("qualitative_summary", "")
+            grounded.update(summary=headline, core_conclusion=headline,
                             hypotheses_and_next_steps="\n\n".join(dict.fromkeys(
                                 t for t in (final["rendered"]["reason"], final["rendered"]["rationale"]) if t)))
         result["grounded_presentation"] = grounded
+    elif headline := final.get("qualitative_summary"):
+        result["grounded_presentation"] = {"schema": "gx.grounded_presentation/1",
+            "summary": headline, "core_conclusion": headline, "grounded_from_evidence_table": False}
     if "formal_summary" in final:
         grounded = result.get("grounded_presentation") or {}
         summaries = (grounded.get("summary") if grounded.get("grounded_from_evidence_table") else None,

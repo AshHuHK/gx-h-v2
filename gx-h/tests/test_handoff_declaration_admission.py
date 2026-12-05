@@ -11,13 +11,16 @@ import unittest
 from unittest.mock import patch
 
 from gx_core import config
+from gx_core.artifacts import ArtifactService
 from gx_core.capabilities import environments, manifest, shipped
 from gx_core.context import Ctx, Principal
 from gx_core.errors import SchemaInvalid
+from gx_core.p0 import consumption_gate, sci_verification
 from gx_core.persistence import store
 from gx_core.plugins import cli, loader
 from gx_core.plugins.author_api import RegistrationContext
 from gx_core.plugins.catalog import Catalog, package_digest
+from tests.test_phase1_commit1c import _seed_run
 
 
 class HandoffDeclarationAdmission(unittest.TestCase):
@@ -40,7 +43,8 @@ class HandoffDeclarationAdmission(unittest.TestCase):
         fixtures = [
             ("valid fixed and default", False, {"port_purposes": {
                 "structure": "backbone_downstream", "default": "general_downstream"}}, False, None),
-            ("valid grouped", True, {"port_purposes": {"input_A": "audit_readonly"}}, True, None),
+            ("valid grouped", True, {"port_purposes": {
+                "input_A": "backbone_downstream", "input_a": "diagnostic_readonly"}}, True, None),
             ("historical opt-out", False, None, False, None),
             ("misspelled port", False, {"port_purposes": {"struture": "general_downstream"}},
              False, f"{port_path}.struture: unknown input port"),
@@ -48,6 +52,8 @@ class HandoffDeclarationAdmission(unittest.TestCase):
              f"method_card.applicable_domain.{extension}.port_purpos: unknown field"),
             ("invalid purpose", True, {"port_purposes": {"structure": "unrecognized"}}, False,
              f"method_card.{port_path}.structure: unknown purpose 'unrecognized'"),
+            ("wrong map type", False, {"port_purposes": []}, False,
+             f"{port_path}: expected an object"),
             ("grouped port without grouped input", False, {"port_purposes": {"input_A": "audit_readonly"}},
              False, f"{port_path}.input_A: unknown input port"),
         ]
@@ -116,4 +122,30 @@ class HandoffDeclarationAdmission(unittest.TestCase):
                         self.assertEqual(verify["plugins"][0]["sha256"], digest)
                         registered = loader.bootstrap(root, catalog, [(name, version)]).get(name, version)
                         receipt = shipped.attach(ctx, ref, package=registered)
-                        self.assertEqual(receipt["capability_version"], method + "@42")
+                        capability = receipt["capability_version"]
+                        self.assertEqual(capability, method + "@42")
+                        if grouped:
+                            self.check_grouped_purposes(conn, capability, declaration["port_purposes"])
+
+    def check_grouped_purposes(self, conn, capability, expected):
+        bound = consumption_gate.registered_manifest(conn, capability)
+        self.assertEqual(manifest.handoff_port_purposes(bound), expected)
+        entries = [{"role": role, "bytes": 2} for role in expected]
+        self.assertTrue(expected.keys() <= set(manifest.staged_roles(bound, entries)))
+        for entry in entries:
+            self.assertEqual(sci_verification.should_run_scientific_verification(
+                capability, {"inputs": [entry]}, [{"name": "analysis.json", "kind": "result_table"}],
+                {}, manifest_doc=bound), entry["role"] == "input_A")
+        run = "gxr_grouped_ports"
+        _seed_run(conn, run)
+        consumption_gate.ensure_tables(conn)
+        artifact = ArtifactService(conn).publish_bytes(
+            namespace=run, run_id=run, rel_path="source.json", kind="attachment",
+            media_type="application/json", data=b"{}")
+        kwargs = {"consumer_capability": capability, "consumption_path": "direct_artifact_ref"}
+        with self.assertRaises(consumption_gate.ConsumptionEligibilityBlocked) as blocked:
+            consumption_gate.check_artifact_consumable(conn, run, artifact.artifact_ref, output_name="input_A", **kwargs)
+        self.assertEqual(blocked.exception.details["downstream_purpose"], "backbone_downstream")
+        result = consumption_gate.check_artifact_consumable(conn, run, artifact.artifact_ref, output_name="input_a", **kwargs)
+        self.assertTrue(result["eligible"])
+        self.assertEqual(result["purpose"], "diagnostic_readonly")

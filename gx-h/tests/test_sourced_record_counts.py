@@ -21,8 +21,10 @@ class SourcedRecordCounts(unittest.TestCase):
         with table.open("w", newline="") as handle:
             writer = csv.writer(handle)
             writer.writerows([["sample", "note"], ["one", "A\nB"], ["two", "C"]])
-        study = _open_wave25_study(self, input_files=[{"path": str(path), "role": "material"}
-                                                       for path in (data, table)])
+        study = _open_wave25_study(self, input_files=[
+            {"path": str(data), "role": "material"},
+            {"path": str(table), "role": "material", "media_type": "text/csv; header=present"},
+        ])
         assets = ArtifactService(study.conn)
         raw_json, raw_csv = study.materials
         claim = {"level": "open", "statement": "输入含 119 条记录。", "scope": "The cited original",

@@ -247,14 +247,15 @@ def resolve_port_purpose(
         is_gov = explicit_purpose in (PURPOSE_GENERAL, PURPOSE_BACKBONE, PURPOSE_RAW_COVALENT)
         return explicit_purpose, is_gov
 
-    role_low = str(port_role or "").strip().lower()
-    if role_low in _NON_GOVERNED_PORT_ROLES:
+    role = str(port_role or "")
+    role_low = role.strip().lower()
+    declarations = capability_manifest.handoff_port_purposes(manifest_doc) if isinstance(manifest_doc, Mapping) else {}
+    if (role if declarations else role_low) in _NON_GOVERNED_PORT_ROLES:
         return PURPOSE_AUDIT_READONLY, False
 
     if isinstance(manifest_doc, Mapping):
-        declarations = capability_manifest.handoff_port_purposes(manifest_doc)
-        purpose = declarations.get(role_low, declarations.get("default"))
-        if not role_low and purpose is None:
+        purpose = declarations.get(role, declarations.get("default"))
+        if not role and purpose is None:
             uses = {value for name, value in declarations.items() if name not in _NON_GOVERNED_PORT_ROLES}
             if len(uses) == 1:
                 purpose = uses.pop()
@@ -448,6 +449,8 @@ def record_receipt_and_eligibility(
     layer3 = receipt_doc.get("layer3_coordinate_recomputation") or {}
     schema_val = receipt_doc.get("schema_validation") or {}
     summary = {
+        **({"unassessed_measurements": receipt_doc["unassessed_measurements"]}
+           if receipt_doc.get("unassessed_measurements") else {}),
         "overall_scientific_verdict": receipt_doc.get("overall_scientific_verdict"),
         "schema_valid": bool(schema_val.get("valid", True)),
         "schema_errors_count": len(schema_val.get("errors") or ()),

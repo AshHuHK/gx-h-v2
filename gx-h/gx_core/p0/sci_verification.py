@@ -21,13 +21,16 @@ from __future__ import annotations
 
 from functools import lru_cache
 from itertools import islice
+import gzip
 import hashlib
 import json
 from pathlib import Path
 import sqlite3
 from typing import Any, Collection, Mapping, Sequence
+import zlib
 
 import gx_struct_math as sm
+from gx_struct_math.parser import _extract_cif_loops
 
 from .. import config
 from ..artifacts import ArtifactService
@@ -155,11 +158,11 @@ def should_run_scientific_verification(
     from ..capabilities.manifest import handoff_port_purposes
     purposes = handoff_port_purposes(manifest_doc)
     for inp in adm_inputs or ():
-        role = str(inp.get("role") or "").lower() if isinstance(inp, Mapping) else ""
+        role = str(inp.get("role") or "") if isinstance(inp, Mapping) else ""
         if role in purposes or "default" in purposes:
             if consumption_gate.resolve_port_purpose(capability, port_role=role, manifest_doc=manifest_doc)[1]:
                 return True
-        elif role in ("target_spec", "evaluation_criteria", "parent_cohort"):
+        elif (role if purposes else role.lower()) in ("target_spec", "evaluation_criteria", "parent_cohort"):
             return True
 
     _SETTLE_VERIFICATION_STATS["fast_path_skips"] += 1
@@ -258,6 +261,73 @@ def _safe_load_json_file(path: Path) -> dict[str, Any] | None:
         return obj if isinstance(obj, dict) else None
     except Exception:
         return None
+
+
+def _deposited_chain_pairs(coordinates: Path | bytes) -> dict[str, set[str]]:
+    # ParsedStructure supports fallback names for single-ID historical callers. For an
+    # explicit pair, use the deposited columns themselves so a missing ID is never synthesized.
+    raw = coordinates.read_bytes() if isinstance(coordinates, Path) else coordinates
+    if raw.startswith(b"\x1f\x8b"):
+        try:
+            raw = gzip.decompress(raw)
+        except (EOFError, OSError, zlib.error):
+            return {}
+    fields, rows = _extract_cif_loops(raw.decode("utf-8", errors="replace")).get("_atom_site", ([], []))
+    author, label = "_atom_site.auth_asym_id", "_atom_site.label_asym_id"
+    deposited: dict[str, set[str]] = {}
+    if author in fields and label in fields:
+        ai, li = fields.index(author), fields.index(label)
+        models = fields.index("_atom_site.pdbx_PDB_model_num") if "_atom_site.pdbx_PDB_model_num" in fields else None
+        first_model = None
+        for row in rows:
+            model = row[models] if models is not None else "1"
+            if model in (".", "?"):
+                model = "1"
+            if first_model is None:
+                first_model = model
+            if model == first_model:
+                deposited.setdefault(row[li], set()).add(row[ai])
+    return deposited
+
+
+def _unassessed_closure_readings(spec, cohort, coordinates, structure_sha):
+    """Bind a reported closure to the literal author/label pairs of the measured original."""
+    if not isinstance(spec, Mapping) or not isinstance(cohort, Mapping):
+        return {}
+    entities = [e for e in spec.get("entities") or () if isinstance(e, Mapping)]
+    # An explicit ligand/binder selects the subject. In receptor-only specifications the
+    # declared targets select it by exclusion, so their identifiers also affect attribution.
+    roles = [e.get("role") for e in entities]
+    role = next((r for r in ("binder", "ligand") if r in roles), "target")
+    subjects = [e for e in entities if e.get("role") == role]
+    paired = [e for e in subjects if isinstance(e.get("chain"), str) and isinstance(e.get("label_asym_id"), str)]
+    if not paired:
+        return {}
+    candidates = [(i, c) for i, c in enumerate(cohort.get("candidates") or ())
+                  if isinstance(c, Mapping) and isinstance(c.get("closure"), Mapping)
+                  and "measured" in c["closure"] and structure_sha and coordinates is not None
+                  and isinstance(c.get("structure"), Mapping) and c["structure"].get("sha256") == structure_sha]
+    if not candidates:
+        return {}
+    deposited = _deposited_chain_pairs(coordinates)
+    issues = [e for e in paired if e["chain"] in ("", ".", "?") or e["label_asym_id"] in ("", ".", "?")
+              or deposited.get(e["label_asym_id"]) != {e["chain"]}]
+    pointers = {}
+    for i, cand in candidates:
+        source = cand["closure"].get("source_chain")
+        affected = [e for e in issues if role == "target" or len(subjects) == 1 or source in (e["chain"], e["label_asym_id"])]
+        if not affected:
+            continue
+        pairs = ", ".join(f"chain={e['chain']}, label_asym_id={e['label_asym_id']}" for e in affected)
+        reason = f"No unique deposited chain for {pairs} in sealed structure {structure_sha}."
+        prefix = f"/candidates/{i}"
+        pointers[prefix + "/closure/measured"] = reason
+        for j, score in enumerate(cand.get("scores") or ()):
+            if isinstance(score, Mapping) and score.get("metric") == "closure_distance_angstrom":
+                pointers[f"{prefix}/scores/{j}/value"] = reason
+        # The published counts include this measurement. Independent control counts remain usable.
+        pointers["/denominators/passed"] = pointers["/denominators/evaluated"] = reason
+    return pointers
 
 
 def _extract_target_intent(target_spec: Mapping[str, Any] | None) -> dict[str, Any]:
@@ -1010,6 +1080,7 @@ def verify_staged_job_outputs(
     if criteria_doc is None and not emitted_target and isinstance(target_spec_doc, Mapping) and isinstance(target_spec_doc.get("evaluation_criteria"), Mapping):
         criteria_doc = target_spec_doc["evaluation_criteria"]
 
+    ref_coordinates = explicit_reference_structure
     if explicit_reference_structure is not None and explicit_reference_structure.is_file():
         ref_struct_sha = _sha256_file(explicit_reference_structure)
         try:
@@ -1023,6 +1094,7 @@ def verify_staged_job_outputs(
                 try:
                     raw_bytes = assets.read_bytes(pin["artifact_ref"], expected_sha256=pin["sha256"])
                     ref_struct_sha = pin["sha256"]
+                    ref_coordinates = raw_bytes
                     ref_struct_parsed = sm.parse_structure_text(raw_bytes.decode("utf-8", errors="replace"))
                     break
                 except Exception:
@@ -1933,6 +2005,10 @@ def verify_staged_job_outputs(
                 "verified_dimensions": [],
             })
 
+    closure_gaps = {}
+    if cohort_name in staged_files:
+        closure_gaps = _unassessed_closure_readings(target_spec_doc, cohort_doc, ref_coordinates, ref_struct_sha)
+
     # Overall scientific verdict for the receipt
     gen_statuses = [
         r["eligibility_status"]
@@ -1980,6 +2056,7 @@ def verify_staged_job_outputs(
             "total_cross_interface_severe_clashes": total_cross_clashes,
             "structures": struct_reports,
         },
+        **({"unassessed_measurements": {staged_files[cohort_name][1]: closure_gaps}} if closure_gaps else {}),
         "schema_validation": schema_validation,
         "consumption_eligibility": eligibility_rows,
         "overall_scientific_verdict": overall_verdict,

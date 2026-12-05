@@ -1,0 +1,118 @@
+"""Verify chain identity on the originals used by the signed closure worker, through export."""
+import gzip
+import hashlib
+import json
+from pathlib import Path
+import tempfile
+import unittest
+from unittest.mock import patch
+
+from acceptance.v62a.interleavings_fixture import branch, draft
+from gx_core.artifacts import ArtifactService
+from gx_core.capabilities import manifest as method_manifest
+from gx_core.p0 import manifest, research_report, sci_verification, upgrade_flags, v6_native, v621_metrics
+from tests.test_declared_consumer_preflight import FIXTURES
+from tests.test_wave2_brain_autonomy import _open_wave25_study
+
+
+class HostClosureChainIdentity(unittest.TestCase):
+    capability = "macrocycle-closure-check@4"
+
+    def measure(self, work, author, label):
+        structure = FIXTURES / "6ben/6BEN.cif"
+        sha = hashlib.sha256(structure.read_bytes()).hexdigest()
+        spec = {"schema": "gx.target_spec/1", "target_id": "chain-control",
+                "entities": [{"role": "target", "chain": author, "label_asym_id": label}],
+                "structure": {"format": "mmcif", "artifact_ref": structure.name, "sha256": sha},
+                "design_constraints": {"chemistry": "head_to_tail_amide"}}
+        target = work / "target-spec.json"
+        target.write_text(json.dumps(spec))
+        self.assertTrue(sci_verification.validate_science_io_document(spec)["valid"])
+        study = _open_wave25_study(self, extra_spec={
+            "research_effort": "quick", "plugins": ["org.gx.macrocycle-closure@1.0.3"],
+            "capabilities": [self.capability], "feature_flags": {upgrade_flags.FLAG_EVIDENCE_TABLE_AND_ASYNC_AUDIT: True}},
+            input_files=[{"role": "structure", "path": str(structure)}, {"role": "target_spec", "path": str(target)}])
+
+        # Mount the deposited self-calibration controls shipped with the CPU test suite.
+        resolve = method_manifest.resolve_path
+        def resolve_fixture(template, **kw):
+            if template == "{harness}/var/science-data/cyclic-closure-controls":
+                return FIXTURES / "cyclic_closure_controls"
+            return resolve(template, **kw)
+
+        inputs = study.materials
+        node = dict(op="add_node", branch="local:check", node="local:measure", capability=self.capability,
+                    inputs=inputs, parameters={}, depends_on=[], question="Measure the declared closing bond.")
+        proposal = draft(dict(branch("check"), budget_limits={"job_submissions": 1, "cpu_seconds": 300}), node,
+                         watches=[{"event": "job_settled", "subject_ref": "local:measure"}])
+        with patch.object(method_manifest, "resolve_path", side_effect=resolve_fixture):
+            edit = study.call(study.lead, v6_native.DECIDE, {"decision": proposal}, "measure")
+            job = study.settle(edit["aliases"]["local:measure"])
+        self.assertEqual(job["status"], "SUCCEEDED")
+        completion = manifest.read_manifest(study.conn, job["job_id"])["completion"]
+        output, = completion["outputs"]
+        assets = ArtifactService(study.conn)
+        data = assets.read_bytes(output["artifact_ref"], expected_sha256=output["sha256"])
+        host = assets.read_json(completion["sci_verification_receipt"]["artifact_ref"])
+
+        lead = study.next_actor("run")
+        from acceptance.v623.test_close_metrics import EndpointClose
+        page = EndpointClose.read_page(self, study, lead, output["artifact_ref"], 0, "read-measurement")
+        close = study.call(lead, "gx_close_run", {"conclusion": "The sealed structure and the declared chain were checked.",
+                                                  "evidence_refs": [output["artifact_ref"]],
+                                                  "metric_refs": [f"{output['artifact_ref']}#{r['key']}" for r in page["endpoint_rows"]],
+                                                  "unresolved": []}, "close")
+        self.assertEqual(close["outcome"], "adopted")
+        study.advance()
+        paths = research_report.export(study.conn, study.run_id, work, {"command": "gx-p0 research"})
+        result = json.loads(Path(paths["result"]).read_bytes())
+        self.assertEqual(result["goal_status"], "CLOSED")
+        used = {r["metric_id"] for r in result["formal_readings"]}
+        self.assertIn("controls_passed", used)
+        self.assertEqual("closed_candidates" in used, author == label)
+        row, = (r for r in result["evidence_table"]["rows"] if r["metric_id"] == "closure_distance_angstrom")
+        self.assertEqual(row["source_artifact_ref"], output["artifact_ref"])
+        measures = {m["metric_id"]: m for m in v621_metrics.from_output(study.conn, study.run_id, output["artifact_ref"])}
+        self.assertEqual(measures["controls_passed"]["value"], 3)
+        report = Path(paths["report"]).read_text()
+        rendered, = (line for line in report.splitlines() if "| closure_distance_angstrom |" in line)
+        return json.loads(data)["candidates"][0]["closure"], host, row, rendered, measures["closed_candidates"]
+
+    def test_matched_author_and_label_chain_retains_observed_distance(self):
+        work = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        raw, host, row, rendered, count = self.measure(work, "A", "A")
+        self.assertEqual((raw["source_chain"], raw["measured"], raw["closed"]), ("A", 1.3351, True))
+        self.assertEqual((row["value"], row["status"]), (1.3351, "OBSERVED_NO_THRESHOLD"))
+        self.assertNotIn("unassessed_measurements", host)
+        self.assertIn("1.3351 angstrom", rendered)
+        self.assertEqual(count["value"], 1)
+
+    def test_absent_label_retains_raw_closure_but_not_formal_measurement(self):
+        work = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        raw, host, row, rendered, count = self.measure(work, "A", "Z")
+        self.assertEqual((raw["source_chain"], raw["measured"], raw["closed"]), ("A", 1.3351, True))
+        self.assertEqual((row["value"], row["status"]), (None, "UNASSESSED"))
+        self.assertIn("label_asym_id=Z", row["note"])
+        self.assertIn("unassessed_measurements", host)
+        self.assertIn("UNASSESSED", rendered)
+        self.assertNotIn("1.3351", rendered)
+        self.assertEqual(count["schema"], v621_metrics.MISSING)
+
+    def test_absent_author_id_is_reported_even_when_the_worker_has_no_score(self):
+        work = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        raw, _, row, rendered, count = self.measure(work, "Z", "A")
+        self.assertIsNone(raw["measured"])
+        self.assertEqual((row["value"], row["status"]), (None, "UNASSESSED"))
+        self.assertIn("chain=Z", row["note"])
+        self.assertIn("UNASSESSED", rendered)
+        self.assertEqual(count["schema"], v621_metrics.MISSING)
+
+    def test_deposited_identifiers_are_scoped_to_the_model_and_namespace(self):
+        # Model two has A/A; the measured first model pairs author A with label X instead.
+        cif = (b"data_pair\nloop_\n_atom_site.auth_asym_id\n_atom_site.label_asym_id\n"
+               b"_atom_site.pdbx_PDB_model_num\nA X 1\nB A 1\nA A 2\n")
+        expected = {"X": {"A"}, "A": {"B"}}
+        self.assertEqual(sci_verification._deposited_chain_pairs(cif), expected)
+        self.assertEqual(sci_verification._deposited_chain_pairs(gzip.compress(cif)), expected)
+        no_label = b"data_missing\nloop_\n_atom_site.auth_asym_id\nA\n"
+        self.assertEqual(sci_verification._deposited_chain_pairs(no_label), {})

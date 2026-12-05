@@ -457,8 +457,10 @@ def _check_input_files(entries: Sequence[Any]) -> list[dict[str, Any]]:
                 details={"index": index, "path": entry["path"], "given_sha256": entry["sha256"],
                          "observed_sha256": observed},
             )
-        checked.append({"path": str(path), "sha256": observed, "bytes": path.stat().st_size,
-                        "role": entry.get("role")})
+        item = {"path": str(path), "sha256": observed, "bytes": path.stat().st_size, "role": entry.get("role")}
+        if isinstance(entry.get("media_type"), str) and entry["media_type"]:
+            item["media_type"] = entry["media_type"]
+        checked.append(item)
     return checked
 
 
@@ -642,6 +644,8 @@ def run_start(ctx: Ctx, args: Mapping[str, Any], *, prepare_p0=None, workspace_k
                "budget_profile": args["budget_profile"], "workflow": [workflow_id, version],
                "inputs": inputs, "input_files": [[f["path"], f["sha256"]] for f in files],
                "host": args.get("host"), "constraints": constraints}
+    if any("media_type" in f for f in files):
+        request["input_media_types"] = [f.get("media_type") for f in files]
     if workspace_key is not None:
         request["workspace_key"] = workspace_key
     if plugin_binding:
@@ -685,8 +689,8 @@ def run_start(ctx: Ctx, args: Mapping[str, Any], *, prepare_p0=None, workspace_k
             name = Path(item["path"]).name
             rel_path = f"{item['sha256'][:24]}/{name}"
             source = predecessor["selected_materials"][index] if predecessor else {}
-            if predecessor:
-                # A named Job output and a PI attachment may have identical bytes and names but distinct custody.
+            if predecessor or "media_type" in item:
+                # Identical bytes may have distinct custody or declared formats.
                 rel_path = f"{index}/{rel_path}"
             original = arts.describe(source["parent_artifact_ref"]) if source.get("parent_artifact_ref") else {}
             provenance = {"path": item["path"], "role": item.get("role")}
@@ -706,7 +710,8 @@ def run_start(ctx: Ctx, args: Mapping[str, Any], *, prepare_p0=None, workspace_k
                         media_type = "text/x-python"
                 published = arts.publish_bytes(
                     namespace=f"{run_id}/inputs", rel_path=rel_path,
-                    kind=INPUT_KIND, data=raw, run_id=run_id, media_type=original.get("media_type") or media_type,
+                    kind=INPUT_KIND, data=raw, run_id=run_id,
+                    media_type=original.get("media_type") or item.get("media_type") or media_type,
                     provenance=provenance,
                     actor=ctx.actor, origin="INGEST",
                 )

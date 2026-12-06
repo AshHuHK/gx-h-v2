@@ -23,13 +23,16 @@ class Evaluation:
 
 
 class MethodContext:
-    def __init__(self, conn, run_id, refs, *, writable=False, tool_capability=None, authority=None, visible_refs=()):
+    def __init__(self, conn, run_id, refs, *, writable=False, tool_capability=None, authority=None, visible_refs=(),
+                 method_reference=None):
         self._conn = conn
         self._run = run_id
         self._writable = writable
         self._tool_capability = tool_capability
+        self._method_reference = method_reference or tool_capability
         self._authority = authority
         self._verified_outputs = set()
+        self._read_refs = set()
         self._refs = set(refs)
         self._visible_refs = visible_refs
         self.matched_refs = set()
@@ -65,7 +68,9 @@ class MethodContext:
 
     def read_bytes(self, ref, *, expected_sha256=None):
         info = self.describe(ref)
-        return self._assets.read_bytes(ref, expected_sha256=expected_sha256 or info["sha256"])
+        raw = self._assets.read_bytes(ref, expected_sha256=expected_sha256 or info["sha256"])
+        self._read_refs.add(ref)
+        return raw
 
     def read_json(self, ref):
         return json.loads(self.read_bytes(ref))
@@ -114,10 +119,15 @@ class MethodContext:
         self._verified_outputs.add((ref, capability))
         return row, frozen
 
-    def publish_json(self, folder, kind, value):
+    def publish_json(self, folder, kind, value, *, source_refs=None, source_role="method_input"):
         if not self._writable:
             raise ScopeDenied("This method is validating inputs", details={"reason": "binding_needs_materialization"})
-        ref = science._publish(self._conn, self._run, folder, kind, value)
+        from ..artifacts import document_origin
+        parents = sorted(self._read_refs) if source_refs is None else list(source_refs)
+        identity = [self._method_reference, kind, ids.sha256_of_obj(value), parents]
+        origin = document_origin(parents, activity_id="method:" + ids.sha256_of_obj(identity))
+        origin.update(source_role=source_role, method=self._method_reference)
+        ref = science._publish(self._conn, self._run, folder, kind, value, evidence_origin=origin)
         self._refs.add(ref)
         return ref
 
@@ -192,7 +202,8 @@ def call_tool(conn, name, arguments, *, run_id, task_id, lease_id, context_ref, 
     if isinstance(result, Evaluation):
         if not result.sources or not set(result.sources) <= visible:
             raise ScopeDenied("A retrospective evaluation requires evidence visible in the frozen decision")
-        ref = ctx.publish_json(result.folder, result.kind, result.value)
+        ref = ctx.publish_json(result.folder, result.kind, result.value, source_refs=result.sources,
+                               source_role="derived_evaluation")
         answer = {"evaluation_ref": ref, "evaluation": result.value}
     else:
         answer = result

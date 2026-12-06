@@ -169,6 +169,8 @@ def deliver(conn, brief, limit):
     ref = artifact.artifact_ref
     full = {**brief, "full_brief_ref": ref, "evidence_refs": list(dict.fromkeys([*brief["evidence_refs"], ref]))}
     packet = {k: brief[k] for k in ("run_id", "scope", "goal_version", "head", "research_effort")}
+    if reviews := brief.get("enzyme_endpoint_reviews"):
+        packet["enzyme_endpoint_reviews"] = reviews[-2:]
     if survey := brief.get("catalog_discovery"):
         packet["catalog_discovery"] = {
             k: survey[k]
@@ -278,7 +280,7 @@ def deliver(conn, brief, limit):
     # JSON escaping can expand the goal beyond its UTF-8 excerpt size.
     if _size(packet) > room:
         packet["goal"] = _excerpt(brief["goal"], 96)
-    for shrink_key in ("continuity_context", "consultation_answers"):
+    for shrink_key in ("continuity_context", "consultation_answers", "enzyme_endpoint_reviews"):
         if _size(packet) > room and shrink_key in packet:
             packet.pop(shrink_key, None)
     if _size(packet) > room and "substantive_counterevidence" in packet:
@@ -372,6 +374,15 @@ def deliver(conn, brief, limit):
 
     if pin_first:
         _pack_pinned_header(max_floor=min(room // 4, 8192))
+
+    if brief.get("condition_uses"):
+        packet["condition_uses"] = []
+        for use in reversed(brief["condition_uses"][-3:]):
+            card = {k: use[k] for k in ("node_id", "branch_id", "job_id", "source_settlement_event_id", "conditions")}
+            if not append("condition_uses", card):
+                break
+        if not packet["condition_uses"]:
+            packet.pop("condition_uses")
 
     for section in ("quantitative_commitments", "prior_pi_objectives", "withdrawn_goal_passages"):
         allowance = room // 8

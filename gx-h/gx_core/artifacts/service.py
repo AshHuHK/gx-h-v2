@@ -768,6 +768,10 @@ class ArtifactService:
     ) -> PublishedArtifact:
         """Same discipline for in-memory content: still staged, hashed, then moved."""
         payload = data.encode("utf-8") if isinstance(data, str) else bytes(data)
+        if (kind in {"grid_input", "research_proposal", "research_evidence"} and kwargs.get("evidence_origin") is None
+                and kwargs.get("origin", "BACKEND") == "BACKEND"):
+            from ..p0.v62_sources import workflow_document_origin
+            kwargs["evidence_origin"] = workflow_document_origin(self.conn, kwargs.get("run_id"), namespace, kind, payload)
         staging = self.staging_dir(namespace)
         staged = staging / Path(rel_path).name
         with open(staged, "wb") as fh:

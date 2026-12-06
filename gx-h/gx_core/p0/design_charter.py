@@ -907,3 +907,34 @@ def settlement_view(conn, run_id, through_cursor, *, job_ids):
                                          "revised_scope": changed}
         results.append(facts)
     return results
+
+
+def settled_condition_uses(conn, run_id, cursor, visible_nodes, settlements):
+    """Each node's frozen question refers to its physical measurement exactly once."""
+    if not visible_nodes:
+        return []
+    results = {item["job_id"]: item for item in settlements}
+    rows = conn.execute("""SELECT e.subject_id, e.event_id, e.payload_json, j.event_id,
+        json_extract(a.request_json, '$.binding.research_condition_slice')
+        FROM events e JOIN v6_job_attempts a ON a.run_id=e.run_id AND a.node_id=e.subject_id
+        JOIN events j ON j.subject_id=json_extract(e.payload_json,'$.job_id') AND j.run_id=e.run_id
+          AND j.kind='job.transition' AND j.new_state='SUCCEEDED' AND j.event_id<=e.event_id
+        WHERE e.run_id=? AND e.kind='v6.node.settled' AND e.event_id<=?
+          AND e.new_state IN ('SUCCEEDED','REUSED')
+          AND a.node_id IN (SELECT value FROM json_each(?)) ORDER BY e.event_id""",
+        (run_id, cursor, ids.canonical_json(list(visible_nodes))))
+    uses = []
+    for node, event_id, payload, job_cursor, frozen in rows:
+        use = json.loads(payload)
+        subscription = json.loads(frozen) if frozen else {}
+        if not subscription.get("conditions"):
+            continue
+        native = results.get(use["job_id"], {}).get("conditions", {})
+        readings = condition_readings(subscription, model_inputs={k: v["model_input"] for k, v in native.items()},
+                                      observations={k: v["observed"] for k, v in native.items()})
+        uses.append({"node_id": node, "branch_id": use["branch_id"], "job_id": use["job_id"],
+                     "source_settlement_event_id": job_cursor, "node_settled_event_id": event_id,
+                     "reused_from": use.get("reused_from"), "condition_version": subscription["versions"]["research_conditions"],
+                     "conditions": {k: {field: value for field, value in reading.items() if field not in ("model_input","observed")}
+                                    for k, reading in readings.items()}})
+    return uses

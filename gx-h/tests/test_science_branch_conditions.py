@@ -100,6 +100,33 @@ class BranchConditions(unittest.TestCase):
                                   (receipt['aliases']['local:low'],)).fetchone()[0]
         self.assertEqual(current, self.refs['neutral'])
         self.assertEqual(subscriptions[0]['versions']['research_conditions']['artifact_ref'], self.refs['low'])
+        # The Lead sees three branch uses and one physical settlement. An unchanged
+        # computation lends no new measurement to either requested pH condition.
+        from gx_core.p0 import v62_lead
+        v6_goal.record_observation(self.db, self.run, self.refs["annotated"], source="comparison")
+        followup = v6_goal.ensure_task(self.db, self.run)
+        brief = json.loads(self.db.execute("SELECT input_json FROM tasks WHERE task_id=?", (followup,)).fetchone()[0])["brief"]
+        job, = {settled[n]["job_id"] for n in nids}
+        self.assertEqual([m["job_id"] for m in brief["scientific_settlements"]], [job])
+        uses = {u["node_id"]: u for u in brief["condition_uses"]}
+        self.assertEqual(set(uses), set(nids))
+        for name, nid in zip(names, nids):
+            self.assertEqual(uses[nid]["condition_version"]["artifact_ref"], self.refs[name])
+            self.assertEqual(uses[nid]["conditions"]["ph"], {**subscriptions[names.index(name)]["conditions"]["ph"],
+                                                              "model_scope": "UNKNOWN", "observation_scope": "UNASSESSED"})
+            self.assertEqual(uses[nid]["source_settlement_event_id"], terminal)
+        last = max(uses.values(), key=lambda u: u["node_settled_event_id"])
+        earlier = design_charter.settled_condition_uses(self.db, self.run, last["node_settled_event_id"]-1,
+                                                         [last["node_id"]], brief["scientific_settlements"])
+        self.assertEqual(earlier, [])
+        only_one = design_charter.settled_condition_uses(self.db, self.run, brief["trigger"]["through_cursor"],
+                                                         [nids[0]], brief["scientific_settlements"])
+        self.assertEqual([u["node_id"] for u in only_one], [nids[0]])
+        # Force normal packet pagination with a smaller delivery budget.
+        _, packet = v62_lead.deliver(self.db, brief, 16384)
+        self.assertIn("full_brief_ref", packet)
+        self.assertEqual({(u["branch_id"],u["job_id"]) for u in packet["condition_uses"]},
+                         {(u["branch_id"],u["job_id"]) for u in uses.values()})
 
 
 

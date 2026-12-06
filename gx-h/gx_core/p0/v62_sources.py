@@ -268,6 +268,49 @@ def retracted_source_refs(conn, run_id):
         ORDER BY s.blob_artifact_ref""", (run_id,))]
 
 
+def workflow_document_origin(conn, run_id, namespace, kind, content):
+    """Provenance adapter for the immutable numerical-workflow publisher and its retrospective revisions."""
+    if not run_id:
+        return None
+    prefix = f"{run_id}/science/"
+    if not namespace.startswith(prefix):
+        return None
+    folder = namespace[len(prefix):]
+    if folder != "reassessments" and not (folder.startswith("r") and folder[1:].isdecimal()):
+        return None
+    run = conn.execute("SELECT workflow_id,workflow_version FROM runs WHERE run_id=?", (run_id,)).fetchone()
+    if not run or run[0] != "science_grid":
+        return None
+    try:
+        doc = json.loads(content)
+    except (ValueError, UnicodeError):
+        return None
+    if not isinstance(doc, dict):
+        return None
+    activity = "workflow:" + ids.sha256_of_obj([run_id, *run, folder, kind, doc])
+    if kind == "research_proposal":
+        paths = doc.get("paths")
+        if not isinstance(paths, list) or not paths or not all(isinstance(p, dict) and p.get("input_ref") for p in paths):
+            return None
+        parents = [p["input_ref"] for p in paths]
+        parents.extend(doc[k] for k in ("previous_proposal_ref", "previous_decision_ref") if doc.get(k))
+        if all(isinstance(ref, str) for ref in parents):
+            return {**document_origin(parents, activity_id=activity), "source_role": kind, "criterion": doc.get("evaluator")}
+        return None
+    if kind == "research_evidence":
+        routes = doc.get("routes")
+        if not doc.get("proposal_ref") or not isinstance(routes, list) or not all(isinstance(row, dict) for row in routes):
+            return None
+        parents = [row[k] for row in routes for k in ("observations_ref", "evaluation_ref") if row.get(k)]
+        if parents and all(isinstance(ref, str) for ref in parents) and isinstance(doc["proposal_ref"], str):
+            return {**document_origin(parents, activity_id=activity), "source_role": "derived_evaluation",
+                    "method_refs": [doc["proposal_ref"]]}
+        return None
+    if doc.get("synthetic") is True and (doc.get("method_id"), doc.get("method_version")) == ("fixture-grid", "1"):
+        return {**document_origin([], activity_id=activity), "source_role": "method_input"}
+    return None
+
+
 class EvidenceQuery:
     """Assess one publication instance, its ancestry and delivery at a frozen cursor."""
     def __init__(self, conn, scope_id, as_of_seq, rule_version, recipient_seat):
@@ -373,7 +416,12 @@ class EvidenceQuery:
             ref, scope, job, origin, blob_sha, json.loads(provenance or "{}"), snapshot)
         if not fact or fact.get("kind") == "UNKNOWN":
             if origin == "BACKEND":
-                fact = self._settled_origin(scope, ref) or fact
+                attested = self.conn.execute("""SELECT json_extract(payload_json,'$.evidence_origin') FROM events
+                    WHERE run_id=? AND subject_id=? AND kind='gx.catalog.publication_attested'
+                      AND event_id<=? AND json_extract(payload_json,'$.sha256')=?
+                      AND json_extract(payload_json,'$.published_seq')=? ORDER BY event_id LIMIT 1""",
+                    (scope, ref, self.as_of_seq, blob_sha, seq)).fetchone()
+                fact = json.loads(attested[0]) if attested else self._settled_origin(scope, ref) or fact
             elif origin == "INGEST":
                 fact = self._observed_origin(scope, ref, blob_sha) or fact
         # Original receipt groups were already conclusive when every member was bound.
@@ -420,7 +468,7 @@ class EvidenceQuery:
                 return "ORIGIN_UNPROVEN"
         return "SOURCE_RETRACTED" if group else "ORIGIN_UNPROVEN"
 
-    def _source(self, ref, examining=frozenset(), *, scope=None):
+    def _source(self, ref, examining=frozenset(), *, scope=None, finding_refs=()):
         basis = {"scope_id": self.scope_id, "as_of_seq": self.as_of_seq, "rule_version": self.rule_version,
                  "recipient_seat": self.recipient_seat, "artifact_ref": ref, "lineage": []}
         seen, rooted, dependents, gaps = set(), set(), {}, []
@@ -434,6 +482,11 @@ class EvidenceQuery:
             if not node or (name == ref and node["scope_id"] != (scope or self.scope_id)):
                 gaps.append("ORIGIN_UNPROVEN")
                 continue
+            if name == ref and finding_refs and node.get("source_role") == "signed_report":
+                # Only a citation set actually registered by the signed finding can narrow its lineage.
+                bound = next((f for f in node["findings"] if set(f["parents"]) == set(finding_refs)), None)
+                if bound is not None:
+                    node = dict(node, parents=bound["parents"], finding_index=bound["index"])
             basis["lineage"].append(node)
             if state := node.get("source_state"):
                 gaps.append(state)
@@ -544,9 +597,9 @@ class EvidenceQuery:
                 return metric
         return None
 
-    def assess(self, artifact_ref, purpose, *, measurement=None):
+    def assess(self, artifact_ref, purpose, *, measurement=None, finding_refs=()):
         with evidence_read(self.conn):
-            result = self._source(artifact_ref)
+            result = self._source(artifact_ref, finding_refs=finding_refs)
             basis = {**result.provenance_basis, "purpose": purpose, "source_status": result.status,
                      "source_reason": result.reason_code}
             if purpose == "READ_OR_DIAGNOSE":
@@ -558,6 +611,9 @@ class EvidenceQuery:
                 return Assessment(result.status, result.reason_code, basis)
             if self.rule_version != v621_policy.pinned(self.conn, self.scope_id):
                 return Assessment("UNKNOWN", "RULE_VERSION_MISMATCH", basis)
+            if purpose == "REPORT_FORMAL_METRIC" and basis["lineage"][0].get("source_role") in (
+                    "method_specification", "knowledge_specification", "method_input", "research_proposal"):
+                return Assessment("INELIGIBLE", "DOCUMENT_NOT_MEASUREMENT", basis)
             if purpose == "REPORT_FORMAL_METRIC" and measurement:
                 if key := measurement.get("measurement_key"):
                     measured = self._scientific_rows(artifact_ref).get(key)

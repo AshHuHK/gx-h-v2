@@ -583,7 +583,8 @@ def cite_catalog_result(roots, row, answer, *, module_grant=None):
         folder, kind = "method-cards", v62_catalog.METHOD_SPEC
     else:
         return answer
-    ref = science._publish(roots.conn, row["run_id"], folder, kind, card)
+    ref = science._publish(roots.conn, row["run_id"], folder, kind, card,
+                           evidence_origin=v62_catalog.card_publication(answer, card))
     roots._allow_refs(row["root_key"], ref)
     return {**answer, "source_ref": ref}
 

@@ -9,6 +9,7 @@ from .. import config
 from ..capabilities import manifest, shipped
 from ..domain import ids
 from ..errors import GxError, SchemaInvalid, ScopeDenied, VersionImmutable
+from ..persistence import store
 from ..plugins import goal, loader
 from ..plugins.author_api import _copy_schema
 from ..plugins.selection import _references
@@ -227,6 +228,57 @@ def _public_card(row, *, metric_contract=False):
     return card
 
 
+def card_publication(answer, card):
+    """The acquisition is a released specification, with identity independent of its rendering."""
+    kind = answer["kind"]
+    ref = card.get("capability_version") if kind == "method" else card.get("reference")
+    if ref != answer.get("reference") or not ref:
+        return None
+    pin = card.get("portable_sha256") if kind == "method" else card.get("digest")
+    if not pin:
+        return None
+    role = "method_specification" if kind == "method" else "knowledge_specification"
+    return {"kind": "PRIMARY_ACQUIRED", "history_complete": True, "source_role": role,
+            "reference": ref, "release_sha256": pin, "card_sha256": ids.sha256_of_obj(card),
+            "activity_id": "catalog:" + ids.sha256_of_obj([kind, ref, pin, answer.get("provider")]),
+            "provider": answer.get("provider")}
+
+
+def recover_card_publication(conn, run_id, ref):
+    """Append an attestation from the original authorized query, without changing its older cursor."""
+    from ..artifacts import ArtifactService
+    rows = conn.execute("""SELECT a.sha256,a.kind,c.result_json,c.call_id,c.turn_id,m.scope,e.event_id AS published,
+            json_extract(n.request_json,'$.arguments.reference') AS selector
+        FROM artifacts a JOIN events e ON e.run_id=a.run_id AND e.subject_id=a.artifact_ref
+        JOIN p0_root_calls c ON json_extract(c.result_json,'$.source_ref')=a.artifact_ref
+        JOIN p0_v6_native_calls n USING(thread_id,turn_id,call_id)
+        JOIN p0_roots r ON r.thread_id=c.thread_id AND r.run_id=a.run_id
+        JOIN v6_decision_tasks m ON m.task_id=r.task_id
+        WHERE a.artifact_ref=? AND a.run_id=? AND a.kind IN (?,?) AND a.origin='BACKEND' AND a.published=1
+          AND e.kind='artifact.published'
+          AND json_extract(n.request_json,'$.tool')='gx_query_catalog'
+        ORDER BY e.event_id,c.rowid""", (ref, run_id, METHOD_SPEC, SKILL_SPEC))
+    assets = ArtifactService(conn)
+    for row in rows:
+        answer = json.loads(row["result_json"])
+        receipts = (None if row["scope"] == "run" else
+                    _module_catalog_receipts(conn, run_id, row["scope"], ids.canonical_json([ref])))
+        card = _verified_query_card(assets, ref, row["kind"], row["sha256"], answer, row["selector"], receipts)
+        if card is not None and (fact := card_publication(answer, card)):
+            break
+    else:
+        return None
+    with store.transaction(conn):
+        previous = conn.execute("""SELECT event_id FROM events WHERE run_id=? AND subject_id=?
+            AND kind='gx.catalog.publication_attested' ORDER BY event_id LIMIT 1""", (run_id, ref)).fetchone()
+        if previous:
+            return previous[0]
+        return store.append_event(conn, run_id=run_id, subject_kind="artifact", subject_id=ref,
+            kind="gx.catalog.publication_attested", actor="GX", evidence_level="EXECUTION_OBSERVED",
+            payload={"published_seq": row["published"], "sha256": row["sha256"], "evidence_origin": fact,
+                     "query_scope": row["scope"], "query_turn_id": row["turn_id"], "query_call_id": row["call_id"]})
+
+
 def _module_catalog_receipts(conn, run_id, scope, refs):
     """The module owner pins delivered card bytes and the exact native response."""
     rows = conn.execute("""SELECT p.key,p.value,
@@ -271,26 +323,29 @@ def _returned_catalog_citations(conn, task, lease, thread, acknowledged_turns, c
         AND a.artifact_ref IN (SELECT value FROM json_each(?))""",
         (scope, thread, ids.canonical_json(sorted(acknowledged_turns)), task["run_id"], task["task_id"], lease,
          ids.canonical_json(kinds), refs))
-    valid = set()
-    for ref, kind, sha, response, selector in cards:
-        answer = json.loads(response)
-        card = answer["spec"]
-        if kind == SKILL_SPEC:
-            if (answer.get("kind") != "skill" or card.get("schema") != "gx.knowledge-skill/1"
-                    or card.get("reference") != answer["reference"] or not selector
-                    or selector not in (answer["reference"], card.get("proposal_ref"))):
-                continue
-        else:
-            if (answer.get("kind") != "method" or not selector or selector != answer["reference"]
-                    or selector != card.get("capability_version")):
-                continue
-            if module_receipts is None:
-                card = _public_card(card, metric_contract=True)
-        if module_receipts is not None and (ref, sha, selector, ids.sha256_of_obj(answer)) not in module_receipts:
-            continue
-        if ids.sha256_of_obj(card) == sha and ArtifactService(conn).verify(ref)["ok"]:
-            valid.add(ref)
-    return valid
+    assets = ArtifactService(conn)
+    return {ref for ref, kind, sha, response, selector in cards
+            if _verified_query_card(assets, ref, kind, sha, json.loads(response), selector, module_receipts) is not None}
+
+
+def _verified_query_card(assets, ref, kind, sha, answer, selector, module_receipts):
+    """A returned card and the immutable original must identify the same granted publication."""
+    card = answer.get("spec")
+    if not isinstance(card, dict) or not selector:
+        return None
+    if kind == SKILL_SPEC:
+        if (answer.get("kind") != "skill" or card.get("schema") != "gx.knowledge-skill/1"
+                or card.get("reference") != answer.get("reference")
+                or selector not in (answer.get("reference"), card.get("proposal_ref"))):
+            return None
+    else:
+        if answer.get("kind") != "method" or selector != answer.get("reference") or selector != card.get("capability_version"):
+            return None
+        if module_receipts is None:
+            card = _public_card(card, metric_contract=True)
+    if module_receipts is not None and (ref, sha, selector, ids.sha256_of_obj(answer)) not in module_receipts:
+        return None
+    return card if ids.sha256_of_obj(card) == sha and assets.verify(ref)["ok"] else None
 
 
 def _inputs(conn, run_id):

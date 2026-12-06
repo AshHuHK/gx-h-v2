@@ -140,6 +140,12 @@ def _installed(root, directory, revisions):
                         "limitations": method_manifest.get("limitations"), "applicable_domain": method_manifest.get("applicable_domain"),
                         **manifest.cost_card(method_manifest["resources"]),
                     }, metric_contract=True)
+                    # A legacy descriptive domain may have an executable validator in the
+                    # same signed release. Retain the pin, never a second table of pairs.
+                    legacy = method_manifest["method_card"].get("applicable_domain")
+                    hooks = package.contributions.goal_methods.get(cap)
+                    if legacy and not input_domain.declarations(legacy, None) and hooks and hooks.validate:
+                        card["_domain_provider"] = goal._document(package.pin)
                     card["_dependencies"] = catalog_facts.dependencies(method_manifest)
                     card["_deployment_files"] = [bundle[k]["path"] for k in ("entry_script", "parser") if bundle.get(k)]
                 except (GxError, KeyError, TypeError, ValueError, OSError):
@@ -717,7 +723,10 @@ def _outputs(row):
                 aliases = {name, output.get("kind", ""), *output.get("metric_specs", {})}
             else:
                 continue
-            result[f"{slot}.{name}" if slot else name] = aliases
+            qualified = f"{slot}.{name}" if slot else name
+            declaration = output if isinstance(output, dict) else {}
+            result[qualified] = (aliases | {qualified}, {key: declaration[key]
+                for key in ("nature", "source_roles") if key in declaration})
     return result
 
 
@@ -775,7 +784,8 @@ def _input_status(row, materials, facts):
     method = row.get("method")
     domain = input_domain.declarations(method.get("applicable_domain") if isinstance(method, dict) else None,
                                        row.get("applicable_domain"))
-    if not domain:
+    pin = row.get("_domain_provider")
+    if not domain and not pin:
         return {**result, "domain": input_domain.assess(domain, {}, facts)}
     # Multiple originals under one role require the Lead to choose the actual input.
     candidates = {}
@@ -783,6 +793,24 @@ def _input_status(row, materials, facts):
         if isinstance(item, dict) and item.get("artifact_ref") and item.get("role"):
             candidates.setdefault(item["role"], set()).add(item["artifact_ref"])
     assigned = {role: next(iter(refs)) for role, refs in candidates.items() if len(refs) == 1}
+    if not domain:
+        absent = [role for role in roles if role not in assigned]
+        matched = {"status":"unknown", "missing":absent, "basis":"signed_provider_validator"}
+        if not absent:
+            from . import v6_method_context
+            cap = row["reference"]
+            refs = [assigned[role] for role in roles]
+            ctx = v6_method_context.MethodContext(facts.artifacts.conn, facts.run_id, refs)
+            try:
+                validator = goal._provider({"plugin":pin}).contributions.goal_methods[cap].validate
+                v6_method_context.invoke(validator, ctx, cap, refs, row.get("parameter_defaults") or {}, producers={})
+            except SchemaInvalid as exc:
+                matched.update(status="unsupported", reason=str(exc))
+            except (GxError, OSError, KeyError) as exc:
+                matched.update(reason=str(exc))
+            else:
+                matched.update(status="supported")
+        return {**result, "domain":matched}
     matched = input_domain.assess(domain, assigned, facts)
     return {**result, "domain": {**matched, "basis": "unambiguous_role_candidates"}}
 
@@ -1036,8 +1064,13 @@ def query(conn, run_id, brief, args, inputs):
         if view_filter and view_filter != "all" and view_filter not in row.get("views", ()):
             continue
         outputs = _outputs(row)
-        supplied = {_fold(v) for name, aliases in outputs.items() for v in (name, *aliases) if isinstance(v, str)}
-        missing = [v for v in required if _fold(v) not in supplied]
+        matched_outputs = {}
+        for name, (aliases, evidence) in outputs.items():
+            supplied = {_fold(alias) for alias in aliases if isinstance(alias, str)}
+            for requested in required:
+                if _fold(requested) in supplied:
+                    matched_outputs.setdefault(requested, []).append({"output": name, **evidence})
+        missing = [v for v in required if v not in matched_outputs]
         summary = {key: row[key] for key in (
             "reference", "kind", "category", "status", "digest", "provider",
             "capability_version", "cost_class", "module_id", "version", "canonical_method_id",
@@ -1051,7 +1084,8 @@ def query(conn, run_id, brief, args, inputs):
         summary["match_reason"] = ("exact reference" if exact else ", ".join(f"{term}: {field}" for term, field in matches.items())[:130]
                                    or ("context: " + ", ".join(context_matches)[:100] if context_matches else "catalogue listing"))
         if required:
-            summary.update(required_outputs_missing=missing, output_fit="partial_or_missing" if missing else "declared")
+            summary.update(required_outputs_missing=missing, output_fit="partial_or_missing" if missing else "declared",
+                           matching_output_evidence=matched_outputs)
         if row.get("limitations"):
             summary["limitations"] = str(row["limitations"])[:200]
         if row["kind"] == "method":

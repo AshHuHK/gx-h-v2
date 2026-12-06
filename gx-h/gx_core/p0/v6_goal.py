@@ -942,7 +942,8 @@ def _brief(conn, run, goal, head, events, cursor, prior):
         else:
             node["wait"] = json.loads(wait or "null")
             node["commission"] = {
-                k: spec[k] for k in ("capability", "inputs", "input_ports", "depends_on", "parameters", "question") if k in spec
+                k: spec[k] for k in ("capability", "inputs", "input_ports", "depends_on", "parameters", "question",
+                                     "research_versions") if k in spec
             }
             if spec.get("recipe_decision") and node["status"] in v6_jobs.NODE_TERMINAL:
                 from . import v6_recipes
@@ -1091,10 +1092,14 @@ def _brief(conn, run, goal, head, events, cursor, prior):
         "budget": budget,
     }
     from . import capability_views, design_charter
-    settlements = design_charter.settlement_view(conn, rid, cursor, job_ids=[
-        node["job_id"] for node in nodes if node["job_id"] and node["branch_id"] not in module_branches])
+    public_nodes = [node for node in nodes if node["job_id"] and node["branch_id"] not in module_branches]
+    settlements = design_charter.settlement_view(conn, rid, cursor, job_ids=[n["job_id"] for n in public_nodes])
     if settlements:
         brief["scientific_settlements"] = settlements
+    scoped_nodes = [n["node_id"] for n in public_nodes if "research_conditions" in n["commission"].get("research_versions", {})]
+    uses = design_charter.settled_condition_uses(conn, rid, cursor, scoped_nodes, settlements)
+    if uses:
+        brief["condition_uses"] = uses
     if harness_policy.enabled(data["inputs"]):
         brief["harness_policy"] = data["inputs"]["harness_policy"]
         from . import research_joins
@@ -1357,6 +1362,11 @@ def _brief(conn, run, goal, head, events, cursor, prior):
                 brief["archived_charter_references"] = archived_refs
     except Exception:
         pass
+    from . import enzyme_report_projection
+    endpoint_reviews = enzyme_report_projection.endpoint_brief(
+        conn, rid, cursor, brief["evidence_refs"], after_event=prior["event_cursor"] if prior else 0)
+    if endpoint_reviews:
+        brief["enzyme_endpoint_reviews"] = endpoint_reviews
     return brief
 
 

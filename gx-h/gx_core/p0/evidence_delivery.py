@@ -811,8 +811,11 @@ def _record_block(conn, root, turn, message_id, reader, text, refs, *, module_re
         # ACK, replay and a later full read deliver the same signed finding's source
         # attribution to this recipient. Preserve the first observed arrival.
         identity = module_report if module_scope and ref != module_report else None
+        locator = {"unit": "document"}
+        if module_report and (dependencies := sorted(cited - {module_report})):
+            locator.update(report_ref=module_report, finding_refs=dependencies)
         _record(conn, run, ref, sha, source_readers.get(ref, reader), recipient, root["task_id"], turn, message_id, "SUMMARY",
-                MESSAGE_VIEW, {"unit": "document"}, text=text, via=module_report, stage=stage,
+                MESSAGE_VIEW, locator, text=text, via=module_report, stage=stage,
                 native_receipt=root.get("native_receipt"), pool_id=root.get("pool_id"), root_thread_id=recipient,
                 delivery_identity=identity)
 

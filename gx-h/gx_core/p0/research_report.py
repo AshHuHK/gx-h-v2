@@ -206,8 +206,11 @@ def _reference_sections(query, originals, facts):
         for r in receipt_rows:
             # A tabular page or binary attachment has a delivered range/reference but no prose paragraph.
             if r["delivery_kind"] != "RAW_SPAN" or not passages:
+                locator = r["range_spec"]
+                finding = (query.assess(locator["report_ref"], "ENDORSE_QUALITATIVE", finding_refs=locator["finding_refs"])
+                           if locator.get("report_ref") and locator.get("finding_refs") else use)
                 references.append(Reference(source_ref=ref, source_sha256=r["sha256"],
-                    delivery_kind=r["delivery_kind"], status=use.status, reason_code=use.reason_code,
+                    delivery_kind=r["delivery_kind"], status=finding.status, reason_code=finding.reason_code,
                     reader_seat=r["reader_seat"], recipient_seat=r["recipient_seat"], event_seq=r["event_seq"],
                     parser_version=r["parser_version"], range_spec=r["range_spec"],
                     summary=r.get("text") if r["delivery_kind"] == "SUMMARY" else None))

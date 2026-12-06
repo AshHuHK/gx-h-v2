@@ -806,6 +806,20 @@ def _partial_reason(conn, module):
     return None
 
 
+def _report_origin(bundle):
+    """A finding depends on its actual citations; other attached sources are background."""
+    required = set()
+    findings = []
+    for index, finding in enumerate(bundle["findings"]):
+        refs = list(dict.fromkeys(finding["source_refs"]))
+        findings.append({"index":index, "parents":refs})
+        required.update(refs)
+    required.update(metric["artifact_ref"] for metric in bundle.get("verified_metrics", ()) if metric.get("artifact_ref"))
+    background = sorted(s["artifact_ref"] for s in bundle["sources"] if s["artifact_ref"] not in required)
+    return {**document_origin(sorted(required)), "source_role":"signed_report", "findings":findings,
+            "background_refs":background}
+
+
 def commit_report(conn, plan):
     from . import v62_budget, v62_modules
     if isinstance(plan, dict):
@@ -845,7 +859,7 @@ def commit_report(conn, plan):
                 raise StaleRevision("A source receipt changed before publication")
         ref, = delivery.register_manifest(
             ArtifactService(conn), plan.manifest, actor=identity["thread_id"] if identity else "GX",
-            evidence_origin=document_origin(s["artifact_ref"] for s in plan.bundle["sources"]))
+            evidence_origin=_report_origin(plan.bundle))
         conn.execute("UPDATE v62_modules SET status=? WHERE module_instance_id=?", (payload["status"], mid))
         if root:
             v6_decisions.accept_product(conn, root, plan.request_sha, ref)

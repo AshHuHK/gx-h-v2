@@ -705,7 +705,8 @@ def bind_inputs(conn, run_id, cap, method, refs, parameters, *, writable, module
     params = manifest.effective_parameters(method["manifest"], parameters)
     provider = goal_plugins.method(conn, run_id, cap, module_binding=module_binding)
     if provider and provider.bind:
-        ctx = v6_method_context.MethodContext(conn, run_id, refs, writable=writable, visible_refs=visible_refs)
+        ctx = v6_method_context.MethodContext(conn, run_id, refs, writable=writable, visible_refs=visible_refs,
+                                              method_reference=cap)
         bound, params = v6_method_context.invoke(provider.bind, ctx, cap, refs, params)
         if condition_inputs is not None:
             condition_inputs.update({role: ctx.condition_inputs[ref] for role, ref in bound.items()

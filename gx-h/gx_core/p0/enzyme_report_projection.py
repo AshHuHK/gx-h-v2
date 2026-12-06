@@ -126,6 +126,8 @@ def _summarize_review_artifact(ref: str, sha256: str, doc: Mapping[str, Any]) ->
         "artifact_ref": ref,
         "sha256": sha256,
         "schema": doc.get("schema"),
+        "method_version": doc.get("capability_version"),
+        "conditioned_on_by_method": doc.get("conditioned_on_by_method", {}),
         "evidence_summary": list(doc.get("evidence_summary") or ()),
         "parent_id": doc.get("parent_id"),
         "substrate_id": doc.get("substrate_id"),
@@ -330,6 +332,101 @@ def _statistic_text(row, zh):
     return text
 
 
+def _review_rows(conn, run_id, through_event, visible=None):
+    visible = json.dumps(list(visible)) if visible is not None else None
+    return conn.execute(
+        """SELECT DISTINCT a.artifact_ref, a.sha256, a.kind, a.job_id, MIN(e.event_id) AS first_event
+           FROM events e
+           JOIN artifacts a ON a.run_id = e.run_id
+                            AND a.artifact_ref = COALESCE(
+                                json_extract(e.payload_json, '$.result_ref'),
+                                json_extract(e.payload_json, '$.artifact_ref')
+                            )
+           LEFT JOIN jobs j ON j.job_id = a.job_id
+           WHERE e.run_id = ?
+             AND e.event_id <= ?
+             AND e.kind = 'v6.node.settled'
+             AND json_extract(e.payload_json, '$.status') IN ('SUCCEEDED', 'REUSED')
+             AND (? IS NULL OR a.artifact_ref IN (SELECT value FROM json_each(?)))
+             AND a.published = 1
+             AND a.kind IN ('glycosidase_activity_review', 'enzyme_epistasis_review')
+             AND (a.job_id IS NULL OR j.status = 'SUCCEEDED')
+           GROUP BY a.artifact_ref, a.sha256, a.kind
+           ORDER BY first_event ASC, a.artifact_ref ASC""",
+        (run_id, through_event, visible, visible),
+    ).fetchall()
+
+
+def _review_projection(conn, assets, row, use, *, visible=None):
+    """Resolve the review and its model inputs using the same pins for a brief and a report."""
+    from ..errors import GxError
+    from . import manifest
+    ref = row["artifact_ref"]
+    if use.assess(ref, "REPORT_FORMAL_METRIC").status != "ELIGIBLE":
+        return None
+    try:
+        doc = json.loads(assets.read_bytes(ref, expected_sha256=row["sha256"]))
+    except (OSError, ValueError, GxError):
+        return None
+    if not isinstance(doc, dict):
+        return None
+    if doc.get("schema") in ("gx.enzyme_epistasis_review/1", "gx.enzyme_epistasis_review/2",
+                             "gx.enzyme_epistasis_review/3", "gx.enzyme_epistasis_review/4"):
+        return _summarize_epistasis_artifact(ref, row["sha256"], doc)
+    if doc.get("schema") not in ("gx.glycosidase_activity_review/1", "gx.glycosidase_activity_review/2",
+                                 "gx.glycosidase_activity_review/3"):
+        return None
+    rev = _summarize_review_artifact(ref, row["sha256"], doc)
+    rev["model_sources"] = []
+    try:
+        receipt = manifest.read_manifest(conn, row["job_id"], missing_ok=True) if row["job_id"] else None
+    except (GxError, OSError, ValueError):
+        return rev
+    for item in (receipt or {}).get("admission", {}).get("inputs", ()):
+        if item["role"] not in ("activity_a", "activity_b", "temperature_model"):
+            continue
+        model_ref = item["artifact_ref"]
+        if visible is not None and model_ref not in visible:
+            continue
+        try:
+            report = json.loads(assets.read_bytes(model_ref, expected_sha256=item["sha256"]))
+        except (GxError, OSError, ValueError):
+            continue
+        if not isinstance(report, dict) or report.get("schema") != "gx.glycosidase_activity_scores/1":
+            continue
+        method = report.get("method")
+        actual = report.get("conditioned_on")
+        if not isinstance(actual, list) or rev["conditioned_on_by_method"].get(method) != actual:
+            continue
+        rev["model_sources"].append({"method":method, "artifact_ref":model_ref, "sha256":item["sha256"],
+                                     "source_kind":"model_prediction", "used_conditions":{key:report.get(key) for key in actual},
+                                     "source_status":use.source(model_ref).status})
+    return rev
+
+
+def endpoint_brief(conn, run_id, through_event, visible_refs, *, after_event=0):
+    """Only recipient-visible, settled reviews can report a change or a measured gap."""
+    from .v62_sources import EvidenceQuery
+    from .v621_policy import pinned
+    use = EvidenceQuery(conn, run_id, through_event, pinned(conn, run_id), "LEAD")
+    assets = ArtifactService(conn)
+    cards = []
+    for row in _review_rows(conn, run_id, through_event, visible_refs):
+        if row["kind"] != "glycosidase_activity_review":
+            continue
+        rev = _review_projection(conn, assets, row, use, visible=visible_refs)
+        if rev is None:
+            continue
+        cards.append({key: rev[key] for key in ("artifact_ref", "sha256", "method_version", "conditions",
+                          "n_variants", "conditioned_on_by_method", "model_sources", "target_endpoint_status", "target_endpoint_reason_code",
+                          "n_target_observed_variants", "target_endpoint", "source_type_distinction")})
+        card = cards[-1]
+        card.update(settlement_cursor=row["first_event"], changed_since_previous=row["first_event"] > after_event)
+        if card["target_endpoint_status"] == "UNASSESSED":
+            card["available_action"] = "Compare paired parent and variant observations at the requested stage and conditions."
+    return cards
+
+
 def build_projection(
     conn,
     run_id: str,
@@ -347,27 +444,7 @@ def build_projection(
     assets = ArtifactService(conn)
 
     # 1. Declared glycosidase_activity_review / enzyme_epistasis_review job outputs settled at event_id <= through_event
-    review_rows = conn.execute(
-        """SELECT DISTINCT a.artifact_ref, a.sha256, a.kind, MIN(e.event_id) AS first_event
-           FROM events e
-           JOIN artifacts a ON a.run_id = e.run_id
-                            AND a.artifact_ref = COALESCE(
-                                json_extract(e.payload_json, '$.result_ref'),
-                                json_extract(e.payload_json, '$.artifact_ref')
-                            )
-           LEFT JOIN jobs j ON j.job_id = a.job_id
-           WHERE e.run_id = ?
-             AND e.event_id <= ?
-             AND e.kind = 'v6.node.settled'
-             AND json_extract(e.payload_json, '$.status') IN ('SUCCEEDED', 'REUSED')
-             AND a.published = 1
-             AND a.kind IN ('glycosidase_activity_review', 'enzyme_epistasis_review')
-             AND (a.job_id IS NULL OR j.status = 'SUCCEEDED')
-           GROUP BY a.artifact_ref, a.sha256, a.kind
-           ORDER BY first_event ASC, a.artifact_ref ASC""",
-        (run_id, through_event),
-    ).fetchall()
-
+    review_rows = _review_rows(conn, run_id, through_event)
     if evidence_query is None:
         from .v62_sources import EvidenceQuery
         from .v621_policy import pinned
@@ -377,18 +454,10 @@ def build_projection(
     reviews: list[dict[str, Any]] = []
     epistasis_reviews: list[dict[str, Any]] = []
     for row in review_rows:
-        if evidence_query.assess(row["artifact_ref"], "REPORT_FORMAL_METRIC").status != "ELIGIBLE":
-            continue
-        try:
-            doc = json.loads(assets.read_bytes(row["artifact_ref"], expected_sha256=row["sha256"]))
-        except Exception:
-            continue
-        if not isinstance(doc, dict):
-            continue
-        if doc.get("schema") in ("gx.glycosidase_activity_review/1", "gx.glycosidase_activity_review/2", "gx.glycosidase_activity_review/3"):
-            reviews.append(_summarize_review_artifact(row["artifact_ref"], row["sha256"], doc))
-        elif doc.get("schema") in ("gx.enzyme_epistasis_review/1", "gx.enzyme_epistasis_review/2", "gx.enzyme_epistasis_review/3", "gx.enzyme_epistasis_review/4"):
-            epistasis_reviews.append(_summarize_epistasis_artifact(row["artifact_ref"], row["sha256"], doc))
+        projected = _review_projection(conn, assets, row, evidence_query)
+        if projected is not None:
+            destination = reviews if row["kind"] == "glycosidase_activity_review" else epistasis_reviews
+            destination.append(projected)
 
     # 2. Anchored enzyme literature extractions/reviews recorded at event_id <= through_event
     ev_rows = conn.execute(
@@ -572,6 +641,12 @@ def render_markdown(summary: Mapping[str, Any], *, zh: bool = True) -> str:
             )
         lines.append("")
         for r in reviews:
+            for source in r.get("model_sources", ()):
+                condition_text = ", ".join(f"{key}={value}" for key, value in source["used_conditions"].items())
+                field = "已入模条件" if zh else "Model inputs"
+                empty = "无测定条件入模" if zh else "no assay conditions used"
+                lines.append(f"- {source['method']} · {field}: {condition_text or empty} · "
+                             f"{source['source_status']} · {source['artifact_ref']} · SHA-256 {source['sha256']}")
             for mismatch in r.get("unmatched_cohorts", ()):
                 lines.append(f"- {mismatch['endpoint']} · {' / '.join(mismatch.get('differences', []))} · {r['artifact_ref']}")
             if r.get("schema") == "gx.glycosidase_activity_review/3":

@@ -313,6 +313,26 @@ def deliver(conn, brief, limit):
         owner[key].pop()
         return False
 
+    if brief.get("closure_assessments"):
+        packet["frozen_closure_revision"] = brief["frozen_closure_revision"]
+        if _size(packet) > room:
+            packet.pop("frozen_closure_revision")
+        packet["closure_assessments"] = []
+        for claim in brief["closure_assessments"][:3]:
+            card = {k: claim[k] for k in ("assessment_revision", "candidate", "chain", "value", "threshold",
+                                          "unit", "status", "source_artifact_ref", "structure_ref")}
+            if not append("closure_assessments", card):
+                break
+        if not packet["closure_assessments"]:
+            packet.pop("closure_assessments")
+    if brief.get("pending_closure_receipts"):
+        packet["pending_closure_receipts"] = []
+        for receipt in brief["pending_closure_receipts"][:3]:
+            if not append("pending_closure_receipts", receipt):
+                break
+        if not packet["pending_closure_receipts"]:
+            packet.pop("pending_closure_receipts")
+
     def _pack_pinned_header(*, max_floor):
         from . import seat_routing
         if not pinned_source:

@@ -325,6 +325,9 @@ def _build_view(conn, rid, directory, invocation, close, query):
         )
         result["evidence_table"] = ev_table
         result["evidence_table_digest"] = ev_table["evidence_table_digest"]
+        if closure_assessments := ev_table.get("closure_assessments"):
+            from .macrocycle_assessment import revision
+            result["frozen_closure_revision"] = revision(closure_assessments, final["decision_ref"])
         result["molecule_adjudications"] = list(ev_table.get("molecule_adjudications") or ())
         result["promotable_candidates"] = list((ev_table.get("summary_facts") or {}).get("promotable_candidates") or ())
         if grounded.get("non_molecular_native_preserved") and "formal_summary" in final:
@@ -368,7 +371,10 @@ def _build_view(conn, rid, directory, invocation, close, query):
         references=references, claims=claims, formal_summary=formal_headline, metrics=readings,
         material_counts=counts, inventory_summary=result.get("source_inventory_summary", ""),
         measurements=(result.get("evidence_table") or {}).get("rows", []))
-    return ReportView(sections=sections, record=result), originals
+    review_refs = set(originals)
+    for assessment in (result.get("evidence_table") or {}).get("closure_assessments", ()):
+        review_refs.update(assessment["dependency_refs"])
+    return ReportView(sections=sections, record=result), review_refs
 
 
 def export(conn, rid, directory, invocation, *, as_of_seq=None, report_name: str = "REPORT.md"):

@@ -16,6 +16,7 @@ Design invariants:
 """
 from __future__ import annotations
 
+from collections import Counter
 from contextlib import nullcontext
 import gzip
 from functools import lru_cache
@@ -316,56 +317,41 @@ def _trace_lineage_chain(
     current_cap: str,
     *,
     explicit_chain: list[dict[str, Any]] | None = None,
-    max_depth: int = 8,
 ) -> list[dict[str, Any]]:
-    """Reconstruct append-only lineage_chain tracing upstream jobs via manifests without dropping upstream families."""
+    """Walk each bound candidate input, including the sequence input of a structure bridge."""
+    chain = [dict(step) for step in (explicit_chain or ()) if isinstance(step, dict)]
     if _sm is None:
-        return list(explicit_chain or [])
-    chain: list[dict[str, Any]] = []
-    visited_jobs: set[str] = set()
-    # Walk backwards from current job through parent_cohort / structure inputs
-    ancestors: list[tuple[str, str]] = []
-    cur_jid = job_id
-    depth = 0
-    while cur_jid and cur_jid not in visited_jobs and depth < max_depth:
-        visited_jobs.add(cur_jid)
-        inputs = _read_admission_inputs(conn, cur_jid)
-        parent_jid = None
-        for role in ("parent_cohort", "structure", "backbone", "input_structure"):
-            inp = inputs.get(role)
-            if not isinstance(inp, dict):
-                continue
-            aref = inp.get("artifact_ref")
-            if not aref:
-                continue
-            try:
-                arow = conn.execute(
-                    "SELECT a.job_id, j.capability_id, j.capability_version FROM artifacts a "
-                    "LEFT JOIN jobs j ON j.job_id=a.job_id WHERE a.artifact_ref=?",
-                    (aref,),
-                ).fetchone()
-            except sqlite3.Error:
-                arow = None
-            if arow and arow[0] and arow[0] not in visited_jobs and arow[1]:
-                cap_str = f"{arow[1]}@{arow[2]}" if arow[2] else str(arow[1])
-                # Skip target-prep as a generative family ancestor
-                if not str(arow[1]).startswith("macrocycle-target-prep"):
-                    ancestors.append((cap_str, str(arow[0])))
-                    parent_jid = str(arow[0])
-                    break
-        cur_jid = parent_jid
-        depth += 1
-
-    # Seed from explicit_chain (if any), then append traced ancestors oldest->newest, then current capability
-    if explicit_chain:
-        for step in explicit_chain:
-            if isinstance(step, dict):
-                chain = _sm.append_lineage_chain(chain, step)
-    for anc_cap, anc_jid in reversed(ancestors):
-        if not any(s.get("capability") == anc_cap and s.get("job_id") == anc_jid for s in chain):
-            chain = _sm.append_lineage_chain(chain, {"capability": anc_cap, "job_id": anc_jid})
-    if current_cap and not any(s.get("capability") == current_cap and s.get("job_id") == job_id for s in chain):
-        chain = _sm.append_lineage_chain(chain, {"capability": current_cap, "job_id": job_id})
+        return chain
+    recorded = {(step.get("job_id"), step.get("capability")) for step in chain}
+    visited = set()
+    pending = [(job_id, current_cap, False)]
+    while pending:
+        job, cap, expanded = pending.pop()
+        if expanded or not job:
+            if cap and (job, cap) not in recorded:
+                chain = _sm.append_lineage_chain(chain, {"capability": cap, "job_id": job})
+                recorded.add((job, cap))
+            continue
+        if job in visited:
+            continue
+        visited.add(job)
+        pending.append((job, cap, True))
+        inputs = _read_admission_inputs(conn, job)
+        pins = [inputs[role] for role in ("parent_cohort", "sequence_cohort", "structure", "backbone", "input_structure")
+                if role in inputs]
+        if not pins:
+            continue
+        parents = conn.execute("""
+            SELECT j.job_id, j.capability_id, j.capability_version
+            FROM json_each(?) i
+            JOIN artifacts a ON a.artifact_ref=json_extract(i.value,'$.artifact_ref')
+            JOIN jobs j ON j.job_id=a.job_id
+            WHERE a.sha256=coalesce(json_extract(i.value,'$.sha256'),a.sha256)
+              AND j.run_id=(SELECT run_id FROM jobs WHERE job_id=?)
+            ORDER BY i.key DESC""", (json.dumps(pins), job))
+        for parent, method, version in parents:
+            if not str(method).startswith("macrocycle-target-prep"):
+                pending.append((parent, f"{method}@{version}" if version else method, False))
     return chain
 
 
@@ -466,7 +452,7 @@ def _model_diagnostic_window(capability: str, frozen_bond_range: list[float] | N
         diag["note"] = "Co-folder relaxation diagnostic tolerance; formal pass obeys frozen criteria."
     return {
         "frozen_criteria_window": {
-            "bond_range_angstrom": frozen_bond_range or [1.28, 1.38],
+            "bond_range_angstrom": frozen_bond_range,
         },
         "model_diagnostic_window": diag,
     }
@@ -1381,7 +1367,7 @@ def build_evidence_table(
                         "evaluation_id": ec3_eval_id,
                         "candidate": cand_label,
                         "canonical_entity_key": key,
-                        "chemistry": handoff_adapters.extract_chemistry_kind(mol.get("chemistry")) or "head_to_tail_amide",
+                        "chemistry": handoff_adapters.extract_chemistry_kind(mol.get("chemistry")) or "unknown",
                         "dimension": "inter_model_consensus",
                         "capability": cap,
                         "job_id": job_id,
@@ -1422,7 +1408,7 @@ def build_evidence_table(
                         "lineage_chain": _trace_lineage_chain(conn, job_id, cap),
                         "canonical_entity_key": key,
                         "candidate": cand_label,
-                        "chemistry": handoff_adapters.extract_chemistry_kind(mol.get("chemistry")) or "head_to_tail_amide",
+                        "chemistry": handoff_adapters.extract_chemistry_kind(mol.get("chemistry")) or "unknown",
                         "conformer_structure_sha256": p_struct_sha,
                         "secondary_structure_sha256": s_struct_sha,
                         "ec3_side_provenance": {
@@ -1511,7 +1497,7 @@ def build_evidence_table(
                     parent_bindings[id(rec)] = parent_bindings[id(original)]
                     obs_list.extend(observations)
                     continue
-                chem = handoff_adapters.extract_chemistry_kind(cand.get("chemistry")) or "head_to_tail_amide"
+                chem = handoff_adapters.extract_chemistry_kind(cand.get("chemistry")) or "unknown"
                 raw_m = cand.get("raw_measurements") if isinstance(cand.get("raw_measurements"), dict) else {}
                 verdicts = cand.get("verdicts") if isinstance(cand.get("verdicts"), dict) else {}
                 lineage = cand.get("evaluation_lineage") if isinstance(cand.get("evaluation_lineage"), dict) else {}
@@ -1877,6 +1863,11 @@ def build_evidence_table(
                 _exclude_unattributed([*item.get("adjudication_exclusion", []), verdict.reason_code], [item])
 
     role_conflicts, unknown_identity = role_sources.resolve()
+    from . import macrocycle_assessment
+    closure_claims = []
+    if explicit_observations is None:
+        closure_claims = macrocycle_assessment.projections(evidence_query, job_ids=sci_receipts)
+        macrocycle_assessment.apply_to_ledger(closure_claims, evaluation_records, rows)
 
     # Also check if any EC4 job reached terminal SUCCEEDED by `through_event` (never match pre-settlement RUNNING!)
     try:
@@ -1950,7 +1941,7 @@ def build_evidence_table(
                 "lineage_chain": lchain,
                 "canonical_entity_key": str(obs.get("canonical_entity_key") or cand),
                 "candidate": cand,
-                "chemistry": str(obs.get("chemistry") or "head_to_tail_amide"),
+                "chemistry": str(obs.get("chemistry") or "unknown"),
                 "conformer_structure_sha256": obs.get("conformer_structure_sha256"),
                 "target_spec_sha256": obs.get("target_spec_sha256") or frozen.get("target_spec_sha256"),
                 "criteria_sha256": obs.get("criteria_sha256") or frozen.get("criteria_sha256"),
@@ -2071,7 +2062,7 @@ def build_evidence_table(
         row = {
             "candidate": cand,
             "canonical_entity_key": str(obs.get("canonical_entity_key") or cand),
-            "chemistry": str(obs.get("chemistry") or "head_to_tail_amide"),
+            "chemistry": str(obs.get("chemistry") or "unknown"),
             "dimension": dim,
             "capability": cap,
             "metric_id": str(obs.get("metric_id") or ""),
@@ -2471,6 +2462,9 @@ def build_evidence_table(
                     seen_states.add(key)
         required_readings = _required_readings(group_criteria)
         local_rules = {name: rule for name, rule in required_readings.items() if name != "inter_model_consensus"}
+        if any(m.get("metric_id") == macrocycle_assessment.METRIC for rec in cand_evals for m in rec["metrics"]):
+            closure_rule = ((macrocycle_assessment.METRIC,), "in", group_criteria["bond_range_angstrom"], "angstrom")
+            local_rules["frozen_closure_geometry"] = required_readings["frozen_closure_geometry"] = closure_rule
         scoped = group_criteria.get("divergence_adjudication_policy") == molecule_adjudication.SCOPED
         scope_records, certified_scopes = {}, {}
         for index, group in enumerate(candidate_groups):
@@ -2607,7 +2601,8 @@ def build_evidence_table(
             rows.append({
                 "candidate": cand_display, "canonical_entity_key": mkey,
                 "dimension": {"site_contact": "site_contact_clash_filtered", "pose_preservation": "cross_model_pose_rmsd",
-                              "inter_model_consensus": "inter_model_consensus"}[name],
+                              "inter_model_consensus": "inter_model_consensus",
+                              "frozen_closure_geometry": "frozen_closure_geometry"}[name],
                 "capability": "frozen_evaluation_criteria", "metric_id": metric_ids[0],
                 "value": None, "unit": unit, "operator": operator, "threshold": threshold,
                 "source_artifact_ref": None, "criteria_sha256": cr_sha, "target_spec_sha256": ts_sha,
@@ -2648,16 +2643,15 @@ def build_evidence_table(
 
     # SINGLE SOURCE OF TRUTH: `promotable_candidates` projects directly from `molecule_adjudications`!
     # Never compute a divergent second promotion list.
-    blocked_mol_keys = {
-        m["canonical_entity_key"]
-        for m in molecule_adjudications
-        if m["molecule_verdict"] in ("CONTRADICTED", "UNMET")
-    }
+    scope_counts = Counter(m["candidate"] for m in molecule_adjudications)
+    for molecule in molecule_adjudications:
+        if scope_counts[molecule["candidate"]] > 1:
+            molecule["scope_label"] = (f"{molecule['candidate']} "
+                f"(target {molecule['target_spec_sha256']}, criteria {molecule['criteria_sha256']})")
     promotable_candidates: list[str] = sorted({
         str(m["candidate"])
         for m in molecule_adjudications
         if m["molecule_verdict"] == "PROMOTABLE"
-        and m["canonical_entity_key"] not in blocked_mol_keys
     })
 
     # Track divergence & blocked EC4 override attempts strictly for transparency/diagnostics
@@ -2708,6 +2702,7 @@ def build_evidence_table(
         "frozen_criteria": frozen,
         "rows": rows,
         **({"structure_inventory": structure_inventory} if structure_inventory else {}),
+        **({"closure_assessments": closure_claims} if closure_claims else {}),
         "evaluation_records": evaluation_records,
         "molecule_adjudications": molecule_adjudications,
         **({"control_results": control_results} if control_results else {}),
@@ -2724,6 +2719,8 @@ def build_evidence_table(
             "has_molecular_promotion_criteria": has_molecular_promotion_criteria,
             "total_candidates": len(candidate_ids),
             "promotable_candidates": promotable_candidates,
+            "promotable_scope_labels": sorted({m.get("scope_label", m["candidate"]) for m in molecule_adjudications
+                                              if m["molecule_verdict"] == "PROMOTABLE"}),
             "divergent_candidates": divergent_candidates,
             "contradicted_checks_count": len(contradicted_rows),
             "unmet_checks_count": len(unmet_rows),
@@ -2857,6 +2854,7 @@ def enforce_evidence_grounded_presentation(
         return f" [{txt}]" if txt else ""
 
     # Build deterministic factual snippets strictly from evidence_table
+    promotion_labels = facts.get("promotable_scope_labels", promotable)
     unmet_bits = [
         f"{r['candidate']} ({r['capability'] or r['dimension']}{_cond_tag(r)}: {r['metric_id']}={r['value']} {r['unit']} "
         f"vs {r['operator']} {r['threshold']} {r['unit']}, ref={r.get('reference_pose_ref') or 'N/A'} -> UNMET)"
@@ -2879,7 +2877,7 @@ def enforce_evidence_grounded_presentation(
     if zh:
         if promotable and not unmet_rows and not unassessed_rows:
             grounded_title = f"# 研究结论（冻结标准已满足：{len(promotable)} 个可晋级候选）"
-            grounded_summary = f"依据同源程序证据表，以下候选满足全部冻结判据：{', '.join(promotable)}。"
+            grounded_summary = f"依据同源程序证据表，以下候选满足全部冻结判据：{', '.join(promotion_labels)}。"
         else:
             status_tag = "跨模型门槛未完全达标" if unmet_rows else "含未评估维度"
             if unmet_rows and unassessed_rows:
@@ -2889,7 +2887,7 @@ def enforce_evidence_grounded_presentation(
             if not promotable:
                 parts.append("依据同源程序证据表，本轮尚无候选满足全部冻结跨模型晋级判据（可晋级候选数：0）。")
             else:
-                parts.append(f"依据同源程序证据表，满足结构门槛候选：{', '.join(promotable)}，但仍存在未评估维度。")
+                parts.append(f"依据同源程序证据表，满足结构门槛候选：{', '.join(promotion_labels)}，但仍存在未评估维度。")
             if unmet_bits:
                 parts.append("未达标项（UNMET）：" + "；".join(unmet_bits) + "。")
             if unassessed_bits:
@@ -2902,7 +2900,7 @@ def enforce_evidence_grounded_presentation(
     else:
         if promotable and not unmet_rows and not unassessed_rows:
             grounded_title = f"# Research Findings (Frozen Criteria Met: {len(promotable)} Promotable)"
-            grounded_summary = f"Per the programmatic evidence table, promotable candidates meeting all frozen gates: {', '.join(promotable)}."
+            grounded_summary = f"Per the programmatic evidence table, promotable candidates meeting all frozen gates: {', '.join(promotion_labels)}."
         else:
             status_tag = "Frozen Criteria Unmet / Unassessed Dimensions"
             grounded_title = f"# Research Findings ({status_tag})"
@@ -2910,7 +2908,7 @@ def enforce_evidence_grounded_presentation(
             if not promotable:
                 parts.append("Per the programmatic evidence table, 0 candidates satisfied all frozen cross-model promotion criteria.")
             else:
-                parts.append(f"Per the programmatic evidence table, structure-passing candidates: {', '.join(promotable)}, with unassessed dimensions remaining.")
+                parts.append(f"Per the programmatic evidence table, structure-passing candidates: {', '.join(promotion_labels)}, with unassessed dimensions remaining.")
             if unmet_bits:
                 parts.append("UNMET: " + "; ".join(unmet_bits) + ".")
             if unassessed_bits:
@@ -3055,7 +3053,8 @@ def append_evidence_table_markdown(lines, evidence_table: Mapping[str, Any], *, 
         lines.append("")
     applicable = (evidence_table.get("summary_facts") or {}).get("has_molecular_promotion_criteria", bool(mol_adjs))
     if applicable and mol_adjs:
-        prom = list((evidence_table.get("summary_facts") or {}).get("promotable_candidates") or ())
+        facts = evidence_table.get("summary_facts") or {}
+        prom = list(facts.get("promotable_scope_labels", facts.get("promotable_candidates")) or ())
         lines.extend([
             "## 分子裁决清单（唯一晋级事实源）" if zh else "## Molecule Adjudications (Single Source of Truth)",
             "",
@@ -3079,7 +3078,10 @@ def append_evidence_table_markdown(lines, evidence_table: Mapping[str, Any], *, 
             verdict = f"**{m.get('molecule_verdict')}**"
             if scope:
                 verdict += (" · 通过构象 " if zh else " · passing conformer ") + scope
-            lines.append(f"| {m.get('candidate') or m.get('canonical_entity_key')} | {fams} | {cnt_txt} | {verdict} |")
+            candidate = m.get("candidate") or m.get("canonical_entity_key")
+            if m.get("scope_label") and m["scope_label"] != candidate:
+                verdict += " · " + m["scope_label"]
+            lines.append(f"| {candidate} | {fams} | {cnt_txt} | {verdict} |")
         lines.append("")
     if rows:
         header = "## 客观证据表（同源事实）" if zh else "## Programmatic Evidence Table (Same-Source Facts)"

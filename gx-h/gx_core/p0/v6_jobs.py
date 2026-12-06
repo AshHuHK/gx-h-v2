@@ -745,6 +745,9 @@ def bind_inputs(conn, run_id, cap, method, refs, parameters, *, writable, module
     domains = input_domain.declarations(declared["method_card"].get("applicable_domain"), declared.get("applicable_domain"))
     if domains:
         input_domain.require(domains, bound, input_domain.InputFacts(storage.artifact_service(conn), run_id), resolved=True)
+    if writable:
+        from .consensus_inputs import bind_cohorts
+        bound = bind_cohorts(conn, run_id, cap, bound, projections=condition_inputs)
     return bound, params
 
 

@@ -508,7 +508,7 @@ def instance(conn, rid, checkpoint):
     return graph
 
 
-def _events(conn, rid, after, budget_ref=None):
+def _events(conn, rid, after, budget_ref=None, *, prior_context=None):
     # A workspace-level change can have no run_id. Include only this account's
     # actual ancestry. Debits for ordinary model turns must not wake another turn.
     events = conn.execute(
@@ -540,6 +540,9 @@ def _events(conn, rid, after, budget_ref=None):
     version = v621_goal_scope.active(conn, rid)
     first = v621_goal_scope.start_cursor(conn, rid, version)
     module_branches = v62_lead.branch_ids(conn, rid) if events else set()
+    if prior_context:
+        from .macrocycle_assessment import withdrawal_changes
+        events = sorted([*events, *withdrawal_changes(conn, rid, after, prior_context)], key=lambda e: e["event_id"])
     captured = []
     for row in events:
         if row["event_id"] < first or not v621_goal_scope.applies(conn, rid, row, store.loads(row, "payload_json"), version):
@@ -699,6 +702,8 @@ def _own_committed_run_counterevidence(conn, rid, row, payload):
 def _run_wakes(conn, rid, prior, events):
     watches = store.loads(prior, "receipt_json")["reconsider_when"]
     for row in events:
+        if row["kind"] == "evidence.withdrawal.observed":
+            return True
         if row["kind"] == "v6.prospective.opening_wait":
             from . import v6_prospective
             if v6_prospective.opening_pending(conn, rid):
@@ -1190,6 +1195,8 @@ def _brief(conn, run, goal, head, events, cursor, prior):
         comparisons = v623_comparison.bindings(conn,rid,goal["goal_version"],cursor)
         if comparisons:
             brief["comparisons"] = comparisons
+    from .macrocycle_assessment import attach_brief
+    attach_brief(conn, brief, prior["context_ref"] if prior else None)
     dialogue = research_dialogue.packet(conn, rid, "run", goal["goal_version"], through=cursor)
     if dialogue:
         brief["pi_dialogue"] = dialogue
@@ -1454,7 +1461,7 @@ def _prepare_brief(conn, run_id):
     goal = conn.execute("SELECT * FROM v6_goals WHERE run_id=?", (run_id,)).fetchone()
     prior = _latest(conn, run_id)
     last = prior["event_cursor"] if prior else 0
-    events = _events(conn, run_id, last)
+    events = _events(conn, run_id, last, prior_context=prior["context_ref"] if prior else None)
     changed = (
         conn.execute(
             "SELECT 1 FROM v6_decision_tasks WHERE run_id=? AND scope='run' AND goal_version=? LIMIT 1",
@@ -1990,7 +1997,7 @@ def waiting_for(conn, rid):
     prior = _latest(conn, rid)
     if prior:
         version = conn.execute("SELECT goal_version FROM v6_goals WHERE run_id=?", (rid,)).fetchone()[0]
-        events = _events(conn, rid, prior["event_cursor"])
+        events = _events(conn, rid, prior["event_cursor"], prior_context=prior["context_ref"])
         watches = store.loads(prior, "receipt_json")["reconsider_when"]
         if (_run_wakes(conn, rid, prior, events) or _branch_watch_hits(conn, rid, version, events)
                 or prior["survey_cursor"] is not None and catalog_survey.inventory_changed(conn, rid) and not capability_wait.all_parked(conn, rid)):

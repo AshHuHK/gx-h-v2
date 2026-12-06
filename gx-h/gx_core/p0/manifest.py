@@ -319,12 +319,11 @@ def _verify_cohort_lineage(conn, run_id, branch_id, entry, *, explicitly_adopted
         )
     origin = (art_row["origin"] or "").strip().upper()
     job_id = art_row["job_id"]
-    if (
-        origin == "BACKEND"
-        and art_row["namespace"] == f"{run_id}/filtered_views"
-        and art_row["kind"] == "gx_candidate_cohort"
-        and art_ref not in _seen
-    ):
+    view_status = {
+        (f"{run_id}/filtered_views", "gx_candidate_cohort"): "verified_filtered_cohort_view",
+        (f"{run_id}/science/worker-inputs", "consensus_input_view"): "verified_reader_representation",
+    }.get((art_row["namespace"], art_row["kind"]))
+    if origin == "BACKEND" and view_status and art_ref not in _seen:
         try:
             prov = json.loads(art_row["provenance_json"] or "{}")
         except ValueError:
@@ -349,7 +348,7 @@ def _verify_cohort_lineage(conn, run_id, branch_id, entry, *, explicitly_adopted
                 "parent_cohort_artifact_ref": parent_ref,
                 "parent_cohort_sha256": parent_sha,
                 "parent_lineage": parent_lineage,
-                "lineage_status": "verified_filtered_cohort_view",
+                "lineage_status": view_status,
             }
     if origin == "JOB_OUTPUT":
         if not job_id:
@@ -461,7 +460,7 @@ def _verify_branch_adopted_versions(
 
     branch_id = seat_routing.normalize_branch_id(_resolve_job_branch(conn, run_id, owner, binding))
     adopted = seat_routing.adopted_branch_versions(conn, run_id, branch_id)
-    if owner.get("kind") == "graph_node" and binding.get("research_condition_slice"):
+    if owner.get("kind") == "graph_node" and (binding.get("research_condition_slice") or {}).get("versions"):
         # A commissioned node keeps its governing versions even if its Job reaches
         # admission after a later branch amendment.
         pins = binding["research_condition_slice"]["versions"]
@@ -504,7 +503,11 @@ def _verify_branch_adopted_versions(
     for entry in cohort_entries:
         expected_coh = adopted.get("candidate_cohort")
         if expected_coh is not None:
-            if (entry["artifact_ref"], entry["sha256"]) != (expected_coh["artifact_ref"], expected_coh["artifact_sha256"]):
+            lineage_rec = _verify_cohort_lineage(conn, run_id, branch_id, entry, explicitly_adopted=True)
+            supplied = (entry["artifact_ref"], entry["sha256"])
+            if lineage_rec["lineage_status"] == "verified_reader_representation":
+                supplied = (lineage_rec["parent_cohort_artifact_ref"], lineage_rec["parent_cohort_sha256"])
+            if supplied != (expected_coh["artifact_ref"], expected_coh["artifact_sha256"]):
                 _refuse(
                     "branch_adopted_version_mismatch",
                     f"Job input {entry['artifact_ref']} for role candidate_cohort does not match "
@@ -519,7 +522,6 @@ def _verify_branch_adopted_versions(
                     adopted_scope=expected_coh["branch_id"],
                     governing_decision_ref=expected_coh["decision_ref"],
                 )
-            lineage_rec = _verify_cohort_lineage(conn, run_id, branch_id, entry, explicitly_adopted=True)
             checked_lineage_inputs.append(lineage_rec)
             governing_refs.append(expected_coh["decision_ref"])
             verified_roles_seen.add("candidate_cohort")

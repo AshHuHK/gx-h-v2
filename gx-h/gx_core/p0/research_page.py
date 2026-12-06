@@ -360,6 +360,12 @@ def page(report, *, regions=None):
     lines = [(gp or {}).get("title") or tr("# Research findings", "# 研究结论"), ""]
     if result.get("goal"):
         lines.extend([f"> {tr('Objective', '研究目标')} · {result['goal']}", ""])
+    if rev := result.get("frozen_closure_revision"):
+        lines.extend([f"{tr('Frozen closure assessment', '冻结闭环评估')} · {rev['assessment_revision']} · "
+                      f"{tr('Lead decision', 'Lead 选样决定')} · {rev['decision_ref']}", ""])
+        if missing := rev["direct_rmsd_without_frozen_cutoff"]:
+            lines.extend([tr("Direct inter-model RMSD has no frozen pass cutoff", "直接跨模型 RMSD 缺冻结通过阈值")
+                          + " · " + ", ".join(missing), ""])
     for item in result["final_decision"].get("source_retraction_review", ()):
         at_close = (tr("Status at close cannot be determined", "关单时状态不可判定") if item["at_close"] == "UNKNOWN"
                     else tr("At close", "关单时") + " " + item["at_close"])

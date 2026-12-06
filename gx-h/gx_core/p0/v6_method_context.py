@@ -88,7 +88,7 @@ class MethodContext:
                    "fields": sorted(set(fields)), "slice_sha256": ids.sha256_of_obj(body)}
         view = self._assets.publish_bytes(namespace=f"{self._run}/research_conditions/{ref}",
             rel_path=ids.sha256_of_obj(receipt) + ".json", run_id=self._run,
-            kind="research_condition_input", media_type="application/json", data=ids.canonical_json(body),
+            kind="research_condition_input", media_type="application/json", schema_ref=doc["schema"], data=ids.canonical_json(body),
             evidence_origin={"kind": "DERIVED_SAME_SOURCE", "parents": [ref]}, provenance=receipt)
         self._refs.add(view.artifact_ref)
         self.condition_inputs[view.artifact_ref] = {**receipt, "artifact_ref": view.artifact_ref,

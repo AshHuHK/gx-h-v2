@@ -2064,9 +2064,12 @@ def verify_staged_job_outputs(
     else:
         overall_verdict = "VERIFIED" if schema_validation["valid"] else "UNASSESSED"
 
+    from .macrocycle_assessment import observations
+    closure_observations = observations(layer1, struct_reports, criteria_doc)
     _previous_scope_corrections(conn, assets, run_id, job_id, struct_reports, eligibility_rows)
     return {
         "schema": RECEIPT_SCHEMA,
+        "frozen_closure_observations": closure_observations,
         "job_id": job_id,
         "run_id": run_id,
         "capability": capability,

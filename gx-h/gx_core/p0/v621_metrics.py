@@ -724,10 +724,10 @@ def _render(text, metrics, methods=(), *, protected=(), used=None, field=None, s
             fragment = prose[max(0, match.start() - 16):match.end() + 16].strip()
             message += f" ({field}, numeric text {match[0]!r} in {fragment!r})."
         raise SchemaInvalid(message, details={"pointer": field} if field else {})
-    return _substitute_tags(text, metrics, without_tags, used=used)
+    return _substitute_tags(text, metrics, without_tags, used=used, field=field)
 
 
-def _substitute_tags(text, metrics, without_tags, *, used=None, report=False):
+def _substitute_tags(text, metrics, without_tags, *, used=None, report=False, field=None):
     single = len(TAG.findall(text)) == 1
 
     def replace(match):
@@ -761,13 +761,20 @@ def _substitute_tags(text, metrics, without_tags, *, used=None, report=False):
         try:
             return replace(match)
         except SchemaInvalid as exc:
-            return f"[Unresolved metric {match[1]}: {exc.message}]"
+            if report:
+                return f"[Unresolved metric {match[1]}: {exc.message}]"
+            if field and "metric" not in exc.details:
+                raise SchemaInvalid(f"{exc.message} ({match[0]}).",
+                                    details={**exc.details, "category": "module_report_structure",
+                                             "pointer": field}) from exc
+            raise
 
-    rendered = TAG.sub(project if report else replace, text)
+    rendered = TAG.sub(project, text)
     if report:
         return rendered.replace("{{metric:", "[Malformed metric citation] ")
     if "{{metric:" in rendered:
-        raise SchemaInvalid("Malformed scientific metric citation")
+        raise SchemaInvalid("Malformed scientific metric citation", details={
+            "category": "module_report_structure", "pointer": field} if field else {})
     return rendered
 
 
@@ -1048,7 +1055,8 @@ def render_report(conn, rid, bundle, *, current=False, auto_endpoints=False, met
                     (attributed_refs.isdisjoint(finding["source_refs"]) and not ROW_CITATION.search(finding["text"]))):
                 # The author owns this interpretation. Only explicit metric citations
                 # select readings, and must resolve on this finding's own source.
-                text = _substitute_tags(finding["text"], entries, TAG.sub("", finding["text"]), used=used)
+                text = _substitute_tags(finding["text"], entries, TAG.sub("", finding["text"]),
+                                        used=used, field=pointer)
             elif not quote and ((auto_endpoints and entries and not cited_spans and "{{metric:" not in finding["text"]) or (
                 isinstance(bundle.get("short_answer"), dict) and "{{metric:" not in finding["text"]
             ) or (
@@ -1169,7 +1177,7 @@ def render_report(conn, rid, bundle, *, current=False, auto_endpoints=False, met
                 spans = source_spans(part, source_refs, pointer)
                 if current and auto_endpoints and (structural_refs or not ROW_CITATION.search(part)):
                     # These sections describe limitations and future work, not measured findings.
-                    projected.append(_substitute_tags(part, metrics, TAG.sub("", part)))
+                    projected.append(_substitute_tags(part, metrics, TAG.sub("", part), field=pointer))
                 else:
                     projected.append(_render(part, metrics, methods, protected=spans, field=pointer,
                                              structural_context=bundle_structural_context))

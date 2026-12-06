@@ -1,0 +1,201 @@
+"""Versioned scientific contributions for already sealed worker packages."""
+from __future__ import annotations
+
+import math
+from .cohort_identity import canonical_member
+
+CLOSURE = "gx.head_tail_distance/2"
+CONSENSUS_READER = "eval-macrocycle-orthogonal-consensus@3"
+CONSENSUS_VIEW = "gx.consensus_cohort_input/1"
+COFOLD_RELEASES = {
+    f"{method}@{version}"
+    for method, versions in (
+        ("af2-macrocycle-cofold-eval", range(1, 5)),
+        ("macrocycle-boltz2-cofold-eval", range(1, 8)),
+        ("protenix-20250630-macrocycle-cofold-eval", range(1, 6)),
+    ) for version in versions
+}
+
+
+def compatible_contract(capability):
+    if capability == CONSENSUS_READER:
+        return {"version": CONSENSUS_VIEW, "input_views": {"primary_cohort": CONSENSUS_VIEW,
+                                                           "secondary_cohort": CONSENSUS_VIEW}}
+    if capability in COFOLD_RELEASES:
+        return {"version": CLOSURE, "criteria_role": "evaluation_criteria", "target_role": "target_spec",
+                "coordinate_metric": "frozen_closure_bond_angstrom"}
+    return {}
+
+
+def closure_window(criteria, chemistry=None):
+    geometry = (criteria.get("dimensions") or {}).get("geometry") or {}
+    topology = geometry.get("chemistry") or chemistry
+    if isinstance(topology, dict):
+        topology = topology.get("kind")
+    bounds = geometry.get("bond_range_angstrom")
+    if (geometry.get("required") is False or geometry.get("closure_required") is False
+            or topology != "head_to_tail_amide" or not isinstance(bounds, (list, tuple)) or len(bounds) != 2
+            or not all(type(x) in (int, float) and math.isfinite(x) for x in bounds) or not 0 < bounds[0] <= bounds[1]):
+        return None
+    return list(bounds)
+
+
+def simple_monomers(sequence):
+    return [{"symbol": symbol, "stereochemistry": "achiral" if symbol == "G" else "L"} for symbol in sequence]
+
+
+def entity_key(candidate, chemistry, fallback):
+    """Adapt the legacy unmodified peptide alphabet, keeping supplied typed identity authoritative."""
+    member = candidate.get("member")
+    if isinstance(member, dict):
+        try:
+            digest, _ = canonical_member(member)
+        except ValueError:
+            return None
+        return "typed_ring:" + digest
+    if chemistry != "head_to_tail_amide":
+        return fallback
+    sequence = candidate.get("sequence") or ""
+    if not sequence or not set(sequence) <= set("ACDEFGHIKLMNPQRSTVWY"):
+        return fallback
+    descriptor = {"monomers": simple_monomers(sequence), "closure": {"kind": "head_tail", "bond_class": "amide"}}
+    _, canonical = canonical_member(descriptor)
+    return "head_tail:" + "".join(m["symbol"] for m in canonical["monomers"])
+
+
+def coordinate_binding(candidate, observed):
+    """Bind the *measured* bond on the original chain; rotation changes its residue ordinals only."""
+    source = observed["candidate"]
+    target = candidate.get("sequence") or candidate.get("candidate_id")
+    if not target or not source or len(source) != len(target):
+        return None
+    mapping = candidate.get("chain_mapping") or {}
+    chain = mapping.get("binder_chain") or mapping.get("ligand_chain")
+    member = candidate.get("member")
+    if member:
+        # Compare the declared directed topology, bond class, modifications and stereochemistry
+        # to the typed coordinate representation. An unsupported residue cannot prove a match.
+        if not observed.get("simple_ring_endpoints"):
+            return None
+        observed_member = {"monomers": simple_monomers(source), "closure": {"kind": "head_tail"}}
+        if isinstance(member, dict) and "bond_class" in (member.get("closure") or {}):
+            observed_member["closure"]["bond_class"] = "amide"
+        try:
+            if canonical_member(member)[0] != canonical_member(observed_member)[0]:
+                return None
+            if [m["symbol"] for m in member["monomers"]] != list(target):
+                return None
+        except (TypeError, ValueError):
+            return None
+    if (chain and chain != observed.get("chain")
+            or (candidate.get("chemical_identity") or {}).get("same_sequence_entity_collision")):
+        return None
+    if target == source:
+        return 0
+    if not observed.get("simple_ring_endpoints"):
+        return None
+    first = (target + target[:-1]).find(source)
+    if first < 0 or (target + target[:-1]).find(source, first + 1) >= 0:
+        return None
+    return first
+
+
+def observations(intent, structures, criteria, candidates=()):
+    """Prepare using the rule actually supplied to the worker; diagnostic defaults are irrelevant."""
+    consensus = ((criteria or {}).get("dimensions") or {}).get("inter_model_consensus") or {}
+    direct_cutoff = consensus.get("max_inter_model_rmsd_angstrom")
+    window = closure_window(criteria or {}, intent.get("chemistry"))
+    frozen = intent.get("science_contract") or {}
+    if "required_claims" in frozen:
+        required = frozen["required_claims"].get("frozen_closure_geometry") or {}
+        window = required.get("threshold")
+    if window is None:
+        return []
+    pins = intent.get("input_pins") or {}
+    rule, target = pins.get("evaluation_criteria") or {}, pins.get("target_spec") or {}
+    if (not rule.get("artifact_ref") or not target.get("artifact_ref") or not rule.get("sha256")
+            or rule.get("sha256") != intent.get("evaluation_criteria_sha256")
+            or target.get("sha256") != intent.get("target_spec_sha256")):
+        return []
+    from gx_struct_math.parser import L_AA_3TO1
+    fields = dict(evaluator=CLOSURE, metric_id="frozen_closure_bond_angstrom", chemistry="head_to_tail_amide",
+        target_spec_sha256=target["sha256"], criteria_sha256=rule["sha256"],
+        dependency_refs=sorted({rule["artifact_ref"], target["artifact_ref"]}),
+        criteria_ref=rule["artifact_ref"], target_ref=target["artifact_ref"],
+        direct_rmsd_threshold=(direct_cutoff if type(direct_cutoff) in (int, float)
+                               and math.isfinite(direct_cutoff) and direct_cutoff > 0 else None),
+        threshold=window, operator="in", unit="angstrom")
+    items = []
+    for index, structure in enumerate(structures):
+        closure = structure.get("closure") or {}
+        ligand = structure.get("ligand_summary") or {}
+        if (structure.get("evaluated_role") != "candidate" or not structure.get("cyclic_required")
+                or closure.get("chemistry") != "head_to_tail_amide" or structure.get("resolved_chemistry") != "head_to_tail_amide"
+                or not structure.get("ligand_chain") or structure.get("structure_sha_mismatch")
+                or not ligand.get("sequence")):
+            continue
+        value = closure.get("bond_length_angstrom")
+        known = type(value) in (int, float) and math.isfinite(value)
+        endpoints = {key: closure.get(key) for key in ("endpoint_a", "endpoint_b")}
+        components = ligand.get("comp_ids") or ()
+        terminals = ligand.get("terminal_auth_seq_ids")
+        ordered_endpoints = (all(endpoints.values()) and
+                             (terminals is None or terminals == [v["auth_seq_id"] for v in endpoints.values()]))
+        simple = (ordered_endpoints and components and all(c in L_AA_3TO1 and c not in ("MSE", "SEC", "PYL") for c in components)
+                  and all(endpoints.values()) and not closure.get("residual_oxt_present")
+                  and endpoints["endpoint_a"].get("atom") == "C" and endpoints["endpoint_b"].get("atom") == "N"
+                  and not (structure.get("chirality") or {}).get("inverted_centers"))
+        items.append(dict(fields, candidate=ligand["sequence"], structure_output=structure["output_name"],
+            conformer_structure_sha256=structure["sha256"], chain=structure["ligand_chain"],
+            simple_ring_endpoints=bool(simple), endpoints=endpoints,
+            source_pointer=f"/layer3_coordinate_recomputation/structures/{index}/closure/bond_length_angstrom",
+            value=value if known else None, measured_state=("MET" if window[0] <= value <= window[1] else "UNMET")
+            if known else "UNASSESSED"))
+    # A required slot belongs to the admitted candidate and conformer even when no coordinates arrived.
+    for index, candidate in enumerate(candidates):
+        name = candidate.get("sequence") or candidate.get("candidate_id")
+        topology = candidate.get("chemistry") or fields["chemistry"]
+        if isinstance(topology, dict):
+            topology = topology.get("kind")
+        if not name or topology != fields["chemistry"]:
+            continue
+        sha = candidate.get("_primary_declared_sha") or (candidate.get("structure") or {}).get("sha256")
+        cohort_id = candidate.get("evaluation_id") or (candidate.get("evaluation_lineage") or {}).get("evaluation_id")
+        matches = [(o, coordinate_binding(candidate, o)) for o in items
+                   if o["conformer_structure_sha256"] == sha and o.get("measured_coordinate", True)]
+        bound = [(o, offset) for o, offset in matches if offset is not None]
+        locator = {"candidate": name, "evaluation_id": cohort_id}
+        if len(bound) == 1:
+            row, offset = bound[0]
+            size = len(name)
+            pair = {"endpoint_a": (size - 1 + offset) % size + 1, "endpoint_b": offset + 1}
+            row.setdefault("bound_candidates", []).append(dict(locator, residue_offset=offset, candidate_positions=pair))
+        else:
+            items.append(dict(fields, candidate=name, conformer_structure_sha256=sha or "", measured_coordinate=False,
+                structure_output=(candidate.get("structure") or {}).get("artifact_ref"), chain=None,
+                source_pointer=f"/candidates/{index}", value=None, measured_state="UNASSESSED",
+                bound_candidates=[locator], missing_reasons=["coordinate_correspondence_unresolved" if matches
+                                                             else "closure_coordinate_missing"]))
+    if candidates:
+        for row in items:
+            row.setdefault("bound_candidates", [])
+    return items
+
+
+
+def frozen_requirements(contract, criteria, target):
+    """Materialize clauses before evaluation, even when no candidate exists yet."""
+    if contract.get("version") != CLOSURE:
+        return {}
+    geometry = ((target or {}).get("design_constraints") or {}).get("chemistry")
+    window = closure_window(criteria, geometry)
+    consensus = (criteria.get("dimensions") or {}).get("inter_model_consensus") or {}
+    required = {}
+    if window:
+        required["frozen_closure_geometry"] = {"metric_id": contract["coordinate_metric"], "threshold": window,
+                                              "operator": "in", "unit": "angstrom"}
+    families = consensus.get("min_independent_families")
+    if consensus.get("required") is True and type(families) is int and families > 0:
+        required["inter_model_consensus"] = {"metric_id": "independent_evaluator_families", "threshold": families,
+                                            "operator": ">=", "unit": "families"}
+    return required

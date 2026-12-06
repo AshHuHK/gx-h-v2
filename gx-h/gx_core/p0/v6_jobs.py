@@ -701,7 +701,7 @@ def _reuse_scope(conn, node, refs, identity):
 
 
 def bind_inputs(conn, run_id, cap, method, refs, parameters, *, writable, module_binding=None, visible_refs=(),
-                condition_inputs=None):
+                condition_inputs=None, science_contract=None):
     params = manifest.effective_parameters(method["manifest"], parameters)
     provider = goal_plugins.method(conn, run_id, cap, module_binding=module_binding)
     if provider and provider.bind:
@@ -748,7 +748,24 @@ def bind_inputs(conn, run_id, cap, method, refs, parameters, *, writable, module
         input_domain.require(domains, bound, input_domain.InputFacts(storage.artifact_service(conn), run_id), resolved=True)
     if writable:
         from .consensus_inputs import bind_cohorts
-        bound = bind_cohorts(conn, run_id, cap, bound, projections=condition_inputs)
+        contract = goal_plugins.science_contract(provider, cap)
+        bound = bind_cohorts(conn, run_id, cap, bound, projections=condition_inputs, contract=contract)
+        if science_contract is not None:
+            science_contract.update(contract)
+            criteria_ref = bound.get(contract.get("criteria_role"))
+            target_ref = bound.get(contract.get("target_role"))
+            if criteria_ref and target_ref:
+                from adapters.scientific.method_contracts import frozen_requirements
+                assets = storage.artifact_service(conn)
+                try:
+                    criteria = assets.read_json(criteria_ref)
+                    target = assets.read_json(target_ref)
+                except SchemaInvalid:
+                    criteria, target = {}, {}
+                if isinstance(criteria, dict) and isinstance(target, dict):
+                    science_contract.update(required_claims=frozen_requirements(contract, criteria, target),
+                        target_spec_sha256=assets.describe(target_ref)["sha256"],
+                        criteria_sha256=assets.describe(criteria_ref)["sha256"])
     return bound, params
 
 
@@ -876,8 +893,10 @@ def _compile(conn, node, refs):
         return _binding_materials(conn, node["run_id"], node["branch_id"], spec.get("depends_on", ()), granted)
 
     condition_inputs = {}
+    science_contract = {}
     inputs, params = bind_inputs(conn, node["run_id"], cap, method, refs, spec["parameters"], writable=True,
-                                 module_binding=local, visible_refs=material_scope, condition_inputs=condition_inputs)
+                                 module_binding=local, visible_refs=material_scope, condition_inputs=condition_inputs,
+                                 science_contract=science_contract)
 
     # Three-way slot reconciliation check BEFORE job submission:
     # verify every caller-requested named role R actually landed in bound slot R.
@@ -955,6 +974,8 @@ def _compile(conn, node, refs):
         "plan_key": plan_key,
         "exec_key": exec_key,
     }
+    if science_contract:
+        binding["science_contract"] = science_contract
     if subscription:
         binding["research_condition_slice"] = subscription
     if original:

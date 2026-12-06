@@ -470,7 +470,7 @@ def archive_on_closeout(
     neg_hits = 0
     if isinstance(evidence_table, Mapping):
         facts = evidence_table.get("summary_facts") or {}
-        pos_hits = len(facts.get("promotable_candidates") or ())
+        pos_hits = len(facts.get("promotable_scope_labels", facts.get("promotable_candidates")) or ())
         mols = evidence_table.get("molecule_adjudications") or ()
         if mols:
             neg_hits = sum(1 for m in mols if m.get("molecule_verdict") in ("UNMET", "CONTRADICTED", "REJECTED"))

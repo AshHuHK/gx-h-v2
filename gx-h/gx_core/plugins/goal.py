@@ -196,6 +196,13 @@ def method(conn, run_id, capability, *, historical=False, module_binding=None):
     return None
 
 
+def science_contract(provider, capability):
+    """A worker's sealed contribution, or the versioned adapter for its released input format."""
+    from adapters.scientific.method_contracts import compatible_contract
+    hook = getattr(provider, "science_contract", None)
+    return hook(capability) if hook else compatible_contract(capability)
+
+
 def tools_for_catalog(rows):
     result = {}
     reserved = (

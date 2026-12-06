@@ -1207,6 +1207,7 @@ def verify_staged_job_outputs(
         },
         "target_id": target_intent["target_id"],
         "cohort_output_name": cohort_name,
+        **({"science_contract": admission["science_contract"]} if (admission or {}).get("science_contract") else {}),
         "target_spec_sha256": target_spec_sha_bound,
         "evaluation_criteria_sha256": criteria_sha_bound_default or None,
         "locked_receptor_chains": sorted(target_intent["locked_receptors"].keys()),
@@ -1595,6 +1596,7 @@ def verify_staged_job_outputs(
                 "length": lig_ch.length,
                 "sequence": lig_ch.sequence,
                 "comp_ids": lig_ch.comp_ids,
+                "terminal_auth_seq_ids": [lig_ch.residues[-1].auth_seq_id, lig_ch.residues[0].auth_seq_id],
                 "valid_backbone_fraction": valid_bb_frac,
                 "valid_sidechain_atom_fraction": valid_sc_frac,
                 "origin_unplaced_sidechain_atoms": origin_sc,
@@ -2065,11 +2067,12 @@ def verify_staged_job_outputs(
         overall_verdict = "VERIFIED" if schema_validation["valid"] else "UNASSESSED"
 
     from .macrocycle_assessment import observations
-    closure_observations = observations(layer1, struct_reports, criteria_doc)
+    closure_observations = observations(layer1, struct_reports, criteria_doc, cand_list)
     _previous_scope_corrections(conn, assets, run_id, job_id, struct_reports, eligibility_rows)
     return {
         "schema": RECEIPT_SCHEMA,
-        "frozen_closure_observations": closure_observations,
+        "frozen_closure_observations": [r for r in closure_observations if r.get("measured_coordinate", True)],
+        "frozen_closure_missing": [r for r in closure_observations if not r.get("measured_coordinate", True)],
         "job_id": job_id,
         "run_id": run_id,
         "capability": capability,

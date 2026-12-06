@@ -2,58 +2,14 @@
 from __future__ import annotations
 
 import json
-import math
 from functools import lru_cache
 
 from ..artifacts import ArtifactService
 from ..domain import ids
-from . import handoff_adapters
+from adapters.scientific.method_contracts import CLOSURE, observations, coordinate_binding
 
-VERSION = "gx.frozen_closure/1"
+VERSION = CLOSURE
 METRIC = "frozen_closure_bond_angstrom"
-
-
-def observations(intent, structures, criteria):
-    """Prepare using the rule actually supplied to the worker; diagnostic defaults are irrelevant."""
-    geom = ((criteria or {}).get("dimensions") or {}).get("geometry") or {}
-    consensus = ((criteria or {}).get("dimensions") or {}).get("inter_model_consensus") or {}
-    direct_cutoff = consensus.get("max_inter_model_rmsd_angstrom")
-    window = geom.get("bond_range_angstrom")
-    chemistry = handoff_adapters.extract_chemistry_kind(geom.get("chemistry")) or intent.get("chemistry")
-    if (geom.get("required") is False or geom.get("closure_required") is False
-            or chemistry != "head_to_tail_amide" or not isinstance(window, (list, tuple)) or len(window) != 2
-            or not all(type(x) in (int, float) and math.isfinite(x) for x in window)
-            or not 0 < window[0] <= window[1]):
-        return []
-    pins = intent.get("input_pins") or {}
-    rule, target = pins.get("evaluation_criteria") or {}, pins.get("target_spec") or {}
-    if (not rule.get("artifact_ref") or not target.get("artifact_ref") or not rule.get("sha256")
-            or rule.get("sha256") != intent.get("evaluation_criteria_sha256")
-            or target.get("sha256") != intent.get("target_spec_sha256")):
-        return []
-    items = []
-    for index, structure in enumerate(structures):
-        closure = structure.get("closure") or {}
-        ligand = structure.get("ligand_summary") or {}
-        if (structure.get("evaluated_role") != "candidate" or not structure.get("cyclic_required")
-                or closure.get("chemistry") != chemistry or structure.get("resolved_chemistry") != chemistry
-                or not structure.get("ligand_chain") or structure.get("structure_sha_mismatch")
-                or not ligand.get("sequence")):
-            continue
-        value = closure.get("bond_length_angstrom")
-        known = type(value) in (int, float) and math.isfinite(value)
-        items.append(dict(
-            evaluator=VERSION, metric_id=METRIC, candidate=ligand["sequence"], chemistry=chemistry,
-            structure_output=structure["output_name"], conformer_structure_sha256=structure["sha256"],
-            chain=structure["ligand_chain"], target_spec_sha256=target["sha256"], criteria_sha256=rule["sha256"],
-            dependency_refs=sorted({rule["artifact_ref"], target["artifact_ref"]}),
-            criteria_ref=rule["artifact_ref"], target_ref=target["artifact_ref"],
-            direct_rmsd_threshold=(direct_cutoff if type(direct_cutoff) in (int, float)
-                                   and math.isfinite(direct_cutoff) and direct_cutoff > 0 else None),
-            source_pointer=f"/layer3_coordinate_recomputation/structures/{index}/closure/bond_length_angstrom",
-            threshold=list(window), operator="in", unit="angstrom", value=value if known else None,
-            measured_state=("MET" if window[0] <= value <= window[1] else "UNMET") if known else "UNASSESSED"))
-    return items
 
 
 def projections(query, *, job_ids=None, pending=None):
@@ -88,28 +44,42 @@ def _projections(query, job_ids, pending):
     states = {}
     claims = []
     for job, method, ref, sha, summary in conn.execute(sql, args):
-        facts = json.loads(summary).get("frozen_closure_observations")
+        cached = json.loads(summary)
+        facts = cached.get("frozen_closure_observations")
+        if facts is not None and "frozen_closure_missing" in cached:
+            facts = [*facts, *cached["frozen_closure_missing"]]
+        elif facts is None or (facts and facts[0].get("evaluator") != VERSION):
+            # Do not invent a binding when the legacy bytes cannot be read inside the writer.
+            facts = None
         if facts is None and not load_legacy and pending is not None and method.split("@")[0] in molecule_adjudication.STAGES:
             pending.append({"job_id": job, "source_artifact_ref": ref, "source_sha256": sha,
                             "status": "PENDING", "reason": "legacy_receipt_requires_read_snapshot"})
-        if facts is None and load_legacy:
-            receipt = load_json(ref, sha) or {}
-            intent = receipt.get("layer1_frozen_intent") or {}
-            rule = (intent.get("input_pins") or {}).get("evaluation_criteria") or {}
-            if rule.get("artifact_ref") and intent.get("bond_range_angstrom"):
-                facts = observations(intent, (receipt.get("layer3_coordinate_recomputation") or {}).get("structures", []),
-                                     load_json(rule["artifact_ref"], rule.get("sha256")))
-        if not facts:
+        if facts == [] and "frozen_closure_missing" in cached:
             continue
         outputs = {(name, digest): instance for name, digest, instance in conn.execute(
             """SELECT json_extract(a.provenance_json,'$.output_name'),a.sha256,a.artifact_ref FROM artifacts a
                WHERE a.run_id=? AND a.job_id=? AND a.published=1 AND EXISTS (SELECT 1 FROM events e
                WHERE e.run_id=a.run_id AND e.kind='artifact.published' AND e.subject_id=a.artifact_ref AND e.event_id<=?)""",
             (rid, job, cursor))}
+        if not facts and load_legacy:
+            receipt = load_json(ref, sha) or {}
+            if "frozen_closure_missing" in receipt:
+                facts = [*receipt.get("frozen_closure_observations", ()), *receipt["frozen_closure_missing"]]
+            else:
+                intent = receipt.get("layer1_frozen_intent") or {}
+                rule = (intent.get("input_pins") or {}).get("evaluation_criteria") or {}
+                if rule.get("artifact_ref") and intent.get("bond_range_angstrom"):
+                    cohort = next((load_json(inst, digest) for (name, digest), inst in outputs.items()
+                                   if name == intent.get("cohort_output_name")), None) or {}
+                    from .sci_verification import _coordinate_members
+                    facts = observations(intent, (receipt.get("layer3_coordinate_recomputation") or {}).get("structures", []),
+                                         load_json(rule["artifact_ref"], rule.get("sha256")), list(_coordinate_members(cohort.get("candidates", ()))))
+        if not facts:
+            continue
         for observation in facts:
             instance = outputs.get((observation["structure_output"], observation["conformer_structure_sha256"]))
-            missing = set()
-            if instance is None:
+            missing = set(observation.get("missing_reasons", ()))
+            if instance is None and observation.get("measured_coordinate", True):
                 missing.add("structure_publication_unresolved")
             deps = sorted({r for r in (ref, instance, *observation["dependency_refs"]) if r})
             for dep in deps:
@@ -228,12 +198,19 @@ def apply_to_ledger(claims, records, rows):
     for rec in records:
         if not rec.get("role_assessment") and not rec.get("adjudication_exclusion"):
             key = tuple(rec.get(k) for k in ("job_id", "criteria_sha256", "target_spec_sha256",
-                                             "conformer_structure_sha256", "candidate", "chemistry"))
+                                             "conformer_structure_sha256", "chemistry"))
             bound[key].append(rec)
     for claim in claims:
         key = tuple(claim[k] for k in ("job_id", "criteria_sha256", "target_spec_sha256",
-                                       "conformer_structure_sha256", "candidate", "chemistry"))
-        matches = bound.get(key, ())
+                                       "conformer_structure_sha256", "chemistry"))
+        records_in_scope = bound.get(key, ())
+        bindings = claim.get("bound_candidates")
+        if bindings is None:
+            # Old receipts attest their original spelling. Rotations require a sealed chain/endpoint proof.
+            matches = [rec for rec in records_in_scope if coordinate_binding({"sequence": rec["candidate"]}, claim) is not None]
+        else:
+            matches = [rec for rec in records_in_scope if any(b["candidate"] == rec["candidate"] and
+                       (not b["evaluation_id"] or b["evaluation_id"] == rec["evaluation_id"]) for b in bindings)]
         for rec in matches:
             rec["metrics"].append({k: claim[k] for k in ("metric_id", "status", "value", "threshold",
                                                           "assessment_revision", "conformer_structure_sha256")})

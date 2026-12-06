@@ -122,7 +122,10 @@ class DirectConsensusExport(unittest.TestCase):
                         and r["criteria_sha256"] == pins[version] and r["target_spec_sha256"] == "1"*64]
                 self.assertEqual(len(adj["orthogonality"]["qualified_families"]), 3)
                 self.assertEqual(adj["molecule_verdict"], expected)
-                self.assertEqual(name in result["promotable_candidates"], expected == "PROMOTABLE")
+                self.assertTrue(result["promotable_candidates_scope_required"])
+                self.assertEqual(result["promotable_candidates"], [])
+                self.assertEqual(adj["scope_label"] in table["summary_facts"]["promotable_scope_labels"],
+                                 expected == "PROMOTABLE")
                 self.assertTrue(any(line.startswith(f"| {name} |") and "**" + expected + "**" in line
                                     for line in markdown.splitlines()))
                 if version == "bound" and name in ("absent", "explicit", "wrong_target", "wrong_version", "foreign_only", "passed", "wide"):

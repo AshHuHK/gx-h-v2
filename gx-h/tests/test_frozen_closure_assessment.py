@@ -30,14 +30,14 @@ class FrozenClosureTests(ProductionStudy):
                                              chemistry="head_to_tail_amide", bond_range_angstrom=[1.28, 1.38])
         return target, self.pin("evaluation_criteria", rule, "rule-" + tag)
 
-    def settle(self, pins, method, length, *, tag, before_commit=None):
+    def settle(self, pins, method, length, *, tag, before_commit=None, sequence="AG", publish_coordinates=True):
         target, rule = pins
         coords = self.directory / (tag + ".cif")
         coords.write_text(TWO_CHAINS.replace("1.346 3 1", f"{length} 3 1") + "#\n")
         sha = hashlib.sha256(coords.read_bytes()).hexdigest()
-        doc = cohort("AG", 1, rule["sha256"], "MET")
+        doc = cohort(sequence, 1, rule["sha256"], "MET")
         candidate = doc["candidates"][0]
-        candidate.update(sequence="AG", chemistry="head_to_tail_amide",
+        candidate.update(sequence=sequence, chemistry="head_to_tail_amide",
                          structure={"artifact_ref": "model.cif", "sha256": sha, "format": "mmcif"})
         candidate["evaluation_lineage"]["target_spec_sha256"] = target["sha256"]
         path = self.directory / (tag + ".json")
@@ -54,8 +54,8 @@ class FrozenClosureTests(ProductionStudy):
             job, _, receipt = _settle_raw_job(self.conn, self.assets, run_id=self.rid, tag=tag,
                 capability_id=method, capability_version="1", input_pins=list(pins),
                 outputs_files={"candidate-cohort.json": (path, "gx_candidate_cohort", "application/json"),
-                               "model.cif": (coords, "cif_structure", "chemical/x-cif")})
-        self.assertEqual(len(receipt["frozen_closure_observations"]), 1)
+                               **({"model.cif": (coords, "cif_structure", "chemical/x-cif")} if publish_coordinates else {})})
+        self.assertEqual(len(receipt["frozen_closure_observations"]), int(publish_coordinates))
         self.last_publication = receipt, job
         return job
 
@@ -77,7 +77,9 @@ class FrozenClosureTests(ProductionStudy):
         table = evidence_audit_closeout.build_evidence_table(self.conn, self.rid, through_event=self.cursor())
         verdicts = {m["target_spec_sha256"]: m["molecule_verdict"] for m in table["molecule_adjudications"] if m["candidate"] == "AG"}
         self.assertEqual(verdicts, {target_a[0]["sha256"]: "UNMET", target_b[0]["sha256"]: "PROMOTABLE"})
-        self.assertIn("AG", table["summary_facts"]["promotable_candidates"])
+        self.assertEqual(table["summary_facts"]["promotable_candidates"], [])
+        self.assertTrue(table["summary_facts"]["promotable_candidates_scope_required"])
+        self.assertIn(target_b[0]["sha256"], table["summary_facts"]["promotable_scope_labels"][0])
         self.assertEqual(table["closure_assessments"], self.claims())
 
     def order(self, methods):

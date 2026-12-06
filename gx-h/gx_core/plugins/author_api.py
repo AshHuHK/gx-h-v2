@@ -95,6 +95,7 @@ class GoalMethod:
     project: Callable | None = None
     dependencies: Callable | None = None
     sufficient_metric: Callable | None = None
+    science_contract: Callable | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -214,11 +215,11 @@ class _CapabilityRegistrar(_Registrar[str, str]):
 
 class _GoalMethods(_Registrar[str, GoalMethod]):
     def register(self, capability, *, describe=None, validate=None, bind=None, project=None, dependencies=None,
-                 sufficient_metric=None):
+                 sufficient_metric=None, science_contract=None):
         _parse_capability_version(capability)
-        method = GoalMethod(describe, validate, bind, project, dependencies, sufficient_metric)
+        method = GoalMethod(describe, validate, bind, project, dependencies, sufficient_metric, science_contract)
         if any(hook is not None and not callable(hook) for hook in
-               (describe, validate, bind, project, dependencies, sufficient_metric)):
+               (describe, validate, bind, project, dependencies, sufficient_metric, science_contract)):
             raise TypeError("Goal method callbacks must be callable")
         self._add(capability, method)
 

@@ -136,8 +136,10 @@ class ConsensusFamilyExportTests(unittest.TestCase):
             with self.subTest(candidate=name):
                 adjudication = by_name[name]
                 self.assertEqual(adjudication["molecule_verdict"], verdict)
-                self.assertEqual(name in result["promotable_candidates"], verdict == "PROMOTABLE")
-                self.assertEqual(name in table["summary_facts"]["promotable_candidates"], verdict == "PROMOTABLE")
+                self.assertTrue(result["promotable_candidates_scope_required"])
+                self.assertEqual(result["promotable_candidates"], [])
+                self.assertEqual(adjudication["scope_label"] in table["summary_facts"]["promotable_scope_labels"],
+                                 verdict == "PROMOTABLE")
                 families = sorted({capabilities[m] for m in models if m in ("A", "B")} -
                                   ({"alphafold2"} if name == "generator_overlap" else set()))
                 consensus = adjudication["orthogonality"]

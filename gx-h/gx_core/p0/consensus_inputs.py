@@ -5,8 +5,8 @@ from ..artifacts import ArtifactService, document_origin
 from ..domain import ids
 from . import manifest, science
 
-READER = "eval-macrocycle-orthogonal-consensus@3"
-ADAPTER = "gx.consensus_cohort_input/1"
+from adapters.scientific.consensus_reader import candidate_view
+from adapters.scientific.method_contracts import CONSENSUS_READER as READER, CONSENSUS_VIEW as ADAPTER
 
 
 def _producer(conn, source):
@@ -20,34 +20,17 @@ def _producer(conn, source):
     return receipt
 
 
-def _candidate_view(row, chain, parent, source_ref, ordinal):
-    """Expose a producer assertion with its locator; a missing flag stays missing."""
-    view = dict(row)
-    raw = row["raw_measurements"] if isinstance(row.get("raw_measurements"), dict) else {}
-    chem = row["chemical_identity"] if isinstance(row.get("chemical_identity"), dict) else {}
-    verdicts = row["verdicts"] if isinstance(row.get("verdicts"), dict) else {}
-    flag = raw.get("chemical_identity_confirmed_flag")
-    if chem.get("confirmed") is None and not verdicts.get("chemical_identity_verdict") and flag in (0, 1):
-        view["chemical_identity"] = {**chem, "confirmed": bool(flag), "basis": "producer_reported",
-            "source_ref": source_ref, "pointer": f"/candidates/{ordinal}/raw_measurements/chemical_identity_confirmed_flag"}
-    lineage = row["evaluation_lineage"] if isinstance(row.get("evaluation_lineage"), dict) else {}
-    parent_sha = lineage.get("parent_cohort_sha256")
-    parent_ref = lineage.get("parent_cohort_artifact_ref") or ""
-    matches_parent = ((not parent_sha or parent_sha == parent.get("sha256"))
-                      and (not str(parent_ref).startswith("gxa_") or parent_ref == parent.get("artifact_ref")))
-    if chain and matches_parent and not (row.get("lineage_chain") or lineage.get("lineage_chain")):
-        view["lineage_chain"] = chain
-    return view
-
-
-def bind_cohorts(conn, run_id, cap, bound, *, projections=None):
+def bind_cohorts(conn, run_id, cap, bound, *, projections=None, contract=None):
     """Keep original slot reconciliation and admission intact; pin worker-readable bytes."""
-    if cap != READER:
+    from ..plugins.goal import science_contract
+    views = (science_contract(None, cap) if contract is None else contract).get("input_views", {})
+    roles = [role for role, view in views.items() if view == ADAPTER and role in bound]
+    if not roles:
         return bound
     from .evidence_audit_closeout import _trace_lineage_chain
     assets = ArtifactService(conn)
     resolved = dict(bound)
-    for role in ("primary_cohort", "secondary_cohort"):
+    for role in roles:
         ref = bound[role]
         source = assets.describe(ref)
         if source["kind"] not in ("candidate_cohort", "gx_candidate_cohort"):
@@ -73,7 +56,7 @@ def bind_cohorts(conn, run_id, cap, bound, *, projections=None):
             parent = next((i for i in admission["inputs"] if i["role"] == "parent_cohort"), {})
             chain = _trace_lineage_chain(conn, original["job_id"], f"{producer['id']}@{producer['version']}",
                                          explicit_chain=doc.get("lineage_chain"))
-        rows = [_candidate_view(row, chain, parent, ref, i) if isinstance(row, dict) else row
+        rows = [candidate_view(row, chain, parent, ref, i) if isinstance(row, dict) else row
                 for i, row in enumerate(doc["candidates"])]
         if rows == doc["candidates"]:
             continue

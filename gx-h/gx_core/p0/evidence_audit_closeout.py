@@ -16,7 +16,6 @@ Design invariants:
 """
 from __future__ import annotations
 
-from collections import Counter
 from contextlib import nullcontext
 import gzip
 from functools import lru_cache
@@ -25,6 +24,8 @@ import math
 import re
 import sqlite3
 from typing import Any, Mapping
+
+from adapters.scientific.method_contracts import closure_window, entity_key
 
 from .. import metrics
 from ..artifacts import ArtifactService
@@ -300,7 +301,7 @@ def _extract_frozen_criteria(
     return latest
 
 
-def _read_admission_inputs(conn: sqlite3.Connection, job_id: str | None) -> dict[str, dict[str, Any]]:
+def _read_admission(conn, job_id):
     if not job_id:
         return {}
     try:
@@ -313,9 +314,13 @@ def _read_admission_inputs(conn: sqlite3.Connection, job_id: str | None) -> dict
     if not row or not row[0]:
         return {}
     try:
-        adm = json.loads(row[0])
-    except Exception:
+        return json.loads(row[0])
+    except (TypeError, ValueError):
         return {}
+
+
+def _read_admission_inputs(conn, job_id):
+    adm = _read_admission(conn, job_id)
     by_role: dict[str, dict[str, Any]] = {}
     for inp in adm.get("inputs") or ():
         if isinstance(inp, dict) and inp.get("role"):
@@ -1481,7 +1486,11 @@ def build_evidence_table(
             target_id = doc.get("target_id")
             doc_chain = doc.get("lineage_chain") if isinstance(doc.get("lineage_chain"), list) else None
 
-            job_rule = _read_admission_inputs(conn, job_id).get("evaluation_criteria") or {}
+            admission = _read_admission(conn, job_id)
+            frozen_contract = admission.get("science_contract") or {}
+            admission_pins = {p["role"]: p for p in admission.get("inputs", ()) if p.get("role")}
+            job_rule = admission_pins.get("evaluation_criteria") or {}
+            job_target = admission_pins.get("target_spec") or {}
             for row_index, cand in enumerate(doc["candidates"]):
                 if not isinstance(cand, dict):
                     continue
@@ -1509,9 +1518,15 @@ def build_evidence_table(
                 raw_m = cand.get("raw_measurements") if isinstance(cand.get("raw_measurements"), dict) else {}
                 verdicts = cand.get("verdicts") if isinstance(cand.get("verdicts"), dict) else {}
                 lineage = cand.get("evaluation_lineage") if isinstance(cand.get("evaluation_lineage"), dict) else {}
-                canon_key = str(cand.get("canonical_entity_key") or lineage.get("canonical_entity_key") or seq)
+                declared_key = cand.get("canonical_entity_key") or lineage.get("canonical_entity_key")
                 explicit_crit_sha = cand.get("criteria_sha256") or doc.get("evaluation_criteria_sha256")
                 eval_criteria = _resolve_eval_criteria(job_id, lineage, explicit_criteria_sha=explicit_crit_sha)
+                frozen_ring = closure_window({"dimensions": eval_criteria.get("raw_dimensions")}, chem)
+                if "required_claims" in frozen_contract:
+                    frozen_ring = (frozen_contract["required_claims"].get("frozen_closure_geometry") or {}).get("threshold")
+                if job_rule.get("sha256") != eval_criteria.get("criteria_sha256") or not job_target.get("sha256"):
+                    frozen_ring = None
+                canon_key = str(declared_key or (entity_key(cand, chem, seq) if frozen_ring else None) or seq)
                 crit_unresolved = bool(eval_criteria.get("criteria_unresolved"))
                 required_metrics = _required_readings(eval_criteria)
                 crit_sha = eval_criteria.get("criteria_sha256") or lineage.get("evaluation_criteria_sha256") or explicit_crit_sha
@@ -1805,6 +1820,7 @@ def build_evidence_table(
                     "canonical_entity_key": canon_key,
                     "candidate": seq,
                     "chemistry": chem,
+                    **({"frozen_closure_window": frozen_ring} if frozen_ring and chem == "head_to_tail_amide" else {}),
                     "conformer_structure_sha256": conf_sha,
                     "target_spec_sha256": ts_sha,
                     "criteria_sha256": crit_sha,
@@ -2470,8 +2486,9 @@ def build_evidence_table(
                     seen_states.add(key)
         required_readings = _required_readings(group_criteria)
         local_rules = {name: rule for name, rule in required_readings.items() if name != "inter_model_consensus"}
-        if any(m.get("metric_id") == macrocycle_assessment.METRIC for rec in cand_evals for m in rec["metrics"]):
-            closure_rule = ((macrocycle_assessment.METRIC,), "in", group_criteria["bond_range_angstrom"], "angstrom")
+        frozen_window = next((rec["frozen_closure_window"] for rec in selected if rec.get("frozen_closure_window")), None)
+        if frozen_window:
+            closure_rule = ((macrocycle_assessment.METRIC,), "in", frozen_window, "angstrom")
             local_rules["frozen_closure_geometry"] = required_readings["frozen_closure_geometry"] = closure_rule
         scoped = group_criteria.get("divergence_adjudication_policy") == molecule_adjudication.SCOPED
         scope_records, certified_scopes = {}, {}
@@ -2616,6 +2633,7 @@ def build_evidence_table(
                 "source_artifact_ref": None, "criteria_sha256": cr_sha, "target_spec_sha256": ts_sha,
                 "raw_display": "UNASSESSED", "eval_role": "candidate_eval", "status": "UNASSESSED",
                 "criteria_source_ref": group_criteria.get("source_ref"), "uncovered_scopes": scopes,
+                "missing_reasons": ["required_measurement_unavailable"],
             })
         if formal_consensus and cand_evals:
             rows.append({
@@ -2651,16 +2669,29 @@ def build_evidence_table(
 
     # SINGLE SOURCE OF TRUTH: `promotable_candidates` projects directly from `molecule_adjudications`!
     # Never compute a divergent second promotion list.
-    scope_counts = Counter(m["candidate"] for m in molecule_adjudications)
+    scopes = {(criteria_by_sha[sha]["target_spec_sha256"], sha) for sha in selected_criteria_shas
+              if sha in criteria_by_sha and criteria_by_sha[sha].get("target_spec_sha256")}
+    # A bound scope with no published candidate still restricts interpretation of the bare list.
+    for job in sci_receipts:
+        pins = _read_admission_inputs(conn, job)
+        target, rule = pins.get("target_spec", {}), pins.get("evaluation_criteria", {})
+        definition = criteria_by_sha.get(rule.get("sha256"))
+        if definition and (target_sha := target.get("sha256") or definition.get("target_spec_sha256")):
+            scopes.add((target_sha, rule["sha256"]))
+    passing_scopes = {(m["target_spec_sha256"], m["criteria_sha256"]) for m in molecule_adjudications
+                      if m["molecule_verdict"] == "PROMOTABLE"}
+    scope_required = bool(scopes or molecule_adjudications) and (len(scopes) != 1 or not passing_scopes <= scopes)
     for molecule in molecule_adjudications:
-        if scope_counts[molecule["candidate"]] > 1:
+        if scope_required:
             molecule["scope_label"] = (f"{molecule['candidate']} "
-                f"(target {molecule['target_spec_sha256']}, criteria {molecule['criteria_sha256']})")
-    promotable_candidates: list[str] = sorted({
+                f"(target {molecule['target_spec_sha256'] or 'UNKNOWN'}, criteria {molecule['criteria_sha256'] or 'UNKNOWN'})")
+    passing = sorted({
         str(m["candidate"])
         for m in molecule_adjudications
         if m["molecule_verdict"] == "PROMOTABLE"
     })
+
+    promotable_candidates = [] if scope_required else passing
 
     # Track divergence & blocked EC4 override attempts strictly for transparency/diagnostics
     divergent_candidates: list[str] = []
@@ -2693,7 +2724,7 @@ def build_evidence_table(
             frozen = _unresolved_criteria_stub(next(iter(unresolved_locks)) if len(unresolved_locks) == 1 else None)
     elif contradicted_rows:
         overall_gate = "CONTRADICTED"
-    elif promotable_candidates and not unmet_rows and not unassessed_rows:
+    elif passing and not unmet_rows and not unassessed_rows:
         overall_gate = "ALL_FROZEN_CRITERIA_MET"
     elif divergent_candidates:
         overall_gate = "DIVERGENT"
@@ -2727,6 +2758,7 @@ def build_evidence_table(
             "has_molecular_promotion_criteria": has_molecular_promotion_criteria,
             "total_candidates": len(candidate_ids),
             "promotable_candidates": promotable_candidates,
+            "promotable_candidates_scope_required": scope_required,
             "promotable_scope_labels": sorted({m.get("scope_label", m["candidate"]) for m in molecule_adjudications
                                               if m["molecule_verdict"] == "PROMOTABLE"}),
             "divergent_candidates": divergent_candidates,
@@ -2755,7 +2787,7 @@ def detect_overclaims(text: str, evidence_table: Mapping[str, Any]) -> list[dict
     has_contradicted = bool(facts.get("has_contradicted"))
     has_unmet = bool(facts.get("has_unmet"))
     has_unassessed = bool(facts.get("has_unassessed"))
-    promotable = list(facts.get("promotable_candidates") or ())
+    promotable = list(facts.get("promotable_scope_labels", facts.get("promotable_candidates")) or ())
     unassessed_dims = set(facts.get("unassessed_dimensions") or ())
     rows = evidence_table.get("rows") or ()
     if any(_candidate_comparison(r.get("eval_role"), r.get("dimension")) for r in rows) and not any(
@@ -2867,7 +2899,7 @@ def enforce_evidence_grounded_presentation(
     unmet_rows = [r for r in governing_rows if r.get("status") == "UNMET"]
     unassessed_rows = [r for r in governing_rows if r.get("status") == "UNASSESSED"]
     no_thr_rows = [r for r in counted_rows if r.get("status") == "OBSERVED_NO_THRESHOLD"]
-    promotable = list(facts.get("promotable_candidates") or ())
+    promotable = list(facts.get("promotable_scope_labels", facts.get("promotable_candidates")) or ())
 
     def _cond_tag(row: Mapping[str, Any]) -> str:
         ec = row.get("execution_conditions")
@@ -2978,7 +3010,8 @@ def enforce_evidence_grounded_presentation(
         "title": title,
         "summary": summary,
         "core_conclusion": core_conclusion,
-        "promotable_candidates": list(promotable),
+        "promotable_candidates": list(facts.get("promotable_candidates") or ()),
+        "promotable_candidates_scope_required": facts.get("promotable_candidates_scope_required", False),
         "molecule_adjudications": mol_adjs,
         "hypotheses_heading": hypothesis_heading,
         "hypotheses_and_next_steps": exploratory_text,
@@ -3163,6 +3196,10 @@ def verify_gate11_snapshot_integrity(
     )
 
     mismatches: list[dict[str, Any]] = []
+    scope_required = recomputed["summary_facts"]["promotable_candidates_scope_required"]
+    claimed_scope = claimed_result.get("promotable_candidates_scope_required", claimed_facts.get("promotable_candidates_scope_required", False))
+    if claimed_scope != scope_required:
+        mismatches.append({"field": "promotable_candidates_scope_required", "claimed": claimed_scope, "recomputed": scope_required})
     if claimed_prom_list != sorted(expected_prom):
         mismatches.append({
             "field": "promotable_candidates",

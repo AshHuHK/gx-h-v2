@@ -332,7 +332,9 @@ def _build_view(conn, rid, directory, invocation, close, query):
             from .macrocycle_assessment import revision
             result["frozen_closure_revision"] = revision(closure_assessments, final["decision_ref"])
         result["molecule_adjudications"] = list(ev_table.get("molecule_adjudications") or ())
-        result["promotable_candidates"] = list((ev_table.get("summary_facts") or {}).get("promotable_candidates") or ())
+        facts = ev_table["summary_facts"]
+        result["promotable_candidates"] = list(facts["promotable_candidates"])
+        result["promotable_candidates_scope_required"] = facts.get("promotable_candidates_scope_required", False)
         if grounded.get("non_molecular_native_preserved") and "formal_summary" in final:
             headline = final["formal_summary"]
             grounded.update(summary=headline, core_conclusion=headline,

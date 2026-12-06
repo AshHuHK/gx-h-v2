@@ -99,7 +99,9 @@ class ConsensusIdentityExport(unittest.TestCase):
             with self.subTest(subject=name):
                 adjudicated = verdicts[name]
                 self.assertEqual(adjudicated["molecule_verdict"], expected)
-                self.assertEqual(name in result["promotable_candidates"], expected == "PROMOTABLE")
+                self.assertTrue(result["promotable_candidates_scope_required"])
+                self.assertEqual(adjudicated["scope_label"] in table["summary_facts"]["promotable_scope_labels"],
+                                 expected == "PROMOTABLE")
                 self.assertTrue(any(line.startswith(f"| {name} |") and "**" + expected + "**" in line
                                     for line in markdown.splitlines()))
                 source_rows = [r for r in direct if r["candidate"] == name]
@@ -133,6 +135,8 @@ class ConsensusIdentityExport(unittest.TestCase):
                     self.assertEqual(adjudicated["candidate_eval_count"], 4)
                     states = adjudicated["metric_state_counts"]
                     self.assertEqual((states["MET"], states["UNMET"], states["CONTRADICTED"], states["UNASSESSED"]), (4, 0, 0, 0))
-        self.assertEqual(set(result["promotable_candidates"]), {"clean", "mixed", "other_target", "other_version", "report_and_row", "equivalent_case"})
+        self.assertEqual(result["promotable_candidates"], [])
+        self.assertEqual({name for name, rec in verdicts.items() if rec["molecule_verdict"] == "PROMOTABLE"},
+                         {"clean", "mixed", "other_target", "other_version", "report_and_row", "equivalent_case"})
         self.assertEqual(table["summary_facts"]["unmet_checks_count"], 1)
         self.assertEqual(table["summary_facts"]["contradicted_checks_count"], 1)

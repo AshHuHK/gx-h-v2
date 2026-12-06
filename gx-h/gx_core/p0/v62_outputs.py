@@ -48,11 +48,32 @@ def _binding(admission, output):
     raise SchemaInvalid("Published output does not match the name and kind of an admitted OutputDecl")
 
 
+def bind_claim_dependencies(declarations, inputs):
+    """Bind each declared claim to its own input instances, including any absent required role."""
+    by_role = {item["role"]: item for item in inputs}
+    claims = {}
+    for name, item in declarations.items():
+        required = item.get("required_roles", ())
+        roles = [*required, *item.get("optional_roles", ())]
+        claims[name] = {
+            "inputs": [{key: by_role[role][key] for key in ("role", "artifact_ref", "sha256")}
+                       for role in roles if role in by_role],
+            "missing_roles": [role for role in required if role not in by_role],
+            "metrics": item.get("metrics", []),
+            **({"empty_population": item["empty_population"]} if item.get("empty_population") else {}),
+        }
+    return claims
+
+
 def bind_published(admission, outputs):
     """Bind finalized Job outputs to their admitted declarations before sealing completion."""
     if admission and "output_declarations" in admission:
         for item in outputs:
             item.update(_binding(admission, item))
+    if admission and (contract := admission.get("science_contract", {}).get("claim_dependencies")):
+        for output in outputs:
+            if declarations := contract.get(output["output_name"]):
+                output["claim_dependencies"] = bind_claim_dependencies(declarations, admission["inputs"])
 
 
 def _frozen_nature(admission, output):
@@ -507,6 +528,19 @@ def _classify_job(conn, run_id, pub, ref, record, result, read):
                       and nature != "model_prediction" and "model_prediction" not in upstream
                       and result["record_kind"] != "test_fixture",
                   reason="Verified output bytes, prospective OutputDecl and admitted source inputs")
+
+
+def acquired_cohort_pins(conn, run_id, cursor):
+    """Previously observed candidate-cohort samples, by original instance and sealed digest."""
+    events = conn.execute("""SELECT DISTINCT json_extract(payload_json,'$.artifact_ref'),
+            json_extract(payload_json,'$.sha256') FROM events WHERE run_id=? AND event_id<=?
+            AND kind='v6.observation.added' AND json_extract(payload_json,'$.scope')='run'
+            AND json_extract(payload_json,'$.acquisition.measurement_schema') GLOB 'gx.candidate_cohort/*'
+            ORDER BY 1""", (run_id, cursor))
+    for ref, digest in events:
+        acquisition = classify(conn, run_id, ref, through_event=cursor)
+        if acquisition["record_kind"] == "supplied_observation" and acquisition["sha256"] == digest:
+            yield ref, digest
 
 
 def ingest_measurement(conn, run_id, *, source, scope, path, metadata_path, actor, artifact_ref=None,

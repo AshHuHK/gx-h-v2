@@ -8,6 +8,8 @@ import sqlite3
 import tempfile
 import time
 
+from science_incident_archive import incident, verify_archive, verify_claims
+
 from gx_core.p0 import macrocycle_assessment, research_report, v62_reports, v62_sources, v621_policy
 
 
@@ -16,6 +18,10 @@ def replay(archive, run_id, destination):
     destination = destination.resolve()
     if destination.is_relative_to(archive):
         raise ValueError("Write the correction outside the original archive")
+    case = incident("macrocycle")
+    if case["run_id"] != run_id:
+        raise ValueError(f"INCIDENT_MISMATCH: expected {case['run_id']}, received {run_id}")
+    verify_archive(archive, case)
     old_directory = archive / "research" / run_id
     old = json.loads((old_directory / "result.json").read_bytes())
     cursor = old["closure"]["closed_event"]
@@ -60,6 +66,7 @@ def replay(archive, run_id, destination):
                     "visible_job_ids": sorted(n["job_id"] for n in snapshot["nodes"] if n.get("result_ref") and n.get("job_id")),
                     "scope_revisions": [c["assessment_revision"] for c in snapshot.get("closure_assessments", ())]})
         result = json.loads(Path(files["result"]).read_bytes())
+        checked = verify_claims(result, case)
         report_revisions = {c["assessment_revision"] for c in result["evidence_table"].get("closure_assessments", ())}
         for view in brief_projections:
             view["visible_in_closing_report"] = len(set(view["scope_revisions"]) & report_revisions)
@@ -68,7 +75,7 @@ def replay(archive, run_id, destination):
         shutil.copytree(Path(files["result"]).parent, out, dirs_exist_ok=True)
     assert hashes() == before and result["final_decision"]["decision_ref"] == old["final_decision"]["decision_ref"]
     summary = dict(
-        run_id=run_id, through_cursor=cursor, evidence_revision=version, directory=str(out),
+        expected_claims_verified=checked, run_id=run_id, through_cursor=cursor, evidence_revision=version, directory=str(out),
         original_hashes=before, counterevidence_checkpoints=checkpoints, reconstructed_briefs=brief_projections, elapsed_seconds=time.monotonic() - start,
         previous_promotable_candidates=old["promotable_candidates"], promotable_candidates=result["promotable_candidates"],
         decision_ref=result["final_decision"]["decision_ref"], lead_selection=result["final_decision"]["rendered"]["reason"],

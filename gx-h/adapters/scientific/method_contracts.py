@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import math
+from . import enzyme_claims
 from .cohort_identity import canonical_member
 
 CLOSURE = "gx.head_tail_distance/2"
@@ -24,7 +25,7 @@ def compatible_contract(capability):
     if capability in COFOLD_RELEASES:
         return {"version": CLOSURE, "criteria_role": "evaluation_criteria", "target_role": "target_spec",
                 "coordinate_metric": "frozen_closure_bond_angstrom"}
-    return {}
+    return enzyme_claims.science_contract(capability)
 
 
 def closure_window(criteria, chemistry=None):

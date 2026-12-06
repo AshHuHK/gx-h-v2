@@ -14,8 +14,9 @@ export time, and never rejects or bounces run closeout. Both default-OFF and 3-f
 from __future__ import annotations
 
 import json
-import re
 from typing import Any, Mapping
+
+from adapters.scientific import enzyme_claims
 
 from ..artifacts import ArtifactService
 from ..domain import ids
@@ -35,19 +36,6 @@ SINGLE_ENZYME_ATTRIBUTION_CLASSES = frozenset({
     "post_preheat_residual_activity",
     "continuous_reaction_timepoint_rate",
 })
-
-_OVERCLAIM_FORMAL_PASS_RE = re.compile(
-    r"(正式通过(?:了)?(?:联合)?(?:模型)?门槛|通过(?:了)?正式(?:联合)?门槛|formally\s+passed\b|passed\s+the\s+(?:formal\s+)?joint\s+model\s+gate)",
-    re.I,
-)
-_OVERCLAIM_MEASURED_SINGLE_RE = re.compile(
-    r"(单酶实测(?:中)?证实|经单酶实测证实|实测(?:中)?证实.{0,24}(?:活性|保留|催化)|experimentally\s+confirmed\s+(?:single[- ]enzyme|30[- ]?min|retention|catalytic)|confirmed\s+(?:60\s*°?C|30[- ]?min|single[- ]enzyme)\s+(?:experimental|catalytic))",
-    re.I,
-)
-_OVERCLAIM_MULTI_AS_SINGLE_RE = re.compile(
-    r"(两段文献均已单酶实测|体系产率.{0,16}单酶实测|cocktail.{0,24}confirmed\s+single[- ]enzyme|Passage\s+1\s+confirmed\s+single[- ]enzyme|均已单酶实测证实)",
-    re.I,
-)
 
 
 def _extract_attribution_class(doc: Mapping[str, Any]) -> str | None:
@@ -258,59 +246,16 @@ def _summarize_epistasis_artifact(ref: str, sha256: str, doc: Mapping[str, Any])
     }
 
 
-def _detect_enzyme_overclaims(
-    draft_text: str,
-    reviews: list[dict[str, Any]],
-    attributions: list[dict[str, Any]],
-) -> list[dict[str, str]]:
-    findings: list[dict[str, str]] = []
-    if not isinstance(draft_text, str) or not draft_text.strip():
-        return findings
+def _target_scope(review):
+    target = review.get("target_endpoint") or {}
+    fields = [target.get("measurement_stage"), target.get("endpoint")]
+    fields.extend(f"{key}={value}" for key, value in (target.get("conditions") or {}).items())
+    label = ", ".join(field for field in fields if field)
+    return f" [{label}]" if label else ""
 
-    if reviews:
-        max_fav = max(r["n_concordant_favorable"] for r in reviews)
-        max_target_obs = max(r["n_target_observed_variants"] for r in reviews)
-        if max_fav == 0:
-            m = _OVERCLAIM_FORMAL_PASS_RE.search(draft_text)
-            if m:
-                findings.append({
-                    "code": "enzyme_formal_gate_overclaim",
-                    "matched": m.group(0),
-                    "contradicts": f"formal concordant_favorable={max_fav}/{reviews[0]['n_variants']}",
-                })
-        if max_target_obs == 0:
-            m = _OVERCLAIM_MEASURED_SINGLE_RE.search(draft_text)
-            if m:
-                findings.append({
-                    "code": "enzyme_unmeasured_target_overclaim",
-                    "matched": m.group(0),
-                    "contradicts": (
-                        f"n_target_observed_variants={max_target_obs}/{reviews[0]['n_variants']} "
-                        f"({reviews[0]['target_endpoint_status']}/{reviews[0]['target_endpoint_reason_code']})"
-                    ),
-                })
 
-    if attributions:
-        classes = {a["attribution_class"] for a in attributions}
-        has_multi_only = "multi_enzyme_system_yield" in classes
-        has_single = bool(classes & SINGLE_ENZYME_ATTRIBUTION_CLASSES)
-        if has_multi_only:
-            m = _OVERCLAIM_MULTI_AS_SINGLE_RE.search(draft_text)
-            if m:
-                findings.append({
-                    "code": "multi_enzyme_attributed_as_single_enzyme",
-                    "matched": m.group(0),
-                    "contradicts": "multi_enzyme_system_yield cannot be claimed as isolated single-enzyme catalytic measurement",
-                })
-            elif not has_single:
-                m2 = _OVERCLAIM_MEASURED_SINGLE_RE.search(draft_text)
-                if m2:
-                    findings.append({
-                        "code": "multi_enzyme_attributed_as_single_enzyme",
-                        "matched": m2.group(0),
-                        "contradicts": "only multi_enzyme_system_yield evidence is present; single-enzyme attribution unsupported",
-                    })
-    return findings
+def _display_count(value):
+    return "—" if value is None else str(value)
 
 
 def _statistic_text(row, zh):
@@ -349,11 +294,11 @@ def _review_rows(conn, run_id, through_event, visible=None):
              AND json_extract(e.payload_json, '$.status') IN ('SUCCEEDED', 'REUSED')
              AND (? IS NULL OR a.artifact_ref IN (SELECT value FROM json_each(?)))
              AND a.published = 1
-             AND a.kind IN ('glycosidase_activity_review', 'enzyme_epistasis_review')
+             AND a.kind IN (SELECT value FROM json_each(?))
              AND (a.job_id IS NULL OR j.status = 'SUCCEEDED')
            GROUP BY a.artifact_ref, a.sha256, a.kind
            ORDER BY first_event ASC, a.artifact_ref ASC""",
-        (run_id, through_event, visible, visible),
+        (run_id, through_event, visible, visible, json.dumps(list(enzyme_claims.REVIEW_SCHEMAS))),
     ).fetchall()
 
 
@@ -370,20 +315,40 @@ def _review_projection(conn, assets, row, use, *, visible=None):
         return None
     if not isinstance(doc, dict):
         return None
-    if doc.get("schema") in ("gx.enzyme_epistasis_review/1", "gx.enzyme_epistasis_review/2",
-                             "gx.enzyme_epistasis_review/3", "gx.enzyme_epistasis_review/4"):
-        return _summarize_epistasis_artifact(ref, row["sha256"], doc)
-    if doc.get("schema") not in ("gx.glycosidase_activity_review/1", "gx.glycosidase_activity_review/2",
-                                 "gx.glycosidase_activity_review/3"):
+    if doc.get("schema") not in enzyme_claims.REVIEW_SCHEMAS[row["kind"]]:
         return None
+    if row["kind"] == enzyme_claims.EPISTASIS:
+        return _summarize_epistasis_artifact(ref, row["sha256"], doc)
     rev = _summarize_review_artifact(ref, row["sha256"], doc)
+    support = {}
+    for claim in ("model_ranking", "panel", "observations", "target_endpoint", "paired_count"):
+        decision = use.assess(ref, "REPORT_FORMAL_METRIC", measurement={"output_claim": claim})
+        pins = decision.provenance_basis.get("inputs", [])
+        support[claim] = {"status": decision.status, "reason_code": decision.reason_code,
+                          "inputs": [pin for pin in pins if visible is None or pin["artifact_ref"] in visible],
+                          "missing_roles": decision.provenance_basis.get("missing_roles", []),
+                          **({"empty_counts": decision.provenance_basis["empty_counts"]}
+                             if "empty_counts" in decision.provenance_basis else {})}
+    rev["claim_support"] = support
+    if support["panel"]["status"] != "ELIGIBLE":
+        rev["n_variants"] = None
+    if support["model_ranking"]["status"] != "ELIGIBLE":
+        rev.update(n_concordant_favorable=None, concordant_favorable_ids=[], favorable_vs_observed=[],
+                   exploratory_analyses=[])
+    if support["observations"]["status"] != "ELIGIBLE":
+        rev.update(n_observed_variants=None, per_endpoint_paired={}, evidence_summary=[], favorable_vs_observed=[])
+    if support["target_endpoint"]["status"] != "ELIGIBLE":
+        rev.update(target_endpoint_status="UNASSESSED", target_endpoint_reason_code=support["target_endpoint"]["reason_code"],
+                   target_observed_zero_ids=[], prospective_holdout_evaluation=None)
+    if support["paired_count"]["status"] != "ELIGIBLE":
+        rev["n_target_observed_variants"] = None
     rev["model_sources"] = []
     try:
         receipt = manifest.read_manifest(conn, row["job_id"], missing_ok=True) if row["job_id"] else None
     except (GxError, OSError, ValueError):
         return rev
     for item in (receipt or {}).get("admission", {}).get("inputs", ()):
-        if item["role"] not in ("activity_a", "activity_b", "temperature_model"):
+        if item["role"] not in enzyme_claims.MODEL_INPUT_ROLES:
             continue
         model_ref = item["artifact_ref"]
         if visible is not None and model_ref not in visible:
@@ -412,16 +377,19 @@ def endpoint_brief(conn, run_id, through_event, visible_refs, *, after_event=0):
     assets = ArtifactService(conn)
     cards = []
     for row in _review_rows(conn, run_id, through_event, visible_refs):
-        if row["kind"] != "glycosidase_activity_review":
+        if row["kind"] != enzyme_claims.ACTIVITY:
             continue
         rev = _review_projection(conn, assets, row, use, visible=visible_refs)
         if rev is None:
             continue
         cards.append({key: rev[key] for key in ("artifact_ref", "sha256", "method_version", "conditions",
                           "n_variants", "conditioned_on_by_method", "model_sources", "target_endpoint_status", "target_endpoint_reason_code",
-                          "n_target_observed_variants", "target_endpoint", "source_type_distinction")})
+                          "n_target_observed_variants", "target_endpoint", "source_type_distinction", "claim_support")})
         card = cards[-1]
-        card.update(settlement_cursor=row["first_event"], changed_since_previous=row["first_event"] > after_event)
+        changed = max([row["first_event"], *(p.get("changed_seq", 0) for claim in rev["claim_support"].values()
+                                             for p in claim["inputs"])])
+        card.update(settlement_cursor=row["first_event"], evidence_cursor=through_event,
+                    changed_since_previous=changed > after_event)
         if card["target_endpoint_status"] == "UNASSESSED":
             card["available_action"] = "Compare paired parent and variant observations at the requested stage and conditions."
     return cards
@@ -456,7 +424,7 @@ def build_projection(
     for row in review_rows:
         projected = _review_projection(conn, assets, row, evidence_query)
         if projected is not None:
-            destination = reviews if row["kind"] == "glycosidase_activity_review" else epistasis_reviews
+            destination = reviews if row["kind"] == enzyme_claims.ACTIVITY else epistasis_reviews
             destination.append(projected)
 
     # 2. Anchored enzyme literature extractions/reviews recorded at event_id <= through_event
@@ -503,23 +471,18 @@ def build_projection(
     if not reviews and not epistasis_reviews and not attributions:
         return None
 
-    combined_draft = "\n".join(p for p in (draft_reason or "", draft_rationale or "") if p)
-    overclaims = _detect_enzyme_overclaims(combined_draft, reviews, attributions)
-    overclaim_detected = bool(overclaims)
 
     summary_parts: list[str] = []
     for rev in reviews:
-        nv = rev["n_variants"]
-        nf = rev["n_concordant_favorable"]
-        no = rev["n_observed_variants"]
-        nt = rev["n_target_observed_variants"]
+        nv, nf, no, nt = (_display_count(rev[k]) for k in (
+            "n_variants", "n_concordant_favorable", "n_observed_variants", "n_target_observed_variants"))
         tst = rev["target_endpoint_status"]
         trs = rev["target_endpoint_reason_code"]
         if zh:
             line = (
                 f"亲本 {rev['parent_id']}（底物 {rev['substrate_id']}）："
                 f"正式模型联合门槛通过 {nf}/{nv}；原终点配对实测 {no}/{nv}；"
-                f"目标终点配对实测 {nt}/{nv}（{tst} / {trs}）。"
+                f"目标终点配对实测 {nt}/{nv}（{tst} / {trs}）{_target_scope(rev)}。"
             )
             if rev["exploratory_analyses"]:
                 exp_bits = [
@@ -539,7 +502,7 @@ def build_projection(
             line = (
                 f"Parent {rev['parent_id']} ({rev['substrate_id']}): "
                 f"formal joint model gate {nf}/{nv}; original-endpoint paired observations {no}/{nv}; "
-                f"target-endpoint paired observations {nt}/{nv} ({tst} / {trs})."
+                f"target-endpoint paired observations {nt}/{nv} ({tst} / {trs}){_target_scope(rev)}."
             )
             if rev["exploratory_analyses"]:
                 exp_bits = [
@@ -598,8 +561,8 @@ def build_projection(
         "reviews": reviews,
         **({"epistasis_reviews": epistasis_reviews} if epistasis_reviews else {}),
         "literature_attributions": attributions,
-        "overclaim_detected": overclaim_detected,
-        "overclaim_findings": overclaims,
+        "overclaim_detected": False,
+        "overclaim_findings": [],
         "grounded_summary": " ".join(summary_parts),
     }
     return {**body, "digest": ids.sha256_of_obj(body)}
@@ -633,14 +596,20 @@ def render_markdown(summary: Mapping[str, Any], *, zh: bool = True) -> str:
                 "|---|---:|---:|---:|---:|---|---|",
             ])
         for r in reviews:
-            nv = r["n_variants"]
+            nv, nf, no, nt = (_display_count(r[k]) for k in (
+                "n_variants", "n_concordant_favorable", "n_observed_variants", "n_target_observed_variants"))
             lines.append(
-                f"| {r['parent_id']} | {nv} | {r['n_concordant_favorable']}/{nv} | "
-                f"{r['n_observed_variants']}/{nv} | {r['n_target_observed_variants']}/{nv} | "
-                f"{r['target_endpoint_status']} ({r['target_endpoint_reason_code']}) | {r['artifact_ref']} |"
+                f"| {r['parent_id']} | {nv} | {nf}/{nv} | "
+                f"{no}/{nv} | {nt}/{nv} | "
+                f"{r['target_endpoint_status']} ({r['target_endpoint_reason_code']}){_target_scope(r)} | {r['artifact_ref']} |"
             )
         lines.append("")
         for r in reviews:
+            for claim, finding in r.get("claim_support", {}).items():
+                refs = ", ".join(f"{p['role']}={p['artifact_ref']}" for p in finding["inputs"])
+                scope = _target_scope(r).strip() if claim == "target_endpoint" else ""
+                lines.append(f"- {r['parent_id']} · {claim} · {scope} · {finding['status']} "
+                             f"({finding['reason_code']}) · {refs}")
             for source in r.get("model_sources", ()):
                 condition_text = ", ".join(f"{key}={value}" for key, value in source["used_conditions"].items())
                 field = "已入模条件" if zh else "Model inputs"

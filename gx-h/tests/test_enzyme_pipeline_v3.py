@@ -1126,7 +1126,8 @@ class EnzymePipelineV3Tests(unittest.TestCase):
                         # Formal enzyme summary must be projected from same domain facts under BOTH flags!
                         ef = res_doc.get("enzyme_formal_summary")
                         self.assertIsInstance(ef, dict, f"Missing enzyme_formal_summary (flags_on={all_on})")
-                        self.assertTrue(ef["overclaim_detected"], f"Expected overclaim detection on Nth1 draft (flags_on={all_on})")
+                        self.assertEqual(ef["reviews"][0]["target_endpoint_status"], "UNASSESSED")
+                        self.assertIn("经单酶实测证实", res_doc["report_view"]["interpretation"]["conclusion"])
                         self.assertEqual(ef["reviews"][0]["n_variants"], 6)
                         self.assertEqual(ef["reviews"][0]["n_concordant_favorable"], 0)
                         self.assertEqual(ef["reviews"][0]["n_observed_variants"], 0)
@@ -1249,7 +1250,8 @@ class EnzymePipelineV3Tests(unittest.TestCase):
                         lit_md = (out_lit / "research" / rid / "REPORT.md").read_text(encoding="utf-8")
                         ef_lit = lit_res.get("enzyme_formal_summary")
                         self.assertIsInstance(ef_lit, dict, f"Missing enzyme_formal_summary on enzyme literature run (flags_on={all_on})")
-                        self.assertTrue(ef_lit["overclaim_detected"])
+                        self.assertIn("两段文献均已单酶实测证实", lit_res["report_view"]["interpretation"]["conclusion"])
+                        self.assertNotIn("两段文献均已单酶实测证实", ef_lit["grounded_summary"])
                         attributions = {a["attribution_class"] for a in ef_lit["literature_attributions"]}
                         self.assertIn("multi_enzyme_system_yield", attributions)
                         self.assertIn("single_enzyme_initial_rate_kinetics", attributions)

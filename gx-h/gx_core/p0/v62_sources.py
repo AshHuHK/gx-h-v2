@@ -14,7 +14,7 @@ from adapters.scientific import published_documents
 from .. import contracts, schema
 from ..artifacts import ArtifactService, document_origin
 from ..domain import clock, ids
-from ..errors import SchemaInvalid, ScopeDenied, VersionImmutable
+from ..errors import GxError, SchemaInvalid, ScopeDenied, VersionImmutable
 from ..persistence import store
 from . import v621_policy, v6_decisions
 
@@ -339,6 +339,7 @@ class EvidenceQuery:
         self._nodes = {}
         self._measurement_rows = None
         self._endpoint_rows = {}
+        self._claim_bindings = {}
         self.prepare_slice_origins = False
 
     @classmethod
@@ -464,6 +465,7 @@ class EvidenceQuery:
                 (dated if kind == "source.transition" else observed).append(event)
         if (snapshot is not None and ref in snapshot) or any(e <= self.as_of_seq for e in dated + observed):
             node["source_state"] = "SOURCE_RETRACTED"
+            node["withdrawal_seq"] = min((e for e in dated + observed if e <= self.as_of_seq), default=snap_seq)
         elif currently_withdrawn and not dated:
             if not observed and self.as_of_seq == head_seq(self.conn) and snap_seq != self.as_of_seq:
                 node["source_state"] = "SOURCE_RETRACTED"
@@ -539,6 +541,79 @@ class EvidenceQuery:
     def source(self, artifact_ref):
         with evidence_read(self.conn):
             return self._source(artifact_ref)
+
+    def _output_claims(self, ref):
+        from adapters.scientific.method_contracts import compatible_contract
+        from . import manifest
+        from .v62_outputs import bind_claim_dependencies
+
+        if ref in self._claim_bindings:
+            return self._claim_bindings[ref]
+        claims = {}
+        node = self._node(ref) or {}
+        pub = self.conn.execute("SELECT job_id FROM artifacts WHERE artifact_ref=? AND run_id=? AND published=1",
+                                (ref, self.scope_id)).fetchone()
+        job = pub and pub[0]
+        if job and self.conn.execute("SELECT 1 FROM sqlite_master WHERE name='p0_execution_manifests'").fetchone():
+            receipt = manifest.read_manifest(self.conn, job, missing_ok=True)
+            completion = (receipt or {}).get("completion") or {}
+            output = next((item for item in completion.get("outputs", ()) if item.get("artifact_ref") == ref
+                           and item.get("sha256") == node.get("blob_sha")), None)
+            if output and completion["status"] == "SUCCEEDED":
+                admission = receipt["admission"]
+                contract = admission.get("science_contract")
+                if contract is None:
+                    # Explicit retrospective projection only from the pinned method and sealed bindings.
+                    cap = admission["capability"]
+                    contract = compatible_contract(f"{cap['id']}@{cap['version']}")
+                declarations = contract.get("claim_dependencies", {}).get(output["output_name"], {})
+                claims = bind_claim_dependencies(declarations, admission["inputs"])
+                if "science_contract" in admission and claims != output.get("claim_dependencies", {}):
+                    claims = {}
+        self._claim_bindings[ref] = claims
+        return claims
+
+    def _claim_assessment(self, ref, claim, basis):
+        decision = self._input_assessment(ref, claim, basis)
+        bindings = self._output_claims(ref)
+        subset = bindings.get(claim, {})
+        empty = subset.get("empty_population", {})
+        measured = empty.get("source_claim")
+        if decision.status == "ELIGIBLE" or measured not in bindings:
+            return decision
+        population = self._input_assessment(ref, measured, basis)
+        if population.status != "ELIGIBLE":
+            return decision
+        # All populations from which the scoped count can be drawn must be
+        # demonstrably empty. A zero count for just one assay stage is insufficient.
+        fields = empty.get("count_fields", ())
+        pin = basis["lineage"][0]["blob_sha"]
+        try:
+            report = json.loads(ArtifactService(self.conn).read_bytes(ref, expected_sha256=pin))
+        except (OSError, ValueError, GxError):
+            return decision
+        if fields and isinstance(report, dict) and all(type(report.get(k)) is int and report[k] == 0 for k in fields):
+            return Assessment("ELIGIBLE", "PROVEN_EMPTY_POPULATION", {
+                **population.provenance_basis, "claim": claim, "empty_counts": {k: 0 for k in fields}})
+        return decision
+
+    def _input_assessment(self, ref, claim, basis):
+        binding = self._output_claims(ref).get(claim, {})
+        inputs = []
+        for pin in binding.get("inputs", ()):
+            source = self._source(pin["artifact_ref"])
+            origin = next(iter(source.provenance_basis["lineage"]), {})
+            status, reason = (source.status, source.reason_code) if origin.get("blob_sha") == pin["sha256"] else (
+                "UNKNOWN", "DEPENDENCY_PIN_UNPROVEN")
+            change = max((n.get("withdrawal_seq") or 0 for n in source.provenance_basis["lineage"]), default=0)
+            inputs.append({**pin, "status": status, "reason_code": reason, **({"changed_seq": change} if change else {})})
+        basis = {**basis, "claim": claim, "inputs": inputs, "missing_roles": binding.get("missing_roles", [])}
+        for state in ("INELIGIBLE", "UNKNOWN"):
+            if failed := next((p for p in inputs if p["status"] == state), None):
+                return Assessment(state, failed["reason_code"], basis)
+        if not inputs or basis["missing_roles"]:
+            return Assessment("UNKNOWN", "CLAIM_DEPENDENCIES_UNPROVEN", basis)
+        return Assessment("ELIGIBLE", "VERIFIED_ORIGIN", basis)
 
     def index_scientific_rows(self, rows):
         self._measurement_rows = {}
@@ -631,6 +706,8 @@ class EvidenceQuery:
                     "method_specification", "knowledge_specification", "method_input", "research_proposal"):
                 return Assessment("INELIGIBLE", "DOCUMENT_NOT_MEASUREMENT", basis)
             if purpose == "REPORT_FORMAL_METRIC" and measurement:
+                if claim := measurement.get("output_claim"):
+                    return self._claim_assessment(artifact_ref, claim, basis)
                 if key := measurement.get("measurement_key"):
                     measured = self._scientific_rows(artifact_ref).get(key)
                     if measured is None:
@@ -645,6 +722,10 @@ class EvidenceQuery:
                     if actual is None:
                         return Assessment("UNKNOWN", "ENDPOINT_UNBOUND", basis)
                     basis["reading"] = actual
+                    claims = self._output_claims(artifact_ref)
+                    for name, binding in claims.items():
+                        if actual.get("metric_id") in binding["metrics"]:
+                            return self._claim_assessment(artifact_ref, name, basis)
                 elif measurement.get("kind") != "source_record_count":
                     return Assessment("UNKNOWN", "MEASUREMENT_UNBOUND", basis)
             # The host can count a cited, admitted original directly. When the

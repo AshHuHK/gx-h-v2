@@ -38,9 +38,9 @@ class DiagnosticPresentation(unittest.TestCase):
             self.assertFalse(row["affects_promotion"])
         self.assertEqual(result["report_view"]["metrics"], [])
         self.assertEqual(result["report_view"]["interpretation"]["conclusion"], claim)
-        finding, = result["grounded_presentation"]["overclaim_findings"]
-        self.assertEqual(finding["code"], "claimed_confirmed_high_affinity")
-        formal, interpretation = Path(paths["report"]).read_text().split("## 假设与下一步建议", 1)
+        self.assertEqual(result["grounded_presentation"]["overclaim_findings"], [])
+        self.assertEqual(result["grounded_presentation"]["summary"], cautious["summary"])
+        formal, interpretation = Path(paths["report"]).read_text().split("## 分析与依据 · Lead 解读", 1)
         self.assertNotIn(claim, formal)
         self.assertIn("UNASSESSED", formal)
         self.assertIn(claim, interpretation)

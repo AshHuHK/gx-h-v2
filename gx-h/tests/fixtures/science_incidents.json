@@ -1,0 +1,66 @@
+{
+  "macrocycle": {
+    "run_id": "gxr_01m9577mbtzqc0z13c",
+    "close_cursor": 3654,
+    "original_result_sha256": "4f5793cb97e2aedb9bb5d9fd1262de088e8d16caa81d6567399ac457076ecc91",
+    "sealed_inputs": {
+      "gxa_01m957pkvjng5zjqcg": "f63306b32ffd6856632d8b130de99da9037d1b868ffc077f4f467e236a6fb160",
+      "gxa_01m958s5kqyyxzs5nc": "c6d4523c1aeb3f03ff9b094c84d46d9e0dbe80546bb13dadf431c17efc9e5855"
+    },
+    "claims": [
+      {
+        "collection": [
+          "evidence_table",
+          "closure_assessments"
+        ],
+        "fields": {
+          "candidate": "GDWIVLPGGEV",
+          "criteria_sha256": "f63306b32ffd6856632d8b130de99da9037d1b868ffc077f4f467e236a6fb160",
+          "target_spec_sha256": "646fe1e419f84f319a5d6305c5c8a83e10e1679938941518d87a6db5e8050f1b",
+          "value": 1.50306,
+          "source_artifact_ref": "gxa_01m958s5kqyyxzs5nc",
+          "status": "UNMET"
+        }
+      },
+      {
+        "collection": [
+          "evidence_table",
+          "molecule_adjudications"
+        ],
+        "fields": {
+          "candidate": "GDWIVLPGGEV",
+          "criteria_sha256": "f63306b32ffd6856632d8b130de99da9037d1b868ffc077f4f467e236a6fb160",
+          "target_spec_sha256": "646fe1e419f84f319a5d6305c5c8a83e10e1679938941518d87a6db5e8050f1b",
+          "molecule_verdict": "UNMET"
+        }
+      }
+    ]
+  },
+  "enzyme": {
+    "run_id": "gxr_01m95nh0ggejw0jq83",
+    "close_cursor": 1131,
+    "original_result_sha256": "6252b9993e20d7ff596a4680ba20b7be3a9f51e3bb15bbc3a6b83116db4b09cd",
+    "sealed_inputs": {
+      "gxa_01m95pacp0b82y1zvj": "65277b5e393ff8a315e2c2943d31ace91f9a0f09dc060a551fca93587e4c2463",
+      "gxa_01m95p4zp1aag41wdv": "1f219f16bfe30c212c51bc11e4bfe638ec69cd6fa201c87730f1d219a5461f30"
+    },
+    "claims": [
+      {
+        "collection": [
+          "enzyme_formal_summary",
+          "reviews"
+        ],
+        "fields": {
+          "artifact_ref": "gxa_01m95pacp0b82y1zvj",
+          "parent_id": "P32356",
+          "substrate_id": "CHEBI:16551",
+          "temperature_c": 50,
+          "duration_minutes": 30,
+          "n_variants": 6,
+          "n_target_observed_variants": 0,
+          "target_endpoint_status": "UNASSESSED"
+        }
+      }
+    ]
+  }
+}

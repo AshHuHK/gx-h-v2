@@ -7,6 +7,8 @@ import shutil
 import sqlite3
 from tempfile import TemporaryDirectory
 
+from science_incident_archive import incident, verify_archive, verify_claims
+
 from gx_core.p0 import enzyme_report_projection, research_report, v62_catalog, v62_sources, v621_policy
 from gx_core.persistence import store
 
@@ -16,6 +18,9 @@ def replay(archive, output):
     output = output.resolve()
     if archive == output or archive in output.parents:
         raise ValueError("Use an output directory outside the sealed archive.")
+    case = incident("enzyme")
+    verify_archive(archive, case)
+    run, close_seq = case["run_id"], case["close_cursor"]
     with TemporaryDirectory() as temp:
         state = Path(temp)
         with closing(sqlite3.connect(archive.joinpath("gx.db").as_uri() + "?mode=ro", uri=True)) as src:
@@ -25,7 +30,6 @@ def replay(archive, output):
             if (archive / name).exists():
                 shutil.copytree(archive / name, state / name)
         with closing(store.connect(state / "gx.db")) as db:
-            run, close_seq = db.execute("SELECT run_id,event_id FROM events WHERE kind='v6.run.closed'").fetchone()
             version = v621_policy.pinned(db, run)
             old = v62_sources.EvidenceQuery(db, run, close_seq, version, "LEAD")
             candidates = list(db.execute("""SELECT artifact_ref FROM artifacts
@@ -42,6 +46,7 @@ def replay(archive, output):
                                                as_of_seq=use.as_of_seq)
             eligible = [ref for ref in registered if use.source(ref).status == "ELIGIBLE"]
             verified = json.loads(Path(artifacts["result"]).read_bytes())
+            checked = verify_claims(verified, case)
             reviews = (verified.get("enzyme_formal_summary") or {}).get("reviews", [])
             lead = db.execute("""SELECT visible_refs_json,event_cursor FROM v6_decision_tasks t
                 JOIN research_contexts c USING(context_ref) WHERE t.run_id=? AND t.scope='run' AND event_cursor<=?
@@ -52,7 +57,7 @@ def replay(archive, output):
             shutil.copytree(edition, target, dirs_exist_ok=True)
             artifacts = {name: str(target / Path(artifacts[name]).name) for name in ("report", "decision", "result")}
             sources = {ref:use.source(ref).provenance_basis["lineage"][0] for ref in eligible}
-            return {"run_id":run, "close_cursor":close_seq, "review_cursor":use.as_of_seq,
+            return {"expected_claims_verified":checked, "run_id":run, "close_cursor":close_seq, "review_cursor":use.as_of_seq,
                     "card_attestations":registered, "recovered_specifications":eligible,
                     "recovered_cards":{ref:{k:fact.get(k) for k in ("source_role","reference","activity_id",
                         "release_sha256","card_sha256","published_seq")} for ref,fact in sources.items()},

@@ -377,6 +377,9 @@ def _build_view(conn, rid, directory, invocation, close, query):
         material_counts=counts, inventory_summary=result.get("source_inventory_summary", ""),
         measurements=(result.get("evidence_table") or {}).get("rows", []))
     review_refs = set(originals)
+    for review in (enzyme_summary or {}).get("reviews", ()):
+        for claim in review.get("claim_support", {}).values():
+            review_refs.update(pin["artifact_ref"] for pin in claim["inputs"])
     for assessment in (result.get("evidence_table") or {}).get("closure_assessments", ()):
         review_refs.update(assessment["dependency_refs"])
     return ReportView(sections=sections, record=result), review_refs

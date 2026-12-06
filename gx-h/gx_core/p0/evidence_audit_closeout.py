@@ -25,6 +25,7 @@ import re
 import sqlite3
 from typing import Any, Mapping
 
+from adapters.scientific import binding_coverage
 from adapters.scientific.method_contracts import closure_window, entity_key
 
 from .. import metrics
@@ -49,21 +50,6 @@ EVENT_AUDIT_QUEUED = "v63.closeout_audit.queued"
 EVENT_AUDIT_COMPLETED = "v63.closeout_audit.completed"
 EVENT_AUDIT_SKIPPED = "v63.closeout_audit.skipped"
 EVENT_AUDIT_BYPASSED_ZERO_WAIT = "v63.closeout_audit.bypassed_zero_wait"
-
-_OVERCLAIM_PATTERNS = (
-    ("claimed_confirmed_high_affinity", re.compile(
-        r"已证实高亲和力|证实了?高亲和力|验证了?高亲和力|高亲和力已证实|高亲和力已验证|"
-        r"confirmed\s+high[\s-]affinity|proven\s+high[\s-]affinity|validated\s+high[\s-]affinity|"
-        r"established\s+nanomolar\s+affinity", re.I
-    )),
-    ("claimed_full_validation_pass", re.compile(
-        r"全面验证通过|全部标准均?已?通过|完全通过全部|跨模型验证全部通过|完全满足预设标准|"
-        r"fully\s+verified|all\s+(?:frozen\s+)?criteria\s+met|passed\s+all\s+(?:validation\s+)?gates", re.I
-    )),
-    ("claimed_unconditional_promotion", re.compile(
-        r"可直接进入临床|无条件推进|完全达标可晋级|unconditionally\s+promotable", re.I
-    )),
-)
 
 _RECOMMENDATION_SIGNAL = re.compile(
     r"建议|推荐|值得推进|最值得|首选|优先推进|归因|因为|由于|因此推断|亲和力|SPR|实验验证|"
@@ -113,11 +99,6 @@ def _candidate_comparison(role, dimension):
         "cross_model_pose_rmsd", "inter_model_consensus", "site_contact_clash_filtered",
         "interface_developability_ec4", "experimental_binding_kd", "scientific_verification",
     }
-
-
-def _experimental_binding_reading(row):
-    return row.get("dimension") == "experimental_binding_kd" or row.get("metric_id") in (
-        "kd_nm", "kd_um", "experimental_kd")
 
 
 def _exclude_unattributed(reasons, records):
@@ -1099,7 +1080,6 @@ def build_evidence_table(
     ec3_observations = []
     ec4_executed = False
     ec4_artifact_refs: list[str] = []
-    wetlab_kd_executed = False
     candidate_ids: set[str] = set()
     pose_unmet_candidates: set[str] = set()
     contradicted_candidates: set[str] = set()
@@ -2063,8 +2043,6 @@ def build_evidence_table(
         cap = str(obs.get("capability") or "")
         if dim == "interface_developability_ec4" or cap.startswith("eval-macrocycle-interface-developability"):
             ec4_executed = True
-        if _experimental_binding_reading(obs):
-            wetlab_kd_executed = True
         val = obs.get("value")
         thr = obs.get("threshold")
         op = obs.get("operator")
@@ -2206,26 +2184,6 @@ def build_evidence_table(
                 "eval_role": "candidate_eval",
                 "status": "UNASSESSED",
                 "note": "EC4 not executed and no equivalent cyclic-aware interface physics/SPPS evidence exists.",
-            })
-        if not wetlab_kd_executed:
-            unassessed_dimensions.append("experimental_binding_kd")
-            rows.append({
-                "candidate": ",".join(sorted(candidate_ids)) if candidate_ids else "ALL",
-                "chemistry": "macrocycle",
-                "dimension": "experimental_binding_kd",
-                "capability": "wet_lab_spr_or_itc",
-                "metric_id": "experimental_kd",
-                "value": None,
-                "unit": "nM",
-                "raw_display": "UNASSESSED",
-                "operator": None,
-                "threshold": None,
-                "reference_pose_ref": None,
-                "source_artifact_ref": None,
-                "origin_kind": "de_novo",
-                "eval_role": "candidate_eval",
-                "status": "UNASSESSED",
-                "note": "No experimental binding KD measured in this run.",
             })
 
     # Top layer: MoleculeAdjudication grouped by (canonical_entity_key, target_spec_sha256, criteria_sha256)
@@ -2711,6 +2669,21 @@ def build_evidence_table(
 
     if explicit_observations is None:
         rows.extend(evidence_query.inherited_measurements())
+    if has_molecular_promotion_criteria:
+        scopes_to_cover = [m for m in molecule_adjudications if m["candidate_eval_count"]]
+        if explicit_observations is None and scopes_to_cover:
+            from . import v62_outputs
+            for ref, digest in v62_outputs.acquired_cohort_pins(conn, run_id, evidence_query.as_of_seq):
+                doc = _load_published_json(conn, assets, run_id, ref, digest)
+                reads = list(binding_coverage.measured_rows(doc or {}, ref, digest))
+                support = evidence_query.source(ref)
+                if support.status != "ELIGIBLE":
+                    _exclude_unattributed([support.reason_code], reads)
+                rows.extend(reads)
+        gaps = list(binding_coverage.missing_rows(scopes_to_cover, rows))
+        rows.extend(gaps)
+        if gaps:
+            unassessed_dimensions.append(binding_coverage.DIMENSION)
     counted_rows = [r for r in rows if not r.get("role_assessment")]
     governing_rows = [r for r in counted_rows if _participates_in_adjudication(r)]
     contradicted_rows = [r for r in governing_rows if r["status"] == "CONTRADICTED" and r.get("eval_role") == "candidate_eval"]
@@ -2781,46 +2754,6 @@ def build_evidence_table(
     return {**canonical_body, "evidence_table_digest": digest}
 
 
-def detect_overclaims(text: str, evidence_table: Mapping[str, Any]) -> list[dict[str, str]]:
-    """Detect prose contradicting the programmatic evidence table (CONTRADICTED / UNMET / UNASSESSED / 0 promotable)."""
-    facts = evidence_table.get("summary_facts") or {}
-    has_contradicted = bool(facts.get("has_contradicted"))
-    has_unmet = bool(facts.get("has_unmet"))
-    has_unassessed = bool(facts.get("has_unassessed"))
-    promotable = list(facts.get("promotable_scope_labels", facts.get("promotable_candidates")) or ())
-    unassessed_dims = set(facts.get("unassessed_dimensions") or ())
-    rows = evidence_table.get("rows") or ()
-    if any(_candidate_comparison(r.get("eval_role"), r.get("dimension")) for r in rows) and not any(
-        _experimental_binding_reading(r) and r.get("eval_role") == "candidate_eval"
-        and r.get("value") is not None and not r.get("adjudication_exclusion")
-        and r.get("status") not in ("UNASSESSED", "CONTRADICTED") for r in rows
-    ):
-        unassessed_dims.add("experimental_binding_kd")
-
-    findings: list[dict[str, str]] = []
-    if not isinstance(text, str) or not text.strip():
-        return findings
-    for code, pat in _OVERCLAIM_PATTERNS:
-        m = pat.search(text)
-        if not m:
-            continue
-        if code == "claimed_confirmed_high_affinity" and "experimental_binding_kd" in unassessed_dims:
-            findings.append({"code": code, "matched": m.group(0), "contradicts": "experimental_binding_kd=UNASSESSED"})
-        elif code in ("claimed_full_validation_pass", "claimed_unconditional_promotion") and (
-            has_contradicted or has_unmet or has_unassessed or not promotable
-        ):
-            findings.append({
-                "code": code,
-                "matched": m.group(0),
-                "contradicts": (
-                    f"overall_gate_status={facts.get('overall_gate_status')}, "
-                    f"contradicted={facts.get('contradicted_checks_count', 0)}, "
-                    f"unmet={facts.get('unmet_checks_count')}, unassessed={facts.get('unassessed_checks_count')}"
-                ),
-            })
-    return findings
-
-
 def enforce_evidence_grounded_presentation(
     *,
     draft_title: str | None,
@@ -2829,14 +2762,7 @@ def enforce_evidence_grounded_presentation(
     evidence_table: Mapping[str, Any],
     zh: bool = True,
 ) -> dict[str, Any]:
-    """Generate same-source title, summary, core conclusion, and separated hypothesis section.
-
-    Guarantees zero contradiction between title/summary/core conclusion and `evidence_table`:
-    if Lead's draft overclaims (e.g. claims confirmed high affinity or full validation pass while
-    evidence table has UNMET/UNASSESSED), title, summary, and core conclusion are deterministically
-    grounded from `evidence_table`, and Lead's exploratory narrative moves to the explicit
-    `Hypotheses & Next-Step Recommendations` section.
-    """
+    """Render formal findings from measured rows and retain the Lead's authored discussion."""
     facts = evidence_table.get("summary_facts") or {}
     rows = list(evidence_table.get("rows") or ())
     mol_adjs = list(evidence_table.get("molecule_adjudications") or ())
@@ -2844,13 +2770,6 @@ def enforce_evidence_grounded_presentation(
     has_mol_criteria = facts.get("has_molecular_promotion_criteria")
     if has_mol_criteria is None:  # archived evidence tables predating applicability
         has_mol_criteria = bool(mol_adjs or frozen_c.get("criteria_sha256"))
-    # Diagnostic candidate readings may survive even when none can establish a
-    # promotion rule. They can still expose an unsupported validation claim.
-    combined = "\n".join(p for p in (draft_title, draft_summary, draft_rationale) if p)
-    overclaims = (detect_overclaims(combined, evidence_table)
-                  if has_mol_criteria or any(_candidate_comparison(r.get("eval_role"), r.get("dimension"))
-                                             for r in rows) else [])
-    overclaim_detected = bool(overclaims)
     hypothesis_heading = "## 假设与下一步建议" if zh else "## Hypotheses & Next-Step Recommendations"
     if not has_mol_criteria:
         # Tasks without molecule promotion criteria (e.g. literature survey, pure structure QC)
@@ -2860,14 +2779,14 @@ def enforce_evidence_grounded_presentation(
             title = "# 研究结论" if zh else "# Research findings"
             summary = (f"已登记 {len(inventory)} 份候选结构附件。结构证据表收录 {len(rows)} 项评价读数。" if zh else
                        f"Recorded {len(inventory)} candidate structure attachments. The structure evidence table contains {len(rows)} assessment readings.")
-            if overclaims:
-                summary += (" 所述候选通过验证的主张缺少适用的正式裁决（UNASSESSED）。" if zh else
-                            " The claimed candidate validation has no applicable formal adjudication (UNASSESSED).")
+            if any(_candidate_comparison(r.get("eval_role"), r.get("dimension")) for r in rows):
+                summary += (" 候选评估缺少适用的冻结判据（UNASSESSED）。" if zh else
+                            " Candidate adjudication lacks applicable frozen criteria (UNASSESSED).")
             return {"schema": "gx.grounded_presentation/1", "title": title, "summary": summary,
                     "core_conclusion": summary, "evidence_table_digest": evidence_table.get("evidence_table_digest"),
-                    "grounded_from_evidence_table": True, "overclaim_detected": overclaim_detected,
-                    "overclaim_findings": overclaims,
-                    "hypotheses_heading": hypothesis_heading if overclaims else ("## 分析与依据" if zh else "## Analysis and rationale"),
+                    "grounded_from_evidence_table": True, "overclaim_detected": False,
+                    "overclaim_findings": [],
+                    "hypotheses_heading": hypothesis_heading,
                     "hypotheses_and_next_steps": "\n\n".join(dict.fromkeys(t for t in (draft_summary, draft_rationale) if t))}
         native_title = (
             draft_title.strip()
@@ -2972,37 +2891,8 @@ def enforce_evidence_grounded_presentation(
             grounded_summary = " ".join(parts)
         grounded_core = grounded_summary
 
-    # Preserve Lead's exploratory reasoning strictly in the Hypotheses / Next Steps section
-    mol_adjs = list(evidence_table.get("molecule_adjudications") or ())
-    if overclaim_detected:
-        title = grounded_title
-        summary = grounded_summary
-        core_conclusion = grounded_core
-        exploratory_text = (
-            (
-                "以下为 Lead 探索性说明（已因与客观证据表冲突而自动隔离为假设／建议，不作为已证实结论）：\n"
-                if zh
-                else "Exploratory Lead notes (quarantined as hypotheses/recommendations because draft wording exceeded programmatic evidence table facts):\n"
-            )
-            + (draft_summary.strip() or draft_rationale.strip())
-        )
-    elif mol_adjs:
-        # Tasks using molecule_adjudications ALWAYS project title, summary, and core conclusion
-        # directly from the unique formal molecule_adjudications snapshot; Lead exploratory nominations
-        # belong in Hypotheses / Next-Step Recommendations without altering formal promotability.
-        title = grounded_title
-        summary = grounded_summary
-        core_conclusion = grounded_core
-        lead_notes = "\n\n".join(
-            p for p in dict.fromkeys([draft_summary.strip(), draft_rationale.strip()]) if p
-        )
-        exploratory_text = lead_notes
-    else:
-        # Other tasks (non-molecule-adjudication) follow their own declared reporting narrative
-        title = grounded_title
-        summary = grounded_summary
-        core_conclusion = draft_summary.strip() if draft_summary and draft_summary.strip() else grounded_core
-        exploratory_text = draft_rationale.strip() if draft_rationale and draft_rationale.strip() != core_conclusion else ""
+    title, summary, core_conclusion = grounded_title, grounded_summary, grounded_core
+    exploratory_text = "\n\n".join(dict.fromkeys(p.strip() for p in (draft_summary, draft_rationale) if p.strip()))
 
     return {
         "schema": "gx.grounded_presentation/1",
@@ -3015,8 +2905,8 @@ def enforce_evidence_grounded_presentation(
         "molecule_adjudications": mol_adjs,
         "hypotheses_heading": hypothesis_heading,
         "hypotheses_and_next_steps": exploratory_text,
-        "overclaim_detected": overclaim_detected,
-        "overclaim_findings": overclaims,
+        "overclaim_detected": False,
+        "overclaim_findings": [],
         "grounded_from_evidence_table": True,
     }
 
@@ -3308,8 +3198,6 @@ def is_pure_template_restatement(text: str, evidence_table: Mapping[str, Any]) -
     cleaned = (text or "").strip()
     if not cleaned:
         return True
-    if detect_overclaims(cleaned, evidence_table):
-        return False
     if _RECOMMENDATION_SIGNAL.search(cleaned):
         return False
     return True

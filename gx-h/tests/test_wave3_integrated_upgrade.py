@@ -827,7 +827,8 @@ class TestModule2EvidenceTableAndAsyncCloseoutAudit(unittest.TestCase):
         self.assertEqual(ca["wait_ms"], 0)
         self.assertEqual(ca["extra_model_calls"], 0)
         self.assertEqual(ca["audit_status"], "TIMED_OUT")
-        self.assertTrue(ca["grounded_presentation"]["overclaim_detected"])
+        self.assertFalse(ca["grounded_presentation"]["overclaim_detected"])
+        self.assertIn("已证实高亲和力", ca["grounded_presentation"]["hypotheses_and_next_steps"])
 
         # 4. Also verify 2nd closeout consumption returns wait_ms=0, extra_model_calls=0, second_close_run_zero_wait
         ca2 = evidence_audit_closeout.consume_for_closeout(
@@ -862,18 +863,14 @@ class TestModule2EvidenceTableAndAsyncCloseoutAudit(unittest.TestCase):
         self.assertEqual(digest_full, result_json["grounded_presentation"]["evidence_table_digest"])
         self.assertIn(digest_full[:16], report_md)
 
-        # Split REPORT.md before "## 假设与下一步建议": title, summary, core conclusion, and evidence table
-        # MUST NOT contain "已证实高亲和力" or "全面验证通过"!
-        self.assertIn("## 假设与下一步建议", report_md)
-        above_hyp, below_hyp = report_md.split("## 假设与下一步建议", 1)
-        self.assertNotIn("已证实高亲和力", above_hyp)
-        self.assertNotIn("全面验证通过", above_hyp)
-        self.assertIn("2.097", above_hyp)
-        self.assertIn("UNMET", above_hyp)
-        self.assertIn("UNASSESSED", above_hyp)
-        self.assertIn("OBSERVED_NO_THRESHOLD", above_hyp)
-        # Exploratory text quarantined cleanly inside Hypotheses & Next Steps section
-        self.assertIn("隔离为假设／建议", below_hyp)
+        formal, rest = report_md.split("## 分析与依据 · Lead 解读", 1)
+        lead, table = rest.split("## 客观证据表", 1)
+        self.assertNotIn("已证实高亲和力", formal)
+        self.assertNotIn("全面验证通过", formal)
+        self.assertIn("已证实高亲和力", lead)
+        self.assertIn("UNASSESSED", formal)
+        for reading in ("2.097", "UNMET", "OBSERVED_NO_THRESHOLD"):
+            self.assertIn(reading, table)
         # Verify frozen criteria artifact & cohort artifact were consumed
         self.assertEqual(result_json["evidence_table"]["frozen_criteria"]["source_ref"], crit_ref)
         self.assertTrue(

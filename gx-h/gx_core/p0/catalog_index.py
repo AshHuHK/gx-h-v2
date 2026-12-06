@@ -540,6 +540,21 @@ def _identifier_tokens(row):
     return tokens
 
 
+def _requested_collections(rows, words, query_text, name_terms):
+    """Recognize collection discovery separately from a query naming a product in it."""
+    names = {collection for row in rows for collection in row.get("collections", ())}
+    requested = set()
+    product_terms = name_terms.copy()
+    for term in [*words, _fold(query_text).strip()]:
+        found = names.intersection(_ALIASES.get(term, (term,)))
+        if found:
+            requested.update(found)
+            product_terms.difference_update(_words(term))
+    if requested and product_terms and any(_identifier_tokens(row) & product_terms for row in rows):
+        return set()
+    return requested
+
+
 def _declared_phrases(row, keys):
     out = []
     for key in keys:
@@ -1042,6 +1057,11 @@ def query(conn, run_id, brief, args, inputs):
 
     query_text = args.get("query", "")
     words = _words(query_text)
+    name_terms = set(words) - _GENERIC_TERMS
+    requested_collections = _requested_collections(rows, words, query_text, name_terms)
+    # Embedded terms aid recall, but scoring a recognized compound and its
+    # substrings separately rewards incidental words in method identifiers.
+    score_terms = {term for term in words if not any(term != other and term in other for other in words)}
     context_words = _context_words(context)
     candidates = []
     matched_before_view = []
@@ -1110,16 +1130,21 @@ def query(conn, run_id, brief, args, inputs):
         # Prefer an exact authored name/alias to incidental occurrences in background prose.
         alias_match = (inputs.get("harness_policy") == harness_policy.VERSION and bool(words)
                        and any(_fold(alias) == _fold(query_text).strip() for alias in row.get("aliases", ())))
-        match_score = _match_score(row, fields, words, query_text, matches)
+        collection_match = not requested_collections.isdisjoint(row.get("collections", ()))
+        score_hits = matches
+        if collection_match:
+            score_hits = {term: field for term, field in matches.items() if term in score_terms}
+        match_score = _match_score(row, fields, words, query_text, score_hits)
         ver_order = _version_order(row["reference"])
         family_key = (row["kind"], ver_order[0])
         candidates.append({
             "row": row, "summary": summary, "exact": exact, "missing": missing,
             "domain_fit": domain_fit, "scope_priority": scope_priority, "usable_tier": usable_tier,
             "alias_match": alias_match, "match_score": match_score, "matches": matches,
+            "collection_match": collection_match,
             "context_matches": context_matches, "ver_order": ver_order, "family_key": family_key,
         })
-    results = []
+    best_by_provider = {}
     for item in candidates:
         row = item["row"]
         superseded = False
@@ -1141,12 +1166,21 @@ def query(conn, run_id, brief, args, inputs):
             else 0.0
         )
         effective_score = item["match_score"] + priority_bonus - (50 if superseded else 0)
-        rank = (
+        # Keep exact references, authored aliases, and searches naming a product
+        # useful for replay. Broad searches should surface distinct methods.
+        repeated_version = superseded and _identifier_tokens(row).isdisjoint(name_terms)
+        priority = (
             not item["exact"],
             len(item["missing"]),
             item["domain_fit"] == "unsupported",
             not item["alias_match"],
+            repeated_version,
+        )
+        provider = _version_order(row.get("provider"))
+        rank = (
+            priority,
             -effective_score,
+            len(row.get("collections", ())) if item["collection_match"] else 0,
             superseded,
             -sel_weight,
             -item["match_score"],
@@ -1156,10 +1190,20 @@ def query(conn, run_id, brief, args, inputs):
             -len(item["context_matches"]),
             item["scope_priority"],
             item["ver_order"],
-            _version_order(row.get("provider") or ""),
+            provider,
         )
-        results.append((rank, item["summary"], row))
-    results.sort(key=lambda item: item[0])
+        item["rank"] = rank
+        item["provider_family"] = provider[0]
+        if item["collection_match"] and row.get("provider"):
+            best_by_provider[provider[0]] = min(rank, best_by_provider.get(provider[0], rank))
+
+    def discovery_rank(item):
+        rank = item["rank"]
+        # For a named collection, show its contributing packages before other
+        # cards from the same package. Keep exact names and applicability first.
+        return rank[0], rank != best_by_provider.get(item["provider_family"]), rank[1:]
+
+    results = [(item["rank"], item["summary"], item["row"]) for item in sorted(candidates, key=discovery_rank)]
     start = args.get("offset", 0)
     end = start + args.get("limit", 15)
     page = results[start:end]

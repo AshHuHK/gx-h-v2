@@ -1,4 +1,6 @@
 """Deterministic verification of CJK capability tag indexing, Trad/Simp normalization, and Top-15 ranking."""
+import gzip
+import hashlib
 import io
 import tempfile
 import unittest
@@ -7,10 +9,29 @@ from pathlib import Path
 from unittest.mock import patch
 
 from acceptance.v622.test_close import CloseStudy
-from gx_core.p0 import catalog_index, cli
+from gx_core import config
+from gx_core.p0 import catalog_index, cli, version_routing
 
 
 class CatalogCjkDiscoveryTests(unittest.TestCase):
+    def _use_wave2_catalog(self):
+        """Replay the inventory and ranking cards published with these exact Wave 2 pins."""
+        release = Path(__file__).parent / "fixtures" / "catalog-a4e4e8c"
+        directory = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        hashes = {
+            "workflow_packages.json": "5525e614f8cd35ec0bcec5bf23d45bb01c1ccf97baeff501f874d730e8549c92",
+            "method_card_taxonomy.json": "4c45643b4665378c187e29e3ff86c294516b8e32eeb5e9065a288c3e4f3692b2",
+        }
+        for path in config.CONFIG_DIR.iterdir():
+            dest = directory / path.name
+            if path.name in hashes:
+                content = gzip.decompress((release / (path.name + ".gz")).read_bytes())
+                self.assertEqual(hashlib.sha256(content).hexdigest(), hashes[path.name])
+                dest.write_bytes(content)
+            else:
+                dest.symlink_to(path)
+        self.enterContext(patch.object(config, "CONFIG_DIR", directory))
+
     def _open_default_goal(self, goal_text="環肽設計與正交復折疊驗證"):
         tmp = Path(self.enterContext(tempfile.TemporaryDirectory()))
         args = [
@@ -39,6 +60,7 @@ class CatalogCjkDiscoveryTests(unittest.TestCase):
         self.assertIn("环肽设计", skills_by_ref["macrocycle-design-playbook@1.2.1"]["gx_capability_tags_zh"])
 
     def test_trad_simp_bidirectional_folding_and_top15_recall(self):
+        self._use_wave2_catalog()
         study, lead = self._open_default_goal()
         seq = 0
 
@@ -110,6 +132,55 @@ class CatalogCjkDiscoveryTests(unittest.TestCase):
 
         # 6. Exact alias regression: "環肽" keeps deposited-macrocycle-qc@1 in Top-5
         self.assertIn("deposited-macrocycle-qc@1", top15("環肽")[:5])
+
+    def test_current_release_cjk_ranking_and_pinned_method_lookup(self):
+        study, lead = self._open_default_goal()
+        snap = catalog_index._snapshot()
+        installed = [row["capability_version"] for row in snap.methods]
+        installed.extend(row["reference"] for row in snap.skills)
+        routes = version_routing.routing_config()["families"]
+
+        def current(family):
+            verified_default = routes.get(family, {}).get("verified_default_version")
+            if verified_default:
+                self.assertIn(verified_default, installed)
+                return verified_default
+            versions = [ref for ref in installed if ref.partition("@")[0] == family]
+            return max(versions, key=lambda ref: tuple(map(int, ref.split("@")[1].split("."))))
+
+        def top15(text):
+            response = study.call(lead, "gx_query_catalog", {
+                "kind": "all", "query": text, "limit": 15,
+            }, "query-" + text)
+            return [item["reference"] for item in response["items"]]
+
+        study.call(lead, "gx_query_catalog", {"kind": "all", "pi_method_scope": []}, "scope")
+        for trad, simp in (("環肽設計", "环肽设计"), ("序列設計", "序列设计"),
+                           ("復折疊", "复折叠"), ("多序列比對", "多序列比对")):
+            with self.subTest(trad=trad):
+                self.assertEqual(top15(trad), top15(simp))
+
+        phrase = top15("環肽靶點的設計")
+        target = current("macrocycle-target-prep")
+        self.assertEqual([ref for ref in phrase if ref.startswith("macrocycle-target-prep@")], [target])
+        suite = {current(family) for family in (
+            "macrocycle-target-prep", "macrocycle-design-playbook", "rfd4-macrocycle-design",
+            "macrocycle-boltzgen-generate", "macrocycle-stage1-filter", "mpnn-sequence-design",
+            "rosetta-macrocycle-bridge", "macrocycle-boltz2-cofold-eval",
+        )}
+        for query in ("環肽設計", "环肽设计", "環肽靶點的設計"):
+            with self.subTest(design_query=query):
+                self.assertLessEqual(suite, set(top15(query)))
+        for query in ("MPNN", "序列设计"):
+            self.assertEqual(top15(query)[0], current("mpnn-sequence-design"))
+        self.assertEqual(top15("mpnn-sequence-design@2")[0], "mpnn-sequence-design@2")
+        self.assertEqual(top15("多序列比对")[0], current("colabfold-mmseqs-search"))
+        self.assertIn(current("protenix-v2-fold-msa"), top15("多序列比对")[:3])
+        orthogonal = top15("正交復折疊 環肽")
+        for family in ("af2-macrocycle-cofold-eval", "macrocycle-boltz2-cofold-eval",
+                       "af3-macrocycle-cofold-eval", "protenix-20250630-macrocycle-cofold-eval"):
+            with self.subTest(cofold=family):
+                self.assertIn(current(family), orthogonal)
 
 
 if __name__ == "__main__":

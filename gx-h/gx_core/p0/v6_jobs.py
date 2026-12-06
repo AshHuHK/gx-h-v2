@@ -378,6 +378,8 @@ def confirmed_result_identity(conn, node_id, proof, *, verify_inputs=False):
             or ("external_data_sha256" in admission and identity.get("required_data_sha256") is not None
                 and identity["required_data_sha256"] != admission["external_data_sha256"])
             or identity["manifest_sha256"] != method["sha256"] or identity["roles"] != roles
+            or (identity.get("condition_slice_sha256") is not None
+                and identity["condition_slice_sha256"] != admission.get("research_condition_slice", {}).get("slice_sha256"))
             or identity["parameters"] != admission["parameters"]
             or _runtime_identity(identity["runtime"]) != environment):
         raise SchemaInvalid("Graph execution identity differs from the Job's admitted inputs or runtime")
@@ -698,12 +700,16 @@ def _reuse_scope(conn, node, refs, identity):
     return {"public_inputs": list(refs)}
 
 
-def bind_inputs(conn, run_id, cap, method, refs, parameters, *, writable, module_binding=None, visible_refs=()):
+def bind_inputs(conn, run_id, cap, method, refs, parameters, *, writable, module_binding=None, visible_refs=(),
+                condition_inputs=None):
     params = manifest.effective_parameters(method["manifest"], parameters)
     provider = goal_plugins.method(conn, run_id, cap, module_binding=module_binding)
     if provider and provider.bind:
         ctx = v6_method_context.MethodContext(conn, run_id, refs, writable=writable, visible_refs=visible_refs)
         bound, params = v6_method_context.invoke(provider.bind, ctx, cap, refs, params)
+        if condition_inputs is not None:
+            condition_inputs.update({role: ctx.condition_inputs[ref] for role, ref in bound.items()
+                                     if ref in ctx.condition_inputs})
         # Freeze a uniquely selected visible material as an ordinary explicit node input.
         # Formal dispatch rechecks it with the original plugin and artifact identity.
         if ctx.matched_refs:
@@ -865,8 +871,9 @@ def _compile(conn, node, refs):
         granted = set(json.loads(owner["visible_refs_json"])) | set(json.loads(owner["extra"] or "[]"))
         return _binding_materials(conn, node["run_id"], node["branch_id"], spec.get("depends_on", ()), granted)
 
+    condition_inputs = {}
     inputs, params = bind_inputs(conn, node["run_id"], cap, method, refs, spec["parameters"], writable=True,
-                                 module_binding=local, visible_refs=material_scope)
+                                 module_binding=local, visible_refs=material_scope, condition_inputs=condition_inputs)
 
     # Three-way slot reconciliation check BEFORE job submission:
     # verify every caller-requested named role R actually landed in bound slot R.
@@ -876,6 +883,9 @@ def _compile(conn, node, refs):
         spec_in = list(spec.get("inputs") or ())
         ref_by_orig = {orig: resolved for orig, resolved in zip(spec_in, refs)}
         resolved_req = {role: ref_by_orig.get(ref, ref) for role, ref in raw_req.items()}
+        for role, view in condition_inputs.items():
+            if resolved_req.get(role) == view["source_ref"]:
+                resolved_req[role] = view["artifact_ref"]
     ledger, mismatches = fault_triage.reconcile_and_record(
         conn,
         run_id=node["run_id"],
@@ -912,6 +922,14 @@ def _compile(conn, node, refs):
         identity.update(_reuse_scope(conn, node, refs, identity))
     elif spec.get("independent_repeat"):
         identity["independent_node"] = node["node_id"]
+    from . import design_charter
+    subscription = design_charter.condition_slice(conn, node["branch_id"], spec.get("research_versions"), entries, params,
+                                                   condition_inputs)
+    if condition_inputs and "public_inputs" in identity:
+        slices = {pin["source_ref"]: pin["slice_sha256"] for pin in condition_inputs.values()}
+        identity["public_inputs"] = [slices.get(ref, ref) for ref in identity["public_inputs"]]
+    if subscription and (subscription["subscribed"] or subscription["bound_ports"]):
+        identity["condition_slice_sha256"] = subscription["slice_sha256"]
     original = None
     if cap in PUBLICATION_ORIGINAL_METHODS and identity["version"] == 2 and not spec.get("independent_repeat"):
         original = _original_receipt(conn, node, inputs["candidates"], identity)
@@ -933,6 +951,8 @@ def _compile(conn, node, refs):
         "plan_key": plan_key,
         "exec_key": exec_key,
     }
+    if subscription:
+        binding["research_condition_slice"] = subscription
     if original:
         binding["publication_receipt"] = {k:v for k,v in original.items() if k not in ("identity","input_manifest_ref")}
     request = {

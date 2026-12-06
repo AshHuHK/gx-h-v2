@@ -18,11 +18,8 @@ HANDOFF_FACT_KINDS = (
     "decision_cited",
     "action_materialized",
 )
-BRANCH_ADOPTED_ROLES = (
-    "target_spec",
-    "candidate_cohort",
-    "evaluation_criteria",
-)
+RESEARCH_ROLES = ("target_spec", "evaluation_criteria", "research_conditions")
+BRANCH_ADOPTED_ROLES = (*RESEARCH_ROLES, "candidate_cohort")
 _NON_GOVERNING_ARTIFACT_KINDS = frozenset(
     {
         "module_report_bundle",
@@ -1431,6 +1428,8 @@ def _role_from_schema_or_text(value: str | None) -> str | None:
     if not isinstance(value, str) or not value.strip():
         return None
     low = value.strip().lower()
+    if low in ("gx.research_conditions/1", "gx.glycosidase_activity_assay/1"):
+        return "research_conditions"
     if low.startswith("gx.target_spec/") or low.startswith("gx.macrocycle.target_spec"):
         return "target_spec"
     if low.startswith("gx.candidate_cohort/") or low.startswith("gx.macrocycle.candidate_cohort"):
@@ -1576,6 +1575,7 @@ def record_explicit_governing_adoptions(
             "decision_event_id": int(event_id),
             "adoption_mode": adoption_mode,
         }
+        payload.update({k: item[k] for k in ("declared_scope", "declared_conditions") if k in item})
         if item.get("embedded_in_target_spec"):
             payload["embedded_in_target_spec"] = True
         adopt_event_id = None

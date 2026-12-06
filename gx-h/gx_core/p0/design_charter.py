@@ -22,7 +22,10 @@ from pathlib import Path
 import sqlite3
 from typing import Any, Mapping
 
+from ..artifacts import ArtifactService
 from ..domain import clock, ids
+from ..errors import GxError
+from . import seat_routing
 from ..persistence import store
 
 try:
@@ -147,40 +150,37 @@ def default_site_archive_path(conn: sqlite3.Connection | None = None) -> Path | 
 
 def _synthesize_charter_from_run_metadata(conn: sqlite3.Connection, run_id: str) -> dict[str, Any] | None:
     """Deterministically materialize a 5-slot pointer charter from existing run artifacts/goal (0 LLM tokens)."""
-    ts_row = conn.execute(
-        """SELECT artifact_ref, sha256 FROM artifacts
-           WHERE run_id=? AND published=1 AND kind IN ('gx_target_spec', 'target_spec')
-           ORDER BY rowid DESC LIMIT 1""",
-        (run_id,),
-    ).fetchone()
-    ec_row = conn.execute(
-        """SELECT artifact_ref, sha256 FROM artifacts
-           WHERE run_id=? AND published=1 AND kind IN ('gx_evaluation_criteria', 'evaluation_criteria')
-           ORDER BY rowid DESC LIMIT 1""",
-        (run_id,),
-    ).fetchone()
-    goal_row = None
-    try:
-        goal_row = conn.execute("SELECT goal FROM v6_goals WHERE run_id=?", (run_id,)).fetchone()
-    except sqlite3.Error:
-        goal_row = None
-    if ts_row is None and ec_row is None and goal_row is None:
+    adopted = seat_routing.adopted_branch_versions(conn, run_id, "run")
+
+    def run_pointer(role):
+        if pin := adopted.get(role):
+            return pin["artifact_ref"], pin["artifact_sha256"]
+        # Older runs may have only their original publications. An unresolved
+        # choice between two branch-specific versions has no run-wide pointer.
+        rows = conn.execute("""SELECT artifact_ref, sha256 FROM artifacts WHERE
+            run_id=? AND published=1 AND kind IN (?, ?) ORDER BY rowid LIMIT 2""",
+            (run_id, role, f"gx_{role}")).fetchall()
+        return rows[0] if len(rows) == 1 else None
+
+    ts_row = run_pointer("target_spec")
+    ec_row = run_pointer("evaluation_criteria")
+    if not ts_row and not ec_row and (not seat_routing._has_table(conn, "v6_goals") or not conn.execute(
+        "SELECT 1 FROM v6_goals WHERE run_id=?", (run_id,)).fetchone()):
         return None
-
-    goal_text = str(goal_row[0] or "").lower() if goal_row else ""
-    if "disulfide" in goal_text or "二硫键" in goal_text:
-        chemistry = "disulfide"
-        scope = "complex_site_and_pose"
-    elif any(tok in goal_text for tok in ("macrocycle", "cyclic", "环肽", "大环")):
-        chemistry = "head_to_tail_amide"
-        scope = "complex_site_and_pose"
-    elif any(tok in goal_text for tok in ("binder", "protein", "蛋白", "结合体", "scaffold", "motif")):
-        chemistry = "linear"
-        scope = "globular_protein_binder"
-    else:
-        chemistry = "head_to_tail_amide" if (ts_row or ec_row) else "general"
-        scope = "complex_site_and_pose" if (ts_row or ec_row) else "general_research"
-
+    # Presence of a structure, a protein-related Goal or an evaluation file
+    # alone cannot establish topology or whether the receptor is fixed.
+    scope = {}
+    if ts_row:
+        # The run compatibility pointer uses the declaration sealed at adoption.
+        event = conn.execute("""SELECT json_extract(payload_json,'$.declared_scope') FROM events
+            WHERE run_id=? AND kind='v6.governing_version.adopted'
+              AND json_extract(payload_json,'$.artifact_ref')=?
+              AND json_type(payload_json,'$.declared_scope')='object'
+            ORDER BY event_id DESC LIMIT 1""", (run_id, ts_row[0])).fetchone()
+        if event:
+            scope = json.loads(event[0])
+        elif not conn.in_transaction:
+            scope = declared_scope(read_condition_doc(ArtifactService(conn), ts_row[0]))
     # Collect actually used capability versions in this run (0 disk reads)
     ops: dict[str, str] = {"gx_struct_math": _sm.OPERATOR_VERSION if _sm else "gx_struct_math/1.0.0"}
     try:
@@ -200,9 +200,7 @@ def _synthesize_charter_from_run_metadata(conn: sqlite3.Connection, run_id: str)
         target_spec_sha256=str(ts_row[1]) if ts_row else None,
         evaluation_criteria_ref=str(ec_row[0]) if ec_row else None,
         evaluation_criteria_sha256=str(ec_row[1]) if ec_row else None,
-        chemistry=chemistry,
-        fixed_receptor=(chemistry in ("head_to_tail_amide", "disulfide", "linear")),
-        applicable_scope=scope,
+        **scope,
         operator_versions=ops,
     )
 
@@ -241,9 +239,9 @@ def create_pointer_charter(
     target_spec_sha256: str | None = None,
     evaluation_criteria_ref: str | None = None,
     evaluation_criteria_sha256: str | None = None,
-    chemistry: str = "head_to_tail_amide",
-    fixed_receptor: bool = True,
-    applicable_scope: str = "complex_site_and_pose",
+    chemistry: str | None = None,
+    fixed_receptor: bool | None = None,
+    applicable_scope: str | None = None,
     preset_id: str | None = None,
     operator_versions: Mapping[str, str] | None = None,
     comparison_mode: str | None = None,
@@ -261,11 +259,15 @@ def create_pointer_charter(
 
     # Auto-match known preset if preset_id not supplied
     matched_preset = preset_id if preset_id in KNOWN_PRESETS else None
+    preset = KNOWN_PRESETS.get(matched_preset, {})
+    chemistry = chemistry or preset.get("chemistry", "general")
+    applicable_scope = applicable_scope or preset.get("applicable_scope", "general_research")
+    fixed_receptor = preset.get("fixed_receptor") if fixed_receptor is None else fixed_receptor
     if matched_preset is None:
         for pid, pcfg in KNOWN_PRESETS.items():
             if (
                 pcfg["chemistry"] == chemistry
-                and bool(pcfg["fixed_receptor"]) == bool(fixed_receptor)
+                and pcfg["fixed_receptor"] == fixed_receptor
                 and pcfg["applicable_scope"] == applicable_scope
             ):
                 matched_preset = pid
@@ -290,7 +292,7 @@ def create_pointer_charter(
     slot2_criteria = {"artifact_ref": evaluation_criteria_ref, "sha256": ec_sha}
     slot3_chem_scope = {
         "chemistry": chemistry,
-        "fixed_receptor": bool(fixed_receptor),
+        "fixed_receptor": fixed_receptor,
         "applicable_scope": applicable_scope,
         "preset_id": matched_preset,
     }
@@ -637,7 +639,7 @@ def retrieve_archived_charters(
                 continue
             if chemistry is not None and scope.get("chemistry") != chemistry:
                 continue
-            if fixed_receptor is not None and bool(scope.get("fixed_receptor")) != bool(fixed_receptor):
+            if fixed_receptor is not None and scope.get("fixed_receptor") != fixed_receptor:
                 continue
             if applicable_scope is not None and scope.get("applicable_scope") != applicable_scope:
                 continue
@@ -692,3 +694,216 @@ def promote_to_domain_default(
             if cur.rowcount == 0:
                 raise ValueError(f"Unknown archived charter {archive_id}")
     return {"archive_id": archive_id, "promotion_status": "domain_default", "promoted_at": now}
+
+
+def read_condition_doc(assets, ref):
+    try:
+        doc = assets.read_json(ref)
+    except (GxError, OSError, ValueError):
+        return {}
+    return doc if isinstance(doc, Mapping) else {}
+
+
+def declared_scope(target):
+    """Project the target author's explicit declarations; presence of a structure is insufficient."""
+    from .handoff_adapters import extract_chemistry_kind
+    constraints = target.get("design_constraints") if isinstance(target, Mapping) else None
+    if not isinstance(constraints, Mapping):
+        return {}
+    chemistry = extract_chemistry_kind(constraints.get("chemistry"))
+    return {key: value for key, value in (
+        ("chemistry", chemistry), ("fixed_receptor", constraints.get("fixed_receptor")),
+        ("applicable_scope", constraints.get("applicable_scope"))) if value is not None}
+
+
+def freeze_branch_versions(conn, run_id, graph, ops, adoptions, visible_refs, decision_ref):
+    """Version the adopted research materials in the existing immutable graph and node spec."""
+    fresh = {(a["branch_id"], a["artifact_role"]): a for a in adoptions}
+    touched = {op["spec"]["branch"] for op in ops if op["spec"]["op"] in {"open_branch", "add_node"}}
+    touched.update(scope for scope, _ in fresh)
+    if any(scope == "run" for scope, _ in fresh):
+        touched.update(graph["branches"])
+    for branch in touched.intersection(graph["branches"]):
+        spec = graph["branches"][branch]
+        pins = seat_routing.adopted_branch_versions(conn, run_id, branch)
+        for (scope, role), update in fresh.items():
+            if scope == branch or (scope == "run" and pins.get(role, {}).get("branch_id", "run") == "run"):
+                if scope == "run" and (branch, role) in fresh:
+                    continue
+                pins[role] = update
+        versions = {role: {"artifact_ref": p["artifact_ref"], "sha256": p["artifact_sha256"],
+                           "branch": p["branch_id"], "decision_ref": p.get("decision_ref", decision_ref)}
+                    for role, p in sorted(pins.items()) if role in seat_routing.RESEARCH_ROLES}
+        if versions:
+            spec["research_versions"] = versions
+    for op in ops:
+        spec = op["spec"]
+        if spec["op"] == "add_node" and (pins := graph["branches"][spec["branch"]].get("research_versions")):
+            visible = {k: p for k, p in pins.items() if p["artifact_ref"] in visible_refs}
+            if visible:
+                spec["research_versions"] = visible
+                graph["nodes"][spec["node"]]["research_versions"] = visible
+
+
+def declared_conditions(doc):
+    if doc.get("schema") == "gx.glycosidase_activity_assay/1":
+        return {name: {"required_value": doc[name], "role": "specified"}
+                for name in ("parent_id", "substrate_id", "temperature_c", "ph", "duration_minutes")
+                if name in doc}
+    fields = doc.get("conditions")
+    if not isinstance(fields, Mapping):
+        return {}
+    return {key: {k: value[k] for k in ("role", "required_value", "unit") if k in value}
+            for key, value in fields.items() if isinstance(value, Mapping) and "required_value" in value}
+
+
+def condition_slice(conn, branch_id, versions, entries, parameters, projections):
+    """Keep original versions for attribution. Only bound ports and parameters enter the slice."""
+    if not versions and not projections:
+        return None
+    versions = versions or {}
+    source = versions.get("research_conditions")
+    conditions = declared_conditions(read_condition_doc(ArtifactService(conn), source["artifact_ref"])) if source else {}
+    roles_by_ref = {}
+    for role, pin in versions.items():
+        roles_by_ref.setdefault(pin["artifact_ref"], []).append(role)
+
+    def bound_role(port, ref):
+        roles = roles_by_ref.get(ref, ())
+        if port in roles:
+            return port
+        return roles[0] if len(roles) == 1 else None
+
+    ports = {entry["role"]: {"source_role": bound_role(entry["role"], entry["artifact_ref"]), "sha256": entry["sha256"]}
+             for entry in entries if entry["artifact_ref"] in roles_by_ref}
+    subscribed = {name: {"required_value": c["required_value"], "bound_parameter": parameters[name]}
+                  for name, c in conditions.items() if name in parameters}
+    for port, view in projections.items():
+        role = bound_role(port, view["source_ref"])
+        ports[port] = {"source_role": role, "sha256": view["slice_sha256"], "adapter": view["adapter"]}
+        if role == "research_conditions":
+            for field in view["fields"]:
+                subscribed[field] = {"required_value": conditions.get(field, {}).get("required_value")}
+    return {"schema": "gx.research_condition_slice/1", "branch_id": branch_id, "versions": versions, "conditions": conditions,
+            "bound_ports": ports, "projected_inputs": projections, "subscribed": subscribed,
+            "slice_sha256": ids.sha256_of_obj({"ports": ports, "parameters": subscribed})}
+
+
+def condition_readings(subscription, *, model_inputs, observations):
+    """Model use and independent observations are separate, explicitly evidenced facts."""
+    readings = {}
+    for name, condition in subscription["conditions"].items():
+        actual = model_inputs.get(name)
+        observed = observations.get(name)
+        expected = condition["required_value"]
+        readings[name] = {**condition, "model_input": actual, "observed": observed,
+                          "model_scope": ("UNKNOWN" if actual is None else
+                                          "MATCH" if actual == expected else "MISMATCH"),
+                          "observation_scope": ("UNASSESSED" if observed is None else
+                                                "MATCH" if observed == expected else "MISMATCH")}
+    return readings
+
+
+def collect_condition_facts(subscription, prepared_outputs):
+    """Read condition attestations from outputs with a signed nature and original input pins.
+
+    The worker's conditioned_on list identifies features used in inference. A formal
+    observed output can independently record its measured_conditions. An analysis or
+    arbitrary input that happens to contain these keys cannot attest either fact.
+    """
+    from ..artifacts.tabular import parsed_content_type
+    actual, observed, evidence = {}, {}, []
+    if not subscription["conditions"]:
+        return {}, []
+    for output, prepared, _ in prepared_outputs:
+        nature = output.get("nature")
+        if nature not in ("model_prediction", "observed"):
+            continue
+        media = parsed_content_type(prepared.media_type).get_content_type()
+        if media != "application/json" and not media.endswith("+json"):
+            continue
+        try:
+            doc = json.loads(prepared.staged_path.read_bytes())
+        except (ValueError, OSError):
+            continue
+        if not isinstance(doc, dict):
+            continue
+        used = doc.get("conditioned_on")
+        if nature == "model_prediction" and isinstance(used, list):
+            values = {k: doc[k] for k in used if isinstance(k, str) and k in doc}
+            destination = actual
+        elif nature == "observed" and isinstance(doc.get("measured_conditions"), dict):
+            values = doc["measured_conditions"]
+            destination = observed
+        else:
+            continue
+        values = {k: v for k, v in values.items() if k in subscription["conditions"]}
+        if values:
+            for key, value in values.items():
+                if key in destination and destination[key] != value:
+                    destination[key] = None  # Different readings retain their individual scopes below.
+                else:
+                    destination[key] = value
+            evidence.append({"output": output["output_name"], "sha256": output["sha256"],
+                             "nature": nature, "values": values})
+    return condition_readings(subscription, model_inputs=actual, observations=observed), evidence
+
+
+def _changed_scope(conn, run_id, cursor, facts):
+    """Compare only the job's subscribed fields with immutable adoption events visible here."""
+    changed = {}
+    for role in facts.get("subscribed_roles", ()):
+        original = facts["versions"][role]
+        current = conn.execute("""SELECT payload_json FROM events WHERE run_id=?
+            AND kind='v6.governing_version.adopted' AND subject_id IN (?, 'run') AND event_id<=?
+            AND json_extract(payload_json, '$.artifact_role')=?
+            ORDER BY (subject_id=?) DESC, event_id DESC LIMIT 1""",
+            (run_id, facts["branch_id"], cursor, role, facts["branch_id"])).fetchone()
+        if not current:
+            continue
+        latest = json.loads(current[0])
+        if original["sha256"] == latest["artifact_sha256"]:
+            continue
+        if role == "research_conditions":
+            fields = latest.get("declared_conditions", {})
+            affected = sorted(k for k in facts["condition_dependencies"]
+                              if fields.get(k, {}).get("required_value") != facts["conditions"].get(k, {}).get("required_value")
+                              or fields.get(k, {}).get("unit") != facts["conditions"].get(k, {}).get("unit"))
+            if not affected:
+                continue
+        else:
+            affected = [role]
+        changed[role] = {"original_ref": original["artifact_ref"], "current_ref": latest["artifact_ref"],
+                         "affected": affected}
+    return changed
+
+
+def settlement_view(conn, run_id, through_cursor, *, job_ids):
+    """Recover the exact settlement references visible at the specified event (visible jobs only)."""
+    if not job_ids:
+        return []
+    rows = conn.execute("""SELECT subject_id, event_id, json_extract(payload_json, '$.scientific_settlement')
+        FROM events WHERE run_id=? AND kind='job.transition' AND event_id<=?
+          AND subject_id IN (SELECT value FROM json_each(?))
+          AND json_type(payload_json, '$.scientific_settlement')='object' ORDER BY event_id""",
+        (run_id, through_cursor, ids.canonical_json(list(job_ids))))
+    from . import v621_policy
+    from .v62_sources import EvidenceQuery
+    query = EvidenceQuery(conn, run_id, through_cursor, v621_policy.pinned(conn, run_id), "LEAD")
+    results = []
+    for job, cursor, item in rows:
+        facts = dict(json.loads(item), job_id=job, settlement_event_id=cursor)
+        # The sealed claim remains reproducible at its original scope. Eligibility for
+        # the current projection follows the actual input instances at *this* cursor.
+        facts["dependency_status"] = {}
+        for ref in facts.get("dependency_refs", ()):
+            outcome = query.source(ref)
+            facts["dependency_status"][ref] = {"status": outcome.status, "reason_code": outcome.reason_code}
+        unavailable = {ref: assessment for ref, assessment in facts["dependency_status"].items()
+                       if assessment["status"] != "ELIGIBLE"}
+        changed = _changed_scope(conn, run_id, through_cursor, facts)
+        if unavailable or changed or facts.get("evaluation_error"):
+            facts["current_evidence"] = {"status": "UNASSESSED", "unavailable_dependencies": unavailable,
+                                         "revised_scope": changed}
+        results.append(facts)
+    return results

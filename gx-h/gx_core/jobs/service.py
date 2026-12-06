@@ -1942,6 +1942,8 @@ class JobService:
         staged_bindings: dict[str, dict[str, Any]] = {}
         prepared_logs: list[tuple[str, Any]] = []
         prepared_recovery = None
+        science = {}
+        subscription = (admission or {}).get("research_condition_slice")
         prepared_sci_receipt = None
         sci_receipt_doc: dict[str, Any] | None = None
         try:
@@ -1988,6 +1990,16 @@ class JobService:
                 from ..p0.v62_outputs import bind_published
                 bound_outputs = [entry for entry, _, _ in prepared_outputs]
                 bind_published(admission, bound_outputs)
+                if subscription:
+                    from ..p0.design_charter import collect_condition_facts
+                    readings, attestations = collect_condition_facts(subscription, prepared_outputs)
+                    condition_keys = sorted(set(subscription["subscribed"]).union(*(a["values"] for a in attestations)))
+                    roles = {port["source_role"] for port in subscription["bound_ports"].values() if port["source_role"]}
+                    if condition_keys:
+                        roles.add("research_conditions")
+                    science.update(branch_id=subscription["branch_id"], slice_sha256=subscription["slice_sha256"],
+                                   versions=subscription["versions"], subscribed_roles=sorted(roles),
+                                   condition_dependencies=condition_keys, conditions=readings, condition_evidence=attestations)
                 # Three-layer scientific verification receipt (outside write lock; fast-path skips
                 # non-scientific literature/text/attachment jobs with 0 coordinate/schema reads!)
                 if row["run_id"] and (staged_files_map or staged_docs_map):
@@ -1996,21 +2008,30 @@ class JobService:
                     if sci_verification.should_run_scientific_verification(
                         cap_ver, admission, raw_outputs, documents_out, manifest_doc=bundle["manifest"]
                     ):
-                        candidate_receipt = sci_verification.verify_staged_job_outputs(
-                            conn=self.conn,
-                            run_id=row["run_id"],
-                            job_id=job_id,
-                            capability=cap_ver,
-                            admission=admission,
-                            staged_files=staged_files_map,
-                            staged_docs=staged_docs_map,
-                            bound_outputs=staged_bindings,
-                        )
+                        try:
+                            candidate_receipt = sci_verification.verify_staged_job_outputs(
+                                conn=self.conn,
+                                run_id=row["run_id"],
+                                job_id=job_id,
+                                capability=cap_ver,
+                                admission=admission,
+                                staged_files=staged_files_map,
+                                staged_docs=staged_docs_map,
+                                bound_outputs=staged_bindings,
+                            )
+                        except Exception as exc:
+                            # A scientific evaluator can fail after the tool has succeeded.
+                            # Retain the defect with its artifacts and continue job settlement.
+                            candidate_receipt = {"overall_scientific_verdict": "UNASSESSED",
+                                "operator_version": sci_verification.sm.OPERATOR_VERSION,
+                                "schema_validation": {"valid": None, "checked_count": 0},
+                                "evaluation_error": {"type": type(exc).__name__, "message": str(exc)}}
                         l2 = candidate_receipt.get("layer2_model_actual_read") or {}
                         l3 = candidate_receipt.get("layer3_coordinate_recomputation") or {}
                         sv = candidate_receipt.get("schema_validation") or {}
                         is_scientific = bool(
-                            l3.get("structure_count")
+                            candidate_receipt.get("evaluation_error")
+                            or l3.get("structure_count")
                             or sv.get("checked_count")
                             or candidate_receipt.get("consumption_eligibility")
                             or l2.get("boltz_preflight")
@@ -2149,6 +2170,9 @@ class JobService:
                 }
                 if sci_receipt_meta is not None:
                     record["sci_verification_receipt"] = sci_receipt_meta
+                    science["receipt"] = sci_receipt_meta
+                    if error := sci_receipt_doc.get("evaluation_error"):
+                        science["evaluation_error"] = error
                 if prepared_recovery is not None:
                     receipt = self.artifacts.install_prepared(prepared_recovery)
                     record["kept"] = {"staging_ref": row["staging_ref"], "recovery_manifest_ref": receipt.artifact_ref}
@@ -2166,7 +2190,12 @@ class JobService:
                 record["charge"] = ("nothing: the tool never started, so the hold is returned" if never_started
                                     else "what the runner measured")
                 now = clock.now_iso()
-                self._end(
+                if science:
+                    science["dependency_refs"] = sorted({entry["artifact_ref"] for entry in (admission or {}).get("inputs", ())}
+                        | {science["versions"][role]["artifact_ref"] for role in science.get("subscribed_roles", ())})
+                    for attestation in science.get("condition_evidence", ()):
+                        attestation["artifact_ref"] = published_by_name[attestation["output"]]["artifact_ref"]
+                terminal_event = self._end(
                     txn, current, to_state,
                     reason=(failure or {}).get("summary") or f"runner result: {result}",
                     extra_updates={"exit_code": exit_code, "outcome_json": record,
@@ -2174,16 +2203,11 @@ class JobService:
                                    "side_effect_status": self._side_effect(outcome), **identity},
                     payload={"result": result, "failure_class": (failure or {}).get("failure_class"),
                              "outputs": [item["artifact_ref"] for item in published],
-                             "measured": measured},
+                             "measured": measured, **({"scientific_settlement": science} if science else {})},
                 )
                 if sci_art is not None and sci_receipt_doc is not None and row["run_id"]:
                     from ..p0 import consumption_gate
                     cap_ver = str(intent.get("capability_version") or f"{row['capability_id']}@{row['capability_version']}")
-                    ev_row = txn.execute(
-                        "SELECT MAX(event_id) FROM events WHERE run_id=? AND subject_id=? AND kind='job.transition'",
-                        (row["run_id"], job_id),
-                    ).fetchone()
-                    settle_ev_id = int(ev_row[0]) if ev_row and ev_row[0] is not None else None
                     consumption_gate.record_receipt_and_eligibility(
                         txn,
                         run_id=row["run_id"],
@@ -2193,7 +2217,7 @@ class JobService:
                         receipt_sha256=sci_art.sha256,
                         receipt_doc=sci_receipt_doc,
                         published_by_name=published_by_name,
-                        settlement_event_id=settle_ev_id,
+                        settlement_event_id=terminal_event,
                     )
                 if row["reservation_ref"]:
                     try:

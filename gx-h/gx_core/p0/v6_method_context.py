@@ -33,6 +33,7 @@ class MethodContext:
         self._refs = set(refs)
         self._visible_refs = visible_refs
         self.matched_refs = set()
+        self.condition_inputs = {}
         self._assets = ArtifactService(conn)
 
     def describe(self, ref):
@@ -68,6 +69,31 @@ class MethodContext:
 
     def read_json(self, ref):
         return json.loads(self.read_bytes(ref))
+
+    def condition_input(self, ref, fields):
+        """Bind a consumer-declared set of fields from a versioned condition document."""
+        from .design_charter import declared_conditions
+        fields = (fields,) if isinstance(fields, str) else tuple(fields)
+        source = self.describe(ref)
+        doc = self.read_json(ref)
+        if not isinstance(doc, dict) or doc.get("schema") != "gx.research_conditions/1":
+            raise ValueError("Expected gx.research_conditions/1 for a field subscription")
+        available = declared_conditions(doc)
+        selected = {k: available[k] for k in sorted(set(fields)) if k in available}
+        if not self._writable:
+            return ref  # Preview the assigned port without publishing.
+        body = {"schema": doc["schema"], "conditions": selected}
+        adapter = "gx.research_conditions/1"
+        receipt = {"source_ref": ref, "source_sha256": source["sha256"], "adapter": adapter,
+                   "fields": sorted(set(fields)), "slice_sha256": ids.sha256_of_obj(body)}
+        view = self._assets.publish_bytes(namespace=f"{self._run}/research_conditions/{ref}",
+            rel_path=ids.sha256_of_obj(receipt) + ".json", run_id=self._run,
+            kind="research_condition_input", media_type="application/json", data=ids.canonical_json(body),
+            evidence_origin={"kind": "DERIVED_SAME_SOURCE", "parents": [ref]}, provenance=receipt)
+        self._refs.add(view.artifact_ref)
+        self.condition_inputs[view.artifact_ref] = {**receipt, "artifact_ref": view.artifact_ref,
+                                                     "sha256": view.sha256}
+        return view.artifact_ref
 
     def job_output(self, ref, capability, output_name):
         row = self.describe(ref)

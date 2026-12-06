@@ -231,9 +231,9 @@ def _prepare_governing_adoptions(conn, *, run_id, task, module, decision, aliase
             )
         role = item.get("role")
         artifact_ref = item.get("artifact_ref")
-        if role not in ("target_spec", "evaluation_criteria"):
+        if role not in seat_routing.RESEARCH_ROLES:
             raise SchemaInvalid(
-                f"Unsupported governing adoption role {role!r}; expected 'target_spec' or 'evaluation_criteria'",
+                f"Unsupported governing adoption role {role!r}; expected one of {seat_routing.RESEARCH_ROLES}",
                 details={"field": f"adopt_governing_versions[{idx}].role", "role": role},
             )
         if not isinstance(artifact_ref, str) or not artifact_ref.strip():
@@ -353,7 +353,7 @@ def _prepare_governing_adoptions(conn, *, run_id, task, module, decision, aliase
                 if not isinstance(ref, str) or not ref.startswith("gxa_"):
                     continue
                 role = seat_routing.classify_governing_artifact_role(conn, run_id, ref, assets=assets)
-                if role not in ("target_spec", "evaluation_criteria"):
+                if role not in seat_routing.RESEARCH_ROLES:
                     continue
                 art_row = conn.execute(
                     "SELECT sha256 FROM artifacts WHERE artifact_ref=? AND (run_id=? OR run_id IS NULL)",
@@ -384,6 +384,13 @@ def _prepare_governing_adoptions(conn, *, run_id, task, module, decision, aliase
                 "adoption_mode": "auto_first_use",
             }
 
+    from . import design_charter
+    declarations = {"target_spec": ("declared_scope", design_charter.declared_scope),
+                    "research_conditions": ("declared_conditions", design_charter.declared_conditions)}
+    for adoption in seen_by_key.values():
+        if definition := declarations.get(adoption["artifact_role"]):
+            name, project = definition
+            adoption[name] = project(design_charter.read_condition_doc(assets, adoption["artifact_ref"]))
     return tuple(seen_by_key.values())
 
 
@@ -735,6 +742,7 @@ def prepare(conn, *, run_id, task_id, lease_id, thread_id, turn_id, call_id, dec
     governing_adoptions = _prepare_governing_adoptions(
         conn, run_id=run_id, task=task, module=module, decision=decision, aliases=aliases, ops=ops
     )
+    from . import design_charter
     env_notices = _probe_node_environments(
         conn, run_id, ops, pending_bindings=pending_bindings, visible_refs=refs
     )
@@ -751,6 +759,8 @@ def prepare(conn, *, run_id, task_id, lease_id, thread_id, turn_id, call_id, dec
                                                              lease_id=lease_id, base=base))
     result = base
     if decision["mode"] == "amend":
+        design_charter.freeze_branch_versions(conn, run_id, graph, ops, governing_adoptions, refs,
+                                              manifest.entries[0]["artifact_ref"])
         version = base["version"] + 1 if base else 1
         graph.update(run_id=run_id, version=version, parent=base, decision_ref=manifest.entries[0]["artifact_ref"])
         result = dict(version=version, sha256=ids.sha256_of_obj(graph))

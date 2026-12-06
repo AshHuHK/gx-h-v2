@@ -1085,7 +1085,11 @@ def _brief(conn, run, goal, head, events, cursor, prior):
         "evidence_refs": list(dict.fromkeys(refs)),
         "budget": budget,
     }
-    from . import capability_views
+    from . import capability_views, design_charter
+    settlements = design_charter.settlement_view(conn, rid, cursor, job_ids=[
+        node["job_id"] for node in nodes if node["job_id"] and node["branch_id"] not in module_branches])
+    if settlements:
+        brief["scientific_settlements"] = settlements
     if harness_policy.enabled(data["inputs"]):
         brief["harness_policy"] = data["inputs"]["harness_policy"]
         from . import research_joins

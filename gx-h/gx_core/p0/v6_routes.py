@@ -9,7 +9,7 @@ import json
 from ..domain import ids
 from ..errors import SchemaInvalid, ScopeDenied, StaleRevision
 from ..persistence import store
-from . import capability_wait
+from . import capability_wait, seat_routing
 
 OPERATIONS = {"open_intent", "bind_intent", "resolve_intent", "converge_intent", "reopen_intent", "wait_capability"}
 TEXT = {"type": "string", "minLength": 1}
@@ -18,7 +18,7 @@ REVISION = {"type": "integer", "minimum": 1}
 ADOPT_GOVERNING_SCHEMA = {
     "type": "array",
     "description": (
-        "Explicitly adopt or switch the active governing TargetSpec or EvaluationCriteria version for a branch "
+        "Explicitly adopt or switch the active governing target, evaluation criteria or research conditions version for a branch "
         "(or 'run'). Ordinary evidence_refs citations for comparison or discussion never change active governing versions."
     ),
     "items": {
@@ -26,7 +26,7 @@ ADOPT_GOVERNING_SCHEMA = {
         "additionalProperties": False,
         "required": ["role", "artifact_ref"],
         "properties": {
-            "role": {"type": "string", "enum": ["target_spec", "evaluation_criteria"]},
+            "role": {"type": "string", "enum": list(seat_routing.RESEARCH_ROLES)},
             "artifact_ref": {"type": "string", "minLength": 1},
             "branch": {"type": "string", "minLength": 1},
         },

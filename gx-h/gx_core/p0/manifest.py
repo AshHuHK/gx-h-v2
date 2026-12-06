@@ -461,6 +461,14 @@ def _verify_branch_adopted_versions(
 
     branch_id = seat_routing.normalize_branch_id(_resolve_job_branch(conn, run_id, owner, binding))
     adopted = seat_routing.adopted_branch_versions(conn, run_id, branch_id)
+    if owner.get("kind") == "graph_node" and binding.get("research_condition_slice"):
+        # A commissioned node keeps its governing versions even if its Job reaches
+        # admission after a later branch amendment.
+        pins = binding["research_condition_slice"]["versions"]
+        adopted = {**{role: pin for role, pin in adopted.items() if role not in seat_routing.RESEARCH_ROLES},
+                   **{role: {"artifact_ref": pin["artifact_ref"], "artifact_sha256": pin["sha256"],
+                             "decision_ref": pin["decision_ref"], "branch_id": pin["branch"]}
+                      for role, pin in pins.items()}}
     assets = ArtifactService(conn)
     required_roles = _parse_required_governed_roles(required_governed_roles)
     required_roles_set = set(required_roles) if required_roles is not None else set()
@@ -482,7 +490,7 @@ def _verify_branch_adopted_versions(
             input_role=entry.get("role"),
             assets=assets,
         )
-        if gov_role is None:
+        if gov_role is None or gov_role == "research_conditions":
             continue
         if gov_role == "candidate_cohort":
             cohort_entries.append(entry)
@@ -833,6 +841,8 @@ def admit(conn, job_id, *, launch, bundle, inputs, resources, prepared):
         "runtime": prepared["runtime"], "evaluator": _evaluation(conn, binding),
         "reproducibility": levels,
     }
+    if "research_condition_slice" in binding and owner["kind"] == "graph_node":
+        doc["research_condition_slice"] = binding["research_condition_slice"]
     if any(item.get("nature") for item in method["outputs"]):
         from .v62_outputs import freeze_declarations
         doc.update(schema="gx.execution-manifest.admission/2",

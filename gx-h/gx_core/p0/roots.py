@@ -579,7 +579,11 @@ class Roots:
                 gc = t_input.get("guidance_continuation") if isinstance(t_input, dict) else None
                 mc = t_input.get("module_continuation") if isinstance(t_input, dict) else None
                 lc = t_input.get("lead_continuation") if isinstance(t_input, dict) else None
-                if delivered["event_id"].startswith("transport:"):
+                if (gc or mc or lc) and delivered["event_id"].startswith("resume:"):
+                    if not self._sent_after_claim(row, delivered["event_id"]):
+                        return
+                    expected = delivered["event_id"]
+                elif delivered["event_id"].startswith("transport:"):
                     if isinstance(gc, dict) and not self._sent_after_claim(row, delivered["event_id"]):
                         return
                     expected = delivered["event_id"]
@@ -2349,36 +2353,22 @@ class Roots:
         restored = self._restore_transport_turn(row)
         if restored:
             return restored
-        gc = self._task_guidance_continuation(row, include_resumed=True)
-        if gc is not None:
+        event_id = None
+        if gc := self._task_guidance_continuation(row, include_resumed=True):
             event_id = self._guidance_delivery_id(row, gc["guidance_id"])
-            receipt = self.deliver(tid, row["brief"], event_id=event_id)
-            return {**self._binding(tid), "turn_id": receipt["turn_id"]}
-        mc = self._task_module_continuation(row)
-        if mc is not None:
+        elif self._task_module_continuation(row):
             event_id = f"module_turn:{row['task_id']}:a{row['attempt']}"
-            existing_turn = self.conn.execute(
-                "SELECT turn_id FROM p0_root_deliveries WHERE thread_id=? AND event_id=? "
-                "AND method='turn/start' AND state='acknowledged' ORDER BY rowid DESC LIMIT 1",
-                (tid, event_id),
-            ).fetchone()
-            if existing_turn and existing_turn["turn_id"]:
-                return {**self._binding(tid), "turn_id": existing_turn["turn_id"]}
-            receipt = self.deliver(tid, row["brief"], event_id=event_id)
-            return {**self._binding(tid), "turn_id": receipt["turn_id"]}
-        lc = self._task_lead_continuation(row)
-        if lc is not None:
+        elif self._task_lead_continuation(row):
             event_id = f"lead_turn:{row['task_id']}:a{row['attempt']}"
-            existing_turn = self.conn.execute(
-                "SELECT turn_id FROM p0_root_deliveries WHERE thread_id=? AND event_id=? "
-                "AND method='turn/start' AND state='acknowledged' ORDER BY rowid DESC LIMIT 1",
-                (tid, event_id),
-            ).fetchone()
-            if existing_turn and existing_turn["turn_id"]:
-                return {**self._binding(tid), "turn_id": existing_turn["turn_id"]}
-            receipt = self.deliver(tid, row["brief"], event_id=event_id)
-            return {**self._binding(tid), "turn_id": receipt["turn_id"]}
-        event_id = "start:"+row["root_key"]
+        # A reused thread may still contain the preceding task's turns. Start the
+        # current brief first, then use the same retry path as the original worker.
+        if event_id:
+            first = self.delivery._get(event_id)
+            if not first or (first["thread_id"], first["state"], first["method"]) != (tid, "acknowledged", "turn/start"):
+                receipt = self.deliver(tid, row["brief"], event_id=event_id)
+                return {**self._binding(tid), "turn_id":receipt["turn_id"]}
+        else:
+            event_id = "start:"+row["root_key"]
         prior, retry = waits.worker_turn(self.conn, row["root_key"])
         if prior and not retry:
             # An acknowledged continuation can predate its first usage notification.

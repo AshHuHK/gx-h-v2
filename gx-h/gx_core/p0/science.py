@@ -3,7 +3,7 @@ import inspect
 import math
 import subprocess
 
-from ..artifacts import ArtifactService, document_origin
+from ..artifacts import ArtifactService
 from ..domain import clock, ids
 from ..errors import GxError, SchemaInvalid
 from ..persistence import store
@@ -65,8 +65,7 @@ def _score_artifact(conn, run, source, attempt, spec):
             "the pinned builtin score implementation is unavailable")
     result = {**score(service.read_json(source)["observations"], threshold), "input_ref": source,
               "input_sha256": service.describe(source)["sha256"], "attempt_id": attempt}
-    result["artifact_ref"] = _publish(conn, run, "evaluations", "score_evaluation", result,
-                                      evidence_origin=document_origin([source], activity_id=attempt))
+    result["artifact_ref"] = _publish(conn, run, "evaluations", "score_evaluation", result)
     return result
 
 
@@ -111,8 +110,7 @@ def freeze_spec(conn, run_id, value):
                 "the cutoff must allow finite controls on both sides")
         cases = []
         for name, point, expected in examples:
-            ref = _publish(conn, run_id, "controls", "score_control", {"observations": [{"score": point}]},
-                           evidence_origin=document_origin([], activity_id=_id("case", run_id, digest, name)))
+            ref = _publish(conn, run_id, "controls", "score_control", {"observations": [{"score": point}]})
             case_id = _id("case", run_id, digest, name)
             result = _score_artifact(conn, run_id, ref, case_id, spec)
             require(bool(result["count_at_or_above"]) == expected, f"failed {name} evaluation control")

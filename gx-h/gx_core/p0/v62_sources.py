@@ -276,7 +276,10 @@ def workflow_document_origin(conn, run_id, namespace, kind, content):
     if not namespace.startswith(prefix):
         return None
     folder = namespace[len(prefix):]
-    if folder != "reassessments" and not (folder.startswith("r") and folder[1:].isdecimal()):
+    score_folder = {"score_control": "controls", "score_evaluation": "evaluations"}.get(kind)
+    if score_folder and folder != score_folder:
+        return None
+    if not score_folder and folder != "reassessments" and not (folder.startswith("r") and folder[1:].isdecimal()):
         return None
     run = conn.execute("SELECT workflow_id,workflow_version FROM runs WHERE run_id=?", (run_id,)).fetchone()
     if not run or run[0] != "science_grid":
@@ -288,6 +291,19 @@ def workflow_document_origin(conn, run_id, namespace, kind, content):
     if not isinstance(doc, dict):
         return None
     activity = "workflow:" + ids.sha256_of_obj([run_id, *run, folder, kind, doc])
+    if kind == "score_control":
+        points = doc.get("observations")
+        if (isinstance(points, list) and len(points) == 1 and isinstance(points[0], dict)
+                and type(points[0].get("score")) in (int, float)):
+            return {**document_origin([], activity_id=activity), "source_role": "synthetic_control"}
+        return None
+    if kind == "score_evaluation":
+        parent, digest, attempt = (doc.get(k) for k in ("input_ref", "input_sha256", "attempt_id"))
+        if (all(isinstance(v, str) and v for v in (parent, digest, attempt))
+                and conn.execute("SELECT 1 FROM artifacts WHERE run_id=? AND artifact_ref=? AND sha256=? AND published=1",
+                                 (run_id, parent, digest)).fetchone()):
+            return {**document_origin([parent], activity_id=attempt), "source_role": "derived_evaluation"}
+        return None
     if kind == "research_proposal":
         paths = doc.get("paths")
         if not isinstance(paths, list) or not paths or not all(isinstance(p, dict) and p.get("input_ref") for p in paths):

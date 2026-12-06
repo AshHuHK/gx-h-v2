@@ -141,7 +141,8 @@ def _aliases(operations, request_key):
     return aliases
 
 
-def compile_graph(conn, request, previous, visible_refs, capabilities, *, module=None, module_jobs=None, pending_bindings=None):
+def compile_graph(conn, request, previous, visible_refs, capabilities, *, module=None, module_jobs=None,
+                  pending_bindings=None, watch_citations=()):
     from . import v6_jobs
 
     scope, run_id = request["scope"], request["run_id"]
@@ -310,6 +311,8 @@ def compile_graph(conn, request, previous, visible_refs, capabilities, *, module
         if module is not None:
             subjects.add(module["module_instance_id"])
             subjects.add(module["scope"])
+    # A receipt in this turn can be watched without granting it as a node input.
+    subjects.update(watch_citations)
     for index, watch in enumerate(watches):
         subject = watch["subject_ref"]
         if (watch["event"] == "job_settled" and subject not in subjects and subject in capabilities

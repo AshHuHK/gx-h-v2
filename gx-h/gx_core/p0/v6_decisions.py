@@ -163,16 +163,11 @@ def _visible(conn, task, lease_id, thread_id, turn_id, decision):
     cited = set(decision["evidence_refs"]) | claim_refs | adopt_refs
     staged = set(v6_claims.staged_refs(conn, rid, tid, lease_id, context, cited))
     denied = cited - refs - staged
-    scoped_citations = set()
     if denied:
         from . import v62_sources
         # Evidence-tool records and exact method cards are citeable only as decision references.
         missing_citations = denied.intersection(set(decision["evidence_refs"]) | adopt_refs)
-        scoped_citations = (
-            v62_sources.decision_citations(conn, task, lease_id, thread_id, turn_id, missing_citations)
-            if missing_citations
-            else set()
-        )
+        scoped_citations = v62_sources.decision_citations(conn, task, lease_id, thread_id, turn_id, missing_citations)
         denied_citations = missing_citations - scoped_citations
         for index, ref in enumerate(decision["evidence_refs"]):
             if ref in denied_citations:
@@ -190,16 +185,6 @@ def _visible(conn, task, lease_id, thread_id, turn_id, decision):
                     raise ScopeDenied("The decision cites evidence outside its frozen context and scoped tool receipts. "
                                       "Use a visible claim revision or a claim staged by this task.",
                                       details={"field": f"ops[{op_index}].claim_refs[{index}]"})
-    if scoped_citations:
-        refs.update(scoped_citations)
-    watch_refs = {
-        w.get("subject_ref")
-        for w in decision.get("reconsider_when", ())
-        if isinstance(w, dict) and isinstance(w.get("subject_ref"), str)
-    } - refs
-    if watch_refs:
-        from . import v62_sources
-        refs.update(v62_sources.decision_citations(conn, task, lease_id, thread_id, turn_id, watch_refs))
     for ref in claim_refs - staged:
         if not v6_claims.read_revision(conn, rid, ref):
             raise SchemaInvalid("A close_run claim reference must identify an adopted or staged claim")
@@ -708,6 +693,10 @@ def prepare(conn, *, run_id, task_id, lease_id, thread_id, turn_id, call_id, dec
             allowed = set(allowed) | set(pending_bindings)
     cap_pins = _capability_pins(conn, caps)
     module_jobs = [] if module is not None else None
+    from . import v62_sources
+    watch_refs = {w["subject_ref"] for w in decision.get("reconsider_when", ())
+                  if w["subject_ref"].startswith("gxa_")} - refs
+    watch_citations = v62_sources.decision_citations(conn, task, lease_id, thread_id, turn_id, watch_refs)
     try:
         graph, ops, aliases, watches = v6_graph.compile_graph(
             conn,
@@ -718,6 +707,7 @@ def prepare(conn, *, run_id, task_id, lease_id, thread_id, turn_id, call_id, dec
             module=module,
             module_jobs=module_jobs,
             pending_bindings=pending_bindings,
+            watch_citations=watch_citations,
         )
     except SchemaInvalid as exc:
         if scope_info is not None:

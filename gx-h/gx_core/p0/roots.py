@@ -214,17 +214,21 @@ class Roots:
             f"SELECT {select_cols} FROM p0_roots WHERE thread_id=? AND (run_id=? OR ?)",
             (thread_id, self.run_id, across_runs),
         ).fetchone()
+        if row is None:
+            child_cols = "r.pool_id,r.provider" if has_cols else "NULL AS pool_id,r.provider"
+            row = self.conn.execute(
+                f"SELECT {child_cols} FROM p0_native_child_meters m "
+                "JOIN p0_roots r ON r.run_id=m.run_id AND r.thread_id=m.root_id "
+                "WHERE (m.run_id=? OR ?) AND m.child_id=?",
+                (self.run_id, across_runs, thread_id),
+            ).fetchone()
         if row:
-            return row["pool_id"] or (self.pool_for_provider(row["provider"]) if row["provider"] else None)
-        child_cols = "r.pool_id,r.provider" if has_cols else "NULL AS pool_id,r.provider"
-        child = self.conn.execute(
-            f"SELECT {child_cols} FROM p0_native_child_meters m "
-            "JOIN p0_roots r ON r.run_id=m.run_id AND r.thread_id=m.root_id "
-            "WHERE (m.run_id=? OR ?) AND m.child_id=?",
-            (self.run_id, across_runs, thread_id),
-        ).fetchone()
-        if child:
-            return child["pool_id"] or (self.pool_for_provider(child["provider"]) if child["provider"] else None)
+            if across_runs:
+                # This lookup allocates a SQLite key for a newly observed physical thread.
+                return row["pool_id"] or (self.pool_for_provider(row["provider"]) if row["provider"] else None)
+            from . import evidence_delivery
+            pool = evidence_delivery.receipt_pool(self.conn, self.run_id, thread_id, row["pool_id"])
+            return pool if pool != "UNKNOWN" else None
         pending = self._pending_child_reads.get(thread_id)
         if isinstance(pending, tuple) and len(pending) == 2 and pending[1]:
             return pending[1]
@@ -2806,7 +2810,8 @@ class Roots:
         with store.transaction(self.conn, transaction_owner="NativeRoot", operation="produce_read", run_id=self.run_id):
             thread = p["threadId"]
             binding = self._binding(thread) or self._binding(self._child_meter(thread)["parent_id"])
-            evidence_delivery.read_produced(self.conn, binding, p, answer, pool_id or self._pool_for_row(binding))
+            pid = evidence_delivery.receipt_pool(self.conn, self.run_id, thread, pool_id or binding.get("pool_id"))
+            evidence_delivery.read_produced(self.conn, binding, p, answer, pid)
             return answer
 
     def _perform_call(self, p, *, pool_id=None):

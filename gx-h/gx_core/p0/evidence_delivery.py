@@ -17,6 +17,7 @@ from ..artifacts.service import artifact_text_encoding, parsed_content_type
 from ..domain import clock, ids
 from ..errors import GxError
 from ..persistence import store
+from . import pool_threads, pools, seat_routing
 
 PRODUCED = "gx.evidence.tool_result_produced"
 EVENT = "gx.evidence.delivered"
@@ -45,6 +46,39 @@ def read_advisory(conn, run_id, recipient, artifact_ref):
                     "as_of_seq": use.as_of_seq}
 
 
+def receipt_pool(conn, run, thread, explicit=None):
+    """Resolve the receiving transport from persisted evidence, never from today's default client."""
+    if explicit:
+        return explicit
+    raw = pool_threads.native_id(thread)
+    names = (thread,) if raw != thread else (raw, f"{pools.OAUTH_POOL}:{raw}", f"{pools.KIMI_POOL}:{raw}")
+    placeholders = ",".join("?" for _ in names)
+    has_pool = seat_routing.roots_has_pool_columns(conn)
+    column = "r.pool_id" if has_pool else "NULL"
+    rows = conn.execute(f"""SELECT {column},r.provider FROM p0_roots r WHERE r.run_id=?
+        AND (r.thread_id IN ({placeholders}) OR r.thread_id IN (
+            SELECT root_id FROM p0_native_child_meters WHERE run_id=? AND child_id IN ({placeholders})))""",
+                        (run, *names, run, *names))
+    matched = {pid or (pools.pool_for_provider(provider) if provider else None) for pid, provider in rows}
+    if matched - {None}:
+        return next(iter(matched)) if len(matched) == 1 else "UNKNOWN"
+    # An unmatched historical thread is attributable only if the frozen pre-pool
+    # policy specified one process home for every role and observed seats agree.
+    policy = conn.execute("""SELECT json_extract(agent_policy_json,'$.p0_role_profiles')
+        FROM runs WHERE run_id=? AND json_type(agent_policy_json,'$.p0_provider_pools') IS NULL
+            AND json_type(agent_policy_json,'$.p0_seat_rules') IS NULL""", (run,)).fetchone()
+    if policy and policy[0]:
+        routes = json.loads(policy[0]).values()
+        homes = {pools.pool_for_provider(r["provider"]) if r.get("provider") else None for r in routes}
+        homes.update(pid or pools.pool_for_provider(provider) for pid, provider in conn.execute(
+            f"SELECT DISTINCT {column},r.provider FROM p0_roots r WHERE r.run_id=?", (run,)) if pid or provider)
+        if seat_routing._has_table(conn, "p0_scope_seats"):
+            homes.update(r[0] for r in conn.execute("SELECT DISTINCT pool_id FROM p0_scope_seats WHERE run_id=?", (run,)))
+        if len(homes) == 1 and None not in homes:
+            return homes.pop()
+    return "UNKNOWN"
+
+
 def _record(conn, run, ref, sha, reader, recipient, task_id, turn, call, kind, parser, locator,
             *, via=None, text=None, stage="PARENT_RECEIVED", native_receipt=None, pool_id=None,
             root_thread_id=None, delivery_identity=None):
@@ -61,13 +95,7 @@ def _record(conn, run, ref, sha, reader, recipient, task_id, turn, call, kind, p
                 task_id=task_id, reader_id=reader, reader_seat=reader_seat, recipient_id=recipient,
                 recipient_seat=seat, turn_id=turn, call_id=call, artifact_ref=ref,
                 sha256=sha, delivery_kind=kind, parser_version=parser, range_spec=locator)
-    if not pool_id:
-        route = conn.execute("SELECT pool_id,provider FROM p0_roots WHERE run_id=? AND task_id=? ORDER BY attempt DESC LIMIT 1",
-                             (run, task_id)).fetchone()
-        from .pools import pool_for_provider
-        pool_id = (route[0] or pool_for_provider(route[1])) if route else None
-    if pool_id:
-        fact["pool_id"] = pool_id
+    fact["pool_id"] = receipt_pool(conn, run, recipient, pool_id)
     if native_receipt:
         fact["native_receipt"] = native_receipt
     if via:
@@ -75,7 +103,8 @@ def _record(conn, run, ref, sha, reader, recipient, task_id, turn, call, kind, p
     if kind == "SUMMARY":
         fact["text"] = text
     # Recovery and repeated host notifications carry the same delivery identity.
-    key = ids.sha256_of_obj(delivery_identity if delivery_identity is not None else fact)
+    key = ids.sha256_of_obj([delivery_identity, ref, sha, fact["pool_id"], recipient, kind]
+                            if delivery_identity is not None else fact)
     if text is not None:
         fact["text"] = text
     exists = conn.execute("""SELECT 1 FROM events WHERE subject_kind=? AND subject_id=? AND run_id=?
@@ -303,8 +332,11 @@ def receipt_metadata(conn, scope_id, as_of_seq, recipient_seat, artifact_ref, *,
         facts.extend(fact for fact in _archived_reads(conn, scope_id, as_of_seq, recipient_seat, artifact_ref)
                      if (fact["recipient_id"], fact["turn_id"], fact["call_id"]) not in known)
         facts.sort(key=lambda fact: fact["event_seq"])
+    for fact in facts:
+        if not fact.get("pool_id"):
+            fact["pool_id"] = receipt_pool(conn, scope_id, fact["recipient_id"])
     return [fact for fact in facts if (not kinds or fact["delivery_kind"] in kinds)
-            and (pool_id is None or fact.get("pool_id", pool_id) == pool_id)]
+            and (pool_id is None or fact["pool_id"] == pool_id)]
 
 
 def process_reference_receipts(conn, run, goal_version, cited_refs):
@@ -778,8 +810,7 @@ def _record_block(conn, root, turn, message_id, reader, text, refs, *, module_re
     for ref, sha in summaries.items():
         # ACK, replay and a later full read deliver the same signed finding's source
         # attribution to this recipient. Preserve the first observed arrival.
-        identity = ([module_report, ref, sha, root.get("pool_id"), recipient, "SUMMARY"]
-                    if module_scope and ref != module_report else None)
+        identity = module_report if module_scope and ref != module_report else None
         _record(conn, run, ref, sha, source_readers.get(ref, reader), recipient, root["task_id"], turn, message_id, "SUMMARY",
                 MESSAGE_VIEW, {"unit": "document"}, text=text, via=module_report, stage=stage,
                 native_receipt=root.get("native_receipt"), pool_id=root.get("pool_id"), root_thread_id=recipient,
@@ -883,8 +914,9 @@ def _native_child(conn, receipt, *, require_verified=True):
     from .v62_modules import NATIVE_COMMISSION
     parent, author, run = receipt["parent_thread_id"], receipt["author"], receipt["run_id"]
     cursor, pool = receipt["receipt_cursor"], receipt["pool_id"]
-    if cursor is None:
+    if cursor is None or pool == "UNKNOWN":
         return
+    legacy_pool = receipt_pool(conn, run, parent)
     named = author.startswith("/")
     name = author.rsplit("/", 1)[-1]
     field = "task_name" if named else "child"
@@ -893,7 +925,7 @@ def _native_child(conn, receipt, *, require_verified=True):
         AND json_extract(payload_json,'$.{field}')=? AND event_id<=?
         AND (json_extract(payload_json,'$.work_kind') IS NOT NULL OR json_extract(payload_json,'$.activity_call_id') IS NOT NULL
              OR json_extract(payload_json,'$.spawn_call_id') IS NOT NULL)
-        ORDER BY event_id DESC LIMIT 1""", (run, parent, NATIVE_COMMISSION, pool, pool, name if named else author, cursor))
+        ORDER BY event_id DESC LIMIT 1""", (run, parent, NATIVE_COMMISSION, legacy_pool, pool, name if named else author, cursor))
     record = next(iter(events), None)
     binding = json.loads(record[1]) if record else {}
     if named and not binding.get("child"):
@@ -906,13 +938,13 @@ def _native_child(conn, receipt, *, require_verified=True):
             AND json_extract(payload_json,'$.turn')=? AND json_extract(payload_json,'$.child') IS NOT NULL
             AND COALESCE(json_extract(payload_json,'$.work_call_id'),json_extract(payload_json,'$.activity_call_id'))=?
             ORDER BY event_id LIMIT 1""",
-            (run, parent, NATIVE_COMMISSION, cursor, pool, pool, name, binding.get("turn"), call)).fetchone()
+            (run, parent, NATIVE_COMMISSION, cursor, legacy_pool, pool, name, binding.get("turn"), call)).fetchone()
         binding = json.loads(later[0]) if later else binding
     child = binding.get("child") if named else author
     meter = conn.execute("""SELECT m.owner_turn FROM p0_native_child_meters m JOIN p0_roots r
         ON r.run_id=m.run_id AND r.thread_id=m.root_id
         WHERE m.run_id=? AND m.child_id=? AND m.parent_id=? AND (m.metadata_verified OR ?=0)
-        AND COALESCE(r.pool_id,?)=?""", (run, child, parent, int(require_verified), pool, pool)).fetchone()
+        AND COALESCE(r.pool_id,?)=?""", (run, child, parent, int(require_verified), legacy_pool, pool)).fetchone()
     if not meter:
         return
     return child, (binding.get("work_call_id") or binding.get("activity_call_id") or binding.get("spawn_call_id")), (
@@ -957,7 +989,7 @@ def _assignment(conn, run, pool, child, parent):
         WHERE run_id=? AND kind=? AND actor=? AND COALESCE(json_extract(payload_json,'$.pool_id'),?)=?
         AND json_extract(payload_json,'$.child')=? AND COALESCE(json_extract(payload_json,'$.work_call_id'),
         json_extract(payload_json,'$.activity_call_id'),json_extract(payload_json,'$.spawn_call_id')) IS NOT NULL
-        ORDER BY event_id DESC LIMIT 1""", (run, NATIVE_COMMISSION, parent, pool, pool, child)).fetchone()
+        ORDER BY event_id DESC LIMIT 1""", (run, NATIVE_COMMISSION, parent, receipt_pool(conn, run, parent), pool, child)).fetchone()
     return row[0] if row else None
 
 
@@ -974,7 +1006,7 @@ def record_child_item(conn, run, pool, child, turn, item):
 def _child_observed(conn, run, pool, child, turn, kind, item_id, fields):
     parent = conn.execute("""SELECT m.parent_id FROM p0_native_child_meters m JOIN p0_roots r
         ON r.run_id=m.run_id AND r.thread_id=m.root_id WHERE m.run_id=? AND m.child_id=?
-        AND COALESCE(r.pool_id,?)=?""", (run, child, pool, pool)).fetchone()
+        AND COALESCE(r.pool_id,?)=?""", (run, child, receipt_pool(conn, run, child), pool)).fetchone()
     if not parent or not turn:
         return
     key = ids.sha256_of_obj([pool,child,turn,item_id])
@@ -1057,10 +1089,9 @@ def record_native_message(conn, root, turn, item, *, pool_id=None, receipt_curso
                           observation_id=None):
     """Freeze the receiving task and reading checkpoint on the first provable parent delivery."""
     from .codex_message_adapter import observations
-    from .pools import OAUTH_POOL
     from .v62_sources import head_seq
     parent, run = root["thread_id"], root["run_id"]
-    pool = pool_id or root.get("pool_id") or OAUTH_POOL
+    pool = receipt_pool(conn, run, parent, pool_id or root.get("pool_id"))
     if root.get("pool_id") and root["pool_id"] != pool:
         return
     for obs in observations(parent, item):
@@ -1076,7 +1107,7 @@ def record_native_message(conn, root, turn, item, *, pool_id=None, receipt_curso
                 AND json_type(payload_json,'$.pool_id') IS NULL AND json_extract(payload_json,'$.message_id')=?
                 AND (? IS NULL OR (json_extract(payload_json,'$.sender')=? AND json_extract(payload_json,'$.turn_id')=?))
                 LIMIT 1""", (run,parent,NATIVE_RECEIVED,obs.native_item_id or obs.call_id,obs.call_id,obs.sender,turn)).fetchone()
-            if legacy:
+            if legacy and receipt_pool(conn, run, parent) == pool:
                 continue
         if old:
             receipt = json.loads(old[1])

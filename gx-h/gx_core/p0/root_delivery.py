@@ -332,7 +332,7 @@ class RootDelivery:
         with store.transaction(self.conn, transaction_owner="RootDelivery",
                                operation="received_agent_message", run_id=self.run_id):
             evidence_delivery.record_native_message(self.conn, root, turn, item,
-                pool_id=pool_id or self._pool(root["thread_id"]), historical=historical,
+                pool_id=pool_id, historical=historical,
                 receipt_cursor=receipt_cursor, observation_id=observation_id)
 
     def _archive_messages(self, thread_id, pool_id):

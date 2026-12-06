@@ -1367,6 +1367,7 @@ def _brief(conn, run, goal, head, events, cursor, prior):
         conn, rid, cursor, brief["evidence_refs"], after_event=prior["event_cursor"] if prior else 0)
     if endpoint_reviews:
         brief["enzyme_endpoint_reviews"] = endpoint_reviews
+        enzyme_report_projection.project_publications(endpoint_reviews, brief["observations"])
     return brief
 
 

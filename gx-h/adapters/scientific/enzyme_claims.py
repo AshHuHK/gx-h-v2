@@ -1,14 +1,20 @@
-"""Data dependencies of the released glycosidase review workers, by reported claim."""
+"""Data dependencies of the released enzyme review workers, by reported claim."""
 
 
 MODEL_INPUT_ROLES = ("activity_a", "activity_b", "temperature_model")
 ACTIVITY = "glycosidase_activity_review"
 EPISTASIS = "enzyme_epistasis_review"
+EPISTASIS_OBSERVATION_METRICS = ("n_observed_variants", "n_target_observed_variants")
 REVIEW_SCHEMAS = {ACTIVITY: {f"gx.{ACTIVITY}/{version}" for version in (1, 2, 3)},
                   EPISTASIS: {f"gx.{EPISTASIS}/{version}" for version in (1, 2, 3, 4)}}
 
 
 def science_contract(capability):
+    if capability == "enzyme-epistasis-review@4":
+        return {"version": "gx.epistasis.review-claims/1", "claim_dependencies": {"report.json": {
+            "observations": {"required_roles": ["panel", "measurements"],
+                             "metrics": list(EPISTASIS_OBSERVATION_METRICS)},
+        }}}
     if capability not in {f"glycosidase-activity-review@{v}" for v in (1, 2, 3, 4)}:
         return {}
     # The stability comparison supplies the variant panel used to pair samples.

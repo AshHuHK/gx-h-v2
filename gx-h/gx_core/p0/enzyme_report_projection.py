@@ -302,6 +302,63 @@ def _review_rows(conn, run_id, through_event, visible=None):
     ).fetchall()
 
 
+def _claim_support(use, ref, claims, visible):
+    support = {}
+    for claim in claims:
+        decision = use.assess(ref, "REPORT_FORMAL_METRIC", measurement={"output_claim": claim})
+        basis = decision.provenance_basis
+        support[claim] = {"status": decision.status, "reason_code": decision.reason_code,
+                          "inputs": [pin for pin in basis.get("inputs", ()) if visible is None or pin["artifact_ref"] in visible],
+                          "missing_roles": basis.get("missing_roles", []),
+                          **({"empty_counts": basis["empty_counts"]} if "empty_counts" in basis else {})}
+    return support
+
+
+def _epistasis_projection(ref, sha256, doc, use, visible):
+    review = _summarize_epistasis_artifact(ref, sha256, doc)
+    if review["schema"] == "gx.enzyme_epistasis_review/4":
+        support = _claim_support(use, ref, ("observations",), visible)
+        review["claim_support"] = support
+        observations = support["observations"]
+        if observations["status"] != "ELIGIBLE":
+            review.update(target_endpoint_status="UNASSESSED", target_endpoint_reason_code=observations["reason_code"],
+                          n_observed_variants=None, n_target_observed_variants=None, evidence_summary=[])
+            for quad in review["quads"]:
+                quad["experimental_measurements"] = []
+                summary = quad["summary"]
+                summary.pop("measurement_identity_notes", None)
+                summary.update(experimental_target_stage_status="UNASSESSED", experimental_beats_best_single=None,
+                               experimental_epistasis_class=None, experimental_target_condition_count=None,
+                               experimental_outcomes_by_condition={}, synergistic_claim_blocked=None,
+                               adjudication="UNASSESSED")
+    return review
+
+
+def project_publications(reviews, publications):
+    """Reflect the same current assessment in the generic Job-output and Lead settlement views."""
+    affected = {r["artifact_ref"]: r for r in reviews if r.get("capability_version") == "enzyme-epistasis-review@4"
+                and r["claim_support"]["observations"]["status"] != "ELIGIBLE"}
+    for output in publications:
+        review = affected.get(output.get("artifact_ref"))
+        if review is None:
+            continue
+        # The sealed report remains addressable. Its publication-time data cannot be current evidence.
+        output.pop("evidence_summary", None)
+        if "observation" in output:
+            output.pop("observation")
+            output["read_with"] = "gx_read_artifact"
+        for rows, key in (("metrics", "metric_id"), ("verified_metrics", "metric_id"), ("endpoint_rows", "id")):
+            if rows in output:
+                output[rows] = [m for m in output[rows] if m[key] not in enzyme_claims.EPISTASIS_OBSERVATION_METRICS]
+        if "endpoint_rows" in output:
+            output["endpoint_total"] = len(output["endpoint_rows"])
+        if "summary" in output:
+            output["summary"].update(n_observed_variants=None, n_target_observed_variants=None,
+                                     n_observed_zero_variants=None, observed_zero_ids=None)
+        output["experimental_support"] = {"status": review["target_endpoint_status"],
+                                          "reason_code": review["target_endpoint_reason_code"]}
+
+
 def _review_projection(conn, assets, row, use, *, visible=None):
     """Resolve the review and its model inputs using the same pins for a brief and a report."""
     from ..errors import GxError
@@ -318,17 +375,9 @@ def _review_projection(conn, assets, row, use, *, visible=None):
     if doc.get("schema") not in enzyme_claims.REVIEW_SCHEMAS[row["kind"]]:
         return None
     if row["kind"] == enzyme_claims.EPISTASIS:
-        return _summarize_epistasis_artifact(ref, row["sha256"], doc)
+        return _epistasis_projection(ref, row["sha256"], doc, use, visible)
     rev = _summarize_review_artifact(ref, row["sha256"], doc)
-    support = {}
-    for claim in ("model_ranking", "panel", "observations", "target_endpoint", "paired_count"):
-        decision = use.assess(ref, "REPORT_FORMAL_METRIC", measurement={"output_claim": claim})
-        pins = decision.provenance_basis.get("inputs", [])
-        support[claim] = {"status": decision.status, "reason_code": decision.reason_code,
-                          "inputs": [pin for pin in pins if visible is None or pin["artifact_ref"] in visible],
-                          "missing_roles": decision.provenance_basis.get("missing_roles", []),
-                          **({"empty_counts": decision.provenance_basis["empty_counts"]}
-                             if "empty_counts" in decision.provenance_basis else {})}
+    support = _claim_support(use, ref, ("model_ranking", "panel", "observations", "target_endpoint", "paired_count"), visible)
     rev["claim_support"] = support
     if support["panel"]["status"] != "ELIGIBLE":
         rev["n_variants"] = None
@@ -377,14 +426,16 @@ def endpoint_brief(conn, run_id, through_event, visible_refs, *, after_event=0):
     assets = ArtifactService(conn)
     cards = []
     for row in _review_rows(conn, run_id, through_event, visible_refs):
-        if row["kind"] != enzyme_claims.ACTIVITY:
-            continue
         rev = _review_projection(conn, assets, row, use, visible=visible_refs)
-        if rev is None:
+        if rev is None or "claim_support" not in rev:
             continue
-        cards.append({key: rev[key] for key in ("artifact_ref", "sha256", "method_version", "conditions",
-                          "n_variants", "conditioned_on_by_method", "model_sources", "target_endpoint_status", "target_endpoint_reason_code",
-                          "n_target_observed_variants", "target_endpoint", "source_type_distinction", "claim_support")})
+        keys = ("artifact_ref", "sha256", "conditions", "n_variants", "target_endpoint_status",
+                "target_endpoint_reason_code", "n_target_observed_variants", "claim_support")
+        if row["kind"] == enzyme_claims.EPISTASIS:
+            keys += ("capability_version", "n_observed_variants", "n_epistasis_quads", "quads", "evidence_summary")
+        else:
+            keys += ("method_version", "conditioned_on_by_method", "model_sources", "target_endpoint", "source_type_distinction")
+        cards.append({key: rev[key] for key in keys})
         card = cards[-1]
         changed = max([row["first_event"], *(p.get("changed_seq", 0) for claim in rev["claim_support"].values()
                                              for p in claim["inputs"])])
@@ -533,18 +584,23 @@ def build_projection(
             ver = erev.get("capability_version") or "enzyme-epistasis-review@1"
             legacy_note_zh = "（历史 @1 汇总缺失逐条单位，实验派生结论未经单位复核。）" if erev.get("has_unverified_legacy_units") else ""
             legacy_note_en = " (Legacy @1 summary lacks per-record unit verification; experimental derived conclusion is unverified for units.)" if erev.get("has_unverified_legacy_units") else ""
+            obs = _display_count(erev["n_observed_variants"])
+            target_obs = _display_count(erev["n_target_observed_variants"])
+            status = erev["target_endpoint_status"]
+            if erev["n_target_observed_variants"] is None:
+                status += f" / {erev['target_endpoint_reason_code']}"
             if zh:
                 summary_parts.append(
                     f"亲本 {erev['parent_id']}（{ver}，{cond_str}）：{erev['n_epistasis_quads']} 组 {{WT, A, B, AB}} 上位性四元组；"
-                    f"原终点实测 {erev['n_observed_variants']}/{erev['n_variants']}；"
-                    f"目标阶段实测 {erev['n_target_observed_variants']}/{erev['n_variants']}（{erev['target_endpoint_status']}）。"
+                    f"原终点实测 {obs}/{erev['n_variants']}；"
+                    f"目标阶段实测 {target_obs}/{erev['n_variants']}（{status}）。"
                     f"模型预测值与实验测定值按来源类型严格分列。{legacy_note_zh}"
                 )
             else:
                 summary_parts.append(
                     f"Parent {erev['parent_id']} ({ver}, {cond_str}): {erev['n_epistasis_quads']} {{WT, A, B, AB}} epistasis quad(s); "
-                    f"observed {erev['n_observed_variants']}/{erev['n_variants']}; "
-                    f"target-stage paired {erev['n_target_observed_variants']}/{erev['n_variants']} ({erev['target_endpoint_status']}). "
+                    f"observed {obs}/{erev['n_variants']}; "
+                    f"target-stage paired {target_obs}/{erev['n_variants']} ({status}). "
                     f"Model predictions and experimental measurements are strictly separated by source_type.{legacy_note_en}"
                 )
 
@@ -658,6 +714,12 @@ def render_markdown(summary: Mapping[str, Any], *, zh: bool = True) -> str:
                         f"{mp.get('method')} · {mp.get('metric')} | {mp.get('epsilon')} | "
                         f"{mp.get('scale') or '—'} | conditioned_on={used} | {op_txt} | {art_disp} |"
                     )
+                observations = erev.get("claim_support", {}).get("observations", {})
+                if observations and observations["status"] != "ELIGIBLE":
+                    inputs = ", ".join(f"{p['role']}={p['artifact_ref']}" for p in observations["inputs"])
+                    label = "实验测定" if zh else "Experimental measurement"
+                    lines.append(f"| {obj_txt} | {label} | UNASSESSED ({observations['reason_code']}) | "
+                                 f"— | — | {cond_txt} | — | {art_disp} {inputs} |")
                 for em in q.get("experimental_measurements") or ():
                     ops = em.get("operands") or {}
                     op_txt = "/".join(f"{k}={ops[k]}" for k in ("wt", "a", "b", "ab") if k in ops) or "—"

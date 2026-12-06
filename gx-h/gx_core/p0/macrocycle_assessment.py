@@ -6,9 +6,9 @@ from functools import lru_cache
 
 from ..artifacts import ArtifactService
 from ..domain import ids
-from adapters.scientific.method_contracts import CLOSURE, observations, coordinate_binding
+from adapters.scientific.method_contracts import CLOSURE_OBSERVATION, observations, coordinate_binding
 
-VERSION = CLOSURE
+VERSION = CLOSURE_OBSERVATION
 METRIC = "frozen_closure_bond_angstrom"
 
 
@@ -45,12 +45,7 @@ def _projections(query, job_ids, pending):
     claims = []
     for job, method, ref, sha, summary in conn.execute(sql, args):
         cached = json.loads(summary)
-        facts = cached.get("frozen_closure_observations")
-        if facts is not None and "frozen_closure_missing" in cached:
-            facts = [*facts, *cached["frozen_closure_missing"]]
-        elif facts is None or (facts and facts[0].get("evaluator") != VERSION):
-            # Do not invent a binding when the legacy bytes cannot be read inside the writer.
-            facts = None
+        facts = _prepared_observations(cached)
         if facts is None and not load_legacy and pending is not None and method.split("@")[0] in molecule_adjudication.STAGES:
             pending.append({"job_id": job, "source_artifact_ref": ref, "source_sha256": sha,
                             "status": "PENDING", "reason": "legacy_receipt_requires_read_snapshot"})
@@ -63,9 +58,8 @@ def _projections(query, job_ids, pending):
             (rid, job, cursor))}
         if not facts and load_legacy:
             receipt = load_json(ref, sha) or {}
-            if "frozen_closure_missing" in receipt:
-                facts = [*receipt.get("frozen_closure_observations", ()), *receipt["frozen_closure_missing"]]
-            else:
+            facts = _prepared_observations(receipt)
+            if facts is None:
                 intent = receipt.get("layer1_frozen_intent") or {}
                 rule = (intent.get("input_pins") or {}).get("evaluation_criteria") or {}
                 if rule.get("artifact_ref") and intent.get("bond_range_angstrom"):
@@ -93,6 +87,15 @@ def _projections(query, job_ids, pending):
             row["assessment_revision"] = ids.sha256_of_obj(row)
             claims.append(row)
     return sorted(claims, key=scope_order)
+
+
+def _prepared_observations(receipt):
+    rows = receipt.get("frozen_closure_observations")
+    if rows is not None:
+        facts = [*rows, *receipt.get("frozen_closure_missing", ())]
+        if (facts or receipt.get("frozen_closure_version") == VERSION) and all(row.get("evaluator") == VERSION for row in facts):
+            return facts
+    return None
 
 
 def scope_order(row):
@@ -196,13 +199,13 @@ def apply_to_ledger(claims, records, rows):
     from collections import defaultdict
     bound = defaultdict(list)
     for rec in records:
-        if not rec.get("role_assessment") and not rec.get("adjudication_exclusion"):
+        if rec.get("frozen_closure_window") and not rec.get("role_assessment") and not rec.get("adjudication_exclusion"):
             key = tuple(rec.get(k) for k in ("job_id", "criteria_sha256", "target_spec_sha256",
-                                             "conformer_structure_sha256", "chemistry"))
+                                             "conformer_structure_sha256"))
             bound[key].append(rec)
     for claim in claims:
         key = tuple(claim[k] for k in ("job_id", "criteria_sha256", "target_spec_sha256",
-                                       "conformer_structure_sha256", "chemistry"))
+                                       "conformer_structure_sha256"))
         records_in_scope = bound.get(key, ())
         bindings = claim.get("bound_candidates")
         if bindings is None:

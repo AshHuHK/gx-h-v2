@@ -6,6 +6,7 @@ from . import enzyme_claims
 from .cohort_identity import canonical_member
 
 CLOSURE = "gx.head_tail_distance/2"
+CLOSURE_OBSERVATION = "gx.head_tail_distance/3"
 CONSENSUS_READER = "eval-macrocycle-orthogonal-consensus@3"
 CONSENSUS_VIEW = "gx.consensus_cohort_input/1"
 COFOLD_RELEASES = {
@@ -54,23 +55,31 @@ def simple_monomers(sequence):
     return [{"symbol": symbol, "stereochemistry": "achiral" if symbol == "G" else "L"} for symbol in sequence]
 
 
-def entity_key(candidate, chemistry, fallback):
-    """Adapt the legacy unmodified peptide alphabet, keeping supplied typed identity authoritative."""
+def entity_key(candidate, chemistry, fallback, declared=None):
+    """Map the v2 simple amide ring onto its released head_tail key only for identical typed members."""
     member = candidate.get("member")
-    if isinstance(member, dict):
+    sequence = candidate.get("sequence") or ""
+    typed_key = None
+    if member is not None:
         try:
-            digest, _ = canonical_member(member)
+            digest, normalized = canonical_member(member)
         except ValueError:
             return None
-        return "typed_ring:" + digest
-    if chemistry != "head_to_tail_amide":
-        return fallback
-    sequence = candidate.get("sequence") or ""
-    if not sequence or not set(sequence) <= set("ACDEFGHIKLMNPQRSTVWY"):
-        return fallback
+        if sequence and [m["symbol"] for m in member["monomers"]] != list(sequence):
+            return None
+        typed_key = "typed_ring:" + digest
+    if chemistry != "head_to_tail_amide" or not sequence or not set(sequence) <= set("ACDEFGHIKLMNPQRSTVWY"):
+        return typed_key or declared or fallback
     descriptor = {"monomers": simple_monomers(sequence), "closure": {"kind": "head_tail", "bond_class": "amide"}}
-    _, canonical = canonical_member(descriptor)
-    return "head_tail:" + "".join(m["symbol"] for m in canonical["monomers"])
+    simple_digest, canonical = canonical_member(descriptor)
+    legacy = "head_tail:" + "".join(m["symbol"] for m in canonical["monomers"])
+    if typed_key and normalized != canonical:
+        return typed_key
+    if declared in (None, legacy, "typed_ring:" + simple_digest):
+        return legacy
+    if str(declared).startswith(("head_tail:", "typed_ring:")):
+        return None
+    return typed_key or declared
 
 
 def coordinate_binding(candidate, observed):
@@ -80,9 +89,14 @@ def coordinate_binding(candidate, observed):
     if not target or not source or len(source) != len(target):
         return None
     mapping = candidate.get("chain_mapping") or {}
-    chain = mapping.get("binder_chain") or mapping.get("ligand_chain")
+    chains = (candidate.get("binder_chain"), mapping.get("binder_chain"), mapping.get("ligand_chain"))
+    if any(chain and chain != observed.get("chain") for chain in chains):
+        return None
     member = candidate.get("member")
-    if member:
+    declared = candidate.get("canonical_entity_key") or (candidate.get("evaluation_lineage") or {}).get("canonical_entity_key")
+    if entity_key(candidate, "head_to_tail_amide", target, declared) is None:
+        return None
+    if member is not None:
         # Compare the declared directed topology, bond class, modifications and stereochemistry
         # to the typed coordinate representation. An unsupported residue cannot prove a match.
         if not observed.get("simple_ring_endpoints"):
@@ -97,8 +111,7 @@ def coordinate_binding(candidate, observed):
                 return None
         except (TypeError, ValueError):
             return None
-    if (chain and chain != observed.get("chain")
-            or (candidate.get("chemical_identity") or {}).get("same_sequence_entity_collision")):
+    if (candidate.get("chemical_identity") or {}).get("same_sequence_entity_collision"):
         return None
     if target == source:
         return 0
@@ -110,15 +123,18 @@ def coordinate_binding(candidate, observed):
     return first
 
 
+def required_closure_window(intent, criteria):
+    if "science_contract" in intent:
+        claims = intent["science_contract"].get("required_claims") or {}
+        return (claims.get("frozen_closure_geometry") or {}).get("threshold")
+    return closure_window(criteria or {}, intent.get("chemistry"))
+
+
 def observations(intent, structures, criteria, candidates=()):
     """Prepare using the rule actually supplied to the worker; diagnostic defaults are irrelevant."""
     consensus = ((criteria or {}).get("dimensions") or {}).get("inter_model_consensus") or {}
     direct_cutoff = consensus.get("max_inter_model_rmsd_angstrom")
-    window = closure_window(criteria or {}, intent.get("chemistry"))
-    frozen = intent.get("science_contract") or {}
-    if "required_claims" in frozen:
-        required = frozen["required_claims"].get("frozen_closure_geometry") or {}
-        window = required.get("threshold")
+    window = required_closure_window(intent, criteria)
     if window is None:
         return []
     pins = intent.get("input_pins") or {}
@@ -128,7 +144,7 @@ def observations(intent, structures, criteria, candidates=()):
             or target.get("sha256") != intent.get("target_spec_sha256")):
         return []
     from gx_struct_math.parser import L_AA_3TO1
-    fields = dict(evaluator=CLOSURE, metric_id="frozen_closure_bond_angstrom", chemistry="head_to_tail_amide",
+    fields = dict(evaluator=CLOSURE_OBSERVATION, metric_id="frozen_closure_bond_angstrom", chemistry="head_to_tail_amide",
         target_spec_sha256=target["sha256"], criteria_sha256=rule["sha256"],
         dependency_refs=sorted({rule["artifact_ref"], target["artifact_ref"]}),
         criteria_ref=rule["artifact_ref"], target_ref=target["artifact_ref"],
@@ -164,10 +180,7 @@ def observations(intent, structures, criteria, candidates=()):
     # A required slot belongs to the admitted candidate and conformer even when no coordinates arrived.
     for index, candidate in enumerate(candidates):
         name = candidate.get("sequence") or candidate.get("candidate_id")
-        topology = candidate.get("chemistry") or fields["chemistry"]
-        if isinstance(topology, dict):
-            topology = topology.get("kind")
-        if not name or topology != fields["chemistry"]:
+        if not name:
             continue
         sha = candidate.get("_primary_declared_sha") or (candidate.get("structure") or {}).get("sha256")
         cohort_id = candidate.get("evaluation_id") or (candidate.get("evaluation_lineage") or {}).get("evaluation_id")

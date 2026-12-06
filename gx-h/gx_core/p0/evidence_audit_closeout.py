@@ -26,7 +26,7 @@ import sqlite3
 from typing import Any, Mapping
 
 from adapters.scientific import binding_coverage
-from adapters.scientific.method_contracts import closure_window, entity_key
+from adapters.scientific.method_contracts import compatible_contract, entity_key, frozen_requirements
 
 from .. import metrics
 from ..artifacts import ArtifactService
@@ -1055,6 +1055,15 @@ def build_evidence_table(
         evidence_query = EvidenceQuery(conn, run_id, head_seq(conn) if through_event is None else through_event,
                                        pinned(conn, run_id), "LEAD")
     assets = ArtifactService(conn)
+    @lru_cache(None)
+    def legacy_claims(capability, rule_ref, rule_sha, target_ref, target_sha):
+        contract = compatible_contract(capability)
+        if not contract.get("criteria_role") or not contract.get("target_role"):
+            return {}
+        criteria = _load_published_json(conn, assets, run_id, rule_ref, rule_sha)
+        target = _load_published_json(conn, assets, run_id, target_ref, target_sha)
+        return frozen_requirements(contract, criteria or {}, target or {})
+
     default_frozen, criteria_by_sha, criteria_by_ref = _extract_criteria_index(
         conn, assets, run_id, through_event=through_event
     )
@@ -1467,10 +1476,14 @@ def build_evidence_table(
             doc_chain = doc.get("lineage_chain") if isinstance(doc.get("lineage_chain"), list) else None
 
             admission = _read_admission(conn, job_id)
-            frozen_contract = admission.get("science_contract") or {}
             admission_pins = {p["role"]: p for p in admission.get("inputs", ()) if p.get("role")}
             job_rule = admission_pins.get("evaluation_criteria") or {}
             job_target = admission_pins.get("target_spec") or {}
+            claims = (admission.get("science_contract") or {}).get("required_claims", {})
+            if "science_contract" not in admission and job_rule.get("sha256") and job_target.get("sha256"):
+                claims = legacy_claims(cap, job_rule.get("artifact_ref"), job_rule["sha256"],
+                                       job_target.get("artifact_ref"), job_target["sha256"])
+            closure_threshold = (claims.get("frozen_closure_geometry") or {}).get("threshold")
             for row_index, cand in enumerate(doc["candidates"]):
                 if not isinstance(cand, dict):
                     continue
@@ -1501,12 +1514,13 @@ def build_evidence_table(
                 declared_key = cand.get("canonical_entity_key") or lineage.get("canonical_entity_key")
                 explicit_crit_sha = cand.get("criteria_sha256") or doc.get("evaluation_criteria_sha256")
                 eval_criteria = _resolve_eval_criteria(job_id, lineage, explicit_criteria_sha=explicit_crit_sha)
-                frozen_ring = closure_window({"dimensions": eval_criteria.get("raw_dimensions")}, chem)
-                if "required_claims" in frozen_contract:
-                    frozen_ring = (frozen_contract["required_claims"].get("frozen_closure_geometry") or {}).get("threshold")
+                frozen_ring = closure_threshold
                 if job_rule.get("sha256") != eval_criteria.get("criteria_sha256") or not job_target.get("sha256"):
                     frozen_ring = None
-                canon_key = str(declared_key or (entity_key(cand, chem, seq) if frozen_ring else None) or seq)
+                canon_key = declared_key or seq
+                if frozen_ring:
+                    canon_key = entity_key(cand, "head_to_tail_amide", seq, declared_key) or f"unresolved:{aref}:{row_index}"
+                canon_key = str(canon_key)
                 crit_unresolved = bool(eval_criteria.get("criteria_unresolved"))
                 required_metrics = _required_readings(eval_criteria)
                 crit_sha = eval_criteria.get("criteria_sha256") or lineage.get("evaluation_criteria_sha256") or explicit_crit_sha
@@ -1800,7 +1814,7 @@ def build_evidence_table(
                     "canonical_entity_key": canon_key,
                     "candidate": seq,
                     "chemistry": chem,
-                    **({"frozen_closure_window": frozen_ring} if frozen_ring and chem == "head_to_tail_amide" else {}),
+                    **({"frozen_closure_window": frozen_ring} if frozen_ring else {}),
                     "conformer_structure_sha256": conf_sha,
                     "target_spec_sha256": ts_sha,
                     "criteria_sha256": crit_sha,

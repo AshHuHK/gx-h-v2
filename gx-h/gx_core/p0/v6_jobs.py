@@ -755,17 +755,18 @@ def bind_inputs(conn, run_id, cap, method, refs, parameters, *, writable, module
             criteria_ref = bound.get(contract.get("criteria_role"))
             target_ref = bound.get(contract.get("target_role"))
             if criteria_ref and target_ref:
-                from adapters.scientific.method_contracts import frozen_requirements
                 assets = storage.artifact_service(conn)
-                try:
-                    criteria = assets.read_json(criteria_ref)
-                    target = assets.read_json(target_ref)
-                except SchemaInvalid:
-                    criteria, target = {}, {}
-                if isinstance(criteria, dict) and isinstance(target, dict):
-                    science_contract.update(required_claims=frozen_requirements(contract, criteria, target),
-                        target_spec_sha256=assets.describe(target_ref)["sha256"],
-                        criteria_sha256=assets.describe(criteria_ref)["sha256"])
+                science_contract.update(target_spec_sha256=assets.describe(target_ref)["sha256"],
+                                        criteria_sha256=assets.describe(criteria_ref)["sha256"])
+                if not getattr(provider, "science_contract", None):
+                    from adapters.scientific.method_contracts import frozen_requirements
+                    try:
+                        criteria = assets.read_json(criteria_ref)
+                        target = assets.read_json(target_ref)
+                    except SchemaInvalid:
+                        criteria, target = {}, {}
+                    if isinstance(criteria, dict) and isinstance(target, dict):
+                        science_contract["required_claims"] = frozen_requirements(contract, criteria, target)
     return bound, params
 
 

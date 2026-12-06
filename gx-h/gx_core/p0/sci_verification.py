@@ -1295,6 +1295,10 @@ def verify_staged_job_outputs(
     total_origin_unplaced_sc = 0
     total_cross_clashes = 0
 
+    from adapters.scientific.method_contracts import COFOLD_RELEASES, CLOSURE_OBSERVATION, required_closure_window
+    candidate_geometry = criteria_intent
+    if ("science_contract" in layer1 or capability in COFOLD_RELEASES) and required_closure_window(layer1, criteria_doc):
+        candidate_geometry = dict(criteria_intent, chemistry="head_to_tail_amide", closure_required=True)
     bond_range = criteria_intent["bond_range_angstrom"]
     clash_cutoff = criteria_intent["clash_cutoff_angstrom"]
     contact_cutoff = criteria_intent["contact_cutoff_angstrom"]
@@ -1471,7 +1475,7 @@ def verify_staged_job_outputs(
             cand_chem_label = "head_to_tail_amide" if cyclic_required else "linear"
         else:
             cand_chem_label, cyclic_required = _resolve_closure_requirement(
-                capability, object_target_intent, criteria_intent, matched_cand, boltz_preflight, chain_id=lig_id
+                capability, object_target_intent, candidate_geometry, matched_cand, boltz_preflight, chain_id=lig_id
             )
         boltz_problems = _validate_boltz_preflight_self_consistency(
             boltz_preflight,
@@ -2071,6 +2075,7 @@ def verify_staged_job_outputs(
     _previous_scope_corrections(conn, assets, run_id, job_id, struct_reports, eligibility_rows)
     return {
         "schema": RECEIPT_SCHEMA,
+        "frozen_closure_version": CLOSURE_OBSERVATION,
         "frozen_closure_observations": [r for r in closure_observations if r.get("measured_coordinate", True)],
         "frozen_closure_missing": [r for r in closure_observations if not r.get("measured_coordinate", True)],
         "job_id": job_id,

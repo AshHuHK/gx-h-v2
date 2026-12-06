@@ -67,6 +67,13 @@ def replay(archive, run_id, destination):
                     "scope_revisions": [c["assessment_revision"] for c in snapshot.get("closure_assessments", ())]})
         result = json.loads(Path(files["result"]).read_bytes())
         checked = verify_claims(result, case)
+        dispositions = result["evidence_table"]["molecule_adjudications"]
+        promoted = set(result["promotable_candidates"])
+        passing = {r["candidate"] for r in dispositions if r["molecule_verdict"] == "PROMOTABLE"}
+        assert promoted == (
+            set() if result["promotable_candidates_scope_required"] else passing
+        ), "Legacy candidate list disagrees with the scoped verdicts"
+        assert all(r["molecule_verdict"] == "PROMOTABLE" for r in dispositions if r["candidate"] in promoted)
         report_revisions = {c["assessment_revision"] for c in result["evidence_table"].get("closure_assessments", ())}
         for view in brief_projections:
             view["visible_in_closing_report"] = len(set(view["scope_revisions"]) & report_revisions)

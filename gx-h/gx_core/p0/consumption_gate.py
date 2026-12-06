@@ -486,9 +486,8 @@ def record_receipt_and_eligibility(
     cohort_ref = cohort_pub.get("artifact_ref") if isinstance(cohort_pub, Mapping) else None
 
     summary = {
-        **({"frozen_closure_missing": receipt_doc["frozen_closure_missing"]} if "frozen_closure_missing" in receipt_doc else {}),
-        **({"frozen_closure_observations": receipt_doc["frozen_closure_observations"]}
-           if "frozen_closure_observations" in receipt_doc else {}),
+        **{key: receipt_doc[key] for key in ("frozen_closure_version", "frozen_closure_missing",
+                                             "frozen_closure_observations") if key in receipt_doc},
         "member_sources": _receipt_member_groups(tx, run_id, receipt_doc, published_by_name, cohort_ref),
         "settlement_event_id": settlement_event_id,
         **({"unassessed_measurements": receipt_doc["unassessed_measurements"]}

@@ -115,6 +115,10 @@ class ReportView(ViewRecord):
     def document(self):
         return {**self.record, "report_view": self.sections.model_dump(mode="json")}
 
+    @property
+    def quarantined_interpretation(self) -> bool:
+        return bool((self.record.get("grounded_presentation") or {}).get("overclaim_detected"))
+
 
 def verify_export(view: ReportView, result_file: Path, report_file: Path, *, regions=None, files=None):
     """Check persisted data and the visible evidence sections, without querying the ledger."""
@@ -151,7 +155,9 @@ def verify_export(view: ReportView, result_file: Path, report_file: Path, *, reg
                 raise ValueError(f"Out of order ReportView section {key} in {parent or report_file.name}")
             cursor = end
 
-    ordered(("metrics", "sources", "claims", "lead", "summaries", "diagnostic", "measurements"))
+    evidence = ("summaries", "diagnostic", "measurements")
+    narrative_order = (*evidence, "lead") if view.quarantined_interpretation else ("lead", *evidence)
+    ordered(("metrics", "sources", "claims", *narrative_order))
     for area, eligible in (("sources", True), ("diagnostic", False)):
         ordered((f"reference.{i}" for i, ref in enumerate(sections.references)
                  if (ref.status == "ELIGIBLE") == eligible), area)

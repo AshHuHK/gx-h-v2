@@ -412,16 +412,24 @@ def page(report, *, regions=None):
             with section(f"claim.{i}"):
                 lines.extend([link.claim, f"{link.record_ref} · {link.source_ref} · SHA-256 {link.source_sha256} · {link.locator} · {link.direction}"
                               + (f" · {link.verdict}" if link.verdict else ""), ""])
-    lead_heading = tr("## Analysis and rationale · Lead interpretation", "## 分析与依据 · Lead 解读")
-    if formal_audit.get("overclaim_detected"):
-        lines.extend([tr("The archived formal audit recorded missing matching experimental provenance.",
-                         "封存的正式核验记录标注无匹配实验测定出处。"), ""])
-        lead_heading = tr("## Original closing analysis and next steps", "## 原始结题说明与后续建议") + " · Lead"
-    lines.extend([lead_heading, ""])
-    with section("lead"):
-        lines.extend([sections.interpretation.conclusion, "", sections.interpretation.rationale, ""])
-        if sections.interpretation.limitations:
-            lines.extend([tr("Limitations", "限定与未决问题"), "", *sections.interpretation.limitations, ""])
+    def lead_interpretation():
+        with section("lead"):
+            if view.quarantined_interpretation:
+                lines.extend([gp["hypotheses_heading"] + " · Lead", "",
+                              tr("Lead's interpretation is presented as a hypothesis or recommendation.",
+                                 "以下 Lead 解读已隔离为假设／建议。"), ""])
+            elif formal_audit.get("overclaim_detected"):
+                lines.extend([tr("The archived formal audit recorded missing matching experimental provenance.",
+                                 "封存的正式核验记录标注无匹配实验测定出处。"), "",
+                              tr("## Original closing analysis and next steps", "## 原始结题说明与后续建议") + " · Lead", ""])
+            else:
+                lines.extend([tr("## Analysis and rationale · Lead interpretation", "## 分析与依据 · Lead 解读"), ""])
+            lines.extend([sections.interpretation.conclusion, "", sections.interpretation.rationale, ""])
+            if sections.interpretation.limitations:
+                lines.extend([tr("Limitations", "限定与未决问题"), "", *sections.interpretation.limitations, ""])
+
+    if not view.quarantined_interpretation:
+        lead_interpretation()
     with section("summaries"):
         for i, source in enumerate(sections.references):
             if source.summary:
@@ -434,6 +442,8 @@ def page(report, *, regions=None):
         if ev_table:
             from .evidence_audit_closeout import append_evidence_table_markdown
             append_evidence_table_markdown(lines, ev_table, zh=zh, row_section=section("measurement_rows"))
+    if view.quarantined_interpretation:
+        lead_interpretation()
     if enzyme_summary:
         from .enzyme_report_projection import render_markdown
         lines.extend([render_markdown(enzyme_summary, zh=zh).rstrip(), ""])

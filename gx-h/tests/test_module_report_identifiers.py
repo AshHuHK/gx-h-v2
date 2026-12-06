@@ -44,8 +44,15 @@ class ReportIdentifiers(unittest.TestCase):
         study, worker = self.study(confirm_reads=False)
         paper = study.materials[0]
         study.call(worker, "gx_read_source", {"source_ref": paper, "segment_id": "p1"}, "produced")
-        with self.assertRaises(SchemaInvalid):
-            study.report(worker, paper, text="The paper enrolled 42 people.")
+        receipt = study.report(worker, paper, findings=[
+            {"text":"The paper enrolled 42 people.", "source_refs":[paper]},
+            {"text":"arXiv 1710.05832 · DOI 10.1103/PhysRevLett.119.161101. "
+                    "The original study recruited 42 volunteers.", "source_refs":[paper]},
+        ])
+        report = ArtifactService(study.conn).read_json(receipt["report_ref"])
+        self.assertEqual(report["findings"][0]["evidence_status"], "UNVERIFIED")
+        self.assertFalse(report.get("source_quotations"))
+        self.assertFalse(report["verified_metrics"])
 
     def test_inline_quote_and_paraphrase_preserve_separate_attribution(self):
         study, worker = self.study()
@@ -60,16 +67,16 @@ class ReportIdentifiers(unittest.TestCase):
         }, "extract")
         note = 'The paper states "' + quote + '". The authors enrolled 42 participants.'
         finding = {"text": note, "source_refs": [paper, extracted["evidence_ref"]]}
-        for i, text in enumerate(["GX measured 3.000 angstroms.", note.replace("42", "99")]):
-            with self.subTest(text=text), self.assertRaises(SchemaInvalid):
-                study.report(worker, paper, "unbound-context-" + str(i), findings=[{**finding, "text": text}])
-        with self.assertRaises(SchemaInvalid):
-            study.report(worker, paper, "unbound-measurement", text="GX measured 3.000 angstroms.")
+        # An extract authorizes just its verbatim range. Surrounding interpretation can
+        # include a different number without gaining a quotation or verified metric.
+        finding["text"] = note.replace("42", "99")
         receipt = study.report(worker, paper, findings=[finding])
         bundle = ArtifactService(study.conn).read_json(receipt["report_ref"])
-        self.assertEqual(bundle["findings"][0]["text"], note)
+        self.assertEqual(bundle["findings"][0]["text"], finding["text"])
         citation, = bundle["source_quotations"]
-        self.assertEqual(note[slice(*citation["finding_span"])], quote)
+        self.assertEqual(finding["text"][slice(*citation["finding_span"])], quote)
+        self.assertEqual(citation["source_ref"], paper)
+        self.assertNotIn("99", quote)
         self.assertEqual(bundle["verified_metrics"], [])
 
     def test_local_observations_and_document_paraphrases_use_their_own_sources(self):
@@ -78,9 +85,6 @@ class ReportIdentifiers(unittest.TestCase):
         study.call(worker, "gx_read_source", {"source_ref": paper, "segment_id": "p1"}, "read-paper")
         failures = ["RMSD = 1.85 Å", "活性提升 3.2 倍", "结合能 -8.4 kcal/mol", "EC50 = 20 nM",
                     "RMSD = 42 Å", "候选活性提升 42 倍", "候选活性提升 42%", "Activity increased 42 fold."]
-        for i, text in enumerate(failures):
-            with self.subTest(text=text), self.assertRaises(SchemaInvalid):
-                study.report(worker, paper, "unbound-" + str(i), text=text)
         with self.assertRaises(SchemaInvalid):
             study.report(worker, paper, "metric-tag", text="RMSD = {{metric:rmsd}}")
         with self.assertRaises(SchemaInvalid):
@@ -89,14 +93,13 @@ class ReportIdentifiers(unittest.TestCase):
         with self.assertRaises(ScopeDenied):
             study.report(worker, other, "grant-only", text="The second paper enrolled 18.")
         study.call(worker, "gx_read_source", {"source_ref": other, "segment_id": "p1"}, "read-other")
-        with self.assertRaises(SchemaInvalid):
-            study.report(worker, other, "top-level-only", text="This study enrolled 42.",
-                         artifact_refs=[other, paper])
-        note = "The authors describe a cohort of 42 volunteers."
-        receipt = study.report(worker, paper, "paraphrase", text=note)
+        failures += ["The authors describe a cohort of 42 volunteers.", "下次拟测 1.23 nM"]
+        notes = [{"text": text, "source_refs": [paper]} for text in failures]
+        notes.append({"text": "This study enrolled 42.", "source_refs": [other]})
+        receipt = study.report(worker, paper, "paraphrases", artifact_refs=[other, paper], findings=notes)
         report = ArtifactService(study.conn).read_json(receipt["report_ref"])
-        self.assertEqual(report["findings"], [{"source_refs": [paper], "text": note,
-                                              "evidence_status": "UNVERIFIED"}])
+        self.assertEqual(report["findings"], [{**note,"evidence_status":"UNVERIFIED"} for note in notes])
+        self.assertFalse(report.get("source_quotations"))
         self.assertEqual(report["verified_metrics"], [])
         self.assertEqual(report["formal_readings"], [])
 

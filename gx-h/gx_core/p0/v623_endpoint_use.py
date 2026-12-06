@@ -538,7 +538,7 @@ _PIPELINE_SUMMARY_UNITS = frozenset({
 })
 
 
-def _extract_doc_conditions(doc):
+def extract_doc_conditions(doc):
     conds = {}
     if not isinstance(doc, dict):
         return conds
@@ -560,7 +560,7 @@ def _extract_operand_provenance(art_doc, ptr, value, *, role, default_unit=None,
         pairs = _entry_tokens(op_doc)
         if pairs:
             obj_label = pairs[0][1]
-    conds = _extract_doc_conditions(op_doc)
+    conds = extract_doc_conditions(op_doc)
     unit = None
     if isinstance(op_doc, dict):
         raw_u = op_doc.get("unit") or op_doc.get("units")
@@ -774,6 +774,7 @@ def _resolve_reading_provenance(conn, run_id, detail, src, *, manifest_cache, ar
     # 4) Experimental / run conditions (only shared recorded metadata; never assign operand A's unique
     #    condition as the top-level condition of an A - B cross-condition reading).
     conditions = {}
+    inherit_context = not detail.get("condition_source_pointer")
     if isinstance(detail.get("conditions"), dict):
         for k, v in detail["conditions"].items():
             if v is not None and v != "":
@@ -801,14 +802,14 @@ def _resolve_reading_provenance(conn, run_id, detail, src, *, manifest_cache, ar
         }
     else:
         conflicting_keys = set()
-        if isinstance(row_doc, dict):
-            for k, v in _extract_doc_conditions(row_doc).items():
+        if inherit_context and isinstance(row_doc, dict):
+            for k, v in extract_doc_conditions(row_doc).items():
                 conditions.setdefault(k, v)
-    if isinstance(art_doc, dict):
-        for k, v in _extract_doc_conditions(art_doc).items():
+    if inherit_context and isinstance(art_doc, dict):
+        for k, v in extract_doc_conditions(art_doc).items():
             if k not in conflicting_keys:
                 conditions.setdefault(k, v)
-    if isinstance(adm, dict) and isinstance(adm.get("parameters"), dict):
+    if inherit_context and isinstance(adm, dict) and isinstance(adm.get("parameters"), dict):
         for k in _CONDITION_KEYS:
             v = adm["parameters"].get(k)
             if v is not None and v != "" and isinstance(v, (str, int, float, bool)) and k not in conflicting_keys:

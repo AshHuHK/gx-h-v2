@@ -7,10 +7,20 @@ These cases install a plugin into a copy of this release and run real Jobs, so t
 the station's scientific mounts. Set GX_ASH_PROJ_ROOT; a case that cannot resolve a mount
 or its control material skips with the reason rather than passing silently.
 """
+import json
 import os
 from pathlib import Path
 import subprocess
 import sys
+import unittest
+
+
+def names(suite):
+    for item in suite:
+        if isinstance(item, unittest.TestSuite):
+            yield from names(item)
+        else:
+            yield item.id()
 
 
 def main():
@@ -33,10 +43,17 @@ def main():
     # station policy. In a shared process the first import of gx_core wins and every later
     # module silently runs against the first module's tree, which showed up as a release
     # descriptor from the wrong temporary directory rather than as a wrong answer.
+    gate = json.loads((root / "acceptance/station_release_gate.json").read_bytes())
+    replacements = gate["suites"]["science_plugins"].get("superseded_tests", {})
+    sys.path[:0] = list(map(str, imports))
     worst = 0
     for module in modules:
         print(f"=== {module}", flush=True)
-        code = subprocess.call([sys.executable, "-B", "-m", "unittest", "-v", module],
+        cases = [module]
+        if any(key.startswith(module + ".") for key in replacements):
+            discovered = names(unittest.defaultTestLoader.loadTestsFromName(module))
+            cases = [active for name in discovered for active in replacements.get(name, [name])]
+        code = subprocess.call([sys.executable, "-B", "-m", "unittest", "-v", *cases],
                                cwd=root, env=env)
         worst = worst or code
     return worst

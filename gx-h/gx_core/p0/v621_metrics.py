@@ -21,8 +21,11 @@ OPERANDS = {"integer/1": ("pointer",), "decimal/1": ("pointer",),
             "ratio/1": ("numerator", "denominator"), "difference/1": ("left", "right")}
 NAME = re.compile(r"[A-Za-z][A-Za-z0-9_.-]{0,63}")
 TAG = re.compile(r"\{\{metric:([^{}]+)\}\}")
+# Inspect only a unit immediately following an explicitly bound metric slot.
+_UNIT_ATOM = r"(?:[a-zA-ZµμÅ°Δ%]+)(?:(?:\*\*|\^)[+-]?\d+|[⁰¹²³⁴⁵⁶⁷⁸⁹⁻⁺]+)?"
+TAG_AND_SUFFIX = re.compile(TAG.pattern + rf"(?P<suffix>[ \t]*(?P<unit>{_UNIT_ATOM}(?:[*/·]{_UNIT_ATOM})*))?")
+_SI_SYMBOL = re.compile(r"[µμmunpkMGT]?(?:V|A|g|m|s|K|Pa|Hz|L|mol|eV|M)")
 ROW_CITATION = re.compile(r"(?<![a-zA-Z0-9_])(?P<source>gxa_[a-zA-Z0-9_-]+)#(?P<key>[a-zA-Z0-9_-]+)")
-JSON_LOCATOR = re.compile(r"(?<![A-Za-z0-9_/])(?:/[A-Za-z0-9_~-]+){2,}")
 NUMBER = re.compile(r"(?<![a-zA-Z_\d])[+−-]?(?:\d+(?:\.\d+)?|\.\d+)(?:[eE][+-]?\d+)?")
 # File names, accessions, calendar years, entity refs and structural/workflow labels are not scientific measurements.
 IDENTIFIER = re.compile(
@@ -270,6 +273,9 @@ def from_output(conn, rid, ref, *, evidence_summary=None):
                  method=adm["capability"], admission_sha256=sealed["admission_hash"],
                  manifest_sha256=sealed["manifest_hash"], provenance_cursor=adm.get("provenance_cursor"),
                  inputs=binding["source_inputs"])
+    from adapters.scientific.method_contracts import metric_scope_sources
+    from .v623_endpoint_use import extract_doc_conditions
+    scope_sources = metric_scope_sources(adm, name)
     readers = {}
     metrics = []
     for key, spec in specs.items():
@@ -291,7 +297,16 @@ def from_output(conn, rid, ref, *, evidence_summary=None):
             item.update(schema=SCHEMA, **fields)
         except (GxError, ValueError, ArithmeticError, KeyError, IndexError, TypeError, UnicodeError, csv.Error) as exc:
             item.update(schema=MISSING, reason=str(exc), reader=spec["reader"])
+        # The signed endpoint, pinned output and original selector define the durable receipt ID.
+        # Scope annotations are reconstructed from those same sealed bytes for every consumer.
         item["metric_ref"] = "metric_" + ids.sha256_of_obj(item)
+        if item["schema"] == SCHEMA and (pointer := scope_sources.get(key)):
+            try:
+                context = _fact(readers[spec["reader"]], pointer)
+            except (KeyError, IndexError, TypeError):
+                context = None
+            conditions = json.loads(json.dumps(extract_doc_conditions(context), default=_json_number))
+            item.update(condition_source_pointer=pointer, conditions=conditions, scope={**item["scope"], **conditions})
         metrics.append(item)
     if evidence_summary is not None and "json/1" in readers:
         from . import evidence_statistics
@@ -744,10 +759,26 @@ def _substitute_tags(text, metrics, without_tags, *, used=None, report=False, fi
             attr, eq, expected = check.partition("=")
             if not eq or attr not in values or str(values[attr]) != expected:
                 raise SchemaInvalid("Metric assertion differs from the named output's value, unit or scope")
-        # A physical unit immediately appended to a rendered number is part of the quantitative assertion.
-        suffix = re.match(r"\s*(%|[µμmunpkMGT]?(?:V|A|g|m|s|K|Pa|Hz|L|mol|eV)|Å)(?![\w])", text[match.end():])
-        if suffix and suffix[1] != item["unit"]:
-            raise SchemaInvalid("Metric suffix uses a different unit than the named output")
+        from .scientific_units import convert_value, unit_spec
+        token = match["unit"]
+        suffix = match["suffix"] or ""
+        display = item["display"]
+        # The lexical boundary belongs to the template, so ordinary words which
+        # also happen to be Pint aliases remain prose. Compare the entire unit.
+        symbol = re.match(r"[a-zA-ZµμÅ°Δ%]+", token)[0] if token else ""
+        parsed = unit_spec(token)
+        next_char = match.string[match.end():].lstrip()[:1]
+        unit_name = parsed is not None and (not next_char.isalpha() or (token.isalpha() and str(parsed[0]) == token))
+        if token == item["unit"]:
+            suffix = ""
+        elif unit_name or _UNIT_AFTER_ID.fullmatch(symbol) or _SI_SYMBOL.fullmatch(symbol):
+            value = convert_value(item.get("raw_value", item.get("value")), item["unit"], token)
+            if value is None:
+                raise SchemaInvalid("Metric suffix uses a different unit than the named output")
+            # Keep the verified presentation for the original unit. A conversion
+            # retains the stored value separately and changes just this display.
+            display = format(value, "f") + " " + token
+            suffix = ""
         if single:
             for field, actual in item["scope"].items():
                 if isinstance(actual, str):
@@ -756,7 +787,7 @@ def _substitute_tags(text, metrics, without_tags, *, used=None, report=False, fi
                         raise SchemaInvalid("Metric prose declares a different selection scope")
         if used is not None:
             used[item["metric_ref"]] = item
-        return item["display"]
+        return display + suffix
     def project(match):
         try:
             return replace(match)
@@ -769,7 +800,7 @@ def _substitute_tags(text, metrics, without_tags, *, used=None, report=False, fi
                                              "pointer": field}) from exc
             raise
 
-    rendered = TAG.sub(project, text)
+    rendered = TAG_AND_SUFFIX.sub(project, text)
     if report:
         return rendered.replace("{{metric:", "[Malformed metric citation] ")
     if "{{metric:" in rendered:
@@ -884,80 +915,14 @@ def measured_statement(metrics):
     return "; ".join(m["metric_id"] + " = " + m["display"] for m in metrics) + "."
 
 
-def _scope_coordinates(text, source_refs, metrics):
-    # A model/entity label on the original can be grounded by a named output only
-    # when the registered selection is pinned to those exact input bytes.
-    spans = set()
-    translations = {"model": ("model", "模型"), "entity": ("entity", "实体", "實體")}
-    for metric in metrics:
-        scope = metric.get("scope", {})
-        own_output = metric["artifact_ref"] in source_refs
-        original = any(p["artifact_ref"] in source_refs and p["sha256"] == scope.get("input_sha256")
-                       for p in metric.get("inputs", ()))
-        for key, value in scope.items():
-            if not own_output and not (original and key in translations):
-                continue
-            if not re.fullmatch(r"-?\d+(?:\.\d+)?", str(value)):
-                continue
-            for label in translations.get(key, (key,)):
-                selector = r"(?<![A-Za-z0-9_])" + re.escape(label) + r"(?:\s*[:=]\s*|\s+)"
-                selector += re.escape(str(value)) + r"(?![A-Za-z0-9_]|[.,]\d)"
-                spans.update(m.span() for m in re.finditer(selector, text, flags=re.I))
-    return spans
-
-
-def _background_numbers(text):
-    """A dimensional reading or equation needs its quoted context or a named metric."""
-    for match in NUMBER.finditer(text):
-        if not _quantity_context(text, match):
-            yield match[0], match.span()
-
-
-def _read_document_scalars(conn, use, ref, receipt_id):
-    """Only a confirmed original passage supplies literal quantities for an author's paraphrase."""
-    from . import evidence_delivery
-    source = conn.execute("""SELECT 1 FROM sources WHERE namespace=? AND blob_artifact_ref=?
-        AND version=blob_sha256 AND kind!='json'""", (use.scope_id, ref)).fetchone()
-    if not source:
-        return set()
-    assessment = use.assess(ref, "ENDORSE_QUALITATIVE")
-    if assessment.status != "ELIGIBLE":
-        return set()
-    receipts = [r for r in assessment.provenance_basis["receipts"]
-                if r["reader_id"] == r["recipient_id"] == use.recipient_seat and r["delivery_kind"] == "RAW_SPAN"
-                and (receipt_id is None or r["range_spec"].get("receipt_id") == receipt_id)]
-    rows = evidence_delivery.recipient_receipts(conn, use.scope_id, use.as_of_seq, use.recipient_seat,
-                                               ref, metadata=receipts)
-    return {key for row in rows for key, _ in _background_numbers(row["text"])}
-
-
-def _report_source_spans(conn, rid, bundle, metrics, *, live, received):
-    """Recognize delivered row citations, verified method coordinates and actual JSON paths."""
+def _report_citations(conn, rid, *, live, received):
+    """Validate explicit endpoint row locators against the rows delivered to this seat."""
     allowed = None
-    documents = {}
 
-    # Only this finding's authorized references may supply its publication metadata.
-    from . import harness_policy
-    cite_originals = live and harness_policy.current(conn, rid)
-    bibliography = {}
-    def bibliography_spans(text, refs):
-        from adapters.scientific import published_documents
-        for ref in refs:
-            if ref not in bibliography:
-                bibliography[ref] = []
-                source = conn.execute("""SELECT blob_sha256 FROM sources WHERE namespace=? AND blob_artifact_ref=?
-                        AND kind='jats' AND status='PARSED' AND version=blob_sha256
-                        LIMIT 1""", (rid, ref)).fetchone()
-                from .v62_sources import EvidenceQuery
-                if source and EvidenceQuery.current(conn, rid, 'LEAD').source(ref).status == 'ELIGIBLE':
-                    raw = ArtifactService(conn).read_bytes(ref, expected_sha256=source[0])
-                    bibliography[ref] = published_documents.jats_citation_patterns(raw, source[0])
-        yield from published_documents.cited_bibliography_spans(text, ((r,bibliography[r]) for r in refs))
-
-    def spans(text, source_refs, pointer):
+    def check(text, source_refs, pointer):
         nonlocal allowed
         if not live:
-            return []
+            return
         matches = list(ROW_CITATION.finditer(text))
         if matches and allowed is None:
             from . import v623_endpoints
@@ -972,122 +937,54 @@ def _report_source_spans(conn, rid, bundle, metrics, *, live, received):
                 raise SchemaInvalid(f"At {pointer}, row citation {match[0]!r} must identify a received "
                                     "row on the cited source", details={"pointer": pointer,
                                     "category": "module_report_structure"})
-        proven = _scope_coordinates(text, source_refs, metrics)
-        proven.update(match.span() for match in matches)
-        if cite_originals and NUMBER.search(text):
-            proven.update(bibliography_spans(text, source_refs))
-        for locator in JSON_LOCATOR.finditer(text):
-            if not any(ch.isdigit() for ch in locator[0]):
-                continue
-            for ref in source_refs:
-                if ref not in documents:
-                    from .v6_goal import _is_json_artifact
-                    assets = ArtifactService(conn)
-                    meta = assets.describe(ref)
-                    documents[ref] = None
-                    if meta["bytes"] <= METRIC_READER_BYTES and _is_json_artifact(meta):
-                        documents[ref] = assets.read_json(ref)
-                try:
-                    _fact(documents[ref], locator[0])
-                except KeyError:
-                    continue
-                proven.add(locator.span())
-                break
-        return proven
-
-    return spans
+    return check
 
 
 def render_report(conn, rid, bundle, *, current=False, auto_endpoints=False, metric_refs=(), qualitative_notes=()):
-    """Only a finding's own citations may supply its numerical statements."""
+    """Render formal readings from bound sources and retain author-attributed narrative."""
     cache = {}
-    methods = _method_identifiers(conn, rid)
     fields = {}
     selected = {}
     quotations = []
     reads = None
-    document_scalars = {}
     source_refs = {source["artifact_ref"] for source in bundle["sources"]}
     stats = []
     metrics = _cited(conn, rid, [s["artifact_ref"] for s in bundle["sources"]], cache, evidence_summary=stats)
     if stats:
         bundle["evidence_summary"] = stats
     from . import v62_native, v62_sources, v623_exposure
-    bindings = {s["artifact_ref"] for s in bundle["sources"]
-                if s.get("kind") in (v62_sources.EXTRACTION, v62_sources.REVIEW_RECORD)}
     author = bundle.get("author", {})
     identity = {k: author[k] for k in ("task_id", "lease_id", "thread_id", "turn_id") if k in author}
     received = (v623_exposure.received(conn, run_id=rid, **identity, by_source=True)
                 if auto_endpoints and len(identity) == 4 else {})
-    source_spans = _report_source_spans(conn, rid, bundle, metrics, live=auto_endpoints, received=received)
-    # Registered quotations and catalog records carry their own attribution checks.
-    # Ordinary originals are free-form background unless a finding cites a specific metric row.
-    attributed_refs = {source["artifact_ref"] for source in bundle["sources"]
-                       if any(proof.get("tool") in (*v62_native.SOURCE_TOOLS, v62_native.QUERY)
-                              for proof in source.get("receipts", ()))}
-    struct_cache = {}
-    bundle_structural_context = _build_structural_context(conn, rid, source_refs, struct_cache)
-    structural_refs = {s["artifact_ref"] for s in bundle["sources"]
-                       if struct_cache.get(s["artifact_ref"]) or s.get("kind") in
-                       ("gx_target_spec", "gx_candidate_cohort", "candidate_cohort")}
+    check_citations = _report_citations(conn, rid, live=auto_endpoints, received=received)
+    if not (current and auto_endpoints):
+        methods = _method_identifiers(conn, rid)
+        structural_context = _build_structural_context(conn, rid, source_refs)
     for index, finding in enumerate(bundle["findings"]):
-        quote = None
         entries = _cited(conn, rid, finding["source_refs"], cache)
         used = {}
         pointer = f"/findings/{index}/text"
-        cited_spans = source_spans(finding["text"], finding["source_refs"], pointer)
-        try:
-            text = _render(
-                finding["text"],
-                entries,
-                methods,
-                protected=cited_spans,
-                used=used,
-                field=pointer,
-                structural_context=bundle_structural_context,
-            )
-        except SchemaInvalid as error:
-            # A verified quotation is a source attribution, never an executed measurement.
-            if reads is None:
-                reads = v62_native.operation_receipts(conn, rid, bundle["module_instance_id"])
-            quote = v62_sources.report_quotation(conn, rid, bundle["scope"], finding, reads)
-            if not quote and auto_endpoints and current and (structural_refs.intersection(finding["source_refs"]) or
-                    (attributed_refs.isdisjoint(finding["source_refs"]) and not ROW_CITATION.search(finding["text"]))):
-                # The author owns this interpretation. Only explicit metric citations
-                # select readings, and must resolve on this finding's own source.
-                text = _substitute_tags(finding["text"], entries, TAG.sub("", finding["text"]),
-                                        used=used, field=pointer)
-            elif not quote and ((auto_endpoints and entries and not cited_spans and "{{metric:" not in finding["text"]) or (
-                isinstance(bundle.get("short_answer"), dict) and "{{metric:" not in finding["text"]
-            ) or (
-                finding.get("kind") == "counterevidence" and not entries and "{{metric:" not in finding["text"]
-            )):
-                # Free observations, lightweight consultation short answers, and substantive counterevidence
-                # citing raw non-metric sources stay verbatim (tagged UNVERIFIED) without burning a retry.
-                text = finding["text"]
-            else:
-                if current and "metric" not in error.details:
-                    error.details["category"] = "module_report_structure"
-                spans = [quote["finding_span"]] if quote else []
-                if auto_endpoints and current and not entries and author.get("thread_id"):
-                    use = v62_sources.EvidenceQuery.current(conn, rid, author["thread_id"])
-                    known = set()
-                    passages = dict.fromkeys(finding["source_refs"])
-                    if bindings.intersection(passages):
-                        # A pinned extract cannot borrow numbers from other reads of the document.
-                        passages = ({quote["source_ref"]: quote["receipt_id"]}
-                                    if quote and quote.get("evidence_ref") in bindings else {})
-                    for item in passages.items():
-                        if item not in document_scalars:
-                            document_scalars[item] = _read_document_scalars(conn, use, *item)
-                        known.update(document_scalars[item])
-                    spans.extend(span for key, span in _background_numbers(finding["text"]) if key in known)
-                if not spans:
-                    raise
-                try:
-                    text = _render(finding["text"], entries, methods, protected=[*cited_spans, *spans], used=used,
-                                   field=pointer, structural_context=bundle_structural_context)
-                except SchemaInvalid as error:
+        check_citations(finding["text"], finding["source_refs"], pointer)
+        if reads is None:
+            reads = v62_native.operation_receipts(conn, rid, bundle["module_instance_id"])
+        quote = v62_sources.report_quotation(conn, rid, bundle["scope"], finding, reads)
+        if quote and current and auto_endpoints:
+            from . import evidence_delivery
+            if not evidence_delivery.original_inspected(conn, rid, v62_sources.head_seq(conn),
+                    author.get("thread_id"), quote["source_ref"], quote["segment_id"]):
+                quote = None
+        if current and auto_endpoints:
+            text = _substitute_tags(finding["text"], entries, TAG.sub("", finding["text"]), used=used, field=pointer)
+        else:
+            try:
+                text = _render(finding["text"], entries, methods, used=used, field=pointer,
+                               protected=[quote["finding_span"]] if quote else (), structural_context=structural_context)
+            except SchemaInvalid as error:
+                if not TAG.search(finding["text"]) and (isinstance(bundle.get("short_answer"), dict)
+                                                        or (finding.get("kind") == "counterevidence" and not entries)):
+                    text = finding["text"]
+                else:
                     if current and "metric" not in error.details:
                         error.details["category"] = "module_report_structure"
                     raise
@@ -1174,13 +1071,12 @@ def render_report(conn, rid, bundle, *, current=False, auto_endpoints=False, met
             projected = []
             for index, part in enumerate(bundle[key]):
                 pointer = f"/{key}/{index}"
-                spans = source_spans(part, source_refs, pointer)
-                if current and auto_endpoints and (structural_refs or not ROW_CITATION.search(part)):
+                check_citations(part, source_refs, pointer)
+                if current and auto_endpoints:
                     # These sections describe limitations and future work, not measured findings.
                     projected.append(_substitute_tags(part, metrics, TAG.sub("", part), field=pointer))
                 else:
-                    projected.append(_render(part, metrics, methods, protected=spans, field=pointer,
-                                             structural_context=bundle_structural_context))
+                    projected.append(_render(part, metrics, methods, field=pointer, structural_context=structural_context))
             bundle[key] = projected
         except SchemaInvalid as error:
             if current and "metric" not in error.details:

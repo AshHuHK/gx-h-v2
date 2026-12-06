@@ -1,9 +1,9 @@
 """Independent experimental dissociation-constant coverage for candidate/target scopes."""
 import math
 
+from gx_core.p0.scientific_units import convert_value
 
 DIMENSION = "experimental_binding_kd"
-CONCENTRATION_UNITS = {"pM", "nM", "µM", "μM", "uM", "mM", "M"}
 
 
 def kd_metric(row):
@@ -32,7 +32,8 @@ def measured_rows(document, ref, sha):
             if not isinstance(score, dict) or not kd_metric(score):
                 continue
             value, unit = score.get("value"), score.get("unit")
-            if not name or type(value) not in (int, float) or not math.isfinite(value) or value <= 0 or unit not in CONCENTRATION_UNITS:
+            if (not name or type(value) not in (int, float) or not math.isfinite(value)
+                    or value <= 0 or convert_value(value, unit, "M") is None):
                 continue
             yield {"candidate": name, "canonical_entity_key": member.get("canonical_entity_key") or name,
                    "criteria_sha256": member.get("criteria_sha256") or lineage.get("evaluation_criteria_sha256")

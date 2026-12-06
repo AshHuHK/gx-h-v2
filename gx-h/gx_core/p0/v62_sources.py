@@ -682,7 +682,7 @@ class EvidenceQuery:
                 continue
             external = delivered.get("external_endpoint") or {}
             if external.get("metric_ref") == metric_ref:
-                return external
+                return metric if metric.get("condition_source_pointer") else external
             if metric and (delivered.get("metric_ref") == metric_ref or
                            v623_endpoints.row_matches(compact, delivered.get("row"))):
                 return metric

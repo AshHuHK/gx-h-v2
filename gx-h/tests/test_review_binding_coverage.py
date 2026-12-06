@@ -31,8 +31,8 @@ class ScopedBindingCoverage(unittest.TestCase):
         cases = [roles.RoleEvidenceExport.row(self, name, f"eval-{name}", "candidate_eval") for name in ("A", "B")]
         self.settle(study, "gxj_candidates", "colabfold-af2-fold", {"cohort.json": self.cohort(cases)})
 
-        def observe(name, value, target_sha):
-            score = {"metric": "kd_nm", "value": value, "unit": "nM", "capability": "binding-assay@1",
+        def observe(name, value, target_sha, unit="nM"):
+            score = {"metric": "kd_nm", "value": value, "unit": unit, "capability": "binding-assay@1",
                      "scope": {"criteria_sha256": rule, "target_spec_sha256": target_sha}}
             document = self.cohort([{"candidate_id": name, "canonical_entity_key": name,
                                      "chemistry":"linear", "eval_role":"candidate_eval", "scores": [score]}])
@@ -50,9 +50,12 @@ class ScopedBindingCoverage(unittest.TestCase):
 
         b = observe("B", 4.8, target)
         wrong = observe("A", 3.1, "e" * 64)
+        length = observe("A", 0.75, target, unit="nm")
         table = evidence_audit_closeout.build_evidence_table(study.conn, study.run_id)
         self.assertEqual(in_scope(table), {"A": ("UNASSESSED", None, None), "B": ("OBSERVED_NO_THRESHOLD", 4.8, b)})
         self.assertTrue(any(r.get("source_artifact_ref") == wrong for r in table["rows"]))
+        self.assertFalse(any(r.get("source_artifact_ref") == length for r in table["rows"]
+                             if r["dimension"] == "experimental_binding_kd"))
         a = observe("A", 2.6, target) if complete else None
         # The instrument posted readings after delivery of the original Lead brief.
         # Resume from the fresh, acknowledged context containing those readings.

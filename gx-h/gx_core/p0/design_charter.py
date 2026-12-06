@@ -697,8 +697,9 @@ def promote_to_domain_default(
 
 
 def read_condition_doc(assets, ref):
+    from .scientific_units import json_decimal
     try:
-        doc = assets.read_json(ref)
+        doc = json.loads(assets.read_bytes(ref), parse_float=json_decimal)
     except (GxError, OSError, ValueError):
         return {}
     return doc if isinstance(doc, Mapping) else {}
@@ -746,18 +747,36 @@ def freeze_branch_versions(conn, run_id, graph, ops, adoptions, visible_refs, de
 
 
 def declared_conditions(doc):
-    if doc.get("schema") == "gx.glycosidase_activity_assay/1":
-        return {name: {"required_value": doc[name], "role": "specified"}
-                for name in ("parent_id", "substrate_id", "temperature_c", "ph", "duration_minutes")
-                if name in doc}
-    fields = doc.get("conditions")
+    from adapters.scientific.condition_fields import condition_fields
+    fields = condition_fields(doc)
     if not isinstance(fields, Mapping):
         return {}
-    return {key: {k: value[k] for k in ("role", "required_value", "unit") if k in value}
+    return {key: {k: value[k] for k in ("role", "required_value", "unit", "quantity_kind") if k in value}
             for key, value in fields.items() if isinstance(value, Mapping) and "required_value" in value}
 
 
-def condition_slice(conn, branch_id, versions, entries, parameters, projections):
+def _parameter_subscription(condition, raw_parameter, fixed_unit):
+    """Resolve the scalar once. The receipt retains the original and its unit declaration."""
+    from .scientific_units import canonical_quantity, convert_value, numeric_value, unit_spec, worker_scalar
+    expected = condition["required_value"]
+    source_unit = condition.get("unit") or fixed_unit
+    kind = condition.get("quantity_kind")
+    record = {"required_value": expected, "bound_parameter": raw_parameter}
+    if source_unit is None and numeric_value(expected) is None:
+        return record, record
+    value = convert_value(raw_parameter, source_unit, fixed_unit, quantity_kind=kind)
+    required = canonical_quantity(expected, source_unit, kind)
+    record.update(source_unit=source_unit, parameter_unit=fixed_unit, raw_parameter=raw_parameter)
+    if value is None or required is None:
+        target = unit_spec(fixed_unit, kind)
+        record["unit_status"] = ("UNIT_INCOMPATIBLE" if required and target and required["kind"] != target[1]
+                                 else "UNIT_UNKNOWN")
+        return record, record
+    record.update(unit_status="RESOLVED", bound_parameter=worker_scalar(value))
+    return record, {"required": required, "parameter": canonical_quantity(value, fixed_unit, kind)}
+
+
+def condition_slice(conn, branch_id, versions, entries, parameters, projections, *, parameter_units=None):
     """Keep original versions for attribution. Only bound ports and parameters enter the slice."""
     if not versions and not projections:
         return None
@@ -776,31 +795,63 @@ def condition_slice(conn, branch_id, versions, entries, parameters, projections)
 
     ports = {entry["role"]: {"source_role": bound_role(entry["role"], entry["artifact_ref"]), "sha256": entry["sha256"]}
              for entry in entries if entry["artifact_ref"] in roles_by_ref}
-    subscribed = {name: {"required_value": c["required_value"], "bound_parameter": parameters[name]}
-                  for name, c in conditions.items() if name in parameters}
+    subscribed, physical = {}, {}
+    parameter_units = parameter_units or {}
+    for name in conditions.keys() & parameters.keys():
+        fixed_unit = parameter_units.get(name)
+        subscribed[name], physical[name] = _parameter_subscription(conditions[name], parameters[name], fixed_unit)
     for port, view in projections.items():
         role = bound_role(port, view["source_ref"])
         ports[port] = {"source_role": role, "sha256": view["slice_sha256"], "adapter": view["adapter"]}
         if role == "research_conditions":
             for field in view["fields"]:
-                subscribed[field] = {"required_value": conditions.get(field, {}).get("required_value")}
+                if field not in subscribed:
+                    subscribed[field] = physical[field] = {"required_value": conditions.get(field, {}).get("required_value")}
     return {"schema": "gx.research_condition_slice/1", "branch_id": branch_id, "versions": versions, "conditions": conditions,
             "bound_ports": ports, "projected_inputs": projections, "subscribed": subscribed,
-            "slice_sha256": ids.sha256_of_obj({"ports": ports, "parameters": subscribed})}
+            "slice_sha256": ids.sha256_of_obj({"ports": ports, "parameters": physical})}
+
+
+def _reading_scope(condition, reading, *, required_unit, implicit_unit, missing):
+    from .scientific_units import canonical_quantity, convert_value, numeric_value
+    if reading is None:
+        return missing, None
+    observed, unit = ((reading.get("value"), reading.get("unit"))
+                      if isinstance(reading, Mapping) else (reading, implicit_unit))
+    expected = condition["required_value"]
+    if not required_unit and not unit and numeric_value(expected) is None:
+        return ("MATCH" if expected == observed else "MISMATCH"), None
+    kind = condition.get("quantity_kind")
+    required = canonical_quantity(expected, required_unit, kind)
+    actual = canonical_quantity(observed, unit, reading.get("quantity_kind", kind) if isinstance(reading, Mapping) else kind)
+    if required is None or actual is None:
+        return "UNASSESSED", "UNIT_UNKNOWN"
+    if actual == required:
+        return "MATCH", None
+    # A nonterminating physical conversion reaches the worker as an exact
+    # decimal argv literal. Compare in that wire unit at the same precision.
+    equivalent = actual["kind"] == required["kind"] and numeric_value(observed) == convert_value(
+        expected, required_unit, unit, quantity_kind=kind)
+    return ("MATCH" if equivalent else "MISMATCH"), None
 
 
 def condition_readings(subscription, *, model_inputs, observations):
     """Model use and independent observations are separate, explicitly evidenced facts."""
+    from adapters.scientific.condition_fields import intrinsic_scale
     readings = {}
     for name, condition in subscription["conditions"].items():
-        actual = model_inputs.get(name)
-        observed = observations.get(name)
-        expected = condition["required_value"]
-        readings[name] = {**condition, "model_input": actual, "observed": observed,
-                          "model_scope": ("UNKNOWN" if actual is None else
-                                          "MATCH" if actual == expected else "MISMATCH"),
-                          "observation_scope": ("UNASSESSED" if observed is None else
-                                                "MATCH" if observed == expected else "MISMATCH")}
+        intrinsic = intrinsic_scale(name, condition)
+        worker_unit = subscription.get("subscribed", {}).get(name, {}).get("parameter_unit") or intrinsic
+        record = dict(condition, model_input=model_inputs.get(name), observed=observations.get(name))
+        for prefix, reading, implicit_unit, missing in (
+                ("model", record["model_input"], worker_unit, "UNKNOWN"),
+                ("observation", record["observed"], intrinsic, "UNASSESSED")):
+            status, reason = _reading_scope(condition, reading, required_unit=condition.get("unit") or worker_unit,
+                                            implicit_unit=implicit_unit, missing=missing)
+            record[prefix + "_scope"] = status
+            if reason:
+                record[prefix + "_reason"] = reason
+        readings[name] = record
     return readings
 
 
@@ -812,6 +863,7 @@ def collect_condition_facts(subscription, prepared_outputs):
     arbitrary input that happens to contain these keys cannot attest either fact.
     """
     from ..artifacts.tabular import parsed_content_type
+    from .scientific_units import json_decimal
     actual, observed, evidence = {}, {}, []
     if not subscription["conditions"]:
         return {}, []
@@ -823,7 +875,7 @@ def collect_condition_facts(subscription, prepared_outputs):
         if media != "application/json" and not media.endswith("+json"):
             continue
         try:
-            doc = json.loads(prepared.staged_path.read_bytes())
+            doc = json.loads(prepared.staged_path.read_bytes(), parse_float=json_decimal)
         except (ValueError, OSError):
             continue
         if not isinstance(doc, dict):
@@ -849,6 +901,18 @@ def collect_condition_facts(subscription, prepared_outputs):
     return condition_readings(subscription, model_inputs=actual, observations=observed), evidence
 
 
+def _same_requirement(earlier, later):
+    if earlier is None or later is None:
+        return earlier is later
+    fields = ("required_value", "unit", "quantity_kind")
+    if all(earlier.get(k) == later.get(k) for k in fields):
+        return True
+    status, _ = _reading_scope(earlier, {"value": later["required_value"], "unit": later.get("unit"),
+                                         "quantity_kind": later.get("quantity_kind")},
+                               required_unit=earlier.get("unit"), implicit_unit=None, missing="UNKNOWN")
+    return status == "MATCH"
+
+
 def _changed_scope(conn, run_id, cursor, facts):
     """Compare only the job's subscribed fields with immutable adoption events visible here."""
     changed = {}
@@ -867,8 +931,7 @@ def _changed_scope(conn, run_id, cursor, facts):
         if role == "research_conditions":
             fields = latest.get("declared_conditions", {})
             affected = sorted(k for k in facts["condition_dependencies"]
-                              if fields.get(k, {}).get("required_value") != facts["conditions"].get(k, {}).get("required_value")
-                              or fields.get(k, {}).get("unit") != facts["conditions"].get(k, {}).get("unit"))
+                              if not _same_requirement(facts["conditions"].get(k), fields.get(k)))
             if not affected:
                 continue
         else:
@@ -932,7 +995,8 @@ def settled_condition_uses(conn, run_id, cursor, visible_nodes, settlements):
         native = results.get(use["job_id"], {}).get("conditions", {})
         readings = condition_readings(subscription, model_inputs={k: v["model_input"] for k, v in native.items()},
                                       observations={k: v["observed"] for k, v in native.items()})
-        uses.append({"node_id": node, "branch_id": use["branch_id"], "job_id": use["job_id"],
+        support = results.get(use["job_id"], {}).get("current_evidence")
+        uses.append({**({"current_evidence": support} if support else {}), "node_id": node, "branch_id": use["branch_id"], "job_id": use["job_id"],
                      "source_settlement_event_id": job_cursor, "node_settled_event_id": event_id,
                      "reused_from": use.get("reused_from"), "condition_version": subscription["versions"]["research_conditions"],
                      "conditions": {k: {field: value for field, value in reading.items() if field not in ("model_input","observed")}

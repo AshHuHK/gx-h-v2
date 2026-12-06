@@ -82,6 +82,8 @@ def compact_rows(metrics, source_ref=None):
             length += 1
         key = digest[:length]
         row = {"key": key, "id": m["metric_id"], "value": m["display"], "unit": m["unit"]}
+        if m.get("condition_source_pointer"):
+            row["conditions"] = m["conditions"]
         if include_object and obj_label:
             row["object"] = obj_label
         if source_ref:

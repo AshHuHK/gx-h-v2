@@ -34,7 +34,7 @@ def acquired(sample, **more):
 
 
 def start_series_goal(case, conn, tmp, *, effort="quick", run_key="mixed", readings=None, extra_files=(),
-                      historical_replay=False):
+                      historical_replay=False, module_policy=None):
     deployment = tmp / "release"
     installed = deployment / "plugins/installed"
     shutil.copytree(config.CONFIG_DIR, deployment / "config")
@@ -52,6 +52,8 @@ def start_series_goal(case, conn, tmp, *, effort="quick", run_key="mixed", readi
             "objective": "Summarize the observed series and estimate the next reading",
             "plugins": ["org.example.instrument-series@1.0.0"], "capabilities": [METHOD],
             "input_files": [{"role": "readings", "path": str(path)}, *extra_files]}
+    if module_policy is not None:
+        spec["module_policy"] = module_policy
     if historical_replay:
         spec.update(evidence_policy="gx.evidence/6.2.1", historical_replay=True)
     run = v6_goal.start(conn, spec, run_key=run_key, current=None)["run_id"]

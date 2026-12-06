@@ -158,7 +158,7 @@ class ConditionSettlement(unittest.TestCase):
         charter = work / "requirements.json"
         charter.write_text(json.dumps({"schema": "gx.research_conditions/1", "conditions":
                                        {"ph": {"role": "fixed", "required_value": 5.5, "unit": "pH"}}}))
-        self.run, raw = series.start_series_goal(self, db, work, readings={
+        self.run, raw = series.start_series_goal(self, db, work, effort="medium", module_policy={"brief_bytes":8000}, readings={
             "schema":"instrument/1", "readings":[1,2], "model_ph":7, "meter_ph":5.5},
             extra_files=[{"role":"conditions","path":str(charter),"media_type":"application/json"}])
         inputs = json.loads(db.execute("SELECT inputs_json FROM runs WHERE run_id=?",(self.run,)).fetchone()[0])
@@ -204,7 +204,20 @@ class ConditionSettlement(unittest.TestCase):
         v6_goal.record_observation(db, self.run, version, source="scope-reviewed")
         task = v6_goal.ensure_task(db,self.run)
         brief = json.loads(db.execute("SELECT input_json FROM tasks WHERE task_id=?",(task,)).fetchone()[0])["brief"]
-        self.assertEqual(brief["scientific_settlements"],view)
+        from gx_core.p0 import v62_lead, v6_native
+        packet = brief
+        self.assertLessEqual(len(v6_native.PREFIX.encode()) + v62_lead._size(packet), 8000)
+        card, = packet["condition_uses"]
+        self.assertEqual(card["conditions"]["ph"]["observation_scope"], "MATCH")
+        self.assertEqual(card["current_evidence"]["status"], "UNASSESSED")
+        self.assertEqual(card["current_evidence"]["unavailable_dependencies"][raw]["reason_code"], "SOURCE_RETRACTED")
+        summary = packet["condition_support_summary"]
+        self.assertGreaterEqual(summary["reasons"]["SOURCE_RETRACTED"], 1)
+        self.assertGreaterEqual(summary["recorded_observation_scopes"]["MATCH"], 1)
+        detail = asset.read_json(packet["full_brief_ref"])
+        self.assertEqual(detail["trigger"]["through_cursor"], packet["trigger"]["through_cursor"])
+        self.assertEqual(detail["scientific_settlements"][0], result)
+        self.assertEqual(detail["condition_uses"][0]["node_id"], card["node_id"])
 
     def test_bound_governing_document_reuses_only_its_subscribed_fields(self):
         from shutil import copytree

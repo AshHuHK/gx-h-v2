@@ -14,7 +14,9 @@ def science_contract(capability):
     # The stability comparison supplies the variant panel used to pair samples.
     # The stage-aware workers additionally consume the bound context and assay.
     conditions = ["review_context", "assay"] if capability.endswith(("@3", "@4")) else []
-    return {"version": "gx.glycosidase.review-claims/1", "claim_dependencies": {"report.json": {
+    return {"version": "gx.glycosidase.review-claims/1",
+            "metric_scopes": {"report.json": {"n_target_observed_variants": "/target_endpoint_evaluation/target_endpoint"}},
+            "claim_dependencies": {"report.json": {
         "panel": {"required_roles": ["stability"], "metrics": ["n_variants"]},
         "model_ranking": {"required_roles": ["stability", *MODEL_INPUT_ROLES]},
         "observations": {"required_roles": ["stability", "measurements"], "metrics": ["n_observed_variants"]},

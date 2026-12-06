@@ -1963,7 +1963,10 @@ ATOM 10 C CB SER A 2 A 20 10.0 -0.8 1.2 1.0
                 _publish_file(conn_c, assets_c, run_id=rid_c, namespace=f"{rid_c}/jobs/gxj_1m", rel_path="candidate-cohort.json", src=coh_1m, kind="gx_candidate_cohort", job_id="gxj_1m")
                 ev_c = evidence_audit_closeout.build_evidence_table(conn_c, rid_c)
                 self.assertEqual(ev_c["molecule_adjudications"][0]["molecule_verdict"], "PROMOTABLE")
-                self.assertEqual(ev_c["summary_facts"]["promotable_candidates"], ["EXPLORE1"])
+                self.assertEqual(ev_c["molecule_adjudications"][0]["candidate"], "EXPLORE1")
+                self.assertIsNone(ev_c["molecule_adjudications"][0]["target_spec_sha256"])
+                self.assertTrue(ev_c["summary_facts"]["promotable_candidates_scope_required"])
+                self.assertEqual(ev_c["summary_facts"]["promotable_candidates"], [])
             finally:
                 conn_c.close()
 

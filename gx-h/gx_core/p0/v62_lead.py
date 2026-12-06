@@ -1,4 +1,6 @@
 """Lead visibility and delivery size for a Goal with research modules."""
+from collections import Counter
+
 from ..artifacts import ArtifactService, document_origin
 from ..domain import ids
 from ..persistence import store
@@ -169,8 +171,6 @@ def deliver(conn, brief, limit):
     ref = artifact.artifact_ref
     full = {**brief, "full_brief_ref": ref, "evidence_refs": list(dict.fromkeys([*brief["evidence_refs"], ref]))}
     packet = {k: brief[k] for k in ("run_id", "scope", "goal_version", "head", "research_effort")}
-    if reviews := brief.get("enzyme_endpoint_reviews"):
-        packet["enzyme_endpoint_reviews"] = reviews[-2:]
     if survey := brief.get("catalog_discovery"):
         packet["catalog_discovery"] = {
             k: survey[k]
@@ -275,12 +275,32 @@ def deliver(conn, brief, limit):
     adverse_count = sum(bool(entry.get("counterevidence")) for entry in report_index)
     if adverse_count:
         packet["reports_with_counterevidence"] = adverse_count
+    # Keep the current support and the original condition reading together on the
+    # first page. The immutable full_brief_ref identifies this exact event cursor.
+    condition_uses = brief.get("condition_uses", ())
+    if condition_uses:
+        packet["condition_use_count"] = len(condition_uses)
+        packet["condition_uses"] = []
+        changed = [use for use in condition_uses if use.get("current_evidence")]
+        if changed:
+            packet["condition_support_summary"] = {
+                "affected_uses": len(changed), "example_job": changed[-1]["job_id"],
+                "statuses": Counter(use["current_evidence"]["status"] for use in changed),
+                "reasons": Counter(reason["reason_code"] for use in changed for reason in
+                                   use["current_evidence"].get("unavailable_dependencies", {}).values()),
+                "recorded_observation_scopes": Counter(field["observation_scope"] for use in changed
+                                                       for field in use["conditions"].values()),
+            }
+    reviews = brief.get("enzyme_endpoint_reviews", ())
+    if reviews:
+        packet["endpoint_review_count"] = len(reviews)
+        packet["enzyme_endpoint_reviews"] = []
     if _size(packet) > room:
         packet["budget"] = {"initial_job_limit": brief["budget"]["initial_job_limit"]} if "initial_job_limit" in brief["budget"] else {}
     # JSON escaping can expand the goal beyond its UTF-8 excerpt size.
     if _size(packet) > room:
         packet["goal"] = _excerpt(brief["goal"], 96)
-    for shrink_key in ("continuity_context", "consultation_answers", "enzyme_endpoint_reviews"):
+    for shrink_key in ("continuity_context", "consultation_answers"):
         if _size(packet) > room and shrink_key in packet:
             packet.pop(shrink_key, None)
     if _size(packet) > room and "substantive_counterevidence" in packet:
@@ -315,6 +335,28 @@ def deliver(conn, brief, limit):
         owner[key].pop()
         return False
 
+    # Put one scoped review ahead of routine inventory even when many uses share a job.
+    for review in sorted(reversed(reviews), key=lambda r: r.get("target_endpoint_status") != "UNASSESSED"):
+        card = {k: review[k] for k in ("artifact_ref", "target_endpoint", "target_endpoint_status",
+                "target_endpoint_reason_code", "n_target_observed_variants", "n_variants") if k in review}
+        if not append("enzyme_endpoint_reviews", card):
+            break
+    for use in sorted(reversed(condition_uses), key=lambda u: not u.get("current_evidence")):
+        card = {k: use[k] for k in ("node_id", "branch_id", "job_id", "source_settlement_event_id",
+                                     "conditions", "current_evidence") if k in use}
+        if not append("condition_uses", card):
+            # Long collections of dependencies and conditions are in the full packet.
+            support = card.get("current_evidence") or {}
+            compact = {"node_id": card["node_id"], "job_id": card["job_id"],
+                       "source_settlement_event_id": card["source_settlement_event_id"],
+                       "conditions": {name: {key: value for key, value in reading.items()
+                                             if key in ("model_scope", "observation_scope")}
+                                      for name, reading in card["conditions"].items()},
+                       "status": support.get("status"),
+                       "reason_codes": sorted({x["reason_code"] for x in
+                                               support.get("unavailable_dependencies", {}).values()})}
+            if not append("condition_uses", compact):
+                break
     if brief.get("closure_assessments"):
         packet["frozen_closure_revision"] = brief["frozen_closure_revision"]
         if _size(packet) > room:
@@ -374,15 +416,6 @@ def deliver(conn, brief, limit):
 
     if pin_first:
         _pack_pinned_header(max_floor=min(room // 4, 8192))
-
-    if brief.get("condition_uses"):
-        packet["condition_uses"] = []
-        for use in reversed(brief["condition_uses"][-3:]):
-            card = {k: use[k] for k in ("node_id", "branch_id", "job_id", "source_settlement_event_id", "conditions")}
-            if not append("condition_uses", card):
-                break
-        if not packet["condition_uses"]:
-            packet.pop("condition_uses")
 
     for section in ("quantitative_commitments", "prior_pi_objectives", "withdrawn_goal_passages"):
         allowance = room // 8

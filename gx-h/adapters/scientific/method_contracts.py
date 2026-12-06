@@ -28,6 +28,15 @@ def compatible_contract(capability):
     return enzyme_claims.science_contract(capability)
 
 
+def metric_scope_sources(admission, output_name):
+    """Old admissions can recover this projection from the exact version of the bound worker."""
+    scopes = (admission.get("science_contract") or {}).get("metric_scopes")
+    if scopes is None:
+        cap = admission["capability"]
+        scopes = compatible_contract(f"{cap['id']}@{cap['version']}").get("metric_scopes", {})
+    return scopes.get(output_name, {})
+
+
 def closure_window(criteria, chemistry=None):
     geometry = (criteria.get("dimensions") or {}).get("geometry") or {}
     topology = geometry.get("chemistry") or chemistry

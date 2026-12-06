@@ -940,19 +940,28 @@ def _compile(conn, node, refs):
         namespace=f"{node['run_id']}/v6/inputs", run_id=node["run_id"], entries=entries
     ).artifact_ref
     entries = artifacts.read_input_manifest(inputs_ref)["entries"]
+    from . import design_charter
+    versions = spec.get("research_versions")
+    units = {}
+    if versions and "research_conditions" in versions:
+        descriptors = [local["descriptor"]] if local else goal_plugins.catalog(conn, node["run_id"])
+        units = next((d.get("parameter_units", {}) for d in descriptors if d["capability_version"] == cap), {})
+    subscription = design_charter.condition_slice(conn, node["branch_id"], versions, entries, params,
+                                                   condition_inputs, parameter_units=units)
+    subscribed = (subscription or {}).get("subscribed", {})
+    params.update({k: v["bound_parameter"] for k, v in subscribed.items() if "bound_parameter" in v})
     identity = method_identity(conn, node["run_id"], cap, method, entries, params, module_binding=local)
     if identity["version"] == 2:
         identity.update(_reuse_scope(conn, node, refs, identity))
     elif spec.get("independent_repeat"):
         identity["independent_node"] = node["node_id"]
-    from . import design_charter
-    subscription = design_charter.condition_slice(conn, node["branch_id"], spec.get("research_versions"), entries, params,
-                                                   condition_inputs)
     if condition_inputs and "public_inputs" in identity:
         slices = {pin["source_ref"]: pin["slice_sha256"] for pin in condition_inputs.values()}
         identity["public_inputs"] = [slices.get(ref, ref) for ref in identity["public_inputs"]]
     if subscription and (subscription["subscribed"] or subscription["bound_ports"]):
         identity["condition_slice_sha256"] = subscription["slice_sha256"]
+        if any(item.get("unit_status", "RESOLVED") != "RESOLVED" for item in subscribed.values()):
+            identity["independent_node"] = node["node_id"]
     original = None
     if cap in PUBLICATION_ORIGINAL_METHODS and identity["version"] == 2 and not spec.get("independent_repeat"):
         original = _original_receipt(conn, node, inputs["candidates"], identity)

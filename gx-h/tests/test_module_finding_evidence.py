@@ -15,8 +15,12 @@ class ModuleFindingEvidence(unittest.TestCase):
     def test_unverified_numbers_and_proposed_conditions_are_free_prose(self):
         work = Path(self.enterContext(tempfile.TemporaryDirectory()))
         study, assets, _, _, output, worker = test_reports.ReportEvidence.measured_output(self, work)
-        plan = "The proposed repeat uses 0.58 nM."
+        plan = "下次拟测 1.23 nM"
         prose = "Measured binding 99.7% at 1.23 nM with 42.5 kcal/mol."
+        from gx_core.errors import SchemaInvalid
+        for suffix in ("nM", "nm", "nm²"):
+            with self.subTest(suffix=suffix), self.assertRaisesRegex(SchemaInvalid, "different unit"):
+                study.report(worker, output, "bad-" + suffix, text="Coverage {{metric:coverage}} " + suffix)
         receipt = study.report(worker, output, findings=[{"text": prose, "source_refs": [output]},
             {"text": "Coverage {{metric:coverage}}. " + plan, "source_refs": [output]}], gaps=[prose],
             next_steps=[plan])
@@ -28,6 +32,16 @@ class ModuleFindingEvidence(unittest.TestCase):
         self.assertIn(prose, [row["text"] for row in record["qualitative_notes"]["findings"]])
         self.assertIn(plan, record["next_steps"])
         self.assertNotIn("99.7", json.dumps(record["findings"]))
+        from gx_core.p0 import v621_metrics
+        for text in (" in the cohort", " at baseline", " as reported"):
+            self.assertEqual(v621_metrics.render_accepted_text("{{metric:coverage}}" + text, [metric]),
+                             metric["display"] + text)
+        length = {**metric, "metric_id":"length", "unit":"nm", "raw_value":"1", "display":"1 nm"}
+        self.assertIn("Unresolved metric", v621_metrics.render_accepted_text("{{metric:length}} nm²", [length]))
+        self.assertEqual(v621_metrics.render_accepted_text("{{metric:length}} nm", [length]), "1 nm")
+        self.assertIn("Unresolved metric", v621_metrics.render_accepted_text("{{metric:coverage}} nanomolar.", [metric]))
+        self.assertEqual(v621_metrics.render_accepted_text("{{metric:length}} centimeter.", [length]),
+                         "0.0000001 centimeter.")
         self.assertFalse(study.rows("SELECT 1 FROM p0_product_repairs"))
 
     def test_misbound_finding_retries_then_delivers_sanitized_partial_and_closes(self):

@@ -7,7 +7,7 @@ import unittest
 from unittest.mock import patch
 
 from gx_core.artifacts import ArtifactService
-from gx_core.p0 import enzyme_report_projection, manifest, research_report, v6_goal, v6_jobs, v62_sources
+from gx_core.p0 import enzyme_report_projection, manifest, research_report, v6_goal, v6_jobs, v62_sources, v623_endpoints
 from gx_core.persistence import store
 from gx_core.plugins import goal
 from tests.test_enzyme_pipeline_v3 import _admit_study, _nth1_archived_files, _nth1_context_doc, _run_review_node, lead, native_state
@@ -16,7 +16,7 @@ from tests.test_enzyme_pipeline_v3 import _admit_study, _nth1_archived_files, _n
 class ReviewClaimDependencies(unittest.TestCase):
     order = ("activity_a", "activity_b", "temperature_model", "stability", "measurements", "review_context", "assay")
 
-    def study(self, *, historical=False, target_temperatures=(60,), measured_temperature=60, withdraw_before_job=False, with_stage=True):
+    def study(self, *, historical=False, target_temperatures=(60,), measured_temperature=60, withdraw_before_job=False, with_stage=True, target_declared=True):
         self.directory = Path(self.enterContext(tempfile.TemporaryDirectory()))
         inputs = _nth1_archived_files(self.directory)
         measured = json.loads(inputs["measurements"].read_bytes())
@@ -33,7 +33,7 @@ class ReviewClaimDependencies(unittest.TestCase):
         for temp in target_temperatures:
             context["target_endpoint"]["conditions"]["temperature_c"] = temp
             path = self.directory / f"context-{temp}.json"
-            path.write_text(json.dumps(context))
+            path.write_text(json.dumps(context if target_declared else {k:v for k,v in context.items() if k != "target_endpoint"}))
             inputs[f"context_{temp}"] = path
         self.state, self.run = _admit_study(self.directory, run_key="paired-source",
             goal="Compare the available measured evidence and predictions.",
@@ -67,17 +67,21 @@ class ReviewClaimDependencies(unittest.TestCase):
         with store.transaction(self.db):
             store.transition(self.db, machine="source", subject_id=self.sid, to_state="RETRACTED", actor="instrument")
 
-    def close(self):
+    def close(self, *, legacy_delivery=False):
         v6_goal.ensure_task(self.db, self.run)
         call = lead(self.db, self.run, self.state)
         refs = []
-        for node in self.nodes:
-            ref = node["result_ref"]
-            offset = 0
-            while offset is not None:
-                read = call("gx_read_artifact", {"ref": ref, "endpoint_offset": offset})
-                refs += [f"{ref}#{r['key']}" for r in read["endpoint_rows"]]
-                offset = read["next_endpoint_offset"]
+        self.delivered_pages = {}
+        old_reader = patch("adapters.scientific.method_contracts.metric_scope_sources", return_value={})
+        with old_reader if legacy_delivery else nullcontext():
+            for node in self.nodes:
+                ref = node["result_ref"]
+                offset = 0
+                while offset is not None:
+                    read = call("gx_read_artifact", {"ref": ref, "endpoint_offset": offset})
+                    self.delivered_pages.setdefault(ref, []).extend(read["endpoint_rows"])
+                    refs += [f"{ref}#{r['key']}" for r in read["endpoint_rows"]]
+                    offset = read["next_endpoint_offset"]
         call("gx_decide_revision", {"decision": {"rationale": "Review finished.", "metric_refs": refs,
             "evidence_refs": [n["result_ref"] for n in self.nodes],
             "ops": [{"op": "close_run", "reason": "The 60°C assay confirms the result.",
@@ -118,6 +122,8 @@ class ReviewClaimDependencies(unittest.TestCase):
         formal = {m["metric_id"] for m in doc["formal_readings"]}
         self.assertIn("n_variants", formal, doc["final_decision"]["used_endpoints"])
         self.assertNotIn("n_target_observed_variants", formal)
+        self.assertFalse(any(r["metric_id"] == "n_target_observed_variants" for r in doc["report_view"]["metrics"]))
+        self.assertFalse(any(line.startswith("| n_target_observed_variants |") for line in md.read_text().splitlines()))
         self.assertEqual(doc["enzyme_formal_summary"], self.export()[0]["enzyme_formal_summary"])
 
     def test_legacy_sealed_bindings_and_postclose_review(self):
@@ -195,3 +201,63 @@ class ReviewClaimDependencies(unittest.TestCase):
             segment = doc["enzyme_formal_summary"]["grounded_summary"].split(snippet, 1)[1].split("]", 1)[0]
             self.assertIn(f"temperature_c={temp}", segment)
             self.assertIn(snippet + segment, md.read_text())
+            self.check_metric_scope(row["artifact_ref"], temp, count, doc, md)
+
+    def check_metric_scope(self, ref, temp, count, result, md, *, legacy_delivery=False):
+        target = "n_target_observed_variants"
+        registered, = [m for m in v623_endpoints.registered(self.db, self.run, ref) if m["metric_id"] == target]
+        delivered, = [m for m in self.delivered_pages[ref] if m["id"] == target]
+        conditions = registered["conditions"]
+        self.assertEqual(conditions["temperature_c"], temp)
+        self.assertEqual(conditions["measurement_stage"], "continuous_reaction_timepoint_rate")
+        self.assertEqual(conditions["timepoint_minutes"], 30)
+        self.assertEqual(conditions["endpoint"], "rate_at_timepoint")
+        self.assertNotIn("duration_minutes", conditions)
+        self.assertEqual(registered["scope"]["temperature_c"], temp)
+        if legacy_delivery:
+            self.assertNotIn("conditions", delivered)
+            self.assertTrue(v623_endpoints.row_matches(v623_endpoints.compact_rows([registered])[0], delivered))
+        else:
+            self.assertEqual(delivered["conditions"], conditions)
+        for rows in [result["formal_readings"], result["report_view"]["metrics"]]:
+            item, = [m for m in rows if m["metric_id"] == target and m["source_ref"] == ref]
+            for k, v in conditions.items():
+                self.assertEqual(item["conditions"][k], v)
+            self.assertNotIn("duration_minutes", item["conditions"])
+            self.assertEqual((item["value"], item["metric_ref"]), (count, registered["metric_ref"]))
+            self.assertEqual(item["cite"], delivered["cite"])
+            legacy = [m for m in rows if m["source_ref"] == ref and m["metric_id"] != target]
+            self.assertEqual({m["metric_id"] for m in legacy}, {"n_observed_variants", "n_variants"})
+            self.assertTrue(all(m["conditions"]["temperature_c"] == 60 for m in legacy))
+        line, = [line for line in md.read_text().splitlines() if line.startswith(f"| {target} |") and ref in line]
+        self.assertIn(f"| {count} variants |", line)
+        for k, v in conditions.items():
+            self.assertIn(f"{k}={v}", line)
+
+    def test_historical_scoped_metric_still_matches_its_preexisting_citation(self):
+        self.study(historical=True, target_temperatures=(20,), measured_temperature=20)
+        ref = self.nodes[0]["result_ref"]
+        # This reproduces the identifier signed before reporting target scope separately.
+        with patch("adapters.scientific.method_contracts.metric_scope_sources", return_value={}):
+            before, = [m for m in v623_endpoints.registered(self.db, self.run, ref)
+                       if m["metric_id"] == "n_target_observed_variants"]
+        result, md = self.close(legacy_delivery=True)
+        after, = [m for m in result["formal_readings"] if m["metric_id"] == before["metric_id"]]
+        self.assertEqual(after["metric_ref"], before["metric_ref"])
+        self.check_metric_scope(ref, 20, 2, result, md, legacy_delivery=True)
+
+    def test_missing_target_conditions_do_not_borrow_the_original_assay(self):
+        self.study(target_declared=False)
+        ref = self.nodes[0]["result_ref"]
+        result, md = self.close()
+        target = "n_target_observed_variants"
+        registered, = [m for m in v623_endpoints.registered(self.db, self.run, ref) if m["metric_id"] == target]
+        self.assertEqual(registered["conditions"], {})
+        delivered, = [m for m in self.delivered_pages[ref] if m["id"] == target]
+        self.assertEqual(delivered["conditions"], {})
+        for rows in (result["formal_readings"], result["report_view"]["metrics"]):
+            row, = [m for m in rows if m["metric_id"] == target and m["source_ref"] == ref]
+            self.assertNotIn("temperature_c", row["conditions"])
+            self.assertNotIn("duration_minutes", row["conditions"])
+        line, = [ln for ln in md.read_text().splitlines() if ln.startswith(f"| {target} |") and ref in ln]
+        self.assertNotIn("temperature_c=", line)

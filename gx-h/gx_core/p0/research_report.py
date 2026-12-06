@@ -74,7 +74,7 @@ def closing_decision(conn, rid, close):
 
 def render_decision(conn, rid, cache, ref, text):
     """Use only immutable measurement rows acknowledged and selected by this decision."""
-    from . import v621_metrics
+    from . import v621_metrics, v621_policy
     if "{{metric:" not in text:
         return text
     if ref not in cache:
@@ -83,7 +83,7 @@ def render_decision(conn, rid, cache, ref, text):
             raise ValueError("Missing adopted decision for the report: "+ref)
         cache[ref] = decision_readings(conn, rid, row, json.loads(row["receipt_json"]))
     measured = [entry["reading"] for entry in cache[ref] if entry["reading"].get("schema") == v621_metrics.SCHEMA]
-    return v621_metrics.render_accepted_text(text, measured)
+    return v621_metrics.render_accepted_text(text, measured, policy=v621_policy.pinned(conn, rid))
 
 
 def _gap_questions(conn, rid, decision_ref, texts):

@@ -56,7 +56,7 @@
         "acceptance.science_plugins.test_repair_v21_admission_adoption_partial.Track31PerRoleAdmissionAndLineageTests.test_boltz2_cofold_eval_v2_and_v3_fail_closed_when_only_target_spec_adopted",
         "acceptance.science_plugins.test_repair_v21_admission_adoption_partial.Track31PerRoleAdmissionAndLineageTests.test_candidate_cohort_and_parent_cohort_upstream_lineage_without_re_adoption",
         "acceptance.science_plugins.test_repair_v21_admission_adoption_partial.Track32ExplicitGoverningAdoptionTests.test_explicit_adoption_comparison_isolation_and_conflict_refusal",
-        "tests.test_module_finding_evidence.ModuleFindingEvidence.test_unverified_numbers_and_proposed_conditions_are_free_prose",
+        "tests.test_atomic_metric_slots.AtomicMetricSlots.test_report_and_lead_brief_keep_readings_separate_from_author_text",
         "tests.test_module_finding_evidence.ModuleFindingEvidence.test_misbound_finding_retries_then_delivers_sanitized_partial_and_closes",
         "acceptance.v622.test_report_retries.ReportRetries.test_limit_survives_reopen_and_next_attempt_reuses_job",
         "acceptance.science_plugins.test_repair_v21_admission_adoption_partial.Track33PartialSanitizationAndMetricsGuardsTests.test_v621_metrics_ic50_ec50_ld50_kd_blocked_and_20_amino_acids_allowed",
@@ -130,7 +130,7 @@
       },
       "superseded_tests": {
         "acceptance.science_plugins.test_repair_v21_admission_adoption_partial.Track33PartialSanitizationAndMetricsGuardsTests.test_partial_rejection_escalation_sanitized_e2e_and_lead_disposition": [
-          "tests.test_module_finding_evidence.ModuleFindingEvidence.test_unverified_numbers_and_proposed_conditions_are_free_prose",
+          "tests.test_atomic_metric_slots.AtomicMetricSlots.test_report_and_lead_brief_keep_readings_separate_from_author_text",
           "tests.test_module_finding_evidence.ModuleFindingEvidence.test_misbound_finding_retries_then_delivers_sanitized_partial_and_closes",
           "acceptance.v622.test_report_retries.ReportRetries.test_limit_survives_reopen_and_next_attempt_reuses_job"
         ]

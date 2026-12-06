@@ -75,8 +75,8 @@ def _normal(number):
         return number.normalize() if number else Decimal(0)
 
 
-def canonical_quantity(value, unit, kind=None):
-    """Hashable JSON semantics independent of the original representation."""
+def physical_quantity(value, unit, kind=None):
+    """Magnitude and physical scale consumed by a scalar worker."""
     parsed = unit_spec(unit, kind)
     number = numeric_value(value)
     if parsed is None or number is None:
@@ -85,6 +85,14 @@ def canonical_quantity(value, unit, kind=None):
     magnitude, powers = base.to_tuple()
     return {"kind": parsed[1], "unit": {name: str(power) for name, power in sorted(powers)},
             "value": str(Fraction(magnitude))}
+
+
+def canonical_quantity(value, unit, kind=None):
+    """A scientific quantity additionally preserves the author's declared quantity kind."""
+    physical = physical_quantity(value, unit, kind)
+    if physical is not None and kind is not None:
+        physical["quantity_kind"] = kind
+    return physical
 
 
 def worker_scalar(number):

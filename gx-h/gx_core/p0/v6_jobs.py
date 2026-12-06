@@ -350,6 +350,10 @@ def _runtime_identity(runtime):
     return {**runtime, "gpu": gpu["requested"] if gpu else None}
 
 
+def _worker_slice_sha256(subscription):
+    return subscription.get("worker_slice_sha256", subscription.get("slice_sha256"))
+
+
 def confirmed_result_identity(conn, node_id, proof, *, verify_inputs=False):
     """Bind a published (or reused) result to its frozen inputs, environment and original Job."""
     attempt = conn.execute(
@@ -366,6 +370,7 @@ def confirmed_result_identity(conn, node_id, proof, *, verify_inputs=False):
         raise SchemaInvalid("The successful Job is not bound to this graph result")
     identity = json.loads(attempt["identity_json"])
     method = admission["capability"]
+    condition_slice = admission.get("research_condition_slice", {})
     roles = [[entry["role"], entry["sha256"]] for entry in admission["inputs"]]
     environment = _runtime_identity(admission["runtime"])
     if (ids.sha256_of_obj(identity) != attempt["attempt_key"] or attempt["attempt_key"] != attempt["exec_key"]
@@ -379,7 +384,7 @@ def confirmed_result_identity(conn, node_id, proof, *, verify_inputs=False):
                 and identity["required_data_sha256"] != admission["external_data_sha256"])
             or identity["manifest_sha256"] != method["sha256"] or identity["roles"] != roles
             or (identity.get("condition_slice_sha256") is not None
-                and identity["condition_slice_sha256"] != admission.get("research_condition_slice", {}).get("slice_sha256"))
+                and identity["condition_slice_sha256"] != _worker_slice_sha256(condition_slice))
             or identity["parameters"] != admission["parameters"]
             or _runtime_identity(identity["runtime"]) != environment):
         raise SchemaInvalid("Graph execution identity differs from the Job's admitted inputs or runtime")
@@ -960,7 +965,7 @@ def _compile(conn, node, refs):
         slices = {pin["source_ref"]: pin["slice_sha256"] for pin in condition_inputs.values()}
         identity["public_inputs"] = [slices.get(ref, ref) for ref in identity["public_inputs"]]
     if subscription and (subscription["subscribed"] or subscription["bound_ports"]):
-        identity["condition_slice_sha256"] = subscription["slice_sha256"]
+        identity["condition_slice_sha256"] = _worker_slice_sha256(subscription)
         if any(item.get("unit_status", "RESOLVED") != "RESOLVED" for item in subscribed.values()):
             identity["independent_node"] = node["node_id"]
     original = None

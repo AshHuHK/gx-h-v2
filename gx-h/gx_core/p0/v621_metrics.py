@@ -11,7 +11,7 @@ from ..artifacts import ArtifactService
 from ..artifacts.tabular import TableFormat, parsed_content_type, table_view
 from ..domain import ids
 from ..errors import GxError, SchemaInvalid, ScopeDenied
-from . import manifest
+from . import manifest, v621_policy
 from .v62_evidence import _fact
 
 SCHEMA = "gx.verified_metric/1"
@@ -21,10 +21,6 @@ OPERANDS = {"integer/1": ("pointer",), "decimal/1": ("pointer",),
             "ratio/1": ("numerator", "denominator"), "difference/1": ("left", "right")}
 NAME = re.compile(r"[A-Za-z][A-Za-z0-9_.-]{0,63}")
 TAG = re.compile(r"\{\{metric:([^{}]+)\}\}")
-# Inspect only a unit immediately following an explicitly bound metric slot.
-_UNIT_ATOM = r"(?:[a-zA-ZµμÅ°Δ%]+)(?:(?:\*\*|\^)[+-]?\d+|[⁰¹²³⁴⁵⁶⁷⁸⁹⁻⁺]+)?"
-TAG_AND_SUFFIX = re.compile(TAG.pattern + rf"(?P<suffix>[ \t]*(?P<unit>{_UNIT_ATOM}(?:[*/·]{_UNIT_ATOM})*))?")
-_SI_SYMBOL = re.compile(r"[µμmunpkMGT]?(?:V|A|g|m|s|K|Pa|Hz|L|mol|eV|M)")
 ROW_CITATION = re.compile(r"(?<![a-zA-Z0-9_])(?P<source>gxa_[a-zA-Z0-9_-]+)#(?P<key>[a-zA-Z0-9_-]+)")
 NUMBER = re.compile(r"(?<![a-zA-Z_\d])[+−-]?(?:\d+(?:\.\d+)?|\.\d+)(?:[eE][+-]?\d+)?")
 # File names, accessions, calendar years, entity refs and structural/workflow labels are not scientific measurements.
@@ -701,9 +697,9 @@ def _quantity_context(text, match):
     return (start > 0 and text[start - 1] in "=<>≤≥") or _UNIT_AFTER_ID.match(text, match.end())
 
 
-def _render(text, metrics, methods=(), *, protected=(), used=None, field=None, structural_context=None):
+def _render(text, metrics, methods=(), *, protected=(), used=None, field=None, structural_context=None, policy=None):
     if isinstance(text, list):
-        return [_render(part, metrics, methods, used=used, structural_context=structural_context) for part in text]
+        return [_render(part, metrics, methods, used=used, structural_context=structural_context, policy=policy) for part in text]
     if not isinstance(text, str):
         raise SchemaInvalid("Quantitative interpretation must be text")
     checked = text
@@ -739,13 +735,13 @@ def _render(text, metrics, methods=(), *, protected=(), used=None, field=None, s
             fragment = prose[max(0, match.start() - 16):match.end() + 16].strip()
             message += f" ({field}, numeric text {match[0]!r} in {fragment!r})."
         raise SchemaInvalid(message, details={"pointer": field} if field else {})
-    return _substitute_tags(text, metrics, without_tags, used=used, field=field)
+    return _substitute_tags(text, metrics, used=used, field=field, policy=policy, checked_prose=without_tags)
 
 
-def _substitute_tags(text, metrics, without_tags, *, used=None, report=False, field=None):
-    single = len(TAG.findall(text)) == 1
+def _substitute_tags(text, metrics, *, used=None, report=False, field=None, policy=None, checked_prose=None):
+    """Resolve assertions inside each slot. Surrounding text belongs to its author."""
 
-    def replace(match):
+    def replace(match, archived_display):
         key, *checks = match[1].split("|")
         ref, _, name = key.rpartition(":")
         choices = [m for m in metrics if m["metric_id"] == name and (not ref or m["artifact_ref"] == ref)]
@@ -759,38 +755,13 @@ def _substitute_tags(text, metrics, without_tags, *, used=None, report=False, fi
             attr, eq, expected = check.partition("=")
             if not eq or attr not in values or str(values[attr]) != expected:
                 raise SchemaInvalid("Metric assertion differs from the named output's value, unit or scope")
-        from .scientific_units import convert_value, unit_spec
-        token = match["unit"]
-        suffix = match["suffix"] or ""
-        display = item["display"]
-        # The lexical boundary belongs to the template, so ordinary words which
-        # also happen to be Pint aliases remain prose. Compare the entire unit.
-        symbol = re.match(r"[a-zA-ZµμÅ°Δ%]+", token)[0] if token else ""
-        parsed = unit_spec(token)
-        next_char = match.string[match.end():].lstrip()[:1]
-        unit_name = parsed is not None and (not next_char.isalpha() or (token.isalpha() and str(parsed[0]) == token))
-        if token == item["unit"]:
-            suffix = ""
-        elif unit_name or _UNIT_AFTER_ID.fullmatch(symbol) or _SI_SYMBOL.fullmatch(symbol):
-            value = convert_value(item.get("raw_value", item.get("value")), item["unit"], token)
-            if value is None:
-                raise SchemaInvalid("Metric suffix uses a different unit than the named output")
-            # Keep the verified presentation for the original unit. A conversion
-            # retains the stored value separately and changes just this display.
-            display = format(value, "f") + " " + token
-            suffix = ""
-        if single:
-            for field, actual in item["scope"].items():
-                if isinstance(actual, str):
-                    declared = re.findall(r"\b" + re.escape(field) + r"\s*[:=]\s*([\w.-]+)", without_tags, re.I)
-                    if any(v.rstrip(".") != actual for v in declared):
-                        raise SchemaInvalid("Metric prose declares a different selection scope")
+        display = archived_display(match, item) if archived_display else item["display"]
         if used is not None:
             used[item["metric_ref"]] = item
-        return display + suffix
-    def project(match):
+        return display
+    def project(match, archived_display=None):
         try:
-            return replace(match)
+            return replace(match, archived_display)
         except SchemaInvalid as exc:
             if report:
                 return f"[Unresolved metric {match[1]}: {exc.message}]"
@@ -800,7 +771,11 @@ def _substitute_tags(text, metrics, without_tags, *, used=None, report=False, fi
                                              "pointer": field}) from exc
             raise
 
-    rendered = TAG_AND_SUFFIX.sub(project, text)
+    if policy in (v621_policy.PREVIOUS, v621_policy.V622, v621_policy.V623):
+        from . import v621_archived_metric_templates
+        rendered = v621_archived_metric_templates.substitute(text, project, checked_prose)
+    else:
+        rendered = TAG.sub(project, text)
     if report:
         return rendered.replace("{{metric:", "[Malformed metric citation] ")
     if "{{metric:" in rendered:
@@ -809,11 +784,11 @@ def _substitute_tags(text, metrics, without_tags, *, used=None, report=False, fi
     return rendered
 
 
-def render_accepted_text(text, metrics):
+def render_accepted_text(text, metrics, *, policy=None):
     """Project citations in already accepted prose while preserving its wording and identifiers."""
     if "{{metric:" not in text:
         return text
-    return _substitute_tags(text, metrics, TAG.sub("", text), report=True)
+    return _substitute_tags(text, metrics, report=True, policy=policy)
 
 
 PREDICATES = {"gt": (">", r">(?!=)|above|greater than|exceeds?"),
@@ -821,7 +796,7 @@ PREDICATES = {"gt": (">", r">(?!=)|above|greater than|exceeds?"),
               "le": ("<=", r"<=|≤|at most"), "eq": ("=", r"==|(?<![<>])=|equals?")}
 
 
-def _criterion(text, prediction, metrics, methods=(), *, used=None):
+def _criterion(text, prediction, metrics, methods=(), *, used=None, policy=None):
     # Only a comparator with its prospective numeric RHS can be stated literally.
     symbol, words = PREDICATES[prediction["operator"]]
     cutoff = prediction["threshold"]
@@ -833,7 +808,7 @@ def _criterion(text, prediction, metrics, methods=(), *, used=None):
         return match["op"] + match["space"] + "{{cutoff}}"
     if "{{cutoff}}" in text:
         raise SchemaInvalid("Use {{criterion}} to cite the registered comparison")
-    text = _render(pattern.sub(substitute, text), metrics, methods, used=used)
+    text = _render(pattern.sub(substitute, text), metrics, methods, used=used, policy=policy)
     return text.replace("{{cutoff}}", str(cutoff)).replace(
         "{{criterion}}", f"{prediction['observable']} {symbol} {cutoff}")
 
@@ -887,6 +862,7 @@ def render_fields(conn, run_id, evidence_refs, text_fields, *, allowed_context=N
                   qualitative_statement=False, structure_notes=False):
     """Render already-authorized scientific prose from pinned metrics, retaining their full receipts."""
     metrics = _cited(conn, run_id, evidence_refs)
+    policy = v621_policy.pinned(conn, run_id)
     methods = _method_identifiers(conn, run_id) if any("@" in field for field in text_fields.values()) else ()
     # Whole phrases can be independently established by the claim owner's source and scope checks.
     trusted = allowed_context or {}
@@ -896,7 +872,7 @@ def render_fields(conn, run_id, evidence_refs, text_fields, *, allowed_context=N
             result[key] = value
             continue
         if key == "criteria" and prediction:
-            result[key] = _criterion(value, prediction, metrics, methods, used=used)
+            result[key] = _criterion(value, prediction, metrics, methods, used=used, policy=policy)
         else:
             if "{{criterion}}" in value:
                 raise SchemaInvalid("A criterion citation requires a prospective structured prediction")
@@ -904,9 +880,9 @@ def render_fields(conn, run_id, evidence_refs, text_fields, *, allowed_context=N
             if structure_notes and background:
                 # Background stays in the existing qualitative lane. Explicit metric assertions
                 # still resolve their own source, value, unit and scope.
-                result[key] = _substitute_tags(value, metrics, TAG.sub("", value), used=used)
+                result[key] = _substitute_tags(value, metrics, used=used, policy=policy)
             else:
-                result[key] = _render(value, metrics, methods, used=used)
+                result[key] = _render(value, metrics, methods, used=used, policy=policy)
     return result, metrics
 
 
@@ -942,6 +918,7 @@ def _report_citations(conn, rid, *, live, received):
 
 def render_report(conn, rid, bundle, *, current=False, auto_endpoints=False, metric_refs=(), qualitative_notes=()):
     """Render formal readings from bound sources and retain author-attributed narrative."""
+    policy = v621_policy.pinned(conn, rid)
     cache = {}
     fields = {}
     selected = {}
@@ -975,11 +952,12 @@ def render_report(conn, rid, bundle, *, current=False, auto_endpoints=False, met
                     author.get("thread_id"), quote["source_ref"], quote["segment_id"]):
                 quote = None
         if current and auto_endpoints:
-            text = _substitute_tags(finding["text"], entries, TAG.sub("", finding["text"]), used=used, field=pointer)
+            text = _substitute_tags(finding["text"], entries, used=used, field=pointer, policy=policy)
         else:
             try:
                 text = _render(finding["text"], entries, methods, used=used, field=pointer,
-                               protected=[quote["finding_span"]] if quote else (), structural_context=structural_context)
+                               protected=[quote["finding_span"]] if quote else (), structural_context=structural_context,
+                               policy=policy)
             except SchemaInvalid as error:
                 if not TAG.search(finding["text"]) and (isinstance(bundle.get("short_answer"), dict)
                                                         or (finding.get("kind") == "counterevidence" and not entries)):
@@ -1074,9 +1052,10 @@ def render_report(conn, rid, bundle, *, current=False, auto_endpoints=False, met
                 check_citations(part, source_refs, pointer)
                 if current and auto_endpoints:
                     # These sections describe limitations and future work, not measured findings.
-                    projected.append(_substitute_tags(part, metrics, TAG.sub("", part), field=pointer))
+                    projected.append(_substitute_tags(part, metrics, field=pointer, policy=policy))
                 else:
-                    projected.append(_render(part, metrics, methods, field=pointer, structural_context=structural_context))
+                    projected.append(_render(part, metrics, methods, field=pointer, structural_context=structural_context,
+                                             policy=policy))
             bundle[key] = projected
         except SchemaInvalid as error:
             if current and "metric" not in error.details:

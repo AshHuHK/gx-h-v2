@@ -757,7 +757,7 @@ def declared_conditions(doc):
 
 def _parameter_subscription(condition, raw_parameter, fixed_unit):
     """Resolve the scalar once. The receipt retains the original and its unit declaration."""
-    from .scientific_units import canonical_quantity, convert_value, numeric_value, unit_spec, worker_scalar
+    from .scientific_units import convert_value, numeric_value, physical_quantity, unit_spec, worker_scalar
     expected = condition["required_value"]
     source_unit = condition.get("unit") or fixed_unit
     kind = condition.get("quantity_kind")
@@ -765,7 +765,7 @@ def _parameter_subscription(condition, raw_parameter, fixed_unit):
     if source_unit is None and numeric_value(expected) is None:
         return record, record
     value = convert_value(raw_parameter, source_unit, fixed_unit, quantity_kind=kind)
-    required = canonical_quantity(expected, source_unit, kind)
+    required = physical_quantity(expected, source_unit, kind)
     record.update(source_unit=source_unit, parameter_unit=fixed_unit, raw_parameter=raw_parameter)
     if value is None or required is None:
         target = unit_spec(fixed_unit, kind)
@@ -773,7 +773,7 @@ def _parameter_subscription(condition, raw_parameter, fixed_unit):
                                  else "UNIT_UNKNOWN")
         return record, record
     record.update(unit_status="RESOLVED", bound_parameter=worker_scalar(value))
-    return record, {"required": required, "parameter": canonical_quantity(value, fixed_unit, kind)}
+    return record, {"required": required, "parameter": physical_quantity(value, fixed_unit, kind)}
 
 
 def condition_slice(conn, branch_id, versions, entries, parameters, projections, *, parameter_units=None):
@@ -807,9 +807,14 @@ def condition_slice(conn, branch_id, versions, entries, parameters, projections,
             for field in view["fields"]:
                 if field not in subscribed:
                     subscribed[field] = physical[field] = {"required_value": conditions.get(field, {}).get("required_value")}
+    inputs = {"ports": ports, "parameters": physical}
+    kinds = {k: field["quantity_kind"] for k, field in conditions.items() if field.get("quantity_kind") is not None}
+    worker_digest = ids.sha256_of_obj(inputs)
+    identity = {"slice_sha256": worker_digest}
+    if kinds:
+        identity.update(worker_slice_sha256=worker_digest, slice_sha256=ids.sha256_of_obj(dict(inputs, quantity_kinds=kinds)))
     return {"schema": "gx.research_condition_slice/1", "branch_id": branch_id, "versions": versions, "conditions": conditions,
-            "bound_ports": ports, "projected_inputs": projections, "subscribed": subscribed,
-            "slice_sha256": ids.sha256_of_obj({"ports": ports, "parameters": physical})}
+            "bound_ports": ports, "projected_inputs": projections, "subscribed": subscribed, **identity}
 
 
 def _reading_scope(condition, reading, *, required_unit, implicit_unit, missing):
@@ -823,14 +828,24 @@ def _reading_scope(condition, reading, *, required_unit, implicit_unit, missing)
         return ("MATCH" if expected == observed else "MISMATCH"), None
     kind = condition.get("quantity_kind")
     required = canonical_quantity(expected, required_unit, kind)
-    actual = canonical_quantity(observed, unit, reading.get("quantity_kind", kind) if isinstance(reading, Mapping) else kind)
+    actual = canonical_quantity(observed, unit, reading.get("quantity_kind") if isinstance(reading, Mapping) else None)
     if required is None or actual is None:
         return "UNASSESSED", "UNIT_UNKNOWN"
-    if actual == required:
+    if actual["kind"] != required["kind"]:
+        return "MISMATCH", None
+    if "quantity_kind" in required:
+        # Temperature intervals and pH can carry their kind in the unit itself.
+        # A Pint dimensionality vector alone cannot establish a scientific kind.
+        observed_kind = actual.get("quantity_kind", actual["kind"])
+        if isinstance(observed_kind, dict):
+            return "UNASSESSED", "QUANTITY_KIND_UNKNOWN"
+        if observed_kind != required["quantity_kind"]:
+            return "MISMATCH", None
+    if actual["value"] == required["value"] and actual["unit"] == required["unit"]:
         return "MATCH", None
     # A nonterminating physical conversion reaches the worker as an exact
     # decimal argv literal. Compare in that wire unit at the same precision.
-    equivalent = actual["kind"] == required["kind"] and numeric_value(observed) == convert_value(
+    equivalent = numeric_value(observed) == convert_value(
         expected, required_unit, unit, quantity_kind=kind)
     return ("MATCH" if equivalent else "MISMATCH"), None
 
@@ -904,7 +919,9 @@ def collect_condition_facts(subscription, prepared_outputs):
 def _same_requirement(earlier, later):
     if earlier is None or later is None:
         return earlier is later
-    fields = ("required_value", "unit", "quantity_kind")
+    if earlier.get("quantity_kind") != later.get("quantity_kind"):
+        return False
+    fields = ("required_value", "unit")
     if all(earlier.get(k) == later.get(k) for k in fields):
         return True
     status, _ = _reading_scope(earlier, {"value": later["required_value"], "unit": later.get("unit"),

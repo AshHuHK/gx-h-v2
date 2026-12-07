@@ -312,7 +312,12 @@ def _formal_readings_table(readings, zh):
             cells.append(_cell(_format_conditions(r.get("conditions")) or "—"))
         if has_ops:
             cells.append(_cell(_format_operands(r.get("operands")) or "—"))
-        cells.append(f"`{_cell(cite)}`")
+        citation = f"`{_cell(cite)}`"
+        endpoint = r.get("source_endpoint")
+        if isinstance(endpoint, dict) and endpoint.get("artifact_ref"):
+            address = "#".join(str(v) for v in (endpoint["artifact_ref"], endpoint.get("metric_id")) if v)
+            citation += f" · {'原件' if zh else 'original'} `{_cell(address)}`"
+        cells.append(citation)
         lines.append("| " + " | ".join(cells) + " |")
     lines.append("")
     return lines

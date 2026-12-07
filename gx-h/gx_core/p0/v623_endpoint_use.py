@@ -558,15 +558,18 @@ def _extract_operand_provenance(art_doc, ptr, value, *, role, default_unit=None,
     }
 
 
-def _cited_input_endpoint(conn, run_id, detail, row, job_record, source_type):
+def _cited_input_endpoint(conn, run_id, detail, row, job_record, source_type, as_of_seq):
     """Authenticate an attributed scalar against the operand actually bound to its producer."""
-    from . import scientific_units, v621_metrics, v62_outputs
+    from . import scientific_units, v621_metrics, v62_outputs, v623_chronology
 
     output = next((o for o in (job_record.get("completion") or {}).get("outputs", ())
                    if o["artifact_ref"] == detail.get("artifact_ref")), {})
     reading_id = detail.get("metric_id")
     clauses = [clause for clause in output.get("claim_dependencies", {}).values() if reading_id in clause["metrics"]]
     pins = [p for clause in clauses for p in clause["inputs"]] if clauses else output.get("source_inputs", ())
+    admitted_at = detail.get("provenance_cursor")
+    cursor = min(as_of_seq, admitted_at) if admitted_at is not None else as_of_seq
+    scope = (job_record["admission"].get("owner") or {}).get("branch_id") or "run"
     candidates = {}
     for pin in pins:
         cited = row.get("source_ref")
@@ -575,31 +578,34 @@ def _cited_input_endpoint(conn, run_id, detail, row, job_record, source_type):
         locators = [key for key in (pin.get("endpoint"), row.get("source_metric_ref"), row.get("source_endpoint")) if key]
         if not cited and not locators:
             continue
-        for original in v621_metrics.from_output(conn, run_id, pin["artifact_ref"]):
-            if original["schema"] != v621_metrics.SCHEMA:
-                continue
-            if not all(key in (original["metric_id"], original["metric_ref"]) for key in locators):
+        activity = v62_outputs.classify(conn, run_id, pin["artifact_ref"], scope=scope, through_event=cursor)
+        if _normalize_source_type(activity.get("nature")) != source_type:
+            continue
+        readings = [r for r in v621_metrics.from_output(conn, run_id, pin["artifact_ref"])
+                    if r["schema"] == v621_metrics.SCHEMA]
+        if not readings:
+            readings = v623_chronology.bound_external_readings(conn, run_id, pin, locators, activity, cursor)
+        for original in readings:
+            endpoint = original.get("metric_id") or original.get("observable")
+            if not all(key in (endpoint, original["metric_ref"]) for key in locators):
                 continue
             # Equal numbers alone cannot select a metric from a multi-endpoint source.
-            candidates[original["metric_ref"]] = (pin, original)
+            candidates[original["metric_ref"]] = (pin, endpoint, original)
     if len(candidates) != 1:
         return None
-    pin, original = next(iter(candidates.values()))
-    rule = {"operator": "==", "threshold": original.get("raw_value", original["value"]), "unit": original["unit"]}
+    pin, endpoint, original = next(iter(candidates.values()))
+    rule = {"operator": "==", "threshold": original.get("raw_value", original["value"]), "unit": original.get("unit")}
     if scientific_units.assess_reading(detail.get("raw_value", detail["value"]), rule,
                                        unit=detail["unit"]) != "MET":
         return None
-    activity = v62_outputs.classify(conn, run_id, pin["artifact_ref"], through_event=detail.get("provenance_cursor"))
-    if _normalize_source_type(activity.get("nature")) != source_type:
-        return None
     return {"artifact_ref": pin["artifact_ref"], "sha256": pin["sha256"], "metric_ref": original["metric_ref"],
-            "metric_id": original["metric_id"], "source_type": source_type}
+            "metric_id": endpoint, "source_type": source_type}
 
 
-def _resolve_reading_provenance(conn, run_id, detail, src, *, manifest_cache, artifact_cache, doc_cache):
+def _resolve_reading_provenance(conn, run_id, detail, src, *, as_of_seq, manifest_cache, artifact_cache, doc_cache):
     """Derive multidimensional provenance (source_type, scale, conditions, operands, capability) read-only."""
     from ..artifacts import ArtifactService
-    from . import manifest as p0_manifest
+    from . import manifest as p0_manifest, v62_outputs
 
     art_ref = detail.get("artifact_ref") or src or ""
     job_id = detail.get("job_id")
@@ -677,7 +683,7 @@ def _resolve_reading_provenance(conn, run_id, detail, src, *, manifest_cache, ar
     citation = None
     if (activity_type == "derived_analysis" and row_type and row_type != activity_type and primary_ptr
             and not is_multi_operand and job_record):
-        citation = _cited_input_endpoint(conn, run_id, detail, row_doc, job_record, row_type)
+        citation = _cited_input_endpoint(conn, run_id, detail, row_doc, job_record, row_type, as_of_seq)
         if citation:
             source_type = citation["source_type"]
     if source_type is None:
@@ -688,15 +694,7 @@ def _resolve_reading_provenance(conn, run_id, detail, src, *, manifest_cache, ar
         elif kind in ("instrument_measurement", "experimental_observation", "experimental_data", "assay_result", "wet_lab_measurement"):
             source_type = "experimental_measurement"
         elif origin == "INGEST" and art_ref:
-            obs_row = conn.execute(
-                "SELECT payload_json FROM events WHERE run_id=? AND kind='v6.observation.added' "
-                "AND json_extract(payload_json,'$.artifact_ref')=? ORDER BY event_id DESC LIMIT 1",
-                (run_id, art_ref),
-            ).fetchone()
-            if obs_row:
-                obs_payload = json.loads(obs_row["payload_json"] or "{}")
-                acq = obs_payload.get("acquisition") if isinstance(obs_payload.get("acquisition"), dict) else {}
-                source_type = "derived_analysis" if acq.get("derived_from") else "experimental_measurement"
+            source_type = _normalize_source_type(v62_outputs.classify(conn, run_id, art_ref, through_event=as_of_seq)["nature"])
         if source_type is None and kind in ("enzyme_activity_scores", "enzyme_stability_scores", "enzyme_mpnn_epistasis", "model_prediction"):
             source_type = "model_prediction"
         if source_type is None and kind == "derived_transform":
@@ -857,7 +855,7 @@ def _resolve_reading_provenance(conn, run_id, detail, src, *, manifest_cache, ar
     }
 
 
-def build_formal_readings(conn, run_id, selected, metric_details, inventory):
+def build_formal_readings(conn, run_id, selected, metric_details, inventory, *, as_of_seq=None):
     """Build structured formal readings strictly from concrete selected, delivered metric rows.
 
     Preserves multidimensional provenance (`source_type`, `scale`, `conditions`, `operands`, `capability`)
@@ -865,6 +863,9 @@ def build_formal_readings(conn, run_id, selected, metric_details, inventory):
     """
     if not selected:
         return []
+    if as_of_seq is None:
+        from .v62_sources import head_seq
+        as_of_seq = head_seq(conn)
     by_source, aliases = inventory
     rev_aliases = {}
     for alias, mref in (aliases or {}).items():
@@ -887,6 +888,7 @@ def build_formal_readings(conn, run_id, selected, metric_details, inventory):
             run_id,
             detail,
             src,
+            as_of_seq=as_of_seq,
             manifest_cache=manifest_cache,
             artifact_cache=artifact_cache,
             doc_cache=doc_cache,
@@ -963,7 +965,8 @@ def build_formal_readings_from_used_endpoints(conn, run_id, used_endpoints, *, e
             if m["metric_ref"] not in metric_details:
                 metric_details[m["metric_ref"]] = m
             by_source.setdefault(src, set()).add(m["metric_ref"])
-    return build_formal_readings(conn, run_id, selected, metric_details, (by_source, aliases))
+    return build_formal_readings(conn, run_id, selected, metric_details, (by_source, aliases),
+                                 as_of_seq=evidence_query.as_of_seq)
 
 
 def _resolve_citation_row_objs(src, key_or_id, aliases, by_source, metric_details, metric_to_objs, source_to_objs):

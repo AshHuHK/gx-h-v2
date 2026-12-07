@@ -55,21 +55,67 @@ def distinguish_samples(conn, run, pins):
             pin["material_key"] = ids.sha256_of_obj([pin["sha256"], source])
 
 
-def external_measurement(conn, ref, pred):
-    try:
-        document = ArtifactService(conn).read_json(ref)
-    except SchemaInvalid:
-        return None, None
+def _dimensions(document):
+    declared = document.get("endpoint", document)
+    if isinstance(declared, dict):
+        return {k: declared[k] for k in ("unit", "instrument", "selection") if k in declared}
+    return None
+
+
+def external_measurement(conn, ref, pred, *, document=None):
+    if document is None:
+        try:
+            document = ArtifactService(conn).read_json(ref)
+        except SchemaInvalid:
+            return None, None
     if not isinstance(document, dict) or document.get("schema") != pred["measurement_schema"]:
         return None, None
     expected = pred.get("external_endpoint", {})
-    declared = document.get("endpoint", document)
-    if not isinstance(declared, dict):
-        return None, None
-    dimensions = {k: declared[k] for k in ("unit", "instrument", "selection") if k in declared}
-    if expected != dimensions:
+    if expected != _dimensions(document):
         return None, None
     return v62_maturity._scalar_at(document, pred["observable"])
+
+
+def external_reading(conn, pin, pred, *, spec=None, document=None):
+    """The same typed, sealed endpoint for a delivered observation or a bound CPU input."""
+    value, schema = external_measurement(conn, pin["artifact_ref"], pred, document=document)
+    if value is None:
+        return None
+    spec = spec or ids.sha256_of_obj(endpoint(pred, None))
+    return {"metric_ref": "external_" + ids.sha256_of_obj([pin["artifact_ref"], pin["sha256"], spec]),
+            "artifact_ref": pin["artifact_ref"], "sha256": pin["sha256"], "observable": pred["observable"],
+            "measurement_schema": schema, "measurement_spec_sha256": spec, "value": value,
+            **pred.get("external_endpoint", {})}
+
+
+def bound_external_readings(conn, run_id, pin, locators, activity, as_of_seq):
+    """Resolve a producer's explicit locator against the acquired original at its fact cursor."""
+    schema = activity.get("measurement_schema")
+    if not schema or activity["record_kind"] != "supplied_observation":
+        return []
+    # A citation can name a previously registered measurement spec instead of a JSON pointer.
+    # The event contains its frozen observable and instrument dimensions, not a new measurement.
+    received = conn.execute("""SELECT DISTINCT json_extract(i.value,'$.external_endpoint')
+        FROM events e JOIN json_each(e.payload_json,'$.endpoints') i
+        WHERE e.run_id=? AND e.kind='v623.endpoints.received' AND e.event_id<=?
+        AND json_extract(i.value,'$.source_ref')=? AND json_type(i.value,'$.external_endpoint')='object'""",
+        (run_id, as_of_seq, pin["artifact_ref"]))
+    rows = [json.loads(row[0]) for row in received]
+    matches = [r for r in rows if r.get("sha256") == pin["sha256"] and r.get("measurement_schema") == schema
+               and all(k in (r.get("observable"), r.get("metric_ref")) for k in locators)]
+    if matches:
+        return matches
+    # A worker can cite a sealed acquisition directly through its bound JSON pointer,
+    # independently of whether the Lead ever requested a prediction for that reading.
+    pointer = next(iter(locators), None)
+    if not isinstance(pointer, str) or not pointer.startswith("/") or any(k != pointer for k in locators):
+        return []
+    document = ArtifactService(conn).read_json(pin["artifact_ref"])
+    if not isinstance(document, dict) or (dimensions := _dimensions(document)) is None:
+        return []
+    pred = {"measurement_schema": schema, "observable": pointer, "external_endpoint": dimensions}
+    reading = external_reading(conn, pin, pred, document=document)
+    return [reading] if reading else []
 
 
 class _Materials:
@@ -493,11 +539,7 @@ def delivered_external(conn, packet):
             projected, schema = v62_maturity._scalar_at(projection, pred["observable"])
             if schema != pred["measurement_schema"] or projected is None:
                 continue
-            value, _ = external_measurement(conn, ref, pred)
-            if value != projected:
-                continue
-            metric = "external_" + ids.sha256_of_obj([ref, digest, spec])
-            delivered[metric] = {"metric_ref": metric, "artifact_ref": ref, "sha256": digest, "observable": pred["observable"],
-                                 "measurement_schema": schema, "measurement_spec_sha256": spec, "value": value,
-                                 **pred.get("external_endpoint", {})}
+            reading = external_reading(conn, item, pred, spec=spec)
+            if reading and reading["value"] == projected:
+                delivered[reading["metric_ref"]] = reading
     return list(delivered.values())

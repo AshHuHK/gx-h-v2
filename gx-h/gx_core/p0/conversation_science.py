@@ -3,7 +3,7 @@ import json
 
 from ..artifacts import ArtifactService
 from ..errors import ArtifactNotFound, SchemaInvalid
-from . import intent, research_report
+from . import intent, research_report, v62_sources
 
 
 def latest_receipt(conn, run_id):
@@ -165,7 +165,7 @@ def project(conn, rid, *, goal_version=None, branch_id=None, decision_ref=None, 
         return {}
     if before_event is not None and (type(before_event) is not int or before_event < 0):
         raise SchemaInvalid("Supply a nonnegative event cursor")
-    tail = conn.execute("SELECT coalesce(max(event_id),0) FROM events WHERE run_id=?", (rid,)).fetchone()[0]
+    tail = v62_sources.head_seq(conn)
     cursor = tail if before_event is None else min(before_event, tail)
     status, stop_ref = research_report.goal_closure_at(conn, rid, cursor)
     close = research_report.completed_close(conn, rid, as_of_seq=cursor) if status == "CLOSED" else None

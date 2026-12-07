@@ -617,8 +617,8 @@ def build_projection(
         AND kind IN ('v62.source.extracted','v62.source.reviewed') ORDER BY event_id""", (run_id, through_event))
 
     attributions = []
-    reviewed = set()
-    released_extractions = set()
+    delivered_reviews = {}
+    active_extractions = set()
     for (ref,) in ev_rows:
         try:
             doc = claim_ground(conn, run_id, ref, "run", through_event, allow_retracted=True)
@@ -627,16 +627,19 @@ def build_projection(
         if not doc or doc["anchor_status"] != "VERBATIM":
             continue
         attr_cls = _extract_attribution_class(doc)
-        if not attr_cls or evidence_query.assess(doc["source_ref"], "ENDORSE_QUALITATIVE").status != "ELIGIBLE":
+        if not attr_cls:
             continue
         if doc["review_ref"]:
-            if doc["evidence_ref"] not in released_extractions:
+            # Delivery remains true after a review is withdrawn. Its verdict contributes
+            # to the current finding only while both the extraction and review are active.
+            delivered_reviews.setdefault(doc["evidence_ref"], []).append(ref)
+            if doc["evidence_ref"] not in active_extractions:
                 continue
-            reviewed.add(doc["evidence_ref"])
-        else:
-            released_extractions.add(ref)
-        if evidence_query.source(ref).status != "ELIGIBLE":
+        if (evidence_query.assess(doc["source_ref"], "ENDORSE_QUALITATIVE").status != "ELIGIBLE"
+                or evidence_query.source(ref).status != "ELIGIBLE"):
             continue
+        if not doc["review_ref"]:
+            active_extractions.add(ref)
         attributions.append({
             "evidence_ref": ref,
             "evidence_sha256": doc["sha256"],
@@ -657,15 +660,16 @@ def build_projection(
     disputed = {item["extraction_ref"] for item in attributions if item["status"] == "DISPUTED"}
     supported = {item["extraction_ref"] for item in attributions if item["verdict"] == "SUPPORTED"}
     for item in attributions:
-        item["disputed"] = item["extraction_ref"] in disputed
+        extraction = item["extraction_ref"]
+        item["disputed"] = extraction in disputed
         item["supports_attribution"] = (item["direction"] == "supports" and not item["disputed"]
-                                       and (item["extraction_ref"] not in reviewed or item["extraction_ref"] in supported))
-        if item["extraction_ref"] in reviewed and item["extraction_ref"] not in disputed | supported:
+                                       and (extraction not in delivered_reviews or extraction in supported))
+        if extraction in delivered_reviews and extraction not in disputed | supported:
             item["review_support"] = "UNASSESSED"
         item["supports_single_enzyme_kinetics"] = (
             item["supports_attribution"] and item["attribution_class"] in SINGLE_ENZYME_ATTRIBUTION_CLASSES)
 
-    if not reviews and not epistasis_reviews and not attributions:
+    if not reviews and not epistasis_reviews and not attributions and not delivered_reviews:
         return None
 
 
@@ -769,6 +773,7 @@ def build_projection(
         "reviews": reviews,
         **({"epistasis_reviews": epistasis_reviews} if epistasis_reviews else {}),
         "literature_attributions": attributions,
+        **({"delivered_literature_reviews": delivered_reviews} if delivered_reviews else {}),
         "overclaim_detected": False,
         "overclaim_findings": [],
         "grounded_summary": " ".join(summary_parts),
@@ -912,6 +917,11 @@ def render_markdown(summary: Mapping[str, Any], *, zh: bool = True) -> str:
                     )
         lines.append("")
 
+    if history := summary.get("delivered_literature_reviews"):
+        lines.extend(["### 已交付的文献复核" if zh else "### Delivered literature reviews", ""])
+        for ref, reviews in history.items():
+            lines.append(f"- `{ref}` → " + ", ".join(f"`{review}`" for review in reviews))
+        lines.append("")
     attributions = list(summary.get("literature_attributions") or ())
     if attributions:
         if zh:

@@ -244,46 +244,84 @@ def _conn_matches_pair(
     res_b: ResidueRecord,
     atom_b: str,
 ) -> bool:
-    chain_ids = {chain.chain_id, chain.label_asym_id}
+    """Match a covalent connection strictly within the same numbering system (label or auth+ins_code)."""
 
-    def side_matches(
+    def side_matches_system(
+        system: str,
         c_auth_asym: str,
         c_label_asym: str,
         c_auth_seq: int | None,
         c_label_seq: int | None,
+        c_ins_code: str,
+        c_has_ins: bool,
         c_atom: str,
         res: ResidueRecord,
         atom_name: str,
     ) -> bool:
         if c_atom.upper() != atom_name.upper():
             return False
-        if not ({c_auth_asym, c_label_asym} & chain_ids):
+        res_ins = normalize_ins_code(res.ins_code)
+        conn_ins = normalize_ins_code(c_ins_code)
+        if system == "label":
+            if c_label_seq is None:
+                return False
+            asym = c_label_asym or c_auth_asym
+            expected_asym = res.label_asym_id if c_label_asym else res.auth_asym_id
+            if not asym or asym != expected_asym:
+                return False
+            if c_label_seq != res.label_seq_id:
+                return False
+            if c_auth_asym and c_auth_asym != res.auth_asym_id:
+                return False
+            if c_auth_seq is not None and c_auth_seq != res.auth_seq_id:
+                return False
+            if c_has_ins and conn_ins != res_ins:
+                return False
+            return True
+        if c_auth_seq is None:
             return False
-        seq_ok = (
-            (c_auth_seq is not None and c_auth_seq == res.auth_seq_id)
-            or (c_label_seq is not None and c_label_seq == res.label_seq_id)
-        )
-        return seq_ok
+        asym = c_auth_asym or c_label_asym
+        expected_asym = res.auth_asym_id if c_auth_asym else res.label_asym_id
+        if not asym or asym != expected_asym:
+            return False
+        if c_auth_seq != res.auth_seq_id or conn_ins != res_ins:
+            return False
+        if c_label_asym and c_label_asym != res.label_asym_id:
+            return False
+        if c_label_seq is not None and c_label_seq != res.label_seq_id:
+            return False
+        return True
 
-    fwd = side_matches(
-        conn.ptnr1_auth_asym_id, conn.ptnr1_label_asym_id,
-        conn.ptnr1_auth_seq_id, conn.ptnr1_label_seq_id, conn.ptnr1_atom_id,
-        res_a, atom_a,
-    ) and side_matches(
-        conn.ptnr2_auth_asym_id, conn.ptnr2_label_asym_id,
-        conn.ptnr2_auth_seq_id, conn.ptnr2_label_seq_id, conn.ptnr2_atom_id,
-        res_b, atom_b,
-    )
-    rev = side_matches(
-        conn.ptnr1_auth_asym_id, conn.ptnr1_label_asym_id,
-        conn.ptnr1_auth_seq_id, conn.ptnr1_label_seq_id, conn.ptnr1_atom_id,
-        res_b, atom_b,
-    ) and side_matches(
-        conn.ptnr2_auth_asym_id, conn.ptnr2_label_asym_id,
-        conn.ptnr2_auth_seq_id, conn.ptnr2_label_seq_id, conn.ptnr2_atom_id,
-        res_a, atom_a,
-    )
-    return fwd or rev
+    for system in ("label", "auth"):
+        fwd = side_matches_system(
+            system,
+            conn.ptnr1_auth_asym_id, conn.ptnr1_label_asym_id,
+            conn.ptnr1_auth_seq_id, conn.ptnr1_label_seq_id,
+            conn.ptnr1_pdb_ins_code, conn.ptnr1_has_pdb_ins_code, conn.ptnr1_atom_id,
+            res_a, atom_a,
+        ) and side_matches_system(
+            system,
+            conn.ptnr2_auth_asym_id, conn.ptnr2_label_asym_id,
+            conn.ptnr2_auth_seq_id, conn.ptnr2_label_seq_id,
+            conn.ptnr2_pdb_ins_code, conn.ptnr2_has_pdb_ins_code, conn.ptnr2_atom_id,
+            res_b, atom_b,
+        )
+        rev = side_matches_system(
+            system,
+            conn.ptnr1_auth_asym_id, conn.ptnr1_label_asym_id,
+            conn.ptnr1_auth_seq_id, conn.ptnr1_label_seq_id,
+            conn.ptnr1_pdb_ins_code, conn.ptnr1_has_pdb_ins_code, conn.ptnr1_atom_id,
+            res_b, atom_b,
+        ) and side_matches_system(
+            system,
+            conn.ptnr2_auth_asym_id, conn.ptnr2_label_asym_id,
+            conn.ptnr2_auth_seq_id, conn.ptnr2_label_seq_id,
+            conn.ptnr2_pdb_ins_code, conn.ptnr2_has_pdb_ins_code, conn.ptnr2_atom_id,
+            res_a, atom_a,
+        )
+        if fwd or rev:
+            return True
+    return False
 
 
 def check_specified_closure(
@@ -296,6 +334,8 @@ def check_specified_closure(
     bond_range_angstrom: tuple[float, float] | None = None,
     require_struct_conn: bool = True,
     resolved_measurement: bool = False,
+    construct_length: int | None = None,
+    construct_sequence: str | None = None,
 ) -> dict[str, Any]:
     """Verify cyclic closure strictly on the declared closing atom pair.
 
@@ -331,7 +371,7 @@ def check_specified_closure(
             "residual_oxt_present": any(r.has_oxt for r in chain.residues),
         }
 
-    def resolve_endpoint(spec: Mapping[str, Any], default_res: ResidueRecord, default_atom: str) -> tuple[ResidueRecord | None, str]:
+    def resolve_endpoint(spec: Mapping[str, Any], default_res: ResidueRecord | None, default_atom: str) -> tuple[ResidueRecord | None, str]:
         atom_name = str(spec.get("atom") or default_atom).strip()
         if "index" in spec and spec["index"] is not None:
             idx = int(spec["index"])
@@ -343,13 +383,22 @@ def check_specified_closure(
             if 0 <= idx < chain.length:
                 return chain.residues[idx], atom_name
             return None, atom_name
-        if "auth_seq_id" in spec and spec["auth_seq_id"] is not None:
-            if resolved_measurement:
+        has_auth = "auth_seq_id" in spec and spec["auth_seq_id"] is not None
+        has_label = "label_seq_id" in spec and spec["label_seq_id"] is not None
+        if has_label:
+            by_label = [r for r in chain.residues if r.label_seq_id == int(spec["label_seq_id"])]
+            hit = by_label[0] if len(by_label) == 1 else None
+            if hit is not None and has_auth:
                 key = parse_residue_token(spec["auth_seq_id"], spec.get("ins_code") or spec.get("insertion_code"))
-                return next((r for r in chain.residues if (r.auth_seq_id, r.ins_code) == key), None), atom_name
-            return chain.by_auth_seq().get(int(spec["auth_seq_id"])), atom_name
-        if "label_seq_id" in spec and spec["label_seq_id"] is not None:
-            return chain.by_label_seq().get(int(spec["label_seq_id"])), atom_name
+                if key is None or (hit.auth_seq_id, normalize_ins_code(hit.ins_code)) != key:
+                    return None, atom_name
+            return hit, atom_name
+        if has_auth:
+            key = parse_residue_token(spec["auth_seq_id"], spec.get("ins_code") or spec.get("insertion_code"))
+            if key is None:
+                return None, atom_name
+            matches = [r for r in chain.residues if (r.auth_seq_id, normalize_ins_code(r.ins_code)) == key]
+            return (matches[0] if len(matches) == 1 else None), atom_name
         return default_res, atom_name
 
     # Resolve endpoints strictly according to declared chemistry.
@@ -383,9 +432,78 @@ def check_specified_closure(
             }
         default_range = (1.28, 1.38) if chem in _AMIDE_LIKE else (1.90, 2.20)
     elif chem == "head_to_tail_amide":
-        res_a, atom_a_name = chain.residues[-1], "C"
-        res_b, atom_b_name = chain.residues[0], "N"
+        # Lock cyclization endpoints from the bound polymer construct & frozen topology FIRST,
+        # then resolve into coordinates (never guess termini from _atom_site appearance order
+        # or min/max of whichever partial residues happen to carry coordinates).
+        declared_len: int | None = None
+        if isinstance(construct_length, int) and not isinstance(construct_length, bool) and construct_length >= 2:
+            declared_len = construct_length
+        elif isinstance(construct_sequence, str):
+            seq_s = construct_sequence.strip()
+            if seq_s and seq_s.isalpha() and len(seq_s) >= 2:
+                declared_len = len(seq_s)
+
+        atom_a_name, atom_b_name = "C", "N"
         default_range = (1.28, 1.38)
+        missing_endpoints: list[str] = []
+
+        if chain.has_explicit_label_seq:
+            by_label_lists: dict[int, list[ResidueRecord]] = {}
+            for r in chain.residues:
+                by_label_lists.setdefault(r.label_seq_id, []).append(r)
+            if chain.construct_positions:
+                target_start = min(chain.construct_positions)
+                target_end = max(chain.construct_positions)
+                if declared_len is not None and declared_len > target_end:
+                    target_end = declared_len
+            elif declared_len is not None:
+                target_start, target_end = 1, declared_len
+            elif chain.construct_length is not None and chain.construct_length >= 2:
+                target_start, target_end = 1, chain.construct_length
+            else:
+                target_start = 1
+                target_end = max(by_label_lists)
+
+            end_hits = by_label_lists.get(target_end, ())
+            start_hits = by_label_lists.get(target_start, ())
+            res_a = end_hits[0] if len(end_hits) == 1 else None
+            res_b = start_hits[0] if len(start_hits) == 1 else None
+            if res_b is None:
+                missing_endpoints.append(f"N-terminal label_seq_id={target_start}")
+            if res_a is None:
+                missing_endpoints.append(f"C-terminal label_seq_id={target_end}")
+            if missing_endpoints or res_a is res_b:
+                return {
+                    "chemistry": chem,
+                    "verdict": "UNASSESSED",
+                    "reason": (
+                        "Missing bound construct closure endpoint coordinate(s): "
+                        + (", ".join(missing_endpoints) if missing_endpoints else "degenerate endpoints")
+                    ),
+                    "missing_endpoints": missing_endpoints,
+                    "bond_length_angstrom": None,
+                    "bond_length_in_range": False,
+                    "matching_struct_conn_count": 0,
+                    "matching_original_struct_conn_count": 0,
+                    "residual_oxt_present": False,
+                }
+        else:
+            if declared_len is not None and chain.length != declared_len:
+                return {
+                    "chemistry": chem,
+                    "verdict": "UNASSESSED",
+                    "reason": (
+                        f"Missing bound construct closure endpoint coordinate(s): "
+                        f"coordinate chain has {chain.length} residue(s) vs bound construct length {declared_len}"
+                    ),
+                    "missing_endpoints": [f"construct_length={declared_len}!=observed_length={chain.length}"],
+                    "bond_length_angstrom": None,
+                    "bond_length_in_range": False,
+                    "matching_struct_conn_count": 0,
+                    "matching_original_struct_conn_count": 0,
+                    "residual_oxt_present": False,
+                }
+            res_a, res_b = chain.residues[-1], chain.residues[0]
     elif chem == "disulfide":
         cys_res = [r for r in chain.residues if r.comp_id.upper() in ("CYS", "DCY")]
         if len(cys_res) != 2:
@@ -475,14 +593,19 @@ def check_specified_closure(
     in_range = (lo <= bond_len <= hi)
 
     conn_ok = (len(matching_conns) > 0) if require_struct_conn else True
-    residual_oxt = bool(chem == "head_to_tail_amide" and res_a.has_oxt)
+    # Lock residual OXT and amide closing angles onto the exact same resolved C/N endpoint pair.
+    if atom_a_name.upper() == "C" or atom_b_name.upper() != "C":
+        c_res, c_atom, n_res, n_atom = res_a, aa, res_b, ab
+    else:
+        c_res, c_atom, n_res, n_atom = res_b, ab, res_a, aa
+    residual_oxt = bool(chem == "head_to_tail_amide" and c_res.has_oxt)
 
     angles: dict[str, float | None] = {}
     if chem == "head_to_tail_amide":
-        ca_last = res_a.atoms.get("CA")
-        ca_first = res_b.atoms.get("CA")
-        angles["ca_c_n_deg"] = _angle_deg(ca_last.coord, aa.coord, ab.coord) if ca_last else None
-        angles["c_n_ca_deg"] = _angle_deg(aa.coord, ab.coord, ca_first.coord) if ca_first else None
+        ca_last = c_res.atoms.get("CA")
+        ca_first = n_res.atoms.get("CA")
+        angles["ca_c_n_deg"] = _angle_deg(ca_last.coord, c_atom.coord, n_atom.coord) if ca_last else None
+        angles["c_n_ca_deg"] = _angle_deg(c_atom.coord, n_atom.coord, ca_first.coord) if ca_first else None
 
     if in_range and conn_ok and not residual_oxt:
         verdict = "PASS"

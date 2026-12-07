@@ -75,6 +75,7 @@ class AtomRecord:
     group_pdb: str = "ATOM"
     alt_id: str = ""
     label_entity_id: str = ""
+    has_explicit_label_seq: bool = False
 
     @property
     def coord(self) -> tuple[float, float, float]:
@@ -155,6 +156,10 @@ class ChainRecord:
     valid_sidechain_atom_fraction: float | None = None
     occupancy_zero_backbone_atoms: int = 0
     all_atom_assessable: bool = True
+    label_entity_id: str = ""
+    has_explicit_label_seq: bool = False
+    construct_positions: dict[int, str] = field(default_factory=dict)
+    construct_length: int | None = None
 
     @property
     def sequence(self) -> str:
@@ -170,6 +175,9 @@ class ChainRecord:
 
     def by_auth_seq(self) -> dict[int, ResidueRecord]:
         return {r.auth_seq_id: r for r in self.residues}
+
+    def by_auth_key(self) -> dict[tuple[int, str], ResidueRecord]:
+        return {(r.auth_seq_id, r.ins_code): r for r in self.residues}
 
     def by_label_seq(self) -> dict[int, ResidueRecord]:
         return {r.label_seq_id: r for r in self.residues}
@@ -192,6 +200,10 @@ class StructConnRecord:
     ptnr2_comp_id: str
     ptnr2_atom_id: str
     details: str = ""
+    ptnr1_pdb_ins_code: str = ""
+    ptnr2_pdb_ins_code: str = ""
+    ptnr1_has_pdb_ins_code: bool = False
+    ptnr2_has_pdb_ins_code: bool = False
 
 
 @dataclass
@@ -401,11 +413,15 @@ def _finalize_chains(
     strip_origin_sidechains: bool = True,
     origin_tol: float = 1e-4,
     origin_ca_min_dist: float = 2.5,
+    construct_by_label_asym: Mapping[str, dict[int, str]] | None = None,
+    construct_by_entity: Mapping[str, dict[int, str]] | None = None,
+    entity_by_label_asym: Mapping[str, str] | None = None,
 ) -> tuple[dict[str, ChainRecord], int, int]:
     """Group atoms into chains/residues with source-aware masking."""
-    # Group by chain -> residue key while preserving input order
     chain_order: list[str] = []
     chain_label_map: dict[str, str] = {}
+    chain_entity_map: dict[str, str] = {}
+    chain_has_explicit_label_seq: dict[str, bool] = {}
     res_order: dict[str, list[tuple[int, str, int, str]]] = {}
     res_atoms_raw: dict[tuple[str, tuple[int, str, int, str]], list[AtomRecord]] = {}
 
@@ -417,7 +433,13 @@ def _finalize_chains(
         if cid not in chain_label_map:
             chain_order.append(cid)
             chain_label_map[cid] = atom.label_asym_id or cid
+            chain_entity_map[cid] = atom.label_entity_id
+            chain_has_explicit_label_seq[cid] = True
             res_order[cid] = []
+        elif not chain_entity_map[cid] and atom.label_entity_id:
+            chain_entity_map[cid] = atom.label_entity_id
+        if not atom.has_explicit_label_seq:
+            chain_has_explicit_label_seq[cid] = False
         rkey = (atom.auth_seq_id, atom.ins_code, atom.label_seq_id, atom.comp_id)
         full_key = (cid, rkey)
         if full_key not in res_atoms_raw:
@@ -430,6 +452,12 @@ def _finalize_chains(
     total_origin_sc = 0
 
     for cid in chain_order:
+        ordered_keys = list(res_order[cid])
+        explicit_label = bool(chain_has_explicit_label_seq.get(cid)) and bool(ordered_keys)
+        if explicit_label:
+            # Order mmCIF polymer residues deterministically by canonical entity label_seq_id
+            # rather than _atom_site file appearance order.
+            ordered_keys.sort(key=lambda rk: (rk[2], rk[0], rk[1], rk[3]))
         residues: list[ResidueRecord] = []
         ch_valid_bb = 0
         ch_expected_bb = 0
@@ -441,10 +469,10 @@ def _finalize_chains(
         ch_origin_sc = 0
         ch_occ0_bb = 0
 
-        for idx, rkey in enumerate(res_order[cid]):
+        for rkey in ordered_keys:
             auth_seq, ins_code, label_seq, comp_id = rkey
             alist = res_atoms_raw[(cid, rkey)]
-            # Pick primary altloc per atom name
+            # Pick primary altloc per atom name deterministically regardless of atom row order
             chosen_by_name: dict[str, AtomRecord] = {}
             for atom in alist:
                 alt = atom.alt_id
@@ -452,10 +480,14 @@ def _finalize_chains(
                     chosen_by_name[atom.atom_name] = atom
                 else:
                     prev = chosen_by_name[atom.atom_name]
-                    # Prefer empty/'.'/'?' over 'A' over others
-                    if prev.alt_id not in ("", ".", "?") and alt in ("", ".", "?"):
-                        chosen_by_name[atom.atom_name] = atom
-                    elif prev.alt_id not in ("", ".", "?", "A") and alt == "A":
+                    # Prefer empty/'.'/'?' over 'A' over lexicographically earlier altloc
+                    def _alt_rank(val: str) -> tuple[int, str]:
+                        if val in ("", ".", "?"):
+                            return (0, "")
+                        if val == "A":
+                            return (1, "A")
+                        return (2, val)
+                    if _alt_rank(alt) < _alt_rank(prev.alt_id):
                         chosen_by_name[atom.atom_name] = atom
 
             # Locate valid CA coord for origin-unplaced sidechain detection
@@ -464,7 +496,7 @@ def _finalize_chains(
             ca_at_origin = (ca_coord is not None and _norm3(ca_coord) <= origin_tol)
 
             res = ResidueRecord(
-                index=idx,
+                index=len(residues),
                 comp_id=comp_id,
                 auth_asym_id=cid,
                 label_asym_id=alist[0].label_asym_id or chain_label_map[cid],
@@ -535,9 +567,18 @@ def _finalize_chains(
             valid_sc_frac = None
             all_atom_ok = True  # e.g. poly-Gly has 0 theoretical sidechain heavy atoms
 
+        label_asym = chain_label_map[cid]
+        entity_id = chain_entity_map.get(cid) or (entity_by_label_asym or {}).get(label_asym, "")
+        construct_pos: dict[int, str] = {}
+        if construct_by_label_asym and label_asym in construct_by_label_asym:
+            construct_pos = dict(construct_by_label_asym[label_asym])
+        elif construct_by_entity and entity_id and entity_id in construct_by_entity:
+            construct_pos = dict(construct_by_entity[entity_id])
+        construct_len = len(construct_pos) if construct_pos else None
+
         chains[cid] = ChainRecord(
             chain_id=cid,
-            label_asym_id=chain_label_map[cid],
+            label_asym_id=label_asym,
             residues=residues,
             valid_backbone_atoms=ch_valid_bb,
             expected_backbone_atoms=ch_expected_bb,
@@ -551,6 +592,10 @@ def _finalize_chains(
             valid_sidechain_atom_fraction=(round(valid_sc_frac, 6) if valid_sc_frac is not None else None),
             occupancy_zero_backbone_atoms=ch_occ0_bb,
             all_atom_assessable=all_atom_ok,
+            label_entity_id=entity_id,
+            has_explicit_label_seq=explicit_label,
+            construct_positions=construct_pos,
+            construct_length=construct_len,
         )
 
     return chains, total_occ0_bb, total_origin_sc
@@ -597,7 +642,9 @@ def parse_mmcif_text(
             auth_asym = _clean_str(get(row, "_atom_site.auth_asym_id", "_atom_site.label_asym_id")) or "A"
             label_asym = _clean_str(get(row, "_atom_site.label_asym_id", "_atom_site.auth_asym_id")) or auth_asym
             auth_seq = _parse_int(get(row, "_atom_site.auth_seq_id", "_atom_site.label_seq_id"), default=0)
-            label_seq = _parse_int(get(row, "_atom_site.label_seq_id", "_atom_site.auth_seq_id"), default=auth_seq)
+            raw_label_seq = _parse_int(get(row, "_atom_site.label_seq_id"), default=None)
+            has_explicit_label_seq = raw_label_seq is not None
+            label_seq = raw_label_seq if raw_label_seq is not None else auth_seq
             if auth_seq is None:
                 auth_seq = 0
             if label_seq is None:
@@ -630,8 +677,82 @@ def parse_mmcif_text(
                     group_pdb=group_pdb,
                     alt_id=alt_id,
                     label_entity_id=_clean_str(get(row, "_atom_site.label_entity_id")),
+                    has_explicit_label_seq=has_explicit_label_seq,
                 )
             )
+
+    entity_by_label_asym: dict[str, str] = {}
+    if "_struct_asym" in loops:
+        cols, rows = loops["_struct_asym"]
+        cidx = {c: i for i, c in enumerate(cols)}
+        id_i, ent_i = cidx.get("_struct_asym.id"), cidx.get("_struct_asym.entity_id")
+        if id_i is not None and ent_i is not None:
+            for row in rows:
+                if id_i < len(row) and ent_i < len(row):
+                    aid_s = _clean_str(row[id_i])
+                    eid_s = _clean_str(row[ent_i])
+                    if aid_s and eid_s:
+                        entity_by_label_asym[aid_s] = eid_s
+
+    construct_by_entity: dict[str, dict[int, str]] = {}
+    if "_entity_poly_seq" in loops:
+        cols, rows = loops["_entity_poly_seq"]
+        cidx = {c: i for i, c in enumerate(cols)}
+        ent_i = cidx.get("_entity_poly_seq.entity_id")
+        num_i = cidx.get("_entity_poly_seq.num")
+        mon_i = cidx.get("_entity_poly_seq.mon_id")
+        if ent_i is not None and num_i is not None:
+            for row in rows:
+                if ent_i < len(row) and num_i < len(row):
+                    eid_s = _clean_str(row[ent_i])
+                    pos = _parse_int(row[num_i])
+                    mon = _clean_str(row[mon_i]).upper() if (mon_i is not None and mon_i < len(row)) else ""
+                    if eid_s and pos is not None and pos >= 1:
+                        construct_by_entity.setdefault(eid_s, {})[pos] = mon
+
+    if "_entity_poly" in loops:
+        cols, rows = loops["_entity_poly"]
+        cidx = {c: i for i, c in enumerate(cols)}
+        ent_i = cidx.get("_entity_poly.entity_id")
+        seq_i = cidx.get("_entity_poly.pdbx_seq_one_letter_code_can")
+        if seq_i is None:
+            seq_i = cidx.get("_entity_poly.pdbx_seq_one_letter_code")
+        strand_i = cidx.get("_entity_poly.pdbx_strand_id")
+        if ent_i is not None and seq_i is not None:
+            for row in rows:
+                if ent_i < len(row) and seq_i < len(row):
+                    eid_s = _clean_str(row[ent_i])
+                    raw_seq = _clean_str(row[seq_i])
+                    if eid_s and raw_seq and eid_s not in construct_by_entity:
+                        cleaned = "".join(ch for ch in raw_seq if ch.isalpha())
+                        if cleaned:
+                            construct_by_entity[eid_s] = {i + 1: ch for i, ch in enumerate(cleaned)}
+                    if eid_s and strand_i is not None and strand_i < len(row):
+                        for strand in _clean_str(row[strand_i]).split(","):
+                            strand = strand.strip()
+                            if strand and strand not in entity_by_label_asym:
+                                entity_by_label_asym[strand] = eid_s
+
+    construct_by_label_asym: dict[str, dict[int, str]] = {}
+    if "_pdbx_poly_seq_scheme" in loops:
+        cols, rows = loops["_pdbx_poly_seq_scheme"]
+        cidx = {c: i for i, c in enumerate(cols)}
+        asym_i = cidx.get("_pdbx_poly_seq_scheme.asym_id")
+        seq_i = cidx.get("_pdbx_poly_seq_scheme.seq_id")
+        mon_i = cidx.get("_pdbx_poly_seq_scheme.mon_id")
+        ent_i = cidx.get("_pdbx_poly_seq_scheme.entity_id")
+        if asym_i is not None and seq_i is not None:
+            for row in rows:
+                if asym_i < len(row) and seq_i < len(row):
+                    asym_s = _clean_str(row[asym_i])
+                    pos = _parse_int(row[seq_i])
+                    mon = _clean_str(row[mon_i]).upper() if (mon_i is not None and mon_i < len(row)) else ""
+                    if asym_s and pos is not None and pos >= 1:
+                        construct_by_label_asym.setdefault(asym_s, {})[pos] = mon
+                        if ent_i is not None and ent_i < len(row):
+                            eid_s = _clean_str(row[ent_i])
+                            if eid_s and asym_s not in entity_by_label_asym:
+                                entity_by_label_asym[asym_s] = eid_s
 
     conns: list[StructConnRecord] = []
     if "_struct_conn" in loops:
@@ -647,28 +768,40 @@ def parse_mmcif_text(
                         return v
             return None
 
+        has_p1_ins = "_struct_conn.pdbx_ptnr1_PDB_ins_code" in col_idx
+        has_p2_ins = "_struct_conn.pdbx_ptnr2_PDB_ins_code" in col_idx
         for row in rows:
             conns.append(
                 StructConnRecord(
                     conn_id=_clean_str(cget(row, "_struct_conn.id")),
                     conn_type_id=_clean_str(cget(row, "_struct_conn.conn_type_id")).lower(),
-                    ptnr1_auth_asym_id=_clean_str(cget(row, "_struct_conn.ptnr1_auth_asym_id", "_struct_conn.ptnr1_label_asym_id")),
-                    ptnr1_label_asym_id=_clean_str(cget(row, "_struct_conn.ptnr1_label_asym_id", "_struct_conn.ptnr1_auth_asym_id")),
-                    ptnr1_auth_seq_id=_parse_int(cget(row, "_struct_conn.ptnr1_auth_seq_id", "_struct_conn.ptnr1_label_seq_id")),
-                    ptnr1_label_seq_id=_parse_int(cget(row, "_struct_conn.ptnr1_label_seq_id", "_struct_conn.ptnr1_auth_seq_id")),
+                    ptnr1_auth_asym_id=_clean_str(cget(row, "_struct_conn.ptnr1_auth_asym_id")),
+                    ptnr1_label_asym_id=_clean_str(cget(row, "_struct_conn.ptnr1_label_asym_id")),
+                    ptnr1_auth_seq_id=_parse_int(cget(row, "_struct_conn.ptnr1_auth_seq_id")),
+                    ptnr1_label_seq_id=_parse_int(cget(row, "_struct_conn.ptnr1_label_seq_id")),
                     ptnr1_comp_id=_clean_str(cget(row, "_struct_conn.ptnr1_label_comp_id", "_struct_conn.ptnr1_auth_comp_id")).upper(),
                     ptnr1_atom_id=_clean_str(cget(row, "_struct_conn.ptnr1_label_atom_id", "_struct_conn.ptnr1_auth_atom_id")),
-                    ptnr2_auth_asym_id=_clean_str(cget(row, "_struct_conn.ptnr2_auth_asym_id", "_struct_conn.ptnr2_label_asym_id")),
-                    ptnr2_label_asym_id=_clean_str(cget(row, "_struct_conn.ptnr2_label_asym_id", "_struct_conn.ptnr2_auth_asym_id")),
-                    ptnr2_auth_seq_id=_parse_int(cget(row, "_struct_conn.ptnr2_auth_seq_id", "_struct_conn.ptnr2_label_seq_id")),
-                    ptnr2_label_seq_id=_parse_int(cget(row, "_struct_conn.ptnr2_label_seq_id", "_struct_conn.ptnr2_auth_seq_id")),
+                    ptnr2_auth_asym_id=_clean_str(cget(row, "_struct_conn.ptnr2_auth_asym_id")),
+                    ptnr2_label_asym_id=_clean_str(cget(row, "_struct_conn.ptnr2_label_asym_id")),
+                    ptnr2_auth_seq_id=_parse_int(cget(row, "_struct_conn.ptnr2_auth_seq_id")),
+                    ptnr2_label_seq_id=_parse_int(cget(row, "_struct_conn.ptnr2_label_seq_id")),
                     ptnr2_comp_id=_clean_str(cget(row, "_struct_conn.ptnr2_label_comp_id", "_struct_conn.ptnr2_auth_comp_id")).upper(),
                     ptnr2_atom_id=_clean_str(cget(row, "_struct_conn.ptnr2_label_atom_id", "_struct_conn.ptnr2_auth_atom_id")),
                     details=_clean_str(cget(row, "_struct_conn.details")),
+                    ptnr1_pdb_ins_code=_clean_str(cget(row, "_struct_conn.pdbx_ptnr1_PDB_ins_code")),
+                    ptnr2_pdb_ins_code=_clean_str(cget(row, "_struct_conn.pdbx_ptnr2_PDB_ins_code")),
+                    ptnr1_has_pdb_ins_code=has_p1_ins,
+                    ptnr2_has_pdb_ins_code=has_p2_ins,
                 )
             )
 
-    chains, occ0_bb, orig_sc = _finalize_chains(raw_atoms, strip_origin_sidechains=strip_origin_sidechains)
+    chains, occ0_bb, orig_sc = _finalize_chains(
+        raw_atoms,
+        strip_origin_sidechains=strip_origin_sidechains,
+        construct_by_label_asym=construct_by_label_asym,
+        construct_by_entity=construct_by_entity,
+        entity_by_label_asym=entity_by_label_asym,
+    )
     return ParsedStructure(
         format="mmcif",
         chains=chains,
@@ -752,51 +885,63 @@ def parse_pdb_text(
             a1_comp = line[17:20].strip().upper()
             a1_ch = line[21:22].strip() or "A"
             a1_seq = _parse_int(line[22:26].strip())
+            a1_ins = line[26:27].strip() if len(line) >= 27 else ""
             a2_name = line[42:46].strip()
             a2_comp = line[47:50].strip().upper()
             a2_ch = line[51:52].strip() or "A"
             a2_seq = _parse_int(line[52:56].strip())
+            a2_ins = line[56:57].strip() if len(line) >= 57 else ""
             conns.append(
                 StructConnRecord(
                     conn_id=f"link_{len(conns)+1}",
                     conn_type_id="covale",
                     ptnr1_auth_asym_id=a1_ch,
-                    ptnr1_label_asym_id=a1_ch,
+                    ptnr1_label_asym_id="",
                     ptnr1_auth_seq_id=a1_seq,
-                    ptnr1_label_seq_id=a1_seq,
+                    ptnr1_label_seq_id=None,
                     ptnr1_comp_id=a1_comp,
                     ptnr1_atom_id=a1_name,
                     ptnr2_auth_asym_id=a2_ch,
-                    ptnr2_label_asym_id=a2_ch,
+                    ptnr2_label_asym_id="",
                     ptnr2_auth_seq_id=a2_seq,
-                    ptnr2_label_seq_id=a2_seq,
+                    ptnr2_label_seq_id=None,
                     ptnr2_comp_id=a2_comp,
                     ptnr2_atom_id=a2_name,
                     details="PDB_LINK",
+                    ptnr1_pdb_ins_code=a1_ins,
+                    ptnr2_pdb_ins_code=a2_ins,
+                    ptnr1_has_pdb_ins_code=True,
+                    ptnr2_has_pdb_ins_code=True,
                 )
             )
         elif rec == "SSBOND" and len(line) >= 35:
             a1_ch = line[15:16].strip() or "A"
             a1_seq = _parse_int(line[17:21].strip())
+            a1_ins = line[21:22].strip() if len(line) >= 22 else ""
             a2_ch = line[29:30].strip() or "A"
             a2_seq = _parse_int(line[31:35].strip())
+            a2_ins = line[35:36].strip() if len(line) >= 36 else ""
             conns.append(
                 StructConnRecord(
                     conn_id=f"ssbond_{len(conns)+1}",
                     conn_type_id="disulf",
                     ptnr1_auth_asym_id=a1_ch,
-                    ptnr1_label_asym_id=a1_ch,
+                    ptnr1_label_asym_id="",
                     ptnr1_auth_seq_id=a1_seq,
-                    ptnr1_label_seq_id=a1_seq,
+                    ptnr1_label_seq_id=None,
                     ptnr1_comp_id="CYS",
                     ptnr1_atom_id="SG",
                     ptnr2_auth_asym_id=a2_ch,
-                    ptnr2_label_asym_id=a2_ch,
+                    ptnr2_label_asym_id="",
                     ptnr2_auth_seq_id=a2_seq,
-                    ptnr2_label_seq_id=a2_seq,
+                    ptnr2_label_seq_id=None,
                     ptnr2_comp_id="CYS",
                     ptnr2_atom_id="SG",
                     details="PDB_SSBOND",
+                    ptnr1_pdb_ins_code=a1_ins,
+                    ptnr2_pdb_ins_code=a2_ins,
+                    ptnr1_has_pdb_ins_code=True,
+                    ptnr2_has_pdb_ins_code=True,
                 )
             )
         elif rec == "CONECT" and len(line) >= 16:
@@ -825,6 +970,10 @@ def parse_pdb_text(
                                     ptnr2_comp_id=a2.comp_id,
                                     ptnr2_atom_id=a2.atom_name,
                                     details="PDB_CONECT",
+                                    ptnr1_pdb_ins_code=a1.ins_code,
+                                    ptnr2_pdb_ins_code=a2.ins_code,
+                                    ptnr1_has_pdb_ins_code=True,
+                                    ptnr2_has_pdb_ins_code=True,
                                 )
                             )
 

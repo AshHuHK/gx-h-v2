@@ -1584,6 +1584,23 @@ def verify_staged_job_outputs(
             require_conn_here = bool(chain_cyclic and (target_only or gdim.get("require_struct_conn")))
             assess_project = bool(project_coordinate and not target_only and chain_cyclic
                                   and cand_chem_label == "head_to_tail_amide")
+            bound_construct_len: int | None = None
+            bound_construct_seq: str | None = None
+            if not target_only:
+                if isinstance(matched_cand, Mapping):
+                    member = matched_cand.get("member")
+                    if isinstance(member, Mapping) and isinstance(member.get("monomers"), list) and len(member["monomers"]) >= 2:
+                        bound_construct_len = len(member["monomers"])
+                    elif isinstance(matched_cand.get("sequence"), str) and matched_cand["sequence"].strip():
+                        bound_construct_seq = matched_cand["sequence"].strip()
+                if bound_construct_len is None and bound_construct_seq is None and isinstance(object_target_doc, Mapping):
+                    for ent in object_target_doc.get("entities") or ():
+                        if (isinstance(ent, Mapping)
+                                and str(ent.get("role") or "").lower() in ("binder", "design", "designed", "ligand", "ligand_protein")
+                                and str(ent.get("chain") or "").strip() == eval_chain_id
+                                and isinstance(ent.get("sequence"), str) and ent["sequence"].strip()):
+                            bound_construct_seq = ent["sequence"].strip()
+                            break
             closure_rep = sm.check_specified_closure(
                 parsed,
                 eval_chain_id,
@@ -1593,6 +1610,8 @@ def verify_staged_job_outputs(
                 bond_range_angstrom=project_range if assess_project else bond_range,
                 require_struct_conn=require_conn_here,
                 resolved_measurement=assess_project,
+                construct_length=bound_construct_len,
+                construct_sequence=bound_construct_seq,
             )
             topology = (matched_cand or {}).get("topology_evidence") or {}
             raw_connectivity = topology.get("raw_model_connectivity") or {}
@@ -1607,6 +1626,7 @@ def verify_staged_job_outputs(
                     original_connection = bool(sm.check_specified_closure(
                         raw_structure, eval_chain_id, chemistry=cand_chem_label, endpoint_a=ep_a, endpoint_b=ep_b,
                         bond_range_angstrom=bond_range, require_struct_conn=True,
+                        construct_length=bound_construct_len, construct_sequence=bound_construct_seq,
                     ).get("matching_original_struct_conn_count"))
             if require_conn_here and not original_connection and closure_rep.get("struct_conn_ok"):
                 closure_rep.update(verdict="FAIL", struct_conn_ok=False, reason="missing_required_raw_struct_conn")

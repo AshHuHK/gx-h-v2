@@ -9,12 +9,55 @@ REVIEW_SCHEMAS = {ACTIVITY: {f"gx.{ACTIVITY}/{version}" for version in (1, 2, 3)
                   EPISTASIS: {f"gx.{EPISTASIS}/{version}" for version in (1, 2, 3, 4)}}
 
 
+# Each field below is a result of the signed worker. With a missing dependency its old
+# value is withdrawn; the host does not recalculate the value from the remaining models.
+EPISTASIS_SUMMARY_FIELDS = {
+    "model_ranking": {"activity_kcat_beats_best_single_votes": None, "any_activity_kcat_negative_epistasis": None},
+    "coupled_stability": {"coupled_stability_beats_best_single": None, "coupled_stability_epistasis_class": None},
+    "adjudication": {"adjudication": "UNASSESSED", "synergistic_claim_blocked": None},
+    "observations": {"experimental_target_stage_status": "UNASSESSED", "experimental_beats_best_single": None,
+                     "experimental_epistasis_class": None, "experimental_target_condition_count": None,
+                     "experimental_outcomes_by_condition": {}},
+}
+
+
+def prediction_claim(method):
+    return "model_prediction:" + method
+
+
+def bound_epistasis_contract(outputs, roles, read_input):
+    """Interpret the released review's port/output protocol using the actual model documents."""
+    required = {"panel", "measurements", "coupled_stability", *MODEL_INPUT_ROLES}
+    names = [o["name"] for o in outputs if o["kind"] == "file:" + EPISTASIS and o.get("nature") == "analysis"
+             and required <= set(o.get("source_roles", ()))]
+    if not names or not required <= set(roles):
+        return {}
+    # The worker indexes the three bound activity inputs by the method in each score file.
+    # Its vote combines only models which actually contributed a kcat endpoint.
+    models = {}
+    known_votes = True
+    for role in MODEL_INPUT_ROLES:
+        doc = read_input(role)
+        if isinstance(doc, dict) and isinstance(doc.get("method"), str) and isinstance(doc.get("units"), dict):
+            models[doc["method"]] = (role, "kcat" in doc["units"])
+        else:
+            known_votes = False
+
+    def dependency(*inputs, metrics=()):
+        return {"required_roles": ["panel", *inputs], **({"metrics": list(metrics)} if metrics else {})}
+
+    claims = {"panel": dependency(metrics=["n_variants", "n_epistasis_quads"]),
+              "observations": dependency("measurements", metrics=EPISTASIS_OBSERVATION_METRICS),
+              "coupled_stability": dependency("coupled_stability"),
+              "adjudication": dependency("coupled_stability", "measurements")}
+    if known_votes:
+        claims["model_ranking"] = dependency(*(role for role, voted in models.values() if voted))
+    for method, (role, _) in models.items():
+        claims[prediction_claim(method)] = dependency(role)
+    return {"version": "gx.epistasis.review-claims/2", "claim_dependencies": {name: claims for name in names}}
+
+
 def science_contract(capability):
-    if capability == "enzyme-epistasis-review@4":
-        return {"version": "gx.epistasis.review-claims/1", "claim_dependencies": {"report.json": {
-            "observations": {"required_roles": ["panel", "measurements"],
-                             "metrics": list(EPISTASIS_OBSERVATION_METRICS)},
-        }}}
     if capability not in {f"glycosidase-activity-review@{v}" for v in (1, 2, 3, 4)}:
         return {}
     # The stability comparison supplies the variant panel used to pair samples.

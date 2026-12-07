@@ -754,6 +754,11 @@ def bind_inputs(conn, run_id, cap, method, refs, parameters, *, writable, module
     if writable:
         from .consensus_inputs import bind_cohorts
         contract = goal_plugins.science_contract(provider, cap)
+        if not contract and not getattr(provider, "science_contract", None):
+            from adapters.scientific.enzyme_claims import bound_epistasis_contract
+            facts = input_domain.InputFacts(storage.artifact_service(conn), run_id)
+            contract = bound_epistasis_contract(declared["outputs"], bound,
+                lambda role: facts.fields(bound[role], facts.describe(bound[role])))
         bound = bind_cohorts(conn, run_id, cap, bound, projections=condition_inputs, contract=contract)
         if science_contract is not None:
             science_contract.update(contract)

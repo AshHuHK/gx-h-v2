@@ -172,6 +172,7 @@ def _summarize_epistasis_artifact(ref: str, sha256: str, doc: Mapping[str, Any])
                     "source_type": "model_prediction",
                     "conditioned_on": recorded.get(mname, "unknown"),
                     "method": mname,
+                    "output_claim": "coupled_stability",
                     "metric": "coupled_stability_epistasis",
                     "scale": mval.get("unit"),
                     "epsilon": mval.get("epsilon"),
@@ -188,6 +189,7 @@ def _summarize_epistasis_artifact(ref: str, sha256: str, doc: Mapping[str, Any])
                         "source_type": "model_prediction",
                         "conditioned_on": recorded.get(mname, "unknown"),
                         "method": mname,
+                        "output_claim": enzyme_claims.prediction_claim(mname),
                         "metric": ep_name,
                         "scale": ep_val.get("unit"),
                         "epsilon": ep_val.get("epsilon"),
@@ -316,47 +318,73 @@ def _claim_support(use, ref, claims, visible):
 
 def _epistasis_projection(ref, sha256, doc, use, visible):
     review = _summarize_epistasis_artifact(ref, sha256, doc)
-    if review["schema"] == "gx.enzyme_epistasis_review/4":
-        support = _claim_support(use, ref, ("observations",), visible)
-        review["claim_support"] = support
-        observations = support["observations"]
+    claims = {"panel", *enzyme_claims.EPISTASIS_SUMMARY_FIELDS}
+    for quad in review["quads"]:
+        claims.update(p["output_claim"] for p in quad["model_predictions"])
+    support = _claim_support(use, ref, sorted(claims), visible)
+    review["claim_support"] = support
+    if support["panel"]["status"] != "ELIGIBLE":
+        review.update(n_variants=None, n_epistasis_quads=None)
+    observations = support["observations"]
+    if observations["status"] != "ELIGIBLE":
+        review.update(target_endpoint_status="UNASSESSED", target_endpoint_reason_code=observations["reason_code"],
+                      n_observed_variants=None, n_target_observed_variants=None, evidence_summary=[])
+    ranking = support["model_ranking"]
+    for quad in review["quads"]:
+        active = []
+        withheld = []
+        for row in quad["model_predictions"]:
+            claim = support[row["output_claim"]]
+            if claim["status"] == "ELIGIBLE":
+                active.append(row)
+            else:
+                withheld.append({"method": row["method"], "metric": row["metric"], "output_claim": row["output_claim"],
+                                 "status": "UNASSESSED", "reason_code": claim["reason_code"]})
+        quad.update(model_predictions=active, withheld_model_predictions=withheld)
+        summary = quad["summary"]
+        for claim, fields in enzyme_claims.EPISTASIS_SUMMARY_FIELDS.items():
+            if support[claim]["status"] != "ELIGIBLE":
+                summary.update(fields)
+        summary.update(model_ranking_status="ASSESSED" if ranking["status"] == "ELIGIBLE" else "UNASSESSED",
+                       model_ranking_reason_code=ranking["reason_code"])
         if observations["status"] != "ELIGIBLE":
-            review.update(target_endpoint_status="UNASSESSED", target_endpoint_reason_code=observations["reason_code"],
-                          n_observed_variants=None, n_target_observed_variants=None, evidence_summary=[])
-            for quad in review["quads"]:
-                quad["experimental_measurements"] = []
-                summary = quad["summary"]
-                summary.pop("measurement_identity_notes", None)
-                summary.update(experimental_target_stage_status="UNASSESSED", experimental_beats_best_single=None,
-                               experimental_epistasis_class=None, experimental_target_condition_count=None,
-                               experimental_outcomes_by_condition={}, synergistic_claim_blocked=None,
-                               adjudication="UNASSESSED")
+            quad["experimental_measurements"] = []
+            summary.pop("measurement_identity_notes", None)
     return review
 
 
 def project_publications(reviews, publications):
-    """Reflect the same current assessment in the generic Job-output and Lead settlement views."""
-    affected = {r["artifact_ref"]: r for r in reviews if r.get("capability_version") == "enzyme-epistasis-review@4"
-                and r["claim_support"]["observations"]["status"] != "ELIGIBLE"}
+    """Project the same affected claims on the generic Job output and on the Lead settlement."""
+    affected = {r["artifact_ref"]: r for r in reviews if "quads" in r and
+                any(c["status"] != "ELIGIBLE" for c in r.get("claim_support", {}).values())}
     for output in publications:
         review = affected.get(output.get("artifact_ref"))
         if review is None:
             continue
-        # The sealed report remains addressable. Its publication-time data cannot be current evidence.
-        output.pop("evidence_summary", None)
+        # A raw preview can contain withdrawn predictions and live measurements mixed together.
         if "observation" in output:
             output.pop("observation")
             output["read_with"] = "gx_read_artifact"
+        support = review["claim_support"]
+        summary = output.get("summary", {})
+        inactive = set()
+        if support["panel"]["status"] != "ELIGIBLE":
+            inactive.update(("n_variants", "n_epistasis_quads"))
+            summary.update(n_variants=None, n_epistasis_quads=None, n_single_variants=None, n_multi_variants=None)
+        if support["observations"]["status"] != "ELIGIBLE":
+            inactive.update(enzyme_claims.EPISTASIS_OBSERVATION_METRICS)
+            output.pop("evidence_summary", None)
+            summary.update(n_observed_variants=None, n_target_observed_variants=None,
+                           n_observed_zero_variants=None, observed_zero_ids=None)
+            output["experimental_support"] = {"status": review["target_endpoint_status"],
+                                              "reason_code": review["target_endpoint_reason_code"]}
+        if support["model_ranking"]["status"] != "ELIGIBLE":
+            output["model_ranking_support"] = {"status": "UNASSESSED", "reason_code": support["model_ranking"]["reason_code"]}
         for rows, key in (("metrics", "metric_id"), ("verified_metrics", "metric_id"), ("endpoint_rows", "id")):
             if rows in output:
-                output[rows] = [m for m in output[rows] if m[key] not in enzyme_claims.EPISTASIS_OBSERVATION_METRICS]
+                output[rows] = [m for m in output[rows] if m[key] not in inactive]
         if "endpoint_rows" in output:
             output["endpoint_total"] = len(output["endpoint_rows"])
-        if "summary" in output:
-            output["summary"].update(n_observed_variants=None, n_target_observed_variants=None,
-                                     n_observed_zero_variants=None, observed_zero_ids=None)
-        output["experimental_support"] = {"status": review["target_endpoint_status"],
-                                          "reason_code": review["target_endpoint_reason_code"]}
 
 
 def _review_projection(conn, assets, row, use, *, visible=None):
@@ -375,6 +403,9 @@ def _review_projection(conn, assets, row, use, *, visible=None):
     if doc.get("schema") not in enzyme_claims.REVIEW_SCHEMAS[row["kind"]]:
         return None
     if row["kind"] == enzyme_claims.EPISTASIS:
+        if not row["job_id"]:
+            # Imported historical reports have a document origin but no GX job/input bindings.
+            return {**_summarize_epistasis_artifact(ref, row["sha256"], doc), "input_binding_status": "UNRECORDED"}
         return _epistasis_projection(ref, row["sha256"], doc, use, visible)
     rev = _summarize_review_artifact(ref, row["sha256"], doc)
     support = _claim_support(use, ref, ("model_ranking", "panel", "observations", "target_endpoint", "paired_count"), visible)
@@ -714,6 +745,17 @@ def render_markdown(summary: Mapping[str, Any], *, zh: bool = True) -> str:
                         f"{mp.get('method')} · {mp.get('metric')} | {mp.get('epsilon')} | "
                         f"{mp.get('scale') or '—'} | conditioned_on={used} | {op_txt} | {art_disp} |"
                     )
+                for missing in q.get("withheld_model_predictions", ()):
+                    claim = erev["claim_support"][missing["output_claim"]]
+                    refs = ", ".join(p["artifact_ref"] for p in claim["inputs"])
+                    lines.append(f"| {obj_txt} | {missing['method']} | {missing['metric']}: UNASSESSED "
+                                 f"({missing['reason_code']}) | — | — | {cond_txt} | — | {art_disp} {refs} |")
+                ranking = q.get("summary") or {}
+                if ranking.get("model_ranking_status"):
+                    votes = ranking.get("activity_kcat_beats_best_single_votes")
+                    label = "活性模型合计" if zh else "Activity model aggregate"
+                    value = votes if votes is not None else f"UNASSESSED ({ranking['model_ranking_reason_code']})"
+                    lines.append(f"| {obj_txt} | {label} | {value} | — | — | {cond_txt} | — | {art_disp} |")
                 observations = erev.get("claim_support", {}).get("observations", {})
                 if observations and observations["status"] != "ELIGIBLE":
                     inputs = ", ".join(f"{p['role']}={p['artifact_ref']}" for p in observations["inputs"])

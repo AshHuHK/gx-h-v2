@@ -570,6 +570,21 @@ class EvidenceQuery:
                 claims = bind_claim_dependencies(declarations, admission["inputs"])
                 if "science_contract" in admission and claims != output.get("claim_dependencies", {}):
                     claims = {}
+                elif not contract or contract.get("version") == "gx.epistasis.review-claims/1":
+                    # Earlier workers already sealed the exact input instances and output protocol.
+                    # Recover the dependency declaration without altering their admission or publications.
+                    from adapters.scientific.enzyme_claims import bound_epistasis_contract
+                    pins = {item["role"]: item for item in admission["inputs"]}
+                    def read_input(role):
+                        pin = pins[role]
+                        try:
+                            return json.loads(ArtifactService(self.conn).read_bytes(
+                                pin["artifact_ref"], expected_sha256=pin["sha256"]))
+                        except (ValueError, OSError, GxError):
+                            return None
+                    historical = bound_epistasis_contract(admission.get("output_declarations", ()), pins, read_input)
+                    declarations = historical.get("claim_dependencies", {}).get(output["output_name"], {})
+                    claims.update(bind_claim_dependencies(declarations, admission["inputs"]))
         self._claim_bindings[ref] = claims
         return claims
 

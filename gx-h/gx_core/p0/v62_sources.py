@@ -546,7 +546,7 @@ class EvidenceQuery:
     def _output_claims(self, ref):
         from adapters.scientific.method_contracts import compatible_contract
         from . import manifest
-        from .v62_outputs import bind_claim_dependencies
+        from .v62_outputs import bind_claim_dependencies, declared_endpoint_sources
 
         if ref in self._claim_bindings:
             return self._claim_bindings[ref]
@@ -562,18 +562,24 @@ class EvidenceQuery:
                            and item.get("sha256") == node.get("blob_sha")), None)
             if output and completion["status"] == "SUCCEEDED":
                 admission = receipt["admission"]
-                self._declared_output_endpoints[ref] = {
-                    metric for declaration in admission.get("output_declarations", ())
-                    if declaration["name"] == output.get("declaration_name", output["output_name"])
-                    for metric in declaration.get("metric_specs", {})}
+                port = next((d for d in admission.get("output_declarations", ()) if
+                             d["name"] == output.get("declaration_name", output["output_name"])), {})
+                self._declared_output_endpoints[ref] = set(port.get("metric_specs", {}))
                 contract = admission.get("science_contract")
                 if contract is None:
                     # Explicit retrospective projection only from the pinned method and sealed bindings.
                     cap = admission["capability"]
                     contract = compatible_contract(f"{cap['id']}@{cap['version']}")
                 declarations = contract.get("claim_dependencies", {}).get(output["output_name"], {})
+                roles = {pin["role"]: pin["artifact_ref"] for pin in admission["inputs"]
+                         if port.get("source_roles") is None or pin["role"] in port["source_roles"]}
                 claims = bind_claim_dependencies(declarations, admission["inputs"])
-                if "science_contract" in admission and claims != output.get("claim_dependencies", {}):
+                inferred = bind_claim_dependencies(declared_endpoint_sources(port, roles, declarations), admission["inputs"])
+                # Both the historical (explicit only) and current completion formats
+                # must match the exact admitted operands and the release declaration.
+                pinned = output.get("claim_dependencies", {})
+                compatible = "science_contract" not in admission or pinned in (claims, inferred)
+                if not compatible:
                     claims = {}
                 elif contract.get("version") == "gx.glycosidase.review-claims/1":
                     cap = admission["capability"]
@@ -596,6 +602,13 @@ class EvidenceQuery:
                     historical = bound_epistasis_contract(admission.get("output_declarations", ()), pins, read_input)
                     declarations = historical.get("claim_dependencies", {}).get(output["output_name"], {})
                     claims.update(bind_claim_dependencies(declarations, admission["inputs"]))
+                # Older workers sealed the output declaration and its actual source
+                # roles before support was stored per endpoint. Replay those same pins.
+                if port and compatible:
+                    # Include only endpoints still missing after sealed claims and domain adapters.
+                    recovered = declared_endpoint_sources(port, roles, claims)
+                    claims.update(bind_claim_dependencies(
+                        {k: v for k, v in recovered.items() if k not in claims}, admission["inputs"]))
         self._claim_bindings[ref] = claims
         return claims
 
@@ -706,7 +719,7 @@ class EvidenceQuery:
         for state in ("INELIGIBLE", "UNKNOWN"):
             if failed := next((p for p in inputs if p["status"] == state), None):
                 return Assessment(state, failed["reason_code"], basis)
-        if not inputs or basis["missing_roles"]:
+        if (not inputs and not binding.get("activity_output")) or basis["missing_roles"]:
             return Assessment("UNKNOWN", "CLAIM_DEPENDENCIES_UNPROVEN", basis)
         return Assessment("ELIGIBLE", "VERIFIED_ORIGIN", basis)
 
@@ -1061,9 +1074,9 @@ def _target(conn, target, identity, cursor, permitted):
 def _extract(conn, src, args, identity, cursor, permitted_targets):
     seg = _receipt(conn, src, args['segment_id'], args['receipt_id'], identity)
     grain = args.get('claim_grain', 'FINDING')
-    if ((src['text_coverage'] == 'ABSTRACT_ONLY' or seg['kind'] == 'abstract') and (grain in ('METHOD_DETAIL', 'NUMERIC_VALUE') or
-            args.get('method') or args.get('data'))):
-        raise SchemaInvalid('Abstract-only coverage cannot substantiate a numerical value or a method detail')
+    abstract = src['text_coverage'] == 'ABSTRACT_ONLY' or seg['kind'] == 'abstract'
+    if abstract and (grain == 'METHOD_DETAIL' or args.get('method')):
+        raise SchemaInvalid('Abstract-only coverage cannot substantiate a method detail')
     if re.fullmatch(r'\s*[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:e[+-]?\d+)?\s*%?\s*', args['confidence_basis'], re.I):
         raise SchemaInvalid('Confidence basis must state scientific grounds for this interpretation')
     quote = args['quote']
@@ -1090,6 +1103,7 @@ def _extract(conn, src, args, identity, cursor, permitted_targets):
            'anchor_status':anchor, 'direction':args['direction'], 'claim':args['claim'], 'claim_grain':grain,
            'evidence_type':args.get('evidence_type', 'REVIEW'), 'applicability':args['applicability'],
            'limitations':args.get('limitations'), 'target_claim':target,
+           'source_coverage': 'ABSTRACT_ONLY' if abstract else src['text_coverage'],
            'target_claim_ref':target['claim_revision_id'] if target else None, 'method':args.get('method'),
            'data':args.get('data'), 'confidence_basis':args['confidence_basis'], 'quote':quote, 'quote_sha256':_sha(quote),
            'extract_receipt_id':args['receipt_id'], 'extractor':identity}

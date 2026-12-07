@@ -75,11 +75,11 @@ def bound_epistasis_contract(outputs, roles, read_input):
 
 
 def science_contract(capability):
-    if capability not in {f"glycosidase-activity-review@{v}" for v in (1, 2, 3, 4)}:
+    if capability not in {f"glycosidase-activity-review@{v}" for v in (1, 2, 3, 4, 5)}:
         return {}
     # The stability comparison supplies the variant panel used to pair samples.
     # The stage-aware workers additionally consume the bound context and assay.
-    conditions = ["review_context", "assay"] if capability.endswith(("@3", "@4")) else []
+    conditions = ["review_context", "assay"] if capability.endswith(("@3", "@4", "@5")) else []
     overlap = {overlap_claim(role, from_context=selected): {
                    "required_roles": [role, "review_context"] if selected else [role]}
                for role in MODEL_INPUT_ROLES for selected in (False, True)} if conditions else {}

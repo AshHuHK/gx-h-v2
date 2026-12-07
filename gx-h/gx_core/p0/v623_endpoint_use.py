@@ -478,15 +478,6 @@ _CONDITION_KEYS = (
     "model_preset", "msa_mode", "num_recycles", "seed",
 )
 
-_MODEL_CAPABILITY_PREFIXES = (
-    "enzyme-dltkcat", "enzyme-catapro", "enzyme-catpred",
-    "enzyme-mpnn-epistasis", "enzyme-thermompnn", "enzyme-sa-mpnn",
-    "dltkcat", "catapro", "catpred", "thermompnn",
-    "boltz", "protenix", "rfpeptides", "rfdiffusion", "alphafold",
-    "esmfold", "chai", "ligandmpnn", "proteinmpnn", "openfold",
-)
-
-
 def _normalize_source_type(raw):
     if not isinstance(raw, str) or not raw.strip():
         return None
@@ -523,19 +514,6 @@ def _resolve_pointer_container(doc, pointer):
         if isinstance(cur, dict):
             last_dict = cur
     return last_dict
-
-
-_PIPELINE_SUMMARY_STAT_IDS = frozenset({
-    "n_variants", "n_observed_variants", "n_target_observed_variants",
-    "n_epistasis_quads", "n_jobs", "n_candidates", "n_passing", "n_failed",
-    "n_rows", "n_samples", "n_records", "n_models", "n_cohorts",
-    "total_variants", "observed_variants_count", "target_observed_variants_count",
-    "concordant_favorable", "n_concordant_favorable", "n_target_paired_variants",
-})
-
-_PIPELINE_SUMMARY_UNITS = frozenset({
-    "variants", "quads", "jobs", "candidates", "records", "rows", "models", "cohorts",
-})
 
 
 def extract_doc_conditions(doc):
@@ -661,28 +639,7 @@ def _resolve_reading_provenance(conn, run_id, detail, src, *, manifest_cache, ar
         or (_normalize_source_type(row_doc.get("source_type")) if isinstance(row_doc, dict) else None)
     )
     if source_type is None:
-        decl_nature = decl.get("nature")
-        if decl_nature == "model_prediction":
-            source_type = "model_prediction"
-        elif decl_nature == "observed":
-            source_type = "experimental_measurement"
-        elif decl_nature == "analysis":
-            ptr_low = str(primary_ptr or "").lower()
-            mid_low = str(metric_id or "").lower()
-            unit_low = str(detail.get("unit") or metric_spec.get("unit") or "").strip().lower()
-            op_low = str(detail.get("op") or metric_spec.get("op") or "").strip().lower()
-            is_pipeline_stat = (
-                mid_low in _PIPELINE_SUMMARY_STAT_IDS
-                or (op_low == "integer/1" and unit_low in _PIPELINE_SUMMARY_UNITS)
-            )
-            if is_pipeline_stat:
-                source_type = "derived_analysis"
-            elif any(tok in ptr_low for tok in ("/activity_models", "/coupled_stability", "/formal_model", "/model_pred")) or mid_low.startswith(("predicted_", "model_")):
-                source_type = "model_prediction"
-            elif any(tok in ptr_low for tok in ("/experimental_epistasis", "/experimental_measurements", "/experimental/", "/measurements/")) or mid_low.startswith(("measured_", "experimental_")):
-                source_type = "experimental_measurement"
-            else:
-                source_type = "derived_analysis"
+        source_type = _normalize_source_type(decl.get("nature"))
     if source_type is None:
         origin = art_meta.get("origin")
         kind = str(art_meta.get("kind") or "").lower()
@@ -706,10 +663,6 @@ def _resolve_reading_provenance(conn, run_id, detail, src, *, manifest_cache, ar
             source_type = "derived_analysis"
         if source_type is None and isinstance(art_doc, dict):
             source_type = _normalize_source_type(art_doc.get("source_type") or art_doc.get("nature"))
-        if source_type is None and capability:
-            cap_base = capability.split("@", 1)[0].lower()
-            if cap_base.startswith(_MODEL_CAPABILITY_PREFIXES):
-                source_type = "model_prediction"
         if source_type is None:
             source_type = "unclassified"
 

@@ -373,6 +373,20 @@ def _bind_rule(contract, name, rule, *, cohort_outputs, upstream, subjects, chem
     return binding
 
 
+def declared_endpoint_sources(output, roles, claims):
+    """Complete declared metric dependencies only where the consumed source is identifiable."""
+    covered = {metric for clause in claims.values() for metric in clause.get("metrics", ())}
+    missing = sorted(set(output.get("metric_specs", ())) - covered)
+    if not missing or not roles:
+        return claims
+    # Each file-level source is an activity input. Only a unique instance proves
+    # which one supports an otherwise-unassigned scalar from this output.
+    unique = len(set(roles.values())) == 1
+    return {**claims, **{
+        metric: {"metrics": [metric], "required_roles": sorted(roles) if unique else []}
+        for metric in missing if metric not in claims}}
+
+
 def freeze_claim_bindings(conn, contract, bound, declarations, *, chemistry):
     """Freeze the endpoint's owner before dispatch, including the output slots of a generator."""
     rules = contract.get("required_claims") or {}
@@ -671,6 +685,7 @@ def bind_claim_dependencies(declarations, inputs, *, resolve_endpoints=None):
             "inputs": inputs_bound,
             "missing_roles": [role for role in required if role not in by_role],
             "metrics": item.get("metrics", []),
+            **({"activity_output": True} if item.get("activity_output") else {}),
             **({"empty_population": item["empty_population"]} if item.get("empty_population") else {}),
         }
     return claims
@@ -681,10 +696,12 @@ def bind_published(admission, outputs):
     if admission and "output_declarations" in admission:
         for item in outputs:
             item.update(_binding(admission, item))
-    if admission and (contract := admission.get("science_contract", {}).get("claim_dependencies")):
-        for output in outputs:
-            if declarations := contract.get(output["output_name"]):
-                output["claim_dependencies"] = bind_claim_dependencies(declarations, admission["inputs"])
+            port = next(d for d in admission["output_declarations"] if d["name"] == item["declaration_name"])
+            declared = (admission.get("science_contract", {}).get("claim_dependencies") or {}).get(port["name"], {})
+            roles = {pin["role"]: pin["artifact_ref"] for pin in item["source_inputs"]}
+            claims = declared_endpoint_sources(port, roles, declared)
+            if claims:
+                item["claim_dependencies"] = bind_claim_dependencies(claims, admission["inputs"])
 
 
 def _frozen_nature(admission, output):

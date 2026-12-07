@@ -42,13 +42,10 @@ def _extract_attribution_class(doc: Mapping[str, Any]) -> str | None:
     explicit = doc.get("attribution_class")
     if isinstance(explicit, str) and explicit in EXPLICIT_ATTRIBUTION_CLASSES:
         return explicit
-    # Only inspect structured applicability & claim fields of anchored source extractions/reviews
-    for field in ("applicability", "claim"):
-        text = str(doc.get(field) or "")
-        for cls in EXPLICIT_ATTRIBUTION_CLASSES:
-            if cls in text:
-                return cls
-    return None
+    # Historical extractions put the declared category first in applicability,
+    # sometimes followed by a parenthesized account of the experimental context.
+    legacy = str(doc.get("applicability") or "").partition(" (")[0].strip()
+    return legacy if legacy in EXPLICIT_ATTRIBUTION_CLASSES else None
 
 
 def _summarize_review_artifact(ref: str, sha256: str, doc: Mapping[str, Any]) -> dict[str, Any]:
@@ -465,6 +462,7 @@ def _review_projection(conn, assets, row, use, *, visible=None):
     pins = (receipt or {}).get("admission", {}).get("inputs", ())
     overlaps = rev.get("training_overlap_by_method") or {}
     context_pin = next((p for p in pins if p["role"] == "review_context"), None)
+    context_doc = {}
     context = None if context_pin else {}
     if overlaps and context_pin and (visible is None or context_pin["artifact_ref"] in visible):
         try:
@@ -517,18 +515,31 @@ def _review_projection(conn, assets, row, use, *, visible=None):
                 "verifiable_holdout_ids": [],
                 "excluded_reasons": {},
             }
-        elif unassessed_methods:
-            priority = {"SOURCE_RETRACTED": 0, "DEPENDENCY_PIN_UNPROVEN": 1}
-            reason = min(unassessed_methods.values(), key=lambda r: (priority.get(r, 2), r))
-            rev["prospective_holdout_evaluation"] = {
-                **holdout,
-                "status": "UNASSESSED",
-                "reason_code": reason,
-                "n_verifiable_holdout_variants": None,
-                "verifiable_holdout_ids": [],
-                "affected_methods": sorted(unassessed_methods),
-                "excluded_reasons": {},
-            }
+        elif unassessed_methods and holdout.get("n_paired_denominator"):
+            # Re-evaluate just the overlap term for the signed worker's paired
+            # variants. Independent exclusion receipts still resolve their own rows.
+            exclusions = dict(holdout.get("excluded_reasons") or {})
+            verified = set(holdout.get("verifiable_holdout_ids") or ())
+            records = ((context_doc or {}).get("prospective_holdout") or {}).get("variant_evidence", {})
+            confirmed = any(a.get("status") == "confirmed_overlap" for a in overlap_audits.values())
+            unknown = set()
+            for variant in sorted(set(exclusions) | verified):
+                evidence = records.get(variant) or {}
+                if (confirmed or evidence.get("model_overlap_cleared") or evidence.get("training_overlap_detected")
+                        or (variant in exclusions and exclusions[variant] != "training_overlap_not_cleared")):
+                    continue
+                unknown.add(variant)
+                verified.discard(variant)
+                exclusions.pop(variant, None)
+            if unknown:
+                priority = {"SOURCE_RETRACTED": 0, "DEPENDENCY_PIN_UNPROVEN": 1}
+                reason = min(unassessed_methods.values(), key=lambda r: (priority.get(r, 2), r))
+                rev["prospective_holdout_evaluation"] = {
+                    **holdout, "status": "UNASSESSED", "reason_code": reason,
+                    "n_verifiable_holdout_variants": None, "verifiable_holdout_ids": sorted(verified),
+                    "unassessed_ids": sorted(unknown), "excluded_reasons": exclusions,
+                    "affected_methods": sorted(unassessed_methods),
+                }
     return rev
 
 
@@ -629,10 +640,21 @@ def build_projection(
             "segment_id": doc.get("segment_id"),
             "locator": doc.get("locator") or doc.get("label"),
             "attribution_class": attr_cls,
-            "supports_single_enzyme_kinetics": attr_cls in SINGLE_ENZYME_ATTRIBUTION_CLASSES,
+            "extraction_ref": doc.get("evidence_ref", row["artifact_ref"]),
+            "direction": doc.get("direction"), "status": doc.get("status"), "verdict": doc.get("verdict"),
+            "review_note": doc.get("note"), "quote": doc.get("quote"),
+            "source_coverage": doc.get("source_coverage") or doc.get("text_coverage"),
+            "supports_single_enzyme_kinetics": False,
             "claim": doc.get("claim"),
             "limitations": doc.get("limitations"),
         })
+
+    disputed = {item["extraction_ref"] for item in attributions if item["status"] == "DISPUTED"}
+    for item in attributions:
+        item["disputed"] = item["extraction_ref"] in disputed
+        item["supports_attribution"] = item["direction"] == "supports" and not item["disputed"]
+        item["supports_single_enzyme_kinetics"] = (
+            item["supports_attribution"] and item["attribution_class"] in SINGLE_ENZYME_ATTRIBUTION_CLASSES)
 
     if not reviews and not epistasis_reviews and not attributions:
         return None
@@ -679,8 +701,9 @@ def build_projection(
         summary_parts.append(line)
 
     if attributions:
-        multi_cnt = sum(1 for a in attributions if a["attribution_class"] == "multi_enzyme_system_yield")
-        single_cnt = sum(1 for a in attributions if a["supports_single_enzyme_kinetics"])
+        multi_cnt = len({a["extraction_ref"] for a in attributions
+                         if a["attribution_class"] == "multi_enzyme_system_yield" and a["supports_attribution"]})
+        single_cnt = len({a["extraction_ref"] for a in attributions if a["supports_single_enzyme_kinetics"]})
         if zh:
             summary_parts.append(
                 f"可追溯酶学文献归因：多酶体系产率（multi_enzyme_system_yield）{multi_cnt} 条（不可归为孤立单酶实测）；"
@@ -881,20 +904,20 @@ def render_markdown(summary: Mapping[str, Any], *, zh: bool = True) -> str:
             lines.extend([
                 "### 酶学文献归因核查",
                 "",
-                "| 证据引用 | 来源定位 | 归因类别 | 支持单酶动力学 |",
-                "|---|---|---|---|",
+                "| 证据引用 | 来源定位 | 归因类别 | 支持单酶动力学 | 方向与复核 |",
+                "|---|---|---|---|---|",
             ])
         else:
             lines.extend([
                 "### Enzyme Literature Attribution",
                 "",
-                "| Evidence Ref | Locator | Attribution Class | Supports Single-Enzyme Kinetics |",
-                "|---|---|---|---|",
+                "| Evidence Ref | Locator | Attribution Class | Supports Single-Enzyme Kinetics | Direction and review |",
+                "|---|---|---|---|---|",
             ])
         for a in attributions:
             lines.append(
                 f"| {a['evidence_ref']} | {a.get('locator') or a.get('segment_id') or '—'} | "
-                f"`{a['attribution_class']}` | {'Yes' if a['supports_single_enzyme_kinetics'] else 'No'} |"
+                f"`{a['attribution_class']}` | {'Yes' if a['supports_single_enzyme_kinetics'] else 'No'} | {a.get('direction') or '—'} · {a.get('verdict') or a.get('status') or '—'}{' · DISPUTED' if a.get('disputed') else ''} |"
             )
         lines.append("")
     return "\n".join(lines).rstrip() + "\n"

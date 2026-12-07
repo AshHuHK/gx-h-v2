@@ -297,6 +297,10 @@
       "sha256": "2d22db91b052e5552889325ea1e058964a71b50f6607c753bf07573e8cc1727c"
     },
     {
+      "path": "org.gx.glycosidase-activity/1.4.0",
+      "sha256": "2a2d5d6a3f56eda9edd6cdae2b6adfa1addbbfa164805cf4c186b4d63e03722c"
+    },
+    {
       "path": "org.gx.food-trehalase-design/1.0.0",
       "sha256": "daf2da3fd7e307565ce41f1d448ceb9a069825ca5059367d0ea801aefa617728"
     },
@@ -1152,6 +1156,9 @@
         "enzyme-catapro@4",
         "enzyme-catpred@4",
         "enzyme-dltkcat@4"
+      ],
+      "org.gx.glycosidase-activity@1.4.0": [
+        "glycosidase-activity-review@5"
       ]
     },
     "trehalase_design": {

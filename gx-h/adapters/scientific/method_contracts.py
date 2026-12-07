@@ -20,6 +20,13 @@ COFOLD_RELEASES = {
 
 
 def compatible_contract(capability):
+    if capability in {f"macrocycle-closure-check@{v}" for v in (1, 2, 3, 4)}:
+        # These released workers calibrate the fixed deposited controls separately
+        # from the assessment of the submitted structure and its declared target.
+        return {"version": "gx.closure.control-inputs/1", "claim_dependencies": {"candidate-cohort.json": {
+            "calibration": {"activity_output": True, "metrics": ["controls_passed"]},
+            "assessment": {"required_roles": ["structure", "target_spec"], "metrics": ["closed_candidates"]},
+        }}}
     if capability == CONSENSUS_READER:
         return {"version": CONSENSUS_VIEW, "input_views": {"primary_cohort": CONSENSUS_VIEW,
                                                            "secondary_cohort": CONSENSUS_VIEW}}

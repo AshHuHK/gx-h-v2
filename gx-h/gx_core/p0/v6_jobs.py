@@ -225,7 +225,12 @@ def validate_node(conn, run_id, spec, *, node_ids=(), limits=None, pending_bindi
             )
         for name, value in parameters.items():
             try:
-                manifest.coerce_parameter(name, value, whole_token=True)
+                manifest.coerce_parameter(
+                    name,
+                    value,
+                    whole_token="{param." + name + "}" in method["entry"]["argv_template"],
+                    allow_negative_number=manifest.allows_negative_number(method, name),
+                )
             except SchemaInvalid as exc:
                 exc.details.setdefault("reason", "invalid_parameter")
                 exc.details.setdefault("capability", capability)

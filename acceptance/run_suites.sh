@@ -131,64 +131,134 @@ env_skip_re = re.compile(
     r"(GX_ASH_PROJ_ROOT|mount|conda|gpu|weights|boltz|protenix|rosetta|not installed|unavailable|missing .*asset|offline)",
     re.IGNORECASE,
 )
-# Match verbose unittest lines:
-#   Form A (single line): test_foo (pkg.mod.Cls.test_foo) ... ok / skipped '...' / FAIL / ERROR
-#   Form B (two lines):   test_foo (pkg.mod.Cls.test_foo)
-#                         Docstring text ... ok / skipped '...' / FAIL / ERROR
+# Match verbose unittest lines and optional structured outcome records:
+#   Form A (single line):   test_foo (pkg.mod.Cls.test_foo) ... ok / skipped '...' / FAIL / ERROR
+#   Form B (two lines):     test_foo (pkg.mod.Cls.test_foo)
+#                           Docstring text ... ok / skipped '...' / FAIL / ERROR
+#   Form C (warning split): test_foo (pkg.mod.Cls.test_foo) ... /path:123: DeprecationWarning: ...
+#                             code line
+#                           ok
+#   Form D (subTest fail):  test_foo (pkg.mod.Cls.test_foo) ...
+#                             test_foo (pkg.mod.Cls.test_foo) (case='a') ... FAIL
+#   Structured record:      GX_TEST_OUTCOME: {"test_id": "...", "status": "ok", ...}
+STATUS_PATTERN = r"(?P<status>ok|FAIL|ERROR|expected failure|unexpected success|skipped\s+.*)"
 header_single_re = re.compile(
-    r"^(?P<short>\S+)\s+\((?P<tid>[A-Za-z_][A-Za-z0-9_./-]*)\)\s+\.\.\.\s+(?P<status>ok|FAIL|ERROR|expected failure|unexpected success|skipped\s+.*)$"
+    rf"^(?P<short>\S+)\s+\((?P<tid>[A-Za-z_][A-Za-z0-9_./-]*)\)\s+\.\.\.\s+{STATUS_PATTERN}$"
+)
+header_split_re = re.compile(
+    r"^(?P<short>\S+)\s+\((?P<tid>[A-Za-z_][A-Za-z0-9_./-]*)\)\s+\.\.\.(?:\s+.*)?$"
 )
 header_only_re = re.compile(
     r"^(?P<short>\S+)\s+\((?P<tid>[A-Za-z_][A-Za-z0-9_./-]*)\)\s*$"
 )
-doc_outcome_re = re.compile(
-    r"^.*\.\.\.\s+(?P<status>ok|FAIL|ERROR|expected failure|unexpected success|skipped\s+.*)$"
+subtest_outcome_re = re.compile(
+    rf"^(?P<short>\S+)\s+\((?P<tid>[A-Za-z_][A-Za-z0-9_./-]*)\)\s+\(.*\)\s+\.\.\.\s+{STATUS_PATTERN}$"
 )
+doc_outcome_re = re.compile(rf"^.*\.\.\.\s+{STATUS_PATTERN}$")
+doc_split_re = re.compile(r"^.*\.\.\.(?:\s+.*)?$")
+bare_outcome_re = re.compile(rf"^{STATUS_PATTERN}$")
+structured_prefix = "GX_TEST_OUTCOME:"
 
-test_outcomes = {}
-pending_tid = None
+STATUS_SEVERITY = {
+    "ok": 0,
+    "expected_failure": 1,
+    "skipped": 2,
+    "env_unexecuted": 2,
+    "unexpected_success": 3,
+    "failed": 4,
+    "error": 5,
+}
 
-for line in lines:
-    stripped = line.strip()
-    m1 = header_single_re.match(stripped)
-    if m1:
-        tid = m1.group("tid")
-        raw_st = m1.group("status").strip()
-        pending_tid = None
-    elif pending_tid is not None:
-        m_doc = doc_outcome_re.match(stripped)
-        if m_doc:
-            tid = pending_tid
-            raw_st = m_doc.group("status").strip()
-            pending_tid = None
-        else:
-            m2 = header_only_re.match(stripped)
-            if m2:
-                pending_tid = m2.group("tid")
-            continue
-    else:
-        m2 = header_only_re.match(stripped)
-        if m2:
-            pending_tid = m2.group("tid")
-        continue
-
+def _record_outcome(outcomes, tid, raw_st, *, preserve_worst=False):
     if raw_st == "ok":
-        test_outcomes[tid] = {"status": "ok"}
+        entry = {"status": "ok"}
     elif raw_st.startswith("skipped"):
         reason = raw_st[len("skipped"):].strip().strip("'\"")
         is_env = bool(env_skip_re.search(raw_st))
-        test_outcomes[tid] = {
+        entry = {
             "status": "env_unexecuted" if is_env else "skipped",
             "reason": reason,
         }
     elif raw_st == "FAIL":
-        test_outcomes[tid] = {"status": "failed"}
+        entry = {"status": "failed"}
     elif raw_st == "ERROR":
-        test_outcomes[tid] = {"status": "error"}
+        entry = {"status": "error"}
     elif raw_st == "expected failure":
-        test_outcomes[tid] = {"status": "expected_failure"}
+        entry = {"status": "expected_failure"}
     elif raw_st == "unexpected success":
-        test_outcomes[tid] = {"status": "unexpected_success"}
+        entry = {"status": "unexpected_success"}
+    else:
+        return
+    if preserve_worst and tid in outcomes:
+        prev = outcomes[tid]
+        if STATUS_SEVERITY.get(prev.get("status", "ok"), 0) > STATUS_SEVERITY.get(entry["status"], 0):
+            return
+    outcomes[tid] = entry
+
+test_outcomes = {}
+pending_tid = None
+pending_awaiting_bare = False
+
+for line in lines:
+    stripped = line.strip()
+    if not stripped:
+        continue
+    if stripped.startswith(structured_prefix):
+        try:
+            payload = json.loads(stripped[len(structured_prefix):].strip())
+        except json.JSONDecodeError:
+            continue
+        if isinstance(payload, dict) and isinstance(payload.get("test_id"), str) and isinstance(payload.get("status"), str):
+            test_outcomes[payload["test_id"]] = {
+                k: v for k, v in payload.items() if k in ("status", "reason")
+            }
+        continue
+    if stripped.startswith(("====", "----")) or ran_re.match(stripped):
+        pending_tid = None
+        pending_awaiting_bare = False
+        continue
+
+    m1 = header_single_re.match(stripped)
+    if m1:
+        _record_outcome(test_outcomes, m1.group("tid"), m1.group("status").strip())
+        pending_tid = None
+        pending_awaiting_bare = False
+        continue
+
+    m_sub = subtest_outcome_re.match(stripped)
+    if m_sub:
+        _record_outcome(test_outcomes, m_sub.group("tid"), m_sub.group("status").strip(), preserve_worst=True)
+        continue
+
+    m_split = header_split_re.match(stripped)
+    if m_split:
+        pending_tid = m_split.group("tid")
+        pending_awaiting_bare = True
+        continue
+
+    m2 = header_only_re.match(stripped)
+    if m2:
+        pending_tid = m2.group("tid")
+        pending_awaiting_bare = False
+        continue
+
+    if pending_tid is not None:
+        m_doc = doc_outcome_re.match(stripped)
+        if m_doc:
+            _record_outcome(test_outcomes, pending_tid, m_doc.group("status").strip(), preserve_worst=True)
+            pending_tid = None
+            pending_awaiting_bare = False
+            continue
+        if pending_awaiting_bare:
+            m_bare = bare_outcome_re.match(stripped)
+            if m_bare:
+                _record_outcome(test_outcomes, pending_tid, m_bare.group("status").strip(), preserve_worst=True)
+                pending_tid = None
+                pending_awaiting_bare = False
+                continue
+        elif doc_split_re.match(stripped):
+            pending_awaiting_bare = True
+            continue
 
 for idx, line in enumerate(lines):
     m = ran_re.match(line.strip())

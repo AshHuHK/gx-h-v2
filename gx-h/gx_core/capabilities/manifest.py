@@ -41,6 +41,7 @@ that could arrive from a request is a capability that runs whatever the request 
 from __future__ import annotations
 
 import hashlib
+import math
 import os
 import re
 from dataclasses import dataclass, field
@@ -306,7 +307,12 @@ def bundle_problems(bundle: Any) -> list[str]:
             continue
         try:
             whole = "{param." + name + "}" in manifest["entry"]["argv_template"]
-            coerce_parameter(name, default, whole_token=whole)
+            coerce_parameter(
+                name,
+                default,
+                whole_token=whole,
+                allow_negative_number=allows_negative_number(manifest, name),
+            )
         except SchemaInvalid as error:
             found.append(error.message)
     found.extend(_weights_problems(manifest))
@@ -732,10 +738,69 @@ def _substitute(token: str, values: Mapping[str, str], *, where: str) -> str:
     return _PLACEHOLDER.sub(replace, token)
 
 
-def coerce_parameter(name: str, value: Any, *, whole_token: bool) -> str:
+_NUMERIC_LITERAL = re.compile(r"^[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?$")
+_NUMERIC_TYPES = frozenset({"int", "integer", "float", "number", "real", "decimal"})
+
+
+def is_numeric_parameter(manifest: Mapping[str, Any], name: str) -> bool:
+    """True when the manifest explicitly declares `name` as a numeric parameter."""
+    defaults = manifest.get("parameter_defaults") or {}
+    if name in defaults:
+        default = defaults[name]
+        return not isinstance(default, bool) and isinstance(default, (int, float))
+    for decl in (manifest.get("applicable_domain"), (manifest.get("method_card") or {}).get("applicable_domain")):
+        if not isinstance(decl, Mapping):
+            continue
+        spec = decl.get(name)
+        if not isinstance(spec, Mapping):
+            continue
+        declared_type = spec.get("type")
+        if isinstance(declared_type, str) and declared_type.strip().lower() in _NUMERIC_TYPES:
+            return True
+    return False
+
+
+def allows_negative_number(
+    manifest: Mapping[str, Any],
+    name: str,
+    *,
+    template: Sequence[str] | None = None,
+) -> bool:
+    """Allow finite negative numeric values only for declared numeric parameters in value slots."""
+    if not is_numeric_parameter(manifest, name):
+        return False
+    tokens = list(template if template is not None else manifest["entry"]["argv_template"])
+    placeholder = "{param." + name + "}"
+    for idx, token in enumerate(tokens):
+        if token == placeholder and idx == 0:
+            return False
+    return True
+
+
+def _is_finite_numeric_literal(text: str) -> bool:
+    if not _NUMERIC_LITERAL.fullmatch(text):
+        return False
+    try:
+        return math.isfinite(float(text))
+    except (OverflowError, ValueError):
+        return False
+
+
+def coerce_parameter(
+    name: str,
+    value: Any,
+    *,
+    whole_token: bool,
+    allow_negative_number: bool | None = None,
+) -> str:
     if isinstance(value, bool) or not isinstance(value, (str, int, float)):
         raise SchemaInvalid(
             f"parameter {name!r} must be a string or a number, got {type(value).__name__}",
+            details={"parameter": name},
+        )
+    if isinstance(value, (int, float)) and not math.isfinite(value):
+        raise SchemaInvalid(
+            f"parameter {name!r} must be a finite number, got {value!r}",
             details={"parameter": name},
         )
     text = str(value)
@@ -743,6 +808,11 @@ def coerce_parameter(name: str, value: Any, *, whole_token: bool) -> str:
         raise SchemaInvalid(f"parameter {name!r} contains a NUL or a newline",
                             details={"parameter": name})
     if whole_token and text.startswith("-"):
+        is_typed_number = isinstance(value, (int, float))
+        if is_typed_number and allow_negative_number is not False:
+            return text
+        if allow_negative_number is True and _is_finite_numeric_literal(text):
+            return text
         raise SchemaInvalid(
             f"parameter {name!r} would begin an argument with '-', which the program would "
             "read as an option the manifest did not declare",
@@ -896,8 +966,12 @@ def launch_plan(
                         "a flag differ in what was recorded",
                         details={"parameter": key, "declared": sorted(declared)},
                     )
-                local[name] = coerce_parameter(key, supplied[key],
-                                               whole_token=token == "{" + name + "}")
+                local[name] = coerce_parameter(
+                    key,
+                    supplied[key],
+                    whole_token=token == "{" + name + "}",
+                    allow_negative_number=allows_negative_number(manifest, key, template=template),
+                )
             if _namespace(name) in ("env.python", "env.bin") and name not in local:
                 raise EnvNotReady(
                     f"argv needs {{{name}}} and environment {env.env_id!r} records no such "

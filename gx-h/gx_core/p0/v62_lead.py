@@ -351,7 +351,7 @@ def deliver(conn, brief, limit):
     # Put one scoped review ahead of routine inventory even when many uses share a job.
     for review in sorted(reversed(reviews), key=lambda r: r.get("target_endpoint_status") != "UNASSESSED"):
         card = {k: review[k] for k in ("artifact_ref", "target_endpoint", "target_endpoint_status",
-                "target_endpoint_reason_code", "n_target_observed_variants", "n_variants") if k in review}
+                "target_endpoint_reason_code", "n_target_observed_variants", "target_counts", "n_variants") if k in review}
         if not append("enzyme_endpoint_reviews", card):
             break
     for use in sorted(reversed(condition_uses), key=lambda u: not u.get("current_evidence")):

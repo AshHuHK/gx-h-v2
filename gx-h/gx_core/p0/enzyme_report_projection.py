@@ -92,16 +92,24 @@ def _summarize_review_artifact(ref: str, sha256: str, doc: Mapping[str, Any]) ->
                 "provenance": item.get("provenance"),
             })
 
-    cohorts_paired = {
-        str(c["endpoint"]): int(c["n_paired"])
-        for c in (doc.get("cohorts") or ())
-        if isinstance(c, dict) and "endpoint" in c and "n_paired" in c
-    }
-    if doc.get("schema") == "gx.glycosidase_activity_review/3":
-        paired = {}
-        for c in doc.get("cohorts") or ():
-            paired.setdefault(c["endpoint"], set()).update(c.get("observed_log2_ratio_to_wt") or {})
-        cohorts_paired = {ep: len(subjects) for ep, subjects in paired.items()}
+    # Older stage results used n_paired for observations including missing WT.
+    # The distinct observation/pair/effect counts identify the newer stage results.
+    stage_counts = [c for c in doc.get("stage_cohorts") or () if isinstance(c, dict) and "n_log2_effects" in c]
+    paired_counts = {}
+    for cohort in [*(doc.get("cohorts") or ()), *stage_counts]:
+        if isinstance(cohort, dict) and "endpoint" in cohort and "n_paired" in cohort:
+            paired_counts.setdefault(cohort["endpoint"], []).append(int(cohort["n_paired"]))
+    # Each cohort count comes from the worker. Multiple cohorts may cover the same
+    # variant: its published per-endpoint comparisons already merge those determinations.
+    cohorts_paired = {}
+    for endpoint, counts in paired_counts.items():
+        if len(counts) == 1 or doc.get("schema") != "gx.glycosidase_activity_review/3":
+            cohorts_paired[endpoint] = counts[-1]
+        else:
+            cohorts_paired[endpoint] = sum(
+                bool(row.get("observed_measurements", {}).get(endpoint, {}).get("directions"))
+                for row in rows if isinstance(row, dict)
+            )
     conditions = {
         k: doc[k]
         for k in ("substrate_id", "temperature_c", "ph", "duration_minutes")

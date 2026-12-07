@@ -1019,6 +1019,7 @@ def check_artifact_consumable(
     criteria_sha256: str | None = None,
     manifest_doc: Mapping[str, Any] | None = None,
     explicit_purpose: str | None = None,
+    resolved_use: tuple[str, bool] | None = None,
 ) -> dict[str, Any]:
     """Verify whether `artifact_ref` is eligible for scientific consumption on `consumption_path`.
 
@@ -1034,7 +1035,7 @@ def check_artifact_consumable(
     """
     if manifest_doc is None:
         manifest_doc = registered_manifest(conn, consumer_capability)
-    purpose, is_governed_port = resolve_port_purpose(
+    purpose, is_governed_port = resolved_use or resolve_port_purpose(
         consumer_capability,
         port_role=output_name,
         manifest_doc=manifest_doc,
@@ -1798,6 +1799,9 @@ def check_cache_reuse_consumable(
             manifest_doc=manifest_doc,
             consumption_path="job_cache_reuse",
             member_id=member_id,
+            # Returning a result replays its producing method. It does not
+            # consume that output on a hypothetical unnamed structure port.
+            resolved_use=(purpose, bool(governed_structural_method(conn, consumer_capability, manifest_doc))),
         )
     # Also check receipt verdict of source job itself
     src_job = source_node.get("job_id")

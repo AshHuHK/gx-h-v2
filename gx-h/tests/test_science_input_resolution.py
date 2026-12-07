@@ -15,11 +15,18 @@ from tests.test_v6_decisions import bind_native_fixture, branch, draft
 
 
 class ReadingsPort(unittest.TestCase):
-    def test_direct_and_named_archive_use_the_same_measuring_job(self):
+    def test_archive_from_named_output_then_reused_as_direct_input(self):
+        self.exercise(("named", "direct"), "file:series_statistic")
+
+    def test_archive_from_direct_input_then_reused_with_a_named_output(self):
+        self.exercise(("direct", "named"), "file:attachment")
+
+    def exercise(self, order, result_kind):
         tmp = Path(self.enterContext(tempfile.TemporaryDirectory()))
         package = shutil.copytree(series.FIXTURE, tmp / "package")
         bundle = package / "series.json"
         data = json.loads(bundle.read_bytes())
+        data["manifest"]["outputs"][0]["kind"] = result_kind
         data["manifest"]["outputs"][-1]["kind"] = "file:attachment"
         bundle.write_text(json.dumps(data))
         with (package / "measure.py").open("a") as script:
@@ -46,7 +53,8 @@ class ReadingsPort(unittest.TestCase):
         v6_goal.record_observation(conn, self.run, archive["artifact_ref"], source="archived readings")
         branch_ref = answer["aliases"]["local:sample"]
         jobs = []
-        for name, source, dep in (("named", parent, parent), ("direct", archive["artifact_ref"], None)):
+        for i, name in enumerate(order):
+            source, dep = (parent, parent) if name == "named" else (archive["artifact_ref"], None)
             v6_goal.ensure_task(conn, self.run)
             call = bind_native_fixture(conn, self.run, tmp)
             change = v6_decisions.adopt(conn, **call,
@@ -54,7 +62,7 @@ class ReadingsPort(unittest.TestCase):
             node = change["aliases"]["local:"+name]
             row = graph.NamedOutputs.settle(self, [node], conn)[node]
             jobs.append(row["job_id"])
-            self.assertEqual(row["status"], "SUCCEEDED" if name == "named" else "REUSED")
+            self.assertEqual(row["status"], "REUSED" if i else "SUCCEEDED")
             proof = manifest.read_manifest(conn, row["job_id"])["admission"]["inputs"]
             self.assertEqual([(p["role"], p["artifact_ref"]) for p in proof], [("readings", archive["artifact_ref"])])
             self.assertEqual(ArtifactService(conn).read_json(row["result_ref"])["value"], 6)

@@ -26,19 +26,20 @@ def numeric_value(value):
         return None
 
 
+def identity_key(value):
+    """A hashable typed JSON identity, shared by endpoint matching and scope groups."""
+    if type(value) in (int, float, Decimal):
+        number = numeric_value(value)
+        return "number", number if number is not None else object()
+    if isinstance(value, list):
+        return list, tuple(identity_key(v) for v in value)
+    if isinstance(value, dict):
+        return dict, tuple((k, identity_key(v)) for k, v in sorted(value.items()))
+    return type(value), value
+
+
 def same_value(left, right):
-    """Compare typed JSON identities across SQLite and Decimal-preserving readers."""
-    numeric = (int, float, Decimal)
-    if type(left) in numeric and type(right) in numeric:
-        number = numeric_value(left)
-        return number is not None and number == numeric_value(right)
-    if type(left) is not type(right):
-        return False
-    if isinstance(left, list):
-        return len(left) == len(right) and all(same_value(a, b) for a, b in zip(left, right))
-    if isinstance(left, dict):
-        return left.keys() == right.keys() and all(same_value(left[k], right[k]) for k in left)
-    return left == right
+    return identity_key(left) == identity_key(right)
 
 
 @lru_cache(maxsize=256)
@@ -70,14 +71,26 @@ def unit_spec(symbol, kind=None):
         return None
 
 
-def convert_value(value, source_unit, target_unit, *, quantity_kind=None):
-    """Return a Decimal in the destination unit, or None for an unproven conversion."""
-    left = unit_spec(source_unit, quantity_kind)
-    right = unit_spec(target_unit, quantity_kind)
-    number = numeric_value(value)
+def intrinsic_kind(unit):
+    """An explicit unit can establish acidity or temperature kind, but dimensions alone cannot."""
+    spec = unit_spec(unit)
+    return spec[1] if spec and isinstance(spec[1], str) else None
+
+
+def convert_fraction(value, source_unit, target_unit, *, quantity_kind=None):
+    """Convert a finite observation to an exact rational in the destination unit."""
+    left, right = unit_spec(source_unit, quantity_kind), unit_spec(target_unit, quantity_kind)
+    number = value if isinstance(value, Fraction) else numeric_value(value)
     if left is None or right is None or number is None or left[1] != right[1]:
         return None
-    magnitude = Fraction(_registry().Quantity(Fraction(number), left[0]).to(right[0]).magnitude)
+    return Fraction(_registry().Quantity(Fraction(number), left[0]).to(right[0]).magnitude)
+
+
+def convert_value(value, source_unit, target_unit, *, quantity_kind=None):
+    """Return a Decimal in the destination unit, or None for an unproven conversion."""
+    magnitude = convert_fraction(value, source_unit, target_unit, quantity_kind=quantity_kind)
+    if magnitude is None:
+        return None
     # Worker argv and metric displays are decimal. Keep finite decimals exact
     # and round a repeating rational only at this representation boundary.
     numerator, denominator = Decimal(magnitude.numerator), Decimal(magnitude.denominator)
@@ -93,11 +106,13 @@ def assess_reading(value, rule, *, unit=None, quantity_kind=None):
     if value is None or expected is None:
         return "UNASSESSED"
     threshold_kind = rule.get("quantity_kind")
+    if quantity_kind is None:
+        quantity_kind = intrinsic_kind(unit)
     if threshold_kind and quantity_kind != threshold_kind:
         return "UNASSESSED"
     threshold_unit = rule.get("unit")
     if unit is not None or threshold_unit is not None:
-        actual = convert_value(value, unit, threshold_unit, quantity_kind=quantity_kind)
+        actual = convert_fraction(value, unit, threshold_unit, quantity_kind=quantity_kind)
         if actual is None:
             return "UNASSESSED"
     elif type(value) in (str, bool):
@@ -105,15 +120,15 @@ def assess_reading(value, rule, *, unit=None, quantity_kind=None):
             return "UNASSESSED"
         return "MET" if (value == expected) == (op == "==") else "UNMET"
     else:
-        actual = numeric_value(value)
+        actual = value if isinstance(value, Fraction) else numeric_value(value)
     if actual is None:
         return "UNASSESSED"
 
     def compare(limit, operator):
         # Observed binary floats can straddle an inclusive physical boundary by one ULP.
         # Counts and exact decimal/string observations keep exact comparisons.
-        order = actual.compare(limit)
-        if type(value) is float and isfinite(float(actual)) and abs(actual - limit) <= Decimal.from_float(ulp(float(actual))):
+        order = (actual > limit) - (actual < limit)
+        if type(value) is float and isfinite(float(actual)) and abs(Fraction(actual) - Fraction(limit)) <= ulp(float(actual)):
             order = 0
         return {"<=": le, ">=": ge, "<": lt, ">": gt, "==": eq, "!=": ne}[operator](order, 0)
 

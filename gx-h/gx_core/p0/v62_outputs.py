@@ -549,7 +549,13 @@ def assess_required_claims(admission, outputs, *, worker_state=None, scientific_
             decl = declarations.get(output.get("declaration_name"))
             if not decl or output.get("runner_sha256", output["sha256"]) != output["sha256"]:
                 continue
-            spec = (decl.get("metric_specs") or {}).get(metric, {})
+            specifications = decl.get("metric_specs") or {}
+            spec = specifications.get(metric, {})
+            selector = rule.get("pointer")
+            if selector is not None and not spec:
+                candidates = [d for d in specifications.values() if selector in (d.get("pointer"), d.get("result_pointer"))]
+                spec = candidates[0] if len(candidates) == 1 else {}
+            registered = bool(spec) and (selector is None or selector in (spec.get("pointer"), spec.get("result_pointer")))
             reader = spec.get("reader", "json/1")
             pointer = rule.get("pointer", spec.get("pointer", "/" + str(metric).replace("~", "~0").replace("/", "~1")))
             if not isinstance(pointer, str) or not pointer.startswith("/") or not isinstance(scope, dict):
@@ -559,8 +565,9 @@ def assess_required_claims(admission, outputs, *, worker_state=None, scientific_
                 continue
             try:
                 document = read(actual_name, reader, media_type, read_bytes)
-                if spec and "pointer" not in rule:
-                    endpoint = v621_metrics.calculate(spec, document)
+                if registered:
+                    endpoint = v621_metrics.bound_reading(
+                        spec, document, admission.get("parameters", {}), output.get("source_inputs", ()))
                     observed_scope = {k: _fact(document, path) for k, path in spec.get("scope", {}).items()}
                 else:
                     endpoint = _fact(document, pointer)
@@ -581,18 +588,20 @@ def assess_required_claims(admission, outputs, *, worker_state=None, scientific_
                 bound_scope = scope or ({k: v for k, v in observed_scope.items() if k in SUBJECT_FIELDS}
                                         if binding["scope_type"] == "conformer" else scope)
                 value = endpoint.get("value")
-                observed_value = Decimal(endpoint["raw_value"]) if "raw_value" in endpoint and spec else value
+                observed_value = v621_metrics.comparison_value(endpoint) if registered else value
                 if isinstance(value, Decimal):
                     value = scientific_units.worker_scalar(value)
-                # A named metric can project an explicit, differently located field.
-                # Only transport metadata that the declaration binds to this endpoint.
-                same_endpoint = not rule.get("pointer") or pointer in (spec.get("pointer"), spec.get("result_pointer"))
-                endpoint_spec = spec if same_endpoint else {}
-                unit = endpoint.get("unit", rule.get("source_unit", endpoint_spec.get("unit")))
-                kind = endpoint.get("quantity_kind") or endpoint_spec.get("quantity_kind")
+                unit = endpoint.get("unit", rule.get("source_unit"))
+                kind = endpoint.get("quantity_kind") or scientific_units.intrinsic_kind(unit)
+                display = endpoint["display"] if registered else (
+                    f"{value} {unit}" if value is not None and unit else None)
                 matches.append(dict(value=value, unit=unit, quantity_kind=kind, output_name=actual_name,
-                    scope=bound_scope,
-                    raw_display=f"{value} {unit}" if value is not None and unit else None,
+                    scope=bound_scope, raw_display=display, comparison_value=(str(observed_value) if registered else value),
+                    comparison_unit=unit,
+                    **({"reported_raw_value": json.loads(json.dumps(endpoint["raw_value"], default=scientific_units.worker_scalar)),
+                        "reported_raw_pointer": pointer + "/raw_value"}
+                       if not registered and "raw_value" in endpoint else {}),
+                    **({"operation": endpoint["op"], "source_selectors": endpoint["selectors"]} if registered else {}),
                     source_artifact_ref=output.get("artifact_ref"), source_pointer=pointer, source_sha256=output["sha256"],
                     status=scientific_units.assess_reading(observed_value, rule, unit=unit, quantity_kind=kind),
                     **({"missing_reasons": ["QUANTITY_KIND_UNKNOWN"]} if rule.get("quantity_kind") and not kind else {})))

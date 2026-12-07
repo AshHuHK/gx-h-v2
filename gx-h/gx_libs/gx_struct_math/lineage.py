@@ -55,7 +55,7 @@ def infer_architecture_family(
     known_model = identity.get("model") or identity.get("model_name") or identity.get("name")
     if known_model:
         family, stage = _HISTORICAL_METHODS.get(str(known_model).lower(), (family, stage))
-    if isinstance(declared, str) and declared.strip():
+    if isinstance(declared, str) and declared.strip().lower() not in ("", "unknown"):
         family = declared.strip().lower()
         family = {"alphafold2_cyclic_offset": "alphafold2", "colabdesign_af2_cyclic": "alphafold2",
                   "boltz-2": "boltz2"}.get(family, family)
@@ -125,12 +125,7 @@ def generator_families_in_lineage(lineage_chain: Sequence[Mapping[str, Any]]) ->
     """Return ordered unique architecture families from all generative ancestors in the lineage chain."""
     seen: list[str] = []
     for step in lineage_chain:
-        role = str(step.get("stage_role") or "")
-        fam = str(step.get("architecture_family") or "").lower()
-        if not fam or fam == "unknown":
-            fam, role2 = infer_architecture_family(step.get("capability"), step)
-            if not role:
-                role = role2
+        fam, role = infer_architecture_family(step.get("capability"), step)
         if role == "generation" and fam and fam != "unknown" and fam not in seen:
             seen.append(fam)
     return seen
@@ -143,9 +138,7 @@ def check_orthogonality(
     evaluator_family: str | None = None,
 ) -> dict[str, Any]:
     """Check whether an evaluator is cross-architecture orthogonal to ALL generative ancestors."""
-    eval_fam = (evaluator_family or "").strip().lower()
-    if not eval_fam:
-        eval_fam, _ = infer_architecture_family(evaluator_capability, None)
+    eval_fam, _ = infer_architecture_family(evaluator_capability, {"architecture_family": evaluator_family})
     gen_fams = generator_families_in_lineage(lineage_chain)
     same_family_ancestors = [f for f in gen_fams if f == eval_fam and eval_fam not in ("", "unknown")]
     if same_family_ancestors:

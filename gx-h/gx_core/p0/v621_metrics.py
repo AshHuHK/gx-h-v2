@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import csv
 from decimal import Decimal, InvalidOperation, localcontext
+from fractions import Fraction
 import json
 import math
 import re
@@ -11,7 +12,7 @@ from ..artifacts import ArtifactService
 from ..artifacts.tabular import TableFormat, parsed_content_type, table_view
 from ..domain import ids
 from ..errors import GxError, SchemaInvalid, ScopeDenied
-from . import manifest, v621_policy
+from . import manifest, scientific_units, v621_policy
 from .v62_evidence import _fact
 
 # A renderer identifies the accepted metric-template syntax, independently of execution policy.
@@ -198,6 +199,19 @@ def _scope_value(value):
     raise ValueError("selection scope must be a finite scalar or list")
 
 
+def ratio_value(numerator, denominator, unit):
+    """The original count ratio in its registered display/comparison unit."""
+    ratio = Fraction(numerator, denominator)
+    converted = scientific_units.convert_fraction(ratio, "1", unit)
+    return ratio if converted is None else converted
+
+
+def comparison_value(reading):
+    if "numerator" in reading:
+        return ratio_value(reading["numerator"], reading["denominator"], reading.get("unit", "1"))
+    return Decimal(reading["raw_value"])
+
+
 def calculate(spec, document):
     """The only rounding here is the final displayed representation."""
     operands = {k: _fact(document, spec[k]) for k in OPERANDS[spec["op"]]}
@@ -209,7 +223,8 @@ def calculate(spec, document):
             n, d = operands["numerator"], operands["denominator"]
             if type(n) is not int or type(d) is not int or n < 0 or d <= 0:
                 raise ValueError("count ratio needs exact nonnegative count and positive denominator")
-            raw = values["numerator"] / values["denominator"]
+            ratio = ratio_value(n, d, spec["unit"])
+            raw = Decimal(ratio.numerator) / Decimal(ratio.denominator)
         elif spec["op"] == "difference/1":
             raw = values["left"] - values["right"]
         else:
@@ -231,10 +246,21 @@ def calculate(spec, document):
                     **{k: _json_number(v) for k, v in values.items() if k != "pointer"})
 
 
+def bound_reading(spec, document, parameters, inputs):
+    """Calculate against the frozen job binding for both settlement and later tool reads."""
+    fields = calculate(spec, document)
+    if any(k in parameters and not scientific_units.same_value(parameters[k], _fact(document, pointer))
+           for k, pointer in spec.get("scope", {}).items()):
+        raise ValueError("output scope differs from admitted method parameters")
+    if "input_sha256" in fields["scope"] and fields["scope"]["input_sha256"] not in {
+            pin["sha256"] for pin in inputs}:
+        raise ValueError("output identifies another scientific input")
+    return fields
+
+
 def from_output(conn, rid, ref, *, evidence_summary=None):
     """Called only after the owning scope has admitted this ref for reading."""
     from . import v62_outputs
-    from .scientific_units import same_value
     assets = ArtifactService(conn)
     meta = assets.describe(ref)
     if meta["run_id"] != rid:
@@ -296,13 +322,7 @@ def from_output(conn, rid, ref, *, evidence_summary=None):
                                         assets=assets, verified_sha=output["sha256"])
             if reason := unassessed.get(spec.get("pointer")):
                 raise ValueError(reason)
-            fields = calculate(spec, readers[reader])
-            if any(k in adm["parameters"] and not same_value(adm["parameters"][k], _fact(readers[reader], pointer))
-                   for k, pointer in spec.get("scope", {}).items()):
-                raise ValueError("output scope differs from admitted method parameters")
-            if "input_sha256" in fields["scope"] and fields["scope"]["input_sha256"] not in {
-                    p["sha256"] for p in proof["inputs"]}:
-                raise ValueError("output identifies another scientific input")
+            fields = bound_reading(spec, readers[reader], adm["parameters"], proof["inputs"])
             item.update(schema=SCHEMA, **fields)
         except (GxError, ValueError, ArithmeticError, KeyError, IndexError, TypeError, UnicodeError, csv.Error) as exc:
             item.update(schema=MISSING, reason=str(exc), reader=spec["reader"])

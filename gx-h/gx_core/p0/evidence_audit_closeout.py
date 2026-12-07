@@ -26,7 +26,7 @@ import sqlite3
 from typing import Any, Mapping
 
 from adapters.scientific import binding_coverage
-from adapters.scientific.method_contracts import entity_key
+from adapters.scientific.method_contracts import cohort_score_mode, entity_key
 
 from .. import metrics
 from ..artifacts import ArtifactService
@@ -710,22 +710,24 @@ def _required_readings(criteria):
         if valid:
             valid = (threshold >= 0 and threshold == int(threshold)) if name == "site_contact" else threshold > 0
         if dim.get("required") is True and valid:
-            rules[name] = (metrics, operator, threshold, unit)
+            rules[name] = dict(metrics=metrics, operator=operator, threshold=threshold, unit=unit)
     site = dims.get("site_contact") or {}
     coverage = site.get("min_hotspot_coverage")
     # Zero is the schema-required neutral coverage floor in historical hit-count-only profiles.
     if site.get("required") is True and type(coverage) in (int, float) and coverage > 0:
-        rules["site_coverage"] = (("hotspot_coverage", "hotspot_coverage_fraction"), ">=", coverage, "1")
+        rules["site_coverage"] = dict(metrics=("hotspot_coverage", "hotspot_coverage_fraction"),
+                                      operator=">=", threshold=coverage, unit="1")
     mode = str(criteria.get("applicable_scope") or "").partition("_")[0]
     for i, gate in enumerate(criteria.get("confidence_gates") or ()):
         if (isinstance(gate, Mapping) and gate.get("required") and gate.get("scope") in ("all", mode)
                 and gate.get("operator") in _OPERATORS and isinstance(gate.get("metric"), str)
                 and type(gate.get("threshold")) in (int, float)):
             op = _OPERATORS[gate["operator"]]
-            rules[f"confidence_gates/{i}"] = ((gate["metric"],), op, gate["threshold"], "1")
+            rules[f"confidence_gates/{i}"] = dict(metrics=(gate["metric"],), operator=op,
+                                                  threshold=gate["threshold"], scope=gate["scope"])
     if criteria.get("direct_rmsd_required"):
-        rules["inter_model_consensus"] = (("direct_inter_model_ligand_rmsd_angstrom",), "<=",
-                                          criteria["max_inter_model_rmsd_angstrom"], "angstrom")
+        rules["inter_model_consensus"] = dict(metrics=("direct_inter_model_ligand_rmsd_angstrom",), operator="<=",
+                                              threshold=criteria["max_inter_model_rmsd_angstrom"], unit="angstrom")
     return rules
 
 
@@ -1064,12 +1066,12 @@ def _apply_required_claims(query, evaluations, rows):
                         "conformer_structure_sha256": row.get("conformer_structure_sha256"),
                         "conformer_artifact_ref": row.get("conformer_artifact_ref"),
                     }
-                    key = (claim["job_id"], ids.canonical_json(cscope))
+                    key = (claim["job_id"], scientific_units.identity_key(cscope))
                     decision = formal_scopes.setdefault(key, dict(job_id=claim["job_id"], scope=cscope, claims={}))
                     decision["claims"][claim["dimension"]] = row["status"]
             else:
                 # Benchmark clauses and solver inputs adjudicate their own task/port.
-                key = (claim["job_id"], ids.canonical_json(scope))
+                key = (claim["job_id"], scientific_units.identity_key(scope))
                 decision = formal_scopes.setdefault(key, dict(job_id=claim["job_id"], scope=scope, claims={}))
                 decision["claims"][claim["dimension"]] = row["status"]
             rows.append(row)
@@ -1824,14 +1826,17 @@ def build_evidence_table(
                 # Some publishers expose a raw field, others project it into the scores table.
                 score_rules = {k: v for k, v in required_metrics.items()
                                if k not in {"site_contact", "pose_preservation", "inter_model_consensus"}}
-                score_ids = {sc.get("metric") for sc, _ in scores}
-                raw_endpoints = {mid for metrics, *_ in score_rules.values() for mid in metrics}
+                mode = cohort_score_mode(model_identity, verdicts.get("applicable_scope") or eval_criteria.get("applicable_scope"))
+                score_ids = {(sc.get("metric"), cohort_score_mode(sc.get("scope"), mode)) for sc, _ in scores}
+                raw_endpoints = {mid for rule in score_rules.values() for mid in rule["metrics"]}
                 raw_endpoints.update(g["metric"] for g in eval_criteria.get("confidence_gates", ())
                                      if isinstance(g, Mapping) and isinstance(g.get("metric"), str))
-                for mid in sorted(raw_endpoints.intersection(raw_m).difference(score_ids)):
-                    scores.append(({"metric": mid, "value": raw_m[mid]}, f"/candidates/{row_index}/raw_measurements/{mid}"))
+                for mid in sorted(raw_endpoints.intersection(raw_m)):
+                    if (mid, mode) not in score_ids:
+                        scores.append(({"metric": mid, "value": raw_m[mid]}, f"/candidates/{row_index}/raw_measurements/{mid}"))
                 for sc, pointer in scores:
                     mid = str(sc.get("metric") or "").strip()
+                    score_mode = cohort_score_mode(sc.get("scope"), mode)
                     val = sc.get("value")
                     if not mid or mid == "complex_binder_pose_rmsd_angstrom":
                         continue
@@ -1853,7 +1858,7 @@ def build_evidence_table(
                         "job_id": job_id,
                         "metric_id": mid,
                         "value": None if gap else float(val),
-                        "source_pointer": pointer,
+                        "source_pointer": pointer, "score_scope": score_mode,
                         **({"status_override": "UNASSESSED", "note": gap} if gap else {}),
                         "unit": str(sc.get("unit") or "1"),
                         "operator": op,
@@ -1866,15 +1871,18 @@ def build_evidence_table(
                         "eval_role": eval_role,
                         "reported_verdict": verdicts.get("overall_verdict"),
                     }
-                    bounds = {name: rule for name, rule in score_rules.items() if mid in rule[0]}
+                    bounds = {name: rule for name, rule in score_rules.items()
+                              if mid in rule["metrics"] and rule.get("scope", "all") in ("all", score_mode)}
                     if not bounds:
                         obs_list.append(observation)
-                    for name, (_, operator, limit, _) in bounds.items():
-                        status = scientific_units.assess_reading(observation["value"],
-                            {"operator": operator, "threshold": limit})
+                    for name, rule in bounds.items():
+                        unit = observation["unit"]
+                        threshold_unit = rule.get("unit", unit)
+                        status = scientific_units.assess_reading(observation["value"], dict(rule, unit=threshold_unit), unit=unit)
                         dimension = "site_contact_clash_filtered" if name == "site_coverage" else "confidence_gate"
-                        measurement = dict(metric_id=mid, value=observation["value"], threshold=limit,
-                                           operator=operator, frozen_clause=name, status=status,
+                        measurement = dict(metric_id=mid, value=observation["value"], threshold=rule["threshold"],
+                                           unit=unit, threshold_unit=threshold_unit, score_scope=score_mode,
+                                           operator=rule["operator"], frozen_clause=name, status=status,
                                            affects_promotion=eval_role == "candidate_eval")
                         obs_list.append({**observation, **measurement, "dimension": dimension,
                                          "status_override": status, "criteria_source_ref": eval_criteria.get("source_ref")})
@@ -2199,8 +2207,10 @@ def build_evidence_table(
             row["source_sha256"] = obs["source_sha256"]
         if obs.get("original_measurement_ref"):
             row["original_measurement_ref"] = obs["original_measurement_ref"]
+        if obs.get("score_scope"):
+            row["score_scope"] = obs["score_scope"]
         if obs.get("frozen_clause"):
-            row.update(frozen_clause=obs["frozen_clause"], criteria_source_ref=obs["criteria_source_ref"],
+            row.update(threshold_unit=obs.get("threshold_unit"), frozen_clause=obs["frozen_clause"], criteria_source_ref=obs["criteria_source_ref"],
                        affects_promotion=obs["affects_promotion"])
         if obs.get("source_pointer"):
             row["source_pointer"] = obs["source_pointer"]
@@ -2593,12 +2603,12 @@ def build_evidence_table(
 
         missing_readings, scoped_dispositions = {}, []
         non_orthogonal = set()
-        locally_covered = {mid for ids_, _, _, _ in local_rules.values() for mid in ids_}
+        locally_covered = {mid for rule in local_rules.values() for mid in rule["metrics"]}
         for scope, records in scope_records.items():
             states = {}
-            for name, (metric_ids, operator, threshold, unit) in local_rules.items():
+            for name, rule in local_rules.items():
                 states[name] = {m.get("status") for r in records for m in r.get("metrics", ())
-                                if m.get("metric_id") in metric_ids and m.get("frozen_clause", name) == name
+                                if m.get("metric_id") in rule["metrics"] and m.get("frozen_clause", name) == name
                                 and _participates_in_adjudication(m)}
                 if not states[name]:
                     missing_readings.setdefault(name, []).append(scope)
@@ -2690,14 +2700,14 @@ def build_evidence_table(
             recs[0].get("candidate") if recs else mkey,
         )
         for name, scopes in missing_readings.items():
-            metric_ids, operator, threshold, unit = required_readings[name]
+            rule = required_readings[name]
             rows.append({
                 "candidate": cand_display, "canonical_entity_key": mkey,
                 "dimension": {"site_contact": "site_contact_clash_filtered", "pose_preservation": "cross_model_pose_rmsd",
                               "inter_model_consensus": "inter_model_consensus",
                               "site_coverage": "site_contact_clash_filtered"}.get(name, "confidence_gate"),
-                "capability": "frozen_evaluation_criteria", "metric_id": metric_ids[0],
-                "value": None, "unit": unit, "operator": operator, "threshold": threshold,
+                "capability": "frozen_evaluation_criteria", "metric_id": rule["metrics"][0],
+                "value": None, "unit": rule.get("unit"), "operator": rule["operator"], "threshold": rule["threshold"],
                 "source_artifact_ref": None, "criteria_sha256": cr_sha, "target_spec_sha256": ts_sha,
                 "raw_display": "UNASSESSED", "eval_role": "candidate_eval", "status": "UNASSESSED",
                 "criteria_source_ref": group_criteria.get("source_ref"), "uncovered_scopes": scopes,
@@ -3070,6 +3080,8 @@ def measurement_table_cells(r, *, zh):
     ec = r.get("execution_conditions") if isinstance(r.get("execution_conditions"), Mapping) else None
     cond_txt = str(ec.get("summary_zh" if zh else "summary_en") or "").strip() if ec else ""
     dim_tool = f"{r.get('dimension', '')} · {r.get('capability', '')}".strip(" ·")
+    if r.get("score_scope"):
+        dim_tool += f" [{r['score_scope']}]"
     if cond_txt:
         dim_tool = f"{dim_tool} [{cond_txt}]"
     if r.get("role_assessment"):

@@ -171,6 +171,4 @@ def match(conn, registration, fact, *, chronology_only=False):
 
 def comparison_value(reading):
     """Compare the original counts exactly, including thresholds on rounded display boundaries."""
-    if "numerator" in reading:
-        return Fraction(reading["numerator"], reading["denominator"])
-    return Fraction(Decimal(reading["raw_value"]))
+    return Fraction(v621_metrics.comparison_value(reading))

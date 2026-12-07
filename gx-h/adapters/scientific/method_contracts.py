@@ -275,3 +275,10 @@ def frozen_requirements(contract, criteria, target):
         required["inter_model_consensus"] = {"metric_id": "independent_evaluator_families", "threshold": families,
                                             "operator": ">=", "unit": "families"}
     return required
+
+
+def cohort_score_mode(scope, fallback):
+    """Resolve the scoring mode from a score's scope or the enclosing evaluated model."""
+    scope = scope if isinstance(scope, dict) else {}
+    declared = scope.get("mode") or scope.get("applicable_scope") or fallback
+    return str(declared or "").partition("_")[0]

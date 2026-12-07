@@ -1,6 +1,8 @@
 """Export the current Goal conclusion and the evidence the deciding Lead actually received."""
 import json
 import re
+from dataclasses import dataclass
+from functools import cache
 
 def completed_close(db, rid):
     """Read the decision that actually closed this Run, including older misaligned Goal headers."""
@@ -62,13 +64,17 @@ def closing_decision(conn, rid, close):
                      (rid, close["decision_ref"])).fetchone()
     adopted = json.loads(d["receipt_json"])
     proposal = json.loads(d["request_json"])["decision"]
+    return adopted_close(conn, rid, d, adopted, proposal, close["operation"])
+
+
+def adopted_close(conn, rid, d, adopted, proposal, operation):
     readings = decision_readings(conn, rid, d, adopted)
     return {"render_version": adopted.get("render_version"),
             **({"report_presentation":adopted["report_presentation"]} if "report_presentation" in adopted else {}),
             **({"closeout_evidence_record":adopted["closeout_evidence_record"]} if "closeout_evidence_record" in adopted else {}),
             "decision_ref":d["decision_ref"], "task_id":d["task_id"], "thread_id":d["thread_id"],
-            "turn_id":d["turn_id"], "rationale":proposal["rationale"], "reason":close["operation"]["reason"],
-            "unresolved":close["operation"].get("unresolved", []), "claim_refs":close["operation"].get("claim_refs", []),
+            "turn_id":d["turn_id"], "rationale":proposal["rationale"], "reason":operation["reason"],
+            "unresolved":operation.get("unresolved", []), "claim_refs":operation.get("claim_refs", []),
             "evidence_refs":adopted.get("evidence_refs", proposal.get("evidence_refs", [])),
             "stop_reason":adopted.get("stop_reason"), "used_endpoints":readings}
 
@@ -104,6 +110,24 @@ def _sealed_report(conn, rid, directory, close, as_of_seq):
     return original
 
 
+def archived_decisions(conn, rid, close, cursor, directory=None):
+    """Look up the sealed wording for an unversioned decision at the selected cursor."""
+    from ..persistence import store
+
+    @cache
+    def by_ref():
+        doc = _sealed_report(conn, rid, directory or store.data_root(conn), close, cursor)
+        return {**{a["decision_ref"]: a for a in doc.get("post_read_actions", ())},
+                close["decision_ref"]: doc.get("final_decision", {})}
+
+    closed_at_cursor = close is not None and close["closed_event"] <= cursor
+
+    def lookup(receipt, ref):
+        return by_ref().get(ref, {}) if closed_at_cursor and receipt.get("render_version") is None else {}
+
+    return lookup
+
+
 def _receipt_renderer(policy, receipt):
     from . import v621_metrics, v621_policy
     if receipt.get("render_version") is not None:
@@ -117,11 +141,31 @@ def _receipt_renderer(policy, receipt):
 _HISTORICAL_WORDING = "Historical wording cannot be reconstructed exactly / 历史措辞无法精确还原。"
 
 
-def _decision_words(texts, readings, version, *, sealed=None, questions=None):
-    """Match one complete dialect for the decision, keeping evidence eligibility separate."""
+@dataclass(frozen=True)
+class DecisionProjection:
+    """One adopted decision, interpreted with its delivered readings and rendering dialect."""
+
+    rationale: str
+    related_texts: tuple[str, ...]
+    used_readings: tuple[dict, ...]
+    render_version: str | None
+    render_note: str | None
+
+    def reading_fields(self):
+        return {"used_readings": list(self.used_readings), "render_version": self.render_version,
+                "render_note": self.render_note}
+
+    def closing_text(self):
+        reason, *unresolved = self.related_texts
+        return {"reason": reason, "rationale": self.rationale, "unresolved": unresolved}
+
+
+def _project_words(texts, readings, version, *, sealed=None, questions=None):
+    """Use the receipt's dialect, or establish it from the complete sealed decision."""
     from . import v621_metrics
     metrics = [entry["reading"] for entry in readings if entry["reading"].get("schema") == v621_metrics.SCHEMA]
-    def project(dialect):
+
+    def render(dialect):
         words = []
         for text in texts:
             if dialect:
@@ -130,30 +174,33 @@ def _decision_words(texts, readings, version, *, sealed=None, questions=None):
                 text = text.replace(key, question)
             words.append(text)
         return words
+
     dialects = (v621_metrics.ATOMIC_TEMPLATE, v621_metrics.SUFFIX_TEMPLATE)
+    note = None
     if version in dialects or not any("{{metric:" in text for text in texts):
-        return project(version), None
-    if version is None and sealed is not None:
-        for dialect in dialects:
-            if project(dialect) == sealed:
-                return sealed, None
-    return project(None), _HISTORICAL_WORDING
+        words = render(version)
+    else:
+        matches = [d for d in dialects if render(d) == sealed] if version is None and sealed else []
+        words = sealed if matches else render(None)
+        version = matches[0] if len(matches) == 1 else version
+        note = None if matches else _HISTORICAL_WORDING
+    return DecisionProjection(words[0], tuple(words[1:]), tuple(readings), version, note)
 
 
 def render_decision(conn, rid, cache, ref, text):
-    """Render an individual adopted statement from its pinned reading and renderer."""
+    """Render a standalone statement from a decision for older receipt consumers."""
     from . import v621_policy
     if "{{metric:" not in text:
         return text
-    if ref not in cache:
+    key = (ref, text)
+    if key not in cache:
         row = conn.execute("SELECT * FROM v6_decisions WHERE run_id=? AND decision_ref=?", (rid, ref)).fetchone()
         if row is None:
             raise ValueError("Missing adopted decision for the report: "+ref)
         receipt = json.loads(row["receipt_json"])
-        cache[ref] = (decision_readings(conn, rid, row, receipt), _receipt_renderer(v621_policy.pinned(conn, rid), receipt))
-    readings, version = cache[ref]
-    words, _ = _decision_words([text], readings, version)
-    return words[0]
+        cache[key] = _project_words([text], decision_readings(conn, rid, row, receipt),
+                                    _receipt_renderer(v621_policy.pinned(conn, rid), receipt))
+    return cache[key].rationale
 
 
 def _gap_questions(conn, rid, decision_ref, texts):
@@ -171,35 +218,57 @@ def _gap_questions(conn, rid, decision_ref, texts):
     return questions
 
 
-def render_close(conn, rid, final, questions, *, sealed=None):
+def closing_projection(conn, rid, final, questions, prior):
     from . import v621_metrics, v621_policy
     ref = final["decision_ref"]
-    if sealed is None and final.get("render_version") is None and "render_version" in final:
-        from ..persistence import store
-        close = completed_close(conn, rid)
-        sealed = _sealed_report(conn, rid, store.data_root(conn), close, close["closed_event"])
     policy = v621_policy.pinned(conn, rid)
     # Direct previews of a draft use the writing dialect; stored decisions always
     # carry the receipt key here, including None for unversioned historical rows.
     version = (_receipt_renderer(policy, final) if "render_version" in final
                else v621_metrics.writing_renderer(policy))
-    fields = [final["reason"], final["rationale"], *final["unresolved"]]
+    fields = [final["rationale"], final["reason"], *final["unresolved"]]
     questions.update(_gap_questions(conn, rid, ref, fields))
-    prior = (sealed or {}).get("final_decision", {})
     saved = None
     if all(prior.get(k) == final[k] for k in ("decision_ref", "reason", "rationale", "unresolved", "used_endpoints")):
         rendered = prior.get("rendered", {})
-        saved = [rendered.get("reason"), rendered.get("rationale"), *rendered.get("unresolved", [])]
-    words, note = _decision_words(fields, final["used_endpoints"], version, sealed=saved, questions=questions)
-    if note:
-        final["render_note"] = note
-    return {"reason": words[0], "rationale": words[1], "unresolved": words[2:]}
+        saved = [rendered.get("rationale"), rendered.get("reason"), *rendered.get("unresolved", [])]
+    return _project_words(fields, final["used_endpoints"], version, sealed=saved, questions=questions)
 
 
-def _decisions_after_reading(conn, rid, close, work, sealed):
+def render_close(conn, rid, final, questions, *, sealed=None):
+    prior = (sealed or {}).get("final_decision", {})
+    if sealed is None and "render_version" in final and final["render_version"] is None:
+        close = completed_close(conn, rid)
+        prior = archived_decisions(conn, rid, close, close["closed_event"])(final, final["decision_ref"])
+    projection = closing_projection(conn, rid, final, questions, prior)
+    if projection.render_note:
+        final["render_note"] = projection.render_note
+    return projection.closing_text()
+
+
+def _decision_jobs(conn, rid, ref):
+    return [dict(n) for n in conn.execute("""SELECT n.node_id,n.job_id,j.capability_id,j.status
+             FROM v6_nodes n LEFT JOIN jobs j ON n.job_id=j.job_id WHERE n.run_id=? AND n.decision_ref=?
+             ORDER BY n.rowid""", (rid, ref))]
+
+
+def action_projection(conn, rid, row, receipt, proposal, operations, prior, *, jobs=None):
     from . import v621_policy
-    archived = {item["decision_ref"]: item for item in sealed.get("post_read_actions", ())}
-    policy = v621_policy.pinned(conn, rid)
+    if jobs is None:
+        jobs = _decision_jobs(conn, rid, row["decision_ref"])
+    launched = {n["node_id"] for n in jobs if n["job_id"]}
+    objectives = [op.get("question") for op in operations if op.get("node") in launched]
+    if not any(objectives):
+        objectives = [op.get("question") or op.get("reason") for op in operations]
+    texts = [proposal["rationale"], *(s for s in objectives if s)]
+    saved = None
+    if prior.get("rationale") == proposal["rationale"] and prior.get("operations") == operations:
+        saved = [prior.get("rendered_rationale"), *prior.get("objectives", [])]
+    return _project_words(texts, decision_readings(conn, rid, row, receipt),
+                          _receipt_renderer(v621_policy.pinned(conn, rid), receipt), sealed=saved)
+
+
+def _decisions_after_reading(conn, rid, close, work, archived):
     reports = {}
     for handoff in work["handoffs"]:
         if handoff.get("decision_ref") and handoff.get("received_content"):
@@ -216,29 +285,16 @@ def _decisions_after_reading(conn, rid, close, work, sealed):
         if not metrics and ref not in reports:
             continue
         proposal = json.loads(row["request_json"])["decision"]
-        nodes = [dict(n) for n in conn.execute("""SELECT n.node_id,n.job_id,j.capability_id,j.status
-                 FROM v6_nodes n LEFT JOIN jobs j ON n.job_id=j.job_id WHERE n.run_id=? AND n.decision_ref=?
-                 ORDER BY n.rowid""", (rid, ref))]
+        nodes = _decision_jobs(conn, rid, ref)
         operations = [op["spec"] for op in receipt.get("resolved_ops", [])]
-        launched = {n["node_id"] for n in nodes if n["job_id"]}
-        objectives = [op.get("question") for op in operations if op.get("node") in launched]
-        if not any(objectives):
-            objectives = [op.get("question") or op.get("reason") for op in operations]
-        objectives = [s for s in objectives if s]
-        previous = archived.get(ref, {})
-        fields = [proposal["rationale"], *objectives]
-        saved = None
-        if previous.get("rationale") == proposal["rationale"] and previous.get("operations") == operations:
-            saved = [previous.get("rendered_rationale"), *previous.get("objectives", [])]
-        readings = decision_readings(conn, rid, row, receipt) if any("{{metric:" in t for t in fields) else []
-        words, note = _decision_words(fields, readings, _receipt_renderer(policy, receipt), sealed=saved)
+        projection = action_projection(conn, rid, row, receipt, proposal, operations, archived(receipt, ref), jobs=nodes)
         actions.append({"decision_ref":ref, "event_id":receipt["event_id"], "scope":row["scope"],
                         "outcome":receipt.get("outcome"), "metric_refs":metrics, "report_events":sorted(reports.get(ref, ())),
                         "report_statuses":{str(event): status for event, status in reports.get(ref, {}).items()},
                         "operations":operations, "jobs":nodes,
-                        "objectives":words[1:],
+                        "objectives":list(projection.related_texts),
                         "claim_revisions":receipt.get("claim_revisions", []), "rationale":proposal["rationale"],
-                        "rendered_rationale":words[0], **({"render_note":note} if note else {})})
+                        "rendered_rationale":projection.rationale, **projection.reading_fields()})
     return actions
 
 
@@ -325,13 +381,12 @@ def _build_view(conn, rid, directory, invocation, close, query):
     goal = read_item(conn, rid, "objective", close["goal_version"])["value"]
     science = evidence(conn, rid, through_event=close["closed_event"])
     work = routes(conn, rid, directory, goal_version=close["goal_version"], as_of_seq=query.as_of_seq)
-    sealed = _sealed_report(conn, rid, directory, close, query.as_of_seq) if final["render_version"] is None else {}
-    actions = _decisions_after_reading(conn, rid, close, work, sealed)
+    archived = archived_decisions(conn, rid, close, query.as_of_seq, directory)
+    actions = _decisions_after_reading(conn, rid, close, work, archived)
     texts = [text for item in actions for text in (item["rendered_rationale"], *item["objectives"])]
     questions = _gap_questions(conn, rid, final["decision_ref"], texts)
-    final["rendered"] = render_close(conn, rid, final, questions, sealed=sealed)
-    if final["render_version"] is None:
-        del final["render_version"]
+    projection = closing_projection(conn, rid, final, questions, archived(final, final["decision_ref"]))
+    final.update(projection.reading_fields(), rendered=projection.closing_text())
     final["gap_questions"] = questions
     rejected = _rejections(conn, rid, close["closed_event"])
     result = {"schema":"gx.research-result/1", "run_id":rid, "goal":goal, "goal_status":"CLOSED",
@@ -514,6 +569,8 @@ def export(conn, rid, directory, invocation, *, as_of_seq=None, report_name: str
     out = directory/"research"/rid
     with evidence_read(conn):
         close = completed_close(conn, rid)
+        if as_of_seq is not None and as_of_seq < close["committed_event"]:
+            raise ValueError("The closing decision was not published at the selected event cursor")
         version = v621_policy.pinned(conn, rid)
         head = EvidenceQuery(conn, rid, head_seq(conn), version, "LEAD")
         query = EvidenceQuery(conn, rid, close["closed_event"] if as_of_seq is None else as_of_seq, version, "LEAD")

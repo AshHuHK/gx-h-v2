@@ -64,7 +64,7 @@ def _reports(conn, run, version, cursor, branch):
     return results
 
 
-def _decision(conn, row, branch, branch_reports, cache, detailed):
+def _decision(conn, row, branch, branch_reports, archived, detailed):
     receipt = json.loads(row["receipt_json"])
     proposal = json.loads(row["request_json"])["decision"]
     ops = [item["spec"] for item in receipt.get("resolved_ops", ())]
@@ -74,18 +74,26 @@ def _decision(conn, row, branch, branch_reports, cache, detailed):
                        branch == proposal.get("affected_scope")):
         return None
     ref = row["decision_ref"]
+    rid = row["run_id"]
+    prior = archived(receipt, ref)
+    closing_op = next((op for op in ops if op["op"] == "close_run" and receipt.get("outcome") == "adopted"), None)
+    if closing_op:
+        final = research_report.adopted_close(conn, rid, row, receipt, proposal, closing_op)
+        projection = research_report.closing_projection(conn, rid, final, {}, prior)
+    else:
+        projection = research_report.action_projection(conn, rid, row, receipt, proposal, ops, prior)
     result = {"decision_ref": ref, "event_id": receipt["event_id"], "author_scope":"run",
               "author_role":"Scientific Lead", "task_id":row["task_id"], "goal_version":row["goal_version"],
-              "rationale":research_report.render_decision(conn, row["run_id"], cache, ref, proposal["rationale"]),
+              "rationale":projection.rationale,
               "evidence_refs":sources, "actions":[{k:op[k] for k in
                   ("op","branch","branch_id","node","capability","question","reason") if k in op} for op in related]}
     if branch:
         result["route_evidence"] = {"operations_on_route": bool(related),
                                     "cited_reports": [r for r in sources if r in branch_reports]}
     if detailed:
-        if ref not in cache:
-            cache[ref] = research_report.decision_readings(conn, row["run_id"], row, receipt)
-        result["used_readings"] = cache[ref]
+        result.update(projection.reading_fields())
+        if closing_op:
+            result["rendered"] = projection.closing_text()
     return result
 
 
@@ -117,19 +125,20 @@ def project(conn, rid, *, goal_version=None, branch_id=None, decision_ref=None, 
     reports = _reports(conn, rid, version, cursor, branch_id)
     refs = {row["report_ref"] for row in reports}
     decisions = []
-    cache = {}
+    scoped_close = close if close and version == close["goal_version"] else None
+    archived = research_report.archived_decisions(conn, rid, scoped_close, cursor)
     rows = conn.execute("""SELECT d.*,t.goal_version FROM v6_decisions d JOIN v6_decision_tasks t USING(run_id,task_id)
         WHERE d.run_id=? AND t.goal_version=? AND t.scope='run' AND json_extract(d.receipt_json,'$.event_id')<=?
         AND (? IS NULL OR d.decision_ref=?) ORDER BY d.rowid DESC""", (rid,version,cursor,decision_ref,decision_ref))
     for row in rows:
-        view = _decision(conn, row, branch_id, refs, cache, bool(decision_ref))
+        view = _decision(conn, row, branch_id, refs, archived, bool(decision_ref))
         if view:
             decisions.append(view)
         if len(decisions) == 3:
             break
     if decision_ref is not None and not decisions:
         raise SchemaInvalid("The selected Lead decision is not published in this Run, version and route")
-    sealed = close and version == close["goal_version"] and cursor >= close["closed_event"]
+    sealed = scoped_close and cursor >= scoped_close["closed_event"]
     if sealed:
         from .intent import read_item
         objective = read_item(conn, rid, "objective", version)["value"]

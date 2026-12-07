@@ -212,7 +212,7 @@ def _extract_criteria_index(
     *,
     through_event: int | None = None,
 ) -> tuple[dict[str, Any], dict[str, dict[str, Any]], dict[str, dict[str, Any]]]:
-    """Read all visible gx.evaluation_criteria/1|2 artifacts up to `through_event` (outside write tx)."""
+    """Read all visible versioned evaluation criteria up to `through_event` (outside write tx)."""
     default_out: dict[str, Any] = {
         "source_ref": None,
         "criteria_sha256": None,
@@ -725,6 +725,20 @@ def _required_readings(criteria, gates=None):
         rules["inter_model_consensus"] = dict(metrics=("direct_inter_model_ligand_rmsd_angstrom",), operator="<=",
                                               threshold=criteria["max_inter_model_rmsd_angstrom"], unit="angstrom")
     return rules
+
+
+def _assess_score(metric, value, unit, rule, *, quantity_kind=None):
+    """Carry the observation and the independent frozen cutoff into both projections."""
+    threshold = rule.get("threshold")
+    threshold_unit = rule.get("unit")
+    if threshold is None:
+        status = "OBSERVED_NO_THRESHOLD" if value is not None else "UNASSESSED"
+    elif threshold_unit is None:
+        status = "UNASSESSED"
+    else:
+        status = scientific_units.assess_reading(value, rule, unit=unit, quantity_kind=quantity_kind)
+    return dict(metric_id=metric, value=value, unit=unit, operator=rule.get("operator"),
+                threshold=threshold, threshold_unit=threshold_unit, status=status)
 
 
 def _audit_job_structure_hotspots(
@@ -1535,6 +1549,15 @@ def build_evidence_table(
             doc_chain = doc.get("lineage_chain") if isinstance(doc.get("lineage_chain"), list) else None
 
             admission = _read_admission(conn, job_id)
+            score_units = {}
+            if any(port.get("metric_specs") for port in admission.get("output_declarations", ())):
+                sealed = manifest.read_manifest(conn, job_id)
+                ports = {port["name"]: port for port in admission["output_declarations"]}
+                output = next((o for o in (sealed["completion"] or {}).get("outputs", ())
+                               if o["artifact_ref"] == aref and o["sha256"] == sha), {})
+                specs = ports.get(output.get("declaration_name"), {}).get("metric_specs", {})
+                score_units = {(metric, spec["pointer"]): spec.get("source_unit", spec["unit"])
+                               for metric, spec in specs.items() if "pointer" in spec}
             admission_pins = {p["role"]: p for p in admission.get("inputs", ()) if p.get("role")}
             job_rule = admission_pins.get("evaluation_criteria") or {}
             job_target = admission_pins.get("target_spec") or {}
@@ -1584,7 +1607,7 @@ def build_evidence_table(
                 if (job_id, crit_sha) not in job_rules:
                     gates = contract.get("confidence_gates") if contract.get("criteria_sha256") == crit_sha else None
                     if gates is None:
-                        gates = frozen_confidence_gates(eval_criteria, admission.get("output_declarations", ()))
+                        gates = frozen_confidence_gates(eval_criteria)
                     job_rules[job_id, crit_sha] = _required_readings(eval_criteria, gates)
                 required_metrics = job_rules[job_id, crit_sha]
                 ts_sha = lineage.get("target_spec_sha256") or eval_criteria.get("target_spec_sha256") or doc.get("target_spec_sha256")
@@ -1708,13 +1731,17 @@ def build_evidence_table(
                     obs_list.append(m_rec)
                     eval_metrics.append({"metric_id": "coordinate_verification_contradiction", "status": "CONTRADICTED", "reasons": reasons})
 
-                pose_rmsd = raw_m.get("complex_binder_pose_rmsd_angstrom")
+                pose_rmsd = raw_m.get(_POSE_METRIC)
+                pose_unit = "angstrom"  # The raw measurement field has a schema-defined unit.
+                pose_pointer = f"/candidates/{row_index}/raw_measurements/{_POSE_METRIC}"
                 if pose_rmsd is None:
-                    for sc in cand.get("scores") or ():
-                        if isinstance(sc, dict) and sc.get("metric") == "complex_binder_pose_rmsd_angstrom":
-                            pose_rmsd = sc.get("value")
+                    for i, score in enumerate(cand.get("scores") or ()):
+                        if isinstance(score, dict) and score.get("metric") == _POSE_METRIC:
+                            pose_rmsd = score.get("value")
+                            pose_pointer = f"/candidates/{row_index}/scores/{i}/value"
+                            pose_unit = score.get("unit") or score_units.get((_POSE_METRIC, pose_pointer), "angstrom")
                             break
-                pose_value = (float(pose_rmsd) if isinstance(pose_rmsd, (int, float))
+                pose_value = (pose_rmsd if type(pose_rmsd) in (int, float)
                               and math.isfinite(float(pose_rmsd)) else None)
                 # Only a candidate evaluation on an applied pose comparison can lack that measurement.
                 # A generator or a structure inventory need not have measured a pose at all.
@@ -1722,30 +1749,25 @@ def build_evidence_table(
                                 and eval_role == "candidate_eval" and eval_stage == "stage2")
                 if pose_value is not None or missing_pose:
                     thr_pose = None if crit_unresolved or eval_role in ("reference_creation", "UNKNOWN") else eval_criteria.get("pose_rmsd_max_angstrom")
-                    if crit_unresolved or missing_pose:
-                        pose_status = "UNASSESSED"
-                    elif thr_pose is None:
-                        pose_status = "OBSERVED_NO_THRESHOLD"
-                    else:
-                        pose_status = "MET" if pose_value <= thr_pose else "UNMET"
-                    policy = {"affects_promotion": False} if eval_criteria.get("pose_required") is False else {}
+                    metric = _assess_score(_POSE_METRIC, pose_value, pose_unit,
+                                           dict(threshold=thr_pose, unit="angstrom", operator="<=" if thr_pose is not None else None))
                     if crit_unresolved:
-                        policy["note"] = f"CRITERIA_UNRESOLVED: criteria_sha256={crit_sha}"
-                    metric = {"metric_id": "complex_binder_pose_rmsd_angstrom", "value": pose_value,
-                              "threshold": thr_pose, **policy}
+                        metric.update(status="UNASSESSED", note=f"CRITERIA_UNRESOLVED: criteria_sha256={crit_sha}")
+                    if eval_criteria.get("pose_required") is False:
+                        metric["affects_promotion"] = False
                     obs_list.append({
                         **metric,
                         "candidate": seq, "canonical_entity_key": canon_key, "chemistry": chem,
                         "dimension": "cross_model_pose_rmsd", "capability": cap, "job_id": job_id,
-                        "unit": "angstrom", "operator": None if crit_unresolved or eval_role in ("reference_creation", "UNKNOWN") else "<=",
-                        **({"status_override": "UNASSESSED"} if crit_unresolved else {}),
+                        "status_override": metric["status"], "criteria_source_ref": eval_criteria.get("source_ref"),
+                        "source_pointer": pose_pointer,
                         "reference_pose_ref": ref_pose,
                         "source_artifact_ref": aref, "criteria_sha256": crit_sha, "target_spec_sha256": ts_sha,
                         "origin_kind": origin_kind, "eval_role": eval_role,
                         "reported_verdict": verdicts.get("overall_verdict"),
                         **({"execution_conditions": exec_conds} if not crit_unresolved else {}),
                     })
-                    eval_metrics.append({**metric, "status": pose_status})
+                    eval_metrics.append(metric)
 
                 # Effective clash-filtered hotspot hits vs `min_hotspot_hits`
                 min_hs_thr = None if crit_unresolved else eval_criteria.get("min_hotspot_hits")
@@ -1830,6 +1852,8 @@ def build_evidence_table(
                 # Some publishers expose a raw field, others project it into the scores table.
                 score_rules = {k: v for k, v in required_metrics.items()
                                if k not in {"site_contact", "pose_preservation", "inter_model_consensus"}}
+                if hs_audit is None and min_hs_thr is not None:
+                    score_rules["site_contact"] = dict(metrics=_SITE_METRICS, operator=">=", threshold=min_hs_thr, unit="1")
                 mode = cohort_score_mode(model_identity, verdicts.get("applicable_scope") or eval_criteria.get("applicable_scope"))
                 score_ids = {(sc.get("metric"), cohort_score_mode(sc.get("scope"), mode)) for sc, _ in scores}
                 raw_endpoints = {mid for rule in score_rules.values() for mid in rule["metrics"]}
@@ -1848,11 +1872,6 @@ def build_evidence_table(
                     if not gap and (type(val) not in (int, float) or not math.isfinite(float(val))):
                         continue
                     dim = "interface_developability_ec4" if cap_id == "eval-macrocycle-interface-developability" else "auxiliary_score"
-                    thr = None
-                    op = None
-                    if mid in _SITE_METRICS[1:] and min_hs_thr is not None and hs_audit is None:
-                        thr = float(min_hs_thr)
-                        op = ">="
                     observation = {
                         "candidate": seq,
                         "canonical_entity_key": canon_key,
@@ -1861,12 +1880,13 @@ def build_evidence_table(
                         "capability": cap,
                         "job_id": job_id,
                         "metric_id": mid,
-                        "value": None if gap else float(val),
+                        "value": None if gap else val,
                         "source_pointer": pointer, "score_scope": score_mode,
                         **({"status_override": "UNASSESSED", "note": gap} if gap else {}),
-                        "unit": str(sc.get("unit") or "1"),
-                        "operator": op,
-                        "threshold": thr,
+                        "unit": (sc.get("unit") or score_units.get((mid, pointer))
+                                 or scientific_units.confidence_unit(doc.get("schema"), mid)),
+                        "operator": None,
+                        "threshold": None,
                         "reference_pose_ref": ref_pose,
                         "source_artifact_ref": aref,
                         "criteria_sha256": crit_sha,
@@ -1880,21 +1900,16 @@ def build_evidence_table(
                     if not bounds:
                         obs_list.append(observation)
                     for name, rule in bounds.items():
-                        threshold_unit = rule["unit"]
-                        unit = sc.get("unit") or threshold_unit
-                        status = (scientific_units.assess_reading(observation["value"], rule, unit=unit)
-                                  if threshold_unit else "UNASSESSED")
-                        dimension = "site_contact_clash_filtered" if name == "site_coverage" else "confidence_gate"
-                        measurement = dict(metric_id=mid, value=observation["value"], threshold=rule["threshold"],
-                                           unit=unit, threshold_unit=threshold_unit, score_scope=score_mode,
-                                           operator=rule["operator"], frozen_clause=name, status=status,
-                                           affects_promotion=eval_role == "candidate_eval")
+                        unit = observation["unit"]
+                        if unit is None and name in ("site_contact", "site_coverage"):
+                            unit = "1"  # These site endpoints report counts and fractions.
+                        measurement = _assess_score(mid, observation["value"], unit, rule, quantity_kind=sc.get("quantity_kind"))
+                        measurement.update(score_scope=score_mode, frozen_clause=name,
+                                           affects_promotion=eval_role == "candidate_eval" and name in required_metrics)
+                        dimension = "site_contact_clash_filtered" if name in ("site_contact", "site_coverage") else "confidence_gate"
                         obs_list.append({**observation, **measurement, "dimension": dimension,
-                                         "status_override": status, "criteria_source_ref": eval_criteria.get("source_ref")})
+                                         "status_override": measurement["status"], "criteria_source_ref": eval_criteria.get("source_ref")})
                         eval_metrics.append(measurement)
-                    if thr is not None and "site_contact" in required_metrics:
-                        eval_metrics.append({"metric_id": mid, "value": observation["value"], "threshold": thr,
-                                             "status": "UNASSESSED" if gap else "MET" if _compare(val, op, thr) else "UNMET"})
 
                 # An explicit missing-pose row is not evidence that a folding family ran.
                 # Independent numerical output still identifies an assessed model when no pose was available.
@@ -2217,9 +2232,10 @@ def build_evidence_table(
             row["original_measurement_ref"] = obs["original_measurement_ref"]
         if obs.get("score_scope"):
             row["score_scope"] = obs["score_scope"]
+        if "threshold_unit" in obs:
+            row.update(threshold_unit=obs["threshold_unit"], criteria_source_ref=obs.get("criteria_source_ref"))
         if obs.get("frozen_clause"):
-            row.update(threshold_unit=obs.get("threshold_unit"), frozen_clause=obs["frozen_clause"], criteria_source_ref=obs["criteria_source_ref"],
-                       affects_promotion=obs["affects_promotion"])
+            row.update(frozen_clause=obs["frozen_clause"], affects_promotion=obs["affects_promotion"])
         if obs.get("source_pointer"):
             row["source_pointer"] = obs["source_pointer"]
         if obs.get("adjudication_exclusion"):

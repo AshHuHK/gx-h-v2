@@ -1,0 +1,97 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "EvaluationCriteria revision 3",
+  "description": "Revision 2 with an optional unit owned by each frozen confidence gate.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema",
+    "criteria_version",
+    "frozen_at_goal_version",
+    "frozen_at_branch_revision",
+    "target_spec_sha256",
+    "applicable_scope",
+    "dimensions",
+    "confidence_gates",
+    "divergence_adjudication_policy"
+  ],
+  "properties": {
+    "schema": {
+      "const": "gx.evaluation_criteria/3"
+    },
+    "target_id": {
+      "$ref": "science_io.schema.json#/$defs/EvaluationCriteriaV2/properties/target_id"
+    },
+    "hotspot_origin": {
+      "$ref": "science_io.schema.json#/$defs/EvaluationCriteriaV2/properties/hotspot_origin"
+    },
+    "criteria_version": {
+      "$ref": "science_io.schema.json#/$defs/EvaluationCriteriaV2/properties/criteria_version"
+    },
+    "frozen_at_goal_version": {
+      "$ref": "science_io.schema.json#/$defs/EvaluationCriteriaV2/properties/frozen_at_goal_version"
+    },
+    "frozen_at_branch_revision": {
+      "$ref": "science_io.schema.json#/$defs/EvaluationCriteriaV2/properties/frozen_at_branch_revision"
+    },
+    "target_spec_sha256": {
+      "$ref": "science_io.schema.json#/$defs/EvaluationCriteriaV2/properties/target_spec_sha256"
+    },
+    "applicable_scope": {
+      "$ref": "science_io.schema.json#/$defs/EvaluationCriteriaV2/properties/applicable_scope"
+    },
+    "dimensions": {
+      "$ref": "science_io.schema.json#/$defs/EvaluationCriteriaV2/properties/dimensions"
+    },
+    "confidence_gates": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/confidence_gate"
+      }
+    },
+    "notes": {
+      "$ref": "science_io.schema.json#/$defs/EvaluationCriteriaV2/properties/notes"
+    },
+    "divergence_adjudication_policy": {
+      "$ref": "science_io.schema.json#/$defs/EvaluationCriteriaV2/properties/divergence_adjudication_policy"
+    }
+  },
+  "$defs": {
+    "confidence_gate": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "metric",
+        "operator",
+        "threshold",
+        "scope",
+        "origin",
+        "required"
+      ],
+      "properties": {
+        "metric": {
+          "$ref": "science_io.schema.json#/$defs/confidence_gate/properties/metric"
+        },
+        "operator": {
+          "$ref": "science_io.schema.json#/$defs/confidence_gate/properties/operator"
+        },
+        "threshold": {
+          "$ref": "science_io.schema.json#/$defs/confidence_gate/properties/threshold"
+        },
+        "scope": {
+          "$ref": "science_io.schema.json#/$defs/confidence_gate/properties/scope"
+        },
+        "origin": {
+          "$ref": "science_io.schema.json#/$defs/confidence_gate/properties/origin"
+        },
+        "required": {
+          "$ref": "science_io.schema.json#/$defs/confidence_gate/properties/required"
+        },
+        "unit": {
+          "type": "string",
+          "minLength": 1
+        }
+      }
+    }
+  }
+}

@@ -175,11 +175,22 @@ def _load_science_io_schema() -> dict[str, Any]:
     return json.loads(path.read_text(encoding="utf-8"))
 
 
-@lru_cache(maxsize=2)
-def _draft202012_validator():
-    from jsonschema import Draft202012Validator
+_SCHEMA_REVISIONS = {"gx.evaluation_criteria/3": "evaluation_criteria_v3.schema.json"}
 
-    return Draft202012Validator(_load_science_io_schema())
+
+@lru_cache(maxsize=None)
+def _draft202012_validator(revision=None):
+    from jsonschema import Draft202012Validator
+    from referencing import Registry, Resource
+
+    archive = _load_science_io_schema()
+    if revision is None:
+        return Draft202012Validator(archive)
+    directory = config.HARNESS_ROOT / "contracts"
+    path = directory / revision
+    registry = Registry().with_resource((directory / "science_io.schema.json").as_uri(), Resource.from_contents(archive))
+    schema = dict(json.loads(path.read_bytes()), **{"$id": path.as_uri()})
+    return Draft202012Validator(schema, registry=registry)
 
 
 def _schema_error_lines(error):
@@ -237,7 +248,7 @@ def validate_science_io_document(doc: Any) -> dict[str, Any]:
     )):
         return {"checked": False, "validator": "skipped_non_science_io", "valid": True, "errors": []}
 
-    errors = list(islice(_science_schema_errors(_draft202012_validator(), dict(doc)), 25))
+    errors = list(islice(_science_schema_errors(_draft202012_validator(_SCHEMA_REVISIONS.get(schema_id)), dict(doc)), 25))
     return {
         "checked": True,
         "validator": "jsonschema.Draft202012Validator",

@@ -374,7 +374,7 @@ def report(conn, run_id, *, include_members=True):
         if not (row["stage"] == "stage2" and criterion and spec and generated.get(key)):
             continue
         criteria_doc = document(criterion)
-        if (criteria_doc.get("schema") == "gx.evaluation_criteria/2"
+        if (criteria_doc.get("schema") in {"gx.evaluation_criteria/2", "gx.evaluation_criteria/3"}
                 and criteria_doc.get("divergence_adjudication_policy") == SCOPED
                 and criteria_doc.get("target_spec_sha256") == spec.get("sha256")
                 and all(frozen_before_generation(criterion, g, spec) for g in generated[key])):

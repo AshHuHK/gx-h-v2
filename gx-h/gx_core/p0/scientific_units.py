@@ -71,14 +71,15 @@ def unit_spec(symbol, kind=None):
         return None
 
 
-# Both versions of EvaluationCriteria use the same confidence_gate vocabulary.
-# A pLDDT scale depends on the producer's versioned metric declaration.
+# Fixed scales shared by the criteria vocabulary and legacy candidate-cohort
+# scores. Other metrics (including pLDDT) have no such default.
 _CONFIDENCE_UNITS = {"iptm": "1", "ptm": "1", "pae": "angstrom", "ipae": "angstrom",
                      "mean_ipae_angstrom": "angstrom"}
 
 
 def confidence_unit(schema, metric):
-    if schema in {"gx.evaluation_criteria/1", "gx.evaluation_criteria/2"}:
+    if schema in {"gx.evaluation_criteria/1", "gx.evaluation_criteria/2", "gx.evaluation_criteria/3",
+                  "gx.candidate_cohort/1", "gx.candidate_cohort/2", "gx.candidate_cohort/3", "gx.candidate_cohort/4"}:
         return _CONFIDENCE_UNITS.get(metric.casefold())
     return None
 

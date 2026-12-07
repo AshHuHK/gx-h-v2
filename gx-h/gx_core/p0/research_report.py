@@ -380,7 +380,7 @@ def _reference_sections(query, originals, facts):
     return references, links
 
 
-def _build_view(conn, rid, directory, invocation, close, query):
+def _build_view(conn, rid, directory, invocation, close, query, *, signoff_cursor=None):
     from .intent import read_item
     from .research_evidence import evidence
     from .research_routes import routes
@@ -408,7 +408,8 @@ def _build_view(conn, rid, directory, invocation, close, query):
         if isinstance(cer.get("evidence_support"), dict):
             result["evidence_support"] = cer["evidence_support"]
     from . import research_closeout
-    if pi_signature := research_closeout.signoff_status(conn, rid):
+    effective_signoff_cursor = query.as_of_seq if signoff_cursor is None else signoff_cursor
+    if pi_signature := research_closeout.signoff_status(conn, rid, as_of_seq=effective_signoff_cursor):
         result["pi_signoff"] = pi_signature
     from adapters.scientific import publication_coverage
     coverage = publication_coverage.report(conn, rid)
@@ -470,10 +471,36 @@ def _build_view(conn, rid, directory, invocation, close, query):
         draft_rationale=final["rendered"]["rationale"],
         zh=zh,
     )
+    job_metric_inputs = []
+    for job in result["jobs"]:
+        for output in job["outputs"]:
+            ref = output["artifact_ref"]
+            active_metrics = []
+            withheld_metrics = list(output.get("withheld_metrics") or ())
+            for metric in output.get("metrics", ()):
+                if metric.get("schema") == v621_metrics.SCHEMA:
+                    outcome = query.endpoint_support(ref, metric["metric_id"])
+                    job_metric_inputs.extend(outcome.provenance_basis.get("inputs", ()))
+                    if outcome.status != "ELIGIBLE":
+                        withheld_metrics.append({
+                            "metric_id": metric["metric_id"],
+                            "metric_ref": metric.get("metric_ref"),
+                            "status": "UNASSESSED",
+                            "reason_code": outcome.reason_code,
+                        })
+                        continue
+                active_metrics.append(metric)
+            output["metrics"] = active_metrics
+            if withheld_metrics:
+                output["withheld_metrics"] = withheld_metrics
+            if output.get("evidence_summary") and query.source(ref).status != "ELIGIBLE":
+                output.pop("evidence_summary", None)
     if enzyme_summary is not None:
         result["enzyme_formal_summary"] = enzyme_summary
-        enzyme_report_projection.project_publications(enzyme_summary.get("epistasis_reviews", ()),
-            (output for job in result["jobs"] for output in job["outputs"]))
+        enzyme_report_projection.project_publications(
+            [*enzyme_summary.get("reviews", ()), *enzyme_summary.get("epistasis_reviews", ())],
+            (output for job in result["jobs"] for output in job["outputs"]),
+        )
     from . import v62_reports
     sub_ce = v62_reports.substantive_counterevidence(
         conn, rid, scope="run", goal_version=close["goal_version"], through_cursor=close["closed_event"]
@@ -544,7 +571,10 @@ def _build_view(conn, rid, directory, invocation, close, query):
         material_counts=counts, inventory_summary=result.get("source_inventory_summary", ""),
         measurements=(result.get("evidence_table") or {}).get("rows", []))
     review_refs = set(originals)
-    metric_inputs = [pin for outcome in metric_support.values() for pin in outcome.provenance_basis["inputs"]]
+    metric_inputs = [
+        *(pin for outcome in metric_support.values() for pin in outcome.provenance_basis["inputs"]),
+        *job_metric_inputs,
+    ]
     for family in ("reviews", "epistasis_reviews"):
         for review in (enzyme_summary or {}).get(family, ()):
             for claim in review.get("claim_support", {}).values():
@@ -620,14 +650,15 @@ def export(conn, rid, directory, invocation, *, as_of_seq=None, report_name: str
         version = v621_policy.pinned(conn, rid)
         head = EvidenceQuery(conn, rid, head_seq(conn), version, "LEAD")
         query = EvidenceQuery(conn, rid, close["closed_event"] if as_of_seq is None else as_of_seq, version, "LEAD")
-        view, original_refs = _build_view(conn, rid, directory, invocation, close, query)
+        signoff_cursor = head.as_of_seq if as_of_seq is None else as_of_seq
+        view, original_refs = _build_view(conn, rid, directory, invocation, close, query, signoff_cursor=signoff_cursor)
         review_requested = False
         if as_of_seq is None and head.as_of_seq != query.as_of_seq:
             reviews = (source_endorsement(conn, rid, close["closed_event"], ref, as_of_seq=head.as_of_seq)
                        for ref in original_refs)
             review_requested = any(item["current"] != item["at_close"] for item in reviews)
             if review_requested:
-                view, _ = _build_view(conn, rid, directory, invocation, close, head)
+                view, _ = _build_view(conn, rid, directory, invocation, close, head, signoff_cursor=head.as_of_seq)
         final = view.record["final_decision"]
         translations = [json.loads(row[0]) for row in conn.execute("""SELECT c.value FROM events e,
             json_each(e.payload_json,'$.clauses') c WHERE e.run_id=? AND e.event_id>?

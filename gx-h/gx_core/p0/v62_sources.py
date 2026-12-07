@@ -642,12 +642,53 @@ class EvidenceQuery:
             return Assessment("UNKNOWN", "ENDPOINT_UNBOUND", source.provenance_basis)
         return source
 
+    def _untyped_input_support(self, upstream_ref, examining):
+        """Resolve an input pin that omitted input_endpoints using provable upstream structure.
+
+        - Raw sources or producers without claim_dependencies follow document-level support.
+        - A producer with a single provable formal scalar endpoint binds directly to that endpoint.
+        - A multi-endpoint producer without an explicit endpoint pin must never silently assume
+          every endpoint is valid; mark only conclusions depending on it as ambiguous/UNASSESSED
+          (or INELIGIBLE when every upstream endpoint is already ineligible).
+        """
+        upstream_claims = self._output_claims(upstream_ref)
+        if not upstream_claims:
+            return self._source(upstream_ref)
+        declared = set(self._declared_output_endpoints.get(upstream_ref, ()))
+        claimed = {m for b in upstream_claims.values() for m in b.get("metrics", ())}
+        endpoints = sorted(declared | claimed)
+        if len(endpoints) == 1:
+            return self._endpoint_support(upstream_ref, endpoints[0], examining, consumed=True)
+        source = self._source(upstream_ref)
+        if source.status != "ELIGIBLE":
+            return source
+        if not endpoints and len(upstream_claims) == 1:
+            sole_claim = next(iter(upstream_claims))
+            identity = (upstream_ref, sole_claim)
+            if identity in examining:
+                return Assessment("UNKNOWN", "CLAIM_DEPENDENCY_CYCLE", source.provenance_basis)
+            return self._claim_assessment(upstream_ref, sole_claim, source.provenance_basis, examining | {identity})
+        per_endpoint = {
+            ep: self._endpoint_support(upstream_ref, ep, examining, consumed=True)
+            for ep in endpoints
+        }
+        merged_pins = {
+            (pin["role"], pin["artifact_ref"], pin.get("endpoint")): pin
+            for outcome in per_endpoint.values()
+            for pin in outcome.provenance_basis.get("inputs", ())
+        }
+        basis = {**source.provenance_basis, "ambiguous_endpoints": endpoints, "inputs": list(merged_pins.values())}
+        if per_endpoint and all(outcome.status == "INELIGIBLE" for outcome in per_endpoint.values()):
+            decisive = next(iter(per_endpoint.values()))
+            return Assessment("INELIGIBLE", decisive.reason_code, basis)
+        return Assessment("UNKNOWN", "UPSTREAM_ENDPOINT_AMBIGUOUS", basis)
+
     def _input_assessment(self, ref, claim, basis, examining):
         binding = self._output_claims(ref).get(claim, {})
         inputs = []
         for pin in binding.get("inputs", ()):
             source = (self._endpoint_support(pin["artifact_ref"], pin["endpoint"], examining, consumed=True)
-                      if "endpoint" in pin else self._source(pin["artifact_ref"]))
+                      if "endpoint" in pin else self._untyped_input_support(pin["artifact_ref"], examining))
             origin = next(iter(source.provenance_basis["lineage"]), {})
             status, reason = (source.status, source.reason_code) if origin.get("blob_sha") == pin["sha256"] else (
                 "UNKNOWN", "DEPENDENCY_PIN_UNPROVEN")

@@ -362,8 +362,8 @@ def _epistasis_projection(ref, sha256, doc, use, visible):
 
 
 def project_publications(reviews, publications):
-    """Project the same affected claims on the generic Job output and on the Lead settlement."""
-    affected = {r["artifact_ref"]: r for r in reviews if "quads" in r and
+    """Project the same affected claims on generic Job outputs and Lead settlements."""
+    affected = {r["artifact_ref"]: r for r in reviews if
                 any(c["status"] != "ELIGIBLE" for c in r.get("claim_support", {}).values())}
     for output in publications:
         review = affected.get(output.get("artifact_ref"))
@@ -374,20 +374,43 @@ def project_publications(reviews, publications):
             output.pop("observation")
             output["read_with"] = "gx_read_artifact"
         support = review["claim_support"]
-        summary = output.get("summary", {})
+        summary = output.get("summary")
+        is_epistasis = "quads" in review
         inactive = set()
-        if support["panel"]["status"] != "ELIGIBLE":
+        if support.get("panel", {}).get("status", "ELIGIBLE") != "ELIGIBLE":
             inactive.update(("n_variants", "n_epistasis_quads"))
-            summary.update(n_variants=None, n_epistasis_quads=None, n_single_variants=None, n_multi_variants=None)
-        if support["observations"]["status"] != "ELIGIBLE":
-            inactive.update(enzyme_claims.EPISTASIS_OBSERVATION_METRICS)
+            if isinstance(summary, dict):
+                summary["n_variants"] = None
+                if is_epistasis:
+                    summary.update(n_epistasis_quads=None, n_single_variants=None, n_multi_variants=None)
+        if support.get("observations", {}).get("status", "ELIGIBLE") != "ELIGIBLE":
+            inactive.add("n_observed_variants")
+            if is_epistasis:
+                inactive.update(enzyme_claims.EPISTASIS_OBSERVATION_METRICS)
             output.pop("evidence_summary", None)
-            summary.update(n_observed_variants=None, n_target_observed_variants=None,
-                           n_observed_zero_variants=None, observed_zero_ids=None)
+            if isinstance(summary, dict):
+                summary["n_observed_variants"] = None
+                for field in ("n_observed_zero_variants", "observed_zero_ids"):
+                    if field in summary or is_epistasis:
+                        summary[field] = None
+                if is_epistasis:
+                    summary["n_target_observed_variants"] = None
             output["experimental_support"] = {"status": review["target_endpoint_status"],
                                               "reason_code": review["target_endpoint_reason_code"]}
-        if support["model_ranking"]["status"] != "ELIGIBLE":
+        if support.get("paired_count", {}).get("status", "ELIGIBLE") != "ELIGIBLE":
+            inactive.add("n_target_observed_variants")
+            if isinstance(summary, dict) and "n_target_observed_variants" in summary:
+                summary["n_target_observed_variants"] = None
+        if support.get("target_endpoint", {}).get("status", "ELIGIBLE") != "ELIGIBLE":
+            output.pop("evidence_summary", None)
+            output["experimental_support"] = {"status": review["target_endpoint_status"],
+                                              "reason_code": review["target_endpoint_reason_code"]}
+        if support.get("model_ranking", {}).get("status", "ELIGIBLE") != "ELIGIBLE":
             output["model_ranking_support"] = {"status": "UNASSESSED", "reason_code": support["model_ranking"]["reason_code"]}
+            if isinstance(summary, dict):
+                for field in ("n_concordant_favorable", "concordant_favorable_ids"):
+                    if field in summary:
+                        summary[field] = None
         for rows, key in (("metrics", "metric_id"), ("verified_metrics", "metric_id"), ("endpoint_rows", "id")):
             if rows in output:
                 output[rows] = [m for m in output[rows] if m[key] not in inactive]
@@ -425,9 +448,13 @@ def _review_projection(conn, assets, row, use, *, visible=None):
                    exploratory_analyses=[])
     if support["observations"]["status"] != "ELIGIBLE":
         rev.update(n_observed_variants=None, per_endpoint_paired={}, evidence_summary=[], favorable_vs_observed=[])
+        if "unmatched_cohorts" in rev:
+            rev["unmatched_cohorts"] = []
     if support["target_endpoint"]["status"] != "ELIGIBLE":
         rev.update(target_endpoint_status="UNASSESSED", target_endpoint_reason_code=support["target_endpoint"]["reason_code"],
                    target_observed_zero_ids=[], prospective_holdout_evaluation=None)
+        if "unmatched_cohorts" in rev:
+            rev["unmatched_cohorts"] = []
     if support["paired_count"]["status"] != "ELIGIBLE":
         rev["n_target_observed_variants"] = None
     rev["model_sources"] = []
@@ -473,6 +500,35 @@ def _review_projection(conn, assets, row, use, *, visible=None):
         rev["model_sources"].append({"method":method, "artifact_ref":model_ref, "sha256":item["sha256"],
                                      "source_kind":"model_prediction", "used_conditions":{key:report.get(key) for key in actual},
                                      "source_status":use.source(model_ref).status})
+    holdout = rev.get("prospective_holdout_evaluation")
+    if isinstance(holdout, dict) and holdout.get("applicable"):
+        overlap_audits = rev.get("training_overlap_by_method") or {}
+        unassessed_methods = {
+            method: audit.get("reason_code") or "UNASSESSED"
+            for method, audit in overlap_audits.items()
+            if isinstance(audit, dict) and audit.get("status") == "UNASSESSED"
+        }
+        if support["observations"]["status"] != "ELIGIBLE":
+            rev["prospective_holdout_evaluation"] = {
+                **holdout,
+                "status": "UNASSESSED",
+                "reason_code": support["observations"]["reason_code"],
+                "n_verifiable_holdout_variants": None,
+                "verifiable_holdout_ids": [],
+                "excluded_reasons": {},
+            }
+        elif unassessed_methods:
+            priority = {"SOURCE_RETRACTED": 0, "DEPENDENCY_PIN_UNPROVEN": 1}
+            reason = min(unassessed_methods.values(), key=lambda r: (priority.get(r, 2), r))
+            rev["prospective_holdout_evaluation"] = {
+                **holdout,
+                "status": "UNASSESSED",
+                "reason_code": reason,
+                "n_verifiable_holdout_variants": None,
+                "verifiable_holdout_ids": [],
+                "affected_methods": sorted(unassessed_methods),
+                "excluded_reasons": {},
+            }
     return rev
 
 
@@ -492,7 +548,8 @@ def endpoint_brief(conn, run_id, through_event, visible_refs, *, after_event=0):
         if row["kind"] == enzyme_claims.EPISTASIS:
             keys += ("capability_version", "n_observed_variants", "n_epistasis_quads", "quads", "evidence_summary")
         else:
-            keys += ("method_version", "conditioned_on_by_method", "model_sources", "target_endpoint", "source_type_distinction")
+            keys += ("method_version", "conditioned_on_by_method", "model_sources", "target_endpoint",
+                     "source_type_distinction", "training_overlap_by_method", "prospective_holdout_evaluation")
         cards.append({key: rev[key] for key in keys})
         card = cards[-1]
         changed = max([row["first_event"], *(p.get("changed_seq", 0) for claim in rev["claim_support"].values()
@@ -737,6 +794,12 @@ def render_markdown(summary: Mapping[str, Any], *, zh: bool = True) -> str:
                     sources = ", ".join(audit.get("evidence_sources") or ()) or "unknown"
                     note = audit.get("reason_code") or audit.get("recorded_note") or "—"
                     lines.append(f"- {method} · training overlap {audit['status']} · {note} · {sources}")
+                phe = r.get("prospective_holdout_evaluation")
+                if isinstance(phe, dict) and phe.get("applicable"):
+                    vh = _display_count(phe.get("n_verifiable_holdout_variants"))
+                    den = _display_count(phe.get("n_paired_denominator"))
+                    phe_reason = phe.get("reason_code") or "—"
+                    lines.append(f"- prospective_holdout_evaluation · {phe.get('status')} ({phe_reason}) · {vh}/{den}")
             for exp in r.get("exploratory_analyses") or ():
                 heading = "### 探索性敏感度分析（非正式门槛）" if zh else "### Exploratory Sensitivity Analysis (Non-Formal)"
                 lines.extend([

@@ -2,8 +2,8 @@
 import json
 
 from ..artifacts import ArtifactService
-from ..errors import SchemaInvalid
-from . import research_report
+from ..errors import ArtifactNotFound, SchemaInvalid
+from . import intent, research_report
 
 
 def latest_receipt(conn, run_id):
@@ -15,6 +15,59 @@ def latest_receipt(conn, run_id):
     return json.loads(row[0]) if row else None
 
 
+def _goal_version_at(conn, rid, cursor, fallback_version):
+    """Recover the objective goal_version active at the inclusive event cursor."""
+    row = conn.execute(
+        """SELECT json_extract(item.value, '$.version') AS version
+           FROM events e, json_each(e.payload_json, '$.items') item
+           WHERE e.run_id=? AND e.kind='v6.intent.changed' AND e.event_id<=?
+             AND json_extract(item.value, '$.item_id')='objective'
+           ORDER BY e.event_id DESC LIMIT 1""",
+        (rid, cursor),
+    ).fetchone()
+    if row and row["version"] is not None:
+        return int(row["version"])
+    later = conn.execute(
+        """SELECT json_extract(item.value, '$.version') AS version
+           FROM events e, json_each(e.payload_json, '$.items') item
+           WHERE e.run_id=? AND e.kind='v6.intent.changed' AND e.event_id>?
+             AND json_extract(item.value, '$.item_id')='objective'
+           ORDER BY e.event_id ASC LIMIT 1""",
+        (rid, cursor),
+    ).fetchone()
+    if later and later["version"] is not None:
+        return max(1, int(later["version"]) - 1)
+    return fallback_version
+
+
+def _module_status_at(conn, rid, module_id, cursor):
+    row = conn.execute(
+        """SELECT kind, new_state, json_extract(payload_json, '$.status') AS reported_status
+           FROM events WHERE run_id=? AND subject_id=? AND event_id<=?
+             AND kind IN ('v62.module.reported', 'v62.module.invalidated', 'v62.module.cancelled')
+           ORDER BY event_id DESC LIMIT 1""",
+        (rid, module_id, cursor),
+    ).fetchone()
+    if not row:
+        return "OPEN"
+    if row["kind"] == "v62.module.reported":
+        return row["reported_status"] or "REPORTED"
+    return row["new_state"] or ("STALE" if row["kind"] == "v62.module.invalidated" else "CANCELLED")
+
+
+def _branch_status_at(conn, rid, branch_id, cursor):
+    row = conn.execute(
+        """SELECT kind, new_state FROM events
+           WHERE run_id=? AND subject_id=? AND event_id<=?
+             AND kind IN ('v6.branch.stop_requested', 'v6.branch.stopped')
+           ORDER BY event_id DESC LIMIT 1""",
+        (rid, branch_id, cursor),
+    ).fetchone()
+    if not row:
+        return "OPEN"
+    return row["new_state"] or ("STOPPING" if row["kind"] == "v6.branch.stop_requested" else "STOPPED")
+
+
 def _routes(conn, rid, version, cursor, *, current):
     result = {}
     for row in conn.execute("""SELECT m.branch_id,m.scope,m.module_instance_id,m.focus,m.expected_delivery,
@@ -24,7 +77,7 @@ def _routes(conn, rid, version, cursor, *, current):
                             (rid, version, cursor)):
         item = dict(row)
         if not current:
-            item.pop("status")
+            item["status"] = _module_status_at(conn, rid, row["module_instance_id"], cursor)
         result[row["branch_id"]] = item
     for row in conn.execute("""SELECT b.branch_id,b.spec_json,b.decision_ref,b.status,
                 json_extract(d.receipt_json,'$.event_id') AS event_id FROM v6_branches b
@@ -33,10 +86,11 @@ def _routes(conn, rid, version, cursor, *, current):
                 WHERE b.run_id=? AND t.scope='run' AND t.goal_version=?
                 AND json_extract(d.receipt_json,'$.event_id')<=? ORDER BY d.rowid""", (rid, version, cursor)):
         spec = json.loads(row["spec_json"])
+        status = row["status"] if current else _branch_status_at(conn, rid, row["branch_id"], cursor)
         result[row["branch_id"]] = {"branch_id": row["branch_id"], "scope": "run", "event_id": row["event_id"],
                                     "decision_ref": row["decision_ref"], "hypothesis": spec.get("hypothesis"),
                                     "alternative": spec.get("alternative"), "method_family": spec.get("method_family"),
-                                    **({"status":row["status"]} if current else {})}
+                                    "status": status}
     return result
 
 
@@ -115,11 +169,11 @@ def project(conn, rid, *, goal_version=None, branch_id=None, decision_ref=None, 
     cursor = tail if before_event is None else min(before_event, tail)
     status, stop_ref = research_report.goal_closure_at(conn, rid, cursor)
     close = research_report.completed_close(conn, rid, as_of_seq=cursor) if status == "CLOSED" else None
-    effective_version = close["goal_version"] if close else goal["goal_version"]
+    effective_version = close["goal_version"] if close else _goal_version_at(conn, rid, cursor, goal["goal_version"])
     version = goal_version if goal_version is not None else (goal["decision_version"] or effective_version)
     if type(version) is not int or not 1 <= version <= goal["goal_version"]:
         raise SchemaInvalid("Choose a Goal version belonging to this Run")
-    current = version == effective_version and cursor == tail
+    current = version == goal["goal_version"] and cursor == tail
     routes = _routes(conn, rid, version, cursor, current=current)
     if branch_id:
         branch_id = next((key for key, row in routes.items() if branch_id in
@@ -142,17 +196,18 @@ def project(conn, rid, *, goal_version=None, branch_id=None, decision_ref=None, 
             break
     if decision_ref is not None and not decisions:
         raise SchemaInvalid("The selected Lead decision is not published in this Run, version and route")
-    if scoped_close:
-        from .intent import read_item
-        objective = read_item(conn, rid, "objective", version)["value"]
-    elif current:
-        objective = goal["goal"]
-    else:
-        row = conn.execute("""SELECT json_extract(c.snapshot_json,'$.goal') FROM v6_decision_tasks t
-            JOIN research_contexts c USING(run_id,context_ref) WHERE t.run_id=? AND t.scope='run'
-            AND t.goal_version=? AND c.event_cursor<=? ORDER BY c.event_cursor DESC LIMIT 1""",
-                           (rid, version, cursor)).fetchone()
-        objective = row[0] if row else None
+    objective = None
+    try:
+        objective = intent.read_item(conn, rid, "objective", version)["value"]
+    except ArtifactNotFound:
+        if current:
+            objective = goal["goal"]
+        else:
+            row = conn.execute("""SELECT json_extract(c.snapshot_json,'$.goal') FROM v6_decision_tasks t
+                JOIN research_contexts c USING(run_id,context_ref) WHERE t.run_id=? AND t.scope='run'
+                AND t.goal_version=? AND c.event_cursor<=? ORDER BY c.event_cursor DESC LIMIT 1""",
+                               (rid, version, cursor)).fetchone()
+            objective = row[0] if row else None
     return {"run_id":rid, "goal_version":version, "goal":objective, "through_event":cursor,
             "goal_status":status, "stop_decision_ref":stop_ref,
             **({"older_before_event":decisions[-1]["event_id"] - 1} if len(decisions) == 3 else {}),

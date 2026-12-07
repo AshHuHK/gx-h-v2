@@ -54,7 +54,12 @@ def _inputs(conn, rid):
     return json.loads(conn.execute("SELECT inputs_json FROM runs WHERE run_id=?", (rid,)).fetchone()[0])
 
 
-def _events(conn, rid, kind):
+def _events(conn, rid, kind, *, through_event=None):
+    if through_event is not None:
+        return conn.execute(
+            "SELECT event_id,payload_json FROM events WHERE run_id=? AND kind=? AND event_id<=? ORDER BY event_id",
+            (rid, kind, through_event),
+        )
     return conn.execute("SELECT event_id,payload_json FROM events WHERE run_id=? AND kind=? ORDER BY event_id",
                         (rid, kind))
 
@@ -503,13 +508,13 @@ def signoff(conn, rid, decision_ref, principal):
     return payload
 
 
-def signoff_status(conn, rid):
+def signoff_status(conn, rid, *, as_of_seq=None):
     saved = conn.execute("SELECT json_extract(inputs_json,'$.inputs.p0_spec.closing_terms') FROM runs WHERE run_id=?",
                          (rid,)).fetchone()[0]
     terms = json.loads(saved) if saved else {}
     agreement = terms.get("signoff")
     if not agreement:
         return None
-    row = next(_events(conn,rid,SIGNED), None)
+    row = next(_events(conn, rid, SIGNED, through_event=as_of_seq), None)
     return json.loads(row["payload_json"]) if row else {"status":"AWAITING_PI", "agreement":agreement,
         **({"signer":terms["signer"]} if "signer" in terms else {})}

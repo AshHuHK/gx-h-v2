@@ -667,8 +667,13 @@ def replay_required_claims(conn, run_id, job_id, *, sealed=None, through_cursor=
     return assess_required_claims(sealed["admission"], outputs, scientific_receipt=coordinate_receipt)
 
 
-def bind_claim_dependencies(declarations, inputs):
-    """Pin each claim's input roles and any producer metric IDs named by input_endpoints."""
+def bind_claim_dependencies(declarations, inputs, *, resolve_endpoints=None):
+    """Pin each claim's input roles and any producer metric IDs named by input_endpoints.
+
+    When `resolve_endpoints` is provided and an input role omits `input_endpoints`, a
+    single provable upstream endpoint is attached automatically while multi-endpoint
+    ambiguity remains explicit for EvidenceQuery.
+    """
     by_role = {item["role"]: item for item in inputs}
     claims = {}
     for name, item in declarations.items():
@@ -682,6 +687,10 @@ def bind_claim_dependencies(declarations, inputs):
             endpoints = item.get("input_endpoints", {}).get(role, [])
             if isinstance(endpoints, str):
                 endpoints = [endpoints]
+            if not endpoints and resolve_endpoints is not None:
+                inferred = list(resolve_endpoints(pin["artifact_ref"]) or ())
+                if len(inferred) == 1:
+                    endpoints = inferred
             inputs_bound.extend([dict(pin, endpoint=endpoint) for endpoint in endpoints] or [pin])
         claims[name] = {
             "inputs": inputs_bound,

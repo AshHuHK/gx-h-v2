@@ -873,7 +873,7 @@ def _brief(conn, run, goal, head, events, cursor, prior):
                 refs.append(facts["id"])
             if meta["bytes"] <= 32_768 and _is_json_artifact(meta):
                 try:
-                    content = ArtifactService(conn).read_json(ref)
+                    content = ArtifactService(conn).read_json(ref, expected_sha256=p.get("sha256") or meta["sha256"])
                     job = (
                         conn.execute(
                             """SELECT j.capability_id,j.capability_version,n.spec_json FROM jobs j

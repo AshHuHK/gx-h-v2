@@ -490,8 +490,7 @@ def main(argv=None):
             material.add_argument("--input", type=Path, help="Original local measurement or raw mmCIF")
             material.add_argument("--artifact-ref", help="Register acquisition of the exact existing run artifact")
             sub.add_argument("--sha256", help="Expected original digest (required with --artifact-ref)")
-            sub.add_argument("--media-type", choices=("application/json", "chemical/x-mmcif", "text/plain"),
-                             default="application/json", help="Format of a newly supplied --input")
+            sub.add_argument("--media-type", default="application/json", help="Format of a newly supplied --input")
             sub.add_argument("--acquisition", type=Path, required=True, help="JSON acquisition and sample provenance")
         if name == "team":
             sub.add_argument("--team-id")

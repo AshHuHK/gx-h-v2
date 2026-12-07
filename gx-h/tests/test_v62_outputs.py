@@ -34,7 +34,7 @@ def acquired(sample, **more):
 
 
 def start_series_goal(case, conn, tmp, *, effort="quick", run_key="mixed", readings=None, extra_files=(),
-                      historical_replay=False, module_policy=None):
+                      historical_replay=False, module_policy=None, extra_spec=None):
     deployment = tmp / "release"
     installed = deployment / "plugins/installed"
     shutil.copytree(config.CONFIG_DIR, deployment / "config")
@@ -56,7 +56,7 @@ def start_series_goal(case, conn, tmp, *, effort="quick", run_key="mixed", readi
         spec["module_policy"] = module_policy
     if historical_replay:
         spec.update(evidence_policy="gx.evidence/6.2.1", historical_replay=True)
-    run = v6_goal.start(conn, spec, run_key=run_key, current=None)["run_id"]
+    run = v6_goal.start(conn, {**spec, **(extra_spec or {})}, run_key=run_key, current=None)["run_id"]
     raw = json.loads(conn.execute("SELECT inputs_json FROM runs WHERE run_id=?", (run,)).fetchone()[0])
     return run, raw["files"][0]["artifact_ref"]
 

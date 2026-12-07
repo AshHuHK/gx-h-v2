@@ -400,7 +400,8 @@ def page(report, *, regions=None):
         if sections.metrics:
             lines.extend(_formal_readings_table([item.model_dump() for item in sections.metrics], zh))
         for reading in result["final_decision"].get("withheld_readings", ()):
-            lines.append(f"- {reading['metric_id']} · {reading['status']} / {reading['reason_code']} · {reading['source_ref']}")
+            inputs = ", ".join(p["artifact_ref"] for p in reading.get("inputs", ()) if p.get("reason_code") == reading["reason_code"])
+            lines.append(f"- {reading['metric_id']} · {reading['status']} / {reading['reason_code']} · {reading['source_ref']} · {inputs}")
         if result["final_decision"].get("withheld_readings"):
             lines.append("")
 

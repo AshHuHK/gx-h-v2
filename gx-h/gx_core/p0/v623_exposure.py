@@ -21,7 +21,7 @@ def _delivered(entry, ref):
 def _packet(conn, packet):
     from . import v623_chronology
     external = [{"source_ref": m["artifact_ref"], "external_endpoint": m}
-                for m in v623_chronology.delivered_external(conn, packet)]
+                for m in v623_chronology.delivered_external(conn, packet, verified_packet=True)]
     return external + [p for key, source in (("module_reports", "report_ref"), ("observations", "artifact_ref"))
             for entry in packet.get(key, ()) for p in _delivered(entry, entry.get(source))]
 

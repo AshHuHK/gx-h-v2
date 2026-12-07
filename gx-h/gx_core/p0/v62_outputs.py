@@ -1290,8 +1290,11 @@ def ingest_measurement(conn, run_id, *, source, scope, path, metadata_path, acto
         if ArtifactService(conn).describe(artifact_ref)["sha256"] != expected_sha256:
             raise SchemaInvalid("Expected SHA-256 differs from the supplied artifact pin")
         return v6_goal.record_observation(conn, run_id, artifact_ref, source=source, scope=scope, acquisition=acquisition)
-    media_suffix = {"application/json": "json", "chemical/x-mmcif": "cif", "text/plain": "txt"}
-    if media_type not in media_suffix:
+    from ..artifacts.tabular import parsed_content_type
+    media_suffix = {"application/json": "json", "chemical/x-mmcif": "cif", "text/plain": "txt",
+                    "text/csv": "csv", "text/tab-separated-values": "tsv"}
+    suffix = media_suffix.get(parsed_content_type(media_type).get_content_type())
+    if suffix is None:
         raise SchemaInvalid("Unsupported observation media type")
     raw = supplied(path)
     digest = hashlib.sha256(raw).hexdigest()
@@ -1315,7 +1318,7 @@ def ingest_measurement(conn, run_id, *, source, scope, path, metadata_path, acto
         origin = {"kind": "DERIVED_SAME_SOURCE", "parents": [pin["artifact_ref"] for pin in parents
                   if isinstance(pin, dict) and isinstance(pin.get("artifact_ref"), str)]}
     assets = ArtifactService(conn)
-    prepared = assets.stage_bytes(namespace=f"{run_id}/acquisitions", rel_path=f"{original_key}.{media_suffix[media_type]}",
+    prepared = assets.stage_bytes(namespace=f"{run_id}/acquisitions", rel_path=f"{original_key}.{suffix}",
                                   kind="instrument_measurement", run_id=run_id, data=raw, evidence_origin=origin,
                                   expected_sha256=digest, media_type=media_type, origin="INGEST", actor=actor)
     try:

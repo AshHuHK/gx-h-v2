@@ -441,7 +441,8 @@ def _build_view(conn, rid, directory, invocation, close, query, *, signoff_curso
     metric_support = {}
     readings = v623_endpoint_use.build_formal_readings_from_used_endpoints(
         conn, rid, final["used_endpoints"], evidence_query=query, assessments=metric_support)
-    withheld = [{"metric_id": outcome.provenance_basis["reading"]["metric_id"], "metric_ref": metric,
+    withheld = [{"metric_id": (outcome.provenance_basis["reading"].get("metric_id") or
+                               outcome.provenance_basis["reading"].get("observable")), "metric_ref": metric,
                  "source_ref": source, "status": "UNASSESSED", "reason_code": outcome.reason_code,
                  "claims": outcome.provenance_basis["claims"], "inputs": outcome.provenance_basis["inputs"]}
                 for (source, metric), outcome in metric_support.items() if outcome.status != "ELIGIBLE"]

@@ -595,11 +595,18 @@ def _cited_input_endpoint(conn, run_id, detail, row, job_record, source_type, as
         return None
     pin, endpoint, original = next(iter(candidates.values()))
     rule = {"operator": "==", "threshold": original.get("raw_value", original["value"]), "unit": original.get("unit")}
-    if scientific_units.assess_reading(detail.get("raw_value", detail["value"]), rule,
-                                       unit=detail["unit"]) != "MET":
+    value = detail.get("raw_value", detail["value"])
+    # A literal transcription can be checked without assigning the worker's unit
+    # to an original that did not declare a scale.
+    if original.get("unit") is None:
+        magnitude = scientific_units.numeric_value(value)
+        equal = magnitude is not None and magnitude == scientific_units.numeric_value(rule["threshold"])
+    else:
+        equal = scientific_units.assess_reading(value, rule, unit=detail.get("unit")) == "MET"
+    if not equal:
         return None
     return {"artifact_ref": pin["artifact_ref"], "sha256": pin["sha256"], "metric_ref": original["metric_ref"],
-            "metric_id": endpoint, "source_type": source_type}
+            "metric_id": endpoint, "source_type": source_type, "value": original["value"], "unit": original.get("unit")}
 
 
 def _resolve_reading_provenance(conn, run_id, detail, src, *, as_of_seq, manifest_cache, artifact_cache, doc_cache):
@@ -706,7 +713,7 @@ def _resolve_reading_provenance(conn, run_id, detail, src, *, as_of_seq, manifes
 
     # 2) Dimensional scale & display precision (no recomputation).
     scale = {}
-    unit = detail.get("unit")
+    unit = None if citation and citation["unit"] is None else detail.get("unit")
     if unit is not None:
         scale["unit"] = unit
     src_unit = detail.get("source_unit") or metric_spec.get("source_unit")
@@ -913,7 +920,7 @@ def build_formal_readings(conn, run_id, selected, metric_details, inventory, *, 
             "metric_id": detail.get("metric_id") or detail.get("observable"),
             "value": detail.get("value"),
             "display": detail.get("display"),
-            "unit": detail.get("unit"),
+            "unit": prov["scale"].get("unit"),
             "source_type": prov["source_type"],
             **({"source_endpoint": prov["source_endpoint"]} if prov["source_endpoint"] else {}),
             "scale": prov["scale"],

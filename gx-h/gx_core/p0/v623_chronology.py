@@ -7,8 +7,9 @@ from __future__ import annotations
 
 import json
 from collections import defaultdict
+from decimal import Decimal, InvalidOperation
 
-from ..artifacts.tabular import parsed_content_type
+from ..artifacts.tabular import TableFormat, parsed_content_type, table_view
 from ..artifacts import ArtifactService
 from ..errors import GxError, SchemaInvalid
 from ..domain import ids
@@ -78,10 +79,16 @@ def external_measurement(conn, ref, pred, *, document=None):
 
 def external_reading(conn, pin, pred, *, spec=None, document=None):
     """The same typed, sealed endpoint for a delivered observation or a bound CPU input."""
+    if document is None:
+        document = ArtifactService(conn).read_json(pin["artifact_ref"], expected_sha256=pin["sha256"])
     value, schema = external_measurement(conn, pin["artifact_ref"], pred, document=document)
     if value is None:
         return None
     spec = spec or ids.sha256_of_obj(endpoint(pred, None))
+    return _external_row(pin, pred, spec, value, schema)
+
+
+def _external_row(pin, pred, spec, value, schema):
     return {"metric_ref": "external_" + ids.sha256_of_obj([pin["artifact_ref"], pin["sha256"], spec]),
             "artifact_ref": pin["artifact_ref"], "sha256": pin["sha256"], "observable": pred["observable"],
             "measurement_schema": schema, "measurement_spec_sha256": spec, "value": value,
@@ -89,33 +96,73 @@ def external_reading(conn, pin, pred, *, spec=None, document=None):
 
 
 def bound_external_readings(conn, run_id, pin, locators, activity, as_of_seq):
-    """Resolve a producer's explicit locator against the acquired original at its fact cursor."""
-    schema = activity.get("measurement_schema")
-    if not schema or activity["record_kind"] != "supplied_observation":
+    """Resolve both forms of a locator against the bound, verified original."""
+    from . import v621_metrics
+    from .v62_evidence import _fact
+    from .v62_sources import permits_evidence_io
+
+    if (not locators or not all(isinstance(key, str) for key in locators)
+            or activity["record_kind"] != "supplied_observation" or not permits_evidence_io(conn)):
         return []
-    # A citation can name a previously registered measurement spec instead of a JSON pointer.
-    # The event contains its frozen observable and instrument dimensions, not a new measurement.
+    assets = ArtifactService(conn)
+    ref = pin["artifact_ref"]
+    info = assets.describe(ref)
+    schema = activity.get("measurement_schema")
+    fmt = TableFormat.for_artifact(info["media_type"], info["rel_path"])
+    if not (schema or fmt):
+        return []
+    raw = assets.read_bytes(ref, expected_sha256=pin["sha256"])
+    try:
+        if fmt:
+            view = table_view(raw, fmt, verified_sha=pin["sha256"], cache=assets.table_cache())
+            # A row/column address counts logical CSV records, including the header.
+            # A named field uses the existing single-record CSV reader's header contract.
+            pointers = [key for key in locators if key.startswith("/")]
+            positional = any(p.startswith("/rows/") for p in pointers)
+            cells = {"rows": list(map(list, view.rows))} if positional else view.named_record()
+            document = cells
+            schema, dimensions = view.parser_version, {}
+        else:
+            document = json.loads(raw)
+            if not isinstance(document, dict) or document.get("schema") != schema:
+                return []
+            dimensions = _dimensions(document)
+    except (ValueError, UnicodeError):
+        return []
+    if dimensions is None:
+        return []
+    # A receipt can supply the observable for an ID-only citation. Both the ID
+    # and its scientific fields are subsequently checked against the pinned bytes.
     received = conn.execute("""SELECT DISTINCT json_extract(i.value,'$.external_endpoint')
         FROM events e JOIN json_each(e.payload_json,'$.endpoints') i
         WHERE e.run_id=? AND e.kind='v623.endpoints.received' AND e.event_id<=?
         AND json_extract(i.value,'$.source_ref')=? AND json_type(i.value,'$.external_endpoint')='object'""",
-        (run_id, as_of_seq, pin["artifact_ref"]))
-    rows = [json.loads(row[0]) for row in received]
-    matches = [r for r in rows if r.get("sha256") == pin["sha256"] and r.get("measurement_schema") == schema
-               and all(k in (r.get("observable"), r.get("metric_ref")) for k in locators)]
-    if matches:
-        return matches
-    # A worker can cite a sealed acquisition directly through its bound JSON pointer,
-    # independently of whether the Lead ever requested a prediction for that reading.
-    pointer = next(iter(locators), None)
-    if not isinstance(pointer, str) or not pointer.startswith("/") or any(k != pointer for k in locators):
-        return []
-    document = ArtifactService(conn).read_json(pin["artifact_ref"])
-    if not isinstance(document, dict) or (dimensions := _dimensions(document)) is None:
-        return []
-    pred = {"measurement_schema": schema, "observable": pointer, "external_endpoint": dimensions}
-    reading = external_reading(conn, pin, pred, document=document)
-    return [reading] if reading else []
+        (run_id, as_of_seq, ref))
+    specs = [(r["observable"], r["measurement_spec_sha256"], r) for (payload,) in received
+             if (r := json.loads(payload)).get("sha256") == pin["sha256"]
+             and r.get("measurement_schema") == schema
+             and all(key in (r["observable"], r["metric_ref"]) for key in locators)]
+    if not specs:
+        specs = [(key, None, None) for key in dict.fromkeys(locators) if key.startswith("/")]
+    matches = {}
+    for pointer, spec, receipt in specs:
+        pred = {"measurement_schema": schema, "observable": pointer, "external_endpoint": dimensions}
+        if fmt:
+            try:
+                # Read this one cell as a number; textual original cells stay untouched.
+                cell = _fact(document, pointer)
+                value = v621_metrics._json_number(v621_metrics._number(Decimal(cell)))
+            except (KeyError, IndexError, TypeError, ValueError, InvalidOperation, OverflowError):
+                continue
+            spec = spec or ids.sha256_of_obj(endpoint(pred, None))
+            reading = _external_row(pin, pred, spec, value, schema)
+        else:
+            reading = external_reading(conn, pin, pred, spec=spec, document=document)
+        if receipt and reading and any(receipt.get(key) != value for key, value in reading.items()):
+            continue
+        if reading and all(key in (pointer, reading["metric_ref"]) for key in locators):
+            matches[reading["metric_ref"]] = reading
+    return list(matches.values())
 
 
 class _Materials:
@@ -511,7 +558,7 @@ def sample_identified(observation):
     return bool(acquisition and source_identity(acquisition))
 
 
-def delivered_external(conn, packet):
+def delivered_external(conn, packet, *, verified_packet=False):
     """Project only registered, typed original readings present in this exact delivered packet."""
     run = packet.get("run_id")
     definitions = {}
@@ -539,7 +586,20 @@ def delivered_external(conn, packet):
             projected, schema = v62_maturity._scalar_at(projection, pred["observable"])
             if schema != pred["measurement_schema"] or projected is None:
                 continue
-            reading = external_reading(conn, item, pred, spec=spec)
+            if verified_packet:
+                # The authenticated brief already contains the pinned original (or a
+                # clipped view of it). An ACK must not reopen files under its write lock.
+                reading = external_reading(conn, item, pred, spec=spec, document=projection)
+            else:
+                from .v62_sources import permits_evidence_io
+                if not permits_evidence_io(conn):
+                    continue
+                raw = ArtifactService(conn).read_bytes(ref, expected_sha256=digest)
+                try:
+                    original = json.loads(raw)
+                except (UnicodeError, ValueError):
+                    continue
+                reading = external_reading(conn, item, pred, spec=spec, document=original)
             if reading and reading["value"] == projected:
                 delivered[reading["metric_ref"]] = reading
     return list(delivered.values())

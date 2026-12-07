@@ -1,5 +1,7 @@
 """Data dependencies of the released enzyme review workers, by reported claim."""
 
+import json
+
 
 MODEL_INPUT_ROLES = ("activity_a", "activity_b", "temperature_model")
 ACTIVITY = "glycosidase_activity_review"
@@ -96,3 +98,69 @@ def science_contract(capability):
                          "empty_population": {"source_claim": "observations",
                              "count_fields": ["n_cohorts", "n_stage_cohorts", "n_target_observed_variants"]}},
     }}}
+
+
+def cohort_populations(doc):
+    """Project worker memberships when recorded, and retain aggregate-only historical groups."""
+    target_eval = doc.get("target_endpoint_evaluation") or {}
+    target = target_eval.get("target_endpoint") or {}
+    # These fields identify the cohort as represented in the worker's match receipt.
+    match_fields = ("endpoint", "unit", "conditions", "measurement_stage", "dimension",
+                    "reference_key", "reference_value", "provenance")
+
+    def match_key(record):
+        return json.dumps([record.get(k) for k in match_fields], sort_keys=True)
+
+    matches = {match_key(item) for item in target_eval.get("matched_cohorts", ())}
+    groups = []
+    for cohort in [*(doc.get("cohorts") or ()), *(c for c in doc.get("stage_cohorts") or ()
+                                                  if isinstance(c, dict) and "n_log2_effects" in c)]:
+        if not isinstance(cohort, dict) or "n_paired" not in cohort or "endpoint" not in cohort:
+            continue
+        counts = {name: cohort[key] for name, key in (("absolute", "n_observed"), ("paired", "n_paired"),
+                                                       ("log2_effect", "n_log2_effects")) if key in cohort}
+        members = {}
+        if isinstance(variants := cohort.get("variants"), dict):
+            members["absolute"] = {key for key, val in variants.items() if val is not None}
+        if isinstance(ratios := cohort.get("observed_log2_ratio_to_wt"), dict):
+            members["paired"] = set(ratios)
+            members["log2_effect"] = {key for key, val in ratios.items() if val is not None}
+        classification = cohort.get("stage_classification") or {}
+        group = {k: cohort[k] for k in ("endpoint", "conditions", "measurement_stage", "source",
+                                        "source_row_id", "selection", "residual_reference", "yield_reference") if k in cohort}
+        group.update({k: classification[k] for k in ("measurement_stage", "reference_key", "reference_value")
+                      if classification.get(k) is not None})
+        if target and match_key({**cohort, **classification}) in matches:
+            group["matched_target"] = {k: target[k] for k in ("endpoint", "conditions", "measurement_stage",
+                                                              "reference_key", "reference_value") if k in target}
+        group["counts"] = counts
+        group["members"] = {name: sorted(keys) for name, keys in members.items()
+                            if counts.get(name, len(keys)) == len(keys)}
+        groups.append(group)
+    group_by_scope = {}
+    by_endpoint = {}
+    for group in groups:
+        endpoint = group["endpoint"]
+        by_endpoint.setdefault(endpoint, []).append(group)
+        # Only positive membership in this specific target's signed match receipt
+        # joins differently named measurements. A shared dimension is insufficient.
+        scope = (dict(group["matched_target"], scope_basis="WORKER_MATCHED_TARGET") if "matched_target" in group else
+                 {k: group[k] for k in ("endpoint", "conditions", "measurement_stage", "reference_key", "reference_value",
+                                         "residual_reference", "yield_reference") if k in group})
+        key = json.dumps(scope, sort_keys=True)
+        group_by_scope.setdefault(key, (scope, []))[1].append(group)
+
+    def count(subset, name):
+        if all(name in g["members"] or g["counts"].get(name) == 0 for g in subset):
+            return len({v for g in subset for v in g["members"].get(name, ())})
+        if len(subset) == 1:
+            return subset[0]["counts"].get(name)
+        return None
+
+    totals = []
+    for key in sorted(group_by_scope):
+        scope, subset = group_by_scope[key]
+        totals.append({**scope, "source_endpoints": sorted({g["endpoint"] for g in subset}),
+                       "counts": {k: count(subset, k) for k in ("absolute", "paired", "log2_effect")}})
+    return (sorted(groups, key=lambda g: json.dumps(g, sort_keys=True)), totals,
+            {ep: count(group, "paired") for ep, group in by_endpoint.items()})

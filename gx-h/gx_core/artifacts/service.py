@@ -1027,9 +1027,9 @@ class ArtifactService:
             raise ArtifactNotFound("Selected artifact file is missing", details={"artifact_ref": artifact_ref})
         self._read_slice(path, row, 0, 0, verify=True, copy_to=output)
 
-    def read_json(self, artifact_ref: str) -> Any:
+    def read_json(self, artifact_ref: str, *, expected_sha256: str | None = None) -> Any:
         """The artifact parsed as JSON, from verified bytes."""
-        data = self.read_bytes(artifact_ref)
+        data = self.read_bytes(artifact_ref, expected_sha256=expected_sha256)
         try:
             return json.loads(data.decode("utf-8"))
         except (UnicodeDecodeError, json.JSONDecodeError) as exc:

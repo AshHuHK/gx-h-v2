@@ -1,6 +1,7 @@
 """Bound external endpoints and delivered literature judgments retain their event-time basis."""
 import json
 import shutil
+import sqlite3
 import tempfile
 import unittest
 from contextlib import closing
@@ -46,7 +47,22 @@ class ExternalReading(unittest.TestCase):
         self.assertEqual(resolve([reading["observable"], reading["metric_ref"]], event), [reading])
         self.assertEqual(resolve(["/some_other_endpoint", reading["metric_ref"]], event), [])
 
+    def test_original_csv_cell_is_observed_and_doubled_value_remains_derived(self):
+        self.exercise_original(scale=None, csv_original=True)
+
+    def test_original_without_declared_scale_keeps_its_observed_status(self):
+        self.exercise_original(scale=None)
+
+    def test_current_report_excludes_damaged_original_preserves_independent_work(self):
+        self.exercise_original(scale="1", damage="after")
+
+    def test_run_closes_with_damaged_operand_and_independent_results(self):
+        self.exercise_original(scale="1", damage="before")
+
     def test_primary_endpoint_and_derived_value_in_closed_report(self):
+        self.exercise_original(scale="1")
+
+    def exercise_original(self, *, scale, damage=False, csv_original=False):
         folder = Path(self.enterContext(tempfile.TemporaryDirectory()))
         self.enterContext(native_state(folder))
         db = self.enterContext(closing(store.open_store(folder / "gx.db")))
@@ -67,17 +83,31 @@ class ExternalReading(unittest.TestCase):
                 k: {"reader": "json/1", "op": "decimal/1", "unit": "1", "places": 0, "pointer": f"/{k}/value"}
                 for k in ("quoted", "twice")}}]
         (package / "series.json").write_text(json.dumps(manifest))
+        expression = ("int(next(csv.DictReader(io.StringIO(src.read_text())))['count'])" if csv_original else
+                      "json.loads(src.read_bytes())['count']")
         (package / "measure.py").write_text(
-            "import json, sys\nfrom pathlib import Path\nsrc, out = map(Path, sys.argv[1:])\n"
-            "n = json.loads(src.read_bytes())['count']\n"
+            "import csv, io, json, sys\nfrom pathlib import Path\nsrc, out = map(Path, sys.argv[1:])\n"
+            f"n = {expression}\n"
             "quote = dict(value=n, source_type='experimental_measurement', source_endpoint='/count')\n"
             "twice = dict(value=n*2, operands=dict(multiplicand=n, factor=2))\n"
             "(out/'mean.json').write_text(json.dumps(dict(quoted=quote, twice=twice)))\n")
         self.enterContext(patch.object(series, "FIXTURE", package))
         (folder / "release").mkdir()
         (folder / "release/contracts").symlink_to(Path(series.__file__).resolve().parents[1] / "contracts")
-        sensor = {"schema": "instrument/1", "unit": "1", "count": 4}
-        run, raw = series.start_series_goal(self, db, folder, readings=sensor)
+        sensor = {"schema": "instrument/1", "count": 4, **({"unit":scale} if scale else {})}
+        other = folder / "independent.json"
+        other.write_text(json.dumps(dict(sensor, count=7)))
+        files = [{"role":"independent", "path":str(other)}] if damage else []
+        if csv_original:
+            original = folder / "sensor.csv"
+            original.write_text("count,other\n4,9\n")
+            files.append({"role":"instrument", "path":str(original), "media_type":"text/csv; header=present"})
+        from gx_core.p0 import harness_policy
+        run, raw = series.start_series_goal(self, db, folder, readings=sensor, extra_files=files,
+            extra_spec={"harness_policy":harness_policy.VERSION} if damage else {})
+        if csv_original:
+            inputs, = db.execute("SELECT inputs_json FROM runs WHERE run_id=?", (run,)).fetchone()
+            raw = next(item["artifact_ref"] for item in json.loads(inputs)["files"] if item["role"] == "instrument")
         self.run = run
         before = v62_sources.head_seq(db)
         metadata = folder / "acquisition.json"
@@ -89,10 +119,24 @@ class ExternalReading(unittest.TestCase):
         node = {"op": "add_node", "node": "local:a", "branch": "local:b", "capability": series.METHOD,
                 "inputs": [raw], "parameters": {}, "depends_on": [], "question": "Quote and double the count."}
         study = {**branch("b"), "budget_limits": {"cpu_seconds": 100, "job_submissions": 1}}
-        aliases = v6_decisions.adopt(db, **bind_native_fixture(db, run, folder), decision=revision(study, node))["aliases"]
-        key = aliases["local:a"]
-        job = ports.NamedOutputs.settle(self, [key], db)[key]
-        self.assertEqual(job["status"], "SUCCEEDED")
+        ops = [study, node]
+        if damage:
+            metadata.write_text(json.dumps(series.acquired("independent")))
+            other_ref, other_sha = db.execute("SELECT artifact_ref,sha256 FROM artifacts WHERE run_id=? "
+                "AND rel_path LIKE '%independent.json'", (run,)).fetchone()
+            recorded = v62_outputs.ingest_measurement(db, run, source="independent", scope="run", path=None,
+                artifact_ref=other_ref, expected_sha256=other_sha, metadata_path=metadata, actor="operator")
+            ops.extend((dict(study, branch="local:y"),
+                        dict(node, node="local:z", branch="local:y", inputs=[recorded["artifact_ref"]])))
+        aliases = v6_decisions.adopt(db, **bind_native_fixture(db, run, folder), decision=revision(*ops))["aliases"]
+        nodes = [aliases[n] for n in ("local:a", "local:z") if n in aliases]
+        jobs = ports.NamedOutputs.settle(self, nodes, db)
+        self.assertTrue(all(job["status"] == "SUCCEEDED" for job in jobs.values()))
+        job = jobs[nodes[0]]
+        independent = None
+        if damage:
+            independent, = db.execute("SELECT artifact_ref FROM artifacts WHERE job_id=? AND kind='series_statistic'",
+                                     (jobs[nodes[1]]["job_id"],)).fetchone()
         ref, = db.execute("SELECT artifact_ref FROM artifacts WHERE job_id=? AND kind='series_statistic'",
                           (job["job_id"],)).fetchone()
         v6_goal.ensure_task(db,run)
@@ -100,7 +144,51 @@ class ExternalReading(unittest.TestCase):
         rows = call("gx_read_artifact", {"ref": ref, "endpoint_offset": 0})["endpoint_rows"]
         close = close_decision([ref])
         close["metric_refs"] = [f"{ref}#{r['key']}" for r in rows]
-        call("gx_decide_revision", {"decision": close})
+        if independent:
+            more = call("gx_read_artifact", {"ref":independent, "endpoint_offset":0})
+            close=close_decision([ref, independent])
+            close["metric_refs"] = ([f"{ref}#{r['key']}" for r in rows] +
+                                    [f"{independent}#{r['key']}" for r in more["endpoint_rows"]])
+        def damage_original():
+            from gx_core.artifacts import ArtifactService
+            assets = ArtifactService(db)
+            info = assets.describe(raw)
+            path = assets.resolve_path(info["namespace"], info["rel_path"])
+            path.write_bytes(path.read_bytes().replace(b"4", b"9"))
+        if damage == "before":
+            damage_original()
+        if damage:
+            from gx_core.artifacts import ArtifactService
+            from gx_core.p0.v62_sources import permits_evidence_io
+            actual_read = ArtifactService.read_bytes
+            def observe_io(assets, ref_id, **options):
+                if ref_id in (raw, other_ref):
+                    self.assertTrue(permits_evidence_io(db), "bound original reopened under a write lock")
+                return actual_read(assets, ref_id, **options)
+            self.enterContext(patch.object(ArtifactService, "read_bytes", observe_io))
+            actual_verify = ArtifactService.verify
+            def observe_digest(assets, ref_id):
+                if ref_id in (raw, other_ref):
+                    self.assertTrue(permits_evidence_io(db), "bound digest verified under a write lock")
+                return actual_verify(assets, ref_id)
+            self.enterContext(patch.object(ArtifactService, "verify", observe_digest))
+            args = {"conclusion": "Report the delivered counts and keep the raw values auditable.",
+                    "unresolved": ["Check the disputed original."], "evidence_refs": [ref, independent],
+                    "metric_refs": close["metric_refs"]}
+            if damage == "before":
+                append = store.append_event
+                def fail_write(*args, **kwargs):
+                    if kwargs.get("kind") == "v6.run.close_requested":
+                        raise sqlite3.OperationalError("injected close write failure")
+                    return append(*args, **kwargs)
+                with patch.object(store, "append_event", fail_write):
+                    with self.assertRaisesRegex(sqlite3.OperationalError, "injected close write failure"):
+                        call("gx_close_run", args)
+                self.assertEqual(db.execute("SELECT status FROM v6_goals WHERE run_id=?", (run,)).fetchone()[0],
+                                 "OPEN")
+            call("gx_close_run", args)
+        else:
+            call("gx_decide_revision", {"decision": close})
         v6_jobs.advance(db,run)
         closed = v62_sources.head_seq(db)
 
@@ -113,19 +201,35 @@ class ExternalReading(unittest.TestCase):
             detail = conversation_science.project(
                 db, run, decision_ref=public["stop_decision_ref"], before_event=cursor)
             decision, = detail["lead_decisions"]
-            self.assertEqual({r["reading"]["metric_id"]: r["reading"]["value"] for r in decision["used_readings"]},
+            self.assertEqual({r["reading"]["metric_id"]: r["reading"]["value"] for r in decision["used_readings"] if r["source_ref"]==ref},
                              {"quoted": 4, "twice": 8})
             if result["formal_readings"]:
                 self.assertIn(f"{raw}#/count", Path(files["report"]).read_text())
-            return {r["metric_id"]:r for r in result["formal_readings"]}
+            return {r["metric_id"]:r for r in result["formal_readings"] if r["source_ref"] == ref}
 
-        facts = report(closed)
-        quote, twice = facts["quoted"], facts["twice"]
-        self.assertEqual((quote["value"], quote["source_type"]), (4, "experimental_measurement"))
-        self.assertEqual((quote["source_endpoint"]["artifact_ref"], quote["source_endpoint"]["metric_id"]), (raw, "/count"))
-        self.assertEqual((twice["value"], twice["source_type"], twice["operands"]),
-                         (8, "derived_analysis", {"multiplicand": 4, "factor": 2}))
-        withdraw(db, run, raw, "json")
+        if damage != "before":
+            facts = report(closed)
+            quote, twice = facts["quoted"], facts["twice"]
+            self.assertEqual((quote["value"], quote["source_type"]), (4, "experimental_measurement"))
+            self.assertEqual((quote["source_endpoint"]["artifact_ref"], quote["source_endpoint"]["metric_id"]), (raw, "/count"))
+            self.assertEqual((twice["value"], twice["source_type"], twice["operands"]),
+                             (8, "derived_analysis", {"multiplicand": 4, "factor": 2}))
+            self.assertEqual(quote["source_endpoint"]["unit"], scale)
+        if damage:
+            if damage == "after":
+                damage_original()
+            files = research_report.export(db,run,folder / 'recheck',{},as_of_seq=closed)
+            result = json.loads(Path(files["result"]).read_bytes())
+            self.assertEqual({(r["source_ref"],r["value"]) for r in result["formal_readings"]},
+                             {(independent,7),(independent,14)})
+            withheld = result["final_decision"]["withheld_readings"]
+            self.assertEqual({(r["source_ref"],r["reason_code"]) for r in withheld}, {(ref, "ARTIFACT_HASH_MISMATCH")})
+            self.assertTrue(all(r["inputs"][0]["artifact_ref"] == raw for r in withheld))
+            md = Path(files["report"]).read_text()
+            self.assertTrue(any("ARTIFACT_HASH_MISMATCH" in line and raw in line for line in md.splitlines()))
+            self.assertEqual(result["goal_status"], "CLOSED")
+            return
+        withdraw(db, run, raw, "text" if csv_original else "json")
         self.assertEqual(report(), {})
         self.assertEqual(report(v62_sources.head_seq(db)), {})
         self.assertEqual(report(closed), facts)
@@ -193,4 +297,16 @@ class LiteratureReviews(unittest.TestCase):
         withdraw(s.conn, s.run_id, extraction, "json")
         self.assertEqual(self.edition(), [])
         self.assertEqual(current()["delivered_literature_reviews"], {extraction:[negative, positive]})
+        self.assertEqual(self.edition(cursor), positive_edition)
+        withdraw(s.conn, s.run_id, positive, "json")
+        withdraw(s.conn, s.run_id, self.ref, "text")
+        self.assertEqual(self.edition(), [])
+        files = research_report.export(s.conn, s.run_id, s.state, {}, as_of_seq=v62_sources.head_seq(s.conn))
+        summary = json.loads(Path(files["result"]).read_bytes())["enzyme_formal_summary"]
+        history = summary["literature_review_history"]
+        self.assertEqual({r["review_ref"]["ref"] for r in history}, {positive, negative})
+        self.assertTrue(all(r[k]["reason_code"] == "SOURCE_RETRACTED" for r in history
+                            for k in ("review_ref", "source_ref", "evidence_ref")))
+        self.assertTrue(all("SOURCE_RETRACTED" in line for line in Path(files["report"]).read_text().splitlines()
+                            if line.startswith("- `") and " → " in line))
         self.assertEqual(self.edition(cursor), positive_edition)

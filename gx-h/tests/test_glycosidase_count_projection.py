@@ -28,7 +28,7 @@ class SignedCohortCounts(unittest.TestCase):
         files["review_context"].write_text(json.dumps(context))
         assay = json.loads(files["measurements"].read_bytes())
         reports = [("unpaired", None, 50, "%", (1, 0, 0)), ("zero", 100, 0, "%", (1, 1, 0)),
-                   ("pct", 100, 50, "%", (1, 1, 1)), ("fraction", 1, .5, "fraction", (1, 1, 1))]
+                   ("wtzero", 0, 10, "%", (1, 1, 0)), ("pct", 100, 50, "%", (1, 1, 1)), ("fraction", 1, .5, "fraction", (1, 1, 1)), ("mixed", 100, 50, "%", (1, 1, 1))]
         for label, wt, val, unit, _ in reports:
             row = dict(target, unit=unit, variants={"F388M": val}, wt=wt,
                        source="assay", source_row_id=label, selection="measured")
@@ -36,6 +36,10 @@ class SignedCohortCounts(unittest.TestCase):
                 row["endpoint"] = "residual_activity_fraction"
             # Two independent determinations of the same variant still count one paired variant.
             rows = [row, dict(row, source_row_id="replicate")] if label == "pct" else [row]
+            if label == "mixed":
+                rows += [dict(row, endpoint="residual_activity_fraction", unit="fraction", wt=1,
+                              variants={"F388M":.5}, source_row_id="fraction-form"),
+                         dict(row, conditions=dict(row["conditions"], preheat_temperature_c=65), source_row_id="65C")]
             files[label] = work / (label + ".json")
             files[label].write_text(json.dumps(dict(assay, cohorts=[], stage_cohorts=rows)))
         state, rid = _admit_study(work, run_key="counts", goal="Review observed enzyme activity.",
@@ -89,7 +93,17 @@ class SignedCohortCounts(unittest.TestCase):
                 counts = dict(zip(("absolute", "paired", "log2_effect"), expected))
                 self.assertEqual(projected[ref]["target_counts"], counts)
                 self.assertEqual(cards[ref]["target_counts"], counts)
-                self.assertEqual(projected[ref]["per_endpoint_paired"], {c["endpoint"]: expected[1]})
+                self.assertEqual(projected[ref]["per_endpoint_paired"],
+                                 {c["endpoint"]:expected[1] for c in signed["stage_cohorts"]})
+                if label == "mixed":
+                    populations = {g["conditions"]["preheat_temperature_c"]:g
+                                   for g in projected[ref]["condition_populations"]}
+                    self.assertEqual(set(populations), {60,65})
+                    self.assertEqual(populations[60]["source_endpoints"],
+                                     ["residual_activity_fraction","residual_activity_pct"])
+                    self.assertEqual(populations[60]["scope_basis"], "WORKER_MATCHED_TARGET")
+                    self.assertEqual(populations[65]["source_endpoints"], ["residual_activity_pct"])
+                    self.assertEqual([g["counts"] for g in populations.values()], [counts, counts])
                 self.assertIn(ref, md)
         withdraw(db, rid, refs["zero"], "json")
         current, _ = export(db, rid, work)

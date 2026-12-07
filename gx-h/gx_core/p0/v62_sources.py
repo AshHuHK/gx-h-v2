@@ -342,6 +342,7 @@ class EvidenceQuery:
         self._claim_bindings = {}
         self._declared_output_endpoints = {}
         self._endpoint_dependencies = {}
+        self._checked_originals = {}
         self.prepare_slice_origins = False
 
     @classmethod
@@ -701,6 +702,24 @@ class EvidenceQuery:
             return Assessment("INELIGIBLE", decisive.reason_code, basis)
         return Assessment("UNKNOWN", "UPSTREAM_ENDPOINT_AMBIGUOUS", basis)
 
+    def _original_integrity(self, pin, origin):
+        """Check the exact operand bytes once in this read projection."""
+        if origin.get("kind") != "PRIMARY_ACQUIRED" or not permits_evidence_io(self.conn):
+            return None
+        key = pin["artifact_ref"], pin["sha256"]
+        if key not in self._checked_originals:
+            failure = None
+            try:
+                verified = ArtifactService(self.conn).verify(key[0])
+                if not verified["ok"] or verified["observed_sha256"] != key[1]:
+                    failure = {"reason_code": "ARTIFACT_HASH_MISMATCH", "expected_sha256": key[1],
+                               "observed_sha256": verified["observed_sha256"],
+                               "reason": verified["reason"] or "binding_pin_mismatch"}
+            except OSError as exc:
+                failure = {"reason_code": "ORIGINAL_READ_ERROR", "errno": exc.errno, "expected_sha256": key[1]}
+            self._checked_originals[key] = failure
+        return self._checked_originals[key]
+
     def _input_assessment(self, ref, claim, basis, examining, binding=None):
         if binding is None:
             binding = self._output_claims(ref).get(claim, {})
@@ -711,6 +730,9 @@ class EvidenceQuery:
             origin = next(iter(source.provenance_basis["lineage"]), {})
             status, reason = (source.status, source.reason_code) if origin.get("blob_sha") == pin["sha256"] else (
                 "UNKNOWN", "DEPENDENCY_PIN_UNPROVEN")
+            integrity = self._original_integrity(pin, origin) if status == "ELIGIBLE" else None
+            if integrity:
+                status, reason = "UNKNOWN", integrity["reason_code"]
             upstream = source.provenance_basis.get("inputs", ())
             ancestors = {n["artifact_ref"] for n in source.provenance_basis["lineage"]}
             for upstream_pin in upstream:
@@ -719,6 +741,7 @@ class EvidenceQuery:
             change = max([0, *(n.get("withdrawal_seq") or 0 for n in source.provenance_basis["lineage"]),
                           *(p.get("changed_seq", 0) for p in upstream)])
             inputs.append({**pin, "status": status, "reason_code": reason,
+                           **({"integrity": integrity} if integrity else {}),
                            **({"dependency_refs": sorted(ancestors)} if ancestors else {}),
                            **({"changed_seq": change} if change else {})})
         basis = {**basis, "claim": claim, "inputs": inputs, "missing_roles": binding.get("missing_roles", [])}
@@ -857,6 +880,11 @@ class EvidenceQuery:
                     if actual is None:
                         return Assessment("UNKNOWN", "ENDPOINT_UNBOUND", basis)
                     basis["reading"] = actual
+                    if actual.get("measurement_spec_sha256") and actual.get("artifact_ref") == artifact_ref:
+                        pin = {"artifact_ref": artifact_ref, "sha256": actual["sha256"]}
+                        if failed := self._original_integrity(pin, basis["lineage"][0]):
+                            return Assessment("UNKNOWN", failed["reason_code"], {**basis, "claims": {},
+                                "inputs": [{**pin, "integrity": failed, "reason_code": failed["reason_code"]}]})
                     support = self._metric_support(artifact_ref, actual.get("metric_id"), basis)
                     if support is not None:
                         return support

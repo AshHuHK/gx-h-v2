@@ -92,24 +92,7 @@ def _summarize_review_artifact(ref: str, sha256: str, doc: Mapping[str, Any]) ->
                 "provenance": item.get("provenance"),
             })
 
-    # Older stage results used n_paired for observations including missing WT.
-    # The distinct observation/pair/effect counts identify the newer stage results.
-    stage_counts = [c for c in doc.get("stage_cohorts") or () if isinstance(c, dict) and "n_log2_effects" in c]
-    paired_counts = {}
-    for cohort in [*(doc.get("cohorts") or ()), *stage_counts]:
-        if isinstance(cohort, dict) and "endpoint" in cohort and "n_paired" in cohort:
-            paired_counts.setdefault(cohort["endpoint"], []).append(int(cohort["n_paired"]))
-    # Each cohort count comes from the worker. Multiple cohorts may cover the same
-    # variant: its published per-endpoint comparisons already merge those determinations.
-    cohorts_paired = {}
-    for endpoint, counts in paired_counts.items():
-        if len(counts) == 1 or doc.get("schema") != "gx.glycosidase_activity_review/3":
-            cohorts_paired[endpoint] = counts[-1]
-        else:
-            cohorts_paired[endpoint] = sum(
-                bool(row.get("observed_measurements", {}).get(endpoint, {}).get("directions"))
-                for row in rows if isinstance(row, dict)
-            )
+    cohort_groups, populations, cohorts_paired = enzyme_claims.cohort_populations(doc)
     conditions = {
         k: doc[k]
         for k in ("substrate_id", "temperature_c", "ph", "duration_minutes")
@@ -147,6 +130,8 @@ def _summarize_review_artifact(ref: str, sha256: str, doc: Mapping[str, Any]) ->
         **({"unmatched_cohorts": list(target_eval.get("unmatched_cohorts") or ())}
            if target_eval and doc.get("schema") == "gx.glycosidase_activity_review/3" else {}),
         "per_endpoint_paired": cohorts_paired,
+        "endpoint_cohorts": cohort_groups,
+        "condition_populations": populations,
         "favorable_vs_observed": fvo,
         "prospective_holdout_evaluation": doc.get("prospective_holdout_evaluation"),
         "training_overlap_by_method": doc.get("training_overlap_by_method"),
@@ -455,7 +440,7 @@ def _review_projection(conn, assets, row, use, *, visible=None):
         rev.update(n_concordant_favorable=None, concordant_favorable_ids=[], favorable_vs_observed=[],
                    exploratory_analyses=[])
     if support["observations"]["status"] != "ELIGIBLE":
-        rev.update(n_observed_variants=None, per_endpoint_paired={}, evidence_summary=[], favorable_vs_observed=[])
+        rev.update(n_observed_variants=None, per_endpoint_paired={}, endpoint_cohorts=[], condition_populations=[], evidence_summary=[], favorable_vs_observed=[])
         if "unmatched_cohorts" in rev:
             rev["unmatched_cohorts"] = []
     if support["target_endpoint"]["status"] != "ELIGIBLE":
@@ -626,6 +611,7 @@ def build_projection(
 
     attributions = []
     delivered_reviews = {}
+    review_history = []
     active_extractions = set()
     for (ref,) in ev_rows:
         try:
@@ -641,6 +627,11 @@ def build_projection(
             # Delivery remains true after a review is withdrawn. Its verdict contributes
             # to the current finding only while both the extraction and review are active.
             delivered_reviews.setdefault(doc["evidence_ref"], []).append(ref)
+            statuses = {}
+            for key in ("source_ref", "evidence_ref", "review_ref"):
+                outcome = evidence_query.source(doc[key])
+                statuses[key] = {"ref": doc[key], "status": outcome.status, "reason_code": outcome.reason_code}
+            review_history.append({**statuses, "verdict": doc["verdict"]})
             if doc["evidence_ref"] not in active_extractions:
                 continue
         if (evidence_query.assess(doc["source_ref"], "ENDORSE_QUALITATIVE").status != "ELIGIBLE"
@@ -781,7 +772,7 @@ def build_projection(
         "reviews": reviews,
         **({"epistasis_reviews": epistasis_reviews} if epistasis_reviews else {}),
         "literature_attributions": attributions,
-        **({"delivered_literature_reviews": delivered_reviews} if delivered_reviews else {}),
+        **({"delivered_literature_reviews": delivered_reviews, "literature_review_history": review_history} if delivered_reviews else {}),
         "overclaim_detected": False,
         "overclaim_findings": [],
         "grounded_summary": " ".join(summary_parts),
@@ -837,6 +828,16 @@ def render_markdown(summary: Mapping[str, Any], *, zh: bool = True) -> str:
                 empty = "无测定条件入模" if zh else "no assay conditions used"
                 lines.append(f"- {source['method']} · {field}: {condition_text or empty} · "
                              f"{source['source_status']} · {source['artifact_ref']} · SHA-256 {source['sha256']}")
+            for pop in r.get("condition_populations", ()):
+                counts = pop["counts"]
+                display = " / ".join(_display_count(counts[k]) for k in ("absolute", "paired", "log2_effect"))
+                lines.append(f"- {pop['endpoint']} · {pop.get('measurement_stage', '')} "
+                             f"{json.dumps(pop.get('conditions', {}), sort_keys=True, ensure_ascii=False)} "
+                             f"· absolute / WT-paired / finite log₂: {display}")
+            for endpoint, paired in r["per_endpoint_paired"].items():
+                if paired is None:
+                    groups = [str(g["counts"]["paired"]) for g in r.get("endpoint_cohorts", ()) if g["endpoint"] == endpoint]
+                    lines.append(f"- {endpoint} · paired by cohort: {', '.join(groups)} · unique total: UNKNOWN")
             for mismatch in r.get("unmatched_cohorts", ()):
                 lines.append(f"- {mismatch['endpoint']} · {' / '.join(mismatch.get('differences', []))} · {r['artifact_ref']}")
             if r.get("schema") == "gx.glycosidase_activity_review/3":
@@ -925,10 +926,15 @@ def render_markdown(summary: Mapping[str, Any], *, zh: bool = True) -> str:
                     )
         lines.append("")
 
-    if history := summary.get("delivered_literature_reviews"):
+    if summary.get("delivered_literature_reviews"):
         lines.extend(["### 已交付的文献复核" if zh else "### Delivered literature reviews", ""])
-        for ref, reviews in history.items():
-            lines.append(f"- `{ref}` → " + ", ".join(f"`{review}`" for review in reviews))
+        if "literature_review_history" not in summary:
+            for ref, reviews in summary["delivered_literature_reviews"].items():
+                lines.append(f"- `{ref}` → " + ", ".join(f"`{review}`" for review in reviews))
+        for event in summary.get("literature_review_history", ()):
+            entries = [f"`{item['ref']}` {item['status']} ({item['reason_code']})"
+                       for item in (event["source_ref"], event["evidence_ref"], event["review_ref"])]
+            lines.append("- " + " → ".join(entries) + f" · {event['verdict']}")
         lines.append("")
     attributions = list(summary.get("literature_attributions") or ())
     if attributions:

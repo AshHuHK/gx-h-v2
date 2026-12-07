@@ -1295,9 +1295,9 @@ def verify_staged_job_outputs(
     total_origin_unplaced_sc = 0
     total_cross_clashes = 0
 
-    from adapters.scientific.method_contracts import COFOLD_RELEASES, CLOSURE_OBSERVATION, required_closure_window
+    from adapters.scientific.method_contracts import COFOLD_RELEASES, CLOSURE_OBSERVATION, closure_rule
     candidate_geometry = criteria_intent
-    if ("science_contract" in layer1 or capability in COFOLD_RELEASES) and required_closure_window(layer1, criteria_doc):
+    if ("science_contract" in layer1 or capability in COFOLD_RELEASES) and closure_rule(layer1, criteria_doc):
         candidate_geometry = dict(criteria_intent, chemistry="head_to_tail_amide", closure_required=True)
     bond_range = criteria_intent["bond_range_angstrom"]
     clash_cutoff = criteria_intent["clash_cutoff_angstrom"]

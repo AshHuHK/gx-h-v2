@@ -962,17 +962,22 @@ def settlement_view(conn, run_id, through_cursor, *, job_ids):
     """Recover the exact settlement references visible at the specified event (visible jobs only)."""
     if not job_ids:
         return []
+    from . import v62_outputs
+    claim_jobs = v62_outputs.declared_claim_jobs(conn, run_id, job_ids)
     rows = conn.execute("""SELECT subject_id, event_id, json_extract(payload_json, '$.scientific_settlement')
         FROM events WHERE run_id=? AND kind='job.transition' AND event_id<=?
           AND subject_id IN (SELECT value FROM json_each(?))
-          AND json_type(payload_json, '$.scientific_settlement')='object' ORDER BY event_id""",
-        (run_id, through_cursor, ids.canonical_json(list(job_ids))))
+          AND (json_type(payload_json, '$.scientific_settlement')='object' OR
+               (new_state='SUCCEEDED' AND subject_id IN (SELECT value FROM json_each(?)))) ORDER BY event_id""",
+        (run_id, through_cursor, ids.canonical_json(list(job_ids)), ids.canonical_json(claim_jobs)))
     from . import v621_policy
     from .v62_sources import EvidenceQuery
     query = EvidenceQuery(conn, run_id, through_cursor, v621_policy.pinned(conn, run_id), "LEAD")
     results = []
     for job, cursor, item in rows:
-        facts = dict(json.loads(item), job_id=job, settlement_event_id=cursor)
+        facts = dict(json.loads(item) if item else {}, job_id=job, settlement_event_id=cursor)
+        if job in claim_jobs and "required_claim_assessments" not in facts:
+            facts["required_claim_assessments"] = v62_outputs.replay_required_claims(conn, run_id, job)
         # The sealed claim remains reproducible at its original scope. Eligibility for
         # the current projection follows the actual input instances at *this* cursor.
         facts["dependency_status"] = {}
@@ -985,6 +990,13 @@ def settlement_view(conn, run_id, through_cursor, *, job_ids):
         if unavailable or changed or facts.get("evaluation_error"):
             facts["current_evidence"] = {"status": "UNASSESSED", "unavailable_dependencies": unavailable,
                                          "revised_scope": changed}
+        for claim in facts.get("required_claim_assessments", ()):
+            deps = list(claim.get("dependency_refs", ()))
+            if source := claim.get("source_artifact_ref"):
+                deps.append(source)
+            reasons = {result.reason_code for ref in deps if (result := query.source(ref)).status != "ELIGIBLE"}
+            if reasons:
+                claim.update(status="UNASSESSED", missing_reasons=sorted(reasons))
         results.append(facts)
     return results
 

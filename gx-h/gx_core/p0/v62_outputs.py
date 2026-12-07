@@ -48,6 +48,119 @@ def _binding(admission, output):
     raise SchemaInvalid("Published output does not match the name and kind of an admitted OutputDecl")
 
 
+SPECIALIZED_CLAIMS = ("frozen_closure_geometry", "inter_model_consensus")
+
+
+def declared_claim_jobs(conn, run_id, job_ids=None):
+    """Find registered non-specialized predicates on this run's exact admissions."""
+    if not conn.execute("SELECT 1 FROM sqlite_master WHERE name='p0_execution_manifests'").fetchone():
+        return []
+    sql = """SELECT m.job_id FROM jobs j JOIN p0_execution_manifests m ON j.job_id=m.job_id WHERE j.run_id=?
+             AND EXISTS (SELECT 1 FROM json_each(m.admission_json,'$.science_contract.required_claims') c
+                         WHERE c.type='object' AND c.key NOT IN (SELECT value FROM json_each(?)))"""
+    args = [run_id, json.dumps(SPECIALIZED_CLAIMS)]
+    if job_ids is not None:
+        sql += " AND j.job_id IN (SELECT value FROM json_each(?))"
+        args.append(json.dumps(list(job_ids)))
+    return [r[0] for r in conn.execute(sql, args)]
+
+
+def assess_required_claims(admission, outputs):
+    """Measure registered output endpoints once, before sealing the Job's scientific settlement."""
+    contract = (admission or {}).get("science_contract") or {}
+    rules = {name: rule for name, rule in (contract.get("required_claims") or {}).items()
+             if name not in SPECIALIZED_CLAIMS and isinstance(rule, dict)}
+    if not rules:
+        return []
+    from decimal import Decimal
+    from ..errors import GxError
+    from ..artifacts.tabular import parsed_content_type
+    from . import scientific_units, v621_metrics
+    from .v62_evidence import _fact
+
+    declarations = {d["name"]: d for d in admission.get("output_declarations", ())}
+    pins = {item["role"]: item["artifact_ref"] for item in admission["inputs"]}
+    decision_inputs = {pins[role] for role in (contract.get("criteria_role"), contract.get("target_role")) if role in pins}
+    capability = admission["capability"]
+    outputs = list(outputs)
+    documents = {}
+    rows = []
+    for name, rule in rules.items():
+        metric = rule.get("metric_id", name)
+        output_name = rule.get("output_name", rule.get("output"))
+        scope = rule.get("scope") or {}
+        expected = rule.get("expected", rule.get("threshold"))
+        row = dict(dimension=name, required_claim=True, metric_id=metric, scope=scope, operator=rule.get("operator", "=="),
+                   threshold=expected, threshold_unit=rule.get("unit"), threshold_quantity_kind=rule.get("quantity_kind"),
+                   status="UNASSESSED", value=None, criteria_sha256=contract.get("criteria_sha256"),
+                   target_spec_sha256=contract.get("target_spec_sha256"), capability=f"{capability['id']}@{capability['version']}",
+                   eval_role="observation", job_id=admission["job_id"], dependency_refs=sorted(decision_inputs),
+                   criteria_source_ref=pins.get(contract.get("criteria_role")))
+        matches = []
+        for output, media_type, read_bytes in outputs:
+            actual_name = output["output_name"]
+            if output_name is not None and actual_name != output_name:
+                continue
+            decl = declarations.get(output.get("declaration_name"))
+            if not decl or output.get("runner_sha256", output["sha256"]) != output["sha256"]:
+                continue
+            spec = (decl.get("metric_specs") or {}).get(metric, {})
+            reader = spec.get("reader", "json/1")
+            pointer = rule.get("pointer", spec.get("pointer", "/" + str(metric).replace("~", "~0").replace("/", "~1")))
+            if not isinstance(pointer, str) or not pointer.startswith("/") or not isinstance(scope, dict):
+                continue
+            media = parsed_content_type(media_type).get_content_type()
+            if reader == "json/1" and not (media == "application/json" or media.endswith("+json") or actual_name.endswith(".json")):
+                continue
+            key = (actual_name, reader)
+            try:
+                if key not in documents:
+                    documents[key] = v621_metrics._read(read_bytes(), reader, actual_name, media_type)
+                document = documents[key]
+                if spec and "pointer" not in rule:
+                    endpoint = v621_metrics.calculate(spec, document)
+                else:
+                    endpoint = _fact(document, pointer)
+                    endpoint = endpoint if isinstance(endpoint, dict) else {"value": endpoint}
+                observed_scope = endpoint.get("scope", document.get("scope", {}) if isinstance(document, dict) else {})
+                if not isinstance(observed_scope, dict) or any(k not in observed_scope or observed_scope[k] != v for k, v in scope.items()):
+                    continue
+                value = endpoint.get("value")
+                if isinstance(value, Decimal):
+                    value = scientific_units.worker_scalar(value)
+                unit = endpoint.get("unit", rule.get("source_unit", spec.get("unit")))
+                kind = endpoint.get("quantity_kind", spec.get("quantity_kind"))
+                matches.append(dict(value=value, unit=unit, quantity_kind=kind, output_name=actual_name,
+                    raw_display=f"{value} {unit}" if value is not None and unit else None,
+                    source_artifact_ref=output.get("artifact_ref"), source_pointer=pointer, source_sha256=output["sha256"],
+                    dependency_refs=sorted(decision_inputs.union(i["artifact_ref"] for i in output["source_inputs"])),
+                    status=scientific_units.assess_reading(value, rule, unit=unit, quantity_kind=kind)))
+            except (GxError, KeyError, IndexError, TypeError, ValueError, ArithmeticError, OSError):
+                continue
+        if len(matches) == 1:
+            row.update(matches[0])
+        else:
+            row["missing_reasons"] = ["endpoint_ambiguous" if matches else "scoped_endpoint_unavailable"]
+        rows.append(row)
+    return rows
+
+
+def replay_required_claims(conn, run_id, job_id):
+    """Old successful Jobs may have frozen declarations and original outputs but no prepared verdict."""
+    from functools import partial
+    from .v62_sources import permits_evidence_io
+    sealed = manifest.read_manifest(conn, job_id)
+    outputs = []
+    if permits_evidence_io(conn):
+        assets = ArtifactService(conn)
+        entries, _ = recorded_outputs(conn, run_id, job_id, check_publications=True, record=sealed)
+        for item in entries:
+            ref = item["artifact_ref"]
+            outputs.append((item, assets.describe(ref)["media_type"],
+                            partial(assets.read_bytes, ref, expected_sha256=item["sha256"])))
+    return assess_required_claims(sealed["admission"], outputs)
+
+
 def bind_claim_dependencies(declarations, inputs):
     """Bind each declared claim to its own input instances, including any absent required role."""
     by_role = {item["role"]: item for item in inputs}

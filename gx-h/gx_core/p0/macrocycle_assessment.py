@@ -62,7 +62,7 @@ def _projections(query, job_ids, pending):
             if facts is None:
                 intent = receipt.get("layer1_frozen_intent") or {}
                 rule = (intent.get("input_pins") or {}).get("evaluation_criteria") or {}
-                if rule.get("artifact_ref") and intent.get("bond_range_angstrom"):
+                if rule.get("artifact_ref") and (intent.get("bond_range_angstrom") or intent.get("science_contract")):
                     cohort = next((load_json(inst, digest) for (name, digest), inst in outputs.items()
                                    if name == intent.get("cohort_output_name")), None) or {}
                     from .sci_verification import _coordinate_members

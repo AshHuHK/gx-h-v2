@@ -2,6 +2,8 @@
 from decimal import Decimal, InvalidOperation, localcontext
 from fractions import Fraction
 from functools import lru_cache
+from math import isfinite, ulp
+from operator import eq, ge, gt, le, lt, ne
 from tokenize import TokenError
 
 from pint import UnitRegistry
@@ -67,6 +69,52 @@ def convert_value(value, source_unit, target_unit, *, quantity_kind=None):
     with localcontext() as precision:
         precision.prec = max(50, len(numerator.as_tuple().digits) + magnitude.denominator.bit_length())
         return numerator / denominator
+
+
+def assess_reading(value, rule, *, unit=None, quantity_kind=None):
+    """Apply the frozen endpoint predicate without inferring units or boolean polarity."""
+    expected = rule.get("expected", rule.get("threshold"))
+    op = rule.get("operator", "==" if "expected" in rule else None)
+    if value is None or expected is None:
+        return "UNASSESSED"
+    threshold_kind = rule.get("quantity_kind")
+    if quantity_kind and threshold_kind and quantity_kind != threshold_kind:
+        return "UNASSESSED"
+    threshold_unit = rule.get("unit")
+    if unit is not None or threshold_unit is not None:
+        actual = convert_value(value, unit, threshold_unit, quantity_kind=quantity_kind or threshold_kind)
+        if actual is None:
+            return "UNASSESSED"
+    elif type(value) in (str, bool):
+        if op not in ("==", "!=") or type(value) is not type(expected):
+            return "UNASSESSED"
+        return "MET" if (value == expected) == (op == "==") else "UNMET"
+    else:
+        actual = numeric_value(value)
+    if actual is None:
+        return "UNASSESSED"
+
+    def compare(limit, operator):
+        # Observed binary floats can straddle an inclusive physical boundary by one ULP.
+        # Counts and exact decimal/string observations keep exact comparisons.
+        if type(value) is float and operator in ("<=", ">=", "==") and actual != limit and isfinite(float(actual)):
+            if abs(actual - limit) <= Decimal.from_float(ulp(float(actual))):
+                return True
+        return {"<=": le, ">=": ge, "<": lt, ">": gt, "==": eq, "!=": ne}[operator](actual, limit)
+
+    if op == "in":
+        if not isinstance(expected, (list, tuple)) or len(expected) != 2:
+            return "UNASSESSED"
+        low, high = map(numeric_value, expected)
+        if low is None or high is None or low > high:
+            return "UNASSESSED"
+        passed = compare(low, ">=") and compare(high, "<=")
+    else:
+        limit = numeric_value(expected)
+        if limit is None or op not in ("<=", ">=", "<", ">", "==", "!="):
+            return "UNASSESSED"
+        passed = compare(limit, op)
+    return "MET" if passed else "UNMET"
 
 
 def _normal(number):

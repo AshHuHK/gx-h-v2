@@ -1987,9 +1987,12 @@ class JobService:
                     staged_files_map[f"{name}.json"] = (prep.staged_path, prep.sha256)
                     if isinstance(document, Mapping):
                         staged_docs_map[f"{name}.json"] = document
-                from ..p0.v62_outputs import bind_published
+                from ..p0.v62_outputs import assess_required_claims, bind_published
                 bound_outputs = [entry for entry, _, _ in prepared_outputs]
                 bind_published(admission, bound_outputs)
+                if claims := assess_required_claims(admission, ((entry, p.media_type, p.staged_path.read_bytes)
+                                                               for entry, p, _ in prepared_outputs)):
+                    science["required_claim_assessments"] = claims
                 if subscription:
                     from ..p0.design_charter import collect_condition_facts
                     readings, attestations = collect_condition_facts(subscription, prepared_outputs)
@@ -2193,6 +2196,9 @@ class JobService:
                 if science:
                     science["dependency_refs"] = sorted({entry["artifact_ref"] for entry in (admission or {}).get("inputs", ())}
                         | {science["versions"][role]["artifact_ref"] for role in science.get("subscribed_roles", ())})
+                    for claim in science.get("required_claim_assessments", ()):
+                        if output := published_by_name.get(claim.get("output_name")):
+                            claim["source_artifact_ref"] = output["artifact_ref"]
                     for attestation in science.get("condition_evidence", ()):
                         attestation["artifact_ref"] = published_by_name[attestation["output"]]["artifact_ref"]
                 terminal_event = self._end(

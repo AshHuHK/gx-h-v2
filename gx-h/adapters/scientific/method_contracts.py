@@ -6,7 +6,7 @@ from . import enzyme_claims
 from .cohort_identity import canonical_member
 
 CLOSURE = "gx.head_tail_distance/2"
-CLOSURE_OBSERVATION = "gx.head_tail_distance/3"
+CLOSURE_OBSERVATION = "gx.head_tail_distance/4"
 CONSENSUS_READER = "eval-macrocycle-orthogonal-consensus@3"
 CONSENSUS_VIEW = "gx.consensus_cohort_input/1"
 COFOLD_RELEASES = {
@@ -123,19 +123,21 @@ def coordinate_binding(candidate, observed):
     return first
 
 
-def required_closure_window(intent, criteria):
+def closure_rule(intent, criteria):
     if "science_contract" in intent:
         claims = intent["science_contract"].get("required_claims") or {}
-        return (claims.get("frozen_closure_geometry") or {}).get("threshold")
-    return closure_window(criteria or {}, intent.get("chemistry"))
+        return claims.get("frozen_closure_geometry") or {}
+    bounds = closure_window(criteria or {}, intent.get("chemistry"))
+    return {"threshold": bounds, "operator": "in", "unit": "angstrom"} if bounds else {}
 
 
 def observations(intent, structures, criteria, candidates=()):
     """Prepare using the rule actually supplied to the worker; diagnostic defaults are irrelevant."""
     consensus = ((criteria or {}).get("dimensions") or {}).get("inter_model_consensus") or {}
     direct_cutoff = consensus.get("max_inter_model_rmsd_angstrom")
-    window = required_closure_window(intent, criteria)
-    if window is None:
+    from gx_core.p0.scientific_units import assess_reading
+    predicate = closure_rule(intent, criteria)
+    if not predicate:
         return []
     pins = intent.get("input_pins") or {}
     rule, target = pins.get("evaluation_criteria") or {}, pins.get("target_spec") or {}
@@ -150,7 +152,9 @@ def observations(intent, structures, criteria, candidates=()):
         criteria_ref=rule["artifact_ref"], target_ref=target["artifact_ref"],
         direct_rmsd_threshold=(direct_cutoff if type(direct_cutoff) in (int, float)
                                and math.isfinite(direct_cutoff) and direct_cutoff > 0 else None),
-        threshold=window, operator="in", unit="angstrom")
+        threshold=predicate.get("threshold"), threshold_unit=predicate.get("unit"),
+        threshold_quantity_kind=predicate.get("quantity_kind"), operator=predicate.get("operator"),
+        unit="angstrom", quantity_kind="length")
     items = []
     for index, structure in enumerate(structures):
         closure = structure.get("closure") or {}
@@ -161,7 +165,8 @@ def observations(intent, structures, criteria, candidates=()):
                 or not ligand.get("sequence")):
             continue
         value = closure.get("bond_length_angstrom")
-        known = type(value) in (int, float) and math.isfinite(value)
+        if type(value) not in (int, float) or not math.isfinite(value):
+            value = None
         endpoints = {key: closure.get(key) for key in ("endpoint_a", "endpoint_b")}
         components = ligand.get("comp_ids") or ()
         terminals = ligand.get("terminal_auth_seq_ids")
@@ -175,8 +180,7 @@ def observations(intent, structures, criteria, candidates=()):
             conformer_structure_sha256=structure["sha256"], chain=structure["ligand_chain"],
             simple_ring_endpoints=bool(simple), endpoints=endpoints,
             source_pointer=f"/layer3_coordinate_recomputation/structures/{index}/closure/bond_length_angstrom",
-            value=value if known else None, measured_state=("MET" if window[0] <= value <= window[1] else "UNMET")
-            if known else "UNASSESSED"))
+            value=value, measured_state=assess_reading(value, predicate, unit="angstrom", quantity_kind="length")))
     # A required slot belongs to the admitted candidate and conformer even when no coordinates arrived.
     for index, candidate in enumerate(candidates):
         name = candidate.get("sequence") or candidate.get("candidate_id")

@@ -145,7 +145,9 @@ def closure_rule(intent, criteria):
 def apply_project_bond(closure, rule, window_angstrom):
     """Conjoin evidence about the resolved closing bond with its frozen physical window."""
     from gx_core.p0.scientific_units import assess_reading
-    distance_status = assess_reading(closure.get("bond_length_angstrom"), rule, unit="angstrom", quantity_kind="length")
+    values = closure.get("bond_length_candidates_angstrom", [closure.get("bond_length_angstrom")])
+    states = {assess_reading(value, rule, unit="angstrom", quantity_kind="length") for value in values}
+    distance_status = states.pop() if len(states) == 1 else "UNASSESSED"
     refutations = [reason for reason, observed in (
         ("residual_oxt_present", closure.get("residual_oxt_present")),
         ("missing_required_struct_conn", closure.get("struct_conn_required") and closure.get("struct_conn_ok") is False),
@@ -158,7 +160,8 @@ def apply_project_bond(closure, rule, window_angstrom):
             apply_project_bond(reading, rule, window_angstrom)
         states = {reading["project_bond_status"] for reading in closure["model_readings"].values()}
         status = states.pop() if len(states) == 1 else "UNASSESSED"
-    closure.update(project_bond_status=status, bond_length_in_range=distance_status == "MET",
+    in_range = None if distance_status == "UNASSESSED" and "bond_length_candidates_angstrom" in closure else distance_status == "MET"
+    closure.update(project_bond_status=status, bond_length_in_range=in_range,
                    accepted_range_angstrom=window_angstrom, topology_refutations=refutations,
                    verdict={"MET": "PASS", "UNMET": "FAIL", "UNASSESSED": "UNASSESSED"}[status])
 
@@ -223,6 +226,8 @@ def observations(intent, structures, criteria, candidates=(), *, subjects=None):
             conformer_structure_sha256=structure["sha256"], chain=structure["ligand_chain"],
             simple_ring_endpoints=bool(simple), endpoints=endpoints, topology_refutations=closure.get("topology_refutations", []),
             source_pointer=f"/layer3_coordinate_recomputation/structures/{index}/closure/bond_length_angstrom",
+            **({"bond_length_candidates_angstrom": closure["bond_length_candidates_angstrom"]}
+               if "bond_length_candidates_angstrom" in closure else {}),
             value=value, measured_state=closure["project_bond_status"]))
     # A required slot belongs to the admitted candidate and conformer even when no coordinates arrived.
     for index, candidate in enumerate(candidates):

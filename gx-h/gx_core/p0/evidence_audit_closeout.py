@@ -355,6 +355,8 @@ def _classify_origin_and_eval_role(
     capability: str,
     lineage: Mapping[str, Any],
     lineage_chain: list[dict[str, Any]],
+    admission_inputs: Mapping[str, Any],
+    science_contract: Mapping[str, Any],
     explicit_origin_kind: str | None = None,
     explicit_eval_role: str | None = None,
     target_id: str | None = None,
@@ -367,8 +369,7 @@ def _classify_origin_and_eval_role(
     if origin and eval_role:
         return origin, eval_role
 
-    inputs = _read_admission_inputs(conn, job_id)
-    struct_inp = inputs.get("structure") or {}
+    struct_inp = admission_inputs.get("structure") or {}
     struct_ref = struct_inp.get("artifact_ref")
     struct_meta = None
     if struct_ref:
@@ -420,7 +421,9 @@ def _classify_origin_and_eval_role(
         eval_role = "positive_control"
         origin = origin or "external_control"
 
-    return (origin or "de_novo"), (eval_role or "candidate_eval")
+    if eval_role is None:
+        eval_role = evaluation_roles.parent_comparison_role(c_obj, lineage, admission_inputs, science_contract)
+    return origin or ("UNKNOWN" if eval_role == "UNKNOWN" else "de_novo"), eval_role
 
 
 def _model_diagnostic_window(capability: str, frozen_bond_range: list[float] | None) -> dict[str, Any]:
@@ -1621,6 +1624,8 @@ def build_evidence_table(
                     capability=cap,
                     lineage=lineage,
                     lineage_chain=full_chain,
+                    admission_inputs=admission_pins,
+                    science_contract=contract,
                     explicit_origin_kind=cand.get("origin_kind") or doc.get("origin_kind"),
                     explicit_eval_role=declared_role,
                     target_id=target_id,
@@ -1716,7 +1721,7 @@ def build_evidence_table(
                 missing_pose = (pose_value is None and eval_criteria.get("pose_required") is False
                                 and eval_role == "candidate_eval" and eval_stage == "stage2")
                 if pose_value is not None or missing_pose:
-                    thr_pose = None if crit_unresolved or eval_role == "reference_creation" else eval_criteria.get("pose_rmsd_max_angstrom")
+                    thr_pose = None if crit_unresolved or eval_role in ("reference_creation", "UNKNOWN") else eval_criteria.get("pose_rmsd_max_angstrom")
                     if crit_unresolved or missing_pose:
                         pose_status = "UNASSESSED"
                     elif thr_pose is None:
@@ -1732,7 +1737,7 @@ def build_evidence_table(
                         **metric,
                         "candidate": seq, "canonical_entity_key": canon_key, "chemistry": chem,
                         "dimension": "cross_model_pose_rmsd", "capability": cap, "job_id": job_id,
-                        "unit": "angstrom", "operator": None if crit_unresolved or eval_role == "reference_creation" else "<=",
+                        "unit": "angstrom", "operator": None if crit_unresolved or eval_role in ("reference_creation", "UNKNOWN") else "<=",
                         **({"status_override": "UNASSESSED"} if crit_unresolved else {}),
                         "reference_pose_ref": ref_pose,
                         "source_artifact_ref": aref, "criteria_sha256": crit_sha, "target_spec_sha256": ts_sha,
@@ -1941,6 +1946,9 @@ def build_evidence_table(
                 rec["source_sha256"] = sha
                 for observation in observations:
                     observation["source_sha256"] = sha
+                if eval_role == "UNKNOWN":
+                    for item in (rec, *observations):
+                        item.update(role_assessment="EVALUATION_ROLE_UNPROVEN", affects_promotion=False)
                 measured_rows[(aref, row_index)] = (row_index, rec, observations)
                 role_group["records"].append((rec, observations))
                 # A named rule on an evaluation must agree with the job that produced it.

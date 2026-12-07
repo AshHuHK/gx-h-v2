@@ -17,11 +17,14 @@ from tests.test_v6_decisions import bind_native_fixture, branch, draft
 
 
 class EmptyGraphInput(unittest.TestCase):
-    def graph(self, dispositions):
+    def graph(self, dispositions, *, selected=True):
         tmp = Path(self.enterContext(tempfile.TemporaryDirectory()))
         package = shutil.copytree(series.FIXTURE, tmp / "package")
         spec = package / "series.json"
         bundle = json.loads(spec.read_bytes())
+        if selected:
+            bundle["manifest"]["applicable_domain"] = {
+                "gx.science_handoff/1": {"port_purposes": {"readings": "general_downstream"}}}
         bundle["manifest"]["outputs"] = [{
             "name": "candidate-cohort.json", "kind": "file:gx_candidate_cohort", "required": True,
             "media_type": "application/json", "nature": "analysis", "source_roles": ["readings"],
@@ -96,3 +99,15 @@ class EmptyGraphInput(unittest.TestCase):
                 self.assertNotEqual(bound["artifact_ref"], rows["producer"]["result_ref"])
                 for ref in (bound["artifact_ref"], consumer["result_ref"]):
                     self.assertEqual([r["candidate_id"] for r in assets.read_json(ref)["candidates"]], ["A"])
+
+
+    def test_ordinary_analysis_reads_the_complete_cohort(self):
+        db, rows = self.graph([("A", False), ("B", True)], selected=False)
+        parent = rows["producer"]["result_ref"]
+        for edge in ("named", "default"):
+            node = rows[edge]
+            self.assertIn(node["status"], ("SUCCEEDED", "REUSED"))
+            entry, = manifest.read_manifest(db, node["job_id"])["admission"]["inputs"]
+            self.assertEqual(entry["artifact_ref"], parent)
+            self.assertEqual([r["candidate_id"] for r in ArtifactService(db).read_json(node["result_ref"])["candidates"]],
+                             ["A", "B"])

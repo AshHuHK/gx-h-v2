@@ -515,18 +515,21 @@ def check_specified_closure(
             uncertain_instance = True
     connection_counts = {"matching_struct_conn_count": matching_count,
                          "matching_original_struct_conn_count": deposited_count}
-    def selected(res, name, side):
+    def placements(res, name, side):
         variants = {pair[side] for pair in selections if pair[side]}
         if len(variants) > 1:
-            return None
-        atom = res.applicable_site(name, next(iter(variants), ""))
-        return atom if atom and atom.located else None
+            return ()
+        return res.applicable_placements(name, next(iter(variants), ""))
 
-    aa = selected(res_a, atom_a_name, 0)
-    ab = selected(res_b, atom_b_name, 1)
+    def selected(res, name, side):
+        group = placements(res, name, side)
+        return group[0] if len(group) == 1 and group[0].located else None
+
+    a_sites, b_sites = placements(res_a, atom_a_name, 0), placements(res_b, atom_b_name, 1)
+    aa, ab = selected(res_a, atom_a_name, 0), selected(res_b, atom_b_name, 1)
     carbon_side = 0 if atom_a_name.upper() == "C" or atom_b_name.upper() != "C" else 1
     carbon_res = (res_a, res_b)[carbon_side]
-    residual_oxt = bool(chem == "head_to_tail_amide" and selected(carbon_res, "OXT", carbon_side))
+    residual_oxt = bool(chem == "head_to_tail_amide" and any(a.located for a in placements(carbon_res, "OXT", carbon_side)))
 
     def endpoint(residue: ResidueRecord, atom: str, side: int) -> dict[str, Any]:
         record = {"auth_seq_id": residue.auth_seq_id, "comp_id": residue.comp_id, "atom": atom}
@@ -539,8 +542,9 @@ def check_specified_closure(
 
     endpoints = {"endpoint_a": endpoint(res_a, atom_a_name, 0), "endpoint_b": endpoint(res_b, atom_b_name, 1)}
     if resolved_measurement:
-        endpoints["deposited_terminal_oxt_altlocs"] = sorted(alt for name, alt in carbon_res.sites if name == "OXT")
-    if aa is None or ab is None:
+        endpoints["deposited_terminal_oxt_altlocs"] = sorted(alt for name, alt in (*carbon_res.sites, *carbon_res.alternatives) if name == "OXT")
+    distances = sorted({_dist(a.coord, b.coord) for a in a_sites for b in b_sites if a.located and b.located})
+    if not distances:
         return {
             "chemistry": chem,
             "verdict": "UNASSESSED",
@@ -556,8 +560,10 @@ def check_specified_closure(
             "residual_oxt_present": residual_oxt,
         }
 
-    bond_len = _dist(aa.coord, ab.coord)
-    in_range = (lo <= bond_len <= hi)
+    missing_placement = any(not atom.located for atom in (*a_sites, *b_sites))
+    bond_len = distances[0] if len(distances) == 1 and not missing_placement else None
+    comparisons = {lo <= value <= hi for value in distances}
+    in_range = comparisons.pop() if len(comparisons) == 1 and not missing_placement else None
 
     conn_ok = True if matching_count or not require_struct_conn else (None if uncertain_instance else False)
     # Lock residual OXT and amide closing angles onto the exact same resolved C/N endpoint pair.
@@ -570,10 +576,10 @@ def check_specified_closure(
     if chem == "head_to_tail_amide":
         ca_last = selected(c_res, "CA", carbon_side)
         ca_first = selected(n_res, "CA", 1 - carbon_side)
-        angles["ca_c_n_deg"] = _angle_deg(ca_last.coord, c_atom.coord, n_atom.coord) if ca_last else None
-        angles["c_n_ca_deg"] = _angle_deg(c_atom.coord, n_atom.coord, ca_first.coord) if ca_first else None
+        angles["ca_c_n_deg"] = _angle_deg(ca_last.coord, c_atom.coord, n_atom.coord) if ca_last and c_atom and n_atom else None
+        angles["c_n_ca_deg"] = _angle_deg(c_atom.coord, n_atom.coord, ca_first.coord) if ca_first and c_atom and n_atom else None
 
-    if in_range and not residual_oxt and conn_ok is None:
+    if in_range is not False and conn_ok is not False and not residual_oxt and (in_range is None or conn_ok is None):
         verdict = "UNASSESSED"
     elif in_range and conn_ok and not residual_oxt:
         verdict = "PASS"
@@ -584,7 +590,8 @@ def check_specified_closure(
         "chemistry": chem,
         "verdict": verdict,
         **endpoints,
-        "bond_length_angstrom": bond_len if resolved_measurement else round(bond_len, 5),
+        "bond_length_angstrom": bond_len if resolved_measurement or bond_len is None else round(bond_len, 5),
+        **({"bond_length_candidates_angstrom": distances + ([None] if missing_placement else [])} if bond_len is None else {}),
         "accepted_range_angstrom": [lo, hi],
         "bond_length_in_range": in_range,
         **connection_counts,

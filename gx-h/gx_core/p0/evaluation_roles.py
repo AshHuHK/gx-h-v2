@@ -33,6 +33,28 @@ def declarations(candidate, cohort, ref, index, allowed):
     return role, [{"role": value, "source_ref": ref, "pointer": path} for value, path in fields if value in allowed]
 
 
+def parent_comparison_role(candidate, lineage, inputs, contract):
+    """Determine the relation to the parent of a comparison from its sealed subject or match."""
+    subject_ids = {s for s in (candidate.get("canonical_entity_key"), candidate.get("candidate_id"),
+                               candidate.get("sequence")) if s}
+    coordinate = inputs.get("structure") or {}
+    for binding in (contract.get("claim_bindings") or {}).values():
+        for subject in binding.get("subjects", ()):
+            pinned = subject.get("conformer_structure_sha256")
+            if (subject_ids.intersection((subject.get("canonical_entity_key"), subject.get("candidate")))
+                    and (not pinned or pinned == coordinate.get("sha256"))):
+                return "candidate_eval"
+    parent = inputs.get("parent_cohort")
+    if parent is None:
+        # A direct evaluation published as a cohort row has no parent-comparison relation.
+        return "candidate_eval"
+    proof = _mapping(lineage.get("parent_match_evidence"))
+    if (proof.get("matched_sha256") and proof["matched_sha256"] == coordinate.get("sha256")
+            and parent.get("sha256") and parent["sha256"] == lineage.get("parent_cohort_sha256")):
+        return "candidate_eval"
+    return "UNKNOWN"
+
+
 def _record_key(cand):
     lineage = _mapping(cand.get("evaluation_lineage"))
     return (cand.get("canonical_entity_key") or lineage.get("canonical_entity_key") or cand.get("sequence") or cand.get("candidate_id"),

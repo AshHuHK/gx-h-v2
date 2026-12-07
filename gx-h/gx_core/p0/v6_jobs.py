@@ -463,11 +463,13 @@ def _dependencies(conn, node, spec, *, check_all=False, graph_inputs=None):
                                            "recorded_outputs": sorted(row["output_name"] for row in outputs[ref])})
         refs.append(matching[0]["artifact_ref"])
     if graph_inputs is not None:
-        graph_inputs.update({
-            artifact: {"upstream_node_id": producer,
-                       "consumption_path": "named_port" if i in ports else "default_result_ref"}
-            for i, (producer, artifact) in enumerate(zip(spec["inputs"], refs)) if producer in resolved
-        })
+        for i, (source, artifact) in enumerate(zip(spec["inputs"], refs)):
+            edge = {"input_index": i, "source_artifact_ref": artifact, "consumption_path": "direct_artifact_ref"}
+            if source in resolved:
+                edge.update(upstream_node_id=source, consumption_path="default_result_ref")
+                if i in ports:
+                    edge.update(consumption_path="named_port", upstream_output_name=ports[i])
+            graph_inputs.append(edge)
     return refs
 
 
@@ -659,8 +661,31 @@ def _reuse_scope(conn, node, refs, identity):
     return {"public_inputs": list(refs)}
 
 
+def _bind_edges(bound, occurrences, projections):
+    """Join the method's actual slots to occurrences, before any selected view replaces an input."""
+    used = set()
+    by_role = {}
+    for role, artifact in bound.items():
+        source = projections.get(role, {}).get("source_ref", artifact)
+        matches = [edge for edge in occurrences or () if edge["source_artifact_ref"] == source]
+        if matches:
+            # Binders can reorder arguments or use a single argument in several slots.
+            original = [edge for edge in matches if edge["source_artifact_ref"] is source]
+            choices = original or matches
+            edge = next((e for e in choices if e["input_index"] not in used), choices[0])
+            used.add(edge["input_index"])
+        else:
+            edge = {"source_artifact_ref": source, "consumption_path": "direct_artifact_ref"}
+        by_role[role] = dict(edge, role=role)
+    return by_role
+
+
+def _edge_use(edge):
+    return {key: edge[key] for key in ("upstream_node_id", "consumption_path") if key in edge}
+
+
 def bind_inputs(conn, run_id, cap, method, refs, parameters, *, writable, module_binding=None, visible_refs=(),
-                condition_inputs=None, science_contract=None, graph_inputs=None):
+                condition_inputs=None, science_contract=None, graph_inputs=None, bound_edges=None):
     params = manifest.effective_parameters(method["manifest"], parameters)
     provider = goal_plugins.method(conn, run_id, cap, module_binding=module_binding)
     if provider and provider.bind:
@@ -685,6 +710,9 @@ def bind_inputs(conn, run_id, cap, method, refs, parameters, *, writable, module
         from . import prerequisites
         prerequisites.validate_port_contracts(conn, run_id, cap, declared, eff_roles, eff_refs, {})
     from . import consumption_gate
+    edges = _bind_edges(bound, graph_inputs, condition_inputs or {})
+    if bound_edges is not None:
+        bound_edges.update(edges)
     member_hint = params.get("parent_member_id") if isinstance(params, dict) else None
     for role, ref in list(bound.items()):
         if isinstance(ref, str) and ref.startswith("gxa_"):
@@ -693,7 +721,7 @@ def bind_inputs(conn, run_id, cap, method, refs, parameters, *, writable, module
                 run_id,
                 ref,
                 consumer_capability=cap,
-                **(graph_inputs or {}).get(ref, {"consumption_path": "direct_artifact_ref"}),
+                **_edge_use(edges[role]),
                 member_id=member_hint,
                 output_name=role,
                 manifest_doc=declared,
@@ -873,9 +901,10 @@ def _compile(conn, node, refs, *, graph_inputs=None):
 
     condition_inputs = {}
     science_contract = {}
+    bound_edges = {}
     inputs, params = bind_inputs(conn, node["run_id"], cap, method, refs, spec["parameters"], writable=True,
                                  module_binding=local, visible_refs=material_scope, condition_inputs=condition_inputs,
-                                 science_contract=science_contract, graph_inputs=graph_inputs)
+                                 science_contract=science_contract, graph_inputs=graph_inputs, bound_edges=bound_edges)
 
     # Three-way slot reconciliation check BEFORE job submission:
     # verify every caller-requested named role R actually landed in bound slot R.
@@ -950,6 +979,7 @@ def _compile(conn, node, refs, *, graph_inputs=None):
             identity = original["identity"]
             params = identity["parameters"]
             inputs_ref = original["input_manifest_ref"]
+            entries = artifacts.read_input_manifest(inputs_ref)["entries"]
     exec_key = ids.sha256_of_obj(identity)
     plan_key = ids.sha256_of_obj(
         {"run": node["run_id"], "graph": node["version"], "node": node["node_id"], "spec": spec}
@@ -962,6 +992,13 @@ def _compile(conn, node, refs, *, graph_inputs=None):
         "plan_key": plan_key,
         "exec_key": exec_key,
     }
+    input_edges = []
+    for index, entry in enumerate(entries):
+        role, ref = entry["role"], entry["artifact_ref"]
+        edge = bound_edges.get(role) or {"role": role, "source_artifact_ref": ref,
+                                          "consumption_path": "direct_artifact_ref"}
+        input_edges.append(dict(edge, manifest_entry_index=index, artifact_ref=ref))
+    binding["input_edges"] = input_edges
     if science_contract:
         binding["science_contract"] = science_contract
     if subscription:
@@ -1597,7 +1634,7 @@ def _run_node(conn, node, service, window):
     _module_grant(conn, node, spec)
     from . import v621_policy
     fixed_conditions = v621_policy.enabled(conn, node["run_id"])
-    graph_inputs = {}
+    graph_inputs = []
     if fixed_conditions:
         refs = _dependencies(conn, node, spec, check_all=True, graph_inputs=graph_inputs)
     evidence = None
@@ -1620,10 +1657,13 @@ def _run_node(conn, node, service, window):
         declaration = consumption_gate.registered_manifest(conn, spec["capability"])
         stored = json.loads(attempt["request_json"])
         entries = storage.artifact_service(conn).read_input_manifest(stored["input_manifest_ref"])["entries"]
+        saved_edges = stored["binding"].get("input_edges")
+        edges = ({edge["role"]: edge for edge in saved_edges} if saved_edges is not None else
+                 _bind_edges({entry["role"]: entry["artifact_ref"] for entry in entries}, graph_inputs, {}))
         for entry in entries:
             consumption_gate.check_artifact_consumable(
                 conn, node["run_id"], entry["artifact_ref"], consumer_capability=spec["capability"],
-                **graph_inputs.get(entry["artifact_ref"], {"consumption_path": "direct_artifact_ref"}),
+                **_edge_use(edges.get(entry["role"], {})),
                 output_name=entry["role"], manifest_doc=declaration,
                 member_id=(spec.get("parameters") or {}).get("parent_member_id"))
     else:
@@ -1698,7 +1738,8 @@ def _run_node(conn, node, service, window):
             source_node=dict(source),
             consumer_capability=spec["capability"],
             input_refs=refs,
-            bound_entries=storage.artifact_service(conn).read_input_manifest(request["input_manifest_ref"])["entries"],
+            bound_entries=(request["binding"].get("input_edges")
+                           or storage.artifact_service(conn).read_input_manifest(request["input_manifest_ref"])["entries"]),
             manifest_doc=method["manifest"],
             member_id=(spec.get("parameters") or {}).get("parent_member_id"),
         )

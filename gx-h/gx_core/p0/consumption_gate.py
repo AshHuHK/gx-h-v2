@@ -959,53 +959,37 @@ def _check_sliced_parent_ref(conn: sqlite3.Connection, run_id: str, art_row: sql
     return None
 
 
-def _coordinate_identity(assets, artifact):
-    """Bind coordinate findings to atoms independently of file comments and annotation blocks."""
-    from gx_struct_math import parse_structure_text
-    data = assets.read_bytes(artifact["artifact_ref"], expected_sha256=artifact["sha256"])
-    parsed = parse_structure_text(data.decode("utf-8"), source_path=artifact["rel_path"], strip_origin_sidechains=False)
-    return frozenset(
-        (chain.chain_id, residue.auth_seq_id, residue.ins_code, residue.comp_id, atom.atom_name,
-         atom.element, atom.coord)
-        for chain in parsed.chains.values() for residue in chain.residues for atom in residue.atoms.values()
-    )
+def _bound_coordinate_rows(conn, assets, item, lookup, *, refutations_only):
+    """Recover receipts for the same measured instance through bound transfers."""
+    from .v62_outputs import _coordinate_handoff, _coordinate_scope, _is_coordinate_item, _same_coordinate_instance
 
+    def edges(handoff):
+        return [parent for _, parent in handoff[2] if _is_coordinate_item(parent)]
 
-def _coordinate_parent_refutations(conn, artifact, run_id, purpose, through_event, criteria_sha256):
-    from ..artifacts import ArtifactService
-    if not _has_table(conn, "p0_derived_transforms"):
-        return []
-    # Follow the host's registered transform inputs. The child's own positive
-    # receipt and the rendering of the new file cannot replace parent measurements.
-    parents = conn.execute("""
-        WITH RECURSIVE lineage(ref, sha) AS (
-            SELECT ?, ?
-            UNION
-            SELECT p.key, p.value
-            FROM lineage JOIN p0_derived_transforms d ON d.artifact_ref=lineage.ref AND d.artifact_sha256=lineage.sha
-            JOIN json_each(d.parent_sha256s_json) p
-            WHERE d.run_id=?
-        )
-        SELECT a.artifact_ref,a.sha256,a.rel_path FROM lineage
-        JOIN artifacts a ON a.artifact_ref=lineage.ref AND a.sha256=lineage.sha
-        WHERE a.run_id=? AND a.artifact_ref<>? AND a.published=1
-    """, (artifact["artifact_ref"], artifact["sha256"], run_id, run_id, artifact["artifact_ref"]))
-    assets = ArtifactService(conn)
-    child_atoms = None
-    inherited = []
-    for parent in parents:
-        if not str(parent["rel_path"]).lower().endswith((".pdb", ".cif", ".mmcif")):
+    handoff = _coordinate_handoff(conn, assets, item)
+    parents = edges(handoff)
+    if not parents:
+        return False, []
+    child_scope = _coordinate_scope(conn, assets, item, handoff)
+    pending = [(parent, refutations_only or len(parents) != 1) for parent in parents]
+    inherited, seen = {}, set()
+    while pending:
+        parent, adverse_only = pending.pop()
+        ref = parent["artifact_ref"]
+        if (ref, adverse_only) in seen or ref == item["artifact_ref"]:
             continue
-        records = _query_eligibility_rows(conn, run_id, artifact_ref=parent["artifact_ref"],
-                                          structure_sha256=parent["sha256"], purpose=purpose,
-                                          through_event=through_event, criteria_sha256=criteria_sha256)
-        refutations = [r for r in records if r["eligibility_status"] in REFUTATION_STATUSES]
-        if refutations:
-            if child_atoms is None:
-                child_atoms = _coordinate_identity(assets, artifact)
-            if child_atoms and child_atoms == _coordinate_identity(assets, parent):
-                inherited.extend(refutations)
-    return inherited
+        seen.add((ref, adverse_only))
+        handoff = _coordinate_handoff(conn, assets, parent)
+        records = lookup(ref)
+        if records and _same_coordinate_instance(assets, item, parent, child_scope,
+                                                 _coordinate_scope(conn, assets, parent, handoff)):
+            for row in records:
+                if not adverse_only or row["eligibility_status"] in REFUTATION_STATUSES:
+                    inherited[(ref, row["member_id"], row.get("receipt_artifact_ref"))] = row
+        if not records or parent["kind"] == "derived_transform":
+            earlier = edges(handoff)
+            pending.extend((edge, adverse_only or bool(records) or len(earlier) != 1) for edge in earlier)
+    return True, list(inherited.values())
 
 
 def check_artifact_consumable(
@@ -1070,29 +1054,25 @@ def check_artifact_consumable(
         slice_parent = json.loads(art["provenance_json"]).get("parent_cohort_artifact_ref")
         _require_current_slice(conn, run_id, artifact_ref, through_event, prepare=through_event is None and not conn.in_transaction)
 
-    rows = _query_eligibility_rows(
-        conn,
-        run_id,
-        artifact_ref=artifact_ref,
-        structure_sha256=None if is_cohort else art["sha256"],
-        job_id=art["job_id"] if is_cohort else None,
-        purpose=purpose,
-        member_id=member_id,
-        through_event=through_event,
-        criteria_sha256=criteria_sha256,
-    )
-    if not rows and not is_cohort and art["sha256"]:
-        rows = _query_eligibility_rows(
-            conn,
-            run_id,
-            structure_sha256=art["sha256"],
-            purpose=purpose,
-            member_id=member_id,
-            through_event=through_event,
-            criteria_sha256=criteria_sha256,
-        )
-    if art_kind == "derived_transform" and is_struct_file:
-        rows.extend(_coordinate_parent_refutations(conn, art, run_id, purpose, through_event, criteria_sha256))
+    # A cohort can itself be the data under analysis. Its passing subset is a
+    # distinct input selected by a structural port or an explicit member selection.
+    if is_cohort and not is_governed_port and not member_id:
+        return {"eligible": True, "purpose": purpose, "checked": False}
+
+    def lookup(ref, *, sha=None, job=None):
+        return _query_eligibility_rows(conn, run_id, artifact_ref=ref, structure_sha256=sha, job_id=job,
+                                       purpose=purpose, member_id=member_id, through_event=through_event,
+                                       criteria_sha256=criteria_sha256)
+
+    rows = lookup(artifact_ref, job=art["job_id"] if is_cohort else None)
+    bound = False
+    if is_struct_file and (art_kind == "derived_transform" or (not rows and art["job_id"])):
+        from ..artifacts import ArtifactService
+        assets = ArtifactService(conn)
+        bound, inherited = _bound_coordinate_rows(conn, assets, assets.describe(artifact_ref), lookup, refutations_only=bool(rows))
+        rows.extend(inherited)
+    if not rows and not bound and not is_cohort and art["sha256"]:
+        rows = lookup(artifact_ref, sha=art["sha256"])
     if not rows and is_cohort:
         parent_ref = _check_sliced_parent_ref(conn, run_id, art)
         if parent_ref:
@@ -1776,16 +1756,17 @@ def check_cache_reuse_consumable(
     purpose = downstream_purpose_for_capability(consumer_capability, manifest_doc=manifest_doc)
     if not _has_table(conn, "p0_consumption_eligibility"):
         return {"eligible": True, "checked": False}
-    inputs = ((e["role"], e["artifact_ref"]) for e in bound_entries) if bound_entries else (
-        (None, ref) for ref in input_refs)
-    for role, ref in inputs:
+    inputs = bound_entries or [{"role": None, "artifact_ref": ref} for ref in input_refs]
+    for edge in inputs:
+        role, ref = edge["role"], edge["artifact_ref"]
         if isinstance(ref, str) and ref.startswith("gxa_"):
             check_artifact_consumable(
                 conn,
                 run_id,
                 ref,
                 consumer_capability=consumer_capability,
-                consumption_path="job_cache_reuse",
+                consumption_path=edge.get("consumption_path", "job_cache_reuse"),
+                upstream_node_id=edge.get("upstream_node_id"),
                 member_id=member_id,
                 output_name=role,
                 manifest_doc=manifest_doc,

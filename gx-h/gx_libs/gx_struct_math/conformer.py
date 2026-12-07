@@ -49,8 +49,15 @@ def _model_facts(model, chains):
     return atoms, bonds
 
 
-def coordinate_facts(data, *, model_id=None, chains=()):
+def coordinate_facts(data, *, model_id=None, chains=(), inherited_selection=False):
     """Compare one bound model, a deposited representative, or the unresolved ensemble."""
-    model = parse_structure_text(data.decode("utf-8"), model_id=model_id)
-    models = model.models if model.models and not model.representative_model_id else {model.model_id: model}
-    return {number: _model_facts(member, chains) for number, member in models.items()}
+    model = parse_structure_text(data.decode("utf-8"))
+    if model_id is not None:
+        # Exporters may renumber the sole forwarded model. Its selected atoms
+        # and bonds must still agree; an explicit missing model never falls back.
+        if not inherited_selection or model.models:
+            model = model.select_model(model_id)
+        return _model_facts(model, chains)
+    if model.models and not model.representative_model_id:
+        return {number: _model_facts(member, chains) for number, member in model.models.items()}
+    return _model_facts(model, chains)

@@ -679,10 +679,14 @@ class TestCommit1AHistoricalDatasets(unittest.TestCase):
                 self.assertEqual(ev["frozen_criteria"]["min_hotspot_hits"], 2)
                 rec_by_job = {r["job_id"]: r for r in ev["evaluation_records"]}
 
-                # 11.5498 A -> eval_role=reference_creation (carrier sequence, excluded from candidate_eval!)
+                # The standalone review has no bound parent candidate or sealed purpose.
                 r_ref = rec_by_job["gxj_01m8vw55tv0ke0mx40"]
-                self.assertEqual(r_ref["eval_role"], "reference_creation")
-                self.assertEqual(r_ref["origin_kind"], "carrier_sequence")
+                self.assertEqual(r_ref["eval_role"], "UNKNOWN")
+                self.assertEqual(r_ref["role_assessment"], "EVALUATION_ROLE_UNPROVEN")
+                self.assertFalse(r_ref["affects_promotion"])
+                raw_pose = next(m for m in r_ref["metrics"] if m["metric_id"] == "complex_binder_pose_rmsd_angstrom")
+                self.assertAlmostEqual(raw_pose["value"], 11.549814, places=5)
+                self.assertIsNone(raw_pose["threshold"])
 
                 # 2.0965 A -> eval_role=candidate_eval, UNMET
                 r_af2 = rec_by_job["gxj_01m8vx5b6yfg2c2f6r"]
@@ -705,8 +709,16 @@ class TestCommit1AHistoricalDatasets(unittest.TestCase):
                     ["colabdesign-macrocycle-design@1", "rosetta-macrocycle-bridge@1", "af2-macrocycle-cofold-eval@1"],
                 )
                 mol_ffdd = next(m for m in ev["molecule_adjudications"] if m["candidate"] == "FFDDWRDVAD")
-                self.assertEqual(mol_ffdd["orthogonality"]["generator_families"], ["alphafold2"])
-                self.assertTrue(mol_ffdd["orthogonality"]["circular_validation_risk"])
+                # The portable archive retains lineage but lacks publication events.
+                shared = sm.generator_families_in_lineage(r_clash["lineage_chain"])
+                self.assertIn("alphafold2", shared)
+                if ro_conn.execute("SELECT 1 FROM events WHERE run_id=? LIMIT 1", (rid,)).fetchone():
+                    self.assertEqual(mol_ffdd["orthogonality"]["generator_families"], ["alphafold2"])
+                    self.assertTrue(mol_ffdd["orthogonality"]["circular_validation_risk"])
+                else:
+                    self.assertIn("ORIGIN_UNPROVEN", r_clash["adjudication_exclusion"])
+                    self.assertEqual(mol_ffdd["molecule_verdict"], "UNASSESSED")
+                    self.assertEqual(mol_ffdd["candidate_eval_count"], 0)
                 self.assertFalse(mol_ffdd["orthogonality"]["is_orthogonal"])
             finally:
                 ro_conn.close()

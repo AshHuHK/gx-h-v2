@@ -92,6 +92,10 @@ class AtomRecord:
         return self.atom_name in BACKBONE_ATOMS
 
 
+def _alt_order(alt):
+    return (bool(alt), alt != "A", alt)
+
+
 @dataclass
 class ResidueRecord:
     index: int  # 0-based order within chain
@@ -106,11 +110,26 @@ class ResidueRecord:
     occupancy_zero_backbone_atoms: int = 0
     has_oxt: bool = False
     sites: dict[tuple[str, str], AtomRecord] = field(default_factory=dict)
+    alternatives: dict[tuple[str, str], tuple[AtomRecord, ...]] = field(default_factory=dict)
+
+    def applicable_placements(self, name: str, alt: str) -> tuple[AtomRecord, ...]:
+        """Every deposited placement of this specific atom instance; blank sites are shared."""
+        selected = alt
+        if not selected:
+            selected = min((code for atom, code in (*self.sites, *self.alternatives) if atom == name), key=_alt_order, default="")
+        if (name, selected) not in self.alternatives and (name, selected) not in self.sites:
+            selected = ""
+        if variants := self.alternatives.get((name, selected)):
+            return variants
+        atom = self.applicable_site(name, alt)
+        return (atom,) if atom else ()
 
     def applicable_site(self, name: str, alt: str) -> AtomRecord | None:
         """A common (blank altloc) atom belongs to each explicitly selected conformation."""
         if not alt:
             return self.atoms.get(name)
+        if (name, alt) in self.alternatives:
+            return None
         return self.sites.get((name, alt)) or self.sites.get((name, ""))
 
     @property
@@ -247,7 +266,8 @@ class StructConnRecord:
                 if (field("has_pdb_ins_code") or label is None) and field("pdb_ins_code") != res.ins_code:
                     continue
                 if auth_atom or auth_comp:
-                    atoms = {a.atom_name for a in res.sites.values() if (not alt or a.alt_id in ("", alt))
+                    placements = (*res.sites.values(), *(a for group in res.alternatives.values() for a in group))
+                    atoms = {a.atom_name for a in placements if (not alt or a.alt_id in ("", alt))
                              and label_atom in ("", a.atom_name)
                              and auth_atom in ("", (a.auth_atom_id or a.atom_name).upper())
                              and auth_comp in ("", a.auth_comp_id or res.comp_id)}
@@ -467,23 +487,19 @@ def _finalize_chains(
         for rkey in ordered_keys:
             auth_seq, ins_code, label_seq, comp_id = rkey
             alist = res_atoms_raw[(cid, rkey)]
-            # Pick primary altloc per atom name deterministically regardless of atom row order
-            chosen_by_name: dict[str, AtomRecord] = {}
+            deposits = defaultdict(list)
             for atom in alist:
-                alt = atom.alt_id
-                if atom.atom_name not in chosen_by_name:
-                    chosen_by_name[atom.atom_name] = atom
+                deposits[(atom.atom_name, atom.alt_id)].append(atom)
+            sites, alternatives, chosen_by_name = {}, {}, {}
+            # Select altloc by address. Repeated placements at the same address
+            # have no privileged row, so they cannot supply a scalar coordinate.
+            for key, group in sorted(deposits.items(), key=lambda pair: (pair[0][0], _alt_order(pair[0][1]))):
+                positions = {a.coord if a.located else None for a in group}
+                if len(positions) > 1:
+                    alternatives[key] = tuple(group)
                 else:
-                    prev = chosen_by_name[atom.atom_name]
-                    # Prefer empty/'.'/'?' over 'A' over lexicographically earlier altloc
-                    def _alt_rank(val: str) -> tuple[int, str]:
-                        if val in ("", ".", "?"):
-                            return (0, "")
-                        if val == "A":
-                            return (1, "A")
-                        return (2, val)
-                    if _alt_rank(alt) < _alt_rank(prev.alt_id):
-                        chosen_by_name[atom.atom_name] = atom
+                    sites[key] = min(group, key=lambda a: a.serial)
+                chosen_by_name.setdefault(key[0], sites.get(key))
 
             res = ResidueRecord(
                 index=len(residues),
@@ -493,13 +509,13 @@ def _finalize_chains(
                 auth_seq_id=auth_seq,
                 label_seq_id=label_seq,
                 ins_code=ins_code,
-                sites={(a.atom_name, a.alt_id): a for a in alist},
+                sites=sites, alternatives=alternatives,
             )
 
             res_valid_sc = 0
             res_present_sc = 0
             for aname, atom in chosen_by_name.items():
-                if not atom.located:
+                if atom is None or not atom.located:
                     continue
                 if aname == "OXT":
                     res.has_oxt = True

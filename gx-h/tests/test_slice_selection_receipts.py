@@ -5,31 +5,12 @@ from unittest.mock import patch
 from gx_core.artifacts import ArtifactService
 from gx_core.domain import ids
 from gx_core.persistence import store
-from gx_core.p0 import consumption_gate as gate, sci_verification, v6_jobs, v62_sources
-from tests.test_hotfix_1c1 import _settle_raw_job
+from gx_core.p0 import consumption_gate as gate, v62_sources
+from tests.selected_cohort_fixture import SelectedCohortRun, settle_selection
 from tests.test_publication_custody import ProductionStudy
 
 
 class SelectedSliceReceipts(ProductionStudy):
-    def settlement(self, *, same_bytes=False):
-        first, second = self.candidates
-        if same_bytes:
-            second = dict(second, structure_sha256=self.member_sha)
-        self.cohort_file.write_text(json.dumps({"candidates": [first, second]}))
-        structure = self.directory / "candidate.txt"
-        structure.write_bytes(self.assets.read_bytes(self.parent))
-        rows = [dict(first, eligibility_status="ELIGIBLE", output_name="S1.txt",
-                     verified_dimensions=[gate.PURPOSE_RAW_COVALENT]),
-                dict(second, eligibility_status="INELIGIBLE_REJECTED", output_name="S2.txt")]
-        files = {"S1.txt": (structure, "text", "text/plain"), "S2.txt": (structure, "text", "text/plain"),
-                 "candidate-cohort.json": (self.cohort_file, "gx_candidate_cohort", "application/json")}
-        receipt = {"overall_scientific_verdict": "VERIFIED", "consumption_eligibility": rows}
-        with patch.object(sci_verification, "should_run_scientific_verification", return_value=True), \
-             patch.object(sci_verification, "verify_staged_job_outputs", return_value=receipt):
-            _, refs, _ = _settle_raw_job(self.conn, self.assets, run_id=self.rid, tag="selection",
-                capability_id="slice-inventory", capability_version="1", outputs_files=files)
-        return refs
-
     def bind(self, parent, purpose):
         answer = gate.check_artifact_consumable(self.conn, self.rid, parent, consumer_capability="inspect@1",
             consumption_path="named_port", explicit_purpose=purpose)
@@ -42,17 +23,19 @@ class SelectedSliceReceipts(ProductionStudy):
         self.conn.execute("UPDATE sources SET status='RETRACTED' WHERE source_id=?", (sid,))
 
     def test_equal_bytes_on_rejected_sibling_preserve_the_selected_candidate(self):
-        refs = self.settlement(same_bytes=True)
-        args = self.conn, {"run_id": self.rid}, {"capability": "inspect@1", "depends_on": [],
-                                                "inputs": [refs["candidate-cohort.json"]]}
-        ref, = v6_jobs._dependencies(*args)
-        self.assertEqual(self.assets.read_json(ref)["candidates"], self.candidates[:1])
-        self.retract(refs["S2.txt"])
-        self.assertEqual(self.assess(ref).reason_code, "VERIFIED_ORIGIN")
-        self.assertEqual(v6_jobs._dependencies(*args), [ref])
+        study = SelectedCohortRun(self)
+        refs = settle_selection(self, same_bytes=True, study=study)
+        parent = refs["candidate-cohort.json"]
+        ref, job = study.dispatch(parent, "first")
+        self.assertEqual(study.assets.read_json(ref)["candidates"], self.candidates[:1])
+        study.withdraw(refs["S2.txt"])
+        self.assertEqual(study.assessment(ref).reason_code, "VERIFIED_ORIGIN")
+        self.assertEqual(study.dispatch(parent, "second"), (ref, job))
+        study.withdraw(refs["S1.txt"])
+        self.assertEqual(study.assessment(ref).reason_code, "SOURCE_RETRACTED")
 
     def test_native_and_projected_purposes_reuse_the_same_bound_receipt(self):
-        refs = self.settlement()
+        refs = settle_selection(self)
         parent = refs["candidate-cohort.json"]
         self.assert_original_receipt_controls_reuse(refs, [self.bind(parent, purpose)
             for purpose in (gate.PURPOSE_GENERAL, gate.PURPOSE_RAW_COVALENT)])
@@ -70,7 +53,7 @@ class SelectedSliceReceipts(ProductionStudy):
                 self.assertEqual(blocked.exception.details["reason"], "SOURCE_RETRACTED")
 
     def test_only_the_receipt_selected_after_reassessment_supplies_member_lineage(self):
-        refs = self.settlement()
+        refs = settle_selection(self)
         parent = refs["candidate-cohort.json"]
         row = dict(self.candidates[0], eligibility_status="ELIGIBLE", output_name="S2.txt")
         receipt = {"consumption_eligibility": [row]}
@@ -88,7 +71,7 @@ class SelectedSliceReceipts(ProductionStudy):
         self.assertEqual(self.assess(ref).reason_code, "SOURCE_RETRACTED")
 
     def test_old_projected_slice_with_an_empty_origin_recovers_original_receipt(self):
-        refs = self.settlement()
+        refs = settle_selection(self)
         parent = refs["candidate-cohort.json"]
         generic = self.bind(parent, gate.PURPOSE_GENERAL)
         publish = ArtifactService.register_materialized

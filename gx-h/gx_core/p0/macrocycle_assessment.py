@@ -236,6 +236,8 @@ def apply_to_ledger(claims, records, rows):
                 "metric_id", "status", "value", "threshold", "assessment_revision", "conformer_structure_sha256")}))
         participant = any(r.get("eval_role") == "candidate_eval" for r in matches)
         display = f"{claim['value']:g} {claim['unit']}" if claim["value"] is not None else "UNASSESSED"
+        if variants := claim.get("bond_length_candidates_angstrom"):
+            display = " / ".join("?" if d is None else f"{d:g}" for d in variants) + " " + claim["unit"]
         if reasons := claim.get("topology_refutations"):
             display += " (" + ", ".join(reasons) + ")"
         rows.append(dict(claim, raw_display=display, canonical_entity_key=next((r["canonical_entity_key"] for r in matches), None),

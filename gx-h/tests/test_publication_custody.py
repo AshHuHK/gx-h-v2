@@ -12,8 +12,9 @@ from hypothesis.stateful import RuleBasedStateMachine, invariant, precondition, 
 
 from gx_core.artifacts import ArtifactService
 from gx_core.domain import ids
-from gx_core.p0 import consumption_gate as gate, conversation, conversation_delivery, intent, v6_goal, v6_jobs, v62_outputs, v62_sources, v621_policy
+from gx_core.p0 import consumption_gate as gate, conversation, conversation_delivery, intent, v6_goal, v62_outputs, v62_sources, v621_policy
 from gx_core.persistence import store
+from tests.selected_cohort_fixture import SelectedCohortRun, settle_selection
 from tests.evidence_reference_model import EvidenceHistory
 from tests.test_wave2_brain_autonomy import _open_wave25_study
 
@@ -173,8 +174,9 @@ class PublicationCustody(ProductionStudy):
             self.slice(as_dict=True)
 
     def test_real_dependency_bind_reopens_plan_on_another_writer_and_retries_rollback(self):
-        self.record_members(self.cohort, gate.PURPOSE_GENERAL)
-        database = self.conn.execute("PRAGMA database_list").fetchone()[2]
+        study = SelectedCohortRun(self)
+        parent = settle_selection(self, study=study)["candidate-cohort.json"]
+        database = study.conn.execute("PRAGMA database_list").fetchone()[2]
         materialize = gate.materialize_filtered_cohort_if_needed
         first_bind = []
 
@@ -200,12 +202,11 @@ class PublicationCustody(ProductionStudy):
                     return committed
 
         with patch.object(gate, "materialize_filtered_cohort_if_needed", side_effect=adopt):
-            bound, = v6_jobs._dependencies(self.conn, {"run_id": self.rid}, {
-                "capability": "inspect@1", "depends_on": [], "inputs": [self.cohort]})
+            bound, job = study.dispatch(parent, "first")
         self.assertNotEqual(bound, first_bind[0])
-        self.assertEqual(self.assess(bound).provenance_basis["lineage"][0]["parents"], [self.cohort])
-        self.assertEqual(self.slice(), bound)
-        self.assertFalse(list(self.assets.staging_root().rglob("prepared-*")))
+        self.assertEqual(study.assessment(bound).provenance_basis["lineage"][0]["parents"], [parent])
+        self.assertEqual(study.dispatch(parent, "second"), (bound, job))
+        self.assertFalse(list(study.assets.staging_root().rglob("prepared-*")))
 
     def test_equal_bytes_different_parent_and_withdrawn_member(self):
         layer = self.slice(writer=False, link_member=True)

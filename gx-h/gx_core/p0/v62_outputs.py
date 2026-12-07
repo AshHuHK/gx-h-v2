@@ -115,9 +115,10 @@ def _cohort_subjects(cohort, output, chemistry, *, structures=None):
 
 def _scope_matches(selector, instance, chemistry):
     from adapters.scientific.method_contracts import entity_key
+    from .scientific_units import same_value
     for key, value in selector.items():
         actual = instance.get(key)
-        if value == actual:
+        if key in instance and same_value(value, actual):
             continue
         if key != "candidate" or not isinstance(value, str) or not isinstance(actual, str):
             return False
@@ -560,10 +561,11 @@ def assess_required_claims(admission, outputs, *, worker_state=None, scientific_
                 document = read(actual_name, reader, media_type, read_bytes)
                 if spec and "pointer" not in rule:
                     endpoint = v621_metrics.calculate(spec, document)
+                    observed_scope = {k: _fact(document, path) for k, path in spec.get("scope", {}).items()}
                 else:
                     endpoint = _fact(document, pointer)
                     endpoint = endpoint if isinstance(endpoint, dict) else {"value": endpoint}
-                observed_scope = endpoint.get("scope", document.get("scope", {}) if isinstance(document, dict) else {})
+                    observed_scope = endpoint.get("scope", document.get("scope", {}) if isinstance(document, dict) else {})
                 if not isinstance(observed_scope, dict):
                     continue
                 pinned_subjects = binding.get("subjects", ())
@@ -579,15 +581,21 @@ def assess_required_claims(admission, outputs, *, worker_state=None, scientific_
                 bound_scope = scope or ({k: v for k, v in observed_scope.items() if k in SUBJECT_FIELDS}
                                         if binding["scope_type"] == "conformer" else scope)
                 value = endpoint.get("value")
+                observed_value = Decimal(endpoint["raw_value"]) if "raw_value" in endpoint and spec else value
                 if isinstance(value, Decimal):
                     value = scientific_units.worker_scalar(value)
-                unit = endpoint.get("unit", rule.get("source_unit", spec.get("unit")))
-                kind = endpoint.get("quantity_kind", spec.get("quantity_kind"))
+                # A named metric can project an explicit, differently located field.
+                # Only transport metadata that the declaration binds to this endpoint.
+                same_endpoint = not rule.get("pointer") or pointer in (spec.get("pointer"), spec.get("result_pointer"))
+                endpoint_spec = spec if same_endpoint else {}
+                unit = endpoint.get("unit", rule.get("source_unit", endpoint_spec.get("unit")))
+                kind = endpoint.get("quantity_kind") or endpoint_spec.get("quantity_kind")
                 matches.append(dict(value=value, unit=unit, quantity_kind=kind, output_name=actual_name,
                     scope=bound_scope,
                     raw_display=f"{value} {unit}" if value is not None and unit else None,
                     source_artifact_ref=output.get("artifact_ref"), source_pointer=pointer, source_sha256=output["sha256"],
-                    status=scientific_units.assess_reading(value, rule, unit=unit, quantity_kind=kind)))
+                    status=scientific_units.assess_reading(observed_value, rule, unit=unit, quantity_kind=kind),
+                    **({"missing_reasons": ["QUANTITY_KIND_UNKNOWN"]} if rule.get("quantity_kind") and not kind else {})))
             except (GxError, KeyError, IndexError, TypeError, ValueError, ArithmeticError, OSError):
                 continue
         if len(matches) == 1:

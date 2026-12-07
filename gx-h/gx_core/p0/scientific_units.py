@@ -26,6 +26,21 @@ def numeric_value(value):
         return None
 
 
+def same_value(left, right):
+    """Compare typed JSON identities across SQLite and Decimal-preserving readers."""
+    numeric = (int, float, Decimal)
+    if type(left) in numeric and type(right) in numeric:
+        number = numeric_value(left)
+        return number is not None and number == numeric_value(right)
+    if type(left) is not type(right):
+        return False
+    if isinstance(left, list):
+        return len(left) == len(right) and all(same_value(a, b) for a, b in zip(left, right))
+    if isinstance(left, dict):
+        return left.keys() == right.keys() and all(same_value(left[k], right[k]) for k in left)
+    return left == right
+
+
 @lru_cache(maxsize=256)
 def _unit(symbol, kind=None):
     if not symbol:
@@ -78,11 +93,11 @@ def assess_reading(value, rule, *, unit=None, quantity_kind=None):
     if value is None or expected is None:
         return "UNASSESSED"
     threshold_kind = rule.get("quantity_kind")
-    if quantity_kind and threshold_kind and quantity_kind != threshold_kind:
+    if threshold_kind and quantity_kind != threshold_kind:
         return "UNASSESSED"
     threshold_unit = rule.get("unit")
     if unit is not None or threshold_unit is not None:
-        actual = convert_value(value, unit, threshold_unit, quantity_kind=quantity_kind or threshold_kind)
+        actual = convert_value(value, unit, threshold_unit, quantity_kind=quantity_kind)
         if actual is None:
             return "UNASSESSED"
     elif type(value) in (str, bool):
@@ -97,10 +112,10 @@ def assess_reading(value, rule, *, unit=None, quantity_kind=None):
     def compare(limit, operator):
         # Observed binary floats can straddle an inclusive physical boundary by one ULP.
         # Counts and exact decimal/string observations keep exact comparisons.
-        if type(value) is float and operator in ("<=", ">=", "==") and actual != limit and isfinite(float(actual)):
-            if abs(actual - limit) <= Decimal.from_float(ulp(float(actual))):
-                return True
-        return {"<=": le, ">=": ge, "<": lt, ">": gt, "==": eq, "!=": ne}[operator](actual, limit)
+        order = actual.compare(limit)
+        if type(value) is float and isfinite(float(actual)) and abs(actual - limit) <= Decimal.from_float(ulp(float(actual))):
+            order = 0
+        return {"<=": le, ">=": ge, "<": lt, ">": gt, "==": eq, "!=": ne}[operator](order, 0)
 
     if op == "in":
         if not isinstance(expected, (list, tuple)) or len(expected) != 2:

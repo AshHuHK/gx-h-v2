@@ -122,13 +122,14 @@ def definition_errors(specs):
                 type(spec.get("places")) is not int or not 0 <= spec["places"] <= 12):
             errors.append(f"{name}: unsupported formula, reader, unit or display precision")
             continue
-        fields = {"op", "reader", "unit", "places", "scope", "bounds", "source_unit", "scale", "result_pointer", *operands}
+        fields = {"op", "reader", "unit", "quantity_kind", "places", "scope", "bounds", "source_unit", "scale", "result_pointer", *operands}
         scope = spec.get("scope", {})
         result_pointer = spec.get("result_pointer")
         if "result_pointer" in spec and (not isinstance(result_pointer, str) or not result_pointer.startswith("/")):
             errors.append(f"{name}: invalid result field selector")
             continue
         if (spec.keys() - fields or not isinstance(scope, dict) or
+                ("quantity_kind" in spec and (not isinstance(spec["quantity_kind"], str) or not spec["quantity_kind"].strip())) or
                 any(not isinstance(k, str) or not NAME.fullmatch(k) for k in scope) or
                 any(not isinstance(p, str) or not p.startswith("/") for p in
                     [*(spec.get(k) for k in operands), *scope.values()])):
@@ -226,12 +227,14 @@ def calculate(spec, document):
         return dict(op=spec["op"], reader=spec["reader"], unit=spec["unit"], places=spec["places"],
                     selectors={k: spec[k] for k in operands}, scope=scope, value=_json_number(raw),
                     raw_value=str(raw), display=display,
+                    **({"quantity_kind": spec["quantity_kind"]} if spec.get("quantity_kind") else {}),
                     **{k: _json_number(v) for k, v in values.items() if k != "pointer"})
 
 
 def from_output(conn, rid, ref, *, evidence_summary=None):
     """Called only after the owning scope has admitted this ref for reading."""
     from . import v62_outputs
+    from .scientific_units import same_value
     assets = ArtifactService(conn)
     meta = assets.describe(ref)
     if meta["run_id"] != rid:
@@ -294,7 +297,8 @@ def from_output(conn, rid, ref, *, evidence_summary=None):
             if reason := unassessed.get(spec.get("pointer")):
                 raise ValueError(reason)
             fields = calculate(spec, readers[reader])
-            if any(k in adm["parameters"] and adm["parameters"][k] != v for k, v in fields["scope"].items()):
+            if any(k in adm["parameters"] and not same_value(adm["parameters"][k], _fact(readers[reader], pointer))
+                   for k, pointer in spec.get("scope", {}).items()):
                 raise ValueError("output scope differs from admitted method parameters")
             if "input_sha256" in fields["scope"] and fields["scope"]["input_sha256"] not in {
                     p["sha256"] for p in proof["inputs"]}:

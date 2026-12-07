@@ -818,14 +818,14 @@ def condition_slice(conn, branch_id, versions, entries, parameters, projections,
 
 
 def _reading_scope(condition, reading, *, required_unit, implicit_unit, missing):
-    from .scientific_units import canonical_quantity, convert_value, numeric_value
+    from .scientific_units import canonical_quantity, convert_value, numeric_value, same_value
     if reading is None:
         return missing, None
     observed, unit = ((reading.get("value"), reading.get("unit"))
                       if isinstance(reading, Mapping) else (reading, implicit_unit))
     expected = condition["required_value"]
     if not required_unit and not unit and numeric_value(expected) is None:
-        return ("MATCH" if expected == observed else "MISMATCH"), None
+        return ("MATCH" if same_value(expected, observed) else "MISMATCH"), None
     kind = condition.get("quantity_kind")
     required = canonical_quantity(expected, required_unit, kind)
     actual = canonical_quantity(observed, unit, reading.get("quantity_kind") if isinstance(reading, Mapping) else None)
@@ -878,8 +878,10 @@ def collect_condition_facts(subscription, prepared_outputs):
     arbitrary input that happens to contain these keys cannot attest either fact.
     """
     from ..artifacts.tabular import parsed_content_type
-    from .scientific_units import json_decimal
+    from adapters.scientific.condition_fields import intrinsic_scale
+    from .scientific_units import canonical_quantity, json_decimal, same_value
     actual, observed, evidence = {}, {}, []
+    identities, conflicts = {}, set()
     if not subscription["conditions"]:
         return {}, []
     for output, prepared, _ in prepared_outputs:
@@ -907,13 +909,26 @@ def collect_condition_facts(subscription, prepared_outputs):
         values = {k: v for k, v in values.items() if k in subscription["conditions"]}
         if values:
             for key, value in values.items():
-                if key in destination and destination[key] != value:
-                    destination[key] = None  # Different readings retain their individual scopes below.
-                else:
+                intrinsic = intrinsic_scale(key, subscription["conditions"][key])
+                implicit_unit = (subscription.get("subscribed", {}).get(key, {}).get("parameter_unit") or intrinsic
+                                 if nature == "model_prediction" else intrinsic)
+                field = value if isinstance(value, Mapping) else {"value": value, "unit": implicit_unit}
+                identity = canonical_quantity(field.get("value"), field.get("unit"), field.get("quantity_kind"))
+                identity = identity if identity is not None else value
+                slot = (nature, key)
+                if slot in identities and not same_value(identities[slot], identity):
+                    conflicts.add(slot)
+                    destination[key] = None
+                elif slot not in identities:
+                    identities[slot] = identity
                     destination[key] = value
             evidence.append({"output": output["output_name"], "sha256": output["sha256"],
                              "nature": nature, "values": values})
-    return condition_readings(subscription, model_inputs=actual, observations=observed), evidence
+    readings = condition_readings(subscription, model_inputs=actual, observations=observed)
+    for nature, key in conflicts:
+        prefix = "model" if nature == "model_prediction" else "observation"
+        readings[key][prefix + "_reason"] = "CONFLICTING_READINGS"
+    return readings, evidence
 
 
 def _same_requirement(earlier, later):
@@ -922,7 +937,8 @@ def _same_requirement(earlier, later):
     if earlier.get("quantity_kind") != later.get("quantity_kind"):
         return False
     fields = ("required_value", "unit")
-    if all(earlier.get(k) == later.get(k) for k in fields):
+    from .scientific_units import same_value
+    if all(same_value(earlier.get(k), later.get(k)) for k in fields):
         return True
     status, _ = _reading_scope(earlier, {"value": later["required_value"], "unit": later.get("unit"),
                                          "quantity_kind": later.get("quantity_kind")},

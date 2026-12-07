@@ -150,6 +150,41 @@ class ResidueRecord:
             return "L"
         return None
 
+    def heavy_placements(self, domains, *, altloc=""):
+        """Yield each deposited heavy atom and the local choices under which it exists."""
+        addresses = self.sites.keys() | self.alternatives.keys()
+        if not addresses:
+            for atom in self.heavy_atoms(altloc=altloc):
+                yield atom, frozenset()
+            return
+        variants = sorted({alt for _, alt in addresses if alt})
+        variant_key = (self.auth_asym_id, self.index, "alt")
+        if len(variants) > 1 and not altloc:
+            domains[variant_key] = variants
+        for name in sorted({atom for atom, _ in addresses}):
+            # Blank sites are shared unless the selected alternate has its own deposit.
+            by_address = {}
+            for alt in ([altloc] if altloc else variants or [""]):
+                address = (name, alt) if (name, alt) in addresses else (name, "")
+                if address in addresses:
+                    by_address.setdefault(address, []).append(alt)
+            for address, alts in by_address.items():
+                placements = self.applicable_placements(name, address[1])
+                positions = {a.coord if a.located else None: a for a in placements}
+                choice = (*variant_key[:2], *address)
+                if len(positions) > 1:
+                    domains[choice] = tuple(positions)
+                for coord in sorted(point for point in positions if point is not None):
+                    atom = positions[coord]
+                    if atom.is_hydrogen:
+                        continue
+                    conditions = {(choice, coord)} if len(positions) > 1 else set()
+                    if variant_key in domains and len(alts) < len(variants):
+                        for active in alts:
+                            yield atom, frozenset(conditions | {(variant_key, active)})
+                    else:
+                        yield atom, frozenset(conditions)
+
     def heavy_atoms(self, *, include_backbone: bool = True, include_sidechain: bool = True,
                     altloc: str = "") -> list[AtomRecord]:
         out: list[AtomRecord] = []
@@ -499,7 +534,7 @@ def _finalize_chains(
                     alternatives[key] = tuple(group)
                 else:
                     sites[key] = min(group, key=lambda a: a.serial)
-                chosen_by_name.setdefault(key[0], sites.get(key))
+                chosen_by_name.setdefault(key[0], key)
 
             res = ResidueRecord(
                 index=len(residues),
@@ -514,32 +549,28 @@ def _finalize_chains(
 
             res_valid_sc = 0
             res_present_sc = 0
-            for aname, atom in chosen_by_name.items():
-                if atom is None or not atom.located:
+            for aname, key in chosen_by_name.items():
+                group = deposits[key]
+                if not all(a.located for a in group):
                     continue
+                # A deposited site can be definitely present without a unique scalar coordinate.
+                if key in sites:
+                    res.atoms[aname] = sites[key]
                 if aname == "OXT":
                     res.has_oxt = True
-                    res.atoms[aname] = atom
-                    continue
-                if atom.is_backbone:
-                    if atom.occupancy <= 0.0:
+                elif aname in BACKBONE_ATOMS:
+                    if all(a.occupancy <= 0.0 for a in group):
                         res.occupancy_zero_backbone_atoms += 1
                         ch_occ0_bb += 1
                         total_occ0_bb += 1
-                    res.atoms[aname] = atom
                     ch_valid_bb += 1
-                else:
-                    if not atom.is_hydrogen:
-                        ch_total_sc += 1
-                        res_present_sc += 1
-                        res.atoms[aname] = atom
-                        ch_valid_sc += 1
-                        res_valid_sc += 1
-                    else:
-                        res.atoms[aname] = atom
+                elif all(not a.is_hydrogen for a in group):
+                    ch_total_sc += 1
+                    res_present_sc += 1
+                    ch_valid_sc += 1
+                    res_valid_sc += 1
 
-            # Only include polymer/peptide residues (must have at least one backbone atom or be a known AA)
-            if any(a in res.atoms for a in BACKBONE_ATOMS) or comp_id.upper() in ALL_AA_3TO1:
+            if BACKBONE_ATOMS.intersection(chosen_by_name) or comp_id.upper() in ALL_AA_3TO1:
                 ch_expected_bb += 4
                 theo_sc = CANONICAL_SIDECHAIN_HEAVY.get(comp_id.upper())
                 if theo_sc is not None:

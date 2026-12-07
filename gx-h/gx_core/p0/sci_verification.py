@@ -1311,7 +1311,7 @@ def verify_staged_job_outputs(
     total_chiral_inversions = 0
     total_receptor_mutations = 0
     total_origin_unplaced_sc = 0
-    total_cross_clashes = 0
+    cross_clash_range = [0, 0]
 
     from adapters.scientific.method_contracts import COFOLD_RELEASES, CLOSURE_OBSERVATION, apply_project_bond, closure_rule
     binding = layer1.get("science_contract", {}).get("claim_bindings", {}).get("frozen_closure_geometry")
@@ -1666,6 +1666,7 @@ def verify_staged_job_outputs(
 
             clash_rep = sm.check_clashes_and_hotspots(
                 parsed,
+                resolved_measurement=True,
                 ligand_chain_id=eval_chain_id,
                 receptor_chain_id=None if target_only or legacy_single_target else rec_id,
                 hotspots=object_target_intent["hotspots"],
@@ -1676,7 +1677,8 @@ def verify_staged_job_outputs(
                 target_spec=object_target_doc,
                 reference_structure=bound_target_struct,
             )
-            total_cross_clashes += int(clash_rep["cross_interface_severe_clash_count"])
+            for i, count in enumerate(clash_rep["cross_interface_severe_clash_count_range"]):
+                cross_clash_range[i] += count
             lig_summary = {
                 "chain_id": eval_chain_id,
                 "length": lig_ch.length,
@@ -1696,6 +1698,7 @@ def verify_staged_job_outputs(
                     "closure": closure_rep,
                     "chirality": {k: v for k, v in chirality_rep.items() if k != "per_residue"},
                     "backbone_clashes": clash_rep["intra_ring_backbone_clash_count"],
+                    "backbone_clash_range": clash_rep["intra_ring_backbone_clash_count_range"],
                 }
 
         if len(target_reports) > 1:
@@ -1709,8 +1712,10 @@ def verify_staged_job_outputs(
                              for key in ("inverted_centers", "evaluated_centers", "proxy_residue_substitution_count")}
             chiral_inv = chirality_rep["inverted_centers"]
             proxy_subs = chirality_rep["proxy_residue_substitution_count"]
-            bb_clashes = sum(r["backbone_clashes"] for r in reports)
-            clash_rep = {"intra_ring_backbone_clash_count": bb_clashes, "backbone_clash_status": "FAIL" if bb_clashes else "PASS"}
+            low, high = map(sum, zip(*(r["backbone_clash_range"] for r in reports)))
+            clash_rep = {"intra_ring_backbone_clash_count": low if low == high else None,
+                         "intra_ring_backbone_clash_count_range": [low, high],
+                         "backbone_clash_status": "FAIL" if low else ("UNASSESSED" if high else "PASS")}
             # Each measured connection belongs to its own target chain.
             closure_rep = None
 
@@ -2179,7 +2184,8 @@ def verify_staged_job_outputs(
             "total_chiral_inversions": total_chiral_inversions,
             "total_receptor_mutations": total_receptor_mutations,
             "total_origin_unplaced_sidechain_atoms": total_origin_unplaced_sc,
-            "total_cross_interface_severe_clashes": total_cross_clashes,
+            "total_cross_interface_severe_clashes": (cross_clash_range[0] if cross_clash_range[0] == cross_clash_range[1] else None),
+            "total_cross_interface_severe_clash_range": cross_clash_range,
             "structures": struct_reports,
         },
         **({"unassessed_measurements": {staged_files[cohort_name][1]: closure_gaps}} if closure_gaps else {}),

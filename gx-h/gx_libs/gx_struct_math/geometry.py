@@ -6,6 +6,8 @@ Pure stdlib math; zero gx_core imports.
 """
 from __future__ import annotations
 
+from collections import defaultdict
+from itertools import product
 import math
 from typing import Any, Mapping, Sequence
 
@@ -602,6 +604,65 @@ def check_specified_closure(
     }
 
 
+def _count_range(conditions, domains):
+    """Exact count bounds. A condition needs one contact and no excluded contact.
+
+    Separate unrelated placement variables before branching. A deposited pair
+    is active only when all its local residue/atom choices coexist.
+    """
+    fixed, pending = 0, []
+    for include, exclude in conditions:
+        if not include or frozenset() in exclude:
+            continue
+        if frozenset() in include:
+            include = (frozenset(),)
+            if not exclude:
+                fixed += 1
+                continue
+        variables = {k for terms in (include, exclude) for term in terms for k, _ in term}
+        pending.append((include, exclude, variables))
+    if not pending:
+        return fixed, fixed
+    # Connected components of the actual contact conditions, not of the protein.
+    by_variable = defaultdict(set)
+    for i, (_, _, variables) in enumerate(pending):
+        for variable in variables:
+            by_variable[variable].add(i)
+
+    low = high = fixed
+    while by_variable:
+        component, frontier = set(), {next(iter(by_variable))}
+        weights = {}
+        while frontier:
+            variable = frontier.pop()
+            neighbours = by_variable.pop(variable, set())
+            if not neighbours:
+                continue
+            weights[variable] = len(neighbours)
+            for i in neighbours - component:
+                frontier.update(pending[i][2])
+            component.update(neighbours)
+        items = [pending[i] for i in component]
+        variable = max(weights, key=weights.get)
+        bounds = []
+        for choice in domains[variable]:
+            def restrict(terms):
+                return {frozenset((k, v) for k, v in term if k != variable) for term in terms
+                        if all(k != variable or v == choice for k, v in term)}
+            bounds.append(_count_range([(restrict(pos), restrict(neg)) for pos, neg, _ in items], domains))
+        low += min(b[0] for b in bounds)
+        high += max(b[1] for b in bounds)
+    return low, high
+
+
+def _exact(bounds):
+    return bounds[0] if bounds[0] == bounds[1] else None
+
+
+def _contact_counts(terms, domains):
+    return _count_range([((term,), ()) for term in terms], domains)
+
+
 def check_clashes_and_hotspots(
     struct: ParsedStructure,
     *,
@@ -616,6 +677,7 @@ def check_clashes_and_hotspots(
     reference_structure: ParsedStructure | None = None,
     target_chain_map: TargetChainMap | None = None,
     closure: Mapping[str, Any] | None = None,
+    resolved_measurement: bool = False,
 ) -> dict[str, Any]:
     """Decoupled intra-ring clash, cross-interface severe clash (< 2.0 A), and
     clash-filtered hotspot contact (< 4.0 A excluding < 2.0 A interpenetration).
@@ -623,6 +685,9 @@ def check_clashes_and_hotspots(
     When the ligand has non-Gly residues whose sidechain heavy atoms are all unplaced
     at (0,0,0) (`valid_sidechain_atom_fraction == 0.0`), backbone-only clashes are still
     reported for backbone downstream while `all_atom_clash_status` is `UNASSESSED`.
+    The *range* fields are attainable extrema. Signed legacy consumers require
+    integer counts: their scalar is the guaranteed count; a resolved reading
+    exposes a scalar only when all placements agree.
     """
     lig = struct.chain(ligand_chain_id)
     if lig is None:
@@ -630,7 +695,7 @@ def check_clashes_and_hotspots(
 
     # Known non-sequential neighbours come from this model's bond records or
     # the evaluated polymer closure (including a method's geometry-only ring).
-    bonded = set()
+    bonded = defaultdict(set)
     closure_ends = []
     selected_altlocs = {}
     for key in ("endpoint_a", "endpoint_b"):
@@ -644,57 +709,23 @@ def check_clashes_and_hotspots(
             alts = end.get("connection_altlocs") or []
             if len(alts) == 1:
                 selected_altlocs[index] = alts[0]
+    domains = {}
+    ligand_atoms = [(r, a, cond) for r in lig.residues for a, cond in
+                    r.heavy_placements(domains, altloc=selected_altlocs.get(r.index, ""))]
     for conn in struct.struct_conns:
         if conn.covalent and struct.same_instance(conn):
             first, second = (conn.resolve_partner(side, (lig,)) for side in (1, 2))
-            if first and second and all(
-                not alt or selected_altlocs.get(res.index, alt) == alt
-                for (res, _), alt in ((first, conn.ptnr1_alt_id), (second, conn.ptnr2_alt_id))
-            ):
-                bonded.add(frozenset((first[0].index, second[0].index)))
+            if first and second:
+                choices = [(first[0], conn.ptnr1_alt_id), (second[0], conn.ptnr2_alt_id)]
+                if all(not alt or selected_altlocs.get(res.index, alt) == alt for res, alt in choices):
+                    state = frozenset(((res.auth_asym_id, res.index, "alt"), alt) for res, alt in choices
+                                      if alt and (res.auth_asym_id, res.index, "alt") in domains)
+                    bonded[frozenset((first[0].index, second[0].index))].add(state)
     if closure and closure.get("verdict") == "PASS" and len(set(closure_ends)) == 2:
-        bonded.add(frozenset(closure_ends))
-    ligand_atoms = {r.index: r.heavy_atoms(altloc=selected_altlocs.get(r.index, "")) for r in lig.residues}
-    n_lig = lig.length
-    intra_all_atom: list[dict[str, Any]] = []
-    intra_backbone_only: list[dict[str, Any]] = []
-
-    for i in range(n_lig):
-        ri = lig.residues[i]
-        hi_atoms = ligand_atoms[ri.index]
-        for j in range(i + 2, n_lig):
-            if frozenset((i, j)) in bonded:
-                continue
-            rj = lig.residues[j]
-            hj_atoms = ligand_atoms[rj.index]
-            for a in hi_atoms:
-                for b in hj_atoms:
-                    d = _dist(a.coord, b.coord)
-                    if d < clash_cutoff_angstrom:
-                        rec = {
-                            "res_a": f"{ri.auth_asym_id}:{ri.auth_seq_id}:{ri.comp_id}.{a.atom_name}",
-                            "res_b": f"{rj.auth_asym_id}:{rj.auth_seq_id}:{rj.comp_id}.{b.atom_name}",
-                            "distance_angstrom": round(d, 4),
-                            "backbone_only": bool(a.is_backbone and b.is_backbone),
-                        }
-                        intra_all_atom.append(rec)
-                        if a.is_backbone and b.is_backbone:
-                            intra_backbone_only.append(rec)
-
+        bonded[frozenset(closure_ends)].add(frozenset())
     all_atom_assessable = lig.all_atom_assessable
-    if not all_atom_assessable:
-        all_atom_clash_status = "UNASSESSED"
-    elif intra_all_atom:
-        all_atom_clash_status = "FAIL"
-    else:
-        all_atom_clash_status = "PASS"
-
-    backbone_clash_status = "FAIL" if intra_backbone_only else "PASS"
-
-    # 2) Cross-interface severe clashes (< clash_cutoff_angstrom) across ligand & receptor chain(s)
-    cross_clashes: list[dict[str, Any]] = []
-    clashing_receptor_auth_seqs: set[int] = set()
-    clashing_receptor_label_seqs: set[int] = set()
+    intra_all_atom, intra_backbone_only, cross_clashes = [], [], []
+    intra_terms, backbone_terms, cross_terms = [], [], []
     rec = struct.chain(receptor_chain_id) if receptor_chain_id else None
 
     # Pre-resolve hotspots across single- or multi-chain receptor(s) via unified residue resolver
@@ -713,42 +744,84 @@ def check_clashes_and_hotspots(
             target_chain_map=target_chain_map,
         )
 
-    if involved_receptor_chains:
-        lig_all_heavy: list[tuple[ResidueRecord, AtomRecord]] = [
-            (r, a) for r in lig.residues for a in ligand_atoms[r.index]
-        ]
-        for rec_ch in involved_receptor_chains:
-            for rr in rec_ch.residues:
-                r_heavy = rr.heavy_atoms(include_backbone=True, include_sidechain=True)
-                for ra in r_heavy:
-                    for lr, la in lig_all_heavy:
-                        d = _dist(ra.coord, la.coord)
-                        if d < clash_cutoff_angstrom:
-                            cross_clashes.append({
-                                "receptor_chain": rr.auth_asym_id,
-                                "receptor_auth_seq_id": rr.auth_seq_id,
-                                "receptor_label_seq_id": rr.label_seq_id,
-                                "receptor_comp_id": rr.comp_id,
-                                "receptor_atom": ra.atom_name,
-                                "ligand_chain": lr.auth_asym_id,
-                                "ligand_auth_seq_id": lr.auth_seq_id,
-                                "ligand_comp_id": lr.comp_id,
-                                "ligand_atom": la.atom_name,
-                                "distance_angstrom": round(d, 4),
-                            })
-                            clashing_receptor_auth_seqs.add(rr.auth_seq_id)
-                            clashing_receptor_label_seqs.add(rr.label_seq_id)
+    # Each local contact is conditional on the *same* choices as all the other
+    # contacts made by that atom. The cell index only selects possible neighbours.
+    side = max(clash_cutoff_angstrom, hotspot_contact_cutoff_angstrom, 1.0)
+    cells = defaultdict(list)
+    def cell(atom):
+        return tuple(math.floor(v / side) for v in atom.coord)
+    for lr, la, term in ligand_atoms:
+        cells[cell(la)].append((lr, la, term))
+
+    def neighbours(atom):
+        x, y, z = cell(atom)
+        for dx, dy, dz in product((-1, 0, 1), repeat=3):
+            yield from cells.get((x+dx, y+dy, z+dz), ())
+
+    for ri, a, first in ligand_atoms:
+        for rj, b, second in neighbours(a):
+            if rj.index < ri.index + 2:
+                continue
+            exclude = bonded.get(frozenset((ri.index, rj.index)), ())
+            term = first | second
+            if any(active <= term for active in exclude):
+                continue
+            d = _dist(a.coord, b.coord)
+            if d < clash_cutoff_angstrom:
+                record = {"res_a": f"{ri.auth_asym_id}:{ri.auth_seq_id}:{ri.comp_id}.{a.atom_name}",
+                          "res_b": f"{rj.auth_asym_id}:{rj.auth_seq_id}:{rj.comp_id}.{b.atom_name}",
+                          "distance_angstrom": round(d, 4), "backbone_only": a.is_backbone and b.is_backbone}
+                intra_all_atom.append(record)
+                intra_terms.append(((term,), exclude))
+                if record["backbone_only"]:
+                    intra_backbone_only.append(record)
+                    backbone_terms.append(((term,), exclude))
+    intra_range = _count_range(intra_terms, domains)
+    bb_range = _count_range(backbone_terms, domains)
+    def clash_status(bounds):
+        return "FAIL" if bounds[0] else ("UNASSESSED" if bounds[1] else "PASS")
+    all_atom_clash_status = clash_status(intra_range) if all_atom_assessable else "UNASSESSED"
+    backbone_clash_status = clash_status(bb_range)
+
+    contacts = defaultdict(list)
+    penetrations = defaultdict(list)
+    hotspot_residues = {(r.auth_asym_id, r.index) for item in resolved_items
+                        if (r := item["observed_residue"]) is not None}
+    distances = defaultdict(list)
+    for chain in involved_receptor_chains:
+        for rr in chain.residues:
+            key = (rr.auth_asym_id, rr.index)
+            for ra, first in rr.heavy_placements(domains):
+                # For declared hotspots retain exact nearest distances even outside contact range.
+                for lr, la, second in (ligand_atoms if key in hotspot_residues else neighbours(ra)):
+                    d = _dist(ra.coord, la.coord)
+                    if d >= side and key not in hotspot_residues:
+                        continue
+                    term = first | second
+                    if key in hotspot_residues:
+                        distances[key].append((d, term))
+                    if d < hotspot_contact_cutoff_angstrom:
+                        contacts[key].append(term)
+                    if d < clash_cutoff_angstrom:
+                        cross_terms.append(term)
+                        penetrations[key].append(term)
+                        cross_clashes.append({
+                            "receptor_chain": rr.auth_asym_id, "receptor_auth_seq_id": rr.auth_seq_id,
+                            "receptor_label_seq_id": rr.label_seq_id, "receptor_comp_id": rr.comp_id,
+                            "receptor_atom": ra.atom_name, "ligand_chain": lr.auth_asym_id,
+                            "ligand_auth_seq_id": lr.auth_seq_id, "ligand_comp_id": lr.comp_id,
+                            "ligand_atom": la.atom_name, "distance_angstrom": round(d, 4),
+                        })
+    cross_range = _contact_counts(cross_terms, domains)
 
     # 3) Clash-filtered hotspot hits (< 4.0 A AND NOT clashing < 2.0 A) via unified residue resolver
     hotspot_details: list[dict[str, Any]] = []
-    raw_hits = 0
-    effective_hits = 0
+    raw_conditions, effective_conditions = [], []
     clashing_hotspots: list[dict[str, Any]] = []
     unresolved_hotspots: list[dict[str, Any]] = []
     counted_physical_keys: set[tuple[str, int]] = set()
 
     if resolved_items:
-        lig_heavy = [a for atoms in ligand_atoms.values() for a in atoms]
 
         for item in resolved_items:
             hs_chain = item.get("declared_chain")
@@ -783,22 +856,17 @@ def check_clashes_and_hotspots(
                 unresolved_hotspots.append(entry)
                 continue
 
-            min_d = float("inf")
-            has_valid_non_clashing_contact = False
-            has_severe_clash = False
-            for ra in rr.heavy_atoms(include_backbone=True, include_sidechain=True):
-                for la in lig_heavy:
-                    d = _dist(ra.coord, la.coord)
-                    if d < min_d:
-                        min_d = d
-                    if d < clash_cutoff_angstrom:
-                        has_severe_clash = True
-                    elif d < hotspot_contact_cutoff_angstrom:
-                        has_valid_non_clashing_contact = True
-
-            raw_hit = (min_d < hotspot_contact_cutoff_angstrom)
-            # Strict decoupling: a hotspot with severe interpenetration (< 2.0 A) MUST NOT count as a valid hotspot hit
-            eff_hit = bool(raw_hit and not has_severe_clash and has_valid_non_clashing_contact)
+            key = (rr.auth_asym_id, rr.index)
+            contact, severe = set(contacts[key]), set(penetrations[key])
+            raw = _count_range([(contact, ())], domains)
+            clash = _count_range([(severe, ())], domains)
+            hit = _count_range([(contact, severe)], domains)
+            ds = distances[key]
+            # A nearest distance is exact when at least one closest pair is
+            # present in every placement. Keep the alternatives otherwise.
+            min_d = min((d for d, _ in ds), default=math.inf)
+            nearest = {term for d, term in ds if d == min_d}
+            exact_distance = _count_range([(nearest, ())], domains)[0] > 0
             count_this = bool(item.get("counted_for_hits", not dup_phys))
             if phys_key is not None:
                 if phys_key in counted_physical_keys:
@@ -807,10 +875,8 @@ def check_clashes_and_hotspots(
                 elif count_this:
                     counted_physical_keys.add(phys_key)
             if count_this:
-                if raw_hit:
-                    raw_hits += 1
-                if eff_hit:
-                    effective_hits += 1
+                raw_conditions.append((contact, ()))
+                effective_conditions.append((contact, severe))
             entry = {
                 "declared_chain": hs_chain,
                 "declared_scheme": hs_scheme,
@@ -825,51 +891,60 @@ def check_clashes_and_hotspots(
                 "resolved": True,
                 "resolution_status": "RESOLVED",
                 "resolution_note": res_note,
-                "min_distance_angstrom": round(min_d, 4) if math.isfinite(min_d) else None,
-                "raw_hit": raw_hit,
-                "severe_clash": has_severe_clash,
-                "effective_hit": eff_hit,
+                "min_distance_angstrom": round(min_d, 4) if exact_distance else None,
+                "raw_hit": None if _exact(raw) is None else bool(raw[0]),
+                "severe_clash": None if _exact(clash) is None else bool(clash[0]),
+                "effective_hit": None if _exact(hit) is None else bool(hit[0]),
                 "duplicate_of_physical_residue": dup_phys,
                 "counted_for_hits": count_this,
             }
             hotspot_details.append(entry)
-            if has_severe_clash and count_this:
+            if clash[0] and count_this:
                 clashing_hotspots.append(entry)
 
+    raw_range = _count_range(raw_conditions, domains)
+    hits_range = _count_range(effective_conditions, domains)
     unresolved_count = len(unresolved_hotspots)
     hotspot_verdict: str
-    if not hotspots or not involved_receptor_chains:
+    assessed_sites = any(d["resolved"] for d in hotspot_details)
+    if not assessed_sites:
         hotspot_verdict = "UNASSESSED"
     elif min_hotspot_hits is None:
-        hotspot_verdict = (
-            "UNASSESSED"
-            if (unresolved_count > 0 and unresolved_count == len(hotspot_details))
-            else "OBSERVED_NO_THRESHOLD"
-        )
-    elif effective_hits >= int(min_hotspot_hits):
+        hotspot_verdict = "OBSERVED_NO_THRESHOLD"
+    elif hits_range[0] >= int(min_hotspot_hits):
         hotspot_verdict = "MET"
-    elif unresolved_count > 0 and (effective_hits + unresolved_count) >= int(min_hotspot_hits):
+    elif hits_range[1] + unresolved_count >= int(min_hotspot_hits):
         # Unresolved site(s) could alter pass/fail outcome: report honestly as UNASSESSED, never false UNMET!
         hotspot_verdict = "UNASSESSED"
     else:
         hotspot_verdict = "UNMET"
 
+    def count(bounds):
+        return _exact(bounds) if resolved_measurement else bounds[0]
+
     return {
+        "count_projection": "exact_or_range" if resolved_measurement else "guaranteed_lower_bound",
+        "cross_interface_severe_clash_status": clash_status(cross_range),
         "clash_cutoff_angstrom": clash_cutoff_angstrom,
         "hotspot_contact_cutoff_angstrom": hotspot_contact_cutoff_angstrom,
         "valid_backbone_fraction": lig.valid_backbone_fraction,
         "valid_sidechain_atom_fraction": lig.valid_sidechain_atom_fraction,
         "origin_unplaced_sidechain_atoms": lig.origin_unplaced_sidechain_atoms,
         "all_atom_assessable": all_atom_assessable,
-        "intra_ring_clash_count": len(intra_all_atom),
-        "intra_ring_backbone_clash_count": len(intra_backbone_only),
+        "intra_ring_clash_count": count(intra_range),
+        "intra_ring_clash_count_range": list(intra_range),
+        "intra_ring_backbone_clash_count": count(bb_range),
+        "intra_ring_backbone_clash_count_range": list(bb_range),
         "intra_ring_clashes": intra_all_atom[:50],
         "all_atom_clash_status": all_atom_clash_status,
         "backbone_clash_status": backbone_clash_status,
-        "cross_interface_severe_clash_count": len(cross_clashes),
+        "cross_interface_severe_clash_count": count(cross_range),
+        "cross_interface_severe_clash_count_range": list(cross_range),
         "cross_interface_severe_clashes": cross_clashes[:50],
-        "raw_hotspot_hits": raw_hits,
-        "effective_hotspot_hits": effective_hits,
+        "raw_hotspot_hits": count(raw_range) if assessed_sites or not resolved_measurement else None,
+        "raw_hotspot_hits_range": list(raw_range) if assessed_sites else None,
+        "effective_hotspot_hits": count(hits_range) if assessed_sites or not resolved_measurement else None,
+        "effective_hotspot_hits_range": list(hits_range) if assessed_sites else None,
         "clashing_hotspot_count": len(clashing_hotspots),
         "clashing_hotspots": clashing_hotspots,
         "unresolved_hotspot_count": unresolved_count,

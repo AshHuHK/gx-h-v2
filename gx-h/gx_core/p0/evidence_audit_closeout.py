@@ -833,6 +833,7 @@ def _audit_job_structure_hotspots(
                 target_struct_cache[ts_struct_sha] = bound_target_struct
         audit = _sm.check_clashes_and_hotspots(
             parsed,
+            resolved_measurement=True,
             ligand_chain_id=lig_id,
             receptor_chain_id=rec_id,
             hotspots=spec.get("hotspot_residues") or (),
@@ -1752,20 +1753,14 @@ def build_evidence_table(
                 # Effective clash-filtered hotspot hits vs `min_hotspot_hits`
                 min_hs_thr = None if crit_unresolved else eval_criteria.get("min_hotspot_hits")
                 if hs_audit is not None:
-                    eff_hits = int(hs_audit["effective_hotspot_hits"])
-                    raw_hits = int(hs_audit["raw_hotspot_hits"])
-                    severe_clashes = int(hs_audit["cross_interface_severe_clash_count"])
-                    unresolved_hs = int(hs_audit.get("unresolved_hotspot_count") or 0)
-                    audit_verdict = str(hs_audit.get("hotspot_verdict") or "")
-                    res_strategy = str(hs_audit.get("hotspot_resolution_strategy") or "")
-                    excl_by_clash = max(0, raw_hits - eff_hits)
-                    hs_unresolved_affects_gate = (not crit_unresolved) and (audit_verdict == "UNASSESSED")
-                    site_value = eff_hits
-                    if ("site_contact" in required_metrics and
-                            (unresolved_hs or audit_verdict == "UNASSESSED") and
-                            not any(detail.get("resolved") for detail in hs_audit.get("hotspot_details") or ())):
-                        site_value = None
-                        hs_unresolved_affects_gate = True
+                    site_value = hs_audit["effective_hotspot_hits"]
+                    raw_hits = hs_audit["raw_hotspot_hits"]
+                    severe_clashes = hs_audit["cross_interface_severe_clash_count"]
+                    unresolved_hs = hs_audit["unresolved_hotspot_count"]
+                    hs_status = "UNASSESSED" if crit_unresolved else hs_audit["hotspot_verdict"]
+                    res_strategy = hs_audit["hotspot_resolution_strategy"]
+                    excl_by_clash = (raw_hits - site_value
+                                     if raw_hits is not None and site_value is not None else None)
                     hs_note = (
                         f"CRITERIA_UNRESOLVED: criteria_sha256={crit_sha}; "
                         if crit_unresolved else ""
@@ -1790,7 +1785,8 @@ def build_evidence_table(
                         "unit": "1",
                         "operator": ">=" if min_hs_thr is not None else None,
                         "threshold": float(min_hs_thr) if min_hs_thr is not None else None,
-                        **({"status_override": "UNASSESSED"} if (crit_unresolved or hs_unresolved_affects_gate) else {}),
+                        "status_override": hs_status,
+                        "value_range": hs_audit.get("effective_hotspot_hits_range"),
                         "reference_pose_ref": hs_audit.get("structure_sha256"),
                         "source_artifact_ref": aref,
                         "criteria_sha256": crit_sha,
@@ -1801,18 +1797,10 @@ def build_evidence_table(
                         "execution_conditions": exec_conds,
                         "note": hs_note,
                     })
-                    hs_status = (
-                        "UNASSESSED"
-                        if (crit_unresolved or hs_unresolved_affects_gate)
-                        else (
-                            "OBSERVED_NO_THRESHOLD"
-                            if min_hs_thr is None
-                            else ("MET" if eff_hits >= int(min_hs_thr) else "UNMET")
-                        )
-                    )
                     eval_metrics.append({
                         "metric_id": "effective_hotspot_hits",
                         "value": site_value,
+                        "value_range": hs_audit.get("effective_hotspot_hits_range"),
                         "raw_hotspot_hits": raw_hits,
                         "cross_interface_severe_clash_count": severe_clashes,
                         "unresolved_hotspot_count": unresolved_hs,
@@ -2204,6 +2192,10 @@ def build_evidence_table(
         }
         if obs.get("affects_promotion") is False:
             row["affects_promotion"] = False
+        if obs.get("value_range") is not None:
+            row["value_range"] = obs["value_range"]
+            if val is None and min(obs["value_range"]) != max(obs["value_range"]):
+                row["raw_display"] = "–".join(map(str, obs["value_range"])) + " " + row["unit"]
         if obs.get("measurement_key"):
             row.update({k: obs[k] for k in ("measurement_key", "measurement_activity_id", "measurement_row_key", "object_binding")})
         if obs.get("source_sha256"):

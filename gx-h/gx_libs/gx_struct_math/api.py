@@ -128,6 +128,7 @@ def _op_clashes_and_hotspots(
     s_inp = parse_structure_file(input_path)
     return check_clashes_and_hotspots(
         s_inp,
+        resolved_measurement=True,
         ligand_chain_id=str(params.get("ligand_chain") or "B"),
         receptor_chain_id=params.get("receptor_chain"),
         hotspots=params.get("hotspots"),

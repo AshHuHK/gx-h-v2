@@ -496,7 +496,9 @@ def record_receipt_and_eligibility(
         "chiral_inversion_count": int(layer3.get("total_chiral_inversions") or 0),
         "receptor_mutation_count": int(layer3.get("total_receptor_mutations") or 0),
         "origin_unplaced_sidechain_atoms": int(layer3.get("total_origin_unplaced_sidechain_atoms") or 0),
-        "cross_interface_severe_clashes": int(layer3.get("total_cross_interface_severe_clashes") or 0),
+        "cross_interface_severe_clashes": layer3.get("total_cross_interface_severe_clashes", 0),
+        **({"cross_interface_severe_clash_range": layer3["total_cross_interface_severe_clash_range"]}
+           if "total_cross_interface_severe_clash_range" in layer3 else {}),
         "eligible_member_count": sum(
             1
             for item in (receipt_doc.get("consumption_eligibility") or ())
@@ -841,6 +843,9 @@ def _query_eligibility_rows(
                 (r["member_id"], r["structure_sha256"], r["criteria_sha256"])
                 for r in raw_rows
             }
+            from . import v62_sources, v621_policy
+            cursor = v62_sources.head_seq(conn) if through_event is None else through_event
+            evidence = v62_sources.EvidenceQuery(conn, run_id, cursor, v621_policy.pinned(conn, run_id), "LEAD")
             grouped: dict[tuple[str, str, str], list[dict[str, Any]]] = {}
             for mid, ssha, csha in sorted(keys):
                 all_for_key = conn.execute(
@@ -854,8 +859,10 @@ def _query_eligibility_rows(
                     """,
                     (run_id, purpose, mid, ssha, csha, *ev_args),
                 ).fetchall()
-                if all_for_key:
-                    grouped[(mid, ssha, csha)] = [dict(x) for x in all_for_key]
+                valid = [dict(r) for r in all_for_key if not r["receipt_artifact_ref"] or
+                         evidence.source(r["receipt_artifact_ref"]).reason_code != "SOURCE_RETRACTED"]
+                if valid:
+                    grouped[(mid, ssha, csha)] = valid
             merged_out = [_merge_eligibility_group(v) for v in grouped.values()]
             if member_id:
                 return [r for r in merged_out if r["member_id"] == member_id]
@@ -957,37 +964,39 @@ def _check_sliced_parent_ref(conn: sqlite3.Connection, run_id: str, art_row: sql
     return None
 
 
-def _bound_coordinate_rows(conn, assets, item, lookup, *, refutations_only):
-    """Recover receipts for the same measured instance through bound transfers."""
+def _bound_coordinate_rows(conn, assets, item, lookup, local_rows):
+    """Follow only unchanged coordinate edges; keep effective evidence for the same subject."""
     from .v62_outputs import _coordinate_handoff, _coordinate_scope, _is_coordinate_item, _same_coordinate_instance
 
-    def edges(handoff):
-        return [parent for _, parent in handoff[2] if _is_coordinate_item(parent)]
+    def scope(row):
+        return row["member_id"], row.get("criteria_sha256"), row["downstream_purpose"]
 
-    handoff = _coordinate_handoff(conn, assets, item)
-    parents = edges(handoff)
-    if not parents:
-        return False, []
-    child_scope = _coordinate_scope(conn, assets, item, handoff)
-    pending = [(parent, refutations_only or len(parents) != 1) for parent in parents]
-    inherited, seen = {}, set()
-    while pending:
-        parent, adverse_only = pending.pop()
-        ref = parent["artifact_ref"]
-        if (ref, adverse_only) in seen or ref == item["artifact_ref"]:
-            continue
-        seen.add((ref, adverse_only))
-        handoff = _coordinate_handoff(conn, assets, parent)
-        records = lookup(ref)
-        if records and _same_coordinate_instance(assets, item, parent, child_scope,
-                                                 _coordinate_scope(conn, assets, parent, handoff)):
-            for row in records:
-                if not adverse_only or row["eligibility_status"] in REFUTATION_STATUSES:
-                    inherited[(ref, row["member_id"], row.get("receipt_artifact_ref"))] = row
-        if not records or parent["kind"] == "derived_transform":
-            earlier = edges(handoff)
-            pending.extend((edge, adverse_only or bool(records) or len(earlier) != 1) for edge in earlier)
-    return True, list(inherited.values())
+    scopes = set(map(scope, local_rows))
+    grants = {scope(row) for row in local_rows if row["eligibility_status"] in ELIGIBLE_STATUSES}
+    visited, inherited = set(), []
+    child = item
+    bound = False
+    while child["artifact_ref"] not in visited:
+        visited.add(child["artifact_ref"])
+        handoff = _coordinate_handoff(conn, assets, child)
+        parents = [parent for _, parent in handoff[2] if _is_coordinate_item(parent)]
+        if not parents:
+            break
+        bound = True
+        selected = _coordinate_scope(conn, assets, child, handoff)
+        matches = [p for p in parents if _same_coordinate_instance(
+            assets, child, p, selected, _coordinate_scope(conn, assets, p))]
+        if len(matches) != 1:
+            break
+        child, = matches
+        rows = [r for r in lookup(child["artifact_ref"]) if not scopes or scope(r) in scopes]
+        inherited.extend(r for r in rows if scope(r) not in grants or r["eligibility_status"] in REFUTATION_STATUSES)
+        # Grants cover only their own member/rule/use. An older measured refutation
+        # of the same transferred instance remains effective until withdrawn or corrected.
+        grants.update(scope(r) for r in rows if r["eligibility_status"] in ELIGIBLE_STATUSES)
+        if not scopes:
+            scopes.update(map(scope, rows))
+    return bound, inherited
 
 
 def check_artifact_consumable(
@@ -1064,10 +1073,10 @@ def check_artifact_consumable(
 
     rows = lookup(artifact_ref, job=art["job_id"] if is_cohort else None)
     bound = False
-    if is_struct_file and (art_kind == "derived_transform" or (not rows and art["job_id"])):
+    if is_struct_file and (art_kind == "derived_transform" or art["job_id"]):
         from ..artifacts import ArtifactService
         assets = ArtifactService(conn)
-        bound, inherited = _bound_coordinate_rows(conn, assets, assets.describe(artifact_ref), lookup, refutations_only=bool(rows))
+        bound, inherited = _bound_coordinate_rows(conn, assets, assets.describe(artifact_ref), lookup, rows)
         rows.extend(inherited)
     if not rows and not bound and not is_cohort and art["sha256"]:
         rows = lookup(artifact_ref, sha=art["sha256"])

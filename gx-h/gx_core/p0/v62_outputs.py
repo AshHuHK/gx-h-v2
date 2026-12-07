@@ -187,12 +187,20 @@ def _coordinate_scope(conn, assets, item, handoff=None, *, seen=frozenset()):
         return None
     completion, output, inputs = handoff or _coordinate_handoff(conn, assets, item)
     scope = _settled_coordinate_selection(assets, completion, output)
+    if scope != {}:
+        return scope
     parents = [parent for _, parent in inputs if _is_coordinate_item(parent)]
-    if scope == {} and len(parents) == 1:
-        scope = _coordinate_scope(conn, assets, parents[0], seen=seen | {ref})
-        if scope and scope.get("model_id") is not None:
-            return dict(scope, inherited_selection=True)
-    return scope
+    selections = []
+    for parent in parents:
+        selected = _coordinate_scope(conn, assets, parent, seen=seen | {ref})
+        if selected is None:
+            continue
+        inherited = dict(selected, inherited_selection=True) if selected else {}
+        if len(parents) == 1 or _same_coordinate_instance(assets, item, parent, inherited, selected):
+            selections.append(inherited)
+    if selections and all(selected == selections[0] for selected in selections):
+        return selections[0]
+    return None if selections else {}
 
 
 def _same_coordinate_instance(assets, child, parent, child_scope, parent_scope):
@@ -200,8 +208,8 @@ def _same_coordinate_instance(assets, child, parent, child_scope, parent_scope):
     from gx_struct_math.conformer import coordinate_facts
     if child_scope is None or parent_scope is None:
         return None
-    if child["sha256"] == parent["sha256"]:
-        return all(child_scope.get(k) == parent_scope.get(k) for k in ("chains", "model_id"))
+    if child["sha256"] == parent["sha256"] and child_scope == parent_scope:
+        return True
     def facts(obj, scope):
         return coordinate_facts(assets.read_bytes(obj["artifact_ref"], expected_sha256=obj["sha256"]), **scope)
     try:

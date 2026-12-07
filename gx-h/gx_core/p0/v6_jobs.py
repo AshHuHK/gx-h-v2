@@ -166,25 +166,12 @@ def validate_node(conn, run_id, spec, *, node_ids=(), limits=None, pending_bindi
     assets = storage.artifact_service(conn)
     from . import consumption_gate
     member_hint = (spec.get("parameters") or {}).get("parent_member_id")
-    declared_uses = manifest.handoff_port_purposes(method)
     for ref in spec["inputs"]:
         if ref in producers:
             continue
         meta = assets.describe(ref)
         if meta["run_id"] != run_id or not assets.verify(ref)["ok"]:
             raise SchemaInvalid("Input is not an intact artifact in this Run")
-        if declared_uses:
-            continue  # The binder determines the consuming role below.
-        # Path 3 hard-check: refuse direct artifact_id consumption of rejected or CONTRADICTED candidates
-        consumption_gate.check_artifact_consumable(
-            conn,
-            run_id,
-            ref,
-            consumer_capability=capability,
-            manifest_doc=method,
-            consumption_path="direct_artifact_ref",
-            member_id=member_hint,
-        )
     parameters = manifest.effective_parameters(method, spec["parameters"])
     provider = goal_plugins.method(conn, run_id, capability, module_binding=local)
     if provider and provider.validate:
@@ -269,12 +256,11 @@ def validate_node(conn, run_id, spec, *, node_ids=(), limits=None, pending_bindi
     if not bound_roles and not (provider and provider.bind) and len(ordered_roles) >= len(spec["inputs"]):
         bound_roles = list(ordered_roles[:len(spec["inputs"])])
         bound_refs = list(spec["inputs"])
-        if declared_uses:
-            for role, ref in zip(bound_roles, bound_refs):
-                if ref not in producers:
-                    consumption_gate.check_artifact_consumable(
-                        conn, run_id, ref, consumer_capability=capability, consumption_path="direct_artifact_ref",
-                        member_id=member_hint, manifest_doc=method, output_name=role)
+        for role, ref in zip(bound_roles, bound_refs):
+            if ref not in producers:
+                consumption_gate.check_artifact_consumable(
+                    conn, run_id, ref, consumer_capability=capability, consumption_path="direct_artifact_ref",
+                    member_id=member_hint, manifest_doc=method, output_name=role)
     if bound_roles:
         _forbid_derived_on_prediction_ports(conn, run_id, capability, method, bound_roles, bound_refs, producers)
         from . import prerequisites
@@ -452,36 +438,13 @@ def _dependencies(conn, node, spec, *, check_all=False):
             resolved[ref] = dep
     if waiting:
         return None
-    from . import consumption_gate
-    consumer_cap = spec["capability"]
-    # A producer output name cannot identify the consumer's role. Declared uses
-    # are checked (and cohorts sliced) on the actual role assignment in bind_inputs.
-    document = consumption_gate.registered_manifest(conn, consumer_cap)
-    declared_uses = manifest.handoff_port_purposes(document)
-    member_hint = (spec.get("parameters") or {}).get("parent_member_id")
     ports = _ports(spec)
     outputs = {}
     refs = []
     for index, ref in enumerate(spec["inputs"]):
         dep = resolved.get(ref)
         if index not in ports:
-            target_ref = dep["result_ref"] if dep else ref
-            if not declared_uses and isinstance(target_ref, str) and target_ref.startswith("gxa_"):
-                gate = consumption_gate.check_artifact_consumable(
-                    conn,
-                    node["run_id"],
-                    target_ref,
-                    consumer_capability=consumer_cap,
-                    manifest_doc=document,
-                    consumption_path="default_result_ref" if dep else "direct_artifact_ref",
-                    member_id=member_hint,
-                    upstream_node_id=ref if dep else None,
-                )
-                if gate.get("mixed_cohort_requires_slicing"):
-                    target_ref = consumption_gate.materialize_filtered_cohort_if_needed(
-                        conn, node["run_id"], target_ref, gate, purpose=gate.get("purpose")
-                    )
-            refs.append(target_ref)
+            refs.append(dep["result_ref"] if dep else ref)
             continue
         if not dep or not dep["job_id"]:
             raise DependencyUnmet("Named input has no successful upstream Job", details={"node": ref})
@@ -498,27 +461,7 @@ def _dependencies(conn, node, spec, *, check_all=False):
                                   details={"node": ref, "consumer": node["node_id"], "input_index": index,
                                            "output": ports[index],
                                            "recorded_outputs": sorted(row["output_name"] for row in outputs[ref])})
-        chosen_ref = matching[0]["artifact_ref"]
-        if declared_uses:
-            refs.append(chosen_ref)
-            continue
-        # Path 1 hard-check: gate named output port & physically slice mixed cohorts!
-        gate = consumption_gate.check_artifact_consumable(
-            conn,
-            node["run_id"],
-            chosen_ref,
-            consumer_capability=consumer_cap,
-            manifest_doc=document,
-            consumption_path="named_port",
-            member_id=member_hint,
-            upstream_node_id=ref,
-            output_name=ports[index],
-        )
-        if gate.get("mixed_cohort_requires_slicing"):
-            chosen_ref = consumption_gate.materialize_filtered_cohort_if_needed(
-                conn, node["run_id"], chosen_ref, gate, purpose=gate.get("purpose")
-            )
-        refs.append(chosen_ref)
+        refs.append(matching[0]["artifact_ref"])
     return refs
 
 
@@ -1661,14 +1604,13 @@ def _run_node(conn, node, service, window):
         # Recheck these uses on the pinned inputs just as fresh compilation does.
         from . import consumption_gate
         declaration = consumption_gate.registered_manifest(conn, spec["capability"])
-        if manifest.handoff_port_purposes(declaration):
-            stored = json.loads(attempt["request_json"])
-            entries = storage.artifact_service(conn).read_input_manifest(stored["input_manifest_ref"])["entries"]
-            for entry in entries:
-                consumption_gate.check_artifact_consumable(
-                    conn, node["run_id"], entry["artifact_ref"], consumer_capability=spec["capability"],
-                    consumption_path="direct_artifact_ref", output_name=entry["role"], manifest_doc=declaration,
-                    member_id=(spec.get("parameters") or {}).get("parent_member_id"))
+        stored = json.loads(attempt["request_json"])
+        entries = storage.artifact_service(conn).read_input_manifest(stored["input_manifest_ref"])["entries"]
+        for entry in entries:
+            consumption_gate.check_artifact_consumable(
+                conn, node["run_id"], entry["artifact_ref"], consumer_capability=spec["capability"],
+                consumption_path="direct_artifact_ref", output_name=entry["role"], manifest_doc=declaration,
+                member_id=(spec.get("parameters") or {}).get("parent_member_id"))
     else:
         _compile(conn, node, refs)
         attempt = conn.execute("SELECT * FROM v6_job_attempts WHERE node_id=?", (node["node_id"],)).fetchone()

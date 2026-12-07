@@ -182,6 +182,8 @@ def verify_export(view: ReportView, result_file: Path, report_file: Path, *, reg
     check(metrics, (sections.formal_summary, sections.inventory_summary))
     from .research_page import _cell
     lines = metrics.splitlines()
+    for item in view.record["final_decision"].get("withheld_readings", ()):
+        check(metrics, (f"{item['metric_id']} · {item['status']} / {item['reason_code']} · {item['source_ref']}",))
     for reading in sections.metrics:
         value = reading.display if reading.display is not None else reading.value
         cells = f"| {_cell(reading.metric_id)} | {_cell(value)} | {_cell(reading.unit or '')} |"

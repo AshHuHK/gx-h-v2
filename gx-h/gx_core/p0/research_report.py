@@ -372,8 +372,15 @@ def _build_view(conn, rid, directory, invocation, close, query):
         final["source_retraction_review"] = review
 
     from . import v623_endpoint_use
+    metric_support = {}
     readings = v623_endpoint_use.build_formal_readings_from_used_endpoints(
-        conn, rid, final["used_endpoints"], evidence_query=query)
+        conn, rid, final["used_endpoints"], evidence_query=query, assessments=metric_support)
+    withheld = [{"metric_id": outcome.provenance_basis["reading"]["metric_id"], "metric_ref": metric,
+                 "source_ref": source, "status": "UNASSESSED", "reason_code": outcome.reason_code,
+                 "claims": outcome.provenance_basis["claims"], "inputs": outcome.provenance_basis["inputs"]}
+                for (source, metric), outcome in metric_support.items() if outcome.status != "ELIGIBLE"]
+    if withheld:
+        final["withheld_readings"] = withheld
     if readings:
         audit = v623_endpoint_use.formal_reading_summary(readings, zh=zh)
         result["formal_reading_audit"] = audit
@@ -473,6 +480,8 @@ def _build_view(conn, rid, directory, invocation, close, query):
         material_counts=counts, inventory_summary=result.get("source_inventory_summary", ""),
         measurements=(result.get("evidence_table") or {}).get("rows", []))
     review_refs = set(originals)
+    review_refs.update(pin["artifact_ref"] for outcome in metric_support.values()
+                       for pin in outcome.provenance_basis["inputs"])
     for family in ("reviews", "epistasis_reviews"):
         for review in (enzyme_summary or {}).get(family, ()):
             for claim in review.get("claim_support", {}).values():

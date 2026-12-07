@@ -389,6 +389,10 @@ def page(report, *, regions=None):
             lines.extend([sections.inventory_summary, ""])
         if sections.metrics:
             lines.extend(_formal_readings_table([item.model_dump() for item in sections.metrics], zh))
+        for reading in result["final_decision"].get("withheld_readings", ()):
+            lines.append(f"- {reading['metric_id']} · {reading['status']} / {reading['reason_code']} · {reading['source_ref']}")
+        if result["final_decision"].get("withheld_readings"):
+            lines.append("")
 
     def present_reference(r):
         label = {"RAW_SPAN": tr("Original passage", "原件段落"), "SUMMARY": tr("Delivered summary", "已送达摘要"),

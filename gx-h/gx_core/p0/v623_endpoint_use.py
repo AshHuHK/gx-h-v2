@@ -929,7 +929,7 @@ def build_formal_readings(conn, run_id, selected, metric_details, inventory):
     return readings
 
 
-def build_formal_readings_from_used_endpoints(conn, run_id, used_endpoints, *, evidence_query=None):
+def build_formal_readings_from_used_endpoints(conn, run_id, used_endpoints, *, evidence_query=None, assessments=None):
     """Resolve documented readings from the delivered selection under one evidence policy."""
     from . import v623_endpoints
     from .v62_sources import EvidenceQuery
@@ -951,6 +951,8 @@ def build_formal_readings_from_used_endpoints(conn, run_id, used_endpoints, *, e
         mref = item["metric_ref"]
         src = item["source_ref"]
         assessed = evidence_query.assess(src, "REPORT_FORMAL_METRIC", measurement=item)
+        if assessments is not None and "claims" in assessed.provenance_basis:
+            assessments[(src, mref)] = assessed
         if assessed.status != "ELIGIBLE":
             continue
         reading = assessed.provenance_basis["reading"]

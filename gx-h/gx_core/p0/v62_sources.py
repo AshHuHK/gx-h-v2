@@ -630,6 +630,21 @@ class EvidenceQuery:
             return Assessment("UNKNOWN", "CLAIM_DEPENDENCIES_UNPROVEN", basis)
         return Assessment("ELIGIBLE", "VERIFIED_ORIGIN", basis)
 
+    def _metric_support(self, ref, metric_id, basis):
+        """A published metric may use several declared claims (e.g. both operands)."""
+        outcomes = {name: self._claim_assessment(ref, name, basis)
+                    for name, binding in self._output_claims(ref).items() if metric_id in binding["metrics"]}
+        if not outcomes:
+            return None
+        pins = {(pin["role"], pin["artifact_ref"]): pin for outcome in outcomes.values()
+                for pin in outcome.provenance_basis.get("inputs", ())}
+        # A known withdrawal remains decisive when a different required input is unknown.
+        priority = {"INELIGIBLE": 0, "UNKNOWN": 1, "ELIGIBLE": 2}
+        decisive = min(outcomes.values(), key=lambda o: priority[o.status])
+        return Assessment(decisive.status, decisive.reason_code, {
+            **decisive.provenance_basis, "inputs": list(pins.values()),
+            "claims": {name: {"status": o.status, "reason_code": o.reason_code} for name, o in outcomes.items()}})
+
     def index_scientific_rows(self, rows):
         self._measurement_rows = {}
         for row in rows:
@@ -737,10 +752,9 @@ class EvidenceQuery:
                     if actual is None:
                         return Assessment("UNKNOWN", "ENDPOINT_UNBOUND", basis)
                     basis["reading"] = actual
-                    claims = self._output_claims(artifact_ref)
-                    for name, binding in claims.items():
-                        if actual.get("metric_id") in binding["metrics"]:
-                            return self._claim_assessment(artifact_ref, name, basis)
+                    support = self._metric_support(artifact_ref, actual.get("metric_id"), basis)
+                    if support is not None:
+                        return support
                 elif measurement.get("kind") != "source_record_count":
                     return Assessment("UNKNOWN", "MEASUREMENT_UNBOUND", basis)
             # The host can count a cited, admitted original directly. When the

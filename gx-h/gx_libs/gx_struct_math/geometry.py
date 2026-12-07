@@ -237,57 +237,14 @@ def check_chirality(
 
 
 def _connection_pair(conn, chain, res_a, atom_a, res_b, atom_b):
-    """Resolve each partner using its own deposited identifiers and any corroborating namespace."""
-    def matches(side, residue, atom):
-        def field(name):
-            return getattr(conn, f"ptnr{side}_{name}")
-
-        auth, label = field("auth_seq_id"), field("label_seq_id")
-        if (auth is None and label is None) or not (field("label_asym_id") or field("auth_asym_id")):
-            return False
-        if (field("auth_asym_id") not in ("", residue.auth_asym_id)
-                or field("label_asym_id") not in ("", residue.label_asym_id)):
-            return False
-        if (auth is not None and auth != residue.auth_seq_id) or (label is not None and label != residue.label_seq_id):
-            return False
-        if conn.partner_names:
-            label_atom, auth_atom, label_comp, auth_comp = conn.partner_names[side - 1]
-            if not (label_atom or auth_atom) or label_atom not in ("", atom.upper()) or label_comp not in ("", residue.comp_id):
-                return False
-            if auth_atom or auth_comp:
-                sites = [site for (name, alt), site in residue.sites.items()
-                         if name == atom and (not field("alt_id") or alt == field("alt_id"))]
-                if not any(auth_atom in ("", (site.auth_atom_id or site.atom_name).upper())
-                           and auth_comp in ("", site.auth_comp_id or residue.comp_id) for site in sites):
-                    return False
-        elif field("atom_id").upper() != atom.upper() or field("comp_id") not in ("", residue.comp_id):
-            return False
-        ins = normalize_ins_code(field("pdb_ins_code"))
-        if field("has_pdb_ins_code") or label is None:
-            return ins == normalize_ins_code(residue.ins_code)
-        return True
-
-    if not (conn.conn_type_id.startswith("covale") or conn.conn_type_id == "disulf"):
-        return None
-    def unique(side, residue, atom):
-        return [r for r in chain.residues if matches(side, r, atom)] == [residue]
-    for p, q in ((1, 2), (2, 1)):
-        if unique(p, res_a, atom_a) and unique(q, res_b, atom_b):
-            return getattr(conn, f"ptnr{p}_alt_id"), getattr(conn, f"ptnr{q}_alt_id")
+    if conn.covalent:
+        first = conn.resolve_partner(1, (chain,))
+        second = conn.resolve_partner(2, (chain,))
+        if (first, second) == ((res_a, atom_a), (res_b, atom_b)):
+            return conn.ptnr1_alt_id, conn.ptnr2_alt_id
+        if (first, second) == ((res_b, atom_b), (res_a, atom_a)):
+            return conn.ptnr2_alt_id, conn.ptnr1_alt_id
     return None
-
-
-def _same_crystal_instance(conn, crystal):
-    images = (conn.ptnr1_symmetry, conn.ptnr2_symmetry)
-    if "?" in images:
-        return None
-    if not crystal:
-        images = tuple("1_555" if image in (None, ".") else image for image in images)
-    for image in images:
-        number, _, translation = (image or "").partition("_")
-        if not number.isdigit() or len(translation) != 3 or not translation.isdigit():
-            return None
-    return images[0] == images[1]
 
 
 def check_specified_closure(
@@ -549,7 +506,7 @@ def check_specified_closure(
         pair = _connection_pair(conn, chain, res_a, atom_a_name, res_b, atom_b_name)
         if pair is None:
             continue
-        same = _same_crystal_instance(conn, struct.crystal_context)
+        same = struct.same_instance(conn)
         if same is True:
             selections.add(pair)
             matching_count += 1
@@ -560,24 +517,28 @@ def check_specified_closure(
                          "matching_original_struct_conn_count": deposited_count}
     def selected(res, name, side):
         variants = {pair[side] for pair in selections if pair[side]}
-        if not variants:
-            return res.atoms.get(name)
-        if len(variants) == 1:
-            atom = res.sites.get((name, variants.pop()))
-            if atom and atom.located:
-                return atom
-        return None
+        if len(variants) > 1:
+            return None
+        atom = res.applicable_site(name, next(iter(variants), ""))
+        return atom if atom and atom.located else None
+
     aa = selected(res_a, atom_a_name, 0)
     ab = selected(res_b, atom_b_name, 1)
+    carbon_side = 0 if atom_a_name.upper() == "C" or atom_b_name.upper() != "C" else 1
+    carbon_res = (res_a, res_b)[carbon_side]
+    residual_oxt = bool(chem == "head_to_tail_amide" and selected(carbon_res, "OXT", carbon_side))
 
-    def endpoint(residue: ResidueRecord, atom: str) -> dict[str, Any]:
+    def endpoint(residue: ResidueRecord, atom: str, side: int) -> dict[str, Any]:
         record = {"auth_seq_id": residue.auth_seq_id, "comp_id": residue.comp_id, "atom": atom}
         if resolved_measurement:
             record.update(auth_asym_id=residue.auth_asym_id, label_asym_id=residue.label_asym_id,
-                          label_seq_id=residue.label_seq_id, ins_code=residue.ins_code, index=residue.index)
+                          label_seq_id=residue.label_seq_id, ins_code=residue.ins_code, index=residue.index,
+                          connection_altlocs=sorted({pair[side] for pair in selections if pair[side]}))
         return record
 
-    endpoints = {"endpoint_a": endpoint(res_a, atom_a_name), "endpoint_b": endpoint(res_b, atom_b_name)}
+    endpoints = {"endpoint_a": endpoint(res_a, atom_a_name, 0), "endpoint_b": endpoint(res_b, atom_b_name, 1)}
+    if resolved_measurement:
+        endpoints["deposited_terminal_oxt_altlocs"] = sorted(alt for name, alt in carbon_res.sites if name == "OXT")
     if aa is None or ab is None:
         return {
             "chemistry": chem,
@@ -591,7 +552,7 @@ def check_specified_closure(
             "bond_length_angstrom": None,
             "bond_length_in_range": False,
             **connection_counts,
-            "residual_oxt_present": bool(res_a.has_oxt),
+            "residual_oxt_present": residual_oxt,
         }
 
     bond_len = _dist(aa.coord, ab.coord)
@@ -603,12 +564,11 @@ def check_specified_closure(
         c_res, c_atom, n_res, n_atom = res_a, aa, res_b, ab
     else:
         c_res, c_atom, n_res, n_atom = res_b, ab, res_a, aa
-    residual_oxt = bool(chem == "head_to_tail_amide" and c_res.has_oxt)
 
     angles: dict[str, float | None] = {}
     if chem == "head_to_tail_amide":
-        ca_last = c_res.atoms.get("CA")
-        ca_first = n_res.atoms.get("CA")
+        ca_last = selected(c_res, "CA", carbon_side)
+        ca_first = selected(n_res, "CA", 1 - carbon_side)
         angles["ca_c_n_deg"] = _angle_deg(ca_last.coord, c_atom.coord, n_atom.coord) if ca_last else None
         angles["c_n_ca_deg"] = _angle_deg(c_atom.coord, n_atom.coord, ca_first.coord) if ca_first else None
 
@@ -647,6 +607,7 @@ def check_clashes_and_hotspots(
     target_spec: Mapping[str, Any] | None = None,
     reference_structure: ParsedStructure | None = None,
     target_chain_map: TargetChainMap | None = None,
+    closure: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Decoupled intra-ring clash, cross-interface severe clash (< 2.0 A), and
     clash-filtered hotspot contact (< 4.0 A excluding < 2.0 A interpenetration).
@@ -659,7 +620,26 @@ def check_clashes_and_hotspots(
     if lig is None:
         raise ValueError(f"Ligand chain {ligand_chain_id!r} not found")
 
-    # 1) Intra-ring clashes (separated by >= 2 sequence positions, ignoring closing bond pair 0 <-> L-1)
+    # Known non-sequential neighbours come from this model's bond records or
+    # the evaluated polymer closure (including a method's geometry-only ring).
+    bonded = set()
+    for conn in struct.struct_conns:
+        if conn.covalent and struct.same_instance(conn):
+            first, second = (conn.resolve_partner(side, (lig,)) for side in (1, 2))
+            if first and second:
+                bonded.add(frozenset((first[0].index, second[0].index)))
+    if closure and closure.get("verdict") == "PASS":
+        pair = set()
+        for key in ("endpoint_a", "endpoint_b"):
+            end = closure.get(key) or {}
+            if "index" in end:
+                pair.add(end["index"])
+            else:
+                matches = [r.index for r in lig.residues if r.auth_seq_id == end.get("auth_seq_id")]
+                if len(matches) == 1:
+                    pair.add(matches[0])
+        if len(pair) == 2:
+            bonded.add(frozenset(pair))
     n_lig = lig.length
     intra_all_atom: list[dict[str, Any]] = []
     intra_backbone_only: list[dict[str, Any]] = []
@@ -668,8 +648,7 @@ def check_clashes_and_hotspots(
         ri = lig.residues[i]
         hi_atoms = ri.heavy_atoms(include_backbone=True, include_sidechain=True)
         for j in range(i + 2, n_lig):
-            # Skip ring-closure neighbors (first and last residue for head-to-tail macrocycle)
-            if i == 0 and j == n_lig - 1:
+            if frozenset((i, j)) in bonded:
                 continue
             rj = lig.residues[j]
             hj_atoms = rj.heavy_atoms(include_backbone=True, include_sidechain=True)

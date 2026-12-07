@@ -1658,6 +1658,7 @@ def verify_staged_job_outputs(
                 ligand_chain_id=eval_chain_id,
                 receptor_chain_id=None if target_only or legacy_single_target else rec_id,
                 hotspots=object_target_intent["hotspots"],
+                closure=closure_rep,
                 clash_cutoff_angstrom=clash_cutoff,
                 hotspot_contact_cutoff_angstrom=contact_cutoff,
                 min_hotspot_hits=min_hs,

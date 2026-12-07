@@ -832,27 +832,16 @@ def _audit_job_structure_hotspots(
     try:
         raw_text = assets.read_bytes(chosen[0], expected_sha256=chosen[1]).decode("utf-8", errors="replace")
         parsed = _sm.parse_structure_text(raw_text, source_path=str(chosen[2]), strip_origin_sidechains=True)
-        rec_chains = [
-            str(e.get("chain"))
-            for e in (spec.get("entities") or ())
-            if isinstance(e, dict) and e.get("role") in ("target", "receptor") and e.get("chain")
-        ]
-        if not rec_chains or len(parsed.chains) < 2:
+        from .sci_verification import _extract_target_intent, _infer_ligand_and_receptor_chains
+        bound = _extract_target_intent(spec)
+        structure = spec.get("structure") or {}
+        ts_struct_sha = structure.get("sha256")
+        if ts_struct_sha == chosen[1] and structure.get("model") is not None:
+            parsed = parsed.select_model(structure["model"])
+        rec_id, lig_id = _infer_ligand_and_receptor_chains(
+            parsed, locked_receptors=bound["target_chains"], bound_binders=bound["binder_chains"])
+        if not bound["target_chains"] or not rec_id or not lig_id:
             return None
-        rec_id = next((c for c in rec_chains if parsed.chain(c) is not None), None)
-        if rec_id is None:
-            return None
-        rec_chain_set = set(rec_chains)
-        other_chains = [c for cid, c in parsed.chains.items() if cid not in rec_chain_set]
-        if not other_chains:
-            other_chains = [c for cid, c in parsed.chains.items() if cid != rec_id]
-        if not other_chains:
-            return None
-        lig_chain = min(other_chains, key=lambda c: c.length)
-        rec_chain = parsed.chain(rec_id)
-        if rec_chain is None:
-            return None
-        ts_struct_sha = str((spec.get("structure") or {}).get("sha256") or "").strip() if isinstance(spec.get("structure"), Mapping) else ""
         if target_struct_cache is not None and ts_struct_sha and ts_struct_sha in target_struct_cache:
             bound_target_struct = target_struct_cache[ts_struct_sha]
         else:
@@ -861,8 +850,8 @@ def _audit_job_structure_hotspots(
                 target_struct_cache[ts_struct_sha] = bound_target_struct
         audit = _sm.check_clashes_and_hotspots(
             parsed,
-            ligand_chain_id=lig_chain.chain_id,
-            receptor_chain_id=rec_chain.chain_id,
+            ligand_chain_id=lig_id,
+            receptor_chain_id=rec_id,
             hotspots=spec.get("hotspot_residues") or (),
             clash_cutoff_angstrom=clash_cutoff,
             hotspot_contact_cutoff_angstrom=contact_cutoff,

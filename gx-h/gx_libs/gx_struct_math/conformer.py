@@ -1,43 +1,56 @@
-"""Compare the deposited facts of coordinates connected by an explicit artifact handoff."""
+"""Compare the evaluated sites and bonds on an explicitly bound coordinate handoff."""
 from __future__ import annotations
 
-from decimal import Decimal, InvalidOperation
+from collections import Counter
+import math
 
-import gemmi
-
-
-def _value(tag, token):
-    if token in (".", "?"):
-        return ("missing", token)
-    text = gemmi.cif.as_string(token)
-    if tag.startswith(("_atom_site.cartn_", "_cell.length_", "_cell.angle_")) or tag in {
-            "_atom_site.occupancy", "_atom_site.b_iso_or_equiv", "_struct_conn.pdbx_dist_value"}:
-        try:
-            number = Decimal(text)
-            if number.is_finite():
-                return ("number", number)
-        except InvalidOperation:
-            pass
-    return ("text", text)
+from .parser import parse_structure_text
 
 
-def coordinate_facts(data):
-    """Identity of the deposited sites, bonds and crystal frame on an admitted coordinate handoff."""
-    try:
-        block = gemmi.cif.read_string(data).sole_block()
-    except ValueError:
-        block = gemmi.read_pdb_string(data).make_mmcif_block()
-    if not block.find_values("_atom_site.Cartn_x"):
-        raise ValueError("No deposited atom coordinates")
-    categories = {}
-    for category in ("_atom_site.", "_struct_conn.", "_cell.", "_symmetry.", "_space_group_symop."):
-        table = block.find_mmcif_category(category)
-        if not table:
+def _partner(conn, side, model):
+    """An end of an undirected bond, including its atom alternate and crystal instance."""
+    def value(field):
+        return getattr(conn, f"ptnr{side}_{field}")
+
+    image = value("symmetry")
+    op = model.image_operation(image)
+    site = conn.resolve_partner(side, model.chains.values())
+    symmetry = op.triplet() if op is not None else ("unknown", image)
+    if site:
+        r, name = site
+        return (r.auth_asym_id, r.label_asym_id, r.auth_seq_id, r.label_seq_id, r.ins_code,
+                name, r.comp_id, value("alt_id"), symmetry)
+    return (value("auth_asym_id"), value("label_asym_id"), value("auth_seq_id"),
+            value("label_seq_id"), value("pdb_ins_code"), value("atom_id"), value("comp_id"),
+            conn.partner_names[side-1] if conn.partner_names else (), value("alt_id"),
+            symmetry)
+
+
+def _model_facts(model, chains):
+    # Use the same atom instances and selected model as measurement. A repeated
+    # instance remains a repeated deposition; the file's row numbers are immaterial.
+    atoms = Counter(
+        (a.auth_asym_id, a.label_asym_id, a.auth_seq_id, a.ins_code, a.label_seq_id,
+         a.comp_id, a.atom_name, a.auth_atom_id or a.atom_name, a.auth_comp_id or a.comp_id,
+         a.alt_id, a.element, a.occupancy,
+         tuple(x if math.isfinite(x) else None for x in a.coord))
+        for a in model.raw_atoms if not chains or a.auth_asym_id in chains or a.label_asym_id in chains
+    )
+    if not atoms:
+        raise ValueError("No evaluated atom coordinates")
+    bonds = Counter()
+    for conn in model.struct_conns:
+        if not conn.covalent:
             continue
-        descriptive = {"_atom_site.id", "_struct_conn.id", "_struct_conn.details",
-                       "_struct_conn.pdbx_dist_value", "_cell.entry_id", "_symmetry.entry_id"}
-        fields = [(tag.lower(), i) for i, tag in enumerate(table.tags) if tag.lower() not in descriptive]
-        ordered = sorted(fields)
-        categories[category.lower()] = (tuple(tag for tag, _ in ordered),
-            sorted(tuple(_value(tag, row[i]) for tag, i in ordered) for row in table))
-    return categories
+        ends = [_partner(conn, side, model) for side in (1, 2)]
+        if chains and not all(end[0] in chains or end[1] in chains for end in ends):
+            continue
+        bonds[(conn.conn_type_id, frozenset(ends))] += 1
+    return atoms, bonds
+
+
+def coordinate_facts(data, *, model_id=None, chains=()):
+    """Compare one bound model, a deposited representative, or the unresolved ensemble."""
+    model = parse_structure_text(data.decode("utf-8"), model_id=model_id)
+    models = model.models if model.models and not model.representative_model_id else {model.model_id: model}
+    return {number: _model_facts(member, chains) for number, member in models.items()}

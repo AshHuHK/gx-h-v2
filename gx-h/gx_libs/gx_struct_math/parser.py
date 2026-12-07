@@ -107,6 +107,12 @@ class ResidueRecord:
     has_oxt: bool = False
     sites: dict[tuple[str, str], AtomRecord] = field(default_factory=dict)
 
+    def applicable_site(self, name: str, alt: str) -> AtomRecord | None:
+        """A common (blank altloc) atom belongs to each explicitly selected conformation."""
+        if not alt:
+            return self.atoms.get(name)
+        return self.sites.get((name, alt)) or self.sites.get((name, ""))
+
     @property
     def one_letter(self) -> str:
         c = self.comp_id.upper()
@@ -210,6 +216,42 @@ class StructConnRecord:
     # Each partner retains its deposited (label atom, author atom, label component, author component).
     partner_names: tuple[tuple[str, str, str, str], ...] = ()
 
+    @property
+    def covalent(self):
+        return self.conn_type_id.startswith("covale") or self.conn_type_id == "disulf"
+
+    def resolve_partner(self, side: int, chains):
+        """Identify the deposited residue and atom using both namespaces when present."""
+        def field(name):
+            return getattr(self, f"ptnr{side}_{name}")
+
+        auth_chain, label_chain = field("auth_asym_id"), field("label_asym_id")
+        auth, label = field("auth_seq_id"), field("label_seq_id")
+        if not (auth_chain or label_chain) or (auth is None and label is None):
+            return None
+        names = self.partner_names[side - 1] if self.partner_names else (field("atom_id"), "", field("comp_id"), "")
+        label_atom, auth_atom, label_comp, auth_comp = names
+        alt = field("alt_id")
+        matches = []
+        for chain in chains:
+            for res in chain.residues:
+                if (auth_chain not in ("", res.auth_asym_id) or label_chain not in ("", res.label_asym_id)
+                        or auth not in (None, res.auth_seq_id) or label not in (None, res.label_seq_id)
+                        or label_comp not in ("", res.comp_id)):
+                    continue
+                if (field("has_pdb_ins_code") or label is None) and field("pdb_ins_code") != res.ins_code:
+                    continue
+                if auth_atom or auth_comp:
+                    atoms = {a.atom_name for a in res.sites.values() if (not alt or a.alt_id in ("", alt))
+                             and label_atom in ("", a.atom_name)
+                             and auth_atom in ("", (a.auth_atom_id or a.atom_name).upper())
+                             and auth_comp in ("", a.auth_comp_id or res.comp_id)}
+                else:
+                    atoms = {label_atom} if label_atom else set()
+                matches.extend((res, atom) for atom in atoms)
+        return matches[0] if len(matches) == 1 else None
+
+
 
 
 @dataclass
@@ -224,9 +266,27 @@ class ParsedStructure:
 
     models: dict[str, ParsedStructure] = field(default_factory=dict)
     crystal_context: bool = False
+    symmetry_ops: dict[str, gemmi.Op] = field(default_factory=dict)
     raw_atoms: tuple[AtomRecord, ...] = ()
     deposited_connections: frozenset[StructConnRecord] = frozenset()
     representative_model_id: str | None = None
+
+    def image_operation(self, code: str | None) -> gemmi.Op | None:
+        """Resolve a deposited site-symmetry operator and its unit-cell translation."""
+        if code in (None, "."):
+            return None if self.crystal_context else gemmi.Op()
+        identifier, separator, shift = code.partition("_")
+        operation = self.symmetry_ops.get(identifier)
+        if operation is None or not separator:
+            return operation
+        if len(shift) == 3 and shift.isascii() and shift.isdigit():
+            return operation.translated([(int(digit) - 5) * operation.DEN for digit in shift])
+        return None
+
+    def same_instance(self, conn: StructConnRecord) -> bool | None:
+        first = self.image_operation(conn.ptnr1_symmetry)
+        second = self.image_operation(conn.ptnr2_symmetry)
+        return None if first is None or second is None else first == second
 
     def select_model(self, number: int | str) -> ParsedStructure:
         key = str(number)
@@ -314,6 +374,29 @@ def _extract_cif_loops(text: str) -> dict[str, tuple[list[str], list[list[str]]]
         categories[prefix.rstrip(".").lower()] = (fields, [
             [v if v in ("?", ".") else gemmi.cif.as_string(v) for v in row] for row in table])
     return categories
+
+
+def _crystal_operators(loops):
+    """Explicit CIF operation IDs take precedence over the declared space-group setting."""
+    for prefix, expression in (("_space_group_symop", "operation_xyz"), ("_symmetry_equiv", "pos_as_xyz")):
+        if prefix in loops:
+            tags, rows = loops[prefix]
+            out = {}
+            if prefix + ".id" in tags and prefix + "." + expression in tags:
+                for row in rows:
+                    try:
+                        out[row[tags.index(prefix + ".id")]] = gemmi.Op(row[tags.index(prefix + "." + expression)])
+                    except (ValueError, RuntimeError):
+                        continue
+            return out
+    for prefix, key in (("_space_group", "name_h-m_alt"), ("_symmetry", "space_group_name_h-m")):
+        tags, rows = loops.get(prefix, ((), ()))
+        if rows and prefix + "." + key in tags:
+            group = gemmi.find_spacegroup_by_name(rows[0][tags.index(prefix + "." + key)])
+            if group:
+                return {str(i): op for i, op in enumerate(group.operations(), 1)}
+    # Standard identity operator when only a coordinate frame is supplied.
+    return {"1": gemmi.Op()}
 
 
 def _finalize_chains(
@@ -707,12 +790,13 @@ def parse_mmcif_text(
                 )
             )
 
-    context = any(k in loops for k in ("_space_group", "_symmetry", "_space_group_symop", "_cell"))
+    context = any(k in loops for k in ("_space_group", "_symmetry", "_space_group_symop", "_symmetry_equiv", "_cell"))
+    operators = _crystal_operators(loops)
     def build(number, atoms):
         chains, occ0, _ = _finalize_chains(atoms, construct_by_label_asym=construct_by_label_asym,
             construct_by_entity=construct_by_entity, entity_by_label_asym=entity_by_label_asym)
         return ParsedStructure("mmcif", chains, conns, source_path, number, occ0,
-                               crystal_context=context, raw_atoms=tuple(atoms), deposited_connections=frozenset(conns))
+                               crystal_context=context, symmetry_ops=operators, raw_atoms=tuple(atoms), deposited_connections=frozenset(conns))
     models = {number: build(number, atoms) for number, atoms in model_atoms.items()}
     cols, rows = loops.get("_pdbx_nmr_representative", ([], []))
     declared = {row[cols.index("_pdbx_nmr_representative.conformer_id")] for row in rows

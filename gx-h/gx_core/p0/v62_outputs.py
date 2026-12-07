@@ -135,7 +135,24 @@ def _is_coordinate_item(item):
     return media in COORDINATE_MEDIA or item.get("kind") in COORDINATE_KINDS
 
 
-def _trace_coordinate_subjects(conn, assets, ref, chemistry, *, visited=frozenset()):
+def _settled_coordinate_selection(assets, completion, output):
+    """Recover the same selected model and chain instances that were measured at settlement."""
+    receipt = completion.get("sci_verification_receipt") or {}
+    if not receipt.get("artifact_ref") or not output:
+        return {}
+    try:
+        doc = json.loads(assets.read_bytes(receipt["artifact_ref"], expected_sha256=receipt["sha256"]))
+    except (GxError, OSError, ValueError):
+        return None
+    for row in (doc.get("layer3_coordinate_recomputation") or {}).get("structures", ()):
+        if (row.get("output_name"), row.get("sha256")) == (output["output_name"], output["sha256"]):
+            chains = {row.get("receptor_chain"), row.get("ligand_chain"), *row.get("evaluated_target_chains", {})}
+            return {"model_id": (row.get("model_selection") or {}).get("model"),
+                    "chains": tuple(sorted(ch for ch in chains if ch))}
+    return {}
+
+
+def _trace_coordinate_subjects(conn, assets, ref, chemistry, *, visited=frozenset(), producer=None):
     """Follow the actual coordinate handoff to its bound cohort row or its new conformer."""
     if ref in visited:
         return False, []
@@ -145,7 +162,7 @@ def _trace_coordinate_subjects(conn, assets, ref, chemistry, *, visited=frozense
         return False, []
     if not item.get("job_id") or not _is_coordinate_item(item):
         return False, []
-    producer = manifest.read_manifest(conn, item["job_id"], missing_ok=True)
+    producer = producer or manifest.read_manifest(conn, item["job_id"], missing_ok=True)
     completion = (producer or {}).get("completion") or {}
     produced = completion.get("outputs", ())
     structure = next((o for o in produced if o["artifact_ref"] == ref), None)
@@ -210,19 +227,26 @@ def _trace_coordinate_subjects(conn, assets, ref, chemistry, *, visited=frozense
     unresolved_same = False
     unresolved_parent = False
     out_facts = None
+    out_scope = _settled_coordinate_selection(assets, completion, structure) if coord_pins else {}
     for pin, pitem in coord_pins:
         pref = pin["artifact_ref"]
         parent_sha = pin.get("sha256") or pitem.get("sha256")
-        same = parent_sha == out_sha
+        p_manifest = manifest.read_manifest(conn, pitem["job_id"], missing_ok=True) if pitem.get("job_id") else None
+        p_completion = (p_manifest or {}).get("completion") or {}
+        p_output = next((o for o in p_completion.get("outputs", ()) if o["artifact_ref"] == pref), None)
+        p_scope = _settled_coordinate_selection(assets, p_completion, p_output)
+        if p_scope is None or out_scope is None:
+            return False, []
+        same = parent_sha == out_sha and p_scope == out_scope
         if not same:
             from gx_struct_math.conformer import coordinate_facts
             try:
                 if out_facts is None:
-                    out_facts = coordinate_facts(assets.read_bytes(ref, expected_sha256=out_sha))
-                same = out_facts == coordinate_facts(assets.read_bytes(pref, expected_sha256=parent_sha))
+                    out_facts = coordinate_facts(assets.read_bytes(ref, expected_sha256=out_sha), **out_scope)
+                same = out_facts == coordinate_facts(assets.read_bytes(pref, expected_sha256=parent_sha), **p_scope)
             except (GxError, OSError, ValueError, RuntimeError, UnicodeError):
                 return False, []
-        _, candidates = _trace_coordinate_subjects(conn, assets, pref, chemistry, visited=next_visited)
+        _, candidates = _trace_coordinate_subjects(conn, assets, pref, chemistry, visited=next_visited, producer=p_manifest)
         if not candidates:
             for cpin, citem in cohort_pins:
                 try:

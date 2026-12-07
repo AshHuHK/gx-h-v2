@@ -605,42 +605,41 @@ def build_projection(
             destination.append(projected)
 
     # 2. Anchored enzyme literature extractions/reviews recorded at event_id <= through_event
-    ev_rows = conn.execute(
-        """SELECT a.artifact_ref, a.sha256, a.kind, MIN(e.event_id) AS first_event
-           FROM events e
-           JOIN artifacts a ON a.run_id = e.run_id AND a.artifact_ref = e.subject_id
-           WHERE e.run_id = ?
-             AND e.event_id <= ?
-             AND e.kind IN ('v62.source.extracted', 'v62.source.reviewed')
-             AND a.published = 1
-             AND a.kind IN ('v62_source_extraction', 'v62_evidence_review')
-           GROUP BY a.artifact_ref, a.sha256, a.kind
-           ORDER BY first_event ASC, a.artifact_ref ASC""",
-        (run_id, through_event),
-    ).fetchall()
+    from .v62_sources import claim_ground
+    from ..errors import VersionImmutable
+    ev_rows = conn.execute("""SELECT subject_id FROM events WHERE run_id=? AND event_id<=?
+        AND kind IN ('v62.source.extracted','v62.source.reviewed') ORDER BY event_id""", (run_id, through_event))
 
-    attributions: list[dict[str, Any]] = []
-    for row in ev_rows:
+    attributions = []
+    reviewed = set()
+    released_extractions = set()
+    for (ref,) in ev_rows:
         try:
-            doc = json.loads(assets.read_bytes(row["artifact_ref"], expected_sha256=row["sha256"]))
-        except Exception:
+            doc = claim_ground(conn, run_id, ref, "run", through_event, allow_retracted=True)
+        except VersionImmutable:
             continue
-        if not isinstance(doc, dict):
-            continue
-        if doc.get("anchor_status") not in (None, "VERBATIM") and doc.get("verdict") != "SUPPORTED":
+        if not doc or doc["anchor_status"] != "VERBATIM":
             continue
         attr_cls = _extract_attribution_class(doc)
-        if attr_cls is None or evidence_query.assess(doc.get("source_ref"), "ENDORSE_QUALITATIVE").status != "ELIGIBLE":
+        if not attr_cls or evidence_query.assess(doc["source_ref"], "ENDORSE_QUALITATIVE").status != "ELIGIBLE":
+            continue
+        if doc["review_ref"]:
+            if doc["evidence_ref"] not in released_extractions:
+                continue
+            reviewed.add(doc["evidence_ref"])
+        else:
+            released_extractions.add(ref)
+        if evidence_query.source(ref).status != "ELIGIBLE":
             continue
         attributions.append({
-            "evidence_ref": row["artifact_ref"],
-            "evidence_sha256": row["sha256"],
+            "evidence_ref": ref,
+            "evidence_sha256": doc["sha256"],
             "source_ref": doc.get("source_ref"),
             "source_sha256": doc.get("source_sha256"),
             "segment_id": doc.get("segment_id"),
             "locator": doc.get("locator") or doc.get("label"),
             "attribution_class": attr_cls,
-            "extraction_ref": doc.get("evidence_ref", row["artifact_ref"]),
+            "extraction_ref": doc["evidence_ref"],
             "direction": doc.get("direction"), "status": doc.get("status"), "verdict": doc.get("verdict"),
             "review_note": doc.get("note"), "quote": doc.get("quote"),
             "source_coverage": doc.get("source_coverage") or doc.get("text_coverage"),
@@ -650,9 +649,13 @@ def build_projection(
         })
 
     disputed = {item["extraction_ref"] for item in attributions if item["status"] == "DISPUTED"}
+    supported = {item["extraction_ref"] for item in attributions if item["verdict"] == "SUPPORTED"}
     for item in attributions:
         item["disputed"] = item["extraction_ref"] in disputed
-        item["supports_attribution"] = item["direction"] == "supports" and not item["disputed"]
+        item["supports_attribution"] = (item["direction"] == "supports" and not item["disputed"]
+                                       and (item["extraction_ref"] not in reviewed or item["extraction_ref"] in supported))
+        if item["extraction_ref"] in reviewed and item["extraction_ref"] not in disputed | supported:
+            item["review_support"] = "UNASSESSED"
         item["supports_single_enzyme_kinetics"] = (
             item["supports_attribution"] and item["attribution_class"] in SINGLE_ENZYME_ATTRIBUTION_CLASSES)
 
@@ -917,7 +920,7 @@ def render_markdown(summary: Mapping[str, Any], *, zh: bool = True) -> str:
         for a in attributions:
             lines.append(
                 f"| {a['evidence_ref']} | {a.get('locator') or a.get('segment_id') or '—'} | "
-                f"`{a['attribution_class']}` | {'Yes' if a['supports_single_enzyme_kinetics'] else 'No'} | {a.get('direction') or '—'} · {a.get('verdict') or a.get('status') or '—'}{' · DISPUTED' if a.get('disputed') else ''} |"
+                f"`{a['attribution_class']}` | {'Yes' if a['supports_single_enzyme_kinetics'] else 'No'} | {a.get('direction') or '—'} · {a.get('review_support') or a.get('verdict') or a.get('status') or '—'}{' · DISPUTED' if a.get('disputed') else ''} |"
             )
         lines.append("")
     return "\n".join(lines).rstrip() + "\n"

@@ -558,6 +558,43 @@ def _extract_operand_provenance(art_doc, ptr, value, *, role, default_unit=None,
     }
 
 
+def _cited_input_endpoint(conn, run_id, detail, row, job_record, source_type):
+    """Authenticate an attributed scalar against the operand actually bound to its producer."""
+    from . import scientific_units, v621_metrics, v62_outputs
+
+    output = next((o for o in (job_record.get("completion") or {}).get("outputs", ())
+                   if o["artifact_ref"] == detail.get("artifact_ref")), {})
+    reading_id = detail.get("metric_id")
+    clauses = [clause for clause in output.get("claim_dependencies", {}).values() if reading_id in clause["metrics"]]
+    pins = [p for clause in clauses for p in clause["inputs"]] if clauses else output.get("source_inputs", ())
+    candidates = {}
+    for pin in pins:
+        cited = row.get("source_ref")
+        if cited and cited != pin["artifact_ref"]:
+            continue
+        endpoint = pin.get("endpoint") or row.get("source_metric_ref") or row.get("source_endpoint")
+        if not cited and not endpoint:
+            continue
+        for original in v621_metrics.from_output(conn, run_id, pin["artifact_ref"]):
+            if original["schema"] != v621_metrics.SCHEMA or (endpoint and endpoint not in (
+                    original["metric_id"], original["metric_ref"])):
+                continue
+            # Equal numbers alone cannot select a metric from a multi-endpoint source.
+            candidates[original["metric_ref"]] = (pin, original)
+    if len(candidates) != 1:
+        return None
+    pin, original = next(iter(candidates.values()))
+    rule = {"operator": "==", "threshold": original.get("raw_value", original["value"]), "unit": original["unit"]}
+    if scientific_units.assess_reading(detail.get("raw_value", detail["value"]), rule,
+                                       unit=detail["unit"]) != "MET":
+        return None
+    activity = v62_outputs.classify(conn, run_id, pin["artifact_ref"], through_event=detail.get("provenance_cursor"))
+    if _normalize_source_type(activity.get("nature")) != source_type:
+        return None
+    return {"artifact_ref": pin["artifact_ref"], "sha256": pin["sha256"], "metric_ref": original["metric_ref"],
+            "metric_id": original["metric_id"], "source_type": source_type}
+
+
 def _resolve_reading_provenance(conn, run_id, detail, src, *, manifest_cache, artifact_cache, doc_cache):
     """Derive multidimensional provenance (source_type, scale, conditions, operands, capability) read-only."""
     from ..artifacts import ArtifactService
@@ -632,14 +669,16 @@ def _resolve_reading_provenance(conn, run_id, detail, src, *, manifest_cache, ar
         capability = f"{m_obj['id']}@{m_obj.get('version', '')}".rstrip("@")
 
     # 1) Authoritative source_type: strictly separates model_prediction vs experimental_measurement vs derived_analysis.
-    source_type = (
-        _normalize_source_type(detail.get("source_type"))
-        or _normalize_source_type(detail.get("nature"))
-        or (_normalize_source_type(detail.get("scope", {}).get("source_type")) if isinstance(detail.get("scope"), dict) else None)
-        or (_normalize_source_type(row_doc.get("source_type")) if isinstance(row_doc, dict) else None)
-    )
-    if source_type is None:
-        source_type = _normalize_source_type(decl.get("nature"))
+    activity_type = _normalize_source_type(decl.get("nature") or detail.get("nature"))
+    row_type = _normalize_source_type(row_doc.get("source_type")) if isinstance(row_doc, dict) else None
+    source_type = (activity_type or _normalize_source_type(detail.get("source_type"))
+                   or _normalize_source_type((detail.get("scope") or {}).get("source_type")))
+    citation = None
+    if (activity_type == "derived_analysis" and row_type and row_type != activity_type and primary_ptr
+            and not is_multi_operand and job_record):
+        citation = _cited_input_endpoint(conn, run_id, detail, row_doc, job_record, row_type)
+        if citation:
+            source_type = citation["source_type"]
     if source_type is None:
         origin = art_meta.get("origin")
         kind = str(art_meta.get("kind") or "").lower()
@@ -809,6 +848,7 @@ def _resolve_reading_provenance(conn, run_id, detail, src, *, manifest_cache, ar
 
     return {
         "source_type": source_type,
+        "source_endpoint": citation,
         "scale": scale,
         "conditions": conditions,
         "operands": operands,
@@ -872,6 +912,7 @@ def build_formal_readings(conn, run_id, selected, metric_details, inventory):
             "display": detail.get("display"),
             "unit": detail.get("unit"),
             "source_type": prov["source_type"],
+            **({"source_endpoint": prov["source_endpoint"]} if prov["source_endpoint"] else {}),
             "scale": prov["scale"],
             "conditions": prov["conditions"],
             "operands": prov["operands"],

@@ -374,18 +374,16 @@ def _bind_rule(contract, name, rule, *, cohort_outputs, upstream, subjects, chem
     return binding
 
 
-def declared_endpoint_sources(output, roles, claims):
-    """Complete declared metric dependencies only where the consumed source is identifiable."""
+def endpoint_dependencies(output, inputs, claims):
+    """Bind the declared data inputs of scalar endpoints not covered by a finer claim."""
     covered = {metric for clause in claims.values() for metric in clause.get("metrics", ())}
-    missing = sorted(set(output.get("metric_specs", ())) - covered)
-    if not missing or not roles:
-        return claims
-    # Each file-level source is an activity input. Only a unique instance proves
-    # which one supports an otherwise-unassigned scalar from this output.
-    unique = len(set(roles.values())) == 1
-    return {**claims, **{
-        metric: {"metrics": [metric], "required_roles": sorted(roles) if unique else []}
-        for metric in missing if metric not in claims}}
+    missing = set(output.get("metric_specs", ())) - covered
+    roles = output.get("source_roles")
+    if roles is None:
+        # A legacy output with just one actual data instance has unambiguous custody.
+        roles = [pin["role"] for pin in inputs] if len({pin["artifact_ref"] for pin in inputs}) == 1 else []
+    return bind_claim_dependencies({metric: {"metrics": [metric], "required_roles": roles}
+                                    for metric in sorted(missing)}, inputs)
 
 
 def freeze_claim_bindings(conn, contract, bound, declarations, *, chemistry):
@@ -406,8 +404,9 @@ def freeze_claim_bindings(conn, contract, bound, declarations, *, chemistry):
         roles = port_roles.get(endpoint, bound)
         metric = rule.get("metric_id", name)
         declared_claims = (contract.get("claim_dependencies") or {}).get(endpoint, {})
-        owners = [clause for key, clause in declared_claims.items()
-                  if key == name or metric in clause.get("metrics", ())]
+        owners = [clause for clause in declared_claims.values() if metric in clause.get("metrics", ())]
+        if not owners and name in declared_claims and not declared_claims[name].get("metrics"):
+            owners = [declared_claims[name]]
         if owners:
             roles = {role for clause in owners for field in ("required_roles", "optional_roles")
                      for role in clause.get(field, ())}
@@ -424,17 +423,9 @@ def freeze_claim_bindings(conn, contract, bound, declarations, *, chemistry):
         binding = _bind_rule(contract, name, rule, cohort_outputs=generated, upstream=upstream,
                              subjects=subjects, chemistry=chemistry, inputs=consumed)
         if owners or endpoint in declared_roles:
-            # A declared operand combination belongs to this endpoint. A single-source
-            # output is also unambiguous; other multi-source ports require finer declarations.
-            decision_roles = {contract.get("criteria_role"), contract.get("target_role")}
-            support = consumed.values() if owners or len(roles) == 1 else (
-                ref for role, ref in consumed.items() if role in decision_roles)
-            binding["support_refs"] = sorted(set(support))
-            if name in declared_claims and metric not in declared_claims[name].get("metrics", ()):
-                owner = dependencies[endpoint][name]
-                dependencies[endpoint][name] = dict(owner, metrics=[*owner.get("metrics", ()), metric])
-            elif not owners and len(roles) == 1:
-                dependencies.setdefault(endpoint, {})[name] = {"required_roles": sorted(roles), "metrics": [metric]}
+            binding["support_refs"] = sorted(set(consumed.values()))
+            if name in declared_claims and not declared_claims[name].get("metrics"):
+                dependencies[endpoint][name] = dict(declared_claims[name], metrics=[metric])
         bindings[name] = binding
     contract["claim_bindings"] = bindings
     if dependencies:
@@ -715,10 +706,11 @@ def bind_published(admission, outputs):
             item.update(_binding(admission, item))
             port = next(d for d in admission["output_declarations"] if d["name"] == item["declaration_name"])
             declared = (admission.get("science_contract", {}).get("claim_dependencies") or {}).get(port["name"], {})
-            roles = {pin["role"]: pin["artifact_ref"] for pin in item["source_inputs"]}
-            claims = declared_endpoint_sources(port, roles, declared)
-            if claims:
-                item["claim_dependencies"] = bind_claim_dependencies(claims, admission["inputs"])
+            if declared:
+                item["claim_dependencies"] = bind_claim_dependencies(declared, admission["inputs"])
+            endpoints = endpoint_dependencies(port, admission["inputs"], declared)
+            if endpoints:
+                item["endpoint_dependencies"] = endpoints
 
 
 def _frozen_nature(admission, output):

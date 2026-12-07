@@ -373,7 +373,8 @@ def _reference_sections(query, originals, facts):
                     summary=r.get("text") if r["delivery_kind"] == "SUMMARY" else None))
     for fact in facts:
         source = fact["source_ref"]
-        if query.assess(source, "ENDORSE_QUALITATIVE").status == "ELIGIBLE":
+        if (query.assess(source, "ENDORSE_QUALITATIVE").status == "ELIGIBLE"
+                and query.source(fact["ref"]).status == "ELIGIBLE"):
             links.append(ClaimLink(claim=fact["claim"], source_ref=source, source_sha256=fact["source_sha256"],
                 record_ref=fact["ref"], locator=fact["segment_id"], direction=fact["direction"],
                 verdict=fact.get("verdict")))
@@ -571,6 +572,9 @@ def _build_view(conn, rid, directory, invocation, close, query, *, signoff_curso
         material_counts=counts, inventory_summary=result.get("source_inventory_summary", ""),
         measurements=(result.get("evidence_table") or {}).get("rows", []))
     review_refs = set(originals)
+    review_refs.update(fact["ref"] for fact in bound)
+    for entry in (enzyme_summary or {}).get("literature_attributions", ()):
+        review_refs.update((entry["source_ref"], entry["extraction_ref"], entry["evidence_ref"]))
     metric_inputs = [
         *(pin for outcome in metric_support.values() for pin in outcome.provenance_basis["inputs"]),
         *job_metric_inputs,

@@ -341,6 +341,7 @@ class EvidenceQuery:
         self._endpoint_rows = {}
         self._claim_bindings = {}
         self._declared_output_endpoints = {}
+        self._endpoint_dependencies = {}
         self.prepare_slice_origins = False
 
     @classmethod
@@ -546,7 +547,7 @@ class EvidenceQuery:
     def _output_claims(self, ref):
         from adapters.scientific.method_contracts import compatible_contract
         from . import manifest
-        from .v62_outputs import bind_claim_dependencies, declared_endpoint_sources
+        from .v62_outputs import bind_claim_dependencies, endpoint_dependencies
 
         if ref in self._claim_bindings:
             return self._claim_bindings[ref]
@@ -571,14 +572,11 @@ class EvidenceQuery:
                     cap = admission["capability"]
                     contract = compatible_contract(f"{cap['id']}@{cap['version']}")
                 declarations = contract.get("claim_dependencies", {}).get(output["output_name"], {})
-                roles = {pin["role"]: pin["artifact_ref"] for pin in admission["inputs"]
-                         if port.get("source_roles") is None or pin["role"] in port["source_roles"]}
                 claims = bind_claim_dependencies(declarations, admission["inputs"])
-                inferred = bind_claim_dependencies(declared_endpoint_sources(port, roles, declarations), admission["inputs"])
-                # Both the historical (explicit only) and current completion formats
-                # must match the exact admitted operands and the release declaration.
+                # Older completions mixed inferred endpoint names into this dictionary.
+                # The domain's claim namespace comes from its own frozen declaration.
                 pinned = output.get("claim_dependencies", {})
-                compatible = "science_contract" not in admission or pinned in (claims, inferred)
+                compatible = "science_contract" not in admission or all(pinned.get(k) == v for k, v in claims.items())
                 if not compatible:
                     claims = {}
                 elif contract.get("version") == "gx.glycosidase.review-claims/1":
@@ -605,18 +603,18 @@ class EvidenceQuery:
                 # Older workers sealed the output declaration and its actual source
                 # roles before support was stored per endpoint. Replay those same pins.
                 if port and compatible:
-                    # Include only endpoints still missing after sealed claims and domain adapters.
-                    recovered = declared_endpoint_sources(port, roles, claims)
-                    claims.update(bind_claim_dependencies(
-                        {k: v for k, v in recovered.items() if k not in claims}, admission["inputs"]))
+                    pins = output.get("endpoint_dependencies")
+                    self._endpoint_dependencies[ref] = (pins if pins is not None else
+                                                        endpoint_dependencies(port, admission["inputs"], claims))
         self._claim_bindings[ref] = claims
         return claims
 
-    def _claim_assessment(self, ref, claim, basis, examining=frozenset()):
-        decision = self._input_assessment(ref, claim, basis, examining)
+    def _claim_assessment(self, ref, claim, basis, examining=frozenset(), binding=None):
         bindings = self._output_claims(ref)
-        subset = bindings.get(claim, {})
-        empty = subset.get("empty_population", {})
+        if binding is None:
+            binding = bindings.get(claim, {})
+        decision = self._input_assessment(ref, claim, basis, examining, binding)
+        empty = binding.get("empty_population", {})
         measured = empty.get("source_claim")
         if decision.status == "ELIGIBLE" or measured not in bindings:
             return decision
@@ -656,16 +654,9 @@ class EvidenceQuery:
         return source
 
     def _untyped_input_support(self, upstream_ref, examining):
-        """Resolve an input pin that omitted input_endpoints using provable upstream structure.
-
-        - Raw sources or producers without claim_dependencies follow document-level support.
-        - A producer with a single provable formal scalar endpoint binds directly to that endpoint.
-        - A multi-endpoint producer without an explicit endpoint pin must never silently assume
-          every endpoint is valid; mark only conclusions depending on it as ambiguous/UNASSESSED
-          (or INELIGIBLE when every upstream endpoint is already ineligible).
-        """
+        """An entire-file input has a known basis when its endpoints share frozen dependencies."""
         upstream_claims = self._output_claims(upstream_ref)
-        if not upstream_claims:
+        if not upstream_claims and not self._endpoint_dependencies.get(upstream_ref):
             return self._source(upstream_ref)
         declared = set(self._declared_output_endpoints.get(upstream_ref, ()))
         claimed = {m for b in upstream_claims.values() for m in b.get("metrics", ())}
@@ -681,6 +672,20 @@ class EvidenceQuery:
             if identity in examining:
                 return Assessment("UNKNOWN", "CLAIM_DEPENDENCY_CYCLE", source.provenance_basis)
             return self._claim_assessment(upstream_ref, sole_claim, source.provenance_basis, examining | {identity})
+        # Compare operand identities and any exceptions to the conjunction, before
+        # checking the cursor. Two different bases may both be active (or withdrawn).
+        common = set()
+        for endpoint in endpoints:
+            bindings = self._metric_bindings(upstream_ref, endpoint)
+            pins = frozenset((p["artifact_ref"], p["sha256"], p.get("endpoint"))
+                             for clause in bindings.values() for p in clause["inputs"])
+            if not pins or any(c.get("missing_roles") or c.get("empty_population") for c in bindings.values()):
+                break
+            common.add(pins)
+        else:
+            if len(common) == 1:
+                result = self._endpoint_support(upstream_ref, endpoints[0], examining, consumed=True)
+                return Assessment(result.status, result.reason_code, {**result.provenance_basis, "shared_endpoints": endpoints})
         per_endpoint = {
             ep: self._endpoint_support(upstream_ref, ep, examining, consumed=True)
             for ep in endpoints
@@ -696,8 +701,9 @@ class EvidenceQuery:
             return Assessment("INELIGIBLE", decisive.reason_code, basis)
         return Assessment("UNKNOWN", "UPSTREAM_ENDPOINT_AMBIGUOUS", basis)
 
-    def _input_assessment(self, ref, claim, basis, examining):
-        binding = self._output_claims(ref).get(claim, {})
+    def _input_assessment(self, ref, claim, basis, examining, binding=None):
+        if binding is None:
+            binding = self._output_claims(ref).get(claim, {})
         inputs = []
         for pin in binding.get("inputs", ()):
             source = (self._endpoint_support(pin["artifact_ref"], pin["endpoint"], examining, consumed=True)
@@ -723,10 +729,16 @@ class EvidenceQuery:
             return Assessment("UNKNOWN", "CLAIM_DEPENDENCIES_UNPROVEN", basis)
         return Assessment("ELIGIBLE", "VERIFIED_ORIGIN", basis)
 
+    def _metric_bindings(self, ref, metric_id):
+        claims = {name: b for name, b in self._output_claims(ref).items() if metric_id in b["metrics"]}
+        if not claims and (endpoint := self._endpoint_dependencies.get(ref, {}).get(metric_id)):
+            return {metric_id: endpoint}
+        return claims
+
     def _metric_support(self, ref, metric_id, basis, examining=frozenset()):
-        """A published metric may use several declared claims (e.g. both operands)."""
-        outcomes = {name: self._claim_assessment(ref, name, basis, examining)
-                    for name, binding in self._output_claims(ref).items() if metric_id in binding["metrics"]}
+        """Evaluate the operand clauses actually bound to this endpoint."""
+        outcomes = {name: self._claim_assessment(ref, name, basis, examining, binding)
+                    for name, binding in self._metric_bindings(ref, metric_id).items()}
         if not outcomes:
             return None
         pins = {(pin["role"], pin["artifact_ref"], pin.get("endpoint")): pin for outcome in outcomes.values()
@@ -1452,7 +1464,7 @@ def read_for_subagent(
     return answer
 
 
-def claim_ground(conn, run_id, ref, decision_scope, event_cursor, *, close=None):
+def claim_ground(conn, run_id, ref, decision_scope, event_cursor, *, close=None, allow_retracted=False):
     """Resolve a source record as of a frozen cursor, including the original and both signed reads."""
     owned = _owned(conn, run_id, ref, cursor=event_cursor)
     if not owned:
@@ -1465,7 +1477,7 @@ def claim_ground(conn, run_id, ref, decision_scope, event_cursor, *, close=None)
     source = conn.execute('SELECT * FROM sources WHERE source_id=? AND namespace=? AND version=? AND blob_sha256=? '
                           'AND blob_artifact_ref=?', (doc['source_id'], run_id, doc['source_version'], doc['source_sha256'],
                           doc['source_ref'])).fetchone()
-    if not source or not _parsed_source(source, allow_retracted=close is not None):
+    if not source or not _parsed_source(source, allow_retracted=close is not None or allow_retracted):
         raise VersionImmutable('The registered evidence source was withdrawn or changed')
     seg = _receipt(conn, source, doc['segment_id'], doc['extract_receipt_id'], doc['extractor'])
     if seg['text_sha256'] != doc['text_sha256'] or _sha(doc['quote']) != doc['quote_sha256']:

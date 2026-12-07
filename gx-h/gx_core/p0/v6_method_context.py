@@ -22,6 +22,18 @@ class Evaluation:
     kind: str
 
 
+class InputReference(str):
+    """An ordinary artifact reference with its position during in-process method selection."""
+
+    def __new__(cls, ref, index):
+        value = super().__new__(cls, ref)
+        value.input_index = index
+        return value
+
+    def __getnewargs__(self):
+        return str(self), self.input_index
+
+
 class MethodContext:
     def __init__(self, conn, run_id, refs, *, writable=False, tool_capability=None, authority=None, visible_refs=(),
                  method_reference=None):
@@ -33,11 +45,19 @@ class MethodContext:
         self._authority = authority
         self._verified_outputs = set()
         self._read_refs = set()
+        self.inputs = tuple(InputReference(ref, index) for index, ref in enumerate(refs))
+        self.selected_slots = {}
         self._refs = set(refs)
         self._visible_refs = visible_refs
         self.matched_refs = set()
         self.condition_inputs = {}
         self._assets = ArtifactService(conn)
+
+    def bind_slots(self, positions):
+        """Select by input position before a method serializes its role-to-reference map."""
+        selected = {role: self.inputs[index] for role, index in positions.items()}
+        self.selected_slots.update(selected)
+        return selected
 
     def describe(self, ref):
         if ref not in self._refs:

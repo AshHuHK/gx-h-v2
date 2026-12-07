@@ -259,8 +259,6 @@ def resolve_port_purpose(
     reserved = dict.fromkeys(_READONLY_BY_DEFAULT, PURPOSE_AUDIT_READONLY)
     ports = ChainMap(declarations, reserved)
     default = declarations.get("default")
-    if not role and default is None and len(set(declarations.values())) == 1:
-        default = next(iter(declarations.values()))
     purpose = ports.get(role if declarations else role_low, default)
     if purpose in HANDOFF_PURPOSES:
         return purpose, purpose in (PURPOSE_GENERAL, PURPOSE_BACKBONE, PURPOSE_RAW_COVALENT)
@@ -290,7 +288,7 @@ def resolve_port_purpose(
     if meta is not None:
         return str(meta["default_purpose"]), bool(meta["governed_structural"])
 
-    return PURPOSE_GENERAL, (role_low in ("structure", "candidate_cohort", "primary_structure", "secondary_structure", "primary_cohort", "secondary_cohort", "parent_cohort", ""))
+    return PURPOSE_GENERAL, (role_low in ("structure", "candidate_cohort", "primary_structure", "secondary_structure", "primary_cohort", "secondary_cohort", "parent_cohort"))
 
 
 def downstream_purpose_for_capability(

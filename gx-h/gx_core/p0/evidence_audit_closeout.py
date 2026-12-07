@@ -33,7 +33,7 @@ from ..artifacts import ArtifactService
 from ..domain import clock, ids
 from ..errors import GxError
 from ..persistence import store
-from .v62_outputs import frozen_confidence_gates
+from .v62_outputs import _is_coordinate_item, frozen_confidence_gates
 from . import evaluation_roles, handoff_adapters, manifest, molecule_adjudication, scientific_units, upgrade_flags
 
 try:
@@ -349,19 +349,15 @@ def _trace_lineage_chain(
 
 
 def _classify_origin_and_eval_role(
-    conn: sqlite3.Connection,
     *,
-    job_id: str | None,
-    capability: str,
     lineage: Mapping[str, Any],
-    lineage_chain: list[dict[str, Any]],
     admission_inputs: Mapping[str, Any],
     science_contract: Mapping[str, Any],
     explicit_origin_kind: str | None = None,
     explicit_eval_role: str | None = None,
-    target_id: str | None = None,
     candidate: Mapping[str, Any] | None = None,
     cohort_doc: Mapping[str, Any] | None = None,
+    coordinate_outputs=(),
 ) -> tuple[str, str]:
     """Separate object property (`origin_kind`) from single-evaluation input/comparison relation (`eval_role`)."""
     origin = explicit_origin_kind if explicit_origin_kind in ORIGIN_KINDS else None
@@ -369,45 +365,19 @@ def _classify_origin_and_eval_role(
     if origin and eval_role:
         return origin, eval_role
 
-    struct_inp = admission_inputs.get("structure") or {}
-    struct_ref = struct_inp.get("artifact_ref")
-    struct_meta = None
-    if struct_ref:
-        try:
-            struct_meta = conn.execute(
-                "SELECT kind, origin FROM artifacts WHERE artifact_ref=?",
-                (struct_ref,),
-            ).fetchone()
-        except sqlite3.Error:
-            struct_meta = None
-
-    # The bound input can explicitly represent a sequence carrier. How its
-    # bytes were transferred describes custody, not the purpose of this review.
-    if eval_role is None and (origin == "carrier_sequence" or
-            (struct_meta and (struct_meta[0] == "sequence_carrier" or struct_meta[1] == "carrier_sequence"))):
+    matched = (lineage.get("parent_match_evidence") or {}).get("matched_sha256")
+    structures = [pin for pin in admission_inputs.values()
+                  if (_is_coordinate_item(pin) or pin.get("kind") == "sequence_carrier")
+                  and (not matched or matched == pin.get("sha256"))]
+    if eval_role is None and (origin == "carrier_sequence" or (structures and all(
+            pin.get("kind") == "sequence_carrier" or pin.get("origin") == "carrier_sequence" for pin in structures))):
         if lineage.get("parent_match_type") in (None, "", "standalone", "none"):
             eval_role = "reference_creation"
             origin = origin or "carrier_sequence"
 
-    # 2. Detect `parent_baseline` (interface scorer run directly on unthreaded backbone-generator skeleton)
-    cap_low = (capability or "").lower()
-    is_interface_scorer = any(
-        tok in cap_low for tok in ("rosetta-interface-filter", "eval-macrocycle-interface-developability")
-    )
-    if eval_role is None and is_interface_scorer:
-        upstream_caps = [str(s.get("capability") or "").lower() for s in lineage_chain[:-1]]
-        has_backbone_gen = any(
-            any(p in uc for p in ("rfd4-", "rfpeptides-")) for uc in upstream_caps
-        )
-        has_seq_design = any(
-            any(p in uc for p in ("mpnn", "colabdesign", "boltzgen", "rosetta-macrocycle-bridge"))
-            for uc in upstream_caps
-        )
-        if has_backbone_gen and not has_seq_design:
-            eval_role = "parent_baseline"
-            origin = origin or "parent_skeleton"
+    if eval_role is None and (origin == "parent_skeleton" or lineage.get("attribution_status") == "parent_baseline"):
+        eval_role = "parent_baseline"
 
-    # 3. Detect `positive_control` STRICTLY from contract fields (never infer by target name like "6BEN"!)
     c_obj = candidate if isinstance(candidate, Mapping) else {}
     d_obj = cohort_doc if isinstance(cohort_doc, Mapping) else {}
     is_explicit_control = (
@@ -422,7 +392,7 @@ def _classify_origin_and_eval_role(
         origin = origin or "external_control"
 
     if eval_role is None:
-        eval_role = evaluation_roles.parent_comparison_role(c_obj, lineage, admission_inputs, science_contract)
+        eval_role = evaluation_roles.parent_comparison_role(c_obj, lineage, admission_inputs, science_contract, coordinate_outputs)
     return origin or ("UNKNOWN" if eval_role == "UNKNOWN" else "de_novo"), eval_role
 
 
@@ -1117,6 +1087,18 @@ def build_evidence_table(
         evidence_query = EvidenceQuery(conn, run_id, head_seq(conn) if through_event is None else through_event,
                                        pinned(conn, run_id), "LEAD")
     assets = ArtifactService(conn)
+    @lru_cache(maxsize=None)
+    def sealed_job(job):
+        if not job or not _job_settled_through_event(conn, run_id, job, through_event):
+            return {}
+        try:
+            proof = manifest.read_manifest(conn, job, missing_ok=True) or {}
+        except GxError:
+            return {}
+        if (proof.get("admission") or {}).get("run_id") != run_id or (proof.get("completion") or {}).get("status") != "SUCCEEDED":
+            return {}
+        return proof
+
     default_frozen, criteria_by_sha, criteria_by_ref = _extract_criteria_index(
         conn, assets, run_id, through_event=through_event
     )
@@ -1558,7 +1540,9 @@ def build_evidence_table(
                 specs = ports.get(output.get("declaration_name"), {}).get("metric_specs", {})
                 score_units = {(metric, spec["pointer"]): spec.get("source_unit", spec["unit"])
                                for metric, spec in specs.items() if "pointer" in spec}
-            admission_pins = {p["role"]: p for p in admission.get("inputs", ()) if p.get("role")}
+            admission_pins = evaluation_roles.subject_inputs(conn, admission)
+            coordinate_outputs = {item["sha256"] for item in sealed_job(job_id).get("completion", {}).get("outputs", ())
+                                  if _is_coordinate_item(item)}
             job_rule = admission_pins.get("evaluation_criteria") or {}
             job_target = admission_pins.get("target_spec") or {}
             contract = admission.get("science_contract") or {}
@@ -1642,18 +1626,14 @@ def build_evidence_table(
                 arch_fam, eval_stage = (_sm.infer_architecture_family(cap, model_identity) if _sm is not None
                                         else ("unknown", "unknown"))
                 origin_kind, eval_role = _classify_origin_and_eval_role(
-                    conn,
-                    job_id=job_id,
-                    capability=cap,
                     lineage=lineage,
-                    lineage_chain=full_chain,
                     admission_inputs=admission_pins,
                     science_contract=contract,
                     explicit_origin_kind=cand.get("origin_kind") or doc.get("origin_kind"),
                     explicit_eval_role=declared_role,
-                    target_id=target_id,
                     candidate=cand,
                     cohort_doc=doc,
+                    coordinate_outputs=coordinate_outputs,
                 )
                 if eval_role == "candidate_eval" and (explicit_crit_sha or lineage.get("evaluation_criteria_sha256")
                                                       or lineage.get("criteria_sha256")):
@@ -2384,18 +2364,6 @@ def build_evidence_table(
     @lru_cache(maxsize=None)
     def bound_parent(ref, digest):
         return _load_published_json(conn, assets, run_id, ref, digest) if visible_pin(ref, digest) else None
-
-    @lru_cache(maxsize=None)
-    def sealed_job(job):
-        if not job or not _job_settled_through_event(conn, run_id, job, through_event):
-            return {}
-        try:
-            proof = manifest.read_manifest(conn, job, missing_ok=True) or {}
-        except GxError:
-            return {}
-        if (proof.get("admission") or {}).get("run_id") != run_id or (proof.get("completion") or {}).get("status") != "SUCCEEDED":
-            return {}
-        return proof
 
     def certified(ref, digest):
         pin = visible_pin(ref, digest)

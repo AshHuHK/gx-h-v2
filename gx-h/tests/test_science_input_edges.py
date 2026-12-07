@@ -16,6 +16,18 @@ from tests.test_v6_decisions import bind_native_fixture, branch, draft
 
 class InputOccurrences(unittest.TestCase):
     def test_same_artifact_via_direct_and_named_slots_in_opposite_orders(self):
+        self.exercise_binding(reverse=False)
+
+    def test_reordered_method_serializes_slot_assignments_across_restart_and_reuse(self):
+        self.exercise_binding(reverse=True)
+
+    def test_legacy_value_only_binding_reports_every_possible_edge(self):
+        self.exercise_binding(reverse=True, binder="json.loads(json.dumps(selected))", known=False)
+
+    def test_ordinary_python_copy_can_preserve_slot_and_reference_identity(self):
+        self.exercise_binding(reverse=True, binder="copy.deepcopy(selected)")
+
+    def exercise_binding(self, *, reverse, binder="json.loads(json.dumps(ctx.bind_slots(positions)))", known=True):
         tmp = Path(self.enterContext(tempfile.TemporaryDirectory()))
         package = shutil.copytree(series.FIXTURE, tmp / "package")
         path = package / "series.json"
@@ -30,6 +42,24 @@ class InputOccurrences(unittest.TestCase):
             "series = [x for file in sys.argv[1:3] for x in json.loads(Path(file).read_text())['readings']]\n"
             "(Path(sys.argv[3])/'result.json').write_text(json.dumps({'readings':[sum(series)/len(series)]}))\n"
         )
+        if reverse:
+            descriptor = package / "gx_plugin.json"
+            description = json.loads(descriptor.read_bytes())
+            description["extensions"].append(dict(id="positions", contract="goal_method", version="1.0"))
+            descriptor.write_text(json.dumps(description))
+            (package / "plugin.py").write_text(
+                "import copy, json\n"
+                "def bind(ctx, capability, refs, parameters):\n"
+                "    positions = {'readings': 1, 'control': 0}\n"
+                "    selected = {role: refs[i] for role, i in positions.items()}\n"
+                f"    bound = {binder}\n"
+                "    assert dict(bound) == dict(selected)\n"
+                "    assert len(set(bound.values())) == len(set(refs))\n"
+                "    return bound, parameters\n"
+                "def register(ctx):\n"
+                "    ctx.capabilities.add_manifest('series.json')\n"
+                "    ctx.goal_methods.register('instrument-series@1', bind=bind)\n"
+            )
         self.enterContext(patch.object(series, "FIXTURE", package))
         control = tmp / "control.json"
         control.write_text('{"readings":[6]}')
@@ -50,6 +80,7 @@ class InputOccurrences(unittest.TestCase):
         ref = producer["result_ref"]
         v6_goal.record_observation(db,self.run,ref,source="archived readings")
         jobs = []
+        first_edges = None
         for named, slots in ((1, [ref, parent]), (0, [parent, ref])):
             v6_goal.ensure_task(db, self.run)
             call = bind_native_fixture(db, self.run, tmp)
@@ -69,20 +100,39 @@ class InputOccurrences(unittest.TestCase):
             observed = {(call.kwargs.get("output_name"), call.kwargs.get("consumption_path"))
                         for call in check.call_args_list if len(call.args) >= 3 and call.args[2] == ref}
             expected = {(role, "named_port" if index == named else "direct_artifact_ref")
-                        for index, role in enumerate(("readings", "control"))}
-            self.assertTrue(expected <= observed, observed)
+                        for index, role in enumerate(("control", "readings") if reverse else ("readings", "control"))}
+            if known:
+                self.assertTrue(expected <= observed, observed)
+            else:
+                self.assertTrue({("readings", "unknown"), ("control", "unknown")} <= observed, observed)
             self.assertEqual(row["status"], "REUSED" if jobs else "SUCCEEDED")
             jobs.append(row["job_id"])
             self.assertEqual(ArtifactService(db).read_json(row["result_ref"]), {"readings": [6]})
             bindings = json.loads(db.execute("SELECT request_json FROM v6_job_attempts WHERE node_id=?",
                                              (child,)).fetchone()[0])["binding"]["input_edges"]
-            self.assertEqual([(b["input_index"], b["role"], b["source_artifact_ref"], b["artifact_ref"]) for b in bindings],
-                             [(0,"readings",ref,ref),(1,"control",ref,ref)])
-            for index, edge in enumerate(bindings):
-                self.assertEqual(edge["consumption_path"], "named_port" if index == named else "direct_artifact_ref")
-                self.assertEqual(edge.get("upstream_node_id"), parent if index == named else None)
-                self.assertEqual(edge.get("upstream_output_name"), "result.json" if index == named else None)
-            entries = manifest.read_manifest(db, row["job_id"])["admission"]["inputs"]
+            self.assertEqual([(b["role"], b["source_artifact_ref"], b["artifact_ref"]) for b in bindings],
+                             [("readings", ref, ref), ("control", ref, ref)])
+            for index, binding in zip((int(reverse), int(not reverse)), bindings):
+                if known:
+                    self.assertEqual(binding["input_index"], index)
+                    possibilities = [binding]
+                else:
+                    self.assertIsNone(binding.get("input_index"))
+                    self.assertEqual(binding["consumption_path"], "unknown")
+                    self.assertEqual(binding["candidate_input_indices"], [0, 1])
+                    possibilities = binding["candidate_input_edges"]
+                    self.assertEqual([edge["input_index"] for edge in possibilities], [0, 1])
+                for edge in possibilities:
+                    is_named = edge["input_index"] == named
+                    self.assertEqual(edge["source_artifact_ref"], ref)
+                    self.assertEqual(edge["consumption_path"], "named_port" if is_named else "direct_artifact_ref")
+                    self.assertEqual(edge.get("upstream_node_id"), parent if is_named else None)
+                    self.assertEqual(edge.get("upstream_output_name"), "result.json" if is_named else None)
+            physical = manifest.read_manifest(db, row["job_id"])["admission"]
+            if first_edges is None:
+                first_edges = bindings
+            self.assertEqual(physical["input_edges"], first_edges)
+            entries = physical["inputs"]
             self.assertEqual([(r["role"], r["artifact_ref"]) for r in entries], [("readings",ref),("control",ref)])
             self.assertFalse(any("consumption_path" in item for item in entries))
         self.assertEqual(jobs[0], jobs[1])

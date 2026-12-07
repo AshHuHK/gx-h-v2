@@ -33,26 +33,48 @@ def declarations(candidate, cohort, ref, index, allowed):
     return role, [{"role": value, "source_ref": ref, "pointer": path} for value, path in fields if value in allowed]
 
 
-def parent_comparison_role(candidate, lineage, inputs, contract):
+def subject_inputs(conn, admission):
+    """Enrich the admitted instances with their sealed types, independently of slot spelling."""
+    pins = admission.get("inputs") or []
+    if not pins:
+        return {}
+    rows = conn.execute("""SELECT a.artifact_ref,a.sha256,a.media_type,a.kind,a.origin FROM artifacts a
+        JOIN json_each(?) p ON a.artifact_ref=json_extract(p.value,'$.artifact_ref')
+        WHERE a.sha256=coalesce(json_extract(p.value,'$.sha256'),a.sha256)""", (json.dumps(pins),))
+    types = {r["artifact_ref"]: dict(r) for r in rows}
+    return {p["role"]: {**p, **types.get(p.get("artifact_ref"), {})} for p in pins if p.get("role")}
+
+
+def parent_comparison_role(candidate, lineage, inputs, contract, coordinate_outputs=()):
     """Determine the relation to the parent of a comparison from its sealed subject or match."""
     subject_ids = {s for s in (candidate.get("canonical_entity_key"), candidate.get("candidate_id"),
                                candidate.get("sequence")) if s}
-    coordinate = inputs.get("structure") or {}
+    from .v62_outputs import COHORT_KINDS, _is_coordinate_item
+    coordinates = {pin.get("sha256") for pin in inputs.values() if _is_coordinate_item(pin)} - {None}
+    cohorts = {pin.get("sha256") for pin in inputs.values() if pin.get("kind") in COHORT_KINDS} - {None}
     for binding in (contract.get("claim_bindings") or {}).values():
         for subject in binding.get("subjects", ()):
             pinned = subject.get("conformer_structure_sha256")
             if (subject_ids.intersection((subject.get("canonical_entity_key"), subject.get("candidate")))
-                    and (not pinned or pinned == coordinate.get("sha256"))):
+                    and (not pinned or pinned in coordinates)):
                 return "candidate_eval"
-    parent = inputs.get("parent_cohort")
-    if parent is None:
-        # A direct evaluation published as a cohort row has no parent-comparison relation.
-        return "candidate_eval"
+    parent = lineage.get("parent_cohort_sha256")
     proof = _mapping(lineage.get("parent_match_evidence"))
-    if (proof.get("matched_sha256") and proof["matched_sha256"] == coordinate.get("sha256")
-            and parent.get("sha256") and parent["sha256"] == lineage.get("parent_cohort_sha256")):
-        return "candidate_eval"
-    return "UNKNOWN"
+    if parent or proof or cohorts or lineage.get("parent_match_type") == "standalone":
+        if parent in cohorts and proof.get("matched_sha256") in coordinates:
+            return "candidate_eval"
+        return "UNKNOWN"
+    if coordinates:
+        # A coordinate input identifies an activity input. Its use by the worker
+        # alone does not identify the object measured by each of its rows.
+        from .sci_verification import _candidate_declared_shas
+        measured, _ = _candidate_declared_shas(candidate)
+        if measured:
+            return "candidate_eval" if measured in coordinates or measured in coordinate_outputs else "UNKNOWN"
+        activity = candidate.get("evaluation_id") or lineage.get("evaluation_id")
+        if not (activity and subject_ids):
+            return "UNKNOWN"
+    return "candidate_eval"
 
 
 def _record_key(cand):

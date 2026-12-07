@@ -843,6 +843,8 @@ def admit(conn, job_id, *, launch, bundle, inputs, resources, prepared):
         "runtime": prepared["runtime"], "evaluator": _evaluation(conn, binding),
         "reproducibility": levels,
     }
+    if "input_edges" in binding and owner["kind"] == "graph_node":
+        doc["input_edges"] = binding["input_edges"]
     if "science_contract" in binding and owner["kind"] == "graph_node":
         doc["science_contract"] = binding["science_contract"]
     if "research_condition_slice" in binding and owner["kind"] == "graph_node":

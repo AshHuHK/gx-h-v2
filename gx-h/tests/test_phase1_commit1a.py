@@ -725,7 +725,7 @@ class TestCommit1AHistoricalDatasets(unittest.TestCase):
 
     # ------------------------------------------------------------------
     # 1A-4. 1QYS offline verification: 49/92 & 50/92 receptor A-chain mutation
-    #       isolation + Rosetta 8/8 on parent skeleton classified parent_baseline
+    #       isolation + eight Rosetta readings without sealed candidate attribution
     # ------------------------------------------------------------------
     def test_1qys_receptor_mutation_isolation_and_rosetta_parent_baseline(self) -> None:
         # Use real 1QYS crystal structure on SSD (`gx/data/references/1qys.cif`, 92-aa chain A)
@@ -754,8 +754,8 @@ class TestCommit1AHistoricalDatasets(unittest.TestCase):
         self.assertFalse(chk_50["conserved"])
         self.assertEqual(chk_50["mutation_count"], 50)
 
-        # Verify Rosetta 8/8 run directly on unthreaded RFD4 parent skeleton is classified `eval_role=parent_baseline`
-        # and NEVER credited as designed-candidate interface pass!
+        # The synthetic admission pins coordinates. Nothing identifies the measured
+        # sequence as a designed candidate or this evaluation as a parent baseline.
         with tempfile.TemporaryDirectory(prefix="gx-1a-1qys-") as td:
             work = Path(td)
             conn, assets = _open_temp_db(work)
@@ -804,8 +804,10 @@ class TestCommit1AHistoricalDatasets(unittest.TestCase):
                 ev = evidence_audit_closeout.build_evidence_table(conn, rid)
                 self.assertEqual(len(ev["evaluation_records"]), 8)
                 for rec in ev["evaluation_records"]:
-                    self.assertEqual(rec["eval_role"], "parent_baseline")
-                    self.assertEqual(rec["origin_kind"], "parent_skeleton")
+                    self.assertEqual(rec["eval_role"], "UNKNOWN")
+                    self.assertEqual(rec["origin_kind"], "UNKNOWN")
+                self.assertEqual([(r["value"], r["unit"]) for r in ev["rows"] if r["metric_id"] == "ddg_reu"],
+                                 [(-22.5, "REU")] * 8)
                 # MUST NEVER be credited as promotable designed candidates!
                 self.assertEqual(ev["summary_facts"]["promotable_candidates"], [])
                 self.assertEqual(ev["summary_facts"]["total_candidates"], 0)

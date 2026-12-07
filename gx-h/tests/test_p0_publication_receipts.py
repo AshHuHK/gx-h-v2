@@ -109,6 +109,16 @@ class PublicationReceipts(unittest.TestCase):
         admitted = self.db.execute("SELECT * FROM v6_job_attempts WHERE node_id='second'").fetchone()
         request = json.loads(admitted["request_json"])
         self.assertEqual(request["input_manifest_ref"], "old-manifest")
+        edge, = request["binding"]["input_edges"]
+        self.assertEqual((edge["source_artifact_ref"], edge["artifact_ref"]), ("new-page", "new-page"))
+        self.assertEqual(request["binding"]["requested_input_manifest_ref"], "new-manifest")
+        executed, = self.assets.read_input_manifest(request["input_manifest_ref"])["entries"]
+        self.assertEqual(executed["artifact_ref"], "prior-page")
+        # Rebuild the shape written by the preceding release and recover the same subscriptions.
+        legacy = json.loads(json.dumps(request))
+        del legacy["binding"]["requested_input_manifest_ref"]
+        legacy["binding"]["input_edges"][0]["artifact_ref"] = "prior-page"
+        self.assertEqual(v6_jobs._requested_edges(self.db, legacy, []), [edge])
         self.assertEqual(admitted["exec_key"], ids.sha256_of_obj(prior))
         self.assertEqual(request["binding"]["publication_receipt"]["requested_candidates_ref"],"new-page")
 

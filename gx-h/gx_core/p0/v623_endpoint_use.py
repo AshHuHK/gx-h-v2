@@ -572,12 +572,13 @@ def _cited_input_endpoint(conn, run_id, detail, row, job_record, source_type):
         cited = row.get("source_ref")
         if cited and cited != pin["artifact_ref"]:
             continue
-        endpoint = pin.get("endpoint") or row.get("source_metric_ref") or row.get("source_endpoint")
-        if not cited and not endpoint:
+        locators = [key for key in (pin.get("endpoint"), row.get("source_metric_ref"), row.get("source_endpoint")) if key]
+        if not cited and not locators:
             continue
         for original in v621_metrics.from_output(conn, run_id, pin["artifact_ref"]):
-            if original["schema"] != v621_metrics.SCHEMA or (endpoint and endpoint not in (
-                    original["metric_id"], original["metric_ref"])):
+            if original["schema"] != v621_metrics.SCHEMA:
+                continue
+            if not all(key in (original["metric_id"], original["metric_ref"]) for key in locators):
                 continue
             # Equal numbers alone cannot select a metric from a multi-endpoint source.
             candidates[original["metric_ref"]] = (pin, original)

@@ -148,24 +148,30 @@ class OutputDependencies(unittest.TestCase):
         scalar = lambda ptr: {"reader": "json/1", "op": "decimal/1", "unit": "1", "places": 0, "pointer": ptr}
         spec["manifest"]["outputs"] = [
             {"name": "mean.json", "kind": "file:series_statistic", "required": True, "nature": "analysis",
-             "source_roles": ["readings"], "metric_specs": {"quoted": scalar("/cited/value"), "twice": scalar("/twice/value")}},
+             "source_roles": ["readings"], "metric_specs": {
+                 "quoted": scalar("/cited/value"), "twice": scalar("/twice/value"),
+                 "misquoted": scalar("/misquoted/value"), "sibling_copy": scalar("/sibling_copy/value")}},
             {"name": "original.json", "kind": "file:instrument_reading", "required": True, "nature": "observed",
-             "source_roles": ["readings"], "metric_specs": {"count": scalar("/count")}}]
+             "source_roles": ["readings"], "metric_specs": {"count": scalar("/count"), "sibling": scalar("/sibling")}}]
         (package / "series.json").write_text(json.dumps(spec))
         metadata = json.loads((package / "gx_plugin.json").read_bytes())
         metadata["extensions"].append({"id": "dependencies", "contract": "goal_method", "version": "1.0"})
         (package / "gx_plugin.json").write_text(json.dumps(metadata))
-        claims = {"copied sensor reading": {"metrics": ["quoted", "twice"], "required_roles": ["readings"],
-                                            "input_endpoints": {"readings": "count"}}}
+        claims = {"copied sensor reading": {"metrics": ["quoted", "twice", "misquoted"], "required_roles": ["readings"],
+                                            "input_endpoints": {"readings": "count"}},
+                  "sibling instrument reading": {"metrics": ["sibling_copy"], "required_roles": ["readings"],
+                                                 "input_endpoints": {"readings": "sibling"}}}
         contract = {"version": "cited-original/1", "claim_dependencies": {"mean.json": claims}}
         (package / "plugin.py").write_text("def contract(capability):\n    return " + repr(contract)
             + '\ndef register(ctx):\n    ctx.capabilities.add_manifest("series.json")\n'
               '    ctx.goal_methods.register("instrument-series@1", science_contract=contract)\n')
         (package / "measure.py").write_text("import json, sys\nfrom pathlib import Path\n"
             "src, out = map(Path, sys.argv[1:])\ncount = json.loads(src.read_bytes())['count']\n"
-            "(out / 'original.json').write_text(json.dumps({'count':count,'unit':'1'}))\n"
+            "(out / 'original.json').write_text(json.dumps({'count':count,'sibling':count,'unit':'1'}))\n"
             "def row(v): return {'value':v,'source_type':'experimental_measurement'}\n"
-            "(out / 'mean.json').write_text(json.dumps({'cited':row(count),'twice':row(count*2)}))\n")
+            "(out / 'mean.json').write_text(json.dumps({'cited':row(count),"
+            "'twice':row(count*2),'misquoted':dict(row(count),source_metric_ref='sibling'),"
+            "'sibling_copy':dict(row(count),source_endpoint='sibling')}))\n")
         self.enterContext(patch.object(series, "FIXTURE", package))
         (folder / "release").mkdir()
         (folder / "release/contracts").symlink_to(Path(series.__file__).resolve().parents[1] / "contracts")
@@ -185,7 +191,12 @@ class OutputDependencies(unittest.TestCase):
                             (settled[aliases["local:relay"]]["job_id"],)).fetchone()[0]
         v6_goal.ensure_task(db,run)
         call = lead(db,run,folder)
-        rows = call("gx_read_artifact", {"ref": report, "endpoint_offset": 0})["endpoint_rows"]
+        rows = []
+        offset = 0
+        while offset is not None:
+            page = call("gx_read_artifact", {"ref": report, "endpoint_offset": offset})
+            rows.extend(page["endpoint_rows"])
+            offset = page["next_endpoint_offset"]
         close = close_decision([report])
         close["metric_refs"] = [f"{report}#{r['key']}" for r in rows]
         call("gx_decide_revision", {"decision":close})
@@ -197,6 +208,11 @@ class OutputDependencies(unittest.TestCase):
         self.assertEqual(facts["quoted"].get("source_endpoint", {}).get("artifact_ref"), raw)
         self.assertEqual(facts["quoted"]["source_endpoint"]["metric_id"],"count")
         self.assertEqual((facts["twice"]["value"], facts["twice"]["source_type"]), (8,"derived_analysis"))
+        self.assertEqual((facts["misquoted"]["value"], facts["misquoted"]["source_type"]), (4,"derived_analysis"))
+        self.assertNotIn("source_endpoint", facts["misquoted"])
+        self.assertEqual((facts["sibling_copy"]["value"], facts["sibling_copy"]["source_type"]),
+                         (4,"experimental_measurement"))
+        self.assertEqual(facts["sibling_copy"]["source_endpoint"]["metric_id"], "sibling")
 
 
 class LiteratureAtCursor(unittest.TestCase):

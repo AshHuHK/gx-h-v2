@@ -63,7 +63,8 @@ def closing_decision(conn, rid, close):
     adopted = json.loads(d["receipt_json"])
     proposal = json.loads(d["request_json"])["decision"]
     readings = decision_readings(conn, rid, d, adopted)
-    return {**({"report_presentation":adopted["report_presentation"]} if "report_presentation" in adopted else {}),
+    return {"render_version": adopted.get("render_version"),
+            **({"report_presentation":adopted["report_presentation"]} if "report_presentation" in adopted else {}),
             **({"closeout_evidence_record":adopted["closeout_evidence_record"]} if "closeout_evidence_record" in adopted else {}),
             "decision_ref":d["decision_ref"], "task_id":d["task_id"], "thread_id":d["thread_id"],
             "turn_id":d["turn_id"], "rationale":proposal["rationale"], "reason":close["operation"]["reason"],
@@ -72,18 +73,87 @@ def closing_decision(conn, rid, close):
             "stop_reason":adopted.get("stop_reason"), "used_endpoints":readings}
 
 
-def render_decision(conn, rid, cache, ref, text):
-    """Use only immutable measurement rows acknowledged and selected by this decision."""
+def _sealed_report(conn, rid, directory, close, as_of_seq):
+    """Prefer the exact edition; a verified closing edition can still supply original wording."""
+    from ..persistence import store
+    from . import v621_policy
+    policy = v621_policy.pinned(conn, rid)
+    original = {}
+    seen = set()
+    for root in dict.fromkeys((store.data_root(conn), directory)):
+        catalog = root / "research"
+        for folder in (catalog / rid, catalog / "latest" / rid):
+            file = (folder / "result.json").resolve()
+            if file in seen:
+                continue
+            seen.add(file)
+            try:
+                document = json.loads(file.read_bytes())
+            except (OSError, ValueError):
+                continue
+            if not isinstance(document, dict) or document.get("closure") != close:
+                continue
+            view = document.get("report_view", {})
+            if (view.get("scope_id") != rid or document.get("run_id") != rid or view.get("rule_version") != policy
+                    or document.get("final_decision", {}).get("decision_ref") != close["decision_ref"]):
+                continue
+            if view.get("as_of_seq") == as_of_seq:
+                return document
+            if view.get("as_of_seq") == close["closed_event"] and not original:
+                original = document
+    return original
+
+
+def _receipt_renderer(policy, receipt):
     from . import v621_metrics, v621_policy
+    if receipt.get("render_version") is not None:
+        return receipt["render_version"]
+    if policy != v621_policy.VERSION:
+        return v621_metrics.writing_renderer(policy)
+    # Two hosts wrote .4 receipts before the rendering dialect was recorded.
+    return None
+
+
+_HISTORICAL_WORDING = "Historical wording cannot be reconstructed exactly / 历史措辞无法精确还原。"
+
+
+def _decision_words(texts, readings, version, *, sealed=None, questions=None):
+    """Match one complete dialect for the decision, keeping evidence eligibility separate."""
+    from . import v621_metrics
+    metrics = [entry["reading"] for entry in readings if entry["reading"].get("schema") == v621_metrics.SCHEMA]
+    def project(dialect):
+        words = []
+        for text in texts:
+            if dialect:
+                text = v621_metrics.render_accepted_text(text, metrics, render_version=dialect)
+            for key, question in (questions or {}).items():
+                text = text.replace(key, question)
+            words.append(text)
+        return words
+    dialects = (v621_metrics.ATOMIC_TEMPLATE, v621_metrics.SUFFIX_TEMPLATE)
+    if version in dialects or not any("{{metric:" in text for text in texts):
+        return project(version), None
+    if version is None and sealed is not None:
+        for dialect in dialects:
+            if project(dialect) == sealed:
+                return sealed, None
+    return project(None), _HISTORICAL_WORDING
+
+
+def render_decision(conn, rid, cache, ref, text):
+    """Render an individual adopted statement from its pinned reading and renderer."""
+    from . import v621_policy
     if "{{metric:" not in text:
         return text
     if ref not in cache:
         row = conn.execute("SELECT * FROM v6_decisions WHERE run_id=? AND decision_ref=?", (rid, ref)).fetchone()
         if row is None:
             raise ValueError("Missing adopted decision for the report: "+ref)
-        cache[ref] = decision_readings(conn, rid, row, json.loads(row["receipt_json"]))
-    measured = [entry["reading"] for entry in cache[ref] if entry["reading"].get("schema") == v621_metrics.SCHEMA]
-    return v621_metrics.render_accepted_text(text, measured, policy=v621_policy.pinned(conn, rid))
+        receipt = json.loads(row["receipt_json"])
+        cache[ref] = (decision_readings(conn, rid, row, receipt), _receipt_renderer(v621_policy.pinned(conn, rid), receipt))
+    readings, version = cache[ref]
+    words, _ = _decision_words([text], readings, version)
+    return words[0]
 
 
 def _gap_questions(conn, rid, decision_ref, texts):
@@ -101,21 +171,35 @@ def _gap_questions(conn, rid, decision_ref, texts):
     return questions
 
 
-def render_close(conn, rid, final, questions):
+def render_close(conn, rid, final, questions, *, sealed=None):
+    from . import v621_metrics, v621_policy
     ref = final["decision_ref"]
-    cache = {ref: final["used_endpoints"]}
+    if sealed is None and final.get("render_version") is None and "render_version" in final:
+        from ..persistence import store
+        close = completed_close(conn, rid)
+        sealed = _sealed_report(conn, rid, store.data_root(conn), close, close["closed_event"])
+    policy = v621_policy.pinned(conn, rid)
+    # Direct previews of a draft use the writing dialect; stored decisions always
+    # carry the receipt key here, including None for unversioned historical rows.
+    version = (_receipt_renderer(policy, final) if "render_version" in final
+               else v621_metrics.writing_renderer(policy))
     fields = [final["reason"], final["rationale"], *final["unresolved"]]
     questions.update(_gap_questions(conn, rid, ref, fields))
-    def display(text):
-        rendered = render_decision(conn, rid, cache, ref, text)
-        for key, question in questions.items():
-            rendered = rendered.replace(key, question)
-        return rendered
-    return {"reason": display(final["reason"]), "rationale": display(final["rationale"]),
-            "unresolved": [display(item) for item in final["unresolved"]]}
+    prior = (sealed or {}).get("final_decision", {})
+    saved = None
+    if all(prior.get(k) == final[k] for k in ("decision_ref", "reason", "rationale", "unresolved", "used_endpoints")):
+        rendered = prior.get("rendered", {})
+        saved = [rendered.get("reason"), rendered.get("rationale"), *rendered.get("unresolved", [])]
+    words, note = _decision_words(fields, final["used_endpoints"], version, sealed=saved, questions=questions)
+    if note:
+        final["render_note"] = note
+    return {"reason": words[0], "rationale": words[1], "unresolved": words[2:]}
 
 
-def _decisions_after_reading(conn, rid, close, work, cache):
+def _decisions_after_reading(conn, rid, close, work, sealed):
+    from . import v621_policy
+    archived = {item["decision_ref"]: item for item in sealed.get("post_read_actions", ())}
+    policy = v621_policy.pinned(conn, rid)
     reports = {}
     for handoff in work["handoffs"]:
         if handoff.get("decision_ref") and handoff.get("received_content"):
@@ -140,13 +224,21 @@ def _decisions_after_reading(conn, rid, close, work, cache):
         objectives = [op.get("question") for op in operations if op.get("node") in launched]
         if not any(objectives):
             objectives = [op.get("question") or op.get("reason") for op in operations]
+        objectives = [s for s in objectives if s]
+        previous = archived.get(ref, {})
+        fields = [proposal["rationale"], *objectives]
+        saved = None
+        if previous.get("rationale") == proposal["rationale"] and previous.get("operations") == operations:
+            saved = [previous.get("rendered_rationale"), *previous.get("objectives", [])]
+        readings = decision_readings(conn, rid, row, receipt) if any("{{metric:" in t for t in fields) else []
+        words, note = _decision_words(fields, readings, _receipt_renderer(policy, receipt), sealed=saved)
         actions.append({"decision_ref":ref, "event_id":receipt["event_id"], "scope":row["scope"],
                         "outcome":receipt.get("outcome"), "metric_refs":metrics, "report_events":sorted(reports.get(ref, ())),
                         "report_statuses":{str(event): status for event, status in reports.get(ref, {}).items()},
                         "operations":operations, "jobs":nodes,
-                        "objectives":[render_decision(conn, rid, cache, ref, s) for s in objectives if s],
+                        "objectives":words[1:],
                         "claim_revisions":receipt.get("claim_revisions", []), "rationale":proposal["rationale"],
-                        "rendered_rationale":render_decision(conn, rid, cache, ref, proposal["rationale"])})
+                        "rendered_rationale":words[0], **({"render_note":note} if note else {})})
     return actions
 
 
@@ -233,11 +325,13 @@ def _build_view(conn, rid, directory, invocation, close, query):
     goal = read_item(conn, rid, "objective", close["goal_version"])["value"]
     science = evidence(conn, rid, through_event=close["closed_event"])
     work = routes(conn, rid, directory, goal_version=close["goal_version"], as_of_seq=query.as_of_seq)
-    cache = {final["decision_ref"]: final["used_endpoints"]}
-    actions = _decisions_after_reading(conn, rid, close, work, cache)
+    sealed = _sealed_report(conn, rid, directory, close, query.as_of_seq) if final["render_version"] is None else {}
+    actions = _decisions_after_reading(conn, rid, close, work, sealed)
     texts = [text for item in actions for text in (item["rendered_rationale"], *item["objectives"])]
     questions = _gap_questions(conn, rid, final["decision_ref"], texts)
-    final["rendered"] = render_close(conn, rid, final, questions)
+    final["rendered"] = render_close(conn, rid, final, questions, sealed=sealed)
+    if final["render_version"] is None:
+        del final["render_version"]
     final["gap_questions"] = questions
     rejected = _rejections(conn, rid, close["closed_event"])
     result = {"schema":"gx.research-result/1", "run_id":rid, "goal":goal, "goal_status":"CLOSED",
@@ -383,8 +477,14 @@ def _build_view(conn, rid, directory, invocation, close, query):
         for review in (enzyme_summary or {}).get(family, ()):
             for claim in review.get("claim_support", {}).values():
                 review_refs.update(pin["artifact_ref"] for pin in claim["inputs"])
-    for assessment in (result.get("evidence_table") or {}).get("closure_assessments", ()):
+    table = result.get("evidence_table") or {}
+    for assessment in table.get("closure_assessments", ()):
         review_refs.update(assessment["dependency_refs"])
+    for row in table.get("rows", ()):
+        if row.get("required_claim"):
+            review_refs.update(row["dependency_refs"])
+            if source := row.get("source_artifact_ref"):
+                review_refs.add(source)
     return ReportView(sections=sections, record=result), review_refs
 
 

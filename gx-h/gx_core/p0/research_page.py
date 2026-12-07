@@ -144,6 +144,8 @@ def complete_decision(result):
     lines = [label("# Closing decision", "# 完整结题决定"), ""]
     for para in opening:
         lines.extend([para, ""])
+    if decision.get("render_note"):
+        lines.extend([decision["render_note"], ""])
     if rendered["unresolved"]:
         lines.extend([label("## Limitations", "## 适用范围与未决问题"), "",
                       *("- " + item for item in rendered["unresolved"]), ""])
@@ -366,6 +368,8 @@ def page(report, *, regions=None):
         if missing := rev["direct_rmsd_without_frozen_cutoff"]:
             lines.extend([tr("Direct inter-model RMSD has no frozen pass cutoff", "直接跨模型 RMSD 缺冻结通过阈值")
                           + " · " + ", ".join(missing), ""])
+    if note := result["final_decision"].get("render_note"):
+        lines.extend([note, ""])
     for item in result["final_decision"].get("source_retraction_review", ()):
         at_close = (tr("Status at close cannot be determined", "关单时状态不可判定") if item["at_close"] == "UNKNOWN"
                     else tr("At close", "关单时") + " " + item["at_close"])

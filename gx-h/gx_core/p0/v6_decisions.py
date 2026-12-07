@@ -1817,6 +1817,8 @@ def commit(conn, plan):
                        aliases=plan.aliases, reconsider_when=plan.watches, checkpoint_id=checkpoint,
                        dispatches=dispatches, submission_id=submission, claim_revisions=claims,
                        consumed_event_cursor=task["event_cursor"])
+        from . import v621_metrics, v621_policy
+        receipt["render_version"] = v621_metrics.writing_renderer(v621_policy.pinned(conn, run_id))
         receipt.update(decision_facts)
         if "normalized_sha256" in request:
             receipt["normalized_sha256"] = request["normalized_sha256"]

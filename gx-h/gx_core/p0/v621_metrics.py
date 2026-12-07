@@ -14,6 +14,15 @@ from ..errors import GxError, SchemaInvalid, ScopeDenied
 from . import manifest, v621_policy
 from .v62_evidence import _fact
 
+# A renderer identifies the accepted metric-template syntax, independently of execution policy.
+SUFFIX_TEMPLATE = "gx.metric-template/1"
+ATOMIC_TEMPLATE = "gx.metric-template/2"
+
+
+def writing_renderer(policy):
+    return SUFFIX_TEMPLATE if policy in (v621_policy.PREVIOUS, v621_policy.V622, v621_policy.V623) else ATOMIC_TEMPLATE
+
+
 SCHEMA = "gx.verified_metric/1"
 MISSING = "gx.metric_unavailable/1"
 REPORT_SCHEMA = "gx.v622.module_report_bundle.1"
@@ -738,7 +747,7 @@ def _render(text, metrics, methods=(), *, protected=(), used=None, field=None, s
     return _substitute_tags(text, metrics, used=used, field=field, policy=policy, checked_prose=without_tags)
 
 
-def _substitute_tags(text, metrics, *, used=None, report=False, field=None, policy=None, checked_prose=None):
+def _substitute_tags(text, metrics, *, used=None, report=False, field=None, policy=None, checked_prose=None, render_version=None):
     """Resolve assertions inside each slot. Surrounding text belongs to its author."""
 
     def replace(match, archived_display):
@@ -771,7 +780,7 @@ def _substitute_tags(text, metrics, *, used=None, report=False, field=None, poli
                                              "pointer": field}) from exc
             raise
 
-    if policy in (v621_policy.PREVIOUS, v621_policy.V622, v621_policy.V623):
+    if (render_version or writing_renderer(policy)) == SUFFIX_TEMPLATE:
         from . import v621_archived_metric_templates
         rendered = v621_archived_metric_templates.substitute(text, project, checked_prose)
     else:
@@ -784,11 +793,11 @@ def _substitute_tags(text, metrics, *, used=None, report=False, field=None, poli
     return rendered
 
 
-def render_accepted_text(text, metrics, *, policy=None):
+def render_accepted_text(text, metrics, *, policy=None, render_version=None):
     """Project citations in already accepted prose while preserving its wording and identifiers."""
     if "{{metric:" not in text:
         return text
-    return _substitute_tags(text, metrics, report=True, policy=policy)
+    return _substitute_tags(text, metrics, report=True, policy=policy, render_version=render_version)
 
 
 PREDICATES = {"gt": (">", r">(?!=)|above|greater than|exceeds?"),
@@ -1040,6 +1049,11 @@ def render_report(conn, rid, bundle, *, current=False, auto_endpoints=False, met
         bundle["metrics"] = bundle["verified_metrics"]
         bundle["qualitative_notes"] = {"status": "UNVERIFIED", "findings": [*bundle["findings"], *qualitative_notes],
                                        "gaps": list(bundle["gaps"]), "next_steps": list(bundle["next_steps"])}
+        if auto_endpoints and bundle["gaps"] and author.get("kind") == "MODULE":
+            # The top-level list is also consumed by PARTIAL handoff and round planning.
+            bundle["gaps_attribution"] = "AUTHOR_INTERPRETATION"
+            bundle["qualitative_notes"].update(evidence_status=bundle["gaps_attribution"],
+                                               label="作者解读 / Author interpretation")
         # Keep the legacy interpretation shape limited to pre-6.2.2 reports.
         del bundle["interpretation"]
         fields.setdefault("findings", [])

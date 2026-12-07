@@ -238,6 +238,7 @@ def _stage(conn, module, task, identity, payload, evidence, restricted_reads, *,
     if short_answer is not None:
         bundle["short_answer"] = short_answer
     from . import research_handoff, v621_metrics, v621_policy
+    bundle["render_version"] = v621_metrics.writing_renderer(v621_policy.pinned(conn, module["run_id"]))
     if research_handoff.active(conn, module["run_id"]):
         bundle["researcher_statement"] = research_handoff.author_statement(payload) if identity else {}
     if v621_policy.enabled(conn, module["run_id"]):
@@ -876,6 +877,8 @@ def commit_report(conn, plan):
         )
         receipt = {k: plan.bundle[k] for k in ("module_instance_id", "module_id", "module_version", "run_id",
                                               "scope", "round", "version", "goal_version", "status", "author", "base")}
+        if "render_version" in plan.bundle:
+            receipt["render_version"] = plan.bundle["render_version"]
         receipt.update(operation_key=key, report_ref=ref, artifact_ref=ref,
                        report_sha256=plan.manifest.entries[0]["sha256"], source_refs=[s["artifact_ref"] for s in plan.bundle["sources"]])
         if produced_refs:
@@ -1291,7 +1294,9 @@ def _compact(index):
 
 def _preview(bundle, index, limit):
     base = _base(bundle, index["report_ref"])
-    full = {**base, **{k: bundle[k] for k in ("findings", "gaps", "next_steps", "artifact_refs")},
+    narrative_fields = ("findings", "next_steps", "artifact_refs") if "gaps_attribution" in bundle else (
+        "findings", "gaps", "next_steps", "artifact_refs")
+    full = {**base, **{k: bundle[k] for k in narrative_fields},
             "truncated": False}
     from . import v623_endpoints as endpoints
     from . import evidence_statistics
@@ -1363,7 +1368,7 @@ def _preview(bundle, index, limit):
             preview[key] = value
             if _size(preview) > limit:
                 del preview[key]
-    for field in ("findings", "gaps", "next_steps", "artifact_refs"):
+    for field in narrative_fields:
         if not bundle[field] or (preview.get("pending_endpoints") and field in ("gaps","next_steps")):
             continue
         preview[field] = []

@@ -987,6 +987,8 @@ def child_report_summaries(
                     entry["question"] = mrow["focus"]
                     if bundle.get("gaps"):
                         entry["gaps"] = list(bundle["gaps"])
+                        if "gaps_attribution" in bundle:
+                            entry["gaps_attribution"] = bundle["gaps_attribution"]
                     if bundle.get("next_steps"):
                         entry["next_steps"] = list(bundle["next_steps"])
                     if bundle.get("artifact_refs"):

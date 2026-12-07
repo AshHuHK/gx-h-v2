@@ -830,6 +830,7 @@ def predecessor_handoff(
             "focus": row["focus"],
             "findings_summary": findings,
             "gaps": list(bundle.get("gaps") or [])[:8],
+            **({"gaps_attribution": bundle["gaps_attribution"]} if "gaps_attribution" in bundle else {}),
             "next_steps": list(bundle.get("next_steps") or [])[:8],
             "artifact_refs": list(bundle.get("artifact_refs") or [])[:16],
             **({"researcher_statement": statement} if statement else {}),

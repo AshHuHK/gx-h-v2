@@ -26,7 +26,7 @@ import sqlite3
 from typing import Any, Mapping
 
 from adapters.scientific import binding_coverage
-from adapters.scientific.method_contracts import compatible_contract, entity_key, frozen_requirements
+from adapters.scientific.method_contracts import entity_key
 
 from .. import metrics
 from ..artifacts import ArtifactService
@@ -1026,32 +1026,47 @@ def _apply_required_claims(query, evaluations, rows):
     """Use the settlement's evaluation, linking it only to the exact assessed molecular scope."""
     from .design_charter import settlement_view
     from collections import defaultdict
-    from .v62_outputs import declared_claim_jobs
+    from .v62_outputs import MOLECULAR_SCOPE, declared_claim_jobs
     job_ids = declared_claim_jobs(query.conn, query.scope_id)
     by_job = defaultdict(list)
     for rec in evaluations:
         if rec.get("eval_role") == "candidate_eval" and _participates_in_adjudication(rec):
             by_job[rec.get("job_id")].append(rec)
+    formal_scopes = {}
     for settlement in settlement_view(query.conn, query.scope_id, query.as_of_seq, job_ids=job_ids):
         for claim in settlement.get("required_claim_assessments", ()):
             scope = claim["scope"]
-            molecular_keys = {"candidate", "canonical_entity_key", "evaluation_id", "conformer_structure_sha256"}
-            binding = {k: scope[k] for k in molecular_keys if k in scope}
-            candidates = [rec for rec in by_job[claim["job_id"]] if binding and
-                          all(rec.get(k) == v for k, v in binding.items()) and
-                          all(not claim.get(k) or claim[k] == rec.get(k) for k in ("criteria_sha256", "target_spec_sha256"))]
+            binding = {k: scope[k] for k in MOLECULAR_SCOPE & scope.keys()}
+            port = scope.get("port")
             row = dict(claim, affects_promotion=False)
-            if binding and len(candidates) != 1:
-                row.update(measured_state=claim["status"], status="UNASSESSED", note="candidate_scope_unresolved",
-                           missing_reasons=[*claim.get("missing_reasons", ()), "candidate_scope_unresolved"])
-            if candidates:
-                row.update(affects_promotion=True, eval_role="candidate_eval", candidate=binding.get("candidate"))
-                if len(candidates) == 1:
-                    rec, = candidates
-                    row.update(candidate=rec["candidate"], canonical_entity_key=rec["canonical_entity_key"])
-                for rec in candidates:
-                    rec["metrics"].append(row)
+            if binding and not port:
+                choices = by_job[claim["job_id"]]
+                if claim.get("worker_state") and claim.get("criteria_sha256") and claim.get("target_spec_sha256"):
+                    choices = (r for records in by_job.values() for r in records)
+                bindings = claim.get("bound_evaluations", [binding])
+                matches = [r for r in choices if
+                           all(not claim.get(k) or claim[k] == r.get(k) for k in ("criteria_sha256", "target_spec_sha256"))
+                           and any(all(r.get(k) == v or (k == "candidate" and v in r.get("coordinate_aliases", ()))
+                                       for k, v in subject.items()) for subject in bindings)]
+                row["candidate"] = binding.get("candidate")
+                if len(matches) == 1:
+                    rec, = matches
+                    row.update(candidate=rec["candidate"], canonical_entity_key=rec["canonical_entity_key"],
+                               evaluation_id=rec["evaluation_id"], conformer_structure_sha256=rec["conformer_structure_sha256"])
+                if matches:
+                    row.update(affects_promotion=True, eval_role="candidate_eval")
+                    for rec in matches:
+                        rec["metrics"].append(row)
+            else:
+                # Benchmark clauses and solver inputs adjudicate their own task/port.
+                key = (claim["job_id"], ids.canonical_json(scope))
+                decision = formal_scopes.setdefault(key, dict(job_id=claim["job_id"], scope=scope, claims={}))
+                decision["claims"][claim["dimension"]] = row["status"]
             rows.append(row)
+    for decision in formal_scopes.values():
+        statuses = decision["claims"].values()
+        decision["status"] = next((s for s in ("CONTRADICTED", "UNMET", "UNASSESSED") if s in statuses), "MET")
+    return list(formal_scopes.values())
 
 
 def build_evidence_table(
@@ -1087,15 +1102,6 @@ def build_evidence_table(
         evidence_query = EvidenceQuery(conn, run_id, head_seq(conn) if through_event is None else through_event,
                                        pinned(conn, run_id), "LEAD")
     assets = ArtifactService(conn)
-    @lru_cache(None)
-    def legacy_claims(capability, rule_ref, rule_sha, target_ref, target_sha):
-        contract = compatible_contract(capability)
-        if not contract.get("criteria_role") or not contract.get("target_role"):
-            return {}
-        criteria = _load_published_json(conn, assets, run_id, rule_ref, rule_sha)
-        target = _load_published_json(conn, assets, run_id, target_ref, target_sha)
-        return frozen_requirements(contract, criteria or {}, target or {})
-
     default_frozen, criteria_by_sha, criteria_by_ref = _extract_criteria_index(
         conn, assets, run_id, through_event=through_event
     )
@@ -1108,6 +1114,14 @@ def build_evidence_table(
             frozen["min_hotspot_hits"] = frozen_criteria_override["min_hotspot_contacts"]
 
     sci_receipts = _load_sci_receipts_by_job(conn, run_id, through_event=through_event)
+    from . import macrocycle_assessment
+    closure_claims = (macrocycle_assessment.projections(evidence_query, job_ids=sci_receipts)
+                      if explicit_observations is None else [])
+    # Current admissions freeze the requirement before outputs exist. For old workers,
+    # the same scoped evaluation receipt used by the Lead also proves the legacy contract.
+    historic_closures = {(r["job_id"], r["criteria_sha256"], r["target_spec_sha256"]):
+                         dict(metric_id=r["metric_id"], operator=r["operator"], threshold=r["threshold"],
+                              unit=r.get("threshold_unit", r["unit"])) for r in closure_claims}
     target_struct_cache: dict[str, Any] = {}
     job_conditions_cache: dict[str, dict[str, Any]] = {}
 
@@ -1512,10 +1526,8 @@ def build_evidence_table(
             job_rule = admission_pins.get("evaluation_criteria") or {}
             job_target = admission_pins.get("target_spec") or {}
             claims = (admission.get("science_contract") or {}).get("required_claims", {})
-            if "science_contract" not in admission and job_rule.get("sha256") and job_target.get("sha256"):
-                claims = legacy_claims(cap, job_rule.get("artifact_ref"), job_rule["sha256"],
-                                       job_target.get("artifact_ref"), job_target["sha256"])
-            closure_requirement = claims.get("frozen_closure_geometry")
+            closure_requirement = claims.get("frozen_closure_geometry") or historic_closures.get(
+                (job_id, job_rule.get("sha256"), job_target.get("sha256")))
             for row_index, cand in enumerate(doc["candidates"]):
                 if not isinstance(cand, dict):
                     continue
@@ -1913,12 +1925,10 @@ def build_evidence_table(
                 _exclude_unattributed([*item.get("adjudication_exclusion", []), verdict.reason_code], [item])
 
     role_conflicts, unknown_identity = role_sources.resolve()
-    from . import macrocycle_assessment
-    closure_claims = []
+    claim_scope_decisions = []
     if explicit_observations is None:
-        closure_claims = macrocycle_assessment.projections(evidence_query, job_ids=sci_receipts)
         macrocycle_assessment.apply_to_ledger(closure_claims, evaluation_records, rows)
-        _apply_required_claims(evidence_query, evaluation_records, rows)
+        claim_scope_decisions = _apply_required_claims(evidence_query, evaluation_records, rows)
 
     # Also check if any EC4 job reached terminal SUCCEEDED by `through_event` (never match pre-settlement RUNNING!)
     try:
@@ -2491,16 +2501,11 @@ def build_evidence_table(
                     seen_states.add(key)
         required_readings = _required_readings(group_criteria)
         local_rules = {name: rule for name, rule in required_readings.items() if name != "inter_model_consensus"}
-        predicate = next((rec["closure_rule"] for rec in selected if rec.get("closure_rule")), None)
-        if predicate:
-            closure_rule = ((macrocycle_assessment.METRIC,), predicate.get("operator"),
-                            predicate.get("threshold"), predicate.get("unit"))
-            local_rules["frozen_closure_geometry"] = required_readings["frozen_closure_geometry"] = closure_rule
         scoped = group_criteria.get("divergence_adjudication_policy") == molecule_adjudication.SCOPED
         scope_records, certified_scopes = {}, {}
         for index, group in enumerate(candidate_groups):
             group = [r for r in group if not r.get("ec3_side_provenance") and _participates_in_adjudication(r)]
-            if not local_rules or not group:
+            if not group or not (local_rules or any(m.get("required_claim") for r in group for m in r["metrics"])):
                 continue
             rec = group[0]
             stage = _sm.infer_architecture_family(rec.get("capability"))[1] if _sm is not None else "unknown"
@@ -2633,8 +2638,7 @@ def build_evidence_table(
             rows.append({
                 "candidate": cand_display, "canonical_entity_key": mkey,
                 "dimension": {"site_contact": "site_contact_clash_filtered", "pose_preservation": "cross_model_pose_rmsd",
-                              "inter_model_consensus": "inter_model_consensus",
-                              "frozen_closure_geometry": "frozen_closure_geometry"}[name],
+                              "inter_model_consensus": "inter_model_consensus"}[name],
                 "capability": "frozen_evaluation_criteria", "metric_id": metric_ids[0],
                 "value": None, "unit": unit, "operator": operator, "threshold": threshold,
                 "source_artifact_ref": None, "criteria_sha256": cr_sha, "target_spec_sha256": ts_sha,
@@ -2764,6 +2768,7 @@ def build_evidence_table(
         "rows": rows,
         **({"structure_inventory": structure_inventory} if structure_inventory else {}),
         **({"closure_assessments": closure_claims} if closure_claims else {}),
+        **({"claim_scope_adjudications": claim_scope_decisions} if claim_scope_decisions else {}),
         "evaluation_records": evaluation_records,
         "molecule_adjudications": molecule_adjudications,
         **({"control_results": control_results} if control_results else {}),
@@ -3021,6 +3026,11 @@ def append_evidence_table_markdown(lines, evidence_table: Mapping[str, Any], *, 
     inventory = evidence_table.get("structure_inventory") or []
     if not rows and not mol_adjs and not inventory and not evidence_table.get("role_conflicts") and not evidence_table.get("uncertain_evaluation_identities"):
         return
+    for decision in evidence_table.get("claim_scope_adjudications", ()):
+        title = "冻结主张裁决" if zh else "Frozen claim adjudication"
+        details = ", ".join(f"{name}={state}" for name, state in decision["claims"].items())
+        lines.extend([f"{title} · {decision['job_id']} · {ids.canonical_json(decision['scope'])} · "
+                      f"**{decision['status']}** ({details})", ""])
     if controls := evidence_table.get("control_results"):
         lines.extend(["## 对照结果" if zh else "## Control results", ""])
         for item in controls:

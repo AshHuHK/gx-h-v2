@@ -198,14 +198,17 @@ def apply_to_ledger(claims, records, rows):
     """Only the cohort's evaluated coordinate can affect that evaluation's frozen verdict."""
     from collections import defaultdict
     bound = defaultdict(list)
+    needed = {}
     for rec in records:
-        if rec.get("frozen_closure_window") and not rec.get("role_assessment") and not rec.get("adjudication_exclusion"):
-            key = tuple(rec.get(k) for k in ("job_id", "criteria_sha256", "target_spec_sha256",
-                                             "conformer_structure_sha256"))
+        if not rec.get("role_assessment") and not rec.get("adjudication_exclusion"):
+            key = tuple(rec.get(k) or None for k in ("job_id", "criteria_sha256", "target_spec_sha256",
+                                                     "conformer_structure_sha256"))
             bound[key].append(rec)
+            if rec.get("closure_rule") and rec.get("eval_role") == "candidate_eval":
+                needed[id(rec)] = rec
     for claim in claims:
-        key = tuple(claim[k] for k in ("job_id", "criteria_sha256", "target_spec_sha256",
-                                       "conformer_structure_sha256"))
+        key = tuple(claim[k] or None for k in ("job_id", "criteria_sha256", "target_spec_sha256",
+                                               "conformer_structure_sha256"))
         records_in_scope = bound.get(key, ())
         bindings = claim.get("bound_candidates")
         if bindings is None:
@@ -215,11 +218,29 @@ def apply_to_ledger(claims, records, rows):
             matches = [rec for rec in records_in_scope if any(b["candidate"] == rec["candidate"] and
                        (not b["evaluation_id"] or b["evaluation_id"] == rec["evaluation_id"]) for b in bindings)]
         for rec in matches:
-            rec["metrics"].append({k: claim[k] for k in ("metric_id", "status", "value", "threshold",
-                                                          "assessment_revision", "conformer_structure_sha256")})
+            needed.pop(id(rec), None)
+            # The producer bound the actual coordinate, chain and closing endpoints to
+            # this evaluation. Other admitted measurements may cite either spelling.
+            if claim.get("measured_coordinate", True) and claim["candidate"] != rec["candidate"]:
+                rec.setdefault("coordinate_aliases", []).append(claim["candidate"])
+            rec["metrics"].append(dict(required_claim=True, **{k: claim[k] for k in (
+                "metric_id", "status", "value", "threshold", "assessment_revision", "conformer_structure_sha256")}))
         participant = any(r.get("eval_role") == "candidate_eval" for r in matches)
         display = f"{claim['value']:g} {claim['unit']}" if claim["value"] is not None else "UNASSESSED"
         rows.append(dict(claim, raw_display=display, canonical_entity_key=next((r["canonical_entity_key"] for r in matches), None),
                          dimension="frozen_closure_geometry", eval_role="candidate_eval" if participant else "observation",
                          affects_promotion=participant, reference_pose_ref=claim.get("structure_ref"),
                          note=", ".join(claim["missing_reasons"])))
+
+    # A failed coordinate verifier may have produced no usable observation at all.
+    # Keep the admitted requirement on just the candidate whose output was published.
+    for rec in needed.values():
+        rule = rec["closure_rule"]
+        fields = ("job_id", "candidate", "evaluation_id", "canonical_entity_key",
+                  "target_spec_sha256", "criteria_sha256", "conformer_structure_sha256",
+                  "capability", "eval_role", "source_artifact_ref")
+        row = dict(rule, **{k: rec[k] for k in fields}, dimension="frozen_closure_geometry",
+                   value=None, status="UNASSESSED", raw_display="UNASSESSED", required_claim=True,
+                   threshold_unit=rule.get("unit"), affects_promotion=True, missing_reasons=["closure_coordinate_missing"])
+        rec["metrics"].append(row)
+        rows.append(row)

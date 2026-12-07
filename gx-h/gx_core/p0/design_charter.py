@@ -962,22 +962,47 @@ def settlement_view(conn, run_id, through_cursor, *, job_ids):
     """Recover the exact settlement references visible at the specified event (visible jobs only)."""
     if not job_ids:
         return []
-    from . import v62_outputs
-    claim_jobs = v62_outputs.declared_claim_jobs(conn, run_id, job_ids)
-    rows = conn.execute("""SELECT subject_id, event_id, json_extract(payload_json, '$.scientific_settlement')
+    from . import manifest, v62_outputs
+    claim_jobs = set(v62_outputs.declared_claim_jobs(conn, run_id, job_ids))
+    rows = conn.execute("""SELECT subject_id, event_id, new_state, json_extract(payload_json, '$.scientific_settlement')
         FROM events WHERE run_id=? AND kind='job.transition' AND event_id<=?
           AND subject_id IN (SELECT value FROM json_each(?))
           AND (json_type(payload_json, '$.scientific_settlement')='object' OR
-               (new_state='SUCCEEDED' AND subject_id IN (SELECT value FROM json_each(?)))) ORDER BY event_id""",
-        (run_id, through_cursor, ids.canonical_json(list(job_ids)), ids.canonical_json(claim_jobs)))
+               (new_state IN ('FAILED','CANCELLED','SUCCEEDED') AND subject_id IN (SELECT value FROM json_each(?)))) ORDER BY event_id""",
+        (run_id, through_cursor, ids.canonical_json(list(job_ids)), ids.canonical_json(sorted(claim_jobs))))
     from . import v621_policy
     from .v62_sources import EvidenceQuery
     query = EvidenceQuery(conn, run_id, through_cursor, v621_policy.pinned(conn, run_id), "LEAD")
     results = []
-    for job, cursor, item in rows:
+    failed_attempts = {}
+    for job, cursor, state, item in rows:
         facts = dict(json.loads(item) if item else {}, job_id=job, settlement_event_id=cursor)
-        if job in claim_jobs and "required_claim_assessments" not in facts:
-            facts["required_claim_assessments"] = v62_outputs.replay_required_claims(conn, run_id, job)
+        if job in claim_jobs:
+            sealed = manifest.read_manifest(conn, job)
+            admission = sealed["admission"]
+            owner = admission.get("owner") or {}
+            # Reuse the admitted computation identity. Input instances, the branch and the
+            # complete scientific contract distinguish independent work with identical bytes.
+            retry_key = None
+            if owner.get("exec_key"):
+                retry_key = (owner.get("branch_id"), owner["exec_key"],
+                             tuple(sorted((i["role"], i["artifact_ref"]) for i in admission["inputs"])),
+                             ids.canonical_json(admission["science_contract"]))
+            if state in ("FAILED", "CANCELLED"):
+                facts["required_claim_assessments"] = v62_outputs.assess_required_claims(admission, (), worker_state=state)
+                if retry_key:
+                    failed_attempts.setdefault(retry_key, []).append(facts)
+            elif state == "SUCCEEDED":
+                from .v62_sources import permits_evidence_io
+                prior_claims = facts.get("required_claim_assessments")
+                if prior_claims is None or (permits_evidence_io(conn) and
+                        any("adapter_version" not in claim for claim in prior_claims)):
+                    facts["required_claim_assessments"] = v62_outputs.replay_required_claims(
+                        conn, run_id, job, sealed=sealed, through_cursor=through_cursor)
+                for prior in failed_attempts.pop(retry_key, ()):
+                    prior["superseded_claim_assessments"] = prior["required_claim_assessments"]
+                    prior["required_claim_assessments"] = []
+                    prior["superseded_by_job_id"] = job
         # The sealed claim remains reproducible at its original scope. Eligibility for
         # the current projection follows the actual input instances at *this* cursor.
         facts["dependency_status"] = {}

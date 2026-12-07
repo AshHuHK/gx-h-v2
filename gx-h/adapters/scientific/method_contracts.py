@@ -131,11 +131,38 @@ def closure_rule(intent, criteria):
     return {"threshold": bounds, "operator": "in", "unit": "angstrom"} if bounds else {}
 
 
+def assess_closing_bond(closure, rule):
+    """Assess the coordinate once against the admitted project predicate, keeping topology checks independent."""
+    from gx_core.p0.scientific_units import assess_reading
+    return assess_reading(closure.get("bond_length_angstrom"), rule, unit="angstrom", quantity_kind="length")
+
+
+def apply_project_bond(closure, chain, rule, window_angstrom):
+    # The topology operator exposes its resolved endpoints but rounds distance for
+    # display. Keep the original coordinate precision for the admitted comparison.
+    if closure.get("bond_length_angstrom") is not None:
+        atoms = []
+        for endpoint in (closure["endpoint_a"], closure["endpoint_b"]):
+            matches = [r.atoms[endpoint["atom"]] for r in chain.residues
+                       if r.auth_seq_id == endpoint["auth_seq_id"] and r.comp_id == endpoint["comp_id"]
+                       and endpoint["atom"] in r.atoms]
+            if len(matches) == 1:
+                atoms.append(matches[0].coord)
+        closure["bond_length_angstrom"] = math.dist(*atoms) if len(atoms) == 2 else None
+    status = assess_closing_bond(closure, rule)
+    closure.update(project_bond_status=status, bond_length_in_range=status == "MET", accepted_range_angstrom=window_angstrom)
+    if closure.get("bond_length_angstrom") is None:
+        closure["verdict"] = "UNASSESSED"
+    else:
+        topology_ok = closure.get("struct_conn_ok") and not closure.get("residual_oxt_present")
+        closure["verdict"] = ("FAIL" if not topology_ok or status == "UNMET"
+                              else "PASS" if status == "MET" else "UNASSESSED")
+
+
 def observations(intent, structures, criteria, candidates=()):
     """Prepare using the rule actually supplied to the worker; diagnostic defaults are irrelevant."""
     consensus = ((criteria or {}).get("dimensions") or {}).get("inter_model_consensus") or {}
     direct_cutoff = consensus.get("max_inter_model_rmsd_angstrom")
-    from gx_core.p0.scientific_units import assess_reading
     predicate = closure_rule(intent, criteria)
     if not predicate:
         return []
@@ -180,7 +207,7 @@ def observations(intent, structures, criteria, candidates=()):
             conformer_structure_sha256=structure["sha256"], chain=structure["ligand_chain"],
             simple_ring_endpoints=bool(simple), endpoints=endpoints,
             source_pointer=f"/layer3_coordinate_recomputation/structures/{index}/closure/bond_length_angstrom",
-            value=value, measured_state=assess_reading(value, predicate, unit="angstrom", quantity_kind="length")))
+            value=value, measured_state=closure.get("project_bond_status") or assess_closing_bond(closure, predicate)))
     # A required slot belongs to the admitted candidate and conformer even when no coordinates arrived.
     for index, candidate in enumerate(candidates):
         name = candidate.get("sequence") or candidate.get("candidate_id")

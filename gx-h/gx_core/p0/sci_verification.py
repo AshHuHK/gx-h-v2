@@ -1295,11 +1295,20 @@ def verify_staged_job_outputs(
     total_origin_unplaced_sc = 0
     total_cross_clashes = 0
 
-    from adapters.scientific.method_contracts import COFOLD_RELEASES, CLOSURE_OBSERVATION, closure_rule
+    from adapters.scientific.method_contracts import COFOLD_RELEASES, CLOSURE_OBSERVATION, apply_project_bond, closure_rule
     candidate_geometry = criteria_intent
-    if ("science_contract" in layer1 or capability in COFOLD_RELEASES) and closure_rule(layer1, criteria_doc):
+    frozen_bond = closure_rule(layer1, criteria_doc) if "science_contract" in layer1 or capability in COFOLD_RELEASES else {}
+    if frozen_bond:
         candidate_geometry = dict(criteria_intent, chemistry="head_to_tail_amide", closure_required=True)
     bond_range = criteria_intent["bond_range_angstrom"]
+    project_range = None
+    if frozen_bond.get("operator") == "in":
+        from .scientific_units import convert_value
+        limits = frozen_bond.get("threshold")
+        if isinstance(limits, (tuple, list)) and len(limits) == 2:
+            converted = [convert_value(v, frozen_bond.get("unit"), "angstrom", quantity_kind="length") for v in limits]
+            if None not in converted:
+                project_range = tuple(map(float, converted))
     clash_cutoff = criteria_intent["clash_cutoff_angstrom"]
     contact_cutoff = criteria_intent["contact_cutoff_angstrom"]
     min_hs = criteria_intent["min_hotspot_hits"]
@@ -1561,9 +1570,11 @@ def verify_staged_job_outputs(
                 chemistry=str(cand_chem_label if chain_cyclic else "linear"),
                 endpoint_a=None if target_only else ep_a,
                 endpoint_b=None if target_only else ep_b,
-                bond_range_angstrom=bond_range,
+                bond_range_angstrom=project_range if frozen_bond and not target_only else bond_range,
                 require_struct_conn=require_conn_here,
             )
+            if frozen_bond and not target_only and chain_cyclic:
+                apply_project_bond(closure_rep, lig_ch, frozen_bond, project_range)
             topology = (matched_cand or {}).get("topology_evidence") or {}
             raw_connectivity = topology.get("raw_model_connectivity") or {}
             annotation = topology.get("gx_added_annotation") or {}

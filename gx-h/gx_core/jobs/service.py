@@ -1990,9 +1990,6 @@ class JobService:
                 from ..p0.v62_outputs import assess_required_claims, bind_published
                 bound_outputs = [entry for entry, _, _ in prepared_outputs]
                 bind_published(admission, bound_outputs)
-                if claims := assess_required_claims(admission, ((entry, p.media_type, p.staged_path.read_bytes)
-                                                               for entry, p, _ in prepared_outputs)):
-                    science["required_claim_assessments"] = claims
                 if subscription:
                     from ..p0.design_charter import collect_condition_facts
                     readings, attestations = collect_condition_facts(subscription, prepared_outputs)
@@ -2062,6 +2059,10 @@ class JobService:
                                 actor=self.actor, origin="BACKEND", evidence_origin=evaluation_origin,
                             )
                             all_prepared.append(prepared_sci_receipt)
+                if claims := assess_required_claims(admission, ((entry, p.media_type, p.staged_path.read_bytes)
+                                                               for entry, p, _ in prepared_outputs),
+                                                     scientific_receipt=sci_receipt_doc):
+                    science["required_claim_assessments"] = claims
             else:
                 runner_hashes = {}
 
@@ -2199,6 +2200,10 @@ class JobService:
                     for claim in science.get("required_claim_assessments", ()):
                         if output := published_by_name.get(claim.get("output_name")):
                             claim["source_artifact_ref"] = output["artifact_ref"]
+                        bindings = claim.get("binding_outputs", {})
+                        claim["dependency_refs"] = sorted(set(claim["dependency_refs"]) | {
+                            published_by_name[name]["artifact_ref"] for name, sha in bindings.items()
+                            if name in published_by_name and published_by_name[name]["sha256"] == sha})
                     for attestation in science.get("condition_evidence", ()):
                         attestation["artifact_ref"] = published_by_name[attestation["output"]]["artifact_ref"]
                 terminal_event = self._end(

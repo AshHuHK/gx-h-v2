@@ -8,7 +8,7 @@ from .. import contracts
 from ..artifacts import ArtifactService
 from ..capabilities import manifest as capabilities
 from ..domain import ids
-from ..errors import SchemaInvalid, ScopeDenied
+from ..errors import GxError, SchemaInvalid, ScopeDenied
 from ..persistence import store
 from . import manifest
 
@@ -52,28 +52,76 @@ SPECIALIZED_CLAIMS = ("frozen_closure_geometry", "inter_model_consensus")
 
 
 def declared_claim_jobs(conn, run_id, job_ids=None):
-    """Find registered non-specialized predicates on this run's exact admissions."""
+    """Find jobs with required output slots, including terminal attempts without any outputs."""
     if not conn.execute("SELECT 1 FROM sqlite_master WHERE name='p0_execution_manifests'").fetchone():
         return []
     sql = """SELECT m.job_id FROM jobs j JOIN p0_execution_manifests m ON j.job_id=m.job_id WHERE j.run_id=?
              AND EXISTS (SELECT 1 FROM json_each(m.admission_json,'$.science_contract.required_claims') c
-                         WHERE c.type='object' AND c.key NOT IN (SELECT value FROM json_each(?)))"""
-    args = [run_id, json.dumps(SPECIALIZED_CLAIMS)]
+                         WHERE c.type='object')"""
+    args = [run_id]
     if job_ids is not None:
         sql += " AND j.job_id IN (SELECT value FROM json_each(?))"
         args.append(json.dumps(list(job_ids)))
     return [r[0] for r in conn.execute(sql, args)]
 
 
-def assess_required_claims(admission, outputs):
+MOLECULAR_SCOPE = frozenset({"candidate", "evaluation_id", "canonical_entity_key", "conformer_structure_sha256"})
+
+
+def _output_subjects(outputs, read, scientific_receipt):
+    """Resolve generated subjects from the job's actual published cohort and its coordinate receipt."""
+    from .sci_verification import _candidate_declared_shas
+    from adapters.scientific.method_contracts import entity_key
+    observed = (scientific_receipt or {}).get("frozen_closure_observations", ())
+    cohorts = [(item, media, load) for item, media, load in outputs
+               if item["kind"] in {"gx_candidate_cohort", "candidate_cohort"}]
+    if not cohorts:
+        return None
+    subjects = []
+    for output, media, load in cohorts:
+        try:
+            cohort = read(output["output_name"], "json/1", media, load)
+        except (GxError, OSError, ValueError):
+            continue
+        if not isinstance(cohort, dict) or not isinstance(cohort.get("candidates"), list):
+            continue
+        for candidate in cohort["candidates"]:
+            if not isinstance(candidate, dict):
+                continue
+            lineage = candidate.get("evaluation_lineage")
+            lineage = lineage if isinstance(lineage, dict) else {}
+            name = candidate.get("sequence") or candidate.get("candidate_id")
+            if not isinstance(name, str) or not name:
+                continue
+            sha, _ = _candidate_declared_shas(candidate)
+            eid = candidate.get("evaluation_id") or lineage.get("evaluation_id")
+            key = candidate.get("canonical_entity_key") or lineage.get("canonical_entity_key")
+            proofs = [o for o in observed if sha == o["conformer_structure_sha256"]
+                       and any(b["candidate"] == name and (not b.get("evaluation_id") or b["evaluation_id"] == eid)
+                               for b in o.get("bound_candidates", ()))]
+            aliases = {o["candidate"] for o in proofs}
+            if aliases:
+                key = entity_key(candidate, "head_to_tail_amide", name, key)
+            sources = {output["output_name"]: output["sha256"]}
+            sources.update((o["structure_output"], o["conformer_structure_sha256"]) for o in proofs)
+            subjects.append((dict(candidate=name, evaluation_id=eid, canonical_entity_key=key or name,
+                                  conformer_structure_sha256=sha), aliases, sources))
+    return subjects
+
+
+def _subject_matches(scope, subject, aliases):
+    return all(subject.get(k) == scope[k] or (k == "candidate" and scope[k] in aliases)
+               for k in scope.keys() & MOLECULAR_SCOPE)
+
+
+def assess_required_claims(admission, outputs, *, worker_state=None, scientific_receipt=None):
     """Measure registered output endpoints once, before sealing the Job's scientific settlement."""
     contract = (admission or {}).get("science_contract") or {}
     rules = {name: rule for name, rule in (contract.get("required_claims") or {}).items()
-             if name not in SPECIALIZED_CLAIMS and isinstance(rule, dict)}
+             if isinstance(rule, dict) and (worker_state or name not in SPECIALIZED_CLAIMS)}
     if not rules:
         return []
     from decimal import Decimal
-    from ..errors import GxError
     from ..artifacts.tabular import parsed_content_type
     from . import scientific_units, v621_metrics
     from .v62_evidence import _fact
@@ -84,6 +132,18 @@ def assess_required_claims(admission, outputs):
     capability = admission["capability"]
     outputs = list(outputs)
     documents = {}
+
+    def read(name, reader, media, load):
+        key = (name, reader)
+        if key not in documents:
+            documents[key] = v621_metrics._read(load(), reader, name, media)
+        return documents[key]
+
+    from functools import lru_cache
+    @lru_cache(maxsize=1)
+    def subjects():
+        return _output_subjects(outputs, read, scientific_receipt)
+
     rows = []
     for name, rule in rules.items():
         metric = rule.get("metric_id", name)
@@ -96,6 +156,16 @@ def assess_required_claims(admission, outputs):
                    target_spec_sha256=contract.get("target_spec_sha256"), capability=f"{capability['id']}@{capability['version']}",
                    eval_role="observation", job_id=admission["job_id"], dependency_refs=sorted(decision_inputs),
                    criteria_source_ref=pins.get(contract.get("criteria_role")))
+        row["adapter_version"] = contract.get("version")
+        if "reason" in rule:
+            row["reason"] = rule["reason"]
+        if output_name:
+            row["output_name"] = output_name
+        if worker_state:
+            row.update(worker_state=worker_state,
+                       missing_reasons=["worker_produced_no_reading"])
+            rows.append(row)
+            continue
         matches = []
         for output, media_type, read_bytes in outputs:
             actual_name = output["output_name"]
@@ -112,18 +182,24 @@ def assess_required_claims(admission, outputs):
             media = parsed_content_type(media_type).get_content_type()
             if reader == "json/1" and not (media == "application/json" or media.endswith("+json") or actual_name.endswith(".json")):
                 continue
-            key = (actual_name, reader)
             try:
-                if key not in documents:
-                    documents[key] = v621_metrics._read(read_bytes(), reader, actual_name, media_type)
-                document = documents[key]
+                document = read(actual_name, reader, media_type, read_bytes)
                 if spec and "pointer" not in rule:
                     endpoint = v621_metrics.calculate(spec, document)
                 else:
                     endpoint = _fact(document, pointer)
                     endpoint = endpoint if isinstance(endpoint, dict) else {"value": endpoint}
                 observed_scope = endpoint.get("scope", document.get("scope", {}) if isinstance(document, dict) else {})
-                if not isinstance(observed_scope, dict) or any(k not in observed_scope or observed_scope[k] != v for k, v in scope.items()):
+                if not isinstance(observed_scope, dict) or not scope.keys() <= observed_scope.keys():
+                    continue
+                # A generated endpoint can fill in a candidate instance. It cannot change
+                # a benchmark/port requirement into a project-wide molecular requirement.
+                instance = {k: observed_scope[k] for k in MOLECULAR_SCOPE & observed_scope.keys()}
+                bound_scope = {**instance, **scope} if not scope or scope.keys() & MOLECULAR_SCOPE else scope
+                different = {k for k, v in scope.items() if observed_scope[k] != v}
+                if different and (different != {"candidate"} or not any(
+                        _subject_matches(scope, obj, aliases) and _subject_matches(instance, obj, aliases)
+                        for obj, aliases, _ in subjects() or ())):
                     continue
                 value = endpoint.get("value")
                 if isinstance(value, Decimal):
@@ -131,6 +207,7 @@ def assess_required_claims(admission, outputs):
                 unit = endpoint.get("unit", rule.get("source_unit", spec.get("unit")))
                 kind = endpoint.get("quantity_kind", spec.get("quantity_kind"))
                 matches.append(dict(value=value, unit=unit, quantity_kind=kind, output_name=actual_name,
+                    scope=bound_scope,
                     raw_display=f"{value} {unit}" if value is not None and unit else None,
                     source_artifact_ref=output.get("artifact_ref"), source_pointer=pointer, source_sha256=output["sha256"],
                     dependency_refs=sorted(decision_inputs.union(i["artifact_ref"] for i in output["source_inputs"])),
@@ -141,16 +218,31 @@ def assess_required_claims(admission, outputs):
             row.update(matches[0])
         else:
             row["missing_reasons"] = ["endpoint_ambiguous" if matches else "scoped_endpoint_unavailable"]
+        scoped = isinstance(row["scope"], dict) and MOLECULAR_SCOPE.intersection(row["scope"]) and not row["scope"].get("port")
+        if scoped and subjects() is not None:
+            hits = [(obj, sources) for obj, aliases, sources in subjects() if _subject_matches(row["scope"], obj, aliases)]
+            row["bound_evaluations"] = [{k: v for k, v in obj.items() if v is not None} for obj, _ in hits]
+            dependencies = {name: sha for _, sources in hits for name, sha in sources.items()}
+            row["binding_outputs"] = dependencies
+            row["dependency_refs"] = sorted(set(row["dependency_refs"]) | {item["artifact_ref"] for item, _, _ in outputs
+                if item.get("artifact_ref") and dependencies.get(item["output_name"]) == item["sha256"]})
+            if len(hits) != 1:
+                row.update(measured_state=row["status"], status="UNASSESSED", note="candidate_scope_unresolved",
+                           missing_reasons=[*row.get("missing_reasons", ()), "candidate_scope_unresolved"])
         rows.append(row)
     return rows
 
 
-def replay_required_claims(conn, run_id, job_id):
+def replay_required_claims(conn, run_id, job_id, *, sealed=None, through_cursor=None):
     """Old successful Jobs may have frozen declarations and original outputs but no prepared verdict."""
     from functools import partial
     from .v62_sources import permits_evidence_io
-    sealed = manifest.read_manifest(conn, job_id)
+    sealed = sealed or manifest.read_manifest(conn, job_id)
+    rules = (sealed["admission"].get("science_contract") or {}).get("required_claims") or {}
+    if not rules.keys() - set(SPECIALIZED_CLAIMS):
+        return []
     outputs = []
+    coordinate_receipt = None
     if permits_evidence_io(conn):
         assets = ArtifactService(conn)
         entries, _ = recorded_outputs(conn, run_id, job_id, check_publications=True, record=sealed)
@@ -158,7 +250,14 @@ def replay_required_claims(conn, run_id, job_id):
             ref = item["artifact_ref"]
             outputs.append((item, assets.describe(ref)["media_type"],
                             partial(assets.read_bytes, ref, expected_sha256=item["sha256"])))
-    return assess_required_claims(sealed["admission"], outputs)
+        coordinate = (sealed.get("completion") or {}).get("sci_verification_receipt")
+        if coordinate and any(item["kind"] in {"gx_candidate_cohort", "candidate_cohort"} for item in entries):
+            from .evidence_audit_closeout import _load_published_json
+            ref = coordinate["artifact_ref"]
+            if through_cursor is None or conn.execute("""SELECT 1 FROM events WHERE run_id=? AND subject_id=?
+                    AND kind='artifact.published' AND event_id<=?""", (run_id, ref, through_cursor)).fetchone():
+                coordinate_receipt = _load_published_json(conn, assets, run_id, ref, coordinate.get("sha256"))
+    return assess_required_claims(sealed["admission"], outputs, scientific_receipt=coordinate_receipt)
 
 
 def bind_claim_dependencies(declarations, inputs):

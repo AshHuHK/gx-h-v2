@@ -4,38 +4,47 @@ import re
 from dataclasses import dataclass
 from functools import cache
 
-def completed_close(db, rid):
-    """Read the decision that actually closed this Run, including older misaligned Goal headers."""
+
+def goal_closure_at(db, rid, cursor):
+    """Replay the Goal's closing transitions independently of the mutable Run header."""
+    row = db.execute("""SELECT new_state, json_extract(payload_json,'$.decision_id') AS decision_ref
+        FROM events WHERE run_id=? AND subject_id=? AND event_id<=?
+        AND kind IN ('v6.run.close_requested','v6.run.closed') ORDER BY event_id DESC LIMIT 1""",
+        (rid, rid, cursor)).fetchone()
+    return tuple(row) if row else ("OPEN", None)
+
+
+def completed_close(db, rid, *, as_of_seq=None):
+    """Join the requested, committed and closed events; an earlier cursor has no sealed report."""
     row = db.execute("""
-        SELECT t.goal_version, d.decision_ref, g.stop_op_digest AS op_digest,
+        SELECT t.goal_version, d.decision_ref, json_extract(op.value,'$.op_digest') AS op_digest,
                op.value AS resolved_op, requested.event_id AS requested_event,
                committed.event_id AS committed_event, closed.event_id AS closed_event,
                closed.ts AS closed_utc
-        FROM v6_goals g
-        JOIN v6_decisions d ON d.run_id=g.run_id AND d.decision_ref=g.stop_decision_ref
-        JOIN v6_decision_tasks t ON t.task_id=d.task_id AND t.run_id=g.run_id
-            AND t.scope='run' AND t.goal_version<=g.goal_version
+        FROM v6_decisions d
+        JOIN v6_decision_tasks t ON t.task_id=d.task_id AND t.run_id=d.run_id AND t.scope='run'
         JOIN json_each(d.receipt_json,'$.resolved_ops') op
             ON json_extract(op.value,'$.spec.op')='close_run'
-            AND json_extract(op.value,'$.op_digest')=g.stop_op_digest
-        JOIN events requested ON requested.run_id=g.run_id AND requested.subject_id=g.run_id
+        JOIN events requested ON requested.run_id=d.run_id AND requested.subject_id=d.run_id
             AND requested.kind='v6.run.close_requested'
             AND json_extract(requested.payload_json,'$.decision_id')=d.decision_ref
-            AND json_extract(requested.payload_json,'$.op_digest')=g.stop_op_digest
-        JOIN events committed ON committed.run_id=g.run_id AND committed.subject_id=d.decision_ref
+            AND json_extract(requested.payload_json,'$.op_digest')=json_extract(op.value,'$.op_digest')
+        JOIN events committed ON committed.run_id=d.run_id AND committed.subject_id=d.decision_ref
             AND committed.kind='v6.decision.committed'
             AND committed.event_id=json_extract(d.receipt_json,'$.event_id')
-        JOIN events closed ON closed.run_id=g.run_id AND closed.subject_id=g.run_id
+        JOIN events closed ON closed.run_id=d.run_id AND closed.subject_id=d.run_id
             AND closed.kind='v6.run.closed'
             AND json_extract(closed.payload_json,'$.decision_id')=d.decision_ref
-            AND json_extract(closed.payload_json,'$.op_digest')=g.stop_op_digest
-        WHERE g.run_id=? AND g.status='CLOSED'
+            AND json_extract(closed.payload_json,'$.op_digest')=json_extract(op.value,'$.op_digest')
+        WHERE d.run_id=? AND (? IS NULL OR closed.event_id<=?)
             AND json_extract(d.receipt_json,'$.goal_version')=t.goal_version
             AND json_extract(d.receipt_json,'$.outcome')='adopted'
             AND requested.event_id < committed.event_id AND committed.event_id < closed.event_id
         ORDER BY closed.event_id DESC LIMIT 1
-        """,(rid,)).fetchone()
+        """,(rid, as_of_seq, as_of_seq)).fetchone()
     if row is None:
+        if as_of_seq is not None:
+            return None
         raise ValueError("Missing enacted close for the sealed Goal")
     closure = dict(row)
     closure["operation"] = json.loads(closure.pop("resolved_op"))["spec"]
@@ -535,12 +544,13 @@ def _build_view(conn, rid, directory, invocation, close, query):
         material_counts=counts, inventory_summary=result.get("source_inventory_summary", ""),
         measurements=(result.get("evidence_table") or {}).get("rows", []))
     review_refs = set(originals)
-    review_refs.update(pin["artifact_ref"] for outcome in metric_support.values()
-                       for pin in outcome.provenance_basis["inputs"])
+    metric_inputs = [pin for outcome in metric_support.values() for pin in outcome.provenance_basis["inputs"]]
     for family in ("reviews", "epistasis_reviews"):
         for review in (enzyme_summary or {}).get(family, ()):
             for claim in review.get("claim_support", {}).values():
-                review_refs.update(pin["artifact_ref"] for pin in claim["inputs"])
+                metric_inputs.extend(claim["inputs"])
+    for pin in metric_inputs:
+        review_refs.update((pin["artifact_ref"], *pin.get("dependency_refs", ())))
     table = result.get("evidence_table") or {}
     for assessment in table.get("closure_assessments", ()):
         review_refs.update(assessment["dependency_refs"])
@@ -552,7 +562,43 @@ def _build_view(conn, rid, directory, invocation, close, query):
     return ReportView(sections=sections, record=result), review_refs
 
 
+def _decision_snapshot(conn, rid, directory, cursor, invocation):
+    """An adopted decision can be inspected before a closing report exists."""
+    from pathlib import Path
+    from tempfile import TemporaryDirectory
+    from ..artifacts.delivery import publish_directory
+    from ..domain import ids
+    from ..native_release import write_native_bytes
+    from . import conversation_science
+    from .research_page import complete_decision
+
+    status, ref = goal_closure_at(conn, rid, cursor)
+    if not ref or not conn.execute("""SELECT 1 FROM events WHERE run_id=? AND subject_id=?
+            AND kind='v6.decision.committed' AND event_id<=?""", (rid, ref, cursor)).fetchone():
+        raise ValueError("The closing decision was not published at the selected event cursor")
+    basis = conversation_science.project(conn, rid, decision_ref=ref, before_event=cursor)
+    final, = basis["lead_decisions"]
+    final["used_endpoints"] = final["used_readings"]
+    record = {"schema": "gx.decision-snapshot/1", "run_id": rid, "goal": basis["goal"] or "",
+              "goal_status": status, "formal_report": None, "final_decision": final,
+              "report_view": {"scope_id": rid, "as_of_seq": cursor}}
+    catalog = directory / "decision-snapshots" / rid
+    catalog.mkdir(parents=True, exist_ok=True)
+    folder = catalog / ids.sha256_of_obj(record)
+    if not folder.exists():
+        with TemporaryDirectory(dir=catalog) as tmp:
+            stage = Path(tmp) / "edition"
+            stage.mkdir()
+            write_native_bytes(stage / "basis.json", (json.dumps(record, ensure_ascii=False, indent=2) + "\n").encode())
+            write_native_bytes(stage / "DECISION.md", complete_decision(record).encode())
+            publish_directory(stage, folder, base=catalog)
+    decision_file = str(folder / "DECISION.md")
+    return {"decision": decision_file, "report": decision_file, "result": str(folder / "basis.json"),
+            "formal_report": None, "goal_status": status, "invocation": invocation}
+
+
 def export(conn, rid, directory, invocation, *, as_of_seq=None, report_name: str = "REPORT.md"):
+    """Export a sealed report or, during closing, the adopted decision at the specified cursor."""
     from ..domain import ids
     import os
     from pathlib import Path
@@ -568,9 +614,9 @@ def export(conn, rid, directory, invocation, *, as_of_seq=None, report_name: str
 
     out = directory/"research"/rid
     with evidence_read(conn):
-        close = completed_close(conn, rid)
-        if as_of_seq is not None and as_of_seq < close["committed_event"]:
-            raise ValueError("The closing decision was not published at the selected event cursor")
+        close = completed_close(conn, rid, as_of_seq=as_of_seq)
+        if close is None:
+            return _decision_snapshot(conn, rid, directory, as_of_seq, invocation)
         version = v621_policy.pinned(conn, rid)
         head = EvidenceQuery(conn, rid, head_seq(conn), version, "LEAD")
         query = EvidenceQuery(conn, rid, close["closed_event"] if as_of_seq is None else as_of_seq, version, "LEAD")
@@ -585,9 +631,9 @@ def export(conn, rid, directory, invocation, *, as_of_seq=None, report_name: str
         final = view.record["final_decision"]
         translations = [json.loads(row[0]) for row in conn.execute("""SELECT c.value FROM events e,
             json_each(e.payload_json,'$.clauses') c WHERE e.run_id=? AND e.event_id>?
-            AND e.kind='pi.message.routed' AND json_extract(c.value,'$.decision_ref')=?
+            AND (? IS NULL OR e.event_id<=?) AND e.kind='pi.message.routed' AND json_extract(c.value,'$.decision_ref')=?
             AND json_type(c.value,'$.reader')='object' ORDER BY e.event_id,c.key""",
-            (rid, close["closed_event"], final["decision_ref"]))]
+            (rid, close["closed_event"], as_of_seq, as_of_seq, final["decision_ref"]))]
     document = view.document()
     # Every historical document remains sealed. A rebuilt view gets its own reproducible path.
     regions = {}

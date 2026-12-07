@@ -192,9 +192,10 @@ def freeze_claim_bindings(conn, contract, bound, declarations, *, chemistry):
     rules = contract.get("required_claims") or {}
     if not rules:
         return
+    declared_roles = {d["name"]: d["source_roles"] for d in declarations if d.get("source_roles") is not None}
     port_roles = {d["name"]: set(bound if d.get("source_roles") is None else d["source_roles"]) for d in declarations}
     cohort_ports = {d["name"]: port_roles[d["name"]] for d in declarations if d["kind"].removeprefix("file:") in COHORT_KINDS}
-    dependencies = contract.get("claim_dependencies") or {}
+    dependencies = {port: dict(clauses) for port, clauses in (contract.get("claim_dependencies") or {}).items()}
     observations = {}
     bindings = {}
     for name, rule in rules.items():
@@ -203,7 +204,8 @@ def freeze_claim_bindings(conn, contract, bound, declarations, *, chemistry):
         endpoint = rule.get("output_name", rule.get("output"))
         roles = port_roles.get(endpoint, bound)
         metric = rule.get("metric_id", name)
-        owners = [clause for key, clause in dependencies.get(endpoint, {}).items()
+        declared_claims = (contract.get("claim_dependencies") or {}).get(endpoint, {})
+        owners = [clause for key, clause in declared_claims.items()
                   if key == name or metric in clause.get("metrics", ())]
         if owners:
             roles = {role for clause in owners for field in ("required_roles", "optional_roles")
@@ -218,9 +220,24 @@ def freeze_claim_bindings(conn, contract, bound, declarations, *, chemistry):
         generated = [port for port, source_roles in cohort_ports.items()
                      if port == endpoint or rule.get("scope_type") == "conformer"
                      or (not owners and source_roles <= consumed.keys())]
-        bindings[name] = _bind_rule(contract, name, rule, cohort_outputs=generated, upstream=upstream,
-            subjects=subjects, chemistry=chemistry, inputs=consumed)
+        binding = _bind_rule(contract, name, rule, cohort_outputs=generated, upstream=upstream,
+                             subjects=subjects, chemistry=chemistry, inputs=consumed)
+        if owners or endpoint in declared_roles:
+            # A declared operand combination belongs to this endpoint. A single-source
+            # output is also unambiguous; other multi-source ports require finer declarations.
+            decision_roles = {contract.get("criteria_role"), contract.get("target_role")}
+            support = consumed.values() if owners or len(roles) == 1 else (
+                ref for role, ref in consumed.items() if role in decision_roles)
+            binding["support_refs"] = sorted(set(support))
+            if name in declared_claims and metric not in declared_claims[name].get("metrics", ()):
+                owner = dependencies[endpoint][name]
+                dependencies[endpoint][name] = dict(owner, metrics=[*owner.get("metrics", ()), metric])
+            elif not owners and len(roles) == 1:
+                dependencies.setdefault(endpoint, {})[name] = {"required_roles": sorted(roles), "metrics": [metric]}
+        bindings[name] = binding
     contract["claim_bindings"] = bindings
+    if dependencies:
+        contract["claim_dependencies"] = dependencies
 
 
 def admission_claim_bindings(conn, admission):
@@ -304,12 +321,14 @@ def assess_required_claims(admission, outputs, *, worker_state=None, scientific_
         output_name = rule.get("output_name", rule.get("output"))
         scope = binding["scope"]
         expected = rule.get("expected", rule.get("threshold"))
+        support = binding.get("support_refs", sorted(decision_inputs))
+        criteria_ref = pins.get(contract.get("criteria_role"))
         row = dict(dimension=name, required_claim=True, metric_id=metric, scope=scope, operator=rule.get("operator", "=="),
                    threshold=expected, threshold_unit=rule.get("unit"), threshold_quantity_kind=rule.get("quantity_kind"),
                    status="UNASSESSED", value=None, criteria_sha256=contract.get("criteria_sha256"),
                    target_spec_sha256=contract.get("target_spec_sha256"), capability=f"{capability['id']}@{capability['version']}",
-                   eval_role="observation", job_id=admission["job_id"], dependency_refs=sorted(decision_inputs),
-                   criteria_source_ref=pins.get(contract.get("criteria_role")))
+                   eval_role="observation", job_id=admission["job_id"], dependency_refs=support,
+                   criteria_source_ref=criteria_ref if criteria_ref in support else None)
         row.update(adapter_version=contract.get("version"), claim_binding_id=binding["binding_id"],
                    scope_type=binding["scope_type"])
         if "reason" in rule:
@@ -366,7 +385,6 @@ def assess_required_claims(admission, outputs, *, worker_state=None, scientific_
                     scope=bound_scope,
                     raw_display=f"{value} {unit}" if value is not None and unit else None,
                     source_artifact_ref=output.get("artifact_ref"), source_pointer=pointer, source_sha256=output["sha256"],
-                    dependency_refs=sorted(decision_inputs.union(i["artifact_ref"] for i in output["source_inputs"])),
                     status=scientific_units.assess_reading(value, rule, unit=unit, quantity_kind=kind)))
             except (GxError, KeyError, IndexError, TypeError, ValueError, ArithmeticError, OSError):
                 continue
@@ -418,15 +436,23 @@ def replay_required_claims(conn, run_id, job_id, *, sealed=None, through_cursor=
 
 
 def bind_claim_dependencies(declarations, inputs):
-    """Bind each declared claim to its own input instances, including any absent required role."""
+    """Pin each claim's input roles and any producer metric IDs named by input_endpoints."""
     by_role = {item["role"]: item for item in inputs}
     claims = {}
     for name, item in declarations.items():
         required = item.get("required_roles", ())
         roles = [*required, *item.get("optional_roles", ())]
+        inputs_bound = []
+        for role in roles:
+            if role not in by_role:
+                continue
+            pin = {key: by_role[role][key] for key in ("role", "artifact_ref", "sha256")}
+            endpoints = item.get("input_endpoints", {}).get(role, [])
+            if isinstance(endpoints, str):
+                endpoints = [endpoints]
+            inputs_bound.extend([dict(pin, endpoint=endpoint) for endpoint in endpoints] or [pin])
         claims[name] = {
-            "inputs": [{key: by_role[role][key] for key in ("role", "artifact_ref", "sha256")}
-                       for role in roles if role in by_role],
+            "inputs": inputs_bound,
             "missing_roles": [role for role in required if role not in by_role],
             "metrics": item.get("metrics", []),
             **({"empty_population": item["empty_population"]} if item.get("empty_population") else {}),

@@ -1017,9 +1017,14 @@ def settlement_view(conn, run_id, through_cursor, *, job_ids):
                                          "revised_scope": changed}
         for claim in facts.get("required_claim_assessments", ()):
             deps = list(claim.get("dependency_refs", ()))
-            if source := claim.get("source_artifact_ref"):
-                deps.append(source)
             reasons = {result.reason_code for ref in deps if (result := query.source(ref)).status != "ELIGIBLE"}
+            if source := claim.get("source_artifact_ref"):
+                outcome = query.endpoint_support(source, claim["metric_id"])
+                for pin in outcome.provenance_basis.get("inputs", ()):
+                    deps.extend((pin["artifact_ref"], *pin.get("dependency_refs", ())))
+                claim["dependency_refs"] = sorted(set(deps))
+                if outcome.status != "ELIGIBLE":
+                    reasons.add(outcome.reason_code)
             if reasons:
                 claim.update(status="UNASSESSED", missing_reasons=sorted(reasons))
         results.append(facts)

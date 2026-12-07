@@ -309,8 +309,14 @@ def _claim_support(use, ref, claims, visible):
     for claim in claims:
         decision = use.assess(ref, "REPORT_FORMAL_METRIC", measurement={"output_claim": claim})
         basis = decision.provenance_basis
-        support[claim] = {"status": decision.status, "reason_code": decision.reason_code,
-                          "inputs": [pin for pin in basis.get("inputs", ()) if visible is None or pin["artifact_ref"] in visible],
+        inputs = []
+        for pin in basis.get("inputs", ()):
+            if visible is None:
+                inputs.append(pin)
+            elif pin["artifact_ref"] in visible:
+                inputs.append({**pin, **({"dependency_refs": [r for r in pin["dependency_refs"] if r in visible]}
+                                         if "dependency_refs" in pin else {})})
+        support[claim] = {"status": decision.status, "reason_code": decision.reason_code, "inputs": inputs,
                           "missing_roles": basis.get("missing_roles", []),
                           **({"empty_counts": basis["empty_counts"]} if "empty_counts" in basis else {})}
     return support
@@ -331,6 +337,8 @@ def _epistasis_projection(ref, sha256, doc, use, visible):
                       n_observed_variants=None, n_target_observed_variants=None, evidence_summary=[])
     ranking = support["model_ranking"]
     for quad in review["quads"]:
+        if support["panel"]["status"] != "ELIGIBLE":
+            quad.update(min_pair_distance_angstrom=None, panel_reason_code=support["panel"]["reason_code"])
         active = []
         withheld = []
         for row in quad["model_predictions"]:
@@ -427,7 +435,20 @@ def _review_projection(conn, assets, row, use, *, visible=None):
         receipt = manifest.read_manifest(conn, row["job_id"], missing_ok=True) if row["job_id"] else None
     except (GxError, OSError, ValueError):
         return rev
-    for item in (receipt or {}).get("admission", {}).get("inputs", ()):
+    pins = (receipt or {}).get("admission", {}).get("inputs", ())
+    overlaps = rev.get("training_overlap_by_method") or {}
+    context_pin = next((p for p in pins if p["role"] == "review_context"), None)
+    context = None if context_pin else {}
+    if overlaps and context_pin and (visible is None or context_pin["artifact_ref"] in visible):
+        try:
+            context_doc = json.loads(assets.read_bytes(context_pin["artifact_ref"], expected_sha256=context_pin["sha256"]))
+            context = context_doc.get("training_overlap_evidence", {}) if isinstance(context_doc, dict) else None
+        except (GxError, OSError, ValueError):
+            context = None
+    if overlaps and pins:
+        rev["training_overlap_by_method"] = {
+            method: {"status": "UNASSESSED", "reason_code": "DEPENDENCY_PIN_UNPROVEN"} for method in overlaps}
+    for item in pins:
         if item["role"] not in enzyme_claims.MODEL_INPUT_ROLES:
             continue
         model_ref = item["artifact_ref"]
@@ -443,6 +464,12 @@ def _review_projection(conn, assets, row, use, *, visible=None):
         actual = report.get("conditioned_on")
         if not isinstance(actual, list) or rev["conditioned_on_by_method"].get(method) != actual:
             continue
+        if method in overlaps and isinstance(context, dict):
+            name = enzyme_claims.overlap_claim(item["role"], from_context=enzyme_claims.overlap_from_context(
+                rev["schema"], overlaps[method], context.get(method)))
+            support.update(_claim_support(use, ref, (name,), visible))
+            rev["training_overlap_by_method"][method] = (overlaps[method] if support[name]["status"] == "ELIGIBLE"
+                else {"status": "UNASSESSED", "reason_code": support[name]["reason_code"]})
         rev["model_sources"].append({"method":method, "artifact_ref":model_ref, "sha256":item["sha256"],
                                      "source_kind":"model_prediction", "used_conditions":{key:report.get(key) for key in actual},
                                      "source_status":use.source(model_ref).status})
@@ -708,7 +735,8 @@ def render_markdown(summary: Mapping[str, Any], *, zh: bool = True) -> str:
             if r.get("schema") == "gx.glycosidase_activity_review/3":
                 for method, audit in (r.get("training_overlap_by_method") or {}).items():
                     sources = ", ".join(audit.get("evidence_sources") or ()) or "unknown"
-                    lines.append(f"- {method} · training overlap {audit['status']} · {audit.get('recorded_note') or '—'} · {sources}")
+                    note = audit.get("reason_code") or audit.get("recorded_note") or "—"
+                    lines.append(f"- {method} · training overlap {audit['status']} · {note} · {sources}")
             for exp in r.get("exploratory_analyses") or ():
                 heading = "### 探索性敏感度分析（非正式门槛）" if zh else "### Exploratory Sensitivity Analysis (Non-Formal)"
                 lines.extend([
@@ -735,6 +763,10 @@ def render_markdown(summary: Mapping[str, Any], *, zh: bool = True) -> str:
             art_disp = f"`{art}` (`{ver}`)"
             for q in erev.get("quads") or ():
                 obj_txt = "/".join(str(o) for o in (q.get("objects") or ()))
+                if q.get("min_pair_distance_angstrom") is not None or q.get("panel_reason_code"):
+                    distance = (f"{q['min_pair_distance_angstrom']} Å" if q.get("min_pair_distance_angstrom") is not None
+                                else f"UNASSESSED ({q['panel_reason_code']})")
+                    lines.append(f"| {obj_txt} | panel | min_pair_distance_angstrom | {distance} | — | — | — | {art_disp} |")
                 for mp in q.get("model_predictions") or ():
                     ops = mp.get("operands") or {}
                     op_txt = "/".join(f"{k}={ops[k]}" for k in ("wt", "a", "b", "ab") if k in ops) or "—"

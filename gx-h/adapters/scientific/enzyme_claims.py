@@ -25,6 +25,23 @@ def prediction_claim(method):
     return "model_prediction:" + method
 
 
+def overlap_claim(role, *, from_context=False):
+    return "training_overlap:" + role + (":context" if from_context else "")
+
+
+def overlap_from_context(report_schema, report_row, context_entry):
+    """The released worker emits the status and evidence locators of its selected input."""
+    if not isinstance(context_entry, dict) or context_entry.get("status") != report_row.get("status"):
+        return False
+    locators = context_entry.get("evidence_sources") or []
+    # The /3 output protocol records only located audits. Earlier workers accepted an unlocated status.
+    if report_schema == "gx.glycosidase_activity_review/3":
+        locators = [s for s in locators if isinstance(s, str) and s.strip()] if isinstance(locators, list) else []
+        if not locators:
+            return False
+    return locators == report_row.get("evidence_sources")
+
+
 def bound_epistasis_contract(outputs, roles, read_input):
     """Interpret the released review's port/output protocol using the actual model documents."""
     required = {"panel", "measurements", "coupled_stability", *MODEL_INPUT_ROLES}
@@ -63,10 +80,14 @@ def science_contract(capability):
     # The stability comparison supplies the variant panel used to pair samples.
     # The stage-aware workers additionally consume the bound context and assay.
     conditions = ["review_context", "assay"] if capability.endswith(("@3", "@4")) else []
-    return {"version": "gx.glycosidase.review-claims/1",
+    overlap = {overlap_claim(role, from_context=selected): {
+                   "required_roles": [role, "review_context"] if selected else [role]}
+               for role in MODEL_INPUT_ROLES for selected in (False, True)} if conditions else {}
+    return {"version": "gx.glycosidase.review-claims/2" if conditions else "gx.glycosidase.review-claims/1",
             "metric_scopes": {"report.json": {"n_target_observed_variants": "/target_endpoint_evaluation/target_endpoint"}},
             "claim_dependencies": {"report.json": {
         "panel": {"required_roles": ["stability"], "metrics": ["n_variants"]},
+        **overlap,
         "model_ranking": {"required_roles": ["stability", *MODEL_INPUT_ROLES]},
         "observations": {"required_roles": ["stability", "measurements"], "metrics": ["n_observed_variants"]},
         "target_endpoint": {"required_roles": ["stability", "measurements"], "optional_roles": conditions},

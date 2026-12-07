@@ -141,7 +141,10 @@ def complete_decision(result):
     def label(en, zh):
         return zh if chinese else en
     opening = [p for p in dict.fromkeys([rendered["reason"].strip(), rendered["rationale"].strip()]) if p]
-    lines = [label("# Closing decision", "# 完整结题决定"), ""]
+    sealed = result.get("closure")
+    title = (label("# Closing decision", "# 完整结题决定") if sealed else
+             label("# Decision snapshot", "# 决定快照") + " · " + result["goal_status"])
+    lines = [title, ""]
     for para in opening:
         lines.extend([para, ""])
     if decision.get("render_note"):
@@ -179,9 +182,11 @@ def complete_decision(result):
     if decision.get("evidence_refs"):
         lines.extend([label("## Evidence", "## 依据"), "",
                       *("- " + ref for ref in decision["evidence_refs"]), ""])
-    lines.extend([f"{label('Decision', '决定')} {decision['decision_ref']} · "
-                  f"{label('closed at event', '结题事件')} {result['closure']['closed_event']}",
-                  "", label("[Scientific record](result.json)", "[原始研究记录](result.json)")])
+    event = (f"{label('closed at event', '结题事件')} {sealed['closed_event']}" if sealed else
+             f"{label('through event', '截至事件')} {result['report_view']['as_of_seq']}")
+    filename = "result.json" if sealed else "basis.json"
+    lines.extend([f"{label('Decision', '决定')} {decision['decision_ref']} · {event}", "",
+                  f"[{label('Scientific record', '原始研究记录')}]({filename})"])
     return "\n".join(lines) + "\n"
 
 

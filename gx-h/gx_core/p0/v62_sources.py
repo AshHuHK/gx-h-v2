@@ -340,6 +340,7 @@ class EvidenceQuery:
         self._measurement_rows = None
         self._endpoint_rows = {}
         self._claim_bindings = {}
+        self._declared_output_endpoints = {}
         self.prepare_slice_origins = False
 
     @classmethod
@@ -561,6 +562,10 @@ class EvidenceQuery:
                            and item.get("sha256") == node.get("blob_sha")), None)
             if output and completion["status"] == "SUCCEEDED":
                 admission = receipt["admission"]
+                self._declared_output_endpoints[ref] = {
+                    metric for declaration in admission.get("output_declarations", ())
+                    if declaration["name"] == output.get("declaration_name", output["output_name"])
+                    for metric in declaration.get("metric_specs", {})}
                 contract = admission.get("science_contract")
                 if contract is None:
                     # Explicit retrospective projection only from the pinned method and sealed bindings.
@@ -570,6 +575,12 @@ class EvidenceQuery:
                 claims = bind_claim_dependencies(declarations, admission["inputs"])
                 if "science_contract" in admission and claims != output.get("claim_dependencies", {}):
                     claims = {}
+                elif contract.get("version") == "gx.glycosidase.review-claims/1":
+                    cap = admission["capability"]
+                    current = compatible_contract(f"{cap['id']}@{cap['version']}")
+                    missing = {key: value for key, value in current.get("claim_dependencies", {}).get(
+                        output["output_name"], {}).items() if key not in claims}
+                    claims.update(bind_claim_dependencies(missing, admission["inputs"]))
                 elif not contract or contract.get("version") == "gx.epistasis.review-claims/1":
                     # Earlier workers already sealed the exact input instances and output protocol.
                     # Recover the dependency declaration without altering their admission or publications.
@@ -588,15 +599,15 @@ class EvidenceQuery:
         self._claim_bindings[ref] = claims
         return claims
 
-    def _claim_assessment(self, ref, claim, basis):
-        decision = self._input_assessment(ref, claim, basis)
+    def _claim_assessment(self, ref, claim, basis, examining=frozenset()):
+        decision = self._input_assessment(ref, claim, basis, examining)
         bindings = self._output_claims(ref)
         subset = bindings.get(claim, {})
         empty = subset.get("empty_population", {})
         measured = empty.get("source_claim")
         if decision.status == "ELIGIBLE" or measured not in bindings:
             return decision
-        population = self._input_assessment(ref, measured, basis)
+        population = self._input_assessment(ref, measured, basis, examining)
         if population.status != "ELIGIBLE":
             return decision
         # All populations from which the scoped count can be drawn must be
@@ -612,16 +623,44 @@ class EvidenceQuery:
                 **population.provenance_basis, "claim": claim, "empty_counts": {k: 0 for k in fields}})
         return decision
 
-    def _input_assessment(self, ref, claim, basis):
+    def endpoint_support(self, ref, endpoint):
+        """Evaluate a bound producer endpoint without implying that a seat read it."""
+        with evidence_read(self.conn):
+            return self._endpoint_support(ref, endpoint, frozenset(), consumed=False)
+
+    def _endpoint_support(self, ref, endpoint, examining, *, consumed):
+        source = self._source(ref)
+        identity = (ref, endpoint)
+        if source.status != "ELIGIBLE":
+            return source
+        if identity in examining:
+            return Assessment("UNKNOWN", "CLAIM_DEPENDENCY_CYCLE", source.provenance_basis)
+        support = self._metric_support(ref, endpoint, source.provenance_basis, examining | {identity})
+        if support:
+            return support
+        if consumed and ref in self._declared_output_endpoints and endpoint not in self._declared_output_endpoints[ref]:
+            return Assessment("UNKNOWN", "ENDPOINT_UNBOUND", source.provenance_basis)
+        return source
+
+    def _input_assessment(self, ref, claim, basis, examining):
         binding = self._output_claims(ref).get(claim, {})
         inputs = []
         for pin in binding.get("inputs", ()):
-            source = self._source(pin["artifact_ref"])
+            source = (self._endpoint_support(pin["artifact_ref"], pin["endpoint"], examining, consumed=True)
+                      if "endpoint" in pin else self._source(pin["artifact_ref"]))
             origin = next(iter(source.provenance_basis["lineage"]), {})
             status, reason = (source.status, source.reason_code) if origin.get("blob_sha") == pin["sha256"] else (
                 "UNKNOWN", "DEPENDENCY_PIN_UNPROVEN")
-            change = max((n.get("withdrawal_seq") or 0 for n in source.provenance_basis["lineage"]), default=0)
-            inputs.append({**pin, "status": status, "reason_code": reason, **({"changed_seq": change} if change else {})})
+            upstream = source.provenance_basis.get("inputs", ())
+            ancestors = {n["artifact_ref"] for n in source.provenance_basis["lineage"]}
+            for upstream_pin in upstream:
+                ancestors.update((upstream_pin["artifact_ref"], *upstream_pin.get("dependency_refs", ())))
+            ancestors.discard(pin["artifact_ref"])
+            change = max([0, *(n.get("withdrawal_seq") or 0 for n in source.provenance_basis["lineage"]),
+                          *(p.get("changed_seq", 0) for p in upstream)])
+            inputs.append({**pin, "status": status, "reason_code": reason,
+                           **({"dependency_refs": sorted(ancestors)} if ancestors else {}),
+                           **({"changed_seq": change} if change else {})})
         basis = {**basis, "claim": claim, "inputs": inputs, "missing_roles": binding.get("missing_roles", [])}
         for state in ("INELIGIBLE", "UNKNOWN"):
             if failed := next((p for p in inputs if p["status"] == state), None):
@@ -630,13 +669,13 @@ class EvidenceQuery:
             return Assessment("UNKNOWN", "CLAIM_DEPENDENCIES_UNPROVEN", basis)
         return Assessment("ELIGIBLE", "VERIFIED_ORIGIN", basis)
 
-    def _metric_support(self, ref, metric_id, basis):
+    def _metric_support(self, ref, metric_id, basis, examining=frozenset()):
         """A published metric may use several declared claims (e.g. both operands)."""
-        outcomes = {name: self._claim_assessment(ref, name, basis)
+        outcomes = {name: self._claim_assessment(ref, name, basis, examining)
                     for name, binding in self._output_claims(ref).items() if metric_id in binding["metrics"]}
         if not outcomes:
             return None
-        pins = {(pin["role"], pin["artifact_ref"]): pin for outcome in outcomes.values()
+        pins = {(pin["role"], pin["artifact_ref"], pin.get("endpoint")): pin for outcome in outcomes.values()
                 for pin in outcome.provenance_basis.get("inputs", ())}
         # A known withdrawal remains decisive when a different required input is unknown.
         priority = {"INELIGIBLE": 0, "UNKNOWN": 1, "ELIGIBLE": 2}

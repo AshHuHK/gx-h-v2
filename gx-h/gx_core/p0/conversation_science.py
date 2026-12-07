@@ -103,18 +103,22 @@ def project(conn, rid, *, goal_version=None, branch_id=None, decision_ref=None, 
     The default view contains the newest Lead decisions. A branch, decision reference or older
     cursor retrieves prior decisions without treating a module's private reasoning as the Lead's.
     """
-    goal = conn.execute("SELECT goal,goal_version,status,stop_decision_ref FROM v6_goals WHERE run_id=?", (rid,)).fetchone()
+    goal = conn.execute("""SELECT g.goal,g.goal_version,t.goal_version AS decision_version
+        FROM v6_goals g LEFT JOIN v6_decisions d ON d.run_id=g.run_id AND d.decision_ref=?
+        LEFT JOIN v6_decision_tasks t ON t.run_id=d.run_id AND t.task_id=d.task_id AND t.scope='run'
+        WHERE g.run_id=?""", (decision_ref, rid)).fetchone()
     if goal is None:
         return {}
-    close = research_report.completed_close(conn, rid) if goal["status"] == "CLOSED" else None
-    effective_version = close["goal_version"] if close else goal["goal_version"]
-    version = goal_version if goal_version is not None else effective_version
-    if type(version) is not int or not 1 <= version <= goal["goal_version"]:
-        raise SchemaInvalid("Choose a Goal version belonging to this Run")
     if before_event is not None and (type(before_event) is not int or before_event < 0):
         raise SchemaInvalid("Supply a nonnegative event cursor")
     tail = conn.execute("SELECT coalesce(max(event_id),0) FROM events WHERE run_id=?", (rid,)).fetchone()[0]
     cursor = tail if before_event is None else min(before_event, tail)
+    status, stop_ref = research_report.goal_closure_at(conn, rid, cursor)
+    close = research_report.completed_close(conn, rid, as_of_seq=cursor) if status == "CLOSED" else None
+    effective_version = close["goal_version"] if close else goal["goal_version"]
+    version = goal_version if goal_version is not None else (goal["decision_version"] or effective_version)
+    if type(version) is not int or not 1 <= version <= goal["goal_version"]:
+        raise SchemaInvalid("Choose a Goal version belonging to this Run")
     current = version == effective_version and cursor == tail
     routes = _routes(conn, rid, version, cursor, current=current)
     if branch_id:
@@ -138,8 +142,7 @@ def project(conn, rid, *, goal_version=None, branch_id=None, decision_ref=None, 
             break
     if decision_ref is not None and not decisions:
         raise SchemaInvalid("The selected Lead decision is not published in this Run, version and route")
-    sealed = scoped_close and cursor >= scoped_close["closed_event"]
-    if sealed:
+    if scoped_close:
         from .intent import read_item
         objective = read_item(conn, rid, "objective", version)["value"]
     elif current:
@@ -151,7 +154,7 @@ def project(conn, rid, *, goal_version=None, branch_id=None, decision_ref=None, 
                            (rid, version, cursor)).fetchone()
         objective = row[0] if row else None
     return {"run_id":rid, "goal_version":version, "goal":objective, "through_event":cursor,
-            **({"goal_status":goal["status"], "stop_decision_ref":goal["stop_decision_ref"]} if current or sealed else {}),
+            "goal_status":status, "stop_decision_ref":stop_ref,
             **({"older_before_event":decisions[-1]["event_id"] - 1} if len(decisions) == 3 else {}),
             "branches":[routes[branch_id]] if branch_id else list(routes.values()), "lead_decisions":decisions,
             "released_reports":reports}

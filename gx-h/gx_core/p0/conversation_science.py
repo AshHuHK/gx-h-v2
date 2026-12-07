@@ -208,7 +208,13 @@ def project(conn, rid, *, goal_version=None, branch_id=None, decision_ref=None, 
                 AND t.goal_version=? AND c.event_cursor<=? ORDER BY c.event_cursor DESC LIMIT 1""",
                                (rid, version, cursor)).fetchone()
             objective = row[0] if row else None
-    return {"run_id":rid, "goal_version":version, "goal":objective, "through_event":cursor,
+    evidence = {}
+    if not decision_ref and not branch_id and version == effective_version:
+        from .evidence_audit_closeout import read_scientific_table
+        table = read_scientific_table(conn, rid, cursor)
+        if table:
+            evidence["evidence_table"] = table
+    return {**evidence, "run_id":rid, "goal_version":version, "goal":objective, "through_event":cursor,
             "goal_status":status, "stop_decision_ref":stop_ref,
             **({"older_before_event":decisions[-1]["event_id"] - 1} if len(decisions) == 3 else {}),
             "branches":[routes[branch_id]] if branch_id else list(routes.values()), "lead_decisions":decisions,

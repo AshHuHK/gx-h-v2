@@ -33,7 +33,7 @@ from ..artifacts import ArtifactService
 from ..domain import clock, ids
 from ..errors import GxError
 from ..persistence import store
-from . import evaluation_roles, handoff_adapters, manifest, molecule_adjudication, upgrade_flags
+from . import evaluation_roles, handoff_adapters, manifest, molecule_adjudication, scientific_units, upgrade_flags
 
 try:
     import gx_struct_math as _sm
@@ -97,7 +97,7 @@ def _participates_in_adjudication(record: Mapping[str, Any]) -> bool:
 def _candidate_comparison(role, dimension):
     return role == "candidate_eval" and dimension in {
         "cross_model_pose_rmsd", "inter_model_consensus", "site_contact_clash_filtered",
-        "interface_developability_ec4", "experimental_binding_kd", "scientific_verification",
+        "interface_developability_ec4", "experimental_binding_kd", "scientific_verification", "confidence_gate",
     }
 
 
@@ -107,19 +107,12 @@ def _exclude_unattributed(reasons, records):
         record["affects_promotion"] = False
 
 
+_OPERATORS = {"ge": ">=", "gt": ">", "le": "<=", "lt": "<", "eq": "==", "=": "=="}
+
+
 def _compare(value: float, operator: str, threshold: float) -> bool:
-    op = str(operator or "").strip().lower()
-    if op in ("<=", "le"):
-        return value <= threshold
-    if op in ("<", "lt"):
-        return value < threshold
-    if op in (">=", "ge"):
-        return value >= threshold
-    if op in (">", "gt"):
-        return value > threshold
-    if op in ("==", "=", "eq"):
-        return math.isclose(value, threshold, rel_tol=0.0, abs_tol=1e-9)
-    return False
+    op = _OPERATORS.get(operator, operator)
+    return scientific_units.assess_reading(value, {"operator": op, "threshold": threshold}) == "MET"
 
 
 def _load_published_json(conn: sqlite3.Connection, assets: ArtifactService, run_id: str, ref: str, sha: str | None = None) -> dict[str, Any] | None:
@@ -202,6 +195,7 @@ def _parse_criteria_doc(doc: Mapping[str, Any], *, ref: str | None = None, sha: 
         **({"min_independent_families": min_indep, "consensus_required": cons.get("required", True)}
            if formal_consensus else {}),
         "task_mode": task_mode,
+        "applicable_scope": doc.get("applicable_scope"),
         "criteria_unresolved": False,
         "confidence_gates": gates if isinstance(gates, list) else [],
         "raw_dimensions": dims,
@@ -379,7 +373,7 @@ def _classify_origin_and_eval_role(
     if struct_ref:
         try:
             struct_meta = conn.execute(
-                "SELECT kind, origin, rel_path, job_id FROM artifacts WHERE artifact_ref=?",
+                "SELECT kind, origin, job_id FROM artifacts WHERE artifact_ref=?",
                 (struct_ref,),
             ).fetchone()
         except sqlite3.Error:
@@ -388,16 +382,13 @@ def _classify_origin_and_eval_role(
     # 1. Detect `reference_creation` (cofolding a sequence-carrier / derived_transform with standalone lineage)
     if eval_role is None and struct_meta is not None:
         skind = str(struct_meta[0] or "")
-        srel = str(struct_meta[2] or "").lower()
-        sjob = struct_meta[3]
+        source_origin = struct_meta[1]
+        sjob = struct_meta[2]
         pmatch = str(lineage.get("parent_match_type") or "").lower()
         if (
             sjob is None
             and (
-                skind == "derived_transform"
-                or "sequence-input" in srel
-                or "sequence_input" in srel
-                or "carrier" in srel
+                skind in ("derived_transform", "sequence_carrier") or source_origin == "carrier_sequence"
             )
             and pmatch in ("", "standalone", "none")
         ):
@@ -720,6 +711,18 @@ def _required_readings(criteria):
             valid = (threshold >= 0 and threshold == int(threshold)) if name == "site_contact" else threshold > 0
         if dim.get("required") is True and valid:
             rules[name] = (metrics, operator, threshold, unit)
+    site = dims.get("site_contact") or {}
+    coverage = site.get("min_hotspot_coverage")
+    # Zero is the schema-required neutral coverage floor in historical hit-count-only profiles.
+    if site.get("required") is True and type(coverage) in (int, float) and coverage > 0:
+        rules["site_coverage"] = (("hotspot_coverage", "hotspot_coverage_fraction"), ">=", coverage, "1")
+    mode = str(criteria.get("applicable_scope") or "").partition("_")[0]
+    for i, gate in enumerate(criteria.get("confidence_gates") or ()):
+        if (isinstance(gate, Mapping) and gate.get("required") and gate.get("scope") in ("all", mode)
+                and gate.get("operator") in _OPERATORS and isinstance(gate.get("metric"), str)
+                and type(gate.get("threshold")) in (int, float)):
+            op = _OPERATORS[gate["operator"]]
+            rules[f"confidence_gates/{i}"] = ((gate["metric"],), op, gate["threshold"], "1")
     if criteria.get("direct_rmsd_required"):
         rules["inter_model_consensus"] = (("direct_inter_model_ligand_rmsd_angstrom",), "<=",
                                           criteria["max_inter_model_rmsd_angstrom"], "angstrom")
@@ -1600,7 +1603,18 @@ def build_evidence_table(
                 )
                 cand_chain = cand.get("lineage_chain") if isinstance(cand.get("lineage_chain"), list) else doc_chain
                 full_chain = _trace_lineage_chain(conn, job_id, cap, explicit_chain=cand_chain)
-                arch_fam = _sm.infer_architecture_family(cap)[0] if _sm is not None else "unknown"
+                producer = doc.get("produced_by") or {}
+                model = {**(doc.get("model_identity") or {}), **(producer.get("model_identity") or {}),
+                         **(cand.get("model_identity") or {})}
+                # A current producer's own lineage step can also carry its architecture and weights.
+                current = next((step for step in reversed(cand_chain or ())
+                                if (job_id and step.get("job_id") == job_id)
+                                or (not step.get("job_id") and step.get("capability") == cap)), {})
+                model_identity = {**current, **model}
+                if lineage.get("stage"):
+                    model_identity.setdefault("stage", lineage["stage"])
+                arch_fam, eval_stage = (_sm.infer_architecture_family(cap, model_identity) if _sm is not None
+                                        else ("unknown", "unknown"))
                 origin_kind, eval_role = _classify_origin_and_eval_role(
                     conn,
                     job_id=job_id,
@@ -1699,7 +1713,7 @@ def build_evidence_table(
                 # Only a candidate evaluation on an applied pose comparison can lack that measurement.
                 # A generator or a structure inventory need not have measured a pose at all.
                 missing_pose = (pose_value is None and eval_criteria.get("pose_required") is False
-                                and eval_role == "candidate_eval" and _sm is not None and _sm.infer_architecture_family(cap)[1] == "stage2")
+                                and eval_role == "candidate_eval" and eval_stage == "stage2")
                 if pose_value is not None or missing_pose:
                     thr_pose = None if crit_unresolved or eval_role == "reference_creation" else eval_criteria.get("pose_rmsd_max_angstrom")
                     if crit_unresolved or missing_pose:
@@ -1806,13 +1820,23 @@ def build_evidence_table(
                           for j, score in enumerate(cand.get("scores") or ()) if isinstance(score, dict)]
                 if subject_pointer in unassessed and not any(s.get("metric") == "closure_distance_angstrom" for s, _ in scores):
                     scores.append(({"metric": "closure_distance_angstrom", "unit": "angstrom"}, subject_pointer))
+                # Read each frozen bound at the same candidate endpoint as its observation.
+                # Some publishers expose a raw field, others project it into the scores table.
+                score_rules = {k: v for k, v in required_metrics.items()
+                               if k not in {"site_contact", "pose_preservation", "inter_model_consensus"}}
+                score_ids = {sc.get("metric") for sc, _ in scores}
+                raw_endpoints = {mid for metrics, *_ in score_rules.values() for mid in metrics}
+                raw_endpoints.update(g["metric"] for g in eval_criteria.get("confidence_gates", ())
+                                     if isinstance(g, Mapping) and isinstance(g.get("metric"), str))
+                for mid in sorted(raw_endpoints.intersection(raw_m).difference(score_ids)):
+                    scores.append(({"metric": mid, "value": raw_m[mid]}, f"/candidates/{row_index}/raw_measurements/{mid}"))
                 for sc, pointer in scores:
                     mid = str(sc.get("metric") or "").strip()
                     val = sc.get("value")
                     if not mid or mid == "complex_binder_pose_rmsd_angstrom":
                         continue
                     gap = unassessed.get(pointer)
-                    if not gap and (not isinstance(val, (int, float)) or not math.isfinite(float(val))):
+                    if not gap and (type(val) not in (int, float) or not math.isfinite(float(val))):
                         continue
                     dim = "interface_developability_ec4" if cap_id == "eval-macrocycle-interface-developability" else "auxiliary_score"
                     thr = None
@@ -1820,7 +1844,7 @@ def build_evidence_table(
                     if mid in _SITE_METRICS[1:] and min_hs_thr is not None and hs_audit is None:
                         thr = float(min_hs_thr)
                         op = ">="
-                    obs_list.append({
+                    observation = {
                         "candidate": seq,
                         "canonical_entity_key": canon_key,
                         "chemistry": chem,
@@ -1841,11 +1865,23 @@ def build_evidence_table(
                         "origin_kind": origin_kind,
                         "eval_role": eval_role,
                         "reported_verdict": verdicts.get("overall_verdict"),
-                    })
-
+                    }
+                    bounds = {name: rule for name, rule in score_rules.items() if mid in rule[0]}
+                    if not bounds:
+                        obs_list.append(observation)
+                    for name, (_, operator, limit, _) in bounds.items():
+                        status = scientific_units.assess_reading(observation["value"],
+                            {"operator": operator, "threshold": limit})
+                        dimension = "site_contact_clash_filtered" if name == "site_coverage" else "confidence_gate"
+                        measurement = dict(metric_id=mid, value=observation["value"], threshold=limit,
+                                           operator=operator, frozen_clause=name, status=status,
+                                           affects_promotion=eval_role == "candidate_eval")
+                        obs_list.append({**observation, **measurement, "dimension": dimension,
+                                         "status_override": status, "criteria_source_ref": eval_criteria.get("source_ref")})
+                        eval_metrics.append(measurement)
                     if thr is not None and "site_contact" in required_metrics:
-                        eval_metrics.append({"metric_id": mid, "value": float(val), "threshold": thr,
-                                             "status": "MET" if _compare(float(val), op, thr) else "UNMET"})
+                        eval_metrics.append({"metric_id": mid, "value": observation["value"], "threshold": thr,
+                                             "status": "UNASSESSED" if gap else "MET" if _compare(val, op, thr) else "UNMET"})
 
                 # An explicit missing-pose row is not evidence that a folding family ran.
                 # Independent numerical output still identifies an assessed model when no pose was available.
@@ -1867,7 +1903,8 @@ def build_evidence_table(
                     "job_id": job_id,
                     "source_artifact_ref": aref,
                     "capability": cap,
-                    "architecture_family": arch_fam,
+                    "architecture_family": arch_fam, "stage_role": eval_stage,
+                    "model_identity": model_identity,
                     "lineage_chain": full_chain,
                     "canonical_entity_key": canon_key,
                     "candidate": seq,
@@ -1900,7 +1937,7 @@ def build_evidence_table(
                 role_group["records"].append((rec, observations))
                 # A named rule on an evaluation must agree with the job that produced it.
                 if (eval_role == "candidate_eval" and crit_sha and job_rule.get("sha256") == crit_sha
-                        and required_metrics.keys() & {"site_contact", "pose_preservation"}):
+                        and required_metrics.keys() - {"inter_model_consensus"}):
                     declared = _declared_shas(lineage.get("evaluation_criteria_sha256"), lineage.get("criteria_sha256"),
                                               cand.get("criteria_sha256"), doc.get("evaluation_criteria_sha256"))
                     conflicts = [sha for sha in declared if sha != crit_sha.lower()]
@@ -1988,7 +2025,8 @@ def build_evidence_table(
             if not cand:
                 continue
             cap = str(obs.get("capability") or "")
-            arch_fam = _sm.infer_architecture_family(cap)[0] if _sm is not None else "unknown"
+            arch_fam, eval_stage = (_sm.infer_architecture_family(cap, obs.get("model_identity") or obs) if _sm
+                                    else ("unknown", "unknown"))
             lchain = obs.get("lineage_chain") if isinstance(obs.get("lineage_chain"), list) else (
                 _sm.append_lineage_chain([], {"capability": cap}) if _sm is not None and cap else []
             )
@@ -2012,7 +2050,7 @@ def build_evidence_table(
                 "job_id": obs.get("job_id"),
                 "source_artifact_ref": obs.get("source_artifact_ref"),
                 "capability": cap,
-                "architecture_family": arch_fam,
+                "architecture_family": arch_fam, "stage_role": eval_stage,
                 "lineage_chain": lchain,
                 "canonical_entity_key": str(obs.get("canonical_entity_key") or cand),
                 "candidate": cand,
@@ -2138,6 +2176,7 @@ def build_evidence_table(
             "chemistry": str(obs.get("chemistry") or "unknown"),
             "dimension": dim,
             "capability": cap,
+            "job_id": obs.get("job_id"),
             "metric_id": str(obs.get("metric_id") or ""),
             "value": val,
             "unit": str(obs.get("unit") or ""),
@@ -2160,6 +2199,9 @@ def build_evidence_table(
             row["source_sha256"] = obs["source_sha256"]
         if obs.get("original_measurement_ref"):
             row["original_measurement_ref"] = obs["original_measurement_ref"]
+        if obs.get("frozen_clause"):
+            row.update(frozen_clause=obs["frozen_clause"], criteria_source_ref=obs["criteria_source_ref"],
+                       affects_promotion=obs["affects_promotion"])
         if obs.get("source_pointer"):
             row["source_pointer"] = obs["source_pointer"]
         if obs.get("adjudication_exclusion"):
@@ -2235,27 +2277,20 @@ def build_evidence_table(
                 has_molecular_promotion_criteria = True
                 break
     unassessed_dimensions: list[str] = []
-    if has_molecular_promotion_criteria:
-        if not ec4_executed:
-            unassessed_dimensions.append("interface_developability_ec4")
-            rows.append({
-                "candidate": ",".join(sorted(candidate_ids)) if candidate_ids else "ALL",
-                "chemistry": "macrocycle",
-                "dimension": "interface_developability_ec4",
-                "capability": "eval-macrocycle-interface-developability@1",
-                "metric_id": "pyrosetta_cyclic_interface_and_spps_developability",
-                "value": None,
-                "unit": "",
-                "raw_display": "UNASSESSED",
-                "operator": None,
-                "threshold": None,
-                "reference_pose_ref": None,
-                "source_artifact_ref": None,
-                "origin_kind": "de_novo",
-                "eval_role": "candidate_eval",
-                "status": "UNASSESSED",
-                "note": "EC4 not executed and no equivalent cyclic-aware interface physics/SPPS evidence exists.",
-            })
+    # Bound EC4 claims already have rows. Legacy tables without a versioned
+    # criteria document also exposed independent coverage in their rows array.
+    # Preserve that run-level diagnostic without assigning it to any candidate.
+    if any(row.get("dimension") == "interface_developability_ec4" and row["status"] == "UNASSESSED"
+           and _participates_in_adjudication(row) for row in rows):
+        unassessed_dimensions.append("interface_developability_ec4")
+    elif has_molecular_promotion_criteria and not criteria_by_sha and not ec4_executed:
+        rows.append({
+            "candidate": "", "scope_type": "run", "affects_promotion": False, "required": False,
+            "dimension": "interface_developability_ec4", "capability": "eval-macrocycle-interface-developability@1",
+            "metric_id": "pyrosetta_cyclic_interface_and_spps_developability", "value": None,
+            "unit": "", "operator": None, "threshold": None, "status": "UNASSESSED",
+            "raw_display": "UNASSESSED", "note": "Independent EC4 evidence coverage for this run.",
+        })
 
     # Top layer: MoleculeAdjudication grouped by (canonical_entity_key, target_spec_sha256, criteria_sha256)
     # Harmonize missing target_spec_sha256 on same (canonical_entity_key, criteria_sha256) when unique non-empty exists
@@ -2400,6 +2435,12 @@ def build_evidence_table(
                 "target_spec_sha256": target["sha256"], "pre_frozen_policy": molecule_adjudication.SCOPED,
                 "evaluation_criteria_artifact_ref": criterion["artifact_ref"], "evaluation_criteria_sha256": criterion["sha256"]}
 
+    def evaluation_sources(records):
+        # The contributing evaluations already carry their original output instance
+        # and producer at this cursor. Keep the pairing even for imported outputs.
+        return [dict(job_id=job, artifact_ref=ref) for job, ref in dict.fromkeys(
+            (record.get("job_id"), record.get("source_artifact_ref")) for record in records)]
+
     evaluations_by_key = {}
     for record in evaluation_records:
         evaluations_by_key.setdefault(record.get("canonical_entity_key"), []).append(record)
@@ -2447,7 +2488,7 @@ def build_evidence_table(
                         gen_fams_all.append(gf)
                 o = _sm.check_orthogonality(lchain, evaluator_capability=r.get("capability"), evaluator_family=ef)
                 if formal_consensus:
-                    _, stage = _sm.infer_architecture_family(r.get("capability"))
+                    stage = r.get("stage_role")
                     if stage == "stage2" and r.get("observed_model_output", bool(r.get("metrics"))):
                         qualified_families.add(ef)
                     if stage != "stage2" or ef == "unknown":
@@ -2522,7 +2563,7 @@ def build_evidence_table(
             if not group or not (local_rules or any(m.get("required_claim") for r in group for m in r["metrics"])):
                 continue
             rec = group[0]
-            stage = _sm.infer_architecture_family(rec.get("capability"))[1] if _sm is not None else "unknown"
+            stage = rec.get("stage_role", "unknown")
             if stage not in ("unknown", "stage2"):
                 continue
             lineage, candidate, model = parent_bindings.get(id(rec), ({}, {}, {}))
@@ -2557,7 +2598,8 @@ def build_evidence_table(
             states = {}
             for name, (metric_ids, operator, threshold, unit) in local_rules.items():
                 states[name] = {m.get("status") for r in records for m in r.get("metrics", ())
-                                if m.get("metric_id") in metric_ids and _participates_in_adjudication(m)}
+                                if m.get("metric_id") in metric_ids and m.get("frozen_clause", name) == name
+                                and _participates_in_adjudication(m)}
                 if not states[name]:
                     missing_readings.setdefault(name, []).append(scope)
             if scoped and len(scope_records) > 1:
@@ -2652,12 +2694,15 @@ def build_evidence_table(
             rows.append({
                 "candidate": cand_display, "canonical_entity_key": mkey,
                 "dimension": {"site_contact": "site_contact_clash_filtered", "pose_preservation": "cross_model_pose_rmsd",
-                              "inter_model_consensus": "inter_model_consensus"}[name],
+                              "inter_model_consensus": "inter_model_consensus",
+                              "site_coverage": "site_contact_clash_filtered"}.get(name, "confidence_gate"),
                 "capability": "frozen_evaluation_criteria", "metric_id": metric_ids[0],
                 "value": None, "unit": unit, "operator": operator, "threshold": threshold,
                 "source_artifact_ref": None, "criteria_sha256": cr_sha, "target_spec_sha256": ts_sha,
                 "raw_display": "UNASSESSED", "eval_role": "candidate_eval", "status": "UNASSESSED",
                 "criteria_source_ref": group_criteria.get("source_ref"), "uncovered_scopes": scopes,
+                "evaluation_sources": evaluation_sources([r for scope in scopes for r in scope_records.get(scope, ())]
+                                                         or selected),
                 "missing_reasons": ["required_measurement_unavailable"],
             })
         if formal_consensus and cand_evals:
@@ -2667,6 +2712,7 @@ def build_evidence_table(
                 "value": len(ortho["qualified_families"]), "unit": "families", "operator": ">=", "threshold": min_indep,
                 "raw_display": f"{len(ortho['qualified_families'])}/{min_indep}",
                 "qualified_families": ortho["qualified_families"], "affects_promotion": consensus_required,
+                "evaluation_sources": evaluation_sources(cand_evals),
                 "status": "MET" if ortho["is_orthogonal"] else "UNASSESSED", "eval_role": "candidate_eval",
                 "source_artifact_ref": group_criteria.get("source_ref"), "criteria_sha256": cr_sha, "target_spec_sha256": ts_sha,
             })
@@ -2985,6 +3031,16 @@ def enforce_evidence_grounded_presentation(
 MEASUREMENT_TABLE_SEPARATOR = "|---|---|---|---|---|---|---|---|"
 
 
+def read_scientific_table(conn, run_id, cursor):
+    """Public projections share the report's event-bounded adjudication and feature policy."""
+    from . import upgrade_flags
+    from .v62_sources import evidence_read
+    if upgrade_flags.evidence_table_and_async_audit(conn, run_id):
+        with evidence_read(conn):
+            return build_evidence_table(conn, run_id, through_event=cursor)
+    return {}
+
+
 def measurement_table_cells(r, *, zh):
     """Project the frozen row's eight ordered cells, retaining its object and bindings."""
     rule = (
@@ -3007,6 +3063,10 @@ def measurement_table_cells(r, *, zh):
     if not src:
         source_rule = r.get("criteria_source_ref")
         src = (("冻结判据 " if zh else "frozen criteria ") + source_rule) if source_rule else "—"
+    if binding := r.get("claim_binding_id"):
+        subjects = [s["cohort_ref"] + "#" + s["cohort_pointer"] for s in r.get("bound_evaluations", ())
+                    if s.get("cohort_ref") and s.get("cohort_pointer")]
+        src = " · ".join((src, binding, *subjects))
     ec = r.get("execution_conditions") if isinstance(r.get("execution_conditions"), Mapping) else None
     cond_txt = str(ec.get("summary_zh" if zh else "summary_en") or "").strip() if ec else ""
     dim_tool = f"{r.get('dimension', '')} · {r.get('capability', '')}".strip(" ·")

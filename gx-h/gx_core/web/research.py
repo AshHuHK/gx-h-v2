@@ -80,9 +80,9 @@ def snapshot(state, project, run_id):
 
 def basis(state, project, run_id, query):
     from ..p0 import conversation_science, research_dialogue
+    from ..p0.v62_sources import evidence_read
 
-    with closing(cli.existing_db(state, readonly=True)) as conn:
-        conn.execute("BEGIN")
+    with closing(cli.existing_db(state, readonly=True)) as conn, evidence_read(conn):
         _goal(conn, project, run_id)
         feedback_id = query.get("feedback_id", [None])[0]
         if feedback_id:

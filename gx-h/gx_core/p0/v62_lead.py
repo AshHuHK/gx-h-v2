@@ -335,6 +335,19 @@ def deliver(conn, brief, limit):
         owner[key].pop()
         return False
 
+    if brief.get("scientific_assessments"):
+        packet["scientific_assessments"] = []
+        for row in brief["scientific_assessments"]:
+            card = {k: row[k] for k in ("claim_binding_id", "candidate", "dimension", "metric_id", "status", "value",
+                    "operator", "threshold", "unit", "affects_promotion", "source_artifact_ref", "criteria_source_ref",
+                    "frozen_clause", "evaluation_sources", "qualified_families", "missing_reasons") if k in row}
+            if row.get("bound_evaluations"):
+                card["bound_evaluations"] = [{k: subject[k] for k in ("cohort_ref", "cohort_pointer") if k in subject}
+                                             for subject in row["bound_evaluations"]]
+            if not append("scientific_assessments", card):
+                break
+        if not packet["scientific_assessments"]:
+            packet.pop("scientific_assessments")
     # Put one scoped review ahead of routine inventory even when many uses share a job.
     for review in sorted(reversed(reviews), key=lambda r: r.get("target_endpoint_status") != "UNASSESSED"):
         card = {k: review[k] for k in ("artifact_ref", "target_endpoint", "target_endpoint_status",

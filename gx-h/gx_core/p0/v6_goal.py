@@ -1368,6 +1368,29 @@ def _brief(conn, run, goal, head, events, cursor, prior):
     if endpoint_reviews:
         brief["enzyme_endpoint_reviews"] = endpoint_reviews
         enzyme_report_projection.project_publications(endpoint_reviews, brief["observations"])
+    if public_nodes:
+        from .evidence_audit_closeout import read_scientific_table
+        from .v62_sources import permits_evidence_io
+        if permits_evidence_io(conn):
+            public_jobs = {n["job_id"] for n in public_nodes}
+            table = read_scientific_table(conn, rid, cursor)
+            granted_refs = set(brief["evidence_refs"])
+
+            def visible_row(row):
+                if sources := row.get("evaluation_sources"):
+                    return all(item.get("job_id") in public_jobs or item.get("artifact_ref") in granted_refs
+                               for item in sources)
+                return row.get("job_id") in public_jobs
+
+            visible = [row for row in table.get("rows", ()) if visible_row(row)]
+            bound = {(r["job_id"], r["claim_binding_id"]): r for r in visible if r.get("claim_binding_id")}
+            for entry in settlements:
+                if "required_claim_assessments" in entry:
+                    entry["required_claim_assessments"] = [
+                        bound.get((entry["job_id"], r.get("claim_binding_id")), r)
+                        for r in entry["required_claim_assessments"]]
+            if visible:
+                brief["scientific_assessments"] = visible
     return brief
 
 
@@ -1424,11 +1447,9 @@ def ensure_task(conn, run_id):
                 return None
     # Use one WAL read snapshot for goal, graph, events, budget and artifact references.
     # A later observation gets a greater cursor and survives this capture for its next decision.
-    conn.execute("SAVEPOINT v6_capture_brief")
-    try:
+    from .v62_sources import evidence_read
+    with evidence_read(conn):
         planned = _prepare_brief(conn, run_id)
-    finally:
-        conn.execute("RELEASE v6_capture_brief")
     if planned is None:
         return None
     run, goal, prior, head, cursor, key, brief = planned

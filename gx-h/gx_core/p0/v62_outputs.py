@@ -135,16 +135,7 @@ def _is_coordinate_item(item):
 
 
 def _trace_coordinate_subjects(conn, assets, ref, chemistry, *, visited=frozenset()):
-    """Resolve subjects for a bound coordinate artifact, distinguishing verbatim handoffs from new conformers.
-
-    Returns `(found, subjects)` where:
-    - Direct cohort accompanying the coordinate, or a uniquely proven verbatim handoff
-      (matching conformer SHA-256 without coordinate transformation), points directly to the
-      originally bound `(cohort_ref, cohort_pointer, conformer_structure_sha256)`.
-    - A job that genuinely produced a new conformer (`output_sha != input_sha`) retains parent
-      candidate lineage (`parent_candidate_ref`, `lineage_chain`) while assigning the new
-      conformer its own `(conformer_artifact_ref, conformer_structure_sha256)`.
-    """
+    """Follow the actual coordinate handoff to its bound cohort row or its new conformer."""
     if ref in visited:
         return False, []
     try:
@@ -180,11 +171,12 @@ def _trace_coordinate_subjects(conn, assets, ref, chemistry, *, visited=frozense
                 continue
             output = dict(c_item, output_name=c_item.get("output_name") or cohort_ref)
             subjects.extend(_cohort_subjects(doc, output, chemistry, structures=pins_by_cohort.get(cohort_ref)))
-        return True, subjects
+        if subjects:
+            return True, subjects
 
-    # 2. No accompanying cohort: inspect the producer's sealed source inputs.
+    # No matching accompanying cohort: inspect the producer's sealed source inputs.
     admission = (producer or {}).get("admission") or {}
-    source_inputs = structure.get("source_inputs") or admission.get("inputs") or ()
+    source_inputs = structure.get("source_inputs", admission.get("inputs", ()))
     coord_pins = []
     cohort_pins = []
     for pin in source_inputs:
@@ -211,68 +203,50 @@ def _trace_coordinate_subjects(conn, assets, ref, chemistry, *, visited=frozense
         "conformer_structure_sha256": out_sha,
     }
 
-    # 2a. Verbatim same-conformer handoff: uniquely proven identical conformer digest.
-    same_sha_pins = [(pin, pitem) for pin, pitem in coord_pins
-                     if (pin.get("sha256") or pitem.get("sha256")) == out_sha]
-    if same_sha_pins:
-        inherited = {}
-        ambiguous = False
-        for pin, pitem in same_sha_pins:
-            pref = pin["artifact_ref"]
-            found_up, up_subjects = _trace_coordinate_subjects(conn, assets, pref, chemistry, visited=next_visited)
-            if not up_subjects and cohort_pins:
-                # An ingested or upstream coordinate paired with an explicit parent_cohort input.
-                for cpin, citem in cohort_pins:
-                    try:
-                        doc = assets.read_json(cpin["artifact_ref"])
-                    except (GxError, OSError, ValueError):
-                        continue
-                    out_obj = dict(citem, output_name=citem.get("output_name") or cpin["artifact_ref"])
-                    matches = [s for s in _cohort_subjects(doc, out_obj, chemistry)
-                               if s.get("conformer_structure_sha256") == out_sha]
-                    if matches:
-                        found_up = True
-                        up_subjects.extend(matches)
-            if not found_up or not up_subjects:
-                ambiguous = True
-                break
-            for subj in up_subjects:
-                skey = (subj.get("cohort_ref"), subj.get("cohort_pointer"),
-                        subj.get("conformer_structure_sha256"), subj.get("conformer_artifact_ref"))
-                inherited.setdefault(skey, subj)
-        if not ambiguous and len(inherited) == 1:
-            sole = next(iter(inherited.values()))
-            if sole.get("conformer_structure_sha256") == out_sha:
-                return True, [sole]
+    # Each admitted coordinate points to its own producer and exact cohort row. Compare
+    # structural facts only on that already established handoff, never across global SHA matches.
+    inherited, parents, parent_pin_ref = {}, {}, {}
+    unresolved_same = False
+    unresolved_parent = False
+    out_facts = None
+    for pin, pitem in coord_pins:
+        pref = pin["artifact_ref"]
+        parent_sha = pin.get("sha256") or pitem.get("sha256")
+        same = parent_sha == out_sha
+        if not same:
+            from gx_struct_math.conformer import coordinate_facts
+            try:
+                if out_facts is None:
+                    out_facts = coordinate_facts(assets.read_bytes(ref, expected_sha256=out_sha))
+                same = out_facts == coordinate_facts(assets.read_bytes(pref, expected_sha256=parent_sha))
+            except (GxError, OSError, ValueError, RuntimeError, UnicodeError):
+                return False, []
+        _, candidates = _trace_coordinate_subjects(conn, assets, pref, chemistry, visited=next_visited)
+        if not candidates:
+            for cpin, citem in cohort_pins:
+                try:
+                    doc = assets.read_json(cpin["artifact_ref"])
+                except (GxError, OSError, ValueError):
+                    continue
+                obj = dict(citem, output_name=citem.get("output_name") or cpin["artifact_ref"])
+                candidates.extend(s for s in _cohort_subjects(doc, obj, chemistry)
+                                  if s.get("conformer_structure_sha256") == parent_sha)
+        if not candidates:
+            unresolved_parent = True
+            unresolved_same |= same
+        for subj in candidates:
+            key = (subj.get("cohort_ref"), subj.get("cohort_pointer"), subj.get("conformer_structure_sha256"),
+                   subj.get("conformer_artifact_ref"))
+            parents.setdefault(key, subj)
+            parent_pin_ref.setdefault(key, pref)
+            if same:
+                inherited[key] = subj
+    if inherited or unresolved_same:
+        if len(inherited) == 1 and not unresolved_same:
+            return True, list(inherited.values())
         return False, []
-
-    # 2b. Genuine new conformer generated from upstream coordinate(s): preserve parent lineage,
-    #     assign this new conformer its own conformer reference (never overwrite parent conformer).
     if coord_pins:
-        parents = {}
-        parent_pin_ref = {}
-        for pin, pitem in coord_pins:
-            pref = pin["artifact_ref"]
-            found_up, up_subjects = _trace_coordinate_subjects(conn, assets, pref, chemistry, visited=next_visited)
-            if not up_subjects and cohort_pins:
-                for cpin, citem in cohort_pins:
-                    try:
-                        doc = assets.read_json(cpin["artifact_ref"])
-                    except (GxError, OSError, ValueError):
-                        continue
-                    out_obj = dict(citem, output_name=citem.get("output_name") or cpin["artifact_ref"])
-                    matches = [s for s in _cohort_subjects(doc, out_obj, chemistry)
-                               if s.get("conformer_structure_sha256") == (pin.get("sha256") or pitem.get("sha256"))]
-                    if matches:
-                        found_up = True
-                        up_subjects.extend(matches)
-            if found_up:
-                for subj in up_subjects:
-                    skey = (subj.get("cohort_ref"), subj.get("cohort_pointer"),
-                            subj.get("conformer_structure_sha256"), subj.get("conformer_artifact_ref"))
-                    parents.setdefault(skey, subj)
-                    parent_pin_ref.setdefault(skey, pref)
-        if len(parents) == 1:
+        if len(parents) == 1 and not unresolved_parent:
             skey, parent = next(iter(parents.items()))
             parent_ref = parent.get("conformer_artifact_ref") or parent_pin_ref[skey]
             parent_chain = list(parent.get("lineage_chain") or ())
@@ -606,6 +580,7 @@ def assess_required_claims(admission, outputs, *, worker_state=None, scientific_
             row.update(matches[0])
         elif not worker_state:
             row["missing_reasons"] = ["endpoint_ambiguous" if matches else "scoped_endpoint_unavailable"]
+        row["measured_state"] = row["status"]
         if binding["scope_type"] == "conformer":
             subjects = binding.get("subjects")
             if subjects is None:

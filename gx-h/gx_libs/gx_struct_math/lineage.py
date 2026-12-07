@@ -23,59 +23,44 @@ def compare_declared_sequence(declared: str | None, observed: str | None, *, cyc
     return "MISMATCH"
 
 
-# Canonical architecture family mapping across all GX generative & folding methods
-_CAPABILITY_FAMILY_MAP: tuple[tuple[str, str, str], ...] = (
-    # (substring in capability/model_name, architecture_family, stage_role)
-    ("colabdesign", "alphafold2", "generation"),
-    ("af2-macrocycle", "alphafold2", "stage2"),
-    ("colabfold-af2", "alphafold2", "stage2"),
-    ("alphafold2", "alphafold2", "stage2"),
-    ("af3-macrocycle", "alphafold3", "stage2"),
-    ("af3-fold", "alphafold3", "stage2"),
-    ("alphafold3", "alphafold3", "stage2"),
-    ("boltz2", "boltz2", "stage2"),
-    ("boltz-2", "boltz2", "stage2"),
-    ("boltzgen", "boltzgen", "generation"),
-    ("protenix-20250630", "protenix", "stage2"),
-    ("protenix", "protenix", "stage2"),
-    ("rfd4", "rfd4", "generation"),
-    ("rfpeptides", "rfpeptides", "generation"),
-    ("bindcraft", "alphafold2", "generation"),
-    ("apnovo", "apnovo", "generation"),
-    ("mpnn", "proteinmpnn", "sequence_design"),
-    ("rosetta-macrocycle-bridge", "rosetta", "bridge"),
-    ("rosetta-interface", "rosetta", "biophysics"),
-    ("macrocycle-stage1-filter", "gx_stage1", "stage1"),
-)
+# Exact historical declarations for producers predating model_identity. A new
+# evaluator publishes its own identity; a similar tool name proves no lineage.
+_HISTORICAL_METHODS = {
+    name: (family, role) for family, role, names in (
+        ("alphafold2", "generation", ("colabdesign", "colabdesign-af2-design", "colabdesign-macrocycle-design", "colabdesign-protein-design", "bindcraft", "bindcraft-binder-campaign")),
+        ("alphafold2", "stage2", ("alphafold2", "af2-macrocycle-cofold-eval", "macrocycle-af2-cofold-eval", "colabfold-af2-fold", "eval-macrocycle-af2-cyclic-refold")),
+        ("alphafold3", "stage2", ("alphafold3", "af3-fold", "af3-macrocycle-cofold-eval")),
+        ("boltz2", "stage2", ("boltz2", "boltz-2", "boltz2-fold", "macrocycle-boltz2-cofold-eval")),
+        ("boltzgen", "generation", ("boltzgen", "macrocycle-boltzgen-generate")),
+        ("protenix", "stage2", ("protenix", "protenix-fold", "protenix-20250630-fold", "protenix-20250630-fold-msa", "protenix-v2-fold", "protenix-v2-fold-msa", "protenix-macrocycle-cofold-eval", "protenix-20250630-macrocycle-cofold-eval")),
+        ("rfd4", "generation", ("rfd4", "rfd4-binder-design", "rfd4-macrocycle-design")),
+        ("rfpeptides", "generation", ("rfpeptides", "rfpeptides-macrocycle-design")),
+        ("apnovo", "generation", ("apnovo", "apnovo-motif-scaffold")),
+        ("proteinmpnn", "sequence_design", ("mpnn", "mpnn-sequence-design", "macrocycle-mpnn-design")),
+        ("rosetta", "bridge", ("rosetta-macrocycle-bridge",)),
+        ("rosetta", "biophysics", ("rosetta-interface-filter",)),
+        ("gx_stage1", "stage1", ("macrocycle-stage1-filter",)),
+    ) for name in names
+}
 
 
 def infer_architecture_family(
     capability: str | None = None,
     model_identity: Mapping[str, Any] | None = None,
 ) -> tuple[str, str]:
-    """Return `(architecture_family, stage_role)` from capability name or model_identity."""
-    if isinstance(model_identity, Mapping):
-        explicit = model_identity.get("architecture_family") or model_identity.get("model_family")
-        if isinstance(explicit, str) and explicit.strip():
-            fam = explicit.strip().lower()
-            cap_low = str(capability or "").lower()
-            for token, mapped_fam, role in _CAPABILITY_FAMILY_MAP:
-                if token in cap_low:
-                    return fam, role
-            return fam, str(model_identity.get("stage_role") or "unknown")
-    probe = " ".join(
-        str(x or "")
-        for x in (
-            capability,
-            (model_identity or {}).get("name") if isinstance(model_identity, Mapping) else "",
-            (model_identity or {}).get("model_name") if isinstance(model_identity, Mapping) else "",
-            (model_identity or {}).get("architecture") if isinstance(model_identity, Mapping) else "",
-        )
-    ).lower()
-    for token, fam, role in _CAPABILITY_FAMILY_MAP:
-        if token in probe:
-            return fam, role
-    return "unknown", "unknown"
+    """Use declared architecture and activity; retain exact legacy producer identities."""
+    identity = model_identity or {}
+    family, stage = _HISTORICAL_METHODS.get(str(capability or "").lower().partition("@")[0], ("unknown", "unknown"))
+    declared = identity.get("architecture_family") or identity.get("model_family") or identity.get("architecture")
+    known_model = identity.get("model") or identity.get("model_name") or identity.get("name")
+    if known_model:
+        family, stage = _HISTORICAL_METHODS.get(str(known_model).lower(), (family, stage))
+    if isinstance(declared, str) and declared.strip():
+        family = declared.strip().lower()
+        family = {"alphafold2_cyclic_offset": "alphafold2", "colabdesign_af2_cyclic": "alphafold2",
+                  "boltz-2": "boltz2"}.get(family, family)
+    activity = identity.get("stage_role") or (identity.get("stage") if stage == "unknown" else None)
+    return family, {"evaluate": "stage2", "stage2_cofold": "stage2"}.get(activity, activity or stage)
 
 
 def extract_lineage_chain(doc_or_candidate: Mapping[str, Any] | None) -> list[dict[str, Any]]:

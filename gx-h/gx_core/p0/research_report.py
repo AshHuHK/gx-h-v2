@@ -511,7 +511,7 @@ def _build_view(conn, rid, directory, invocation, close, query, *, signoff_curso
     from . import evidence_audit_closeout, upgrade_flags
     if upgrade_flags.evidence_table_and_async_audit(conn, rid):
         ev_table = evidence_audit_closeout.build_evidence_table(
-            conn, rid, through_event=close["closed_event"], evidence_query=query
+            conn, rid, through_event=query.as_of_seq, evidence_query=query
         )
         grounded = evidence_audit_closeout.enforce_evidence_grounded_presentation(
             draft_title=None,

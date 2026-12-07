@@ -33,6 +33,7 @@ from ..artifacts import ArtifactService
 from ..domain import clock, ids
 from ..errors import GxError
 from ..persistence import store
+from .v62_outputs import frozen_confidence_gates
 from . import evaluation_roles, handoff_adapters, manifest, molecule_adjudication, scientific_units, upgrade_flags
 
 try:
@@ -176,8 +177,8 @@ def _parse_criteria_doc(doc: Mapping[str, Any], *, ref: str | None = None, sha: 
         min_indep = 1
     if formal_consensus and min_indep is None:
         min_indep = 2
-    gates = doc.get("confidence_gates")
     return {
+        "schema": doc.get("schema"),
         "source_ref": ref,
         "criteria_sha256": sha,
         "target_spec_sha256": doc.get("target_spec_sha256"),
@@ -197,7 +198,7 @@ def _parse_criteria_doc(doc: Mapping[str, Any], *, ref: str | None = None, sha: 
         "task_mode": task_mode,
         "applicable_scope": doc.get("applicable_scope"),
         "criteria_unresolved": False,
-        "confidence_gates": gates if isinstance(gates, list) else [],
+        "confidence_gates": doc.get("confidence_gates") or [],
         "raw_dimensions": dims,
         **({"divergence_adjudication_policy": molecule_adjudication.SCOPED}
            if doc.get("divergence_adjudication_policy") == molecule_adjudication.SCOPED else {}),
@@ -688,7 +689,7 @@ _SITE_METRICS = ("effective_hotspot_hits", "hotspot_contacts_count", "hotspot_hi
 _POSE_METRIC = "complex_binder_pose_rmsd_angstrom"
 
 
-def _required_readings(criteria):
+def _required_readings(criteria, gates=None):
     """Only an explicitly binding, numerically comparable rule requires a measurement."""
     dims = criteria.get("raw_dimensions") or {}
     rules = {}
@@ -710,13 +711,13 @@ def _required_readings(criteria):
         rules["site_coverage"] = dict(metrics=("hotspot_coverage", "hotspot_coverage_fraction"),
                                       operator=">=", threshold=coverage, unit="1")
     mode = str(criteria.get("applicable_scope") or "").partition("_")[0]
-    for i, gate in enumerate(criteria.get("confidence_gates") or ()):
+    for i, gate in enumerate(frozen_confidence_gates(criteria) if gates is None else gates):
         if (isinstance(gate, Mapping) and gate.get("required") and gate.get("scope") in ("all", mode)
                 and gate.get("operator") in _OPERATORS and isinstance(gate.get("metric"), str)
                 and type(gate.get("threshold")) in (int, float)):
             op = _OPERATORS[gate["operator"]]
             rules[f"confidence_gates/{i}"] = dict(metrics=(gate["metric"],), operator=op,
-                                                  threshold=gate["threshold"], scope=gate["scope"])
+                                                  threshold=gate["threshold"], scope=gate["scope"], unit=gate["unit"])
     if criteria.get("direct_rmsd_required"):
         rules["inter_model_consensus"] = dict(metrics=("direct_inter_model_ligand_rmsd_angstrom",), operator="<=",
                                               threshold=criteria["max_inter_model_rmsd_angstrom"], unit="angstrom")
@@ -1133,6 +1134,7 @@ def build_evidence_table(
     target_struct_cache: dict[str, Any] = {}
     job_conditions_cache: dict[str, dict[str, Any]] = {}
 
+    job_rules = {}
     rows: list[dict[str, Any]] = []
     structure_inventory = []
     parent_bindings = {}
@@ -1575,8 +1577,13 @@ def build_evidence_table(
                     canon_key = entity_key(cand, "head_to_tail_amide", seq, declared_key) or f"unresolved:{aref}:{row_index}"
                 canon_key = str(canon_key)
                 crit_unresolved = bool(eval_criteria.get("criteria_unresolved"))
-                required_metrics = _required_readings(eval_criteria)
                 crit_sha = eval_criteria.get("criteria_sha256") or lineage.get("evaluation_criteria_sha256") or explicit_crit_sha
+                if (job_id, crit_sha) not in job_rules:
+                    gates = contract.get("confidence_gates") if contract.get("criteria_sha256") == crit_sha else None
+                    if gates is None:
+                        gates = frozen_confidence_gates(eval_criteria, admission.get("output_declarations", ()))
+                    job_rules[job_id, crit_sha] = _required_readings(eval_criteria, gates)
+                required_metrics = job_rules[job_id, crit_sha]
                 ts_sha = lineage.get("target_spec_sha256") or eval_criteria.get("target_spec_sha256") or doc.get("target_spec_sha256")
                 struct_info = cand.get("structure") if isinstance(cand.get("structure"), dict) else {}
                 pred_struct_sha = (
@@ -1868,9 +1875,10 @@ def build_evidence_table(
                     if not bounds:
                         obs_list.append(observation)
                     for name, rule in bounds.items():
-                        unit = observation["unit"]
-                        threshold_unit = rule.get("unit", unit)
-                        status = scientific_units.assess_reading(observation["value"], dict(rule, unit=threshold_unit), unit=unit)
+                        threshold_unit = rule["unit"]
+                        unit = sc.get("unit") or threshold_unit
+                        status = (scientific_units.assess_reading(observation["value"], rule, unit=unit)
+                                  if threshold_unit else "UNASSESSED")
                         dimension = "site_contact_clash_filtered" if name == "site_coverage" else "confidence_gate"
                         measurement = dict(metric_id=mid, value=observation["value"], threshold=rule["threshold"],
                                            unit=unit, threshold_unit=threshold_unit, score_scope=score_mode,
@@ -2157,7 +2165,7 @@ def build_evidence_table(
         op = obs.get("operator")
         if obs.get("status_override") in METRIC_STATES:
             status = str(obs["status_override"])
-            raw_display = f"{val:g} {obs.get('unit', '')}".strip() if isinstance(val, (int, float)) else status
+            raw_display = f"{val:g} {obs.get('unit') or ''}".strip() if isinstance(val, (int, float)) else status
         elif val is None:
             status = "UNASSESSED"
             raw_display = "UNASSESSED"
@@ -2693,13 +2701,16 @@ def build_evidence_table(
         )
         for name, scopes in missing_readings.items():
             rule = required_readings[name]
+            units = {job_rules[r.get("job_id"), cr_sha][name].get("unit")
+                     for r in selected if name in job_rules.get((r.get("job_id"), cr_sha), {})} or {rule.get("unit")}
+            unit = next(iter(units)) if len(units) == 1 else None
             rows.append({
                 "candidate": cand_display, "canonical_entity_key": mkey,
                 "dimension": {"site_contact": "site_contact_clash_filtered", "pose_preservation": "cross_model_pose_rmsd",
                               "inter_model_consensus": "inter_model_consensus",
                               "site_coverage": "site_contact_clash_filtered"}.get(name, "confidence_gate"),
                 "capability": "frozen_evaluation_criteria", "metric_id": rule["metrics"][0],
-                "value": None, "unit": rule.get("unit"), "operator": rule["operator"], "threshold": rule["threshold"],
+                "value": None, "unit": unit, "threshold_unit": unit, "operator": rule["operator"], "threshold": rule["threshold"],
                 "source_artifact_ref": None, "criteria_sha256": cr_sha, "target_spec_sha256": ts_sha,
                 "raw_display": "UNASSESSED", "eval_role": "candidate_eval", "status": "UNASSESSED",
                 "criteria_source_ref": group_criteria.get("source_ref"), "uncovered_scopes": scopes,

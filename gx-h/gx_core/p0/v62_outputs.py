@@ -409,8 +409,31 @@ def endpoint_dependencies(output, inputs, claims):
                                     for metric in sorted(missing)}, inputs)
 
 
-def freeze_claim_bindings(conn, contract, bound, declarations, *, chemistry):
+def frozen_confidence_gates(criteria, declarations=()):
+    """Bind cutoffs to the versioned cohort metric declaration, independently of score values."""
+    from .scientific_units import confidence_unit
+
+    scales = {}
+    for port in declarations:
+        if port["kind"].removeprefix("file:") in COHORT_KINDS:
+            for metric, spec in port.get("metric_specs", {}).items():
+                scales.setdefault(metric, set()).add(spec.get("unit"))
+    result = []
+    for gate in criteria.get("confidence_gates") or ():
+        if isinstance(gate, dict) and isinstance(gate.get("metric"), str):
+            metric = gate["metric"]
+            units = scales.get(metric)
+            if units is None:
+                units = {confidence_unit(criteria.get("schema"), metric)}
+            gate = dict(gate, unit=next(iter(units)) if len(units) == 1 else None)
+        result.append(gate)
+    return result
+
+
+def freeze_claim_bindings(conn, contract, bound, declarations, *, chemistry, criteria=None):
     """Freeze the endpoint's owner before dispatch, including the output slots of a generator."""
+    if criteria and criteria.get("confidence_gates"):
+        contract["confidence_gates"] = frozen_confidence_gates(criteria, declarations)
     rules = contract.get("required_claims") or {}
     if not rules:
         return

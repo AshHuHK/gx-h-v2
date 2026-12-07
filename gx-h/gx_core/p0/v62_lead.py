@@ -339,7 +339,7 @@ def deliver(conn, brief, limit):
         packet["scientific_assessments"] = []
         for row in brief["scientific_assessments"]:
             card = {k: row[k] for k in ("claim_binding_id", "candidate", "dimension", "metric_id", "status", "value",
-                    "operator", "threshold", "unit", "affects_promotion", "source_artifact_ref", "criteria_source_ref",
+                    "operator", "threshold", "threshold_unit", "unit", "affects_promotion", "source_artifact_ref", "criteria_source_ref",
                     "frozen_clause", "evaluation_sources", "qualified_families", "missing_reasons") if k in row}
             if row.get("bound_evaluations"):
                 card["bound_evaluations"] = [{k: subject[k] for k in ("cohort_ref", "cohort_pointer") if k in subject}

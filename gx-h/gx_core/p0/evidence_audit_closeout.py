@@ -373,25 +373,17 @@ def _classify_origin_and_eval_role(
     if struct_ref:
         try:
             struct_meta = conn.execute(
-                "SELECT kind, origin, job_id FROM artifacts WHERE artifact_ref=?",
+                "SELECT kind, origin FROM artifacts WHERE artifact_ref=?",
                 (struct_ref,),
             ).fetchone()
         except sqlite3.Error:
             struct_meta = None
 
-    # 1. Detect `reference_creation` (cofolding a sequence-carrier / derived_transform with standalone lineage)
-    if eval_role is None and struct_meta is not None:
-        skind = str(struct_meta[0] or "")
-        source_origin = struct_meta[1]
-        sjob = struct_meta[2]
-        pmatch = str(lineage.get("parent_match_type") or "").lower()
-        if (
-            sjob is None
-            and (
-                skind in ("derived_transform", "sequence_carrier") or source_origin == "carrier_sequence"
-            )
-            and pmatch in ("", "standalone", "none")
-        ):
+    # The bound input can explicitly represent a sequence carrier. How its
+    # bytes were transferred describes custody, not the purpose of this review.
+    if eval_role is None and (origin == "carrier_sequence" or
+            (struct_meta and (struct_meta[0] == "sequence_carrier" or struct_meta[1] == "carrier_sequence"))):
+        if lineage.get("parent_match_type") in (None, "", "standalone", "none"):
             eval_role = "reference_creation"
             origin = origin or "carrier_sequence"
 

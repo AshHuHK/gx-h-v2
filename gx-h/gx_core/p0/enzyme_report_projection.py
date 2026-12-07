@@ -129,6 +129,9 @@ def _summarize_review_artifact(ref: str, sha256: str, doc: Mapping[str, Any]) ->
         "concordant_favorable_ids": fav_ids,
         "n_observed_variants": n_obs,
         "n_target_observed_variants": n_target_obs,
+        **({"target_counts": {"absolute": target_eval["n_target_absolute_variants"],
+                               "paired": n_target_obs, "log2_effect": target_eval["n_target_log2_effect_variants"]}}
+           if target_eval and "n_target_absolute_variants" in target_eval else {}),
         "target_observed_zero_ids": target_zero_ids,
         "target_endpoint_status": target_status,
         "target_endpoint_reason_code": target_reason,
@@ -454,6 +457,7 @@ def _review_projection(conn, assets, row, use, *, visible=None):
             rev["unmatched_cohorts"] = []
     if support["paired_count"]["status"] != "ELIGIBLE":
         rev["n_target_observed_variants"] = None
+        rev.pop("target_counts", None)
     rev["model_sources"] = []
     try:
         receipt = manifest.read_manifest(conn, row["job_id"], missing_ok=True) if row["job_id"] else None
@@ -563,6 +567,8 @@ def endpoint_brief(conn, run_id, through_event, visible_refs, *, after_event=0):
                      "source_type_distinction", "training_overlap_by_method", "prospective_holdout_evaluation")
         cards.append({key: rev[key] for key in keys})
         card = cards[-1]
+        if "target_counts" in rev:
+            card["target_counts"] = rev["target_counts"]
         changed = max([row["first_event"], *(p.get("changed_seq", 0) for claim in rev["claim_support"].values()
                                              for p in claim["inputs"])])
         card.update(settlement_cursor=row["first_event"], evidence_cursor=through_event,
@@ -672,7 +678,7 @@ def build_projection(
         if zh:
             line = (
                 f"亲本 {rev['parent_id']}（底物 {rev['substrate_id']}）："
-                f"正式模型联合门槛通过 {nf}/{nv}；原终点配对实测 {no}/{nv}；"
+                f"正式模型联合门槛通过 {nf}/{nv}；原终点实测 {no}/{nv}；"
                 f"目标终点配对实测 {nt}/{nv}（{tst} / {trs}）{_target_scope(rev)}。"
             )
             if rev["exploratory_analyses"]:
@@ -692,7 +698,7 @@ def build_projection(
         else:
             line = (
                 f"Parent {rev['parent_id']} ({rev['substrate_id']}): "
-                f"formal joint model gate {nf}/{nv}; original-endpoint paired observations {no}/{nv}; "
+                f"formal joint model gate {nf}/{nv}; original-endpoint observations {no}/{nv}; "
                 f"target-endpoint paired observations {nt}/{nv} ({tst} / {trs}){_target_scope(rev)}."
             )
             if rev["exploratory_analyses"]:
@@ -701,6 +707,11 @@ def build_projection(
                     for e in rev["exploratory_analyses"]
                 ]
                 line += " Exploratory sensitivity: " + "; ".join(exp_bits) + "."
+        if counts := rev.get("target_counts"):
+            line += (f" 目标端点有绝对实测的变体 {counts['absolute']} 个，WT 配对 {counts['paired']} 个，"
+                     f"可计算 log₂ 效应 {counts['log2_effect']} 个。" if zh else
+                     f" Target variants with absolute observations: {counts['absolute']}, "
+                     f"WT pairs: {counts['paired']}, calculable log2 effects: {counts['log2_effect']}.")
         summary_parts.append(line)
 
     if attributions:
@@ -784,12 +795,12 @@ def render_markdown(summary: Mapping[str, Any], *, zh: bool = True) -> str:
     if reviews:
         if zh:
             lines.extend([
-                "| 亲本 | 变体总数 | 正式模型有利 | 原终点配对实测 | 目标终点配对实测 | 目标阶段状态 | 来源产物 |",
+                "| 亲本 | 变体总数 | 正式模型有利 | 原终点实测 | 目标终点配对实测 | 目标阶段状态 | 来源产物 |",
                 "|---|---:|---:|---:|---:|---|---|",
             ])
         else:
             lines.extend([
-                "| Parent | Variants | Formal Favorable | Original Paired | Target Paired | Target Stage Status | Artifact |",
+                "| Parent | Variants | Formal Favorable | Original Observed | Target Paired | Target Stage Status | Artifact |",
                 "|---|---:|---:|---:|---:|---|---|",
             ])
         for r in reviews:

@@ -212,9 +212,10 @@
       "historical_bindings_preserved": true
     },
     "glycosidase-activity-review": {
-      "candidate_newer_version": "glycosidase-activity-review@5",
-      "verified_default_version": "glycosidase-activity-review@5",
+      "candidate_newer_version": "glycosidase-activity-review@6",
+      "verified_default_version": "glycosidase-activity-review@6",
       "verified_fallback_versions": [
+        "glycosidase-activity-review@5",
         "glycosidase-activity-review@4",
         "glycosidase-activity-review@3",
         "glycosidase-activity-review@2"
@@ -223,7 +224,7 @@
       "compatibility_confirmed": true,
       "verification_summary": "Verified new input and evidence handling; earlier explicit and historical bindings remain available.",
       "historical_bindings_preserved": true,
-      "default_when_flag_off": "glycosidase-activity-review@5"
+      "default_when_flag_off": "glycosidase-activity-review@6"
     },
     "rfpeptides-macrocycle-design": {
       "candidate_newer_version": "rfpeptides-macrocycle-design@2",

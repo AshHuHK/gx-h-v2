@@ -63,6 +63,9 @@ def declared_claim_jobs(conn, run_id, job_ids=None):
 
 
 COHORT_KINDS = frozenset({"gx_candidate_cohort", "candidate_cohort"})
+COORDINATE_MEDIA = frozenset({"chemical/x-cif", "chemical/x-mmcif", "chemical/x-pdb"})
+COORDINATE_KINDS = frozenset({"cif_structure", "pdb_structure", "mmcif_structure", "predicted_structure", "refolded_complex", "designed_structure", "predicted_mmcif", "pdb", "structure"})
+IN_FLIGHT_JOB_STATES = frozenset({"SUBMITTING", "SUBMITTED", "QUEUED", "RUNNING", "CANCEL_REQUESTED", "OUTCOME_UNKNOWN"})
 SUBJECT_FIELDS = frozenset({"candidate", "evaluation_id", "canonical_entity_key", "conformer_structure_sha256"})
 
 
@@ -125,42 +128,251 @@ def _scope_matches(selector, instance, chemistry):
     return True
 
 
-def _input_subjects(conn, bound, chemistry):
-    """Only a bound cohort or the sealed cohort accompanying the bound coordinate supplies subjects."""
+def _is_coordinate_item(item):
     from ..artifacts.tabular import parsed_content_type
+    media = parsed_content_type(item.get("media_type") or "").get_content_type()
+    return media in COORDINATE_MEDIA or item.get("kind") in COORDINATE_KINDS
+
+
+def _trace_coordinate_subjects(conn, assets, ref, chemistry, *, visited=frozenset()):
+    """Resolve subjects for a bound coordinate artifact, distinguishing verbatim handoffs from new conformers.
+
+    Returns `(found, subjects)` where:
+    - Direct cohort accompanying the coordinate, or a uniquely proven verbatim handoff
+      (matching conformer SHA-256 without coordinate transformation), points directly to the
+      originally bound `(cohort_ref, cohort_pointer, conformer_structure_sha256)`.
+    - A job that genuinely produced a new conformer (`output_sha != input_sha`) retains parent
+      candidate lineage (`parent_candidate_ref`, `lineage_chain`) while assigning the new
+      conformer its own `(conformer_artifact_ref, conformer_structure_sha256)`.
+    """
+    if ref in visited:
+        return False, []
+    try:
+        item = assets.describe(ref)
+    except (GxError, OSError, ValueError):
+        return False, []
+    if not item.get("job_id") or not _is_coordinate_item(item):
+        return False, []
+    producer = manifest.read_manifest(conn, item["job_id"], missing_ok=True)
+    completion = (producer or {}).get("completion") or {}
+    produced = completion.get("outputs", ())
+    structure = next((o for o in produced if o["artifact_ref"] == ref), None)
+    if not structure:
+        return False, []
+    if structure.get("runner_sha256", structure["sha256"]) != structure["sha256"]:
+        return False, []
+
+    # 1. Direct accompanying cohort emitted by the same producer job.
+    cohort_entries = {}
+    pins_by_cohort = {}
+    for cohort in produced:
+        if cohort["kind"] in COHORT_KINDS:
+            cohort_ref = cohort["artifact_ref"]
+            cohort_entries.setdefault(cohort_ref, cohort)
+            pins = pins_by_cohort.setdefault(cohort_ref, set())
+            pins.update(((structure["output_name"], structure["sha256"]), (ref, structure["sha256"])))
+    if cohort_entries:
+        subjects = []
+        for cohort_ref, c_item in cohort_entries.items():
+            try:
+                doc = assets.read_json(cohort_ref)
+            except (GxError, OSError, ValueError):
+                continue
+            output = dict(c_item, output_name=c_item.get("output_name") or cohort_ref)
+            subjects.extend(_cohort_subjects(doc, output, chemistry, structures=pins_by_cohort.get(cohort_ref)))
+        return True, subjects
+
+    # 2. No accompanying cohort: inspect the producer's sealed source inputs.
+    admission = (producer or {}).get("admission") or {}
+    source_inputs = structure.get("source_inputs") or admission.get("inputs") or ()
+    coord_pins = []
+    cohort_pins = []
+    for pin in source_inputs:
+        pref = pin.get("artifact_ref")
+        if not pref:
+            continue
+        try:
+            pitem = assets.describe(pref)
+        except (GxError, OSError, ValueError):
+            continue
+        if pitem.get("kind") in COHORT_KINDS:
+            cohort_pins.append((pin, pitem))
+        elif _is_coordinate_item(pitem):
+            coord_pins.append((pin, pitem))
+
+    out_sha = structure["sha256"]
+    next_visited = visited | {ref}
+    cap = admission.get("capability") or {}
+    cap_label = f"{cap['id']}@{cap['version']}" if cap.get("id") and cap.get("version") else cap.get("id")
+    current_step = {
+        "job_id": item["job_id"],
+        **({"capability": cap_label} if cap_label else {}),
+        "artifact_ref": ref,
+        "conformer_structure_sha256": out_sha,
+    }
+
+    # 2a. Verbatim same-conformer handoff: uniquely proven identical conformer digest.
+    same_sha_pins = [(pin, pitem) for pin, pitem in coord_pins
+                     if (pin.get("sha256") or pitem.get("sha256")) == out_sha]
+    if same_sha_pins:
+        inherited = {}
+        ambiguous = False
+        for pin, pitem in same_sha_pins:
+            pref = pin["artifact_ref"]
+            found_up, up_subjects = _trace_coordinate_subjects(conn, assets, pref, chemistry, visited=next_visited)
+            if not up_subjects and cohort_pins:
+                # An ingested or upstream coordinate paired with an explicit parent_cohort input.
+                for cpin, citem in cohort_pins:
+                    try:
+                        doc = assets.read_json(cpin["artifact_ref"])
+                    except (GxError, OSError, ValueError):
+                        continue
+                    out_obj = dict(citem, output_name=citem.get("output_name") or cpin["artifact_ref"])
+                    matches = [s for s in _cohort_subjects(doc, out_obj, chemistry)
+                               if s.get("conformer_structure_sha256") == out_sha]
+                    if matches:
+                        found_up = True
+                        up_subjects.extend(matches)
+            if not found_up or not up_subjects:
+                ambiguous = True
+                break
+            for subj in up_subjects:
+                skey = (subj.get("cohort_ref"), subj.get("cohort_pointer"),
+                        subj.get("conformer_structure_sha256"), subj.get("conformer_artifact_ref"))
+                inherited.setdefault(skey, subj)
+        if not ambiguous and len(inherited) == 1:
+            sole = next(iter(inherited.values()))
+            if sole.get("conformer_structure_sha256") == out_sha:
+                return True, [sole]
+        return False, []
+
+    # 2b. Genuine new conformer generated from upstream coordinate(s): preserve parent lineage,
+    #     assign this new conformer its own conformer reference (never overwrite parent conformer).
+    if coord_pins:
+        parents = {}
+        parent_pin_ref = {}
+        for pin, pitem in coord_pins:
+            pref = pin["artifact_ref"]
+            found_up, up_subjects = _trace_coordinate_subjects(conn, assets, pref, chemistry, visited=next_visited)
+            if not up_subjects and cohort_pins:
+                for cpin, citem in cohort_pins:
+                    try:
+                        doc = assets.read_json(cpin["artifact_ref"])
+                    except (GxError, OSError, ValueError):
+                        continue
+                    out_obj = dict(citem, output_name=citem.get("output_name") or cpin["artifact_ref"])
+                    matches = [s for s in _cohort_subjects(doc, out_obj, chemistry)
+                               if s.get("conformer_structure_sha256") == (pin.get("sha256") or pitem.get("sha256"))]
+                    if matches:
+                        found_up = True
+                        up_subjects.extend(matches)
+            if found_up:
+                for subj in up_subjects:
+                    skey = (subj.get("cohort_ref"), subj.get("cohort_pointer"),
+                            subj.get("conformer_structure_sha256"), subj.get("conformer_artifact_ref"))
+                    parents.setdefault(skey, subj)
+                    parent_pin_ref.setdefault(skey, pref)
+        if len(parents) == 1:
+            skey, parent = next(iter(parents.items()))
+            parent_ref = parent.get("conformer_artifact_ref") or parent_pin_ref[skey]
+            parent_chain = list(parent.get("lineage_chain") or ())
+            if not parent_chain:
+                parent_chain.append({
+                    "cohort_ref": parent.get("cohort_ref"),
+                    "cohort_pointer": parent.get("cohort_pointer"),
+                    "artifact_ref": parent_ref,
+                    "conformer_structure_sha256": parent.get("conformer_structure_sha256"),
+                })
+            derived = {
+                "candidate": parent["candidate"],
+                "canonical_entity_key": parent["canonical_entity_key"],
+                **{k: parent[k] for k in ("member", "binder_chain", "chain_mapping", "chemical_identity") if k in parent},
+                "evaluation_id": None,
+                "criteria_sha256": parent.get("criteria_sha256"),
+                "target_spec_sha256": parent.get("target_spec_sha256"),
+                "conformer_structure_sha256": out_sha,
+                "conformer_artifact_ref": ref,
+                "conformer_relation": "new_conformer",
+                "cohort_ref": None,
+                "cohort_output": None,
+                "cohort_sha256": None,
+                "cohort_pointer": None,
+                "parent_candidate_ref": {
+                    "candidate": parent["candidate"],
+                    "canonical_entity_key": parent["canonical_entity_key"],
+                    "cohort_ref": parent.get("cohort_ref"),
+                    "cohort_pointer": parent.get("cohort_pointer"),
+                    "evaluation_id": parent.get("evaluation_id"),
+                    "conformer_structure_sha256": parent.get("conformer_structure_sha256"),
+                    "conformer_artifact_ref": parent_ref,
+                },
+                "lineage_chain": [*parent_chain, current_step],
+            }
+            return True, [derived]
+    return False, []
+
+
+def _input_subjects(conn, bound, chemistry):
+    """Only a bound cohort or the sealed cohort (or verbatim handoff) accompanying the bound coordinate supplies subjects."""
     assets = ArtifactService(conn)
-    entries = {}
-    structures = {}
+    cohort_entries = {}
+    coord_subjects = []
+    coord_found = False
+    direct_cohort_pins = {}
+
     for ref in bound.values():
         item = assets.describe(ref)
         if item["kind"] in COHORT_KINDS:
-            entries[ref] = item
+            cohort_entries[ref] = item
             continue
-        if not item.get("job_id"):
+        if not item.get("job_id") or not _is_coordinate_item(item):
             continue
-        media = parsed_content_type(item.get("media_type") or "").get_content_type()
-        if media not in {"chemical/x-cif", "chemical/x-mmcif", "chemical/x-pdb"} and item["kind"] not in {
-                "cif_structure", "pdb_structure", "mmcif_structure"}:
-            continue
-        producer = manifest.read_manifest(conn, item["job_id"], missing_ok=True)
-        produced = ((producer or {}).get("completion") or {}).get("outputs", ())
-        structure = next((o for o in produced if o["artifact_ref"] == ref), None)
-        if structure:
-            for cohort in produced:
-                if cohort["kind"] in COHORT_KINDS:
-                    cohort_ref = cohort["artifact_ref"]
-                    entries.setdefault(cohort_ref, cohort)
-                    pins = structures.setdefault(cohort_ref, set())
-                    pins.update(((structure["output_name"], structure["sha256"]), (ref, structure["sha256"])))
+        found, traced = _trace_coordinate_subjects(conn, assets, ref, chemistry)
+        if found:
+            coord_found = True
+            for subj in traced:
+                if subj.get("cohort_ref") and subj["cohort_ref"] in cohort_entries:
+                    direct_cohort_pins.setdefault(subj["cohort_ref"], set()).add(
+                        (subj.get("cohort_pointer"), subj.get("conformer_structure_sha256"))
+                    )
+                coord_subjects.append(subj)
+
     subjects = []
-    for ref, item in entries.items():
-        try:
-            doc = assets.read_json(ref)
-        except (GxError, OSError, ValueError):
-            continue
-        output = dict(item, output_name=item.get("output_name") or ref)
-        subjects.extend(_cohort_subjects(doc, output, chemistry, structures=structures.get(ref)))
-    return bool(entries), subjects
+    seen = set()
+
+    def _add(subj):
+        key = (subj.get("cohort_ref"), subj.get("cohort_pointer"),
+               subj.get("conformer_structure_sha256"), subj.get("conformer_artifact_ref"))
+        if key not in seen:
+            seen.add(key)
+            subjects.append(subj)
+
+    if coord_subjects:
+        # When both a cohort and a specific coordinate are bound, narrow the cohort to the bound coordinate(s).
+        for subj in coord_subjects:
+            _add(subj)
+        for cref, citem in cohort_entries.items():
+            if any(s.get("cohort_ref") == cref for s in coord_subjects):
+                continue
+            coord_shas = {s.get("conformer_structure_sha256") for s in coord_subjects if s.get("conformer_structure_sha256")}
+            try:
+                doc = assets.read_json(cref)
+            except (GxError, OSError, ValueError):
+                continue
+            output = dict(citem, output_name=citem.get("output_name") or cref)
+            for subj in _cohort_subjects(doc, output, chemistry):
+                if not coord_shas or subj.get("conformer_structure_sha256") in coord_shas:
+                    _add(subj)
+    else:
+        for cref, citem in cohort_entries.items():
+            try:
+                doc = assets.read_json(cref)
+            except (GxError, OSError, ValueError):
+                continue
+            output = dict(citem, output_name=citem.get("output_name") or cref)
+            for subj in _cohort_subjects(doc, output, chemistry):
+                _add(subj)
+    return bool(cohort_entries or coord_found), subjects
 
 
 def _bind_rule(contract, name, rule, *, cohort_outputs, upstream, subjects, chemistry, inputs):
@@ -336,8 +548,10 @@ def assess_required_claims(admission, outputs, *, worker_state=None, scientific_
         if output_name:
             row["output_name"] = output_name
         if worker_state:
+            in_flight = worker_state in IN_FLIGHT_JOB_STATES
             row.update(worker_state=worker_state,
-                       missing_reasons=["worker_produced_no_reading"])
+                       **({"in_flight": True} if in_flight else {}),
+                       missing_reasons=["worker_in_flight" if in_flight else "worker_produced_no_reading"])
         matches = []
         for output, media_type, read_bytes in outputs:
             actual_name = output["output_name"]
@@ -395,12 +609,30 @@ def assess_required_claims(admission, outputs, *, worker_state=None, scientific_
         if binding["scope_type"] == "conformer":
             subjects = binding.get("subjects")
             if subjects is None:
+                if worker_state in IN_FLIGHT_JOB_STATES:
+                    continue
                 subjects = _output_subjects(outputs, read, binding)
             selector = {k: v for k, v in row["scope"].items() if k in SUBJECT_FIELDS}
             hits = [s for s in subjects if _scope_matches(selector, s, binding.get("chemistry"))]
             row["bound_evaluations"] = hits
-            row["binding_outputs"] = {s["cohort_output"]: s["cohort_sha256"] for s in hits if not s["cohort_ref"]}
-            row["dependency_refs"] = sorted(set(row["dependency_refs"]) | {s["cohort_ref"] for s in hits if s["cohort_ref"]})
+            row["binding_outputs"] = {s["cohort_output"]: s["cohort_sha256"] for s in hits
+                                      if not s.get("cohort_ref") and s.get("cohort_output")}
+            row["dependency_refs"] = sorted(
+                set(row["dependency_refs"])
+                | {s["cohort_ref"] for s in hits if s.get("cohort_ref")}
+                | {s["conformer_artifact_ref"] for s in hits if s.get("conformer_artifact_ref")}
+            )
+            if len(hits) == 1 and hits[0].get("conformer_relation") == "new_conformer":
+                derived = hits[0]
+                row.update(
+                    candidate=derived["candidate"],
+                    canonical_entity_key=derived["canonical_entity_key"],
+                    conformer_structure_sha256=derived["conformer_structure_sha256"],
+                    conformer_artifact_ref=derived["conformer_artifact_ref"],
+                    conformer_relation="new_conformer",
+                    parent_candidate_ref=derived["parent_candidate_ref"],
+                    lineage_chain=derived["lineage_chain"],
+                )
             if len(hits) != 1:
                 row.update(measured_state=row["status"], status="UNASSESSED", note="candidate_scope_unresolved",
                            missing_reasons=[*row.get("missing_reasons", ()), "candidate_scope_unresolved"])

@@ -969,15 +969,17 @@ def settlement_view(conn, run_id, through_cursor, *, job_ids):
           AND subject_id IN (SELECT value FROM json_each(?))
           AND (json_type(payload_json, '$.scientific_settlement')='object' OR
                (new_state IN ('FAILED','CANCELLED','SUCCEEDED') AND subject_id IN (SELECT value FROM json_each(?)))) ORDER BY event_id""",
-        (run_id, through_cursor, ids.canonical_json(list(job_ids)), ids.canonical_json(sorted(claim_jobs))))
+        (run_id, through_cursor, ids.canonical_json(list(job_ids)), ids.canonical_json(sorted(claim_jobs)))).fetchall()
     from . import v621_policy
     from .v62_sources import EvidenceQuery
     query = EvidenceQuery(conn, run_id, through_cursor, v621_policy.pinned(conn, run_id), "LEAD")
     results = []
     failed_attempts = {}
+    settled_claim_jobs = set()
     for job, cursor, state, item in rows:
         facts = dict(json.loads(item) if item else {}, job_id=job, settlement_event_id=cursor)
         if job in claim_jobs:
+            settled_claim_jobs.add(job)
             sealed = manifest.read_manifest(conn, job)
             admission = v62_outputs.admission_claim_bindings(conn, sealed["admission"])
             owner = admission.get("owner") or {}
@@ -1028,6 +1030,46 @@ def settlement_view(conn, run_id, through_cursor, *, job_ids):
             if reasons:
                 claim.update(status="UNASSESSED", missing_reasons=sorted(reasons))
         results.append(facts)
+
+    # Project bound required-claim slots while a claim-bearing Job is still in flight
+    # (SUBMITTING / SUBMITTED / QUEUED / RUNNING), then update the same slot in place upon settlement.
+    pending_claim_jobs = sorted(claim_jobs - settled_claim_jobs)
+    if pending_claim_jobs:
+        inflight_rows = conn.execute(
+            """SELECT e.subject_id, e.event_id, e.new_state
+               FROM events e
+               JOIN (
+                   SELECT subject_id, MAX(event_id) AS max_eid
+                   FROM events
+                   WHERE run_id=? AND kind='job.transition' AND event_id<=?
+                     AND subject_id IN (SELECT value FROM json_each(?))
+                     AND new_state IN ('SUBMITTING','SUBMITTED','QUEUED','RUNNING','CANCEL_REQUESTED','OUTCOME_UNKNOWN')
+                   GROUP BY subject_id
+               ) latest ON latest.subject_id=e.subject_id AND latest.max_eid=e.event_id
+               ORDER BY e.event_id""",
+            (run_id, through_cursor, ids.canonical_json(pending_claim_jobs)),
+        ).fetchall()
+        for job, cursor, state in inflight_rows:
+            sealed = manifest.read_manifest(conn, job, missing_ok=True)
+            if not sealed:
+                continue
+            admission = v62_outputs.admission_claim_bindings(conn, sealed["admission"])
+            projected = v62_outputs.assess_required_claims(admission, (), worker_state=state)
+            if not projected:
+                continue
+            for claim in projected:
+                deps = list(claim.get("dependency_refs", ()))
+                reasons = {result.reason_code for ref in deps if (result := query.source(ref)).status != "ELIGIBLE"}
+                if reasons:
+                    claim["missing_reasons"] = sorted(set(claim.get("missing_reasons", ())) | reasons)
+            results.append({
+                "job_id": job,
+                "settlement_event_id": cursor,
+                "worker_state": state,
+                "in_flight": True,
+                "dependency_status": {},
+                "required_claim_assessments": projected,
+            })
     return results
 
 

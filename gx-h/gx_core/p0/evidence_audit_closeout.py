@@ -1035,9 +1035,18 @@ def _apply_required_claims(query, evaluations, rows):
             scope = claim["scope"]
             row = dict(claim, affects_promotion=False)
             if claim.get("scope_type") == "conformer":
-                row["candidate"] = scope.get("candidate")
-                records = [cohort_rows[key] for subject in claim.get("bound_evaluations", ())
-                           if (key := (subject["cohort_ref"], subject["cohort_pointer"])) in cohort_rows]
+                row["candidate"] = row.get("candidate") or scope.get("candidate")
+                records = [
+                    cohort_rows[key]
+                    for subject in claim.get("bound_evaluations", ())
+                    if subject.get("cohort_ref") and subject.get("cohort_pointer")
+                    and (key := (subject["cohort_ref"], subject["cohort_pointer"])) in cohort_rows
+                    and (
+                        not subject.get("conformer_structure_sha256")
+                        or not cohort_rows[key].get("conformer_structure_sha256")
+                        or cohort_rows[key]["conformer_structure_sha256"] == subject["conformer_structure_sha256"]
+                    )
+                ]
                 if records:
                     row.update(affects_promotion=True, eval_role="candidate_eval")
                 if len(records) == 1:
@@ -1046,6 +1055,15 @@ def _apply_required_claims(query, evaluations, rows):
                                                     "conformer_structure_sha256")})
                 for rec in records:
                     rec["metrics"].append(dict(row))
+                if not records and row.get("conformer_relation") == "new_conformer":
+                    cscope = {
+                        "candidate": row.get("candidate"),
+                        "conformer_structure_sha256": row.get("conformer_structure_sha256"),
+                        "conformer_artifact_ref": row.get("conformer_artifact_ref"),
+                    }
+                    key = (claim["job_id"], ids.canonical_json(cscope))
+                    decision = formal_scopes.setdefault(key, dict(job_id=claim["job_id"], scope=cscope, claims={}))
+                    decision["claims"][claim["dimension"]] = row["status"]
             else:
                 # Benchmark clauses and solver inputs adjudicate their own task/port.
                 key = (claim["job_id"], ids.canonical_json(scope))

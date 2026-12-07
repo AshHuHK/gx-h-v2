@@ -406,7 +406,7 @@ def _ports(spec):
     return ports
 
 
-def _dependencies(conn, node, spec, *, check_all=False):
+def _dependencies(conn, node, spec, *, check_all=False, graph_inputs=None):
     resolved = {}
     waiting = False
     for ref in dict.fromkeys([*spec["depends_on"], *spec["inputs"]]):
@@ -462,6 +462,12 @@ def _dependencies(conn, node, spec, *, check_all=False):
                                            "output": ports[index],
                                            "recorded_outputs": sorted(row["output_name"] for row in outputs[ref])})
         refs.append(matching[0]["artifact_ref"])
+    if graph_inputs is not None:
+        graph_inputs.update({
+            artifact: {"upstream_node_id": producer,
+                       "consumption_path": "named_port" if i in ports else "default_result_ref"}
+            for i, (producer, artifact) in enumerate(zip(spec["inputs"], refs)) if producer in resolved
+        })
     return refs
 
 
@@ -654,7 +660,7 @@ def _reuse_scope(conn, node, refs, identity):
 
 
 def bind_inputs(conn, run_id, cap, method, refs, parameters, *, writable, module_binding=None, visible_refs=(),
-                condition_inputs=None, science_contract=None):
+                condition_inputs=None, science_contract=None, graph_inputs=None):
     params = manifest.effective_parameters(method["manifest"], parameters)
     provider = goal_plugins.method(conn, run_id, cap, module_binding=module_binding)
     if provider and provider.bind:
@@ -687,7 +693,7 @@ def bind_inputs(conn, run_id, cap, method, refs, parameters, *, writable, module
                 run_id,
                 ref,
                 consumer_capability=cap,
-                consumption_path="direct_artifact_ref",
+                **(graph_inputs or {}).get(ref, {"consumption_path": "direct_artifact_ref"}),
                 member_id=member_hint,
                 output_name=role,
                 manifest_doc=declared,
@@ -842,7 +848,7 @@ def _binding_materials(conn, run_id, branch, dependencies, visible):
     return materials
 
 
-def _compile(conn, node, refs):
+def _compile(conn, node, refs, *, graph_inputs=None):
     from . import fault_triage
 
     spec = json.loads(node["spec_json"])
@@ -862,7 +868,7 @@ def _compile(conn, node, refs):
     science_contract = {}
     inputs, params = bind_inputs(conn, node["run_id"], cap, method, refs, spec["parameters"], writable=True,
                                  module_binding=local, visible_refs=material_scope, condition_inputs=condition_inputs,
-                                 science_contract=science_contract)
+                                 science_contract=science_contract, graph_inputs=graph_inputs)
 
     # Three-way slot reconciliation check BEFORE job submission:
     # verify every caller-requested named role R actually landed in bound slot R.
@@ -1584,8 +1590,9 @@ def _run_node(conn, node, service, window):
     _module_grant(conn, node, spec)
     from . import v621_policy
     fixed_conditions = v621_policy.enabled(conn, node["run_id"])
+    graph_inputs = {}
     if fixed_conditions:
-        refs = _dependencies(conn, node, spec, check_all=True)
+        refs = _dependencies(conn, node, spec, check_all=True, graph_inputs=graph_inputs)
     evidence = None
     if spec.get("evidence_gate"):
         try:
@@ -1594,7 +1601,7 @@ def _run_node(conn, node, service, window):
             settled = _finish(conn, node, "BLOCKED", condition=error.details, reason=error.details["reason"])
             return "settled" if settled else "waiting"
     if not fixed_conditions:
-        refs = _dependencies(conn, node, spec)
+        refs = _dependencies(conn, node, spec, graph_inputs=graph_inputs)
     if refs is None:
         _release_cpu_wait(conn, node)
         return "waiting"
@@ -1609,10 +1616,11 @@ def _run_node(conn, node, service, window):
         for entry in entries:
             consumption_gate.check_artifact_consumable(
                 conn, node["run_id"], entry["artifact_ref"], consumer_capability=spec["capability"],
-                consumption_path="direct_artifact_ref", output_name=entry["role"], manifest_doc=declaration,
+                **graph_inputs.get(entry["artifact_ref"], {"consumption_path": "direct_artifact_ref"}),
+                output_name=entry["role"], manifest_doc=declaration,
                 member_id=(spec.get("parameters") or {}).get("parent_member_id"))
     else:
-        _compile(conn, node, refs)
+        _compile(conn, node, refs, graph_inputs=graph_inputs)
         attempt = conn.execute("SELECT * FROM v6_job_attempts WHERE node_id=?", (node["node_id"],)).fetchone()
     request = json.loads(attempt["request_json"])
     # A parked node should not restage a Job workspace while its Lead is still deciding.

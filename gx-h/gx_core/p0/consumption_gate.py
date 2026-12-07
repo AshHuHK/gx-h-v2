@@ -534,7 +534,10 @@ def record_receipt_and_eligibility(
             capability,
             receipt_artifact_ref,
             receipt_sha256,
-            str(receipt_doc.get("overall_scientific_verdict") or "UNASSESSED"),
+            # The legacy five-state column describes scientific assessment. An empty
+            # cohort has none; its precise disposition remains in the receipt and member log.
+            "UNASSESSED" if summary["overall_scientific_verdict"] == NATIVE_EMPTY_STATUS
+            else str(summary["overall_scientific_verdict"] or "UNASSESSED"),
             1 if schema_val.get("valid", True) else 0,
             int(layer3.get("total_chiral_inversions") or 0),
             int(layer3.get("total_receptor_mutations") or 0),

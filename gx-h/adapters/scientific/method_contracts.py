@@ -144,6 +144,13 @@ def apply_project_bond(closure, rule, window_angstrom):
         ("missing_required_struct_conn", closure.get("struct_conn_required") and closure.get("struct_conn_ok") is False),
     ) if observed]
     status = "UNMET" if refutations else distance_status
+    if status == "MET" and closure.get("struct_conn_required") and closure.get("struct_conn_ok") is None:
+        status = "UNASSESSED"
+    if closure.get("model_readings"):
+        for reading in closure["model_readings"].values():
+            apply_project_bond(reading, rule, window_angstrom)
+        states = {reading["project_bond_status"] for reading in closure["model_readings"].values()}
+        status = states.pop() if len(states) == 1 else "UNASSESSED"
     closure.update(project_bond_status=status, bond_length_in_range=distance_status == "MET",
                    accepted_range_angstrom=window_angstrom, topology_refutations=refutations,
                    verdict={"MET": "PASS", "UNMET": "FAIL", "UNASSESSED": "UNASSESSED"}[status])

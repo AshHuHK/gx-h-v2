@@ -236,92 +236,58 @@ def check_chirality(
     }
 
 
-def _conn_matches_pair(
-    conn: StructConnRecord,
-    chain: ChainRecord,
-    res_a: ResidueRecord,
-    atom_a: str,
-    res_b: ResidueRecord,
-    atom_b: str,
-) -> bool:
-    """Match a covalent connection strictly within the same numbering system (label or auth+ins_code)."""
+def _connection_pair(conn, chain, res_a, atom_a, res_b, atom_b):
+    """Resolve each partner using its own deposited identifiers and any corroborating namespace."""
+    def matches(side, residue, atom):
+        def field(name):
+            return getattr(conn, f"ptnr{side}_{name}")
 
-    def side_matches_system(
-        system: str,
-        c_auth_asym: str,
-        c_label_asym: str,
-        c_auth_seq: int | None,
-        c_label_seq: int | None,
-        c_ins_code: str,
-        c_has_ins: bool,
-        c_atom: str,
-        res: ResidueRecord,
-        atom_name: str,
-    ) -> bool:
-        if c_atom.upper() != atom_name.upper():
+        auth, label = field("auth_seq_id"), field("label_seq_id")
+        if (auth is None and label is None) or not (field("label_asym_id") or field("auth_asym_id")):
             return False
-        res_ins = normalize_ins_code(res.ins_code)
-        conn_ins = normalize_ins_code(c_ins_code)
-        if system == "label":
-            if c_label_seq is None:
-                return False
-            asym = c_label_asym or c_auth_asym
-            expected_asym = res.label_asym_id if c_label_asym else res.auth_asym_id
-            if not asym or asym != expected_asym:
-                return False
-            if c_label_seq != res.label_seq_id:
-                return False
-            if c_auth_asym and c_auth_asym != res.auth_asym_id:
-                return False
-            if c_auth_seq is not None and c_auth_seq != res.auth_seq_id:
-                return False
-            if c_has_ins and conn_ins != res_ins:
-                return False
-            return True
-        if c_auth_seq is None:
+        if (field("auth_asym_id") not in ("", residue.auth_asym_id)
+                or field("label_asym_id") not in ("", residue.label_asym_id)):
             return False
-        asym = c_auth_asym or c_label_asym
-        expected_asym = res.auth_asym_id if c_auth_asym else res.label_asym_id
-        if not asym or asym != expected_asym:
+        if (auth is not None and auth != residue.auth_seq_id) or (label is not None and label != residue.label_seq_id):
             return False
-        if c_auth_seq != res.auth_seq_id or conn_ins != res_ins:
+        if conn.partner_names:
+            label_atom, auth_atom, label_comp, auth_comp = conn.partner_names[side - 1]
+            if not (label_atom or auth_atom) or label_atom not in ("", atom.upper()) or label_comp not in ("", residue.comp_id):
+                return False
+            if auth_atom or auth_comp:
+                sites = [site for (name, alt), site in residue.sites.items()
+                         if name == atom and (not field("alt_id") or alt == field("alt_id"))]
+                if not any(auth_atom in ("", (site.auth_atom_id or site.atom_name).upper())
+                           and auth_comp in ("", site.auth_comp_id or residue.comp_id) for site in sites):
+                    return False
+        elif field("atom_id").upper() != atom.upper() or field("comp_id") not in ("", residue.comp_id):
             return False
-        if c_label_asym and c_label_asym != res.label_asym_id:
-            return False
-        if c_label_seq is not None and c_label_seq != res.label_seq_id:
-            return False
+        ins = normalize_ins_code(field("pdb_ins_code"))
+        if field("has_pdb_ins_code") or label is None:
+            return ins == normalize_ins_code(residue.ins_code)
         return True
 
-    for system in ("label", "auth"):
-        fwd = side_matches_system(
-            system,
-            conn.ptnr1_auth_asym_id, conn.ptnr1_label_asym_id,
-            conn.ptnr1_auth_seq_id, conn.ptnr1_label_seq_id,
-            conn.ptnr1_pdb_ins_code, conn.ptnr1_has_pdb_ins_code, conn.ptnr1_atom_id,
-            res_a, atom_a,
-        ) and side_matches_system(
-            system,
-            conn.ptnr2_auth_asym_id, conn.ptnr2_label_asym_id,
-            conn.ptnr2_auth_seq_id, conn.ptnr2_label_seq_id,
-            conn.ptnr2_pdb_ins_code, conn.ptnr2_has_pdb_ins_code, conn.ptnr2_atom_id,
-            res_b, atom_b,
-        )
-        rev = side_matches_system(
-            system,
-            conn.ptnr1_auth_asym_id, conn.ptnr1_label_asym_id,
-            conn.ptnr1_auth_seq_id, conn.ptnr1_label_seq_id,
-            conn.ptnr1_pdb_ins_code, conn.ptnr1_has_pdb_ins_code, conn.ptnr1_atom_id,
-            res_b, atom_b,
-        ) and side_matches_system(
-            system,
-            conn.ptnr2_auth_asym_id, conn.ptnr2_label_asym_id,
-            conn.ptnr2_auth_seq_id, conn.ptnr2_label_seq_id,
-            conn.ptnr2_pdb_ins_code, conn.ptnr2_has_pdb_ins_code, conn.ptnr2_atom_id,
-            res_a, atom_a,
-        )
-        if fwd or rev:
-            return True
-    return False
+    if not (conn.conn_type_id.startswith("covale") or conn.conn_type_id == "disulf"):
+        return None
+    def unique(side, residue, atom):
+        return [r for r in chain.residues if matches(side, r, atom)] == [residue]
+    for p, q in ((1, 2), (2, 1)):
+        if unique(p, res_a, atom_a) and unique(q, res_b, atom_b):
+            return getattr(conn, f"ptnr{p}_alt_id"), getattr(conn, f"ptnr{q}_alt_id")
+    return None
+
+
+def _same_crystal_instance(conn, crystal):
+    images = (conn.ptnr1_symmetry, conn.ptnr2_symmetry)
+    if "?" in images:
+        return None
+    if not crystal:
+        images = tuple("1_555" if image in (None, ".") else image for image in images)
+    for image in images:
+        number, _, translation = (image or "").partition("_")
+        if not number.isdigit() or len(translation) != 3 or not translation.isdigit():
+            return None
+    return images[0] == images[1]
 
 
 def check_specified_closure(
@@ -336,6 +302,7 @@ def check_specified_closure(
     resolved_measurement: bool = False,
     construct_length: int | None = None,
     construct_sequence: str | None = None,
+    model_id: str | int | None = None,
 ) -> dict[str, Any]:
     """Verify cyclic closure strictly on the declared closing atom pair.
 
@@ -348,6 +315,30 @@ def check_specified_closure(
     A host freezing a coordinate measurement can retain full residue identities
     and unrounded precision. The released plugin view keeps its display format.
     """
+    if model_id is not None:
+        struct = struct.select_model(model_id)
+        if not struct.chains:
+            return {"chemistry": chemistry, "verdict": "UNASSESSED", "reason": "Bound model absent",
+                    "bond_length_angstrom": None, "matching_struct_conn_count": 0}
+    if struct.models and not struct.representative_model_id:
+        options = dict(chemistry=chemistry, endpoint_a=endpoint_a, endpoint_b=endpoint_b,
+                       bond_range_angstrom=bond_range_angstrom, require_struct_conn=require_struct_conn,
+                       resolved_measurement=resolved_measurement, construct_length=construct_length,
+                       construct_sequence=construct_sequence)
+        readings = {n: check_specified_closure(model, ligand_chain_id, **options)
+                    for n, model in sorted(struct.models.items())}
+        # Preserve common facts only. No model is the representative of its ensemble.
+        fields = {}
+        for key in set.intersection(*(set(reading) for reading in readings.values())):
+            values = [reading[key] for reading in readings.values()]
+            if all(value == values[0] for value in values):
+                fields[key] = values[0]
+        fields.setdefault("bond_length_angstrom", None)
+        fields.setdefault("verdict", "UNASSESSED")
+        if fields["verdict"] == "UNASSESSED":
+            fields["reason"] = "Ensemble outcomes unresolved"
+        return {**fields, "model_readings": readings}
+
     chain = struct.chain(ligand_chain_id)
     if chain is None or chain.length < 2:
         return {
@@ -550,20 +541,34 @@ def check_specified_closure(
             "residual_oxt_present": False,
         }
 
-    matching_conns = [
-        c for c in struct.struct_conns
-        if _conn_matches_pair(c, chain, res_a, atom_a_name, res_b, atom_b_name)
-    ]
-    connection_counts = {
-        "matching_struct_conn_count": len(matching_conns),
-        "matching_original_struct_conn_count": sum(
-            (c.conn_type_id.startswith("covale") or c.conn_type_id == "disulf")
-            and c.conn_id != "covale_gx1" and c.details != "GX_DERIVED_CLOSURE_ANNOTATION"
-            for c in matching_conns
-        ),
-    }
-    aa = res_a.atoms.get(atom_a_name)
-    ab = res_b.atoms.get(atom_b_name)
+    selections = set()
+    matching_count = 0
+    deposited_count = 0
+    uncertain_instance = False
+    for conn in struct.struct_conns:
+        pair = _connection_pair(conn, chain, res_a, atom_a_name, res_b, atom_b_name)
+        if pair is None:
+            continue
+        same = _same_crystal_instance(conn, struct.crystal_context)
+        if same is True:
+            selections.add(pair)
+            matching_count += 1
+            deposited_count += conn in struct.deposited_connections
+        elif same is None:
+            uncertain_instance = True
+    connection_counts = {"matching_struct_conn_count": matching_count,
+                         "matching_original_struct_conn_count": deposited_count}
+    def selected(res, name, side):
+        variants = {pair[side] for pair in selections if pair[side]}
+        if not variants:
+            return res.atoms.get(name)
+        if len(variants) == 1:
+            atom = res.sites.get((name, variants.pop()))
+            if atom and atom.located:
+                return atom
+        return None
+    aa = selected(res_a, atom_a_name, 0)
+    ab = selected(res_b, atom_b_name, 1)
 
     def endpoint(residue: ResidueRecord, atom: str) -> dict[str, Any]:
         record = {"auth_seq_id": residue.auth_seq_id, "comp_id": residue.comp_id, "atom": atom}
@@ -592,7 +597,7 @@ def check_specified_closure(
     bond_len = _dist(aa.coord, ab.coord)
     in_range = (lo <= bond_len <= hi)
 
-    conn_ok = (len(matching_conns) > 0) if require_struct_conn else True
+    conn_ok = True if matching_count or not require_struct_conn else (None if uncertain_instance else False)
     # Lock residual OXT and amide closing angles onto the exact same resolved C/N endpoint pair.
     if atom_a_name.upper() == "C" or atom_b_name.upper() != "C":
         c_res, c_atom, n_res, n_atom = res_a, aa, res_b, ab
@@ -607,7 +612,9 @@ def check_specified_closure(
         angles["ca_c_n_deg"] = _angle_deg(ca_last.coord, c_atom.coord, n_atom.coord) if ca_last else None
         angles["c_n_ca_deg"] = _angle_deg(c_atom.coord, n_atom.coord, ca_first.coord) if ca_first else None
 
-    if in_range and conn_ok and not residual_oxt:
+    if in_range and not residual_oxt and conn_ok is None:
+        verdict = "UNASSESSED"
+    elif in_range and conn_ok and not residual_oxt:
         verdict = "PASS"
     else:
         verdict = "FAIL"

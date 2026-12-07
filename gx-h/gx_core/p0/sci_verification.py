@@ -287,15 +287,13 @@ def _deposited_chain_pairs(coordinates: Path | bytes, named_atoms=()):
     if not {"_atom_site.auth_asym_id", "_atom_site.label_asym_id"}.issubset(fields):
         return {}, {}, {}
     fields = [name.removeprefix("_atom_site.") for name in fields]
-    first_model = None
     by_label, polymer_labels, measured_labels = {}, {}, {}
+    # Replay the measured model of the historical signed single-model closure worker.
+    model_col = fields.index("pdbx_pdb_model_num") if "pdbx_pdb_model_num" in fields else None
     for row in rows:
-        site = {name: value for name, value in zip(fields, row) if value not in (".", "?")}
-        model = site.get("pdbx_PDB_model_num", "1")
-        if first_model is None:
-            first_model = model
-        if model != first_model:
+        if model_col is not None and row[model_col] != rows[0][model_col]:
             continue
+        site = {name: value for name, value in zip(fields, row) if value not in (".", "?")}
         author, label = site.get("auth_asym_id"), site.get("label_asym_id")
         by_label.setdefault(label, set()).add(author)
         # label_seq_id identifies polymer rows including modified HETATM residues.
@@ -922,6 +920,7 @@ def _infer_ligand_and_receptor_chains(
     struct: sm.ParsedStructure,
     *,
     locked_receptors: Collection[str],
+    bound_binders: Collection[str] = (),
     chain_mapping: Mapping[str, Any] | None = None,
 ) -> tuple[str | None, str | None]:
     """Identify (receptor_chain_id, ligand_chain_id) cleanly without guessing over explicit mappings."""
@@ -937,15 +936,23 @@ def _infer_ligand_and_receptor_chains(
             if struct.chain(str(c)) is not None:
                 rec_id = struct.chain(str(c)).chain_id  # type: ignore[union-attr]
                 break
-        bc = chain_mapping.get("binder_chain") or chain_mapping.get("ligand_chain")
-        if bc and struct.chain(str(bc)) is not None:
-            lig_id = struct.chain(str(bc)).chain_id  # type: ignore[union-attr]
+    mapped = (chain_mapping or {}).get("binder_chain") or (chain_mapping or {}).get("ligand_chain")
+    if mapped and (not bound_binders or mapped in bound_binders):
+        binders = [mapped]
+    else:
+        binders = list(bound_binders)
+    if len(binders) == 1:
+        subject = struct.chain(str(binders[0]))
+        lig_id = subject.chain_id if subject else None
 
     if rec_id is None and locked_receptors:
         for ch_id in locked_receptors:
             if struct.chain(ch_id) is not None:
                 rec_id = struct.chain(ch_id).chain_id  # type: ignore[union-attr]
                 break
+
+    if binders:
+        return rec_id, lig_id
 
     if len(struct.chains) == 1:
         only_id = next(iter(struct.chains))
@@ -1444,10 +1451,13 @@ def verify_staged_job_outputs(
         object_target_intent = target_intent if object_target_doc is target_spec_doc else _extract_target_intent(object_target_doc)
         object_structure = (object_target_doc or {}).get("structure") or {}
         object_target_sha = object_structure.get("sha256") if isinstance(object_structure, Mapping) else None
+        model_id = object_structure.get("model") if object_target_sha == sha_low else None
+        if model_id is not None:
+            parsed = parsed.select_model(model_id)
         cand_cm = (matched_cand.get("chain_mapping") if isinstance(matched_cand, Mapping) else None) or chain_mapping
         rec_id, lig_id = _infer_ligand_and_receptor_chains(
             parsed,
-            locked_receptors=object_target_intent["target_chains"],
+            locked_receptors=object_target_intent["target_chains"], bound_binders=object_target_intent["binder_chains"],
             chain_mapping=cand_cm,
         )
 
@@ -1555,7 +1565,8 @@ def verify_staged_job_outputs(
                     ref_pick = eval_chain_id
                 else:
                     ref_rec_id, ref_lig_id = _infer_ligand_and_receptor_chains(
-                        ref_struct_parsed, locked_receptors=object_target_intent["target_chains"]
+                        ref_struct_parsed, locked_receptors=object_target_intent["target_chains"],
+                        bound_binders=object_target_intent["binder_chains"]
                     )
                     ref_pick = ref_rec_id if legacy_single_target else ref_lig_id
                 if ref_pick:
@@ -1610,26 +1621,33 @@ def verify_staged_job_outputs(
                 bond_range_angstrom=project_range if assess_project else bond_range,
                 require_struct_conn=require_conn_here,
                 resolved_measurement=assess_project,
+                model_id=model_id,
                 construct_length=bound_construct_len,
                 construct_sequence=bound_construct_seq,
             )
             topology = (matched_cand or {}).get("topology_evidence") or {}
             raw_connectivity = topology.get("raw_model_connectivity") or {}
             annotation = topology.get("gx_added_annotation") or {}
-            original_connection = bool(closure_rep.get("matching_original_struct_conn_count"))
-            if annotation.get("appended"):
-                raw_sha = ((matched_cand or {}).get("evaluation_lineage") or {}).get("raw_structure_sha256")
+            raw_sha = (raw_connectivity.get("raw_structure_sha256")
+                       or ((matched_cand or {}).get("evaluation_lineage") or {}).get("raw_structure_sha256"))
+            if annotation.get("appended") or (raw_sha and raw_sha != sha_low):
                 raw_path = next((path for path, digest in staged_files.values() if digest == raw_sha), None)
-                original_connection = False
-                if raw_path and raw_connectivity.get("present") is True:
+                raw_reading = {}
+                raw_structure = ref_struct_parsed if ref_struct_sha == raw_sha else None
+                if raw_path and _sha256_file(raw_path) == raw_sha:
                     raw_structure = sm.parse_structure_file(raw_path)
-                    original_connection = bool(sm.check_specified_closure(
-                        raw_structure, eval_chain_id, chemistry=cand_chem_label, endpoint_a=ep_a, endpoint_b=ep_b,
-                        bond_range_angstrom=bond_range, require_struct_conn=True,
-                        construct_length=bound_construct_len, construct_sequence=bound_construct_seq,
-                    ).get("matching_original_struct_conn_count"))
-            if require_conn_here and not original_connection and closure_rep.get("struct_conn_ok"):
-                closure_rep.update(verdict="FAIL", struct_conn_ok=False, reason="missing_required_raw_struct_conn")
+                if raw_structure is not None:
+                    raw_reading = sm.check_specified_closure(
+                        raw_structure, eval_chain_id, chemistry=cand_chem_label,
+                        endpoint_a=ep_a, endpoint_b=ep_b, bond_range_angstrom=bond_range, model_id=model_id,
+                        require_struct_conn=True, construct_length=bound_construct_len, construct_sequence=bound_construct_seq,
+                    )
+                closure_rep["original_structure_sha256"] = raw_sha
+                closure_rep["matching_original_struct_conn_count"] = raw_reading.get("matching_original_struct_conn_count", 0)
+                if require_conn_here and closure_rep.get("struct_conn_ok") and not closure_rep["matching_original_struct_conn_count"]:
+                    proven = raw_reading.get("struct_conn_ok")
+                    closure_rep.update(verdict="FAIL" if proven is False else "UNASSESSED", struct_conn_ok=proven,
+                                       reason="missing_required_raw_struct_conn")
             if assess_project:
                 apply_project_bond(closure_rep, frozen_bond, project_range)
             if isinstance(closure_rep, dict) and not cyclic_required and cand_chem_label.lower() != "linear":
@@ -1688,6 +1706,9 @@ def verify_staged_job_outputs(
             "output_name": out_name,
             "sha256": sha,
             "parse_ok": True,
+            "model_selection": ({"source": "TargetSpec.structure.model", "model": model_id} if model_id is not None
+                                else {"source": "_pdbx_nmr_representative.conformer_id", "model": parsed.representative_model_id}
+                                if parsed.representative_model_id else None),
             "receptor_chain": rec_id,
             "ligand_chain": lig_id,
             "cyclic_required": cyclic_required,
@@ -1760,7 +1781,7 @@ def verify_staged_job_outputs(
             verified_dims.append("closure")
         if closure_required and closure_verdict == "PASS":
             verified_dims.append("measured_cyclic_geometry")
-            if original_connection:
+            if closure_rep.get("matching_original_struct_conn_count"):
                 verified_dims.append("original_covalent_connectivity")
         if lig_all_atom_ok:
             verified_dims.append("all_atom_sidechains")

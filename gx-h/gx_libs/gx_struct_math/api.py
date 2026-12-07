@@ -115,6 +115,7 @@ def _op_specified_closure(
         endpoint_b=params.get("endpoint_b"),
         bond_range_angstrom=bond_range,
         require_struct_conn=bool(params.get("require_struct_conn", True)),
+        model_id=params.get("model", params.get("model_id")),
     )
 
 

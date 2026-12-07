@@ -1,21 +1,13 @@
-"""Source-aware mmCIF and PDB structural parser (pure stdlib, zero gx_core imports).
-
-Key invariants:
-- Preserves valid backbone atoms even when generative models write occupancy <= 0.0
-  (fixes 6EQE RFD4 Gly deletion where backbone N/CA/C/O carry occupancy 0.0).
-- Detects and strips unplaced origin sidechain heavy atoms at (0, 0, 0) while
-  recording exact `valid_backbone_fraction` and `valid_sidechain_atom_fraction`.
-- Restricts to first model and primary altloc ('.', '?', '', 'A', or first seen).
-- Preserves exact non-standard / D-amino-acid 3-letter `comp_id` labels (`DAR`, `DPR`,
-  `DGN`, `DGL`, etc.) and both author & label chain/residue numbering.
-- Parses `_struct_conn` covalent links (mmCIF) and `LINK`/`CONECT` records (PDB).
-"""
+"""GX structural records derived from Gemmi CIF data and deposited PDB coordinates."""
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from collections import Counter, defaultdict
+from dataclasses import dataclass, field, replace
 import math
 from pathlib import Path
 from typing import Any, Mapping, Sequence
+
+import gemmi
 
 BACKBONE_ATOMS = frozenset({"N", "CA", "C", "O"})
 HYDROGEN_ELEMENTS = frozenset({"H", "D"})
@@ -76,10 +68,16 @@ class AtomRecord:
     alt_id: str = ""
     label_entity_id: str = ""
     has_explicit_label_seq: bool = False
+    auth_atom_id: str = ""
+    auth_comp_id: str = ""
 
     @property
     def coord(self) -> tuple[float, float, float]:
         return (self.x, self.y, self.z)
+
+    @property
+    def located(self) -> bool:
+        return all(math.isfinite(c) for c in self.coord)
 
     @property
     def is_hydrogen(self) -> bool:
@@ -107,6 +105,7 @@ class ResidueRecord:
     unplaced_origin_atoms: dict[str, AtomRecord] = field(default_factory=dict)
     occupancy_zero_backbone_atoms: int = 0
     has_oxt: bool = False
+    sites: dict[tuple[str, str], AtomRecord] = field(default_factory=dict)
 
     @property
     def one_letter(self) -> str:
@@ -204,6 +203,13 @@ class StructConnRecord:
     ptnr2_pdb_ins_code: str = ""
     ptnr1_has_pdb_ins_code: bool = False
     ptnr2_has_pdb_ins_code: bool = False
+    ptnr1_alt_id: str = ""
+    ptnr2_alt_id: str = ""
+    ptnr1_symmetry: str | None = None
+    ptnr2_symmetry: str | None = None
+    # Each partner retains its deposited (label atom, author atom, label component, author component).
+    partner_names: tuple[tuple[str, str, str, str], ...] = ()
+
 
 
 @dataclass
@@ -215,6 +221,21 @@ class ParsedStructure:
     model_id: str = "1"
     occupancy_zero_backbone_atoms_preserved: int = 0
     origin_unplaced_sidechain_atoms_stripped: int = 0
+
+    models: dict[str, ParsedStructure] = field(default_factory=dict)
+    crystal_context: bool = False
+    raw_atoms: tuple[AtomRecord, ...] = ()
+    deposited_connections: frozenset[StructConnRecord] = frozenset()
+    representative_model_id: str | None = None
+
+    def select_model(self, number: int | str) -> ParsedStructure:
+        key = str(number)
+        if key == self.model_id:
+            return self
+        if key in self.models:
+            return self.models[key]
+        return replace(self, model_id=key, chains={}, models={}, raw_atoms=(), struct_conns=[],
+                       deposited_connections=frozenset(), representative_model_id=None)
 
     def chain(self, chain_id: str) -> ChainRecord | None:
         if chain_id in self.chains:
@@ -235,45 +256,6 @@ class ParsedStructure:
             else:
                 resolved.add(chain.chain_id)
         return resolved, missing
-
-
-def _dist3(a: tuple[float, float, float], b: tuple[float, float, float]) -> float:
-    return math.sqrt((a[0] - b[0]) ** 2 + (a[1] - b[1]) ** 2 + (a[2] - b[2]) ** 2)
-
-
-def _norm3(a: tuple[float, float, float]) -> float:
-    return math.sqrt(a[0] * a[0] + a[1] * a[1] + a[2] * a[2])
-
-
-def _tokenize_cif_line(line: str) -> list[str]:
-    tokens: list[str] = []
-    i = 0
-    n = len(line)
-    while i < n:
-        while i < n and line[i] in " \t\r\n":
-            i += 1
-        if i >= n:
-            break
-        ch = line[i]
-        if ch == "#":
-            break
-        if ch in ("'", '"'):
-            quote = ch
-            i += 1
-            start = i
-            while i < n:
-                if line[i] == quote and (i + 1 == n or line[i + 1] in " \t\r\n"):
-                    break
-                i += 1
-            tokens.append(line[start:i])
-            if i < n:
-                i += 1
-        else:
-            start = i
-            while i < n and line[i] not in " \t\r\n":
-                i += 1
-            tokens.append(line[start:i])
-    return tokens
 
 
 def _parse_int(val: str | None, default: int | None = None) -> int | None:
@@ -318,106 +300,31 @@ def _infer_element(atom_name: str, element: str) -> str:
 
 
 def _extract_cif_loops(text: str) -> dict[str, tuple[list[str], list[list[str]]]]:
-    """Extract loop_ blocks and single-row category tags from an mmCIF document."""
-    lines = text.splitlines()
-    loops: dict[str, tuple[list[str], list[list[str]]]] = {}
-    singles: dict[str, dict[str, str]] = {}
-    i = 0
-    n = len(lines)
-    while i < n:
-        stripped = lines[i].strip()
-        if not stripped or stripped.startswith("#"):
-            i += 1
-            continue
-        if stripped.lower() == "loop_":
-            i += 1
-            cols: list[str] = []
-            while i < n:
-                s = lines[i].strip()
-                if not s or s.startswith("#"):
-                    i += 1
-                    continue
-                if s.startswith("_"):
-                    cols.append(s)
-                    i += 1
-                else:
-                    break
-            if not cols:
-                continue
-            category = cols[0].split(".", 1)[0]
-            ncols = len(cols)
-            rows: list[list[str]] = []
-            buf: list[str] = []
-            while i < n:
-                raw_line = lines[i]
-                s = raw_line.strip()
-                if not s or s.startswith("#"):
-                    i += 1
-                    continue
-                if s.startswith(";"):
-                    # Multiline text field
-                    field_lines = [raw_line[1:]]
-                    i += 1
-                    while i < n and not lines[i].startswith(";"):
-                        field_lines.append(lines[i])
-                        i += 1
-                    if i < n:
-                        i += 1
-                    buf.append("\n".join(field_lines))
-                    while len(buf) >= ncols:
-                        rows.append(buf[:ncols])
-                        buf = buf[ncols:]
-                    continue
-                low = s.lower()
-                if s.startswith("_") or low == "loop_" or low.startswith("data_") or low.startswith("save_") or low == "stop_":
-                    break
-                toks = _tokenize_cif_line(raw_line)
-                buf.extend(toks)
-                while len(buf) >= ncols:
-                    rows.append(buf[:ncols])
-                    buf = buf[ncols:]
-                i += 1
-            if category not in loops:
-                loops[category] = (cols, rows)
-            continue
-        if stripped.startswith("_") and "." in stripped:
-            toks = _tokenize_cif_line(lines[i])
-            if len(toks) >= 2:
-                tag = toks[0]
-                cat = tag.split(".", 1)[0]
-                singles.setdefault(cat, {})[tag] = toks[1]
-            elif len(toks) == 1 and i + 1 < n and lines[i + 1].startswith(";"):
-                tag = toks[0]
-                cat = tag.split(".", 1)[0]
-                field_lines = [lines[i + 1][1:]]
-                i += 2
-                while i < n and not lines[i].startswith(";"):
-                    field_lines.append(lines[i])
-                    i += 1
-                singles.setdefault(cat, {})[tag] = "\n".join(field_lines)
-            i += 1
-            continue
-        i += 1
-
-    # Convert single-row categories (like a 1-bond _struct_conn written in key-value style)
-    for cat, kv in singles.items():
-        if cat not in loops:
-            cols = list(kv.keys())
-            loops[cat] = (cols, [[kv[c] for c in cols]])
-    return loops
+    """Expose deposited categories through Gemmi, preserving unknown and inapplicable tokens."""
+    # Legacy callers also supply standalone category fragments.
+    first = next((line.strip() for line in text.splitlines() if line.strip() and not line.lstrip().startswith("#")), "")
+    if first.lower() == "loop_" or first.startswith("_"):
+        text = "data_fragment\n" + text
+    doc = gemmi.cif.read_string(text)
+    block = doc.sole_block()
+    categories = {}
+    for prefix in block.get_mmcif_category_names():
+        table = block.find_mmcif_category(prefix)
+        fields = [name.lower() for name in table.tags]
+        categories[prefix.rstrip(".").lower()] = (fields, [
+            [v if v in ("?", ".") else gemmi.cif.as_string(v) for v in row] for row in table])
+    return categories
 
 
 def _finalize_chains(
     raw_atoms: Sequence[AtomRecord],
     *,
     strip_origin_sidechains: bool = True,
-    origin_tol: float = 1e-4,
-    origin_ca_min_dist: float = 2.5,
     construct_by_label_asym: Mapping[str, dict[int, str]] | None = None,
     construct_by_entity: Mapping[str, dict[int, str]] | None = None,
     entity_by_label_asym: Mapping[str, str] | None = None,
 ) -> tuple[dict[str, ChainRecord], int, int]:
-    """Group atoms into chains/residues with source-aware masking."""
+    """Build a polymer coordinate view while retaining deposited atom variants on each residue."""
     chain_order: list[str] = []
     chain_label_map: dict[str, str] = {}
     chain_entity_map: dict[str, str] = {}
@@ -490,11 +397,6 @@ def _finalize_chains(
                     if _alt_rank(alt) < _alt_rank(prev.alt_id):
                         chosen_by_name[atom.atom_name] = atom
 
-            # Locate valid CA coord for origin-unplaced sidechain detection
-            ca_atom = chosen_by_name.get("CA")
-            ca_coord = ca_atom.coord if ca_atom is not None else None
-            ca_at_origin = (ca_coord is not None and _norm3(ca_coord) <= origin_tol)
-
             res = ResidueRecord(
                 index=len(residues),
                 comp_id=comp_id,
@@ -503,11 +405,14 @@ def _finalize_chains(
                 auth_seq_id=auth_seq,
                 label_seq_id=label_seq,
                 ins_code=ins_code,
+                sites={(a.atom_name, a.alt_id): a for a in alist},
             )
 
             res_valid_sc = 0
             res_present_sc = 0
             for aname, atom in chosen_by_name.items():
+                if not atom.located:
+                    continue
                 if aname == "OXT":
                     res.has_oxt = True
                     res.atoms[aname] = atom
@@ -523,18 +428,9 @@ def _finalize_chains(
                     if not atom.is_hydrogen:
                         ch_total_sc += 1
                         res_present_sc += 1
-                        is_origin_unplaced = False
-                        if strip_origin_sidechains and _norm3(atom.coord) <= origin_tol:
-                            if ca_coord is not None and not ca_at_origin and _dist3(atom.coord, ca_coord) >= origin_ca_min_dist:
-                                is_origin_unplaced = True
-                        if is_origin_unplaced:
-                            res.unplaced_origin_atoms[aname] = atom
-                            ch_origin_sc += 1
-                            total_origin_sc += 1
-                        else:
-                            res.atoms[aname] = atom
-                            ch_valid_sc += 1
-                            res_valid_sc += 1
+                        res.atoms[aname] = atom
+                        ch_valid_sc += 1
+                        res_valid_sc += 1
                     else:
                         res.atoms[aname] = atom
 
@@ -555,6 +451,18 @@ def _finalize_chains(
 
         if not residues:
             continue
+
+        # Placement diagnostics count coincident sites across distinct atoms; every site
+        # remains available for explicit endpoint measurements, irrespective of position.
+        repeated = Counter(atom.coord for res in residues for atom in res.heavy_atoms(include_backbone=False))
+        for res in residues:
+            sidechains = res.heavy_atoms(include_backbone=False)
+            res.unplaced_origin_atoms = {a.atom_name: a for a in sidechains if repeated[a.coord] > 1}
+            ch_origin_sc += len(res.unplaced_origin_atoms)
+            if sidechains and len(sidechains) == len(res.unplaced_origin_atoms):
+                ch_bb_only_nongly += 1
+        total_origin_sc += ch_origin_sc
+        ch_valid_sc -= ch_origin_sc
 
         valid_bb_frac = (ch_valid_bb / ch_expected_bb) if ch_expected_bb > 0 else 0.0
         sc_denom = max(ch_total_sc, ch_expected_sc)
@@ -606,11 +514,11 @@ def parse_mmcif_text(
     *,
     source_path: str | None = None,
     strip_origin_sidechains: bool = True,
+    model_id: str | int | None = None,
 ) -> ParsedStructure:
-    """Parse mmCIF text with source-aware atom masking and _struct_conn extraction."""
+    """Parse all deposited models. A bound model can be selected explicitly."""
     loops = _extract_cif_loops(text)
-    raw_atoms: list[AtomRecord] = []
-    selected_model: str | None = None
+    model_atoms: dict[str, list[AtomRecord]] = defaultdict(list)
 
     if "_atom_site" in loops:
         cols, rows = loops["_atom_site"]
@@ -618,7 +526,7 @@ def parse_mmcif_text(
 
         def get(row: list[str], *names: str) -> str | None:
             for nm in names:
-                idx = col_idx.get(nm)
+                idx = col_idx.get(nm.lower())
                 if idx is not None and idx < len(row):
                     v = row[idx]
                     if v not in (".", "?"):
@@ -627,11 +535,6 @@ def parse_mmcif_text(
 
         for idx_row, row in enumerate(rows):
             model_num = get(row, "_atom_site.pdbx_PDB_model_num") or "1"
-            if selected_model is None:
-                selected_model = model_num
-            elif model_num != selected_model:
-                continue
-
             group_pdb = (get(row, "_atom_site.group_PDB") or "ATOM").upper()
             if group_pdb not in ("ATOM", "HETATM"):
                 continue
@@ -650,15 +553,15 @@ def parse_mmcif_text(
             if label_seq is None:
                 label_seq = auth_seq
             ins_code = _clean_str(get(row, "_atom_site.pdbx_PDB_ins_code"))
-            x = _parse_float(get(row, "_atom_site.Cartn_x"))
-            y = _parse_float(get(row, "_atom_site.Cartn_y"))
-            z = _parse_float(get(row, "_atom_site.Cartn_z"))
+            x = gemmi.cif.as_number(get(row, "_atom_site.Cartn_x") or "?")
+            y = gemmi.cif.as_number(get(row, "_atom_site.Cartn_y") or "?")
+            z = gemmi.cif.as_number(get(row, "_atom_site.Cartn_z") or "?")
             occ = _parse_float(get(row, "_atom_site.occupancy"), default=1.0)
             bfac = _parse_float(get(row, "_atom_site.B_iso_or_equiv"), default=0.0)
             serial = _parse_int(get(row, "_atom_site.id"), default=idx_row + 1) or (idx_row + 1)
             el = _infer_element(atom_name, get(row, "_atom_site.type_symbol") or "")
 
-            raw_atoms.append(
+            model_atoms[model_num].append(
                 AtomRecord(
                     serial=serial,
                     atom_name=atom_name,
@@ -678,6 +581,8 @@ def parse_mmcif_text(
                     alt_id=alt_id,
                     label_entity_id=_clean_str(get(row, "_atom_site.label_entity_id")),
                     has_explicit_label_seq=has_explicit_label_seq,
+                    auth_atom_id=_clean_str(get(row, "_atom_site.auth_atom_id")),
+                    auth_comp_id=_clean_str(get(row, "_atom_site.auth_comp_id")).upper(),
                 )
             )
 
@@ -761,15 +666,15 @@ def parse_mmcif_text(
 
         def cget(row: list[str], *names: str) -> str | None:
             for nm in names:
-                idx = col_idx.get(nm)
+                idx = col_idx.get(nm.lower())
                 if idx is not None and idx < len(row):
                     v = row[idx]
                     if v not in (".", "?"):
                         return v
             return None
 
-        has_p1_ins = "_struct_conn.pdbx_ptnr1_PDB_ins_code" in col_idx
-        has_p2_ins = "_struct_conn.pdbx_ptnr2_PDB_ins_code" in col_idx
+        has_p1_ins = "_struct_conn.pdbx_ptnr1_pdb_ins_code" in col_idx
+        has_p2_ins = "_struct_conn.pdbx_ptnr2_pdb_ins_code" in col_idx
         for row in rows:
             conns.append(
                 StructConnRecord(
@@ -788,205 +693,99 @@ def parse_mmcif_text(
                     ptnr2_comp_id=_clean_str(cget(row, "_struct_conn.ptnr2_label_comp_id", "_struct_conn.ptnr2_auth_comp_id")).upper(),
                     ptnr2_atom_id=_clean_str(cget(row, "_struct_conn.ptnr2_label_atom_id", "_struct_conn.ptnr2_auth_atom_id")),
                     details=_clean_str(cget(row, "_struct_conn.details")),
+                    partner_names=tuple(tuple(_clean_str(cget(row, f"_struct_conn.ptnr{side}_{field}")).upper()
+                                              for field in ("label_atom_id", "auth_atom_id", "label_comp_id", "auth_comp_id"))
+                                        for side in (1, 2)),
                     ptnr1_pdb_ins_code=_clean_str(cget(row, "_struct_conn.pdbx_ptnr1_PDB_ins_code")),
                     ptnr2_pdb_ins_code=_clean_str(cget(row, "_struct_conn.pdbx_ptnr2_PDB_ins_code")),
                     ptnr1_has_pdb_ins_code=has_p1_ins,
                     ptnr2_has_pdb_ins_code=has_p2_ins,
+                    ptnr1_alt_id=_clean_str(cget(row, "_struct_conn.pdbx_ptnr1_label_alt_id")),
+                    ptnr2_alt_id=_clean_str(cget(row, "_struct_conn.pdbx_ptnr2_label_alt_id")),
+                    ptnr1_symmetry=row[col_idx["_struct_conn.ptnr1_symmetry"]] if "_struct_conn.ptnr1_symmetry" in col_idx else None,
+                    ptnr2_symmetry=row[col_idx["_struct_conn.ptnr2_symmetry"]] if "_struct_conn.ptnr2_symmetry" in col_idx else None,
                 )
             )
 
-    chains, occ0_bb, orig_sc = _finalize_chains(
-        raw_atoms,
-        strip_origin_sidechains=strip_origin_sidechains,
-        construct_by_label_asym=construct_by_label_asym,
-        construct_by_entity=construct_by_entity,
-        entity_by_label_asym=entity_by_label_asym,
-    )
-    return ParsedStructure(
-        format="mmcif",
-        chains=chains,
-        struct_conns=conns,
-        source_path=source_path,
-        model_id=selected_model or "1",
-        occupancy_zero_backbone_atoms_preserved=occ0_bb,
-        origin_unplaced_sidechain_atoms_stripped=orig_sc,
-    )
+    context = any(k in loops for k in ("_space_group", "_symmetry", "_space_group_symop", "_cell"))
+    def build(number, atoms):
+        chains, occ0, _ = _finalize_chains(atoms, construct_by_label_asym=construct_by_label_asym,
+            construct_by_entity=construct_by_entity, entity_by_label_asym=entity_by_label_asym)
+        return ParsedStructure("mmcif", chains, conns, source_path, number, occ0,
+                               crystal_context=context, raw_atoms=tuple(atoms), deposited_connections=frozenset(conns))
+    models = {number: build(number, atoms) for number, atoms in model_atoms.items()}
+    cols, rows = loops.get("_pdbx_nmr_representative", ([], []))
+    declared = {row[cols.index("_pdbx_nmr_representative.conformer_id")] for row in rows
+                if "_pdbx_nmr_representative.conformer_id" in cols}
+    if model_id is None and len(declared) == 1:
+        number = next(iter(declared))
+        if number in models:
+            return replace(models[number], models=models, representative_model_id=number)
+    return _model_view(models, model_id, build)
+
+
+def _model_view(models, model_id, build):
+    if model_id is not None:
+        number = str(model_id)
+        return models[number] if number in models else build(number, [])
+    if len(models) == 1:
+        return next(iter(models.values()))
+    if not models:
+        return build("1", [])
+    # Only unanimously deposited coordinates can stand in an unselected ensemble's
+    # scalar view. Operators that assess an ensemble can address every original model.
+    sites = defaultdict(list)
+    for number, model in models.items():
+        for atom in model.raw_atoms:
+            key = (atom.auth_asym_id, atom.label_asym_id, atom.auth_seq_id, atom.label_seq_id,
+                   atom.ins_code, atom.comp_id, atom.atom_name, atom.alt_id)
+            sites[key].append((number, atom))
+    common = []
+    for entries in sites.values():
+        atom = entries[0][1]
+        coordinates = {a.coord for _, a in entries}
+        if len(coordinates) != 1 or {n for n, _ in entries} != models.keys():
+            atom = replace(atom, x=math.nan, y=math.nan, z=math.nan)
+        common.append(atom)
+    return replace(build("ensemble", common), models=models)
 
 
 def parse_pdb_text(
-    text: str,
-    *,
-    source_path: str | None = None,
-    strip_origin_sidechains: bool = True,
+    text: str, *, source_path: str | None = None, strip_origin_sidechains: bool = True,
+    model_id: str | int | None = None,
 ) -> ParsedStructure:
-    """Parse fixed-column PDB text with source-aware masking and LINK/CONECT records."""
-    raw_atoms: list[AtomRecord] = []
-    atom_by_serial: dict[int, AtomRecord] = {}
-    conns: list[StructConnRecord] = []
-    in_first_model = True
-    seen_model = False
-    label_seq_counter: dict[str, int] = {}
-    seen_res_in_chain: dict[tuple[str, int, str], int] = {}
-
-    for line in text.splitlines():
-        rec = line[:6].strip().upper()
-        if rec == "MODEL":
-            if seen_model:
-                in_first_model = False
-                break
-            seen_model = True
-            continue
-        if rec == "ENDMDL" and seen_model:
-            break
-        if not in_first_model:
-            continue
-        if rec in ("ATOM", "HETATM") and len(line) >= 54:
-            serial = _parse_int(line[6:11].strip(), default=len(raw_atoms) + 1) or (len(raw_atoms) + 1)
-            atom_name = line[12:16].strip()
-            alt_id = line[16:17].strip()
-            comp_id = line[17:20].strip().upper()
-            chain_id = line[21:22].strip() or "A"
-            auth_seq = _parse_int(line[22:26].strip(), default=0) or 0
-            ins_code = line[26:27].strip()
-            x = _parse_float(line[30:38].strip())
-            y = _parse_float(line[38:46].strip())
-            z = _parse_float(line[46:54].strip())
-            occ = _parse_float(line[54:60].strip(), default=1.0) if len(line) >= 60 else 1.0
-            bfac = _parse_float(line[60:66].strip(), default=0.0) if len(line) >= 66 else 0.0
-            el_raw = line[76:78].strip() if len(line) >= 78 else ""
-            el = _infer_element(atom_name, el_raw)
-            rkey = (chain_id, auth_seq, ins_code)
-            if rkey not in seen_res_in_chain:
-                label_seq_counter[chain_id] = label_seq_counter.get(chain_id, 0) + 1
-                seen_res_in_chain[rkey] = label_seq_counter[chain_id]
-            label_seq = seen_res_in_chain[rkey]
-            atom = AtomRecord(
-                serial=serial,
-                atom_name=atom_name,
-                element=el,
-                comp_id=comp_id,
-                auth_asym_id=chain_id,
-                label_asym_id=chain_id,
-                auth_seq_id=auth_seq,
-                label_seq_id=label_seq,
-                ins_code=ins_code,
-                x=x,
-                y=y,
-                z=z,
-                occupancy=occ,
-                bfactor=bfac,
-                group_pdb=rec,
-                alt_id=alt_id,
-            )
-            raw_atoms.append(atom)
-            atom_by_serial[serial] = atom
-        elif rec == "LINK" and len(line) >= 56:
-            a1_name = line[12:16].strip()
-            a1_comp = line[17:20].strip().upper()
-            a1_ch = line[21:22].strip() or "A"
-            a1_seq = _parse_int(line[22:26].strip())
-            a1_ins = line[26:27].strip() if len(line) >= 27 else ""
-            a2_name = line[42:46].strip()
-            a2_comp = line[47:50].strip().upper()
-            a2_ch = line[51:52].strip() or "A"
-            a2_seq = _parse_int(line[52:56].strip())
-            a2_ins = line[56:57].strip() if len(line) >= 57 else ""
-            conns.append(
-                StructConnRecord(
-                    conn_id=f"link_{len(conns)+1}",
-                    conn_type_id="covale",
-                    ptnr1_auth_asym_id=a1_ch,
-                    ptnr1_label_asym_id="",
-                    ptnr1_auth_seq_id=a1_seq,
-                    ptnr1_label_seq_id=None,
-                    ptnr1_comp_id=a1_comp,
-                    ptnr1_atom_id=a1_name,
-                    ptnr2_auth_asym_id=a2_ch,
-                    ptnr2_label_asym_id="",
-                    ptnr2_auth_seq_id=a2_seq,
-                    ptnr2_label_seq_id=None,
-                    ptnr2_comp_id=a2_comp,
-                    ptnr2_atom_id=a2_name,
-                    details="PDB_LINK",
-                    ptnr1_pdb_ins_code=a1_ins,
-                    ptnr2_pdb_ins_code=a2_ins,
-                    ptnr1_has_pdb_ins_code=True,
-                    ptnr2_has_pdb_ins_code=True,
-                )
-            )
-        elif rec == "SSBOND" and len(line) >= 35:
-            a1_ch = line[15:16].strip() or "A"
-            a1_seq = _parse_int(line[17:21].strip())
-            a1_ins = line[21:22].strip() if len(line) >= 22 else ""
-            a2_ch = line[29:30].strip() or "A"
-            a2_seq = _parse_int(line[31:35].strip())
-            a2_ins = line[35:36].strip() if len(line) >= 36 else ""
-            conns.append(
-                StructConnRecord(
-                    conn_id=f"ssbond_{len(conns)+1}",
-                    conn_type_id="disulf",
-                    ptnr1_auth_asym_id=a1_ch,
-                    ptnr1_label_asym_id="",
-                    ptnr1_auth_seq_id=a1_seq,
-                    ptnr1_label_seq_id=None,
-                    ptnr1_comp_id="CYS",
-                    ptnr1_atom_id="SG",
-                    ptnr2_auth_asym_id=a2_ch,
-                    ptnr2_label_asym_id="",
-                    ptnr2_auth_seq_id=a2_seq,
-                    ptnr2_label_seq_id=None,
-                    ptnr2_comp_id="CYS",
-                    ptnr2_atom_id="SG",
-                    details="PDB_SSBOND",
-                    ptnr1_pdb_ins_code=a1_ins,
-                    ptnr2_pdb_ins_code=a2_ins,
-                    ptnr1_has_pdb_ins_code=True,
-                    ptnr2_has_pdb_ins_code=True,
-                )
-            )
-        elif rec == "CONECT" and len(line) >= 16:
-            s1 = _parse_int(line[6:11].strip())
-            a1 = atom_by_serial.get(s1) if s1 is not None else None
-            if a1 is not None:
-                for pos in (11, 16, 21, 26):
-                    if pos + 5 <= len(line):
-                        s2 = _parse_int(line[pos:pos + 5].strip())
-                        a2 = atom_by_serial.get(s2) if s2 is not None else None
-                        if a2 is not None and s1 < s2:
-                            conns.append(
-                                StructConnRecord(
-                                    conn_id=f"conect_{s1}_{s2}",
-                                    conn_type_id="covale",
-                                    ptnr1_auth_asym_id=a1.auth_asym_id,
-                                    ptnr1_label_asym_id=a1.label_asym_id,
-                                    ptnr1_auth_seq_id=a1.auth_seq_id,
-                                    ptnr1_label_seq_id=a1.label_seq_id,
-                                    ptnr1_comp_id=a1.comp_id,
-                                    ptnr1_atom_id=a1.atom_name,
-                                    ptnr2_auth_asym_id=a2.auth_asym_id,
-                                    ptnr2_label_asym_id=a2.label_asym_id,
-                                    ptnr2_auth_seq_id=a2.auth_seq_id,
-                                    ptnr2_label_seq_id=a2.label_seq_id,
-                                    ptnr2_comp_id=a2.comp_id,
-                                    ptnr2_atom_id=a2.atom_name,
-                                    details="PDB_CONECT",
-                                    ptnr1_pdb_ins_code=a1.ins_code,
-                                    ptnr2_pdb_ins_code=a2.ins_code,
-                                    ptnr1_has_pdb_ins_code=True,
-                                    ptnr2_has_pdb_ins_code=True,
-                                )
-                            )
-
-    chains, occ0_bb, orig_sc = _finalize_chains(raw_atoms, strip_origin_sidechains=strip_origin_sidechains)
-    return ParsedStructure(
-        format="pdb",
-        chains=chains,
-        struct_conns=conns,
-        source_path=source_path,
-        model_id="1",
-        occupancy_zero_backbone_atoms_preserved=occ0_bb,
-        origin_unplaced_sidechain_atoms_stripped=orig_sc,
-    )
+    """Use Gemmi for PDB LINK, SSBOND, coordinates and MODEL labels."""
+    structure = gemmi.read_pdb_string(text)
+    # Gemmi exposes PDB CONECT separately from named LINK/SSBOND records. Only
+    # promote serial pairs whose deposited atom addresses resolve unambiguously.
+    if structure.conect_map:
+        addresses = defaultdict(set)
+        for model in structure:
+            for chain in model:
+                for residue in chain:
+                    for atom in residue:
+                        addresses[atom.serial].add((chain.name, residue.seqid.num, residue.seqid.icode,
+                                                    residue.name, atom.name, atom.altloc))
+        pairs = {tuple(sorted((first, second))) for first, bonds in structure.conect_map.items()
+                 for second in bonds if first != second}
+        for first, second in sorted(pairs):
+            if len(addresses[first]) != 1 or len(addresses[second]) != 1:
+                continue
+            connection = gemmi.Connection()
+            connection.name, connection.type, connection.asu = f"conect_{first}_{second}", gemmi.ConnectionType.Covale, gemmi.Asu.Same
+            for side, serial in enumerate((first, second), 1):
+                chain, seq, ins, name, atom, alt = next(iter(addresses[serial]))
+                address = gemmi.AtomAddress(chain, gemmi.SeqId(seq, ins), name, atom, alt)
+                setattr(connection, f"partner{side}", address)
+            structure.connections.append(connection)
+    groups = gemmi.MmcifOutputGroups(True)
+    groups.cell = groups.symmetry = structure.cell.is_crystal()
+    normalized = structure.make_mmcif_document(groups).as_string()
+    parsed = parse_mmcif_text(normalized, source_path=source_path, model_id=model_id)
+    parsed.format = "pdb"
+    for model in parsed.models.values():
+        model.format = "pdb"
+    return parsed
 
 
 def parse_structure_text(
@@ -995,6 +794,7 @@ def parse_structure_text(
     fmt: str | None = None,
     source_path: str | None = None,
     strip_origin_sidechains: bool = True,
+    model_id: str | int | None = None,
 ) -> ParsedStructure:
     """Parse mmCIF or PDB text automatically."""
     chosen = (fmt or "").lower().strip()
@@ -1008,8 +808,8 @@ def parse_structure_text(
         else:
             chosen = "pdb"
     if chosen in ("cif", "mmcif"):
-        return parse_mmcif_text(text, source_path=source_path, strip_origin_sidechains=strip_origin_sidechains)
-    return parse_pdb_text(text, source_path=source_path, strip_origin_sidechains=strip_origin_sidechains)
+        return parse_mmcif_text(text, source_path=source_path, strip_origin_sidechains=strip_origin_sidechains, model_id=model_id)
+    return parse_pdb_text(text, source_path=source_path, strip_origin_sidechains=strip_origin_sidechains, model_id=model_id)
 
 
 def parse_structure_file(
@@ -1017,8 +817,9 @@ def parse_structure_file(
     *,
     fmt: str | None = None,
     strip_origin_sidechains: bool = True,
+    model_id: str | int | None = None,
 ) -> ParsedStructure:
     """Parse mmCIF or PDB file from disk."""
     p = Path(path)
     text = p.read_text(encoding="utf-8", errors="replace")
-    return parse_structure_text(text, fmt=fmt, source_path=str(p), strip_origin_sidechains=strip_origin_sidechains)
+    return parse_structure_text(text, fmt=fmt, source_path=str(p), strip_origin_sidechains=strip_origin_sidechains, model_id=model_id)

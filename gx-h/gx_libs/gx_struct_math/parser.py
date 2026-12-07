@@ -131,10 +131,15 @@ class ResidueRecord:
             return "L"
         return None
 
-    def heavy_atoms(self, *, include_backbone: bool = True, include_sidechain: bool = True) -> list[AtomRecord]:
+    def heavy_atoms(self, *, include_backbone: bool = True, include_sidechain: bool = True,
+                    altloc: str = "") -> list[AtomRecord]:
         out: list[AtomRecord] = []
-        for atom in self.atoms.values():
-            if atom.is_hydrogen:
+        atoms = self.atoms.values()
+        if altloc:
+            names = dict.fromkeys(name for name, _ in self.sites)
+            atoms = (self.applicable_site(name, altloc) for name in names)
+        for atom in atoms:
+            if atom is None or not atom.located or atom.is_hydrogen:
                 continue
             if atom.is_backbone and not include_backbone:
                 continue

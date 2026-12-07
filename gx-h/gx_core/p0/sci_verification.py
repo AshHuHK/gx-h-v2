@@ -2176,3 +2176,10 @@ def verify_staged_job_outputs(
         "consumption_eligibility": eligibility_rows,
         "overall_scientific_verdict": overall_verdict,
     }
+
+
+def evaluated_coordinate_row(receipt, sha, output_name=None):
+    """Resolve the sealed coordinate measurement on this job's actual output."""
+    rows = [row for row in (receipt.get("layer3_coordinate_recomputation") or {}).get("structures", ())
+            if row.get("sha256") == sha and (output_name is None or row.get("output_name") == output_name)]
+    return rows[0] if len(rows) == 1 else {}

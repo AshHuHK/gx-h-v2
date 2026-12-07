@@ -731,6 +731,7 @@ def _audit_job_structure_hotspots(
     *,
     candidate_struct_sha: str | None = None,
     candidate_struct_path: str | None = None,
+    read_job_receipt=None,
     contact_cutoff: float = 4.0,
     clash_cutoff: float = 2.0,
     min_hotspot_hits: int | None = None,
@@ -824,7 +825,9 @@ def _audit_job_structure_hotspots(
     try:
         raw_text = assets.read_bytes(chosen[0], expected_sha256=chosen[1]).decode("utf-8", errors="replace")
         parsed = _sm.parse_structure_text(raw_text, source_path=str(chosen[2]), strip_origin_sidechains=True)
-        from .sci_verification import _extract_target_intent, _infer_ligand_and_receptor_chains
+        from .sci_verification import _extract_target_intent, _infer_ligand_and_receptor_chains, evaluated_coordinate_row
+        receipt = read_job_receipt(job_id) if read_job_receipt else None
+        settled = evaluated_coordinate_row(receipt or {}, chosen[1])
         bound = _extract_target_intent(spec)
         structure = spec.get("structure") or {}
         ts_struct_sha = structure.get("sha256")
@@ -848,6 +851,7 @@ def _audit_job_structure_hotspots(
             clash_cutoff_angstrom=clash_cutoff,
             hotspot_contact_cutoff_angstrom=contact_cutoff,
             min_hotspot_hits=min_hotspot_hits,
+            closure=settled.get("closure"),
             target_spec=spec,
             reference_structure=bound_target_struct,
         )
@@ -1107,6 +1111,12 @@ def build_evidence_table(
             frozen["min_hotspot_hits"] = frozen_criteria_override["min_hotspot_contacts"]
 
     sci_receipts = _load_sci_receipts_by_job(conn, run_id, through_event=through_event)
+
+    @lru_cache(maxsize=None)
+    def read_job_receipt(job_id):
+        ref = sci_receipts.get(job_id, {}).get("receipt_artifact_ref")
+        return _load_published_json(conn, assets, run_id, ref) if ref else None
+
     from . import macrocycle_assessment
     closure_claims = (macrocycle_assessment.projections(evidence_query, job_ids=sci_receipts)
                       if explicit_observations is None else [])
@@ -1643,6 +1653,7 @@ def build_evidence_table(
                     job_id,
                     candidate_struct_sha=conf_sha,
                     candidate_struct_path=conf_path,
+                    read_job_receipt=read_job_receipt,
                     contact_cutoff=float(eval_criteria.get("contact_cutoff_angstrom") or 4.0),
                     clash_cutoff=float(eval_criteria.get("min_clash_angstrom") or 2.0),
                     min_hotspot_hits=int(min_hs_for_audit) if min_hs_for_audit is not None else None,

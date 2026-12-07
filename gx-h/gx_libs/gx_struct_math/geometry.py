@@ -530,10 +530,11 @@ def check_specified_closure(
 
     def endpoint(residue: ResidueRecord, atom: str, side: int) -> dict[str, Any]:
         record = {"auth_seq_id": residue.auth_seq_id, "comp_id": residue.comp_id, "atom": atom}
-        if resolved_measurement:
+        alternate_ids = sorted({pair[side] for pair in selections if pair[side]})
+        if resolved_measurement or alternate_ids:
             record.update(auth_asym_id=residue.auth_asym_id, label_asym_id=residue.label_asym_id,
                           label_seq_id=residue.label_seq_id, ins_code=residue.ins_code, index=residue.index,
-                          connection_altlocs=sorted({pair[side] for pair in selections if pair[side]}))
+                          connection_altlocs=alternate_ids)
         return record
 
     endpoints = {"endpoint_a": endpoint(res_a, atom_a_name, 0), "endpoint_b": endpoint(res_b, atom_b_name, 1)}
@@ -623,35 +624,42 @@ def check_clashes_and_hotspots(
     # Known non-sequential neighbours come from this model's bond records or
     # the evaluated polymer closure (including a method's geometry-only ring).
     bonded = set()
+    closure_ends = []
+    selected_altlocs = {}
+    for key in ("endpoint_a", "endpoint_b"):
+        end = (closure or {}).get(key) or {}
+        index = end.get("index")
+        if index is None and "auth_seq_id" in end:
+            matches = [r.index for r in lig.residues if r.auth_seq_id == end["auth_seq_id"]]
+            index = matches[0] if len(matches) == 1 else None
+        if index is not None:
+            closure_ends.append(index)
+            alts = end.get("connection_altlocs") or []
+            if len(alts) == 1:
+                selected_altlocs[index] = alts[0]
     for conn in struct.struct_conns:
         if conn.covalent and struct.same_instance(conn):
             first, second = (conn.resolve_partner(side, (lig,)) for side in (1, 2))
-            if first and second:
+            if first and second and all(
+                not alt or selected_altlocs.get(res.index, alt) == alt
+                for (res, _), alt in ((first, conn.ptnr1_alt_id), (second, conn.ptnr2_alt_id))
+            ):
                 bonded.add(frozenset((first[0].index, second[0].index)))
-    if closure and closure.get("verdict") == "PASS":
-        pair = set()
-        for key in ("endpoint_a", "endpoint_b"):
-            end = closure.get(key) or {}
-            if "index" in end:
-                pair.add(end["index"])
-            else:
-                matches = [r.index for r in lig.residues if r.auth_seq_id == end.get("auth_seq_id")]
-                if len(matches) == 1:
-                    pair.add(matches[0])
-        if len(pair) == 2:
-            bonded.add(frozenset(pair))
+    if closure and closure.get("verdict") == "PASS" and len(set(closure_ends)) == 2:
+        bonded.add(frozenset(closure_ends))
+    ligand_atoms = {r.index: r.heavy_atoms(altloc=selected_altlocs.get(r.index, "")) for r in lig.residues}
     n_lig = lig.length
     intra_all_atom: list[dict[str, Any]] = []
     intra_backbone_only: list[dict[str, Any]] = []
 
     for i in range(n_lig):
         ri = lig.residues[i]
-        hi_atoms = ri.heavy_atoms(include_backbone=True, include_sidechain=True)
+        hi_atoms = ligand_atoms[ri.index]
         for j in range(i + 2, n_lig):
             if frozenset((i, j)) in bonded:
                 continue
             rj = lig.residues[j]
-            hj_atoms = rj.heavy_atoms(include_backbone=True, include_sidechain=True)
+            hj_atoms = ligand_atoms[rj.index]
             for a in hi_atoms:
                 for b in hj_atoms:
                     d = _dist(a.coord, b.coord)
@@ -700,7 +708,7 @@ def check_clashes_and_hotspots(
 
     if involved_receptor_chains:
         lig_all_heavy: list[tuple[ResidueRecord, AtomRecord]] = [
-            (r, a) for r in lig.residues for a in r.heavy_atoms(include_backbone=True, include_sidechain=True)
+            (r, a) for r in lig.residues for a in ligand_atoms[r.index]
         ]
         for rec_ch in involved_receptor_chains:
             for rr in rec_ch.residues:
@@ -733,7 +741,7 @@ def check_clashes_and_hotspots(
     counted_physical_keys: set[tuple[str, int]] = set()
 
     if resolved_items:
-        lig_heavy = [a for r in lig.residues for a in r.heavy_atoms(include_backbone=True, include_sidechain=True)]
+        lig_heavy = [a for atoms in ligand_atoms.values() for a in atoms]
 
         for item in resolved_items:
             hs_chain = item.get("declared_chain")

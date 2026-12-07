@@ -144,12 +144,11 @@ def _settled_coordinate_selection(assets, completion, output):
         doc = json.loads(assets.read_bytes(receipt["artifact_ref"], expected_sha256=receipt["sha256"]))
     except (GxError, OSError, ValueError):
         return None
-    for row in (doc.get("layer3_coordinate_recomputation") or {}).get("structures", ()):
-        if (row.get("output_name"), row.get("sha256")) == (output["output_name"], output["sha256"]):
-            chains = {row.get("receptor_chain"), row.get("ligand_chain"), *row.get("evaluated_target_chains", {})}
-            return {"model_id": (row.get("model_selection") or {}).get("model"),
-                    "chains": tuple(sorted(ch for ch in chains if ch))}
-    return {}
+    from .sci_verification import evaluated_coordinate_row
+    row = evaluated_coordinate_row(doc, output["sha256"], output["output_name"])
+    chains = {row.get("receptor_chain"), row.get("ligand_chain"), *row.get("evaluated_target_chains", {})}
+    return {"model_id": (row.get("model_selection") or {}).get("model"),
+            "chains": tuple(sorted(ch for ch in chains if ch))} if row else {}
 
 
 def _trace_coordinate_subjects(conn, assets, ref, chemistry, *, visited=frozenset(), producer=None):

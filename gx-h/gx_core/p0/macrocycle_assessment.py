@@ -76,6 +76,13 @@ def _projections(query, job_ids, pending):
             if instance is None and observation.get("measured_coordinate", True):
                 missing.add("structure_publication_unresolved")
             deps = sorted({r for r in (ref, instance, *observation["dependency_refs"]) if r})
+            if "bound_evaluations" in observation:
+                subjects = [dict(s, cohort_ref=s.get("cohort_ref") or outputs.get((s["cohort_output"], s["cohort_sha256"])))
+                            for s in observation["bound_evaluations"]]
+                observation = dict(observation, bound_evaluations=subjects)
+                deps = sorted(set(deps) | {s["cohort_ref"] for s in subjects if s["cohort_ref"]})
+                if any(not s["cohort_ref"] for s in subjects):
+                    missing.add("cohort_publication_unresolved")
             for dep in deps:
                 if dep not in states:
                     states[dep] = query.source(dep)
@@ -197,36 +204,40 @@ def attach_brief(conn, packet, prior_context=None):
 def apply_to_ledger(claims, records, rows):
     """Only the cohort's evaluated coordinate can affect that evaluation's frozen verdict."""
     from collections import defaultdict
-    bound = defaultdict(list)
+    legacy = defaultdict(list)
+    cohort_rows = {}
     needed = {}
     for rec in records:
         if not rec.get("role_assessment") and not rec.get("adjudication_exclusion"):
             key = tuple(rec.get(k) or None for k in ("job_id", "criteria_sha256", "target_spec_sha256",
                                                      "conformer_structure_sha256"))
-            bound[key].append(rec)
+            legacy[key].append(rec)
+            cohort_rows[rec["source_artifact_ref"], rec.get("cohort_pointer")] = rec
             if rec.get("closure_rule") and rec.get("eval_role") == "candidate_eval":
                 needed[id(rec)] = rec
     for claim in claims:
-        key = tuple(claim[k] or None for k in ("job_id", "criteria_sha256", "target_spec_sha256",
-                                               "conformer_structure_sha256"))
-        records_in_scope = bound.get(key, ())
-        bindings = claim.get("bound_candidates")
-        if bindings is None:
-            # Old receipts attest their original spelling. Rotations require a sealed chain/endpoint proof.
-            matches = [rec for rec in records_in_scope if coordinate_binding({"sequence": rec["candidate"]}, claim) is not None]
+        if "bound_evaluations" in claim:
+            matches = [cohort_rows[key] for subject in claim["bound_evaluations"]
+                       if (key := (subject["cohort_ref"], subject["cohort_pointer"])) in cohort_rows]
         else:
-            matches = [rec for rec in records_in_scope if any(b["candidate"] == rec["candidate"] and
-                       (not b["evaluation_id"] or b["evaluation_id"] == rec["evaluation_id"]) for b in bindings)]
+            # Pre-binding receipts attest an original job, coordinate and evaluated spelling.
+            key = tuple(claim[k] or None for k in ("job_id", "criteria_sha256", "target_spec_sha256",
+                                                   "conformer_structure_sha256"))
+            records_in_scope = legacy.get(key, ())
+            bindings = claim.get("bound_candidates")
+            if bindings is None:
+                matches = [rec for rec in records_in_scope if coordinate_binding({"sequence": rec["candidate"]}, claim) is not None]
+            else:
+                matches = [rec for rec in records_in_scope if any(b["candidate"] == rec["candidate"] and
+                           (not b["evaluation_id"] or b["evaluation_id"] == rec["evaluation_id"]) for b in bindings)]
         for rec in matches:
             needed.pop(id(rec), None)
-            # The producer bound the actual coordinate, chain and closing endpoints to
-            # this evaluation. Other admitted measurements may cite either spelling.
-            if claim.get("measured_coordinate", True) and claim["candidate"] != rec["candidate"]:
-                rec.setdefault("coordinate_aliases", []).append(claim["candidate"])
             rec["metrics"].append(dict(required_claim=True, **{k: claim[k] for k in (
                 "metric_id", "status", "value", "threshold", "assessment_revision", "conformer_structure_sha256")}))
         participant = any(r.get("eval_role") == "candidate_eval" for r in matches)
         display = f"{claim['value']:g} {claim['unit']}" if claim["value"] is not None else "UNASSESSED"
+        if reasons := claim.get("topology_refutations"):
+            display += " (" + ", ".join(reasons) + ")"
         rows.append(dict(claim, raw_display=display, canonical_entity_key=next((r["canonical_entity_key"] for r in matches), None),
                          dimension="frozen_closure_geometry", eval_role="candidate_eval" if participant else "observation",
                          affects_promotion=participant, reference_pose_ref=claim.get("structure_ref"),

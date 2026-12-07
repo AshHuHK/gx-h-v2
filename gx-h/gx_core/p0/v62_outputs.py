@@ -48,9 +48,6 @@ def _binding(admission, output):
     raise SchemaInvalid("Published output does not match the name and kind of an admitted OutputDecl")
 
 
-SPECIALIZED_CLAIMS = ("frozen_closure_geometry", "inter_model_consensus")
-
-
 def declared_claim_jobs(conn, run_id, job_ids=None):
     """Find jobs with required output slots, including terminal attempts without any outputs."""
     if not conn.execute("SELECT 1 FROM sqlite_master WHERE name='p0_execution_manifests'").fetchone():
@@ -65,60 +62,212 @@ def declared_claim_jobs(conn, run_id, job_ids=None):
     return [r[0] for r in conn.execute(sql, args)]
 
 
-MOLECULAR_SCOPE = frozenset({"candidate", "evaluation_id", "canonical_entity_key", "conformer_structure_sha256"})
+COHORT_KINDS = frozenset({"gx_candidate_cohort", "candidate_cohort"})
+SUBJECT_FIELDS = frozenset({"candidate", "evaluation_id", "canonical_entity_key", "conformer_structure_sha256"})
 
 
-def _output_subjects(outputs, read, scientific_receipt):
-    """Resolve generated subjects from the job's actual published cohort and its coordinate receipt."""
-    from .sci_verification import _candidate_declared_shas
+def _claim_reader(contract, name, rule, molecular):
+    """The registered output endpoint takes precedence over an adapter's implicit measurement."""
+    if not molecular or rule.get("output_name") or rule.get("output") or rule.get("pointer"):
+        return "output"
+    from adapters.scientific.method_contracts import CLOSURE, CLOSURE_OBSERVATION
+    if name == "frozen_closure_geometry" and rule.get("metric_id") == "frozen_closure_bond_angstrom":
+        return CLOSURE_OBSERVATION
+    if contract.get("version") == CLOSURE and rule.get("metric_id") == "independent_evaluator_families":
+        return "gx.independent_evaluator_families/1"
+    return "output"
+
+
+def _cohort_subjects(cohort, output, chemistry, *, structures=None):
+    """Address the immutable cohort row. Display spellings are not object identifiers."""
     from adapters.scientific.method_contracts import entity_key
-    observed = (scientific_receipt or {}).get("frozen_closure_observations", ())
-    cohorts = [(item, media, load) for item, media, load in outputs
-               if item["kind"] in {"gx_candidate_cohort", "candidate_cohort"}]
-    if not cohorts:
-        return None
+    from .sci_verification import _candidate_declared_shas
+    if not isinstance(cohort, dict) or not isinstance(cohort.get("candidates"), list):
+        return []
     subjects = []
-    for output, media, load in cohorts:
+    for index, candidate in enumerate(cohort["candidates"]):
+        if not isinstance(candidate, dict):
+            continue
+        name = candidate.get("sequence") or candidate.get("candidate_id")
+        if not isinstance(name, str) or not name:
+            continue
+        lineage = candidate.get("evaluation_lineage")
+        lineage = lineage if isinstance(lineage, dict) else {}
+        declared = candidate.get("canonical_entity_key") or lineage.get("canonical_entity_key")
+        sha, _ = _candidate_declared_shas(candidate)
+        coordinate = candidate.get("structure")
+        if structures is not None and (not isinstance(coordinate, dict) or
+                (coordinate.get("artifact_ref") or coordinate.get("path"), sha) not in structures):
+            continue
+        subjects.append(dict(candidate=name, canonical_entity_key=entity_key(candidate, chemistry, name, declared),
+            **{k: candidate[k] for k in ("member", "binder_chain", "chain_mapping", "chemical_identity") if k in candidate},
+            evaluation_id=candidate.get("evaluation_id") or lineage.get("evaluation_id"),
+            criteria_sha256=(lineage.get("evaluation_criteria_sha256") or candidate.get("criteria_sha256")
+                             or cohort.get("evaluation_criteria_sha256")),
+            target_spec_sha256=lineage.get("target_spec_sha256") or cohort.get("target_spec_sha256"),
+            conformer_structure_sha256=sha, cohort_ref=output.get("artifact_ref"),
+            cohort_output=output["output_name"], cohort_sha256=output["sha256"], cohort_pointer=f"/candidates/{index}"))
+    return subjects
+
+
+def _scope_matches(selector, instance, chemistry):
+    from adapters.scientific.method_contracts import entity_key
+    for key, value in selector.items():
+        actual = instance.get(key)
+        if value == actual:
+            continue
+        if key != "candidate" or not isinstance(value, str) or not isinstance(actual, str):
+            return False
+        expected = entity_key({"sequence": value}, chemistry, value)
+        observed = entity_key({"sequence": actual}, chemistry, actual)
+        if expected != observed or instance.get("canonical_entity_key", observed) != observed:
+            return False
+    return True
+
+
+def _input_subjects(conn, bound, chemistry):
+    """Only a bound cohort or the sealed cohort accompanying the bound coordinate supplies subjects."""
+    from ..artifacts.tabular import parsed_content_type
+    assets = ArtifactService(conn)
+    entries = {}
+    structures = {}
+    for ref in bound.values():
+        item = assets.describe(ref)
+        if item["kind"] in COHORT_KINDS:
+            entries[ref] = item
+            continue
+        if not item.get("job_id"):
+            continue
+        media = parsed_content_type(item.get("media_type") or "").get_content_type()
+        if media not in {"chemical/x-cif", "chemical/x-mmcif", "chemical/x-pdb"} and item["kind"] not in {
+                "cif_structure", "pdb_structure", "mmcif_structure"}:
+            continue
+        producer = manifest.read_manifest(conn, item["job_id"], missing_ok=True)
+        produced = ((producer or {}).get("completion") or {}).get("outputs", ())
+        structure = next((o for o in produced if o["artifact_ref"] == ref), None)
+        if structure:
+            for cohort in produced:
+                if cohort["kind"] in COHORT_KINDS:
+                    cohort_ref = cohort["artifact_ref"]
+                    entries.setdefault(cohort_ref, cohort)
+                    pins = structures.setdefault(cohort_ref, set())
+                    pins.update(((structure["output_name"], structure["sha256"]), (ref, structure["sha256"])))
+    subjects = []
+    for ref, item in entries.items():
+        try:
+            doc = assets.read_json(ref)
+        except (GxError, OSError, ValueError):
+            continue
+        output = dict(item, output_name=item.get("output_name") or ref)
+        subjects.extend(_cohort_subjects(doc, output, chemistry, structures=structures.get(ref)))
+    return bool(entries), subjects
+
+
+def _bind_rule(contract, name, rule, *, cohort_outputs, upstream, subjects, chemistry, inputs):
+    from adapters.scientific.method_contracts import CLOSURE, CLOSURE_OBSERVATION
+    selector = rule.get("scope") or {}
+    kind = rule.get("scope_type")
+    if kind is None:
+        # Legacy untyped rules on a molecular port can address cohort rows by their schema.
+        # The same selector on an ordinary dataset remains local to that benchmark.
+        implicit_coordinates = contract.get("version") == CLOSURE and not rule.get("output_name", rule.get("output"))
+        kind = ("conformer" if (upstream or cohort_outputs or implicit_coordinates) and selector.keys() <= SUBJECT_FIELDS
+                else "port" if "port" in selector else "benchmark")
+    binding = dict(scope_type=kind, scope=selector, reader=_claim_reader(contract, name, rule, kind == "conformer"))
+    if kind == "conformer":
+        binding["chemistry"] = chemistry
+        if upstream and not (binding["reader"] == CLOSURE_OBSERVATION and cohort_outputs):
+            project = {k: contract[k] for k in ("criteria_sha256", "target_spec_sha256") if contract.get(k)}
+            subject_selector = {k: v for k, v in selector.items() if k in SUBJECT_FIELDS}
+            binding["subjects"] = [s for s in subjects if _scope_matches(subject_selector, s, chemistry)
+                                   and all(not s.get(k) or s[k] == v for k, v in project.items())]
+        else:
+            binding["cohort_outputs"] = cohort_outputs
+    binding["binding_id"] = ids.sha256_of_obj([contract.get("version"), name, rule, inputs, binding])
+    return binding
+
+
+def freeze_claim_bindings(conn, contract, bound, declarations, *, chemistry):
+    """Freeze the endpoint's owner before dispatch, including the output slots of a generator."""
+    rules = contract.get("required_claims") or {}
+    if not rules:
+        return
+    port_roles = {d["name"]: set(bound if d.get("source_roles") is None else d["source_roles"]) for d in declarations}
+    cohort_ports = {d["name"]: port_roles[d["name"]] for d in declarations if d["kind"].removeprefix("file:") in COHORT_KINDS}
+    dependencies = contract.get("claim_dependencies") or {}
+    observations = {}
+    bindings = {}
+    for name, rule in rules.items():
+        if not isinstance(rule, dict):
+            continue
+        endpoint = rule.get("output_name", rule.get("output"))
+        roles = port_roles.get(endpoint, bound)
+        metric = rule.get("metric_id", name)
+        owners = [clause for key, clause in dependencies.get(endpoint, {}).items()
+                  if key == name or metric in clause.get("metrics", ())]
+        if owners:
+            roles = {role for clause in owners for field in ("required_roles", "optional_roles")
+                     for role in clause.get(field, ())}
+        consumed = {role: bound[role] for role in roles if role in bound}
+        key = tuple(sorted(consumed.items()))
+        if key not in observations:
+            observations[key] = _input_subjects(conn, consumed, chemistry)
+        upstream, subjects = observations[key]
+        # A separately published reading can address a generated cohort when it shares
+        # the inputs that produced that cohort. Other output ports keep their own scope.
+        generated = [port for port, source_roles in cohort_ports.items()
+                     if port == endpoint or rule.get("scope_type") == "conformer"
+                     or (not owners and source_roles <= consumed.keys())]
+        bindings[name] = _bind_rule(contract, name, rule, cohort_outputs=generated, upstream=upstream,
+            subjects=subjects, chemistry=chemistry, inputs=consumed)
+    contract["claim_bindings"] = bindings
+
+
+def admission_claim_bindings(conn, admission):
+    """Replay old receipts from their sealed input instances, without editing historical admissions."""
+    contract = admission.get("science_contract") or {}
+    if "claim_bindings" in contract or not contract.get("required_claims"):
+        return admission
+    from .v62_sources import permits_evidence_io
+    if not permits_evidence_io(conn):
+        return admission
+    bound = {i["role"]: i["artifact_ref"] for i in admission["inputs"]}
+    target = bound.get(contract.get("target_role"))
+    criteria = bound.get(contract.get("criteria_role"))
+    chemistry = None
+    if criteria and target:
+        from adapters.scientific.method_contracts import closure_window
+        assets = ArtifactService(conn)
+        try:
+            spec, rule = assets.read_json(target), assets.read_json(criteria)
+            if isinstance(spec, dict) and isinstance(rule, dict) and closure_window(rule,
+                    (spec.get("design_constraints") or {}).get("chemistry")):
+                chemistry = "head_to_tail_amide"
+        except (GxError, OSError, ValueError):
+            pass
+    contract = dict(contract)
+    freeze_claim_bindings(conn, contract, bound, admission.get("output_declarations", ()), chemistry=chemistry)
+    return dict(admission, science_contract=contract)
+
+
+def _output_subjects(outputs, read, binding):
+    subjects = []
+    for output, media, load in outputs:
+        if output["output_name"] not in binding.get("cohort_outputs", ()):
+            continue
         try:
             cohort = read(output["output_name"], "json/1", media, load)
         except (GxError, OSError, ValueError):
             continue
-        if not isinstance(cohort, dict) or not isinstance(cohort.get("candidates"), list):
-            continue
-        for candidate in cohort["candidates"]:
-            if not isinstance(candidate, dict):
-                continue
-            lineage = candidate.get("evaluation_lineage")
-            lineage = lineage if isinstance(lineage, dict) else {}
-            name = candidate.get("sequence") or candidate.get("candidate_id")
-            if not isinstance(name, str) or not name:
-                continue
-            sha, _ = _candidate_declared_shas(candidate)
-            eid = candidate.get("evaluation_id") or lineage.get("evaluation_id")
-            key = candidate.get("canonical_entity_key") or lineage.get("canonical_entity_key")
-            proofs = [o for o in observed if sha == o["conformer_structure_sha256"]
-                       and any(b["candidate"] == name and (not b.get("evaluation_id") or b["evaluation_id"] == eid)
-                               for b in o.get("bound_candidates", ()))]
-            aliases = {o["candidate"] for o in proofs}
-            if aliases:
-                key = entity_key(candidate, "head_to_tail_amide", name, key)
-            sources = {output["output_name"]: output["sha256"]}
-            sources.update((o["structure_output"], o["conformer_structure_sha256"]) for o in proofs)
-            subjects.append((dict(candidate=name, evaluation_id=eid, canonical_entity_key=key or name,
-                                  conformer_structure_sha256=sha), aliases, sources))
+        subjects.extend(_cohort_subjects(cohort, output, binding.get("chemistry")))
     return subjects
-
-
-def _subject_matches(scope, subject, aliases):
-    return all(subject.get(k) == scope[k] or (k == "candidate" and scope[k] in aliases)
-               for k in scope.keys() & MOLECULAR_SCOPE)
 
 
 def assess_required_claims(admission, outputs, *, worker_state=None, scientific_receipt=None):
     """Measure registered output endpoints once, before sealing the Job's scientific settlement."""
     contract = (admission or {}).get("science_contract") or {}
     rules = {name: rule for name, rule in (contract.get("required_claims") or {}).items()
-             if isinstance(rule, dict) and (worker_state or name not in SPECIALIZED_CLAIMS)}
+             if isinstance(rule, dict)}
     if not rules:
         return []
     from decimal import Decimal
@@ -139,16 +288,21 @@ def assess_required_claims(admission, outputs, *, worker_state=None, scientific_
             documents[key] = v621_metrics._read(load(), reader, name, media)
         return documents[key]
 
-    from functools import lru_cache
-    @lru_cache(maxsize=1)
-    def subjects():
-        return _output_subjects(outputs, read, scientific_receipt)
-
+    bindings = contract.get("claim_bindings") or {}
     rows = []
     for name, rule in rules.items():
+        binding = bindings.get(name)
+        if binding is None:
+            # Pre-binding admissions retain only their declared ports. Do not invent an input owner.
+            cohort_outputs = [n for n, d in declarations.items() if d["kind"].removeprefix("file:") in COHORT_KINDS]
+            binding = _bind_rule(contract, name, rule, cohort_outputs=cohort_outputs, upstream=False,
+                subjects=(), chemistry=(scientific_receipt or {}).get("layer1_frozen_intent", {}).get("chemistry"), inputs=pins)
+        verifier_failed = bool((scientific_receipt or {}).get("evaluation_error"))
+        if binding["reader"] != "output" and not worker_state and not verifier_failed:
+            continue
         metric = rule.get("metric_id", name)
         output_name = rule.get("output_name", rule.get("output"))
-        scope = rule.get("scope") or {}
+        scope = binding["scope"]
         expected = rule.get("expected", rule.get("threshold"))
         row = dict(dimension=name, required_claim=True, metric_id=metric, scope=scope, operator=rule.get("operator", "=="),
                    threshold=expected, threshold_unit=rule.get("unit"), threshold_quantity_kind=rule.get("quantity_kind"),
@@ -156,7 +310,8 @@ def assess_required_claims(admission, outputs, *, worker_state=None, scientific_
                    target_spec_sha256=contract.get("target_spec_sha256"), capability=f"{capability['id']}@{capability['version']}",
                    eval_role="observation", job_id=admission["job_id"], dependency_refs=sorted(decision_inputs),
                    criteria_source_ref=pins.get(contract.get("criteria_role")))
-        row["adapter_version"] = contract.get("version")
+        row.update(adapter_version=contract.get("version"), claim_binding_id=binding["binding_id"],
+                   scope_type=binding["scope_type"])
         if "reason" in rule:
             row["reason"] = rule["reason"]
         if output_name:
@@ -164,8 +319,6 @@ def assess_required_claims(admission, outputs, *, worker_state=None, scientific_
         if worker_state:
             row.update(worker_state=worker_state,
                        missing_reasons=["worker_produced_no_reading"])
-            rows.append(row)
-            continue
         matches = []
         for output, media_type, read_bytes in outputs:
             actual_name = output["output_name"]
@@ -190,17 +343,20 @@ def assess_required_claims(admission, outputs, *, worker_state=None, scientific_
                     endpoint = _fact(document, pointer)
                     endpoint = endpoint if isinstance(endpoint, dict) else {"value": endpoint}
                 observed_scope = endpoint.get("scope", document.get("scope", {}) if isinstance(document, dict) else {})
-                if not isinstance(observed_scope, dict) or not scope.keys() <= observed_scope.keys():
+                if not isinstance(observed_scope, dict):
                     continue
-                # A generated endpoint can fill in a candidate instance. It cannot change
-                # a benchmark/port requirement into a project-wide molecular requirement.
-                instance = {k: observed_scope[k] for k in MOLECULAR_SCOPE & observed_scope.keys()}
-                bound_scope = {**instance, **scope} if not scope or scope.keys() & MOLECULAR_SCOPE else scope
-                different = {k for k, v in scope.items() if observed_scope[k] != v}
-                if different and (different != {"candidate"} or not any(
-                        _subject_matches(scope, obj, aliases) and _subject_matches(instance, obj, aliases)
-                        for obj, aliases, _ in subjects() or ())):
+                pinned_subjects = binding.get("subjects", ())
+                if len(pinned_subjects) == 1:
+                    # A single bound input owns this output even when the worker omits a redundant label.
+                    observable = {k: v for k, v in observed_scope.items() if k in SUBJECT_FIELDS}
+                    if not _scope_matches(observable, pinned_subjects[0], binding.get("chemistry")):
+                        continue
+                    observed_scope = {**pinned_subjects[0], **observed_scope}
+                if not scope.keys() <= observed_scope.keys() or not _scope_matches(
+                        scope, observed_scope, binding.get("chemistry")):
                     continue
+                bound_scope = scope or ({k: v for k, v in observed_scope.items() if k in SUBJECT_FIELDS}
+                                        if binding["scope_type"] == "conformer" else scope)
                 value = endpoint.get("value")
                 if isinstance(value, Decimal):
                     value = scientific_units.worker_scalar(value)
@@ -216,16 +372,17 @@ def assess_required_claims(admission, outputs, *, worker_state=None, scientific_
                 continue
         if len(matches) == 1:
             row.update(matches[0])
-        else:
+        elif not worker_state:
             row["missing_reasons"] = ["endpoint_ambiguous" if matches else "scoped_endpoint_unavailable"]
-        scoped = isinstance(row["scope"], dict) and MOLECULAR_SCOPE.intersection(row["scope"]) and not row["scope"].get("port")
-        if scoped and subjects() is not None:
-            hits = [(obj, sources) for obj, aliases, sources in subjects() if _subject_matches(row["scope"], obj, aliases)]
-            row["bound_evaluations"] = [{k: v for k, v in obj.items() if v is not None} for obj, _ in hits]
-            dependencies = {name: sha for _, sources in hits for name, sha in sources.items()}
-            row["binding_outputs"] = dependencies
-            row["dependency_refs"] = sorted(set(row["dependency_refs"]) | {item["artifact_ref"] for item, _, _ in outputs
-                if item.get("artifact_ref") and dependencies.get(item["output_name"]) == item["sha256"]})
+        if binding["scope_type"] == "conformer":
+            subjects = binding.get("subjects")
+            if subjects is None:
+                subjects = _output_subjects(outputs, read, binding)
+            selector = {k: v for k, v in row["scope"].items() if k in SUBJECT_FIELDS}
+            hits = [s for s in subjects if _scope_matches(selector, s, binding.get("chemistry"))]
+            row["bound_evaluations"] = hits
+            row["binding_outputs"] = {s["cohort_output"]: s["cohort_sha256"] for s in hits if not s["cohort_ref"]}
+            row["dependency_refs"] = sorted(set(row["dependency_refs"]) | {s["cohort_ref"] for s in hits if s["cohort_ref"]})
             if len(hits) != 1:
                 row.update(measured_state=row["status"], status="UNASSESSED", note="candidate_scope_unresolved",
                            missing_reasons=[*row.get("missing_reasons", ()), "candidate_scope_unresolved"])
@@ -239,7 +396,7 @@ def replay_required_claims(conn, run_id, job_id, *, sealed=None, through_cursor=
     from .v62_sources import permits_evidence_io
     sealed = sealed or manifest.read_manifest(conn, job_id)
     rules = (sealed["admission"].get("science_contract") or {}).get("required_claims") or {}
-    if not rules.keys() - set(SPECIALIZED_CLAIMS):
+    if not rules:
         return []
     outputs = []
     coordinate_receipt = None

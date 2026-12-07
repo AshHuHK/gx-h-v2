@@ -764,19 +764,26 @@ def bind_inputs(conn, run_id, cap, method, refs, parameters, *, writable, module
             science_contract.update(contract)
             criteria_ref = bound.get(contract.get("criteria_role"))
             target_ref = bound.get(contract.get("target_role"))
+            chemistry = None
             if criteria_ref and target_ref:
                 assets = storage.artifact_service(conn)
                 science_contract.update(target_spec_sha256=assets.describe(target_ref)["sha256"],
                                         criteria_sha256=assets.describe(criteria_ref)["sha256"])
-                if not getattr(provider, "science_contract", None):
-                    from adapters.scientific.method_contracts import frozen_requirements
+                if science_contract.get("required_claims") or not getattr(provider, "science_contract", None):
+                    from adapters.scientific.method_contracts import closure_window, frozen_requirements
                     try:
                         criteria = assets.read_json(criteria_ref)
                         target = assets.read_json(target_ref)
                     except SchemaInvalid:
                         criteria, target = {}, {}
                     if isinstance(criteria, dict) and isinstance(target, dict):
-                        science_contract["required_claims"] = frozen_requirements(contract, criteria, target)
+                        declared_chemistry = (target.get("design_constraints") or {}).get("chemistry")
+                        if closure_window(criteria, declared_chemistry):
+                            chemistry = "head_to_tail_amide"
+                        if not getattr(provider, "science_contract", None):
+                            science_contract["required_claims"] = frozen_requirements(contract, criteria, target)
+            from .v62_outputs import freeze_claim_bindings
+            freeze_claim_bindings(conn, science_contract, bound, declared.get("outputs", ()), chemistry=chemistry)
     return bound, params
 
 

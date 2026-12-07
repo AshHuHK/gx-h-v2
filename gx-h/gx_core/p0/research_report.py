@@ -546,7 +546,7 @@ def _build_view(conn, rid, directory, invocation, close, query):
         review_refs.update(assessment["dependency_refs"])
     for row in table.get("rows", ()):
         if row.get("required_claim"):
-            review_refs.update(row["dependency_refs"])
+            review_refs.update(row.get("dependency_refs", ()))
             if source := row.get("source_artifact_ref"):
                 review_refs.add(source)
     return ReportView(sections=sections, record=result), review_refs

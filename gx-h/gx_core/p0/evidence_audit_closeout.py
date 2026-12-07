@@ -1025,38 +1025,27 @@ def _is_molecular_cohort_artifact(kind: str | None, cap_id: str | None, doc: Map
 def _apply_required_claims(query, evaluations, rows):
     """Use the settlement's evaluation, linking it only to the exact assessed molecular scope."""
     from .design_charter import settlement_view
-    from collections import defaultdict
-    from .v62_outputs import MOLECULAR_SCOPE, declared_claim_jobs
+    from .v62_outputs import declared_claim_jobs
     job_ids = declared_claim_jobs(query.conn, query.scope_id)
-    by_job = defaultdict(list)
-    for rec in evaluations:
-        if rec.get("eval_role") == "candidate_eval" and _participates_in_adjudication(rec):
-            by_job[rec.get("job_id")].append(rec)
+    cohort_rows = {(r["source_artifact_ref"], r.get("cohort_pointer")): r for r in evaluations
+                   if r.get("eval_role") == "candidate_eval" and _participates_in_adjudication(r)}
     formal_scopes = {}
     for settlement in settlement_view(query.conn, query.scope_id, query.as_of_seq, job_ids=job_ids):
         for claim in settlement.get("required_claim_assessments", ()):
             scope = claim["scope"]
-            binding = {k: scope[k] for k in MOLECULAR_SCOPE & scope.keys()}
-            port = scope.get("port")
             row = dict(claim, affects_promotion=False)
-            if binding and not port:
-                choices = by_job[claim["job_id"]]
-                if claim.get("worker_state") and claim.get("criteria_sha256") and claim.get("target_spec_sha256"):
-                    choices = (r for records in by_job.values() for r in records)
-                bindings = claim.get("bound_evaluations", [binding])
-                matches = [r for r in choices if
-                           all(not claim.get(k) or claim[k] == r.get(k) for k in ("criteria_sha256", "target_spec_sha256"))
-                           and any(all(r.get(k) == v or (k == "candidate" and v in r.get("coordinate_aliases", ()))
-                                       for k, v in subject.items()) for subject in bindings)]
-                row["candidate"] = binding.get("candidate")
-                if len(matches) == 1:
-                    rec, = matches
-                    row.update(candidate=rec["candidate"], canonical_entity_key=rec["canonical_entity_key"],
-                               evaluation_id=rec["evaluation_id"], conformer_structure_sha256=rec["conformer_structure_sha256"])
-                if matches:
+            if claim.get("scope_type") == "conformer":
+                row["candidate"] = scope.get("candidate")
+                records = [cohort_rows[key] for subject in claim.get("bound_evaluations", ())
+                           if (key := (subject["cohort_ref"], subject["cohort_pointer"])) in cohort_rows]
+                if records:
                     row.update(affects_promotion=True, eval_role="candidate_eval")
-                    for rec in matches:
-                        rec["metrics"].append(row)
+                if len(records) == 1:
+                    rec = records[0]
+                    row.update({k: rec[k] for k in ("candidate", "canonical_entity_key", "evaluation_id",
+                                                    "conformer_structure_sha256")})
+                for rec in records:
+                    rec["metrics"].append(dict(row))
             else:
                 # Benchmark clauses and solver inputs adjudicate their own task/port.
                 key = (claim["job_id"], ids.canonical_json(scope))
@@ -1119,9 +1108,14 @@ def build_evidence_table(
                       if explicit_observations is None else [])
     # Current admissions freeze the requirement before outputs exist. For old workers,
     # the same scoped evaluation receipt used by the Lead also proves the legacy contract.
-    historic_closures = {(r["job_id"], r["criteria_sha256"], r["target_spec_sha256"]):
-                         dict(metric_id=r["metric_id"], operator=r["operator"], threshold=r["threshold"],
-                              unit=r.get("threshold_unit", r["unit"])) for r in closure_claims}
+    def measured_requirement(row):
+        return dict(metric_id=row["metric_id"], operator=row["operator"], threshold=row["threshold"],
+                    unit=row.get("threshold_unit", row["unit"]))
+
+    bound_closures = {(s["cohort_ref"], s["cohort_pointer"])
+                      for r in closure_claims for s in r.get("bound_evaluations", ())}
+    historic_closures = {(r["job_id"], r["criteria_sha256"], r["target_spec_sha256"]): measured_requirement(r)
+                         for r in closure_claims if "bound_evaluations" not in r}
     target_struct_cache: dict[str, Any] = {}
     job_conditions_cache: dict[str, dict[str, Any]] = {}
 
@@ -1525,9 +1519,11 @@ def build_evidence_table(
             admission_pins = {p["role"]: p for p in admission.get("inputs", ()) if p.get("role")}
             job_rule = admission_pins.get("evaluation_criteria") or {}
             job_target = admission_pins.get("target_spec") or {}
-            claims = (admission.get("science_contract") or {}).get("required_claims", {})
-            closure_requirement = claims.get("frozen_closure_geometry") or historic_closures.get(
-                (job_id, job_rule.get("sha256"), job_target.get("sha256")))
+            contract = admission.get("science_contract") or {}
+            legacy_requirement = None
+            if "claim_bindings" not in contract:
+                legacy_requirement = (contract.get("required_claims", {}).get("frozen_closure_geometry")
+                                      or historic_closures.get((job_id, job_rule.get("sha256"), job_target.get("sha256"))))
             for row_index, cand in enumerate(doc["candidates"]):
                 if not isinstance(cand, dict):
                     continue
@@ -1558,11 +1554,10 @@ def build_evidence_table(
                 declared_key = cand.get("canonical_entity_key") or lineage.get("canonical_entity_key")
                 explicit_crit_sha = cand.get("criteria_sha256") or doc.get("evaluation_criteria_sha256")
                 eval_criteria = _resolve_eval_criteria(job_id, lineage, explicit_criteria_sha=explicit_crit_sha)
-                frozen_ring = closure_requirement
-                if job_rule.get("sha256") != eval_criteria.get("criteria_sha256") or not job_target.get("sha256"):
-                    frozen_ring = None
+                legacy_ring = (legacy_requirement if job_rule.get("sha256") == eval_criteria.get("criteria_sha256")
+                               and job_target.get("sha256") else None)
                 canon_key = declared_key or seq
-                if frozen_ring:
+                if (aref, f"/candidates/{row_index}") in bound_closures or legacy_ring:
                     canon_key = entity_key(cand, "head_to_tail_amide", seq, declared_key) or f"unresolved:{aref}:{row_index}"
                 canon_key = str(canon_key)
                 crit_unresolved = bool(eval_criteria.get("criteria_unresolved"))
@@ -1850,6 +1845,7 @@ def build_evidence_table(
 
                 evaluation_records.append({
                     "evaluation_id": str(cand.get("evaluation_id") or lineage.get("evaluation_id") or f"{job_id or aref}:{seq}"),
+                    "cohort_pointer": f"/candidates/{row_index}",
                     "job_id": job_id,
                     "source_artifact_ref": aref,
                     "capability": cap,
@@ -1858,7 +1854,7 @@ def build_evidence_table(
                     "canonical_entity_key": canon_key,
                     "candidate": seq,
                     "chemistry": chem,
-                    **({"frozen_closure_window": frozen_ring.get("threshold"), "closure_rule": frozen_ring} if frozen_ring else {}),
+                    **({"frozen_closure_window": legacy_ring.get("threshold"), "closure_rule": legacy_ring} if legacy_ring else {}),
                     "conformer_structure_sha256": conf_sha,
                     "target_spec_sha256": ts_sha,
                     "criteria_sha256": crit_sha,

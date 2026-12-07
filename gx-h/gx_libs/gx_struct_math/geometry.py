@@ -23,6 +23,7 @@ from .parser import (
 from .residue_resolver import (
     TargetChainMap,
     normalize_ins_code,
+    parse_residue_token,
     resolve_hotspots_on_chain,
     resolve_hotspots_on_structure,
 )
@@ -294,6 +295,7 @@ def check_specified_closure(
     endpoint_b: Mapping[str, Any] | None = None,
     bond_range_angstrom: tuple[float, float] | None = None,
     require_struct_conn: bool = True,
+    resolved_measurement: bool = False,
 ) -> dict[str, Any]:
     """Verify cyclic closure strictly on the declared closing atom pair.
 
@@ -302,6 +304,9 @@ def check_specified_closure(
     2. Matching `_struct_conn` (or PDB LINK/SSBOND/CONECT) for that exact atom pair.
     3. Residual terminal atom check (e.g. C-terminal `OXT` on head-to-tail amide).
     4. Amide closing angles (`CA-C-N`, `C-N-CA`) for head-to-tail amide.
+
+    A host freezing a coordinate measurement can retain full residue identities
+    and unrounded precision. The released plugin view keeps its display format.
     """
     chain = struct.chain(ligand_chain_id)
     if chain is None or chain.length < 2:
@@ -339,6 +344,9 @@ def check_specified_closure(
                 return chain.residues[idx], atom_name
             return None, atom_name
         if "auth_seq_id" in spec and spec["auth_seq_id"] is not None:
+            if resolved_measurement:
+                key = parse_residue_token(spec["auth_seq_id"], spec.get("ins_code") or spec.get("insertion_code"))
+                return next((r for r in chain.residues if (r.auth_seq_id, r.ins_code) == key), None), atom_name
             return chain.by_auth_seq().get(int(spec["auth_seq_id"])), atom_name
         if "label_seq_id" in spec and spec["label_seq_id"] is not None:
             return chain.by_label_seq().get(int(spec["label_seq_id"])), atom_name
@@ -438,6 +446,15 @@ def check_specified_closure(
     }
     aa = res_a.atoms.get(atom_a_name)
     ab = res_b.atoms.get(atom_b_name)
+
+    def endpoint(residue: ResidueRecord, atom: str) -> dict[str, Any]:
+        record = {"auth_seq_id": residue.auth_seq_id, "comp_id": residue.comp_id, "atom": atom}
+        if resolved_measurement:
+            record.update(auth_asym_id=residue.auth_asym_id, label_asym_id=residue.label_asym_id,
+                          label_seq_id=residue.label_seq_id, ins_code=residue.ins_code, index=residue.index)
+        return record
+
+    endpoints = {"endpoint_a": endpoint(res_a, atom_a_name), "endpoint_b": endpoint(res_b, atom_b_name)}
     if aa is None or ab is None:
         return {
             "chemistry": chem,
@@ -447,8 +464,7 @@ def check_specified_closure(
                 f"{res_a.comp_id}:{res_a.auth_seq_id}.{atom_a_name}({aa is not None}), "
                 f"{res_b.comp_id}:{res_b.auth_seq_id}.{atom_b_name}({ab is not None})"
             ),
-            "endpoint_a": {"auth_seq_id": res_a.auth_seq_id, "comp_id": res_a.comp_id, "atom": atom_a_name},
-            "endpoint_b": {"auth_seq_id": res_b.auth_seq_id, "comp_id": res_b.comp_id, "atom": atom_b_name},
+            **endpoints,
             "bond_length_angstrom": None,
             "bond_length_in_range": False,
             **connection_counts,
@@ -476,9 +492,8 @@ def check_specified_closure(
     return {
         "chemistry": chem,
         "verdict": verdict,
-        "endpoint_a": {"auth_seq_id": res_a.auth_seq_id, "comp_id": res_a.comp_id, "atom": atom_a_name},
-        "endpoint_b": {"auth_seq_id": res_b.auth_seq_id, "comp_id": res_b.comp_id, "atom": atom_b_name},
-        "bond_length_angstrom": round(bond_len, 5),
+        **endpoints,
+        "bond_length_angstrom": bond_len if resolved_measurement else round(bond_len, 5),
         "accepted_range_angstrom": [lo, hi],
         "bond_length_in_range": in_range,
         **connection_counts,

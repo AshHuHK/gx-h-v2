@@ -2200,6 +2200,10 @@ class JobService:
                     for claim in science.get("required_claim_assessments", ()):
                         if output := published_by_name.get(claim.get("output_name")):
                             claim["source_artifact_ref"] = output["artifact_ref"]
+                        for subject in claim.get("bound_evaluations", ()):
+                            output = published_by_name.get(subject.get("cohort_output"))
+                            if not subject.get("cohort_ref") and output and output["sha256"] == subject["cohort_sha256"]:
+                                subject["cohort_ref"] = output["artifact_ref"]
                         bindings = claim.get("binding_outputs", {})
                         claim["dependency_refs"] = sorted(set(claim["dependency_refs"]) | {
                             published_by_name[name]["artifact_ref"] for name, sha in bindings.items()

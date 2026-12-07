@@ -125,41 +125,31 @@ def coordinate_binding(candidate, observed):
 
 def closure_rule(intent, criteria):
     if "science_contract" in intent:
-        claims = intent["science_contract"].get("required_claims") or {}
+        contract = intent["science_contract"]
+        binding = contract.get("claim_bindings", {}).get("frozen_closure_geometry")
+        if binding and binding["reader"] != CLOSURE_OBSERVATION:
+            return {}
+        claims = contract.get("required_claims") or {}
         return claims.get("frozen_closure_geometry") or {}
     bounds = closure_window(criteria or {}, intent.get("chemistry"))
     return {"threshold": bounds, "operator": "in", "unit": "angstrom"} if bounds else {}
 
 
-def assess_closing_bond(closure, rule):
-    """Assess the coordinate once against the admitted project predicate, keeping topology checks independent."""
+def apply_project_bond(closure, rule, window_angstrom):
+    """Conjoin evidence about the resolved closing bond with its frozen physical window."""
     from gx_core.p0.scientific_units import assess_reading
-    return assess_reading(closure.get("bond_length_angstrom"), rule, unit="angstrom", quantity_kind="length")
+    distance_status = assess_reading(closure.get("bond_length_angstrom"), rule, unit="angstrom", quantity_kind="length")
+    refutations = [reason for reason, observed in (
+        ("residual_oxt_present", closure.get("residual_oxt_present")),
+        ("missing_required_struct_conn", closure.get("struct_conn_required") and closure.get("struct_conn_ok") is False),
+    ) if observed]
+    status = "UNMET" if refutations else distance_status
+    closure.update(project_bond_status=status, bond_length_in_range=distance_status == "MET",
+                   accepted_range_angstrom=window_angstrom, topology_refutations=refutations,
+                   verdict={"MET": "PASS", "UNMET": "FAIL", "UNASSESSED": "UNASSESSED"}[status])
 
 
-def apply_project_bond(closure, chain, rule, window_angstrom):
-    # The topology operator exposes its resolved endpoints but rounds distance for
-    # display. Keep the original coordinate precision for the admitted comparison.
-    if closure.get("bond_length_angstrom") is not None:
-        atoms = []
-        for endpoint in (closure["endpoint_a"], closure["endpoint_b"]):
-            matches = [r.atoms[endpoint["atom"]] for r in chain.residues
-                       if r.auth_seq_id == endpoint["auth_seq_id"] and r.comp_id == endpoint["comp_id"]
-                       and endpoint["atom"] in r.atoms]
-            if len(matches) == 1:
-                atoms.append(matches[0].coord)
-        closure["bond_length_angstrom"] = math.dist(*atoms) if len(atoms) == 2 else None
-    status = assess_closing_bond(closure, rule)
-    closure.update(project_bond_status=status, bond_length_in_range=status == "MET", accepted_range_angstrom=window_angstrom)
-    if closure.get("bond_length_angstrom") is None:
-        closure["verdict"] = "UNASSESSED"
-    else:
-        topology_ok = closure.get("struct_conn_ok") and not closure.get("residual_oxt_present")
-        closure["verdict"] = ("FAIL" if not topology_ok or status == "UNMET"
-                              else "PASS" if status == "MET" else "UNASSESSED")
-
-
-def observations(intent, structures, criteria, candidates=()):
+def observations(intent, structures, criteria, candidates=(), *, subjects=None):
     """Prepare using the rule actually supplied to the worker; diagnostic defaults are irrelevant."""
     consensus = ((criteria or {}).get("dimensions") or {}).get("inter_model_consensus") or {}
     direct_cutoff = consensus.get("max_inter_model_rmsd_angstrom")
@@ -182,6 +172,11 @@ def observations(intent, structures, criteria, candidates=()):
         threshold=predicate.get("threshold"), threshold_unit=predicate.get("unit"),
         threshold_quantity_kind=predicate.get("quantity_kind"), operator=predicate.get("operator"),
         unit="angstrom", quantity_kind="length")
+    if subjects is not None:
+        binding = intent["science_contract"]["claim_bindings"]["frozen_closure_geometry"]
+        fields.update(claim_binding_id=binding["binding_id"], scope_type=binding["scope_type"])
+        candidates = [dict(subject, sequence=subject["candidate"], _binding_subject=subject,
+                           _primary_declared_sha=subject["conformer_structure_sha256"]) for subject in subjects]
     items = []
     for index, structure in enumerate(structures):
         closure = structure.get("closure") or {}
@@ -191,6 +186,12 @@ def observations(intent, structures, criteria, candidates=()):
                 or not structure.get("ligand_chain") or structure.get("structure_sha_mismatch")
                 or not ligand.get("sequence")):
             continue
+        if subjects is not None and "project_bond_status" not in closure:
+            continue
+        if "project_bond_status" not in closure:
+            # Older receipts can contain an original measurement without the project assessment.
+            closure = dict(closure)
+            apply_project_bond(closure, predicate, closure.get("accepted_range_angstrom"))
         value = closure.get("bond_length_angstrom")
         if type(value) not in (int, float) or not math.isfinite(value):
             value = None
@@ -199,15 +200,16 @@ def observations(intent, structures, criteria, candidates=()):
         terminals = ligand.get("terminal_auth_seq_ids")
         ordered_endpoints = (all(endpoints.values()) and
                              (terminals is None or terminals == [v["auth_seq_id"] for v in endpoints.values()]))
+        if all(v is not None and "index" in v for v in endpoints.values()):
+            ordered_endpoints = [v["index"] for v in endpoints.values()] == [len(components) - 1, 0]
         simple = (ordered_endpoints and components and all(c in L_AA_3TO1 and c not in ("MSE", "SEC", "PYL") for c in components)
-                  and all(endpoints.values()) and not closure.get("residual_oxt_present")
                   and endpoints["endpoint_a"].get("atom") == "C" and endpoints["endpoint_b"].get("atom") == "N"
                   and not (structure.get("chirality") or {}).get("inverted_centers"))
         items.append(dict(fields, candidate=ligand["sequence"], structure_output=structure["output_name"],
             conformer_structure_sha256=structure["sha256"], chain=structure["ligand_chain"],
-            simple_ring_endpoints=bool(simple), endpoints=endpoints,
+            simple_ring_endpoints=bool(simple), endpoints=endpoints, topology_refutations=closure.get("topology_refutations", []),
             source_pointer=f"/layer3_coordinate_recomputation/structures/{index}/closure/bond_length_angstrom",
-            value=value, measured_state=closure.get("project_bond_status") or assess_closing_bond(closure, predicate)))
+            value=value, measured_state=closure["project_bond_status"]))
     # A required slot belongs to the admitted candidate and conformer even when no coordinates arrived.
     for index, candidate in enumerate(candidates):
         name = candidate.get("sequence") or candidate.get("candidate_id")
@@ -219,20 +221,26 @@ def observations(intent, structures, criteria, candidates=()):
                    if o["conformer_structure_sha256"] == sha and o.get("measured_coordinate", True)]
         bound = [(o, offset) for o, offset in matches if offset is not None]
         locator = {"candidate": name, "evaluation_id": cohort_id}
+        subject = candidate.get("_binding_subject")
         if len(bound) == 1:
             row, offset = bound[0]
             size = len(name)
             pair = {"endpoint_a": (size - 1 + offset) % size + 1, "endpoint_b": offset + 1}
             row.setdefault("bound_candidates", []).append(dict(locator, residue_offset=offset, candidate_positions=pair))
+            if subject:
+                row.setdefault("bound_evaluations", []).append(subject)
         else:
             items.append(dict(fields, candidate=name, conformer_structure_sha256=sha or "", measured_coordinate=False,
                 structure_output=(candidate.get("structure") or {}).get("artifact_ref"), chain=None,
-                source_pointer=f"/candidates/{index}", value=None, measured_state="UNASSESSED",
+                source_pointer=subject["cohort_pointer"] if subject else f"/candidates/{index}", value=None, measured_state="UNASSESSED",
+                **({"bound_evaluations": [subject]} if subject else {}),
                 bound_candidates=[locator], missing_reasons=["coordinate_correspondence_unresolved" if matches
                                                              else "closure_coordinate_missing"]))
-    if candidates:
+    if candidates or subjects is not None:
         for row in items:
             row.setdefault("bound_candidates", [])
+            if subjects is not None:
+                row.setdefault("bound_evaluations", [])
     return items
 
 

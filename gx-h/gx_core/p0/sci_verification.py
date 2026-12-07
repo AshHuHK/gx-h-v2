@@ -1296,6 +1296,22 @@ def verify_staged_job_outputs(
     total_cross_clashes = 0
 
     from adapters.scientific.method_contracts import COFOLD_RELEASES, CLOSURE_OBSERVATION, apply_project_bond, closure_rule
+    binding = layer1.get("science_contract", {}).get("claim_bindings", {}).get("frozen_closure_geometry")
+    subjects = None
+    if binding and binding["reader"] == CLOSURE_OBSERVATION:
+        subjects = binding.get("subjects")
+        if subjects is None:
+            from .v62_outputs import COHORT_KINDS, _cohort_subjects, _scope_matches
+            # Earlier bind callers supplied just the method card. The signed execution
+            # admission still names its cohort output ports before the worker is dispatched.
+            declarations = admission.get("output_declarations", admission.get("outputs", ()))
+            names = binding.get("cohort_outputs") or [
+                d["name"] for d in declarations if d["kind"].removeprefix("file:") in COHORT_KINDS]
+            subjects = [s for name in names if name in staged_files
+                        for s in _cohort_subjects(loaded_docs.get(name), {"output_name": name, "sha256": staged_files[name][1]},
+                                                  binding.get("chemistry"))
+                        if _scope_matches(binding["scope"], s, binding.get("chemistry"))]
+    subject_shas = None if subjects is None else {s["conformer_structure_sha256"] for s in subjects}
     candidate_geometry = criteria_intent
     frozen_bond = closure_rule(layer1, criteria_doc) if "science_contract" in layer1 or capability in COFOLD_RELEASES else {}
     if frozen_bond:
@@ -1325,6 +1341,7 @@ def verify_staged_job_outputs(
     boltz_preflight = layer2.get("boltz_preflight") if isinstance(layer2.get("boltz_preflight"), Mapping) else None
 
     for out_name, fpath, sha in struct_outputs:
+        project_coordinate = bool(frozen_bond and (subject_shas is None or sha in subject_shas))
         _SETTLE_VERIFICATION_STATS["coordinate_files_scanned"] += 1
         sha_low = str(sha).lower()
         try:
@@ -1484,7 +1501,8 @@ def verify_staged_job_outputs(
             cand_chem_label = "head_to_tail_amide" if cyclic_required else "linear"
         else:
             cand_chem_label, cyclic_required = _resolve_closure_requirement(
-                capability, object_target_intent, candidate_geometry, matched_cand, boltz_preflight, chain_id=lig_id
+                capability, object_target_intent, candidate_geometry if project_coordinate else criteria_intent,
+                matched_cand, boltz_preflight, chain_id=lig_id
             )
         boltz_problems = _validate_boltz_preflight_self_consistency(
             boltz_preflight,
@@ -1564,17 +1582,18 @@ def verify_staged_job_outputs(
             gdim = ((criteria_doc or {}).get("dimensions") or {}).get("geometry") or {}
             chain_cyclic = eval_chain_id in target_closures if target_only else cyclic_required
             require_conn_here = bool(chain_cyclic and (target_only or gdim.get("require_struct_conn")))
+            assess_project = bool(project_coordinate and not target_only and chain_cyclic
+                                  and cand_chem_label == "head_to_tail_amide")
             closure_rep = sm.check_specified_closure(
                 parsed,
                 eval_chain_id,
                 chemistry=str(cand_chem_label if chain_cyclic else "linear"),
                 endpoint_a=None if target_only else ep_a,
                 endpoint_b=None if target_only else ep_b,
-                bond_range_angstrom=project_range if frozen_bond and not target_only else bond_range,
+                bond_range_angstrom=project_range if assess_project else bond_range,
                 require_struct_conn=require_conn_here,
+                resolved_measurement=assess_project,
             )
-            if frozen_bond and not target_only and chain_cyclic:
-                apply_project_bond(closure_rep, lig_ch, frozen_bond, project_range)
             topology = (matched_cand or {}).get("topology_evidence") or {}
             raw_connectivity = topology.get("raw_model_connectivity") or {}
             annotation = topology.get("gx_added_annotation") or {}
@@ -1589,8 +1608,10 @@ def verify_staged_job_outputs(
                         raw_structure, eval_chain_id, chemistry=cand_chem_label, endpoint_a=ep_a, endpoint_b=ep_b,
                         bond_range_angstrom=bond_range, require_struct_conn=True,
                     ).get("matching_original_struct_conn_count"))
-            if require_conn_here and not original_connection and closure_rep.get("verdict") == "PASS":
+            if require_conn_here and not original_connection and closure_rep.get("struct_conn_ok"):
                 closure_rep.update(verdict="FAIL", struct_conn_ok=False, reason="missing_required_raw_struct_conn")
+            if assess_project:
+                apply_project_bond(closure_rep, frozen_bond, project_range)
             if isinstance(closure_rep, dict) and not cyclic_required and cand_chem_label.lower() != "linear":
                 closure_rep["producer_chemistry"] = cand_chem_label
 
@@ -2082,7 +2103,7 @@ def verify_staged_job_outputs(
         overall_verdict = "VERIFIED" if schema_validation["valid"] else "UNASSESSED"
 
     from .macrocycle_assessment import observations
-    closure_observations = observations(layer1, struct_reports, criteria_doc, cand_list)
+    closure_observations = observations(layer1, struct_reports, criteria_doc, cand_list, subjects=subjects)
     _previous_scope_corrections(conn, assets, run_id, job_id, struct_reports, eligibility_rows)
     return {
         "schema": RECEIPT_SCHEMA,

@@ -979,7 +979,7 @@ def settlement_view(conn, run_id, through_cursor, *, job_ids):
         facts = dict(json.loads(item) if item else {}, job_id=job, settlement_event_id=cursor)
         if job in claim_jobs:
             sealed = manifest.read_manifest(conn, job)
-            admission = sealed["admission"]
+            admission = v62_outputs.admission_claim_bindings(conn, sealed["admission"])
             owner = admission.get("owner") or {}
             # Reuse the admitted computation identity. Input instances, the branch and the
             # complete scientific contract distinguish independent work with identical bytes.
@@ -996,9 +996,9 @@ def settlement_view(conn, run_id, through_cursor, *, job_ids):
                 from .v62_sources import permits_evidence_io
                 prior_claims = facts.get("required_claim_assessments")
                 if prior_claims is None or (permits_evidence_io(conn) and
-                        any("adapter_version" not in claim for claim in prior_claims)):
+                        any("claim_binding_id" not in claim for claim in prior_claims)):
                     facts["required_claim_assessments"] = v62_outputs.replay_required_claims(
-                        conn, run_id, job, sealed=sealed, through_cursor=through_cursor)
+                        conn, run_id, job, sealed=dict(sealed, admission=admission), through_cursor=through_cursor)
                 for prior in failed_attempts.pop(retry_key, ()):
                     prior["superseded_claim_assessments"] = prior["required_claim_assessments"]
                     prior["required_claim_assessments"] = []

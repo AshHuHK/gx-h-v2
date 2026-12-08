@@ -151,8 +151,6 @@ class ReviewedLiterature(unittest.TestCase):
     setUp = literature.LiteratureAtCursor.setUp
     extract = literature.LiteratureAtCursor.extract
 
-    # Open at e217d76: the history shows the paper's custody state, the attribution asks whether the reader may endorse it.
-    @unittest.expectedFailure
     def test_review_history_shows_the_paper_with_the_judgment_its_attribution_used(self):
         s = self.study
         extraction = self.extract(s.lead)

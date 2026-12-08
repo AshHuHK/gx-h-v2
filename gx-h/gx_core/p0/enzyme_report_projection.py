@@ -623,19 +623,19 @@ def build_projection(
         attr_cls = _extract_attribution_class(doc)
         if not attr_cls:
             continue
+        # One judgment of the paper serves the attribution and the review history.
+        paper = evidence_query.assess(doc["source_ref"], "ENDORSE_QUALITATIVE")
         if doc["review_ref"]:
             # Delivery remains true after a review is withdrawn. Its verdict contributes
             # to the current finding only while both the extraction and review are active.
             delivered_reviews.setdefault(doc["evidence_ref"], []).append(ref)
-            statuses = {}
-            for key in ("source_ref", "evidence_ref", "review_ref"):
-                outcome = evidence_query.source(doc[key])
-                statuses[key] = {"ref": doc[key], "status": outcome.status, "reason_code": outcome.reason_code}
+            outcomes = {"source_ref": paper, **{key: evidence_query.source(doc[key]) for key in ("evidence_ref", "review_ref")}}
+            statuses = {key: {"ref": doc[key], "status": outcome.status, "reason_code": outcome.reason_code}
+                        for key, outcome in outcomes.items()}
             review_history.append({**statuses, "verdict": doc["verdict"]})
             if doc["evidence_ref"] not in active_extractions:
                 continue
-        if (evidence_query.assess(doc["source_ref"], "ENDORSE_QUALITATIVE").status != "ELIGIBLE"
-                or evidence_query.source(ref).status != "ELIGIBLE"):
+        if paper.status != "ELIGIBLE" or evidence_query.source(ref).status != "ELIGIBLE":
             continue
         if not doc["review_ref"]:
             active_extractions.add(ref)

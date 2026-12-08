@@ -140,3 +140,43 @@ def unrecorded_claim_bindings(admission, bind):
     if "claim_bindings" in contract or not contract.get("required_claims"):
         return admission
     return bind(admission)
+
+
+def unrecorded_evidence_origin(ref, job, origin, provenance, *, transferred_from, gate_parent_published, admitted,
+                               history_complete):
+    """The evidence origin of a publication recorded before publications recorded one.
+
+    Asked in the order the host has always asked, each lookup only when the ones before it did not answer: a recorded
+    transfer of these bytes (`transferred_from` gives the parents it names), a parent cohort the consumption gate
+    sliced, a transform's parents, the job that produced it, and admission among the run's inputs. When none answers,
+    the origin stays unrecorded.
+    """
+    if parents := transferred_from():
+        return {"kind": "DERIVED_SAME_SOURCE", "parents": parents, "activity_id": ref}
+    parent = provenance.get("parent_cohort_artifact_ref")
+    if parent and gate_parent_published(parent):
+        return {"kind": "DERIVED_SAME_SOURCE", "parents": [parent], "activity_id": ref}
+    if provenance.get("transform_id") and provenance.get("parent_artifact_refs"):
+        return {"kind": "DERIVED_SAME_SOURCE", "parents": provenance["parent_artifact_refs"],
+                "activity_id": provenance["transform_id"]}
+    if job and origin == "JOB_OUTPUT":
+        return {"kind": "DERIVED_NEW_EVALUATION", "activity_id": job, "history_complete": True}
+    if admitted():
+        return {"kind": "PRIMARY_ACQUIRED", "activity_id": ref, "history_complete": history_complete}
+    return {}
+
+
+def unrecorded_slice_members(fact, publisher, provenance, rebuild):
+    """The origin of a slice the consumption gate published before slices recorded the members it selected.
+
+    Such an origin names no selected members, and no receipt groups or an empty one: projections of that time looked
+    the groups up under the derived purpose. When the slice's parent cohort is among its parents, `rebuild` reads the
+    members from the receipts the gate held when it published the slice. `provenance` is read only then.
+    """
+    if publisher != "gx_consumption_gate" or "selected_members" in fact or (
+            "member_source_groups" in fact and [] not in fact["member_source_groups"]):
+        return fact
+    details = provenance()
+    if details.get("parent_cohort_artifact_ref") not in fact.get("parents", ()):
+        return fact
+    return {**fact, **rebuild(details)}

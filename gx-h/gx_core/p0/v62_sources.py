@@ -4,6 +4,7 @@ from __future__ import annotations
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
+from functools import partial
 import hashlib
 import json
 from pathlib import Path
@@ -16,7 +17,7 @@ from ..artifacts import ArtifactService, document_origin
 from ..domain import clock, ids
 from ..errors import GxError, SchemaInvalid, ScopeDenied, VersionImmutable
 from ..persistence import store
-from . import v621_policy, v6_decisions
+from . import upcasters, v621_policy, v6_decisions
 
 READ, EXTRACT, REVIEW = TOOL_NAMES = ('gx_read_source', 'gx_extract_evidence', 'gx_review_evidence')
 EXTRACTION = 'v62_source_extraction'
@@ -385,36 +386,36 @@ class EvidenceQuery:
                     "activity_id": acquisition_activity(receipt["dependencies"]) or ref}
         return None
 
-    def _legacy_origin(self, ref, scope, job, origin, blob_sha, provenance, snapshot):
-        # Follow the host's transfer receipt even when undoing that transfer produced the same bytes.
+    def _transfer_parents(self, scope, ref, blob_sha):
+        """The parent a recorded transfer of these bytes names, followed even when undoing it gave the same bytes."""
         transfer = self.conn.execute("""SELECT json_extract(t.value,'$.parent_artifact_ref')
             FROM events e,json_each(e.payload_json,'$.material_transfers') t WHERE e.run_id=?
             AND e.kind='v6.research.successor_opened' AND e.event_id<=?
             AND json_extract(t.value,'$.artifact_ref')=? AND json_extract(t.value,'$.sha256')=?""",
             (scope, self.as_of_seq, ref, blob_sha)).fetchone()
-        if transfer:
-            return {"kind": "DERIVED_SAME_SOURCE", "parents": [transfer[0]], "activity_id": ref}
-        parent = provenance.get("parent_cohort_artifact_ref")
-        if parent and self.conn.execute("""SELECT 1 FROM artifacts a JOIN artifacts p ON p.run_id=a.run_id
-                WHERE a.artifact_ref=? AND a.put_by='gx_consumption_gate' AND a.run_id=?
-                AND p.artifact_ref=? AND p.sha256=?""",
-                (ref, scope, parent, provenance.get("parent_cohort_sha256"))).fetchone():
-            return {"kind": "DERIVED_SAME_SOURCE", "parents": [parent], "activity_id": ref}
-        if provenance.get("transform_id") and provenance.get("parent_artifact_refs"):
-            return {"kind": "DERIVED_SAME_SOURCE", "parents": provenance["parent_artifact_refs"],
-                    "activity_id": provenance["transform_id"]}
-        if job and origin == "JOB_OUTPUT":
-            return {"kind": "DERIVED_NEW_EVALUATION", "activity_id": job, "history_complete": True}
-        admitted = self.conn.execute("""SELECT 1 FROM runs r,json_each(r.inputs_json,'$.files') f
+        return [transfer[0]] if transfer else None
+
+    def _gate_sliced(self, scope, ref, parent_sha, parent):
+        """Whether the consumption gate published `ref` in this run from exactly this parent cohort."""
+        return self.conn.execute("""SELECT 1 FROM artifacts a JOIN artifacts p ON p.run_id=a.run_id
+            WHERE a.artifact_ref=? AND a.put_by='gx_consumption_gate' AND a.run_id=?
+            AND p.artifact_ref=? AND p.sha256=?""", (ref, scope, parent, parent_sha)).fetchone() is not None
+
+    def _admitted(self, scope, ref, blob_sha):
+        """Whether these bytes were admitted among the run's inputs, attachments or assigned materials."""
+        return self.conn.execute("""SELECT 1 FROM runs r,json_each(r.inputs_json,'$.files') f
             WHERE r.run_id=? AND json_extract(f.value,'$.artifact_ref')=? AND json_extract(f.value,'$.sha256')=?
             UNION ALL SELECT 1 FROM events WHERE run_id=? AND event_id<=?
             AND kind IN ('pi.attachment.registered','v621.material.assigned')
             AND coalesce(json_extract(payload_json,'$.artifact_ref'),subject_id)=?
             AND json_extract(payload_json,'$.sha256')=? LIMIT 1""",
-            (scope, ref, blob_sha, scope, self.as_of_seq, ref, blob_sha)).fetchone()
-        if admitted:
-            return {"kind": "PRIMARY_ACQUIRED", "activity_id": ref, "history_complete": snapshot is not None}
-        return {}
+            (scope, ref, blob_sha, scope, self.as_of_seq, ref, blob_sha)).fetchone() is not None
+
+    def _slice_members(self, scope, ref, blob_sha, seq, provenance):
+        """The members of a gate slice, rebuilt from the receipts the gate held when it published the slice."""
+        from .consumption_gate import archived_slice_origin
+        return archived_slice_origin(self.conn, scope, ref, blob_sha, provenance, seq,
+                                     prepare=self.prepare_slice_origins)
 
     def _node(self, ref):
         if ref not in self._nodes:
@@ -432,8 +433,14 @@ class EvidenceQuery:
             return None
         scope, job, origin, blob_sha, provenance, publisher, seq, recorded = row
         snap_seq, snapshot = self._snapshot(scope)
-        fact = json.loads(recorded) if recorded else self._legacy_origin(
-            ref, scope, job, origin, blob_sha, json.loads(provenance or "{}"), snapshot)
+        if recorded:
+            fact = json.loads(recorded)
+        else:
+            details = json.loads(provenance or "{}")
+            fact = upcasters.unrecorded_evidence_origin(
+                ref, job, origin, details, transferred_from=partial(self._transfer_parents, scope, ref, blob_sha),
+                gate_parent_published=partial(self._gate_sliced, scope, ref, details.get("parent_cohort_sha256")),
+                admitted=partial(self._admitted, scope, ref, blob_sha), history_complete=snapshot is not None)
         if not fact or fact.get("kind") == "UNKNOWN":
             if origin == "BACKEND":
                 attested = self.conn.execute("""SELECT json_extract(payload_json,'$.evidence_origin') FROM events
@@ -445,14 +452,8 @@ class EvidenceQuery:
             elif origin == "INGEST":
                 fact = self._observed_origin(scope, ref, blob_sha) or fact
         # Original receipt groups were already conclusive when every member was bound.
-        # Legacy projections can have an empty group because they looked up the derived purpose.
-        if publisher == "gx_consumption_gate" and "selected_members" not in fact and (
-                "member_source_groups" not in fact or [] in fact["member_source_groups"]):
-            details = json.loads(provenance or "{}")
-            if details.get("parent_cohort_artifact_ref") in fact.get("parents", ()):
-                from .consumption_gate import archived_slice_origin
-                fact.update(archived_slice_origin(self.conn, scope, ref, blob_sha, details, seq,
-                                                  prepare=self.prepare_slice_origins))
+        fact = upcasters.unrecorded_slice_members(fact, publisher, partial(json.loads, provenance or "{}"),
+                                                  partial(self._slice_members, scope, ref, blob_sha, seq))
         node = {"artifact_ref": ref, "scope_id": scope, "blob_sha": blob_sha, "published_seq": seq, **fact}
         flags = self.conn.execute("""SELECT s.status,s.retraction_status,e.event_id,e.kind
             FROM sources s LEFT JOIN events e ON e.subject_kind='source' AND e.subject_id=s.source_id

@@ -39,7 +39,7 @@ from .v62_outputs import (ASSESSOR, CONSENSUS_REPORTS, POSE_METRIC as _POSE_METR
                           _is_coordinate_item, consensus_assessment, frozen_rules, pose_reading, reading_assessment,
                           reassessed_readings, recorded_readings, recorded_roles, score_scale, stated_assessment)
 from . import (consumption_gate, evaluation_roles, handoff_adapters, manifest, molecule_adjudication, scientific_units,
-               upgrade_flags)
+               upcasters, upgrade_flags)
 
 try:
     import gx_struct_math as _sm
@@ -1077,7 +1077,9 @@ def build_evidence_table(
     # 1. Inspect explicit observations OR sealed artifacts visible up to `through_event`
     if explicit_observations is not None:
         # An observation handed in carries its status, else it is assessed beside the cutoff it states: once, here.
-        obs_list = [dict(obs, status=str(obs["status_override"]) if obs.get("status_override") in METRIC_STATES
+        # Its role and the origin of its object are read here as well.
+        obs_list = [dict(obs, **upcasters.handed_in_role(obs),
+                         status=str(obs["status_override"]) if obs.get("status_override") in METRIC_STATES
                          else stated_assessment(obs)) for obs in explicit_observations]
     else:
         obs_list = []
@@ -1841,10 +1843,9 @@ def build_evidence_table(
             lchain = obs.get("lineage_chain") if isinstance(obs.get("lineage_chain"), list) else (
                 _sm.append_lineage_chain([], {"capability": cap}) if _sm is not None and cap else []
             )
-            erole = str(obs.get("eval_role") or "candidate_eval")
+            erole, okind = obs["eval_role"], obs["origin_kind"]
             if _candidate_comparison(erole, obs.get("dimension")) and obs.get("criteria_sha256"):
                 selected_criteria_shas.add(obs["criteria_sha256"])
-            okind = str(obs.get("origin_kind") or "de_novo")
             evaluation_records.append({
                 "evaluation_id": str(obs.get("evaluation_id") or f"obs-{idx_o:04d}"),
                 "job_id": obs.get("job_id"),
@@ -1944,8 +1945,7 @@ def build_evidence_table(
         cand = str(obs.get("candidate") or "").strip()
         if not cand:
             continue
-        erole = str(obs.get("eval_role") or "candidate_eval")
-        okind = str(obs.get("origin_kind") or "de_novo")
+        erole, okind = obs["eval_role"], obs["origin_kind"]
         if erole == "candidate_eval" and not obs.get("role_assessment") and not obs.get("adjudication_exclusion"):
             candidate_ids.add(cand)
         dim = str(obs.get("dimension") or "measurement")
@@ -2520,7 +2520,7 @@ def build_evidence_table(
             "criteria_sha256": cr_sha or None,
             "criteria_unresolved": any_criteria_unresolved,
             "min_independent_architectures": min_indep,
-            "origin_kinds": sorted({str(r.get("origin_kind") or "de_novo") for r in recs}),
+            "origin_kinds": sorted({r["origin_kind"] for r in recs}),
             "candidate_eval_count": len(candidate_groups),
             "excluded_non_candidate_evals": {
                 "reference_creation": len(evaluation_roles.grouped_evaluations(ref_creations)),

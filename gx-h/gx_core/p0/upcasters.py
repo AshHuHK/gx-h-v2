@@ -85,6 +85,16 @@ def unrecorded_port_uses(edges, resolve):
     return read
 
 
+def handed_in_role(observation):
+    """The role of an observation handed to the table builder, and the origin of its object.
+
+    One that states neither is read as the evaluation of a de novo candidate, which is how the builder has always
+    taken it. An observation of a published row does not come this way: its role is decided when its job settles.
+    """
+    return {"eval_role": str(observation.get("eval_role") or "candidate_eval"),
+            "origin_kind": str(observation.get("origin_kind") or "de_novo")}
+
+
 def unrecorded_score_units(port):
     """An output published before it recorded its metric scales: the unit declared at exactly that pointer."""
     return {(metric, spec["pointer"]): spec.get("source_unit", spec["unit"])

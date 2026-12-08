@@ -9,7 +9,7 @@ from unittest.mock import patch
 
 from gx_core.artifacts import ArtifactService
 from gx_core.jobs.service import JobService
-from gx_core.p0 import evaluation_roles, evidence_audit_closeout, manifest, v62_outputs
+from gx_core.p0 import evaluation_roles, evidence_audit_closeout, manifest, upcasters, v62_outputs
 from tests import test_track25_evaluation_roles as roles
 from tests.test_phase1_commit1c import _run_real_job_settle
 from tests.test_resolved_project_closure import pair_coordinates
@@ -132,6 +132,24 @@ class SettledComparisons(unittest.TestCase):
             with patch.object(evaluation_roles, "origin_and_role", side_effect=AssertionError("asked")):
                 self.assertRaises(AssertionError, self.table)
         self.assertEqual((decided["rows"], decided["evaluation_records"]), (plain["rows"], plain["evaluation_records"]))
+
+    def test_observation_handed_in_keeps_the_role_it_states_and_is_read_once_where_it_enters(self):
+        reading = dict(capability="by-hand", dimension="confidence_gate", metric_id="iptm", value=1, operator="<=",
+                       threshold=2)
+        handed = [dict(reading, candidate="S1"), dict(reading, candidate="S2", eval_role="parent_baseline"),
+                  dict(reading, candidate="S3", eval_role="positive_control", origin_kind="external_control")]
+        before, asked, read = json.dumps(handed), [], upcasters.handed_in_role
+        with patch.object(upcasters, "handed_in_role", lambda obs: asked.append(obs["candidate"]) or read(obs)):
+            table = evidence_audit_closeout.build_evidence_table(self.db, self.rid, explicit_observations=handed)
+        self.assertEqual(asked, ["S1", "S2", "S3"])
+        # One that states no role is the evaluation of a de novo candidate, as it always was.
+        expected = {"S1": ("candidate_eval", "de_novo"), "S2": ("parent_baseline", "de_novo"),
+                    "S3": ("positive_control", "external_control")}
+        # The table adds rows of its own for what the frozen criteria of the run require and nobody measured.
+        for place in ("rows", "evaluation_records"):
+            self.assertEqual({item["candidate"]: (item["eval_role"], item["origin_kind"])
+                              for item in table[place] if item["capability"] == "by-hand"}, expected)
+        self.assertEqual(json.dumps(handed), before)
 
 
 class UnverifiableRecord(unittest.TestCase):

@@ -1844,7 +1844,8 @@ def build_evidence_table(
                     if not gap and (type(val) not in (int, float) or not math.isfinite(float(val))):
                         continue
                     dim = "interface_developability_ec4" if cap_id == "eval-macrocycle-interface-developability" else "auxiliary_score"
-                    scale = cohort_score_scale(sc, mid, declared_scale(mid, pointer), doc.get("schema"))
+                    method_scale = declared_scale(mid, pointer)
+                    scale = cohort_score_scale(sc, mid, method_scale, doc.get("schema"))
                     observation = {
                         "candidate": seq,
                         "canonical_entity_key": canon_key,
@@ -1873,7 +1874,7 @@ def build_evidence_table(
                         obs_list.append(observation)
                     for name, rule in bounds.items():
                         read = scale
-                        if scale.written is None and name in ("site_contact", "site_coverage"):
+                        if method_scale is None and scale.written is None and name in ("site_contact", "site_coverage"):
                             read = Scale.stated("1", scale.kind)  # These site endpoints report counts and fractions.
                         measurement = _assess_score(mid, Reading(observation["value"], read), rule)
                         measurement.update(score_scope=score_mode, frozen_clause=name,

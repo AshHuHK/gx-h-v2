@@ -125,6 +125,20 @@ class PublishedScales(unittest.TestCase):
         for absent in (scientific_readings.document_scales({}, {}), scientific_readings.document_scales({}, {}, 1)):
             self.assertIsNone(absent("iptm", "/candidates/0/scores/0/value"))
 
+    def test_document_without_a_publication_record_has_an_unknown_scale_for_each_declared_metric(self):
+        read, pointer = scientific_readings.cohort_score_scale, "/candidates/0/scores/0/value"
+        for vocabulary in (None, 1):
+            scale = scientific_readings.document_scales(self.admission(), {}, vocabulary)
+            for metric in self.PORT["metric_specs"]:
+                self.assertEqual(scale(metric, pointer), Scale())
+            self.assertIsNone(scale("ptm", pointer))
+        unknown = scientific_readings.document_scales(self.admission(), {})("iptm", pointer)
+        # The cohort schema's own scale does not answer for it. What the score states for itself still does.
+        self.assertEqual(read({}, "iptm", unknown, "gx.candidate_cohort/4"), Scale())
+        self.assertEqual(read({"unit": "percent"}, "iptm", unknown, "gx.candidate_cohort/4"), Scale.stated("percent"))
+        self.assertEqual(assess(Reading(.9, read({}, "iptm", unknown, "gx.candidate_cohort/4")),
+                                Criterion(">=", .8, Scale.stated("1"))), "UNASSESSED")
+
     def test_cohort_score_states_its_unit_else_takes_the_declared_else_the_schema_default(self):
         declared = Scale("1", "1", "fraction")
         read = scientific_readings.cohort_score_scale

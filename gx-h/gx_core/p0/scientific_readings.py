@@ -89,7 +89,12 @@ def document_scales(admission, output, vocabulary=None):
 
     The recorded scale of a metric holds for every reading of that metric in the document. An output published
     before it recorded its scales is read as it was then, unless the caller names a unit vocabulary version.
+    A document with no record of its publication has an unknown scale for each metric its job's method declared.
     """
+    if not output:
+        declared = {metric for port in admission.get("output_declarations", ())
+                    for metric in port.get("metric_specs") or ()}
+        return lambda metric, pointer: Scale() if metric in declared else None
     recorded = output.get("metric_scales")
     if recorded is None:
         port = next((p for p in admission.get("output_declarations", ())

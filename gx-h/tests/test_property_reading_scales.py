@@ -230,6 +230,43 @@ class ReadingScales(unittest.TestCase):
                          {("AG", "percent", "UNMET"), ("AS", "1", "MET")})
         self.assertEqual(case["lead"], case["formal"])
 
+    def test_score_whose_declared_scale_cannot_be_read_is_not_assessed(self):
+        pose, coverage, hits = "complex_binder_pose_rmsd_angstrom", "hotspot_coverage", "hotspot_hits"
+        declared = {"iptm": "percent", coverage: "percent", pose: "nm"}
+        undeclared = {"ptm": (.9, None), hits: (2, "1")}
+        seen = {}
+        close = scales.cpu.HandoffAndInflightClaims._close_and_export
+
+        def keep(engine, tmp, db, rid, src):
+            seen.update(db=db, rid=rid)
+            return close(engine, tmp, db, rid, src)
+
+        def rows():
+            table = evidence_audit_closeout.build_evidence_table(seen["db"], seen["rid"])
+            return {(row["candidate"], row["metric_id"], row["unit"], row["status"]) for row in table["rows"]
+                    if row.get("metric_id") in (*declared, *undeclared) and row.get("threshold") is not None}
+
+        study = scales.FrozenConfidenceScales()
+        try:
+            with patch.object(scales.cpu.HandoffAndInflightClaims, "_close_and_export", keep):
+                case = study.run_study(
+                    [scales.gate("iptm", "ge", .80), scales.gate("ptm", "ge", .50)],
+                    {"AG": {"iptm": (40, None), coverage: (60, None), pose: (.5, None), **undeclared},
+                     "AS": {"iptm": (90, None), coverage: (80, None), pose: (.1, None), **undeclared}},
+                    declared=declared, version="2", claims=False,
+                    dimensions={"site_contact": {"required": True, "min_hotspot_hits": 2, "min_hotspot_coverage": .75}})
+            stated = {(name, metric, "1", "MET") for name in ("AG", "AS") for metric in undeclared}
+            self.assertEqual(rows(), stated | {
+                ("AG", "iptm", "percent", "UNMET"), ("AG", coverage, "percent", "UNMET"), ("AG", pose, "nm", "UNMET"),
+                ("AS", "iptm", "percent", "MET"), ("AS", coverage, "percent", "MET"), ("AS", pose, "nm", "MET")})
+            # The record of what the job published can no longer be read. The scale its method declared for a
+            # metric is then unknown, and the cohort schema's own scale answers only for the metrics it never declared.
+            seen["db"].execute("UPDATE p0_execution_manifests SET completion_sha256='0' WHERE job_id=?", (case["job_id"],))
+            self.assertEqual(rows(), stated | {(name, metric, "", "UNASSESSED")
+                                               for name in ("AG", "AS") for metric in declared})
+        finally:
+            study.doCleanups()
+
 
 class DeclaredScales(unittest.TestCase):
     """A registered endpoint is read on the scale its method declared, through the signed unit vocabulary."""

@@ -730,7 +730,10 @@ class EvidenceQuery:
             origin = next(iter(source.provenance_basis["lineage"]), {})
             status, reason = (source.status, source.reason_code) if origin.get("blob_sha") == pin["sha256"] else (
                 "UNKNOWN", "DEPENDENCY_PIN_UNPROVEN")
-            integrity = self._original_integrity(pin, origin) if status == "ELIGIBLE" else None
+            # Every acquired original this operand was derived from is checked against its own published digest.
+            integrity = next(filter(None, (
+                self._original_integrity({"artifact_ref": node["artifact_ref"], "sha256": node["blob_sha"]}, node)
+                for node in source.provenance_basis["lineage"])), None) if status == "ELIGIBLE" else None
             if integrity:
                 status, reason = "UNKNOWN", integrity["reason_code"]
             upstream = source.provenance_basis.get("inputs", ())

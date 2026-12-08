@@ -101,8 +101,6 @@ class LostOriginals(unittest.TestCase):
     def test_damaged_original_takes_the_readings_computed_from_it(self):
         self.comparison(derived=False)
 
-    # Open at e217d76: only the operand itself is checked, so a damaged original behind a derived copy keeps its support.
-    @unittest.expectedFailure
     def test_damaged_original_behind_a_derived_copy_takes_the_readings_computed_from_the_copy(self):
         self.comparison(derived=True)
 

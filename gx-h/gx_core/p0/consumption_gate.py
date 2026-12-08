@@ -876,27 +876,18 @@ def _query_eligibility_rows(
             from . import v62_sources, v621_policy
             cursor = v62_sources.head_seq(conn) if through_event is None else through_event
             evidence = v62_sources.EvidenceQuery(conn, run_id, cursor, v621_policy.pinned(conn, run_id), "LEAD")
-            # A member's records are those kept on the artifacts this lookup found. A record kept on another artifact
-            # joins them when its structure key is that artifact's own content: the same structure published again,
-            # whose refutation follows it. A key taken from another file, such as the backbone a sequence was designed
-            # on, does not bring in the records of other designs.
-            found = json.dumps(sorted({r["artifact_ref"] for r in raw_rows if r["artifact_ref"]}
-                                      | {r["cohort_artifact_ref"] for r in raw_rows if r["cohort_artifact_ref"]}))
             grouped: dict[tuple[str, str, str], list[dict[str, Any]]] = {}
             for mid, ssha, csha in sorted(keys):
                 all_for_key = conn.execute(
                     f"""
                     SELECT l.* FROM p0_consumption_eligibility_log AS l
                     WHERE run_id=? AND downstream_purpose=? AND member_id=? AND structure_sha256=? AND criteria_sha256=?
-                    AND (l.artifact_ref IN (SELECT value FROM json_each(?))
-                         OR l.cohort_artifact_ref IN (SELECT value FROM json_each(?))
-                         OR l.structure_sha256 = (SELECT c.sha256 FROM artifacts c WHERE c.artifact_ref=l.artifact_ref))
                     AND NOT EXISTS (SELECT 1 FROM artifacts a WHERE a.artifact_ref=l.artifact_ref
                                     AND a.put_by='gx_consumption_gate')
                     {ev_clause}
                     ORDER BY settlement_event_id ASC, log_id ASC
                     """,
-                    (run_id, purpose, mid, ssha, csha, found, found, *ev_args),
+                    (run_id, purpose, mid, ssha, csha, *ev_args),
                 ).fetchall()
                 valid = [dict(r) for r in all_for_key if not r["receipt_artifact_ref"] or
                          evidence.source(r["receipt_artifact_ref"]).reason_code != "SOURCE_RETRACTED"]

@@ -1,6 +1,7 @@
 """Versioned, receipt-backed conditions on preplanned scientific Jobs."""
 import json
 import math
+from itertools import islice
 
 from ..artifacts.service import ArtifactService
 from ..domain import ids
@@ -88,10 +89,12 @@ def _approved(conn, run_id, node_id, gate, reference):
         (run_id, node_id, reference, ids.sha256_of_obj(gate))).fetchone() is not None
 
 
-def _fact(document, pointer):
+def _path(document, pointer):
+    """Every value a JSON Pointer passes through: the document first, the value it names last."""
     if not pointer.startswith("/"):
         raise SchemaInvalid("An observation condition must name a JSON field using a JSON Pointer")
     value = document
+    yield value
     for token in pointer[1:].split("/"):
         token = token.replace("~1", "/").replace("~0", "~")
         if isinstance(value, list):
@@ -102,7 +105,25 @@ def _fact(document, pointer):
             value = value[token]
         else:
             raise KeyError(token)
+        yield value
+
+
+def _fact(document, pointer):
+    for value in _path(document, pointer):
+        pass
     return value
+
+
+def _record_at(document, pointer):
+    """The innermost object that encloses the field a JSON Pointer names, as far as the document has that path."""
+    record = None
+    try:
+        for value in islice(_path(document, pointer), pointer.count("/")):
+            if isinstance(value, dict):
+                record = value
+    except (KeyError, IndexError):
+        pass
+    return record
 
 
 def _source_pin(conn, run_id, gate, observation):

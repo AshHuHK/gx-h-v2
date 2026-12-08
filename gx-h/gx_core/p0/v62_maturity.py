@@ -13,6 +13,7 @@ from ..artifacts.service import ArtifactService
 from ..domain import clock, ids
 from ..errors import SchemaInvalid, ScopeDenied
 from ..persistence import store
+from .v62_evidence import _fact
 from .v62_outputs import PREDICTION_TARGET_NATURE
 
 
@@ -103,17 +104,10 @@ def _measurement(conn, ref, pointer):
 
 def _scalar_at(value, pointer):
     metric = value.get("schema") if isinstance(value, dict) else None
-    for part in pointer[1:].split("/"):
-        key = part.replace("~1", "/").replace("~0", "~")
-        if isinstance(value, dict) and key in value:
-            value = value[key]
-        elif isinstance(value, list) and re.fullmatch(r"0|[1-9][0-9]*", key) and len(key) <= len(str(len(value))):
-            index = int(key)
-            if index >= len(value):
-                return None, metric
-            value = value[index]
-        else:
-            return None, metric
+    try:
+        value = _fact(value, pointer)
+    except (KeyError, IndexError, ValueError, SchemaInvalid):
+        return None, metric
     return (value if _finite(value) else None), metric
 
 

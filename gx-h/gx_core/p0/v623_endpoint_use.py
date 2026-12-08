@@ -4,6 +4,7 @@ import re
 
 from ..artifacts.service import ArtifactService
 from ..errors import SchemaInvalid, ScopeDenied
+from .v62_evidence import _path, _record_at
 
 
 FIELDS = ("comparison_plan", "comparison_id", "disposition", "metric_refs", "affected_scope", "stop_reason")
@@ -217,38 +218,6 @@ def _entry_tokens(entry):
     return pairs
 
 
-def _resolve_json_pointer_ancestors(doc, pointer):
-    """Walk an RFC 6901 JSON Pointer inside `doc`, returning ancestor nodes from nearest container outward.
-
-    Strictly follows the pointer's own path (e.g. `/samples/0/score` -> `[doc['samples'][0], doc['samples'], doc]`),
-    so object attribution binds to `samples[0]` and NEVER crosses over to sibling arrays such as `candidates`.
-    """
-    if not isinstance(doc, (dict, list)) or not isinstance(pointer, str) or not pointer.startswith("/"):
-        return None
-    tokens = [
-        part.replace("~1", "/").replace("~0", "~")
-        for part in pointer.lstrip("/").split("/")
-    ]
-    if not tokens:
-        return None
-    chain = [doc]
-    cur = doc
-    for tok in tokens:
-        if isinstance(cur, dict) and tok in cur:
-            cur = cur[tok]
-            chain.append(cur)
-        elif isinstance(cur, list) and tok.isdigit():
-            idx = int(tok)
-            if 0 <= idx < len(cur):
-                cur = cur[idx]
-                chain.append(cur)
-            else:
-                return None
-        else:
-            return None
-    return list(reversed(chain))
-
-
 def _extract_subject_index(conn, run_id, metric_details, by_source, *, extra_artifact_refs=()):
     """Map visible metrics and sources to their unambiguous candidate/sample/specimen identities."""
     assets = ArtifactService(conn)
@@ -327,8 +296,11 @@ def _extract_subject_index(conn, run_id, metric_details, by_source, *, extra_art
             if isinstance(doc, dict):
                 multi_ptr = len(pointer_candidates) > 1
                 for ptr in pointer_candidates:
-                    ancestors = _resolve_json_pointer_ancestors(doc, ptr)
-                    if not ancestors:
+                    # The pointer's own path, nearest first: `/samples/0/score` binds to `samples[0]`
+                    # and never crosses over to a sibling array such as `candidates`.
+                    try:
+                        ancestors = list(_path(doc, ptr))[::-1]
+                    except (KeyError, IndexError):
                         continue
                     # Walk from nearest container outward, checking non-root dict ancestors first.
                     non_root = ancestors[:-1]
@@ -495,27 +467,6 @@ def _normalize_source_type(raw):
     return None
 
 
-def _resolve_pointer_container(doc, pointer):
-    """Return the enclosing dict/row referenced by a JSON pointer (read-only, no recomputation)."""
-    if not isinstance(doc, (dict, list)) or not isinstance(pointer, str) or not pointer.startswith("/"):
-        return None
-    parts = [p.replace("~1", "/").replace("~0", "~") for p in pointer.lstrip("/").split("/") if p != ""]
-    if not parts:
-        return doc if isinstance(doc, dict) else None
-    cur = doc
-    last_dict = doc if isinstance(doc, dict) else None
-    for part in parts[:-1]:
-        if isinstance(cur, dict) and part in cur:
-            cur = cur[part]
-        elif isinstance(cur, list) and part.isdigit() and 0 <= int(part) < len(cur):
-            cur = cur[int(part)]
-        else:
-            break
-        if isinstance(cur, dict):
-            last_dict = cur
-    return last_dict
-
-
 def extract_doc_conditions(doc):
     conds = {}
     if not isinstance(doc, dict):
@@ -532,7 +483,7 @@ def extract_doc_conditions(doc):
 
 def _extract_operand_provenance(art_doc, ptr, value, *, role, default_unit=None, source_ref=None):
     """Extract per-operand object, conditions, unit, and source from an operand JSON pointer."""
-    op_doc = _resolve_pointer_container(art_doc, ptr) if (art_doc is not None and isinstance(ptr, str) and ptr.startswith("/")) else None
+    op_doc = _record_at(art_doc, ptr) if (art_doc is not None and isinstance(ptr, str) and ptr.startswith("/")) else None
     obj_label = None
     if isinstance(op_doc, dict):
         pairs = _entry_tokens(op_doc)
@@ -661,7 +612,8 @@ def _resolve_reading_provenance(conn, run_id, detail, src, *, as_of_seq, manifes
         or selectors.get("json_pointer")
         or (None if is_multi_operand else next((v for v in selectors.values() if isinstance(v, str) and v.startswith("/")), None))
     )
-    row_doc = _resolve_pointer_container(art_doc, primary_ptr) if (art_doc is not None and primary_ptr) else None
+    row_doc = (_record_at(art_doc, primary_ptr)
+               if art_doc is not None and isinstance(primary_ptr, str) and primary_ptr.startswith("/") else None)
 
     decl = {}
     metric_spec = {}

@@ -128,9 +128,6 @@ class BindingRepresentations(unittest.TestCase):
             with self.subTest(binder=binder):
                 self.exercise(reverse=True, binder=binder)
 
-    # Open at e217d76: the recorded edges are listed in the key order of the mapping the method returned.
-    # Not a Stage 0 item; the order of input_edges is settled with M2.
-    @unittest.expectedFailure
     def test_binding_returned_in_another_key_order_records_the_same_edges(self):
         for binder in ANOTHER_KEY_ORDER:
             self.exercise(reverse=True, binder=binder)

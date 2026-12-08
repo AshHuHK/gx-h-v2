@@ -77,23 +77,23 @@ def _roles(method, count):
     return roles
 
 
+def _in_declared_order(method, bound):
+    """The roles of a binding in the order its method declares its inputs; any other role follows, by name.
+
+    The order is the method's own, so it is the same however the mapping of the binding was built.
+    """
+    declared = [role for role in manifest.ordered_input_roles(method) if role in bound]
+    return [*declared, *sorted(set(bound).difference(declared))]
+
+
 def _effective_bound_ports(method, actual_bindings, caller_inputs):
     """Align actual bound role->ref entries with argv_template order, skipping padded optional aliases."""
-    ordered_roles = manifest.ordered_input_roles(method)
     if not isinstance(actual_bindings, dict) or not actual_bindings:
         return [], []
     caller_counts = Counter(caller_inputs)
     used_counts: Counter[str] = Counter()
     is_padded_optional = len(actual_bindings) > len(caller_inputs)
-    ordered_items: list[tuple[str, str]] = []
-    seen_r: set[str] = set()
-    for r in ordered_roles:
-        if r in actual_bindings:
-            ordered_items.append((r, actual_bindings[r]))
-            seen_r.add(r)
-    for r, ref in actual_bindings.items():
-        if r not in seen_r:
-            ordered_items.append((r, ref))
+    ordered_items = [(r, actual_bindings[r]) for r in _in_declared_order(method, actual_bindings)]
     bound_roles: list[str] = []
     bound_refs: list[str] = []
     for r, ref in ordered_items:
@@ -718,13 +718,15 @@ def _check_bound_edge(conn, run_id, cap, edge, *, manifest_doc, member_id):
 
 def bind_inputs(conn, run_id, cap, method, refs, parameters, *, writable, module_binding=None, visible_refs=(),
                 condition_inputs=None, science_contract=None, graph_inputs=None, bound_edges=None):
-    params = manifest.effective_parameters(method["manifest"], parameters)
+    declared = method["manifest"]
+    params = manifest.effective_parameters(declared, parameters)
     provider = goal_plugins.method(conn, run_id, cap, module_binding=module_binding)
     selected = {}
     if provider and provider.bind:
         ctx = v6_method_context.MethodContext(conn, run_id, refs, writable=writable, visible_refs=visible_refs,
                                               method_reference=cap)
         bound, params = v6_method_context.invoke(provider.bind, ctx, cap, list(ctx.inputs), params)
+        bound = {role: bound[role] for role in _in_declared_order(declared, bound)}
         selected = ctx.selected_slots
         if condition_inputs is not None:
             condition_inputs.update({role: ctx.condition_inputs[ref] for role, ref in bound.items()
@@ -737,8 +739,7 @@ def bind_inputs(conn, run_id, cap, method, refs, parameters, *, writable, module
                     refs.append(ref)
     else:
         bound = {role: v6_method_context.InputReference(refs[index], index)
-                 for index, role in enumerate(_roles(method["manifest"], len(refs)))}
-    declared = method["manifest"]
+                 for index, role in enumerate(_roles(declared, len(refs)))}
     eff_roles, eff_refs = _effective_bound_ports(declared, bound, refs)
     if eff_roles:
         _forbid_derived_on_prediction_ports(conn, run_id, cap, declared, eff_roles, eff_refs, {})

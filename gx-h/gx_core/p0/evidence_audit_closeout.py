@@ -35,9 +35,9 @@ from ..errors import GxError
 from ..persistence import store
 from .scientific_readings import Reading, document_scales
 from .scientific_readings import frozen_criteria as _parse_criteria_doc
-from .v62_outputs import (CONSENSUS_REPORTS, POSE_METRIC as _POSE_METRIC, SITE_METRICS as _SITE_METRICS,
+from .v62_outputs import (ASSESSOR, CONSENSUS_REPORTS, POSE_METRIC as _POSE_METRIC, SITE_METRICS as _SITE_METRICS,
                           _is_coordinate_item, consensus_assessment, frozen_rules, pose_reading, reading_assessment,
-                          recorded_readings, score_scale, stated_assessment)
+                          reassessed_readings, recorded_readings, score_scale, stated_assessment)
 from . import (consumption_gate, evaluation_roles, handoff_adapters, manifest, molecule_adjudication, scientific_units,
                upgrade_flags)
 
@@ -3037,6 +3037,30 @@ def append_evidence_table_markdown(lines, evidence_table: Mapping[str, Any], *, 
     lines.append("")
 
 
+def _settled_manifests(conn, run_id, through_event):
+    """(job, manifest) for each job of the run settled through the cursor. The manifest is None where the recorded
+    digests of its admission or completion do not hold."""
+    jobs = [row[0] for row in conn.execute(
+        "SELECT m.job_id FROM p0_execution_manifests m JOIN jobs j ON j.job_id=m.job_id"
+        " WHERE j.run_id=? ORDER BY m.job_id", (run_id,))]
+    for job in jobs:
+        if _job_settled_through_event(conn, run_id, job, through_event):
+            try:
+                yield job, manifest.read_manifest(conn, job)
+            except GxError:
+                yield job, None
+
+
+def _archived_table(claimed_result):
+    table = claimed_result.get("evidence_table")
+    return table if isinstance(table, Mapping) else {}
+
+
+def _verdicts(adjudications):
+    return [[m.get("canonical_entity_key"), m.get("molecule_verdict")]
+            for m in adjudications or () if isinstance(m, Mapping)]
+
+
 def verify_gate11_snapshot_integrity(
     conn: sqlite3.Connection,
     run_id: str,
@@ -3044,65 +3068,130 @@ def verify_gate11_snapshot_integrity(
     claimed_result: Mapping[str, Any],
     through_event: int | None = None,
 ) -> dict[str, Any]:
-    """Gate 11 offline independent recomputation to detect tampering of promotable_candidates or adjudication digest.
+    """Gate 11 tamper check of an archived result. It compares digests and evaluates nothing again.
 
-    Formal report export NEVER calls this to fabricate a second set of conclusions; this is strictly an
-    independent offline integrity audit against frozen criteria and original evidence at the exact `through_event`.
+    The archived evidence table must hash to the digest it carries, and the result's headline facts must be that
+    table's. A table read at the closing event must be the one the run was closed on: the closing decision
+    recorded its digest, taken before the table had a cursor. The sealed record of each job settled through the
+    cursor must hash to its recorded digests. Whether the present evaluator would conclude the same is another
+    question, which `reevaluate_snapshot` answers.
     """
-    recomputed = build_evidence_table(conn, run_id, through_event=through_event)
-    expected_prom = list(recomputed["summary_facts"]["promotable_candidates"])
-    expected_adjs = list(recomputed["molecule_adjudications"])
-    expected_digest = str(recomputed["evidence_table_digest"])
-
-    claimed_et = claimed_result.get("evidence_table") if isinstance(claimed_result.get("evidence_table"), Mapping) else {}
-    claimed_facts = claimed_et.get("summary_facts") if isinstance(claimed_et.get("summary_facts"), Mapping) else {}
-    claimed_prom = claimed_result.get("promotable_candidates")
-    if claimed_prom is None:
-        claimed_prom = claimed_facts.get("promotable_candidates")
-    claimed_prom_list = sorted(str(x) for x in (claimed_prom or ()))
-
-    claimed_adjs = claimed_result.get("molecule_adjudications")
-    if claimed_adjs is None:
-        claimed_adjs = claimed_et.get("molecule_adjudications")
-    claimed_digest = str(
-        claimed_result.get("evidence_table_digest")
-        or claimed_et.get("evidence_table_digest")
-        or ""
-    )
-
+    table = _archived_table(claimed_result)
+    body = {key: value for key, value in table.items() if key != "evidence_table_digest"}
+    facts = table.get("summary_facts") if isinstance(table.get("summary_facts"), Mapping) else {}
+    carried = table.get("evidence_table_digest")
     mismatches: list[dict[str, Any]] = []
-    scope_required = recomputed["summary_facts"]["promotable_candidates_scope_required"]
-    claimed_scope = claimed_result.get("promotable_candidates_scope_required", claimed_facts.get("promotable_candidates_scope_required", False))
-    if claimed_scope != scope_required:
-        mismatches.append({"field": "promotable_candidates_scope_required", "claimed": claimed_scope, "recomputed": scope_required})
-    if claimed_prom_list != sorted(expected_prom):
-        mismatches.append({
-            "field": "promotable_candidates",
-            "claimed": claimed_prom_list,
-            "recomputed": sorted(expected_prom),
-        })
-    if claimed_adjs is not None and list(claimed_adjs) != expected_adjs:
-        mismatches.append({
-            "field": "molecule_adjudications",
-            "claimed_verdicts": [(m.get("canonical_entity_key"), m.get("molecule_verdict")) for m in claimed_adjs if isinstance(m, Mapping)],
-            "recomputed_verdicts": [(m.get("canonical_entity_key"), m.get("molecule_verdict")) for m in expected_adjs],
-        })
-    if claimed_digest and claimed_digest != expected_digest:
-        mismatches.append({
-            "field": "evidence_table_digest",
-            "claimed": claimed_digest,
-            "recomputed": expected_digest,
-        })
+
+    def expect(field, claimed, recorded):
+        if claimed != recorded:
+            mismatches.append({"field": field, "claimed": claimed, "recorded": recorded})
+
+    if table:
+        expect("evidence_table", carried, ids.sha256_of_obj(body))
+        if through_event is not None:
+            expect("through_event", table.get("through_event"), through_event)
+
+    # The result repeats the table's headline facts beside it.
+    if claimed_result.get("evidence_table_digest"):
+        expect("evidence_table_digest", claimed_result["evidence_table_digest"], carried)
+    if "promotable_candidates_scope_required" in claimed_result:
+        expect("promotable_candidates_scope_required", claimed_result["promotable_candidates_scope_required"],
+               facts.get("promotable_candidates_scope_required", False))
+    if claimed_result.get("promotable_candidates") is not None:
+        expect("promotable_candidates", sorted(str(x) for x in claimed_result["promotable_candidates"]),
+               sorted(str(x) for x in facts.get("promotable_candidates") or ()))
+    claimed_adjs = claimed_result.get("molecule_adjudications")
+    if claimed_adjs is not None and list(claimed_adjs) != list(table.get("molecule_adjudications") or ()):
+        mismatches.append({"field": "molecule_adjudications", "claimed_verdicts": _verdicts(claimed_adjs),
+                           "recorded_verdicts": _verdicts(table.get("molecule_adjudications"))})
+
+    from .research_report import completed_close
+    cursor = table.get("through_event") if table else through_event
+    close = completed_close(conn, run_id, as_of_seq=cursor) if isinstance(cursor, int) else None
+    closing_digest = None
+    if close and close["closed_event"] == cursor:
+        receipt = conn.execute("SELECT receipt_json FROM v6_decisions WHERE run_id=? AND decision_ref=?",
+                               (run_id, close["decision_ref"])).fetchone()
+        closing_digest = json.loads(receipt[0]).get("evidence_table_digest")
+        if closing_digest is not None:
+            # The closing decision took the digest of the table before the table had a cursor.
+            expect("closing_decision_digest",
+                   ids.sha256_of_obj({**body, "through_event": None}) if table else None, closing_digest)
+
+    sealed_records = 0
+    for job, proof in _settled_manifests(conn, run_id, through_event):
+        sealed_records += 1
+        if proof is None:
+            mismatches.append({"field": "sealed_record", "job_id": job})
     return {
-        "gate": "Gate11_OfflineIndependentRecomputation",
+        "gate": "Gate11_SnapshotDigests",
         "run_id": run_id,
         "through_event": through_event,
         "integrity_ok": not mismatches,
         "tamper_detected": bool(mismatches),
         "mismatches": mismatches,
-        "recomputed_digest": expected_digest,
-        "recomputed_promotable_candidates": expected_prom,
-        "recomputed_molecule_adjudications": expected_adjs,
+        "checked": {"evidence_table": bool(table), "closing_decision_digest": closing_digest is not None,
+                    "sealed_records": sealed_records},
+    }
+
+
+def _conclusion(table):
+    """What a table concludes and the versions it states for itself."""
+    facts = table.get("summary_facts") if isinstance(table.get("summary_facts"), Mapping) else {}
+    return {
+        "evidence_table_digest": table.get("evidence_table_digest"),
+        "promotable_candidates": sorted(str(x) for x in facts.get("promotable_candidates") or ()),
+        "promotable_candidates_scope_required": facts.get("promotable_candidates_scope_required", False),
+        "molecule_verdicts": _verdicts(table.get("molecule_adjudications")),
+        "versions": {"evidence_table": table.get("schema"),
+                     **{key: table[key] for key in ("confidence_gate_reading", "metric_scale_reading")
+                        if key in table}},
+    }
+
+
+def reevaluate_snapshot(
+    conn: sqlite3.Connection,
+    run_id: str,
+    *,
+    claimed_result: Mapping[str, Any],
+    through_event: int | None = None,
+    gate_reading: int | None = None,
+    scale_reading: int | None = None,
+) -> dict[str, Any]:
+    """What the present evaluator concludes at the cursor, beside what an archived result concluded.
+
+    This is the explicit cross-version operation. A difference here says that the evaluator has changed. It does
+    not say that the archive was altered: `verify_gate11_snapshot_integrity` answers that from digests. The
+    present table is built at `through_event`, under the reading versions the caller names for what no record
+    answers. Each side states the versions it was produced under. The readings that jobs recorded when they
+    settled are also assessed again, each from the two sides its record holds, and listed where the present
+    assessor answers otherwise. The recorded verdicts stand, and nothing is written.
+    """
+    archived = _conclusion(_archived_table(claimed_result))
+    current = _conclusion(build_evidence_table(conn, run_id, through_event=through_event,
+                                               gate_reading=gate_reading, scale_reading=scale_reading))
+    current["versions"]["reading_assessor"] = ASSESSOR
+    differences = [{"field": field, "archived": archived[field], "current": current[field]}
+                   for field in ("promotable_candidates_scope_required", "promotable_candidates", "molecule_verdicts",
+                                 "evidence_table_digest") if archived[field] != current[field]]
+    assessed, changed = 0, []
+    for job, proof in _settled_manifests(conn, run_id, through_event):
+        for output, pointer, row, assessor, status in reassessed_readings((proof or {}).get("completion")):
+            assessed += 1
+            if status != row["status"]:
+                changed.append({"job_id": job, "output_name": output.get("output_name"), "source_pointer": pointer,
+                                "frozen_clause": row["frozen_clause"], "metric_id": row["metric_id"],
+                                "recorded": {"status": row["status"], "assessor": assessor},
+                                "current": {"status": status, "assessor": ASSESSOR}})
+    return {
+        "operation": "gx.snapshot_reevaluation/1",
+        "run_id": run_id,
+        "through_event": through_event,
+        "archived": archived,
+        "current": current,
+        "differences": differences,
+        "same_conclusion": all(d["field"] == "evidence_table_digest" for d in differences),
+        "recorded_readings": {"assessed": assessed, "differences": changed},
     }
 
 

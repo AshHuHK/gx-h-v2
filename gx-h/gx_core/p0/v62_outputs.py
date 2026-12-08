@@ -634,6 +634,23 @@ def stated_assessment(observation):
                   Criterion(OPERATORS.get(str(operator), str(operator)), float(threshold), stated))
 
 
+def reassessed_readings(completion):
+    """(output, pointer, row, assessor, status) for each reading a sealed completion recorded.
+
+    `assessor` is the version that recorded the row. `status` is what the present assessor gives the two sides
+    the row holds. The record holds both sides, so no output is read again.
+    """
+    from .scientific_readings import Reading, Scale
+    for output in (completion or {}).get("outputs", ()):
+        recorded = output.get("reading_assessments") or {}
+        for pointer, rows in recorded.get("readings", {}).items():
+            for row in rows:
+                reading = Reading(row["value"], Scale(row["unit"], row["comparison_unit"], row["quantity_kind"]))
+                rule = dict(operator=row["operator"], threshold=row["threshold"], unit=row["threshold_unit"],
+                            quantity_kind=row["threshold_quantity_kind"])
+                yield output, pointer, row, recorded.get("assessor"), _assess(reading, rule)
+
+
 def _row(clause, metric, reading, rule):
     return dict(_both_sides(clause, metric, reading, rule), status=_assess(reading, rule))
 

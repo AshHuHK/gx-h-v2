@@ -3,6 +3,7 @@
 Each end-to-end case runs a registered CPU method, settles its output, closes the run and
 compares the settlement delivered to the Lead with the exported evidence table.
 """
+import math
 import operator
 import tempfile
 import unittest
@@ -29,7 +30,9 @@ NOTATIONS = {
     "temperature": {"K": (1, 0), "degC": (1, Fraction("273.15")), "°C": (1, Fraction("273.15"))},
 }
 UNTYPED = ("concentration", "duration", "fraction", "length")
-ANGLES = ("arcmin", "deg", "degree", "mrad", "rad", "radian")
+# angle unit -> (rational factor, power of π) of one such unit in radians
+ANGLES = {"rad": (Fraction(1), 0), "radian": (Fraction(1), 0), "mrad": (Fraction(1, 1000), 0),
+          "deg": (Fraction(1, 180), 1), "degree": (Fraction(1, 180), 1), "arcmin": (Fraction(1, 10800), 1)}
 PLAIN = ("%", "1", "ratio")
 KINDS = ("count", "coverage", "frequency", "length")
 COMPARE = {"<=": operator.le, ">=": operator.ge, "<": operator.lt, ">": operator.gt,
@@ -90,18 +93,26 @@ def kinds(draw):
 
 @st.composite
 def angles(draw):
-    """An angle against a plain number is not comparable; an angle against its own unit is."""
-    arrangement = draw(st.sampled_from(("angle_reading", "angle_threshold", "angle_kind", "same_unit")))
-    angle, plain = draw(st.sampled_from(ANGLES)), draw(st.sampled_from(PLAIN))
+    """An angle against a plain number is not comparable; an angle against an angle is, in any two angle units."""
+    arrangement = draw(st.sampled_from(("angle_reading", "angle_threshold", "angle_kind", "same_unit", "other_unit")))
+    angle, plain = draw(st.sampled_from(sorted(ANGLES))), draw(st.sampled_from(PLAIN))
+    scale = draw(st.sampled_from(sorted(set(ANGLES) - {angle}))) if arrangement == "other_unit" else angle
     value, threshold = draw(st.integers(1, 720)), draw(st.integers(1, 720))
     relation = draw(st.sampled_from(sorted(COMPARE)))
-    rule = dict(operator=relation, threshold=threshold, unit=plain if arrangement == "angle_reading" else angle)
+    rule = dict(operator=relation, threshold=threshold, unit=plain if arrangement == "angle_reading" else scale)
     if arrangement == "angle_kind":
         rule["quantity_kind"] = "angle"
     reading = dict(value=value, unit=plain if arrangement == "angle_threshold" else angle)
-    comparable = arrangement in ("angle_kind", "same_unit")
+    # Both sides in radians. Degrees against arc minutes compare exactly; across π no two integers are equal,
+    # so that comparison is drawn away from the boundary.
+    (factor, power), (other, exponent) = ANGLES[angle], ANGLES[scale]
+    left, right = value * factor, threshold * other
+    if power != exponent:
+        left, right = float(left) * math.pi ** power, float(right) * math.pi ** exponent
+        assume(abs(left - right) > 1e-9 * max(left, right))
+    comparable = arrangement in ("angle_kind", "same_unit", "other_unit")
     return dict(reading=reading, rule=rule,
-                expected=("MET" if COMPARE[relation](value, threshold) else "UNMET") if comparable else "UNASSESSED")
+                expected=("MET" if COMPARE[relation](left, right) else "UNMET") if comparable else "UNASSESSED")
 
 
 def settle(document, claims):

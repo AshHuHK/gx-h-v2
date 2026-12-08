@@ -986,6 +986,10 @@ def build_evidence_table(
         return next((o for o in sealed_job(job).get("completion", {}).get("outputs", ())
                      if o["artifact_ref"] == ref and o["sha256"] == digest), {})
 
+    def sealed_readings(job, output, criteria_sha):
+        """What the job recorded when it settled for the readings of one of its sealed outputs."""
+        return recorded_readings(sealed_job(job).get("completion"), output.get("output_name"), criteria_sha)
+
     default_frozen, criteria_by_sha, criteria_by_ref = _extract_criteria_index(
         conn, assets, run_id, through_event=through_event
     )
@@ -1276,8 +1280,9 @@ def build_evidence_table(
                     note_txt = None
                     valid_rmsd = (isinstance(rmsd_val, (int, float)) and math.isfinite(float(rmsd_val))
                                   and (not direct_required or not isinstance(rmsd_val, bool) and rmsd_val >= 0))
-                    measured = (consensus_assessment(recorded_readings(sealed_report, ec3_criteria.get("criteria_sha256")),
-                                                     mol_index, rmsd_val, thr_val)["status"]
+                    measured = (consensus_assessment(
+                        sealed_readings(job_id, sealed_report, ec3_criteria.get("criteria_sha256")),
+                        mol_index, rmsd_val, thr_val)["status"]
                                 if valid_rmsd and thr_val is not None else None)
                     measured_unmet = measured is not None and not crit_unresolved and measured != "MET"
                     if disp == "CONTRADICTED" or raw_stat == "CONTRADICTED":
@@ -1466,7 +1471,7 @@ def build_evidence_table(
                     job_rules[job_id, crit_sha] = frozen_rules(eval_criteria, contract=contract, criteria_sha=crit_sha,
                                                                reading=gate_reading)
                 required_metrics = job_rules[job_id, crit_sha]["required"]
-                recorded = recorded_readings(sealed_cohort, crit_sha)
+                recorded = sealed_readings(job_id, sealed_cohort, crit_sha)
                 ts_sha = lineage.get("target_spec_sha256") or eval_criteria.get("target_spec_sha256") or doc.get("target_spec_sha256")
                 struct_info = cand.get("structure") if isinstance(cand.get("structure"), dict) else {}
                 pred_struct_sha = (
@@ -3192,10 +3197,10 @@ def reevaluate_snapshot(
                                  "evidence_table_digest") if archived and archived[field] != current[field]]
     assessed, changed = 0, []
     for job, proof in _settled_manifests(conn, run_id, through_event):
-        for output, pointer, row, assessor, status in reassessed_readings((proof or {}).get("completion")):
+        for output_name, pointer, row, assessor, status in reassessed_readings((proof or {}).get("completion")):
             assessed += 1
             if status != row["status"]:
-                changed.append({"job_id": job, "output_name": output.get("output_name"), "source_pointer": pointer,
+                changed.append({"job_id": job, "output_name": output_name, "source_pointer": pointer,
                                 "frozen_clause": row["frozen_clause"], "metric_id": row["metric_id"],
                                 "recorded": {"status": row["status"], "assessor": assessor},
                                 "current": {"status": status, "assessor": ASSESSOR}})

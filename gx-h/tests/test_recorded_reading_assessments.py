@@ -77,15 +77,18 @@ class SettledCohort(unittest.TestCase):
         self.assertLessEqual({"confidence_gates/0", "confidence_gates/1", "pose_preservation"},
                              rules["required"].keys())
 
-    def test_sealed_cohort_keeps_both_sides_of_each_comparison_and_the_assessor(self):
+    def test_sealed_completion_keeps_both_sides_of_each_comparison_and_the_assessor(self):
         sealed = manifest.read_manifest(self.db, self.case["job_id"])
         cohort = next(o for o in sealed["completion"]["outputs"] if o["kind"] in v62_outputs.COHORT_KINDS)
-        recorded = cohort["reading_assessments"]
+        recorded = sealed["completion"]["reading_assessments"]
         self.assertEqual((recorded["assessor"], recorded["criteria_sha256"]),
                          (v62_outputs.ASSESSOR, sealed["admission"]["science_contract"]["criteria_sha256"]))
+        # The rows are filed under the output they were read from. The structures the job published have none.
+        self.assertEqual(list(recorded["outputs"]), [cohort["output_name"]])
+        readings = recorded["outputs"][cohort["output_name"]]
         fields = ("frozen_clause", "metric_id", "value", "unit", "comparison_unit", "operator", "threshold",
                   "threshold_unit", "status")
-        rows = [row for pointer in sorted(recorded["readings"]) for row in recorded["readings"][pointer]]
+        rows = [row for pointer in sorted(readings) for row in readings[pointer]]
         self.assertEqual({tuple(row[field] for field in fields) for row in rows}, {
             ("confidence_gates/0", "iptm", 20, "%", "%", ">=", .8, "1", "UNMET"),
             ("confidence_gates/0", "iptm", 90, "%", "%", ">=", .8, "1", "MET"),
@@ -98,8 +101,16 @@ class SettledCohort(unittest.TestCase):
             self.assertEqual(row["quantity_kind"], "length" if row["metric_id"] == POSE else None)
         # Each row is filed under the place in the published document where its value stands.
         document = json.loads(ArtifactService(self.db).read_bytes(cohort["artifact_ref"]))
-        for pointer, recorded_rows in recorded["readings"].items():
+        for pointer, recorded_rows in readings.items():
             self.assertEqual([row["value"] for row in recorded_rows], [at(document, pointer)])
+
+    def test_status_of_the_job_describes_its_outputs_and_states_no_assessment_of_them(self):
+        job = self.db.execute("SELECT * FROM jobs WHERE job_id=?", (self.case["job_id"],)).fetchone()
+        status = json.dumps(JobService(self.db).view(job))
+        self.assertIn("cohort.json", status)
+        # A row names its frozen clause, wherever it is kept.
+        for word in ("reading_assessments", "frozen_clause"):
+            self.assertNotIn(word, status)
 
     def test_table_reads_the_recorded_status_and_assesses_no_such_reading_again(self):
         plain = self.table()
@@ -174,10 +185,10 @@ class UnverifiableRecord(unittest.TestCase):
         self.assertEqual(read(), VERDICTS)
         completion = json.loads(db.execute("SELECT completion_json FROM p0_execution_manifests WHERE job_id=?",
                                            (case["job_id"],)).fetchone()[0])
-        cohort = next(o for o in completion["outputs"] if "reading_assessments" in o)
-        for rows in cohort["reading_assessments"]["readings"].values():
-            for row in rows:
-                row["status"] = "UNMET" if row["status"] == "MET" else "MET"
+        for readings in completion["reading_assessments"]["outputs"].values():
+            for rows in readings.values():
+                for row in rows:
+                    row["status"] = "UNMET" if row["status"] == "MET" else "MET"
         db.execute("UPDATE p0_execution_manifests SET completion_json=? WHERE job_id=?",
                    (json.dumps(completion), case["job_id"]))
         with patch.object(v62_outputs, "_assess", side_effect=AssertionError("the changed record was not consulted")):
@@ -255,12 +266,16 @@ class RecordedOrAssessed(unittest.TestCase):
         self.assertEqual((observed["status"], observed["threshold"], observed["threshold_unit"], observed["value"]),
                          ("OBSERVED_NO_THRESHOLD", None, "angstrom", 3.5))
 
-    def test_record_of_other_criteria_does_not_answer(self):
-        output = {"reading_assessments": {"assessor": v62_outputs.ASSESSOR, "criteria_sha256": "a" * 64,
-                                          "readings": self.recorded("UNMET")}}
-        self.assertEqual(v62_outputs.recorded_readings(output, "a" * 64), output["reading_assessments"]["readings"])
-        for other in (output, {}, None):
-            self.assertEqual(v62_outputs.recorded_readings(other, "b" * 64), {})
+    def test_record_of_other_criteria_or_of_another_output_does_not_answer(self):
+        completion = {"reading_assessments": {"assessor": v62_outputs.ASSESSOR, "criteria_sha256": "a" * 64,
+                                              "outputs": {"cohort.json": self.recorded("UNMET")}}}
+        self.assertEqual(v62_outputs.recorded_readings(completion, "cohort.json", "a" * 64),
+                         completion["reading_assessments"]["outputs"]["cohort.json"])
+        self.assertEqual(v62_outputs.recorded_readings(completion, "another.json", "a" * 64), {})
+        for other in (completion, {}, None):
+            self.assertEqual(v62_outputs.recorded_readings(other, "cohort.json", "b" * 64), {})
+        # A completion that recorded nothing answers nothing, also where no criteria could be resolved.
+        self.assertEqual(v62_outputs.recorded_readings({}, "cohort.json", None), {})
 
     def test_reading_the_verification_receipt_declares_unassessed_is_not_recorded(self):
         document = {"schema": "gx.candidate_cohort/4", "candidates": [
@@ -271,11 +286,13 @@ class RecordedOrAssessed(unittest.TestCase):
 
         def settle(receipt=None):
             output = {"kind": "gx_candidate_cohort", "sha256": "c" * 64, "output_name": "cohort.json"}
-            v62_outputs.assess_output_readings(
-                admission, [(output, "application/json", lambda: json.dumps(document).encode())],
+            entry = dict(output)
+            recorded = v62_outputs.assess_output_readings(
+                admission, [(entry, "application/json", lambda: json.dumps(document).encode())],
                 scientific_receipt=receipt)
+            self.assertEqual(entry, output)     # The entry that describes the output is left as it was published.
             return {pointer: [row["status"] for row in rows]
-                    for pointer, rows in output.get("reading_assessments", {}).get("readings", {}).items()}
+                    for pointer, rows in recorded["outputs"]["cohort.json"].items()}
 
         everything = {self.POINTER: ["MET"], "/candidates/1/scores/0/value": ["UNMET"],
                       "/candidates/1/raw_measurements/iptm": ["UNMET"]}
@@ -331,13 +348,14 @@ class ConsensusReport(unittest.TestCase):
                 outputs_contract=[{"name": name, "kind": "json_report", "required": True} for name in documents],
                 staged_files={name: json.dumps(document).encode() for name, document in documents.items()})
         self.assertEqual(job["status"], "SUCCEEDED")
-        outputs = {o["output_name"]: o for o in manifest.read_manifest(s.conn, "compare")["completion"]["outputs"]}
-        self.assertNotIn("reading_assessments", outputs["note.json"])
-        recorded = outputs["report.json"]["reading_assessments"]
+        completion = manifest.read_manifest(s.conn, "compare")["completion"]
+        self.assertEqual({o["output_name"] for o in completion["outputs"]}, set(documents))
+        recorded = completion["reading_assessments"]
         self.assertEqual((recorded["assessor"], recorded["criteria_sha256"]), (v62_outputs.ASSESSOR, pin))
+        self.assertEqual(list(recorded["outputs"]), ["report.json"])    # The note is no consensus report.
         self.assertEqual({pointer: [(row["frozen_clause"], row["value"], row["unit"], row["quantity_kind"],
                                      row["operator"], row["threshold"], row["threshold_unit"], row["status"])
-                                    for row in rows] for pointer, rows in recorded["readings"].items()},
+                                    for row in rows] for pointer, rows in recorded["outputs"]["report.json"].items()},
                          {f"/molecules/0/{self.METRIC}": [("inter_model_consensus", 1.3, "angstrom", "length", "<=", 2,
                                                           "angstrom", "MET")],
                           f"/molecules/1/{self.METRIC}": [("inter_model_consensus", 3.2, "angstrom", "length", "<=", 2,
@@ -374,10 +392,10 @@ class ConsensusReport(unittest.TestCase):
         def settle(rules, document, name="report.json", media="application/json"):
             output = {"kind": "json_report", "sha256": "c" * 64, "output_name": name}
             read = []
-            v62_outputs.assess_output_readings(
+            recorded = v62_outputs.assess_output_readings(
                 {"science_contract": {"criteria_sha256": "a" * 64, "criteria_rules": rules}},
                 [(output, media, lambda: read.append(name) or json.dumps(document).encode())])
-            return "reading_assessments" in output, bool(read)
+            return bool(recorded), bool(read)
 
         self.assertEqual(settle(rules, report), (True, True))
         self.assertEqual(settle(rules, {"schema": "gx.note/1", "molecules": report["molecules"]}), (False, True))

@@ -1943,6 +1943,7 @@ class JobService:
         prepared_logs: list[tuple[str, Any]] = []
         prepared_recovery = None
         science = {}
+        reading_assessments = None
         subscription = (admission or {}).get("research_condition_slice")
         prepared_sci_receipt = None
         sci_receipt_doc: dict[str, Any] | None = None
@@ -2063,9 +2064,9 @@ class JobService:
                                                                for entry, p, _ in prepared_outputs),
                                                      scientific_receipt=sci_receipt_doc):
                     science["required_claim_assessments"] = claims
-                assess_output_readings(admission, ((entry, p.media_type, p.staged_path.read_bytes)
-                                                   for entry, p, _ in prepared_outputs),
-                                       scientific_receipt=sci_receipt_doc)
+                reading_assessments = assess_output_readings(
+                    admission, ((entry, p.media_type, p.staged_path.read_bytes) for entry, p, _ in prepared_outputs),
+                    scientific_receipt=sci_receipt_doc)
             else:
                 runner_hashes = {}
 
@@ -2175,6 +2176,8 @@ class JobService:
                                 "group_leftover_ended", "orphans", "files_truncated") if key in outcome},
                     "gpu": outcome.get("gpu"),
                 }
+                if reading_assessments:
+                    record["reading_assessments"] = reading_assessments
                 if sci_receipt_meta is not None:
                     record["sci_verification_receipt"] = sci_receipt_meta
                     science["receipt"] = sci_receipt_meta

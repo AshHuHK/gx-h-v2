@@ -591,16 +591,16 @@ def _assess(reading, rule):
     return assess(reading, Criterion.frozen(rule))
 
 
-def recorded_readings(output, criteria_sha):
-    """{pointer: rows}: what a sealed output recorded at settlement for the criteria of this digest."""
-    recorded = (output or {}).get("reading_assessments") or {}
-    return recorded.get("readings", {}) if recorded.get("criteria_sha256") == criteria_sha else {}
+def recorded_readings(completion, output_name, criteria_sha):
+    """{pointer: rows}: what a sealed completion recorded for one of its outputs, for the criteria of this digest."""
+    recorded = (completion or {}).get("reading_assessments") or {}
+    return recorded.get("outputs", {}).get(output_name, {}) if recorded.get("criteria_sha256") == criteria_sha else {}
 
 
 def reading_assessment(recorded, pointer, clause, metric, reading, rule):
     """One reading beside one frozen rule, with its status.
 
-    The status is the one the output recorded for exactly these two sides when its job settled. Where no record
+    The status is the one recorded for exactly these two sides when the job settled. Where no record
     answers (an output settled before assessments were recorded, a rule its job did not freeze, a reading other
     than the published one) the same assessment is made now, and nothing is written back.
     """
@@ -635,20 +635,20 @@ def stated_assessment(observation):
 
 
 def reassessed_readings(completion):
-    """(output, pointer, row, assessor, status) for each reading a sealed completion recorded.
+    """(output name, pointer, row, assessor, status) for each reading a sealed completion recorded.
 
     `assessor` is the version that recorded the row. `status` is what the present assessor gives the two sides
     the row holds. The record holds both sides, so no output is read again.
     """
     from .scientific_readings import Reading, Scale
-    for output in (completion or {}).get("outputs", ()):
-        recorded = output.get("reading_assessments") or {}
-        for pointer, rows in recorded.get("readings", {}).items():
+    recorded = (completion or {}).get("reading_assessments") or {}
+    for output_name, readings in recorded.get("outputs", {}).items():
+        for pointer, rows in readings.items():
             for row in rows:
                 reading = Reading(row["value"], Scale(row["unit"], row["comparison_unit"], row["quantity_kind"]))
                 rule = dict(operator=row["operator"], threshold=row["threshold"], unit=row["threshold_unit"],
                             quantity_kind=row["threshold_quantity_kind"])
-                yield output, pointer, row, recorded.get("assessor"), _assess(reading, rule)
+                yield output_name, pointer, row, recorded.get("assessor"), _assess(reading, rule)
 
 
 def _row(clause, metric, reading, rule):
@@ -708,17 +708,19 @@ def assess_output_readings(admission, outputs, *, scientific_receipt=None):
     """Assess each reading of the job's outputs that a frozen rule names, once, before the job settles.
 
     The readings are the scores and the pose of each candidate of a cohort, and the direct inter-model RMSD of
-    each molecule of a consensus report. The output keeps its rows beside the scales it recorded: both sides of
-    each comparison, the status and the version of the assessor. The completion seals them with the output. A
-    reading that the job's verification receipt declares unassessed is left out, and so is an output that cannot
-    be read this way: such readings are assessed where they are read.
+    each molecule of a consensus report. The answer is what the completion seals: the version of the assessor, the
+    digest of the criteria, and for each output its rows by pointer, each row holding both sides of the comparison
+    and the status. It is kept apart from the entries that describe the outputs, because those are returned to
+    whoever asks for the job's status. A reading that the job's verification receipt declares unassessed is left
+    out, and so is an output that cannot be read this way: such readings are assessed where they are read.
     """
     contract = (admission or {}).get("science_contract") or {}
     rules = contract.get("criteria_rules")
     if not rules:
-        return
+        return None
     from .scientific_readings import document_scales
     unassessed = (scientific_receipt or {}).get("unassessed_measurements") or {}
+    assessed = {}
     for output, media_type, read_bytes in outputs:
         cohort = output["kind"] in COHORT_KINDS
         if not cohort and not ("consensus" in rules and _json_output(media_type, output["output_name"])):
@@ -735,8 +737,9 @@ def assess_output_readings(admission, outputs, *, scientific_receipt=None):
         except (GxError, AttributeError, KeyError, IndexError, TypeError, ValueError, ArithmeticError, OSError):
             continue
         if rows:
-            output["reading_assessments"] = {"assessor": ASSESSOR, "criteria_sha256": contract.get("criteria_sha256"),
-                                             "readings": rows}
+            assessed[output["output_name"]] = rows
+    return ({"assessor": ASSESSOR, "criteria_sha256": contract.get("criteria_sha256"), "outputs": assessed}
+            if assessed else None)
 
 
 def freeze_claim_bindings(conn, contract, bound, declarations, *, chemistry, criteria=None):

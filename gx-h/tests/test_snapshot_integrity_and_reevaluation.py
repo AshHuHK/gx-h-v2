@@ -193,10 +193,10 @@ class AlteredRecord(unittest.TestCase):
         self.assertTrue(verify()["integrity_ok"])
         completion = json.loads(db.execute("SELECT completion_json FROM p0_execution_manifests WHERE job_id=?",
                                            (case["job_id"],)).fetchone()[0])
-        cohort = next(o for o in completion["outputs"] if "reading_assessments" in o)
-        for rows in cohort["reading_assessments"]["readings"].values():
-            for row in rows:
-                row["status"] = "MET"
+        for readings in completion["reading_assessments"]["outputs"].values():
+            for rows in readings.values():
+                for row in rows:
+                    row["status"] = "MET"
         db.execute("UPDATE p0_execution_manifests SET completion_json=? WHERE job_id=?",
                    (json.dumps(completion), case["job_id"]))
         verdict = verify()

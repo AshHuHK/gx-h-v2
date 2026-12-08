@@ -944,8 +944,7 @@ def complete(conn, job_id):
            "measured": store.loads(row, "measured_json", {}), "gpu": out.get("gpu"),
            "outputs": [e for e in outputs if e["kind"] not in ("job_stdout", "job_stderr")],
            "logs": logs, "failure": out.get("failure"), "recovery_artifact": out.get("kept"),
-           **({"sci_verification_receipt": out["sci_verification_receipt"]}
-              if out.get("sci_verification_receipt") else {}),
+           **{key: out[key] for key in ("sci_verification_receipt", "reading_assessments") if out.get(key)},
            "current_at_completion": intent.job_current(conn, job_id)}
     if "output_declarations" in store.loads(head, "admission_json"):
         doc["schema"] = "gx.execution-manifest.completion/2"

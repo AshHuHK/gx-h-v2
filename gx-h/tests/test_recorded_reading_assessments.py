@@ -1,12 +1,19 @@
 """A cohort reading that a frozen rule names is assessed once, when its job settles, and every table reads that."""
 import json
+import tempfile
 import unittest
+from pathlib import Path
 from unittest.mock import patch
 
 from gx_core.artifacts import ArtifactService
-from gx_core.p0 import evidence_audit_closeout, manifest, scientific_units, v62_outputs
+from gx_core.domain import ids
+from gx_core.jobs.service import JobService
+from gx_core.p0 import evidence_audit_closeout, manifest, scientific_units, upgrade_flags, v62_outputs
 from gx_core.p0.scientific_readings import Reading, Scale, frozen_criteria
 from tests import test_confidence_gate_scales as scales
+from tests import test_track25_consensus_families as consensus
+from tests.test_phase1_commit1c import _run_real_job_settle
+from tests.test_wave3_integrated_upgrade import _attach_run_flags, _insert_published_json_artifact, _open_fresh_study
 
 POSE = v62_outputs.POSE_METRIC
 GATES = [scales.gate("iptm", "ge", .80), scales.gate("pae", "le", 5)]
@@ -60,10 +67,10 @@ class SettledCohort(unittest.TestCase):
     def test_admission_records_the_rules_its_criteria_compile_to(self):
         rules = self.case["bound"]["criteria_rules"]
         self.assertEqual({name: (rule["metrics"], rule["operator"], rule["threshold"], rule["unit"])
-                          for name, rule in rules["readings"].items() if name != "site_contact"},
+                          for name, rule in rules["scores"].items() if name != "site_contact"},
                          {"confidence_gates/0": (["iptm"], ">=", .8, "1"),
-                          "confidence_gates/1": (["pae"], "<=", 5, "angstrom"),
-                          "pose_preservation": ([POSE], "<=", 2, "angstrom")})
+                          "confidence_gates/1": (["pae"], "<=", 5, "angstrom")})
+        self.assertEqual(rules["pose"], dict(metrics=[POSE], operator="<=", threshold=2, unit="angstrom"))
         self.assertLessEqual({"confidence_gates/0", "confidence_gates/1", "pose_preservation"}, rules["required"].keys())
 
     def test_sealed_cohort_keeps_both_sides_of_each_comparison_and_the_assessor(self):
@@ -132,7 +139,8 @@ class RecordedOrAssessed(unittest.TestCase):
     def recorded(self, status):
         document = {"schema": "gx.candidate_cohort/4",
                     "candidates": [{"scores": [{"metric": "iptm", "value": .9, "unit": "1"}]}]}
-        rows = v62_outputs._cohort_rows(document, {"confidence_gates/0": self.RULE}, lambda metric, pointer: None, {})
+        rows = v62_outputs._cohort_rows(document, {"scores": {"confidence_gates/0": self.RULE}},
+                                        lambda metric, pointer: None, {})
         self.assertEqual([row["status"] for row in rows[self.POINTER]], ["MET"])
         rows[self.POINTER][0]["status"] = status
         return rows
@@ -179,7 +187,7 @@ class RecordedOrAssessed(unittest.TestCase):
     def test_pose_of_a_row_that_no_cutoff_applies_to_is_observed_whatever_was_recorded(self):
         rule = dict(metrics=(POSE,), operator="<=", threshold=2.0, unit="angstrom")
         document = {"schema": "gx.candidate_cohort/4", "candidates": [{"raw_measurements": {POSE: 3.5}}]}
-        rows = v62_outputs._cohort_rows(document, {"pose_preservation": rule}, lambda metric, pointer: None, {})
+        rows = v62_outputs._cohort_rows(document, {"scores": {}, "pose": rule}, lambda metric, pointer: None, {})
         pointer, reading = v62_outputs.pose_reading(document["candidates"][0], 0, lambda metric, pointer: None, None)
         self.assertEqual([row["status"] for row in rows[pointer]], ["UNMET"])
 
@@ -203,11 +211,11 @@ class RecordedOrAssessed(unittest.TestCase):
             {"scores": [{"metric": "iptm", "value": .9, "unit": "1"}]},
             {"scores": [{"metric": "iptm", "value": .7, "unit": "1"}], "raw_measurements": {"iptm": .7, "other": 1}}]}
         admission = {"science_contract": {"criteria_sha256": "a" * 64, "criteria_rules": {
-            "required": {}, "readings": {"confidence_gates/0": self.RULE}}}}
+            "required": {}, "scores": {"confidence_gates/0": self.RULE}}}}
 
         def settle(receipt=None):
             output = {"kind": "gx_candidate_cohort", "sha256": "c" * 64, "output_name": "cohort.json"}
-            v62_outputs.assess_cohort_readings(
+            v62_outputs.assess_output_readings(
                 admission, [(output, "application/json", lambda: json.dumps(document).encode())],
                 scientific_receipt=receipt)
             return {pointer: [row["status"] for row in rows]
@@ -219,6 +227,104 @@ class RecordedOrAssessed(unittest.TestCase):
         gap = {"unassessed_measurements": {"c" * 64: {self.POINTER: "the closing bond could not be measured"}}}
         self.assertEqual(settle(gap), {pointer: rows for pointer, rows in everything.items() if pointer != self.POINTER})
         self.assertEqual(settle({"unassessed_measurements": {"d" * 64: {self.POINTER: "another output"}}}), everything)
+
+
+class ConsensusReport(unittest.TestCase):
+    """The direct inter-model RMSD of a consensus report is assessed against the frozen cutoff when its job settles."""
+
+    METRIC = v62_outputs.CONSENSUS_METRIC
+
+    def report(self, pin, *values):
+        document = consensus.ec3_report("S", pin, "MET")
+        document["molecules"] = [dict(document["molecules"][0], canonical_entity_key=f"S{i}", candidate=f"S{i}",
+                                      target_spec_sha256="1" * 64, **({} if value is None else {self.METRIC: value}))
+                                 for i, value in enumerate(values)]
+        return document
+
+    def test_settled_report_keeps_each_comparison_and_the_table_reads_it(self):
+        tmp = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        note = tmp / "inventory.txt"
+        note.write_text("Controlled measurement records for a closeout audit.")
+        s, _ = _open_fresh_study(self, run_key="recorded-consensus", goal="Audit recorded direct comparisons.",
+                                 input_files=[{"path": str(note), "role": "inventory"}])
+        _attach_run_flags(s.conn, s.run_id, {upgrade_flags.FLAG_EVIDENCE_TABLE_AND_ASYNC_AUDIT: True})
+        assets = ArtifactService(s.conn)
+        rule = consensus.criteria(3, True)
+        ref = _insert_published_json_artifact(s.conn, s.run_id, filename="criteria.json",
+                                              kind="gx_evaluation_criteria", payload=rule)
+        pin = assets.describe(ref)["sha256"]
+        contract = {"criteria_sha256": pin, "criteria_rules": v62_outputs.criteria_rules(frozen_criteria(rule), ())}
+        settle = JobService._settle
+
+        def admitted_with_rules(service, row, outcome):
+            """The helper seeds a bare admission. Give it the contract an admission of these criteria records."""
+            admission = json.loads(s.conn.execute("SELECT admission_json FROM p0_execution_manifests WHERE job_id=?",
+                                                  (row["job_id"],)).fetchone()[0])
+            admission["science_contract"] = contract
+            s.conn.execute("UPDATE p0_execution_manifests SET admission_json=?, admission_sha256=? WHERE job_id=?",
+                           (json.dumps(admission), ids.sha256_of_obj(admission), row["job_id"]))
+            return settle(service, row, outcome)
+
+        documents = {"report.json": self.report(pin, 1.3, 3.2, None, True), "note.json": {"schema": "gx.note/1"}}
+        with patch.object(JobService, "_settle", admitted_with_rules):
+            job = _run_real_job_settle(
+                s.conn, assets, run_id=s.run_id, job_id="compare", capability_id="fixture-consensus-reader",
+                capability_version="1", admission_inputs=[{"role": "evaluation_criteria", "artifact_ref": ref, "sha256": pin}],
+                outputs_contract=[{"name": name, "kind": "json_report", "required": True} for name in documents],
+                staged_files={name: json.dumps(document).encode() for name, document in documents.items()})
+        self.assertEqual(job["status"], "SUCCEEDED")
+        outputs = {o["output_name"]: o for o in manifest.read_manifest(s.conn, "compare")["completion"]["outputs"]}
+        self.assertNotIn("reading_assessments", outputs["note.json"])
+        recorded = outputs["report.json"]["reading_assessments"]
+        self.assertEqual((recorded["assessor"], recorded["criteria_sha256"]), (v62_outputs.ASSESSOR, pin))
+        self.assertEqual({pointer: [(row["frozen_clause"], row["value"], row["unit"], row["quantity_kind"],
+                                     row["operator"], row["threshold"], row["threshold_unit"], row["status"])
+                                    for row in rows] for pointer, rows in recorded["readings"].items()},
+                         {f"/molecules/0/{self.METRIC}": [("inter_model_consensus", 1.3, "angstrom", "length", "<=", 2,
+                                                          "angstrom", "MET")],
+                          f"/molecules/1/{self.METRIC}": [("inter_model_consensus", 3.2, "angstrom", "length", "<=", 2,
+                                                          "angstrom", "UNMET")]})
+
+        def statuses():
+            table = evidence_audit_closeout.build_evidence_table(s.conn, s.run_id)
+            return {record["candidate"]: record["metrics"][0]["status"] for record in table["evaluation_records"]
+                    if record.get("architecture_family") == "gx_consensus"}
+
+        expected = {"S0": "MET", "S1": "UNMET", "S2": "UNASSESSED", "S3": "UNASSESSED"}
+        self.assertEqual(statuses(), expected)
+        # The two recorded comparisons are read. The others have no valid reading under a required direct comparison.
+        with patch.object(v62_outputs, "_assess", side_effect=AssertionError("assessed again when read")):
+            self.assertEqual(statuses(), expected)
+
+    def test_record_answers_for_the_frozen_cutoff_and_any_other_cutoff_is_assessed(self):
+        rows = v62_outputs._consensus_rows(self.report("a" * 64, 1.3, None, "1.3", True, float("nan"), 2),
+                                           dict(threshold=2.0))
+        self.assertEqual({pointer: [row["status"] for row in recorded] for pointer, recorded in rows.items()},
+                         {f"/molecules/0/{self.METRIC}": ["MET"], f"/molecules/5/{self.METRIC}": ["MET"]})
+        rows[f"/molecules/0/{self.METRIC}"][0]["status"] = "UNMET"   # a status the comparison would not give
+        read = v62_outputs.consensus_assessment
+        self.assertEqual(read(rows, 0, 1.3, 2)["status"], "UNMET")
+        self.assertEqual(read(rows, 0, 1.3, 9)["status"], "MET")
+        self.assertEqual(read(rows, 0, 1.31, 2)["status"], "MET")
+        self.assertEqual(read(rows, 1, 1.3, 2)["status"], "MET")
+        self.assertEqual(read({}, 0, 3.2, 2)["status"], "UNMET")
+
+    def test_output_that_is_no_consensus_report_or_has_no_frozen_cutoff_keeps_no_rows(self):
+        report = self.report("a" * 64, 1.3)
+        rules = v62_outputs.criteria_rules(frozen_criteria(consensus.criteria(3, True)), ())
+
+        def settle(rules, document, name="report.json", media="application/json"):
+            output = {"kind": "json_report", "sha256": "c" * 64, "output_name": name}
+            read = []
+            v62_outputs.assess_output_readings(
+                {"science_contract": {"criteria_sha256": "a" * 64, "criteria_rules": rules}},
+                [(output, media, lambda: read.append(name) or json.dumps(document).encode())])
+            return "reading_assessments" in output, bool(read)
+
+        self.assertEqual(settle(rules, report), (True, True))
+        self.assertEqual(settle(rules, {"schema": "gx.note/1", "molecules": report["molecules"]}), (False, True))
+        self.assertEqual(settle(rules, report, "report.bin", "application/octet-stream"), (False, False))
+        self.assertEqual(settle({k: v for k, v in rules.items() if k != "consensus"}, report), (False, False))
 
 
 class FrozenRules(unittest.TestCase):
@@ -233,11 +339,16 @@ class FrozenRules(unittest.TestCase):
         self.assertEqual({name: (rule["threshold"], rule["unit"]) for name, rule in rules["required"].items()},
                          {"site_contact": (3, "1"), "site_coverage": (.5, "1"), "confidence_gates/0": (.8, "1"),
                           "confidence_gates/1": (80, "1")})
-        self.assertEqual(list(rules["readings"]), ["site_coverage", "confidence_gates/0", "confidence_gates/1",
-                                                   "site_contact"])
+        self.assertEqual(list(rules["scores"]), ["site_coverage", "confidence_gates/0", "confidence_gates/1",
+                                                 "site_contact"])
+        self.assertEqual(rules.keys(), {"required", "scores"})
+        cutoffs = v62_outputs.criteria_rules(frozen_criteria(consensus.criteria(3, True)), ())
+        self.assertEqual((cutoffs["pose"], cutoffs["consensus"]),
+                         (dict(metrics=(POSE,), operator="<=", threshold=2, unit="angstrom"),
+                          dict(metrics=(v62_outputs.CONSENSUS_METRIC,), operator="<=", threshold=2, unit="angstrom")))
         parsed = frozen_criteria(self.CRITERIA)
         # What the admission recorded is returned as recorded, whatever the criteria would compile to now.
-        contract["criteria_rules"] = {"required": {}, "readings": {}}
+        contract["criteria_rules"] = {"required": {}, "scores": {}}
         read = v62_outputs.frozen_rules(parsed, contract=contract, criteria_sha="a" * 64, reading=1)
         self.assertIs(read, contract["criteria_rules"])
 

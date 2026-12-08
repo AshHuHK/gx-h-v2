@@ -70,6 +70,8 @@ IN_FLIGHT_JOB_STATES = frozenset({"SUBMITTING", "SUBMITTED", "QUEUED", "RUNNING"
 SUBJECT_FIELDS = frozenset({"candidate", "evaluation_id", "canonical_entity_key", "conformer_structure_sha256"})
 SITE_METRICS = ("effective_hotspot_hits", "hotspot_contacts_count", "hotspot_hits", "site_contact_hits")
 POSE_METRIC = "complex_binder_pose_rmsd_angstrom"
+CONSENSUS_METRIC = "direct_inter_model_ligand_rmsd_angstrom"
+CONSENSUS_REPORTS = ("gx.eval_card_consensus/2", "gx.eval_card_consensus/3")
 OPERATORS = {"ge": ">=", "gt": ">", "le": "<=", "lt": "<", "eq": "==", "=": "=="}
 # The version of the host's assessment of one reading against one frozen rule. Every recorded row names it.
 ASSESSOR = "gx.reading_assessment/1"
@@ -469,8 +471,9 @@ def frozen_confidence_gates(criteria, reading):
 def criteria_rules(criteria, gates):
     """Compile criteria into rules: the readings they require, and the rule each published reading is read against.
 
-    Only an explicitly binding, numerically comparable rule requires a measurement. A reported hit count and a
-    reported pose are read against the cutoff the criteria state whether or not that cutoff binds.
+    Only an explicitly binding, numerically comparable rule requires a measurement. A candidate's scores are read
+    by metric name against `scores`. Its reported pose and the direct inter-model RMSD of a consensus report are
+    read against the cutoffs the criteria state, as is a reported hit count, whether or not the cutoff binds.
     """
     dims = {name: dim for name, dim in (criteria.get("raw_dimensions") or {}).items() if isinstance(dim, dict)}
     required = {}
@@ -499,16 +502,18 @@ def criteria_rules(criteria, gates):
             required[f"confidence_gates/{i}"] = dict(metrics=(gate["metric"],), operator=OPERATORS[gate["operator"]],
                                                      threshold=gate["threshold"], scope=gate["scope"], unit=gate["unit"])
     if criteria.get("direct_rmsd_required"):
-        required["inter_model_consensus"] = dict(metrics=("direct_inter_model_ligand_rmsd_angstrom",), operator="<=",
+        required["inter_model_consensus"] = dict(metrics=(CONSENSUS_METRIC,), operator="<=",
                                                  threshold=criteria["max_inter_model_rmsd_angstrom"], unit="angstrom")
-    readings = {name: rule for name, rule in required.items()
-                if name not in ("site_contact", "pose_preservation", "inter_model_consensus")}
+    scores = {name: rule for name, rule in required.items()
+              if name not in ("site_contact", "pose_preservation", "inter_model_consensus")}
     if criteria.get("min_hotspot_hits") is not None:
-        readings["site_contact"] = dict(metrics=SITE_METRICS, operator=">=", threshold=criteria["min_hotspot_hits"], unit="1")
-    if criteria.get("pose_rmsd_max_angstrom") is not None:
-        readings["pose_preservation"] = dict(metrics=(POSE_METRIC,), operator="<=",
-                                             threshold=criteria["pose_rmsd_max_angstrom"], unit="angstrom")
-    return {"required": required, "readings": readings}
+        scores["site_contact"] = dict(metrics=SITE_METRICS, operator=">=", threshold=criteria["min_hotspot_hits"], unit="1")
+    rules = {"required": required, "scores": scores}
+    for name, metric, key in (("pose", POSE_METRIC, "pose_rmsd_max_angstrom"),
+                              ("consensus", CONSENSUS_METRIC, "max_inter_model_rmsd_angstrom")):
+        if criteria.get(key) is not None:
+            rules[name] = dict(metrics=(metric,), operator="<=", threshold=criteria[key], unit="angstrom")
+    return rules
 
 
 def frozen_rules(criteria, *, contract=None, criteria_sha=None, reading=None):
@@ -557,6 +562,16 @@ def pose_reading(candidate, index, scales, schema):
     return pointer, Reading(value if type(value) in (int, float) and math.isfinite(float(value)) else None, scale)
 
 
+def _consensus_sides(index, value, threshold):
+    """(pointer, reading, rule) for the direct inter-model RMSD of one molecule of a consensus report.
+
+    The report names the value in angstrom, and so do the criteria and the report for the cutoff.
+    """
+    from .scientific_readings import Reading, Scale
+    return (f"/molecules/{index}/{CONSENSUS_METRIC}", Reading(float(value), Scale.stated("angstrom", "length")),
+            dict(operator="<=", threshold=float(threshold), unit="angstrom"))
+
+
 def _both_sides(clause, metric, reading, rule):
     """One comparison as it is recorded: the clause, then the observation and the frozen cutoff, each with its
     value, unit and quantity kind."""
@@ -596,22 +611,42 @@ def reading_assessment(recorded, pointer, clause, metric, reading, rule):
                 status=row["status"] if row else _assess(reading, rule))
 
 
+def consensus_assessment(recorded, index, value, threshold):
+    """The direct inter-model RMSD of one molecule of a consensus report beside a cutoff, with its status."""
+    pointer, reading, rule = _consensus_sides(index, value, threshold)
+    return reading_assessment(recorded, pointer, "inter_model_consensus", CONSENSUS_METRIC, reading, rule)
+
+
+def _row(clause, metric, reading, rule):
+    return dict(_both_sides(clause, metric, reading, rule), status=_assess(reading, rule))
+
+
+def _consensus_rows(report, cutoff):
+    """{pointer: rows}: the direct inter-model RMSD of each molecule of a consensus report beside the frozen cutoff."""
+    rows = {}
+    for index, molecule in enumerate(report.get("molecules") or ()):
+        value = molecule.get(CONSENSUS_METRIC) if isinstance(molecule, dict) else None
+        if type(value) in (int, float) and math.isfinite(value):
+            pointer, reading, rule = _consensus_sides(index, value, cutoff["threshold"])
+            rows[pointer] = [_row("inter_model_consensus", CONSENSUS_METRIC, reading, rule)]
+    return rows
+
+
 def _cohort_rows(document, rules, scales, unassessed):
     """{pointer: rows}: each reading of a cohort document that a frozen rule names, beside that rule."""
     from .scientific_readings import Reading
     rows = {}
 
-    def record(pointer, clause, metric, reading):
-        rows.setdefault(pointer, []).append(dict(_both_sides(clause, metric, reading, rules[clause]),
-                                                 status=_assess(reading, rules[clause])))
+    def record(pointer, clause, metric, reading, rule):
+        rows.setdefault(pointer, []).append(_row(clause, metric, reading, rule))
 
     for index, candidate in enumerate(document["candidates"]):
         if not isinstance(candidate, dict):
             continue
-        if "pose_preservation" in rules:
+        if "pose" in rules:
             pointer, reading = pose_reading(candidate, index, scales, document.get("schema"))
             if reading.value is not None and pointer not in unassessed:
-                record(pointer, "pose_preservation", POSE_METRIC, reading)
+                record(pointer, "pose_preservation", POSE_METRIC, reading, rules["pose"])
         raw = candidate.get("raw_measurements") if isinstance(candidate.get("raw_measurements"), dict) else {}
         stated = [(score, f"/candidates/{index}/scores/{j}/value")
                   for j, score in enumerate(candidate.get("scores") or ()) if isinstance(score, dict)]
@@ -622,33 +657,47 @@ def _cohort_rows(document, rules, scales, unassessed):
             if (metric == POSE_METRIC or pointer in unassessed
                     or type(value) not in (int, float) or not math.isfinite(float(value))):
                 continue
-            for clause, rule in rules.items():
+            for clause, rule in rules["scores"].items():
                 if metric in rule["metrics"]:
                     record(pointer, clause, metric, Reading(value, score_scale(
-                        score, metric, pointer, scales, document.get("schema"), clause)))
+                        score, metric, pointer, scales, document.get("schema"), clause)), rule)
     return rows
 
 
-def assess_cohort_readings(admission, outputs, *, scientific_receipt=None):
-    """Assess each reading of the job's cohort outputs that a frozen rule names, once, before the job settles.
+def _json_output(media_type, name):
+    from ..artifacts.tabular import parsed_content_type
+    media = parsed_content_type(media_type).get_content_type()
+    return media == "application/json" or media.endswith("+json") or name.endswith(".json")
 
-    A cohort output keeps its rows beside the scales it recorded: both sides of each comparison, the status and
-    the version of the assessor. The completion seals them with the output. A reading that the job's verification
-    receipt declares unassessed is left out, and so is an output that cannot be read this way: such readings are
-    assessed where they are read.
+
+def assess_output_readings(admission, outputs, *, scientific_receipt=None):
+    """Assess each reading of the job's outputs that a frozen rule names, once, before the job settles.
+
+    The readings are the scores and the pose of each candidate of a cohort, and the direct inter-model RMSD of
+    each molecule of a consensus report. The output keeps its rows beside the scales it recorded: both sides of
+    each comparison, the status and the version of the assessor. The completion seals them with the output. A
+    reading that the job's verification receipt declares unassessed is left out, and so is an output that cannot
+    be read this way: such readings are assessed where they are read.
     """
     contract = (admission or {}).get("science_contract") or {}
-    rules = (contract.get("criteria_rules") or {}).get("readings")
+    rules = contract.get("criteria_rules")
     if not rules:
         return
     from .scientific_readings import document_scales
     unassessed = (scientific_receipt or {}).get("unassessed_measurements") or {}
-    for output, _, read_bytes in outputs:
-        if output["kind"] not in COHORT_KINDS:
+    for output, media_type, read_bytes in outputs:
+        cohort = output["kind"] in COHORT_KINDS
+        if not cohort and not ("consensus" in rules and _json_output(media_type, output["output_name"])):
             continue
         try:
-            rows = _cohort_rows(json.loads(read_bytes()), rules, document_scales(admission, output),
-                                unassessed.get(output["sha256"], {}))
+            document = json.loads(read_bytes())
+            if cohort:
+                rows = _cohort_rows(document, rules, document_scales(admission, output),
+                                    unassessed.get(output["sha256"], {}))
+            elif document.get("schema") in CONSENSUS_REPORTS:
+                rows = _consensus_rows(document, rules["consensus"])
+            else:
+                continue
         except (GxError, AttributeError, KeyError, IndexError, TypeError, ValueError, ArithmeticError, OSError):
             continue
         if rows:
@@ -760,7 +809,6 @@ def assess_required_claims(admission, outputs, *, worker_state=None, scientific_
         return []
     from dataclasses import replace
     from decimal import Decimal
-    from ..artifacts.tabular import parsed_content_type
     from . import scientific_units, v621_metrics
     from .scientific_readings import Criterion, Reading, Scale, assess
     from .v62_evidence import _fact
@@ -832,8 +880,7 @@ def assess_required_claims(admission, outputs, *, worker_state=None, scientific_
             pointer = rule.get("pointer", spec.get("pointer", "/" + str(metric).replace("~", "~0").replace("/", "~1")))
             if not isinstance(pointer, str) or not pointer.startswith("/") or not isinstance(scope, dict):
                 continue
-            media = parsed_content_type(media_type).get_content_type()
-            if reader == "json/1" and not (media == "application/json" or media.endswith("+json") or actual_name.endswith(".json")):
+            if reader == "json/1" and not _json_output(media_type, actual_name):
                 continue
             try:
                 document = read(actual_name, reader, media_type, read_bytes)

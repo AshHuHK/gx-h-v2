@@ -35,8 +35,9 @@ from ..errors import GxError
 from ..persistence import store
 from .scientific_readings import Criterion, Reading, Scale, assess, document_scales
 from .scientific_readings import frozen_criteria as _parse_criteria_doc
-from .v62_outputs import (POSE_METRIC as _POSE_METRIC, SITE_METRICS as _SITE_METRICS, _is_coordinate_item,
-                          frozen_rules, pose_reading, reading_assessment, recorded_readings, score_scale)
+from .v62_outputs import (CONSENSUS_REPORTS, POSE_METRIC as _POSE_METRIC, SITE_METRICS as _SITE_METRICS,
+                          _is_coordinate_item, consensus_assessment, frozen_rules, pose_reading, reading_assessment,
+                          recorded_readings, score_scale)
 from . import (consumption_gate, evaluation_roles, handoff_adapters, manifest, molecule_adjudication, scientific_units,
                upgrade_flags)
 
@@ -981,6 +982,11 @@ def build_evidence_table(
             return {}
         return proof
 
+    def sealed_output(job, ref, digest):
+        """What the job's sealed completion records for one of its published outputs."""
+        return next((o for o in sealed_job(job).get("completion", {}).get("outputs", ())
+                     if o["artifact_ref"] == ref and o["sha256"] == digest), {})
+
     default_frozen, criteria_by_sha, criteria_by_ref = _extract_criteria_index(
         conn, assets, run_id, through_event=through_event
     )
@@ -1170,7 +1176,8 @@ def build_evidence_table(
             if not doc:
                 continue
             # Ingest EC3@2 and EC3@3 consensus reports into BOTH rows AND atomic evaluation_records!
-            if doc.get("schema") in ("gx.eval_card_consensus/2", "gx.eval_card_consensus/3"):
+            if doc.get("schema") in CONSENSUS_REPORTS:
+                sealed_report = sealed_output(job_id, aref, sha)
                 for mol_index, mol in enumerate(doc.get("molecules") or ()):
                     if not isinstance(mol, dict):
                         continue
@@ -1265,40 +1272,32 @@ def build_evidence_table(
                     if direct_required and declared_target and bound_target and declared_target != bound_target:
                         ec3_proof_gaps.append(f"report_target_differs_from_frozen_target({declared_target} != {bound_target})")
 
-                    status_override = None
                     note_txt = None
                     valid_rmsd = (isinstance(rmsd_val, (int, float)) and math.isfinite(float(rmsd_val))
                                   and (not direct_required or not isinstance(rmsd_val, bool) and rmsd_val >= 0))
-                    # Both fields are named in angstrom by the consensus report and by the criteria.
-                    measured = (assess(Reading(float(rmsd_val), Scale.stated("angstrom", "length")),
-                                       Criterion("<=", float(thr_val), Scale.stated("angstrom")))
+                    measured = (consensus_assessment(recorded_readings(sealed_report, ec3_criteria.get("criteria_sha256")),
+                                                     mol_index, rmsd_val, thr_val)["status"]
                                 if valid_rmsd and thr_val is not None else None)
                     measured_unmet = measured is not None and not crit_unresolved and measured != "MET"
                     if disp == "CONTRADICTED" or raw_stat == "CONTRADICTED":
                         ec3_status = "CONTRADICTED"
-                        status_override = "CONTRADICTED"
                     elif measured_unmet or disp == "CONSENSUS_REJECTED" or raw_stat == "UNMET":
                         # Measured refutation is monotonically preserved (never weakened to UNASSESSED)
                         ec3_status = "UNMET"
-                        status_override = "UNMET"
                     elif crit_unresolved:
                         ec3_status = "UNASSESSED"
-                        status_override = "UNASSESSED"
                         note_txt = f"CRITERIA_UNRESOLVED: criteria_sha256={mol_crit_sha}"
                     elif direct_required and (raw_stat == "UNASSESSED" or disp in ("UNASSESSED", "INSUFFICIENT_EVIDENCE")):
                         ec3_status = "UNASSESSED"
-                        status_override = "UNASSESSED"
                     elif valid_rmsd:
                         if thr_val is not None:
                             ec3_status = "MET" if measured == "MET" else "UNMET"
                         elif disp in ("UNASSESSED", "INSUFFICIENT_EVIDENCE"):
                             ec3_status = "UNASSESSED"
-                            status_override = "UNASSESSED"
                         else:
                             ec3_status = "OBSERVED_NO_THRESHOLD"
                     else:
                         ec3_status = "UNASSESSED"
-                        status_override = "UNASSESSED"
 
                     ec3_eval_id = str(mol.get("evaluation_id") or f"{job_id or aref}:ec3:{key}")
                     obs_entry: dict[str, Any] = {
@@ -1329,8 +1328,8 @@ def build_evidence_table(
                         reference_only = True
                     if reference_only:
                         obs_entry["affects_promotion"] = False
-                    if status_override is not None:
-                        obs_entry["status_override"] = status_override
+                    # The row shows the status this reading was given here. It is not compared again.
+                    obs_entry["status_override"] = ec3_status
                     if note_txt:
                         obs_entry["note"] = note_txt
                     obs_list.append(obs_entry)
@@ -1413,8 +1412,8 @@ def build_evidence_table(
 
             admission = _read_admission(conn, job_id)
             published = sealed_job(job_id).get("completion", {}).get("outputs", ())
-            sealed_output = next((o for o in published if o["artifact_ref"] == aref and o["sha256"] == sha), {})
-            declared_scale = document_scales(admission, sealed_output, scale_reading)
+            sealed_cohort = sealed_output(job_id, aref, sha)
+            declared_scale = document_scales(admission, sealed_cohort, scale_reading)
             admission_pins = evaluation_roles.subject_inputs(conn, admission)
             coordinate_outputs = {item["sha256"] for item in published if _is_coordinate_item(item)}
             job_rule = admission_pins.get("evaluation_criteria") or {}
@@ -1466,7 +1465,7 @@ def build_evidence_table(
                     job_rules[job_id, crit_sha] = frozen_rules(eval_criteria, contract=contract, criteria_sha=crit_sha,
                                                                reading=gate_reading)
                 required_metrics = job_rules[job_id, crit_sha]["required"]
-                recorded = recorded_readings(sealed_output, crit_sha)
+                recorded = recorded_readings(sealed_cohort, crit_sha)
                 ts_sha = lineage.get("target_spec_sha256") or eval_criteria.get("target_spec_sha256") or doc.get("target_spec_sha256")
                 struct_info = cand.get("structure") if isinstance(cand.get("structure"), dict) else {}
                 pred_struct_sha = (
@@ -1592,7 +1591,7 @@ def build_evidence_table(
                 if pose.value is not None or missing_pose:
                     # A reference pose, and a row whose role or criteria are unknown, is observed against no cutoff.
                     pose_rule = (None if crit_unresolved or eval_role in ("reference_creation", "UNKNOWN")
-                                 else job_rules[job_id, crit_sha]["readings"].get("pose_preservation"))
+                                 else job_rules[job_id, crit_sha].get("pose"))
                     metric = reading_assessment(recorded, pose_pointer, "pose_preservation", _POSE_METRIC, pose,
                                                 pose_rule or dict(threshold=None, unit="angstrom", operator=None))
                     if crit_unresolved:
@@ -1682,9 +1681,8 @@ def build_evidence_table(
                 # Read each frozen bound at the same candidate endpoint as its observation.
                 # Some publishers expose a raw field, others project it into the scores table.
                 # The host's own count of contacts, where it has one, stands in place of a reported hit count.
-                score_rules = {name: rule for name, rule in job_rules[job_id, crit_sha]["readings"].items()
-                               if name != "pose_preservation"
-                               and (name != "site_contact" or (hs_audit is None and not crit_unresolved))}
+                score_rules = {name: rule for name, rule in job_rules[job_id, crit_sha]["scores"].items()
+                               if name != "site_contact" or (hs_audit is None and not crit_unresolved)}
                 mode = cohort_score_mode(model_identity, verdicts.get("applicable_scope") or eval_criteria.get("applicable_scope"))
                 score_ids = {(sc.get("metric"), cohort_score_mode(sc.get("scope"), mode)) for sc, _ in scores}
                 raw_endpoints = {mid for rule in score_rules.values() for mid in rule["metrics"]}

@@ -378,6 +378,17 @@ def _job_settled_through_event(conn: sqlite3.Connection, run_id: str, job_id: st
         return True
 
 
+def _sealed_record(conn, run_id, job, through_event):
+    """The job's execution manifest once the job has settled through the cursor, else None.
+
+    Reading the manifest verifies the digests recorded for its admission and completion, and raises where they
+    do not hold.
+    """
+    if job and _job_settled_through_event(conn, run_id, job, through_event):
+        return manifest.read_manifest(conn, job, missing_ok=True)
+    return None
+
+
 def _load_sci_receipts_by_job(
     conn: sqlite3.Connection,
     run_id: str,
@@ -962,10 +973,8 @@ def build_evidence_table(
     assets = ArtifactService(conn)
     @lru_cache(maxsize=None)
     def sealed_job(job):
-        if not job or not _job_settled_through_event(conn, run_id, job, through_event):
-            return {}
         try:
-            proof = manifest.read_manifest(conn, job, missing_ok=True) or {}
+            proof = _sealed_record(conn, run_id, job, through_event) or {}
         except GxError:
             return {}
         if (proof.get("admission") or {}).get("run_id") != run_id or (proof.get("completion") or {}).get("status") != "SUCCEEDED":
@@ -3044,11 +3053,13 @@ def _settled_manifests(conn, run_id, through_event):
         "SELECT m.job_id FROM p0_execution_manifests m JOIN jobs j ON j.job_id=m.job_id"
         " WHERE j.run_id=? ORDER BY m.job_id", (run_id,))]
     for job in jobs:
-        if _job_settled_through_event(conn, run_id, job, through_event):
-            try:
-                yield job, manifest.read_manifest(conn, job)
-            except GxError:
-                yield job, None
+        try:
+            proof = _sealed_record(conn, run_id, job, through_event)
+        except GxError:
+            yield job, None
+        else:
+            if proof:
+                yield job, proof
 
 
 def _archived_table(claimed_result):

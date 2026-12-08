@@ -127,6 +127,19 @@ class ArchivedResult(unittest.TestCase):
         # The closing decision recorded the digest of a table, and this archive has none to show for it.
         self.assertEqual([m["field"] for m in self.verify(result)["mismatches"]], ["closing_decision_digest"])
 
+    def test_record_of_a_job_that_had_not_settled_at_the_cursor_is_not_read(self):
+        settled = self.db.execute(
+            "SELECT MIN(event_id) FROM events WHERE run_id=? AND subject_id=? AND kind='job.transition'"
+            " AND new_state='SUCCEEDED'", (self.rid, self.case["job_id"])).fetchone()[0]
+        for cursor, records, readings in ((settled - 1, 0, 0), (settled, 1, 6)):
+            with self.subTest(cursor=cursor - settled):
+                verdict = evidence_audit_closeout.verify_gate11_snapshot_integrity(
+                    self.db, self.rid, claimed_result={}, through_event=cursor)
+                again = evidence_audit_closeout.reevaluate_snapshot(
+                    self.db, self.rid, claimed_result={}, through_event=cursor)
+                self.assertEqual((verdict["checked"]["sealed_records"], verdict["mismatches"]), (records, []))
+                self.assertEqual(again["recorded_readings"], {"assessed": readings, "differences": []})
+
     def test_assessor_that_answers_otherwise_is_listed_beside_the_record_and_is_not_tampering(self):
         with patch.object(scientific_units, "assess_reading", return_value="UNMET"), \
                 patch.object(evidence_audit_closeout, "ASSESSOR", "gx.reading_assessment/next"):

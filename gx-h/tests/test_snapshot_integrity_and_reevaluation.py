@@ -127,6 +127,16 @@ class ArchivedResult(unittest.TestCase):
         # The closing decision recorded the digest of a table, and this archive has none to show for it.
         self.assertEqual([m["field"] for m in self.verify(result)["mismatches"]], ["closing_decision_digest"])
 
+    def test_closing_decision_whose_receipt_is_not_found_leaves_its_digest_unchecked_and_says_so(self):
+        # The ledger cannot be brought into this state: a close is found through its decision's receipt, and a
+        # decision can be neither updated nor deleted. The close is therefore given here by a stand-in.
+        close = research_report.completed_close(self.db, self.rid, as_of_seq=self.closed)
+        with patch.object(research_report, "completed_close", return_value={**close, "decision_ref": "no decision"}):
+            verdict = self.verify()
+        self.assertEqual((verdict["integrity_ok"], verdict["mismatches"]), (True, []))
+        self.assertEqual(verdict["checked"], {"evidence_table": True, "closing_decision_digest": False,
+                                              "sealed_records": 1})
+
     def test_record_of_a_job_that_had_not_settled_at_the_cursor_is_not_read(self):
         settled = self.db.execute(
             "SELECT MIN(event_id) FROM events WHERE run_id=? AND subject_id=? AND kind='job.transition'"

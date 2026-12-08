@@ -3128,7 +3128,8 @@ def verify_gate11_snapshot_integrity(
     if close and close["closed_event"] == cursor:
         receipt = conn.execute("SELECT receipt_json FROM v6_decisions WHERE run_id=? AND decision_ref=?",
                                (run_id, close["decision_ref"])).fetchone()
-        closing_digest = json.loads(receipt[0]).get("evidence_table_digest")
+        if receipt and receipt[0]:
+            closing_digest = json.loads(receipt[0]).get("evidence_table_digest")
         if closing_digest is not None:
             # The closing decision took the digest of the table before the table had a cursor.
             expect("closing_decision_digest",

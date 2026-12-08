@@ -1,5 +1,6 @@
 """At one event cursor the table, the Lead, the PI and the report state the same formal rows; later events leave them as they were."""
 import json
+import re
 import unittest
 from pathlib import Path
 
@@ -14,6 +15,16 @@ def stated(row):
     """What every reader says about one claim."""
     return (row["claim_binding_id"], row["measured_state"], row["status"], row["affects_promotion"],
             json.dumps(row["bound_evaluations"], sort_keys=True))
+
+
+def reported(view):
+    """The statuses the report's own rows state for each claim they name."""
+    said = {}
+    for claim in {row[0] for row in view["table"]}:
+        for line in view["report"]:
+            if claim in line:
+                said.setdefault(claim, set()).update(re.findall(r"\*\*(\w+)\*\*", line))
+    return said
 
 
 def outputs(db, job):
@@ -57,6 +68,10 @@ class ReaderCursors(unittest.TestCase):
         self.assertEqual(view["pi"], view["table"])
         for claim, _, status, _, _ in view["table"]:
             self.assertTrue(any(claim in line and status in line for line in view["report"]), (claim, status, view["report"]))
+        tabled = {}
+        for claim, _, status, _, _ in view["table"]:
+            tabled.setdefault(claim, set()).add(status)
+        self.assertEqual(reported(view), tabled)
 
     def test_readers_agree_at_the_closing_cursor_and_later_events_leave_it_unchanged(self):
         db, rid, closed, at, generator, reviewer = self.study()
@@ -85,8 +100,10 @@ class ReaderCursors(unittest.TestCase):
         sealed = at(closed["cursor"])
         withdraw(db, rid, review(db, reviewer), "json")
         now = at(v62_sources.head_seq(db))
-        self.assertEqual(now["lead"], now["table"])
-        self.assertEqual(now["pi"], now["table"])
+        self.agree(now)
+        # The withdrawal changed what the table states about the claim, and the text of the report changed with it.
+        self.assertNotEqual(now["table"], sealed["table"])
+        self.assertNotEqual(reported(now), reported(sealed))
         self.assertEqual(at(closed["cursor"]), sealed)
 
 

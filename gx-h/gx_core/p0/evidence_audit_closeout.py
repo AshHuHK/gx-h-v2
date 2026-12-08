@@ -3136,7 +3136,9 @@ def verify_gate11_snapshot_integrity(
 
 
 def _conclusion(table):
-    """What a table concludes and the versions it states for itself."""
+    """What a table concludes and the versions it states for itself. Where there is no table, nothing is concluded."""
+    if not table:
+        return None
     facts = table.get("summary_facts") if isinstance(table.get("summary_facts"), Mapping) else {}
     return {
         "evidence_table_digest": table.get("evidence_table_digest"),
@@ -3166,6 +3168,9 @@ def reevaluate_snapshot(
     answers. Each side states the versions it was produced under. The readings that jobs recorded when they
     settled are also assessed again, each from the two sides its record holds, and listed where the present
     assessor answers otherwise. The recorded verdicts stand, and nothing is written.
+
+    An archive that carries no evidence table states no conclusion. Its side is then None, nothing is compared,
+    and whether the conclusion is the same is not known.
     """
     archived = _conclusion(_archived_table(claimed_result))
     current = _conclusion(build_evidence_table(conn, run_id, through_event=through_event,
@@ -3173,7 +3178,7 @@ def reevaluate_snapshot(
     current["versions"]["reading_assessor"] = ASSESSOR
     differences = [{"field": field, "archived": archived[field], "current": current[field]}
                    for field in ("promotable_candidates_scope_required", "promotable_candidates", "molecule_verdicts",
-                                 "evidence_table_digest") if archived[field] != current[field]]
+                                 "evidence_table_digest") if archived and archived[field] != current[field]]
     assessed, changed = 0, []
     for job, proof in _settled_manifests(conn, run_id, through_event):
         for output, pointer, row, assessor, status in reassessed_readings((proof or {}).get("completion")):
@@ -3190,7 +3195,7 @@ def reevaluate_snapshot(
         "archived": archived,
         "current": current,
         "differences": differences,
-        "same_conclusion": all(d["field"] == "evidence_table_digest" for d in differences),
+        "same_conclusion": all(d["field"] == "evidence_table_digest" for d in differences) if archived else None,
         "recorded_readings": {"assessed": assessed, "differences": changed},
     }
 

@@ -115,6 +115,18 @@ class ArchivedResult(unittest.TestCase):
                 self.assertEqual(([d["field"] for d in again["differences"]], again["same_conclusion"]),
                                  (["evidence_table_digest"], True))
 
+    def test_archive_without_a_table_states_no_conclusion_to_compare(self):
+        result = {key: value for key, value in self.result.items()
+                  if key not in ("evidence_table", "evidence_table_digest", "promotable_candidates",
+                                 "promotable_candidates_scope_required", "molecule_adjudications")}
+        again = evidence_audit_closeout.reevaluate_snapshot(self.db, self.rid, claimed_result=result,
+                                                            through_event=self.closed)
+        self.assertEqual((again["archived"], again["differences"], again["same_conclusion"]), (None, [], None))
+        self.assertEqual(again["current"]["promotable_candidates"], ["AS"])
+        self.assertEqual(again["recorded_readings"], {"assessed": 6, "differences": []})
+        # The closing decision recorded the digest of a table, and this archive has none to show for it.
+        self.assertEqual([m["field"] for m in self.verify(result)["mismatches"]], ["closing_decision_digest"])
+
     def test_assessor_that_answers_otherwise_is_listed_beside_the_record_and_is_not_tampering(self):
         with patch.object(scientific_units, "assess_reading", return_value="UNMET"), \
                 patch.object(evidence_audit_closeout, "ASSESSOR", "gx.reading_assessment/next"):

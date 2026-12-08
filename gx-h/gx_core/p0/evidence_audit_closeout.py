@@ -2947,8 +2947,9 @@ def enforce_evidence_grounded_presentation(
     # Build deterministic factual snippets strictly from evidence_table
     promotion_labels = facts.get("promotable_scope_labels", promotable)
     unmet_bits = [
-        f"{r['candidate']} ({r['capability'] or r['dimension']}{_cond_tag(r)}: {r['metric_id']}={r['value']} {r['unit']} "
-        f"vs {r['operator']} {r['threshold']} {r['unit']}, ref={r.get('reference_pose_ref') or 'N/A'} -> UNMET)"
+        f"{r['candidate']} ({r['capability'] or r['dimension']}{_cond_tag(r)}: {r['metric_id']}="
+        + f"{r['value']} {r.get('unit') or ''}".strip()
+        + f" vs {_stated_rule(r)}, ref={r.get('reference_pose_ref') or 'N/A'} -> UNMET)"
         for r in unmet_rows[:4]
     ]
     unassessed_bits = [
@@ -3041,10 +3042,15 @@ def read_scientific_table(conn, run_id, cursor):
     return {}
 
 
+def _stated_rule(r):
+    """The frozen predicate of a row, with the unit its threshold is stated in."""
+    return f"{r['operator']} {r['threshold']} {r.get('threshold_unit', r.get('unit')) or ''}".strip()
+
+
 def measurement_table_cells(r, *, zh):
     """Project the frozen row's eight ordered cells, retaining its object and bindings."""
     rule = (
-        f"{r['operator']} {r['threshold']} {r.get('threshold_unit', r.get('unit')) or ''}".strip()
+        _stated_rule(r)
         if r.get("threshold") is not None and r.get("operator")
         else ("无冻结通过线" if zh else "No frozen cutoff")
     )

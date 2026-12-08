@@ -181,8 +181,6 @@ class ClosedSummary(unittest.TestCase):
     def unmet(self, markdown):
         return "\n".join(line for line in markdown.splitlines() if "UNMET" in line and " vs " in line)
 
-    # Open at e217d76: the sentence prints the observation's unit after the threshold as well.
-    @unittest.expectedFailure
     def test_rescaled_reading_and_its_threshold_keep_their_own_units(self):
         study = scales.FrozenConfidenceScales()
         try:
@@ -194,8 +192,6 @@ class ClosedSummary(unittest.TestCase):
         for stated in ("iptm=20 % vs >= 0.8 1", "pae=4 nm vs <= 5 angstrom"):
             self.assertIn(stated, summary)
 
-    # Open at e217d76: a row without units prints the word None after each side.
-    @unittest.expectedFailure
     def test_reading_without_a_unit_prints_no_unit(self):
         study = handoff.ScientificHandoffReaders()
         try:

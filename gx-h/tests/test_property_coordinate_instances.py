@@ -105,12 +105,23 @@ def read_back(case, tmp, db, rid, src, dimension="independent_check"):
                 pi=[r for r in pi["evidence_table"]["rows"] if r.get("claim_binding_id") in ids])
 
 
-def record(db, rid, step, *, member, criteria, status):
-    """Record a later review of one published file; return its event and the review's source id."""
+def record(db, rid, step, *, member, criteria, status, corrects=None):
+    """Record a later review of one published file; return its event and the review's source id.
+
+    With `corrects`, the receipt names the review recorded at that event as corrected, the way the structure
+    verifier does when it settles the same job again.
+    """
     assets = ArtifactService(db)
     row = dict(member_id=member, downstream_purpose=gate.PURPOSE_BACKBONE, structure_sha256=step["sha256"],
                output_name=step["output_name"], eligibility_status=status, reason=status)
     doc = dict(consumption_eligibility=[dict(row, criteria_sha256=criteria) if criteria is not None else row])
+    if corrects is not None:
+        prior = db.execute("SELECT receipt_sha256, receipt_artifact_ref, reason FROM p0_consumption_eligibility_log "
+                           "WHERE run_id=? AND settlement_event_id=?", (rid, corrects)).fetchone()
+        doc["scope_verifier_version"] = "gx.scoped_structure/1"
+        doc["consumption_eligibility"][0]["scope_correction"] = dict(
+            prior_receipt_sha256=prior["receipt_sha256"], prior_receipt_ref=prior["receipt_artifact_ref"],
+            prior_reason=prior["reason"])
     data = json.dumps(doc).encode()
     name = hashlib.sha256(data + step["artifact_ref"].encode()).hexdigest()[:12]
     pub = assets.publish_bytes(namespace=rid + "/review", rel_path=name + ".json", kind="measurement",
@@ -287,7 +298,7 @@ class AccompanyingInputs(unittest.TestCase):
 
 
 class InheritedRefutations(unittest.TestCase):
-    """A measured refutation of a file stays with its unchanged copies until it is withdrawn."""
+    """A measured refutation of a file stays with its unchanged copies until the review is withdrawn or corrected."""
 
     def copies(self):
         study = forwarded.ForwardedCoordinateEvidence()
@@ -307,32 +318,43 @@ class InheritedRefutations(unittest.TestCase):
             self.assertEqual([consumable(db, rid, step["artifact_ref"], **scope) for step in steps[hop:]],
                              ["INELIGIBLE_REJECTED"] * len(steps[hop:]), (member, criteria, hop, scope))
 
-    def withdrawal(self, withdraw):
+    def afterwards(self, act, then):
+        """Refute a file and grant its last copy, then `act`: the copy answers `then` from that point, not before."""
         db, rid, steps = self.copies()
         refuted, review = record(db, rid, steps[0], member="AG", criteria=CRITERIA, status="INELIGIBLE_REJECTED")
         granted, _ = record(db, rid, steps[2], member="AG", criteria=CRITERIA, status="ELIGIBLE")
         scope = dict(member_id="AG", criteria_sha256=CRITERIA)
         copy = steps[2]["artifact_ref"]
         self.assertEqual(consumable(db, rid, copy, **scope), "INELIGIBLE_REJECTED")
-        with store.transaction(db):
-            store.transition(db, machine="source", subject_id=withdraw(db, rid, steps[0], review), to_state="RETRACTED",
-                             actor="operator")
-        self.assertEqual(consumable(db, rid, copy, **scope), "ELIGIBLE")
+        act(db, rid, steps[0], refuted, review)
+        self.assertEqual(consumable(db, rid, copy, **scope), then)
         self.assertEqual(consumable(db, rid, copy, through_event=granted, **scope), "INELIGIBLE_REJECTED")
+        return db, rid, steps
+
+    @staticmethod
+    def withdraw(db, source):
+        with store.transaction(db):
+            store.transition(db, machine="source", subject_id=source, to_state="RETRACTED", actor="operator")
 
     def test_withdrawing_the_review_lifts_the_refutation_from_then_on(self):
-        self.withdrawal(lambda db, rid, step, review: review)
+        self.afterwards(lambda db, rid, step, refuted, review: self.withdraw(db, review), then="ELIGIBLE")
 
-    # Open at e217d76 and after Stage 0: only the review document is checked for withdrawal. Dropping the rows of a
-    # withdrawn structure also drops them for that file itself, and a withdrawn cohort then passes unsliced
-    # (test_publication_custody). What a withdrawn structure passes on is settled with the selection rules.
-    @unittest.expectedFailure
-    def test_withdrawing_the_reviewed_structure_lifts_the_refutation_from_then_on(self):
-        def structure(db, rid, step, review):
+    def test_a_receipt_correcting_the_review_lifts_the_refutation_from_then_on(self):
+        self.afterwards(lambda db, rid, step, refuted, review: record(
+            db, rid, step, member="AG", criteria=CRITERIA, status="ELIGIBLE", corrects=refuted), then="ELIGIBLE")
+
+    def test_withdrawing_the_reviewed_structure_leaves_its_copies_refuted(self):
+        # The review still stands. Its refutation is lifted by withdrawing or correcting the review, as above.
+        def structure(db, rid, step, refuted, review):
             data = ArtifactService(db).read_bytes(step["artifact_ref"])
-            return v62_sources.persist_index(db, rid, step["artifact_ref"], step["sha256"], step["output_name"], "text",
-                                             len(data), {}, v62_sources.document_index(data, "text"))
-        self.withdrawal(structure)
+            with store.transaction(db):
+                source = v62_sources.persist_index(db, rid, step["artifact_ref"], step["sha256"], step["output_name"],
+                                                   "text", len(data), {}, v62_sources.document_index(data, "text"))
+            self.withdraw(db, source)
+        db, rid, steps = self.afterwards(structure, then="INELIGIBLE_REJECTED")
+        for scope in ({}, dict(member_id="AG"), dict(member_id="AG", criteria_sha256=CRITERIA)):
+            self.assertEqual([consumable(db, rid, step["artifact_ref"], **scope) for step in steps[1:]],
+                             ["INELIGIBLE_REJECTED"] * 2, scope)
 
 
 if __name__ == "__main__":

@@ -59,6 +59,8 @@ def _unit(symbol, kind=None):
         if interval and str(unit) in {"degree_Celsius", "degree_Fahrenheit"}:
             unit = _registry().parse_units("delta_" + str(unit))
         category = "temperature_difference" if interval else "absolute_temperature"
+    elif not category and _registry().get_base_units(unit)[1] == _registry().radian:
+        category = "angle"
     return unit, category
 
 

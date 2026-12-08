@@ -253,8 +253,6 @@ class QuantityKinds(unittest.TestCase):
             row = rows[f"reading_{index}"]
             self.assertEqual((row["status"], row.get("missing_reasons")), (case["expected"], case["reason"]), case)
 
-    # Open at e217d76: pint files an angle under "dimensionless", so 180 deg answers "<= 5".
-    @unittest.expectedFailure
     @settings(max_examples=300, deadline=None, derandomize=True, database=None)
     @given(case=angles())
     def test_angle_is_not_a_plain_number(self, case):
@@ -262,7 +260,6 @@ class QuantityKinds(unittest.TestCase):
         self.assertEqual(scientific_units.assess_reading(reading["value"], rule, unit=reading["unit"]),
                          case["expected"], case)
 
-    @unittest.expectedFailure
     @settings(max_examples=4, deadline=None, derandomize=True, database=None)
     @given(batch=st.lists(angles(), min_size=4, max_size=8))
     def test_settled_and_closed_rows_keep_angles_apart_from_plain_numbers(self, batch):

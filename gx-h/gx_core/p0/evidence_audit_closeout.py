@@ -111,11 +111,6 @@ def _exclude_unattributed(reasons, records):
 _OPERATORS = {"ge": ">=", "gt": ">", "le": "<=", "lt": "<", "eq": "==", "=": "=="}
 
 
-def _compare(value: float, operator: str, threshold: float) -> bool:
-    op = _OPERATORS.get(operator, operator)
-    return scientific_units.assess_reading(value, {"operator": op, "threshold": threshold}) == "MET"
-
-
 def _load_published_json(conn: sqlite3.Connection, assets: ArtifactService, run_id: str, ref: str, sha: str | None = None) -> dict[str, Any] | None:
     try:
         raw = assets.read_bytes(ref, expected_sha256=sha)
@@ -1392,7 +1387,8 @@ def build_evidence_table(
                         valid_rmsd
                         and thr_val is not None
                         and not crit_unresolved
-                        and not _compare(float(rmsd_val), "<=", float(thr_val))
+                        and scientific_units.assess_reading(
+                            float(rmsd_val), {"operator": "<=", "threshold": float(thr_val)}) != "MET"
                     )
                     if disp == "CONTRADICTED" or raw_stat == "CONTRADICTED":
                         ec3_status = "CONTRADICTED"
@@ -1410,7 +1406,8 @@ def build_evidence_table(
                         status_override = "UNASSESSED"
                     elif valid_rmsd:
                         if thr_val is not None:
-                            ec3_status = "MET" if _compare(float(rmsd_val), "<=", float(thr_val)) else "UNMET"
+                            ec3_status = "MET" if scientific_units.assess_reading(
+                                float(rmsd_val), {"operator": "<=", "threshold": float(thr_val)}) == "MET" else "UNMET"
                         elif disp in ("UNASSESSED", "INSUFFICIENT_EVIDENCE"):
                             ec3_status = "UNASSESSED"
                             status_override = "UNASSESSED"
@@ -2041,7 +2038,11 @@ def build_evidence_table(
             elif val is None:
                 st = "UNASSESSED"
             elif thr is not None and op:
-                st = "MET" if _compare(float(val), str(op), float(thr)) else "UNMET"
+                # A row without threshold_unit states its threshold on the observation's own scale.
+                scale = obs.get("threshold_unit")
+                st = scientific_units.assess_reading(
+                    float(val), {"operator": _OPERATORS.get(str(op), str(op)), "threshold": float(thr), "unit": scale},
+                    unit=obs.get("unit") if scale is not None else None)
             else:
                 st = "OBSERVED_NO_THRESHOLD"
             evaluation_records.append({
@@ -2161,8 +2162,10 @@ def build_evidence_table(
             status = "UNASSESSED"
             raw_display = "UNASSESSED"
         elif thr is not None and op:
-            passed = _compare(float(val), str(op), float(thr))
-            status = "MET" if passed else "UNMET"
+            scale = obs.get("threshold_unit")
+            status = scientific_units.assess_reading(
+                float(val), {"operator": _OPERATORS.get(str(op), str(op)), "threshold": float(thr), "unit": scale},
+                unit=obs.get("unit") if scale is not None else None)
             raw_display = f"{val:g} {obs.get('unit', '')}".strip()
         else:
             # Value computed but NO frozen pass cutoff declared -> NEVER fabricate MET!

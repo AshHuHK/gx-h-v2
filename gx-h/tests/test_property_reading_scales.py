@@ -213,9 +213,6 @@ class CloseoutComparisons(unittest.TestCase):
         folder = cls.enterClassContext(tempfile.TemporaryDirectory())
         cls.study = cls.enterClassContext(closed.CloseStudy(Path(folder)))
 
-    # Open at e217d76: the closeout program compares the bare numbers of an observation
-    # and its threshold even when the row states a unit for each.
-    @unittest.expectedFailure
     @settings(max_examples=60, deadline=None, derandomize=True, database=None)
     @given(batch=st.lists(comparisons(), min_size=1, max_size=6))
     def test_closeout_comparison_gives_one_verdict_for_every_notation(self, batch):

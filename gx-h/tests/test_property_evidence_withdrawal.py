@@ -140,13 +140,9 @@ class RegisteredCells(unittest.TestCase):
     def test_named_field_of_a_single_record(self):
         self.check("record.csv", "count,other\n4,9\n", "/count", "/other", 4)
 
-    # Open at e217d76: the view is chosen from the locators, so an identifier alone reads the table as one named record.
-    @unittest.expectedFailure
     def test_row_and_column_of_a_single_record(self):
         self.check("positional.csv", "count,other\n5,8\n", "/rows/1/0", "/rows/1/1", 5)
 
-    # Open at e217d76: same cause; a table with several records has no named record at all.
-    @unittest.expectedFailure
     def test_row_and_column_of_a_table_with_several_records(self):
         self.check("table.csv", "sample,value\na,6\nb,7\n", "/rows/2/1", "/rows/1/1", 7)
 

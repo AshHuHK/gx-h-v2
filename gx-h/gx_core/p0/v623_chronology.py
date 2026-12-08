@@ -115,12 +115,6 @@ def bound_external_readings(conn, run_id, pin, locators, activity, as_of_seq):
     try:
         if fmt:
             view = table_view(raw, fmt, verified_sha=pin["sha256"], cache=assets.table_cache())
-            # A row/column address counts logical CSV records, including the header.
-            # A named field uses the existing single-record CSV reader's header contract.
-            pointers = [key for key in locators if key.startswith("/")]
-            positional = any(p.startswith("/rows/") for p in pointers)
-            cells = {"rows": list(map(list, view.rows))} if positional else view.named_record()
-            document = cells
             schema, dimensions = view.parser_version, {}
         else:
             document = json.loads(raw)
@@ -149,9 +143,11 @@ def bound_external_readings(conn, run_id, pin, locators, activity, as_of_seq):
         pred = {"measurement_schema": schema, "observable": pointer, "external_endpoint": dimensions}
         if fmt:
             try:
+                # A row/column address counts logical CSV records, including the header.
+                # A named field uses the existing single-record CSV reader's header contract.
+                cells = {"rows": list(map(list, view.rows))} if pointer.startswith("/rows/") else view.named_record()
                 # Read this one cell as a number; textual original cells stay untouched.
-                cell = _fact(document, pointer)
-                value = v621_metrics._json_number(v621_metrics._number(Decimal(cell)))
+                value = v621_metrics._json_number(v621_metrics._number(Decimal(_fact(cells, pointer))))
             except (KeyError, IndexError, TypeError, ValueError, InvalidOperation, OverflowError):
                 continue
             spec = spec or ids.sha256_of_obj(endpoint(pred, None))

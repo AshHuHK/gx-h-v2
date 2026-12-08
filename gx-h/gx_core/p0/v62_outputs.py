@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 
 from .. import contracts
 from ..artifacts import ArtifactService
@@ -67,6 +68,11 @@ COORDINATE_MEDIA = frozenset({"chemical/x-cif", "chemical/x-mmcif", "chemical/x-
 COORDINATE_KINDS = frozenset({"cif_structure", "pdb_structure", "mmcif_structure", "predicted_structure", "refolded_complex", "designed_structure", "predicted_mmcif", "pdb", "structure"})
 IN_FLIGHT_JOB_STATES = frozenset({"SUBMITTING", "SUBMITTED", "QUEUED", "RUNNING", "CANCEL_REQUESTED", "OUTCOME_UNKNOWN"})
 SUBJECT_FIELDS = frozenset({"candidate", "evaluation_id", "canonical_entity_key", "conformer_structure_sha256"})
+SITE_METRICS = ("effective_hotspot_hits", "hotspot_contacts_count", "hotspot_hits", "site_contact_hits")
+POSE_METRIC = "complex_binder_pose_rmsd_angstrom"
+OPERATORS = {"ge": ">=", "gt": ">", "le": "<=", "lt": "<", "eq": "==", "=": "=="}
+# The version of the host's assessment of one reading against one frozen rule. Every recorded row names it.
+ASSESSOR = "gx.reading_assessment/1"
 
 
 def _claim_reader(contract, name, rule, molecular):
@@ -460,11 +466,181 @@ def frozen_confidence_gates(criteria, reading):
     return upcasters.confidence_gates(criteria, reading)
 
 
+def criteria_rules(criteria, gates):
+    """Compile criteria into rules: the readings they require, and the rule each published reading is read against.
+
+    Only an explicitly binding, numerically comparable rule requires a measurement. A reported hit count is read
+    against the cutoff the criteria state whether or not that cutoff binds.
+    """
+    dims = {name: dim for name, dim in (criteria.get("raw_dimensions") or {}).items() if isinstance(dim, dict)}
+    required = {}
+    for name, metrics, operator, key, unit in (
+        ("site_contact", SITE_METRICS, ">=", "min_hotspot_hits", "1"),
+        ("pose_preservation", (POSE_METRIC,), "<=", "max_pose_rmsd_angstrom", "angstrom"),
+    ):
+        dim = dims.get(name) or {}
+        threshold = dim.get(key)
+        valid = type(threshold) in (int, float) and math.isfinite(threshold)
+        if valid:
+            valid = (threshold >= 0 and threshold == int(threshold)) if name == "site_contact" else threshold > 0
+        if dim.get("required") is True and valid:
+            required[name] = dict(metrics=metrics, operator=operator, threshold=threshold, unit=unit)
+    site = dims.get("site_contact") or {}
+    coverage = site.get("min_hotspot_coverage")
+    # Zero is the schema-required neutral coverage floor in historical hit-count-only profiles.
+    if site.get("required") is True and type(coverage) in (int, float) and coverage > 0:
+        required["site_coverage"] = dict(metrics=("hotspot_coverage", "hotspot_coverage_fraction"),
+                                         operator=">=", threshold=coverage, unit="1")
+    mode = str(criteria.get("applicable_scope") or "").partition("_")[0]
+    for i, gate in enumerate(gates):
+        if (isinstance(gate, dict) and gate.get("required") and gate.get("scope") in ("all", mode)
+                and gate.get("operator") in OPERATORS and isinstance(gate.get("metric"), str)
+                and type(gate.get("threshold")) in (int, float)):
+            required[f"confidence_gates/{i}"] = dict(metrics=(gate["metric"],), operator=OPERATORS[gate["operator"]],
+                                                     threshold=gate["threshold"], scope=gate["scope"], unit=gate["unit"])
+    if criteria.get("direct_rmsd_required"):
+        required["inter_model_consensus"] = dict(metrics=("direct_inter_model_ligand_rmsd_angstrom",), operator="<=",
+                                                 threshold=criteria["max_inter_model_rmsd_angstrom"], unit="angstrom")
+    readings = {name: rule for name, rule in required.items()
+                if name not in ("site_contact", "pose_preservation", "inter_model_consensus")}
+    if criteria.get("min_hotspot_hits") is not None:
+        readings["site_contact"] = dict(metrics=SITE_METRICS, operator=">=", threshold=criteria["min_hotspot_hits"], unit="1")
+    return {"required": required, "readings": readings}
+
+
+def frozen_rules(criteria, *, contract=None, criteria_sha=None, reading=None):
+    """The rules frozen for these criteria: the ones a job's admission recorded for them, else compiled now.
+
+    Criteria are compiled where they are read for an admission from before rules were recorded, for criteria
+    other than the job's own and for criteria no job froze. Their gates are then the ones the admission recorded
+    for these criteria, else the criteria's own under a reading version, which the caller may name.
+    """
+    contract = contract or {}
+    own = contract.get("criteria_sha256") == criteria_sha
+    if own and "criteria_rules" in contract:
+        return contract["criteria_rules"]
+    gates = contract.get("confidence_gates") if own else None
+    if gates is None:
+        gates = frozen_confidence_gates(criteria, reading or contract.get(
+            "confidence_gate_reading", upcasters.UNRECORDED_GATE_READING))
+    return criteria_rules(criteria, gates)
+
+
+def score_scale(score, metric, pointer, scales, schema, clause=None):
+    """The scale of a cohort score: what it states, else what its method declared, else what its schema defines.
+
+    A site clause reads a score that has none of these as the plain count or fraction it reports.
+    """
+    from .scientific_readings import Scale, cohort_score_scale
+    declared = scales(metric, pointer)
+    scale = cohort_score_scale(score, metric, declared, schema)
+    if declared is None and scale.written is None and clause in ("site_contact", "site_coverage"):
+        return Scale.stated("1", scale.kind)
+    return scale
+
+
+def _both_sides(clause, metric, reading, rule):
+    """One comparison as it is recorded: the clause, then the observation and the frozen cutoff, each with its
+    value, unit and quantity kind."""
+    return dict(frozen_clause=clause, metric_id=metric, value=reading.value, unit=reading.scale.written,
+                comparison_unit=reading.scale.unit, quantity_kind=reading.scale.kind, operator=rule.get("operator"),
+                threshold=rule.get("threshold"), threshold_unit=rule.get("unit"),
+                threshold_quantity_kind=rule.get("quantity_kind"))
+
+
+def _assess(reading, rule):
+    """MET, UNMET or UNASSESSED against a cutoff; a value the criteria give no cutoff is observed and no more."""
+    from .scientific_readings import Criterion, assess
+    if rule.get("threshold") is None:
+        return "OBSERVED_NO_THRESHOLD" if reading.value is not None else "UNASSESSED"
+    if rule.get("unit") is None:
+        return "UNASSESSED"
+    return assess(reading, Criterion.frozen(rule))
+
+
+def recorded_readings(output, criteria_sha):
+    """{pointer: rows}: what a sealed output recorded at settlement for the criteria of this digest."""
+    recorded = (output or {}).get("reading_assessments") or {}
+    return recorded.get("readings", {}) if recorded.get("criteria_sha256") == criteria_sha else {}
+
+
+def reading_assessment(recorded, pointer, clause, metric, reading, rule):
+    """One reading beside one frozen rule, with its status.
+
+    The status is the one the output recorded for exactly these two sides when its job settled. Where no record
+    answers (an output settled before assessments were recorded, a rule its job did not freeze, a reading other
+    than the published one) the same assessment is made now, and nothing is written back.
+    """
+    sides = _both_sides(clause, metric, reading, rule)
+    row = next((r for r in recorded.get(pointer, ()) if all(r.get(k) == v for k, v in sides.items())), None)
+    return dict(metric_id=metric, value=reading.value, unit=reading.scale.written, operator=rule.get("operator"),
+                threshold=rule.get("threshold"), threshold_unit=rule.get("unit"),
+                status=row["status"] if row else _assess(reading, rule))
+
+
+def _cohort_rows(document, rules, scales, unassessed):
+    """{pointer: rows}: each reading of a cohort document that a frozen rule names, beside that rule."""
+    from .scientific_readings import Reading
+    rows = {}
+    for index, candidate in enumerate(document["candidates"]):
+        if not isinstance(candidate, dict):
+            continue
+        raw = candidate.get("raw_measurements") if isinstance(candidate.get("raw_measurements"), dict) else {}
+        stated = [(score, f"/candidates/{index}/scores/{j}/value")
+                  for j, score in enumerate(candidate.get("scores") or ()) if isinstance(score, dict)]
+        stated += [({"metric": metric, "value": raw[metric]}, f"/candidates/{index}/raw_measurements/{metric}")
+                   for metric in sorted(raw)]
+        for score, pointer in stated:
+            metric, value = str(score.get("metric") or "").strip(), score.get("value")
+            if (metric == POSE_METRIC or pointer in unassessed
+                    or type(value) not in (int, float) or not math.isfinite(float(value))):
+                continue
+            for clause, rule in rules.items():
+                if metric in rule["metrics"]:
+                    reading = Reading(value, score_scale(score, metric, pointer, scales, document.get("schema"), clause))
+                    rows.setdefault(pointer, []).append(dict(_both_sides(clause, metric, reading, rule),
+                                                             status=_assess(reading, rule)))
+    return rows
+
+
+def assess_cohort_readings(admission, outputs, *, scientific_receipt=None):
+    """Assess each reading of the job's cohort outputs that a frozen rule names, once, before the job settles.
+
+    A cohort output keeps its rows beside the scales it recorded: both sides of each comparison, the status and
+    the version of the assessor. The completion seals them with the output. A reading that the job's verification
+    receipt declares unassessed is left out, and so is an output that cannot be read this way: such readings are
+    assessed where they are read.
+    """
+    contract = (admission or {}).get("science_contract") or {}
+    rules = (contract.get("criteria_rules") or {}).get("readings")
+    if not rules:
+        return
+    from .scientific_readings import document_scales
+    unassessed = (scientific_receipt or {}).get("unassessed_measurements") or {}
+    for output, _, read_bytes in outputs:
+        if output["kind"] not in COHORT_KINDS:
+            continue
+        try:
+            rows = _cohort_rows(json.loads(read_bytes()), rules, document_scales(admission, output),
+                                unassessed.get(output["sha256"], {}))
+        except (GxError, AttributeError, KeyError, IndexError, TypeError, ValueError, ArithmeticError, OSError):
+            continue
+        if rows:
+            output["reading_assessments"] = {"assessor": ASSESSOR, "criteria_sha256": contract.get("criteria_sha256"),
+                                             "readings": rows}
+
+
 def freeze_claim_bindings(conn, contract, bound, declarations, *, chemistry, criteria=None):
     """Freeze the endpoint's owner before dispatch, including the output slots of a generator."""
     if criteria and criteria.get("confidence_gates"):
         contract["confidence_gates"] = frozen_confidence_gates(criteria, upcasters.GATE_READING)
         contract["confidence_gate_reading"] = upcasters.GATE_READING
+    if criteria:
+        from .scientific_readings import frozen_criteria
+        try:
+            contract["criteria_rules"] = criteria_rules(frozen_criteria(criteria), contract.get("confidence_gates", ()))
+        except (ArithmeticError, ValueError):
+            pass  # Criteria that do not compile are admitted as before, and compiled where they are read.
     rules = contract.get("required_claims") or {}
     if not rules:
         return

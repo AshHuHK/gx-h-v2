@@ -34,9 +34,11 @@ from ..domain import clock, ids
 from ..errors import GxError
 from ..persistence import store
 from .scientific_readings import Criterion, Reading, Scale, assess, cohort_score_scale, document_scales
-from .v62_outputs import _is_coordinate_item, frozen_confidence_gates
+from .scientific_readings import frozen_criteria as _parse_criteria_doc
+from .v62_outputs import (SITE_METRICS as _SITE_METRICS, _is_coordinate_item, frozen_rules, reading_assessment,
+                          recorded_readings, score_scale)
 from . import (consumption_gate, evaluation_roles, handoff_adapters, manifest, molecule_adjudication, scientific_units,
-               upcasters, upgrade_flags)
+               upgrade_flags)
 
 try:
     import gx_struct_math as _sm
@@ -120,86 +122,6 @@ def _load_published_json(conn: sqlite3.Connection, assets: ArtifactService, run_
         return doc if isinstance(doc, dict) else None
     except Exception:
         return None
-
-
-def _parse_criteria_doc(doc: Mapping[str, Any], *, ref: str | None = None, sha: str | None = None) -> dict[str, Any]:
-    dims = doc.get("dimensions") if isinstance(doc.get("dimensions"), dict) else {}
-    pose = dims.get("pose_preservation") or dims.get("pose") or {}
-    pose_max = None
-    if isinstance(pose, dict):
-        for key in ("max_pose_rmsd_angstrom", "max_rmsd_angstrom", "max_ligand_rmsd_angstrom", "rmsd_max_angstrom"):
-            if isinstance(pose.get(key), (int, float)):
-                pose_max = float(pose[key])
-                break
-    site = dims.get("site_contact") or dims.get("site") or {}
-    min_hs = None
-    contact_cutoff = 4.0
-    if isinstance(site, dict):
-        for key in ("min_hotspot_hits", "min_hotspot_contacts", "min_hotspots_hit", "min_contacts"):
-            if isinstance(site.get(key), (int, float)):
-                min_hs = int(site[key])
-                break
-        if isinstance(site.get("contact_cutoff_angstrom"), (int, float)):
-            contact_cutoff = float(site["contact_cutoff_angstrom"])
-    geom = dims.get("geometry") or {}
-    bond_range = None
-    min_clash = 2.0
-    if isinstance(geom, dict):
-        br = geom.get("bond_range_angstrom")
-        if isinstance(br, list) and len(br) == 2 and all(isinstance(x, (int, float)) for x in br):
-            bond_range = [float(br[0]), float(br[1])]
-        if isinstance(geom.get("min_clash_angstrom"), (int, float)):
-            min_clash = float(geom["min_clash_angstrom"])
-    cons = dims.get("inter_model_consensus") or {}
-    max_inter_model = None
-    if isinstance(cons, dict) and isinstance(cons.get("max_inter_model_rmsd_angstrom"), (int, float)):
-        max_inter_model = float(cons["max_inter_model_rmsd_angstrom"])
-    direct_required = (isinstance(cons, dict) and cons.get("required") is True
-                       and not isinstance(cons.get("max_inter_model_rmsd_angstrom"), bool)
-                       and max_inter_model is not None and math.isfinite(max_inter_model) and max_inter_model > 0)
-    min_indep = None
-    formal_consensus = isinstance(cons, dict) and ("min_independent_families" in cons or "required" in cons)
-    for raw_mi in (
-        cons.get("min_independent_families") if isinstance(cons, dict) else None,
-        doc.get("min_independent_architectures"),
-        doc.get("required_independent_models"),
-        cons.get("min_independent_architectures") if isinstance(cons, dict) else None,
-        (dims.get("orthogonality") or {}).get("min_independent_architectures") if isinstance(dims.get("orthogonality"), dict) else None,
-    ):
-        if isinstance(raw_mi, int) and not isinstance(raw_mi, bool) and raw_mi >= 1:
-            min_indep = raw_mi
-            break
-    task_mode = str(doc.get("task_mode") or "").strip().lower() or None
-    if min_indep is None and task_mode in ("single_model", "single_model_exploratory", "exploratory_single_model"):
-        min_indep = 1
-    if formal_consensus and min_indep is None:
-        min_indep = 2
-    return {
-        "schema": doc.get("schema"),
-        "source_ref": ref,
-        "criteria_sha256": sha,
-        "target_spec_sha256": doc.get("target_spec_sha256"),
-        "pose_rmsd_max_angstrom": pose_max,
-        **({"pose_required": False} if isinstance(dims.get("pose_preservation"), dict)
-           and dims["pose_preservation"].get("required") is False else {}),
-        "min_hotspot_hits": min_hs,
-        "min_hotspot_contacts": min_hs,
-        "contact_cutoff_angstrom": contact_cutoff,
-        "bond_range_angstrom": bond_range,
-        "min_clash_angstrom": min_clash,
-        "max_inter_model_rmsd_angstrom": max_inter_model,
-        **({"direct_rmsd_required": True} if direct_required else {}),
-        "min_independent_architectures": min_indep,
-        **({"min_independent_families": min_indep, "consensus_required": cons.get("required", True)}
-           if formal_consensus else {}),
-        "task_mode": task_mode,
-        "applicable_scope": doc.get("applicable_scope"),
-        "criteria_unresolved": False,
-        "confidence_gates": doc.get("confidence_gates") or [],
-        "raw_dimensions": dims,
-        **({"divergence_adjudication_policy": molecule_adjudication.SCOPED}
-           if doc.get("divergence_adjudication_policy") == molecule_adjudication.SCOPED else {}),
-    }
 
 
 def _extract_criteria_index(
@@ -656,43 +578,7 @@ def _published_model_structure(conn, assets, job_id, structure, sha, through_eve
         return None
 
 
-_SITE_METRICS = ("effective_hotspot_hits", "hotspot_contacts_count", "hotspot_hits", "site_contact_hits")
 _POSE_METRIC = "complex_binder_pose_rmsd_angstrom"
-
-
-def _required_readings(criteria, gates):
-    """Only an explicitly binding, numerically comparable rule requires a measurement."""
-    dims = criteria.get("raw_dimensions") or {}
-    rules = {}
-    for name, metrics, operator, key, unit in (
-        ("site_contact", _SITE_METRICS, ">=", "min_hotspot_hits", "1"),
-        ("pose_preservation", (_POSE_METRIC,), "<=", "max_pose_rmsd_angstrom", "angstrom"),
-    ):
-        dim = dims.get(name) or {}
-        threshold = dim.get(key)
-        valid = type(threshold) in (int, float) and math.isfinite(threshold)
-        if valid:
-            valid = (threshold >= 0 and threshold == int(threshold)) if name == "site_contact" else threshold > 0
-        if dim.get("required") is True and valid:
-            rules[name] = dict(metrics=metrics, operator=operator, threshold=threshold, unit=unit)
-    site = dims.get("site_contact") or {}
-    coverage = site.get("min_hotspot_coverage")
-    # Zero is the schema-required neutral coverage floor in historical hit-count-only profiles.
-    if site.get("required") is True and type(coverage) in (int, float) and coverage > 0:
-        rules["site_coverage"] = dict(metrics=("hotspot_coverage", "hotspot_coverage_fraction"),
-                                      operator=">=", threshold=coverage, unit="1")
-    mode = str(criteria.get("applicable_scope") or "").partition("_")[0]
-    for i, gate in enumerate(gates):
-        if (isinstance(gate, Mapping) and gate.get("required") and gate.get("scope") in ("all", mode)
-                and gate.get("operator") in _OPERATORS and isinstance(gate.get("metric"), str)
-                and type(gate.get("threshold")) in (int, float)):
-            op = _OPERATORS[gate["operator"]]
-            rules[f"confidence_gates/{i}"] = dict(metrics=(gate["metric"],), operator=op,
-                                                  threshold=gate["threshold"], scope=gate["scope"], unit=gate["unit"])
-    if criteria.get("direct_rmsd_required"):
-        rules["inter_model_consensus"] = dict(metrics=("direct_inter_model_ligand_rmsd_angstrom",), operator="<=",
-                                              threshold=criteria["max_inter_model_rmsd_angstrom"], unit="angstrom")
-    return rules
 
 
 def _assess_score(metric, reading, rule):
@@ -1544,8 +1430,8 @@ def build_evidence_table(
 
             admission = _read_admission(conn, job_id)
             published = sealed_job(job_id).get("completion", {}).get("outputs", ())
-            declared_scale = document_scales(admission, next(
-                (o for o in published if o["artifact_ref"] == aref and o["sha256"] == sha), {}), scale_reading)
+            sealed_output = next((o for o in published if o["artifact_ref"] == aref and o["sha256"] == sha), {})
+            declared_scale = document_scales(admission, sealed_output, scale_reading)
             admission_pins = evaluation_roles.subject_inputs(conn, admission)
             coordinate_outputs = {item["sha256"] for item in published if _is_coordinate_item(item)}
             job_rule = admission_pins.get("evaluation_criteria") or {}
@@ -1594,12 +1480,10 @@ def build_evidence_table(
                 crit_unresolved = bool(eval_criteria.get("criteria_unresolved"))
                 crit_sha = eval_criteria.get("criteria_sha256") or lineage.get("evaluation_criteria_sha256") or explicit_crit_sha
                 if (job_id, crit_sha) not in job_rules:
-                    gates = contract.get("confidence_gates") if contract.get("criteria_sha256") == crit_sha else None
-                    if gates is None:
-                        gates = frozen_confidence_gates(eval_criteria, gate_reading or contract.get(
-                            "confidence_gate_reading", upcasters.UNRECORDED_GATE_READING))
-                    job_rules[job_id, crit_sha] = _required_readings(eval_criteria, gates)
-                required_metrics = job_rules[job_id, crit_sha]
+                    job_rules[job_id, crit_sha] = frozen_rules(eval_criteria, contract=contract, criteria_sha=crit_sha,
+                                                               reading=gate_reading)
+                required_metrics = job_rules[job_id, crit_sha]["required"]
+                recorded = recorded_readings(sealed_output, crit_sha)
                 ts_sha = lineage.get("target_spec_sha256") or eval_criteria.get("target_spec_sha256") or doc.get("target_spec_sha256")
                 struct_info = cand.get("structure") if isinstance(cand.get("structure"), dict) else {}
                 pred_struct_sha = (
@@ -1824,10 +1708,9 @@ def build_evidence_table(
                     scores.append(({"metric": "closure_distance_angstrom", "unit": "angstrom"}, subject_pointer))
                 # Read each frozen bound at the same candidate endpoint as its observation.
                 # Some publishers expose a raw field, others project it into the scores table.
-                score_rules = {k: v for k, v in required_metrics.items()
-                               if k not in {"site_contact", "pose_preservation", "inter_model_consensus"}}
-                if hs_audit is None and min_hs_thr is not None:
-                    score_rules["site_contact"] = dict(metrics=_SITE_METRICS, operator=">=", threshold=min_hs_thr, unit="1")
+                # The host's own count of contacts, where it has one, stands in place of a reported hit count.
+                score_rules = {name: rule for name, rule in job_rules[job_id, crit_sha]["readings"].items()
+                               if name != "site_contact" or (hs_audit is None and not crit_unresolved)}
                 mode = cohort_score_mode(model_identity, verdicts.get("applicable_scope") or eval_criteria.get("applicable_scope"))
                 score_ids = {(sc.get("metric"), cohort_score_mode(sc.get("scope"), mode)) for sc, _ in scores}
                 raw_endpoints = {mid for rule in score_rules.values() for mid in rule["metrics"]}
@@ -1846,8 +1729,7 @@ def build_evidence_table(
                     if not gap and (type(val) not in (int, float) or not math.isfinite(float(val))):
                         continue
                     dim = "interface_developability_ec4" if cap_id == "eval-macrocycle-interface-developability" else "auxiliary_score"
-                    method_scale = declared_scale(mid, pointer)
-                    scale = cohort_score_scale(sc, mid, method_scale, doc.get("schema"))
+                    scale = score_scale(sc, mid, pointer, declared_scale, doc.get("schema"))
                     observation = {
                         "candidate": seq,
                         "canonical_entity_key": canon_key,
@@ -1875,10 +1757,8 @@ def build_evidence_table(
                     if not bounds:
                         obs_list.append(observation)
                     for name, rule in bounds.items():
-                        read = scale
-                        if method_scale is None and scale.written is None and name in ("site_contact", "site_coverage"):
-                            read = Scale.stated("1", scale.kind)  # These site endpoints report counts and fractions.
-                        measurement = _assess_score(mid, Reading(observation["value"], read), rule)
+                        measurement = reading_assessment(recorded, pointer, name, mid, Reading(
+                            observation["value"], score_scale(sc, mid, pointer, declared_scale, doc.get("schema"), name)), rule)
                         measurement.update(score_scope=score_mode, frozen_clause=name,
                                            affects_promotion=eval_role == "candidate_eval" and name in required_metrics)
                         dimension = "site_contact_clash_filtered" if name in ("site_contact", "site_coverage") else "confidence_gate"
@@ -2554,8 +2434,7 @@ def build_evidence_table(
                     if st in state_counts and (len(group) == 1 or key not in seen_states):
                         state_counts[st] += 1
                     seen_states.add(key)
-        required_readings = _required_readings(group_criteria, frozen_confidence_gates(
-            group_criteria, gate_reading or upcasters.UNRECORDED_GATE_READING))
+        required_readings = frozen_rules(group_criteria, reading=gate_reading)["required"]
         local_rules = {name: rule for name, rule in required_readings.items() if name != "inter_model_consensus"}
         scoped = group_criteria.get("divergence_adjudication_policy") == molecule_adjudication.SCOPED
         scope_records, certified_scopes = {}, {}
@@ -2692,8 +2571,8 @@ def build_evidence_table(
         )
         for name, scopes in missing_readings.items():
             rule = required_readings[name]
-            units = {job_rules[r.get("job_id"), cr_sha][name].get("unit")
-                     for r in selected if name in job_rules.get((r.get("job_id"), cr_sha), {})} or {rule.get("unit")}
+            job_required = [job_rules.get((r.get("job_id"), cr_sha), {}).get("required", {}) for r in selected]
+            units = {own_rules[name].get("unit") for own_rules in job_required if name in own_rules} or {rule.get("unit")}
             unit = next(iter(units)) if len(units) == 1 else None
             rows.append({
                 "candidate": cand_display, "canonical_entity_key": mkey,

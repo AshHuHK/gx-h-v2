@@ -5,6 +5,7 @@ external measurement is read. The comparison itself is `scientific_units.assess_
 """
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass, replace
 
 from . import scientific_units, unit_vocabulary, upcasters
@@ -55,6 +56,88 @@ class Criterion:
         return cls(rule.get("operator", "==" if "expected" in rule else None),
                    rule.get("expected", rule.get("threshold")),
                    Scale.stated(rule.get("unit"), rule.get("quantity_kind")))
+
+
+def frozen_criteria(doc, *, ref=None, sha=None):
+    """A criteria document as the host reads it, each threshold under any of the spellings it has been given."""
+    from .molecule_adjudication import SCOPED
+    dims = doc.get("dimensions") if isinstance(doc.get("dimensions"), dict) else {}
+    pose = dims.get("pose_preservation") or dims.get("pose") or {}
+    pose_max = None
+    if isinstance(pose, dict):
+        for key in ("max_pose_rmsd_angstrom", "max_rmsd_angstrom", "max_ligand_rmsd_angstrom", "rmsd_max_angstrom"):
+            if isinstance(pose.get(key), (int, float)):
+                pose_max = float(pose[key])
+                break
+    site = dims.get("site_contact") or dims.get("site") or {}
+    min_hs = None
+    contact_cutoff = 4.0
+    if isinstance(site, dict):
+        for key in ("min_hotspot_hits", "min_hotspot_contacts", "min_hotspots_hit", "min_contacts"):
+            if isinstance(site.get(key), (int, float)):
+                min_hs = int(site[key])
+                break
+        if isinstance(site.get("contact_cutoff_angstrom"), (int, float)):
+            contact_cutoff = float(site["contact_cutoff_angstrom"])
+    geom = dims.get("geometry") or {}
+    bond_range = None
+    min_clash = 2.0
+    if isinstance(geom, dict):
+        br = geom.get("bond_range_angstrom")
+        if isinstance(br, list) and len(br) == 2 and all(isinstance(x, (int, float)) for x in br):
+            bond_range = [float(br[0]), float(br[1])]
+        if isinstance(geom.get("min_clash_angstrom"), (int, float)):
+            min_clash = float(geom["min_clash_angstrom"])
+    cons = dims.get("inter_model_consensus") or {}
+    max_inter_model = None
+    if isinstance(cons, dict) and isinstance(cons.get("max_inter_model_rmsd_angstrom"), (int, float)):
+        max_inter_model = float(cons["max_inter_model_rmsd_angstrom"])
+    direct_required = (isinstance(cons, dict) and cons.get("required") is True
+                       and not isinstance(cons.get("max_inter_model_rmsd_angstrom"), bool)
+                       and max_inter_model is not None and math.isfinite(max_inter_model) and max_inter_model > 0)
+    min_indep = None
+    formal_consensus = isinstance(cons, dict) and ("min_independent_families" in cons or "required" in cons)
+    for raw_mi in (
+        cons.get("min_independent_families") if isinstance(cons, dict) else None,
+        doc.get("min_independent_architectures"),
+        doc.get("required_independent_models"),
+        cons.get("min_independent_architectures") if isinstance(cons, dict) else None,
+        (dims.get("orthogonality") or {}).get("min_independent_architectures") if isinstance(dims.get("orthogonality"), dict) else None,
+    ):
+        if isinstance(raw_mi, int) and not isinstance(raw_mi, bool) and raw_mi >= 1:
+            min_indep = raw_mi
+            break
+    task_mode = str(doc.get("task_mode") or "").strip().lower() or None
+    if min_indep is None and task_mode in ("single_model", "single_model_exploratory", "exploratory_single_model"):
+        min_indep = 1
+    if formal_consensus and min_indep is None:
+        min_indep = 2
+    return {
+        "schema": doc.get("schema"),
+        "source_ref": ref,
+        "criteria_sha256": sha,
+        "target_spec_sha256": doc.get("target_spec_sha256"),
+        "pose_rmsd_max_angstrom": pose_max,
+        **({"pose_required": False} if isinstance(dims.get("pose_preservation"), dict)
+           and dims["pose_preservation"].get("required") is False else {}),
+        "min_hotspot_hits": min_hs,
+        "min_hotspot_contacts": min_hs,
+        "contact_cutoff_angstrom": contact_cutoff,
+        "bond_range_angstrom": bond_range,
+        "min_clash_angstrom": min_clash,
+        "max_inter_model_rmsd_angstrom": max_inter_model,
+        **({"direct_rmsd_required": True} if direct_required else {}),
+        "min_independent_architectures": min_indep,
+        **({"min_independent_families": min_indep, "consensus_required": cons.get("required", True)}
+           if formal_consensus else {}),
+        "task_mode": task_mode,
+        "applicable_scope": doc.get("applicable_scope"),
+        "criteria_unresolved": False,
+        "confidence_gates": doc.get("confidence_gates") or [],
+        "raw_dimensions": dims,
+        **({"divergence_adjudication_policy": SCOPED}
+           if doc.get("divergence_adjudication_policy") == SCOPED else {}),
+    }
 
 
 def assess(reading, criterion):

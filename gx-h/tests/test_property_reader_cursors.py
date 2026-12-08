@@ -4,7 +4,7 @@ import re
 import unittest
 from pathlib import Path
 
-from gx_core.p0 import manifest, research_report, v6_goal, v62_sources
+from gx_core.p0 import consumption_gate, manifest, research_report, v6_goal, v62_sources
 from gx_core.web import research
 from tests import test_handoff_and_inflight_claims as cpu
 from tests import test_property_coordinate_instances as instances
@@ -85,15 +85,24 @@ class ReaderCursors(unittest.TestCase):
         self.assertGreater(v62_sources.head_seq(db), closed["cursor"])
         self.assertEqual(at(closed["cursor"]), sealed)
 
-    # Open at e217d76: a second verification receipt recorded for a job after the cursor changes the table rebuilt
-    # at that cursor. Not a Stage 0 item; M4 keeps the recorded rows of each evaluation.
-    @unittest.expectedFailure
     def test_a_receipt_recorded_later_for_the_same_job_leaves_the_earlier_cursor_unchanged(self):
         db, rid, closed, at, generator, _ = self.study()
         sealed = at(closed["cursor"])
         forwarded = next(o for o in outputs(db, generator) if o["output_name"].endswith(".cif"))
-        instances.record(db, rid, forwarded, member="AG", criteria=instances.CRITERIA, status="INELIGIBLE_REJECTED")
+        later, _ = instances.record(db, rid, forwarded, member="AG", criteria=instances.CRITERIA,
+                                    status="INELIGIBLE_REJECTED")
         self.assertEqual(at(closed["cursor"]), sealed)
+
+        def receipt(cursor):
+            """The receipt a reader at this cursor is given for the job."""
+            relation, args = consumption_gate.receipts_at(db, cursor)
+            return db.execute(f"SELECT receipt_sha256 FROM {relation} WHERE job_id=?",
+                              (*args, generator["job_id"])).fetchone()[0]
+
+        # From the event that recorded it, the later receipt is the one every reader is given.
+        self.assertEqual(receipt(later - 1), receipt(closed["cursor"]))
+        self.assertNotEqual(receipt(later), receipt(closed["cursor"]))
+        self.assertEqual(receipt(None), receipt(later))
 
     def test_readers_agree_again_after_the_settling_review_is_withdrawn(self):
         db, rid, closed, at, _, reviewer = self.study()

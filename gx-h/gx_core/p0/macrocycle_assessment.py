@@ -23,13 +23,15 @@ def _projections(query, job_ids, pending):
     conn, rid, cursor = query.conn, query.scope_id, query.as_of_seq
     if not conn.execute("SELECT 1 FROM sqlite_master WHERE name='p0_sci_verification_receipts'").fetchone():
         return []
-    sql = """SELECT r.job_id,r.capability,r.receipt_artifact_ref,r.receipt_sha256,r.summary_json
-        FROM p0_sci_verification_receipts r WHERE r.run_id=? AND EXISTS (
+    from .consumption_gate import receipts_at
+    receipts, at = receipts_at(conn, cursor)
+    sql = f"""SELECT r.job_id,r.capability,r.receipt_artifact_ref,r.receipt_sha256,r.summary_json
+        FROM {receipts} r WHERE r.run_id=? AND EXISTS (
           SELECT 1 FROM events e WHERE e.run_id=r.run_id AND e.kind='job.transition'
           AND e.subject_id=r.job_id AND e.new_state='SUCCEEDED' AND e.event_id<=?)
         AND EXISTS (SELECT 1 FROM events e WHERE e.run_id=r.run_id AND e.kind='artifact.published'
           AND e.subject_id=r.receipt_artifact_ref AND e.event_id<=?)"""
-    args = [rid, cursor, cursor]
+    args = [*at, rid, cursor, cursor]
     if job_ids is not None:
         sql += " AND r.job_id IN (SELECT value FROM json_each(?))"
         args.append(json.dumps(sorted(set(job_ids))))

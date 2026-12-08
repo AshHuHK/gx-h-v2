@@ -35,7 +35,8 @@ from ..errors import GxError
 from ..persistence import store
 from .scientific_readings import Criterion, Reading, Scale, assess, cohort_score_scale, document_scales
 from .v62_outputs import _is_coordinate_item, frozen_confidence_gates
-from . import evaluation_roles, handoff_adapters, manifest, molecule_adjudication, scientific_units, upcasters, upgrade_flags
+from . import (consumption_gate, evaluation_roles, handoff_adapters, manifest, molecule_adjudication, scientific_units,
+               upcasters, upgrade_flags)
 
 try:
     import gx_struct_math as _sm
@@ -465,11 +466,12 @@ def _load_sci_receipts_by_job(
 ) -> dict[str, dict[str, Any]]:
     out: dict[str, dict[str, Any]] = {}
     try:
+        receipts, at = consumption_gate.receipts_at(conn, through_event)
         rows = conn.execute(
             "SELECT job_id, receipt_artifact_ref, overall_scientific_verdict, "
             "chiral_inversion_count, receptor_mutation_count, summary_json "
-            "FROM p0_sci_verification_receipts WHERE run_id=?",
-            (run_id,),
+            f"FROM {receipts} WHERE run_id=?",
+            (*at, run_id),
         ).fetchall()
     except sqlite3.Error:
         return out

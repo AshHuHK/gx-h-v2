@@ -125,26 +125,48 @@ class UpstreamEmptySkip(DependencyUnmet):
     """Raised when a pending downstream node depends on an upstream node whose eligible passing set is empty."""
 
 
+# What a verification receipt records for its job. `p0_sci_verification_receipts` holds each job's latest receipt
+# and `p0_sci_verification_receipts_superseded` every receipt that a later one replaced.
+_RECEIPT_COLUMNS = {
+    "job_id": "TEXT", "run_id": "TEXT NOT NULL", "capability": "TEXT NOT NULL",
+    "receipt_artifact_ref": "TEXT", "receipt_sha256": "TEXT NOT NULL", "overall_scientific_verdict": "TEXT NOT NULL",
+    "schema_valid": "INTEGER NOT NULL DEFAULT 1", "chiral_inversion_count": "INTEGER NOT NULL DEFAULT 0",
+    "receptor_mutation_count": "INTEGER NOT NULL DEFAULT 0", "operator_version": "TEXT NOT NULL",
+    "summary_json": "TEXT NOT NULL", "recorded_at": "TEXT NOT NULL",
+}
+
+
+_RECEIPT_EVENT = "COALESCE(json_extract(summary_json, '$.settlement_event_id'), 0)"  # The event it was recorded at.
+
+
+def receipts_at(conn, cursor):
+    """(relation, parameters): each job's verification receipt as it stood at an event cursor.
+
+    The table holds the latest receipt of each job. Where that one was recorded after the cursor, the reader is
+    given the last one recorded at or before it, from the receipts that were kept when a later one replaced them.
+    """
+    if cursor is None:
+        return "p0_sci_verification_receipts", ()
+    columns = ", ".join(_RECEIPT_COLUMNS)
+    latest = f"SELECT {columns} FROM p0_sci_verification_receipts WHERE {_RECEIPT_EVENT}<=?"
+    if not _has_table(conn, "p0_sci_verification_receipts_superseded"):
+        return f"({latest})", (cursor,)
+    return f"""({latest} UNION ALL SELECT {columns} FROM p0_sci_verification_receipts_superseded kept
+        WHERE superseded_id=(SELECT superseded_id FROM p0_sci_verification_receipts_superseded
+                             WHERE job_id=kept.job_id AND {_RECEIPT_EVENT}<=?
+                             ORDER BY {_RECEIPT_EVENT} DESC, superseded_id DESC LIMIT 1)
+          AND NOT EXISTS (SELECT 1 FROM p0_sci_verification_receipts
+                          WHERE job_id=kept.job_id AND {_RECEIPT_EVENT}<=?))""", (cursor, cursor, cursor)
+
+
 def ensure_tables(conn: sqlite3.Connection) -> None:
     """Idempotently ensure Phase 1 eligibility & scientific receipt tables exist."""
-    conn.execute(
-        """
-        CREATE TABLE IF NOT EXISTS p0_sci_verification_receipts (
-            job_id TEXT PRIMARY KEY,
-            run_id TEXT NOT NULL,
-            capability TEXT NOT NULL,
-            receipt_artifact_ref TEXT,
-            receipt_sha256 TEXT NOT NULL,
-            overall_scientific_verdict TEXT NOT NULL,
-            schema_valid INTEGER NOT NULL DEFAULT 1,
-            chiral_inversion_count INTEGER NOT NULL DEFAULT 0,
-            receptor_mutation_count INTEGER NOT NULL DEFAULT 0,
-            operator_version TEXT NOT NULL,
-            summary_json TEXT NOT NULL,
-            recorded_at TEXT NOT NULL
-        )
-        """
-    )
+    receipt = ", ".join(f"{column} {kind}" for column, kind in _RECEIPT_COLUMNS.items())
+    conn.execute(f"CREATE TABLE IF NOT EXISTS p0_sci_verification_receipts ({receipt}, PRIMARY KEY (job_id))")
+    conn.execute(f"CREATE TABLE IF NOT EXISTS p0_sci_verification_receipts_superseded "
+                 f"(superseded_id INTEGER PRIMARY KEY AUTOINCREMENT, {receipt})")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_p0_sci_receipts_superseded_job "
+                 "ON p0_sci_verification_receipts_superseded(job_id)")
     conn.execute(
         """
         CREATE TABLE IF NOT EXISTS p0_consumption_eligibility (
@@ -510,6 +532,10 @@ def record_receipt_and_eligibility(
             if item.get("downstream_purpose") == PURPOSE_GENERAL and item.get("eligibility_status") in BLOCKED_STATUSES
         ),
     }
+    # The receipt this one replaces stays readable at the cursors that saw it.
+    columns = ", ".join(_RECEIPT_COLUMNS)
+    tx.execute(f"INSERT INTO p0_sci_verification_receipts_superseded({columns}) "
+               f"SELECT {columns} FROM p0_sci_verification_receipts WHERE job_id=?", (job_id,))
     tx.execute(
         """
         INSERT INTO p0_sci_verification_receipts(

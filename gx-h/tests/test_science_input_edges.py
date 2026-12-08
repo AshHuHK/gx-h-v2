@@ -1,5 +1,6 @@
 """An execution uses two slots. Each subscribing node retains its own two reference edges."""
 from contextlib import closing
+import copy
 import json
 from pathlib import Path
 import shutil
@@ -29,7 +30,7 @@ class InputOccurrences(unittest.TestCase):
 
     def exercise_binding(self, *, reverse, binder="json.loads(json.dumps(ctx.bind_slots(positions)))", known=True,
                          ports=("readings", "control"), purposes=None):
-        """Returns what each node recorded and the uses the host resolved for each of the two ports."""
+        """Returns what each node recorded, the checks of its two inputs, and the uses the host resolved per port."""
         first, second = ports
         tmp = Path(self.enterContext(tempfile.TemporaryDirectory()))
         package = shutil.copytree(series.FIXTURE, tmp / "package")
@@ -79,7 +80,7 @@ class InputOccurrences(unittest.TestCase):
         self.enterContext(patch.object(consumption_gate, "resolve_port_purpose", resolved))
         control = tmp / "control.json"
         control.write_text('{"readings":[6]}')
-        db = self.enterContext(closing(store.open_store(tmp / "gx.db")))
+        db = self.db = self.enterContext(closing(store.open_store(tmp / "gx.db")))
         self.run, original = series.start_series_goal(self, db, tmp, readings={"readings":[4,8]},
                                                      extra_files=[dict(role="control", path=str(control))])
         files = json.loads(db.execute("SELECT inputs_json FROM runs WHERE run_id=?", (self.run,)).fetchone()[0])
@@ -110,7 +111,7 @@ class InputOccurrences(unittest.TestCase):
                     with self.assertRaises(InterruptedError):
                         v6_jobs.advance(db, self.run)
                 db.close()
-                db = self.enterContext(closing(store.open_store(tmp / "gx.db")))
+                db = self.db = self.enterContext(closing(store.open_store(tmp / "gx.db")))
             with patch.object(consumption_gate, "check_artifact_consumable",
                               wraps=consumption_gate.check_artifact_consumable) as check:
                 row = graph.NamedOutputs.settle(self, [child], db)[child]
@@ -122,6 +123,12 @@ class InputOccurrences(unittest.TestCase):
                 self.assertTrue(expected <= observed, observed)
             else:
                 self.assertTrue({(first, "unknown"), (second, "unknown")} <= observed, observed)
+            # The path each check of the two inputs was made on, and the use of the port it was made under.
+            checks = sorted({(call.kwargs["output_name"], call.kwargs["consumption_path"],
+                              *(call.kwargs.get("resolved_use") or ()))
+                             for call in check.call_args_list if len(call.args) >= 3 and call.args[2] == ref
+                             and call.kwargs.get("consumer_capability") == series.METHOD},
+                            key=lambda made: (ports.index(made[0]), made[1:]))
             self.assertEqual(row["status"], "REUSED" if jobs else "SUCCEEDED")
             jobs.append(row["job_id"])
             self.assertEqual(ArtifactService(db).read_json(row["result_ref"]), {"readings": [6]})
@@ -153,6 +160,76 @@ class InputOccurrences(unittest.TestCase):
             self.assertEqual([(r["role"], r["artifact_ref"]) for r in entries], [(first, ref), (second, ref)])
             self.assertFalse(any("consumption_path" in item for item in entries))
             recorded.append(dict(status=row["status"], edges=bindings, admitted_edges=physical["input_edges"],
-                                 admitted_inputs=entries))
+                                 admitted_inputs=entries, checks=checks))
         self.assertEqual(jobs[0], jobs[1])
         return dict(artifact=ref, producer=parent, nodes=recorded, uses=[uses.get(port) for port in ports])
+
+
+class PortUses(unittest.TestCase):
+    """The use a port makes of its input is resolved when the input is bound, and is read from the edge afterwards."""
+
+    def bound(self, **options):
+        study = InputOccurrences()
+        self.addCleanup(study.doCleanups)
+        return study, study.exercise_binding(reverse=True, **options)
+
+    def test_edge_records_the_use_of_its_port_and_each_later_check_is_made_under_that_use(self):
+        for declared, uses in ((None, [("general_downstream", False), ("general_downstream", False)]),
+                               (("audit_readonly", "general_downstream"),
+                                [("audit_readonly", False), ("general_downstream", True)])):
+            with self.subTest(declared=declared):
+                study, record = self.bound(purposes=declared)
+                study.doCleanups()
+                # The first node was checked again after a restart, the second when it reused the first one's job.
+                self.assertEqual([node["status"] for node in record["nodes"]], ["SUCCEEDED", "REUSED"])
+                for node in record["nodes"]:
+                    self.assertEqual([(edge["port_purpose"], edge["governed_port"]) for edge in node["edges"]], uses)
+                    self.assertEqual([(edge["port_purpose"], edge["governed_port"]) for edge in node["admitted_edges"]],
+                                     uses)
+                    self.assertEqual({(role, *use) for role, _, *use in node["checks"]},
+                                     {(edge["role"], edge["port_purpose"], edge["governed_port"])
+                                      for edge in node["edges"]})
+
+    def test_request_of_an_earlier_release_is_read_as_today_and_is_left_as_it_was_recorded(self):
+        study, _ = self.bound(purposes=("audit_readonly", "general_downstream"))
+        requests = [json.loads(row[0]) for row in study.db.execute(
+            "SELECT request_json FROM v6_job_attempts WHERE run_id=? ORDER BY rowid", (study.run,))]
+        sharing = 0
+        for request in requests:
+            today = request["binding"]["input_edges"]
+            occurrences = sorted(({key: edge[key] for key in ("input_index", "source_artifact_ref", "consumption_path",
+                                                             "upstream_node_id", "upstream_output_name") if key in edge}
+                                  for edge in today), key=lambda edge: edge["input_index"])
+            self.assertEqual(v6_jobs._requested_edges(study.db, request, occurrences), today)
+            # The release before this one recorded each edge without the use of its port.
+            earlier = copy.deepcopy(request)
+            for edge in earlier["binding"]["input_edges"]:
+                del edge["port_purpose"], edge["governed_port"]
+            recorded = copy.deepcopy(earlier)
+            self.assertEqual(v6_jobs._requested_edges(study.db, earlier, occurrences), today)
+            self.assertEqual(earlier, recorded)
+            # The releases before that recorded no edges. Each input is then known by its artifact alone.
+            earliest = copy.deepcopy(request)
+            del earliest["binding"]["input_edges"]
+            read = v6_jobs._requested_edges(study.db, earliest, occurrences)
+            self.assertNotIn("input_edges", earliest["binding"])
+            self.assertEqual([(edge["role"], edge["artifact_ref"], edge["port_purpose"], edge["governed_port"])
+                              for edge in read],
+                             [(edge["role"], edge["artifact_ref"], edge["port_purpose"], edge["governed_port"])
+                              for edge in today])
+            if len({edge["source_artifact_ref"] for edge in today}) == 1:
+                # Both inputs of the node name one artifact, so which of them fed which port is unknown.
+                # Each edge lists both, and is not refused.
+                sharing += 1
+                for edge in read:
+                    self.assertEqual((edge["consumption_path"], edge["candidate_input_indices"]), ("unknown", [0, 1]))
+                    self.assertEqual(edge["candidate_input_edges"], occurrences)
+            else:
+                self.assertEqual([{key: edge[key] for key in occurrences[0]} for edge in read],
+                                 [next(item for item in occurrences if item["input_index"] == edge["input_index"])
+                                  for edge in today])
+        self.assertEqual((len(requests), sharing), (3, 2))
+
+
+if __name__ == "__main__":
+    unittest.main()

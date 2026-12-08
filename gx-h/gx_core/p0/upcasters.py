@@ -35,6 +35,56 @@ def cohort_score_unit(schema, metric):
     return DEFAULT_UNITS[1].get(schema, {}).get(metric.casefold())
 
 
+def edge_by_value(source, occurrences):
+    """Where an input came from among the inputs of its node, when only the artifact it names is known.
+
+    This is how a request was read before requests recorded their input edges, and how a binding is read whose
+    method names its inputs without their positions. One input of the node with that artifact is the edge. Several
+    leave the edge unknown, with each of them listed. None means the artifact was referred to directly.
+    """
+    candidates = [edge for edge in occurrences if edge["source_artifact_ref"] == source]
+    if len(candidates) == 1:
+        return candidates[0]
+    if candidates:
+        return {"source_artifact_ref": source, "consumption_path": "unknown",
+                "candidate_input_indices": [item["input_index"] for item in candidates],
+                "candidate_input_edges": candidates}
+    return {"source_artifact_ref": source, "consumption_path": "direct_artifact_ref"}
+
+
+def unrecorded_input_edges(entries, occurrences):
+    """A request compiled before requests recorded their input edges: one edge for each entry of its input manifest."""
+    return [dict(edge_by_value(entry["artifact_ref"], occurrences), role=entry["role"],
+                 artifact_ref=entry["artifact_ref"]) for entry in entries]
+
+
+def recorded_input_edges(binding):
+    """The input edges a request recorded.
+
+    A subscriber to an earlier acquisition that was compiled before requests kept the manifest they had asked for
+    recorded the page of the original execution as the artifact of its edge. The acquisition receipt pins both
+    pages, and the edge is read with the page that was asked for.
+    """
+    paper = binding.get("publication_receipt")
+    if not paper or "requested_input_manifest_ref" in binding:
+        return binding["input_edges"]
+    return [dict(edge, artifact_ref=paper["requested_candidates_ref"])
+            if edge.get("artifact_ref") == paper["candidates_ref"]
+            and edge.get("source_artifact_ref") == paper["requested_candidates_ref"] else edge
+            for edge in binding["input_edges"]]
+
+
+def unrecorded_port_uses(edges, resolve):
+    """Edges recorded before the use of their port was recorded with them: `resolve` answers for the port's role."""
+    read = []
+    for edge in edges:
+        if "port_purpose" not in edge:
+            purpose, governed = resolve(edge["role"])
+            edge = dict(edge, port_purpose=purpose, governed_port=governed)
+        read.append(edge)
+    return read
+
+
 def unrecorded_score_units(port):
     """An output published before it recorded its metric scales: the unit declared at exactly that pointer."""
     return {(metric, spec["pointer"]): spec.get("source_unit", spec["unit"])

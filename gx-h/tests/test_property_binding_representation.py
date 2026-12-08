@@ -159,7 +159,8 @@ class PortNames(unittest.TestCase):
             with self.subTest(ports=ports):
                 self.assertEqual(under_port_numbers(record, ports),
                                  under_port_numbers(recorded[PORT_NAMES[0]], PORT_NAMES[0]))
-                # Binding, the check after the restart and the reuse by the second node resolved one use per port.
+                # One use was resolved per port. The check after the restart and the reuse by the second node
+                # were made under it (`checks`, compared above).
                 self.assertEqual(record["uses"], [{("general_downstream", True)}, {("audit_readonly", False)}])
 
     # Open at 810cfe5: a port for which the method declares no purpose is read by its name

@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 from collections import Counter
-from functools import lru_cache
+from dataclasses import dataclass, replace
+from functools import cache, lru_cache
 import json
 import stat
 
@@ -29,7 +30,7 @@ from ..jobs import diagnostics
 from ..jobs.service import JobService, PURPOSE_WORKFLOW, TERMINAL
 from ..persistence import store
 from . import manifest as execution
-from . import harness_policy, module_methods, research_window, v6_method_context, v6_prospective, v62_evidence
+from . import harness_policy, module_methods, research_window, upcasters, v6_method_context, v6_prospective, v62_evidence
 from ..plugins import goal as goal_plugins
 
 PUBLICATION_ORIGINAL_METHODS = frozenset({"literature-original@1", "literature-original@2"})
@@ -257,9 +258,9 @@ def validate_node(conn, run_id, spec, *, node_ids=(), limits=None, pending_bindi
         bound_refs = list(spec["inputs"])
         for role, ref in zip(bound_roles, bound_refs):
             if ref not in producers:
-                _check_bound_edge(conn, run_id, capability,
-                                  {"role": role, "artifact_ref": ref, "consumption_path": "direct_artifact_ref"},
-                                  manifest_doc=method, member_id=member_hint)
+                _check_bound_edge(conn, run_id, capability, _bound_edge(capability, method, ref, {
+                    "role": role, "source_artifact_ref": ref, "consumption_path": "direct_artifact_ref"}),
+                    member_id=member_hint)
     if bound_roles:
         _forbid_derived_on_prediction_ports(conn, run_id, capability, method, bound_roles, bound_refs, producers)
         from . import prerequisites
@@ -660,60 +661,87 @@ def _reuse_scope(conn, node, refs, identity):
     return {"public_inputs": list(refs)}
 
 
+@dataclass(frozen=True)
+class InputEdge:
+    """One input of a job: the port it is bound to, where its artifact came from, and the use the port makes of it.
+
+    The use is what consumption_gate.resolve_port_purpose answered when the input was bound. It is recorded with
+    the edge, and every later check of the edge reads it from there.
+    """
+    role: str
+    artifact_ref: str
+    source_artifact_ref: str
+    consumption_path: str
+    port_purpose: str
+    governed_port: bool
+    manifest_entry_index: int | None = None
+    input_index: int | None = None
+    upstream_node_id: str | None = None
+    upstream_output_name: str | None = None
+    candidate_input_indices: list | None = None
+    candidate_input_edges: list | None = None
+
+    def record(self):
+        """The edge as a request records it: the fields it states."""
+        return {field: value for field, value in vars(self).items() if value is not None}
+
+
 def _selection_edges(bound, occurrences, projections, selected):
-    """Carry the method's actual selection. Old value-only bindings can prove a unique edge."""
+    """Where each bound input came from among the inputs of its node.
+
+    A method that states the position of an input has its edge from that position. An input that is named by its
+    artifact alone is read as bindings were before they stated positions (upcasters.edge_by_value).
+    """
     by_index = {edge["input_index"]: edge for edge in occurrences or ()}
-    by_source = {}
-    for edge in by_index.values():
-        by_source.setdefault(edge["source_artifact_ref"], []).append(edge)
     edges = {}
     for role, artifact in bound.items():
         source = projections.get(role, {}).get("source_ref", artifact)
         selection = selected.get(role, source)
         index = getattr(selection, "input_index", None)
-        candidates = by_source.get(source, [])
         if index in by_index and by_index[index]["source_artifact_ref"] == source and selection == source:
             edge = by_index[index]
-        elif len(candidates) == 1:
-            edge = candidates[0]
-        elif candidates:
-            edge = {"source_artifact_ref": source, "consumption_path": "unknown",
-                    "candidate_input_indices": [item["input_index"] for item in candidates],
-                    "candidate_input_edges": candidates}
         else:
-            edge = {"source_artifact_ref": source, "consumption_path": "direct_artifact_ref"}
+            edge = upcasters.edge_by_value(source, by_index.values())
         edges[role] = dict(edge, role=role)
     return edges
 
 
+def _bound_edge(cap, declared, ref, origin):
+    """The edge of one input as it is bound. The use its port makes of it is resolved here, once."""
+    from . import consumption_gate
+    purpose, governed = consumption_gate.resolve_port_purpose(cap, port_role=origin["role"], manifest_doc=declared)
+    return InputEdge(artifact_ref=ref, port_purpose=purpose, governed_port=governed, **origin)
+
+
 def _requested_edges(conn, request, graph_inputs):
-    binding = request["binding"]
+    """The input edges of a compiled request, as requests record them today.
+
+    What an older request did not record is read here and nowhere else (upcasters): its edges from its input
+    manifest, and the use of each port from the declaration its method is registered with.
+    """
+    from . import consumption_gate
+    binding, cap = request["binding"], request["capability_version"]
     if "input_edges" in binding:
-        saved = binding["input_edges"]
-        paper = binding.get("publication_receipt")
-        if paper and "requested_input_manifest_ref" not in binding:
-            # Old subscribers recorded the original execution page in the artifact column.
-            # The acquisition receipt independently pins both pages.
-            return [dict(edge, artifact_ref=paper["requested_candidates_ref"])
-                    if edge.get("artifact_ref") == paper["candidates_ref"]
-                    and edge.get("source_artifact_ref") == paper["requested_candidates_ref"] else edge for edge in saved]
-        return saved
-    entries = storage.artifact_service(conn).read_input_manifest(request["input_manifest_ref"])["entries"]
-    bound = {entry["role"]: entry["artifact_ref"] for entry in entries}
-    return [dict(edge, artifact_ref=bound[role]) for role, edge in
-            _selection_edges(bound, graph_inputs, {}, {}).items()]
+        edges = upcasters.recorded_input_edges(binding)
+    else:
+        entries = storage.artifact_service(conn).read_input_manifest(request["input_manifest_ref"])["entries"]
+        edges = upcasters.unrecorded_input_edges(entries, graph_inputs or ())
+
+    @cache
+    def declared():
+        return consumption_gate.registered_manifest(conn, cap)
+
+    return upcasters.unrecorded_port_uses(
+        edges, lambda role: consumption_gate.resolve_port_purpose(cap, port_role=role, manifest_doc=declared()))
 
 
-def _edge_use(edge):
-    return {key: edge[key] for key in ("upstream_node_id", "consumption_path") if key in edge}
-
-
-def _check_bound_edge(conn, run_id, cap, edge, *, manifest_doc, member_id):
-    """The consumption check of one input reference in the role it is bound to."""
+def _check_bound_edge(conn, run_id, cap, edge, *, member_id):
+    """The consumption check of one bound input, under the use its port had when the input was bound."""
     from . import consumption_gate
     return consumption_gate.check_artifact_consumable(
-        conn, run_id, edge["artifact_ref"], consumer_capability=cap, **_edge_use(edge),
-        member_id=member_id, output_name=edge["role"], manifest_doc=manifest_doc)
+        conn, run_id, edge.artifact_ref, consumer_capability=cap, consumption_path=edge.consumption_path,
+        upstream_node_id=edge.upstream_node_id, member_id=member_id, output_name=edge.role,
+        resolved_use=(edge.port_purpose, edge.governed_port))
 
 
 def bind_inputs(conn, run_id, cap, method, refs, parameters, *, writable, module_binding=None, visible_refs=(),
@@ -746,15 +774,15 @@ def bind_inputs(conn, run_id, cap, method, refs, parameters, *, writable, module
         from . import prerequisites
         prerequisites.validate_port_contracts(conn, run_id, cap, declared, eff_roles, eff_refs, {})
     from . import consumption_gate
-    edges = _selection_edges(bound, graph_inputs, condition_inputs or {}, selected)
+    origins = _selection_edges(bound, graph_inputs, condition_inputs or {}, selected)
     bound = {role: str(ref) for role, ref in bound.items()}
+    edges = {role: _bound_edge(cap, declared, ref, origins[role]) for role, ref in bound.items()}
     if bound_edges is not None:
         bound_edges.update(edges)
     member_hint = params.get("parent_member_id") if isinstance(params, dict) else None
     for role, ref in list(bound.items()):
         if isinstance(ref, str) and ref.startswith("gxa_"):
-            gate = _check_bound_edge(conn, run_id, cap, {**edges[role], "role": role, "artifact_ref": ref},
-                                     manifest_doc=declared, member_id=member_hint)
+            gate = _check_bound_edge(conn, run_id, cap, edges[role], member_id=member_hint)
             if gate.get("mixed_cohort_requires_slicing") and writable:
                 bound[role] = consumption_gate.materialize_filtered_cohort_if_needed(
                     conn, run_id, ref, gate, purpose=gate.get("purpose")
@@ -913,7 +941,7 @@ def _binding_materials(conn, run_id, branch, dependencies, visible):
 
 
 def _compile(conn, node, refs, *, graph_inputs=None):
-    from . import fault_triage
+    from . import consumption_gate, fault_triage
 
     spec = json.loads(node["spec_json"])
     cap = spec["capability"]
@@ -1024,9 +1052,9 @@ def _compile(conn, node, refs, *, graph_inputs=None):
     input_edges = []
     for index, entry in enumerate(entries):
         role, ref = entry["role"], entry["artifact_ref"]
-        edge = bound_edges.get(role) or {"role": role, "source_artifact_ref": ref,
-                                          "consumption_path": "direct_artifact_ref"}
-        input_edges.append(dict(edge, manifest_entry_index=index, artifact_ref=ref))
+        edge = bound_edges.get(role) or _bound_edge(cap, consumption_gate.registered_manifest(conn, cap), ref, {
+            "role": role, "source_artifact_ref": ref, "consumption_path": "direct_artifact_ref"})
+        input_edges.append(replace(edge, manifest_entry_index=index, artifact_ref=ref).record())
     binding["input_edges"] = input_edges
     if science_contract:
         binding["science_contract"] = science_contract
@@ -1681,13 +1709,11 @@ def _run_node(conn, node, service, window):
         return "waiting"
     attempt = conn.execute("SELECT * FROM v6_job_attempts WHERE node_id=?", (node["node_id"],)).fetchone()
     if attempt:
-        # A parked request retains its real role assignments across restarts.
+        # A parked request retains its real role assignments, and the use of each port, across restarts.
         # Recheck these uses on the pinned inputs just as fresh compilation does.
-        from . import consumption_gate
-        declaration = consumption_gate.registered_manifest(conn, spec["capability"])
         stored = json.loads(attempt["request_json"])
         for edge in _requested_edges(conn, stored, graph_inputs):
-            _check_bound_edge(conn, node["run_id"], spec["capability"], edge, manifest_doc=declaration,
+            _check_bound_edge(conn, node["run_id"], spec["capability"], InputEdge(**edge),
                               member_id=(spec.get("parameters") or {}).get("parent_member_id"))
     else:
         _compile(conn, node, refs, graph_inputs=graph_inputs)

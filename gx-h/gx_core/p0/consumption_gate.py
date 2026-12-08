@@ -1055,14 +1055,16 @@ def check_artifact_consumable(
     - For mixed cohorts (`A` blocked + `B` eligible): flags `mixed_cohort_requires_slicing=True`
       so `v6_jobs` physically slices an immutable `B`-only cohort view for formal consumers!
     """
-    if manifest_doc is None:
-        manifest_doc = registered_manifest(conn, consumer_capability)
-    purpose, is_governed_port = resolved_use or resolve_port_purpose(
-        consumer_capability,
-        port_role=output_name,
-        manifest_doc=manifest_doc,
-        explicit_purpose=explicit_purpose,
-    )
+    if resolved_use is None:
+        if manifest_doc is None:
+            manifest_doc = registered_manifest(conn, consumer_capability)
+        resolved_use = resolve_port_purpose(
+            consumer_capability,
+            port_role=output_name,
+            manifest_doc=manifest_doc,
+            explicit_purpose=explicit_purpose,
+        )
+    purpose, is_governed_port = resolved_use
     if purpose in (PURPOSE_AUDIT_READONLY, PURPOSE_DIAGNOSTIC):
         return {"eligible": True, "purpose": purpose, "checked": False, "readonly_diagnostic": True}
     if not _has_table(conn, "p0_consumption_eligibility") and not _has_table(conn, "p0_consumption_eligibility_log"):
@@ -1805,6 +1807,8 @@ def check_cache_reuse_consumable(
                 member_id=member_id,
                 output_name=role,
                 manifest_doc=manifest_doc,
+                # An edge that recorded the use of its port when it was bound is checked under that use.
+                resolved_use=(edge["port_purpose"], edge["governed_port"]) if "port_purpose" in edge else None,
             )
     if purpose in (PURPOSE_AUDIT_READONLY, PURPOSE_DIAGNOSTIC):
         return {"eligible": True, "checked": False}

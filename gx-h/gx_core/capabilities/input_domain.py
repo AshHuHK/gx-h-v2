@@ -1,17 +1,28 @@
 """Opt-in scientific input domains of a method and its concrete packaging."""
 import re
+from enum import StrEnum
 
 from ..errors import ArtifactHashMismatch, ArtifactNotFound, SchemaInvalid
 
 VERSION = "gx.science-domain/1"
 HANDOFF = "gx.science_handoff/1"
 
-PURPOSE_GENERAL = "general_downstream"
-PURPOSE_BACKBONE = "backbone_downstream"
-PURPOSE_RAW_COVALENT = "original_covalent_connectivity"
-PURPOSE_AUDIT_READONLY = "audit_readonly"
-PURPOSE_DIAGNOSTIC = "diagnostic_readonly"
-HANDOFF_PURPOSES = (PURPOSE_GENERAL, PURPOSE_BACKBONE, PURPOSE_RAW_COVALENT, PURPOSE_AUDIT_READONLY, PURPOSE_DIAGNOSTIC)
+
+class PortPurpose(StrEnum):
+    """The use an input port makes of the artifact bound to it. A handoff declaration states one of these."""
+    GENERAL = "general_downstream"
+    BACKBONE = "backbone_downstream"
+    RAW_COVALENT = "original_covalent_connectivity"
+    AUDIT_READONLY = "audit_readonly"
+    DIAGNOSTIC = "diagnostic_readonly"
+
+
+PURPOSE_GENERAL = PortPurpose.GENERAL
+PURPOSE_BACKBONE = PortPurpose.BACKBONE
+PURPOSE_RAW_COVALENT = PortPurpose.RAW_COVALENT
+PURPOSE_AUDIT_READONLY = PortPurpose.AUDIT_READONLY
+PURPOSE_DIAGNOSTIC = PortPurpose.DIAGNOSTIC
+HANDOFF_PURPOSES = tuple(PortPurpose)
 
 
 def declarations(method, packaging):

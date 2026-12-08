@@ -1988,6 +1988,7 @@ class JobService:
                     staged_files_map[f"{name}.json"] = (prep.staged_path, prep.sha256)
                     if isinstance(document, Mapping):
                         staged_docs_map[f"{name}.json"] = document
+                from ..p0.evaluation_roles import published_roles
                 from ..p0.v62_outputs import assess_output_readings, assess_required_claims, bind_published
                 bound_outputs = [entry for entry, _, _ in prepared_outputs]
                 bind_published(admission, bound_outputs)
@@ -2064,9 +2065,10 @@ class JobService:
                                                                for entry, p, _ in prepared_outputs),
                                                      scientific_receipt=sci_receipt_doc):
                     science["required_claim_assessments"] = claims
+                staged = [(entry, p.media_type, p.staged_path.read_bytes) for entry, p, _ in prepared_outputs]
                 reading_assessments = assess_output_readings(
-                    admission, ((entry, p.media_type, p.staged_path.read_bytes) for entry, p, _ in prepared_outputs),
-                    scientific_receipt=sci_receipt_doc)
+                    admission, staged, scientific_receipt=sci_receipt_doc,
+                    roles=published_roles(self.conn, admission, staged))
             else:
                 runner_hashes = {}
 

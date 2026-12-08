@@ -2,9 +2,9 @@
 from collections import defaultdict
 from enum import StrEnum
 import json
-from typing import Any, Mapping
 
 from ..domain import ids
+from ..errors import GxError
 
 
 class EvalRole(StrEnum):
@@ -42,18 +42,22 @@ def identify_readings(record, readings, *, activity, binding):
                    measurement_key=ids.sha256_of_obj([activity, binding, key]))
 
 
-def declarations(candidate, cohort, ref, index, allowed):
-    pointer = f"/candidates/{index}"
+def _stated_role(candidate, cohort, allowed):
+    """The role a row states where it is an allowed one, else whatever its cohort states; and whether the row stated it."""
     role = candidate.get("eval_role")
-    declared_at = pointer + "/eval_role"
-    if role not in allowed:
-        role = cohort.get("eval_role")
-        declared_at = "/eval_role"
+    return (role, True) if role in allowed else (cohort.get("eval_role"), False)
+
+
+def declarations(candidate, cohort, ref, index, allowed):
+    """Each role that a row, its lineage or its cohort states for the row, with the place where it is stated."""
+    pointer = f"/candidates/{index}"
+    role, by_row = _stated_role(candidate, cohort, allowed)
+    declared_at = pointer + "/eval_role" if by_row else "/eval_role"
     lineage = _mapping(candidate.get("evaluation_lineage"))
     fields = [(role, declared_at), (candidate.get("control_role"), pointer + "/control_role"),
               (lineage.get("control_role"), pointer + "/evaluation_lineage/control_role"),
               ("positive_control" if candidate.get("is_positive_control") is True else None, pointer + "/is_positive_control")]
-    return role, [{"role": value, "source_ref": ref, "pointer": path} for value, path in fields if value in allowed]
+    return [{"role": value, "source_ref": ref, "pointer": path} for value, path in fields if value in allowed]
 
 
 def subject_inputs(conn, admission):
@@ -100,26 +104,25 @@ def parent_comparison_role(candidate, lineage, inputs, contract, coordinate_outp
     return "candidate_eval"
 
 
-def origin_and_role(
-    *,
-    lineage: Mapping[str, Any],
-    admission_inputs: Mapping[str, Any],
-    science_contract: Mapping[str, Any],
-    explicit_origin_kind: str | None = None,
-    explicit_eval_role: str | None = None,
-    candidate: Mapping[str, Any] | None = None,
-    cohort_doc: Mapping[str, Any] | None = None,
-    coordinate_outputs=(),
-) -> tuple[str, str]:
-    """Separate object property (`origin_kind`) from single-evaluation input/comparison relation (`eval_role`)."""
+def origin_and_role(candidate, cohort, inputs, contract, coordinate_outputs=()):
+    """Where the object of one row of a cohort came from (`origin_kind`), and what the evaluation in that row is of
+    in the comparison it is filed under (`eval_role`).
+
+    `inputs` are the admitted inputs of the job that published the cohort, with their sealed types
+    (`subject_inputs`). `contract` is the science contract of the job, and `coordinate_outputs` are the digests of
+    the coordinate files it published. A publication that belongs to no job has none of the three.
+    """
     from .v62_outputs import _is_coordinate_item
-    origin = explicit_origin_kind if explicit_origin_kind in ORIGIN_KINDS else None
-    eval_role = explicit_eval_role if explicit_eval_role in EVAL_ROLES else None
+    lineage = _mapping(candidate.get("evaluation_lineage"))
+    stated_origin = candidate.get("origin_kind") or cohort.get("origin_kind")
+    stated_role, _ = _stated_role(candidate, cohort, EVAL_ROLES)
+    origin = stated_origin if stated_origin in ORIGIN_KINDS else None
+    eval_role = stated_role if stated_role in EVAL_ROLES else None
     if origin and eval_role:
         return origin, eval_role
 
     matched = (lineage.get("parent_match_evidence") or {}).get("matched_sha256")
-    structures = [pin for pin in admission_inputs.values()
+    structures = [pin for pin in inputs.values()
                   if (_is_coordinate_item(pin) or pin.get("kind") == "sequence_carrier")
                   and (not matched or matched == pin.get("sha256"))]
     if eval_role is None and (origin == "carrier_sequence" or (structures and all(
@@ -131,13 +134,11 @@ def origin_and_role(
     if eval_role is None and (origin == "parent_skeleton" or lineage.get("attribution_status") == "parent_baseline"):
         eval_role = "parent_baseline"
 
-    c_obj = candidate if isinstance(candidate, Mapping) else {}
-    d_obj = cohort_doc if isinstance(cohort_doc, Mapping) else {}
     is_explicit_control = (
         origin == "external_control"
-        or c_obj.get("is_positive_control") is True
-        or str(c_obj.get("control_role") or "").strip().lower() == "positive_control"
-        or str(d_obj.get("control_role") or "").strip().lower() == "positive_control"
+        or candidate.get("is_positive_control") is True
+        or str(candidate.get("control_role") or "").strip().lower() == "positive_control"
+        or str(cohort.get("control_role") or "").strip().lower() == "positive_control"
         or str(lineage.get("control_role") or "").strip().lower() == "positive_control"
     )
     if eval_role is None and is_explicit_control:
@@ -145,8 +146,52 @@ def origin_and_role(
         origin = origin or "external_control"
 
     if eval_role is None:
-        eval_role = parent_comparison_role(c_obj, lineage, admission_inputs, science_contract, coordinate_outputs)
+        eval_role = parent_comparison_role(candidate, lineage, inputs, contract, coordinate_outputs)
     return origin or ("UNKNOWN" if eval_role == "UNKNOWN" else "de_novo"), eval_role
+
+
+def published_roles(conn, admission, outputs):
+    """Decide `origin_and_role` of each row of the cohorts a job publishes, once, before the job settles.
+
+    `outputs` are the entry, the media type and the reader of each output of the job, as its settlement holds
+    them. The answer is {output name: {pointer of the row: {"origin_kind", "eval_role"}}}, for the completion to
+    seal. A cohort that cannot be read this way is left out, and so is every output of a job that has no
+    admission record: the role of such a row is decided where the row is read.
+    """
+    if not admission:
+        return {}
+    from .v62_outputs import COHORT_KINDS, _is_coordinate_item
+    inputs, contract = subject_inputs(conn, admission), admission.get("science_contract") or {}
+    coordinates = {entry["sha256"] for entry, _, _ in outputs if _is_coordinate_item(entry)}
+    roles = {}
+    for entry, _, read_bytes in outputs:
+        if entry["kind"] not in COHORT_KINDS:
+            continue
+        try:
+            cohort = json.loads(read_bytes())
+            rows = {}
+            for index, candidate in enumerate(cohort["candidates"]):
+                if isinstance(candidate, dict):
+                    origin, role = origin_and_role(candidate, cohort, inputs, contract, coordinates)
+                    rows[f"/candidates/{index}"] = {"origin_kind": origin, "eval_role": role}
+        except (GxError, AttributeError, KeyError, IndexError, TypeError, ValueError, ArithmeticError, OSError):
+            continue
+        if rows:
+            roles[entry["output_name"]] = rows
+    return roles
+
+
+def row_role(recorded, index, candidate, cohort, inputs, contract, coordinate_outputs=()):
+    """`origin_and_role` of one row of a published cohort.
+
+    It is the pair recorded for the row when its job settled; `recorded` is what the sealed completion holds for
+    the cohort. Where no record answers (a job that settled before roles were recorded, a publication that belongs
+    to no job, a cohort its settlement could not read) the same decision is made now, and nothing is written back.
+    """
+    row = recorded.get(f"/candidates/{index}")
+    if row:
+        return row["origin_kind"], row["eval_role"]
+    return origin_and_role(candidate, cohort, inputs, contract, coordinate_outputs)
 
 
 def _record_key(cand):
@@ -226,7 +271,7 @@ class Publications:
         execution = job if job and eid else None
         owner = ("record", ref, index)
         confirmed = bool(execution)
-        declared_role, claims = declarations(cand, doc, ref, index, self.roles)
+        claims = declarations(cand, doc, ref, index, self.roles)
         same_record = None
         if not job:
             pins = dict(parents)
@@ -261,7 +306,7 @@ class Publications:
                     execution = owner[1]
                 conditions = {**_conditions(row, original), **conditions}
                 confirmed = True
-                _, parent_claims = declarations(row, original, parent_ref, i, self.roles)
+                parent_claims = declarations(row, original, parent_ref, i, self.roles)
                 claims.extend(parent_claims)
         if execution:
             owner = ("job", execution, key, ids.sha256_of_obj(conditions))
@@ -276,7 +321,7 @@ class Publications:
         for claim in claims:
             if claim not in group["sources"]:
                 group["sources"].append(claim)
-        return declared_role, group, same_record
+        return group, same_record
 
     def resolve(self):
         conflicts, unknown = [], []

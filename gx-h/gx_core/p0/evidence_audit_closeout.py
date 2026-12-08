@@ -37,7 +37,7 @@ from .scientific_readings import Reading, document_scales
 from .scientific_readings import frozen_criteria as _parse_criteria_doc
 from .v62_outputs import (ASSESSOR, CONSENSUS_REPORTS, POSE_METRIC as _POSE_METRIC, SITE_METRICS as _SITE_METRICS,
                           _is_coordinate_item, consensus_assessment, frozen_rules, pose_reading, reading_assessment,
-                          reassessed_readings, recorded_readings, score_scale, stated_assessment)
+                          reassessed_readings, recorded_readings, recorded_roles, score_scale, stated_assessment)
 from . import (consumption_gate, evaluation_roles, handoff_adapters, manifest, molecule_adjudication, scientific_units,
                upgrade_flags)
 
@@ -940,6 +940,10 @@ def build_evidence_table(
         """What the job recorded when it settled for the readings of one of its sealed outputs."""
         return recorded_readings(sealed_job(job).get("completion"), output.get("output_name"), criteria_sha)
 
+    def sealed_roles(job, output):
+        """What the job recorded when it settled for the role of each row of one of its sealed outputs."""
+        return recorded_roles(sealed_job(job).get("completion"), output.get("output_name"))
+
     default_frozen, criteria_by_sha, criteria_by_ref = _extract_criteria_index(
         conn, assets, run_id, through_event=through_event
     )
@@ -1369,6 +1373,7 @@ def build_evidence_table(
             admission = _read_admission(conn, job_id)
             published = sealed_job(job_id).get("completion", {}).get("outputs", ())
             sealed_cohort = sealed_output(job_id, aref, sha)
+            cohort_roles = sealed_roles(job_id, sealed_cohort)
             declared_scale = document_scales(admission, sealed_cohort, scale_reading)
             admission_pins = evaluation_roles.subject_inputs(conn, admission)
             coordinate_outputs = {item["sha256"] for item in published if _is_coordinate_item(item)}
@@ -1385,7 +1390,7 @@ def build_evidence_table(
                 seq = str(cand.get("sequence") or cand.get("candidate_id") or "").strip()
                 if not seq:
                     continue
-                declared_role, role_group, same_record = role_sources.collect(
+                role_group, same_record = role_sources.collect(
                     cand, doc, aref, row_index, job_id, transform_parents.get(aref, {}))
                 if same_record in measured_rows:
                     original_index, original, readings = measured_rows[same_record]
@@ -1453,16 +1458,8 @@ def build_evidence_table(
                     model_identity.setdefault("stage", lineage["stage"])
                 arch_fam, eval_stage = (_sm.infer_architecture_family(cap, model_identity) if _sm is not None
                                         else ("unknown", "unknown"))
-                origin_kind, eval_role = evaluation_roles.origin_and_role(
-                    lineage=lineage,
-                    admission_inputs=admission_pins,
-                    science_contract=contract,
-                    explicit_origin_kind=cand.get("origin_kind") or doc.get("origin_kind"),
-                    explicit_eval_role=declared_role,
-                    candidate=cand,
-                    cohort_doc=doc,
-                    coordinate_outputs=coordinate_outputs,
-                )
+                origin_kind, eval_role = evaluation_roles.row_role(
+                    cohort_roles, row_index, cand, doc, admission_pins, contract, coordinate_outputs)
                 if eval_role == "candidate_eval" and (explicit_crit_sha or lineage.get("evaluation_criteria_sha256")
                                                       or lineage.get("criteria_sha256")):
                     selected_criteria_shas.add(crit_sha)

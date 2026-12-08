@@ -597,6 +597,12 @@ def recorded_readings(completion, output_name, criteria_sha):
     return recorded.get("outputs", {}).get(output_name, {}) if recorded.get("criteria_sha256") == criteria_sha else {}
 
 
+def recorded_roles(completion, output_name):
+    """{pointer: role}: what a sealed completion recorded for the rows of one of its outputs."""
+    recorded = (completion or {}).get("reading_assessments") or {}
+    return recorded.get("roles", {}).get(output_name, {})
+
+
 def reading_assessment(recorded, pointer, clause, metric, reading, rule):
     """One reading beside one frozen rule, with its status.
 
@@ -704,7 +710,7 @@ def _json_output(media_type, name):
     return media == "application/json" or media.endswith("+json") or name.endswith(".json")
 
 
-def assess_output_readings(admission, outputs, *, scientific_receipt=None):
+def assess_output_readings(admission, outputs, *, scientific_receipt=None, roles=None):
     """Assess each reading of the job's outputs that a frozen rule names, once, before the job settles.
 
     The readings are the scores and the pose of each candidate of a cohort, and the direct inter-model RMSD of
@@ -713,15 +719,16 @@ def assess_output_readings(admission, outputs, *, scientific_receipt=None):
     and the status. It is kept apart from the entries that describe the outputs, because those are returned to
     whoever asks for the job's status. A reading that the job's verification receipt declares unassessed is left
     out, and so is an output that cannot be read this way: such readings are assessed where they are read.
+
+    `roles` are the roles decided for the rows of the job's cohorts (`evaluation_roles.published_roles`). They are
+    sealed in the same record, whether or not a rule is frozen.
     """
     contract = (admission or {}).get("science_contract") or {}
     rules = contract.get("criteria_rules")
-    if not rules:
-        return None
     from .scientific_readings import document_scales
     unassessed = (scientific_receipt or {}).get("unassessed_measurements") or {}
     assessed = {}
-    for output, media_type, read_bytes in outputs:
+    for output, media_type, read_bytes in (outputs if rules else ()):
         cohort = output["kind"] in COHORT_KINDS
         if not cohort and not ("consensus" in rules and _json_output(media_type, output["output_name"])):
             continue
@@ -738,8 +745,10 @@ def assess_output_readings(admission, outputs, *, scientific_receipt=None):
             continue
         if rows:
             assessed[output["output_name"]] = rows
-    return ({"assessor": ASSESSOR, "criteria_sha256": contract.get("criteria_sha256"), "outputs": assessed}
-            if assessed else None)
+    if not assessed and not roles:
+        return None
+    return {"assessor": ASSESSOR, "criteria_sha256": contract.get("criteria_sha256"), "outputs": assessed,
+            **({"roles": roles} if roles else {})}
 
 
 def freeze_claim_bindings(conn, contract, bound, declarations, *, chemistry, criteria=None):

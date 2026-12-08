@@ -104,6 +104,17 @@ class SettledCohort(unittest.TestCase):
         for pointer, recorded_rows in readings.items():
             self.assertEqual([row["value"] for row in recorded_rows], [at(document, pointer)])
 
+    def test_sealed_completion_keeps_the_role_of_each_row_beside_its_assessed_readings(self):
+        sealed = manifest.read_manifest(self.db, self.case["job_id"])
+        cohort = next(o for o in sealed["completion"]["outputs"] if o["kind"] in v62_outputs.COHORT_KINDS)
+        recorded = sealed["completion"]["reading_assessments"]
+        document = json.loads(ArtifactService(self.db).read_bytes(cohort["artifact_ref"]))
+        self.assertEqual([row["sequence"] for row in document["candidates"]], ["AG", "AS"])
+        self.assertEqual(recorded["roles"], {cohort["output_name"]: {
+            pointer: {"origin_kind": "de_novo", "eval_role": "candidate_eval"}
+            for pointer in ("/candidates/0", "/candidates/1")}})
+        self.assertEqual(recorded.keys(), {"assessor", "criteria_sha256", "outputs", "roles"})
+
     def test_status_of_the_job_describes_its_outputs_and_states_no_assessment_of_them(self):
         job = self.db.execute("SELECT * FROM jobs WHERE job_id=?", (self.case["job_id"],)).fetchone()
         status = json.dumps(JobService(self.db).view(job))

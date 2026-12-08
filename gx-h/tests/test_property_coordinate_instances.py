@@ -175,6 +175,37 @@ class TransferredFiles(unittest.TestCase):
         self.assertEqual(set(result["promoted"]), {"AG", "AS"}, (change, names))
 
 
+class ConformerDigests(unittest.TestCase):
+    """The digest of the evaluated atoms and bonds is equal exactly when they are."""
+
+    def evaluated(self, text):
+        # The chains measured in the original complex, as a forwarded copy inherits them.
+        facts = conformer.coordinate_facts(text.encode(), chains=("A", "P"))
+        return facts, conformer.conformer_digest(facts)
+
+    @settings(max_examples=30, deadline=None, derandomize=True, database=None)
+    @given(names=st.lists(st.sampled_from(sorted(SAME)), min_size=1, max_size=4, unique=True), random=st.randoms(),
+           change=st.sampled_from((None, *sorted(CHANGED))))
+    def test_rewrites_keep_the_digest_and_edits_change_it(self, names, random, change):
+        original = cpu._build_two_candidate_cif()[0]
+        text = CHANGED[change](original) if change else original
+        for name in names:
+            text = SAME[name](text, random)
+        (before, digest), (after, rewritten) = self.evaluated(original), self.evaluated(text)
+        self.assertEqual(after == before, change is None, (change, names))
+        self.assertEqual(rewritten == digest, change is None, (change, names))
+
+    def test_an_ensemble_is_digested_model_by_model(self):
+        doc, block, rows = atom_table(cpu._build_two_candidate_cif()[0])
+        models = [dict(row, pdbx_PDB_model_num=str(number)) for number in (1, 2) for row in rows]
+        moved = [dict(row, Cartn_x="9.5") if row is models[-1] else row for row in models]
+        files = [with_atoms(doc, block, rows) for rows in (models, list(reversed(models)), moved)]
+        facts = [conformer.coordinate_facts(text.encode()) for text in files]
+        self.assertEqual([sorted(found) for found in facts], [["1", "2"]] * 3)
+        digests = [conformer.conformer_digest(found) for found in facts]
+        self.assertEqual((digests[0] == digests[1], digests[0] == digests[2]), (True, False))
+
+
 def receptor_complexes():
     """Both candidate complexes on one complete receptor chain, and that prepared receptor alone."""
     selected, control = cpu._build_two_candidate_cif()

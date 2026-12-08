@@ -2,9 +2,14 @@
 from __future__ import annotations
 
 from collections import Counter
+import hashlib
+import json
 import math
 
 from .parser import parse_structure_text
+
+#: Hashed with the facts, so that another serialisation is another digest, never an edit of this one.
+DIGEST_VERSION = "gx.conformer_digest/1"
 
 
 def _partner(conn, side, model):
@@ -61,3 +66,29 @@ def coordinate_facts(data, *, model_id=None, chains=(), inherited_selection=Fals
     if model.models and not model.representative_model_id:
         return {number: _model_facts(member, chains) for number, member in model.models.items()}
     return _model_facts(model, chains)
+
+
+def _text(value):
+    return json.dumps(value, separators=(",", ":"))
+
+
+def _plain(value):
+    """A fact as JSON: tuples as lists, and the ends of a bond, which have no order, in the order of their text."""
+    if isinstance(value, tuple):
+        return [_plain(item) for item in value]
+    if isinstance(value, frozenset):
+        return sorted((_plain(item) for item in value), key=_text)
+    return value
+
+
+def conformer_digest(facts):
+    """The SHA-256 of what coordinate_facts read: equal facts give equal digests, and other facts other digests."""
+    def counted(counter):
+        return sorted(([_plain(key), count] for key, count in counter.items()), key=_text)
+
+    def model(atoms, bonds):
+        return [counted(atoms), counted(bonds)]
+
+    body = ({"models": sorted(([number, model(*member)] for number, member in facts.items()), key=_text)}
+            if isinstance(facts, dict) else model(*facts))
+    return hashlib.sha256(_text([DIGEST_VERSION, body]).encode()).hexdigest()

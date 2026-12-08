@@ -103,9 +103,12 @@ def document_scales(admission, output, vocabulary=None):
 
 
 def cohort_score_scale(score, metric, declared, schema):
-    """What the score states for itself, else what its method declared, else the cohort schema's own scale."""
+    """What the score states for itself, else what its method declared, else the cohort schema's own scale.
+
+    A score that states the very string its method declared is that declared reading, with its unit and kind.
+    """
     kind = score.get("quantity_kind")
-    if score.get("unit"):
+    if score.get("unit") and not (declared and declared.written == score["unit"]):
         return Scale.stated(score["unit"], kind)
     if declared:
         return replace(declared, kind=kind or declared.kind)

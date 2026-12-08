@@ -183,6 +183,33 @@ class ReadingScales(unittest.TestCase):
         self.assertEqual({(row["candidate"], row["unit"], row["status"]) for row in case["formal"]},
                          {("AG", "percent", "UNMET"), ("AS", "percent", "UNMET")})
 
+    def test_score_that_states_the_string_its_method_declared_is_read_as_declared(self):
+        publish = v62_outputs.bind_published
+
+        def unrecorded(admission, outputs):
+            publish(admission, outputs)
+            for output in outputs:
+                output.pop("metric_scales", None)
+
+        def area_rows(publication):
+            study = scales.FrozenConfidenceScales()
+            try:
+                with patch.object(v62_outputs, "bind_published", publication):
+                    case = study.run_study([dict(scales.gate("buried_area", "ge", 4), unit="nm**2")],
+                                           {"AG": {"buried_area": (350, "angstrom2")}, "AS": {"buried_area": (450, "angstrom2")}},
+                                           declared={"buried_area": "angstrom2"}, version="2",
+                                           schema="gx.evaluation_criteria/3")
+            finally:
+                study.doCleanups()
+            self.assertEqual(case["lead"], case["formal"])
+            self.assertEqual(case["pi"], case["formal"])
+            return {(row["candidate"], row["unit"], row["threshold_unit"], row["status"]) for row in case["formal"]}
+
+        self.assertEqual(area_rows(publish), {("AG", "angstrom2", "nm**2", "UNMET"), ("AS", "angstrom2", "nm**2", "MET")})
+        # An output published before it recorded its scales keeps the string as written, which no unit answers.
+        self.assertEqual(area_rows(unrecorded),
+                         {("AG", "angstrom2", "nm**2", "UNASSESSED"), ("AS", "angstrom2", "nm**2", "UNASSESSED")})
+
     def test_output_published_before_it_recorded_its_scales_keeps_its_reading(self):
         publish = v62_outputs.bind_published
 

@@ -132,6 +132,15 @@ class PublishedScales(unittest.TestCase):
         self.assertEqual(read({}, "iptm", declared, "gx.candidate_cohort/4"), declared)
         self.assertEqual(read({"quantity_kind": "tm_score"}, "iptm", declared, "gx.candidate_cohort/4"),
                          Scale("1", "1", "tm_score"))
+        # A score that states the very string its method declared is that declared reading; another string is not.
+        area = Scale("angstrom2", "angstrom**2", "area")
+        self.assertEqual(read({"unit": "1"}, "iptm", declared, "gx.candidate_cohort/4"), declared)
+        self.assertEqual(read({"unit": "1", "quantity_kind": "tm_score"}, "iptm", declared, "gx.candidate_cohort/4"),
+                         Scale("1", "1", "tm_score"))
+        self.assertEqual(read({"unit": "angstrom2"}, "delta_sasa_angstrom2", area, "gx.candidate_cohort/4"), area)
+        self.assertEqual(read({"unit": "Å²"}, "delta_sasa_angstrom2", area, "gx.candidate_cohort/4"), Scale.stated("Å²"))
+        self.assertEqual(read({"unit": "angstrom2"}, "delta_sasa_angstrom2", None, "gx.candidate_cohort/4"),
+                         Scale.stated("angstrom2"))
         self.assertEqual(read({}, "iPTM", None, "gx.candidate_cohort/4"), Scale.stated("1"))
         self.assertEqual(read({}, "binder_mean_plddt", None, "gx.candidate_cohort/4"), Scale())
         self.assertEqual(read({}, "iptm", None, "another.schema/1"), Scale())

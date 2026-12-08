@@ -1723,8 +1723,8 @@ def build_evidence_table(
                         if isinstance(score, dict) and score.get("metric") == _POSE_METRIC:
                             pose_rmsd = score.get("value")
                             pose_pointer = f"/candidates/{row_index}/scores/{i}/value"
-                            pose_scale = (Scale.stated(score["unit"], score.get("quantity_kind")) if score.get("unit")
-                                          else declared_scale(_POSE_METRIC, pose_pointer) or pose_scale)
+                            pose_scale = cohort_score_scale(
+                                score, _POSE_METRIC, declared_scale(_POSE_METRIC, pose_pointer) or pose_scale, doc.get("schema"))
                             break
                 pose_value = (pose_rmsd if type(pose_rmsd) in (int, float)
                               and math.isfinite(float(pose_rmsd)) else None)

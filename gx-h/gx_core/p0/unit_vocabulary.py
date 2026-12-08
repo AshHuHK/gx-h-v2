@@ -1,8 +1,9 @@
 """What the unit written in a method's metric declaration stands for: the unit to compute with and the quantity kind.
 
-Signed data, version 1 (2026-12-08). It reads declarations only; a unit that a result document states for itself
-is taken as written. A published version is not edited: a changed reading is added to VERSIONS as the next one.
-A new plugin version declares `unit` and `quantity_kind` itself and needs no entry here.
+Signed data, version 1 (2026-12-08). It reads declarations only. A unit that a result document states for itself
+is taken as written, unless it is the very string the method declared for that metric. A published version is not
+edited: a changed reading is added to VERSIONS as the next one. A new plugin version declares `unit` and
+`quantity_kind` itself and needs no entry here.
 """
 
 # Strings that mean the same in every declaration -> (unit, quantity kind).

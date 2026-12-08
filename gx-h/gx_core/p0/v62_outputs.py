@@ -152,12 +152,9 @@ def _settled_coordinate_selection(assets, completion, output):
         doc = json.loads(assets.read_bytes(receipt["artifact_ref"], expected_sha256=receipt["sha256"]))
     except (GxError, OSError, ValueError):
         return None
-    from .sci_verification import evaluated_coordinate_row
+    from .sci_verification import evaluated_coordinate_row, evaluated_selection
     row = evaluated_coordinate_row(doc, output["sha256"], output["output_name"])
-    chains = {row.get("receptor_chain"), row.get("ligand_chain"), *row.get("evaluated_target_chains", {})}
-    model = (row.get("model_selection") or {}).get("model")
-    return {"model_id": str(model) if model is not None else None,
-            "chains": tuple(sorted(ch for ch in chains if ch))} if row else {}
+    return evaluated_selection(row) if row else {}
 
 
 def _coordinate_handoff(conn, assets, item, producer=None):

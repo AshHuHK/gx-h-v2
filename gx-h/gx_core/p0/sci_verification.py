@@ -30,6 +30,7 @@ from typing import Any, Collection, Mapping, Sequence
 import zlib
 
 import gx_struct_math as sm
+from gx_struct_math import conformer
 from gx_struct_math.parser import _extract_cif_loops, _parse_int
 
 from .. import config
@@ -1747,6 +1748,15 @@ def verify_staged_job_outputs(
                 else None
             ),
         })
+        # The evaluated atoms and bonds under the selection just measured, digested once, so that a reader
+        # compares this value instead of parsing the file again. A selection coordinate_facts cannot read stays
+        # unknown, as it is for the readers that compare facts (v62_outputs._same_coordinate_instance).
+        measured = struct_reports[-1]
+        try:
+            measured["conformer_digest"] = conformer.conformer_digest(
+                conformer.coordinate_facts(Path(fpath).read_bytes(), **evaluated_selection(measured)))
+        except (OSError, ValueError, RuntimeError, UnicodeError):
+            measured["conformer_digest"] = None
 
         # Compute consumption eligibility for this exact (member_id, structure_sha256, downstream_purpose)
         if sha_mismatch_detail is not None:
@@ -1929,6 +1939,7 @@ def verify_staged_job_outputs(
                 "reason": reason_str,
                 "missing_dimensions": list(missing_dims),
                 "verified_dimensions": list(verified_dims),
+                "conformer_digest": measured["conformer_digest"],
             })
 
     # Strict single-candidate isolation for unmatched cohort members in a structural cohort:
@@ -2200,3 +2211,10 @@ def evaluated_coordinate_row(receipt, sha, output_name=None):
     rows = [row for row in (receipt.get("layer3_coordinate_recomputation") or {}).get("structures", ())
             if row.get("sha256") == sha and (output_name is None or row.get("output_name") == output_name)]
     return rows[0] if len(rows) == 1 else {}
+
+
+def evaluated_selection(row):
+    """The model and chain instances a coordinate measurement row evaluated, as coordinate_facts selects them."""
+    chains = {row.get("receptor_chain"), row.get("ligand_chain"), *row.get("evaluated_target_chains", {})}
+    model = (row.get("model_selection") or {}).get("model")
+    return {"model_id": str(model) if model is not None else None, "chains": tuple(sorted(ch for ch in chains if ch))}

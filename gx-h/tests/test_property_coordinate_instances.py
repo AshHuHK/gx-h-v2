@@ -13,7 +13,8 @@ import gemmi
 from hypothesis import given, settings, strategies as st
 
 from gx_core.artifacts import ArtifactService
-from gx_core.p0 import consumption_gate as gate, manifest, research_report, v6_goal, v62_outputs, v62_sources
+from gx_core.p0 import (consumption_gate as gate, manifest, research_report, sci_verification, v6_goal, v62_outputs,
+                        v62_sources)
 from gx_core.persistence import store
 from gx_core.web import research
 from gx_struct_math import conformer
@@ -150,11 +151,20 @@ def consumable(db, rid, ref, **scope):
 
 class TransferredFiles(unittest.TestCase):
     def transfer(self, edit, **options):
+        """Run the transfer; the result also holds the digest each evaluated structure recorded, by output name."""
         study = readers.ScientificHandoffReaders()
+        receipts, verify = [], sci_verification.verify_staged_job_outputs
+
+        def verified(*args, **kwargs):
+            receipts.append(verify(*args, **kwargs))
+            return receipts[-1]
         try:
-            return study.verify_original(edit=edit, **options) if options.pop("same") else study.exercise(edit=edit)
+            with patch.object(sci_verification, "verify_staged_job_outputs", verified):
+                result = study.verify_original(edit=edit, **options) if options.pop("same") else study.exercise(edit=edit)
         finally:
             study.doCleanups()
+        return dict(result, digests={row["output_name"]: row.get("conformer_digest") for receipt in receipts
+                                     for row in (receipt.get("layer3_coordinate_recomputation") or {}).get("structures", ())})
 
     @settings(max_examples=6, deadline=None, derandomize=True, database=None)
     @given(names=st.lists(st.sampled_from(sorted(SAME)), min_size=1, max_size=4, unique=True), random=st.randoms())
@@ -162,6 +172,9 @@ class TransferredFiles(unittest.TestCase):
         # verify_original compares the saved packet, the Lead, the PI, the table and the report.
         result = self.transfer(rewritten(names, random), same=True)
         self.assertNotEqual(result["original_sha"], result["input"]["sha256"], names)
+        # The copy's job evaluated it too, and recorded the digest the original's job recorded.
+        self.assertIsNotNone(result["digests"]["selected.cif"], names)
+        self.assertEqual(result["digests"]["remeasured.cif"], result["digests"]["selected.cif"], names)
 
     @settings(max_examples=5, deadline=None, derandomize=True, database=None)
     @given(change=st.sampled_from(sorted(CHANGED)), random=st.randoms(),
@@ -173,6 +186,7 @@ class TransferredFiles(unittest.TestCase):
         for row in (result["saved"], result["lead"], result["formal"], pi):
             self.assertEqual((row["conformer_relation"], row["affects_promotion"]), ("new_conformer", False), (change, names))
         self.assertEqual(set(result["promoted"]), {"AG", "AS"}, (change, names))
+        self.assertNotIn(result["digests"]["remeasured.cif"], (None, result["digests"]["selected.cif"]), (change, names))
 
 
 class ConformerDigests(unittest.TestCase):

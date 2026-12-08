@@ -211,8 +211,10 @@ def ensure_tables(conn: sqlite3.Connection) -> None:
         )
         """
     )
-    if "scope_correction_json" not in {r[1] for r in conn.execute("PRAGMA table_info(p0_consumption_eligibility_log)")}:
-        conn.execute("ALTER TABLE p0_consumption_eligibility_log ADD COLUMN scope_correction_json TEXT")
+    present = {r[1] for r in conn.execute("PRAGMA table_info(p0_consumption_eligibility_log)")}
+    for column in ("scope_correction_json", "conformer_digest"):
+        if column not in present:
+            conn.execute(f"ALTER TABLE p0_consumption_eligibility_log ADD COLUMN {column} TEXT")
     conn.execute(
         """
         CREATE INDEX IF NOT EXISTS idx_p0_elig_log_lookup
@@ -602,8 +604,9 @@ def record_receipt_and_eligibility(
                 run_id, member_id, structure_sha256, criteria_sha256, downstream_purpose,
                 job_id, artifact_ref, output_name, cohort_artifact_ref,
                 eligibility_status, reason, missing_dimensions_json, verified_dimensions_json,
-                receipt_artifact_ref, receipt_sha256, settlement_event_id, recorded_at, scope_correction_json
-            ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                receipt_artifact_ref, receipt_sha256, settlement_event_id, recorded_at, scope_correction_json,
+                conformer_digest
+            ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
             """,
             (
                 run_id,
@@ -624,6 +627,7 @@ def record_receipt_and_eligibility(
                 ev_id,
                 now,
                 json.dumps(correction, sort_keys=True) if correction else None,
+                entry.get("conformer_digest"),
             ),
         )
 

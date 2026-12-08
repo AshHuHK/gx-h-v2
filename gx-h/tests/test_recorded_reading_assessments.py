@@ -1,4 +1,7 @@
-"""A cohort reading that a frozen rule names is assessed once, when its job settles, and every table reads that."""
+"""A reading that a frozen rule names is assessed once, when its job settles, and every table reads that.
+
+The table compares nothing itself. An observation handed to it beside its own cutoff is assessed where it enters.
+"""
 import json
 import tempfile
 import unittest
@@ -71,7 +74,8 @@ class SettledCohort(unittest.TestCase):
                          {"confidence_gates/0": (["iptm"], ">=", .8, "1"),
                           "confidence_gates/1": (["pae"], "<=", 5, "angstrom")})
         self.assertEqual(rules["pose"], dict(metrics=[POSE], operator="<=", threshold=2, unit="angstrom"))
-        self.assertLessEqual({"confidence_gates/0", "confidence_gates/1", "pose_preservation"}, rules["required"].keys())
+        self.assertLessEqual({"confidence_gates/0", "confidence_gates/1", "pose_preservation"},
+                             rules["required"].keys())
 
     def test_sealed_cohort_keeps_both_sides_of_each_comparison_and_the_assessor(self):
         sealed = manifest.read_manifest(self.db, self.case["job_id"])
@@ -106,6 +110,57 @@ class SettledCohort(unittest.TestCase):
     def test_recorded_status_stands_when_the_comparison_would_now_answer_otherwise(self):
         with patch.object(scientific_units, "assess_reading", return_value="UNASSESSED"):
             self.assertEqual(verdicts(self.table()), VERDICTS)
+
+    def test_table_of_a_settled_study_is_built_without_one_comparison(self):
+        plain = self.table()
+        self.assertTrue(plain["rows"])
+        with patch.object(scientific_units, "assess_reading", side_effect=AssertionError("compared for the table")):
+            again = self.table()
+        self.assertEqual((again["rows"], again["evaluation_records"]), (plain["rows"], plain["evaluation_records"]))
+
+
+class HandedInObservation(unittest.TestCase):
+    """An observation handed to the table beside its own cutoff is assessed once, where it enters."""
+
+    def test_status_is_the_comparison_of_the_two_sides_it_states(self):
+        for name, observation, status in (
+            ("no value", dict(value=None, operator="<=", threshold=2), "UNASSESSED"),
+            ("no cutoff", dict(value=1, unit="angstrom"), "OBSERVED_NO_THRESHOLD"),
+            ("no operator", dict(value=1, threshold=2), "OBSERVED_NO_THRESHOLD"),
+            ("cutoff on the observation's own scale", dict(value=40, unit="%", operator=">=", threshold=30), "MET"),
+            ("each side on its stated scale",
+             dict(value=40, unit="%", operator=">=", threshold=.5, threshold_unit="1"), "UNMET"),
+            ("scales that do not convert",
+             dict(value=1, unit="angstrom", operator="<=", threshold=2, threshold_unit="1"), "UNASSESSED"),
+            ("operator by name", dict(value=3, operator="le", threshold=2), "UNMET"),
+        ):
+            with self.subTest(name):
+                self.assertEqual(v62_outputs.stated_assessment(observation), status)
+
+    def test_table_assesses_it_once_and_both_of_its_places_read_that_status(self):
+        study, _, db, run, _ = settled_study(claims=False)
+        self.addCleanup(study.doCleanups)
+        handed = [dict(candidate="S1", dimension=name, metric_id=name, **fields) for name, fields in (
+            ("compared", dict(value=1, operator="<=", threshold=2)),
+            ("given", dict(value=1, operator="<=", threshold=2, status_override="CONTRADICTED")),
+            ("unvalued", dict(value=None, operator="<=", threshold=2)))]
+        before = json.dumps(handed)
+        asked = []
+
+        def assessed(observation):
+            asked.append(observation["metric_id"])
+            # For the compared observation, a status the comparison would not give.
+            return "UNMET" if observation["metric_id"] == "compared" else v62_outputs.stated_assessment(observation)
+
+        with patch.object(evidence_audit_closeout, "stated_assessment", assessed), \
+                patch.object(scientific_units, "assess_reading", side_effect=AssertionError("compared again")):
+            table = evidence_audit_closeout.build_evidence_table(db, run, explicit_observations=handed)
+        self.assertEqual(asked, ["compared", "unvalued"])
+        expected = {"compared": "UNMET", "given": "CONTRADICTED", "unvalued": "UNASSESSED"}
+        self.assertEqual({row["metric_id"]: row["status"] for row in table["rows"]}, expected)
+        self.assertEqual({record["metrics"][0]["metric_id"]: record["metrics"][0]["status"]
+                          for record in table["evaluation_records"]}, expected)
+        self.assertEqual(json.dumps(handed), before)
 
 
 class UnverifiableRecord(unittest.TestCase):
@@ -147,7 +202,8 @@ class RecordedOrAssessed(unittest.TestCase):
 
     def status(self, recorded, *, pointer=POINTER, clause="confidence_gates/0", reading=Reading(.9, Scale.stated("1")),
                **rule):
-        return v62_outputs.reading_assessment(recorded, pointer, clause, "iptm", reading, {**self.RULE, **rule})["status"]
+        return v62_outputs.reading_assessment(recorded, pointer, clause, "iptm", reading,
+                                              {**self.RULE, **rule})["status"]
 
     def test_same_reading_and_rule_take_the_recorded_status(self):
         # The status is one the comparison would not give, so it can only have come from the record.
@@ -225,7 +281,8 @@ class RecordedOrAssessed(unittest.TestCase):
                       "/candidates/1/raw_measurements/iptm": ["UNMET"]}
         self.assertEqual(settle(), everything)
         gap = {"unassessed_measurements": {"c" * 64: {self.POINTER: "the closing bond could not be measured"}}}
-        self.assertEqual(settle(gap), {pointer: rows for pointer, rows in everything.items() if pointer != self.POINTER})
+        self.assertEqual(settle(gap),
+                         {pointer: rows for pointer, rows in everything.items() if pointer != self.POINTER})
         self.assertEqual(settle({"unassessed_measurements": {"d" * 64: {self.POINTER: "another output"}}}), everything)
 
 
@@ -269,7 +326,8 @@ class ConsensusReport(unittest.TestCase):
         with patch.object(JobService, "_settle", admitted_with_rules):
             job = _run_real_job_settle(
                 s.conn, assets, run_id=s.run_id, job_id="compare", capability_id="fixture-consensus-reader",
-                capability_version="1", admission_inputs=[{"role": "evaluation_criteria", "artifact_ref": ref, "sha256": pin}],
+                capability_version="1",
+                admission_inputs=[{"role": "evaluation_criteria", "artifact_ref": ref, "sha256": pin}],
                 outputs_contract=[{"name": name, "kind": "json_report", "required": True} for name in documents],
                 staged_files={name: json.dumps(document).encode() for name, document in documents.items()})
         self.assertEqual(job["status"], "SUCCEEDED")
@@ -293,7 +351,7 @@ class ConsensusReport(unittest.TestCase):
         expected = {"S0": "MET", "S1": "UNMET", "S2": "UNASSESSED", "S3": "UNASSESSED"}
         self.assertEqual(statuses(), expected)
         # The two recorded comparisons are read. The others have no valid reading under a required direct comparison.
-        with patch.object(v62_outputs, "_assess", side_effect=AssertionError("assessed again when read")):
+        with patch.object(scientific_units, "assess_reading", side_effect=AssertionError("compared for the table")):
             self.assertEqual(statuses(), expected)
 
     def test_record_answers_for_the_frozen_cutoff_and_any_other_cutoff_is_assessed(self):

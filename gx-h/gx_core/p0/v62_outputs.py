@@ -617,6 +617,23 @@ def consensus_assessment(recorded, index, value, threshold):
     return reading_assessment(recorded, pointer, "inter_model_consensus", CONSENSUS_METRIC, reading, rule)
 
 
+def stated_assessment(observation):
+    """The status of an observation handed in beside the cutoff it states for itself.
+
+    An observation with no value is unassessed, and one with no cutoff is observed and no more. A cutoff without
+    a unit is on the observation's own scale.
+    """
+    from .scientific_readings import Criterion, Reading, Scale, assess
+    value, operator, threshold = (observation.get(key) for key in ("value", "operator", "threshold"))
+    if value is None:
+        return "UNASSESSED"
+    if threshold is None or not operator:
+        return "OBSERVED_NO_THRESHOLD"
+    stated = Scale.stated(observation.get("threshold_unit"))
+    return assess(Reading(float(value), Scale.stated(observation.get("unit")) if stated.unit is not None else Scale()),
+                  Criterion(OPERATORS.get(str(operator), str(operator)), float(threshold), stated))
+
+
 def _row(clause, metric, reading, rule):
     return dict(_both_sides(clause, metric, reading, rule), status=_assess(reading, rule))
 

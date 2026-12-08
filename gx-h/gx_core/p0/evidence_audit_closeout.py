@@ -33,11 +33,11 @@ from ..artifacts import ArtifactService
 from ..domain import clock, ids
 from ..errors import GxError
 from ..persistence import store
-from .scientific_readings import Criterion, Reading, Scale, assess, document_scales
+from .scientific_readings import Reading, document_scales
 from .scientific_readings import frozen_criteria as _parse_criteria_doc
 from .v62_outputs import (CONSENSUS_REPORTS, POSE_METRIC as _POSE_METRIC, SITE_METRICS as _SITE_METRICS,
                           _is_coordinate_item, consensus_assessment, frozen_rules, pose_reading, reading_assessment,
-                          recorded_readings, score_scale)
+                          recorded_readings, score_scale, stated_assessment)
 from . import (consumption_gate, evaluation_roles, handoff_adapters, manifest, molecule_adjudication, scientific_units,
                upgrade_flags)
 
@@ -111,9 +111,6 @@ def _exclude_unattributed(reasons, records):
     for record in records:
         record["adjudication_exclusion"] = reasons
         record["affects_promotion"] = False
-
-
-_OPERATORS = {"ge": ">=", "gt": ">", "le": "<=", "lt": "<", "eq": "==", "=": "=="}
 
 
 def _load_published_json(conn: sqlite3.Connection, assets: ArtifactService, run_id: str, ref: str, sha: str | None = None) -> dict[str, Any] | None:
@@ -577,13 +574,6 @@ def _published_model_structure(conn, assets, job_id, structure, sha, through_eve
         return row[0] if parsed.chains else None
     except Exception:
         return None
-
-
-def _assess_row(obs, value, operator, threshold):
-    """A row without threshold_unit states its threshold on the observation's own scale."""
-    stated = Scale.stated(obs.get("threshold_unit"))
-    return assess(Reading(float(value), Scale.stated(obs.get("unit")) if stated.unit is not None else Scale()),
-                  Criterion(_OPERATORS.get(str(operator), str(operator)), float(threshold), stated))
 
 
 def _audit_job_structure_hotspots(
@@ -1119,7 +1109,9 @@ def build_evidence_table(
 
     # 1. Inspect explicit observations OR sealed artifacts visible up to `through_event`
     if explicit_observations is not None:
-        obs_list = list(explicit_observations)
+        # An observation handed in carries its status, else it is assessed beside the cutoff it states: once, here.
+        obs_list = [dict(obs, status=str(obs["status_override"]) if obs.get("status_override") in METRIC_STATES
+                         else stated_assessment(obs)) for obs in explicit_observations]
     else:
         obs_list = []
         if through_event is not None:
@@ -1892,17 +1884,6 @@ def build_evidence_table(
             if _candidate_comparison(erole, obs.get("dimension")) and obs.get("criteria_sha256"):
                 selected_criteria_shas.add(obs["criteria_sha256"])
             okind = str(obs.get("origin_kind") or "de_novo")
-            val = obs.get("value")
-            thr = obs.get("threshold")
-            op = obs.get("operator")
-            if obs.get("status_override") in METRIC_STATES:
-                st = str(obs["status_override"])
-            elif val is None:
-                st = "UNASSESSED"
-            elif thr is not None and op:
-                st = _assess_row(obs, val, op, thr)
-            else:
-                st = "OBSERVED_NO_THRESHOLD"
             evaluation_records.append({
                 "evaluation_id": str(obs.get("evaluation_id") or f"obs-{idx_o:04d}"),
                 "job_id": obs.get("job_id"),
@@ -1924,9 +1905,9 @@ def build_evidence_table(
                 "reported_verdict": obs.get("reported_verdict"),
                 "metrics": [{
                     "metric_id": str(obs.get("metric_id") or ""),
-                    "value": val,
-                    "threshold": thr,
-                    "status": st,
+                    "value": obs.get("value"),
+                    "threshold": obs.get("threshold"),
+                    "status": obs["status"],
                 }],
             })
 
@@ -2020,7 +2001,7 @@ def build_evidence_table(
             status = "UNASSESSED"
             raw_display = "UNASSESSED"
         elif thr is not None and op:
-            status = _assess_row(obs, val, op, thr)
+            status = obs["status"]  # Assessed where the observation was handed in.
             raw_display = f"{val:g} {obs.get('unit', '')}".strip()
         else:
             # Value computed but NO frozen pass cutoff declared -> NEVER fabricate MET!

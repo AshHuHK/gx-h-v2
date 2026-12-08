@@ -1,8 +1,31 @@
 """Reconcile declarations about one cohort evaluation against its published execution or original row."""
 from collections import defaultdict
+from enum import StrEnum
 import json
+from typing import Any, Mapping
 
 from ..domain import ids
+
+
+class EvalRole(StrEnum):
+    """What one evaluation is of, in the comparison it is filed under. A cohort or one of its rows may state one."""
+    CANDIDATE_EVAL = "candidate_eval"
+    PARENT_BASELINE = "parent_baseline"
+    REFERENCE_CREATION = "reference_creation"
+    POSITIVE_CONTROL = "positive_control"
+
+
+class OriginKind(StrEnum):
+    """Where the object an evaluation measures came from. A cohort or one of its rows may state one."""
+    DE_NOVO = "de_novo"
+    LITERATURE_PARENT = "literature_parent"
+    EXTERNAL_CONTROL = "external_control"
+    CARRIER_SEQUENCE = "carrier_sequence"
+    PARENT_SKELETON = "parent_skeleton"
+
+
+EVAL_ROLES = tuple(EvalRole)
+ORIGIN_KINDS = tuple(OriginKind)
 
 
 def _mapping(value):
@@ -75,6 +98,55 @@ def parent_comparison_role(candidate, lineage, inputs, contract, coordinate_outp
         if not (activity and subject_ids):
             return "UNKNOWN"
     return "candidate_eval"
+
+
+def origin_and_role(
+    *,
+    lineage: Mapping[str, Any],
+    admission_inputs: Mapping[str, Any],
+    science_contract: Mapping[str, Any],
+    explicit_origin_kind: str | None = None,
+    explicit_eval_role: str | None = None,
+    candidate: Mapping[str, Any] | None = None,
+    cohort_doc: Mapping[str, Any] | None = None,
+    coordinate_outputs=(),
+) -> tuple[str, str]:
+    """Separate object property (`origin_kind`) from single-evaluation input/comparison relation (`eval_role`)."""
+    from .v62_outputs import _is_coordinate_item
+    origin = explicit_origin_kind if explicit_origin_kind in ORIGIN_KINDS else None
+    eval_role = explicit_eval_role if explicit_eval_role in EVAL_ROLES else None
+    if origin and eval_role:
+        return origin, eval_role
+
+    matched = (lineage.get("parent_match_evidence") or {}).get("matched_sha256")
+    structures = [pin for pin in admission_inputs.values()
+                  if (_is_coordinate_item(pin) or pin.get("kind") == "sequence_carrier")
+                  and (not matched or matched == pin.get("sha256"))]
+    if eval_role is None and (origin == "carrier_sequence" or (structures and all(
+            pin.get("kind") == "sequence_carrier" or pin.get("origin") == "carrier_sequence" for pin in structures))):
+        if lineage.get("parent_match_type") in (None, "", "standalone", "none"):
+            eval_role = "reference_creation"
+            origin = origin or "carrier_sequence"
+
+    if eval_role is None and (origin == "parent_skeleton" or lineage.get("attribution_status") == "parent_baseline"):
+        eval_role = "parent_baseline"
+
+    c_obj = candidate if isinstance(candidate, Mapping) else {}
+    d_obj = cohort_doc if isinstance(cohort_doc, Mapping) else {}
+    is_explicit_control = (
+        origin == "external_control"
+        or c_obj.get("is_positive_control") is True
+        or str(c_obj.get("control_role") or "").strip().lower() == "positive_control"
+        or str(d_obj.get("control_role") or "").strip().lower() == "positive_control"
+        or str(lineage.get("control_role") or "").strip().lower() == "positive_control"
+    )
+    if eval_role is None and is_explicit_control:
+        eval_role = "positive_control"
+        origin = origin or "external_control"
+
+    if eval_role is None:
+        eval_role = parent_comparison_role(c_obj, lineage, admission_inputs, science_contract, coordinate_outputs)
+    return origin or ("UNKNOWN" if eval_role == "UNKNOWN" else "de_novo"), eval_role
 
 
 def _record_key(cand):

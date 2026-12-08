@@ -48,8 +48,6 @@ except Exception:  # pragma: no cover
 
 EVIDENCE_TABLE_SCHEMA = "gx.evidence_table/1"
 METRIC_STATES = ("MET", "UNMET", "CONTRADICTED", "UNASSESSED", "OBSERVED_NO_THRESHOLD")
-EVAL_ROLES = ("candidate_eval", "parent_baseline", "reference_creation", "positive_control")
-ORIGIN_KINDS = ("de_novo", "literature_parent", "external_control", "carrier_sequence", "parent_skeleton")
 TELEMETRY_PURPOSE = "async_closeout_audit"
 
 EVENT_AUDIT_QUEUED = "v63.closeout_audit.queued"
@@ -263,54 +261,6 @@ def _trace_lineage_chain(
             if not str(method).startswith("macrocycle-target-prep"):
                 pending.append((parent, f"{method}@{version}" if version else method, False))
     return chain
-
-
-def _classify_origin_and_eval_role(
-    *,
-    lineage: Mapping[str, Any],
-    admission_inputs: Mapping[str, Any],
-    science_contract: Mapping[str, Any],
-    explicit_origin_kind: str | None = None,
-    explicit_eval_role: str | None = None,
-    candidate: Mapping[str, Any] | None = None,
-    cohort_doc: Mapping[str, Any] | None = None,
-    coordinate_outputs=(),
-) -> tuple[str, str]:
-    """Separate object property (`origin_kind`) from single-evaluation input/comparison relation (`eval_role`)."""
-    origin = explicit_origin_kind if explicit_origin_kind in ORIGIN_KINDS else None
-    eval_role = explicit_eval_role if explicit_eval_role in EVAL_ROLES else None
-    if origin and eval_role:
-        return origin, eval_role
-
-    matched = (lineage.get("parent_match_evidence") or {}).get("matched_sha256")
-    structures = [pin for pin in admission_inputs.values()
-                  if (_is_coordinate_item(pin) or pin.get("kind") == "sequence_carrier")
-                  and (not matched or matched == pin.get("sha256"))]
-    if eval_role is None and (origin == "carrier_sequence" or (structures and all(
-            pin.get("kind") == "sequence_carrier" or pin.get("origin") == "carrier_sequence" for pin in structures))):
-        if lineage.get("parent_match_type") in (None, "", "standalone", "none"):
-            eval_role = "reference_creation"
-            origin = origin or "carrier_sequence"
-
-    if eval_role is None and (origin == "parent_skeleton" or lineage.get("attribution_status") == "parent_baseline"):
-        eval_role = "parent_baseline"
-
-    c_obj = candidate if isinstance(candidate, Mapping) else {}
-    d_obj = cohort_doc if isinstance(cohort_doc, Mapping) else {}
-    is_explicit_control = (
-        origin == "external_control"
-        or c_obj.get("is_positive_control") is True
-        or str(c_obj.get("control_role") or "").strip().lower() == "positive_control"
-        or str(d_obj.get("control_role") or "").strip().lower() == "positive_control"
-        or str(lineage.get("control_role") or "").strip().lower() == "positive_control"
-    )
-    if eval_role is None and is_explicit_control:
-        eval_role = "positive_control"
-        origin = origin or "external_control"
-
-    if eval_role is None:
-        eval_role = evaluation_roles.parent_comparison_role(c_obj, lineage, admission_inputs, science_contract, coordinate_outputs)
-    return origin or ("UNKNOWN" if eval_role == "UNKNOWN" else "de_novo"), eval_role
 
 
 def _model_diagnostic_window(capability: str, frozen_bond_range: list[float] | None) -> dict[str, Any]:
@@ -1030,7 +980,7 @@ def build_evidence_table(
     parent_bindings = {}
     evaluation_records: list[dict[str, Any]] = []
     role_sources = evaluation_roles.Publications(conn, run_id, through_event,
-        lambda ref, sha: _load_published_json(conn, assets, run_id, ref, sha), EVAL_ROLES)
+        lambda ref, sha: _load_published_json(conn, assets, run_id, ref, sha), evaluation_roles.EVAL_ROLES)
     selected_criteria_shas = set()
     ec3_observations = []
     ec4_executed = False
@@ -1503,7 +1453,7 @@ def build_evidence_table(
                     model_identity.setdefault("stage", lineage["stage"])
                 arch_fam, eval_stage = (_sm.infer_architecture_family(cap, model_identity) if _sm is not None
                                         else ("unknown", "unknown"))
-                origin_kind, eval_role = _classify_origin_and_eval_role(
+                origin_kind, eval_role = evaluation_roles.origin_and_role(
                     lineage=lineage,
                     admission_inputs=admission_pins,
                     science_contract=contract,

@@ -196,14 +196,24 @@ def _coordinate_inputs(assets, pins):
 
 
 def _coordinate_scope(conn, assets, item, handoff=None, *, seen=frozenset()):
-    """An unevaluated transfer inherits a selection only along its unique bound coordinate edge."""
-    ref = item["artifact_ref"]
-    if ref in seen:
+    """The selection a coordinate output was measured under, or the one its settlement recorded that it inherits."""
+    if item["artifact_ref"] in seen:
         return None
-    completion, output, inputs = handoff or _coordinate_handoff(conn, assets, item)
-    scope = _settled_coordinate_selection(assets, completion, output)
+    handoff = handoff or _coordinate_handoff(conn, assets, item)
+    scope = _settled_coordinate_selection(assets, *handoff[:2])
     if scope != {}:
         return scope
+    forwarding = upcasters.unrecorded_forwarding(
+        handoff[1], lambda: {"selection": _inherited_scope(conn, assets, item, handoff, seen=seen)})
+    selection = forwarding["selection"] if forwarding else {}
+    # Sealed as JSON, the chains are read back as the tuple they were decided as.
+    return dict(selection, chains=tuple(selection["chains"])) if selection and "chains" in selection else selection
+
+
+def _inherited_scope(conn, assets, item, handoff, *, seen=frozenset()):
+    """An unevaluated transfer inherits a selection only along its unique bound coordinate edge."""
+    ref = item["artifact_ref"]
+    inputs = handoff[2]
     parents = [parent for _, parent in inputs if _is_coordinate_item(parent)]
     # Among several inputs, the one holding the same whole file is the transferred instance.
     # Agreeing with a smaller selection of another input does not make that input the source.
@@ -243,31 +253,39 @@ def _same_coordinate_instance(assets, child, parent, child_scope, parent_scope, 
         return None
 
 
-def forwarding_record(conn, assets, item, handoff):
-    """What the readers of a coordinate output decide by reading coordinate files, decided at its settlement.
+def forwarding_record(conn, assets, item, handoff, *, seen=frozenset()):
+    """What the readers of a coordinate output would decide by reading coordinate files, decided at its settlement.
 
-    For each bound coordinate parent, whether this output carries the atoms the parent was evaluated on: the
-    comparison _bound_coordinate_rows and _trace_coordinate_subjects make, the parent's side taken from the digest
-    its own job recorded where there is one. For an output its own job did not measure, also the selection it
-    inherits (_coordinate_scope). None for an output with no coordinate parent.
+    For each bound coordinate parent, whether this output carries the atoms the parent was evaluated on, the parent's
+    side taken from the digest its own job recorded where there is one. For an output its own job did not measure,
+    also the selection it inherits; unknown where its own measurement could not be read. None for an output with no
+    coordinate parent. _bound_coordinate_rows, _trace_coordinate_subjects and _coordinate_scope read the sealed
+    record, and this function for an output settled before it was sealed (upcasters.unrecorded_forwarding).
     """
     completion, output, inputs = handoff
     parents = [parent for _, parent in inputs if _is_coordinate_item(parent)]
     if not parents:
         return None
-    selected = _coordinate_scope(conn, assets, item, handoff)
+    measured = _settled_coordinate_selection(assets, completion, output)
+    selected = measured if measured != {} else _inherited_scope(conn, assets, item, handoff, seen=seen)
     record = {"parents": []}
     for parent in parents:
         upstream = _coordinate_handoff(conn, assets, parent)
-        measured = _settled_coordinate_row(assets, *upstream[:2]) or {}
+        row = _settled_coordinate_row(assets, *upstream[:2]) or {}
         record["parents"].append({
             "artifact_ref": parent["artifact_ref"], "sha256": parent["sha256"],
             "same_instance": _same_coordinate_instance(
                 assets, item, parent, selected, _coordinate_scope(conn, assets, parent, upstream),
-                parent_digest=measured.get("conformer_digest"))})
-    if _settled_coordinate_selection(assets, completion, output) == {}:
+                parent_digest=row.get("conformer_digest"))})
+    if not measured:
         record["selection"] = selected
     return record
+
+
+def recorded_same_instances(conn, assets, item, handoff):
+    """{parent artifact: whether this coordinate output carries the atoms the parent was evaluated on}, as recorded."""
+    forwarding = upcasters.unrecorded_forwarding(handoff[1], lambda: forwarding_record(conn, assets, item, handoff))
+    return {parent["artifact_ref"]: parent["same_instance"] for parent in (forwarding or {}).get("parents", ())}
 
 
 def settled_forwarding(conn, assets, admission, completion, output):
@@ -340,11 +358,10 @@ def _trace_coordinate_subjects(conn, assets, ref, chemistry, *, visited=frozense
     inherited, parents, parent_pin_ref = {}, {}, {}
     unresolved_same = False
     unresolved_parent = False
-    out_scope = _coordinate_scope(conn, assets, item, handoff) if coord_pins else {}
+    recorded = recorded_same_instances(conn, assets, item, handoff) if coord_pins else {}
     for pin, pitem in coord_pins:
         pref, parent_sha = pin["artifact_ref"], pitem["sha256"]
-        p_scope = _coordinate_scope(conn, assets, pitem)
-        same = _same_coordinate_instance(assets, item, pitem, out_scope, p_scope)
+        same = recorded.get(pref)
         if same is None:
             return False, []
         _, candidates = _trace_coordinate_subjects(conn, assets, pref, chemistry, visited=next_visited)

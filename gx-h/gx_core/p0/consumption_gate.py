@@ -996,7 +996,7 @@ def _check_sliced_parent_ref(conn: sqlite3.Connection, run_id: str, art_row: sql
 
 def _bound_coordinate_rows(conn, assets, item, lookup, local_rows):
     """Follow only unchanged coordinate edges; keep effective evidence for the same subject."""
-    from .v62_outputs import _coordinate_handoff, _coordinate_scope, _is_coordinate_item, _same_coordinate_instance
+    from .v62_outputs import _coordinate_handoff, _is_coordinate_item, recorded_same_instances
 
     def scope(row):
         return row["member_id"], row.get("criteria_sha256"), row["downstream_purpose"]
@@ -1013,9 +1013,8 @@ def _bound_coordinate_rows(conn, assets, item, lookup, local_rows):
         if not parents:
             break
         bound = True
-        selected = _coordinate_scope(conn, assets, child, handoff)
-        matches = [p for p in parents if _same_coordinate_instance(
-            assets, child, p, selected, _coordinate_scope(conn, assets, p))]
+        same = recorded_same_instances(conn, assets, child, handoff)
+        matches = [p for p in parents if same.get(p["artifact_ref"])]
         if len(matches) != 1:
             break
         child, = matches

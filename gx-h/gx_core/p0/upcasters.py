@@ -95,6 +95,13 @@ def handed_in_role(observation):
             "origin_kind": str(observation.get("origin_kind") or "de_novo")}
 
 
+def unrecorded_forwarding(output, record):
+    """What settlement sealed about a coordinate output's forwarding, or, for one settled before that was sealed and
+    for one without a completion, what `record()` decides now: the same function settlement runs."""
+    sealed = (output or {}).get("forwarding")
+    return sealed if sealed is not None else record()
+
+
 def unrecorded_score_units(port):
     """An output published before it recorded its metric scales: the unit declared at exactly that pointer."""
     return {(metric, spec["pointer"]): spec.get("source_unit", spec["unit"])

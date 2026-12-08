@@ -1,18 +1,23 @@
-"""Settlement seals, beside a coordinate output's source inputs, what its readers decide by reading coordinate files.
+"""Settlement seals, beside a coordinate output's source inputs, what its readers used to decide by reading files.
 
 For each bound coordinate parent: whether the output carries the atoms the parent was evaluated on. For an output its
-own job did not measure: the selection it inherits. Every record holds what the readers decide for the same output
-after the run, with the parent's side taken from its recorded digest, or from its file where it has none. Writing the
-record never fails a job.
+own job did not measure: the selection it inherits. Every record holds what the readers decide from the files for the
+same output after the run, with the parent's side taken from its recorded digest, or from its file where it has none.
+Writing the record never fails a job.
+
+The readers read the record. The property tests of coordinate transfers hold when no reader parses a coordinate file
+(only the structure verifier and the recorder do, while a job settles), and hold alike when the jobs settle without
+the record, as jobs did before it was sealed.
 """
 import json
 import random
+import traceback
 import unittest
 from types import SimpleNamespace
 from unittest.mock import patch
 
 from gx_core.artifacts import ArtifactService
-from gx_core.p0 import manifest, sci_verification, v62_outputs
+from gx_core.p0 import manifest, sci_verification, upcasters, v62_outputs
 from gx_struct_math import conformer
 from tests import test_coordinate_handoff_instances as coordinates
 from tests import test_forwarded_coordinate_evidence as forwarded
@@ -25,7 +30,8 @@ SELECTED = {"model_id": None, "chains": ["A", "P"], "inherited_selection": True}
 
 class RecordedForwarding(unittest.TestCase):
     def sealed(self, db):
-        """{output name: (its record, what the readers decide)} for every coordinate output with a coordinate parent."""
+        """{output name: (its record, what the readers decide from the files)} for every coordinate output with a
+        coordinate parent. The readers are asked as for outputs settled before the record, whole files compared."""
         assets, found = ArtifactService(db), {}
         for (job,) in db.execute("SELECT job_id FROM p0_execution_manifests WHERE completion_json IS NOT NULL"):
             completion = manifest.read_manifest(db, job)["completion"]
@@ -36,12 +42,14 @@ class RecordedForwarding(unittest.TestCase):
                 if not (parents and v62_outputs._is_coordinate_item(item)):
                     self.assertNotIn("forwarding", output, output["output_name"])
                     continue
-                selected = v62_outputs._coordinate_scope(db, assets, item, handoff)
-                decided = {"parents": [{"artifact_ref": parent["artifact_ref"], "sha256": parent["sha256"],
-                                        "same_instance": v62_outputs._same_coordinate_instance(
-                                            assets, item, parent, selected, v62_outputs._coordinate_scope(db, assets, parent))}
-                                       for parent in parents]}
-                if v62_outputs._settled_coordinate_selection(assets, completion, output) == {}:
+                with patch.object(upcasters, "unrecorded_forwarding", lambda output, record: record()):
+                    selected = v62_outputs._coordinate_scope(db, assets, item, handoff)
+                    decided = {"parents": [{"artifact_ref": parent["artifact_ref"], "sha256": parent["sha256"],
+                                            "same_instance": v62_outputs._same_coordinate_instance(
+                                                assets, item, parent, selected,
+                                                v62_outputs._coordinate_scope(db, assets, parent))}
+                                           for parent in parents]}
+                if not v62_outputs._settled_coordinate_selection(assets, completion, output):
                     decided["selection"] = selected
                 found[f"{job}/{output['output_name']}"] = output.get("forwarding"), json.loads(json.dumps(decided))
         return found
@@ -127,9 +135,78 @@ class RecordedForwarding(unittest.TestCase):
         original, control = cpu._build_two_candidate_cif()
         case = cpu.HandoffAndInflightClaims()
         self.addCleanup(case.doCleanups)
+        # The readers decide an output without a record by the same function, so only settlement's entry fails.
         with patch.object(cpu, "HANDOFF_CAP", "document-archive@1"), \
-             patch.object(v62_outputs, "forwarding_record", unwritable):
+             patch.object(v62_outputs, "settled_forwarding", unwritable):
             db = case._run_pipeline()[1]     # it checks that every job succeeded
         (name, (recorded, decided)), = self.sealed(db).items()
         self.assertEqual((name.partition("/")[2], recorded), ("remeasured.cif", None))
         self.assertEqual([parent["same_instance"] for parent in decided["parents"]], [True])
+
+
+class ParsedOnlyWhileSettling:
+    """No coordinate file is parsed but by the structure verifier and the recorder, while a job settles."""
+
+    def setUp(self):
+        super().setUp()
+        settling, parsed, facts = [], [], conformer.coordinate_facts
+
+        def guarded(*args, **kwargs):
+            if not settling:
+                parsed.append("".join(traceback.format_stack(limit=8)[:-1]))
+            return facts(*args, **kwargs)
+
+        def settles(real):
+            def run(*args, **kwargs):
+                settling.append(real)
+                try:
+                    return real(*args, **kwargs)
+                finally:
+                    settling.pop()
+            return run
+        for owner, name, value in ((conformer, "coordinate_facts", guarded),
+                                   (v62_outputs, "settled_forwarding", settles(v62_outputs.settled_forwarding)),
+                                   (sci_verification, "verify_staged_job_outputs",
+                                    settles(sci_verification.verify_staged_job_outputs))):
+            patcher = patch.object(owner, name, value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        self.addCleanup(lambda: self.assertEqual(parsed, [], "a reader parsed a coordinate file"))
+
+
+class SettledWithoutTheRecord:
+    """Every job settles as it did before the record was sealed, so every reader decides from the files."""
+
+    def setUp(self):
+        super().setUp()
+        patcher = patch.object(v62_outputs, "settled_forwarding", lambda *args, **kwargs: None)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+
+class TransferredFilesParsedOnlyWhileSettling(ParsedOnlyWhileSettling, p4.TransferredFiles):
+    pass
+
+
+class AccompanyingInputsParsedOnlyWhileSettling(ParsedOnlyWhileSettling, p4.AccompanyingInputs):
+    pass
+
+
+class InheritedRefutationsParsedOnlyWhileSettling(ParsedOnlyWhileSettling, p4.InheritedRefutations):
+    pass
+
+
+class TransferredFilesSettledWithoutTheRecord(SettledWithoutTheRecord, p4.TransferredFiles):
+    pass
+
+
+class AccompanyingInputsSettledWithoutTheRecord(SettledWithoutTheRecord, p4.AccompanyingInputs):
+    pass
+
+
+class InheritedRefutationsSettledWithoutTheRecord(SettledWithoutTheRecord, p4.InheritedRefutations):
+    pass
+
+
+if __name__ == "__main__":
+    unittest.main()

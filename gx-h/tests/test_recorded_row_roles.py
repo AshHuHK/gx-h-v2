@@ -1,6 +1,7 @@
-"""The role of each row of a cohort is decided once, when its job settles, and every table reads that.
+"""Each row of a cohort is given the role function's answer once, when its job settles, and every table reads that.
 
-A row that no record answers for is decided where it is read, by the same function.
+A row that no record answers for is decided where it is read, by the same function. The roles declared for an
+evaluation are applied to the answer when the table is built, as before.
 """
 import contextlib
 import hashlib
@@ -34,11 +35,16 @@ SEALED = {
         "/candidates/0": {"origin_kind": "de_novo", "eval_role": "positive_control"},
         "/candidates/1": {"origin_kind": "de_novo", "eval_role": "parent_baseline"},
         "/candidates/2": {"origin_kind": "literature_parent", "eval_role": "positive_control"}}},
+    # The row is the skeleton of a parent, which the role function ranks above the control its lineage declares.
+    "job-declared": {"evaluation.json": {
+        "/candidates/0": {"origin_kind": "parent_skeleton", "eval_role": "parent_baseline"}}},
 }
 ROLES = {"Parent": CANDIDATE, "Proven": CANDIDATE, "Unproven": UNPROVEN, "Built": CANDIDATE, "Elsewhere": UNPROVEN,
          "Control": SEALED["job-stated"]["evaluation.json"]["/candidates/0"],
          "Baseline": SEALED["job-stated"]["evaluation.json"]["/candidates/1"],
-         "Known": SEALED["job-stated"]["evaluation.json"]["/candidates/2"]}
+         "Known": SEALED["job-stated"]["evaluation.json"]["/candidates/2"],
+         # The table applies the one role declared for the evaluation; the origin stays.
+         "Declared": {"origin_kind": "parent_skeleton", "eval_role": "positive_control"}}
 
 
 def settled_comparisons():
@@ -80,6 +86,8 @@ def settled_comparisons():
                 row("Elsewhere", conformer_structure_sha256="1" * 64)], **{"model.cif": MODEL})
         settle("job-stated", [], [row("Control"), row("Baseline", "parent_baseline"),
                                    dict(row("Known"), origin_kind="literature_parent")], "positive_control")
+        settle("job-declared", [],
+               [dict(row("Declared", control_role="positive_control"), origin_kind="parent_skeleton")])
     except BaseException:
         fixture.doCleanups()
         raise
@@ -126,6 +134,14 @@ class SettledComparisons(unittest.TestCase):
     def test_recorded_role_stands_where_the_decision_would_now_be_another(self):
         with patch.object(evaluation_roles, "origin_and_role", return_value=("carrier_sequence", "reference_creation")):
             self.assertEqual(roles_in(self.table()), ROLES)
+
+    def test_role_the_row_declares_replaces_the_recorded_answer_where_the_table_is_built_as_before(self):
+        # The roles declared for one evaluation can come from any publication of the run, so the table applies them
+        # to the recorded answer when it is built. Here the lineage of the row declares the only one.
+        recorded = manifest.read_manifest(self.db, "job-declared")["completion"]["reading_assessments"]["roles"]
+        self.assertEqual(recorded["evaluation.json"]["/candidates/0"]["eval_role"], "parent_baseline")
+        self.assertEqual(roles_in(self.table())["Declared"],
+                         {"origin_kind": "parent_skeleton", "eval_role": "positive_control"})
 
     def test_table_built_without_the_records_decides_each_row_and_is_the_same_table(self):
         plain = self.table()

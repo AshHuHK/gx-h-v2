@@ -157,6 +157,10 @@ def published_roles(conn, admission, outputs):
     them. The answer is {output name: {pointer of the row: {"origin_kind", "eval_role"}}}, for the completion to
     seal. A cohort that cannot be read this way is left out, and so is every output of a job that has no
     admission record: the role of such a row is decided where the row is read.
+
+    What is sealed is the answer of the role function. The roles declared for one evaluation can come from any
+    publication of the run, so the table applies them to that answer when it is built (`Publications.resolve`), as
+    it did before roles were recorded: one declared role replaces the answer, several are a conflict.
     """
     if not admission:
         return {}
@@ -187,6 +191,7 @@ def row_role(recorded, index, candidate, cohort, inputs, contract, coordinate_ou
     It is the pair recorded for the row when its job settled; `recorded` is what the sealed completion holds for
     the cohort. Where no record answers (a job that settled before roles were recorded, a publication that belongs
     to no job, a cohort its settlement could not read) the same decision is made now, and nothing is written back.
+    Either way, the roles declared for the evaluation are applied to the answer afterwards (`Publications.resolve`).
     """
     row = recorded.get(f"/candidates/{index}")
     if row:

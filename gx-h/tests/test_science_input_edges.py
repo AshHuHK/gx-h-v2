@@ -5,12 +5,14 @@ import json
 from pathlib import Path
 import shutil
 import tempfile
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
 from gx_core.artifacts import ArtifactService
 from gx_core.p0 import consumption_gate, manifest, v6_decisions, v6_goal, v6_jobs
 from gx_core.persistence import store
+from gx_core.plugins import cli as plugin_cli
 from tests import test_v62_outputs as series, test_v6_named_ports as graph
 from tests.test_v6_decisions import bind_native_fixture, branch, draft
 
@@ -229,6 +231,43 @@ class PortUses(unittest.TestCase):
                                  [next(item for item in occurrences if item["input_index"] == edge["input_index"])
                                   for edge in today])
         self.assertEqual((len(requests), sharing), (3, 2))
+
+
+class VerifyListing(unittest.TestCase):
+    """`plugin verify` lists the ports whose method declares no purpose for them, with the purpose the host gives."""
+
+    def test_ports_without_a_declared_purpose_are_listed_with_their_use_and_whether_their_name_decides_it(self):
+        def method(capability, roles, purposes=None):
+            document = {"capability_id": capability, "version": "1",
+                        "entry": {"argv_template": [f"{{in.{role}}}" for role in roles]}}
+            if purposes is not None:
+                document["applicable_domain"] = {"gx.science_handoff/1": {"port_purposes": purposes}}
+            return json.dumps({"manifest": document}).encode()
+
+        files = {"methods/plain.json": method("plain", ["structure", "target_spec", "readings", "parent_cohort",
+                                                        "reference"], {"reference": "audit_readonly"}),
+                 "methods/defaulted.json": method("defaulted", ["target_spec", "readings"],
+                                                  {"default": "backbone_downstream"}),
+                 "methods/tabled.json": method("mpnn-sequence-design", ["structure", "readings"])}
+        loaded = SimpleNamespace(read_file=files.get,
+                                 contributions=SimpleNamespace(capabilities=(*files, "another-method@1.0")))
+        self.assertEqual(plugin_cli._undeclared_ports(loaded), [
+            {"capability": "plain@1", "port": "structure", "read_as": "general_downstream", "governed": True,
+             "by_name": True},
+            {"capability": "plain@1", "port": "target_spec", "read_as": "audit_readonly", "governed": False,
+             "by_name": True},
+            {"capability": "plain@1", "port": "readings", "read_as": "general_downstream", "governed": False},
+            {"capability": "plain@1", "port": "parent_cohort", "read_as": "general_downstream", "governed": True,
+             "by_name": True},
+            # A declared default answers for the other ports, except for the names the host reads as read-only.
+            {"capability": "defaulted@1", "port": "target_spec", "read_as": "audit_readonly", "governed": False,
+             "by_name": True},
+            {"capability": "defaulted@1", "port": "readings", "read_as": "backbone_downstream", "governed": True},
+            # A version in the host's table of earlier releases is answered by the table, whatever the port's name.
+            {"capability": "mpnn-sequence-design@1", "port": "structure", "read_as": "backbone_downstream",
+             "governed": True},
+            {"capability": "mpnn-sequence-design@1", "port": "readings", "read_as": "backbone_downstream",
+             "governed": True}])
 
 
 if __name__ == "__main__":

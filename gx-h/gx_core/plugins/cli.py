@@ -138,6 +138,32 @@ def _declared_units(loaded):
     return listed
 
 
+#: No input role can be spelled so. The purpose a port gets under this name is what its name adds nothing to.
+_ANY_OTHER_PORT = "-"
+
+
+def _undeclared_ports(loaded):
+    """The purpose the host gives each input port whose method declares none for it, and whether the port's name
+    decides it. Listed for review; it never fails a plugin."""
+    from ..capabilities import manifest as capability_manifest
+    from ..p0.consumption_gate import resolve_port_purpose
+    listed = []
+    for ref in loaded.contributions.capabilities:
+        if "@" in ref and "/" not in ref:
+            continue
+        method = json.loads(loaded.read_file(ref))["manifest"]
+        capability = f"{method['capability_id']}@{method['version']}"
+        declared = capability_manifest.handoff_port_purposes(method)
+        for role in capability_manifest.ordered_input_roles(method):
+            if role in declared:
+                continue
+            purpose, governed = resolve_port_purpose(capability, port_role=role, manifest_doc=method)
+            unnamed = resolve_port_purpose(capability, port_role=_ANY_OTHER_PORT, manifest_doc=method)
+            listed.append({"capability": capability, "port": role, "read_as": str(purpose), "governed": governed,
+                           **({"by_name": True} if (purpose, governed) != unnamed else {})})
+    return listed
+
+
 def run(args):
     from ..p0.operator import authorize_project, local_context
     authorize_project(local_context(None), None)
@@ -170,10 +196,12 @@ def run(args):
             pin = loaded.pin
             contributions = loaded.contributions
             units = _declared_units(loaded)
+            ports = _undeclared_ports(loaded)
             plugins.append({
                 "id": pin.id, "version": pin.version, "sha256": pin.digest,
                 "namespace": loaded.namespace,
                 **({"metric_units": units} if units else {}),
+                **({"undeclared_ports": ports} if ports else {}),
                 "contributions": {
                     **({"knowledge_skills": [loaded.knowledge_skill["reference"]]} if loaded.knowledge_skill else {}),
                     "workflows": sorted("@".join(ref) for ref in contributions.workflows),

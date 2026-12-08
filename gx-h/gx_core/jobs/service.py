@@ -2061,18 +2061,19 @@ class JobService:
                                 actor=self.actor, origin="BACKEND", evidence_origin=evaluation_origin,
                             )
                             all_prepared.append(prepared_sci_receipt)
-                if claims := assess_required_claims(admission, ((entry, p.media_type, p.staged_path.read_bytes)
-                                                               for entry, p, _ in prepared_outputs),
-                                                     scientific_receipt=sci_receipt_doc):
-                    science["required_claim_assessments"] = claims
                 staged = [(entry, p.media_type, p.staged_path.read_bytes) for entry, p, _ in prepared_outputs]
+                # Like the verification above, these records never fail the job: a claim, a reading or a row they do
+                # not hold is assessed and decided where it is read, by the same functions.
+                try:
+                    if claims := assess_required_claims(admission, staged, scientific_receipt=sci_receipt_doc):
+                        science["required_claim_assessments"] = claims
+                except Exception:
+                    pass
                 try:
                     reading_assessments = assess_output_readings(
                         admission, staged, scientific_receipt=sci_receipt_doc,
                         roles=published_roles(self.conn, admission, staged))
                 except Exception:
-                    # Like the verification above, this record never fails the job: a reading or a row it does not
-                    # hold is assessed and decided where it is read, by the same functions.
                     reading_assessments = None
             else:
                 runner_hashes = {}

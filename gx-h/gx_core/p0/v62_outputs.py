@@ -840,7 +840,7 @@ def _output_subjects(outputs, read, binding):
             continue
         try:
             cohort = read(output["output_name"], "json/1", media, load)
-        except (GxError, OSError, ValueError):
+        except (GxError, OSError, ValueError, RecursionError):
             continue
         subjects.extend(_cohort_subjects(cohort, output, binding.get("chemistry")))
     return subjects
@@ -975,7 +975,8 @@ def assess_required_claims(admission, outputs, *, worker_state=None, scientific_
                     source_artifact_ref=output.get("artifact_ref"), source_pointer=pointer, source_sha256=output["sha256"],
                     status=assess(Reading(observed_value, replace(scale, kind=kind)), Criterion.frozen(rule)),
                     **({"missing_reasons": ["QUANTITY_KIND_UNKNOWN"]} if rule.get("quantity_kind") and not kind else {})))
-            except (GxError, KeyError, IndexError, TypeError, ValueError, ArithmeticError, OSError):
+            # An output its reader cannot decode, malformed or nested deeper than the reader reads, is unavailable.
+            except (GxError, KeyError, IndexError, TypeError, ValueError, ArithmeticError, OSError, RecursionError):
                 continue
         if len(matches) == 1:
             row.update(matches[0])

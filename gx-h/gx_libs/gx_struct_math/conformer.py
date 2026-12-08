@@ -73,11 +73,16 @@ def _text(value):
 
 
 def _plain(value):
-    """A fact as JSON: tuples as lists, and the ends of a bond, which have no order, in the order of their text."""
+    """A fact as JSON: tuples as lists, and the ends of a bond, which have no order, in the order of their text.
+
+    A coordinate written as -0.0 is the fact written as 0.0, since the facts compare equal; adding 0.0 makes it so.
+    """
     if isinstance(value, tuple):
         return [_plain(item) for item in value]
     if isinstance(value, frozenset):
         return sorted((_plain(item) for item in value), key=_text)
+    if isinstance(value, float):
+        return value + 0.0
     return value
 
 

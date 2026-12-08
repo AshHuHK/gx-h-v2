@@ -209,6 +209,15 @@ class ConformerDigests(unittest.TestCase):
         self.assertEqual(after == before, change is None, (change, names))
         self.assertEqual(rewritten == digest, change is None, (change, names))
 
+    def test_a_coordinate_written_as_negative_zero_is_the_fact_written_as_zero(self):
+        doc, block, rows = atom_table(cpu._build_two_candidate_cif()[0])
+        files = [with_atoms(doc, block, [dict(row, Cartn_z=sign + "0.000") if row is rows[0] else row for row in rows])
+                 for sign in ("", "-")]
+        facts = [conformer.coordinate_facts(text.encode(), chains=("A", "P")) for text in files]
+        self.assertNotEqual(*files)
+        self.assertEqual(*facts)
+        self.assertEqual(*map(conformer.conformer_digest, facts))
+
     def test_an_ensemble_is_digested_model_by_model(self):
         doc, block, rows = atom_table(cpu._build_two_candidate_cif()[0])
         models = [dict(row, pdbx_PDB_model_num=str(number)) for number in (1, 2) for row in rows]

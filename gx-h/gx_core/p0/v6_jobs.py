@@ -164,7 +164,6 @@ def validate_node(conn, run_id, spec, *, node_ids=(), limits=None, pending_bindi
                                            for out in available],
                 "correction": "Bind a declared file output by its exact name."})
     assets = storage.artifact_service(conn)
-    from . import consumption_gate
     member_hint = (spec.get("parameters") or {}).get("parent_member_id")
     for ref in spec["inputs"]:
         if ref in producers:
@@ -258,9 +257,9 @@ def validate_node(conn, run_id, spec, *, node_ids=(), limits=None, pending_bindi
         bound_refs = list(spec["inputs"])
         for role, ref in zip(bound_roles, bound_refs):
             if ref not in producers:
-                consumption_gate.check_artifact_consumable(
-                    conn, run_id, ref, consumer_capability=capability, consumption_path="direct_artifact_ref",
-                    member_id=member_hint, manifest_doc=method, output_name=role)
+                _check_bound_edge(conn, run_id, capability,
+                                  {"role": role, "artifact_ref": ref, "consumption_path": "direct_artifact_ref"},
+                                  manifest_doc=method, member_id=member_hint)
     if bound_roles:
         _forbid_derived_on_prediction_ports(conn, run_id, capability, method, bound_roles, bound_refs, producers)
         from . import prerequisites
@@ -709,6 +708,14 @@ def _edge_use(edge):
     return {key: edge[key] for key in ("upstream_node_id", "consumption_path") if key in edge}
 
 
+def _check_bound_edge(conn, run_id, cap, edge, *, manifest_doc, member_id):
+    """The consumption check of one input reference in the role it is bound to."""
+    from . import consumption_gate
+    return consumption_gate.check_artifact_consumable(
+        conn, run_id, edge["artifact_ref"], consumer_capability=cap, **_edge_use(edge),
+        member_id=member_id, output_name=edge["role"], manifest_doc=manifest_doc)
+
+
 def bind_inputs(conn, run_id, cap, method, refs, parameters, *, writable, module_binding=None, visible_refs=(),
                 condition_inputs=None, science_contract=None, graph_inputs=None, bound_edges=None):
     params = manifest.effective_parameters(method["manifest"], parameters)
@@ -745,16 +752,8 @@ def bind_inputs(conn, run_id, cap, method, refs, parameters, *, writable, module
     member_hint = params.get("parent_member_id") if isinstance(params, dict) else None
     for role, ref in list(bound.items()):
         if isinstance(ref, str) and ref.startswith("gxa_"):
-            gate = consumption_gate.check_artifact_consumable(
-                conn,
-                run_id,
-                ref,
-                consumer_capability=cap,
-                **_edge_use(edges[role]),
-                member_id=member_hint,
-                output_name=role,
-                manifest_doc=declared,
-            )
+            gate = _check_bound_edge(conn, run_id, cap, {**edges[role], "role": role, "artifact_ref": ref},
+                                     manifest_doc=declared, member_id=member_hint)
             if gate.get("mixed_cohort_requires_slicing") and writable:
                 bound[role] = consumption_gate.materialize_filtered_cohort_if_needed(
                     conn, run_id, ref, gate, purpose=gate.get("purpose")
@@ -1687,11 +1686,8 @@ def _run_node(conn, node, service, window):
         declaration = consumption_gate.registered_manifest(conn, spec["capability"])
         stored = json.loads(attempt["request_json"])
         for edge in _requested_edges(conn, stored, graph_inputs):
-            consumption_gate.check_artifact_consumable(
-                conn, node["run_id"], edge["artifact_ref"], consumer_capability=spec["capability"],
-                **_edge_use(edge),
-                output_name=edge["role"], manifest_doc=declaration,
-                member_id=(spec.get("parameters") or {}).get("parent_member_id"))
+            _check_bound_edge(conn, node["run_id"], spec["capability"], edge, manifest_doc=declaration,
+                              member_id=(spec.get("parameters") or {}).get("parent_member_id"))
     else:
         _compile(conn, node, refs, graph_inputs=graph_inputs)
         attempt = conn.execute("SELECT * FROM v6_job_attempts WHERE node_id=?", (node["node_id"],)).fetchone()

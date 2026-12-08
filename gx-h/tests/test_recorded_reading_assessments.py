@@ -8,9 +8,11 @@ from gx_core.p0 import evidence_audit_closeout, manifest, scientific_units, v62_
 from gx_core.p0.scientific_readings import Reading, Scale, frozen_criteria
 from tests import test_confidence_gate_scales as scales
 
+POSE = v62_outputs.POSE_METRIC
 GATES = [scales.gate("iptm", "ge", .80), scales.gate("pae", "le", 5)]
 SCORES = {"AG": {"iptm": (20, "%"), "pae": (4, "nm")}, "AS": {"iptm": (90, "%"), "pae": (.4, "nm")}}
-VERDICTS = {("AG", "iptm"): "UNMET", ("AG", "pae"): "UNMET", ("AS", "iptm"): "MET", ("AS", "pae"): "MET"}
+VERDICTS = {("AG", "iptm"): "UNMET", ("AG", "pae"): "UNMET", ("AS", "iptm"): "MET", ("AS", "pae"): "MET",
+            ("AG", POSE): "MET", ("AS", POSE): "MET"}
 
 
 def settled_study(**options):
@@ -33,9 +35,17 @@ def settled_study(**options):
     return study, case, seen["db"], seen["run"], seen["cursor"]
 
 
-def gate_verdicts(table):
+def verdicts(table):
+    """The status of each gate and pose row of a table."""
     return {(row["candidate"], row["metric_id"]): row["status"]
-            for row in table["rows"] if row.get("dimension") == "confidence_gate"}
+            for row in table["rows"] if row.get("dimension") in ("confidence_gate", "cross_model_pose_rmsd")}
+
+
+def at(document, pointer):
+    """The value a JSON Pointer addresses."""
+    for part in pointer.split("/")[1:]:
+        document = document[int(part)] if isinstance(document, list) else document[part]
+    return document
 
 
 class SettledCohort(unittest.TestCase):
@@ -50,10 +60,11 @@ class SettledCohort(unittest.TestCase):
     def test_admission_records_the_rules_its_criteria_compile_to(self):
         rules = self.case["bound"]["criteria_rules"]
         self.assertEqual({name: (rule["metrics"], rule["operator"], rule["threshold"], rule["unit"])
-                          for name, rule in rules["readings"].items() if name.startswith("confidence_gates/")},
+                          for name, rule in rules["readings"].items() if name != "site_contact"},
                          {"confidence_gates/0": (["iptm"], ">=", .8, "1"),
-                          "confidence_gates/1": (["pae"], "<=", 5, "angstrom")})
-        self.assertLessEqual({"confidence_gates/0", "confidence_gates/1"}, rules["required"].keys())
+                          "confidence_gates/1": (["pae"], "<=", 5, "angstrom"),
+                          "pose_preservation": ([POSE], "<=", 2, "angstrom")})
+        self.assertLessEqual({"confidence_gates/0", "confidence_gates/1", "pose_preservation"}, rules["required"].keys())
 
     def test_sealed_cohort_keeps_both_sides_of_each_comparison_and_the_assessor(self):
         sealed = manifest.read_manifest(self.db, self.case["job_id"])
@@ -68,23 +79,26 @@ class SettledCohort(unittest.TestCase):
             ("confidence_gates/0", "iptm", 20, "%", "%", ">=", .8, "1", "UNMET"),
             ("confidence_gates/0", "iptm", 90, "%", "%", ">=", .8, "1", "MET"),
             ("confidence_gates/1", "pae", 4, "nm", "nm", "<=", 5, "angstrom", "UNMET"),
-            ("confidence_gates/1", "pae", .4, "nm", "nm", "<=", 5, "angstrom", "MET")})
+            ("confidence_gates/1", "pae", .4, "nm", "nm", "<=", 5, "angstrom", "MET"),
+            ("pose_preservation", POSE, 1, "angstrom", "angstrom", "<=", 2, "angstrom", "MET")})
+        self.assertEqual(len(rows), 6)
         for row in rows:
             self.assertEqual(row.keys() - set(fields), {"quantity_kind", "threshold_quantity_kind"})
+            self.assertEqual(row["quantity_kind"], "length" if row["metric_id"] == POSE else None)
+        # Each row is filed under the place in the published document where its value stands.
         document = json.loads(ArtifactService(self.db).read_bytes(cohort["artifact_ref"]))
-        for pointer in recorded["readings"]:
-            _, _, index, _, score, _ = pointer.split("/")
-            self.assertIn(document["candidates"][int(index)]["scores"][int(score)]["metric"], ("iptm", "pae"))
+        for pointer, recorded_rows in recorded["readings"].items():
+            self.assertEqual([row["value"] for row in recorded_rows], [at(document, pointer)])
 
     def test_table_reads_the_recorded_status_and_assesses_no_such_reading_again(self):
         plain = self.table()
-        self.assertEqual(gate_verdicts(plain), VERDICTS)
+        self.assertEqual(verdicts(plain), VERDICTS)
         with patch.object(v62_outputs, "_assess", side_effect=AssertionError("assessed again when read")):
             self.assertEqual(self.table()["rows"], plain["rows"])
 
     def test_recorded_status_stands_when_the_comparison_would_now_answer_otherwise(self):
         with patch.object(scientific_units, "assess_reading", return_value="UNASSESSED"):
-            self.assertEqual(gate_verdicts(self.table()), VERDICTS)
+            self.assertEqual(verdicts(self.table()), VERDICTS)
 
 
 class UnverifiableRecord(unittest.TestCase):
@@ -92,21 +106,21 @@ class UnverifiableRecord(unittest.TestCase):
         study, case, db, run, cursor = settled_study(claims=False)
         self.addCleanup(study.doCleanups)
 
-        def verdicts():
-            return gate_verdicts(evidence_audit_closeout.build_evidence_table(db, run, through_event=cursor))
+        def read():
+            return verdicts(evidence_audit_closeout.build_evidence_table(db, run, through_event=cursor))
 
-        self.assertEqual(verdicts(), VERDICTS)
+        self.assertEqual(read(), VERDICTS)
         completion = json.loads(db.execute("SELECT completion_json FROM p0_execution_manifests WHERE job_id=?",
                                            (case["job_id"],)).fetchone()[0])
         cohort = next(o for o in completion["outputs"] if "reading_assessments" in o)
         for rows in cohort["reading_assessments"]["readings"].values():
             for row in rows:
-                row["status"] = "MET"
+                row["status"] = "UNMET" if row["status"] == "MET" else "MET"
         db.execute("UPDATE p0_execution_manifests SET completion_json=? WHERE job_id=?",
                    (json.dumps(completion), case["job_id"]))
         with patch.object(v62_outputs, "_assess", side_effect=AssertionError("the changed record was not consulted")):
-            self.assertRaises(AssertionError, verdicts)
-        self.assertEqual(verdicts(), VERDICTS)
+            self.assertRaises(AssertionError, read)
+        self.assertEqual(read(), VERDICTS)
 
 
 class RecordedOrAssessed(unittest.TestCase):
@@ -142,6 +156,40 @@ class RecordedOrAssessed(unittest.TestCase):
                 self.assertEqual(self.status(recorded, **change), "MET")
         self.assertEqual(self.status(recorded, reading=Reading(None, Scale.stated("1"))), "UNASSESSED")
         self.assertEqual(self.status({}), "MET")
+
+    def test_pose_is_read_from_the_raw_field_and_otherwise_from_its_first_score(self):
+        declared = Scale.declared("nm", metric=POSE)
+        nowhere, method = (lambda metric, pointer: None), (lambda metric, pointer: declared)
+        raw, score = "/candidates/3/raw_measurements/" + POSE, "/candidates/3/scores/1/value"
+        length = Scale.stated("angstrom", "length")
+        stated = {"scores": [{"metric": "iptm", "value": .9}, {"metric": POSE, "value": .15, "unit": "nm"},
+                             {"metric": POSE, "value": 9}]}
+        bare = {"scores": [{"metric": "iptm", "value": .9}, {"metric": POSE, "value": .15}]}
+        for candidate, scales_of, expected in (
+            ({**stated, "raw_measurements": {POSE: 1.5}}, method, (raw, Reading(1.5, length))),
+            (stated, nowhere, (score, Reading(.15, Scale.stated("nm")))),
+            (bare, method, (score, Reading(.15, declared))),
+            (bare, nowhere, (score, Reading(.15, length))),
+            ({"raw_measurements": {POSE: "1.5"}}, nowhere, (raw, Reading(None, length))),
+            ({}, nowhere, (raw, Reading(None, length))),
+        ):
+            with self.subTest(candidate=candidate, declared=scales_of is method):
+                self.assertEqual(v62_outputs.pose_reading(candidate, 3, scales_of, "gx.candidate_cohort/4"), expected)
+
+    def test_pose_of_a_row_that_no_cutoff_applies_to_is_observed_whatever_was_recorded(self):
+        rule = dict(metrics=(POSE,), operator="<=", threshold=2.0, unit="angstrom")
+        document = {"schema": "gx.candidate_cohort/4", "candidates": [{"raw_measurements": {POSE: 3.5}}]}
+        rows = v62_outputs._cohort_rows(document, {"pose_preservation": rule}, lambda metric, pointer: None, {})
+        pointer, reading = v62_outputs.pose_reading(document["candidates"][0], 0, lambda metric, pointer: None, None)
+        self.assertEqual([row["status"] for row in rows[pointer]], ["UNMET"])
+
+        def read(rule):
+            return v62_outputs.reading_assessment(rows, pointer, "pose_preservation", POSE, reading, rule)
+
+        self.assertEqual(read(rule)["status"], "UNMET")
+        observed = read(dict(threshold=None, unit="angstrom", operator=None))
+        self.assertEqual((observed["status"], observed["threshold"], observed["threshold_unit"], observed["value"]),
+                         ("OBSERVED_NO_THRESHOLD", None, "angstrom", 3.5))
 
     def test_record_of_other_criteria_does_not_answer(self):
         output = {"reading_assessments": {"assessor": v62_outputs.ASSESSOR, "criteria_sha256": "a" * 64,

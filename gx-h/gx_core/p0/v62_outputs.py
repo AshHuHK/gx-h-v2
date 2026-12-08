@@ -469,8 +469,8 @@ def frozen_confidence_gates(criteria, reading):
 def criteria_rules(criteria, gates):
     """Compile criteria into rules: the readings they require, and the rule each published reading is read against.
 
-    Only an explicitly binding, numerically comparable rule requires a measurement. A reported hit count is read
-    against the cutoff the criteria state whether or not that cutoff binds.
+    Only an explicitly binding, numerically comparable rule requires a measurement. A reported hit count and a
+    reported pose are read against the cutoff the criteria state whether or not that cutoff binds.
     """
     dims = {name: dim for name, dim in (criteria.get("raw_dimensions") or {}).items() if isinstance(dim, dict)}
     required = {}
@@ -505,6 +505,9 @@ def criteria_rules(criteria, gates):
                 if name not in ("site_contact", "pose_preservation", "inter_model_consensus")}
     if criteria.get("min_hotspot_hits") is not None:
         readings["site_contact"] = dict(metrics=SITE_METRICS, operator=">=", threshold=criteria["min_hotspot_hits"], unit="1")
+    if criteria.get("pose_rmsd_max_angstrom") is not None:
+        readings["pose_preservation"] = dict(metrics=(POSE_METRIC,), operator="<=",
+                                             threshold=criteria["pose_rmsd_max_angstrom"], unit="angstrom")
     return {"required": required, "readings": readings}
 
 
@@ -537,6 +540,21 @@ def score_scale(score, metric, pointer, scales, schema, clause=None):
     if declared is None and scale.written is None and clause in ("site_contact", "site_coverage"):
         return Scale.stated("1", scale.kind)
     return scale
+
+
+def pose_reading(candidate, index, scales, schema):
+    """(pointer, reading) of the pose RMSD a cohort candidate reports: its raw field, else its first such score."""
+    from .scientific_readings import Reading, Scale, cohort_score_scale
+    raw = candidate.get("raw_measurements") if isinstance(candidate.get("raw_measurements"), dict) else {}
+    value, pointer = raw.get(POSE_METRIC), f"/candidates/{index}/raw_measurements/{POSE_METRIC}"
+    scale = Scale.stated("angstrom", "length")  # The raw measurement field has a schema-defined unit.
+    if value is None:
+        for j, score in enumerate(candidate.get("scores") or ()):
+            if isinstance(score, dict) and score.get("metric") == POSE_METRIC:
+                value, pointer = score.get("value"), f"/candidates/{index}/scores/{j}/value"
+                scale = cohort_score_scale(score, POSE_METRIC, scales(POSE_METRIC, pointer) or scale, schema)
+                break
+    return pointer, Reading(value if type(value) in (int, float) and math.isfinite(float(value)) else None, scale)
 
 
 def _both_sides(clause, metric, reading, rule):
@@ -582,9 +600,18 @@ def _cohort_rows(document, rules, scales, unassessed):
     """{pointer: rows}: each reading of a cohort document that a frozen rule names, beside that rule."""
     from .scientific_readings import Reading
     rows = {}
+
+    def record(pointer, clause, metric, reading):
+        rows.setdefault(pointer, []).append(dict(_both_sides(clause, metric, reading, rules[clause]),
+                                                 status=_assess(reading, rules[clause])))
+
     for index, candidate in enumerate(document["candidates"]):
         if not isinstance(candidate, dict):
             continue
+        if "pose_preservation" in rules:
+            pointer, reading = pose_reading(candidate, index, scales, document.get("schema"))
+            if reading.value is not None and pointer not in unassessed:
+                record(pointer, "pose_preservation", POSE_METRIC, reading)
         raw = candidate.get("raw_measurements") if isinstance(candidate.get("raw_measurements"), dict) else {}
         stated = [(score, f"/candidates/{index}/scores/{j}/value")
                   for j, score in enumerate(candidate.get("scores") or ()) if isinstance(score, dict)]
@@ -597,9 +624,8 @@ def _cohort_rows(document, rules, scales, unassessed):
                 continue
             for clause, rule in rules.items():
                 if metric in rule["metrics"]:
-                    reading = Reading(value, score_scale(score, metric, pointer, scales, document.get("schema"), clause))
-                    rows.setdefault(pointer, []).append(dict(_both_sides(clause, metric, reading, rule),
-                                                             status=_assess(reading, rule)))
+                    record(pointer, clause, metric, Reading(value, score_scale(
+                        score, metric, pointer, scales, document.get("schema"), clause)))
     return rows
 
 

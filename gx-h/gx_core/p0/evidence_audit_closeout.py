@@ -33,10 +33,10 @@ from ..artifacts import ArtifactService
 from ..domain import clock, ids
 from ..errors import GxError
 from ..persistence import store
-from .scientific_readings import Criterion, Reading, Scale, assess, cohort_score_scale, document_scales
+from .scientific_readings import Criterion, Reading, Scale, assess, document_scales
 from .scientific_readings import frozen_criteria as _parse_criteria_doc
-from .v62_outputs import (SITE_METRICS as _SITE_METRICS, _is_coordinate_item, frozen_rules, reading_assessment,
-                          recorded_readings, score_scale)
+from .v62_outputs import (POSE_METRIC as _POSE_METRIC, SITE_METRICS as _SITE_METRICS, _is_coordinate_item,
+                          frozen_rules, pose_reading, reading_assessment, recorded_readings, score_scale)
 from . import (consumption_gate, evaluation_roles, handoff_adapters, manifest, molecule_adjudication, scientific_units,
                upgrade_flags)
 
@@ -576,23 +576,6 @@ def _published_model_structure(conn, assets, job_id, structure, sha, through_eve
         return row[0] if parsed.chains else None
     except Exception:
         return None
-
-
-_POSE_METRIC = "complex_binder_pose_rmsd_angstrom"
-
-
-def _assess_score(metric, reading, rule):
-    """Carry the observation and the independent frozen cutoff into both projections."""
-    threshold = rule.get("threshold")
-    threshold_unit = rule.get("unit")
-    if threshold is None:
-        status = "OBSERVED_NO_THRESHOLD" if reading.value is not None else "UNASSESSED"
-    elif threshold_unit is None:
-        status = "UNASSESSED"
-    else:
-        status = assess(reading, Criterion.frozen(rule))
-    return dict(metric_id=metric, value=reading.value, unit=reading.scale.written, operator=rule.get("operator"),
-                threshold=threshold, threshold_unit=threshold_unit, status=status)
 
 
 def _assess_row(obs, value, operator, threshold):
@@ -1601,27 +1584,17 @@ def build_evidence_table(
                     obs_list.append(m_rec)
                     eval_metrics.append({"metric_id": "coordinate_verification_contradiction", "status": "CONTRADICTED", "reasons": reasons})
 
-                pose_rmsd = raw_m.get(_POSE_METRIC)
-                pose_scale = Scale.stated("angstrom", "length")  # The raw measurement field has a schema-defined unit.
-                pose_pointer = f"/candidates/{row_index}/raw_measurements/{_POSE_METRIC}"
-                if pose_rmsd is None:
-                    for i, score in enumerate(cand.get("scores") or ()):
-                        if isinstance(score, dict) and score.get("metric") == _POSE_METRIC:
-                            pose_rmsd = score.get("value")
-                            pose_pointer = f"/candidates/{row_index}/scores/{i}/value"
-                            pose_scale = cohort_score_scale(
-                                score, _POSE_METRIC, declared_scale(_POSE_METRIC, pose_pointer) or pose_scale, doc.get("schema"))
-                            break
-                pose_value = (pose_rmsd if type(pose_rmsd) in (int, float)
-                              and math.isfinite(float(pose_rmsd)) else None)
+                pose_pointer, pose = pose_reading(cand, row_index, declared_scale, doc.get("schema"))
                 # Only a candidate evaluation on an applied pose comparison can lack that measurement.
                 # A generator or a structure inventory need not have measured a pose at all.
-                missing_pose = (pose_value is None and eval_criteria.get("pose_required") is False
+                missing_pose = (pose.value is None and eval_criteria.get("pose_required") is False
                                 and eval_role == "candidate_eval" and eval_stage == "stage2")
-                if pose_value is not None or missing_pose:
-                    thr_pose = None if crit_unresolved or eval_role in ("reference_creation", "UNKNOWN") else eval_criteria.get("pose_rmsd_max_angstrom")
-                    metric = _assess_score(_POSE_METRIC, Reading(pose_value, pose_scale),
-                                           dict(threshold=thr_pose, unit="angstrom", operator="<=" if thr_pose is not None else None))
+                if pose.value is not None or missing_pose:
+                    # A reference pose, and a row whose role or criteria are unknown, is observed against no cutoff.
+                    pose_rule = (None if crit_unresolved or eval_role in ("reference_creation", "UNKNOWN")
+                                 else job_rules[job_id, crit_sha]["readings"].get("pose_preservation"))
+                    metric = reading_assessment(recorded, pose_pointer, "pose_preservation", _POSE_METRIC, pose,
+                                                pose_rule or dict(threshold=None, unit="angstrom", operator=None))
                     if crit_unresolved:
                         metric.update(status="UNASSESSED", note=f"CRITERIA_UNRESOLVED: criteria_sha256={crit_sha}")
                     if eval_criteria.get("pose_required") is False:
@@ -1710,7 +1683,8 @@ def build_evidence_table(
                 # Some publishers expose a raw field, others project it into the scores table.
                 # The host's own count of contacts, where it has one, stands in place of a reported hit count.
                 score_rules = {name: rule for name, rule in job_rules[job_id, crit_sha]["readings"].items()
-                               if name != "site_contact" or (hs_audit is None and not crit_unresolved)}
+                               if name != "pose_preservation"
+                               and (name != "site_contact" or (hs_audit is None and not crit_unresolved))}
                 mode = cohort_score_mode(model_identity, verdicts.get("applicable_scope") or eval_criteria.get("applicable_scope"))
                 score_ids = {(sc.get("metric"), cohort_score_mode(sc.get("scope"), mode)) for sc, _ in scores}
                 raw_endpoints = {mid for rule in score_rules.values() for mid in rule["metrics"]}

@@ -2,8 +2,10 @@
 
 A row that no record answers for is decided where it is read, by the same function.
 """
+import contextlib
 import hashlib
 import json
+import sys
 import unittest
 from unittest.mock import patch
 
@@ -225,6 +227,42 @@ class RecordedOrDecided(unittest.TestCase):
                           "roles": roles_of_job})
         for nothing in ({}, None):
             self.assertIsNone(v62_outputs.assess_output_readings({}, [], roles=nothing))
+
+
+class UnrecordedAtSettlement(unittest.TestCase):
+    """What a job's outputs read as is recorded where it can be. A job never fails because it cannot be."""
+
+    def test_job_whose_outputs_cannot_be_decided_or_assessed_settles_and_seals_no_record(self):
+        fixture = roles.RoleEvidenceExport()
+        self.addCleanup(fixture.doCleanups)
+        study, _ = fixture.study()
+        db, run, assets = study.conn, study.run_id, ArtifactService(study.conn)
+        criteria = {"role": "evaluation_criteria", "artifact_ref": fixture.criteria,
+                    "sha256": assets.describe(fixture.criteria)["sha256"]}
+
+        def cohort(name):
+            return json.dumps(fixture.cohort([fixture.row(name, "review-" + name)]))
+
+        # One field of the row nests deeper than the interpreter reads, so its role cannot be decided.
+        depth = sys.getrecursionlimit() + 100
+        deep = cohort("Deep").replace('"chemistry": "linear"', '"chemistry": ' + "[" * depth + "]" * depth)
+        self.assertRaises(RecursionError, json.loads, deep)
+        cases = {"job-deep": (deep, contextlib.nullcontext()),
+                 # The readings of a job whose rules are frozen are read by the step beside it.
+                 "job-unassessed": (cohort("Plain"), patch.object(
+                     v62_outputs, "assess_output_readings", side_effect=RuntimeError("cannot be assessed")))}
+        for job, (document, failure) in cases.items():
+            with self.subTest(job), failure:
+                result = _run_real_job_settle(
+                    db, assets, run_id=run, job_id=job, capability_id="unrecorded-" + job, capability_version="1",
+                    admission_inputs=[criteria],
+                    outputs_contract=[{"kind": "gx_candidate_cohort", "name": "evaluation.json", "required": True}],
+                    staged_files={"evaluation.json": document.encode()})
+                self.assertEqual(result["status"], "SUCCEEDED", dict(result))
+                completion = manifest.read_manifest(db, job)["completion"]
+                self.assertEqual([output["output_name"] for output in completion["outputs"]], ["evaluation.json"])
+                # Nothing is sealed for its rows: they are decided where they are read.
+                self.assertNotIn("reading_assessments", completion)
 
 
 if __name__ == "__main__":

@@ -144,9 +144,10 @@ def closure_rule(intent, criteria):
 
 def apply_project_bond(closure, rule, window_angstrom):
     """Conjoin evidence about the resolved closing bond with its frozen physical window."""
-    from gx_core.p0.scientific_units import assess_reading
+    from gx_core.p0.scientific_readings import Criterion, Reading, Scale, assess
     values = closure.get("bond_length_candidates_angstrom", [closure.get("bond_length_angstrom")])
-    states = {assess_reading(value, rule, unit="angstrom", quantity_kind="length") for value in values}
+    measured, frozen = Scale.stated("angstrom", "length"), Criterion.frozen(rule)
+    states = {assess(Reading(value, measured), frozen) for value in values}
     distance_status = states.pop() if len(states) == 1 else "UNASSESSED"
     refutations = [reason for reason, observed in (
         ("residual_oxt_present", closure.get("residual_oxt_present")),

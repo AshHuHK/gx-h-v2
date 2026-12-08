@@ -33,8 +33,9 @@ from ..artifacts import ArtifactService
 from ..domain import clock, ids
 from ..errors import GxError
 from ..persistence import store
+from .scientific_readings import Criterion, Reading, Scale, assess, cohort_score_scale, document_scales
 from .v62_outputs import _is_coordinate_item, frozen_confidence_gates
-from . import evaluation_roles, handoff_adapters, manifest, molecule_adjudication, scientific_units, upgrade_flags
+from . import evaluation_roles, handoff_adapters, manifest, molecule_adjudication, scientific_units, upcasters, upgrade_flags
 
 try:
     import gx_struct_math as _sm
@@ -657,7 +658,7 @@ _SITE_METRICS = ("effective_hotspot_hits", "hotspot_contacts_count", "hotspot_hi
 _POSE_METRIC = "complex_binder_pose_rmsd_angstrom"
 
 
-def _required_readings(criteria, gates=None):
+def _required_readings(criteria, gates):
     """Only an explicitly binding, numerically comparable rule requires a measurement."""
     dims = criteria.get("raw_dimensions") or {}
     rules = {}
@@ -679,7 +680,7 @@ def _required_readings(criteria, gates=None):
         rules["site_coverage"] = dict(metrics=("hotspot_coverage", "hotspot_coverage_fraction"),
                                       operator=">=", threshold=coverage, unit="1")
     mode = str(criteria.get("applicable_scope") or "").partition("_")[0]
-    for i, gate in enumerate(frozen_confidence_gates(criteria) if gates is None else gates):
+    for i, gate in enumerate(gates):
         if (isinstance(gate, Mapping) and gate.get("required") and gate.get("scope") in ("all", mode)
                 and gate.get("operator") in _OPERATORS and isinstance(gate.get("metric"), str)
                 and type(gate.get("threshold")) in (int, float)):
@@ -692,18 +693,25 @@ def _required_readings(criteria, gates=None):
     return rules
 
 
-def _assess_score(metric, value, unit, rule, *, quantity_kind=None):
+def _assess_score(metric, reading, rule):
     """Carry the observation and the independent frozen cutoff into both projections."""
     threshold = rule.get("threshold")
     threshold_unit = rule.get("unit")
     if threshold is None:
-        status = "OBSERVED_NO_THRESHOLD" if value is not None else "UNASSESSED"
+        status = "OBSERVED_NO_THRESHOLD" if reading.value is not None else "UNASSESSED"
     elif threshold_unit is None:
         status = "UNASSESSED"
     else:
-        status = scientific_units.assess_reading(value, rule, unit=unit, quantity_kind=quantity_kind)
-    return dict(metric_id=metric, value=value, unit=unit, operator=rule.get("operator"),
+        status = assess(reading, Criterion.frozen(rule))
+    return dict(metric_id=metric, value=reading.value, unit=reading.scale.written, operator=rule.get("operator"),
                 threshold=threshold, threshold_unit=threshold_unit, status=status)
+
+
+def _assess_row(obs, value, operator, threshold):
+    """A row without threshold_unit states its threshold on the observation's own scale."""
+    stated = Scale.stated(obs.get("threshold_unit"))
+    return assess(Reading(float(value), Scale.stated(obs.get("unit")) if stated.unit is not None else Scale()),
+                  Criterion(_OPERATORS.get(str(operator), str(operator)), float(threshold), stated))
 
 
 def _audit_job_structure_hotspots(
@@ -1058,6 +1066,8 @@ def build_evidence_table(
     explicit_observations: list[dict[str, Any]] | None = None,
     frozen_criteria_override: dict[str, Any] | None = None,
     evidence_query=None,
+    gate_reading: int | None = None,
+    scale_reading: int | None = None,
 ) -> dict[str, Any]:
     """Deterministically build the event-bounded two-layer evidence ledger outside SQLite write tx.
 
@@ -1073,6 +1083,11 @@ def build_evidence_table(
 
     Respects `through_event` strictly so two-timepoint replay exports produce identical digests at T
     and incrementally add new evidence under new `criteria_sha256` at T2.
+
+    What a job recorded is read as recorded. Where no record answers, the table keeps the reading it has always
+    had: gate units of `upcasters.UNRECORDED_GATE_READING` and the unit a method declared at exactly the pointer
+    read. `gate_reading` and `scale_reading` build the same table with those unrecorded answers read under a
+    named version instead (`upcasters.DEFAULT_UNITS`, `unit_vocabulary.VERSIONS`), for comparison beside it.
     """
     from .v62_sources import permits_evidence_io
     if not permits_evidence_io(conn):
@@ -1383,13 +1398,11 @@ def build_evidence_table(
                     note_txt = None
                     valid_rmsd = (isinstance(rmsd_val, (int, float)) and math.isfinite(float(rmsd_val))
                                   and (not direct_required or not isinstance(rmsd_val, bool) and rmsd_val >= 0))
-                    measured_unmet = bool(
-                        valid_rmsd
-                        and thr_val is not None
-                        and not crit_unresolved
-                        and scientific_units.assess_reading(
-                            float(rmsd_val), {"operator": "<=", "threshold": float(thr_val)}) != "MET"
-                    )
+                    # Both fields are named in angstrom by the consensus report and by the criteria.
+                    measured = (assess(Reading(float(rmsd_val), Scale.stated("angstrom", "length")),
+                                       Criterion("<=", float(thr_val), Scale.stated("angstrom")))
+                                if valid_rmsd and thr_val is not None else None)
+                    measured_unmet = measured is not None and not crit_unresolved and measured != "MET"
                     if disp == "CONTRADICTED" or raw_stat == "CONTRADICTED":
                         ec3_status = "CONTRADICTED"
                         status_override = "CONTRADICTED"
@@ -1406,8 +1419,7 @@ def build_evidence_table(
                         status_override = "UNASSESSED"
                     elif valid_rmsd:
                         if thr_val is not None:
-                            ec3_status = "MET" if scientific_units.assess_reading(
-                                float(rmsd_val), {"operator": "<=", "threshold": float(thr_val)}) == "MET" else "UNMET"
+                            ec3_status = "MET" if measured == "MET" else "UNMET"
                         elif disp in ("UNASSESSED", "INSUFFICIENT_EVIDENCE"):
                             ec3_status = "UNASSESSED"
                             status_override = "UNASSESSED"
@@ -1529,18 +1541,11 @@ def build_evidence_table(
             doc_chain = doc.get("lineage_chain") if isinstance(doc.get("lineage_chain"), list) else None
 
             admission = _read_admission(conn, job_id)
-            score_units = {}
-            if any(port.get("metric_specs") for port in admission.get("output_declarations", ())):
-                sealed = manifest.read_manifest(conn, job_id)
-                ports = {port["name"]: port for port in admission["output_declarations"]}
-                output = next((o for o in (sealed["completion"] or {}).get("outputs", ())
-                               if o["artifact_ref"] == aref and o["sha256"] == sha), {})
-                specs = ports.get(output.get("declaration_name"), {}).get("metric_specs", {})
-                score_units = {(metric, spec["pointer"]): spec.get("source_unit", spec["unit"])
-                               for metric, spec in specs.items() if "pointer" in spec}
+            published = sealed_job(job_id).get("completion", {}).get("outputs", ())
+            declared_scale = document_scales(admission, next(
+                (o for o in published if o["artifact_ref"] == aref and o["sha256"] == sha), {}), scale_reading)
             admission_pins = evaluation_roles.subject_inputs(conn, admission)
-            coordinate_outputs = {item["sha256"] for item in sealed_job(job_id).get("completion", {}).get("outputs", ())
-                                  if _is_coordinate_item(item)}
+            coordinate_outputs = {item["sha256"] for item in published if _is_coordinate_item(item)}
             job_rule = admission_pins.get("evaluation_criteria") or {}
             job_target = admission_pins.get("target_spec") or {}
             contract = admission.get("science_contract") or {}
@@ -1589,7 +1594,8 @@ def build_evidence_table(
                 if (job_id, crit_sha) not in job_rules:
                     gates = contract.get("confidence_gates") if contract.get("criteria_sha256") == crit_sha else None
                     if gates is None:
-                        gates = frozen_confidence_gates(eval_criteria)
+                        gates = frozen_confidence_gates(eval_criteria, gate_reading or contract.get(
+                            "confidence_gate_reading", upcasters.UNRECORDED_GATE_READING))
                     job_rules[job_id, crit_sha] = _required_readings(eval_criteria, gates)
                 required_metrics = job_rules[job_id, crit_sha]
                 ts_sha = lineage.get("target_spec_sha256") or eval_criteria.get("target_spec_sha256") or doc.get("target_spec_sha256")
@@ -1710,14 +1716,15 @@ def build_evidence_table(
                     eval_metrics.append({"metric_id": "coordinate_verification_contradiction", "status": "CONTRADICTED", "reasons": reasons})
 
                 pose_rmsd = raw_m.get(_POSE_METRIC)
-                pose_unit = "angstrom"  # The raw measurement field has a schema-defined unit.
+                pose_scale = Scale.stated("angstrom", "length")  # The raw measurement field has a schema-defined unit.
                 pose_pointer = f"/candidates/{row_index}/raw_measurements/{_POSE_METRIC}"
                 if pose_rmsd is None:
                     for i, score in enumerate(cand.get("scores") or ()):
                         if isinstance(score, dict) and score.get("metric") == _POSE_METRIC:
                             pose_rmsd = score.get("value")
                             pose_pointer = f"/candidates/{row_index}/scores/{i}/value"
-                            pose_unit = score.get("unit") or score_units.get((_POSE_METRIC, pose_pointer), "angstrom")
+                            pose_scale = (Scale.stated(score["unit"], score.get("quantity_kind")) if score.get("unit")
+                                          else declared_scale(_POSE_METRIC, pose_pointer) or pose_scale)
                             break
                 pose_value = (pose_rmsd if type(pose_rmsd) in (int, float)
                               and math.isfinite(float(pose_rmsd)) else None)
@@ -1727,7 +1734,7 @@ def build_evidence_table(
                                 and eval_role == "candidate_eval" and eval_stage == "stage2")
                 if pose_value is not None or missing_pose:
                     thr_pose = None if crit_unresolved or eval_role in ("reference_creation", "UNKNOWN") else eval_criteria.get("pose_rmsd_max_angstrom")
-                    metric = _assess_score(_POSE_METRIC, pose_value, pose_unit,
+                    metric = _assess_score(_POSE_METRIC, Reading(pose_value, pose_scale),
                                            dict(threshold=thr_pose, unit="angstrom", operator="<=" if thr_pose is not None else None))
                     if crit_unresolved:
                         metric.update(status="UNASSESSED", note=f"CRITERIA_UNRESOLVED: criteria_sha256={crit_sha}")
@@ -1779,7 +1786,7 @@ def build_evidence_table(
                         "job_id": job_id,
                         "metric_id": "effective_hotspot_hits",
                         "value": float(site_value) if site_value is not None else None,
-                        "unit": "1",
+                        "unit": "1", "quantity_kind": "count",
                         "operator": ">=" if min_hs_thr is not None else None,
                         "threshold": float(min_hs_thr) if min_hs_thr is not None else None,
                         "status_override": hs_status,
@@ -1837,6 +1844,7 @@ def build_evidence_table(
                     if not gap and (type(val) not in (int, float) or not math.isfinite(float(val))):
                         continue
                     dim = "interface_developability_ec4" if cap_id == "eval-macrocycle-interface-developability" else "auxiliary_score"
+                    scale = cohort_score_scale(sc, mid, declared_scale(mid, pointer), doc.get("schema"))
                     observation = {
                         "candidate": seq,
                         "canonical_entity_key": canon_key,
@@ -1848,8 +1856,7 @@ def build_evidence_table(
                         "value": None if gap else val,
                         "source_pointer": pointer, "score_scope": score_mode,
                         **({"status_override": "UNASSESSED", "note": gap} if gap else {}),
-                        "unit": (sc.get("unit") or score_units.get((mid, pointer))
-                                 or scientific_units.confidence_unit(doc.get("schema"), mid)),
+                        "unit": scale.written,
                         "operator": None,
                         "threshold": None,
                         "reference_pose_ref": ref_pose,
@@ -1865,10 +1872,10 @@ def build_evidence_table(
                     if not bounds:
                         obs_list.append(observation)
                     for name, rule in bounds.items():
-                        unit = observation["unit"]
-                        if unit is None and name in ("site_contact", "site_coverage"):
-                            unit = "1"  # These site endpoints report counts and fractions.
-                        measurement = _assess_score(mid, observation["value"], unit, rule, quantity_kind=sc.get("quantity_kind"))
+                        read = scale
+                        if scale.written is None and name in ("site_contact", "site_coverage"):
+                            read = Scale.stated("1", scale.kind)  # These site endpoints report counts and fractions.
+                        measurement = _assess_score(mid, Reading(observation["value"], read), rule)
                         measurement.update(score_scope=score_mode, frozen_clause=name,
                                            affects_promotion=eval_role == "candidate_eval" and name in required_metrics)
                         dimension = "site_contact_clash_filtered" if name in ("site_contact", "site_coverage") else "confidence_gate"
@@ -2038,11 +2045,7 @@ def build_evidence_table(
             elif val is None:
                 st = "UNASSESSED"
             elif thr is not None and op:
-                # A row without threshold_unit states its threshold on the observation's own scale.
-                scale = obs.get("threshold_unit")
-                st = scientific_units.assess_reading(
-                    float(val), {"operator": _OPERATORS.get(str(op), str(op)), "threshold": float(thr), "unit": scale},
-                    unit=obs.get("unit") if scale is not None else None)
+                st = _assess_row(obs, val, op, thr)
             else:
                 st = "OBSERVED_NO_THRESHOLD"
             evaluation_records.append({
@@ -2162,10 +2165,7 @@ def build_evidence_table(
             status = "UNASSESSED"
             raw_display = "UNASSESSED"
         elif thr is not None and op:
-            scale = obs.get("threshold_unit")
-            status = scientific_units.assess_reading(
-                float(val), {"operator": _OPERATORS.get(str(op), str(op)), "threshold": float(thr), "unit": scale},
-                unit=obs.get("unit") if scale is not None else None)
+            status = _assess_row(obs, val, op, thr)
             raw_display = f"{val:g} {obs.get('unit', '')}".strip()
         else:
             # Value computed but NO frozen pass cutoff declared -> NEVER fabricate MET!
@@ -2551,7 +2551,8 @@ def build_evidence_table(
                     if st in state_counts and (len(group) == 1 or key not in seen_states):
                         state_counts[st] += 1
                     seen_states.add(key)
-        required_readings = _required_readings(group_criteria)
+        required_readings = _required_readings(group_criteria, frozen_confidence_gates(
+            group_criteria, gate_reading or upcasters.UNRECORDED_GATE_READING))
         local_rules = {name: rule for name, rule in required_readings.items() if name != "inter_model_consensus"}
         scoped = group_criteria.get("divergence_adjudication_policy") == molecule_adjudication.SCOPED
         scope_records, certified_scopes = {}, {}
@@ -2862,6 +2863,11 @@ def build_evidence_table(
             "overall_gate_status": overall_gate,
         },
     }
+    # A table that reads what no record answers under a requested version says so; the plain table is unchanged.
+    if gate_reading is not None:
+        canonical_body["confidence_gate_reading"] = gate_reading
+    if scale_reading is not None:
+        canonical_body["metric_scale_reading"] = scale_reading
     if explicit_observations is None:
         evidence_query.index_scientific_rows(rows)
     digest = ids.sha256_of_obj(canonical_body)

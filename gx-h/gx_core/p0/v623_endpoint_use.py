@@ -4,6 +4,7 @@ import re
 
 from ..artifacts.service import ArtifactService
 from ..errors import SchemaInvalid, ScopeDenied
+from .scientific_readings import Criterion, Reading, Scale, assess
 from .v62_evidence import _path, _record_at
 
 
@@ -545,15 +546,15 @@ def _cited_input_endpoint(conn, run_id, detail, row, job_record, source_type, as
     if len(candidates) != 1:
         return None
     pin, endpoint, original = next(iter(candidates.values()))
-    rule = {"operator": "==", "threshold": original.get("raw_value", original["value"]), "unit": original.get("unit")}
-    value = detail.get("raw_value", detail["value"])
+    source = Reading(original.get("raw_value", original["value"]), Scale.stated(original.get("unit")))
+    reported = Reading(detail.get("raw_value", detail["value"]), Scale.stated(detail.get("unit")))
     # A literal transcription can be checked without assigning the worker's unit
     # to an original that did not declare a scale.
-    if original.get("unit") is None:
-        magnitude = scientific_units.numeric_value(value)
-        equal = magnitude is not None and magnitude == scientific_units.numeric_value(rule["threshold"])
+    if source.scale.unit is None:
+        magnitude = scientific_units.numeric_value(reported.value)
+        equal = magnitude is not None and magnitude == scientific_units.numeric_value(source.value)
     else:
-        equal = scientific_units.assess_reading(value, rule, unit=detail.get("unit")) == "MET"
+        equal = assess(reported, Criterion("==", source.value, source.scale)) == "MET"
     if not equal:
         return None
     return {"artifact_ref": pin["artifact_ref"], "sha256": pin["sha256"], "metric_ref": original["metric_ref"],

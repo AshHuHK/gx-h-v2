@@ -73,19 +73,6 @@ def unit_spec(symbol, kind=None):
         return None
 
 
-# Fixed scales shared by the criteria vocabulary and legacy candidate-cohort
-# scores. Other metrics (including pLDDT) have no such default.
-_CONFIDENCE_UNITS = {"iptm": "1", "ptm": "1", "pae": "angstrom", "ipae": "angstrom",
-                     "mean_ipae_angstrom": "angstrom"}
-
-
-def confidence_unit(schema, metric):
-    if schema in {"gx.evaluation_criteria/1", "gx.evaluation_criteria/2", "gx.evaluation_criteria/3",
-                  "gx.candidate_cohort/1", "gx.candidate_cohort/2", "gx.candidate_cohort/3", "gx.candidate_cohort/4"}:
-        return _CONFIDENCE_UNITS.get(metric.casefold())
-    return None
-
-
 def intrinsic_kind(unit):
     """An explicit unit can establish acidity or temperature kind, but dimensions alone cannot."""
     spec = unit_spec(unit)

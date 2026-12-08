@@ -115,6 +115,29 @@ def _package_files(args):
         return package_for_operator(conn, args.proposal)
 
 
+def _declared_units(loaded):
+    """How the unit each method declares for a metric will be read. Listed for review; it never fails a plugin."""
+    from ..p0.scientific_readings import Scale
+    from ..p0.scientific_units import intrinsic_kind, unit_spec
+    read = {}
+    for ref in loaded.contributions.capabilities:
+        if "@" in ref and "/" not in ref:
+            continue
+        for output in json.loads(loaded.read_file(ref))["manifest"]["outputs"]:
+            for metric, spec in output.get("metric_specs", {}).items():
+                for text in {spec["unit"], spec.get("source_unit", spec["unit"])}:
+                    read.setdefault(Scale.declared(text, plugin=(loaded.pin.id, loaded.pin.version), metric=metric,
+                                                   kind=spec.get("quantity_kind")), set()).add(metric)
+    listed = []
+    for scale, metrics in sorted(read.items(), key=lambda item: repr(item[0])):
+        known, kind = unit_spec(scale.unit, scale.kind), scale.kind or intrinsic_kind(scale.unit)
+        # The category is what a comparison checks before it converts: the dimensions, or a named class such as angle.
+        listed.append({"declared": scale.written, "read_as": scale.unit if known else None,
+                       **({"category": known[1]} if known else {}), **({"quantity_kind": kind} if kind else {}),
+                       "metrics": sorted(metrics)})
+    return listed
+
+
 def run(args):
     from ..p0.operator import authorize_project, local_context
     authorize_project(local_context(None), None)
@@ -146,9 +169,11 @@ def run(args):
             loaded = registry.get(*identity)
             pin = loaded.pin
             contributions = loaded.contributions
+            units = _declared_units(loaded)
             plugins.append({
                 "id": pin.id, "version": pin.version, "sha256": pin.digest,
                 "namespace": loaded.namespace,
+                **({"metric_units": units} if units else {}),
                 "contributions": {
                     **({"knowledge_skills": [loaded.knowledge_skill["reference"]]} if loaded.knowledge_skill else {}),
                     "workflows": sorted("@".join(ref) for ref in contributions.workflows),

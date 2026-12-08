@@ -10,7 +10,7 @@ from ..capabilities import manifest as capabilities
 from ..domain import ids
 from ..errors import GxError, SchemaInvalid, ScopeDenied
 from ..persistence import store
-from . import manifest
+from . import manifest, upcasters
 
 
 OUTPUT_NATURES = frozenset(contracts.label_values("output_nature"))
@@ -455,24 +455,16 @@ def endpoint_dependencies(output, inputs, claims):
                                     for metric in sorted(missing)}, inputs)
 
 
-def frozen_confidence_gates(criteria):
+def frozen_confidence_gates(criteria, reading):
     """Freeze a cutoff in the criteria's scale before any method reports its reading."""
-    from .scientific_units import confidence_unit
-
-    schema = criteria.get("schema")
-    gates = []
-    for gate in criteria.get("confidence_gates") or ():
-        if isinstance(gate, dict) and isinstance(gate.get("metric"), str):
-            unit = gate.get("unit") if schema == "gx.evaluation_criteria/3" else None
-            gate = dict(gate, unit=unit or confidence_unit(schema, gate["metric"]))
-        gates.append(gate)
-    return gates
+    return upcasters.confidence_gates(criteria, reading)
 
 
 def freeze_claim_bindings(conn, contract, bound, declarations, *, chemistry, criteria=None):
     """Freeze the endpoint's owner before dispatch, including the output slots of a generator."""
     if criteria and criteria.get("confidence_gates"):
-        contract["confidence_gates"] = frozen_confidence_gates(criteria)
+        contract["confidence_gates"] = frozen_confidence_gates(criteria, upcasters.GATE_READING)
+        contract["confidence_gate_reading"] = upcasters.GATE_READING
     rules = contract.get("required_claims") or {}
     if not rules:
         return
@@ -564,9 +556,11 @@ def assess_required_claims(admission, outputs, *, worker_state=None, scientific_
              if isinstance(rule, dict)}
     if not rules:
         return []
+    from dataclasses import replace
     from decimal import Decimal
     from ..artifacts.tabular import parsed_content_type
     from . import scientific_units, v621_metrics
+    from .scientific_readings import Criterion, Reading, Scale, assess
     from .v62_evidence import _fact
 
     declarations = {d["name"]: d for d in admission.get("output_declarations", ())}
@@ -626,11 +620,11 @@ def assess_required_claims(admission, outputs, *, worker_state=None, scientific_
             if not decl or output.get("runner_sha256", output["sha256"]) != output["sha256"]:
                 continue
             specifications = decl.get("metric_specs") or {}
-            spec = specifications.get(metric, {})
+            declared, spec = metric, specifications.get(metric, {})
             selector = rule.get("pointer")
             if selector is not None and not spec:
-                candidates = [d for d in specifications.values() if selector in (d.get("pointer"), d.get("result_pointer"))]
-                spec = candidates[0] if len(candidates) == 1 else {}
+                candidates = [(n, d) for n, d in specifications.items() if selector in (d.get("pointer"), d.get("result_pointer"))]
+                declared, spec = candidates[0] if len(candidates) == 1 else (metric, {})
             registered = bool(spec) and (selector is None or selector in (spec.get("pointer"), spec.get("result_pointer")))
             reader = spec.get("reader", "json/1")
             pointer = rule.get("pointer", spec.get("pointer", "/" + str(metric).replace("~", "~0").replace("/", "~1")))
@@ -667,19 +661,24 @@ def assess_required_claims(admission, outputs, *, worker_state=None, scientific_
                 observed_value = v621_metrics.comparison_value(endpoint) if registered else value
                 if isinstance(value, Decimal):
                     value = scientific_units.worker_scalar(value)
-                unit = endpoint.get("unit", rule.get("source_unit"))
-                kind = endpoint.get("quantity_kind") or scientific_units.intrinsic_kind(unit)
+                # A registered endpoint is read on the scale its output recorded when it was published.
+                # Any other reading, and an output published before that record, states its own unit.
+                scales = (output.get("metric_scales") or {}).get("metrics", {})
+                scale = (Scale.recorded(scales[declared]) if registered and declared in scales else
+                         Scale.stated(endpoint.get("unit", rule.get("source_unit")), endpoint.get("quantity_kind")))
+                unit = scale.written
+                kind = scale.kind or scientific_units.intrinsic_kind(scale.unit)
                 display = endpoint["display"] if registered else (
                     f"{value} {unit}" if value is not None and unit else None)
                 matches.append(dict(value=value, unit=unit, quantity_kind=kind, output_name=actual_name,
                     scope=bound_scope, raw_display=display, comparison_value=(str(observed_value) if registered else value),
-                    comparison_unit=unit,
+                    comparison_unit=scale.unit,
                     **({"reported_raw_value": json.loads(json.dumps(endpoint["raw_value"], default=scientific_units.worker_scalar)),
                         "reported_raw_pointer": pointer + "/raw_value"}
                        if not registered and "raw_value" in endpoint else {}),
                     **({"operation": endpoint["op"], "source_selectors": endpoint["selectors"]} if registered else {}),
                     source_artifact_ref=output.get("artifact_ref"), source_pointer=pointer, source_sha256=output["sha256"],
-                    status=scientific_units.assess_reading(observed_value, rule, unit=unit, quantity_kind=kind),
+                    status=assess(Reading(observed_value, replace(scale, kind=kind)), Criterion.frozen(rule)),
                     **({"missing_reasons": ["QUANTITY_KIND_UNKNOWN"]} if rule.get("quantity_kind") and not kind else {})))
             except (GxError, KeyError, IndexError, TypeError, ValueError, ArithmeticError, OSError):
                 continue
@@ -787,9 +786,13 @@ def bind_claim_dependencies(declarations, inputs, *, resolve_endpoints=None):
 def bind_published(admission, outputs):
     """Bind finalized Job outputs to their admitted declarations before sealing completion."""
     if admission and "output_declarations" in admission:
+        from . import scientific_readings
+        plugin = scientific_readings.provider(admission)
         for item in outputs:
             item.update(_binding(admission, item))
             port = next(d for d in admission["output_declarations"] if d["name"] == item["declaration_name"])
+            if port.get("metric_specs"):
+                item["metric_scales"] = scientific_readings.published_scales(port, plugin)
             declared = (admission.get("science_contract", {}).get("claim_dependencies") or {}).get(port["name"], {})
             if declared:
                 item["claim_dependencies"] = bind_claim_dependencies(declared, admission["inputs"])

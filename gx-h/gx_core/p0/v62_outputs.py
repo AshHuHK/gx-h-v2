@@ -143,8 +143,8 @@ def _is_coordinate_item(item):
     return media in COORDINATE_MEDIA or item.get("kind") in COORDINATE_KINDS
 
 
-def _settled_coordinate_selection(assets, completion, output):
-    """Recover the same selected model and chain instances that were measured at settlement."""
+def _settled_coordinate_row(assets, completion, output):
+    """The sealed measurement row of this output: {} where its job measured none, None where it cannot be read."""
     receipt = completion.get("sci_verification_receipt") or {}
     if not receipt.get("artifact_ref") or not output:
         return {}
@@ -152,9 +152,15 @@ def _settled_coordinate_selection(assets, completion, output):
         doc = json.loads(assets.read_bytes(receipt["artifact_ref"], expected_sha256=receipt["sha256"]))
     except (GxError, OSError, ValueError):
         return None
-    from .sci_verification import evaluated_coordinate_row, evaluated_selection
-    row = evaluated_coordinate_row(doc, output["sha256"], output["output_name"])
-    return evaluated_selection(row) if row else {}
+    from .sci_verification import evaluated_coordinate_row
+    return evaluated_coordinate_row(doc, output["sha256"], output["output_name"])
+
+
+def _settled_coordinate_selection(assets, completion, output):
+    """Recover the same selected model and chain instances that were measured at settlement."""
+    from .sci_verification import evaluated_selection
+    row = _settled_coordinate_row(assets, completion, output)
+    return evaluated_selection(row) if row else row
 
 
 def _coordinate_handoff(conn, assets, item, producer=None):
@@ -170,7 +176,11 @@ def _coordinate_handoff(conn, assets, item, producer=None):
         from .python_transform import transform_record
         transform = transform_record(conn, item["run_id"], item["artifact_ref"]) or {}
         pins = [dict(artifact_ref=ref, sha256=sha) for ref, sha in transform.get("parent_sha256s", {}).items()]
+    return completion, output, _coordinate_inputs(assets, pins)
 
+
+def _coordinate_inputs(assets, pins):
+    """The coordinate and cohort artifacts these pins name, each once and as pinned, as (pin, artifact record)."""
     inputs = {}
     for pin in pins:
         ref = pin.get("artifact_ref")
@@ -182,7 +192,7 @@ def _coordinate_handoff(conn, assets, item, producer=None):
             continue
         if pin.get("sha256", parent["sha256"]) == parent["sha256"] and (_is_coordinate_item(parent) or parent["kind"] in COHORT_KINDS):
             inputs[ref] = (pin, parent)
-    return completion, output, tuple(inputs.values())
+    return tuple(inputs.values())
 
 
 def _coordinate_scope(conn, assets, item, handoff=None, *, seen=frozenset()):
@@ -211,9 +221,12 @@ def _coordinate_scope(conn, assets, item, handoff=None, *, seen=frozenset()):
     return None if selections else {}
 
 
-def _same_coordinate_instance(assets, child, parent, child_scope, parent_scope):
-    """Compare only the two instances joined by a known handoff; a digest is never a source locator."""
-    from gx_struct_math.conformer import coordinate_facts
+def _same_coordinate_instance(assets, child, parent, child_scope, parent_scope, *, parent_digest=None):
+    """Compare only the two instances joined by a known handoff; a digest is never a source locator.
+
+    With parent_digest, the digest the parent's own job recorded under parent_scope, the parent is not read again.
+    """
+    from gx_struct_math.conformer import conformer_digest, coordinate_facts
     if child_scope is None or parent_scope is None:
         return None
     selection = [{key: value for key, value in scope.items() if key != "inherited_selection"}
@@ -223,9 +236,47 @@ def _same_coordinate_instance(assets, child, parent, child_scope, parent_scope):
     def facts(obj, scope):
         return coordinate_facts(assets.read_bytes(obj["artifact_ref"], expected_sha256=obj["sha256"]), **scope)
     try:
+        if parent_digest is not None:
+            return conformer_digest(facts(child, child_scope)) == parent_digest
         return facts(child, child_scope) == facts(parent, parent_scope)
     except (GxError, OSError, ValueError, RuntimeError, UnicodeError):
         return None
+
+
+def forwarding_record(conn, assets, item, handoff):
+    """What the readers of a coordinate output decide by reading coordinate files, decided at its settlement.
+
+    For each bound coordinate parent, whether this output carries the atoms the parent was evaluated on: the
+    comparison _bound_coordinate_rows and _trace_coordinate_subjects make, the parent's side taken from the digest
+    its own job recorded where there is one. For an output its own job did not measure, also the selection it
+    inherits (_coordinate_scope). None for an output with no coordinate parent.
+    """
+    completion, output, inputs = handoff
+    parents = [parent for _, parent in inputs if _is_coordinate_item(parent)]
+    if not parents:
+        return None
+    selected = _coordinate_scope(conn, assets, item, handoff)
+    record = {"parents": []}
+    for parent in parents:
+        upstream = _coordinate_handoff(conn, assets, parent)
+        measured = _settled_coordinate_row(assets, *upstream[:2]) or {}
+        record["parents"].append({
+            "artifact_ref": parent["artifact_ref"], "sha256": parent["sha256"],
+            "same_instance": _same_coordinate_instance(
+                assets, item, parent, selected, _coordinate_scope(conn, assets, parent, upstream),
+                parent_digest=measured.get("conformer_digest"))})
+    if _settled_coordinate_selection(assets, completion, output) == {}:
+        record["selection"] = selected
+    return record
+
+
+def settled_forwarding(conn, assets, admission, completion, output):
+    """The forwarding record of an output its settlement has just installed, from the values the settlement holds."""
+    item = assets.describe(output["artifact_ref"])
+    if not _is_coordinate_item(item):
+        return None
+    pins = output.get("source_inputs", (admission or {}).get("inputs", ()))
+    return forwarding_record(conn, assets, item, (completion, output, _coordinate_inputs(assets, pins)))
 
 
 def _trace_coordinate_subjects(conn, assets, ref, chemistry, *, visited=frozenset(), producer=None):

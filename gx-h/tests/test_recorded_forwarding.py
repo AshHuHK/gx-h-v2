@@ -1,0 +1,135 @@
+"""Settlement seals, beside a coordinate output's source inputs, what its readers decide by reading coordinate files.
+
+For each bound coordinate parent: whether the output carries the atoms the parent was evaluated on. For an output its
+own job did not measure: the selection it inherits. Every record holds what the readers decide for the same output
+after the run, with the parent's side taken from its recorded digest, or from its file where it has none. Writing the
+record never fails a job.
+"""
+import json
+import random
+import unittest
+from types import SimpleNamespace
+from unittest.mock import patch
+
+from gx_core.artifacts import ArtifactService
+from gx_core.p0 import manifest, sci_verification, v62_outputs
+from gx_struct_math import conformer
+from tests import test_coordinate_handoff_instances as coordinates
+from tests import test_forwarded_coordinate_evidence as forwarded
+from tests import test_handoff_and_inflight_claims as cpu
+from tests import test_property_coordinate_instances as p4
+from tests import test_scientific_handoff_readers as readers
+
+SELECTED = {"model_id": None, "chains": ["A", "P"], "inherited_selection": True}
+
+
+class RecordedForwarding(unittest.TestCase):
+    def sealed(self, db):
+        """{output name: (its record, what the readers decide)} for every coordinate output with a coordinate parent."""
+        assets, found = ArtifactService(db), {}
+        for (job,) in db.execute("SELECT job_id FROM p0_execution_manifests WHERE completion_json IS NOT NULL"):
+            completion = manifest.read_manifest(db, job)["completion"]
+            for output in completion["outputs"]:
+                item = assets.describe(output["artifact_ref"])
+                handoff = v62_outputs._coordinate_handoff(db, assets, item)
+                parents = [parent for _, parent in handoff[2] if v62_outputs._is_coordinate_item(parent)]
+                if not (parents and v62_outputs._is_coordinate_item(item)):
+                    self.assertNotIn("forwarding", output, output["output_name"])
+                    continue
+                selected = v62_outputs._coordinate_scope(db, assets, item, handoff)
+                decided = {"parents": [{"artifact_ref": parent["artifact_ref"], "sha256": parent["sha256"],
+                                        "same_instance": v62_outputs._same_coordinate_instance(
+                                            assets, item, parent, selected, v62_outputs._coordinate_scope(db, assets, parent))}
+                                       for parent in parents]}
+                if v62_outputs._settled_coordinate_selection(assets, completion, output) == {}:
+                    decided["selection"] = selected
+                found[f"{job}/{output['output_name']}"] = output.get("forwarding"), json.loads(json.dumps(decided))
+        return found
+
+    def records(self, db):
+        """Check every record against the readers; return {output name: record}, in the order the jobs ran."""
+        found = self.sealed(db)
+        for name, (recorded, decided) in found.items():
+            self.assertEqual(recorded, decided, name)
+        ordered = db.execute("SELECT job_id FROM jobs ORDER BY created_at, job_id").fetchall()
+        rank = {job: index for index, (job,) in enumerate(ordered)}
+        return [(name.partition("/")[2], recorded)
+                for name, (recorded, _) in sorted(found.items(), key=lambda kv: rank[kv[0].partition("/")[0]])]
+
+    def transfer(self, edit):
+        """The P4 transfer, whose copy is evaluated by its own job; return its records, read before the run closes."""
+        seen, close = [], cpu.HandoffAndInflightClaims._close_and_export
+
+        def closing(case, tmp, db, rid, src):
+            seen.extend(self.records(db))
+            return close(case, tmp, db, rid, src)
+        study = readers.ScientificHandoffReaders()
+        try:
+            with patch.object(cpu.HandoffAndInflightClaims, "_close_and_export", closing):
+                study.exercise(edit=edit)
+        finally:
+            study.doCleanups()
+        return seen
+
+    def parents(self, records):
+        return [(name, [parent["same_instance"] for parent in record["parents"]], record.get("selection"))
+                for name, record in records]
+
+    def test_an_evaluated_copy_records_whether_it_carries_the_evaluated_atoms(self):
+        rewritten = p4.rewritten(["a bystander chain", "a comment"], random.Random(1))
+        for label, edit, same in (("verbatim", "", True), ("rewritten", rewritten, True),
+                                  ("edited", p4.rewritten([], random.Random(1), "a ligand atom moved"), False)):
+            with self.subTest(label):
+                # Its own job measured the copy, so the record holds no selection.
+                self.assertEqual(self.parents(self.transfer(edit)), [("remeasured.cif", [same], None)])
+
+    def test_a_parent_settled_without_a_digest_is_compared_by_its_file(self):
+        def unrecorded(facts):
+            raise ValueError("settled before the digest was recorded")
+        with patch.object(sci_verification, "conformer", SimpleNamespace(
+                coordinate_facts=conformer.coordinate_facts, conformer_digest=unrecorded)):
+            records = self.transfer(p4.rewritten(["a bystander chain"], random.Random(2)))
+        self.assertEqual(self.parents(records), [("remeasured.cif", [True], None)])
+
+    def test_an_unmeasured_forward_records_the_selection_it_inherits_on_each_hop(self):
+        original, control = cpu._build_two_candidate_cif()
+        case = cpu.HandoffAndInflightClaims()
+        self.addCleanup(case.doCleanups)
+        with patch.object(cpu, "HANDOFF_CAP", "document-archive@1"), \
+             patch.object(cpu, "_build_two_candidate_cif", return_value=(coordinates.add_chain_q(original), control)):
+            db = case._run_pipeline(hops=2)[1]
+        # The measured chains are A and P; the bystander chain Q is carried along unmeasured.
+        self.assertEqual(self.parents(self.records(db)), [("remeasured.cif", [True], SELECTED)] * 2)
+
+    def test_a_forward_with_two_coordinate_inputs_records_each_and_inherits_from_the_one_it_carries(self):
+        test = forwarded.ForwardedCoordinateEvidence("test_two_coordinate_inputs_resolve_one_selected_structure_across_readers")
+        self.addCleanup(test.doCleanups)
+        db = test.pipeline(two=True)[2]
+        (name, record), = self.records(db)
+        same = {parent["artifact_ref"]: parent["same_instance"] for parent in record["parents"]}
+        self.assertEqual((name, sorted(same.values()), record["selection"]), ("remeasured.cif", [False, True], SELECTED))
+
+    def test_a_forward_beside_a_prepared_receptor_records_the_complex_it_carries(self):
+        for comment in (False, True):
+            with self.subTest(comment=comment):
+                test = p4.AccompanyingInputs("test_its_own_prepared_receptor_beside_the_forwarded_complex_changes_nothing")
+                self.addCleanup(test.doCleanups)
+                run = test.forward("receptor.cif", comment=comment)
+                (name, record), = self.records(run["db"])
+                same = {parent["artifact_ref"]: parent["same_instance"] for parent in record["parents"]}
+                self.assertEqual(same, {run["outputs"]["selected.cif"]["artifact_ref"]: True,
+                                        run["outputs"]["receptor.cif"]["artifact_ref"]: False})
+                self.assertEqual(record["selection"]["inherited_selection"], True)
+
+    def test_a_record_that_cannot_be_written_leaves_the_output_to_its_readers_and_the_job_settles(self):
+        def unwritable(*args, **kwargs):
+            raise RuntimeError("the record could not be written")
+        original, control = cpu._build_two_candidate_cif()
+        case = cpu.HandoffAndInflightClaims()
+        self.addCleanup(case.doCleanups)
+        with patch.object(cpu, "HANDOFF_CAP", "document-archive@1"), \
+             patch.object(v62_outputs, "forwarding_record", unwritable):
+            db = case._run_pipeline()[1]     # it checks that every job succeeded
+        (name, (recorded, decided)), = self.sealed(db).items()
+        self.assertEqual((name.partition("/")[2], recorded), ("remeasured.cif", None))
+        self.assertEqual([parent["same_instance"] for parent in decided["parents"]], [True])

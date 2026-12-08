@@ -2173,6 +2173,18 @@ class JobService:
                         "overall_scientific_verdict": sci_receipt_doc.get("overall_scientific_verdict"),
                         "schema_valid": bool((sci_receipt_doc.get("schema_validation") or {}).get("valid", True)),
                     }
+                if to_state == SUCCEEDED:
+                    # Whether each coordinate output carries its bound coordinate parents' evaluated atoms, and the
+                    # selection it inherits, sealed beside its source inputs. Like the records above, this never
+                    # fails the job: an output without it is decided where it is read, by the same function.
+                    from ..p0.v62_outputs import settled_forwarding
+                    measured_here = {"sci_verification_receipt": sci_receipt_meta} if sci_receipt_meta else {}
+                    for entry in bound_outputs:
+                        try:
+                            if forwarding := settled_forwarding(self.conn, self.artifacts, admission, measured_here, entry):
+                                entry["forwarding"] = forwarding
+                        except Exception:
+                            pass
 
                 record = {
                     "result": result, "reason": outcome.get("reason"), "started": started,

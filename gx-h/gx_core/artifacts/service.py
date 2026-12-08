@@ -1032,7 +1032,8 @@ class ArtifactService:
         data = self.read_bytes(artifact_ref, expected_sha256=expected_sha256)
         try:
             return json.loads(data.decode("utf-8"))
-        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        # A document nested deeper than the decoder reads is read like one that is not JSON.
+        except (UnicodeDecodeError, json.JSONDecodeError, RecursionError) as exc:
             raise SchemaInvalid(
                 f"artifact {artifact_ref} is not JSON: {exc.__class__.__name__}: {exc}",
                 details={"artifact_ref": artifact_ref},

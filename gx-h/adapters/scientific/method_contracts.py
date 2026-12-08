@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import math
+from typing import Any
+
 from . import enzyme_claims
 from .cohort_identity import canonical_member
 
@@ -56,6 +58,23 @@ def closure_window(criteria, chemistry=None):
             or not all(type(x) in (int, float) and math.isfinite(x) for x in bounds) or not 0 < bounds[0] <= bounds[1]):
         return None
     return list(bounds)
+
+
+def model_diagnostic_window(capability: str, frozen_bond_range: list[float] | None) -> dict[str, Any]:
+    cap_low = (capability or "").lower()
+    diag: dict[str, Any] = {"diagnostic_only": True, "cannot_override_frozen_criteria": True}
+    if "af2-macrocycle" in cap_low or "colabdesign" in cap_low:
+        diag["closure_bond_diagnostic_angstrom"] = [1.15, 1.80]
+        diag["note"] = "AF2 cyclic-offset raw closure bond tolerance is diagnostic only; formal pass obeys frozen criteria."
+    elif "boltz2" in cap_low or "protenix" in cap_low or "af3" in cap_low:
+        diag["closure_bond_diagnostic_angstrom"] = [1.20, 1.60]
+        diag["note"] = "Co-folder relaxation diagnostic tolerance; formal pass obeys frozen criteria."
+    return {
+        "frozen_criteria_window": {
+            "bond_range_angstrom": frozen_bond_range,
+        },
+        "model_diagnostic_window": diag,
+    }
 
 
 def simple_monomers(sequence):

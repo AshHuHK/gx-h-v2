@@ -989,7 +989,9 @@ def _bound_coordinate_rows(conn, assets, item, lookup, local_rows):
         if len(matches) != 1:
             break
         child, = matches
-        rows = [r for r in lookup(child["artifact_ref"]) if not scopes or scope(r) in scopes]
+        # A refutation stays with the transferred file whatever name or rule a later copy's own row carries.
+        rows = [r for r in lookup(child["artifact_ref"])
+                if not scopes or scope(r) in scopes or r["eligibility_status"] in REFUTATION_STATUSES]
         inherited.extend(r for r in rows if scope(r) not in grants or r["eligibility_status"] in REFUTATION_STATUSES)
         # Grants cover only their own member/rule/use. An older measured refutation
         # of the same transferred instance remains effective until withdrawn or corrected.

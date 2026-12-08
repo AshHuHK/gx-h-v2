@@ -190,13 +190,16 @@ def _coordinate_scope(conn, assets, item, handoff=None, *, seen=frozenset()):
     if scope != {}:
         return scope
     parents = [parent for _, parent in inputs if _is_coordinate_item(parent)]
+    # Among several inputs, the one holding the same whole file is the transferred instance.
+    # Agreeing with a smaller selection of another input does not make that input the source.
+    whole = [parent for parent in parents if _same_coordinate_instance(assets, item, parent, {}, {})] if len(parents) > 1 else []
     selections = []
-    for parent in parents:
+    for parent in whole or parents:
         selected = _coordinate_scope(conn, assets, parent, seen=seen | {ref})
         if selected is None:
             continue
         inherited = dict(selected, inherited_selection=True) if selected else {}
-        if len(parents) == 1 or _same_coordinate_instance(assets, item, parent, inherited, selected):
+        if len(parents) == 1 or whole or _same_coordinate_instance(assets, item, parent, inherited, selected):
             selections.append(inherited)
     if selections and all(selected == selections[0] for selected in selections):
         return selections[0]
@@ -208,7 +211,9 @@ def _same_coordinate_instance(assets, child, parent, child_scope, parent_scope):
     from gx_struct_math.conformer import coordinate_facts
     if child_scope is None or parent_scope is None:
         return None
-    if child["sha256"] == parent["sha256"] and child_scope == parent_scope:
+    selection = [{key: value for key, value in scope.items() if key != "inherited_selection"}
+                 for scope in (child_scope, parent_scope)]
+    if child["sha256"] == parent["sha256"] and selection[0] == selection[1]:
         return True
     def facts(obj, scope):
         return coordinate_facts(assets.read_bytes(obj["artifact_ref"], expected_sha256=obj["sha256"]), **scope)

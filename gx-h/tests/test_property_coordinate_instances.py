@@ -259,15 +259,11 @@ class AccompanyingInputs(unittest.TestCase):
             with self.subTest(comment=comment):
                 self.assert_original_evaluation("control.cif", comment)
 
-    # Open at e217d76: the receptor file agrees with the complex on its own chain, the two inputs then
-    # claim different selections, the transfer is left unresolved and the downstream review is refused.
-    @unittest.expectedFailure
     def test_its_own_prepared_receptor_beside_the_forwarded_complex_changes_nothing(self):
         for comment in (False, True):
             with self.subTest(comment=comment):
                 self.assert_original_evaluation("receptor.cif", comment)
 
-    @unittest.expectedFailure
     def test_refuting_the_receptor_file_leaves_the_complex_and_refuting_the_complex_follows_its_copy(self):
         run = self.forward("receptor.cif")
         db, rid, copy = run["db"], run["rid"], run["copy"]["artifact_ref"]
@@ -277,8 +273,6 @@ class AccompanyingInputs(unittest.TestCase):
         record(db, rid, run["outputs"]["selected.cif"], member="AG", criteria=CRITERIA, status="INELIGIBLE_REJECTED")
         self.assertEqual(consumable(db, rid, copy), "INELIGIBLE_REJECTED")
 
-    # Open at e217d76: an inherited selection carries a marker that makes equal selections compare unequal.
-    @unittest.expectedFailure
     def test_identical_bytes_are_recognised_without_reading_the_structure_again(self):
         case = cpu.HandoffAndInflightClaims()
         self.addCleanup(case.doCleanups)
@@ -302,8 +296,6 @@ class InheritedRefutations(unittest.TestCase):
         self.assertEqual(len({step["sha256"] for step in steps}), 3)
         return db, rid, steps
 
-    # Open at e217d76: a copy's own row under another member name or without criteria hides the refutation.
-    @unittest.expectedFailure
     @settings(max_examples=6, deadline=None, derandomize=True, database=None)
     @given(member=st.sampled_from(("AG", "remeasured", "remeasured.cif")), criteria=st.sampled_from((CRITERIA, "", None)),
            hop=st.sampled_from((1, 2)))
@@ -331,7 +323,9 @@ class InheritedRefutations(unittest.TestCase):
     def test_withdrawing_the_review_lifts_the_refutation_from_then_on(self):
         self.withdrawal(lambda db, rid, step, review: review)
 
-    # Open at e217d76: only the review document is checked for withdrawal, not the reviewed structure.
+    # Open at e217d76 and after Stage 0: only the review document is checked for withdrawal. Dropping the rows of a
+    # withdrawn structure also drops them for that file itself, and a withdrawn cohort then passes unsliced
+    # (test_publication_custody). What a withdrawn structure passes on is settled with the selection rules.
     @unittest.expectedFailure
     def test_withdrawing_the_reviewed_structure_lifts_the_refutation_from_then_on(self):
         def structure(db, rid, step, review):

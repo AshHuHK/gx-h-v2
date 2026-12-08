@@ -60,8 +60,6 @@ class DepositedPlacements(unittest.TestCase):
     def test_atom_deposited_under_the_named_alternate_or_a_shared_site_is_counted_there(self, on_receptor):
         self.check(on_receptor)
 
-    # Open at e217d76: an atom deposited only under other alternates is left out, so its clash is not counted.
-    @unittest.expectedFailure
     @settings(max_examples=25, deadline=None, derandomize=True, database=None)
     @given(deposits.filter(lambda d: SELECTED not in d and "" not in d))
     def test_atom_deposited_only_under_other_alternates_stays_possible_at_each_of_them(self, on_receptor):

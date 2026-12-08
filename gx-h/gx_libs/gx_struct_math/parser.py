@@ -163,11 +163,17 @@ class ResidueRecord:
             domains[variant_key] = variants
         for name in sorted({atom for atom, _ in addresses}):
             # Blank sites are shared unless the selected alternate has its own deposit.
-            by_address = {}
+            by_address, branch, branches = {}, variant_key, variants
             for alt in ([altloc] if altloc else variants or [""]):
                 address = (name, alt) if (name, alt) in addresses else (name, "")
                 if address in addresses:
                     by_address.setdefault(address, []).append(alt)
+            if altloc and not by_address:
+                # Deposited only under other alternates: each one stays possible, as this atom's own choice.
+                branch, branches = (*variant_key, name), [alt for alt in variants if (name, alt) in addresses]
+                by_address = {(name, alt): [alt] for alt in branches}
+                if len(branches) > 1:
+                    domains[branch] = branches
             for address, alts in by_address.items():
                 placements = self.applicable_placements(name, address[1])
                 positions = {a.coord if a.located else None: a for a in placements}
@@ -179,9 +185,9 @@ class ResidueRecord:
                     if atom.is_hydrogen:
                         continue
                     conditions = {(choice, coord)} if len(positions) > 1 else set()
-                    if variant_key in domains and len(alts) < len(variants):
+                    if branch in domains and len(alts) < len(branches):
                         for active in alts:
-                            yield atom, frozenset(conditions | {(variant_key, active)})
+                            yield atom, frozenset(conditions | {(branch, active)})
                     else:
                         yield atom, frozenset(conditions)
 

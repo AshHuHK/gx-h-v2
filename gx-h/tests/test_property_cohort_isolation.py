@@ -81,7 +81,6 @@ class SharedBackbone(unittest.TestCase):
         return {(name, criteria): answer(dict(scope, **({"criteria_sha256": CRITERIA} if criteria else {})))
                 for name, scope in scopes.items() for criteria in (False, True)}
 
-    @unittest.expectedFailure  # Open at 9d8895a: rows of another artifact merge into a group by the borrowed backbone key.
     def test_a_second_design_on_the_same_backbone_leaves_the_first_as_it_was(self):
         first = self.design(1, {})
         alone = self.told(first)

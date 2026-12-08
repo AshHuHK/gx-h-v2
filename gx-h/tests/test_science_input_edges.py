@@ -27,15 +27,22 @@ class InputOccurrences(unittest.TestCase):
     def test_ordinary_python_copy_can_preserve_slot_and_reference_identity(self):
         self.exercise_binding(reverse=True, binder="copy.deepcopy(selected)")
 
-    def exercise_binding(self, *, reverse, binder="json.loads(json.dumps(ctx.bind_slots(positions)))", known=True):
+    def exercise_binding(self, *, reverse, binder="json.loads(json.dumps(ctx.bind_slots(positions)))", known=True,
+                         ports=("readings", "control"), purposes=None):
+        """Returns what each node recorded and the uses the host resolved for each of the two ports."""
+        first, second = ports
         tmp = Path(self.enterContext(tempfile.TemporaryDirectory()))
         package = shutil.copytree(series.FIXTURE, tmp / "package")
         path = package / "series.json"
         doc = json.loads(path.read_bytes())
         method = doc["manifest"]
-        method["entry"]["argv_template"].insert(-1, "{in.control}")
+        argv = method["entry"]["argv_template"]
+        argv[argv.index("{in.readings}")] = "{in.%s}" % first
+        argv.insert(-1, "{in.%s}" % second)
         method["outputs"] = [dict(name="result.json", kind="file:series_statistic", required=True,
-                                  nature="analysis", source_roles=["readings", "control"], media_type="application/json")]
+                                  nature="analysis", source_roles=[first, second], media_type="application/json")]
+        if purposes:
+            method["applicable_domain"] = {"gx.science_handoff/1": {"port_purposes": dict(zip(ports, purposes))}}
         path.write_text(json.dumps(doc))
         (package / "measure.py").write_text(
             "import json, sys\nfrom pathlib import Path\n"
@@ -50,7 +57,7 @@ class InputOccurrences(unittest.TestCase):
             (package / "plugin.py").write_text(
                 "import copy, json\n"
                 "def bind(ctx, capability, refs, parameters):\n"
-                "    positions = {'readings': 1, 'control': 0}\n"
+                f"    positions = {{{first!r}: 1, {second!r}: 0}}\n"
                 "    selected = {role: refs[i] for role, i in positions.items()}\n"
                 f"    bound = {binder}\n"
                 "    assert dict(bound) == dict(selected)\n"
@@ -61,6 +68,15 @@ class InputOccurrences(unittest.TestCase):
                 "    ctx.goal_methods.register('instrument-series@1', bind=bind)\n"
             )
         self.enterContext(patch.object(series, "FIXTURE", package))
+        uses, resolve = {}, consumption_gate.resolve_port_purpose
+
+        def resolved(capability, **named):
+            use = resolve(capability, **named)
+            if capability == series.METHOD:
+                uses.setdefault(named.get("port_role"), set()).add(use)
+            return use
+
+        self.enterContext(patch.object(consumption_gate, "resolve_port_purpose", resolved))
         control = tmp / "control.json"
         control.write_text('{"readings":[6]}')
         db = self.enterContext(closing(store.open_store(tmp / "gx.db")))
@@ -80,6 +96,7 @@ class InputOccurrences(unittest.TestCase):
         ref = producer["result_ref"]
         v6_goal.record_observation(db,self.run,ref,source="archived readings")
         jobs = []
+        recorded = []
         first_edges = None
         for named, slots in ((1, [ref, parent]), (0, [parent, ref])):
             v6_goal.ensure_task(db, self.run)
@@ -100,18 +117,18 @@ class InputOccurrences(unittest.TestCase):
             observed = {(call.kwargs.get("output_name"), call.kwargs.get("consumption_path"))
                         for call in check.call_args_list if len(call.args) >= 3 and call.args[2] == ref}
             expected = {(role, "named_port" if index == named else "direct_artifact_ref")
-                        for index, role in enumerate(("control", "readings") if reverse else ("readings", "control"))}
+                        for index, role in enumerate((second, first) if reverse else (first, second))}
             if known:
                 self.assertTrue(expected <= observed, observed)
             else:
-                self.assertTrue({("readings", "unknown"), ("control", "unknown")} <= observed, observed)
+                self.assertTrue({(first, "unknown"), (second, "unknown")} <= observed, observed)
             self.assertEqual(row["status"], "REUSED" if jobs else "SUCCEEDED")
             jobs.append(row["job_id"])
             self.assertEqual(ArtifactService(db).read_json(row["result_ref"]), {"readings": [6]})
             bindings = json.loads(db.execute("SELECT request_json FROM v6_job_attempts WHERE node_id=?",
                                              (child,)).fetchone()[0])["binding"]["input_edges"]
             self.assertEqual([(b["role"], b["source_artifact_ref"], b["artifact_ref"]) for b in bindings],
-                             [("readings", ref, ref), ("control", ref, ref)])
+                             [(first, ref, ref), (second, ref, ref)])
             for index, binding in zip((int(reverse), int(not reverse)), bindings):
                 if known:
                     self.assertEqual(binding["input_index"], index)
@@ -133,6 +150,9 @@ class InputOccurrences(unittest.TestCase):
                 first_edges = bindings
             self.assertEqual(physical["input_edges"], first_edges)
             entries = physical["inputs"]
-            self.assertEqual([(r["role"], r["artifact_ref"]) for r in entries], [("readings",ref),("control",ref)])
+            self.assertEqual([(r["role"], r["artifact_ref"]) for r in entries], [(first, ref), (second, ref)])
             self.assertFalse(any("consumption_path" in item for item in entries))
+            recorded.append(dict(status=row["status"], edges=bindings, admitted_edges=physical["input_edges"],
+                                 admitted_inputs=entries))
         self.assertEqual(jobs[0], jobs[1])
+        return dict(artifact=ref, producer=parent, nodes=recorded, uses=[uses.get(port) for port in ports])

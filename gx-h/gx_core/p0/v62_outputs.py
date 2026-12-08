@@ -900,10 +900,14 @@ def freeze_claim_bindings(conn, contract, bound, declarations, *, chemistry, cri
 
 
 def admission_claim_bindings(conn, admission):
+    """The admission as its claims are read. One that did not record its claim bindings is bound from its inputs."""
+    from functools import partial
+    return upcasters.unrecorded_claim_bindings(admission, partial(_bind_sealed_inputs, conn))
+
+
+def _bind_sealed_inputs(conn, admission):
     """Replay old receipts from their sealed input instances, without editing historical admissions."""
-    contract = admission.get("science_contract") or {}
-    if "claim_bindings" in contract or not contract.get("required_claims"):
-        return admission
+    contract = admission["science_contract"]
     from .v62_sources import permits_evidence_io
     if not permits_evidence_io(conn):
         return admission

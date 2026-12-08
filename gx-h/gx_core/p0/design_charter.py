@@ -978,7 +978,7 @@ def settlement_view(conn, run_id, through_cursor, *, job_ids):
     """Recover the exact settlement references visible at the specified event (visible jobs only)."""
     if not job_ids:
         return []
-    from . import manifest, v62_outputs
+    from . import manifest, upcasters, v62_outputs
     claim_jobs = set(v62_outputs.declared_claim_jobs(conn, run_id, job_ids))
     rows = conn.execute("""SELECT subject_id, event_id, new_state, json_extract(payload_json, '$.scientific_settlement')
         FROM events WHERE run_id=? AND kind='job.transition' AND event_id<=?
@@ -1011,12 +1011,13 @@ def settlement_view(conn, run_id, through_cursor, *, job_ids):
                 if retry_key:
                     failed_attempts.setdefault(retry_key, []).append(facts)
             elif state == "SUCCEEDED":
+                from functools import partial
                 from .v62_sources import permits_evidence_io
-                prior_claims = facts.get("required_claim_assessments")
-                if prior_claims is None or (permits_evidence_io(conn) and
-                        any("claim_binding_id" not in claim for claim in prior_claims)):
-                    facts["required_claim_assessments"] = v62_outputs.replay_required_claims(
-                        conn, run_id, job, sealed=dict(sealed, admission=admission), through_cursor=through_cursor)
+                facts["required_claim_assessments"] = upcasters.unrecorded_claim_assessments(
+                    facts.get("required_claim_assessments"),
+                    partial(v62_outputs.replay_required_claims, conn, run_id, job,
+                            sealed=dict(sealed, admission=admission), through_cursor=through_cursor),
+                    partial(permits_evidence_io, conn))
                 for prior in failed_attempts.pop(retry_key, ()):
                     prior["superseded_claim_assessments"] = prior["required_claim_assessments"]
                     prior["required_claim_assessments"] = []

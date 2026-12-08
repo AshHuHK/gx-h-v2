@@ -120,3 +120,23 @@ def unrecorded_score_units(port):
     """An output published before it recorded its metric scales: the unit declared at exactly that pointer."""
     return {(metric, spec["pointer"]): spec.get("source_unit", spec["unit"])
             for metric, spec in (port.get("metric_specs") or {}).items() if "pointer" in spec}
+
+
+def unrecorded_claim_assessments(recorded, replay, outputs_readable):
+    """The claim rows of a job that settled before its settlement recorded rows bound to their claims.
+
+    `replay` assesses the job's sealed outputs with the present evaluator. Its rows stay in memory and are never
+    written. A settlement that recorded no rows is replayed; one whose rows lack their claim binding is replayed when
+    `outputs_readable` says its outputs can be read. Rows recorded with their binding stand as recorded.
+    """
+    if recorded is None or (outputs_readable() and any("claim_binding_id" not in row for row in recorded)):
+        return replay()
+    return recorded
+
+
+def unrecorded_claim_bindings(admission, bind):
+    """An admission frozen before admissions recorded which input owns each claim: `bind` freezes that now."""
+    contract = admission.get("science_contract") or {}
+    if "claim_bindings" in contract or not contract.get("required_claims"):
+        return admission
+    return bind(admission)

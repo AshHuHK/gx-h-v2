@@ -36,7 +36,7 @@ from ..artifacts import ArtifactService
 from ..domain import clock, ids
 from ..errors import GxError
 from ..persistence import store
-from .scientific_readings import Reading, document_scales
+from .scientific_readings import MetricState, Reading, document_scales
 from .scientific_readings import frozen_criteria as _parse_criteria_doc
 from .v62_outputs import (ASSESSOR, CONSENSUS_REPORTS, POSE_METRIC as _POSE_METRIC, SITE_METRICS as _SITE_METRICS,
                           _is_coordinate_item, consensus_assessment, frozen_rules, pose_reading, reading_assessment,
@@ -50,7 +50,7 @@ except Exception:  # pragma: no cover
     _sm = None
 
 EVIDENCE_TABLE_SCHEMA = "gx.evidence_table/1"
-METRIC_STATES = ("MET", "UNMET", "CONTRADICTED", "UNASSESSED", "OBSERVED_NO_THRESHOLD")
+METRIC_STATES = tuple(MetricState)
 TELEMETRY_PURPOSE = "async_closeout_audit"
 
 EVENT_AUDIT_QUEUED = "v63.closeout_audit.queued"

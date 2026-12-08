@@ -7,8 +7,22 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass, replace
+from enum import StrEnum
 
 from . import scientific_units, unit_vocabulary, upcasters
+
+
+class MetricState(StrEnum):
+    """The status a reading, a claim or a count is given against its criterion.
+
+    The names are the vocabulary. The functions that decide a status return the plain strings, and statuses are
+    compared as strings.
+    """
+    MET = "MET"
+    UNMET = "UNMET"
+    CONTRADICTED = "CONTRADICTED"
+    UNASSESSED = "UNASSESSED"
+    OBSERVED_NO_THRESHOLD = "OBSERVED_NO_THRESHOLD"
 
 
 @dataclass(frozen=True)

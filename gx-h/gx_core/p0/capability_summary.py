@@ -213,6 +213,7 @@ def build_summary(
 
     query_text = _goal_text(brief)
     words = _goal_words(brief)
+    current = inputs.get("harness_policy") == harness_policy.VERSION
     routing_families = catalog_index._routing_families()
 
     def _select_and_rank(rows: list[dict[str, Any]], default_kind: str) -> list[dict[str, Any]]:
@@ -222,6 +223,11 @@ def build_summary(
             default_kind=default_kind,
             routing_families=routing_families,
             match_score_of=(lambda r: stats[id(r)][0]) if words else None,
+            alias_match_of=(
+                lambda r: catalog_index._exact_alias_match(r, query_text, words, current=current)
+            )
+            if words
+            else None,
         )
         return sorted(
             reps,

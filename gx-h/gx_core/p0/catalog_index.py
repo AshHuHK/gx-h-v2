@@ -84,7 +84,19 @@ def _is_quarantined_reference(reference: str, routing_families: dict | None = No
     return reference in policy["quarantined"]
 
 
-def _family_representative_key(row, *, routing_families=None, item=None, match_score=None):
+def _exact_alias_match(row, query_text, words, *, current=True) -> bool:
+    q_norm = _fold(query_text).strip() if query_text else ""
+    return bool(
+        current
+        and words
+        and q_norm
+        and any(_fold(alias) == q_norm for alias in row.get("aliases", ()))
+    )
+
+
+def _family_representative_key(
+    row, *, routing_families=None, item=None, match_score=None, alias_match=None
+):
     ref = str(row.get("reference") or row.get("capability_version") or "")
     policy = _family_routing_policy(_family_id(ref), routing_families)
     scope_pri = _scope_priority(row)
@@ -94,9 +106,14 @@ def _family_representative_key(row, *, routing_families=None, item=None, match_s
     missing_outputs = len(item.get("missing") or ()) if item is not None else 0
     domain_unsupported = (item.get("domain_fit") == "unsupported") if item is not None else False
     unmatched = (match_score <= 0) if match_score is not None else False
+    resolved_alias_match = (
+        bool(alias_match)
+        if alias_match is not None
+        else (bool(item.get("alias_match")) if item is not None else False)
+    )
     undeclared_alias_miss = (
-        not bool(item.get("alias_match"))
-        if (item is not None and not policy["declared"])
+        not resolved_alias_match
+        if ((alias_match is not None or item is not None) and not policy["declared"])
         else False
     )
     return (
@@ -115,7 +132,13 @@ def _family_representative_key(row, *, routing_families=None, item=None, match_s
 
 
 def select_family_representatives(
-    rows, *, default_kind="method", routing_families=None, row_of=None, match_score_of=None
+    rows,
+    *,
+    default_kind="method",
+    routing_families=None,
+    row_of=None,
+    match_score_of=None,
+    alias_match_of=None,
 ):
     """Select one canonical representative per (kind, family) reusing version_routing and scope priority.
 
@@ -129,6 +152,7 @@ def select_family_representatives(
         row = row_of(entry) if row_of is not None else entry
         item = entry if row_of is not None else None
         match_score = match_score_of(entry) if match_score_of is not None else None
+        alias_match = alias_match_of(entry) if alias_match_of is not None else None
         ref = str(row.get("reference") or row.get("capability_version") or "")
         kind = row.get("kind") or default_kind
         prop = row.get("proposal_ref") or ""
@@ -142,7 +166,11 @@ def select_family_representatives(
                 row,
                 ref,
                 _family_representative_key(
-                    row, routing_families=families, item=item, match_score=match_score
+                    row,
+                    routing_families=families,
+                    item=item,
+                    match_score=match_score,
+                    alias_match=alias_match,
                 ),
             )
         )
@@ -1319,8 +1347,9 @@ def query(conn, run_id, brief, args, inputs):
         scope_priority = _scope_priority(row)
         usable_tier = 0 if scope_priority <= 1 else scope_priority
         # Prefer an exact authored name/alias to incidental occurrences in background prose.
-        alias_match = (inputs.get("harness_policy") == harness_policy.VERSION and bool(words)
-                       and any(_fold(alias) == _fold(query_text).strip() for alias in row.get("aliases", ())))
+        alias_match = _exact_alias_match(
+            row, query_text, words, current=(inputs.get("harness_policy") == harness_policy.VERSION)
+        )
         collection_match = not requested_collections.isdisjoint(row.get("collections", ()))
         score_hits = matches
         if collection_match and subsumed_terms:

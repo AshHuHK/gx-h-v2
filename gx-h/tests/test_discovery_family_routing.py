@@ -14,6 +14,7 @@ from gx_core.errors import SchemaInvalid, ScopeDenied
 from gx_core.p0 import (
     capability_summary,
     capability_views,
+    catalog_facts,
     catalog_index,
     research,
     v62_catalog,
@@ -533,6 +534,46 @@ class DiscoveryFamilyRoutingTests(unittest.TestCase):
         ft_res = v62_catalog.query(conn, run_id, brief, {"kind": "all", "query": "全文", "limit": 15})
         self.assertGreaterEqual(ft_res["total"], 7)
         self.assertTrue(any("fetch" in it["reference"] or "fulltext" in it["reference"] for it in ft_res["items"]))
+
+    def test_10_brief_and_catalog_align_on_exact_author_alias_queries(self):
+        conn, run_id, base_brief, inputs, _ = self._open_enzyme_run()
+        cases = (
+            ("S288C", "yeast-reaction-index", "yeast-reaction-index@2"),
+            ("prediction calibration", "archived-fold-calibration", "archived-fold-calibration@1"),
+            ("food protein structure prediction", "natural-food-fold", "natural-food-fold@1"),
+        )
+        # First verify S288C unmocked (control-plane-python ready out of the box), then verify all
+        # three exact author-alias queries when candidate method environments are ready.
+        s288c_brief = {
+            **base_brief,
+            "goal": "S288C",
+            "question": "S288C",
+            "catalog_discovery": {"question": "S288C"},
+        }
+        s288c_summary = capability_summary.build_summary(conn, run_id, s288c_brief, inputs, scope="run")
+        self.assertEqual(
+            [it["ref"] for it in s288c_summary["top_ready_methods"] if it["ref"].startswith("yeast-reaction-index@")],
+            ["yeast-reaction-index@2"],
+        )
+        with patch.object(catalog_facts, "_ready", return_value=True):
+            for query_text, family, expected_ref in cases:
+                with self.subTest(query=query_text):
+                    brief = {
+                        **base_brief,
+                        "goal": query_text,
+                        "question": query_text,
+                        "catalog_discovery": {"question": query_text},
+                    }
+                    summary = capability_summary.build_summary(conn, run_id, brief, inputs, scope="run")
+                    brief_family_refs = [
+                        it["ref"] for it in summary["top_ready_methods"] if it["ref"].startswith(family + "@")
+                    ]
+                    cat = v62_catalog.query(conn, run_id, brief, {"kind": "method", "query": query_text, "limit": 10})
+                    cat_family_refs = [
+                        it["reference"] for it in cat["items"] if it["reference"].startswith(family + "@")
+                    ]
+                    self.assertEqual(cat_family_refs, [expected_ref])
+                    self.assertEqual(brief_family_refs, [expected_ref])
 
 
 if __name__ == "__main__":

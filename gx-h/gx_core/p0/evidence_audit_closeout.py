@@ -18,7 +18,7 @@ from __future__ import annotations
 
 from contextlib import nullcontext
 import gzip
-from functools import lru_cache
+from functools import lru_cache, partial
 import json
 import math
 import re
@@ -232,17 +232,15 @@ def _trace_lineage_chain(
 
     A job whose completion records lineage reading 2 is followed through the inputs it sealed for that output, or
     through its admitted inputs where the output recorded none. A completion that records no reading is read as
-    before (upcasters, reading 1). `sealed(job)` gives a job's verified manifest, or {}.
+    before (upcasters, reading 1). `sealed(job)` gives the verified manifest of a job of the run that succeeded, or
+    {}: the closeout's reader at its cursor, or by default the same reader at the run's head.
     """
     chain = [dict(step) for step in (explicit_chain or ()) if isinstance(step, dict)]
     if _sm is None:
         return chain
     if sealed is None:
-        def sealed(job):
-            try:
-                return manifest.read_manifest(conn, job, missing_ok=True) or {}
-            except GxError:
-                return {}
+        run = conn.execute("SELECT run_id FROM jobs WHERE job_id=?", (job_id,)).fetchone()
+        sealed = partial(_succeeded_record, conn, run[0] if run else None, through_event=None)
     recorded = {(step.get("job_id"), step.get("capability")) for step in chain}
     visited = set()
     pending = [(job_id, output_ref, current_cap, False)]
@@ -360,6 +358,17 @@ def _sealed_record(conn, run_id, job, through_event):
     if job and _job_settled_through_event(conn, run_id, job, through_event):
         return manifest.read_manifest(conn, job, missing_ok=True)
     return None
+
+
+def _succeeded_record(conn, run_id, job, through_event):
+    """The verified manifest of a job of the run that succeeded and settled through the cursor, else {}."""
+    try:
+        proof = _sealed_record(conn, run_id, job, through_event) or {}
+    except GxError:
+        return {}
+    if (proof.get("admission") or {}).get("run_id") != run_id or (proof.get("completion") or {}).get("status") != "SUCCEEDED":
+        return {}
+    return proof
 
 
 def _load_sci_receipts_by_job(
@@ -946,13 +955,7 @@ def build_evidence_table(
     assets = ArtifactService(conn)
     @lru_cache(maxsize=None)
     def sealed_job(job):
-        try:
-            proof = _sealed_record(conn, run_id, job, through_event) or {}
-        except GxError:
-            return {}
-        if (proof.get("admission") or {}).get("run_id") != run_id or (proof.get("completion") or {}).get("status") != "SUCCEEDED":
-            return {}
-        return proof
+        return _succeeded_record(conn, run_id, job, through_event)
 
     def sealed_output(job, ref, digest):
         """What the job's sealed completion records for one of its published outputs."""

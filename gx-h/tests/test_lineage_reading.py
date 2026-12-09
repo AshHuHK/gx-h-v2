@@ -59,13 +59,17 @@ class LineageReadings(unittest.TestCase):
     def cohort(self, candidate):
         return self.fixture.cohort([self.fixture.row(candidate, "evaluation-" + candidate)])
 
-    def unrecorded(self, job):
-        """Seal the job's completion again without its lineage reading, as completions were sealed before it."""
+    def reseal(self, job, change):
+        """Seal the job's completion again with `change` applied to it."""
         completion = json.loads(self.conn.execute("SELECT completion_json FROM p0_execution_manifests WHERE job_id=?",
                                                   (job,)).fetchone()[0])
-        self.assertEqual(completion.pop("lineage_reading"), 2)
+        change(completion)
         self.conn.execute("UPDATE p0_execution_manifests SET completion_json=?, completion_sha256=? WHERE job_id=?",
                           (ids.canonical_json(completion), ids.sha256_of_obj(completion), job))
+
+    def unrecorded(self, job):
+        """Seal the job's completion again without its lineage reading, as completions were sealed before it."""
+        self.reseal(job, lambda completion: self.assertEqual(completion.pop("lineage_reading"), 2))
 
     def chains(self):
         """{(job, candidate): the jobs of the lineage chain of its evaluation record} in the exported table."""
@@ -126,6 +130,19 @@ class LineageReadings(unittest.TestCase):
         self.assertEqual([step["job_id"] for step in closeout._trace_lineage_chain(
             self.conn, "gxj_consensus", "fixture-consensus-reader@1", output_ref=consensus["consensus.json"])],
             ["gxj_consensus"])
+
+    def test_a_walk_without_the_closeouts_reader_reads_each_job_as_the_closeout_does(self):
+        # The consensus binder walks with the default reader. A job whose sealed completion did not succeed is read
+        # by both as one that recorded no reading: its input under another name is not followed.
+        first = self.job("gxj_first", "rfd4-binder-design", [], {"first.json": self.cohort("A")})
+        middle = self.job("gxj_middle", "mpnn-sequence-design", [("designs", first["first.json"])],
+                          {"middle.json": self.cohort("A")})
+        fold = self.job("gxj_fold", "boltz2-fold", [("subject", middle["middle.json"])], {"fold.json": self.cohort("A")})
+        self.reseal("gxj_middle", lambda completion: completion.update(status="FAILED"))
+        chains, _ = self.chains()
+        self.assertEqual(chains["gxj_fold", "A"], ["gxj_middle", "gxj_fold"])
+        self.assertEqual([step["job_id"] for step in closeout._trace_lineage_chain(
+            self.conn, "gxj_fold", "boltz2-fold@1", output_ref=fold["fold.json"])], chains["gxj_fold", "A"])
 
 
 if __name__ == "__main__":

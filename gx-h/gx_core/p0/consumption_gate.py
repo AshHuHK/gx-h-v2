@@ -1702,8 +1702,12 @@ def _prepare_slice(conn, assets, run_id, artifact_ref, gate_result, eff_purpose,
         expected_sha256=digest, actor="gx_consumption_gate")
     try:
         # The same verified stage can be adopted by another connection/process after a replay or rollback.
+        # What each kept member is, read from that very member. A name can cover several structures, so this
+        # is paired with `selected_members` by position, as `kept` was built.
+        from adapters.scientific.method_contracts import member_entity_digest
         write_json_atomic(str(prepared.staging_dir / "plan.json"), {
             "sha256": digest, "bytes": prepared.bytes, "job": meta["job_id"], "selected_members": selected,
+            "selected_entities": [member_entity_digest(c) if isinstance(c, Mapping) else None for c in kept],
             "member_source_groups": _slice_member_groups(conn, run_id, artifact_ref, selected,
                                                          conn.execute("SELECT max(event_id) FROM events").fetchone()[0]),
             "parent_sha": parent_sha})
@@ -1780,13 +1784,11 @@ def materialize_filtered_cohort_if_needed(conn, run_id, artifact_ref, gate_resul
         if not artifact.reused:
             ensure_tables(conn)
             seq = conn.execute("SELECT max(event_id) FROM events WHERE run_id=?", (run_id,)).fetchone()[0]
-            # The slice is what a formal consumer reads, so its rows say what their members are, as the
-            # members of this very document say it. Without that, a consumer of the slice would again be
-            # told about every design that shares the backbone these members are keyed by.
-            from adapters.scientific.method_contracts import member_entity_digest
-            sliced = {str(c.get("member_id") or c.get("candidate_id") or ""): c
-                      for c in json.loads((folder / rel_path).read_text(encoding="utf-8")).get("candidates", ())
-                      if isinstance(c, Mapping)}
+            # The slice is what a formal consumer reads, so its rows say what their members are, as the plan
+            # read it from the members it kept. Without that, a consumer of the slice would again be told
+            # about every design that shares the backbone these members are keyed by. A plan prepared before
+            # this column read nothing, and leaves the rows as they were.
+            entities = plan.get("selected_entities") or [None] * len(plan["selected_members"])
             conn.executemany("""INSERT INTO p0_consumption_eligibility_log(
                 run_id, member_id, structure_sha256, criteria_sha256, downstream_purpose,
                 job_id, artifact_ref, output_name, cohort_artifact_ref, eligibility_status, reason,
@@ -1796,9 +1798,8 @@ def materialize_filtered_cohort_if_needed(conn, run_id, artifact_ref, gate_resul
                 [(run_id, m["member_id"], m["structure_sha256"], m["criteria_sha256"], purpose,
                   plan["job"] or "filtered_slice", artifact.artifact_ref, artifact.rel_path, artifact.artifact_ref,
                   f"filtered_eligible_view_from:{artifact_ref}", gate_result["eligibility_snapshot_digest"],
-                  seq, clock.now_iso(),
-                  member_entity_digest(sliced[m["member_id"]]) if m["member_id"] in sliced else None)
-                 for m in plan["selected_members"]])
+                  seq, clock.now_iso(), entity)
+                 for m, entity in zip(plan["selected_members"], entities)])
     return artifact.artifact_ref
 
 

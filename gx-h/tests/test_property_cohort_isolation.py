@@ -5,6 +5,7 @@ backbone's. Settling it, with or without a refuted member, leaves the first coho
 one member changes that member only. A cohort copied by a later job, without a member's refutation, does not clear
 that member. Every cohort is settled through the job service, so the structure verifier writes its rows.
 """
+import hashlib
 import json
 import tempfile
 import unittest
@@ -72,10 +73,13 @@ class Designs(unittest.TestCase):
                                "sha256": self.backbone["sha256"]}],
             staged_files={"candidate-cohort.json": json.dumps(doc).encode()})
         self.assertEqual(settled["status"], "SUCCEEDED")
-        # The verifier keys each member by the backbone it was designed on.
+        def keyed(candidate):
+            """The verifier keys a member by the structure it was designed on, not by one of its own."""
+            said = candidate.get("evaluation_lineage") or candidate.get("structure") or {}
+            return (str(candidate["member_id"]), said.get("input_structure_sha256") or said.get("sha256"), CRITERIA)
         keys = self.conn.execute("SELECT DISTINCT member_id, structure_sha256, criteria_sha256 "
                                  "FROM p0_consumption_eligibility_log WHERE job_id=?", (job,)).fetchall()
-        self.assertEqual(sorted(map(tuple, keys)), [(member, self.backbone["sha256"], CRITERIA) for member in MEMBERS])
+        self.assertEqual(sorted(map(tuple, keys)), sorted(set(map(keyed, doc["candidates"]))))
         ref, = self.conn.execute("SELECT artifact_ref FROM artifacts WHERE job_id=? "
                                  "AND rel_path='files/candidate-cohort.json'", (job,)).fetchone()
         return ref
@@ -267,6 +271,81 @@ class CohortCopies(Designs):
                                    scan(self.backbone["sha256"], {}, declared="ek-two")))
         self.assertEqual(self.entities("cand-001"), {None})
         self.assertEqual([told[member, False][0] for member in MEMBERS], ["ELIGIBLE", "INELIGIBLE_REJECTED"])
+
+    def structural(self, job, sequences, verdicts):
+        """Settle a cohort whose members publish coordinates of their own; return its cohort artifact."""
+        coordinates = {f"{member}.cif": BACKBONE.read_bytes() + b"\n#" + member.encode() + b"\n"
+                       for member in MEMBERS}
+        shas = {name: hashlib.sha256(data).hexdigest() for name, data in coordinates.items()}
+        doc = {"schema": "gx.candidate_cohort/4", "cohort_id": "structural", "target_id": "1QYS", "candidates": [
+            {"candidate_id": member, "member_id": member, "sequence": sequence, "chemistry": "linear",
+             "structure": {"format": "mmcif", "sha256": shas[f"{member}.cif"]},
+             **({"verdicts": {"overall_verdict": verdicts[member]}} if member in verdicts else {})}
+            for member, sequence in zip(MEMBERS, sequences)]}
+        settled = _run_real_job_settle(
+            self.conn, self.assets, run_id=self.run_id, job_id=job, capability_id="cohort-structures",
+            capability_version="1", outputs_contract=[
+                {"name": "candidate-cohort.json", "kind": "gx_candidate_cohort", "required": True},
+                *({"name": name, "kind": "mmcif_structure", "required": True} for name in coordinates)],
+            admission_inputs=[],
+            staged_files={"candidate-cohort.json": json.dumps(doc).encode(), **coordinates})
+        self.assertEqual(settled["status"], "SUCCEEDED")
+        ref, = self.conn.execute("SELECT artifact_ref FROM artifacts WHERE job_id=? "
+                                 "AND rel_path='files/candidate-cohort.json'", (job,)).fetchone()
+        return ref
+
+    def test_a_copy_that_re_declares_the_sequence_of_the_same_coordinates_does_not_clear_the_member(self):
+        """These members are keyed by coordinates of their own, so two rows of one member meet only by sharing
+        those coordinates. Saying the coordinates are a different molecule must not part the rows: a row keyed
+        by a structure of the member's own states no entity at all."""
+        self.structural("gxj_struct_1", ("ACDEFGHIKL", "MNPQRSTVWY"), {"cand-000": "REJECTED"})
+        stated = self.conn.execute("SELECT DISTINCT member_entity_sha256 FROM p0_consumption_eligibility_log "
+                                   "WHERE job_id='gxj_struct_1'").fetchall()
+        self.assertEqual([r[0] for r in stated], [None])
+        again = self.structural("gxj_struct_2", ("GGGGGGGGGG", "AAAAAAAAAA"), {})
+        told = self.told(again)
+        self.assertEqual([told[member, False][0] for member in MEMBERS], ["INELIGIBLE_REJECTED", "ELIGIBLE"])
+
+    def test_the_slice_of_one_name_over_two_backbones_keeps_each_record_with_its_own_member(self):
+        """A name can cover more than one member. Each slice row says what its own member is, so a refutation
+        of one of them still reaches the slice."""
+        other = self.enterContext(tempfile.TemporaryDirectory())
+        path = Path(other) / "backbone2.cif"
+        path.write_bytes(BACKBONE.read_bytes() + b"\n#second\n")
+        second = _publish_file(self.conn, self.assets, run_id=self.run_id, namespace=f"{self.run_id}/in",
+                               rel_path="backbone2.cif", src=path, kind="mmcif_structure", origin="INGEST")
+        def member(name, backbone, sequence, verdict=None):
+            evaluation = f"eval-{name}-{backbone[:8]}"
+            return {"candidate_id": name, "member_id": name, "evaluation_id": evaluation, "sequence": sequence,
+                    "chemistry": "linear", "eval_role": "sequence_design",
+                    "evaluation_lineage": {"evaluation_id": evaluation, "stage": "sequence_design",
+                                           "parent_match_type": "backbone_input",
+                                           "input_structure_sha256": backbone,
+                                           "evaluation_criteria_sha256": CRITERIA},
+                    **({"verdicts": {"overall_verdict": verdict}} if verdict else {})}
+        one, two = self.backbone["sha256"], second["sha256"]
+        doc = {"schema": "gx.candidate_cohort/4", "cohort_id": "two-backbones", "target_id": "1QYS",
+               "candidates": [member("cand-000", one, "ACDEFGHIKL"), member("cand-000", two, "MNPQRSTVWY"),
+                              member("cand-001", one, "GGGGGGGGGG", "REJECTED")]}
+        parent = self.design(12, {}, doc=doc)
+        decision = gate.check_artifact_consumable(
+            self.conn, self.run_id, parent, consumer_capability="collector@1",
+            consumption_path="direct_artifact_ref", explicit_purpose=gate.PURPOSE_BACKBONE)
+        self.assertTrue(decision["mixed_cohort_requires_slicing"])
+        sliced = gate.materialize_filtered_cohort_if_needed(
+            self.conn, self.run_id, parent, decision, purpose=gate.PURPOSE_BACKBONE)
+        rows = self.conn.execute("SELECT structure_sha256, member_entity_sha256 FROM p0_consumption_eligibility_log"
+                                 " WHERE artifact_ref=? AND member_id='cand-000' ORDER BY structure_sha256",
+                                 (sliced,)).fetchall()
+        # Two rows of one name, each with the entity of the member it was selected from.
+        self.assertEqual(len(rows), 2)
+        self.assertEqual(len({r[1] for r in rows}), 2)
+        self.assertNotIn(None, {r[1] for r in rows})
+        # A later design on the first backbone refutes the member the slice took from there.
+        self.design(13, {"cand-000": "CONTRADICTED"},
+                    doc={"schema": "gx.candidate_cohort/4", "cohort_id": "again", "target_id": "1QYS",
+                         "candidates": [member("cand-000", one, "ACDEFGHIKL", "CONTRADICTED")]})
+        self.assertEqual(self.told(sliced)["cand-000", True][0], "INELIGIBLE_CONTRADICTED")
 
     def test_a_cohort_whose_sequence_is_not_a_sequence_still_records_its_members(self):
         """A document the schema refuses is still settled, and its members are still recorded as unassessed:

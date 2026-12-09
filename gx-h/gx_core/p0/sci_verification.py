@@ -1926,9 +1926,6 @@ def verify_staged_job_outputs(
             gen_status = "ELIGIBLE"
             bb_status = "ELIGIBLE"
 
-        # What this member is, beside the name it is filed under. Two designs on one backbone name their
-        # members alike and are keyed by that backbone, so a reader needs this to tell their records apart.
-        member_entity = member_entity_digest(matched_cand) if isinstance(matched_cand, Mapping) else None
         for purpose, status in (
             (consumption_gate.PURPOSE_GENERAL, gen_status),
             (consumption_gate.PURPOSE_BACKBONE, bb_status),
@@ -1944,7 +1941,6 @@ def verify_staged_job_outputs(
                 "missing_dimensions": list(missing_dims),
                 "verified_dimensions": list(verified_dims),
                 "conformer_digest": measured["conformer_digest"],
-                "member_entity_sha256": member_entity,
             })
 
     # Strict single-candidate isolation for unmatched cohort members in a structural cohort:
@@ -1994,7 +1990,6 @@ def verify_staged_job_outputs(
                     "reason": reason_val,
                     "missing_dimensions": list(missing_d),
                     "verified_dimensions": [],
-                    "member_entity_sha256": member_entity_digest(cand),
                 })
 
     # Also check MPNN / sequence-design cohorts that have no structure outputs for receptor mutations
@@ -2017,7 +2012,9 @@ def verify_staged_job_outputs(
         for idx, cand in enumerate(cand_list):
             member_id = str(cand.get("member_id") or cand.get("candidate_id") or f"cand-{idx:03d}")
             # A sequence design has no structure of its own, so every row below is keyed by the backbone it
-            # was designed on. This says which design the row is about; the backbone cannot.
+            # was designed on. This says which design the row is about; the backbone cannot. Rows keyed by a
+            # structure of the member's own record nothing here: two of those meet only by sharing the
+            # coordinates, so an entity could only ever part a member from itself.
             seq_member_entity = member_entity_digest(cand)
             verdicts = cand.get("verdicts") if isinstance(cand.get("verdicts"), Mapping) else {}
             plugin_overall = str(verdicts.get("overall_verdict") or "").upper()

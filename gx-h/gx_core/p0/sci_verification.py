@@ -2012,9 +2012,11 @@ def verify_staged_job_outputs(
         for idx, cand in enumerate(cand_list):
             member_id = str(cand.get("member_id") or cand.get("candidate_id") or f"cand-{idx:03d}")
             # A sequence design has no structure of its own, so every row below is keyed by the backbone it
-            # was designed on. This says which design the row is about; the backbone cannot. Rows keyed by a
-            # structure of the member's own record nothing here: two of those meet only by sharing the
-            # coordinates, so an entity could only ever part a member from itself.
+            # was designed on. This says which design the row is about; the backbone cannot. The rows above
+            # record nothing here, and leaving a row without an entity is always the safe direction: a row
+            # with none is read together with every record of its key and the merge keeps the worst, so it
+            # can only block more. Writing one there would cost: a struct output is keyed by the member's
+            # own coordinates, where an entity can only part a member from itself.
             seq_member_entity = member_entity_digest(cand)
             verdicts = cand.get("verdicts") if isinstance(cand.get("verdicts"), Mapping) else {}
             plugin_overall = str(verdicts.get("overall_verdict") or "").upper()

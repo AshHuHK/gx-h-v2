@@ -542,7 +542,15 @@ def query(conn, run_id, brief, args):
     discovery = inputs.get("discovery_policy") == capability_views.DISCOVERY_POLICY
     keys = {"kind", "reference", "category", "query", "offset", "limit"}
     if discovery:
-        keys.update(("provider", "required_outputs"))
+        keys.update((
+            "provider",
+            "required_outputs",
+            "view",
+            "taxonomy_domain",
+            "taxonomy_activity",
+            "taxonomy_task",
+            "object_tag",
+        ))
     if args.keys() - keys:
         raise ScopeDenied("Catalog request is outside the current Run or tool contract")
     kind = args.get("kind")

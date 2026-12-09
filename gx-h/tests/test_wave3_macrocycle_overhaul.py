@@ -34,12 +34,12 @@ WAVE3_METHODS = {
 }
 
 EXPECTED_EVAL_CARDS = {
-    "macrocycle-stage1-filter@5",
-    "eval-macrocycle-profile-freeze@1",
+    "macrocycle-stage1-filter@7",
+    "eval-macrocycle-profile-freeze@2",
     "eval-macrocycle-af2-cyclic-refold@1",
-    "eval-macrocycle-orthogonal-consensus@1",
-    "eval-macrocycle-interface-developability@1",
-    "eval-protein-binder-standard@1",
+    "eval-macrocycle-orthogonal-consensus@3",
+    "eval-macrocycle-interface-developability@4",
+    "eval-protein-binder-standard@4",
 }
 
 EXPECTED_WORKFLOW_IDS = {
@@ -229,10 +229,11 @@ class Wave3MacrocycleOverhaulTests(unittest.TestCase):
 
         wf_res = catalog_index.query(conn, run_id, brief, {"kind": "all", "view": "workflow", "limit": 100}, inputs)
         wf_refs = {item["reference"] for item in wf_res.get("items", [])}
-        self.assertIn("macrocycle-design-playbook@2.0.0", wf_refs)
+        self.assertIn("macrocycle-design-playbook@2.2.0", wf_refs)
         pb_detail = catalog_index.query(conn, run_id, brief, {"reference": "macrocycle-design-playbook@2.0.0"}, inputs)
         self.assertIsInstance(pb_detail.get("workflow_card"), dict)
         self.assertEqual(len(pb_detail["workflow_card"].get("workflows", [])), 5)
+        self.assertEqual(pb_detail.get("verified_default_version"), "macrocycle-design-playbook@2.2.0")
 
     def test_05_adjudication_cross_target_stage1_conflict_and_anti_circular(self):
         schema_path = config.HARNESS_ROOT / "contracts" / "science_io.schema.json"

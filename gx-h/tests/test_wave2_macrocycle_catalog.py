@@ -60,13 +60,13 @@ class Wave2MacrocycleCatalogTests(unittest.TestCase):
 
             brief = {"scope": "run", "question": goal_text, "catalog_discovery": {"question": goal_text}}
             queries = [
-                ("環肽設計", {"rfd4-macrocycle-design@1", "rfpeptides-macrocycle-design@1", "rosetta-macrocycle-bridge@1"}),
+                ("環肽設計", {"rfd4-macrocycle-design@1", "rfpeptides-macrocycle-design@2", "rosetta-macrocycle-bridge@1"}),
                 ("RFD4 環肽", {"rfd4-macrocycle-design@1"}),
-                ("RFpeptides 環肽", {"rfpeptides-macrocycle-design@1"}),
-                ("鎖受體鏈 序列設計 MPNN", {"mpnn-sequence-design@2"}),
+                ("RFpeptides 環肽", {"rfpeptides-macrocycle-design@2"}),
+                ("鎖受體鏈 序列設計 MPNN", {"mpnn-sequence-design@3"}),
                 ("PyRosetta 閉環鬆弛", {"rosetta-macrocycle-bridge@1"}),
-                ("Protenix 環肽復折疊", {"protenix-macrocycle-cofold-eval@1"}),
-                ("AF3 環肽復折疊", {"af3-macrocycle-cofold-eval@1"}),
+                ("Protenix 環肽復折疊", {"protenix-20250630-macrocycle-cofold-eval@5"}),
+                ("AF3 環肽復折疊", {"af3-macrocycle-cofold-eval@2"}),
                 ("正交復折疊 環肽", {
                     "macrocycle-boltz2-cofold-eval@7",
                     "protenix-20250630-macrocycle-cofold-eval@5",
@@ -80,6 +80,16 @@ class Wave2MacrocycleCatalogTests(unittest.TestCase):
                     expected_refs.issubset(refs),
                     f"Query {q!r} missed {sorted(expected_refs - refs)} in page1={sorted(refs)}",
                 )
+            # Superseded & quarantined Wave 2 pins remain discoverable and selectable by exact reference lookup.
+            for legacy_ref in (
+                "rfpeptides-macrocycle-design@1",
+                "mpnn-sequence-design@2",
+                "af3-macrocycle-cofold-eval@1",
+                "protenix-macrocycle-cofold-eval@1",
+            ):
+                exact = catalog_index.query(conn, run_id, brief, {"kind": "method", "reference": legacy_ref}, inputs)
+                self.assertEqual(exact["reference"], legacy_ref)
+                self.assertEqual(exact["status"], "selectable")
 
             pi_method_scope.record(
                 conn,

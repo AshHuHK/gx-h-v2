@@ -802,8 +802,8 @@ class TestEnzymeStage2And3Plugins(unittest.TestCase):
                     ("酶底物共折叠催化几何", "eval-enzyme-holo@2"),
                     ("酶底物共折疊催化幾何", "eval-enzyme-holo@2"),
                     ("enzyme substrate cofold catalytic geometry", "eval-enzyme-holo@2"),
-                    ("上位效应联评", "enzyme-epistasis-review@1"),
-                    ("上位效應聯評", "enzyme-epistasis-review@1"),
+                    ("上位效应联评", "enzyme-epistasis-review@4"),
+                    ("上位效應聯評", "enzyme-epistasis-review@4"),
                     ("epistasis joint NLL", "enzyme-mpnn-epistasis@1"),
                 ]
                 for q_text, expected_cap in queries_expected:
@@ -813,6 +813,11 @@ class TestEnzymeStage2And3Plugins(unittest.TestCase):
                         for item in res.get("items", [])
                     ]
                     self.assertIn(expected_cap, hits, f"Query {q_text!r} missed {expected_cap}; got {hits}")
+                exact_epi = catalog_index.query(
+                    conn, "run-test", brief, {"kind": "method", "reference": "enzyme-epistasis-review@1"}, {}
+                )
+                self.assertEqual(exact_epi["reference"], "enzyme-epistasis-review@1")
+                self.assertEqual(exact_epi["verified_default_version"], "enzyme-epistasis-review@4")
 
                 # Verify zero pollution into regular macrocycle / protein-binder queries
                 mc_brief = {

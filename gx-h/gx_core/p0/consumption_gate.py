@@ -212,7 +212,7 @@ def ensure_tables(conn: sqlite3.Connection) -> None:
         """
     )
     present = {r[1] for r in conn.execute("PRAGMA table_info(p0_consumption_eligibility_log)")}
-    for column in ("scope_correction_json", "conformer_digest"):
+    for column in ("scope_correction_json", "conformer_digest", "member_entity_sha256"):
         if column not in present:
             conn.execute(f"ALTER TABLE p0_consumption_eligibility_log ADD COLUMN {column} TEXT")
     conn.execute(
@@ -605,8 +605,8 @@ def record_receipt_and_eligibility(
                 job_id, artifact_ref, output_name, cohort_artifact_ref,
                 eligibility_status, reason, missing_dimensions_json, verified_dimensions_json,
                 receipt_artifact_ref, receipt_sha256, settlement_event_id, recorded_at, scope_correction_json,
-                conformer_digest
-            ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                conformer_digest, member_entity_sha256
+            ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
             """,
             (
                 run_id,
@@ -628,6 +628,7 @@ def record_receipt_and_eligibility(
                 now,
                 json.dumps(correction, sort_keys=True) if correction else None,
                 entry.get("conformer_digest"),
+                entry.get("member_entity_sha256"),
             ),
         )
 
@@ -829,6 +830,8 @@ def _query_eligibility_rows(
                                           through_event=through_event, criteria_sha256=criteria_sha256)
         return [_raw_connectivity_projection(conn, run_id, row) for row in general]
     has_log = _has_table(conn, "p0_consumption_eligibility_log")
+    has_entity = has_log and "member_entity_sha256" in {
+        r[1] for r in conn.execute("PRAGMA table_info(p0_consumption_eligibility_log)")}
     strict_filter = (through_event is not None) or bool(criteria_sha256)
     if has_log:
         ev_clause = " AND settlement_event_id <= ?" if through_event is not None else ""
@@ -869,30 +872,43 @@ def _query_eligibility_rows(
             ).fetchall()
 
         if raw_rows:
-            keys = {
-                (r["member_id"], r["structure_sha256"], r["criteria_sha256"])
-                for r in raw_rows
-            }
+            # A member's records are the records of that same member. A sequence design has no structure of
+            # its own, so its rows are keyed by the backbone it was designed on: two designs on one backbone
+            # that name their members alike share both the name and the key, and neither says which member a
+            # row is about. `member_entity_sha256` does, so rows are kept apart only where both state an
+            # entity and the two differ. A row that states none joins every group of its key, so an old row,
+            # a gate slice, and a copy that dropped the sequence all keep the refutation recorded with them.
+            entities: dict[tuple[str, str, str], set[str]] = {}
+            for r in raw_rows:
+                key = (r["member_id"], r["structure_sha256"], r["criteria_sha256"])
+                entities.setdefault(key, set())
+                if has_entity and r["member_entity_sha256"]:
+                    entities[key].add(str(r["member_entity_sha256"]))
+            keys = sorted(((*key, entity) for key, found in entities.items() for entity in (sorted(found) or [None])),
+                          key=lambda k: (k[0], k[1], k[2], k[3] or ""))
             from . import v62_sources, v621_policy
             cursor = v62_sources.head_seq(conn) if through_event is None else through_event
             evidence = v62_sources.EvidenceQuery(conn, run_id, cursor, v621_policy.pinned(conn, run_id), "LEAD")
-            grouped: dict[tuple[str, str, str], list[dict[str, Any]]] = {}
-            for mid, ssha, csha in sorted(keys):
+            grouped: dict[tuple[str, str, str, str | None], list[dict[str, Any]]] = {}
+            for mid, ssha, csha, entity in keys:
+                en_clause = " AND (l.member_entity_sha256 IS NULL OR l.member_entity_sha256=?)" if entity else ""
+                en_args: tuple[Any, ...] = (entity,) if entity else ()
                 all_for_key = conn.execute(
                     f"""
                     SELECT l.* FROM p0_consumption_eligibility_log AS l
                     WHERE run_id=? AND downstream_purpose=? AND member_id=? AND structure_sha256=? AND criteria_sha256=?
+                    {en_clause}
                     AND NOT EXISTS (SELECT 1 FROM artifacts a WHERE a.artifact_ref=l.artifact_ref
                                     AND a.put_by='gx_consumption_gate')
                     {ev_clause}
                     ORDER BY settlement_event_id ASC, log_id ASC
                     """,
-                    (run_id, purpose, mid, ssha, csha, *ev_args),
+                    (run_id, purpose, mid, ssha, csha, *en_args, *ev_args),
                 ).fetchall()
                 valid = [dict(r) for r in all_for_key if not r["receipt_artifact_ref"] or
                          evidence.source(r["receipt_artifact_ref"]).reason_code != "SOURCE_RETRACTED"]
                 if valid:
-                    grouped[(mid, ssha, csha)] = valid
+                    grouped[mid, ssha, csha, entity] = valid
             merged_out = [_merge_eligibility_group(v) for v in grouped.values()]
             if member_id:
                 return [r for r in merged_out if r["member_id"] == member_id]

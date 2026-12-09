@@ -1314,7 +1314,8 @@ def verify_staged_job_outputs(
     total_origin_unplaced_sc = 0
     cross_clash_range = [0, 0]
 
-    from adapters.scientific.method_contracts import COFOLD_RELEASES, CLOSURE_OBSERVATION, apply_project_bond, closure_rule
+    from adapters.scientific.method_contracts import (COFOLD_RELEASES, CLOSURE_OBSERVATION, apply_project_bond,
+                                                      closure_rule, member_entity_digest)
     binding = layer1.get("science_contract", {}).get("claim_bindings", {}).get("frozen_closure_geometry")
     subjects = None
     if binding and binding["reader"] == CLOSURE_OBSERVATION:
@@ -1925,6 +1926,9 @@ def verify_staged_job_outputs(
             gen_status = "ELIGIBLE"
             bb_status = "ELIGIBLE"
 
+        # What this member is, beside the name it is filed under. Two designs on one backbone name their
+        # members alike and are keyed by that backbone, so a reader needs this to tell their records apart.
+        member_entity = member_entity_digest(matched_cand) if isinstance(matched_cand, Mapping) else None
         for purpose, status in (
             (consumption_gate.PURPOSE_GENERAL, gen_status),
             (consumption_gate.PURPOSE_BACKBONE, bb_status),
@@ -1940,6 +1944,7 @@ def verify_staged_job_outputs(
                 "missing_dimensions": list(missing_dims),
                 "verified_dimensions": list(verified_dims),
                 "conformer_digest": measured["conformer_digest"],
+                "member_entity_sha256": member_entity,
             })
 
     # Strict single-candidate isolation for unmatched cohort members in a structural cohort:
@@ -1989,6 +1994,7 @@ def verify_staged_job_outputs(
                     "reason": reason_val,
                     "missing_dimensions": list(missing_d),
                     "verified_dimensions": [],
+                    "member_entity_sha256": member_entity_digest(cand),
                 })
 
     # Also check MPNN / sequence-design cohorts that have no structure outputs for receptor mutations
@@ -2010,6 +2016,9 @@ def verify_staged_job_outputs(
 
         for idx, cand in enumerate(cand_list):
             member_id = str(cand.get("member_id") or cand.get("candidate_id") or f"cand-{idx:03d}")
+            # A sequence design has no structure of its own, so every row below is keyed by the backbone it
+            # was designed on. This says which design the row is about; the backbone cannot.
+            seq_member_entity = member_entity_digest(cand)
             verdicts = cand.get("verdicts") if isinstance(cand.get("verdicts"), Mapping) else {}
             plugin_overall = str(verdicts.get("overall_verdict") or "").upper()
             # 1) Explicit chain sequence map (`chain_sequences` / `sequences_by_chain`)
@@ -2082,6 +2091,7 @@ def verify_staged_job_outputs(
                         "downstream_purpose": purpose,
                         "eligibility_status": "INELIGIBLE_CONTRADICTED",
                         "reason": f"locked_receptor_mutated({mut_count}; {', '.join(mutated_chains)})",
+                        "member_entity_sha256": seq_member_entity,
                     })
             elif plugin_overall in ("REJECTED", "CONTRADICTED", "INSUFFICIENT_EVIDENCE", "UNASSESSED"):
                 status = (
@@ -2097,6 +2107,7 @@ def verify_staged_job_outputs(
                         "downstream_purpose": purpose,
                         "eligibility_status": status,
                         "reason": f"plugin_verdict={plugin_overall}",
+                        "member_entity_sha256": seq_member_entity,
                     })
             elif not schema_validation["valid"]:
                 for purpose in (consumption_gate.PURPOSE_GENERAL, consumption_gate.PURPOSE_BACKBONE):
@@ -2108,6 +2119,7 @@ def verify_staged_job_outputs(
                         "downstream_purpose": purpose,
                         "eligibility_status": "INELIGIBLE_UNASSESSED",
                         "reason": f"schema_validation_failed({'; '.join(schema_validation['errors'][:3])})",
+                        "member_entity_sha256": seq_member_entity,
                     })
             else:
                 for purpose in (consumption_gate.PURPOSE_GENERAL, consumption_gate.PURPOSE_BACKBONE):
@@ -2119,6 +2131,7 @@ def verify_staged_job_outputs(
                         "downstream_purpose": purpose,
                         "eligibility_status": "ELIGIBLE",
                         "reason": "verified_sequence_cohort_eligible",
+                        "member_entity_sha256": seq_member_entity,
                     })
 
     # Handle native empty cohort (`candidates == []`) explicitly so downstream converges to SKIPPED_UPSTREAM_EMPTY!

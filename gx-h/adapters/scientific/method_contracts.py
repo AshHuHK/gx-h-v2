@@ -1,6 +1,8 @@
 """Versioned scientific contributions for already sealed worker packages."""
 from __future__ import annotations
 
+import hashlib
+import json
 import math
 from typing import Any
 
@@ -8,6 +10,7 @@ from . import enzyme_claims
 from .cohort_identity import canonical_member
 
 CLOSURE = "gx.head_tail_distance/2"
+MEMBER_ENTITY = "gx.member_entity/1"
 CLOSURE_OBSERVATION = "gx.head_tail_distance/4"
 CONSENSUS_READER = "eval-macrocycle-orthogonal-consensus@3"
 CONSENSUS_VIEW = "gx.consensus_cohort_input/1"
@@ -106,6 +109,28 @@ def entity_key(candidate, chemistry, fallback, declared=None):
     if str(declared).startswith(("head_tail:", "typed_ring:")):
         return None
     return typed_key or declared
+
+
+def member_entity_digest(candidate):
+    """The SHA-256 of what a cohort member is made of, or None where the member states nothing about it.
+
+    `entity_key` is the one place that resolves a member's identity, and the closeout reads it under this
+    same head-to-tail reading, so a ring keeps its key when a later copy rotates it. What the member is
+    made of decides: a typed `member` or a `sequence`. `canonical_entity_key` answers only for a member
+    that carries neither, so a rewritten declaration cannot turn one molecule into another. A `member_id`
+    or `candidate_id` names a row inside its own cohort and is never an identity, so a member that states
+    none of the three has no digest at all.
+    """
+    lineage = candidate.get("evaluation_lineage") if isinstance(candidate.get("evaluation_lineage"), dict) else {}
+    sequence = candidate.get("sequence") or ""
+    if candidate.get("member") is None and not sequence:
+        key = candidate.get("canonical_entity_key") or lineage.get("canonical_entity_key")
+    else:
+        key = entity_key(candidate, "head_to_tail_amide", sequence or None)
+    if not key:
+        return None
+    payload = json.dumps([MEMBER_ENTITY, str(key)], ensure_ascii=False, separators=(",", ":"))
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
 
 
 def coordinate_binding(candidate, observed):

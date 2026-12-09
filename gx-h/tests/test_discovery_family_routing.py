@@ -13,6 +13,7 @@ from unittest.mock import patch
 from gx_core.errors import SchemaInvalid, ScopeDenied
 from gx_core.p0 import (
     capability_summary,
+    capability_views,
     catalog_index,
     research,
     v62_catalog,
@@ -264,6 +265,239 @@ class DiscoveryFamilyRoutingTests(unittest.TestCase):
         self.assertEqual(b2["version_status"], "verified_fallback")
         self.assertEqual(b2["verified_default_version"], "macrocycle-boltz2-cofold-eval@7")
         self.assertEqual(b2["verified_default_status"], "unavailable")
+
+    def _open_enzyme_run(self):
+        state = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        goal_text = (
+            "从“海藻糖水解生成葡萄糖”这个反应出发，自主寻找一种能催化它的面包酵母酶，"
+            "设计并比较几个单点变体，推荐一个最值得实验验证、可能在高温下持续催化的候选。"
+        )
+        cfg_path = state / "goal_config.json"
+        cfg_path.parent.mkdir(parents=True, exist_ok=True)
+        cfg_path.write_text(
+            json.dumps({"feature_flags": {"enable_formal_version_routing": True}}),
+            encoding="utf-8",
+        )
+        args = SimpleNamespace(
+            command="research",
+            state=state,
+            run_key="discovery-enzyme-ut",
+            run_id=None,
+            goal=goal_text,
+            goal_file=None,
+            goal_config=cfg_path,
+            research_effort="medium",
+            capability=None,
+            input=None,
+            timeout=0,
+        )
+        with patch.dict(os.environ, {"GX_CODEX_OFFLINE": "1"}):
+            started = research.execute(args, state)
+        run_id = started["run_id"]
+        conn = self.enterContext(closing(store.open_store(state / "gx.db")))
+        inputs = v62_catalog._inputs(conn, run_id)
+        brief = {
+            "run_id": run_id,
+            "scope": "run",
+            "goal": goal_text,
+            "question": goal_text,
+            "materials": [],
+            "catalog_discovery": {"question": goal_text},
+        }
+        return conn, run_id, brief, inputs, goal_text
+
+    def test_07_enzyme_chinese_goal_brief_and_query_preserve_domain_aliases(self):
+        conn, run_id, brief, inputs, goal_text = self._open_enzyme_run()
+
+        # Opening Brief must match raw Chinese clauses before family representative selection
+        # and score with _match_score so domain methods beat unrelated macrocycle cards.
+        summary = capability_summary.build_summary(conn, run_id, brief, inputs, scope="run")
+        self.assertLessEqual(capability_summary._byte_size(summary), capability_summary.MAX_SUMMARY_BYTES)
+        method_refs = [item["ref"] for item in summary["top_ready_methods"]]
+        self.assertEqual(method_refs[0], "yeast-reaction-index@2", f"Unexpected top_ready_methods={method_refs}")
+        self.assertIn("trehalase-assay-materials@1", method_refs[:3])
+        self.assertNotIn("rfd4-macrocycle-design@1", method_refs[:3])
+
+        skill_refs = [item["ref"] for item in summary["top_skills"]]
+        self.assertEqual(skill_refs[0], "enzyme-discovery-design-playbook@1.0.0", f"Unexpected top_skills={skill_refs}")
+        pb_refs = [ref for ref in skill_refs if ref.startswith("macrocycle-design-playbook@")]
+        self.assertLessEqual(len(pb_refs), 1)
+
+        # Formal catalog query with the full Chinese enzyme goal hits yeast-reaction-index@2 (1 slot)
+        # and trehalase methods rather than losing the family by collapsing to 0-match @3 first.
+        res = v62_catalog.query(conn, run_id, brief, {"kind": "method", "query": goal_text, "limit": 15})
+        refs = [item["reference"] for item in res["items"]]
+        self.assertEqual([r for r in refs if r.startswith("yeast-reaction-index@")], ["yeast-reaction-index@2"])
+        self.assertIn("trehalase-assay-materials@1", refs[:6])
+        self.assertIn("trehalase-parent-prepare@2", refs[:6])
+
+        # Formal object_tag=enzyme query succeeds and returns deduplicated families.
+        tag_res = v62_catalog.query(conn, run_id, brief, {"kind": "method", "object_tag": "enzyme", "limit": 40})
+        self.assertGreater(tag_res["total"], 10)
+        tag_fams = [it["reference"].split("@")[0] for it in tag_res["items"] if "@" in it["reference"]]
+        self.assertEqual(len(tag_fams), len(set(tag_fams)))
+
+        # Required outputs evidence contract stays intact on enzyme kinetic proxy queries.
+        req_res = v62_catalog.query(
+            conn,
+            run_id,
+            brief,
+            {
+                "kind": "method",
+                "query": "catapro-activity@1",
+                "required_outputs": ["n_scored", "paired_postheat_activity"],
+                "limit": 5,
+            },
+        )
+        catapro = next(it for it in req_res["items"] if it["reference"] == "catapro-activity@1")
+        self.assertEqual(catapro["output_fit"], "partial_or_missing")
+        self.assertEqual(catapro["required_outputs_missing"], ["paired_postheat_activity"])
+        self.assertEqual(
+            catapro["matching_output_evidence"]["n_scored"],
+            [{"output": "report.json", "nature": "model_prediction", "source_roles": ["panel", "assay"]}],
+        )
+
+    def test_08_enzyme_three_family_matrix_historical_and_fresh_authorization(self):
+        conn, run_id, brief, inputs, goal_text = self._open_enzyme_run()
+        fresh_opts = capability_views.active_options(conn, run_id, inputs)
+        fresh_scope = {
+            "enabled": set(),
+            "selectable": set(fresh_opts),
+            "disabled": set(),
+            "is_banned": lambda _c: False,
+        }
+
+        # --- Fresh 22d141c authorization ---
+        h_fresh = v62_catalog.query(conn, run_id, brief, {"kind": "method", "query": "horizyn1-author-search", "limit": 10})
+        self.assertEqual(
+            [it["reference"] for it in h_fresh["items"] if it["reference"].startswith("horizyn1-author-search@")],
+            ["horizyn1-author-search@3"],
+        )
+
+        g_fresh = v62_catalog.query(
+            conn, run_id, brief, {"kind": "method", "query": "glycosidase-activity-review", "limit": 10}
+        )
+        self.assertEqual(
+            [it["reference"] for it in g_fresh["items"] if it["reference"].startswith("glycosidase-activity-review@")],
+            ["glycosidase-activity-review@7"],
+        )
+        g4_detail = v62_catalog.query(conn, run_id, brief, {"kind": "method", "reference": "glycosidase-activity-review@4"})
+        self.assertEqual(g4_detail["version_status"], "verified_fallback")
+        self.assertEqual(g4_detail["verified_default_version"], "glycosidase-activity-review@7")
+
+        # Bare yeast-reaction-index dispatch still routes to @3 / site_unique_default; explicit @4 stays allowed.
+        r_yri, _, ref_yri, rec_yri = version_routing.resolve_with_receipt(
+            "yeast-reaction-index", fresh_scope, conn=conn, run_id=run_id
+        )
+        self.assertEqual(r_yri, "yeast-reaction-index@3")
+        self.assertIsNone(ref_yri)
+        self.assertEqual(rec_yri["resolution_source"], "site_unique_default")
+
+        r_g4, _, ref_g4, rec_g4 = version_routing.resolve_with_receipt(
+            "glycosidase-activity-review@4", fresh_scope, conn=conn, run_id=run_id
+        )
+        self.assertEqual(r_g4, "glycosidase-activity-review@4")
+        self.assertIsNone(ref_g4)
+        self.assertEqual(rec_g4["resolution_source"], "explicit_pin")
+
+        # --- Historical (4ad2bfb-like) authorization: glycosidase only @1..@4, yeast-reaction-index @2/@3 ---
+        hist_opts = {
+            k: v
+            for k, v in fresh_opts.items()
+            if k
+            not in {
+                "glycosidase-activity-review@5",
+                "glycosidase-activity-review@6",
+                "glycosidase-activity-review@7",
+                "yeast-reaction-index@1",
+            }
+        }
+        hist_scope = {
+            "enabled": set(),
+            "selectable": set(hist_opts),
+            "disabled": set(),
+            "is_banned": lambda _c: False,
+        }
+        with patch.object(capability_views, "active_options", return_value=hist_opts):
+            h_hist = v62_catalog.query(conn, run_id, brief, {"kind": "method", "query": "horizyn1-author-search", "limit": 10})
+            h_item = next(it for it in h_hist["items"] if it["reference"].startswith("horizyn1-author-search@"))
+            self.assertEqual(h_item["reference"], "horizyn1-author-search@3")
+            self.assertEqual(h_item["status"], "selectable")
+
+            y_hist = v62_catalog.query(conn, run_id, brief, {"kind": "method", "query": goal_text, "limit": 15})
+            y_items = [it for it in y_hist["items"] if it["reference"].startswith("yeast-reaction-index@")]
+            self.assertEqual([(it["reference"], it["status"]) for it in y_items], [("yeast-reaction-index@2", "selectable")])
+
+            g_hist = v62_catalog.query(
+                conn, run_id, brief, {"kind": "method", "query": "glycosidase-activity-review", "limit": 10}
+            )
+            g_item = next(it for it in g_hist["items"] if it["reference"].startswith("glycosidase-activity-review@"))
+            self.assertEqual(g_item["reference"], "glycosidase-activity-review@4")
+            self.assertEqual(g_item["status"], "selectable")
+
+            g7_hist = v62_catalog.query(conn, run_id, brief, {"kind": "method", "reference": "glycosidase-activity-review@7"})
+            self.assertEqual(g7_hist["status"], "catalog_only")
+            self.assertFalse(g7_hist["execution_granted"])
+            self.assertEqual(g7_hist["version_status"], "verified_default")
+
+        # Explicit @7 dispatch on historical scope fails outside_scope; bare family resolves in-scope @4.
+        r_g7_h, _, ref_g7_h, _ = version_routing.resolve_with_receipt(
+            "glycosidase-activity-review@7", hist_scope, conn=conn, run_id=run_id
+        )
+        self.assertIsNone(r_g7_h)
+        self.assertEqual(ref_g7_h, "outside_scope")
+
+        r_gbare_h, _, ref_gbare_h, _ = version_routing.resolve_with_receipt(
+            "glycosidase-activity-review", hist_scope, conn=conn, run_id=run_id
+        )
+        self.assertEqual(r_gbare_h, "glycosidase-activity-review@4")
+        self.assertIsNone(ref_gbare_h)
+
+    def test_09_empty_overview_deduplicates_families_retains_readonly_statuses_and_paginates(self):
+        conn, run_id, brief, inputs = self._open_gabarap_run()
+        walked = []
+        offset = 0
+        first15 = []
+        total = None
+        while True:
+            page = v62_catalog.query(conn, run_id, brief, {"kind": "all", "limit": 15, "offset": offset})
+            if total is None:
+                total = page["total"]
+                first15 = [it["reference"] for it in page["items"]]
+            walked.extend(page["items"])
+            if page["next_offset"] is None:
+                break
+            offset = page["next_offset"]
+
+        self.assertEqual(len(walked), total)
+        # AF2 takes at most 1 slot in the opening page instead of 4 duplicate versions.
+        af2_first15 = [ref for ref in first15 if ref.startswith("af2-macrocycle-cofold-eval@")]
+        self.assertEqual(af2_first15, ["af2-macrocycle-cofold-eval@4"])
+
+        # No versioned (kind, family, proposal_ref) appears with >1 distinct version across all pages.
+        versions_by_family: dict[tuple[str, str, str], set[str]] = {}
+        statuses: set[str] = set()
+        for item in walked:
+            statuses.add(str(item.get("status")))
+            ref = item["reference"]
+            if "@" in ref:
+                key = (str(item.get("kind") or ""), ref.split("@", 1)[0], str(item.get("proposal_ref") or ""))
+                versions_by_family.setdefault(key, set()).add(ref)
+        duplicates = {k: v for k, v in versions_by_family.items() if len(v) > 1}
+        self.assertEqual(duplicates, {}, f"Found duplicate versioned families in empty overview: {duplicates}")
+
+        # Browse-only items keep their original catalog_only / reference_only statuses.
+        self.assertIn("reference_only", statuses)
+        self.assertIn("catalog_only", statuses)
+
+        # Formal entry checks for CJK compound phrase and cross-lingual full-text recall.
+        tp_res = v62_catalog.query(conn, run_id, brief, {"kind": "all", "query": "環肽靶點的設計", "limit": 15})
+        tp_refs = [it["reference"] for it in tp_res["items"] if it["reference"].startswith("macrocycle-target-prep@")]
+        self.assertEqual(tp_refs, ["macrocycle-target-prep@5"])
+
+        ft_res = v62_catalog.query(conn, run_id, brief, {"kind": "all", "query": "全文", "limit": 15})
+        self.assertGreaterEqual(ft_res["total"], 7)
+        self.assertTrue(any("fetch" in it["reference"] or "fulltext" in it["reference"] for it in ft_res["items"]))
 
 
 if __name__ == "__main__":

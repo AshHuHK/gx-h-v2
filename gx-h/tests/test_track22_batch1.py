@@ -790,9 +790,10 @@ class Track22Batch1Tests(unittest.TestCase):
                 self.assertIn("-2.0", md)
                 self.assertIn("57.0", md)
 
-            # (d) Verify version_routing default + 127-plugin verify + zero .pyc
+            # (d) Verify the current route, the former release, and all installed package digests.
             vr = version_routing.routing_config()["families"]["enzyme-epistasis-review"]
-            self.assertEqual(vr["verified_default_version"], "enzyme-epistasis-review@4")
+            self.assertEqual(vr["verified_default_version"], "enzyme-epistasis-review@5")
+            self.assertIn("enzyme-epistasis-review@4", vr["verified_fallback_versions"])
             self.assertEqual(vr["legacy_verified_version"], "enzyme-epistasis-review@1")
             wp = json.loads((REPO_ROOT / "gx-h/config/workflow_packages.json").read_text(encoding="utf-8"))
             all_ids = [r["path"].replace("/", "@") for r in wp["plugins"]]

@@ -398,6 +398,9 @@
     "org.gx.enzyme-epistasis@1.4.0": [
       "enzyme-sa-mpnn@3",
       "enzyme-thermompnn@3"
+    ],
+    "org.gx.eval-enzyme-holo@1.1.0": [
+      "eval-enzyme-holo@3"
     ]
   },
   "enzyme_activity": {
@@ -467,6 +470,15 @@
     ],
     "org.gx.glycosidase-activity@1.6.0": [
       "glycosidase-activity-review@7"
+    ],
+    "org.gx.eval-enzyme-holo@1.1.0": [
+      "eval-enzyme-holo@3"
+    ],
+    "org.gx.glycosidase-activity@1.7.0": [
+      "glycosidase-activity-review@8"
+    ],
+    "org.gx.enzyme-epistasis@1.7.0": [
+      "enzyme-epistasis-review@5"
     ]
   },
   "trehalase_design": {

@@ -33,7 +33,7 @@ from pathlib import Path
 
 from gx_core import config, contracts
 from gx_core.capabilities import manifest as cap_manifest, shipped
-from gx_core.p0 import catalog_index, schema as p0_schema
+from gx_core.p0 import catalog_index, schema as p0_schema, version_routing
 from gx_core.persistence import store
 from gx_core.plugins import goal as goal_plugins, loader as plugin_loader
 from gx_core.plugins.catalog import Catalog, package_digest
@@ -786,6 +786,8 @@ class TestEnzymeStage2And3Plugins(unittest.TestCase):
                     "capability_collections": ["enzyme_mining", "public_databases", "enzyme_stability", "enzyme_activity"],
                     "capability_options": [],
                 }
+                holo = version_routing.family_declaration("eval-enzyme-holo")["verified_default"]
+                epistasis = version_routing.family_declaration("enzyme-epistasis-review")["verified_default"]
                 queries_expected = [
                     ("按反应挖酶", "enzyme-atlas-search@1"),
                     ("按反應挖酶", "enzyme-atlas-search@1"),
@@ -799,11 +801,11 @@ class TestEnzymeStage2And3Plugins(unittest.TestCase):
                     ("从头酶设计", "ligandmpnn-enzyme-design@2"),
                     ("從頭酶設計", "ligandmpnn-enzyme-design@2"),
                     ("de novo enzyme design", "ligandmpnn-enzyme-design@2"),
-                    ("酶底物共折叠催化几何", "eval-enzyme-holo@2"),
-                    ("酶底物共折疊催化幾何", "eval-enzyme-holo@2"),
-                    ("enzyme substrate cofold catalytic geometry", "eval-enzyme-holo@2"),
-                    ("上位效应联评", "enzyme-epistasis-review@4"),
-                    ("上位效應聯評", "enzyme-epistasis-review@4"),
+                    ("酶底物共折叠催化几何", holo),
+                    ("酶底物共折疊催化幾何", holo),
+                    ("enzyme substrate cofold catalytic geometry", holo),
+                    ("上位效应联评", epistasis),
+                    ("上位效應聯評", epistasis),
                     ("epistasis joint NLL", "enzyme-mpnn-epistasis@1"),
                 ]
                 for q_text, expected_cap in queries_expected:
@@ -817,7 +819,7 @@ class TestEnzymeStage2And3Plugins(unittest.TestCase):
                     conn, "run-test", brief, {"kind": "method", "reference": "enzyme-epistasis-review@1"}, {}
                 )
                 self.assertEqual(exact_epi["reference"], "enzyme-epistasis-review@1")
-                self.assertEqual(exact_epi["verified_default_version"], "enzyme-epistasis-review@4")
+                self.assertEqual(exact_epi["verified_default_version"], epistasis)
 
                 # Verify zero pollution into regular macrocycle / protein-binder queries
                 mc_brief = {
@@ -830,7 +832,7 @@ class TestEnzymeStage2And3Plugins(unittest.TestCase):
                     "enzyme-sa-mpnn@1", "enzyme-thermompnn@1", "enzyme-mpnn-epistasis@1",
                     "enzyme-epistasis-review@1", "enzyme-atlas-search@1", "enzyme-catalytic-motif-extract@1",
                     "ligandmpnn-enzyme-design@1", "ligandmpnn-enzyme-design@2",
-                    "eval-enzyme-holo@1", "eval-enzyme-holo@2",
+                    "eval-enzyme-holo@1", "eval-enzyme-holo@2", holo, epistasis,
                 }
                 for q_text in ("cyclic peptide binder design", "环肽结合剂设计", "protein binder design", "蛋白结合剂设计"):
                     res_mc = catalog_index.query(conn, "run-mc", mc_brief, {"query": q_text, "limit": 10}, {})

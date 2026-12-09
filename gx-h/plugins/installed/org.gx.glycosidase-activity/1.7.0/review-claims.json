@@ -1,0 +1,101 @@
+{
+  "version": "gx.glycosidase.review-claims/2",
+  "metric_scopes": {
+    "report.json": {
+      "n_target_observed_variants": "/target_endpoint_evaluation/target_endpoint"
+    }
+  },
+  "claim_dependencies": {
+    "report.json": {
+      "panel": {
+        "required_roles": [
+          "stability"
+        ],
+        "metrics": [
+          "n_variants"
+        ]
+      },
+      "training_overlap:activity_a": {
+        "required_roles": [
+          "activity_a"
+        ]
+      },
+      "training_overlap:activity_a:context": {
+        "required_roles": [
+          "activity_a",
+          "review_context"
+        ]
+      },
+      "training_overlap:activity_b": {
+        "required_roles": [
+          "activity_b"
+        ]
+      },
+      "training_overlap:activity_b:context": {
+        "required_roles": [
+          "activity_b",
+          "review_context"
+        ]
+      },
+      "training_overlap:temperature_model": {
+        "required_roles": [
+          "temperature_model"
+        ]
+      },
+      "training_overlap:temperature_model:context": {
+        "required_roles": [
+          "temperature_model",
+          "review_context"
+        ]
+      },
+      "model_ranking": {
+        "required_roles": [
+          "stability",
+          "activity_a",
+          "activity_b",
+          "temperature_model"
+        ]
+      },
+      "observations": {
+        "required_roles": [
+          "stability",
+          "measurements"
+        ],
+        "metrics": [
+          "n_observed_variants"
+        ]
+      },
+      "target_endpoint": {
+        "required_roles": [
+          "stability",
+          "measurements"
+        ],
+        "optional_roles": [
+          "review_context",
+          "assay"
+        ]
+      },
+      "paired_count": {
+        "required_roles": [
+          "stability",
+          "measurements"
+        ],
+        "optional_roles": [
+          "review_context",
+          "assay"
+        ],
+        "metrics": [
+          "n_target_observed_variants"
+        ],
+        "empty_population": {
+          "source_claim": "observations",
+          "count_fields": [
+            "n_cohorts",
+            "n_stage_cohorts",
+            "n_target_observed_variants"
+          ]
+        }
+      }
+    }
+  }
+}

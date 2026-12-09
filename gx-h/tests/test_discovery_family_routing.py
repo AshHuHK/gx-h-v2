@@ -404,7 +404,8 @@ class DiscoveryFamilyRoutingTests(unittest.TestCase):
             "is_banned": lambda _c: False,
         }
 
-        # --- Fresh 22d141c authorization ---
+        # Fresh authorization follows the same published default as dispatch.
+        current = version_routing.family_declaration("glycosidase-activity-review")["verified_default"]
         h_fresh = v62_catalog.query(conn, run_id, brief, {"kind": "method", "query": "horizyn1-author-search", "limit": 10})
         self.assertEqual(
             [it["reference"] for it in h_fresh["items"] if it["reference"].startswith("horizyn1-author-search@")],
@@ -416,11 +417,11 @@ class DiscoveryFamilyRoutingTests(unittest.TestCase):
         )
         self.assertEqual(
             [it["reference"] for it in g_fresh["items"] if it["reference"].startswith("glycosidase-activity-review@")],
-            ["glycosidase-activity-review@7"],
+            [current],
         )
         g4_detail = v62_catalog.query(conn, run_id, brief, {"kind": "method", "reference": "glycosidase-activity-review@4"})
         self.assertEqual(g4_detail["version_status"], "verified_fallback")
-        self.assertEqual(g4_detail["verified_default_version"], "glycosidase-activity-review@7")
+        self.assertEqual(g4_detail["verified_default_version"], current)
 
         # Bare yeast-reaction-index dispatch still routes to @3 / site_unique_default; explicit @4 stays allowed.
         r_yri, _, ref_yri, rec_yri = version_routing.resolve_with_receipt(
@@ -438,17 +439,10 @@ class DiscoveryFamilyRoutingTests(unittest.TestCase):
         self.assertEqual(rec_g4["resolution_source"], "explicit_pin")
 
         # --- Historical (4ad2bfb-like) authorization: glycosidase only @1..@4, yeast-reaction-index @2/@3 ---
-        hist_opts = {
-            k: v
-            for k, v in fresh_opts.items()
-            if k
-            not in {
-                "glycosidase-activity-review@5",
-                "glycosidase-activity-review@6",
-                "glycosidase-activity-review@7",
-                "yeast-reaction-index@1",
-            }
-        }
+        archived_activities = {f"glycosidase-activity-review@{v}" for v in (1, 2, 3, 4)}
+        hist_opts = {ref: option for ref, option in fresh_opts.items()
+                     if ref != "yeast-reaction-index@1" and
+                     (not ref.startswith("glycosidase-activity-review@") or ref in archived_activities)}
         hist_scope = {
             "enabled": set(),
             "selectable": set(hist_opts),
@@ -472,10 +466,10 @@ class DiscoveryFamilyRoutingTests(unittest.TestCase):
             self.assertEqual(g_item["reference"], "glycosidase-activity-review@4")
             self.assertEqual(g_item["status"], "selectable")
 
-            g7_hist = v62_catalog.query(conn, run_id, brief, {"kind": "method", "reference": "glycosidase-activity-review@7"})
-            self.assertEqual(g7_hist["status"], "catalog_only")
-            self.assertFalse(g7_hist["execution_granted"])
-            self.assertEqual(g7_hist["version_status"], "verified_default")
+            current_hist = v62_catalog.query(conn, run_id, brief, {"kind": "method", "reference": current})
+            self.assertEqual(current_hist["status"], "catalog_only")
+            self.assertFalse(current_hist["execution_granted"])
+            self.assertEqual(current_hist["version_status"], "verified_default")
 
         # Explicit @7 dispatch on historical scope fails outside_scope; bare family resolves in-scope @4.
         r_g7_h, _, ref_g7_h, _ = version_routing.resolve_with_receipt(

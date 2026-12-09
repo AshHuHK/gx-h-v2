@@ -1,0 +1,108 @@
+{
+  "entry_script": "job-scripts/eval_enzyme_holo.py",
+  "manifest": {
+    "capability_id": "eval-enzyme-holo",
+    "version": "3",
+    "kind": "SCIENTIFIC_TOOL",
+    "env_id": "control-plane-python",
+    "entry": {
+      "argv_template": [
+        "{env.python}",
+        "-I",
+        "-B",
+        "{entry_script}",
+        "--structure",
+        "{in.structure}",
+        "--catalytic-motif",
+        "{in.catalytic_motif}",
+        "--fold-provenance",
+        "{in.fold_provenance}",
+        "--apo-structure",
+        "{in.apo_structure}",
+        "--shared",
+        "{data.0}",
+        "--kabsch-mod",
+        "{data.1}",
+        "--motif-rmsd-max-angstrom",
+        "{param.motif_rmsd_max_angstrom}",
+        "--clash-cutoff-angstrom",
+        "{param.clash_cutoff_angstrom}",
+        "--metal-coordination-cutoff-angstrom",
+        "{param.metal_coordination_cutoff_angstrom}",
+        "--plddt-min-threshold",
+        "{param.plddt_min_threshold}",
+        "--out",
+        "{out.dir}"
+      ],
+      "cwd": "{out.dir}"
+    },
+    "parameter_defaults": {
+      "motif_rmsd_max_angstrom": 1.5,
+      "clash_cutoff_angstrom": 2.0,
+      "metal_coordination_cutoff_angstrom": 2.8,
+      "plddt_min_threshold": 70.0
+    },
+    "method_card": {
+      "family": "enzyme_activity",
+      "objective": "Evaluate predicted Holo or Apo enzyme structures (natural or de novo scaffolds) across four strictly segregated physical tiers: global_scaffold_fold, symmetry-aware motif_preorganization, holo_nac_geometry (metal coordination, clash <2.0 A rejection, NAC distance/angle windows; UNASSESSED on Apo-only), and independent experimental_catalysis, while enforcing templates=off and design_msa=empty anti-cheat audits on de novo scaffolds.",
+      "mechanism": "Reuses gx_struct_math.kabsch_align_proper (SO(3) det=+1) with symmetry-equivalent sidechain atom flips (ASP OD1/OD2, GLU OE1/OE2, ARG NH1/NH2, PHE/TYR CD/CE, VAL/LEU CG/CD), audits blind-fold provenance, rejects cross-interface clashes <2.0 A, and refuses to conflate computational geometry with wet-lab catalytic activity.",
+      "estimator": "Symmetry-invariant active-site heavy-atom RMSD (A), pLDDT, metal coordination distance, cross-interface clash count, NAC attack distance (A) and angle (deg), and segregated experimental catalysis denominator.",
+      "training_data_lineage": "Deterministic pure-Python SO(3) structural geometry audit; no ML weights."
+    },
+    "source": {
+      "path": "{harness}/plugins/installed/org.gx.eval-enzyme-holo/1.1.0/job-scripts/eval_enzyme_holo.py",
+      "sha256": "533f84fc86a4486d648d2415d3e5c84517d90e97cc8fb7483c4b46a73da3093f"
+    },
+    "licence": "GX release source.",
+    "licence_basis": "GX Python standard library + gx_struct_math read-only reuse.",
+    "resources": {
+      "cpu_threads": 1,
+      "memory_mib": 512,
+      "wall_seconds": 120
+    },
+    "weights": [],
+    "required_data": [
+      "{harness}/plugins/installed/org.gx.enzyme-panel/1.1.0/job-scripts/enzyme_panel_lib.py",
+      "{harness}/gx_libs/gx_struct_math/kabsch.py"
+    ],
+    "outputs": [
+      {
+        "name": "report.json",
+        "kind": "file:eval_enzyme_holo",
+        "required": true,
+        "nature": "analysis",
+        "media_type": "application/json",
+        "source_roles": [
+          "structure",
+          "catalytic_motif",
+          "fold_provenance"
+        ],
+        "metric_specs": {
+          "motif_heavy_atom_rmsd_angstrom": {
+            "reader": "json/1",
+            "op": "decimal/1",
+            "pointer": "/summary_metrics/motif_heavy_atom_rmsd_angstrom",
+            "unit": "A",
+            "places": 4,
+            "scope": {
+              "motif": "/motif_id",
+              "structure": "/structure_sha256"
+            }
+          },
+          "mean_plddt": {
+            "reader": "json/1",
+            "op": "decimal/1",
+            "pointer": "/summary_metrics/mean_plddt",
+            "unit": "pLDDT",
+            "places": 2,
+            "scope": {
+              "motif": "/motif_id",
+              "structure": "/structure_sha256"
+            }
+          }
+        }
+      }
+    ],
+    "limitations": "Evaluates static 3D structural and NAC geometry only; computational geometry never establishes experimental catalytic turnover."
+  }
+}

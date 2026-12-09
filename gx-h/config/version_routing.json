@@ -95,12 +95,15 @@
       "verification_summary": "Checks protected chain and fixed-site identity in returned samples and binds the actual input backbone."
     },
     "eval-enzyme-holo": {
-      "default_when_flag_off": "eval-enzyme-holo@2",
-      "candidate_newer_version": "eval-enzyme-holo@2",
-      "verified_default_version": "eval-enzyme-holo@2",
+      "default_when_flag_off": "eval-enzyme-holo@3",
+      "candidate_newer_version": "eval-enzyme-holo@3",
+      "verified_default_version": "eval-enzyme-holo@3",
       "compatibility_confirmed": true,
-      "verification_summary": "Binds the original structure, motif and fold provenance, and registers the declared decimal output measurements.",
-      "historical_bindings_preserved": true
+      "verification_summary": "Near-attack geometry is measured within the bound substrate instance. Experimental confirmation retains its supporting measurement source.",
+      "historical_bindings_preserved": true,
+      "verified_fallback_versions": [
+        "eval-enzyme-holo@2"
+      ]
     },
     "eval-macrocycle-profile-freeze": {
       "default_when_flag_off": true,
@@ -214,9 +217,10 @@
       "historical_bindings_preserved": true
     },
     "glycosidase-activity-review": {
-      "candidate_newer_version": "glycosidase-activity-review@7",
-      "verified_default_version": "glycosidase-activity-review@7",
+      "candidate_newer_version": "glycosidase-activity-review@8",
+      "verified_default_version": "glycosidase-activity-review@8",
       "verified_fallback_versions": [
+        "glycosidase-activity-review@7",
         "glycosidase-activity-review@6",
         "glycosidase-activity-review@5",
         "glycosidase-activity-review@4",
@@ -225,9 +229,9 @@
       ],
       "legacy_verified_version": "glycosidase-activity-review@1",
       "compatibility_confirmed": true,
-      "verification_summary": "Verified unified endpoint-domain validation across cohorts and stage_cohorts with invalid Km exclusion and retained raw provenance; earlier explicit and historical bindings remain available.",
+      "verification_summary": "Assay conditions, endpoint and stage are interpreted once for both model comparisons and reported observations.",
       "historical_bindings_preserved": true,
-      "default_when_flag_off": "glycosidase-activity-review@7"
+      "default_when_flag_off": "glycosidase-activity-review@8"
     },
     "rfpeptides-macrocycle-design": {
       "candidate_newer_version": "rfpeptides-macrocycle-design@2",
@@ -248,14 +252,15 @@
       "historical_bindings_preserved": true
     },
     "enzyme-epistasis-review": {
-      "candidate_newer_version": "enzyme-epistasis-review@4",
-      "verified_default_version": "enzyme-epistasis-review@4",
+      "candidate_newer_version": "enzyme-epistasis-review@5",
+      "verified_default_version": "enzyme-epistasis-review@5",
       "legacy_verified_version": "enzyme-epistasis-review@1",
       "compatibility_confirmed": true,
       "default_when_flag_off": true,
-      "verification_summary": "Verified new input and evidence handling; earlier explicit and historical bindings remain available.",
+      "verification_summary": "Reports target coverage from measured pairs and experimental epistasis from comparable, measured WT and variant quartets.",
       "historical_bindings_preserved": true,
       "verified_fallback_versions": [
+        "enzyme-epistasis-review@4",
         "enzyme-epistasis-review@3",
         "enzyme-epistasis-review@2"
       ]

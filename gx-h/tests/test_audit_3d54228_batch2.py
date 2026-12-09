@@ -207,7 +207,7 @@ class AuditBatch2EnzymeReviewV7(unittest.TestCase):
             for t in routed.values()
             if isinstance(t, dict) and "glycosidase-activity-review" in t
         )
-        self.assertEqual(default_cap, "glycosidase-activity-review@7")
+        self.assertEqual(default_cap, "glycosidase-activity-review@8")
 
         work = Path(self.enterContext(tempfile.TemporaryDirectory()))
         assay = json.loads(fixture._nth1_archived_files(work / "probe")["assay"].read_bytes())

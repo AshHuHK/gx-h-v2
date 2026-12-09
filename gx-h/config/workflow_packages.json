@@ -309,6 +309,10 @@
       "sha256": "b5476e65195a4a412148cef25affb4fa1cbd74a36c3d650b0b6e4dc2c5187bdc"
     },
     {
+      "path": "org.gx.glycosidase-activity/1.7.0",
+      "sha256": "b545c5d029c94e16afd12f8cb836f8b32a9ae0fd4226f9011bfd16902d443b59"
+    },
+    {
       "path": "org.gx.food-trehalase-design/1.0.0",
       "sha256": "daf2da3fd7e307565ce41f1d448ceb9a069825ca5059367d0ea801aefa617728"
     },
@@ -549,6 +553,10 @@
       "sha256": "fdbf73873be711fd73db204d9e8174f88c4547df7e347f8cb04a3e1ff589ccac"
     },
     {
+      "path": "org.gx.enzyme-panel/1.1.0",
+      "sha256": "26f97f8092b583003a8f1121e855ab5209d29f346a1021eea5a1a6d48e47de13"
+    },
+    {
       "path": "org.gx.enzyme-epistasis/1.0.0",
       "sha256": "fad2863c704b8c652bd051db3f836a1ab37baf55b707220e36484775286de3f9"
     },
@@ -563,6 +571,10 @@
     {
       "path": "org.gx.enzyme-epistasis/1.5.0",
       "sha256": "34bc5c1319746d4864a5d2ac56d0c19f30b082b037909b504d4f5cfd446833b4"
+    },
+    {
+      "path": "org.gx.enzyme-epistasis/1.7.0",
+      "sha256": "9be8bbeef8494a0351e5c692c28c8cbb1e65de5fe03edb7b3bb5081621c82254"
     },
     {
       "path": "org.gx.enzyme-epistasis/1.3.0",
@@ -591,6 +603,10 @@
     {
       "path": "org.gx.eval-enzyme-holo/1.0.1",
       "sha256": "00f798f370f347e29d5170663548936c0d739831f89e799c7e45ea41b682ba1a"
+    },
+    {
+      "path": "org.gx.eval-enzyme-holo/1.1.0",
+      "sha256": "714697dde14da4bf90c352b4d8ffb8bee9e0245702fdbd3dbd54b3a21659f6ae"
     },
     {
       "path": "org.gx.eval-enzyme-holo/1.0.0",
@@ -1118,6 +1134,9 @@
       "org.gx.enzyme-epistasis@1.4.0": [
         "enzyme-sa-mpnn@3",
         "enzyme-thermompnn@3"
+      ],
+      "org.gx.eval-enzyme-holo@1.1.0": [
+        "eval-enzyme-holo@3"
       ]
     },
     "enzyme_activity": {
@@ -1187,6 +1206,15 @@
       ],
       "org.gx.glycosidase-activity@1.6.0": [
         "glycosidase-activity-review@7"
+      ],
+      "org.gx.eval-enzyme-holo@1.1.0": [
+        "eval-enzyme-holo@3"
+      ],
+      "org.gx.glycosidase-activity@1.7.0": [
+        "glycosidase-activity-review@8"
+      ],
+      "org.gx.enzyme-epistasis@1.7.0": [
+        "enzyme-epistasis-review@5"
       ]
     },
     "trehalase_design": {

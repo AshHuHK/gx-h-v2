@@ -1,0 +1,75 @@
+{
+  "schema": "gx.plugin_catalog_taxonomy/1",
+  "methods": {
+    "eval-enzyme-holo@3": {
+      "views": [
+        "evaluation"
+      ],
+      "resource_form": "evaluator",
+      "implementation_mode": "deterministic_algorithm",
+      "step_purposes": [
+        "holo_catalytic_geometry_evaluation"
+      ],
+      "taxonomy_paths": [
+        {
+          "domain": "biocatalysis_and_enzyme_engineering",
+          "domain_zh": "生物催化与酶工程",
+          "activity": "catalytic_structure_and_activity_evaluation",
+          "activity_zh": "催化结构与活性评测",
+          "task": "holo_cofold_and_nac_geometry_audit",
+          "task_zh": "全酶Holo共折叠与准催化态NAC几何评测"
+        },
+        {
+          "domain": "biocatalysis_and_enzyme_engineering",
+          "domain_zh": "生物催化与酶工程",
+          "activity": "de_novo_enzyme_design",
+          "activity_zh": "从头酶支架设计",
+          "task": "de_novo_enzyme_blind_fold_audit",
+          "task_zh": "从头造酶无模板共折叠催化几何评测"
+        }
+      ],
+      "object_tags": [
+        "enzyme",
+        "酶",
+        "holo_enzyme",
+        "nac_geometry",
+        "catalytic_motif",
+        "de_novo_enzyme"
+      ],
+      "acts_on": {
+        "designed_entity": null,
+        "evaluated_entity": "holo_enzyme_structure"
+      },
+      "produces": {
+        "entity_type": "eval_enzyme_holo"
+      },
+      "optional_input_roles": [
+        "apo_structure"
+      ],
+      "extra_aliases": [
+        "酶底物共折叠催化几何",
+        "酶底物共折疊催化幾何",
+        "全酶共折叠评测",
+        "全酶共折疊評測",
+        "准催化态几何评测",
+        "準催化態幾何評測",
+        "enzyme substrate cofold catalytic geometry",
+        "holo NAC eval"
+      ],
+      "extra_tags": [
+        "eval_enzyme_holo",
+        "nac_geometry",
+        "motif_preorganization",
+        "blind_fold_audit",
+        "de_novo_enzyme"
+      ],
+      "extra_tags_zh": [
+        "酶底物共折叠催化几何",
+        "准催化态几何评测",
+        "催化基序预组织",
+        "从头酶设计",
+        "无模板盲折审计"
+      ]
+    }
+  }
+}

@@ -126,5 +126,76 @@ class DepositedPlaceholders(unittest.TestCase):
         self.assertEqual(placeholder_readings(sidechain)[1], (2, False, "UNASSESSED"), sidechain)
 
 
+TERMINAL = (5.0, 1.0, 7.0)
+
+
+def with_terminal_oxt(text, place):
+    """`text` with the serine's terminal OXT deposited once, at `place`."""
+    return text + f"ATOM 99 O OXT . SER P 1 P 1 {place[0]} {place[1]} {place[2]}\n"
+
+
+def chain_readings(text):
+    chain = parse_mmcif_text(text).chains["P"]
+    audit = check_clashes_and_hotspots(parse_mmcif_text(text), ligand_chain_id="P")
+    return dict(total=chain.total_sidechain_heavy_atoms, origin=chain.origin_unplaced_sidechain_atoms,
+                valid=chain.valid_sidechain_heavy_atoms, fraction=chain.valid_sidechain_atom_fraction,
+                backbone_only=chain.backbone_only_non_gly_residues, assessable=chain.all_atom_assessable,
+                clash=audit["all_atom_clash_status"])
+
+
+class PlaceholdersDepositedTogether(unittest.TestCase):
+    """Placeholders are atoms that can be deposited together at one point. A residue reduced to its backbone counts
+    once. The terminal OXT is never a present side-chain atom, so it never leaves the valid count."""
+
+    @settings(max_examples=10, deadline=None, derandomize=True, database=None)
+    @given(st.sampled_from((("AB", 1), ("ABC", 1), ("ABC", 2))))
+    def test_exclusive_alternates_at_each_others_points_are_not_placeholders(self, deposit):
+        # Both side-chain atoms are deposited under every alternate, at points that are each other's under other
+        # alternates (a side-chain flip with swapped coordinates). Under no alternate do the two share a point.
+        alternates, shift = deposit
+        points = (SHARED, ELSEWHERE, APART)[:len(alternates)]
+        sidechain = {"CB": [(alternate, points[i]) for i, alternate in enumerate(alternates)],
+                     "OG": [(alternate, points[(i + shift) % len(points)]) for i, alternate in enumerate(alternates)]}
+        self.assertEqual(chain_readings(serine(sidechain)),
+                         dict(total=2, origin=0, valid=2, fraction=1.0, backbone_only=0, assessable=True, clash="PASS"),
+                         sidechain)
+
+    @settings(max_examples=6, deadline=None, derandomize=True, database=None)
+    @given(st.sampled_from("BC"))
+    def test_atoms_deposited_under_one_alternate_at_one_point_are_placeholders(self, alternate):
+        # Under alternate A each side-chain atom has its own point; under the other alternate both sit at one point.
+        sidechain = {"CB": [("A", ELSEWHERE), (alternate, SHARED)], "OG": [("A", APART), (alternate, SHARED)]}
+        self.assertEqual(chain_readings(serine(sidechain)),
+                         dict(total=2, origin=2, valid=0, fraction=0.0, backbone_only=1, assessable=False,
+                              clash="UNASSESSED"), sidechain)
+
+    @settings(max_examples=12, deadline=None, derandomize=True, database=None)
+    @given(st.tuples(*(st.sampled_from(((("", SHARED),), (("", SHARED), ("", UNLOCATED)), (("", UNLOCATED), ("", SHARED))))
+                       for _ in SIDECHAIN)))
+    def test_a_residue_reduced_to_its_backbone_is_counted_once(self, copies):
+        # Every side-chain atom has a located copy at one shared point, with or without an unlocated copy at its
+        # address. Whether the residue is found without a present side chain or with only placeholders, it is one.
+        sidechain = dict(zip(SIDECHAIN, map(list, copies)))
+        readings = chain_readings(serine(sidechain))
+        self.assertEqual({key: readings[key] for key in ("origin", "valid", "fraction", "backbone_only", "assessable", "clash")},
+                         dict(origin=2, valid=0, fraction=0.0, backbone_only=1, assessable=False, clash="UNASSESSED"),
+                         sidechain)
+
+    @settings(max_examples=16, deadline=None, derandomize=True, database=None)
+    @given(st.sets(st.sampled_from(("CB", "OG", "OXT"))))
+    def test_the_terminal_oxt_is_never_present_so_it_never_leaves_the_valid_count(self, at_shared):
+        # CB, OG and the terminal OXT each sit at a point of their own or at one shared point. The atoms that share
+        # the point are placeholders; of them only CB and OG are present side-chain atoms and leave the valid count.
+        own = {"CB": ELSEWHERE, "OG": APART, "OXT": TERMINAL}
+        place = {name: SHARED if name in at_shared else point for name, point in own.items()}
+        text = with_terminal_oxt(serine({name: [("", place[name])] for name in SIDECHAIN}), place["OXT"])
+        placeholders = at_shared if len(at_shared) > 1 else set()
+        valid = len(set(SIDECHAIN) - placeholders)
+        self.assertEqual(chain_readings(text),
+                         dict(total=2, origin=len(placeholders), valid=valid, fraction=valid / 2,
+                              backbone_only=int(len(placeholders) == 3), assessable=valid > 0,
+                              clash="PASS" if valid else "UNASSESSED"), sorted(at_shared))
+
+
 if __name__ == "__main__":
     unittest.main()

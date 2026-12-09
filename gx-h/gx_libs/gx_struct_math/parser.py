@@ -1,7 +1,7 @@
 """GX structural records derived from Gemmi CIF data and deposited PDB coordinates."""
 from __future__ import annotations
 
-from collections import Counter, defaultdict
+from collections import defaultdict
 from dataclasses import dataclass, field, replace
 import math
 from pathlib import Path
@@ -94,6 +94,16 @@ class AtomRecord:
 
 def _alt_order(alt):
     return (bool(alt), alt != "A", alt)
+
+
+def _together(choices, others):
+    """Whether two placements of `ResidueRecord.heavy_placements` can be deposited together.
+
+    Each placement exists under its local choices. As in the clash counts, two placements coexist unless together they
+    give one choice two values, so exclusive alternates of a residue are never together.
+    """
+    joint = choices | others
+    return len({choice for choice, _ in joint}) == len(joint)
 
 
 @dataclass
@@ -521,7 +531,7 @@ def _finalize_chains(
         ch_total_sc = 0
         ch_expected_sc = 0
         ch_omitted_sc = 0
-        ch_bb_only_nongly = 0
+        backbone_only: set[int] = set()  # non-Gly residues reduced to their backbone, each counted once
         ch_origin_sc = 0
         ch_occ0_bb = 0
         present_sidechains: dict[int, set[str]] = {}
@@ -590,7 +600,7 @@ def _finalize_chains(
                 if res_exp_sc > res_present_sc:
                     ch_omitted_sc += (res_exp_sc - res_present_sc)
                 if res_exp_sc > 0 and res_valid_sc == 0:
-                    ch_bb_only_nongly += 1
+                    backbone_only.add(res.index)
                 residues.append(res)
 
         if not residues:
@@ -598,20 +608,27 @@ def _finalize_chains(
 
         # Placement diagnostics count coincident sites across distinct atoms; every site
         # remains available for explicit endpoint measurements, irrespective of position.
-        # Every deposited placement counts: an atom is a placeholder if any of its placements is.
-        placements = {res.index: [atom for atom, _ in res.heavy_placements({}) if not atom.is_backbone]
+        # Every deposited placement counts: an atom is a placeholder if any of its placements shares its point with a
+        # placement of another atom that can be deposited together with it.
+        placements = {res.index: [(atom, choices) for atom, choices in res.heavy_placements({}) if not atom.is_backbone]
                       for res in residues}
-        repeated = Counter(coord for coord, _ in {(atom.coord, (index, atom.atom_name))
-                                                  for index, atoms in placements.items() for atom in atoms})
+        at_point = defaultdict(list)
+        for index, deposited in placements.items():
+            for atom, choices in deposited:
+                at_point[atom.coord].append(((index, atom.atom_name), choices))
         for res in residues:
             sidechains = placements[res.index]
-            res.unplaced_origin_atoms = {a.atom_name: a for a in sidechains if repeated[a.coord] > 1}
+            res.unplaced_origin_atoms = {
+                atom.atom_name: atom for atom, choices in sidechains
+                if any(other != (res.index, atom.atom_name) and _together(choices, theirs)
+                       for other, theirs in at_point[atom.coord])}
             ch_origin_sc += len(res.unplaced_origin_atoms)
             # Only a placeholder that was counted as present above leaves the valid count.
             ch_valid_sc -= len(present_sidechains[res.index] & res.unplaced_origin_atoms.keys())
-            if sidechains and len({a.atom_name for a in sidechains}) == len(res.unplaced_origin_atoms):
-                ch_bb_only_nongly += 1
+            if sidechains and len({atom.atom_name for atom, _ in sidechains}) == len(res.unplaced_origin_atoms):
+                backbone_only.add(res.index)
         total_origin_sc += ch_origin_sc
+        ch_bb_only_nongly = len(backbone_only)
 
         valid_bb_frac = (ch_valid_bb / ch_expected_bb) if ch_expected_bb > 0 else 0.0
         sc_denom = max(ch_total_sc, ch_expected_sc)

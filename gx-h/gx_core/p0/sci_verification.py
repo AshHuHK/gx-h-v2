@@ -1692,6 +1692,8 @@ def verify_staged_job_outputs(
                 "origin_unplaced_sidechain_atoms": origin_sc,
                 "occupancy_zero_backbone_atoms": lig_ch.occupancy_zero_backbone_atoms,
                 "all_atom_assessable": lig_ch.all_atom_assessable,
+                "has_non_backbone_sidechains": lig_ch.has_non_backbone_sidechains,
+                "sidechain_completeness": lig_ch.sidechain_completeness,
             }
 
             if target_only:
@@ -1709,10 +1711,36 @@ def verify_staged_job_outputs(
             valid_bb_frac = min(r["valid_backbone_fraction"] for r in summaries)
             valid_sc_frac = min(r["valid_sidechain_atom_fraction"] for r in summaries)
             origin_sc = sum(r["origin_unplaced_sidechain_atoms"] for r in summaries)
-            lig_summary = {"all_atom_assessable": all(r["all_atom_assessable"] for r in summaries)}
-            chirality_rep = {key: sum(r["chirality"][key] for r in reports)
-                             for key in ("inverted_centers", "evaluated_centers", "proxy_residue_substitution_count")}
-            chiral_inv = chirality_rep["inverted_centers"]
+            lig_summary = {
+                "all_atom_assessable": all(r["all_atom_assessable"] for r in summaries),
+                "has_non_backbone_sidechains": all(
+                    r.get("has_non_backbone_sidechains", r["all_atom_assessable"]) for r in summaries
+                ),
+                "sidechain_completeness": (
+                    "BACKBONE_ONLY" if any(r.get("sidechain_completeness") == "BACKBONE_ONLY" for r in summaries)
+                    else ("PARTIAL" if any(r.get("sidechain_completeness") == "PARTIAL" for r in summaries)
+                          else "COMPLETE")
+                ),
+            }
+            chiral_verdicts = [str((r["chirality"] or {}).get("verdict") or "UNASSESSED").upper() for r in reports]
+            chiral_inv = sum(r["chirality"]["inverted_centers"] for r in reports)
+            if chiral_inv > 0 or any(v == "CONTRADICTED" for v in chiral_verdicts):
+                agg_chiral_verdict = "CONTRADICTED"
+            elif any(v == "UNASSESSED" for v in chiral_verdicts):
+                agg_chiral_verdict = "UNASSESSED"
+            elif chiral_verdicts and all(v == "NOT_APPLICABLE" for v in chiral_verdicts):
+                agg_chiral_verdict = "NOT_APPLICABLE"
+            elif chiral_verdicts and all(v in ("PASS", "NOT_APPLICABLE") for v in chiral_verdicts):
+                agg_chiral_verdict = "PASS"
+            else:
+                agg_chiral_verdict = "UNASSESSED"
+            chirality_rep = {
+                "verdict": agg_chiral_verdict,
+                **{key: sum(r["chirality"].get(key, 0) for r in reports)
+                   for key in ("expected_centers", "evaluated_centers", "unassessed_centers",
+                               "inverted_centers", "near_planar_centers", "missing_cb_centers",
+                               "unmodeled_chiral_centers", "proxy_residue_substitution_count")},
+            }
             proxy_subs = chirality_rep["proxy_residue_substitution_count"]
             low, high = map(sum, zip(*(r["backbone_clash_range"] for r in reports)))
             clash_rep = {"intra_ring_backbone_clash_count": low if low == high else None,
@@ -1799,11 +1827,15 @@ def verify_staged_job_outputs(
         target_closure_unassessed = any(item.get("verdict") == "UNASSESSED" for item in target_closures.values())
         bb_clash_failed = bool(clash_rep and clash_rep.get("backbone_clash_status") == "FAIL")
         lig_all_atom_ok = bool(lig_summary and lig_summary.get("all_atom_assessable") is True)
+        lig_operational_sc_ok = bool(
+            lig_summary and lig_summary.get("has_non_backbone_sidechains", lig_all_atom_ok) is True
+        )
+        chiral_verdict = str((chirality_rep or {}).get("verdict") or "").upper()
         missing_dims: list[str] = []
         verified_dims: list[str] = []
         if rec_report is not None and rec_mutations == 0:
             verified_dims.append("receptor_conservation")
-        if chirality_rep is not None and chiral_inv == 0:
+        if chirality_rep is not None and chiral_verdict == "PASS":
             verified_dims.append("chirality")
         if closure_rep is not None and (closure_verdict == "PASS" or not closure_required):
             verified_dims.append("closure")
@@ -1823,7 +1855,7 @@ def verify_staged_job_outputs(
             missing_dims.append("ligand_chain_unresolved")
         if closure_unassessed or target_closure_unassessed:
             missing_dims.append("closure_endpoints")
-        if lig_summary is not None and not lig_all_atom_ok:
+        if lig_summary is not None and not lig_operational_sc_ok:
             missing_dims.append("all_atom_sidechains")
 
         if (
@@ -1914,7 +1946,7 @@ def verify_staged_job_outputs(
             )
             gen_status = "BACKBONE_ONLY_ELIGIBLE"
             bb_status = "BACKBONE_ONLY_ELIGIBLE"
-        elif lig_summary is not None and not lig_all_atom_ok:
+        elif lig_summary is not None and not lig_operational_sc_ok:
             reason_str = (
                 f"incomplete_sidechain_atoms(valid_sidechain_atom_fraction={valid_sc_frac}); "
                 "all_atom_clash=UNASSESSED"

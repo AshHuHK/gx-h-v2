@@ -23,7 +23,7 @@ L_AA_3TO1: dict[str, str] = {
 D_AA_3TO1: dict[str, str] = {
     "DAL": "A", "DAR": "R", "DSG": "N", "DAS": "D", "DCY": "C",
     "DGN": "Q", "DGL": "E", "DHI": "H", "DIL": "I", "DLE": "L",
-    "DLY": "K", "MED": "M", "DME": "M", "DPN": "F", "DPH": "F",
+    "DLY": "K", "MED": "M", "DPN": "F",
     "DPR": "P", "DSN": "S", "DSE": "S", "DTH": "T", "DTR": "W",
     "DTY": "Y", "DVA": "V",
 }
@@ -31,21 +31,44 @@ D_AA_3TO1: dict[str, str] = {
 ALL_AA_3TO1: dict[str, str] = {**L_AA_3TO1, **D_AA_3TO1}
 
 # Expected sidechain heavy atom counts for canonical L-AAs, D-AAs, and common CCD residues
+# (heavy atoms excluding backbone N, CA, C, O and terminal OXT).
 CANONICAL_SIDECHAIN_HEAVY: dict[str, int] = {
     # Standard L-amino acids
     "GLY": 0, "ALA": 1, "SER": 2, "CYS": 2, "VAL": 3, "THR": 3, "PRO": 3,
     "ILE": 4, "LEU": 4, "ASP": 4, "ASN": 4, "MET": 4, "GLU": 5, "GLN": 5,
     "LYS": 5, "HIS": 6, "PHE": 7, "ARG": 7, "TYR": 8, "TRP": 10,
-    "MSE": 4, "SEC": 2, "PYL": 12,
+    "MSE": 4, "SEC": 2, "PYL": 13,
     # D-amino acids (PDB CCD)
-    "DAL": 1, "DSN": 2, "DSE": 2, "DCY": 2, "DVA": 3, "DTH": 3, "DPR": 3,
-    "DIL": 4, "DLE": 4, "DAS": 4, "DSG": 4, "MED": 4, "DME": 4, "DGL": 5,
-    "DGN": 5, "DLY": 5, "DHI": 6, "DPN": 7, "DPH": 7, "DAR": 7, "DTY": 8,
+    "DAL": 1, "DSN": 2, "DSE": 3, "DCY": 2, "DVA": 3, "DTH": 3, "DPR": 3,
+    "DIL": 4, "DLE": 4, "DAS": 4, "DSG": 4, "MED": 4, "DGL": 5,
+    "DGN": 5, "DLY": 5, "DHI": 6, "DPN": 7, "DAR": 7, "DTY": 8,
     "DTR": 10,
     # Common non-canonical / modified CCD amino acids
     "NLE": 4, "ORN": 4, "DAB": 3, "AIB": 2, "SAR": 1, "HYP": 4,
     "MLY": 7, "M3L": 8, "SEP": 6, "TPO": 7, "PTR": 12, "CSO": 3, "ABA": 2,
 }
+
+_NON_POLYMER_ENTITY_TYPES = frozenset({"non-polymer", "water"})
+
+
+def _residue_identity(comp_id: str) -> tuple[str | None, str | None]:
+    """Return (one_letter, declared_chirality) using Gemmi's built-in residue table first,
+    then GX's CCD-verified amino-acid tables for modified residues Gemmi does not tabulate."""
+    c = comp_id.upper()
+    if c == "GLY":
+        return "G", "ACHIRAL"
+    tab = gemmi.find_tabulated_residue(c)
+    if tab.found() and tab.is_amino_acid():
+        letter = (tab.one_letter_code or "").strip().upper() or ALL_AA_3TO1.get(c)
+        if tab.kind == gemmi.ResidueKind.AAD:
+            return letter, "D"
+        if tab.kind == gemmi.ResidueKind.AA:
+            return letter, "L"
+    if c in D_AA_3TO1:
+        return D_AA_3TO1[c], "D"
+    if c in L_AA_3TO1:
+        return L_AA_3TO1[c], "L"
+    return None, None
 
 
 @dataclass(frozen=True)
@@ -119,8 +142,13 @@ class ResidueRecord:
     unplaced_origin_atoms: dict[str, AtomRecord] = field(default_factory=dict)
     occupancy_zero_backbone_atoms: int = 0
     has_oxt: bool = False
+    entity_type: str = ""
     sites: dict[tuple[str, str], AtomRecord] = field(default_factory=dict)
     alternatives: dict[tuple[str, str], tuple[AtomRecord, ...]] = field(default_factory=dict)
+
+    @property
+    def is_non_polymer(self) -> bool:
+        return self.entity_type.lower() in _NON_POLYMER_ENTITY_TYPES
 
     def applicable_placements(self, name: str, alt: str) -> tuple[AtomRecord, ...]:
         """Every deposited placement of this specific atom instance; blank sites are shared."""
@@ -144,21 +172,17 @@ class ResidueRecord:
 
     @property
     def one_letter(self) -> str:
-        c = self.comp_id.upper()
-        if c in ALL_AA_3TO1:
-            return ALL_AA_3TO1[c]
-        return "X"
+        if self.is_non_polymer:
+            return "X"
+        letter, _ = _residue_identity(self.comp_id)
+        return letter if letter else "X"
 
     @property
     def declared_chirality(self) -> str | None:
-        c = self.comp_id.upper()
-        if c == "GLY":
-            return "ACHIRAL"
-        if c in D_AA_3TO1:
-            return "D"
-        if c in L_AA_3TO1:
-            return "L"
-        return None
+        if self.is_non_polymer:
+            return None
+        _, chirality = _residue_identity(self.comp_id)
+        return chirality
 
     def heavy_placements(self, domains, *, altloc=""):
         """Yield each deposited heavy atom and the local choices under which it exists."""
@@ -236,7 +260,10 @@ class ChainRecord:
     valid_sidechain_atom_fraction: float | None = None
     occupancy_zero_backbone_atoms: int = 0
     all_atom_assessable: bool = True
+    has_non_backbone_sidechains: bool = True
+    sidechain_completeness: str = "COMPLETE"
     label_entity_id: str = ""
+    entity_type: str = ""
     has_explicit_label_seq: bool = False
     construct_positions: dict[int, str] = field(default_factory=dict)
     construct_length: int | None = None
@@ -482,6 +509,7 @@ def _finalize_chains(
     construct_by_label_asym: Mapping[str, dict[int, str]] | None = None,
     construct_by_entity: Mapping[str, dict[int, str]] | None = None,
     entity_by_label_asym: Mapping[str, str] | None = None,
+    entity_type_by_id: Mapping[str, str] | None = None,
 ) -> tuple[dict[str, ChainRecord], int, int]:
     """Build a polymer coordinate view while retaining deposited atom variants on each residue."""
     chain_order: list[str] = []
@@ -553,16 +581,24 @@ def _finalize_chains(
                     sites[key] = min(group, key=lambda a: a.serial)
                 chosen_by_name.setdefault(key[0], key)
 
+            res_label_asym = alist[0].label_asym_id or chain_label_map[cid]
+            res_entity_id = alist[0].label_entity_id or (entity_by_label_asym or {}).get(res_label_asym, "")
+            res_entity_type = (entity_type_by_id or {}).get(res_entity_id, "")
             res = ResidueRecord(
                 index=len(residues),
                 comp_id=comp_id,
                 auth_asym_id=cid,
-                label_asym_id=alist[0].label_asym_id or chain_label_map[cid],
+                label_asym_id=res_label_asym,
                 auth_seq_id=auth_seq,
                 label_seq_id=label_seq,
                 ins_code=ins_code,
+                entity_type=res_entity_type,
                 sites=sites, alternatives=alternatives,
             )
+            if res.is_non_polymer:
+                # Non-polymer ligands/solvents stay in raw_atoms for geometry checks,
+                # never entering polymer peptide sequence, chirality, or sidechain counts.
+                continue
 
             res_valid_sc = 0
             res_present_sc = 0
@@ -589,7 +625,7 @@ def _finalize_chains(
                     res_valid_sc += 1
                     present.add(aname)
 
-            if BACKBONE_ATOMS.intersection(chosen_by_name) or comp_id.upper() in ALL_AA_3TO1:
+            if BACKBONE_ATOMS.intersection(chosen_by_name) or _residue_identity(comp_id)[0] is not None:
                 ch_expected_bb += 4
                 theo_sc = CANONICAL_SIDECHAIN_HEAVY.get(comp_id.upper())
                 if theo_sc is not None:
@@ -634,15 +670,28 @@ def _finalize_chains(
         sc_denom = max(ch_total_sc, ch_expected_sc)
         if sc_denom > 0:
             valid_sc_frac: float | None = ch_valid_sc / sc_denom
-            # All-atom clash assessment requires placed sidechains AND no non-Gly residues
-            # stripped down to backbone-only (whether via origin placeholders or omitted rows).
-            all_atom_ok = (valid_sc_frac > 0.0 and ch_bb_only_nongly == 0)
+            # Operational non-backbone-only check: no non-Gly residue stripped down to backbone-only.
+            non_backbone_only = (valid_sc_frac > 0.0 and ch_bb_only_nongly == 0)
+            # Scientific all-atom completeness: every expected sidechain heavy atom is validly placed.
+            all_atom_ok = (
+                ch_valid_sc == sc_denom
+                and ch_omitted_sc == 0
+                and ch_origin_sc == 0
+                and ch_bb_only_nongly == 0
+            )
+            sc_completeness = (
+                "COMPLETE" if all_atom_ok
+                else ("PARTIAL" if non_backbone_only else "BACKBONE_ONLY")
+            )
         else:
             valid_sc_frac = None
+            non_backbone_only = True
             all_atom_ok = True  # e.g. poly-Gly has 0 theoretical sidechain heavy atoms
+            sc_completeness = "COMPLETE"
 
         label_asym = chain_label_map[cid]
         entity_id = chain_entity_map.get(cid) or (entity_by_label_asym or {}).get(label_asym, "")
+        entity_type = (entity_type_by_id or {}).get(entity_id, "")
         construct_pos: dict[int, str] = {}
         if construct_by_label_asym and label_asym in construct_by_label_asym:
             construct_pos = dict(construct_by_label_asym[label_asym])
@@ -666,7 +715,10 @@ def _finalize_chains(
             valid_sidechain_atom_fraction=(round(valid_sc_frac, 6) if valid_sc_frac is not None else None),
             occupancy_zero_backbone_atoms=ch_occ0_bb,
             all_atom_assessable=all_atom_ok,
+            has_non_backbone_sidechains=non_backbone_only,
+            sidechain_completeness=sc_completeness,
             label_entity_id=entity_id,
+            entity_type=entity_type,
             has_explicit_label_seq=explicit_label,
             construct_positions=construct_pos,
             construct_length=construct_len,
@@ -751,6 +803,19 @@ def parse_mmcif_text(
                     auth_comp_id=_clean_str(get(row, "_atom_site.auth_comp_id")).upper(),
                 )
             )
+
+    entity_type_by_id: dict[str, str] = {}
+    if "_entity" in loops:
+        cols, rows = loops["_entity"]
+        cidx = {c: i for i, c in enumerate(cols)}
+        id_i, type_i = cidx.get("_entity.id"), cidx.get("_entity.type")
+        if id_i is not None and type_i is not None:
+            for row in rows:
+                if id_i < len(row) and type_i < len(row):
+                    eid_s = _clean_str(row[id_i])
+                    etype = _clean_str(row[type_i]).lower()
+                    if eid_s and etype:
+                        entity_type_by_id[eid_s] = etype
 
     entity_by_label_asym: dict[str, str] = {}
     if "_struct_asym" in loops:
@@ -877,7 +942,8 @@ def parse_mmcif_text(
     operators = _crystal_operators(loops)
     def build(number, atoms):
         chains, occ0, _ = _finalize_chains(atoms, construct_by_label_asym=construct_by_label_asym,
-            construct_by_entity=construct_by_entity, entity_by_label_asym=entity_by_label_asym)
+            construct_by_entity=construct_by_entity, entity_by_label_asym=entity_by_label_asym,
+            entity_type_by_id=entity_type_by_id)
         return ParsedStructure("mmcif", chains, conns, source_path, number, occ0,
                                crystal_context=context, symmetry_ops=operators, raw_atoms=tuple(atoms), deposited_connections=frozenset(conns))
     models = {number: build(number, atoms) for number, atoms in model_atoms.items()}

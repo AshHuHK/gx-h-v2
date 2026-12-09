@@ -191,10 +191,12 @@ class PlaceholdersDepositedTogether(unittest.TestCase):
         text = with_terminal_oxt(serine({name: [("", place[name])] for name in SIDECHAIN}), place["OXT"])
         placeholders = at_shared if len(at_shared) > 1 else set()
         valid = len(set(SIDECHAIN) - placeholders)
+        # All-atom clash assessment requires all expected side-chain atoms (both CB and OG) to be validly placed.
+        all_complete = valid == 2 and not placeholders
         self.assertEqual(chain_readings(text),
                          dict(total=2, origin=len(placeholders), valid=valid, fraction=valid / 2,
-                              backbone_only=int(len(placeholders) == 3), assessable=valid > 0,
-                              clash="PASS" if valid else "UNASSESSED"), sorted(at_shared))
+                              backbone_only=int(len(placeholders) == 3), assessable=all_complete,
+                              clash="PASS" if all_complete else "UNASSESSED"), sorted(at_shared))
 
 
 if __name__ == "__main__":

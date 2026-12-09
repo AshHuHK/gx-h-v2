@@ -76,17 +76,23 @@ def check_chirality(
     or declared chirality signs.
 
     Flags:
-    - `chiral_inversion_count`: residues whose observed V sign disagrees with reference or declared sign.
+    - `chiral_inversion_count`: residues whose reliably measured observed V sign disagrees with reference or declared sign.
+    - `near_planar_centers`: residues with |V| < min_abs_volume (geometric distortion; direction unreliable, not counted as inversion).
     - `proxy_residue_substitution_count`: residues where reference had a D-amino-acid comp_id
       (e.g. DAR/DPR/DGN/DGL) and prediction replaced it with an L-amino-acid comp_id (ARG/PRO/GLN/GLU).
-    - `verdict`: 'CONTRADICTED' if any inversion is detected; 'UNASSESSED' if 0 chiral centers
-      could be evaluated; 'PASS' otherwise.
+    - `verdict`: 'CONTRADICTED' if any reliable sign inversion is detected; 'NOT_APPLICABLE' if the evaluated
+      construct/reference has zero expected chiral centers (e.g. poly-Gly); 'UNASSESSED' if any expected center
+      is unmodeled, missing atoms, near-planar, or lacks an expected sign; 'PASS' only when all expected centers
+      are reliably evaluated and match.
     """
     per_residue: list[dict[str, Any]] = []
+    expected_centers = 0
     evaluated = 0
     inversions = 0
     missing_cb = 0
     near_planar = 0
+    no_expected_sign = 0
+    unmodeled_chiral = 0
     proxy_subs = 0
 
     for idx, res in enumerate(pred_chain.residues):
@@ -105,7 +111,18 @@ def check_chirality(
                 proxy_sub = True
                 proxy_subs += 1
 
-        # Skip achiral Gly unless reference had a non-Gly chiral residue
+        if res.is_non_polymer:
+            per_residue.append({
+                "index": idx + 1,
+                "auth_seq_id": res.auth_seq_id,
+                "comp_id": res.comp_id,
+                "status": "NON_POLYMER",
+                "observed_V": None,
+                "expected_sign": None,
+            })
+            continue
+
+        # Skip achiral Gly unless reference or declaration indicates a chiral residue
         if res.comp_id.upper() == "GLY" and (ref_res is None or ref_res.comp_id.upper() == "GLY") and decl in (None, "ACHIRAL", "G"):
             per_residue.append({
                 "index": idx + 1,
@@ -116,6 +133,8 @@ def check_chirality(
                 "expected_sign": None,
             })
             continue
+
+        expected_centers += 1
 
         an = res.atoms.get("N")
         aca = res.atoms.get("CA")
@@ -174,8 +193,6 @@ def check_chirality(
         obs_sign = 1 if obs_v > 0 else (-1 if obs_v < 0 else 0)
         if abs(obs_v) < min_abs_volume:
             near_planar += 1
-            inversions += 1
-            evaluated += 1
             per_residue.append({
                 "index": idx + 1,
                 "auth_seq_id": res.auth_seq_id,
@@ -192,6 +209,7 @@ def check_chirality(
             continue
 
         if expected_sign is None:
+            no_expected_sign += 1
             per_residue.append({
                 "index": idx + 1,
                 "auth_seq_id": res.auth_seq_id,
@@ -220,19 +238,42 @@ def check_chirality(
             "proxy_substitution": proxy_sub,
         })
 
+    # Account for chiral residues declared in the construct or reference that are unmodeled in pred_chain.
+    if pred_chain.construct_positions:
+        modeled_pos = (
+            {r.label_seq_id for r in pred_chain.residues}
+            if pred_chain.has_explicit_label_seq
+            else {i + 1 for i in range(pred_chain.length)}
+        )
+        for pos, mon in sorted(pred_chain.construct_positions.items()):
+            if pos not in modeled_pos and mon.strip().upper() not in ("", "GLY", "G"):
+                unmodeled_chiral += 1
+                expected_centers += 1
+    elif ref_chain is not None and ref_chain.length > pred_chain.length:
+        for ref_res in ref_chain.residues[pred_chain.length:]:
+            if ref_res.comp_id.upper() != "GLY":
+                unmodeled_chiral += 1
+                expected_centers += 1
+
+    unassessed_centers = missing_cb + near_planar + no_expected_sign + unmodeled_chiral
     if inversions > 0:
         verdict = "CONTRADICTED"
-    elif evaluated == 0:
+    elif expected_centers == 0:
+        verdict = "NOT_APPLICABLE" if pred_chain.length > 0 else "UNASSESSED"
+    elif evaluated == 0 or unassessed_centers > 0:
         verdict = "UNASSESSED"
     else:
         verdict = "PASS"
 
     return {
         "verdict": verdict,
+        "expected_centers": expected_centers,
         "evaluated_centers": evaluated,
+        "unassessed_centers": unassessed_centers,
         "inverted_centers": inversions,
         "near_planar_centers": near_planar,
         "missing_cb_centers": missing_cb,
+        "unmodeled_chiral_centers": unmodeled_chiral,
         "proxy_residue_substitution_count": proxy_subs,
         "per_residue": per_residue,
     }
@@ -710,8 +751,11 @@ def check_clashes_and_hotspots(
             if len(alts) == 1:
                 selected_altlocs[index] = alts[0]
     domains = {}
-    ligand_atoms = [(r, a, cond) for r in lig.residues for a, cond in
-                    r.heavy_placements(domains, altloc=selected_altlocs.get(r.index, ""))]
+    ligand_atoms = [
+        (r, a, cond) for r in lig.residues
+        for a, cond in r.heavy_placements(domains, altloc=selected_altlocs.get(r.index, ""))
+        if a.atom_name not in r.unplaced_origin_atoms
+    ]
     for conn in struct.struct_conns:
         if conn.covalent and struct.same_instance(conn):
             first, second = (conn.resolve_partner(side, (lig,)) for side in (1, 2))
@@ -780,7 +824,15 @@ def check_clashes_and_hotspots(
     bb_range = _count_range(backbone_terms, domains)
     def clash_status(bounds):
         return "FAIL" if bounds[0] else ("UNASSESSED" if bounds[1] else "PASS")
-    all_atom_clash_status = clash_status(intra_range) if all_atom_assessable else "UNASSESSED"
+    observed_all_atom_clash_status = clash_status(intra_range)
+    # Definite clashes among observed atoms always FAIL even when other sidechain atoms are missing;
+    # absence of observed clashes proves all-atom PASS only when all expected sidechain atoms are placed.
+    if intra_range[0] > 0:
+        all_atom_clash_status = "FAIL"
+    elif all_atom_assessable:
+        all_atom_clash_status = observed_all_atom_clash_status
+    else:
+        all_atom_clash_status = "UNASSESSED"
     backbone_clash_status = clash_status(bb_range)
 
     contacts = defaultdict(list)
@@ -792,6 +844,8 @@ def check_clashes_and_hotspots(
         for rr in chain.residues:
             key = (rr.auth_asym_id, rr.index)
             for ra, first in rr.heavy_placements(domains):
+                if ra.atom_name in rr.unplaced_origin_atoms:
+                    continue
                 # For declared hotspots retain exact nearest distances even outside contact range.
                 for lr, la, second in (ligand_atoms if key in hotspot_residues else neighbours(ra)):
                     d = _dist(ra.coord, la.coord)
@@ -931,11 +985,13 @@ def check_clashes_and_hotspots(
         "valid_sidechain_atom_fraction": lig.valid_sidechain_atom_fraction,
         "origin_unplaced_sidechain_atoms": lig.origin_unplaced_sidechain_atoms,
         "all_atom_assessable": all_atom_assessable,
+        "sidechain_completeness": lig.sidechain_completeness,
         "intra_ring_clash_count": count(intra_range),
         "intra_ring_clash_count_range": list(intra_range),
         "intra_ring_backbone_clash_count": count(bb_range),
         "intra_ring_backbone_clash_count_range": list(bb_range),
         "intra_ring_clashes": intra_all_atom[:50],
+        "observed_all_atom_clash_status": observed_all_atom_clash_status,
         "all_atom_clash_status": all_atom_clash_status,
         "backbone_clash_status": backbone_clash_status,
         "cross_interface_severe_clash_count": count(cross_range),

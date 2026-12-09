@@ -71,6 +71,80 @@ def routing_config(override_families: Mapping[str, Any] | None = None) -> dict[s
     return {"schema": base.get("schema", "gx.version_routing/1"), "families": families}
 
 
+def family_declaration(
+    family_id: str,
+    *,
+    routing_families: Mapping[str, Any] | None = None,
+    routing_overrides: Mapping[str, Any] | None = None,
+    include_unconfirmed_candidate: bool = True,
+) -> dict[str, Any]:
+    """Return normalized authoritative routing declaration for `family_id`.
+
+    Shared by `resolve_with_receipt` and catalog/brief discovery so quarantine,
+    compatibility confirmation, verified default, and ordered fallback semantics stay aligned.
+    """
+    families = (
+        routing_families
+        if isinstance(routing_families, Mapping)
+        else routing_config(routing_overrides).get("families", {})
+    )
+    fam = families.get(family_id) if isinstance(families, Mapping) else None
+    if not isinstance(fam, Mapping):
+        return {
+            "declared": False,
+            "compatibility_confirmed": False,
+            "verified_default": None,
+            "ordered_fallbacks": (),
+            "quarantined": frozenset(),
+            "quarantined_reasons": {},
+        }
+    quarantined: set[str] = {
+        str(v) for v in (fam.get("quarantined_versions") or ()) if isinstance(v, str) and v
+    }
+    quarantined_reasons: dict[str, list[str]] = {}
+    if isinstance(fam.get("quarantined_reasons"), Mapping):
+        for k, v in fam["quarantined_reasons"].items():
+            if isinstance(v, list):
+                quarantined_reasons[str(k)] = [str(x) for x in v]
+    confirmed = bool(fam.get("compatibility_confirmed"))
+    if include_unconfirmed_candidate and fam.get("compatibility_confirmed") is False:
+        cand_new = fam.get("candidate_newer_version")
+        if isinstance(cand_new, str) and cand_new:
+            quarantined.add(cand_new)
+    if confirmed:
+        default_cand = fam.get("verified_default_version") or fam.get("candidate_newer_version")
+    else:
+        default_cand = fam.get("verified_default_version") or fam.get("legacy_verified_version")
+    verified_default = (
+        str(default_cand)
+        if isinstance(default_cand, str) and default_cand and default_cand not in quarantined
+        else None
+    )
+    fb_seq = (
+        (*(fam.get("verified_fallback_versions") or ()), fam.get("legacy_verified_version"))
+        if confirmed
+        else (fam.get("legacy_verified_version"),)
+    )
+    ordered_fallbacks: list[str] = []
+    for cand in fb_seq:
+        if (
+            isinstance(cand, str)
+            and cand
+            and cand != verified_default
+            and cand not in quarantined
+            and cand not in ordered_fallbacks
+        ):
+            ordered_fallbacks.append(cand)
+    return {
+        "declared": True,
+        "compatibility_confirmed": confirmed,
+        "verified_default": verified_default,
+        "ordered_fallbacks": tuple(ordered_fallbacks),
+        "quarantined": frozenset(quarantined),
+        "quarantined_reasons": quarantined_reasons,
+    }
+
+
 def ensure_tables(conn: sqlite3.Connection) -> None:
     conn.execute(
         """CREATE TABLE IF NOT EXISTS p0_node_routing_receipts (
@@ -221,20 +295,13 @@ def resolve_with_receipt(
     # A newly opted-in family may leave an older authorization on its original selection policy.
     default_when_flag_off = off_setting in eligible if isinstance(off_setting, str) else bool(off_setting)
     fam = fam_cfg if (formal_on or default_when_flag_off) else None
-    quarantined: set[str] = set()
-    quarantined_reasons: dict[str, list[str]] = {}
-    if isinstance(fam_cfg, dict):
-        for qv in fam_cfg.get("quarantined_versions") or ():
-            if isinstance(qv, str) and qv:
-                quarantined.add(qv)
-        if isinstance(fam_cfg.get("quarantined_reasons"), dict):
-            for k, v in fam_cfg["quarantined_reasons"].items():
-                if isinstance(v, list):
-                    quarantined_reasons[str(k)] = [str(x) for x in v]
-    if isinstance(fam, dict) and fam.get("compatibility_confirmed") is False:
-        cand_new = fam.get("candidate_newer_version")
-        if isinstance(cand_new, str) and cand_new:
-            quarantined.add(cand_new)
+    decl = family_declaration(
+        requested_cap,
+        routing_families={requested_cap: fam_cfg} if isinstance(fam_cfg, Mapping) else {},
+        include_unconfirmed_candidate=isinstance(fam, Mapping),
+    )
+    quarantined: set[str] = set(decl["quarantined"])
+    quarantined_reasons: dict[str, list[str]] = decl["quarantined_reasons"]
 
     unquarantined = [m for m in matches if m not in quarantined]
 
@@ -268,9 +335,8 @@ def resolve_with_receipt(
     # 2b-single. Only a single non-quarantined authorized version exists
     if len(unquarantined) == 1 and len(matches) == 1:
         source = "historical_replay_pin" if historical else "single_authorized_version"
-        if isinstance(fam, dict) and bool(fam.get("compatibility_confirmed")):
-            vdef = fam.get("verified_default_version") or fam.get("candidate_newer_version")
-            if unquarantined[0] == vdef:
+        if isinstance(fam, dict) and decl["compatibility_confirmed"]:
+            if unquarantined[0] == decl["verified_default"]:
                 source = "verified_default_route"
         receipt = {
             "requested_capability": requested_cap,
@@ -281,9 +347,8 @@ def resolve_with_receipt(
 
     # 2c. Formal version routing table (when flag is ON, or family explicitly opts into default_when_flag_off)
     if (formal_on or default_when_flag_off) and not historical and isinstance(fam, dict):
-        confirmed = bool(fam.get("compatibility_confirmed"))
-        if confirmed:
-            target_ver = fam.get("verified_default_version") or fam.get("candidate_newer_version")
+        if decl["compatibility_confirmed"]:
+            target_ver = decl["verified_default"]
             if isinstance(target_ver, str) and target_ver in unquarantined:
                 receipt = {
                     "requested_capability": requested_cap,
@@ -326,7 +391,7 @@ def resolve_with_receipt(
                 }
                 return legacy_ver, [], None, receipt
         else:
-            fallback_ver = fam.get("verified_default_version") or fam.get("legacy_verified_version")
+            fallback_ver = decl["verified_default"]
             if isinstance(fallback_ver, str) and fallback_ver in unquarantined:
                 receipt = {
                     "requested_capability": requested_cap,

@@ -61,42 +61,9 @@ def _routing_families() -> dict:
 
 
 def _family_routing_policy(family_id: str, routing_families: dict | None = None) -> dict:
+    from . import version_routing
     families = _routing_families() if routing_families is None else routing_families
-    fam = families.get(family_id) if isinstance(families, dict) else None
-    if not isinstance(fam, dict):
-        return {"verified_default": None, "ordered_fallbacks": (), "quarantined": frozenset()}
-    quarantined = {
-        str(v) for v in (fam.get("quarantined_versions") or ())
-        if isinstance(v, str) and v
-    }
-    if fam.get("compatibility_confirmed") is False:
-        cand = fam.get("candidate_newer_version")
-        if isinstance(cand, str) and cand:
-            quarantined.add(cand)
-    if fam.get("compatibility_confirmed") is True:
-        default_cand = fam.get("verified_default_version") or fam.get("candidate_newer_version")
-    else:
-        default_cand = fam.get("verified_default_version") or fam.get("legacy_verified_version")
-    verified_default = (
-        str(default_cand)
-        if isinstance(default_cand, str) and default_cand and default_cand not in quarantined
-        else None
-    )
-    ordered_fallbacks = []
-    for cand in (*(fam.get("verified_fallback_versions") or ()), fam.get("legacy_verified_version")):
-        if (
-            isinstance(cand, str)
-            and cand
-            and cand != verified_default
-            and cand not in quarantined
-            and cand not in ordered_fallbacks
-        ):
-            ordered_fallbacks.append(cand)
-    return {
-        "verified_default": verified_default,
-        "ordered_fallbacks": tuple(ordered_fallbacks),
-        "quarantined": frozenset(quarantined),
-    }
+    return version_routing.family_declaration(family_id, routing_families=families)
 
 
 def _routing_tier(reference: str, policy: dict) -> int:
@@ -127,6 +94,11 @@ def _family_representative_key(row, *, routing_families=None, item=None, match_s
     missing_outputs = len(item.get("missing") or ()) if item is not None else 0
     domain_unsupported = (item.get("domain_fit") == "unsupported") if item is not None else False
     unmatched = (match_score <= 0) if match_score is not None else False
+    undeclared_alias_miss = (
+        not bool(item.get("alias_match"))
+        if (item is not None and not policy["declared"])
+        else False
+    )
     return (
         not exact,
         usable_tier,
@@ -135,6 +107,7 @@ def _family_representative_key(row, *, routing_families=None, item=None, match_s
         quarantined,
         unmatched,
         _routing_tier(ref, policy),
+        undeclared_alias_miss,
         _version_order(ref),
         scope_pri,
         _version_order(row.get("provider") or ""),
@@ -200,6 +173,8 @@ def _family_version_facts(row, scope_rows_by_family: dict, routing_families: dic
     kind = row.get("kind") or "method"
     fam_id = _family_id(ref)
     policy = _family_routing_policy(fam_id, routing_families)
+    if not policy["declared"]:
+        return {}
     status_by_ref: dict[str, str] = {}
     for peer in scope_rows_by_family.get((kind, fam_id), ()):
         pref = str(peer.get("reference") or peer.get("capability_version") or "")
@@ -226,12 +201,6 @@ def _family_version_facts(row, scope_rows_by_family: dict, routing_families: dic
             facts["verified_default_status"] = status_by_ref.get(routed_default, "unavailable")
     elif is_quarantined:
         facts["version_status"] = "quarantined"
-    elif len(status_by_ref) > 1:
-        best_ref = min(status_by_ref, key=lambda r: _version_order(r))
-        if ref != best_ref:
-            facts["version_status"] = "superseded"
-            facts["family_default_version"] = best_ref
-            facts["family_default_status"] = status_by_ref.get(best_ref, "unavailable")
     return facts
 
 
@@ -1314,6 +1283,12 @@ def query(conn, run_id, brief, args, inputs):
         summary.update(
             purpose=str(row.get("purpose", ""))[:160],
             execution_granted=row.get("execution_granted", row["status"] == "available"),
+            match_reason=(
+                "exact reference"
+                if exact
+                else ", ".join(f"{term}: {field}" for term, field in matches.items())[:130]
+                or ("context: " + ", ".join(context_matches)[:100] if context_matches else "catalogue listing")
+            ),
         )
         roles = _input_roles(row)
         if roles:
@@ -1375,10 +1350,10 @@ def query(conn, run_id, brief, args, inputs):
         sel_weight = int(row.get("selection_weight") or 50)
         priority_bonus = (
             (sel_weight - 50) * 0.6
-            if (not quarantined and not item["missing"] and item["domain_fit"] != "unsupported")
+            if (not item["missing"] and item["domain_fit"] != "unsupported")
             else 0.0
         )
-        effective_score = item["match_score"] + priority_bonus - (50 if quarantined else 0)
+        effective_score = item["match_score"] + priority_bonus
         priority = (
             not item["exact"],
             len(item["missing"]),
@@ -1391,7 +1366,6 @@ def query(conn, run_id, brief, args, inputs):
             priority,
             -effective_score,
             len(row.get("collections", ())) if item["collection_match"] else 0,
-            quarantined,
             -sel_weight,
             -item["match_score"],
             -len(item["matches"]),
@@ -1417,6 +1391,11 @@ def query(conn, run_id, brief, args, inputs):
     start = args.get("offset", 0)
     end = start + args.get("limit", 15)
     page = results[start:end]
+    if current:
+        seen = catalog_facts.executions(conn, run_id, brief, [item["reference"] for _, item, _ in page])
+        for _, item, row in page:
+            if row["kind"] == "method" or row["status"] == "reference_only":
+                item["capability_facts"] = catalog_facts.project(conn, row, seen, envs)
     response = {**revision, "kind": kind, "items": [item for _, item, _ in page], "total": len(results),
                 "next_offset": end if end < len(results) else None}
     if view_filter:

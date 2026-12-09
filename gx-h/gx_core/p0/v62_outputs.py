@@ -288,13 +288,41 @@ def recorded_same_instances(conn, assets, item, handoff):
     return {parent["artifact_ref"]: parent["same_instance"] for parent in (forwarding or {}).get("parents", ())}
 
 
+class _UnreadAtSettlement(Exception):
+    """A file the forwarding recorder could not read while the job settled."""
+
+
+class _SettlementReads:
+    """The artifact service as the forwarding recorder reads it while a job settles.
+
+    The steps the recorder shares with the readers turn a file that cannot be read into an unknown answer, which a
+    reader gives for one read. Sealed, it would stand for good. Here such a read raises past them instead.
+    """
+
+    def __init__(self, assets):
+        self._assets = assets
+
+    def __getattr__(self, name):
+        return getattr(self._assets, name)
+
+    def read_bytes(self, *args, **kwargs):
+        try:
+            return self._assets.read_bytes(*args, **kwargs)
+        except (GxError, OSError) as error:
+            raise _UnreadAtSettlement(str(error)) from error
+
+
 def settled_forwarding(conn, assets, admission, completion, output):
-    """The forwarding record of an output its settlement has just installed, from the values the settlement holds."""
+    """The forwarding record of an output its settlement has just installed, from the values the settlement holds.
+
+    A file that cannot be read meanwhile raises, so the output keeps no record and is decided where it is read, by the
+    same function, as before the record: a file unreadable for a moment is not sealed as a fact about the output.
+    """
     item = assets.describe(output["artifact_ref"])
     if not _is_coordinate_item(item):
         return None
     pins = output.get("source_inputs", (admission or {}).get("inputs", ()))
-    return forwarding_record(conn, assets, item, (completion, output, _coordinate_inputs(assets, pins)))
+    return forwarding_record(conn, _SettlementReads(assets), item, (completion, output, _coordinate_inputs(assets, pins)))
 
 
 def _trace_coordinate_subjects(conn, assets, ref, chemistry, *, visited=frozenset(), producer=None):

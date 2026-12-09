@@ -3,7 +3,7 @@
 For each bound coordinate parent: whether the output carries the atoms the parent was evaluated on. For an output its
 own job did not measure: the selection it inherits. Every record holds what the readers decide from the files for the
 same output after the run, with the parent's side taken from its recorded digest, or from its file where it has none.
-Writing the record never fails a job.
+Writing the record never fails a job, and a file that cannot be read while the job settles is never sealed as an answer.
 
 The readers read the record. The property tests of coordinate transfers hold when no reader parses a coordinate file
 (only the structure verifier and the recorder do, while a job settles), and hold alike when the jobs settle without
@@ -154,6 +154,43 @@ class RecordedForwarding(unittest.TestCase):
         (name, (recorded, decided)), = self.sealed(db).items()
         self.assertEqual((name.partition("/")[2], recorded), ("remeasured.cif", None))
         self.assertEqual([parent["same_instance"] for parent in decided["parents"]], [True])
+
+    def test_a_file_unreadable_while_the_job_settles_leaves_the_output_to_its_readers(self):
+        settle = v62_outputs.settled_forwarding
+
+        def unreadable(*args):
+            with patch.object(ArtifactService, "read_bytes", side_effect=OSError("storage unavailable")):
+                return settle(*args)
+        case = cpu.HandoffAndInflightClaims()
+        self.addCleanup(case.doCleanups)
+        with patch.object(cpu, "HANDOFF_CAP", "document-archive@1"), \
+             patch.object(v62_outputs, "settled_forwarding", unreadable):
+            db = case._run_pipeline()[1]     # it checks that every job succeeded
+        # Not knowing, settlement sealed nothing; read once the files can be read, the copy carries its parent's atoms.
+        (name, (recorded, decided)), = self.sealed(db).items()
+        self.assertEqual((name.partition("/")[2], recorded), ("remeasured.cif", None))
+        self.assertEqual([parent["same_instance"] for parent in decided["parents"]], [True])
+
+    def test_parents_unreadable_while_the_job_settles_leave_the_output_to_its_readers(self):
+        settle, read = v62_outputs.settled_forwarding, ArtifactService.read_bytes
+
+        def parents_unreadable(conn, assets, admission, completion, output):
+            def flaky(service, ref, *args, **kwargs):
+                if ref != output["artifact_ref"] and v62_outputs._is_coordinate_item(service.describe(ref)):
+                    raise OSError("storage unavailable")
+                return read(service, ref, *args, **kwargs)
+            with patch.object(ArtifactService, "read_bytes", flaky):
+                return settle(conn, assets, admission, completion, output)
+        test = forwarded.ForwardedCoordinateEvidence("test_two_coordinate_inputs_resolve_one_selected_structure_across_readers")
+        self.addCleanup(test.doCleanups)
+        with patch.object(v62_outputs, "settled_forwarding", parents_unreadable):
+            db = test.pipeline(two=True)[2]
+        # The output and every receipt could be read, its two coordinate parents could not. Settlement sealed nothing,
+        # not even the answers it could still reach; read afterwards, the forward has what its control records.
+        (name, (recorded, decided)), = self.sealed(db).items()
+        self.assertEqual((name.partition("/")[2], recorded), ("remeasured.cif", None))
+        self.assertEqual((sorted(parent["same_instance"] for parent in decided["parents"]), decided["selection"]),
+                         ([False, True], SELECTED))
 
 
 class ParsedOnlyWhileSettling:

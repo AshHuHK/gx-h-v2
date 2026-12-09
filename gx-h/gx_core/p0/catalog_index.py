@@ -42,6 +42,194 @@ def _version_order(value):
     return (base, tuple(parts), value)
 
 
+_SCOPE_PRIORITY = {"available": 0, "selectable": 1, "catalog_only": 2}
+
+
+def _scope_priority(row) -> int:
+    return _SCOPE_PRIORITY.get(row.get("status"), 3)
+
+
+def _family_id(reference: str) -> str:
+    ref = str(reference or "")
+    base, sep, _ = ref.rpartition("@")
+    return base if sep else ref
+
+
+def _routing_families() -> dict:
+    from . import version_routing
+    return version_routing.routing_config().get("families") or {}
+
+
+def _family_routing_policy(family_id: str, routing_families: dict | None = None) -> dict:
+    families = _routing_families() if routing_families is None else routing_families
+    fam = families.get(family_id) if isinstance(families, dict) else None
+    if not isinstance(fam, dict):
+        return {"verified_default": None, "ordered_fallbacks": (), "quarantined": frozenset()}
+    quarantined = {
+        str(v) for v in (fam.get("quarantined_versions") or ())
+        if isinstance(v, str) and v
+    }
+    if fam.get("compatibility_confirmed") is False:
+        cand = fam.get("candidate_newer_version")
+        if isinstance(cand, str) and cand:
+            quarantined.add(cand)
+    if fam.get("compatibility_confirmed") is True:
+        default_cand = fam.get("verified_default_version") or fam.get("candidate_newer_version")
+    else:
+        default_cand = fam.get("verified_default_version") or fam.get("legacy_verified_version")
+    verified_default = (
+        str(default_cand)
+        if isinstance(default_cand, str) and default_cand and default_cand not in quarantined
+        else None
+    )
+    ordered_fallbacks = []
+    for cand in (*(fam.get("verified_fallback_versions") or ()), fam.get("legacy_verified_version")):
+        if (
+            isinstance(cand, str)
+            and cand
+            and cand != verified_default
+            and cand not in quarantined
+            and cand not in ordered_fallbacks
+        ):
+            ordered_fallbacks.append(cand)
+    return {
+        "verified_default": verified_default,
+        "ordered_fallbacks": tuple(ordered_fallbacks),
+        "quarantined": frozenset(quarantined),
+    }
+
+
+def _routing_tier(reference: str, policy: dict) -> int:
+    if reference in policy["quarantined"]:
+        return 1000
+    if policy["verified_default"] and reference == policy["verified_default"]:
+        return 0
+    fallbacks = policy["ordered_fallbacks"]
+    if reference in fallbacks:
+        return 1 + fallbacks.index(reference)
+    return 100
+
+
+def _is_quarantined_reference(reference: str, routing_families: dict | None = None) -> bool:
+    if not reference or "@" not in reference:
+        return False
+    policy = _family_routing_policy(_family_id(reference), routing_families)
+    return reference in policy["quarantined"]
+
+
+def _family_representative_key(row, *, routing_families=None, item=None):
+    ref = str(row.get("reference") or row.get("capability_version") or "")
+    policy = _family_routing_policy(_family_id(ref), routing_families)
+    scope_pri = _scope_priority(row)
+    usable_tier = 0 if scope_pri <= 1 else scope_pri
+    quarantined = 1 if ref in policy["quarantined"] else 0
+    exact = bool(item.get("exact")) if item is not None else False
+    missing_outputs = len(item.get("missing") or ()) if item is not None else 0
+    domain_unsupported = (item.get("domain_fit") == "unsupported") if item is not None else False
+    return (
+        not exact,
+        usable_tier,
+        missing_outputs,
+        domain_unsupported,
+        quarantined,
+        _routing_tier(ref, policy),
+        _version_order(ref),
+        scope_pri,
+        _version_order(row.get("provider") or ""),
+    )
+
+
+def select_family_representatives(rows, *, default_kind="method", routing_families=None, row_of=None):
+    """Select one canonical representative per (kind, family) reusing version_routing and scope priority.
+
+    Preserves distinct proposed cards (proposal_ref) and multiple providers sharing the exact winning
+    reference so provider-disambiguation contracts remain intact.
+    """
+    families = _routing_families() if routing_families is None else routing_families
+    grouped = {}
+    order = []
+    for entry in rows:
+        row = row_of(entry) if row_of is not None else entry
+        item = entry if row_of is not None else None
+        ref = str(row.get("reference") or row.get("capability_version") or "")
+        kind = row.get("kind") or default_kind
+        prop = row.get("proposal_ref") or ""
+        gkey = (kind, _family_id(ref) if "@" in ref else ref, prop)
+        if gkey not in grouped:
+            grouped[gkey] = []
+            order.append(gkey)
+        grouped[gkey].append((entry, row, ref, _family_representative_key(row, routing_families=families, item=item)))
+    selected = []
+    for gkey in order:
+        bucket = grouped[gkey]
+        best = min(bucket, key=lambda t: t[3])
+        best_ref = best[2]
+        selected.extend(entry for entry, _, ref, _ in bucket if ref == best_ref)
+    return selected
+
+
+def _index_rows_by_family(rows) -> dict:
+    by_family: dict = {}
+    for row in rows:
+        ref = str(row.get("reference") or row.get("capability_version") or "")
+        if not ref or "@" not in ref:
+            continue
+        kind = row.get("kind") or "method"
+        by_family.setdefault((kind, _family_id(ref)), []).append(row)
+    return by_family
+
+
+def _family_version_facts(row, scope_rows_by_family: dict, routing_families: dict) -> dict:
+    ref = str(row.get("reference") or row.get("capability_version") or "")
+    if not ref or "@" not in ref:
+        return {}
+    kind = row.get("kind") or "method"
+    fam_id = _family_id(ref)
+    policy = _family_routing_policy(fam_id, routing_families)
+    status_by_ref: dict[str, str] = {}
+    for peer in scope_rows_by_family.get((kind, fam_id), ()):
+        pref = str(peer.get("reference") or peer.get("capability_version") or "")
+        if not pref:
+            continue
+        cur = status_by_ref.get(pref)
+        if cur is None or _scope_priority(peer) < _SCOPE_PRIORITY.get(cur, 3):
+            status_by_ref[pref] = peer.get("status")
+
+    routed_default = policy["verified_default"]
+    is_quarantined = ref in policy["quarantined"]
+    facts: dict = {}
+    if routed_default:
+        if is_quarantined:
+            facts["version_status"] = "quarantined"
+        elif ref == routed_default:
+            facts["version_status"] = "verified_default"
+        elif ref in policy["ordered_fallbacks"]:
+            facts["version_status"] = "verified_fallback"
+        else:
+            facts["version_status"] = "superseded"
+        if ref != routed_default:
+            facts["verified_default_version"] = routed_default
+            facts["verified_default_status"] = status_by_ref.get(routed_default, "unavailable")
+    elif is_quarantined:
+        facts["version_status"] = "quarantined"
+    elif len(status_by_ref) > 1:
+        best_ref = min(status_by_ref, key=lambda r: _version_order(r))
+        if ref != best_ref:
+            facts["version_status"] = "superseded"
+            facts["family_default_version"] = best_ref
+            facts["family_default_status"] = status_by_ref.get(best_ref, "unavailable")
+    return facts
+
+
+def _compact_env_readiness(readiness: dict | None) -> dict | None:
+    if not isinstance(readiness, dict):
+        return None
+    out = {"status": readiness.get("status"), "dependency_ready": readiness.get("dependency_ready")}
+    if readiness.get("env_probe_policy"):
+        out["env_probe_policy"] = readiness["env_probe_policy"]
+    return out
+
+
 def _snapshot():
     paths = [config.CONFIG_DIR / name for name in ("workflow_packages.json", "shipped.json", "method_card_taxonomy.json")]
     revisions = tuple(
@@ -957,6 +1145,8 @@ def query(conn, run_id, brief, args, inputs):
     revision = {}
     envs = {}
     env_readiness_cache = {}
+    routing_families = _routing_families()
+    scope_rows_by_family = _index_rows_by_family(base_rows)
     if current:
         number = (capability_views.current(conn, run_id)["revision"] if scope == "run" else
                   module_methods.revision(conn, run_id, scope))
@@ -1019,6 +1209,7 @@ def query(conn, run_id, brief, args, inputs):
         ):
             if k in row and row[k] is not None:
                 extra_meta[k] = row[k]
+        version_facts = _family_version_facts(row, scope_rows_by_family, routing_families)
         rsi_hints = []
         if row["kind"] == "method" and not conn.in_transaction:
             try:
@@ -1043,7 +1234,7 @@ def query(conn, run_id, brief, args, inputs):
                     rsi_hints = list(res.get("hints") or ())
             except Exception:
                 rsi_hints = []
-        return {**revision, **facts_view, **extra_meta,
+        return {**revision, **facts_view, **extra_meta, **version_facts,
                 "kind": row["kind"], "reference": row["reference"], "spec": spec, "status": row["status"],
                 "execution_granted": row.get("execution_granted", row["status"] == "available"), "provider": row.get("provider"),
                 **({"installation_status": row["installation_status"],
@@ -1091,42 +1282,47 @@ def query(conn, run_id, brief, args, inputs):
                 if _fold(requested) in supplied:
                     matched_outputs.setdefault(requested, []).append({"output": name, **evidence})
         missing = [v for v in required if v not in matched_outputs]
+        input_cov = _input_status(row, materials, facts) if row["kind"] == "method" else {}
+        domain_fit = input_cov.get("domain", {}).get("status")
         summary = {key: row[key] for key in (
             "reference", "kind", "category", "status", "digest", "provider",
-            "capability_version", "cost_class", "module_id", "version", "canonical_method_id",
-            "domain", "use", "proposal_ref", "views", "taxonomy_paths", "object_tags",
-            "produces", "acts_on", "input_slot_specs", "resource_form", "implementation_mode",
+            "cost_class", "module_id", "version", "canonical_method_id",
+            "domain", "use", "proposal_ref", "views",
             "executable_workflow", "linked_knowledge", "runnable_entry",
-            "selection_weight", "selection_tier", "default_route", "eval_card", "workflow_card",
+            "selection_weight", "selection_tier", "default_route",
         ) if key in row}
-        summary.update(purpose=str(row.get("purpose", ""))[:210], input_roles=_input_roles(row),
-                       output_names=list(outputs), execution_granted=row.get("execution_granted", row["status"] == "available"))
-        summary["match_reason"] = ("exact reference" if exact else ", ".join(f"{term}: {field}" for term, field in matches.items())[:130]
-                                   or ("context: " + ", ".join(context_matches)[:100] if context_matches else "catalogue listing"))
+        summary.update(
+            purpose=str(row.get("purpose", ""))[:160],
+            execution_granted=row.get("execution_granted", row["status"] == "available"),
+        )
+        roles = _input_roles(row)
+        if roles:
+            summary["input_roles"] = roles
         if required:
             summary.update(required_outputs_missing=missing, output_fit="partial_or_missing" if missing else "declared",
                            matching_output_evidence=matched_outputs)
-        if row.get("limitations"):
-            summary["limitations"] = str(row["limitations"])[:200]
         if row["kind"] == "method":
-            summary.update(
-                kinds=sorted(row.get("_kinds", {"method"})),
-                installation_status=row["installation_status"],
-                environment_readiness=catalog_taxonomy.environment_readiness(
-                    conn,
-                    row.get("_dependencies"),
-                    env_readiness_cache,
-                    installed=row.get("installation_status") == "installed",
-                    reference_only=row.get("status") == "reference_only",
-                    status=row.get("status"),
-                ),
-                input_coverage=_input_status(row, materials, facts),
+            env_ready = catalog_taxonomy.environment_readiness(
+                conn,
+                row.get("_dependencies"),
+                env_readiness_cache,
+                installed=row.get("installation_status") == "installed",
+                reference_only=row.get("status") == "reference_only",
+                status=row.get("status"),
             )
+            summary.update(
+                installation_status=row["installation_status"],
+                environment_readiness=_compact_env_readiness(env_ready),
+            )
+            if domain_fit == "unsupported":
+                summary["domain_status"] = "unsupported"
             if scope == "run" and row["execution_granted"]:
-                summary["execution_health"] = observations.get(row["reference"], {"status": "unobserved"})
-        scope_priority = {"available": 0, "selectable": 1, "catalog_only": 2}.get(row["status"], 3)
+                health = observations.get(row["reference"])
+                if health:
+                    summary["execution_health"] = health
+        summary.update(_family_version_facts(row, scope_rows_by_family, routing_families))
+        scope_priority = _scope_priority(row)
         usable_tier = 0 if scope_priority <= 1 else scope_priority
-        domain_fit = summary.get("input_coverage", {}).get("domain", {}).get("status")
         # Prefer an exact authored name/alias to incidental occurrences in background prose.
         alias_match = (inputs.get("harness_policy") == harness_policy.VERSION and bool(words)
                        and any(_fold(alias) == _fold(query_text).strip() for alias in row.get("aliases", ())))
@@ -1144,44 +1340,38 @@ def query(conn, run_id, brief, args, inputs):
             "collection_match": collection_match,
             "context_matches": context_matches, "ver_order": ver_order, "family_key": family_key,
         })
+    # Collapse to one canonical representative per family before ranking & pagination, reusing
+    # version_routing defaults/fallbacks/quarantine and current-scope usability.
+    candidates = select_family_representatives(
+        candidates, routing_families=routing_families, row_of=lambda c: c["row"]
+    )
+    matched_before_view = select_family_representatives(
+        matched_before_view, routing_families=routing_families
+    )
     best_by_provider = {}
     for item in candidates:
         row = item["row"]
-        superseded = False
-        if words and not item["exact"] and item["ver_order"][1]:
-            fkey = item["family_key"]
-            row_granted = row["kind"] == "method" and bool(row.get("execution_granted"))
-            for other in candidates:
-                if other is item or other["family_key"] != fkey:
-                    continue
-                if other["ver_order"][1] < item["ver_order"][1] and other["scope_priority"] <= item["scope_priority"]:
-                    other_granted = other["row"]["kind"] == "method" and bool(other["row"].get("execution_granted"))
-                    if not row_granted or other_granted:
-                        superseded = True
-                        break
+        quarantined = _is_quarantined_reference(row["reference"], routing_families)
         sel_weight = int(row.get("selection_weight") or 50)
         priority_bonus = (
             (sel_weight - 50) * 0.6
-            if (not superseded and not item["missing"] and item["domain_fit"] != "unsupported")
+            if (not quarantined and not item["missing"] and item["domain_fit"] != "unsupported")
             else 0.0
         )
-        effective_score = item["match_score"] + priority_bonus - (50 if superseded else 0)
-        # Keep exact references, authored aliases, and searches naming a product
-        # useful for replay. Broad searches should surface distinct methods.
-        repeated_version = superseded and _identifier_tokens(row).isdisjoint(name_terms)
+        effective_score = item["match_score"] + priority_bonus - (50 if quarantined else 0)
         priority = (
             not item["exact"],
             len(item["missing"]),
             item["domain_fit"] == "unsupported",
             not item["alias_match"],
-            repeated_version,
+            quarantined and not item["exact"],
         )
         provider = _version_order(row.get("provider"))
         rank = (
             priority,
             -effective_score,
             len(row.get("collections", ())) if item["collection_match"] else 0,
-            superseded,
+            quarantined,
             -sel_weight,
             -item["match_score"],
             -len(item["matches"]),
@@ -1207,11 +1397,6 @@ def query(conn, run_id, brief, args, inputs):
     start = args.get("offset", 0)
     end = start + args.get("limit", 15)
     page = results[start:end]
-    if current:
-        seen = catalog_facts.executions(conn, run_id, brief, [item["reference"] for _, item, _ in page])
-        for _, item, row in page:
-            if row["kind"] == "method" or row["status"] == "reference_only":
-                item["capability_facts"] = catalog_facts.project(conn, row, seen, envs)
     response = {**revision, "kind": kind, "items": [item for _, item, _ in page], "total": len(results),
                 "next_offset": end if end < len(results) else None}
     if view_filter:

@@ -46,11 +46,24 @@ def _goal_words(brief: dict[str, Any], *, focus_text: str = "") -> tuple[str, ..
     return tuple(catalog_index._words(" ".join(p for p in parts if p)))
 
 
-def _score_row(row: dict[str, Any], words: tuple[str, ...]) -> tuple[int, int, int, str]:
+def _score_row(
+    row: dict[str, Any],
+    words: tuple[str, ...],
+    *,
+    routing_families: dict[str, Any] | None = None,
+) -> tuple[int, int, int, int, tuple]:
+    ref = str(row.get("reference") or "")
     fields = catalog_index._fields(row)
     matches = catalog_index._match(fields, words) if words else {}
     weight = int(row.get("selection_weight") or 50)
-    return (-len(matches), 0 if row.get("status") == "available" else 1, -weight, str(row.get("reference") or ""))
+    quarantined = 1 if catalog_index._is_quarantined_reference(ref, routing_families) else 0
+    return (
+        quarantined,
+        -len(matches),
+        0 if row.get("status") == "available" else 1,
+        -weight,
+        catalog_index._version_order(ref),
+    )
 
 
 def _previous_ready_map(previous_brief: dict[str, Any] | None) -> dict[str, str]:
@@ -178,10 +191,19 @@ def build_summary(
     ]
 
     words = _goal_words(brief)
-    usable_rows = ready_rows + unprobed_rows
-    ranked_ready = sorted(usable_rows, key=lambda r: _score_row(r, words))
-    ranked_skills = sorted(skill_rows, key=lambda r: _score_row(r, words))
-    ranked_recipes = sorted(compatible_recipes, key=lambda r: _score_row(r, words))
+    routing_families = catalog_index._routing_families()
+    usable_rows = catalog_index.select_family_representatives(
+        ready_rows + unprobed_rows, default_kind="method", routing_families=routing_families
+    )
+    rep_skills = catalog_index.select_family_representatives(
+        skill_rows, default_kind="skill", routing_families=routing_families
+    )
+    rep_recipes = catalog_index.select_family_representatives(
+        compatible_recipes, default_kind="recipe", routing_families=routing_families
+    )
+    ranked_ready = sorted(usable_rows, key=lambda r: _score_row(r, words, routing_families=routing_families))
+    ranked_skills = sorted(rep_skills, key=lambda r: _score_row(r, words, routing_families=routing_families))
+    ranked_recipes = sorted(rep_recipes, key=lambda r: _score_row(r, words, routing_families=routing_families))
 
     def _compact_method(r: dict[str, Any]) -> dict[str, Any]:
         roles = catalog_index._input_roles(r)

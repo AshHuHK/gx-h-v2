@@ -44,6 +44,37 @@ def clash_range(places):
 deposits = (st.dictionaries(st.sampled_from("ABC"), st.booleans(), min_size=1)
             | st.booleans().map(lambda on_receptor: {"": on_receptor}))
 
+SIDECHAIN = ("CB", "OG")
+SHARED, ELSEWHERE, APART, UNLOCATED = (0.0, 0.0, 0.0), (6.0, 7.0, 8.0), (4.0, 2.0, 3.0), ("?", "?", "?")
+COLUMNS = ("group_PDB", "id", "type_symbol", "label_atom_id", "label_alt_id", "label_comp_id", "label_asym_id",
+           "label_seq_id", "auth_asym_id", "auth_seq_id", "Cartn_x", "Cartn_y", "Cartn_z")
+
+
+def serine(sidechain):
+    """One serine of chain P; `sidechain` maps each side-chain atom to its (alternate, position) deposits."""
+    rows = [("N", "", (1.0, 5.0, 1.0)), ("CA", "", (2.0, 4.0, 1.0)), ("C", "", (3.0, 5.0, 1.0)), ("O", "", (3.0, 6.0, 1.0))]
+    rows += [(name, alternate, position) for name in SIDECHAIN for alternate, position in sidechain[name]]
+    lines = ["data_serine", "loop_", *("_atom_site." + column for column in COLUMNS)]
+    for serial, (name, alternate, (x, y, z)) in enumerate(rows, 1):
+        lines.append(f"ATOM {serial} {name[0]} {name} {alternate or '.'} SER P 1 P 1 {x} {y} {z}")
+    return "\n".join(lines) + "\n"
+
+
+def placeholder_readings(sidechain):
+    chain = parse_mmcif_text(serine(sidechain)).chains["P"]
+    audit = check_clashes_and_hotspots(parse_mmcif_text(serine(sidechain)), ligand_chain_id="P")
+    return ((chain.origin_unplaced_sidechain_atoms, chain.all_atom_assessable),
+            (audit["origin_unplaced_sidechain_atoms"], audit["all_atom_assessable"], audit["all_atom_clash_status"]))
+
+
+@st.composite
+def shared_placements(draw):
+    """One side-chain atom deposited at two places, one of them the other side-chain atom's only place."""
+    twice, once = draw(st.permutations(SIDECHAIN))
+    alternates = draw(st.sampled_from((("", ""), ("A", "B"))))  # one address deposited twice, or two alternates
+    places = draw(st.permutations((SHARED, ELSEWHERE)))
+    return {twice: list(zip(alternates, places)), once: [("", SHARED)]}
+
 
 class DepositedPlacements(unittest.TestCase):
     def check(self, on_receptor):
@@ -64,6 +95,35 @@ class DepositedPlacements(unittest.TestCase):
     @given(deposits.filter(lambda d: SELECTED not in d and "" not in d))
     def test_atom_deposited_only_under_other_alternates_stays_possible_at_each_of_them(self, on_receptor):
         self.check(on_receptor)
+
+
+class DepositedPlaceholders(unittest.TestCase):
+    @settings(max_examples=20, deadline=None, derandomize=True, database=None)
+    @given(shared_placements())
+    def test_an_atom_that_is_a_placeholder_under_some_deposited_choice_is_not_counted_as_placed(self, sidechain):
+        self.assertEqual(placeholder_readings(sidechain), ((2, False), (2, False, "UNASSESSED")), sidechain)
+
+    @settings(max_examples=10, deadline=None, derandomize=True, database=None)
+    @given(st.permutations(SIDECHAIN), st.sampled_from(("AB", "ABC")))
+    def test_alternates_of_one_atom_at_one_point_are_not_placeholders(self, atoms, alternates):
+        twice, once = atoms
+        sidechain = {twice: [(alternate, ELSEWHERE) for alternate in alternates], once: [("", APART)]}
+        self.assertEqual(placeholder_readings(sidechain)[0], (0, True), sidechain)
+        self.assertEqual(placeholder_readings(sidechain)[1][:2], (0, True), sidechain)
+
+    @settings(max_examples=10, deadline=None, derandomize=True, database=None)
+    @given(st.permutations(SIDECHAIN), st.permutations((SHARED, UNLOCATED)))
+    def test_an_address_with_an_unlocated_copy_is_a_placeholder_and_no_count_goes_below_zero(self, atoms, copies):
+        # One address deposited twice, one copy unlocated: that atom is not present. Its located copy is the other
+        # atom's only place, so both are placeholders, and only the present one leaves the valid count: 1 - 1 = 0 of 2.
+        twice, once = atoms
+        sidechain = {twice: [("", place) for place in copies], once: [("", SHARED)]}
+        chain = parse_mmcif_text(serine(sidechain)).chains["P"]
+        self.assertEqual((chain.total_sidechain_heavy_atoms, chain.origin_unplaced_sidechain_atoms,
+                          chain.valid_sidechain_heavy_atoms, chain.expected_sidechain_heavy_atoms,
+                          chain.valid_sidechain_atom_fraction, chain.all_atom_assessable),
+                         (1, 2, 0, 2, 0.0, False), sidechain)
+        self.assertEqual(placeholder_readings(sidechain)[1], (2, False, "UNASSESSED"), sidechain)
 
 
 if __name__ == "__main__":

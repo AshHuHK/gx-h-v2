@@ -524,6 +524,7 @@ def _finalize_chains(
         ch_bb_only_nongly = 0
         ch_origin_sc = 0
         ch_occ0_bb = 0
+        present_sidechains: dict[int, set[str]] = {}
 
         for rkey in ordered_keys:
             auth_seq, ins_code, label_seq, comp_id = rkey
@@ -555,6 +556,7 @@ def _finalize_chains(
 
             res_valid_sc = 0
             res_present_sc = 0
+            present_sidechains[res.index] = present = set()
             for aname, key in chosen_by_name.items():
                 group = deposits[key]
                 if not all(a.located for a in group):
@@ -575,6 +577,7 @@ def _finalize_chains(
                     res_present_sc += 1
                     ch_valid_sc += 1
                     res_valid_sc += 1
+                    present.add(aname)
 
             if BACKBONE_ATOMS.intersection(chosen_by_name) or comp_id.upper() in ALL_AA_3TO1:
                 ch_expected_bb += 4
@@ -595,15 +598,20 @@ def _finalize_chains(
 
         # Placement diagnostics count coincident sites across distinct atoms; every site
         # remains available for explicit endpoint measurements, irrespective of position.
-        repeated = Counter(atom.coord for res in residues for atom in res.heavy_atoms(include_backbone=False))
+        # Every deposited placement counts: an atom is a placeholder if any of its placements is.
+        placements = {res.index: [atom for atom, _ in res.heavy_placements({}) if not atom.is_backbone]
+                      for res in residues}
+        repeated = Counter(coord for coord, _ in {(atom.coord, (index, atom.atom_name))
+                                                  for index, atoms in placements.items() for atom in atoms})
         for res in residues:
-            sidechains = res.heavy_atoms(include_backbone=False)
+            sidechains = placements[res.index]
             res.unplaced_origin_atoms = {a.atom_name: a for a in sidechains if repeated[a.coord] > 1}
             ch_origin_sc += len(res.unplaced_origin_atoms)
-            if sidechains and len(sidechains) == len(res.unplaced_origin_atoms):
+            # Only a placeholder that was counted as present above leaves the valid count.
+            ch_valid_sc -= len(present_sidechains[res.index] & res.unplaced_origin_atoms.keys())
+            if sidechains and len({a.atom_name for a in sidechains}) == len(res.unplaced_origin_atoms):
                 ch_bb_only_nongly += 1
         total_origin_sc += ch_origin_sc
-        ch_valid_sc -= ch_origin_sc
 
         valid_bb_frac = (ch_valid_bb / ch_expected_bb) if ch_expected_bb > 0 else 0.0
         sc_denom = max(ch_total_sc, ch_expected_sc)

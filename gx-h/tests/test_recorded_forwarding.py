@@ -192,6 +192,32 @@ class RecordedForwarding(unittest.TestCase):
         self.assertEqual((sorted(parent["same_instance"] for parent in decided["parents"]), decided["selection"]),
                          ([False, True], SELECTED))
 
+    def test_a_parents_receipt_unreadable_once_while_the_job_settles_is_not_sealed_as_another_selection(self):
+        settle, read = v62_outputs.settled_forwarding, ArtifactService.read_bytes
+
+        def receipt_unreadable_once(conn, assets, admission, completion, output):
+            own, failed = (completion.get("sci_verification_receipt") or {}).get("artifact_ref"), []
+
+            def flaky(service, ref, *args, **kwargs):
+                # The first read of a parent's receipt fails, as the forward's inherited selection is decided; every
+                # coordinate file, the forward's own receipt and every later read succeed.
+                if not failed and ref != own and not v62_outputs._is_coordinate_item(service.describe(ref)):
+                    failed.append(ref)
+                    raise OSError("storage unavailable")
+                return read(service, ref, *args, **kwargs)
+            with patch.object(ArtifactService, "read_bytes", flaky):
+                return settle(conn, assets, admission, completion, output)
+        test = forwarded.ForwardedCoordinateEvidence("test_two_coordinate_inputs_resolve_one_selected_structure_across_readers")
+        self.addCleanup(test.doCleanups)
+        with patch.object(v62_outputs, "settled_forwarding", receipt_unreadable_once):
+            db = test.pipeline(two=True)[2]
+        # Skipping that parent, the steps the recorder shares with the readers reach a selection that looks known. It
+        # is not sealed; read afterwards, the forward has what its control records.
+        (name, (recorded, decided)), = self.sealed(db).items()
+        self.assertEqual((name.partition("/")[2], recorded), ("remeasured.cif", None))
+        self.assertEqual((sorted(parent["same_instance"] for parent in decided["parents"]), decided["selection"]),
+                         ([False, True], SELECTED))
+
 
 class ParsedOnlyWhileSettling:
     """No coordinate file is parsed but by the structure verifier and the recorder, while a job settles."""

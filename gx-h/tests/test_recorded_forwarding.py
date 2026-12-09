@@ -117,6 +117,18 @@ class RecordedForwarding(unittest.TestCase):
         same = {parent["artifact_ref"]: parent["same_instance"] for parent in record["parents"]}
         self.assertEqual((name, sorted(same.values()), record["selection"]), ("remeasured.cif", [False, True], SELECTED))
 
+    def test_an_unmeasured_forward_is_read_with_the_selection_it_recorded(self):
+        test = forwarded.ForwardedCoordinateEvidence("test_two_coordinate_inputs_resolve_one_selected_structure_across_readers")
+        self.addCleanup(test.doCleanups)
+        db = test.pipeline(two=True)[2]
+        assets = ArtifactService(db)
+        forward, = [output for (job,) in db.execute("SELECT job_id FROM p0_execution_manifests WHERE completion_json IS NOT NULL")
+                    for output in manifest.read_manifest(db, job)["completion"]["outputs"] if "forwarding" in output]
+        # Deciding it again would compare the two coordinate inputs as whole files.
+        with patch.object(conformer, "coordinate_facts", side_effect=AssertionError("a coordinate file was parsed")):
+            selected = v62_outputs._coordinate_scope(db, assets, assets.describe(forward["artifact_ref"]))
+        self.assertEqual(selected, dict(SELECTED, chains=("A", "P")))
+
     def test_a_forward_beside_a_prepared_receptor_records_the_complex_it_carries(self):
         for comment in (False, True):
             with self.subTest(comment=comment):

@@ -751,11 +751,8 @@ def check_clashes_and_hotspots(
             if len(alts) == 1:
                 selected_altlocs[index] = alts[0]
     domains = {}
-    ligand_atoms = [
-        (r, a, cond) for r in lig.residues
-        for a, cond in r.heavy_placements(domains, altloc=selected_altlocs.get(r.index, ""))
-        if a.atom_name not in r.unplaced_origin_atoms
-    ]
+    ligand_atoms = [(r, a, cond) for r in lig.residues for a, cond in
+                    r.heavy_placements(domains, altloc=selected_altlocs.get(r.index, ""))]
     for conn in struct.struct_conns:
         if conn.covalent and struct.same_instance(conn):
             first, second = (conn.resolve_partner(side, (lig,)) for side in (1, 2))
@@ -769,7 +766,7 @@ def check_clashes_and_hotspots(
         bonded[frozenset(closure_ends)].add(frozenset())
     all_atom_assessable = lig.all_atom_assessable
     intra_all_atom, intra_backbone_only, cross_clashes = [], [], []
-    intra_terms, backbone_terms, cross_terms = [], [], []
+    intra_terms, real_intra_terms, backbone_terms, cross_terms = [], [], [], []
     rec = struct.chain(receptor_chain_id) if receptor_chain_id else None
 
     # Pre-resolve hotspots across single- or multi-chain receptor(s) via unified residue resolver
@@ -817,20 +814,22 @@ def check_clashes_and_hotspots(
                           "distance_angstrom": round(d, 4), "backbone_only": a.is_backbone and b.is_backbone}
                 intra_all_atom.append(record)
                 intra_terms.append(((term,), exclude))
+                if a.atom_name not in ri.unplaced_origin_atoms and b.atom_name not in rj.unplaced_origin_atoms:
+                    real_intra_terms.append(((term,), exclude))
                 if record["backbone_only"]:
                     intra_backbone_only.append(record)
                     backbone_terms.append(((term,), exclude))
     intra_range = _count_range(intra_terms, domains)
+    real_intra_range = _count_range(real_intra_terms, domains)
     bb_range = _count_range(backbone_terms, domains)
     def clash_status(bounds):
         return "FAIL" if bounds[0] else ("UNASSESSED" if bounds[1] else "PASS")
-    observed_all_atom_clash_status = clash_status(intra_range)
-    # Definite clashes among observed atoms always FAIL even when other sidechain atoms are missing;
-    # absence of observed clashes proves all-atom PASS only when all expected sidechain atoms are placed.
-    if intra_range[0] > 0:
+    # Definite clashes among actually placed (non-placeholder) atoms always FAIL even when other sidechain
+    # atoms are missing; absence of observed clashes proves all-atom PASS only when all expected atoms are placed.
+    if real_intra_range[0] > 0:
         all_atom_clash_status = "FAIL"
     elif all_atom_assessable:
-        all_atom_clash_status = observed_all_atom_clash_status
+        all_atom_clash_status = clash_status(real_intra_range)
     else:
         all_atom_clash_status = "UNASSESSED"
     backbone_clash_status = clash_status(bb_range)
@@ -844,8 +843,6 @@ def check_clashes_and_hotspots(
         for rr in chain.residues:
             key = (rr.auth_asym_id, rr.index)
             for ra, first in rr.heavy_placements(domains):
-                if ra.atom_name in rr.unplaced_origin_atoms:
-                    continue
                 # For declared hotspots retain exact nearest distances even outside contact range.
                 for lr, la, second in (ligand_atoms if key in hotspot_residues else neighbours(ra)):
                     d = _dist(ra.coord, la.coord)

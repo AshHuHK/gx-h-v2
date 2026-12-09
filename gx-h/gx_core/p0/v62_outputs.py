@@ -75,6 +75,9 @@ CONSENSUS_REPORTS = ("gx.eval_card_consensus/2", "gx.eval_card_consensus/3")
 OPERATORS = {"ge": ">=", "gt": ">", "le": "<=", "lt": "<", "eq": "==", "=": "=="}
 # The version of the host's assessment of one reading against one frozen rule. Every recorded row names it.
 ASSESSOR = "gx.reading_assessment/1"
+# The version of the host's assessment of a job's required claims. Each claim row names it; a row recorded before
+# rows named it names none.
+CLAIM_ASSESSOR = "gx.required_claim_assessment/1"
 
 
 def _claim_reader(contract, name, rule, molecular):
@@ -994,7 +997,7 @@ def assess_required_claims(admission, outputs, *, worker_state=None, scientific_
                    eval_role="observation", job_id=admission["job_id"], dependency_refs=support,
                    criteria_source_ref=criteria_ref if criteria_ref in support else None)
         row.update(adapter_version=contract.get("version"), claim_binding_id=binding["binding_id"],
-                   scope_type=binding["scope_type"])
+                   scope_type=binding["scope_type"], assessor=CLAIM_ASSESSOR)
         if "reason" in rule:
             row["reason"] = rule["reason"]
         if output_name:

@@ -117,7 +117,7 @@ def _is_quarantined_reference(reference: str, routing_families: dict | None = No
     return reference in policy["quarantined"]
 
 
-def _family_representative_key(row, *, routing_families=None, item=None):
+def _family_representative_key(row, *, routing_families=None, item=None, match_score=None):
     ref = str(row.get("reference") or row.get("capability_version") or "")
     policy = _family_routing_policy(_family_id(ref), routing_families)
     scope_pri = _scope_priority(row)
@@ -126,12 +126,14 @@ def _family_representative_key(row, *, routing_families=None, item=None):
     exact = bool(item.get("exact")) if item is not None else False
     missing_outputs = len(item.get("missing") or ()) if item is not None else 0
     domain_unsupported = (item.get("domain_fit") == "unsupported") if item is not None else False
+    unmatched = (match_score <= 0) if match_score is not None else False
     return (
         not exact,
         usable_tier,
         missing_outputs,
         domain_unsupported,
         quarantined,
+        unmatched,
         _routing_tier(ref, policy),
         _version_order(ref),
         scope_pri,
@@ -139,7 +141,9 @@ def _family_representative_key(row, *, routing_families=None, item=None):
     )
 
 
-def select_family_representatives(rows, *, default_kind="method", routing_families=None, row_of=None):
+def select_family_representatives(
+    rows, *, default_kind="method", routing_families=None, row_of=None, match_score_of=None
+):
     """Select one canonical representative per (kind, family) reusing version_routing and scope priority.
 
     Preserves distinct proposed cards (proposal_ref) and multiple providers sharing the exact winning
@@ -151,6 +155,7 @@ def select_family_representatives(rows, *, default_kind="method", routing_famili
     for entry in rows:
         row = row_of(entry) if row_of is not None else entry
         item = entry if row_of is not None else None
+        match_score = match_score_of(entry) if match_score_of is not None else None
         ref = str(row.get("reference") or row.get("capability_version") or "")
         kind = row.get("kind") or default_kind
         prop = row.get("proposal_ref") or ""
@@ -158,7 +163,16 @@ def select_family_representatives(rows, *, default_kind="method", routing_famili
         if gkey not in grouped:
             grouped[gkey] = []
             order.append(gkey)
-        grouped[gkey].append((entry, row, ref, _family_representative_key(row, routing_families=families, item=item)))
+        grouped[gkey].append(
+            (
+                entry,
+                row,
+                ref,
+                _family_representative_key(
+                    row, routing_families=families, item=item, match_score=match_score
+                ),
+            )
+        )
     selected = []
     for gkey in order:
         bucket = grouped[gkey]
@@ -650,6 +664,16 @@ _GENERIC_TERMS = frozenset(_fold(t) for t in (
     "tool", "filter", "eval", "check", "prep", "score", "run", "prediction", "validation",
     "generation", "screening", "qc", "source", "sources", "record", "records",
 ))
+# Non-ASCII alias compounds decomposable into a known concept plus generic suffix
+# (e.g. "环肽设计" = "环肽" + "设计") so phrases like "环肽靶点的设计" keep compound recall
+# without hardcoded domain literals or discarding the original Chinese clauses.
+_SPLIT_CONCEPTS = tuple(
+    (key, key[:i], key[i:])
+    for key in _ALIASES
+    if not key.isascii()
+    for i in range(2, len(key) - 1)
+    if key[:i] in _ALIASES and key[i:] in _GENERIC_TERMS
+)
 
 
 def _text(value):
@@ -664,23 +688,15 @@ def _text(value):
 
 def _words(query):
     query = _fold(query)
-    # Also recognize an embedded CJK concept in a natural question without spaces.
+    # Preserve raw folded phrases alongside embedded concepts so _match() can recognize
+    # card-declared aliases and tags inside unsegmented Chinese questions.
     terms = re.findall(r"[^\W_]+(?:[-_.@][^\W_]+)*", query, flags=re.UNICODE)
     embedded = [key for key in _ALIASES if not key.isascii() and key in query]
-    # Recognize split compound intent in natural Chinese phrases (e.g. "环肽靶点的设计" -> "环肽设计").
     if not query.isascii():
-        if any(k in query for k in ("环肽", "大环肽", "大环")) and "设计" in query:
-            embedded.append("环肽设计")
-        if "序列" in query and "设计" in query:
-            embedded.append("序列设计")
-        if any(k in query for k in ("靶点", "靶标")):
-            embedded.append("靶点")
-        if "设计" in query:
-            embedded.append("设计")
-    # Prefer specific multi-char concepts over a single unsegmented raw Chinese sentence if decomposed.
-    if embedded:
-        terms = [t for t in terms if t.isascii() or t in _ALIASES or len(t) <= 4] + embedded
-    return list(dict.fromkeys(t for t in terms if t and t not in _STOP))
+        for concept, prefix, suffix in _SPLIT_CONCEPTS:
+            if any(prefix in term and suffix in term for term in terms):
+                embedded.append(concept)
+    return list(dict.fromkeys(t for t in [*terms, *embedded] if t and t not in _STOP))
 
 
 def _context_words(context):
@@ -1250,9 +1266,13 @@ def query(conn, run_id, brief, args, inputs):
     words = _words(query_text)
     name_terms = set(words) - _GENERIC_TERMS
     requested_collections = _requested_collections(rows, words, query_text, name_terms)
-    # Embedded terms aid recall, but scoring a recognized compound and its
+    # Embedded terms aid recall, but scoring a recognized alias compound and its
     # substrings separately rewards incidental words in method identifiers.
-    score_terms = {term for term in words if not any(term != other and term in other for other in words)}
+    alias_words = {term for term in words if term in _ALIASES}
+    subsumed_terms = {
+        term for term in words
+        if any(term != other and term in other for other in alias_words)
+    }
     context_words = _context_words(context)
     candidates = []
     matched_before_view = []
@@ -1328,8 +1348,8 @@ def query(conn, run_id, brief, args, inputs):
                        and any(_fold(alias) == _fold(query_text).strip() for alias in row.get("aliases", ())))
         collection_match = not requested_collections.isdisjoint(row.get("collections", ()))
         score_hits = matches
-        if collection_match:
-            score_hits = {term: field for term, field in matches.items() if term in score_terms}
+        if collection_match and subsumed_terms:
+            score_hits = {term: field for term, field in matches.items() if term not in subsumed_terms}
         match_score = _match_score(row, fields, words, query_text, score_hits)
         ver_order = _version_order(row["reference"])
         family_key = (row["kind"], ver_order[0])

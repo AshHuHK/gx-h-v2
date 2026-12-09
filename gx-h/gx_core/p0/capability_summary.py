@@ -34,7 +34,7 @@ def _byte_size(obj: Any) -> int:
     return len(json.dumps(obj, ensure_ascii=False).encode("utf-8"))
 
 
-def _goal_words(brief: dict[str, Any], *, focus_text: str = "") -> tuple[str, ...]:
+def _goal_text(brief: dict[str, Any], *, focus_text: str = "") -> str:
     parts = [focus_text or "", str(brief.get("goal") or "")]
     if isinstance(brief.get("module"), dict):
         parts.append(str(brief["module"].get("focus") or ""))
@@ -43,23 +43,44 @@ def _goal_words(brief: dict[str, Any], *, focus_text: str = "") -> tuple[str, ..
     for item in (brief.get("pi_dialogue") or ())[-2:]:
         if isinstance(item, dict) and item.get("text"):
             parts.append(str(item["text"]))
-    return tuple(catalog_index._words(" ".join(p for p in parts if p)))
+    return " ".join(p for p in parts if p)
+
+
+def _goal_words(brief: dict[str, Any], *, focus_text: str = "") -> tuple[str, ...]:
+    return tuple(catalog_index._words(_goal_text(brief, focus_text=focus_text)))
+
+
+def _row_match_score(
+    row: dict[str, Any],
+    words: tuple[str, ...],
+    query_text: str = "",
+) -> tuple[int, int]:
+    if not words:
+        return 0, 0
+    fields = catalog_index._fields(row)
+    matches = catalog_index._match(fields, words)
+    if not matches:
+        return 0, 0
+    score = catalog_index._match_score(row, fields, words, query_text, matches)
+    return score, len(matches)
 
 
 def _score_row(
     row: dict[str, Any],
     words: tuple[str, ...],
     *,
+    query_text: str = "",
     routing_families: dict[str, Any] | None = None,
-) -> tuple[int, int, int, int, tuple]:
+    match_stats: tuple[int, int] | None = None,
+) -> tuple[int, int, int, int, int, tuple]:
     ref = str(row.get("reference") or "")
-    fields = catalog_index._fields(row)
-    matches = catalog_index._match(fields, words) if words else {}
+    score, hit_count = _row_match_score(row, words, query_text) if match_stats is None else match_stats
     weight = int(row.get("selection_weight") or 50)
     quarantined = 1 if catalog_index._is_quarantined_reference(ref, routing_families) else 0
     return (
         quarantined,
-        -len(matches),
+        -score,
+        -hit_count,
         0 if row.get("status") == "available" else 1,
         -weight,
         catalog_index._version_order(ref),
@@ -190,20 +211,28 @@ def build_summary(
         r for r in recipe_rows if r.get("status") in ("available", "shareable_suggest_lead")
     ]
 
+    query_text = _goal_text(brief)
     words = _goal_words(brief)
     routing_families = catalog_index._routing_families()
-    usable_rows = catalog_index.select_family_representatives(
-        ready_rows + unprobed_rows, default_kind="method", routing_families=routing_families
-    )
-    rep_skills = catalog_index.select_family_representatives(
-        skill_rows, default_kind="skill", routing_families=routing_families
-    )
-    rep_recipes = catalog_index.select_family_representatives(
-        compatible_recipes, default_kind="recipe", routing_families=routing_families
-    )
-    ranked_ready = sorted(usable_rows, key=lambda r: _score_row(r, words, routing_families=routing_families))
-    ranked_skills = sorted(rep_skills, key=lambda r: _score_row(r, words, routing_families=routing_families))
-    ranked_recipes = sorted(rep_recipes, key=lambda r: _score_row(r, words, routing_families=routing_families))
+
+    def _select_and_rank(rows: list[dict[str, Any]], default_kind: str) -> list[dict[str, Any]]:
+        stats = {id(r): _row_match_score(r, words, query_text) for r in rows}
+        reps = catalog_index.select_family_representatives(
+            rows,
+            default_kind=default_kind,
+            routing_families=routing_families,
+            match_score_of=(lambda r: stats[id(r)][0]) if words else None,
+        )
+        return sorted(
+            reps,
+            key=lambda r: _score_row(
+                r, words, query_text=query_text, routing_families=routing_families, match_stats=stats[id(r)]
+            ),
+        )
+
+    ranked_ready = _select_and_rank(ready_rows + unprobed_rows, "method")
+    ranked_skills = _select_and_rank(skill_rows, "skill")
+    ranked_recipes = _select_and_rank(compatible_recipes, "recipe")
 
     def _compact_method(r: dict[str, Any]) -> dict[str, Any]:
         roles = catalog_index._input_roles(r)

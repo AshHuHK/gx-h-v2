@@ -7,7 +7,7 @@ Writing the record never fails a job, and a file that cannot be read while the j
 
 The readers read the record. The property tests of coordinate transfers hold when no reader parses a coordinate file
 (only the structure verifier and the recorder do, while a job settles), and hold alike when the jobs settle without
-the record, as jobs did before it was sealed.
+the record, and without the record and the digest, as the archives' jobs did.
 """
 import json
 import random
@@ -224,11 +224,27 @@ class ParsedOnlyWhileSettling:
 
 
 class SettledWithoutTheRecord:
-    """Every job settles as it did before the record was sealed, so every reader decides from the files."""
+    """Every job settles without the record, as one whose record could not be written: every reader decides from the
+    files, a parent's side from the digest its job recorded."""
 
     def setUp(self):
         super().setUp()
         patcher = patch.object(v62_outputs, "settled_forwarding", lambda *args, **kwargs: None)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+
+class SettledBeforeTheDigest(SettledWithoutTheRecord):
+    """Every job settles as the archives' jobs did, before the record and the digest: every reader decides from the
+    files alone. (TransferredFiles asserts the digests its jobs record, so it is not run this way.)"""
+
+    def setUp(self):
+        super().setUp()
+
+        def unrecorded(facts):
+            raise ValueError("settled before the digest was recorded")
+        patcher = patch.object(sci_verification, "conformer", SimpleNamespace(
+            coordinate_facts=conformer.coordinate_facts, conformer_digest=unrecorded))
         patcher.start()
         self.addCleanup(patcher.stop)
 
@@ -254,6 +270,14 @@ class AccompanyingInputsSettledWithoutTheRecord(SettledWithoutTheRecord, p4.Acco
 
 
 class InheritedRefutationsSettledWithoutTheRecord(SettledWithoutTheRecord, p4.InheritedRefutations):
+    pass
+
+
+class AccompanyingInputsSettledBeforeTheDigest(SettledBeforeTheDigest, p4.AccompanyingInputs):
+    pass
+
+
+class InheritedRefutationsSettledBeforeTheDigest(SettledBeforeTheDigest, p4.InheritedRefutations):
     pass
 
 

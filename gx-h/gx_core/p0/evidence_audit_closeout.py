@@ -2044,10 +2044,10 @@ def build_evidence_table(
                 generators.add(other.get("job_id"))
         frozen = visible_pin(criterion["artifact_ref"], criterion["sha256"])
         target_source = visible_pin(target["artifact_ref"], target["sha256"])
+        # The job that published the criteria also published this target spec, or admitted exactly this target spec.
         special_freeze = (frozen[0] and certified(criterion["artifact_ref"], criterion["sha256"]) and (
-            (frozen[1] == "macrocycle-target-prep" and frozen[0] == target_source[0]
-             and certified(target["artifact_ref"], target["sha256"])) or
-            (frozen[1] == "eval-macrocycle-profile-freeze" and sealed_inputs(frozen[0]).get("target_spec") == target)))
+            (frozen[0] == target_source[0] and certified(target["artifact_ref"], target["sha256"]))
+            or sealed_inputs(frozen[0]).get("target_spec") == target))
         if not generators:
             return None
         for gen in generators:

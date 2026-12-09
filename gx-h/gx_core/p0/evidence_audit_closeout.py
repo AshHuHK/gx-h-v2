@@ -25,7 +25,7 @@ import re
 import sqlite3
 from typing import Any, Mapping
 
-from adapters.scientific import binding_coverage
+from adapters.scientific import binding_coverage, developability_coverage
 from adapters.scientific.method_contracts import cohort_score_mode, entity_key
 from adapters.scientific.method_contracts import model_diagnostic_window as _model_diagnostic_window
 from adapters.scientific.molecular_cohorts import is_hex64 as _is_hex64
@@ -1003,12 +1003,12 @@ def build_evidence_table(
             if through_event is not None and job_id and not _job_settled_through_event(conn, run_id, job_id, through_event):
                 continue
             cap = f"{cap_id}@{cap_ver}" if cap_id and cap_ver else (cap_id or kind)
-            if cap_id == "eval-macrocycle-interface-developability":
-                ec4_executed = True
-                ec4_artifact_refs.append(aref)
             doc = _load_published_json(conn, assets, run_id, aref, sha)
             if not doc:
                 continue
+            if developability_coverage.report(kind, doc):
+                ec4_executed = True
+                ec4_artifact_refs.append(aref)
             # Ingest EC3@2 and EC3@3 consensus reports into BOTH rows AND atomic evaluation_records!
             if doc.get("schema") in CONSENSUS_REPORTS:
                 sealed_report = sealed_output(job_id, aref, sha)
@@ -1529,7 +1529,7 @@ def build_evidence_table(
                     gap = unassessed.get(pointer)
                     if not gap and (type(val) not in (int, float) or not math.isfinite(float(val))):
                         continue
-                    dim = "interface_developability_ec4" if cap_id == "eval-macrocycle-interface-developability" else "auxiliary_score"
+                    dim = developability_coverage.DIMENSION if developability_coverage.report(kind, doc) else "auxiliary_score"
                     scale = score_scale(sc, mid, pointer, declared_scale, doc.get("schema"))
                     observation = {
                         "candidate": seq,
@@ -1668,43 +1668,6 @@ def build_evidence_table(
         macrocycle_assessment.apply_to_ledger(closure_claims, evaluation_records, rows)
         claim_scope_decisions = _apply_required_claims(evidence_query, evaluation_records, rows)
 
-    # Also check if any EC4 job reached terminal SUCCEEDED by `through_event` (never match pre-settlement RUNNING!)
-    try:
-        if through_event is not None:
-            ec4_job = conn.execute(
-                """SELECT j.job_id FROM jobs j
-                   WHERE j.run_id=? AND j.capability_id='eval-macrocycle-interface-developability'
-                     AND j.status='SUCCEEDED'
-                     AND (
-                         EXISTS (
-                             SELECT 1 FROM events e
-                             WHERE e.run_id=j.run_id AND e.subject_id=j.job_id
-                               AND e.kind='job.transition' AND e.new_state='SUCCEEDED'
-                               AND e.event_id<=?
-                         )
-                         OR EXISTS (
-                             SELECT 1 FROM events e
-                             LEFT JOIN v6_nodes n ON n.run_id=e.run_id AND n.node_id=e.subject_id
-                             WHERE e.run_id=j.run_id AND e.kind='v6.node.settled'
-                               AND e.new_state IN ('SUCCEEDED', 'REUSED')
-                               AND (e.subject_id=j.job_id OR n.job_id=j.job_id OR json_extract(e.payload_json, '$.job_id')=j.job_id)
-                               AND e.event_id<=?
-                         )
-                     )
-                   LIMIT 1""",
-                (run_id, int(through_event), int(through_event)),
-            ).fetchone()
-        else:
-            ec4_job = conn.execute(
-                "SELECT job_id FROM jobs WHERE run_id=? AND capability_id='eval-macrocycle-interface-developability' "
-                "AND status='SUCCEEDED' LIMIT 1",
-                (run_id,),
-            ).fetchone()
-        if ec4_job:
-            ec4_executed = True
-    except sqlite3.Error:
-        pass
-
     # If caller supplied `explicit_observations`, synthesize atomic `evaluation_records` from them too
     if explicit_observations is not None:
         for idx_o, obs in enumerate(obs_list):
@@ -1824,7 +1787,7 @@ def build_evidence_table(
             candidate_ids.add(cand)
         dim = str(obs.get("dimension") or "measurement")
         cap = str(obs.get("capability") or "")
-        if dim == "interface_developability_ec4" or cap.startswith("eval-macrocycle-interface-developability"):
+        if dim == developability_coverage.DIMENSION:
             ec4_executed = True
         val = obs.get("value")
         thr = obs.get("threshold")
@@ -1960,17 +1923,11 @@ def build_evidence_table(
     # Bound EC4 claims already have rows. Legacy tables without a versioned
     # criteria document also exposed independent coverage in their rows array.
     # Preserve that run-level diagnostic without assigning it to any candidate.
-    if any(row.get("dimension") == "interface_developability_ec4" and row["status"] == "UNASSESSED"
+    if any(row.get("dimension") == developability_coverage.DIMENSION and row["status"] == "UNASSESSED"
            and _participates_in_adjudication(row) for row in rows):
-        unassessed_dimensions.append("interface_developability_ec4")
+        unassessed_dimensions.append(developability_coverage.DIMENSION)
     elif has_molecular_promotion_criteria and not criteria_by_sha and not ec4_executed:
-        rows.append({
-            "candidate": "", "scope_type": "run", "affects_promotion": False, "required": False,
-            "dimension": "interface_developability_ec4", "capability": "eval-macrocycle-interface-developability@1",
-            "metric_id": "pyrosetta_cyclic_interface_and_spps_developability", "value": None,
-            "unit": "", "operator": None, "threshold": None, "status": "UNASSESSED",
-            "raw_display": "UNASSESSED", "note": "Independent EC4 evidence coverage for this run.",
-        })
+        rows.append(developability_coverage.coverage_row())
 
     # Top layer: MoleculeAdjudication grouped by (canonical_entity_key, target_spec_sha256, criteria_sha256)
     # Harmonize missing target_spec_sha256 on same (canonical_entity_key, criteria_sha256) when unique non-empty exists
@@ -2443,7 +2400,7 @@ def build_evidence_table(
             if any(
                 r["candidate"] == cand
                 and r.get("eval_role") == "candidate_eval"
-                and r["dimension"] == "interface_developability_ec4"
+                and r["dimension"] == developability_coverage.DIMENSION
                 and r["status"] == "MET"
                 for r in rows
             ):

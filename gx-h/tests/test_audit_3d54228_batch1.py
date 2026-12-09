@@ -334,7 +334,7 @@ class ChiralityAndSidechainDecouplingTests(unittest.TestCase):
         self.assertTrue(lig.has_non_backbone_sidechains)
         clash = sm.check_clashes_and_hotspots(parsed, ligand_chain_id="P", receptor_chain_id="A")
         self.assertEqual(clash["all_atom_clash_status"], "UNASSESSED")
-        self.assertEqual(clash["observed_all_atom_clash_status"], "PASS")
+        self.assertEqual(clash["intra_ring_clash_count_range"], [0, 0])
 
         # Partial Lys WITH definite observed clash (CB of res 1 collides with CB of res 3 at < 2.0 A) -> FAIL!
         clashing_partial = "\n".join([
@@ -364,7 +364,7 @@ class ChiralityAndSidechainDecouplingTests(unittest.TestCase):
         self.assertFalse(cp.chain("P").all_atom_assessable)
         c_rep = sm.check_clashes_and_hotspots(cp, ligand_chain_id="P")
         self.assertEqual(c_rep["all_atom_clash_status"], "FAIL")
-        self.assertEqual(c_rep["observed_all_atom_clash_status"], "FAIL")
+        self.assertGreater(c_rep["intra_ring_clash_count_range"][0], 0)
 
         # Settlement projection check: partial Lys stays ELIGIBLE in consumption_gate (no dispatch regression),
         # while verified_dimensions omits all_atom_sidechains; missing CA omits chirality.

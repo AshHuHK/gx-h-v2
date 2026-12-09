@@ -2179,8 +2179,9 @@ class JobService:
                     # selection it inherits, sealed beside its source inputs. Like the records above, this never
                     # fails the job: an output without it is decided where it is read, by the same function.
                     # It runs under the write lock, since it reads the outputs just installed: for each coordinate
-                    # output with a coordinate parent, one parse of the output and reads of the receipts (a parent
-                    # without a digest is parsed as well).
+                    # output with coordinate parents, one parse of the output per coordinate parent (more for an
+                    # output its own job did not measure) and reads of the receipts (a parent without a digest is
+                    # parsed as well).
                     from ..p0.v62_outputs import settled_forwarding
                     measured_here = {"sci_verification_receipt": sci_receipt_meta} if sci_receipt_meta else {}
                     for entry in bound_outputs:

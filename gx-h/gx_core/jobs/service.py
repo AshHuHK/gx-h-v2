@@ -1937,6 +1937,7 @@ class JobService:
 
         # Finalize ALL file staging, SHA-256 hashing, Draft 2020-12 Schema validation,
         # and independent 3D geometry verification STRICTLY BEFORE entering the SQLite write lock.
+        # The one exception is the forwarding record (below), which reads the outputs once they are installed.
         all_prepared: list[Any] = []
         prepared_outputs: list[tuple[dict[str, Any], Any, str]] = []
         staged_bindings: dict[str, dict[str, Any]] = {}
@@ -2177,6 +2178,9 @@ class JobService:
                     # Whether each coordinate output carries its bound coordinate parents' evaluated atoms, and the
                     # selection it inherits, sealed beside its source inputs. Like the records above, this never
                     # fails the job: an output without it is decided where it is read, by the same function.
+                    # It runs under the write lock, since it reads the outputs just installed: for each coordinate
+                    # output with a coordinate parent, one parse of the output and reads of the receipts (a parent
+                    # without a digest is parsed as well).
                     from ..p0.v62_outputs import settled_forwarding
                     measured_here = {"sci_verification_receipt": sci_receipt_meta} if sci_receipt_meta else {}
                     for entry in bound_outputs:

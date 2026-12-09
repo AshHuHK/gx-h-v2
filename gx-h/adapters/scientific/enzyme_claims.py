@@ -113,8 +113,7 @@ def cohort_populations(doc):
 
     matches = {match_key(item) for item in target_eval.get("matched_cohorts", ())}
     groups = []
-    for cohort in [*(doc.get("cohorts") or ()), *(c for c in doc.get("stage_cohorts") or ()
-                                                  if isinstance(c, dict) and "n_log2_effects" in c)]:
+    for cohort in [*(doc.get("cohorts") or ()), *(doc.get("stage_cohorts") or ())]:
         if not isinstance(cohort, dict) or "n_paired" not in cohort or "endpoint" not in cohort:
             continue
         counts = {name: cohort[key] for name, key in (("absolute", "n_observed"), ("paired", "n_paired"),

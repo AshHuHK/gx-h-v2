@@ -180,3 +180,24 @@ def unrecorded_slice_members(fact, publisher, provenance, rebuild):
     if details.get("parent_cohort_artifact_ref") not in fact.get("parents", ()):
         return fact
     return {**fact, **rebuild(details)}
+
+
+def unsplit_stage_cohorts(review):
+    """Stage cohorts written by glycosidase-activity-review @3 to @5, before observed and paired counts were split.
+
+    Those workers counted every observed variant as paired, and kept a log2 ratio for each, None without a WT value.
+    Each cohort is read with the counts @6 writes, from what it recorded: the old count is the observed count, and
+    the observed variants are paired only when the cohort has a WT value.
+    """
+    cohorts = review.get("stage_cohorts")
+    if not isinstance(cohorts, list):
+        return review
+    read = []
+    for cohort in cohorts:
+        if isinstance(cohort, dict) and "n_paired" in cohort and "n_observed" not in cohort:
+            ratios = (cohort.get("observed_log2_ratio_to_wt") or {}) if cohort.get("wt") is not None else {}
+            cohort = dict(cohort, n_observed=cohort["n_paired"], n_paired=len(ratios),
+                          n_log2_effects=sum(v is not None for v in ratios.values()),
+                          observed_log2_ratio_to_wt=ratios)
+        read.append(cohort)
+    return dict(review, stage_cohorts=read)

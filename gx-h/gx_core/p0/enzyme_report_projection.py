@@ -20,6 +20,7 @@ from adapters.scientific import enzyme_claims
 
 from ..artifacts import ArtifactService
 from ..domain import ids
+from . import upcasters
 
 LEGAL_PATTERNS = frozenset({"concordant_favorable", "concordant_unfavorable", "mixed_or_tied"})
 
@@ -426,6 +427,7 @@ def _review_projection(conn, assets, row, use, *, visible=None):
         return None
     if doc.get("schema") not in enzyme_claims.REVIEW_SCHEMAS[row["kind"]]:
         return None
+    doc = upcasters.unsplit_stage_cohorts(doc)
     if row["kind"] == enzyme_claims.EPISTASIS:
         if not row["job_id"]:
             # Imported historical reports have a document origin but no GX job/input bindings.

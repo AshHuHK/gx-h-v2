@@ -607,7 +607,7 @@ def criteria_rules(criteria, gates):
     rules = {"required": required, "scores": scores}
     for name, metric, key in (("pose", POSE_METRIC, "pose_rmsd_max_angstrom"),
                               ("consensus", CONSENSUS_METRIC, "max_inter_model_rmsd_angstrom")):
-        if criteria.get(key) is not None:
+        if valid_nonnegative_number(criteria.get(key)):
             rules[name] = dict(metrics=(metric,), operator="<=", threshold=criteria[key], unit="angstrom")
     return rules
 
@@ -643,6 +643,11 @@ def score_scale(score, metric, pointer, scales, schema, clause=None):
     return scale
 
 
+def valid_nonnegative_number(value) -> bool:
+    """True for finite real int/float values >= 0; rejects booleans, strings, NaN/Inf and negatives."""
+    return type(value) in (int, float) and math.isfinite(value) and value >= 0
+
+
 def pose_reading(candidate, index, scales, schema):
     """(pointer, reading) of the pose RMSD a cohort candidate reports: its raw field, else its first such score."""
     from .scientific_readings import Reading, Scale, cohort_score_scale
@@ -655,7 +660,7 @@ def pose_reading(candidate, index, scales, schema):
                 value, pointer = score.get("value"), f"/candidates/{index}/scores/{j}/value"
                 scale = cohort_score_scale(score, POSE_METRIC, scales(POSE_METRIC, pointer) or scale, schema)
                 break
-    return pointer, Reading(value if type(value) in (int, float) and math.isfinite(float(value)) else None, scale)
+    return pointer, Reading(value if valid_nonnegative_number(value) else None, scale)
 
 
 def _consensus_sides(index, value, threshold):
@@ -715,6 +720,12 @@ def reading_assessment(recorded, pointer, clause, metric, reading, rule):
 
 def consensus_assessment(recorded, index, value, threshold):
     """The direct inter-model RMSD of one molecule of a consensus report beside a cutoff, with its status."""
+    if not valid_nonnegative_number(value) or not valid_nonnegative_number(threshold):
+        return dict(metric_id=CONSENSUS_METRIC,
+                    value=float(value) if valid_nonnegative_number(value) else None,
+                    unit="angstrom", operator="<=",
+                    threshold=float(threshold) if valid_nonnegative_number(threshold) else None,
+                    threshold_unit="angstrom", status="UNASSESSED")
     pointer, reading, rule = _consensus_sides(index, value, threshold)
     return reading_assessment(recorded, pointer, "inter_model_consensus", CONSENSUS_METRIC, reading, rule)
 
@@ -760,10 +771,13 @@ def _row(clause, metric, reading, rule):
 def _consensus_rows(report, cutoff):
     """{pointer: rows}: the direct inter-model RMSD of each molecule of a consensus report beside the frozen cutoff."""
     rows = {}
+    threshold = cutoff.get("threshold") if isinstance(cutoff, dict) else None
+    if not valid_nonnegative_number(threshold):
+        return rows
     for index, molecule in enumerate(report.get("molecules") or ()):
         value = molecule.get(CONSENSUS_METRIC) if isinstance(molecule, dict) else None
-        if type(value) in (int, float) and math.isfinite(value):
-            pointer, reading, rule = _consensus_sides(index, value, cutoff["threshold"])
+        if valid_nonnegative_number(value):
+            pointer, reading, rule = _consensus_sides(index, value, threshold)
             rows[pointer] = [_row("inter_model_consensus", CONSENSUS_METRIC, reading, rule)]
     return rows
 

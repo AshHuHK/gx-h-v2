@@ -104,11 +104,11 @@ def frozen_criteria(doc, *, ref=None, sha=None):
             min_clash = float(geom["min_clash_angstrom"])
     cons = dims.get("inter_model_consensus") or {}
     max_inter_model = None
-    if isinstance(cons, dict) and isinstance(cons.get("max_inter_model_rmsd_angstrom"), (int, float)):
-        max_inter_model = float(cons["max_inter_model_rmsd_angstrom"])
+    raw_im = cons.get("max_inter_model_rmsd_angstrom") if isinstance(cons, dict) else None
+    if type(raw_im) in (int, float) and math.isfinite(raw_im) and raw_im >= 0:
+        max_inter_model = float(raw_im)
     direct_required = (isinstance(cons, dict) and cons.get("required") is True
-                       and not isinstance(cons.get("max_inter_model_rmsd_angstrom"), bool)
-                       and max_inter_model is not None and math.isfinite(max_inter_model) and max_inter_model > 0)
+                       and max_inter_model is not None and max_inter_model > 0)
     min_indep = None
     formal_consensus = isinstance(cons, dict) and ("min_independent_families" in cons or "required" in cons)
     for raw_mi in (

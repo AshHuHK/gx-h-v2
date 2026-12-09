@@ -40,7 +40,8 @@ from .scientific_readings import MetricState, Reading, document_scales
 from .scientific_readings import frozen_criteria as _parse_criteria_doc
 from .v62_outputs import (ASSESSOR, CONSENSUS_REPORTS, POSE_METRIC as _POSE_METRIC, SITE_METRICS as _SITE_METRICS,
                           _is_coordinate_item, consensus_assessment, frozen_rules, pose_reading, reading_assessment,
-                          reassessed_readings, recorded_readings, recorded_roles, score_scale, stated_assessment)
+                          reassessed_readings, recorded_readings, recorded_roles, score_scale, stated_assessment,
+                          valid_nonnegative_number)
 from . import (consumption_gate, evaluation_roles, handoff_adapters, manifest, molecule_adjudication, scientific_units,
                upcasters, upgrade_flags)
 
@@ -1047,10 +1048,10 @@ def build_evidence_table(
                         explicit_criteria_sha=mol_crit_sha,
                     )
                     crit_unresolved = bool(ec3_criteria.get("criteria_unresolved"))
-                    thr_val = None if crit_unresolved else mol.get("inter_model_rmsd_threshold_angstrom")
                     direct_required = ec3_criteria.get("direct_rmsd_required") is True
-                    if not crit_unresolved and (thr_val is None or direct_required):
-                        thr_val = ec3_criteria.get("max_inter_model_rmsd_angstrom")
+                    raw_thr = None if crit_unresolved else ec3_criteria.get("max_inter_model_rmsd_angstrom")
+                    thr_val = raw_thr if valid_nonnegative_number(raw_thr) else None
+                    reported_thr = mol.get("inter_model_rmsd_threshold_angstrom")
                     disp = str(mol.get("consensus_disposition") or "").upper()
                     raw_stat = str(mol.get("inter_model_rmsd_status") or "").upper()
 
@@ -1107,17 +1108,18 @@ def build_evidence_table(
                         ec3_proof_gaps.append(f"report_target_differs_from_frozen_target({declared_target} != {bound_target})")
 
                     note_txt = None
-                    valid_rmsd = (isinstance(rmsd_val, (int, float)) and math.isfinite(float(rmsd_val))
-                                  and (not direct_required or not isinstance(rmsd_val, bool) and rmsd_val >= 0))
+                    valid_rmsd = valid_nonnegative_number(rmsd_val)
                     measured = (consensus_assessment(
                         sealed_readings(job_id, sealed_report, ec3_criteria.get("criteria_sha256")),
                         mol_index, rmsd_val, thr_val)["status"]
                                 if valid_rmsd and thr_val is not None else None)
-                    measured_unmet = measured is not None and not crit_unresolved and measured != "MET"
+                    measured_unmet = measured == "UNMET" and not crit_unresolved
+                    reported_refutation = (disp == "CONSENSUS_REJECTED" or raw_stat == "UNMET")
                     if disp == "CONTRADICTED" or raw_stat == "CONTRADICTED":
                         ec3_status = "CONTRADICTED"
-                    elif measured_unmet or disp == "CONSENSUS_REJECTED" or raw_stat == "UNMET":
-                        # Measured refutation is monotonically preserved (never weakened to UNASSESSED)
+                    elif measured_unmet or (reported_refutation and (rmsd_val is None or valid_rmsd)):
+                        # Measured refutation is monotonically preserved (never weakened to UNASSESSED),
+                        # while an invalid reading (negative RMSD or JSON boolean) cannot fabricate UNMET.
                         ec3_status = "UNMET"
                     elif crit_unresolved:
                         ec3_status = "UNASSESSED"
@@ -1126,7 +1128,7 @@ def build_evidence_table(
                         ec3_status = "UNASSESSED"
                     elif valid_rmsd:
                         if thr_val is not None:
-                            ec3_status = "MET" if measured == "MET" else "UNMET"
+                            ec3_status = measured if measured in ("MET", "UNMET") else "UNASSESSED"
                         elif disp in ("UNASSESSED", "INSUFFICIENT_EVIDENCE"):
                             ec3_status = "UNASSESSED"
                         else:
@@ -1148,6 +1150,7 @@ def build_evidence_table(
                         "unit": "angstrom",
                         "operator": "<=" if thr_val is not None and not crit_unresolved and not ec3_proof_gaps else None,
                         "threshold": float(thr_val) if thr_val is not None and not crit_unresolved and not ec3_proof_gaps else None,
+                        **({"reported_threshold_angstrom": reported_thr} if reported_thr is not None else {}),
                         "reference_pose_ref": s_struct_sha,
                         "source_artifact_ref": aref,
                         "source_pointer": f"/molecules/{mol_index}",
@@ -1209,6 +1212,7 @@ def build_evidence_table(
                             "metric_id": "direct_inter_model_ligand_rmsd_angstrom",
                             "value": float(rmsd_val) if valid_rmsd else None,
                             "threshold": float(thr_val) if thr_val is not None and not crit_unresolved and not ec3_proof_gaps else None,
+                            **({"reported_threshold_angstrom": reported_thr} if reported_thr is not None else {}),
                             "status": ec3_status,
                             "consensus_disposition": mol.get("consensus_disposition"),
                             **({"note": note_txt} if note_txt else {}),

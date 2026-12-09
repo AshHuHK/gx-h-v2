@@ -54,8 +54,10 @@ def _unit(symbol, kind=None):
     if symbol == "pH":
         category = "acidity"
     elif category == {"[temperature]": "1"}:
-        interval = (str(unit).startswith("delta_") or symbol in {"ΔK", "delta_K"}
-                    or kind == "temperature_difference")
+        explicit_interval = str(unit).startswith("delta_") or symbol in {"ΔK", "delta_K"}
+        if kind == "absolute_temperature" and explicit_interval:
+            return None
+        interval = explicit_interval or kind == "temperature_difference"
         if interval and str(unit) in {"degree_Celsius", "degree_Fahrenheit"}:
             unit = _registry().parse_units("delta_" + str(unit))
         category = "temperature_difference" if interval else "absolute_temperature"
@@ -79,18 +81,23 @@ def intrinsic_kind(unit):
     return spec[1] if spec and isinstance(spec[1], str) else None
 
 
-def convert_fraction(value, source_unit, target_unit, *, quantity_kind=None):
+_SAME_KIND = object()
+
+
+def convert_fraction(value, source_unit, target_unit, *, quantity_kind=None, target_quantity_kind=_SAME_KIND):
     """Convert a finite observation to an exact rational in the destination unit."""
-    left, right = unit_spec(source_unit, quantity_kind), unit_spec(target_unit, quantity_kind)
+    dst_kind = quantity_kind if target_quantity_kind is _SAME_KIND else target_quantity_kind
+    left, right = unit_spec(source_unit, quantity_kind), unit_spec(target_unit, dst_kind)
     number = value if isinstance(value, Fraction) else numeric_value(value)
     if left is None or right is None or number is None or left[1] != right[1]:
         return None
     return Fraction(_registry().Quantity(Fraction(number), left[0]).to(right[0]).magnitude)
 
 
-def convert_value(value, source_unit, target_unit, *, quantity_kind=None):
+def convert_value(value, source_unit, target_unit, *, quantity_kind=None, target_quantity_kind=_SAME_KIND):
     """Return a Decimal in the destination unit, or None for an unproven conversion."""
-    magnitude = convert_fraction(value, source_unit, target_unit, quantity_kind=quantity_kind)
+    magnitude = convert_fraction(value, source_unit, target_unit,
+                                 quantity_kind=quantity_kind, target_quantity_kind=target_quantity_kind)
     if magnitude is None:
         return None
     # Worker argv and metric displays are decimal. Keep finite decimals exact
@@ -107,14 +114,17 @@ def assess_reading(value, rule, *, unit=None, quantity_kind=None):
     op = rule.get("operator", "==" if "expected" in rule else None)
     if value is None or expected is None:
         return "UNASSESSED"
-    threshold_kind = rule.get("quantity_kind")
-    if quantity_kind is None:
-        quantity_kind = intrinsic_kind(unit)
-    if threshold_kind and quantity_kind != threshold_kind:
-        return "UNASSESSED"
     threshold_unit = rule.get("unit")
+    threshold_kind = rule.get("quantity_kind")
+    obs_kind = quantity_kind if quantity_kind is not None else intrinsic_kind(unit)
+    dst_kind = threshold_kind if threshold_kind is not None else intrinsic_kind(threshold_unit)
+    if threshold_kind and obs_kind != threshold_kind:
+        return "UNASSESSED"
+    if obs_kind and dst_kind and obs_kind != dst_kind:
+        return "UNASSESSED"
     if unit is not None or threshold_unit is not None:
-        actual = convert_fraction(value, unit, threshold_unit, quantity_kind=quantity_kind)
+        actual = convert_fraction(value, unit, threshold_unit,
+                                  quantity_kind=obs_kind, target_quantity_kind=dst_kind)
         if actual is None:
             return "UNASSESSED"
     elif type(value) in (str, bool):

@@ -35,13 +35,15 @@ def cohort(number, backbone, verdicts):
             "candidates": candidates}
 
 
-def scan(backbone, verdicts, stated=False):
-    """A cohort whose members declare the structure they were taken from; with `stated`, what they are too."""
+def scan(backbone, verdicts, stated=False, declared=None):
+    """A cohort whose members declare the structure they were taken from; with `stated`, what they are too,
+    and with `declared`, only a key that says what they are."""
     candidates = []
     for member, sequence in zip(MEMBERS, ("ACDEFGHIKL", "MNPQRSTVWY")):
         candidates.append(dict(
             candidate_id=member, member_id=member, chemistry="linear", structure={"sha256": backbone},
             **({"sequence": sequence, "canonical_entity_key": "linear:" + sequence} if stated else {}),
+            **({"canonical_entity_key": f"{declared}-{member}"} if declared else {}),
             **({"verdicts": {"overall_verdict": verdicts[member]}} if member in verdicts else {})))
     return {"schema": "gx.candidate_cohort/4", "target_id": "1QYS", "cohort_id": "scan", "candidates": candidates}
 
@@ -138,14 +140,14 @@ class CohortCopies(Designs):
         for criteria in (False, True):
             self.assertEqual([told[member, criteria][0] for member in MEMBERS], ["INELIGIBLE_REJECTED", "ELIGIBLE"])
 
-    def scanned(self, verdicts):
+    def scanned(self, verdicts, declared=None):
         """Settle a cohort of members that declare their structure; return its cohort artifact."""
         settled = _run_real_job_settle(
             self.conn, self.assets, run_id=self.run_id, job_id="gxj_scan", capability_id="cohort-scan",
             capability_version="1", outputs_contract=[
                 {"name": "candidate-cohort.json", "kind": "gx_candidate_cohort", "required": True}],
             admission_inputs=[], staged_files={
-                "candidate-cohort.json": json.dumps(scan(self.backbone["sha256"], verdicts)).encode()})
+                "candidate-cohort.json": json.dumps(scan(self.backbone["sha256"], verdicts, declared=declared)).encode()})
         self.assertEqual(settled["status"], "SUCCEEDED")
         ref, = self.conn.execute("SELECT artifact_ref FROM artifacts WHERE job_id='gxj_scan' "
                                  "AND rel_path='files/candidate-cohort.json'").fetchone()
@@ -180,26 +182,113 @@ class CohortCopies(Designs):
         self.assertEqual(sorted(entity is None for entity in self.entities("cand-001")), [False, True])
         self.assertEqual([told[member, False][0] for member in MEMBERS], ["ELIGIBLE", "INELIGIBLE_REJECTED"])
 
+    def ring(self, sequences, verdicts):
+        """A head-to-tail cohort designed on the backbone; `sequences` are read in member order."""
+        return {"schema": "gx.candidate_cohort/4", "cohort_id": "rings", "target_id": "1QYS", "candidates": [
+            {"candidate_id": member, "member_id": member, "evaluation_id": f"eval-ring-{member}",
+             "sequence": sequence, "chemistry": "head_to_tail_amide", "eval_role": "sequence_design",
+             "evaluation_lineage": {"evaluation_id": f"eval-ring-{member}", "stage": "sequence_design",
+                                    "parent_match_type": "backbone_input",
+                                    "input_structure_sha256": self.backbone["sha256"],
+                                    "evaluation_criteria_sha256": CRITERIA},
+             **({"verdicts": {"overall_verdict": verdicts[member]}} if member in verdicts else {})}
+            for member, sequence in zip(MEMBERS, sequences)]}
+
     def test_a_copy_that_rotates_a_head_to_tail_ring_does_not_clear_the_member(self):
         """A ring keeps its entity under rotation, so a rewritten copy is read with the original's records."""
-        def ring(sequences, verdicts):
-            return {"schema": "gx.candidate_cohort/4", "cohort_id": "rings", "target_id": "1QYS", "candidates": [
-                {"candidate_id": member, "member_id": member, "evaluation_id": f"eval-ring-{member}",
-                 "sequence": sequence, "chemistry": "head_to_tail_amide", "eval_role": "sequence_design",
-                 "evaluation_lineage": {"evaluation_id": f"eval-ring-{member}", "stage": "sequence_design",
-                                        "parent_match_type": "backbone_input",
-                                        "input_structure_sha256": self.backbone["sha256"],
-                                        "evaluation_criteria_sha256": CRITERIA},
-                 **({"verdicts": {"overall_verdict": verdicts[member]}} if member in verdicts else {})}
-                for member, sequence in zip(MEMBERS, sequences)]}
         refuted = {"cand-000": "REJECTED"}
-        first = self.design(7, refuted, doc=ring(("ACDEFGHIKL", "MNPQRSTVWY"), refuted))
-        told = self.told(self.copy(first, ring(("CDEFGHIKLA", "NPQRSTVWYM"), {})))
+        first = self.design(7, refuted, doc=self.ring(("ACDEFGHIKL", "MNPQRSTVWY"), refuted))
+        told = self.told(self.copy(first, self.ring(("CDEFGHIKLA", "NPQRSTVWYM"), {})))
         # The rotation is a rewrite of the same ring, so both jobs recorded one entity for the member.
         self.assertEqual(len(self.entities("cand-000")), 1)
         self.assertNotIn(None, self.entities("cand-000"))
         for criteria in (False, True):
             self.assertEqual([told[member, criteria][0] for member in MEMBERS], ["INELIGIBLE_REJECTED", "ELIGIBLE"])
+
+    def test_a_copy_that_rotates_a_ring_of_other_symbols_does_not_clear_the_member(self):
+        """`X` is how a monomer outside the twenty symbols is written, and the schema takes it. The entity of
+        such a ring is not resolved at all, so the copy is read with the original's records rather than apart
+        from them: a rewrite costs the isolation, never the refutation."""
+        refuted = {"cand-000": "REJECTED"}
+        first = self.design(8, refuted, doc=self.ring(("ACDEFGHIKX", "MNPQRSTVWX"), refuted))
+        told = self.told(self.copy(first, self.ring(("CDEFGHIKXA", "NPQRSTVWXM"), {})))
+        self.assertEqual(self.entities("cand-000"), {None})
+        for criteria in (False, True):
+            self.assertEqual([told[member, criteria][0] for member in MEMBERS], ["INELIGIBLE_REJECTED", "ELIGIBLE"])
+
+    def test_a_copy_that_lower_cases_the_sequence_does_not_clear_the_member(self):
+        """The sequence is read as the verifier reads it, so a re-cased copy is the same member."""
+        refuted = {"cand-000": "REJECTED"}
+        first = self.design(9, refuted, doc=self.ring(("ACDEFGHIKL", "MNPQRSTVWY"), refuted))
+        told = self.told(self.copy(first, self.ring(("acdefghikl", "mnpqrstvwy"), {})))
+        self.assertEqual(len(self.entities("cand-000")), 1)
+        self.assertNotIn(None, self.entities("cand-000"))
+        for criteria in (False, True):
+            self.assertEqual([told[member, criteria][0] for member in MEMBERS], ["INELIGIBLE_REJECTED", "ELIGIBLE"])
+
+    def test_a_copy_that_rewrites_the_declared_entity_key_does_not_clear_the_member(self):
+        """What a member declares about itself is not its entity, so rewriting the declaration changes
+        nothing a consumer is told."""
+        refuted = {"cand-000": "REJECTED"}
+        first = self.design(10, refuted, doc=self.ring(("ACDEFGHIKL", "MNPQRSTVWY"), refuted))
+        copy = self.ring(("ACDEFGHIKL", "MNPQRSTVWY"), {})
+        for index, candidate in enumerate(copy["candidates"]):
+            candidate["canonical_entity_key"] = f"rewritten:{index}"
+        told = self.told(self.copy(first, copy))
+        self.assertEqual(len(self.entities("cand-000")), 1)
+        for criteria in (False, True):
+            self.assertEqual([told[member, criteria][0] for member in MEMBERS], ["INELIGIBLE_REJECTED", "ELIGIBLE"])
+
+    def test_the_filtered_slice_of_a_design_is_told_what_its_parent_is_told(self):
+        """A mixed cohort is delivered as the gate's own slice, so the slice's rows carry what their members
+        are too; otherwise a consumer of the slice would again be told about the other design."""
+        first = self.design(1, {"cand-000": "REJECTED"})
+        decision = gate.check_artifact_consumable(
+            self.conn, self.run_id, first, consumer_capability="collector@1",
+            consumption_path="direct_artifact_ref", explicit_purpose=gate.PURPOSE_BACKBONE)
+        self.assertTrue(decision["mixed_cohort_requires_slicing"])
+        sliced = gate.materialize_filtered_cohort_if_needed(
+            self.conn, self.run_id, first, decision, purpose=gate.PURPOSE_BACKBONE)
+        self.assertNotEqual(sliced, first)
+        rows = self.conn.execute("SELECT member_id, member_entity_sha256 FROM p0_consumption_eligibility_log "
+                                 "WHERE artifact_ref=?", (sliced,)).fetchall()
+        self.assertEqual([r[0] for r in rows], ["cand-001"])
+        self.assertIsNotNone(rows[0][1])
+        before = self.told(sliced)
+        # A second design on the same backbone refutes ITS OWN cand-001.
+        self.design(2, {"cand-001": "CONTRADICTED"})
+        self.assertEqual(self.told(sliced), before)
+        self.assertEqual(before["cand-001", True][0], "ELIGIBLE")
+
+    def test_a_copy_that_rewrites_a_declared_only_entity_key_does_not_clear_the_member(self):
+        """These members say nothing but a key for what they are, and a copy can write any key it likes, so
+        the key is not read as an identity at all: the records of the member stay together."""
+        told = self.told(self.copy(self.scanned({"cand-001": "REJECTED"}, declared="ek-one"),
+                                   scan(self.backbone["sha256"], {}, declared="ek-two")))
+        self.assertEqual(self.entities("cand-001"), {None})
+        self.assertEqual([told[member, False][0] for member in MEMBERS], ["ELIGIBLE", "INELIGIBLE_REJECTED"])
+
+    def test_a_cohort_whose_sequence_is_not_a_sequence_still_records_its_members(self):
+        """A document the schema refuses is still settled, and its members are still recorded as unassessed:
+        reading what a member is must not cost the run those rows."""
+        doc = self.ring(("ACDEFGHIKL", "MNPQRSTVWY"), {})
+        doc["candidates"][0]["sequence"] = 42
+        job = "gxj_design_11"
+        settled = _run_real_job_settle(
+            self.conn, self.assets, run_id=self.run_id, job_id=job, capability_id="sequence-design",
+            capability_version="1", outputs_contract=[
+                {"name": "candidate-cohort.json", "kind": "gx_candidate_cohort", "required": True}],
+            admission_inputs=[{"role": "structure", "artifact_ref": self.backbone["artifact_ref"],
+                               "sha256": self.backbone["sha256"]}],
+            staged_files={"candidate-cohort.json": json.dumps(doc).encode()})
+        self.assertEqual(settled["status"], "SUCCEEDED")
+        self.assertFalse(sci_verification.validate_science_io_document(doc)["valid"])
+        rows = self.conn.execute("SELECT member_id, eligibility_status, member_entity_sha256 "
+                                 "FROM p0_consumption_eligibility_log WHERE job_id=? ORDER BY log_id", (job,)).fetchall()
+        self.assertEqual([(r[0], r[1]) for r in rows],
+                         [(member, "INELIGIBLE_UNASSESSED") for member in MEMBERS for _ in range(2)])
+        # The member whose sequence is not one has no entity; the other one still has its own.
+        self.assertEqual([r[2] is None for r in rows], [True, True, False, False])
 
 
 if __name__ == "__main__":

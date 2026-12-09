@@ -112,21 +112,25 @@ def entity_key(candidate, chemistry, fallback, declared=None):
 
 
 def member_entity_digest(candidate):
-    """The SHA-256 of what a cohort member is made of, or None where the member states nothing about it.
+    """The SHA-256 of what a cohort member is made of, or None where that cannot be resolved from the member.
 
-    `entity_key` is the one place that resolves a member's identity, and the closeout reads it under this
-    same head-to-tail reading, so a ring keeps its key when a later copy rotates it. What the member is
-    made of decides: a typed `member` or a `sequence`. `canonical_entity_key` answers only for a member
-    that carries neither, so a rewritten declaration cannot turn one molecule into another. A `member_id`
-    or `candidate_id` names a row inside its own cohort and is never an identity, so a member that states
-    none of the three has no digest at all.
+    `entity_key` resolves it, and is given no fallback and no declared key, so it can only answer with a form
+    it canonicalised itself: a typed ring, or a head-to-tail ring under its least rotation, so a copy that
+    rotates the ring keeps this digest. Whatever it cannot canonicalise has no digest at all — a sequence
+    outside the twenty symbols, a member that disagrees with its sequence, a value that is not a sequence.
+    A row without a digest is read together with every record of its key, so a rewrite can cost a member its
+    isolation but never its refutation. The sequence is read as the verifier reads it, stripped and upper-cased.
+
+    What a member says about itself is not an identity: neither `canonical_entity_key`, which a copy can
+    rewrite as freely as it can rewrite a verdict, nor `member_id` or `candidate_id`, which name a row inside
+    its own cohort. The ring reading is applied whatever the member says its chemistry is, for the same
+    reason: a rewritten `chemistry` then costs nothing, and the ring is the coarsest reading `entity_key`
+    offers, so two linear peptides that are rotations of each other share one digest, which merges their
+    records rather than parting them. This digest can therefore differ from the `canonical_entity_key` the
+    closeout records for the same member, which does read the declaration.
     """
-    lineage = candidate.get("evaluation_lineage") if isinstance(candidate.get("evaluation_lineage"), dict) else {}
-    sequence = candidate.get("sequence") or ""
-    if candidate.get("member") is None and not sequence:
-        key = candidate.get("canonical_entity_key") or lineage.get("canonical_entity_key")
-    else:
-        key = entity_key(candidate, "head_to_tail_amide", sequence or None)
+    sequence = str(candidate.get("sequence") or "").strip().upper()
+    key = entity_key(dict(candidate, sequence=sequence), "head_to_tail_amide", None)
     if not key:
         return None
     payload = json.dumps([MEMBER_ENTITY, str(key)], ensure_ascii=False, separators=(",", ":"))

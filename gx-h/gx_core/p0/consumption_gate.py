@@ -1780,15 +1780,25 @@ def materialize_filtered_cohort_if_needed(conn, run_id, artifact_ref, gate_resul
         if not artifact.reused:
             ensure_tables(conn)
             seq = conn.execute("SELECT max(event_id) FROM events WHERE run_id=?", (run_id,)).fetchone()[0]
+            # The slice is what a formal consumer reads, so its rows say what their members are, as the
+            # members of this very document say it. Without that, a consumer of the slice would again be
+            # told about every design that shares the backbone these members are keyed by.
+            from adapters.scientific.method_contracts import member_entity_digest
+            sliced = {str(c.get("member_id") or c.get("candidate_id") or ""): c
+                      for c in json.loads((folder / rel_path).read_text(encoding="utf-8")).get("candidates", ())
+                      if isinstance(c, Mapping)}
             conn.executemany("""INSERT INTO p0_consumption_eligibility_log(
                 run_id, member_id, structure_sha256, criteria_sha256, downstream_purpose,
                 job_id, artifact_ref, output_name, cohort_artifact_ref, eligibility_status, reason,
                 missing_dimensions_json, verified_dimensions_json, receipt_artifact_ref, receipt_sha256,
-                settlement_event_id, recorded_at) VALUES(?,?,?,?,?,?,?,?,?,'ELIGIBLE',?,'[]','[]',NULL,?,?,?)""",
+                settlement_event_id, recorded_at, member_entity_sha256
+                ) VALUES(?,?,?,?,?,?,?,?,?,'ELIGIBLE',?,'[]','[]',NULL,?,?,?,?)""",
                 [(run_id, m["member_id"], m["structure_sha256"], m["criteria_sha256"], purpose,
                   plan["job"] or "filtered_slice", artifact.artifact_ref, artifact.rel_path, artifact.artifact_ref,
                   f"filtered_eligible_view_from:{artifact_ref}", gate_result["eligibility_snapshot_digest"],
-                  seq, clock.now_iso()) for m in plan["selected_members"]])
+                  seq, clock.now_iso(),
+                  member_entity_digest(sliced[m["member_id"]]) if m["member_id"] in sliced else None)
+                 for m in plan["selected_members"]])
     return artifact.artifact_ref
 
 

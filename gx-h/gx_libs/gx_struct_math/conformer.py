@@ -34,10 +34,12 @@ def _partner(conn, side, model):
 def _model_facts(model, chains):
     # Use the same atom instances and selected model as measurement. A repeated
     # instance remains a repeated deposition; the file's row numbers are immaterial.
+    # A number that is not finite reads as None, so that the same file reads as the same facts.
+    # conformer_digest hashes what this reads: reading anything else is another DIGEST_VERSION.
     atoms = Counter(
         (a.auth_asym_id, a.label_asym_id, a.auth_seq_id, a.ins_code, a.label_seq_id,
          a.comp_id, a.atom_name, a.auth_atom_id or a.atom_name, a.auth_comp_id or a.comp_id,
-         a.alt_id, a.element, a.occupancy,
+         a.alt_id, a.element, a.occupancy if math.isfinite(a.occupancy) else None,
          tuple(x if math.isfinite(x) else None for x in a.coord))
         for a in model.raw_atoms if not chains or a.auth_asym_id in chains or a.label_asym_id in chains
     )

@@ -218,6 +218,16 @@ class ConformerDigests(unittest.TestCase):
         self.assertEqual(*facts)
         self.assertEqual(*map(conformer.conformer_digest, facts))
 
+    def test_an_occupancy_that_is_not_a_number_reads_as_one_fact(self):
+        doc, block, rows = atom_table(cpu._build_two_candidate_cif()[0])
+        text = with_atoms(doc, block, [dict(row, occupancy="nan" if row is rows[0] else "1.0") for row in rows])
+        files = (text, text, SAME["a comment"](text, None))
+        facts = [conformer.coordinate_facts(found.encode(), chains=("A", "P")) for found in files]
+        # The same bytes read twice, and the same atoms rewritten.
+        self.assertEqual(facts[0], facts[1])
+        self.assertEqual(facts[0], facts[2])
+        self.assertEqual(len(set(map(conformer.conformer_digest, facts))), 1)
+
     def test_an_ensemble_is_digested_model_by_model(self):
         doc, block, rows = atom_table(cpu._build_two_candidate_cif()[0])
         models = [dict(row, pdbx_PDB_model_num=str(number)) for number in (1, 2) for row in rows]

@@ -2,9 +2,10 @@
   "schema": "gx.version_routing/1",
   "families": {
     "macrocycle-stage1-filter": {
-      "candidate_newer_version": "macrocycle-stage1-filter@7",
-      "verified_default_version": "macrocycle-stage1-filter@7",
+      "candidate_newer_version": "macrocycle-stage1-filter@8",
+      "verified_default_version": "macrocycle-stage1-filter@8",
       "verified_fallback_versions": [
+        "macrocycle-stage1-filter@7",
         "macrocycle-stage1-filter@6"
       ],
       "legacy_verified_version": "macrocycle-stage1-filter@4",
@@ -21,7 +22,7 @@
           "occupancy_zero_backbone_truncation: @5 drops occupancy<=0 atoms, truncating RFD4 Gly residues (6EQE 14-mer -> 10-mer)."
         ]
       },
-      "verification_summary": "macrocycle-stage1-filter@7 (org.gx.macrocycle-stage1-filter@1.5.0) passes declared closure endpoints & topology into gx_struct_math, rejects missing fixed receptor chains (CONTRADICTED) and unmapped non-empty forbidden_residues (UNASSESSED), and blocks omitted-sidechain non-Gly all-atom promotion; @5 remains quarantined and @4/@6 stay pinned.",
+      "verification_summary": "Stage-1 reports deposited chirality and atom coverage at the evaluated scope; material handoff retains its signed purpose.",
       "gaps": [
         "receptor_rewrite_not_blocked_by_upstream_or_plugin_body: neither formal dispatch entry nor @5 plugin body rejects complexes whose locked receptor chain sequence was mutated relative to TargetSpec (when mutations fall outside declared forbidden_residues).",
         "require_struct_conn_default_weakened: @5 defaults require_struct_conn='false' whereas @4/@6 default require_struct_conn='true'.",
@@ -110,8 +111,8 @@
       "historical_bindings_preserved": true
     },
     "eval-macrocycle-orthogonal-consensus": {
-      "candidate_newer_version": "eval-macrocycle-orthogonal-consensus@3",
-      "verified_default_version": "eval-macrocycle-orthogonal-consensus@3",
+      "candidate_newer_version": "eval-macrocycle-orthogonal-consensus@4",
+      "verified_default_version": "eval-macrocycle-orthogonal-consensus@4",
       "compatibility_confirmed": true,
       "quarantined_versions": [
         "eval-macrocycle-orthogonal-consensus@1"
@@ -122,9 +123,10 @@
           "reference_spread_proxy_not_direct_rmsd: @1 compares scalar pose_rmsd spread instead of direct receptor-aligned inter-model ligand RMSD(A,B)."
         ]
       },
-      "verification_summary": "eval-macrocycle-orthogonal-consensus@2 binds predicted complex .cif coordinates directly via gx_struct_math (with minimal 2-input auto-resolution in bind_consensus_v2), enforces row-order invariance and zero promotion on missing data.",
+      "verification_summary": "Whole-ligand consensus uses declared chain roles and complete receptor-aligned ligand coverage. Partial coordinates remain a diagnostic reading.",
       "historical_bindings_preserved": true,
       "verified_fallback_versions": [
+        "eval-macrocycle-orthogonal-consensus@3",
         "eval-macrocycle-orthogonal-consensus@2"
       ]
     },

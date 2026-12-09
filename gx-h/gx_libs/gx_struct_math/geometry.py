@@ -11,6 +11,7 @@ from itertools import product
 import math
 from typing import Any, Mapping, Sequence
 
+from .cofold_correspondence import corresponding_residues
 from .kabsch import Vec3, _vec_cross, _vec_dot, _vec_norm, _vec_sub
 from .parser import (
     ALL_AA_3TO1,
@@ -21,6 +22,7 @@ from .parser import (
     ParsedStructure,
     ResidueRecord,
     StructConnRecord,
+    _residue_identity,
 )
 from .residue_resolver import (
     TargetChainMap,
@@ -65,12 +67,42 @@ def signed_tetrahedral_volume(
     return _vec_dot(_vec_cross(v_n, v_c), v_cb)
 
 
+def _chiral_volumes(residue, altloc):
+    volumes = set()
+    for alt, group in residue.coexisting_sites(("N", "CA", "C", "CB"), altloc=altloc):
+        value = (signed_tetrahedral_volume(*(a.coord for a in group))
+                 if all(a is not None and a.located for a in group) else None)
+        volumes.add((alt, value))
+    return sorted(volumes, key=lambda entry: (entry[0], entry[1] is None, entry[1]))
+
+
+def _volume_sign(value, min_abs_volume):
+    if value is None:
+        return None
+    return 0 if value == 0 or abs(value) < min_abs_volume else (1 if value > 0 else -1)
+
+
+def _chiral_status(signs, expected):
+    if len(signs) != 1:
+        return "AMBIGUOUS_PLACEMENTS"
+    sign, = signs
+    if sign is None:
+        return "MISSING_CHIRAL_ATOMS"
+    if sign == 0:
+        return "NEAR_PLANAR_DISTORTED"
+    if expected is None:
+        return "OBSERVED_NO_EXPECTED_SIGN"
+    return "MATCH" if sign == expected else "INVERTED"
+
+
 def check_chirality(
     pred_chain: ChainRecord,
     *,
     ref_chain: ChainRecord | None = None,
     declared_chiralities: Sequence[str | None] | None = None,
     min_abs_volume: float = 0.5,
+    altloc: str = "",
+    reference_altloc: str = "",
 ) -> dict[str, Any]:
     """Audit chiral centers via signed tetrahedral volume V against reference coordinates
     or declared chirality signs.
@@ -91,15 +123,28 @@ def check_chirality(
     inversions = 0
     missing_cb = 0
     near_planar = 0
+    ambiguous_centers = 0
     no_expected_sign = 0
     unmodeled_chiral = 0
     proxy_subs = 0
 
+    paired_reference = {}
+    if ref_chain:
+        labelled = pred_chain.has_explicit_label_seq and ref_chain.has_explicit_label_seq
+        observed = pred_chain.numbered_residues(label=labelled)
+        template = ref_chain.numbered_residues(label=labelled)
+        if not labelled and pred_chain.sequence == ref_chain.sequence and {k for k, _ in observed} != {k for k, _ in template}:
+            observed = list(enumerate(pred_chain.residues))
+            template = list(enumerate(ref_chain.residues))
+        paired_reference = {r.index: ref for _, r, ref in corresponding_residues(observed, template)}
+
     for idx, res in enumerate(pred_chain.residues):
-        ref_res = ref_chain.residues[idx] if (ref_chain is not None and idx < ref_chain.length) else None
+        ref_res = paired_reference.get(res.index)
+        position = res.label_seq_id if pred_chain.has_explicit_label_seq else idx + 1
+        construct_comp = pred_chain.construct_positions.get(position)
         decl = (
-            declared_chiralities[idx]
-            if (declared_chiralities is not None and idx < len(declared_chiralities))
+            declared_chiralities[position-1]
+            if (declared_chiralities is not None and 0 < position <= len(declared_chiralities))
             else None
         )
         # Detect D->L comp_id proxy substitution vs reference
@@ -123,7 +168,8 @@ def check_chirality(
             continue
 
         # Skip achiral Gly unless reference or declaration indicates a chiral residue
-        if res.comp_id.upper() == "GLY" and (ref_res is None or ref_res.comp_id.upper() == "GLY") and decl in (None, "ACHIRAL", "G"):
+        if (res.comp_id.upper() == "GLY" and construct_comp in (None, "", "G", "GLY") and
+                (ref_res is None or ref_res.comp_id.upper() == "GLY") and decl in (None, "ACHIRAL", "G")):
             per_residue.append({
                 "index": idx + 1,
                 "auth_seq_id": res.auth_seq_id,
@@ -136,107 +182,59 @@ def check_chirality(
 
         expected_centers += 1
 
-        an = res.atoms.get("N")
-        aca = res.atoms.get("CA")
-        ac = res.atoms.get("C")
-        acb = res.atoms.get("CB")
-
-        # Determine expected sign from reference coordinates first, then declared chirality, then comp_id
-        expected_sign: int | None = None
-        expected_source: str | None = None
-        ref_v: float | None = None
-        if ref_res is not None:
-            rn, rca, rc, rcb = (
-                ref_res.atoms.get("N"),
-                ref_res.atoms.get("CA"),
-                ref_res.atoms.get("C"),
-                ref_res.atoms.get("CB"),
-            )
-            if rn and rca and rc and rcb:
-                ref_v = signed_tetrahedral_volume(rn.coord, rca.coord, rc.coord, rcb.coord)
-                if abs(ref_v) >= min_abs_volume:
-                    expected_sign = 1 if ref_v > 0 else -1
-                    expected_source = "reference_coordinates"
+        # Signed volumes refer to four sites of one deposited conformation.
+        # A/B labels name the local alternatives; neither letter is a privileged measurement.
+        observed = _chiral_volumes(res, altloc)
+        reference = _chiral_volumes(ref_res, reference_altloc) if ref_res else []
+        ref_values = {value for _, value in reference}
+        ref_v = next(iter(ref_values)) if len(ref_values) == 1 else None
+        reference_signs = {_volume_sign(value, min_abs_volume) for value in ref_values}
+        expected_sign = None
+        expected_source = None
+        if len(reference_signs) == 1 and reference_signs <= {-1, 1}:
+            expected_sign = next(iter(reference_signs))
+            expected_source = "reference_coordinates"
         if expected_sign is None and decl is not None:
-            d_up = str(decl).strip().upper()
-            if d_up in ("L", "+", "+1", "1"):
-                expected_sign = 1
+            expected_sign = {"L": 1, "+": 1, "+1": 1, "1": 1, "D": -1, "-": -1, "-1": -1}.get(
+                str(decl).strip().upper())
+            if expected_sign is not None:
                 expected_source = "declared_chirality"
-            elif d_up in ("D", "-", "-1"):
-                expected_sign = -1
-                expected_source = "declared_chirality"
-        if expected_sign is None:
-            if ref_res is not None and ref_res.declared_chirality in ("L", "D"):
-                expected_sign = 1 if ref_res.declared_chirality == "L" else -1
-                expected_source = "reference_comp_id"
-            elif res.declared_chirality in ("L", "D"):
-                expected_sign = 1 if res.declared_chirality == "L" else -1
-                expected_source = "predicted_comp_id"
+        for source, handedness in (("reference_comp_id", ref_res.declared_chirality if ref_res else None),
+                                   ("construct_comp_id", _residue_identity(construct_comp)[1] if construct_comp else None),
+                                   ("predicted_comp_id", res.declared_chirality)):
+            if expected_sign is None and handedness in ("L", "D"):
+                expected_sign = 1 if handedness == "L" else -1
+                expected_source = source
 
-        if not (an and aca and ac and acb):
-            missing_cb += 1
-            per_residue.append({
-                "index": idx + 1,
-                "auth_seq_id": res.auth_seq_id,
-                "comp_id": res.comp_id,
-                "ref_comp_id": ref_res.comp_id if ref_res else None,
-                "status": "MISSING_CHIRAL_ATOMS",
-                "observed_V": None,
-                "reference_V": round(ref_v, 4) if ref_v is not None else None,
-                "expected_sign": expected_sign,
-                "expected_source": expected_source,
-                "proxy_substitution": proxy_sub,
-            })
-            continue
-
-        obs_v = signed_tetrahedral_volume(an.coord, aca.coord, ac.coord, acb.coord)
-        obs_sign = 1 if obs_v > 0 else (-1 if obs_v < 0 else 0)
-        if abs(obs_v) < min_abs_volume:
-            near_planar += 1
-            per_residue.append({
-                "index": idx + 1,
-                "auth_seq_id": res.auth_seq_id,
-                "comp_id": res.comp_id,
-                "ref_comp_id": ref_res.comp_id if ref_res else None,
-                "status": "NEAR_PLANAR_DISTORTED",
-                "observed_V": round(obs_v, 4),
-                "reference_V": round(ref_v, 4) if ref_v is not None else None,
-                "expected_sign": expected_sign,
-                "observed_sign": obs_sign,
-                "expected_source": expected_source,
-                "proxy_substitution": proxy_sub,
-            })
-            continue
-
-        if expected_sign is None:
-            no_expected_sign += 1
-            per_residue.append({
-                "index": idx + 1,
-                "auth_seq_id": res.auth_seq_id,
-                "comp_id": res.comp_id,
-                "status": "OBSERVED_NO_EXPECTED_SIGN",
-                "observed_V": round(obs_v, 4),
-                "observed_sign": obs_sign,
-            })
-            continue
-
-        evaluated += 1
-        matched = (obs_sign == expected_sign)
-        if not matched:
-            inversions += 1
-        per_residue.append({
+        values = {v for _, v in observed}
+        signs = {_volume_sign(v, min_abs_volume) for v in values}
+        obs_v = next(iter(values)) if len(values) == 1 else None
+        obs_sign = next(iter(signs)) if len(signs) == 1 else None
+        status = _chiral_status(signs, expected_sign)
+        missing_cb += status == "MISSING_CHIRAL_ATOMS"
+        near_planar += status == "NEAR_PLANAR_DISTORTED"
+        ambiguous_centers += status == "AMBIGUOUS_PLACEMENTS"
+        no_expected_sign += status == "OBSERVED_NO_EXPECTED_SIGN"
+        evaluated += status in ("MATCH", "INVERTED")
+        inversions += status == "INVERTED"
+        row = {
             "index": idx + 1,
             "auth_seq_id": res.auth_seq_id,
             "comp_id": res.comp_id,
             "ref_comp_id": ref_res.comp_id if ref_res else None,
-            "status": "MATCH" if matched else "INVERTED",
-            "observed_V": round(obs_v, 4),
+            "status": status,
+            "observed_V": round(obs_v, 4) if obs_v is not None else None,
             "reference_V": round(ref_v, 4) if ref_v is not None else None,
             "expected_sign": expected_sign,
             "observed_sign": obs_sign,
             "expected_source": expected_source,
             "proxy_substitution": proxy_sub,
-        })
+        }
+        if len(observed) > 1:
+            row["conformer_volumes"] = [{"altloc": alt, "observed_V": round(v, 4) if v is not None else None,
+                                         "status": _chiral_status({_volume_sign(v, min_abs_volume)}, expected_sign)}
+                                        for alt, v in observed]
+        per_residue.append(row)
 
     # Account for chiral residues declared in the construct or reference that are unmodeled in pred_chain.
     if pred_chain.construct_positions:
@@ -249,13 +247,14 @@ def check_chirality(
             if pos not in modeled_pos and mon.strip().upper() not in ("", "GLY", "G"):
                 unmodeled_chiral += 1
                 expected_centers += 1
-    elif ref_chain is not None and ref_chain.length > pred_chain.length:
-        for ref_res in ref_chain.residues[pred_chain.length:]:
-            if ref_res.comp_id.upper() != "GLY":
+    elif ref_chain is not None:
+        modeled_reference = {r.index for r in paired_reference.values()}
+        for ref_res in ref_chain.residues:
+            if ref_res.index not in modeled_reference and ref_res.comp_id.upper() != "GLY":
                 unmodeled_chiral += 1
                 expected_centers += 1
 
-    unassessed_centers = missing_cb + near_planar + no_expected_sign + unmodeled_chiral
+    unassessed_centers = missing_cb + near_planar + no_expected_sign + unmodeled_chiral + ambiguous_centers
     if inversions > 0:
         verdict = "CONTRADICTED"
     elif expected_centers == 0:
@@ -709,6 +708,7 @@ def check_clashes_and_hotspots(
     *,
     ligand_chain_id: str,
     receptor_chain_id: str | None = None,
+    receptor_chain_ids: Sequence[str] = (),
     hotspots: Sequence[Mapping[str, Any]] | None = None,
     clash_cutoff_angstrom: float = 2.0,
     hotspot_contact_cutoff_angstrom: float = 4.0,
@@ -764,7 +764,8 @@ def check_clashes_and_hotspots(
                     bonded[frozenset((first[0].index, second[0].index))].add(state)
     if closure and closure.get("verdict") == "PASS" and len(set(closure_ends)) == 2:
         bonded[frozenset(closure_ends)].add(frozenset())
-    all_atom_assessable = lig.all_atom_assessable
+    backbone_complete = lig.backbone_complete
+    all_atom_assessable = lig.all_atom_assessable and backbone_complete
     intra_all_atom, intra_backbone_only, cross_clashes = [], [], []
     intra_terms, real_intra_terms, backbone_terms, cross_terms = [], [], [], []
     rec = struct.chain(receptor_chain_id) if receptor_chain_id else None
@@ -784,6 +785,11 @@ def check_clashes_and_hotspots(
             crosswalk=crosswalk,
             target_chain_map=target_chain_map,
         )
+    receptor_scope = {chain.chain_id: chain for chain in involved_receptor_chains}
+    for name in receptor_chain_ids:
+        chain = struct.chain(name)
+        if chain is not None:
+            receptor_scope[chain.chain_id] = chain
 
     # Each local contact is conditional on the *same* choices as all the other
     # contacts made by that atom. The cell index only selects possible neighbours.
@@ -822,24 +828,18 @@ def check_clashes_and_hotspots(
     intra_range = _count_range(intra_terms, domains)
     real_intra_range = _count_range(real_intra_terms, domains)
     bb_range = _count_range(backbone_terms, domains)
-    def clash_status(bounds):
-        return "FAIL" if bounds[0] else ("UNASSESSED" if bounds[1] else "PASS")
-    # Definite clashes among actually placed (non-placeholder) atoms always FAIL even when other sidechain
-    # atoms are missing; absence of observed clashes proves all-atom PASS only when all expected atoms are placed.
-    if real_intra_range[0] > 0:
-        all_atom_clash_status = "FAIL"
-    elif all_atom_assessable:
-        all_atom_clash_status = clash_status(real_intra_range)
-    else:
-        all_atom_clash_status = "UNASSESSED"
-    backbone_clash_status = clash_status(bb_range)
+    def clash_status(bounds, complete=True):
+        return "FAIL" if bounds[0] else ("UNASSESSED" if bounds[1] or not complete else "PASS")
+
+    all_atom_clash_status = clash_status(real_intra_range, all_atom_assessable)
+    backbone_clash_status = clash_status(bb_range, backbone_complete)
 
     contacts = defaultdict(list)
     penetrations = defaultdict(list)
     hotspot_residues = {(r.auth_asym_id, r.index) for item in resolved_items
                         if (r := item["observed_residue"]) is not None}
     distances = defaultdict(list)
-    for chain in involved_receptor_chains:
+    for chain in receptor_scope.values():
         for rr in chain.residues:
             key = (rr.auth_asym_id, rr.index)
             for ra, first in rr.heavy_placements(domains):
@@ -975,6 +975,7 @@ def check_clashes_and_hotspots(
 
     return {
         "count_projection": "exact_or_range" if resolved_measurement else "guaranteed_lower_bound",
+        **({"receptor_chains": list(receptor_scope)} if receptor_chain_ids else {}),
         "cross_interface_severe_clash_status": clash_status(cross_range),
         "clash_cutoff_angstrom": clash_cutoff_angstrom,
         "hotspot_contact_cutoff_angstrom": hotspot_contact_cutoff_angstrom,

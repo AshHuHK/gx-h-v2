@@ -1,13 +1,19 @@
 """GX structural records derived from Gemmi CIF data and deposited PDB coordinates."""
 from __future__ import annotations
 
-from collections import defaultdict
+from collections import Counter, defaultdict
 from dataclasses import dataclass, field, replace
+from functools import lru_cache
+import hashlib
+from itertools import product
 import math
+import os
 from pathlib import Path
 from typing import Any, Mapping, Sequence
 
 import gemmi
+
+from .lineage import compare_declared_sequence
 
 BACKBONE_ATOMS = frozenset({"N", "CA", "C", "O"})
 HYDROGEN_ELEMENTS = frozenset({"H", "D"})
@@ -49,6 +55,35 @@ CANONICAL_SIDECHAIN_HEAVY: dict[str, int] = {
 }
 
 _NON_POLYMER_ENTITY_TYPES = frozenset({"non-polymer", "water"})
+_SITE_CCD = Path(__file__).resolve().parents[2] / "var/science-data/ccd-mirror"
+
+
+@lru_cache(maxsize=512)
+def _read_component_atoms(path, file_revision):
+    """The peptide's chemical atoms and digest of the local CCD entry supplying them."""
+    data = path.read_bytes()
+    block = gemmi.cif.read_string(data).sole_block()
+    kind = gemmi.cif.as_string(block.find_value("_chem_comp.type") or "").upper()
+    component = gemmi.make_chemcomp_from_block(block)
+    if "PEPTIDE" not in kind or not component.atoms:
+        return None, None
+    atoms = frozenset((a.id, a.el.name.upper()) for a in component.atoms
+                      if not a.is_hydrogen() and a.id not in BACKBONE_ATOMS and a.id != "OXT")
+    return atoms, hashlib.sha256(data).hexdigest()
+
+
+def _sidechain_definition(code, mirror):
+    """The bound CCD peptide's chemical sites, with GX's published canonical counts offline."""
+    if code and Path(code).name == code:
+        path = mirror / code[0] / code / (code + ".cif")
+        try:
+            stat = path.stat()
+            atoms, digest = _read_component_atoms(path, (stat.st_mtime_ns, stat.st_size))
+            if atoms is not None:
+                return len(atoms), atoms, digest
+        except (OSError, RuntimeError, ValueError):
+            pass
+    return (CANONICAL_SIDECHAIN_HEAVY[code] if code in ALL_AA_3TO1 else None), None, None
 
 
 def _residue_identity(comp_id: str) -> tuple[str | None, str | None]:
@@ -93,6 +128,7 @@ class AtomRecord:
     has_explicit_label_seq: bool = False
     auth_atom_id: str = ""
     auth_comp_id: str = ""
+    source_entity_type: str = ""
 
     @property
     def coord(self) -> tuple[float, float, float]:
@@ -113,6 +149,12 @@ class AtomRecord:
     @property
     def is_backbone(self) -> bool:
         return self.atom_name in BACKBONE_ATOMS
+
+    def is_component_atom(self, identities):
+        """Whether this deposit denotes a chemical atom in the given component template."""
+        if identities is None:
+            return gemmi.Element(self.element).atomic_number > 0
+        return (self.atom_name, self.element.upper()) in identities
 
 
 def _alt_order(alt):
@@ -146,6 +188,12 @@ class ResidueRecord:
     sites: dict[tuple[str, str], AtomRecord] = field(default_factory=dict)
     alternatives: dict[tuple[str, str], tuple[AtomRecord, ...]] = field(default_factory=dict)
 
+    @classmethod
+    def from_atoms(cls, atoms, *, index=0, entity_type=""):
+        """Make the same site and conformation view for a group of raw polymer or HETATM deposits."""
+        residue, _ = _deposited_residue(atoms, index=index, entity_type=entity_type)
+        return residue
+
     @property
     def is_non_polymer(self) -> bool:
         return self.entity_type.lower() in _NON_POLYMER_ENTITY_TYPES
@@ -159,7 +207,7 @@ class ResidueRecord:
             selected = ""
         if variants := self.alternatives.get((name, selected)):
             return variants
-        atom = self.applicable_site(name, alt)
+        atom = self.sites.get((name, selected)) or self.applicable_site(name, alt)
         return (atom,) if atom else ()
 
     def applicable_site(self, name: str, alt: str) -> AtomRecord | None:
@@ -169,6 +217,33 @@ class ResidueRecord:
         if (name, alt) in self.alternatives:
             return None
         return self.sites.get((name, alt)) or self.sites.get((name, ""))
+
+    def coexisting_sites(self, names, *, altloc=""):
+        """Yield the requested atoms from one local conformation, retaining missing sites."""
+        alts = {alt for _, alt in (*self.sites, *self.alternatives) if alt}
+        for alt in ((altloc,) if altloc else sorted(alts) or [""]):
+            sites = [self.applicable_placements(name, alt) or (None,) for name in names]
+            for group in product(*sites):
+                yield alt, group
+
+    def unique_site(self, name):
+        """Return a scalar site only when every admissible deposit has the same located coordinates."""
+        deposits = {site.coord if site and site.located else None: site
+                    for _, (site,) in self.coexisting_sites((name,))}
+        return next(iter(deposits.values())) if len(deposits) == 1 and None not in deposits else None
+
+    def partly_placed_names(self):
+        """Sites missing coordinates in at least one deposited residue conformation."""
+        addresses = self.sites.keys() | self.alternatives.keys()
+        alts = {alt for _, alt in addresses if alt}
+        incomplete = set()
+        names = {name for name, _ in addresses}
+        for alt in alts:
+            for name in names:
+                sites = self.applicable_placements(name, alt)
+                if not sites or not all(site.located for site in sites):
+                    incomplete.add(name)
+        return incomplete
 
     @property
     def one_letter(self) -> str:
@@ -243,6 +318,32 @@ class ResidueRecord:
         return out
 
 
+def _deposited_residue(atoms, *, index, entity_type):
+    """Group a single molecule's deposited coordinates, retaining alternates and scalar-compatible sites."""
+    first = atoms[0]
+    chain = first.auth_asym_id or first.label_asym_id or "A"
+    residue = ResidueRecord(index, first.comp_id, chain, first.label_asym_id or chain,
+                            first.auth_seq_id, first.label_seq_id, first.ins_code, entity_type=entity_type)
+    deposits = defaultdict(list)
+    for atom in atoms:
+        deposits[(atom.atom_name, atom.alt_id)].append(atom)
+    primary = {}
+    for address, group in sorted(deposits.items(), key=lambda entry: (entry[0][0], _alt_order(entry[0][1]))):
+        positions = {a.coord if a.located else None for a in group}
+        if len(positions) == 1:
+            residue.sites[address] = min(group, key=lambda a: a.serial)
+        else:
+            residue.alternatives[address] = tuple(group)
+        name = address[0]
+        if name not in primary:
+            primary[name] = group
+            atom = residue.sites.get(address)
+            if atom is not None and atom.located:
+                residue.atoms[name] = atom
+    residue.has_oxt = bool(primary.get("OXT")) and all(a.located for a in primary["OXT"])
+    return residue, primary
+
+
 @dataclass
 class ChainRecord:
     chain_id: str  # auth_asym_id
@@ -253,7 +354,7 @@ class ChainRecord:
     valid_backbone_fraction: float = 0.0
     valid_sidechain_heavy_atoms: int = 0
     total_sidechain_heavy_atoms: int = 0
-    expected_sidechain_heavy_atoms: int = 0
+    expected_sidechain_heavy_atoms: int | None = 0
     omitted_sidechain_heavy_atoms: int = 0
     backbone_only_non_gly_residues: int = 0
     origin_unplaced_sidechain_atoms: int = 0
@@ -267,6 +368,13 @@ class ChainRecord:
     has_explicit_label_seq: bool = False
     construct_positions: dict[int, str] = field(default_factory=dict)
     construct_length: int | None = None
+    unresolved_sidechain_components: tuple[str, ...] = ()
+    sidechain_template_sha256: dict[str, str] = field(default_factory=dict)
+    unplaced_backbone_sites: bool = False
+
+    @property
+    def backbone_complete(self):
+        return self.valid_backbone_atoms == self.expected_backbone_atoms and not self.unplaced_backbone_sites
 
     @property
     def sequence(self) -> str:
@@ -288,6 +396,9 @@ class ChainRecord:
 
     def by_label_seq(self) -> dict[int, ResidueRecord]:
         return {r.label_seq_id: r for r in self.residues}
+
+    def numbered_residues(self, *, label):
+        return [(r.label_seq_id if label else (r.auth_seq_id, r.ins_code), r) for r in self.residues]
 
 
 @dataclass(frozen=True)
@@ -421,6 +532,75 @@ class ParsedStructure:
         return resolved, missing
 
 
+def target_chain_roles(target_spec):
+    """Collect the receptor and design declarations in a TargetSpec, before resolving coordinate aliases."""
+    receptors, required, binders, locked = [], [], [], {}
+    for entity in (target_spec or {}).get("entities") or ():
+        if not isinstance(entity, Mapping):
+            continue
+        chain = str(entity.get("chain") or "").strip()
+        role = str(entity.get("role") or "").lower()
+        if chain and role in ("target", "receptor", "scaffold"):
+            receptors.append(chain)
+            if role in ("target", "receptor"):
+                required.append(chain)
+                sequence = str(entity.get("sequence") or "").strip()
+                if sequence:
+                    locked[chain] = sequence
+        elif chain and role in ("binder", "design", "designed", "ligand", "ligand_protein"):
+            binders.append(chain)
+    return dict(target_chains=list(dict.fromkeys(receptors)), required_receptor_chains=list(dict.fromkeys(required)),
+                binder_chains=list(dict.fromkeys(binders)),
+                locked_receptors=locked)
+
+
+def resolve_chain_roles(structure, *, receptor_chains=(), binder_chains=(), chain_mapping=None,
+                        requested_binder=None, expected_ligand_sequence=None, cyclic=False):
+    """Resolve the job's chain bindings in this particular model, in declaration order.
+
+    Return (receptors, unique design chain, unresolved names). The established two-chain
+    length convention can identify an otherwise unannotated pair. Spectators do not
+    compete with an explicitly declared design or receptor.
+    """
+    mapping = chain_mapping or {}
+    named_receptors = mapping.get("receptor_chains") or mapping.get("locked_receptor_chains") or ()
+    if isinstance(named_receptors, str):
+        named_receptors = (named_receptors,)
+    receptor_names = tuple(dict.fromkeys((*named_receptors, *receptor_chains)))
+    receptors = tuple(dict.fromkeys(c.chain_id for name in receptor_names if (c := structure.chain(name))))
+    mapped_ligand = mapping.get("binder_chain") or mapping.get("ligand_chain")
+    binders, _ = structure.declared_chains(binder_chains)
+    if requested_binder:
+        design_names = (requested_binder,)
+    elif mapped_ligand and (not binder_chains or
+                            ((c := structure.chain(mapped_ligand)) and c.chain_id in binders)):
+        design_names = (mapped_ligand,)
+    else:
+        design_names = binder_chains
+    designs, missing_designs = structure.declared_chains(design_names)
+    _, missing_receptors = structure.declared_chains(receptor_names)
+    remaining = set(structure.chains).difference(receptors)
+    if (expected_ligand_sequence and not requested_binder and len(design_names) == 1 and
+            not designs and len(remaining) == 1):
+        candidate, = remaining
+        relation = compare_declared_sequence(expected_ligand_sequence, structure.chains[candidate].sequence, cyclic=cyclic)
+        if relation in ("MATCH", "MATCH_CYCLIC_ROTATION"):
+            designs, missing_designs = {candidate}, []
+    if requested_binder:
+        receptors = tuple(chain for chain in receptors if chain not in designs)
+    if not design_names and len(remaining) == 1:
+        designs = remaining
+    if not receptor_names and len(structure.chains) == 2:
+        if not design_names:
+            ordered = sorted(structure.chains.values(), key=lambda c: c.length)
+            if ordered[0].length != ordered[1].length:
+                designs = {ordered[0].chain_id}
+        if len(designs) == 1:
+            receptors = tuple(c for c in structure.chains if c not in designs)
+    ligand = next(iter(designs)) if len(designs) == 1 and designs.isdisjoint(receptors) else None
+    return receptors, ligand, tuple(dict.fromkeys((*missing_receptors, *missing_designs)))
+
+
 def _parse_int(val: str | None, default: int | None = None) -> int | None:
     if val is None or val in (".", "?", ""):
         return default
@@ -542,6 +722,12 @@ def _finalize_chains(
         res_atoms_raw[full_key].append(atom)
 
     chains: dict[str, ChainRecord] = {}
+    mirror = Path(os.environ.get("CCD_MIRROR_PATH") or _SITE_CCD)
+    definitions = {}
+    def definition(code):
+        if code not in definitions:
+            definitions[code] = _sidechain_definition(code, mirror)
+        return definitions[code]
     total_occ0_bb = 0
     total_origin_sc = 0
 
@@ -563,55 +749,40 @@ def _finalize_chains(
         ch_origin_sc = 0
         ch_occ0_bb = 0
         present_sidechains: dict[int, set[str]] = {}
+        unknown_components = set()
+        template_sources = {}
+        incomplete_backbone_sites = False
+        incomplete_sidechain_sites = False
 
         for rkey in ordered_keys:
-            auth_seq, ins_code, label_seq, comp_id = rkey
             alist = res_atoms_raw[(cid, rkey)]
-            deposits = defaultdict(list)
-            for atom in alist:
-                deposits[(atom.atom_name, atom.alt_id)].append(atom)
-            sites, alternatives, chosen_by_name = {}, {}, {}
-            # Select altloc by address. Repeated placements at the same address
-            # have no privileged row, so they cannot supply a scalar coordinate.
-            for key, group in sorted(deposits.items(), key=lambda pair: (pair[0][0], _alt_order(pair[0][1]))):
-                positions = {a.coord if a.located else None for a in group}
-                if len(positions) > 1:
-                    alternatives[key] = tuple(group)
-                else:
-                    sites[key] = min(group, key=lambda a: a.serial)
-                chosen_by_name.setdefault(key[0], key)
-
-            res_label_asym = alist[0].label_asym_id or chain_label_map[cid]
-            res_entity_id = alist[0].label_entity_id or (entity_by_label_asym or {}).get(res_label_asym, "")
-            res_entity_type = (entity_type_by_id or {}).get(res_entity_id, "")
-            res = ResidueRecord(
-                index=len(residues),
-                comp_id=comp_id,
-                auth_asym_id=cid,
-                label_asym_id=res_label_asym,
-                auth_seq_id=auth_seq,
-                label_seq_id=label_seq,
-                ins_code=ins_code,
-                entity_type=res_entity_type,
-                sites=sites, alternatives=alternatives,
-            )
+            first = alist[0]
+            label = first.label_asym_id or chain_label_map[cid]
+            entity = first.label_entity_id or (entity_by_label_asym or {}).get(label, "")
+            entity_type = (entity_type_by_id or {}).get(entity, "") or first.source_entity_type
+            res, preferred = _deposited_residue(alist, index=len(residues), entity_type=entity_type)
+            comp_id = res.comp_id
             if res.is_non_polymer:
                 # Non-polymer ligands/solvents stay in raw_atoms for geometry checks,
                 # never entering polymer peptide sequence, chirality, or sidechain counts.
                 continue
+            if not (BACKBONE_ATOMS.intersection(preferred) or _residue_identity(comp_id)[0] is not None):
+                continue
+
+            expected, identities, source = definition(comp_id)
+            if source:
+                template_sources[comp_id] = source
+            if expected is None:
+                unknown_components.add(comp_id)
 
             res_valid_sc = 0
             res_present_sc = 0
             present_sidechains[res.index] = present = set()
-            for aname, key in chosen_by_name.items():
-                group = deposits[key]
+            for aname, group in preferred.items():
                 if not all(a.located for a in group):
                     continue
-                # A deposited site can be definitely present without a unique scalar coordinate.
-                if key in sites:
-                    res.atoms[aname] = sites[key]
                 if aname == "OXT":
-                    res.has_oxt = True
+                    continue
                 elif aname in BACKBONE_ATOMS:
                     if all(a.occupancy <= 0.0 for a in group):
                         res.occupancy_zero_backbone_atoms += 1
@@ -620,24 +791,21 @@ def _finalize_chains(
                     ch_valid_bb += 1
                 elif all(not a.is_hydrogen for a in group):
                     ch_total_sc += 1
-                    res_present_sc += 1
-                    ch_valid_sc += 1
                     res_valid_sc += 1
-                    present.add(aname)
+                    if all(a.is_component_atom(identities) for a in group):
+                        res_present_sc += 1
+                        present.add(aname)
 
-            if BACKBONE_ATOMS.intersection(chosen_by_name) or _residue_identity(comp_id)[0] is not None:
-                ch_expected_bb += 4
-                theo_sc = CANONICAL_SIDECHAIN_HEAVY.get(comp_id.upper())
-                if theo_sc is not None:
-                    res_exp_sc = max(theo_sc, res_present_sc)
-                else:
-                    res_exp_sc = res_present_sc
-                ch_expected_sc += res_exp_sc
-                if res_exp_sc > res_present_sc:
-                    ch_omitted_sc += (res_exp_sc - res_present_sc)
-                if res_exp_sc > 0 and res_valid_sc == 0:
-                    backbone_only.add(res.index)
-                residues.append(res)
+            ch_expected_bb += len(BACKBONE_ATOMS)
+            if expected is not None:
+                ch_expected_sc += expected
+                ch_omitted_sc += max(0, expected - res_present_sc)
+            partial_sites = res.partly_placed_names()
+            incomplete_backbone_sites |= bool(partial_sites & BACKBONE_ATOMS)
+            incomplete_sidechain_sites |= bool(partial_sites & present)
+            if expected and res_valid_sc == 0:
+                backbone_only.add(res.index)
+            residues.append(res)
 
         if not residues:
             continue
@@ -646,7 +814,9 @@ def _finalize_chains(
         # remains available for explicit endpoint measurements, irrespective of position.
         # Every deposited placement counts: an atom is a placeholder if any of its placements shares its point with a
         # placement of another atom that can be deposited together with it.
-        placements = {res.index: [(atom, choices) for atom, choices in res.heavy_placements({}) if not atom.is_backbone]
+        placements = {res.index: [(atom, choices) for atom, choices in res.heavy_placements({})
+                                  if not atom.is_backbone and (atom.atom_name == "OXT" or
+                                                               atom.is_component_atom(definition(res.comp_id)[1]))]
                       for res in residues}
         at_point = defaultdict(list)
         for index, deposited in placements.items():
@@ -659,25 +829,60 @@ def _finalize_chains(
                 if any(other != (res.index, atom.atom_name) and _together(choices, theirs)
                        for other, theirs in at_point[atom.coord])}
             ch_origin_sc += len(res.unplaced_origin_atoms)
-            # Only a placeholder that was counted as present above leaves the valid count.
-            ch_valid_sc -= len(present_sidechains[res.index] & res.unplaced_origin_atoms.keys())
+            # Count a chemical atom at most once. Unknown templates retain the observed atom count.
+            admitted = len(present_sidechains[res.index] - res.unplaced_origin_atoms.keys())
+            expected = definition(res.comp_id)[0]
+            ch_valid_sc += admitted if expected is None else min(admitted, expected)
+            incomplete_sidechain_sites |= expected is not None and admitted > expected
             if sidechains and len({atom.atom_name for atom, _ in sidechains}) == len(res.unplaced_origin_atoms):
                 backbone_only.add(res.index)
         total_origin_sc += ch_origin_sc
         ch_bb_only_nongly = len(backbone_only)
 
+        label_asym = chain_label_map[cid]
+        entity_id = chain_entity_map.get(cid) or (entity_by_label_asym or {}).get(label_asym, "")
+        entity_type = (entity_type_by_id or {}).get(entity_id, "") or residues[0].entity_type
+        construct_pos = dict((construct_by_label_asym or {}).get(label_asym) or
+                             (construct_by_entity or {}).get(entity_id) or {})
+        construct_len = len(construct_pos) or None
+        # Unmodeled declared residues supply a denominator even when neither deposited model has them.
+        if explicit_label:
+            missing_components = [construct_pos[pos] for pos in construct_pos.keys() -
+                                  {r.label_seq_id for r in residues}]
+        else:
+            missing_components = list((Counter(construct_pos.values()) -
+                                       Counter(r.comp_id for r in residues)).elements())
+        material_has_sidechains = ch_bb_only_nongly == 0 and (ch_expected_sc == 0 or ch_valid_sc > 0)
+        for code in missing_components:
+            expected, _, source = definition(code)
+            if expected is None:
+                unknown_components.add(code)
+            else:
+                ch_omitted_sc += expected
+                ch_expected_sc += expected
+            if source:
+                template_sources[code] = source
+
         valid_bb_frac = (ch_valid_bb / ch_expected_bb) if ch_expected_bb > 0 else 0.0
-        sc_denom = max(ch_total_sc, ch_expected_sc)
-        if sc_denom > 0:
+        # An unresolved component has no denominator. Placed atoms can still supply known clashes
+        # and the existing material-availability predicate independently of this measurement.
+        sc_denom = None if unknown_components else ch_expected_sc
+        if sc_denom is None:
+            valid_sc_frac = None
+            non_backbone_only = material_has_sidechains
+            all_atom_ok = False
+            sc_completeness = "UNASSESSED"
+        elif sc_denom > 0:
             valid_sc_frac: float | None = ch_valid_sc / sc_denom
             # Operational non-backbone-only check: no non-Gly residue stripped down to backbone-only.
-            non_backbone_only = (valid_sc_frac > 0.0 and ch_bb_only_nongly == 0)
+            non_backbone_only = material_has_sidechains
             # Scientific all-atom completeness: every expected sidechain heavy atom is validly placed.
             all_atom_ok = (
                 ch_valid_sc == sc_denom
                 and ch_omitted_sc == 0
                 and ch_origin_sc == 0
                 and ch_bb_only_nongly == 0
+                and not incomplete_sidechain_sites
             )
             sc_completeness = (
                 "COMPLETE" if all_atom_ok
@@ -689,22 +894,13 @@ def _finalize_chains(
             all_atom_ok = True  # e.g. poly-Gly has 0 theoretical sidechain heavy atoms
             sc_completeness = "COMPLETE"
 
-        label_asym = chain_label_map[cid]
-        entity_id = chain_entity_map.get(cid) or (entity_by_label_asym or {}).get(label_asym, "")
-        entity_type = (entity_type_by_id or {}).get(entity_id, "")
-        construct_pos: dict[int, str] = {}
-        if construct_by_label_asym and label_asym in construct_by_label_asym:
-            construct_pos = dict(construct_by_label_asym[label_asym])
-        elif construct_by_entity and entity_id and entity_id in construct_by_entity:
-            construct_pos = dict(construct_by_entity[entity_id])
-        construct_len = len(construct_pos) if construct_pos else None
-
         chains[cid] = ChainRecord(
             chain_id=cid,
             label_asym_id=label_asym,
             residues=residues,
             valid_backbone_atoms=ch_valid_bb,
             expected_backbone_atoms=ch_expected_bb,
+            unplaced_backbone_sites=bool(missing_components) or incomplete_backbone_sites,
             valid_backbone_fraction=round(valid_bb_frac, 6),
             valid_sidechain_heavy_atoms=ch_valid_sc,
             total_sidechain_heavy_atoms=ch_total_sc,
@@ -722,6 +918,8 @@ def _finalize_chains(
             has_explicit_label_seq=explicit_label,
             construct_positions=construct_pos,
             construct_length=construct_len,
+            unresolved_sidechain_components=tuple(sorted(unknown_components)),
+            sidechain_template_sha256=template_sources,
         )
 
     return chains, total_occ0_bb, total_origin_sc
@@ -733,6 +931,7 @@ def parse_mmcif_text(
     source_path: str | None = None,
     strip_origin_sidechains: bool = True,
     model_id: str | int | None = None,
+    _source_entity_types=None,
 ) -> ParsedStructure:
     """Parse all deposited models. A bound model can be selected explicitly."""
     loops = _extract_cif_loops(text)
@@ -801,6 +1000,7 @@ def parse_mmcif_text(
                     has_explicit_label_seq=has_explicit_label_seq,
                     auth_atom_id=_clean_str(get(row, "_atom_site.auth_atom_id")),
                     auth_comp_id=_clean_str(get(row, "_atom_site.auth_comp_id")).upper(),
+                    source_entity_type=(_source_entity_types or {}).get((model_num, auth_asym, auth_seq, ins_code, comp_id), ""),
                 )
             )
 
@@ -989,6 +1189,14 @@ def parse_pdb_text(
 ) -> ParsedStructure:
     """Use Gemmi for PDB LINK, SSBOND, coordinates and MODEL labels."""
     structure = gemmi.read_pdb_string(text)
+    # Gemmi classifies native PDB residues without inventing new label identifiers or SEQRES
+    # mappings. Keep the coordinate serialization used by existing conformer digests.
+    structure.add_entity_types()
+    entity_types = {
+        (str(model.num), chain.name or "A", res.seqid.num, res.seqid.icode.strip(), res.name.upper()):
+        ("non-polymer" if res.entity_type == gemmi.EntityType.NonPolymer else res.entity_type.name.lower())
+        for model in structure for chain in model for res in chain
+    }
     # Gemmi exposes PDB CONECT separately from named LINK/SSBOND records. Only
     # promote serial pairs whose deposited atom addresses resolve unambiguously.
     if structure.conect_map:
@@ -1014,7 +1222,7 @@ def parse_pdb_text(
     groups = gemmi.MmcifOutputGroups(True)
     groups.cell = groups.symmetry = structure.cell.is_crystal()
     normalized = structure.make_mmcif_document(groups).as_string()
-    parsed = parse_mmcif_text(normalized, source_path=source_path, model_id=model_id)
+    parsed = parse_mmcif_text(normalized, source_path=source_path, model_id=model_id, _source_entity_types=entity_types)
     parsed.format = "pdb"
     for model in parsed.models.values():
         model.format = "pdb"

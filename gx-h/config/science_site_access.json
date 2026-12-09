@@ -252,6 +252,12 @@
     ],
     "org.gx.model-protenix@1.3.4": [
       "protenix-20250630-macrocycle-cofold-eval@5"
+    ],
+    "org.gx.macrocycle-stage1-filter@1.6.0": [
+      "macrocycle-stage1-filter@8"
+    ],
+    "org.gx.eval-cards.macrocycle@1.5.0": [
+      "eval-macrocycle-orthogonal-consensus@4"
     ]
   },
   "enzyme_mining": {

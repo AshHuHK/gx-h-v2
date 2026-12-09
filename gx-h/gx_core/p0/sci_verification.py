@@ -26,7 +26,7 @@ import hashlib
 import json
 from pathlib import Path
 import sqlite3
-from typing import Any, Collection, Mapping, Sequence
+from typing import Any, Mapping, Sequence
 import zlib
 
 import gx_struct_math as sm
@@ -371,58 +371,24 @@ def _unassessed_closure_readings(spec, cohort, coordinates, structure_sha):
 
 
 def _extract_target_intent(target_spec: Mapping[str, Any] | None) -> dict[str, Any]:
-    if not isinstance(target_spec, Mapping):
-        return {
-            "target_id": None,
-            "target_chains": [],
-            "locked_receptors": {},
-            "binder_chains": [],
-            "hotspots": [],
-            "chemistry": None,
-            "cyclic_requested": False,
-            "declared_chiralities": None,
-            "endpoint_a": None,
-            "endpoint_b": None,
-            "fixed_receptor_required": False,
-        }
-    locked_receptors: dict[str, str] = {}
-    target_chains: list[str] = []
-    binder_chains: list[str] = []
-    for ent in target_spec.get("entities") or ():
-        if not isinstance(ent, Mapping):
-            continue
-        role = str(ent.get("role") or "").lower()
-        ch = str(ent.get("chain") or "").strip()
-        seq = str(ent.get("sequence") or "").strip()
-        if role in ("target", "receptor") and ch:
-            target_chains.append(ch)
-            if seq:
-                locked_receptors[ch] = seq
-        elif role in ("binder", "design", "designed", "ligand", "ligand_protein") and ch:
-            binder_chains.append(ch)
+    target_spec = target_spec if isinstance(target_spec, Mapping) else {}
+    roles = sm.target_chain_roles(target_spec)
     hotspots = list(target_spec.get("hotspot_residues") or target_spec.get("hotspots") or ())
     dc = target_spec.get("design_constraints") if isinstance(target_spec.get("design_constraints"), Mapping) else {}
-    endpoint_a = None
-    endpoint_b = None
-    if isinstance(dc, Mapping):
-        ce = dc.get("closure_endpoints") if isinstance(dc.get("closure_endpoints"), Mapping) else {}
-        endpoint_a = dc.get("endpoint_a") or ce.get("endpoint_a") or ce.get("a")
-        endpoint_b = dc.get("endpoint_b") or ce.get("endpoint_b") or ce.get("b")
-    raw_chem = dc.get("chemistry") if isinstance(dc, Mapping) else None
-    chem_kind = handoff_adapters.extract_chemistry_kind(raw_chem)
-    cyclic_req = bool(isinstance(dc, Mapping) and dc.get("cyclic") is True)
+    ce = dc.get("closure_endpoints") if isinstance(dc.get("closure_endpoints"), Mapping) else {}
+    chem_kind = handoff_adapters.extract_chemistry_kind(dc.get("chemistry"))
     return {
         "target_id": target_spec.get("target_id"),
-        "target_chains": target_chains,
-        "locked_receptors": locked_receptors,
-        "binder_chains": binder_chains,
+        "target_chains": roles["target_chains"],
+        "locked_receptors": roles["locked_receptors"],
+        "binder_chains": roles["binder_chains"],
         "hotspots": hotspots,
         "chemistry": chem_kind,
-        "cyclic_requested": cyclic_req,
-        "declared_chiralities": dc.get("declared_chiralities") if isinstance(dc, Mapping) else None,
-        "endpoint_a": endpoint_a,
-        "endpoint_b": endpoint_b,
-        "fixed_receptor_required": bool(locked_receptors),
+        "cyclic_requested": dc.get("cyclic") is True,
+        "declared_chiralities": dc.get("declared_chiralities"),
+        "endpoint_a": dc.get("endpoint_a") or ce.get("endpoint_a") or ce.get("a"),
+        "endpoint_b": dc.get("endpoint_b") or ce.get("endpoint_b") or ce.get("b"),
+        "fixed_receptor_required": bool(roles["locked_receptors"]),
     }
 
 
@@ -928,63 +894,6 @@ def _collect_layer2_model_actual_read(
     return layer2
 
 
-def _infer_ligand_and_receptor_chains(
-    struct: sm.ParsedStructure,
-    *,
-    locked_receptors: Collection[str],
-    bound_binders: Collection[str] = (),
-    chain_mapping: Mapping[str, Any] | None = None,
-) -> tuple[str | None, str | None]:
-    """Identify (receptor_chain_id, ligand_chain_id) cleanly without guessing over explicit mappings."""
-    if not struct.chains:
-        return None, None
-    rec_id: str | None = None
-    lig_id: str | None = None
-    if isinstance(chain_mapping, Mapping):
-        rec_cands = chain_mapping.get("receptor_chains") or chain_mapping.get("locked_receptor_chains") or []
-        if isinstance(rec_cands, str):
-            rec_cands = [rec_cands]
-        for c in rec_cands:
-            if struct.chain(str(c)) is not None:
-                rec_id = struct.chain(str(c)).chain_id  # type: ignore[union-attr]
-                break
-    mapped = (chain_mapping or {}).get("binder_chain") or (chain_mapping or {}).get("ligand_chain")
-    if mapped and (not bound_binders or mapped in bound_binders):
-        binders = [mapped]
-    else:
-        binders = list(bound_binders)
-    if len(binders) == 1:
-        subject = struct.chain(str(binders[0]))
-        lig_id = subject.chain_id if subject else None
-
-    if rec_id is None and locked_receptors:
-        for ch_id in locked_receptors:
-            if struct.chain(ch_id) is not None:
-                rec_id = struct.chain(ch_id).chain_id  # type: ignore[union-attr]
-                break
-
-    if binders:
-        return rec_id, lig_id
-
-    if len(struct.chains) == 1:
-        only_id = next(iter(struct.chains))
-        if rec_id == only_id:
-            return rec_id, None
-        return None, only_id
-
-    if rec_id is None:
-        # Multi-chain fallback: longest chain is receptor, shortest remaining is ligand
-        ordered = sorted(struct.chains.values(), key=lambda c: c.length)
-        lig_id = lig_id or ordered[0].chain_id
-        rec_id = ordered[-1].chain_id if ordered[-1].chain_id != lig_id else None
-    elif lig_id is None:
-        others = [c for cid, c in struct.chains.items()
-                  if cid != rec_id and cid not in locked_receptors and c.label_asym_id not in locked_receptors]
-        if others:
-            lig_id = min(others, key=lambda c: c.length).chain_id
-    return rec_id, lig_id
-
-
 def _previous_scope_corrections(conn, assets, run_id, job_id, structures, rows):
     if not conn or not consumption_gate._has_table(conn, "p0_sci_verification_receipts"):
         return
@@ -1468,11 +1377,13 @@ def verify_staged_job_outputs(
         if model_id is not None:
             parsed = parsed.select_model(model_id)
         cand_cm = (matched_cand.get("chain_mapping") if isinstance(matched_cand, Mapping) else None) or chain_mapping
-        rec_id, lig_id = _infer_ligand_and_receptor_chains(
-            parsed,
-            locked_receptors=object_target_intent["target_chains"], bound_binders=object_target_intent["binder_chains"],
-            chain_mapping=cand_cm,
+        subject = matched_cand if sha_hits and matched_cand is not None else {}
+        receptors, lig_id, _ = sm.resolve_chain_roles(
+            parsed, receptor_chains=object_target_intent["target_chains"], binder_chains=object_target_intent["binder_chains"],
+            chain_mapping=cand_cm, expected_ligand_sequence=subject.get("sequence"),
+            cyclic=subject.get("chemistry") == "head_to_tail_amide",
         )
+        rec_id = next(iter(receptors), None)
 
         # Receptor conservation check against TargetSpec locked sequences (fail-closed if required chain absent!)
         rec_report = None
@@ -1577,11 +1488,11 @@ def verify_staged_job_outputs(
                 if target_only:
                     ref_pick = eval_chain_id
                 else:
-                    ref_rec_id, ref_lig_id = _infer_ligand_and_receptor_chains(
-                        ref_struct_parsed, locked_receptors=object_target_intent["target_chains"],
-                        bound_binders=object_target_intent["binder_chains"]
+                    ref_receptors, ref_lig_id, _ = sm.resolve_chain_roles(
+                        ref_struct_parsed, receptor_chains=object_target_intent["target_chains"],
+                        binder_chains=object_target_intent["binder_chains"],
                     )
-                    ref_pick = ref_rec_id if legacy_single_target else ref_lig_id
+                    ref_pick = next(iter(ref_receptors), None) if legacy_single_target else ref_lig_id
                 if ref_pick:
                     cand_ref = ref_struct_parsed.chain(ref_pick)
                     if cand_ref is not None and cand_ref.length == lig_ch.length:
@@ -1671,6 +1582,7 @@ def verify_staged_job_outputs(
                 resolved_measurement=True,
                 ligand_chain_id=eval_chain_id,
                 receptor_chain_id=None if target_only or legacy_single_target else rec_id,
+                receptor_chain_ids=() if target_only or legacy_single_target else receptors,
                 hotspots=object_target_intent["hotspots"],
                 closure=closure_rep,
                 clash_cutoff_angstrom=clash_cutoff,
@@ -1694,6 +1606,10 @@ def verify_staged_job_outputs(
                 "all_atom_assessable": lig_ch.all_atom_assessable,
                 "has_non_backbone_sidechains": lig_ch.has_non_backbone_sidechains,
                 "sidechain_completeness": lig_ch.sidechain_completeness,
+                **({"sidechain_template_sha256": lig_ch.sidechain_template_sha256}
+                   if lig_ch.sidechain_template_sha256 else {}),
+                **({"unresolved_sidechain_components": list(lig_ch.unresolved_sidechain_components)}
+                   if lig_ch.unresolved_sidechain_components else {}),
             }
 
             if target_only:
@@ -1709,7 +1625,8 @@ def verify_staged_job_outputs(
             reports = list(target_reports.values())
             summaries = [r["summary"] for r in reports]
             valid_bb_frac = min(r["valid_backbone_fraction"] for r in summaries)
-            valid_sc_frac = min(r["valid_sidechain_atom_fraction"] for r in summaries)
+            fractions = [row["valid_sidechain_atom_fraction"] for row in summaries]
+            valid_sc_frac = min(fractions) if None not in fractions else None
             origin_sc = sum(r["origin_unplaced_sidechain_atoms"] for r in summaries)
             lig_summary = {
                 "all_atom_assessable": all(r["all_atom_assessable"] for r in summaries),
@@ -1718,13 +1635,13 @@ def verify_staged_job_outputs(
                 ),
                 "sidechain_completeness": (
                     "BACKBONE_ONLY" if any(r.get("sidechain_completeness") == "BACKBONE_ONLY" for r in summaries)
-                    else ("PARTIAL" if any(r.get("sidechain_completeness") == "PARTIAL" for r in summaries)
-                          else "COMPLETE")
+                    else next((status for status in ("UNASSESSED", "PARTIAL")
+                               if any(r.get("sidechain_completeness") == status for r in summaries)), "COMPLETE")
                 ),
             }
             chiral_verdicts = [str((r["chirality"] or {}).get("verdict") or "UNASSESSED").upper() for r in reports]
             chiral_inv = sum(r["chirality"]["inverted_centers"] for r in reports)
-            if chiral_inv > 0 or any(v == "CONTRADICTED" for v in chiral_verdicts):
+            if "CONTRADICTED" in chiral_verdicts:
                 agg_chiral_verdict = "CONTRADICTED"
             elif any(v == "UNASSESSED" for v in chiral_verdicts):
                 agg_chiral_verdict = "UNASSESSED"
@@ -1758,6 +1675,7 @@ def verify_staged_job_outputs(
                                 if parsed.representative_model_id else None),
             "receptor_chain": rec_id,
             "ligand_chain": lig_id,
+            **({"coordinate_chains": sorted(parsed.chains)} if not rec_id and not lig_id else {}),
             "cyclic_required": cyclic_required,
             "resolved_chemistry": cand_chem_label,
             "evaluated_role": "target" if target_only else "candidate" if lig_id else None,
@@ -1863,7 +1781,7 @@ def verify_staged_job_outputs(
 
         if (
             sha_mismatch_detail is not None
-            or chiral_inv > 0
+            or chiral_verdict == "CONTRADICTED"
             or rec_mutations > 0
             or proxy_subs > 0
             or chem_proxy_fail
@@ -1876,7 +1794,7 @@ def verify_staged_job_outputs(
                     f"expected={sha_mismatch_detail['declared_structure_sha256'][:12]}, "
                     f"actual={sha_mismatch_detail['actual_structure_sha256'][:12]})"
                 )
-            if chiral_inv > 0:
+            if chiral_verdict == "CONTRADICTED":
                 reasons.append(f"chiral_volume_sign_inversion({chiral_inv}/{chirality_rep['evaluated_centers'] if chirality_rep else '?'})")
             if proxy_subs > 0 or chem_proxy_fail:
                 reasons.append(f"chemical_identity_or_proxy_contradiction(proxy_subs={proxy_subs})")
@@ -2199,7 +2117,7 @@ def verify_staged_job_outputs(
         for r in eligibility_rows
         if r["downstream_purpose"] == consumption_gate.PURPOSE_GENERAL
     ]
-    if total_chiral_inversions > 0 or total_receptor_mutations > 0 or any(s == "INELIGIBLE_CONTRADICTED" for s in gen_statuses):
+    if total_receptor_mutations > 0 or "INELIGIBLE_CONTRADICTED" in gen_statuses:
         if any(s == "ELIGIBLE" for s in gen_statuses):
             # Mixed cohort: healthy siblings exist alongside contradicted members
             overall_verdict = "VERIFIED"
@@ -2262,6 +2180,8 @@ def evaluated_coordinate_row(receipt, sha, output_name=None):
 
 def evaluated_selection(row):
     """The model and chain instances a coordinate measurement row evaluated, as coordinate_facts selects them."""
-    chains = {row.get("receptor_chain"), row.get("ligand_chain"), *row.get("evaluated_target_chains", {})}
+    interface = row.get("clashes_and_hotspots") or {}
+    chains = {row.get("receptor_chain"), row.get("ligand_chain"), *row.get("evaluated_target_chains", {}),
+              *row.get("coordinate_chains", ()), *interface.get("receptor_chains", ())}
     model = (row.get("model_selection") or {}).get("model")
     return {"model_id": str(model) if model is not None else None, "chains": tuple(sorted(ch for ch in chains if ch))}

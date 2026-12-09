@@ -1,0 +1,220 @@
+{
+  "entry_script": "job-scripts/stage1_filter_v8.py",
+  "manifest": {
+    "capability_id": "macrocycle-stage1-filter",
+    "version": "8",
+    "kind": "SCIENTIFIC_TOOL",
+    "env_id": "control-plane-python",
+    "entry": {
+      "argv_template": [
+        "{env.python}",
+        "-I",
+        "-B",
+        "{entry_script}",
+        "--structure",
+        "{in.structure}",
+        "--target-spec",
+        "{in.target_spec}",
+        "--parent-member-id={param.parent_member_id}",
+        "--parent-cohort",
+        "{in.parent_cohort}",
+        "--controls",
+        "{data.0}",
+        "--binder-chain={param.binder_chain}",
+        "--bond-min-angstrom={param.bond_min_angstrom}",
+        "--bond-max-angstrom={param.bond_max_angstrom}",
+        "--require-struct-conn",
+        "{param.require_struct_conn}",
+        "--min-clash-angstrom",
+        "{param.min_clash_angstrom}",
+        "--forbidden-clearance-angstrom={param.forbidden_clearance_angstrom}",
+        "--out",
+        "{out.dir}"
+      ]
+    },
+    "parameter_defaults": {
+      "binder_chain": "",
+      "bond_min_angstrom": 1.28,
+      "bond_max_angstrom": 1.38,
+      "require_struct_conn": "true",
+      "min_clash_angstrom": 2.0,
+      "forbidden_clearance_angstrom": -1.0,
+      "parent_member_id": ""
+    },
+    "method_card": {
+      "family": "macrocycle_closure_validation",
+      "objective": "Assess the declared macrocycle and fixed receptor for closure, chirality, atomic coverage and clashes. The coordinate output retains the scope of the measured QC.",
+      "mechanism": "Uses gx_struct_math for target roles and structural measurements, preserves parent-cohort identity, and reports whole-candidate and backbone geometry from the deposited coordinates.",
+      "estimator": "Exact deterministic geometry via gx_struct_math: controls_passed (3/3), evaluated_count, passed_count, declared_connections, closure_bond_angstrom, valid_backbone_fraction, valid_sidechain_atom_fraction, receptor_mutation_count, intra_ring_clash_count (null when UNASSESSED), and min_forbidden_clearance_angstrom.",
+      "training_data_lineage": "Pure Python deterministic geometry (gx_struct_math); self-calibration controls are public wwPDB entries 4DJS, 7BOB, and 6RLV.",
+      "applicable_domain": {
+        "structure": {
+          "accepts": "Macrocycle monomer or target-macrocycle complex in mmCIF or PDB format (including generative backbone-only outputs with occupancy=0 or origin-placeholder sidechains).",
+          "randomness": {
+            "mode": "deterministic",
+            "why": "Deterministic coordinate geometry, chirality, receptor conservation, and connectivity inspection via gx_struct_math."
+          }
+        },
+        "target_spec": {
+          "accepts": "Governed gx.target_spec/1 or gx.target_spec/2 with screening.decision='permitted'."
+        },
+        "parent_cohort": {
+          "accepts": "Required upstream gx.candidate_cohort/* for generated conformers; optional for genuinely standalone external structures."
+        },
+        "gx.science_handoff/1": {
+          "port_purposes": {
+            "default": "backbone_downstream"
+          }
+        }
+      }
+    },
+    "source": {
+      "path": "{harness}/plugins/installed/org.gx.macrocycle-stage1-filter/1.6.0/job-scripts/stage1_filter_v8.py",
+      "sha256": "010fbf46d9635c5c13259e9893a990a05580e6d70aa698804bc9ab2c3671af16"
+    },
+    "licence": "GX release source. Control structures are public wwPDB coordinates.",
+    "licence_basis": "Pure Python standard-library deterministic filter backed by gx_struct_math.",
+    "resources": {
+      "cpu_threads": 1,
+      "wall_seconds": 180,
+      "memory_mib": 2048
+    },
+    "weights": [],
+    "required_data": [
+      "{harness}/var/science-data/cyclic-closure-controls"
+    ],
+    "outputs": [
+      {
+        "name": "candidate-cohort.json",
+        "kind": "file:gx_candidate_cohort",
+        "required": true,
+        "nature": "analysis",
+        "source_roles": [
+          "structure",
+          "target_spec",
+          "parent_cohort"
+        ],
+        "metric_specs": {
+          "controls_passed": {
+            "reader": "json/1",
+            "op": "integer/1",
+            "pointer": "/candidates/0/scores/0/value",
+            "unit": "1",
+            "places": 0,
+            "scope": {
+              "cohort": "/cohort_id",
+              "target": "/target_id",
+              "capability": "/produced_by/capability"
+            }
+          },
+          "evaluated_count": {
+            "reader": "json/1",
+            "op": "integer/1",
+            "pointer": "/denominators/evaluated",
+            "unit": "1",
+            "places": 0,
+            "scope": {
+              "cohort": "/cohort_id",
+              "target": "/target_id",
+              "capability": "/produced_by/capability"
+            }
+          },
+          "passed_count": {
+            "reader": "json/1",
+            "op": "integer/1",
+            "pointer": "/denominators/passed",
+            "unit": "1",
+            "places": 0,
+            "scope": {
+              "cohort": "/cohort_id",
+              "target": "/target_id",
+              "capability": "/produced_by/capability"
+            }
+          },
+          "declared_connections": {
+            "reader": "json/1",
+            "op": "integer/1",
+            "pointer": "/candidates/0/closure/declared_connections",
+            "unit": "1",
+            "places": 0,
+            "scope": {
+              "cohort": "/cohort_id",
+              "target": "/target_id",
+              "capability": "/produced_by/capability"
+            }
+          },
+          "closure_bond_angstrom": {
+            "reader": "json/1",
+            "op": "decimal/1",
+            "pointer": "/candidates/0/closure/bond_length_angstrom",
+            "unit": "angstrom",
+            "places": 3,
+            "scope": {
+              "cohort": "/cohort_id",
+              "target": "/target_id",
+              "capability": "/produced_by/capability"
+            }
+          },
+          "valid_backbone_fraction": {
+            "reader": "json/1",
+            "op": "decimal/1",
+            "pointer": "/candidates/0/scores/3/value",
+            "unit": "1",
+            "places": 4,
+            "scope": {
+              "cohort": "/cohort_id",
+              "target": "/target_id",
+              "capability": "/produced_by/capability"
+            }
+          },
+          "valid_sidechain_atom_fraction": {
+            "reader": "json/1",
+            "op": "decimal/1",
+            "pointer": "/candidates/0/scores/4/value",
+            "unit": "1",
+            "places": 4,
+            "scope": {
+              "cohort": "/cohort_id",
+              "target": "/target_id",
+              "capability": "/produced_by/capability"
+            }
+          },
+          "receptor_mutation_count": {
+            "reader": "json/1",
+            "op": "integer/1",
+            "pointer": "/candidates/0/scores/5/value",
+            "unit": "1",
+            "places": 0,
+            "scope": {
+              "cohort": "/cohort_id",
+              "target": "/target_id",
+              "capability": "/produced_by/capability"
+            }
+          }
+        }
+      },
+      {
+        "name": "passing-candidate.cif",
+        "kind": "file:mmcif_structure",
+        "required": false,
+        "nature": "analysis",
+        "source_roles": [
+          "structure",
+          "target_spec"
+        ]
+      },
+      {
+        "name": "stage1-qc.json",
+        "kind": "file:json_report",
+        "required": true,
+        "nature": "analysis",
+        "source_roles": [
+          "structure",
+          "target_spec",
+          "parent_cohort"
+        ]
+      }
+    ],
+    "limitations": "Coordinate availability and scientific promotion have distinct scopes. A partial or unassessed measurement cannot certify full geometry."
+  }
+}

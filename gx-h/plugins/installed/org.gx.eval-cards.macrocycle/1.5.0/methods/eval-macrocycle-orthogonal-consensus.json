@@ -1,0 +1,116 @@
+{
+  "entry_script": "job-scripts/eval_macrocycle_orthogonal_consensus_v4.py",
+  "manifest": {
+    "capability_id": "eval-macrocycle-orthogonal-consensus",
+    "version": "4",
+    "kind": "SCIENTIFIC_TOOL",
+    "env_id": "control-plane-python",
+    "entry": {
+      "argv_template": [
+        "{env.python}",
+        "-I",
+        "-B",
+        "{entry_script}",
+        "--primary-cohort",
+        "{in.primary_cohort}",
+        "--secondary-cohort",
+        "{in.secondary_cohort}",
+        "--primary-structure",
+        "{in.primary_structure}",
+        "--secondary-structure",
+        "{in.secondary_structure}",
+        "--target-spec",
+        "{in.target_spec}",
+        "--evaluation-criteria",
+        "{in.evaluation_criteria}",
+        "--min-independent-architectures",
+        "{param.min_independent_architectures}",
+        "--candidate-mapping={param.candidate_mapping}",
+        "--out",
+        "{out.dir}"
+      ]
+    },
+    "parameter_defaults": {
+      "min_independent_architectures": 2,
+      "candidate_mapping": ""
+    },
+    "method_card": {
+      "family": "structure_qc",
+      "objective": "Measure the complete declared ligand in receptor-aligned structures from orthogonal models.",
+      "mechanism": "Resolves the declared chains, pairs the scoped receptor Cα atoms, and reports paired and expected ligand counts. Only a whole-ligand measurement is compared with the frozen cutoff.",
+      "estimator": "Emits consensus-verdict.json (gx.eval_card_consensus/3) with direct_inter_model_ligand_rmsd_angstrom, inter_model_rmsd_status, consensus_disposition, promotable (0/1), per-molecule records, and missing_requirements.",
+      "training_data_lineage": "Deterministic pure-Python geometry and lineage engine via gx_struct_math.",
+      "applicable_domain": {
+        "primary_cohort": {
+          "accepts": "Primary refolder gx.candidate_cohort/4.",
+          "randomness": {
+            "mode": "deterministic"
+          }
+        },
+        "secondary_cohort": {
+          "accepts": "Secondary orthogonal refolder gx.candidate_cohort/4."
+        },
+        "primary_structure": {
+          "accepts": "Primary predicted complex mmCIF/PDB (auto-resolved from primary_cohort's Job if Lead passes 2 inputs)."
+        },
+        "secondary_structure": {
+          "accepts": "Secondary predicted complex mmCIF/PDB (auto-resolved from secondary_cohort's Job if Lead passes 2 inputs)."
+        },
+        "target_spec": {
+          "accepts": "Frozen gx.target_spec/1|2 (auto-resolved if Lead passes 2 inputs)."
+        },
+        "evaluation_criteria": {
+          "accepts": "Frozen gx.evaluation_criteria/* (auto-resolved if Lead passes 2 inputs)."
+        },
+        "gx.science_handoff/1": {
+          "port_purposes": {
+            "default": "general_downstream"
+          }
+        }
+      }
+    },
+    "source": {
+      "path": "{harness}/plugins/installed/org.gx.eval-cards.macrocycle/1.5.0/job-scripts/eval_macrocycle_orthogonal_consensus_v4.py",
+      "sha256": "0e333962471385dd6d2621dc539307e2ca61ed0e15664f7f1d0bbda2761c5820"
+    },
+    "licence": "GX release source.",
+    "licence_basis": "Pure Python stdlib + gx_struct_math.",
+    "resources": {
+      "cpu_threads": 1,
+      "wall_seconds": 60,
+      "memory_mib": 1024
+    },
+    "outputs": [
+      {
+        "name": "consensus-verdict.json",
+        "kind": "file:json_report",
+        "required": true,
+        "nature": "observed",
+        "source_roles": [
+          "primary_cohort",
+          "secondary_cohort",
+          "primary_structure",
+          "secondary_structure",
+          "target_spec",
+          "evaluation_criteria"
+        ],
+        "metric_specs": {
+          "promotable": {
+            "reader": "json/1",
+            "op": "integer/1",
+            "pointer": "/promotable",
+            "unit": "1",
+            "places": 0,
+            "scope": {
+              "eval_card": "/eval_card",
+              "entity": "/canonical_entity_key"
+            }
+          }
+        }
+      }
+    ],
+    "limitations": "Measures direct receptor-aligned inter-model ligand RMSD(A,B) and append-only family orthogonality; marks OBSERVED_NO_THRESHOLD when no explicit inter-model RMSD cutoff is frozen in criteria and UNASSESSED whenever any required coordinate, identity, or target binding is missing.",
+    "weights": [],
+    "required_data": []
+  }
+}

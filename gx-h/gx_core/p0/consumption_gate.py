@@ -812,6 +812,20 @@ def _raw_connectivity_projection(conn, run_id, row):
     return projected
 
 
+def _report_only_unknown(conn, source_ref, row):
+    """A report's incomplete assessment belongs to that report on the reverse edge to its input coordinates."""
+    if (row["eligibility_status"] != "INELIGIBLE_UNASSESSED" or not row["artifact_ref"]
+            or row["artifact_ref"] != row["cohort_artifact_ref"]):
+        return False
+    from . import manifest
+
+    job = manifest.read_manifest(conn, row["job_id"], missing_ok=True) or {}
+    published = (job.get("completion") or {}).get("outputs", ())
+    report = next((output for output in published if output["artifact_ref"] == row["artifact_ref"]), {})
+    return any(pin.get("artifact_ref") == source_ref and pin.get("sha256") == row["structure_sha256"]
+               for pin in report.get("source_inputs", ()))
+
+
 def _query_eligibility_rows(
     conn: sqlite3.Connection,
     run_id: str,
@@ -840,6 +854,7 @@ def _query_eligibility_rows(
         cr_args: tuple[Any, ...] = (str(criteria_sha256),) if criteria_sha256 else ()
 
         raw_rows: list[sqlite3.Row] = []
+        source_via_sha = None
         if artifact_ref:
             raw_rows = conn.execute(
                 f"""
@@ -851,6 +866,7 @@ def _query_eligibility_rows(
                 (run_id, purpose, artifact_ref, artifact_ref, *ev_args, *cr_args),
             ).fetchall()
         if not raw_rows and structure_sha256:
+            source_via_sha = artifact_ref if _has_table(conn, "p0_execution_manifests") else None
             raw_rows = conn.execute(
                 f"""
                 SELECT * FROM p0_consumption_eligibility_log
@@ -907,6 +923,8 @@ def _query_eligibility_rows(
                 ).fetchall()
                 valid = [dict(r) for r in all_for_key if not r["receipt_artifact_ref"] or
                          evidence.source(r["receipt_artifact_ref"]).reason_code != "SOURCE_RETRACTED"]
+                if source_via_sha:
+                    valid = [row for row in valid if not _report_only_unknown(conn, source_via_sha, row)]
                 if valid:
                     grouped[mid, ssha, csha, entity] = valid
             merged_out = [_merge_eligibility_group(v) for v in grouped.values()]

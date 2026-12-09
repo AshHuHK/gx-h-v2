@@ -5,6 +5,15 @@ from math import isfinite
 from .lineage import compare_declared_sequence
 
 
+def corresponding_residues(source, result):
+    """Join two sets of numbered residues, preserving only unique identities on both sides."""
+    reference_counts = Counter(key for key, _ in source)
+    output_counts = Counter(key for key, _ in result)
+    by_key = dict(result)
+    return [(key, residue, by_key[key]) for key, residue in source
+            if key is not None and reference_counts[key] == output_counts[key] == 1]
+
+
 def paired_ca(reference, observed, *, numbering):
     """Intersect confirmed residues before selecting C-alphas on either side.
 
@@ -24,14 +33,8 @@ def paired_ca(reference, observed, *, numbering):
         result = [(author_key(r), r) for r in observed]
     else:
         raise ValueError(f"Unknown residue correspondence {numbering!r}")
-    reference_counts = Counter(k for k, _ in source)
-    output_counts = Counter(k for k, _ in result)
-    by_key = dict(result)
     left, right = [], []
-    for key, residue in source:
-        if key is None or reference_counts[key] != 1 or output_counts[key] != 1:
-            continue
-        other = by_key[key]
+    for _, residue, other in corresponding_residues(source, result):
         if residue["comp_id"] != other["comp_id"]:
             continue
         a, b = residue["atoms"].get("CA"), other["atoms"].get("CA")

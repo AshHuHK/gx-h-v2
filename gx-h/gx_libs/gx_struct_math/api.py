@@ -4,6 +4,7 @@ from __future__ import annotations
 from typing import Any, Callable, Mapping
 
 from .geometry import (
+    _angle_deg as angle_degrees,
     check_chirality,
     check_clashes_and_hotspots,
     check_receptor_conservation,
@@ -39,6 +40,8 @@ from .parser import (
     parse_pdb_text,
     parse_structure_file,
     parse_structure_text,
+    resolve_chain_roles,
+    target_chain_roles,
 )
 from .residue_resolver import (
     ChainAlignmentResult,
@@ -55,7 +58,7 @@ from .residue_resolver import (
     resolve_hotspots_on_structure,
 )
 
-OPERATOR_VERSION = "gx_struct_math/1.0.0"
+OPERATOR_VERSION = "gx_struct_math/1.1.0"
 
 
 def _op_receptor_aligned_ligand_rmsd(
@@ -68,13 +71,14 @@ def _op_receptor_aligned_ligand_rmsd(
     return receptor_aligned_ligand_rmsd(
         s_ref,
         s_inp,
-        receptor_chain_a=str(params.get("receptor_chain_ref") or params.get("receptor_chain") or "A"),
-        receptor_chain_b=str(params.get("receptor_chain_pred") or params.get("receptor_chain") or "A"),
+        receptor_chain_a=params.get("receptor_chain_ref") or params.get("receptor_chain") or "A",
+        receptor_chain_b=params.get("receptor_chain_pred") or params.get("receptor_chain") or "A",
         ligand_chain_a=str(params.get("ligand_chain_ref") or params.get("ligand_chain") or "B"),
         ligand_chain_b=str(params.get("ligand_chain_pred") or params.get("ligand_chain") or "B"),
         crosswalk=params.get("crosswalk"),
         ligand_atoms=tuple(params.get("ligand_atoms") or ("CA",)),
         require_identical_ligand_sequence=bool(params.get("require_identical_ligand_sequence", True)),
+        expected_ligand_sequence=params.get("expected_ligand_sequence"),
     )
 
 
@@ -95,6 +99,8 @@ def _op_chirality_audit(
         lig_ch,
         ref_chain=ref_ch,
         declared_chiralities=params.get("declared_chiralities"),
+        altloc=params.get("altloc") or "",
+        reference_altloc=params.get("reference_altloc") or "",
     )
 
 
@@ -131,6 +137,7 @@ def _op_clashes_and_hotspots(
         resolved_measurement=True,
         ligand_chain_id=str(params.get("ligand_chain") or "B"),
         receptor_chain_id=params.get("receptor_chain"),
+        receptor_chain_ids=params.get("receptor_chains") or (),
         hotspots=params.get("hotspots"),
         clash_cutoff_angstrom=float(params.get("clash_cutoff_angstrom", 2.0)),
         hotspot_contact_cutoff_angstrom=float(params.get("hotspot_contact_cutoff_angstrom", 4.0)),
@@ -148,6 +155,9 @@ REGISTERED_OPERATORS: dict[str, Callable[..., dict[str, Any]]] = {
 }
 
 __all__ = [
+    "angle_degrees",
+    "resolve_chain_roles",
+    "target_chain_roles",
     "OPERATOR_VERSION",
     "REGISTERED_OPERATORS",
     "ALL_AA_3TO1",

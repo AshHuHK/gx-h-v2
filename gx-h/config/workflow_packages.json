@@ -513,12 +513,20 @@
       "sha256": "745c9a4c92befb011c6bc7c913de91b52705de7c9109c3d9bd97cba5b2ee4a03"
     },
     {
+      "path": "org.gx.macrocycle-stage1-filter/1.6.0",
+      "sha256": "ed28bb46f8dd157679ed73a77e69279933b8f912dbb5e92c2c2605ded183dea2"
+    },
+    {
       "path": "org.gx.eval-cards.macrocycle/1.4.1",
       "sha256": "f55819c05aa49393e3ccb5c56bd988fafa24d15714f195ffbb7889b74db7a871"
     },
     {
       "path": "org.gx.eval-cards.macrocycle/1.2.0",
       "sha256": "2350321e279eb9c99f29f5a8146c8dfb803321f14109dd19525b7d23ec78a23a"
+    },
+    {
+      "path": "org.gx.eval-cards.macrocycle/1.5.0",
+      "sha256": "d57c951c8f6eb563b2555bba51549e0aec574110352450067243337eb68321b0"
     },
     {
       "path": "org.gx.eval-cards.macrocycle/1.4.0",
@@ -964,6 +972,12 @@
       ],
       "org.gx.model-protenix@1.3.4": [
         "protenix-20250630-macrocycle-cofold-eval@5"
+      ],
+      "org.gx.macrocycle-stage1-filter@1.6.0": [
+        "macrocycle-stage1-filter@8"
+      ],
+      "org.gx.eval-cards.macrocycle@1.5.0": [
+        "eval-macrocycle-orthogonal-consensus@4"
       ]
     },
     "enzyme_mining": {

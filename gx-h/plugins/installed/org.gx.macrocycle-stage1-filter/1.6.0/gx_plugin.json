@@ -1,0 +1,29 @@
+{
+  "id": "org.gx.macrocycle-stage1-filter",
+  "version": "1.6.0",
+  "api_version": "1.0",
+  "kind": "bundle",
+  "entrypoint": "plugin:register",
+  "gx_compat": ">=3.0,<4.0",
+  "dependencies": [],
+  "labels": {
+    "gx_capability_collections": "macrocycle_design",
+    "gx_capability_tags": "macrocycle_closure_validation,macrocycle_design,peptide_design,biophys_filter,structure_validation,fixed_receptor_conservation",
+    "gx_capability_tags_zh": "大环闭合验证,大环肽设计,多肽设计,生物物理过滤,结构验证,固定受体守恒",
+    "gx_required_governed_roles": "target_spec",
+    "gx_science_io": "gx.target_spec/1|2 + structure (+ required parent_cohort for generated inputs) -> gx.candidate_cohort/4 + passing-candidate.cif + stage1-qc.json"
+  },
+  "extensions": [
+    {
+      "id": "macrocycle-stage1-filter",
+      "contract": "capability",
+      "version": "8.0"
+    },
+    {
+      "id": "macrocycle-stage1-filter-binding",
+      "contract": "goal_method",
+      "version": "8.0"
+    }
+  ],
+  "description": "Stage-1 structural quality assessment using the measured chirality, closure, clash and coordinate coverage from gx_struct_math."
+}

@@ -104,7 +104,7 @@ class DiscoveryFamilyRoutingTests(unittest.TestCase):
         conn, run_id, brief, _ = self._open_gabarap_run()
         expected_four = {
             "macrocycle-boltz2-cofold-eval@7",
-            "macrocycle-stage1-filter@7",
+            version_routing.family_declaration("macrocycle-stage1-filter")["verified_default"],
             "macrocycle-target-prep@5",
             "macrocycle-design-playbook@2.2.0",
         }
@@ -181,7 +181,8 @@ class DiscoveryFamilyRoutingTests(unittest.TestCase):
         # Quarantined version lookup exposes quarantined status + verified default.
         detail_s1_v5 = v62_catalog.query(conn, run_id, brief, {"reference": "macrocycle-stage1-filter@5"})
         self.assertEqual(detail_s1_v5["version_status"], "quarantined")
-        self.assertEqual(detail_s1_v5["verified_default_version"], "macrocycle-stage1-filter@7")
+        self.assertEqual(detail_s1_v5["verified_default_version"],
+                         version_routing.family_declaration("macrocycle-stage1-filter")["verified_default"])
         self.assertEqual(detail_s1_v5["verified_default_status"], "selectable")
 
         # Explicit @4 pin stays executable via version_routing (no added runtime restrictions).

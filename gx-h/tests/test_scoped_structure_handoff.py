@@ -5,6 +5,7 @@ from pathlib import Path
 import tempfile
 import unittest
 
+import gemmi
 import gx_struct_math as sm
 from gx_core.p0 import consumption_gate as gate
 from gx_core.p0 import sci_verification as verify
@@ -69,8 +70,14 @@ class ScopedStructureTests(unittest.TestCase):
         self.assertEqual(original["bond_length_angstrom"], derived["bond_length_angstrom"])
         self.assertGreater(original["matching_original_struct_conn_count"], 0)
         self.assertEqual(derived["matching_original_struct_conn_count"], 0)
-        source.chain(chain).residues[-1].atoms.pop("C")
-        missing_coordinate = sm.check_specified_closure(source, chain)
+        # Remove the deposited coordinate while keeping the identity in the original bond record.
+        doc = gemmi.cif.read_file(str(FIXTURES / "6ben/6BEN.cif"))
+        last = source.chain(chain).residues[-1]
+        sites = doc.sole_block().find("_atom_site.", ["auth_asym_id", "auth_seq_id", "label_atom_id", "Cartn_x"])
+        for site in sites:
+            if (site[0], site[1], site[2]) == (last.auth_asym_id, str(last.auth_seq_id), "C"):
+                site[3] = "?"
+        missing_coordinate = sm.check_specified_closure(sm.parse_structure_text(doc.as_string()), chain)
         self.assertEqual(missing_coordinate["verdict"], "UNASSESSED")
         self.assertGreater(missing_coordinate["matching_original_struct_conn_count"], 0)
 

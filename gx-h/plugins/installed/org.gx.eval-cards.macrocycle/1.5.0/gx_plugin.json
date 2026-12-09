@@ -1,0 +1,29 @@
+{
+  "id": "org.gx.eval-cards.macrocycle",
+  "version": "1.5.0",
+  "api_version": "1.0",
+  "kind": "bundle",
+  "entrypoint": "plugin:register",
+  "gx_compat": ">=3.0,<4.0",
+  "dependencies": [],
+  "labels": {
+    "gx_capability_collections": "macrocycle_design,protein_design",
+    "gx_catalog_aliases": "Macrocycle orthogonal consensus,环肽正交共识,跨模型姿态比较",
+    "gx_capability_tags": "eval_card,macrocycle_evaluation,orthogonal_consensus,macrocycle_design",
+    "gx_capability_tags_zh": "评测卡,环肽评测,正交共识",
+    "gx_science_io": "gx.candidate_cohort/4 + predicted complexes + target_spec + frozen criteria -> gx.eval_card_consensus/3"
+  },
+  "extensions": [
+    {
+      "id": "eval-macrocycle-orthogonal-consensus",
+      "contract": "capability",
+      "version": "4.0"
+    },
+    {
+      "id": "eval-macrocycle-orthogonal-consensus-binding",
+      "contract": "goal_method",
+      "version": "4.0"
+    }
+  ],
+  "description": "Orthogonal consensus for the complete declared ligand after receptor superposition, with paired atom coverage."
+}

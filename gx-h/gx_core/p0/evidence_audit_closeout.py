@@ -564,13 +564,14 @@ def _audit_job_structure_hotspots(
     candidate_struct_sha: str | None = None,
     candidate_struct_path: str | None = None,
     read_job_receipt=None,
+    remeasure_coordinates: bool = False,
     contact_cutoff: float = 4.0,
     clash_cutoff: float = 2.0,
     min_hotspot_hits: int | None = None,
     through_event: int | None = None,
     target_struct_cache: dict[str, Any] | None = None,
 ) -> dict[str, Any] | None:
-    """Independently compute clash-filtered hotspot hits from that candidate's bound coordinates (outside write tx)."""
+    """Read the settled physical measurement for this scope and compute its coordinate details."""
     if _sm is None or not job_id:
         return None
     if through_event is not None and not _job_settled_through_event(conn, run_id, job_id, through_event):
@@ -657,7 +658,7 @@ def _audit_job_structure_hotspots(
     try:
         raw_text = assets.read_bytes(chosen[0], expected_sha256=chosen[1]).decode("utf-8", errors="replace")
         parsed = _sm.parse_structure_text(raw_text, source_path=str(chosen[2]), strip_origin_sidechains=True)
-        from .sci_verification import _extract_target_intent, _infer_ligand_and_receptor_chains, evaluated_coordinate_row
+        from .sci_verification import _extract_target_intent, evaluated_coordinate_row
         receipt = read_job_receipt(job_id) if read_job_receipt else None
         settled = evaluated_coordinate_row(receipt or {}, chosen[1])
         bound = _extract_target_intent(spec)
@@ -665,9 +666,17 @@ def _audit_job_structure_hotspots(
         ts_struct_sha = structure.get("sha256")
         if ts_struct_sha == chosen[1] and structure.get("model") is not None:
             parsed = parsed.select_model(structure["model"])
-        rec_id, lig_id = _infer_ligand_and_receptor_chains(
-            parsed, locked_receptors=bound["target_chains"], bound_binders=bound["binder_chains"])
-        if not bound["target_chains"] or not rec_id or not lig_id:
+        receptors, lig_id, _ = _sm.resolve_chain_roles(
+            parsed, receptor_chains=bound["target_chains"], binder_chains=bound["binder_chains"])
+        recorded = settled.get("clashes_and_hotspots") or {}
+        same_measurement = (not remeasure_coordinates and recorded.get("count_projection") == "exact_or_range"
+                            and recorded.get("clash_cutoff_angstrom") == clash_cutoff
+                            and recorded.get("hotspot_contact_cutoff_angstrom") == contact_cutoff
+                            and recorded.get("min_hotspot_hits") == min_hotspot_hits)
+        if same_measurement and settled.get("ligand_chain") and settled.get("receptor_chain"):
+            lig_id = settled["ligand_chain"]
+            receptors = recorded.get("receptor_chains") or (settled["receptor_chain"],)
+        if not bound["target_chains"] or not receptors or not lig_id:
             return None
         if target_struct_cache is not None and ts_struct_sha and ts_struct_sha in target_struct_cache:
             bound_target_struct = target_struct_cache[ts_struct_sha]
@@ -679,7 +688,8 @@ def _audit_job_structure_hotspots(
             parsed,
             resolved_measurement=True,
             ligand_chain_id=lig_id,
-            receptor_chain_id=rec_id,
+            receptor_chain_id=receptors[0],
+            receptor_chain_ids=recorded.get("receptor_chains", ()),
             hotspots=spec.get("hotspot_residues") or (),
             clash_cutoff_angstrom=clash_cutoff,
             hotspot_contact_cutoff_angstrom=contact_cutoff,
@@ -688,6 +698,12 @@ def _audit_job_structure_hotspots(
             target_spec=spec,
             reference_structure=bound_target_struct,
         )
+        # Settlement seals the measured summary, while hotspot and clash detail lists
+        # are rendered from the pinned coordinates. A later operator cannot replace
+        # the answer to the same frozen question during export.
+        if same_measurement:
+            # Equal nested values retain the renderer's established field order on byte-for-byte replay.
+            audit.update((key, value) for key, value in recorded.items() if key not in audit or audit[key] != value)
         audit["structure_artifact_ref"] = chosen[0]
         audit["structure_sha256"] = chosen[1]
         return audit
@@ -771,6 +787,7 @@ def build_evidence_table(
     evidence_query=None,
     gate_reading: int | None = None,
     scale_reading: int | None = None,
+    remeasure_coordinates: bool = False,
 ) -> dict[str, Any]:
     """Deterministically build the event-bounded two-layer evidence ledger outside SQLite write tx.
 
@@ -1374,6 +1391,7 @@ def build_evidence_table(
                     candidate_struct_sha=conf_sha,
                     candidate_struct_path=conf_path,
                     read_job_receipt=read_job_receipt,
+                    remeasure_coordinates=remeasure_coordinates,
                     contact_cutoff=float(eval_criteria.get("contact_cutoff_angstrom") or 4.0),
                     clash_cutoff=float(eval_criteria.get("min_clash_angstrom") or 2.0),
                     min_hotspot_hits=int(min_hs_for_audit) if min_hs_for_audit is not None else None,
@@ -2973,7 +2991,8 @@ def reevaluate_snapshot(
     """
     archived = _conclusion(_archived_table(claimed_result))
     current = _conclusion(build_evidence_table(conn, run_id, through_event=through_event,
-                                               gate_reading=gate_reading, scale_reading=scale_reading))
+                                               gate_reading=gate_reading, scale_reading=scale_reading,
+                                               remeasure_coordinates=True))
     current["versions"]["reading_assessor"] = ASSESSOR
     differences = [{"field": field, "archived": archived[field], "current": current[field]}
                    for field in ("promotable_candidates_scope_required", "promotable_candidates", "molecule_verdicts",

@@ -271,15 +271,21 @@ def forwarding_record(conn, assets, item, handoff, *, seen=frozenset()):
         return None
     measured = _settled_coordinate_selection(assets, completion, output)
     selected = measured if measured != {} else _inherited_scope(conn, assets, item, handoff, seen=seen)
+    from gx_struct_math.conformer import DIGEST_VERSION
     record = {"parents": []}
     for parent in parents:
         upstream = _coordinate_handoff(conn, assets, parent)
         row = _settled_coordinate_row(assets, *upstream[:2]) or {}
+        parent_digest = (
+            row.get("conformer_digest")
+            if row.get("conformer_digest_version") == DIGEST_VERSION
+            else None
+        )
         record["parents"].append({
             "artifact_ref": parent["artifact_ref"], "sha256": parent["sha256"],
             "same_instance": _same_coordinate_instance(
                 assets, item, parent, selected, _coordinate_scope(conn, assets, parent, upstream),
-                parent_digest=row.get("conformer_digest"))})
+                parent_digest=parent_digest)})
     if not measured:
         record["selection"] = selected
     return record

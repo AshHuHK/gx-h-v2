@@ -9,7 +9,7 @@ import math
 from .parser import parse_structure_text
 
 #: Hashed with the facts, so that another serialisation is another digest, never an edit of this one.
-DIGEST_VERSION = "gx.conformer_digest/1"
+DIGEST_VERSION = "gx.conformer_digest/2"
 
 
 def _partner(conn, side, model):
@@ -53,7 +53,16 @@ def _model_facts(model, chains):
         if chains and not all(end[0] in chains or end[1] in chains for end in ends):
             continue
         bonds[(conn.conn_type_id, frozenset(ends))] += 1
-    return atoms, bonds
+    constructs = tuple(
+        (
+            chain.chain_id,
+            chain.label_asym_id,
+            tuple(sorted((int(pos), str(mon).strip().upper()) for pos, mon in chain.construct_positions.items())),
+        )
+        for chain in sorted(model.chains.values(), key=lambda c: (c.chain_id, c.label_asym_id))
+        if chain.construct_positions and (not chains or chain.chain_id in chains or chain.label_asym_id in chains)
+    )
+    return atoms, bonds, constructs
 
 
 def coordinate_facts(data, *, model_id=None, chains=(), inherited_selection=False):
@@ -93,8 +102,8 @@ def conformer_digest(facts):
     def counted(counter):
         return sorted(([_plain(key), count] for key, count in counter.items()), key=_text)
 
-    def model(atoms, bonds):
-        return [counted(atoms), counted(bonds)]
+    def model(atoms, bonds, constructs=()):
+        return [counted(atoms), counted(bonds), _plain(constructs)]
 
     body = ({"models": sorted(([number, model(*member)] for number, member in facts.items()), key=_text)}
             if isinstance(facts, dict) else model(*facts))

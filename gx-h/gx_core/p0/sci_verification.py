@@ -1784,6 +1784,9 @@ def verify_staged_job_outputs(
         try:
             measured["conformer_digest"] = conformer.conformer_digest(
                 conformer.coordinate_facts(Path(fpath).read_bytes(), **evaluated_selection(measured)))
+            digest_ver = getattr(conformer, "DIGEST_VERSION", None)
+            if digest_ver:
+                measured["conformer_digest_version"] = digest_ver
         except (OSError, ValueError, RuntimeError, UnicodeError):
             measured["conformer_digest"] = None
 

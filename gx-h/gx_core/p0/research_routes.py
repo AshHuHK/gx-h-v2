@@ -1,9 +1,11 @@
 """Project module measurements, host turn intervals and published evidence used by another route."""
 from datetime import datetime
+import fnmatch
 from functools import cache
 from itertools import combinations
 import hashlib
 import json
+import os
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -39,16 +41,42 @@ def _is_real_provider(provider, selection):
     return True
 
 
+def _readable_file(path):
+    if not path:
+        return False
+    try:
+        if not path.is_file():
+            return False
+        with path.open('rb'):
+            return True
+    except OSError:
+        return False
+
+
 def _find_rollout(directory, thread, pool):
     base = Path(directory)
     names = ('codex_home_kimi',) if pool == KIMI_POOL else ('codex_home_oauth', 'codex', 'codex_home')
     session_dirs = (root / name / 'sessions' for root in (base.parent, base, base / 'threads') for name in names)
+    pattern = f'rollout-*-{thread}.jsonl'
     found = {}
     for session_dir in session_dirs:
-        if session_dir.is_dir():
-            for match in session_dir.rglob(f'rollout-*-{thread}.jsonl'):
-                if match.is_file():
-                    found[match.resolve()] = match
+        try:
+            if not session_dir.is_dir():
+                continue
+        except OSError:
+            continue
+        for dirpath, _dirnames, filenames in os.walk(session_dir, onerror=lambda _err: None):
+            for filename in filenames:
+                if not fnmatch.fnmatch(filename, pattern):
+                    continue
+                match = Path(dirpath) / filename
+                if not _readable_file(match):
+                    continue
+                try:
+                    key = match.resolve()
+                except OSError:
+                    key = match
+                found[key] = match
     files = list(found.values())
     return files[0] if len(files) == 1 else None
 
@@ -150,7 +178,7 @@ def _turns(conn, rid, directory, root, *, selection=None):
                            (rid, thread, thread)).fetchone()
     pool = (root['pool_id'] if 'pool_id' in root.keys() else None) or pool_for_provider(root['provider'])
     path = Path(located[0]) if located else None
-    if not path or not path.is_file():
+    if not _readable_file(path):
         # Portable copies of releases retain the same official rollout filenames under the slot's codex home.
         path = _find_rollout(directory, native_id(thread), pool)
     seen = _history_turns(path, {**dict(root), 'thread_id':native_id(thread)}) if path else {}

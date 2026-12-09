@@ -224,42 +224,65 @@ def _trace_lineage_chain(
     job_id: str | None,
     current_cap: str,
     *,
+    output_ref: str | None = None,
     explicit_chain: list[dict[str, Any]] | None = None,
+    sealed=None,
 ) -> list[dict[str, Any]]:
-    """Walk each bound candidate input, including the sequence input of a structure bridge."""
+    """Walk back from an output through the jobs of its run that made what it was made from.
+
+    A job whose completion records lineage reading 2 is followed through the inputs it sealed for that output, or
+    through its admitted inputs where the output recorded none. A completion that records no reading is read as
+    before (upcasters, reading 1). `sealed(job)` gives a job's verified manifest, or {}.
+    """
     chain = [dict(step) for step in (explicit_chain or ()) if isinstance(step, dict)]
     if _sm is None:
         return chain
+    if sealed is None:
+        def sealed(job):
+            try:
+                return manifest.read_manifest(conn, job, missing_ok=True) or {}
+            except GxError:
+                return {}
     recorded = {(step.get("job_id"), step.get("capability")) for step in chain}
     visited = set()
-    pending = [(job_id, current_cap, False)]
+    pending = [(job_id, output_ref, current_cap, False)]
     while pending:
-        job, cap, expanded = pending.pop()
+        job, ref, cap, expanded = pending.pop()
         if expanded or not job:
             if cap and (job, cap) not in recorded:
                 chain = _sm.append_lineage_chain(chain, {"capability": cap, "job_id": job})
                 recorded.add((job, cap))
             continue
-        if job in visited:
+        proof = sealed(job)
+        completion = proof.get("completion") or {}
+        reading = completion.get("lineage_reading", upcasters.UNRECORDED_LINEAGE_READING)
+        # Under reading 1 the inputs are the job's, so the job is walked once; under reading 2 each output is.
+        node = job if reading == upcasters.UNRECORDED_LINEAGE_READING else (job, ref)
+        if node in visited:
             continue
-        visited.add(job)
-        pending.append((job, cap, True))
-        inputs = _read_admission_inputs(conn, job)
-        pins = [inputs[role] for role in ("parent_cohort", "sequence_cohort", "structure", "backbone", "input_structure")
-                if role in inputs]
+        visited.add(node)
+        pending.append((job, ref, cap, True))
+        if reading == upcasters.UNRECORDED_LINEAGE_READING:
+            pins = upcasters.unrecorded_lineage_inputs(_read_admission_inputs(conn, job))
+            followed = upcasters.unrecorded_lineage_parent
+        else:
+            admitted = (proof.get("admission") or {}).get("inputs") or ()
+            output = next((o for o in completion.get("outputs") or () if o.get("artifact_ref") == ref), {})
+            pins = list(output.get("source_inputs", admitted))
+            followed = bool
         if not pins:
             continue
         parents = conn.execute("""
-            SELECT j.job_id, j.capability_id, j.capability_version
+            SELECT j.job_id, j.capability_id, j.capability_version, a.artifact_ref
             FROM json_each(?) i
             JOIN artifacts a ON a.artifact_ref=json_extract(i.value,'$.artifact_ref')
             JOIN jobs j ON j.job_id=a.job_id
             WHERE a.sha256=coalesce(json_extract(i.value,'$.sha256'),a.sha256)
               AND j.run_id=(SELECT run_id FROM jobs WHERE job_id=?)
             ORDER BY i.key DESC""", (json.dumps(pins), job))
-        for parent, method, version in parents:
-            if not str(method).startswith("macrocycle-target-prep"):
-                pending.append((parent, f"{method}@{version}" if version else method, False))
+        for parent, method, version, parent_ref in parents:
+            if followed(method):
+                pending.append((parent, parent_ref, f"{method}@{version}" if version else method, False))
     return chain
 
 
@@ -1304,7 +1327,7 @@ def build_evidence_table(
                         "capability": cap,
                         "architecture_family": "gx_consensus",
                         **({"affects_promotion": False} if reference_only else {}),
-                        "lineage_chain": _trace_lineage_chain(conn, job_id, cap),
+                        "lineage_chain": _trace_lineage_chain(conn, job_id, cap, output_ref=aref, sealed=sealed_job),
                         "canonical_entity_key": key,
                         "candidate": cand_label,
                         "chemistry": handoff_adapters.extract_chemistry_kind(mol.get("chemistry")) or "unknown",
@@ -1447,7 +1470,8 @@ def build_evidence_table(
                     or cand.get("structure_path")
                 )
                 cand_chain = cand.get("lineage_chain") if isinstance(cand.get("lineage_chain"), list) else doc_chain
-                full_chain = _trace_lineage_chain(conn, job_id, cap, explicit_chain=cand_chain)
+                full_chain = _trace_lineage_chain(conn, job_id, cap, output_ref=aref, explicit_chain=cand_chain,
+                                                  sealed=sealed_job)
                 producer = doc.get("produced_by") or {}
                 model = {**(doc.get("model_identity") or {}), **(producer.get("model_identity") or {}),
                          **(cand.get("model_identity") or {})}

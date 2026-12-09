@@ -55,7 +55,7 @@ def bind_cohorts(conn, run_id, cap, bound, *, projections=None, contract=None):
             source_pin.update(job_id=original["job_id"], producer=producer, settlement_sha256=receipt["manifest_hash"])
             parent = next((i for i in admission["inputs"] if i["role"] == "parent_cohort"), {})
             chain = _trace_lineage_chain(conn, original["job_id"], f"{producer['id']}@{producer['version']}",
-                                         explicit_chain=doc.get("lineage_chain"))
+                                         output_ref=original["artifact_ref"], explicit_chain=doc.get("lineage_chain"))
         rows = [candidate_view(row, chain, parent, ref, i) if isinstance(row, dict) else row
                 for i, row in enumerate(doc["candidates"])]
         if rows == doc["candidates"]:

@@ -197,9 +197,6 @@ class ClosedEvaluations(unittest.TestCase):
                 self.assertEqual({(row["candidate"], row["eval_role"]) for row in table["rows"]},
                                  {("Parent", "candidate_eval"), ("Proven", "candidate_eval"), ("Unproven", "UNKNOWN")})
 
-    # Open at 810cfe5: the lineage chain of a row follows the producers of the inputs admitted under five port
-    # names (evidence_audit_closeout._trace_lineage_chain), so the chain changes with the name of the parent port.
-    @unittest.expectedFailure
     def test_formal_rows_are_the_same_under_any_port_names_and_input_order(self):
         first = with_numbered_references(next(iter(self.tables.values())))
         for table in self.tables.values():

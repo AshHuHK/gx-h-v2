@@ -9,7 +9,7 @@ from ..capabilities import shipped
 from ..domain import ids
 from ..errors import GxError, SchemaInvalid
 from ..persistence import store
-from . import intent, method_health
+from . import intent, method_health, upcasters
 
 
 def _refuse(reason, message, **facts):
@@ -945,6 +945,7 @@ def complete(conn, job_id):
            "outputs": [e for e in outputs if e["kind"] not in ("job_stdout", "job_stderr")],
            "logs": logs, "failure": out.get("failure"), "recovery_artifact": out.get("kept"),
            **{key: out[key] for key in ("sci_verification_receipt", "reading_assessments") if out.get(key)},
+           "lineage_reading": upcasters.LINEAGE_READING,
            "current_at_completion": intent.job_current(conn, job_id)}
     if "output_declarations" in store.loads(head, "admission_json"):
         doc["schema"] = "gx.execution-manifest.completion/2"

@@ -16,6 +16,9 @@ DEFAULT_UNITS[2] = {**DEFAULT_UNITS[1], "gx.evaluation_criteria/1": _UNITS_2, "g
 # Criteria frozen today are read with GATE_READING, and the admission records that version beside the gates.
 # Gates that no admission recorded keep the reading they have always been answered with.
 GATE_READING, UNRECORDED_GATE_READING = 2, 1
+# The lineage of an output: reading 2 follows the inputs its job sealed for it, and the completion records that
+# version. A completion that recorded none keeps reading 1, the inputs admitted under five port names.
+LINEAGE_READING, UNRECORDED_LINEAGE_READING = 2, 1
 
 
 def confidence_gates(criteria, reading):
@@ -93,6 +96,17 @@ def handed_in_role(observation):
     """
     return {"eval_role": str(observation.get("eval_role") or "candidate_eval"),
             "origin_kind": str(observation.get("origin_kind") or "de_novo")}
+
+
+def unrecorded_lineage_inputs(inputs_by_role):
+    """Lineage reading 1: the inputs a job admitted under five port names, whatever its outputs were made from."""
+    return [inputs_by_role[role] for role in ("parent_cohort", "sequence_cohort", "structure", "backbone", "input_structure")
+            if role in inputs_by_role]
+
+
+def unrecorded_lineage_parent(capability):
+    """Lineage reading 1: whether the producer of an input is followed. A target preparation is not."""
+    return not str(capability).startswith("macrocycle-target-prep")
 
 
 def unrecorded_forwarding(output, record):

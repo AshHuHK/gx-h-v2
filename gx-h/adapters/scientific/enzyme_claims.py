@@ -77,7 +77,7 @@ def bound_epistasis_contract(outputs, roles, read_input):
 
 
 def science_contract(capability):
-    if capability not in {f"glycosidase-activity-review@{v}" for v in (1, 2, 3, 4, 5, 6)}:
+    if capability not in {f"glycosidase-activity-review@{v}" for v in (1, 2, 3, 4, 5, 6, 7)}:
         return {}
     # The stability comparison supplies the variant panel used to pair samples.
     # The stage-aware workers additionally consume the bound context and assay.
@@ -119,8 +119,11 @@ def cohort_populations(doc):
         counts = {name: cohort[key] for name, key in (("absolute", "n_observed"), ("paired", "n_paired"),
                                                        ("log2_effect", "n_log2_effects")) if key in cohort}
         members = {}
-        if isinstance(variants := cohort.get("variants"), dict):
-            members["absolute"] = {key for key, val in variants.items() if val is not None}
+        if isinstance(cohort.get("valid_observed_ids"), list):
+            members["absolute"] = set(cohort["valid_observed_ids"])
+        elif isinstance(variants := cohort.get("variants"), dict):
+            excluded = set(cohort.get("invalid_observations") or ()) | set(cohort.get("below_loq_observations") or ())
+            members["absolute"] = {key for key, val in variants.items() if val is not None and key not in excluded}
         if isinstance(ratios := cohort.get("observed_log2_ratio_to_wt"), dict):
             members["paired"] = set(ratios)
             members["log2_effect"] = {key for key, val in ratios.items() if val is not None}

@@ -1,0 +1,36 @@
+{
+  "id": "org.gx.glycosidase-activity",
+  "version": "1.6.0",
+  "api_version": "1.0",
+  "kind": "bundle",
+  "entrypoint": "plugin:register",
+  "gx_compat": ">=3.0,<4.0",
+  "dependencies": [
+    {
+      "id": "org.gx.glycosidase-stability",
+      "version": "1.1.0"
+    },
+    {
+      "id": "org.gx.glycosidase-activity",
+      "version": "1.1.0"
+    }
+  ],
+  "labels": {
+    "gx_capability_collections": "enzyme_activity",
+    "gx_catalog_aliases": "enzyme activity review,glycosidase review,酶活性联评,酶突变体综合评审",
+    "gx_capability_tags": "enzyme_activity,kinetics,glycosidase,paired_mutations,stage_aware_review"
+  },
+  "extensions": [
+    {
+      "id": "glycosidase-activity-review",
+      "contract": "capability",
+      "version": "7.0"
+    },
+    {
+      "id": "glycosidase-activity-review-binding",
+      "contract": "goal_method",
+      "version": "7.0"
+    }
+  ],
+  "description": "Unified stage-aware enzyme review validating endpoint domains identically across cohorts and stage_cohorts while separating valid zero activity, below-LOQ, and invalid/unfitted observations."
+}

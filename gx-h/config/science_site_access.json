@@ -458,6 +458,9 @@
     ],
     "org.gx.glycosidase-activity@1.5.0": [
       "glycosidase-activity-review@6"
+    ],
+    "org.gx.glycosidase-activity@1.6.0": [
+      "glycosidase-activity-review@7"
     ]
   },
   "trehalase_design": {

@@ -352,7 +352,8 @@ def _inputs(conn, run_id):
     run = conn.execute("SELECT inputs_json FROM runs WHERE run_id=?", (run_id,)).fetchone()
     if not run:
         raise ScopeDenied("Unknown research Run")
-    return json.loads(run[0])["inputs"]
+    # Runs created through the core job API may have no research input envelope.
+    return json.loads(run[0]).get("inputs", {})
 
 
 def policy(conn, run_id):

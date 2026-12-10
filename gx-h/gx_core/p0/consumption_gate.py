@@ -101,6 +101,7 @@ VERSIONED_PORT_METADATA: dict[str, dict[str, Any]] = {
     "eval-macrocycle-interface-developability@2": {"default_purpose": PURPOSE_RAW_COVALENT, "governed_structural": True},
     "eval-macrocycle-interface-developability@3": {"default_purpose": PURPOSE_RAW_COVALENT, "governed_structural": True},
     "eval-macrocycle-interface-developability@4": {"default_purpose": PURPOSE_RAW_COVALENT, "governed_structural": True},
+    "eval-macrocycle-interface-developability@5": {"default_purpose": PURPOSE_RAW_COVALENT, "governed_structural": True},
     "eval-protein-binder-standard@1": {"default_purpose": PURPOSE_GENERAL, "governed_structural": True},
     "eval-protein-binder-standard@2": {"default_purpose": PURPOSE_GENERAL, "governed_structural": True},
     "eval-protein-binder-standard@3": {"default_purpose": PURPOSE_GENERAL, "governed_structural": True},

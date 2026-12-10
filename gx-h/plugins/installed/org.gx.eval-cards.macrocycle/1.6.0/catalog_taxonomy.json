@@ -1,0 +1,69 @@
+{
+  "schema": "gx.plugin_catalog_taxonomy/1",
+  "methods": {
+    "eval-macrocycle-interface-developability@5": {
+      "views": [
+        "evaluation"
+      ],
+      "resource_form": "evaluation",
+      "implementation_mode": "deterministic_algorithm",
+      "step_purposes": [
+        "eval_card",
+        "interface_physics",
+        "developability"
+      ],
+      "taxonomy_paths": [
+        {
+          "domain": "protein_engineering",
+          "domain_zh": "蛋白工程",
+          "activity": "structure_evaluation",
+          "activity_zh": "结构评测",
+          "task": "macrocycle_interface_and_developability",
+          "task_zh": "环肽界面物理与可开发性评测卡"
+        }
+      ],
+      "object_tags": [
+        "cyclic_peptide",
+        "macrocycle",
+        "pyrosetta",
+        "developability",
+        "eval_card",
+        "评测卡"
+      ],
+      "produces": {
+        "entity_type": "developability_verdict"
+      },
+      "acts_on": {
+        "evaluated_entity": "cyclic_peptide_complex",
+        "fixed_receptor": true,
+        "provides_non_folding_dimensions": [
+          "pyrosetta_cyclic_ddg",
+          "dsasa",
+          "sc",
+          "binder_sap",
+          "buns",
+          "packstat"
+        ]
+      },
+      "eval_card": {
+        "id": "eval-macrocycle-interface-developability@5",
+        "stage": "stage3",
+        "cyclic_aware_pyrosetta": true,
+        "independent_dimension": "interface_physics_and_spps_developability",
+        "cannot_override_pose_rmsd_failure": true,
+        "thresholds": {
+          "ddg_reu": "<=-15.0",
+          "dsasa_a2": ">=450.0",
+          "sc": ">=0.60",
+          "binder_sap": "<=30.0",
+          "buns": "<=3"
+        },
+        "advisory_rule": "EC4 supplies independent PyRosetta cyclic-aware interface physics and developability orthogonal to folding models; passing EC4 NEVER overrides an unmet Stage-1 or cross-model pose RMSD gate."
+      },
+      "selection_weight": 93,
+      "selection_tier": "primary_eval_card",
+      "independent_dimension": "interface_physics_and_spps_developability",
+      "cannot_override_pose_rmsd_failure": true
+    }
+  }
+}

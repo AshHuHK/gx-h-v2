@@ -38,7 +38,7 @@ EXPECTED_EVAL_CARDS = {
     "eval-macrocycle-profile-freeze@2",
     "eval-macrocycle-af2-cyclic-refold@1",
     "eval-macrocycle-orthogonal-consensus@4",
-    "eval-macrocycle-interface-developability@4",
+    "eval-macrocycle-interface-developability@5",
     "eval-protein-binder-standard@4",
 }
 

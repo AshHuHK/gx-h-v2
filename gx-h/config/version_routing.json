@@ -136,16 +136,17 @@
       "default_when_flag_off": "eval-macrocycle-orthogonal-consensus@4"
     },
     "eval-macrocycle-interface-developability": {
-      "candidate_newer_version": "eval-macrocycle-interface-developability@4",
-      "verified_default_version": "eval-macrocycle-interface-developability@4",
+      "candidate_newer_version": "eval-macrocycle-interface-developability@5",
+      "verified_default_version": "eval-macrocycle-interface-developability@5",
       "compatibility_confirmed": true,
-      "verification_summary": "The installed PyRosetta reader preserves the declared binder chain coordinates and the unchanged scientific scoring rules.",
+      "verification_summary": "Applies cyclic topology before fixed-backbone sidechain FastRelax (0.0 A backbone drift), symmetric InterfaceAnalyzerMover packing (pack_input + pack_separated) under pure ref2015, and DAlphaBall BuriedUnsatHbonds; passes 9HGD co-crystal positive control and rejects backbone-clash/displaced negatives.",
       "historical_bindings_preserved": true,
       "verified_fallback_versions": [
+        "eval-macrocycle-interface-developability@4",
         "eval-macrocycle-interface-developability@3",
         "eval-macrocycle-interface-developability@2"
       ],
-      "default_when_flag_off": "eval-macrocycle-interface-developability@4"
+      "default_when_flag_off": "eval-macrocycle-interface-developability@5"
     },
     "eval-protein-binder-standard": {
       "default_when_flag_off": true,

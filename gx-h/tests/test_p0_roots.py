@@ -178,6 +178,49 @@ class DurableRoots(unittest.TestCase):
         self.assertEqual(counts(), before)
         self.assertIsNone(self.conn.execute("SELECT 1 FROM p0_root_calls WHERE thread_id='child'").fetchone())
 
+    def test_default_json_page_preserves_original_offsets_and_index_references(self):
+        from gx_core import contracts
+        from gx_core.domain import ids
+
+        self.child_research()
+        assets = ArtifactService(self.conn)
+        budget = contracts.response_limits()["max_response_bytes"]
+        document = {"records": ['read "甲"\n'] * 4500, "source": self.source}
+        original = ids.canonical_json(document)
+        ref = assets.put(run_id=self.run, kind="source", media_type="application/example+json",
+                         content=original, origin="HOST_PUT", put_by="fixture").artifact_ref
+        self.roots._allow_refs(self.parent["root_key"], ref)
+        page = self.roots._read_task_artifact(self.parent, {"ref": ref})
+        parts = []
+        start = 0
+        while True:
+            self.assertLessEqual(len(ids.canonical_json(page).encode()), budget)
+            self.assertEqual(page["metadata"]["offset"], start)
+            parts.append(page["content"])
+            if not page["truncated"]:
+                break
+            start += len(page["content"].encode())
+            self.assertEqual(page["metadata"]["next_offset"], start)
+            page = self.roots._read_artifact(self.parent, {"ref": ref, "offset": start})
+        self.assertEqual("".join(parts), original)
+        self.assertTrue(self.roots._read_artifact(self.parent, {"ref": self.source})["content"])
+        self.assertEqual(self.roots._read_artifact(self.parent, {"ref": self.index}), {"source": self.source})
+
+        data_ref = assets.put(run_id=self.run, kind="analysis_program", media_type="application/json",
+                              content=original, origin="HOST_PUT", put_by="fixture").artifact_ref
+        self.roots._allow_refs(self.parent["root_key"], data_ref)
+        with patch.object(ArtifactService, "read_json", side_effect=AssertionError("large data decoded")):
+            self.assertTrue(self.roots._read_task_artifact(self.parent, {"ref": data_ref})["truncated"])
+
+        # A compact physical number can grow during canonical serialization.
+        numeric = "[" + ",".join(["1e2"] * (budget // 5)) + "]"
+        ref = assets.put(run_id=self.run, kind="source", media_type="application/json",
+                         content=numeric, origin="HOST_PUT", put_by="fixture").artifact_ref
+        self.roots._allow_refs(self.parent["root_key"], ref)
+        self.assertLess(len(numeric.encode()), budget)
+        self.assertGreater(len(ids.canonical_json(json.loads(numeric)).encode()), budget)
+        self.assertEqual(self.roots._read_artifact(self.parent, {"ref": ref})["content"], numeric)
+
     def test_cold_child_requires_parent_activity_metadata_and_current_turn(self):
         self.child_research()
         self.roots = Roots(self.conn, run_id=self.run, cwd=self.tmp.name)

@@ -157,7 +157,10 @@ def confirm_read(conn, run, key, fact, body, arguments):
     from . import seat_routing, v6_goal
     meta = conn.execute("SELECT sha256,bytes,kind,media_type,rel_path FROM artifacts WHERE artifact_ref=?", (ref,)).fetchone()
     endpoint = "endpoint_offset" in arguments
-    is_json = not endpoint and "offset" not in arguments and v6_goal._is_json_artifact(meta)
+    # A verified byte page identifies its original by content digest. This also
+    # distinguishes a saved full JSON result delivered before default pagination.
+    byte_page = isinstance(body, dict) and body.get("sha256") == meta["sha256"] and "metadata" in body
+    is_json = not endpoint and "offset" not in arguments and not byte_page and v6_goal._is_json_artifact(meta)
     if endpoint:
         view = "endpoint"
         bounds = dict(endpoint_offset=arguments["endpoint_offset"], endpoint_total=body.get("endpoint_total"),

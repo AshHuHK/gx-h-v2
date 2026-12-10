@@ -1272,10 +1272,15 @@ class ArtifactService:
                 if fmt is not None:
                     page["metadata"]["table_view"] = table_view(raw, fmt, verified_sha=row["sha256"] if verify else None,
                                                                  cache=self.table_cache() if verify else None).description()
-            if max_encoded_bytes is None or window <= 256:
+            if max_encoded_bytes is None:
                 return page
             encoded = json.dumps(page, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
             if len(encoded) <= max_encoded_bytes:
+                return page
+            if window <= 256:
+                # Provenance can itself exceed the page budget. The original remains addressable.
+                page["metadata"] = {k: page["metadata"][k] for k in
+                                    ("artifact_ref", "bytes", "offset", "returned_bytes", "next_offset", "verified")}
                 return page
             window = max(256, int(window * 0.6))
 
@@ -1325,7 +1330,7 @@ class ArtifactService:
     def _is_textual(media_type: str | None, rel_path: str) -> bool:
         if media_type:
             media_type = parsed_content_type(media_type).get_content_type()
-            if media_type in _TEXT_MEDIA_TYPES:
+            if media_type in _TEXT_MEDIA_TYPES or media_type.endswith("+json"):
                 return True
             if any(media_type.startswith(prefix) for prefix in _TEXT_MEDIA_PREFIXES):
                 return True

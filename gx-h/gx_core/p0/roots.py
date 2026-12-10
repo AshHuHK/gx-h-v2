@@ -11,7 +11,7 @@ import time
 import uuid
 from pathlib import Path
 
-from .. import metrics
+from .. import contracts, metrics
 from ..artifacts.service import ArtifactService
 from ..domain import clock, ids, machines
 from ..errors import GxError, HoldActive, IllegalTransition, OutcomeUnknown, ScopeDenied, SchemaInvalid
@@ -41,7 +41,7 @@ WORKER_TOOLS = (
      "description":"Read this task's current requirements and relevant supplemental sources.",
      "inputSchema":{"type":"object","properties":{},"additionalProperties":False}},
     {"type": "function", "name": "gx_read_artifact",
-     "description": "Read a cited GX artifact. JSON returns its value. Text pages include content and "
+     "description": "Read a cited GX artifact. Small JSON returns its value. Larger JSON and text pages include content and "
                     "metadata.next_offset. Pass that byte offset to read the next page.",
      "inputSchema": {"type": "object", "properties": {"ref": {"type": "string"},
                      "offset": {"type": "integer", "minimum": 0}}, "required": ["ref"],
@@ -3006,7 +3006,7 @@ class Roots:
         call_id=None,
         pool_id=None,
     ):
-        answer = self._read_artifact(
+        return self._read_artifact(
             binding,
             args,
             actor_kind=actor_kind,
@@ -3015,11 +3015,8 @@ class Roots:
             turn_id=turn_id,
             call_id=call_id,
             pool_id=pool_id,
+            cite_inputs=True,
         )
-        # An analytical output may contain arbitrary identifier-shaped measurements.
-        if not compute.is_analysis_data(self.conn, args["ref"]):
-            self._allow_refs(binding["root_key"], answer)
-        return answer
 
     def _artifact_access(self, binding, ref, *, metadata=False):
         columns = "media_type,rel_path,kind,bytes,sha256" if metadata else "media_type,rel_path,kind"
@@ -3041,14 +3038,18 @@ class Roots:
         """Return the verified native response and whether it is a parsed JSON value."""
         from .v6_goal import _is_json_artifact
         assets = ArtifactService(self.conn)
-        if offset is None and _is_json_artifact(allowed):
-            return assets.read_json(ref), True
+        budget = contracts.response_limits()["max_response_bytes"]
+        json_artifact = _is_json_artifact(allowed)
+        if offset is None and json_artifact and allowed["bytes"] <= budget:
+            value = assets.read_json(ref)
+            if len(ids.canonical_json(value).encode("utf-8")) <= budget:
+                return value, True
         from . import v62_reports
-        if offset is not None and (allowed["kind"] in v62_reports.CORRECTION_ARTIFACTS or
+        if (offset is not None or json_artifact) and (allowed["kind"] in v62_reports.CORRECTION_ARTIFACTS or
                                    self.terminal_products and allowed["kind"] == self.worker.schema_page_kind):
             # Codex truncates large dynamic tool outputs a second time after GX returns them.
             return assets.get(ref, offset=offset, max_bytes=4096, max_encoded_bytes=4096), False
-        return assets.get(ref, offset=offset), False
+        return assets.get(ref, offset=offset, max_encoded_bytes=budget if json_artifact else None), False
 
     def _can_read_artifact_body(self, binding, ref, module_turn=None):
         """Check whether the suggested default call can deliver content, without signing a read."""
@@ -3079,8 +3080,10 @@ class Roots:
         turn_id=None,
         call_id=None,
         pool_id=None,
+        cite_inputs=False,
     ):
         ref, offset = args.get("ref"), args.get("offset")
+        paged_index = False
         if "endpoint_offset" in args:
             if set(args) != {"ref", "endpoint_offset"} or not isinstance(ref, str) or not v621_policy.live_science(self.conn, self.run_id):
                 raise SchemaInvalid("An endpoint page requires a scoped ref and endpoint_offset")
@@ -3092,7 +3095,13 @@ class Roots:
             raise SchemaInvalid("gx_read_artifact requires a reference and accepts a nonnegative byte offset")
         else:
             allowed = self._artifact_access(binding, ref, metadata=True)
-            result, _ = self._artifact_body(allowed, ref, offset)
+            result, inline_json = self._artifact_body(allowed, ref, offset)
+            from .v6_goal import _is_json_artifact
+            paged_index = offset is None and not inline_json and _is_json_artifact(allowed)
+        if cite_inputs and not compute.is_analysis_data(self.conn, ref):
+            # An input index grants the same structural references whichever view was delivered.
+            cited = ArtifactService(self.conn).read_json(ref) if paged_index else result
+            self._allow_refs(binding["root_key"], cited)
         return result
 
     def _submit(self, binding, product, envelope):

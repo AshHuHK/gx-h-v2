@@ -102,6 +102,22 @@ class EvidenceDelivery(unittest.TestCase):
                 delivered = [r for r in view["references"] if r["delivery_kind"] == "RAW_SPAN"]
                 self.assertEqual([r["quote"] for r in delivered], [paragraphs[1]])
 
+    def test_default_large_json_confirms_only_the_delivered_span(self):
+        from gx_core.p0 import evidence_delivery
+
+        directory = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        source = directory / "rows.json"
+        source.write_text(json.dumps({"rows": list(range(12000))}))
+        study = _open_wave25_study(self, input_files=[{"role": "source", "path": str(source)}])
+        ref, = study.materials
+        page = study.call(study.lead, "gx_read_artifact", {"ref": ref}, "first-json-page")
+        self.assertTrue(page["truncated"])
+        row = study.conn.execute("SELECT payload_json FROM events WHERE kind=? AND subject_id=? "
+                                 "ORDER BY event_id DESC LIMIT 1", (evidence_delivery.EVENT, ref)).fetchone()
+        fact = json.loads(row[0])
+        self.assertEqual(fact["delivery_kind"], "RAW_SPAN")
+        self.assertEqual(fact["range_spec"]["end"], page["metadata"]["next_offset"])
+
     def test_withdrawal_is_visible_at_both_actual_read_callbacks(self):
         study, child, paragraphs, _ = self.open_study()
         ref, = study.materials

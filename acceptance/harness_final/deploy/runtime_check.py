@@ -16,6 +16,9 @@ ARCHIVE_MAP={
 BOLTZ_INIT_PATCH="patches/boltz-v2.2.1-fast-trunc-normal-init.patch"
 
 
+BOLTZ_INIT_SHA256 = "195e7841bd0687dba471e88fba7d52f48cb17248b9b1ba85ee807d831a254c0c"
+
+
 def check_boltz_init_patch(root):
     """Verify any installed Boltz-2 repo carries the fast torch.nn.init.trunc_normal_ patch."""
     patch_file=root/BOLTZ_INIT_PATCH
@@ -48,17 +51,12 @@ def check_boltz_init_patch(root):
         return {"patch":BOLTZ_INIT_PATCH,"patch_sha256":digest(patch_file),"targets":[],"status":"missing"}
     targets=[]
     for target in seen:
-        text=target.read_text(encoding="utf-8",errors="replace")
-        has_fast="torch.nn.init.trunc_normal_" in text and "generator=_private_generator(" in text
-        has_slow="truncnorm.rvs(" in text
-        if has_slow or not has_fast:
-            raise ValueError(
-                f"Boltz initialize.py at {target} does not match the fast private-generator trunc_normal_init_ "
-                f"patch (unpatched scipy truncnorm.rvs can stall Boltz-2 loading for ~40 min). Apply {patch_file}: "
-                f"git -C {target.parents[4]} apply {patch_file}"
-            )
-        targets.append({"path":str(target),"sha256":digest(target),"status":"applied"})
-    return {"patch":BOLTZ_INIT_PATCH,"patch_sha256":digest(patch_file),"targets":targets,"status":"applied"}
+        observed = digest(target)
+        status = "applied" if observed == BOLTZ_INIT_SHA256 else "modified"
+        targets.append({"path": str(target), "sha256": observed, "status": status})
+    return {"patch": BOLTZ_INIT_PATCH, "patch_sha256": digest(patch_file), "targets": targets,
+            "expected_target_sha256": BOLTZ_INIT_SHA256,
+            "status": "applied" if all(t["status"] == "applied" for t in targets) else "modified"}
 
 
 def digest(path):
@@ -117,7 +115,8 @@ def main():
         "native_role_pins_verified":roles,"registered_plugins":registered,"installed_package_digests_verified":len(installed),
         "archives":archives,"upstream_patches":{"boltz_trunc_normal_init":boltz_patch}}
     print(json.dumps(out,indent=2))
+    return int(boltz_patch["status"] == "modified")
 
 
 if __name__=="__main__":
-    main()
+    sys.exit(main())

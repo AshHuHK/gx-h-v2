@@ -44,7 +44,7 @@ class BoltzInitPatchTests(unittest.TestCase):
             self.assertEqual(missing["status"], "missing")
             self.assertEqual(missing["targets"], [])
 
-            # 2. Unpatched upstream Boltz initialize.py is caught immediately with remediation guidance.
+            # 2. Verify the published bytes independently of comments or implementation names.
             init_file = base / "repos/boltz/src/boltz/model/layers/initialize.py"
             init_file.parent.mkdir(parents=True)
             if STATION_BOLTZ.is_dir():
@@ -59,8 +59,9 @@ class BoltzInitPatchTests(unittest.TestCase):
                     "    samples = truncnorm.rvs(a=-2, b=2, loc=0, scale=1, size=1)\n",
                     encoding="utf-8",
                 )
-            with self.assertRaisesRegex(ValueError, "truncnorm.rvs"):
-                runtime_check.check_boltz_init_patch(fake_site)
+            modified = runtime_check.check_boltz_init_patch(fake_site)
+            self.assertEqual(modified["status"], "modified")
+            self.assertEqual(modified["targets"][0]["sha256"], runtime_check.digest(init_file))
 
             # 3. Applying the saved patch to the clean upstream file makes the deploy check pass!
             if STATION_BOLTZ.is_dir():

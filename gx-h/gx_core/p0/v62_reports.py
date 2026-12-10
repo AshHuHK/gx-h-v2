@@ -1710,7 +1710,7 @@ def undelivered_corrections(conn, run_id, scope, goal_version, items):
 def _correction_page(conn, root, turn, receipt, task, args, kind, page):
     """Only native-acknowledged byte intervals of one authorized immutable version can combine."""
     meta, text = page.get("metadata", {}), page.get("content")
-    ref, start, sha = args["ref"], args["offset"], page.get("sha256")
+    ref, start, sha = args["ref"], args.get("offset", 0), page.get("sha256")
     if (not isinstance(meta, dict) or meta.get("verified") is not True or not isinstance(text, str)
             or (meta.get("artifact_ref"), meta.get("run_id"), meta.get("offset")) != (ref, root["run_id"], start)
             or type(start) is not int or start < 0 or not text):
@@ -1771,15 +1771,16 @@ def _correction_page(conn, root, turn, receipt, task, args, kind, page):
     return None
 
 
-def record_correction_read(conn, root, turn, call_id, args, owned_kind, body, *, stage):
+def record_correction_read(conn, root, turn, call_id, args, owned, body, *, stage):
     """Called only for bytes confirmed in an official read result or an acknowledged recovery input."""
+    owned_kind = owned["kind"]
     if "endpoint_offset" in args or owned_kind not in CORRECTION_ARTIFACTS:
         return
     task = conn.execute("SELECT scope,goal_version FROM v6_decision_tasks WHERE run_id=? AND task_id=?",
                         (root["run_id"],root["task_id"])).fetchone()
     if not task:
         return
-    if "offset" in args:
+    if ArtifactService.is_byte_page(body, args["ref"], owned["sha256"]):
         from . import v6_native
         if "brief" not in root.keys() or not v6_native.acknowledged_brief(conn, root, turn):
             return

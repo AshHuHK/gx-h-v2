@@ -234,6 +234,12 @@ class ArtifactService:
             self.root = (self.base / "artifacts").resolve()
         self.root.mkdir(parents=True, exist_ok=True)
 
+    @staticmethod
+    def is_byte_page(body, ref, sha256):
+        """Recognize the delivered page of this exact original, including saved native results."""
+        return (isinstance(body, dict) and body.get("sha256") == sha256
+                and isinstance(meta := body.get("metadata"), dict) and meta.get("artifact_ref") == ref)
+
     def table_cache(self):
         # Arbitrary connections include URI mode=ro/immutable archives. Only a live
         # GX writer can populate the cache; a query-only connection may reuse it.
@@ -1280,7 +1286,7 @@ class ArtifactService:
             if window <= 256:
                 # Provenance can itself exceed the page budget. The original remains addressable.
                 page["metadata"] = {k: page["metadata"][k] for k in
-                                    ("artifact_ref", "bytes", "offset", "returned_bytes", "next_offset", "verified")}
+                                    ("artifact_ref", "run_id", "bytes", "offset", "returned_bytes", "next_offset", "verified")}
                 return page
             window = max(256, int(window * 0.6))
 

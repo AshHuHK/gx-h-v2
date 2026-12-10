@@ -85,7 +85,8 @@ def _pending_analytical_reads(conn, run_id, thread_id):
         WHERE n.thread_id=? AND a.run_id=? AND json_extract(n.request_json,'$.tool')='gx_read_artifact'
         AND length(CAST(c.result_json AS BLOB))<=? AND (a.kind='counterevidence_flag'
           OR (a.kind IN ('research_brief','module_report_bundle')
-              AND json_type(n.request_json,'$.arguments.offset')='integer' AND json_type(c.result_json,'$.content')='text')
+              AND json_extract(c.result_json,'$.sha256')=a.sha256
+              AND json_extract(c.result_json,'$.metadata.artifact_ref')=a.artifact_ref AND json_type(c.result_json,'$.content')='text')
           OR (a.kind='research_brief' AND (json_array_length(c.result_json,'$.substantive_counterevidence')>0
                OR EXISTS (SELECT 1 FROM json_each(c.result_json,'$.module_reports')
                           WHERE json_array_length(value,'$.counterevidence')>0)))
@@ -160,14 +161,14 @@ def read_completed(conn, root, turn, item, *, thread_id=None, pool_id=None):
     # An original JSON document can contain arbitrary researcher-defined keys. Only GX-owned
     # document structures or a GX endpoint page can confer a measurement receipt.
     ref = args.get("ref")
-    owned = conn.execute("SELECT kind FROM artifacts WHERE run_id=? AND artifact_ref=?", (root["run_id"], ref)).fetchone()
+    owned = conn.execute("SELECT kind,sha256 FROM artifacts WHERE run_id=? AND artifact_ref=?", (root["run_id"], ref)).fetchone()
     if not owned:
         return
     body = json.loads(call["result_json"])
     if not isinstance(body, dict):
         return
     from . import v62_reports
-    v62_reports.record_correction_read(conn, root, turn, item["id"], args, owned["kind"], body, stage="TOOL_OUTPUT_CONFIRMED")
+    v62_reports.record_correction_read(conn, root, turn, item["id"], args, owned, body, stage="TOOL_OUTPUT_CONFIRMED")
     if not v621_policy.live_science(conn, root["run_id"]):
         return
     if "endpoint_offset" in args and body.get("schema") == endpoints.PAGE and body.get("source_ref") == ref:
@@ -198,7 +199,7 @@ def recovered_reads(conn, root, delivery, original_turn, call_ids, text):
     if [r["call_id"] for r in entries] != list(call_ids):
         return
     for entry in entries:
-        row = conn.execute("""SELECT c.result_json,n.request_json,a.kind FROM p0_root_calls c
+        row = conn.execute("""SELECT c.result_json,n.request_json,a.kind,a.sha256 FROM p0_root_calls c
             JOIN p0_v6_native_calls n USING(thread_id,turn_id,call_id)
             JOIN artifacts a ON a.artifact_ref=json_extract(n.request_json,'$.arguments.ref')
             WHERE c.thread_id=? AND c.turn_id=? AND c.call_id=? AND a.run_id=?
@@ -209,7 +210,7 @@ def recovered_reads(conn, root, delivery, original_turn, call_ids, text):
         body = json.loads(row["result_json"])
         if isinstance(body, dict) and entry["result"] == body:
             v62_reports.record_correction_read(conn,root,delivery["turn_id"],entry["call_id"],
-                                              json.loads(row["request_json"])["arguments"],row["kind"],body, stage="RECOVERY_INPUT_ACKNOWLEDGED")
+                                              json.loads(row["request_json"])["arguments"],row,body, stage="RECOVERY_INPUT_ACKNOWLEDGED")
 
 
 def received(conn, *, run_id, task_id, lease_id, thread_id, turn_id, aliases=None, by_source=False):

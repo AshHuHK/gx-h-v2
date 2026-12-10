@@ -791,6 +791,10 @@ class RepairV2HandoffAndAdmissionTests(unittest.TestCase):
                         extra_findings_text=large_text,
                     )
                     self.assertGreater(rep_bytes, 65536)
+                    small_sha, small_bytes = _seed_module_report(
+                        tx, assets, rid, mid="mod_small", branch_id="br_small", report_ref="gxa_rep_small",
+                        parent_tid=lead_tid, parent_ctx=lead_ctx, budget_ref="gxb_r2_1", source_refs=[],
+                    )
                     tx.execute(
                         "INSERT INTO p0_roots("
                         "root_key,run_id,task_id,cwd,role,model,effort,brief,state,thread_id,provider,pool_id,seat_category"
@@ -798,7 +802,7 @@ class RepairV2HandoffAndAdmissionTests(unittest.TestCase):
                         (rid, lead_tid),
                     )
                     tx.execute(
-                        "INSERT INTO p0_root_artifact_reads(root_key,artifact_ref) VALUES('rk_pg','gxa_rep_big')"
+                        "INSERT INTO p0_root_artifact_reads(root_key,artifact_ref) VALUES('rk_pg','gxa_rep_big'),('rk_pg','gxa_rep_small')"
                     )
 
                 nr = p0_roots.Roots.__new__(p0_roots.Roots)
@@ -811,54 +815,32 @@ class RepairV2HandoffAndAdmissionTests(unittest.TestCase):
                 nr._pool_for_row = lambda row: row.get("pool_id")
                 binding = dict(conn.execute("SELECT * FROM p0_roots WHERE thread_id='thr_lead_pg'").fetchone())
 
-                with store.transaction(conn):
-                    # 1) Partial page read at offset=0 (truncated because artifact > max_response_bytes)
-                    page0 = nr._read_artifact(
-                        binding,
-                        {"ref": "gxa_rep_big", "offset": 0},
-                        thread_id="thr_lead_pg",
-                        turn_id="turn_pg_1",
-                        call_id="call_pg_0",
-                        pool_id="kimi",
-                    )
-                    self.assertTrue(page0["truncated"])
+                from gx_core.p0 import evidence_delivery, v623_exposure
 
-                    # 2) Partial page read at nonzero offset
-                    nr._read_artifact(
-                        binding,
-                        {"ref": "gxa_rep_big", "offset": 1024},
-                        thread_id="thr_lead_pg",
-                        turn_id="turn_pg_1",
-                        call_id="call_pg_1",
-                        pool_id="kimi",
-                    )
+                def delivered(call_id, args):
+                    body = nr._read_artifact(binding, args)
+                    request = dict(tool="gx_read_artifact", arguments=args, threadId=binding["thread_id"],
+                                   turnId="turn_pg_1", callId=call_id)
+                    with store.transaction(conn):
+                        evidence_delivery.read_produced(conn, binding, request, body, "kimi")
+                    item = dict(type="dynamicToolCall", tool=request["tool"], id=call_id, arguments=args,
+                                status="completed", success=True,
+                                contentItems=[dict(type="inputText", text=ids.canonical_json(body))])
+                    v623_exposure.read_completed(conn, binding, request["turnId"], item, pool_id="kimi")
+                    return body
 
-                    # 3) Endpoint page read (partial read via endpoint_offset=0)
-                    ep_page = nr._read_artifact(
-                        binding,
-                        {"ref": "gxa_rep_big", "endpoint_offset": 0},
-                        thread_id="thr_lead_pg",
-                        turn_id="turn_pg_1",
-                        call_id="call_pg_ep",
-                        pool_id="kimi",
-                    )
-                    self.assertEqual(ep_page["endpoint_offset"], 0)
+                first = delivered("call_pg_0", {"ref": "gxa_rep_big", "offset": 0})
+                self.assertTrue(first["truncated"])
+                delivered("call_pg_1", {"ref": "gxa_rep_big", "offset": 1024})
+                self.assertEqual(delivered("call_pg_ep", {"ref": "gxa_rep_big", "endpoint_offset": 0})["endpoint_offset"], 0)
+                self.assertEqual(delivered("call_pg_default", {"ref": "gxa_rep_big"}), first)
+                self.assertEqual(delivered("call_pg_full", {"ref": "gxa_rep_small"})["module_instance_id"], "mod_small")
 
-                    # 4) Full JSON read (offset=None)
-                    full_doc = nr._read_artifact(
-                        binding,
-                        {"ref": "gxa_rep_big"},
-                        thread_id="thr_lead_pg",
-                        turn_id="turn_pg_1",
-                        call_id="call_pg_full",
-                        pool_id="kimi",
-                    )
-                    self.assertEqual(full_doc["module_instance_id"], "mod_big")
-
-                reads = seat_routing.report_handoffs(conn, rid)[0]["facts"]["explicit_body_read"]
-                self.assertEqual(len(reads), 4)
-                by_call = {r["call_id"]: r for r in reads}
-
+                by_call = {r["call_id"]: r for h in seat_routing.report_handoffs(conn, rid)
+                           for r in h["facts"]["explicit_body_read"]}
+                self.assertEqual(len(by_call), 5)
+                self.assertEqual(by_call["call_pg_default"]["read_scope"], "partial")
+                self.assertEqual(by_call["call_pg_default"]["page_range"], by_call["call_pg_0"]["page_range"])
                 self.assertEqual(by_call["call_pg_0"]["read_scope"], "partial")
                 self.assertEqual(by_call["call_pg_0"]["page_range"]["offset"], 0)
                 self.assertFalse(by_call["call_pg_0"]["page_range"]["eof"])
@@ -873,7 +855,8 @@ class RepairV2HandoffAndAdmissionTests(unittest.TestCase):
 
                 self.assertEqual(by_call["call_pg_full"]["read_scope"], "full")
                 self.assertEqual(by_call["call_pg_full"]["page_range"]["offset"], 0)
-                self.assertEqual(by_call["call_pg_full"]["page_range"]["bytes"], rep_bytes)
+                self.assertEqual(by_call["call_pg_full"]["page_range"]["bytes"], small_bytes)
+                self.assertEqual(by_call["call_pg_full"]["artifact_sha256"], small_sha)
                 self.assertTrue(by_call["call_pg_full"]["page_range"]["eof"])
             finally:
                 conn.close()

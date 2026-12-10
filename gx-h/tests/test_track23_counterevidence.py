@@ -55,6 +55,7 @@ class DecidingInputTests(unittest.TestCase):
 
     def test_acknowledged_overlapping_pages_cover_only_the_same_deciding_source(self):
         from unittest.mock import patch
+        from gx_core import contracts
         from gx_core.artifacts import ArtifactService
         from gx_core.p0 import v623_exposure
         s, a = self.study, self.lead
@@ -65,7 +66,7 @@ class DecidingInputTests(unittest.TestCase):
         def small(assets, ref, **kwargs):
             return real_get(assets, ref, **{**kwargs, "max_bytes": 470})
         def read(ref, offset, label):
-            args = {"ref": ref, "offset": offset}
+            args = {"ref": ref} if offset is None else {"ref": ref, "offset": offset}
             page = s.call(a, "gx_read_artifact", args, label)
             saved = s.conn.execute("SELECT result_json FROM p0_root_calls WHERE thread_id=? AND call_id=?",
                                    (a.thread,label)).fetchone()[0]
@@ -73,10 +74,10 @@ class DecidingInputTests(unittest.TestCase):
                               success=True, arguments=args, contentItems=[dict(type="inputText", text=saved)])
         def received(flag):
             return not v62_reports.undelivered_corrections(s.conn,s.run_id,"run",1,[dict(flag,version=flag["event_id"])])
-        with patch.object(ArtifactService, "get", small):
+        with patch.object(ArtifactService, "get", small), patch.object(contracts, "response_limits", return_value={**contracts.response_limits(), "max_response_bytes": 2048}):
             pages, offset = [], 0
             while offset is not None:
-                page, item = read(first["flag_ref"],offset,f"page-{offset}")
+                page, item = read(first["flag_ref"],offset if pages else None,f"page-{offset}")
                 pages.append(item)
                 offset = page["metadata"]["next_offset"]
             missing = len(pages)//2

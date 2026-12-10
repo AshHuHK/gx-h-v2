@@ -100,7 +100,7 @@ class RoundVisibility(unittest.TestCase):
         index = full["module_report_index"]
         self.assertEqual(released, {r["report_ref"] for r in index})
         self.assertEqual({"COMPLETE"}, {r["status"] for r in index})
-        archived = s.call(lead, "gx_read_artifact", {"ref": full["full_brief_ref"]}, "read-full-brief")
+        archived = s.read_json_artifact(lead, full["full_brief_ref"], "read-full-brief")
         self.assertEqual(index, archived["module_report_index"])
         [contrary] = [r for r in index if r.get("counterevidence")]
         self.assertEqual(adverse_ref, contrary["report_ref"])

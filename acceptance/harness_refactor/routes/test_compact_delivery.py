@@ -107,7 +107,7 @@ def study(folder, release):
         research_joins.tick(s.conn,s.run_id)
         lead = s.next_actor("run")
         wire = actual_packet(s,lead)["packet"]
-        frozen = s.call(lead,"gx_read_artifact",{"ref":wire["full_brief_ref"]},"read-full")
+        frozen = s.read_json_artifact(lead, wire["full_brief_ref"], "read-full")
         page = s.call(lead,"gx_task_context",{"research_topic":topic},"topic-originals")
         live_message = next(x for x in page["research_topic_findings"] if x["hint_id"] == combined["hint_id"])
         native_names = lambda brief: {tool["name"] for tool in v6_native.tool_specs(

@@ -159,7 +159,7 @@ def confirm_read(conn, run, key, fact, body, arguments):
     endpoint = "endpoint_offset" in arguments
     # A verified byte page identifies its original by content digest. This also
     # distinguishes a saved full JSON result delivered before default pagination.
-    byte_page = isinstance(body, dict) and body.get("sha256") == meta["sha256"] and "metadata" in body
+    byte_page = ArtifactService.is_byte_page(body, ref, meta["sha256"])
     is_json = not endpoint and "offset" not in arguments and not byte_page and v6_goal._is_json_artifact(meta)
     if endpoint:
         view = "endpoint"

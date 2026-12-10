@@ -188,6 +188,16 @@ class Scenario:
               JOIN v6_decision_tasks d USING(context_ref) WHERE d.task_id=?""", (actor.task_id,)).fetchone()
         return json.loads(text)
 
+    def read_json_artifact(self, actor, ref, key):
+        """Read a complete JSON document over the same native byte-page API as the Lead."""
+        parts = []
+        offset = 0
+        while offset is not None:
+            page = self.call(actor, "gx_read_artifact", {"ref": ref, "offset": offset}, f"{key}-{offset}")
+            parts.append(page["content"])
+            offset = page["metadata"]["next_offset"]
+        return json.loads("".join(parts))
+
     def call(self, actor, tool, args, key):
         payload = {"threadId": actor.thread, "turnId": actor.turn, "tool": tool, "arguments": args, "callId": key}
         if self.roots.terminal_products and tool in self.roots.mode.decision_tools:

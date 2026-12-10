@@ -20,10 +20,12 @@ def _material(row):
     return {k: record[k] for k in ("artifact_ref", "sha256", "name", "role")}
 
 
-def for_lead(conn, run_id, goal_version, cursor):
+def for_lead(conn, run_id, goal_version, cursor, *, objective_only=False):
     rows = conn.execute("""SELECT event_id,payload_json FROM events WHERE run_id=? AND kind=?
-        AND event_id<=? AND json_extract(payload_json,'$.goal_version')=? ORDER BY event_id""",
-        (run_id, ASSIGNED, cursor, goal_version))
+        AND (? IS NULL OR event_id<=?) AND json_extract(payload_json,'$.goal_version')=?
+        AND (NOT ? OR (json_extract(payload_json,'$.source_kind')='pi_specification'
+                       AND json_extract(payload_json,'$.item_id')='objective')) ORDER BY event_id""",
+        (run_id, ASSIGNED, cursor, cursor, goal_version, objective_only))
     return [{**_material(row), "assignment_event_id": row["event_id"]} for row in rows]
 
 

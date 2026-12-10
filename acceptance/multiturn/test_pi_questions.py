@@ -252,6 +252,18 @@ class PIQuestions(unittest.TestCase):
             decided, = research_dialogue.feedback_status(s.conn, s.run_id, source_id)
             self.assertEqual(decided["status"], "DISPOSED")
             resolution = decided["disposition"]
+            from gx_core.artifacts import ArtifactService
+            from gx_core.p0 import pi_materials, v621_policy, v62_sources
+            spec_ref = resolution["specification_ref"]
+            spec = ArtifactService(s.conn).read_json(spec_ref)
+            self.assertEqual((spec["text"], spec["source_message_id"], spec["feedback_id"], spec["report_ref"]),
+                             (raw, source_id, choice["feedback_id"], receipt["report_ref"]))
+            self.assertIn(spec_ref, pi_materials.private_originals(s.conn, s.run_id))
+            self.assertNotIn(spec_ref, json.dumps(actual_packet(s, br)["packet"]))
+            query = v62_sources.EvidenceQuery(s.conn, s.run_id, resolution["event_id"],
+                                              v621_policy.pinned(s.conn, s.run_id), "run")
+            self.assertEqual(query.source(spec_ref).reason_code, "VERIFIED_ORIGIN")
+            self.assertEqual(query.assess(spec_ref, "REPORT_FORMAL_METRIC").reason_code, "DOCUMENT_NOT_MEASUREMENT")
             self.assertEqual((resolution["outcome"], resolution["reason"]), ("adopt", choice["reason"]))
             self.assertEqual((resolution["report_ref"], resolution["delivery_turn_id"]),
                              (receipt["report_ref"], refreshed.turn))

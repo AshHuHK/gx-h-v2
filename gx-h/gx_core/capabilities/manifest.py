@@ -226,7 +226,7 @@ def _split(name: str) -> tuple[str | None, str]:
         return name, ""
     for prefix, kind in _PREFIXED:
         if name.startswith(prefix) and name[len(prefix):]:
-            return kind, name[len(prefix):]
+            return kind, name[len(prefix):].removesuffix("?") if kind == "in" else name[len(prefix):]
     return None, name
 
 
@@ -638,9 +638,17 @@ def ordered_input_roles(manifest: Mapping[str, Any]) -> list[str]:
     return ordered
 
 
+def optional_input_roles(manifest):
+    """An optional input owns its entire argv token (for example --motif={in.motif?})."""
+    names = [name for token in manifest["entry"]["argv_template"] for name in placeholders(token)
+             if _namespace(name) == "in"]
+    return {_split(name)[1] for name in names if name.endswith("?") and name[:-1] not in names}
+
+
 def staged_roles(manifest, entries):
     """A signed {inputs.json} entry may receive 1–8 extra named, bounded JSON artifacts."""
-    fixed = input_roles(manifest)
+    absent = optional_input_roles(manifest) - {e["role"] for e in entries}
+    fixed = [role for role in input_roles(manifest) if role not in absent]
     if "{inputs.json}" not in manifest["entry"]["argv_template"]:
         return fixed
     extra = [e for e in entries if e["role"] not in fixed]
@@ -950,11 +958,13 @@ def launch_plan(
     if inputs is not None:
         values["inputs.json"] = ids.canonical_json(dict(inputs))
     for role, path in dict(inputs or {}).items():
-        values[f"in.{role}"] = str(path)
+        values[f"in.{role}"] = values[f"in.{role}?"] = str(path)
 
     argv: list[str] = []
     for index, token in enumerate(template):
         names = placeholders(token)
+        if any(name.startswith("in.") and name.endswith("?") and name not in values for name in names):
+            continue
         local = dict(values)
         for name in names:
             if _namespace(name) == "param":

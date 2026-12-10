@@ -341,6 +341,8 @@ def start(conn, spec, *, run_key, current):
                 store._j(limits),
             ),
         )
+        from . import pi_materials
+        pi_materials.publish_specification(conn, rid, objective["version"], objective["value"])
         if spec.get("predecessor"):
             from . import research_handoff
             research_handoff.record_transfer(conn, rid, spec["predecessor"], store.loads(run, "inputs_json")["files"])
@@ -1961,6 +1963,8 @@ def impact(conn, rid, edits, *, commit):
             "UPDATE v6_goals SET goal=?,goal_version=? WHERE run_id=?",
             (objective["new_value"], objective["new_version"], rid),
         )
+        from . import pi_materials
+        pi_materials.publish_specification(conn, rid, objective["new_version"], objective["new_value"])
         conn.executemany(
             "UPDATE v6_nodes SET status='CANCEL_REQUESTED' WHERE node_id=? AND status='PENDING' "
             "AND job_id IS NULL",

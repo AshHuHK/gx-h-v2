@@ -1,0 +1,103 @@
+{
+  "entry_script": "job-scripts/enzyme_dltkcat.py",
+  "manifest": {
+    "capability_id": "enzyme-dltkcat",
+    "version": "5",
+    "kind": "SCIENTIFIC_TOOL",
+    "env_id": "glycosidase-catapro",
+    "entry": {
+      "argv_template": [
+        "{env.python}",
+        "-I",
+        "-B",
+        "{entry_script}",
+        "--panel",
+        "{in.panel}",
+        "--substrate",
+        "{in.substrate}",
+        "--temperature",
+        "{in.temperature}",
+        "--shared",
+        "{data.0}",
+        "--source",
+        "{data.1}",
+        "--scorer",
+        "{data.2}",
+        "--checkpoint",
+        "{weights.0}",
+        "--out",
+        "{out.dir}"
+      ],
+      "cwd": "{out.dir}"
+    },
+    "method_card": {
+      "family": "enzyme_activity",
+      "objective": "Predict temperature-conditioned kcat for any enzyme parent, arbitrary substrate SMILES, target temperature, and full reconstructed 1..K mutant sequences using DLTKcat.",
+      "mechanism": "Re-verifies every variant's full sequence SHA-256 and runs DLTKcat with protein trimer embeddings, substrate graph + chiral Morgan fingerprint, and Kelvin / inverse Kelvin temperature inputs. Uses temperature as an input. Does not model pH or exposure duration. Supply substrate_smiles and optional reaction identity in the substrate input. The temperature input supplies temperature_c.",
+      "estimator": "Exponentiated log10 kcat in s^-1 and log2 ratio to WT.",
+      "training_data_lineage": "DLTKcat BRENDA/SABIO-RK temperature dataset; overlap for arbitrary parents is unaudited."
+    },
+    "source": {
+      "path": "{harness}/plugins/installed/org.gx.enzyme-epistasis/1.9.0/job-scripts/enzyme_dltkcat.py",
+      "sha256": "cadf5c3a2782c708998ba2f1a662848b81b3b75d7867114c51aadceada3d2378"
+    },
+    "licence": "GPL-3.0 for the author repository.",
+    "licence_basis": "SizheQiu/DLTKcat LICENSE at source commit 42fb1d0.",
+    "resources": {
+      "cpu_threads": 2,
+      "wall_seconds": 480,
+      "memory_mib": 4096
+    },
+    "weights": [
+      {
+        "path": "{harness}/var/science-assets/enzyme-activity/dltkcat/upstream/data/performances/model_latentdim=40_outlayer=4_rmsetest=0.8854_rmsedev=0.908.pth",
+        "sha256": "3df0cbeaa901be19aa97ce4bb00f4f8612f1d54b634e152e08657e79ba79b03d",
+        "bytes": 4645590,
+        "load_mode": "WEIGHTS_ONLY"
+      }
+    ],
+    "required_data": [
+      "{harness}/plugins/installed/org.gx.enzyme-panel/1.0.0/enzyme_panel_lib.py",
+      "{harness}/var/science-assets/enzyme-activity/dltkcat/upstream/code/DLTKcat.py",
+      "{harness}/plugins/installed/org.gx.glycosidase-activity/1.0.0/job-scripts/dltkcat.py",
+      "{harness}/plugins/installed/org.gx.enzyme-epistasis/1.0.0/job-scripts/enzyme_catapro.py",
+      "{harness}/var/science-assets/enzyme-activity/dltkcat/upstream/code/feature_functions.py",
+      "{harness}/var/science-assets/enzyme-activity/dltkcat/upstream/data/hyparams/param_2.pkl",
+      "{harness}/var/science-assets/enzyme-activity/dltkcat/upstream/data/dict/atom_dict.pkl",
+      "{harness}/var/science-assets/enzyme-activity/dltkcat/upstream/data/dict/bond_dict.pkl",
+      "{harness}/var/science-assets/enzyme-activity/dltkcat/upstream/data/dict/edge_dict.pkl",
+      "{harness}/var/science-assets/enzyme-activity/dltkcat/upstream/data/dict/fingerprint_dict.pkl",
+      "{harness}/var/science-assets/enzyme-activity/dltkcat/upstream/data/dict/word_dict.pkl",
+      "{harness}/var/science-assets/enzyme-activity/dltkcat/upstream/code/train_functions.py",
+      "{harness}/plugins/installed/org.gx.enzyme-epistasis/1.9.0/kinetic_inputs.py"
+    ],
+    "outputs": [
+      {
+        "name": "report.json",
+        "kind": "file:enzyme_activity_scores",
+        "required": true,
+        "nature": "model_prediction",
+        "media_type": "application/json",
+        "source_roles": [
+          "panel",
+          "substrate",
+          "temperature"
+        ],
+        "metric_specs": {
+          "n_scored": {
+            "reader": "json/1",
+            "op": "integer/1",
+            "pointer": "/n_scored",
+            "unit": "variants",
+            "places": 0,
+            "scope": {
+              "parent": "/parent_id",
+              "panel": "/panel_sha256"
+            }
+          }
+        }
+      }
+    ],
+    "limitations": "Conditions on sequence, substrate, and temperature only; pH and thermal inactivation over time are unmodeled."
+  }
+}

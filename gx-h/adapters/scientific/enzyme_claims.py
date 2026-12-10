@@ -8,7 +8,7 @@ ACTIVITY = "glycosidase_activity_review"
 EPISTASIS = "enzyme_epistasis_review"
 EPISTASIS_OBSERVATION_METRICS = ("n_observed_variants", "n_target_observed_variants")
 REVIEW_SCHEMAS = {ACTIVITY: {f"gx.{ACTIVITY}/{version}" for version in (1, 2, 3)},
-                  EPISTASIS: {f"gx.{EPISTASIS}/{version}" for version in (1, 2, 3, 4)}}
+                  EPISTASIS: {f"gx.{EPISTASIS}/{version}" for version in (1, 2, 3, 4, 5)}}
 
 
 # Each field below is a result of the signed worker. With a missing dependency its old
@@ -69,11 +69,23 @@ def bound_epistasis_contract(outputs, roles, read_input):
               "observations": dependency("measurements", metrics=EPISTASIS_OBSERVATION_METRICS),
               "coupled_stability": dependency("coupled_stability"),
               "adjudication": dependency("coupled_stability", "measurements")}
+    scoped = "assay" in roles and any("assay" in o.get("source_roles", ()) for o in outputs if o["name"] in names)
+    if scoped:
+        claims.update(
+            observations=dependency("measurements", metrics=["n_observed_variants"]),
+            target_endpoint=dependency("measurements", "assay"),
+            paired_count={**dependency("measurements", "assay", metrics=["n_target_observed_variants"]),
+                          "empty_population": {"source_claim": "observations",
+                                               "count_fields": ["n_observed_variants", "n_target_observed_variants"]}},
+            adjudication=dependency("coupled_stability", "measurements", "assay"),
+        )
+        for name in ("observations", "target_endpoint", "paired_count", "adjudication"):
+            claims[name]["input_purposes"] = {"measurements": "REPORT_FORMAL_METRIC"}
     if known_votes:
         claims["model_ranking"] = dependency(*(role for role, voted in models.values() if voted))
     for method, (role, _) in models.items():
         claims[prediction_claim(method)] = dependency(role)
-    return {"version": "gx.epistasis.review-claims/2", "claim_dependencies": {name: claims for name in names}}
+    return {"version": "gx.epistasis.review-claims/3" if scoped else "gx.epistasis.review-claims/2", "claim_dependencies": {name: claims for name in names}}
 
 
 def science_contract(capability):

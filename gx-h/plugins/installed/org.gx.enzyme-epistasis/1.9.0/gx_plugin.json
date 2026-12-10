@@ -1,0 +1,53 @@
+{
+  "id": "org.gx.enzyme-epistasis",
+  "version": "1.9.0",
+  "api_version": "1.0",
+  "kind": "bundle",
+  "entrypoint": "plugin:register",
+  "gx_compat": ">=3.0,<4.0",
+  "dependencies": [
+    {
+      "id": "org.gx.enzyme-epistasis",
+      "version": "1.0.0"
+    }
+  ],
+  "labels": {
+    "gx_capability_collections": "enzyme_activity",
+    "gx_catalog_aliases": "CataPro,CatPred,DLTKcat",
+    "gx_capability_tags": "kinetics,catapro,catpred,dltkcat",
+    "gx_capability_tags_zh": "酶活性预测,多点突变动力学"
+  },
+  "extensions": [
+    {
+      "id": "enzyme-catapro",
+      "contract": "capability",
+      "version": "5.0"
+    },
+    {
+      "id": "enzyme-catapro-binding",
+      "contract": "goal_method",
+      "version": "5.0"
+    },
+    {
+      "id": "enzyme-catpred",
+      "contract": "capability",
+      "version": "5.0"
+    },
+    {
+      "id": "enzyme-catpred-binding",
+      "contract": "goal_method",
+      "version": "5.0"
+    },
+    {
+      "id": "enzyme-dltkcat",
+      "contract": "capability",
+      "version": "5.0"
+    },
+    {
+      "id": "enzyme-dltkcat-binding",
+      "contract": "goal_method",
+      "version": "5.0"
+    }
+  ],
+  "description": "Full-sequence kinetics from the substrate/reaction input and, for DLTKcat, the temperature input."
+}

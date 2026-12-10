@@ -222,7 +222,7 @@ def canonical_labels(body):
     return edited if edited is not None else body
 
 
-def _normalize_named_inputs(conn, run_id, op, index, *, scope_info=None, working_plan_policy=False):
+def _normalize_named_inputs(conn, run_id, op, index, *, scope_info=None, working_plan_policy=False, node_role_orders=None):
     """Normalize {role: artifact_ref} or [{role, artifact_ref}] inputs into argv_template role order.
 
     Supports omitting optional roles at any position (trailing or middle) while preserving
@@ -353,7 +353,8 @@ def _normalize_named_inputs(conn, run_id, op, index, *, scope_info=None, working
     supplied_indices = [i for i, r in enumerate(ordered_roles) if r in by_role]
     # Determine explicitly required vs optional roles cleanly without rejecting trailing optional roles
     # accepted by provider.bind() (e.g. parent_cohort, target_msa_data, af3-msa-template-search@2 target_spec).
-    optional_roles = set()
+    signed_optional = manifest.optional_input_roles(method)
+    optional_roles = set(signed_optional)
     try:
         from . import catalog_index
         tax_entry = catalog_index.taxonomy_for_capability(cap)
@@ -378,6 +379,8 @@ def _normalize_named_inputs(conn, run_id, op, index, *, scope_info=None, working
     except Exception:
         pass
     explicit_required -= optional_roles
+    if signed_optional:
+        explicit_required.update(set(ordered_roles) - signed_optional)
 
     if 0 not in supplied_indices:
         # Primary slot 0 (e.g. structure/input) cannot be silently fabricated
@@ -423,9 +426,11 @@ def _normalize_named_inputs(conn, run_id, op, index, *, scope_info=None, working
             ordered_refs.append(ref)
             requested_named[role] = ref
             if out_port is not None:
-                extra_ports.append({"index": pos, "output": out_port})
-        else:
+                extra_ports.append({"index": len(ordered_refs) - 1, "output": out_port})
+        elif role not in signed_optional:
             ordered_refs.append(middle_fallback)
+    if signed_optional and node_role_orders is not None and list(requested_named) != ordered_roles[:len(ordered_refs)]:
+        node_role_orders[op["node"]] = list(requested_named)
     return ordered_refs, extra_ports, requested_named
 
 
@@ -437,6 +442,7 @@ def prepare_shorthand(
     scope_info=None,
     working_plan_policy=False,
     named_inputs_out=None,
+    node_role_orders=None,
 ):
     """Resolve unambiguous mechanical shorthands before wire shape validation.
 
@@ -477,7 +483,7 @@ def prepare_shorthand(
                     op,
                     index,
                     scope_info=scope_info,
-                    working_plan_policy=working_plan_policy,
+                    working_plan_policy=working_plan_policy, node_role_orders=node_role_orders,
                 )
                 if converted is not None:
                     ordered_refs, extra_ports, requested_named = converted

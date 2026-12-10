@@ -14,6 +14,48 @@ REGISTERED = "pi.attachment.registered"
 BRANCH_GRANTED = "pi.branch.material_granted"
 
 
+def _record_grant(conn, run_id, material):
+    if module := material.get("module_instance_id"):
+        kind, subject, recipient = v621_assignment.GRANTED, "module", module
+    elif branch := material.get("branch_id"):
+        kind, subject, recipient = BRANCH_GRANTED, "branch", branch
+    else:
+        kind, subject, recipient = v621_assignment.ASSIGNED, "artifact", material["artifact_ref"]
+    return store.append_event(conn, run_id=run_id, kind=kind, actor="PI", subject_kind=subject,
+                              subject_id=recipient, payload=material)
+
+
+def publish_specification(conn, run_id, goal_version, text, *, feedback=None, adoption=None):
+    """Pin the PI's exact clause at admission, using the same scoped material grants as attachments."""
+    assets = ArtifactService(conn)
+    source = {"goal_version": goal_version, "item_id": "objective"}
+    scope, branch = "run", None
+    name = f"goal-v{goal_version}.json"
+    if feedback is not None:
+        scope, branch = feedback["scope"], feedback["branch_id"]
+        source = {key: feedback[key] for key in ("goal_version", "feedback_id", "source_message_id")}
+        source.update(adoption)
+        name = feedback["feedback_id"] + ".json"
+    document = {"schema": "gx.pi_specification/1", "run_id": run_id, "scope": scope, **source, "text": text}
+    published = assets.publish_bytes(
+        namespace=run_id + "/pi-inputs", rel_path=name, kind=service.INPUT_KIND, run_id=run_id,
+        data=ids.canonical_json(document), media_type="application/json", origin="INGEST", actor="PI",
+        provenance={"role": "method_input", "name": name, "pi_private_branch": branch, **source},
+        evidence_origin={"kind": "PRIMARY_ACQUIRED", "history_complete": True, "source_role": "method_input"},
+    )
+    assets.discard_on_rollback(published)
+    ref = published.artifact_ref
+    detail = dict(artifact_ref=ref, sha256=published.sha256, name=name, role="method_input",
+                  goal_version=goal_version, scope=scope, branch_id=branch, source_kind="pi_specification")
+    detail.update(source)
+    if scope.startswith("module:"):
+        module = conn.execute("SELECT module_instance_id FROM v62_modules WHERE run_id=? AND scope=?",
+                              (run_id, scope)).fetchone()
+        detail.update(module_instance_id=module[0], assignment_event_id=feedback["event_id"])
+    _record_grant(conn, run_id, detail)
+    return ref
+
+
 def for_message(conn, run_id, message_id):
     rows = conn.execute("SELECT payload_json FROM events WHERE run_id=? AND kind=? AND subject_id=? ORDER BY event_id",
                         (run_id, REGISTERED, message_id))
@@ -147,13 +189,7 @@ def grant(conn, run_id, message_id, *, clause_id, branch_id, artifact_refs):
                           assignment_event_id=registration[0])
             if ref in missing:
                 detail["previous_task_id"] = prior["task_id"]
-            kind, subject, target = v621_assignment.GRANTED, "module", module["module_instance_id"]
-        elif branch_id:
-            kind, subject, target = BRANCH_GRANTED, "branch", branch_id
-        else:
-            kind, subject, target = v621_assignment.ASSIGNED, "artifact", ref
-        events.append(store.append_event(conn, run_id=run_id, kind=kind, actor="PI", subject_kind=subject,
-                                         subject_id=target, payload=detail))
+        events.append(_record_grant(conn, run_id, detail))
     if missing:
         from . import v6_goal
         if prior["status"] in v6_goal.ACTIVE_TASKS:
@@ -170,7 +206,6 @@ def for_branch(conn, run_id, version, branch_id):
 
 
 def private_originals(conn, run_id):
-    rows = conn.execute("""SELECT a.artifact_ref FROM events e JOIN artifacts a ON a.run_id=e.run_id
-        AND a.artifact_ref=json_extract(e.payload_json,'$.artifact_ref') WHERE e.run_id=? AND e.kind=?
-        AND json_type(a.provenance_json,'$.pi_private_branch')='text'""", (run_id, REGISTERED))
+    rows = conn.execute("""SELECT artifact_ref FROM artifacts WHERE run_id=? AND origin='INGEST'
+        AND json_type(provenance_json,'$.pi_private_branch')='text'""", (run_id,))
     return {row[0] for row in rows}

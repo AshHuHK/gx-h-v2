@@ -41,8 +41,12 @@ def _tx(conn, run_id, operation):
     return store.transaction(conn, transaction_owner="V6Jobs", operation=operation, run_id=run_id)
 
 
-def _roles(method, count):
+def _roles(method, count, named_roles=None):
     roles = manifest.ordered_input_roles(method)
+    optional = manifest.optional_input_roles(method)
+    if optional:
+        supplied = set(named_roles if named_roles is not None else roles[:count])
+        roles = [role for role in roles if role in supplied or role not in optional]
     if "{inputs.json}" in method["entry"]["argv_template"]:
         extra = count - len(roles)
         if not 1 <= extra <= 8:
@@ -199,7 +203,7 @@ def validate_node(conn, run_id, spec, *, node_ids=(), limits=None, pending_bindi
                     exc.details.setdefault("parameter_defaults", dict(method.get("parameter_defaults") or {}))
             raise
     else:
-        _roles(method, len(spec["inputs"]))
+        _roles(method, len(spec["inputs"]), spec.get("input_role_order"))
         if set(parameters) != set(manifest.parameter_names(method)):
             raise SchemaInvalid(
                 f"{capability} expects parameters {manifest.parameter_names(method)}",
@@ -254,7 +258,7 @@ def validate_node(conn, run_id, spec, *, node_ids=(), limits=None, pending_bindi
             if error.details.get("reason") != "binding_needs_materialization":
                 raise
     if not bound_roles and not (provider and provider.bind) and len(ordered_roles) >= len(spec["inputs"]):
-        bound_roles = list(ordered_roles[:len(spec["inputs"])])
+        bound_roles = list(spec.get("input_role_order") or ordered_roles[:len(spec["inputs"])])
         bound_refs = list(spec["inputs"])
         for role, ref in zip(bound_roles, bound_refs):
             if ref not in producers:
@@ -268,13 +272,13 @@ def validate_node(conn, run_id, spec, *, node_ids=(), limits=None, pending_bindi
     domains = input_domain.declarations(method["method_card"].get("applicable_domain"), method.get("applicable_domain"))
     if domains:
         if not (provider and provider.bind):
-            bindings = dict(zip(_roles(method, len(spec["inputs"])), spec["inputs"], strict=True))
+            bindings = dict(zip(_roles(method, len(spec["inputs"]), spec.get("input_role_order")), spec["inputs"], strict=True))
             available = {role: ref for role, ref in bindings.items() if ref not in producers}
             input_domain.require(domains, available, input_domain.InputFacts(assets, run_id), resolved=len(available) == len(bindings))
         elif not deferred and not any(ref in producers for ref in spec["inputs"]) and not bound_roles:
             try:
                 bind_inputs(conn, run_id, capability, view, spec["inputs"], parameters, writable=False,
-                            module_binding=local, visible_refs=material_scope)
+                            module_binding=local, visible_refs=material_scope, input_role_order=spec.get("input_role_order"))
             except ScopeDenied as error:
                 if error.details.get("reason") != "binding_needs_materialization":
                     raise
@@ -745,7 +749,7 @@ def _check_bound_edge(conn, run_id, cap, edge, *, member_id):
 
 
 def bind_inputs(conn, run_id, cap, method, refs, parameters, *, writable, module_binding=None, visible_refs=(),
-                condition_inputs=None, science_contract=None, graph_inputs=None, bound_edges=None):
+                condition_inputs=None, science_contract=None, graph_inputs=None, bound_edges=None, input_role_order=None):
     declared = method["manifest"]
     params = manifest.effective_parameters(declared, parameters)
     provider = goal_plugins.method(conn, run_id, cap, module_binding=module_binding)
@@ -767,7 +771,7 @@ def bind_inputs(conn, run_id, cap, method, refs, parameters, *, writable, module
                     refs.append(ref)
     else:
         bound = {role: v6_method_context.InputReference(refs[index], index)
-                 for index, role in enumerate(_roles(declared, len(refs)))}
+                 for index, role in enumerate(_roles(declared, len(refs), input_role_order))}
     eff_roles, eff_refs = _effective_bound_ports(declared, bound, refs)
     if eff_roles:
         _forbid_derived_on_prediction_ports(conn, run_id, cap, declared, eff_roles, eff_refs, {})
@@ -961,7 +965,8 @@ def _compile(conn, node, refs, *, graph_inputs=None):
     bound_edges = {}
     inputs, params = bind_inputs(conn, node["run_id"], cap, method, refs, spec["parameters"], writable=True,
                                  module_binding=local, visible_refs=material_scope, condition_inputs=condition_inputs,
-                                 science_contract=science_contract, graph_inputs=graph_inputs, bound_edges=bound_edges)
+                                 science_contract=science_contract, graph_inputs=graph_inputs, bound_edges=bound_edges,
+                                 input_role_order=spec.get("input_role_order"))
 
     # Three-way slot reconciliation check BEFORE job submission:
     # verify every caller-requested named role R actually landed in bound slot R.

@@ -5,7 +5,7 @@ import re
 from pathlib import Path
 
 from ..artifacts import ArtifactService
-from ..capabilities import shipped
+from ..capabilities import manifest as cap_manifest, shipped
 from ..domain import ids
 from ..errors import GxError, SchemaInvalid
 from ..persistence import store
@@ -205,7 +205,7 @@ def _resolve_required_governed_roles(conn, run_id, cap, *, local=None, bundle=No
     or omitted ``describe()`` while another sibling explicitly declared governed roles.
     """
     from . import capability_views
-    from ..capabilities import manifest as cap_manifest, registry
+    from ..capabilities import registry
     from ..plugins import goal
 
     manifest_doc = bundle.get("manifest") if isinstance(bundle, dict) else None
@@ -852,7 +852,8 @@ def admit(conn, job_id, *, launch, bundle, inputs, resources, prepared):
     if any(item.get("nature") for item in method["outputs"]):
         from .v62_outputs import freeze_declarations
         doc.update(schema="gx.execution-manifest.admission/2",
-                   output_declarations=freeze_declarations(method["outputs"], frozen_inputs),
+                   output_declarations=freeze_declarations(method["outputs"], frozen_inputs,
+                       optional_roles=cap_manifest.optional_input_roles(method)),
                    provenance_cursor=conn.execute("SELECT COALESCE(MAX(event_id),0) FROM events").fetchone()[0])
     if owner["kind"] == "graph_node":
         from . import capability_views, recipe_holdout

@@ -497,6 +497,10 @@
       "sha256": "498442507d79b7a467968a97b24d873c8ee5714ee6ab2c3612d26b0fa48a6855"
     },
     {
+      "path": "org.gx.enzyme-panel/1.2.0",
+      "sha256": "9563e2848aa3c031c1218041f3c04f3d5106f5d3915415eb66ab3da947dcd42f"
+    },
+    {
       "path": "org.gx.enzyme-panel/1.0.0",
       "sha256": "fdbf73873be711fd73db204d9e8174f88c4547df7e347f8cb04a3e1ff589ccac"
     },
@@ -513,16 +517,16 @@
       "sha256": "d65102a1a17af3bc6d25a12d34ccd013e87925c9a13a8ad5b08819168b09fb70"
     },
     {
-      "path": "org.gx.enzyme-epistasis/1.7.0",
-      "sha256": "9be8bbeef8494a0351e5c692c28c8cbb1e65de5fe03edb7b3bb5081621c82254"
+      "path": "org.gx.enzyme-epistasis/1.8.0",
+      "sha256": "60de4a92f2ceef8ff3c79b429bb2fbd409f717d2a7fe559fbae0496fae557082"
     },
     {
       "path": "org.gx.enzyme-epistasis/1.3.0",
       "sha256": "6daa90a96806ba143fdbe8477f25201ab8108d7f6f7884b8fe7ead36389f11fa"
     },
     {
-      "path": "org.gx.enzyme-epistasis/1.6.0",
-      "sha256": "fbe7eedc8b654fac69956cbf7c4393c48a72f9da0be442b831e9ff91bb872f46"
+      "path": "org.gx.enzyme-epistasis/1.9.0",
+      "sha256": "2dbcd8e487aa933a58e560a09870500da6df4bbd41d2c5e1ae54408d062b05fe"
     },
     {
       "path": "org.gx.enzyme-epistasis/1.4.0",
@@ -593,6 +597,9 @@
     ],
     "org.gx.model-colabfold/1.0.0": [
       "colabfold-mmseqs-search@1"
+    ],
+    "org.gx.enzyme-panel/1.0.0": [
+      "enzyme-panel-build@1"
     ]
   },
   "archived_plugins": [
@@ -687,6 +694,14 @@
     {
       "path": "org.gx.eval-cards.macrocycle/1.3.0",
       "sha256": "b99440169d69e97b04b93dab611643906184cd8f687bf4f7d1abba2f496bcc52"
+    },
+    {
+      "path": "org.gx.enzyme-epistasis/1.7.0",
+      "sha256": "9be8bbeef8494a0351e5c692c28c8cbb1e65de5fe03edb7b3bb5081621c82254"
+    },
+    {
+      "path": "org.gx.enzyme-epistasis/1.6.0",
+      "sha256": "fbe7eedc8b654fac69956cbf7c4393c48a72f9da0be442b831e9ff91bb872f46"
     }
   ],
   "packages": [
@@ -1133,9 +1148,6 @@
         "thermompnn-stability@2",
         "glycosidase-stability-compare@2"
       ],
-      "org.gx.enzyme-panel@1.0.0": [
-        "enzyme-panel-build@1"
-      ],
       "org.gx.enzyme-epistasis@1.0.0": [
         "enzyme-sa-mpnn@1",
         "enzyme-thermompnn@1",
@@ -1154,8 +1166,11 @@
       "org.gx.eval-enzyme-holo@1.1.0": [
         "eval-enzyme-holo@3"
       ],
-      "org.gx.enzyme-epistasis@1.7.0": [
-        "enzyme-epistasis-review@5"
+      "org.gx.enzyme-panel@1.2.0": [
+        "enzyme-panel-build@2"
+      ],
+      "org.gx.enzyme-epistasis@1.8.0": [
+        "enzyme-epistasis-review@6"
       ]
     },
     "enzyme_activity": {
@@ -1170,9 +1185,6 @@
         "catpred-activity@2",
         "dltkcat-activity@2",
         "glycosidase-activity-review@2"
-      ],
-      "org.gx.enzyme-panel@1.0.0": [
-        "enzyme-panel-build@1"
       ],
       "org.gx.enzyme-epistasis@1.0.0": [
         "enzyme-catapro@1",
@@ -1190,19 +1202,22 @@
         "enzyme-catpred@3",
         "enzyme-dltkcat@3"
       ],
-      "org.gx.enzyme-epistasis@1.6.0": [
-        "enzyme-catapro@4",
-        "enzyme-catpred@4",
-        "enzyme-dltkcat@4"
-      ],
       "org.gx.eval-enzyme-holo@1.1.0": [
         "eval-enzyme-holo@3"
       ],
       "org.gx.glycosidase-activity@1.7.0": [
         "glycosidase-activity-review@8"
       ],
-      "org.gx.enzyme-epistasis@1.7.0": [
-        "enzyme-epistasis-review@5"
+      "org.gx.enzyme-panel@1.2.0": [
+        "enzyme-panel-build@2"
+      ],
+      "org.gx.enzyme-epistasis@1.8.0": [
+        "enzyme-epistasis-review@6"
+      ],
+      "org.gx.enzyme-epistasis@1.9.0": [
+        "enzyme-catapro@5",
+        "enzyme-catpred@5",
+        "enzyme-dltkcat@5"
       ]
     },
     "trehalase_design": {

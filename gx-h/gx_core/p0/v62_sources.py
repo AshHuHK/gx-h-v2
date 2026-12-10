@@ -328,6 +328,14 @@ def workflow_document_origin(conn, run_id, namespace, kind, content):
     return None
 
 
+def _specification_lineage(lineage):
+    """A reformatting of specification documents still carries only documentary evidence."""
+    documentary_roles = {"method_specification", "knowledge_specification", "method_input", "research_proposal"}
+    roots = [node for node in lineage if node.get("kind") in ("PRIMARY_ACQUIRED", "DERIVED_NEW_EVALUATION")]
+    return bool(lineage and (lineage[0].get("source_role") in documentary_roles or
+                             (roots and all(node.get("source_role") in documentary_roles for node in roots))))
+
+
 class EvidenceQuery:
     """Assess one publication instance, its ancestry and delivery at a frozen cursor."""
     def __init__(self, conn, scope_id, as_of_seq, rule_version, recipient_seat):
@@ -679,7 +687,7 @@ class EvidenceQuery:
         common = set()
         for endpoint in endpoints:
             bindings = self._metric_bindings(upstream_ref, endpoint)
-            pins = frozenset((p["artifact_ref"], p["sha256"], p.get("endpoint"))
+            pins = frozenset((p["artifact_ref"], p["sha256"], p.get("endpoint"), p.get("purpose"))
                              for clause in bindings.values() for p in clause["inputs"])
             if not pins or any(c.get("missing_roles") or c.get("empty_population") for c in bindings.values()):
                 break
@@ -731,6 +739,9 @@ class EvidenceQuery:
             origin = next(iter(source.provenance_basis["lineage"]), {})
             status, reason = (source.status, source.reason_code) if origin.get("blob_sha") == pin["sha256"] else (
                 "UNKNOWN", "DEPENDENCY_PIN_UNPROVEN")
+            if (status == "ELIGIBLE" and pin.get("purpose") == "REPORT_FORMAL_METRIC"
+                    and _specification_lineage(source.provenance_basis["lineage"])):
+                status, reason = "INELIGIBLE", "DOCUMENT_NOT_MEASUREMENT"
             # Every acquired original this operand was derived from is checked against its own published digest.
             integrity = next(filter(None, (
                 self._original_integrity({"artifact_ref": node["artifact_ref"], "sha256": node["blob_sha"]}, node)
@@ -864,8 +875,7 @@ class EvidenceQuery:
                 return Assessment(result.status, result.reason_code, basis)
             if self.rule_version != v621_policy.pinned(self.conn, self.scope_id):
                 return Assessment("UNKNOWN", "RULE_VERSION_MISMATCH", basis)
-            if purpose == "REPORT_FORMAL_METRIC" and basis["lineage"][0].get("source_role") in (
-                    "method_specification", "knowledge_specification", "method_input", "research_proposal"):
+            if purpose == "REPORT_FORMAL_METRIC" and _specification_lineage(basis["lineage"]):
                 return Assessment("INELIGIBLE", "DOCUMENT_NOT_MEASUREMENT", basis)
             if purpose == "REPORT_FORMAL_METRIC" and measurement:
                 if claim := measurement.get("output_claim"):
@@ -956,10 +966,12 @@ def _source(conn, run_id, ref, *, verify=False, cursor=None, require_index=False
         # attachment supplies the original bytes and filename to the same parser.
         material = conn.execute('''SELECT a.*, json_extract(e.payload_json,'$.role') AS role,
             json_extract(e.payload_json,'$.name') AS input_path FROM artifacts a JOIN events e USING(run_id)
-            WHERE a.run_id=? AND a.artifact_ref=? AND e.kind='pi.attachment.registered'
-            AND a.artifact_ref=json_extract(e.payload_json,'$.artifact_ref')
+            WHERE a.run_id=? AND a.artifact_ref=? AND (e.kind='pi.attachment.registered' OR
+                (e.kind IN ('v621.material.assigned','v621.module.material_granted','pi.branch.material_granted')
+                 AND json_extract(e.payload_json,'$.source_kind')='pi_specification'))
+            AND (? IS NULL OR e.event_id<=?) AND a.artifact_ref=json_extract(e.payload_json,'$.artifact_ref')
             AND a.sha256=json_extract(e.payload_json,'$.sha256') AND a.published=1 LIMIT 1''',
-            (run_id, ref)).fetchone()
+            (run_id, ref, cursor, cursor)).fetchone()
     if not material:
         # Admission and scope are separate: the pinned Job assignment must have existed
         # when this reader's task was frozen, even if the raw output was already published.

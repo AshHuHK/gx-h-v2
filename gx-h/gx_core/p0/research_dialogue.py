@@ -288,5 +288,11 @@ def dispose(conn, rid, root, turn, task, items, *, product_ref, product_kind, ev
                        goal_version=task["goal_version"], thread_id=root["thread_id"], turn_id=turn,
                        delivery_event_id=actual[1]["event_id"], delivery_turn_id=actual[1]["turn_id"],
                        evidence_refs=evidence_refs, effects=effects)
+        if item["outcome"] == "adopt":
+            from . import pi_materials
+            feedback = seen[key]
+            payload["specification_ref"] = pi_materials.publish_specification(
+                conn, rid, task["goal_version"], feedback["text"], feedback=feedback,
+                adoption={product_kind + "_ref": product_ref, "product_event_id": event_id})
         accepted.append(dict(payload, event_id=_save(conn, rid, DISPOSE, key, root["thread_id"], payload)))
     return accepted

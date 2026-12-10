@@ -259,52 +259,56 @@
       "historical_bindings_preserved": true
     },
     "enzyme-epistasis-review": {
-      "candidate_newer_version": "enzyme-epistasis-review@5",
-      "verified_default_version": "enzyme-epistasis-review@5",
+      "candidate_newer_version": "enzyme-epistasis-review@6",
+      "verified_default_version": "enzyme-epistasis-review@6",
       "legacy_verified_version": "enzyme-epistasis-review@1",
       "compatibility_confirmed": true,
       "default_when_flag_off": true,
-      "verification_summary": "Reports target coverage from measured pairs and experimental epistasis from comparable, measured WT and variant quartets.",
+      "verification_summary": "Uses an independently bound assay endpoint for target-stage experiments and adjudication.",
       "historical_bindings_preserved": true,
       "verified_fallback_versions": [
+        "enzyme-epistasis-review@5",
         "enzyme-epistasis-review@4",
         "enzyme-epistasis-review@3",
         "enzyme-epistasis-review@2"
       ]
     },
     "enzyme-catapro": {
-      "candidate_newer_version": "enzyme-catapro@4",
-      "verified_default_version": "enzyme-catapro@4",
+      "candidate_newer_version": "enzyme-catapro@5",
+      "verified_default_version": "enzyme-catapro@5",
       "legacy_verified_version": "enzyme-catapro@1",
       "compatibility_confirmed": true,
       "default_when_flag_off": true,
-      "verification_summary": "Verified new input and evidence handling; earlier explicit and historical bindings remain available.",
+      "verification_summary": "Binds the molecular input and consumes temperature only for the temperature-conditioned worker.",
       "historical_bindings_preserved": true,
       "verified_fallback_versions": [
+        "enzyme-catapro@4",
         "enzyme-catapro@3"
       ]
     },
     "enzyme-catpred": {
-      "candidate_newer_version": "enzyme-catpred@4",
-      "verified_default_version": "enzyme-catpred@4",
+      "candidate_newer_version": "enzyme-catpred@5",
+      "verified_default_version": "enzyme-catpred@5",
       "legacy_verified_version": "enzyme-catpred@1",
       "compatibility_confirmed": true,
       "default_when_flag_off": true,
-      "verification_summary": "Verified new input and evidence handling; earlier explicit and historical bindings remain available.",
+      "verification_summary": "Binds the molecular input and consumes temperature only for the temperature-conditioned worker.",
       "historical_bindings_preserved": true,
       "verified_fallback_versions": [
+        "enzyme-catpred@4",
         "enzyme-catpred@3"
       ]
     },
     "enzyme-dltkcat": {
-      "candidate_newer_version": "enzyme-dltkcat@4",
-      "verified_default_version": "enzyme-dltkcat@4",
+      "candidate_newer_version": "enzyme-dltkcat@5",
+      "verified_default_version": "enzyme-dltkcat@5",
       "legacy_verified_version": "enzyme-dltkcat@1",
       "compatibility_confirmed": true,
       "default_when_flag_off": true,
-      "verification_summary": "Verified new input and evidence handling; earlier explicit and historical bindings remain available.",
+      "verification_summary": "Binds the molecular input and consumes temperature only for the temperature-conditioned worker.",
       "historical_bindings_preserved": true,
       "verified_fallback_versions": [
+        "enzyme-dltkcat@4",
         "enzyme-dltkcat@3"
       ]
     },
@@ -360,6 +364,15 @@
         "colabfold-mmseqs-search@1"
       ],
       "verification_summary": "The computed summary declares derived analysis."
+    },
+    "enzyme-panel-build": {
+      "legacy_verified_version": "enzyme-panel-build@1",
+      "historical_bindings_preserved": true,
+      "candidate_newer_version": "enzyme-panel-build@2",
+      "verified_default_version": "enzyme-panel-build@2",
+      "compatibility_confirmed": true,
+      "default_when_flag_off": true,
+      "verification_summary": "Panel identity, counts and geometry depend on the molecular inputs. The assay carries its parent identity separately."
     }
   }
 }

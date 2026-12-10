@@ -22,13 +22,18 @@ FIXTURES = {"synthetic_observation", "test_fixture"}
 UNKNOWN = {"unknown", "unspecified", "n/a", "not available", "not recorded"}
 
 
-def freeze_declarations(declarations, inputs):
+def freeze_declarations(declarations, inputs, *, optional_roles=()):
     """Freeze the exact OutputDecl values, checking dynamic roles against this Job."""
     roles = {item["role"] for item in inputs}
+    frozen = []
     for item in declarations:
+        item = dict(item)
+        if "source_roles" in item:
+            item["source_roles"] = [r for r in item["source_roles"] if r in roles or r not in optional_roles]
         if not set(item.get("source_roles", ())) <= roles:
             raise SchemaInvalid(f"{item['name']} cites an input role absent from this Job")
-    return [dict(item) for item in declarations]
+        frozen.append(item)
+    return frozen
 
 
 def _binding(admission, output):
@@ -1181,6 +1186,8 @@ def bind_claim_dependencies(declarations, inputs, *, resolve_endpoints=None):
             if role not in by_role:
                 continue
             pin = {key: by_role[role][key] for key in ("role", "artifact_ref", "sha256")}
+            if purpose := item.get("input_purposes", {}).get(role):
+                pin["purpose"] = purpose
             endpoints = item.get("input_endpoints", {}).get(role, [])
             if isinstance(endpoints, str):
                 endpoints = [endpoints]

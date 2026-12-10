@@ -126,6 +126,17 @@ class CatalogSurvey(unittest.TestCase):
                 "feedback_id": feedback["feedback_id"], "outcome": "adopt",
                 "reason": "Compare equal-duration windows; retain the single-period reading until a second is available."}])
             study.call(revised, "gx_decide_revision", {"decision": response}, "adopt-condition")
+            from gx_core.p0 import v621_assignment, v621_policy, v62_sources
+            disposition = research_dialogue.feedback_status(study.conn, study.run_id, "pi-equal-periods")[0]["disposition"]
+            spec_ref = disposition["specification_ref"]
+            specification = ArtifactService(study.conn).read_json(spec_ref)
+            self.assertEqual((specification["text"], specification["decision_ref"]), (wording, disposition["decision_ref"]))
+            for cursor, should_be_visible in [(feedback["event_id"], False), (disposition["event_id"], True)]:
+                granted = v621_assignment.for_lead(study.conn, study.run_id, 1, cursor)
+                self.assertEqual(spec_ref in {material["artifact_ref"] for material in granted}, should_be_visible)
+            query = v62_sources.EvidenceQuery(study.conn, study.run_id, disposition["event_id"],
+                                              v621_policy.pinned(study.conn, study.run_id), "run")
+            self.assertEqual(query.assess(spec_ref, "REPORT_FORMAL_METRIC").reason_code, "DOCUMENT_NOT_MEASUREMENT")
             rows = study.rows("SELECT event_id,subject_id state_key,payload_json FROM events "
                               "WHERE kind='research.catalog.surveyed' ORDER BY event_id")
             self.assertEqual(len(rows), 4)

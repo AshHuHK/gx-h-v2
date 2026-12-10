@@ -1,0 +1,33 @@
+{
+  "id": "org.gx.enzyme-panel",
+  "version": "1.2.0",
+  "api_version": "1.0",
+  "kind": "bundle",
+  "entrypoint": "plugin:register",
+  "gx_compat": ">=3.0,<4.0",
+  "dependencies": [
+    {
+      "id": "org.gx.enzyme-panel",
+      "version": "1.0.0"
+    }
+  ],
+  "labels": {
+    "gx_capability_collections": "enzyme_stability,enzyme_activity",
+    "gx_catalog_aliases": "enzyme-panel,general enzyme panel,multi-mutation panel,epistasis panel,通用酶变体面板,多点突变面板,上位效应面板,任意亲本酶面板",
+    "gx_capability_tags": "enzyme_panel,multi_mutation,epistasis,construct_crosswalk,arbitrary_parent,arbitrary_substrate,enzyme_engineering",
+    "gx_capability_tags_zh": "通用酶面板,多点突变,双点突变,上位效应,任意亲本,任意底物,构建体偏移对齐,改酶"
+  },
+  "extensions": [
+    {
+      "id": "enzyme-panel-build",
+      "contract": "capability",
+      "version": "2.0"
+    },
+    {
+      "id": "enzyme-panel-build-binding",
+      "contract": "goal_method",
+      "version": "2.0"
+    }
+  ],
+  "description": "Whitelist-free general enzyme variant panel builder: supports arbitrary parent enzymes (FASTA/JSON), PDB/mmCIF structures, arbitrary substrates/reactions (SMILES/InChIKey), construct residue crosswalks, variable-length 1..K mutations with canonical IDs and sequence SHA-256 binding, automatic {WT, A, B, AB} epistasis quad detection, and catalytic-site protection."
+}

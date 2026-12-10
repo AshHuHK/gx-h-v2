@@ -17,7 +17,7 @@ class GoalMethodCollections(unittest.TestCase):
     def test_retirement_keeps_the_replacement_in_the_same_research_collection(self):
         options = views.freeze_scope({"capability_collections": ["enzyme_stability"]})["capability_options"]
         offered = [p["method"] for p in options if p["method"].startswith("enzyme-epistasis-review@")]
-        self.assertEqual(offered, ["enzyme-epistasis-review@5"])
+        self.assertEqual(offered, ["enzyme-epistasis-review@6"])
 
     def test_retiring_one_method_preserves_its_sibling_and_exact_historical_choice(self):
         from gx_core.plugins import goal

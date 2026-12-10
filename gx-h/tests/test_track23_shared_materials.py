@@ -14,6 +14,7 @@ from gx_core.errors import SchemaInvalid
 from gx_core.jobs.service import JobService
 from gx_core.p0 import catalog_index, v6_goal, v6_jobs, version_routing
 from gx_core.persistence import store
+from tests.frozen_method_fixture import frozen_options
 from test_enzyme_pipeline_v3 import _admit_study, lead, native_state
 
 
@@ -30,7 +31,7 @@ BRANCH = {
 def node(method, panel, assay):
     return {
         "op": "add_node", "branch": "local:control", "node": "local:" + method,
-        "capability": method, "inputs": [panel, assay], "parameters": {}, "depends_on": [],
+        "capability": method + "@4", "inputs": [panel, assay], "parameters": {}, "depends_on": [],
         "question": "Read the two instrument fixtures.",
     }
 
@@ -56,7 +57,7 @@ class SharedMaterialPreflight(unittest.TestCase):
         def fixture_bundle(package, reference):
             bundle = original_bundle(package, reference)
             manifest = bundle["manifest"]
-            if manifest["capability_id"] in METHODS:
+            if manifest["capability_id"] in METHODS and manifest["version"] in ("3", "4"):
                 # The runner uses the test interpreter and has no model or data dependencies.
                 manifest.update(env_id="control-plane-python", weights=[], required_data=[])
                 manifest["entry"]["argv_template"] = [
@@ -71,6 +72,7 @@ class SharedMaterialPreflight(unittest.TestCase):
             work, run_key="control", goal="Check instrument fixture admission.", input_files=files,
             extra_spec={
                 "capability_collections": ["enzyme_activity"],
+                "capability_options": frozen_options(*(f"{m}@{v}" for m in METHODS for v in (3, 4))),
                 "run_budget": {"job_submissions": 10, "cpu_seconds": 20000, "worker_tasks": 20,
                                "gpu_jobs": 0, "gpu_minutes": 0, "api_calls": 20, "tokens": 400000},
             })

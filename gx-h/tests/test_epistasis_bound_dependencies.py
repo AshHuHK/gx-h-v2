@@ -14,11 +14,19 @@ from test_epistasis_claim_withdrawal import project
 from test_track22_batch1 import _write_epistasis_inputs
 
 
-def exercise(work, version, withdrawn, *, catapro_endpoint="kcat"):
+def exercise(work, version, withdrawn, *, catapro_endpoint="kcat", empty=False, temperature=50, declared=True):
     records = [{"variant_id": variant, "value": value, "row_id": str(i), "source_ref": "assay",
                 "stage": "initial_rate_kinetics", "condition_key": "one", "endpoint": "kcat", "unit": "s^-1"}
                for i, (variant, value) in enumerate((("WT", 1), ("A", 2), ("B", 2), ("AB", 4.5)))]
-    paths = _write_epistasis_inputs(work / "inputs", {"records": records})
+    conditions = {"substrate_id": "trehalose", "temperature_c": 50, "ph": 7, "duration_minutes": 30}
+    if version == 6:
+        records = [dict(row, source="instrument", conditions=dict(conditions, temperature_c=temperature)) for row in records]
+    paths = _write_epistasis_inputs(work / "inputs", {"records": [] if empty else records})
+    if version == 6:
+        paths["assay"] = work / "inputs/assay.json"
+        paths["assay"].write_text(json.dumps({"schema": "gx.enzyme_assay/2", "parent_id": "TEST_ENZ",
+            **conditions, "substrate_smiles": "CO", "target_endpoint": {"endpoint": "kcat", "unit": "s^-1",
+            "conditions": conditions, "measurement_stage": "initial_rate_kinetics", "source": "PI specification"} if declared else {}}))
     # The binder allows either activity method in either slot. Exercise the actual pin, not a typical slot name.
     paths["activity_a"], paths["activity_b"] = paths["activity_b"], paths["activity_a"]
     if catapro_endpoint != "kcat":
@@ -69,6 +77,33 @@ def exercise(work, version, withdrawn, *, catapro_endpoint="kcat"):
 
 
 class EpistasisBoundDependencies(unittest.TestCase):
+    def test_scoped_target_withdrawal_preserves_unconditional_claims(self):
+        for empty in (False, True):
+            with self.subTest(empty=empty), tempfile.TemporaryDirectory() as directory:
+                before, _, packet, _, _, receipt = exercise(Path(directory), 6, "assay", empty=empty)
+                old, = before["enzyme_formal_summary"]["epistasis_reviews"]
+                new = packet["review"]
+                self.assertEqual((old["n_epistasis_quads"], old["n_target_observed_variants"]), (1, 0 if empty else 3))
+                self.assertEqual(new["n_epistasis_quads"], 1)
+                self.assertEqual(new["quads"][0]["model_predictions"], old["quads"][0]["model_predictions"])
+                self.assertEqual(new["claim_support"]["target_endpoint"]["reason_code"], "SOURCE_RETRACTED")
+                self.assertEqual(new["n_target_observed_variants"], 0 if empty else None)
+                self.assertEqual(new["claim_support"]["paired_count"]["reason_code"],
+                                 "PROVEN_EMPTY_POPULATION" if empty else "SOURCE_RETRACTED")
+                self.assertEqual(new["claim_support"]["observations"]["status"], "ELIGIBLE")
+                self.assertEqual({i["role"] for i in receipt["admission"]["inputs"]},
+                                 {"panel", "activity_a", "activity_b", "temperature_model", "coupled_stability",
+                                  "measurements", "assay"})
+
+    def test_matching_stage_requires_matching_target_conditions(self):
+        for declared, expected in ((True, 0), (False, None)):
+            with self.subTest(declared=declared), tempfile.TemporaryDirectory() as directory:
+                old, _, _, _, _, _ = exercise(Path(directory), 6, "assay", temperature=40, declared=declared)
+                review, = old["enzyme_formal_summary"]["epistasis_reviews"]
+                self.assertEqual(review["n_observed_variants"], 3)
+                self.assertEqual(review["n_target_observed_variants"], expected)
+                self.assertEqual(review["target_endpoint_status"], "UNASSESSED")
+
     def test_withdraw_one_activity_source_v4(self):
         with tempfile.TemporaryDirectory() as directory:
             old, _, packet, result, md, pin = exercise(Path(directory), 4, "activity_b")

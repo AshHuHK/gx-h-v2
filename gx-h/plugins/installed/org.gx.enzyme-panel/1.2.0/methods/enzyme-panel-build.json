@@ -1,0 +1,134 @@
+{
+  "entry_script": "job-scripts/build_panel.py",
+  "manifest": {
+    "capability_id": "enzyme-panel-build",
+    "version": "2",
+    "kind": "SCIENTIFIC_TOOL",
+    "env_id": "control-plane-python",
+    "entry": {
+      "argv_template": [
+        "{env.python}",
+        "-I",
+        "-B",
+        "{entry_script}",
+        "--parent-spec",
+        "{in.parent_spec}",
+        "--structure",
+        "{in.structure}",
+        "--mutations-spec",
+        "{in.mutations_spec}",
+        "--assay",
+        "{in.assay}",
+        "--catalytic-motif={in.catalytic_motif?}",
+        "--shared",
+        "{data.0}",
+        "--out",
+        "{out.dir}"
+      ],
+      "cwd": "{out.dir}"
+    },
+    "method_card": {
+      "family": "enzyme_panel",
+      "objective": "Build a whitelist-free SHA-256-verified multi-mutation enzyme variant panel (gx.enzyme_variant_panel/2) and assay specification (gx.enzyme_assay/2) for any parent enzyme, PDB/mmCIF structure, construct offset crosswalk, arbitrary substrate SMILES, and 1..K mutations including {WT, A, B, AB} epistasis quads.",
+      "mechanism": "Parses parent FASTA/JSON and PDB/mmCIF coordinates, aligns residue numbering via optional construct_crosswalk (offset, explicit_map, or auto_align), checks WT residue agreement on both sequence and structure, blocks mutations on declared protected catalytic residues unless allow_catalytic_control=true, deterministically reconstructs full mutant sequences with SHA-256 hashes, detects complete {WT, A, B, AB} quads with 3D Cb/Ca distances, and emits normalized backbone and holo PDBs.",
+      "estimator": "Deterministic sequence/structure identity verification, SHA-256 binding, and Euclidean inter-site 3D distance computation.",
+      "training_data_lineage": "Deterministic pure-Python validation tool; no ML weights."
+    },
+    "source": {
+      "path": "{harness}/plugins/installed/org.gx.enzyme-panel/1.2.0/job-scripts/build_panel.py",
+      "sha256": "b7b1c3101c3731c5c1eb41a55b76e678d6826532e76900d44431830b073c19df"
+    },
+    "licence": "GX release source.",
+    "licence_basis": "GX Python standard library implementation.",
+    "resources": {
+      "cpu_threads": 1,
+      "memory_mib": 512,
+      "wall_seconds": 120
+    },
+    "weights": [],
+    "required_data": [
+      "{harness}/plugins/installed/org.gx.enzyme-panel/1.0.0/enzyme_panel_lib.py"
+    ],
+    "outputs": [
+      {
+        "name": "panel.json",
+        "kind": "file:enzyme_variant_panel",
+        "required": true,
+        "nature": "analysis",
+        "media_type": "application/json",
+        "source_roles": [
+          "parent_spec",
+          "structure",
+          "mutations_spec",
+          "catalytic_motif"
+        ],
+        "metric_specs": {
+          "n_variants": {
+            "reader": "json/1",
+            "op": "integer/1",
+            "pointer": "/n_variants",
+            "unit": "variants",
+            "places": 0,
+            "scope": {
+              "parent": "/parent_id"
+            }
+          },
+          "n_multi_variants": {
+            "reader": "json/1",
+            "op": "integer/1",
+            "pointer": "/n_multi_variants",
+            "unit": "variants",
+            "places": 0,
+            "scope": {
+              "parent": "/parent_id"
+            }
+          },
+          "n_epistasis_quads": {
+            "reader": "json/1",
+            "op": "integer/1",
+            "pointer": "/n_epistasis_quads",
+            "unit": "quads",
+            "places": 0,
+            "scope": {
+              "parent": "/parent_id"
+            }
+          }
+        }
+      },
+      {
+        "name": "assay.json",
+        "kind": "file:enzyme_assay",
+        "required": true,
+        "nature": "analysis",
+        "media_type": "application/json",
+        "source_roles": [
+          "parent_spec",
+          "assay"
+        ]
+      },
+      {
+        "name": "parent-backbone.pdb",
+        "kind": "file:pdb",
+        "required": true,
+        "nature": "analysis",
+        "media_type": "chemical/x-pdb",
+        "source_roles": [
+          "parent_spec",
+          "structure"
+        ]
+      },
+      {
+        "name": "parent-holo.pdb",
+        "kind": "file:pdb",
+        "required": true,
+        "nature": "analysis",
+        "media_type": "chemical/x-pdb",
+        "source_roles": [
+          "parent_spec",
+          "structure"
+        ]
+      }
+    ],
+    "limitations": "Validates sequence-structure agreement and canonical multi-mutation identity only; does not predict folding stability or catalytic rates."
+  }
+}

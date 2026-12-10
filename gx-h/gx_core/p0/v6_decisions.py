@@ -458,6 +458,7 @@ def prepare(conn, *, run_id, task_id, lease_id, thread_id, turn_id, call_id, dec
     has_xform = False
     early_visible = set(json.loads(task["visible_refs_json"])) | set(python_transform.scope_refs(conn, run_id, task["scope"]))
     named_inputs_map: dict[int, dict[str, str]] = {}
+    node_role_orders = {}
     routing_receipts_map: dict[str, dict] = {}
     diagnostic_help_request = None
     if execution:
@@ -490,7 +491,7 @@ def prepare(conn, *, run_id, task_id, lease_id, thread_id, turn_id, call_id, dec
                     decision,
                     scope_info=scope_info,
                     working_plan_policy=wp_policy,
-                    named_inputs_out=named_inputs_map,
+                    named_inputs_out=named_inputs_map, node_role_orders=node_role_orders,
                 )
             except SchemaInvalid as exc:
                 if scope_info is not None and prerequisites.is_prerequisite_error(exc):
@@ -707,7 +708,7 @@ def prepare(conn, *, run_id, task_id, lease_id, thread_id, turn_id, call_id, dec
             module=module,
             module_jobs=module_jobs,
             pending_bindings=pending_bindings,
-            watch_citations=watch_citations,
+            watch_citations=watch_citations, node_role_orders=node_role_orders,
         )
     except SchemaInvalid as exc:
         if scope_info is not None:

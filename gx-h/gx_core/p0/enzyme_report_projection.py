@@ -231,19 +231,21 @@ def _summarize_epistasis_artifact(ref: str, sha256: str, doc: Mapping[str, Any])
         "evidence_summary": list(doc.get("evidence_summary") or ()),
         "capability_version": cap_version,
         "has_unverified_legacy_units": any_unverified_legacy_units,
+        **({"target_endpoint": t_eval["target_endpoint"]} if "target_endpoint" in t_eval else {}),
         "parent_id": doc.get("parent_id"),
         "conditions": conditions,
         "n_variants": int(doc.get("n_variants", 0)),
         "n_epistasis_quads": int(doc.get("n_epistasis_quads", len(quads))),
         "n_observed_variants": int(doc.get("n_observed_variants", 0)),
-        "n_target_observed_variants": int(doc.get("n_target_observed_variants", 0)),
+        "n_target_observed_variants": (int(doc.get("n_target_observed_variants", 0))
+                                       if doc.get("n_target_observed_variants", 0) is not None else None),
         "target_endpoint_status": str(t_eval.get("status") or "UNASSESSED"),
         "target_endpoint_reason_code": str(t_eval.get("reason_code") or "time_stage_unverified"),
         **({"target_counts": {"absolute": doc["n_target_observed_variants"],
                               "paired": t_eval["n_target_paired_variants"],
                               "log2_effect": t_eval["n_target_log2_effect_variants"],
                               "complete_quads": t_eval["n_target_complete_quads"]}}
-           if "n_target_complete_quads" in t_eval else {}),
+           if t_eval.get("n_target_complete_quads") is not None else {}),
         "quads": quads,
     }
 
@@ -325,6 +327,8 @@ def _claim_support(use, ref, claims, visible):
 def _epistasis_projection(ref, sha256, doc, use, visible):
     review = _summarize_epistasis_artifact(ref, sha256, doc)
     claims = {"panel", *enzyme_claims.EPISTASIS_SUMMARY_FIELDS}
+    if "target_endpoint" in (doc.get("target_endpoint_evaluation") or {}):
+        claims.update(("target_endpoint", "paired_count"))
     for quad in review["quads"]:
         claims.update(p["output_claim"] for p in quad["model_predictions"])
     support = _claim_support(use, ref, sorted(claims), visible)
@@ -336,6 +340,15 @@ def _epistasis_projection(ref, sha256, doc, use, visible):
         review.update(target_endpoint_status="UNASSESSED", target_endpoint_reason_code=observations["reason_code"],
                       n_observed_variants=None, n_target_observed_variants=None, evidence_summary=[])
         review.pop("target_counts", None)
+    target = support.get("target_endpoint", observations)
+    count = support.get("paired_count", observations)
+    if target["status"] != "ELIGIBLE":
+        if "target_endpoint" in support:
+            review.update(conditions={}, target_endpoint=None)
+        review.update(target_endpoint_status="UNASSESSED", target_endpoint_reason_code=target["reason_code"])
+        review.pop("target_counts", None)
+    if count["status"] != "ELIGIBLE":
+        review["n_target_observed_variants"] = None
     ranking = support["model_ranking"]
     for quad in review["quads"]:
         if support["panel"]["status"] != "ELIGIBLE":
@@ -356,6 +369,10 @@ def _epistasis_projection(ref, sha256, doc, use, visible):
                 summary.update(fields)
         summary.update(model_ranking_status="ASSESSED" if ranking["status"] == "ELIGIBLE" else "UNASSESSED",
                        model_ranking_reason_code=ranking["reason_code"])
+        if target["status"] != "ELIGIBLE":
+            summary.update(enzyme_claims.EPISTASIS_SUMMARY_FIELDS["observations"])
+            for measurement in quad["experimental_measurements"]:
+                measurement["matches_target_stage"] = None
         if observations["status"] != "ELIGIBLE":
             quad["experimental_measurements"] = []
             summary.pop("measurement_identity_notes", None)
@@ -748,13 +765,15 @@ def build_projection(
             ver = erev.get("capability_version") or "enzyme-epistasis-review@1"
             legacy_note_zh = "（历史 @1 汇总缺失逐条单位，实验派生结论未经单位复核。）" if erev.get("has_unverified_legacy_units") else ""
             legacy_note_en = " (Legacy @1 summary lacks per-record unit verification; experimental derived conclusion is unverified for units.)" if erev.get("has_unverified_legacy_units") else ""
+            variants = _display_count(erev["n_variants"])
+            quads = _display_count(erev["n_epistasis_quads"])
             obs = _display_count(erev["n_observed_variants"])
             target_obs = _display_count(erev["n_target_observed_variants"])
             status = erev["target_endpoint_status"]
             if erev["n_target_observed_variants"] is None:
                 status += f" / {erev['target_endpoint_reason_code']}"
-            target_zh = f"目标阶段实测 {target_obs}/{erev['n_variants']}（{status}）。"
-            target_en = f"target-stage paired {target_obs}/{erev['n_variants']} ({status}). "
+            target_zh = f"目标阶段实测 {target_obs}/{variants}（{status}）。"
+            target_en = f"target-stage paired {target_obs}/{variants} ({status}). "
             if counts := erev.get("target_counts"):
                 target_zh = (f"目标阶段实测 {counts['absolute']} 个变体，可与 WT 配对 {counts['paired']} 个，"
                              f"可算 log2 效应 {counts['log2_effect']} 个，完整实验四元组 {counts['complete_quads']} 组（{status}）。")
@@ -762,15 +781,15 @@ def build_projection(
                              f"with log2 effects {counts['log2_effect']}, complete experimental quads {counts['complete_quads']} ({status}). ")
             if zh:
                 summary_parts.append(
-                    f"亲本 {erev['parent_id']}（{ver}，{cond_str}）：{erev['n_epistasis_quads']} 组 {{WT, A, B, AB}} 上位性四元组；"
-                    f"原终点实测 {obs}/{erev['n_variants']}；"
+                    f"亲本 {erev['parent_id']}（{ver}，{cond_str}）：{quads} 组 {{WT, A, B, AB}} 上位性四元组；"
+                    f"原终点实测 {obs}/{variants}；"
                     f"{target_zh}"
                     f"模型预测值与实验测定值按来源类型严格分列。{legacy_note_zh}"
                 )
             else:
                 summary_parts.append(
-                    f"Parent {erev['parent_id']} ({ver}, {cond_str}): {erev['n_epistasis_quads']} {{WT, A, B, AB}} epistasis quad(s); "
-                    f"observed {obs}/{erev['n_variants']}; "
+                    f"Parent {erev['parent_id']} ({ver}, {cond_str}): {quads} {{WT, A, B, AB}} epistasis quad(s); "
+                    f"observed {obs}/{variants}; "
                     f"{target_en}"
                     f"Model predictions and experimental measurements are strictly separated by source_type.{legacy_note_en}"
                 )

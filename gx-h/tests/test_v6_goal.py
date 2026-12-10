@@ -25,6 +25,8 @@ class GoalRuntime(unittest.TestCase):
         self.addCleanup(self.native.doCleanups)
         self.native.setUp()
         self.db, self.rid = self.native.conn, self.native.run
+        self.goal_ref = self.db.execute("SELECT artifact_ref FROM artifacts WHERE run_id=? AND rel_path='goal-v1.json'",
+                                        (self.rid,)).fetchone()[0]
 
     def decide(self, body):
         return v6_decisions.adopt(
@@ -76,7 +78,7 @@ class GoalRuntime(unittest.TestCase):
         ).fetchone()
         brief = store.loads(context_row, "snapshot_json")
         self.assertEqual([x["observation"]["measurement"] for x in brief["observations"]], [7, 9])
-        self.assertEqual(set(brief["evidence_refs"]), {a, b, "source-a", "source-b"})
+        self.assertEqual(set(brief["evidence_refs"]), {self.goal_ref, a, b, "source-a", "source-b"})
         self.assertEqual(context_row["sha256"], ids.sha256_of_obj(brief))
         self.assertEqual(context_row["event_cursor"], second["event_id"])
         self.assertIsNone(store.latest_checkpoint(self.db, self.rid))
@@ -101,7 +103,7 @@ class GoalRuntime(unittest.TestCase):
         data = store.loads(
             self.db.execute("SELECT input_json FROM tasks WHERE task_id=?", (task,)).fetchone(), "input_json"
         )
-        self.assertEqual(data["brief"]["evidence_refs"], [a, "earlier"])
+        self.assertEqual(data["brief"]["evidence_refs"], [self.goal_ref, a, "earlier"])
         roots = self.native.roots
         row = roots._claim(task)
         thread = roots._bind(row, {"id": "second-thread", "cwd": row["cwd"], "source": "appServer"})
@@ -128,7 +130,7 @@ class GoalRuntime(unittest.TestCase):
             "input_json",
         )["brief"]
         self.assertEqual([o["id"] for o in fresh["observations"]], ["during-capture"])
-        self.assertEqual(set(fresh["evidence_refs"]), {a, b, "earlier", "during-capture"})
+        self.assertEqual(set(fresh["evidence_refs"]), {self.goal_ref, a, b, "earlier", "during-capture"})
 
     def test_budget_wakes_on_actual_limit_change_not_spending_or_unrelated_account(self):
         body = {**self.native.body, "reconsider_when": [{"event": "budget_changed", "subject_ref": "run"}]}

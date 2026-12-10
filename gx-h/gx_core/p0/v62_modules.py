@@ -312,6 +312,10 @@ def _brief(conn, row, nodes, proofs):
         *v621_assignment.for_module(conn, row),
         *(grant.get("guidance_attachments_meta") or ()),
     ]
+    # Every module already receives the versioned objective in this same frozen brief.
+    objective_inputs = v621_assignment.for_lead(conn, row["run_id"], row["goal_version"], None, objective_only=True)
+    given = {item["artifact_ref"] for item in raw_materials}
+    raw_materials.extend(item for item in objective_inputs if item["artifact_ref"] not in given)
     from . import fault_triage, module_guidance
     guidance_history = module_guidance.history_for_module(conn, row["run_id"], row["module_instance_id"])
     triage_ctx = fault_triage.triage_context_for_module(conn, row["run_id"], grant)
@@ -395,7 +399,8 @@ def _brief(conn, row, nodes, proofs):
         **({"target_claim_refs": grant["target_claim_refs"]} if grant.get("target_claim_refs") else {}),
         "operations": operations,
         "observations": [n for n in nodes if n["result_ref"]],
-        "evidence_refs": visible_refs(conn, row, verified_jobs=proofs),
+        "evidence_refs": list(dict.fromkeys([*visible_refs(conn, row, verified_jobs=proofs),
+                                             *(m["artifact_ref"] for m in objective_inputs)])),
     }
     from . import seat_routing
 

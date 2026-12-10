@@ -5,6 +5,17 @@ from pathlib import Path
 import shutil
 
 
+# The public structure import resolves into gx_libs alongside the core package.
+CONTROL_PLANE_PACKAGES = ("gx_core", "gx_libs", "gx_struct_math")
+
+
+def copy_control_plane(source, destination):
+    """Stage the Python packages used by the CLI in a disposable gx-h directory."""
+    for name in CONTROL_PLANE_PACKAGES:
+        shutil.copytree(source / name, destination / name,
+                        ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
+
+
 def binary_for_probe(requested=None):
     """A legacy probe option may identify the installed executable explicitly."""
     from gx_core.p0 import codex_runtime

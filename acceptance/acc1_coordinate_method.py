@@ -137,10 +137,13 @@ def main():
         output.write_text(json.dumps(report, indent=2, ensure_ascii=False, allow_nan=False) + "\n", encoding="utf-8")
         return
     package = Path(__file__).resolve().parents[1]
+    sys.path.insert(0, str(package))
+    from acceptance.release_runtime import CONTROL_PLANE_PACKAGES
+
     with tempfile.TemporaryDirectory(prefix="gx-coordinate-method-") as temp:
         scratch = Path(temp)
         harness = scratch / "gx-h"
-        for subdir in ("gx_core", "adapters", "config", "contracts", "workflows"):
+        for subdir in (*CONTROL_PLANE_PACKAGES, "adapters", "config", "contracts", "workflows"):
             shutil.copytree(package / "gx-h" / subdir, harness / subdir,
                             ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
         checker = scratch / "method_check.py"

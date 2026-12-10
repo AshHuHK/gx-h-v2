@@ -9,7 +9,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from acceptance.release_runtime import provision_runtime
+from acceptance.release_runtime import copy_control_plane, provision_runtime
 from acceptance.v622.test_close import SurveyedStudy
 from gx_core import config, contracts
 from gx_core.artifacts import ArtifactService
@@ -31,8 +31,7 @@ def start(case, *, outputs=("readings.json",), samples=1, old=False, delegated=F
     # The real executable resolves its own gx_core/config from this isolated checkout.
     for name in ("contracts", "adapters", "runtime", "workflows"):
         (release / name).symlink_to(config.HARNESS_ROOT / name, target_is_directory=True)
-    shutil.copytree(config.HARNESS_ROOT / "gx_core", release / "gx_core",
-                    ignore=shutil.ignore_patterns("__pycache__"))
+    copy_control_plane(config.HARNESS_ROOT, release)
     shutil.copytree(config.CONFIG_DIR, release / "config")
     (release.parent / "bin").mkdir()
     shutil.copy2(ROOT / "bin/gx-p0", release.parent / "bin/gx-p0")

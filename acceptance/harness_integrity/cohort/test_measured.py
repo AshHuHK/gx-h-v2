@@ -11,7 +11,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from acceptance.release_runtime import provision_runtime
+from acceptance.release_runtime import copy_control_plane, provision_runtime
 from acceptance.harness_refactor.modules import research_study
 from gx_core import config, contracts
 from gx_core.capabilities import manifest as capabilities
@@ -32,7 +32,7 @@ def install_release(case, directory, *, stage_modes=None):
     provision_runtime(PRODUCT, package)
     for name in ("contracts", "adapters", "runtime", "workflows"):
         (release / name).symlink_to(config.HARNESS_ROOT / name, target_is_directory=True)
-    shutil.copytree(config.HARNESS_ROOT / "gx_core", release / "gx_core", ignore=shutil.ignore_patterns("__pycache__"))
+    copy_control_plane(config.HARNESS_ROOT, release)
     shutil.copytree(config.CONFIG_DIR, release / "config")
     (package / "bin").mkdir()
     shutil.copy2(PRODUCT / "bin/gx-p0", package / "bin/gx-p0")

@@ -6,6 +6,7 @@ from pathlib import Path
 import shutil
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
+from acceptance.release_runtime import CONTROL_PLANE_PACKAGES
 from gx_core import config
 from gx_core.artifacts import ArtifactService
 from gx_core.capabilities import manifest, shipped
@@ -31,8 +32,8 @@ class RecipeProviders(unittest.TestCase):
         self.conn = self.enterContext(closing(store.open_store(self.tmp / "gx.db")))
         release = self.tmp / "release"
         shutil.copytree(config.CONFIG_DIR, release / "config")
-        (release / "gx_core").symlink_to(config.HARNESS_ROOT / "gx_core", target_is_directory=True)
-        (release / "adapters").symlink_to(config.HARNESS_ROOT / "adapters", target_is_directory=True)
+        for name in (*CONTROL_PLANE_PACKAGES, "adapters"):
+            (release / name).symlink_to(config.HARNESS_ROOT / name, target_is_directory=True)
         self.enterContext(patch.object(config, "HARNESS_ROOT", release))
         self.enterContext(patch.object(config, "CONFIG_DIR", release / "config"))
         self.enterContext(patch.object(manifest, "HARNESS_ROOT", release))

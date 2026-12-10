@@ -10,6 +10,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
+from acceptance.release_runtime import CONTROL_PLANE_PACKAGES
 from acceptance.v622.test_close import CloseStudy
 from acceptance.v62a.interleavings_fixture import draft, branch
 from gx_core.artifacts import ArtifactService
@@ -34,8 +35,8 @@ class MethodDomain(unittest.TestCase):
         packages = release / "config/workflow_packages.json"
         table = json.loads(packages.read_bytes())
         packages.write_text(json.dumps({**table, "plugins":[]}))
-        (release / "gx_core").symlink_to(config.HARNESS_ROOT / "gx_core", target_is_directory=True)
-        (release / "adapters").symlink_to(config.HARNESS_ROOT / "adapters", target_is_directory=True)
+        for name in (*CONTROL_PLANE_PACKAGES, "adapters"):
+            (release / name).symlink_to(config.HARNESS_ROOT / name, target_is_directory=True)
         self.enterContext(patch.object(config, "HARNESS_ROOT", release))
         self.enterContext(patch.object(config, "CONFIG_DIR", release / "config"))
         self.enterContext(patch.object(manifest, "HARNESS_ROOT", release))

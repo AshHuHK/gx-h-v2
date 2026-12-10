@@ -23,7 +23,7 @@ sys.path[:0] = [str(ROOT), str(ROOT / "gx-h")]
 from acceptance.harness_integrity.wait import local_responses
 from acceptance.harness_integrity.wait.test_running_driver import gauge_response
 from acceptance.harness_integrity.wait.test_wait import CAP, PROVIDER
-from acceptance.release_runtime import provision_runtime
+from acceptance.release_runtime import CONTROL_PLANE_PACKAGES, provision_runtime
 from gx_core.artifacts import ArtifactService
 from gx_core.p0 import v62_outputs
 from gx_core.plugins.catalog import package_digest
@@ -68,7 +68,7 @@ class ResearchRuntime(unittest.TestCase):
         self.cli = self.release / "bin/gx-p0"
         self.cli.parent.mkdir(parents=True)
         shutil.copy2(ROOT / "bin/gx-p0", self.cli)
-        for name in ("gx_core", "contracts", "adapters", "runtime", "workflows", "config"):
+        for name in (*CONTROL_PLANE_PACKAGES, "contracts", "adapters", "runtime", "workflows", "config"):
             shutil.copytree(ROOT / "gx-h" / name, self.release / "gx-h" / name,
                             ignore=shutil.ignore_patterns("__pycache__", "node_modules"))
         table = self.release / "gx-h/config/workflow_packages.json"

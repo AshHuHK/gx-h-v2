@@ -30,6 +30,9 @@ def close_old(folder):
 
 
 def check(base=BASE, expected_policy=None):
+    sys.path.insert(0, str(ROOT))
+    from acceptance.release_runtime import CONTROL_PLANE_PACKAGES
+
     with tempfile.TemporaryDirectory() as tmp:
         folder = Path(tmp)
         app, work = folder / "release", folder / "project"
@@ -64,7 +67,7 @@ def check(base=BASE, expected_policy=None):
                 return (db.execute("SELECT COUNT(*) FROM events WHERE run_id=?", (started["run_id"],)).fetchone()[0],
                         inputs["inputs"].get("harness_policy"), inputs["inputs"]["capability_catalog"])
         old_hash, old_counts = report(original), counts()
-        for name in ("gx_core", "contracts", "config"):
+        for name in (*CONTROL_PLANE_PACKAGES, "contracts", "config"):
             shutil.copytree(ROOT/"gx-h"/name, app/"gx-h"/name, dirs_exist_ok=True,
                             ignore=shutil.ignore_patterns("__pycache__","*.pyc"))
         reopened = invoke(0)

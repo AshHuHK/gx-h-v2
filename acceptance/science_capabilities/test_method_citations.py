@@ -8,6 +8,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
+from acceptance.release_runtime import CONTROL_PLANE_PACKAGES
 from acceptance.v62a import interleavings_fixture as fx
 from gx_core import config
 from gx_core.artifacts import ArtifactService
@@ -89,7 +90,7 @@ class MethodCitations(unittest.TestCase):
         work = Path(self.enterContext(tempfile.TemporaryDirectory()))
         deployment = work / "release"
         shutil.copytree(config.CONFIG_DIR, deployment / "config")
-        for name in ("gx_core", "adapters"):
+        for name in (*CONTROL_PLANE_PACKAGES, "adapters"):
             (deployment / name).symlink_to(config.HARNESS_ROOT / name, target_is_directory=True)
         catalog = deployment / "config/workflow_packages.json"
         catalog.write_text('{"plugins":[],"examples":{}}')

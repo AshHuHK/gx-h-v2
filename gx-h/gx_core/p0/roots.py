@@ -666,37 +666,36 @@ class Roots:
                     continue
                 if _drain_client(client):
                     event = True
-            if not event:
-                sel = selectors.DefaultSelector()
-                registered = 0
-                ready_clients = []
-                try:
-                    for pool_id, client in self.clients.items():
-                        if _client_closed(client):
+            sel = selectors.DefaultSelector()
+            registered = 0
+            ready_clients = []
+            try:
+                for pool_id, client in self.clients.items():
+                    if _client_closed(client):
+                        continue
+                    transport = getattr(client, "transport", None)
+                    for fd in getattr(transport, "read_fds", ()):
+                        try:
+                            sel.register(fd, selectors.EVENT_READ, (pool_id, client))
+                            registered += 1
+                        except (KeyError, ValueError, OSError):
                             continue
-                        transport = getattr(client, "transport", None)
-                        for fd in getattr(transport, "read_fds", ()):
-                            try:
-                                sel.register(fd, selectors.EVENT_READ, (pool_id, client))
-                                registered += 1
-                            except (KeyError, ValueError, OSError):
-                                continue
-                    if registered:
-                        seen_pools = set()
-                        for key, _ in sel.select(timeout=seconds):
-                            pid, client = key.data
-                            if pid not in seen_pools:
-                                seen_pools.add(pid)
-                                ready_clients.append(client)
-                    else:
-                        ready_clients = [c for c in self.clients.values() if not _client_closed(c)]
-                finally:
-                    sel.close()
-                per_client = max(0.001, min(seconds, 0.02))
-                for client in ready_clients:
-                    if _poll_one(client, per_client):
-                        event = True
-                    _drain_client(client)
+                if registered:
+                    seen_pools = set()
+                    for key, _ in sel.select(timeout=0.0 if event else seconds):
+                        pid, client = key.data
+                        if pid not in seen_pools:
+                            seen_pools.add(pid)
+                            ready_clients.append(client)
+                elif not event:
+                    ready_clients = [c for c in self.clients.values() if not _client_closed(c)]
+            finally:
+                sel.close()
+            per_client = max(0.001, min(seconds, 0.02))
+            for client in ready_clients:
+                if _poll_one(client, per_client):
+                    event = True
+                _drain_client(client)
         if self.terminal_products:
             self.terminal_products.flush()
         self._verify_child_reads()

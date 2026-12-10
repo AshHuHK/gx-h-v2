@@ -405,6 +405,25 @@ class DurableRoots(unittest.TestCase):
         self.assertEqual((len(ev_a), len(inp_a), deliv_a), (0, 0, ["a1", "a2"]))
         self.assertEqual((len(ev_b), len(inp_b), deliv_b), (0, 0, ["b1", "b2", "b3"]))
 
+    def test_poll_services_ready_fd_while_another_pool_has_buffered_events(self):
+        read_fd, write_fd = os.pipe()
+        self.addCleanup(os.close, read_fd)
+        self.addCleanup(os.close, write_fd)
+        os.write(write_fd, b"x")
+        a = SimpleNamespace(is_closed=False, transport=SimpleNamespace(read_fds=()),
+                            has_buffered_input=False, drain_events=lambda: 1)
+        served = []
+        def receive(*, timeout, poll_interval):
+            self.assertGreater(timeout, 0)
+            self.assertGreater(poll_interval, 0)
+            served.append(os.read(read_fd, 1))
+            return True
+        b = SimpleNamespace(is_closed=False, transport=SimpleNamespace(read_fds=(read_fd,)),
+                            has_buffered_input=False, drain_events=lambda: 0, pump_once=receive)
+        self.roots.clients = {"a": a, "b": b}
+        self.assertTrue(self.roots.poll(0.01))
+        self.assertEqual(served, [b"x"])
+
     def test_main_gx_project_state_runs_outside_write_transaction(self):
         from gx_core.p0.v62_sources import permits_evidence_io
 

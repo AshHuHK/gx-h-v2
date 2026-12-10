@@ -22,7 +22,7 @@ from tests.test_track25_consensus_families import criteria
 ROOT = Path(__file__).resolve().parents[1]
 PLUGINS = ROOT / "plugins" / "installed"
 STAGE = "macrocycle-stage1-filter@8"
-CONSENSUS = "eval-macrocycle-orthogonal-consensus@4"
+CONSENSUS = "eval-macrocycle-orthogonal-consensus@5"
 STAGE_WORKER = PLUGINS / "org.gx.macrocycle-stage1-filter/1.6.0/job-scripts/stage1_filter_v8.py"
 
 

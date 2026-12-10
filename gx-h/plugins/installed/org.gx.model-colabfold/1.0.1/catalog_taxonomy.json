@@ -1,0 +1,62 @@
+{
+  "schema": "gx.plugin_catalog_taxonomy/1",
+  "methods": {
+    "colabfold-mmseqs-search@2": {
+      "views": [
+        "feature"
+      ],
+      "resource_form": "feature_pipeline",
+      "implementation_mode": "sequence_alignment_search",
+      "step_purposes": [
+        "msa_search",
+        "template_search",
+        "feature_extraction"
+      ],
+      "taxonomy_paths": [
+        {
+          "domain": "structural_biology",
+          "domain_zh": "结构生物学",
+          "activity": "feature_extraction",
+          "activity_zh": "特征构建",
+          "task": "msa_and_template_search",
+          "task_zh": "多序列比对与模板检索"
+        }
+      ],
+      "object_tags": [
+        "protein",
+        "enzyme",
+        "酶",
+        "msa",
+        "colabfold",
+        "mmseqs2"
+      ],
+      "produces": {
+        "entity_type": "msa_and_template_features"
+      },
+      "acts_on": {
+        "evaluated_entity": "protein_sequence"
+      },
+      "selection_weight": 115,
+      "selection_tier": "primary_feature_pipeline",
+      "default_route": "primary_protein_msa_search",
+      "extra_aliases": [
+        "MSA",
+        "MSA搜索",
+        "多序列比对",
+        "多序列比對",
+        "MMseqs2 MSA",
+        "ColabFold MSA"
+      ],
+      "extra_tags": [
+        "msa",
+        "msa_search",
+        "template_search"
+      ],
+      "extra_tags_zh": [
+        "多序列比对",
+        "MSA搜索",
+        "模板检索"
+      ]
+    }
+  }
+}

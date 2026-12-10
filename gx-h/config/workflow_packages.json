@@ -369,6 +369,10 @@
       "sha256": "ed5fb5ab65d0f3ecb7ce57eb378918704026cc44a7060dc6442a3fe432336c65"
     },
     {
+      "path": "org.gx.model-colabfold/1.0.1",
+      "sha256": "3be7ab26b2ef57fc930f88c91c77098da1017cc60478f696ac16ad7c077e7ce7"
+    },
+    {
       "path": "org.gx.model-colabfold/1.0.0",
       "sha256": "599a0753c3940ad1fb1ce379bbec854e918bfbeca9b5eb1a756473470078827a"
     },
@@ -469,8 +473,8 @@
       "sha256": "9fdc83f308eb5a0a2fedf7e58479aa1cae5c94a5ef7fadc514a25e6990e28907"
     },
     {
-      "path": "org.gx.eval-cards.macrocycle/1.5.0",
-      "sha256": "d57c951c8f6eb563b2555bba51549e0aec574110352450067243337eb68321b0"
+      "path": "org.gx.eval-cards.macrocycle/1.5.1",
+      "sha256": "f563374922ad3b9484ce249684d325cb8c858596e9625a4dffc383a4d80a35bb"
     },
     {
       "path": "org.gx.eval-cards.macrocycle/1.6.1",
@@ -481,8 +485,8 @@
       "sha256": "6ce43908877e029a98d4aea0bc0c5ef49bf3c6b45423cda7c7dbc55274f4dc40"
     },
     {
-      "path": "org.gx.eval-cards.macrocycle/1.3.0",
-      "sha256": "b99440169d69e97b04b93dab611643906184cd8f687bf4f7d1abba2f496bcc52"
+      "path": "org.gx.eval-cards.macrocycle/1.3.1",
+      "sha256": "41276090193bc12207f922995fbc8addddb6825fb095e5f25709edc3cc1cfa56"
     },
     {
       "path": "org.gx.knowledge.macrocycle-design-playbook/2.1.0",
@@ -586,6 +590,9 @@
     "org.gx.eval-cards.macrocycle/1.1.0": [
       "eval-macrocycle-orthogonal-consensus@2",
       "eval-macrocycle-interface-developability@2"
+    ],
+    "org.gx.model-colabfold/1.0.0": [
+      "colabfold-mmseqs-search@1"
     ]
   },
   "archived_plugins": [
@@ -672,6 +679,14 @@
     {
       "path": "org.gx.eval-cards.macrocycle/1.6.0",
       "sha256": "19afd2099e7a1a6ac7870d031028080209d88be172034cfd3b762e0966f0c1fd"
+    },
+    {
+      "path": "org.gx.eval-cards.macrocycle/1.5.0",
+      "sha256": "d57c951c8f6eb563b2555bba51549e0aec574110352450067243337eb68321b0"
+    },
+    {
+      "path": "org.gx.eval-cards.macrocycle/1.3.0",
+      "sha256": "b99440169d69e97b04b93dab611643906184cd8f687bf4f7d1abba2f496bcc52"
     }
   ],
   "packages": [
@@ -970,9 +985,6 @@
       "org.gx.eval-cards.macrocycle@1.6.1": [
         "eval-macrocycle-interface-developability@6"
       ],
-      "org.gx.eval-cards.macrocycle@1.3.0": [
-        "eval-protein-binder-standard@4"
-      ],
       "org.gx.macrocycle-cofold-eval@1.3.2": [
         "macrocycle-boltz2-cofold-eval@7"
       ],
@@ -997,8 +1009,11 @@
       "org.gx.macrocycle-stage1-filter@1.6.0": [
         "macrocycle-stage1-filter@8"
       ],
-      "org.gx.eval-cards.macrocycle@1.5.0": [
-        "eval-macrocycle-orthogonal-consensus@4"
+      "org.gx.eval-cards.macrocycle@1.5.1": [
+        "eval-macrocycle-orthogonal-consensus@5"
+      ],
+      "org.gx.eval-cards.macrocycle@1.3.1": [
+        "eval-protein-binder-standard@5"
       ]
     },
     "enzyme_mining": {
@@ -1065,7 +1080,6 @@
         "protenix-20250630-macrocycle-cofold-eval@1"
       ],
       "org.gx.model-colabfold@1.0.0": [
-        "colabfold-mmseqs-search@1",
         "colabfold-af2-fold@1"
       ],
       "org.gx.archival-fold-calibration@1.1.0": [
@@ -1103,6 +1117,9 @@
       ],
       "org.gx.model-protenix@1.3.4": [
         "protenix-20250630-macrocycle-cofold-eval@5"
+      ],
+      "org.gx.model-colabfold@1.0.1": [
+        "colabfold-mmseqs-search@2"
       ]
     },
     "enzyme_stability": {
@@ -1260,11 +1277,11 @@
       "org.gx.model-apnovo@1.3.0": [
         "apnovo-motif-scaffold@4"
       ],
-      "org.gx.eval-cards.macrocycle@1.3.0": [
-        "eval-protein-binder-standard@4"
-      ],
       "org.gx.model-rfd4@1.3.0": [
         "rfd4-binder-design@3"
+      ],
+      "org.gx.eval-cards.macrocycle@1.3.1": [
+        "eval-protein-binder-standard@5"
       ]
     }
   },

@@ -205,9 +205,6 @@
     "org.gx.eval-cards.macrocycle@1.6.1": [
       "eval-macrocycle-interface-developability@6"
     ],
-    "org.gx.eval-cards.macrocycle@1.3.0": [
-      "eval-protein-binder-standard@4"
-    ],
     "org.gx.macrocycle-cofold-eval@1.3.2": [
       "macrocycle-boltz2-cofold-eval@7"
     ],
@@ -232,8 +229,11 @@
     "org.gx.macrocycle-stage1-filter@1.6.0": [
       "macrocycle-stage1-filter@8"
     ],
-    "org.gx.eval-cards.macrocycle@1.5.0": [
-      "eval-macrocycle-orthogonal-consensus@4"
+    "org.gx.eval-cards.macrocycle@1.5.1": [
+      "eval-macrocycle-orthogonal-consensus@5"
+    ],
+    "org.gx.eval-cards.macrocycle@1.3.1": [
+      "eval-protein-binder-standard@5"
     ]
   },
   "enzyme_mining": {
@@ -300,7 +300,6 @@
       "protenix-20250630-macrocycle-cofold-eval@1"
     ],
     "org.gx.model-colabfold@1.0.0": [
-      "colabfold-mmseqs-search@1",
       "colabfold-af2-fold@1"
     ],
     "org.gx.archival-fold-calibration@1.1.0": [
@@ -338,6 +337,9 @@
     ],
     "org.gx.model-protenix@1.3.4": [
       "protenix-20250630-macrocycle-cofold-eval@5"
+    ],
+    "org.gx.model-colabfold@1.0.1": [
+      "colabfold-mmseqs-search@2"
     ]
   },
   "enzyme_stability": {
@@ -495,11 +497,11 @@
     "org.gx.model-apnovo@1.3.0": [
       "apnovo-motif-scaffold@4"
     ],
-    "org.gx.eval-cards.macrocycle@1.3.0": [
-      "eval-protein-binder-standard@4"
-    ],
     "org.gx.model-rfd4@1.3.0": [
       "rfd4-binder-design@3"
+    ],
+    "org.gx.eval-cards.macrocycle@1.3.1": [
+      "eval-protein-binder-standard@5"
     ]
   }
 }

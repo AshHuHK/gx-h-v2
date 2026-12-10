@@ -37,9 +37,9 @@ EXPECTED_EVAL_CARDS = {
     "macrocycle-stage1-filter@8",
     "eval-macrocycle-profile-freeze@2",
     "eval-macrocycle-af2-cyclic-refold@1",
-    "eval-macrocycle-orthogonal-consensus@4",
+    "eval-macrocycle-orthogonal-consensus@5",
     "eval-macrocycle-interface-developability@6",
-    "eval-protein-binder-standard@4",
+    "eval-protein-binder-standard@5",
 }
 
 EXPECTED_WORKFLOW_IDS = {
@@ -147,16 +147,16 @@ class Wave3MacrocycleOverhaulTests(unittest.TestCase):
                         f"colabfold-af2-fold@3 should outrank {other} for {fq!r}: {fold_refs[:10]}",
                     )
 
-        # Generic MSA queries must put colabfold-mmseqs-search@1 #1 far ahead of slow af3-msa-template-search@3
+        # Generic MSA queries must put colabfold-mmseqs-search@2 #1 far ahead of slow af3-msa-template-search@3
         for mq in ("多序列比對", "多序列比对", "MSA", "protein MSA"):
             msa_res = catalog_index.query(conn, run_id, brief, {"kind": "method", "query": mq, "limit": 15}, inputs)
             msa_refs = [item["reference"] for item in msa_res.get("items", [])]
-            self.assertTrue(msa_refs and msa_refs[0] == "colabfold-mmseqs-search@1", f"Query {mq!r} top5={msa_refs[:5]}")
+            self.assertTrue(msa_refs and msa_refs[0] == "colabfold-mmseqs-search@2", f"Query {mq!r} top5={msa_refs[:5]}")
             if "af3-msa-template-search@3" in msa_refs:
                 self.assertLess(
-                    msa_refs.index("colabfold-mmseqs-search@1"),
+                    msa_refs.index("colabfold-mmseqs-search@2"),
                     msa_refs.index("af3-msa-template-search@3"),
-                    f"colabfold-mmseqs-search@1 should outrank af3-msa-template-search@3 for {mq!r}: {msa_refs[:8]}",
+                    f"colabfold-mmseqs-search@2 should outrank af3-msa-template-search@3 for {mq!r}: {msa_refs[:8]}",
                 )
 
         # Verify large protein weight advantage of ColabFold + MMseqs2 over AF3
@@ -166,7 +166,7 @@ class Wave3MacrocycleOverhaulTests(unittest.TestCase):
             70,
         )
         self.assertGreaterEqual(
-            snap_by_cap["colabfold-mmseqs-search@1"]["selection_weight"] - snap_by_cap["af3-msa-template-search@3"]["selection_weight"],
+            snap_by_cap["colabfold-mmseqs-search@2"]["selection_weight"] - snap_by_cap["af3-msa-template-search@3"]["selection_weight"],
             70,
         )
         self.assertLess(snap_by_cap["af3-msa-template-search@3"]["selection_weight"], 50)

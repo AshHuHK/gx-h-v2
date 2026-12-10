@@ -115,8 +115,8 @@
       "historical_bindings_preserved": true
     },
     "eval-macrocycle-orthogonal-consensus": {
-      "candidate_newer_version": "eval-macrocycle-orthogonal-consensus@4",
-      "verified_default_version": "eval-macrocycle-orthogonal-consensus@4",
+      "candidate_newer_version": "eval-macrocycle-orthogonal-consensus@5",
+      "verified_default_version": "eval-macrocycle-orthogonal-consensus@5",
       "compatibility_confirmed": true,
       "quarantined_versions": [
         "eval-macrocycle-orthogonal-consensus@1"
@@ -127,13 +127,14 @@
           "reference_spread_proxy_not_direct_rmsd: @1 compares scalar pose_rmsd spread instead of direct receptor-aligned inter-model ligand RMSD(A,B)."
         ]
       },
-      "verification_summary": "Whole-ligand consensus uses declared chain roles and complete receptor-aligned ligand coverage. Partial coordinates remain a diagnostic reading.",
+      "verification_summary": "Whole-ligand consensus uses declared chain roles and complete receptor-aligned ligand coverage. Partial coordinates remain a diagnostic reading. The computed summary declares derived analysis.",
       "historical_bindings_preserved": true,
       "verified_fallback_versions": [
+        "eval-macrocycle-orthogonal-consensus@4",
         "eval-macrocycle-orthogonal-consensus@3",
         "eval-macrocycle-orthogonal-consensus@2"
       ],
-      "default_when_flag_off": "eval-macrocycle-orthogonal-consensus@4"
+      "default_when_flag_off": "eval-macrocycle-orthogonal-consensus@5"
     },
     "eval-macrocycle-interface-developability": {
       "candidate_newer_version": "eval-macrocycle-interface-developability@6",
@@ -151,12 +152,13 @@
     },
     "eval-protein-binder-standard": {
       "default_when_flag_off": true,
-      "candidate_newer_version": "eval-protein-binder-standard@4",
-      "verified_default_version": "eval-protein-binder-standard@4",
+      "candidate_newer_version": "eval-protein-binder-standard@5",
+      "verified_default_version": "eval-protein-binder-standard@5",
       "compatibility_confirmed": true,
-      "verification_summary": "Counts distinct reported member evaluations; preserves per-conformer readings, original locators and representative selection.",
+      "verification_summary": "Counts distinct reported member evaluations; preserves per-conformer readings, original locators and representative selection. The computed summary declares derived analysis.",
       "historical_bindings_preserved": true,
       "verified_fallback_versions": [
+        "eval-protein-binder-standard@4",
         "eval-protein-binder-standard@3",
         "eval-protein-binder-standard@2"
       ]
@@ -348,6 +350,16 @@
       "compatibility_confirmed": true,
       "verification_summary": "The registered linear Top7 case completed under the original resource declaration and published a cohort and coordinate artifact.",
       "historical_bindings_preserved": true
+    },
+    "colabfold-mmseqs-search": {
+      "candidate_newer_version": "colabfold-mmseqs-search@2",
+      "verified_default_version": "colabfold-mmseqs-search@2",
+      "compatibility_confirmed": true,
+      "historical_bindings_preserved": true,
+      "verified_fallback_versions": [
+        "colabfold-mmseqs-search@1"
+      ],
+      "verification_summary": "The computed summary declares derived analysis."
     }
   }
 }

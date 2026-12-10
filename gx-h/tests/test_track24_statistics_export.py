@@ -29,7 +29,7 @@ class StatisticsExport(unittest.TestCase):
                 job=_run_review_node(conn,rid,state,capability="eval-protein-binder-standard",inputs=[files[0]["artifact_ref"]],
                                      branch_name="review",node_name="assess")
                 self.assertEqual(job["status"],"SUCCEEDED",job)
-                self.assertEqual(conn.execute("SELECT capability_version FROM jobs WHERE job_id=?",(job["job_id"],)).fetchone()[0],"4")
+                self.assertEqual(conn.execute("SELECT capability_version FROM jobs WHERE job_id=?",(job["job_id"],)).fetchone()[0],"5")
                 v6_goal.ensure_task(conn,rid)
                 call=lead(conn,rid,state)
                 brief=json.loads(conn.execute("SELECT c.snapshot_json FROM research_context_heads h JOIN research_contexts c USING(context_ref) WHERE h.run_id=?", (rid,)).fetchone()[0])

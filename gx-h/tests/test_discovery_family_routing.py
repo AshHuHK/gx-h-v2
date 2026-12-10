@@ -187,7 +187,8 @@ class DiscoveryFamilyRoutingTests(unittest.TestCase):
             with self.subTest(collection=name):
                 options = capability_views.freeze_scope({"capability_collections": [name]})["capability_options"]
                 refs = {row["method"] for row in options}
-                self.assertIn("eval-protein-binder-standard@4", refs)
+                self.assertIn("eval-protein-binder-standard@5", refs)
+                self.assertNotIn("eval-protein-binder-standard@4", refs)
                 self.assertNotIn("eval-protein-binder-standard@3", refs)
 
     def test_retired_fallback_displays_according_to_the_current_grant(self):

@@ -127,6 +127,35 @@ class TestEC4V6InterfaceDevelopability(unittest.TestCase):
             )
         )
 
+    def test_provenance_releases_preserve_ports_siblings_and_frozen_bindings(self):
+        collections = ["macrocycle_design", "protein_design", "fold_orthogonal"]
+        fresh = capability_views.freeze_scope({"capability_collections": collections})
+        granted = {row["method"] for row in fresh["capability_options"]}
+        self.assertIn("colabfold-af2-fold@1", granted)
+        for name, prior, current in (
+            ("eval-macrocycle-orthogonal-consensus", "4", "5"),
+            ("eval-protein-binder-standard", "4", "5"),
+            ("colabfold-mmseqs-search", "1", "2"),
+        ):
+            older, newer = f"{name}@{prior}", f"{name}@{current}"
+            with self.subTest(capability=newer):
+                self.assertIn(newer, granted)
+                self.assertNotIn(older, granted)
+                self.assertEqual(version_routing.family_declaration(name)["verified_default"], newer)
+                saved, = frozen_options(older)
+                restored = goal._discover([older], [saved["provider"]],
+                                          required_providers={older: saved["provider_digest"]})
+                self.assertEqual(restored[older][0].pin.digest, saved["provider_digest"])
+                current_option = next(o for o in fresh["capability_options"] if o["method"] == newer)
+                from gx_core.capabilities.manifest import ordered_input_roles
+                def manifest(option):
+                    package = option["provider"].replace("@", "/")
+                    return json.loads((GX_H / "plugins/installed" / package / "methods" / (name + ".json")).read_bytes())["manifest"]
+                before, after = manifest(saved), manifest(current_option)
+                for role in ordered_input_roles(before):
+                    self.assertEqual(consumption_gate.resolve_port_purpose(older, port_role=role, manifest_doc=before),
+                                     consumption_gate.resolve_port_purpose(newer, port_role=role, manifest_doc=after))
+
     def test_02_catalog_taxonomy_and_goal_binding_parameters(self) -> None:
         by_cap = {m["capability_version"]: m for m in catalog_index.installed_methods(registered_only=True)}
         card = by_cap["eval-macrocycle-interface-developability@6"]
@@ -396,6 +425,24 @@ class TestEC4V6InterfaceDevelopability(unittest.TestCase):
                     as_of_seq=None, manifest_cache={}, artifact_cache={}, doc_cache={},
                 )
                 return rec["source_type"]
+
+            # Use the signed output declaration for each released method, all the way to a formal reading.
+            for package, ref, metric, value in (
+                ("org.gx.eval-cards.macrocycle/1.5.1", "eval-macrocycle-orthogonal-consensus@5", "promotable", {"promotable": 1}),
+                ("org.gx.eval-cards.macrocycle/1.3.1", "eval-protein-binder-standard@5", "passed", {"passed": 1}),
+                ("org.gx.model-colabfold/1.0.1", "colabfold-mmseqs-search@2", "msa_depth", {"denominators": {"msa_depth": 4}}),
+            ):
+                with self.subTest(capability=ref):
+                    name, version = ref.split("@")
+                    manifest = GX_H / "plugins" / "installed" / package / "methods" / (name + ".json")
+                    summary, *originals = json.loads(manifest.read_bytes())["manifest"]["outputs"]
+                    self.assertTrue(all(o["nature"] == "observed" for o in originals))
+                    outfile = work / summary["name"]
+                    outfile.write_text(json.dumps(value))
+                    job = "gxj_" + metric
+                    result = _seed_manifest_and_settle(job, name, version, [], summary, outfile, "json_report")
+                    pointer = summary["metric_specs"][metric]["pointer"]
+                    self.assertEqual(_formal_source_type(job, result, metric, outfile.name, pointer), "derived_analysis")
 
             self.assertEqual(_formal_source_type("gxj_wetlab", assay_art, "kd_nm", "assay.json", "/kd_nm"), "experimental_measurement")
             self.assertEqual(_formal_source_type("gxj_ec4_crys", ec4_crys_art, "interface_passed", "developability-report.json", "/interface_passed"), "derived_analysis")

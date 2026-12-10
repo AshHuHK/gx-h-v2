@@ -181,3 +181,24 @@ class ProviderRefresh(unittest.TestCase):
         self.assertEqual(len(self.reads), 1)
         self.assert_blocked(f.binding)
         self.assertFalse(f.peer.sent)
+
+    def test_claimed_task_hold_defers_admission_without_spinning(self):
+        f = self.f
+        self.assertEqual(
+            f.db.execute("SELECT status FROM tasks WHERE task_id=?", (f.task,)).fetchone()[0],
+            "CLAIMED",
+        )
+        self.reply = lambda: self.account(used=100)
+        self.fixture.window(**self.window(100))
+        dispatch_calls = 0
+        orig_dispatch = f.roots.dispatch
+
+        def counting_dispatch(*args, **kwargs):
+            nonlocal dispatch_calls
+            dispatch_calls += 1
+            return orig_dispatch(*args, **kwargs)
+
+        with patch.object(f.roots, "dispatch", side_effect=counting_dispatch):
+            for _ in range(10):
+                self.tick(0.01)
+        self.assertEqual(dispatch_calls, 1)

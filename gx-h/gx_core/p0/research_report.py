@@ -431,7 +431,10 @@ def _build_view(conn, rid, directory, invocation, close, query, *, signoff_curso
                 count_refs.setdefault(ref, handoff["report_ref"])
                 originals.add(ref)
     references, claims = _reference_sections(query, originals, bound)
-    reviews = [v62_sources.source_endorsement(conn, rid, close["closed_event"], ref, as_of_seq=query.as_of_seq)
+    close_query = (query if query.as_of_seq == close["closed_event"]
+                   else v62_sources.EvidenceQuery(conn, rid, close["closed_event"], query.rule_version, "LEAD"))
+    reviews = [v62_sources.source_endorsement(conn, rid, close["closed_event"], ref, as_of_seq=query.as_of_seq,
+                                              at_close_query=close_query, current_query=query)
                for ref in sorted(originals)]
     review = [item for item in reviews if item["at_close"] != "NOT_RETRACTED" or item["current"] != "NOT_RETRACTED"]
     if review:
@@ -659,7 +662,8 @@ def export(conn, rid, directory, invocation, *, as_of_seq=None, report_name: str
         view, original_refs = _build_view(conn, rid, directory, invocation, close, query, signoff_cursor=signoff_cursor)
         review_requested = False
         if as_of_seq is None and head.as_of_seq != query.as_of_seq:
-            reviews = (source_endorsement(conn, rid, close["closed_event"], ref, as_of_seq=head.as_of_seq)
+            reviews = (source_endorsement(conn, rid, close["closed_event"], ref, as_of_seq=head.as_of_seq,
+                                          at_close_query=query, current_query=head)
                        for ref in original_refs)
             review_requested = any(item["current"] != item["at_close"] for item in reviews)
             if review_requested:

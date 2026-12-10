@@ -393,6 +393,7 @@ class Roots:
                     on_notification=lambda msg, pid=pool_id: self._observe(msg, pool_id=pid),
                     on_server_request=lambda msg, pid=pool_id: self._callback(msg, pool_id=pid),
                     default_timeout=60,
+                    max_inbound_message_bytes=128 * 1024 * 1024,
                 )
                 self.clients[pool_id] = client
                 self._pool_homes[pool_id] = Path(p_env["CODEX_HOME"])
@@ -621,20 +622,35 @@ class Roots:
             self._verify_child_reads()
         self._flush_goals()
         seconds = max(seconds, 0.001)
+        poll_timeout = max(1, seconds + 1)
+
+        def _drain_buffered(cli):
+            drained = False
+            while getattr(cli, "_events", None):
+                if not cli.run_until(lambda _: True, timeout=poll_timeout, poll_interval=0.001):
+                    break
+                drained = True
+            return drained
+
         if len(self.clients) <= 1:
             client = next(iter(self.clients.values())) if self.clients else self.client
-            event = client.run_until(lambda _: True, timeout=max(1, seconds + 1), poll_interval=seconds)
+            event = _drain_buffered(client)
+            if not event:
+                event = bool(client.run_until(lambda _: True, timeout=poll_timeout, poll_interval=seconds))
+            _drain_buffered(client)
         else:
             event = False
             # Drain any already-buffered events across all pools first so neither pool starves.
             for client in tuple(self.clients.values()):
                 if getattr(client, "_closed", False):
                     continue
+                if _drain_buffered(client):
+                    event = True
                 transport = getattr(client, "transport", None)
-                has_buffered = bool(getattr(client, "_events", None)) or bool(getattr(transport, "_stdout", None))
-                if has_buffered:
-                    if client.run_until(lambda _: True, timeout=max(1, seconds + 1), poll_interval=0.001):
+                if getattr(transport, "_stdout", None):
+                    if client.run_until(lambda _: True, timeout=poll_timeout, poll_interval=0.001):
                         event = True
+                    _drain_buffered(client)
             if not event:
                 sel = selectors.DefaultSelector()
                 registered = 0
@@ -663,8 +679,9 @@ class Roots:
                     sel.close()
                 per_client = max(0.001, min(seconds, 0.02))
                 for client in ready_clients:
-                    if client.run_until(lambda _: True, timeout=max(1, seconds + 1), poll_interval=per_client):
+                    if client.run_until(lambda _: True, timeout=poll_timeout, poll_interval=per_client):
                         event = True
+                    _drain_buffered(client)
         if self.terminal_products:
             self.terminal_products.flush()
         self._verify_child_reads()
@@ -2831,6 +2848,18 @@ class Roots:
                 if self.conn.in_transaction:
                     raise RuntimeError("complete the GX transaction before scientific calculation")
                 prepared = self.worker_prepare(binding,tool,args,envelope)
+        has_prepared_main_read = False
+        prepared_main_read = None
+        if tool == "gx_project_state" and self.main_call is not None:
+            binding = self._binding(tid)
+            if (binding and binding["task_id"] is None and self.active_turns.get(tid) == turn
+                    and tool in {spec["name"] for spec in self._tools_for(binding)}
+                    and not self.conn.execute("SELECT 1 FROM p0_root_calls WHERE thread_id=? AND call_id=?",
+                                              (tid, call_id)).fetchone()):
+                from .v62_sources import evidence_read
+                with evidence_read(self.conn):
+                    prepared_main_read = self.main_call(tool, args, envelope)
+                has_prepared_main_read = True
         with store.transaction(self.conn, transaction_owner="NativeRoot", operation="tool_callback", run_id=self.run_id):
             row = self._binding(tid)
             if not row:
@@ -2860,7 +2889,7 @@ class Roots:
             if main:
                 if self.main_call is None:
                     raise ScopeDenied("no main tool configured")
-                answer = self.main_call(tool,args,envelope)
+                answer = prepared_main_read if has_prepared_main_read else self.main_call(tool,args,envelope)
             else:
                 row = require_binding(self.conn,self.run_id,tid)
                 lead = self.mode.decision_root(row)

@@ -906,7 +906,7 @@ class EvidenceQuery:
             return Assessment("ELIGIBLE", "VERIFIED_ORIGIN", basis)
 
 
-def source_endorsement(conn, run_id, cursor, ref, *, as_of_seq=None):
+def source_endorsement(conn, run_id, cursor, ref, *, as_of_seq=None, at_close_query=None, current_query=None):
     """Compatibility projection of the same instance at the requested and current ledger cursors."""
     def label(outcome):
         if outcome.reason_code == "SOURCE_RETRACTED":
@@ -914,10 +914,20 @@ def source_endorsement(conn, run_id, cursor, ref, *, as_of_seq=None):
         return "NOT_RETRACTED" if outcome.status == "ELIGIBLE" else "UNKNOWN"
 
     with evidence_read(conn):
-        version = v621_policy.pinned(conn, run_id)
-        at_close = EvidenceQuery(conn, run_id, cursor, version, "LEAD").source(ref)
-        current = EvidenceQuery(conn, run_id, head_seq(conn) if as_of_seq is None else as_of_seq,
-                                version, "LEAD").source(ref)
+        version = None
+        if at_close_query is None:
+            version = v621_policy.pinned(conn, run_id)
+            at_close_query = EvidenceQuery(conn, run_id, cursor, version, "LEAD")
+        if current_query is None:
+            target_seq = head_seq(conn) if as_of_seq is None else as_of_seq
+            if target_seq == at_close_query.as_of_seq:
+                current_query = at_close_query
+            else:
+                if version is None:
+                    version = v621_policy.pinned(conn, run_id)
+                current_query = EvidenceQuery(conn, run_id, target_seq, version, "LEAD")
+        at_close = at_close_query.source(ref)
+        current = at_close if current_query is at_close_query else current_query.source(ref)
     return {"source_ref": ref, "at_close": label(at_close), "current": label(current),
             "eligible": at_close.status == "ELIGIBLE", "reason_code": at_close.reason_code}
 

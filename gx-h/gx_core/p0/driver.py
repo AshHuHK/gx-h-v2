@@ -823,8 +823,8 @@ class Driver:
                                       (self.rid,)).fetchall()
             opened = {}
             if admission_retries:
-                ready_attempts = {(t["task_id"], t["attempt"] + 1) for t in tasks if t["status"] == "READY"}
-                for ended in admission_retries.keys() - ready_attempts:
+                active_attempts = {(t["task_id"], t["attempt"] + (t["status"] == "READY")) for t in tasks}
+                for ended in admission_retries.keys() - active_attempts:
                     del admission_retries[ended]
             for t in tasks:
                 if research_window.phase(self.research_window) != "OPEN":
@@ -878,11 +878,10 @@ class Driver:
                             continue
                         raise
                     except HoldActive as exc:
-                        if t["status"] == "READY":
-                            if (exc.details or {}).get("reason") == "lead_resume_settling":
-                                admission_retries[key] = (0.05, time.monotonic() + 0.05, None)
-                            else:
-                                defer_admission(key, getattr(exc, "slot_watch", None))
+                        if t["status"] == "READY" and (exc.details or {}).get("reason") == "lead_resume_settling":
+                            admission_retries[key] = (0.05, time.monotonic() + 0.05, None)
+                        else:
+                            defer_admission(key, getattr(exc, "slot_watch", None))
                         continue
                     except BudgetExceeded as exc:
                         self._exhausted[t["task_id"]] = exc

@@ -188,3 +188,37 @@ class SourceRetractionAtClose(unittest.TestCase):
                 decision, heading, _ = self.export(study, directory)
                 self.assert_review(decision, heading, ref, "RETRACTED" if when == "before" else "NOT_RETRACTED",
                                    at_head=when == "after")
+
+    def test_source_endorsement_reuses_supplied_queries_identically(self):
+        from unittest.mock import patch
+        from gx_core.p0 import v621_policy, v62_sources
+
+        study, directory, ref = self.open_notice()
+        self.close(study, ref)
+        close = research_report.completed_close(study.conn, study.run_id)
+        version = v621_policy.pinned(study.conn, study.run_id)
+        self.mark_withdrawn(study, ref)
+        head_seq = v62_sources.head_seq(study.conn)
+
+        baseline = v62_sources.source_endorsement(study.conn, study.run_id, close["closed_event"], ref, as_of_seq=head_seq)
+        at_close_q = v62_sources.EvidenceQuery(study.conn, study.run_id, close["closed_event"], version, "LEAD")
+        head_q = v62_sources.EvidenceQuery(study.conn, study.run_id, head_seq, version, "LEAD")
+        reused = v62_sources.source_endorsement(
+            study.conn, study.run_id, close["closed_event"], ref, as_of_seq=head_seq,
+            at_close_query=at_close_q, current_query=head_q,
+        )
+        self.assertEqual(reused, baseline)
+        self.assertIn(ref, at_close_q._nodes)
+        self.assertIn(ref, head_q._nodes)
+
+        real_cls = v62_sources.EvidenceQuery
+        created = []
+        def tracking_query(*args, **kwargs):
+            q = real_cls(*args, **kwargs)
+            created.append(q)
+            return q
+
+        with patch.object(v62_sources, "EvidenceQuery", side_effect=tracking_query):
+            self.export(study, directory)
+        # Export creates head + close queries once, rather than per-source inside source_endorsement loops.
+        self.assertLessEqual(len(created), 4)

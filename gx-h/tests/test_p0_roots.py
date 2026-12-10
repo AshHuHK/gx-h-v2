@@ -300,6 +300,69 @@ class DurableRoots(unittest.TestCase):
         self.assertEqual(settings["sandbox"],"read-only")
         self.assertFalse(self.conn.execute("SELECT 1 FROM p0_root_deliveries").fetchone())
 
+    def test_app_server_client_uses_expanded_inbound_frame_bound(self):
+        client = MagicMock()
+        replies = {"initialize":{"userAgent":"gx_p0/0.169.0 (Linux)"},
+                   "account/read":{"account":{"type":"chatgpt"}}, "config/read":{"config":{}}}
+        client.request.side_effect = lambda method,params: replies[method]
+        with patch("gx_core.p0.roots.AppServerClient", return_value=client) as ctor, \
+             patch("gx_core.p0.profiles.clash_env", return_value={}), \
+             patch("gx_core.hostobs.host_policy.p0_provider_for_run", return_value="openai"):
+            with Roots(self.conn, run_id=self.run, cwd=self.tmp.name, argv=["codex", "app-server"]):
+                pass
+        self.assertGreaterEqual(ctor.call_args.kwargs.get("max_inbound_message_bytes", 0), 128 * 1024 * 1024)
+
+    def test_poll_drains_all_buffered_client_events(self):
+        from collections import deque
+
+        def fake_client(count):
+            events = deque(ReceivedMessage(i, {"method": "noop", "params": {}}) for i in range(count))
+            cli = SimpleNamespace(_events=events, _closed=False, transport=SimpleNamespace(_stdout=bytearray(), read_fds=()))
+            def run_until(predicate, *, timeout=None, poll_interval=None):
+                if cli._events:
+                    item = cli._events.popleft()
+                    return item if predicate(item) else None
+                return None
+            cli.run_until = run_until
+            return cli
+
+        single = fake_client(12)
+        self.roots.client = single
+        self.roots.clients = {"oauth": single}
+        self.assertTrue(self.roots.poll(0.001))
+        self.assertEqual(len(single._events), 0)
+
+        a, b = fake_client(7), fake_client(9)
+        self.roots.client = a
+        self.roots.clients = {"oauth": a, "kimi": b}
+        self.assertTrue(self.roots.poll(0.001))
+        self.assertEqual((len(a._events), len(b._events)), (0, 0))
+
+    def test_main_gx_project_state_runs_outside_write_transaction(self):
+        from gx_core.p0.v62_sources import permits_evidence_io
+
+        self.roots._request = self.fake
+        self.roots.main_tools = [{"type": "function", "name": "gx_project_state", "inputSchema": {"type": "object"}}]
+        observed = []
+        def main_call(tool, args, envelope):
+            query_only = bool(self.conn.execute("PRAGMA query_only").fetchone()[0])
+            observed.append((tool, query_only, permits_evidence_io(self.conn)))
+            return {"run_id": self.run, "status": "ACTIVE"}
+        self.roots.main_call = main_call
+        tid = self.roots.ensure_main()
+        self.roots.active_turns[tid] = "turn-main"
+
+        def invoke(call_id="call-state"):
+            return self.roots._callback(ReceivedMessage(1, {"method": "item/tool/call", "params": {
+                "callId": call_id, "threadId": tid, "turnId": "turn-main",
+                "tool": "gx_project_state", "arguments": {}}}))
+
+        first = invoke()
+        second = invoke()
+        self.assertTrue(first["success"])
+        self.assertTrue(second["success"])
+        self.assertEqual(observed, [("gx_project_state", True, True)])
+
 
 if __name__ == "__main__":
     unittest.main()

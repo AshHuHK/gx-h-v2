@@ -3017,7 +3017,11 @@ class Wave25BrainAutonomyTests(unittest.TestCase):
         4) Full installed-plugin release audit verifies ALL 83 installed plugins (53 multi-input
            methods) have 0 argv_template vs plugin.ROLES discrepancies and 0 governed-role bleeds.
         """
-        study = _open_wave25_study(self)
+        from tests.frozen_method_fixture import frozen_options
+        study = _open_wave25_study(self, extra_spec={
+            "capability_collections": ["macrocycle_design", "fold_orthogonal"],
+            "capability_options": frozen_options("macrocycle-boltz2-cofold-eval@4"),
+        })
         conn, rid = study.conn, study.run_id
         assets = ArtifactService(conn)
 

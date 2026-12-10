@@ -8,6 +8,7 @@ import unittest
 from gx_core.artifacts import ArtifactService
 from gx_core.p0 import enzyme_report_projection, research_report, v6_decisions, v6_goal, v6_jobs, v62_sources
 from gx_core.persistence import store
+from tests.frozen_method_fixture import frozen_options
 from test_enzyme_pipeline_v3 import _admit_study, _run_review_node, lead, native_state
 from test_track22_batch1 import _write_epistasis_inputs
 
@@ -20,7 +21,8 @@ def study(work):
     paths = _write_epistasis_inputs(work / "inputs", {"records": records})
     state, rid = _admit_study(work, run_key="withdrawal", goal="Review the supplied observations and predictions.",
                               input_files=[{"role": role, "path": str(path)} for role, path in paths.items()],
-                              extra_spec={"capability_collections": ["enzyme_activity"]})
+                              extra_spec={"capability_collections": ["enzyme_activity"],
+                                          "capability_options": frozen_options("enzyme-epistasis-review@4")})
     with native_state(state), closing(store.open_store(state / "gx.db")) as db:
         files = json.loads(db.execute("SELECT inputs_json FROM runs WHERE run_id=?", (rid,)).fetchone()[0])["files"]
         refs = {entry["role"]: entry["artifact_ref"] for entry in files}

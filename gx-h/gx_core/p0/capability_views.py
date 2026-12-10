@@ -118,9 +118,15 @@ def new_pins(conn, rid):
     missing = {ref: provider for ref, provider in declared.items() if ref not in saved}
     if not missing:
         return []
-    return [dict(method=row["capability_version"], provider=row["provider"], digest=row["portable_sha256"],
-                 provider_digest=row["provider_sha256"]) for row in catalog_index.installed_methods()
+    return [catalog_pin(row) for row in catalog_index.installed_methods(registered_only=True)
             if row["capability_version"] in missing and row["provider"] == missing[row["capability_version"]]]
+
+
+def catalog_pin(row):
+    pin = {"method": row["capability_version"], "digest": row["portable_sha256"]}
+    if row.get("provider"):
+        pin.update(provider=row["provider"], provider_digest=row["provider_sha256"])
+    return pin
 
 
 def save_pins(conn, rid, pins):
@@ -188,7 +194,7 @@ def freeze_scope(spec):
     if not isinstance(names, list) or not all(isinstance(name, str) and name for name in names):
         raise SchemaInvalid("capability_collections must be a list of collection names")
     from . import catalog_index
-    installed = catalog_index.installed_methods() if explicit or names else ()
+    installed = catalog_index.installed_methods(registered_only=True) if explicit or names else ()
     choices = {}
     unresolved = []
     for ref, choice in explicit.items():
@@ -226,10 +232,7 @@ def freeze_scope(spec):
             if not any((name in labels or ref in collections.get(name, {}).get(provider, ()))
                        and (name != "cpu_analysis" or row.get("cost_class") == "local_cpu") for name in names):
                 continue
-            pin = {"method": ref, "digest": row["portable_sha256"]}
-            if provider:
-                pin["provider"] = provider
-                pin["provider_digest"] = row["provider_sha256"]
+            pin = catalog_pin(row)
             if ref in choices and choices[ref] != pin:
                 raise SchemaInvalid(f"Multiple providers offer {ref} in this scope; pin one in capability_options")
             choices[ref] = pin
@@ -255,7 +258,7 @@ def _future_selection(conn, rid, ref, provider):
 def change(conn, run_id, *, enable=None, disable=None, provider=None, expected_digest=None, expected_provider_digest=None,
            expected_revision, request_id, actor="operator", authority=None):
     """Prepare immutable bytes outside SQLite and atomically change one selected method."""
-    from . import intent
+    from . import intent, v62_catalog
     from .driver import context
     from .v6_claims import lookup_replay
 
@@ -300,6 +303,10 @@ def change(conn, run_id, *, enable=None, disable=None, provider=None, expected_d
             if provider and (not owner or provider != owner["id"]+"@"+owner["version"]):
                 raise VersionImmutable("Selected capability already binds a different provider")
         else:
+            saved = goal_options(v62_catalog._inputs(conn, run_id)).get(ref, {})
+            provider = provider or saved.get("provider")
+            if provider == saved.get("provider"):
+                expected_provider_digest = expected_provider_digest or saved.get("provider_digest")
             rows, _ = goal.for_start(context(conn), [ref], [provider] if provider else [], module_catalog={"methods":True},
                                      required_providers={ref: expected_provider_digest})
             selected = rows[0]

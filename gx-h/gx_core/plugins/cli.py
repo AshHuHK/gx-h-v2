@@ -75,7 +75,8 @@ def _install_files(files, expected, root, catalog_path):
     with _catalog_writer(catalog_path):
         catalog = json.loads(catalog_path.read_bytes())
         entries = catalog.setdefault("plugins", [])
-        matches = [row for row in entries if row["path"] == relative]
+        archived = catalog.get("archived_plugins", [])
+        matches = [row for row in entries + archived if row["path"] == relative]
         if matches and matches != [record]:
             raise ValueError(f"installed version has a conflicting catalog record: {relative}")
         if root.is_symlink() or destination.parent.is_symlink() or destination.is_symlink():
@@ -93,7 +94,9 @@ def _install_files(files, expected, root, catalog_path):
                     target.parent.mkdir(parents=True, exist_ok=True)
                     target.write_bytes(data)
                 os.rename(tree, destination)
-        if not matches:
+        if record not in entries:
+            if record in archived:
+                archived.remove(record)
             entries.append(record)
             _write_catalog(catalog_path, catalog)
     return {"id": manifest.id, "version": manifest.version, **record}

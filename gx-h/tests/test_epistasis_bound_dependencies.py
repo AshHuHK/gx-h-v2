@@ -8,6 +8,7 @@ import unittest
 from gx_core.artifacts import ArtifactService
 from gx_core.p0 import manifest, research_report, v6_goal, v6_jobs, v62_sources
 from gx_core.persistence import store
+from tests.frozen_method_fixture import frozen_options
 from test_enzyme_pipeline_v3 import _admit_study, _run_review_node, lead, native_state
 from test_epistasis_claim_withdrawal import project
 from test_track22_batch1 import _write_epistasis_inputs
@@ -28,7 +29,8 @@ def exercise(work, version, withdrawn, *, catapro_endpoint="kcat"):
         paths["activity_b"].write_text(json.dumps(document))
     state, rid = _admit_study(work, run_key="input-support", goal="Compare the supplied observations with predictions.",
         input_files=[{"role": role, "path": str(path)} for role, path in paths.items()],
-        extra_spec={"capability_collections": ["enzyme_activity"]})
+        extra_spec={"capability_collections": ["enzyme_activity"],
+                    "capability_options": frozen_options(f"enzyme-epistasis-review@{version}")})
     with native_state(state), closing(store.open_store(state / "gx.db")) as db:
         files = json.loads(db.execute("SELECT inputs_json FROM runs WHERE run_id=?", (rid,)).fetchone()[0])["files"]
         refs = {entry["role"]: entry["artifact_ref"] for entry in files}

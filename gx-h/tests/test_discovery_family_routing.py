@@ -22,16 +22,24 @@ from gx_core.p0 import (
     version_routing,
 )
 from gx_core.persistence import store
+from tests.frozen_method_fixture import frozen_options
 from tests.test_wave2_brain_autonomy import _open_wave25_study
 
 
 class DiscoveryFamilyRoutingTests(unittest.TestCase):
-    def _open_gabarap_run(self):
+    def _open_gabarap_run(self, *, past=()):
         state = Path(self.enterContext(tempfile.TemporaryDirectory()))
         goal_text = (
             "请为 GABARAP 受体用 PDB 9HGD 的 A 链，位点选 K46 K48 Y49 L50 F60 L63 所在的 LIR 结合槽，"
             "设计一小批全新首尾酰胺大环肽，给出预测结合位点与界面指标。"
         )
+        grant = None
+        if past:
+            grant = state / "saved-grant.json"
+            grant.write_text(json.dumps({
+                "capability_options": frozen_options(*past),
+                "capability_collections": ["macrocycle_design", "fold_orthogonal"],
+            }))
         args = SimpleNamespace(
             command="research",
             state=state,
@@ -39,7 +47,7 @@ class DiscoveryFamilyRoutingTests(unittest.TestCase):
             run_id=None,
             goal=goal_text,
             goal_file=None,
-            goal_config=None,
+            goal_config=grant,
             research_effort="medium",
             capability=None,
             input=None,
@@ -162,8 +170,41 @@ class DiscoveryFamilyRoutingTests(unittest.TestCase):
         self.assertIn("capability_facts", detail)
         self.assertIn("dispatch_example", detail)
 
+    def test_new_run_can_read_a_retired_card_and_select_its_registered_successor(self):
+        conn, run_id, brief, inputs = self._open_gabarap_run()
+        retired = "macrocycle-boltz2-cofold-eval@4"
+        current = "macrocycle-boltz2-cofold-eval@7"
+        grants = capability_views.goal_options(inputs)
+        self.assertNotIn(retired, grants)
+        self.assertIn(current, grants)
+        card = v62_catalog.query(conn, run_id, brief, {"reference": retired})
+        self.assertEqual((card["status"], card["verified_default_version"], card["verified_default_status"]),
+                         ("catalog_only", current, "selectable"))
+        self.assertFalse(card["execution_granted"])
+
+    def test_registered_cofold_cards_show_the_input_forms_their_workers_accept(self):
+        from gx_core.capabilities import shipped
+        from gx_core.plugins import goal
+        for ref in ("macrocycle-boltz2-cofold-eval@6", "macrocycle-boltz2-cofold-eval@7"):
+            with self.subTest(ref=ref):
+                card = next(row for row in catalog_index.installed_methods(registered_only=True)
+                            if row["capability_version"] == ref)
+                slots = card["input_slot_specs"]
+                self.assertEqual([s["role"] for s in slots if s["required"]], ["structure", "target_spec"])
+                roles = [s["role"] for s in slots]
+                self.assertEqual(roles[2:], ["evaluation_criteria", "parent_cohort"])
+                package, declaration = goal._discover([ref], [card["provider"]])[ref]
+                defaults = shipped._package_bundle(package, declaration)["manifest"]["parameter_defaults"]
+                method = package.contributions.goal_methods[ref]
+                for count in (2, 3, 4):
+                    values = roles[:count]
+                    method.validate(None, ref, values, defaults, producers=[])
+                    bound, _ = method.bind(None, ref, values, defaults)
+                    self.assertEqual([bound[name] for name in roles], values + ["target_spec"] * (4 - count))
+
     def test_04_exact_legacy_lookup_reports_verified_default_and_preserves_explicit_pin(self):
-        conn, run_id, brief, _ = self._open_gabarap_run()
+        conn, run_id, brief, _ = self._open_gabarap_run(
+            past=("macrocycle-boltz2-cofold-eval@4", "macrocycle-stage1-filter@5"))
 
         detail_v4 = v62_catalog.query(conn, run_id, brief, {"reference": "macrocycle-boltz2-cofold-eval@4"})
         self.assertEqual(detail_v4["reference"], "macrocycle-boltz2-cofold-eval@4")
@@ -222,7 +263,10 @@ class DiscoveryFamilyRoutingTests(unittest.TestCase):
         self.assertEqual(af3_refusal, "selection_required")
 
     def test_05_module_scope_with_only_v4_selectable_keeps_v4_usable_and_marks_v7_catalog_only(self):
-        study = _open_wave25_study(self)
+        study = _open_wave25_study(self, extra_spec={
+            "capability_collections": ["macrocycle_design", "fold_orthogonal"],
+            "capability_options": frozen_options("macrocycle-boltz2-cofold-eval@4"),
+        })
         # Open an ad-hoc module whose method_choices authorize ONLY boltz2@4 (reproducing R1 scope).
         mats = study.brief(study.lead).get("materials") or []
         in_refs = [m["artifact_ref"] for m in mats[:1] if isinstance(m, dict) and m.get("artifact_ref")]

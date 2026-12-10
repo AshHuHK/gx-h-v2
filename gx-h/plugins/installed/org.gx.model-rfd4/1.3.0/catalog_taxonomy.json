@@ -1,0 +1,42 @@
+{
+  "schema": "gx.plugin_catalog_taxonomy/1",
+  "methods": {
+    "rfd4-binder-design@3": {
+      "views": [
+        "model"
+      ],
+      "resource_form": "model",
+      "implementation_mode": "deep_learning_model",
+      "step_purposes": [
+        "generation",
+        "binder_design"
+      ],
+      "taxonomy_paths": [
+        {
+          "domain": "protein_engineering",
+          "domain_zh": "蛋白工程",
+          "activity": "de_novo_design",
+          "activity_zh": "从头设计",
+          "task": "protein_binder_generation",
+          "task_zh": "蛋白结合剂生成"
+        }
+      ],
+      "object_tags": [
+        "protein_binder",
+        "蛋白结合剂",
+        "protein_complex"
+      ],
+      "produces": {
+        "entity_type": "linear_protein_binder",
+        "topology": "linear",
+        "modifies_receptor": false,
+        "produces_cyclic_peptide_binder": false
+      },
+      "acts_on": {
+        "fixed_receptor": true,
+        "designed_entity": "protein_binder",
+        "hotspot_role": "binding_interface"
+      }
+    }
+  }
+}

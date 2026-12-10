@@ -1,5 +1,5 @@
 """Wave 1 Batch 1B: protein_design collection, immutable @2 generators, quota refusals,
-and live cross-Job structures/ handoff (rfd4-binder-design@2 -> mpnn-sequence-design@1
+and live cross-Job structures/ handoff (rfd4-binder-design@3 -> mpnn-sequence-design@3
 + rosetta-interface-filter@1) inside ONE ordinary research Goal.
 """
 from __future__ import annotations
@@ -25,8 +25,8 @@ BASELINE_RFD4_RECEIPT = ROOT / "acceptance/science_plugins/evidence/rfd4-gpu-job
 PROTEIN_DESIGN_METHODS = {
     "apnovo-motif-scaffold@2",
     "bindcraft-binder-campaign@2",
-    "mpnn-sequence-design@1",
-    "rfd4-binder-design@2",
+    "mpnn-sequence-design@3",
+    "rfd4-binder-design@3",
     "rosetta-interface-filter@1",
 }
 
@@ -101,7 +101,7 @@ def _gpu_present(env_id: str) -> tuple[bool, str]:
 
 
 class Wave1ProteinDesignStaticTests(unittest.TestCase):
-    def test_01_dual_path_discovery_and_immutable_v2_packages(self):
+    def test_01_site_and_named_collections_offer_the_current_registrations(self):
         from gx_core.errors import SchemaInvalid
         from gx_core.p0 import capability_views, harness_policy
 
@@ -114,8 +114,9 @@ class Wave1ProteinDesignStaticTests(unittest.TestCase):
             PROTEIN_DESIGN_METHODS.issubset(default_methods),
             f"Missing from default_site: {sorted(PROTEIN_DESIGN_METHODS - default_methods)}",
         )
-        # Default site routes to @2 generators, not superseded @1 generators
-        for old_m in ("rfd4-binder-design@1", "apnovo-motif-scaffold@1", "bindcraft-binder-campaign@1"):
+        # Both forms of collection admission offer the active release.
+        for old_m in ("rfd4-binder-design@1", "rfd4-binder-design@2", "mpnn-sequence-design@1",
+                      "apnovo-motif-scaffold@1", "bindcraft-binder-campaign@1"):
             self.assertNotIn(old_m, default_methods)
 
         pd_scope = capability_views.freeze_scope({
@@ -125,18 +126,10 @@ class Wave1ProteinDesignStaticTests(unittest.TestCase):
         })
         pd_methods = {e["method"] for e in pd_scope["capability_options"]}
         self.assertTrue(PROTEIN_DESIGN_METHODS.issubset(pd_methods), pd_methods)
-        # Immutable 1.0.0 packages for rfd4 and apnovo + Wave 2 macrocycle_design packages also carry protein_design
-        wave2_protein_design = {
-            "mpnn-sequence-design@2",
-            "rfd4-macrocycle-design@1",
-            "rosetta-macrocycle-bridge@1",
-            "rosetta-interface-filter@2",
-            "rfpeptides-macrocycle-design@1",
-        }
-        self.assertEqual(
-            pd_methods,
-            PROTEIN_DESIGN_METHODS | {"rfd4-binder-design@1", "apnovo-motif-scaffold@1"} | wave2_protein_design,
-        )
+        self.assertTrue({"rfd4-binder-design@1", "rfd4-binder-design@2", "mpnn-sequence-design@1"}.isdisjoint(pd_methods))
+        for ref in ("apnovo-motif-scaffold@1", "rfd4-macrocycle-design@1", "rosetta-macrocycle-bridge@1",
+                    "rosetta-interface-filter@2", "rfpeptides-macrocycle-design@1"):
+            self.assertIn(ref, pd_methods)
 
         union_scope = capability_views.freeze_scope({
             "discovery_policy": capability_views.DISCOVERY_POLICY,
@@ -145,8 +138,13 @@ class Wave1ProteinDesignStaticTests(unittest.TestCase):
         })
         union_methods = {e["method"] for e in union_scope["capability_options"]}
         self.assertTrue(PROTEIN_DESIGN_METHODS.issubset(union_methods))
-        # Wave 1 fold_orthogonal (7) + Wave 2 fold_orthogonal (3) = 10 disjoint fold_orthogonal methods
-        self.assertEqual(len(union_methods), len(pd_methods) + 10, sorted(union_methods))
+        fold_scope = capability_views.freeze_scope({
+            "discovery_policy": capability_views.DISCOVERY_POLICY,
+            "harness_policy": harness_policy.VERSION,
+            "capability_collections": ["fold_orthogonal"],
+        })
+        fold_methods = {entry["method"] for entry in fold_scope["capability_options"]}
+        self.assertEqual(union_methods, pd_methods | fold_methods)
 
         with self.assertRaises(SchemaInvalid):
             capability_views.freeze_scope({
@@ -157,7 +155,10 @@ class Wave1ProteinDesignStaticTests(unittest.TestCase):
 
         wp = json.loads((ROOT / "gx-h/config/workflow_packages.json").read_text(encoding="utf-8"))
         plugins = {entry["path"] for entry in wp["plugins"]}
-        for pkg in ("org.gx.model-rfd4", "org.gx.model-apnovo", "org.gx.model-bindcraft"):
+        archived = {entry["path"] for entry in wp["archived_plugins"]}
+        self.assertLessEqual({"org.gx.model-rfd4/1.0.0", "org.gx.model-rfd4/1.1.0"}, archived)
+        self.assertIn("org.gx.model-rfd4/1.3.0", plugins)
+        for pkg in ("org.gx.model-apnovo", "org.gx.model-bindcraft"):
             self.assertIn(f"{pkg}/1.0.0", plugins, f"{pkg}/1.0.0 must remain immutable and registered")
             self.assertIn(f"{pkg}/1.1.0", plugins, f"{pkg}/1.1.0 must be registered")
             self.assertTrue((ROOT / "gx-h/plugins/installed" / pkg / "1.0.0").is_dir())
@@ -216,20 +217,20 @@ class Wave1ProteinDesignStaticTests(unittest.TestCase):
             bad_scope,
         )
 
-        # Unfunded 0-GPU Run on rfd4-binder-design@2 must be refused at decision
+        # Unfunded 0-GPU Run on rfd4-binder-design@3 must be refused at decision
         if SITE_ROOT and TOP7.is_file():
             from acceptance.science_plugins import gpu_job_harness as H
             with tempfile.TemporaryDirectory() as tmp:
                 w = Path(tmp)
                 unfunded = H.drive(
-                    ROOT, w, "unfunded-rfd4-v2",
-                    plugin="org.gx.model-rfd4", version="1.1.0",
-                    method="rfd4-binder-design@2", env_id="gx-rfd4-proteina",
+                    ROOT, w, "unfunded-rfd4-v3",
+                    plugin="org.gx.model-rfd4", version="1.3.0",
+                    method="rfd4-binder-design@3", env_id="gx-rfd4-proteina",
                     structure=TOP7, target_spec_path=_target_spec(w / "spec.json"),
                     parameters={"binder_length_min": 20, "binder_length_max": 30,
                                 "num_designs": 1, "nsteps": 60, "seed": 37},
-                    goal="Unfunded negative control for rfd4-binder-design@2.",
-                    hypothesis="0-GPU grant must refuse rfd4@2.",
+                    goal="Unfunded negative control for rfd4-binder-design@3.",
+                    hypothesis="0-GPU grant must refuse rfd4@3.",
                     alternative="Admitted without GPU budget.",
                     method_family="Diffusion backbone generation",
                     discriminating_observation="Refused at decision with BudgetExceeded.",
@@ -242,7 +243,7 @@ class Wave1ProteinDesignStaticTests(unittest.TestCase):
 class Wave1ProteinDesignLiveChainTests(unittest.TestCase):
     maxDiff = None
 
-    def test_03_live_rfd4_v2_to_mpnn_and_rosetta_in_one_goal(self):
+    def test_03_live_rfd4_v3_to_mpnn_and_rosetta_in_one_goal(self):
         if not SITE_ROOT:
             self.skipTest("set GX_ASH_PROJ_ROOT so scientific mounts resolve")
         if not TOP7.is_file():
@@ -321,7 +322,7 @@ class Wave1ProteinDesignLiveChainTests(unittest.TestCase):
                 spec_ref = by_role["target_spec"]
 
                 options = capability_views.goal_options(files["inputs"])
-                for m in ("rfd4-binder-design@2", "mpnn-sequence-design@1", "rosetta-interface-filter@1"):
+                for m in ("rfd4-binder-design@3", "mpnn-sequence-design@3", "rosetta-interface-filter@1"):
                     self.assertIn(m, options, f"{m} missing from ordinary Goal options")
 
                 v6_goal.ensure_task(db, run_id)
@@ -330,11 +331,11 @@ class Wave1ProteinDesignLiveChainTests(unittest.TestCase):
                 self.assertIn("items", overview)
 
                 rev = 0
-                for m in ("rfd4-binder-design@2", "mpnn-sequence-design@1", "rosetta-interface-filter@1"):
+                for m in ("rfd4-binder-design@3", "mpnn-sequence-design@3", "rosetta-interface-filter@1"):
                     sel = call("gx_select_capability", {"method": m, "action": "enable", "revision": rev})
                     rev = sel["revision"]
 
-                # Wave 1: Generate complex backbone with rfd4-binder-design@2
+                # Wave 1: Generate complex backbone with rfd4-binder-design@3
                 dec1 = call("gx_decide_revision", {
                     "decision": {
                         "ops": [
@@ -355,7 +356,7 @@ class Wave1ProteinDesignLiveChainTests(unittest.TestCase):
                                 "op": "add_node",
                                 "node": "local:rfd4",
                                 "branch": "local:design-chain",
-                                "capability": "rfd4-binder-design@2",
+                                "capability": "rfd4-binder-design@3",
                                 "inputs": [top7_ref, spec_ref],
                                 "parameters": {
                                     "binder_length_min": 20, "binder_length_max": 30,
@@ -365,13 +366,13 @@ class Wave1ProteinDesignLiveChainTests(unittest.TestCase):
                                 "question": "Generate binder backbone complex against Top7 hotspots A20/A24.",
                             },
                         ],
-                        "rationale": "Stage 1: generate binder complex with rfd4-binder-design@2.",
+                        "rationale": "Stage 1: generate binder complex with rfd4-binder-design@3.",
                     },
                 })
                 branch_id = dec1["aliases"]["local:design-chain"]
                 rfd4_node_id = dec1["aliases"]["local:rfd4"]
                 rfd4_status, rfd4_job_id = _wait_node(db, rfd4_node_id)
-                self.assertEqual(rfd4_status, "SUCCEEDED", f"rfd4@2 failed: {rfd4_status}, {rfd4_job_id}")
+                self.assertEqual(rfd4_status, "SUCCEEDED", f"rfd4@3 failed: {rfd4_status}, {rfd4_job_id}")
 
                 rfd4_proof = manifest.read_manifest(db, rfd4_job_id)
                 rfd4_measured = (rfd4_proof.get("completion") or {}).get("measured") or {}
@@ -388,7 +389,7 @@ class Wave1ProteinDesignLiveChainTests(unittest.TestCase):
                 call2 = lead(db, run_id, state)
                 rfd4_cohort = call2("gx_read_artifact", {"ref": rfd4_cohort_ref})
 
-                self.assertEqual(rfd4_cohort["produced_by"]["capability"], "rfd4-binder-design@2")
+                self.assertEqual(rfd4_cohort["produced_by"]["capability"], "rfd4-binder-design@3")
                 self.assertEqual(rfd4_cohort["denominators"]["hotspots_conditioned"], 2)
                 self.assertEqual(rfd4_cohort["denominators"]["hotspots_not_found"], 0)
                 cand0 = rfd4_cohort["candidates"][0]
@@ -408,7 +409,7 @@ class Wave1ProteinDesignLiveChainTests(unittest.TestCase):
                                 "op": "add_node",
                                 "node": "local:mpnn",
                                 "branch": branch_id,
-                                "capability": "mpnn-sequence-design@1",
+                                "capability": "mpnn-sequence-design@3",
                                 "inputs": [struct_ref, spec_ref],
                                 "parameters": {
                                     "num_sequences": 2, "sampling_temp": 0.1,
@@ -514,7 +515,7 @@ class Wave1ProteinDesignLiveChainTests(unittest.TestCase):
                     "baseline_capability": (bf.get("capability") or {}),
                     "baseline_peak_delta_mib": ((bf.get("measured") or {}).get("gpu") or {}).get("peak_delta_mib"),
                     "baseline_published_outputs": [o.get("output_name") for o in (bf.get("outputs") or [])],
-                    "wave1_v2_published_outputs": sorted(rfd4_pub_by_name),
+                    "wave1_v3_published_outputs": sorted(rfd4_pub_by_name),
                 }
 
             receipt = {
@@ -523,7 +524,7 @@ class Wave1ProteinDesignLiveChainTests(unittest.TestCase):
                 "jobs_total": 3,
                 "same_key_reopen_added_jobs": jobs_after_reopen - jobs_before_reopen,
                 "baseline_rfd4_comparison": baseline_summary,
-                "rfd4_v2": {
+                "rfd4_v3": {
                     "job_id": rfd4_job_id,
                     "status": rfd4_status,
                     "published_outputs": sorted(rfd4_pub_by_name),
@@ -534,7 +535,7 @@ class Wave1ProteinDesignLiveChainTests(unittest.TestCase):
                     "denominators": rfd4_cohort["denominators"],
                     "measured": rfd4_measured,
                 },
-                "mpnn_v1": {
+                "mpnn_v3": {
                     "job_id": mpnn_job_id,
                     "status": mpnn_status,
                     "consumed_structure_sha256_verified": struct_sha in mpnn_in_shas,

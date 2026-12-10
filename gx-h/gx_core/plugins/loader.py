@@ -194,7 +194,8 @@ class _Resolver:
 
 
 def bootstrap(install_root: Path | None = None, catalog_path: Path | None = None,
-              selected: Iterable[Key | Pin] = (), *, frozen_closure: Iterable[Pin] | None = None) -> Registry:
+              selected: Iterable[Key | Pin] = (), *, frozen_closure: Iterable[Pin] | None = None,
+              saved_digests: Iterable[str] = ()) -> Registry:
     """Load exact roots. On restoration only the stored closure can supply dependencies."""
     expected: dict[Key, set[str]] = {}
     for item in selected:
@@ -218,7 +219,8 @@ def bootstrap(install_root: Path | None = None, catalog_path: Path | None = None
     if roots:
         try:
             catalog = Catalog(install_root if install_root is not None else config.HARNESS_ROOT / "plugins" / "installed",
-                              catalog_path if catalog_path is not None else config.CONFIG_DIR / "workflow_packages.json")
+                              catalog_path if catalog_path is not None else config.CONFIG_DIR / "workflow_packages.json",
+                              saved_digests=set(saved_digests).union(*expected.values()))
         except (ValueError, OSError) as exc:
             failures = {key: f"installation catalog: {exc}" for key in roots}
         else:

@@ -644,11 +644,14 @@ def _manifest_for_cap(conn, capability, scope_info=None):
         if scope_info and capability in scope_info.get("selectable", {}):
             from ..capabilities import shipped
             from ..plugins import loader
+            from ..plugins.catalog import Pin
             choice = scope_info["selectable"][capability]
             provider = choice.get("provider")
             if provider and "@" in provider:
                 pid, pver = provider.rsplit("@", 1)
-                loaded = loader.bootstrap(selected=[(pid, pver)])
+                saved_digest = choice.get("provider_digest")
+                owner = Pin(pid, pver, saved_digest) if saved_digest else (pid, pver)
+                loaded = loader.bootstrap(selected=[owner])
                 for pkg in loaded.plugins.values():
                     ref = goal_plugins._methods(pkg).get(capability)
                     if ref is not None:

@@ -106,6 +106,31 @@ class PluginSnapshots(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "duplicate"):
             parse_manifest(duplicate.encode())
 
+    def test_retired_package_can_be_restored_by_its_saved_digest(self):
+        name = "org.test.retired"
+        old = self.package(name)
+        new = self.package(name, version="2.0.0")
+        old_pin = Pin(name, VERSION, package_digest(old))
+        older, current = self.entries
+        self.catalog.write_text(json.dumps({"plugins": [current], "archived_plugins": [older]}))
+
+        self.assertIn((name, VERSION), self.load(name).failures)
+        self.assertEqual(self.load((name, "2.0.0")).get(name, "2.0.0").pin.digest, package_digest(new))
+        restored = bootstrap(self.root, self.catalog, [(name, VERSION)], frozen_closure=[old_pin])
+        self.assertEqual(restored.get(name, VERSION).pin, old_pin)
+        self.assertEqual(bootstrap(self.root, self.catalog, [old_pin]).get(name, VERSION).pin, old_pin)
+        wrong_pin = Pin(name, VERSION, "0" * 64)
+        self.assertIn((name, VERSION), bootstrap(self.root, self.catalog, [wrong_pin]).failures)
+
+        old_source = (old / "plugin.py").read_bytes()
+        (old / "plugin.py").write_text("def register(ctx): return 1\n")
+        self.assertIn((name, VERSION), bootstrap(self.root, self.catalog, [old_pin]).failures)
+        (old / "plugin.py").write_bytes(old_source)
+        from gx_core.plugins.cli import _install
+        _install(old, old_pin.digest, self.root, self.catalog)
+        self.assertEqual(self.load(name).get(name, VERSION).pin, old_pin)
+        self.assertEqual(json.loads(self.catalog.read_bytes())["archived_plugins"], [])
+
     def test_content_digest_depends_on_paths_and_all_file_bytes(self):
         version = self.package("org.test.digest")
         (version / "data").mkdir()

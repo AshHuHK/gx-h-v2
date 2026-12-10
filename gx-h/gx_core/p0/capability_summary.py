@@ -149,7 +149,7 @@ def build_summary(
     # Reuse the exact scoped method projection from catalog_index when catalog grant exists;
     # modules without gx_query_catalog must never hit ScopeDenied during brief construction.
     if is_module and "gx_query_catalog" not in (brief.get("allowed_tools") or ()):
-        installed_by_ref = {m["capability_version"]: m for m in snap.methods}
+        installed_by_ref = {m["capability_version"]: m for m in catalog_index.installed_methods()}
         method_rows = []
         for cap_entry in brief.get("capabilities") or ():
             ref = cap_entry.get("capability_version") if isinstance(cap_entry, dict) else str(cap_entry)

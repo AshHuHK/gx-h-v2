@@ -93,15 +93,23 @@ def package_digest(path: Path) -> str:
 class Catalog:
     """The installation document selects code by path and digest only."""
 
-    def __init__(self, install_root: Path, catalog_path: Path):
+    def __init__(self, install_root: Path, catalog_path: Path, *, saved_digests=(), include_archived=False):
         self.root = Path(os.path.abspath(install_root))
         document = json.loads(Path(catalog_path).read_text(encoding="utf-8"))
         if not isinstance(document, dict) or not isinstance(document.get("plugins", []), list):
             raise ValueError("installation catalog must have a plugins array")
+        # Past releases may restore an exact saved digest after a package leaves the active list.
+        archived = [row for row in document.get("archived_plugins", ())
+                    if isinstance(row, dict) and isinstance(row.get("sha256"), str)
+                    and (include_archived or row["sha256"] in saved_digests)]
+        self.archived_digests = frozenset(row["sha256"] for row in archived)
         self._locations = {}
-        for row in document.get("plugins", []):
+        for row in document.get("plugins", []) + archived:
             if isinstance(row, dict) and isinstance(row.get("path"), str):
                 self._locations.setdefault(row["path"], []).append(row)
+
+    def keys(self) -> tuple[Key, ...]:
+        return tuple(tuple(location.split("/")) for location in self._locations)
 
     def has(self, key: Key) -> bool:
         return "/".join(key) in self._locations

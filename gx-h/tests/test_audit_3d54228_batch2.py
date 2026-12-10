@@ -13,6 +13,7 @@ from gx_core.persistence import store
 from gx_struct_math.conformer import DIGEST_VERSION, conformer_digest, coordinate_facts
 from tests import test_review_claim_dependencies as fixture
 from tests.test_endpoints_enzyme_and_sources import export
+from tests.frozen_method_fixture import frozen_options
 from tests.test_enzyme_pipeline_v3 import _admit_study, _run_review_node, lead, native_state
 from tests.test_phase1_commit1c import _publish_file
 from tests.test_recorded_conformer_digests import STRUCTURE, Settled
@@ -160,6 +161,7 @@ class AuditBatch2EnzymeReviewV7(unittest.TestCase):
             input_files=[{"role": k, "path": str(v)} for k, v in files.items()],
             extra_spec={
                 "capability_collections": ["enzyme_activity"],
+                "capability_options": frozen_options(capability),
                 "run_budget": {
                     "job_submissions": 20,
                     "cpu_seconds": 7200,

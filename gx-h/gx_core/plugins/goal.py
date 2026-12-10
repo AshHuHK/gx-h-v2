@@ -7,7 +7,7 @@ from .. import config, contracts
 from ..capabilities import manifest, registry, shipped
 from ..errors import SchemaInvalid, VersionImmutable
 from . import loader
-from .catalog import Pin
+from .catalog import Catalog, Pin
 from .selection import _references
 
 
@@ -37,7 +37,7 @@ def _methods(plugin):
     return loader.capability_references(plugin, plugin.contributions)
 
 
-def _discover(requested, references, *, module_providers=()):
+def _discover(requested, references, *, module_providers=(), saved_digests=()):
     if not isinstance(references, list):
         raise SchemaInvalid("plugins must be a list of exact provider id@version references")
     explicit = _references(references)
@@ -46,8 +46,9 @@ def _discover(requested, references, *, module_providers=()):
             raise SchemaInvalid("Selecting a Goal provider also requires a capability grant")
         return {}
     path = config.CONFIG_DIR / "workflow_packages.json"
-    roots = explicit or [tuple(row["path"].split("/")) for row in json.loads(path.read_text())["plugins"]]
-    available = loader.bootstrap(selected=roots)
+    roots = explicit or Catalog(config.HARNESS_ROOT / "plugins" / "installed", path,
+                                saved_digests=saved_digests).keys()
+    available = loader.bootstrap(selected=roots, saved_digests=saved_digests)
     if explicit and available.failures:
         raise SchemaInvalid("Requested Goal provider unavailable: " + "; ".join(available.failures.values()))
     legacy = _compatibility()
@@ -85,7 +86,9 @@ def _discover(requested, references, *, module_providers=()):
 def for_start(ctx, requested, references, *, module_catalog=None, required_providers=None):
     """Attach approved bytes, then persist the composition with Run creation before Job admission."""
     owners = [_pin(m["plugin"]) for m in (module_catalog or {}).get("modules", [])]
-    providers = _discover(requested, references, module_providers=[(p.id, p.version) for p in owners])
+    saved_digests = {digest for digest in (required_providers or {}).values() if digest}
+    providers = _discover(requested, references, module_providers=[(p.id, p.version) for p in owners],
+                          saved_digests=saved_digests)
     roots = {package.pin for package, _ in providers.values()}
     pins = sorted(_load(roots).plugins, key=lambda p: (p.id, p.version)) if roots else []
     catalog = []

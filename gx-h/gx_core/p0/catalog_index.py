@@ -12,6 +12,7 @@ from ..capabilities import input_domain, manifest, shipped
 from ..errors import GxError, SchemaInvalid, ScopeDenied
 from ..plugins import goal, loader
 from ..plugins.author_api import _copy_schema
+from ..plugins.catalog import Catalog
 from . import capability_views, catalog_facts, catalog_resources, catalog_taxonomy, catalog_terms, harness_policy, intent, method_health, module_methods, v62_catalog
 
 
@@ -21,9 +22,9 @@ class _InstalledCatalog(NamedTuple):
     skills: tuple
 
 
-def installed_methods():
-    """Return verified public method declarations. A changed install catalogue invalidates the snapshot."""
-    return _snapshot().methods
+def installed_methods(*, registered_only=False):
+    """Physically installed cards include saved releases. New grants use the active registration."""
+    return _snapshot(include_archived=not registered_only).methods
 
 
 def _version_order(value):
@@ -241,13 +242,13 @@ def _compact_env_readiness(readiness: dict | None) -> dict | None:
     return out
 
 
-def _snapshot():
+def _snapshot(*, include_archived=False):
     paths = [config.CONFIG_DIR / name for name in ("workflow_packages.json", "shipped.json", "method_card_taxonomy.json")]
     revisions = tuple(
         (p.stat().st_ino, p.stat().st_size, p.stat().st_mtime_ns) if p.is_file() else (0, 0, 0)
         for p in paths
     )
-    return _installed(config.HARNESS_ROOT, config.CONFIG_DIR, revisions)
+    return _installed(config.HARNESS_ROOT, config.CONFIG_DIR, revisions, include_archived)
 
 
 def _split_tags(value):
@@ -275,9 +276,10 @@ def _method_tag_values(method, key):
 
 
 @lru_cache(maxsize=4)
-def _installed(root, directory, revisions):
-    release = json.loads((directory / "workflow_packages.json").read_text())
-    packages = loader.bootstrap(selected=[tuple(row["path"].split("/")) for row in release["plugins"]])
+def _installed(root, directory, revisions, include_archived=False):
+    path = directory / "workflow_packages.json"
+    catalog = Catalog(root / "plugins" / "installed", path, include_archived=include_archived)
+    packages = loader.bootstrap(catalog.root, path, catalog.keys(), saved_digests=catalog.archived_digests)
     unavailable = ["@".join(key) for key in packages.failures]
     builtins = {c["capability_version"]: c for c in v62_catalog._release_method_cards(unavailable=unavailable, with_dependencies=True)}
     rows = []
@@ -372,6 +374,7 @@ def _installed(root, directory, revisions):
                 card,
                 provider=provider,
                 provider_sha256=package.pin.digest,
+                **({"_archived": True} if package.pin.digest in catalog.archived_digests else {}),
                 aliases=[*aliases, *terms.get("aliases", ())],
                 collections=collections,
                 gx_capability_tags=all_tags,
@@ -828,7 +831,7 @@ def _match_score(row, fields, words, query_text, hits):
     return score
 
 
-def _method_rows(conn, run_id, brief, inputs, active_rows):
+def _method_rows(conn, run_id, brief, inputs, active_rows, *, reference=None):
     scope = brief["scope"]
     survey = False
     allowed = None
@@ -885,6 +888,8 @@ def _method_rows(conn, run_id, brief, inputs, active_rows):
         opt = options.get(cap, {})
         selectable = (opt.get("digest") == digest and opt.get("provider", provider) == provider
                       and opt.get("provider_digest", card.get("provider_sha256")) == card.get("provider_sha256"))
+        if card.get("_archived") and not (granted or selectable or reference == cap):
+            continue
         if allowed is not None and not (granted or survey or selectable):
             continue
         if granted:
@@ -1100,7 +1105,8 @@ def query(conn, run_id, brief, args, inputs):
     active = v62_catalog._methods(conn, run_id, inputs)
     # Build ONE unified visible base set for this (scope, inputs), then narrow by kind/view/taxonomy.
     base_rows = []
-    base_rows.extend(_method_rows(conn, run_id, brief, inputs, active))
+    base_rows.extend(_method_rows(conn, run_id, brief, inputs, active,
+                                  reference=args.get("reference") or args.get("query")))
     if inputs.get("harness_policy") == harness_policy.VERSION:
         from . import knowledge_skills
         installed = _snapshot().skills

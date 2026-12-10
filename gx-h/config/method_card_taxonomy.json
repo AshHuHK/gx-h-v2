@@ -7745,6 +7745,26 @@
         "热稳定性打分",
         "单点稳定性"
       ]
+    },
+    {
+      "capability_version": "macrocycle-boltz2-cofold-eval@7",
+      "provider": "org.gx.macrocycle-cofold-eval@1.3.2",
+      "portable_sha256": "8c53d94ba892031c3262f9f370d19f24dcb6097d07f097436ad7e18c3000d3c1",
+      "provider_sha256": "9c75dbae3712b4b7470de0121316cdea4656a6f439d93c5d36611e3736f9c8fa",
+      "optional_input_roles": [
+        "evaluation_criteria",
+        "parent_cohort"
+      ]
+    },
+    {
+      "capability_version": "macrocycle-boltz2-cofold-eval@6",
+      "provider": "org.gx.macrocycle-cofold-eval@1.3.1",
+      "portable_sha256": "c0d50276678c7b28d6ae596d013161397d77557efea9caae4f63bbfaf38b7f3b",
+      "provider_sha256": "863e3dcba1ff76b23c5757528969f283ce3f312cf94654fd869c844cfabf3b29",
+      "optional_input_roles": [
+        "evaluation_criteria",
+        "parent_cohort"
+      ]
     }
   ]
 }

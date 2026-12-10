@@ -74,7 +74,7 @@ class Wave3MacrocycleOverhaulTests(unittest.TestCase):
         return conn, run_id, brief, inputs
 
     def test_01_all_wave3_plugins_and_playbook_loaded_zero_unavailable(self):
-        snap = catalog_index._snapshot()
+        snap = catalog_index._snapshot(include_archived=True)
         self.assertEqual(snap.unavailable, (), f"Unavailable plugins: {snap.unavailable}")
         by_cap = {m["capability_version"]: m for m in snap.methods}
         for cap, (provider, weight) in WAVE3_METHODS.items():

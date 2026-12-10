@@ -30,7 +30,8 @@
         "self_calibration_controls_absent: @5 omits @4/@6's 3-control (4DJS/7BOB/6RLV) pre-verdict self-calibration gate.",
         "acts_on_semantic_narrowing: @5 declares acts_on={evaluated_entity:'cyclic_peptide_structure'} without fixed_receptor:true."
       ],
-      "historical_bindings_preserved": true
+      "historical_bindings_preserved": true,
+      "default_when_flag_off": "macrocycle-stage1-filter@8"
     },
     "af2-macrocycle-cofold-eval": {
       "default_when_flag_off": "af2-macrocycle-cofold-eval@4",
@@ -131,7 +132,8 @@
       "verified_fallback_versions": [
         "eval-macrocycle-orthogonal-consensus@3",
         "eval-macrocycle-orthogonal-consensus@2"
-      ]
+      ],
+      "default_when_flag_off": "eval-macrocycle-orthogonal-consensus@4"
     },
     "eval-macrocycle-interface-developability": {
       "candidate_newer_version": "eval-macrocycle-interface-developability@4",
@@ -191,7 +193,8 @@
         ]
       },
       "verification_summary": "mpnn-sequence-design@3 (org.gx.seq-mpnn@1.2.0) aligns TargetSpec fixed_residues[].number + scheme=author crosswalk, blocks missing designable chain mapping pre-dispatch (0 jobs), and supports single-chain design; @1 is quarantined for unpinned new tasks while explicit @1/@2 pins remain replayable.",
-      "historical_bindings_preserved": true
+      "historical_bindings_preserved": true,
+      "default_when_flag_off": "mpnn-sequence-design@3"
     },
     "rosetta-interface-filter": {
       "candidate_newer_version": "rosetta-interface-filter@4",
@@ -333,6 +336,15 @@
       "compatibility_confirmed": true,
       "default_when_flag_off": true,
       "verification_summary": "The new binding checks input materials before dispatch; explicitly versioned historical jobs retain their original binding.",
+      "historical_bindings_preserved": true
+    },
+    "rfd4-binder-design": {
+      "default_when_flag_off": "rfd4-binder-design@3",
+      "candidate_newer_version": "rfd4-binder-design@3",
+      "verified_default_version": "rfd4-binder-design@3",
+      "verified_fallback_versions": [],
+      "compatibility_confirmed": true,
+      "verification_summary": "The registered linear Top7 case completed under the original resource declaration and published a cohort and coordinate artifact.",
       "historical_bindings_preserved": true
     }
   }

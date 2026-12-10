@@ -84,10 +84,10 @@ class ScienceHandoffRelease(unittest.TestCase):
             self.assertEqual(params, method["manifest"]["parameter_defaults"])
 
     def test_holo_installed_manifest_attaches_with_registered_scalar_readers(self):
-        capability = "eval-enzyme-holo@2"
+        capability = "eval-enzyme-holo@3"
         with tempfile.TemporaryDirectory() as directory, closing(store.open_store(Path(directory) / "gx.db")) as conn:
             spec = {"project": "handoff", "mode": "goal", "objective": "Check the declared report measures.",
-                    "plugins": ["org.gx.eval-enzyme-holo@1.0.1"], "capabilities": [capability]}
+                    "plugins": ["org.gx.eval-enzyme-holo@1.1.0"], "capabilities": [capability]}
             v6_goal.start(conn, spec, run_key="holo-attachment", current=None)
             report, = registry.candidate(conn, capability)["manifest"]["outputs"]
             measures = report["metric_specs"]

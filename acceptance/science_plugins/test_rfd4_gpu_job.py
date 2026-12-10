@@ -27,6 +27,7 @@ silently, because a GPU test that quietly runs on nothing is worse than no GPU t
 """
 from contextlib import closing
 import hashlib
+import io
 import json
 import os
 from pathlib import Path
@@ -39,8 +40,8 @@ import unittest
 
 ROOT = Path(__file__).resolve().parents[2]
 PLUGIN = "org.gx.model-rfd4"
-VERSION = "1.0.0"
-METHOD = "rfd4-binder-design@1"
+VERSION = "1.3.0"
+METHOD = "rfd4-binder-design@3"
 ENV_ID = "gx-rfd4-proteina"
 SCOPE = "generative_protein_design"
 MATERIAL = ROOT / "acceptance/science_capabilities/structure_controls/materials/1QYS.cif"
@@ -118,6 +119,7 @@ def switch_granted(release_dir):
 def drive(release_dir, work, label, *, gpu_minutes, gpu_jobs):
     """Admit a Run with the given GPU grant and take the node to a terminal state."""
     from acceptance.science_capabilities.recipe_reuse import lead
+    from gx_core.artifacts import ArtifactService
     from gx_core.native_release import native_state
     from gx_core.p0 import manifest, v6_jobs
     from gx_core.persistence import store
@@ -222,6 +224,18 @@ def drive(release_dir, work, label, *, gpu_minutes, gpu_jobs):
             record["cohort_files"] = [str(p.relative_to(state)) for p in found]
             if found:
                 cohort = json.loads(found[-1].read_text(encoding="utf-8"))
+                artifacts = ArtifactService(db)
+                published = {row["output_name"]: row for row in record["outputs"]}
+                record["verified_structure_reads"] = []
+                for candidate in cohort.get("candidates", ()):
+                    structure = candidate["structure"]
+                    row = published[structure["path"]]
+                    output = io.BytesIO()
+                    artifacts.copy_verified(row["artifact_ref"], output, expected_sha256=structure["sha256"])
+                    record["verified_structure_reads"].append({
+                        "path": structure["path"], "artifact_ref": row["artifact_ref"],
+                        "bytes": output.tell(), "sha256": hashlib.sha256(output.getbuffer()).hexdigest(),
+                    })
                 record["cohort"] = {
                     "denominators": cohort.get("denominators"),
                     "conditioning_applied": cohort.get("conditioning_applied"),
@@ -305,6 +319,13 @@ class Rfd4GpuJob(unittest.TestCase):
         # And the cohort is a real one: a structure was generated and the hotspots the spec
         # asked for were the hotspots conditioned.
         cohort = funded.get("cohort") or {}
+        members = funded["verified_structure_reads"]
+        self.assertGreater(len(members), 0)
+        self.assertEqual(len(members), cohort["candidates"])
+        published = {row["output_name"]: row for row in funded["outputs"]}
+        for member in members:
+            row = published[member["path"]]
+            self.assertEqual((member["bytes"], member["sha256"]), (row["bytes"], row["sha256"]))
         self.assertGreaterEqual((cohort.get("denominators") or {}).get("generated", 0), 1, cohort)
         self.assertEqual((cohort.get("denominators") or {}).get("hotspots_conditioned"), 2, cohort)
         self.assertEqual((cohort.get("conditioning_applied") or {}).get("hotspots_not_found"), [],

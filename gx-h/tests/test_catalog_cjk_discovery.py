@@ -49,7 +49,7 @@ class CatalogCjkDiscoveryTests(unittest.TestCase):
         return study, lead
 
     def test_installed_methods_and_skills_index_capability_tags(self):
-        snap = catalog_index._snapshot()
+        snap = catalog_index._snapshot(include_archived=True)
         by_ref = {row["capability_version"]: row for row in snap.methods}
         self.assertIn("环肽设计", by_ref["macrocycle-boltzgen-generate@4"]["gx_capability_tags_zh"])
         self.assertIn("macrocycle_design", by_ref["macrocycle-boltzgen-generate@4"]["gx_capability_tags"])

@@ -63,7 +63,7 @@
     },
     "source": {
       "path": "{harness}/plugins/installed/org.gx.model-rfd4/1.3.0/job-scripts/rfd4_design.py",
-      "sha256": "8c28036604190ae0456c2b56ed21e862f10ffc1ca74d89a6ead54802c162d38c"
+      "sha256": "968bb34bcac4ccefe876f322537c750b44e8b5bf6a671946fbe408eea2c81923"
     },
     "licence": "GX release source. RFdiffusion4 / RFD4-Proteina is a runtime dependency, used through its own rfd4-generate entrypoint.",
     "licence_basis": "RFdiffusion4 / RFD4-Proteina is distributed by the Institute for Protein Design. Its checkpoint bundle is held locally under the station's weights root and is used offline. Public wwPDB archival coordinates and the Chemical Component Dictionary are CC0.",

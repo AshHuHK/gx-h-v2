@@ -221,7 +221,7 @@ def _family_version_facts(row, scope_rows_by_family: dict, routing_families: dic
             facts["version_status"] = "quarantined"
         elif ref == routed_default:
             facts["version_status"] = "verified_default"
-        elif ref in policy["ordered_fallbacks"]:
+        elif ref in policy["ordered_fallbacks"] and not (row.get("_archived") and row.get("status") == "catalog_only"):
             facts["version_status"] = "verified_fallback"
         else:
             facts["version_status"] = "superseded"
@@ -321,6 +321,10 @@ def _installed(root, directory, revisions, include_archived=False):
                 skill_row["views"] = merged_views
             skills.append(skill_row)
         for cap, ref in goal._methods(package).items():
+            archived = catalog.method_archived((package.pin.id, package.pin.version), cap)
+            if archived and not include_archived:
+                provided.add(cap)
+                continue
             method_tags = []
             method_tags_zh = []
             slot_specs = []
@@ -374,7 +378,7 @@ def _installed(root, directory, revisions, include_archived=False):
                 card,
                 provider=provider,
                 provider_sha256=package.pin.digest,
-                **({"_archived": True} if package.pin.digest in catalog.archived_digests else {}),
+                **({"_archived": True} if archived else {}),
                 aliases=[*aliases, *terms.get("aliases", ())],
                 collections=collections,
                 gx_capability_tags=all_tags,

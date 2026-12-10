@@ -410,7 +410,12 @@ def resolve_with_receipt(
     from . import atomic_select
 
     candidate_pool = unquarantined if not historical else matches
-    site_versions = atomic_select._site_access_default_versions().get(requested_cap, set())
+    groups = scope_info.get("pi_method_groups")
+    if groups is None:
+        site_versions = atomic_select._site_access_default_versions().get(requested_cap, set())
+    else:
+        # Named groups record site membership at opening. "*" also contains private grants.
+        site_versions = {ref for name, refs in groups.items() if name != "*" for ref in refs}
     site_matches = sorted(m for m in candidate_pool if m in site_versions)
     if len(site_matches) == 1:
         receipt = {

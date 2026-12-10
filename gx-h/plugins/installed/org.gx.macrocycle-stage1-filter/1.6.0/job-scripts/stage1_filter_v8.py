@@ -563,8 +563,9 @@ def main() -> int:
         rejection_reasons.append(f"forbidden_residue_clearance_violated({forb_viol}, min_d={min_forb_d})")
 
     backbone_assessed = bb_clash_status == "PASS"
+    chirality_satisfied = chiral_verdict in ("PASS", "NOT_APPLICABLE")
     full_geometry_assessed = (
-        chiral_verdict in ("PASS", "NOT_APPLICABLE") and all_atom_clash_status == "PASS"
+        chirality_satisfied and all_atom_clash_status == "PASS"
         and bb_clash_status == "PASS" and cross_status == "PASS"
     )
     geometry_readings = {"chirality": chiral_verdict, "all_atom_clash": all_atom_clash_status,
@@ -736,8 +737,8 @@ def main() -> int:
         ],
         "filters": [
             {"filter": "fixed_receptor_conservation", "passed": receptor_conserved, "capability": CAPABILITY, "measured": receptor_mut_total, "threshold": 0},
-            {"filter": "chirality_tetrahedral_volume", "passed": chiral_verdict == "PASS", "capability": CAPABILITY,
-             "measured": chiral_verdict, "threshold": "PASS", "reason": chirality.get("reason") or chiral_verdict},
+            {"filter": "chirality_tetrahedral_volume", "passed": chirality_satisfied, "capability": CAPABILITY,
+             "measured": chiral_verdict, "threshold": "PASS or NOT_APPLICABLE", "reason": chirality.get("reason") or chiral_verdict},
             {"filter": "closure_bond_and_conn", "passed": bool(bond_ok and conn_ok and oxt_ok), "capability": CAPABILITY, "measured": bond_len, "threshold": str(list(rng))},
             {"filter": "backbone_clash_free", "passed": bb_clash_status == "PASS", "capability": CAPABILITY, "measured": clash_rep["intra_ring_backbone_clash_count"], "threshold": 0},
             {"filter": "all_atom_clash_assessable", "passed": all_atom_clash_status == "PASS", "capability": CAPABILITY, "measured": all_atom_clash_status, "threshold": "PASS"},

@@ -43,6 +43,7 @@ class SignedCohortCounts(unittest.TestCase):
             files[label] = work / (label + ".json")
             files[label].write_text(json.dumps(dict(assay, cohorts=[], stage_cohorts=rows)))
         state, rid = _admit_study(work, run_key="counts", goal="Review observed enzyme activity.",
+                                 frozen_method="glycosidase-activity-review@6",
                                  input_files=[dict(role=k, path=str(p)) for k, p in files.items()],
                                  extra_spec={"capability_collections": ["enzyme_activity"]})
         self.enterContext(native_state(state))

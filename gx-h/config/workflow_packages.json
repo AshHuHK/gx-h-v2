@@ -273,22 +273,6 @@
       "sha256": "b25d3c6f757e6739757243fbf2aa276003e258c8c80ebd4ae19d7a85edd1ff6d"
     },
     {
-      "path": "org.gx.glycosidase-activity/1.2.0",
-      "sha256": "e61420aadba33a72de5f52d87e4474c4a9443e63d3aacf28b9eb958134f15f96"
-    },
-    {
-      "path": "org.gx.glycosidase-activity/1.3.0",
-      "sha256": "2d22db91b052e5552889325ea1e058964a71b50f6607c753bf07573e8cc1727c"
-    },
-    {
-      "path": "org.gx.glycosidase-activity/1.4.0",
-      "sha256": "2a2d5d6a3f56eda9edd6cdae2b6adfa1addbbfa164805cf4c186b4d63e03722c"
-    },
-    {
-      "path": "org.gx.glycosidase-activity/1.5.0",
-      "sha256": "2e5f9a1eff41a9d3db986bf982530de7dd9a0076c7e38f9a1d2a2d0df728e072"
-    },
-    {
       "path": "org.gx.glycosidase-activity/1.7.0",
       "sha256": "b545c5d029c94e16afd12f8cb836f8b32a9ae0fd4226f9011bfd16902d443b59"
     },
@@ -322,7 +306,7 @@
     },
     {
       "path": "org.gx.model-rfd4/1.3.0",
-      "sha256": "35e6216473ffc8d7f9e4dd14beb2698a8a4de14cc1cec2e4c2b8fa99813553c3"
+      "sha256": "9863bf3c36a0cedb921734aefbea5139b3ab7b07cc4f1386d7ed843c2b3b333f"
     },
     {
       "path": "org.gx.macrocycle-rfpeptides/1.0.0",
@@ -461,10 +445,6 @@
       "sha256": "c86ff9834466a57bfaf2b3e67cfa9b1a8d778cb62348ce3cd1f270b9ab62d7b6"
     },
     {
-      "path": "org.gx.macrocycle-stage1-filter/1.4.0",
-      "sha256": "3b32c5c79d82c77965c60ac9b8bcdff1819eb2d52785d749c2f29596e25b55ba"
-    },
-    {
       "path": "org.gx.eval-cards.macrocycle/1.1.0",
       "sha256": "d68272566a4d4b4f5a3a56379120acd11de057a19b1cbcfa5a1f3206641fa1c2"
     },
@@ -486,7 +466,7 @@
     },
     {
       "path": "org.gx.macrocycle-stage1-filter/1.6.0",
-      "sha256": "ed28bb46f8dd157679ed73a77e69279933b8f912dbb5e92c2c2605ded183dea2"
+      "sha256": "9fdc83f308eb5a0a2fedf7e58479aa1cae5c94a5ef7fadc514a25e6990e28907"
     },
     {
       "path": "org.gx.eval-cards.macrocycle/1.4.1",
@@ -529,10 +509,6 @@
       "sha256": "d65102a1a17af3bc6d25a12d34ccd013e87925c9a13a8ad5b08819168b09fb70"
     },
     {
-      "path": "org.gx.enzyme-epistasis/1.2.0",
-      "sha256": "daa9c63812ab61d73a8994cf3f015b93755201b381f93b00880a7dd9a68f0846"
-    },
-    {
       "path": "org.gx.enzyme-epistasis/1.7.0",
       "sha256": "9be8bbeef8494a0351e5c692c28c8cbb1e65de5fe03edb7b3bb5081621c82254"
     },
@@ -563,10 +539,6 @@
     {
       "path": "org.gx.eval-enzyme-holo/1.1.0",
       "sha256": "714697dde14da4bf90c352b4d8ffb8bee9e0245702fdbd3dbd54b3a21659f6ae"
-    },
-    {
-      "path": "org.gx.eval-enzyme-holo/1.0.0",
-      "sha256": "094533fa06d26ae7293fc387c8a2a792accec14771db390f5fb799c22403d6fd"
     },
     {
       "path": "org.gx.knowledge.enzyme-discovery-design-playbook/1.0.0",
@@ -601,6 +573,17 @@
       "sha256": "8e414502cecb164e806516b6aca2b2fce6c637ccb8f66181a2d9f23e77c4acda"
     }
   ],
+  "archived_methods": {
+    "org.gx.enzyme-epistasis/1.0.0": [
+      "enzyme-epistasis-review@1"
+    ],
+    "org.gx.enzyme-epistasis/1.1.0": [
+      "enzyme-epistasis-review@2"
+    ],
+    "org.gx.eval-cards.macrocycle/1.1.0": [
+      "eval-macrocycle-orthogonal-consensus@2"
+    ]
+  },
   "archived_plugins": [
     {
       "path": "org.gx.model-rfd4/1.0.0",
@@ -649,6 +632,34 @@
     {
       "path": "org.gx.macrocycle-cofold-eval/1.3.0",
       "sha256": "536cdbe26389cd5f4364c27d13c7f172f4ec2362481c86fc6ee7295d22996085"
+    },
+    {
+      "path": "org.gx.glycosidase-activity/1.2.0",
+      "sha256": "e61420aadba33a72de5f52d87e4474c4a9443e63d3aacf28b9eb958134f15f96"
+    },
+    {
+      "path": "org.gx.glycosidase-activity/1.3.0",
+      "sha256": "2d22db91b052e5552889325ea1e058964a71b50f6607c753bf07573e8cc1727c"
+    },
+    {
+      "path": "org.gx.glycosidase-activity/1.4.0",
+      "sha256": "2a2d5d6a3f56eda9edd6cdae2b6adfa1addbbfa164805cf4c186b4d63e03722c"
+    },
+    {
+      "path": "org.gx.glycosidase-activity/1.5.0",
+      "sha256": "2e5f9a1eff41a9d3db986bf982530de7dd9a0076c7e38f9a1d2a2d0df728e072"
+    },
+    {
+      "path": "org.gx.macrocycle-stage1-filter/1.4.0",
+      "sha256": "3b32c5c79d82c77965c60ac9b8bcdff1819eb2d52785d749c2f29596e25b55ba"
+    },
+    {
+      "path": "org.gx.enzyme-epistasis/1.2.0",
+      "sha256": "daa9c63812ab61d73a8994cf3f015b93755201b381f93b00880a7dd9a68f0846"
+    },
+    {
+      "path": "org.gx.eval-enzyme-holo/1.0.0",
+      "sha256": "094533fa06d26ae7293fc387c8a2a792accec14771db390f5fb799c22403d6fd"
     }
   ],
   "packages": [
@@ -927,9 +938,6 @@
       "org.gx.model-colabdesign@2.0.0": [
         "colabdesign-macrocycle-design@1"
       ],
-      "org.gx.macrocycle-stage1-filter@1.4.0": [
-        "macrocycle-stage1-filter@6"
-      ],
       "org.gx.eval-cards.macrocycle@1.4.0": [
         "eval-macrocycle-profile-freeze@2"
       ],
@@ -940,7 +948,6 @@
         "eval-macrocycle-interface-developability@1"
       ],
       "org.gx.eval-cards.macrocycle@1.1.0": [
-        "eval-macrocycle-orthogonal-consensus@2",
         "eval-macrocycle-interface-developability@2"
       ],
       "org.gx.seq-mpnn@1.2.0": [
@@ -1115,15 +1122,15 @@
       "org.gx.seq-ligandmpnn@1.0.0": [
         "ligandmpnn-enzyme-design@1"
       ],
-      "org.gx.eval-enzyme-holo@1.0.0": [
-        "eval-enzyme-holo@1"
-      ],
       "org.gx.enzyme-epistasis@1.4.0": [
         "enzyme-sa-mpnn@3",
         "enzyme-thermompnn@3"
       ],
       "org.gx.eval-enzyme-holo@1.1.0": [
         "eval-enzyme-holo@3"
+      ],
+      "org.gx.enzyme-epistasis@1.7.0": [
+        "enzyme-epistasis-review@5"
       ]
     },
     "enzyme_activity": {
@@ -1139,17 +1146,13 @@
         "dltkcat-activity@2",
         "glycosidase-activity-review@2"
       ],
-      "org.gx.glycosidase-activity@1.2.0": [
-        "glycosidase-activity-review@3"
-      ],
       "org.gx.enzyme-panel@1.0.0": [
         "enzyme-panel-build@1"
       ],
       "org.gx.enzyme-epistasis@1.0.0": [
         "enzyme-catapro@1",
         "enzyme-catpred@1",
-        "enzyme-dltkcat@1",
-        "enzyme-epistasis-review@1"
+        "enzyme-dltkcat@1"
       ],
       "org.gx.seq-ligandmpnn@1.0.1": [
         "ligandmpnn-enzyme-design@2"
@@ -1157,33 +1160,15 @@
       "org.gx.seq-ligandmpnn@1.0.0": [
         "ligandmpnn-enzyme-design@1"
       ],
-      "org.gx.eval-enzyme-holo@1.0.0": [
-        "eval-enzyme-holo@1"
-      ],
-      "org.gx.enzyme-epistasis@1.1.0": [
-        "enzyme-epistasis-review@2"
-      ],
-      "org.gx.enzyme-epistasis@1.2.0": [
-        "enzyme-epistasis-review@3"
-      ],
       "org.gx.enzyme-epistasis@1.3.0": [
         "enzyme-catapro@3",
         "enzyme-catpred@3",
         "enzyme-dltkcat@3"
       ],
-      "org.gx.glycosidase-activity@1.3.0": [
-        "glycosidase-activity-review@4"
-      ],
       "org.gx.enzyme-epistasis@1.6.0": [
         "enzyme-catapro@4",
         "enzyme-catpred@4",
         "enzyme-dltkcat@4"
-      ],
-      "org.gx.glycosidase-activity@1.4.0": [
-        "glycosidase-activity-review@5"
-      ],
-      "org.gx.glycosidase-activity@1.5.0": [
-        "glycosidase-activity-review@6"
       ],
       "org.gx.eval-enzyme-holo@1.1.0": [
         "eval-enzyme-holo@3"

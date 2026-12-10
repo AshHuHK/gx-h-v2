@@ -36,6 +36,7 @@ class ReviewClaimDependencies(unittest.TestCase):
             path.write_text(json.dumps(context if target_declared else {k:v for k,v in context.items() if k != "target_endpoint"}))
             inputs[f"context_{temp}"] = path
         self.state, self.run = _admit_study(self.directory, run_key="paired-source",
+            frozen_method="glycosidase-activity-review@4",
             goal="Compare the available measured evidence and predictions.",
             input_files=[{"role": role, "path": str(path)} for role, path in inputs.items()],
             extra_spec={"capability_collections": ["enzyme_activity"]})

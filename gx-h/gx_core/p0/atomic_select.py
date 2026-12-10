@@ -123,6 +123,8 @@ def authorized_scope(
 
     goal_caps = set(json.loads(goal_row["capabilities_json"] or "{}"))
     run_disabled = explicitly_disabled_run(conn, run_id)
+    inputs = v62_catalog._inputs(conn, run_id)
+    shared = {"is_banned": _is_banned, "pi_method_groups": inputs.get("pi_method_groups")}
 
     if module is not None:
         grant = json.loads(module["grant_json"])
@@ -145,7 +147,7 @@ def authorized_scope(
             "enabled": enabled,
             "selectable": selectable,
             "disabled": disabled,
-            "is_banned": _is_banned,
+            **shared,
             "revision": grant.get("local_binding_revision", 0),
         }
 
@@ -156,11 +158,9 @@ def authorized_scope(
             "enabled": enabled,
             "selectable": {},
             "disabled": run_disabled,
-            "is_banned": _is_banned,
+            **shared,
             "revision": capability_views.current(conn, run_id)["revision"],
         }
-    run_row = conn.execute("SELECT inputs_json FROM runs WHERE run_id=?", (run_id,)).fetchone()
-    inputs = json.loads(run_row[0])["inputs"] if run_row else {}
     raw_options = capability_views.active_options(conn, run_id, inputs)
     selectable = {
         c: pin for c, pin in raw_options.items()
@@ -170,7 +170,7 @@ def authorized_scope(
         "enabled": enabled,
         "selectable": selectable,
         "disabled": run_disabled,
-        "is_banned": _is_banned,
+        **shared,
         "revision": capability_views.current(conn, run_id)["revision"],
     }
 

@@ -52,6 +52,11 @@ NEW_PACKAGES = (
     "org.gx.knowledge.enzyme-discovery-design-playbook/1.0.0",
 )
 
+
+def _release_pins(locations):
+    catalog = Catalog.current(include_archived=True)
+    return [catalog.verified(tuple(path.split("/"))).pin for path in locations]
+
 # Novel 32-aa synthetic esterase domain (NOT P32356/P26208/Q72LF2) with cleaved 10-aa signal peptide:
 # Full parent length = 42 aa; structure resolves parent positions 11..42 as author residues 1..32 (offset = -10).
 # Catalytic triad at parent pos 15 (auth 5, SER), pos 20 (auth 10, ASP), pos 25 (auth 15, HIS).
@@ -192,9 +197,9 @@ class TestEnzymeStage2And3Plugins(unittest.TestCase):
         # 3. Every package in workflow_packages.json verifies cleanly
         wp_path = config.CONFIG_DIR / "workflow_packages.json"
         wp = json.loads(wp_path.read_text(encoding="utf-8"))
-        cat = Catalog(PLUGINS, wp_path)
+        cat = Catalog(PLUGINS, wp_path, include_archived=True)
         verified = {}
-        for row in wp["plugins"]:
+        for row in [*wp["plugins"], *wp["archived_plugins"]]:
             pid, ver = row["path"].split("/", 1)
             pkg = cat.verified((pid, ver))
             self.assertEqual(pkg.pin.digest, row["sha256"])
@@ -222,8 +227,8 @@ class TestEnzymeStage2And3Plugins(unittest.TestCase):
             for prov in ssa[coll]:
                 self.assertFalse(prov.startswith(("org.gx.enzyme-panel", "org.gx.enzyme-epistasis", "org.gx.enzyme-atlas", "org.gx.seq-ligandmpnn", "org.gx.eval-enzyme-holo")))
 
-        # 6. CLI `bin/gx-p0 plugin verify` passes on all 6 new packages
-        refs = [p.replace("/", "@") for p in NEW_PACKAGES]
+        # The CLI verifies today's registered packages; historical package bytes were checked above.
+        refs = [row["path"].replace("/", "@") for row in wp["plugins"]]
         proc = subprocess.run(
             [sys.executable, "-B", str(ROOT / "bin/gx-p0"), "plugin", "verify", *refs],
             capture_output=True, text=True, timeout=60,
@@ -232,7 +237,9 @@ class TestEnzymeStage2And3Plugins(unittest.TestCase):
         self.assertEqual(json.loads(proc.stdout)["failures"], {})
 
         # 7. Exact ROLES order parity vs manifest argv_template input_roles on all 12 new capabilities
-        loaded = plugin_loader.bootstrap(selected=[tuple(r.split("/")) for r in NEW_PACKAGES if not r.startswith("org.gx.knowledge.")])
+        method_packages = [r for r in NEW_PACKAGES if not r.startswith("org.gx.knowledge.")]
+        loaded = plugin_loader.bootstrap(selected=_release_pins(method_packages))
+        self.assertEqual(loaded.failures, {})
         for pkg in loaded.plugins.values():
             for cap_ver, ref in goal_plugins._methods(pkg).items():
                 bundle = shipped._package_bundle(pkg, ref)
@@ -760,7 +767,8 @@ class TestEnzymeStage2And3Plugins(unittest.TestCase):
             self.assertEqual(rep_leak["overall_verdict"], "REJECTED_BLIND_FOLD_LEAKAGE")
 
             # 4g. Negative 6: Non-enzyme macrocycle TargetSpec rejected by eval-enzyme-holo@1 AND ligandmpnn-enzyme-design@1
-            loaded = plugin_loader.bootstrap(selected=[("org.gx.eval-enzyme-holo", "1.0.0"), ("org.gx.seq-ligandmpnn", "1.0.0")])
+            loaded = plugin_loader.bootstrap(selected=_release_pins(("org.gx.eval-enzyme-holo/1.0.0",
+                                                                   "org.gx.seq-ligandmpnn/1.0.0")))
             pkg_holo = next(p for p in loaded.plugins.values() if p.manifest.id == "org.gx.eval-enzyme-holo")
             hooks = pkg_holo.contributions.goal_methods["eval-enzyme-holo@1"]
             class _FakeCtx:

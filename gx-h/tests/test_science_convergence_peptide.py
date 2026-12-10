@@ -270,7 +270,11 @@ class PeptideConvergence(unittest.TestCase):
                 self.assertEqual((out / "passing-candidate.cif").exists(), disposition == "PROMOTABLE")
                 if label == "glycine":
                     self.assertEqual(qc["chirality"]["verdict"], "NOT_APPLICABLE")
-                    self.assertEqual(cohort["candidates"][0]["verdicts"]["chirality_verdict"], "N/A")
+                    candidate = cohort["candidates"][0]
+                    self.assertEqual(candidate["verdicts"]["chirality_verdict"], "N/A")
+                    self.assertTrue(candidate["verdicts"]["passed_all"])
+                    chirality_filter = next(f for f in candidate["filters"] if f["filter"] == "chirality_tetrahedral_volume")
+                    self.assertEqual((chirality_filter["measured"], chirality_filter["passed"]), ("NOT_APPLICABLE", True))
                 if label == "inverted":
                     self.assertEqual(qc["chirality"]["verdict"], "CONTRADICTED")
                 if label == "second_receptor":

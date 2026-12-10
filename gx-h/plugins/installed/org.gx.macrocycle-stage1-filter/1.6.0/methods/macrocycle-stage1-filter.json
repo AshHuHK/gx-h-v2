@@ -70,7 +70,7 @@
     },
     "source": {
       "path": "{harness}/plugins/installed/org.gx.macrocycle-stage1-filter/1.6.0/job-scripts/stage1_filter_v8.py",
-      "sha256": "010fbf46d9635c5c13259e9893a990a05580e6d70aa698804bc9ab2c3671af16"
+      "sha256": "a04e29d39e821e321d98e2462f01978360c041cc4f35d4b66c6e3b97a0c1cff1"
     },
     "licence": "GX release source. Control structures are public wwPDB coordinates.",
     "licence_basis": "Pure Python standard-library deterministic filter backed by gx_struct_math.",

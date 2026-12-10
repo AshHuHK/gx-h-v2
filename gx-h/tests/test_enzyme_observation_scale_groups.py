@@ -40,6 +40,7 @@ class EnzymeObservationScales(unittest.TestCase):
         files["measurements"] = directory / "measurements.json"
         files["measurements"].write_text(json.dumps(dict(doc, cohorts=[], stage_cohorts=samples)))
         state, run = _admit_study(directory, run_key="observation-scales", goal="Review a residual activity table.",
+                                  frozen_method="glycosidase-activity-review@6",
                                   input_files=[{"role": k, "path": str(v)} for k, v in files.items()],
                                   extra_spec={"capability_collections": ["enzyme_activity"]})
         self.enterContext(native_state(state))

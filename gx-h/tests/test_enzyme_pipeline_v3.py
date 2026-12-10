@@ -42,6 +42,7 @@ if str(HARNESS) not in sys.path:
     sys.path.insert(0, str(HARNESS))
 
 from acceptance.science_capabilities import recipe_reuse
+from tests.frozen_method_fixture import frozen_options
 from tests.scripted_read_transport import complete
 from gx_core import config
 from gx_core.artifacts import ArtifactService
@@ -115,7 +116,8 @@ def _flag_env(*, all_three_on: bool):
                 os.environ[k] = val
 
 
-def _admit_study(work: Path, *, run_key: str, goal: str, input_files: list[dict], extra_spec: dict | None = None):
+def _admit_study(work: Path, *, run_key: str, goal: str, input_files: list[dict],
+                 extra_spec: dict | None = None, frozen_method: str | None = None):
     state = work / "state"
     grant = work / f"grant-{run_key}.json"
     spec = {
@@ -136,6 +138,8 @@ def _admit_study(work: Path, *, run_key: str, goal: str, input_files: list[dict]
     }
     if extra_spec:
         spec.update(extra_spec)
+    if frozen_method is not None:
+        spec["capability_options"] = frozen_options(frozen_method)
     grant.write_text(json.dumps(spec, indent=2), encoding="utf-8")
     buf = io.StringIO()
     with patch.object(p0_cli, "run_until_stopped", side_effect=lambda db, _, rid, timeout: p0_cli.snapshot(db, rid)), \
@@ -283,6 +287,7 @@ class EnzymePipelineV3Tests(unittest.TestCase):
             state, rid = _admit_study(
                 work,
                 run_key="nth1-v3-dual-paths",
+                frozen_method=REVIEW_V3,
                 goal="Evaluate Nth1 (P32356) variants for 60 C, pH 7.0, minute-30 continuous trehalose catalysis.",
                 input_files=input_files,
             )
@@ -485,6 +490,7 @@ class EnzymePipelineV3Tests(unittest.TestCase):
             state, rid = _admit_study(
                 work,
                 run_key="p26208-stage-separation",
+                frozen_method=REVIEW_V3,
                 goal="Audit P26208 laminaribiose kinetics (60 C, pH 5.5, 5 min) against initial-rate and preheat targets.",
                 input_files=input_files,
             )
@@ -797,6 +803,7 @@ class EnzymePipelineV3Tests(unittest.TestCase):
                     state, rid = _admit_study(
                         sub_work,
                         run_key=f"nth1-conflict-{label}",
+                        frozen_method=REVIEW_V3,
                         goal=f"Verify conflicting enzyme material ({label}) is refused.",
                         input_files=input_files,
                     )
@@ -829,13 +836,15 @@ class EnzymePipelineV3Tests(unittest.TestCase):
     def test_05_version_routing_and_collections_default_off_vs_formal_on_explicit_and_replay(self):
         """B.7: Check enzyme_activity collection, site authorization, taxonomy card, formal routing ON -> @3,
         routing OFF -> single/site-unique/selection_required, explicit @2, and historical replay."""
-        # 1) Collection & default_site discovery include @3 alongside @2 and @1 (none deleted!)
+        # Fresh collections offer the registered successor. The saved @3 grant identifies its original package.
         scope_default = capability_views.freeze_scope({
             "discovery_policy": capability_views.DISCOVERY_POLICY,
             "harness_policy": harness_policy.VERSION,
         })
         by_m = {r["method"]: r for r in scope_default["capability_options"]}
-        self.assertIn(REVIEW_V3, by_m)
+        current = version_routing.family_declaration("glycosidase-activity-review")["verified_default"]
+        self.assertIn(current, by_m)
+        self.assertNotIn(REVIEW_V3, by_m)
         self.assertIn(REVIEW_V2, by_m)
         self.assertIn("glycosidase-activity-review@1", by_m)
 
@@ -845,15 +854,17 @@ class EnzymePipelineV3Tests(unittest.TestCase):
             "capability_collections": ["enzyme_activity"],
         })
         col_by_m = {r["method"]: r for r in scope_col["capability_options"]}
-        self.assertEqual(col_by_m[REVIEW_V3]["digest"], by_m[REVIEW_V3]["digest"])
-        self.assertEqual(col_by_m[REVIEW_V3]["provider"], "org.gx.glycosidase-activity@1.2.0")
+        self.assertEqual(col_by_m[current]["digest"], by_m[current]["digest"])
+        self.assertNotIn(REVIEW_V3, col_by_m)
+        archived, = frozen_options(REVIEW_V3)
+        self.assertEqual(archived["provider"], "org.gx.glycosidase-activity@1.2.0")
 
         # Verify method_card_taxonomy.json matches exact portable_sha256 & provider_sha256 without weight hacks
         tax = json.loads((config.CONFIG_DIR / "method_card_taxonomy.json").read_text(encoding="utf-8"))
         entries = {e["capability_version"]: e for e in tax.get("entries", [])}
         self.assertIn(REVIEW_V3, entries)
-        self.assertEqual(entries[REVIEW_V3]["portable_sha256"], by_m[REVIEW_V3]["digest"])
-        self.assertEqual(entries[REVIEW_V3]["provider_sha256"], by_m[REVIEW_V3]["provider_digest"])
+        self.assertEqual(entries[REVIEW_V3]["portable_sha256"], archived["digest"])
+        self.assertEqual(entries[REVIEW_V3]["provider_sha256"], archived["provider_digest"])
         self.assertNotIn("selection_weight", entries[REVIEW_V3])
 
         # Verify global feature_flags.json remains default OFF
@@ -1067,6 +1078,7 @@ class EnzymePipelineV3Tests(unittest.TestCase):
                     state, rid = _admit_study(
                         work,
                         run_key=f"c2a-nth1-{int(all_on)}",
+                        frozen_method=REVIEW_V3,
                         goal="评估 Nth1 (P32356) 变体在 60 °C、pH 7 下第 30 分钟连续海藻糖催化速率。",
                         input_files=input_files,
                     )

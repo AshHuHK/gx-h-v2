@@ -104,6 +104,7 @@ class SignedOldReview(unittest.TestCase):
         files["review_context"] = work / "context.json"
         files["review_context"].write_text(json.dumps(_nth1_context_doc()))
         state, run = _admit_study(work, run_key="old-stages", goal="Compare the measured stages with the predictions.",
+                                  frozen_method="glycosidase-activity-review@4",
                                   input_files=[{"role": role, "path": str(path)} for role, path in files.items()],
                                   extra_spec={"capability_collections": ["enzyme_activity"]})
         self.enterContext(native_state(state))

@@ -8,11 +8,8 @@ the spec names.
 
 Three things in here exist because getting them wrong is silent rather than loud.
 
-Numbering. The upstream contig (``A10-60``) and the upstream selection path
-(``sel('A/*/[45, 46, 82]')``) both address residues by the structure's author numbering.
-This reads the same author numbering out of the structure and reports every residue it
-matched, so a hotspot aimed at the wrong index space shows up as a hotspot that was not
-found rather than as a binder pointed somewhere else.
+Numbering. For mmCIF inputs the AtomWorks coordinate reader uses label_seq_id.
+The receipt reports matches in that same numbering scheme.
 
 Absent hotspots. A requested hotspot that is not in the target would otherwise be dropped
 on the floor, and the run would succeed having conditioned on fewer sites than asked. That

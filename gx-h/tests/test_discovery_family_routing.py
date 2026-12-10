@@ -190,6 +190,52 @@ class DiscoveryFamilyRoutingTests(unittest.TestCase):
                 self.assertIn("eval-protein-binder-standard@4", refs)
                 self.assertNotIn("eval-protein-binder-standard@3", refs)
 
+    def test_retired_fallback_displays_according_to_the_current_grant(self):
+        ref = "macrocycle-boltz2-cofold-eval@5"
+        for saved, scope_status, version_status in (
+            ((), "catalog_only", "superseded"),
+            ((ref,), "selectable", "verified_fallback"),
+        ):
+            with self.subTest(saved=saved):
+                conn, run_id, brief, _ = self._open_gabarap_run(past=saved)
+                card = v62_catalog.query(conn, run_id, brief, {"reference": ref})
+                self.assertEqual((card["status"], card["version_status"]), (scope_status, version_status))
+                self.assertEqual(card["verified_default_version"], "macrocycle-boltz2-cofold-eval@7")
+
+    def test_missing_default_does_not_reintroduce_retired_fallbacks(self):
+        cases = {
+            "macrocycle-stage1-filter": (6,),
+            "glycosidase-activity-review": (3, 4, 5, 6),
+            "enzyme-epistasis-review": (1, 2, 3),
+            "eval-enzyme-holo": (1,),
+            "eval-macrocycle-orthogonal-consensus": (2,),
+        }
+        scope = capability_views.freeze_scope({
+            "capability_collections": ["macrocycle_design", "enzyme_activity", "enzyme_stability", "protein_design"],
+        })
+        fresh = {row["method"] for row in scope["capability_options"]}
+        old_refs = [f"{family}@{version}" for family, versions in cases.items() for version in versions]
+        saved_scope = capability_views.freeze_scope({
+            "capability_collections": [], "capability_options": frozen_options(*old_refs),
+        })
+        saved = dict(enabled=set(), disabled=set(), is_banned=lambda _: False,
+                     selectable={row["method"] for row in saved_scope["capability_options"]})
+        for family, versions in cases.items():
+            current = version_routing.family_declaration(family)["verified_default"]
+            retired = {f"{family}@{version}" for version in versions}
+            with self.subTest(family=family):
+                self.assertIn(current, fresh)
+                self.assertFalse(fresh & retired)
+                available = dict(enabled=set(), selectable=fresh - {current}, disabled={current}, is_banned=lambda _: False)
+                for formal in (True, False):
+                    resolved, choices, _, _ = version_routing.resolve_with_receipt(
+                        family, available, flag_overrides={"enable_formal_version_routing": formal})
+                    self.assertNotIn(resolved, retired)
+                    self.assertFalse(set(choices) & retired)
+                resolved, _, _, _ = version_routing.resolve_with_receipt(
+                    family, saved, flag_overrides={"enable_formal_version_routing": True})
+                self.assertEqual(resolved, f"{family}@{versions[-1]}")
+
     def test_registered_cofold_cards_show_the_input_forms_their_workers_accept(self):
         from gx_core.capabilities import shipped
         from gx_core.plugins import goal
@@ -472,10 +518,10 @@ class DiscoveryFamilyRoutingTests(unittest.TestCase):
             [current],
         )
         g4_detail = v62_catalog.query(conn, run_id, brief, {"kind": "method", "reference": "glycosidase-activity-review@4"})
-        self.assertEqual(g4_detail["version_status"], "verified_fallback")
+        self.assertEqual((g4_detail["status"], g4_detail["version_status"]), ("catalog_only", "superseded"))
         self.assertEqual(g4_detail["verified_default_version"], current)
 
-        # Bare yeast-reaction-index dispatch still routes to @3 / site_unique_default; explicit @4 stays allowed.
+        # The current site grant can use the reaction index and inspect the retired activity review.
         r_yri, _, ref_yri, rec_yri = version_routing.resolve_with_receipt(
             "yeast-reaction-index", fresh_scope, conn=conn, run_id=run_id
         )
@@ -483,24 +529,29 @@ class DiscoveryFamilyRoutingTests(unittest.TestCase):
         self.assertIsNone(ref_yri)
         self.assertEqual(rec_yri["resolution_source"], "site_unique_default")
 
-        r_g4, _, ref_g4, rec_g4 = version_routing.resolve_with_receipt(
+        r_g4, _, ref_g4, _ = version_routing.resolve_with_receipt(
             "glycosidase-activity-review@4", fresh_scope, conn=conn, run_id=run_id
         )
-        self.assertEqual(r_g4, "glycosidase-activity-review@4")
-        self.assertIsNone(ref_g4)
-        self.assertEqual(rec_g4["resolution_source"], "explicit_pin")
+        self.assertIsNone(r_g4)
+        self.assertEqual(ref_g4, "outside_scope")
 
         # --- Historical (4ad2bfb-like) authorization: glycosidase only @1..@4, yeast-reaction-index @2/@3 ---
-        archived_activities = {f"glycosidase-activity-review@{v}" for v in (1, 2, 3, 4)}
         hist_opts = {ref: option for ref, option in fresh_opts.items()
-                     if ref != "yeast-reaction-index@1" and
-                     (not ref.startswith("glycosidase-activity-review@") or ref in archived_activities)}
+                     if ref != "yeast-reaction-index@1" and not ref.startswith("glycosidase-activity-review@")}
+        historical_activities = frozen_options(*(f"glycosidase-activity-review@{v}" for v in (1, 2, 3, 4)))
+        hist_opts.update({pin["method"]: pin for pin in historical_activities})
         hist_scope = {
             "enabled": set(),
             "selectable": set(hist_opts),
             "disabled": set(),
             "is_banned": lambda _c: False,
         }
+        r_g4, _, ref_g4, rec_g4 = version_routing.resolve_with_receipt(
+            "glycosidase-activity-review@4", hist_scope, conn=conn, run_id=run_id
+        )
+        self.assertEqual(r_g4, "glycosidase-activity-review@4")
+        self.assertIsNone(ref_g4)
+        self.assertEqual(rec_g4["resolution_source"], "explicit_pin")
         with patch.object(capability_views, "active_options", return_value=hist_opts):
             h_hist = v62_catalog.query(conn, run_id, brief, {"kind": "method", "query": "horizyn1-author-search", "limit": 10})
             h_item = next(it for it in h_hist["items"] if it["reference"].startswith("horizyn1-author-search@"))

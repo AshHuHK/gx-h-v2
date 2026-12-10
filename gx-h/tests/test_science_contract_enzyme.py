@@ -24,6 +24,7 @@ class EnzymeScienceContract(unittest.TestCase):
         inputs["context"] = directory / "context.json"
         inputs["context"].write_text(json.dumps(_nth1_context_doc()))
         state, run = _admit_study(directory, run_key="contract-endpoint", goal="Assess the paired timepoint rate.",
+                                  frozen_method="glycosidase-activity-review@4",
                                   input_files=[{"role": role, "path": str(path)} for role, path in inputs.items()])
         self.enterContext(native_state(state))
         db = self.enterContext(closing(store.open_store(state / "gx.db")))

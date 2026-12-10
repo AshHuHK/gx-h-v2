@@ -22,19 +22,25 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from contextlib import closing
+from unittest.mock import patch
 
 from acceptance.v622.test_close import SurveyedStudy
 from gx_core import contracts
 from gx_core.capabilities import environments
 from gx_core.domain import clock
 from gx_core.p0 import (
+    atomic_select,
+    capability_views,
     catalog_index,
+    pi_method_scope,
     schema as p0_schema,
     upgrade_flags,
     version_routing,
 )
 from gx_core.persistence import store
 from gx_core.plugins.catalog import Catalog, package_digest
+from tests.frozen_method_fixture import frozen_options
 
 ROOT = Path(__file__).resolve().parents[2]
 GX_H = ROOT / "gx-h"
@@ -238,17 +244,71 @@ class TestTrack1RfpeptidesAndPlaybook(unittest.TestCase):
         res_dis, _, _, _ = version_routing.resolve_with_receipt("rfpeptides-macrocycle-design", scope_v2_disabled)
         self.assertEqual(res_dis, "rfpeptides-macrocycle-design@1")
 
-        # 1e. Other families under default flags retain original behavior (selection_required when multiple unquarantined)
-        for fam, vers in (
-            ("macrocycle-stage1-filter", {"macrocycle-stage1-filter@4", "macrocycle-stage1-filter@6", "macrocycle-stage1-filter@7"}),
-            ("macrocycle-boltzgen-generate", {"macrocycle-boltzgen-generate@3", "macrocycle-boltzgen-generate@4"}),
-            ("glycosidase-activity-review", {"glycosidase-activity-review@2", "glycosidase-activity-review@3"}),
-        ):
-            sc = {"enabled": vers, "selectable": {}, "disabled": set(), "is_banned": lambda c: False}
-            other_res, other_choices, other_refusal, _ = version_routing.resolve_with_receipt(fam, sc)
-            self.assertIsNone(other_res, f"Unexpected default-off routing for {fam}: {other_res}")
-            self.assertEqual(other_refusal, "selection_required")
-            self.assertEqual(set(other_choices), vers)
+        # 1e. Before retirement, each family had multiple site choices in this Run.
+        # Reopen its saved grant without inventing a prior node that chose a version.
+        groups = {
+            "macrocycle_design": [
+                "macrocycle-stage1-filter@4", "macrocycle-stage1-filter@6", "macrocycle-stage1-filter@7",
+                "macrocycle-boltzgen-generate@3", "macrocycle-boltzgen-generate@4",
+            ],
+            "enzyme_activity": ["glycosidase-activity-review@2", "glycosidase-activity-review@3"],
+        }
+        methods = sorted(ref for refs in groups.values() for ref in refs)
+        frozen = capability_views.freeze_scope({"capability_collections": [], "capability_options": frozen_options(*methods)})
+        rid = "gxr_original_site_choices"
+        with tempfile.TemporaryDirectory() as td:
+            db = Path(td) / "gx.db"
+            with closing(_open_standalone_db(db)) as conn:
+                with store.transaction(conn, transaction_owner="t1_7b", operation="seed", run_id=rid) as tx:
+                    _seed_run(tx, rid, {"inputs": {
+                        "method_scope": frozen,
+                        "method_scope_policy": pi_method_scope.POLICY_WORKING_PLAN,
+                        "pi_method_groups": {**groups, "*": methods},
+                    }})
+                    tx.execute(
+                        "INSERT INTO v6_goals(run_id, goal_version, goal, status, capabilities_json, materials_json, limits_json) "
+                        "VALUES(?,1,'Saved grant','OPEN','{}','[]','{}')", (rid,))
+            with closing(store.open_store(db)) as conn:
+                goal = conn.execute("SELECT * FROM v6_goals WHERE run_id=?", (rid,)).fetchone()
+                scope = atomic_select.authorized_scope(conn, rid, goal, scope="run")
+                self.assertEqual(set(scope["selectable"]), set(methods))
+                for family in sorted({ref.split("@")[0] for ref in methods}):
+                    with self.subTest(family=family):
+                        res, choices, refusal, _ = version_routing.resolve_with_receipt(family, scope, conn=conn, run_id=rid)
+                        self.assertIsNone(res)
+                        self.assertEqual(refusal, "selection_required")
+                        self.assertEqual(set(choices), {ref for ref in methods if ref.startswith(family + "@")})
+
+    def test_site_defaults_use_named_groups_and_preserve_legacy_grants(self) -> None:
+        family = "macrocycle-stage1-filter"
+        first, second = methods = [f"{family}@4", f"{family}@6"]
+        grant = capability_views.freeze_scope({"capability_collections": [], "capability_options": frozen_options(*methods)})
+        cases = (
+            ("saved_named_group", {"macrocycle_design": [first], "*": methods}, first),
+            ("private_grants_only", {"*": methods}, None),
+            ("legacy_no_groups", None, second),
+        )
+        with tempfile.TemporaryDirectory() as td, closing(_open_standalone_db(Path(td) / "gx.db")) as conn:
+            for rid, groups, expected in cases:
+                with self.subTest(rid=rid):
+                    inputs = {"method_scope": grant, "method_scope_policy": pi_method_scope.POLICY_WORKING_PLAN}
+                    if groups is not None:
+                        inputs["pi_method_groups"] = groups
+                    with store.transaction(conn, transaction_owner="track1", operation="seed", run_id=rid) as tx:
+                        _seed_run(tx, rid, {"inputs": inputs})
+                        tx.execute(
+                            "INSERT INTO v6_goals(run_id, goal_version, goal, status, capabilities_json, materials_json, limits_json) "
+                            "VALUES(?,1,'Saved grant','OPEN','{}','[]','{}')", (rid,))
+                    goal = conn.execute("SELECT * FROM v6_goals WHERE run_id=?", (rid,)).fetchone()
+                    scope = atomic_select.authorized_scope(conn, rid, goal, scope="run")
+                    self.assertEqual(set(scope["selectable"]), set(methods))
+                    with patch.object(atomic_select, "_site_access_default_versions", return_value={family: {second}}):
+                        selected, choices, refusal, receipt = version_routing.resolve_with_receipt(family, scope, conn=conn, run_id=rid)
+                    self.assertEqual(selected, expected)
+                    if expected is None:
+                        self.assertEqual((set(choices), refusal, receipt), (set(methods), "selection_required", None))
+                    else:
+                        self.assertEqual((choices, refusal, receipt["resolution_source"]), ([], None, "site_unique_default"))
 
     def test_02_live_new_run_catalog_reads_playbook_2_2_0_and_dispatch_routes_rfpeptides_v2(self) -> None:
         with tempfile.TemporaryDirectory(prefix="gx-t1-7b-live-") as td:

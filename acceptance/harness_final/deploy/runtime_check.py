@@ -43,11 +43,13 @@ def main():
             pins=host_policy.native_role_pins(doc)
             roles[model+"@"+(floor or "default")]=dict(sorted(pins.items()))
     registry=root/"gx-h/config/workflow_packages.json"
-    packages=json.loads(registry.read_bytes())["plugins"]
-    registered = {row["path"]: row["sha256"] for row in packages}
-    if len(registered) != len(packages):
+    catalog=json.loads(registry.read_bytes())
+    registered = {row["path"]: row["sha256"] for row in catalog["plugins"]}
+    packages = [*catalog["plugins"], *catalog.get("archived_plugins", [])]
+    installed = {row["path"]: row["sha256"] for row in packages}
+    if len(installed) != len(packages):
         raise ValueError("Duplicate installed package registrations.")
-    for name, expected_pin in registered.items():
+    for name, expected_pin in installed.items():
         actual_pin = package_digest(root / "gx-h/plugins/installed" / name)
         if actual_pin != expected_pin:
             raise ValueError(f"Installed bytes for {name} give {actual_pin}, expected {expected_pin}.")
@@ -65,7 +67,7 @@ def main():
               "gx-h/config/workflow_packages.json","gx-h/config/science_site_access.json",
               "gx-h/config/codex_project_role_pins.json","gx-h/contracts/CONTRACT_SHA")},
         "contract":hashes["__combined__"],"schema":hashes["db_schema.sql"],
-        "native_role_pins_verified":roles,"registered_plugins":registered,"installed_package_digests_verified":len(registered),
+        "native_role_pins_verified":roles,"registered_plugins":registered,"installed_package_digests_verified":len(installed),
         "archives":archives}
     print(json.dumps(out,indent=2))
 

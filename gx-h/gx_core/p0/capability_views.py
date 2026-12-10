@@ -9,6 +9,7 @@ from ..domain import ids
 from ..errors import DependencyUnmet, SchemaInvalid, ScopeDenied, StaleRevision, VersionImmutable
 from ..persistence import store
 from ..plugins import goal
+from ..plugins.catalog import Catalog
 from ..plugins.manifest import check_identity
 
 EVENT = "research.capabilities.changed"
@@ -118,7 +119,8 @@ def new_pins(conn, rid):
     missing = {ref: provider for ref, provider in declared.items() if ref not in saved}
     if not missing:
         return []
-    return [catalog_pin(row) for row in catalog_index.installed_methods(registered_only=True)
+    # These exact prospective choices were frozen when the Goal was admitted.
+    return [catalog_pin(row) for row in catalog_index.installed_methods()
             if row["capability_version"] in missing and row["provider"] == missing[row["capability_version"]]]
 
 
@@ -197,8 +199,12 @@ def freeze_scope(spec):
     installed = catalog_index.installed_methods(registered_only=True) if explicit or names else ()
     choices = {}
     unresolved = []
+    catalog = Catalog.current() if any("digest" not in choice for choice in explicit.values()) else None
     for ref, choice in explicit.items():
         if "digest" not in choice:
+            if catalog.method_archived(tuple(choice["provider"].split("@")), ref):
+                unresolved.append(dict(choice))
+                continue
             # The operator authorized this pair. The catalog owner binds its first verified bytes.
             choices[ref] = choice
             continue

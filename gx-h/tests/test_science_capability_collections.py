@@ -14,6 +14,59 @@ from tests.test_v62_modules_publication import Scenario
 
 
 class GoalMethodCollections(unittest.TestCase):
+    def test_retirement_keeps_the_replacement_in_the_same_research_collection(self):
+        options = views.freeze_scope({"capability_collections": ["enzyme_stability"]})["capability_options"]
+        offered = [p["method"] for p in options if p["method"].startswith("enzyme-epistasis-review@")]
+        self.assertEqual(offered, ["enzyme-epistasis-review@5"])
+
+    def test_retiring_one_method_preserves_its_sibling_and_exact_historical_choice(self):
+        from gx_core.plugins import goal
+        from tests.frozen_method_fixture import frozen_options
+
+        retired = "eval-macrocycle-orthogonal-consensus@2"
+        sibling = "eval-protein-binder-standard@2"
+        saved, = frozen_options(retired)
+        provider = saved["provider"]
+        prospective = {"method": retired, "provider": provider}
+        fresh = views.freeze_scope({"discovery_policy": views.DISCOVERY_POLICY,
+                                    "capability_options": [prospective]})
+        self.assertEqual(fresh["capability_options"], [])
+        self.assertEqual(fresh["unavailable_options"], [prospective])
+        self.assertIn(sibling, goal._discover([sibling], [provider]))
+        # A pin for a sibling in the same package only authorizes that specific method.
+        with self.assertRaisesRegex(SchemaInvalid, retired):
+            goal._discover([retired, sibling], [provider], required_providers={sibling: saved["provider_digest"]})
+        restored = goal._discover([retired], [provider], required_providers={retired: saved["provider_digest"]})
+        self.assertEqual(restored[retired][0].pin.digest, saved["provider_digest"])
+
+    def test_goal_lookup_keeps_local_methods_and_restores_only_frozen_providers(self):
+        from gx_core.capabilities import registry, shipped
+        from gx_core.errors import CapabilityNotApproved
+        from gx_core.p0.driver import context
+        from gx_core.plugins import goal
+        from tests.frozen_method_fixture import frozen_options
+
+        retired = "glycosidase-activity-review@4"
+        directory = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        ctx = context(self.enterContext(closing(store.open_store(directory / "old.sqlite"))))
+        with self.assertRaisesRegex(CapabilityNotApproved, retired):
+            goal.for_start(ctx, [retired], [])
+        saved, = frozen_options(retired)
+        rows, _ = goal.for_start(ctx, [retired], [], required_providers={retired: saved["provider_digest"]})
+        self.assertEqual(rows[0]["plugin"]["sha256"], saved["provider_digest"])
+        with self.assertRaisesRegex(SchemaInvalid, retired):
+            goal.for_start(ctx, [retired], [])
+
+        # A locally authored method with the same reference carries its own provenance.
+        local = context(self.enterContext(closing(store.open_store(directory / "authored.sqlite"))))
+        shipped.ensure(local, shipped.ARTIFACT_ANALYSIS)
+        bundle = registry.candidate(local.conn, shipped.ARTIFACT_ANALYSIS)["bundle"]
+        bundle["manifest"]["capability_id"], bundle["manifest"]["version"] = retired.split("@")
+        registry.register_candidate(local, bundle)
+        rows, _ = goal.for_start(local, [retired], [])
+        self.assertEqual(rows[0]["capability_version"], retired)
+        self.assertNotIn("plugin", rows[0])
+
     def test_public_research_command_freezes_default_options_and_resumes(self):
         state = Path(self.enterContext(tempfile.TemporaryDirectory()))
         args = SimpleNamespace(command="research", state=state, run_key="public", run_id=None,

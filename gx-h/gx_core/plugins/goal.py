@@ -6,6 +6,7 @@ import json
 from .. import config, contracts
 from ..capabilities import manifest, registry, shipped
 from ..errors import SchemaInvalid, VersionImmutable
+from ..governance import assets
 from . import loader
 from .catalog import Catalog, Pin
 from .selection import _references
@@ -37,7 +38,7 @@ def _methods(plugin):
     return loader.capability_references(plugin, plugin.contributions)
 
 
-def _discover(requested, references, *, module_providers=(), saved_digests=()):
+def _discover(requested, references, *, module_providers=(), required_providers=None):
     if not isinstance(references, list):
         raise SchemaInvalid("plugins must be a list of exact provider id@version references")
     explicit = _references(references)
@@ -45,9 +46,10 @@ def _discover(requested, references, *, module_providers=(), saved_digests=()):
         if set(explicit) - set(module_providers):
             raise SchemaInvalid("Selecting a Goal provider also requires a capability grant")
         return {}
-    path = config.CONFIG_DIR / "workflow_packages.json"
-    roots = explicit or Catalog(config.HARNESS_ROOT / "plugins" / "installed", path,
-                                saved_digests=saved_digests).keys()
+    saved = required_providers or {}
+    saved_digests = {digest for digest in saved.values() if digest}
+    catalog = Catalog.current(saved_digests=saved_digests)
+    roots = explicit or catalog.keys()
     available = loader.bootstrap(selected=roots, saved_digests=saved_digests)
     if explicit and available.failures:
         raise SchemaInvalid("Requested Goal provider unavailable: " + "; ".join(available.failures.values()))
@@ -58,9 +60,13 @@ def _discover(requested, references, *, module_providers=(), saved_digests=()):
     used = set(module_providers)
     for cap in requested:
         matches = []
+        archived_choice = False
         for pkg in available.plugins.values():
             ref = _methods(pkg).get(cap)
             if ref is None:
+                continue
+            if catalog.method_archived((pkg.pin.id, pkg.pin.version), cap) and saved.get(cap) != pkg.pin.digest:
+                archived_choice = archived_choice or (pkg.pin.id, pkg.pin.version) in explicit
                 continue
             # Static workflow packages may refer to a shipped method without providing its behavior.
             if not explicit and pkg.contributions.workflows and ref == cap and cap not in pkg.contributions.goal_methods:
@@ -75,8 +81,8 @@ def _discover(requested, references, *, module_providers=(), saved_digests=()):
         if matches:
             pkg, _ = provided[cap] = matches[0]
             used.add((pkg.pin.id, pkg.pin.version))
-        elif cap in release["capabilities"] and cap not in standalone:
-            raise SchemaInvalid(f"No installed Goal provider for {cap}; its shipped worker needs a provider")
+        elif cap not in standalone and (cap in release["capabilities"] or archived_choice):
+            raise SchemaInvalid(f"No installed Goal provider for {cap}; the method needs a registered provider")
     if set(explicit) - used:
         raise SchemaInvalid("Selected Goal plugin supplies none of the requested capabilities: "
                             + ", ".join("@".join(key) for key in sorted(set(explicit) - used)))
@@ -86,20 +92,23 @@ def _discover(requested, references, *, module_providers=(), saved_digests=()):
 def for_start(ctx, requested, references, *, module_catalog=None, required_providers=None):
     """Attach approved bytes, then persist the composition with Run creation before Job admission."""
     owners = [_pin(m["plugin"]) for m in (module_catalog or {}).get("modules", [])]
-    saved_digests = {digest for digest in (required_providers or {}).values() if digest}
     providers = _discover(requested, references, module_providers=[(p.id, p.version) for p in owners],
-                          saved_digests=saved_digests)
+                          required_providers=required_providers)
     roots = {package.pin for package, _ in providers.values()}
     pins = sorted(_load(roots).plugins, key=lambda p: (p.id, p.version)) if roots else []
     catalog = []
     receipts = []
     for cap in requested:
-        manifest.parse_capability_version(cap)
+        name, version = manifest.parse_capability_version(cap)
         package, ref = providers.get(cap, (None, cap))
         required = (required_providers or {}).get(cap)
         if required and (not package or package.pin.digest != required):
             raise VersionImmutable("Installed provider differs from the package frozen for this Goal")
         receipt = shipped.attach(ctx, ref, package=package)
+        if package is None and cap not in shipped.MANIFESTS:
+            owner = assets.get(ctx.conn, name, version, kind=registry.ASSET_KIND)["source"].get("installed_package")
+            if owner and Catalog.current().method_archived((owner["id"], owner["version"]), cap):
+                raise SchemaInvalid(f"No registered Goal provider for the installed asset {cap}")
         view = registry.candidate(ctx.conn, cap)
         method = view["manifest"]
         descriptor = {"method": method.get("method_card"), "inputs": manifest.ordered_input_roles(method),

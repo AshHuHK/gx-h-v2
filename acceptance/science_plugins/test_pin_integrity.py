@@ -24,7 +24,6 @@ Both cases are checked, because a guard that only ever passes protects nothing: 
 tree must be clean and its pins must reproduce, and a planted ``.pyc`` in a copy must move the
 digest and be reported.
 """
-import json
 from pathlib import Path
 import shutil
 import sys
@@ -36,7 +35,7 @@ INSTALLED = ROOT / "gx-h/plugins/installed"
 PINS = ROOT / "gx-h/config/workflow_packages.json"
 
 sys.path.insert(0, str(ROOT / "gx-h"))
-from gx_core.plugins.catalog import package_digest  # noqa: E402
+from gx_core.plugins.catalog import Catalog, package_digest  # noqa: E402
 
 
 def bytecode_under(root):
@@ -47,6 +46,9 @@ def bytecode_under(root):
 
 
 class PinIntegrity(unittest.TestCase):
+    def setUp(self):
+        self.catalog = Catalog(INSTALLED, PINS, include_archived=True)
+
     def test_no_bytecode_is_installed_beside_a_plugin(self):
         """A .pyc here enters the digest, and no other layer reports it."""
         found = bytecode_under(INSTALLED)
@@ -63,24 +65,15 @@ class PinIntegrity(unittest.TestCase):
 
     def test_every_pin_reproduces_from_its_package(self):
         """The recorded digest is the digest of the bytes on disk."""
-        document = json.loads(PINS.read_text(encoding="utf-8"))
-        pinned = {row["path"]: row["sha256"] for row in document["plugins"]}
-        self.assertTrue(pinned, "workflow_packages.json pins no packages")
-        drifted = {}
-        for path, recorded in sorted(pinned.items()):
-            package = INSTALLED / path
-            if not package.is_dir():
-                drifted[path] = "pinned but not installed"
-                continue
-            observed = package_digest(package)
-            if observed != recorded:
-                drifted[path] = {"pinned": recorded, "observed": observed}
-        self.assertEqual(drifted, {}, drifted)
+        keys = self.catalog.keys()
+        self.assertTrue(keys, "workflow_packages.json pins no packages")
+        for key in keys:
+            with self.subTest(package=key):
+                self.catalog.verified(key)
 
     def test_every_installed_package_is_pinned(self):
-        """The other direction: an installed package nothing pins is not selectable."""
-        document = json.loads(PINS.read_text(encoding="utf-8"))
-        pinned = {row["path"] for row in document["plugins"]}
+        """Every on-disk package has a pin for active use or archive replay."""
+        pinned = {"/".join(key) for key in self.catalog.keys()}
         installed = {f"{plugin.name}/{version.name}"
                      for plugin in INSTALLED.iterdir() if plugin.is_dir()
                      for version in plugin.iterdir() if version.is_dir()}
@@ -94,15 +87,13 @@ class PinIntegrity(unittest.TestCase):
         to refuse, and a test that leaves the tree it guards in the state it forbids is worse
         than no test.
         """
-        document = json.loads(PINS.read_text(encoding="utf-8"))
-        sample = sorted(row["path"] for row in document["plugins"])[0]
+        sample = self.catalog.verified(min(self.catalog.keys()))
         with tempfile.TemporaryDirectory() as scratch:
-            copy = Path(scratch) / "installed" / sample
-            shutil.copytree(INSTALLED / sample, copy)
+            copy = Path(scratch) / "installed" / sample.pin.id / sample.pin.version
+            shutil.copytree(sample.directory, copy)
             self.assertEqual(bytecode_under(copy.parent), [], "the copy started polluted")
             clean = package_digest(copy)
-            self.assertEqual(clean, {row["path"]: row["sha256"]
-                                     for row in document["plugins"]}[sample],
+            self.assertEqual(clean, sample.pin.digest,
                              "a plain copy of a package must carry its pinned digest")
 
             cache = copy / "__pycache__"

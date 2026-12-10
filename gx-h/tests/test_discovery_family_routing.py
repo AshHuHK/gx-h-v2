@@ -209,7 +209,7 @@ class DiscoveryFamilyRoutingTests(unittest.TestCase):
             "enzyme-epistasis-review": (1, 2, 3),
             "eval-enzyme-holo": (1,),
             "eval-macrocycle-orthogonal-consensus": (2,),
-            "eval-macrocycle-interface-developability": (1, 2, 4),
+            "eval-macrocycle-interface-developability": (1, 2, 4, 5),
         }
         scope = capability_views.freeze_scope({
             "capability_collections": ["macrocycle_design", "enzyme_activity", "enzyme_stability", "protein_design"],

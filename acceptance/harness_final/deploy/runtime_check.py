@@ -49,12 +49,12 @@ def check_boltz_init_patch(root):
     targets=[]
     for target in seen:
         text=target.read_text(encoding="utf-8",errors="replace")
-        has_fast="torch.nn.init.trunc_normal_" in text
+        has_fast="torch.nn.init.trunc_normal_" in text and "generator=_private_generator(" in text
         has_slow="truncnorm.rvs(" in text
         if has_slow or not has_fast:
             raise ValueError(
-                f"Boltz initialize.py at {target} still uses slow scipy truncnorm.rvs (can stall Boltz-2 "
-                f"loading for ~40 min). Apply {patch_file}: "
+                f"Boltz initialize.py at {target} does not match the fast private-generator trunc_normal_init_ "
+                f"patch (unpatched scipy truncnorm.rvs can stall Boltz-2 loading for ~40 min). Apply {patch_file}: "
                 f"git -C {target.parents[4]} apply {patch_file}"
             )
         targets.append({"path":str(target),"sha256":digest(target),"status":"applied"})

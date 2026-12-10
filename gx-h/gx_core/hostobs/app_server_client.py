@@ -198,6 +198,11 @@ class StdioTransport:
         return tuple(key.fd for key in self._selector.get_map().values() if key.events & selectors.EVENT_READ)
 
     @property
+    def has_buffered_stdout(self) -> bool:
+        """True when already-read bytes wait in the transport's stdout buffer."""
+        return bool(self._stdout)
+
+    @property
     def cleanup_pending(self) -> bool:
         return self._closed and not self._cleanup_complete
 
@@ -207,7 +212,9 @@ class StdioTransport:
         index = self._stdout.find(b"\n", self._stdout_scan_from)
         self._stdout_scan_from = len(self._stdout) if index < 0 else index
         if self._stdout_scan_from >= self.max_message_bytes:
-            raise AppServerFrameTooLarge("App Server message exceeded bound")
+            raise AppServerFrameTooLarge(
+                f"App Server message exceeded bound (>={self._stdout_scan_from} bytes, limit {self.max_message_bytes})"
+            )
         return index
 
     def _io(self, deadline: float) -> bool:
@@ -390,6 +397,7 @@ class AppServerClient:
                  transport: Transport | None = None,
                  on_notification: Callable[[ReceivedMessage], None] | None = None,
                  on_server_request: Callable[[ReceivedMessage], Any] | None = None,
+                 retain_event: Callable[[ReceivedMessage], bool] | None = None,
                  default_timeout: float = 30.0, tool_processing_timeout: float = 300.0,
                  max_message_bytes: int = 16 * 1024 * 1024,
                  max_inbound_message_bytes: int | None = None,
@@ -410,6 +418,7 @@ class AppServerClient:
         self._transport = transport
         self.on_notification = on_notification
         self.on_server_request = on_server_request
+        self._retain_event = retain_event
         self.default_timeout = _duration(default_timeout)
         self.tool_processing_timeout = _duration(tool_processing_timeout)
         self.max_message_bytes, self.max_pending, self.max_events = max_message_bytes, max_pending, max_events
@@ -436,6 +445,31 @@ class AppServerClient:
     @property
     def transport(self) -> Transport | None:
         return self._transport
+
+    @property
+    def is_closed(self) -> bool:
+        return self._closed
+
+    @property
+    def has_buffered_events(self) -> bool:
+        return bool(self._events)
+
+    @property
+    def has_buffered_input(self) -> bool:
+        return bool(getattr(self._transport, "has_buffered_stdout", False))
+
+    def drain_events(self) -> int:
+        """Discard already-delivered events waiting in the pull queue without replaying callbacks."""
+        count = len(self._events)
+        self._events.clear()
+        return count
+
+    def pump_once(self, *, timeout: float | None = None, poll_interval: float | None = None) -> bool:
+        """Read and process at most one inbound frame; return False on poll_interval wakeup."""
+        self._ready(reading=True)
+        deadline = self._deadline(timeout)
+        poll_at = self._deadline(poll_interval) if poll_interval is not None else None
+        return self._pump(deadline, poll_at=poll_at)
 
     def start(self) -> AppServerClient:
         if self._closed:
@@ -623,7 +657,9 @@ class AppServerClient:
             if not isinstance(line, bytes) or not line.endswith(b"\n"):
                 raise AppServerProtocolError("transport returned an incomplete JSON line")
             if len(line) > self.max_inbound_message_bytes:
-                raise AppServerFrameTooLarge("App Server message exceeded bound")
+                raise AppServerFrameTooLarge(
+                    f"App Server message exceeded bound ({len(line)} > {self.max_inbound_message_bytes} bytes)"
+                )
             try:
                 message = json.loads(line.decode("utf-8"), object_pairs_hook=_pairs,
                     parse_float=_finite_float, parse_constant=lambda value: (_ for _ in ()).throw(ValueError(value)))
@@ -677,11 +713,13 @@ class AppServerClient:
             if len(self._history) > self.max_pending:
                 del self._history[next(iter(self._history))]
             return True
-        if len(self._events) >= self.max_events:
-            primary = AppServerProtocolError("App Server event queue exceeded bound")
-            self._close_preserving(primary)
-            raise primary
-        self._events.append(received)
+        keep = self._retain_event is None or self._retain_event(received)
+        if keep:
+            if len(self._events) >= self.max_events:
+                primary = AppServerProtocolError("App Server event queue exceeded bound")
+                self._close_preserving(primary)
+                raise primary
+            self._events.append(received)
         if self._callbacks_paused:
             if (len(self._deferred_events) >= self.max_events or
                     self._deferred_bytes + self._last_frame_bytes > self.max_message_bytes):

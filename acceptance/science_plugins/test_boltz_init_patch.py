@@ -73,6 +73,35 @@ class BoltzInitPatchTests(unittest.TestCase):
                 self.assertEqual(applied["status"], "applied")
                 self.assertEqual(len(applied["targets"]), 1)
 
+    def test_03_private_generator_isolates_global_torch_rng_and_avoids_duplicate_tensors(self) -> None:
+        boltz_py = ROOT.parent / "science-root/conda/envs/boltz2_latest/bin/python"
+        if not (STATION_BOLTZ.is_dir() and boltz_py.is_file()):
+            self.skipTest("boltz2_latest runtime not provisioned on this checkout")
+        probe = """
+import math, torch
+from boltz.model.layers.initialize import trunc_normal_init_, _TRUNCNORM_STD_2
+
+torch.manual_seed(1729)
+expected_next = float(torch.rand(1).item())
+
+torch.manual_seed(1729)
+w1 = torch.empty(64, 64, dtype=torch.float32)
+w2 = torch.empty(64, 64, dtype=torch.float32)
+trunc_normal_init_(w1, scale=1.0, fan="fan_in")
+trunc_normal_init_(w2, scale=1.0, fan="fan_in")
+actual_next = float(torch.rand(1).item())
+
+assert actual_next == expected_next, f"Global Torch RNG advanced: {actual_next} != {expected_next}"
+assert not torch.equal(w1, w2), "Consecutive same-shaped tensors received identical weights!"
+std = math.sqrt(1.0 / 64.0) / _TRUNCNORM_STD_2
+limit = 2.0 * std + 1e-6
+assert float(w1.abs().max().item()) <= limit and float(w2.abs().max().item()) <= limit
+print("RNG_ISOLATION_OK")
+"""
+        proc = subprocess.run([str(boltz_py), "-B", "-c", probe], capture_output=True, text=True, timeout=60)
+        self.assertEqual(proc.returncode, 0, proc.stderr + proc.stdout)
+        self.assertIn("RNG_ISOLATION_OK", proc.stdout)
+
 
 if __name__ == "__main__":
     unittest.main()

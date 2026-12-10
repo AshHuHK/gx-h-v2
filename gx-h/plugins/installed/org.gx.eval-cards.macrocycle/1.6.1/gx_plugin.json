@@ -1,0 +1,29 @@
+{
+  "id": "org.gx.eval-cards.macrocycle",
+  "version": "1.6.1",
+  "api_version": "1.0",
+  "kind": "bundle",
+  "entrypoint": "plugin:register",
+  "gx_compat": ">=3.0,<4.0",
+  "dependencies": [],
+  "labels": {
+    "gx_capability_collections": "macrocycle_design,protein_design",
+    "gx_catalog_aliases": "Macrocycle Interface Developability EC4,大环肽界面物理与可开发性评测卡,环肽界面打分,eval-macrocycle-interface-developability,PyRosetta cyclic ddG",
+    "gx_capability_tags": "eval_card,macrocycle_evaluation,macrocycle_design,protein_design,interface_physics,developability,pyrosetta,cyclic_ddg,dalphaball,sap",
+    "gx_capability_tags_zh": "评测卡,环肽评测标准,大环肽评测,界面物理打分,可开发性评估",
+    "gx_science_io": "predicted complex .cif|.pdb + gx.target_spec/1|2 -> gx.eval_card_developability/2"
+  },
+  "extensions": [
+    {
+      "id": "eval-macrocycle-interface-developability",
+      "contract": "capability",
+      "version": "6.0"
+    },
+    {
+      "id": "eval-macrocycle-interface-developability-binding",
+      "contract": "goal_method",
+      "version": "6.0"
+    }
+  ],
+  "description": "Cyclic-aware PyRosetta interface physics and developability card declaring derived analysis output nature and signed gx.science_handoff/1 port purposes."
+}

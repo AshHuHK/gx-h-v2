@@ -473,8 +473,8 @@
       "sha256": "d57c951c8f6eb563b2555bba51549e0aec574110352450067243337eb68321b0"
     },
     {
-      "path": "org.gx.eval-cards.macrocycle/1.6.0",
-      "sha256": "19afd2099e7a1a6ac7870d031028080209d88be172034cfd3b762e0966f0c1fd"
+      "path": "org.gx.eval-cards.macrocycle/1.6.1",
+      "sha256": "a3feb0f1523ec82f39f1563858c618a11c7dceb72feeffbe0cf43ad4e084dd19"
     },
     {
       "path": "org.gx.eval-cards.macrocycle/1.4.0",
@@ -668,6 +668,10 @@
     {
       "path": "org.gx.eval-cards.macrocycle/1.4.1",
       "sha256": "f55819c05aa49393e3ccb5c56bd988fafa24d15714f195ffbb7889b74db7a871"
+    },
+    {
+      "path": "org.gx.eval-cards.macrocycle/1.6.0",
+      "sha256": "19afd2099e7a1a6ac7870d031028080209d88be172034cfd3b762e0966f0c1fd"
     }
   ],
   "packages": [
@@ -963,8 +967,8 @@
       "org.gx.biophys-filter@1.3.0": [
         "rosetta-interface-filter@3"
       ],
-      "org.gx.eval-cards.macrocycle@1.6.0": [
-        "eval-macrocycle-interface-developability@5"
+      "org.gx.eval-cards.macrocycle@1.6.1": [
+        "eval-macrocycle-interface-developability@6"
       ],
       "org.gx.eval-cards.macrocycle@1.3.0": [
         "eval-protein-binder-standard@4"

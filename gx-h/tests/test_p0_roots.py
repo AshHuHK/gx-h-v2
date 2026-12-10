@@ -311,32 +311,56 @@ class DurableRoots(unittest.TestCase):
             with Roots(self.conn, run_id=self.run, cwd=self.tmp.name, argv=["codex", "app-server"]):
                 pass
         self.assertGreaterEqual(ctor.call_args.kwargs.get("max_inbound_message_bytes", 0), 128 * 1024 * 1024)
+        retain = ctor.call_args.kwargs.get("retain_event")
+        self.assertTrue(callable(retain))
+        self.assertTrue(retain(ReceivedMessage(1, {"method": "turn/started", "params": {}})))
+        self.assertTrue(retain(ReceivedMessage(2, {"method": "turn/completed", "params": {}})))
+        self.assertFalse(retain(ReceivedMessage(3, {"method": "item/agentMessage/delta", "params": {}})))
 
-    def test_poll_drains_all_buffered_client_events(self):
+    def test_poll_drains_events_and_services_multiple_pools_via_public_client_api(self):
         from collections import deque
 
-        def fake_client(count):
-            events = deque(ReceivedMessage(i, {"method": "noop", "params": {}}) for i in range(count))
-            cli = SimpleNamespace(_events=events, _closed=False, transport=SimpleNamespace(_stdout=bytearray(), read_fds=()))
-            def run_until(predicate, *, timeout=None, poll_interval=None):
-                if cli._events:
-                    item = cli._events.popleft()
-                    return item if predicate(item) else None
-                return None
-            cli.run_until = run_until
-            return cli
+        def fake_client(buffered_events, buffered_input):
+            events = deque(buffered_events)
+            inbound = deque(buffered_input)
+            delivered = []
 
-        single = fake_client(12)
+            class PublicClient:
+                def __init__(self):
+                    self.is_closed = False
+                    self.transport = SimpleNamespace(read_fds=())
+
+                @property
+                def has_buffered_input(self):
+                    return bool(inbound)
+
+                def drain_events(self):
+                    n = len(events)
+                    events.clear()
+                    return n
+
+                def pump_once(self, *, timeout=None, poll_interval=None):
+                    if inbound:
+                        delivered.append(inbound.popleft())
+                        return True
+                    return False
+
+            cli = PublicClient()
+            return cli, events, inbound, delivered
+
+        single, ev, inp, deliv = fake_client(range(5), ["d1", "d2", "d3"])
         self.roots.client = single
         self.roots.clients = {"oauth": single}
         self.assertTrue(self.roots.poll(0.001))
-        self.assertEqual(len(single._events), 0)
+        self.assertEqual((len(ev), len(inp), deliv), (0, 0, ["d1", "d2", "d3"]))
 
-        a, b = fake_client(7), fake_client(9)
+        a, ev_a, inp_a, deliv_a = fake_client(range(3), ["a1", "a2"])
+        b, ev_b, inp_b, deliv_b = fake_client(range(4), ["b1", "b2", "b3"])
         self.roots.client = a
         self.roots.clients = {"oauth": a, "kimi": b}
         self.assertTrue(self.roots.poll(0.001))
-        self.assertEqual((len(a._events), len(b._events)), (0, 0))
+        self.assertEqual((len(ev_a), len(inp_a), deliv_a), (0, 0, ["a1", "a2"]))
+        self.assertEqual((len(ev_b), len(inp_b), deliv_b), (0, 0, ["b1", "b2", "b3"]))
 
     def test_main_gx_project_state_runs_outside_write_transaction(self):
         from gx_core.p0.v62_sources import permits_evidence_io

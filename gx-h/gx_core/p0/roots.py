@@ -392,6 +392,7 @@ class Roots:
                     env=p_env,
                     on_notification=lambda msg, pid=pool_id: self._observe(msg, pool_id=pid),
                     on_server_request=lambda msg, pid=pool_id: self._callback(msg, pool_id=pid),
+                    retain_event=lambda frame: frame.message.get("method") in ("turn/started", "turn/completed"),
                     default_timeout=60,
                     max_inbound_message_bytes=128 * 1024 * 1024,
                 )
@@ -624,40 +625,54 @@ class Roots:
         seconds = max(seconds, 0.001)
         poll_timeout = max(1, seconds + 1)
 
-        def _drain_buffered(cli):
+        def _client_closed(cli):
+            return bool(getattr(cli, "is_closed", False))
+
+        def _drain_client(cli):
             drained = False
-            while getattr(cli, "_events", None):
-                if not cli.run_until(lambda _: True, timeout=poll_timeout, poll_interval=0.001):
-                    break
-                drained = True
-            return drained
+            drain_fn = getattr(cli, "drain_events", None)
+            if callable(drain_fn):
+                if drain_fn():
+                    drained = True
+                pump_fn = getattr(cli, "pump_once", None)
+                while callable(pump_fn) and getattr(cli, "has_buffered_input", False):
+                    if not pump_fn(timeout=poll_timeout, poll_interval=0.001):
+                        break
+                    drain_fn()
+                    drained = True
+                return drained
+            return False
+
+        def _poll_one(cli, interval):
+            pump_fn = getattr(cli, "pump_once", None)
+            if callable(pump_fn):
+                if pump_fn(timeout=poll_timeout, poll_interval=interval):
+                    _drain_client(cli)
+                    return True
+                return False
+            return bool(cli.run_until(lambda _: True, timeout=poll_timeout, poll_interval=interval))
 
         if len(self.clients) <= 1:
             client = next(iter(self.clients.values())) if self.clients else self.client
-            event = _drain_buffered(client)
+            event = _drain_client(client)
             if not event:
-                event = bool(client.run_until(lambda _: True, timeout=poll_timeout, poll_interval=seconds))
-            _drain_buffered(client)
+                event = _poll_one(client, seconds)
+            _drain_client(client)
         else:
             event = False
-            # Drain any already-buffered events across all pools first so neither pool starves.
+            # Drain any already-buffered events/input across all pools first so neither pool starves.
             for client in tuple(self.clients.values()):
-                if getattr(client, "_closed", False):
+                if _client_closed(client):
                     continue
-                if _drain_buffered(client):
+                if _drain_client(client):
                     event = True
-                transport = getattr(client, "transport", None)
-                if getattr(transport, "_stdout", None):
-                    if client.run_until(lambda _: True, timeout=poll_timeout, poll_interval=0.001):
-                        event = True
-                    _drain_buffered(client)
             if not event:
                 sel = selectors.DefaultSelector()
                 registered = 0
                 ready_clients = []
                 try:
                     for pool_id, client in self.clients.items():
-                        if getattr(client, "_closed", False):
+                        if _client_closed(client):
                             continue
                         transport = getattr(client, "transport", None)
                         for fd in getattr(transport, "read_fds", ()):
@@ -674,14 +689,14 @@ class Roots:
                                 seen_pools.add(pid)
                                 ready_clients.append(client)
                     else:
-                        ready_clients = [c for c in self.clients.values() if not getattr(c, "_closed", False)]
+                        ready_clients = [c for c in self.clients.values() if not _client_closed(c)]
                 finally:
                     sel.close()
                 per_client = max(0.001, min(seconds, 0.02))
                 for client in ready_clients:
-                    if client.run_until(lambda _: True, timeout=poll_timeout, poll_interval=per_client):
+                    if _poll_one(client, per_client):
                         event = True
-                    _drain_buffered(client)
+                    _drain_client(client)
         if self.terminal_products:
             self.terminal_products.flush()
         self._verify_child_reads()

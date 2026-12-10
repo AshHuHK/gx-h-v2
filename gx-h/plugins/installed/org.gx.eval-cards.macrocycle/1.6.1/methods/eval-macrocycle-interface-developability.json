@@ -1,0 +1,134 @@
+{
+  "entry_script": "job-scripts/eval_macrocycle_interface_developability_v6.py",
+  "manifest": {
+    "capability_id": "eval-macrocycle-interface-developability",
+    "version": "6",
+    "kind": "SCIENTIFIC_TOOL",
+    "env_id": "gx-rosetta-mcp",
+    "entry": {
+      "argv_template": [
+        "{env.python}",
+        "-I",
+        "-B",
+        "{entry_script}",
+        "--structure",
+        "{in.structure}",
+        "--target-spec",
+        "{in.target_spec}",
+        "--bindcraft",
+        "{data.0}",
+        "--library-path",
+        "{data.1}",
+        "--binder-chain={param.binder_chain}",
+        "--max-ddg-reu={param.max_ddg_reu}",
+        "--min-dsasa-a2",
+        "{param.min_dsasa_a2}",
+        "--min-sc",
+        "{param.min_sc}",
+        "--max-sap",
+        "{param.max_sap}",
+        "--max-buns",
+        "{param.max_buns}",
+        "--relax-repeats",
+        "{param.relax_repeats}",
+        "--seed",
+        "{param.seed}",
+        "--out",
+        "{out.dir}"
+      ],
+      "launch_env": {
+        "NUMPY_MADVISE_HUGEPAGE": "0"
+      }
+    },
+    "parameter_defaults": {
+      "binder_chain": "",
+      "max_ddg_reu": -15.0,
+      "min_dsasa_a2": 450.0,
+      "min_sc": 0.6,
+      "max_sap": 30.0,
+      "max_buns": 3,
+      "relax_repeats": 1,
+      "seed": 42
+    },
+    "method_card": {
+      "family": "interface_scoring",
+      "objective": "Executable Eval Card #4 (@6): PyRosetta cyclic-aware interface physics and developability gate with fixed-backbone sidechain FastRelax, symmetric bound/separated packing, DAlphaBall BuriedUnsatHbonds, derived-analysis output provenance, and signed handoff port purposes.",
+      "mechanism": "Verifies binder coordinate identity via gx_struct_math.rosetta_input, applies PeptideCyclizeMover / DeclareBond before relaxation, runs fixed-backbone sidechain FastRelax (bb=False, chi=True, jump=False) under pure ref2015 (zero backbone drift so severe backbone clashes cannot be hidden), and evaluates InterfaceAnalyzerMover symmetrically (set_pack_input(True) and set_pack_separated(True)) alongside ShapeComplementarity, SAP, and DAlphaBall BuriedUnsatHbonds (preflighted with station libgfortran.so.5). Reports both pre-relax raw and post-relax symmetric interface physics as derived computational analysis (nature='analysis').",
+      "estimator": "Emits developability-report.json (gx.eval_card_developability/2, nature='analysis' -> derived_analysis) with passed (0/1), interface_passed (0/1), disposition, checks, failures, scoring_protocol, raw_interface_physics, and interface_physics.",
+      "training_data_lineage": "PyRosetta pure ref2015 physics energy function + DAlphaBall BuriedUnsatHbonds + deterministic rule engine.",
+      "applicable_domain": {
+        "structure": {
+          "accepts": "Cyclic macrocycle complex (or monomer for monomer-only developability diagnostics) in mmCIF or PDB format.",
+          "randomness": {
+            "mode": "seeded",
+            "seed_param": "seed",
+            "note": "FastRelax and InterfaceAnalyzerMover repacking use -run:constant_seed true -run:jran {seed} (default 42) so identical inputs with the same seed reproduce identically; different seeds or alternate cyclic residue-numbering starts can differ numerically, so near-threshold verdicts should be reported alongside both raw and relaxed readings."
+          }
+        },
+        "target_spec": {
+          "accepts": "Governed gx.target_spec/1|2 with screening.decision='permitted'."
+        },
+        "gx.science_handoff/1": {
+          "port_purposes": {
+            "structure": "original_covalent_connectivity",
+            "target_spec": "audit_readonly",
+            "default": "original_covalent_connectivity"
+          }
+        }
+      }
+    },
+    "source": {
+      "path": "{harness}/plugins/installed/org.gx.eval-cards.macrocycle/1.6.1/job-scripts/eval_macrocycle_interface_developability_v6.py",
+      "sha256": "b7100e5c9f207f9d08ecc4a733cb688126511077ac744f5cc902194f86ac26d9"
+    },
+    "licence": "GX release source. PyRosetta and BindCraft DAlphaBall.gcc are used locally offline.",
+    "licence_basis": "Local PyRosetta academic runtime and MIT-licensed BindCraft DAlphaBall helper.",
+    "resources": {
+      "cpu_threads": 2,
+      "wall_seconds": 300,
+      "memory_mib": 8192
+    },
+    "outputs": [
+      {
+        "name": "developability-report.json",
+        "kind": "file:json_report",
+        "required": true,
+        "nature": "analysis",
+        "source_roles": [
+          "structure",
+          "target_spec"
+        ],
+        "metric_specs": {
+          "passed": {
+            "reader": "json/1",
+            "op": "integer/1",
+            "pointer": "/passed",
+            "unit": "1",
+            "places": 0,
+            "scope": {
+              "eval_card": "/eval_card",
+              "structure": "/structure_sha256"
+            }
+          },
+          "interface_passed": {
+            "reader": "json/1",
+            "op": "integer/1",
+            "pointer": "/interface_passed",
+            "unit": "1",
+            "places": 0,
+            "scope": {
+              "eval_card": "/eval_card",
+              "structure": "/structure_sha256"
+            }
+          }
+        }
+      }
+    ],
+    "limitations": "Computed PyRosetta score (derived_analysis, not experimental binding measurement). Monomer inputs can never pass interface gates (passed=0, interface_passed=0); failed cyclization always yields FAIL; requires BindCraft DAlphaBall.gcc and libgfortran.so.5 mounts.",
+    "weights": [],
+    "required_data": [
+      "{harness}/var/science-code/bindcraft",
+      "{harness}/var/science-lib/gfortran"
+    ]
+  }
+}

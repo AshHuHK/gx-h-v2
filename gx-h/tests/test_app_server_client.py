@@ -594,6 +594,66 @@ time.sleep(30)
             other.send("software/three")
         self.assertEqual(len(output.writes), 2)
 
+    def test_retain_event_prevents_sync_wait_overflow_preserves_callbacks_and_wakes_run_until(self):
+        # Interleave more non-retained streaming deltas than max_events during a synchronous request,
+        # along with one retained lifecycle notification and the RPC response.
+        wire = [
+            {"method": "item/delta", "params": {"i": 0}},
+            {"method": "item/delta", "params": {"i": 1}},
+            {"method": "turn/started", "params": {"threadId": "t1", "turn": {"id": "u1"}}},
+            {"method": "item/delta", "params": {"i": 2}},
+            {"method": "item/delta", "params": {"i": 3}},
+            {"id": 1, "result": {"ok": True}},
+        ]
+        seen = []
+        client, _ = self.client(
+            wire,
+            max_events=2,
+            on_notification=seen.append,
+            retain_event=lambda f: f.message.get("method") in ("turn/started", "turn/completed"),
+        )
+        reply = client.request("thread/read", {"threadId": "t1"})
+        self.assertEqual(reply, {"ok": True})
+        # Every notification fired its callback exactly once in arrival order, without overflowing max_events=2.
+        self.assertEqual([f.message["method"] for f in seen], [
+            "item/delta", "item/delta", "turn/started", "item/delta", "item/delta",
+        ])
+        self.assertEqual([f.receive_seq for f in seen], [1, 2, 3, 4, 5])
+        self.assertTrue(client.has_buffered_events)
+        # Waiter predicate still finds and wakes on the retained turn/started event without replaying callbacks.
+        matched = client.run_until(
+            lambda f: f.message.get("method") == "turn/started" and f.message["params"]["threadId"] == "t1"
+        )
+        self.assertEqual(matched.receive_seq, 3)
+        self.assertEqual(len(seen), 5)
+        self.assertFalse(client.has_buffered_events)
+
+    def test_retain_event_preserves_pause_resume_delivery_order_and_public_drain(self):
+        wire = [
+            {"method": "item/delta", "params": {"i": 0}},
+            {"method": "turn/started", "params": {"id": "u1"}},
+            {"method": "item/delta", "params": {"i": 1}},
+            {"id": 1, "result": {"done": True}},
+        ]
+        seen = []
+        client, _ = self.client(
+            wire,
+            max_events=4,
+            on_notification=seen.append,
+            retain_event=lambda f: f.message.get("method") == "turn/started",
+        )
+        client.pause_callbacks()
+        reply = client.request("software/pause-check")
+        self.assertEqual(reply, {"done": True})
+        self.assertEqual(seen, [])
+        client.resume_callbacks()
+        self.assertEqual([(f.receive_seq, f.message["method"]) for f in seen], [
+            (1, "item/delta"), (2, "turn/started"), (3, "item/delta"),
+        ])
+        self.assertEqual(client.drain_events(), 1)
+        self.assertFalse(client.has_buffered_events)
+        self.assertFalse(client.is_closed)
+
     def test_callback_exception_sends_error_and_closes_not_success(self):
         def handler(_):
             raise RuntimeError("local private fixture detail")

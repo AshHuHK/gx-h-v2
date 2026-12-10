@@ -917,7 +917,7 @@ class Wave25BrainAutonomyTests(unittest.TestCase):
         self.assertEqual(meta_ts["chain_selection_source"], "target_spec.target_chain_id")
         self.assertEqual(resolved_via_ts["sequences"][0]["protein"]["sequence"], "MAGSTV")
 
-        # 5) Simplified & Traditional Chinese catalog discovery ranks fast colabfold-mmseqs-search@1 #1
+        # 5) Simplified & Traditional Chinese catalog discovery ranks fast colabfold-mmseqs-search@2 #1
         #    ahead of slow af3-msa-template-search@3 while keeping historical @1/@2 directly inspectable and runnable.
         study = _open_wave25_study(self)
         q_trad = study.call(study.lead, "gx_query_catalog", {"kind": "all", "query": "多序列比對", "limit": 15}, "q-trad")
@@ -925,9 +925,9 @@ class Wave25BrainAutonomyTests(unittest.TestCase):
         refs_trad = [item["reference"] for item in q_trad["items"]]
         refs_simp = [item["reference"] for item in q_simp["items"]]
         self.assertEqual(refs_trad, refs_simp)
-        self.assertEqual(refs_trad[0], "colabfold-mmseqs-search@1")
+        self.assertEqual(refs_trad[0], "colabfold-mmseqs-search@2")
         self.assertIn("af3-msa-template-search@3", refs_trad[:6])
-        self.assertLess(refs_trad.index("colabfold-mmseqs-search@1"), refs_trad.index("af3-msa-template-search@3"))
+        self.assertLess(refs_trad.index("colabfold-mmseqs-search@2"), refs_trad.index("af3-msa-template-search@3"))
         self.assertIn("protenix-v2-fold-msa@1", refs_trad[:4])
         q_v1 = study.call(
             study.lead, "gx_query_catalog",

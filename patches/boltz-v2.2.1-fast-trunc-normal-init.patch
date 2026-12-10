@@ -1,0 +1,46 @@
+From: GX Station Maintenance <gx@localhost>
+Subject: [PATCH] Use torch.nn.init.trunc_normal_ in Boltz-2 trunc_normal_init_
+
+Upstream jwohlwend/boltz v2.2.1 (cb04aec) calls scipy.stats.truncnorm.rvs()
+on CPU inside trunc_normal_init_ for every model parameter during module
+construction, even when loading pretrained weights immediately afterward.
+On multi-hundred-million-parameter Boltz-2 models this can stall CPU model
+initialization for 30-40+ minutes and trigger job timeouts.
+
+Replacing scipy.stats.truncnorm.rvs with PyTorch's native
+torch.nn.init.trunc_normal_ preserves the exact [-2*std, 2*std] truncated
+normal distribution (with std scaled by 1 / truncnorm.std(-2, 2)) while
+reducing model initialization from ~40 minutes to a few seconds.
+
+Apply to an upstream boltz v2.2.1 checkout:
+  git -C /path/to/boltz apply /path/to/gx/repo/patches/boltz-v2.2.1-fast-trunc-normal-init.patch
+
+---
+diff --git a/src/boltz/model/layers/initialize.py b/src/boltz/model/layers/initialize.py
+index ace4a30..4d286be 100644
+--- a/src/boltz/model/layers/initialize.py
++++ b/src/boltz/model/layers/initialize.py
+@@ -44,18 +44,16 @@ def _calculate_fan(linear_weight_shape, fan="fan_in"):
+     return f
+ 
+ 
++_TRUNCNORM_STD_2 = float(truncnorm.std(a=-2, b=2, loc=0, scale=1))
++
++
+ def trunc_normal_init_(weights, scale=1.0, fan="fan_in"):
+     shape = weights.shape
+     f = _calculate_fan(shape, fan)
+     scale = scale / max(1, f)
+-    a = -2
+-    b = 2
+-    std = math.sqrt(scale) / truncnorm.std(a=a, b=b, loc=0, scale=1)
+-    size = _prod(shape)
+-    samples = truncnorm.rvs(a=a, b=b, loc=0, scale=std, size=size)
+-    samples = np.reshape(samples, shape)
++    std = math.sqrt(scale) / _TRUNCNORM_STD_2
+     with torch.no_grad():
+-        weights.copy_(torch.tensor(samples, device=weights.device))
++        torch.nn.init.trunc_normal_(weights, mean=0.0, std=std, a=-2.0 * std, b=2.0 * std)
+ 
+ 
+ def lecun_normal_init_(weights):

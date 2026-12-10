@@ -182,6 +182,14 @@ class DiscoveryFamilyRoutingTests(unittest.TestCase):
                          ("catalog_only", current, "selectable"))
         self.assertFalse(card["execution_granted"])
 
+    def test_statistics_replacement_is_available_in_both_original_collections(self):
+        for name in ("macrocycle_design", "protein_design"):
+            with self.subTest(collection=name):
+                options = capability_views.freeze_scope({"capability_collections": [name]})["capability_options"]
+                refs = {row["method"] for row in options}
+                self.assertIn("eval-protein-binder-standard@4", refs)
+                self.assertNotIn("eval-protein-binder-standard@3", refs)
+
     def test_registered_cofold_cards_show_the_input_forms_their_workers_accept(self):
         from gx_core.capabilities import shipped
         from gx_core.plugins import goal

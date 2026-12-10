@@ -955,6 +955,9 @@
       "org.gx.eval-cards.macrocycle@1.4.1": [
         "eval-macrocycle-interface-developability@4"
       ],
+      "org.gx.eval-cards.macrocycle@1.3.0": [
+        "eval-protein-binder-standard@4"
+      ],
       "org.gx.macrocycle-cofold-eval@1.3.2": [
         "macrocycle-boltz2-cofold-eval@7"
       ],

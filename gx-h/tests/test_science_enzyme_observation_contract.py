@@ -192,7 +192,7 @@ class EnzymeSettlementObservationContract(unittest.TestCase):
             path.write_text(json.dumps(doc))
             files[label] = path
         state, run = _admit_study(work, run_key="signed-observations", goal="Review the supplied enzyme measurements.",
-                                  input_files=[{"role": k, "path": str(p)} for k, p in files.items()],
+                                  frozen_method="enzyme-epistasis-review@5", input_files=[{"role": k, "path": str(p)} for k, p in files.items()],
                                   extra_spec={"capability_collections": ["enzyme_activity"]})
         with native_state(state), closing(store.open_store(state / "gx.db")) as db:
             pins = json.loads(db.execute("SELECT inputs_json FROM runs WHERE run_id=?", (run,)).fetchone()[0])

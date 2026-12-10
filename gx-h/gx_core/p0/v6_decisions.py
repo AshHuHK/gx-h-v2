@@ -147,12 +147,20 @@ def _authority(conn, *, run_id, task_id, lease_id, thread_id, turn_id):
     return root, task, goal, base, module
 
 
+def _input_refs(conn, task):
+    from . import pi_materials, python_transform
+    rid, scope = task["run_id"], task["scope"]
+    refs = set(store.loads(task, "visible_refs_json")) | set(python_transform.scope_refs(conn, rid, scope))
+    if scope.startswith("module:"):
+        refs.update(s["artifact_ref"] for s in pi_materials.specifications(conn, rid, task["goal_version"], scope))
+    return refs
+
+
 def _visible(conn, task, lease_id, thread_id, turn_id, decision):
-    from . import python_transform, v6_claims
+    from . import v6_claims
     rid, tid, context = task["run_id"], task["task_id"], task["context_ref"]
-    refs = set(json.loads(task["visible_refs_json"]))
+    refs = _input_refs(conn, task)
     refs.update(v6_claims.evaluation_refs(conn, rid, tid, lease_id, thread_id, turn_id))
-    refs.update(python_transform.scope_refs(conn, rid, task["scope"]))
     claim_refs = {ref for op in decision["ops"] for ref in op.get("claim_refs", [])}
     adopt_items = decision.get("adopt_governing_versions") or ()
     adopt_refs = {
@@ -456,7 +464,7 @@ def prepare(conn, *, run_id, task_id, lease_id, thread_id, turn_id, call_id, dec
     metrics = {}
     scope_info = None
     has_xform = False
-    early_visible = set(json.loads(task["visible_refs_json"])) | set(python_transform.scope_refs(conn, run_id, task["scope"]))
+    early_visible = _input_refs(conn, task)
     named_inputs_map: dict[int, dict[str, str]] = {}
     node_role_orders = {}
     routing_receipts_map: dict[str, dict] = {}

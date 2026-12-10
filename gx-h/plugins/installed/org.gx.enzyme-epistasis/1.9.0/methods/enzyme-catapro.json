@@ -21,6 +21,8 @@
         "{data.1}",
         "--scorer",
         "{data.2}",
+        "--kinetics-lib",
+        "{data.14}",
         "--out",
         "{out.dir}"
       ],
@@ -40,7 +42,7 @@
     },
     "source": {
       "path": "{harness}/plugins/installed/org.gx.enzyme-epistasis/1.9.0/job-scripts/enzyme_catapro.py",
-      "sha256": "f8b975d9af6ec14788083d80718dffa3c32878439bafa6d49bd91e22d0192b41"
+      "sha256": "f6698253668432859e1bc72ca32ca4da71a587d2bd523e3d8f26381bc9c4034c"
     },
     "licence": "MIT for CataPro; component encoders retain their upstream terms.",
     "licence_basis": "Author GitHub LICENSE, and Rostlab ProtT5 and MolT5 model cards.",

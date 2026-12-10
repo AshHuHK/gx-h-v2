@@ -208,6 +208,33 @@ class PIQuestions(unittest.TestCase):
             self.assertEqual(len(research_dialogue.questions(s.conn, s.run_id)), 1)
             self.assertEqual(s.rows("SELECT count(*) AS n FROM jobs WHERE run_id=?", s.run_id), [{"n": 0}])
 
+    def test_modules_opened_in_adopting_turn_receive_the_scoped_spec_without_another_lead_turn(self):
+        from gx_core.p0 import conversation, research_dialogue
+
+        with CloseStudy(self.work) as s:
+            s.call(s.lead, "gx_decide_revision", {"decision": draft()}, "await-conditions")
+            wording = "Use equal-duration windows when comparing the two sources."
+            conversation.send(s.conn, s.run_id, wording, "new-windows")
+            pending = research_dialogue.add_feedback(s.conn, s.run_id, "new-windows",
+                                                      goal_version=1, scope="run", text=wording)
+            lead = s.next_actor("run")
+            early = s.open("bound-before-adopt", inputs=[s.materials[0]])
+            early_actor = s.bind(early["task_id"])
+            later = s.open("delivered-after-adopt", inputs=[s.materials[1]])
+            decision = dict(draft(), pi_dispositions=[{"feedback_id": pending["feedback_id"], "outcome": "adopt",
+                                                       "reason": "The duration defines the comparison."}])
+            receipt = s.call(lead, "gx_decide_revision", {"decision": decision}, "adopt-and-commission")
+            ref = receipt["pi_dispositions"][0]["specification_ref"]
+            later_actor = s.bind(later["task_id"])
+            self.assertNotIn(ref, s.brief(later_actor)["evidence_refs"])
+            self.assertIn(ref, actual_packet(s, later_actor)["packet"]["evidence_refs"])
+            for actor, material in ((early_actor, s.materials[0]), (later_actor, s.materials[1])):
+                live = s.call(actor, "gx_task_context", {}, "current-terms")
+                self.assertIn(ref, {x["artifact_ref"] for x in live["specifications"]})
+                self.assertEqual([x["artifact_ref"] for x in live["materials"]], [material])
+                document = s.read_json_artifact(actor, ref, "accepted-terms")
+                self.assertEqual((document["text"], document["decision_ref"]), (wording, receipt["decision_ref"]))
+
     def test_feedback_disposition_requires_its_delivered_brief_and_links_module_report(self):
         from gx_core.errors import GxError
         from gx_core.p0 import research_dialogue

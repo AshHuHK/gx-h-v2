@@ -232,6 +232,10 @@ def select_materials(
                     if source not in reports:
                         anchors[source] = ref
 
+    from . import pi_materials
+    # Common specifications already travel to each recipient on their own channel.
+    for spec in pi_materials.specifications(conn, task["run_id"], task["goal_version"], "run"):
+        selected.pop(spec["artifact_ref"], None)
     service = ArtifactService(conn)
     proofs = {}
     partials = {}

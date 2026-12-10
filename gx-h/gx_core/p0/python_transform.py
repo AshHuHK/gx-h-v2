@@ -150,7 +150,7 @@ def tool_spec() -> dict[str, Any]:
                     "uniqueItems": True,
                     "maxItems": MAX_INPUT_COUNT,
                     "items": {"type": "string", "minLength": 1},
-                    "description": "Visible source artifact_refs. For specifications derived from the PI objective or an adopted clause, read the corresponding method_input material here.",
+                    "description": "Visible source artifact_refs. For specifications derived from the PI objective or an adopted clause, include the corresponding artifact_ref from specifications here.",
                 },
                 "code": {
                     "type": "string",

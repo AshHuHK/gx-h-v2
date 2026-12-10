@@ -1,0 +1,64 @@
+{
+  "schema": "gx.plugin_catalog_taxonomy/1",
+  "methods": {
+    "enzyme-panel-build@2": {
+      "views": [
+        "data_processing"
+      ],
+      "resource_form": "tool",
+      "implementation_mode": "deterministic_algorithm",
+      "step_purposes": [
+        "variant_panel_preparation",
+        "epistasis_design"
+      ],
+      "taxonomy_paths": [
+        {
+          "domain": "biocatalysis_and_enzyme_engineering",
+          "domain_zh": "生物催化与酶工程",
+          "activity": "rational_enzyme_engineering",
+          "activity_zh": "天然酶理性改造",
+          "task": "multi_mutation_panel_construction",
+          "task_zh": "通用多点突变面板与上位对照构建"
+        }
+      ],
+      "object_tags": [
+        "enzyme",
+        "酶",
+        "variant_panel",
+        "multi_mutation",
+        "epistasis"
+      ],
+      "acts_on": {
+        "designed_entity": "enzyme_variant_panel",
+        "evaluated_entity": "enzyme_structure"
+      },
+      "produces": {
+        "entity_type": "enzyme_variant_panel"
+      },
+      "optional_input_roles": [
+        "catalytic_motif"
+      ],
+      "extra_aliases": [
+        "通用酶变体面板",
+        "通用酶變體面板",
+        "多点突变面板",
+        "多點突變面板",
+        "双点上位效应面板",
+        "雙點上位效應面板",
+        "enzyme panel build"
+      ],
+      "extra_tags": [
+        "enzyme_panel",
+        "multi_mutation",
+        "epistasis",
+        "construct_crosswalk"
+      ],
+      "extra_tags_zh": [
+        "通用酶面板",
+        "多点突变",
+        "上位效应",
+        "任意亲本酶"
+      ]
+    }
+  }
+}

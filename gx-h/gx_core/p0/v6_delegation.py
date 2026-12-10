@@ -98,7 +98,7 @@ def _branch_brief(conn, task, branch, question):
     dialogue = research_dialogue.packet(conn, rid, scope, task["goal_version"], through=task["event_cursor"])
     if dialogue:
         scoped["pi_dialogue"] = dialogue
-    return scoped
+    return pi_materials.specification_context(conn, rid, scoped, cursor=task["event_cursor"])
 
 
 def prepare(conn, *, run_id, task_id, lease_id, thread_id, turn_id, call_id, payload):

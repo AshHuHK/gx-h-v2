@@ -30,10 +30,14 @@ class ModuleLifetime(unittest.TestCase):
         self.assertEqual(answer, twin)
         actor = s.next_actor(answer["scope"])
         self.assertEqual(set(s.brief(actor)["allowed_tools"]), set(p["tools"]))
-        self.assertEqual(
-            v62_modules.visible_refs(s.conn, v62_modules.require_active(s.conn, s.run_id, actor.scope)),
-            [s.materials[0]],
-        )
+        brief = s.brief(actor)
+        self.assertEqual([m["artifact_ref"] for m in brief["materials"]], [s.materials[0]])
+        objective, = brief["specifications"]
+        ref = objective["artifact_ref"]
+        module = v62_modules.require_active(s.conn, s.run_id, actor.scope)
+        self.assertEqual(set(v62_modules.visible_refs(s.conn, module)), {s.materials[0], ref})
+        self.assertEqual(v62_modules.recovery_context(s.conn, s.run_id, brief)["specifications"], [objective])
+        self.assertEqual(s.read_json_artifact(actor, ref, "read-objective")["text"], brief["goal"])
         with self.assertRaises(IdempotencyConflict):
             s.call(s.lead, "gx_open_module", {**p, "focus": "different purpose"}, "changed-key")
         with self.assertRaises(ScopeDenied):

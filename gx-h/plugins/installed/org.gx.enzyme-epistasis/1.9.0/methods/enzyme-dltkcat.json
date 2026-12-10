@@ -15,8 +15,7 @@
         "{in.panel}",
         "--substrate",
         "{in.substrate}",
-        "--temperature",
-        "{in.temperature}",
+        "--temperature={in.temperature?}",
         "--shared",
         "{data.0}",
         "--source",
@@ -25,6 +24,10 @@
         "{data.2}",
         "--checkpoint",
         "{weights.0}",
+        "--kinetics-lib",
+        "{data.12}",
+        "--report-writer",
+        "{data.3}",
         "--out",
         "{out.dir}"
       ],
@@ -33,13 +36,13 @@
     "method_card": {
       "family": "enzyme_activity",
       "objective": "Predict temperature-conditioned kcat for any enzyme parent, arbitrary substrate SMILES, target temperature, and full reconstructed 1..K mutant sequences using DLTKcat.",
-      "mechanism": "Re-verifies every variant's full sequence SHA-256 and runs DLTKcat with protein trimer embeddings, substrate graph + chiral Morgan fingerprint, and Kelvin / inverse Kelvin temperature inputs. Uses temperature as an input. Does not model pH or exposure duration. Supply substrate_smiles and optional reaction identity in the substrate input. The temperature input supplies temperature_c.",
+      "mechanism": "Re-verifies every variant's full sequence SHA-256 and runs DLTKcat with protein trimer embeddings, substrate graph + chiral Morgan fingerprint, and Kelvin / inverse Kelvin temperature inputs. Uses temperature as an input. Does not model pH or exposure duration. Supply substrate_smiles and optional reaction identity in the substrate input. Read temperature_c from the separate temperature input when supplied, or from the combined assay passed once as substrate. The panel builder provides both formats.",
       "estimator": "Exponentiated log10 kcat in s^-1 and log2 ratio to WT.",
       "training_data_lineage": "DLTKcat BRENDA/SABIO-RK temperature dataset; overlap for arbitrary parents is unaudited."
     },
     "source": {
       "path": "{harness}/plugins/installed/org.gx.enzyme-epistasis/1.9.0/job-scripts/enzyme_dltkcat.py",
-      "sha256": "cadf5c3a2782c708998ba2f1a662848b81b3b75d7867114c51aadceada3d2378"
+      "sha256": "dc507624448a25765b7d6fc00669efcd0a738f8ec428387474e1d0d2d73a60eb"
     },
     "licence": "GPL-3.0 for the author repository.",
     "licence_basis": "SizheQiu/DLTKcat LICENSE at source commit 42fb1d0.",
@@ -60,7 +63,7 @@
       "{harness}/plugins/installed/org.gx.enzyme-panel/1.0.0/enzyme_panel_lib.py",
       "{harness}/var/science-assets/enzyme-activity/dltkcat/upstream/code/DLTKcat.py",
       "{harness}/plugins/installed/org.gx.glycosidase-activity/1.0.0/job-scripts/dltkcat.py",
-      "{harness}/plugins/installed/org.gx.enzyme-epistasis/1.0.0/job-scripts/enzyme_catapro.py",
+      "{harness}/plugins/installed/org.gx.enzyme-epistasis/1.9.0/job-scripts/enzyme_catapro.py",
       "{harness}/var/science-assets/enzyme-activity/dltkcat/upstream/code/feature_functions.py",
       "{harness}/var/science-assets/enzyme-activity/dltkcat/upstream/data/hyparams/param_2.pkl",
       "{harness}/var/science-assets/enzyme-activity/dltkcat/upstream/data/dict/atom_dict.pkl",

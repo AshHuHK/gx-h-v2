@@ -527,6 +527,7 @@ def _events(conn, rid, after, budget_ref=None, *, prior_context=None):
                                   'v62.claim.reassessed','v62.module.wake','v62.module.invalidated','v62.counterevidence.flagged','v621.material.assigned',
                                   'research.pi.feedback','research.pi.answered','research.capabilities.changed','research.catalog.updated','research.capability.ready','research.join.ready',
                                   'v625.prerequisite.missing','v625.prerequisite.blocked','v625.module.needs_guidance') OR
+          (kind='pi.specification.published' AND json_extract(payload_json,'$.scope')='run') OR
           (kind='v6.node.waiting' AND (json_extract(payload_json,'$.funding_scope') IS NOT NULL
                                        OR json_extract(payload_json,'$.env_missing_scope') IS NOT NULL)) OR
           (kind IN ('v62.source.extracted','v62.source.reviewed') AND json_extract(payload_json,'$.scope')='run') OR
@@ -596,6 +597,7 @@ def _matches(row, watches, rid):
         "v6.node.settled": {"evidence_added", "job_settled"},
         "v6.observation.added": {"evidence_added"},
         "v621.material.assigned": {"evidence_added"},
+        "pi.specification.published": set(),
         "v6.claim.adopted": {"claim_changed"},
         "v62.claim.reassessed": {"claim_changed"},
         "v62.round.settled": set(),
@@ -837,14 +839,15 @@ def _brief(conn, run, goal, head, events, cursor, prior):
         {"name": Path(f["path"]).name, **{k: f.get(k) for k in ("artifact_ref", "sha256", "role")}}
         for f in data["files"]
     ]
-    from . import v621_assignment, v621_policy
+    from . import pi_materials, v621_assignment, v621_policy
     current_policy = data["inputs"].get("evidence_policy") in v621_policy.GOVERNED
     if current_policy:
         files.extend(v621_assignment.for_lead(conn, rid, goal["goal_version"], cursor))
     observations = []
-    refs = [f["artifact_ref"] for f in files]
+    specs = pi_materials.specifications(conn, rid, goal["goal_version"], "run", cursor=cursor)
+    refs = [item["artifact_ref"] for item in (*files, *specs)]
     for row in events:
-        if row["kind"] in {"v6.route.revised", "research.join.ready", research_dialogue.ANSWER, research_dialogue.FEEDBACK, "v621.material.assigned", "v6.prospective.opening_wait", "v6.governing_version.adopted", catalog_survey.INVENTORY, capability_wait.READY, "v625.prerequisite.missing", "v625.prerequisite.blocked", "v625.module.needs_guidance", "v62.counterevidence.flagged"}:
+        if row["kind"] in {"v6.route.revised", "research.join.ready", research_dialogue.ANSWER, research_dialogue.FEEDBACK, pi_materials.SPECIFICATION, "v621.material.assigned", "v6.prospective.opening_wait", "v6.governing_version.adopted", catalog_survey.INVENTORY, capability_wait.READY, "v625.prerequisite.missing", "v625.prerequisite.blocked", "v625.module.needs_guidance", "v62.counterevidence.flagged"}:
             continue  # Assignment already has an acquisition. An opening wait supplies no evidence.
         p = store.loads(row, "payload_json")
         ref = p.get("result_ref") or p.get("artifact_ref")
@@ -1085,6 +1088,7 @@ def _brief(conn, run, goal, head, events, cursor, prior):
             for k, i in intent.active_items(conn, rid).items()
         },
         "materials": files,
+        **({"specifications": specs} if specs else {}),
         "capabilities": catalog,
         "branches": branches,
         "nodes": nodes,
@@ -1478,7 +1482,9 @@ def ensure_task(conn, run_id):
             or research_dialogue.blocked(tx, run_id, scope="run")
             or tx.execute(
                 "SELECT 1 FROM events WHERE run_id=? "
-                "AND kind IN ('v6.intent.changed','v621.material.assigned','research.capabilities.changed') AND event_id>? LIMIT 1",
+                "AND (kind IN ('v6.intent.changed','v621.material.assigned','research.capabilities.changed') "
+                "OR (kind='pi.specification.published' AND json_extract(payload_json,'$.scope')='run')) "
+                "AND event_id>? LIMIT 1",
                 (run_id, cursor),
             ).fetchone()
         ):

@@ -798,9 +798,9 @@ class Roots:
         lead = self.mode.decision_task(task)
         if lead:
             frozen = store.loads(task, "input_json")["brief"]
-            if attempt > 1 and v62_native.module_scope(frozen):
+            if v62_native.module_scope(frozen):
                 from . import v62_modules
-                frozen = v62_modules.recovery_context(self.conn, self.run_id, frozen)
+                frozen = v62_modules.delivery_context(self.conn, self.run_id, frozen, attempt)
             tool_names = [tool["name"] for tool in v6_native.tool_specs(WORKER_TOOLS, frozen, conn=self.conn, run_id=self.run_id)]
         else:
             available = self.main_tools if task is None else self.worker_tools
@@ -1292,9 +1292,9 @@ class Roots:
             return None
         t_input = store.loads(task, "input_json", {})
         frozen = t_input["brief"]
-        if attempt > 1 and v62_native.module_scope(frozen):
+        if v62_native.module_scope(frozen):
             from . import v62_modules
-            frozen = v62_modules.recovery_context(self.conn, self.run_id, frozen)
+            frozen = v62_modules.delivery_context(self.conn, self.run_id, frozen, attempt)
             t_input["brief"] = frozen
         mc_saved = {**mc, "resumed_attempt": int(attempt), "resume_pool_id": orig_pool or self._pool_for_row(orig)}
         t_input["module_continuation"] = mc_saved
@@ -1442,9 +1442,8 @@ class Roots:
         ).fetchone():
             return None
         frozen = store.loads(task, "input_json")["brief"]
-        if attempt > 1:
-            from . import v62_modules
-            frozen = v62_modules.recovery_context(self.conn, self.run_id, frozen)
+        from . import v62_modules
+        frozen = v62_modules.delivery_context(self.conn, self.run_id, frozen, attempt)
         tool_names = [tool["name"] for tool in v6_native.tool_specs(WORKER_TOOLS, frozen, conn=self.conn, run_id=self.run_id)]
         brief = v6_native.PREFIX + ids.canonical_json(frozen)
         encoded_tools = ids.canonical_json(tool_names)

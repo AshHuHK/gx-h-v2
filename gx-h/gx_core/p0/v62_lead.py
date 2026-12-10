@@ -335,6 +335,15 @@ def deliver(conn, brief, limit):
         owner[key].pop()
         return False
 
+    if brief.get("specifications"):
+        packet["specifications"] = []
+        for spec in brief["specifications"]:
+            card = {k: spec[k] for k in ("artifact_ref", "name", "item_id", "feedback_id") if k in spec}
+            packet["evidence_refs"].append(spec["artifact_ref"])
+            if not append("specifications", card):
+                packet["evidence_refs"].pop()
+                break
+
     if brief.get("scientific_assessments"):
         packet["scientific_assessments"] = []
         for row in brief["scientific_assessments"]:

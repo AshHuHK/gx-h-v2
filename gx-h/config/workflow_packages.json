@@ -498,7 +498,7 @@
     },
     {
       "path": "org.gx.enzyme-panel/1.2.0",
-      "sha256": "9563e2848aa3c031c1218041f3c04f3d5106f5d3915415eb66ab3da947dcd42f"
+      "sha256": "8acc229f60ce7d071141edf3349db0528fc83ead87fd8d3939477da0a7d6422e"
     },
     {
       "path": "org.gx.enzyme-panel/1.0.0",
@@ -526,7 +526,7 @@
     },
     {
       "path": "org.gx.enzyme-epistasis/1.9.0",
-      "sha256": "2dbcd8e487aa933a58e560a09870500da6df4bbd41d2c5e1ae54408d062b05fe"
+      "sha256": "f9fd2082c8b65fde5bbde6f8ebcad871bcf77968411ba46cc97a93dc55ff1974"
     },
     {
       "path": "org.gx.enzyme-epistasis/1.4.0",

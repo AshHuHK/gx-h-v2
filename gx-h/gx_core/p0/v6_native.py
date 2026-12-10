@@ -116,8 +116,9 @@ _RESEARCH_INSTRUCTIONS = (
     "in a single step without calling gx_query_catalog first, and fund CPU or GPU jobs directly from the Run "
     "root pool's unallocated headroom without a separate open_branch or gx_select_capability turn. Omit mode "
     "and reconsider_when for default wakes (when waiting with ops=[], omit mode or set mode=resolve). Use "
-    "gx_python_transform whenever a method requires a structured input derived from visible materials. Pass the "
-    "versioned objective and applicable adopted PI clause as method_input refs to the responsible module. The transform's "
+    "gx_python_transform whenever a method requires a structured input derived from visible materials. Run-scoped "
+    "PI specifications are shared with modules automatically. Use their refs for transforms of the objective "
+    "or accepted conditions. The transform's "
     "returned artifact_ref is immediately usable in the same turn. GX tracks dependencies, funds, results and "
     "wake conditions. For an established method or recipe, bind this study's own inputs and judge its outputs "
     "anew. Read released researcher statements and consequential originals. Distinguish published observations, "
@@ -472,7 +473,8 @@ def current_context(conn, row, *, topic_page=None):
     packet = brief(row)
     scope = packet.get("scope", "run")
     if v62_native.module_scope(packet):
-        from . import v62_budget
+        from . import pi_materials, v62_budget
+        packet = pi_materials.specification_context(conn, row["run_id"], packet)
         current = v62_budget.view_for_scope(conn, row["run_id"], scope)
     elif scope.startswith("branch:"):
         from .v6_jobs import branch_exposure

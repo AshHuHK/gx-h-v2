@@ -17,10 +17,15 @@ class EnzymeMeasurementIdentity(unittest.TestCase):
         work = Path(tmp)
         values = [("WT", 1, "ctrl"), ("A", 2, "single-A"), ("B", 2, "single-B"),
                   ("AB", 1, "rep-1"), ("AB", 6, "rep-2"), ("AB", 1, last_row)]
+        conditions = {"substrate_id": "trehalose", "temperature_c": 50, "ph": 7, "duration_minutes": 30}
         rows = [{"variant_id": subject, "stage": "initial_rate_kinetics", "endpoint": "kcat",
                  "condition_key": "instrument", "value": value, "unit": "s^-1",
-                 "source_ref": "source-table", "row_id": loc} for subject, value, loc in values]
+                 "source_ref": "source-table", "source": "instrument", "conditions": conditions, "row_id": loc} for subject, value, loc in values]
         paths = _write_epistasis_inputs(work / "inputs", {"records": rows[::-1] if reverse else rows})
+        paths["assay"] = work / "assay.json"
+        paths["assay"].write_text(json.dumps({"schema": "gx.enzyme_assay/2", "parent_id": "TEST_ENZ",
+            **conditions, "substrate_smiles": "CO", "target_endpoint": {"measurement_stage": "initial_rate_kinetics",
+            "endpoint": "kcat", "unit": "s^-1", "conditions": conditions, "source": "PI conditions"}}))
         state, rid = _admit_study(work, run_key="identity", goal="Report the supplied paired readings.",
                                   input_files=[{"path": str(v), "role": k} for k, v in paths.items()],
                                   extra_spec={"capability_collections": ["enzyme_activity"]})

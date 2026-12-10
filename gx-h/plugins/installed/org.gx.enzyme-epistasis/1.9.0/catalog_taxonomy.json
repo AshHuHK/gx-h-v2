@@ -1,0 +1,162 @@
+{
+  "schema": "gx.plugin_catalog_taxonomy/1",
+  "methods": {
+    "enzyme-catapro@5": {
+      "views": [
+        "model",
+        "evaluation"
+      ],
+      "resource_form": "model",
+      "implementation_mode": "deep_learning_model",
+      "step_purposes": [
+        "catalytic_activity_prediction"
+      ],
+      "taxonomy_paths": [
+        {
+          "domain": "biocatalysis_and_enzyme_engineering",
+          "domain_zh": "生物催化与酶工程",
+          "activity": "catalytic_structure_and_activity_evaluation",
+          "activity_zh": "催化结构与活性评测",
+          "task": "multi_mutation_kinetics_prediction",
+          "task_zh": "多点突变酶动力学预测"
+        }
+      ],
+      "object_tags": [
+        "enzyme",
+        "酶",
+        "kinetics",
+        "kcat",
+        "Km",
+        "multi_mutation"
+      ],
+      "acts_on": {
+        "designed_entity": null,
+        "evaluated_entity": "enzyme_variant_panel"
+      },
+      "produces": {
+        "entity_type": "enzyme_activity_scores"
+      },
+      "extra_aliases": [
+        "CataPro多点突变",
+        "通用CataPro",
+        "enzyme catapro"
+      ],
+      "extra_tags": [
+        "catapro",
+        "kinetics",
+        "multi_mutation",
+        "arbitrary_substrate"
+      ],
+      "extra_tags_zh": [
+        "酶活性预测",
+        "多点突变动力学",
+        "任意底物"
+      ]
+    },
+    "enzyme-catpred@5": {
+      "views": [
+        "model",
+        "evaluation"
+      ],
+      "resource_form": "model",
+      "implementation_mode": "deep_learning_model",
+      "step_purposes": [
+        "catalytic_activity_prediction"
+      ],
+      "taxonomy_paths": [
+        {
+          "domain": "biocatalysis_and_enzyme_engineering",
+          "domain_zh": "生物催化与酶工程",
+          "activity": "catalytic_structure_and_activity_evaluation",
+          "activity_zh": "催化结构与活性评测",
+          "task": "multi_mutation_kinetics_prediction",
+          "task_zh": "多点突变酶动力学预测"
+        }
+      ],
+      "object_tags": [
+        "enzyme",
+        "酶",
+        "kinetics",
+        "kcat",
+        "Km",
+        "multi_mutation"
+      ],
+      "acts_on": {
+        "designed_entity": null,
+        "evaluated_entity": "enzyme_variant_panel"
+      },
+      "produces": {
+        "entity_type": "enzyme_activity_scores"
+      },
+      "extra_aliases": [
+        "CatPred多点突变",
+        "通用CatPred",
+        "enzyme catpred"
+      ],
+      "extra_tags": [
+        "catpred",
+        "kinetics",
+        "multi_mutation",
+        "arbitrary_substrate"
+      ],
+      "extra_tags_zh": [
+        "酶活性预测",
+        "多点突变动力学",
+        "任意底物"
+      ]
+    },
+    "enzyme-dltkcat@5": {
+      "views": [
+        "model",
+        "evaluation"
+      ],
+      "resource_form": "model",
+      "implementation_mode": "deep_learning_model",
+      "step_purposes": [
+        "temperature_conditioned_kinetics"
+      ],
+      "taxonomy_paths": [
+        {
+          "domain": "biocatalysis_and_enzyme_engineering",
+          "domain_zh": "生物催化与酶工程",
+          "activity": "catalytic_structure_and_activity_evaluation",
+          "activity_zh": "催化结构与活性评测",
+          "task": "temperature_kinetics_prediction",
+          "task_zh": "温度条件化多点突变动力学预测"
+        }
+      ],
+      "object_tags": [
+        "enzyme",
+        "酶",
+        "kinetics",
+        "temperature",
+        "multi_mutation"
+      ],
+      "acts_on": {
+        "designed_entity": null,
+        "evaluated_entity": "enzyme_variant_panel"
+      },
+      "produces": {
+        "entity_type": "enzyme_activity_scores"
+      },
+      "extra_aliases": [
+        "DLTKcat多点突变",
+        "通用DLTKcat",
+        "enzyme dltkcat"
+      ],
+      "extra_tags": [
+        "dltkcat",
+        "temperature_kinetics",
+        "multi_mutation"
+      ],
+      "extra_tags_zh": [
+        "高温催化预测",
+        "温度动力学",
+        "多点突变"
+      ],
+      "optional_input_roles": [
+        "temperature"
+      ]
+    }
+  }
+}

@@ -30,13 +30,13 @@
     "method_card": {
       "family": "enzyme_panel",
       "objective": "Build a whitelist-free SHA-256-verified multi-mutation enzyme variant panel (gx.enzyme_variant_panel/2) and assay specification (gx.enzyme_assay/2) for any parent enzyme, PDB/mmCIF structure, construct offset crosswalk, arbitrary substrate SMILES, and 1..K mutations including {WT, A, B, AB} epistasis quads.",
-      "mechanism": "Parses parent FASTA/JSON and PDB/mmCIF coordinates, aligns residue numbering via optional construct_crosswalk (offset, explicit_map, or auto_align), checks WT residue agreement on both sequence and structure, blocks mutations on declared protected catalytic residues unless allow_catalytic_control=true, deterministically reconstructs full mutant sequences with SHA-256 hashes, detects complete {WT, A, B, AB} quads with 3D Cb/Ca distances, and emits normalized backbone and holo PDBs.",
+      "mechanism": "Parses parent FASTA/JSON and PDB/mmCIF coordinates, aligns residue numbering via optional construct_crosswalk (offset, explicit_map, or auto_align), checks WT residue agreement on both sequence and structure, blocks mutations on declared protected catalytic residues unless allow_catalytic_control=true, deterministically reconstructs full mutant sequences with SHA-256 hashes, detects complete {WT, A, B, AB} quads with 3D Cb/Ca distances, and emits normalized backbone and holo PDBs. Also emits substrate.json and temperature.json for direct kinetic model binding.",
       "estimator": "Deterministic sequence/structure identity verification, SHA-256 binding, and Euclidean inter-site 3D distance computation.",
       "training_data_lineage": "Deterministic pure-Python validation tool; no ML weights."
     },
     "source": {
       "path": "{harness}/plugins/installed/org.gx.enzyme-panel/1.2.0/job-scripts/build_panel.py",
-      "sha256": "b7b1c3101c3731c5c1eb41a55b76e678d6826532e76900d44431830b073c19df"
+      "sha256": "150cd4e000b5de30dd634d216ba9f6a5c1dea82b1103e42029895730221ee79e"
     },
     "licence": "GX release source.",
     "licence_basis": "GX Python standard library implementation.",
@@ -126,6 +126,26 @@
         "source_roles": [
           "parent_spec",
           "structure"
+        ]
+      },
+      {
+        "name": "substrate.json",
+        "kind": "file:enzyme_substrate",
+        "required": true,
+        "nature": "analysis",
+        "media_type": "application/json",
+        "source_roles": [
+          "assay"
+        ]
+      },
+      {
+        "name": "temperature.json",
+        "kind": "file:enzyme_temperature",
+        "required": true,
+        "nature": "analysis",
+        "media_type": "application/json",
+        "source_roles": [
+          "assay"
         ]
       }
     ],

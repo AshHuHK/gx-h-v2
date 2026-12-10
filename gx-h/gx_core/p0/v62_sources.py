@@ -966,7 +966,7 @@ def _source(conn, run_id, ref, *, verify=False, cursor=None, require_index=False
         # attachment supplies the original bytes and filename to the same parser.
         material = conn.execute('''SELECT a.*, json_extract(e.payload_json,'$.role') AS role,
             json_extract(e.payload_json,'$.name') AS input_path FROM artifacts a JOIN events e USING(run_id)
-            WHERE a.run_id=? AND a.artifact_ref=? AND (e.kind='pi.attachment.registered' OR
+            WHERE a.run_id=? AND a.artifact_ref=? AND (e.kind IN ('pi.attachment.registered','pi.specification.published') OR
                 (e.kind IN ('v621.material.assigned','v621.module.material_granted','pi.branch.material_granted')
                  AND json_extract(e.payload_json,'$.source_kind')='pi_specification'))
             AND (? IS NULL OR e.event_id<=?) AND a.artifact_ref=json_extract(e.payload_json,'$.artifact_ref')
@@ -1262,14 +1262,16 @@ def _scope_grants(conn, run_id, scope, ref, cursor):
     if scope == 'run':
         return True
     if scope.startswith('module:'):
-        row = conn.execute("SELECT module_instance_id,grant_json,run_id FROM v62_modules WHERE run_id=? AND scope=?",
+        row = conn.execute("SELECT module_instance_id,grant_json,run_id,goal_version FROM v62_modules WHERE run_id=? AND scope=?",
                            (run_id, scope)).fetchone()
         if row is None:
             return False
         if ref in store.loads(row, 'grant_json')['input_refs']:
             return True
-        from . import v621_assignment
-        return any(m["artifact_ref"] == ref for m in v621_assignment.for_module(conn, row, cursor=cursor))
+        from . import pi_materials, v621_assignment
+        originals = v621_assignment.for_module(conn, row, cursor=cursor)
+        specs = pi_materials.specifications(conn, run_id, row["goal_version"], scope, cursor=cursor)
+        return any(item["artifact_ref"] == ref for item in (*originals, *specs))
     return conn.execute("""SELECT 1 FROM (
         SELECT d.visible_refs_json FROM v6_decision_tasks d JOIN research_contexts c USING(context_ref)
         WHERE d.run_id=? AND d.scope=? AND c.event_cursor<=? ORDER BY c.event_cursor DESC,d.rowid DESC LIMIT 1

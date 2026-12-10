@@ -6,9 +6,11 @@ METHODS = ("enzyme-catapro", "enzyme-catpred", "enzyme-dltkcat")
 
 
 def validate(ctx, capability, inputs, parameters, *, producers):
-    roles = ("panel", "substrate", "temperature") if capability == "enzyme-dltkcat@5" else ("panel", "substrate")
-    if parameters or len(inputs) != len(roles) or len(set(inputs)) != len(roles):
-        raise ValueError(f"Supply distinct {roles} inputs in this order with empty parameters.")
+    roles = ("panel", "substrate")
+    if capability == "enzyme-dltkcat@5" and len(inputs) == 3:
+        roles += ("temperature",)
+    if parameters or len(inputs) != len(roles):
+        raise ValueError(f"Supply {roles} inputs in this order with empty parameters.")
     return roles
 
 
@@ -33,8 +35,8 @@ def bind(ctx, capability, refs, parameters):
     if errors:
         raise ValueError(". ".join(errors))
     kinetic_inputs.substrate(ctx.read_json(refs[1]), panel.get("parent_id"))
-    if "temperature" in roles:
-        kinetic_inputs.temperature(ctx.read_json(refs[2]))
+    if capability == "enzyme-dltkcat@5":
+        kinetic_inputs.temperature(ctx.read_json(refs[-1]))
     return dict(zip(roles, refs)), {}
 
 

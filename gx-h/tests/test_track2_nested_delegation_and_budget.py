@@ -81,6 +81,8 @@ class Track2NestedDelegationAndBudgetTests(unittest.TestCase):
                 self.assertIn("gx_open_module", l1_brief["allowed_tools"])
                 self.assertIn("gx_cancel_module", l1_brief["allowed_tools"])
 
+                objective, = l1_brief["specifications"]
+                objective_ref = objective["artifact_ref"]
                 root_before_l2 = budgets.state(s.conn, root_ref)
                 l1_before_l2 = budgets.state(s.conn, l1_budget)
 
@@ -91,7 +93,7 @@ class Track2NestedDelegationAndBudgetTests(unittest.TestCase):
                     {
                         "question": "Inspect adapter_notes.md for version 2 input contract and v1 pitfalls.",
                         "expected_output": "Concise sourced adapter contract summary.",
-                        "input_refs": [note_ref],
+                        "input_refs": [note_ref, objective_ref],
                     },
                     "l1-open-l2",
                 )
@@ -140,6 +142,9 @@ class Track2NestedDelegationAndBudgetTests(unittest.TestCase):
 
                 l2_brief = s.brief(l2)
                 self.assertEqual(l2_brief["module"]["depth"], 2)
+                self.assertEqual([m["artifact_ref"] for m in l2_brief["materials"]], [note_ref])
+                self.assertIn(objective_ref, l2_brief["evidence_refs"])
+                self.assertEqual(s.read_json_artifact(l2, objective_ref, "read-inherited-goal")["item_id"], "objective")
                 self.assertNotIn("gx_open_module", l2_brief["allowed_tools"])
                 self.assertNotIn("gx_cancel_module", l2_brief["allowed_tools"])
                 self.assertNotIn("gx_decide_revision", l2_brief["allowed_tools"])

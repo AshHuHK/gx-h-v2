@@ -164,8 +164,13 @@ def main() -> None:
     (args.out / "parent-backbone.pdb").write_bytes(backbone_pdb)
     (args.out / "parent-holo.pdb").write_bytes(holo_pdb)
 
-    assay_bytes = (json.dumps(assay_norm, indent=2, allow_nan=False) + "\n").encode("utf-8")
-    (args.out / "assay.json").write_bytes(assay_bytes)
+    chemistry_fields = ("substrate_id", "substrate_name", "substrate_smiles", "substrate_inchikey",
+                        "reaction_smiles", "reaction_direction", "kcat_reactant_smiles")
+    documents = {"assay.json": assay_norm,
+                 "substrate.json": {key: assay_norm[key] for key in chemistry_fields},
+                 "temperature.json": {"temperature_c": assay_norm["temperature_c"]}}
+    for name, document in documents.items():
+        (args.out / name).write_text(json.dumps(document, indent=2, allow_nan=False) + "\n", encoding="utf-8")
 
     panel_out = {
         "schema": "gx.enzyme_variant_panel/2",

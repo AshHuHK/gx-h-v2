@@ -89,11 +89,11 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     for name in ("panel", "substrate", "shared", "scorer", "source", "out"):
         parser.add_argument("--" + name, required=True, type=Path)
+    parser.add_argument("--kinetics-lib", type=Path, required=True)
     args = parser.parse_args()
 
     sys.path.insert(0, str(args.shared.parent))
-    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-    import kinetic_inputs
+    kinetics = runpy.run_path(str(args.kinetics_lib))
     from enzyme_panel_lib import load_panel_and_verify_sequences, sha256_bytes
     import torch
 
@@ -102,7 +102,7 @@ def main() -> None:
 
     panel, sequences = load_panel_and_verify_sequences(args.panel)
     substrate_bytes = args.substrate.read_bytes()
-    assay = kinetic_inputs.substrate(json.loads(substrate_bytes), panel["parent_id"])
+    assay = kinetics["substrate"](json.loads(substrate_bytes), panel["parent_id"])
     input_digests = {"substrate_sha256": sha256_bytes(substrate_bytes)}
 
     predict_panel = runpy.run_path(str(args.scorer))["predict_panel"]

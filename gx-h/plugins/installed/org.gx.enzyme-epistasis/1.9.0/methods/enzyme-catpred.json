@@ -25,6 +25,10 @@
         "{weights.0}",
         "--esm",
         "{weights.21}",
+        "--kinetics-lib",
+        "{data.7}",
+        "--report-writer",
+        "{data.3}",
         "--out",
         "{out.dir}"
       ],
@@ -39,7 +43,7 @@
     },
     "source": {
       "path": "{harness}/plugins/installed/org.gx.enzyme-epistasis/1.9.0/job-scripts/enzyme_catpred.py",
-      "sha256": "50b3b06fc375ab1ad2e6793005628401f63aeb2d6edf02a7fedf23cf9b1a3afd"
+      "sha256": "45a5b9224e133411d4985866b72d5d4dc6342aab678e3aa0f949000e1c7864fc"
     },
     "licence": "MIT for CatPred source. Checkpoints retain the original CatPred and FAIR ESM terms.",
     "licence_basis": "MIT license at release 1.0.1. Kinetic heads are from the authors’ production capsule, ESM2-650M and its contact heads from FAIR.",
@@ -186,7 +190,7 @@
       "{harness}/plugins/installed/org.gx.enzyme-panel/1.0.0/enzyme_panel_lib.py",
       "{harness}/var/science-assets/enzyme-activity/catpred/source/demo_run.py",
       "{harness}/plugins/installed/org.gx.glycosidase-activity/1.0.0/job-scripts/catpred.py",
-      "{harness}/plugins/installed/org.gx.enzyme-epistasis/1.0.0/job-scripts/enzyme_catapro.py",
+      "{harness}/plugins/installed/org.gx.enzyme-epistasis/1.9.0/job-scripts/enzyme_catapro.py",
       "{harness}/var/science-assets/enzyme-activity/catpred/source/scripts/create_pdbrecords.py",
       "{harness}/var/science-assets/enzyme-activity/catpred/source/predict.py",
       "{harness}/var/science-assets/enzyme-activity/catpred/assets.json",

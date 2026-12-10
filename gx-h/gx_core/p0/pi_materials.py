@@ -11,6 +11,7 @@ from . import harness_policy, v621_assignment
 
 ASSIGNMENT_REFRESH = "The PI assigned a new scoped material"
 REGISTERED = "pi.attachment.registered"
+SPECIFICATION = "pi.specification.published"
 BRANCH_GRANTED = "pi.branch.material_granted"
 
 
@@ -26,7 +27,7 @@ def _record_grant(conn, run_id, material):
 
 
 def publish_specification(conn, run_id, goal_version, text, *, feedback=None, adoption=None):
-    """Pin the PI's exact clause at admission, using the same scoped material grants as attachments."""
+    """Publish the versioned objective or adopted clause in its original PI scope."""
     assets = ArtifactService(conn)
     source = {"goal_version": goal_version, "item_id": "objective"}
     scope, branch = "run", None
@@ -48,12 +49,31 @@ def publish_specification(conn, run_id, goal_version, text, *, feedback=None, ad
     detail = dict(artifact_ref=ref, sha256=published.sha256, name=name, role="method_input",
                   goal_version=goal_version, scope=scope, branch_id=branch, source_kind="pi_specification")
     detail.update(source)
-    if scope.startswith("module:"):
-        module = conn.execute("SELECT module_instance_id FROM v62_modules WHERE run_id=? AND scope=?",
-                              (run_id, scope)).fetchone()
-        detail.update(module_instance_id=module[0], assignment_event_id=feedback["event_id"])
-    _record_grant(conn, run_id, detail)
+    store.append_event(conn, run_id=run_id, kind=SPECIFICATION, actor="PI", subject_kind="artifact",
+                       subject_id=ref, payload=detail)
     return ref
+
+
+def specifications(conn, run_id, goal_version, scope, *, cursor=None):
+    """The common objective and accepted run terms, plus the recipient's own accepted terms."""
+    # Pre-release ledgers stored the same specification payload under scoped material grants.
+    rows = conn.execute("""SELECT payload_json FROM events WHERE run_id=? AND kind IN (?,?,?,?)
+        AND json_extract(payload_json,'$.source_kind')='pi_specification'
+        AND json_extract(payload_json,'$.goal_version')=?
+        AND json_extract(payload_json,'$.scope') IN ('run',?)
+        AND (? IS NULL OR event_id<=?) ORDER BY event_id""",
+        (run_id, SPECIFICATION, v621_assignment.ASSIGNED, v621_assignment.GRANTED, BRANCH_GRANTED,
+         goal_version, scope, cursor, cursor))
+    return [store.loads(row, "payload_json") for row in rows]
+
+
+def specification_context(conn, run_id, packet, *, cursor=None):
+    """Merge applicable PI refs into delivery or live context without changing the sealed task."""
+    specs = specifications(conn, run_id, packet["goal_version"], packet["scope"], cursor=cursor)
+    if not specs:
+        return packet
+    refs = dict.fromkeys([*packet.get("evidence_refs", ()), *(s["artifact_ref"] for s in specs)])
+    return {**packet, "specifications": specs, "evidence_refs": list(refs)}
 
 
 def for_message(conn, run_id, message_id):
@@ -201,7 +221,9 @@ def grant(conn, run_id, message_id, *, clause_id, branch_id, artifact_refs):
 
 def for_branch(conn, run_id, version, branch_id):
     rows = conn.execute("""SELECT payload_json FROM events WHERE run_id=? AND kind=? AND subject_id=?
-        AND json_extract(payload_json,'$.goal_version')=? ORDER BY event_id""", (run_id, BRANCH_GRANTED, branch_id, version))
+        AND json_extract(payload_json,'$.goal_version')=?
+        AND json_extract(payload_json,'$.source_kind') IS NOT 'pi_specification' ORDER BY event_id""",
+        (run_id, BRANCH_GRANTED, branch_id, version))
     return [store.loads(row, "payload_json") for row in rows]
 
 

@@ -131,10 +131,13 @@ def _operations(conn, row):
     return operation_receipts(conn, row["run_id"], row["module_instance_id"])
 
 
-def visible_refs(conn, row, *, verified_jobs=None):
-    from . import module_hierarchy, python_transform, v621_assignment
+def visible_refs(conn, row, *, verified_jobs=None, specifications=None):
+    from . import module_hierarchy, pi_materials, python_transform, v621_assignment
     grant = json.loads(row["grant_json"])
     refs = list(grant["input_refs"])
+    if specifications is None:
+        specifications = pi_materials.specifications(conn, row["run_id"], row["goal_version"], row["scope"])
+    refs.extend(spec["artifact_ref"] for spec in specifications)
     refs.extend(grant.get("guidance_attachment_refs", ()))
     refs.extend(m["artifact_ref"] for m in v621_assignment.for_module(conn, row))
     refs.extend(python_transform.scope_refs(conn, row["run_id"], row["scope"]))
@@ -160,7 +163,18 @@ def visible_refs(conn, row, *, verified_jobs=None):
 def recovery_context(conn, run_id, packet):
     """Rebuild confirmed local tool receipts for a replacement lease without rewriting its original context."""
     module = require_active(conn, run_id, packet["scope"])
-    return {**packet, "operations": _operations(conn, module), "evidence_refs": visible_refs(conn, module)}
+    from . import pi_materials
+    specs = pi_materials.specifications(conn, run_id, module["goal_version"], module["scope"])
+    return {**packet, **({"specifications": specs} if specs else {}), "operations": _operations(conn, module),
+            "evidence_refs": visible_refs(conn, module, specifications=specs)}
+
+
+def delivery_context(conn, run_id, packet, attempt):
+    """A clause can be adopted between opening the worker and delivering its first turn."""
+    from . import pi_materials
+    if attempt > 1:
+        return recovery_context(conn, run_id, packet)
+    return pi_materials.specification_context(conn, run_id, packet)
 
 
 def job_outputs(conn, run_id, node, execution):
@@ -238,7 +252,7 @@ def _task(conn, row):
 
 def _brief(conn, row, nodes, proofs):
     from ..jobs import diagnostics
-    from . import v621_assignment
+    from . import pi_materials, v621_assignment
     nodes = [dict(n) for n in nodes]
     for node in nodes:
         diagnostics.attach_to_node(conn, row["run_id"], node)
@@ -312,10 +326,7 @@ def _brief(conn, row, nodes, proofs):
         *v621_assignment.for_module(conn, row),
         *(grant.get("guidance_attachments_meta") or ()),
     ]
-    # Every module already receives the versioned objective in this same frozen brief.
-    objective_inputs = v621_assignment.for_lead(conn, row["run_id"], row["goal_version"], None, objective_only=True)
-    given = {item["artifact_ref"] for item in raw_materials}
-    raw_materials.extend(item for item in objective_inputs if item["artifact_ref"] not in given)
+    specs = pi_materials.specifications(conn, row["run_id"], row["goal_version"], row["scope"])
     from . import fault_triage, module_guidance
     guidance_history = module_guidance.history_for_module(conn, row["run_id"], row["module_instance_id"])
     triage_ctx = fault_triage.triage_context_for_module(conn, row["run_id"], grant)
@@ -399,8 +410,8 @@ def _brief(conn, row, nodes, proofs):
         **({"target_claim_refs": grant["target_claim_refs"]} if grant.get("target_claim_refs") else {}),
         "operations": operations,
         "observations": [n for n in nodes if n["result_ref"]],
-        "evidence_refs": list(dict.fromkeys([*visible_refs(conn, row, verified_jobs=proofs),
-                                             *(m["artifact_ref"] for m in objective_inputs)])),
+        **({"specifications": specs} if specs else {}),
+        "evidence_refs": visible_refs(conn, row, verified_jobs=proofs, specifications=specs),
     }
     from . import seat_routing
 

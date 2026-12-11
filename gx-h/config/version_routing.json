@@ -373,6 +373,22 @@
       "compatibility_confirmed": true,
       "default_when_flag_off": true,
       "verification_summary": "Panel identity, counts and geometry depend on the molecular inputs. The assay carries its parent identity separately."
+    },
+    "rfdpoly-rna-aptamer-design": {
+      "candidate_newer_version": "rfdpoly-rna-aptamer-design@1",
+      "verified_default_version": "rfdpoly-rna-aptamer-design@1",
+      "compatibility_confirmed": true,
+      "default_when_flag_off": true,
+      "historical_bindings_preserved": true,
+      "verification_summary": "RFDpoly RNA aptamer backbone and sequence co-design using shared Gemmi polymer parsing, native optional structure/target_spec inputs, strict gx.candidate_cohort/4, and deterministic AF3/Protenix handoff requests."
+    },
+    "nampnn-rna-sequence-design": {
+      "candidate_newer_version": "nampnn-rna-sequence-design@1",
+      "verified_default_version": "nampnn-rna-sequence-design@1",
+      "compatibility_confirmed": true,
+      "default_when_flag_off": true,
+      "historical_bindings_preserved": true,
+      "verification_summary": "NA-MPNN RNA inverse folding and ViennaRNA 2D QC with shared Gemmi polymer parsing, per-member backbone coordinate SHA-256 binding in gx.candidate_cohort/4, and deterministic AF3/Protenix handoff requests."
     }
   }
 }

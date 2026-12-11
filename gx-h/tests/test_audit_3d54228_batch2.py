@@ -22,7 +22,7 @@ from tests.test_topology_endpoint_consistency import _14mer_mmcif
 
 class AuditBatch2ConformerV2(unittest.TestCase):
     def test_conformer_digest_v2_distinguishes_declared_construct_and_handles_mixed_v1(self):
-        self.assertEqual(DIGEST_VERSION, "gx.conformer_digest/2")
+        self.assertEqual(DIGEST_VERSION, "gx.conformer_digest/3")
         extended = _14mer_mmcif(present_range=(1, 13))
         short = extended.replace("2 14 GLY\n", "")
         self.assertNotEqual(short, extended)
@@ -80,11 +80,11 @@ class AuditBatch2ConformerV2(unittest.TestCase):
         )
         binding = {"role": "target_spec", "artifact_ref": target["artifact_ref"], "sha256": target["sha256"]}
 
-        # Parent settled under /2 (target.json binds both target chain A and binder chain P)
+        # Parent settled under current digest version (/3) (target.json binds both target chain A and binder chain P)
         d_short_all = conformer_digest(coordinate_facts(short.encode(), chains=("A", "P")))
         parent, parent_receipt = deposit("gxj_b2_short", short.encode(), [binding])
         p_struct = parent_receipt["layer3_coordinate_recomputation"]["structures"][0]
-        self.assertEqual(p_struct["conformer_digest_version"], "gx.conformer_digest/2")
+        self.assertEqual(p_struct["conformer_digest_version"], "gx.conformer_digest/3")
         self.assertEqual(p_struct["conformer_digest"], d_short_all)
 
         parent_edge = {"role": "structure", "artifact_ref": parent["artifact_ref"], "sha256": parent["sha256"]}
@@ -136,6 +136,38 @@ class AuditBatch2ConformerV2(unittest.TestCase):
         self.assertEqual([p["same_instance"] for p in mixed_same["forwarding"]["parents"]], [True])
         mixed_ext, _ = deposit("gxj_b2_mixed_ext", extended.encode(), [binding, legacy_edge])
         self.assertEqual([p["same_instance"] for p in mixed_ext["forwarding"]["parents"]], [False])
+
+        # Mixed /2 parent -> /3 child fallback: simulate a historical /2 receipt
+        legacy_v2_parent, legacy_v2_receipt = deposit("gxj_b2_legacy_v2", short.encode(), [binding])
+        legacy_v2_struct = legacy_v2_receipt["layer3_coordinate_recomputation"]["structures"][0]
+        legacy_v2_struct["conformer_digest_version"] = "gx.conformer_digest/2"
+        legacy_v2_struct["conformer_digest"] = "1" * 64  # deliberate v2 digest differing from v3
+        legacy_v2_path = work / "legacy_v2_receipt.json"
+        legacy_v2_path.write_text(json.dumps(legacy_v2_receipt))
+        v2_pin = _publish_file(
+            case.conn, case.assets, run_id=case.run_id, namespace=case.run_id + "/legacy_v2",
+            rel_path="legacy_v2_receipt.json", src=legacy_v2_path, kind="sci_verification_receipt", origin="INGEST",
+        )
+        comp_v2 = json.loads(
+            case.conn.execute(
+                "SELECT completion_json FROM p0_execution_manifests WHERE job_id=?",
+                ("gxj_b2_legacy_v2",),
+            ).fetchone()[0]
+        )
+        comp_v2["sci_verification_receipt"] = {"artifact_ref": v2_pin["artifact_ref"], "sha256": v2_pin["sha256"]}
+        case.conn.execute(
+            "UPDATE p0_execution_manifests SET completion_json=?, completion_sha256=? WHERE job_id=?",
+            (json.dumps(comp_v2), ids.sha256_of_obj(comp_v2), "gxj_b2_legacy_v2"),
+        )
+        v2_edge = {
+            "role": "structure",
+            "artifact_ref": legacy_v2_parent["artifact_ref"],
+            "sha256": legacy_v2_parent["sha256"],
+        }
+        mixed_v2_same, _ = deposit("gxj_b2_mixed_v2_same", commented.encode(), [binding, v2_edge])
+        self.assertEqual([p["same_instance"] for p in mixed_v2_same["forwarding"]["parents"]], [True])
+        mixed_v2_ext, _ = deposit("gxj_b2_mixed_v2_ext", extended.encode(), [binding, v2_edge])
+        self.assertEqual([p["same_instance"] for p in mixed_v2_ext["forwarding"]["parents"]], [False])
 
 
 class AuditBatch2EnzymeReviewV7(unittest.TestCase):

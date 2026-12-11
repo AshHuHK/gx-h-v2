@@ -579,6 +579,10 @@
     {
       "path": "org.gx.model-protenix/1.3.4",
       "sha256": "8e414502cecb164e806516b6aca2b2fce6c637ccb8f66181a2d9f23e77c4acda"
+    },
+    {
+      "path": "org.gx.model-rfdpoly/1.0.0",
+      "sha256": "32bb68587ea1d6f4e1d0806a5813820735fa6cfd241f3667afee8f9446dd27db"
     }
   ],
   "archived_methods": {
@@ -1297,6 +1301,20 @@
       ],
       "org.gx.eval-cards.macrocycle@1.3.1": [
         "eval-protein-binder-standard@5"
+      ]
+    },
+    "rna_aptamer_design": {
+      "org.gx.model-rfdpoly@1.0.0": [
+        "rfdpoly-rna-aptamer-design@1",
+        "nampnn-rna-sequence-design@1"
+      ],
+      "org.gx.model-af3@1.2.0": [
+        "af3-fold@2",
+        "af3-msa-template-search@3"
+      ],
+      "org.gx.model-protenix@1.0.0": [
+        "protenix-v2-fold@1",
+        "protenix-20250630-fold@1"
       ]
     }
   },

@@ -20,7 +20,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Any, Mapping, Sequence
 
-from .parser import ALL_AA_3TO1, ChainRecord, L_AA_3TO1, ParsedStructure, ResidueRecord
+from .parser import ALL_AA_3TO1, ChainRecord, L_AA_3TO1, ParsedStructure, ResidueRecord, _residue_identity
 
 _AA1_TO_3: dict[str, str] = {v: k for k, v in L_AA_3TO1.items()}
 # Add canonical modified residues commonly seen in PDB targets
@@ -101,7 +101,8 @@ def comp_to_one_letter(comp_id: str | None) -> str:
     c = str(comp_id).strip().upper()
     if len(c) == 1 and c.isalpha():
         return c
-    return ALL_AA_3TO1.get(c) or _EXTRA_3TO1.get(c) or "X"
+    letter, _ = _residue_identity(c)
+    return letter or ALL_AA_3TO1.get(c) or _EXTRA_3TO1.get(c) or "X"
 
 
 def aa_compatible(expected: str | None, obs_comp_id: str | None, obs_one_letter: str | None = None) -> bool:

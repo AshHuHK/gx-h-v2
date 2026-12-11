@@ -167,6 +167,19 @@ def check_chirality(
             })
             continue
 
+        # Tetrahedral C-alpha (N, CA, C, CB) chirality applies only to peptide residues.
+        # Known nucleic-acid polymers record NOT_APPLICABLE; truly unknown polymers remain UNASSESSED.
+        if res.is_nucleic_acid:
+            per_residue.append({
+                "index": idx + 1,
+                "auth_seq_id": res.auth_seq_id,
+                "comp_id": res.comp_id,
+                "status": "NON_PEPTIDE_POLYMER",
+                "observed_V": None,
+                "expected_sign": None,
+            })
+            continue
+
         # Skip achiral Gly unless reference or declaration indicates a chiral residue
         if (res.comp_id.upper() == "GLY" and construct_comp in (None, "", "G", "GLY") and
                 (ref_res is None or ref_res.comp_id.upper() == "GLY") and decl in (None, "ACHIRAL", "G")):
@@ -237,7 +250,7 @@ def check_chirality(
         per_residue.append(row)
 
     # Account for chiral residues declared in the construct or reference that are unmodeled in pred_chain.
-    if pred_chain.construct_positions:
+    if pred_chain.is_peptide and pred_chain.construct_positions:
         modeled_pos = (
             {r.label_seq_id for r in pred_chain.residues}
             if pred_chain.has_explicit_label_seq
@@ -247,7 +260,7 @@ def check_chirality(
             if pos not in modeled_pos and mon.strip().upper() not in ("", "GLY", "G"):
                 unmodeled_chiral += 1
                 expected_centers += 1
-    elif ref_chain is not None:
+    elif pred_chain.is_peptide and ref_chain is not None:
         modeled_reference = {r.index for r in paired_reference.values()}
         for ref_res in ref_chain.residues:
             if ref_res.index not in modeled_reference and ref_res.comp_id.upper() != "GLY":
@@ -817,7 +830,8 @@ def check_clashes_and_hotspots(
             if d < clash_cutoff_angstrom:
                 record = {"res_a": f"{ri.auth_asym_id}:{ri.auth_seq_id}:{ri.comp_id}.{a.atom_name}",
                           "res_b": f"{rj.auth_asym_id}:{rj.auth_seq_id}:{rj.comp_id}.{b.atom_name}",
-                          "distance_angstrom": round(d, 4), "backbone_only": a.is_backbone and b.is_backbone}
+                          "distance_angstrom": round(d, 4),
+                          "backbone_only": ri.is_backbone_atom(a.atom_name) and rj.is_backbone_atom(b.atom_name)}
                 intra_all_atom.append(record)
                 intra_terms.append(((term,), exclude))
                 if a.atom_name not in ri.unplaced_origin_atoms and b.atom_name not in rj.unplaced_origin_atoms:

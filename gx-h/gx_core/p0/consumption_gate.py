@@ -1271,7 +1271,11 @@ def check_artifact_consumable(
             # files) from structural cohorts so outer cohort file SHA can NEVER pass a coordinate-less member!
             prod_base, prod_ver = _artifact_producer_info(conn, art)
             is_sequence_only_producer = bool(
-                prod_base and prod_base.lower() in ("mpnn-sequence-design", "ligandmpnn-design")
+                (prod_base and prod_base.lower() in ("mpnn-sequence-design", "ligandmpnn-design"))
+                or (
+                    isinstance(cohort_doc, Mapping)
+                    and str(cohort_doc.get("eval_role") or "").strip().lower() == "sequence_design"
+                )
             )
             has_any_struct_member = any(
                 isinstance(c, Mapping) and (
@@ -1721,12 +1725,38 @@ def _prepare_slice(conn, assets, run_id, artifact_ref, gate_result, eff_purpose,
         expected_sha256=digest, actor="gx_consumption_gate")
     try:
         # The same verified stage can be adopted by another connection/process after a replay or rollback.
-        # What each kept member is, read from that very member. A name can cover several structures, so this
-        # is paired with `selected_members` by position, as `kept` was built.
+        # Reuse the member_entity_sha256 settled in `p0_consumption_eligibility_log` for each kept member
+        # so slicing always agrees with settlement (including nucleic-acid linear/cyclic identities and
+        # structural cohorts whose settled entity is intentionally None). Fall back only when no log row exists.
         from adapters.scientific.method_contracts import member_entity_digest
+        settled_entities: list[str | None] = []
+        has_log_entity = _has_table(conn, "p0_consumption_eligibility_log") and "member_entity_sha256" in {
+            r[1] for r in conn.execute("PRAGMA table_info(p0_consumption_eligibility_log)")
+        }
+        for sel, cand in zip(selected, kept):
+            resolved_entity = None
+            found_row = False
+            if has_log_entity:
+                row_ent = conn.execute(
+                    """SELECT member_entity_sha256 FROM p0_consumption_eligibility_log
+                       WHERE run_id=? AND downstream_purpose=? AND member_id=?
+                         AND structure_sha256=? AND criteria_sha256=?
+                         AND (cohort_artifact_ref=? OR artifact_ref=? OR job_id=?)
+                       ORDER BY settlement_event_id DESC, log_id DESC LIMIT 1""",
+                    (
+                        run_id, eff_purpose, sel["member_id"], sel["structure_sha256"],
+                        sel["criteria_sha256"], artifact_ref, artifact_ref, meta["job_id"] or "",
+                    ),
+                ).fetchone()
+                if row_ent is not None:
+                    found_row = True
+                    resolved_entity = row_ent[0]
+            if not found_row and isinstance(cand, Mapping):
+                resolved_entity = member_entity_digest(cand)
+            settled_entities.append(resolved_entity)
         write_json_atomic(str(prepared.staging_dir / "plan.json"), {
             "sha256": digest, "bytes": prepared.bytes, "job": meta["job_id"], "selected_members": selected,
-            "selected_entities": [member_entity_digest(c) if isinstance(c, Mapping) else None for c in kept],
+            "selected_entities": settled_entities,
             "member_source_groups": _slice_member_groups(conn, run_id, artifact_ref, selected,
                                                          conn.execute("SELECT max(event_id) FROM events").fetchone()[0]),
             "parent_sha": parent_sha})

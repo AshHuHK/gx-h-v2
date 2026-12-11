@@ -1,0 +1,97 @@
+{
+  "schema": "gx.plugin_catalog_taxonomy/1",
+  "methods": {
+    "rfdpoly-rna-aptamer-design@1": {
+      "views": [
+        "model"
+      ],
+      "resource_form": "model",
+      "implementation_mode": "deep_learning_model",
+      "step_purposes": [
+        "generation",
+        "backbone_generation",
+        "binder_design",
+        "motif_scaffolding",
+        "sequence_design"
+      ],
+      "taxonomy_paths": [
+        {
+          "domain": "nucleic_acid_engineering",
+          "domain_zh": "核酸工程",
+          "activity": "de_novo_design",
+          "activity_zh": "从头设计",
+          "task": "rfdpoly_rna_aptamer_and_nucleoprotein_design",
+          "task_zh": "RFDpoly RNA适体与核蛋白复合物从头设计"
+        }
+      ],
+      "object_tags": [
+        "rna",
+        "aptamer",
+        "rna_aptamer",
+        "nucleoprotein",
+        "rfdpoly",
+        "diffusion",
+        "secondary_structure",
+        "motif_scaffolding",
+        "RNA适体",
+        "RNA适配体",
+        "RNA适体设计",
+        "RNA适配体设计",
+        "核蛋白复合物"
+      ],
+      "produces": {
+        "entity_type": "designed_rna_aptamer_structure_and_sequence",
+        "modifies_receptor": false
+      },
+      "acts_on": {
+        "designed_entity": "rna_aptamer_or_nucleoprotein_complex",
+        "evaluated_entity": "protein_or_rna_target_structure",
+        "fixed_receptor": true
+      }
+    },
+    "nampnn-rna-sequence-design@1": {
+      "views": [
+        "model"
+      ],
+      "resource_form": "model",
+      "implementation_mode": "deep_learning_model",
+      "step_purposes": [
+        "sequence_design",
+        "inverse_folding"
+      ],
+      "taxonomy_paths": [
+        {
+          "domain": "nucleic_acid_engineering",
+          "domain_zh": "核酸工程",
+          "activity": "inverse_folding",
+          "activity_zh": "逆折叠序列设计",
+          "task": "nampnn_rna_sequence_design_with_viennarna_qc",
+          "task_zh": "NA-MPNN RNA序列逆折叠与ViennaRNA二级结构质控"
+        }
+      ],
+      "object_tags": [
+        "rna",
+        "aptamer",
+        "rna_aptamer",
+        "na_mpnn",
+        "nampnn",
+        "inverse_folding",
+        "viennarna",
+        "mfe",
+        "RNA适体",
+        "RNA适配体",
+        "核酸逆折叠",
+        "RNA逆折叠"
+      ],
+      "produces": {
+        "entity_type": "designed_rna_aptamer_sequences",
+        "modifies_receptor": false
+      },
+      "acts_on": {
+        "designed_entity": "rna_sequence",
+        "evaluated_entity": "rna_or_nucleoprotein_backbone",
+        "fixed_receptor": true
+      }
+    }
+  }
+}

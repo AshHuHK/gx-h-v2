@@ -608,6 +608,68 @@ def _resolve_closure_requirement(
     return "linear", False
 
 
+def _resolve_nucleic_topology_evidence(
+    parent_struct: sm.ParsedStructure,
+    parent_chain: sm.ChainRecord,
+    *,
+    target_spec_doc: Mapping[str, Any] | None = None,
+    criteria_doc: Mapping[str, Any] | None = None,
+) -> bool | None:
+    """Resolve nucleic-acid topology (`True`=cyclic, `False`=linear, `None`=unestablished) strictly from bound evidence.
+
+    Never trusts an uncorroborated candidate `chemistry` string (including peptide amide/disulfide/lactam
+    labels), and never treats `"chemistry": "linear"` alone as proof of linear topology — `"linear"` in
+    existing contracts only means no closure check was claimed.
+    """
+    coord_cyclic = False
+    if len(parent_chain.residues) >= 2:
+        first_res = parent_chain.residues[0]
+        last_res = parent_chain.residues[-1]
+        ends_set = {first_res.index, last_res.index}
+        for conn in parent_struct.struct_conns:
+            if not conn.covalent:
+                continue
+            p1 = conn.resolve_partner(1, (parent_chain,))
+            p2 = conn.resolve_partner(2, (parent_chain,))
+            if p1 is not None and p2 is not None and {p1[0].index, p2[0].index} == ends_set:
+                coord_cyclic = True
+                break
+
+    spec_cyclic: bool | None = None
+    def _read_explicit_topology(obj: Any) -> bool | None:
+        if not isinstance(obj, Mapping):
+            return None
+        if isinstance(obj.get("cyclic"), bool):
+            return obj["cyclic"]
+        topo = str(obj.get("topology") or "").strip().lower()
+        if topo in ("cyclic", "circular"):
+            return True
+        if topo in ("linear", "acyclic"):
+            return False
+        return None
+
+    if isinstance(target_spec_doc, Mapping):
+        entities = target_spec_doc.get("entities") or ()
+        matched_entity = next(
+            (e for e in entities if isinstance(e, Mapping) and str(e.get("chain") or "").strip() == parent_chain.chain_id),
+            None,
+        )
+        if matched_entity is not None:
+            spec_cyclic = _read_explicit_topology(matched_entity)
+        if spec_cyclic is None:
+            spec_cyclic = _read_explicit_topology(target_spec_doc.get("design_constraints"))
+    if spec_cyclic is None and isinstance(criteria_doc, Mapping):
+        dims = criteria_doc.get("dimensions")
+        geom = dims.get("geometry") if isinstance(dims, Mapping) else None
+        spec_cyclic = _read_explicit_topology(geom)
+
+    if coord_cyclic and spec_cyclic is False:
+        return None
+    if coord_cyclic:
+        return True
+    return spec_cyclic
+
+
 def _validate_boltz_preflight_self_consistency(
     boltz_preflight: Mapping[str, Any] | None,
     parsed: sm.ParsedStructure,
@@ -1298,6 +1360,32 @@ def verify_staged_job_outputs(
             continue
 
         if not parsed.chains:
+            if parsed.has_located_non_water_heavy_atoms:
+                located_heavy = sum(
+                    1 for a in parsed.raw_atoms
+                    if a.located and not a.is_hydrogen and a.comp_id.upper() not in ("HOH", "WAT", "DOD")
+                )
+                struct_reports.append({
+                    "output_name": out_name,
+                    "sha256": sha,
+                    "parse_ok": True,
+                    "coordinate_entities": "non_polymer_only",
+                    "located_heavy_atom_count": located_heavy,
+                })
+                member_id = Path(out_name).stem
+                for purpose in (consumption_gate.PURPOSE_GENERAL, consumption_gate.PURPOSE_BACKBONE):
+                    eligibility_rows.append({
+                        "member_id": str(member_id),
+                        "structure_sha256": sha,
+                        "criteria_sha256": criteria_sha_bound_default,
+                        "output_name": out_name,
+                        "downstream_purpose": purpose,
+                        "eligibility_status": "INELIGIBLE_UNASSESSED",
+                        "reason": "non_polymer_only_unassessed",
+                        "missing_dimensions": ["polymer_geometry"],
+                        "verified_dimensions": [],
+                    })
+                continue
             struct_reports.append({
                 "output_name": out_name,
                 "sha256": sha,
@@ -1385,19 +1473,37 @@ def verify_staged_job_outputs(
         )
         rec_id = next(iter(receptors), None)
 
-        # Receptor conservation check against TargetSpec locked sequences (fail-closed if required chain absent!)
+        # Receptor conservation check against TargetSpec locked sequences (fail-closed if required chain absent!).
+        # When a model renames chains and declares an explicit chain_mapping (e.g. target A -> output B),
+        # resolve the mapped output receptor chain instead of comparing against the designed binder chain.
+        raw_tmap = (cand_cm or {}).get("target_chain_map") or (cand_cm or {}).get("source_to_output_chain")
+        rec_chain_map = (
+            {str(k).strip(): str(v).strip() for k, v in raw_tmap.items() if str(k).strip() and str(v).strip()}
+            if isinstance(raw_tmap, Mapping) else {}
+        )
         rec_report = None
         rec_mutations = 0
         missing_locked_receptors: list[str] = []
         if object_target_intent["locked_receptors"]:
-            for lock_ch, lock_seq in sorted(object_target_intent["locked_receptors"].items()):
-                rec_ch = parsed.chain(lock_ch)
+            locked_items = sorted(object_target_intent["locked_receptors"].items())
+            for lock_ch, lock_seq in locked_items:
+                if lock_ch in rec_chain_map:
+                    mapped_rec_id = rec_chain_map[lock_ch]
+                elif lock_ch in receptors:
+                    mapped_rec_id = lock_ch
+                elif len(locked_items) == 1 and len(receptors) == 1 and (cand_cm or {}).get("receptor_chains"):
+                    mapped_rec_id = receptors[0]
+                else:
+                    mapped_rec_id = lock_ch
+                rec_ch = parsed.chain(mapped_rec_id)
                 if rec_ch is None:
                     missing_locked_receptors.append(lock_ch)
                     rec_mutations += max(1, len(lock_seq))
                 else:
                     rc_one = sm.check_receptor_conservation(rec_ch, expected_sequence=lock_seq)
-                    if rec_id == lock_ch or rec_report is None:
+                    if mapped_rec_id != lock_ch:
+                        rc_one = {**rc_one, "source_chain_id": lock_ch, "output_chain_id": mapped_rec_id}
+                    if rec_id == mapped_rec_id or rec_report is None:
                         rec_report = rc_one
                     rec_mutations += int(rc_one.get("mutation_count") or 0) + int(rc_one.get("length_difference") or 0)
             if missing_locked_receptors and rec_report is None:
@@ -1595,6 +1701,7 @@ def verify_staged_job_outputs(
                 cross_clash_range[i] += count
             lig_summary = {
                 "chain_id": eval_chain_id,
+                "polymer_type": lig_ch.polymer_type,
                 "length": lig_ch.length,
                 "sequence": lig_ch.sequence,
                 "comp_ids": lig_ch.comp_ids,
@@ -1962,6 +2069,38 @@ def verify_staged_job_outputs(
             if isinstance(e, Mapping) and str(e.get("chain") or "").strip()
         ] if isinstance(target_spec_doc, Mapping) else []
 
+        parent_struct_cache: dict[str, sm.ParsedStructure | None] = {}
+        if ref_struct_sha and ref_struct_parsed is not None:
+            parent_struct_cache[ref_struct_sha.lower()] = ref_struct_parsed
+
+        def _parent_structure_for_sha(sha_hint: str | None) -> sm.ParsedStructure | None:
+            key = str(sha_hint or "").strip().lower()
+            if not key:
+                return ref_struct_parsed
+            if key in parent_struct_cache:
+                return parent_struct_cache[key]
+            found = None
+            if assets is not None and conn is not None:
+                try:
+                    prow = conn.execute(
+                        """SELECT artifact_ref, sha256, rel_path FROM artifacts
+                           WHERE run_id=? AND sha256=? AND published=1
+                             AND (rel_path LIKE '%.cif' OR rel_path LIKE '%.pdb'
+                                  OR kind IN ('mmcif_structure', 'pdb_structure', 'predicted_structure', 'designed_structure'))
+                           ORDER BY rowid ASC LIMIT 1""",
+                        (run_id, key),
+                    ).fetchone()
+                    if prow:
+                        pbytes = assets.read_bytes(prow[0], expected_sha256=prow[1])
+                        found = sm.parse_structure_text(
+                            pbytes.decode("utf-8", errors="replace"),
+                            source_path=str(prow[2]),
+                        )
+                except Exception:
+                    found = None
+            parent_struct_cache[key] = found
+            return found
+
         for idx, cand in enumerate(cand_list):
             member_id = str(cand.get("member_id") or cand.get("candidate_id") or f"cand-{idx:03d}")
             # A sequence design has no structure of its own, so every row below is keyed by the backbone it
@@ -1970,7 +2109,37 @@ def verify_staged_job_outputs(
             # with none is read together with every record of its key and the merge keeps the worst, so it
             # can only block more. Writing one there would cost: a struct output is keyed by the member's
             # own coordinates, where an entity can only part a member from itself.
-            seq_member_entity = member_entity_digest(cand)
+            parent_sha_hint = (
+                (cand.get("structure") or {}).get("parent_structure_sha256")
+                or (cand.get("evaluation_lineage") or {}).get("input_structure_sha256")
+                or (cand.get("structure") or {}).get("sha256")
+                or ref_struct_sha
+            )
+            parent_struct = _parent_structure_for_sha(parent_sha_hint)
+            seq_poly_type: str | None = None
+            seq_cyclic: bool | None = None
+            if parent_struct is not None and parent_struct.chains:
+                cand_cm = (cand.get("chain_mapping") if isinstance(cand.get("chain_mapping"), Mapping) else None) or chain_mapping
+                req_binder = cand.get("binder_chain")
+                if not req_binder and isinstance(cand.get("designed_chains"), list) and len(cand["designed_chains"]) == 1:
+                    req_binder = cand["designed_chains"][0]
+                _, parent_lig_id, _ = sm.resolve_chain_roles(
+                    parent_struct,
+                    receptor_chains=target_intent["target_chains"],
+                    binder_chains=target_intent["binder_chains"],
+                    chain_mapping=cand_cm,
+                    requested_binder=str(req_binder).strip() if req_binder else None,
+                )
+                parent_lig = parent_struct.chain(parent_lig_id) if parent_lig_id else None
+                if parent_lig is not None and parent_lig.is_nucleic_acid:
+                    seq_poly_type = parent_lig.polymer_type
+                    seq_cyclic = _resolve_nucleic_topology_evidence(
+                        parent_struct,
+                        parent_lig,
+                        target_spec_doc=target_spec_doc,
+                        criteria_doc=criteria_doc,
+                    )
+            seq_member_entity = member_entity_digest(cand, polymer_type=seq_poly_type, cyclic=seq_cyclic)
             verdicts = cand.get("verdicts") if isinstance(cand.get("verdicts"), Mapping) else {}
             plugin_overall = str(verdicts.get("overall_verdict") or "").upper()
             # 1) Explicit chain sequence map (`chain_sequences` / `sequences_by_chain`)

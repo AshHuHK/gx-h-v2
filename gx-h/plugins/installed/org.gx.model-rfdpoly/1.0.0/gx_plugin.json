@@ -1,0 +1,39 @@
+{
+  "id": "org.gx.model-rfdpoly",
+  "version": "1.0.0",
+  "api_version": "1.0",
+  "kind": "bundle",
+  "entrypoint": "plugin:register",
+  "gx_compat": ">=3.0,<4.0",
+  "dependencies": [],
+  "labels": {
+    "gx_capability_collections": "rna_aptamer_design,nucleic_acid_design",
+    "gx_catalog_aliases": "RFDpoly,NA-MPNN,RNA适体设计,RNA适配体设计,RNA从头设计,核酸逆折叠,核蛋白复合物设计,rna_aptamer_design",
+    "gx_capability_tags": "rfdpoly,na_mpnn,viennarna,rna_aptamer_design,rna_design,nucleoprotein_design,motif_scaffolding,secondary_structure_conditioning,rna_inverse_folding",
+    "gx_capability_tags_zh": "RFDpoly,NA-MPNN,ViennaRNA,RNA适体设计,RNA适配体设计,RNA骨架生成,核蛋白复合物设计,RNA逆折叠,二级结构条件设计",
+    "gx_science_io": "PDB/mmCIF (+ gx.target_spec/1|2?) -> top-candidate.pdb + structures/*.pdb + candidate-cohort.json + design-summary.json | sequences.fasta + rna-qc.json"
+  },
+  "extensions": [
+    {
+      "id": "rfdpoly-rna-aptamer-design",
+      "contract": "capability",
+      "version": "1.0"
+    },
+    {
+      "id": "rfdpoly-rna-aptamer-design-binding",
+      "contract": "goal_method",
+      "version": "1.0"
+    },
+    {
+      "id": "nampnn-rna-sequence-design",
+      "contract": "capability",
+      "version": "1.0"
+    },
+    {
+      "id": "nampnn-rna-sequence-design-binding",
+      "contract": "goal_method",
+      "version": "1.0"
+    }
+  ],
+  "description": "Offline SSD GPU RFDpoly + NA-MPNN + ViennaRNA plugin for de novo RNA aptamer and nucleoprotein complex backbone/sequence co-design, RNA motif scaffolding, partial-diffusion ensemble modeling, and 3D-to-sequence RNA inverse folding with 2D thermodynamic QC."
+}

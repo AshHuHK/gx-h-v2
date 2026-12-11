@@ -1,0 +1,249 @@
+{
+  "entry_script": "job-scripts/rfdpoly_rna_aptamer_design.py",
+  "manifest": {
+    "capability_id": "rfdpoly-rna-aptamer-design",
+    "version": "1",
+    "kind": "SCIENTIFIC_TOOL",
+    "env_id": "gx-rfdpoly",
+    "entry": {
+      "argv_template": [
+        "{env.python}",
+        "-I",
+        "-B",
+        "{entry_script}",
+        "--structure={in.structure?}",
+        "--target-spec={in.target_spec?}",
+        "--structure-lib",
+        "{harness}/gx_libs",
+        "--rfdpoly-repo",
+        "{data.0}",
+        "--weights-dir",
+        "{data.1}",
+        "--schedule-cache",
+        "{data.2}",
+        "--mode",
+        "{param.mode}",
+        "--checkpoint",
+        "{param.checkpoint}",
+        "--rna-length",
+        "{param.rna_length}",
+        "--target-chain={param.target_chain}",
+        "--hotspots={param.hotspots}",
+        "--contig={param.contig}",
+        "--polymer-chains={param.polymer_chains}",
+        "--target-ss={param.target_ss}",
+        "--target-ss-pairs={param.target_ss_pairs}",
+        "--diffuser-t",
+        "{param.diffuser_t}",
+        "--partial-t",
+        "{param.partial_t}",
+        "--num-designs",
+        "{param.num_designs}",
+        "--update-seq-t",
+        "{param.update_seq_t}",
+        "--aa-decode-steps",
+        "{param.aa_decode_steps}",
+        "--deterministic",
+        "{param.deterministic}",
+        "--seed",
+        "{param.seed}",
+        "--out",
+        "{out.dir}"
+      ],
+      "launch_env": {
+        "MPLBACKEND": "Agg",
+        "CUBLAS_WORKSPACE_CONFIG": ":4096:8"
+      }
+    },
+    "parameter_defaults": {
+      "mode": "protein_aptamer",
+      "checkpoint": "multi_polymer",
+      "rna_length": 36,
+      "target_chain": "",
+      "hotspots": "",
+      "contig": "",
+      "polymer_chains": "",
+      "target_ss": "",
+      "target_ss_pairs": "",
+      "diffuser_t": 50,
+      "partial_t": 0,
+      "num_designs": 2,
+      "update_seq_t": "true",
+      "aa_decode_steps": 40,
+      "deterministic": "true",
+      "seed": 0
+    },
+    "method_card": {
+      "family": "rna_aptamer_design",
+      "objective": "Design de novo RNA aptamer backbones and optional co-designed RNA sequences targeting proteins, nucleotide motifs, or target RNA secondary structures/pseudoknots using RosettaCommons/RFDpoly strictly offline on SSD GPU.",
+      "mechanism": "Runs inside isolated SSD GPU environment `gx-rfdpoly` with SHA-256-verified official RFDpoly checkpoints (BFF_3.00.pt multi-polymer and BFF_7.00.pt RNA-only). Reads input and generated coordinates exclusively through GX's shared `gx_struct_math` (Gemmi 0.7.5), builds contiguous canonical model-input copies via `TargetChainMap` + site MODRES/CCD parent projection (without mutating original coordinates or relabeling Se as S), enforces receptor-last contig ordering in protein_aptamer mode, restores the target receptor to its original chain ID, author numbering, and insertion codes using `.trb` mapping while archiving `.trb` auxiliary metadata under `metadata/` (`dir:feature_bundle`), verifies locked receptor conservation, computes interface clashes/contacts, runs ViennaRNA 2D QC on co-designed RNA, emits strict `gx.candidate_cohort/4` with per-member coordinate hashes and `target_chain_map`, and writes optional deterministic AF3 and Protenix handoff request JSONs via shared `gx_struct_math` serializers without dropping required chains.",
+      "estimator": "Records designs_generated, best_mfe_kcal_mol (ViennaRNA 2D MFE), cross_interface_severe_clashes, and per-member coordinate SHA-256 bindings in design-summary.json and gx.candidate_cohort/4.",
+      "training_data_lineage": "Uses official RosettaCommons/RFDpoly checkpoints (commit 55a98028af139b5febf06c44892e786504df6890): train_session2024-07-08_1720455712_BFF_3.00.pt (sha256 b85a9ae1048122389cb692259cf2ea2de567476dcb3beef698996009531abbb3) and train_session2024-06-27_1719522052_BFF_7.00.pt (sha256 34c56a5f3fd8ba78415b83aa01877726aa69b82f67b56c544d1c3e3899f13b3b). No local retraining.",
+      "applicable_domain": {
+        "structure": {
+          "accepts": "Protein target PDB/mmCIF (protein_aptamer), RNA/nucleoprotein motif PDB/mmCIF (motif_scaffold / partial_diffusion), or omitted in rna_denovo mode.",
+          "randomness": {
+            "mode": "seeded",
+            "seed_parameter": "seed",
+            "reproducibility": "Deterministic PyTorch/CuBLAS seeding with CUBLAS_WORKSPACE_CONFIG=:4096:8 when deterministic='true'."
+          }
+        },
+        "target_spec": {
+          "accepts": "Optional gx.target_spec/1 or gx.target_spec/2 JSON providing target chain roles and hotspot_residues."
+        },
+        "gx.science_handoff/1": {
+          "port_purposes": {
+            "structure": "general_downstream",
+            "target_spec": "audit_readonly",
+            "default": "general_downstream"
+          }
+        }
+      }
+    },
+    "source": {
+      "path": "{harness}/plugins/installed/org.gx.model-rfdpoly/1.0.0/job-scripts/rfdpoly_rna_aptamer_design.py",
+      "sha256": "8bbfde4cdb845d738d358fdcd5b018434c3ce3bce8cc103e63b25f896cc07a1c"
+    },
+    "licence": "GX release source. RosettaCommons/RFDpoly is invoked offline from the station code mount.",
+    "licence_basis": "RosettaCommons/RFDpoly upstream repository and released weights are used offline under upstream non-commercial academic terms.",
+    "resources": {
+      "cpu_threads": 8,
+      "wall_seconds": 1200,
+      "memory_mib": 32768,
+      "gpu": {
+        "scope": "generative_protein_design",
+        "memory_mib": 8192
+      }
+    },
+    "weights": [
+      {
+        "path": "{harness}/var/science-weights/rfdpoly/train_session2024-07-08_1720455712_BFF_3.00.pt",
+        "sha256": "b85a9ae1048122389cb692259cf2ea2de567476dcb3beef698996009531abbb3",
+        "bytes": 1338420065,
+        "load_mode": "NATIVE_FORMAT",
+        "upstream_digest": "Observed SHA-256 of official RosettaCommons/RFDpoly multi-polymer checkpoint downloaded from files.ipd.uw.edu/pub/2025_RFDpoly/."
+      },
+      {
+        "path": "{harness}/var/science-weights/rfdpoly/train_session2024-06-27_1719522052_BFF_7.00.pt",
+        "sha256": "34c56a5f3fd8ba78415b83aa01877726aa69b82f67b56c544d1c3e3899f13b3b",
+        "bytes": 1338420065,
+        "load_mode": "NATIVE_FORMAT",
+        "upstream_digest": "Observed SHA-256 of official RosettaCommons/RFDpoly RNA-only checkpoint downloaded from files.ipd.uw.edu/pub/2025_RFDpoly/."
+      }
+    ],
+    "required_data": [
+      "{harness}/var/science-code/rfdpoly",
+      "{harness}/var/science-weights/rfdpoly",
+      "{harness}/var/science-data/rfdpoly-schedules"
+    ],
+    "outputs": [
+      {
+        "name": "design-summary.json",
+        "kind": "file:model_execution",
+        "required": true,
+        "nature": "model_prediction",
+        "source_roles": [
+          "structure",
+          "target_spec"
+        ],
+        "metric_specs": {
+          "designs_generated": {
+            "reader": "json/1",
+            "op": "integer/1",
+            "pointer": "/denominators/designs_generated",
+            "unit": "1",
+            "places": 0,
+            "scope": {
+              "mode": "/mode",
+              "request": "/request_sha256",
+              "capability": "/schema"
+            }
+          },
+          "best_mfe_kcal_mol": {
+            "reader": "json/1",
+            "op": "decimal/1",
+            "pointer": "/summary_stats/best_mfe_kcal_mol",
+            "unit": "kcal/mol",
+            "places": 3,
+            "scope": {
+              "mode": "/mode",
+              "request": "/request_sha256",
+              "capability": "/schema"
+            }
+          }
+        }
+      },
+      {
+        "name": "candidate-cohort.json",
+        "kind": "file:gx_candidate_cohort",
+        "required": true,
+        "nature": "model_prediction",
+        "source_roles": [
+          "structure",
+          "target_spec"
+        ]
+      },
+      {
+        "name": "top-candidate.pdb",
+        "kind": "file:pdb_structure",
+        "required": true,
+        "nature": "model_prediction",
+        "source_roles": [
+          "structure",
+          "target_spec"
+        ]
+      },
+      {
+        "name": "structures",
+        "kind": "dir:pdb_structure",
+        "required": true,
+        "nature": "model_prediction",
+        "source_roles": [
+          "structure",
+          "target_spec"
+        ]
+      },
+      {
+        "name": "metadata",
+        "kind": "dir:feature_bundle",
+        "required": false,
+        "nature": "model_prediction",
+        "source_roles": [
+          "structure",
+          "target_spec"
+        ]
+      },
+      {
+        "name": "af3-request.json",
+        "kind": "file:json_report",
+        "required": false,
+        "nature": "analysis",
+        "source_roles": [
+          "structure",
+          "target_spec"
+        ]
+      },
+      {
+        "name": "protenix-request.json",
+        "kind": "file:json_report",
+        "required": false,
+        "nature": "analysis",
+        "source_roles": [
+          "structure",
+          "target_spec"
+        ]
+      },
+      {
+        "name": "upstream-run.log",
+        "kind": "file:upstream_log",
+        "required": true,
+        "nature": "observed",
+        "source_roles": [
+          "structure",
+          "target_spec"
+        ]
+      }
+    ],
+    "limitations": "Requires an NVIDIA CUDA GPU under the station's generative_protein_design scope. RFDpoly generates 3D RNA/nucleoprotein backbones and optional co-designed RNA sequences rather than experimental binding measurements; generated nucleobases may occasionally be partial and must undergo NA-MPNN sequence design (nampnn-rna-sequence-design@1) and orthogonal all-atom complex refolding (af3-fold@2 / protenix-v2-fold@1) before experimental synthesis."
+  }
+}

@@ -7,7 +7,7 @@ import math
 from typing import Any
 
 from . import enzyme_claims
-from .cohort_identity import canonical_member
+from .cohort_identity import _least_rotation, canonical_member
 
 CLOSURE = "gx.head_tail_distance/2"
 MEMBER_ENTITY = "gx.member_entity/1"
@@ -111,25 +111,39 @@ def entity_key(candidate, chemistry, fallback, declared=None):
     return typed_key or declared
 
 
-def member_entity_digest(candidate):
+_NUCLEIC_ALPHABETS = {
+    "rna": frozenset("ACGU"),
+    "dna": frozenset("ACGT"),
+    "dna_rna_hybrid": frozenset("ACGTU"),
+}
+
+
+def member_entity_digest(candidate, *, polymer_type: str | None = None, cyclic: bool | None = None):
     """The SHA-256 of what a cohort member is made of, or None where that cannot be resolved from the member.
 
-    `entity_key` resolves it, and is given no fallback and no declared key, so it can only answer with a form
-    it canonicalised itself: a typed ring, or a head-to-tail ring under its least rotation, so a copy that
-    rotates the ring keeps this digest. Whatever it cannot canonicalise has no digest at all — a sequence
+    `entity_key` resolves peptide identity, and is given no fallback and no declared key, so it can only answer
+    with a form it canonicalised itself: a typed ring, or a head-to-tail ring under its least rotation, so a copy
+    that rotates the ring keeps this digest. Whatever it cannot canonicalise has no digest at all — a sequence
     outside the twenty symbols, a member that disagrees with its sequence, a value that is not a sequence.
     A row without a digest is read together with every record of its key, so a rewrite can cost a member its
     isolation but never its refutation. The sequence is read as the verifier reads it, stripped and upper-cased.
 
-    What a member says about itself is not an identity: neither `canonical_entity_key`, which a copy can
-    rewrite as freely as it can rewrite a verdict, nor `member_id` or `candidate_id`, which name a row inside
-    its own cohort. The ring reading is applied whatever the member says its chemistry is, for the same
-    reason: a rewritten `chemistry` then costs nothing, and the ring is the coarsest reading `entity_key`
-    offers, so two linear peptides that are rotations of each other share one digest, which merges their
-    records rather than parting them. This digest can therefore differ from the `canonical_entity_key` the
-    closeout records for the same member, which does read the declaration.
+    When settlement establishes a nucleic-acid polymer type from bound coordinates or a parent structure, identity
+    uses the nucleic alphabet and the settled topology (directed linear when ``cyclic is False``, linear-time least
+    rotation from ``cohort_identity._least_rotation`` when ``cyclic is True``, and ``None`` if topology evidence
+    is insufficient — nucleic acid alone never implies linear).
     """
-    sequence = str(candidate.get("sequence") or "").strip().upper()
+    raw_seq = candidate.get("sequence")
+    if raw_seq is not None and not isinstance(raw_seq, str):
+        return None
+    sequence = str(raw_seq or "").strip().upper()
+    ptype = (polymer_type or "").strip().lower()
+    if ptype in _NUCLEIC_ALPHABETS:
+        if not sequence or not set(sequence) <= _NUCLEIC_ALPHABETS[ptype] or cyclic is None:
+            return None
+        key = f"cyclic_{ptype}:{_least_rotation(sequence)}" if cyclic else f"linear_{ptype}:{sequence}"
+        payload = json.dumps([MEMBER_ENTITY, key], ensure_ascii=False, separators=(",", ":"))
+        return hashlib.sha256(payload.encode("utf-8")).hexdigest()
     key = entity_key(dict(candidate, sequence=sequence), "head_to_tail_amide", None)
     if not key:
         return None

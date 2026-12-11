@@ -16,6 +16,11 @@ import gemmi
 from .lineage import compare_declared_sequence
 
 BACKBONE_ATOMS = frozenset({"N", "CA", "C", "O"})
+NUCLEIC_SUGAR_BACKBONE_ATOMS = frozenset({"O5'", "C5'", "C4'", "O4'", "C3'", "O3'", "C2'", "C1'"})
+NUCLEIC_PHOSPHATE_ATOMS = frozenset({"P", "OP1", "OP2"})
+NUCLEIC_BACKBONE_ATOMS = NUCLEIC_SUGAR_BACKBONE_ATOMS | NUCLEIC_PHOSPHATE_ATOMS | frozenset({"O2'"})
+_PEPTIDE_LEAVING_ATOMS = frozenset({"OXT"})
+NUCLEIC_LEAVING_ATOMS = frozenset({"OP3"})
 HYDROGEN_ELEMENTS = frozenset({"H", "D"})
 
 L_AA_3TO1: dict[str, str] = {
@@ -54,36 +59,154 @@ CANONICAL_SIDECHAIN_HEAVY: dict[str, int] = {
     "MLY": 7, "M3L": 8, "SEP": 6, "TPO": 7, "PTR": 12, "CSO": 3, "ABA": 2,
 }
 
+# Expected nucleobase heavy-atom counts (excluding sugar-phosphate backbone and leaving OP3)
+# for the 8 canonical wwPDB RNA/DNA residues when an offline CCD mirror is absent.
+CANONICAL_NUCLEOBASE_HEAVY: dict[str, int] = {
+    "A": 10, "U": 8, "G": 11, "C": 8,
+    "DA": 10, "DT": 9, "DG": 11, "DC": 8,
+}
+
 _NON_POLYMER_ENTITY_TYPES = frozenset({"non-polymer", "water"})
 _SITE_CCD = Path(__file__).resolve().parents[2] / "var/science-data/ccd-mirror"
 
 
 @lru_cache(maxsize=512)
-def _read_component_atoms(path, file_revision):
-    """The peptide's chemical atoms and digest of the local CCD entry supplying them."""
+def _read_component_info(path, file_revision):
+    """Polymer class, one-letter code, non-backbone atoms, digest, parent comp_id, and all polymer heavy atoms from a local CCD CIF."""
     data = path.read_bytes()
     block = gemmi.cif.read_string(data).sole_block()
     kind = gemmi.cif.as_string(block.find_value("_chem_comp.type") or "").upper()
+    one_letter = gemmi.cif.as_string(block.find_value("_chem_comp.one_letter_code") or "").strip().upper()
+    if one_letter in ("", "?", "."):
+        one_letter = None
+    raw_parent = gemmi.cif.as_string(block.find_value("_chem_comp.mon_nstd_parent_comp_id") or "").strip().upper()
+    parent_comp_id = None
+    if raw_parent and raw_parent not in ("?", ".") and "," not in raw_parent and " " not in raw_parent:
+        parent_comp_id = raw_parent
     component = gemmi.make_chemcomp_from_block(block)
-    if "PEPTIDE" not in kind or not component.atoms:
-        return None, None
+    if not component.atoms:
+        return None, None, None, None, parent_comp_id, None
+    if "PEPTIDE" in kind:
+        poly_class = "peptide"
+        leaving = _PEPTIDE_LEAVING_ATOMS
+        excluded = BACKBONE_ATOMS | leaving
+    elif "RNA" in kind:
+        poly_class = "rna"
+        leaving = NUCLEIC_LEAVING_ATOMS
+        excluded = NUCLEIC_BACKBONE_ATOMS | leaving
+    elif "DNA" in kind:
+        poly_class = "dna"
+        leaving = NUCLEIC_LEAVING_ATOMS
+        excluded = NUCLEIC_BACKBONE_ATOMS | leaving
+    else:
+        return None, one_letter, None, None, parent_comp_id, None
+    polymer_heavy = frozenset((a.id, a.el.name.upper()) for a in component.atoms
+                              if not a.is_hydrogen() and a.id not in leaving)
     atoms = frozenset((a.id, a.el.name.upper()) for a in component.atoms
-                      if not a.is_hydrogen() and a.id not in BACKBONE_ATOMS and a.id != "OXT")
-    return atoms, hashlib.sha256(data).hexdigest()
+                      if not a.is_hydrogen() and a.id not in excluded)
+    return poly_class, one_letter, atoms, hashlib.sha256(data).hexdigest(), parent_comp_id, polymer_heavy
 
 
-def _sidechain_definition(code, mirror):
-    """The bound CCD peptide's chemical sites, with GX's published canonical counts offline."""
+def _read_component_atoms(path, file_revision):
+    """The polymer component's non-backbone chemical atoms and digest of the local CCD entry supplying them."""
+    _, _, atoms, digest, _, _ = _read_component_info(path, file_revision)
+    return atoms, digest
+
+
+def _ccd_component(code, mirror):
     if code and Path(code).name == code:
         path = mirror / code[0] / code / (code + ".cif")
         try:
             stat = path.stat()
-            atoms, digest = _read_component_atoms(path, (stat.st_mtime_ns, stat.st_size))
-            if atoms is not None:
-                return len(atoms), atoms, digest
+            return _read_component_info(path, (stat.st_mtime_ns, stat.st_size))
         except (OSError, RuntimeError, ValueError):
             pass
-    return (CANONICAL_SIDECHAIN_HEAVY[code] if code in ALL_AA_3TO1 else None), None, None
+    return None, None, None, None, None, None
+
+
+def _ccd_mirror_root() -> Path:
+    return Path(os.environ.get("CCD_MIRROR_PATH") or _SITE_CCD)
+
+
+def ccd_polymer_heavy_atoms(code: str, *, mirror: Path | None = None) -> frozenset[tuple[str, str]] | None:
+    """Return all non-leaving polymer heavy `(atom_name, element)` pairs for `code` from local CCD mirror."""
+    m = mirror if mirror is not None else _ccd_mirror_root()
+    if m is None or not m.exists():
+        return None
+    _, _, _, _, _, polymer_heavy = _ccd_component(str(code or "").strip().upper(), m)
+    return polymer_heavy
+
+
+def ccd_component_parent(code: str, *, mirror: Path | None = None) -> tuple[str | None, frozenset[tuple[str, str]] | None]:
+    """Return `(parent_comp_id, parent_polymer_heavy_atoms)` from local CCD `_chem_comp.mon_nstd_parent_comp_id`."""
+    m = mirror if mirror is not None else _ccd_mirror_root()
+    if m is None or not m.exists():
+        return None, None
+    c = str(code or "").strip().upper()
+    _, _, _, _, parent_id, _ = _ccd_component(c, m)
+    if not parent_id or parent_id == c:
+        return None, None
+    return parent_id, ccd_polymer_heavy_atoms(parent_id, mirror=m)
+
+
+def _sidechain_definition(code, mirror):
+    """The bound CCD polymer component's non-backbone chemical sites, with GX's canonical counts offline."""
+    _, _, atoms, digest, _, _ = _ccd_component(code, mirror)
+    if atoms is not None:
+        return len(atoms), atoms, digest
+    if code in ALL_AA_3TO1:
+        return CANONICAL_SIDECHAIN_HEAVY[code], None, None
+    if code in CANONICAL_NUCLEOBASE_HEAVY:
+        return CANONICAL_NUCLEOBASE_HEAVY[code], None, None
+    return None, None, None
+
+
+def _residue_polymer_class(comp_id: str, mirror: Path | None = None) -> str:
+    """Classify a residue using Gemmi's built-in table first, then local CCD metadata."""
+    c = comp_id.upper()
+    tab = gemmi.find_tabulated_residue(c)
+    if tab.found():
+        if tab.is_amino_acid():
+            return "peptide"
+        if tab.kind == gemmi.ResidueKind.RNA:
+            return "rna"
+        if tab.kind == gemmi.ResidueKind.DNA:
+            return "dna"
+    if c in ALL_AA_3TO1:
+        return "peptide"
+    if mirror is not None:
+        poly_class, _, _, _, _, _ = _ccd_component(c, mirror)
+        if poly_class:
+            return poly_class
+    return "unknown"
+
+
+def _polymer_type_from_entity_poly(raw: str | None) -> str | None:
+    low = (raw or "").strip().lower()
+    if not low:
+        return None
+    if "polypeptide(d)" in low:
+        return "peptide_d"
+    if "polypeptide" in low or "peptide" in low:
+        return "peptide_l"
+    if "hybrid" in low and "ribonucleotide" in low:
+        return "dna_rna_hybrid"
+    if "polydeoxyribonucleotide" in low:
+        return "dna"
+    if "polyribonucleotide" in low:
+        return "rna"
+    return None
+
+
+def _polymer_type_from_gemmi(pt: gemmi.PolymerType) -> str | None:
+    mapping = {
+        gemmi.PolymerType.PeptideL: "peptide_l",
+        gemmi.PolymerType.PeptideD: "peptide_d",
+        gemmi.PolymerType.Rna: "rna",
+        gemmi.PolymerType.Dna: "dna",
+        gemmi.PolymerType.DnaRnaHybrid: "dna_rna_hybrid",
+    }
+    return mapping.get(pt)
 
 
 def _residue_identity(comp_id: str) -> tuple[str | None, str | None]:
@@ -99,6 +222,9 @@ def _residue_identity(comp_id: str) -> tuple[str | None, str | None]:
             return letter, "D"
         if tab.kind == gemmi.ResidueKind.AA:
             return letter, "L"
+    if tab.found() and tab.is_nucleic_acid():
+        letter = (tab.one_letter_code or "").strip().upper() or None
+        return letter, None
     if c in D_AA_3TO1:
         return D_AA_3TO1[c], "D"
     if c in L_AA_3TO1:
@@ -187,6 +313,8 @@ class ResidueRecord:
     entity_type: str = ""
     sites: dict[tuple[str, str], AtomRecord] = field(default_factory=dict)
     alternatives: dict[tuple[str, str], tuple[AtomRecord, ...]] = field(default_factory=dict)
+    polymer_class: str = "peptide"
+    backbone_atoms: frozenset[str] = BACKBONE_ATOMS
 
     @classmethod
     def from_atoms(cls, atoms, *, index=0, entity_type=""):
@@ -197,6 +325,17 @@ class ResidueRecord:
     @property
     def is_non_polymer(self) -> bool:
         return self.entity_type.lower() in _NON_POLYMER_ENTITY_TYPES
+
+    @property
+    def is_peptide(self) -> bool:
+        return self.polymer_class == "peptide"
+
+    @property
+    def is_nucleic_acid(self) -> bool:
+        return self.polymer_class in ("rna", "dna")
+
+    def is_backbone_atom(self, atom_name: str) -> bool:
+        return atom_name in self.backbone_atoms
 
     def applicable_placements(self, name: str, alt: str) -> tuple[AtomRecord, ...]:
         """Every deposited placement of this specific atom instance; blank sites are shared."""
@@ -310,9 +449,10 @@ class ResidueRecord:
         for atom in atoms:
             if atom is None or not atom.located or atom.is_hydrogen:
                 continue
-            if atom.is_backbone and not include_backbone:
+            is_bb = self.is_backbone_atom(atom.atom_name)
+            if is_bb and not include_backbone:
                 continue
-            if (not atom.is_backbone) and not include_sidechain:
+            if (not is_bb) and not include_sidechain:
                 continue
             out.append(atom)
         return out
@@ -371,10 +511,19 @@ class ChainRecord:
     unresolved_sidechain_components: tuple[str, ...] = ()
     sidechain_template_sha256: dict[str, str] = field(default_factory=dict)
     unplaced_backbone_sites: bool = False
+    polymer_type: str = "peptide_l"
+
+    @property
+    def is_peptide(self) -> bool:
+        return self.polymer_type in ("peptide_l", "peptide_d", "peptide")
+
+    @property
+    def is_nucleic_acid(self) -> bool:
+        return self.polymer_type in ("rna", "dna", "dna_rna_hybrid")
 
     @property
     def backbone_complete(self):
-        return self.valid_backbone_atoms == self.expected_backbone_atoms and not self.unplaced_backbone_sites
+        return self.expected_backbone_atoms > 0 and self.valid_backbone_atoms == self.expected_backbone_atoms and not self.unplaced_backbone_sites
 
     @property
     def sequence(self) -> str:
@@ -484,6 +633,14 @@ class ParsedStructure:
     raw_atoms: tuple[AtomRecord, ...] = ()
     deposited_connections: frozenset[StructConnRecord] = frozenset()
     representative_model_id: str | None = None
+    mod_residues: dict[tuple[str, int, str], dict[str, str]] = field(default_factory=dict)
+
+    @property
+    def has_located_non_water_heavy_atoms(self) -> bool:
+        return any(
+            a.located and not a.is_hydrogen and a.comp_id.upper() not in ("HOH", "WAT", "DOD")
+            for a in self.raw_atoms
+        )
 
     def image_operation(self, code: str | None) -> gemmi.Op | None:
         """Resolve a deposited site-symmetry operator and its unit-cell translation."""
@@ -563,12 +720,21 @@ def resolve_chain_roles(structure, *, receptor_chains=(), binder_chains=(), chai
     compete with an explicitly declared design or receptor.
     """
     mapping = chain_mapping or {}
+    raw_tmap = mapping.get("target_chain_map") or mapping.get("source_to_output_chain")
+    target_chain_map = (
+        {str(k).strip(): str(v).strip() for k, v in raw_tmap.items() if str(k).strip() and str(v).strip()}
+        if isinstance(raw_tmap, Mapping) else {}
+    )
     named_receptors = mapping.get("receptor_chains") or mapping.get("locked_receptor_chains") or ()
     if isinstance(named_receptors, str):
         named_receptors = (named_receptors,)
-    receptor_names = tuple(dict.fromkeys((*named_receptors, *receptor_chains)))
-    receptors = tuple(dict.fromkeys(c.chain_id for name in receptor_names if (c := structure.chain(name))))
     mapped_ligand = mapping.get("binder_chain") or mapping.get("ligand_chain")
+    translated_receptors = tuple(target_chain_map.get(name, name) for name in receptor_chains)
+    if named_receptors and (target_chain_map or (mapped_ligand and mapped_ligand in receptor_chains and mapped_ligand not in named_receptors)):
+        receptor_names = tuple(dict.fromkeys((*named_receptors, *(n for n in translated_receptors if n != mapped_ligand))))
+    else:
+        receptor_names = tuple(dict.fromkeys((*named_receptors, *translated_receptors)))
+    receptors = tuple(dict.fromkeys(c.chain_id for name in receptor_names if (c := structure.chain(name))))
     binders, _ = structure.declared_chains(binder_chains)
     if requested_binder:
         design_names = (requested_binder,)
@@ -690,6 +856,9 @@ def _finalize_chains(
     construct_by_entity: Mapping[str, dict[int, str]] | None = None,
     entity_by_label_asym: Mapping[str, str] | None = None,
     entity_type_by_id: Mapping[str, str] | None = None,
+    entity_poly_type_by_id: Mapping[str, str] | None = None,
+    source_polymer_types: Mapping[tuple[str, str], str] | None = None,
+    model_num: str = "1",
 ) -> tuple[dict[str, ChainRecord], int, int]:
     """Build a polymer coordinate view while retaining deposited atom variants on each residue."""
     chain_order: list[str] = []
@@ -753,6 +922,7 @@ def _finalize_chains(
         template_sources = {}
         incomplete_backbone_sites = False
         incomplete_sidechain_sites = False
+        observed_classes: Counter[str] = Counter()
 
         for rkey in ordered_keys:
             alist = res_atoms_raw[(cid, rkey)]
@@ -764,10 +934,41 @@ def _finalize_chains(
             comp_id = res.comp_id
             if res.is_non_polymer:
                 # Non-polymer ligands/solvents stay in raw_atoms for geometry checks,
-                # never entering polymer peptide sequence, chirality, or sidechain counts.
+                # never entering polymer sequence, chirality, or sidechain counts.
                 continue
-            if not (BACKBONE_ATOMS.intersection(preferred) or _residue_identity(comp_id)[0] is not None):
-                continue
+            res_class = _residue_polymer_class(comp_id, mirror)
+            has_pep_bb = bool(BACKBONE_ATOMS.intersection(preferred))
+            has_na_bb = bool(NUCLEIC_SUGAR_BACKBONE_ATOMS.intersection(preferred))
+            has_heavy = any(
+                all(a.located and not a.is_hydrogen for a in group)
+                for group in preferred.values()
+            )
+            if res_class == "unknown":
+                if not (has_pep_bb or has_na_bb or _residue_identity(comp_id)[0] is not None
+                        or (entity_type.lower() == "polymer" and has_heavy)):
+                    continue
+
+            if res_class == "peptide" or (res_class == "unknown" and has_pep_bb):
+                res_backbone = BACKBONE_ATOMS
+                res_leaving = _PEPTIDE_LEAVING_ATOMS
+                eff_class = "peptide"
+            elif res_class in ("rna", "dna") or (res_class == "unknown" and has_na_bb):
+                bb = set(NUCLEIC_SUGAR_BACKBONE_ATOMS)
+                if res_class == "rna" or (res_class == "unknown" and "O2'" in preferred):
+                    bb.add("O2'")
+                if len(residues) > 0 or bool(NUCLEIC_PHOSPHATE_ATOMS.intersection(preferred)):
+                    bb.update(NUCLEIC_PHOSPHATE_ATOMS)
+                res_backbone = frozenset(bb)
+                res_leaving = NUCLEIC_LEAVING_ATOMS
+                eff_class = res_class if res_class in ("rna", "dna") else ("rna" if "O2'" in preferred else "dna")
+            else:
+                res_backbone = frozenset()
+                res_leaving = frozenset()
+                eff_class = "unknown"
+
+            res.polymer_class = eff_class
+            res.backbone_atoms = res_backbone
+            observed_classes[eff_class] += 1
 
             expected, identities, source = definition(comp_id)
             if source:
@@ -781,9 +982,9 @@ def _finalize_chains(
             for aname, group in preferred.items():
                 if not all(a.located for a in group):
                     continue
-                if aname == "OXT":
+                if aname in res_leaving:
                     continue
-                elif aname in BACKBONE_ATOMS:
+                elif aname in res_backbone:
                     if all(a.occupancy <= 0.0 for a in group):
                         res.occupancy_zero_backbone_atoms += 1
                         ch_occ0_bb += 1
@@ -796,12 +997,12 @@ def _finalize_chains(
                         res_present_sc += 1
                         present.add(aname)
 
-            ch_expected_bb += len(BACKBONE_ATOMS)
+            ch_expected_bb += len(res_backbone)
             if expected is not None:
                 ch_expected_sc += expected
                 ch_omitted_sc += max(0, expected - res_present_sc)
             partial_sites = res.partly_placed_names()
-            incomplete_backbone_sites |= bool(partial_sites & BACKBONE_ATOMS)
+            incomplete_backbone_sites |= bool(partial_sites & res_backbone)
             incomplete_sidechain_sites |= bool(partial_sites & present)
             if expected and res_valid_sc == 0:
                 backbone_only.add(res.index)
@@ -815,8 +1016,9 @@ def _finalize_chains(
         # Every deposited placement counts: an atom is a placeholder if any of its placements shares its point with a
         # placement of another atom that can be deposited together with it.
         placements = {res.index: [(atom, choices) for atom, choices in res.heavy_placements({})
-                                  if not atom.is_backbone and (atom.atom_name == "OXT" or
-                                                               atom.is_component_atom(definition(res.comp_id)[1]))]
+                                  if not res.is_backbone_atom(atom.atom_name) and (
+                                      atom.atom_name in (_PEPTIDE_LEAVING_ATOMS if res.is_peptide else NUCLEIC_LEAVING_ATOMS)
+                                      or atom.is_component_atom(definition(res.comp_id)[1]))]
                       for res in residues}
         at_point = defaultdict(list)
         for index, deposited in placements.items():
@@ -842,6 +1044,26 @@ def _finalize_chains(
         label_asym = chain_label_map[cid]
         entity_id = chain_entity_map.get(cid) or (entity_by_label_asym or {}).get(label_asym, "")
         entity_type = (entity_type_by_id or {}).get(entity_id, "") or residues[0].entity_type
+        poly_type = (
+            _polymer_type_from_entity_poly((entity_poly_type_by_id or {}).get(entity_id))
+            or (source_polymer_types or {}).get((model_num, cid))
+        )
+        if not poly_type:
+            has_rna = observed_classes.get("rna", 0) > 0
+            has_dna = observed_classes.get("dna", 0) > 0
+            has_pep = observed_classes.get("peptide", 0) > 0
+            if has_rna and has_dna and not has_pep:
+                poly_type = "dna_rna_hybrid"
+            elif has_rna and not has_pep:
+                poly_type = "rna"
+            elif has_dna and not has_pep:
+                poly_type = "dna"
+            elif has_pep and not has_rna and not has_dna:
+                d_count = sum(1 for r in residues if r.declared_chirality == "D")
+                l_count = sum(1 for r in residues if r.declared_chirality == "L")
+                poly_type = "peptide_d" if d_count > 0 and l_count == 0 else "peptide_l"
+            else:
+                poly_type = "unknown"
         construct_pos = dict((construct_by_label_asym or {}).get(label_asym) or
                              (construct_by_entity or {}).get(entity_id) or {})
         construct_len = len(construct_pos) or None
@@ -869,7 +1091,7 @@ def _finalize_chains(
         sc_denom = None if unknown_components else ch_expected_sc
         if sc_denom is None:
             valid_sc_frac = None
-            non_backbone_only = material_has_sidechains
+            non_backbone_only = material_has_sidechains and ch_expected_bb > 0
             all_atom_ok = False
             sc_completeness = "UNASSESSED"
         elif sc_denom > 0:
@@ -890,9 +1112,9 @@ def _finalize_chains(
             )
         else:
             valid_sc_frac = None
-            non_backbone_only = True
-            all_atom_ok = True  # e.g. poly-Gly has 0 theoretical sidechain heavy atoms
-            sc_completeness = "COMPLETE"
+            non_backbone_only = ch_expected_bb > 0
+            all_atom_ok = ch_expected_bb > 0  # e.g. poly-Gly has 0 theoretical sidechain heavy atoms
+            sc_completeness = "COMPLETE" if ch_expected_bb > 0 else "UNASSESSED"
 
         chains[cid] = ChainRecord(
             chain_id=cid,
@@ -920,6 +1142,7 @@ def _finalize_chains(
             construct_length=construct_len,
             unresolved_sidechain_components=tuple(sorted(unknown_components)),
             sidechain_template_sha256=template_sources,
+            polymer_type=poly_type,
         )
 
     return chains, total_occ0_bb, total_origin_sc
@@ -932,6 +1155,7 @@ def parse_mmcif_text(
     strip_origin_sidechains: bool = True,
     model_id: str | int | None = None,
     _source_entity_types=None,
+    _source_polymer_types=None,
 ) -> ParsedStructure:
     """Parse all deposited models. A bound model can be selected explicitly."""
     loops = _extract_cif_loops(text)
@@ -1046,28 +1270,36 @@ def parse_mmcif_text(
                     if eid_s and pos is not None and pos >= 1:
                         construct_by_entity.setdefault(eid_s, {})[pos] = mon
 
+    entity_poly_type_by_id: dict[str, str] = {}
     if "_entity_poly" in loops:
         cols, rows = loops["_entity_poly"]
         cidx = {c: i for i, c in enumerate(cols)}
         ent_i = cidx.get("_entity_poly.entity_id")
+        ptype_i = cidx.get("_entity_poly.type")
         seq_i = cidx.get("_entity_poly.pdbx_seq_one_letter_code_can")
         if seq_i is None:
             seq_i = cidx.get("_entity_poly.pdbx_seq_one_letter_code")
         strand_i = cidx.get("_entity_poly.pdbx_strand_id")
-        if ent_i is not None and seq_i is not None:
+        if ent_i is not None:
             for row in rows:
-                if ent_i < len(row) and seq_i < len(row):
-                    eid_s = _clean_str(row[ent_i])
+                if ent_i >= len(row):
+                    continue
+                eid_s = _clean_str(row[ent_i])
+                if eid_s and ptype_i is not None and ptype_i < len(row):
+                    pt = _clean_str(row[ptype_i])
+                    if pt:
+                        entity_poly_type_by_id[eid_s] = pt
+                if seq_i is not None and seq_i < len(row):
                     raw_seq = _clean_str(row[seq_i])
                     if eid_s and raw_seq and eid_s not in construct_by_entity:
                         cleaned = "".join(ch for ch in raw_seq if ch.isalpha())
                         if cleaned:
                             construct_by_entity[eid_s] = {i + 1: ch for i, ch in enumerate(cleaned)}
-                    if eid_s and strand_i is not None and strand_i < len(row):
-                        for strand in _clean_str(row[strand_i]).split(","):
-                            strand = strand.strip()
-                            if strand and strand not in entity_by_label_asym:
-                                entity_by_label_asym[strand] = eid_s
+                if eid_s and strand_i is not None and strand_i < len(row):
+                    for strand in _clean_str(row[strand_i]).split(","):
+                        strand = strand.strip()
+                        if strand and strand not in entity_by_label_asym:
+                            entity_by_label_asym[strand] = eid_s
 
     construct_by_label_asym: dict[str, dict[int, str]] = {}
     if "_pdbx_poly_seq_scheme" in loops:
@@ -1138,14 +1370,41 @@ def parse_mmcif_text(
                 )
             )
 
+    mod_residues: dict[tuple[str, int, str], dict[str, str]] = {}
+    if "_pdbx_struct_mod_residue" in loops:
+        mcols, mrows = loops["_pdbx_struct_mod_residue"]
+        midx = {c: i for i, c in enumerate(mcols)}
+        m_ch = midx.get("_pdbx_struct_mod_residue.auth_asym_id", midx.get("_pdbx_struct_mod_residue.label_asym_id"))
+        m_seq = midx.get("_pdbx_struct_mod_residue.auth_seq_id", midx.get("_pdbx_struct_mod_residue.label_seq_id"))
+        m_ins = midx.get("_pdbx_struct_mod_residue.pdb_ins_code")
+        m_comp = midx.get("_pdbx_struct_mod_residue.auth_comp_id", midx.get("_pdbx_struct_mod_residue.label_comp_id"))
+        m_par = midx.get("_pdbx_struct_mod_residue.parent_comp_id")
+        m_det = midx.get("_pdbx_struct_mod_residue.details")
+        if m_ch is not None and m_seq is not None and m_par is not None:
+            for row in mrows:
+                ch_s = _clean_str(row[m_ch]) if m_ch < len(row) else ""
+                seq_i = _parse_int(row[m_seq]) if m_seq < len(row) else None
+                ins_s = _clean_str(row[m_ins]) if (m_ins is not None and m_ins < len(row)) else ""
+                comp_s = _clean_str(row[m_comp]).upper() if (m_comp is not None and m_comp < len(row)) else ""
+                par_s = _clean_str(row[m_par]).upper() if m_par < len(row) else ""
+                det_s = _clean_str(row[m_det]) if (m_det is not None and m_det < len(row)) else ""
+                if ch_s and seq_i is not None and par_s:
+                    mod_residues[(ch_s, seq_i, ins_s)] = {
+                        "comp_id": comp_s,
+                        "parent_comp_id": par_s,
+                        "details": det_s,
+                    }
+
     context = any(k in loops for k in ("_space_group", "_symmetry", "_space_group_symop", "_symmetry_equiv", "_cell"))
     operators = _crystal_operators(loops)
     def build(number, atoms):
         chains, occ0, _ = _finalize_chains(atoms, construct_by_label_asym=construct_by_label_asym,
             construct_by_entity=construct_by_entity, entity_by_label_asym=entity_by_label_asym,
-            entity_type_by_id=entity_type_by_id)
+            entity_type_by_id=entity_type_by_id, entity_poly_type_by_id=entity_poly_type_by_id,
+            source_polymer_types=_source_polymer_types, model_num=str(number))
         return ParsedStructure("mmcif", chains, conns, source_path, number, occ0,
-                               crystal_context=context, symmetry_ops=operators, raw_atoms=tuple(atoms), deposited_connections=frozenset(conns))
+                               crystal_context=context, symmetry_ops=operators, raw_atoms=tuple(atoms),
+                               deposited_connections=frozenset(conns), mod_residues=dict(mod_residues))
     models = {number: build(number, atoms) for number, atoms in model_atoms.items()}
     cols, rows = loops.get("_pdbx_nmr_representative", ([], []))
     declared = {row[cols.index("_pdbx_nmr_representative.conformer_id")] for row in rows
@@ -1197,6 +1456,14 @@ def parse_pdb_text(
         ("non-polymer" if res.entity_type == gemmi.EntityType.NonPolymer else res.entity_type.name.lower())
         for model in structure for chain in model for res in chain
     }
+    polymer_types = {}
+    for model in structure:
+        for chain in model:
+            poly = chain.get_polymer()
+            if len(poly):
+                pt = _polymer_type_from_gemmi(poly.check_polymer_type())
+                if pt:
+                    polymer_types[(str(model.num), chain.name or "A")] = pt
     # Gemmi exposes PDB CONECT separately from named LINK/SSBOND records. Only
     # promote serial pairs whose deposited atom addresses resolve unambiguously.
     if structure.conect_map:
@@ -1222,7 +1489,10 @@ def parse_pdb_text(
     groups = gemmi.MmcifOutputGroups(True)
     groups.cell = groups.symmetry = structure.cell.is_crystal()
     normalized = structure.make_mmcif_document(groups).as_string()
-    parsed = parse_mmcif_text(normalized, source_path=source_path, model_id=model_id, _source_entity_types=entity_types)
+    parsed = parse_mmcif_text(
+        normalized, source_path=source_path, model_id=model_id,
+        _source_entity_types=entity_types, _source_polymer_types=polymer_types,
+    )
     parsed.format = "pdb"
     for model in parsed.models.values():
         model.format = "pdb"

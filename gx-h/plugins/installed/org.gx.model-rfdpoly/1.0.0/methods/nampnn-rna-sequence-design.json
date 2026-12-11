@@ -1,0 +1,219 @@
+{
+  "entry_script": "job-scripts/nampnn_rna_sequence_design.py",
+  "manifest": {
+    "capability_id": "nampnn-rna-sequence-design",
+    "version": "1",
+    "kind": "SCIENTIFIC_TOOL",
+    "env_id": "gx-rfdpoly",
+    "entry": {
+      "argv_template": [
+        "{env.python}",
+        "-I",
+        "-B",
+        "{entry_script}",
+        "--structure",
+        "{in.structure}",
+        "--structure-lib",
+        "{harness}/gx_libs",
+        "--nampnn-repo",
+        "{data.0}",
+        "--weights-dir",
+        "{data.1}",
+        "--checkpoint",
+        "{param.checkpoint}",
+        "--design-na-only",
+        "{param.design_na_only}",
+        "--chains-to-design={param.chains_to_design}",
+        "--fixed-residues={param.fixed_residues}",
+        "--target-ss={param.target_ss}",
+        "--num-seqs",
+        "{param.num_seqs}",
+        "--num-batches",
+        "{param.num_batches}",
+        "--temperature",
+        "{param.temperature}",
+        "--seed",
+        "{param.seed}",
+        "--out",
+        "{out.dir}"
+      ]
+    },
+    "parameter_defaults": {
+      "checkpoint": "rfdpoly_rna",
+      "design_na_only": "true",
+      "chains_to_design": "",
+      "fixed_residues": "",
+      "target_ss": "",
+      "num_seqs": 8,
+      "num_batches": 1,
+      "temperature": 0.1,
+      "seed": 42
+    },
+    "method_card": {
+      "family": "rna_inverse_folding",
+      "objective": "Design RNA sequences conditioned on fixed 3D RNA or protein-RNA complex backbones using baker-laboratory/NA-MPNN and score thermodynamic secondary-structure foldability with ViennaRNA.",
+      "mechanism": "Runs inside SSD GPU environment `gx-rfdpoly` with SHA-256-verified NA-MPNN checkpoints (model_v_161_s_10137.pt, s_19137.pt, s_70114.pt). Reads input and output backbone coordinates exclusively through GX's shared `gx_struct_math` (Gemmi 0.7.5), normalizes legacy RNA residue names via Gemmi, runs NA-MPNN inverse folding with optional nucleic-acid-only locking (--design_na_only=1), decodes internal RNA tokens (b/d/h/u -> A/C/G/U), verifies fixed target chains remain unchanged, binds every candidate to its exact output backbone PDB SHA-256 in `gx.candidate_cohort/4`, scores ViennaRNA 2D MFE/ensemble diversity/optional target_ss F1, and emits optional deterministic AF3 and Protenix handoff request JSONs via GX's shared `gx_struct_math` serializers (preserving X -> UNK/N/DN and Protenix explicit chain IDs without dropping required chains).",
+      "estimator": "Records sequences_generated, unique_rna_sequences, max_overall_confidence, best_mfe_kcal_mol, and target_ss_bp_f1 in rna-qc.json and per-member bound coordinates in gx.candidate_cohort/4.",
+      "training_data_lineage": "Uses official baker-laboratory/NA-MPNN (commit 9fabc2482092b725e067969fba21297a806b6fda) and RFDpoly Tutorial 2 NA-MPNN checkpoint model_v_161_s_10137.pt (sha256 bef9f2fc63fa2f75bc245d98e36d835372eaee517726b6dbc9aaef6495f917aa). No local retraining.",
+      "applicable_domain": {
+        "structure": {
+          "accepts": "PDB or mmCIF RNA or protein-RNA complex backbone/all-atom structure (e.g. top-candidate.pdb from rfdpoly-rna-aptamer-design@1).",
+          "randomness": {
+            "mode": "seeded",
+            "seed_parameter": "seed",
+            "reproducibility": "Seeded PyTorch sampling at configured temperature."
+          }
+        },
+        "gx.science_handoff/1": {
+          "port_purposes": {
+            "structure": "backbone_downstream",
+            "default": "backbone_downstream"
+          }
+        }
+      }
+    },
+    "source": {
+      "path": "{harness}/plugins/installed/org.gx.model-rfdpoly/1.0.0/job-scripts/nampnn_rna_sequence_design.py",
+      "sha256": "bd86639549fa4a5b2c3c4cf064f2d51ae9b3425f5e3329134611dbb94ba53da2"
+    },
+    "licence": "GX release source. baker-laboratory/NA-MPNN (MIT) and ViennaRNA are invoked offline.",
+    "licence_basis": "NA-MPNN is MIT-licensed; ViennaRNA is used offline for thermodynamic RNA 2D folding QC.",
+    "resources": {
+      "cpu_threads": 4,
+      "wall_seconds": 600,
+      "memory_mib": 16384,
+      "gpu": {
+        "scope": "generative_protein_design",
+        "memory_mib": 4096
+      }
+    },
+    "weights": [
+      {
+        "path": "{harness}/var/science-weights/na-mpnn/model_v_161_s_10137.pt",
+        "sha256": "bef9f2fc63fa2f75bc245d98e36d835372eaee517726b6dbc9aaef6495f917aa",
+        "bytes": 27667482,
+        "load_mode": "NATIVE_FORMAT",
+        "upstream_digest": "Observed SHA-256 of official RFDpoly/NA-MPNN RNA design checkpoint model_v_161_s_10137.pt."
+      },
+      {
+        "path": "{harness}/var/science-weights/na-mpnn/s_19137.pt",
+        "sha256": "5fb12951a0ad3ee44b91f33b7dd19114e755b49eb577d9eb1be71b24b7e49e4c",
+        "bytes": 27667482,
+        "load_mode": "NATIVE_FORMAT",
+        "upstream_digest": "Observed SHA-256 of NA-MPNN repo design checkpoint models/design_model/s_19137.pt."
+      },
+      {
+        "path": "{harness}/var/science-weights/na-mpnn/s_70114.pt",
+        "sha256": "dcce4199a4b1dd00c592c1a73f4eeb51642123e2c850fc71e11b7f49c3695965",
+        "bytes": 27667482,
+        "load_mode": "NATIVE_FORMAT",
+        "upstream_digest": "Observed SHA-256 of NA-MPNN repo specificity checkpoint models/specificity_model/s_70114.pt."
+      }
+    ],
+    "required_data": [
+      "{harness}/var/science-code/na-mpnn",
+      "{harness}/var/science-weights/na-mpnn"
+    ],
+    "outputs": [
+      {
+        "name": "rna-qc.json",
+        "kind": "file:model_execution",
+        "required": true,
+        "nature": "model_prediction",
+        "source_roles": [
+          "structure"
+        ],
+        "metric_specs": {
+          "sequences_generated": {
+            "reader": "json/1",
+            "op": "integer/1",
+            "pointer": "/denominators/sequences_generated",
+            "unit": "1",
+            "places": 0,
+            "scope": {
+              "request": "/request_sha256",
+              "capability": "/schema"
+            }
+          },
+          "max_overall_confidence": {
+            "reader": "json/1",
+            "op": "decimal/1",
+            "pointer": "/summary_stats/max_overall_confidence",
+            "unit": "1",
+            "places": 4,
+            "scope": {
+              "request": "/request_sha256",
+              "capability": "/schema"
+            }
+          },
+          "best_mfe_kcal_mol": {
+            "reader": "json/1",
+            "op": "decimal/1",
+            "pointer": "/summary_stats/best_mfe_kcal_mol",
+            "unit": "kcal/mol",
+            "places": 3,
+            "scope": {
+              "request": "/request_sha256",
+              "capability": "/schema"
+            }
+          }
+        }
+      },
+      {
+        "name": "sequences.fasta",
+        "kind": "file:fasta_sequences",
+        "required": true,
+        "nature": "model_prediction",
+        "source_roles": [
+          "structure"
+        ]
+      },
+      {
+        "name": "candidate-cohort.json",
+        "kind": "file:gx_candidate_cohort",
+        "required": true,
+        "nature": "model_prediction",
+        "source_roles": [
+          "structure"
+        ]
+      },
+      {
+        "name": "backbones",
+        "kind": "dir:pdb_structure",
+        "required": false,
+        "nature": "model_prediction",
+        "source_roles": [
+          "structure"
+        ]
+      },
+      {
+        "name": "af3-request.json",
+        "kind": "file:json_report",
+        "required": false,
+        "nature": "analysis",
+        "source_roles": [
+          "structure"
+        ]
+      },
+      {
+        "name": "protenix-request.json",
+        "kind": "file:json_report",
+        "required": false,
+        "nature": "analysis",
+        "source_roles": [
+          "structure"
+        ]
+      },
+      {
+        "name": "upstream-run.log",
+        "kind": "file:upstream_log",
+        "required": true,
+        "nature": "observed",
+        "source_roles": [
+          "structure"
+        ]
+      }
+    ],
+    "limitations": "Requires an NVIDIA CUDA GPU under the station's generative_protein_design scope. NA-MPNN performs fixed-backbone inverse folding and writes sugar-phosphate backbone-only PDBs (not all-atom structures, eligible only for backbone_downstream); ViennaRNA estimates 2D minimum-free-energy folding without 3D/protein-binding energetics. Orthogonal 3D complex refolding (af3-fold@2 / protenix-v2-fold@1) is required before synthesis."
+  }
+}

@@ -204,7 +204,7 @@ def read_native_inventory(*, session_ref: str, call_id: str,
     evidence = {**call, **observed, "call_id": call_id, "namespace": "collaboration", "tool": "list_agents",
                 "source_native_ref": session_ref, "host_version": record.host_version,
                 "turn_id": packet["turn_id"], "context_line": packet["context_line"],
-                "scope": "complete_root_tree", "schema": "codex-0.169.0-collaboration-list_agents-v1",
+                "scope": "complete_root_tree", "schema": f"codex-{record.host_version}-collaboration-list_agents-v1",
                 "members": members}
     return NativeInventory(session_ref=session_ref, call_id=call_id, snapshot_at=snapshot_at,
         observed_at=clock.now_iso(), members=tuple(members), evidence=evidence,

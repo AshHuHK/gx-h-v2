@@ -7,7 +7,7 @@ from pathlib import Path
 from gx_core import budgets
 from gx_core.domain import clock
 from gx_core.errors import BudgetExceeded, HoldActive, LeaseExpired
-from gx_core.p0 import schema, waits
+from gx_core.p0 import schema, waits, profiles
 from gx_core.p0.root_delivery import RootDelivery
 from gx_core.p0.roots import Roots
 from gx_core.persistence import records, store
@@ -332,7 +332,7 @@ class TurnMeterTests(unittest.TestCase):
             "type": "subAgentActivity", "kind": "started", "agentThreadId": "child"}})
         turn = {"id": "ct", "rootTurnId": owner, "status": "completed", "completedAt": 1777000000,
                 "itemsView": "full", "items": []}
-        thread = {"id": "child", "sessionId": "child", "cliVersion": "0.169.0", "status": {"type": "notLoaded"},
+        thread = {"id": "child", "sessionId": "child", "cliVersion": profiles.CODEX_VERSION, "status": {"type": "notLoaded"},
                   "source": {"subAgent": {"thread_spawn": {"parent_thread_id": "root"}}}, "parentThreadId": "root",
                   "forkedFromId": None, "turns": [turn]}
         invalid = ({"parentThreadId": "foreign"}, {"sessionId": "foreign"}, {"forkedFromId": "other"},
@@ -374,7 +374,7 @@ class TurnMeterTests(unittest.TestCase):
         self.complete()
         path = self.directory / "official-child.jsonl"
         spawn = {"thread_spawn":{"parent_thread_id":"root"}}
-        session = {"id":"child","cli_version":"0.169.0","parent_thread_id":"root","session_id":"root",
+        session = {"id":"child","cli_version":profiles.CODEX_VERSION,"parent_thread_id":"root","session_id":"root",
                    "source":{"subagent":spawn}}
         events = [{"type":"event_msg","payload":{"type":"task_started","turn_id":"child-turn",
                                                  "root_turn_id":parent_turn}}]
@@ -388,7 +388,7 @@ class TurnMeterTests(unittest.TestCase):
         events.append({"type":"event_msg","payload":{"type":"task_complete","turn_id":"child-turn"}})
         def write(header):
             path.write_text("".join(json.dumps(row)+"\n" for row in [{"type":"session_meta","payload":header}, *events]))
-        thread = {"id":"child","sessionId":"child","cliVersion":"0.169.0","status":{"type":"notLoaded"},
+        thread = {"id":"child","sessionId":"child","cliVersion":profiles.CODEX_VERSION,"status":{"type":"notLoaded"},
                   "source":{"subAgent":spawn},"parentThreadId":"root","forkedFromId":None,"path":str(path),
                   "turns":[{"id":"child-turn","rootTurnId":parent_turn,"status":"completed","itemsView":"full","items":[]}]}
         for wire, header in (

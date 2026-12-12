@@ -392,11 +392,16 @@ def pool_env(
     model: str | None = None,
 ) -> dict[str, str]:
     env = dict(base_env)
+    # A Codex child only needs the credentials of its own provider.
     if pool_id == OAUTH_POOL:
+        for key in ("KIMI_API_KEY", "MOONSHOT_API_KEY", "GX_KIMI_KEY_FILE", "GX_P0_KIMI_CODEX_HOME"):
+            env.pop(key, None)
         home = ensure_pool_home(OAUTH_POOL, state_dir=state_dir, environ=env, test_mode=test_mode)
         env["CODEX_HOME"] = str(home)
         return env
     if pool_id == KIMI_POOL:
+        for key in ("OPENAI_API_KEY", "CODEX_API_KEY", "GX_P0_OAUTH_CODEX_HOME"):
+            env.pop(key, None)
         home = ensure_pool_home(
             KIMI_POOL,
             state_dir=state_dir,

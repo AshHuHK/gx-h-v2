@@ -1,15 +1,17 @@
 """Locate the official Codex executable installed with this GX release."""
 from functools import lru_cache
+import hashlib
 import os
 from pathlib import Path
 from stat import S_ISREG
 import subprocess
 
 from . import profiles
+from ..hostobs import codex_pin
 
 
 # The Linux x64 package layout is checked against release-assets/lock.json in acceptance.
-BUNDLED_BINARY = Path("vendor/codex-runtime/package/vendor/x86_64-unknown-linux-musl/bin/codex")
+BUNDLED_BINARY = Path("vendor/codex-runtime/package") / codex_pin.BINARY_MEMBER
 
 
 class CodexRuntimeUnavailable(ValueError):
@@ -35,6 +37,9 @@ def observed_version(binary: Path) -> str | None:
 @lru_cache(maxsize=8)
 def _check_version(binary: Path, identity: tuple[int, ...], expected: str) -> None:
     # Cache successful checks for these bytes. A temporary failure can be retried.
+    with binary.open("rb") as stream:
+        if hashlib.file_digest(stream, "sha256").hexdigest() != codex_pin.BINARY_SHA256:
+            raise CodexRuntimeUnavailable("Bundled Codex binary differs from the verified release.")
     version = observed_version(binary)
     if version != expected:
         raise CodexRuntimeUnavailable(

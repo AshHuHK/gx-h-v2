@@ -11,10 +11,10 @@ import tomllib
 from urllib.parse import urlsplit
 
 from .. import config
+from ..hostobs.codex_pin import VERSION as CODEX_VERSION
 
 
 DEFAULT_MODEL = "gpt-6.2-astra"
-CODEX_VERSION = "0.169.0"
 BRAIN_MODES = ("oauth", "kimi", "mode-a")
 _LOOPBACK = ("localhost", "127.0.0.1", "::1")
 _LEADS = {"main", "lead", "team_lead", "group_lead", "coordinator", "decision", "ultra"}
@@ -486,6 +486,7 @@ def app_server_argv(*, test_mode: bool | None = None, provider: str | None = Non
         args.extend([
             "-c", f"model_reasoning_effort={json.dumps(test_effort)}",
             "-c", f"agents.default_subagent_reasoning_effort={json.dumps(test_effort)}",
-            "-c", "features.multi_agent_v2={enabled=true,expose_spawn_agent_model_overrides=false}",
+            "-c", ("features.multi_agent_v2={enabled=false}" if pools.pool_for_provider(chosen_provider) == pools.KIMI_POOL
+                   else "features.multi_agent_v2={enabled=true,expose_spawn_agent_model_overrides=false}"),
         ])
     return [*args, "-c", 'experimental_thread_store={type="local"}', "app-server", "--listen", "stdio://"]

@@ -10,7 +10,7 @@ from unittest.mock import MagicMock, patch
 from gx_core.artifacts.service import ArtifactService
 from gx_core.errors import OutcomeUnknown, ScopeDenied
 from gx_core.hostobs.app_server_client import ReceivedMessage
-from gx_core.p0 import schema
+from gx_core.p0 import schema, profiles
 from gx_core.p0.roots import Roots, require_binding
 from gx_core.persistence import records, store
 
@@ -311,8 +311,54 @@ class DurableRoots(unittest.TestCase):
         self.assertEqual(wake["attempt"],1)
         self.assertEqual(goal_budget,[(row["thread_id"],50)])
 
+    def test_start_digest_survives_resume_and_changes_with_same_name_different_shape(self):
+        from gx_core.domain import ids
+        row = self.roots._claim(self.task)
+        sent = self.roots._settings(row, new=True)
+        sent["dynamicTools"] = [{"name": "same", "inputSchema": {"type": "string"}}]
+        response = self.fake("thread/start", sent)
+        self.roots._verify_settings(row, response, sent)
+        def observed():
+            value = self.conn.execute("SELECT effective_profile_json FROM p0_roots WHERE root_key=?",
+                                      (row["root_key"],)).fetchone()[0]
+            return json.loads(value)["dynamic_tools_sha256"]
+        original = ids.sha256_of_obj(sent["dynamicTools"])
+        self.assertEqual(observed(), original)
+        self.roots._verify_settings(row, response, self.roots._settings(row, new=False))
+        self.assertEqual(observed(), original)
+        sent["dynamicTools"][0]["inputSchema"]["type"] = "array"
+        self.assertNotEqual(ids.sha256_of_obj(sent["dynamicTools"]), observed())
+
+    def test_other_release_does_not_resume_via_installed_binary(self):
+        from gx_core.hostobs import host_policy
+        for version, digest in [("0.169.0", host_policy.p0_runtime_identity()),
+                                (profiles.CODEX_VERSION, "other")]:
+            with self.subTest(version=version):
+                selection = dict(source=host_policy.P0_SOURCE, host_version=version, identity_sha256=digest)
+                self.conn.execute("UPDATE runs SET host_json=? WHERE run_id=?",
+                                  (json.dumps(dict(kind="codex", policy_selection=selection)), self.run))
+                with patch("gx_core.p0.roots.AppServerClient") as start:
+                    with self.assertRaisesRegex(ScopeDenied, "original GX"):
+                        with Roots(self.conn, run_id=self.run, cwd=self.tmp.name):
+                            self.fail("wrong release started")
+                    start.assert_not_called()
+
+    def test_pool_child_environments_separate_credentials(self):
+        from gx_core.p0 import pools
+        env = dict(KIMI_API_KEY="fixture", OPENAI_API_KEY="unused", CODEX_API_KEY="unused",
+                   GX_P0_KIMI_CODEX_HOME=str(Path(self.tmp.name) / "k"),
+                   GX_P0_OAUTH_CODEX_HOME=str(Path(self.tmp.name) / "o"))
+        oauth = pools.pool_env("oauth", env)
+        kimi = pools.pool_env("kimi", env)
+        self.assertNotIn("KIMI_API_KEY", oauth)
+        self.assertNotIn("OPENAI_API_KEY", kimi)
+        self.assertNotIn("CODEX_API_KEY", kimi)
+        self.assertIn("KIMI_API_KEY", kimi)
+        self.assertNotEqual(oauth["CODEX_HOME"], kimi["CODEX_HOME"])
+        self.assertIn("OPENAI_API_KEY", env)
+
     def test_provider_admission_requires_pinned_version_and_oauth(self):
-        for version,account in (("0.170.0","chatgpt"),("0.169.0","apiKey"),("0.169.0","chatgpt")):
+        for version,account in (("0.170.0","chatgpt"),("0.169.0","chatgpt"),(profiles.CODEX_VERSION,"apiKey"),(profiles.CODEX_VERSION,"chatgpt")):
             with self.subTest(version=version,account=account):
                 client = MagicMock()
                 replies = {"initialize":{"userAgent":f"gx_p0/{version} (Linux)"},
@@ -322,7 +368,7 @@ class DurableRoots(unittest.TestCase):
                      patch("gx_core.p0.profiles.clash_env",return_value={}), \
                      patch("gx_core.hostobs.host_policy.p0_provider_for_run",return_value="openai"):
                     roots = Roots(self.conn,run_id=self.run,cwd=self.tmp.name,argv=["codex","app-server"])
-                    if version=="0.169.0" and account=="chatgpt":
+                    if version==profiles.CODEX_VERSION and account=="chatgpt":
                         with roots:
                             pass
                     else:
@@ -345,7 +391,7 @@ class DurableRoots(unittest.TestCase):
 
     def test_app_server_client_uses_expanded_inbound_frame_bound(self):
         client = MagicMock()
-        replies = {"initialize":{"userAgent":"gx_p0/0.169.0 (Linux)"},
+        replies = {"initialize":{"userAgent":f"gx_p0/{profiles.CODEX_VERSION} (Linux)"},
                    "account/read":{"account":{"type":"chatgpt"}}, "config/read":{"config":{}}}
         client.request.side_effect = lambda method,params: replies[method]
         with patch("gx_core.p0.roots.AppServerClient", return_value=client) as ctor, \

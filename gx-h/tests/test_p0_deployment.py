@@ -23,6 +23,24 @@ class DeploymentTests(unittest.TestCase):
                 self.assertEqual(profiles.app_server_argv(provider="openai")[0], "/release/vendor/codex")
             installed.assert_called_once_with()
 
+    def test_candidate_verifies_binary_before_start(self):
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+        with TemporaryDirectory() as tempdir:
+            binary = Path(tempdir) / "codex"
+            binary.write_bytes(b"untrusted bytes")
+            with patch.object(codex_runtime, "observed_version") as version:
+                with self.assertRaises(codex_runtime.CodexRuntimeUnavailable):
+                    codex_runtime._check_version(binary, (1,), profiles.CODEX_VERSION)
+                version.assert_not_called()
+
+    def test_kimi_test_argv_preserves_model_agent_generation(self):
+        with patch.object(codex_runtime, "resolve_text", return_value="/test/vendor/codex"):
+            argv = profiles.app_server_argv(test_mode=True, provider="kimi")
+            self.assertIn("features.multi_agent_v2={enabled=false}", argv)
+            self.assertIn("respect_system_proxy", argv)
+            self.assertIn("system_proxy_fallback", argv)
+
     def test_roles_and_task_classes(self):
         expected = {
             "main": "ultra", "role.coordinator": "ultra", "team-lead": "ultra",

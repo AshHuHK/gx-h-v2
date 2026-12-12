@@ -6,6 +6,7 @@ from pathlib import Path
 import tempfile
 import unittest
 
+from gx_core.hostobs import codex_pin
 from gx_core.hostobs import app_server_client as app
 from gx_core.hostobs import host_policy, native_app_server
 from gx_core.native_release import native_state
@@ -49,7 +50,7 @@ class RouterFixture(unittest.TestCase):
         model = policy["pinned_model"]["id"]
         effort = policy["native_coordinator_observation"]["default_effort"]
         thread = {"id": ROOT, "sessionId": ROOT, "parentThreadId": None, "forkedFromId": None,
-                  "cliVersion": "0.169.0", "model": model, "reasoningEffort": effort}
+                  "cliVersion": codex_pin.VERSION, "model": model, "reasoningEffort": effort}
         arguments = arguments or {
             "objective": "Summarize both queue windows.", "project_ref": PROJECT,
             "budget_profile": "cpu_only", "workflow": {"id": "module_collaboration", "version": "1"},

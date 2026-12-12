@@ -2,10 +2,17 @@
 # Fetch only the locked tag. Every Git network operation inherits the package Clash route.
 set -euo pipefail
 dest="${1:-vendor/codex}"
-repo_url="https://github.com/openai/codex.git"
-tag="rust-v0.169.0"
-expected="d32063f96c2dff1dc96af839b3952abb6acfeda4"
 package_root=$(cd "$(dirname "$0")/.." && pwd -P)
+read -r repo_url tag expected < <(python3 -B - "$package_root/release-assets/lock.json" <<'LOCK'
+import json
+import sys
+from pathlib import Path
+source = json.loads(Path(sys.argv[1]).read_text())["source"]
+if source["upstream"] != "https://github.com/openai/codex.git":
+    raise SystemExit("Unexpected Codex upstream")
+print(source["upstream"], source["tag"], source["commit"])
+LOCK
+)
 if [[ -e "$dest" ]]; then
     echo "Destination exists: $dest" >&2
     exit 2

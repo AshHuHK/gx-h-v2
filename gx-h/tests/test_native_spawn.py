@@ -6,6 +6,7 @@ import unittest
 from unittest.mock import Mock
 
 from gx_core.errors import IdempotencyConflict
+from gx_core.hostobs import codex_pin
 from gx_core.hostobs import host_policy, native_app_server, native_spawn
 from gx_core.hostobs.app_server_client import ReceivedMessage
 from gx_core.persistence import store
@@ -30,7 +31,7 @@ class NativeSpawnRecovery(unittest.TestCase):
         self.router = native_app_server.NativeRouter(self.conn, project_ref="p", max_turns=8, max_workers=4, tool_policy={"allow_mutations": True, "max_callbacks": 8})
         policy = host_policy.native_codex_policy()[0]
         self.router.register_root({"thread": {"id": "root", "sessionId": "root", "parentThreadId": None,
-            "forkedFromId": None, "cliVersion": "0.169.0", "model": policy["pinned_model"]["id"],
+            "forkedFromId": None, "cliVersion": codex_pin.VERSION, "model": policy["pinned_model"]["id"],
             "reasoningEffort": policy["native_coordinator_observation"]["default_effort"]}}, 1)
         self.router.on_notification(ReceivedMessage(2, {"method": "turn/started", "params": {
             "threadId": "root", "turn": {"id": "turn"}}}))

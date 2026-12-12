@@ -22,7 +22,7 @@ from ..context import Principal, SCOPE_OPERATOR
 from ..domain import ids
 from ..errors import GxError, ModelPolicyViolation, ScopeDenied
 from ..native_release import NativeState, RELEASE_ID, write_native_bytes
-from . import host_policy, native_context as native, native_spawn
+from . import codex_pin, host_policy, native_context as native, native_spawn
 from .public_output import PublicOutputCollector
 from .session_receipts import (CALLBACK_LIMIT_MESSAGE, FACADE_EVENTS, WORKER_CLOSE_EFFECT_MESSAGE,
     host_process_group, known_effect_receipts, recoverable_facade_crash)
@@ -150,7 +150,7 @@ def _session_descriptor(state: NativeState, project_ref: str, policy_sha: str,
     expected = {"schema": "gx.native_session/1", "source": native.SOURCE,
         "release_id": state.release_id,
         "project_ref": project_ref, "policy_sha256": policy_sha,
-        "host_version": "0.169.0",
+        "host_version": codex_pin.VERSION,
         "tool_profile": tool_profile}
     if not isinstance(doc, dict) or any(doc.get(k) != v for k, v in expected.items()):
         raise ScopeDenied("the owned native session pins/project/source changed; no automatic rebind")
@@ -737,7 +737,7 @@ class NativeRouter:
                 raise ScopeDenied("the official worker fork value is invalid")
             parent = thread.get("parentThreadId")
             proven_null = (current_local_read and self.initial_local_store
-                and self.authority.host_version == thread.get("cliVersion") == "0.169.0"
+                and self.authority.host_version == thread.get("cliVersion") == codex_pin.VERSION
                 and isinstance(parent, str) and bool(parent) and parent in self.authority.threads
                 and isinstance(thread.get("preview"), str) and thread["preview"] != "")
             if fork is not None or proven_null:
@@ -760,7 +760,7 @@ class NativeRouter:
         pending = self.discoveries[thread_id]
         if (thread_id == self.authority.root_thread_id or not self.initial_local_store
                 or thread.get("parentThreadId") not in self.authority.threads
-                or thread.get("cliVersion") != "0.169.0"
+                or thread.get("cliVersion") != codex_pin.VERSION
                 or thread.get("historyMode") != "paginated" or thread.get("ephemeral") is not False
                 or thread.get("forkedFromId") is not None or "forkedFromId" in facts
                 or known.get("fork_origin_known") or "observed_fork" in pending
@@ -1439,11 +1439,11 @@ def run_session(prompt: str, *, state: NativeState, conn: sqlite3.Connection, pr
     descriptor = {"schema": "gx.native_session/1", "source": native.SOURCE,
         "release_id": state.release_id, "contract_sha256": state.contract_sha256,
         "project_ref": project_ref, "policy_sha256": policy_sha,
-        # Codex 0.169.0 cannot install dynamicTools during thread/resume.
+        # The pinned resume protocol has no dynamicTools field.
         # Preserve the catalog actually delivered to this Root separately from
         # the current installed dispatcher/API; do not claim a reinstallation.
         "catalog_sha256": previous["catalog_sha256"] if previous else catalog_sha,
-        "installed_catalog_sha256": catalog_sha, "host_version": "0.169.0",
+        "installed_catalog_sha256": catalog_sha, "host_version": codex_pin.VERSION,
         "tool_profile": router.tool_profile}
     descriptor["runtime_backend"] = backend
     if source_host:

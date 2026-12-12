@@ -47,7 +47,7 @@ def run_phase(phase, root):
         policy, _ = host_policy.native_codex_policy(state_dir)
         authority = native_context.NativeAuthority(project_ref=fixture.PROJECT)
         authority.register_thread({"id": fixture.ROOT, "sessionId": fixture.ROOT, "parentThreadId": None,
-            "forkedFromId": None, "cliVersion": "0.169.0", "model": policy["pinned_model"]["id"],
+            "forkedFromId": None, "cliVersion": authority.host_version, "model": policy["pinned_model"]["id"],
             "reasoningEffort": policy["native_coordinator_observation"]["default_effort"]}, sequence=1, root=True)
         authority.start_turn(fixture.ROOT, "compat", sequence=2)
 

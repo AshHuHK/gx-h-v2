@@ -290,6 +290,11 @@ class Roots:
         from .profiles import CODEX_VERSION, app_server_argv, clash_env
         provider = host_policy.p0_provider_for_run(self.run)
         selection = json.loads(self.run["host_json"] or "{}").get("policy_selection", {})
+        if selection.get("source") == host_policy.P0_SOURCE and (
+            selection.get("host_version") != CODEX_VERSION
+            or selection.get("identity_sha256") != host_policy.p0_runtime_identity()
+        ):
+            raise ScopeDenied("Resume this Run in its original GX and Codex release")
         document = json.loads(self.run["agent_policy_json"] or "{}")
         routes = document.get("p0_role_profiles", {})
         seat_rules = document.get("p0_seat_rules", {})
@@ -1810,10 +1815,26 @@ class Roots:
         policy = response.get("sandbox") or {}
         observed = {"provider": response.get("modelProvider"), "model": response.get("model"),
                     "effort": response.get("reasoningEffort")}
+        # Digest the actual start payload after namespace and pool adaptation.
+        # A resume carries no tools. Never replace the start digest with today's menu.
+        if settings is not None and "dynamicTools" in settings:
+            observed["dynamic_tools_sha256"] = ids.sha256_of_obj(settings["dynamicTools"])
+        else:
+            prev = self.conn.execute("SELECT effective_profile_json FROM p0_roots WHERE root_key=?",
+                                     (row["root_key"],)).fetchone()
+            previous = store.loads(prev, "effective_profile_json", {}) if prev else {}
+            delivered = previous.get("dynamic_tools_sha256") if isinstance(previous, dict) else None
+            if delivered:
+                observed["dynamic_tools_sha256"] = delivered
         if self.mode.decision_root(row) and settings:
             if (response.get("thread") or {}).get("environments") != []:
                 raise ScopeDenied("Official Scientific Lead thread must have zero attached execution environments")
             observed["research_access"] = v6_native.record_access(settings, self._tools_for(row), response)
+            # The host can keep old instructions on a loaded resume. These fields
+            # describe our request, not an acknowledgement by the model.
+            observed["research_access"]["request_kind"] = (
+                "thread/start" if "dynamicTools" in settings else "thread/resume")
+            observed["research_access"]["instructions_source"] = "gx_request"
         self.conn.execute("UPDATE p0_roots SET effective_profile_json=? WHERE root_key=?",
                           (ids.canonical_json(observed), row["root_key"]))
         if (observed["model"] != row["model"] or observed["provider"] != (row["provider"] or host_policy.p0_provider_for_run(self.run))

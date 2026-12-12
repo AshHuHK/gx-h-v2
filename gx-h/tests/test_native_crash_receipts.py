@@ -10,6 +10,7 @@ from unittest.mock import patch
 from gx_core import api
 from gx_core.artifacts.delivery import prepare_manifest
 from gx_core.artifacts.service import ArtifactService
+from gx_core.hostobs import codex_pin
 from gx_core.hostobs import app_server_client as app, native_app_server as native
 from gx_core.hostobs.session_receipts import closure_obstacle, committed_facades, native_sessions, recoverable_facade_crash
 from gx_core.native_cli import _record_launch
@@ -28,7 +29,7 @@ def wire_frames(policy, operations, resumed=False):
     root, turn = collaboration.ROOT, "root-resumed" if resumed else "root-first"
     model, effort = policy["pinned_model"]["id"], policy["native_coordinator_observation"]["default_effort"]
     thread = {"id": root, "sessionId": root, "parentThreadId": None, "forkedFromId": None,
-              "cliVersion": "0.169.0", "model": model, "reasoningEffort": effort}
+              "cliVersion": codex_pin.VERSION, "model": model, "reasoningEffort": effort}
     frames = [
         {"id": 1, "result": {"userAgent": "fixture"}},
         {"id": 2, "result": {"config": {"mcp_servers": {}, "experimental_thread_store": {"type": "local"}},

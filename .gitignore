@@ -12,3 +12,5 @@ var/
 *.db-*
 *.sqlite*
 gx-h/config/.plugin-install.lock
+
+release-assets/codex-*-linux-x64.tgz

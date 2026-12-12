@@ -15,7 +15,7 @@ from . import waits
 from .team_admission import SlotWatch
 
 
-# Exact v0.169.0 ServerNotification names. Completed items, dynamic tool requests,
+# Names validated against the pinned ServerNotification schema. Completed items, dynamic tool requests,
 # raw receipts, token usage, account updates, and lifecycle notifications remain enabled.
 OPT_OUT = ("item/agentMessage/delta", "item/plan/delta", "item/reasoning/textDelta",
            "item/reasoning/summaryTextDelta", "item/commandExecution/outputDelta", "item/fileChange/outputDelta")

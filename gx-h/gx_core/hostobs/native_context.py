@@ -14,6 +14,7 @@ import sqlite3
 from typing import Any, Mapping
 import uuid
 
+from . import codex_pin
 from ..context import Principal, SCOPE_OPERATOR, SCOPE_WORKER
 from ..domain import ids
 from ..errors import ContentHashMismatch, OutcomeUnknown, ScopeDenied, SchemaInvalid
@@ -22,7 +23,7 @@ SOURCE = "codex_native_events_v1"
 OBSERVATION_SOURCE = "host_protocol"
 TRANSPORT = "native_app_server"
 MODEL_AUTHORITY = "codex_host_applied_configuration"
-SUPPORTED_HOST_VERSIONS = frozenset({"0.169.0"})
+SUPPORTED_HOST_VERSIONS = frozenset({codex_pin.VERSION})
 
 
 def _text(value: Any, name: str) -> str:
@@ -91,7 +92,7 @@ class NativeAuthority:
     receive root privileges. Subjects are generated here, never model arguments.
     """
     def __init__(self, *, project_ref: str, root_subject: str = "native-coordinator",
-                 host_version: str = "0.169.0"):
+                 host_version: str = codex_pin.VERSION):
         self.project_ref = _text(project_ref, "project")
         if self.project_ref == "*":
             raise SchemaInvalid("the native adapter requires one explicit project")

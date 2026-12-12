@@ -73,6 +73,12 @@ def _login(args):
         if brain_mode is None and args.command == "login-status" and profiles.active_model_profile():
             brain_mode = profiles.read_overrides().get("brain_mode")
         if args.command == "login-status" and brain_mode == "kimi":
+            # Check this release without accessing the OAuth home.
+            env = pools.pool_env(pools.KIMI_POOL, clash_env(native_http=True),
+                                 state_dir=profiles.active_state_dir(), test_mode=profiles._testing(None))
+            if _version(env) != CODEX_VERSION:
+                _print({"ready": False, "error": f"Bundled codex-cli {CODEX_VERSION} required."})
+                return 1
             kimi = _kimi_pool_status()
             _print({
                 "brain_mode": "kimi",

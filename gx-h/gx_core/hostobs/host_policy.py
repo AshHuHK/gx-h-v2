@@ -295,6 +295,12 @@ def p0_provider_for_run(run):
     return expected or profiles.provider_name()
 
 
+def p0_runtime_identity():
+    from . import codex_pin
+    return ids.sha256_of_obj({"client": P0_SOURCE, "protocol": codex_pin.TAG,
+                              "binary": codex_pin.BINARY_SHA256, "schema": codex_pin.SCHEMA_SHA256})
+
+
 def p0_host():
     from ..p0 import pools, profiles
     document, digest = p0_policy()
@@ -318,8 +324,8 @@ def p0_host():
         "source": P0_SOURCE, "policy_sha256": digest,
         "test_mode": test, "model_provider": main, "test_base_url": endpoints.get(main),
         "test_endpoints": endpoints,
-        "policy_snapshot_sha256": digest, "identity_sha256": ids.sha256_of_obj(
-            {"client": P0_SOURCE, "protocol": "rust-v0.169.0"}),
+        "policy_snapshot_sha256": digest, "identity_sha256": p0_runtime_identity(),
+        "host_version": profiles.CODEX_VERSION,
     }
     brain_mode = profiles.active_brain_mode() or document.get("p0_brain_mode")
     if brain_mode is not None:

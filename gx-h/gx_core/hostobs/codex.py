@@ -20,9 +20,10 @@ from typing import Any, Iterable
 
 from ..domain import clock, ids
 from .record import Record, Turn
+from . import codex_pin
 
 HOST = "codex"
-VERIFIED_VERSIONS = ("0.169.0",)
+VERIFIED_VERSIONS = ("0.169.0", codex_pin.VERSION)
 MAX_RECORD_BYTES = 128 * 1024 * 1024
 MAX_ROW_BYTES = 4 * 1024 * 1024
 MAX_CONTROL_ROWS = 4096

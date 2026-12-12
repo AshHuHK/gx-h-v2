@@ -257,7 +257,8 @@ class ActiveRoot(unittest.TestCase):
         f.assert_owned()
 
     def test_opt_outs_and_required_notifications_exist_in_the_locked_official_schema(self):
-        archive = Path(__file__).resolve().parents[2] / "release-assets/codex-schema-v0.169.0-experimental.tar.gz"
+        assets = Path(__file__).resolve().parents[2] / "release-assets"
+        archive = assets / json.loads((assets / "lock.json").read_text())["experimental_schema"]["file"]
         with tarfile.open(archive) as source:
             def methods(name):
                 variants = json.load(source.extractfile("./" + name + ".json"))["oneOf"]

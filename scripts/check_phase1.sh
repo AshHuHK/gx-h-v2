@@ -30,8 +30,8 @@ run_check() {
 }
 # Keep each group usable independently during development.
 case "${2:-all}" in
-    all|methods|native|grid) ;;
-    *) echo "choose all, methods, native or grid" >&2; exit 2;;
+    all|methods|native|grid|outcomes) ;;
+    *) echo "choose all, methods, native, grid or outcomes" >&2; exit 2;;
 esac
 if [[ ${2:-all} == all || ${2:-} == methods ]]; then
     cd gx-h
@@ -43,7 +43,13 @@ if [[ ${2:-all} == all || ${2:-} == methods ]]; then
         tests.test_v62_graph tests.test_science_input_resolution tests.test_science_input_edges \
         tests.test_slice_member_origins tests.test_slice_selection_receipts \
         tests.test_consensus_reader_representation tests.test_p0_publication_receipts
-    run_check outcomes python -B -m unittest -v tests.test_v611_prerequisites tests.test_v61_schema \
+    cd "$root"
+fi
+if [[ ${2:-all} == all || ${2:-} == methods || ${2:-} == outcomes ]]; then
+    cd gx-h
+    # Noninteractive Bash backgrounds can inherit SIG_IGN. Give the CLI
+    # signal tests the same disposition they have in an interactive launch.
+    run_check outcomes env --default-signal=INT python -B -m unittest -v tests.test_v611_prerequisites tests.test_v61_schema \
         tests.test_v62_outputs tests.test_v31_response_attribution tests.test_v31_terminal_products \
         tests.test_v6_native tests.test_local_job tests.test_science_capability_views \
         tests.test_grid_job_recovery tests.test_v31_interrupted_meter tests.test_v21_workspace_queue \

@@ -94,6 +94,9 @@ def existing_db(directory, *, readonly):
     filename = directory / "gx.db"
     if not filename.is_file():
         raise ValueError("No GX P0 state in this directory")
+    if not readonly:
+        from ..native_release import check_queue_writer
+        check_queue_writer(directory)
     uri = filename.as_uri() + ("?mode=ro" if readonly else "?mode=rw")
     conn = sqlite3.connect(uri, uri=True, isolation_level=None, timeout=15)
     conn.row_factory = sqlite3.Row

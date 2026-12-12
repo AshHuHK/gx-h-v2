@@ -63,7 +63,9 @@ def start_series_goal(case, conn, tmp, *, effort="quick", run_key="mixed", readi
 
 class OutputProvenance(unittest.TestCase):
     def setUp(self):
+        from gx_core.native_release import native_state
         self.tmp = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.enterContext(native_state(self.tmp))
         self.db = self.tmp / "gx.db"
         self.conn = self.enterContext(closing(store.open_store(self.db)))
         self.assets = ArtifactService(self.conn)

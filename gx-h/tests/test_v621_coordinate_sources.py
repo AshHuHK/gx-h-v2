@@ -26,7 +26,9 @@ MATERIALS = {
 
 class CoordinateSources(unittest.TestCase):
     def setUp(self):
+        from gx_core.native_release import native_state
         self.tmp = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.enterContext(native_state(self.tmp))
         self.db = self.enterContext(closing(store.open_store(self.tmp / "gx.db")))
         spec = {"mode": "goal", "project": "public-coordinates",
                 "objective": "What is the coordinate coverage of the assigned materials?",

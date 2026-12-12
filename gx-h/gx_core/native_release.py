@@ -144,6 +144,16 @@ def _verify_database(db: Path, expected_sha: str) -> None:
     # The marker retains its original contract identity; no historical run is edited.
 
 
+def check_queue_writer(directory: Path) -> None:
+    """Use the controller's release checks without acquiring its exclusive lock.
+
+    The marker is evidence of ownership, never an executable path.
+    This entry cannot initialize or adopt an unmarked workspace.
+    """
+    directory, expected = _check_path(directory, os.environ)
+    _verify_database(directory / "gx.db", expected["contract_sha256"])
+
+
 @contextmanager
 def native_state(directory: str | Path | None = None, *,
                  env: Mapping[str, str] | None = None) -> Iterator[NativeState]:

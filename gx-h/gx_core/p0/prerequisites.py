@@ -807,70 +807,28 @@ def _extract_failing_add_node(
 
 
 def is_prerequisite_error(error: SchemaInvalid) -> bool:
-    """Return True iff ``error`` represents a genuine missing/incompatible input artifact prerequisite.
-
-    Parameter validation errors, zero-input methods supplied with excess inputs, watch/mode
-    errors, and spelling errors are explicitly excluded so GX never mislabels them as
-    ``prerequisite_missing`` or suggests ``gx_python_transform`` inappropriately.
-    """
+    """Only an explicit input diagnosis may change material-retry state."""
     details = error.details or {}
-    reason = str(details.get("reason") or "")
-    if reason in (
-        "invalid_parameter",
-        "parameter_invalid",
-        "unexpected_inputs",
-        "field_spelling_error",
-        "invalid_watch_subject",
-        "watch_subject_ambiguous",
-        "branch_selection_required",
-    ):
-        return False
     field = str(details.get("field") or "")
-    if field.startswith("reconsider_when") or field == "mode" or ".parameters" in field or "parameter" in details:
+    if "parameter" in details or field.startswith("parameters.") or ".parameters" in field:
         return False
-    if "declared_input_roles" in details and len(details["declared_input_roles"]) == 0:
-        return False
-    msg = (error.message or "").lower()
-    if any(tok in msg for tok in ("expects parameters", "invalid parameter", "unknown parameter", "takes no input artifacts")):
-        return False
-    if reason in ("input_contract_mismatch", "prerequisite_blocked", "missing_input_role"):
-        return True
+    reason = details.get("reason")
     if reason == "selection_required" and field.endswith(".inputs"):
-        return True
-    if "declared_input_roles" in details and len(details["declared_input_roles"]) > 0:
-        supplied = details.get("input_count")
-        if supplied is None or supplied != len(details["declared_input_roles"]):
-            return True
-    if "input_index" in details and details.get("expected_type") != "upstream_node":
-        return True
-    if any(
-        tok in msg
-        for tok in (
-            "input role",
-            "applicable_domain",
-            "input json",
-            "missing input",
-            "requires the ordered input",
-            "not acceptable to",
-            "is not valid json",
-            "expects json matching",
-            "expects a json request",
-            "expects fasta",
-            "expects mmcif",
-            "expects pdb",
-        )
-    ):
-        return True
-    return False
+        return any(isinstance(choice, dict) and choice.get("field") == field and choice.get("roles")
+                   for choice in details.get("choices") or ())
+    return reason in ("input_contract_mismatch", "prerequisite_blocked", "missing_input_role")
 
 
 def attach_non_prerequisite_syntax(
     decision: dict[str, Any],
     error: SchemaInvalid,
     scope_info: dict[str, Any],
+    *,
+    original_decision=None,
+    source_indices=None,
 ) -> SchemaInvalid:
-    """For non-prerequisite errors (excess inputs on zero-input method or invalid parameters), return concise valid_syntax."""
-    details = error.details or {}
+    """Return a correction without silently removing caller-specified conditions."""
+    details = error.details
     reason = details.get("reason")
     if reason not in ("unexpected_inputs", "invalid_parameter"):
         return error
@@ -878,31 +836,24 @@ def attach_non_prerequisite_syntax(
     if extracted is None:
         return error
     idx, op, cap, _ = extracted
-    fixed = deepcopy(decision)
-    target_op = fixed["ops"][idx]
+    original_index = (source_indices or {}).get(op.get("node"))
+    if original_index is not None:
+        idx, decision = original_index, original_decision
+    error.retryable = True
     if reason == "unexpected_inputs":
-        target_op["inputs"] = []
-        error.details["valid_syntax"] = fixed
-        error.retryable = True
-        error.suggested_recovery = f"{cap} takes no input artifacts; resubmit with inputs=[]."
+        fixed = deepcopy(decision)
+        fixed["ops"][idx]["inputs"] = []
+        details["valid_syntax"] = fixed
+        error.suggested_recovery = f"{cap} takes no input artifacts. Resubmit with inputs=[]."
         return error
-    if reason == "invalid_parameter":
-        defaults = details.get("parameter_defaults") or {}
-        allowed = details.get("allowed_parameters") or list(defaults)
-        if isinstance(defaults, dict):
-            cleaned_params = {
-                k: v for k, v in (target_op.get("parameters") or {}).items() if k in allowed
-            }
-            for k, v in defaults.items():
-                if k in cleaned_params and isinstance(cleaned_params[k], bool) and v in ("true", "false"):
-                    cleaned_params[k] = "true" if cleaned_params[k] else "false"
-            target_op["parameters"] = cleaned_params
-            error.details["valid_syntax"] = fixed
-        error.retryable = True
-        error.suggested_recovery = (
-            f"Check {cap} parameters against allowed_parameters={allowed} and parameter_defaults; "
-            "this is a parameter format error, not a missing input artifact."
-        )
+    name = details.get("parameter")
+    field = f"ops[{idx}].parameters"
+    if isinstance(name, str) and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_-]{0,63}", name):
+        field += "." + name
+    details["field"] = field
+    error.suggested_recovery = (
+        f"Check {field} against the method contract for {cap}. Preserve the other inputs and conditions."
+    )
     return error
 
 
@@ -1018,6 +969,7 @@ def enrich_and_record_miss(
     has_python_transform: bool,
     actor: str,
     pending_bindings: dict[str, dict[str, Any]] | None = None,
+    source_indices: dict[str, int] | None = None,
 ) -> SchemaInvalid:
     """Attach the 3-part prerequisite receipt, persist retry/block state, and emit dual-notification events."""
     if not _table_exists(conn) or not is_prerequisite_error(error):
@@ -1026,6 +978,7 @@ def enrich_and_record_miss(
     if extracted is None:
         return error
     idx, op, cap, role = extracted
+    idx = (source_indices or {}).get(op.get("node"), idx)
 
     # Resolve capability manifest (including selectable / atomic-preview descriptors not yet in SQLite)
     method = None
@@ -1040,6 +993,12 @@ def enrich_and_record_miss(
         return error
 
     roles = manifest.ordered_input_roles(method)
+    if error.details.get("reason") == "selection_required":
+        # The picker lists all possible slots, including optional ports.
+        required = [r for r in roles if r not in manifest.optional_input_roles(method)]
+        if not required:
+            return error
+        role = required[0]
     if not role:
         role = roles[0] if roles else "input"
     profile = _contract_profile(method, role)

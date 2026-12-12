@@ -736,9 +736,11 @@ def prepare(conn, *, run_id, task_id, lease_id, thread_id, turn_id, call_id, dec
                     has_python_transform=has_xform,
                     actor=thread_id,
                     pending_bindings=pending_bindings,
+                    source_indices=source_indices,
                 )
             else:
-                exc = prerequisites.attach_non_prerequisite_syntax(decision, exc, scope_info)
+                exc = prerequisites.attach_non_prerequisite_syntax(
+                    decision, exc, scope_info, original_decision=original_decision, source_indices=source_indices)
         raise exc
     governing_adoptions = _prepare_governing_adoptions(
         conn, run_id=run_id, task=task, module=module, decision=decision, aliases=aliases, ops=ops

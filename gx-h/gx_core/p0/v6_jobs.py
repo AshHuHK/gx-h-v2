@@ -182,52 +182,29 @@ def validate_node(conn, run_id, spec, *, node_ids=(), limits=None, pending_bindi
         ctx = v6_method_context.MethodContext(conn, run_id, spec["inputs"])
         try:
             v6_method_context.invoke(provider.validate, ctx, capability, spec["inputs"], parameters,
-                                     producers=producers)
+                                     producers=producers, _gx_stage="validate")
         except SchemaInvalid as exc:
-            roles = manifest.ordered_input_roles(method)
             exc.details.setdefault("capability", capability)
-            exc.details.setdefault("declared_input_roles", roles)
-            exc.details.setdefault("input_count", len(spec["inputs"]))
-            if not roles and len(spec["inputs"]) > 0:
-                exc.details.setdefault("reason", "unexpected_inputs")
-                exc.details.setdefault("correction", "Set inputs=[] for this capability.")
-            elif len(roles) == len(spec["inputs"]):
-                param_names = manifest.parameter_names(method)
-                low_msg = (exc.message or "").lower()
-                if (
-                    "parameter" in low_msg
-                    or any(p and f"'{p.lower()}'" in low_msg or f'"{p.lower()}"' in low_msg or f" {p.lower()} " in f" {low_msg} " for p in param_names)
-                ) and not any(tok in low_msg for tok in ("json", "fasta", "mmcif", "pdb", "input", "artifact", "sequence", "structure")):
-                    exc.details.setdefault("reason", "invalid_parameter")
-                    exc.details.setdefault("allowed_parameters", param_names)
-                    exc.details.setdefault("parameter_defaults", dict(method.get("parameter_defaults") or {}))
+            v6_method_context.annotate_parameters(exc, method, parameters)
             raise
     else:
         _roles(method, len(spec["inputs"]), spec.get("input_role_order"))
-        if set(parameters) != set(manifest.parameter_names(method)):
-            raise SchemaInvalid(
-                f"{capability} expects parameters {manifest.parameter_names(method)}",
-                details={
-                    "reason": "invalid_parameter",
-                    "capability": capability,
-                    "allowed_parameters": manifest.parameter_names(method),
-                    "parameter_defaults": dict(method.get("parameter_defaults") or {}),
-                },
-            )
-        for name, value in parameters.items():
-            try:
+        names = manifest.parameter_names(method)
+        try:
+            if set(parameters) != set(names):
+                raise SchemaInvalid(f"{capability} expects parameters {names}",
+                                    details={"reason": "invalid_parameter"})
+            for name, value in parameters.items():
                 manifest.coerce_parameter(
                     name,
                     value,
                     whole_token="{param." + name + "}" in method["entry"]["argv_template"],
                     allow_negative_number=manifest.allows_negative_number(method, name),
                 )
-            except SchemaInvalid as exc:
-                exc.details.setdefault("reason", "invalid_parameter")
-                exc.details.setdefault("capability", capability)
-                exc.details.setdefault("parameter", name)
-                exc.details.setdefault("parameter_defaults", dict(method.get("parameter_defaults") or {}))
-                raise
+        except SchemaInvalid as exc:
+            exc.details.update(validation_stage="manifest", capability=capability)
+            v6_method_context.annotate_parameters(exc, method, parameters)
+            raise
     # Preflight and formal binding share the exact actual consumed ports (argv_template order or provider.bind mapping).
     ordered_roles = manifest.ordered_input_roles(method)
     bound_roles: list[str] = []
@@ -758,7 +735,7 @@ def bind_inputs(conn, run_id, cap, method, refs, parameters, *, writable, module
     if provider and provider.bind:
         ctx = v6_method_context.MethodContext(conn, run_id, refs, writable=writable, visible_refs=visible_refs,
                                               method_reference=cap)
-        bound, params = v6_method_context.invoke(provider.bind, ctx, cap, list(ctx.inputs), params)
+        bound, params = v6_method_context.invoke(provider.bind, ctx, cap, list(ctx.inputs), params, _gx_stage="bind")
         bound = {role: bound[role] for role in _in_declared_order(declared, bound)}
         selected = ctx.selected_slots
         if condition_inputs is not None:

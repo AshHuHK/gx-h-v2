@@ -86,6 +86,13 @@ class MethodContext:
         allowed = [ref for ref in options if ref in self.matched_refs and ref in self._visible_refs]
         raise SchemaInvalid(message, details={"field": field, "options": allowed})
 
+    def parameter_error(self, name, *, options=None):
+        """Declare a bad method parameter without importing host exceptions or echoing its value."""
+        details = {"reason": "invalid_parameter", "parameter": name}
+        if options is not None:
+            details["options"] = list(options)
+        raise SchemaInvalid("Choose a supported method parameter and value.", details=details)
+
     def read_bytes(self, ref, *, expected_sha256=None):
         info = self.describe(ref)
         raw = self._assets.read_bytes(ref, expected_sha256=expected_sha256 or info["sha256"])
@@ -166,11 +173,40 @@ class MethodContext:
         return Evaluation(value, tuple(source_refs), folder, kind)
 
 
-def invoke(callback, *args, **kwargs):
+def invoke(callback, *args, _gx_stage=None, **kwargs):
+    """Preserve the callback boundary without assigning meaning to free text."""
     try:
         return callback(*args, **kwargs)
+    except SchemaInvalid as exc:
+        if _gx_stage:
+            exc.details["validation_stage"] = _gx_stage
+        raise
     except (ValueError, TypeError, OverflowError) as exc:
-        raise SchemaInvalid(str(exc)) from exc
+        details = {"validation_stage": _gx_stage, "unclassified_callback": True} if _gx_stage else {}
+        raise SchemaInvalid(str(exc), details=details) from exc
+
+
+def annotate_parameters(error, method, parameters):
+    """Use only explicit callback fields or an authoritative manifest rejection."""
+    details = error.details
+    reason = details.get("reason")
+    field = details.get("field")
+    if isinstance(field, str) and field.startswith("parameters."):
+        details.setdefault("parameter", field.removeprefix("parameters."))
+    if reason not in ("invalid_parameter", "parameter_invalid") and (reason or "parameter" not in details):
+        return
+    details["reason"] = "invalid_parameter"
+    names = capabilities.parameter_names(method)
+    if names or details.get("validation_stage") == "manifest":
+        details.setdefault("allowed_parameters", names)
+    allowed = details.get("allowed_parameters")
+    if "parameter_defaults" in method:
+        details.setdefault("parameter_defaults", dict(method["parameter_defaults"] or {}))
+    if "parameter" not in details and isinstance(allowed, list):
+        # Multiple differences cannot identify one offending field.
+        mismatch = set(parameters).symmetric_difference(allowed)
+        if len(mismatch) == 1:
+            details["parameter"] = mismatch.pop()
 
 
 def dependencies(conn, run, capability, executable, *, module_binding=None):
@@ -193,7 +229,7 @@ def dependencies(conn, run, capability, executable, *, module_binding=None):
             values[source_digest_key] = actual
         return values
 
-    return invoke(method.dependencies, capability, executable, probe=probe)
+    return invoke(method.dependencies, capability, executable, probe=probe, _gx_stage="dependencies")
 
 
 def call_tool(conn, name, arguments, *, run_id, task_id, lease_id, context_ref, thread_id, turn_id, call_id):
@@ -218,7 +254,7 @@ def call_tool(conn, name, arguments, *, run_id, task_id, lease_id, context_ref, 
     if problems:
         raise SchemaInvalid(f"Invalid arguments to {name}: " + ", ".join(problems))
     ctx = MethodContext(conn, run_id, visible, writable=True, tool_capability=tool.capability, authority=authority)
-    result = invoke(tool.handler, ctx, arguments)
+    result = invoke(tool.handler, ctx, arguments, _gx_stage="tool")
     if isinstance(result, Evaluation):
         if not result.sources or not set(result.sources) <= visible:
             raise ScopeDenied("A retrospective evaluation requires evidence visible in the frozen decision")

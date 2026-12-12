@@ -71,3 +71,20 @@ def bind_cohorts(conn, run_id, cap, bound, *, projections=None, contract=None):
                                  "artifact_ref": resolved[role], "sha256": assets.describe(resolved[role])["sha256"],
                                  "adapter": ADAPTER, "slice_sha256": provenance["subscribed_sha256"]}
     return resolved
+
+
+def confirmed_view(conn, run_id, cap, source, delivered, pin):
+    """Check the adapter's receipt against the two immutable publications, without reading bodies."""
+    if not pin or (source, delivered, ADAPTER) != (pin.get("source_ref"), pin.get("artifact_ref"), pin.get("adapter")):
+        return False
+    return bool(conn.execute("""SELECT 1 FROM artifacts a JOIN artifacts p ON a.run_id=p.run_id
+        WHERE a.run_id=? AND a.artifact_ref=? AND a.sha256=? AND a.published=1
+          AND a.namespace=? AND a.kind='consensus_input_view'
+          AND p.artifact_ref=? AND p.sha256=? AND p.published=1
+          AND json_extract(a.provenance_json,'$.consumer')=?
+          AND json_extract(a.provenance_json,'$.adapter')=?
+          AND json_extract(a.provenance_json,'$.parent_cohort_artifact_ref')=p.artifact_ref
+          AND json_extract(a.provenance_json,'$.parent_cohort_sha256')=p.sha256
+          AND json_extract(a.provenance_json,'$.subscribed_sha256')=?""",
+        (run_id, delivered, pin.get("sha256"), f"{run_id}/science/worker-inputs",
+         source, pin.get("source_sha256"), cap, ADAPTER, pin.get("slice_sha256"))).fetchone())

@@ -197,6 +197,11 @@ def prepare(conn, run_id, arguments):
                       "parameters": spec["parameters"], "question": (
                           f"Apply {spec['capability']} to the named inputs of this Goal."
                           if enriched else spec["question"])})
+        # Preserve the compact role order of a named call. Omitted optional slots
+        # cannot be recovered from a list of artifacts or numeric output selectors.
+        roles = spec.get("input_role_order")
+        if roles and len(roles) == len(selected):
+            steps[-1]["input_role_order"] = roles
         if gate := spec.get("evidence_gate"):
             steps[-1]["evidence_gate"] = recipe_stages.capture_gate(gate, proofs, node_slots, external)
         sources[slot] = {"node_id": nid, "job_id": node["job_id"], "completion_sha256": proof["manifest_hash"]}
@@ -347,7 +352,8 @@ def _calibration_match(conn, run_id, step, bindings, source):
     entries = []
     refs = [bindings[port["input"]] for port in step["inputs"]]
     try:
-        inputs, params = v6_jobs.bind_inputs(conn, run_id, cap, method, refs, step["parameters"], writable=False)
+        inputs, params = v6_jobs.bind_inputs(conn, run_id, cap, method, refs, step["parameters"], writable=False,
+                                             input_role_order=step.get("input_role_order"))
     except ScopeDenied:
         # A binder that must publish a derived input can materialize it in a fresh Job.
         return False
@@ -486,7 +492,16 @@ def instantiate(conn, run_id, arguments, *, visible_refs=None):
         from . import harness_policy, v6_macro_recipes
         if not harness_policy.active(conn, run_id):
             raise ScopeDenied("This archived Goal has no macro research policy")
-        return v6_macro_recipes.expand(conn, run_id, definition, row["digest"], arguments, answer, visible_refs=visible_refs)
+        answer = v6_macro_recipes.expand(conn, run_id, definition, row["digest"], arguments, answer, visible_refs=visible_refs)
+    # Stage and macro expansion still operate on positional edges. At the callback
+    # boundary, use the existing named shorthand only when the source saved roles.
+    named = {alias[step["slot"]]: step["input_role_order"] for step in steps if step.get("input_role_order")}
+    for op in answer["ops"]:
+        if roles := named.get(op["node"]):
+            if (not isinstance(roles, list) or len(roles) != len(op["inputs"])
+                    or not all(isinstance(role, str) for role in roles) or len(set(roles)) != len(roles)):
+                raise SchemaInvalid("Recipe input roles must identify each occurrence exactly once")
+            op["inputs"] = dict(zip(roles, op["inputs"], strict=True))
     return answer
 
 

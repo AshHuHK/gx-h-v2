@@ -361,6 +361,48 @@ def analyze_slot_misbinding(
     return mismatches
 
 
+def requested_deliveries(spec, requested, refs, ports, graph_inputs, edges):
+    """Follow each requested occurrence through the graph and trusted forward transformations.
+
+    A pre-position ledger can still name a unique source. Ambiguity is not evidence
+    for a particular output, even when a binder happens to return the same bytes.
+    """
+    inputs = spec["inputs"]
+    roles = spec.get("input_role_order") or ()
+    graph = {entry["input_index"]: entry for entry in graph_inputs or ()}
+    resolved, conflicts = {}, []
+    for role, original in requested.items():
+        positions = [i for i, source in enumerate(inputs) if source == original
+                     and (role not in roles or roles[i:i+1] == [role])]
+        index = positions[0] if len(positions) == 1 else None
+        edge = edges.get(role)
+        location = graph.get(index, {})
+        source = refs[index] if index is not None and index < len(refs) else None
+        upstream = location.get("upstream_node_id")
+        expected = source
+        problem = None
+        if index is None or source is None:
+            problem = "unknown_occurrence"
+        elif ((upstream or source) != original or location.get("source_artifact_ref") != source
+              or location.get("upstream_output_name") != ports.get(index)):
+            problem = "graph_source"
+        elif (not edge or edge.role != role or edge.input_index != index or edge.source_artifact_ref != source
+              or edge.upstream_node_id != upstream or edge.upstream_output_name != ports.get(index)):
+            problem = "bound_occurrence"
+        else:
+            for step in edge.projections or ():
+                if (step.get("source_ref") != expected or not step.get("artifact_ref")
+                        or step.get("purpose", edge.port_purpose) != edge.port_purpose):
+                    problem = "projection_discontinuity"
+                    break
+                expected = step["artifact_ref"]
+        resolved[role] = expected or original
+        if problem:
+            conflicts.append({"role": role, "input_index": index, "stage": problem, "source_ref": source,
+                              "requested_output": ports.get(index), "actual_edge": edge.record() if edge else None})
+    return resolved, conflicts
+
+
 def reconcile_and_record(
     conn: sqlite3.Connection,
     *,
@@ -370,12 +412,14 @@ def reconcile_and_record(
     capability: str,
     bound_slots: Mapping[str, str],
     resolved_requested: Mapping[str, str] | None = None,
+    edge_conflicts=(),
     persist: bool = True,
 ) -> tuple[dict[str, Any], list[dict[str, Any]]]:
     """Build and persist the three-way slot reconciliation ledger before Job submission."""
     from . import seat_routing
 
-    req_map = dict(resolved_requested) if resolved_requested is not None else requested_slots_for_node(conn, node_id)
+    original = requested_slots_for_node(conn, node_id)
+    req_map = dict(resolved_requested) if resolved_requested is not None else original
     adopted = seat_routing.adopted_branch_versions(conn, run_id, branch_id)
     gov_summary = _compact_governed(adopted)
 
@@ -395,12 +439,18 @@ def reconcile_and_record(
         requested_named=req_map,
         branch_governed=gov_summary,
     )
+    for conflict in edge_conflicts:
+        role = conflict["role"]
+        mismatches.insert(0, dict(conflict, kind="requested_role_slot_mismatch",
+            requested_artifact_ref=req_map[role], bound_artifact_ref=bound_slots.get(role),
+            requested_landed_in_slots=[k for k, ref in bound_slots.items() if ref == req_map[role]]))
     status = "MISMATCH" if mismatches else "MATCHED"
     ledger = {
         "node_id": node_id,
         "capability": capability,
         "branch_id": seat_routing.normalize_branch_id(branch_id),
-        "requested_named_inputs": req_map,
+        "requested_named_inputs": original if original is not None else req_map,
+        "expected_deliveries": req_map,
         "resolved_slot_bindings": dict(bound_slots or {}),
         "resolved_slot_details": resolved_detailed,
         "branch_governed_versions": gov_summary,
@@ -416,7 +466,7 @@ def reconcile_and_record(
                     governed_versions_json, reconciliation_status, mismatch_json, recorded_at
                 ) VALUES(?,?,?,?,?,?,?,?,?)
                 ON CONFLICT(node_id) DO UPDATE SET
-                    requested_named_json=COALESCE(excluded.requested_named_json, p0_node_slot_ledgers.requested_named_json),
+                    requested_named_json=COALESCE(p0_node_slot_ledgers.requested_named_json, excluded.requested_named_json),
                     resolved_slots_json=excluded.resolved_slots_json,
                     governed_versions_json=excluded.governed_versions_json,
                     reconciliation_status=excluded.reconciliation_status,

@@ -684,6 +684,7 @@ class InputEdge:
     upstream_output_name: str | None = None
     candidate_input_indices: list | None = None
     candidate_input_edges: list | None = None
+    projections: list | None = None
 
     def record(self):
         """The edge as a request records it: the fields it states."""
@@ -781,28 +782,56 @@ def bind_inputs(conn, run_id, cap, method, refs, parameters, *, writable, module
     origins = _selection_edges(bound, graph_inputs, condition_inputs or {}, selected)
     bound = {role: str(ref) for role, ref in bound.items()}
     edges = {role: _bound_edge(cap, declared, ref, origins[role]) for role, ref in bound.items()}
-    if bound_edges is not None:
-        bound_edges.update(edges)
+    # condition_inputs carries subscription / execution identity and may be
+    # overwritten by a later view. Preserve each actual transition separately.
+    for role, pin in (condition_inputs or {}).items():
+        if role in edges:
+            edges[role] = replace(edges[role], projections=[dict(pin)])
     member_hint = params.get("parent_member_id") if isinstance(params, dict) else None
     for role, ref in list(bound.items()):
         if isinstance(ref, str) and ref.startswith("gxa_"):
             gate = _check_bound_edge(conn, run_id, cap, edges[role], member_id=member_hint)
             if gate.get("mixed_cohort_requires_slicing") and writable:
-                bound[role] = consumption_gate.materialize_filtered_cohort_if_needed(
-                    conn, run_id, ref, gate, purpose=gate.get("purpose")
-                )
+                purpose = gate["purpose"]
+                delivered = consumption_gate.materialize_filtered_cohort_if_needed(
+                    conn, run_id, ref, gate, purpose=purpose)
+                # The approved view is resolved from the host decision, never
+                # selected by walking backwards from the delivered artifact.
+                approved = consumption_gate._published_slice(conn, run_id, ref, purpose, gate)
+                if purpose != edges[role].port_purpose or not approved or delivered != approved:
+                    raise SchemaInvalid("Filtered input differs from the authorized selection", details={
+                        "reason": "platform_slot_binding_mismatch", "role": role, "capability": cap,
+                        "input_index": edges[role].input_index, "source_ref": ref, "purpose": purpose,
+                        "requested_artifact_ref": approved, "bound_artifact_ref": delivered})
+                step = dict(source_ref=ref, artifact_ref=approved, purpose=purpose,
+                            **consumption_gate.slice_identity(gate))
+                edges[role] = replace(edges[role], projections=[*(edges[role].projections or ()), step])
+                bound[role] = delivered
     domains = input_domain.declarations(declared["method_card"].get("applicable_domain"), declared.get("applicable_domain"))
     if domains:
         input_domain.require(domains, bound, input_domain.InputFacts(storage.artifact_service(conn), run_id), resolved=True)
     if writable:
-        from .consensus_inputs import bind_cohorts
+        from .consensus_inputs import bind_cohorts, confirmed_view
         contract = goal_plugins.science_contract(provider, cap)
         if not contract and not getattr(provider, "science_contract", None):
             from adapters.scientific.enzyme_claims import bound_epistasis_contract
             facts = input_domain.InputFacts(storage.artifact_service(conn), run_id)
             contract = bound_epistasis_contract(declared["outputs"], bound,
                 lambda role: facts.fields(bound[role], facts.describe(bound[role])))
-        bound = bind_cohorts(conn, run_id, cap, bound, projections=condition_inputs, contract=contract)
+        view_pins = {}
+        delivered = bind_cohorts(conn, run_id, cap, bound, projections=view_pins, contract=contract)
+        for role in bound.keys() | delivered.keys() | view_pins.keys():
+            source, target = bound.get(role), delivered.get(role)
+            if (role in view_pins or source != target) and not confirmed_view(
+                    conn, run_id, cap, source, target, view_pins.get(role)):
+                raise SchemaInvalid("Consumer input view lacks a matching publication", details={
+                    "reason": "platform_slot_binding_mismatch", "capability": cap, "role": role,
+                    "stage": "consumer_view", "source_ref": source, "bound_artifact_ref": target})
+        bound = delivered
+        if condition_inputs is not None:
+            condition_inputs.update(view_pins)
+        for role, pin in view_pins.items():
+            edges[role] = replace(edges[role], projections=[*(edges[role].projections or ()), dict(pin)])
         if science_contract is not None:
             science_contract.update(contract)
             criteria_ref = bound.get(contract.get("criteria_role", "evaluation_criteria"))
@@ -834,6 +863,8 @@ def bind_inputs(conn, run_id, cap, method, refs, parameters, *, writable, module
                             science_contract["required_claims"] = frozen_requirements(contract, criteria, target)
             from .v62_outputs import freeze_claim_bindings
             freeze_claim_bindings(conn, science_contract, bound, declared.get("outputs", ()), chemistry=chemistry, criteria=criteria)
+    if bound_edges is not None:
+        bound_edges.update(edges)
     return bound, params
 
 
@@ -968,17 +999,9 @@ def _compile(conn, node, refs, *, graph_inputs=None):
                                  science_contract=science_contract, graph_inputs=graph_inputs, bound_edges=bound_edges,
                                  input_role_order=spec.get("input_role_order"))
 
-    # Three-way slot reconciliation check BEFORE job submission:
-    # verify every caller-requested named role R actually landed in bound slot R.
     raw_req = fault_triage.requested_slots_for_node(conn, node["node_id"])
-    resolved_req = None
-    if raw_req:
-        spec_in = list(spec.get("inputs") or ())
-        ref_by_orig = {orig: resolved for orig, resolved in zip(spec_in, refs)}
-        resolved_req = {role: ref_by_orig.get(ref, ref) for role, ref in raw_req.items()}
-        for role, view in condition_inputs.items():
-            if resolved_req.get(role) == view["source_ref"]:
-                resolved_req[role] = view["artifact_ref"]
+    resolved_req, conflicts = fault_triage.requested_deliveries(
+        spec, raw_req, refs, _ports(spec), graph_inputs, bound_edges) if raw_req else (None, [])
     ledger, mismatches = fault_triage.reconcile_and_record(
         conn,
         run_id=node["run_id"],
@@ -987,6 +1010,7 @@ def _compile(conn, node, refs, *, graph_inputs=None):
         capability=cap,
         bound_slots=inputs,
         resolved_requested=resolved_req,
+        edge_conflicts=conflicts,
         persist=True,
     )
     if mismatches and any(m.get("kind") == "requested_role_slot_mismatch" for m in mismatches):

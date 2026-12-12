@@ -465,7 +465,8 @@ def prepare(conn, *, run_id, task_id, lease_id, thread_id, turn_id, call_id, dec
     scope_info = None
     has_xform = False
     early_visible = _input_refs(conn, task)
-    named_inputs_map: dict[int, dict[str, str]] = {}
+    source_indices: dict[str, int] = {}
+    named_inputs_map: dict[str, dict[str, str]] = {}
     node_role_orders = {}
     routing_receipts_map: dict[str, dict] = {}
     diagnostic_help_request = None
@@ -500,6 +501,7 @@ def prepare(conn, *, run_id, task_id, lease_id, thread_id, turn_id, call_id, dec
                     scope_info=scope_info,
                     working_plan_policy=wp_policy,
                     named_inputs_out=named_inputs_map, node_role_orders=node_role_orders,
+                    source_indices_out=source_indices,
                 )
             except SchemaInvalid as exc:
                 if scope_info is not None and prerequisites.is_prerequisite_error(exc):
@@ -774,29 +776,6 @@ def prepare(conn, *, run_id, task_id, lease_id, thread_id, turn_id, call_id, dec
         from . import pi_quantities
         quantity_progress = pi_quantities.prepare(conn, task, metrics)
     requested_named_slots = []
-    if named_inputs_map:
-        # Match by capability + resolved inputs list so implicit open_branch insertion in normalize()
-        # never shifts source_index off by one.
-        unmatched_entries = list(named_inputs_map.items())
-        for item in ops:
-            spec = item["spec"]
-            if spec["op"] != "add_node":
-                continue
-            spec_cap = spec["capability"]
-            spec_cap_base = spec_cap.rpartition("@")[0]
-            spec_inputs = list(spec.get("inputs") or ())
-            matched_pos = None
-            for pos, (src_idx, orig_map) in enumerate(unmatched_entries):
-                resolved_vals = [aliases.get(v, v) for v in orig_map.values()]
-                if all(rv in spec_inputs for rv in resolved_vals):
-                    # Prefer exact source_index match when available, otherwise first inputs-subset match
-                    matched_pos = pos
-                    if src_idx == item["source_index"]:
-                        break
-            if matched_pos is not None:
-                _, orig_map = unmatched_entries.pop(matched_pos)
-                resolved_map = {role: aliases.get(ref, ref) for role, ref in orig_map.items()}
-                requested_named_slots.append((spec["node"], spec_cap, resolved_map))
     resolved_routing_receipts = []
     if any(item["spec"]["op"] == "add_node" for item in ops):
         reverse_aliases = {target: local for local, target in (aliases or {}).items()}
@@ -806,6 +785,11 @@ def prepare(conn, *, run_id, task_id, lease_id, thread_id, turn_id, call_id, dec
                 continue
             node_id = spec["node"]
             raw_key = reverse_aliases.get(node_id, node_id)
+            # One local graph alias identifies a call across every shorthand expansion,
+            # including insertion of an implicit branch before the caller's operations.
+            if raw_key in named_inputs_map:
+                requested = {role: aliases.get(ref, ref) for role, ref in named_inputs_map[raw_key].items()}
+                requested_named_slots.append((node_id, spec["capability"], requested))
             rec = routing_receipts_map.get(raw_key) or routing_receipts_map.get(node_id)
             if rec is None:
                 rec = {

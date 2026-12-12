@@ -1639,21 +1639,40 @@ def _require_current_slice(conn, run_id, ref, cursor=None, *, prepare=False):
     return ref
 
 
+# A projection policy is part of a materialized view's identity, even if the
+# eligibility rows are unchanged. Older artifacts stay readable by their refs.
+SLICE_PROJECTOR = "selected-members/2"
+SLICE_CONTRACT = {"schema": "gx.filtered_cohort_view/1", "selection": "whole_rows_in_gate_order",
+                  "denominators": ["evaluated", "passed", "filtered_out_ineligible", "source_total_candidates"]}
+
+
+def slice_identity(decision):
+    return {"projector_version": SLICE_PROJECTOR,
+            "representation_contract_digest": ids.sha256_of_obj(SLICE_CONTRACT),
+            "selection_digest": ids.sha256_of_obj(decision.get("selected_members", [])),
+            "eligibility_snapshot_digest": decision["eligibility_snapshot_digest"]}
+
+
 def _slice_locations(assets, run_id, ref, purpose, decision):
     namespace = f"{run_id}/filtered_views"
-    key = ids.sha256_of_obj(["selected-members/1", ref, purpose, decision.get("eligibility_snapshot_digest")])
+    key = ids.sha256_of_obj([ref, purpose, slice_identity(decision)])
     return namespace, assets.staging_root() / namespace / ("prepared-" + key)
 
 
 def _published_slice(conn, run_id, artifact_ref, purpose, decision):
+    scope = slice_identity(decision)
     row = conn.execute("""SELECT a.artifact_ref FROM artifacts a JOIN artifacts parent
         ON parent.artifact_ref=json_extract(a.provenance_json,'$.parent_cohort_artifact_ref')
         AND parent.run_id=a.run_id AND parent.sha256=json_extract(a.provenance_json,'$.parent_cohort_sha256')
         WHERE a.run_id=? AND a.put_by='gx_consumption_gate'
         AND a.published=1 AND a.namespace=? AND parent.artifact_ref=?
         AND json_extract(a.provenance_json,'$.eligibility_snapshot_digest')=?
-        AND json_extract(a.provenance_json,'$.downstream_purpose')=?""",
-        (run_id, f"{run_id}/filtered_views", artifact_ref, decision.get("eligibility_snapshot_digest"), purpose)).fetchone()
+        AND json_extract(a.provenance_json,'$.downstream_purpose')=?
+        AND json_extract(a.provenance_json,'$.projector_version')=?
+        AND json_extract(a.provenance_json,'$.representation_contract_digest')=?
+        AND json_extract(a.provenance_json,'$.selection_digest')=?""",
+        (run_id, f"{run_id}/filtered_views", artifact_ref, scope["eligibility_snapshot_digest"], purpose,
+         scope["projector_version"], scope["representation_contract_digest"], scope["selection_digest"])).fetchone()
     return row[0] if row else None
 
 
@@ -1711,7 +1730,7 @@ def _prepare_slice(conn, assets, run_id, artifact_ref, gate_result, eff_purpose,
         "parent_cohort_artifact_ref": artifact_ref,
         "parent_cohort_sha256": parent_sha,
         "downstream_purpose": eff_purpose,
-        "eligibility_snapshot_digest": gate_result["eligibility_snapshot_digest"],
+        **slice_identity(gate_result),
         "filter_mask": {
             "eligible_member_ids": sorted({m["member_id"] for m in selected}),
             "excluded_member_ids": sorted(removed_ids),
@@ -1805,6 +1824,9 @@ def materialize_filtered_cohort_if_needed(conn, run_id, artifact_ref, gate_resul
         if existing:
             return _require_current_slice(conn, run_id, existing)
         plan = json.loads((folder / "plan.json").read_text(encoding="utf-8"))
+        if plan["selected_members"] != gate_result["selected_members"]:
+            raise ConsumptionEligibilityBlocked("Prepared slice differs from the approved selection",
+                details={"artifact_ref": artifact_ref, "reason": "slice_selection_changed"})
         digest = plan["sha256"]
         rel_path = f"cohort-slice-{digest}.json"
         scratch = assets.staging_dir(namespace)
@@ -1817,7 +1839,7 @@ def materialize_filtered_cohort_if_needed(conn, run_id, artifact_ref, gate_resul
                 sha256=digest, bytes=plan["bytes"], media_type="application/json", run_id=run_id,
                 actor="gx_consumption_gate", origin="BACKEND",
                 provenance={"parent_cohort_artifact_ref": artifact_ref, "parent_cohort_sha256": plan["parent_sha"],
-                            "downstream_purpose": purpose, "eligibility_snapshot_digest": gate_result["eligibility_snapshot_digest"]},
+                            "downstream_purpose": purpose, **slice_identity(gate_result)},
                 evidence_origin={"kind": "DERIVED_SAME_SOURCE", "parents": [artifact_ref],
                                  "selected_members": plan["selected_members"],
                                  **_slice_origin(plan["member_source_groups"])})

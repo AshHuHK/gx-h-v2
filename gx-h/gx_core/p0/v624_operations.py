@@ -21,6 +21,11 @@ def _alias(names, label):
     return alias
 
 
+def _subject_names(ops):
+    return {op[k] for op in ops if isinstance(op, dict) for k in ("branch", "node", "intent")
+            if isinstance(op.get(k), str)}
+
+
 _WATCH_EVENT_ALIASES = {
     "job_completed": "job_settled",
     "node_settled": "job_settled",
@@ -254,7 +259,7 @@ def _normalize_named_inputs(conn, run_id, op, index, *, scope_info=None, working
         if not working_plan_policy or not ordered_roles or len(raw) != len(ordered_roles):
             return None
         alpha_roles = manifest.input_roles(method)
-        if alpha_roles == ordered_roles:
+        if alpha_roles == ordered_roles or op.get("input_ports"):
             return None
         inferred = [fault_triage.infer_role_from_artifact(conn, run_id, ref) for ref in raw]
         # Only reorder if EVERY ref unambiguously matches alpha_roles[i] AND at least one mismatches ordered_roles[i]
@@ -262,24 +267,35 @@ def _normalize_named_inputs(conn, run_id, op, index, *, scope_info=None, working
             all(inf is not None and inf == alpha_roles[i] for i, inf in enumerate(inferred))
             and any(inferred[i] != ordered_roles[i] for i in range(len(raw)))
         ):
+            # Legacy adapter shorthand only. A fixed method's positional list
+            # is authoritative even if artifact provenance suggests other roles.
+            provider = goal_plugins.method(conn, run_id, cap)
+            if not (provider and provider.bind):
+                return None
             by_alpha = {alpha_roles[i]: raw[i] for i in range(len(raw))}
+            if node_role_orders is not None and isinstance(op.get("node"), str):
+                node_role_orders[op["node"]] = ordered_roles
             reordered = [by_alpha[r] for r in ordered_roles]
             return reordered, [], {r: by_alpha[r] for r in ordered_roles}
         return None
 
-    pairs: list[tuple[str, str, str | None]] = []
+    pairs = []
     if isinstance(raw, dict):
         if not all(isinstance(k, str) and k.strip() and isinstance(v, str) and v.strip() for k, v in raw.items()):
             return None
-        pairs = [(k.strip(), v.strip(), None) for k, v in raw.items()]
+        pairs = [(k.strip(), v.strip(), None, None) for k, v in raw.items()]
     elif isinstance(raw, list) and raw and all(isinstance(item, dict) for item in raw):
-        for item in raw:
+        for source_index, item in enumerate(raw):
             role = item.get("role") or item.get("name") or item.get("port")
             ref = item.get("artifact_ref") or item.get("ref") or item.get("node") or item.get("id")
             out_port = item.get("output")
             if not (isinstance(role, str) and role.strip() and isinstance(ref, str) and ref.strip()):
                 return None
-            pairs.append((role.strip(), ref.strip(), out_port.strip() if isinstance(out_port, str) and out_port.strip() else None))
+            field = f"ops[{index}].inputs[{source_index}].output"
+            if "output" in item and not (isinstance(out_port, str) and out_port.strip()):
+                raise SchemaInvalid("An output selector must be a nonempty string",
+                                    details={"reason": "invalid_output_selector", "field": field})
+            pairs.append((role.strip(), ref.strip(), out_port.strip() if out_port else None, field))
     else:
         return None
 
@@ -293,26 +309,26 @@ def _normalize_named_inputs(conn, run_id, op, index, *, scope_info=None, working
                 "reason": "unexpected_inputs",
                 "capability": cap,
                 "declared_input_roles": [],
-                "supplied_roles": [r for r, _, _ in pairs],
+                "supplied_roles": [pair[0] for pair in pairs],
             },
         )
-    by_role: dict[str, tuple[str, str | None]] = {}
-    unmatched_pairs: list[tuple[str, str, str | None]] = []
-    for role, ref, out_port in pairs:
+    by_role = {}
+    unmatched_pairs = []
+    for role, ref, out_port, field in pairs:
         if role in ordered_roles:
             if role in by_role:
                 raise SchemaInvalid(
                     f"Duplicate input role {role!r} for {cap}",
                     details={"field": f"ops[{index}].inputs", "capability": cap, "declared_input_roles": ordered_roles},
                 )
-            by_role[role] = (ref, out_port)
+            by_role[role] = (ref, out_port, field)
         else:
-            unmatched_pairs.append((role, ref, out_port))
+            unmatched_pairs.append((role, ref, out_port, field))
 
     if unmatched_pairs:
         remaining_roles = [r for r in ordered_roles if r not in by_role]
         still_unmatched = []
-        for role, ref, out_port in unmatched_pairs:
+        for role, ref, out_port, field in unmatched_pairs:
             norm = role.lower().replace("-", "_")
             candidates = [
                 d for d in remaining_roles
@@ -322,7 +338,7 @@ def _normalize_named_inputs(conn, run_id, op, index, *, scope_info=None, working
             ]
             if len(candidates) == 1:
                 chosen = candidates[0]
-                by_role[chosen] = (ref, out_port)
+                by_role[chosen] = (ref, out_port, field)
                 remaining_roles.remove(chosen)
             else:
                 still_unmatched.append(role)
@@ -338,66 +354,24 @@ def _normalize_named_inputs(conn, run_id, op, index, *, scope_info=None, working
                 },
             )
 
-    if not by_role:
-        raise SchemaInvalid(
-            f"Missing required input role(s) {ordered_roles} for {cap}",
-            details={
-                "field": f"ops[{index}].inputs",
-                "reason": "missing_input_role",
-                "capability": cap,
-                "declared_input_roles": ordered_roles,
-                "missing_roles": list(ordered_roles),
-            },
-        )
-
-    supplied_indices = [i for i, r in enumerate(ordered_roles) if r in by_role]
-    # Determine explicitly required vs optional roles cleanly without rejecting trailing optional roles
-    # accepted by provider.bind() (e.g. parent_cohort, target_msa_data, af3-msa-template-search@2 target_spec).
-    signed_optional = manifest.optional_input_roles(method)
-    optional_roles = set(signed_optional)
-    try:
-        from . import catalog_index
-        tax_entry = catalog_index.taxonomy_for_capability(cap)
-        if isinstance(tax_entry, dict):
-            optional_roles.update(r for r in (tax_entry.get("optional_input_roles") or ()) if isinstance(r, str))
-    except Exception:
-        pass
-    for opt_src in (method.get("optional_input_roles"), (method.get("method_card") or {}).get("optional_input_roles")):
-        if isinstance(opt_src, (list, tuple)):
-            optional_roles.update(r for r in opt_src if isinstance(r, str))
-    for role in ordered_roles:
-        if role in ("evaluation_criteria", "parent_cohort", "msa_features", "target_msa", "target_msa_data"):
-            optional_roles.add(role)
-    explicit_required = {ordered_roles[0]}
-    try:
+    # Only the pinned argv declaration can make a fixed slot optional. An older
+    # custom binder may fill absent dynamic materials itself, subject to validation.
+    optional = manifest.optional_input_roles(method)
+    required = set(ordered_roles) - optional
+    padding = {}
+    if by_role and required.difference(by_role) and not optional and conn is not None:
         provider = goal_plugins.method(conn, run_id, cap)
-        if provider is not None and provider.describe:
-            desc = provider.describe(cap) or {}
-            for rr in desc.get("required_governed_roles") or ():
-                if isinstance(rr, str) and rr in ordered_roles:
-                    explicit_required.add(rr)
-    except Exception:
-        pass
-    explicit_required -= optional_roles
-    if signed_optional:
-        explicit_required.update(set(ordered_roles) - signed_optional)
-
-    if 0 not in supplied_indices:
-        # Primary slot 0 (e.g. structure/input) cannot be silently fabricated
-        missing_roles = [r for r in ordered_roles if r in explicit_required and r not in by_role] or [ordered_roles[0]]
-        raise SchemaInvalid(
-            f"Missing required input role {missing_roles[0]!r} for {cap}; expected roles {ordered_roles}",
-            details={
-                "field": f"ops[{index}].inputs",
-                "reason": "missing_input_role",
-                "role": missing_roles[0],
-                "capability": cap,
-                "declared_input_roles": ordered_roles,
-                "missing_roles": missing_roles,
-            },
-        )
-
-    missing_required = [r for r in ordered_roles if r in explicit_required and r not in by_role]
+        if provider and provider.bind:
+            desc = (provider.describe(cap) or {}) if provider.describe else {}
+            required = set(desc.get("required_governed_roles") or ())
+            # Only a versioned compatibility adapter may identify a placeholder.
+            # Never fill anonymous holes with the first input of an arbitrary method.
+            contract = goal_plugins.science_contract(provider, cap) or {}
+            gap, source = contract.get("criteria_role"), contract.get("target_role")
+            if gap in ordered_roles and gap not in by_role and source in by_role:
+                if any(r in by_role for r in ordered_roles[ordered_roles.index(gap) + 1:]):
+                    padding[gap] = by_role[source][0]
+    missing_required = [r for r in ordered_roles if r in required and r not in by_role and r not in padding]
     if missing_required:
         raise SchemaInvalid(
             f"Missing required input role(s) {missing_required} for {cap}; expected roles {ordered_roles}",
@@ -411,27 +385,34 @@ def _normalize_named_inputs(conn, run_id, op, index, *, scope_info=None, working
             },
         )
 
-    max_idx = max(supplied_indices)
-    # Fallback ref ONLY for omitted middle optional roles (matching plugin bind() convention,
-    # e.g. omitted evaluation_criteria falling back to target_spec when parent_cohort/target_msa is supplied).
-    middle_fallback = (by_role["target_spec"][0] if "target_spec" in by_role else by_role[ordered_roles[0]][0])
+    roles = [r for r in ordered_roles if r in by_role or r in padding]
+    ordered_refs = [by_role[r][0] if r in by_role else padding[r] for r in roles]
+    requested_named = {r: by_role[r][0] for r in roles if r in by_role}
+    if node_role_orders is not None and isinstance(op.get("node"), str):
+        node_role_orders[op["node"]] = roles
+    ports = _merge_output_selectors(op, index, roles, by_role)
+    return ordered_refs, ports, requested_named
 
-    ordered_refs: list[str] = []
-    extra_ports: list[dict[str, Any]] = []
-    requested_named: dict[str, str] = {}
-    for pos in range(max_idx + 1):
-        role = ordered_roles[pos]
-        if role in by_role:
-            ref, out_port = by_role[role]
-            ordered_refs.append(ref)
-            requested_named[role] = ref
-            if out_port is not None:
-                extra_ports.append({"index": len(ordered_refs) - 1, "output": out_port})
-        elif role not in signed_optional:
-            ordered_refs.append(middle_fallback)
-    if signed_optional and node_role_orders is not None and list(requested_named) != ordered_roles[:len(ordered_refs)]:
-        node_role_orders[op["node"]] = list(requested_named)
-    return ordered_refs, extra_ports, requested_named
+
+def _merge_output_selectors(op, index, roles, by_role):
+    """Numeric selectors address the compact, declared-order inputs. Keep both error paths."""
+    selected = {i: by_role[r][1:] for i, r in enumerate(roles) if r in by_role and by_role[r][1]}
+    explicit = op.get("input_ports", [])
+    if not selected or not isinstance(explicit, list):
+        return []  # Preserve the original wire shape, including invalid values, for validation.
+    merged = []
+    for pos, port in enumerate(explicit):
+        if isinstance(port, dict) and type(port.get("index")) is int and port["index"] in selected:
+            expected, field = selected.pop(port["index"])
+            if port.get("output") != expected:
+                raise SchemaInvalid("Conflicting output selectors for one input", details={
+                    "reason": "conflicting_input_output", "input_index": port["index"],
+                    "field": f"ops[{index}].input_ports[{pos}].output", "other_field": field,
+                    "requested_output": port.get("output"), "inline_output": expected,
+                })
+        merged.append(port)
+    merged.extend({"index": i, "output": name} for i, (name, _) in selected.items())
+    return merged
 
 
 def prepare_shorthand(
@@ -443,6 +424,7 @@ def prepare_shorthand(
     working_plan_policy=False,
     named_inputs_out=None,
     node_role_orders=None,
+    source_indices_out=None,
 ):
     """Resolve unambiguous mechanical shorthands before wire shape validation.
 
@@ -473,10 +455,21 @@ def prepare_shorthand(
     ):
         _mut()["mode"] = "amend"
 
-    # 2) Normalize named inputs {role: artifact_ref} / [{role, artifact_ref}] -> argv_template positional list
+    # 2) Reserve explicit names before assigning aliases. The graph compiler consumes these
+    # same aliases even when normalize() later inserts a branch ahead of the jobs.
     if isinstance(ops, list):
+        names = _subject_names(ops)
         for index, op in enumerate(ops):
-            if isinstance(op, dict) and op.get("op") == "add_node" and "inputs" in op:
+            if not isinstance(op, dict) or op.get("op") != "add_node":
+                continue
+            if "node" not in op:
+                op = dict(op, node=_alias(names, "measurement"))
+                _mut()["ops"][index] = deepcopy(op)
+            if not isinstance(op["node"], str):
+                continue  # Wire validation reports the invalid name.
+            if source_indices_out is not None:
+                source_indices_out[op["node"]] = index
+            if "inputs" in op:
                 converted = _normalize_named_inputs(
                     conn,
                     run_id,
@@ -489,10 +482,10 @@ def prepare_shorthand(
                     ordered_refs, extra_ports, requested_named = converted
                     target = _mut()["ops"][index]
                     target["inputs"] = ordered_refs
-                    if extra_ports and "input_ports" not in target:
+                    if extra_ports:
                         target["input_ports"] = extra_ports
                     if named_inputs_out is not None and requested_named:
-                        named_inputs_out[index] = dict(requested_named)
+                        named_inputs_out[op["node"]] = dict(requested_named)
 
     # 3) Under working_plan policy, normalize bare new open_branch labels -> local:<slug>
     #    and fill omitted boilerplate prose on open_branch from rationale / attached node
@@ -837,7 +830,7 @@ def _probe_fields(conn, run_id, snapshot, ops, allowed, local, *, scope_info=Non
                         choices.append({"field": prefix + ".inputs", "roles": roles,
                                         "options": [item["artifact_ref"] for item in visible]})
                     continue
-            roles = manifest.input_roles(method)
+            roles = manifest.ordered_input_roles(method)
             if roles or "{inputs.json}" in method["entry"]["argv_template"]:
                 visible = snapshot.get("materials", [])
                 binding = local.get(op["capability"])
@@ -882,7 +875,7 @@ def normalize(conn, task, goal, body, *, module=None, scope_info=None, routing_r
     decision.setdefault("evidence_refs", [])
     opens = [op for op in ops if op.get("op") == "open_branch"]
     jobs = [op for op in ops if op.get("op") == "add_node"]
-    names = {op[k] for op in ops for k in ("branch", "node") if isinstance(op.get(k), str)}
+    names = _subject_names(ops)
     modern = bool(jobs) and harness_policy.active(conn, goal["run_id"])
     referenced = {j["branch"] for j in jobs if isinstance(j.get("branch"), str) and j["branch"].startswith("local:")}
     referenced -= {op.get("branch") for op in opens}

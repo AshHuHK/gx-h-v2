@@ -723,10 +723,15 @@ def reading_assessment(recorded, pointer, clause, metric, reading, rule):
     than the published one) the same assessment is made now, and nothing is written back.
     """
     sides = _both_sides(clause, metric, reading, rule)
-    row = next((r for r in recorded.get(pointer, ()) if all(r.get(k) == v for k, v in sides.items())), None)
-    return dict(metric_id=metric, value=reading.value, unit=reading.scale.written, operator=rule.get("operator"),
-                threshold=rule.get("threshold"), threshold_unit=rule.get("unit"),
-                status=row["status"] if row else _assess(reading, rule))
+    # A sealed assessment has no ordering or supersession rule among rows
+    # for exactly the same reading and clause. Preserve all rows for review.
+    statuses = {r.get("status") for r in recorded.get(pointer, ())
+                if all(r.get(k) == v for k, v in sides.items())}
+    result = dict(metric_id=metric, value=reading.value, unit=reading.scale.written, operator=rule.get("operator"),
+                  threshold=rule.get("threshold"), threshold_unit=rule.get("unit"))
+    if len(statuses) > 1:
+        return dict(result, status="UNASSESSED", reason_code="recorded_status_conflict")
+    return dict(result, status=(statuses.pop() or "UNASSESSED") if statuses else _assess(reading, rule))
 
 
 def consensus_assessment(recorded, index, value, threshold):

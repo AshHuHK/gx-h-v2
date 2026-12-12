@@ -2523,13 +2523,15 @@ class Roots:
         p = self._from_pool(pool_id, received.message.get("params") or {}) if pool_id else received.message.get("params") or {}
         status = "ERROR"
         suppress = False
+        observation = {"path": "unrouted", "pool_id": pool_id}
         try:
             if received.message["method"] != "item/tool/call":
                 # An unexpected approval, credential or user input request never grants authority.
                 raise ScopeDenied("P0 handles only official dynamic tool calls")
             try:
-                out = self._call(p, pool_id=pool_id)
+                out = self._call(p, pool_id=pool_id, observation=observation)
             except SchemaInvalid as exc:
+                observation["details"] = exc.details
                 if p.get("tool") == "gx_submit_product" and not self.terminal_products:
                     status = "SCHEMA_INVALID"
                 if not self.terminal_products:
@@ -2546,6 +2548,7 @@ class Roots:
             if (p.get("tool") in ("gx_submit_product", v62_native.REPORT) and isinstance(out, dict)
                     and out.get("category") in ("product_structure", "module_report_structure")):
                 status = "SCHEMA_INVALID_LIMIT" if out["terminal"] else "SCHEMA_INVALID"
+                observation["details"] = out
                 suppress = out["terminal"] or self.terminal_products.is_terminal(p["threadId"], p["turnId"])
                 if suppress:
                     return NO_TOOL_RESPONSE
@@ -2578,6 +2581,8 @@ class Roots:
                     items.append({"type":"inputText", "text":ids.canonical_json({"source_diagnostic":advisory})})
             return {"success":True, "contentItems":items}
         except (GxError, KeyError, ValueError, TypeError) as exc:
+            if isinstance(exc, GxError):
+                observation.update(code=exc.code, details=exc.details)
             if (self.terminal_products and received.message["method"] == "item/tool/call"
                     and isinstance(p.get("threadId"), str) and isinstance(p.get("turnId"), str)
                     and self.terminal_products.is_terminal(p["threadId"], p["turnId"])):
@@ -2586,6 +2591,9 @@ class Roots:
                 suppress = True
                 return NO_TOOL_RESPONSE
             out = {"error": str(exc)}
+            if isinstance(exc, SchemaInvalid) and exc.details.get("unclassified_callback"):
+                # Keep unstructured provider text on the restricted receipt, including on replay.
+                out["error"] = f"{exc.code}: The method callback failed during {exc.details['validation_stage']}."
             if (isinstance(exc, SchemaInvalid) and p.get("tool") == v62_native.OPEN
                     and exc.details.get("reason") == "module_call_budget_missing"):
                 status = exc.code
@@ -2643,7 +2651,11 @@ class Roots:
             try:
                 if suppress and p.get("namespace") == terminal_products.NAMESPACE and p.get("tool") in terminal_products.FINAL_TOOLS:
                     self.terminal_products.await_live_response(p, accepted=status == "ACCEPTED")
-                self.delivery.attribution.outcome(p, status)
+                try:
+                    self.delivery.attribution.outcome(p, status, observation=observation)
+                except Exception:
+                    # An observer can never replace a refusal or alter a committed response.
+                    logging.getLogger(__name__).warning("GX callback diagnostics unavailable")
                 metrics.record("p0_callback", started=started, run_id=self.run_id,
                                thread_id=p.get("threadId"), turn_id=p.get("turnId"), tool=p.get("tool"))
             except Exception:
@@ -2704,10 +2716,12 @@ class Roots:
             raise ScopeDenied("the parent root does not expose this tool")
         return meter, parent
 
-    def _handle_native_child_call(self, p, *, pool_id=None):
+    def _handle_native_child_call(self, p, *, pool_id=None, observation=None):
         """Route verified same-pool direct native subagent calls with strict read-only/sandbox boundaries."""
         tid, turn, call_id, tool, args = (p[k] for k in ("threadId", "turnId", "callId", "tool", "arguments"))
         meter, parent = self._verify_native_child_parent(tid, turn, tool, pool_id=pool_id)
+        if observation is not None:
+            observation["binding"] = parent
 
         if tool == "gx_query_catalog":
             if {"pi_method_scope", "working_plan", "pi_quantities"}.intersection(args):
@@ -2836,13 +2850,13 @@ class Roots:
                 return answer
             raise ScopeDenied("only the assigned GX root may call this tool")
 
-    def _call(self, p, *, pool_id=None):
+    def _call(self, p, *, pool_id=None, observation=None):
         if p.get("tool") not in ("gx_read_artifact", "gx_read_source"):
-            return self._perform_call(p, pool_id=pool_id)
+            return self._perform_call(p, pool_id=pool_id, observation=observation)
         from . import evidence_delivery
         # Some tools prepare their scientific work outside the SQLite writer.
         # The fact is durable before the server callback is allowed to return any bytes.
-        answer = self._perform_call(p, pool_id=pool_id)
+        answer = self._perform_call(p, pool_id=pool_id, observation=observation)
         with store.transaction(self.conn, transaction_owner="NativeRoot", operation="produce_read", run_id=self.run_id):
             thread = p["threadId"]
             binding = self._binding(thread) or self._binding(self._child_meter(thread)["parent_id"])
@@ -2850,22 +2864,29 @@ class Roots:
             evidence_delivery.read_produced(self.conn, binding, p, answer, pid)
             return answer
 
-    def _perform_call(self, p, *, pool_id=None):
+    def _perform_call(self, p, *, pool_id=None, observation=None):
         tid,turn,call_id,tool,args = (p[k] for k in ("threadId","turnId","callId","tool","arguments"))
         terminal_tool = tool == "gx_submit_product" or tool in self.mode.decision_tools
         namespace = terminal_products.NAMESPACE if self.terminal_products and terminal_tool else None
         if ((p.get("namespace") or None) != namespace or not all(isinstance(v,str) and v for v in (tid,turn,call_id,tool))
                 or not isinstance(args,dict)):
             raise ScopeDenied("GX tools require an official dynamic tool request")
-        if pool_id is not None:
-            bound = self._binding(tid)
-            if bound and self._pool_for_row(bound) != pool_id:
-                raise ScopeDenied("native callback arrived on a different pool than the bound root")
-        if not self._binding(tid):
-            return self._handle_native_child_call(p, pool_id=pool_id)
+        bound = self._binding(tid)
+        if not bound:
+            if observation is not None:
+                observation["path"] = "native_child"
+            return self._handle_native_child_call(p, pool_id=pool_id, observation=observation)
+        if observation is not None:
+            observation.update(path="roots", binding=bound)
+        if pool_id is not None and self._pool_for_row(bound) != pool_id:
+            raise ScopeDenied("native callback arrived on a different pool than the bound root")
         envelope = {"thread_id":tid,"turn_id":turn,"call_id":call_id}
         digest = ids.sha256_of_obj([tool,args])
+        if observation is not None:
+            observation["request_sha"] = digest
         if callback := self.mode.callback(self.conn, self.run_id, tool):
+            if observation is not None and callback is v6_native.call:
+                observation["path"] = "v6_native"
             return callback(self, p)
         prepared = None
         if self.worker_prepare and tool in self._extension_tools and tool not in self._plugin_tools:

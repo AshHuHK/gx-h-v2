@@ -1,7 +1,9 @@
 """Attribution from observed Codex response boundaries and executed tool calls."""
-from collections import defaultdict
+from collections import Counter, defaultdict
 from dataclasses import dataclass, field
+import json
 import logging
+import re
 import sqlite3
 
 from ..domain import clock
@@ -42,6 +44,43 @@ class _Turn:
     uncertain_wrapper: bool = False
 
 
+# Only stable public classifications can leave the private reply. Never copy
+# callback messages, arguments, exception text or candidate parameter values.
+_REASONS = frozenset({
+    "invalid_parameter", "unexpected_inputs", "missing_input_role", "unknown_input_role",
+    "input_contract_mismatch", "prerequisite_missing", "prerequisite_blocked", "field_spelling_error",
+    "selection_required", "branch_selection_required", "invalid_output_selector", "conflicting_input_output",
+    "DECISION_OBJECT_REQUIRED", "module_call_budget_missing", "subagent_readonly_catalog",
+    "module_report_structure", "product_structure", "uncited_own_reviews", "endpoint_use_unspecified",
+})
+_FIELD = re.compile(r"(?:decision|mode|reconsider_when|ops\[\d{1,5}\]\."
+                    r"(?:inputs|input_ports|parameters|capability|node|branch)"
+                    r"(?:\[\d{1,5}\])?(?:\.[a-zA-Z_][a-zA-Z0-9_-]{0,63})?)")
+
+
+def _diagnostic(observed, disposition, arguments):
+    bound = observed.get("binding") or {}
+    route = observed["path"]
+    info = observed.get("details") or {}
+    reason = info.get("reason") or info.get("category")
+    field = info.get("public_field") or info.get("field")
+    profile = json.loads(bound.get("effective_profile_json") or "{}") or {}
+    # A verified child belongs to a seat but its effective menu was not observed.
+    digest = profile.get("dynamic_tools_sha256") if route != "native_child" else None
+    return json.dumps({
+        "path": route, "code": observed.get("code", disposition),
+        "reason": reason if isinstance(reason, str) and reason in _REASONS else None,
+        "field": field if isinstance(field, str) and _FIELD.fullmatch(field) else None,
+        "stage": info.get("validation_stage") if info.get("validation_stage") in
+                 ("manifest", "validate", "bind", "tool", "dependencies") else None,
+        "root_key": bound.get("root_key"), "role": bound.get("role"),
+        "pool_id": observed.get("pool_id") or bound.get("pool_id"),
+        "dynamic_tools_sha256": digest if isinstance(digest, str) and re.fullmatch("[a-f0-9]{64}", digest) else None,
+        "request_sha": observed.get("request_sha"),
+        "argument_count": len(arguments) if isinstance(arguments, dict) else None,
+    }, separators=(",", ":"))
+
+
 class Attribution:
     """One native connection; reject cross-connection guesses on a resumed turn."""
 
@@ -49,6 +88,8 @@ class Attribution:
         self.conn = conn
         self.run_id = run_id
         self.turns = {}
+        self.callback_diagnostics = True
+        self.callback_gaps = Counter()
 
     def start(self, thread, turn):
         if (thread, turn) in self.turns:
@@ -144,27 +185,75 @@ class Attribution:
              for call, (name, ns, wrapper, outcome) in state.pending.items()])
         state.pending.clear()
 
-    def outcome(self, params, disposition):
+    def outcome(self, params, disposition, *, observation=None):
         thread, turn, call, name = (params.get(k) for k in ('threadId', 'turnId', 'callId', 'tool'))
-        if not all(isinstance(v, str) and v for v in (thread, turn, call, name)):
+        enabled = observation is not None and self.callback_diagnostics
+        if enabled and self.conn.in_transaction:
+            # Never enlist diagnostic writes in the caller's pending transaction.
+            self.callback_gaps["active_transaction"] += 1
             return
-        state = self.turns.get((thread, turn))
-        if state is None:
-            return  # belongs to a different or never observed native turn
+        if not all(isinstance(v, str) and v for v in (thread, call, name)):
+            if enabled:
+                self.callback_gaps["missing_identity"] += 1
+            return
+        turn = turn if isinstance(turn, str) else ""
+        state = self.turns.get((thread, turn)) if turn else None
+        if state is None and not enabled:
+            return
         # A direct call joins by its actual ID even if its completion marker is delayed.
         # Code mode generates unrelated exec-UUIDs for nested calls. Associate only
         # while exactly one observed wrapper is active and no prior cell could be running.
         parent, relation = call, 'call_id'
-        if (call.startswith('exec-') and call not in state.seen_calls
+        if (state is not None and call.startswith('exec-') and call not in state.seen_calls
                 and not state.uncertain_wrapper and len(state.wrappers) == 1):
             parent, relation = next(iter(state.wrappers)), 'single_code_mode_interval'
-        try:
-            self.conn.execute(
-                'INSERT OR IGNORE INTO p0_response_tools(run_id,thread_id,turn_id,call_id,source,tool,namespace,'
-                'model_call_id,link,outcome) VALUES(?,?,?,?,?,?,?,?,?,?)',
-                (self.run_id, thread, turn, call, 'GX', name, params.get('namespace'), parent, relation, disposition))
-        except sqlite3.Error as exc:
-            logging.getLogger(__name__).warning('GX callback attribution unavailable (%s)', type(exc).__name__)
+        source = "GX" if state is not None else "GX_UNLINKED"
+        values = (self.run_id, thread, turn, call, source, name, params.get('namespace'),
+                  parent if state else None, relation if state else None, disposition)
+        insert = ('INSERT OR IGNORE INTO p0_response_tools(run_id,thread_id,turn_id,call_id,source,tool,'
+                  'namespace,model_call_id,link,outcome')
+        if enabled:
+            try:
+                self.conn.execute(insert + ',diagnostic_json) VALUES(?,?,?,?,?,?,?,?,?,?,?)',
+                                  (*values, _diagnostic(observation, disposition, params.get('arguments'))))
+                return
+            except Exception as exc:
+                self.callback_gaps["write_failure"] += 1
+                logging.getLogger(__name__).warning("GX callback diagnostic unavailable (%s)", type(exc).__name__)
+        if state is not None:
+            try:
+                self.conn.execute(insert + ') VALUES(?,?,?,?,?,?,?,?,?,?)', values)
+            except sqlite3.Error as exc:
+                logging.getLogger(__name__).warning('GX callback attribution unavailable (%s)', type(exc).__name__)
+
+
+def callback_report(conn, run_id):
+    """Count first observations only. No request body and no reconstructed historical menu."""
+    columns = {r[1] for r in conn.execute("PRAGMA table_info(p0_response_tools)")}
+    diagnostic = "t.diagnostic_json" if "diagnostic_json" in columns else "NULL"
+    groups, seen = defaultdict(Counter), set()
+    for row in conn.execute(
+            f"""SELECT t.thread_id,t.turn_id,t.call_id,t.tool,t.source,{diagnostic},c.request_sha
+                FROM p0_response_tools t LEFT JOIN p0_root_calls c USING(thread_id,turn_id,call_id)
+                WHERE t.run_id=? AND t.source IN ('GX','GX_UNLINKED') ORDER BY t.rowid""", (run_id,)):
+        thread, turn, call, tool, source, raw, request_sha = row
+        key = thread, turn, call
+        if key in seen:
+            continue
+        seen.add(key)
+        info = json.loads(raw) if raw else {}
+        group = info.get("root_key"), info.get("pool_id"), info.get("dynamic_tools_sha256"), tool
+        count = groups[group]
+        count["attempts"] += 1
+        count["unlinked"] += int(source == "GX_UNLINKED")
+        if not raw:
+            count["unobserved"] += 1
+            continue
+        if info["code"] not in ("SUCCESS", "ACCEPTED"):
+            count["known_reason" if info["reason"] else "unknown_reason"] += 1
+            if not request_sha or request_sha != info["request_sha"]:
+                count["without_receipt"] += 1
+    return [dict(root_key=k[0], pool_id=k[1], dynamic_tools_sha256=k[2], tool=k[3], **v) for k, v in groups.items()]
 
 
 def _tool_class(tool):
@@ -257,7 +346,7 @@ def report(conn, run_id):
     calls = [dict(row) for row in conn.execute(
         'SELECT t.thread_id,t.turn_id,t.call_id,t.source,t.tool,t.namespace,t.model_call_id,t.link,t.outcome,'
         'm.response_id FROM p0_response_tools t LEFT JOIN p0_response_tools m ON m.thread_id=t.thread_id '
-        "AND m.turn_id=t.turn_id AND m.source='MODEL' AND m.call_id=t.model_call_id WHERE t.run_id=? ORDER BY t.rowid",
+        "AND m.turn_id=t.turn_id AND m.source='MODEL' AND m.call_id=t.model_call_id WHERE t.run_id=? AND t.source<>'GX_UNLINKED' ORDER BY t.rowid",
         (run_id,))]
     unlinked = []
     for call in calls:
@@ -274,16 +363,17 @@ def main():
     """Explicit export keeps ordinary budget reports bounded."""
     import argparse
     from contextlib import closing
-    import json
     from pathlib import Path
 
     parser = argparse.ArgumentParser(description='Export observed native responses and their tool attribution.')
     parser.add_argument('database', type=Path, help='GX SQLite database')
     parser.add_argument('run_id', help='GX Run ID')
+    parser.add_argument('--callbacks', action='store_true', help='Group passive callback diagnostics by seat and tool')
     args = parser.parse_args()
     with closing(sqlite3.connect(args.database.resolve().as_uri() + '?mode=ro', uri=True)) as conn:
         conn.row_factory = sqlite3.Row
-        print(json.dumps(report(conn, args.run_id), separators=(',', ':')))
+        projection = callback_report if args.callbacks else report
+        print(json.dumps(projection(conn, args.run_id), separators=(',', ':')))
 
 
 if __name__ == '__main__':

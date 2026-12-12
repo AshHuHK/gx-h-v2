@@ -472,7 +472,11 @@ class Roots:
         wire = dict(params)
         if isinstance(wire.get("threadId"), str):
             wire["threadId"] = pool_threads.native_id(wire["threadId"])
-        response = client.request(method, wire, **({"timeout": timeout} if timeout is not None else {}))
+        options = {"timeout": timeout} if timeout is not None else {}
+        if len(self.clients) > 1 and isinstance(client, AppServerClient):
+            options["peers"] = tuple(other for other in self.clients.values()
+                                     if other is not client and isinstance(other, AppServerClient))
+        response = client.request(method, wire, **options)
         if method.startswith(("thread/", "turn/")) and pid:
             return self._from_pool(pid, response, method=method)
         return response

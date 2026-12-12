@@ -206,6 +206,10 @@ class StdioTransport:
     def cleanup_pending(self) -> bool:
         return self._closed and not self._cleanup_complete
 
+    @property
+    def frame_ready(self) -> bool:
+        return self._eof or self._stdout.find(b"\n", self._stdout_scan_from) >= 0
+
     def _first_newline(self) -> int:
         # Bytes before this offset have already been searched, including on a
         # previous write or timed-out read. A complete frame includes its LF.
@@ -811,14 +815,61 @@ class AppServerClient:
         if self._callbacks_paused:
             raise AppServerDeliveryPaused(received, pending_ids=self.pending_ids)
 
-    def _wait(self, request_id: int, deadline: float) -> Any:
+    def _pump_group(self, request_id, deadline, peers):
+        """One frame per ready link. Keep this client's deadline, reader and response queue."""
+        if not getattr(self.transport, "read_fds", ()):
+            return self._pump(deadline)
+        ready = set()
+        with selectors.DefaultSelector() as selector:
+            for client in (self, *peers):
+                if client is not self and (client.is_closed or client.callbacks_paused
+                        or len(client._events) >= client.max_events):
+                    continue
+                transport = client.transport
+                if isinstance(transport, StdioTransport):
+                    buffered = transport.frame_ready
+                else:
+                    buffered = client.has_buffered_input
+                if buffered:
+                    ready.add(client)
+                for fd in getattr(transport, "read_fds", ()):
+                    selector.register(fd, selectors.EVENT_READ, client)
+            remaining = max(0., deadline - time.monotonic())
+            ready.update(key.data for key, _ in selector.select(0 if ready else remaining))
+        if time.monotonic() >= deadline:
+            error = AppServerTimeout("App Server operation timed out")
+            error.timeout_stage = "read"
+            raise error
+        # stderr and partial JSON may be readable before a complete line.
+        # Bound that read, but retain the full deadline for a callback's reply.
+        for client in (self, *peers):
+            if client in ready:
+                client._ready(reading=True)
+                now = time.monotonic()
+                if client is not self and deadline - now <= .001:
+                    return self._pump(deadline)
+                try:
+                    client._pump(deadline, poll_at=now + .001)
+                    if request_id in self._responses:
+                        return
+                except AppServerError as exc:
+                    if client is not self:
+                        exc.peer_failure = True
+                    raise
+
+    def _wait(self, request_id: int, deadline: float, *, peers=()) -> Any:
         self._ready(reading=True)
         if type(request_id) is not int or request_id not in self._pending:
             raise ValueError("request_id is not outstanding on this client")
         try:
             while request_id not in self._responses:
-                self._pump(deadline)
+                if peers:
+                    self._pump_group(request_id, deadline, peers)
+                else:
+                    self._pump(deadline)
         except AppServerError as exc:
+            if getattr(exc, "peer_failure", False):
+                raise  # Preserve the failing link's own callback and request identifiers.
             if isinstance(exc, AppServerTimeout) and exc.timeout_stage == "read":
                 exc.rpc_method = self._pending[request_id]
             exc.request_id = request_id
@@ -833,11 +884,14 @@ class AppServerClient:
     def wait(self, request_id: int, *, timeout: float | None = None) -> Any:
         return self._wait(request_id, self._deadline(timeout))
 
-    def request(self, method: str, params: Any = None, *, timeout: float | None = None) -> Any:
+    def request(self, method: str, params: Any = None, *, timeout: float | None = None,
+                peers: Sequence[AppServerClient] = ()) -> Any:
         self._ready(reading=True)
+        if peers and any(peer._in_callback for peer in peers):
+            raise RuntimeError("nested App Server reads inside callbacks are unsupported")
         deadline = self._deadline(timeout)
         request_id = self._send(method, params, deadline)
-        return self._wait(request_id, deadline)
+        return self._wait(request_id, deadline, peers=peers)
 
     def run_until(self, predicate: Callable[[ReceivedMessage], bool], *,
                   timeout: float | None = None, poll_interval: float | None = None) -> ReceivedMessage | None:

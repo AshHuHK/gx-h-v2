@@ -288,8 +288,8 @@ class TerminalProductTests(unittest.TestCase):
                 if calls.count(method) == 1:
                     raise AppServerResponseError(ReceivedMessage(1, {"id": 1, "error": {
                         "code": -32600, "message": "thread not loaded: reviewer"}}))
-                self.assertTrue(params["includeTurns"])
-                return {"thread": history}
+                self.assertEqual(params, {"threadId": "reviewer"})
+                return {"thread": {**history, "turns": []}}
             if method == "thread/goal/get":
                 return {"goal": {"status": "active"}}
             if method == "thread/goal/set":

@@ -146,6 +146,18 @@ def run(pool, args, result, tmp, peer):
         (home / "config.toml").write_text(config)
     tools = [{"name": DYNAMIC, "description": "Return a fixed identity for a connectivity check.",
               "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False}}]
+    arguments = {}
+    if args.named:
+        # Local transport conformance only. Does not advertise a new GX tool.
+        fields = ("role", "ref", "output")
+        arguments = {"inputs": [
+            {"role": "baseline", "ref": "local:split", "output": "control.json"},
+            {"role": "signal", "ref": "local:split", "output": "readings.json"}]}
+        item = {"type": "object", "additionalProperties": False, "required": list(fields),
+                "properties": {name: {"type": "string"} for name in fields}}
+        tools[0]["inputSchema"].update(required=["inputs"], properties={"inputs": {"type": "array", "items": item}})
+        peer.dynamic_arguments = arguments
+        result["payload"] = "two_named_outputs"
     params = settings(pool, provider, model, cwd, tools)
     result.update(provider=provider, model=model, tool_digest=ids.sha256_of_obj(params["dynamicTools"]))
     callbacks = []
@@ -153,7 +165,7 @@ def run(pool, args, result, tmp, peer):
         msg = frame.message
         data = msg.get("params", {})
         check(msg["method"] == "item/tool/call" and data.get("tool") == DYNAMIC
-              and data.get("threadId") == tid and data.get("arguments") == {}, "unexpected callback")
+              and data.get("threadId") == tid and data.get("arguments") == arguments, "unexpected callback")
         callbacks.append(data.get("callId"))
         return {"success": True, "contentItems": [{"type": "inputText", "text": "GX_NATIVE_OK"}]}
 
@@ -245,7 +257,10 @@ if __name__ == "__main__":
     parser.add_argument("--kimi-key", type=Path)
     parser.add_argument("--live-turn", action="store_true")
     parser.add_argument("--dual-preflight", action="store_true")
+    parser.add_argument("--named", action="store_true", help="Check nested arguments with the local fixture")
     args = parser.parse_args()
+    if args.named and (args.dual_preflight or args.oauth_auth or args.kimi_key or args.live_turn):
+        parser.error("--named is local only")
     if args.dual_preflight:
         if not args.oauth_auth or not args.kimi_key or args.live_turn:
             parser.error("Dual preflight requires both credential paths and no --live-turn")

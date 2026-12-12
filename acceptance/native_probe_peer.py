@@ -167,7 +167,7 @@ class Peer(ThreadingHTTPServer):
         elif plan == "steer_then_tool" and n == 2:
             return tool(DYNAMIC, {}, ident)
         elif plan == "dynamic" and n == 1:
-            return tool(DYNAMIC, {}, ident)
+            return tool(DYNAMIC, getattr(self, "dynamic_arguments", {}), ident)
         elif plan == "spawn" and n == 1 and not child:
             return tool(
                 "spawn_agent",

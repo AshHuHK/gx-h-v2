@@ -37,9 +37,9 @@ from .. import config
 from ..artifacts import ArtifactService
 from ..domain import ids
 from ..errors import GxError
+from ..jobs.verification import RECEIPT_SCHEMA, NotApplicable, OutputVerifier
 from . import consumption_gate, handoff_adapters
 
-RECEIPT_SCHEMA = "gx.sci_verification_receipt/1"
 
 # Observable telemetry counters for offline fast-path & benchmark audits
 _SETTLE_VERIFICATION_STATS: dict[str, int] = {
@@ -90,6 +90,31 @@ def _coordinate_output(name, kind):
         return False
     # Legacy generic or provider-specific file / directory declarations used a path.
     return name.lower().endswith((".pdb", ".cif", ".mmcif"))
+
+
+def settlement_verifier() -> OutputVerifier:
+    """The backend chooses the verifier independently of the submitted outputs."""
+    return OutputVerifier(sm.OPERATOR_VERSION, _verify_for_settlement)
+
+
+def _verify_for_settlement(*, raw_outputs, documents_out, manifest_doc, **job):
+    if not should_run_scientific_verification(
+        job["capability"], job["admission"], raw_outputs, documents_out, manifest_doc=manifest_doc
+    ):
+        return NotApplicable("outside the verifier's declared scope")
+    receipt = verify_staged_job_outputs(**job)
+    if receipt.get("applicable") is False:
+        return NotApplicable(receipt["reason"])
+    # Older in-process evaluators can supply just their member assessments.
+    # Bind these here, never fill in missing fields on a versioned receipt.
+    if receipt.get("consumption_eligibility") and not any(
+        field in receipt for field in ("schema", "operator_version", "job_id", "run_id", "capability", "published_outputs")
+    ):
+        return dict(receipt, schema=RECEIPT_SCHEMA, operator_version=sm.OPERATOR_VERSION,
+                    job_id=job["job_id"], run_id=job["run_id"], capability=job["capability"],
+                    published_outputs=[{"output_name": name, "sha256": sha}
+                                       for name, (_, sha) in sorted(job["staged_files"].items())])
+    return receipt
 
 
 def should_run_scientific_verification(
@@ -2308,7 +2333,12 @@ def verify_staged_job_outputs(
     from .macrocycle_assessment import observations
     closure_observations = observations(layer1, struct_reports, criteria_doc, cand_list, subjects=subjects)
     _previous_scope_corrections(conn, assets, run_id, job_id, struct_reports, eligibility_rows)
+    # Producer metadata alone is not an independent check. Only this verifier
+    # knows which of its checks ran; the Job host never inspects their names.
+    applicable = bool(struct_reports or schema_checks or eligibility_rows or
+                      any(value for key, value in layer2.items() if key != "produced_by_summary"))
     return {
+        **({} if applicable else {"applicable": False, "reason": "no applicable checks for these outputs"}),
         "schema": RECEIPT_SCHEMA,
         "frozen_closure_version": CLOSURE_OBSERVATION,
         "frozen_closure_observations": [r for r in closure_observations if r.get("measured_coordinate", True)],

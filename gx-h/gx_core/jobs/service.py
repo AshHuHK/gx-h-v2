@@ -88,6 +88,7 @@ from . import diagnostics
 from . import documents, executor, leases, resource_guard, retained
 from . import limits as limits_mod
 from . import runner as runner_mod
+from .verification import NotApplicable
 from .limits import limit_problems  # published here too: planning reads it as service.limit_problems
 
 MACHINE = "job"
@@ -1947,6 +1948,7 @@ class JobService:
         reading_assessments = None
         subscription = (admission or {}).get("research_condition_slice")
         prepared_sci_receipt = None
+        verification_skip = None
         sci_receipt_doc: dict[str, Any] | None = None
         try:
             if to_state == SUCCEEDED:
@@ -2003,65 +2005,42 @@ class JobService:
                     science.update(branch_id=subscription["branch_id"], slice_sha256=subscription["slice_sha256"],
                                    versions=subscription["versions"], subscribed_roles=sorted(roles),
                                    condition_dependencies=condition_keys, conditions=readings, condition_evidence=attestations)
-                # Three-layer scientific verification receipt (outside write lock; fast-path skips
-                # non-scientific literature/text/attachment jobs with 0 coordinate/schema reads!)
+                # Classify and verify outside the write lock. Only the trusted backend
+                # can issue a receipt, independently of any plugin's own verdict.
                 if row["run_id"] and (staged_files_map or staged_docs_map):
-                    from ..p0 import sci_verification
-                    cap_ver = str(intent.get("capability_version") or f"{row['capability_id']}@{row['capability_version']}")
-                    if sci_verification.should_run_scientific_verification(
-                        cap_ver, admission, raw_outputs, documents_out, manifest_doc=bundle["manifest"]
-                    ):
-                        try:
-                            candidate_receipt = sci_verification.verify_staged_job_outputs(
-                                conn=self.conn,
-                                run_id=row["run_id"],
-                                job_id=job_id,
-                                capability=cap_ver,
-                                admission=admission,
-                                staged_files=staged_files_map,
-                                staged_docs=staged_docs_map,
-                                bound_outputs=staged_bindings,
-                            )
-                        except Exception as exc:
-                            # A scientific evaluator can fail after the tool has succeeded.
-                            # Retain the defect with its artifacts and continue job settlement.
-                            candidate_receipt = {"overall_scientific_verdict": "UNASSESSED",
-                                "operator_version": sci_verification.sm.OPERATOR_VERSION,
-                                "schema_validation": {"valid": None, "checked_count": 0},
-                                "evaluation_error": {"type": type(exc).__name__, "message": str(exc)}}
-                        l2 = candidate_receipt.get("layer2_model_actual_read") or {}
-                        l3 = candidate_receipt.get("layer3_coordinate_recomputation") or {}
-                        sv = candidate_receipt.get("schema_validation") or {}
-                        is_scientific = bool(
-                            candidate_receipt.get("evaluation_error")
-                            or l3.get("structure_count")
-                            or sv.get("checked_count")
-                            or candidate_receipt.get("consumption_eligibility")
-                            or l2.get("boltz_preflight")
-                            or l2.get("af3_sampling")
-                            or l2.get("msa_actual_read")
+                    from ..p0.sci_verification import settlement_verifier
+                    cap_ver = f"{row['capability_id']}@{row['capability_version']}"
+                    verifier = settlement_verifier()
+                    verification = verifier.assess(
+                        conn=self.conn, run_id=row["run_id"], job_id=job_id, capability=cap_ver,
+                        admission=admission, manifest_doc=bundle["manifest"],
+                        raw_outputs=raw_outputs, documents_out=documents_out,
+                        staged_files=staged_files_map, staged_docs=staged_docs_map, bound_outputs=staged_bindings,
+                    )
+                    if isinstance(verification, NotApplicable):
+                        verification_skip = {"applicable": False, "reason": verification.reason,
+                                             "operator_version": verifier.operator_version}
+                    else:
+                        sci_receipt_doc = verification.document
+                        prepared_sci_receipt = self.artifacts.stage_bytes(
+                            namespace=namespace,
+                            rel_path="verification/sci-verification-receipt.json",
+                            kind="sci_verification_receipt",
+                            data=verification.data,
+                            media_type="application/json",
+                            provenance={
+                                "job_id": job_id,
+                                "capability_version": cap_ver,
+                                "operator_version": sci_receipt_doc.get("operator_version"),
+                                "overall_scientific_verdict": sci_receipt_doc.get("overall_scientific_verdict"),
+                            },
+                            run_id=row["run_id"],
+                            path_id=row["path_id"],
+                            task_id=row["task_id"],
+                            job_id=job_id,
+                            actor=self.actor, origin="BACKEND", evidence_origin=evaluation_origin,
                         )
-                        if is_scientific:
-                            sci_receipt_doc = candidate_receipt
-                            prepared_sci_receipt = self.artifacts.stage_bytes(
-                                namespace=namespace,
-                                rel_path="verification/sci-verification-receipt.json",
-                                kind="sci_verification_receipt",
-                                data=ids.canonical_json(sci_receipt_doc),
-                                media_type="application/json",
-                                provenance={
-                                    "job_id": job_id,
-                                    "capability_version": cap_ver,
-                                    "operator_version": sci_receipt_doc.get("operator_version"),
-                                    "overall_scientific_verdict": sci_receipt_doc.get("overall_scientific_verdict"),
-                                },
-                                run_id=row["run_id"],
-                                path_id=row["path_id"],
-                                task_id=row["task_id"],
-                                job_id=job_id,
-                                actor=self.actor, origin="BACKEND", evidence_origin=evaluation_origin,
-                            )
-                            all_prepared.append(prepared_sci_receipt)
+                        all_prepared.append(prepared_sci_receipt)
                 staged = [(entry, p.media_type, p.staged_path.read_bytes) for entry, p, _ in prepared_outputs]
                 # Like the verification above, these records never fail the job: a claim, a reading or a row they do
                 # not hold is assessed and decided where it is read, by the same functions.
@@ -2172,7 +2151,7 @@ class JobService:
                         "sha256": sci_art.sha256,
                         "bytes": sci_art.bytes,
                         "overall_scientific_verdict": sci_receipt_doc.get("overall_scientific_verdict"),
-                        "schema_valid": bool((sci_receipt_doc.get("schema_validation") or {}).get("valid", True)),
+                        "schema_valid": sci_receipt_doc["schema_validation"]["valid"] is True,
                     }
                 if to_state == SUCCEEDED:
                     # Whether each coordinate output carries its bound coordinate parents' evaluated atoms, and the
@@ -2201,6 +2180,8 @@ class JobService:
                                 "group_leftover_ended", "orphans", "files_truncated") if key in outcome},
                     "gpu": outcome.get("gpu"),
                 }
+                if verification_skip is not None:
+                    record["verification_skip"] = verification_skip
                 if reading_assessments:
                     record["reading_assessments"] = reading_assessments
                 if sci_receipt_meta is not None:
@@ -2253,12 +2234,11 @@ class JobService:
                 )
                 if sci_art is not None and sci_receipt_doc is not None and row["run_id"]:
                     from ..p0 import consumption_gate
-                    cap_ver = str(intent.get("capability_version") or f"{row['capability_id']}@{row['capability_version']}")
                     consumption_gate.record_receipt_and_eligibility(
                         txn,
                         run_id=row["run_id"],
                         job_id=job_id,
-                        capability=cap_ver,
+                        capability=sci_receipt_doc["capability"],
                         receipt_artifact_ref=sci_art.artifact_ref,
                         receipt_sha256=sci_art.sha256,
                         receipt_doc=sci_receipt_doc,

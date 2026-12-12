@@ -29,3 +29,18 @@ scripts/check_codex_candidate.sh
 ```
 
 4. 審查 [codex_pin.py](gx-h/gx_core/hostobs/codex_pin.py) 的差異，驗證兩個真實池與角色工具後，才評估新 Run 試行。舊局回原包恢復。版本判定及工具摘要不提供跨版本移植保證。歷史驗收報告與舊專項腳本可能明確鎖舊版，不能拿它們替本候選簽收。
+
+## 原生管理、計算與通訊驗收
+
+升級先保留每個席位原有的原生控制與權限，再比較相同工作量的效能。測試從這份檢出執行。下列命令只用本機模擬端點，建立獨立的暫存資料。故障測試會終止自己建立的測試 App Server。
+
+```bash
+umask 077
+export PATH="$PWD/.venv/bin:$PATH" PYTHONPATH="$PWD:$PWD/gx-h"
+out="$(mktemp -d /tmp/gx-control.XXXXXXXX)"
+python -B scripts/check_native_management.py > "$out/management.json"
+python -B acceptance/e2e_grid.py --output "$out/grid" --timeout 80
+python -B acceptance/e2e_grid.py --output "$out/crash" --interrupt-worker --timeout 75
+```
+
+先查 `management.json` 的每組狀態，再查兩個 `summary.json`。實際送入模型請求、原生確認、作業完成及預算結算分開判定。只收到 `turn/completed` 仍須檢查回合狀態。故障場景的精確對帳目前會失敗。查看 `crash/metering.json` 的預留、暫估、未綁定回合、調整與費用分類。禁止把累計快照當作單回合實耗，禁止直接放寬驗收。上述結果不足以證明雙池長局、實際 GPU 吞吐或現役效能等價。

@@ -18,6 +18,7 @@ from release_runtime import binary_for_probe as find_binary
 
 PACKAGE = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(PACKAGE / "gx-h"))
+from gx_core.hostobs import codex_pin
 from gx_core.hostobs.app_server_client import AppServerClient, AppServerResponseError
 from gx_core.hostobs.native_app_server import _proxy_preflight
 
@@ -409,6 +410,7 @@ def goal_update(p, result):
     p.finish(tid, turn)
     goal = p.goal(tid)
     assert goal["objective"] == "GX_GOAL_REPLACED"
+    assert goal["status"] == "complete", goal
     injected = [r["id"] for r in p.peer.rows if r["objective_change_in_input"]]
     result.update(
         thread=tid,
@@ -718,7 +720,7 @@ def main():
                 "human_intervention": False,
             }
             try:
-                assert result["binary_version"] == "codex-cli 0.169.0", result["binary_version"]
+                assert result["binary_version"] == f"codex-cli {codex_pin.VERSION}", result["binary_version"]
                 CASES[name](p, result)
                 assert all(r["wire_effort"] == "xhigh" for r in peer.rows), "unexpected wire reasoning effort"
                 result["status"] = "PASS"

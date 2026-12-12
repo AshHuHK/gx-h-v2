@@ -11,6 +11,7 @@ import threading
 GX = Path(__file__).resolve().parents[1] / "gx-h"
 sys.path.insert(0, str(GX))
 from examples.science_judgment import judge
+from native_probe_peer import declared_calls, wire_catalog
 
 
 class ReadArtifact(LookupError):
@@ -47,23 +48,47 @@ def brief_from(body):
     raise ValueError("no GX task brief in model-visible input")
 
 
-def output_json(value):
+def output_json(value, ref=None, diagnostics=None):
     if isinstance(value, list):
-        value = "".join(item["text"] for item in value if "text" in item)
-    return json.loads(value)
+        value = "\n".join(item["text"] for item in value if "text" in item)
+    first, end = json.JSONDecoder().raw_decode(value.lstrip())
+    tail = value.lstrip()[end:].strip()
+    if tail:
+        extra = json.loads(tail)
+        if (not ref or not isinstance(extra, dict) or set(extra) != {"source_diagnostic"}
+                or extra["source_diagnostic"]["artifact_ref"] != ref or diagnostics is None):
+            raise ValueError("Unexpected extra content after the grid tool result")
+        diagnostics[ref] = extra["source_diagnostic"]
+    return first
 
 
-def tool_history(items):
+def tool_history(items, diagnostics=None):
     calls = {item["call_id"]: item for item in items if item.get("type") == "function_call" and item.get("call_id")}
     reads = {}
     submitted = False
     for item in items:
+        if item.get("type") == "custom_tool_call_output" and item.get("call_id", "").startswith("grid-"):
+            output = item["output"]
+            if isinstance(output, list):
+                output = "".join(part.get("text", "") for part in output)
+            if "GX_GRID_REPLY=" not in output:
+                raise ValueError("Missing nested GX tool result: " + output[:150])
+            result, _ = json.JSONDecoder().raw_decode(output.split("GX_GRID_REPLY=", 1)[1])
+            if isinstance(result["reply"], str):
+                result["reply"] = output_json(result["reply"], result["args"].get("ref"), diagnostics)
+            if isinstance(result["reply"], dict) and result["reply"].get("error"):
+                raise ValueError(str(result["reply"]["error"]))
+            if result["name"] == "gx_read_artifact":
+                reads[result["args"]["ref"]] = result["reply"]
+            elif result["name"] == "gx_submit_product":
+                submitted = True
+            continue
         if item.get("type") != "function_call_output":
             continue
         call = calls.get(item.get("call_id"))
         if not call or call["name"] not in {"gx_read_artifact", "gx_submit_product"}:
             continue
-        reply = output_json(item["output"])
+        reply = output_json(item["output"], json.loads(call["arguments"]).get("ref"), diagnostics)
         if isinstance(reply, dict) and reply.get("error"):
             raise ValueError(f"{call['name']} failed: {reply['error']}")
         if call["name"] == "gx_read_artifact":
@@ -75,15 +100,15 @@ def tool_history(items):
 
 
 def fixture_action(body, request_id):
-    offered = [entry for group in body.get("tools", []) for entry in (group.get("tools") or [group])]
-    if not any(tool.get("name") == "gx_submit_product" for tool in offered):
+    specs, offered = wire_catalog(body)
+    if "gx_submit_product" not in offered:
         return {"type": "message", "id": "m-" + request_id, "role": "assistant",
                 "content": [{"type": "output_text", "text": "Received the synthetic experiment request."}]}, {
                     "actor": "main"}
     brief = brief_from(body)
     task = brief["input"]
     info = {"task_id": brief["task_id"], "output_kind": task["output_kind"], "round": task["round"]}
-    artifacts, submitted = tool_history(body["input"])
+    artifacts, submitted = tool_history(body["input"], info.setdefault("source_diagnostics", {}))
     if submitted:
         return {"type": "message", "id": "m-" + request_id, "role": "assistant",
                 "content": [{"type": "output_text", "text": "Submitted the evaluated GX product."}]}, info
@@ -112,8 +137,20 @@ def fixture_action(body, request_id):
         name, args = "gx_read_artifact", {"ref": ref}
         info["ref"] = ref
     info["tool"] = name
-    return {"type": "function_call", "name": name, "arguments": json.dumps(args),
-            "call_id": "call-" + request_id}, info
+    direct = [ns for ns, leaf in declared_calls(specs) if leaf == name]
+    if direct:
+        namespace, = direct
+        item = {"type": "function_call", "name": name, "arguments": json.dumps(args),
+                "call_id": "call-" + request_id}
+        if namespace:
+            item["namespace"] = namespace
+        return item, info
+    if name not in offered or ("functions", "exec") not in set(declared_calls(specs)):
+        raise ValueError("Required GX tool was not advertised: " + name)
+    source = ("const args = " + json.dumps(args) + "; const reply = await tools." + name + "(args);"
+              'text("GX_GRID_REPLY="+JSON.stringify({name:"' + name + '",args,reply}));')
+    return {"type": "custom_tool_call", "namespace": "functions", "name": "exec",
+            "input": source, "call_id": "grid-" + request_id}, info
 
 
 class Peer(BaseHTTPRequestHandler):
@@ -133,9 +170,7 @@ class Peer(BaseHTTPRequestHandler):
             ident = f"fixture-{self.server.request_count}"
         metadata = {"id": ident, "at_utc": datetime.now(timezone.utc).isoformat(), "model": body.get("model"),
                     "reasoning_effort": (body.get("reasoning") or {}).get("effort"),
-                    "gx_tools": sorted(tool["name"] for group in body.get("tools", [])
-                                       for tool in (group.get("tools") or [group])
-                                       if (tool.get("name") or "").startswith("gx_")),
+                    "gx_tools": sorted(name for name in wire_catalog(body)[1] if name.startswith("gx_")),
                     "peer": self.client_address[0]}
         try:
             item, detail = fixture_action(body, ident)

@@ -50,7 +50,7 @@ def declared_calls(specs):
         if spec.get("type") == "namespace":
             for leaf in spec["tools"]:
                 yield spec["name"], leaf["name"]
-        else:
+        elif "name" in spec:
             yield None, spec["name"]
 
 
@@ -75,7 +75,9 @@ class Peer(ThreadingHTTPServer):
         items = body.get("input", [])
         child = any(i.get("recipient") == "/root/" + CHILD for i in items)
         text = json.dumps(items, ensure_ascii=False)
-        tools = names(body.get("tools"))
+        specs, _ = wire_catalog(body)
+        tools = names(specs)
+        goal_namespaces = [ns for ns, name in declared_calls(specs) if name == "update_goal"]
         plan = self.plan
         with self.lock:
             key = (plan, child)
@@ -94,8 +96,10 @@ class Peer(ThreadingHTTPServer):
                 "brief_in_input": BRIEF in text,
                 "brief_in_instructions": BRIEF in (body.get("instructions") or ""),
                 "steer_in_input": STEER in text,
+                "wrong_target_in_input": "GX_WRONG_TURN_MARKER" in text,
                 "steer_samples": sorted({int(n) for n in re.findall(STEER + r" sample (\d+)",text)}),
                 "dynamic_in_catalog": DYNAMIC in tools,
+                "goal_namespaces": goal_namespaces,
                 "goal_tools": sorted(set(tools).intersection({"get_goal", "update_goal", "create_goal"})),
                 "goal_mutator_declared": "create_goal" in json.dumps(body.get("tools")),
                 "spawn_in_catalog": "spawn_agent" in tools,
@@ -121,6 +125,16 @@ class Peer(ThreadingHTTPServer):
             raise RuntimeError("test did not release inference barrier")
         if row["compact_trigger"]:
             return {"type": "compaction", "encrypted_content": "GX_ENCRYPTED"}
+        finish_parent = plan == "spawn" and not child and n == 2
+        if finish_parent or (plan in ("finish_goal", "model_edit") and n == 1):
+            # Send precisely the tool advertised on this request by the installed server.
+            if finish_parent:
+                self.child_done.wait(8)
+            namespace, = row["goal_namespaces"]
+            args = {"status": "complete"}
+            if plan == "model_edit":
+                args["objective"] = "GX_FORGED_OBJECTIVE"
+            return tool("update_goal", args, ident, namespace)
         if plan == "compact":
             text = "GX_LOCAL_SUMMARY"
         elif plan == "kill_shell" and n == 1:
@@ -131,8 +145,6 @@ class Peer(ThreadingHTTPServer):
             )
         elif plan == "old_submit" and n == 1:
             return tool("gx_submit_product", {"product": {"probe": "old held attempt"}}, ident)
-        elif plan == "model_edit" and n == 1:
-            return tool("update_goal", {"objective": "GX_FORGED_OBJECTIVE", "status": "complete"}, ident)
         elif plan == "follow" and n == 1 and not child:
             return tool(
                 "followup_task",
@@ -152,6 +164,8 @@ class Peer(ThreadingHTTPServer):
             return tool(
                 "exec_command", {"cmd": "sleep 2; echo GX_SHELL_FINISHED", "yield_time_ms": 10000}, ident
             )
+        elif plan == "steer_then_tool" and n == 2:
+            return tool(DYNAMIC, {}, ident)
         elif plan == "dynamic" and n == 1:
             return tool(DYNAMIC, {}, ident)
         elif plan == "spawn" and n == 1 and not child:
@@ -173,15 +187,7 @@ class Peer(ThreadingHTTPServer):
             self.child_done.set()
             text = "Child sample complete"
         elif plan == "spawn" and not child:
-            if n == 2:
-                self.child_done.wait(8)
-            return (
-                tool("update_goal", {"status": "complete"}, ident)
-                if n == 2
-                else self.message(ident, "Parent complete")
-            )
-        elif plan == "finish_goal" and n == 1:
-            return tool("update_goal", {"status": "complete"}, ident)
+            return self.message(ident, "Parent complete")
         elif plan == "try_goal" and n == 1:
             return tool("create_goal", {"objective": "GX_DISABLED_MODEL_ATTEMPT"}, ident)
         else:

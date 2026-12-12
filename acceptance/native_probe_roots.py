@@ -88,9 +88,9 @@ def run(p, result, case):
     def request_trace(root, intercept=None):
         req = root._request
 
-        def send(method, params):
+        def send(method, params, **options):
             p.record(direction="request", method=method, thread=params.get("threadId"), keys=list(params))
-            response = req(method, params)
+            response = req(method, params, **options)
             if isinstance(response, dict):
                 p.record(
                     direction="result",
@@ -252,7 +252,8 @@ def run(p, result, case):
                     paused = root._request("thread/goal/get", {"threadId": tid})["goal"]
                     assert paused["status"] == "paused"
                     p.peer.gate.set()
-                    completion(root, tid, turn)
+                    waiting_turn = completion(root, tid, turn)
+                    assert waiting_turn["status"] == "completed", waiting_turn.get("error")
                     count = len(p.peer.rows)
                     # Cut the native process while the detached Job is still running.
                     kill(root)
@@ -264,14 +265,18 @@ def run(p, result, case):
                     if finished["status"] == "SUCCEEDED":
                         break
                     time.sleep(0.08)
+                observed_at = time.monotonic()
                 assert finished["status"] == "SUCCEEDED", finished["status"]
                 assert len(p.peer.rows) == count
                 with connect() as root:
                     observe(root)
                     request_trace(root)
-                    p.peer.scenario("finish_goal")
+                    # This seat may expose no goal tools. Only the host controls this pause.
+                    p.peer.scenario("plain")
                     p.peer.gate.clear()
+                    wake_start = time.monotonic()
                     receipt = root.wake_job(task, jid)
+                    wake_ack = time.monotonic()
                     deadline = time.monotonic() + 5
                     while len(p.peer.rows) == count and time.monotonic() < deadline:
                         root.poll(0.03)
@@ -279,8 +284,17 @@ def run(p, result, case):
                     waking = root._request("thread/goal/get", {"threadId": tid})["goal"]
                     replay = root.wake_job(task, jid)
                     assert replay["turn_id"] == receipt["turn_id"]
+                    assert waking["status"] == "active", waking
+                    paused_again = root._request("thread/goal/set", {
+                        "threadId": tid, "origin": "automatic", "status": "paused"
+                    })["goal"]
+                    assert paused_again["status"] == "paused"
                     p.peer.gate.set()
-                    completion(root, tid, receipt["turn_id"])
+                    wake_turn = completion(root, tid, receipt["turn_id"])
+                    assert wake_turn["status"] == "completed", wake_turn.get("error")
+                    assert len(p.peer.rows) == count + 1
+                    result.update(wake_turn_status=wake_turn["status"], host_pause=paused_again["status"],
+                                  wake_goal_tool_declared=bool(p.peer.rows[count]["goal_namespaces"]))
                     from gx_core.errors import GxError
 
                     try:
@@ -296,12 +310,14 @@ def run(p, result, case):
                     backend_job=finished["scheduler_ref"],
                     waiting_goal=paused,
                     model_requests_while_waiting=0,
+                    observed_to_request_ms=round((p.peer.rows[count]["t"]-observed_at)*1000, 3),
+                    wake_to_request_ms=round((p.peer.rows[count]["t"]-wake_start)*1000, 3),
+                    wake_receipt_ms=round((wake_ack-wake_start)*1000, 3),
                     detached_wait_s=time.monotonic() - before,
                     wake=receipt,
                     wake_goal=waking,
                     replayed_wake=replay,
                 )
-                assert waking["status"] == "active", waking
                 assert late.get("turn_id") == receipt["turn_id"], late
             elif case == "gx_fence":
                 with connect() as root:

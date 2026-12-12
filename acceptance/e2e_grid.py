@@ -4,11 +4,12 @@ Run in a fresh result directory. Only summaries from this credential-free projec
 are exported. CODEX_HOME, rollout files and local GX state live in a temporary dir.
 """
 import argparse
-from contextlib import ExitStack
+from contextlib import ExitStack, closing
 from datetime import datetime, timezone
 import json
 import os
 from pathlib import Path
+import sqlite3
 import subprocess
 import tempfile
 import time
@@ -23,6 +24,16 @@ PACKAGE = Path(__file__).resolve().parents[1]
 
 def save(path, value):
     path.write_text(json.dumps(value, sort_keys=True, indent=2) + "\n")
+
+
+def metering_snapshot(state, run_id):
+    """Keep the original distinction between provider evidence and GX reservations."""
+    from gx_core.p0 import metering
+    db, = state.rglob("gx.db")
+    with closing(sqlite3.connect(db.resolve().as_uri() + "?mode=ro", uri=True)) as conn:
+        conn.row_factory = sqlite3.Row
+        report = metering.inspect(conn, run_id, include_responses=True)
+    return {k: report[k] for k in ("turns", "unreserved_native_turns", "adjustments", "cost_report")}
 
 
 def fixture_env(work, server, codex=None):
@@ -80,7 +91,8 @@ def execute(args):
             codex = binary_for_probe(args.codex)
             env = fixture_env(work, server, codex)
             version = subprocess.check_output([codex, "--version"], text=True, env=env).strip()
-            require(version == "codex-cli 0.169.0", f"unexpected Codex version {version!r}")
+            from gx_core.hostobs import codex_pin
+            require(version == f"codex-cli {codex_pin.VERSION}", f"unexpected Codex version {version!r}")
             result["codex"] = version
 
             def cli(label, action, extra=()):
@@ -159,6 +171,9 @@ def execute(args):
             # At the SIGKILL boundary the fixture had an open request and withheld its
             # response. No usage receipt existed for that request.
             delivered = server.request_count - int(args.interrupt_worker)
+            if args.interrupt_worker:
+                # Preserve the evidence even when exact reconciliation fails.
+                save(out / "metering.json", metering_snapshot(state, before["run_id"]))
             accounting = check_native_charges(before, delivered * 35)
             result.update(result="PASS", reconciled_usage=accounting, responses_during_grid_jobs=overlap, job_polling_calls=waiting_calls, rounds=len(before["rounds"]), jobs=len(before["jobs"]),
                           unique_worker_principals=len({s["principal"] for s in before["submissions"]}),

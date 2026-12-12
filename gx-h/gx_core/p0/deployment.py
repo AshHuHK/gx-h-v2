@@ -1,7 +1,6 @@
 """Operator commands for the package's official Codex CLI."""
 
 import json
-import re
 import subprocess
 import tempfile
 from contextlib import closing
@@ -11,7 +10,7 @@ from ..hostobs.app_server_client import (
     AppServerClient, AppServerDisconnected, AppServerError, AppServerResponseError, AppServerTimeout,
 )
 from ..hostobs import host_policy
-from . import pools, profiles
+from . import codex_runtime, pools, profiles
 from .profiles import CODEX_VERSION, app_server_argv, clash_env, codex_argv
 
 
@@ -19,10 +18,8 @@ def _print(value):
     print(json.dumps(value, ensure_ascii=False, sort_keys=True))
 
 
-def _version(env):
-    cmd = subprocess.run([codex_argv(provider="openai")[0], "--version"], env=env, capture_output=True, text=True, timeout=15)
-    match = re.fullmatch(r"codex-cli ([^\s]+)", cmd.stdout.strip())
-    return match.group(1) if cmd.returncode == 0 and match else None
+def _version(_env):
+    return codex_runtime.verified_version()
 
 
 def _login_state(env):

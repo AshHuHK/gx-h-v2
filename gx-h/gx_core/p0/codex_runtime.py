@@ -35,7 +35,7 @@ def observed_version(binary: Path) -> str | None:
 
 
 @lru_cache(maxsize=8)
-def _check_version(binary: Path, identity: tuple[int, ...], expected: str) -> None:
+def _check_version(binary: Path, identity: tuple[int, ...], expected: str) -> str:
     # Cache successful checks for these bytes. A temporary failure can be retried.
     with binary.open("rb") as stream:
         if hashlib.file_digest(stream, "sha256").hexdigest() != codex_pin.BINARY_SHA256:
@@ -44,10 +44,10 @@ def _check_version(binary: Path, identity: tuple[int, ...], expected: str) -> No
     if version != expected:
         raise CodexRuntimeUnavailable(
             f"GX requires its bundled Codex App Server {expected} at {binary}; installed version: {version or 'unavailable'}.")
+    return version
 
 
-def resolve() -> Path:
-    """Return an absolute, version-checked path inside the selected release."""
+def _verified_runtime() -> tuple[Path, str]:
     root = _release_root()
     location = root / BUNDLED_BINARY
     message = f"GX requires its bundled Codex App Server {profiles.CODEX_VERSION} at {location}"
@@ -62,8 +62,17 @@ def resolve() -> Path:
     if not S_ISREG(stat.st_mode) or not os.access(binary, os.X_OK):
         raise CodexRuntimeUnavailable(f"{message}; the installed file is not executable.")
     identity = (stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns)
-    _check_version(binary, identity, profiles.CODEX_VERSION)
-    return binary
+    return binary, _check_version(binary, identity, profiles.CODEX_VERSION)
+
+
+def resolve() -> Path:
+    """Return an absolute, version-checked path inside the selected release."""
+    return _verified_runtime()[0]
+
+
+def verified_version() -> str:
+    """Reuse the same observed version as resolve() while the file is unchanged."""
+    return _verified_runtime()[1]
 
 
 def resolve_text() -> str:

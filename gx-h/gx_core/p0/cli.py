@@ -12,6 +12,7 @@ import uuid
 
 from .. import config
 from ..domain import ids, machines
+from ..hostobs import host_policy
 from ..hostobs.app_server_client import AppServerDisconnected, AppServerTimeout
 from ..errors import OutcomeUnknown
 from ..native_release import native_state, ReleaseStateError
@@ -124,6 +125,7 @@ def start(conn, directory, spec, *, run_key=None, run_id=None):
     if current:
         if store.loads(current, "inputs_json")["inputs"]["p0_spec"] != spec:
             raise ValueError("This state already belongs to a different project specification")
+        host_policy.require_p0_runtime(current)
         run_key = current["run_key"]
     mode = run_mode.for_run(current) if current is not None else run_mode.for_start(spec)
     return mode.start_project(conn, directory, spec, run_key, current)
@@ -193,6 +195,7 @@ def change_state(conn, run, action):
     if run["status"] in machines.terminal_states("run") or (action == "pause") == (run["status"] == "PAUSED"):
         return
     if action == "continue":
+        host_policy.require_p0_runtime(run)
         from .replan import prepare_replan
         prepare_replan(conn, run["run_id"])
     service.run_control(context(conn), {"run_id": run["run_id"], "action": action,
@@ -212,6 +215,8 @@ def _run_until_stopped(conn, directory, rid, timeout, listener):
         driver = None
         try:
             run = project(conn, rid)
+            if run["status"] not in machines.terminal_states("run"):
+                host_policy.require_p0_runtime(run)
             if run_mode.for_run(run).needs_bootstrap(conn, rid):
                 start(conn, directory, store.loads(run, "inputs_json")["inputs"]["p0_spec"], run_id=rid)
             driver = Driver(conn, directory, rid)

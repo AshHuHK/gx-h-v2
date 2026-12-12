@@ -329,6 +329,25 @@ class DurableRoots(unittest.TestCase):
         sent["dynamicTools"][0]["inputSchema"]["type"] = "array"
         self.assertNotEqual(ids.sha256_of_obj(sent["dynamicTools"]), observed())
 
+    def test_resume_checks_release_before_replan_or_unpause(self):
+        from gx_core.hostobs import host_policy
+        from gx_core.p0 import cli
+        for version, digest in [("0.169.0", host_policy.p0_runtime_identity()),
+                                (profiles.CODEX_VERSION, "different")]:
+            with self.subTest(version=version):
+                selection = dict(source=host_policy.P0_SOURCE, host_version=version, identity_sha256=digest)
+                self.conn.execute("UPDATE runs SET host_json=?, status='PAUSED' WHERE run_id=?",
+                                  (json.dumps(dict(kind="codex", policy_selection=selection)), self.run))
+                row = self.conn.execute("SELECT * FROM runs WHERE run_id=?", (self.run,)).fetchone()
+                before = self.conn.total_changes
+                with patch("gx_core.p0.replan.prepare_replan") as prepare, \
+                     patch.object(cli.service, "run_control") as control:
+                    with self.assertRaisesRegex(ScopeDenied, "original GX"):
+                        cli.change_state(self.conn, row, "continue")
+                    prepare.assert_not_called()
+                    control.assert_not_called()
+                self.assertEqual(self.conn.total_changes, before)
+
     def test_other_release_does_not_resume_via_installed_binary(self):
         from gx_core.hostobs import host_policy
         for version, digest in [("0.169.0", host_policy.p0_runtime_identity()),

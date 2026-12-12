@@ -289,12 +289,7 @@ class Roots:
     def __enter__(self):
         from .profiles import CODEX_VERSION, app_server_argv, clash_env
         provider = host_policy.p0_provider_for_run(self.run)
-        selection = json.loads(self.run["host_json"] or "{}").get("policy_selection", {})
-        if selection.get("source") == host_policy.P0_SOURCE and (
-            selection.get("host_version") != CODEX_VERSION
-            or selection.get("identity_sha256") != host_policy.p0_runtime_identity()
-        ):
-            raise ScopeDenied("Resume this Run in its original GX and Codex release")
+        selection = host_policy.require_p0_runtime(self.run)
         document = json.loads(self.run["agent_policy_json"] or "{}")
         routes = document.get("p0_role_profiles", {})
         seat_rules = document.get("p0_seat_rules", {})

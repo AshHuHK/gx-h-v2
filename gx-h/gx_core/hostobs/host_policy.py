@@ -12,7 +12,7 @@ from pathlib import Path
 from typing import Any, Mapping
 from .. import config, contracts
 from ..domain import ids
-from ..errors import ContentHashMismatch, SchemaInvalid
+from ..errors import ContentHashMismatch, SchemaInvalid, ScopeDenied
 from . import policy
 
 CODEX_POLICY_PATH = contracts.CONFIG_DIR / "role_policy.codex.json"
@@ -299,6 +299,18 @@ def p0_runtime_identity():
     from . import codex_pin
     return ids.sha256_of_obj({"client": P0_SOURCE, "protocol": codex_pin.TAG,
                               "binary": codex_pin.BINARY_SHA256, "schema": codex_pin.SCHEMA_SHA256})
+
+
+def require_p0_runtime(run):
+    """Reject a mismatched release before resuming a pinned Run or opening its host."""
+    from ..p0 import profiles
+    selection = json.loads(run["host_json"] or "{}").get("policy_selection", {})
+    if selection.get("source") == P0_SOURCE and (
+        selection.get("host_version") != profiles.CODEX_VERSION
+        or selection.get("identity_sha256") != p0_runtime_identity()
+    ):
+        raise ScopeDenied("Resume this Run in its original GX and Codex release")
+    return selection
 
 
 def p0_host():

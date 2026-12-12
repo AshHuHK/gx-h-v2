@@ -23,6 +23,27 @@ class DeploymentTests(unittest.TestCase):
                 self.assertEqual(profiles.app_server_argv(provider="openai")[0], "/release/vendor/codex")
             installed.assert_called_once_with()
 
+    def test_status_reuses_verified_version_for_unchanged_executable(self):
+        from hashlib import sha256
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+        with TemporaryDirectory() as tmp:
+            binary = Path(tmp) / codex_runtime.BUNDLED_BINARY
+            binary.parent.mkdir(parents=True)
+            binary.write_bytes(b"fixture")
+            binary.chmod(0o700)
+            response = SimpleNamespace(returncode=0, stdout=f"codex-cli {profiles.CODEX_VERSION}\n")
+            with patch.object(codex_runtime, "_release_root", return_value=Path(tmp)), \
+                 patch.object(codex_runtime.codex_pin, "BINARY_SHA256", sha256(b"fixture").hexdigest()), \
+                 patch.object(codex_runtime.subprocess, "run", return_value=response) as launch:
+                self.assertEqual(deployment._version({}), profiles.CODEX_VERSION)
+                self.assertEqual(deployment._version({}), profiles.CODEX_VERSION)
+                self.assertEqual(launch.call_count, 1)
+                binary.write_bytes(b"changed binary")
+                with self.assertRaises(codex_runtime.CodexRuntimeUnavailable):
+                    deployment._version({})
+                self.assertEqual(launch.call_count, 1)
+
     def test_candidate_verifies_binary_before_start(self):
         from pathlib import Path
         from tempfile import TemporaryDirectory

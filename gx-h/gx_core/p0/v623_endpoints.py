@@ -8,6 +8,8 @@ from . import v621_metrics
 POLICY = "gx.evidence/6.2.3"
 REPORT = "gx.v623.module_report_bundle.1"
 PAGE = "gx.v623.endpoint_page/1"
+COMPACT_PAGE = "gx.v623.endpoint_compact/1"
+COMPACT_GAP = "gx.v623.endpoint_gap/1"
 PAGE_BYTES = 4096
 
 
@@ -15,9 +17,9 @@ def size(value):
     return len(ids.canonical_json(value).encode("utf-8"))
 
 
-def registered(conn, run_id, source_ref):
+def registered(conn, run_id, source_ref, *, checks=None):
     """The caller checks visibility. Match the immutable Job or published report in this Run."""
-    return [m for m in v621_metrics._cited(conn, run_id, [source_ref])
+    return [m for m in v621_metrics._cited(conn, run_id, [source_ref], checks=checks)
             if m.get("schema") == v621_metrics.SCHEMA]
 
 
@@ -142,13 +144,80 @@ def comparison_keys(conn, metrics, comparisons):
     return matched
 
 
-def page(conn, run_id, source, start):
+def restore_metrics(body):
+    """Decode one confirmed compact page. A gap or a partial page is never a proof."""
+    invalid = SchemaInvalid("Incomplete or inconsistent compact endpoint page")
+    if not isinstance(body, dict) or body.get("schema") != COMPACT_PAGE:
+        raise invalid
+    common, parts = body.get("metric_common"), body.get("metric_parts")
+    rows, source = body.get("endpoint_rows"), body.get("source_ref")
+    start, total = body.get("endpoint_offset"), body.get("endpoint_total")
+    if (not isinstance(common, dict) or not isinstance(parts, list) or not isinstance(rows, list)
+            or len(parts) != len(rows) or not isinstance(source, str) or not source
+            or type(start) is not int or type(total) is not int or not 0 <= start <= total
+            or bool(rows) != (start < total) or start + len(rows) > total):
+        raise invalid
+    end = start + len(rows)
+    if "next_endpoint_offset" not in body or body["next_endpoint_offset"] != (end if end < total else None):
+        raise invalid
+    metrics = []
+    for row, part in zip(rows, parts, strict=True):
+        if not isinstance(row, dict) or not isinstance(part, dict) or common.keys() & part.keys():
+            raise invalid
+        m = {**common, **part}
+        key, ref = row.get("key"), m.get("metric_ref")
+        # Aliases and optional object labels were assigned over the entire source, not this slice.
+        if (m.get("schema") != v621_metrics.SCHEMA or "raw_value" not in m
+                or not isinstance(key, str) or len(key) < 12 or not isinstance(ref, str)
+                or not ref.startswith("metric_" + key) or row.get("cite") != source + "#" + key
+                or any(field not in m or row.get(k) != m[field]
+                       for k, field in (("id", "metric_id"), ("value", "display"), ("unit", "unit")))
+                or ("object" in row and row["object"] != row_object_label(m))
+                or ("conditions" in row) != bool(m.get("condition_source_pointer"))
+                or ("conditions" in row and ids.canonical_json(row["conditions"]) != ids.canonical_json(m.get("conditions")))):
+            raise invalid
+        metrics.append(m)
+    return metrics
+
+
+def _compact_page(source, start, rows, metrics):
+    total = len(metrics)
+    header = dict(source_ref=source, endpoint_offset=start, endpoint_total=total)
+    best = None
+    for end in range(min(start + 1, total), total + 1):
+        selected = metrics[start:end]
+        # Recompute when a new row moves formerly shared fields back into every part.
+        # Canonical bytes distinguish false, 0 and 0.0, and absence differs from null.
+        common = {k: v for k, v in selected[0].items()
+                  if all(k in m and ids.canonical_json(m[k]) == ids.canonical_json(v)
+                         for m in selected[1:])} if selected else {}
+        candidate = dict(header, schema=COMPACT_PAGE, endpoint_rows=rows[start:end], metric_common=common,
+                         metric_parts=[{k: v for k, v in m.items() if k not in common} for m in selected],
+                         next_endpoint_offset=end if end < total else None)
+        if size(candidate) > PAGE_BYTES:
+            break
+        best = candidate
+    if best is None:
+        return dict(header, schema=COMPACT_GAP, reason="endpoint_too_large", delivered=False,
+                    next_endpoint_offset=start + 1 if start + 1 < total else None)
+    # Check the exact registered details once, before persisting and authenticating the wire bytes.
+    original = metrics[start:start + len(best["endpoint_rows"])]
+    if ids.canonical_json(restore_metrics(best)) != ids.canonical_json(original):
+        raise SchemaInvalid("Compact endpoint page lost registered detail")
+    return best
+
+
+def page(conn, run_id, source, start, *, view=None):
     if type(start) is not int or start < 0:
         raise SchemaInvalid("endpoint_offset must be a nonnegative row offset")
+    if view is not None and view != "compact":
+        raise SchemaInvalid("Unknown endpoint view")
     metrics = registered(conn, run_id, source)
     if start > len(metrics):
         raise SchemaInvalid("endpoint_offset exceeds the number of registered endpoints")
     rows = compact_rows(metrics, source_ref=source)
+    if view == "compact":
+        return _compact_page(source, start, rows, metrics)
     result = dict(schema=PAGE, source_ref=source, endpoint_offset=start, endpoint_total=len(rows),
                   endpoint_rows=[], verified_metrics=[], next_endpoint_offset=None)
     for i in range(start, min(start + 3, len(rows))):

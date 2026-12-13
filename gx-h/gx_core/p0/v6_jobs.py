@@ -134,22 +134,29 @@ def _forbid_derived_on_prediction_ports(conn, run_id, capability, method, roles,
             )
 
 
-def validate_node(conn, run_id, spec, *, node_ids=(), limits=None, pending_bindings=None, budget_ref=None,
-                  visible_refs=(), material_dependencies=()):
-    """Check the declared call before adoption. The decision owner checks reference visibility."""
+def authorized_method(conn, run_id, spec, pending_bindings=None):
+    """Resolve the exact active method under the Goal or a scoped binding."""
     capability = spec["capability"]
     local = module_methods.for_spec(conn, run_id, spec)
     if local is None and pending_bindings and capability in pending_bindings:
         local = pending_bindings[capability]
     execution.check_capability(conn, run_id, capability, module_binding=local)
     view = registry.candidate(conn, capability)
-    method = view["manifest"]
     goal = conn.execute("SELECT capabilities_json FROM v6_goals WHERE run_id=?", (run_id,)).fetchone()
     catalog = json.loads(goal[0]) if goal else {}
     expected = local["descriptor"]["portable_sha256"] if local else catalog.get(capability)
     if expected != shipped.portable_digest(view["bundle"]):
         raise SchemaInvalid("Capability differs from this Goal's granted content pin")
     registry.active_view(conn, view, run_id=run_id, module_binding=local)
+    return view, local
+
+
+def validate_node(conn, run_id, spec, *, node_ids=(), limits=None, pending_bindings=None, budget_ref=None,
+                  visible_refs=(), material_dependencies=()):
+    """Check the declared call before adoption. The decision owner checks reference visibility."""
+    capability = spec["capability"]
+    view, local = authorized_method(conn, run_id, spec, pending_bindings)
+    method = view["manifest"]
     producers = dict(node_ids)
     ports = _ports(spec)
     for index, name in ports.items():
@@ -348,6 +355,7 @@ def confirmed_result_identity(conn, node_id, proof, *, verify_inputs=False):
     if (ids.sha256_of_obj(identity) != attempt["attempt_key"] or attempt["attempt_key"] != attempt["exec_key"]
             or attempt["exec_key"] != owner.get("exec_key")
             or identity["capability"] != f"{method['id']}@{method['version']}"
+            or ("science_contract" in identity and identity["science_contract"] != admission.get("science_contract"))
             or (identity["version"] == 1 and identity.get("module_provider")
                 != admission.get("module_capability", {}).get("plugin"))
             or (identity["version"] == 2 and (identity["provider"] != admission.get("execution_provider")
@@ -566,7 +574,7 @@ def execution_provider(conn, run_id, cap, module_binding):
     return goal_plugins.effective_provider(descriptor)
 
 
-def method_identity(conn, run_id, cap, method, entries, params, *, module_binding=None):
+def method_identity(conn, run_id, cap, method, entries, params, *, science_contract=None, module_binding=None):
     runtime = environments.require_ready(conn, method["env_id"])
     resources = manifest.effective_resources(method["manifest"], {})
     env = execution._runtime(runtime, resources, {})
@@ -583,6 +591,10 @@ def method_identity(conn, run_id, cap, method, entries, params, *, module_bindin
         **({"required_data_sha256": required_data_pins(method["manifest"]["required_data"], site_snapshots=current)}
            if method["manifest"].get("required_data") else {}),
     }
+    # Earlier admissions lost explicit opt-outs. Isolate those jobs for both
+    # graph reuse and recipe calibration, keeping all other keys stable.
+    if science_contract == {}:
+        identity["science_contract"] = {}
     if not current:
         return identity
     declared = method["manifest"]
@@ -727,7 +739,8 @@ def _check_bound_edge(conn, run_id, cap, edge, *, member_id):
 
 
 def bind_inputs(conn, run_id, cap, method, refs, parameters, *, writable, module_binding=None, visible_refs=(),
-                condition_inputs=None, science_contract=None, graph_inputs=None, bound_edges=None, input_role_order=None):
+                condition_inputs=None, science_contract=None, graph_inputs=None, bound_edges=None, input_role_order=None,
+                admission_binding=None):
     declared = method["manifest"]
     params = manifest.effective_parameters(declared, parameters)
     provider = goal_plugins.method(conn, run_id, cap, module_binding=module_binding)
@@ -789,12 +802,22 @@ def bind_inputs(conn, run_id, cap, method, refs, parameters, *, writable, module
         input_domain.require(domains, bound, input_domain.InputFacts(storage.artifact_service(conn), run_id), resolved=True)
     if writable:
         from .consensus_inputs import bind_cohorts, confirmed_view
-        contract = goal_plugins.science_contract(provider, cap)
-        if not contract and not getattr(provider, "science_contract", None):
-            from adapters.scientific.enzyme_claims import bound_epistasis_contract
-            facts = input_domain.InputFacts(storage.artifact_service(conn), run_id)
-            contract = bound_epistasis_contract(declared["outputs"], bound,
-                lambda role: facts.fields(bound[role], facts.describe(bound[role])))
+        contribution = goal_plugins.declared_contract(provider, cap)
+        has_hook = contribution is not None
+        explicit_empty = has_hook and contribution == {}
+        if has_hook:
+            contract = contribution
+        else:
+            from adapters.scientific.method_contracts import bound_compatible_contract
+            facts = None
+
+            def read_input(role):
+                nonlocal facts
+                if facts is None:
+                    facts = input_domain.InputFacts(storage.artifact_service(conn), run_id)
+                return facts.fields(bound[role], facts.describe(bound[role]))
+
+            contract = bound_compatible_contract(cap, declared, bound, read_input)
         view_pins = {}
         delivered = bind_cohorts(conn, run_id, cap, bound, projections=view_pins, contract=contract)
         for role in bound.keys() | delivered.keys() | view_pins.keys():
@@ -809,7 +832,9 @@ def bind_inputs(conn, run_id, cap, method, refs, parameters, *, writable, module
             condition_inputs.update(view_pins)
         for role, pin in view_pins.items():
             edges[role] = replace(edges[role], projections=[*(edges[role].projections or ()), dict(pin)])
-        if science_contract is not None:
+        if admission_binding is not None and science_contract is None:
+            science_contract = {}
+        if science_contract is not None and not explicit_empty:
             science_contract.update(contract)
             criteria_ref = bound.get(contract.get("criteria_role", "evaluation_criteria"))
             target_ref = bound.get(contract.get("target_role"))
@@ -826,20 +851,19 @@ def bind_inputs(conn, run_id, cap, method, refs, parameters, *, writable, module
                     pass
             if criteria_ref and target_ref:
                 science_contract["target_spec_sha256"] = assets.describe(target_ref)["sha256"]
-                if science_contract.get("required_claims") or not getattr(provider, "science_contract", None):
-                    from adapters.scientific.method_contracts import closure_window, frozen_requirements
+                if science_contract.get("required_claims") or not has_hook:
+                    from adapters.scientific.method_contracts import binding_context
                     try:
                         target = assets.read_json(target_ref)
                     except SchemaInvalid:
                         target = {}
-                    if isinstance(target, dict):
-                        declared_chemistry = (target.get("design_constraints") or {}).get("chemistry")
-                        if closure_window(criteria, declared_chemistry):
-                            chemistry = "head_to_tail_amide"
-                        if not getattr(provider, "science_contract", None):
-                            science_contract["required_claims"] = frozen_requirements(contract, criteria, target)
+                    chemistry, updates = binding_context(
+                        criteria, target, legacy_contract=None if has_hook else contract)
+                    science_contract.update(updates)
             from .v62_outputs import freeze_claim_bindings
             freeze_claim_bindings(conn, science_contract, bound, declared.get("outputs", ()), chemistry=chemistry, criteria=criteria)
+        if admission_binding is not None and (explicit_empty or science_contract):
+            admission_binding["science_contract"] = science_contract
     if bound_edges is not None:
         bound_edges.update(edges)
     return bound, params
@@ -952,6 +976,22 @@ def _binding_materials(conn, run_id, branch, dependencies, visible):
     return materials
 
 
+def condition_parameters(conn, rid, branch, spec, local, params, entries, projections):
+    """Preview and execution use the same unit conversions under frozen research versions."""
+    from . import design_charter
+    versions = spec.get("research_versions")
+    units = {}
+    if versions and "research_conditions" in versions:
+        descriptors = [local["descriptor"]] if local else goal_plugins.catalog(conn, rid)
+        units = next((d.get("parameter_units", {}) for d in descriptors
+                      if d["capability_version"] == spec["capability"]), {})
+    subscription = design_charter.condition_slice(conn, branch, versions, entries, params,
+                                                   projections, parameter_units=units)
+    subscribed = (subscription or {}).get("subscribed", {})
+    params.update({k: v["bound_parameter"] for k, v in subscribed.items() if "bound_parameter" in v})
+    return subscription
+
+
 def _compile(conn, node, refs, *, graph_inputs=None):
     from . import consumption_gate, fault_triage
 
@@ -969,11 +1009,11 @@ def _compile(conn, node, refs, *, graph_inputs=None):
         return _binding_materials(conn, node["run_id"], node["branch_id"], spec.get("depends_on", ()), granted)
 
     condition_inputs = {}
-    science_contract = {}
+    binding = {}
     bound_edges = {}
     inputs, params = bind_inputs(conn, node["run_id"], cap, method, refs, spec["parameters"], writable=True,
                                  module_binding=local, visible_refs=material_scope, condition_inputs=condition_inputs,
-                                 science_contract=science_contract, graph_inputs=graph_inputs, bound_edges=bound_edges,
+                                 admission_binding=binding, graph_inputs=graph_inputs, bound_edges=bound_edges,
                                  input_role_order=spec.get("input_role_order"))
 
     raw_req = fault_triage.requested_slots_for_node(conn, node["node_id"])
@@ -1011,19 +1051,19 @@ def _compile(conn, node, refs, *, graph_inputs=None):
         namespace=f"{node['run_id']}/v6/inputs", run_id=node["run_id"], entries=entries
     ).artifact_ref
     entries = artifacts.read_input_manifest(inputs_ref)["entries"]
-    from . import design_charter
-    versions = spec.get("research_versions")
-    units = {}
-    if versions and "research_conditions" in versions:
-        descriptors = [local["descriptor"]] if local else goal_plugins.catalog(conn, node["run_id"])
-        units = next((d.get("parameter_units", {}) for d in descriptors if d["capability_version"] == cap), {})
-    subscription = design_charter.condition_slice(conn, node["branch_id"], versions, entries, params,
-                                                   condition_inputs, parameter_units=units)
+    subscription = condition_parameters(conn, node["run_id"], node["branch_id"], spec, local, params, entries,
+                                        condition_inputs)
     subscribed = (subscription or {}).get("subscribed", {})
-    params.update({k: v["bound_parameter"] for k, v in subscribed.items() if "bound_parameter" in v})
-    identity = method_identity(conn, node["run_id"], cap, method, entries, params, module_binding=local)
+    identity = method_identity(conn, node["run_id"], cap, method, entries, params, module_binding=local,
+                               science_contract=binding.get("science_contract"))
     if identity["version"] == 2:
         identity.update(_reuse_scope(conn, node, refs, identity))
+        # A branch-local digest alone can alias two distinct observation objects.
+        # Pin both previews and replacements, so the same publication still reuses.
+        if "private_branch" in identity and any(
+                "observable" in metric and "conditions" in metric
+                for out in method["manifest"]["outputs"] for metric in out.get("metric_specs", {}).values()):
+            identity["observation_inputs"] = inputs
     elif spec.get("independent_repeat"):
         identity["independent_node"] = node["node_id"]
     if condition_inputs and "public_inputs" in identity:
@@ -1043,18 +1083,21 @@ def _compile(conn, node, refs, *, graph_inputs=None):
             identity = original["identity"]
             params = identity["parameters"]
             inputs_ref = original["input_manifest_ref"]
+    if "equivalent_to" in spec:
+        from . import observation_equivalence
+        observation_equivalence.check_dispatch(conn, node["run_id"], spec, method, inputs, params, local)
     exec_key = ids.sha256_of_obj(identity)
     plan_key = ids.sha256_of_obj(
         {"run": node["run_id"], "graph": node["version"], "node": node["node_id"], "spec": spec}
     )
-    binding = {
+    binding.update({
         "v6_node_id": node["node_id"],
         "node_id": node["node_id"],
         "decision_ref": node["decision_ref"],
         "branch_id": node["branch_id"],
         "plan_key": plan_key,
         "exec_key": exec_key,
-    }
+    })
     input_edges = []
     for index, entry in enumerate(entries):
         role, ref = entry["role"], entry["artifact_ref"]
@@ -1062,8 +1105,6 @@ def _compile(conn, node, refs, *, graph_inputs=None):
             "role": role, "source_artifact_ref": ref, "consumption_path": "direct_artifact_ref"})
         input_edges.append(replace(edge, manifest_entry_index=index, artifact_ref=ref).record())
     binding["input_edges"] = input_edges
-    if science_contract:
-        binding["science_contract"] = science_contract
     if subscription:
         binding["research_condition_slice"] = subscription
     if original:
@@ -1323,9 +1364,10 @@ def _consume(conn, node):
     cpu_queue.admitted(conn, f"job:{node['run_id']}:{node['operation_key']}")
 
 
-def _finish(conn, node, status, *, result=None, job_id=None, source=None, job_status=None, reason=None, evidence=None, condition=None, dependency=None, failure_detail=None):
+def _finish(conn, node, status, *, result=None, job_id=None, source=None, job_status=None, reason=None,
+            evidence=None, condition=None, dependency=None, failure_detail=None, receipt_fence=None):
     from . import acquired_material, fault_triage
-    acquisition = None
+    acquisition = observation = None
     if status in ("SUCCEEDED", "REUSED") and job_id and node["status"] != "CANCEL_REQUESTED":
         try:
             acquisition = acquired_material.prepare(conn, node, job_id)
@@ -1333,6 +1375,13 @@ def _finish(conn, node, status, *, result=None, job_id=None, source=None, job_st
                 result = acquisition["artifact_ref"]
         except (ArtifactHashMismatch, ArtifactNotFound, SchemaInvalid, ScopeDenied, ValueError, KeyError) as exc:
             status, result, reason = "FAILED", None, f"Archive acquisition could not be verified: {exc}"
+        spec = json.loads(node["spec_json"])
+        if "equivalent_to" in spec and status != "FAILED":
+            from . import observation_equivalence
+            reference = observation_equivalence.reference_state(conn, node["run_id"], spec)
+            observation = observation_equivalence.settlement(conn, node["run_id"], spec, job_id, reference)
+            if observation["status"] != "confirmed":
+                status, result, reason = "FAILED", None, observation["reason"]
     failure = diagnostics.preserved(conn, node["run_id"], job_id) if job_status == "FAILED" and job_id else None
     incident_out = None
     with _tx(conn, node["run_id"], "settle_node") as tx:
@@ -1341,6 +1390,13 @@ def _finish(conn, node, status, *, result=None, job_id=None, source=None, job_st
             return False
         if current["job_id"] and current["job_id"] != job_id:
             return False
+        if status == "REUSED" and current["status"] != "CANCEL_REQUESTED":
+            if receipt_fence is None:
+                raise SchemaInvalid("Reusing a Job requires a current receipt check")
+            if not receipt_fence.matches(tx, node["run_id"], job_id):
+                return False  # Re-evaluate late receipts and withdrawals outside the writer.
+        if observation and observation_equivalence.reference_state(tx, node["run_id"], spec) != reference:
+            return False  # A new baseline receipt arrived. Recompute outside the writer.
         if condition and current["status"] != "CANCEL_REQUESTED":
             _live(current, "PENDING")
             _module_grant(tx, current, json.loads(current["spec_json"]))
@@ -1397,6 +1453,7 @@ def _finish(conn, node, status, *, result=None, job_id=None, source=None, job_st
                 "branch_id": node["branch_id"],
                 "status": status,
                 "observed_job_status": job_status,
+                **({"observation_equivalence": observation} if observation and status != "CANCELLED" else {}),
                 "decision_ref": node["decision_ref"],
                 "operation_key": node["operation_key"],
                 "job_id": job_id,
@@ -1624,6 +1681,16 @@ def _subscribe(conn, node, source, spec, request, evidence):
     return "subscribed"
 
 
+def _reuse_fence(conn, node, source, request, *, manifest_doc=None, graph_inputs=(), refs=()):
+    """Use the receiver's frozen input bindings for both kinds of adoption."""
+    from . import consumption_gate
+    check = consumption_gate.check_cache_reuse_consumable(
+        conn, node["run_id"], source_node=source, consumer_capability=request["capability_version"],
+        input_refs=refs, bound_entries=_requested_edges(conn, request, graph_inputs),
+        manifest_doc=manifest_doc, member_id=request["parameters"].get("parent_member_id"))
+    return check["receipt_fence"]
+
+
 def _active(conn, node, service):
     """Recover by accepted execution identity. OUTCOME_UNKNOWN keeps its hold and remains active."""
     view = service.status(node["job_id"])
@@ -1639,27 +1706,36 @@ def _active(conn, node, service):
     if view["terminal"]:
         result = None
         status = view["status"]
-        failure = None
+        failure = dependency = receipt_fence = None
         if status == "SUCCEEDED":
             # Use the actual immutable Job completion, even when the package is no longer installed.
-            completion = execution.read_manifest(conn, view["job_id"])["completion"]
+            proof = execution.read_manifest(conn, view["job_id"])
+            completion = proof["completion"]
             result = next((row["artifact_ref"] for row in completion["outputs"]), None)
             if not result:
                 failure = "Job completed without a scientific output"
                 status = "FAILED"
-        accepted = conn.execute("SELECT reused_from FROM v6_job_attempts WHERE node_id=?",
+        accepted = conn.execute("SELECT reused_from, CASE WHEN reused_from IS NOT NULL THEN request_json END "
+                                "FROM v6_job_attempts WHERE node_id=?",
                                 (node["node_id"],)).fetchone()
         subscribed = accepted["reused_from"] if accepted else None
         if subscribed and status == "SUCCEEDED" and node["status"] != "CANCEL_REQUESTED":
-            proof = execution.read_manifest(conn, view["job_id"])
-            output = proof["completion"]["outputs"][0]
+            from . import consumption_gate
+            output = completion["outputs"][0]
             verified = storage.artifact_service(conn).verify(result)
             if (proof["admission"]["owner"].get("node_id") != subscribed
                     or proof["admission"]["owner"].get("exec_key") != node["exec_key"]
                     or not verified["ok"] or verified["observed_sha256"] != output["sha256"]):
                 raise SchemaInvalid("Subscribed Job result differs from its frozen execution")
             execution.require_current(conn, view["job_id"])
-            status = "REUSED"
+            source = {"node_id": subscribed, "job_id": view["job_id"], "result_ref": result}
+            try:
+                receipt_fence = _reuse_fence(conn, node, source, json.loads(accepted[1]))
+                status = "REUSED"
+            except (consumption_gate.ConsumptionEligibilityBlocked, consumption_gate.UpstreamEmptySkip) as exc:
+                # This subscriber has a physical job. The outer exception handler would park it forever.
+                status = "SKIPPED_UPSTREAM_EMPTY" if isinstance(exc, consumption_gate.UpstreamEmptySkip) else "BLOCKED"
+                result, failure, dependency = None, f"{exc.code}: {exc.message}", exc.details
         finished = _finish(
             conn,
             node,
@@ -1669,6 +1745,8 @@ def _active(conn, node, service):
             job_status=view["status"],
             source=subscribed,
             reason=failure,
+            dependency=dependency,
+            receipt_fence=receipt_fence,
         )
         return "settled" if finished else "waiting"
     if view["status"] == "CREATED" and node["status"] == "RUNNING":
@@ -1713,6 +1791,11 @@ def _run_node(conn, node, service, window):
     if refs is None:
         _release_cpu_wait(conn, node)
         return "waiting"
+    if "equivalent_to" in spec:
+        from . import observation_equivalence
+        reference = observation_equivalence.reference_state(conn, node["run_id"], spec)
+        if conflict := observation_equivalence.reference_conflict(conn, node["run_id"], spec, reference):
+            raise SchemaInvalid("The original observation is no longer confirmed", details={"reason": conflict})
     attempt = conn.execute("SELECT * FROM v6_job_attempts WHERE node_id=?", (node["node_id"],)).fetchone()
     if attempt:
         # A parked request retains its real role assignments, and the use of each port, across restarts.
@@ -1785,18 +1868,8 @@ def _run_node(conn, node, service, window):
             raise SchemaInvalid("Compiled attempt is incompatible with the currently installed method")
         if source["status"] == "RUNNING":
             return _subscribe(conn, node, source, spec, request, evidence)
-        # Path 4 hard-check: refuse job cache reuse when the cached result or input is ineligible/CONTRADICTED
-        from . import consumption_gate
-        consumption_gate.check_cache_reuse_consumable(
-            conn,
-            node["run_id"],
-            source_node=dict(source),
-            consumer_capability=spec["capability"],
-            input_refs=refs,
-            bound_entries=_requested_edges(conn, request, graph_inputs),
-            manifest_doc=method["manifest"],
-            member_id=(spec.get("parameters") or {}).get("parent_member_id"),
-        )
+        receipt_fence = _reuse_fence(conn, node, dict(source), request, manifest_doc=method["manifest"],
+                                     graph_inputs=graph_inputs, refs=refs)
         # Hash the original bytes outside a write transaction; adoption retains the original Job identity.
         proof = execution.read_manifest(conn, source["job_id"])
         confirmed_result_identity(conn, source["node_id"], proof, verify_inputs=True)
@@ -1821,6 +1894,7 @@ def _run_node(conn, node, service, window):
                 node,
                 "REUSED",
                 source=source["reused_from"] or source["node_id"],
+                receipt_fence=receipt_fence,
                 evidence=evidence,
                 job_id=source["job_id"],
                 job_status="SUCCEEDED",

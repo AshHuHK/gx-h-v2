@@ -88,7 +88,7 @@ from . import diagnostics
 from . import documents, executor, leases, resource_guard, retained
 from . import limits as limits_mod
 from . import runner as runner_mod
-from .verification import NotApplicable
+from .verification import NotApplicable, schema_coverage
 from .limits import limit_problems  # published here too: planning reads it as service.limit_problems
 
 MACHINE = "job"
@@ -2151,7 +2151,7 @@ class JobService:
                         "sha256": sci_art.sha256,
                         "bytes": sci_art.bytes,
                         "overall_scientific_verdict": sci_receipt_doc.get("overall_scientific_verdict"),
-                        "schema_valid": sci_receipt_doc["schema_validation"]["valid"] is True,
+                        **schema_coverage(sci_receipt_doc),
                     }
                 if to_state == SUCCEEDED:
                     # Whether each coordinate output carries its bound coordinate parents' evaluated atoms, and the

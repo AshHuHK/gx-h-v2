@@ -30,7 +30,7 @@ def _policy(spec):
     effort = spec.get("research_effort", "quick")
     if not isinstance(effort, str) or effort not in _EFFORT:
         raise SchemaInvalid("research_effort must be quick, medium or deep")
-    from . import harness_policy
+    from . import harness_policy, v62_rounds
     autonomous = harness_policy.enabled(spec)
     parallel, rounds = (1, 1) if effort == "quick" and autonomous else _EFFORT[effort]
     overrides = spec.get("module_policy", {})
@@ -41,7 +41,10 @@ def _policy(spec):
             raise SchemaInvalid(f"module_policy.{key} needs an integer >= {_MINIMUM[key]}")
     if effort == "quick" and (overrides or spec.get("research_modules")) and not autonomous:
         raise SchemaInvalid("Select medium or deep effort to delegate research modules")
+    formal = (spec.get("harness_policy") == harness_policy.VERSION and effort in ("medium", "deep")
+              and not spec.get("historical_replay"))
     return {"effort": effort, "max_parallel": parallel, "max_rounds": rounds, **_DEFAULTS, **overrides,
+            **({"round_policy": v62_rounds.FORMAL_ROUNDS} if formal else {}),
             **({"explicit_round_limit": True} if autonomous and "max_rounds" in overrides else {}),
             **({"explicit_module_calls": True} if spec.get("harness_policy") == harness_policy.VERSION else {})}
 
@@ -535,7 +538,7 @@ def project(conn, run_id, brief):
             **({"source_tools": catalog["source_tools"]} if catalog.get("source_tools") else {})}
 
 
-def query(conn, run_id, brief, args):
+def query(conn, run_id, brief, args, *, can_instantiate_recipe=False):
     """Read exact or paginated catalogue records within a GX-authenticated, frozen task scope."""
     if brief.get("run_id") != run_id or not isinstance(args, dict):
         raise ScopeDenied("Catalog request is outside the current Run or tool contract")
@@ -575,7 +578,8 @@ def query(conn, run_id, brief, args):
         raise SchemaInvalid("Catalog offset must be nonnegative and limit between 1 and 40")
     if discovery:
         from . import catalog_index
-        return catalog_index.query(conn, run_id, brief, args, inputs)
+        return catalog_index.query(conn, run_id, brief, args, inputs,
+                                   can_instantiate_recipe=can_instantiate_recipe)
     catalog = inputs.get("research_catalog")
     if not catalog:
         from . import recipe_archive

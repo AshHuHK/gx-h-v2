@@ -1,5 +1,6 @@
 """Keep numerical prose as authored and escalate incorrect formal measurement bindings."""
 import json
+from functools import partial
 from pathlib import Path
 import tempfile
 import unittest
@@ -8,13 +9,17 @@ from acceptance.v622 import test_report_retries as retries, test_reports
 from acceptance.v622.test_close import close_decision
 from acceptance.v62a.interleavings_fixture import Scenario, draft
 from gx_core.artifacts import ArtifactService
-from gx_core.p0 import research_report, v62_lead, v62_reports
+from gx_core.p0 import research_report, v621_metrics, v621_policy, v62_lead, v62_reports
 
 
 class ModuleFindingEvidence(unittest.TestCase):
     def test_unverified_numbers_and_proposed_conditions_are_free_prose(self):
         work = Path(self.enterContext(tempfile.TemporaryDirectory()))
-        study, assets, _, _, output, worker = test_reports.ReportEvidence.measured_output(self, work)
+        # Suffix conversion belongs to template /1. test_atomic_metric_slots covers /2.
+        policy = v621_policy.V623
+        study, assets, _, _, output, worker = test_reports.ReportEvidence.measured_output(
+            self, work, evidence_policy=policy, historical_replay=True)
+        self.assertEqual(v621_metrics.writing_renderer(policy), v621_metrics.SUFFIX_TEMPLATE)
         plan = "下次拟测 1.23 nM"
         prose = "Measured binding 99.7% at 1.23 nM with 42.5 kcal/mol."
         from gx_core.errors import SchemaInvalid
@@ -32,15 +37,15 @@ class ModuleFindingEvidence(unittest.TestCase):
         self.assertIn(prose, [row["text"] for row in record["qualitative_notes"]["findings"]])
         self.assertIn(plan, record["next_steps"])
         self.assertNotIn("99.7", json.dumps(record["findings"]))
-        from gx_core.p0 import v621_metrics
+        render = partial(v621_metrics.render_accepted_text, policy=policy)
         for text in (" in the cohort", " at baseline", " as reported"):
-            self.assertEqual(v621_metrics.render_accepted_text("{{metric:coverage}}" + text, [metric]),
+            self.assertEqual(render("{{metric:coverage}}" + text, [metric]),
                              metric["display"] + text)
         length = {**metric, "metric_id":"length", "unit":"nm", "raw_value":"1", "display":"1 nm"}
-        self.assertIn("Unresolved metric", v621_metrics.render_accepted_text("{{metric:length}} nm²", [length]))
-        self.assertEqual(v621_metrics.render_accepted_text("{{metric:length}} nm", [length]), "1 nm")
-        self.assertIn("Unresolved metric", v621_metrics.render_accepted_text("{{metric:coverage}} nanomolar.", [metric]))
-        self.assertEqual(v621_metrics.render_accepted_text("{{metric:length}} centimeter.", [length]),
+        self.assertIn("Unresolved metric", render("{{metric:length}} nm²", [length]))
+        self.assertEqual(render("{{metric:length}} nm", [length]), "1 nm")
+        self.assertIn("Unresolved metric", render("{{metric:coverage}} nanomolar.", [metric]))
+        self.assertEqual(render("{{metric:length}} centimeter.", [length]),
                          "0.0000001 centimeter.")
         self.assertFalse(study.rows("SELECT 1 FROM p0_product_repairs"))
 

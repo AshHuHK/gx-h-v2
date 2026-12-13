@@ -207,7 +207,7 @@ def require_target(conn, run_id, macro):
 
 
 def expand(conn, run_id, definition, digest, arguments, answer, *, visible_refs=None):
-    from . import v62_outputs, v62_reports
+    from . import v62_outputs, v62_reports, v62_rounds
     macro = definition["macro"]
     offers = require_target(conn, run_id, macro)
     slots = {step["slot"]: step for step in definition["steps"]}
@@ -246,12 +246,20 @@ def expand(conn, run_id, definition, digest, arguments, answer, *, visible_refs=
         held = Holdout(conn, bindings[evaluation["holdout_input"]])
     calls, pending = [], []
     # Rounds display chronology; an existing commission is returned without a new open call.
-    number = conn.execute("SELECT COALESCE(MAX(round),0)+1 FROM v62_modules WHERE run_id=?", (run_id,)).fetchone()[0]
+    policy = v62_rounds._policy(conn, run_id)
+    if policy and policy.formal:
+        number = v62_rounds.opening_number(conn, run_id, recipe=True)
+    else:
+        number = conn.execute("SELECT COALESCE(MAX(round),0)+1 FROM v62_modules WHERE run_id=?", (run_id,)).fetchone()[0]
+    existing_modules = {r["module_instance_id"]: r for r in conn.execute(
+        """SELECT module_instance_id,grant_json FROM v62_modules WHERE run_id=? AND goal_version=?
+           AND module_instance_id IN (SELECT value FROM json_each(?))""",
+        (run_id, version, ids.canonical_json(list(aliases.values()))))}
     for module in macro["modules"]:
         slot = module["slot"]
         tools, options = offers[slot]
         key, mid = keys[slot], aliases[slot]
-        existing = conn.execute("SELECT grant_json FROM v62_modules WHERE run_id=? AND module_instance_id=?", (run_id, mid)).fetchone()
+        existing = existing_modules.get(mid)
         selected = []
         for port in module["inputs"]:
             if "input" in port:
@@ -328,6 +336,8 @@ def expand(conn, run_id, definition, digest, arguments, answer, *, visible_refs=
         answer["instance_key"] = "recipe-" + identity
         existing = research_joins.lookup(conn,run_id,answer["instance_key"])
         if existing:
+            if policy and policy.formal:
+                recipe_instances.resume_rounds(conn, run_id, version, existing, aliases, calls)
             answer["logical_join"] = {key:existing[key] for key in ("key","revision","state","registration_event","outcome_event")}
         answer["instructions"] = answer["adoption"] = ("Previewing is read-only. Adopt with adopt=true or submit an issued module commission "
                               "or computation. GX then watches the named dependencies even for producers not yet born. "

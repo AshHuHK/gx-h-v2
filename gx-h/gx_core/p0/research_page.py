@@ -41,10 +41,20 @@ def _target(item, zh):
     else:
         statement = item["statement"]
     op = {"eq":"=", "ge":"≥", "gt":">", "le":"≤", "lt":"<"}.get(p.get("operator"), p.get("operator"))
+    unit_shown = False
     if op is not None and "threshold" in p:
         unit = method.get("unit")
-        rule = f"{op} {p['threshold']}" + (f" {unit}" if unit and unit != "1" else "")
+        unit_shown = bool(unit and unit != "1")
+        rule = f"{op} {p['threshold']}" + (f" {unit}" if unit_shown else "")
         statement += f" ({rule})"
+    if p.get("external_endpoint"):
+        from .report_view import external_qualifiers
+        qualifiers = external_qualifiers(p)
+        context = [p.get("measurement_schema"), p.get("observable"), *(
+            f"{k}={v}" for k, v in qualifiers.items() if k != "unit" or not unit_shown)]
+        parts = list(filter(None, context))
+        if parts:
+            statement += " · " + " · ".join(parts)
     return statement
 
 
@@ -62,25 +72,28 @@ def _action_text(action, limit=None):
 
 
 def _block_thresholds(predictions, zh):
-    rules = []
-    for item in predictions:
+    entries = []
+    endpoints = set()
+    for item in sorted(predictions, key=lambda row: row["registration"]["event_id"]):
         method = item["prediction"].get("method") or {}
         p = method.get("parameters", {})
         if method.get("metric_id") not in ("missed_present", "blocks_missed_observed"):
             continue
         if all(k in p for k in ("endpoint","effect_minimum","zero_limit","minimum_evaluable")):
-            rules.append((p["endpoint"],p["effect_minimum"],p["zero_limit"],p["minimum_evaluable"]))
-    parts = []
-    for endpoint,e,z,k in dict.fromkeys(rules):
-        if endpoint not in ("angle_deg","rmsd_A"):
-            continue
-        unit = "°" if endpoint == "angle_deg" else " Å"
-        name = ("角度" if zh else "angle") if endpoint == "angle_deg" else "RMSD"
-        parts.append(f"{name} {e}{unit}/{z}{unit} (≥{k})")
-    if not parts or len(parts) > 2:
+            endpoint = p["endpoint"]
+            if endpoint not in ("angle_deg","rmsd_A"):
+                continue
+            unit = "°" if endpoint == "angle_deg" else " Å"
+            name = ("角度" if zh else "angle") if endpoint == "angle_deg" else "RMSD"
+            endpoints.add(endpoint)
+            entries.append((item["registration"]["event_id"], f"{name} {p['effect_minimum']}{unit}/{p['zero_limit']}{unit} (≥{p['minimum_evaluable']})"))
+    if not entries:
         return ""
     prefix = "效应/近零阈值（最少可评窗口）" if zh else "Effect/near-zero cutoffs (minimum evaluable blocks) "
-    return prefix + ", ".join(parts) + "."
+    unique = list(dict.fromkeys(desc for _, desc in entries))
+    if len(unique) <= len(endpoints):
+        return prefix + ", ".join(unique) + "."
+    return prefix + "; ".join(f"{event_id}: {desc}" for event_id, desc in entries) + "."
 
 
 def _cell(text):
@@ -479,16 +492,8 @@ def page(report, *, regions=None):
     if predictions:
         lines.extend([tr("## Original predictions", "## 原始预测"), "",
                       tr("| Prediction | Verdict | Observed |", "| 登记预测 | 原判决 | 实测 |"), "|---|---|---|"])
-        # When many hypotheses compete for space, keep counterexamples and unresolved predictions visible.
-        priority = {"opposed":0, "mixed":1, "undetermined":2, "supported":3}
-        def metric(p):
-            return (p["prediction"].get("method") or p["prediction"].get("external_endpoint") or {}).get("metric_id")
-        opposed = {metric(p) for p in predictions if p["assessments"][-1].get("direction") == "opposed"}
-        # Include a directly comparable positive outcome alongside counterexamples when space permits.
-        selected = sorted(predictions, key=lambda p: (
-            priority.get(p["assessments"][-1].get("direction"), 2),
-            p["assessments"][-1].get("direction") == "supported" and metric(p) not in opposed))[:6]
-        for p in sorted(selected, key=lambda item: item["registration"]["event_id"]):
+        # A full export has no native brief budget. Keep every registered rule.
+        for p in sorted(predictions, key=lambda item: item["registration"]["event_id"]):
             assessment = p["assessments"][-1]
             verdict = titles.get(assessment.get("direction"), tr("Undetermined", "未定"))
             if p["classification"] in ("historical_replay", "contains_retrospective_evidence"):
@@ -498,12 +503,12 @@ def page(report, *, regions=None):
             if any(revision["prediction"] != p["prediction"] for revision in p.get("revisions", [])):
                 verdict += tr(" · later rule revised", " · 后续判据有修订")
             lines.append(f"| {criterion} · {_cell(_target(p, zh))} | {verdict} | {_cell(observation)} |")
-        if len(predictions) > len(selected):
+        if len(predictions) > 6:
             directions = [p["assessments"][-1].get("direction", "undetermined") for p in predictions]
             totals = ", ".join(f"{directions.count(k)} {name}" for k,name in titles.items() if k in directions)
-            lines.extend(["", tr(f"All {len(predictions)} original predictions: {totals}. See the full record.",
-                                 f"全部 {len(predictions)} 项原预测中，{totals}。其余见完整记录。")])
-        thresholds = _block_thresholds(selected, zh)
+            lines.extend(["", tr(f"All {len(predictions)} original predictions · {totals}.",
+                                 f"共 {len(predictions)} 项原预测，{totals}。")])
+        thresholds = _block_thresholds(predictions, zh)
         if thresholds:
             lines.extend(["", thresholds])
         revisions = sum(len(p.get("revisions", [])) for p in predictions)
@@ -553,10 +558,10 @@ def page(report, *, regions=None):
                 f"执行情况：共执行 {ex_n} 项作业（成功 {ok_n} 项，技术失败 {tf_n} 项；状态={ex_st}）。",
             )
             sup_line = tr(
-                f"Evidence support: {sup_cls}.",
-                f"证据支持：{sup_cls}。",
+                f"Closure category · {sup_cls}. See the Lead decision for the scientific conclusion.",
+                f"结算类别 · {sup_cls}。科学结论见 Lead 的结题判断。",
             )
-        lines.extend([tr("## Execution and Evidence Support", "## 执行情况与证据支持"), "", f"- {exec_line}", f"- {sup_line}", ""])
+        lines.extend([tr("## Execution and closure", "## 执行与结算"), "", f"- {exec_line}", f"- {sup_line}", ""])
 
     evaluations = [job for job in result["jobs"] if job.get("recipe_evaluation")]
     if evaluations:

@@ -19,6 +19,11 @@ REPORT = "gx_submit_module_report"
 QUERY = "gx_query_catalog"
 PROPOSE_SKILL = "gx_propose_knowledge_skill"
 SKILL_READERS = frozenset(("gx_read_source", QUERY))
+GOVERNING_HELP = (
+    " To formally adopt or switch a branch's active TargetSpec or EvaluationCriteria, declare it in "
+    "decision.adopt_governing_versions (ordinary evidence_refs citations for comparison never alter "
+    "active adopted versions)."
+)
 
 def evidence_tool(name, version):
     """Project current and historical native tool menus from the one contract."""
@@ -31,11 +36,7 @@ def evidence_tool(name, version):
             spec = deepcopy(spec)
             props = spec["inputSchema"]["properties"]
             props["decision"] = v6_routes.with_governing_adoption(props["decision"])
-            spec["description"] += (
-                " To formally adopt or switch a branch's active TargetSpec or EvaluationCriteria, declare it in "
-                "decision.adopt_governing_versions (ordinary evidence_refs citations for comparison never alter "
-                "active adopted versions)."
-            )
+            spec["description"] += GOVERNING_HELP
             return spec
         if name == "gx_stage_claim":
             spec = deepcopy(spec)

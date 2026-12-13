@@ -880,7 +880,8 @@ class SiteRsiStore:
 
             candidates: list[tuple[Any, dict[str, Any], dict[str, Any]]] = []
             for r in rows:
-                if handoff_edge and r["handoff_edge"] and r["handoff_edge"] != handoff_edge:
+                # A catalog preview may list a prior. A concrete node must prove its handoff.
+                if (node_ref or handoff_edge) and r["handoff_edge"] and r["handoff_edge"] != handoff_edge:
                     continue
                 try:
                     app = json.loads(r["applicability_json"] or "{}")
@@ -1371,7 +1372,7 @@ class SiteRsiStore:
                 ).fetchone()
                 if has_rec:
                     rec_row = run_conn.execute(
-                        "SELECT overall_scientific_verdict, schema_valid, summary_json "
+                        "SELECT overall_scientific_verdict, schema_valid, summary_json, receipt_artifact_ref "
                         "FROM p0_sci_verification_receipts WHERE job_id=? AND run_id=?",
                         (job_id, run_id),
                     ).fetchone()
@@ -1380,6 +1381,9 @@ class SiteRsiStore:
 
         if rec_row is not None:
             applicable = True
+            if rec_row[3] and consumption_gate._receipt_reader(run_conn, run_id).source(
+                    rec_row[3]).reason_code == "SOURCE_RETRACTED":
+                rec_row = None
 
         if not applicable:
             return {
@@ -1393,7 +1397,17 @@ class SiteRsiStore:
                 "structure_sha256": structure_sha256,
             }
 
+        summary = consumption_gate.read_receipt_summary(rec_row[2]) if rec_row else {}
+        failed = summary is None or bool(summary.get("evaluation_error"))
+        summary = summary or {}
+        if "schema_checked_count" in summary:
+            schema_failed = summary.get("schema_valid") is False
+        else:
+            schema_failed = rec_row is not None and rec_row[1] == 0
+
         if not result_ref and not structure_sha256:
+            if failed:
+                rec_row = None
             return {
                 "applicable": True,
                 "accepted": False if rec_row and str(rec_row[0] or "").upper() in ("CONTRADICTED", "REJECTED") else None,
@@ -1444,14 +1458,6 @@ class SiteRsiStore:
                     purpose=purpose,
                     member_id=member_id,
                 )
-                if not elig_rows and art_sha and not is_cohort_art:
-                    elig_rows = consumption_gate._query_eligibility_rows(
-                        run_conn,
-                        run_id,
-                        structure_sha256=art_sha,
-                        purpose=purpose,
-                        member_id=member_id,
-                    )
                 if not elig_rows and purpose != consumption_gate.PURPOSE_GENERAL:
                     elig_rows = consumption_gate._query_eligibility_rows(
                         run_conn,
@@ -1470,7 +1476,6 @@ class SiteRsiStore:
         has_elig_contra = any(s == "INELIGIBLE_CONTRADICTED" for s in elig_statuses)
         has_elig_rej = any(s == "INELIGIBLE_REJECTED" for s in elig_statuses)
         has_elig_pass = any(consumption_gate._status_allows_purpose(s, purpose) for s in elig_statuses)
-        schema_ok = True if rec_row is None else (int(rec_row[1] if rec_row[1] is not None else 1) != 0)
 
         if elig_rows:
             # Authoritative member/artifact-level verdict overrides coarse job-level verdict!
@@ -1496,7 +1501,7 @@ class SiteRsiStore:
                     "artifact_ref": result_ref,
                     "structure_sha256": art_sha,
                 }
-            if not schema_ok:
+            if schema_failed and not failed:
                 return {
                     "applicable": True,
                     "accepted": False,
@@ -1507,7 +1512,7 @@ class SiteRsiStore:
                     "artifact_ref": result_ref,
                     "structure_sha256": art_sha,
                 }
-            if has_elig_pass and not has_elig_rej:
+            if has_elig_pass and not has_elig_rej and not failed:
                 return {
                     "applicable": True,
                     "accepted": True,
@@ -1529,62 +1534,24 @@ class SiteRsiStore:
                 "structure_sha256": art_sha,
             }
 
-        # Fallback to job-level receipt ONLY when no member/artifact eligibility rows were recorded
-        if member_id:
-            # Explicit member requested with 0 verified eligibility rows -> UNKNOWN (never borrow sibling/job pass!)
-            return {
-                "applicable": True,
-                "accepted": None,
-                "status": "UNKNOWN",
-                "rejected": False,
-                "attribution_scope": "member",
-                "member_id": member_id,
-                "artifact_ref": result_ref,
-                "structure_sha256": art_sha,
-            }
-        if rec_row is not None:
+        # Only a proven legacy job-wide receipt can decide without member rows.
+        scope = "member" if member_id else "artifact"
+        accepted, status = None, "UNKNOWN"
+        if (not member_id and not failed and rec_row is not None and
+                consumption_gate.legacy_job_covers_output(run_conn, run_id, job_id, result_ref, summary)):
+            scope = "job_receipt"
             verdict = str(rec_row[0] or "").upper()
-            if verdict in ("CONTRADICTED", "REJECTED", "FAIL", "FAILED") or not schema_ok:
-                st = "CONTRADICTED" if verdict == "CONTRADICTED" else "REJECTED"
-                return {
-                    "applicable": True,
-                    "accepted": False,
-                    "status": st,
-                    "rejected": True,
-                    "attribution_scope": "job_receipt",
-                    "member_id": member_id,
-                    "artifact_ref": result_ref,
-                    "structure_sha256": art_sha,
-                }
-            if verdict in ("VERIFIED", "PASS", "PASSED", "ELIGIBLE"):
-                return {
-                    "applicable": True,
-                    "accepted": True,
-                    "status": "ACCEPTED",
-                    "rejected": False,
-                    "attribution_scope": "job_receipt",
-                    "member_id": member_id,
-                    "artifact_ref": result_ref,
-                    "structure_sha256": art_sha,
-                }
-            return {
-                "applicable": True,
-                "accepted": None,
-                "status": "UNKNOWN",
-                "rejected": False,
-                "attribution_scope": "job_receipt",
-                "member_id": member_id,
-                "artifact_ref": result_ref,
-                "structure_sha256": art_sha,
-            }
-
-        # Missing receipt & missing eligibility for a scientific node -> UNKNOWN (`None`), NEVER credit as accepted!
+            if verdict in ("CONTRADICTED", "REJECTED", "FAIL", "FAILED") or schema_failed:
+                accepted = False
+                status = "CONTRADICTED" if verdict == "CONTRADICTED" else "REJECTED"
+            elif verdict in ("VERIFIED", "PASS", "PASSED", "ELIGIBLE"):
+                accepted, status = True, "ACCEPTED"
         return {
             "applicable": True,
-            "accepted": None,
-            "status": "UNKNOWN",
-            "rejected": False,
-            "attribution_scope": "artifact",
+            "accepted": accepted,
+            "status": status,
+            "rejected": accepted is False,
+            "attribution_scope": scope,
             "member_id": member_id,
             "artifact_ref": result_ref,
             "structure_sha256": art_sha,
@@ -1661,6 +1628,12 @@ class SiteRsiStore:
                     (run_id, exp_seq, *sorted(scoped_nodes)),
                 ).fetchall()
             else:
+                # An edge-specific preview left unsplit after graph admission has no
+                # proven target. Never credit it with an arbitrary sibling's outcome.
+                if handoff_edge and run_conn.execute(
+                    "SELECT 1 FROM v6_decisions WHERE run_id=? AND task_id=? LIMIT 1", (run_id, task_ref)
+                ).fetchone():
+                    continue
                 # Try matching decisions authored by this exact task_ref first
                 dec_nodes = run_conn.execute(
                     """SELECT DISTINCT n.node_id

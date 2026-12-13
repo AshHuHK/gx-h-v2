@@ -1,6 +1,7 @@
 """Kill only the official native app-server descended from the running test CLI."""
 
 from contextlib import closing
+from datetime import datetime, timezone
 import json
 import os
 from pathlib import Path
@@ -57,6 +58,7 @@ def interrupt(args, *, command, state, server, env, package, out):
                     raise RuntimeError("CLI did not reach the first reviewer's submit request")
             before = observed_state(state)
             pid = active_server_pid(proc.pid)
+            injected_at = datetime.now(timezone.utc).isoformat()
             os.kill(pid, signal.SIGKILL)
             killed = time.monotonic()
             server.fault_release.set()
@@ -70,7 +72,7 @@ def interrupt(args, *, command, state, server, env, package, out):
         (out/"faulted-run.stdout").write_text(stdout)
         (out/"faulted-run.stderr").write_text(stderr)
         fault = {"injection": "SIGKILL while first reviewer submit tool call was pending at the Responses endpoint",
-                 "app_server_pid": pid, "cli_returncode": proc.returncode,
+                 "injected_at": injected_at, "cli_returncode": proc.returncode,
                  "seconds_from_injection_to_cli_exit": round(time.monotonic() - killed, 3),
                  "before": before, "after_cli_exit": after}
         (out/"fault.json").write_text(json.dumps(fault, indent=2) + "\n")

@@ -92,7 +92,7 @@ def _shape(value, spec, *, measurement_branch=None, path="$", operation=None, va
                 raise reject("Branch budget exceeds the supported numeric range") from exc
 
 
-def validate_body(decision, *, measurement_branch=None, lead_routes=False, reinterpretation=False):
+def validate_body(decision, *, measurement_branch=None, lead_routes=False, reinterpretation=False, equivalence=False):
     try:
         json.dumps(decision, allow_nan=False)
     except (TypeError, ValueError, OverflowError) as exc:
@@ -100,6 +100,8 @@ def validate_body(decision, *, measurement_branch=None, lead_routes=False, reint
     body = with_governing_adoption(decision_schema())
     if lead_routes:
         body = v6_routes.with_operations(body, reinterpretation=reinterpretation)
+    if equivalence:
+        harness_policy.allow_equivalence(body)
     _shape(decision, body, measurement_branch=measurement_branch)
     ops = decision["ops"]
     if any(not isinstance(op, dict) for op in ops):
@@ -226,6 +228,10 @@ def compile_graph(conn, request, previous, visible_refs, capabilities, *, module
             graph["closed"] = True
         resolved_ops.append(dict(source_index=index, op_digest=ids.sha256_of_obj(source), spec=spec))
 
+    # Capture only prior subscriptions. compile_intents mutates the graph and
+    # already checks the new basis before a settled intent can return to OPEN.
+    prior_wakes = {key: dict(route["wake_condition"]) for key, route in graph.get("intents", {}).items()
+                   if route["goal_version"] == request["goal_version"] and route.get("wake_condition")}
     v6_routes.compile_intents(conn, request, graph, resolved_ops, aliases)
     producers = {nid: entry["capability"] for nid, entry in nodes.items()}
     for item in resolved_ops:
@@ -296,12 +302,6 @@ def compile_graph(conn, request, previous, visible_refs, capabilities, *, module
             trigger = {"event": "job_settled", "subject_ref": node}
             if trigger not in watches:
                 watches.append(trigger)
-    if scope == "run":
-        for route in graph.get("intents", {}).values():
-            wake = route.get("wake_condition")
-            if (wake and route["phase"] == "OPEN" and route["goal_version"] == request["goal_version"]
-                    and wake not in watches):
-                watches.append(wake)
     subjects = {*branches, *nodes, *visible_refs, run_id, "run", "objective"}
     if scope == "run":
         for mrow in conn.execute("SELECT module_instance_id, scope FROM v62_modules WHERE run_id=?", (run_id,)):
@@ -315,6 +315,28 @@ def compile_graph(conn, request, previous, visible_refs, capabilities, *, module
             subjects.add(module["scope"])
     # A receipt in this turn can be watched without granting it as a node input.
     subjects.update(watch_citations)
+    if scope == "run":
+        successors = None
+        for key, route in graph.get("intents", {}).items():
+            wake = route.get("wake_condition")
+            if (not wake or route["phase"] != "OPEN" or route["goal_version"] != request["goal_version"]
+                    or wake in watches):
+                continue
+            if (wake["event"] == "claim_changed" and wake["subject_ref"] not in subjects
+                    and wake == prior_wakes.get(key)):
+                if successors is None:
+                    from . import v6_goal
+                    successors = v6_goal.visible_claim_successors(conn, run_id, visible_refs)
+                successor = successors.get(wake["subject_ref"])
+                if not successor:
+                    raise SchemaInvalid(
+                        f"Intent {key} has no visible successor for its claim watch. "
+                        "Converge the intent with supporting evidence or withdraw its reopen operation.",
+                        details={"field": f"intents[{key}].wake_condition", "intent": key,
+                                 "reason": "inherited_claim_not_visible"})
+                wake = dict(wake, subject_ref=successor)
+            if wake not in watches:
+                watches.append(wake)
     for index, watch in enumerate(watches):
         subject = watch["subject_ref"]
         if (watch["event"] == "job_settled" and subject not in subjects and subject in capabilities

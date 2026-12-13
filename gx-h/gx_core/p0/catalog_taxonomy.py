@@ -369,28 +369,9 @@ def input_slot_specs(
     if not isinstance(method_manifest, dict):
         return []
     ordered = manifest.ordered_input_roles(method_manifest)
-    inputs_doc = method_manifest.get("inputs") or {}
-    optional_roles: set[str] = set()
-    if isinstance(inputs_doc, dict):
-        for role, spec in inputs_doc.items():
-            if isinstance(spec, dict) and spec.get("optional"):
-                optional_roles.add(role)
+    optional_roles = manifest.optional_input_roles(method_manifest)
     if optional_roles_override:
-        for role in optional_roles_override:
-            if isinstance(role, str) and role.strip():
-                optional_roles.add(role.strip())
-    # Also inspect argv_template for `{in.<role>?}` or `{data.N}` optional markers if present
-    argv = (method_manifest.get("entry") or {}).get("argv_template") or []
-    for token in argv:
-        if isinstance(token, str) and token.startswith("{in.") and token.endswith("?}"):
-            optional_roles.add(token[4:-2])
-    # Cross-check with optional input helper in manifest if present
-    opt_fn = getattr(manifest, "optional_input_roles", None)
-    if callable(opt_fn):
-        try:
-            optional_roles.update(opt_fn(method_manifest))
-        except Exception:
-            pass
+        optional_roles.update(r.strip() for r in optional_roles_override if isinstance(r, str))
     specs = []
     for idx, role in enumerate(ordered):
         is_opt = role in optional_roles

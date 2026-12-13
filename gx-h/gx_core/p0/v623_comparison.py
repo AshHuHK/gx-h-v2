@@ -72,6 +72,8 @@ def prepare(conn, task, decision):
         "metric_id":m["metric_id"],"unit":m["unit"],"input_role":spec["material_role"]}})
     if pin["measurement_spec"]["missing_parameters"]:
         raise SchemaInvalid("The comparison requires the effective parameters of its registered method")
+    if "scope_rule" in pin:
+        spec["scope_rule"] = pin["scope_rule"]
     return {**spec, "measurement_spec_sha256":pin["measurement_spec_sha256"],
             "method_manifest_sha256":pin["manifest_sha256"]}
 

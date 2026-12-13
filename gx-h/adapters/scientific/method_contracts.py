@@ -41,9 +41,38 @@ def compatible_contract(capability):
     return enzyme_claims.science_contract(capability)
 
 
+def bound_compatible_contract(capability, manifest, roles, read_input):
+    """A static contract can be bound from a partial manifest without output declarations."""
+    return compatible_contract(capability) or enzyme_claims.bound_epistasis_contract(
+        manifest["outputs"], roles, read_input)
+
+
+def historical_claim_declarations(admission, contract, output_name, existing_keys, read_input):
+    """Return only declarations to bind after the original sealed claims have been checked."""
+    version = contract.get("version")
+    if version == "gx.glycosidase.review-claims/1":
+        # With no recorded contract the caller already used this exact static lookup.
+        if admission.get("science_contract") is None:
+            return {}
+        cap = admission["capability"]
+        current = compatible_contract(f"{cap['id']}@{cap['version']}")
+        additions = current.get("claim_dependencies", {}).get(output_name, {})
+        return {key: value for key, value in additions.items() if key not in existing_keys}
+    if version == "gx.epistasis.review-claims/1" or (not contract and "science_contract" not in admission):
+        # A more precise declaration derived from sealed inputs may replace a coarse one.
+        pins = {item["role"]: item for item in admission["inputs"]}
+        recovered = enzyme_claims.bound_epistasis_contract(
+            admission.get("output_declarations", ()), pins, lambda role: read_input(pins[role]))
+        return recovered.get("claim_dependencies", {}).get(output_name, {})
+    return {}
+
+
 def metric_scope_sources(admission, output_name):
     """Old admissions can recover this projection from the exact version of the bound worker."""
-    scopes = (admission.get("science_contract") or {}).get("metric_scopes")
+    contract = admission.get("science_contract")
+    if contract == {}:
+        return {}
+    scopes = (contract or {}).get("metric_scopes")
     if scopes is None:
         cap = admission["capability"]
         scopes = compatible_contract(f"{cap['id']}@{cap['version']}").get("metric_scopes", {})
@@ -325,6 +354,18 @@ def observations(intent, structures, criteria, candidates=(), *, subjects=None):
                 row.setdefault("bound_evaluations", [])
     return items
 
+
+
+def binding_context(criteria, target, *, legacy_contract=None):
+    """Interpret the two inputs. Only legacy admission may infer missing requirements."""
+    if not isinstance(criteria, dict) or not isinstance(target, dict):
+        return None, {}
+    declared = (target.get("design_constraints") or {}).get("chemistry")
+    chemistry = "head_to_tail_amide" if closure_window(criteria, declared) else None
+    updates = {}
+    if legacy_contract is not None:
+        updates["required_claims"] = frozen_requirements(legacy_contract, criteria, target)
+    return chemistry, updates
 
 
 def frozen_requirements(contract, criteria, target):

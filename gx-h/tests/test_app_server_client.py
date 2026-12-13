@@ -404,6 +404,25 @@ emit({'id': request['id'], 'result': {'only_request': request}})
         with self.assertRaises(app.AppServerDisconnected):
             client.wait(1)
 
+    def test_frame_limit_while_draining_a_partial_write_is_not_pre_dispatch(self):
+        # Read one byte to prove the request has started, then block its writer.
+        # The oversized reply is encountered by write_line's own stdout drain.
+        client = self.peer("""
+assert os.read(0, 1) == b'{'
+os.write(1, b'x' * 64)
+time.sleep(30)
+""", max_inbound_message_bytes=64)
+        transport = client.transport
+        with mock.patch.object(transport, "write_line", wraps=transport.write_line) as write:
+            with self.assertRaises(app.AppServerFrameTooLarge) as caught:
+                client.request("software/once", {"text": "x" * (2 * 1024 * 1024)}, timeout=3)
+            self.assertEqual(caught.exception.io_stage, "write")
+            self.assertEqual(caught.exception.pending_ids, (1,))
+            self.assertEqual(client.pending_ids, (1,))
+            self.assertIsNone(getattr(caught.exception, "failure_code", None))
+            self.assertTrue(client.is_closed)
+            write.assert_called_once()
+
     def test_stderr_backpressure_drained_and_tail_bounded_real_pipes(self):
         client = self.peer("""
 request = read()
@@ -427,8 +446,11 @@ emit({'id': request['id'], 'result': True})
 
     def test_partial_json_on_disconnect_is_fatal_real_pipes(self):
         client = self.peer("read()\nos.write(1, b'{\"id\":1,\"result\":true}')\n")
-        with self.assertRaisesRegex(app.AppServerProtocolError, "partial"):
+        with self.assertRaisesRegex(app.AppServerProtocolError, "partial") as caught:
             client.request("software/partial")
+        self.assertIsInstance(caught.exception, app.AppServerTruncatedFrame)
+        self.assertEqual(caught.exception.io_stage, "read")
+        self.assertEqual(caught.exception.pending_ids, (1,))
         self.assertIsNotNone(client.transport.process.returncode)
 
     def test_close_escalates_only_own_direct_child_real_pipes(self):
@@ -486,27 +508,35 @@ emit({'id': request['id'], 'result': {'cwd': os.getcwd(), 'proxy': {key: os.envi
         for raw in frames:
             with self.subTest(raw=raw):
                 client, transport = self.client([raw])
-                with self.assertRaises(app.AppServerProtocolError):
+                with self.assertRaises(app.AppServerProtocolError) as caught:
                     client.request("software/bad")
+                self.assertNotIsInstance(caught.exception, app.AppServerTruncatedFrame)
+                self.assertEqual(caught.exception.io_stage, "read")
+                self.assertEqual(caught.exception.pending_ids, (1,))
                 self.assertEqual(transport.close_count, 1)
                 self.assertEqual(len(transport.writes), 1)
 
     def test_unsolicited_string_and_duplicate_response_ids_are_fatal(self):
         for response in ({"id": 99, "result": 1}, {"id": "1", "result": 1}):
             client, transport = self.client([response])
-            with self.assertRaises(app.AppServerProtocolError):
+            with self.assertRaises(app.AppServerProtocolError) as caught:
                 client.request("software/unknown-id")
+            self.assertEqual(caught.exception.io_stage, "read")
+            self.assertEqual(caught.exception.pending_ids, (1,))
             self.assertEqual(transport.close_count, 1)
         client, _ = self.client([{"id": 1, "result": 1}, {"id": 1, "result": 2}])
         client.send("software/one")
         second = client.send("software/two")
-        with self.assertRaises(app.AppServerProtocolError):
+        with self.assertRaises(app.AppServerProtocolError) as caught:
             client.wait(second)
+        self.assertEqual(caught.exception.io_stage, "read")
+        self.assertEqual(caught.exception.pending_ids, (1, 2))
 
     def test_oversize_without_newline_is_refused_before_eof_real_pipes(self):
         client = self.peer("read()\nos.write(1, b'x' * 128)\ntime.sleep(30)\n", max_message_bytes=64)
         with self.assertRaisesRegex(app.AppServerFrameTooLarge, "bound") as caught:
             client.request("x", timeout=2)
+        self.assertEqual(caught.exception.io_stage, "read")
         self.assertEqual(caught.exception.failure_code, "INBOUND_FRAME_LIMIT_BEFORE_DISPATCH")
         self.assertEqual(caught.exception.pending_ids, (1,))
         self.assertIsNotNone(client.transport.process.returncode)
@@ -583,15 +613,17 @@ time.sleep(30)
         events = [{"method": "software/event", "params": {"index": i}} for i in range(3)]
         seen = []
         client, transport = self.client(events, max_events=2, on_notification=seen.append)
-        with self.assertRaisesRegex(app.AppServerProtocolError, "queue"):
+        with self.assertRaisesRegex(app.AppServerProtocolError, "queue") as caught:
             client.request("software/overflow")
+        self.assertIsNone(getattr(caught.exception, "io_stage", None))
         self.assertEqual([x.receive_seq for x in seen], [1, 2])
         self.assertEqual(transport.close_count, 1)
         other, output = self.client(max_pending=2)
         other.send("software/one")
         other.send("software/two")
-        with self.assertRaisesRegex(app.AppServerProtocolError, "outstanding"):
+        with self.assertRaisesRegex(app.AppServerProtocolError, "outstanding") as caught:
             other.send("software/three")
+        self.assertIsNone(getattr(caught.exception, "io_stage", None))
         self.assertEqual(len(output.writes), 2)
 
     def test_retain_event_prevents_sync_wait_overflow_preserves_callbacks_and_wakes_run_until(self):

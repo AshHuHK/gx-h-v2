@@ -30,6 +30,7 @@ REPORT_SCHEMA = "gx.v622.module_report_bundle.1"
 OPERANDS = {"integer/1": ("pointer",), "decimal/1": ("pointer",),
             "ratio/1": ("numerator", "denominator"), "difference/1": ("left", "right")}
 NAME = re.compile(r"[A-Za-z][A-Za-z0-9_.-]{0,63}")
+OBSERVABLE = re.compile(r"[A-Za-z][A-Za-z0-9_-]*(?:\.[A-Za-z0-9_-]+)*@[0-9]+(?:\.[0-9]+)*")
 TAG = re.compile(r"\{\{metric:([^{}]+)\}\}")
 ROW_CITATION = re.compile(r"(?<![a-zA-Z0-9_])(?P<source>gxa_[a-zA-Z0-9_-]+)#(?P<key>[a-zA-Z0-9_-]+)")
 NUMBER = re.compile(r"(?<![a-zA-Z_\d])[+−-]?(?:\d+(?:\.\d+)?|\.\d+)(?:[eE][+-]?\d+)?")
@@ -108,7 +109,16 @@ CALENDAR_YEAR = re.compile(r"\b(?:from|in|published|released|deposited|year)\s+(
 METRIC_READER_BYTES = 2_000_000
 
 
-def definition_errors(specs):
+def valid_condition_value(value):
+    """A condition can be checked against a published scalar or list in the metric scope."""
+    if isinstance(value, list):
+        return bool(value) and all(valid_condition_value(item) for item in value)
+    if isinstance(value, str):
+        return bool(value.strip())
+    return type(value) in (bool, int) or (type(value) is float and math.isfinite(value))
+
+
+def definition_errors(specs, *, parameter_names=None):
     if not isinstance(specs, dict) or not 1 <= len(specs) <= 32:
         return ["metric_specs must name between one and 32 metrics"]
     errors = []
@@ -123,7 +133,25 @@ def definition_errors(specs):
                 type(spec.get("places")) is not int or not 0 <= spec["places"] <= 12):
             errors.append(f"{name}: unsupported formula, reader, unit or display precision")
             continue
-        fields = {"op", "reader", "unit", "quantity_kind", "places", "scope", "bounds", "source_unit", "scale", "result_pointer", *operands}
+        fields = {"op", "reader", "unit", "quantity_kind", "places", "scope", "bounds", "source_unit",
+                  "scale", "result_pointer", "observable", "conditions", *operands}
+        if "observable" in spec and (not isinstance(spec["observable"], str)
+                                     or not OBSERVABLE.fullmatch(spec["observable"])):
+            errors.append(f"{name}: observable needs a versioned identifier such as series.temperature.mean@1")
+        conditions = spec.get("conditions", {})
+        if not isinstance(conditions, dict):
+            errors.append(f"{name}: conditions must map names to one const or param")
+        else:
+            for key, source in conditions.items():
+                if not isinstance(key, str) or not NAME.fullmatch(key) or not isinstance(source, dict):
+                    errors.append(f"{name}: invalid conditions key or source")
+                elif source.keys() == {"param"}:
+                    param = source["param"]
+                    if (not isinstance(param, str) or not param.strip()
+                            or parameter_names is not None and param not in parameter_names):
+                        errors.append(f"{name}: conditions.{key}.param must name a declared parameter")
+                elif source.keys() != {"const"} or not valid_condition_value(source["const"]):
+                    errors.append(f"{name}: conditions.{key} requires a single finite const or param source")
         scope = spec.get("scope", {})
         result_pointer = spec.get("result_pointer")
         if "result_pointer" in spec and (not isinstance(result_pointer, str) or not result_pointer.startswith("/")):
@@ -246,19 +274,29 @@ def calculate(spec, document):
                     **{k: _json_number(v) for k, v in values.items() if k != "pointer"})
 
 
+class _ParameterConflict(ValueError):
+    def __init__(self, fields):
+        super().__init__("output scope differs from admitted method parameters")
+        self.fields = fields
+
+
 def bound_reading(spec, document, parameters, inputs):
     """Calculate against the frozen job binding for both settlement and later tool reads."""
     fields = calculate(spec, document)
     if any(k in parameters and not scientific_units.same_value(parameters[k], _fact(document, pointer))
            for k, pointer in spec.get("scope", {}).items()):
-        raise ValueError("output scope differs from admitted method parameters")
+        # Preserve the original error priority even for malformed digest fields.
+        source = fields["scope"].get("input_sha256")
+        input_ok = ("input_sha256" not in fields["scope"] or
+                    isinstance(source, str) and any(source == pin.get("sha256") for pin in inputs))
+        raise _ParameterConflict(fields if input_ok else None)
     if "input_sha256" in fields["scope"] and fields["scope"]["input_sha256"] not in {
             pin["sha256"] for pin in inputs}:
         raise ValueError("output identifies another scientific input")
     return fields
 
 
-def from_output(conn, rid, ref, *, evidence_summary=None):
+def from_output(conn, rid, ref, *, evidence_summary=None, assess_scope=False, scope_issues=None):
     """Called only after the owning scope has admitted this ref for reading."""
     from . import v62_outputs
     assets = ArtifactService(conn)
@@ -310,10 +348,12 @@ def from_output(conn, rid, ref, *, evidence_summary=None):
     from adapters.scientific.method_contracts import metric_scope_sources
     from .v623_endpoint_use import extract_doc_conditions
     scope_sources = metric_scope_sources(adm, name)
+    check_conditions = assess_scope or scope_issues is not None
     readers = {}
     metrics = []
     for key, spec in specs.items():
         item = dict(metric_id=key, **proof)
+        exposure = None
         try:
             reader = spec["reader"]
             if reader not in readers:
@@ -326,16 +366,39 @@ def from_output(conn, rid, ref, *, evidence_summary=None):
             item.update(schema=SCHEMA, **fields)
         except (GxError, ValueError, ArithmeticError, KeyError, IndexError, TypeError, UnicodeError, csv.Error) as exc:
             item.update(schema=MISSING, reason=str(exc), reader=spec["reader"])
+            if assess_scope and isinstance(exc, _ParameterConflict):
+                exposure = exc.fields
         # The signed endpoint, pinned output and original selector define the durable receipt ID.
         # Scope annotations are reconstructed from those same sealed bytes for every consumer.
         item["metric_ref"] = "metric_" + ids.sha256_of_obj(item)
+        if exposure is not None:
+            # Preserve the unavailable receipt. Only internal readers can establish
+            # when this otherwise well-bound, contradictory value became visible.
+            item.update(**exposure, scope_issue="observation_scope_conflict")
+        annotations = ()
         if item["schema"] == SCHEMA and (pointer := scope_sources.get(key)):
             try:
                 context = _fact(readers[spec["reader"]], pointer)
             except (KeyError, IndexError, TypeError):
                 context = None
+            if check_conditions and isinstance(context, dict):
+                # Check declared condition names before display filtering and precedence.
+                nested = context.get("conditions")
+                annotations = (context, nested) if isinstance(nested, dict) else (context,)
             conditions = json.loads(json.dumps(extract_doc_conditions(context), default=_json_number))
-            item.update(condition_source_pointer=pointer, conditions=conditions, scope={**item["scope"], **conditions})
+            item.update(condition_source_pointer=pointer, conditions=conditions)
+            if not assess_scope:
+                item["scope"] = {**item["scope"], **conditions}
+        issue = None
+        if check_conditions and item["schema"] == SCHEMA and spec.get("conditions"):
+            from . import observation_contract
+            raw = {k: _fact(readers[reader], path) for k, path in spec.get("scope", {}).items()}
+            issue = observation_contract.scope_issue(spec, adm["parameters"], raw, *annotations)
+            if assess_scope and issue:
+                item["scope_issue"] = issue
+        if scope_issues is not None and item["schema"] == SCHEMA:
+            # None means a verified original with no conflict, including unconditional metrics.
+            scope_issues[ref, item["metric_ref"]] = issue
         metrics.append(item)
     if evidence_summary is not None and "json/1" in readers:
         from . import evidence_statistics
@@ -343,12 +406,28 @@ def from_output(conn, rid, ref, *, evidence_summary=None):
     return metrics
 
 
-def _cited(conn, rid, refs, cache=None, *, evidence_summary=None):
+class ReadingChecks:
+    """One decision's exact published rows and independently checked Job outputs."""
+
+    def __init__(self):
+        self.rows = {}
+        self.issues = {}
+
+    def issue(self, source, ref):
+        row = self.rows.get((source, ref))
+        if row is not None:
+            origin = (row.get("artifact_ref"), ref)
+            if row == self.rows.get(origin):
+                return self.issues.get(origin, "observation_unverified")
+        return "observation_unverified"
+
+
+def _cited(conn, rid, refs, cache=None, *, evidence_summary=None, checks=None):
     assets = ArtifactService(conn)
     found = {}
     cache = {} if cache is None else cache
     for ref in dict.fromkeys(refs):
-        if ref in cache:
+        if checks is None and ref in cache:
             found.update(cache[ref])
             continue
         # Goal evidence can also cite source-event and prior decision identities.
@@ -368,10 +447,15 @@ def _cited(conn, rid, refs, cache=None, *, evidence_summary=None):
             if evidence_summary is not None:
                 from . import evidence_statistics
                 evidence_summary.extend(evidence_statistics.project(doc, ref))
-            entries = doc.get("verified_metrics", []) if doc.get("schema") in (REPORT_SCHEMA, "gx.v623.module_report_bundle.1") else doc.get("metrics", [])
+            verified = doc.get("schema") in (REPORT_SCHEMA, "gx.v623.module_report_bundle.1")
+            entries = doc.get("verified_metrics", []) if verified else doc.get("metrics", [])
         else:
-            entries = from_output(conn, rid, ref, evidence_summary=evidence_summary)
+            verified = True
+            entries = from_output(conn, rid, ref, evidence_summary=evidence_summary,
+                                  scope_issues=checks.issues if checks is not None else None)
         cache[ref] = {e["metric_ref"]: e for e in entries}
+        if checks is not None and verified:
+            checks.rows.update(((ref, key), m) for key, m in cache[ref].items() if m.get("schema") == SCHEMA)
         found.update(cache[ref])
     return list(found.values())
 
@@ -730,6 +814,10 @@ def _quantity_context(text, match):
     return (start > 0 and text[start - 1] in "=<>≤≥") or _UNIT_AFTER_ID.match(text, match.end())
 
 
+class _UncitedNumber(SchemaInvalid):
+    """Preserve the reason without matching or forwarding a fragment of the author's text."""
+
+
 def _render(text, metrics, methods=(), *, protected=(), used=None, field=None, structural_context=None, policy=None):
     if isinstance(text, list):
         return [_render(part, metrics, methods, used=used, structural_context=structural_context, policy=policy) for part in text]
@@ -767,7 +855,7 @@ def _render(text, metrics, methods=(), *, protected=(), used=None, field=None, s
         if field:
             fragment = prose[max(0, match.start() - 16):match.end() + 16].strip()
             message += f" ({field}, numeric text {match[0]!r} in {fragment!r})."
-        raise SchemaInvalid(message, details={"pointer": field} if field else {})
+        raise _UncitedNumber(message, details={"pointer": field} if field else {})
     return _substitute_tags(text, metrics, used=used, field=field, policy=policy, checked_prose=without_tags)
 
 
@@ -892,30 +980,48 @@ def source_record_counts(conn, run_id, refs, *, query=None, recipient="LEAD"):
 
 
 def render_fields(conn, run_id, evidence_refs, text_fields, *, allowed_context=None, prediction=None, used=None,
-                  qualitative_statement=False, structure_notes=False):
+                  qualitative_statement=False, structure_notes=False, batch_feedback=False):
     """Render already-authorized scientific prose from pinned metrics, retaining their full receipts."""
     metrics = _cited(conn, run_id, evidence_refs)
     policy = v621_policy.pinned(conn, run_id)
     methods = _method_identifiers(conn, run_id) if any("@" in field for field in text_fields.values()) else ()
     # Whole phrases can be independently established by the claim owner's source and scope checks.
     trusted = allowed_context or {}
+    # One render pass. Never return partially validated fields or publish a partial claim.
+    failures = []
     result = {}
     for key, value in text_fields.items():
         if key in trusted and trusted[key] == value:
             result[key] = value
             continue
-        if key == "criteria" and prediction:
-            result[key] = _criterion(value, prediction, metrics, methods, used=used, policy=policy)
-        else:
-            if "{{criterion}}" in value:
-                raise SchemaInvalid("A criterion citation requires a prospective structured prediction")
-            background = key in ("rationale", "limitations") or (key == "statement" and qualitative_statement)
-            if structure_notes and background:
-                # Background stays in the existing qualitative lane. Explicit metric assertions
-                # still resolve their own source, value, unit and scope.
-                result[key] = _substitute_tags(value, metrics, used=used, policy=policy)
+        try:
+            if key == "criteria" and prediction:
+                result[key] = _criterion(value, prediction, metrics, methods, used=used, policy=policy)
             else:
-                result[key] = _render(value, metrics, methods, used=used, policy=policy)
+                if "{{criterion}}" in value:
+                    raise SchemaInvalid("A criterion citation requires a prospective structured prediction")
+                background = key in ("rationale", "limitations") or (key == "statement" and qualitative_statement)
+                if structure_notes and background:
+                    # Background stays in the existing qualitative lane. Explicit metric assertions
+                    # still resolve their own source, value, unit and scope.
+                    result[key] = _substitute_tags(value, metrics, used=used, policy=policy)
+                else:
+                    result[key] = _render(value, metrics, methods, used=used, policy=policy)
+        except SchemaInvalid as exc:
+            reason = "claim_number" if isinstance(exc, _UncitedNumber) else (
+                "claim_metric" if "{{metric:" in value else "claim_criterion")
+            failures.append((exc, reason, key))
+            if not batch_feedback:
+                break
+    if failures:
+        from .claim_feedback import explain
+        first, reason, key = failures[0]
+        available = sorted({m["metric_id"] for m in metrics
+                            if m.get("schema") == SCHEMA and NAME.fullmatch(m["metric_id"])})
+        context = dict(available_metrics=available[:8])
+        if batch_feedback:
+            context["issues"] = [dict(field=k, reason=r) for _, r, k in failures]
+        raise explain(first, reason, key, **context)
     return result, metrics
 
 

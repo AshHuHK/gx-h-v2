@@ -12,11 +12,13 @@ from . import v621_goal_scope
 
 VERSION = "gx.research.v6.2b.1"
 OWNER = "v62.rounds"
+FORMAL_ROUNDS = "gx.formal-rounds/1"
 
 
 class _RoundPolicy(NamedTuple):
     threshold: int
     advisory: bool
+    formal: bool
 
 
 def _policy(conn, rid):
@@ -24,11 +26,12 @@ def _policy(conn, rid):
         """SELECT json_extract(inputs_json,'$.inputs.research_evidence_version'),
                   json_extract(inputs_json,'$.inputs.research_catalog.policy.effort'),
                   json_extract(inputs_json,'$.inputs.research_catalog.policy.no_progress_rounds'),
-                  json_extract(inputs_json,'$.inputs.research_catalog.policy.stagnation_policy')
+                  json_extract(inputs_json,'$.inputs.research_catalog.policy.stagnation_policy'),
+                  json_extract(inputs_json,'$.inputs.research_catalog.policy.round_policy')
            FROM runs WHERE run_id=?""", (rid,)
     ).fetchone()
     if row and row[0] == VERSION and row[1] in ("medium", "deep"):
-        return _RoundPolicy(row[2] or 2, row[3] == "advisory")
+        return _RoundPolicy(row[2] or 2, row[3] == "advisory", row[4] == FORMAL_ROUNDS)
     return None
 
 
@@ -38,6 +41,53 @@ def _normalize(text):
 
 def _key(kind, basis):
     return kind + ":" + ids.sha256_of_obj(basis)
+
+
+def _round_id(rid, version, number):
+    return _key("round", [rid, number] if version is None else [rid, version, number])
+
+
+def _sealed(conn, rid, version, number):
+    return conn.execute("SELECT 1 FROM research_rounds WHERE round_id=? AND run_id=? AND created_by=?",
+                        (_round_id(rid, version, number), rid, OWNER)).fetchone() is not None
+
+
+def _formal_member(grant):
+    # The host froze the hierarchy role on admission. Counterevidence can change closeout
+    # and wake the Lead, never retroactively change membership or the round limit.
+    from . import module_hierarchy
+    return not (grant.get("diagnostic_readonly") or grant.get("closeout_audit")
+                or (grant.get("module_role") == module_hierarchy.ROLE_CONSULTATION_WORKER
+                    and grant.get("consultation_kind") == module_hierarchy.CONSULTATION_ORDINARY))
+
+
+def opening_number(conn, rid, *, recipe=False):
+    """A recipe starts a fresh wave. An ordinary commission may join the latest unsealed one."""
+    version = v621_goal_scope.active(conn, rid)
+    candidates = conn.execute(
+        """SELECT round,grant_json FROM v62_modules
+           WHERE run_id=? AND (? IS NULL OR goal_version=?) ORDER BY round DESC""", (rid, version, version))
+    for member in candidates:
+        if _formal_member(json.loads(member["grant_json"])):
+            number = member["round"]
+            return number + 1 if recipe or _sealed(conn, rid, version, number) else number
+    return 1
+
+
+def require_open_round(conn, rid, policy, number, parent, grant):
+    """Check a new commission after idempotency lookup, including in the admission transaction."""
+    if policy.get("round_policy") != FORMAL_ROUNDS:
+        return
+    if parent is not None and number != parent["round"]:
+        raise ScopeDenied("A consultation must inherit its parent's round",
+                          details={"reason": "parent_round_mismatch", "round": parent["round"]})
+    if not _formal_member(grant):
+        return
+    if policy.get("explicit_round_limit") and number > policy["max_rounds"]:
+        raise ScopeDenied("This research effort does not grant this module round")
+    if _sealed(conn, rid, v621_goal_scope.active(conn, rid), number):
+        raise StaleRevision("The research round was sealed. Retry without a round or choose an unsealed round.",
+                            details={"reason": "research_round_sealed", "round": number})
 
 
 def _waiting(conn, rid):
@@ -82,7 +132,8 @@ def _waiting(conn, rid):
     return items
 
 
-def _members(conn, rid):
+def _members(conn, rid, policy=None):
+    policy = policy or _policy(conn, rid)
     version = v621_goal_scope.active(conn, rid)
     rows = conn.execute(
         """SELECT m.round,m.module_instance_id,m.module_id,m.module_version,m.focus,m.expected_delivery,
@@ -97,6 +148,8 @@ def _members(conn, rid):
     )
     grouped = defaultdict(list)
     for row in rows:
+        if policy and policy.formal and not _formal_member(json.loads(row["grant_json"])):
+            continue
         grouped[row["round"]].append(row)
     return grouped
 
@@ -351,9 +404,12 @@ def _calculate(conn, rid, rounds, policy, cursor):
         # round's own release; the last includes any observation we were waiting for.
         through = cursor
         if index + 1 < len(indexes):
+            eligible = json.dumps([m["module_instance_id"] for m in members]) if policy.formal else None
             released = conn.execute("""SELECT max(w.event_id) FROM v62_module_wakes w JOIN events e USING(event_id)
-                WHERE w.run_id=? AND w.round=? AND (? IS NULL OR json_extract(e.payload_json,'$.goal_version')=?)""",
-                (rid, number, version, version)).fetchone()[0]
+                WHERE w.run_id=? AND w.round=? AND (? IS NULL OR json_extract(e.payload_json,'$.goal_version')=?)
+                AND (? IS NULL OR EXISTS (SELECT 1 FROM json_each(e.payload_json,'$.module_instance_ids') m
+                     WHERE m.value IN (SELECT value FROM json_each(?))))""",
+                (rid, number, version, version, eligible, eligible)).fetchone()[0]
             through = max(after, released or after)
         facts, failures = _event_facts(conn, rid, after, through)
         gaps, asked, deliveries = {}, set(), []
@@ -396,13 +452,13 @@ def reconcile(conn, rid):
     policy = _policy(conn, rid)
     if not policy:
         return
-    rounds = _members(conn, rid)
+    rounds = _members(conn, rid, policy)
     if not rounds or _waiting(conn, rid):
         return
     conn.execute("SAVEPOINT v62_round_capture")
     try:
         cutoff = _cursor(conn, rid)
-        rounds = _members(conn, rid)
+        rounds = _members(conn, rid, policy)
         if not rounds or _waiting(conn, rid):
             return
         from . import v6_goal
@@ -419,14 +475,12 @@ def reconcile(conn, rid):
         for context, expected, result, gaps in plans:
             number = result["round"]
             physical = number
-            identity = [rid, number]
             if "goal_version" in result:
-                identity = [rid, result["goal_version"], number]
                 # The shared history uses a Run-wide sequence; its signed content
                 # records the per-objective number shown to the researcher.
                 physical = conn.execute("SELECT coalesce(max(round_index),0)+1 FROM research_rounds WHERE run_id=?",
                                         (rid,)).fetchone()[0]
-            key = _key("round", identity)
+            key = _round_id(rid, result.get("goal_version"), number)
             now = clock.now_iso()
             conn.execute(
                 """INSERT INTO research_rounds(round_id,run_id,round_index,context_ref,expected_json,
@@ -518,7 +572,7 @@ def brief(conn, rid, cursor):
     from . import v62_reports
     released = set(v62_reports.released_report_refs(conn, rid, through_cursor=cursor))
     pending = []
-    for n, members in _members(conn, rid).items():
+    for n, members in _members(conn, rid, policy).items():
         for m in members:
             item = dict(_present(m), round=n)
             if m["report_ref"] in released:

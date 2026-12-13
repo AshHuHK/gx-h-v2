@@ -121,7 +121,7 @@ def independent_choice(conn, task, body, packet):
     return None
 
 
-def normalize(conn, task, body, inventory, received, *, packet, precise=False):
+def normalize(conn, task, body, inventory, received, *, packet, precise=False, selected=None, checks=None):
     """Return an explicit action only when grounded by this actor's operation and received evidence."""
     chosen = body.get("comparison_id")
     stated = body.get("disposition")
@@ -195,5 +195,17 @@ def normalize(conn, task, body, inventory, received, *, packet, precise=False):
     if stated and effect != stated:
         problem("comparison_action_conflict", "disposition",
                 "The submitted disposition conflicts with the actual graph operation.", [effect])
+    # Decide which comparison the action changes before qualifying its numbers.
+    # Filtering earlier could silently select a different, unpinned comparison.
+    if used and "scope_rule" in choices[cid]:
+        from . import observation_contract
+        if choices[cid]["scope_rule"] != observation_contract.SCOPE_RULE or checks is None:
+            problem("observation_unverified", "metric_refs", "Cannot verify the registered observation rule.")
+        issues = {checks.issue((selected or {}).get(ref, {}).get("source_ref"), ref) for ref in used}
+        if "observation_scope_conflict" in issues:
+            problem("observation_scope_conflict", "metric_refs",
+                    "The observed conditions contradict the registered comparison. Cite the artifact to explain a change.")
+        if issues != {None}:
+            problem("observation_unverified", "metric_refs", "The original reading could not be verified.")
     return {**body, "comparison_id": cid, "disposition": effect,
             "affected_scope": body.get("affected_scope", choices[cid]["branch"])}

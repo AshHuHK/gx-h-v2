@@ -554,8 +554,20 @@ class EvidenceQuery:
         with evidence_read(self.conn):
             return self._source(artifact_ref)
 
+    def withdrawal_witnesses(self):
+        """Pin the instances visited by a single source query, including nested alternative groups."""
+        return tuple((n["scope_id"], n["artifact_ref"], n["blob_sha"], n.get("withdrawal_seq"))
+                     for n in self._nodes.values() if n and n.get("source_state") == "SOURCE_RETRACTED")
+
+    def _read_sealed_input(self, pin):
+        try:
+            return json.loads(ArtifactService(self.conn).read_bytes(
+                pin["artifact_ref"], expected_sha256=pin["sha256"]))
+        except (ValueError, OSError, GxError):
+            return None
+
     def _output_claims(self, ref):
-        from adapters.scientific.method_contracts import compatible_contract
+        from adapters.scientific.method_contracts import compatible_contract, historical_claim_declarations
         from . import manifest
         from .v62_outputs import bind_claim_dependencies, endpoint_dependencies
 
@@ -589,27 +601,11 @@ class EvidenceQuery:
                 compatible = "science_contract" not in admission or all(pinned.get(k) == v for k, v in claims.items())
                 if not compatible:
                     claims = {}
-                elif contract.get("version") == "gx.glycosidase.review-claims/1":
-                    cap = admission["capability"]
-                    current = compatible_contract(f"{cap['id']}@{cap['version']}")
-                    missing = {key: value for key, value in current.get("claim_dependencies", {}).get(
-                        output["output_name"], {}).items() if key not in claims}
-                    claims.update(bind_claim_dependencies(missing, admission["inputs"]))
-                elif not contract or contract.get("version") == "gx.epistasis.review-claims/1":
-                    # Earlier workers already sealed the exact input instances and output protocol.
-                    # Recover the dependency declaration without altering their admission or publications.
-                    from adapters.scientific.enzyme_claims import bound_epistasis_contract
-                    pins = {item["role"]: item for item in admission["inputs"]}
-                    def read_input(role):
-                        pin = pins[role]
-                        try:
-                            return json.loads(ArtifactService(self.conn).read_bytes(
-                                pin["artifact_ref"], expected_sha256=pin["sha256"]))
-                        except (ValueError, OSError, GxError):
-                            return None
-                    historical = bound_epistasis_contract(admission.get("output_declarations", ()), pins, read_input)
-                    declarations = historical.get("claim_dependencies", {}).get(output["output_name"], {})
-                    claims.update(bind_claim_dependencies(declarations, admission["inputs"]))
+                elif contract or "science_contract" not in admission:
+                    extra = historical_claim_declarations(
+                        admission, contract, output["output_name"], claims.keys(), self._read_sealed_input)
+                    if extra:
+                        claims.update(bind_claim_dependencies(extra, admission["inputs"]))
                 # Older workers sealed the output declaration and its actual source
                 # roles before support was stored per endpoint. Replay those same pins.
                 if port and compatible:
@@ -944,6 +940,26 @@ def source_endorsement(conn, run_id, cursor, ref, *, as_of_seq=None, at_close_qu
 
 def _withdrawn(status, retraction_status):
     return "RETRACTED" in (status, retraction_status)
+
+
+def withdrawal_still_recorded(conn, scope, ref, sha, seq):
+    """Verify one withdrawal without reopening the evidence graph inside the settlement writer."""
+    if seq is None:
+        # Legacy live flags, with no dated event, can be cleared.
+        return conn.execute("""SELECT 1 FROM sources
+            WHERE namespace=? AND blob_artifact_ref=? AND blob_sha256=?
+              AND (status='RETRACTED' OR retraction_status='RETRACTED') LIMIT 1""",
+            (scope, ref, sha)).fetchone() is not None
+    # The append-only close event identifies its frozen snapshot. A source event also needs
+    # a live join to the same publication instance, just as in EvidenceQuery._read_node.
+    return conn.execute("""SELECT 1 FROM events e WHERE e.event_id=? AND (
+        (e.kind='v6.run.closed' AND e.run_id=?) OR
+        (e.subject_kind='source' AND e.new_state='RETRACTED'
+         AND e.kind IN ('source.transition','evidence.withdrawal.observed')
+         AND (e.run_id IS NULL OR e.run_id=?)
+         AND EXISTS (SELECT 1 FROM sources s WHERE s.source_id=e.subject_id
+                     AND s.namespace=? AND s.blob_artifact_ref=? AND s.blob_sha256=?)))""",
+        (seq, scope, scope, scope, ref, sha)).fetchone() is not None
 
 
 def _parsed_source(src, *, allow_retracted=False):

@@ -2710,8 +2710,10 @@ class Wave25BrainAutonomyTests(unittest.TestCase):
         self.assertEqual(q_rfd4["capability_facts"]["env_probe_policy"], "auto_probe_on_use")
         self.assertIn("dispatch_example", q_rfd4)
         self.assertEqual(q_rfd4["dispatch_example"]["op"], "add_node")
-        self.assertIsInstance(q_rfd4["dispatch_example"]["inputs"], dict)
-        self.assertEqual(set(q_rfd4["dispatch_example"]["inputs"].keys()), {"structure", "target_spec"})
+        example_inputs = q_rfd4["dispatch_example"]["inputs"]
+        self.assertIsInstance(example_inputs, list)
+        self.assertEqual({entry["role"] for entry in example_inputs}, {"structure", "target_spec"})
+        self.assertTrue(all(set(entry) == {"role", "ref"} for entry in example_inputs))
 
         # Build a temporary fake site config dir (same code path as production; swaps ONLY site data!)
         tmp_dir = Path(self.enterContext(tempfile.TemporaryDirectory()))

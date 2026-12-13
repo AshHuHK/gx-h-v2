@@ -149,7 +149,102 @@ def describe_refresh(conn, brief, events):
     }
 
 
-def deliver(conn, brief, limit):
+def _prediction_overview(brief):
+    """Index frozen registrations without deriving a joint verdict or new citations."""
+    from . import harness_policy
+    if brief.get("scope") != "run" or brief.get("harness_policy") != harness_policy.VERSION:
+        return None, []
+    rows = []
+    for claim in brief.get("claims", ()):
+        maturity = claim.get("maturity") or {}
+        prediction = (maturity.get("registration") or {}).get("prediction")
+        if not prediction:
+            continue
+        metric = (prediction.get("method") or {}).get("metric_id") or prediction["observable"]
+        row = {"claim_revision_id": claim["claim_revision_id"], "metric_id": metric,
+               "direction": maturity["direction"], "stage": maturity["stage"]}
+        if prediction.get("external_endpoint"):
+            from .report_view import external_qualifiers
+            row["external_endpoint"] = external_qualifiers(prediction)
+            if prediction.get("measurement_schema"):
+                row["measurement_schema"] = prediction["measurement_schema"]
+        if maturity.get("preexisting_result"):
+            row["preexisting_result"] = True
+        if maturity.get("disputed_extractions"):
+            row["disputed"] = True
+        if claim.get("decision_scope"):
+            row["decision_scope"] = claim["decision_scope"]
+        rows.append((row, claim))
+    if not rows:
+        return None, []
+    priority = {"opposed": 0, "mixed": 1, "undetermined": 2, "supported": 3}
+    rows.sort(key=lambda pair: (priority.get(pair[0]["direction"], 2),
+                                pair[0]["metric_id"], pair[0]["claim_revision_id"]))
+    return {"total": len(brief["claims"]), "registered": len(rows), "shown": 0,
+            "directions": Counter(row["direction"] for row, _ in rows),
+            "with_gaps": sum(bool(c["maturity"].get("gaps")) for _, c in rows),
+            "without_result": sum(not c["maturity"].get("results") for _, c in rows),
+            "checks": []}, rows
+
+
+def _prediction_detail(row, claim):
+    m = claim["maturity"]
+    pred = m["registration"]["prediction"]
+    results = m.get("results", ())
+    detail = {**row, "scope": claim["scope"], "result_count": len(results),
+              "gap_kinds": sorted({g["kind"] for g in m.get("gaps", ())}),
+              **{k: pred[k] for k in ("operator", "threshold", "data_refs") if k in pred}}
+    # Never select a representative value from competing measurements or treat
+    # an execution gap, retrospective reading or qualitative review as a test.
+    if (len(results) == 1 and row["stage"] in ("tested", "replicated")
+            and row["direction"] in ("opposed", "supported")
+            and not row.get("disputed") and not row.get("preexisting_result")):
+        result = results[0]
+        measurement = result.get("measurement") or {}
+        if (result.get("supports") is (row["direction"] == "supported")
+                and result.get("artifact_ref") and measurement.get("metric_id") == row["metric_id"]
+                and measurement.get("metric_ref") and measurement.get("unit")
+                and measurement.get("comparison_value") is not None):
+            detail.update(artifact_ref=result["artifact_ref"], **{
+                k: measurement[k] for k in ("metric_ref", "comparison_value", "unit")})
+    if "comparison_value" not in detail:
+        detail["read_full_brief"] = True
+    return detail
+
+
+def _fit_predictions(overview, rows, room):
+    """Fit the short rows first, then expand individual rows within the same byte budget."""
+    remaining = room - _size(overview)
+    # Reserve the smallest index row for each direction, in counterevidence
+    # priority order. Then use spare bytes in the original deterministic order.
+    sizes = [_size(row) for row, _ in rows]
+    first = {}
+    for i, (row, _) in enumerate(rows):
+        direction = row["direction"]
+        if direction not in first or sizes[i] < sizes[first[direction]]:
+            first[direction] = i
+    shown = set()
+    for i in (*first.values(), *range(len(rows))):
+        if i in shown:
+            continue
+        n = len(shown)
+        cost = sizes[i] + bool(n) + len(str(n + 1)) - len(str(n))
+        if cost <= remaining:
+            remaining -= cost
+            shown.add(i)
+    overview["shown"] = len(shown)
+    for i in sorted(shown):
+        row, claim = rows[i]
+        size = sizes[i]
+        detail = _prediction_detail(row, claim)
+        cost = _size(detail) - size
+        if cost <= remaining:
+            remaining -= cost
+            row = detail
+        overview["checks"].append(row)
+
+
+def deliver(conn, brief, limit, *, staged=None):
     """Keep the authoritative scope intact when a large frozen packet needs pagination.
 
     This is called after the WAL read snapshot. The referenced artifact contains exactly
@@ -162,13 +257,18 @@ def deliver(conn, brief, limit):
         return brief, brief
     raw = ids.canonical_json(brief)
     sha = ids.sha256_of_obj(brief)
-    artifact = ArtifactService(conn).publish_bytes(
+    publication = dict(
         namespace=brief["run_id"] + "/briefs", rel_path=sha + ".json", kind="research_brief",
         data=raw, expected_sha256=sha, media_type="application/json", run_id=brief["run_id"],
         evidence_origin=document_origin(brief["evidence_refs"]),
         provenance={"goal_version": brief["goal_version"], "scope": "run", "through_cursor": brief["trigger"]["through_cursor"]},
     )
-    ref = artifact.artifact_ref
+    if staged is None:
+        ref = ArtifactService(conn).publish_bytes(**publication).artifact_ref
+    else:
+        # A competing lease may still win. Size the packet without publishing anything.
+        staged.append(ArtifactService(conn).stage_bytes(**publication))
+        ref = ids.new_id("artifact")
     full = {**brief, "full_brief_ref": ref, "evidence_refs": list(dict.fromkeys([*brief["evidence_refs"], ref]))}
     packet = {k: brief[k] for k in ("run_id", "scope", "goal_version", "head", "research_effort")}
     if survey := brief.get("catalog_discovery"):
@@ -295,6 +395,11 @@ def deliver(conn, brief, limit):
     if reviews:
         packet["endpoint_review_count"] = len(reviews)
         packet["enzyme_endpoint_reviews"] = []
+    # Leave room for a late refutation even on the smallest supported Lead page.
+    checks = sorted(reversed(brief.get("observation_equivalences", ())),
+                    key=lambda item: item["current_status"] == "confirmed")
+    if checks and checks[0]["current_status"] != "confirmed":
+        packet["observation_equivalences"] = [checks.pop(0)]
     if _size(packet) > room:
         packet["budget"] = {"initial_job_limit": brief["budget"]["initial_job_limit"]} if "initial_job_limit" in brief["budget"] else {}
     # JSON escaping can expand the goal beyond its UTF-8 excerpt size.
@@ -303,6 +408,11 @@ def deliver(conn, brief, limit):
     for shrink_key in ("continuity_context", "consultation_answers"):
         if _size(packet) > room and shrink_key in packet:
             packet.pop(shrink_key, None)
+    if _size(packet) > room and packet.get("pending_guidance_requests"):
+        # Keep actionable request ids on this page. Never shorten the archived full brief.
+        packet["pending_guidance_requests"] = [
+            {**request, "reason": _excerpt(request["reason"], 256)} if request.get("reason") else request
+            for request in packet["pending_guidance_requests"]]
     if _size(packet) > room and "substantive_counterevidence" in packet:
         from . import v62_reports
         items = brief["substantive_counterevidence"]
@@ -323,6 +433,9 @@ def deliver(conn, brief, limit):
                     full.setdefault("oversized_corrections", []).append(item["fingerprint"])
         if not packet["substantive_counterevidence"]:
             packet.pop("substantive_counterevidence")
+    overview, predictions = _prediction_overview(brief)
+    if overview and _size({**packet, "claim_overview": overview}) <= room:
+        packet["claim_overview"] = overview
     if brief.get("effort_guidance") and limit >= 16384:
         packet["effort_guidance"] = brief["effort_guidance"]
         if _size(packet) > room:
@@ -514,6 +627,13 @@ def deliver(conn, brief, limit):
             if dialogue_allowance < 0 or not append("pi_dialogue", item):
                 break
     # Reserve space for adverse results and their durable citations ahead of routine inventory.
+    if checks:
+        packet.setdefault("observation_equivalences", [])
+        for check in checks:
+            if not append("observation_equivalences", check):
+                break
+        if not packet["observation_equivalences"]:
+            del packet["observation_equivalences"]
     recent_failures = {item.get("node_id") for item in brief.get("observations", ())
                        if item.get("event") == "v6.node.settled" and item.get("status") == "FAILED"}
     shown_failures = set()
@@ -631,6 +751,8 @@ def deliver(conn, brief, limit):
                 row["gx_facts"] = original["gx_facts"]
                 if _size(packet) > room:
                     del row["gx_facts"]
+    if "claim_overview" in packet:
+        _fit_predictions(overview, predictions, room - _size(packet) + _size(overview))
     shown_statistics_observations = set()
     # Established counterevidence, report text and named endpoint priorities come first.
     for group, key in (("module_reports", "report_ref"), ("observations", "artifact_ref")):
@@ -744,6 +866,15 @@ def deliver(conn, brief, limit):
                 break
 
     for key in ("module_catalog", "materials", "capabilities", "branches", "nodes", "claims", "observations"):
+        if key == "claims" and predictions:
+            # Keep complete proofs when they fit together. A prefix depends on
+            # registration order and can silently hide the only adverse test.
+            candidate = {**packet, "claims": brief["claims"]}
+            candidate.pop("claim_overview", None)
+            if _size(candidate) <= room:
+                packet.pop("claim_overview", None)
+                packet["claims"] = brief["claims"]
+            continue
         for item in brief.get(key, []):
             if key == "nodes" and item.get("node_id") in shown_failures:
                 continue
@@ -751,7 +882,8 @@ def deliver(conn, brief, limit):
                 continue
             if not append(key, item):
                 break
-    for key in ("previous_decision", "catalog_view", "module_catalog_view", "research_progress", "intent", "trigger"):
+    for key in ("analysis_methods", "previous_decision", "catalog_view", "module_catalog_view",
+                "research_progress", "intent", "trigger"):
         if key not in brief:
             continue
         old = packet.get(key)
@@ -761,4 +893,49 @@ def deliver(conn, brief, limit):
                 packet.pop(key)
             else:
                 packet[key] = old
+    # Optional headers and JSON escaping can exhaust even the reduced page.
+    # Preserve the complete brief and its read handle when a card no longer fits.
+    if "pending_guidance_requests" in packet and _size(packet) > room:
+        requests = packet.pop("pending_guidance_requests")
+        packet["pending_guidance_count"] = len(requests)
+        packet["pending_guidance_requests"] = []
+        for request in requests:
+            if not append("pending_guidance_requests", {k: request[k] for k in
+                    ("guidance_id", "module_instance_id", "reply_tool") if k in request}):
+                break
+    if "observation_equivalences" in packet and _size(packet) > room:
+        del packet["observation_equivalences"]
+        packet["observation_equivalences_in_full_brief"] = True
+        if _size(packet) > room:
+            del packet["observation_equivalences_in_full_brief"]
+    if "claim_overview" in packet:
+        # Old measurements can remain in a claim after the observation has
+        # left this cursor window. The overview cannot confer a read receipt.
+        delivered = {(entry.get(key), r.get("id"))
+                     for group, key in (("observations", "artifact_ref"), ("module_reports", "report_ref"))
+                     for entry in packet[group] for r in entry.get("endpoint_rows", ())}
+        if any("comparison_value" in r and (r["artifact_ref"], r["metric_id"]) not in delivered
+               for r in overview["checks"]):
+            from .v623_endpoint_use import CITATION_HELP
+            overview["citation_help"] = CITATION_HELP
+            if _size(packet) > room:
+                del overview["citation_help"]
     return full, packet
+
+
+def install_refresh(tx, prepared, full, packet, limit):
+    """Bind the two known reference fields after winning the task CAS."""
+    from .v6_native import PREFIX
+
+    placeholder = full["full_brief_ref"]
+    ref = ArtifactService(tx).install_prepared(prepared).artifact_ref
+    if _size(ref) != _size(placeholder):
+        raise RuntimeError("Changed reference width would invalidate Lead pagination")
+    for doc in (full, packet):
+        doc["full_brief_ref"] = ref
+        refs = doc["evidence_refs"]
+        refs[refs.index(placeholder)] = ref
+        if placeholder in ids.canonical_json(doc):
+            raise RuntimeError("Unbound Lead brief reference")
+    if len(PREFIX.encode("utf-8")) + _size(packet) > limit:
+        raise RuntimeError("Refreshed Lead packet exceeds its delivery limit")

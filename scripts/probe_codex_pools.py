@@ -17,7 +17,7 @@ REPO = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(REPO / "gx-h"), str(REPO / "acceptance")]
 from gx_core.domain import ids
 from gx_core.hostobs.app_server_client import AppServerClient
-from gx_core.p0 import profiles, pools, v6_native
+from gx_core.p0 import harness_policy, profiles, pools, v6_native, v621_policy
 from native_probe_peer import Peer, DYNAMIC
 
 
@@ -158,14 +158,41 @@ def run(pool, args, result, tmp, peer):
         tools[0]["inputSchema"].update(required=["inputs"], properties={"inputs": {"type": "array", "items": item}})
         peer.dynamic_arguments = arguments
         result["payload"] = "two_named_outputs"
+    if args.revision:
+        brief = dict(scope="run" if args.revision == "lead" else "module:probe",
+                     harness_policy=harness_policy.VERSION, evidence_policy=v621_policy.VERSION,
+                     research_evidence_version="gx.research.v6.2b.1", allowed_tools=[v6_native.DECIDE])
+        tools = [s for s in v6_native.tool_specs([], brief) if s["name"] == v6_native.DECIDE]
+        check(len(tools) == 1, "revision grant")
+        arguments = {"decision": {"rationale": "Check both readings.", "ops": [
+            dict(op="add_node", node="local:split", capability="instrument-series@1",
+                 inputs=[{"role": "readings", "ref": "fixture-series"}], question="Read both channels?"),
+            dict(op="add_node", capability="compare-series@1", question="Compare channels?",
+                 equivalent_to="fixture-existing-series",
+                 inputs=[dict(role="baseline", ref="local:split", output="next.json"),
+                         dict(role="signal", ref="local:split", output="mean.json")])]}}
+        from gx_core.orchestration.run_mode import ResearchGoal
+        tools = v6_native.group_decision_tools(tools, ResearchGoal.decision_tools)
+        peer.dynamic_name, peer.dynamic_arguments = v6_native.DECIDE, arguments
+        peer.dynamic_namespace = tools[0]["name"]
+        result["payload"] = "gx_decide_revision/" + args.revision
     params = settings(pool, provider, model, cwd, tools)
+    if args.revision:
+        params["developerInstructions"] = "Use gx_decide_revision once for this local transport test."
     result.update(provider=provider, model=model, tool_digest=ids.sha256_of_obj(params["dynamicTools"]))
     callbacks = []
     def callback(frame):
         msg = frame.message
         data = msg.get("params", {})
-        check(msg["method"] == "item/tool/call" and data.get("tool") == DYNAMIC
+        if args.revision:
+            check(data.get("namespace") == "gx", "decision namespace")
+        check(msg["method"] == "item/tool/call" and data.get("tool") == (v6_native.DECIDE if args.revision else DYNAMIC)
               and data.get("threadId") == tid and data.get("arguments") == arguments, "unexpected callback")
+        if args.revision:
+            first, second = data["arguments"]["decision"]["ops"]
+            check("equivalent_to" not in first and second.get("equivalent_to") == "fixture-existing-series",
+                  "optional equivalence reference lost or changed")
+            result.setdefault("equivalent_to", []).append(second["equivalent_to"])
         callbacks.append(data.get("callId"))
         return {"success": True, "contentItems": [{"type": "inputText", "text": "GX_NATIVE_OK"}]}
 
@@ -229,9 +256,11 @@ def run(pool, args, result, tmp, peer):
                 break
             if peer:
                 peer.scenario("dynamic")
+                peer.dynamic_specs = []
             result["stage"] = "turn"
             turn = rpc("turn/start", {"threadId": tid, "input": [
-                {"type": "text", "text": "Call gx_probe_identity once with {} and return its value."}]})["turn"]["id"]
+                {"type": "text", "text": ("Verify the two channels." if args.revision else
+                 "Call gx_probe_identity once with {} and return its value.")}]})["turn"]["id"]
             def completed(frame):
                 p = frame.message.get("params", {})
                 return (frame.message.get("method") == "turn/completed" and p.get("threadId") == tid
@@ -244,10 +273,53 @@ def run(pool, args, result, tmp, peer):
                     result["http_status"] = status.group()
                 raise ValueError("turn failed")
             check(len(callbacks) == attempt + 1 and callbacks[-1], "tool call missing or repeated")
+            if args.revision:
+                check(len(peer.dynamic_specs) == 1, "revision not visible at Responses endpoint")
+                dimensions = check_revision_wire(peer.dynamic_specs[0], args.revision)
+                result.setdefault("wire", []).append(dimensions)
+                result["wire_checks"] = attempt + 1
             result["callbacks"] = len(callbacks)
         finally:
             client.close()
     result["stage"] = "ok"
+
+
+def check_revision_wire(spec, seat):
+    """Assert what the model can see, independently of the fixture's scripted reply."""
+    check("add_node.equivalent_to" in spec["description"], "missing equivalence guidance on Responses wire")
+    if seat == "lead":
+        for signature in ("reopen_intent(", "reinterpretation{segment_id,original_claim,revised_claim,"
+                          "original_method,revised_method", "wake_condition{event,subject_ref",
+                          "comparison_plan{branch,material_role,method", "convergence{", "pi_questions[]{",
+                          "pi_dispositions[]{", "request_diagnostic_help{"):
+            check(signature in spec["description"], "missing operation or record fields on Responses wire")
+    if spec["name"] == "exec":
+        declaration = spec["description"].split(v6_native.DECIDE + "(args:", 1)[1].split("```", 1)[0]
+        match = re.search(r"inputs\??: Array<\{([^{}]*)\}>", declaration)
+        check(match and all(field in match[1] for field in ("role: string", "ref: string", "output?: string"))
+              and '"add_node"' in declaration and "input_ports" not in declaration, "code-mode method declaration")
+        check(seat != "lead" or '"open_intent"' in declaration, "code-mode intent declaration")
+        check("equivalent_to?: string" in declaration, "code-mode optional equivalence reference")
+        return {"format": "code", "declaration_bytes": len(declaration.encode())}
+    size = len(json.dumps(spec["parameters"], ensure_ascii=False, separators=(",", ":")).encode())
+    check(size < 5000, "revision schema exceeds native compaction budget")
+    body = spec["parameters"]["properties"]["decision"]
+    variants = body["properties"]["ops"]["items"].get("oneOf", [])
+    operations = {name: v for v in variants for op in [v["properties"]["op"]]
+                  for name in op.get("enum", [op.get("const")])}
+    check("add_node" in operations and (seat != "lead" or "open_intent" in operations), "operation declaration")
+    method = operations["add_node"]
+    fields = method["properties"]
+    check(fields.get("equivalent_to") == {"type": "string"} and "equivalent_to" not in method["required"],
+          "missing or required equivalence reference on Responses wire")
+    # A small wire payload alone would also pass after stripping descriptions.
+    check("Use declared method roles" in fields["inputs"].get("description", ""),
+          "missing named input description after native compaction")
+    item = fields["inputs"]["items"]
+    check(item["type"] == "object" and set(item["properties"]) == {"role", "ref", "output"}
+          and set(item["required"]) == {"role", "ref"} and "input_ports" not in fields,
+          "incorrect declared inputs on Responses wire")
+    return {"format": "function", "parameter_bytes": size, "description_bytes": len(spec["description"].encode())}
 
 
 if __name__ == "__main__":
@@ -258,9 +330,12 @@ if __name__ == "__main__":
     parser.add_argument("--live-turn", action="store_true")
     parser.add_argument("--dual-preflight", action="store_true")
     parser.add_argument("--named", action="store_true", help="Check nested arguments with the local fixture")
+    parser.add_argument("--revision", choices=("lead", "module"), help="Exercise actual GX revision tool on loopback")
     args = parser.parse_args()
-    if args.named and (args.dual_preflight or args.oauth_auth or args.kimi_key or args.live_turn):
-        parser.error("--named is local only")
+    if args.named and args.revision:
+        parser.error("Choose one local payload")
+    if (args.named or args.revision) and (args.dual_preflight or args.oauth_auth or args.kimi_key or args.live_turn):
+        parser.error("--named and --revision are local only")
     if args.dual_preflight:
         if not args.oauth_auth or not args.kimi_key or args.live_turn:
             parser.error("Dual preflight requires both credential paths and no --live-turn")

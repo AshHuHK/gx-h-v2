@@ -7,6 +7,9 @@ from pathlib import Path
 import sqlite3
 
 
+GRID_RECEIPTS = "gx.grid-receipts/2"
+
+
 def require(condition, detail):
     if not condition:
         raise AssertionError(detail)
@@ -160,7 +163,8 @@ def audit(state):
             route = next(r for r in rounds[s["round_index"]]["routes"] if r["job_id"] == s["job_id"])
             require(s["direction"] == ("supports" if route["supported"] else "refutes")
                     and json.loads(s["artifact_refs_json"])[1] == route["evaluation_ref"], "wrong canonical Evidence")
-        holds = rows(conn, "SELECT subject_id,status,amounts_json FROM budget_reservations "
+        holds = rows(conn, "SELECT subject_id,status,amounts_json,reservation_ref,rowid AS sequence "
+                          "FROM budget_reservations "
                           "WHERE subject_kind='native_turn' ORDER BY rowid")
         budgets = rows(conn, "SELECT spent_json,reserved_json FROM budgets ORDER BY rowid")
         outbox = rows(conn, "SELECT outbox_id,topic,attempts,consumed_at FROM outbox ORDER BY outbox_id")

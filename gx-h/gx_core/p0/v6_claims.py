@@ -13,7 +13,8 @@ from ..artifacts.service import ArtifactService, document_origin
 from ..domain import clock, ids
 from ..errors import IdempotencyConflict, SchemaInvalid, ScopeDenied, StaleRevision
 from ..persistence import store
-from . import manifest, v62_maturity, v621_policy
+from . import claim_feedback, manifest, v62_maturity, v621_policy
+from .claim_feedback import explain
 
 
 SCHEMA = 'gx.v6.claim.1'
@@ -146,19 +147,34 @@ def evidence_grade(conn, task, claim):
 
 def _validate(payload):
     schema = tool_spec()['inputSchema']
-    if not isinstance(payload, dict) or not set(REQUIRED) <= payload.keys() or payload.keys() - schema['properties'].keys():
-        raise SchemaInvalid('claim needs the documented statement, scope, criteria, limits, rationale, level and grounds')
+    if not isinstance(payload, dict):
+        raise explain(SchemaInvalid('claim must be an object'), 'claim_type', 'claim',
+                      expected_type='object', actual_type=claim_feedback.json_type(payload))
+    missing = [key for key in REQUIRED if key not in payload]
+    extras = payload.keys() - schema['properties'].keys()
+    if missing or extras:
+        raise explain(SchemaInvalid('claim needs the documented statement, scope, criteria, limits, rationale, level and grounds'),
+                      'claim_fields', missing[0] if missing else 'claim',
+                      missing_fields=missing, unexpected_field_count=len(extras))
     for field, value in payload.items():
         if field == 'prediction':
-            v62_maturity.validate_prediction(value)
+            try:
+                v62_maturity.validate_prediction(value)
+            except SchemaInvalid as exc:
+                explain(exc, 'claim_prediction', field, expected_type='object', actual_type=claim_feedback.json_type(value))
+                raise
         elif field in ('evidence_refs', 'chain_pairs'):
-            if (not isinstance(value, list) or any(not isinstance(v, str) or not v.strip() for v in value)
+            if (not isinstance(value, list) or (field == 'evidence_refs' and not value)
+                    or any(not isinstance(v, str) or not v.strip() for v in value)
                     or len(set(value)) != len(value)):
-                raise SchemaInvalid(f'{field} must contain distinct nonempty strings')
+                raise explain(SchemaInvalid(f'{field} must contain distinct nonempty strings'), 'claim_type', field,
+                              expected_type='array', actual_type=claim_feedback.json_type(value))
         elif not isinstance(value, str) or not value.strip():
-            raise SchemaInvalid(f'claim {field} must be nonempty text')
-    if payload['level'] not in LEVELS or not payload['evidence_refs']:
-        raise SchemaInvalid('only bounded levels grounded in identified evidence can be staged')
+            raise explain(SchemaInvalid(f'claim {field} must be nonempty text'), 'claim_type', field,
+                          expected_type='string', actual_type=claim_feedback.json_type(value))
+    if payload['level'] not in LEVELS:
+        raise explain(SchemaInvalid('only bounded levels grounded in identified evidence can be staged'),
+                      'claim_level', 'level', allowed_levels=LEVELS)
 
 
 def active_context(conn, run, task, lease, context, thread, turn):
@@ -321,8 +337,8 @@ def stage(conn, run_id, task_id, lease_id, context_ref, payload, *, allowed_refs
     explicit_grade = isinstance(payload, dict) and "evidence_check" in payload and harness_policy.active(conn, run_id)
     _validate({k:v for k,v in payload.items() if k != "evidence_check"} if explicit_grade else payload)
     if payload['scope'] == MATERIAL_SCOPE and not bind_scope and v621_policy.science_execution(conn, run_id):
-        raise SchemaInvalid('The material scope placeholder requires a predicted method and original data_refs.',
-                            details={'field': 'scope'})
+        raise explain(SchemaInvalid('The material scope placeholder requires a predicted method and original data_refs.',
+                                    details={'field': 'scope'}), 'claim_scope', 'scope')
     binding = dict(run_id=run_id, task_id=task_id, lease_id=lease_id, context_ref=context_ref,
                    thread_id=thread_id, turn_id=turn_id, call_id=call_id)
     if any(not isinstance(v, str) or not v for v in binding.values()):
@@ -335,11 +351,14 @@ def stage(conn, run_id, task_id, lease_id, context_ref, payload, *, allowed_refs
     task = active_context(conn, run_id, task_id, lease_id, context_ref, thread_id, turn_id)
     visible = set(json.loads(task['visible_refs_json'])) & set(allowed_refs)
     visible |= evaluation_refs(conn, run_id, task_id, lease_id, thread_id, turn_id)
-    if not set(payload['evidence_refs']) <= visible:
-        raise ScopeDenied('claim cites evidence outside the presented context')
+    claim_feedback.require_references(conn, binding, task['scope'], payload['evidence_refs'], visible)
     brief = json.loads(task['snapshot_json'])
     sources = [_ground(conn, run_id, ref, brief.get('observations', []), task) for ref in payload['evidence_refs']]
-    check_receipt = evidence_grade(conn, task, payload) if explicit_grade else None
+    try:
+        check_receipt = evidence_grade(conn, task, payload) if explicit_grade else None
+    except (SchemaInvalid, ScopeDenied) as exc:
+        explain(exc, 'claim_grade', 'evidence_check')
+        raise
     enriched = v62_maturity.enrolled(conn, run_id)
     pins = method_pin = scope_feedback = None
     if 'prediction' in payload:
@@ -355,7 +374,11 @@ def stage(conn, run_id, task_id, lease_id, context_ref, payload, *, allowed_refs
             raise SchemaInvalid('A prospective prediction requires an enrolled research-evidence Goal')
         pins = v62_maturity.pin_data(conn, run_id, payload['prediction'], visible)
         if bind_scope:
-            scope_feedback = _material_scope(conn, task, brief.get('observations', []), sources, pins, payload['scope'])
+            try:
+                scope_feedback = _material_scope(conn, task, brief.get('observations', []), sources, pins, payload['scope'])
+            except SchemaInvalid as exc:
+                explain(exc, 'claim_scope', 'scope')
+                raise
             payload = {**payload, 'scope': scope_feedback['scope']}
         if v621_policy.current(conn, run_id):
             from . import v622_measurement
@@ -368,8 +391,13 @@ def stage(conn, run_id, task_id, lease_id, context_ref, payload, *, allowed_refs
     if previous:
         prior = read_revision(conn, run_id, previous)
         if previous not in visible or not prior or (task['scope'] != 'run' and prior['decision_scope'] != task['scope']):
-            raise ScopeDenied('previous claim is absent or outside the decision scope')
+            raise explain(ScopeDenied('previous claim is absent or outside the decision scope'),
+                          'claim_previous', 'previous_claim_ref')
+    # Preserve superseded evidence for audit. Only this revision's resolved grounds
+    # (including any re-cited prior sources) support its new judgment.
+    claim_feedback.require_sources(conn, run_id, [s['artifact_ref'] for s in sources], thread_id)
     rendered, metrics = {}, []
+    directional = payload['level'] in ('limited_support', 'contested', 'mixed', 'refuted')
     governed = v621_policy.enabled(conn, run_id)
     if governed:
         from . import v621_metrics
@@ -389,12 +417,25 @@ def stage(conn, run_id, task_id, lease_id, context_ref, payload, *, allowed_refs
                     and v62_maturity.qualified_ground(fact, payload, require_acquisition=True)):
                 trusted.update(statement=fact['claim'], scope=fact['applicability'])
         selected = {}
-        rendered, metrics = v621_metrics.render_fields(conn, run_id, [f['artifact_ref'] for f in sources],
-                        text_fields, allowed_context=trusted, prediction=payload.get('prediction'), used=selected,
-                        structure_notes=v621_policy.live_science(conn, run_id),
-                        qualitative_statement=payload['level'] in ('open', 'insufficient') and not (prediction or prior))
+        try:
+            rendered, metrics = v621_metrics.render_fields(
+                conn, run_id, [f['artifact_ref'] for f in sources], text_fields, allowed_context=trusted,
+                prediction=prediction, used=selected, structure_notes=v621_policy.live_science(conn, run_id),
+                qualitative_statement=payload['level'] in ('open', 'insufficient') and not (prediction or prior),
+                batch_feedback=harness_policy.named_method_inputs(brief))
+        except SchemaInvalid as exc:
+            # Only assess an independent ground here. A review, a changed proposition or an
+            # unresolved scope requires the fully rendered claim and its actual lineage.
+            correction = getattr(exc, 'claim_correction', None)
+            issues = correction.context.get('issues') if correction else None
+            if (issues and enriched and directional and not (prior or prediction)
+                    and '{{' not in payload['scope'] and all(i['field'] != 'scope' for i in issues)
+                    and all(s['source_class'] != 'reviewed_source_evidence' for s in sources)
+                    and not any(v62_maturity.qualified_ground(s, payload, require_acquisition=True) for s in sources)):
+                issues.append(dict(field='level', reason='claim_ground'))
+            raise
     unassessed = not enriched and v621_policy.current(conn, run_id)
-    if payload['level'] in ('limited_support', 'contested', 'mixed', 'refuted') and not unassessed:
+    if directional and not unassessed:
         if enriched:
             proposed = {**payload, **rendered, 'decision_scope': task['scope']}
             proposed['maturity_lineage'] = v62_maturity.continuing_lineage(proposed, prior, pins, method_pin)
@@ -409,10 +450,11 @@ def stage(conn, run_id, task_id, lease_id, context_ref, payload, *, allowed_refs
             usable = any(s['source_class'] in ('computed_result', 'supplied_measurement', 'retrospective_evaluation')
                          for s in sources)
         if not usable:
-            raise SchemaInvalid('this level requires applicable evidence or a classified measurement; execution, '
+            error = SchemaInvalid('this level requires applicable evidence or a classified measurement; execution, '
                                 'fixtures and unspecified inputs cannot establish the proposed direction',
                                 details={'proposed_level': payload['level'], 'admissible_levels': ['open', 'insufficient'],
                                          'scope': payload['scope'], 'evidence_refs': payload['evidence_refs']})
+            raise explain(error, 'claim_ground', 'level')
     draft = dict(schema=SCHEMA, **binding, decision_scope=task['scope'], event_cursor=task['event_cursor'],
                  claim=payload, sources=sources)
     if check_receipt is not None:
@@ -1008,6 +1050,8 @@ def adopt(conn, run_id, task_id, lease_id, context_ref, decision_ref, decision, 
                 conn, run_id, claim, sources=draft.get('sources')
             )
         principal = draft['thread_id']
+        # A source may have been withdrawn after staging. This runs inside adoption's CAS.
+        claim_feedback.require_sources(conn, run_id, [s['artifact_ref'] for s in draft['sources']], principal)
         # Adoption's caller verifies the current Goal, graph head, task, scope and lease before this call.
         now = clock.now_iso()
         if previous:

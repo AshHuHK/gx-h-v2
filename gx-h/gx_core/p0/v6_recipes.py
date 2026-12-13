@@ -362,7 +362,9 @@ def _calibration_match(conn, run_id, step, bindings, source):
         if not verified["ok"]:
             raise SchemaInvalid("Target calibration input differs from its published bytes")
         entries.append({"role": role, "sha256": verified["observed_sha256"]})
-    identity = v6_jobs.method_identity(conn, run_id, cap, method, entries, params)
+    # Contract errors must propagate, including ScopeDenied from the hook.
+    contract = goal_plugins.declared_contract(goal_plugins.method(conn, run_id, cap), cap)
+    identity = v6_jobs.method_identity(conn, run_id, cap, method, entries, params, science_contract=contract)
     if identity != original or identity.get("required_data_sha256", {}) is None:
         return False
     return all(assets.verify(output["artifact_ref"])["ok"] for output in proof["completion"]["outputs"])

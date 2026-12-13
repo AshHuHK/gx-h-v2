@@ -82,6 +82,11 @@ class Peer(ThreadingHTTPServer):
         with self.lock:
             key = (plan, child)
             n = self.scenario_count.get(key, 0) + 1
+            if plan == "dynamic" and n == 1 and hasattr(self, "dynamic_name"):
+                self.dynamic_specs = [leaf for s in specs for leaf in s.get("tools", [s])
+                                      if leaf.get("name") == self.dynamic_name or
+                                      (s.get("name") == "functions" and leaf.get("name") == "exec"
+                                       and self.dynamic_name + "(args:" in leaf.get("description", ""))]
             self.scenario_count[key] = n
             ident = "response-" + str(len(self.rows) + 1)
             usage = {"input_tokens": 170 if child else 30, "output_tokens": 13 if child else 5}
@@ -167,7 +172,8 @@ class Peer(ThreadingHTTPServer):
         elif plan == "steer_then_tool" and n == 2:
             return tool(DYNAMIC, {}, ident)
         elif plan == "dynamic" and n == 1:
-            return tool(DYNAMIC, getattr(self, "dynamic_arguments", {}), ident)
+            name = getattr(self, "dynamic_name", DYNAMIC)
+            return tool(name, getattr(self, "dynamic_arguments", {}), ident, getattr(self, "dynamic_namespace", None))
         elif plan == "spawn" and n == 1 and not child:
             return tool(
                 "spawn_agent",

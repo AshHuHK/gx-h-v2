@@ -37,7 +37,16 @@ if [[ ${2:-all} == all || ${2:-} == methods ]]; then
     cd gx-h
     run_check changes python -B -m unittest -v tests.test_phase1_operations tests.test_phase1_projection \
         tests.test_phase1_diagnostics tests.test_phase1_verifier tests.test_phase1_receipt_conflicts \
-        tests.test_phase1_owner tests.test_phase1_router tests.test_phase1_pools
+        tests.test_phase1_owner tests.test_phase1_router tests.test_phase1_pools \
+        tests.test_phase15_method_entry tests.test_phase15_handoff_edges tests.test_phase1_receipt_sources \
+        tests.test_phase15_legacy_diagnostics tests.test_phase15_cold_goal tests.test_phase16_rewire \
+        tests.test_phase17_observation_contract tests.test_phase17_equivalence \
+        tests.test_phase17_observation_parameters tests.test_phase17_observation_sources \
+        tests.test_phase17_observation_module tests.test_scientific_units tests.test_v621_named_outputs \
+        tests.test_phase17_observation_late tests.test_phase17_observation_cancel \
+        tests.test_phase17_observation_audit tests.test_snapshot_integrity_and_reevaluation \
+        tests.test_v62b_goal_brief tests.test_guidance_delivery_attempts tests.test_track23_deciding_guidance \
+        tests.test_track24_autonomous_guidance tests.test_source_decision_receipts
     run_check bindings python -B -m unittest -v tests.test_v6_named_ports tests.test_v6_decisions \
         tests.test_v6_jobs tests.test_v6_prospective_jobs tests.test_v6_operator_recovery \
         tests.test_v62_graph tests.test_science_input_resolution tests.test_science_input_edges \
@@ -59,6 +68,9 @@ fi
 if [[ ${2:-all} == all || ${2:-} == native ]]; then
     run_check candidate bash scripts/check_codex_candidate.sh
     run_check management python -B scripts/check_native_management.py
+    for seat in lead module; do
+        run_check "revision-$seat" python -B scripts/probe_codex_pools.py --revision "$seat"
+    done
     for i in 1 2 3 4 5; do
         run_check "named-$i" python -B scripts/probe_codex_pools.py --named
     done

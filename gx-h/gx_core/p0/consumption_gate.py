@@ -25,7 +25,12 @@ import os
 import shutil
 import sqlite3
 from collections import ChainMap
+from dataclasses import dataclass
 from typing import Any, Mapping, Sequence
+
+from adapters.scientific.legacy_handoff import (
+    NON_STRUCTURAL_PRODUCERS, SEQUENCE_ONLY_PRODUCERS, VERSIONED_PORT_METADATA,
+)
 
 from ..capabilities import manifest as capability_manifest, registry
 from ..capabilities.input_domain import (
@@ -34,83 +39,15 @@ from ..capabilities.input_domain import (
 )
 from ..domain import clock, ids
 from ..errors import DependencyUnmet
+from ..jobs.verification import (BLOCKED_STATUSES, NATIVE_EMPTY_STATUS, REFUTATION_STATUSES,
+                                 evaluation_failed, measured_count, resolve_member_source, schema_coverage)
 
 ELIGIBLE_STATUSES = frozenset({"ELIGIBLE", "BACKBONE_ONLY_ELIGIBLE"})
-NATIVE_EMPTY_STATUS = "NATIVE_EMPTY_COHORT"
-REFUTATION_STATUSES = frozenset({"INELIGIBLE_CONTRADICTED", "INELIGIBLE_REJECTED"})
-BLOCKED_STATUSES = frozenset({
-    "INELIGIBLE_REJECTED",
-    "INELIGIBLE_CONTRADICTED",
-    "INELIGIBLE_UNASSESSED",
-    NATIVE_EMPTY_STATUS,
-})
 
 _UNVERIFIED_ATTACHMENT_KINDS = frozenset({
     "literature_attachment", "paper_attachment", "article_attachment",
     "literature_record", "text_archive", "document_archive", "attachment",
 })
-_NON_STRUCTURAL_PRODUCERS = frozenset({
-    "arxiv-search", "arxiv-fetch", "pubmed-search", "pubmed-fetch",
-    "europepmc-search", "europepmc-fetch", "literature-search", "literature-fetch",
-    "literature-archive", "social-workflow-search", "text-archive", "document-archive",
-})
-
-# Versioned binding metadata for immutable legacy & published plugins whose manifests
-# do not declare an explicit `port_purposes` block. Keyed by exact capability@version
-# (never by capability-name substring guessing).
-VERSIONED_PORT_METADATA: dict[str, dict[str, Any]] = {
-    # Read-only / audit / target-prep utilities
-    "eval-macrocycle-profile-freeze@2": {"default_purpose": PURPOSE_AUDIT_READONLY, "governed_structural": False},
-    "eval-macrocycle-profile-freeze@1": {"default_purpose": PURPOSE_AUDIT_READONLY, "governed_structural": False},
-    "macrocycle-target-prep@1": {"default_purpose": PURPOSE_AUDIT_READONLY, "governed_structural": False},
-    "macrocycle-target-prep@2": {"default_purpose": PURPOSE_AUDIT_READONLY, "governed_structural": False},
-    "macrocycle-target-prep@3": {"default_purpose": PURPOSE_AUDIT_READONLY, "governed_structural": False},
-    "macrocycle-target-prep@4": {"default_purpose": PURPOSE_AUDIT_READONLY, "governed_structural": False},
-    "macrocycle-target-prep@5": {"default_purpose": PURPOSE_AUDIT_READONLY, "governed_structural": False},
-    "arxiv-search@1": {"default_purpose": PURPOSE_AUDIT_READONLY, "governed_structural": False},
-    "arxiv-fetch@1": {"default_purpose": PURPOSE_AUDIT_READONLY, "governed_structural": False},
-    "social-workflow-search@1": {"default_purpose": PURPOSE_AUDIT_READONLY, "governed_structural": False},
-    # Backbone-compatible sequence design / bridge / stage1 capabilities
-    "mpnn-sequence-design@1": {"default_purpose": PURPOSE_BACKBONE, "governed_structural": True},
-    "mpnn-sequence-design@2": {"default_purpose": PURPOSE_BACKBONE, "governed_structural": True},
-    "mpnn-sequence-design@3": {"default_purpose": PURPOSE_BACKBONE, "governed_structural": True},
-    "rosetta-macrocycle-bridge@1": {"default_purpose": PURPOSE_BACKBONE, "governed_structural": True},
-    "macrocycle-stage1-filter@4": {"default_purpose": PURPOSE_BACKBONE, "governed_structural": True},
-    "macrocycle-stage1-filter@5": {"default_purpose": PURPOSE_BACKBONE, "governed_structural": True},
-    "macrocycle-stage1-filter@6": {"default_purpose": PURPOSE_BACKBONE, "governed_structural": True},
-    "macrocycle-stage1-filter@7": {"default_purpose": PURPOSE_BACKBONE, "governed_structural": True},
-    "eval-macrocycle-topology-chem@1": {"default_purpose": PURPOSE_RAW_COVALENT, "governed_structural": True},
-    # Formal all-atom / refolding / scoring / consensus consumers
-    "af2-macrocycle-cofold-eval@1": {"default_purpose": PURPOSE_GENERAL, "governed_structural": True},
-    "af2-macrocycle-cofold-eval@2": {"default_purpose": PURPOSE_GENERAL, "governed_structural": True},
-    "af3-macrocycle-cofold-eval@1": {"default_purpose": PURPOSE_GENERAL, "governed_structural": True},
-    "af3-macrocycle-cofold-eval@2": {"default_purpose": PURPOSE_GENERAL, "governed_structural": True},
-    "macrocycle-boltz2-cofold-eval@5": {"default_purpose": PURPOSE_GENERAL, "governed_structural": True},
-    "macrocycle-boltz2-cofold-eval@6": {"default_purpose": PURPOSE_GENERAL, "governed_structural": True},
-    "protenix-macrocycle-cofold-eval@1": {"default_purpose": PURPOSE_GENERAL, "governed_structural": True},
-    "protenix-20250630-macrocycle-cofold-eval@2": {"default_purpose": PURPOSE_GENERAL, "governed_structural": True},
-    "protenix-20250630-macrocycle-cofold-eval@3": {"default_purpose": PURPOSE_GENERAL, "governed_structural": True},
-    "rosetta-interface-filter@1": {"default_purpose": PURPOSE_GENERAL, "governed_structural": True},
-    "rosetta-interface-filter@2": {"default_purpose": PURPOSE_GENERAL, "governed_structural": True},
-    "rosetta-interface-filter@3": {"default_purpose": PURPOSE_GENERAL, "governed_structural": True},
-    "rosetta-interface-filter@4": {"default_purpose": PURPOSE_GENERAL, "governed_structural": True},
-    "eval-macrocycle-orthogonal-consensus@1": {"default_purpose": PURPOSE_GENERAL, "governed_structural": True},
-    "eval-macrocycle-orthogonal-consensus@2": {"default_purpose": PURPOSE_GENERAL, "governed_structural": True},
-    "eval-macrocycle-orthogonal-consensus@3": {"default_purpose": PURPOSE_GENERAL, "governed_structural": True},
-    "eval-macrocycle-interface-developability@1": {"default_purpose": PURPOSE_RAW_COVALENT, "governed_structural": True},
-    "eval-macrocycle-interface-developability@2": {"default_purpose": PURPOSE_RAW_COVALENT, "governed_structural": True},
-    "eval-macrocycle-interface-developability@3": {"default_purpose": PURPOSE_RAW_COVALENT, "governed_structural": True},
-    "eval-macrocycle-interface-developability@4": {"default_purpose": PURPOSE_RAW_COVALENT, "governed_structural": True},
-    "eval-macrocycle-interface-developability@5": {"default_purpose": PURPOSE_RAW_COVALENT, "governed_structural": True},
-    "eval-protein-binder-standard@1": {"default_purpose": PURPOSE_GENERAL, "governed_structural": True},
-    "eval-protein-binder-standard@2": {"default_purpose": PURPOSE_GENERAL, "governed_structural": True},
-    "eval-protein-binder-standard@3": {"default_purpose": PURPOSE_GENERAL, "governed_structural": True},
-    "eval-protein-binder-standard@4": {"default_purpose": PURPOSE_GENERAL, "governed_structural": True},
-    "apnovo-motif-scaffold@1": {"default_purpose": PURPOSE_GENERAL, "governed_structural": True},
-    "apnovo-motif-scaffold@2": {"default_purpose": PURPOSE_GENERAL, "governed_structural": True},
-    "apnovo-motif-scaffold@3": {"default_purpose": PURPOSE_GENERAL, "governed_structural": True},
-    "apnovo-motif-scaffold@4": {"default_purpose": PURPOSE_GENERAL, "governed_structural": True},
-}
 
 _READONLY_BY_DEFAULT = frozenset({
     "target_spec", "evaluation_criteria", "criteria", "controls", "msa_features",
@@ -343,7 +280,13 @@ def _status_allows_purpose(status: str, purpose: str) -> bool:
     return False
 
 
-def _merge_eligibility_group(rows: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
+def _belongs_to(row, artifact_ref, job_id):
+    if artifact_ref:
+        return artifact_ref in (row["artifact_ref"], row["cohort_artifact_ref"])
+    return not job_id or row["job_id"] == job_id
+
+
+def _merge_eligibility_group(rows: Sequence[Mapping[str, Any]], *, artifact_ref=None, job_id=None) -> dict[str, Any] | None:
     """Monotonically merge append-only eligibility log rows for the same
     `(run_id, member_id, structure_sha256, criteria_sha256, downstream_purpose)`.
 
@@ -383,6 +326,12 @@ def _merge_eligibility_group(rows: Sequence[Mapping[str, Any]]) -> dict[str, Any
         first["monotonic_preserved"] = True
         first["history_count"] = len(ordered)
         return first
+
+    # A correction cancels its original rejection even on another publication.
+    # Neither a grant nor the measurements filling a gap travel with that correction.
+    ordered = [r for r in ordered if _belongs_to(r, artifact_ref, job_id)]
+    if not ordered:
+        return None
 
     native_empty = [r for r in ordered if r.get("eligibility_status") == NATIVE_EMPTY_STATUS]
     if native_empty and len(native_empty) == len(ordered):
@@ -449,30 +398,62 @@ def _merge_eligibility_group(rows: Sequence[Mapping[str, Any]]) -> dict[str, Any
     return last
 
 
-def _receipt_member_groups(conn, run_id, receipt, outputs, cohort_ref):
-    """Keep the alternatives in one original settlement. Aliased output names may share one instance."""
+def _resolve_receipt_members(conn, run_id, receipt, outputs, cohort_ref):
+    """Resolve each declaration once for both the ledger and the set of possible origins."""
+    by_ref = {v["artifact_ref"]: v for v in outputs.values()
+              if v.get("artifact_ref") and v.get("run_id", run_id) == run_id}
+    by_digest = {}
+    for ref, item in by_ref.items():
+        by_digest.setdefault(item["sha256"], set()).add(ref)
+    versioned = "schema" in receipt
+    if versioned:
+        declared = (receipt.get("layer1_frozen_intent") or {}).get("cohort_output_name")
+        container = outputs.get(declared) if isinstance(declared, str) else None
+        cohort_ref = container.get("artifact_ref") if container else None
+    container_digest = by_ref.get(cohort_ref, {}).get("sha256")
+    rows = []
     groups = {}
     default_criteria = (receipt.get("layer1_frozen_intent") or {}).get("evaluation_criteria_sha256") or receipt.get("criteria_sha256") or ""
     for entry in receipt.get("consumption_eligibility") or ():
+        ref = entry.get("artifact_ref")
+        name = entry.get("output_name")
+        item = None
+        if name is not None or ref is not None:
+            # A name selects one job output. A second selector must identify that exact
+            # instance, even when two files share content. Ref-only reassessments may
+            # point to a previously published artifact in this Run.
+            if name is not None:
+                item = outputs.get(name) if isinstance(name, str) else None
+                # Unversioned single-container reviews used an internal member path as
+                # a label. Only the container itself has a published instance here.
+                if (not item and isinstance(name, str) and name and ref and ref == cohort_ref
+                        and set(by_ref) == {cohort_ref} and "schema" not in receipt and "published_outputs" not in receipt):
+                    item = by_ref[cohort_ref]
+            else:
+                item = by_ref.get(ref) if isinstance(ref, str) else None
+                if not item and isinstance(ref, str) and "schema" not in receipt and "published_outputs" not in receipt:
+                    prior = conn.execute(
+                        "SELECT sha256 FROM artifacts WHERE run_id=? AND artifact_ref=? AND published=1",
+                        (run_id, ref)).fetchone()
+                    if prior:
+                        item = {"artifact_ref": ref, "sha256": prior[0]}
+        resolved = item.get("artifact_ref") if item else None
+        if not resolved or item.get("run_id", run_id) != run_id or (ref is not None and ref != resolved):
+            resolved = None
+        entry, choices = resolve_member_source(
+            entry, by_digest, versioned=versioned, selected=resolved, digest=item.get("sha256") if item else None,
+            container=cohort_ref, container_digest=container_digest)
         mid, sha = entry.get("member_id"), entry.get("structure_sha256")
+        rows.append(dict(entry, artifact_ref=next(iter(choices)) if len(choices) == 1 else None))
         if not mid or not sha:
             continue
         key = (mid, sha, entry.get("criteria_sha256") or default_criteria, entry.get("downstream_purpose") or PURPOSE_GENERAL)
-        ref = entry.get("artifact_ref")
-        name = entry.get("output_name")
-        if ref:
-            bound = ref == cohort_ref or conn.execute(
-                "SELECT 1 FROM artifacts WHERE run_id=? AND artifact_ref=? AND sha256=? AND published=1",
-                (run_id, ref, sha)).fetchone()
-            choices = {ref} if bound else set()
-        else:
-            matches = (outputs.get(name),) if name else outputs.values()
-            choices = {m["artifact_ref"] for m in matches if m and m.get("artifact_ref") and m.get("sha256") == sha}
         # Every original declaration must be accounted for to prove the entire set.
         previous = groups.get(key)
         groups[key] = choices if previous is None else (previous | choices if previous and choices else set())
-    return [{"member_id": m, "sha256": sha, "criteria": criteria, "purpose": purpose, "refs": sorted(refs)}
-            for (m, sha, criteria, purpose), refs in groups.items()]
+    sources = [{"member_id": m, "sha256": sha, "criteria": criteria, "purpose": purpose, "refs": sorted(refs)}
+               for (m, sha, criteria, purpose), refs in groups.items()]
+    return rows, sources
 
 
 def record_receipt_and_eligibility(
@@ -500,39 +481,51 @@ def record_receipt_and_eligibility(
             settlement_event_id = 0
     layer1 = receipt_doc.get("layer1_frozen_intent") or {}
     default_criteria_sha = str(layer1.get("evaluation_criteria_sha256") or receipt_doc.get("criteria_sha256") or "")
-    layer3 = receipt_doc.get("layer3_coordinate_recomputation") or {}
-    schema_val = receipt_doc.get("schema_validation") or {}
+    failed = evaluation_failed(receipt_doc)
+    layer3 = {} if failed else receipt_doc.get("layer3_coordinate_recomputation") or {}
     # The scientific receipt pins the cohort it actually assessed, including a
     # registered port with a provider-specific name. Older receipts used the canonical name.
     cohort_name = layer1.get("cohort_output_name", "candidate-cohort.json")
     cohort_pub = published_by_name.get(cohort_name) if cohort_name else None
     cohort_ref = cohort_pub.get("artifact_ref") if isinstance(cohort_pub, Mapping) else None
 
+    members, sources = _resolve_receipt_members(tx, run_id, receipt_doc, published_by_name, cohort_ref)
+    conflicts = [i for i, entry in enumerate(members) if "source_conflict" in entry]
+    verdict = receipt_doc.get("overall_scientific_verdict")
+    if failed:
+        # Even an unassessed row could cancel a prior rejection via a stale correction.
+        for item in members:
+            item.update(verified_dimensions=[], scope_correction=None)
+            if item.get("eligibility_status") in ELIGIBLE_STATUSES:
+                item.update(eligibility_status="INELIGIBLE_UNASSESSED", reason="evaluation_error")
+    if failed or (conflicts and verdict in ("VERIFIED", "BACKBONE_ONLY_VERIFIED")):
+        verdict = "UNASSESSED"
     summary = {
         **{key: receipt_doc[key] for key in ("frozen_closure_version", "frozen_closure_missing",
                                              "frozen_closure_observations") if key in receipt_doc},
-        "member_sources": _receipt_member_groups(tx, run_id, receipt_doc, published_by_name, cohort_ref),
+        "member_sources": sources,
+        **({"member_source_conflicts": conflicts} if conflicts else {}),
         "settlement_event_id": settlement_event_id,
         **({"unassessed_measurements": receipt_doc["unassessed_measurements"]}
            if receipt_doc.get("unassessed_measurements") else {}),
-        "overall_scientific_verdict": receipt_doc.get("overall_scientific_verdict"),
-        "schema_valid": bool(schema_val.get("valid", True)),
-        "schema_errors_count": len(schema_val.get("errors") or ()),
-        "chiral_inversion_count": int(layer3.get("total_chiral_inversions") or 0),
-        "receptor_mutation_count": int(layer3.get("total_receptor_mutations") or 0),
-        "origin_unplaced_sidechain_atoms": int(layer3.get("total_origin_unplaced_sidechain_atoms") or 0),
-        "cross_interface_severe_clashes": layer3.get("total_cross_interface_severe_clashes", 0),
+        "overall_scientific_verdict": verdict,
+        **schema_coverage(receipt_doc),
+        **({"evaluation_error": True} if failed else {}),
+        "chiral_inversion_count": measured_count(layer3.get("total_chiral_inversions")),
+        "receptor_mutation_count": measured_count(layer3.get("total_receptor_mutations")),
+        "origin_unplaced_sidechain_atoms": measured_count(layer3.get("total_origin_unplaced_sidechain_atoms")),
+        "cross_interface_severe_clashes": measured_count(layer3.get("total_cross_interface_severe_clashes")),
         **({"cross_interface_severe_clash_range": layer3["total_cross_interface_severe_clash_range"]}
            if "total_cross_interface_severe_clash_range" in layer3 else {}),
         "eligible_member_count": sum(
             1
-            for item in (receipt_doc.get("consumption_eligibility") or ())
-            if item.get("downstream_purpose") == PURPOSE_GENERAL and item.get("eligibility_status") == "ELIGIBLE"
+            for item in members
+            if (item.get("downstream_purpose") or PURPOSE_GENERAL) == PURPOSE_GENERAL and item.get("eligibility_status") == "ELIGIBLE"
         ),
         "blocked_member_count": sum(
             1
-            for item in (receipt_doc.get("consumption_eligibility") or ())
-            if item.get("downstream_purpose") == PURPOSE_GENERAL and item.get("eligibility_status") in BLOCKED_STATUSES
+            for item in members
+            if (item.get("downstream_purpose") or PURPOSE_GENERAL) == PURPOSE_GENERAL and item.get("eligibility_status") in BLOCKED_STATUSES
         ),
     }
     # The receipt this one replaces stays readable at the cursors that saw it.
@@ -567,16 +560,17 @@ def record_receipt_and_eligibility(
             # cohort has none; its precise disposition remains in the receipt and member log.
             "UNASSESSED" if summary["overall_scientific_verdict"] == NATIVE_EMPTY_STATUS
             else str(summary["overall_scientific_verdict"] or "UNASSESSED"),
-            1 if schema_val.get("valid", True) else 0,
-            int(layer3.get("total_chiral_inversions") or 0),
-            int(layer3.get("total_receptor_mutations") or 0),
+            # The original SQL columns are NOT NULL. Modern readers use the summary.
+            int(summary["schema_valid"] is True),
+            summary["chiral_inversion_count"] or 0,
+            summary["receptor_mutation_count"] or 0,
             str(receipt_doc.get("operator_version") or "gx_struct_math/1.0.0"),
             json.dumps(summary, sort_keys=True),
             now,
         ),
     )
 
-    for entry in receipt_doc.get("consumption_eligibility") or ():
+    for entry in members:
         member_id = str(entry.get("member_id") or "")
         struct_sha = str(entry.get("structure_sha256") or "")
         purpose = str(entry.get("downstream_purpose") or PURPOSE_GENERAL)
@@ -585,13 +579,7 @@ def record_receipt_and_eligibility(
         if not member_id or (not struct_sha and status_str not in BLOCKED_STATUSES):
             continue
         out_name = entry.get("output_name")
-        pub_match = published_by_name.get(str(out_name)) if out_name else None
-        art_ref = (pub_match.get("artifact_ref") if isinstance(pub_match, Mapping) else None) or entry.get("artifact_ref")
-        if not art_ref and not out_name and struct_sha:
-            matches = {p["artifact_ref"] for p in published_by_name.values()
-                       if p.get("sha256") == struct_sha and p.get("artifact_ref")}
-            if len(matches) == 1:
-                art_ref, = matches
+        art_ref = entry["artifact_ref"]
         reason_str = str(entry.get("reason") or "Recorded by scientific verification receipt")
         miss_json = json.dumps(list(entry.get("missing_dimensions") or ()), sort_keys=True)
         ver_json = json.dumps(list(entry.get("verified_dimensions") or ()), sort_keys=True)
@@ -641,7 +629,7 @@ def record_receipt_and_eligibility(
             """,
             (run_id, member_id, struct_sha, criteria_sha, purpose),
         ).fetchall()
-        merged = _merge_eligibility_group([dict(r) for r in group_rows])
+        merged = _merge_eligibility_group(group_rows, artifact_ref=art_ref or cohort_ref, job_id=job_id)
         merged_status = str(merged["eligibility_status"])
         legacy_status = "INELIGIBLE_REJECTED" if merged_status == NATIVE_EMPTY_STATUS else merged_status
 
@@ -659,40 +647,14 @@ def record_receipt_and_eligibility(
                 eligibility_status, reason, receipt_artifact_ref, receipt_sha256, recorded_at
             ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)
             ON CONFLICT(run_id, member_id, structure_sha256, downstream_purpose) DO UPDATE SET
-                job_id=CASE
-                    WHEN p0_consumption_eligibility.eligibility_status IN ('INELIGIBLE_CONTRADICTED', 'INELIGIBLE_REJECTED')
-                         AND excluded.eligibility_status NOT IN ('INELIGIBLE_CONTRADICTED')
-                    THEN p0_consumption_eligibility.job_id
-                    ELSE excluded.job_id
-                END,
-                artifact_ref=COALESCE(excluded.artifact_ref, p0_consumption_eligibility.artifact_ref),
-                output_name=COALESCE(excluded.output_name, p0_consumption_eligibility.output_name),
-                cohort_artifact_ref=COALESCE(excluded.cohort_artifact_ref, p0_consumption_eligibility.cohort_artifact_ref),
-                eligibility_status=CASE
-                    WHEN excluded.eligibility_status = 'INELIGIBLE_CONTRADICTED' THEN 'INELIGIBLE_CONTRADICTED'
-                    WHEN p0_consumption_eligibility.eligibility_status = 'INELIGIBLE_CONTRADICTED' THEN 'INELIGIBLE_CONTRADICTED'
-                    WHEN p0_consumption_eligibility.eligibility_status = 'INELIGIBLE_REJECTED' THEN 'INELIGIBLE_REJECTED'
-                    ELSE excluded.eligibility_status
-                END,
-                reason=CASE
-                    WHEN p0_consumption_eligibility.eligibility_status = 'INELIGIBLE_CONTRADICTED' THEN p0_consumption_eligibility.reason
-                    WHEN p0_consumption_eligibility.eligibility_status = 'INELIGIBLE_REJECTED'
-                         AND excluded.eligibility_status <> 'INELIGIBLE_CONTRADICTED' THEN p0_consumption_eligibility.reason
-                    ELSE excluded.reason
-                END,
-                receipt_artifact_ref=CASE
-                    WHEN p0_consumption_eligibility.eligibility_status = 'INELIGIBLE_CONTRADICTED' THEN p0_consumption_eligibility.receipt_artifact_ref
-                    WHEN p0_consumption_eligibility.eligibility_status = 'INELIGIBLE_REJECTED'
-                         AND excluded.eligibility_status <> 'INELIGIBLE_CONTRADICTED' THEN p0_consumption_eligibility.receipt_artifact_ref
-                    ELSE excluded.receipt_artifact_ref
-                END,
-                receipt_sha256=CASE
-                    WHEN p0_consumption_eligibility.eligibility_status = 'INELIGIBLE_CONTRADICTED' THEN p0_consumption_eligibility.receipt_sha256
-                    WHEN p0_consumption_eligibility.eligibility_status = 'INELIGIBLE_REJECTED'
-                         AND excluded.eligibility_status <> 'INELIGIBLE_CONTRADICTED' THEN p0_consumption_eligibility.receipt_sha256
-                    ELSE excluded.receipt_sha256
-                END,
+                job_id=excluded.job_id, artifact_ref=excluded.artifact_ref,
+                output_name=excluded.output_name, cohort_artifact_ref=excluded.cohort_artifact_ref,
+                eligibility_status=excluded.eligibility_status, reason=excluded.reason,
+                receipt_artifact_ref=excluded.receipt_artifact_ref, receipt_sha256=excluded.receipt_sha256,
                 recorded_at=excluded.recorded_at
+            WHERE p0_consumption_eligibility.eligibility_status <> 'INELIGIBLE_CONTRADICTED'
+              AND (p0_consumption_eligibility.eligibility_status <> 'INELIGIBLE_REJECTED'
+                   OR excluded.eligibility_status = 'INELIGIBLE_CONTRADICTED')
             """,
             (
                 run_id,
@@ -700,9 +662,9 @@ def record_receipt_and_eligibility(
                 struct_sha,
                 purpose,
                 str(merged.get("job_id") or job_id),
-                art_ref or merged.get("artifact_ref"),
-                out_name or merged.get("output_name"),
-                cohort_ref or merged.get("cohort_artifact_ref"),
+                merged["artifact_ref"],
+                merged["output_name"],
+                merged["cohort_artifact_ref"],
                 legacy_status,
                 str(merged["reason"]),
                 merged.get("receipt_artifact_ref"),
@@ -745,7 +707,8 @@ def reported_scope_corrections(conn, run_id, through_event):
                AND structure_sha256=? AND criteria_sha256=? AND downstream_purpose=? AND settlement_event_id<=?""",
             (run_id, row["member_id"], row["structure_sha256"], row["criteria_sha256"], row["downstream_purpose"], through_event),
         )
-        current = _merge_eligibility_group([dict(r) for r in history])
+        current = _merge_eligibility_group(history, artifact_ref=row["artifact_ref"] or row["cohort_artifact_ref"],
+                                           job_id=row["job_id"])
         results.append({**{k: row[k] for k in key}, **json.loads(row["scope_correction_json"]),
                         "review_receipt_ref": row["receipt_artifact_ref"], "review_receipt_sha256": row["receipt_sha256"],
                         "effective_status": current["eligibility_status"], "effective_reason": current["reason"]})
@@ -813,18 +776,72 @@ def _raw_connectivity_projection(conn, run_id, row):
     return projected
 
 
-def _report_only_unknown(conn, source_ref, row):
-    """A report's incomplete assessment belongs to that report on the reverse edge to its input coordinates."""
-    if (row["eligibility_status"] != "INELIGIBLE_UNASSESSED" or not row["artifact_ref"]
-            or row["artifact_ref"] != row["cohort_artifact_ref"]):
-        return False
-    from . import manifest
+def _receipt_reader(conn, run_id, through_event=None):
+    from . import v62_sources, v621_policy
+    cursor = v62_sources.head_seq(conn) if through_event is None else through_event
+    return v62_sources.EvidenceQuery(conn, run_id, cursor, v621_policy.pinned(conn, run_id), "LEAD")
 
-    job = manifest.read_manifest(conn, row["job_id"], missing_ok=True) or {}
-    published = (job.get("completion") or {}).get("outputs", ())
-    report = next((output for output in published if output["artifact_ref"] == row["artifact_ref"]), {})
-    return any(pin.get("artifact_ref") == source_ref and pin.get("sha256") == row["structure_sha256"]
-               for pin in report.get("source_inputs", ()))
+
+def _stored_object(raw):
+    try:
+        value = json.loads(raw)
+    except (ValueError, TypeError):
+        return None
+    return value if isinstance(value, dict) else None
+
+
+def read_receipt_summary(raw):
+    """An unreadable summary cannot establish the absence of member-level restrictions."""
+    summary = {} if raw is None else _stored_object(raw)
+    if summary is not None and "member_sources" in summary:
+        sources = summary["member_sources"]
+        if not isinstance(sources, list) or not all(isinstance(item, dict) for item in sources):
+            return None
+    return summary
+
+
+def legacy_job_covers_output(conn, run_id, job_id, ref, summary):
+    """Older job-wide verdicts can credit only a proven output of that job."""
+    if not job_id or not ref or "member_sources" in summary or "schema_checked_count" in summary:
+        return False
+    art = conn.execute("SELECT job_id FROM artifacts WHERE run_id=? AND artifact_ref=? AND published=1",
+                       (run_id, ref)).fetchone()
+    if not art:
+        return False
+    if art[0] is None:
+        if not _has_table(conn, "v6_nodes") or not conn.execute(
+                "SELECT 1 FROM v6_nodes WHERE run_id=? AND job_id=? AND result_ref=? AND status='SUCCEEDED' LIMIT 1",
+                (run_id, job_id, ref)).fetchone():
+            return False
+    elif art[0] != job_id:
+        return False
+    return not any(_has_table(conn, table) and conn.execute(
+        f"SELECT 1 FROM {table} WHERE run_id=? AND job_id=? LIMIT 1", (run_id, job_id)).fetchone()
+        for table in ("p0_consumption_eligibility_log", "p0_consumption_eligibility"))
+
+
+def _legacy_publication_matches(conn, run_id, row, ref):
+    """An old projection could combine a grant with a later publication's name."""
+    if not _belongs_to(row, ref, None):
+        return False
+    if not ref:
+        return True
+    art = conn.execute("SELECT job_id FROM artifacts WHERE run_id=? AND artifact_ref=?", (run_id, ref)).fetchone()
+    if not art:
+        return False
+    if _has_table(conn, "p0_sci_verification_receipts"):
+        receipt = conn.execute("""SELECT summary_json FROM p0_sci_verification_receipts
+            WHERE run_id=? AND job_id=? AND receipt_sha256=? AND receipt_artifact_ref IS ?""",
+            (run_id, row["job_id"], row["receipt_sha256"], row["receipt_artifact_ref"])).fetchone()
+        if receipt:
+            summary = read_receipt_summary(receipt[0])
+            if summary is None or summary.get("evaluation_error"):
+                return False
+            if ref != row["cohort_artifact_ref"] and "member_sources" in summary:
+                return any(item.get("member_id") == row["member_id"] and item.get("sha256") == row["structure_sha256"]
+                           and item.get("purpose") == row["downstream_purpose"] and item.get("refs") == [ref]
+                           for item in summary["member_sources"])
+    return not art["job_id"] or art["job_id"] == row["job_id"]
 
 
 def _query_eligibility_rows(
@@ -838,11 +855,14 @@ def _query_eligibility_rows(
     member_id: str | None = None,
     through_event: int | None = None,
     criteria_sha256: str | None = None,
+    slice_parent: str | None = None,
+    selection_purpose: str | None = None,
 ) -> list[dict[str, Any]]:
     if purpose == PURPOSE_RAW_COVALENT:
         general = _query_eligibility_rows(conn, run_id, artifact_ref=artifact_ref, structure_sha256=structure_sha256,
                                           job_id=job_id, purpose=PURPOSE_GENERAL, member_id=member_id,
-                                          through_event=through_event, criteria_sha256=criteria_sha256)
+                                          through_event=through_event, criteria_sha256=criteria_sha256,
+                                          slice_parent=slice_parent, selection_purpose=purpose if slice_parent else None)
         return [_raw_connectivity_projection(conn, run_id, row) for row in general]
     has_log = _has_table(conn, "p0_consumption_eligibility_log")
     has_entity = has_log and "member_entity_sha256" in {
@@ -855,7 +875,6 @@ def _query_eligibility_rows(
         cr_args: tuple[Any, ...] = (str(criteria_sha256),) if criteria_sha256 else ()
 
         raw_rows: list[sqlite3.Row] = []
-        source_via_sha = None
         if artifact_ref:
             raw_rows = conn.execute(
                 f"""
@@ -864,10 +883,9 @@ def _query_eligibility_rows(
                 {ev_clause}{cr_clause}
                 ORDER BY settlement_event_id ASC, log_id ASC
                 """,
-                (run_id, purpose, artifact_ref, artifact_ref, *ev_args, *cr_args),
+                (run_id, selection_purpose or purpose, artifact_ref, artifact_ref, *ev_args, *cr_args),
             ).fetchall()
-        if not raw_rows and structure_sha256:
-            source_via_sha = artifact_ref if _has_table(conn, "p0_execution_manifests") else None
+        if not raw_rows and structure_sha256 and not slice_parent:
             raw_rows = conn.execute(
                 f"""
                 SELECT * FROM p0_consumption_eligibility_log
@@ -877,7 +895,7 @@ def _query_eligibility_rows(
                 """,
                 (run_id, purpose, structure_sha256, *ev_args, *cr_args),
             ).fetchall()
-        if not raw_rows and job_id:
+        if not raw_rows and job_id and not artifact_ref:
             raw_rows = conn.execute(
                 f"""
                 SELECT * FROM p0_consumption_eligibility_log
@@ -899,38 +917,32 @@ def _query_eligibility_rows(
             for r in raw_rows:
                 key = (r["member_id"], r["structure_sha256"], r["criteria_sha256"])
                 entities.setdefault(key, set())
-                if has_entity and r["member_entity_sha256"]:
-                    entities[key].add(str(r["member_entity_sha256"]))
+                if has_entity and (entity := (r["member_entity_sha256"] or "").strip()):
+                    entities[key].add(entity)
             keys = sorted(((*key, entity) for key, found in entities.items() for entity in (sorted(found) or [None])),
                           key=lambda k: (k[0], k[1], k[2], k[3] or ""))
-            from . import v62_sources, v621_policy
-            cursor = v62_sources.head_seq(conn) if through_event is None else through_event
-            evidence = v62_sources.EvidenceQuery(conn, run_id, cursor, v621_policy.pinned(conn, run_id), "LEAD")
-            grouped: dict[tuple[str, str, str, str | None], list[dict[str, Any]]] = {}
+            evidence = _receipt_reader(conn, run_id, through_event)
+            merged_out = []
             for mid, ssha, csha, entity in keys:
-                en_clause = " AND (l.member_entity_sha256 IS NULL OR l.member_entity_sha256=?)" if entity else ""
-                en_args: tuple[Any, ...] = (entity,) if entity else ()
                 all_for_key = conn.execute(
                     f"""
                     SELECT l.* FROM p0_consumption_eligibility_log AS l
                     WHERE run_id=? AND downstream_purpose=? AND member_id=? AND structure_sha256=? AND criteria_sha256=?
-                    {en_clause}
                     AND NOT EXISTS (SELECT 1 FROM artifacts a WHERE a.artifact_ref=l.artifact_ref
                                     AND a.put_by='gx_consumption_gate')
                     {ev_clause}
                     ORDER BY settlement_event_id ASC, log_id ASC
                     """,
-                    (run_id, purpose, mid, ssha, csha, *en_args, *ev_args),
+                    (run_id, purpose, mid, ssha, csha, *ev_args),
                 ).fetchall()
-                valid = [dict(r) for r in all_for_key if not r["receipt_artifact_ref"] or
-                         evidence.source(r["receipt_artifact_ref"]).reason_code != "SOURCE_RETRACTED"]
-                if source_via_sha:
-                    valid = [row for row in valid if not _report_only_unknown(conn, source_via_sha, row)]
+                valid = [r for r in all_for_key
+                         if (not entity or (r["member_entity_sha256"] or "").strip() in ("", entity))
+                         and (not r["receipt_artifact_ref"] or
+                              evidence.source(r["receipt_artifact_ref"]).reason_code != "SOURCE_RETRACTED")]
                 if valid:
-                    grouped[mid, ssha, csha, entity] = valid
-            merged_out = [_merge_eligibility_group(v) for v in grouped.values()]
-            if member_id:
-                return [r for r in merged_out if r["member_id"] == member_id]
+                    result = _merge_eligibility_group(valid, artifact_ref=slice_parent or artifact_ref, job_id=job_id)
+                    if result and (not member_id or result["member_id"] == member_id):
+                        merged_out.append(result)
             return merged_out
 
     # NEVER fall back to the legacy projection when caller explicitly constrained `through_event`
@@ -959,7 +971,7 @@ def _query_eligibility_rows(
             """,
             (run_id, purpose, structure_sha256),
         ).fetchall()
-    if not rows and job_id:
+    if not rows and job_id and not artifact_ref:
         rows = conn.execute(
             """
             SELECT * FROM p0_consumption_eligibility
@@ -968,9 +980,19 @@ def _query_eligibility_rows(
             """,
             (run_id, purpose, job_id),
         ).fetchall()
-    out = [dict(r) for r in rows]
-    if member_id:
-        return [r for r in out if r["member_id"] == member_id]
+    evidence = None
+    out = []
+    for row in rows:
+        if member_id and row["member_id"] != member_id:
+            continue
+        if row["eligibility_status"] not in REFUTATION_STATUSES:
+            if not _belongs_to(row, artifact_ref, job_id) or not _legacy_publication_matches(conn, run_id, row, artifact_ref):
+                continue
+        if row["receipt_artifact_ref"]:
+            evidence = evidence or _receipt_reader(conn, run_id)
+            if evidence.source(row["receipt_artifact_ref"]).reason_code == "SOURCE_RETRACTED":
+                continue
+        out.append(dict(row))
     return out
 
 
@@ -1013,20 +1035,41 @@ def _artifact_producer_info(conn: sqlite3.Connection, art_row: sqlite3.Row) -> t
     return None, None
 
 
-def _check_sliced_parent_ref(conn: sqlite3.Connection, run_id: str, art_row: sqlite3.Row) -> str | None:
-    if art_row["kind"] not in ("gx_candidate_cohort", "candidate_cohort", "json_report"):
-        return None
-    try:
-        from ..artifacts import ArtifactService
-        raw = ArtifactService(conn).read_bytes(art_row["artifact_ref"], expected_sha256=art_row["sha256"])
-        doc = json.loads(raw.decode("utf-8"))
-        if isinstance(doc, dict):
-            diag = doc.get("diagnostic_source") or doc.get("slice_provenance")
-            if isinstance(diag, dict) and isinstance(diag.get("parent_cohort_artifact_ref"), str):
-                return diag["parent_cohort_artifact_ref"]
-    except Exception:
-        pass
-    return None
+def _verified_slice_parent(conn, run_id, art, purpose, cursor):
+    """Validate the whole chain before walking custody. Grants belong to the original publication."""
+    views = {}
+    while art["put_by"] == "gx_consumption_gate":
+        ref = art["artifact_ref"]
+        pin = _stored_object(art["provenance_json"]) or {}
+        parent = pin.get("parent_cohort_artifact_ref")
+        row = None
+        if (ref not in views and pin.get("downstream_purpose") == purpose and isinstance(parent, str) and parent
+                and isinstance(pin.get("parent_cohort_sha256"), str)):
+            row = conn.execute("""SELECT artifact_ref, put_by, provenance_json FROM artifacts
+                WHERE run_id=? AND artifact_ref=? AND sha256=? AND published=1""",
+                (run_id, parent, pin.get("parent_cohort_sha256"))).fetchone()
+        if row is None:
+            raise ConsumptionEligibilityBlocked("Filtered view does not match its parent or requested use", details={
+                "artifact_ref": ref, "eligibility_status": "INELIGIBLE_UNASSESSED"})
+        views[ref] = None
+        art = row
+    for ref in views:
+        _require_current_slice(conn, run_id, ref, cursor, prepare=cursor is None and not conn.in_transaction)
+    return art["artifact_ref"] if views else None
+
+
+def _assessment_expected(conn, run_id, art, purpose):
+    """Only facts about this publication or its own job can turn absence into a required assessment."""
+    if art["job_id"] and _has_table(conn, "p0_sci_verification_receipts") and conn.execute(
+            "SELECT 1 FROM p0_sci_verification_receipts WHERE run_id=? AND job_id=?",
+            (run_id, art["job_id"])).fetchone():
+        return True
+    for table in ("p0_consumption_eligibility_log", "p0_consumption_eligibility"):
+        if _has_table(conn, table) and conn.execute(f"""SELECT 1 FROM {table}
+                WHERE run_id=? AND downstream_purpose=? AND (artifact_ref=? OR cohort_artifact_ref=?) LIMIT 1""",
+                (run_id, purpose, art["artifact_ref"], art["artifact_ref"])).fetchone():
+            return True
+    return False
 
 
 def _bound_coordinate_rows(conn, assets, item, lookup, local_rows):
@@ -1124,22 +1167,20 @@ def check_artifact_consumable(
         or rel_path.endswith((".cif", ".mmcif", ".pdb"))
     )
 
-    slice_parent = None
-    if art["put_by"] == "gx_consumption_gate":
-        slice_parent = json.loads(art["provenance_json"]).get("parent_cohort_artifact_ref")
-        _require_current_slice(conn, run_id, artifact_ref, through_event, prepare=through_event is None and not conn.in_transaction)
+    slice_parent = _verified_slice_parent(conn, run_id, art, purpose, through_event)
 
     # A cohort can itself be the data under analysis. Its passing subset is a
     # distinct input selected by a structural port or an explicit member selection.
     if is_cohort and not is_governed_port and not member_id:
         return {"eligible": True, "purpose": purpose, "checked": False}
 
-    def lookup(ref, *, sha=None, job=None):
-        return _query_eligibility_rows(conn, run_id, artifact_ref=ref, structure_sha256=sha, job_id=job,
+    def lookup(ref, *, sha=None):
+        return _query_eligibility_rows(conn, run_id, artifact_ref=ref, structure_sha256=sha,
+                                       slice_parent=slice_parent if ref == artifact_ref else None,
                                        purpose=purpose, member_id=member_id, through_event=through_event,
                                        criteria_sha256=criteria_sha256)
 
-    rows = lookup(artifact_ref, job=art["job_id"] if is_cohort else None)
+    rows = lookup(artifact_ref)
     bound = False
     if is_struct_file and (art_kind == "derived_transform" or art["job_id"]):
         from ..artifacts import ArtifactService
@@ -1148,18 +1189,6 @@ def check_artifact_consumable(
         rows.extend(inherited)
     if not rows and not bound and not is_cohort and art["sha256"]:
         rows = lookup(artifact_ref, sha=art["sha256"])
-    if not rows and is_cohort:
-        parent_ref = _check_sliced_parent_ref(conn, run_id, art)
-        if parent_ref:
-            rows = _query_eligibility_rows(
-                conn,
-                run_id,
-                artifact_ref=parent_ref,
-                purpose=purpose,
-                member_id=member_id,
-                through_event=through_event,
-                criteria_sha256=criteria_sha256,
-            )
 
     if not rows:
         if (through_event is not None or criteria_sha256) and not _is_historical_cold_replay(conn, run_id):
@@ -1180,8 +1209,13 @@ def check_artifact_consumable(
                     },
                 )
         if is_governed_port and not _is_historical_cold_replay(conn, run_id):
+            if slice_parent or _assessment_expected(conn, run_id, art, purpose):
+                raise ConsumptionEligibilityBlocked("No current assessment covers this publication", details={
+                    "reason": "publication_unassessed", "artifact_ref": artifact_ref,
+                    "consumption_path": consumption_path, "consumer_capability": consumer_capability,
+                    "downstream_purpose": purpose, "eligibility_status": "INELIGIBLE_UNASSESSED"})
             prod_base, prod_ver = _artifact_producer_info(conn, art)
-            from_non_sci = bool(prod_base and prod_base.lower() in _NON_STRUCTURAL_PRODUCERS)
+            from_non_sci = bool(prod_base and prod_base.lower() in NON_STRUCTURAL_PRODUCERS)
             is_unverified_attachment = (art_kind in _UNVERIFIED_ATTACHMENT_KINDS) or from_non_sci
             prod_is_governed_sci = bool(
                 prod_ver and governed_structural_method(conn, prod_ver)
@@ -1267,11 +1301,10 @@ def check_artifact_consumable(
             else None
         )
         if cohort_candidates is not None and len(cohort_candidates) > 0:
-            # Distinguish genuine sequence-only cohorts (e.g. MPNN where no candidate has coordinate
-            # files) from structural cohorts so outer cohort file SHA can NEVER pass a coordinate-less member!
+            # The outer file digest cannot stand in for a missing structural member.
             prod_base, prod_ver = _artifact_producer_info(conn, art)
             is_sequence_only_producer = bool(
-                (prod_base and prod_base.lower() in ("mpnn-sequence-design", "ligandmpnn-design"))
+                (prod_base and prod_base.lower() in SEQUENCE_ONLY_PRODUCERS)
                 or (
                     isinstance(cohort_doc, Mapping)
                     and str(cohort_doc.get("eval_role") or "").strip().lower() == "sequence_design"
@@ -1506,6 +1539,18 @@ def check_artifact_consumable(
     }
 
 
+def _settled_outputs(items):
+    """Only a unique historical path may supplement a published output name."""
+    names, paths = {}, {}
+    for item in items:
+        ref = item["artifact_ref"]
+        names.setdefault(item["name"] or ref, {})[ref] = dict(item)
+        if item["rel_path"]:
+            paths.setdefault(item["rel_path"], {})[ref] = dict(item)
+    return {name: next(iter(candidates.values())) for name, candidates in (paths | names).items()
+            if len(candidates) == 1}
+
+
 def _settled_member_groups(conn, run_id, parent_ref, row):
     """Recover the original selectors and the output list of this exact settlement."""
     from .v62_sources import permits_evidence_io
@@ -1530,9 +1575,9 @@ def _settled_member_groups(conn, run_id, parent_ref, row):
             FROM json_each(?) item LEFT JOIN artifacts a ON a.artifact_ref=item.value AND a.run_id=?
             AND a.job_id=? AND a.published=1""", (settled[0], run_id, row["job_id"])).fetchall()
         if all(item["artifact_ref"] for item in items):
-            for item in items:
-                outputs[item["name"] or item["artifact_ref"]] = outputs[item["rel_path"]] = dict(item)
-    return _receipt_member_groups(conn, run_id, receipt, outputs, parent_ref)
+            outputs = _settled_outputs(items)
+    _, sources = _resolve_receipt_members(conn, run_id, receipt, outputs, parent_ref)
+    return sources
 
 
 def _members_by_pair(rows):
@@ -1760,11 +1805,11 @@ def _prepare_slice(conn, assets, run_id, artifact_ref, gate_result, eff_purpose,
                     """SELECT member_entity_sha256 FROM p0_consumption_eligibility_log
                        WHERE run_id=? AND downstream_purpose=? AND member_id=?
                          AND structure_sha256=? AND criteria_sha256=?
-                         AND (cohort_artifact_ref=? OR artifact_ref=? OR job_id=?)
+                         AND (cohort_artifact_ref=? OR artifact_ref=?)
                        ORDER BY settlement_event_id DESC, log_id DESC LIMIT 1""",
                     (
                         run_id, eff_purpose, sel["member_id"], sel["structure_sha256"],
-                        sel["criteria_sha256"], artifact_ref, artifact_ref, meta["job_id"] or "",
+                        sel["criteria_sha256"], artifact_ref, artifact_ref,
                     ),
                 ).fetchone()
                 if row_ent is not None:
@@ -1875,6 +1920,60 @@ def materialize_filtered_cohort_if_needed(conn, run_id, artifact_ref, gate_resul
 
 
 
+def _current_receipt(conn, run_id, job_id):
+    row = conn.execute("""SELECT receipt_sha256, overall_scientific_verdict, receipt_artifact_ref, recorded_at
+        FROM p0_sci_verification_receipts WHERE job_id=? AND run_id=?""", (job_id, run_id)).fetchone()
+    return tuple(row) if row else None
+
+
+@dataclass(frozen=True)
+class ReuseReceipt:
+    run_id: str
+    job_id: str
+    row: tuple | None
+    withdrawals: tuple = ()
+    has_table: bool = True
+
+    def matches(self, tx, run_id, job_id):
+        from . import v62_sources
+        if (run_id, job_id) != (self.run_id, self.job_id):
+            return False
+        if not self.has_table:
+            return not _has_table(tx, "p0_sci_verification_receipts")
+        return (self.row == _current_receipt(tx, run_id, job_id)
+                and all(v62_sources.withdrawal_still_recorded(tx, *w) for w in self.withdrawals))
+
+
+def _reuse_receipt(conn, run_id, source_node, capability):
+    """Only an established withdrawal can lift a current job veto. It grants no positive credit."""
+    job_id = source_node.get("job_id")
+    if not job_id:
+        return None
+    if not _has_table(conn, "p0_sci_verification_receipts"):
+        return ReuseReceipt(run_id, job_id, None, has_table=False)
+    row = _current_receipt(conn, run_id, job_id)
+    if not row or row[1] != "CONTRADICTED":
+        return ReuseReceipt(run_id, job_id, row)
+    digest, _, ref, _ = row
+    if ref and _has_table(conn, "artifacts"):
+        from . import v62_sources
+        # Pin the reader's cursor and its lineage together, including undated legacy flags.
+        with v62_sources.evidence_read(conn):
+            if conn.execute("""SELECT 1 FROM artifacts WHERE artifact_ref=? AND sha256=?
+                    AND run_id=? AND job_id=? AND published=1""", (ref, digest, run_id, job_id)).fetchone():
+                reader = _receipt_reader(conn, run_id)
+                if reader.source(ref).reason_code == "SOURCE_RETRACTED":
+                    witnesses = reader.withdrawal_witnesses()
+                    if witnesses:
+                        return ReuseReceipt(run_id, job_id, row, witnesses)
+    raise ConsumptionEligibilityBlocked(
+        f"Job cache reuse blocked: cached job {job_id} was scientifically CONTRADICTED",
+        details={"reason": "consumption_eligibility_blocked", "consumption_path": "job_cache_reuse",
+                 "consumer_capability": capability, "source_job_id": job_id,
+                 "source_node_id": source_node.get("node_id"), "eligibility_status": "INELIGIBLE_CONTRADICTED",
+                 "receipt_artifact_ref": ref})
+
+
 def check_cache_reuse_consumable(
     conn: sqlite3.Connection,
     run_id: str,
@@ -1892,10 +1991,9 @@ def check_cache_reuse_consumable(
     if manifest_doc is None:
         manifest_doc = registered_manifest(conn, consumer_capability)
     purpose = downstream_purpose_for_capability(consumer_capability, manifest_doc=manifest_doc)
-    if not _has_table(conn, "p0_consumption_eligibility"):
-        return {"eligible": True, "checked": False}
+    has_eligibility = _has_table(conn, "p0_consumption_eligibility") or _has_table(conn, "p0_consumption_eligibility_log")
     inputs = bound_entries or [{"role": None, "artifact_ref": ref} for ref in input_refs]
-    for edge in inputs:
+    for edge in inputs if has_eligibility else ():
         role, ref = edge["role"], edge["artifact_ref"]
         if isinstance(ref, str) and ref.startswith("gxa_"):
             check_artifact_consumable(
@@ -1911,10 +2009,9 @@ def check_cache_reuse_consumable(
                 # An edge that recorded the use of its port when it was bound is checked under that use.
                 resolved_use=(edge["port_purpose"], edge["governed_port"]) if "port_purpose" in edge else None,
             )
-    if purpose in (PURPOSE_AUDIT_READONLY, PURPOSE_DIAGNOSTIC):
-        return {"eligible": True, "checked": False}
+    check_result = has_eligibility and purpose not in (PURPOSE_AUDIT_READONLY, PURPOSE_DIAGNOSTIC)
     res_ref = source_node.get("result_ref")
-    if isinstance(res_ref, str) and res_ref.startswith("gxa_"):
+    if check_result and isinstance(res_ref, str) and res_ref.startswith("gxa_"):
         check_artifact_consumable(
             conn,
             run_id,
@@ -1927,24 +2024,6 @@ def check_cache_reuse_consumable(
             # consume that output on a hypothetical unnamed structure port.
             resolved_use=(purpose, bool(governed_structural_method(conn, consumer_capability, manifest_doc))),
         )
-    # Also check receipt verdict of source job itself
-    src_job = source_node.get("job_id")
-    if src_job and _has_table(conn, "p0_sci_verification_receipts"):
-        rec = conn.execute(
-            "SELECT overall_scientific_verdict, receipt_artifact_ref, summary_json FROM p0_sci_verification_receipts WHERE job_id=?",
-            (src_job,),
-        ).fetchone()
-        if rec and rec["overall_scientific_verdict"] == "CONTRADICTED":
-            raise ConsumptionEligibilityBlocked(
-                f"Job cache reuse blocked: cached job {src_job} was scientifically CONTRADICTED",
-                details={
-                    "reason": "consumption_eligibility_blocked",
-                    "consumption_path": "job_cache_reuse",
-                    "consumer_capability": consumer_capability,
-                    "source_job_id": src_job,
-                    "source_node_id": source_node.get("node_id"),
-                    "eligibility_status": "INELIGIBLE_CONTRADICTED",
-                    "receipt_artifact_ref": rec["receipt_artifact_ref"],
-                },
-            )
-    return {"eligible": True, "checked": True}
+    # Reading an original for audit and adopting the job as a successful result are distinct.
+    receipt = _reuse_receipt(conn, run_id, source_node, consumer_capability)
+    return {"eligible": True, "checked": check_result, "receipt_fence": receipt}

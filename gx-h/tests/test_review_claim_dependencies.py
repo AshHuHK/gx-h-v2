@@ -6,10 +6,10 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
+from adapters.scientific import method_contracts
 from gx_core.artifacts import ArtifactService
 from gx_core.p0 import enzyme_report_projection, manifest, research_report, v6_goal, v6_jobs, v62_sources, v623_endpoints
 from gx_core.persistence import store
-from gx_core.plugins import goal
 from tests.test_enzyme_pipeline_v3 import _admit_study, _nth1_archived_files, _nth1_context_doc, _run_review_node, lead, native_state
 
 
@@ -54,10 +54,12 @@ class ReviewClaimDependencies(unittest.TestCase):
         self.nodes = []
         for temp in target_temperatures:
             self.refs["review_context"] = self.refs[f"context_{temp}"]
-            with patch.object(goal, "science_contract", return_value={}) if historical else nullcontext():
+            with patch.object(method_contracts, "bound_compatible_contract", return_value={}) if historical else nullcontext():
                 node = _run_review_node(self.db, self.run, self.state, capability="glycosidase-activity-review@4",
                     inputs=[self.refs[r] for r in self.order], branch_name=f"review{temp}", node_name=f"paired{temp}")
             self.assertEqual(node["status"], "SUCCEEDED")
+            if historical:
+                self.assertNotIn("science_contract", manifest.read_manifest(self.db, node["job_id"])["admission"])
             self.nodes.append(node)
         self.visible = [*self.refs.values(), *(n["result_ref"] for n in self.nodes)]
 

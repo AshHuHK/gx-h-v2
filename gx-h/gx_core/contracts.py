@@ -138,6 +138,17 @@ def native_goal_tool_names() -> list[str]:
     return sorted(mcp_tools()["native_goal_tools"]["tools"])
 
 
+def compact_decision_description(*, named_inputs: bool = False) -> str:
+    from copy import deepcopy
+    form = _load("v6_revision.schema.json")["x-gx-lead-submission"]
+    example = form["example"]
+    if named_inputs:
+        example = deepcopy(example)
+        node = example["decision"]["ops"][0]
+        node["inputs"] = [{"role": "<declared role>", "ref": node["inputs"][0]}]
+    return form["description"] + " Example: " + json.dumps(example, ensure_ascii=False, separators=(",", ":"))
+
+
 @functools.lru_cache(maxsize=None)
 def native_goal_tool_spec(name: str, *, compact_decision: bool = False) -> dict[str, Any]:
     """Inline the frozen decision schema for the Codex dynamic-tool wire format."""
@@ -170,8 +181,7 @@ def native_goal_tool_spec(name: str, *, compact_decision: bool = False) -> dict[
             if kind in form["operation_required"]:
                 variant["required"] = form["operation_required"][kind]
         body["properties"]["metric_refs"]["description"] = form["metric_refs_description"]
-        spec["description"] = form["description"] + " Example: " + json.dumps(
-            form["example"], ensure_ascii=False, separators=(",", ":"))
+        spec["description"] = compact_decision_description()
     return spec
 
 

@@ -974,6 +974,49 @@ def _is_causal_post_fix_recurrence(
     return True
 
 
+def data_handoff(conn, run_id, spec, *, node_id=None):
+    """Return a unique producing method and input origin, never a scheduling dependency.
+
+    Admission sees the resolved graph. Settlement can narrow that graph to the inputs
+    actually selected by the binder. A projected input still belongs to its source.
+    """
+    refs = spec.get("inputs") or ()
+    if isinstance(refs, Mapping):
+        refs = list(refs.values())
+    if node_id and _has_table(conn, "v6_job_attempts"):
+        row = conn.execute(
+            "SELECT json_extract(request_json,'$.binding.input_edges') FROM v6_job_attempts "
+            "WHERE run_id=? AND node_id=?", (run_id, node_id)
+        ).fetchone()
+        if row and row[0] is not None:
+            edges = json.loads(row[0])
+            if any(e.get("consumption_path") == "unknown" or e.get("candidate_input_edges") for e in edges):
+                return None, f"unattributed:{node_id}"
+            refs = [e.get("upstream_node_id") or e.get("source_artifact_ref") for e in edges]
+    if not refs:
+        return None, "no_input"
+    if not all(isinstance(r, str) and r for r in refs) or len(set(refs)) != 1:
+        return None, "unattributed:" + ids.sha256_of_obj(refs)[:24]
+
+    ref = refs[0]
+    if ref.startswith("node_"):
+        up = conn.execute(
+            "SELECT json_extract(spec_json,'$.capability'), branch_id FROM v6_nodes WHERE run_id=? AND node_id=?",
+            (run_id, ref),
+        ).fetchone()
+        if up and up[0]:
+            return up[0], f"origin:{up[0]}:{up[1]}"
+    elif ref.startswith("gxa_"):
+        up = conn.execute(
+            "SELECT j.capability_id || '@' || j.capability_version FROM artifacts a "
+            "LEFT JOIN jobs j ON j.job_id=a.job_id AND j.run_id=a.run_id WHERE a.run_id=? AND a.artifact_ref=?",
+            (run_id, ref),
+        ).fetchone()
+        if up:
+            return up[0], f"artifact:{ref}"
+    return None, f"unattributed:{ref}"
+
+
 def record_node_failure(
     tx: sqlite3.Connection,
     run_id: str,
@@ -1002,38 +1045,15 @@ def record_node_failure(
             detail_map.get("stderr") or detail_map.get("stderr_excerpt"),
             detail_map,
         )
-        raw_spec = node_dict.get("spec_json")
-        spec_parsed = json.loads(raw_spec) if isinstance(raw_spec, str) and raw_spec else (dict(raw_spec) if isinstance(raw_spec, Mapping) else {})
         handoff_edge = detail_map.get("handoff_edge")
-        if not handoff_edge:
-            deps = spec_parsed.get("depends_on") or ()
-            if isinstance(deps, (list, tuple)) and deps:
-                up = tx.execute(
-                    "SELECT json_extract(spec_json,'$.capability') FROM v6_nodes WHERE run_id=? AND node_id=?",
-                    (run_id, deps[0]),
-                ).fetchone()
-                handoff_edge = f"{up[0]}->{capability}" if up and up[0] else f"upstream->{capability}"
-            else:
-                handoff_edge = f"direct_input->{capability}"
         input_origin = detail_map.get("input_origin")
-        if not input_origin:
-            in_refs = spec_parsed.get("inputs") or ()
-            if isinstance(in_refs, Mapping):
-                in_refs = list(in_refs.values())
-            if isinstance(in_refs, (list, tuple)) and in_refs:
-                first_in = str(in_refs[0])
-                # Map node-local refs back to their producing capability or artifact origin so concurrent
-                # sibling nodes derived from the same upstream origin coalesce properly.
-                if first_in.startswith("node_"):
-                    up = tx.execute(
-                        "SELECT json_extract(spec_json,'$.capability'), branch_id FROM v6_nodes WHERE run_id=? AND node_id=?",
-                        (run_id, first_in),
-                    ).fetchone()
-                    input_origin = f"origin:{up[0]}:{up[1]}" if up and up[0] else f"origin:{node_dict.get('branch_id')}"
-                else:
-                    input_origin = f"artifact:{first_in}"
-            else:
-                input_origin = "no_input"
+        if not handoff_edge or not input_origin:
+            spec = node_dict.get("spec_json") or {}
+            producer, origin = data_handoff(tx, run_id, json.loads(spec) if isinstance(spec, str) else spec,
+                                            node_id=node_id)
+            input_origin = input_origin or origin
+            if not handoff_edge:
+                handoff_edge = f"{producer}->{capability}" if producer else "unattributed"
         coalescing_5tuple = cross_run_rsi.compute_5tuple_coalescing_key(
             run_id=run_id,
             handoff_edge=str(handoff_edge),

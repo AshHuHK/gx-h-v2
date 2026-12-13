@@ -117,7 +117,13 @@ class RegisteredHandoffPurposes(unittest.TestCase):
                          (gate.PURPOSE_BACKBONE, True))
         self.assertEqual(gate.resolve_port_purpose(capability, port_role="target_spec", manifest_doc=document),
                          (gate.PURPOSE_AUDIT_READONLY, False))
-        self.assertEqual(gate.downstream_purpose_for_capability(capability, manifest_doc=document), gate.PURPOSE_BACKBONE)
+        # A declared role does not implicitly set the purpose of an unnamed port.
+        self.assertEqual(gate.downstream_purpose_for_capability(capability, manifest_doc=document), gate.PURPOSE_GENERAL)
+        self.assertEqual(gate.downstream_purpose_for_capability(
+            capability, port_role="structure", manifest_doc=document), gate.PURPOSE_BACKBONE)
+        explicit = json.loads(json.dumps(document))
+        explicit["applicable_domain"]["gx.science_handoff/1"]["port_purposes"]["default"] = gate.PURPOSE_BACKBONE
+        self.assertEqual(gate.downstream_purpose_for_capability(capability, manifest_doc=explicit), gate.PURPOSE_BACKBONE)
         artifact = self.put("backbone.cif", (FIXTURES / "1qys/1qys.cif").read_bytes())
         self.legacy(artifact, purpose=gate.PURPOSE_BACKBONE, status="BACKBONE_ONLY_ELIGIBLE")
         used = gate.check_artifact_consumable(self.conn, self.run, artifact.artifact_ref,

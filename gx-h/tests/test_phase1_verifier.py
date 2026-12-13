@@ -135,6 +135,31 @@ class VerificationSettlement(unittest.TestCase):
         self.assertEqual({o["output_name"]: o["sha256"] for o in doc["published_outputs"]},
                          {o["output_name"]: o["sha256"] for o in completion["outputs"]})
 
+    def test_invalid_member_reference_is_withheld_in_receipt_summary_and_ledger(self):
+        def faulty(**job):
+            receipt = instrument_receipt(**job)
+            name = "mean.json"
+            member = dict(member_id="bad", output_name=name, structure_sha256=job["staged_files"][name][1],
+                          eligibility_status="ELIGIBLE", artifact_ref="unpublished")
+            receipt.update(overall_scientific_verdict="VERIFIED", consumption_eligibility=[member])
+            return receipt
+
+        with patch.object(sci_verification, "should_run_scientific_verification", return_value=True), \
+             patch.object(sci_verification, "verify_staged_job_outputs", side_effect=faulty):
+            completion = self.settle()
+        meta = completion["sci_verification_receipt"]
+        self.assertEqual(meta["overall_scientific_verdict"], "UNASSESSED")
+        doc = json.loads(ArtifactService(self.db).read_bytes(meta["artifact_ref"], expected_sha256=meta["sha256"]))
+        row, = doc["consumption_eligibility"]
+        self.assertEqual(row["source_conflict"]["artifact_ref"], "unpublished")
+        summary = json.loads(self.db.execute("SELECT summary_json FROM p0_sci_verification_receipts WHERE job_id=?",
+                                             (self.job_id,)).fetchone()[0])
+        self.assertEqual(summary["member_source_conflicts"], [0])
+        self.assertEqual(summary["member_sources"][0]["refs"], [])
+        log, = self.db.execute("SELECT * FROM p0_consumption_eligibility_log WHERE job_id=?", (self.job_id,))
+        self.assertEqual(log["eligibility_status"], "INELIGIBLE_UNASSESSED")
+        self.assertIsNone(log["artifact_ref"])
+
 
 class ReceiptContract(unittest.TestCase):
     def assess(self, evaluate):

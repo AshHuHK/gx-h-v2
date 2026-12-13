@@ -510,6 +510,52 @@ def instance(conn, rid, checkpoint):
     return graph
 
 
+def _private_claim(scope, module_branches):
+    return scope.startswith("module:") or scope.removeprefix("branch:") in module_branches
+
+
+def _claim_versions(conn, rid, module_branches, before=None):
+    """Index aliases by their first signed revision and canonical ID, per hypothesis."""
+    from . import v6_claims
+
+    source, bound, params = "hypotheses h", "", ()
+    if before is not None:
+        # Start with the changed hypotheses so SQLite seeks each bounded revision range.
+        source = "json_each(?) stop CROSS JOIN hypotheses h ON h.hypothesis_id=stop.key"
+        bound = "AND r.revision<stop.value"
+        params = (store._j(before),)
+    versions = {}
+    for row in conn.execute(f"""
+        SELECT r.hypothesis_id, r.revision, r.proposal_id,
+               json_extract(r.document_json,'$.decision_scope') AS scope,
+               json_extract(r.document_json,'$.claim_revision_id') AS revision_id,
+               json_extract(r.document_json,'$.claim_ref') AS claim_ref,
+               json_extract(r.document_json,'$.originating_claim_ref') AS origin
+        FROM {source} JOIN hypothesis_revisions r ON r.hypothesis_id=h.hypothesis_id {bound}
+        WHERE h.run_id=? AND json_extract(r.document_json,'$.schema')=?
+    """, (*params, rid, v6_claims.SCHEMA)):
+        if not row["revision_id"] or not row["scope"] or _private_claim(row["scope"], module_branches):
+            continue
+        refs = versions.setdefault(row["hypothesis_id"], {})
+        version = row["revision"], row["revision_id"]
+        for ref in (row["revision_id"], row["proposal_id"], row["claim_ref"], row["origin"]):
+            if ref:
+                refs[ref] = min(version, refs.get(ref, version))
+    return versions
+
+
+def visible_claim_successors(conn, rid, visible_refs):
+    """Follow a previously accepted watch only as far as this task's frozen grants."""
+    from . import v62_lead
+
+    successors = {}
+    for refs in _claim_versions(conn, rid, v62_lead.branch_ids(conn, rid)).values():
+        latest = max((version for version in refs.values() if version[1] in visible_refs), default=None)
+        if latest:
+            successors.update((ref, latest[1]) for ref, (rev, _) in refs.items() if rev < latest[0])
+    return successors
+
+
 def _events(conn, rid, after, budget_ref=None, *, prior_context=None):
     # A workspace-level change can have no run_id. Include only this account's
     # actual ancestry. Debits for ordinary model turns must not wake another turn.
@@ -520,7 +566,11 @@ def _events(conn, rid, after, budget_ref=None, *, prior_context=None):
             UNION SELECT b.parent_ref FROM budgets b JOIN accounts a ON b.budget_ref=a.ref
                   WHERE b.parent_ref IS NOT NULL
         )
-        SELECT event_id,kind,subject_id,payload_json FROM events
+        SELECT event_id,kind,subject_id,payload_json,new_revision,
+            CASE WHEN kind='v6.claim.adopted' THEN (
+                SELECT t.scope FROM v6_decisions d JOIN v6_decision_tasks t USING(task_id)
+                WHERE d.run_id=events.run_id AND d.decision_ref=json_extract(events.payload_json,'$.decision_ref')
+            ) END AS decision_scope FROM events
         WHERE event_id>? AND (
           (run_id=? AND (kind IN ('v6.node.settled','v6.observation.added','v6.intent.changed',
                                   'v6.claim.adopted','v6.route.revised','v6.decision.superseded','v6.prospective.opening_wait','v6.governing_version.adopted','v62.round.settled',
@@ -546,7 +596,7 @@ def _events(conn, rid, after, budget_ref=None, *, prior_context=None):
     if prior_context:
         from .macrocycle_assessment import withdrawal_changes
         events = sorted([*events, *withdrawal_changes(conn, rid, after, prior_context)], key=lambda e: e["event_id"])
-    captured = []
+    captured, before = [], {}
     for row in events:
         if row["event_id"] < first or not v621_goal_scope.applies(conn, rid, row, store.loads(row, "payload_json"), version):
             continue
@@ -554,24 +604,29 @@ def _events(conn, rid, after, budget_ref=None, *, prior_context=None):
             item = store.loads(row, "payload_json")
             if item["scope"].startswith("module:") and item.get("asking_scope") != "run":
                 continue
-        if module_branches and v62_lead.internal_event(row, module_branches):
-            continue
-        if row["kind"] == "v6.claim.adopted":
+        if row["kind"] in {"v6.claim.adopted", "v62.claim.reassessed"}:
             payload = store.loads(row, "payload_json")
-            # Early receipts identify the decision directly; recover its scope from the
-            # immutable task even if the event itself did not yet carry that field.
-            if "scope" not in payload:
-                delegation = conn.execute(
-                    "SELECT t.scope FROM v6_decisions d JOIN v6_decision_tasks t USING(task_id) "
-                    "WHERE d.run_id=? AND d.decision_ref=?",
-                    (rid, payload["decision_ref"]),
-                ).fetchone()
-                if delegation:
-                    payload["scope"] = delegation["scope"]
-                    if delegation["scope"].startswith("branch:"):
-                        payload["branch_id"] = delegation["scope"].removeprefix("branch:")
-                    row = {**dict(row), "payload_json": store._j(payload)}
+            # A legacy adoption can identify its task without identifying its scope.
+            # Recover ownership *before* testing visibility or indexing any ancestors.
+            scope = payload.get("scope") or row["decision_scope"]
+            if not scope or _private_claim(scope, module_branches) or payload.get("branch_id") in module_branches:
+                continue
+            payload["scope"] = scope
+            if scope.startswith("branch:"):
+                payload.setdefault("branch_id", scope.removeprefix("branch:"))
+            row = {**dict(row), "payload_json": store._j(payload)}
+            if (row["new_revision"] or 0) > 1:
+                hid = row["subject_id"]
+                before[hid] = max(before.get(hid, 0), row["new_revision"])
+        elif module_branches and v62_lead.internal_event(row, module_branches):
+            continue
         captured.append(row)
+    if before:
+        versions = _claim_versions(conn, rid, module_branches, before)
+        for row in captured:
+            if row["kind"] in {"v6.claim.adopted", "v62.claim.reassessed"}:
+                # Never add historical aliases to the event payload or evidence grants.
+                row["_claim_versions"] = versions.get(row["subject_id"], {})
     return captured
 
 
@@ -626,6 +681,13 @@ def _matches(row, watches, rid):
         modules = payload.get("module_instance_ids", ())
         subjects.update(modules)
         subjects.update("module:" + instance for instance in modules)
+    if "claim_changed" in events and isinstance(row, dict) and row.get("_claim_versions"):
+        # Adoption and reassessment both advance the same linear, CAS-guarded head.
+        # Different events in one batch can have different revision cutoffs.
+        revision = row["new_revision"] or 0
+        return any(w["event"] == "claim_changed" and (
+            w["subject_ref"] in subjects or row["_claim_versions"].get(w["subject_ref"], (revision,))[0] < revision
+        ) for w in watches)
     return any(w["event"] in events and w["subject_ref"] in subjects for w in watches)
 
 
@@ -792,12 +854,36 @@ def _pending_brief_corrections(conn, rid, prior):
 def _open(conn, rid):
     marks = ",".join("?" for _ in ACTIVE_TASKS)
     return conn.execute(
-        "SELECT t.task_id,t.status,d.scope,d.goal_version,d.base_json,c.event_cursor "
+        "SELECT t.task_id,t.status,t.attempt,t.lease_id,d.scope,d.goal_version,d.base_json,c.event_cursor,c.context_ref "
         "FROM v6_decision_tasks d JOIN tasks t USING(task_id) "
         "JOIN research_contexts c USING(context_ref) "
         f"WHERE d.run_id=? AND d.scope='run' AND t.status IN ({marks}) LIMIT 1",
         (rid, *ACTIVE_TASKS),
     ).fetchone()
+
+
+def _unclaimed(conn, task):
+    return (task["status"] == "READY" and not task["attempt"] and task["lease_id"] is None
+            and not conn.execute("SELECT 1 FROM leases WHERE task_id=? LIMIT 1", (task["task_id"],)).fetchone())
+
+
+def _refresh_due(prior, task, events):
+    """Only new, visible observations can refresh a never-claimed Run task."""
+    watches = {w.get("subject_ref") for w in store.loads(prior, "receipt_json")["reconsider_when"]
+               if w["event"] == "job_settled"}
+    for row in events:
+        if row["event_id"] <= task["event_cursor"]:
+            continue
+        kind = row["kind"]
+        if kind in {"budget.tightened", "budget.raised", "budget.allotment_changed",
+                    "evidence.withdrawal.observed", "v62.counterevidence.flagged"}:
+            return True
+        if kind == "v62.claim.reassessed" and store.loads(row, "payload_json").get("critical_counterevidence"):
+            return True
+        if kind == "v6.node.settled" and row["subject_id"] in watches:
+            if store.loads(row, "payload_json").get("decision_ref") == prior["decision_ref"]:
+                return True
+    return False
 
 
 def _ready_task_stale_for_pi(conn, run_id, task):
@@ -936,6 +1022,7 @@ def _brief(conn, run, goal, head, events, cursor, prior):
     research = data["inputs"].get("research_catalog")
     module_branches = v62_lead.branch_ids(conn, rid)
     recipe_decisions = []
+    claimed_nodes = []
     for node in nodes:
         spec = json.loads(node.pop("spec_json"))
         wait = node.pop("wait_json")
@@ -946,6 +1033,8 @@ def _brief(conn, run, goal, head, events, cursor, prior):
             node["result_ref"] = None
         else:
             node["wait"] = json.loads(wait or "null")
+            if "equivalent_to" in spec:
+                claimed_nodes.append(node["node_id"])
             node["commission"] = {
                 k: spec[k] for k in ("capability", "inputs", "input_ports", "depends_on", "parameters", "question",
                                      "research_versions") if k in spec
@@ -1099,6 +1188,11 @@ def _brief(conn, run, goal, head, events, cursor, prior):
     }
     from . import capability_views, design_charter
     public_nodes = [node for node in nodes if node["job_id"] and node["branch_id"] not in module_branches]
+    if claimed_nodes:
+        from . import observation_equivalence
+        if rows := observation_equivalence.relations(conn, rid, claimed_nodes, cursor=cursor,
+                                                     goal_version=goal["goal_version"]):
+            brief["observation_equivalences"] = rows
     settlements = design_charter.settlement_view(conn, rid, cursor, job_ids=[n["job_id"] for n in public_nodes])
     if settlements:
         brief["scientific_settlements"] = settlements
@@ -1250,6 +1344,10 @@ def _brief(conn, run, goal, head, events, cursor, prior):
         xform_refs = python_transform.scope_refs(conn, rid, "run")
         if xform_refs:
             brief["evidence_refs"] = list(dict.fromkeys([*brief["evidence_refs"], *xform_refs]))
+            if harness_policy.named_method_inputs(brief):
+                methods = python_transform.analysis_methods(conn, rid, goal["goal_version"], brief["evidence_refs"])
+                if methods:
+                    brief["analysis_methods"] = methods
         guidance_reqs = module_guidance.open_requests(conn, rid, through_event=cursor)
         if guidance_reqs:
             brief["pending_guidance_requests"] = guidance_reqs
@@ -1424,6 +1522,9 @@ def ensure_task(conn, run_id):
         head_ok = v6_decisions.compatible_head(conn, run_id, open_task, v6_decisions.head(conn, run_id))
         pi_stale = _ready_task_stale_for_pi(conn, run_id, open_task)
         if head_ok and not pi_stale:
+            if (not conn.in_transaction and open_task["goal_version"] == goal["goal_version"]
+                    and _unclaimed(conn, open_task) and harness_policy.current(conn, run_id)):
+                return _freeze_next(conn, run_id, replacing=open_task)
             return None
         with store.transaction(
             conn, transaction_owner="ScientificLead", operation="supersede_base", run_id=run_id
@@ -1451,18 +1552,37 @@ def ensure_task(conn, run_id):
                 )
             else:
                 return None
+    return _freeze_next(conn, run_id)
+
+
+def _freeze_next(conn, run_id, *, replacing=None):
     # Use one WAL read snapshot for goal, graph, events, budget and artifact references.
     # A later observation gets a greater cursor and survives this capture for its next decision.
     from .v62_sources import evidence_read
     with evidence_read(conn):
-        planned = _prepare_brief(conn, run_id)
+        planned = _prepare_brief(conn, run_id, replacing=replacing)
     if planned is None:
         return None
+    staged = [] if replacing else None
+    try:
+        return _commit_brief(conn, run_id, planned, replacing, staged)
+    finally:
+        if staged:
+            ArtifactService.cleanup_prepared(staged)
+
+
+def _commit_brief(conn, run_id, planned, replacing, staged):
+    from . import v6_decisions
+
     run, goal, prior, head, cursor, key, brief = planned
     delivery = brief
     if "research_effort" in brief:
         from . import v62_catalog, v62_lead
-        brief, delivery = v62_lead.deliver(conn, brief, v62_catalog.policy(conn, run_id)["brief_bytes"])
+        limit = v62_catalog.policy(conn, run_id)["brief_bytes"]
+        if replacing:
+            brief, delivery = v62_lead.deliver(conn, brief, limit, staged=staged)
+        else:
+            brief, delivery = v62_lead.deliver(conn, brief, limit)
     with store.transaction(
         conn, transaction_owner="ScientificLead", operation="freeze_brief", run_id=run_id
     ) as tx:
@@ -1478,7 +1598,7 @@ def ensure_task(conn, run_id):
             or current["status"] != "OPEN"
             or current["run_status"] != "ACTIVE"
             or v6_decisions.head(tx, run_id) != head
-            or _open(tx, run_id)
+            or _open(tx, run_id) != replacing
             or research_dialogue.blocked(tx, run_id, scope="run")
             or tx.execute(
                 "SELECT 1 FROM events WHERE run_id=? "
@@ -1489,19 +1609,51 @@ def ensure_task(conn, run_id):
             ).fetchone()
         ):
             return None
+        if replacing:
+            if (not _unclaimed(tx, replacing) or replacing["goal_version"] != goal["goal_version"]
+                    or cursor <= replacing["event_cursor"] or not harness_policy.current(tx, run_id)
+                    or _ready_task_stale_for_pi(tx, run_id, replacing)
+                    or tx.execute("SELECT 1 FROM v6_decision_tasks WHERE run_id=? AND scope='run' AND event_key=?",
+                                  (run_id, key)).fetchone()):
+                return None
+            if staged:
+                v62_lead.install_refresh(tx, staged[0], brief, delivery, limit)
+            # The cancellation is already audited. A superseded event here would wake us again.
+            cancel_decision(tx, run_id, replacing["task_id"],
+                            reason=f"Updated unclaimed Lead brief with visible events through {cursor}")
         return persist_brief(
             tx, run_id, "run", brief, head, goal["goal_version"], key, cursor, run["budget_ref"], delivery_brief=delivery
         )
 
 
-def _prepare_brief(conn, run_id):
+def _prepare_brief(conn, run_id, *, replacing=None):
     from . import v6_decisions
 
+    # On idle dispatch ticks avoid rescanning the entire previous decision window.
+    if replacing and not conn.execute(
+        "SELECT 1 FROM events WHERE event_id>? AND ("
+        "(run_id=? AND kind IN ('v6.node.settled','v62.counterevidence.flagged','v62.claim.reassessed')) "
+        "OR kind IN ('evidence.withdrawal.observed','budget.tightened','budget.raised','budget.allotment_changed')) LIMIT 1",
+        (replacing["event_cursor"], run_id),
+    ).fetchone():
+        return None
     run = conn.execute("SELECT * FROM runs WHERE run_id=?", (run_id,)).fetchone()
     goal = conn.execute("SELECT * FROM v6_goals WHERE run_id=?", (run_id,)).fetchone()
     prior = _latest(conn, run_id)
     last = prior["event_cursor"] if prior else 0
+    if replacing and not prior:
+        return None
     events = _events(conn, run_id, last, prior_context=prior["context_ref"] if prior else None)
+    if replacing:
+        # Support first shown on the pending task can also be withdrawn.
+        if conn.execute("SELECT 1 FROM events WHERE event_id>? AND kind='evidence.withdrawal.observed' LIMIT 1",
+                        (replacing["event_cursor"],)).fetchone():
+            fresh = _events(conn, run_id, replacing["event_cursor"], prior_context=replacing["context_ref"])
+            by_id = {r["event_id"]: r for r in fresh if r["kind"] == "evidence.withdrawal.observed"}
+            by_id.update((r["event_id"], r) for r in events)
+            events = [by_id[i] for i in sorted(by_id)]
+        if not _refresh_due(prior, replacing, events):
+            return None
     changed = (
         conn.execute(
             "SELECT 1 FROM v6_decision_tasks WHERE run_id=? AND scope='run' AND goal_version=? LIMIT 1",

@@ -374,6 +374,47 @@ def available_for_role(available, role, profile, *, scoped):
     return [tool for tool in available if tool["name"] in allowed]
 
 
+def thread_config(*, main, effort, delegate, pool_id, disabled_mcp, access, product):
+    """Project one seat's permissions. An omitted delegation setting preserves the native default."""
+    from . import pools
+    config = {"features.goals": not main, "features.shell_tool": False, "features.unified_exec": False,
+              "features.multi_agent": True, "features.apps": False, "features.plugins": False,
+              "features.hooks": False, "mcp_servers": disabled_mcp, "web_search": "disabled",
+              "model_reasoning_effort": effort}
+    config.update(access)
+    if delegate is not None:
+        config.update({"agents.enabled": delegate, "features.multi_agent": delegate})
+    use_v2 = False
+    if delegate is not None or not main:
+        use_v2 = (delegate is None or delegate) and pool_id != pools.KIMI_POOL
+        config.update({"features.multi_agent_v2.enabled": use_v2,
+                       "features.multi_agent_v2_dynamic_tools": use_v2 and not main})
+    config.update(product)
+    return config, use_v2
+
+
+def main_instructions(brief, *, goal):
+    if goal:
+        brief += (
+            " When GX routes a PI request to a researcher, reply now with the handoff and any answer "
+            "supported by currently published evidence, then end this Main turn. GX handles waiting for "
+            "new research results. If the PI asks for a final result that is pending, say what remains "
+            "open and use the project's completion report or a later conversation turn for the finding. "
+            "Do not sleep or poll for future evidence in this conversation turn.")
+    return brief
+
+
+def task_instructions(instructions, worker_context, *, pool_id):
+    from . import pools
+    if pool_id == pools.KIMI_POOL:
+        worker_context += (
+            "\nWhen calling gx_submit_product for a workflow task, set top-level evidence_refs to the exact "
+            "task evidence_refs list verbatim (do not append extra artifact refs to top-level evidence_refs; "
+            "place per-route evaluation_ref inside each finding object)."
+        )
+    return instructions + "\n" + worker_context
+
+
 def worker_instructions(names, *, delegate):
     guidance = ["Base your product on the cited evidence, including observations and evaluations."]
     if "gx_read_artifact" in names:

@@ -22,6 +22,20 @@ def current(conn, run_id):
     return version(conn, run_id) == VERSION
 
 
+def named_method_inputs(snapshot):
+    """Only the current execution policy normalizes named input rows before graph validation."""
+    from . import v621_policy
+    return (snapshot.get("harness_policy") == VERSION
+            and snapshot.get("evidence_policy") == v621_policy.VERSION)
+
+
+def allow_equivalence(decision_body):
+    """Only the current harness may request this check, on a private schema copy."""
+    for variant in decision_body["properties"]["ops"]["items"]["oneOf"]:
+        if variant["properties"]["op"]["const"] == "add_node":
+            variant["properties"]["equivalent_to"] = {"type": "string", "minLength": 1}
+
+
 def inferable_fields(decision_body):
     """Project the caller-owned draft schema; selected inputs are checked before Job admission."""
     for variant in decision_body["properties"]["ops"]["items"]["oneOf"]:

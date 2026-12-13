@@ -3,6 +3,7 @@ import hashlib
 import json
 
 from ..domain import ids
+from ..errors import SchemaInvalid
 from ..persistence import store
 from . import v621_policy, v623_endpoints as endpoints
 
@@ -171,7 +172,19 @@ def read_completed(conn, root, turn, item, *, thread_id=None, pool_id=None):
     v62_reports.record_correction_read(conn, root, turn, item["id"], args, owned, body, stage="TOOL_OUTPUT_CONFIRMED")
     if not v621_policy.live_science(conn, root["run_id"]):
         return
-    if "endpoint_offset" in args and body.get("schema") == endpoints.PAGE and body.get("source_ref") == ref:
+    if "endpoint_view" in args:
+        # The host already compared the exact callback and persisted result bytes above.
+        # Never promote a gap, a display-only row or a partially decoded page to a receipt.
+        if (args["endpoint_view"] != "compact" or body.get("schema") != endpoints.COMPACT_PAGE
+                or len(encoded) > endpoints.PAGE_BYTES or body.get("source_ref") != ref
+                or body.get("endpoint_offset") != args.get("endpoint_offset")):
+            return
+        try:
+            metrics = endpoints.restore_metrics(body)
+        except SchemaInvalid:
+            return
+        proofs = _delivered(dict(verified_metrics=metrics, endpoint_rows=body["endpoint_rows"]), ref)
+    elif "endpoint_offset" in args and body.get("schema") == endpoints.PAGE and body.get("source_ref") == ref:
         proofs = _delivered(body, ref)
     elif "offset" not in args and owned["kind"] == "module_report_bundle" and body.get("schema") == endpoints.REPORT:
         if not conn.execute("SELECT 1 FROM v62_module_reports WHERE run_id=? AND report_ref=?", (root["run_id"], ref)).fetchone():

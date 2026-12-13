@@ -146,6 +146,9 @@ def _match(conn, fact, criterion, boundary, endpoint=None, observation=None):
         keys = v623_chronology.material_keys(bindings, fact, observation or {}, reading)
         if target["sha256"] not in keys:
             return "different_material", None
+    if reading and reading.get("scope_issue"):
+        return reading["scope_issue"], None
+    if endpoint is not None:
         if reading is None:
             # Another receipt for this endpoint cannot supply a missing attribution on this reading.
             deps = (observation or {}).get("acquisition", {}).get("dependencies", {})

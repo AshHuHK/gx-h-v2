@@ -388,22 +388,22 @@ def _load_sci_receipts_by_job(
                     continue
             if jid and not _job_settled_through_event(conn, run_id, jid, through_event):
                 continue
-        summary = {}
-        if r[5]:
-            try:
-                summary = json.loads(r[5])
-            except Exception:
-                pass
+        summary = consumption_gate.read_receipt_summary(r[5])
+        unreadable = summary is None
+        summary = summary or {}
+        modern = unreadable or "schema_checked_count" in summary
+        inversions = summary.get("chiral_inversion_count") if modern else int(r[3] or 0)
+        mutations = summary.get("receptor_mutation_count") if modern else int(r[4] or 0)
         reasons: list[str] = []
-        if int(r[3] or 0) > 0:
-            reasons.append(f"chiral_inversions={int(r[3])}")
-        if int(r[4] or 0) > 0:
-            reasons.append(f"receptor_mutations={int(r[4])}")
+        if type(inversions) is int and inversions > 0:
+            reasons.append(f"chiral_inversions={inversions}")
+        if type(mutations) is int and mutations > 0:
+            reasons.append(f"receptor_mutations={mutations}")
         out[str(r[0])] = {
             "receipt_artifact_ref": r[1],
-            "overall_verdict": str(r[2] or ""),
-            "chiral_inversion_count": int(r[3] or 0),
-            "receptor_mutation_count": int(r[4] or 0),
+            "overall_verdict": "UNASSESSED" if unreadable else str(r[2] or ""),
+            "chiral_inversion_count": inversions,
+            "receptor_mutation_count": mutations,
             "summary": summary,
             "contradicted_reasons": reasons,
         }
@@ -2994,6 +2994,9 @@ def reevaluate_snapshot(
                                                gate_reading=gate_reading, scale_reading=scale_reading,
                                                remeasure_coordinates=True))
     current["versions"]["reading_assessor"] = ASSESSOR
+    from . import observation_equivalence
+    if checks := observation_equivalence.audit_relations(conn, run_id, through_event):
+        current["observation_equivalences"] = checks
     differences = [{"field": field, "archived": archived[field], "current": current[field]}
                    for field in ("promotable_candidates_scope_required", "promotable_candidates", "molecule_verdicts",
                                  "evidence_table_digest") if archived and archived[field] != current[field]]

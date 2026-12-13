@@ -489,7 +489,8 @@ def _outputs_problems(manifest: Mapping[str, Any]) -> list[str]:
             from ..p0.v621_metrics import definition_errors
             if not output.get("nature") or not output.get("source_roles"):
                 found.append(f"outputs[{index}].metric_specs requires a classified output and scientific input roles")
-            found.extend(f"outputs[{index}]: {err}" for err in definition_errors(output["metric_specs"]))
+            found.extend(f"outputs[{index}]: {err}" for err in definition_errors(
+                output["metric_specs"], parameter_names=parameter_names(manifest)))
         for table in output.get("sufficient_outputs", []):
             capability, _, version = table["capability"].rpartition("@")
             axes = table["match_parameters"]

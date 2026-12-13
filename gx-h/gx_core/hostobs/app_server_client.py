@@ -32,6 +32,7 @@ class AppServerError(Exception):
     """Base protocol/transport error; never a business outcome or retry grant."""
 
     cleanup_error: AppServerCleanupError | None = None
+    io_stage: str | None = None
 
 
 class AppServerCleanupError(AppServerError):
@@ -59,7 +60,18 @@ class AppServerDisconnected(AppServerError):
 
 
 class AppServerProtocolError(AppServerError):
-    pass
+    pending_ids: tuple[int, ...] = ()
+
+
+class AppServerTruncatedFrame(AppServerProtocolError):
+    """EOF left bytes without a terminating LF, even if they look like JSON."""
+
+
+def is_pool_loss(client, error):
+    """A wire fault can be quarantined only on the connection it closed."""
+    return isinstance(error, (AppServerDisconnected, AppServerTimeout)) or (
+        isinstance(error, AppServerProtocolError) and error.io_stage == "read" and client.is_closed
+    )
 
 
 class AppServerFrameTooLarge(AppServerProtocolError):
@@ -289,7 +301,7 @@ class StdioTransport:
                 return line
             if self._eof:
                 if self._stdout:
-                    raise AppServerProtocolError("App Server disconnected with a partial JSON line")
+                    raise AppServerTruncatedFrame("App Server disconnected with a partial JSON line")
                 raise AppServerDisconnected("App Server stdout disconnected")
             self._io(deadline)
 
@@ -542,17 +554,19 @@ class AppServerClient:
         try:
             self._transport.write_line(line, _remaining(deadline))
         except AppServerError as exc:
+            # Backpressure may drain stdout mid-write. The outgoing effect is unknown.
+            exc.io_stage = "write"
+            exc.pending_ids = self.pending_ids
             if isinstance(exc, AppServerTimeout):
                 exc.rpc_method = message.get("method") or ("item/tool/call" if callback_method == "item/tool/call" else None)
                 exc.timeout_stage = "write"
-            if isinstance(exc, (AppServerDisconnected, AppServerTimeout)):
-                exc.pending_ids = self.pending_ids
             self._close_preserving(exc)
             raise
         except (OSError, ValueError) as exc:
             # A transport error can follow a partial write. It must not look
             # like the local JSON encoding ValueError handled by _send.
             primary = AppServerDisconnected("App Server write failed", pending_ids=self.pending_ids)
+            primary.io_stage = "write"
             self._close_preserving(primary)
             raise primary from exc
         except BaseException as exc:
@@ -682,7 +696,8 @@ class AppServerClient:
             exc.pending_ids = self.pending_ids
             raise
         except BaseException as exc:
-            if isinstance(exc, (AppServerDisconnected, AppServerFrameTooLarge)):
+            if isinstance(exc, (AppServerDisconnected, AppServerProtocolError)):
+                exc.io_stage = "read"
                 exc.pending_ids = self.pending_ids
             if isinstance(exc, AppServerFrameTooLarge):
                 # The same transport also drains stdout while writing. Only a
@@ -711,6 +726,8 @@ class AppServerClient:
                 self._responses[request_id] = received
             else:
                 primary = AppServerProtocolError("unsolicited or duplicate App Server response")
+                primary.io_stage = "read"
+                primary.pending_ids = self.pending_ids
                 self._close_preserving(primary)
                 raise primary
             self._history[request_id] = received
@@ -815,7 +832,7 @@ class AppServerClient:
         if self._callbacks_paused:
             raise AppServerDeliveryPaused(received, pending_ids=self.pending_ids)
 
-    def _pump_group(self, request_id, deadline, peers):
+    def _pump_group(self, request_id, deadline, peers, on_peer_disconnect):
         """One frame per ready link. Keep this client's deadline, reader and response queue."""
         if not getattr(self.transport, "read_fds", ()):
             return self._pump(deadline)
@@ -855,16 +872,21 @@ class AppServerClient:
                 except AppServerError as exc:
                     if client is not self:
                         exc.peer_failure = True
+                        if on_peer_disconnect and is_pool_loss(client, exc):
+                            # Only the owner can quarantine a failed peer. Never restart
+                            # the in-flight RPC or give it a second deadline.
+                            on_peer_disconnect(client, exc)
+                            continue
                     raise
 
-    def _wait(self, request_id: int, deadline: float, *, peers=()) -> Any:
+    def _wait(self, request_id: int, deadline: float, *, peers=(), on_peer_disconnect=None) -> Any:
         self._ready(reading=True)
         if type(request_id) is not int or request_id not in self._pending:
             raise ValueError("request_id is not outstanding on this client")
         try:
             while request_id not in self._responses:
                 if peers:
-                    self._pump_group(request_id, deadline, peers)
+                    self._pump_group(request_id, deadline, peers, on_peer_disconnect)
                 else:
                     self._pump(deadline)
         except AppServerError as exc:
@@ -885,13 +907,14 @@ class AppServerClient:
         return self._wait(request_id, self._deadline(timeout))
 
     def request(self, method: str, params: Any = None, *, timeout: float | None = None,
-                peers: Sequence[AppServerClient] = ()) -> Any:
+                peers: Sequence[AppServerClient] = (),
+                on_peer_disconnect: Callable[[AppServerClient, AppServerError], None] | None = None) -> Any:
         self._ready(reading=True)
         if peers and any(peer._in_callback for peer in peers):
             raise RuntimeError("nested App Server reads inside callbacks are unsupported")
         deadline = self._deadline(timeout)
         request_id = self._send(method, params, deadline)
-        return self._wait(request_id, deadline, peers=peers)
+        return self._wait(request_id, deadline, peers=peers, on_peer_disconnect=on_peer_disconnect)
 
     def run_until(self, predicate: Callable[[ReceivedMessage], bool], *,
                   timeout: float | None = None, poll_interval: float | None = None) -> ReceivedMessage | None:

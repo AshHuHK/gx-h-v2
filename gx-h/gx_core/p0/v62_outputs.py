@@ -949,13 +949,11 @@ def _bind_sealed_inputs(conn, admission):
     criteria = bound.get(contract.get("criteria_role"))
     chemistry = None
     if criteria and target:
-        from adapters.scientific.method_contracts import closure_window
+        from adapters.scientific.method_contracts import binding_context
         assets = ArtifactService(conn)
         try:
             spec, rule = assets.read_json(target), assets.read_json(criteria)
-            if isinstance(spec, dict) and isinstance(rule, dict) and closure_window(rule,
-                    (spec.get("design_constraints") or {}).get("chemistry")):
-                chemistry = "head_to_tail_amide"
+            chemistry, _ = binding_context(rule, spec)
         except (GxError, OSError, ValueError):
             pass
     contract = dict(contract)

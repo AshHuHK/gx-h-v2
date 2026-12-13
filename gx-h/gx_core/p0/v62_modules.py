@@ -49,7 +49,8 @@ def _goal(conn, rid):
     return conn.execute("SELECT * FROM v6_goals WHERE run_id=?", (rid,)).fetchone()
 
 
-def _assert_sources(conn, run_id, goal_version, grant, snapshot, *, for_projection=False, opening=False):
+def _assert_sources(conn, run_id, goal_version, grant, snapshot, *, for_projection=False, opening=False,
+                    transform_check=None):
     from .manifest import check_capability
 
     goal = _goal(conn, run_id)
@@ -81,7 +82,7 @@ def _assert_sources(conn, run_id, goal_version, grant, snapshot, *, for_projecti
         raise StaleRevision("The research module declaration is no longer in this Run's grant")
     live_inputs = set(json.loads(goal["materials_json"]))
     live_methods = json.loads(goal["capabilities_json"])
-    v62b_handoff.require_materials(conn, run_id, live_inputs, snapshot["materials"])
+    v62b_handoff.require_materials(conn, run_id, live_inputs, snapshot["materials"], transform_check=transform_check)
     v62b_handoff.require_claims(conn, run_id, snapshot.get("target_claims", ()))
     from . import capability_views
     for cap, pin in snapshot["method_pins"].items():
@@ -114,15 +115,32 @@ def require_active(conn, run_id, scope):
 
 
 def _nodes(conn, row):
-    return [
+    nodes = [
         dict(n)
         for n in conn.execute(
-            """SELECT n.node_id,n.branch_id,n.version,n.status,n.job_id,n.result_ref,n.exec_key,a.reused_from
+            """SELECT n.node_id,n.branch_id,n.version,n.status,n.job_id,n.result_ref,n.exec_key,a.reused_from,
+                      json_extract(n.spec_json,'$.equivalent_to') AS equivalent_to
            FROM v6_nodes n LEFT JOIN v6_job_attempts a USING(node_id)
            WHERE n.run_id=? AND n.branch_id=? ORDER BY n.rowid""",
             (row["run_id"], row["branch_id"]),
         )
     ]
+    for node in nodes:
+        if node["equivalent_to"] is None:
+            del node["equivalent_to"]
+    return nodes
+
+
+def _observation_review(conn, row, nodes):
+    """Read only this seat's direct relations outside the task writer, including cancelled baselines."""
+    claims = {n["node_id"]: n["equivalent_to"] for n in nodes if "equivalent_to" in n}
+    if not claims:
+        return None
+    from . import observation_equivalence
+    own = {n["node_id"] for n in nodes if n["branch_id"] == row["branch_id"]}
+    if not claims.keys() <= own or not set(claims.values()) <= own:
+        raise StaleRevision("Module observation refers outside its own branch")
+    return observation_equivalence.prepare_review(conn, row["run_id"], claims, row["goal_version"])
 
 
 def _operations(conn, row):
@@ -250,7 +268,7 @@ def _task(conn, row):
     ).fetchone()
 
 
-def _brief(conn, row, nodes, proofs):
+def _brief(conn, row, nodes, proofs, *, observation_review=None):
     from ..jobs import diagnostics
     from . import pi_materials, v621_assignment
     nodes = [dict(n) for n in nodes]
@@ -413,6 +431,11 @@ def _brief(conn, row, nodes, proofs):
         **({"specifications": specs} if specs else {}),
         "evidence_refs": visible_refs(conn, row, verified_jobs=proofs, specifications=specs),
     }
+    if observation_review:
+        from . import observation_equivalence
+        observation_equivalence.recheck(conn, observation_review)
+        if checks := observation_review.get("observation_equivalences"):
+            brief_dict["observation_equivalences"] = checks
     from . import seat_routing
 
     upstream_report_refs = [
@@ -571,7 +594,7 @@ def worker_slot_exhausted(conn, module, task):
             and not _intent_refresh_handoff(conn, module, task))
 
 
-def _new_task(tx, row, *, previous=None, verified_nodes=None, proofs=()):
+def _new_task(tx, row, *, previous=None, verified_nodes=None, proofs=(), observation_review=None):
     rid, scope = row["run_id"], row["scope"]
     if research_dialogue.blocked(tx, rid, scope=scope):
         return None
@@ -588,7 +611,12 @@ def _new_task(tx, row, *, previous=None, verified_nodes=None, proofs=()):
         return None
     if verified_nodes is not None and verified_nodes != nodes:
         return None
-    brief = _brief(tx, row, nodes, proofs)
+    try:
+        brief = _brief(tx, row, nodes, proofs, observation_review=observation_review)
+    except StaleRevision as exc:
+        if exc.details.get("reason") != "observation_context_changed":
+            raise
+        return None  # A shared Job may have settled after its subscriber withdrew. Refresh next tick.
     gaps = tx.execute("SELECT w.node_id,w.wait_json FROM v6_node_waits w JOIN v6_nodes n USING(node_id) "
                       "WHERE n.run_id=? AND n.branch_id=? AND n.status='PENDING' "
                       "AND json_extract(w.wait_json,'$.code')='BUDGET_EXCEEDED' ORDER BY w.node_id",
@@ -680,10 +708,12 @@ def prepare_guidance_continuation(conn, run_id, module_instance_id):
         return None
     nodes = _nodes(conn, row)
     proofs = _verified_jobs(conn, row, nodes)
-    return {"module_instance_id": module_instance_id, "nodes": nodes, "proofs": proofs}
+    return {"module_instance_id": module_instance_id, "nodes": nodes, "proofs": proofs,
+            "observation_review": _observation_review(conn, row, nodes)}
 
 
-def create_guidance_continuation_task(tx, row, guidance_row, *, verified_nodes=None, proofs=None):
+def create_guidance_continuation_task(tx, row, guidance_row, *, verified_nodes=None, proofs=None,
+                                      observation_review=None):
     """Create the READY continuation task after Run Lead replies via gx_reply_module."""
     rid, scope = row["run_id"], row["scope"]
     nodes = _nodes(tx, row)
@@ -693,7 +723,7 @@ def create_guidance_continuation_task(tx, row, guidance_row, *, verified_nodes=N
         proofs = []
     elif verified_nodes is not None and verified_nodes != nodes:
         raise StaleRevision("Module job state changed while verifying guidance continuation; retry gx_reply_module")
-    brief = _brief(tx, row, nodes, proofs)
+    brief = _brief(tx, row, nodes, proofs, observation_review=observation_review)
     brief["verified_jobs"] = list(proofs)
     cursor = tx.execute("SELECT coalesce(max(event_id),0) FROM events WHERE run_id=?", (rid,)).fetchone()[0]
     key = "v625.guidance:" + ids.sha256_of_obj([row["module_instance_id"], guidance_row["guidance_id"]])
@@ -755,6 +785,7 @@ class Opening:
     minimal_caller_sha: str | None = None
     minimal_caller_shas: tuple[str, ...] = ()
     capabilities_inherited: bool = False
+    transform_check: v62b_handoff.TransformCheck | None = None
 
 
 def _delegation_parent(conn, identity, *, allow_l1=True):
@@ -817,35 +848,75 @@ def _is_gpu_capability(conn, cap_version):
     return False
 
 
-def _open_authority(conn, identity, key, digest, *, minimal_caller_sha=None, minimal_caller_shas=None):
-    """Only the acknowledged parent may replay its call after its assignment ends."""
-    row = conn.execute(
-        "SELECT request_sha256,receipt_json FROM v62_modules WHERE run_id=? AND open_key=?",
-        (identity["run_id"], key),
+_KEY_CONFLICT = "Module operation key conflict. Choose a new operation_key."
+
+
+def _prior_open(conn, run_id, key):
+    # A parent scope is unique within the Run, even for receipts predating hierarchy fields.
+    return conn.execute(
+        """SELECT m.open_key,m.request_sha256,m.receipt_json,m.parent_task_id,m.goal_version,
+                  t.scope AS parent_scope
+           FROM v62_modules m LEFT JOIN v6_decision_tasks t
+             ON t.task_id=m.parent_task_id AND t.run_id=m.run_id AND t.goal_version=m.goal_version
+           WHERE m.run_id=? AND m.open_key=?""", (run_id, key)
     ).fetchone()
-    receipt = json.loads(row["receipt_json"]) if row else None
-    original = receipt is not None and all(
+
+
+def _replay_receipt(conn, identity, row):
+    """Only the original turn can retrieve its receipt after its assignment ends."""
+    receipt = json.loads(row["receipt_json"])
+    original = row["parent_task_id"] == identity["task_id"] and all(
         receipt.get(field) == identity[name] for field, name in (
             ("parent_task_id", "task_id"), ("parent_lease_id", "lease_id"),
             ("thread_id", "thread_id"), ("turn_id", "turn_id")
         )
     )
-    if original:
-        task, goal, parent_mod, parent_depth = None, None, None, 0
-    else:
-        task, goal, parent_mod, parent_depth = _delegation_parent(conn, identity)
-    if row is not None:
-        accepted_shas = set(minimal_caller_shas or ())
-        if minimal_caller_sha is not None:
-            accepted_shas.add(minimal_caller_sha)
-        minimal_match = (
-            bool(accepted_shas)
-            and receipt is not None
-            and receipt.get("auto_minimal_caller_sha256") in accepted_shas
-        )
-        if not minimal_match and row["request_sha256"] != digest:
-            raise IdempotencyConflict("Module operation key was already used with different content")
-    return receipt, task, goal, parent_mod, parent_depth
+    if not original:
+        task, _, _, _ = _delegation_parent(conn, identity)
+        if task["goal_version"] != row["goal_version"] or task["scope"] != row["parent_scope"]:
+            raise IdempotencyConflict(_KEY_CONFLICT)
+    return receipt
+
+
+def _consultation_defaults(payload, isolated):
+    """Canonicalize only defaults supplied by the host, on a copy of the checked request."""
+    budget = dict(payload["sub_budget"])
+    for field in ("gpu_jobs", "gpu_minutes"):
+        if field not in budget or (type(budget[field]) in (int, float) and budget[field] == 0):
+            budget[field] = 0
+    result = {**payload, "sub_budget": budget}
+    if isolated:
+        result.setdefault("communication", "isolated")
+    return result
+
+
+def _matches_consultation(conn, run_id, row, receipt, payload):
+    from . import harness_policy, module_hierarchy
+    if (not payload or not row["parent_scope"] or receipt.get("auto_minimal_caller_sha256")
+            or receipt.get("module_role") != module_hierarchy.ROLE_CONSULTATION_WORKER
+            or not harness_policy.current(conn, run_id)):
+        return False
+    # A child can have requested isolation itself. Only its original parent can imply it.
+    isolated = False
+    if row["parent_scope"] != "run":
+        parent = _module(conn, run_id, row["parent_scope"])
+        isolated = json.loads(parent["grant_json"]).get("communication") == "isolated"
+    return ids.sha256_of_obj(_consultation_defaults(payload, isolated)) == row["request_sha256"]
+
+
+def _open_authority(conn, identity, key, digest, *, minimal_caller_sha=None, minimal_caller_shas=None,
+                    full_request=None):
+    row = _prior_open(conn, identity["run_id"], key)
+    if row is None:
+        return None, *_delegation_parent(conn, identity)
+    receipt = _replay_receipt(conn, identity, row)
+    accepted_shas = set(minimal_caller_shas or ())
+    if minimal_caller_sha is not None:
+        accepted_shas.add(minimal_caller_sha)
+    if (row["request_sha256"] != digest and receipt.get("auto_minimal_caller_sha256") not in accepted_shas
+            and not _matches_consultation(conn, identity["run_id"], row, receipt, full_request)):
+        raise IdempotencyConflict(_KEY_CONFLICT)
+    return receipt, None, None, None, 0
 
 
 _L2_ALLOWED_TOOLS = frozenset({
@@ -1057,7 +1128,7 @@ def _derive_minimal_open_fields(conn, run_id, ident, raw_payload, *, autonomous)
     """Expand minimalist 3-field `{question, expected_output, input_refs}` (with optional overrides)
     for L0 -> L1, L0 -> consultation_worker (zero-nesting), and L1 -> L2, normalizing the canonical
     idempotency key BEFORE mutable checks."""
-    from . import budget_pool, module_hierarchy, v62_budget, v62_catalog, v621_goal_scope
+    from . import budget_pool, module_hierarchy, v62_budget, v62_catalog, v62_rounds, v621_goal_scope
 
     is_minimal = "question" in raw_payload or "expected_output" in raw_payload
     if not is_minimal:
@@ -1160,30 +1231,16 @@ def _derive_minimal_open_fields(conn, run_id, ident, raw_payload, *, autonomous)
             )[:24]
 
     # Check idempotent replay BEFORE live authority, mutable slots, or budget checks!
-    existing = conn.execute(
-        "SELECT open_key, request_sha256, receipt_json FROM v62_modules WHERE run_id=? AND open_key=?",
-        (run_id, payload["operation_key"]),
-    ).fetchone()
+    existing = _prior_open(conn, run_id, payload["operation_key"])
     if existing is None and legacy_operation_key is not None:
-        existing = conn.execute(
-            "SELECT open_key, request_sha256, receipt_json FROM v62_modules WHERE run_id=? AND open_key=?",
-            (run_id, legacy_operation_key),
-        ).fetchone()
+        existing = _prior_open(conn, run_id, legacy_operation_key)
         if existing is not None:
             payload["operation_key"] = existing["open_key"]
     if existing is not None:
-        prior_receipt = json.loads(existing["receipt_json"])
-        is_original = all(
-            prior_receipt.get(field) == ident[name] for field, name in (
-                ("parent_task_id", "task_id"), ("parent_lease_id", "lease_id"),
-                ("thread_id", "thread_id"), ("turn_id", "turn_id")
-            )
-        )
-        if not is_original:
-            _delegation_parent(conn, ident)
+        prior_receipt = _replay_receipt(conn, ident, existing)
         if prior_receipt.get("auto_minimal_caller_sha256") in accepted_caller_sha_set:
             return payload, prior_receipt, caller_sha, accepted_caller_sha_tuple, False, False
-        raise IdempotencyConflict("Module operation key was already used with different content")
+        raise IdempotencyConflict(_KEY_CONFLICT)
 
     # Brand new open: verify live parent authority (L0 or L1; rejects consultation workers / depth >= 2!).
     task, goal, parent_mod, parent_depth = _delegation_parent(conn, ident)
@@ -1203,6 +1260,8 @@ def _derive_minimal_open_fields(conn, run_id, ident, raw_payload, *, autonomous)
     if "round" not in payload:
         if parent_mod is not None:
             payload["round"] = int(parent_mod["round"])
+        elif policy.get("round_policy") == v62_rounds.FORMAL_ROUNDS:
+            payload["round"] = v62_rounds.opening_number(conn, run_id)
         else:
             version = v621_goal_scope.active(conn, run_id)
             latest = conn.execute(
@@ -1364,6 +1423,7 @@ def prepare_open(conn, *, run_id, task_id, lease_id, thread_id, turn_id, call_id
         sha,
         minimal_caller_sha=minimal_caller_sha,
         minimal_caller_shas=minimal_caller_shas,
+        full_request=None if minimal_caller_sha else payload,
     )
     if prior is not None:
         return prior
@@ -1376,23 +1436,20 @@ def prepare_open(conn, *, run_id, task_id, lease_id, thread_id, turn_id, call_id
 
     # Enforce consultation worker boundaries (both L1->L2 and zero-nesting L0->consultation) BEFORE further preparation.
     if is_consultation:
-        sub_budget = dict(payload["sub_budget"])
+        sub_budget = payload["sub_budget"]
         if sub_budget.get("gpu_jobs", 0) > 0 or sub_budget.get("gpu_minutes", 0) > 0:
             raise ScopeDenied(
                 "Consultation workers have zero GPU dispatch quota (gpu_jobs=0, gpu_minutes=0).",
                 details={"reason": "consultation_gpu_forbidden", "requested_sub_budget": sub_budget},
             )
-        sub_budget["gpu_jobs"] = 0
-        sub_budget["gpu_minutes"] = 0
-        payload = {**payload, "sub_budget": sub_budget}
         # Blind isolation inheritance: an isolated parent cannot open a shared child.
-        if is_l2 and parent_grant.get("communication") == "isolated":
-            if payload.get("communication") == "shared":
-                raise ScopeDenied(
-                    "An isolated (blind) parent module cannot open a shared consultation worker",
-                    details={"reason": "blind_isolation_violation"},
-                )
-            payload["communication"] = "isolated"
+        isolated = is_l2 and parent_grant.get("communication") == "isolated"
+        if isolated and payload.get("communication") == "shared":
+            raise ScopeDenied(
+                "An isolated (blind) parent module cannot open a shared consultation worker",
+                details={"reason": "blind_isolation_violation"},
+            )
+        payload = _consultation_defaults(payload, isolated)
         sha = ids.sha256_of_obj(payload)
 
     exploration = {"route_intent": payload["route_intent"]} if "route_intent" in payload else {}
@@ -1406,8 +1463,14 @@ def prepare_open(conn, *, run_id, task_id, lease_id, thread_id, turn_id, call_id
             "same operation_key. The module has not opened.",
             details={"reason": "module_call_budget_missing", "field": "sub_budget.api_calls"},
         )
-    round_limited = (not autonomous or policy.get("explicit_round_limit")) and not is_consultation
-    if not policy["max_parallel"] or (round_limited and payload["round"] > policy["max_rounds"]):
+    role = {"module_role": module_hierarchy.ROLE_STAGE_LEAD}
+    if is_consultation:
+        role = {"module_role": module_hierarchy.ROLE_CONSULTATION_WORKER,
+                "consultation_kind": payload.get("consultation_kind", module_hierarchy.CONSULTATION_ORDINARY)}
+    v62_rounds.require_open_round(conn, run_id, policy, payload["round"], parent_mod, role)
+    legacy_limit = (policy.get("round_policy") != v62_rounds.FORMAL_ROUNDS and not is_consultation
+                    and (not autonomous or policy.get("explicit_round_limit")))
+    if not policy["max_parallel"] or (legacy_limit and payload["round"] > policy["max_rounds"]):
         raise ScopeDenied("This research effort does not grant this module round")
     decl = v62_catalog.resolve(conn, run_id, payload["module_id"], payload["module_version"])
     available_tools = list(decl["tools"])
@@ -1529,6 +1592,13 @@ def prepare_open(conn, *, run_id, task_id, lease_id, thread_id, turn_id, call_id
             if rep and rep in lead_visible and rep not in refs:
                 refs.append(rep)
     extra_visible = visible_refs(conn, parent_mod) if is_l2 else None
+    parent_materials = parent_snapshot.get("materials") if is_l2 else None
+    current = harness_policy.current(conn, run_id)
+    immediate = ()
+    if current and not is_consultation and (payload["module_id"], payload["module_version"]) == ("ad_hoc", "1"):
+        from . import derived_handoff
+        missing = set(refs) - set(json.loads(task["visible_refs_json"]))
+        immediate = derived_handoff.immediate_refs(conn, ident, missing)
     materials = v62b_handoff.select_materials(
         conn,
         task,
@@ -1536,10 +1606,16 @@ def prepare_open(conn, *, run_id, task_id, lease_id, thread_id, turn_id, call_id
         refs,
         decl["input_roles"],
         published_only=decl.get("published_inputs_only", False),
-        extra_visible=extra_visible,
+        extra_visible=immediate or extra_visible,
         parent_module=parent_mod,
-        parent_materials=parent_snapshot.get("materials") if is_l2 else None,
+        parent_materials=parent_materials,
     )
+    transform_check = None
+    if current:
+        transform_check = v62b_handoff.check_transforms(
+            conn, task, frozen, materials, decl, set(json.loads(goal["materials_json"])),
+            owner=None if is_l2 else ident, immediate=immediate, parent_module=parent_mod,
+            parent_materials=parent_materials, extra_visible=extra_visible)
     if "gx_review_evidence" in tools and frozen.get("catalog_discovery"):
         from . import research_handoff
         research_handoff.review_materials(conn, run_id, materials)
@@ -1567,19 +1643,13 @@ def prepare_open(conn, *, run_id, task_id, lease_id, thread_id, turn_id, call_id
     grant.update({k: payload[k] for k in ("researcher", "communication", "route_intent", "budget_estimates",
                                           "predecessor_module_instance_id", "deliverable_stage") if k in payload})
     grant["depth"] = child_depth
+    grant.update(role)
     if is_l2:
-        grant["module_role"] = module_hierarchy.ROLE_CONSULTATION_WORKER
         grant["parent_module_instance_id"] = parent_mod["module_instance_id"]
         grant["parent_scope"] = parent_mod["scope"]
-        grant["consultation_kind"] = payload.get("consultation_kind", module_hierarchy.CONSULTATION_ORDINARY)
         if parent_grant.get("deliverable_stage") and "deliverable_stage" not in grant:
             grant["deliverable_stage"] = parent_grant["deliverable_stage"]
-    elif is_l0_consultation:
-        grant["module_role"] = module_hierarchy.ROLE_CONSULTATION_WORKER
-        grant["parent_scope"] = "run"
-        grant["consultation_kind"] = module_hierarchy.CONSULTATION_ORDINARY
     else:
-        grant["module_role"] = module_hierarchy.ROLE_STAGE_LEAD
         grant["parent_scope"] = "run"
     if handoffs:
         grant["predecessor_handoff"] = handoffs
@@ -1629,6 +1699,7 @@ def prepare_open(conn, *, run_id, task_id, lease_id, thread_id, turn_id, call_id
         minimal_caller_sha=minimal_caller_sha,
         minimal_caller_shas=tuple(minimal_caller_shas),
         capabilities_inherited=capabilities_inherited,
+        transform_check=transform_check,
     )
 
 
@@ -1651,12 +1722,14 @@ def commit_open(conn, plan):
         )
         if prior is not None:
             return prior
+        v62_rounds.require_open_round(tx, rid, plan.policy, p["round"], parent_mod, plan.grant)
         exploration = {"route_intent": p["route_intent"]} if "route_intent" in p else {}
         if parent_mod is None and plan.grant.get("module_role") != module_hierarchy.ROLE_CONSULTATION_WORKER:
             v62_rounds.require_exploration(tx, rid, **exploration)
         if parent["context_ref"] != plan.context_ref:
             raise StaleRevision("The delegating context changed")
-        _assert_sources(tx, rid, plan.goal_version, plan.grant, plan.snapshot, opening=True)
+        _assert_sources(tx, rid, plan.goal_version, plan.grant, plan.snapshot, opening=True,
+                        transform_check=plan.transform_check)
         version = v621_goal_scope.active(tx, rid)
         open_count = int(
             tx.execute(
@@ -2031,6 +2104,7 @@ def _progress(conn, row):
         if reason:
             return bool(v62_reports.partial(conn, row, reason))
         proofs = _verified_jobs(conn, row, nodes)
+        observation_review = _observation_review(conn, row, nodes)
     except (StaleRevision, SchemaInvalid, ArtifactHashMismatch) as exc:
         with store.transaction(
             conn, transaction_owner=OWNER, operation="mark_module_evidence_stale", run_id=rid
@@ -2046,7 +2120,8 @@ def _progress(conn, row):
             return _end(tx, current, "STALE", str(exc))
         return bool(
             _new_task(
-                tx, current, previous=task["task_id"] if task else None, verified_nodes=nodes, proofs=proofs
+                tx, current, previous=task["task_id"] if task else None, verified_nodes=nodes, proofs=proofs,
+                observation_review=observation_review
             )
         )
 

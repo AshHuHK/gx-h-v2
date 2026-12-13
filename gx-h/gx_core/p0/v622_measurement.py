@@ -10,7 +10,7 @@ from ..artifacts import ArtifactService
 from ..capabilities import manifest as capabilities, registry, shipped
 from ..domain import ids
 from ..errors import GxError, SchemaInvalid
-from . import manifest, measurement_inputs, v621_metrics, v62_maturity
+from . import manifest, measurement_inputs, observation_contract, v621_metrics, v62_maturity
 
 
 def pin(conn, run_id, prediction, *, applicability=None, visible=None, scope="run", through=None):
@@ -92,7 +92,8 @@ def pin(conn, run_id, prediction, *, applicability=None, visible=None, scope="ru
         definition = {k: v for k, v in endpoint.items() if k != "applicability"}
     else:
         definition = endpoint
-    return {**base, "measurement_spec": endpoint, "measurement_spec_sha256": ids.sha256_of_obj(definition)}
+    return {**base, **observation_contract.scope_pin(conn, run_id),
+            "measurement_spec": endpoint, "measurement_spec_sha256": ids.sha256_of_obj(definition)}
 
 
 def match(conn, registration, fact, *, chronology_only=False):
@@ -123,9 +124,12 @@ def match(conn, registration, fact, *, chronology_only=False):
             named.get("metric_specs", {}).get(key) != spec["metric_definition"]):
         return "unregistered_metric_definition", None
     ref = fact["artifact_ref"]
-    metrics = v621_metrics.from_output(conn, adm["run_id"], ref)
+    if "scope_rule" in method and method["scope_rule"] != observation_contract.SCOPE_RULE:
+        return "observation_unverified", None
+    metrics = v621_metrics.from_output(conn, adm["run_id"], ref, assess_scope="scope_rule" in method)
     metric = next((m for m in metrics if m["metric_id"] == key), None)
-    if not metric or metric["schema"] != v621_metrics.SCHEMA or metric["unit"] != spec["unit"]:
+    if (not metric or (metric["schema"] != v621_metrics.SCHEMA and not metric.get("scope_issue"))
+            or metric["unit"] != spec["unit"]):
         return "unavailable_metric", None
     result_pointer = spec["result_pointer"]
     document_schema = None
@@ -149,7 +153,11 @@ def match(conn, registration, fact, *, chronology_only=False):
                 return "different_metric_value", None
     inputs = list(metric["inputs"])
     one = inputs if len(inputs) == 1 and inputs[0]["role"] == spec["input_role"] else []
+    # Matching establishes identity and exposure. A vote or closure additionally
+    # requires a qualified reading, including its registered coverage endpoint.
     eligibility = {}
+    if issue := metric.get("scope_issue"):
+        eligibility["scope_issue"] = issue
     if bindings:
         if not measurement_inputs.same_versions(bindings, inputs, chronology=chronology_only):
             return "different_registered_inputs", None
@@ -158,7 +166,12 @@ def match(conn, registration, fact, *, chronology_only=False):
         one = [p for p in inputs if p["role"] == spec["input_role"]]
         eligibility["input_bindings"] = bindings
         if rule := spec.get("coverage"):
-            eligibility["coverage"] = measurement_inputs.coverage_reading(rule, metrics, v621_metrics.SCHEMA)
+            count = next((m for m in metrics if m["metric_id"] == rule["count_metric_id"]), None)
+            if count and (issue := count.get("scope_issue")):
+                if issue == "observation_scope_conflict" or "scope_issue" not in eligibility:
+                    eligibility["scope_issue"] = issue
+            eligibility["coverage"] = measurement_inputs.coverage_reading(
+                rule, [m for m in metrics if not m.get("scope_issue")], v621_metrics.SCHEMA)
     return None, {**eligibility, "value": metric["value"], "raw_value": metric["raw_value"], "metric": document_schema,
                   "comparison_value": metric["raw_value"], "metric_ref": metric["metric_ref"],
                   "metric_id": key, "unit": metric["unit"], "metric_scope": metric["scope"],

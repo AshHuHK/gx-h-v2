@@ -15,7 +15,7 @@ import tempfile
 import time
 
 from e2e_fault import interrupt, observed_state
-from e2e_audit import audit, check_native_charges, require
+from e2e_audit import GRID_RECEIPTS, audit, check_native_charges, require
 from e2e_responses import local_responses
 from release_runtime import binary_for_probe
 
@@ -32,8 +32,18 @@ def metering_snapshot(state, run_id):
     db, = state.rglob("gx.db")
     with closing(sqlite3.connect(db.resolve().as_uri() + "?mode=ro", uri=True)) as conn:
         conn.row_factory = sqlite3.Row
+        conn.execute("BEGIN")
         report = metering.inspect(conn, run_id, include_responses=True)
-    return {k: report[k] for k in ("turns", "unreserved_native_turns", "adjustments", "cost_report")}
+        events = [dict(row) for row in conn.execute(
+            """SELECT ts, kind FROM events WHERE run_id=? AND kind IN (
+                'p0.transport.goal_pause_requested','p0.transport.goal_paused',
+                'p0.transport.goal_pause_rejected','p0.transport.lease_reissued') ORDER BY event_id""", (run_id,))]
+        raw = [dict(row) for row in conn.execute(
+            """SELECT thread_id,turn_id,response_id,tokens,conflicting FROM p0_meter_responses
+               WHERE thread_id IN (SELECT thread_id FROM p0_roots WHERE run_id=?)
+               ORDER BY thread_id,turn_id,response_id""", (run_id,))]
+    return {"transport": events, "native_receipts": raw,
+            **{k: report[k] for k in ("turns", "unreserved_native_turns", "adjustments", "cost_report")}}
 
 
 def fixture_env(work, server, codex=None):
@@ -131,6 +141,11 @@ def execute(args):
             cli("03-run", "run" if args.interrupt_worker else "resume", ["--timeout", str(args.timeout)])
             before = audit(state)
             save(out / "04-before-replay.json", before)
+            # Keep the same evidence in both arms, even if a later assertion fails.
+            meter = metering_snapshot(state, before["run_id"])
+            meter.update(schema=GRID_RECEIPTS, run_id=before["run_id"], codex=version,
+                         withheld_response_id=server.withheld_response_id)
+            save(out / "metering.json", meter)
             require({(j["job_id"], j["scheduler_ref"]) for j in initial["jobs"]} <=
                     {(j["job_id"], j["scheduler_ref"]) for j in before["jobs"]},
                     "start/pause/recovery lost original Job or backend identity")
@@ -171,9 +186,6 @@ def execute(args):
             # At the SIGKILL boundary the fixture had an open request and withheld its
             # response. No usage receipt existed for that request.
             delivered = server.request_count - int(args.interrupt_worker)
-            if args.interrupt_worker:
-                # Preserve the evidence even when exact reconciliation fails.
-                save(out / "metering.json", metering_snapshot(state, before["run_id"]))
             accounting = check_native_charges(before, delivered * 35)
             result.update(result="PASS", reconciled_usage=accounting, responses_during_grid_jobs=overlap, job_polling_calls=waiting_calls, rounds=len(before["rounds"]), jobs=len(before["jobs"]),
                           unique_worker_principals=len({s["principal"] for s in before["submissions"]}),

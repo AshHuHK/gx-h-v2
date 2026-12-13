@@ -1,9 +1,10 @@
-"""Select published scientific inputs from the delegating Lead's frozen evidence."""
+"""Select published scientific inputs without changing the delegator's frozen evidence."""
+from dataclasses import dataclass
 import json
 
 from ..artifacts import ArtifactService
 from ..domain import ids
-from ..errors import ScopeDenied, StaleRevision
+from ..errors import GxError, ScopeDenied, StaleRevision
 
 
 _PUBLISHED_ROLES = {
@@ -234,6 +235,8 @@ def select_materials(
 
     from . import pi_materials
     # Common specifications already travel to each recipient on their own channel.
+    if "goal_version" not in task.keys():
+        raise ScopeDenied("Delegated inputs require a frozen Goal version")
     for spec in pi_materials.specifications(conn, task["run_id"], task["goal_version"], "run"):
         selected.pop(spec["artifact_ref"], None)
     service = ArtifactService(conn)
@@ -295,8 +298,51 @@ def select_materials(
     return materials
 
 
-def require_materials(conn, run_id, original_refs, materials):
+@dataclass(frozen=True)
+class TransformCheck:
+    """Temporary preconditions for opening only. Never put ancestors in the recipient's grant."""
+    owner: dict | None
+    visible: frozenset
+    immediate: tuple
+    leaves: tuple
+
+
+def check_transforms(conn, task, frozen, materials, decl, original_refs, *, owner, immediate,
+                     parent_module, parent_materials, extra_visible):
+    from . import derived_handoff
+    visible = frozenset(json.loads(task["visible_refs_json"]))
+    run_id = task["run_id"]
+    refs = [m["artifact_ref"] for m in materials]
+    pins = derived_handoff.require_origins(conn, run_id, refs, owner=owner, visible=visible)
+    if not pins:
+        return None
+    # Use the very same role/publication policy for every original in a mixed or multi-hop
+    # transformation. Report expansion here is evidence for admission only.
+    try:
+        selected = select_materials(conn, task, frozen, list(pins), decl["input_roles"],
+            published_only=decl.get("published_inputs_only", False), parent_module=parent_module,
+            parent_materials=parent_materials, extra_visible=extra_visible)
+        leaves = tuple(m for m in selected if m["artifact_ref"] in pins)
+        require_materials(conn, run_id, original_refs, leaves)
+    except GxError as exc:
+        raise ScopeDenied("A transform input cannot be delegated to this module.") from exc
+    if {m["artifact_ref"]: m["sha256"] for m in leaves} != pins:
+        raise ScopeDenied("A transform input is outside this module's material grant.")
+    return TransformCheck(owner, visible, tuple(immediate), leaves)
+
+
+def require_materials(conn, run_id, original_refs, materials, *, transform_check=None):
     """Fence chosen publications and original inputs under the same writer as the module grant."""
+    if transform_check:
+        from . import derived_handoff
+        check = transform_check
+        if check.immediate and not derived_handoff.immediate_refs(conn, check.owner, check.immediate):
+            raise StaleRevision("A transform is no longer available to the delegating Lead")
+        pins = derived_handoff.require_origins(conn, run_id, [m["artifact_ref"] for m in materials],
+                                               owner=check.owner, visible=check.visible)
+        if pins != {m["artifact_ref"]: m["sha256"] for m in check.leaves}:
+            raise StaleRevision("The sources behind a delegated transform changed")
+        require_materials(conn, run_id, original_refs, check.leaves)
     for material in materials:
         ref = material["artifact_ref"]
         meta = conn.execute("SELECT sha256 FROM artifacts WHERE run_id=? AND artifact_ref=?", (run_id, ref)).fetchone()

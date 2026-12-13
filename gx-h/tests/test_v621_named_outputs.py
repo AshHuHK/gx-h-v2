@@ -105,7 +105,13 @@ class NamedModuleOutputs(unittest.TestCase):
             s.advance()
             collector = s.next_actor(first["scope"])
             packet = v6_native.brief(s.roots._binding(collector.thread))
-            self.assertEqual(set(packet["evidence_refs"]) - {raw}, {r["artifact_ref"] for r in completed.values()})
+            # The collector also receives the original PI specification on cold claim.
+            [objective] = packet["specifications"]
+            self.assertEqual((objective["source_kind"], objective["scope"]), ("pi_specification", "run"))
+            goal = ArtifactService(s.conn).describe(objective["artifact_ref"])
+            self.assertEqual((goal["run_id"], goal["origin"], goal["rel_path"]), (run, "INGEST", "goal-v1.json"))
+            self.assertEqual(set(packet["evidence_refs"]),
+                             {raw, objective["artifact_ref"], *(r["artifact_ref"] for r in completed.values())})
             [proof] = packet["verified_jobs"]
             cards = {card["output_name"]: card for card in proof["outputs"]}
             self.assertEqual(set(cards), set(completed))

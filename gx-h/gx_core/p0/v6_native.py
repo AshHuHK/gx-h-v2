@@ -92,21 +92,27 @@ COMPACT_INSTRUCTIONS = (
 
 
 
-_RESEARCH_INSTRUCTIONS = (
-    "You lead this research. The PI sets the question, constraints and explicit commitments. "
-    "进入有独立交付、需要持续选法纠错、或产出供下游依赖的大模块时，优先委派或续用一位阶段负责人；紧密关联的步骤可由同一负责人跟到底，简单任务可直接完成。"
+_DELEGATION_EXAMPLES = (
     " This delegation principle applies across protein/macrocycle design, refolding, evaluation, enzyme research, "
     "literature, and data analysis; simple tasks handled directly require no waiver reason. "
-    "Choose freely how to decompose the question, whether to read papers/codebases first or launch ready "
-    "computations immediately (or in parallel), and when each route is ready to advance. Parallel researchers "
-    "may exchange findings directly. Choose the people and methods the question warrants. Revisit a local "
-    "decision when its premise changes. Scale exploration breadth, multi-seed checks, candidate sampling, "
-    "re-evaluation, and convergence to match the brief's effort_guidance, task, budget, and accumulated evidence. "
+)
+_STRUCTURE_GUIDANCE = (
     "For protein design and structure prediction/refolding tasks, do not keep only a model's top-1 output structure "
     "(e.g., ranked_0, top-candidate, best-design, or single-sample output): configure multi-model, multi-sample, or "
     "multi-seed generation where supported, retain multiple output structures from each model run (such as full "
     "structures/ or cohort batches), and pass that multi-structure pool into downstream evaluation and QC before "
     "screening and final selection. "
+)
+_RESEARCH_INSTRUCTIONS = (
+    "You lead this research. The PI sets the question, constraints and explicit commitments. "
+    "进入有独立交付、需要持续选法纠错、或产出供下游依赖的大模块时，优先委派或续用一位阶段负责人；紧密关联的步骤可由同一负责人跟到底，简单任务可直接完成。"
+    "{examples}"
+    "Choose freely how to decompose the question, whether to read papers/codebases first or launch ready "
+    "computations immediately (or in parallel), and when each route is ready to advance. Parallel researchers "
+    "may exchange findings directly. Choose the people and methods the question warrants. Revisit a local "
+    "decision when its premise changes. Scale exploration breadth, multi-seed checks, candidate sampling, "
+    "re-evaluation, and convergence to match the brief's effort_guidance, task, budget, and accumulated evidence. "
+    "{guidance}"
     "The brief's capability_summary shows scoped counts and top ready entries "
     "for brevity (folding never restricts dispatch); inspect gx_query_catalog whenever you want full details, "
     "Playbooks (knowledge_only), or saved Recipes (gx_instantiate_recipe). "
@@ -132,14 +138,22 @@ _RESEARCH_INSTRUCTIONS = (
     "same request on the current brief. Only an accepted decision changes the research graph."
 )
 
-RESEARCH_INSTRUCTIONS = _RESEARCH_INSTRUCTIONS.format(
-    decision_guidance="Use gx_decide_revision for the action or justified stop and cite the supporting evidence.",
-)
-RUN_CLOSE_INSTRUCTIONS = _RESEARCH_INSTRUCTIONS.format(
-    decision_guidance=("Use gx_decide_revision for ongoing research actions and cite the supporting evidence. "
-                       "Only you, the Run Lead, close this Run. Use gx_close_run to submit your conclusion "
-                       "and its evidence_refs. Include relevant claim_refs and unresolved questions."),
-)
+
+def _lead_instructions(can_close, *, full_guidance_delivered=False):
+    action = ("Use gx_decide_revision for ongoing research actions and cite the supporting evidence. "
+              "Only you, the Run Lead, close this Run. Use gx_close_run to submit your conclusion "
+              "and its evidence_refs. Include relevant claim_refs and unresolved questions." if can_close else
+              "Use gx_decide_revision for the action or justified stop and cite the supporting evidence.")
+    return _RESEARCH_INSTRUCTIONS.format(
+        examples=" " if full_guidance_delivered else _DELEGATION_EXAMPLES,
+        guidance="" if full_guidance_delivered else _STRUCTURE_GUIDANCE,
+        decision_guidance=action,
+    )
+
+
+RESEARCH_INSTRUCTIONS = _lead_instructions(False)
+RUN_CLOSE_INSTRUCTIONS = _lead_instructions(True)
+
 
 def decision_tool():
     return contracts.native_goal_tool_spec(DECIDE)
@@ -242,6 +256,64 @@ def _instantiate_tool(packet):
     return spec
 
 
+def _compact_lead_draft(spec):
+    """Keep add_node visible after the native large-schema pass. GX still validates each operation."""
+    fields = spec["inputSchema"]["properties"]["decision"]["properties"]
+    variants = fields["ops"]["items"]["oneOf"]
+    method, = (v for v in variants if v["properties"]["op"]["const"] == "add_node")
+    others = [v for v in variants if v is not method]
+    controls, operations = {}, {}
+    for variant in others:
+        props = variant["properties"]
+        kind = props["op"]["const"]
+        operations[kind] = [k if k in variant["required"] else k + "?" for k in props if k != "op"]
+        for key, shape in props.items():
+            if key != "op":
+                controls.setdefault(key, shape)
+    controls["op"] = {"type": "string", "enum": list(operations)}
+    # Keep rarely used nested records open on the wire. The admission schema retains
+    # their exact shape, including all per-operation required and forbidden fields.
+    signatures = []
+
+    def describe(key, obj):
+        required_keys = obj["required"]
+        optional = [name + "?" for name in obj["properties"] if name not in required_keys]
+        signatures.append(key + "{" + ",".join([*required_keys, *optional]) + "}")
+
+    for group, keys in ((fields, ("comparison_plan", "convergence", "request_diagnostic_help")),
+                        (controls, ("reinterpretation", "wake_condition"))):
+        for key in keys:
+            if key in group:
+                describe(key, group[key])
+                group[key] = {"type": "object", "additionalProperties": True}
+    for key in ("pi_questions", "pi_dispositions"):
+        if key in fields:
+            describe(key + "[]", fields[key]["items"])
+            fields[key] = {"type": "array", "items": {"type": "object", "additionalProperties": True}}
+    variants[:] = [method, {"type": "object", "required": ["op"], "additionalProperties": False,
+                            "properties": controls}]
+    spec["description"] += " Use only the fields for each operation (? optional). " + " ".join(
+        f"{kind}({','.join(keys)})" for kind, keys in operations.items())
+    spec["description"] += ". Nested fields. " + " ".join(signatures)
+
+
+def _compact_method_schema(schema):
+    """Trim the public draft before native compaction strips ALL field help.
+
+    Native tools already omit these validation keywords. Admission continues
+    to enforce the original contract, including all length and uniqueness rules.
+    """
+    # Route expansion reuses module-level schemas, even inside a copied tool.
+    draft = {k: v for k, v in schema.items() if k not in ("description", "minLength", "uniqueItems")}
+    if "properties" in schema:
+        draft["properties"] = {k: _compact_method_schema(v) for k, v in schema["properties"].items()}
+    if "oneOf" in schema:
+        draft["oneOf"] = [_compact_method_schema(child) for child in schema["oneOf"]]
+    if "items" in schema:
+        draft["items"] = _compact_method_schema(schema["items"])
+    return draft
+
+
 def _research_decision_tool(spec, brief):
     projected = deepcopy(spec)
     fields = projected["inputSchema"]["properties"]
@@ -258,6 +330,26 @@ def _research_decision_tool(spec, brief):
         from . import v6_routes
         body = v6_routes.with_operations(body, reinterpretation=brief.get("harness_policy") == harness_policy.VERSION)
     fields["decision"] = harness_policy.inferable_fields(body)
+    if harness_policy.named_method_inputs(brief):
+        # Public draft only. Validation of the normalized graph uses compact positions and ports.
+        fields["decision"] = _compact_method_schema(fields["decision"])
+        variants = fields["decision"]["properties"]["ops"]["items"]["oneOf"]
+        node = next(v["properties"] for v in variants if v["properties"]["op"]["const"] == "add_node")
+        node.pop("input_ports", None)
+        node["equivalent_to"] = {"type": "string"}
+        node["inputs"] = {
+            "type": "array",
+            "description": "Use declared method roles. Give an artifact or upstream node ref. "
+                           "Specify output by name when the node offers multiple files.",
+            "items": {"type": "object", "additionalProperties": False, "required": ["role", "ref"],
+                      "properties": {k: {"type": "string"} for k in ("role", "ref", "output")}},
+        }
+        if brief.get("scope") == "run":
+            projected["description"] = contracts.compact_decision_description(named_inputs=True) + v62_native.GOVERNING_HELP
+        projected["description"] += (
+            " Set add_node.equivalent_to to an existing node ID to require the same observation definition, "
+            "source and conditions. Omit for exploratory changes."
+        )
     if brief.get("scope") == "run":
         props = fields["decision"].get("properties")
         if isinstance(props, dict) and "request_diagnostic_help" not in props:
@@ -276,6 +368,8 @@ def _research_decision_tool(spec, brief):
                     "sub-seat (zero job-dispatch authority) to inspect originals and receipts."
                 ),
             }
+    if brief.get("scope") == "run" and harness_policy.named_method_inputs(brief):
+        _compact_lead_draft(projected)
     return projected
 
 
@@ -338,6 +432,132 @@ def has_recipe_source(brief, modern):
         brief.get("recipe_source_available") or brief.get("module_reports") or brief.get("module_report_index")))
 
 
+def decision_instructions(packet, *, granted_tools, tools, use_v2, pool_id, seat_category):
+    """Build the prompt from the frozen grant and the tools available on this call."""
+    from . import pi_method_scope, pools, v6_goal
+    working = packet.get("pi_method_scope", {}).get("policy") == pi_method_scope.POLICY_WORKING_PLAN
+    if v62_native.module_scope(packet):
+        instructions = v62_native.module_instructions(
+            packet, native_v2_available=use_v2, pool_id=pool_id, seat_category=seat_category
+        )
+    elif packet.get("scope", "").startswith("branch:"):
+        instructions = BRANCH_INSTRUCTIONS
+    elif harness_policy.enabled(packet):
+        complete = (working and harness_policy.named_method_inputs(packet)
+                    and bool(packet.get("effort_guidance"))
+                    and packet["effort_guidance"] == v6_goal.effort_guidance_for(packet.get("research_effort")))
+        instructions = _lead_instructions(CLOSE in granted_tools, full_guidance_delivered=complete)
+        if use_v2:
+            instructions += (
+                " For short checks of original records, method cards, formats or adapters, give a same-pool "
+                "Codex native subagent the authorized refs and ask once for plain-text 'answer + citation' with "
+                "zero formal GX module and zero six-field report (invoke gx_flag_counterevidence ONLY if inspecting "
+                "originals/calibration tables reveals substantive counterevidence such as sample/label swap or "
+                "coordinate error). Reserve gx_open_module for stage Leads (L1), independent compute/parallel routes, "
+                "cross-pool specialists, or isolated blind review."
+            )
+        elif pool_id == pools.KIMI_POOL and v62_native.OPEN in granted_tools:
+            instructions += (
+                " Read authorized originals directly or continue an appropriate authorized stage Lead. "
+                "For quick short lookups needing GX method cards or artifact reads without opening a stage Lead "
+                "or shell L1, call gx_open_module directly with consultation_kind='consultation' (zero GPU quota, "
+                "inline answer + citation, zero six-field report, zero closeout block)."
+            )
+        if packet.get("pi_quantity_scope", {}).get("status") == "pending":
+            instructions += (
+                " For explicit PI minima, declare each exact quote and count in pi_quantities in the first "
+                "gx_query_catalog overview. Omission declares none. Bind measurements when justified.")
+        if (packet.get("prior_pi_objectives") or packet.get("prior_pi_objectives_count")
+                or packet.get("withdrawn_goal_passages") or packet.get("withdrawn_goal_passages_count")):
+            instructions += (
+                " Carry prior PI quantitative requirements through format and clarification edits. "
+                "The full brief omits withdrawn passages from prior objectives and lists withdrawals from the current one. "
+                "Use the current PI instructions to resolve revisions and report measurements or limitations.")
+    else:
+        instructions = COMPACT_INSTRUCTIONS if packet.get("evidence_policy") == v621_policy.VERSION else INSTRUCTIONS
+        if any(tool["name"] == v62_native.OPEN for tool in tools):
+            instructions += v62_native.LEAD_INSTRUCTIONS
+            if packet.get("catalog_discovery"):
+                instructions += (
+                    " Read researcher_message for the author's exact words, limitations and next step, or "
+                    "open report_ref for the full researcher_statement. GX partials carry execution facts. "
+                    "Use independent source review when a consequential conflict or claim could change the route: "
+                    "give another Codex the original and released extraction (if available) for an independent "
+                    "gx_review_evidence verdict. Inspect the reasons and record which condition or action "
+                    "changed and why. Compare controls and coverage; "
+                    "count duplicate interfaces to one original once. Choose the depth by decision impact.")
+        if packet.get("research_evidence_version"):
+            instructions += EVIDENCE_INSTRUCTIONS
+    module = packet.get("module") or {}
+    personal_review = (seat_category == "evidence_audit" or packet.get("module_id") == "evidence_audit"
+                       or module.get("communication") == "isolated" or module.get("module_role") == "consultation_worker"
+                       or int(module.get("depth", 1)) >= 2
+                       or (packet.get("fault_triage_context") or {}).get("readonly_diagnostic"))
+    if personal_review:
+        instructions += (
+            " 若判断依赖尚未核过的汇总，请在本席授权范围内亲自核对最可能改变决定的原件，复用已有的同版本核查。"
+            "将纠正、受影响的判断与原件出处交回负责人。"
+        )
+    else:
+        instructions += (
+            " 批量使用陌生材料、证据发生分歧，或准备根据成功作业确定首选及重要定量结论时，"
+            "若判断依赖尚未核过的汇总，可亲自或委派助手从最可能改变决定的一项原始记录独立核对。"
+            "复用已有的同版本核查，让无关工作继续，由负责人决定重算、改判或保留分歧。"
+            " 可续用已有 Eval 核查。将实质反证、出处及受影响的判断送达最终决策人，由其决定补测或带分歧结题。"
+            " 如需更正，可发布附原件出处的修订产物，沿现有授权只复算受影响的下游，保留原作业及其版本。"
+        )
+    if v62_native.PROPOSE_SKILL in granted_tools:
+        instructions += (
+            " When a reusable procedure is missing, a specialist can distill it from an original passage. "
+            "After searching the catalog, read that passage with gx_read_source and use "
+            "gx_propose_knowledge_skill to capture the procedure, inputs, expected outputs and limits. "
+            "GX retains the proposal in this Run. Use existing knowledge when it fits."
+        )
+    if "catalog_discovery" in packet:
+        from . import catalog_survey
+        if working:
+            instructions += (
+                " Search gx_query_catalog only as needed for methods, Skills, databases or recipes. "
+                "Optional working_plan notes are revisable and never restrict authorized methods.")
+            if packet.get("scope") == "run" and harness_policy.named_method_inputs(packet):
+                if packet.get("capability_summary", {}).get("counts", {}).get("authorized") == 0:
+                    instructions += " No preauthorized plug-in methods. You can analyze supplied observations directly."
+                instructions += (
+                    " Reuse prior results. Combine methods or write a check. Revise affected steps as evidence changes. "
+                    "Read new tables with gx_read_artifact. For a staged claim cite its claim_ref in decision.evidence_refs. "
+                    "To wait for data use ops=[] and reconsider_when=[{event:'evidence_added',subject_ref:'run'}]. "
+                    "Update a claim via previous_claim_ref or propose a competing explanation.")
+        else:
+            guidance = catalog_survey.OPENING_INSTRUCTION if harness_policy.enabled(packet) else catalog_survey.INSTRUCTION
+            instructions += " " + guidance
+            if packet.get("pi_method_scope", {}).get("status") == "pending":
+                instructions += (
+                    " In that same opening gx_query_catalog(kind=all), supply pi_method_scope interpreting the "
+                    "immutable PI Goal (read full_brief_ref if clipped). Use [] for no method clauses. "
+                    "Separate explicit whole-study boundaries, stage order and preferences; a quoted author's "
+                    "position is not a PI instruction. For genuine ambiguity hold only the affected methods. "
+                    "On PI updates inspect inherited clauses before proposing an explicit release."
+                )
+    if packet.get("evidence_policy") in v621_policy.GOVERNED:
+        instructions += (
+            " For a numbered finding from a measurement with declared metrics, cite its output and "
+            "insert {{metric:METRIC_ID}} in the interpretation. GX renders the value from that "
+            "named output. Cite {{metric:ARTIFACT_REF:METRIC_ID}} when references are ambiguous. "
+            "Without a declared reader describe the gap qualitatively. Use {{criterion}} in claim "
+            "criteria to show a registered prospective threshold.")
+    return instructions
+
+
+def group_decision_tools(tools, decision_names):
+    """Send terminal scientific callbacks through the native GX namespace."""
+    direct = [tool for tool in tools if tool["name"] in decision_names]
+    if not direct:
+        return tools
+    return [tool for tool in tools if tool["name"] not in decision_names] + [
+        {"type": "namespace", "name": "gx", "description": "Submit a terminal scientific decision.",
+         "tools": direct}]
+
+
 def tool_specs(read_tools, brief=None, *, conn=None, run_id=None):
     """Select grants when freezing the Root. Resume reuses its persisted tool names."""
     if brief and brief.get("evidence_policy") in v621_policy.LIVE_SCIENCE:
@@ -345,7 +565,12 @@ def tool_specs(read_tools, brief=None, *, conn=None, run_id=None):
         for tool in read_tools:
             if tool["name"] == "gx_read_artifact":
                 tool["inputSchema"]["properties"]["endpoint_offset"] = {"type":"integer", "minimum":0}
-                tool["description"] += " For verified endpoints pass endpoint_offset=0 and follow next_endpoint_offset. Cite source ref#key."
+                tool["inputSchema"]["properties"]["endpoint_view"] = {"type":"string", "enum":["compact"]}
+                tool["description"] += (
+                    " For verified endpoints pass endpoint_offset=0 and follow next_endpoint_offset. Cite source ref#key."
+                    " Default rows may be rounded and omit details. For exact values add endpoint_view='compact'"
+                    " on each page. Merge metric_common with metric_parts[i] for endpoint_rows[i]."
+                    " A gap is undelivered. Leave it unresolved and explicitly request the next offset if needed.")
     if brief and v62_native.module_scope(brief):
         decision = _legacy_goal_tools()[0]
         if brief.get("evidence_policy") == v621_policy.VERSION:
@@ -377,6 +602,11 @@ def tool_specs(read_tools, brief=None, *, conn=None, run_id=None):
                        if evidence_run else _legacy_goal_tools(version))
     if harness_policy.enabled(brief):
         claim = deepcopy(claim)
+        if brief.get("scope") == "run" and harness_policy.named_method_inputs(brief):
+            claim["description"] = (
+                "Read and cite originals and new analysis. Derived work alone cannot establish formal support. "
+                "Put exploratory values in tables or rationale, rules in criteria. Revise via previous_claim_ref. "
+                "Adopt via decision.evidence_refs with grounds and claim_ref, or close with claim_refs and evidence_refs.")
         claim["inputSchema"]["properties"]["evidence_check"] = v6_claims.evidence_check_spec(
             brief.get("harness_policy") == harness_policy.VERSION)
     catalog.extend((_research_decision_tool(decision, brief), claim))
@@ -416,7 +646,7 @@ def tool_specs(read_tools, brief=None, *, conn=None, run_id=None):
         from . import python_transform, v62_reports
         catalog.append(contracts.native_goal_tool_spec(research_closeout.LINK))
         if (brief or {}).get("scope", "run") == "run":
-            catalog.append(python_transform.tool_spec())
+            catalog.append(python_transform.tool_spec(allow_reuse=harness_policy.named_method_inputs(brief)))
             catalog.append(v62_reports.flag_counterevidence_tool_spec())
     return catalog
 
@@ -940,7 +1170,9 @@ def _call(roots, p, original=None):
                 answer = v62_modules.cancel_module(roots.conn, **identity, payload=args)
             elif tool == v62_native.QUERY:
                 from . import catalog_survey, v62_catalog
-                packet = brief(require_binding(roots.conn, roots.run_id, thread))
+                binding = require_binding(roots.conn, roots.run_id, thread)
+                packet = brief(binding)
+                can_instantiate = v6_recipes.INSTANTIATE in json.loads(binding["tool_names_json"])
                 if packet.get("catalog_discovery") and packet.get("full_brief_ref"):
                     snapshot, = roots.conn.execute("SELECT c.snapshot_json FROM research_contexts c "
                         "JOIN v6_decision_tasks t USING(context_ref) WHERE t.task_id=?", (row["task_id"],)).fetchone()
@@ -977,7 +1209,8 @@ def _call(roots, p, original=None):
                     quantity_scope = pi_quantities.record(roots.conn, task, identity, args.get("pi_quantities", []))
                     args = {k:v for k,v in args.items() if k != "pi_quantities"}
                 def query(arguments):
-                    result = v62_catalog.query(roots.conn, roots.run_id, packet, arguments)
+                    result = v62_catalog.query(roots.conn, roots.run_id, packet, arguments,
+                                               can_instantiate_recipe=can_instantiate)
                     if pre_rsi_hints and isinstance(result, dict) and result.get("kind") == "method":
                         # Always attach the full condition-matched verified hints (dedicated + general)
                         # instead of keeping a generic-only or partial list.
@@ -1072,7 +1305,7 @@ def _call(roots, p, original=None):
         # Post-commit (outside SQLite write tx!): mint distinct per-node RSI exposures for admitted sibling nodes!
         if tool == DECIDE and isinstance(answer, dict) and answer.get("task_status") == "ACCEPTED":
             try:
-                from . import cross_run_rsi, upgrade_flags
+                from . import cross_run_rsi, fault_triage, upgrade_flags
                 rsi_pol = upgrade_flags.rsi_rollout_policy(roots.conn, roots.run_id)
                 if rsi_pol.get("enabled") and rsi_pol.get("site_db_path"):
                     aliases = answer.get("aliases") if isinstance(answer.get("aliases"), dict) else {}
@@ -1090,36 +1323,8 @@ def _call(roots, p, original=None):
                         durable_nid = str(aliases.get(raw_nid, raw_nid))
                         res_cap = rr_by_node.get(durable_nid) or str(spec_op.get("capability") or "")
                         cap_id_only = res_cap.rpartition("@")[0] if "@" in res_cap else res_cap
-                        # Derive handoff_edge deterministically from upstream producer capability if any
-                        edge = None
-                        for dep_id in spec_op.get("depends_on") or ():
-                            dep_durable = str(aliases.get(dep_id, dep_id))
-                            up_row = roots.conn.execute(
-                                "SELECT json_extract(spec_json,'$.capability') FROM v6_nodes WHERE run_id=? AND node_id=?",
-                                (roots.run_id, dep_durable),
-                            ).fetchone()
-                            if up_row and up_row[0]:
-                                up_cid = str(up_row[0]).rpartition("@")[0] if "@" in str(up_row[0]) else str(up_row[0])
-                                edge = f"{up_cid}->{cap_id_only}"
-                                break
-                        if edge is None:
-                            raw_inputs = spec_op.get("inputs")
-                            inp_refs: list[str] = []
-                            if isinstance(raw_inputs, list):
-                                inp_refs = [str(x) for x in raw_inputs if isinstance(x, str)]
-                            elif isinstance(raw_inputs, dict):
-                                inp_refs = [str(v) for v in raw_inputs.values() if isinstance(v, str)]
-                            for iref in inp_refs:
-                                if not iref.startswith("gxa_"):
-                                    continue
-                                up_j = roots.conn.execute(
-                                    "SELECT j.capability_id FROM artifacts a JOIN jobs j ON j.job_id=a.job_id "
-                                    "WHERE a.run_id=? AND a.artifact_ref=?",
-                                    (roots.run_id, iref),
-                                ).fetchone()
-                                if up_j and up_j[0]:
-                                    edge = f"{up_j[0]}->{cap_id_only}"
-                                    break
+                        producer, _ = fault_triage.data_handoff(roots.conn, roots.run_id, spec_op)
+                        edge = f"{producer.rsplit('@', 1)[0]}->{cap_id_only}" if producer else None
                         admitted_nodes.append({
                             "node_ref": durable_nid,
                             "resolved_capability": res_cap,

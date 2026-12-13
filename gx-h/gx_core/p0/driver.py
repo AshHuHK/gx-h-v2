@@ -13,14 +13,16 @@ from .. import metrics
 from ..context import Ctx, Principal
 from ..domain import clock, ids, machines
 from ..errors import ArtifactNotFound, BudgetExceeded, HoldActive, IdempotencyConflict, IllegalTransition, LeaseExpired, OutcomeUnknown, PermissionDenied, SchemaInvalid, ScopeDenied, StaleRevision
-from ..hostobs.app_server_client import AppServerDisconnected, AppServerResponseError, AppServerTimeout
+from ..hostobs.app_server_client import (
+    AppServerDisconnected, AppServerProtocolError, AppServerResponseError, AppServerTimeout, is_pool_loss,
+)
 from ..jobs.service import JobService
 from ..orchestration import branches, native_worker, reactor, service
 from ..orchestration.engine import StoreCheckpointer
 from ..persistence import store
 from ..research import records
 from . import idle, intent, intent_budget, research_window, waits
-from .roots import Roots, thread_for_lease
+from .roots import Roots, native_retry_at, thread_for_lease
 
 
 NATIVE_WAIT = "p0.native.wait"
@@ -139,7 +141,7 @@ class Driver:
         self.offline = os.environ.get(OFFLINE) == "1"
         self._waits = {(w["owner"], w["reference"]): w for w in native_waits(conn, rid)}
         self._backoff = max((w["next_retry_at"] for w in self._waits.values() if w.get("disconnected")
-                             and w["next_retry_at"]), default="")
+                             and not w.get("pool_id") and w["next_retry_at"]), default="")
         self._checked_costs = set()
         self._sent = {}
         self.idle_seconds = idle.MIN_SECONDS
@@ -269,7 +271,8 @@ class Driver:
             prior = store.loads(saved, "payload_json") if saved else None
             attempts = prior["attempts"] if prior else 0
             if attempted:
-                retry_at = clock.iso_after(min(30, 0.5 * 2 ** min(attempts, 6)))
+                if retry_at is None:
+                    retry_at = native_retry_at(attempts)
                 attempts += 1
             # Another Driver may have acknowledged this input since our inbox or dispatch list was read.
             if not self._scope_pending(key):
@@ -314,6 +317,43 @@ class Driver:
             if not self._scope_pending(key):
                 self._end_native_wait(key)
 
+    @staticmethod
+    def _transport_info(exc):
+        info = {}
+        if isinstance(exc, AppServerTimeout):
+            info.update(timeout_stage=exc.timeout_stage, rpc_method=exc.rpc_method)
+        if isinstance(exc, AppServerProtocolError) and exc.io_stage:
+            info["io_stage"] = exc.io_stage
+        if pool := getattr(exc, "gx_pool_id", None):
+            info["pool_id"] = pool
+        return info
+
+    def _drain_pool_losses(self, native):
+        # Settle only after the waiting RPC returns, outside its deadline and callbacks.
+        for pool_id, exc in tuple(native._pool_losses.items()):
+            native._forget_pool_state(pool_id)
+            store.append_event(self.conn, kind="p0.transport.pool_disconnected", actor="Driver",
+                               run_id=self.rid, subject_kind="pool", subject_id=pool_id,
+                               reason=type(exc).__name__, payload=self._transport_info(exc))
+            self._checked_costs = {key for key in self._checked_costs if native.pool_for_thread(key[0]) != pool_id}
+            # A failed reconnect may be observed by a different caller. Previously
+            # deferred attempts have already left _sent but share this deadline.
+            affected = {key: None for key, wait in self._waits.items()
+                        if wait.get("disconnected") and wait.get("pool_id") == pool_id}
+            active = self.conn.execute(
+                "SELECT t.task_id,t.attempt,r.thread_id FROM tasks t JOIN p0_roots r ON r.lease_id=t.lease_id "
+                "WHERE t.run_id=? AND t.status IN ('CLAIMED','RUNNING')", (self.rid,)).fetchall()
+            for task, attempt, thread in active:
+                if (task, attempt) not in self._sent or native.pool_for_thread(thread) != pool_id:
+                    continue
+                affected["task", task] = (task, attempt)
+            for key, dispatch in affected.items():
+                self._defer_native(key, type(exc).__name__, native._pool_retry_at[pool_id],
+                                   disconnected=True, timeout_info=self._transport_info(exc))
+                if dispatch:
+                    del self._sent[dispatch]
+            del native._pool_losses[pool_id]
+
     def _native_call(self, owner, reference, operation):
         """Defer only this native operation. Its owning task, turn, delivery or hold stays durable."""
         key = (owner, str(reference))
@@ -348,26 +388,51 @@ class Driver:
                     if root:
                         require_capacity(self.conn, dict(root))
                         waits.finish(self.conn, root_key, "provider_backoff", "transport:" + root_key)
-            result = operation(native)
+            if getattr(native, "_pool_losses", False) is None:
+                native._pool_losses = {}
+            try:
+                result = operation(native)
+            finally:
+                if getattr(native, "_pool_losses", None) and not self.conn.in_transaction:
+                    self._drain_pool_losses(native)
         except HoldActive as exc:
             if exc.details.get("account_bucket"):
                 from . import activity
                 activity.refresh_blocked_account(native, exc)
             raise  # The normal admission path retries the original task with the refreshed facts.
-        except (AppServerDisconnected, AppServerTimeout, OutcomeUnknown, AppServerResponseError) as exc:
+        except (AppServerDisconnected, AppServerTimeout, OutcomeUnknown, AppServerResponseError,
+                AppServerProtocolError) as exc:
             if self.conn.in_transaction or isinstance(exc, OutcomeUnknown) and "rollback_error" in exc.details:
                 raise
+            if isinstance(exc, AppServerProtocolError):
+                # Only Roots can attribute a fatal frame to an isolated pool.
+                pid = getattr(exc, "gx_pool_id", None)
+                if not (pid and self._native is not None and len(native.clients) > 1
+                        and pid in native._pool_retry_at and is_pool_loss(native.clients[pid], exc)):
+                    raise
             disconnected = isinstance(exc, (AppServerDisconnected, AppServerTimeout))
             reason = type(exc).__name__
             if isinstance(exc, AppServerResponseError):
                 reason += " " + str(exc.code)
             if isinstance(exc.__cause__, OSError):
                 reason += " during startup (" + type(exc.__cause__).__name__ + ")"
-            timeout_info = None
-            if isinstance(exc, AppServerTimeout):
-                timeout_info = {"timeout_stage": exc.timeout_stage, "rpc_method": exc.rpc_method}
-            retry_at = self._defer_native(key, reason, None, disconnected=disconnected, attempted=True,
-                                          timeout_info=timeout_info)
+            timeout_info = self._transport_info(exc)
+            if self._native is None:  # Initial setup has no surviving pool yet.
+                timeout_info.pop("pool_id", None)
+            pool_id = timeout_info.get("pool_id")
+            held_until = getattr(exc, "retry_at", None)
+            if pool_id and (disconnected or pool_id in native._pool_retry_at):
+                # A read timeout handled within Roots can still accept a late reply.
+                # A failed reopen (including an RPC error at startup) belongs
+                # to the isolated pool, never to the shared connection.
+                native._isolate_pool(native.clients[pool_id], exc)
+                self._drain_pool_losses(native)
+                if owner != "connection":
+                    self._defer_native(key, reason, native._pool_retry_at[pool_id], disconnected=True,
+                                       attempted=not held_until, timeout_info=timeout_info)
+                return _DEFERRED
+            retry_at = self._defer_native(key, reason, held_until, disconnected=disconnected,
+                                          attempted=not held_until, timeout_info=timeout_info)
             if disconnected:
                 self._backoff = retry_at
                 # Preserve any already-dispatched, still-owned attempts on this connection across a long outage.

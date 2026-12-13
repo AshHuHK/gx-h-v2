@@ -735,15 +735,16 @@ class ArtifactService:
                 bytes=int(existing["bytes"]), media_type=existing["media_type"],
                 path=str(prepared.target), created_at=existing["created_at"], reused=True,
             )
-        os.replace(prepared.staged_path, prepared.target)
-        sync_directory_chain(prepared.target.parent, prepared.target.parent)
         published = PublishedArtifact(
             artifact_ref=ids.new_id("artifact"), namespace=prepared.namespace,
             rel_path=prepared.rel_path, kind=prepared.kind, sha256=prepared.sha256,
             bytes=prepared.bytes, media_type=prepared.media_type,
             path=str(prepared.target), created_at=clock.now_iso(),
         )
+        os.replace(prepared.staged_path, prepared.target)
         try:
+            # A directory sync can fail after the move, before rollback cleanup is registered.
+            sync_directory_chain(prepared.target.parent, prepared.target.parent)
             self.register_materialized(
                 published, run_id=prepared.run_id, path_id=prepared.path_id,
                 task_id=prepared.task_id, job_id=prepared.job_id,
@@ -751,11 +752,11 @@ class ArtifactService:
                 origin=prepared.origin, actor=prepared.actor, put_by=prepared.put_by,
                 evidence_origin=prepared.evidence_origin,
             )
+            if cleanup_on_rollback:
+                self.discard_on_rollback(published)
         except Exception:
             prepared.target.unlink(missing_ok=True)
             raise
-        if cleanup_on_rollback:
-            self.discard_on_rollback(published)
         return published
 
     @staticmethod

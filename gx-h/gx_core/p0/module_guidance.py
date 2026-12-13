@@ -671,6 +671,7 @@ def reply_module(
         updated_req,
         verified_nodes=prepared["nodes"] if prepared_ok else None,
         proofs=prepared["proofs"] if prepared_ok else None,
+        observation_review=prepared.get("observation_review") if prepared_ok else None,
     )
     conn.execute(
         "UPDATE p0_module_guidance SET continuation_task_id=? WHERE guidance_id=?",

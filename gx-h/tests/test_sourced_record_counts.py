@@ -9,7 +9,7 @@ from acceptance.v62a.interleavings_fixture import PRODUCT, draft
 from gx_core.artifacts import ArtifactService
 from gx_core.errors import SchemaInvalid, ScopeDenied
 from gx_core.p0 import research_report, v6_native
-from tests.test_wave2_brain_autonomy import _open_adhoc_module, _open_wave25_study
+from tests.test_wave2_brain_autonomy import _open_wave25_study
 
 
 class SourcedRecordCounts(unittest.TestCase):
@@ -45,7 +45,12 @@ class SourcedRecordCounts(unittest.TestCase):
                 self.assertEqual(staged["source_record_counts"], {raw_json: 119})
                 self.assertEqual(staged["verified_metrics"], [])
 
-                module = _open_adhoc_module(study, f"inventory-{index}", inputs=[raw_json, raw_csv])
+                # The previous report seals its round. Let GX assign the next open round.
+                module = study.call(study.lead, "gx_open_module", {
+                    "input_refs": [raw_json, raw_csv], "question": f"Check source inventory {index}",
+                    "expected_output": "Report the counts with source references.", "capabilities": [],
+                    "sub_budget": {"api_calls": 10, "worker_tasks": 10},
+                }, f"inventory-{index}")
                 worker = study.next_actor(module["scope"])
                 study.call(worker, "gx_read_artifact", {"ref": raw_json}, "read-json")
                 with self.assertRaises(ScopeDenied):

@@ -37,7 +37,7 @@ from .. import config
 from ..artifacts import ArtifactService
 from ..domain import ids
 from ..errors import GxError
-from ..jobs.verification import RECEIPT_SCHEMA, NotApplicable, OutputVerifier
+from ..jobs.verification import RECEIPT_SCHEMA, LegacyAssessment, NotApplicable, OutputVerifier
 from . import consumption_gate, handoff_adapters
 
 
@@ -105,15 +105,8 @@ def _verify_for_settlement(*, raw_outputs, documents_out, manifest_doc, **job):
     receipt = verify_staged_job_outputs(**job)
     if receipt.get("applicable") is False:
         return NotApplicable(receipt["reason"])
-    # Older in-process evaluators can supply just their member assessments.
-    # Bind these here, never fill in missing fields on a versioned receipt.
-    if receipt.get("consumption_eligibility") and not any(
-        field in receipt for field in ("schema", "operator_version", "job_id", "run_id", "capability", "published_outputs")
-    ):
-        return dict(receipt, schema=RECEIPT_SCHEMA, operator_version=sm.OPERATOR_VERSION,
-                    job_id=job["job_id"], run_id=job["run_id"], capability=job["capability"],
-                    published_outputs=[{"output_name": name, "sha256": sha}
-                                       for name, (_, sha) in sorted(job["staged_files"].items())])
+    if "schema" not in receipt and receipt.get("consumption_eligibility"):
+        return LegacyAssessment(receipt)
     return receipt
 
 
@@ -1222,7 +1215,8 @@ def verify_staged_job_outputs(
         },
         "target_id": target_intent["target_id"],
         "cohort_output_name": cohort_name,
-        **({"science_contract": admission["science_contract"]} if (admission or {}).get("science_contract") else {}),
+        **({"science_contract": admission["science_contract"]}
+           if isinstance((admission or {}).get("science_contract"), dict) else {}),
         "target_spec_sha256": target_spec_sha_bound,
         "evaluation_criteria_sha256": criteria_sha_bound_default or None,
         "locked_receptor_chains": sorted(target_intent["locked_receptors"].keys()),

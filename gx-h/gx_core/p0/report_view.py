@@ -8,6 +8,13 @@ from typing import Literal
 from pydantic import BaseModel, ConfigDict, Field, JsonValue
 
 
+def external_qualifiers(prediction):
+    """Use the frozen dimensions in both displays. A label alone is not an identity."""
+    from .v623_chronology import _dimensions
+    endpoint = prediction.get("external_endpoint")
+    return (_dimensions(endpoint) or {}) if isinstance(endpoint, dict) else {}
+
+
 class ViewRecord(BaseModel):
     model_config = ConfigDict(frozen=True, extra="forbid")
 

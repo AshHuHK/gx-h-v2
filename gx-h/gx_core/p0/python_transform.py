@@ -125,20 +125,17 @@ exec(compile(_user_code, "<gx_python_transform>", "exec"), _ns, _ns)
 '''
 
 
-def tool_spec() -> dict[str, Any]:
-    return {
+def tool_spec(*, allow_reuse=False) -> dict[str, Any]:
+    spec = {
         "type": "function",
         "name": TOOL_NAME,
         "description": (
-            "Transform one or more currently visible artifacts into a new structured data/text/sequence/"
-            "table artifact using a short offline Python script (isolated temp dir, read-only input copies, "
-            "no network, 60s timeout, 16 MiB output cap). Exposes standalone pure-math library `gx_struct_math` "
-            "(read-only, without exposing `gx_core`). Returns the persisted artifact_ref, sha256, and "
-            "parent provenance immediately usable in the same turn. Ordinary outputs are marked derived_transform "
-            "and cannot satisfy model-prediction evidence ports. Formal metric submissions declaring a registered "
-            "`gx_struct_math` operator are independently recomputed and verified on commit. Globals provided to "
-            "code: INPUTS (list of {artifact_ref, path, filename, media_type, kind, sha256}), INPUT_MAP "
-            "({artifact_ref: path}), INPUT_BY_NAME ({filename: path}), INPUT_DIR, OUTPUT_DIR, OUTPUT_PATH."
+            "Run offline Python on visible read-only copies (60s, 16 MiB). Write OUTPUT_PATH. "
+            "Use INPUTS[i]['path'] in supplied order for portable code. Each input has artifact_ref, "
+            "path, filename, media_type, kind, sha256. Also INPUT_MAP (ref to path), INPUT_BY_NAME "
+            "(filename to path), INPUT_DIR, OUTPUT_DIR and gx_struct_math. Returns an immediately usable "
+            "derived_transform artifact_ref, sha256 and provenance, not prediction evidence. "
+            "Registered formal metrics are independently recomputed."
         ),
         "inputSchema": {
             "type": "object",
@@ -150,20 +147,20 @@ def tool_spec() -> dict[str, Any]:
                     "uniqueItems": True,
                     "maxItems": MAX_INPUT_COUNT,
                     "items": {"type": "string", "minLength": 1},
-                    "description": "Visible source artifact_refs. For specifications derived from the PI objective or an adopted clause, include the corresponding artifact_ref from specifications here.",
+                    "description": "Ordered visible refs. Include the specification ref for a PI objective or adopted clause.",
                 },
                 "code": {
                     "type": "string",
                     "minLength": 1,
                     "maxLength": MAX_CODE_CHARS,
-                    "description": "Short Python 3 script that reads INPUTS/INPUT_MAP and writes the result to OUTPUT_PATH.",
+                    "description": "Python 3 source.",
                 },
                 "output_filename": {
                     "type": "string",
                     "minLength": 1,
                     "maxLength": 128,
                     "description": (
-                        "Basename for the output file (no path separators). Allowed extensions: "
+                        "Output basename ending in "
                         + ", ".join(sorted(ALLOWED_EXTENSIONS))
                     ),
                 },
@@ -171,19 +168,19 @@ def tool_spec() -> dict[str, Any]:
                     "type": "string",
                     "minLength": 1,
                     "maxLength": 512,
-                    "description": "Optional concise summary of the transformation.",
+                    "description": "Analysis summary.",
                 },
                 "media_type": {
                     "type": "string",
                     "minLength": 1,
                     "maxLength": 128,
-                    "description": "Optional explicit media type; defaults from output_filename extension.",
+                    "description": "Defaults from filename.",
                 },
                 "operation_key": {
                     "type": "string",
                     "minLength": 1,
                     "maxLength": 128,
-                    "description": "Optional idempotency key for reusing this exact transform within the scope.",
+                    "description": "Retry key for identical requests.",
                 },
                 "formal_metric_submission": {
                     "type": "object",
@@ -195,6 +192,75 @@ def tool_spec() -> dict[str, Any]:
             },
         },
     }
+    if allow_reuse:
+        spec["description"] += (
+            " Run Lead uses code XOR reuse_code_from. GX keeps the script. No separate file needed.")
+        spec["inputSchema"]["required"].remove("code")
+        spec["inputSchema"]["properties"]["reuse_code_from"] = {
+            "type": "string", "minLength": 1,
+            "description": "Prior accepted Lead output ref in analysis_methods. Bind new inputs in the same order.",
+        }
+    return spec
+
+
+def _authored(conn, run_id, goal_version, ref=None):
+    """Resolve only direct Lead code from a committed call in an accepted research task.
+
+    A table is the identifier, never the program. A new Lead may have a different thread.
+    """
+    return conn.execute("""
+        SELECT t.artifact_ref, t.output_filename, t.parent_refs_json, t.script_sha256,
+               CASE WHEN :ref IS NOT NULL THEN json_extract(n.request_json,'$.arguments.code') END AS script
+        FROM p0_derived_transforms t
+        JOIN v6_decision_tasks d ON d.run_id=t.run_id AND d.task_id=t.task_id AND d.scope=t.scope
+        JOIN tasks w ON w.task_id=d.task_id AND w.status='ACCEPTED'
+        JOIN p0_v6_native_calls n USING(thread_id,turn_id,call_id)
+        JOIN p0_root_calls c USING(thread_id,turn_id,call_id)
+        JOIN artifacts a ON a.run_id=t.run_id AND a.task_id=t.task_id AND a.artifact_ref=t.artifact_ref
+        WHERE t.run_id=:run AND d.goal_version=:version AND t.scope='run'
+          AND (:ref IS NULL OR t.artifact_ref=:ref)
+          AND a.published=1 AND a.kind=:kind AND a.sha256=t.artifact_sha256
+          AND json_extract(a.provenance_json,'$.pi_private_branch') IS NULL
+          AND json_extract(a.provenance_json,'$.actor_kind')='root'
+          AND json_extract(a.provenance_json,'$.script_sha256')=t.script_sha256
+          AND json_extract(n.request_json,'$.tool')=:tool
+          AND json_type(n.request_json,'$.arguments.code')='text'
+          AND json_extract(c.result_json,'$.actor_kind')='root'
+          AND json_extract(c.result_json,'$.artifact_ref')=t.artifact_ref
+          AND json_extract(c.result_json,'$.script_sha256')=t.script_sha256
+        ORDER BY t.rowid DESC LIMIT 4""",
+        dict(run=run_id, version=goal_version, ref=ref, kind=ARTIFACT_KIND, tool=TOOL_NAME))
+
+
+def analysis_methods(conn, run_id, goal_version, visible):
+    """Bounded hints. Do not copy code or extend the recipient's grant."""
+    allowed = set(visible)
+    methods = []
+    for row in _authored(conn, run_id, goal_version):
+        parents = json.loads(row["parent_refs_json"])
+        if parents and row["artifact_ref"] in allowed and allowed.issuperset(parents):
+            methods.append(dict(reuse_code_from=row["artifact_ref"], output_filename=row["output_filename"],
+                                inputs=parents))
+    return methods
+
+
+def _reuse_script(conn, task, thread_id, ref, inputs, actor_kind):
+    from . import derived_handoff, harness_policy, v621_policy
+    run_id = task["run_id"]
+    visible = set(json.loads(task["visible_refs_json"]))
+    row = None
+    if (actor_kind == "root" and task["scope"] == "run" and ref in visible
+            and harness_policy.current(conn, run_id) and v621_policy.science_execution(conn, run_id)):
+        row = _authored(conn, run_id, task["goal_version"], ref).fetchone()
+    parents = json.loads(row["parent_refs_json"]) if row else []
+    if (not parents or not visible.issuperset(parents)
+            or hashlib.sha256(row["script"].encode()).hexdigest() != row["script_sha256"]):
+        raise ScopeDenied("Use an original analysis_methods ref from this study or provide code.",
+                          details={"field": "reuse_code_from"})
+    derived_handoff.require_origins(conn, run_id, [ref], recipient=thread_id)
+    if len(inputs) != len(parents):
+        raise SchemaInvalid("Rebind the original number of inputs in order.", details={"field": "inputs"})
+    return row["script"]
 
 
 def scope_refs(conn, run_id: str, scope: str, *, through_event: int | None = None) -> list[str]:
@@ -530,15 +596,16 @@ def prepare(
     """Validate authorization and execute the isolated Python transform outside the SQLite writer."""
     if conn.in_transaction:
         raise RuntimeError("Run gx_python_transform outside the SQLite writer")
-    failures = schema.validate(args, tool_spec()["inputSchema"])
+    failures = schema.validate(args, tool_spec(allow_reuse=True)["inputSchema"])
     if failures:
         raise SchemaInvalid("Invalid arguments to gx_python_transform: " + ", ".join(failures))
     output_filename, inferred_media = _validate_output_filename(args["output_filename"])
     media_type = args.get("media_type") or inferred_media
-    code = args["code"]
+    if ("code" in args) == ("reuse_code_from" in args) or not (args.get("code") or args.get("reuse_code_from")):
+        raise SchemaInvalid("Supply exactly one of code or reuse_code_from.", details={"field": "code"})
+    method_ref = args.get("reuse_code_from")
     input_refs = list(args["inputs"])
     op_key = args.get("operation_key")
-    script_sha = hashlib.sha256(code.encode("utf-8")).hexdigest()
 
     from . import v6_decisions
     _, task, _, _, module = v6_decisions._authority(
@@ -550,15 +617,31 @@ def prepare(
         if TOOL_NAME not in grant.get("tools", ()):
             raise ScopeDenied("This module's grant does not include gx_python_transform")
 
+    visible = _allowed_input_refs(conn, task, lease_id, thread_id, turn_id, module)
+    denied = [ref for ref in input_refs if ref not in visible]
+    if denied:
+        raise ScopeDenied(
+            f"gx_python_transform input artifact(s) outside authorized visibility: {', '.join(denied)}",
+            details={"field": "inputs", "denied_refs": denied},
+        )
+
+    code = (_reuse_script(conn, task, thread_id, method_ref, input_refs, actor_kind)
+            if method_ref else args["code"])
+    script_sha = hashlib.sha256(code.encode("utf-8")).hexdigest()
+    source = {"reuse_code_from": method_ref} if method_ref else {}
+
     # Idempotent reuse by operation_key within (run_id, scope)
     if op_key:
         existing = conn.execute(
-            "SELECT * FROM p0_derived_transforms WHERE run_id=? AND scope=? AND operation_key=? LIMIT 1",
+            """SELECT t.*, json_extract(a.provenance_json,'$.reuse_code_from') AS method_ref
+               FROM p0_derived_transforms t JOIN artifacts a ON a.artifact_ref=t.artifact_ref
+               WHERE t.run_id=? AND t.scope=? AND t.operation_key=? LIMIT 1""",
             (run_id, scope, op_key),
         ).fetchone()
         if existing is not None:
             if (
                 json.loads(existing["parent_refs_json"]) != input_refs
+                or existing["method_ref"] != method_ref
                 or existing["script_sha256"] != script_sha
                 or existing["output_filename"] != output_filename
             ):
@@ -580,17 +663,10 @@ def prepare(
                     "parent_artifact_refs": json.loads(existing["parent_refs_json"]),
                     "parent_sha256s": json.loads(existing["parent_sha256s_json"]),
                     "script_sha256": existing["script_sha256"],
+                    **source,
                     "reused": True,
                 },
             }
-
-    visible = _allowed_input_refs(conn, task, lease_id, thread_id, turn_id, module)
-    denied = [ref for ref in input_refs if ref not in visible]
-    if denied:
-        raise ScopeDenied(
-            f"gx_python_transform input artifact(s) outside authorized visibility: {', '.join(denied)}",
-            details={"field": "inputs", "denied_refs": denied},
-        )
 
     assets = ArtifactService(conn)
     staged_meta = []
@@ -778,6 +854,7 @@ def prepare(
         "parent_artifact_refs": input_refs,
         "parent_sha256s": parent_sha256s,
         "script_sha256": script_sha,
+        **source,
         "data": out_bytes,
         "sha256": hashlib.sha256(out_bytes).hexdigest(),
         "stdout_excerpt": stdout[:1000],
@@ -798,6 +875,11 @@ def commit(conn, prepared: dict[str, Any]) -> dict[str, Any]:
     transform_id = "xform_" + ids.sha256_of_obj([
         run_id, scope, eff_thread, eff_turn, eff_call,
     ])[:24]
+    source = {}
+    if ref := prepared.get("reuse_code_from"):
+        from . import derived_handoff
+        derived_handoff.require_origins(conn, run_id, [ref], recipient=eff_thread)
+        source["reuse_code_from"] = ref
     provenance = {
         "artifact_class": ARTIFACT_CLASS,
         "tool": TOOL_NAME,
@@ -813,6 +895,7 @@ def commit(conn, prepared: dict[str, Any]) -> dict[str, Any]:
         "parent_artifact_refs": prepared["parent_artifact_refs"],
         "parent_sha256s": prepared["parent_sha256s"],
         "script_sha256": prepared["script_sha256"],
+        **source,
         "output_filename": prepared["output_filename"],
         **({"description": prepared["description"]} if prepared["description"] else {}),
         **({"formal_metric_verification": prepared["formal_metric_verification"]}
@@ -879,6 +962,7 @@ def commit(conn, prepared: dict[str, Any]) -> dict[str, Any]:
         "parent_artifact_refs": prepared["parent_artifact_refs"],
         "parent_sha256s": prepared["parent_sha256s"],
         "script_sha256": prepared["script_sha256"],
+        **source,
         **({"formal_metric_verification": prepared["formal_metric_verification"]}
            if prepared.get("formal_metric_verification") else {}),
     }
@@ -908,6 +992,7 @@ def commit(conn, prepared: dict[str, Any]) -> dict[str, Any]:
         "parent_artifact_refs": prepared["parent_artifact_refs"],
         "parent_sha256s": prepared["parent_sha256s"],
         "script_sha256": prepared["script_sha256"],
+        **source,
         **({"formal_metric_verification": prepared["formal_metric_verification"]}
            if prepared.get("formal_metric_verification") else {}),
         **({"stdout_excerpt": prepared["stdout_excerpt"]} if prepared["stdout_excerpt"] else {}),

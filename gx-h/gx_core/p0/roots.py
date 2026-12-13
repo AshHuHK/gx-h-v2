@@ -16,7 +16,10 @@ from ..artifacts.service import ArtifactService
 from ..domain import clock, ids, machines
 from ..errors import GxError, HoldActive, IllegalTransition, OutcomeUnknown, ScopeDenied, SchemaInvalid
 from ..hostobs import host_policy
-from ..hostobs.app_server_client import AppServerClient, AppServerResponseError, NO_TOOL_RESPONSE
+from ..hostobs.app_server_client import (
+    AppServerClient, AppServerDisconnected, AppServerResponseError, AppServerTimeout, NO_TOOL_RESPONSE,
+    AppServerProtocolError, is_pool_loss,
+)
 from ..orchestration import native_worker, run_mode
 from ..orchestration.dispatch_preparation import DispatchPreparation
 from ..persistence import records, store
@@ -28,6 +31,10 @@ from . import harness_policy, pools, profiles, research_closeout, seat_routing, 
 from ..orchestration.service import hooks_for_run
 from . import activity, terminal_products, waits
 from .root_delivery import RootDelivery
+
+
+def native_retry_at(previous_failures):
+    return clock.iso_after(min(30, 0.5 * 2 ** min(previous_failures, 6)))
 
 
 def _tool(name, description, key, schema):
@@ -166,6 +173,9 @@ class Roots:
         self._plugin_tools = getattr(worker_call, "plugin_names", frozenset())
         self.client = None
         self.clients = {}
+        self._pool_retry_at = {}
+        self._pool_failures = {}
+        self._pool_losses = None
         self._pool_homes = {}
         self.disabled_mcp = {}
         self._disabled_mcp_by_pool = {}
@@ -250,7 +260,11 @@ class Roots:
                 resolved = self.pool_for_thread(tid)
             elif isinstance(params.get("modelProvider"), str) and params["modelProvider"]:
                 resolved = self.pool_for_provider(params["modelProvider"])
+        if resolved is None and self._pool_retry_at:
+            resolved = next((pid for pid, c in self.clients.items() if c is self.client), None)
         if resolved is not None and resolved in self.clients:
+            if resolved in self._pool_retry_at:
+                self._reconnect_pool(resolved)
             return self.clients[resolved]
         if resolved is not None:
             raise ScopeDenied(f"No Codex App Server client is open for pool {resolved}")
@@ -264,6 +278,8 @@ class Roots:
         seen = set()
         clients = tuple(self.clients.values()) if self.clients else ((self.client,) if self.client else ())
         for client in clients:
+            if getattr(client, "is_closed", False) is True:
+                continue
             transport = getattr(client, "transport", None)
             for fd in getattr(transport, "read_fds", ()):
                 if fd not in seen:
@@ -283,10 +299,78 @@ class Roots:
                     if first_err is None:
                         first_err = err
         self.clients.clear()
+        self._pool_retry_at.clear()
+        self._pool_failures.clear()
+        self._pool_losses = None
         self.client = None
         return first_err
 
+    def _isolate_pool(self, client, exc):
+        pool_id = next(pid for pid, link in self.clients.items() if link is client)
+        exc.gx_pool_id = pool_id
+        if pool_id in self._pool_retry_at:
+            return
+        if not client.is_closed:
+            client.close()
+        # Keep the closed client in the routing table so that no lookup can
+        # fall back to the other home. A new request opens only this pool.
+        # One deadline per actual loss, independent of which RPC observed it.
+        failures = self._pool_failures.get(pool_id, 0)
+        self._pool_retry_at[pool_id] = native_retry_at(failures)
+        self._pool_failures[pool_id] = failures + 1
+        if self._pool_losses is None:  # A standalone Roots has no Driver pass to drain failures.
+            self._forget_pool_state(pool_id)
+        else:
+            self._pool_losses[pool_id] = exc
+
+    def _forget_pool_state(self, pool_id):
+        """Discard only process-local state. The next attach reconciles durable deliveries."""
+        for thread in self.loaded | self.active_turns.keys() | self._child_turns.keys() | self._meter_only:
+            if self.pool_for_thread(thread) == pool_id:
+                self.loaded.discard(thread)
+                self._meter_only.discard(thread)
+                self.active_turns.pop(thread, None)
+                self._child_turns.pop(thread, None)
+                self.heartbeats.check_after.pop(thread, None)
+        if terminal := self.terminal_products:
+            # Request IDs restart at 1 on a new pipe. The terminal itself stays due.
+            for rpc in tuple(terminal.late_rpcs):
+                if rpc[0] == pool_id:
+                    terminal.late_rpcs.pop(rpc)
+                    terminal.retire_after.pop(rpc, None)
+            for key in tuple(terminal.fresh):
+                if self.pool_for_thread(key[0]) == pool_id:
+                    terminal.fresh.pop(key)
+            terminal.late_results = {op: result for op, result in terminal.late_results.items()
+                                     if self.pool_for_thread(op[1]) != pool_id}
+
+    def _reconnect_pool(self, pool_id):
+        try:
+            retry_at = self._pool_retry_at[pool_id]
+            if retry_at > clock.now_iso() or pool_id in (self._pool_losses or {}):
+                held = AppServerDisconnected("Codex pool is waiting to reconnect")
+                held.retry_at = retry_at
+                raise held
+            # An unresolved cleanup must not launch two hosts against the same home.
+            self.clients[pool_id].close()
+            del self._pool_retry_at[pool_id]
+            try:
+                self._open_clients(only_pool=pool_id)
+            except AppServerTimeout:
+                raise
+            except OSError as cause:
+                raise AppServerDisconnected("Codex pool startup failed") from cause
+        except BaseException as exc:
+            # _open_clients closes rejected clients even on a policy or version
+            # error. Restore routing isolation before propagating that same error.
+            self._isolate_pool(self.clients[pool_id], exc)
+            raise
+
     def __enter__(self):
+        self._open_clients()
+        return self
+
+    def _open_clients(self, *, only_pool=None):
         from .profiles import CODEX_VERSION, app_server_argv, clash_env
         provider = host_policy.p0_provider_for_run(self.run)
         selection = host_policy.require_p0_runtime(self.run)
@@ -358,7 +442,11 @@ class Roots:
         endpoints = selection.get("test_endpoints", {provider: selection.get("test_base_url")})
         state_dir = profiles.active_state_dir() or (self.cwd.parent if self.cwd.name == "threads" else self.cwd)
         try:
+            if only_pool is not None and only_pool not in ordered_pools:
+                raise ScopeDenied("The disconnected pool has no configured route")
             for pool_id in ordered_pools:
+                if only_pool is not None and pool_id != only_pool:
+                    continue
                 pool_providers = providers_by_pool[pool_id]
                 pool_model = next(
                     (model for prov, model, _ in catalog_checks if prov in pool_providers and model),
@@ -396,9 +484,10 @@ class Roots:
                     default_timeout=60,
                     max_inbound_message_bytes=128 * 1024 * 1024,
                 )
+                prior = self.clients.get(pool_id)
                 self.clients[pool_id] = client
                 self._pool_homes[pool_id] = Path(p_env["CODEX_HOME"])
-                if self.client is None or pool_id == pools.OAUTH_POOL:
+                if self.client is prior or pool_id == pools.OAUTH_POOL:
                     self.client = client
                 client.start()
                 initialized = self._request(
@@ -406,7 +495,7 @@ class Roots:
                     {"clientInfo": {"name": "gx_p0", "version": "1"},
                      "capabilities": {"experimentalApi": True,
                                       "optOutNotificationMethods": list(activity.OPT_OUT)}},
-                    pool_id=pool_id,
+                    pool_id=pool_id, startup=True,
                 )
                 # The official initialize user agent begins with originator/CARGO_PKG_VERSION.
                 version = initialized.get("userAgent", "").partition(" (")[0].rsplit("/", 1)[-1]
@@ -414,14 +503,15 @@ class Roots:
                     raise ScopeDenied(f"GX requires official Codex App Server {CODEX_VERSION}")
                 client.notify("initialized", {})
                 if "openai" in pool_providers:
-                    account = self._request("account/read", {"refreshToken": False}, pool_id=pool_id).get("account") or {}
+                    account = self._request("account/read", {"refreshToken": False},
+                                            pool_id=pool_id, startup=True).get("account") or {}
                     if account.get("type") != "chatgpt":
                         raise ScopeDenied("Use the selected deployment's ChatGPT OAuth login for the OpenAI provider")
                     del account
                 # Retain only the literal server names needed to close inherited MCP write paths.
                 # Raw effective configuration can contain credentials and never enters GX or a prompt.
                 effective = self._request(
-                    "config/read", {"cwd": str(self.cwd), "includeLayers": False}, pool_id=pool_id
+                    "config/read", {"cwd": str(self.cwd), "includeLayers": False}, pool_id=pool_id, startup=True
                 )["config"]
                 disabled = {name: {"enabled": False} for name in effective.get("mcp_servers", {})}
                 self._disabled_mcp_by_pool[pool_id] = disabled
@@ -442,9 +532,11 @@ class Roots:
                             if prov == name:
                                 profiles.require_catalog_entry(catalog, name, model, effort)
         except BaseException:
-            self._close_all_clients()
+            if only_pool is None:
+                self._close_all_clients()
+            else:
+                self.clients[only_pool].close()
             raise
-        return self
 
     def __exit__(self, *exc):
         first_err = self._close_all_clients()
@@ -463,7 +555,7 @@ class Roots:
         from . import pool_threads
         return pool_threads.translate(fields, lambda tid: self._thread_in_pool(pool_id, tid), data=method)
 
-    def _request(self, method, params, *, timeout=None, pool_id=None):
+    def _request(self, method, params, *, timeout=None, pool_id=None, startup=False):
         if self.conn.in_transaction:
             raise RuntimeError("commit GX before an external RPC")
         client = self._client_for(pool_id=pool_id, params=params)
@@ -476,9 +568,20 @@ class Roots:
         if len(self.clients) > 1 and isinstance(client, AppServerClient):
             options["peers"] = tuple(other for other in self.clients.values()
                                      if other is not client and isinstance(other, AppServerClient))
-        response = client.request(method, wire, **options)
+            options["on_peer_disconnect"] = self._isolate_pool
+        try:
+            response = client.request(method, wire, **options)
+        except (AppServerDisconnected, AppServerTimeout, AppServerProtocolError) as exc:
+            if len(self.clients) > 1 and is_pool_loss(client, exc):
+                exc.gx_pool_id = pid
+                if client.is_closed:
+                    self._isolate_pool(client, exc)
+            raise
         if method.startswith(("thread/", "turn/")) and pid:
-            return self._from_pool(pid, response, method=method)
+            response = self._from_pool(pid, response, method=method)
+        # A successful handshake alone says nothing about the operation that failed.
+        if not startup and pid in self._pool_failures and pid not in self._pool_retry_at:
+            del self._pool_failures[pid]
         return response
 
     def _request_pool(self, pool_id, method, params, *, timeout=None):
@@ -562,6 +665,8 @@ class Roots:
             return
         if not row["task_id"] or row["wait_job_id"]:
             return
+        if turn["status"] == "interrupted" and self._paused_for_transport(row, turn["id"]):
+            return  # The disconnected turn has a dedicated recovery owner.
         with store.transaction(self.conn):
             if waits.deferred_turn(self.conn, row["root_key"], turn["id"]):
                 return
@@ -668,8 +773,13 @@ class Roots:
             for client in tuple(self.clients.values()):
                 if _client_closed(client):
                     continue
-                if _drain_client(client):
-                    event = True
+                try:
+                    if _drain_client(client):
+                        event = True
+                except (AppServerDisconnected, AppServerTimeout, AppServerProtocolError) as exc:
+                    if not is_pool_loss(client, exc):
+                        raise
+                    self._isolate_pool(client, exc)
             sel = selectors.DefaultSelector()
             registered = 0
             ready_clients = []
@@ -697,9 +807,14 @@ class Roots:
                 sel.close()
             per_client = max(0.001, min(seconds, 0.02))
             for client in ready_clients:
-                if _poll_one(client, per_client):
-                    event = True
-                _drain_client(client)
+                try:
+                    if _poll_one(client, per_client):
+                        event = True
+                    _drain_client(client)
+                except (AppServerDisconnected, AppServerTimeout, AppServerProtocolError) as exc:
+                    if not is_pool_loss(client, exc):
+                        raise
+                    self._isolate_pool(client, exc)
         if self.terminal_products:
             self.terminal_products.flush()
         self._verify_child_reads()
@@ -1592,168 +1707,38 @@ class Roots:
         delegate = seat.get("multi_agent")
         if delegate is None:
             delegate = profile.get("multi_agent", False if self._role_tools else None)
-        config = {"features.goals": not main, "features.shell_tool": False, "features.unified_exec": False,
-                  "features.multi_agent":True,"features.apps":False,"features.plugins":False,"features.hooks":False,
-                  "mcp_servers":disabled_mcp,"web_search":"disabled","model_reasoning_effort":row["effort"]}
         if lead:
             packet = v6_native.brief(row)
             delegate = self._lead_allows_native_multi_agent(row, packet, seat)
-            config.update(v6_native.access_config())
-        use_v2 = False
-        if delegate is not None:
-            # 0.169 also consults the model catalog's multi_agent_version when agents.enabled is true.
-            use_v2 = delegate and pool_id != pools.KIMI_POOL
-            config.update({"agents.enabled": delegate, "features.multi_agent": delegate,
-                           "features.multi_agent_v2.enabled": use_v2,
-                           "features.multi_agent_v2_dynamic_tools": use_v2 and not main})
-        elif not main:
-            use_v2 = pool_id != pools.KIMI_POOL
-            config.update({"features.multi_agent_v2.enabled": use_v2,
-                           "features.multi_agent_v2_dynamic_tools": use_v2})
-        if direct_product:
-            config.update(product_tool_config)
-        instructions = WORKER_INSTRUCTIONS
-        if self._role_tools and not main:
-            names = (json.loads(row["tool_names_json"]) if row["tool_names_json"] is not None
-                     else [tool["name"] for tool in self.worker_tools])
-            instructions = profiles.worker_instructions(names, delegate=delegate)
+        config, use_v2 = profiles.thread_config(
+            main=main, effort=row["effort"], delegate=delegate, pool_id=pool_id, disabled_mcp=disabled_mcp,
+            access=v6_native.access_config() if lead else {}, product=product_tool_config if direct_product else {})
         worker_context = self.worker.guidance(row["brief"])
-        if pool_id == pools.KIMI_POOL and not main and not lead:
-            worker_context += (
-                "\nWhen calling gx_submit_product for a workflow task, set top-level evidence_refs to the exact "
-                "task evidence_refs list verbatim (do not append extra artifact refs to top-level evidence_refs; "
-                "place per-route evaluation_ref inside each finding object)."
-            )
-        params = {"modelProvider":row["provider"] or host_policy.p0_provider_for_run(self.run),"cwd":row["cwd"], "sandbox":"read-only", "approvalPolicy":"never", "model":row["model"],
-                  "config":config, "developerInstructions":row["brief"] if main else
-                  instructions+"\n"+worker_context}
-        if main and self.mode is run_mode.GOAL:
-            # Both thread/start and thread/resume get the current PI conversation behavior.
-            params["developerInstructions"] += (
-                " When GX routes a PI request to a researcher, reply now with the handoff and any answer "
-                "supported by currently published evidence, then end this Main turn. GX handles waiting for "
-                "new research results. If the PI asks for a final result that is pending, say what remains "
-                "open and use the project's completion report or a later conversation turn for the finding. "
-                "Do not sleep or poll for future evidence in this conversation turn.")
         if lead:
-            packet = v6_native.brief(row)
             granted_tools = json.loads(row["tool_names_json"] or "[]")
             if v62_native.module_scope(packet):
                 v62_native.check_workspace(row)
-                params["developerInstructions"] = v62_native.module_instructions(
-                    packet, native_v2_available=use_v2, pool_id=pool_id, seat_category=seat.get("seat_category")
-                )
-            elif packet.get("scope", "").startswith("branch:"):
-                params["developerInstructions"] = v6_native.BRANCH_INSTRUCTIONS
-            elif harness_policy.enabled(packet):
-                params["developerInstructions"] = (v6_native.RUN_CLOSE_INSTRUCTIONS if v6_native.CLOSE in granted_tools
-                                                    else v6_native.RESEARCH_INSTRUCTIONS)
-                if use_v2:
-                    params["developerInstructions"] += (
-                        " For short checks of original records, method cards, formats or adapters, give a same-pool "
-                        "Codex native subagent the authorized refs and ask once for plain-text 'answer + citation' with "
-                        "zero formal GX module and zero six-field report (invoke gx_flag_counterevidence ONLY if inspecting "
-                        "originals/calibration tables reveals substantive counterevidence such as sample/label swap or "
-                        "coordinate error). Reserve gx_open_module for stage Leads (L1), independent compute/parallel routes, "
-                        "cross-pool specialists, or isolated blind review."
-                    )
-                elif pool_id == pools.KIMI_POOL and v62_native.OPEN in granted_tools:
-                    params["developerInstructions"] += (
-                        " Read authorized originals directly or continue an appropriate authorized stage Lead. "
-                        "For quick short lookups needing GX method cards or artifact reads without opening a stage Lead "
-                        "or shell L1, call gx_open_module directly with consultation_kind='consultation' (zero GPU quota, "
-                        "inline answer + citation, zero six-field report, zero closeout block)."
-                    )
-                if packet.get("pi_quantity_scope", {}).get("status") == "pending":
-                    params["developerInstructions"] += (
-                        " In your first gx_query_catalog overview, bind explicit quantitative PI requirements "
-                        "in pi_quantities with exact PI wording and minimum counts. Choose their measurements "
-                        "and inputs when justified. Declare each explicit minimum in the PI Goal. GX records "
-                        "omission as no count declared by the Lead.")
-                if (packet.get("prior_pi_objectives") or packet.get("prior_pi_objectives_count")
-                        or packet.get("withdrawn_goal_passages") or packet.get("withdrawn_goal_passages_count")):
-                    params["developerInstructions"] += (
-                        " Carry prior PI quantitative requirements through format and clarification edits. "
-                        "The full brief omits withdrawn passages from prior objectives and lists withdrawals from the current one. "
-                        "Use the current PI instructions to resolve revisions and report measurements or limitations.")
-            else:
-                params["developerInstructions"] = (v6_native.COMPACT_INSTRUCTIONS
-                    if packet.get("evidence_policy") == v621_policy.VERSION else v6_native.INSTRUCTIONS)
-                if any(tool["name"] == v62_native.OPEN for tool in tools):
-                    params["developerInstructions"] += v62_native.LEAD_INSTRUCTIONS
-                    if packet.get("catalog_discovery"):
-                        params["developerInstructions"] += (
-                            " Read researcher_message for the author's exact words, limitations and next step, or "
-                            "open report_ref for the full researcher_statement. GX partials carry execution facts. "
-                            "Use independent source review when a consequential conflict or claim could change the route: "
-                            "give another Codex the original and released extraction (if available) for an independent "
-                            "gx_review_evidence verdict. Inspect the reasons and record which condition or action "
-                            "changed and why. Compare controls and coverage; "
-                            "count duplicate interfaces to one original once. Choose the depth by decision impact.")
-                if packet.get("research_evidence_version"):
-                    params["developerInstructions"] += v6_native.EVIDENCE_INSTRUCTIONS
-            module = packet.get("module") or {}
-            personal_review = (seat.get("seat_category") == "evidence_audit" or packet.get("module_id") == "evidence_audit"
-                               or module.get("communication") == "isolated" or module.get("module_role") == "consultation_worker"
-                               or int(module.get("depth", 1)) >= 2
-                               or (packet.get("fault_triage_context") or {}).get("readonly_diagnostic"))
-            if personal_review:
-                params["developerInstructions"] += (
-                    " 若判断依赖尚未核过的汇总，请在本席授权范围内亲自核对最可能改变决定的原件，复用已有的同版本核查。"
-                    "将纠正、受影响的判断与原件出处交回负责人。"
-                )
-            else:
-                params["developerInstructions"] += (
-                    " 批量使用陌生材料、证据发生分歧，或准备根据成功作业确定首选及重要定量结论时，"
-                    "若判断依赖尚未核过的汇总，可亲自或委派助手从最可能改变决定的一项原始记录独立核对。"
-                    "复用已有的同版本核查，让无关工作继续，由负责人决定重算、改判或保留分歧。"
-                    " 可续用已有 Eval 核查。将实质反证、出处及受影响的判断送达最终决策人，由其决定补测或带分歧结题。"
-                    " 如需更正，可发布附原件出处的修订产物，沿现有授权只复算受影响的下游，保留原作业及其版本。"
-                )
-            if v62_native.PROPOSE_SKILL in granted_tools:
-                params["developerInstructions"] += (
-                    " When a reusable procedure is missing, a specialist can distill it from an original passage. "
-                    "After searching the catalog, read that passage with gx_read_source and use "
-                    "gx_propose_knowledge_skill to capture the procedure, inputs, expected outputs and limits. "
-                    "GX retains the proposal in this Run. Use existing knowledge when it fits."
-                )
-            if "catalog_discovery" in packet:
-                from . import catalog_survey, pi_method_scope
-                if packet.get("pi_method_scope", {}).get("policy") == pi_method_scope.POLICY_WORKING_PLAN:
-                    params["developerInstructions"] += (
-                        " Use gx_query_catalog whenever useful to search Skills, databases, methods, or recipes; "
-                        "there is no opening approval gate before deciding. Optional working_plan notes "
-                        "(phase/preference/defer/avoid/unclear) are revisable and never permanently remove authorized methods."
-                    )
-                else:
-                    guidance = catalog_survey.OPENING_INSTRUCTION if harness_policy.enabled(packet) else catalog_survey.INSTRUCTION
-                    params["developerInstructions"] += " " + guidance
-                    if packet.get("pi_method_scope", {}).get("status") == "pending":
-                        params["developerInstructions"] += (
-                            " In that same opening gx_query_catalog(kind=all), supply pi_method_scope interpreting the "
-                            "immutable PI Goal (read full_brief_ref if clipped). Use [] for no method clauses. "
-                            "Separate explicit whole-study boundaries, stage order and preferences; a quoted author's "
-                            "position is not a PI instruction. For genuine ambiguity hold only the affected methods. "
-                            "On PI updates inspect inherited clauses before proposing an explicit release."
-                        )
-            if packet.get("evidence_policy") in v621_policy.GOVERNED:
-                params["developerInstructions"] += (
-                    " For a numbered finding from a measurement with declared metrics, cite its output and "
-                    "insert {{metric:METRIC_ID}} in the interpretation. GX renders the value from that "
-                    "named output. Cite {{metric:ARTIFACT_REF:METRIC_ID}} when references are ambiguous. "
-                    "Without a declared reader describe the gap qualitatively. Use {{criterion}} in claim "
-                    "criteria to show a registered prospective threshold.")
+            instructions = v6_native.decision_instructions(
+                packet, granted_tools=granted_tools, tools=tools, use_v2=use_v2,
+                pool_id=pool_id, seat_category=seat.get("seat_category"))
+        elif main:
+            instructions = profiles.main_instructions(row["brief"], goal=self.mode is run_mode.GOAL)
+        else:
+            instructions = WORKER_INSTRUCTIONS
+            if self._role_tools:
+                names = (json.loads(row["tool_names_json"]) if row["tool_names_json"] is not None
+                         else [tool["name"] for tool in self.worker_tools])
+                instructions = profiles.worker_instructions(names, delegate=delegate)
+            instructions = profiles.task_instructions(instructions, worker_context, pool_id=pool_id)
+        params = {"modelProvider": row["provider"] or host_policy.p0_provider_for_run(self.run),
+                  "cwd": row["cwd"], "sandbox": "read-only", "approvalPolicy": "never", "model": row["model"],
+                  "config": config, "developerInstructions": instructions}
         if new:
             params["experimentalRawEvents"] = True
             params["environments"] = []
             params["dynamicTools"] = tools
             if lead:
-                direct = [tool for tool in tools if tool["name"] in self.mode.decision_tools]
-                params["dynamicTools"] = [tool for tool in tools if tool not in direct]
-                if direct:
-                    params["dynamicTools"].append({"type": "namespace", "name": "gx",
-                                                   "description": "Submit a terminal scientific decision.",
-                                                   "tools": direct})
+                params["dynamicTools"] = v6_native.group_decision_tools(tools, self.mode.decision_tools)
             elif direct_product:
                 tools = self._product_tools(row, params["dynamicTools"])
                 params["dynamicTools"] = [
@@ -2098,6 +2083,27 @@ class Roots:
                 return moved
         raise denied
 
+    @staticmethod
+    def _worker_objective(task):
+        return f"Submit the independently validated product for GX task {task}."
+
+    def _last_worker_start(self, row):
+        """Scope a transport wait to the acknowledged start and its owning lease."""
+        return self.conn.execute("""SELECT d.turn_id,d.event_id,l.owner,EXISTS(
+            SELECT 1 FROM p0_attempt_waits w
+            WHERE w.root_key=? AND w.wait_key=? AND w.reason='provider_backoff'
+            AND w.started_at>=b.created_at AND l.issued_at<=b.created_at
+            AND (w.turn_id IS NULL OR w.turn_id=d.turn_id)) AS disconnected
+            FROM p0_root_deliveries d JOIN budget_reservations b USING(reservation_ref)
+            JOIN leases l ON l.lease_id=?
+            WHERE d.run_id=? AND d.thread_id=? AND d.method='turn/start' AND d.state='acknowledged'
+            ORDER BY d.rowid DESC LIMIT 1""", (row["root_key"], "transport:"+row["root_key"], row["lease_id"],
+                                              self.run_id, row["thread_id"])).fetchone()
+
+    def _paused_for_transport(self, row, turn):
+        from . import transport_goal
+        return transport_goal.confirmed(self, row, turn)
+
     def _resume(self, thread_id, *, meter_only=False):
         if thread_id in self.loaded and (meter_only or thread_id not in self._meter_only):
             return
@@ -2125,6 +2131,9 @@ class Roots:
                         return
                 elif goal.get("threadId") != thread_id or goal.get("status") not in ("complete", "budgetLimited"):
                     return
+            elif row["task_id"] and not self.mode.decision_root(row):
+                from . import transport_goal
+                transport_goal.pause_disconnected(self, row)
             if meter_only:
                 self._meter_only.add(thread_id)
             settings = self._settings(row, new=False)
@@ -2229,10 +2238,7 @@ class Roots:
     def _restore_transport_turn(self, row):
         """Reconcile a disconnected, previously acknowledged turn of this exact task owner."""
         thread = row["thread_id"]
-        latest = self.conn.execute("""SELECT d.turn_id,d.event_id,b.created_at FROM p0_root_deliveries d
-            JOIN budget_reservations b USING(reservation_ref) WHERE d.run_id=? AND d.thread_id=?
-            AND d.method='turn/start' AND d.state='acknowledged' ORDER BY d.rowid DESC LIMIT 1""",
-            (self.run_id, thread)).fetchone()
+        latest = self._last_worker_start(row)
         if not latest:
             return None
         turn = latest["turn_id"]
@@ -2243,11 +2249,7 @@ class Roots:
         if handoff.get("turn_id") == turn:
             # The new lease committed before the recovery message was acknowledged.
             return self._send_saved_turn(row, turn, handoff["calls"], handoff.get("unconfirmed_calls", ()), terminal=True)
-        signalled = self.conn.execute("""SELECT 1 FROM p0_attempt_waits w JOIN leases l ON l.lease_id=?
-            WHERE w.root_key=? AND w.wait_key=? AND w.started_at>=? AND l.issued_at<=? LIMIT 1""",
-            (row["lease_id"], row["root_key"], "transport:"+row["root_key"], latest["created_at"],
-             latest["created_at"])).fetchone()
-        if not signalled:
+        if not latest["disconnected"]:
             # Prefer a recovered continuation over a pre-disconnect start ACK.
             if handoff and latest["event_id"].startswith("transport:"):
                 return {**row, "turn_id":turn}
@@ -2256,12 +2258,19 @@ class Roots:
             return None
         turns = self.delivery._pages("thread/turns/list", {"threadId":thread, "sortDirection":"desc",
                                                            "itemsView":"notLoaded", "limit":32})
-        official = next((item for item in turns if item["id"] == turn), None)
+        newest = next(turns, None)
+        official = newest if newest and newest["id"] == turn else next((item for item in turns if item["id"] == turn), None)
         if not official:
             raise HoldActive("The disconnected turn has no official status yet")
         terminal = official["status"] in ("completed", "interrupted", "failed")
-        if (not terminal and official["status"] != "inProgress") or (
-                terminal and official.get("completedAt") is None and official["status"] == "interrupted"):
+        # An unloaded host normalizes its last unfinished turn to interrupted
+        # without a completion timestamp. Require the same newest turn before
+        # and after a verified Goal pause, plus the fresh idle check below.
+        if not terminal and official["status"] != "inProgress":
+            raise HoldActive("The disconnected turn is still settling")
+        cold_interruption = official["status"] == "interrupted" and official.get("completedAt") is None
+        if cold_interruption and (thread not in self.loaded or newest["id"] != turn
+                                  or not self._paused_for_transport(row, turn)):
             raise HoldActive("The disconnected turn is still settling")
         items = self.delivery._pages("thread/items/list", {"threadId":thread, "turnId":turn,
             "sortDirection":"asc", "limit":64, "deferOutput":{"commandExecution":True,"mcpToolCall":True}})
@@ -2294,6 +2303,8 @@ class Roots:
                 owner = require_binding(self.conn, self.run_id, thread)
                 if owner["lease_id"] != row["lease_id"] or owner["task_id"] != row["task_id"]:
                     raise ScopeDenied("The interrupted turn no longer owns this task")
+                if cold_interruption and not self._paused_for_transport(owner, turn):
+                    raise HoldActive("The worker was paused or parked while recovery was pending")
                 old = store.validate_lease(self.conn, row["lease_id"], task_id=row["task_id"])
                 store.release_lease(self.conn, old["lease_id"])
                 lease = store.issue_lease(self.conn, task_id=row["task_id"], owner=old["owner"],
@@ -2459,7 +2470,13 @@ class Roots:
                 p = msg.get("params",{})
                 return (msg.get("method") in ("turn/started","turn/completed")
                         and p.get("threadId")==thread_id and p.get("turn",{}).get("id")==latest["turn_id"])
-            self._client_for(thread_id=thread_id).run_until(matches, timeout=4, poll_interval=2)
+            client = self._client_for(thread_id=thread_id)
+            try:
+                client.run_until(matches, timeout=4, poll_interval=2)
+            except (AppServerDisconnected, AppServerTimeout, AppServerProtocolError) as exc:
+                if len(self.clients) > 1 and is_pool_loss(client, exc):
+                    self._isolate_pool(client, exc)
+                raise
         row = self._binding(thread_id)
         desired = "paused" if row["wait_job_id"] else row["goal_desired"]
         if self.terminal_products and desired == "complete":
@@ -2476,7 +2493,7 @@ class Roots:
         params = {"threadId":thread_id,"origin":"automatic"}
         # A resumed goal keeps its original accounting. Never overwrite an existing objective.
         if current is None:
-            params.update(objective=f"Submit the independently validated product for GX task {row['task_id']}.",
+            params.update(objective=self._worker_objective(row["task_id"]),
                           tokenBudget=hold_tokens or None)
         if current is None or current["status"] != desired and current["status"] not in ("complete","budgetLimited"):
             self._request("thread/goal/set",{**params,"status":desired})
@@ -2521,6 +2538,71 @@ class Roots:
             desired = self._binding(thread_id)["goal_desired"]
             if desired in ("paused","complete") and current and current["status"] not in (desired,"complete","budgetLimited"):
                 self._request("thread/goal/set",{"threadId":thread_id,"origin":"automatic","status":desired})
+
+    def _project_refusal(self, tool, exc, status, observation):
+        """One response boundary. Private exception details are never forwarded wholesale."""
+        from .claim_feedback import Correction
+        correction = getattr(exc, "claim_correction", None)
+        if (isinstance(correction, Correction) and observation.get("path") == "v6_native"
+                and tool in (v6_native.STAGE, *v6_native.REVISION_TOOLS)):
+            observation["correction"] = correction
+            return exc.code, correction.reply(exc.code)
+        out = {"error": str(exc)}
+        if isinstance(exc, SchemaInvalid) and exc.details.get("unclassified_callback"):
+            # Keep unstructured provider text on the restricted receipt, including on replay.
+            out["error"] = f"{exc.code}: The method callback failed during {exc.details['validation_stage']}."
+        if (isinstance(exc, SchemaInvalid) and tool == v62_native.OPEN
+                and exc.details.get("reason") == "module_call_budget_missing"):
+            status = exc.code
+            out.update(code=exc.code, **exc.details)
+        if (isinstance(exc, GxError) and tool in v6_native.REVISION_TOOLS
+                and v621_policy.science_execution(self.conn, self.run_id)):
+            status = exc.code
+            forward_keys = (
+                "reason",
+                "field",
+                "options",
+                "choices",
+                "valid_syntax",
+                "prerequisite_receipt",
+                "prerequisite_block",
+                "reused_receipt",
+                "retries_used",
+                "max_retries",
+                "shortfalls",
+                "requested",
+                "available",
+                "short_by",
+                "parent_budget_ref",
+                "capability",
+                "node",
+                "valid_subject_refs",
+                "open_gap_refs",
+                "allowed_parameters",
+                "parameter_defaults",
+                "allowed_events",
+                "missing_roles",
+                "conflicting_fields",
+                "diagnostic_module_id",
+                "open_module_ids",
+            )
+            out.update(code=exc.code, **{key: exc.details[key] for key in forward_keys if key in exc.details})
+            if (out.get("reason") in ("uncited_own_reviews", "field_spelling_error", "prerequisite_missing", "prerequisite_blocked", "unexpected_inputs", "invalid_parameter")
+                    or "handoff_event" in exc.details or "prerequisite_receipt" in exc.details or "valid_syntax" in exc.details):
+                out.update(retryable=exc.retryable, suggested_recovery=exc.suggested_recovery)
+                out.update({key: exc.details[key] for key in ("uncited_review_refs", "handoff_event") if key in exc.details})
+            if out.get("reason") == "endpoint_use_unspecified":
+                out.update({key: exc.details[key] for key in ("missing_fields", "more_missing_fields")
+                            if key in exc.details})
+            if out.get("reason") == "cross_candidate_metric_mismatch":
+                out.update({key: exc.details[key] for key in ("selected_objects", "claimed_objects", "mismatches")
+                            if key in exc.details})
+        elif isinstance(exc, GxError) and tool in ("gx_reply_module", "gx_request_guidance"):
+            status = exc.code
+            out.update(code=exc.code, **{key: exc.details[key] for key in (
+                "reason", "module_instance_id", "module_status", "report_ref", "suggested_tool", "denied_refs"
+            ) if key in exc.details})
+        return status, out
 
     def _callback(self, received, *, pool_id=None):
         started = time.monotonic_ns()
@@ -2594,61 +2676,7 @@ class Roots:
                 # first. Its live authorization was refused. Leave both requests to abort.
                 suppress = True
                 return NO_TOOL_RESPONSE
-            out = {"error": str(exc)}
-            if isinstance(exc, SchemaInvalid) and exc.details.get("unclassified_callback"):
-                # Keep unstructured provider text on the restricted receipt, including on replay.
-                out["error"] = f"{exc.code}: The method callback failed during {exc.details['validation_stage']}."
-            if (isinstance(exc, SchemaInvalid) and p.get("tool") == v62_native.OPEN
-                    and exc.details.get("reason") == "module_call_budget_missing"):
-                status = exc.code
-                out.update(code=exc.code, **exc.details)
-            if (isinstance(exc, GxError) and p.get("tool") in v6_native.REVISION_TOOLS
-                    and v621_policy.science_execution(self.conn, self.run_id)):
-                status = exc.code
-                forward_keys = (
-                    "reason",
-                    "field",
-                    "options",
-                    "choices",
-                    "valid_syntax",
-                    "prerequisite_receipt",
-                    "prerequisite_block",
-                    "reused_receipt",
-                    "retries_used",
-                    "max_retries",
-                    "shortfalls",
-                    "requested",
-                    "available",
-                    "short_by",
-                    "parent_budget_ref",
-                    "capability",
-                    "node",
-                    "valid_subject_refs",
-                    "open_gap_refs",
-                    "allowed_parameters",
-                    "parameter_defaults",
-                    "allowed_events",
-                    "missing_roles",
-                    "conflicting_fields",
-                    "diagnostic_module_id",
-                    "open_module_ids",
-                )
-                out.update(code=exc.code, **{key: exc.details[key] for key in forward_keys if key in exc.details})
-                if (out.get("reason") in ("uncited_own_reviews", "field_spelling_error", "prerequisite_missing", "prerequisite_blocked", "unexpected_inputs", "invalid_parameter")
-                        or "handoff_event" in exc.details or "prerequisite_receipt" in exc.details or "valid_syntax" in exc.details):
-                    out.update(retryable=exc.retryable, suggested_recovery=exc.suggested_recovery)
-                    out.update({key: exc.details[key] for key in ("uncited_review_refs", "handoff_event") if key in exc.details})
-                if out.get("reason") == "endpoint_use_unspecified":
-                    out.update({key: exc.details[key] for key in ("missing_fields", "more_missing_fields")
-                                if key in exc.details})
-                if out.get("reason") == "cross_candidate_metric_mismatch":
-                    out.update({key: exc.details[key] for key in ("selected_objects", "claimed_objects", "mismatches")
-                                if key in exc.details})
-            elif isinstance(exc, GxError) and p.get("tool") in ("gx_reply_module", "gx_request_guidance"):
-                status = exc.code
-                out.update(code=exc.code, **{key: exc.details[key] for key in (
-                    "reason", "module_instance_id", "module_status", "report_ref", "suggested_tool", "denied_refs"
-                ) if key in exc.details})
+            status, out = self._project_refusal(p.get("tool"), exc, status, observation)
             return {"success":False,"contentItems":[{"type":"inputText","text":json.dumps(out)}]}
 
         finally:
@@ -3124,11 +3152,18 @@ class Roots:
         ref, offset = args.get("ref"), args.get("offset")
         paged_index = False
         if "endpoint_offset" in args:
-            if set(args) != {"ref", "endpoint_offset"} or not isinstance(ref, str) or not v621_policy.live_science(self.conn, self.run_id):
+            if (args.keys() - {"ref", "endpoint_offset", "endpoint_view"} or not isinstance(ref, str)
+                    or not v621_policy.live_science(self.conn, self.run_id)):
                 raise SchemaInvalid("An endpoint page requires a scoped ref and endpoint_offset")
+            if "endpoint_view" in args:
+                if args["endpoint_view"] != "compact":
+                    raise SchemaInvalid("The optional endpoint_view must be compact")
+                if actor_kind == "native_subagent" or cite_inputs or not self.mode.decision_root(binding):
+                    raise ScopeDenied("Compact endpoint pages require a Lead or Module reader")
             self._artifact_access(binding, ref, metadata=True)
             from . import v623_endpoints
-            result = v623_endpoints.page(self.conn, self.run_id, ref, args["endpoint_offset"])
+            result = v623_endpoints.page(self.conn, self.run_id, ref, args["endpoint_offset"],
+                                         view=args.get("endpoint_view"))
         elif not isinstance(ref, str) or args.keys() - {"ref", "offset"} or (
                 "offset" in args and (type(offset) is not int or offset < 0)):
             raise SchemaInvalid("gx_read_artifact requires a reference and accepts a nonnegative byte offset")

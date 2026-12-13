@@ -1,5 +1,6 @@
 """Adopt an authenticated Scientific Lead decision and its dispatch intents atomically."""
 from dataclasses import dataclass, replace
+from itertools import chain
 import json
 from pathlib import Path
 from tempfile import NamedTemporaryFile
@@ -387,11 +388,10 @@ def _prepare_governing_adoptions(conn, *, run_id, task, module, decision, aliase
     return tuple(seen_by_key.values())
 
 
-def _check_bans(conn, run_id, ops):
+def _check_bans(conn, run_id, ops, *, references=()):
     forbidden = {cap for rule in intent.active_items(conn, run_id, intent.BAN_TYPES).values()
                  for cap in rule["value"]["forbidden_capabilities"]}
-    for op in ops:
-        cap = op["spec"].get("capability")
+    for cap in chain((op["spec"].get("capability") for op in ops), references):
         if cap and (cap in forbidden or cap.split("@")[0] in forbidden):
             raise ScopeDenied("This capability is prohibited by current human intent")
 
@@ -466,10 +466,12 @@ def prepare(conn, *, run_id, task_id, lease_id, thread_id, turn_id, call_id, dec
     has_xform = False
     early_visible = _input_refs(conn, task)
     source_indices: dict[str, int] = {}
+    caller_positions: dict[tuple[int, int], int] = {}
     named_inputs_map: dict[str, dict[str, str]] = {}
     node_role_orders = {}
     routing_receipts_map: dict[str, dict] = {}
     diagnostic_help_request = None
+    equivalence = False
     if execution:
         from . import v624_operations, v62_native, v6_native
         wire = v62_native.evidence_tool(v6_native.DECIDE, v621_policy.VERSION)
@@ -502,6 +504,7 @@ def prepare(conn, *, run_id, task_id, lease_id, thread_id, turn_id, call_id, dec
                     working_plan_policy=wp_policy,
                     named_inputs_out=named_inputs_map, node_role_orders=node_role_orders,
                     source_indices_out=source_indices,
+                    caller_positions=caller_positions,
                 )
             except SchemaInvalid as exc:
                 if scope_info is not None and prerequisites.is_prerequisite_error(exc):
@@ -515,6 +518,11 @@ def prepare(conn, *, run_id, task_id, lease_id, thread_id, turn_id, call_id, dec
             wire_body = (v6_routes.with_operations(wire_body, reinterpretation=reinterpretation)
                          if task["scope"] == "run" else deepcopy(wire_body))
             harness_policy.inferable_fields(wire_body)
+            equivalence = (isinstance(decision, dict) and isinstance(decision.get("ops"), list)
+                           and any(isinstance(op, dict) and "equivalent_to" in op for op in decision["ops"])
+                           and harness_policy.current(conn, run_id))
+            if equivalence:
+                harness_policy.allow_equivalence(wire_body)
         issues = [] if updated else None
         if isinstance(decision, dict) and isinstance(decision.get("pi_questions"), list):
             if any(isinstance(q, dict) and "blocking" not in q for q in decision["pi_questions"]):
@@ -575,6 +583,7 @@ def prepare(conn, *, run_id, task_id, lease_id, thread_id, turn_id, call_id, dec
                 module=module,
                 scope_info=scope_info,
                 routing_receipts_out=routing_receipts_map,
+                caller_positions=caller_positions,
             )
         except ScopeDenied:
             # An earlier wire failure is already sufficient. Do not enumerate choices outside this actor's scope.
@@ -603,21 +612,28 @@ def prepare(conn, *, run_id, task_id, lease_id, thread_id, turn_id, call_id, dec
                     issues.append(choice)
             v624_operations.raise_choices(issues)
         if task["scope"] == "run":
-            from . import v624_comparison
+            from . import v621_metrics, v624_comparison
             metrics, received, selected = {}, {}, {}
-            if decision.get("metric_refs") or any(op["op"] == "close_run" for op in decision["ops"]):
-                inventory = v623_endpoint_use.prepare(conn, task, metric_details=metrics)
+            delivered = v6_native.acknowledged_brief(conn, root, turn_id)
+            packet = delivered[0] if delivered else {}
+            closing = any(op["op"] == "close_run" for op in decision["ops"])
+            checks = None
+            if (decision.get("metric_refs") and packet.get("comparisons")
+                    and (not closing or decision.get("comparison_id") or decision.get("disposition"))):
+                checks = v621_metrics.ReadingChecks()
+            if decision.get("metric_refs") or closing:
+                inventory = v623_endpoint_use.prepare(conn, task, metric_details=metrics, checks=checks)
                 selected = v623_endpoint_use.resolve_delivered(conn, task, root, turn_id, decision, inventory,
-                                                               received_metrics=received, metric_details=metrics)
-                if selected and any(op["op"] == "close_run" for op in decision["ops"]):
+                                                               received_metrics=received, metric_details=metrics,
+                                                               checks=checks)
+                if selected and closing:
                     v623_endpoint_use.verify_cross_candidate_attribution(
                         conn, run_id, decision, selected, metrics, inventory
                     )
-            delivered = v6_native.acknowledged_brief(conn, root, turn_id)
             decision = v624_comparison.normalize(conn, task, decision, metrics, received,
-                                                 packet=delivered[0] if delivered else {}, precise=updated)
+                                                 packet=packet, precise=updated, selected=selected, checks=checks)
         v6_graph.validate_body(decision, measurement_branch=implicit, lead_routes=updated and task["scope"] == "run",
-                               reinterpretation=reinterpretation)
+                               reinterpretation=reinterpretation, equivalence=equivalence)
     else:
         v6_graph.validate_body(decision)
         if {"prediction", "reference_refs"}.intersection(decision.get("comparison_plan", {})):
@@ -658,6 +674,8 @@ def prepare(conn, *, run_id, task_id, lease_id, thread_id, turn_id, call_id, dec
         request["capability_view_revision"] = cap_revision
     config_pin = (goal["capabilities_json"], goal["materials_json"], cap_revision)
     if base != original:
+        if equivalence:
+            raise StaleRevision("Request equivalence on the current graph")
         request["original_base"] = original
         v62_graph.require_compatible(v62_graph.graph_at(conn, run_id, original), previous,
                                      module["branch_id"] if module is not None else None, decision)
@@ -764,6 +782,14 @@ def prepare(conn, *, run_id, task_id, lease_id, thread_id, turn_id, call_id, dec
     if decision["mode"] == "amend":
         design_charter.freeze_branch_versions(conn, run_id, graph, ops, governing_adoptions, refs,
                                               manifest.entries[0]["artifact_ref"])
+        if equivalence:
+            from . import observation_equivalence
+            baselines = observation_equivalence.prepare(
+                conn, request, previous, graph, ops, source_indices, allowed, pending_bindings)
+            reference_pins = _capability_pins(conn, baselines)
+            if any(not reference_pins[cap] or reference_pins[cap][0] != digest for cap, digest in baselines.items()):
+                raise StaleRevision("The reference method changed during observation matching")
+            cap_pins.update(reference_pins)
         version = base["version"] + 1 if base else 1
         graph.update(run_id=run_id, version=version, parent=base, decision_ref=manifest.entries[0]["artifact_ref"])
         result = dict(version=version, sha256=ids.sha256_of_obj(graph))
@@ -805,6 +831,9 @@ def prepare(conn, *, run_id, task_id, lease_id, thread_id, turn_id, call_id, dec
     formal_readings = ()
     formal_reading_audit = None
     is_closing = any(item["spec"]["op"] == "close_run" for item in ops)
+    if task["scope"] == "run" and (is_closing or decision.get("comparison_id") or comparison):
+        from . import observation_equivalence
+        observation_equivalence.review_decision(conn, request, graph)
     from . import v6_claims
     claim_lineage, claim_lineage_snapshot = v6_claims.prepare_lineage(
         conn,
@@ -1653,6 +1682,11 @@ def commit(conn, plan):
             raise StaleRevision("The approved materials, scope or decision premises changed")
         if _capability_pins(conn, plan.capability_pins) != plan.capability_pins:
             raise StaleRevision("A capability approval or content pin changed before adoption")
+        if "observation_pins" in request:
+            from . import observation_equivalence
+            if head(conn, run_id) != request["base"]:
+                raise StaleRevision("The graph changed during observation matching")
+            observation_equivalence.recheck(conn, request)
         if plan.funding_pin is not None and v6_graph.funding_pin(conn, run_id) != plan.funding_pin:
             if plan.funding_terms is not None:
                 raise GraphAdvanced(plan)
@@ -1679,7 +1713,8 @@ def commit(conn, plan):
                 request["base"], request["goal_version"], request["context_ref"], request["scope"]):
             raise StaleRevision("The approved materials, scope or decision premises changed")
         v6_routes.recheck_bindings(conn, request, plan.resolved_ops)
-        _check_bans(conn, run_id, plan.resolved_ops)
+        _check_bans(conn, run_id, plan.resolved_ops,
+                    references=request.get("observation_pins", {}).get("references", ()))
         closeout_evidence_record = None
         if close_context is not None:
             from . import pi_method_scope, research_closeout
@@ -1815,6 +1850,8 @@ def commit(conn, plan):
         from . import v621_metrics, v621_policy
         receipt["render_version"] = v621_metrics.writing_renderer(v621_policy.pinned(conn, run_id))
         receipt.update(decision_facts)
+        if checks := request.get("observation_equivalences"):
+            receipt["observation_equivalences"] = checks
         if "normalized_sha256" in request:
             receipt["normalized_sha256"] = request["normalized_sha256"]
         if "gap_resolutions" in request:

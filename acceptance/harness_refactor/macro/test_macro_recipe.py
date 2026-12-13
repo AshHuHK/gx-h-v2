@@ -19,7 +19,7 @@ class MacroWire(TestCase):
 class NativeMacro(TestCase):
     """Two ordinary CLI Goals, the same workspace, new archives, scripted official callbacks."""
 
-    def _start(self, root, key, reading, *, allow_analysis=True):
+    def _start(self, root, key, reading, *, allow_analysis=True, module_policy=None):
         import subprocess
         import sys
         from acceptance.v62a.interleavings_fixture import PRODUCT
@@ -31,6 +31,7 @@ class NativeMacro(TestCase):
         cfg.write_text(json.dumps({
             "project": "gauge-archive", "capabilities": ["artifact-analysis@1"] if allow_analysis else [],
             "research_modules": ["ad_hoc@1"],
+            **({"module_policy": module_policy} if module_policy is not None else {}),
             "plugins": [], "input_files": [{"role": "station", "path": str(self.material)}],
             "turn_token_budget": 1000, "run_budget": budget,
             "workspace_budget": {k: v * 4 for k, v in budget.items()}

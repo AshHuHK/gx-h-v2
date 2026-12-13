@@ -275,6 +275,17 @@ def _method_tag_values(method, key):
     return list(dict.fromkeys(values))
 
 
+def _builtin_manifest(root, cap):
+    rel = shipped.MANIFESTS.get(cap)
+    if not rel:
+        return None
+    try:
+        doc = json.loads((root / rel).read_bytes())
+        return doc.get("manifest") if isinstance(doc, dict) else None
+    except (OSError, ValueError, TypeError):
+        return None
+
+
 @lru_cache(maxsize=4)
 def _installed(root, directory, revisions, include_archived=False):
     path = directory / "workflow_packages.json"
@@ -329,10 +340,12 @@ def _installed(root, directory, revisions, include_archived=False):
             method_tags_zh = []
             slot_specs = []
             method_manifest = None
+            hooks = package.contributions.goal_methods.get(cap)
             if cap == ref:
                 if cap not in builtins or (package.contributions.workflows and cap not in package.contributions.goal_methods):
                     continue
                 card = builtins[cap]
+                method_manifest = _builtin_manifest(root, cap)
             else:
                 try:
                     bundle = shipped._package_bundle(package, ref)
@@ -348,7 +361,6 @@ def _installed(root, directory, revisions, include_archived=False):
                     # A legacy descriptive domain may have an executable validator in the
                     # same signed release. Retain the pin, never a second table of pairs.
                     legacy = method_manifest["method_card"].get("applicable_domain")
-                    hooks = package.contributions.goal_methods.get(cap)
                     if legacy and not input_domain.declarations(legacy, None) and hooks and hooks.validate:
                         card["_domain_provider"] = goal._document(package.pin)
                     card["_dependencies"] = catalog_facts.dependencies(method_manifest)
@@ -367,6 +379,14 @@ def _installed(root, directory, revisions, include_archived=False):
                 provider_sha256=package.pin.digest,
                 native_entry=pkg_native_tax.get(cap),
             )
+            # Only legacy binders (without argv-level optional slots or a declared
+            # science_contract hook) may let taxonomy annotate optional roles outside
+            # the fixed argv (matching v624_operations.py:376-387).
+            if tax and "optional_input_roles" in tax:
+                argv_optional = manifest.optional_input_roles(method_manifest) if method_manifest is not None else set()
+                if (not (hooks and hooks.bind) or getattr(hooks, "science_contract", None) is not None
+                        or argv_optional):
+                    tax = {k: v for k, v in tax.items() if k != "optional_input_roles"}
             opt_override = tax.get("optional_input_roles") if tax else None
             if method_manifest is not None:
                 slot_specs = catalog_taxonomy.input_slot_specs(method_manifest, optional_roles_override=opt_override)
@@ -403,11 +423,15 @@ def _installed(root, directory, revisions, include_archived=False):
                     row_entry["capability_tags"] = list(dict.fromkeys([*row_entry["gx_capability_tags"], *row_entry["gx_capability_tags_zh"]]))
             rows.append(row_entry)
             provided.add(cap)
-    rows.extend(dict(card, provider=None, collections=[], aliases=[],
-                     input_slot_specs=[{"role": r, "order": idx, "required": True, "optional": False}
-                                       for idx, r in enumerate(card.get("inputs", ()))],
-                     gx_capability_tags=[], gx_capability_tags_zh=[], capability_tags=[])
-                for cap, card in builtins.items() if cap not in provided)
+    for cap, card in builtins.items():
+        if cap not in provided:
+            bm = _builtin_manifest(root, cap)
+            bm_slots = (catalog_taxonomy.input_slot_specs(bm) if bm is not None
+                        else [{"role": r, "order": idx, "required": True, "optional": False}
+                              for idx, r in enumerate(card.get("inputs", ()))])
+            rows.append(dict(card, provider=None, collections=[], aliases=[],
+                             input_slot_specs=bm_slots,
+                             gx_capability_tags=[], gx_capability_tags_zh=[], capability_tags=[]))
     methods = sorted(rows, key=lambda row: (_version_order(row["capability_version"]), _version_order(row["provider"] or "")))
     skills.sort(key=lambda row: (_version_order(row["reference"]), _version_order(row.get("provider") or "")))
     return _InstalledCatalog(tuple(methods), tuple(unavailable), tuple(skills))
@@ -961,20 +985,10 @@ def _input_roles(row):
         result = list(roles.get("required", ())) if "properties" in roles else list(roles)
     else:
         result = list(roles)
-    # Reconcile stale alphabetical descriptors (e.g. in-place resumed historical runs)
-    # with the canonical argv_template declaration order from the live snapshot.
-    cap_ref = row.get("reference") or row.get("capability_version")
-    if cap_ref and len(result) > 1:
-        try:
-            snap = _snapshot()
-            for item in snap.methods:
-                if item.get("capability_version") == cap_ref:
-                    live_roles = list(item.get("inputs") or ())
-                    if live_roles and set(live_roles) == set(result):
-                        return live_roles
-                    break
-        except Exception:
-            pass
+    # Use only the selected card. Another provider may export the same capability.
+    slots = [s["role"] for s in row.get("input_slot_specs") or ()]
+    if slots and len(slots) == len(result) and set(slots) == set(result):
+        return slots
     return result
 
 
@@ -1058,25 +1072,29 @@ def _dedup_rows(rows):
     return deduped
 
 
-def _annotate_row_views_and_workflow(row, scope):
+def _annotate_row_views_and_workflow(row, scope, *, can_instantiate_recipe=False):
     """Attach canonical quick views and distinguish executable workflows from linked knowledge."""
     kind = row.get("kind")
     if not row.get("views"):
         row["views"] = catalog_taxonomy.infer_fallback_views(row)
     if kind == "recipe":
-        row["executable_workflow"] = True
-        row["linked_knowledge"] = False
-        row.setdefault(
-            "runnable_entry",
-            "suggest_to_lead_for_gx_instantiate_recipe" if scope.startswith("module:") else "gx_instantiate_recipe",
-        )
+        from . import v6_recipes
+        # A compatible recipe can appear after this thread's tools were frozen.
+        allowed = scope == "run" and can_instantiate_recipe and row["status"] == "available"
+        row.update(executable_workflow=allowed, execution_granted=allowed, linked_knowledge=False)
+        if allowed:
+            row["runnable_entry"] = v6_recipes.INSTANTIATE
+        else:
+            row.pop("runnable_entry", None)
+        if row["status"] != "shareable_suggest_lead":
+            row.pop("entry", None)
     elif kind == "skill" or row.get("resource_form") == "knowledge_guide":
         row["executable_workflow"] = False
         row["linked_knowledge"] = True
     return row
 
 
-def query(conn, run_id, brief, args, inputs):
+def query(conn, run_id, brief, args, inputs, *, can_instantiate_recipe=False):
     scope = brief.get("scope", "")
     if scope != "run" and not scope.startswith("module:"):
         raise ScopeDenied("This task has no discovery grant")
@@ -1138,7 +1156,8 @@ def query(conn, run_id, brief, args, inputs):
         references, unavailable_assets = catalog_resources.reference_rows("all" if scope == "run" else "method", occupied)
         base_rows.extend(references)
 
-    base_rows = [_annotate_row_views_and_workflow(r, scope) for r in _dedup_rows(base_rows)]
+    base_rows = [_annotate_row_views_and_workflow(r, scope, can_instantiate_recipe=can_instantiate_recipe)
+                 for r in _dedup_rows(base_rows)]
 
     # Narrow from unified base set by `kind`
     if kind == "all":
@@ -1213,17 +1232,16 @@ def query(conn, run_id, brief, args, inputs):
             slot_specs = row.get("input_slot_specs") or []
             opt_set = {s["role"] for s in slot_specs if isinstance(s, dict) and s.get("optional")}
             p_defaults = dict(spec.get("parameter_defaults") or {}) if isinstance(spec, dict) else {}
+            refs = {role: f"<{'optional_' if role in opt_set else ''}artifact_ref:{role}>" for role in roles}
             dispatch_example = {
                 "op": "add_node",
                 "capability": row["reference"],
-                "inputs": {
-                    role: (f"<optional_artifact_ref:{role}>" if role in opt_set else f"<artifact_ref:{role}>")
-                    for role in roles
-                } if roles else [],
+                "inputs": ([{"role": role, "ref": ref} for role, ref in refs.items()]
+                           if harness_policy.named_method_inputs(inputs) else refs or []),
                 "parameters": p_defaults,
                 "question": "<scientific question>",
             }
-        extra_meta = {}
+        extra_meta = {"entry": row["entry"]} if row["kind"] == "recipe" and "entry" in row else {}
         for k in (
             "views", "taxonomy_paths", "object_tags", "produces", "acts_on",
             "input_slot_specs", "resource_form", "implementation_mode", "step_purposes",
@@ -1318,6 +1336,8 @@ def query(conn, run_id, brief, args, inputs):
             "executable_workflow", "linked_knowledge", "runnable_entry",
             "selection_weight", "selection_tier", "default_route",
         ) if key in row}
+        if row["kind"] == "recipe" and "entry" in row:
+            summary["entry"] = row["entry"]
         summary.update(
             purpose=str(row.get("purpose", ""))[:160],
             execution_granted=row.get("execution_granted", row["status"] == "available"),

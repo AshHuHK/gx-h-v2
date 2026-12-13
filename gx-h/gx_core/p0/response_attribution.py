@@ -47,7 +47,7 @@ class _Turn:
 # Only stable public classifications can leave the private reply. Never copy
 # callback messages, arguments, exception text or candidate parameter values.
 _REASONS = frozenset({
-    "invalid_parameter", "unexpected_inputs", "missing_input_role", "unknown_input_role",
+    "invalid_parameter", "unexpected_inputs", "missing_input_role", "unknown_input_role", "ambiguous_field_alias",
     "input_contract_mismatch", "prerequisite_missing", "prerequisite_blocked", "field_spelling_error",
     "selection_required", "branch_selection_required", "invalid_output_selector", "conflicting_input_output",
     "DECISION_OBJECT_REQUIRED", "module_call_budget_missing", "subagent_readonly_catalog",
@@ -64,13 +64,19 @@ def _diagnostic(observed, disposition, arguments):
     info = observed.get("details") or {}
     reason = info.get("reason") or info.get("category")
     field = info.get("public_field") or info.get("field")
+    # Only the native projection can supply a typed correction. Ignore lookalike callback details.
+    from .claim_feedback import Correction
+    correction = observed.get("correction")
+    reason = reason if isinstance(reason, str) and reason in _REASONS else None
+    field = field if isinstance(field, str) and _FIELD.fullmatch(field) else None
+    if route == "v6_native" and isinstance(correction, Correction):
+        reason, field = correction.reason, correction.field
     profile = json.loads(bound.get("effective_profile_json") or "{}") or {}
     # A verified child belongs to a seat but its effective menu was not observed.
     digest = profile.get("dynamic_tools_sha256") if route != "native_child" else None
     return json.dumps({
         "path": route, "code": observed.get("code", disposition),
-        "reason": reason if isinstance(reason, str) and reason in _REASONS else None,
-        "field": field if isinstance(field, str) and _FIELD.fullmatch(field) else None,
+        "reason": reason, "field": field,
         "stage": info.get("validation_stage") if info.get("validation_stage") in
                  ("manifest", "validate", "bind", "tool", "dependencies") else None,
         "root_key": bound.get("root_key"), "role": bound.get("role"),

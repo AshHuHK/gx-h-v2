@@ -493,6 +493,9 @@ def _results(conn, run, claim, reg, through, *, require_acquisition=False, timel
             if not matches:
                 gaps.append({"kind": "no_individual_material_attribution", "event_id": eid, "artifact_ref": ref})
                 continue
+        if reading and reading.get("scope_issue"):
+            gaps.append({"kind": reading["scope_issue"], "event_id": eid, "artifact_ref": ref})
+            continue
         if reading:
             from .v622_measurement import comparison_value
             passed = COMPARISONS[pred["operator"]](comparison_value(reading), Decimal(str(pred["threshold"])))

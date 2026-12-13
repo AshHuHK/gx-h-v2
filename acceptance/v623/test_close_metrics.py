@@ -128,9 +128,8 @@ class EndpointClose(unittest.TestCase):
                                   "read_call": "source-page", "citation": citation, "metric": metric,
                                   "report_ref": receipt["report_ref"], "lead_turn": lead.turn})
 
-    def test_report_rejects_unreceived_forged_misbound_rows_and_unregistered_number(self):
-        for case in ("unreceived", "forged", "wrong-source", "foreign-run", "undeclared-finding-source", "number-in-step",
-                     "number-in-finding"):
+    def test_report_rejects_unreceived_forged_or_misbound_rows(self):
+        for case in ("unreceived", "forged", "wrong-source", "foreign-run", "undeclared-finding-source"):
             with self.subTest(case=case):
                 _, (s, _, _, _, output, worker) = self.measured()
                 page = self.read_page(s, worker, output, 0, "source-page", acknowledge=case != "unreceived")
@@ -153,21 +152,13 @@ class EndpointClose(unittest.TestCase):
                 if case in {"wrong-source", "undeclared-finding-source"}:
                     s.call(worker, "gx_read_artifact", {"ref": s.materials[0], "operation_key": "original"}, "original")
                     payload["artifact_refs"] = [output, s.materials[0]]
-                if case in {"undeclared-finding-source", "number-in-finding"}:
+                if case == "undeclared-finding-source":
                     text = "This reading " + citation + " establishes the reported selection."
-                    refs = [output]
-                    if case == "undeclared-finding-source":
-                        refs = [s.materials[0]]
-                    else:
-                        text += " Coverage is 149/164."
-                    payload["findings"] = [{"text": text, "source_refs": refs}]
+                    payload["findings"] = [{"text": text, "source_refs": [s.materials[0]]}]
                 elif case == "forged":
                     payload["gaps"] = ["Clarify the source of " + citation + "."]
                 else:
-                    text = "Recheck the selection in " + citation + "."
-                    if case == "number-in-step":
-                        text += " Coverage is 149/164."
-                    payload["next_steps"] = [text]
+                    payload["next_steps"] = ["Recheck the selection in " + citation + "."]
                 pointer = ("/findings/0/text" if payload["findings"] else
                            "/gaps/0" if payload["gaps"] else "/next_steps/0")
                 # A complete report needs a substantive item independently of its next step.
@@ -176,6 +167,51 @@ class EndpointClose(unittest.TestCase):
                     s.report(worker, output, key="invalid-" + case, **payload)
                 self.assertEqual(rejection.exception.details.get("pointer"), pointer)
                 self.assertFalse(s.rows("SELECT 1 FROM v62_module_reports WHERE run_id=?", s.run_id))
+
+    def test_unregistered_numbers_remain_author_prose_not_verified_measurements(self):
+        for case in ("number-in-step", "number-in-finding"):
+            with self.subTest(case=case):
+                _, (s, assets, _, _, output, worker) = self.measured()
+                page = self.read_page(s, worker, output, 0, "source-page")
+                row, = page["endpoint_rows"]
+                source, = page["verified_metrics"]
+                citation = output + "#" + row["key"]
+                self.assertEqual((row["cite"], row["value"]), (citation, "49/164 (0.299)"))
+                findings, steps = [], []
+                if case == "number-in-finding":
+                    text = "This reading " + citation + " establishes the reported selection. Coverage is 149/164."
+                    findings.append({"text": text, "source_refs": [output]})
+                else:
+                    steps.append("Recheck the selection in " + citation + ". Coverage is 149/164.")
+                receipt = s.report(worker, output, key=case, findings=findings, next_steps=steps,
+                                   metric_refs=[{"artifact_ref": output, "metric_id": "coverage"}])
+                report = assets.read_json(receipt["report_ref"])
+
+                # Live science retains the author's wording separately from the named measurement.
+                notes = report["qualitative_notes"]
+                self.assertEqual(notes["status"], "UNVERIFIED")
+                self.assertEqual((notes["findings"], notes["next_steps"]), (findings, steps))
+                self.assertEqual(report["next_steps"], steps)
+                locations = {key for key, value in report.items() if "149/164" in json.dumps(value)}
+                self.assertEqual(locations, {"qualitative_notes", "next_steps"} if steps else {"qualitative_notes"})
+
+                self.assertEqual(report["verified_metrics"], [source])
+                self.assertEqual(report["metrics"], [source])
+                reading, = report["formal_readings"]
+                self.assertEqual((reading["source_ref"], reading["cite"], reading["metric_ref"]),
+                                 (output, citation, source["metric_ref"]))
+                self.assertEqual((reading["operands"]["numerator"], reading["operands"]["denominator"],
+                                  reading["display"]), (49, 164, "49/164 (0.299)"))
+                finding, = report["findings"]
+                self.assertEqual((finding["metric_refs"], finding["source_refs"], finding["text"]),
+                                 ([source["metric_ref"]], [output], "coverage = 49/164 (0.299)."))
+
+                lead, _, shown = report_fixture.ReportEvidence.delivered_report(self, s, receipt)
+                published = self.read_page(s, lead, receipt["report_ref"], 0, "read-report")
+                expected = {**row, "cite": receipt["report_ref"] + "#" + row["key"]}
+                self.assertEqual(shown["endpoint_rows"], [expected])
+                self.assertEqual(published["endpoint_rows"], [expected])
+                self.assertEqual(published["verified_metrics"], [source])
 
     def test_registered_mask_leads_in_a_tight_real_report(self):
         from acceptance.v623.test_decision_action import comparison_open
@@ -313,7 +349,7 @@ class EndpointClose(unittest.TestCase):
                 params = {"tool": v6_native.DECIDE, "namespace": "gx", "callId": f"bounded-{count}",
                           "threadId": lead.thread, "turnId": lead.turn, "arguments": {"decision": decision}}
 
-                def verify(call, pool_id=None):
+                def verify(call, *, pool_id=None, observation=None):
                     return v623_endpoint_use.verify(s.conn, {"task_id": lead.task_id}, root, lead.turn,
                         call["arguments"]["decision"], (registered, {}), closing=True)
 

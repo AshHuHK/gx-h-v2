@@ -34,7 +34,7 @@ def acquired(sample, **more):
 
 
 def start_series_goal(case, conn, tmp, *, effort="quick", run_key="mixed", readings=None, extra_files=(),
-                      historical_replay=False, module_policy=None, extra_spec=None):
+                      historical_replay=False, module_policy=None, extra_spec=None, extra_plugins=()):
     deployment = tmp / "release"
     installed = deployment / "plugins/installed"
     shutil.copytree(config.CONFIG_DIR, deployment / "config")
@@ -42,7 +42,8 @@ def start_series_goal(case, conn, tmp, *, effort="quick", run_key="mixed", readi
     (deployment / "adapters").symlink_to(config.HARNESS_ROOT / "adapters", target_is_directory=True)
     catalog = deployment / "config/workflow_packages.json"
     catalog.write_text('{"plugins":[]}')
-    plugin_cli._install(FIXTURE, package_digest(FIXTURE), installed, catalog)
+    for pkg in (FIXTURE, *extra_plugins):
+        plugin_cli._install(pkg, package_digest(pkg), installed, catalog)
     case.enterContext(patch.object(config, "HARNESS_ROOT", deployment))
     case.enterContext(patch.object(config, "CONFIG_DIR", deployment / "config"))
     case.enterContext(patch.object(capability_manifest, "HARNESS_ROOT", deployment))

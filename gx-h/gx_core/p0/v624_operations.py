@@ -92,6 +92,7 @@ _OTHER_OP_FIELD_ALIASES = {
 }
 
 _LIST_TARGET_FIELDS = frozenset({"inputs", "depends_on", "evidence_refs", "metric_refs", "claim_refs"})
+_INPUT_ALIASES = {"name": "role", "port": "role", "artifact_ref": "ref", "node": "ref", "id": "ref"}
 
 
 def _apply_alias_map(obj, alias_map, *, field_prefix=""):
@@ -121,11 +122,13 @@ def _apply_alias_map(obj, alias_map, *, field_prefix=""):
             candidates.append((rk, val))
         # Ensure all supplied spellings agree; refuse ambiguous conflict rather than guessing!
         first_val = candidates[0][1]
-        if any(v != first_val for _, v in candidates[1:]):
+        conflict = next((key for key, value in candidates[1:] if value != first_val), None)
+        if conflict is not None:
             raise SchemaInvalid(
                 f"Conflicting values supplied for {field_prefix}{target} via aliases {[k for k, _ in candidates]}",
                 details={
-                    "field": f"{field_prefix}{target}",
+                    "field": f"{field_prefix}{candidates[0][0]}",
+                    "other_field": f"{field_prefix}{conflict}",
                     "reason": "ambiguous_field_alias",
                     "conflicting_fields": [k for k, _ in candidates],
                 },
@@ -227,7 +230,8 @@ def canonical_labels(body):
     return edited if edited is not None else body
 
 
-def _normalize_named_inputs(conn, run_id, op, index, *, scope_info=None, working_plan_policy=False, node_role_orders=None):
+def _normalize_named_inputs(conn, run_id, op, index, *, scope_info=None, working_plan_policy=False,
+                            node_role_orders=None, caller_positions=None):
     """Normalize {role: artifact_ref} or [{role, artifact_ref}] inputs into argv_template role order.
 
     Supports omitting optional roles at any position (trailing or middle) while preserving
@@ -242,7 +246,15 @@ def _normalize_named_inputs(conn, run_id, op, index, *, scope_info=None, working
     cap = op.get("capability")
     if not isinstance(cap, str) or not cap.strip():
         return None
-    if "@" not in cap and scope_info is not None:
+    named = isinstance(raw, dict) or (isinstance(raw, list) and any(isinstance(item, dict) for item in raw))
+    # The internal graph only accepts positional strings. A named call must resolve
+    # its method first or the wire check will blame the caller's valid input syntax.
+    if named and scope_info is not None:
+        if "@" not in cap or cap not in scope_info["enabled"]:
+            cap, options, _ = _scoped_method(conn, run_id, scope_info, cap, index)
+            if cap is None:
+                _require_selection([{"field": f"ops[{index}].capability", "options": options}])
+    elif "@" not in cap and scope_info is not None:
         from . import atomic_select
         resolved, _, _ = atomic_select.resolve_capability_ref(cap, scope_info, conn=conn, run_id=run_id)
         if resolved is not None:
@@ -250,6 +262,8 @@ def _normalize_named_inputs(conn, run_id, op, index, *, scope_info=None, working
     try:
         method = _manifest_for_cap(conn, cap, scope_info=scope_info)
     except Exception:
+        if named and scope_info is not None:
+            raise
         return None
 
     ordered_roles = manifest.ordered_input_roles(method)
@@ -286,16 +300,19 @@ def _normalize_named_inputs(conn, run_id, op, index, *, scope_info=None, working
         pairs = [(k.strip(), v.strip(), None, None) for k, v in raw.items()]
     elif isinstance(raw, list) and raw and all(isinstance(item, dict) for item in raw):
         for source_index, item in enumerate(raw):
-            role = item.get("role") or item.get("name") or item.get("port")
-            ref = item.get("artifact_ref") or item.get("ref") or item.get("node") or item.get("id")
+            prefix = f"ops[{index}].inputs[{source_index}]."
+            item, _ = _apply_alias_map(
+                {k: v.strip() if isinstance(v, str) else v for k, v in item.items()},
+                _INPUT_ALIASES, field_prefix=prefix)
+            role, ref = item.get("role"), item.get("ref")
             out_port = item.get("output")
             if not (isinstance(role, str) and role.strip() and isinstance(ref, str) and ref.strip()):
                 return None
-            field = f"ops[{index}].inputs[{source_index}].output"
+            field = prefix + "output"
             if "output" in item and not (isinstance(out_port, str) and out_port.strip()):
                 raise SchemaInvalid("An output selector must be a nonempty string",
                                     details={"reason": "invalid_output_selector", "field": field})
-            pairs.append((role.strip(), ref.strip(), out_port.strip() if out_port else None, field))
+            pairs.append((role, ref, out_port, source_index))
     else:
         return None
 
@@ -314,21 +331,21 @@ def _normalize_named_inputs(conn, run_id, op, index, *, scope_info=None, working
         )
     by_role = {}
     unmatched_pairs = []
-    for role, ref, out_port, field in pairs:
+    for role, ref, out_port, source_index in pairs:
         if role in ordered_roles:
             if role in by_role:
                 raise SchemaInvalid(
                     f"Duplicate input role {role!r} for {cap}",
                     details={"field": f"ops[{index}].inputs", "capability": cap, "declared_input_roles": ordered_roles},
                 )
-            by_role[role] = (ref, out_port, field)
+            by_role[role] = (ref, out_port, source_index)
         else:
-            unmatched_pairs.append((role, ref, out_port, field))
+            unmatched_pairs.append((role, ref, out_port, source_index))
 
     if unmatched_pairs:
         remaining_roles = [r for r in ordered_roles if r not in by_role]
         still_unmatched = []
-        for role, ref, out_port, field in unmatched_pairs:
+        for role, ref, out_port, source_index in unmatched_pairs:
             norm = role.lower().replace("-", "_")
             candidates = [
                 d for d in remaining_roles
@@ -338,7 +355,7 @@ def _normalize_named_inputs(conn, run_id, op, index, *, scope_info=None, working
             ]
             if len(candidates) == 1:
                 chosen = candidates[0]
-                by_role[chosen] = (ref, out_port, field)
+                by_role[chosen] = (ref, out_port, source_index)
                 remaining_roles.remove(chosen)
             else:
                 still_unmatched.append(role)
@@ -366,7 +383,8 @@ def _normalize_named_inputs(conn, run_id, op, index, *, scope_info=None, working
             required = set(desc.get("required_governed_roles") or ())
             # Only a versioned compatibility adapter may identify a placeholder.
             # Never fill anonymous holes with the first input of an arbitrary method.
-            contract = goal_plugins.science_contract(provider, cap) or {}
+            contract = (goal_plugins.science_contract(provider, cap) or {}
+                        if goal_plugins.declared_contract(provider, cap) is None else {})
             gap, source = contract.get("criteria_role"), contract.get("target_role")
             if gap in ordered_roles and gap not in by_role and source in by_role:
                 if any(r in by_role for r in ordered_roles[ordered_roles.index(gap) + 1:]):
@@ -390,6 +408,10 @@ def _normalize_named_inputs(conn, run_id, op, index, *, scope_info=None, working
     requested_named = {r: by_role[r][0] for r in roles if r in by_role}
     if node_role_orders is not None and isinstance(op.get("node"), str):
         node_role_orders[op["node"]] = roles
+    if caller_positions is not None:
+        for pos, role in enumerate(roles):
+            if role in by_role and by_role[role][2] is not None:
+                caller_positions[index, pos] = by_role[role][2]
     ports = _merge_output_selectors(op, index, roles, by_role)
     return ordered_refs, ports, requested_named
 
@@ -403,11 +425,12 @@ def _merge_output_selectors(op, index, roles, by_role):
     merged = []
     for pos, port in enumerate(explicit):
         if isinstance(port, dict) and type(port.get("index")) is int and port["index"] in selected:
-            expected, field = selected.pop(port["index"])
+            expected, source_index = selected.pop(port["index"])
             if port.get("output") != expected:
                 raise SchemaInvalid("Conflicting output selectors for one input", details={
                     "reason": "conflicting_input_output", "input_index": port["index"],
-                    "field": f"ops[{index}].input_ports[{pos}].output", "other_field": field,
+                    "field": f"ops[{index}].input_ports[{pos}].output",
+                    "other_field": f"ops[{index}].inputs[{source_index}].output",
                     "requested_output": port.get("output"), "inline_output": expected,
                 })
         merged.append(port)
@@ -425,6 +448,7 @@ def prepare_shorthand(
     named_inputs_out=None,
     node_role_orders=None,
     source_indices_out=None,
+    caller_positions=None,
 ):
     """Resolve unambiguous mechanical shorthands before wire shape validation.
 
@@ -477,6 +501,7 @@ def prepare_shorthand(
                     index,
                     scope_info=scope_info,
                     working_plan_policy=working_plan_policy, node_role_orders=node_role_orders,
+                    caller_positions=caller_positions,
                 )
                 if converted is not None:
                     ordered_refs, extra_ports, requested_named = converted
@@ -724,9 +749,38 @@ def _probe_budget(conn, allowed, jobs, *, scope_info=None, run_id=None):
     return dict(totals)
 
 
-def _probe_fields(conn, run_id, snapshot, ops, allowed, local, *, scope_info=None, routing_receipts_out=None):
+def _scoped_method(conn, run_id, scope_info, cap, index):
+    from . import atomic_select
+    receipt = {}
+    resolved, options, refusal = atomic_select.resolve_capability_ref(
+        cap, scope_info, conn=conn, run_id=run_id, receipt_out=receipt
+    )
+    if resolved is not None or (refusal == "selection_required" and options):
+        return resolved, options, receipt
+    details = {"capability": cap, "field": f"ops[{index}].capability"}
+    if refusal == "banned":
+        raise ScopeDenied(f"Current human intent forbids method {cap}", details=details)
+    if refusal == "explicitly_disabled":
+        raise ScopeDenied(f"Method {cap} was explicitly disabled and cannot be auto-selected",
+                          details=dict(details, reason="capability_disabled"))
+    if refusal == "no_verified_default_version":
+        raise ScopeDenied(
+            f"No verified default version is available for {cap}; visible version(s) failed admission verification",
+            details=dict(details, reason=refusal, gap_report=receipt.get("gap_report")),
+        )
+    raise ScopeDenied("Capability is outside the assigned method catalog", details=details)
+
+
+def _require_selection(choices):
+    first = choices[0]
+    raise SchemaInvalid("Choose the scientific inputs or outputs listed in choices", details={
+        "reason": "selection_required", "field": first["field"], "options": first["options"], "choices": choices})
+
+
+def _probe_fields(conn, run_id, snapshot, ops, allowed, local, *, scope_info=None, routing_receipts_out=None,
+                  caller_positions=None):
     """Resolve only references whose identity follows from this actor's visible choices."""
-    from . import atomic_select, catalog_index
+    from . import catalog_index
     choices, producers = [], {}
     wanted = {ref for op in ops if op.get("op") == "add_node" for ref in op.get("inputs", ())}
     own_branch = snapshot.get("module", {}).get("branch_id")
@@ -749,36 +803,13 @@ def _probe_fields(conn, run_id, snapshot, ops, allowed, local, *, scope_info=Non
         cap = op["capability"]
         orig_cap = cap
         if scope_info is not None:
-            receipt: dict = {}
-            resolved, cap_options, refusal = atomic_select.resolve_capability_ref(
-                cap, scope_info, conn=conn, run_id=run_id, receipt_out=receipt
-            )
-            if resolved is not None:
-                cap = op["capability"] = resolved
-                if routing_receipts_out is not None and receipt:
-                    routing_receipts_out[op["node"]] = dict(receipt)
-            elif refusal == "selection_required" and cap_options:
+            resolved, cap_options, receipt = _scoped_method(conn, run_id, scope_info, cap, index)
+            if resolved is None:
                 choices.append({"field": f"ops[{index}].capability", "options": cap_options})
                 continue
-            elif refusal == "banned":
-                raise ScopeDenied(f"Current human intent forbids method {cap}", details={"capability": cap})
-            elif refusal == "explicitly_disabled":
-                raise ScopeDenied(
-                    f"Method {cap} was explicitly disabled and cannot be auto-selected",
-                    details={"reason": "capability_disabled", "capability": cap},
-                )
-            elif refusal == "no_verified_default_version":
-                gap_report = receipt.get("gap_report") if isinstance(receipt, dict) else {}
-                raise ScopeDenied(
-                    f"No verified default version is available for {cap}; visible version(s) failed admission verification",
-                    details={
-                        "reason": "no_verified_default_version",
-                        "capability": cap,
-                        "gap_report": gap_report,
-                    },
-                )
-            else:
-                raise ScopeDenied("Capability is outside the assigned method catalog", details={"capability": cap})
+            cap = op["capability"] = resolved
+            if routing_receipts_out is not None and receipt:
+                routing_receipts_out[op["node"]] = receipt
         else:
             if "@" not in cap:
                 options = sorted(k for k in effective_allowed if k.rpartition("@")[0] == cap)
@@ -859,12 +890,15 @@ def _probe_fields(conn, run_id, snapshot, ops, allowed, local, *, scope_info=Non
             if len(names) == 1:
                 op.setdefault("input_ports", []).append({"index": i, "output": names[0]})
             elif names:
-                choices.append({"field": f"{prefix}.input_ports[{i}]", "producer": ref,
-                                "options": names, "input_index": i})
+                source = (caller_positions or {}).get((index, i))
+                field = f"{prefix}.inputs[{source}].output" if source is not None else f"{prefix}.input_ports[{i}]"
+                choices.append({"field": field, "producer": ref, "options": names,
+                                "input_index": source if source is not None else i})
     return choices
 
 
-def normalize(conn, task, goal, body, *, module=None, scope_info=None, routing_receipts_out=None):
+def normalize(conn, task, goal, body, *, module=None, scope_info=None, routing_receipts_out=None,
+              caller_positions=None):
     decision = deepcopy(body)
     if not isinstance(decision, dict) or not isinstance(decision.get("ops"), list):
         raise SchemaInvalid("Supply the decision's operations in ops")
@@ -908,6 +942,7 @@ def normalize(conn, task, goal, body, *, module=None, scope_info=None, routing_r
             local,
             scope_info=scope_info,
             routing_receipts_out=routing_receipts_out,
+            caller_positions=caller_positions,
         )
         if modern
         else []
@@ -953,9 +988,7 @@ def normalize(conn, task, goal, body, *, module=None, scope_info=None, routing_r
             if len(candidates) > 1:
                 choices.extend({"field": f"ops[{i}].branch", "options": candidates} for i, op in enumerate(ops)
                                if op["op"] == "add_node" and "branch" not in op)
-            first = choices[0]
-            raise SchemaInvalid("Choose the scientific inputs or outputs listed in choices", details={
-                "reason": "selection_required", "field": first["field"], "options": first["options"], "choices": choices})
+            _require_selection(choices)
         for job in jobs:
             if "branch" not in job:
                 if len(candidates) != 1:

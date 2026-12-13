@@ -1,5 +1,6 @@
 """Bind exact installed capability providers to one Goal's explicit method grants."""
 
+from collections.abc import Mapping
 from functools import lru_cache
 import json
 
@@ -208,11 +209,22 @@ def method(conn, run_id, capability, *, historical=False, module_binding=None):
     return None
 
 
+def declared_contract(provider, capability):
+    """None means there is no hook. An empty mapping explicitly opts out."""
+    hook = getattr(provider, "science_contract", None)
+    if hook is None:
+        return None
+    value = hook(capability)
+    if not isinstance(value, Mapping):
+        raise SchemaInvalid(f"science_contract for {capability} must return an object")
+    return dict(value)
+
+
 def science_contract(provider, capability):
     """A worker's sealed contribution, or the versioned adapter for its released input format."""
     from adapters.scientific.method_contracts import compatible_contract
-    hook = getattr(provider, "science_contract", None)
-    return hook(capability) if hook else compatible_contract(capability)
+    declared = declared_contract(provider, capability)
+    return declared if declared is not None else compatible_contract(capability)
 
 
 def tools_for_catalog(rows):

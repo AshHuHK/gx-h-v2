@@ -5,6 +5,7 @@ from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 from pathlib import Path
+import re
 import sys
 import threading
 
@@ -153,6 +154,28 @@ def fixture_action(body, request_id):
             "input": source, "call_id": "grid-" + request_id}, info
 
 
+def native_ids(headers, body):
+    """Keep only explicit, unambiguous native UUIDs. Never infer a turn from request order."""
+    client = body.get("client_metadata")
+    client = client if isinstance(client, dict) else {}
+    sources = [client, *({"thread_id": value} for value in headers.get_all("thread-id", []))]
+    for raw in [*headers.get_all("x-codex-turn-metadata", []), client.get("x-codex-turn-metadata")]:
+        if isinstance(raw, str):
+            try:
+                raw = json.loads(raw)
+            except (ValueError, RecursionError):
+                continue
+        if isinstance(raw, dict):
+            sources.append(raw)
+    ids = {}
+    for key in ("thread_id", "turn_id"):
+        values = [s[key] for s in sources if s.get(key) is not None]
+        valid = values and all(isinstance(v, str) and re.fullmatch(
+            r"[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}", v) for v in values)
+        ids[key] = values[0] if valid and len(set(values)) == 1 else None
+    return ids
+
+
 class Peer(BaseHTTPRequestHandler):
     def log_message(self, *args):
         pass
@@ -168,38 +191,48 @@ class Peer(BaseHTTPRequestHandler):
         with self.server.lock:
             self.server.request_count += 1
             ident = f"fixture-{self.server.request_count}"
+        exclude = self.headers.get("x-codex-exclude", "absent")
         metadata = {"id": ident, "at_utc": datetime.now(timezone.utc).isoformat(), "model": body.get("model"),
+                    "exclude_class": exclude if exclude in ("tools", "tools,usage.attribution", "absent") else "other",
                     "reasoning_effort": (body.get("reasoning") or {}).get("effort"),
                     "gx_tools": sorted(name for name in wire_catalog(body)[1] if name.startswith("gx_")),
-                    "peer": self.client_address[0]}
+                    "peer": self.client_address[0], **native_ids(self.headers, body),
+                    "response_id": None, "sse_write_complete": False, "written_provider_tokens": None}
         try:
             item, detail = fixture_action(body, ident)
             metadata.update(detail)
         except Exception as exc:
-            metadata["error"] = f"{type(exc).__name__}: {exc}"
+            metadata["error"] = type(exc).__name__
             self.server.record(metadata)
             self.send_error(400, "Unexpected acceptance fixture input")
             return
         usage = {"input_tokens": 30, "output_tokens": 5, "total_tokens": 35}
         metadata["scripted_provider_tokens"] = usage["total_tokens"]
-        self.server.record(metadata)
         if (self.server.fault_enabled and metadata.get("tool") == "gx_submit_product"
                 and metadata.get("round") == 0 and metadata["output_kind"] == "science_assessment"):
             self.server.fault_enabled = False
+            metadata["held_for_disconnect"] = True
+            self.server.withheld_response_id = ident
             self.server.fault_ready.set()
-            self.server.fault_release.wait(timeout=20)
+            metadata["release_seen"] = self.server.fault_release.wait(timeout=20)
         events = [{"type": "response.created", "response": {"id": ident}},
                   {"type": "response.output_item.done", "item": item},
                   {"type": "response.completed", "response": {"id": ident, "usage": usage}}]
         raw = "".join("data: " + json.dumps(event) + "\n\n" for event in events).encode()
-        self.send_response(200)
-        self.send_header("Content-Type", "text/event-stream")
-        self.send_header("Content-Length", str(len(raw)))
-        self.end_headers()
+        metadata["response_id"] = events[-1]["response"]["id"]
         try:
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
             self.wfile.write(raw)
+            self.wfile.flush()
+            # A successful socket write does not establish that Codex consumed the SSE.
+            metadata.update(sse_write_complete=True, written_provider_tokens=usage["total_tokens"])
         except (BrokenPipeError, ConnectionResetError):
             pass
+        finally:
+            self.server.record(metadata)
 
 
 class FixtureServer(ThreadingHTTPServer):
@@ -210,6 +243,7 @@ class FixtureServer(ThreadingHTTPServer):
         self.request_count = 0
         self.trace = trace
         self.fault_enabled = False
+        self.withheld_response_id = None
         self.fault_ready = threading.Event()
         self.fault_release = threading.Event()
 

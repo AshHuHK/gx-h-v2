@@ -11,6 +11,8 @@ from .v62_evidence import _path, _record_at
 FIELDS = ("comparison_plan", "comparison_id", "disposition", "metric_refs", "affected_scope", "stop_reason")
 INCOMPLETE_STOPS = {"UNREAD_EVIDENCE", "INSUFFICIENT_DATA", "BUDGET", "TIME_LIMIT", "OPERATOR"}
 MAX_MISSING_FIELDS = 16
+CITATION_HELP = ("Use this turn's endpoint_rows[].cite for metric_refs. If absent, call "
+                 "gx_read_artifact(ref=artifact_ref, endpoint_offset=0) and follow next_endpoint_offset.")
 
 _SUBJECT_SCOPE_KEYS = (
     "sample",
@@ -72,7 +74,7 @@ _QUANT_VALUE_RE = re.compile(
     re.IGNORECASE,
 )
 _CJK_RE = re.compile(r"[\u3400-\u9fff]")
-def prepare(conn, task, *, metric_details=None):
+def prepare(conn, task, *, metric_details=None, checks=None):
     """Read immutable published outputs outside the writer, within the frozen task's scope."""
     from . import v623_endpoints
 
@@ -90,7 +92,7 @@ def prepare(conn, task, *, metric_details=None):
     by_source, aliases = {}, {}
     for row in rows:
         source = row["ref"]
-        metrics = v623_endpoints.registered(conn, rid, source)
+        metrics = v623_endpoints.registered(conn, rid, source, checks=checks)
         if not metrics:
             continue
         by_source[source] = {metric["metric_ref"] for metric in metrics}
@@ -102,7 +104,8 @@ def prepare(conn, task, *, metric_details=None):
     return by_source, aliases
 
 
-def resolve_delivered(conn, task, root, turn, decision, inventory, *, received_metrics=None, metric_details=None):
+def resolve_delivered(conn, task, root, turn, decision, inventory, *, received_metrics=None, metric_details=None,
+                      checks=None):
     """Resolve each selected wire key or unique delivered source#metric_id against its delivered source."""
     from . import v623_endpoints, v623_exposure
 
@@ -118,6 +121,8 @@ def resolve_delivered(conn, task, root, turn, decision, inventory, *, received_m
     source_metric_ids = {}
 
     def _metric_id_for(source, ref):
+        if checks is not None and (source, ref) in checks.rows:
+            return checks.rows[source, ref].get("metric_id")
         if metric_details and ref in metric_details:
             return metric_details[ref].get("metric_id")
         if source not in source_metric_ids:
@@ -156,7 +161,7 @@ def resolve_delivered(conn, task, root, turn, decision, inventory, *, received_m
                                  "options": sorted(choices)},
                     )
         if not matches:
-            raise ScopeDenied("Select a row delivered to this Lead, or read the source's endpoint page first",
+            raise ScopeDenied("Select a row delivered to this Lead. " + CITATION_HELP,
                               details={"reason": "endpoint_not_received", "field": "metric_refs",
                                        "citation": citation})
         if len(matches) > 1:
@@ -170,6 +175,8 @@ def resolve_delivered(conn, task, root, turn, decision, inventory, *, received_m
             raise SchemaInvalid("Select each concrete endpoint once",
                                 details={"reason": "duplicate_endpoint", "field": "metric_refs"})
         selected[ref] = delivered[key]
+        if metric_details is not None and checks is not None and key in checks.rows:
+            metric_details[ref] = checks.rows[key]
     if "metric_refs" in decision:
         decision["metric_refs"] = list(selected)
         decision["evidence_refs"] = list(dict.fromkeys([*decision["evidence_refs"],

@@ -592,10 +592,17 @@ def tool_specs(read_tools, brief=None, *, conn=None, run_id=None):
         catalog = deepcopy(catalog)
         context = next((spec for spec in catalog if spec["name"] == "gx_task_context"),None)
         if context:
-            context["description"] += (" Read the current peer findings, including folded forwards and original sources. "
-                "For earlier findings pass before_topic_event with the oldest displayed event_id, optionally research_topic.")
-            context["inputSchema"]["properties"].update(before_topic_event={"type":"integer","minimum":1},
-                                                        research_topic={"type":"string","minLength":1,"maxLength":128})
+            context["description"] += (
+                " Read the current peer findings, including folded forwards and original sources. "
+                "For earlier findings pass before_topic_event with snapshot_head_seq from the prior page token "
+                "(optionally research_topic); pass refresh_topics=true to start a fresh snapshot page."
+            )
+            context["inputSchema"]["properties"].update(
+                before_topic_event={"type": "integer", "minimum": 1},
+                snapshot_head_seq={"type": "integer", "minimum": 0},
+                research_topic={"type": "string", "minLength": 1, "maxLength": 128},
+                refresh_topics={"type": "boolean"},
+            )
     evidence_run = bool(brief and brief.get("research_evidence_version"))
     version = (brief or {}).get("evidence_policy")
     decision, claim = ((v62_native.evidence_tool(DECIDE, version), v62_native.evidence_tool(STAGE, version))
@@ -699,6 +706,48 @@ def acknowledged_brief(conn, root, turn_id):
     return None
 
 
+def _matching_topic_snapshot_heads(conn, row, *, topic, before_event):
+    """Recover the unique snapshot upper bound H from same-task, same-topic prior page receipts."""
+    matched: set[int] = set()
+    # 1. Same-task prior gx_task_context page receipts recorded in p0_root_calls.
+    for call_row in conn.execute(
+        """SELECT c.result_json FROM p0_root_calls c
+           JOIN p0_roots r ON r.thread_id = c.thread_id
+           WHERE r.run_id = ? AND r.task_id = ?""",
+        (row["run_id"], row["task_id"]),
+    ):
+        try:
+            body = json.loads(call_row["result_json"])
+        except (TypeError, ValueError):
+            continue
+        page_meta = body.get("research_topic_page") if isinstance(body, dict) else None
+        if (isinstance(page_meta, dict)
+                and page_meta.get("topic") == topic
+                and page_meta.get("before_topic_event") == before_event
+                and type(page_meta.get("snapshot_head_seq")) is int):
+            matched.add(page_meta["snapshot_head_seq"])
+    # 2. Initial frozen context preview (applies to unfiltered all-topic pages).
+    if topic is None:
+        ctx_row = conn.execute(
+            """SELECT rc.snapshot_json FROM v6_decision_tasks dt
+               JOIN research_contexts rc ON rc.context_ref = dt.context_ref AND rc.run_id = dt.run_id
+               WHERE dt.task_id = ? AND dt.run_id = ?""",
+            (row["task_id"], row["run_id"]),
+        ).fetchone()
+        if ctx_row and ctx_row["snapshot_json"]:
+            try:
+                snap = json.loads(ctx_row["snapshot_json"])
+            except (TypeError, ValueError):
+                snap = None
+            page_meta = snap.get("research_topic_page") if isinstance(snap, dict) else None
+            if (isinstance(page_meta, dict)
+                    and page_meta.get("topic") is None
+                    and page_meta.get("before_topic_event") == before_event
+                    and type(page_meta.get("snapshot_head_seq")) is int):
+                matched.add(page_meta["snapshot_head_seq"])
+    return matched
+
+
 def current_context(conn, row, *, topic_page=None):
     packet = brief(row)
     scope = packet.get("scope", "run")
@@ -716,16 +765,78 @@ def current_context(conn, row, *, topic_page=None):
         account = budgets.state(conn, budgets.budget_for(conn, run_id=row["run_id"]))
         current = {k: account[k] for k in ("limits", "spent", "reserved", "available")}
     if scope == "run":
-        from . import harness_policy, research_topics
+        from . import harness_policy, research_topics, v62_sources
         if harness_policy.enabled(packet):
             page = topic_page or {}
-            before, topic = page.get("before_topic_event"), page.get("research_topic")
-            if (set(page)-{"before_topic_event","research_topic"} or
-                    (before is not None and (type(before) is not int or before < 1)) or
-                    (topic is not None and (not isinstance(topic,str) or not 1<=len(topic)<=128))):
-                raise SchemaInvalid("Select a research_topic and/or a positive before_topic_event")
-            packet["research_topic_findings"] = research_topics.lead_preview(
-                conn,row["run_id"],packet["goal_version"],task_refs(conn,row),before_event=before,topic=topic)
+            allowed_keys = {"before_topic_event", "snapshot_head_seq", "research_topic", "refresh_topics"}
+            before = page.get("before_topic_event")
+            snap_head = page.get("snapshot_head_seq")
+            topic = page.get("research_topic")
+            refresh = page.get("refresh_topics", False)
+            if (set(page) - allowed_keys
+                    or (before is not None and (type(before) is not int or before < 1))
+                    or (snap_head is not None and (type(snap_head) is not int or snap_head < 0))
+                    or (topic is not None and (not isinstance(topic, str) or not 1 <= len(topic) <= 128))
+                    or type(refresh) is not bool):
+                raise SchemaInvalid(
+                    "Select research_topic, refresh_topics, snapshot_head_seq and/or a positive before_topic_event"
+                )
+            if refresh and (before is not None or snap_head is not None):
+                raise SchemaInvalid(
+                    "refresh_topics starts a fresh snapshot page; omit before_topic_event and snapshot_head_seq"
+                )
+            committed_head = v62_sources.head_seq(conn, row["run_id"])
+            if refresh:
+                resolved_head = committed_head
+                require_open = True
+            elif snap_head is not None:
+                if snap_head > committed_head:
+                    raise SchemaInvalid(
+                        f"snapshot_head_seq {snap_head} exceeds committed event head {committed_head}",
+                        details={
+                            "reason": "future_snapshot_head_seq",
+                            "snapshot_head_seq": snap_head,
+                            "committed_head_seq": committed_head,
+                        },
+                    )
+                resolved_head = snap_head
+                require_open = False
+            elif before is not None:
+                matched = _matching_topic_snapshot_heads(conn, row, topic=topic, before_event=before)
+                if len(matched) != 1:
+                    raise SchemaInvalid(
+                        "Topic pagination requires snapshot_head_seq from a prior page token or refresh_topics=true",
+                        details={
+                            "reason": "topic_page_snapshot_required",
+                            "before_topic_event": before,
+                            "research_topic": topic,
+                            "matched_snapshots": sorted(matched),
+                        },
+                    )
+                resolved_head = next(iter(matched))
+                require_open = False
+            else:
+                resolved_head = committed_head
+                require_open = True
+            task_ctx = conn.execute(
+                "SELECT context_ref FROM v6_decision_tasks WHERE task_id=? AND run_id=?",
+                (row["task_id"], row["run_id"]),
+            ).fetchone()
+            result = research_topics.lead_preview_page(
+                conn,
+                row["run_id"],
+                packet["goal_version"],
+                task_refs(conn, row),
+                snapshot_head_seq=resolved_head,
+                before_event=before,
+                topic=topic,
+                require_open=require_open,
+                context_ref=task_ctx["context_ref"] if (not require_open and task_ctx) else None,
+            )
+            packet["research_topic_findings"] = result["findings"]
+            packet["research_topic_page"] = {
+                k: result[k] for k in ("snapshot_head_seq", "before_topic_event", "has_more", "topic")
+            }
     return {**packet, "current_budget": current}
 
 

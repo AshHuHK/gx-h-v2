@@ -208,6 +208,8 @@ class TopicStudy(unittest.TestCase):
             self.assertEqual([p["entries"][0]["hint_id"] for p in (joined,replay,live)],
                              [first["hint_id"],second["hint_id"],third["hint_id"]])
             self.assertFalse(live["has_more"])
+            latest = self.call(self.lead,"gx_task_context",{"research_topic":"station coverage"})
+            self.assertEqual(latest["research_topic_findings"][0]["hint_id"],third["hint_id"])
             old = self.call(self.lead,"gx_task_context",{"before_topic_event":third["event_id"],
                                                         "research_topic":"station coverage"})
             self.assertEqual(old["research_topic_findings"][0]["hint_id"],second["hint_id"])

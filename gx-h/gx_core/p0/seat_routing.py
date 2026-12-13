@@ -2262,6 +2262,7 @@ def build_pinned_handoff_header(
 
     header = {
         "goal_version": brief.get("goal_version"),
+        **({"snapshot_head_seq": brief["snapshot_head_seq"]} if type(brief.get("snapshot_head_seq")) is int else {}),
         "goal_excerpt": _excerpt(brief.get("goal") or "", 360),
         "quantitative_commitments": [
             _compact_commitment(c) for c in (context_view.get("quantitative_commitments") or ())[:6]

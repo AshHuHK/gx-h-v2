@@ -258,7 +258,12 @@ def evidence_read(conn):
             conn.execute("PRAGMA query_only=OFF")
 
 
-def head_seq(conn):
+def head_seq(conn, run_id=None):
+    if run_id is not None:
+        return conn.execute(
+            "SELECT coalesce(max(event_id),0) FROM events WHERE run_id=?",
+            (run_id,),
+        ).fetchone()[0]
     return conn.execute("SELECT coalesce(max(event_id),0) FROM events").fetchone()[0]
 
 

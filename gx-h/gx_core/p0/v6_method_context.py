@@ -50,6 +50,7 @@ class MethodContext:
         self._refs = set(refs)
         self._visible_refs = visible_refs
         self.matched_refs = set()
+        self.published_refs = set()
         self.condition_inputs = {}
         self._assets = ArtifactService(conn)
 
@@ -156,6 +157,7 @@ class MethodContext:
         origin.update(source_role=source_role, method=self._method_reference)
         ref = science._publish(self._conn, self._run, folder, kind, value, evidence_origin=origin)
         self._refs.add(ref)
+        self.published_refs.add(ref)
         return ref
 
     def install_analysis_template(self, *, build_ref, capability, scripts, documents, expected_revision):

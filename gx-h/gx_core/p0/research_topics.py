@@ -153,17 +153,152 @@ def _originals(conn, run_id, refs):
     return list(found.values())
 
 
-def lead_preview(conn, run_id, goal_version, visible_refs, *, before_event=None, topic=None):
-    """Current author interpretations, their independent origins and cited materials."""
-    active = conn.execute("SELECT 1 FROM v6_goals WHERE run_id=? AND goal_version=? AND status='OPEN'",
-                          (run_id,goal_version)).fetchone()
-    if not active:
-        return []
-    messages = _messages(conn,run_id,goal_version,topic)
-    findings = _project(messages,set(visible_refs),0,replay=True,fold_cross_topic=topic is None)
+def _historical_goal_authorized(conn, run_id, goal_version, *, context_ref=None):
+    """Authorize a historical snapshot read against frozen contexts (survives later Goal increments)."""
+    if context_ref is not None:
+        ctx_row = conn.execute(
+            "SELECT snapshot_json FROM research_contexts WHERE context_ref=? AND run_id=?",
+            (context_ref, run_id),
+        ).fetchone()
+        if not ctx_row or not ctx_row["snapshot_json"]:
+            return None
+        try:
+            snap = json.loads(ctx_row["snapshot_json"])
+        except (TypeError, ValueError):
+            return None
+        if not isinstance(snap, dict) or snap.get("goal_version") != goal_version:
+            return None
+        task_row = conn.execute(
+            "SELECT visible_refs_json FROM v6_decision_tasks WHERE run_id=? AND context_ref=? LIMIT 1",
+            (run_id, context_ref),
+        ).fetchone()
+        if task_row and task_row["visible_refs_json"]:
+            try:
+                return set(json.loads(task_row["visible_refs_json"]))
+            except (TypeError, ValueError):
+                pass
+        refs = snap.get("evidence_refs")
+        return set(refs) if isinstance(refs, list) else set()
+    if conn.execute(
+        "SELECT 1 FROM v6_goals WHERE run_id=? AND goal_version=?",
+        (run_id, goal_version),
+    ).fetchone():
+        return True
+    if conn.execute(
+        "SELECT 1 FROM v6_decision_tasks WHERE run_id=? AND goal_version=? LIMIT 1",
+        (run_id, goal_version),
+    ).fetchone():
+        return True
+    if conn.execute(
+        "SELECT 1 FROM research_contexts WHERE run_id=? AND json_extract(snapshot_json,'$.goal_version')=? LIMIT 1",
+        (run_id, goal_version),
+    ).fetchone():
+        return True
+    return None
+
+
+def lead_preview_page(
+    conn,
+    run_id,
+    goal_version,
+    visible_refs,
+    *,
+    snapshot_head_seq=None,
+    before_event=None,
+    topic=None,
+    require_open=None,
+    context_ref=None,
+):
+    """Project all Goal topics as of snapshot upper bound H, then filter by topic and page bound P."""
+    from . import v62_sources
+
+    committed_head = v62_sources.head_seq(conn, run_id)
+    if snapshot_head_seq is None:
+        resolved_head = committed_head
+    else:
+        if type(snapshot_head_seq) is not int or snapshot_head_seq < 0 or snapshot_head_seq > committed_head:
+            raise SchemaInvalid(
+                f"snapshot_head_seq {snapshot_head_seq!r} exceeds committed event head {committed_head}",
+                details={
+                    "reason": "future_snapshot_head_seq",
+                    "snapshot_head_seq": snapshot_head_seq,
+                    "committed_head_seq": committed_head,
+                },
+            )
+        resolved_head = snapshot_head_seq
+
+    if require_open is None:
+        require_open = snapshot_head_seq is None
+    effective_visible = set(visible_refs)
+    if require_open:
+        if not conn.execute(
+            "SELECT 1 FROM v6_goals WHERE run_id=? AND goal_version=? AND status='OPEN'",
+            (run_id, goal_version),
+        ).fetchone():
+            return {
+                "findings": [],
+                "snapshot_head_seq": resolved_head,
+                "before_topic_event": None,
+                "has_more": False,
+                "topic": topic,
+            }
+    else:
+        auth = _historical_goal_authorized(conn, run_id, goal_version, context_ref=context_ref)
+        if auth is None:
+            return {
+                "findings": [],
+                "snapshot_head_seq": resolved_head,
+                "before_topic_event": None,
+                "has_more": False,
+                "topic": topic,
+            }
+        if isinstance(auth, set):
+            effective_visible = effective_visible & auth
+
+    # Always project all topics of the Goal up to H first so cross-topic parent chains,
+    # corrections, withdrawals and visibility rules settle before topic/page slicing.
+    messages = [m for m in _messages(conn, run_id, goal_version, None) if m["event_id"] <= resolved_head]
+    findings = _project(messages, effective_visible, 0, replay=True, fold_cross_topic=(topic is None))
+    if topic is not None:
+        findings = [m for m in findings if m["topic"] == topic]
     if before_event is not None:
         findings = [m for m in findings if m["event_id"] < before_event]
-    return findings[-PAGE_SIZE:]
+    has_more = len(findings) > PAGE_SIZE
+    page = findings[-PAGE_SIZE:]
+    oldest = page[0]["event_id"] if page else None
+    return {
+        "findings": page,
+        "snapshot_head_seq": resolved_head,
+        "before_topic_event": oldest,
+        "has_more": has_more,
+        "topic": topic,
+    }
+
+
+def lead_preview(
+    conn,
+    run_id,
+    goal_version,
+    visible_refs,
+    *,
+    snapshot_head_seq=None,
+    before_event=None,
+    topic=None,
+    require_open=None,
+    context_ref=None,
+):
+    """Current or snapshot-pinned author interpretations, independent origins and cited materials."""
+    return lead_preview_page(
+        conn,
+        run_id,
+        goal_version,
+        visible_refs,
+        snapshot_head_seq=snapshot_head_seq,
+        before_event=before_event,
+        topic=topic,
+        require_open=require_open,
+        context_ref=context_ref,
+    )["findings"]
 
 
 def _page(conn, member, topic, sub, messages, visible, *, consume):

@@ -125,7 +125,9 @@ def for_start(ctx, requested, references, *, module_catalog=None, required_provi
         if package:
             hooks = package.contributions.goal_methods.get(cap)
             if hooks and hooks.describe:
-                descriptor.update(hooks.describe(cap))
+                from ..capabilities.contract import CONTRACT_RESERVED_KEYS
+                extra = hooks.describe(cap) or {}
+                descriptor.update({k: v for k, v in extra.items() if k not in CONTRACT_RESERVED_KEYS})
             provider = {"plugin": _document(package.pin), "provider_closure": [_document(p) for p in pins]}
         catalog.append({**descriptor, **receipt, **provider})
         receipts.append(receipt)

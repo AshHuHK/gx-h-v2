@@ -1320,10 +1320,17 @@ def _brief(conn, run, goal, head, events, cursor, prior):
             if ce_refs:
                 brief["evidence_refs"] = list(dict.fromkeys([*brief["evidence_refs"], *ce_refs]))
     if harness_policy.enabled(brief):
-        from . import fault_triage, module_guidance, module_hierarchy, prerequisites, python_transform, research_topics
-        findings = research_topics.lead_preview(conn, rid, goal["goal_version"], brief["evidence_refs"])
-        if findings:
-            brief["research_topic_findings"] = findings
+        from . import fault_triage, module_guidance, module_hierarchy, prerequisites, python_transform, research_topics, v62_sources
+        snapshot_head = v62_sources.head_seq(conn, rid)
+        brief["snapshot_head_seq"] = snapshot_head
+        topic_page = research_topics.lead_preview_page(
+            conn, rid, goal["goal_version"], brief["evidence_refs"], snapshot_head_seq=snapshot_head, require_open=True
+        )
+        if topic_page["findings"]:
+            brief["research_topic_findings"] = topic_page["findings"]
+            brief["research_topic_page"] = {
+                k: topic_page[k] for k in ("snapshot_head_seq", "before_topic_event", "has_more", "topic")
+            }
         if prior is not None:
             cc = module_hierarchy.reconstruct_continuity_context(
                 conn,

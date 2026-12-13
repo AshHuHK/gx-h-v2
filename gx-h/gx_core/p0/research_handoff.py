@@ -145,10 +145,12 @@ def peers(conn, run_id, scope):
     return [dict(row) for row in rows]
 
 
-def inbox(conn, run_id, scope):
-    rows = [store.loads(row, "payload_json") for row in conn.execute(
-        "SELECT payload_json FROM events WHERE run_id=? AND kind='v62.module.peer_hint' AND subject_id=? "
-        "ORDER BY event_id", (run_id, scope))]
+def inbox(conn, run_id, scope, *, through_event=None):
+    sql = ("SELECT payload_json FROM events WHERE run_id=? AND kind='v62.module.peer_hint' AND subject_id=?"
+           + (" AND event_id<=?" if through_event is not None else "")
+           + " ORDER BY event_id")
+    params = (run_id, scope, through_event) if through_event is not None else (run_id, scope)
+    rows = [store.loads(row, "payload_json") for row in conn.execute(sql, params)]
     from . import harness_policy, research_topics
     if not rows or not harness_policy.active(conn,run_id):
         return rows

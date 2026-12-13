@@ -883,6 +883,17 @@ def commit_report(conn, plan):
                        report_sha256=plan.manifest.entries[0]["sha256"], source_refs=[s["artifact_ref"] for s in plan.bundle["sources"]])
         if produced_refs:
             receipt["produced_artifact_refs"] = produced_refs
+        frozen_task = plan.task
+        receipt.update(
+            v6_decisions.task_snapshot_audit(
+                conn,
+                rid,
+                frozen_task["task_id"],
+                frozen_task["context_ref"],
+                root=root,
+                scope=module["scope"],
+            )
+        )
         receipt["event_id"] = store.append_event(conn, run_id=rid, kind="v62.module.reported", actor=(
             identity["thread_id"] if identity else "GX"), subject_kind="module", subject_id=mid,
             payload=receipt, evidence_level="EXECUTION_OBSERVED")
@@ -1173,7 +1184,9 @@ def scoped_partial_progress(conn, bundle, visible, *, lead_event=None):
             progress["last_artifact_read"] = {"artifact_ref": op["source_refs"][0]}
     if lead_event is not None:
         from . import research_topics
-        hints = research_topics.lead_preview(conn, rid, bundle["goal_version"], readable, before_event=lead_event)
+        hints = research_topics.lead_preview(
+            conn, rid, bundle["goal_version"], readable, snapshot_head_seq=max(0, lead_event - 1)
+        )
         hint = next((item for item in reversed(hints) if item.get("sender_scope") == bundle["scope"]), None)
         if hint:
             progress["shared_hint"] = {k: hint[k] for k in ("hint_id", "topic")}

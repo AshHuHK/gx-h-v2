@@ -275,24 +275,21 @@ def _method_tag_values(method, key):
     return list(dict.fromkeys(values))
 
 
-def _builtin_manifest(root, cap):
-    rel = shipped.MANIFESTS.get(cap)
-    if not rel:
-        return None
-    try:
-        doc = json.loads((root / rel).read_bytes())
-        return doc.get("manifest") if isinstance(doc, dict) else None
-    except (OSError, ValueError, TypeError):
-        return None
-
-
 @lru_cache(maxsize=4)
 def _installed(root, directory, revisions, include_archived=False):
+    from ..capabilities import contract as capability_contract
+
     path = directory / "workflow_packages.json"
     catalog = Catalog(root / "plugins" / "installed", path, include_archived=include_archived)
     packages = loader.bootstrap(catalog.root, path, catalog.keys(), saved_digests=catalog.archived_digests)
     unavailable = ["@".join(key) for key in packages.failures]
-    builtins = {c["capability_version"]: c for c in v62_catalog._release_method_cards(unavailable=unavailable, with_dependencies=True)}
+    builtin_cards = v62_catalog._release_method_cards(
+        unavailable=unavailable, with_dependencies=True, with_manifest=True
+    )
+    builtin_manifests = {
+        c["capability_version"]: c.pop("_manifest", None) for c in builtin_cards
+    }
+    builtins = {c["capability_version"]: c for c in builtin_cards}
     rows = []
     skills = []
     provided = set()
@@ -345,7 +342,7 @@ def _installed(root, directory, revisions, include_archived=False):
                 if cap not in builtins or (package.contributions.workflows and cap not in package.contributions.goal_methods):
                     continue
                 card = builtins[cap]
-                method_manifest = _builtin_manifest(root, cap)
+                method_manifest = builtin_manifests.get(cap)
             else:
                 try:
                     bundle = shipped._package_bundle(package, ref)
@@ -379,20 +376,44 @@ def _installed(root, directory, revisions, include_archived=False):
                 provider_sha256=package.pin.digest,
                 native_entry=pkg_native_tax.get(cap),
             )
-            # Only legacy binders (without argv-level optional slots or a declared
-            # science_contract hook) may let taxonomy annotate optional roles outside
-            # the fixed argv (matching v624_operations.py:376-387).
-            if tax and "optional_input_roles" in tax:
-                argv_optional = manifest.optional_input_roles(method_manifest) if method_manifest is not None else set()
-                if (not (hooks and hooks.bind) or getattr(hooks, "science_contract", None) is not None
-                        or argv_optional):
-                    tax = {k: v for k, v in tax.items() if k != "optional_input_roles"}
-            opt_override = tax.get("optional_input_roles") if tax else None
+            # Project input slots strictly from the single compiled MethodContract (zero hook calls:
+            # never call hooks.describe() during catalog indexing so a broken plugin cannot block others).
+            # Companion taxonomy may not relax fixed slots outside the compiled contract.
+            grouped_summary = None
             if method_manifest is not None:
-                slot_specs = catalog_taxonomy.input_slot_specs(method_manifest, optional_roles_override=opt_override)
+                from adapters.scientific.legacy_slot_contracts import slot_rules_for
+
+                compat_rules = (
+                    slot_rules_for(
+                        cap,
+                        provider=provider,
+                        portable_sha256=card.get("portable_sha256"),
+                        provider_sha256=package.pin.digest,
+                    )
+                    if (hooks and hooks.bind)
+                    else {}
+                )
+                compiled = capability_contract.compile_contract(
+                    method_manifest,
+                    portable_sha256=card.get("portable_sha256"),
+                    provider=provider,
+                    provider_sha256=package.pin.digest,
+                    has_custom_bind=bool(hooks and hooks.bind),
+                    has_declared_science_contract=getattr(hooks, "science_contract", None) is not None,
+                    slot_rules=compat_rules,
+                )
+                slot_specs = compiled.catalog_slot_specs()
+                grouped_summary = compiled.grouped_inputs_summary()
+                if tax and "optional_input_roles" in tax:
+                    opt_roles = sorted(compiled.optional_roles)
+                    if opt_roles:
+                        tax = {**tax, "optional_input_roles": opt_roles}
+                    else:
+                        tax = {k: v for k, v in tax.items() if k != "optional_input_roles"}
             else:
-                opt_set = set(opt_override or ())
-                slot_specs = [{"role": r, "order": idx, "required": r not in opt_set, "optional": r in opt_set}
+                if tax and "optional_input_roles" in tax:
+                    tax = {k: v for k, v in tax.items() if k != "optional_input_roles"}
+                slot_specs = [{"role": r, "order": idx, "required": True, "optional": False}
                               for idx, r in enumerate(card.get("inputs", ()))]
             row_entry = dict(
                 card,
@@ -405,6 +426,7 @@ def _installed(root, directory, revisions, include_archived=False):
                 gx_capability_tags_zh=all_tags_zh,
                 capability_tags=capability_tags,
                 input_slot_specs=slot_specs,
+                **({"grouped_inputs": grouped_summary} if grouped_summary is not None else {}),
                 **({"names": terms["names"], "_prior_aliases": aliases} if terms else {}),
                 **({"catalog_kind": declared_kind} if declared_kind in ("research", "database") else {}),
             )
@@ -425,12 +447,18 @@ def _installed(root, directory, revisions, include_archived=False):
             provided.add(cap)
     for cap, card in builtins.items():
         if cap not in provided:
-            bm = _builtin_manifest(root, cap)
-            bm_slots = (catalog_taxonomy.input_slot_specs(bm) if bm is not None
-                        else [{"role": r, "order": idx, "required": True, "optional": False}
-                              for idx, r in enumerate(card.get("inputs", ()))])
+            bm = builtin_manifests.get(cap)
+            if bm is not None:
+                compiled_bm = capability_contract.compile_contract(bm, portable_sha256=card.get("portable_sha256"))
+                bm_slots = compiled_bm.catalog_slot_specs()
+                bm_grouped = compiled_bm.grouped_inputs_summary()
+            else:
+                bm_slots = [{"role": r, "order": idx, "required": True, "optional": False}
+                            for idx, r in enumerate(card.get("inputs", ()))]
+                bm_grouped = None
             rows.append(dict(card, provider=None, collections=[], aliases=[],
                              input_slot_specs=bm_slots,
+                             **({"grouped_inputs": bm_grouped} if bm_grouped is not None else {}),
                              gx_capability_tags=[], gx_capability_tags_zh=[], capability_tags=[]))
     methods = sorted(rows, key=lambda row: (_version_order(row["capability_version"]), _version_order(row["provider"] or "")))
     skills.sort(key=lambda row: (_version_order(row["reference"]), _version_order(row.get("provider") or "")))
@@ -935,7 +963,7 @@ def _method_rows(conn, run_id, brief, inputs, active_rows, *, reference=None):
             for tax_key in (
                 "views", "taxonomy_paths", "object_tags", "resource_form",
                 "implementation_mode", "step_purposes", "produces", "acts_on",
-                "taxonomy_source", "input_slot_specs", "default_route",
+                "taxonomy_source", "input_slot_specs", "grouped_inputs", "default_route",
                 "selection_weight", "selection_tier", "optional_input_roles",
                 "eval_card", "workflow_card",
             ):
@@ -1002,13 +1030,24 @@ def _input_status(row, materials, facts):
     missing = [role for role in roles if role not in available]
     missing_required = [role for role in required_roles if role not in available]
     missing_optional = [role for role in optional_roles if role not in available]
-    if not materials and roles:
+    grouped = row.get("grouped_inputs") if isinstance(row.get("grouped_inputs"), dict) else None
+    grouped_min = int(grouped.get("min_count", 1)) if grouped else 0
+    fixed_set = set(roles)
+    grouped_matched = [
+        m for m in materials
+        if isinstance(m, dict)
+        and isinstance(m.get("role"), str)
+        and m["role"] not in fixed_set
+        and manifest.GROUPED_ROLE.fullmatch(m["role"])
+    ]
+    missing_grouped = max(0, grouped_min - len(grouped_matched))
+    if not materials and (roles or grouped_min):
         status = "no_visible_materials"
-    elif missing_required:
+    elif missing_required or missing_grouped:
         status = "needs_mapping"
     elif missing_optional and not missing_required:
         status = "required_roles_match"
-    elif roles:
+    elif roles or grouped_min:
         status = "role_names_match"
     else:
         status = "no_fixed_roles"
@@ -1017,6 +1056,7 @@ def _input_status(row, materials, facts):
         "unmatched_roles": missing,
         "missing_required_roles": missing_required,
         "missing_optional_roles": missing_optional,
+        **({"missing_grouped_inputs": missing_grouped, "grouped_inputs": grouped} if grouped else {}),
     }
     if row.get("installation_status") == "unbound":
         return {**result, "domain": {"status": "unknown", "reason": "no_installed_provider"}}
@@ -1233,6 +1273,19 @@ def query(conn, run_id, brief, args, inputs, *, can_instantiate_recipe=False):
             opt_set = {s["role"] for s in slot_specs if isinstance(s, dict) and s.get("optional")}
             p_defaults = dict(spec.get("parameter_defaults") or {}) if isinstance(spec, dict) else {}
             refs = {role: f"<{'optional_' if role in opt_set else ''}artifact_ref:{role}>" for role in roles}
+            grouped = row.get("grouped_inputs") if isinstance(row.get("grouped_inputs"), dict) else None
+            if grouped:
+                gmin = max(1, int(grouped.get("min_count", 1)))
+                used_roles = set(refs)
+                added = 0
+                idx = 0
+                while added < gmin:
+                    grole = f"input_{chr(ord('A') + idx)}" if idx < 26 else f"input_{idx + 1}"
+                    idx += 1
+                    if grole not in used_roles:
+                        used_roles.add(grole)
+                        refs[grole] = f"<grouped_artifact_ref:{grole}>"
+                        added += 1
             dispatch_example = {
                 "op": "add_node",
                 "capability": row["reference"],
@@ -1244,7 +1297,7 @@ def query(conn, run_id, brief, args, inputs, *, can_instantiate_recipe=False):
         extra_meta = {"entry": row["entry"]} if row["kind"] == "recipe" and "entry" in row else {}
         for k in (
             "views", "taxonomy_paths", "object_tags", "produces", "acts_on",
-            "input_slot_specs", "resource_form", "implementation_mode", "step_purposes",
+            "input_slot_specs", "grouped_inputs", "resource_form", "implementation_mode", "step_purposes",
             "executable_workflow", "linked_knowledge", "runnable_entry",
             "selection_weight", "selection_tier", "default_route", "eval_card", "workflow_card",
         ):

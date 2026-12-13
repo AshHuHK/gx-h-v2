@@ -360,30 +360,6 @@ def matches_object_tag(row: dict[str, Any], object_tag: str | None) -> bool:
     return q in tags
 
 
-def input_slot_specs(
-    method_manifest: dict[str, Any] | None,
-    *,
-    optional_roles_override: list[str] | tuple[str, ...] | None = None,
-) -> list[dict[str, Any]]:
-    """Derive exact ordered required/optional input slot specifications from a method manifest."""
-    if not isinstance(method_manifest, dict):
-        return []
-    ordered = manifest.ordered_input_roles(method_manifest)
-    optional_roles = manifest.optional_input_roles(method_manifest)
-    if optional_roles_override:
-        optional_roles.update(r.strip() for r in optional_roles_override if isinstance(r, str))
-    specs = []
-    for idx, role in enumerate(ordered):
-        is_opt = role in optional_roles
-        specs.append({
-            "role": role,
-            "order": idx,
-            "required": not is_opt,
-            "optional": is_opt,
-        })
-    return specs
-
-
 def environment_readiness(
     conn: Any,
     deps: dict[str, Any] | None,

@@ -1,0 +1,699 @@
+"""Single compiled, domain-agnostic MethodContract and ordered named-input resolution.
+
+Compiled once from verified manifest bytes (plus optional version-pinned legacy
+slot compatibility declarations supplied by an external adapter). Never calls
+plugin runtime hooks during compilation or catalog projection, and never allows
+hooks.describe() to overwrite contract-reserved keys.
+"""
+from __future__ import annotations
+
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass
+from typing import Any
+
+from ..errors import SchemaInvalid
+from . import manifest as manifest_mod
+
+# Keys owned strictly by the compiled MethodContract; hooks.describe() may add
+# governance or prose annotations, never overwrite any of these keys.
+CONTRACT_RESERVED_KEYS: frozenset[str] = frozenset({
+    "inputs",
+    "outputs",
+    "method",
+    "limitations",
+    "applicable_domain",
+    "parameter_defaults",
+    "input_slot_specs",
+    "grouped_inputs",
+})
+
+
+@dataclass(frozen=True, slots=True)
+class SlotDefaultRule:
+    """Version-pinned rule for an optional fixed slot whose argv token lacks '?'."""
+
+    default_from: str | None = None
+    authorized_lookup: bool = False
+
+
+@dataclass(frozen=True, slots=True)
+class InputSlot:
+    role: str
+    order: int
+    required: bool
+    argv_optional: bool
+    default_from: str | None = None
+    authorized_lookup: bool = False
+
+
+@dataclass(frozen=True, slots=True)
+class GroupedInputSpec:
+    min_count: int = 1
+    max_count: int = 8
+    max_total_bytes: int = 1_048_576
+    max_fixed_bytes: int = 16_384
+    ordered_array: bool = False
+
+
+@dataclass(frozen=True, slots=True)
+class ParameterSpec:
+    name: str
+    required: bool
+    has_default: bool
+    default: Any = None
+    whole_token: bool = False
+    allow_negative: bool = False
+
+
+@dataclass(frozen=True, slots=True)
+class OutputSlot:
+    name: str
+    kind: str
+    optional: bool = False
+
+
+@dataclass(frozen=True, slots=True)
+class NamedInputEdge:
+    """One ordered named input binding edge.
+
+    ``origin`` distinguishes explicit caller supplies (``"explicit"``) from
+    contract-derived defaults (``"default_from:<role>"``) and authorized lookups
+    (``"authorized_lookup"``), eliminating value-counting heuristics.
+    """
+
+    role: str
+    ref: str
+    output: str | None = None
+    seq: int = 0
+    origin: str = "explicit"
+    source_ref: str | None = None
+
+    def as_dict(self) -> dict[str, Any]:
+        doc: dict[str, Any] = {"role": self.role, "ref": self.ref, "seq": self.seq}
+        if self.output is not None:
+            doc["output"] = self.output
+        if self.origin != "explicit":
+            doc["origin"] = self.origin
+        if self.source_ref is not None and self.source_ref != self.ref:
+            doc["source_ref"] = self.source_ref
+        return doc
+
+
+@dataclass(frozen=True, slots=True)
+class MethodContract:
+    capability_version: str
+    portable_sha256: str | None
+    provider: str | None
+    provider_sha256: str | None
+    fixed_slots: tuple[InputSlot, ...]
+    grouped_inputs: GroupedInputSpec | None
+    parameters: tuple[ParameterSpec, ...]
+    outputs: tuple[OutputSlot, ...]
+    has_custom_bind: bool = False
+    has_declared_science_contract: bool = False
+
+    @property
+    def ordered_fixed_roles(self) -> tuple[str, ...]:
+        return tuple(slot.role for slot in self.fixed_slots)
+
+    @property
+    def required_roles(self) -> tuple[str, ...]:
+        return tuple(slot.role for slot in self.fixed_slots if slot.required)
+
+    @property
+    def optional_roles(self) -> frozenset[str]:
+        return frozenset(slot.role for slot in self.fixed_slots if not slot.required)
+
+    def slot(self, role: str) -> InputSlot | None:
+        for item in self.fixed_slots:
+            if item.role == role:
+                return item
+        return None
+
+    def catalog_slot_specs(self) -> list[dict[str, Any]]:
+        specs: list[dict[str, Any]] = []
+        for slot in self.fixed_slots:
+            item: dict[str, Any] = {
+                "role": slot.role,
+                "order": slot.order,
+                "required": slot.required,
+                "optional": not slot.required,
+            }
+            if slot.default_from is not None:
+                item["default_from"] = slot.default_from
+            if slot.authorized_lookup:
+                item["authorized_lookup"] = True
+            specs.append(item)
+        return specs
+
+    def grouped_inputs_summary(self) -> dict[str, Any] | None:
+        if self.grouped_inputs is None:
+            return None
+        return {
+            "min_count": self.grouped_inputs.min_count,
+            "max_count": self.grouped_inputs.max_count,
+            "ordered_array": self.grouped_inputs.ordered_array,
+        }
+
+
+def _manifest_slot_rules(method_manifest: Mapping[str, Any]) -> dict[str, SlotDefaultRule]:
+    """Read native manifest-level slot defaults (if declared in signed manifest)."""
+    raw = method_manifest.get("input_slots")
+    if not isinstance(raw, Mapping):
+        return {}
+    rules: dict[str, SlotDefaultRule] = {}
+    for role, cfg in raw.items():
+        if not isinstance(role, str) or not isinstance(cfg, Mapping):
+            continue
+        default_from = cfg.get("default_from")
+        auth_lookup = bool(cfg.get("authorized_lookup", False))
+        if (isinstance(default_from, str) and default_from) or auth_lookup:
+            rules[role] = SlotDefaultRule(
+                default_from=default_from if isinstance(default_from, str) and default_from else None,
+                authorized_lookup=auth_lookup,
+            )
+    return rules
+
+
+def compile_contract(
+    method_manifest: Mapping[str, Any],
+    *,
+    portable_sha256: str | None = None,
+    provider: str | None = None,
+    provider_sha256: str | None = None,
+    has_custom_bind: bool = False,
+    has_declared_science_contract: bool = False,
+    slot_rules: Mapping[str, SlotDefaultRule] | None = None,
+    declared_required_roles: Sequence[str] = (),
+) -> MethodContract:
+    """Compile one immutable MethodContract strictly from verified manifest + explicitly supplied rules.
+
+    Pure and stateless: never mutates globals and never weakens roles declared required by
+    ``declared_required_roles`` (e.g. a plugin's ``required_governed_roles``).
+    """
+    cap = manifest_mod.capability_version(method_manifest)
+    ordered_roles = manifest_mod.ordered_input_roles(method_manifest)
+    argv_opt = manifest_mod.optional_input_roles(method_manifest)
+    argv_template = list((method_manifest.get("entry") or {}).get("argv_template") or ())
+    role_set = set(ordered_roles)
+    required_declared = {r for r in declared_required_roles if isinstance(r, str) and r in role_set}
+
+    # Native manifest rules take precedence over caller-supplied sealed-legacy compatibility rules;
+    # neither may weaken a role explicitly declared required by the plugin.
+    resolved_rules: dict[str, SlotDefaultRule] = {}
+    if slot_rules:
+        resolved_rules.update(slot_rules)
+    resolved_rules.update(_manifest_slot_rules(method_manifest))
+
+    fixed_slots: list[InputSlot] = []
+    for idx, role in enumerate(ordered_roles):
+        is_argv_opt = role in argv_opt
+        rule = None if role in required_declared else resolved_rules.get(role)
+        default_from = (
+            rule.default_from
+            if (rule and rule.default_from and rule.default_from in role_set and rule.default_from != role)
+            else None
+        )
+        auth_lookup = bool(rule and rule.authorized_lookup)
+        required = (role in required_declared) or not (is_argv_opt or default_from is not None or auth_lookup)
+        fixed_slots.append(
+            InputSlot(
+                role=role,
+                order=idx,
+                required=required,
+                argv_optional=is_argv_opt,
+                default_from=default_from,
+                authorized_lookup=auth_lookup,
+            )
+        )
+
+    grouped: GroupedInputSpec | None = None
+    if "{inputs.json}" in argv_template:
+        entry = method_manifest.get("entry") or {}
+        ordered_array = bool(entry.get("inputs_json_format") == "ordered_array")
+        grouped = GroupedInputSpec(ordered_array=ordered_array)
+
+    defaults = method_manifest.get("parameter_defaults") or {}
+    params: list[ParameterSpec] = []
+    for pname in manifest_mod.parameter_names(method_manifest):
+        has_def = pname in defaults
+        params.append(
+            ParameterSpec(
+                name=pname,
+                required=not has_def,
+                has_default=has_def,
+                default=defaults.get(pname),
+                whole_token=("{param." + pname + "}") in argv_template,
+                allow_negative=manifest_mod.allows_negative_number(method_manifest, pname),
+            )
+        )
+
+    outputs: list[OutputSlot] = []
+    for out in method_manifest.get("outputs") or ():
+        if isinstance(out, Mapping) and isinstance(out.get("name"), str):
+            req_flag = out.get("required")
+            is_opt = (not bool(req_flag)) if req_flag is not None else bool(out.get("optional", False))
+            outputs.append(
+                OutputSlot(
+                    name=out["name"],
+                    kind=str(out.get("kind") or "artifact"),
+                    optional=is_opt,
+                )
+            )
+
+    return MethodContract(
+        capability_version=cap,
+        portable_sha256=portable_sha256,
+        provider=provider,
+        provider_sha256=provider_sha256,
+        fixed_slots=tuple(fixed_slots),
+        grouped_inputs=grouped,
+        parameters=tuple(params),
+        outputs=tuple(outputs),
+        has_custom_bind=has_custom_bind,
+        has_declared_science_contract=has_declared_science_contract,
+    )
+
+
+def _next_grouped_role(used: set[str]) -> str:
+    idx = 0
+    while True:
+        if idx < 26:
+            name = f"input_{chr(ord('A') + idx)}"
+        else:
+            name = f"input_{idx + 1}"
+        idx += 1
+        if name not in used:
+            used.add(name)
+            return name
+
+
+def resolve_named_inputs(
+    contract: MethodContract,
+    raw_inputs: Any,
+    *,
+    field: str = "inputs",
+    allow_positional: bool = True,
+) -> tuple[NamedInputEdge, ...]:
+    """Validate and resolve named or legacy positional inputs against a compiled MethodContract.
+
+    - Explicit roles always take precedence.
+    - Missing slots with declared ``default_from`` fill from the source slot by role & source seq
+      with ``origin=f"default_from:{source}"`` (never by artifact value counting).
+    - Missing required slots without ``default_from`` or ``authorized_lookup`` raise SchemaInvalid.
+    - Returns edges ordered by fixed contract order first, then grouped inputs in exact call order.
+    """
+    cap = contract.capability_version
+    fixed_order = contract.ordered_fixed_roles
+    fixed_set = set(fixed_order)
+
+    parsed: list[tuple[str, str, str | None, int]] = []
+    if isinstance(raw_inputs, Mapping):
+        for seq, (role, val) in enumerate(raw_inputs.items()):
+            if not isinstance(role, str) or not role.strip():
+                raise SchemaInvalid(
+                    f"Invalid input role {role!r} for {cap}",
+                    details={"field": field, "reason": "invalid_input_role", "capability": cap},
+                )
+            if isinstance(val, Mapping):
+                ref = val.get("ref")
+                out_port = val.get("output")
+            else:
+                ref = val
+                out_port = None
+            if not isinstance(ref, str) or not ref:
+                raise SchemaInvalid(
+                    f"Input role {role!r} for {cap} requires a non-empty artifact reference",
+                    details={"field": field, "reason": "invalid_input_ref", "role": role, "capability": cap},
+                )
+            parsed.append((role, ref, out_port if isinstance(out_port, str) else None, seq))
+    elif isinstance(raw_inputs, Sequence) and not isinstance(raw_inputs, (str, bytes)):
+        if all(isinstance(item, Mapping) for item in raw_inputs):
+            for seq, item in enumerate(raw_inputs):
+                role = item.get("role")
+                ref = item.get("ref")
+                out_port = item.get("output")
+                if not isinstance(role, str) or not role.strip():
+                    raise SchemaInvalid(
+                        f"Named input at index {seq} for {cap} must declare a non-empty role",
+                        details={"field": field, "reason": "invalid_input_role", "index": seq, "capability": cap},
+                    )
+                if not isinstance(ref, str) or not ref:
+                    raise SchemaInvalid(
+                        f"Input role {role!r} for {cap} requires a non-empty artifact reference",
+                        details={"field": field, "reason": "invalid_input_ref", "role": role, "capability": cap},
+                    )
+                parsed.append((role, ref, out_port if isinstance(out_port, str) else None, seq))
+        elif all(isinstance(item, str) for item in raw_inputs):
+            if not allow_positional:
+                raise SchemaInvalid(
+                    f"Named inputs required for {cap}",
+                    details={"field": field, "reason": "named_inputs_required", "capability": cap},
+                )
+            used_roles = set(fixed_set)
+            for seq, ref in enumerate(raw_inputs):
+                if seq < len(fixed_order):
+                    role = fixed_order[seq]
+                elif contract.grouped_inputs is not None:
+                    role = _next_grouped_role(used_roles)
+                else:
+                    raise SchemaInvalid(
+                        f"{cap} accepts at most {len(fixed_order)} input(s); got {len(raw_inputs)}",
+                        details={
+                            "field": field,
+                            "reason": "unexpected_inputs",
+                            "capability": cap,
+                            "declared_input_roles": list(fixed_order),
+                            "input_count": len(raw_inputs),
+                        },
+                    )
+                parsed.append((role, ref, None, seq))
+        else:
+            raise SchemaInvalid(
+                f"Inputs for {cap} must be a list of named {{role, ref}} objects or artifact references",
+                details={"field": field, "reason": "invalid_inputs_shape", "capability": cap},
+            )
+    else:
+        raise SchemaInvalid(
+            f"Inputs for {cap} must be a list or mapping",
+            details={"field": field, "reason": "invalid_inputs_shape", "capability": cap},
+        )
+
+    if not fixed_order and contract.grouped_inputs is None:
+        if not parsed:
+            return ()
+        raise SchemaInvalid(
+            f"{cap} takes no input artifacts; supply inputs=[]",
+            details={
+                "field": field,
+                "reason": "unexpected_inputs",
+                "capability": cap,
+                "declared_input_roles": [],
+                "supplied_roles": [r for r, _, _, _ in parsed],
+            },
+        )
+
+    fixed_edges: dict[str, NamedInputEdge] = {}
+    grouped_edges: list[NamedInputEdge] = []
+    seen_roles: set[str] = set()
+    unknown_roles: list[str] = []
+
+    for role, ref, out_port, seq in parsed:
+        if role in seen_roles:
+            raise SchemaInvalid(
+                f"Duplicate input role {role!r} for {cap}",
+                details={
+                    "field": field,
+                    "reason": "duplicate_input_role",
+                    "role": role,
+                    "capability": cap,
+                    "declared_input_roles": list(fixed_order),
+                },
+            )
+        seen_roles.add(role)
+        if role in fixed_set:
+            fixed_edges[role] = NamedInputEdge(role=role, ref=ref, output=out_port, seq=seq, origin="explicit")
+        elif contract.grouped_inputs is not None and manifest_mod.GROUPED_ROLE.fullmatch(role):
+            grouped_edges.append(NamedInputEdge(role=role, ref=ref, output=out_port, seq=seq, origin="explicit"))
+        else:
+            unknown_roles.append(role)
+
+    if unknown_roles:
+        raise SchemaInvalid(
+            f"Unknown input role(s) {unknown_roles} for {cap}; expected roles {list(fixed_order)}",
+            details={
+                "field": field,
+                "reason": "unknown_input_role",
+                "capability": cap,
+                "declared_input_roles": list(fixed_order),
+                "unknown_roles": unknown_roles,
+            },
+        )
+
+    # Apply explicit default_from rules only when the source role is bound (never cross-substitute
+    # arbitrary roles, and never overwrite an explicit supply).
+    for slot in contract.fixed_slots:
+        if slot.role in fixed_edges:
+            continue
+        if slot.default_from and slot.default_from in fixed_edges:
+            src = fixed_edges[slot.default_from]
+            fixed_edges[slot.role] = NamedInputEdge(
+                role=slot.role,
+                ref=src.ref,
+                output=src.output,
+                seq=src.seq,
+                origin=f"default_from:{slot.default_from}",
+            )
+
+    missing_required = [
+        slot.role
+        for slot in contract.fixed_slots
+        if slot.required and slot.role not in fixed_edges
+    ]
+    if missing_required:
+        raise SchemaInvalid(
+            f"Missing required input role(s) {missing_required} for {cap}; expected roles {list(fixed_order)}",
+            details={
+                "field": field,
+                "reason": "missing_input_role",
+                "role": missing_required[0],
+                "capability": cap,
+                "declared_input_roles": list(fixed_order),
+                "missing_roles": missing_required,
+            },
+        )
+
+    if contract.grouped_inputs is not None:
+        lo, hi = contract.grouped_inputs.min_count, contract.grouped_inputs.max_count
+        if not (lo <= len(grouped_edges) <= hi):
+            raise SchemaInvalid(
+                f"{cap} requires {lo}–{hi} grouped named inputs for {{inputs.json}}; got {len(grouped_edges)}",
+                details={
+                    "field": field,
+                    "reason": "grouped_inputs_out_of_range",
+                    "capability": cap,
+                    "min_count": lo,
+                    "max_count": hi,
+                    "supplied_grouped_count": len(grouped_edges),
+                },
+            )
+
+    ordered: list[NamedInputEdge] = [
+        fixed_edges[slot.role] for slot in contract.fixed_slots if slot.role in fixed_edges
+    ]
+    ordered.extend(grouped_edges)
+    return tuple(ordered)
+
+
+def validate_staged_entries(
+    contract: MethodContract,
+    entries: Sequence[Mapping[str, Any]],
+) -> list[str]:
+    """Shared staged-manifest role/uniqueness/capacity check for applicability & JobService.
+
+    Returns roles in canonical order (fixed slots in contract order, grouped slots in entry order)
+    without forcing alphabetical reordering.
+    """
+    cap = contract.capability_version
+    listed_roles = [str(e.get("role") or "") for e in entries]
+    if len(set(listed_roles)) != len(listed_roles):
+        raise SchemaInvalid(
+            f"{cap} input manifest contains duplicate input roles: {listed_roles}",
+            details={"supplied": listed_roles, "failure_class": "input_or_format"},
+        )
+    by_role = {str(e["role"]): e for e in entries}
+    fixed_set = set(contract.ordered_fixed_roles)
+    argv_opt = {s.role for s in contract.fixed_slots if s.argv_optional}
+    required_physical = [s.role for s in contract.fixed_slots if not s.argv_optional]
+
+    missing_physical = [r for r in required_physical if r not in by_role]
+    if missing_physical:
+        raise SchemaInvalid(
+            f"{cap} input manifest is missing required role(s) {missing_physical}",
+            details={"needed": required_physical, "supplied": listed_roles, "failure_class": "input_or_format"},
+        )
+
+    extra = [e for e in entries if e["role"] not in fixed_set]
+    if contract.grouped_inputs is None:
+        if extra:
+            raise SchemaInvalid(
+                f"{cap} takes input role(s) {list(contract.ordered_fixed_roles)}; unexpected {[e['role'] for e in extra]}",
+                details={
+                    "needed": list(contract.ordered_fixed_roles),
+                    "supplied": listed_roles,
+                    "failure_class": "input_or_format",
+                },
+            )
+    else:
+        g = contract.grouped_inputs
+        if (
+            not (g.min_count <= len(extra) <= g.max_count)
+            or any(not manifest_mod.GROUPED_ROLE.fullmatch(str(e["role"])) for e in extra)
+            or sum(int(e.get("bytes") or 0) for e in extra) > g.max_total_bytes
+            or any(int(e.get("bytes") or 0) > g.max_fixed_bytes for e in entries if e["role"] in fixed_set)
+        ):
+            raise SchemaInvalid(
+                "Grouped inputs require 1–8 named artifacts (1 MiB total) and bounded specification files",
+                details={"supplied": listed_roles, "failure_class": "input_or_format"},
+            )
+
+    fixed_present = [r for r in contract.ordered_fixed_roles if r in by_role]
+    grouped_present = [str(e["role"]) for e in extra]
+    return fixed_present + grouped_present
+
+
+def wrap_legacy_hooks(contract: MethodContract, hooks: Any) -> Callable[..., tuple[dict[str, NamedInputEdge], dict[str, Any]]]:
+    """Wrap legacy positional (validate, bind) hooks once at the plugin boundary.
+
+    Core callers pass resolved NamedInputEdge[] and parameters; this adapter converts
+    to positional refs solely at the legacy boundary and enforces strict provenance:
+    - Explicit caller edges keep their role, ref, output selector, seq, and origin, and
+      may NEVER be silently replaced or dropped by a legacy hook.
+    - Only slots whose contract declares ``authorized_lookup=True`` may be populated by
+      the legacy hook when omitted by the caller (and when ``ctx`` tracks lookup/published
+      materials, the bound ref must belong to that authorized record).
+    """
+    cap = contract.capability_version
+    fixed_set = set(contract.ordered_fixed_roles)
+
+    def invoke_named(
+        ctx: Any,
+        edges: Sequence[NamedInputEdge],
+        parameters: Mapping[str, Any],
+        *,
+        producers: Mapping[str, str] | None = None,
+        run_validate: bool = True,
+    ) -> tuple[dict[str, NamedInputEdge], dict[str, Any]]:
+        by_role = {edge.role: edge for edge in edges}
+        # Legacy positional validate/bind expect refs in contract fixed order (explicit + resolved defaults),
+        # followed by any grouped edges in call order.
+        ordered_edges = [by_role[s.role] for s in contract.fixed_slots if s.role in by_role]
+        ordered_edges.extend(e for e in edges if e.role not in fixed_set)
+        refs = [e.ref for e in ordered_edges]
+        params = dict(parameters)
+        if run_validate and hooks and getattr(hooks, "validate", None):
+            hooks.validate(ctx, cap, list(refs), dict(params), producers=dict(producers or {}))
+        if hooks and getattr(hooks, "bind", None):
+            bound_map, bound_params = hooks.bind(ctx, cap, list(refs), dict(params))
+            if not isinstance(bound_map, Mapping):
+                raise SchemaInvalid(
+                    f"Legacy bind hook for {cap} must return a role->ref mapping",
+                    details={"reason": "invalid_bind_result", "capability": cap},
+                )
+            # Check if ctx exposes authorized lookup / synthesis provenance records.
+            has_ctx_tracking = any(
+                hasattr(ctx, attr) for attr in ("matched_refs", "published_refs", "_refs")
+            )
+            authorized_refs: set[str] = set()
+            if has_ctx_tracking:
+                for attr in ("matched_refs", "published_refs", "_refs"):
+                    vals = getattr(ctx, attr, None)
+                    if isinstance(vals, (set, frozenset, list, tuple)):
+                        authorized_refs.update(str(v) for v in vals)
+
+            expected_pos = {edge.role: idx for idx, edge in enumerate(ordered_edges)}
+            selected_slots = getattr(ctx, "selected_slots", None)
+            if not isinstance(selected_slots, Mapping):
+                selected_slots = {}
+            condition_inputs = getattr(ctx, "condition_inputs", None)
+            if not isinstance(condition_inputs, Mapping):
+                condition_inputs = {}
+
+            result: dict[str, NamedInputEdge] = {}
+            for role, ref in bound_map.items():
+                ref_str = str(ref)
+                prev = by_role.get(role)
+                slot = contract.slot(role)
+                selected_val = selected_slots.get(role, ref)
+                actual_idx = getattr(selected_val, "input_index", None)
+                if actual_idx is None:
+                    actual_idx = getattr(ref, "input_index", None)
+                if prev is not None:
+                    if actual_idx is not None and role in expected_pos and actual_idx != expected_pos[role]:
+                        raise SchemaInvalid(
+                            f"Legacy bind hook swapped input position for role {role!r} "
+                            f"(expected index {expected_pos[role]}, bound index {actual_idx}) for {cap}",
+                            details={
+                                "reason": "explicit_input_position_swapped",
+                                "capability": cap,
+                                "role": role,
+                                "expected_index": expected_pos[role],
+                                "actual_index": actual_idx,
+                            },
+                        )
+                    if prev.ref == ref_str:
+                        result[role] = prev
+                        continue
+                    cond_pin = condition_inputs.get(ref_str)
+                    if isinstance(cond_pin, Mapping) and cond_pin.get("source_ref") == prev.ref:
+                        result[role] = NamedInputEdge(
+                            role=role,
+                            ref=ref_str,
+                            output=prev.output,
+                            seq=prev.seq,
+                            origin=prev.origin,
+                            source_ref=prev.ref,
+                        )
+                        continue
+                    # Never allow a legacy hook to silently overwrite an explicit caller edge,
+                    # or rewrite a non-authorized_lookup slot without authorization.
+                    if prev.origin == "explicit" or slot is None or not slot.authorized_lookup:
+                        raise SchemaInvalid(
+                            f"Legacy bind hook replaced bound role {role!r} ({prev.ref!r} -> {ref_str!r}) for {cap}",
+                            details={
+                                "reason": "explicit_input_overwritten",
+                                "capability": cap,
+                                "role": role,
+                                "requested_ref": prev.ref,
+                                "bound_ref": ref_str,
+                                "origin": prev.origin,
+                            },
+                        )
+                    if has_ctx_tracking and ref_str not in authorized_refs:
+                        raise SchemaInvalid(
+                            f"Legacy bind hook bound role {role!r} to untracked ref {ref_str!r} for {cap}",
+                            details={
+                                "reason": "unauthorized_slot_binding",
+                                "capability": cap,
+                                "role": role,
+                                "bound_ref": ref_str,
+                            },
+                        )
+                    result[role] = NamedInputEdge(role=role, ref=ref_str, output=None, seq=-1, origin="authorized_lookup")
+                else:
+                    if slot is None or not slot.authorized_lookup:
+                        raise SchemaInvalid(
+                            f"Legacy bind hook injected unauthorized role {role!r} for {cap}",
+                            details={
+                                "reason": "unauthorized_slot_binding",
+                                "capability": cap,
+                                "role": role,
+                                "bound_ref": ref_str,
+                            },
+                        )
+                    if has_ctx_tracking and ref_str not in authorized_refs:
+                        raise SchemaInvalid(
+                            f"Legacy bind hook bound authorized_lookup role {role!r} to untracked ref {ref_str!r} for {cap}",
+                            details={
+                                "reason": "unauthorized_slot_binding",
+                                "capability": cap,
+                                "role": role,
+                                "bound_ref": ref_str,
+                            },
+                        )
+                    result[role] = NamedInputEdge(role=role, ref=ref_str, output=None, seq=-1, origin="authorized_lookup")
+
+            dropped = [role for role, edge in by_role.items() if edge.origin == "explicit" and role not in result]
+            if dropped:
+                raise SchemaInvalid(
+                    f"Legacy bind hook dropped explicit input role(s) {dropped} for {cap}",
+                    details={
+                        "reason": "explicit_input_dropped",
+                        "capability": cap,
+                        "dropped_roles": dropped,
+                    },
+                )
+            return result, dict(bound_params)
+        return dict(by_role), params
+
+    return invoke_named

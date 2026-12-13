@@ -387,8 +387,11 @@ def _brief(conn, row, nodes, proofs, *, observation_review=None):
         }
         for c in module_hierarchy.open_children(conn, row["run_id"], row["module_instance_id"])
     ]
+    from . import v62_sources
+    module_head = v62_sources.head_seq(conn, row["run_id"])
     brief_dict = {
         **({"harness_policy": marker} if modern else {}),
+        "snapshot_head_seq": module_head,
         **({"subscribed_topics": subscriptions} if subscriptions else {}),
         **({"pi_dialogue": dialogue} if dialogue else {}),
         **({"guidance_history": guidance_history} if guidance_history else {}),
@@ -398,7 +401,7 @@ def _brief(conn, row, nodes, proofs, *, observation_review=None):
         **({"child_module_reports": child_reports} if child_reports else {}),
         **({"substantive_counterevidence": sub_ce} if sub_ce else {}),
         **({"open_child_modules": open_child_mods} if open_child_mods else {}),
-        **({"researcher_handoff": True, "peer_hints": research_handoff.inbox(conn, row["run_id"], row["scope"])}
+        **({"researcher_handoff": True, "peer_hints": research_handoff.inbox(conn, row["run_id"], row["scope"], through_event=module_head)}
            if handoff else {}),
         "run_id": row["run_id"],
         **({"evidence_policy": policy} if policy in v621_policy.GOVERNED else {}),
@@ -455,11 +458,15 @@ def _brief(conn, row, nodes, proofs, *, observation_review=None):
             )
             if routes:
                 extra_context["research_intents"] = routes
-        topic_findings = research_topics.lead_preview(
-            conn, row["run_id"], row["goal_version"], brief_dict["evidence_refs"]
+        topic_page = research_topics.lead_preview_page(
+            conn, row["run_id"], row["goal_version"], brief_dict["evidence_refs"],
+            snapshot_head_seq=module_head, require_open=True,
         )
-        if topic_findings:
-            extra_context["research_topic_findings"] = topic_findings
+        brief_dict["research_topic_page"] = {
+            k: topic_page[k] for k in ("snapshot_head_seq", "before_topic_event", "has_more", "topic")
+        }
+        if topic_page["findings"]:
+            extra_context["research_topic_findings"] = topic_page["findings"]
         from . import intent
 
         q_items = intent.active_items(conn, row["run_id"], "quantitative_commitment")
@@ -493,6 +500,7 @@ def _brief(conn, row, nodes, proofs, *, observation_review=None):
         row["run_id"],
         row["scope"],
         brief_dict,
+        through_cursor=module_head,
         upstream_report_refs=upstream_report_refs,
         extra_context=extra_context or None,
     )

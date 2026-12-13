@@ -1591,6 +1591,109 @@ def _build_closeout_evidence_record(conn, run_id, task, decision, close_context,
     }
 
 
+def task_snapshot_audit(conn, run_id, task_id, context_ref, root=None, *, scope=None):
+    """Build snapshot & native read-receipt audit fields from existing tables (zero new tables)."""
+    audit = {}
+    if scope is None and task_id is not None:
+        trow = conn.execute(
+            "SELECT scope FROM v6_decision_tasks WHERE task_id=? AND run_id=?",
+            (task_id, run_id),
+        ).fetchone()
+        if trow:
+            scope = trow["scope"]
+    if context_ref is not None:
+        ctx_row = conn.execute(
+            "SELECT sha256, snapshot_json FROM research_contexts WHERE context_ref=? AND run_id=?",
+            (context_ref, run_id),
+        ).fetchone()
+        if ctx_row:
+            audit["context_sha256"] = ctx_row["sha256"]
+            try:
+                ctx_snap = json.loads(ctx_row["snapshot_json"])
+            except (TypeError, ValueError):
+                ctx_snap = None
+            if isinstance(ctx_snap, dict) and type(ctx_snap.get("snapshot_head_seq")) is int:
+                audit["snapshot_head_seq"] = ctx_snap["snapshot_head_seq"]
+    if root and root.get("thread_id"):
+        deliveries = [
+            {"event_id": d["event_id"], "turn_id": d["turn_id"], "text_sha256": d["text_sha256"]}
+            for d in conn.execute(
+                """SELECT event_id, turn_id, text_sha256 FROM p0_root_deliveries
+                   WHERE run_id=? AND thread_id=? AND state='acknowledged'
+                   ORDER BY rowid""",
+                (run_id, root["thread_id"]),
+            )
+        ]
+        if deliveries:
+            audit["confirmed_deliveries"] = deliveries
+    read_receipts = []
+    if task_id is not None:
+        is_lead_scope = (scope == "run")
+        for call_row in conn.execute(
+            """SELECT c.call_id, c.turn_id, c.result_json FROM p0_root_calls c
+               JOIN p0_roots r ON r.thread_id = c.thread_id
+               WHERE r.run_id=? AND r.task_id=? ORDER BY c.rowid""",
+            (run_id, task_id),
+        ):
+            try:
+                body = json.loads(call_row["result_json"])
+            except (TypeError, ValueError):
+                continue
+            if not isinstance(body, dict):
+                continue
+            if is_lead_scope:
+                page_meta = body.get("research_topic_page")
+                if isinstance(page_meta, dict) and type(page_meta.get("snapshot_head_seq")) is int:
+                    read_receipts.append({
+                        "kind": "lead_topic_page",
+                        "call_id": call_row["call_id"],
+                        "turn_id": call_row["turn_id"],
+                        "snapshot_head_seq": page_meta["snapshot_head_seq"],
+                        "before_topic_event": page_meta.get("before_topic_event"),
+                        "topic": page_meta.get("topic"),
+                        "result_sha256": ids.sha256_of_obj(body),
+                    })
+            else:
+                sub_pages = body.get("research_topics")
+                if isinstance(sub_pages, list) and sub_pages:
+                    read_receipts.append({
+                        "kind": "subscriber_topic_page",
+                        "call_id": call_row["call_id"],
+                        "turn_id": call_row["turn_id"],
+                        "topics": [
+                            {
+                                "topic": p.get("topic"),
+                                "cursor": p.get("cursor"),
+                                "high_water": p.get("high_water"),
+                                "has_more": bool(p.get("has_more")),
+                                "entry_count": len(p.get("entries") or ()),
+                            }
+                            for p in sub_pages
+                            if isinstance(p, dict) and isinstance(p.get("topic"), str)
+                        ],
+                        "result_sha256": ids.sha256_of_obj(body),
+                    })
+                elif (isinstance(body.get("topic"), str)
+                      and isinstance(body.get("entries"), list)
+                      and "cursor" in body):
+                    read_receipts.append({
+                        "kind": "subscriber_topic_page",
+                        "call_id": call_row["call_id"],
+                        "turn_id": call_row["turn_id"],
+                        "topics": [{
+                            "topic": body["topic"],
+                            "cursor": body.get("cursor"),
+                            "high_water": body.get("high_water"),
+                            "has_more": bool(body.get("has_more")),
+                            "entry_count": len(body["entries"]),
+                        }],
+                        "result_sha256": ids.sha256_of_obj(body),
+                    })
+    if read_receipts:
+        audit["additional_read_receipts"] = read_receipts
+    return audit
+
+
 def commit(conn, plan):
     """Fence the prepared result and write only durable identities, receipts and dispatch intents."""
     from . import v6_claims
@@ -1847,6 +1950,9 @@ def commit(conn, plan):
                        aliases=plan.aliases, reconsider_when=plan.watches, checkpoint_id=checkpoint,
                        dispatches=dispatches, submission_id=submission, claim_revisions=claims,
                        consumed_event_cursor=task["event_cursor"])
+        receipt.update(
+            task_snapshot_audit(conn, run_id, task_id, task["context_ref"], root=root, scope=task["scope"])
+        )
         from . import v621_metrics, v621_policy
         receipt["render_version"] = v621_metrics.writing_renderer(v621_policy.pinned(conn, run_id))
         receipt.update(decision_facts)

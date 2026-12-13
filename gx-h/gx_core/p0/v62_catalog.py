@@ -132,7 +132,7 @@ def for_start(spec):
                if independent_science_access or survey else {})}
 
 
-def _release_method_card(cap, declaration, *, with_dependencies=False):
+def _release_method_card(cap, declaration, *, with_dependencies=False, with_manifest=False):
     bundle = json.loads(declaration.read_bytes())
     if not isinstance(bundle, dict) or not isinstance(bundle.get("manifest"), dict):
         raise VersionImmutable("The public method has no declared manifest")
@@ -156,10 +156,12 @@ def _release_method_card(cap, declaration, *, with_dependencies=False):
         from . import catalog_facts
         card["_dependencies"] = catalog_facts.dependencies(method)
         card["_profile_outputs"] = method["outputs"]
+    if with_manifest:
+        card["_manifest"] = method
     return card
 
 
-def _release_method_cards(*, unavailable=None, with_dependencies=False):
+def _release_method_cards(*, unavailable=None, with_dependencies=False, with_manifest=False):
     """Keep each unverified method out of the public discovery index."""
     cards = []
     for cap, path in sorted(shipped.MANIFESTS.items()):
@@ -169,7 +171,7 @@ def _release_method_cards(*, unavailable=None, with_dependencies=False):
                 unavailable.append(cap)
             continue
         try:
-            cards.append(_release_method_card(cap, declaration, with_dependencies=with_dependencies))
+            cards.append(_release_method_card(cap, declaration, with_dependencies=with_dependencies, with_manifest=with_manifest))
         except (GxError, ValueError, OSError, KeyError, TypeError):
             if unavailable is None:
                 raise

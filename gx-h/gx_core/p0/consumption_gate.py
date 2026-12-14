@@ -39,7 +39,7 @@ from ..capabilities.input_domain import (
     PURPOSE_RAW_COVALENT,
 )
 from ..domain import clock, ids
-from ..errors import DependencyUnmet
+from ..errors import DependencyUnmet, SchemaInvalid
 from ..jobs.verification import (BLOCKED_STATUSES, NATIVE_EMPTY_STATUS, REFUTATION_STATUSES,
                                  evaluation_failed, measured_count, resolve_member_source, schema_coverage)
 
@@ -581,7 +581,13 @@ def record_receipt_and_eligibility(
         struct_sha = str(entry.get("structure_sha256") or "")
         purpose = str(entry.get("downstream_purpose") or PURPOSE_GENERAL)
         criteria_sha = str(entry.get("criteria_sha256") or default_criteria_sha or "")
-        status_str = str(entry.get("eligibility_status") or "INELIGIBLE_UNASSESSED")
+        raw_status = entry.get("eligibility_status")
+        if not isinstance(raw_status, str) or not raw_status.strip():
+            raise SchemaInvalid(
+                f"Verification receipt member {member_id or '<unnamed>'!r} is missing required eligibility_status",
+                details={"member_id": member_id, "field": "eligibility_status"},
+            )
+        status_str = raw_status.strip()
         if not member_id or (not struct_sha and status_str not in BLOCKED_STATUSES):
             continue
         out_name = entry.get("output_name")

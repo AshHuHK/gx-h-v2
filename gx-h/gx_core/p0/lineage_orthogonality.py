@@ -69,15 +69,15 @@ def infer_architecture_family(
     model_identity: Mapping[str, Any] | None = None,
 ) -> tuple[str, str]:
     identity = model_identity if isinstance(model_identity, Mapping) else {}
-    family, stage = ("unknown", "unknown")
-    if _legacy_infer_family is not None:
-        family, stage = _legacy_infer_family(capability, identity)
     declared = identity.get("architecture_family")
-    if isinstance(declared, str) and declared.strip().lower() not in ("", "unknown"):
-        family = _norm_family(declared)
-    else:
-        family = _norm_family(family)
-    activity = identity.get("stage_role") or (identity.get("stage") if stage == "unknown" else None)
+    has_declared_family = isinstance(declared, str) and declared.strip().lower() not in ("", "unknown")
+    declared_role = identity.get("stage_role")
+    has_declared_role = isinstance(declared_role, str) and bool(declared_role.strip())
+    family, stage = ("unknown", "unknown")
+    if (not has_declared_family or not has_declared_role) and _legacy_infer_family is not None:
+        family, stage = _legacy_infer_family(capability, identity)
+    family = _norm_family(declared) if has_declared_family else _norm_family(family)
+    activity = declared_role if has_declared_role else (identity.get("stage") if stage == "unknown" else None)
     if isinstance(activity, str) and activity.strip():
         stage = {"evaluate": "stage2", "stage2_cofold": "stage2"}.get(activity.strip().lower(), activity.strip().lower())
     return family, str(stage or "unknown")

@@ -2008,11 +2008,18 @@ def brief_incidents(
         return []
     out: list[dict[str, Any]] = []
     if _has_table(conn, "p0_fault_incidents"):
-        query = (
-            "SELECT * FROM p0_fault_incidents WHERE run_id=? ORDER BY rowid DESC LIMIT 12"
-            if include_resolved
-            else "SELECT * FROM p0_fault_incidents WHERE run_id=? AND status NOT IN ('RESOLVED', 'RECOVERED') ORDER BY rowid DESC LIMIT 12"
-        )
+        if scoped_nodes is None:
+            query = (
+                "SELECT * FROM p0_fault_incidents WHERE run_id=? ORDER BY rowid DESC LIMIT 12"
+                if include_resolved
+                else "SELECT * FROM p0_fault_incidents WHERE run_id=? AND status NOT IN ('RESOLVED', 'RECOVERED') ORDER BY rowid DESC LIMIT 12"
+            )
+        else:
+            query = (
+                "SELECT * FROM p0_fault_incidents WHERE run_id=? ORDER BY rowid DESC"
+                if include_resolved
+                else "SELECT * FROM p0_fault_incidents WHERE run_id=? AND status NOT IN ('RESOLVED', 'RECOVERED') ORDER BY rowid DESC"
+            )
         rows = conn.execute(query, (run_id,)).fetchall()
         for r in rows:
             r_dict = dict(r)
@@ -2030,10 +2037,10 @@ def brief_incidents(
                 "status": r_dict["status"],
                 "occurrence_count": len(affected) if scoped_nodes is not None else r_dict["occurrence_count"],
                 "affected_node_ids": affected[:8],
-                "diagnosis": r_dict["diagnosis"],
-                "recommended_action": r_dict["recommended_action"],
             }
             if scoped_nodes is None:
+                entry["diagnosis"] = r_dict["diagnosis"]
+                entry["recommended_action"] = r_dict["recommended_action"]
                 entry["fix_attempts"] = int(r_dict.get("fix_attempts") or 0)
                 entry["diagnostic_wake_count"] = int(r_dict.get("diagnostic_wake_count") or 0)
                 if ledger:
@@ -2045,6 +2052,8 @@ def brief_incidents(
                     entry["recovered_job_id"] = r_dict["recovered_job_id"]
                     entry["recovered_status"] = r_dict["recovered_status"]
             out.append(entry)
+            if scoped_nodes is not None and len(out) >= 12:
+                break
     if scoped_nodes is None and _has_table(conn, "p0_decision_fault_tracker"):
         q2 = (
             "SELECT * FROM p0_decision_fault_tracker WHERE run_id=? ORDER BY rowid DESC LIMIT 8"

@@ -258,6 +258,17 @@ _GOAL_METHOD_CALL_SHAPES: dict[str, tuple[tuple[Any, ...], dict[str, Any]]] = {
 }
 
 
+def _validate_callback_shape(label: str, callback: Callable, pos: tuple[Any, ...], kw: Mapping[str, Any]) -> None:
+    try:
+        sig = inspect.signature(callback)
+    except (TypeError, ValueError):
+        return
+    try:
+        sig.bind(*pos, **kw)
+    except TypeError as exc:
+        raise TypeError(f"{label} has incompatible signature {sig}: {exc}") from exc
+
+
 class _GoalMethods(_Registrar[str, GoalMethod]):
     def register(self, capability, *, describe=None, validate=None, bind=None, project=None, dependencies=None,
                  sufficient_metric=None, science_contract=None):
@@ -272,16 +283,7 @@ class _GoalMethods(_Registrar[str, GoalMethod]):
             if not callable(hook):
                 raise TypeError(f"Goal method callback {name!r} for {capability} must be callable")
             pos, kw = _GOAL_METHOD_CALL_SHAPES[name]
-            try:
-                sig = inspect.signature(hook)
-            except (TypeError, ValueError):
-                continue
-            try:
-                sig.bind(*pos, **kw)
-            except TypeError as exc:
-                raise TypeError(
-                    f"Goal method callback {name!r} for {capability} has incompatible signature {sig}: {exc}"
-                ) from exc
+            _validate_callback_shape(f"Goal method callback {name!r} for {capability}", hook, pos, kw)
         method = GoalMethod(describe, validate, bind, project, dependencies, sufficient_metric, science_contract)
         self._add(capability, method)
 
@@ -292,6 +294,7 @@ class _GoalTools(_Registrar[str, GoalToolContribution]):
         _name(name, "Goal tool name")
         if not callable(handler) or not isinstance(description, str) or not isinstance(schema, Mapping) or schema.get("type") != "object":
             raise ValueError("A Goal tool needs a handler, description and object input schema")
+        _validate_callback_shape(f"Goal tool handler {name!r} for {capability}", handler, (_SIG_SENTINEL, _SIG_SENTINEL), {})
         policy = _freeze_subagent_access(subagent_access)
         self._add(name, GoalToolContribution(name, _copy_schema(schema, freeze=True), handler, description, capability, policy))
 

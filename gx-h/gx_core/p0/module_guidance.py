@@ -734,9 +734,6 @@ def record_resumed(
         ).fetchone()
         if existing_ev is not None:
             return int(existing_ev["event_id"])
-        cur = tx.execute(
-            "SELECT resumed_event_id FROM p0_module_guidance WHERE guidance_id=?", (guidance_id,)
-        ).fetchone()
         eid = store.append_event(
             tx,
             run_id=run_id,
@@ -747,14 +744,15 @@ def record_resumed(
             evidence_level="EXECUTION_OBSERVED",
             payload=payload,
         )
-        # Preserve the initial resumed_event_id receipt; only fill it on the first binding.
-        if cur is None or cur["resumed_event_id"] is None:
-            tx.execute(
-                """UPDATE p0_module_guidance
-                   SET continuation_mode=?, fallback_reason=?, resumed_thread_id=?, resumed_event_id=?, resumed_at=?
-                   WHERE guidance_id=?""",
-                (continuation_mode, fallback_reason, resumed_thread_id, eid, now, guidance_id),
-            )
+        # Preserve the initial resumed_event_id receipt while keeping the row's current binding
+        # projection (continuation_mode / fallback_reason / resumed_thread_id / resumed_at) in sync.
+        tx.execute(
+            """UPDATE p0_module_guidance
+               SET continuation_mode=?, fallback_reason=?, resumed_thread_id=?,
+                   resumed_event_id=COALESCE(resumed_event_id, ?), resumed_at=?
+               WHERE guidance_id=?""",
+            (continuation_mode, fallback_reason, resumed_thread_id, eid, now, guidance_id),
+        )
         return eid
 
     if conn.in_transaction:

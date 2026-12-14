@@ -1,18 +1,32 @@
-"""Step 4 Architecture Convergence Tests (Q1.1 + Q2 + Q4).
+"""Step 4 Architecture Convergence Tests (Q1.1 + Q2 + Q4 + Gate/Guidance Contracts).
 
-Covers all converged items from Codex G-249/G-250 and Claude G-251:
+Covers all converged items from Codex G-249/G-250/G-252 and Claude G-251/G-253:
   1. Q1.1: Registration-time stdlib inspect.signature binding in `_GoalMethods.register`
-           (rejects mismatched hook shapes immediately; passes all 150 installed plugins).
-  2. Q2:   Node-scoped `fault_triage.brief_incidents(node_ids=...)` projection into module briefs
-           (exposes own pre-job `job_id=None` failures; zero cross-seat leakage; empty key omitted).
-  3. Q4:   Cold-resume `T1 -> T2` delivery & audit convergence across Lead, Module, and Guidance:
-           - Isolated copy of real `midrun_revise` DB (`gxr_01m9sk1cj4zkp6bbm9`): fallback root
-             resolves to `start:<root_key>` (no IdempotencyConflict) and records `fallback_new_thread`
-             alongside existing `resumed_same_thread` (idempotent on repeat).
-           - Synthetic Lead/Module/Guidance fixtures: same-thread resume (x2), fallback `T1 -> T2`
-             including `thread/list` unique match and post-bind re-entry (x2), late `T1` completion
-             rejected by `_ended_turn`, unresolved `state='sending'` delivery blocks fallback, and
-             superseded open wait closed cleanly on rebind.
+           and `_GoalTools.register` (rejects mismatched shapes immediately without executing;
+           passes all 150 installed plugins).
+  2. Q2:   Node-scoped `fault_triage.brief_incidents(node_ids=...)` projection into module briefs:
+           - Uses real `fault_triage.record_node_failure` coalescing across two seats on the same
+             capability in BOTH insertion orders (`A then B` and `B then A`) + 12 newer unrelated
+             active incidents -> target module always gets its own incident, NEVER receives the
+             other seat's `gxa_aaaaa` or cross-seat coalesced `diagnosis`/`recommended_action`,
+             and healthy modules get `[]`.
+  3. Q4:   Cold-resume `T1 -> T2` delivery, materialization, wait cleanup, and audit convergence:
+           - Isolated copy of real `midrun_revise` DB (`gxr_01m9sk1cj4zkp6bbm9`):
+             * Directly drives `_materialize` across (a) transient `-32000` error (raises, no fallback),
+               (b) `acknowledged` non-terminal `turn/start` + `_missing_thread` (raises OutcomeUnknown),
+               (c) `state='sending'` + `_missing_thread` (raises OutcomeUnknown), and
+               (d) confirmed `_missing_thread` + `terminal_status='interrupted'` (enters fallback,
+                   closes ONLY the explicitly superseded `lead_turn:...` wait while preserving an
+                   unrelated open `resume:other_turn` wait on the same root).
+             * Directly drives `_ended_turn` with a late `T1` completion after fallback -> ignored.
+             * Verifies idempotent `fallback_new_thread` recording alongside `resumed_same_thread`.
+           - Synthetic Lead/Module/Guidance fixtures:
+             * Guidance cold fallback updates `p0_module_guidance` row projection
+               (`continuation_mode`, `resumed_thread_id`, `fallback_reason`) visible via
+               `history_for_module()` while preserving the original `resumed_event_id`.
+  4. Gate: `consumption_gate.record_receipt_and_eligibility` raises `SchemaInvalid` when a
+           verification receipt member omits `eligibility_status` (never silently fabricating
+           `INELIGIBLE_UNASSESSED`).
 """
 from __future__ import annotations
 
@@ -21,8 +35,11 @@ import sqlite3
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
-from gx_core.p0 import fault_triage, module_guidance, module_hierarchy, roots, waits
+from gx_core.errors import OutcomeUnknown, SchemaInvalid
+from gx_core.p0 import consumption_gate, fault_triage, module_guidance, module_hierarchy, roots, waits
+from gx_core.hostobs.app_server_client import AppServerResponseError, ReceivedMessage
 from gx_core.persistence import store
 from gx_core.plugins import author_api, loader
 
@@ -48,8 +65,14 @@ class _DummyRootOwner(roots.Roots):
         return row.get("pool_id") or "oauth"
 
 
+def _rpc_err(code: int, message: str) -> AppServerResponseError:
+    return AppServerResponseError(
+        ReceivedMessage(receive_seq=1, message={"id": 1, "error": {"code": code, "message": message}})
+    )
+
+
 class Step4ArchConvergenceTests(unittest.TestCase):
-    def test_01_q1_goal_method_signature_binding_rejects_bad_and_passes_all_150_plugins(self):
+    def test_01_q1_goal_method_and_tool_signature_binding_rejects_bad_and_passes_all_150_plugins(self):
         reg = author_api._GoalMethods()
         # Bad dependencies signature missing capability (the exact live-caught NACraft bug!)
         with self.assertRaises(TypeError) as ctx:
@@ -74,6 +97,28 @@ class Step4ArchConvergenceTests(unittest.TestCase):
         )
         self.assertEqual(called, [], "Signature validation MUST NOT execute callbacks!")
 
+        # GoalTool registration applies the same ruler for handler(ctx, arguments)
+        treg = author_api._GoalTools()
+        with self.assertRaises(TypeError) as tctx:
+            treg.register(
+                name="gx_demo_bad_tool",
+                capability="demo-cap@3",
+                schema={"type": "object", "properties": {}},
+                handler=lambda only_one_arg: {},
+                description="bad tool",
+            )
+        self.assertIn("gx_demo_bad_tool", str(tctx.exception))
+
+        tool_called = []
+        treg.register(
+            name="gx_demo_good_tool",
+            capability="demo-cap@3",
+            schema={"type": "object", "properties": {}},
+            handler=lambda ctx, arguments: tool_called.append((ctx, arguments)),
+            description="good tool",
+        )
+        self.assertEqual(tool_called, [], "GoalTool signature validation MUST NOT execute handler!")
+
         # All 150 installed plugins MUST still bootstrap with 0 failures!
         wp = json.loads((GXH_ROOT / "config/workflow_packages.json").read_text(encoding="utf-8"))
         selected = [tuple(p["path"].split("/")) for p in wp.get("plugins", [])]
@@ -81,76 +126,91 @@ class Step4ArchConvergenceTests(unittest.TestCase):
         self.assertEqual(loaded.failures, {})
         self.assertEqual(len(loaded.plugins), len(selected))
 
-    def test_02_q2_module_fault_incidents_strictly_node_scoped_no_cross_seat_leak(self):
-        conn = sqlite3.connect(":memory:")
-        conn.row_factory = sqlite3.Row
-        fault_triage.ensure_tables(conn)
-        now = "2026-12-14T00:00:00Z"
-        # Incident A affects mod1's node_m1 AND mod2's node_m2
-        conn.execute(
-            """INSERT INTO p0_fault_incidents(
-                incident_id, run_id, goal_version, capability_id, failure_code, diagnostic_fingerprint,
-                classification, status, first_node_id, latest_node_id, affected_node_ids_json, occurrence_count,
-                diagnosis, recommended_action, created_at, updated_at
-            ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
-            (
-                "inc_shared", "r1", 1, "demo-tool@1", "SCHEMA_INVALID", "fp1",
-                "recoverable_downstream_fault", "NEEDS_DIAGNOSIS", "node_m1", "node_m2",
-                json.dumps(["node_m1", "node_m2"]), 2,
-                "pre-job failure on demo-tool@1", "inspect contract", now, now,
-            ),
-        )
-        # Incident B belongs ONLY to mod2
-        conn.execute(
-            """INSERT INTO p0_fault_incidents(
-                incident_id, run_id, goal_version, capability_id, failure_code, diagnostic_fingerprint,
-                classification, status, first_node_id, latest_node_id, affected_node_ids_json, occurrence_count,
-                diagnosis, recommended_action, created_at, updated_at
-            ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
-            (
-                "inc_other", "r1", 1, "other-tool@1", "EXECUTION_FAILED", "fp2",
-                "recoverable_downstream_fault", "NEEDS_DIAGNOSIS", "node_m2_only", "node_m2_only",
-                json.dumps(["node_m2_only"]), 1,
-                "other seat secret failure", "retry", now, now,
-            ),
-        )
-        # Global decision tracker row MUST NOT leak into node-scoped module query!
-        conn.execute(
-            """INSERT INTO p0_decision_fault_tracker(
-                tracker_id, run_id, goal_version, scope, action_key, cause_key,
-                status, occurrence_count, post_fix_recurrences, latest_message, created_at, updated_at
-            ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)""",
-            ("trk_1", "r1", 1, "run", "act", "cause", "OPEN", 2, 0, "lead-only block", now, now),
-        )
-        conn.commit()
+    def test_02_q2_module_fault_incidents_no_cross_seat_leak_and_post_filter_limit(self):
+        # Verify BOTH insertion orders (A then B, and B then A) through real record_node_failure,
+        # plus 12 newer unrelated incidents that must NOT push node_b out of its scoped brief!
+        for order in (("A_first", "B_first")):
+            with self.subTest(order=order):
+                conn = store.open_store(":memory:")
+                conn.execute("PRAGMA foreign_keys=OFF")
+                fault_triage.ensure_tables(conn)
+                now = "2026-12-14T00:00:00Z"
+                conn.execute(
+                    "INSERT INTO runs(run_id, project_ref, objective, workflow_id, status, inputs_json, budget_json, created_at, updated_at) "
+                    "VALUES('r1', 'proj_q2', 'q2 test', 'science_grid@2', 'ACTIVE', '{}', '{}', ?, ?)",
+                    (now, now),
+                )
 
-        # Module 1 sees ONLY inc_shared with ONLY node_m1 (never node_m2, never inc_other, never trk_1)
-        m1 = fault_triage.brief_incidents(conn, "r1", node_ids=["node_m1"])
-        self.assertEqual(len(m1), 1)
-        self.assertEqual(m1[0]["incident_id"], "inc_shared")
-        self.assertEqual(m1[0]["affected_node_ids"], ["node_m1"])
-        self.assertEqual(m1[0]["occurrence_count"], 1)
+                node_a = {"node_id": "node_a", "branch_id": "br_a", "job_id": None}
+                node_b = {"node_id": "node_b", "branch_id": "br_b", "job_id": None}
+                seq = (
+                    [(node_a, "SCHEMA_INVALID: bad input gxa_aaaaa"), (node_b, "SCHEMA_INVALID: bad input gxa_bbbbb")]
+                    if order == "A_first"
+                    else [(node_b, "SCHEMA_INVALID: bad input gxa_bbbbb"), (node_a, "SCHEMA_INVALID: bad input gxa_aaaaa")]
+                )
+                for nd, rsn in seq:
+                    fault_triage.record_node_failure(
+                        conn, "r1", nd, capability="meter@1", reason=rsn,
+                    )
 
-        # Healthy module 3 with no failed nodes gets []
-        m3 = fault_triage.brief_incidents(conn, "r1", node_ids=["node_m3_ok"])
-        self.assertEqual(m3, [])
+                # Add 12 newer unrelated active incidents AFTER meter@1 so a premature SQL LIMIT 12 would drop meter@1!
+                for idx in range(12):
+                    fault_triage.record_node_failure(
+                        conn,
+                        "r1",
+                        {"node_id": f"node_unrel_{idx}", "branch_id": f"br_unrel_{idx}", "job_id": None},
+                        capability=f"other-tool-{idx}@1",
+                        reason=f"EXECUTION_FAILED: unrelated failure {idx} gxa_secret_{idx}",
+                    )
 
-        # Unscoped Run Lead query still sees both incidents + tracker
-        lead_all = fault_triage.brief_incidents(conn, "r1")
-        self.assertEqual(len(lead_all), 3)
-        conn.close()
+                # Global decision tracker row MUST NOT leak into node-scoped module query!
+                conn.execute(
+                    """INSERT INTO p0_decision_fault_tracker(
+                        tracker_id, run_id, goal_version, scope, action_key, cause_key,
+                        status, occurrence_count, post_fix_recurrences, latest_message, created_at, updated_at
+                    ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)""",
+                    ("trk_1", "r1", 1, "run", "act", "cause", "OPEN", 2, 0, "lead-only block", now, now),
+                )
+                conn.commit()
 
-    def test_03_q4_midrun_revise_isolated_db_copy_recovers_without_conflict(self):
+                # Module B sees its own meter@1 incident even after 12 newer unrelated incidents,
+                # and NEVER sees Module A's node_a, gxa_aaaaa, or coalesced cross-seat diagnosis text!
+                mb = fault_triage.brief_incidents(conn, "r1", node_ids=["node_b"])
+                self.assertEqual(len(mb), 1)
+                self.assertEqual(mb[0]["capability_id"], "meter@1")
+                self.assertEqual(mb[0]["affected_node_ids"], ["node_b"])
+                self.assertEqual(mb[0]["occurrence_count"], 1)
+                self.assertNotIn("diagnosis", mb[0])
+                self.assertNotIn("recommended_action", mb[0])
+                serialized_b = json.dumps(mb)
+                self.assertNotIn("gxa_aaaaa", serialized_b)
+                self.assertNotIn("node_a", serialized_b)
+                self.assertNotIn("gxa_secret_", serialized_b)
+
+                # Healthy module with no failed nodes gets []
+                self.assertEqual(fault_triage.brief_incidents(conn, "r1", node_ids=["node_healthy"]), [])
+
+                # Unscoped Run Lead query retains full coalesced diagnosis + decision tracker (capped at 12 + 1)
+                lead_all = fault_triage.brief_incidents(conn, "r1")
+                self.assertEqual(len(lead_all), 13)
+                self.assertIn("diagnosis", lead_all[0])
+                conn.close()
+
+    def test_03_q4_midrun_revise_materialize_guards_wait_cleanup_and_late_turn(self):
         if not MIDRUN_DB.is_file():
             self.skipTest("Real midrun_revise DB not present on this host")
-        src = sqlite3.connect(f"file:{MIDRUN_DB}?mode=ro&immutable=1", uri=True)
-        mem = sqlite3.connect(":memory:")
-        src.backup(mem)
-        src.close()
-        mem.row_factory = sqlite3.Row
 
-        run_id = mem.execute("SELECT run_id FROM runs LIMIT 1").fetchone()["run_id"]
-        # Fetch the fallback root (bound to new thread 1ca772...) for CLAIMED task attempt=1
+        def _open_mem_copy() -> tuple[sqlite3.Connection, str]:
+            src = sqlite3.connect(f"file:{MIDRUN_DB}?mode=ro&immutable=1", uri=True)
+            mem = sqlite3.connect(":memory:")
+            src.backup(mem)
+            src.close()
+            mem.row_factory = sqlite3.Row
+            rid = mem.execute("SELECT run_id FROM runs LIMIT 1").fetchone()["run_id"]
+            return mem, rid
+
+        # Part A: Existing fallback root in real midrun_revise resolves to fresh start:<root_key> and idempotent audit
+        mem, run_id = _open_mem_copy()
         fb_row = dict(
             mem.execute(
                 "SELECT * FROM p0_roots WHERE run_id=? AND task_id IS NOT NULL ORDER BY rowid DESC LIMIT 1",
@@ -158,58 +218,178 @@ class Step4ArchConvergenceTests(unittest.TestCase):
             ).fetchone()
         )
         owner = _DummyRootOwner(mem, run_id)
-        # 1. Active same-thread check MUST return (None, None) because fallback_used=True & thread_id != resume_thread_id
         self.assertEqual(owner._active_same_thread_continuation(fb_row), (None, None))
-        # 2. Delivery ID MUST NOT collide with old lead_turn:<task>:a1 -> returns None (uses start:<root_key>)
         self.assertIsNone(owner._first_turn_delivery_id(fb_row))
         start_key = "start:" + fb_row["root_key"]
-        existing = mem.execute(
-            "SELECT 1 FROM p0_root_deliveries WHERE run_id=? AND event_id=?", (run_id, start_key)
-        ).fetchone()
-        self.assertIsNone(existing, "start:<fallback_root_key> MUST be fresh and conflict-free!")
-
-        # 3. Recording fallback binding MUST append a NEW fallback_new_thread event alongside E59 resumed_same_thread,
-        #    and calling it a second time MUST be strictly idempotent!
+        self.assertIsNone(
+            mem.execute("SELECT 1 FROM p0_root_deliveries WHERE run_id=? AND event_id=?", (run_id, start_key)).fetchone()
+        )
         lc = owner._task_lead_continuation(fb_row)
-        before = mem.execute(
-            "SELECT event_id, json_extract(payload_json,'$.continuation_mode') AS mode, "
-            "json_extract(payload_json,'$.thread_id') AS tid FROM events WHERE run_id=? AND kind=?",
-            (run_id, module_hierarchy.EVENT_LEAD_THREAD_RESUMED),
-        ).fetchall()
-        self.assertEqual(len(before), 1)
-        self.assertEqual(before[0]["mode"], "resumed_same_thread")
-
         owner._record_continuation_binding(fb_row, fb_row["thread_id"], gc=None, mc=None, lc=lc, fallback_reason="rollout_unavailable")
         owner._record_continuation_binding(fb_row, fb_row["thread_id"], gc=None, mc=None, lc=lc, fallback_reason="rollout_unavailable")
-
         after = mem.execute(
-            "SELECT event_id, json_extract(payload_json,'$.continuation_mode') AS mode, "
+            "SELECT json_extract(payload_json,'$.continuation_mode') AS mode, "
             "json_extract(payload_json,'$.thread_id') AS tid FROM events WHERE run_id=? AND kind=? ORDER BY event_id",
             (run_id, module_hierarchy.EVENT_LEAD_THREAD_RESUMED),
         ).fetchall()
-        self.assertEqual(len(after), 2)
-        self.assertEqual(after[0]["mode"], "resumed_same_thread")
-        self.assertEqual(after[1]["mode"], "fallback_new_thread")
-        self.assertEqual(after[1]["tid"], fb_row["thread_id"])
+        self.assertEqual(
+            [(r["mode"], r["tid"]) for r in after],
+            [("resumed_same_thread", lc["resume_thread_id"]), ("fallback_new_thread", fb_row["thread_id"])],
+        )
         mem.close()
 
-    def test_04_q4_synthetic_lead_module_guidance_bindings_late_turn_and_unresolved_sending(self):
+        # Part B: Drive _materialize directly across transient error, acknowledged non-terminal,
+        # sending, and confirmed missing+interrupted + wait-cleanup control + late T1 _ended_turn!
+        def _prepare_pre_fallback_state():
+            conn, rid = _open_mem_copy()
+            # Reset the task back to pre-fallback T1 binding (just before T1 lost its rollout)
+            t1_row = dict(
+                conn.execute(
+                    "SELECT * FROM p0_roots WHERE run_id=? AND thread_id=? LIMIT 1",
+                    (rid, lc["resume_thread_id"]),
+                ).fetchone()
+            )
+            task_id = fb_row["task_id"]
+            attempt = fb_row["attempt"]
+            lease_id = fb_row["lease_id"]
+            t_input = json.loads(conn.execute("SELECT input_json FROM tasks WHERE task_id=?", (task_id,)).fetchone()[0])
+            lc_pre = {
+                **t_input["lead_continuation"],
+                "fallback_used": False,
+                "previous_root": {
+                    "root_key": t1_row["root_key"],
+                    "task_id": t1_row["task_id"],
+                    "attempt": t1_row["attempt"],
+                    "lease_id": t1_row["lease_id"],
+                    "brief": t1_row["brief"],
+                    "tool_names_json": t1_row["tool_names_json"],
+                },
+            }
+            t_input["lead_continuation"] = lc_pre
+            conn.execute("DELETE FROM p0_roots WHERE root_key=?", (fb_row["root_key"],))
+            conn.execute("UPDATE tasks SET input_json=? WHERE task_id=?", (json.dumps(t_input), task_id))
+            conn.execute(
+                "UPDATE p0_roots SET task_id=?, attempt=?, lease_id=? WHERE root_key=?",
+                (task_id, attempt, lease_id, t1_row["root_key"]),
+            )
+            conn.execute(
+                "UPDATE leases SET principal=?, expires_at='2099-01-01T00:00:00Z' WHERE lease_id=?",
+                (t1_row["thread_id"], lease_id),
+            )
+            conn.commit()
+            return conn, rid, dict(conn.execute("SELECT * FROM p0_roots WHERE root_key=?", (t1_row["root_key"],)).fetchone())
+
+        # (b1) Transient RPC error (-32000) MUST raise directly and NEVER call _fallback_lead_row!
+        conn, rid, row_t1 = _prepare_pre_fallback_state()
+        own = _DummyRootOwner(conn, rid)
+        fb_calls = []
+        with patch.object(own, "_resume", side_effect=_rpc_err(-32000, "temporary backend timeout")), \
+             patch.object(own, "_fallback_lead_row", side_effect=lambda *a, **k: fb_calls.append(a)):
+            with self.assertRaises(AppServerResponseError):
+                own._materialize(row_t1)
+        self.assertEqual(fb_calls, [], "Transient -32000 MUST NOT trigger fallback!")
+        conn.close()
+
+        # (b2) Acknowledged non-terminal turn (terminal_status=NULL) + _missing_thread MUST raise OutcomeUnknown!
+        conn, rid, row_t1 = _prepare_pre_fallback_state()
+        conn.execute(
+            "UPDATE p0_root_turn_usage SET terminal_status=NULL WHERE thread_id=?",
+            (row_t1["thread_id"],),
+        )
+        conn.commit()
+        own = _DummyRootOwner(conn, rid)
+        fb_calls = []
+        with patch.object(own, "_resume", side_effect=_rpc_err(-32600, f"thread not found: {row_t1['thread_id']}")), \
+             patch.object(own, "_fallback_lead_row", side_effect=lambda *a, **k: fb_calls.append(a)):
+            with self.assertRaises(OutcomeUnknown):
+                own._materialize(row_t1)
+        self.assertEqual(fb_calls, [], "Acknowledged non-terminal turn MUST block fallback!")
+        conn.close()
+
+        # (b3) state='sending' delivery + _missing_thread MUST raise OutcomeUnknown!
+        conn, rid, row_t1 = _prepare_pre_fallback_state()
+        conn.execute(
+            "UPDATE p0_root_deliveries SET state='sending' WHERE run_id=? AND thread_id=? AND event_id LIKE 'lead_turn:%'",
+            (rid, row_t1["thread_id"]),
+        )
+        conn.commit()
+        own = _DummyRootOwner(conn, rid)
+        fb_calls = []
+        with patch.object(own, "_resume", side_effect=_rpc_err(-32600, f"thread not found: {row_t1['thread_id']}")), \
+             patch.object(own, "_fallback_lead_row", side_effect=lambda *a, **k: fb_calls.append(a)):
+            with self.assertRaises(OutcomeUnknown):
+                own._materialize(row_t1)
+        self.assertEqual(fb_calls, [], "state='sending' delivery MUST block fallback!")
+        conn.close()
+
+        # (b4) Confirmed _missing_thread + interrupted turn enters fallback, closes ONLY superseded wait
+        #      (preserving an unrelated open `resume:unrelated` wait on the same root!), AND late T1
+        #      completion passed into `_ended_turn` does NOT record a task failure on T2!
+        conn, rid, row_t1 = _prepare_pre_fallback_state()
+        superseded_key = f"lead_turn:{row_t1['task_id']}:a{row_t1['attempt']}"
+        unrelated_key = "resume:unrelated_turn_wait"
+        waits.begin(conn, row_t1["root_key"], "provider_backoff", superseded_key)
+        waits.begin(conn, row_t1["root_key"], "provider_backoff", unrelated_key)
+        conn.commit()
+        own = _DummyRootOwner(conn, rid)
+        t2_tid = "thr_fallback_t2_test"
+        with patch.object(own, "_new_row") as mock_new_row:
+            def _make_fresh(*, task=None, lease=None, attempt=None):
+                rk2 = "rk_fallback_t2"
+                conn.execute(
+                    "INSERT INTO p0_roots(root_key, run_id, task_id, attempt, lease_id, role, thread_id, cwd, model, effort, provider, state, brief, tool_names_json) "
+                    "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                    (
+                        rk2, rid, task["task_id"], attempt, lease, row_t1["role"], t2_tid,
+                        row_t1["cwd"] + "_t2", row_t1["model"], row_t1["effort"], row_t1["provider"],
+                        "bound", row_t1["brief"], row_t1["tool_names_json"],
+                    ),
+                )
+                return dict(conn.execute("SELECT * FROM p0_roots WHERE root_key=?", (rk2,)).fetchone())
+            mock_new_row.side_effect = _make_fresh
+
+            def _resume_side(tid, *, meter_only=False):
+                if tid == row_t1["thread_id"]:
+                    raise _rpc_err(-32600, f"thread not found: {tid}")
+                own.loaded.add(tid)
+
+            with patch.object(own, "_resume", side_effect=_resume_side):
+                got_tid = own._materialize(row_t1)
+
+        self.assertEqual(got_tid, t2_tid)
+        sup_wait = conn.execute(
+            "SELECT ended_at FROM p0_attempt_waits WHERE root_key=? AND wait_key=?",
+            (row_t1["root_key"], superseded_key),
+        ).fetchone()
+        unrel_wait = conn.execute(
+            "SELECT ended_at FROM p0_attempt_waits WHERE root_key=? AND wait_key=?",
+            (row_t1["root_key"], unrelated_key),
+        ).fetchone()
+        self.assertIsNotNone(sup_wait["ended_at"], "Superseded delivery wait MUST be closed on fallback!")
+        self.assertIsNone(unrel_wait["ended_at"], "Unrelated open resume:* wait MUST NOT be closed by prefix!")
+
+        # Late T1 turn/completed delivered to _ended_turn MUST NOT fail the task!
+        old_deliv = conn.execute(
+            "SELECT turn_id FROM p0_root_deliveries WHERE run_id=? AND thread_id=? AND event_id=?",
+            (rid, row_t1["thread_id"], superseded_key),
+        ).fetchone()
+        before_fail = conn.execute(
+            "SELECT COUNT(*) FROM events WHERE run_id=? AND kind LIKE '%failure%'", (rid,)
+        ).fetchone()[0]
+        own._ended_turn(row_t1["thread_id"], {"id": old_deliv["turn_id"], "status": "interrupted"})
+        after_fail = conn.execute(
+            "SELECT COUNT(*) FROM events WHERE run_id=? AND kind LIKE '%failure%'", (rid,)
+        ).fetchone()[0]
+        self.assertEqual(after_fail, before_fail, "Late T1 turn completion MUST NOT fail fallback task!")
+        conn.close()
+
+    def test_04_q4_guidance_projection_sync_and_consumption_gate_missing_status_rejected(self):
         conn = store.open_store(":memory:")
         conn.execute("PRAGMA foreign_keys=OFF")
-        roots.ensure_schema(conn) if hasattr(roots, "ensure_schema") else None
-        module_guidance.ensure_tables(conn) if hasattr(module_guidance, "ensure_tables") else None
         for sql_file in ("roots.sql", "root_delivery.sql", "waits.sql"):
             p = GXH_ROOT / "gx_core/p0" / sql_file
             if p.is_file():
                 conn.executescript(p.read_text(encoding="utf-8"))
-        conn.execute(
-            """CREATE TABLE IF NOT EXISTS p0_module_guidance(
-                guidance_id TEXT PRIMARY KEY, run_id TEXT, module_instance_id TEXT, scope TEXT,
-                round_index INT, requester_thread_id TEXT, requester_turn_id TEXT, requester_pool_id TEXT,
-                continuation_mode TEXT, fallback_reason TEXT, resumed_thread_id TEXT,
-                resumed_event_id INT, resumed_at TEXT
-            )"""
-        )
         now = "2026-12-14T00:00:00Z"
         conn.execute(
             "INSERT INTO runs(run_id, project_ref, objective, workflow_id, status, inputs_json, budget_json, created_at, updated_at) "
@@ -229,7 +409,6 @@ class Step4ArchConvergenceTests(unittest.TestCase):
         owner._record_continuation_binding(row_t1, "T1", gc=None, mc=mc_same, lc=None)
         owner._record_continuation_binding(row_t1, "T1", gc=None, mc=mc_same, lc=None)
 
-        # Now fallback switches to T2
         mc_fb = {**mc_same, "fallback_used": True}
         conn.execute("UPDATE tasks SET input_json=? WHERE task_id='t_mod'", (json.dumps({"module_continuation": mc_fb}),))
         row_t2 = {"root_key": "rk2", "task_id": "t_mod", "attempt": 1, "lease_id": "l1", "thread_id": "T2", "pool_id": "oauth"}
@@ -243,7 +422,7 @@ class Step4ArchConvergenceTests(unittest.TestCase):
         ).fetchall()
         self.assertEqual([(r["m"], r["t"]) for r in mod_evs], [("resumed_same_thread", "T1"), ("fallback_new_thread", "T2")])
 
-        # 2. Guidance continuation: preserves first resumed_event_id AND records distinct fallback binding!
+        # 2. Guidance continuation: preserves first resumed_event_id AND syncs row projection for history_for_module()!
         conn.execute(
             "INSERT INTO p0_module_guidance("
             "guidance_id, run_id, module_instance_id, scope, round_index, status, "
@@ -270,8 +449,18 @@ class Step4ArchConvergenceTests(unittest.TestCase):
         self.assertIsNone(owner._first_turn_delivery_id(row_g2))
         owner._record_continuation_binding(row_g2, "TG2", gc=gc_fb, mc=None, lc=None, fallback_reason="missing")
         owner._record_continuation_binding(row_g2, "TG2", gc=gc_fb, mc=None, lc=None, fallback_reason="missing")
-        # First resumed_event_id preserved; two distinct guidance resume events recorded
-        self.assertEqual(conn.execute("SELECT resumed_event_id FROM p0_module_guidance WHERE guidance_id='g1'").fetchone()[0], first_eid)
+
+        # First resumed_event_id preserved; row projection & history_for_module() reflect fallback TG2!
+        grow = conn.execute("SELECT * FROM p0_module_guidance WHERE guidance_id='g1'").fetchone()
+        self.assertEqual(grow["resumed_event_id"], first_eid)
+        self.assertEqual(grow["continuation_mode"], "fallback_successor_thread")
+        self.assertEqual(grow["resumed_thread_id"], "TG2")
+        self.assertEqual(grow["fallback_reason"], "missing")
+        hist = module_guidance.history_for_module(conn, "r1", "m1")
+        self.assertEqual(len(hist), 1)
+        self.assertEqual(hist[0]["continuation_mode"], "fallback_successor_thread")
+        self.assertEqual(hist[0]["resumed_thread_id"], "TG2")
+        self.assertEqual(hist[0]["fallback_reason"], "missing")
         g_evs = conn.execute(
             "SELECT json_extract(payload_json,'$.continuation_mode') AS m, json_extract(payload_json,'$.resumed_thread_id') AS t "
             "FROM events WHERE kind=? ORDER BY event_id",
@@ -279,13 +468,32 @@ class Step4ArchConvergenceTests(unittest.TestCase):
         ).fetchall()
         self.assertEqual([(r["m"], r["t"]) for r in g_evs], [("resumed_same_thread", "TG1"), ("fallback_successor_thread", "TG2")])
 
-        # 3. Unresolved state='sending' delivery MUST block fallback!
-        self.assertFalse(owner._has_unresolved_delivery("T1"))
-        conn.execute(
-            "INSERT INTO p0_root_deliveries(run_id, event_id, thread_id, client_id, text_sha256, human, interrupt, state, method) "
-            "VALUES('r1', 'lead_turn:x:a1', 'T1', 'c1', 'sha', 0, 0, 'sending', 'turn/start')"
-        )
-        self.assertTrue(owner._has_unresolved_delivery("T1"))
+        # 3. Claude G-253 Must-Fix: consumption_gate rejects receipt member missing eligibility_status
+        with self.assertRaises(SchemaInvalid) as gctx:
+            consumption_gate.record_receipt_and_eligibility(
+                conn,
+                run_id="r1",
+                job_id="gxj_bad_receipt",
+                capability="demo-cap@1",
+                receipt_artifact_ref="gxa_rcpt",
+                receipt_sha256="a" * 64,
+                receipt_doc={
+                    "overall_scientific_verdict": "VERIFIED",
+                    "schema_valid": True,
+                    "consumption_eligibility": [
+                        {
+                            "member_id": "cand_missing_status",
+                            "structure_sha256": "b" * 64,
+                            "output_name": "cand.cif",
+                            "downstream_purpose": consumption_gate.PURPOSE_GENERAL,
+                            # eligibility_status deliberately omitted!
+                        }
+                    ],
+                },
+                published_by_name={"cand.cif": {"artifact_ref": "gxa_cand", "sha256": "b" * 64}},
+                settlement_event_id=1,
+            )
+        self.assertIn("cand_missing_status", str(gctx.exception))
         conn.close()
 
 

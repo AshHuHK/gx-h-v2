@@ -687,24 +687,24 @@ class Roots:
                     (thread_id, turn["id"]),
                 ).fetchone():
                     return
-                t_input = store.loads(task, "input_json", {})
-                gc = t_input.get("guidance_continuation") if isinstance(t_input, dict) else None
-                mc = t_input.get("module_continuation") if isinstance(t_input, dict) else None
-                lc = t_input.get("lead_continuation") if isinstance(t_input, dict) else None
-                if (gc or mc or lc) and delivered["event_id"].startswith("resume:"):
-                    if not self._sent_after_claim(row, delivered["event_id"]):
-                        return
-                    expected = delivered["event_id"]
-                elif delivered["event_id"].startswith("transport:"):
-                    if isinstance(gc, dict) and not self._sent_after_claim(row, delivered["event_id"]):
-                        return
-                    expected = delivered["event_id"]
-                elif (gc or mc or lc):
-                    expected = self._first_turn_delivery_id(row) or f"start:{row['root_key']}"
-                else:
-                    expected = delivered["event_id"]
-                if delivered["event_id"] != expected:
+            t_input = store.loads(task, "input_json", {})
+            gc = t_input.get("guidance_continuation") if isinstance(t_input, dict) else None
+            mc = t_input.get("module_continuation") if isinstance(t_input, dict) else None
+            lc = t_input.get("lead_continuation") if isinstance(t_input, dict) else None
+            if (gc or mc or lc) and delivered["event_id"].startswith("resume:"):
+                if not self._sent_after_claim(row, delivered["event_id"]):
                     return
+                expected = delivered["event_id"]
+            elif delivered["event_id"].startswith("transport:"):
+                if isinstance(gc, dict) and not self._sent_after_claim(row, delivered["event_id"]):
+                    return
+                expected = delivered["event_id"]
+            elif (gc or mc or lc):
+                expected = self._first_turn_delivery_id(row) or f"start:{row['root_key']}"
+            else:
+                expected = delivered["event_id"]
+            if delivered["event_id"] != expected:
+                return
             from ..research.records import record_attempt_failure
             clean = turn.get("status") == "completed"
             failure = "agent_execution_failure" if clean else "infrastructure_failure"
@@ -1184,13 +1184,30 @@ class Roots:
     def _has_unresolved_delivery(self, thread_id):
         if not thread_id:
             return False
+        if thread_id in self.active_turns:
+            return True
+        has_usage = self.conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='p0_root_turn_usage'"
+        ).fetchone() is not None
+        if has_usage:
+            return self.conn.execute(
+                """SELECT 1 FROM p0_root_deliveries d
+                   LEFT JOIN p0_root_turn_usage u USING(thread_id, turn_id)
+                   WHERE d.run_id=? AND d.thread_id=?
+                     AND (d.state='sending'
+                          OR (d.state='ready' AND d.reservation_ref IS NOT NULL)
+                          OR (d.state='acknowledged' AND d.method='turn/start' AND u.terminal_status IS NULL))
+                   LIMIT 1""",
+                (self.run_id, thread_id),
+            ).fetchone() is not None
         return self.conn.execute(
-            "SELECT 1 FROM p0_root_deliveries WHERE run_id=? AND thread_id=? AND state='sending' LIMIT 1",
+            "SELECT 1 FROM p0_root_deliveries WHERE run_id=? AND thread_id=? "
+            "AND (state='sending' OR (state='ready' AND reservation_ref IS NOT NULL)) LIMIT 1",
             (self.run_id, thread_id),
         ).fetchone() is not None
 
     def _finish_superseded_waits(self, row, superseded_keys):
-        """Inside a fallback rebind transaction, close only proven-stale open waits for this superseded delivery."""
+        """Inside a fallback rebind transaction, close only explicitly superseded open waits."""
         keys = {k for k in (superseded_keys or ()) if k}
         if not keys or not row or not row.get("root_key"):
             return
@@ -1203,7 +1220,7 @@ class Roots:
             (row["root_key"],),
         ).fetchall()
         for w in open_waits:
-            if w["wait_key"] in keys or (w["wait_key"] or "").startswith("resume:"):
+            if w["wait_key"] in keys:
                 waits.finish(self.conn, row["root_key"], w["reason"], w["wait_key"])
 
     def _record_continuation_binding(self, row, tid, *, gc, mc, lc, fallback_reason=None):
@@ -2031,21 +2048,26 @@ class Roots:
             try:
                 self._resume(tid)
             except AppServerResponseError as exc:
-                if not self._has_unresolved_delivery(tid):
-                    if gc is not None and tid == gc.get("resume_thread_id") and not gc.get("fallback_used"):
-                        reason_text = str(exc)[:500]
-                        fresh = self._fallback_guidance_row(row, gc, reason_text)
-                        return self._materialize(fresh, fallback_reason=reason_text)
-                    if mc is not None and tid == mc.get("resume_thread_id") and not mc.get("fallback_used"):
-                        reason_text = str(exc)[:500]
-                        fresh = self._fallback_module_row(row, mc, reason_text)
-                        return self._materialize(fresh, fallback_reason=reason_text)
-                    if lc is not None and tid == lc.get("resume_thread_id") and not lc.get("fallback_used"):
-                        reason_text = str(exc)[:500]
-                        fresh = self._fallback_lead_row(row, lc, reason_text)
-                        return self._materialize(fresh, fallback_reason=reason_text)
                 if not _missing_thread(exc, tid):
                     raise
+                if (
+                    (gc is not None and tid == gc.get("resume_thread_id") and not gc.get("fallback_used"))
+                    or (mc is not None and tid == mc.get("resume_thread_id") and not mc.get("fallback_used"))
+                    or (lc is not None and tid == lc.get("resume_thread_id") and not lc.get("fallback_used"))
+                ):
+                    if self._has_unresolved_delivery(tid):
+                        raise OutcomeUnknown(
+                            "original continuation thread still has an unresolved delivery or turn",
+                            details={"thread_id": tid},
+                        ) from exc
+                    reason_text = str(exc)[:500]
+                    if gc is not None and tid == gc.get("resume_thread_id") and not gc.get("fallback_used"):
+                        fresh = self._fallback_guidance_row(row, gc, reason_text)
+                    elif mc is not None and tid == mc.get("resume_thread_id") and not mc.get("fallback_used"):
+                        fresh = self._fallback_module_row(row, mc, reason_text)
+                    else:
+                        fresh = self._fallback_lead_row(row, lc, reason_text)
+                    return self._materialize(fresh, fallback_reason=reason_text)
                 if row["task_id"] is None and self.conn.execute(
                         "SELECT 1 FROM p0_root_deliveries WHERE thread_id=? UNION ALL "
                         "SELECT 1 FROM p0_human_inputs WHERE run_id=? LIMIT 1", (tid,self.run_id)).fetchone():

@@ -1737,6 +1737,344 @@ class Step5UnifiedBioLayerTests(unittest.TestCase):
                 self.assertIsNotNone(decl, mf)
                 self.assertIn("gx-bio-entity", decl["content_digest_packages"])
 
+    # 14. Phase 5B.2 (Codex G-268 + Claude G-269): per-key monotonic backbone gate,
+    #     host-owned dependency digest namespace, and ordered version_routing fallback + strict mixed reject.
+    def test_14_codex_r07_claude_r06_monotonic_backbone_host_deps_and_ordered_chain(self):
+        from unittest.mock import patch
+        from gx_core.capabilities import contract as contract_mod
+        from gx_core.capabilities import pkg_digest
+        from gx_core.errors import SchemaInvalid
+        from gx_core.p0 import consumption_gate, upgrade_flags, v6_method_context, version_routing
+        from gx_core.persistence import store
+        from gx_core.plugins import goal as goal_mod
+        from tests.test_phase1_commit1c import _seed_run
+
+        # (A) Ordered version_routing: strict mixed reject, legacy-in-explicit order, disabled higher version
+        with self.assertRaises(ValueError):
+            version_routing._normalize_family({
+                "verified_versions": ["sig@4", "sig@3"],
+                "verified_default_version": "sig@4",
+            })
+
+        with tempfile.TemporaryDirectory(prefix="gx-p5b2-vr-") as td:
+            conn = store.open_store(Path(td) / "gx.db")
+            self.addCleanup(conn.close)
+            rid = "gxr_p5b2_vr"
+            _seed_run(conn, rid)
+            scope = {
+                "enabled": {"sig@3", "sig@2"},
+                "selectable": set(),
+                "disabled": set(),
+                "is_banned": lambda _c: False,
+                "unavailable": set(),
+                "pi_method_groups": None,
+            }
+            for fam_override in (
+                {
+                    "sig": {
+                        "compatibility_confirmed": True,
+                        "verified_default_version": "sig@4",
+                        "verified_fallback_versions": ["sig@3", "sig@2"],
+                        "legacy_verified_version": "sig@3",
+                    }
+                },
+                {
+                    "sig": {
+                        "compatibility_confirmed": True,
+                        "verified_versions": ["sig@4", "sig@3", "sig@2"],
+                        "legacy_verified_version": "sig@3",
+                    }
+                },
+            ):
+                resolved, _, err, rec = version_routing.resolve_with_receipt(
+                    "sig", scope, conn=conn, run_id=rid,
+                    routing_overrides=fam_override,
+                    flag_overrides={upgrade_flags.FLAG_FORMAL_VERSION_ROUTING: True},
+                )
+                self.assertIsNone(err)
+                self.assertEqual(resolved, "sig@3")
+                self.assertEqual(rec["resolution_source"], "verified_default_route")
+
+            # Disabled higher version @4 must NOT trigger default_when_flag_off="@4" for {@3, @2}
+            scope_disabled = {
+                "enabled": {"sig@4", "sig@3", "sig@2"},
+                "selectable": set(),
+                "disabled": {"sig@4"},
+                "is_banned": lambda _c: False,
+                "unavailable": set(),
+                "pi_method_groups": None,
+            }
+            resolved_off, cands_off, err_off, _ = version_routing.resolve_with_receipt(
+                "sig", scope_disabled, conn=conn, run_id=rid,
+                routing_overrides={
+                    "sig": {
+                        "compatibility_confirmed": True,
+                        "verified_versions": ["sig@4", "sig@3", "sig@2"],
+                        "default_when_flag_off": "sig@4",
+                    }
+                },
+                flag_overrides={upgrade_flags.FLAG_FORMAL_VERSION_ROUTING: False},
+            )
+            self.assertIsNone(resolved_off)
+            self.assertEqual(err_off, "selection_required")
+            self.assertEqual(sorted(cands_off), ["sig@2", "sig@3"])
+
+        # (B) Per-key monotonic backbone gate across BOTH event orders, mixed cohort, and no positive cross-purpose grant
+        with tempfile.TemporaryDirectory(prefix="gx-p5b2-gate-") as td:
+            conn = store.open_store(Path(td) / "gx.db")
+            self.addCleanup(conn.close)
+            rid = "gxr_p5b2_gate"
+            _seed_run(conn, rid)
+            consumption_gate.ensure_tables(conn)
+
+            def _ins(mid, ssha, purpose, status, ev, art_ref="gxa_art1"):
+                conn.execute(
+                    """
+                    INSERT INTO p0_consumption_eligibility_log
+                    (run_id, member_id, structure_sha256, downstream_purpose, job_id, artifact_ref,
+                     cohort_artifact_ref, output_name, eligibility_status, reason, receipt_artifact_ref,
+                     receipt_sha256, recorded_at, settlement_event_id, criteria_sha256,
+                     verified_dimensions_json, missing_dimensions_json, member_entity_sha256)
+                    VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                    """,
+                    (
+                        rid, mid, ssha, purpose, f"job_{ev}", art_ref,
+                        art_ref, "cand.cif", status, f"r_{ev}", None,
+                        f"{ev:064x}", f"2026-12-14T00:00:{ev:02d}Z", ev, "crit1",
+                        "[]", "[]", "",
+                    ),
+                )
+
+            with store.transaction(conn, transaction_owner="test", operation="p5b2_gate", run_id=rid):
+                # Order 1: Event 1 B=ELIGIBLE, Event 2 G=INELIGIBLE_CONTRADICTED
+                _ins("m_order1", "a" * 64, consumption_gate.PURPOSE_BACKBONE, "ELIGIBLE", 1, "gxa_o1")
+                _ins("m_order1", "a" * 64, consumption_gate.PURPOSE_GENERAL, "INELIGIBLE_CONTRADICTED", 2, "gxa_o1")
+                # Order 2 (reverse): Event 1 G=INELIGIBLE_CONTRADICTED, Event 2 B=ELIGIBLE
+                _ins("m_order2", "b" * 64, consumption_gate.PURPOSE_GENERAL, "INELIGIBLE_CONTRADICTED", 1, "gxa_o2")
+                _ins("m_order2", "b" * 64, consumption_gate.PURPOSE_BACKBONE, "ELIGIBLE", 2, "gxa_o2")
+                # Mixed cohort: m_mix1 has G+B, m_mix2 has G only; m_nopos has G=ELIGIBLE + explicit B=INELIGIBLE_UNASSESSED
+                _ins("m_mix1", "c" * 64, consumption_gate.PURPOSE_GENERAL, "ELIGIBLE", 1, "gxa_mix")
+                _ins("m_mix1", "c" * 64, consumption_gate.PURPOSE_BACKBONE, "ELIGIBLE", 2, "gxa_mix")
+                _ins("m_mix2", "d" * 64, consumption_gate.PURPOSE_GENERAL, "ELIGIBLE", 1, "gxa_mix")
+                _ins("m_nopos", "e" * 64, consumption_gate.PURPOSE_GENERAL, "ELIGIBLE", 1, "gxa_mix")
+                _ins("m_nopos", "e" * 64, consumption_gate.PURPOSE_BACKBONE, "INELIGIBLE_UNASSESSED", 2, "gxa_mix")
+
+            # Historical Event 1 on Order 1 remains ELIGIBLE
+            o1_ev1 = consumption_gate._query_eligibility_rows(
+                conn, rid, artifact_ref="gxa_o1", purpose=consumption_gate.PURPOSE_BACKBONE, through_event=1,
+            )
+            self.assertEqual([r["eligibility_status"] for r in o1_ev1], ["ELIGIBLE"])
+            # Event 2 and latest on Order 1 BOTH return INELIGIBLE_CONTRADICTED
+            for te in (2, None):
+                o1_now = consumption_gate._query_eligibility_rows(
+                    conn, rid, artifact_ref="gxa_o1", purpose=consumption_gate.PURPOSE_BACKBONE, through_event=te,
+                )
+                self.assertEqual([r["eligibility_status"] for r in o1_now], ["INELIGIBLE_CONTRADICTED"])
+            # Reverse order (G refutation then B grant) STILL returns INELIGIBLE_CONTRADICTED
+            for te in (2, None):
+                o2_now = consumption_gate._query_eligibility_rows(
+                    conn, rid, artifact_ref="gxa_o2", purpose=consumption_gate.PURPOSE_BACKBONE, through_event=te,
+                )
+                self.assertEqual([r["eligibility_status"] for r in o2_now], ["INELIGIBLE_CONTRADICTED"])
+            # Mixed cohort preserves general-only member m_mix2 AND does NOT inherit positive G grant onto m_nopos
+            mix_rows = {
+                r["member_id"]: r["eligibility_status"]
+                for r in consumption_gate._query_eligibility_rows(
+                    conn, rid, artifact_ref="gxa_mix", purpose=consumption_gate.PURPOSE_BACKBONE,
+                )
+            }
+            self.assertEqual(mix_rows, {
+                "m_mix1": "ELIGIBLE",
+                "m_mix2": "ELIGIBLE",
+                "m_nopos": "INELIGIBLE_UNASSESSED",
+            })
+
+        # (C) Host-owned dependency digest namespace: reserved key rejection, same-value dedupe, conflict error
+        bad_manifest = {
+            "entry": {"argv_template": ["{python}", "{entry_script}"]},
+            "applicable_domain": {
+                "gx.method_contract/1": {
+                    "runtime_dependencies": {
+                        "requirements": {"typing_extensions": "*"},
+                        "content_digest_packages": ["typing_extensions"],
+                        "source_digest_key": "package_content_digest_spec",
+                    }
+                }
+            },
+        }
+        errs = contract_mod.method_contract_problems(bad_manifest)
+        self.assertTrue(any("reserved" in e for e in errs), errs)
+
+        ok_manifest = {
+            "applicable_domain": {
+                "gx.method_contract/1": {
+                    "runtime_dependencies": {
+                        "requirements": {"typing_extensions": "*"},
+                        "content_digest_packages": ["typing_extensions"],
+                    }
+                }
+            }
+        }
+        with tempfile.TemporaryDirectory(prefix="gx-p5b2-deps-") as td:
+            conn = store.open_store(Path(td) / "gx.db")
+            self.addCleanup(conn.close)
+            rid = "gxr_p5b2_deps"
+            _seed_run(conn, rid)
+
+            class _FakeMethod:
+                def __init__(self, cb):
+                    self.dependencies = cb
+
+            # 1) Normal + supplementing extra key
+            with patch.object(goal_mod, "method", return_value=_FakeMethod(lambda cap, exe, probe: {"extra_fact": "v1"})):
+                deps_ok = v6_method_context.dependencies(conn, rid, "fake@1", sys.executable, manifest=ok_manifest)
+            self.assertEqual(deps_ok["extra_fact"], "v1")
+            te_dig = deps_ok["package_content_sha256:typing_extensions"]
+            self.assertEqual(len(te_dig), 64)
+            # Verify runtime_dependency_conflict catches digest drift with host-owned spec
+            conflict = pkg_digest.runtime_dependency_conflict(
+                {"method_dependencies": {**deps_ok, "package_content_digest_spec": pkg_digest.DIGEST_SPEC}},
+                {
+                    "runtime_dependencies": {
+                        "digest_spec": pkg_digest.DIGEST_SPEC,
+                        "at_launch": {"package_content_sha256": {"typing_extensions": "0" * 64}},
+                        "at_finish": {"package_content_sha256": {"typing_extensions": "0" * 64}},
+                    }
+                },
+            )
+            self.assertIsNotNone(conflict)
+
+            # 2) Same key + same value deduplicates cleanly
+            with patch.object(goal_mod, "method", return_value=_FakeMethod(
+                lambda cap, exe, probe: {"package_content_sha256:typing_extensions": te_dig}
+            )):
+                deps_same = v6_method_context.dependencies(conn, rid, "fake@1", sys.executable, manifest=ok_manifest)
+            self.assertEqual(deps_same["package_content_sha256:typing_extensions"], te_dig)
+
+            # 3) Callback trying to empty or forge a host-owned digest raises SchemaInvalid
+            for bad_cb in (
+                lambda cap, exe, probe: {"package_content_sha256:typing_extensions": ""},
+                lambda cap, exe, probe: {"package_content_sha256:typing_extensions": "f" * 64},
+                lambda cap, exe, probe: {"package_content_digest_spec": "custom/0"},
+                lambda cap, exe, probe: {"typing_extensions": "0.0.0-fake"},
+            ):
+                with patch.object(goal_mod, "method", return_value=_FakeMethod(bad_cb)):
+                    with self.assertRaises(SchemaInvalid):
+                        v6_method_context.dependencies(conn, rid, "fake@1", sys.executable, manifest=ok_manifest)
+
+            # 4) Verify BOTH graph-node (`v6_jobs.method_identity`) AND direct `JobService` (`submit_workflow_job`)
+            #    enforce all 4 cases (normal, reserved key conflict, same-value dedupe, conflicting value)
+            from gx_core import budgets as budgets_mod
+            from gx_core.capabilities import registry as reg_mod
+            from gx_core.jobs import JobService
+            from gx_core.jobs.workflow import submit_workflow_job
+            from gx_core.p0 import manifest as p0_manifest, schema as p0_schema, v6_jobs
+            from gx_core.p0.operator import local_context
+            from gx_core.persistence import records as rec_mod
+            from gx_core.plugins import goal as goal_plugins
+
+            p0_schema.install(conn)
+            ctx_p = local_context(conn)
+            real_cap = "macrocycle-stage1-filter@9"
+            real_prov = "org.gx.macrocycle-stage1-filter@1.7.0"
+            cat_p, bind_p = goal_plugins.for_start(ctx_p, [real_cap], [real_prov])
+            b_ref = budgets_mod.create_root(conn, run_id=None, actor=ctx_p.actor, profile_name="p0")
+            with store.transaction(conn):
+                rid2 = rec_mod.create_run(
+                    conn,
+                    objective="p5b2 dual-entry dependency ownership check",
+                    project_ref="p5b2-test",
+                    actor=ctx_p.actor,
+                    budget_ref=b_ref,
+                    inputs={"plugin_binding": {**bind_p, "kind": "plugin_fixture"}, "inputs": {"capability_catalog": cat_p}},
+                )
+                for st_name in ("AUDITING", "PLANNING", "ACTIVE"):
+                    store.transition(conn, machine="run", subject_id=rid2, to_state=st_name, actor=ctx_p.actor)
+
+            method_rec = reg_mod.candidate(conn, real_cap)
+            arts2 = ArtifactService(conn)
+            a_cif = arts2.publish_bytes(
+                namespace=f"{rid2}/in", rel_path="a.cif", run_id=rid2,
+                kind="mmcif_structure", media_type="chemical/x-mmcif", data=b"data_x\n#\n", origin="INGEST",
+            )
+            a_ts = arts2.publish_bytes(
+                namespace=f"{rid2}/in", rel_path="ts.json", run_id=rid2,
+                kind="target_spec", media_type="application/json",
+                data=b'{"schema":"gx.target_spec/2","screening":{"decision":"permitted"}}\n', origin="INGEST",
+            )
+
+            def _graph_identity(cb):
+                with patch.object(goal_mod, "method", return_value=_FakeMethod(cb)):
+                    return v6_jobs.method_identity(conn, rid2, real_cap, method_rec, [], {})
+
+            def _submit_direct(cb, op_suffix):
+                svc = JobService(conn)
+                with patch.object(goal_mod, "method", return_value=_FakeMethod(cb)):
+                    res = submit_workflow_job(
+                        conn,
+                        run_id=rid2,
+                        operation_id=f"p5b2_direct_{op_suffix}",
+                        family="p5b2-test",
+                        capability=real_cap,
+                        inputs={"structure": a_cif.artifact_ref, "target_spec": a_ts.artifact_ref},
+                        parameters={"require_struct_conn": "false"},
+                    )
+                done = svc.wait(res["job_id"])
+                while not done["terminal"]:
+                    done = svc.wait(res["job_id"])
+                return res
+
+            # Only run the live real-cap dual-entry block if gx-bio-entity is installed in isolated -I interpreter
+            probe_iso = subprocess.run(
+                [sys.executable, "-I", "-B", "-c", "import gx_bio_entity, gemmi, numpy"],
+                capture_output=True, text=True, timeout=15,
+            )
+            if probe_iso.returncode == 0:
+                # Case 4a: Normal + extra fact on BOTH entry points
+                cb_normal = lambda cap, exe, probe: {"extra_fact": "v1"}
+                gid_norm = _graph_identity(cb_normal)
+                gbe_dig = gid_norm["method_dependencies"]["package_content_sha256:gx-bio-entity"]
+                self.assertEqual(len(gbe_dig), 64)
+                self.assertNotIn("package_content_digest_spec", gid_norm["method_dependencies"])
+                j_norm = _submit_direct(cb_normal, "norm")
+                man_norm = p0_manifest.read_manifest(conn, j_norm["job_id"])
+                adm_norm = man_norm["admission"]["method_dependencies"]
+                self.assertEqual(adm_norm["package_content_sha256:gx-bio-entity"], gbe_dig)
+                self.assertEqual(adm_norm["package_content_digest_spec"], pkg_digest.DIGEST_SPEC)
+                self.assertEqual(adm_norm["extra_fact"], "v1")
+                self.assertIsNotNone(
+                    pkg_digest.runtime_dependency_conflict(
+                        man_norm["admission"],
+                        {
+                            "runtime_dependencies": {
+                                "digest_spec": pkg_digest.DIGEST_SPEC,
+                                "at_launch": {"package_content_sha256": {"gx-bio-entity": "1" * 64}},
+                                "at_finish": {"package_content_sha256": {"gx-bio-entity": "1" * 64}},
+                            }
+                        },
+                    )
+                )
+
+                # Case 4b: Same key + same value deduplicates cleanly on BOTH entry points
+                cb_same = lambda cap, exe, probe: {"package_content_sha256:gx-bio-entity": gbe_dig}
+                gid_same = _graph_identity(cb_same)
+                self.assertEqual(gid_same["method_dependencies"]["package_content_sha256:gx-bio-entity"], gbe_dig)
+                j_same = _submit_direct(cb_same, "same")
+                man_same = p0_manifest.read_manifest(conn, j_same["job_id"])
+                self.assertEqual(man_same["admission"]["method_dependencies"]["package_content_sha256:gx-bio-entity"], gbe_dig)
+
+                # Case 4c & 4d: Reserved key conflict & conflicting value rejected loudly on BOTH entry points
+                for idx_bad, bad_cb in enumerate((
+                    lambda cap, exe, probe: {"package_content_digest_spec": "bad/0"},
+                    lambda cap, exe, probe: {"package_content_sha256:gx-bio-entity": ""},
+                    lambda cap, exe, probe: {"package_content_sha256:gx-bio-entity": "f" * 64},
+                    lambda cap, exe, probe: {"gx-bio-entity": "0.0.0-conflict"},
+                )):
+                    with self.assertRaises(SchemaInvalid):
+                        _graph_identity(bad_cb)
+                    with self.assertRaises(SchemaInvalid):
+                        _submit_direct(bad_cb, f"bad_{idx_bad}")
+
 
 if __name__ == "__main__":
     unittest.main()

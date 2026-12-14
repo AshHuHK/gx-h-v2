@@ -27,6 +27,17 @@ CONTRACT_RESERVED_KEYS: frozenset[str] = frozenset({
     "grouped_inputs",
 })
 
+HOST_RESERVED_DEPENDENCY_KEYS = frozenset({"package_content_digest_spec"})
+HOST_CONTENT_DIGEST_PREFIX = "package_content_sha256:"
+
+
+def is_host_reserved_dependency_key(key: str) -> bool:
+    """Return True if `key` belongs exclusively to the GX host dependency digest namespace."""
+    if not isinstance(key, str):
+        return False
+    norm = key.strip()
+    return norm in HOST_RESERVED_DEPENDENCY_KEYS or norm.startswith(HOST_CONTENT_DIGEST_PREFIX)
+
 
 @dataclass(frozen=True, slots=True)
 class SlotDefaultRule:
@@ -333,6 +344,10 @@ def method_contract_problems(
                     skey = raw_d["source_digest_key"]
                     if not isinstance(skey, str) or not skey.strip():
                         found.append(f"{path}.runtime_dependencies.source_digest_key: expected non-empty string")
+                    elif is_host_reserved_dependency_key(skey):
+                        found.append(
+                            f"{path}.runtime_dependencies.source_digest_key: {skey!r} is reserved for host dependency digests"
+                        )
     return found
 
 

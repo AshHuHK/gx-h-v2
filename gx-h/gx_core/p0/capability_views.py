@@ -166,8 +166,6 @@ def _unified_collections(site: dict, release_collections: dict, *, catalog: Cata
                 if not isinstance(methods, list):
                     continue
                 prov_key = tuple(prov.split("@", 1)) if isinstance(prov, str) and "@" in prov else None
-                if prov_key and f"{prov_key[0]}/{prov_key[1]}" in cat._archived_packages:
-                    continue
                 for ref in methods:
                     if prov_key and cat.method_archived(prov_key, ref):
                         continue

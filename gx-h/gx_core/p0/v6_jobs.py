@@ -766,7 +766,10 @@ def method_identity(conn, run_id, cap, method, entries, params, *, science_contr
         "parameters": params,
         **({"module_provider": module_binding["descriptor"].get("plugin")} if module_binding else {}),
         "runtime": env,
-        "method_dependencies": v6_method_context.dependencies(conn, run_id, cap, runtime["python_executable"], module_binding=module_binding),
+        "method_dependencies": v6_method_context.dependencies(
+            conn, run_id, cap, runtime["python_executable"],
+            module_binding=module_binding, manifest=method["manifest"],
+        ),
         **({"required_data_sha256": required_data_pins(method["manifest"]["required_data"], site_snapshots=current)}
            if method["manifest"].get("required_data") else {}),
     }
@@ -2151,7 +2154,7 @@ def _run_node(conn, node, service, window):
             or identity["runtime"] != current
             or identity.get("method_dependencies", {})
             != v6_method_context.dependencies(conn, node["run_id"], spec["capability"], active["python_executable"],
-                                              module_binding=local)
+                                              module_binding=local, manifest=method["manifest"])
         ):
             raise SchemaInvalid("Compiled attempt is incompatible with the currently installed method")
         if source["status"] == "RUNNING":

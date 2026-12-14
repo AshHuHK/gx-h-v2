@@ -8,7 +8,7 @@ from .. import schema
 from ..artifacts import ArtifactService
 from ..capabilities import environments, manifest as capabilities, registry
 from ..domain import ids
-from ..errors import EnvNotReady, SchemaInvalid, ScopeDenied
+from ..errors import CapabilityNotApproved, EnvNotReady, SchemaInvalid, ScopeDenied
 from ..persistence import store
 from ..plugins import goal
 from . import manifest, science, v6_claims
@@ -235,19 +235,28 @@ def annotate_parameters(error, method, parameters):
 
 
 def dependencies(conn, run, capability, executable, *, module_binding=None, manifest=None):
-    from ..capabilities.contract import manifest_runtime_dependencies_decl
+    from ..capabilities.contract import is_host_reserved_dependency_key, manifest_runtime_dependencies_decl
     method = goal.method(conn, run, capability, module_binding=module_binding)
     m_doc = manifest
     if m_doc is None:
         try:
             m_doc = registry.candidate(conn, capability)["manifest"]
-        except Exception:
+        except CapabilityNotApproved as exc:
+            if (exc.details or {}).get("reason") != "not_registered":
+                raise
             m_doc = None
     contract_deps = manifest_runtime_dependencies_decl(m_doc) if isinstance(m_doc, dict) else None
     if not contract_deps and (not method or not method.dependencies):
         return {}
 
+    host_probed_digests: dict[str, str] = {}
+
     def probe(interpreter, requirements, *, source_digest_key=None, content_digest_packages=()):
+        if source_digest_key and is_host_reserved_dependency_key(source_digest_key):
+            raise SchemaInvalid(
+                f"Dependency key {source_digest_key!r} is reserved for host dependency digests",
+                details={"source_digest_key": source_digest_key},
+            )
         digest_pkgs = sorted(requirements) if content_digest_packages is True else sorted(content_digest_packages or ())
         result = environments.probe(
             {"env_id": "goal-method", "kind": "SYSTEM_BINARY",
@@ -265,7 +274,14 @@ def dependencies(conn, run, capability, executable, *, module_binding=None, mani
                     f"Cannot compute file content digest for installed package {pkg!r}",
                     details={"python_executable": interpreter, "package": pkg},
                 )
-            values[f"package_content_sha256:{pkg}"] = digest
+            dkey = f"package_content_sha256:{pkg}"
+            if dkey in host_probed_digests and host_probed_digests[dkey] != digest:
+                raise SchemaInvalid(
+                    f"Conflicting host-probed digest for {dkey!r}",
+                    details={"key": dkey, "first": host_probed_digests[dkey], "second": digest},
+                )
+            host_probed_digests[dkey] = digest
+            values[dkey] = digest
         if source_digest_key:
             source = registry.candidate(conn, capability)["manifest"]["source"]
             actual = ids.sha256_of_file(capabilities.resolve_path(source["path"]))
@@ -286,7 +302,26 @@ def dependencies(conn, run, capability, executable, *, module_binding=None, mani
     if method and method.dependencies:
         cb_vals = invoke(method.dependencies, capability, executable, probe=probe, _gx_stage="dependencies")
         if isinstance(cb_vals, dict):
-            merged.update(cb_vals)
+            for k, v in cb_vals.items():
+                if k == "package_content_digest_spec":
+                    raise SchemaInvalid(
+                        "Dependency key 'package_content_digest_spec' is reserved for the GX host",
+                        details={"capability": capability, "key": k},
+                    )
+                if isinstance(k, str) and k.startswith("package_content_sha256:"):
+                    if k not in host_probed_digests or host_probed_digests[k] != v:
+                        raise SchemaInvalid(
+                            f"Host owns dependency digest key {k!r}; callback cannot fabricate, empty, or override probed values",
+                            details={"capability": capability, "key": k},
+                        )
+                if k in merged:
+                    if merged[k] != v:
+                        raise SchemaInvalid(
+                            f"Conflicting dependency value for {k!r} between signed contract and callback",
+                            details={"capability": capability, "key": k, "declared": merged[k], "callback": v},
+                        )
+                    continue
+                merged[k] = v
     return merged
 
 

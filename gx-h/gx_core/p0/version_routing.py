@@ -59,14 +59,26 @@ def _load_routing_config_cached(path_str: str, stat_key: tuple[int, int, int]) -
 
 def _normalize_family(fam: Mapping[str, Any]) -> dict[str, Any]:
     """Derive verified_default_version and verified_fallback_versions from a single ordered
-    `verified_versions` chain whenever declared, eliminating duplicate bookkeeping."""
+    `verified_versions` chain whenever declared, eliminating duplicate bookkeeping.
+
+    Rejects mixed declarations containing both `verified_versions` and legacy split fields
+    (`verified_default_version` / `verified_fallback_versions`) so conflicting declarations fail
+    loudly instead of silently preferring one over the other.
+    """
     out = dict(fam)
-    chain = out.get("verified_versions")
-    if isinstance(chain, list):
-        ordered = [str(v) for v in chain if isinstance(v, str) and v]
-        if ordered:
-            out["verified_default_version"] = ordered[0]
-            out["verified_fallback_versions"] = ordered[1:]
+    if "verified_versions" in out:
+        if "verified_default_version" in out or "verified_fallback_versions" in out:
+            raise ValueError(
+                "version_routing family cannot declare both 'verified_versions' and legacy "
+                "'verified_default_version'/'verified_fallback_versions'"
+            )
+        chain = out.pop("verified_versions")
+        if isinstance(chain, list):
+            ordered = [str(v) for v in chain if isinstance(v, str) and v]
+            if ordered:
+                out["verified_default_version"] = ordered[0]
+                out["verified_fallback_versions"] = ordered[1:]
+                out["_verified_chain"] = tuple(ordered)
     return out
 
 
@@ -312,10 +324,18 @@ def resolve_with_receipt(
     off_setting = fam_cfg.get("default_when_flag_off") if isinstance(fam_cfg, dict) else False
     # A newly opted-in family may leave an older authorization on its original selection policy.
     # When declared as a string version in the family's ordered verified chain, that release and
-    # every newer verified release in the chain satisfy the opt-in.
+    # every newer verified release in the chain satisfy the opt-in — checked strictly against the
+    # actually selectable (non-disabled, non-banned, non-unavailable, non-quarantined) matches so
+    # a disabled/quarantined higher version never alters routing for remaining versions.
+    raw_quarantined: set[str] = (
+        {str(v) for v in (fam_cfg.get("quarantined_versions") or ()) if isinstance(v, str) and v}
+        if isinstance(fam_cfg, Mapping)
+        else set()
+    )
+    selectable_unquarantined = {m for m in matches if m not in raw_quarantined}
     if isinstance(off_setting, str):
         norm_cfg = _normalize_family(fam_cfg) if isinstance(fam_cfg, Mapping) else {}
-        v_chain = list(norm_cfg.get("verified_versions") or ())
+        v_chain = list(norm_cfg.get("_verified_chain") or ())
         if not v_chain:
             v_head = norm_cfg.get("verified_default_version") or norm_cfg.get("candidate_newer_version")
             v_chain = [
@@ -324,9 +344,9 @@ def resolve_with_receipt(
             ]
         if off_setting in v_chain:
             opt_in_set = set(v_chain[: v_chain.index(off_setting) + 1])
-            default_when_flag_off = bool(opt_in_set & eligible)
+            default_when_flag_off = bool(opt_in_set & selectable_unquarantined)
         else:
-            default_when_flag_off = off_setting in eligible
+            default_when_flag_off = off_setting in selectable_unquarantined
     else:
         default_when_flag_off = bool(off_setting)
     fam = fam_cfg if (formal_on or default_when_flag_off) else None
@@ -391,22 +411,27 @@ def resolve_with_receipt(
                     "resolution_source": "verified_default_route",
                 }
                 return target_ver, [], None, receipt
-            # Scope does not include newest verified default (e.g. only @4/@5/@6 without @7,
-            # or only @4 + quarantined @5): check ordered fallbacks from single declaration!
-            legacy_ver = fam.get("legacy_verified_version")
-            fallback_candidates = [
-                v for v in decl["ordered_fallbacks"]
-                if isinstance(v, str) and v in unquarantined and v != legacy_ver
-            ]
-            if fallback_candidates:
-                chosen_fb = fallback_candidates[0]
-                receipt = {
-                    "requested_capability": requested_cap,
-                    "resolved_capability": chosen_fb,
-                    "resolution_source": "verified_default_route",
-                }
-                return chosen_fb, [], None, receipt
-            if isinstance(legacy_ver, str) and legacy_ver in unquarantined:
+            # Scope does not include newest verified default: select the first actually available
+            # version strictly in declared fallback order (`decl["ordered_fallbacks"]`, which already
+            # puts explicit fallbacks first and appends `legacy_verified_version` only if absent),
+            # then label receipt provenance by whether the chosen release was in the explicit verified
+            # chain or reached only via the legacy fallback tail.
+            norm_fam = _normalize_family(fam)
+            explicit_fallbacks = {
+                str(v) for v in (norm_fam.get("verified_fallback_versions") or ()) if isinstance(v, str) and v
+            }
+            chosen_fb = next(
+                (v for v in decl["ordered_fallbacks"] if isinstance(v, str) and v in unquarantined),
+                None,
+            )
+            if chosen_fb is not None:
+                if chosen_fb in explicit_fallbacks:
+                    receipt = {
+                        "requested_capability": requested_cap,
+                        "resolved_capability": chosen_fb,
+                        "resolution_source": "verified_default_route",
+                    }
+                    return chosen_fb, [], None, receipt
                 blocked = [m for m in matches if m in quarantined]
                 gap_list: list[str] = []
                 for bv in blocked:
@@ -415,7 +440,7 @@ def resolve_with_receipt(
                     gap_list = list(fam.get("gaps") or ())
                 receipt = {
                     "requested_capability": requested_cap,
-                    "resolved_capability": legacy_ver,
+                    "resolved_capability": chosen_fb,
                     "resolution_source": "fallback_verified_binding",
                     "gap_report": {
                         "candidate_newer_version": blocked[0] if blocked else fam.get("candidate_newer_version"),
@@ -424,7 +449,7 @@ def resolve_with_receipt(
                         "gaps": gap_list,
                     },
                 }
-                return legacy_ver, [], None, receipt
+                return chosen_fb, [], None, receipt
         else:
             fallback_ver = decl["verified_default"]
             if isinstance(fallback_ver, str) and fallback_ver in unquarantined:

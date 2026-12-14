@@ -725,8 +725,8 @@ class JobService:
                     if isinstance(k, str) and k.startswith("package_content_sha256:") and isinstance(v, str) and v
                 )
                 if digest_pkgs:
-                    # Record digest_spec in admission manifest ONLY (never in exec_key identity!).
-                    adm_deps.setdefault("package_content_digest_spec", pkg_digest.DIGEST_SPEC)
+                    # Host exclusively owns digest_spec in admission manifest ONLY (never in exec_key identity!).
+                    adm_deps["package_content_digest_spec"] = pkg_digest.DIGEST_SPEC
                 prepared["method_dependencies"] = adm_deps
                 if digest_pkgs and env.get("python_executable"):
                     spec["runtime_dependency_probe"] = {

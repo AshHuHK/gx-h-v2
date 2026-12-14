@@ -863,6 +863,20 @@ def _legacy_publication_matches(conn, run_id, row, ref):
     return not art["job_id"] or art["job_id"] == row["job_id"]
 
 
+def _project_for_backbone(row: Mapping[str, Any]) -> dict[str, Any]:
+    if row.get("downstream_purpose") == PURPOSE_BACKBONE:
+        return dict(row)
+    return {**row, "receipt_purpose": row.get("downstream_purpose"), "downstream_purpose": PURPOSE_BACKBONE}
+
+
+def _earlier_refutation(a: Mapping[str, Any], b: Mapping[str, Any]) -> dict[str, Any]:
+    """Compare two refutation rows: INELIGIBLE_CONTRADICTED > INELIGIBLE_REJECTED, then earliest."""
+    def _rank(r: Mapping[str, Any]) -> tuple[int, int, int, str]:
+        sev = 0 if r.get("eligibility_status") == "INELIGIBLE_CONTRADICTED" else 1
+        return (sev, int(r.get("settlement_event_id") or 0), int(r.get("log_id") or 0), str(r.get("recorded_at") or ""))
+    return dict(a) if _rank(a) <= _rank(b) else dict(b)
+
+
 def _query_eligibility_rows(
     conn: sqlite3.Connection,
     run_id: str,
@@ -890,51 +904,61 @@ def _query_eligibility_rows(
     has_entity = has_log and "member_entity_sha256" in {
         r[1] for r in conn.execute("PRAGMA table_info(p0_consumption_eligibility_log)")}
     strict_filter = (through_event is not None) or bool(criteria_sha256)
+    is_backbone = (purpose == PURPOSE_BACKBONE)
     if has_log:
         ev_clause = " AND settlement_event_id <= ?" if through_event is not None else ""
         ev_args: tuple[Any, ...] = (int(through_event),) if through_event is not None else ()
         cr_clause = " AND criteria_sha256 = ?" if criteria_sha256 else ""
         cr_args: tuple[Any, ...] = (str(criteria_sha256),) if criteria_sha256 else ()
 
+        # For PURPOSE_BACKBONE, discover member identity keys across BOTH backbone_downstream and
+        # general_downstream so (1) a general refutation ALWAYS blocks backbone monotonically in
+        # either event order, and (2) mixed cohorts (some members having explicit backbone rows and
+        # others only general rows) never drop general-only members.
+        if is_backbone:
+            disc_clause = "downstream_purpose IN (?, ?)"
+            disc_args: tuple[Any, ...] = (selection_purpose or PURPOSE_BACKBONE, PURPOSE_GENERAL)
+        else:
+            disc_clause = "downstream_purpose=?"
+            disc_args = (selection_purpose or purpose,)
+
         raw_rows: list[sqlite3.Row] = []
         if artifact_ref:
             raw_rows = conn.execute(
                 f"""
                 SELECT * FROM p0_consumption_eligibility_log
-                WHERE run_id=? AND downstream_purpose=? AND (artifact_ref=? OR cohort_artifact_ref=?)
+                WHERE run_id=? AND {disc_clause} AND (artifact_ref=? OR cohort_artifact_ref=?)
                 {ev_clause}{cr_clause}
                 ORDER BY settlement_event_id ASC, log_id ASC
                 """,
-                (run_id, selection_purpose or purpose, artifact_ref, artifact_ref, *ev_args, *cr_args),
+                (run_id, *disc_args, artifact_ref, artifact_ref, *ev_args, *cr_args),
             ).fetchall()
         if not raw_rows and structure_sha256 and not slice_parent:
+            p_clause = "downstream_purpose IN (?, ?)" if is_backbone else "downstream_purpose=?"
+            p_args: tuple[Any, ...] = (PURPOSE_BACKBONE, PURPOSE_GENERAL) if is_backbone else (purpose,)
             raw_rows = conn.execute(
                 f"""
                 SELECT * FROM p0_consumption_eligibility_log
-                WHERE run_id=? AND downstream_purpose=? AND structure_sha256=?
+                WHERE run_id=? AND {p_clause} AND structure_sha256=?
                 {ev_clause}{cr_clause}
                 ORDER BY settlement_event_id ASC, log_id ASC
                 """,
-                (run_id, purpose, structure_sha256, *ev_args, *cr_args),
+                (run_id, *p_args, structure_sha256, *ev_args, *cr_args),
             ).fetchall()
         if not raw_rows and job_id and not artifact_ref:
+            p_clause = "downstream_purpose IN (?, ?)" if is_backbone else "downstream_purpose=?"
+            p_args = (PURPOSE_BACKBONE, PURPOSE_GENERAL) if is_backbone else (purpose,)
             raw_rows = conn.execute(
                 f"""
                 SELECT * FROM p0_consumption_eligibility_log
-                WHERE run_id=? AND downstream_purpose=? AND job_id=?
+                WHERE run_id=? AND {p_clause} AND job_id=?
                 {ev_clause}{cr_clause}
                 ORDER BY settlement_event_id ASC, log_id ASC
                 """,
-                (run_id, purpose, job_id, *ev_args, *cr_args),
+                (run_id, *p_args, job_id, *ev_args, *cr_args),
             ).fetchall()
 
         if raw_rows:
-            # A member's records are the records of that same member. A sequence design has no structure of
-            # its own, so its rows are keyed by the backbone it was designed on: two designs on one backbone
-            # that name their members alike share both the name and the key, and neither says which member a
-            # row is about. `member_entity_sha256` does, so rows are kept apart only where both state an
-            # entity and the two differ. A row that states none joins every group of its key, so an old row,
-            # a gate slice, and a copy that dropped the sequence all keep the refutation recorded with them.
             entities: dict[tuple[str, str, str], set[str]] = {}
             for r in raw_rows:
                 key = (r["member_id"], r["structure_sha256"], r["criteria_sha256"])
@@ -944,8 +968,8 @@ def _query_eligibility_rows(
             keys = sorted(((*key, entity) for key, found in entities.items() for entity in (sorted(found) or [None])),
                           key=lambda k: (k[0], k[1], k[2], k[3] or ""))
             evidence = _receipt_reader(conn, run_id, through_event)
-            merged_out = []
-            for mid, ssha, csha, entity in keys:
+
+            def _valid_for_key(target_purpose: str, mid: str, ssha: str, csha: str, entity: str | None) -> list[sqlite3.Row]:
                 all_for_key = conn.execute(
                     f"""
                     SELECT l.* FROM p0_consumption_eligibility_log AS l
@@ -955,15 +979,51 @@ def _query_eligibility_rows(
                     {ev_clause}
                     ORDER BY settlement_event_id ASC, log_id ASC
                     """,
-                    (run_id, purpose, mid, ssha, csha, *ev_args),
+                    (run_id, target_purpose, mid, ssha, csha, *ev_args),
                 ).fetchall()
-                valid = [r for r in all_for_key
-                         if (not entity or (r["member_entity_sha256"] or "").strip() in ("", entity))
-                         and (not r["receipt_artifact_ref"] or
-                              evidence.source(r["receipt_artifact_ref"]).reason_code != "SOURCE_RETRACTED")]
-                if valid:
-                    result = _merge_eligibility_group(valid, artifact_ref=slice_parent or artifact_ref, job_id=job_id,
-                                                      requested_purpose=eff_requested_purpose)
+                return [
+                    r for r in all_for_key
+                    if (not entity or (r["member_entity_sha256"] or "").strip() in ("", entity))
+                    and (not r["receipt_artifact_ref"] or
+                         evidence.source(r["receipt_artifact_ref"]).reason_code != "SOURCE_RETRACTED")
+                ]
+
+            merged_out = []
+            for mid, ssha, csha, entity in keys:
+                if not is_backbone:
+                    valid = _valid_for_key(purpose, mid, ssha, csha, entity)
+                    if valid:
+                        result = _merge_eligibility_group(valid, artifact_ref=slice_parent or artifact_ref, job_id=job_id,
+                                                          requested_purpose=eff_requested_purpose)
+                        if result and (not member_id or result["member_id"] == member_id):
+                            merged_out.append(result)
+                else:
+                    g_valid = _valid_for_key(PURPOSE_GENERAL, mid, ssha, csha, entity)
+                    b_valid = _valid_for_key(PURPOSE_BACKBONE, mid, ssha, csha, entity)
+                    g_merged = (
+                        _merge_eligibility_group(g_valid, artifact_ref=slice_parent or artifact_ref, job_id=job_id,
+                                                 requested_purpose=PURPOSE_BACKBONE)
+                        if g_valid else None
+                    )
+                    b_merged = (
+                        _merge_eligibility_group(b_valid, artifact_ref=slice_parent or artifact_ref, job_id=job_id,
+                                                 requested_purpose=PURPOSE_BACKBONE)
+                        if b_valid else None
+                    )
+                    g_ref = g_merged if (g_merged and g_merged["eligibility_status"] in REFUTATION_STATUSES) else None
+                    b_ref = b_merged if (b_merged and b_merged["eligibility_status"] in REFUTATION_STATUSES) else None
+                    if g_ref and b_ref:
+                        result = _earlier_refutation(b_ref, _project_for_backbone(g_ref))
+                    elif g_ref:
+                        result = _project_for_backbone(g_ref)
+                    elif b_merged is not None:
+                        # Explicit backbone history exists and no general refutation contradicts it:
+                        # never let a positive general grant override explicit backbone rows.
+                        result = b_merged
+                    elif g_merged is not None:
+                        result = _project_for_backbone(g_merged)
+                    else:
+                        result = None
                     if result and (not member_id or result["member_id"] == member_id):
                         merged_out.append(result)
             return merged_out
@@ -971,75 +1031,83 @@ def _query_eligibility_rows(
     # NEVER fall back to the legacy projection when caller explicitly constrained `through_event`
     # or `criteria_sha256`: the legacy table lacks event-cursor and criteria_sha256 columns!
     if strict_filter:
-        if purpose == PURPOSE_BACKBONE:
-            return _query_eligibility_rows(
-                conn, run_id, artifact_ref=artifact_ref, structure_sha256=structure_sha256,
-                job_id=job_id, purpose=PURPOSE_GENERAL, member_id=member_id,
-                through_event=through_event, criteria_sha256=criteria_sha256,
-                slice_parent=slice_parent, selection_purpose=purpose if slice_parent else None,
-                requested_purpose=PURPOSE_BACKBONE,
-            )
         return []
 
     if not _has_table(conn, "p0_consumption_eligibility"):
-        if purpose == PURPOSE_BACKBONE:
-            return _query_eligibility_rows(
-                conn, run_id, artifact_ref=artifact_ref, structure_sha256=structure_sha256,
-                job_id=job_id, purpose=PURPOSE_GENERAL, member_id=member_id,
-                through_event=through_event, criteria_sha256=criteria_sha256,
-                slice_parent=slice_parent, selection_purpose=purpose if slice_parent else None,
-                requested_purpose=PURPOSE_BACKBONE,
-            )
         return []
-    rows: list[sqlite3.Row] = []
-    if artifact_ref:
-        rows = conn.execute(
-            """
-            SELECT * FROM p0_consumption_eligibility
-            WHERE run_id=? AND downstream_purpose=? AND (artifact_ref=? OR cohort_artifact_ref=?)
-            ORDER BY recorded_at DESC
-            """,
-            (run_id, purpose, artifact_ref, artifact_ref),
-        ).fetchall()
-    if not rows and structure_sha256:
-        rows = conn.execute(
-            """
-            SELECT * FROM p0_consumption_eligibility
-            WHERE run_id=? AND downstream_purpose=? AND structure_sha256=?
-            ORDER BY recorded_at DESC
-            """,
-            (run_id, purpose, structure_sha256),
-        ).fetchall()
-    if not rows and job_id and not artifact_ref:
-        rows = conn.execute(
-            """
-            SELECT * FROM p0_consumption_eligibility
-            WHERE run_id=? AND downstream_purpose=? AND job_id=?
-            ORDER BY recorded_at DESC
-            """,
-            (run_id, purpose, job_id),
-        ).fetchall()
-    if not rows and purpose == PURPOSE_BACKBONE:
-        return _query_eligibility_rows(
-            conn, run_id, artifact_ref=artifact_ref, structure_sha256=structure_sha256,
-            job_id=job_id, purpose=PURPOSE_GENERAL, member_id=member_id,
-            through_event=through_event, criteria_sha256=criteria_sha256,
-            slice_parent=slice_parent, selection_purpose=purpose if slice_parent else None,
-            requested_purpose=PURPOSE_BACKBONE,
-        )
-    evidence = None
-    out = []
-    for row in rows:
-        if member_id and row["member_id"] != member_id:
-            continue
-        if row["eligibility_status"] not in REFUTATION_STATUSES:
-            if not _belongs_to(row, artifact_ref, job_id) or not _legacy_publication_matches(conn, run_id, row, artifact_ref):
+
+    def _legacy_rows(target_purpose: str) -> list[dict[str, Any]]:
+        lrows: list[sqlite3.Row] = []
+        if artifact_ref:
+            lrows = conn.execute(
+                """
+                SELECT * FROM p0_consumption_eligibility
+                WHERE run_id=? AND downstream_purpose=? AND (artifact_ref=? OR cohort_artifact_ref=?)
+                ORDER BY recorded_at DESC
+                """,
+                (run_id, target_purpose, artifact_ref, artifact_ref),
+            ).fetchall()
+        if not lrows and structure_sha256:
+            lrows = conn.execute(
+                """
+                SELECT * FROM p0_consumption_eligibility
+                WHERE run_id=? AND downstream_purpose=? AND structure_sha256=?
+                ORDER BY recorded_at DESC
+                """,
+                (run_id, target_purpose, structure_sha256),
+            ).fetchall()
+        if not lrows and job_id and not artifact_ref:
+            lrows = conn.execute(
+                """
+                SELECT * FROM p0_consumption_eligibility
+                WHERE run_id=? AND downstream_purpose=? AND job_id=?
+                ORDER BY recorded_at DESC
+                """,
+                (run_id, target_purpose, job_id),
+            ).fetchall()
+        evidence_l = None
+        kept: list[dict[str, Any]] = []
+        for row in lrows:
+            if member_id and row["member_id"] != member_id:
                 continue
-        if row["receipt_artifact_ref"]:
-            evidence = evidence or _receipt_reader(conn, run_id)
-            if evidence.source(row["receipt_artifact_ref"]).reason_code == "SOURCE_RETRACTED":
-                continue
-        out.append(dict(row))
+            if row["eligibility_status"] not in REFUTATION_STATUSES:
+                if not _belongs_to(row, artifact_ref, job_id) or not _legacy_publication_matches(conn, run_id, row, artifact_ref):
+                    continue
+            if row["receipt_artifact_ref"]:
+                evidence_l = evidence_l or _receipt_reader(conn, run_id)
+                if evidence_l.source(row["receipt_artifact_ref"]).reason_code == "SOURCE_RETRACTED":
+                    continue
+            kept.append(dict(row))
+        return kept
+
+    if not is_backbone:
+        return _legacy_rows(purpose)
+
+    b_rows = _legacy_rows(PURPOSE_BACKBONE)
+    g_rows = _legacy_rows(PURPOSE_GENERAL)
+    b_by_key: dict[tuple[str, str], list[dict[str, Any]]] = {}
+    g_by_key: dict[tuple[str, str], list[dict[str, Any]]] = {}
+    for r in b_rows:
+        b_by_key.setdefault((r["member_id"], r["structure_sha256"]), []).append(r)
+    for r in g_rows:
+        g_by_key.setdefault((r["member_id"], r["structure_sha256"]), []).append(r)
+    out: list[dict[str, Any]] = []
+    for k in sorted(set(b_by_key) | set(g_by_key)):
+        b_list = b_by_key.get(k, [])
+        g_list = g_by_key.get(k, [])
+        g_refs = [r for r in g_list if r["eligibility_status"] in REFUTATION_STATUSES]
+        b_refs = [r for r in b_list if r["eligibility_status"] in REFUTATION_STATUSES]
+        if g_refs and b_refs:
+            best_g = min(g_refs, key=lambda r: (0 if r["eligibility_status"] == "INELIGIBLE_CONTRADICTED" else 1, str(r.get("recorded_at") or "")))
+            best_b = min(b_refs, key=lambda r: (0 if r["eligibility_status"] == "INELIGIBLE_CONTRADICTED" else 1, str(r.get("recorded_at") or "")))
+            out.append(_earlier_refutation(best_b, _project_for_backbone(best_g)))
+        elif g_refs:
+            best_g = min(g_refs, key=lambda r: (0 if r["eligibility_status"] == "INELIGIBLE_CONTRADICTED" else 1, str(r.get("recorded_at") or "")))
+            out.append(_project_for_backbone(best_g))
+        elif b_list:
+            out.append(b_list[0])
+        elif g_list:
+            out.append(_project_for_backbone(g_list[0]))
     return out
 
 

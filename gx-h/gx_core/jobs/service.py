@@ -2258,17 +2258,24 @@ class JobService:
                 )
                 if sci_art is not None and sci_receipt_doc is not None and row["run_id"]:
                     from ..p0 import consumption_gate
-                    consumption_gate.record_receipt_and_eligibility(
-                        txn,
-                        run_id=row["run_id"],
-                        job_id=job_id,
-                        capability=sci_receipt_doc["capability"],
-                        receipt_artifact_ref=sci_art.artifact_ref,
-                        receipt_sha256=sci_art.sha256,
-                        receipt_doc=sci_receipt_doc,
-                        published_by_name=published_by_name,
-                        settlement_event_id=terminal_event,
-                    )
+                    try:
+                        consumption_gate.record_receipt_and_eligibility(
+                            txn,
+                            run_id=row["run_id"],
+                            job_id=job_id,
+                            capability=sci_receipt_doc["capability"],
+                            receipt_artifact_ref=sci_art.artifact_ref,
+                            receipt_sha256=sci_art.sha256,
+                            receipt_doc=sci_receipt_doc,
+                            published_by_name=published_by_name,
+                            settlement_event_id=terminal_event,
+                        )
+                    except SchemaInvalid as exc:  # defective receipt must not roll back job or budget settlement
+                        store.append_event(
+                            txn, kind="job.receipt_eligibility_rejected", actor=self.actor, run_id=row["run_id"],
+                            subject_kind="job", subject_id=job_id, evidence_level="EXECUTION_OBSERVED",
+                            payload={"receipt_artifact_ref": sci_art.artifact_ref, "error": exc.to_payload()},
+                        )
                 if row["reservation_ref"]:
                     try:
                         if never_started:

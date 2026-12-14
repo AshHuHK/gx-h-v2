@@ -468,32 +468,103 @@ class Step4ArchConvergenceTests(unittest.TestCase):
         ).fetchall()
         self.assertEqual([(r["m"], r["t"]) for r in g_evs], [("resumed_same_thread", "TG1"), ("fallback_successor_thread", "TG2")])
 
-        # 3. Claude G-253 Must-Fix: consumption_gate rejects receipt member missing eligibility_status
+        # 3. Claude G-253 / G-255 Must-Fix:
+        #    (a) Receipt admission boundary (OutputVerifier.assess, outside _settle txn) catches
+        #        missing eligibility_status and emits a fail-closed UNASSESSED receipt with
+        #        evaluation_error & empty consumption_eligibility so _settle + budget still commit!
+        from gx_core.jobs.verification import OutputVerifier, RECEIPT_SCHEMA
+        cand_sha = "b" * 64
+        ov = OutputVerifier(
+            operator_version="test-verifier/1",
+            verifier_id="test.verifier@1",
+            evaluate=lambda **_kw: {
+                "schema": RECEIPT_SCHEMA,
+                "job_id": "gxj_bad_receipt",
+                "run_id": "r1",
+                "capability": "demo-cap@1",
+                "operator_version": "test-verifier/1",
+                "overall_scientific_verdict": "VERIFIED",
+                "published_outputs": [{"output_name": "cand.cif", "sha256": cand_sha}],
+                "schema_validation": {"valid": True, "checked_count": 1},
+                "consumption_eligibility": [
+                    {
+                        "member_id": "cand_missing_status",
+                        "structure_sha256": cand_sha,
+                        "output_name": "cand.cif",
+                        "downstream_purpose": consumption_gate.PURPOSE_GENERAL,
+                    }
+                ],
+            },
+        )
+        rcpt = ov.assess(
+            conn=conn,
+            run_id="r1",
+            job_id="gxj_bad_receipt",
+            capability="demo-cap@1",
+            admission={},
+            manifest_doc={},
+            raw_outputs={},
+            documents_out={},
+            staged_files={"cand.cif": (Path("cand.cif"), cand_sha)},
+            staged_docs={},
+            bound_outputs={},
+        )
+        self.assertEqual(rcpt.document["overall_scientific_verdict"], "UNASSESSED")
+        self.assertEqual(rcpt.document["consumption_eligibility"], [])
+        self.assertIn("cand_missing_status", rcpt.document["evaluation_error"]["message"])
+        # Fail-closed receipt records cleanly into SQLite with 0 fabricated member rows
+        consumption_gate.record_receipt_and_eligibility(
+            conn,
+            run_id="r1",
+            job_id="gxj_bad_receipt",
+            capability="demo-cap@1",
+            receipt_artifact_ref="gxa_rcpt_admitted",
+            receipt_sha256="a" * 64,
+            receipt_doc=rcpt.document,
+            published_by_name={"cand.cif": {"artifact_ref": "gxa_cand", "sha256": cand_sha}},
+            settlement_event_id=1,
+        )
+        admitted_row = conn.execute(
+            "SELECT overall_scientific_verdict, summary_json FROM p0_sci_verification_receipts WHERE job_id='gxj_bad_receipt'"
+        ).fetchone()
+        self.assertEqual(admitted_row["overall_scientific_verdict"], "UNASSESSED")
+        self.assertTrue(json.loads(admitted_row["summary_json"])["evaluation_error"])
+        self.assertEqual(
+            conn.execute("SELECT COUNT(*) FROM p0_consumption_eligibility_log WHERE job_id='gxj_bad_receipt'").fetchone()[0],
+            0,
+        )
+
+        #    (b) Direct call to record_receipt_and_eligibility with missing eligibility_status
+        #        raises SchemaInvalid BEFORE writing any receipt/log rows (100% atomic)!
         with self.assertRaises(SchemaInvalid) as gctx:
             consumption_gate.record_receipt_and_eligibility(
                 conn,
                 run_id="r1",
-                job_id="gxj_bad_receipt",
+                job_id="gxj_bad_direct",
                 capability="demo-cap@1",
-                receipt_artifact_ref="gxa_rcpt",
-                receipt_sha256="a" * 64,
+                receipt_artifact_ref="gxa_rcpt_direct",
+                receipt_sha256="c" * 64,
                 receipt_doc={
                     "overall_scientific_verdict": "VERIFIED",
                     "schema_valid": True,
                     "consumption_eligibility": [
                         {
                             "member_id": "cand_missing_status",
-                            "structure_sha256": "b" * 64,
+                            "structure_sha256": cand_sha,
                             "output_name": "cand.cif",
                             "downstream_purpose": consumption_gate.PURPOSE_GENERAL,
-                            # eligibility_status deliberately omitted!
                         }
                     ],
                 },
-                published_by_name={"cand.cif": {"artifact_ref": "gxa_cand", "sha256": "b" * 64}},
-                settlement_event_id=1,
+                published_by_name={"cand.cif": {"artifact_ref": "gxa_cand", "sha256": cand_sha}},
+                settlement_event_id=2,
             )
         self.assertIn("cand_missing_status", str(gctx.exception))
+        self.assertEqual(
+            conn.execute("SELECT COUNT(*) FROM p0_sci_verification_receipts WHERE job_id='gxj_bad_direct'").fetchone()[0],
+            0,
+            "Atomic pre-validation MUST write 0 partial rows on SchemaInvalid!",
+        )
         conn.close()
 
 

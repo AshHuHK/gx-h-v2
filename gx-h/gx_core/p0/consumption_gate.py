@@ -491,6 +491,16 @@ def record_receipt_and_eligibility(
     cohort_ref = cohort_pub.get("artifact_ref") if isinstance(cohort_pub, Mapping) else None
 
     members, sources = _resolve_receipt_members(tx, run_id, receipt_doc, published_by_name, cohort_ref)
+    for entry in members:
+        member_id = str(entry.get("member_id") or "")
+        if not member_id:
+            continue
+        raw_status = entry.get("eligibility_status")
+        if not isinstance(raw_status, str) or not raw_status.strip():
+            raise SchemaInvalid(
+                f"Verification receipt member {member_id!r} is missing required eligibility_status",
+                details={"member_id": member_id, "field": "eligibility_status"},
+            )
     conflicts = [i for i, entry in enumerate(members) if "source_conflict" in entry]
     verdict = receipt_doc.get("overall_scientific_verdict")
     if failed:
@@ -578,17 +588,13 @@ def record_receipt_and_eligibility(
 
     for entry in members:
         member_id = str(entry.get("member_id") or "")
+        if not member_id:
+            continue
         struct_sha = str(entry.get("structure_sha256") or "")
         purpose = str(entry.get("downstream_purpose") or PURPOSE_GENERAL)
         criteria_sha = str(entry.get("criteria_sha256") or default_criteria_sha or "")
-        raw_status = entry.get("eligibility_status")
-        if not isinstance(raw_status, str) or not raw_status.strip():
-            raise SchemaInvalid(
-                f"Verification receipt member {member_id or '<unnamed>'!r} is missing required eligibility_status",
-                details={"member_id": member_id, "field": "eligibility_status"},
-            )
-        status_str = raw_status.strip()
-        if not member_id or (not struct_sha and status_str not in BLOCKED_STATUSES):
+        status_str = str(entry["eligibility_status"]).strip()
+        if not struct_sha and status_str not in BLOCKED_STATUSES:
             continue
         out_name = entry.get("output_name")
         art_ref = entry["artifact_ref"]

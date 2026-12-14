@@ -233,6 +233,12 @@ class OutputVerifier:
                 by_digest.setdefault(sha, set()).add(name)
             checked = []
             for row in rows:
+                if row.get("member_id"):
+                    raw_status = row.get("eligibility_status")
+                    if not isinstance(raw_status, str) or not raw_status.strip():
+                        raise ValueError(
+                            f"consumption_eligibility member {row.get('member_id')!r} is missing required eligibility_status"
+                        )
                 name, ref = row.get("output_name"), row.get("artifact_ref")
                 # Fresh files get an artifact_ref only on installation. A verifier cannot
                 # assert a future ID or substitute an existing file that has equal bytes.

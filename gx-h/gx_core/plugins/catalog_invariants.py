@@ -365,8 +365,8 @@ def release_catalog_report(
                     problems.append(f"version_routing.json[{fam!r}]: candidate_newer_version {cand!r} is not an active method")
                 elif head_kind == "skill" and cand not in active_skills:
                     problems.append(f"version_routing.json[{fam!r}]: candidate_newer_version {cand!r} is not an active knowledge skill")
-                elif head_kind is None and cand not in active_caps and cand not in active_skills and cand not in all_caps and cand not in all_skills:
-                    problems.append(f"version_routing.json[{fam!r}]: candidate_newer_version {cand!r} is not a declared capability or skill")
+                elif head_kind is None and cand not in active_caps and cand not in active_skills:
+                    problems.append(f"version_routing.json[{fam!r}]: candidate_newer_version {cand!r} is not an active capability or skill")
         quarantined = spec.get("quarantined_versions") or []
         if not isinstance(quarantined, list):
             problems.append(f"version_routing.json[{fam!r}]: quarantined_versions must be a list")

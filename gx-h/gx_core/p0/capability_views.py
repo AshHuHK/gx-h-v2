@@ -339,8 +339,6 @@ def _expand_scope_with_groups(spec, *, resolved_site: tuple[list[str], dict, dic
             raise SchemaInvalid("Choose distinct capability_collections from " + ", ".join(sorted(known)))
         for row in installed:
             ref, provider = row["capability_version"], row.get("provider")
-            if ref in explicit:
-                continue
             labels = () if default_site else row.get("collections", ())
             matched_cols: list[str] = []
             for name in names:
@@ -354,9 +352,16 @@ def _expand_scope_with_groups(spec, *, resolved_site: tuple[list[str], dict, dic
             if not matched_cols:
                 continue
             pin = catalog_pin(row)
-            if ref in choices and choices[ref] != pin:
-                raise SchemaInvalid(f"Multiple providers offer {ref} in this scope; pin one in capability_options")
-            choices[ref] = pin
+            if ref in explicit:
+                chosen = choices.get(ref)
+                if chosen is None or chosen.get("provider") != provider:
+                    continue
+                if "digest" in chosen and chosen["digest"] != pin["digest"]:
+                    continue
+            else:
+                if ref in choices and choices[ref] != pin:
+                    raise SchemaInvalid(f"Multiple providers offer {ref} in this scope; pin one in capability_options")
+                choices[ref] = pin
             for col_name in matched_cols:
                 prov_bucket = expanded_groups.setdefault(col_name, {}).setdefault(provider, [])
                 if ref not in prov_bucket:

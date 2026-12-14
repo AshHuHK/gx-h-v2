@@ -191,7 +191,7 @@ def _validate_contract_inputs(mc, method, spec, *, has_custom_bind: bool) -> Non
                             details={"reason": "missing_input_role", "role": missing[0], "missing_roles": missing, "declared_input_roles": fixed_order, "input_count": len(inputs)})
 
 
-def _sync_authorized_lookup_spec(spec, method, actual_bindings, edge_origins) -> None:
+def _sync_authorized_lookup_spec(spec, method, actual_bindings, edge_origins, bound_edges=None) -> None:
     """Atomically synchronize (inputs, input_role_order, input_edges, input_ports) after authorized_lookup binding."""
     lookup_roles = [
         r for r in _ordered_roles(method, actual_bindings)
@@ -203,13 +203,54 @@ def _sync_authorized_lookup_spec(spec, method, actual_bindings, edge_origins) ->
     old_ports = {int(p["index"]): str(p["output"]) for p in (spec.get("input_ports") or ())
                  if isinstance(p, dict) and type(p.get("index")) is int and isinstance(p.get("output"), str)}
     raw_edges, role_order = spec.get("input_edges"), spec.get("input_role_order")
-    if (isinstance(raw_edges, list) and len(raw_edges) == len(old_inputs)) or (isinstance(role_order, list) and len(role_order) == len(old_inputs)):
-        existing = (
-            {e["role"]: (i, dict(e)) for i, e in enumerate(raw_edges) if isinstance(e, dict) and isinstance(e.get("role"), str)}
-            if isinstance(raw_edges, list) and len(raw_edges) == len(old_inputs)
-            else {str(r): (i, {"role": str(r), "ref": str(old_inputs[i]), "seq": i, "origin": "explicit", **({"output": old_ports[i]} if i in old_ports else {})})
-                  for i, r in enumerate(role_order)}
-        )
+    if isinstance(raw_edges, list) and len(raw_edges) == len(old_inputs):
+        existing = {
+            e["role"]: (i, dict(e))
+            for i, e in enumerate(raw_edges)
+            if isinstance(e, dict) and isinstance(e.get("role"), str)
+        }
+    elif isinstance(role_order, list) and len(role_order) == len(old_inputs):
+        existing = {
+            str(r): (i, {
+                "role": str(r), "ref": str(old_inputs[i]), "seq": i, "origin": "explicit",
+                **({"output": old_ports[i]} if i in old_ports else {}),
+            })
+            for i, r in enumerate(role_order)
+        }
+    else:
+        explicit_roles = [
+            r for r in _ordered_roles(method, actual_bindings)
+            if edge_origins.get(r, "explicit") == "explicit"
+        ]
+        if len(explicit_roles) == len(old_inputs) and all(
+            str(actual_bindings.get(r)) == str(old_inputs[i])
+            or ((bound_edges or {}).get(r) is not None and bound_edges[r].source_artifact_ref == str(old_inputs[i]))
+            for i, r in enumerate(explicit_roles)
+        ):
+            existing = {
+                r: (i, {
+                    "role": r, "ref": str(old_inputs[i]), "seq": i, "origin": "explicit",
+                    **({"output": old_ports[i]} if i in old_ports else {}),
+                })
+                for i, r in enumerate(explicit_roles)
+            }
+        else:
+            existing = None
+
+    def _lookup_edge_record(role: str) -> dict:
+        origin = edge_origins.get(role, "authorized_lookup")
+        rec = {"role": role, "ref": str(actual_bindings[role]), "seq": -1, "origin": origin}
+        be = (bound_edges or {}).get(role)
+        if origin == "sibling_job_output" and be is not None:
+            if be.sibling_anchor_ref:
+                rec["sibling_anchor_ref"] = be.sibling_anchor_ref
+            if be.sibling_job_id:
+                rec["sibling_job_id"] = be.sibling_job_id
+            if be.upstream_output_name:
+                rec["sibling_output_name"] = be.upstream_output_name
+        return rec
+
+    if existing is not None:
         synced, new_ports = [], []
         for new_idx, role in enumerate(_ordered_roles(method, {**existing, **{r: actual_bindings[r] for r in lookup_roles}})):
             if role in existing:
@@ -218,22 +259,33 @@ def _sync_authorized_lookup_spec(spec, method, actual_bindings, edge_origins) ->
                 if (out_name := edge.get("output") or old_ports.get(old_idx)) is not None:
                     new_ports.append({"index": new_idx, "output": out_name})
             elif role in actual_bindings:
-                synced.append({"role": role, "ref": str(actual_bindings[role]), "seq": -1, "origin": edge_origins.get(role, "authorized_lookup")})
-        spec["inputs"], spec["input_role_order"], spec["input_edges"] = [e["ref"] for e in synced], [e["role"] for e in synced], synced
+                synced.append(_lookup_edge_record(role))
+        spec["inputs"] = [e["ref"] for e in synced]
+        spec["input_role_order"] = [e["role"] for e in synced]
+        spec["input_edges"] = synced
         if "input_ports" in spec or new_ports:
             spec["input_ports"] = new_ports
         return
     ordered = [r for r in _ordered_roles(method, actual_bindings) if r in actual_bindings]
     new_inputs = [str(actual_bindings[r]) for r in ordered]
+    synced_fallback, exp_idx, remapped = [], 0, []
+    for i, role in enumerate(ordered):
+        origin = (edge_origins or {}).get(role, "explicit")
+        if origin in ("authorized_lookup", "sibling_job_output"):
+            synced_fallback.append(_lookup_edge_record(role))
+        else:
+            rec = {"role": role, "ref": str(actual_bindings[role]), "seq": exp_idx, "origin": origin}
+            if origin == "explicit" and exp_idx in old_ports:
+                rec["output"] = old_ports[exp_idx]
+                remapped.append({"index": i, "output": old_ports[exp_idx]})
+            synced_fallback.append(rec)
+            if origin == "explicit":
+                exp_idx += 1
     if new_inputs != old_inputs:
         spec["inputs"] = new_inputs
+        spec["input_role_order"] = list(ordered)
+        spec["input_edges"] = synced_fallback
         if "input_ports" in spec:
-            exp_idx, remapped = 0, []
-            for i, role in enumerate(ordered):
-                if (edge_origins or {}).get(role, "explicit") == "explicit":
-                    if exp_idx in old_ports:
-                        remapped.append({"index": i, "output": old_ports[exp_idx]})
-                    exp_idx += 1
             spec["input_ports"] = remapped
 
 
@@ -394,7 +446,7 @@ def validate_node(conn, run_id, spec, *, node_ids=(), limits=None, pending_bindi
                 input_role_order=spec.get("input_role_order"), input_edges=spec.get("input_edges"),
             )
             edge_origins = {r: (e.origin or "explicit") for r, e in preflight_edges.items()}
-            _sync_authorized_lookup_spec(spec, method, actual_bindings, edge_origins)
+            _sync_authorized_lookup_spec(spec, method, actual_bindings, edge_origins, bound_edges=preflight_edges)
             bound_roles, bound_refs = _explicit_bound_ports(method, actual_bindings, edge_origins)
         except SchemaInvalid as error:
             # Only an omitted material with no current matches may still be
@@ -878,6 +930,7 @@ def _selection_edges(
     *,
     sibling_lookups_by_role=None,
     edge_origins=None,
+    explicit_index_by_role=None,
 ):
     """Where each bound input came from among the inputs of its node.
 
@@ -891,6 +944,11 @@ def _selection_edges(
     sib_by_role = sibling_lookups_by_role if isinstance(sibling_lookups_by_role, dict) else {}
     sib_by_ref = sibling_lookups if isinstance(sibling_lookups, dict) else {}
     origins_map = edge_origins if isinstance(edge_origins, dict) else {}
+    exp_idx_map = explicit_index_by_role if isinstance(explicit_index_by_role, dict) else {}
+    explicit_occ = (
+        [by_index[i] for i in exp_idx_map.values() if i in by_index]
+        if exp_idx_map else list(by_index.values())
+    )
     edges = {}
     for role, artifact in bound.items():
         source = projections.get(role, {}).get("source_ref", artifact)
@@ -899,7 +957,7 @@ def _selection_edges(
             if not (isinstance(sib, dict) and sib.get("target_ref") == str(source)):
                 sib = sib_by_ref.get(str(source)) if not sib_by_role else None
             if isinstance(sib, dict):
-                anchor_edge = upcasters.edge_by_value(sib["anchor_ref"], by_index.values())
+                anchor_edge = upcasters.edge_by_value(sib["anchor_ref"], explicit_occ or by_index.values())
                 edge = {
                     "source_artifact_ref": str(source),
                     "consumption_path": "sibling_job_output",
@@ -913,6 +971,10 @@ def _selection_edges(
                 continue
         selection = selected.get(role, source)
         index = getattr(selection, "input_index", None)
+        if index is None and role in exp_idx_map:
+            cand_idx = exp_idx_map[role]
+            if cand_idx in by_index and by_index[cand_idx]["source_artifact_ref"] == str(source):
+                index = cand_idx
         if index in by_index and by_index[index]["source_artifact_ref"] == source and selection == source:
             edge = by_index[index]
         else:
@@ -981,6 +1043,8 @@ def bind_inputs(conn, run_id, cap, method, refs, parameters, *, writable, module
     selected = {}
     edge_origins: dict[str, str] = {}
     caller_edges: tuple[capability_contract.NamedInputEdge, ...] | None = None
+    frozen_sibling_by_role: dict[str, dict[str, str | None]] = {}
+    explicit_index_by_role: dict[str, int] = {}
     if isinstance(input_edges, list) and len(input_edges) == len(refs):
         caller_edges = tuple(
             capability_contract.NamedInputEdge(
@@ -996,11 +1060,29 @@ def bind_inputs(conn, run_id, cap, method, refs, parameters, *, writable, module
         )
         if len(caller_edges) != len(refs):
             caller_edges = None
+        else:
+            for idx, e in enumerate(input_edges):
+                r_name = str(e["role"])
+                orig = str(e.get("origin") or "explicit")
+                if orig == "sibling_job_output":
+                    anchor_ref = e.get("sibling_anchor_ref") or e.get("source_ref")
+                    job_id = e.get("sibling_job_id")
+                    out_name = e.get("sibling_output_name") or e.get("upstream_output_name") or e.get("output")
+                    if isinstance(anchor_ref, str) and isinstance(job_id, str):
+                        frozen_sibling_by_role[r_name] = {
+                            "anchor_ref": anchor_ref,
+                            "job_id": job_id,
+                            "output_name": out_name if isinstance(out_name, str) else None,
+                            "target_ref": str(refs[idx]),
+                        }
+                elif orig == "explicit":
+                    explicit_index_by_role[r_name] = idx
     elif input_role_order is not None and len(input_role_order) == len(refs):
         caller_edges = tuple(
             capability_contract.NamedInputEdge(role=str(role), ref=str(refs[idx]), seq=idx, origin="explicit")
             for idx, role in enumerate(input_role_order)
         )
+        explicit_index_by_role = {str(role): idx for idx, role in enumerate(input_role_order)}
 
     if provider and provider.bind:
         ctx = v6_method_context.MethodContext(conn, run_id, refs, writable=writable, visible_refs=visible_refs,
@@ -1085,12 +1167,14 @@ def bind_inputs(conn, run_id, cap, method, refs, parameters, *, writable, module
         prerequisites.validate_port_contracts(conn, run_id, cap, declared, eff_roles, eff_refs, {})
     from . import consumption_gate
     sibling_lookups = ctx.sibling_lookups if (provider and provider.bind) else {}
-    sibling_lookups_by_role = ctx.sibling_lookups_by_role if (provider and provider.bind) else {}
+    live_sibling_by_role = ctx.sibling_lookups_by_role if (provider and provider.bind) else {}
+    sibling_lookups_by_role = {**frozen_sibling_by_role, **live_sibling_by_role}
     origins = _selection_edges(
         bound, graph_inputs, condition_inputs or {}, selected,
         sibling_lookups=sibling_lookups,
         sibling_lookups_by_role=sibling_lookups_by_role,
         edge_origins=edge_origins,
+        explicit_index_by_role=explicit_index_by_role,
     )
     bound = {role: str(ref) for role, ref in bound.items()}
     edges = {

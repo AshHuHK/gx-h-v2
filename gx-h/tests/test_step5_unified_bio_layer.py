@@ -27,6 +27,7 @@ Covers ALL converged architectural contracts from Codex (G-257/G-259/G-260) and 
 """
 from __future__ import annotations
 
+import copy
 import hashlib
 import json
 import os
@@ -3479,6 +3480,57 @@ class Step5UnifiedBioLayerTests(unittest.TestCase):
             pi_method_scope.require(conn, rid, "signal@2")
         pi_method_scope.require(conn, rid, "other@1")
 
+        # 20a-ext (Codex G-280 P0 #2): Explicitly pinning a release-listed OR package-label-matched
+        # member of a selected collection keeps group disablement symmetric across [@3], [@1,@3], [@2,@3],
+        # while a different provider without the label never gets tainted by label bleed!
+        pin_sig1 = {"method": "signal@1", "provider": "org.sig@1.0.0", "digest": "1" * 64, "provider_digest": "a" * 64}
+        pin_sig2 = {"method": "signal@2", "provider": "org.sig@2.0.0", "digest": "2" * 64, "provider_digest": "b" * 64}
+        pin_other = {"method": "other@1", "provider": "org.other@1.0.0", "digest": "3" * 64, "provider_digest": "c" * 64}
+        for pin_case_name, explicit_opts in (
+            ("other_only", [pin_other]),
+            ("release_plus_other", [pin_sig1, pin_other]),
+            ("label_plus_other", [pin_sig2, pin_other]),
+        ):
+            spec_sym = {
+                "discovery_policy": capability_views.DISCOVERY_POLICY,
+                "capability_collections": ["alpha"],
+                "capability_options": explicit_opts,
+            }
+            with mock.patch.object(catalog_index, "installed_methods", return_value=fake_installed):
+                sc_sym, eg_sym = capability_views._expand_scope_with_groups(spec_sym, resolved_site=resolved_site)
+            g_sym = pi_method_scope.freeze_groups(sc_sym["capability_options"], [], collections=eg_sym)
+            self.assertEqual(g_sym["alpha"], ["signal@1", "signal@2"], pin_case_name)
+            dis_sym = pi_method_scope.freeze_disabled(["alpha"], None, g_sym)
+            self.assertEqual(dis_sym, ["signal@1", "signal@2"], pin_case_name)
+            remaining_sym = {r["method"] for r in sc_sym["capability_options"]} - set(dis_sym)
+            self.assertEqual(remaining_sym, {"other@1"}, pin_case_name)
+
+        # Provider-mismatch anti-label-bleed check: org.sig.alt@2.0.0 offers signal@2 WITHOUT label 'alpha'
+        fake_installed_alt = fake_installed + (
+            {
+                "capability_version": "signal@2",
+                "provider": "org.sig.alt@2.0.0",
+                "portable_sha256": "9" * 64,
+                "provider_sha256": "f" * 64,
+                "collections": [],
+                "cost_class": "local_cpu",
+            },
+        )
+        pin_sig2_alt = {"method": "signal@2", "provider": "org.sig.alt@2.0.0", "digest": "9" * 64, "provider_digest": "f" * 64}
+        spec_bleed = {
+            "discovery_policy": capability_views.DISCOVERY_POLICY,
+            "capability_collections": ["alpha"],
+            "capability_options": [pin_sig2_alt, pin_other],
+        }
+        with mock.patch.object(catalog_index, "installed_methods", return_value=fake_installed_alt):
+            sc_bleed, eg_bleed = capability_views._expand_scope_with_groups(spec_bleed, resolved_site=resolved_site)
+        g_bleed = pi_method_scope.freeze_groups(sc_bleed["capability_options"], [], collections=eg_bleed)
+        self.assertEqual(g_bleed["alpha"], ["signal@1"])
+        dis_bleed = pi_method_scope.freeze_disabled(["alpha"], None, g_bleed)
+        self.assertEqual(dis_bleed, ["signal@1"])
+        remaining_bleed = {r["method"] for r in sc_bleed["capability_options"]} - set(dis_bleed)
+        self.assertEqual(remaining_bleed, {"signal@2", "other@1"})
+
         # 20b. P0 #1b: Legacy v1 site fallback stays faithful (does NOT union with release_collections),
         #      preserving `@2 / site_unique_default` instead of regressing to `selection_required`,
         #      and `{}` never triggers fallback.
@@ -3667,6 +3719,150 @@ class Step5UnifiedBioLayerTests(unittest.TestCase):
         self.assertEqual(ctx_dual.sibling_lookups_by_role["inf2"]["anchor_ref"], art_a_alt.artifact_ref)
         self.assertEqual(ctx_dual.sibling_lookups_by_role["inf2"]["job_id"], "gxj_g278_src")
 
+        # 20c-ext (Codex G-280 P0 #1): Real two-stage preflight -> _sync_authorized_lookup_spec -> compile re-bind
+        # preserves full sibling_job_output provenance triplet (and input_index=None) on BOTH named and positional
+        # specs, keeps explicit supplied at input_index=1 (direct_artifact_ref) with 0 requested_deliveries conflicts,
+        # and keeps dual sibling anchors resolving the same artifact B independent across compile re-bind!
+        for mode_name, base_spec in (
+            ("named", {
+                "inputs": [art_a.artifact_ref, art_b.artifact_ref],
+                "input_role_order": ["anchor", "supplied"],
+                "input_edges": [
+                    {"role": "anchor", "ref": art_a.artifact_ref, "seq": 0, "origin": "explicit"},
+                    {"role": "supplied", "ref": art_b.artifact_ref, "seq": 1, "origin": "explicit"},
+                ],
+            }),
+            ("positional", {
+                "inputs": [art_a.artifact_ref, art_b.artifact_ref],
+            }),
+        ):
+            spec_rt = copy.deepcopy(base_spec)
+            pf_edges: dict = {}
+            with mock.patch("gx_core.p0.v6_jobs.goal_plugins.method", return_value=SimpleNamespace(bind=_bind_neutral, validate=None, science_contract=None)), \
+                 mock.patch("gx_core.p0.v6_jobs.goal_plugins.catalog", return_value=[]):
+                b_pf, _ = v6_jobs.bind_inputs(
+                    conn, rid, "neutral@1", neutral_method,
+                    spec_rt["inputs"], {}, writable=False,
+                    visible_refs={art_a.artifact_ref, art_b.artifact_ref},
+                    bound_edges=pf_edges,
+                    input_role_order=spec_rt.get("input_role_order"),
+                    input_edges=spec_rt.get("input_edges"),
+                )
+            pf_origins = {r: (e.origin or "explicit") for r, e in pf_edges.items()}
+            v6_jobs._sync_authorized_lookup_spec(spec_rt, neutral_manifest, b_pf, pf_origins, bound_edges=pf_edges)
+            self.assertEqual(spec_rt["inputs"], [art_a.artifact_ref, art_b.artifact_ref, art_b.artifact_ref], mode_name)
+            self.assertEqual(spec_rt["input_role_order"], ["anchor", "supplied", "inferred"], mode_name)
+            self.assertEqual(v6_jobs._ports(spec_rt), {}, mode_name)  # No Repeated graph input error!
+            # Now run compile-time re-bind with the 3-input synced spec (plugin takes len(refs)==3 branch, NO re-query!)
+            g_in_synced = [
+                {"input_index": i, "source_artifact_ref": r, "upstream_node_id": None, "consumption_path": "direct_artifact_ref", "upstream_output_name": None}
+                for i, r in enumerate(spec_rt["inputs"])
+            ]
+            comp_edges: dict = {}
+            with mock.patch("gx_core.p0.v6_jobs.goal_plugins.method", return_value=SimpleNamespace(bind=_bind_neutral, validate=None, science_contract=None)), \
+                 mock.patch("gx_core.p0.v6_jobs.goal_plugins.catalog", return_value=[]):
+                b_comp, _ = v6_jobs.bind_inputs(
+                    conn, rid, "neutral@1", neutral_method,
+                    spec_rt["inputs"], {}, writable=True,
+                    visible_refs={art_a.artifact_ref, art_b.artifact_ref},
+                    graph_inputs=g_in_synced, bound_edges=comp_edges,
+                    input_role_order=spec_rt.get("input_role_order"),
+                    input_edges=spec_rt.get("input_edges"),
+                )
+            self.assertEqual(b_comp, {"anchor": art_a.artifact_ref, "supplied": art_b.artifact_ref, "inferred": art_b.artifact_ref}, mode_name)
+            self.assertEqual(comp_edges["anchor"].input_index, 0, mode_name)
+            self.assertEqual(comp_edges["supplied"].input_index, 1, mode_name)
+            self.assertIsNone(comp_edges["supplied"].origin, mode_name)
+            self.assertEqual(comp_edges["supplied"].consumption_path, "direct_artifact_ref", mode_name)
+            self.assertIsNone(comp_edges["inferred"].input_index, mode_name)
+            self.assertEqual(comp_edges["inferred"].origin, "sibling_job_output", mode_name)
+            self.assertEqual(comp_edges["inferred"].consumption_path, "sibling_job_output", mode_name)
+            self.assertEqual(comp_edges["inferred"].sibling_anchor_ref, art_a.artifact_ref, mode_name)
+            self.assertEqual(comp_edges["inferred"].sibling_job_id, "gxj_g278_src", mode_name)
+            self.assertEqual(comp_edges["inferred"].upstream_output_name, "out_b.json", mode_name)
+            req_r2, req_c2 = fault_triage.requested_deliveries(
+                spec_rt,
+                {"anchor": art_a.artifact_ref, "supplied": art_b.artifact_ref},
+                spec_rt["inputs"],
+                v6_jobs._ports(spec_rt),
+                g_in_synced,
+                comp_edges,
+            )
+            self.assertEqual(req_c2, [], f"{mode_name}: unexpected requested_deliveries conflicts {req_c2}")
+            self.assertEqual(req_r2, {"anchor": art_a.artifact_ref, "supplied": art_b.artifact_ref}, mode_name)
+
+        # Dual-anchor preflight -> sync -> compile re-bind (same B from A and A_alt stays independent!)
+        dual_manifest = {
+            "capability_id": "neutral-dual",
+            "version": "1",
+            "entry": {"argv_template": [
+                "{env.python}", "run.py",
+                "--a1", "{in.anchor1}", "--a2", "{in.anchor2}", "--i1", "{in.inf1}", "--i2", "{in.inf2}",
+            ]},
+            "input_roles": {
+                "anchor1": {"media_type": "application/json", "accepts": "a1"},
+                "anchor2": {"media_type": "application/json", "accepts": "a2"},
+                "inf1": {"media_type": "application/json", "accepts": "i1"},
+                "inf2": {"media_type": "application/json", "accepts": "i2"},
+            },
+            "outputs": [{"name": "out.json", "kind": "json_artifact"}],
+            "method_card": {"method": {"summary": "dual"}, "limitations": []},
+            "applicable_domain": {
+                "gx.method_contract/1": {
+                    "input_slots": {
+                        "inf1": {"authorized_lookup": True},
+                        "inf2": {"authorized_lookup": True},
+                    }
+                }
+            },
+        }
+        dual_method = {"manifest": dual_manifest, "bundle": {"manifest": dual_manifest}}
+        def _bind_dual(c, cap, refs, params):
+            if len(refs) == 4:
+                return {"anchor1": refs[0], "anchor2": refs[1], "inf1": refs[2], "inf2": refs[3]}, params
+            i1 = c.sibling_job_output(refs[0], "out_b.json", role="inf1")
+            i2 = c.sibling_job_output(refs[1], "out_b.json", role="inf2")
+            return {"anchor1": refs[0], "anchor2": refs[1], "inf1": i1, "inf2": i2}, params
+
+        dual_spec = {"inputs": [art_a.artifact_ref, art_a_alt.artifact_ref]}
+        dual_pf_edges: dict = {}
+        with mock.patch("gx_core.p0.v6_jobs.goal_plugins.method", return_value=SimpleNamespace(bind=_bind_dual, validate=None, science_contract=None)), \
+             mock.patch("gx_core.p0.v6_jobs.goal_plugins.catalog", return_value=[]):
+            b_dpf, _ = v6_jobs.bind_inputs(
+                conn, rid, "neutral-dual@1", dual_method,
+                dual_spec["inputs"], {}, writable=False,
+                visible_refs={art_a.artifact_ref, art_a_alt.artifact_ref, art_b.artifact_ref},
+                bound_edges=dual_pf_edges,
+            )
+        v6_jobs._sync_authorized_lookup_spec(
+            dual_spec, dual_manifest, b_dpf,
+            {r: (e.origin or "explicit") for r, e in dual_pf_edges.items()},
+            bound_edges=dual_pf_edges,
+        )
+        g_dual = [
+            {"input_index": i, "source_artifact_ref": r, "upstream_node_id": None, "consumption_path": "direct_artifact_ref", "upstream_output_name": None}
+            for i, r in enumerate(dual_spec["inputs"])
+        ]
+        dual_comp_edges: dict = {}
+        with mock.patch("gx_core.p0.v6_jobs.goal_plugins.method", return_value=SimpleNamespace(bind=_bind_dual, validate=None, science_contract=None)), \
+             mock.patch("gx_core.p0.v6_jobs.goal_plugins.catalog", return_value=[]):
+            v6_jobs.bind_inputs(
+                conn, rid, "neutral-dual@1", dual_method,
+                dual_spec["inputs"], {}, writable=True,
+                visible_refs={art_a.artifact_ref, art_a_alt.artifact_ref, art_b.artifact_ref},
+                graph_inputs=g_dual, bound_edges=dual_comp_edges,
+                input_role_order=dual_spec["input_role_order"],
+                input_edges=dual_spec["input_edges"],
+            )
+        self.assertEqual(dual_comp_edges["inf1"].sibling_anchor_ref, art_a.artifact_ref)
+        self.assertEqual(dual_comp_edges["inf2"].sibling_anchor_ref, art_a_alt.artifact_ref)
+        self.assertEqual(dual_comp_edges["inf1"].sibling_job_id, "gxj_g278_src")
+        self.assertEqual(dual_comp_edges["inf2"].sibling_job_id, "gxj_g278_src")
+        self.assertIsNone(dual_comp_edges["inf1"].input_index)
+        self.assertIsNone(dual_comp_edges["inf2"].input_index)
+        self.assertEqual(dual_comp_edges["inf1"].consumption_path, "sibling_job_output")
+        self.assertEqual(dual_comp_edges["inf2"].consumption_path, "sibling_job_output")
+
         # 20d. P1 #3a & #3b: Default card real version_facts (`version_status="verified_default"`, NO
         #      `verified_default_version` field) computes consistent `differs_from_catalog_default`,
         #      and exact `(reference, provider)` lookup loads archived providers cleanly.
@@ -3750,6 +3946,30 @@ class Step5UnifiedBioLayerTests(unittest.TestCase):
             self.assertTrue(
                 any("signal@9" in p and "candidate_newer_version" in p for p in dangling_probs),
                 f"Expected dangling candidate_newer_version error, got {dangling_probs}",
+            )
+            # Codex G-280 P1 #3: archived candidate_newer_version WITHOUT verified_versions chain MUST fail loud,
+            # while active candidate_newer_version without chain succeeds!
+            vr_arch = json.loads((config.CONFIG_DIR / "version_routing.json").read_text(encoding="utf-8"))
+            vr_arch["families"]["yeast-enzyme-mcp"] = {
+                "candidate_newer_version": "yeast-enzyme-mcp@2",  # archived only!
+                "compatibility_confirmed": True,
+            }
+            (cfg_p / "version_routing.json").write_text(json.dumps(vr_arch, indent=2), encoding="utf-8")
+            arch_probs = catalog_invariants.release_catalog_problems(config_dir=cfg_p, install_root=install_root)
+            self.assertTrue(
+                any("yeast-enzyme-mcp@2" in p and "candidate_newer_version" in p for p in arch_probs),
+                f"Expected archived unchained candidate_newer_version error, got {arch_probs}",
+            )
+            vr_act = json.loads((config.CONFIG_DIR / "version_routing.json").read_text(encoding="utf-8"))
+            vr_act["families"]["yeast-enzyme-mcp"] = {
+                "candidate_newer_version": "yeast-enzyme-mcp@3",  # active!
+                "compatibility_confirmed": True,
+            }
+            (cfg_p / "version_routing.json").write_text(json.dumps(vr_act, indent=2), encoding="utf-8")
+            act_probs = catalog_invariants.release_catalog_problems(config_dir=cfg_p, install_root=install_root)
+            self.assertFalse(
+                any("yeast-enzyme-mcp@3" in p and "candidate_newer_version" in p for p in act_probs),
+                f"Active unchained candidate_newer_version should be accepted, got {act_probs}",
             )
 
         # Real JobService.submit admission rejects over-budget job cleanly with BudgetExceeded & 0 started jobs!

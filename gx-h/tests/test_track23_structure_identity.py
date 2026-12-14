@@ -52,6 +52,9 @@ class AuthorizedStructureIdentity(unittest.TestCase):
                 manifest.update(env_id="control-plane-python", weights=[], required_data=[])
                 manifest["entry"]["argv_template"] = [
                     "{env.python}", "-I", "-B", "{entry_script}", "{in.panel}", "{in.structure}", "{out.dir}"]
+                manifest.setdefault("applicable_domain", {})["gx.method_contract/1"] = {
+                    "input_slots": {"structure": {"authorized_lookup": True}},
+                }
             return bundle
 
         # Keep this fixture's manifest digests inside its own catalogue cache.

@@ -26,16 +26,22 @@ from gx_core.plugins import goal as goal_plugins
 
 def _manifest(cap: str, argv: list[str], *, input_slots: dict | None = None, entry_extra: dict | None = None) -> dict:
     cap_id, ver = cap.split("@", 1)
+    extra = dict(entry_extra or {})
+    mc_decl: dict = {}
+    if "inputs_json_format" in extra:
+        mc_decl["inputs_json_format"] = extra.pop("inputs_json_format")
+    if input_slots is not None:
+        mc_decl["input_slots"] = input_slots
     doc = {
         "capability_id": cap_id,
         "version": int(ver) if ver.isdigit() else ver,
-        "entry": {"argv_template": argv, **(entry_extra or {})},
+        "entry": {"argv_template": argv, **extra},
         "inputs": [],
         "outputs": [{"name": "out.json", "kind": "json"}],
         "parameter_defaults": {},
     }
-    if input_slots is not None:
-        doc["input_slots"] = input_slots
+    if mc_decl:
+        doc["applicable_domain"] = {"gx.method_contract/1": mc_decl}
     return doc
 
 

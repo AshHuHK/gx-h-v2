@@ -81,8 +81,16 @@ def capability_references(package, contributions):
             name = ref
         else:
             method = json.loads(package.files[ref] if isinstance(package, Package) else package.read_file(ref))["manifest"]
-            if isinstance(package, Package) and (problems := handoff_problems(method)):
-                raise ValueError(f"{ref}: " + "; ".join(problems))
+            if isinstance(package, Package):
+                from ..capabilities.contract import method_contract_problems
+                name_tmp = method.get("capability_id", "") + "@" + method.get("version", "")
+                gm = contributions.goal_methods.get(name_tmp)
+                problems = [
+                    *handoff_problems(method),
+                    *method_contract_problems(method, has_custom_bind=bool(gm and gm.bind)),
+                ]
+                if problems:
+                    raise ValueError(f"{ref}: " + "; ".join(problems))
             name = method["capability_id"] + "@" + method["version"]
         if name in refs:
             raise ValueError(f"duplicate capability {name} in one plugin")

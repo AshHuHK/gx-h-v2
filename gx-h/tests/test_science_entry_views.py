@@ -323,6 +323,11 @@ class MethodCards(unittest.TestCase):
             "method_card": {},
             "inputs": ["readings", "spec", "criteria", "control"],
             "outputs": [],
+            "applicable_domain": {
+                "gx.method_contract/1": {
+                    "input_slots": {"criteria": {"default_from": "spec"}},
+                },
+            },
             "entry": {"argv_template": ["run", "{in.readings}", "{in.spec}", "{in.criteria}", "{in.control}", "{out.dir}"]},
         }
         compat = {"version": "legacy.sensor/1", "target_role": "spec", "criteria_role": "criteria"}

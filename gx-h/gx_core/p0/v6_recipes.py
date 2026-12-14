@@ -359,8 +359,8 @@ def _calibration_match(conn, run_id, step, bindings, source):
     assets = ArtifactService(conn)
     entries = []
     refs = [bindings[port["input"]] for port in step["inputs"]]
-    cal_edges = step.get("input_edges")
-    if cal_edges is None and step.get("input_role_order") and step.get("input_edge_origins"):
+    cal_edges = None
+    if step.get("input_role_order") and step.get("input_edge_origins"):
         cal_edges = [
             {"role": r, "ref": ref, "seq": i, "origin": orig}
             for i, (r, ref, orig) in enumerate(zip(step["input_role_order"], refs, step["input_edge_origins"], strict=True))

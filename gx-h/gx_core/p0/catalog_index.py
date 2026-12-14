@@ -381,29 +381,27 @@ def _installed(root, directory, revisions, include_archived=False):
             # Companion taxonomy may not relax fixed slots outside the compiled contract.
             grouped_summary = None
             if method_manifest is not None:
-                from adapters.scientific.legacy_slot_contracts import slot_rules_for_method
+                from adapters.scientific.legacy_slot_contracts import slot_rules_for
 
-                compat_rules = (
-                    slot_rules_for_method(
+                pinned_rules = (
+                    slot_rules_for(
                         cap,
-                        method_manifest,
                         provider=provider,
                         portable_sha256=card.get("portable_sha256"),
                         provider_sha256=package.pin.digest,
-                        has_declared_science_contract=getattr(hooks, "science_contract", None) is not None,
-                        allow_compat_fallback=True,
                     )
                     if (hooks and hooks.bind)
                     else {}
                 )
                 compiled = capability_contract.compile_contract(
                     method_manifest,
+                    capability_version=cap,
                     portable_sha256=card.get("portable_sha256"),
                     provider=provider,
                     provider_sha256=package.pin.digest,
                     has_custom_bind=bool(hooks and hooks.bind),
                     has_declared_science_contract=getattr(hooks, "science_contract", None) is not None,
-                    slot_rules=compat_rules,
+                    slot_rules=pinned_rules,
                 )
                 slot_specs = compiled.catalog_slot_specs()
                 grouped_summary = compiled.grouped_inputs_summary()

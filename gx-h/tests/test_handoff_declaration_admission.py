@@ -140,9 +140,11 @@ class HandoffDeclarationAdmission(unittest.TestCase):
     def check_grouped_purposes(self, conn, capability, expected):
         bound = consumption_gate.registered_manifest(conn, capability)
         self.assertEqual(manifest.handoff_port_purposes(bound), expected)
-        entries = [{"role": role, "bytes": 2} for role in expected]
+        grouped_entries = [{"role": role, "bytes": 2} for role in expected]
+        fixed_entries = [{"role": role, "bytes": 2} for role in manifest.ordered_input_roles(bound)]
+        entries = [*fixed_entries, *grouped_entries]
         self.assertTrue(expected.keys() <= set(manifest.staged_roles(bound, entries)))
-        for entry in entries:
+        for entry in grouped_entries:
             self.assertEqual(sci_verification.should_run_scientific_verification(
                 capability, {"inputs": [entry]}, [{"name": "analysis.json", "kind": "result_table"}],
                 {}, manifest_doc=bound), entry["role"] == "input_A")

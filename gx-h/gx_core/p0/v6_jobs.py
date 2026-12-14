@@ -90,29 +90,15 @@ def compiled_contract(
     )
     has_bind = bool(provider and getattr(provider, "bind", None)) or bool(pinned_rules)
     has_sc = bool(provider and getattr(provider, "science_contract", None) is not None)
-    if pinned_rules:
-        slot_rules = pinned_rules
-    elif has_bind:
-        slot_rules = legacy_slot_contracts.slot_rules_for_method(
-            cap,
-            method_manifest,
-            provider=prov_name,
-            portable_sha256=portable_sha256,
-            provider_sha256=prov_digest,
-            has_declared_science_contract=has_sc,
-            allow_compat_fallback=True,
-        )
-    else:
-        slot_rules = {}
-
     return capability_contract.compile_contract(
         method_manifest,
+        capability_version=cap,
         portable_sha256=portable_sha256,
         provider=prov_name,
         provider_sha256=prov_digest,
         has_custom_bind=has_bind,
         has_declared_science_contract=has_sc,
-        slot_rules=slot_rules,
+        slot_rules=pinned_rules,
     )
 
 

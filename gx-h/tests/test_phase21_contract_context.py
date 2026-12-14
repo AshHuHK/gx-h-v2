@@ -28,7 +28,7 @@ class AdmissionContext(unittest.TestCase):
         recorded = {}
         with patch.object(jobs.goal_plugins, "method", return_value=provider), \
              patch.object(jobs.storage, "artifact_service", return_value=self.assets), \
-             patch.object(jobs, "_effective_bound_ports", return_value=([], [])), \
+             patch.object(jobs, "_explicit_bound_ports", return_value=([], [])), \
              patch("gx_core.p0.v62_outputs.freeze_claim_bindings") as freeze, \
              patch.object(method_contracts, "bound_compatible_contract", return_value=contract):
             jobs.bind_inputs(None, "run", "meter@1", method, ["T", "C"] if criteria else ["T"], {},

@@ -170,22 +170,15 @@ def manifest_contract_decl(method_manifest: Mapping[str, Any]) -> Mapping[str, A
 
 
 def manifest_inputs_json_format(method_manifest: Mapping[str, Any]) -> str:
-    """Return 'ordered_array' if declared in signed manifest contract/entry, else legacy 'object'."""
+    """Return 'ordered_array' if declared under signed applicable_domain['gx.method_contract/1'], else legacy 'object'."""
     decl = manifest_contract_decl(method_manifest)
-    fmt = decl.get("inputs_json_format")
-    if fmt is None:
-        entry = method_manifest.get("entry") or {}
-        if isinstance(entry, Mapping):
-            fmt = entry.get("inputs_json_format")
-    return "ordered_array" if fmt == "ordered_array" else "object"
+    return "ordered_array" if decl.get("inputs_json_format") == "ordered_array" else "object"
 
 
 def _manifest_slot_rules(method_manifest: Mapping[str, Any]) -> dict[str, SlotDefaultRule]:
-    """Read native manifest-level slot defaults (signed under applicable_domain['gx.method_contract/1'] or input_slots)."""
+    """Read native manifest-level slot defaults signed under applicable_domain['gx.method_contract/1']."""
     decl = manifest_contract_decl(method_manifest)
     raw = decl.get("input_slots")
-    if not isinstance(raw, Mapping):
-        raw = method_manifest.get("input_slots")
     if not isinstance(raw, Mapping):
         return {}
     rules: dict[str, SlotDefaultRule] = {}
@@ -193,7 +186,7 @@ def _manifest_slot_rules(method_manifest: Mapping[str, Any]) -> dict[str, SlotDe
         if not isinstance(role, str) or not isinstance(cfg, Mapping):
             continue
         default_from = cfg.get("default_from")
-        auth_lookup = bool(cfg.get("authorized_lookup", False))
+        auth_lookup = cfg.get("authorized_lookup") is True
         if (isinstance(default_from, str) and default_from) or auth_lookup:
             rules[role] = SlotDefaultRule(
                 default_from=default_from if isinstance(default_from, str) and default_from else None,
@@ -202,9 +195,111 @@ def _manifest_slot_rules(method_manifest: Mapping[str, Any]) -> dict[str, SlotDe
     return rules
 
 
+def manifest_verifier_decl(method_manifest: Mapping[str, Any]) -> dict[str, str | None] | None:
+    """Read optional signed verifier declaration under applicable_domain['gx.method_contract/1']['verifier']."""
+    decl = manifest_contract_decl(method_manifest)
+    raw = decl.get("verifier")
+    if raw is None:
+        return None
+    if isinstance(raw, str) and raw.strip():
+        return {"id": raw.strip(), "digest": None}
+    if isinstance(raw, Mapping):
+        vid = raw.get("id")
+        vdig = raw.get("digest")
+        if isinstance(vid, str) and vid.strip():
+            return {
+                "id": vid.strip(),
+                "digest": vdig.strip() if isinstance(vdig, str) and vdig.strip() else None,
+            }
+    return None
+
+
+def method_contract_problems(
+    document: Mapping[str, Any],
+    *,
+    has_custom_bind: bool | None = None,
+) -> list[str]:
+    """Validate optional applicable_domain['gx.method_contract/1'] at bundle admission / plugin verification."""
+    if not isinstance(document, Mapping):
+        return []
+    found: list[str] = []
+    locations: list[tuple[str, Any]] = []
+    top_domain = document.get("applicable_domain")
+    if isinstance(top_domain, Mapping) and METHOD_CONTRACT_KEY in top_domain:
+        locations.append((f"applicable_domain.{METHOD_CONTRACT_KEY}", top_domain[METHOD_CONTRACT_KEY]))
+    card = document.get("method_card")
+    if isinstance(card, Mapping):
+        card_domain = card.get("applicable_domain")
+        if isinstance(card_domain, Mapping) and METHOD_CONTRACT_KEY in card_domain:
+            found.append(
+                f"method_card.applicable_domain.{METHOD_CONTRACT_KEY}: declare method contract at manifest applicable_domain, not method_card"
+            )
+    if not locations:
+        return found
+    entry = document.get("entry")
+    argv = entry.get("argv_template") if isinstance(entry, Mapping) else None
+    if not isinstance(argv, list) or not all(isinstance(token, str) for token in argv):
+        return [*found, f"applicable_domain.{METHOD_CONTRACT_KEY}: resolving input roles requires manifest.entry.argv_template (array of strings)"]
+    roles = set(manifest_mod.ordered_input_roles(document))
+    allowed_keys = {"input_slots", "inputs_json_format", "verifier"}
+    for path, block in locations:
+        if not isinstance(block, Mapping):
+            found.append(f"{path}: expected an object")
+            continue
+        for unknown in sorted(set(block) - allowed_keys):
+            found.append(f"{path}.{unknown}: unknown field")
+        if "inputs_json_format" in block:
+            fmt = block["inputs_json_format"]
+            if fmt not in ("object", "ordered_array"):
+                found.append(f"{path}.inputs_json_format: expected 'object' or 'ordered_array', got {fmt!r}")
+        if "input_slots" in block:
+            slots = block["input_slots"]
+            if not isinstance(slots, Mapping):
+                found.append(f"{path}.input_slots: expected an object")
+            else:
+                for role, cfg in slots.items():
+                    if not isinstance(role, str) or role not in roles:
+                        found.append(f"{path}.input_slots.{role}: unknown input role")
+                        continue
+                    if not isinstance(cfg, Mapping):
+                        found.append(f"{path}.input_slots.{role}: expected an object")
+                        continue
+                    for extra in sorted(set(cfg) - {"default_from", "authorized_lookup"}):
+                        found.append(f"{path}.input_slots.{role}.{extra}: unknown field")
+                    if "default_from" in cfg:
+                        src = cfg["default_from"]
+                        if not isinstance(src, str) or src not in roles or src == role:
+                            found.append(f"{path}.input_slots.{role}.default_from: must reference another declared input role")
+                    if "authorized_lookup" in cfg:
+                        auth = cfg["authorized_lookup"]
+                        if type(auth) is not bool:
+                            found.append(f"{path}.input_slots.{role}.authorized_lookup: expected a boolean")
+                        elif auth and has_custom_bind is False:
+                            found.append(f"{path}.input_slots.{role}.authorized_lookup: requires a plugin bind hook")
+        if "verifier" in block:
+            raw_v = block["verifier"]
+            if isinstance(raw_v, str):
+                if not raw_v.strip():
+                    found.append(f"{path}.verifier: verifier id must be non-empty")
+            elif isinstance(raw_v, Mapping):
+                for extra in sorted(set(raw_v) - {"id", "digest"}):
+                    found.append(f"{path}.verifier.{extra}: unknown field")
+                vid = raw_v.get("id")
+                if not isinstance(vid, str) or not vid.strip():
+                    found.append(f"{path}.verifier.id: verifier id must be a non-empty string")
+                if "digest" in raw_v:
+                    vdig = raw_v["digest"]
+                    if not isinstance(vdig, str) or not manifest_mod.SHA256.fullmatch(vdig):
+                        found.append(f"{path}.verifier.digest: must be a 64-hex sha256 digest")
+            else:
+                found.append(f"{path}.verifier: expected a string or object with 'id'")
+    return found
+
+
 def compile_contract(
     method_manifest: Mapping[str, Any],
     *,
+    capability_version: str | None = None,
     portable_sha256: str | None = None,
     provider: str | None = None,
     provider_sha256: str | None = None,
@@ -218,7 +313,12 @@ def compile_contract(
     Pure and stateless: never mutates globals and never weakens roles declared required by
     ``declared_required_roles`` (e.g. a plugin's ``required_governed_roles``).
     """
-    cap = manifest_mod.capability_version(method_manifest)
+    if capability_version:
+        cap = capability_version
+    elif "capability_id" in method_manifest and "version" in method_manifest:
+        cap = manifest_mod.capability_version(method_manifest)
+    else:
+        cap = ""
     ordered_roles = manifest_mod.ordered_input_roles(method_manifest)
     argv_opt = manifest_mod.optional_input_roles(method_manifest)
     argv_template = list((method_manifest.get("entry") or {}).get("argv_template") or ())

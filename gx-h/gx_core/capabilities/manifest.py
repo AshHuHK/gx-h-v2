@@ -321,6 +321,8 @@ def bundle_problems(bundle: Any) -> list[str]:
     found.extend(_method_card_problems(manifest["method_card"]))
     found.extend(domain_problems(manifest))
     found.extend(handoff_problems(manifest))
+    from . import contract as capability_contract
+    found.extend(capability_contract.method_contract_problems(manifest))
     found.extend(_resources_problems(manifest["resources"]))
     found.extend(_outputs_problems(manifest))
     found.extend(_rooted_path_problems(manifest["source"]["path"], where="source.path"))

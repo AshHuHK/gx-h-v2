@@ -2009,6 +2009,100 @@ class Step5UnifiedBioLayerTests(unittest.TestCase):
             self.assertEqual([r["eligibility_status"] for r in cur_before], ["ELIGIBLE"])
             self.assertEqual(cur_before, cur_after)
 
+            # Fresh-DB dual-write isolation (Codex G-271 §1): modern refutation under a different
+            # member_entity_sha256 or criteria_sha256 MUST NOT bleed across via p0_consumption_eligibility!
+            for iso_tag, ent_a, crit_a, ent_b, crit_b, expect_block in (
+                ("same_ent_same_crit", "e1" * 32, "c1" * 32, "e1" * 32, "c1" * 32, True),
+                ("diff_entity_only", "e1" * 32, "c1" * 32, "e2" * 32, "c1" * 32, False),
+                ("diff_criteria_only", "e1" * 32, "c1" * 32, "e1" * 32, "c2" * 32, False),
+            ):
+                shared_bytes = f'{{"iso":"{iso_tag}"}}\n'.encode("utf-8")
+                art_a = arts_g.publish_bytes(
+                    namespace=f"{rid}/{iso_tag}/a", rel_path="example.json", run_id=rid,
+                    kind="mmcif_structure", media_type="application/json", data=shared_bytes, origin="JOB_OUTPUT",
+                )
+                art_b = arts_g.publish_bytes(
+                    namespace=f"{rid}/{iso_tag}/b", rel_path="example.json", run_id=rid,
+                    kind="mmcif_structure", media_type="application/json", data=shared_bytes, origin="JOB_OUTPUT",
+                )
+                rec_a = {
+                    "schema": "gx.sci_verification_receipt/1",
+                    "overall_scientific_verdict": "CONTRADICTED",
+                    "layer1_frozen_intent": {"evaluation_criteria_sha256": crit_a},
+                    "consumption_eligibility": [{
+                        "member_id": "m",
+                        "output_name": "example.json",
+                        "structure_sha256": art_a.sha256,
+                        "member_entity_sha256": ent_a,
+                        "downstream_purpose": consumption_gate.PURPOSE_GENERAL,
+                        "eligibility_status": "INELIGIBLE_CONTRADICTED",
+                        "reason": "other_scope_refutation",
+                        "verified_dimensions": [],
+                        "missing_dimensions": [],
+                    }],
+                }
+                rec_b = {
+                    "schema": "gx.sci_verification_receipt/1",
+                    "overall_scientific_verdict": "VERIFIED",
+                    "layer1_frozen_intent": {"evaluation_criteria_sha256": crit_b},
+                    "consumption_eligibility": [{
+                        "member_id": "m",
+                        "output_name": "example.json",
+                        "structure_sha256": art_b.sha256,
+                        "member_entity_sha256": ent_b,
+                        "downstream_purpose": consumption_gate.PURPOSE_GENERAL,
+                        "eligibility_status": "ELIGIBLE",
+                        "reason": "verified_ok",
+                        "verified_dimensions": ["schema"],
+                        "missing_dimensions": [],
+                    }],
+                }
+                ra_art = arts_g.publish_bytes(
+                    namespace=f"{rid}/{iso_tag}/a", rel_path="ra.json", run_id=rid,
+                    kind="sci_verification_receipt", media_type="application/json",
+                    data=ids.canonical_json(rec_a).encode("utf-8"), origin="INGEST",
+                )
+                rb_art = arts_g.publish_bytes(
+                    namespace=f"{rid}/{iso_tag}/b", rel_path="rb.json", run_id=rid,
+                    kind="sci_verification_receipt", media_type="application/json",
+                    data=ids.canonical_json(rec_b).encode("utf-8"), origin="INGEST",
+                )
+                with store.transaction(conn, transaction_owner="test", operation=f"iso_{iso_tag}", run_id=rid):
+                    consumption_gate.record_receipt_and_eligibility(
+                        conn, run_id=rid, job_id=f"job_{iso_tag}_a", capability="neutral@1",
+                        receipt_artifact_ref=ra_art.artifact_ref, receipt_sha256=ra_art.sha256,
+                        receipt_doc=rec_a,
+                        published_by_name={"example.json": {"artifact_ref": art_a.artifact_ref, "sha256": art_a.sha256, "run_id": rid}},
+                        settlement_event_id=1,
+                    )
+                    consumption_gate.record_receipt_and_eligibility(
+                        conn, run_id=rid, job_id=f"job_{iso_tag}_b", capability="neutral@1",
+                        receipt_artifact_ref=rb_art.artifact_ref, receipt_sha256=rb_art.sha256,
+                        receipt_doc=rec_b,
+                        published_by_name={"example.json": {"artifact_ref": art_b.artifact_ref, "sha256": art_b.sha256, "run_id": rid}},
+                        settlement_event_id=2,
+                    )
+                for q_purpose in (consumption_gate.PURPOSE_GENERAL, consumption_gate.PURPOSE_BACKBONE):
+                    for q_te in (None, 2):
+                        if expect_block:
+                            with self.assertRaises(consumption_gate.ConsumptionEligibilityBlocked):
+                                consumption_gate.check_artifact_consumable(
+                                    conn, rid, art_b.artifact_ref,
+                                    consumer_capability="neutral@1",
+                                    consumption_path="named_port",
+                                    explicit_purpose=q_purpose,
+                                    through_event=q_te,
+                                )
+                        else:
+                            res_iso = consumption_gate.check_artifact_consumable(
+                                conn, rid, art_b.artifact_ref,
+                                consumer_capability="neutral@1",
+                                consumption_path="named_port",
+                                explicit_purpose=q_purpose,
+                                through_event=q_te,
+                            )
+                            self.assertTrue(res_iso["eligible"] and res_iso["checked"], (iso_tag, q_purpose, q_te, res_iso))
+
         # (C) Host-owned dependency digest namespace: reserved key rejection, same-value dedupe, conflict error
         bad_manifest = {
             "entry": {"argv_template": ["{python}", "{entry_script}"]},
@@ -2083,13 +2177,22 @@ class Step5UnifiedBioLayerTests(unittest.TestCase):
                         v6_method_context.dependencies(conn, rid, "fake@1", sys.executable, manifest=ok_manifest)
 
             # 3b) Foreign-interpreter probe in legacy callback cannot smuggle another env's digest into job identity,
+            #     including two venv/base entry paths sharing the same underlying binary (Codex G-271 §2),
             #     and binary-only env (`executable=None`) with Python runtime_dependencies raises SchemaInvalid!
-            if Path("/usr/bin/python3").is_file() and os.path.realpath("/usr/bin/python3") != os.path.realpath(sys.executable):
-                def _foreign_probe_cb(cap, exe, probe):
-                    return probe(sys.executable, {"typing_extensions": "*"}, content_digest_packages=["typing_extensions"])
-                with patch.object(goal_mod, "method", return_value=_FakeMethod(_foreign_probe_cb)):
+            for foreign_job_exe in ("/usr/bin/python3", "/opt/conda/bin/python"):
+                if Path(foreign_job_exe).is_file() and os.path.abspath(foreign_job_exe) != os.path.abspath(sys.executable):
+                    def _foreign_probe_cb(cap, exe, probe):
+                        return probe(sys.executable, {"typing_extensions": "*"}, content_digest_packages=["typing_extensions"])
+                    with patch.object(goal_mod, "method", return_value=_FakeMethod(_foreign_probe_cb)):
+                        with self.assertRaises(SchemaInvalid):
+                            v6_method_context.dependencies(conn, rid, "fake@1", foreign_job_exe, manifest={})
+            if Path("/opt/conda/bin/python").is_file() and os.path.abspath("/opt/conda/bin/python") != os.path.abspath(sys.executable):
+                # Reverse direction: job uses venv sys.executable, callback probes /opt/conda/bin/python (same realpath!)
+                def _conda_probe_cb(cap, exe, probe):
+                    return probe("/opt/conda/bin/python", {"typing_extensions": "*"}, content_digest_packages=["typing_extensions"])
+                with patch.object(goal_mod, "method", return_value=_FakeMethod(_conda_probe_cb)):
                     with self.assertRaises(SchemaInvalid):
-                        v6_method_context.dependencies(conn, rid, "fake@1", "/usr/bin/python3", manifest={})
+                        v6_method_context.dependencies(conn, rid, "fake@1", sys.executable, manifest={})
             with self.assertRaises(SchemaInvalid):
                 v6_method_context.dependencies(conn, rid, "fake@1", None, manifest=ok_manifest)
 

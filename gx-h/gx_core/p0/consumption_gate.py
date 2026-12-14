@@ -997,20 +997,31 @@ def _query_eligibility_rows(
                 log_rows: Sequence[Mapping[str, Any]],
             ) -> list[dict[str, Any]]:
                 """Return non-retracted, uncorrected pre-log rows in `p0_consumption_eligibility`
-                for `(run_id, target_purpose, mid, ssha)` not already mirrored in `log_rows`.
-                Never invoked when caller constrained `through_event` or `criteria_sha256`."""
+                for `(run_id, target_purpose, mid, ssha)` that have NO original row anywhere in
+                `p0_consumption_eligibility_log` (checked unfiltered by criteria/entity/retraction
+                so modern dual-written records stay scoped solely to the log's own criteria & entity
+                isolation). Never invoked when caller constrained `through_event` or `criteria_sha256`."""
                 if not has_legacy_table:
                     return []
                 corrected_sigs: set[tuple[Any, ...]] = set()
-                log_sigs: set[tuple[Any, ...]] = set()
                 for lr in log_rows:
-                    log_sigs.add((lr["job_id"], lr["receipt_sha256"], lr["receipt_artifact_ref"], lr["eligibility_status"]))
                     sc_raw = lr["scope_correction_json"] if "scope_correction_json" in lr.keys() else None
                     if sc_raw:
                         prior = json.loads(sc_raw)
                         corrected_sigs.add((
                             lr["job_id"], prior["prior_receipt_sha256"], prior["prior_receipt_ref"], prior["prior_reason"],
                         ))
+                raw_log_sigs = {
+                    (r[0], r[1], r[2], r[3])
+                    for r in conn.execute(
+                        """
+                        SELECT job_id, receipt_sha256, receipt_artifact_ref, eligibility_status
+                        FROM p0_consumption_eligibility_log
+                        WHERE run_id=? AND downstream_purpose=? AND member_id=? AND structure_sha256=?
+                        """,
+                        (run_id, target_purpose, mid, ssha),
+                    ).fetchall()
+                }
                 lrows = conn.execute(
                     """
                     SELECT * FROM p0_consumption_eligibility
@@ -1021,7 +1032,7 @@ def _query_eligibility_rows(
                 ).fetchall()
                 kept: list[dict[str, Any]] = []
                 for row in lrows:
-                    if (row["job_id"], row["receipt_sha256"], row["receipt_artifact_ref"], row["eligibility_status"]) in log_sigs:
+                    if (row["job_id"], row["receipt_sha256"], row["receipt_artifact_ref"], row["eligibility_status"]) in raw_log_sigs:
                         continue
                     if row["receipt_artifact_ref"] and evidence.source(row["receipt_artifact_ref"]).reason_code == "SOURCE_RETRACTED":
                         continue

@@ -251,7 +251,8 @@ def dependencies(conn, run, capability, executable, *, module_binding=None, mani
         return {}
 
     host_probed_digests: dict[str, str] = {}
-    job_exe_norm = os.path.realpath(str(executable)) if executable else None
+    # abspath, never realpath: match environments.py so symlinked venv interpreters stay distinct!
+    job_exe_norm = os.path.abspath(str(executable)) if executable else None
 
     def probe(interpreter, requirements, *, source_digest_key=None, content_digest_packages=()):
         if source_digest_key and is_host_reserved_dependency_key(source_digest_key):
@@ -265,7 +266,7 @@ def dependencies(conn, run, capability, executable, *, module_binding=None, mani
                 "Method declares Python runtime_dependencies but its environment has no python_executable",
                 details={"capability": capability},
             )
-        is_job_interpreter = bool(job_exe_norm and interpreter and os.path.realpath(str(interpreter)) == job_exe_norm)
+        is_job_interpreter = bool(job_exe_norm and interpreter and os.path.abspath(str(interpreter)) == job_exe_norm)
         values: dict[str, str] = {}
         if requirements or digest_pkgs:
             result = environments.probe(

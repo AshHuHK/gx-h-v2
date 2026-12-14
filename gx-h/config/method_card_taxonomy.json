@@ -5769,6 +5769,17 @@
       "provider": "org.gx.yeast-enzyme-evidence@1.1.0",
       "portable_sha256": "2ffc0a652eb498965cb545a83729d16a64dcb27ae6a67c6fea0b14951f552036",
       "provider_sha256": "6649ebf170e94d5847e73f9b19089ea40c3b0869a8305562e4f9ae40ef5ceaf3",
+      "extra_aliases": [
+        "海藻糖",
+        "蔗糖",
+        "酵母",
+        "反應索引",
+        "反应索引",
+        "審定條目",
+        "审定条目",
+        "reviewed annotations",
+        "S288C"
+      ],
       "views": [
         "data_retrieval"
       ],

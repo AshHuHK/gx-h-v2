@@ -24,12 +24,15 @@ class PublicSourceAdaptersTests(unittest.TestCase):
     def test_plugins_verify_cleanly_and_register_in_default_public_sources(self):
         wp = json.loads((config.CONFIG_DIR / "workflow_packages.json").read_text())
         site = json.loads((config.CONFIG_DIR / "science_site_access.json").read_text())
+        self.assertEqual(site.get("schema"), capability_views.SITE_ACCESS_V2_SCHEMA)
 
         # Anti-duplicate-build: no duplicate plugin paths or duplicate capabilities inside public_sources
         paths = [row["path"] for row in wp["plugins"]]
         self.assertEqual(len(paths), len(set(paths)), "Duplicate plugin path registered in workflow_packages.json")
 
-        pub_methods = [m for methods in site["public_sources"].values() for m in methods]
+        default_cols, effective, _ = capability_views.resolve_site_collections()
+        self.assertIn("public_sources", default_cols)
+        pub_methods = [m for methods in effective["public_sources"].values() for m in methods]
         dupes = [m for m, cnt in Counter(pub_methods).items() if cnt > 1]
         self.assertEqual(dupes, [], f"Duplicate method bindings in public_sources: {dupes}")
         for required in (

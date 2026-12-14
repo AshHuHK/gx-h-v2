@@ -587,6 +587,11 @@
     ],
     "org.gx.model-af3/1.2.0": [
       "af3-macrocycle-cofold-eval@2"
+    ],
+    "org.gx.yeast-enzyme-evidence/1.0.1": [
+      "yeast-enzyme-mcp@2",
+      "yeast-reaction-index@2",
+      "yeast-uniprot-record@2"
     ]
   },
   "archived_plugins": [
@@ -863,11 +868,6 @@
       "org.gx.pcna-archive@1.0.0": [
         "pcna-archive-search@1",
         "pcna-archive-fetch@1"
-      ],
-      "org.gx.yeast-enzyme-evidence@1.0.1": [
-        "yeast-reaction-index@2",
-        "yeast-uniprot-record@2",
-        "yeast-enzyme-mcp@2"
       ],
       "org.gx.yeast-enzyme-archive@1.0.0": [
         "yeast-archive-lookup@1",

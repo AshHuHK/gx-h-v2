@@ -80,7 +80,10 @@ def deploy(folder, rev):
         cli("install", pkg, "--sha256", h)
         checked = cli("verify", plugin)
         assert not checked["failures"] and checked["plugins"][0]["sha256"] == h
-        conf["cpu_analysis"][plugin] = [method]
+        if conf.get("schema") == "gx.site_access/2":
+            conf.setdefault("extra_grants", {}).setdefault("cpu_analysis", {})[plugin] = [method]
+        else:
+            conf.setdefault("cpu_analysis", {})[plugin] = [method]
         hashes[plugin] = h
     policy.write_text(json.dumps(conf, indent=2) + "\n")
     save(

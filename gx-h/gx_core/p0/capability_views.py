@@ -152,30 +152,128 @@ def active_options(conn, rid, inputs):
     return {ref: pin for ref, pin in choices.items() if "digest" in pin and (allowed is None or ref in allowed)}
 
 
-def _unified_collections(site: dict, release_collections: dict, *, catalog: Catalog | None = None) -> dict:
-    """Merge site access and release collection tables, automatically excluding any package or
-    method archived in `Catalog` so archived plugins remain cold-replay-only."""
+SITE_ACCESS_V2_SCHEMA = "gx.site_access/2"
+_SITE_ACCESS_V2_KEYS = frozenset({"schema", "default_collections", "extra_grants", "deny"})
+
+
+def resolve_site_collections(
+    site: dict | None = None,
+    release_collections: dict | None = None,
+    *,
+    catalog: Catalog | None = None,
+) -> tuple[list[str], dict[str, dict[str, list[str]]], dict[str, set[str]]]:
+    """Single source of truth for effective collection membership and default site collections.
+
+    - `workflow_packages.json#research_method_collections` is the SOLE authoritative source for
+      shipped collection membership (automatically filtered via `Catalog.method_archived()`).
+    - Under `gx.site_access/2`, `science_site_access.json` expresses ONLY site-local policy:
+      `default_collections` (omitted -> inherit shipped collections; `[]` -> explicit empty),
+      `extra_grants` (per-collection local additions), and `deny` (per-collection member exclusions,
+      applied last across release, package labels, and `extra_grants`). Legacy collection-mirror
+      keys on a `gx.site_access/2` document are rejected loudly with `SchemaInvalid`.
+    - Legacy v1 site files (without `"schema"`) remain read-only compatible for external/historical
+      fixtures without union-masking divergence.
+    """
+    if site is None:
+        site_path = config.CONFIG_DIR / "science_site_access.json"
+        site = json.loads(site_path.read_text(encoding="utf-8")) if site_path.is_file() else {}
+    if release_collections is None:
+        wp_path = config.CONFIG_DIR / "workflow_packages.json"
+        wp_doc = json.loads(wp_path.read_text(encoding="utf-8")) if wp_path.is_file() else {}
+        release_collections = wp_doc.get("research_method_collections", {}) if isinstance(wp_doc, dict) else {}
+    if not isinstance(site, dict):
+        raise SchemaInvalid("science_site_access.json must be a JSON object")
     cat = catalog or Catalog.current()
-    merged: dict = {}
-    for source in (site or {}, release_collections or {}):
-        for col_name, providers in source.items():
+
+    def _clean_members(source: dict) -> dict[str, dict[str, list[str]]]:
+        out: dict[str, dict[str, list[str]]] = {}
+        for col_name, providers in (source or {}).items():
             if not isinstance(providers, dict):
                 continue
-            bucket = merged.setdefault(col_name, {})
+            bucket: dict[str, list[str]] = {}
             for prov, methods in providers.items():
                 if not isinstance(methods, list):
                     continue
                 prov_key = tuple(prov.split("@", 1)) if isinstance(prov, str) and "@" in prov else None
                 for ref in methods:
+                    if not isinstance(ref, str) or not ref:
+                        continue
                     if prov_key and cat.method_archived(prov_key, ref):
                         continue
                     existing = bucket.setdefault(prov, [])
                     if ref not in existing:
                         existing.append(ref)
-    return merged
+            out[col_name] = bucket
+        return out
+
+    effective = _clean_members(release_collections)
+    shipped_names = list(effective)
+    deny_map: dict[str, set[str]] = {}
+
+    schema_ver = site.get("schema")
+    if schema_ver is not None:
+        if schema_ver != SITE_ACCESS_V2_SCHEMA:
+            raise SchemaInvalid(f"Unsupported science_site_access schema {schema_ver!r}")
+        unknown = sorted(set(site) - _SITE_ACCESS_V2_KEYS)
+        if unknown:
+            raise SchemaInvalid(
+                f"gx.site_access/2 forbids legacy collection-mirror or unknown keys: {unknown}"
+            )
+        extra_raw = site.get("extra_grants")
+        if extra_raw is not None:
+            if not isinstance(extra_raw, dict):
+                raise SchemaInvalid("gx.site_access/2 extra_grants must be an object")
+            for col_name, providers in _clean_members(extra_raw).items():
+                bucket = effective.setdefault(col_name, {})
+                for prov, methods in providers.items():
+                    existing = bucket.setdefault(prov, [])
+                    for ref in methods:
+                        if ref not in existing:
+                            existing.append(ref)
+
+        deny_raw = site.get("deny")
+        if deny_raw is not None:
+            if not isinstance(deny_raw, dict):
+                raise SchemaInvalid("gx.site_access/2 deny must be an object mapping collection -> list[str]")
+            for col_name, items in deny_raw.items():
+                if not isinstance(items, list) or not all(isinstance(x, str) and x for x in items):
+                    raise SchemaInvalid(f"gx.site_access/2 deny[{col_name!r}] must be a list of non-empty strings")
+                denied = set(items)
+                deny_map[col_name] = denied
+                if col_name in effective:
+                    if "*" in denied:
+                        effective[col_name] = {}
+                    else:
+                        pruned: dict[str, list[str]] = {}
+                        for prov, methods in effective[col_name].items():
+                            kept = [m for m in methods if m not in denied and f"{prov}:{m}" not in denied]
+                            if kept:
+                                pruned[prov] = kept
+                        effective[col_name] = pruned
+
+        if "default_collections" in site:
+            raw_defs = site["default_collections"]
+            if not isinstance(raw_defs, list) or not all(isinstance(x, str) and x for x in raw_defs):
+                raise SchemaInvalid("gx.site_access/2 default_collections must be a list of collection names")
+            default_names = [c for c in raw_defs if "*" not in deny_map.get(c, ())]
+        else:
+            default_names = [c for c in shipped_names if "*" not in deny_map.get(c, ())]
+        return default_names, effective, deny_map
+
+    # Legacy v1 site file (read-only compatibility for synthetic/external v1 fixtures).
+    legacy_cols = _clean_members(site)
+    for col_name, providers in legacy_cols.items():
+        bucket = effective.setdefault(col_name, {})
+        for prov, methods in providers.items():
+            existing = bucket.setdefault(prov, [])
+            for ref in methods:
+                if ref not in existing:
+                    existing.append(ref)
+    default_names = list(site.keys())
+    return default_names, effective, deny_map
 
 
-def freeze_scope(spec):
+def freeze_scope(spec, *, resolved_site: tuple[list[str], dict, dict] | None = None):
     """Expand authorized collections once, without attaching or enabling a method."""
     explicit = options(spec)
     policy = spec.get("discovery_policy")
@@ -192,9 +290,9 @@ def freeze_scope(spec):
     names = spec.get("capability_collections")
     default_site = (harness_policy.enabled(spec) and names is None and
                     not any(k in spec for k in ("capability_collections", "capabilities", "capability_options")))
-    site = json.loads((config.CONFIG_DIR / "science_site_access.json").read_text())
+    default_names, collections, deny_map = resolved_site if resolved_site is not None else resolve_site_collections()
     if default_site:
-        names = list(site)
+        names = list(default_names)
     elif "capability_collections" not in spec:
         names = [] if "capabilities" in spec or "capability_options" in spec else ["public_sources"]
     if not isinstance(names, list) or not all(isinstance(name, str) and name for name in names):
@@ -229,8 +327,6 @@ def freeze_scope(spec):
         else:
             choices[ref] = dict(choice)
     if names:
-        release = json.loads((config.CONFIG_DIR / "workflow_packages.json").read_text())
-        collections = _unified_collections(site, release.get("research_method_collections", {}))
         known = {"public_sources", "public_databases", "cpu_analysis", "archived_structure"} | collections.keys()
         if len(set(names)) != len(names) or set(names) - known:
             raise SchemaInvalid("Choose distinct capability_collections from " + ", ".join(sorted(known)))
@@ -239,8 +335,17 @@ def freeze_scope(spec):
             if ref in explicit:
                 continue
             labels = () if default_site else row.get("collections", ())
-            if not any((name in labels or ref in collections.get(name, {}).get(provider, ()))
-                       and (name != "cpu_analysis" or row.get("cost_class") == "local_cpu") for name in names):
+            matched = False
+            for name in names:
+                denied = deny_map.get(name, ())
+                if "*" in denied or ref in denied or (provider and f"{provider}:{ref}" in denied):
+                    continue
+                if (name in labels or ref in collections.get(name, {}).get(provider, ())) and (
+                    name != "cpu_analysis" or row.get("cost_class") == "local_cpu"
+                ):
+                    matched = True
+                    break
+            if not matched:
                 continue
             pin = catalog_pin(row)
             if ref in choices and choices[ref] != pin:

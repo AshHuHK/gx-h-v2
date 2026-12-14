@@ -230,6 +230,7 @@ def run(args):
         registry = bootstrap(root, catalog, selected)
         plugins = []
         failures = {"@".join(ref): reason for ref, reason in registry.failures.items()}
+        from . import catalog_invariants
         for identity in registry.order:
             loaded = registry.get(*identity)
             pin = loaded.pin
@@ -237,14 +238,18 @@ def run(args):
             units = _declared_units(loaded)
             ports = _undeclared_ports(loaded)
             declared_verifiers, verifier_problems = _declared_verifiers(loaded, registry)
-            if verifier_problems:
-                failures[f"{pin.id}@{pin.version}"] = "; ".join(verifier_problems)
+            taxonomy_problems = catalog_invariants.package_taxonomy_problems(loaded)
+            taxonomy_warnings = catalog_invariants.package_taxonomy_warnings(loaded)
+            all_problems = [*verifier_problems, *taxonomy_problems]
+            if all_problems:
+                failures[f"{pin.id}@{pin.version}"] = "; ".join(all_problems)
             plugins.append({
                 "id": pin.id, "version": pin.version, "sha256": pin.digest,
                 "namespace": loaded.namespace,
                 **({"metric_units": units} if units else {}),
                 **({"undeclared_ports": ports} if ports else {}),
                 **({"declared_verifiers": declared_verifiers} if declared_verifiers else {}),
+                **({"taxonomy_warnings": taxonomy_warnings} if taxonomy_warnings else {}),
                 "contributions": {
                     **({"knowledge_skills": [loaded.knowledge_skill["reference"]]} if loaded.knowledge_skill else {}),
                     "workflows": sorted("@".join(ref) for ref in contributions.workflows),

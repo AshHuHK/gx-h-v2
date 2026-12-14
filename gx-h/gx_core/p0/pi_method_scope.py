@@ -127,15 +127,21 @@ def is_working_plan_policy(conn, run_id):
     return policy(conn, run_id) == POLICY_WORKING_PLAN
 
 
-def freeze_groups(choices, attached):
-    """Label exact station-authorized pins once, before the Lead has interpreted any wording."""
-    site = json.loads((config.CONFIG_DIR / "science_site_access.json").read_text())
+def freeze_groups(choices, attached, *, collections: dict | None = None):
+    """Label exact station-authorized pins once, before the Lead has interpreted any wording.
+
+    Uses the single resolved effective-collections map shared with `capability_views.freeze_scope`
+    so named groups and scope expansion never diverge.
+    """
+    if collections is None:
+        from . import capability_views
+        _, collections, _ = capability_views.resolve_site_collections()
     pins = {choice["method"]: choice.get("provider") for choice in choices}
     for entry in attached:
         owner = entry.get("plugin")
         pins[entry["capability_version"]] = f'{owner["id"]}@{owner["version"]}' if owner else None
     groups = {name: sorted(ref for provider, methods in providers.items() for ref in methods
-                           if ref in pins and pins[ref] == provider) for name, providers in site.items()}
+                           if ref in pins and pins[ref] == provider) for name, providers in collections.items()}
     groups["*"] = sorted(pins)
     return groups
 

@@ -439,10 +439,10 @@ class DiscoveryFamilyRoutingTests(unittest.TestCase):
         summary = capability_summary.build_summary(conn, run_id, brief, inputs, scope="run")
         self.assertLessEqual(capability_summary._byte_size(summary), capability_summary.MAX_SUMMARY_BYTES)
         method_refs = [item["ref"] for item in summary["top_ready_methods"]]
-        self.assertIn("yeast-reaction-index@2", method_refs, f"Unexpected top_ready_methods={method_refs}")
+        self.assertIn("yeast-reaction-index@3", method_refs, f"Unexpected top_ready_methods={method_refs}")
         self.assertIn("trehalase-assay-materials@1", method_refs, f"Unexpected top_ready_methods={method_refs}")
         if "rfd4-macrocycle-design@1" in method_refs:
-            self.assertLess(method_refs.index("yeast-reaction-index@2"), method_refs.index("rfd4-macrocycle-design@1"))
+            self.assertLess(method_refs.index("yeast-reaction-index@3"), method_refs.index("rfd4-macrocycle-design@1"))
             self.assertLess(method_refs.index("trehalase-assay-materials@1"), method_refs.index("rfd4-macrocycle-design@1"))
 
         skill_refs = [item["ref"] for item in summary["top_skills"]]
@@ -450,11 +450,11 @@ class DiscoveryFamilyRoutingTests(unittest.TestCase):
         pb_refs = [ref for ref in skill_refs if ref.startswith("macrocycle-design-playbook@")]
         self.assertLessEqual(len(pb_refs), 1)
 
-        # Formal catalog query with the full Chinese enzyme goal hits yeast-reaction-index@2 (1 slot)
-        # and trehalase methods rather than losing the family by collapsing to 0-match @3 first.
+        # Formal catalog query with the full Chinese enzyme goal hits yeast-reaction-index@3 (1 slot)
+        # and trehalase methods (superseded @2 is retired in archived_methods under single-source gx.site_access/2).
         res = v62_catalog.query(conn, run_id, brief, {"kind": "method", "query": goal_text, "limit": 15})
         refs = [item["reference"] for item in res["items"]]
-        self.assertEqual([r for r in refs if r.startswith("yeast-reaction-index@")], ["yeast-reaction-index@2"])
+        self.assertEqual([r for r in refs if r.startswith("yeast-reaction-index@")], ["yeast-reaction-index@3"])
         self.assertIn("trehalase-assay-materials@1", refs)
         self.assertIn("trehalase-parent-prepare@2", refs)
 
@@ -529,7 +529,7 @@ class DiscoveryFamilyRoutingTests(unittest.TestCase):
         )
         self.assertEqual(r_yri, "yeast-reaction-index@3")
         self.assertIsNone(ref_yri)
-        self.assertEqual(rec_yri["resolution_source"], "site_unique_default")
+        self.assertEqual(rec_yri["resolution_source"], "single_authorized_version")
 
         r_g4, _, ref_g4, _ = version_routing.resolve_with_receipt(
             "glycosidase-activity-review@4", fresh_scope, conn=conn, run_id=run_id
@@ -540,7 +540,7 @@ class DiscoveryFamilyRoutingTests(unittest.TestCase):
         # --- Historical (4ad2bfb-like) authorization: glycosidase only @1..@4, yeast-reaction-index @2/@3 ---
         hist_opts = {ref: option for ref, option in fresh_opts.items()
                      if ref != "yeast-reaction-index@1" and not ref.startswith("glycosidase-activity-review@")}
-        historical_activities = frozen_options(*(f"glycosidase-activity-review@{v}" for v in (1, 2, 3, 4)))
+        historical_activities = frozen_options(*(f"glycosidase-activity-review@{v}" for v in (1, 2, 3, 4)), "yeast-reaction-index@2")
         hist_opts.update({pin["method"]: pin for pin in historical_activities})
         hist_scope = {
             "enabled": set(),
@@ -562,7 +562,9 @@ class DiscoveryFamilyRoutingTests(unittest.TestCase):
 
             y_hist = v62_catalog.query(conn, run_id, brief, {"kind": "method", "query": goal_text, "limit": 15})
             y_items = [it for it in y_hist["items"] if it["reference"].startswith("yeast-reaction-index@")]
-            self.assertEqual([(it["reference"], it["status"]) for it in y_items], [("yeast-reaction-index@2", "selectable")])
+            self.assertEqual([(it["reference"], it["status"]) for it in y_items], [("yeast-reaction-index@3", "selectable")])
+            y2_hist_detail = v62_catalog.query(conn, run_id, brief, {"kind": "method", "reference": "yeast-reaction-index@2"})
+            self.assertEqual(y2_hist_detail["status"], "selectable")
 
             g_hist = v62_catalog.query(
                 conn, run_id, brief, {"kind": "method", "query": "glycosidase-activity-review", "limit": 10}
@@ -638,7 +640,7 @@ class DiscoveryFamilyRoutingTests(unittest.TestCase):
     def test_10_brief_and_catalog_align_on_exact_author_alias_queries(self):
         conn, run_id, base_brief, inputs, _ = self._open_enzyme_run()
         cases = (
-            ("S288C", "yeast-reaction-index", "yeast-reaction-index@2"),
+            ("S288C", "yeast-reaction-index", "yeast-reaction-index@3"),
             ("prediction calibration", "archived-fold-calibration", "archived-fold-calibration@1"),
             ("food protein structure prediction", "natural-food-fold", "natural-food-fold@1"),
         )
@@ -653,7 +655,7 @@ class DiscoveryFamilyRoutingTests(unittest.TestCase):
         s288c_summary = capability_summary.build_summary(conn, run_id, s288c_brief, inputs, scope="run")
         self.assertEqual(
             [it["ref"] for it in s288c_summary["top_ready_methods"] if it["ref"].startswith("yeast-reaction-index@")],
-            ["yeast-reaction-index@2"],
+            ["yeast-reaction-index@3"],
         )
         with patch.object(catalog_facts, "_ready", return_value=True):
             for query_text, family, expected_ref in cases:

@@ -46,26 +46,27 @@ class PendingSelections:
 
 
 def _site_access_default_versions() -> dict[str, set[str]]:
-    """Map capability_id -> set of capability@version entries listed in science_site_access.json."""
-    path = config.CONFIG_DIR / "science_site_access.json"
-    if not path.is_file():
-        return {}
+    """Map capability_id -> set of capability@version entries from active default site collections.
+
+    Used only for legacy runs whose `pi_method_groups` is None; reads through the single
+    `capability_views.resolve_site_collections()` source (excluding archived methods and `*`).
+    """
     try:
-        doc = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
+        default_names, effective, _ = capability_views.resolve_site_collections()
+    except (OSError, ValueError, SchemaInvalid):
         return {}
     by_id: dict[str, set[str]] = {}
-    if isinstance(doc, dict):
-        for providers in doc.values():
-            if not isinstance(providers, dict):
+    for col_name in default_names:
+        providers = effective.get(col_name)
+        if not isinstance(providers, dict):
+            continue
+        for caps in providers.values():
+            if not isinstance(caps, list):
                 continue
-            for caps in providers.values():
-                if not isinstance(caps, list):
-                    continue
-                for ref in caps:
-                    if isinstance(ref, str) and "@" in ref:
-                        cid = ref.rpartition("@")[0]
-                        by_id.setdefault(cid, set()).add(ref)
+            for ref in caps:
+                if isinstance(ref, str) and "@" in ref:
+                    cid = ref.rpartition("@")[0]
+                    by_id.setdefault(cid, set()).add(ref)
     return by_id
 
 

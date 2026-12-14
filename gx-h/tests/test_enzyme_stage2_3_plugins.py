@@ -214,17 +214,22 @@ class TestEnzymeStage2And3Plugins(unittest.TestCase):
         skill_refs = {s["reference"] for s in snap.skills}
         self.assertIn("enzyme-discovery-design-playbook@1.0.0", skill_refs)
 
-        # 5. Collection parity between workflow_packages.json and science_site_access.json
+        # 5. Single-source gx.site_access/2 policy + effective collection membership
+        from gx_core.p0 import capability_views
         ssa = json.loads((config.CONFIG_DIR / "science_site_access.json").read_text(encoding="utf-8"))
+        self.assertEqual(ssa.get("schema"), capability_views.SITE_ACCESS_V2_SCHEMA)
+        default_cols, effective, _ = capability_views.resolve_site_collections()
         for coll in ("macrocycle_design", "fold_orthogonal", "protein_design", "enzyme_mining", "enzyme_stability", "enzyme_activity"):
-            self.assertEqual(wp["research_method_collections"][coll], ssa[coll], f"Collection parity mismatch for {coll}")
+            self.assertIn(coll, default_cols)
+            self.assertNotIn(coll, ssa, f"gx.site_access/2 must not duplicate collection mirror {coll}")
+            self.assertEqual(wp["research_method_collections"][coll], effective[coll], f"Resolved collection mismatch for {coll}")
         self.assertEqual(
             wp["research_method_collections"]["public_databases"]["org.gx.enzyme-atlas@1.0.0"],
-            ssa["public_databases"]["org.gx.enzyme-atlas@1.0.0"],
+            effective["public_databases"]["org.gx.enzyme-atlas@1.0.0"],
         )
         # Verify new enzyme plugins do NOT bleed into macrocycle_design or protein_design
         for coll in ("macrocycle_design", "protein_design", "fold_orthogonal"):
-            for prov in ssa[coll]:
+            for prov in effective[coll]:
                 self.assertFalse(prov.startswith(("org.gx.enzyme-panel", "org.gx.enzyme-epistasis", "org.gx.enzyme-atlas", "org.gx.seq-ligandmpnn", "org.gx.eval-enzyme-holo")))
 
         # The CLI verifies today's registered packages; historical package bytes were checked above.

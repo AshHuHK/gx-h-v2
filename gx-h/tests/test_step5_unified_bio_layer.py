@@ -2389,6 +2389,141 @@ class Step5UnifiedBioLayerTests(unittest.TestCase):
         self.assertEqual(rec_fold["resolution_source"], "verified_default_route")
         self.assertNotIn("gap_report", rec_fold)
 
+    # ------------------------------------------------------------------
+    # 16. Phase 5C.0b: Single-source gx.site_access/2, yeast @2 archival, and release catalog invariants
+    # ------------------------------------------------------------------
+    def test_16_phase5c0b_single_source_site_access_v2_and_release_invariants(self):
+        from gx_core.errors import SchemaInvalid
+        from gx_core.p0 import atomic_select, capability_views, pi_method_scope, upgrade_flags, version_routing
+        from gx_core.plugins import catalog_invariants
+
+        # 16a. Shipped release passes all catalog invariants with 0 problems
+        self.assertEqual(catalog_invariants.release_catalog_problems(), [])
+
+        # 16b. gx.site_access/2 shape lock: no legacy mirror keys, preserves original default_collections order
+        raw_site = json.loads((HARNESS_ROOT / "config/science_site_access.json").read_text(encoding="utf-8"))
+        self.assertEqual(raw_site.get("schema"), capability_views.SITE_ACCESS_V2_SCHEMA)
+        self.assertEqual(
+            raw_site.get("default_collections"),
+            [
+                "public_sources",
+                "public_databases",
+                "archived_structure",
+                "cpu_analysis",
+                "macrocycle_design",
+                "enzyme_mining",
+                "fold_orthogonal",
+                "enzyme_stability",
+                "enzyme_activity",
+                "trehalase_design",
+                "protein_design",
+                "rna_aptamer_design",
+            ],
+        )
+        self.assertFalse(hasattr(capability_views, "_unified_collections"))
+
+        # Reject legacy collection-mirror keys on a gx.site_access/2 document
+        with self.assertRaises(SchemaInvalid):
+            capability_views.resolve_site_collections(
+                site={"schema": "gx.site_access/2", "public_sources": {}},
+                release_collections={"public_sources": {}},
+            )
+
+        # 16c. Omitted default_collections inherits shipped (not extra-only); explicit [] stays empty;
+        #      extra_grants does NOT auto-enable unselected collections; deny applies last across release + extra_grants
+        rel_sample = {
+            "col_a": {"org.test.p@1.0.0": ["m-a@1", "m-b@1"]},
+            "col_b": {"org.test.p@1.0.0": ["m-c@1"]},
+        }
+        defs_omitted, eff_omitted, _ = capability_views.resolve_site_collections(
+            site={
+                "schema": "gx.site_access/2",
+                "extra_grants": {"col_extra": {"org.test.x@1.0.0": ["m-x@1"]}},
+            },
+            release_collections=rel_sample,
+        )
+        self.assertEqual(defs_omitted, ["col_a", "col_b"])  # extra-only collection NOT auto-enabled
+        self.assertIn("col_extra", eff_omitted)
+
+        defs_empty, _, _ = capability_views.resolve_site_collections(
+            site={"schema": "gx.site_access/2", "default_collections": []},
+            release_collections=rel_sample,
+        )
+        self.assertEqual(defs_empty, [])
+
+        defs_denied, eff_denied, deny_map = capability_views.resolve_site_collections(
+            site={
+                "schema": "gx.site_access/2",
+                "default_collections": ["col_a", "col_b"],
+                "extra_grants": {"col_a": {"org.test.x@1.0.0": ["m-extra@1"]}},
+                "deny": {"col_a": ["m-b@1", "org.test.x@1.0.0:m-extra@1"], "col_b": ["*"]},
+            },
+            release_collections=rel_sample,
+        )
+        self.assertEqual(defs_denied, ["col_a"])  # col_b denied via "*"
+        self.assertEqual(eff_denied["col_a"], {"org.test.p@1.0.0": ["m-a@1"]})
+        self.assertEqual(eff_denied["col_b"], {})
+        self.assertIn("*", deny_map["col_b"])
+
+        # 16d. Yeast @2 archival preserves @3 selection (0 selection_required) & bglb-retrospective@1 is in cpu_analysis
+        default_cols, effective, _ = capability_views.resolve_site_collections()
+        self.assertIn("cpu_analysis", default_cols)
+        cpu_methods = {m for ms in effective["cpu_analysis"].values() for m in ms}
+        self.assertIn("bglb-retrospective@1", cpu_methods)
+        pub_db_methods = {m for ms in effective["public_databases"].values() for m in ms}
+        for yeast_fam in ("yeast-enzyme-mcp", "yeast-reaction-index", "yeast-uniprot-record"):
+            self.assertNotIn(f"{yeast_fam}@2", pub_db_methods)
+            self.assertIn(f"{yeast_fam}@3", pub_db_methods)
+            scope_new = {
+                "enabled": {f"{yeast_fam}@3"},
+                "selectable": set(),
+                "disabled": set(),
+                "is_banned": lambda _c: False,
+                "unavailable": set(),
+                "pi_method_groups": {"public_databases": [f"{yeast_fam}@3"], "*": [f"{yeast_fam}@3"]},
+            }
+            for formal_on in (False, True):
+                res, choices, err, rec = version_routing.resolve_with_receipt(
+                    yeast_fam, scope_new, flag_overrides={upgrade_flags.FLAG_FORMAL_VERSION_ROUTING: formal_on},
+                )
+                self.assertIsNone(err)
+                self.assertEqual(choices, [])
+                self.assertEqual(res, f"{yeast_fam}@3")
+                self.assertEqual(rec["resolution_source"], "single_authorized_version")
+
+        # 16e. Legacy runs with pi_method_groups=None use active default collections; {} and {"*": ...} do NOT fall back
+        site_defaults = atomic_select._site_access_default_versions()
+        self.assertIn("yeast-enzyme-mcp@3", site_defaults.get("yeast-enzyme-mcp", set()))
+        self.assertNotIn("yeast-enzyme-mcp@2", site_defaults.get("yeast-enzyme-mcp", set()))
+        for empty_groups in ({}, {"*": ["yeast-enzyme-mcp@2", "yeast-enzyme-mcp@3"]}):
+            scope_no_fallback = {
+                "enabled": {"yeast-enzyme-mcp@2", "yeast-enzyme-mcp@3"},
+                "selectable": set(),
+                "disabled": set(),
+                "is_banned": lambda _c: False,
+                "unavailable": set(),
+                "pi_method_groups": empty_groups,
+            }
+            res_nf, choices_nf, err_nf, _ = version_routing.resolve_with_receipt(
+                "yeast-enzyme-mcp", scope_no_fallback,
+                flag_overrides={upgrade_flags.FLAG_FORMAL_VERSION_ROUTING: False},
+            )
+            self.assertIsNone(res_nf)
+            self.assertEqual(err_nf, "selection_required")
+            self.assertEqual(choices_nf, ["yeast-enzyme-mcp@2", "yeast-enzyme-mcp@3"])
+
+        # 16f. Synthetic bad release template (missing collection from default_collections & deny) caught by invariant
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = Path(tmp) / "cfg"
+            cfg.mkdir()
+            for fname in ("workflow_packages.json", "version_routing.json", "science_site_access.json"):
+                (cfg / fname).write_text((HARNESS_ROOT / "config" / fname).read_text(encoding="utf-8"), encoding="utf-8")
+            bad_ssa = json.loads((cfg / "science_site_access.json").read_text(encoding="utf-8"))
+            bad_ssa["default_collections"] = [c for c in bad_ssa["default_collections"] if c != "rna_aptamer_design"]
+            (cfg / "science_site_access.json").write_text(json.dumps(bad_ssa, indent=2), encoding="utf-8")
+            probs = catalog_invariants.release_catalog_problems(config_dir=cfg)
+            self.assertTrue(any("rna_aptamer_design" in p for p in probs), probs)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -62,8 +62,12 @@ def hydro_release(base):
             receipt=product_cli(stage,"plugin","verify",package_id)
             if receipt["failures"] or receipt["plugins"][0]["sha256"] != pin:
                 raise ValueError(f"Cannot run {package_id}")
-            policy["cpu_analysis"][package_id]=[cap["capability_id"]+"@"+cap["version"]]
-            receipts.append({"provider":package_id,"sha256":pin,"methods":policy["cpu_analysis"][package_id]})
+            methods_list = [cap["capability_id"]+"@"+cap["version"]]
+            if policy.get("schema") == "gx.site_access/2":
+                policy.setdefault("extra_grants", {}).setdefault("cpu_analysis", {})[package_id] = methods_list
+            else:
+                policy.setdefault("cpu_analysis", {})[package_id] = methods_list
+            receipts.append({"provider":package_id,"sha256":pin,"methods":methods_list})
         write(policy_file,policy)
         code = hashlib.sha256()
         for path in sorted((stage/"gx-h/gx_core").rglob("*.py")):

@@ -265,7 +265,8 @@ def start(conn, spec, *, run_key, current):
     from . import v62_catalog, v621_policy
 
     from . import capability_views
-    method_scope = capability_views.freeze_scope(spec)
+    resolved_site = capability_views.resolve_site_collections()
+    method_scope = capability_views.freeze_scope(spec, resolved_site=resolved_site)
     policy = v621_policy.admit(spec)
     catalog_spec = ({**spec, **method_scope, "discovery_policy": capability_views.DISCOVERY_POLICY}
                     if method_scope is not None else spec)
@@ -280,7 +281,9 @@ def start(conn, spec, *, run_key, current):
         inputs["harness_policy"] = spec["harness_policy"]
     if spec.get("harness_policy") == harness_policy.VERSION and method_scope is not None:
         from . import pi_method_scope
-        inputs["pi_method_groups"] = pi_method_scope.freeze_groups(method_scope["capability_options"], public)
+        inputs["pi_method_groups"] = pi_method_scope.freeze_groups(
+            method_scope["capability_options"], public, collections=resolved_site[1],
+        )
         inputs["method_scope_policy"] = pi_method_scope.for_start(spec)
         if spec.get("disabled_capabilities") or spec.get("paused_capabilities"):
             inputs["pi_disabled_capabilities"] = pi_method_scope.freeze_disabled(

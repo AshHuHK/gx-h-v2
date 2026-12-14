@@ -336,13 +336,18 @@ class Wave3MacrocycleOverhaulTests(unittest.TestCase):
                         gpu.get("scope"), allowed_gpu_scopes,
                         f"{mf.name} declares disallowed gpu.scope={gpu.get('scope')!r}",
                     )
+        from gx_core.p0 import capability_views
         wp = json.loads((config.CONFIG_DIR / "workflow_packages.json").read_text())
         ssa = json.loads((config.CONFIG_DIR / "science_site_access.json").read_text())
+        self.assertEqual(ssa.get("schema"), capability_views.SITE_ACCESS_V2_SCHEMA)
+        default_cols, effective, _ = capability_views.resolve_site_collections()
         for coll in ("macrocycle_design", "fold_orthogonal", "protein_design"):
+            self.assertIn(coll, default_cols)
+            self.assertNotIn(coll, ssa, f"gx.site_access/2 must not duplicate collection mirror {coll}")
             self.assertEqual(
                 wp["research_method_collections"][coll],
-                ssa[coll],
-                f"Collection parity mismatch between workflow_packages.json and science_site_access.json for {coll}",
+                effective[coll],
+                f"Resolved collection mismatch against workflow_packages.json for {coll}",
             )
 
     def test_07_pending_v6_nodes_with_list_inputs_does_not_crash(self):

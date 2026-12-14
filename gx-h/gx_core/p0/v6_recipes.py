@@ -154,13 +154,15 @@ def prepare(conn, run_id, arguments):
         if source_grant is None:
             raise SchemaInvalid("The source Job has no frozen method grant")
         provider_pins[spec["capability"]] = provider_pin(source_grant)
-        ports = v6_jobs._ports(spec)
+        from ..capabilities import contract as capability_contract
+        spec_edges = capability_contract.spec_input_edges(spec)
         selected = []
         dependencies = {node_slots[dep] for dep in spec["depends_on"]}
-        for index, ref in enumerate(spec["inputs"]):
+        for edge in spec_edges:
+            ref = edge.ref
             if ref in node_slots:
                 _, producer, _, inventory = proofs[ref]
-                name = ports.get(index)
+                name = edge.output
                 if name is None:
                     matches = [row for row in inventory if row["artifact_ref"] == producer["result_ref"]]
                     if len(matches) != 1:
@@ -197,11 +199,17 @@ def prepare(conn, run_id, arguments):
                       "parameters": spec["parameters"], "question": (
                           f"Apply {spec['capability']} to the named inputs of this Goal."
                           if enriched else spec["question"])})
-        # Preserve the compact role order of a named call. Omitted optional slots
-        # cannot be recovered from a list of artifacts or numeric output selectors.
-        roles = spec.get("input_role_order")
+        # Preserve the compact role order and non-explicit edge origins of a named call
+        # (including grouped {inputs.json} roles and default_from provenance).
+        roles = (
+            [e.role for e in spec_edges]
+            if (spec.get("input_edges") or spec.get("input_role_order"))
+            else None
+        )
         if roles and len(roles) == len(selected):
             steps[-1]["input_role_order"] = roles
+            if any(e.origin != "explicit" for e in spec_edges):
+                steps[-1]["input_edge_origins"] = [e.origin for e in spec_edges]
         if gate := spec.get("evidence_gate"):
             steps[-1]["evidence_gate"] = recipe_stages.capture_gate(gate, proofs, node_slots, external)
         sources[slot] = {"node_id": nid, "job_id": node["job_id"], "completion_sha256": proof["manifest_hash"]}
@@ -351,9 +359,16 @@ def _calibration_match(conn, run_id, step, bindings, source):
     assets = ArtifactService(conn)
     entries = []
     refs = [bindings[port["input"]] for port in step["inputs"]]
+    cal_edges = step.get("input_edges")
+    if cal_edges is None and step.get("input_role_order") and step.get("input_edge_origins"):
+        cal_edges = [
+            {"role": r, "ref": ref, "seq": i, "origin": orig}
+            for i, (r, ref, orig) in enumerate(zip(step["input_role_order"], refs, step["input_edge_origins"], strict=True))
+        ]
     try:
         inputs, params = v6_jobs.bind_inputs(conn, run_id, cap, method, refs, step["parameters"], writable=False,
-                                             input_role_order=step.get("input_role_order"))
+                                             input_role_order=step.get("input_role_order"),
+                                             input_edges=cal_edges)
     except ScopeDenied:
         # A binder that must publish a derived input can materialize it in a fresh Job.
         return False
@@ -496,14 +511,36 @@ def instantiate(conn, run_id, arguments, *, visible_refs=None):
             raise ScopeDenied("This archived Goal has no macro research policy")
         answer = v6_macro_recipes.expand(conn, run_id, definition, row["digest"], arguments, answer, visible_refs=visible_refs)
     # Stage and macro expansion still operate on positional edges. At the callback
-    # boundary, use the existing named shorthand only when the source saved roles.
-    named = {alias[step["slot"]]: step["input_role_order"] for step in steps if step.get("input_role_order")}
+    # boundary, emit ordered [{role, ref, output?}] arrays for named steps so native
+    # canonical_json(sort_keys=True) NEVER reorders grouped roles and default_from edges
+    # stay derived rather than turning into explicit caller inputs.
+    named_meta = {
+        alias[step["slot"]]: (step["input_role_order"], step.get("input_edge_origins"))
+        for step in steps
+        if step.get("input_role_order")
+    }
     for op in answer["ops"]:
-        if roles := named.get(op["node"]):
+        meta = named_meta.get(op["node"])
+        if meta is not None:
+            roles, origins = meta
             if (not isinstance(roles, list) or len(roles) != len(op["inputs"])
                     or not all(isinstance(role, str) for role in roles) or len(set(roles)) != len(roles)):
                 raise SchemaInvalid("Recipe input roles must identify each occurrence exactly once")
-            op["inputs"] = dict(zip(roles, op["inputs"], strict=True))
+            port_map = {
+                p["index"]: p["output"]
+                for p in (op.get("input_ports") or ())
+                if isinstance(p, dict) and type(p.get("index")) is int and isinstance(p.get("output"), str)
+            }
+            ordered_items = []
+            for idx, (role, ref) in enumerate(zip(roles, op["inputs"], strict=True)):
+                if isinstance(origins, list) and idx < len(origins) and str(origins[idx]).startswith("default_from:"):
+                    continue
+                item = {"role": role, "ref": ref}
+                if idx in port_map:
+                    item["output"] = port_map[idx]
+                ordered_items.append(item)
+            op["inputs"] = ordered_items
+            op.pop("input_ports", None)
     return answer
 
 

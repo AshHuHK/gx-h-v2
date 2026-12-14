@@ -198,11 +198,13 @@ def at_admission(conn, rid, node_id):
             (node_id,rid)).fetchone()
     if not row:
         return None
+    from ..capabilities import contract as capability_contract
     definition, spec = map(json.loads, row)
     evaluation = definition["evaluation"]
     step = next(s for s in definition["steps"] if s["slot"] == evaluation["step"])
-    index = step["inputs"].index({"input":evaluation["holdout_input"]})
-    return {**evaluation, **assessment(conn, rid, definition, spec["inputs"][index])}
+    index = step["inputs"].index({"input": evaluation["holdout_input"]})
+    edges = capability_contract.spec_input_edges(spec)
+    return {**evaluation, **assessment(conn, rid, definition, edges[index].ref)}
 
 
 def admitted(conn, node_id):

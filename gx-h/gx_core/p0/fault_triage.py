@@ -311,10 +311,12 @@ def analyze_slot_misbinding(
     *,
     requested_named: Mapping[str, str] | None = None,
     branch_governed: Mapping[str, Mapping[str, Any]] | None = None,
+    edge_origins: Mapping[str, str | None] | None = None,
 ) -> list[dict[str, Any]]:
     """Detect both explicit requested-vs-bound slot mismatches and kind-vs-slot misbindings."""
     mismatches: list[dict[str, Any]] = []
     bound = dict(bound_slots or {})
+    origins = dict(edge_origins or {})
 
     # 1. Exact requested_named[R] vs resolved bound_slots[R] check (hard invariant!)
     if requested_named:
@@ -332,18 +334,20 @@ def analyze_slot_misbinding(
                     "requested_landed_in_slots": actual_slots,
                 })
 
-    # 2. Kind-vs-slot misbinding diagnostic (catches pre-fix mis-slotted positional receipts!)
+    # 2. Kind-vs-slot misbinding diagnostic (catches legacy positional slot swaps without guessing
+    #    on contract-defaulted / authorized-lookup slots).
     if not mismatches and len(bound) >= 2:
         inferred_by_slot = {
             slot: infer_role_from_artifact(conn, run_id, ref)
             for slot, ref in bound.items()
         }
         for slot, ref in bound.items():
+            if origins.get(slot) not in (None, "explicit"):
+                continue
+            if requested_named and slot not in requested_named:
+                continue
             inferred = inferred_by_slot.get(slot)
             if not inferred or inferred == slot:
-                continue
-            # Ignore intentional optional-role fallback where a slot duplicates target_spec
-            if ref == bound.get("target_spec") and slot in ("parent_cohort", "evaluation_criteria", "target_msa", "target_msa_data"):
                 continue
             if inferred in bound and inferred_by_slot.get(inferred) != inferred:
                 mismatches.append({
@@ -413,6 +417,7 @@ def reconcile_and_record(
     bound_slots: Mapping[str, str],
     resolved_requested: Mapping[str, str] | None = None,
     edge_conflicts=(),
+    edge_origins: Mapping[str, str | None] | None = None,
     persist: bool = True,
 ) -> tuple[dict[str, Any], list[dict[str, Any]]]:
     """Build and persist the three-way slot reconciliation ledger before Job submission."""
@@ -438,6 +443,7 @@ def reconcile_and_record(
         bound_slots,
         requested_named=req_map,
         branch_governed=gov_summary,
+        edge_origins=edge_origins,
     )
     for conflict in edge_conflicts:
         role = conflict["role"]

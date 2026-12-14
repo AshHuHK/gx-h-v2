@@ -58,7 +58,8 @@ def _binding(conn, rid, spec, pins, pending=None):
             pins["sources"][ref] = sha
     inputs, params = v6_jobs.bind_inputs(
         conn, rid, spec["capability"], view, list(refs), spec["parameters"], writable=False,
-        module_binding=local, graph_inputs=edges, input_role_order=spec.get("input_role_order"))
+        module_binding=local, graph_inputs=edges, input_role_order=spec.get("input_role_order"),
+        input_edges=spec.get("input_edges"))
     subscription = v6_jobs.condition_parameters(conn, rid, spec["branch"], spec, local, params, [], {})
     if any(v.get("unit_status", "RESOLVED") != "RESOLVED"
            for v in (subscription or {}).get("subscribed", {}).values()):

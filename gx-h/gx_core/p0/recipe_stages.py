@@ -86,10 +86,12 @@ def _linked(conn, definition, child, points, evaluations):
         outputs = {o["name"]:o for o in action["outputs"]}
         if (any(action[k] != s[k] for k in ("capability","method_digest","parameters"))
                 or ports != action["inputs"] or {mapping[p] for p in s["depends_on"]} != set(action["depends_on"])
+                or action.get("input_role_order") != s.get("input_role_order")
+                or action.get("input_edge_origins") != s.get("input_edge_origins")
                 or any(any(outputs.get(o["name"],{}).get(k) != v for k,v in o.items()) for o in s["outputs"])
                 or definition.get("provider_pins",{}).get(s["capability"]) != doc.get("provider_pins",{}).get(s["capability"])
                 or action.get("evidence_gate") != (_gate_mapping(s["evidence_gate"],mapping,inputs) if "evidence_gate" in s else None)):
-            raise SchemaInvalid("A nested step must reproduce its pinned procedure, named ports and filter")
+            raise SchemaInvalid("A nested step must reproduce its pinned procedure, named roles, ports and filter")
     if doc.get("decision_point"):
         points.append(dict(doc["decision_point"],step=mapping[doc["decision_point"]["step"]]))
     points.extend(dict(p,step=mapping[p["step"]]) for p in doc.get("decision_points",[]))
@@ -173,6 +175,110 @@ def bound_ops(conn, run_id, doc, digest, args, answer):
     answer.pop("submission",None)
 
 
+def step_input_match(step, spec, *, conn=None, parents=None, bindings=None, nodes=None):
+    """Single canonical matcher for a saved recipe step's ordered inputs, roles, origins, and ports.
+
+    Shared by verify_commission (adoption) and v6_macro_recipes._bound_nodes (resume/rebind).
+    - Saved named step (`input_role_order` present): enforces exact role and edge-origin alignment.
+    - Saved positional step (`input_role_order` absent): positional-to-positional keeps historical
+      compatibility; a named candidate matches ONLY when its explicit role order equals the exact
+      positional role sequence provable from the pinned capability manifest (zero silent role drift).
+    """
+    from ..capabilities import contract as capability_contract, registry
+    from . import v6_jobs
+
+    edges = capability_contract.spec_input_edges(spec)
+    saved_inputs = step["inputs"]
+    if len(edges) != len(saved_inputs):
+        return False, "The adopted stage must use the saved dependency and input slots", {}
+
+    actual_roles = (
+        [e.role for e in edges]
+        if (spec.get("input_edges") or spec.get("input_role_order"))
+        else None
+    )
+    saved_roles = step.get("input_role_order")
+    if saved_roles is not None:
+        if actual_roles != list(saved_roles):
+            return (
+                False,
+                f"Adopted stage input roles {actual_roles} differ from saved recipe roles {list(saved_roles)}",
+                {
+                    "reason": "recipe_step_role_mismatch",
+                    "step": step.get("slot"),
+                    "expected_roles": list(saved_roles),
+                    "actual_roles": actual_roles,
+                },
+            )
+        saved_origins = step.get("input_edge_origins")
+        if saved_origins is not None:
+            actual_origins = [e.origin for e in edges]
+            if actual_origins != list(saved_origins):
+                return (
+                    False,
+                    f"Adopted stage input origins {actual_origins} differ from saved recipe origins {list(saved_origins)}",
+                    {
+                        "reason": "recipe_step_origin_mismatch",
+                        "step": step.get("slot"),
+                        "expected_origins": list(saved_origins),
+                        "actual_origins": actual_origins,
+                    },
+                )
+    elif actual_roles is not None:
+        # Cross-syntax: saved step was positional (no recorded roles), candidate is named.
+        # Allow ONLY when the pinned capability manifest proves exact positional role equivalence
+        # and every candidate edge is explicit.
+        from ..errors import GxError
+
+        expected_pos_roles = None
+        if conn is not None:
+            try:
+                view = registry.candidate(conn, step["capability"])
+                expected_pos_roles = v6_jobs._roles(view["manifest"], len(saved_inputs))
+            except (GxError, KeyError, ValueError):
+                expected_pos_roles = None
+        derived_roles = {e.role: e.origin for e in edges if e.origin != "explicit"}
+        if expected_pos_roles is None or actual_roles != expected_pos_roles or derived_roles:
+            if actual_roles == expected_pos_roles and derived_roles:
+                derived_desc = ", ".join(f"{r} ({orig})" for r, orig in derived_roles.items())
+                msg = (
+                    f"Named submission derived {derived_desc} instead of supplying explicit positional inputs "
+                    f"{expected_pos_roles}; supply {sorted(derived_roles)} explicitly."
+                )
+            else:
+                msg = f"Named input roles {actual_roles} do not match saved positional recipe roles {expected_pos_roles}"
+            return (
+                False,
+                msg,
+                {
+                    "reason": "recipe_step_role_mismatch",
+                    "step": step.get("slot"),
+                    "expected_roles": expected_pos_roles,
+                    "actual_roles": actual_roles,
+                    **({"derived_roles": derived_roles} if derived_roles else {}),
+                },
+            )
+
+    ports = {i: e.output for i, e in enumerate(edges) if e.output is not None}
+    expected_ports = {i: p["output"] for i, p in enumerate(saved_inputs) if "step" in p}
+    if ports != expected_ports:
+        return False, "The adopted stage uses a different named data port", {}
+
+    for i, p in enumerate(saved_inputs):
+        ref = edges[i].ref
+        if "step" in p:
+            if parents is not None and ref != parents.get(p["step"]):
+                return False, "Bind the stage's named materials and data ports to this Goal", {}
+        elif "input" in p:
+            if bindings is not None:
+                if ref != bindings.get(p["input"]):
+                    return False, "Bind the stage's named materials and data ports to this Goal", {}
+            elif nodes is not None and ref in nodes:
+                return False, "Bind the stage's named materials and data ports to this Goal", {}
+
+    return True, None, {}
+
+
 def verify_commission(conn, run_id, definition, spec, nodes):
     """A citation to an immutable recipe carries its actual procedure on native submission."""
     if evaluation := definition.get("evaluation"):
@@ -186,15 +292,11 @@ def verify_commission(conn, run_id, definition, spec, nodes):
         if parent.get("recipe") != mark["recipe"] or parent.get("digest") != mark["digest"] or parent.get("step") in parents:
             raise SchemaInvalid("The adopted dependency must identify its performed recipe slot")
         parents[parent["step"]] = nid
-    if set(parents) != set(step["depends_on"]) or len(spec["inputs"]) != len(step["inputs"]):
+    if set(parents) != set(step["depends_on"]):
         raise SchemaInvalid("The adopted stage must use the saved dependency and input slots")
-    ports = {p["index"]:p["output"] for p in spec.get("input_ports", ())}
-    expected_ports = {i:p["output"] for i,p in enumerate(step["inputs"]) if "step" in p}
-    if ports != expected_ports:
-        raise SchemaInvalid("The adopted stage uses a different named data port")
-    for i,p in enumerate(step["inputs"]):
-        if ("step" in p and spec["inputs"][i] != parents[p["step"]]) or ("input" in p and spec["inputs"][i] in nodes):
-            raise SchemaInvalid("Bind the stage's named materials and data ports to this Goal")
+    ok, msg, details = step_input_match(step, spec, conn=conn, parents=parents, nodes=nodes)
+    if not ok:
+        raise SchemaInvalid(msg, details=details or None)
     gate = spec.get("evidence_gate")
     template = step.get("evidence_gate")
     if bool(gate) != bool(template):

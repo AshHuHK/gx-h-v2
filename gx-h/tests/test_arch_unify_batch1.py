@@ -428,7 +428,11 @@ class MethodContractCompilerTests(unittest.TestCase):
             ("protenix-20250630-macrocycle-cofold-eval@5",
              {"evaluation_criteria": "target_spec", "target_msa": "target_spec", "parent_cohort": "target_spec"}),
             ("macrocycle-stage1-filter@8", {"parent_cohort": "target_spec"}),
-            ("rosetta-interface-filter@4", {"candidate_cohort": "target_spec"}),
+            # Per Claude G-225 empirical bind check: rosetta-interface-filter@2 defaults candidate_cohort
+            # under default params, while @3/@4 require candidate_cohort under default derived_candidate!
+            ("rosetta-interface-filter@2", {"candidate_cohort": "target_spec"}),
+            ("rosetta-interface-filter@3", {}),
+            ("rosetta-interface-filter@4", {}),
             ("rosetta-macrocycle-bridge@1", {"sequence_cohort": "target_spec"}),
             ("eval-enzyme-holo@3", {"apo_structure": "fold_provenance"}),
             ("enzyme-epistasis-review@5", {"single_site_a": "measurements", "single_site_b": "measurements"}),

@@ -1781,16 +1781,45 @@ def _classify_named_artifact(kind: str | None, rel_path: str | None) -> str | No
     return None
 
 
+def _bundle_source_refs(bundle: Mapping[str, Any]) -> set[str]:
+    """Collect every artifact reference cited as evidence basis anywhere in a report bundle."""
+    refs: set[str] = set()
+    for src in bundle.get("sources") or ():
+        if isinstance(src, Mapping) and isinstance(src.get("artifact_ref"), str) and src["artifact_ref"]:
+            refs.add(src["artifact_ref"])
+    for ref in bundle.get("artifact_refs") or ():
+        if isinstance(ref, str) and ref:
+            refs.add(ref)
+    for finding in bundle.get("findings") or ():
+        if isinstance(finding, Mapping):
+            for ref in finding.get("source_refs") or ():
+                if isinstance(ref, str) and ref:
+                    refs.add(ref)
+    stmt = bundle.get("researcher_statement")
+    if isinstance(stmt, Mapping):
+        f = stmt.get("finding")
+        if isinstance(f, Mapping):
+            for ref in f.get("source_refs") or ():
+                if isinstance(ref, str) and ref:
+                    refs.add(ref)
+    return refs
+
+
 def _extract_constraints(
     conn: sqlite3.Connection,
     run_id: str,
     bundle: dict[str, Any],
     visible_refs: set[str],
     assets: ArtifactService,
+    *,
+    complete_basis: bool = True,
 ) -> tuple[dict[str, Any], list[str]]:
     found: dict[str, Any] = {}
     critical_refs: list[str] = []
-    _scan_constraints(bundle, found)
+    # Only scan bundle-level synthesized fields when every artifact backing the report is
+    # visible to this seat; otherwise extract strictly from individually authorized source artifacts.
+    if complete_basis or not visible_refs:
+        _scan_constraints(bundle, found)
 
     shas: dict[str, str] = {}
     if isinstance(found.get("artifact_shas"), dict):
@@ -1900,18 +1929,35 @@ def _extract_constraints(
     return found, list(dict.fromkeys(critical_refs))
 
 
-def _finding_excerpt(bundle: dict[str, Any]) -> tuple[str, list[str]]:
+def _finding_excerpt(
+    bundle: dict[str, Any],
+    *,
+    visible_refs: set[str] | None = None,
+    complete_basis: bool = True,
+) -> tuple[str, list[str]]:
+    def _section_allowed(source_refs: Any) -> bool:
+        if not visible_refs:
+            return True
+        if isinstance(source_refs, list) and source_refs:
+            return all(isinstance(r, str) and r in visible_refs for r in source_refs)
+        return complete_basis
+
     for finding in bundle.get("findings", ()):
         if isinstance(finding, dict) and isinstance(finding.get("text"), str) and finding["text"].strip():
-            return _excerpt(finding["text"], 220), finding.get("source_refs", [])
+            f_refs = finding.get("source_refs", [])
+            if _section_allowed(f_refs):
+                return _excerpt(finding["text"], 220), f_refs
     stmt = bundle.get("researcher_statement")
     if isinstance(stmt, dict):
         f = stmt.get("finding")
         if isinstance(f, dict) and isinstance(f.get("text"), str) and f["text"].strip():
-            return _excerpt(f["text"], 220), f.get("source_refs", [])
-    for gap in bundle.get("gaps", ()):
-        if isinstance(gap, str) and gap.strip():
-            return _excerpt(gap, 220), []
+            f_refs = f.get("source_refs", [])
+            if _section_allowed(f_refs):
+                return _excerpt(f["text"], 220), f_refs
+    if complete_basis or not visible_refs:
+        for gap in bundle.get("gaps", ()):
+            if isinstance(gap, str) and gap.strip():
+                return _excerpt(gap, 220), []
     return "", []
 
 
@@ -2130,62 +2176,103 @@ def build_pinned_handoff_header(
         return loaded_bundle
 
     # Identify reports authorized for this scope.
-    report_rows: list[tuple[str, str]] = []  # (module_instance_id, report_ref)
+    report_rows: list[tuple[str, str, set[str], bool]] = []  # (module_instance_id, report_ref, basis_refs, explicit)
     if _has_table(conn, "v62_module_reports") and _has_table(conn, "v62_modules"):
         if scope == "run":
             from . import v62_reports
 
             for row in v62_reports._released_rows(conn, run_id, through_cursor):
-                report_rows.append((row["module_instance_id"], row["report_ref"]))
+                rcpt = {}
+                if row["receipt_json"]:
+                    try:
+                        rcpt = json.loads(row["receipt_json"])
+                    except ValueError:
+                        rcpt = {}
+                basis = {s for s in (rcpt.get("source_refs") or ()) if isinstance(s, str) and s}
+                report_rows.append((row["module_instance_id"], row["report_ref"], basis, True))
         elif scope.startswith("module:"):
             own_mid = scope.removeprefix("module:")
-            explicit_report_refs = visible_refs | upstream_refs
+            own_mod = conn.execute(
+                "SELECT module_instance_id,goal_version,grant_json FROM v62_modules "
+                "WHERE run_id=? AND module_instance_id=?",
+                (run_id, own_mid),
+            ).fetchone()
+            own_grant = {}
+            if own_mod and own_mod["grant_json"]:
+                try:
+                    own_grant = json.loads(own_mod["grant_json"])
+                except ValueError:
+                    own_grant = {}
+            own_isolated = own_grant.get("communication") == "isolated"
+            own_goal_version = own_mod["goal_version"] if own_mod else brief.get("goal_version")
+            # Separate true whole-report grants (in visible_refs) from single-artifact provenance
+            # pointers (upstream_report_refs from publication.report_ref). A provenance pointer is
+            # NEVER a whole-report grant and MUST pass both-sides isolation, goal_version, cursor,
+            # and per-section complete-basis checks.
             seen_reports: set[str] = set()
-            if explicit_report_refs or visible_refs:
+            if visible_refs or upstream_refs:
                 for row in conn.execute(
-                    "SELECT module_instance_id,report_ref,receipt_json FROM v62_module_reports "
-                    "WHERE run_id=? ORDER BY rowid",
+                    "SELECT r.module_instance_id,r.report_ref,r.receipt_json,m.goal_version,m.grant_json "
+                    "FROM v62_module_reports r JOIN v62_modules m USING(module_instance_id,run_id) "
+                    "WHERE r.run_id=? ORDER BY r.rowid",
                     (run_id,),
                 ):
                     r_mid = row["module_instance_id"]
                     r_ref = row["report_ref"]
                     if not r_ref or r_ref in seen_reports:
                         continue
-                    matched = r_ref in explicit_report_refs
-                    if not matched and visible_refs and r_mid != own_mid:
-                        if row["receipt_json"]:
+                    rcpt = {}
+                    if row["receipt_json"]:
+                        try:
+                            rcpt = json.loads(row["receipt_json"])
+                        except ValueError:
+                            rcpt = {}
+                    ev_id = rcpt.get("event_id")
+                    if ev_id is None and through_cursor is not None and _has_table(conn, "events"):
+                        ev_row = conn.execute(
+                            "SELECT MAX(event_id) FROM events WHERE run_id=? AND subject_id=? "
+                            "AND json_extract(payload_json,'$.report_ref')=?",
+                            (run_id, r_mid, r_ref),
+                        ).fetchone()
+                        if ev_row and ev_row[0] is not None:
+                            ev_id = int(ev_row[0])
+                    explicitly_granted = r_ref in visible_refs
+                    provenance_hint = r_ref in upstream_refs
+                    if through_cursor is not None and type(ev_id) is int and ev_id > through_cursor:
+                        continue
+                    rcpt_sources = {
+                        s for s in (rcpt.get("source_refs") or ()) if isinstance(s, str) and s
+                    }
+                    b_doc = _load_bundle(r_ref)
+                    all_sources = rcpt_sources | (_bundle_source_refs(b_doc) if b_doc else set())
+                    matched = explicitly_granted
+                    if not matched and (visible_refs or provenance_hint) and r_mid != own_mid:
+                        # Both sibling discovery AND single-artifact provenance hints MUST satisfy:
+                        # both sides non-isolated, matching goal_version, and at least one authorized
+                        # section/artifact (per-section complete-basis trimming below drops any
+                        # section citing an ungranted artifact and omits the entry if empty).
+                        author_grant = {}
+                        if row["grant_json"]:
                             try:
-                                rcpt = json.loads(row["receipt_json"])
+                                author_grant = json.loads(row["grant_json"])
                             except ValueError:
-                                rcpt = {}
-                            rcpt_sources = {
-                                s for s in (rcpt.get("source_refs") or ()) if isinstance(s, str) and s
-                            }
-                            if rcpt_sources.intersection(visible_refs):
-                                matched = True
-                        if not matched:
-                            b_doc = _load_bundle(r_ref)
-                            if b_doc:
-                                b_refs = {
-                                    src["artifact_ref"]
-                                    for src in (b_doc.get("sources") or ())
-                                    if isinstance(src, dict) and isinstance(src.get("artifact_ref"), str)
-                                }
-                                b_refs.update(
-                                    ref
-                                    for ref in (b_doc.get("artifact_refs") or ())
-                                    if isinstance(ref, str) and ref
-                                )
-                                if b_refs.intersection(visible_refs):
-                                    matched = True
+                                author_grant = {}
+                        author_isolated = author_grant.get("communication") == "isolated"
+                        if (
+                            not own_isolated
+                            and not author_isolated
+                            and (own_goal_version is None or row["goal_version"] == own_goal_version)
+                            and (provenance_hint or all_sources.intersection(visible_refs))
+                        ):
+                            matched = True
                     if matched:
                         seen_reports.add(r_ref)
-                        report_rows.append((r_mid, r_ref))
+                        report_rows.append((r_mid, r_ref, all_sources, explicitly_granted))
 
     handoff_index = {h["report_ref"]: h for h in report_handoffs(conn, run_id)}
 
     # Order newest reports first so tail-trimming keeps the freshest handoffs.
-    for mid, report_ref in reversed(report_rows):
+    for mid, report_ref, row_basis, explicitly_granted in reversed(report_rows):
         mod = conn.execute(
             "SELECT module_instance_id,module_id,scope,status FROM v62_modules "
             "WHERE run_id=? AND module_instance_id=?",
@@ -2207,8 +2294,18 @@ def build_pinned_handoff_header(
             report_status = mod["status"]
 
         bundle = _load_bundle(report_ref)
-        constraints, critical = _extract_constraints(conn, run_id, bundle, visible_refs, assets)
-        excerpt, finding_refs = _finding_excerpt(bundle)
+        report_basis = row_basis | (_bundle_source_refs(bundle) if bundle else set())
+        complete_basis = (not visible_refs) or (not report_basis) or (report_basis <= visible_refs)
+        constraints, critical = _extract_constraints(
+            conn, run_id, bundle, visible_refs, assets, complete_basis=complete_basis
+        )
+        excerpt, finding_refs = _finding_excerpt(
+            bundle, visible_refs=visible_refs, complete_basis=complete_basis
+        )
+        # If a non-explicit sibling report has zero complete-basis authorized findings, constraints,
+        # or delivered artifacts for this seat, omit it completely rather than leaking an empty shell.
+        if not explicitly_granted and not complete_basis and not (excerpt or constraints or critical):
+            continue
         entry = {
             "module_instance_id": mid,
             "module_id": mod["module_id"],

@@ -469,6 +469,7 @@ def prepare(conn, *, run_id, task_id, lease_id, thread_id, turn_id, call_id, dec
     caller_positions: dict[tuple[int, int], int] = {}
     named_inputs_map: dict[str, dict[str, str]] = {}
     node_role_orders = {}
+    node_input_edges: dict[str, list[dict]] = {}
     routing_receipts_map: dict[str, dict] = {}
     diagnostic_help_request = None
     equivalence = False
@@ -502,7 +503,9 @@ def prepare(conn, *, run_id, task_id, lease_id, thread_id, turn_id, call_id, dec
                     decision,
                     scope_info=scope_info,
                     working_plan_policy=wp_policy,
-                    named_inputs_out=named_inputs_map, node_role_orders=node_role_orders,
+                    named_inputs_out=named_inputs_map,
+                    node_role_orders=node_role_orders,
+                    node_input_edges=node_input_edges,
                     source_indices_out=source_indices,
                     caller_positions=caller_positions,
                 )
@@ -736,7 +739,9 @@ def prepare(conn, *, run_id, task_id, lease_id, thread_id, turn_id, call_id, dec
             module=module,
             module_jobs=module_jobs,
             pending_bindings=pending_bindings,
-            watch_citations=watch_citations, node_role_orders=node_role_orders,
+            watch_citations=watch_citations,
+            node_role_orders=node_role_orders,
+            node_input_edges=node_input_edges,
         )
     except SchemaInvalid as exc:
         if scope_info is not None:

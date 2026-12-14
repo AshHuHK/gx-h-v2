@@ -549,15 +549,7 @@ class JobService:
                 details={"manifest_run_id": input_doc.get("run_id"), "run_id": run_id},
             )
         listed = input_doc.get("entries", [])
-        listed_roles = [entry["role"] for entry in listed]
         needed = manifest_mod.staged_roles(manifest, listed)
-        if sorted(listed_roles) != needed:
-            raise SchemaInvalid(
-                f"{capability['capability_version']} takes input role(s) {needed}; the input "
-                f"manifest supplies {sorted(listed_roles)}",
-                details={"needed": needed, "supplied": listed_roles,
-                         "failure_class": "input_or_format"},
-            )
 
         resources = manifest_mod.effective_resources(manifest, request["tighten"])
         self._check_limits(resources)

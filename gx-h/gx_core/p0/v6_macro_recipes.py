@@ -168,13 +168,12 @@ def _bound_nodes(conn, run_id, ref, digest, prefix, branch, slots, bindings):
         step = slots[slot]
         if any(parent not in found for parent in step["depends_on"]):
             continue
-        inputs = [bindings[p["input"]] if "input" in p else found[p["step"]] for p in step["inputs"]]
-        ports = {i: p["output"] for i, p in enumerate(step["inputs"]) if "step" in p}
         dependencies = {found[k] for k in step["depends_on"]}
+        from . import recipe_stages
         for nid, spec in candidates.get(slot, ()):
+            ok, _, _ = recipe_stages.step_input_match(step, spec, conn=conn, parents=found, bindings=bindings)
             if (spec["capability"] != step["capability"] or spec.get("parameters", {}) != step["parameters"]
-                    or spec["inputs"] != inputs or set(spec["depends_on"]) != dependencies
-                    or {p["index"]:p["output"] for p in spec.get("input_ports", [])} != ports):
+                    or set(spec["depends_on"]) != dependencies or not ok):
                 continue
             if slot in found:
                 raise SchemaInvalid("This prefix identifies multiple accepted graphs; select a new instance prefix")

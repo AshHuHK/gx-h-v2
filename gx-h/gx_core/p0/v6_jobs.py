@@ -41,6 +41,81 @@ def _tx(conn, run_id, operation):
     return store.transaction(conn, transaction_owner="V6Jobs", operation=operation, run_id=run_id)
 
 
+def compiled_contract(
+    conn,
+    run_id,
+    cap,
+    method_manifest,
+    *,
+    portable_sha256=None,
+    module_binding=None,
+    provider=None,
+    scope_info=None,
+):
+    """Compile the single canonical MethodContract shared by catalog, dispatch, and binding."""
+    from adapters.scientific import legacy_slot_contracts
+    from ..capabilities import contract as capability_contract
+
+    prov_name = None
+    prov_digest = None
+    descriptor = None
+    if module_binding and isinstance(module_binding.get("descriptor"), dict):
+        descriptor = module_binding["descriptor"]
+    elif conn is not None and run_id:
+        descriptor = next(
+            (d for d in goal_plugins.catalog(conn, run_id) if d.get("capability_version") == cap),
+            None,
+        )
+    if descriptor:
+        portable_sha256 = portable_sha256 or descriptor.get("portable_sha256")
+        plugin_doc = descriptor.get("plugin")
+        if isinstance(plugin_doc, dict) and plugin_doc.get("id") and plugin_doc.get("version"):
+            prov_name = f"{plugin_doc['id']}@{plugin_doc['version']}"
+            prov_digest = plugin_doc.get("sha256") or plugin_doc.get("digest")
+    elif scope_info and cap in (scope_info.get("selectable") or {}):
+        choice = scope_info["selectable"][cap]
+        if isinstance(choice, dict):
+            portable_sha256 = portable_sha256 or choice.get("digest") or choice.get("portable_sha256")
+            prov_name = choice.get("provider")
+            prov_digest = choice.get("provider_digest") or choice.get("provider_sha256")
+
+    if provider is None and conn is not None and run_id:
+        provider = goal_plugins.method(conn, run_id, cap, module_binding=module_binding)
+
+    pinned_rules = legacy_slot_contracts.slot_rules_for(
+        cap,
+        provider=prov_name,
+        portable_sha256=portable_sha256,
+        provider_sha256=prov_digest,
+    )
+    has_bind = bool(provider and getattr(provider, "bind", None)) or bool(pinned_rules)
+    has_sc = bool(provider and getattr(provider, "science_contract", None) is not None)
+    if pinned_rules:
+        slot_rules = pinned_rules
+    elif has_bind:
+        slot_rules = legacy_slot_contracts.slot_rules_for_method(
+            cap,
+            method_manifest,
+            provider=prov_name,
+            portable_sha256=portable_sha256,
+            provider_sha256=prov_digest,
+            has_declared_science_contract=has_sc,
+            allow_compat_fallback=True,
+        )
+    else:
+        slot_rules = {}
+
+    return capability_contract.compile_contract(
+        method_manifest,
+        portable_sha256=portable_sha256,
+        provider=prov_name,
+        provider_sha256=prov_digest,
+        has_custom_bind=has_bind,
+        has_declared_science_contract=has_sc,
+        slot_rules=slot_rules,
+    )
+
+
 def _roles(method, count, named_roles=None):
     roles = manifest.ordered_input_roles(method)
     optional = manifest.optional_input_roles(method)
@@ -52,7 +127,19 @@ def _roles(method, count, named_roles=None):
         if not 1 <= extra <= 8:
             raise SchemaInvalid("A grouped capability accepts one to eight additional inputs", details={
                 "declared_input_roles": roles, "additional_input_range": [1, 8], "input_count": count})
-        roles += ["input_" + chr(ord("A") + i) for i in range(extra)]
+        if named_roles is not None and len(named_roles) == count:
+            fixed_set = set(roles)
+            grouped = [r for r in named_roles if r not in fixed_set]
+            if (
+                len(grouped) == extra
+                and len(set(grouped)) == extra
+                and all(isinstance(r, str) and manifest.GROUPED_ROLE.fullmatch(r) for r in grouped)
+            ):
+                roles = [*roles, *grouped]
+            else:
+                roles += ["input_" + chr(ord("A") + i) for i in range(extra)]
+        else:
+            roles += ["input_" + chr(ord("A") + i) for i in range(extra)]
     if len(roles) != count:
         if len(roles) == 0 and count > 0:
             raise SchemaInvalid(
@@ -82,31 +169,25 @@ def _roles(method, count, named_roles=None):
     return roles
 
 
-def _in_declared_order(method, bound):
-    """The roles of a binding in the order its method declares its inputs; any other role follows, by name.
-
-    The order is the method's own, so it is the same however the mapping of the binding was built.
-    """
+def _ordered_roles(method, bound):
+    """Fixed slots in contract order, followed by grouped/extra roles in exact call order (never alphabetical)."""
     declared = [role for role in manifest.ordered_input_roles(method) if role in bound]
-    return [*declared, *sorted(set(bound).difference(declared))]
+    declared_set = set(declared)
+    return [*declared, *(role for role in bound if role not in declared_set)]
 
 
-def _effective_bound_ports(method, actual_bindings, caller_inputs):
-    """Align actual bound role->ref entries with argv_template order, skipping padded optional aliases."""
+def _explicit_bound_ports(method, actual_bindings, edge_origins):
+    """Select explicitly caller-supplied bound ports by edge provenance (no artifact value counting)."""
     if not isinstance(actual_bindings, dict) or not actual_bindings:
         return [], []
-    caller_counts = Counter(caller_inputs)
-    used_counts: Counter[str] = Counter()
-    is_padded_optional = len(actual_bindings) > len(caller_inputs)
-    ordered_items = [(r, actual_bindings[r]) for r in _in_declared_order(method, actual_bindings)]
     bound_roles: list[str] = []
     bound_refs: list[str] = []
-    for r, ref in ordered_items:
-        if is_padded_optional and used_counts[ref] >= caller_counts.get(ref, 0):
+    for role in _ordered_roles(method, actual_bindings):
+        origin = (edge_origins or {}).get(role, "explicit")
+        if origin != "explicit":
             continue
-        bound_roles.append(r)
-        bound_refs.append(ref)
-        used_counts[ref] += 1
+        bound_roles.append(role)
+        bound_refs.append(actual_bindings[role])
     return bound_roles, bound_refs
 
 
@@ -220,13 +301,16 @@ def validate_node(conn, run_id, spec, *, node_ids=(), limits=None, pending_bindi
         return _binding_materials(conn, run_id, spec["branch"], material_dependencies, visible_refs)
 
     deferred = False
+    preflight_edges: dict[str, InputEdge] = {}
     if provider and provider.bind and not any(ref in producers for ref in spec["inputs"]):
         try:
             actual_bindings, _ = bind_inputs(
                 conn, run_id, capability, view, spec["inputs"], parameters, writable=False, module_binding=local,
-                visible_refs=material_scope
+                visible_refs=material_scope, bound_edges=preflight_edges,
+                input_role_order=spec.get("input_role_order"), input_edges=spec.get("input_edges"),
             )
-            bound_roles, bound_refs = _effective_bound_ports(method, actual_bindings, spec["inputs"])
+            edge_origins = {r: (e.origin or "explicit") for r, e in preflight_edges.items()}
+            bound_roles, bound_refs = _explicit_bound_ports(method, actual_bindings, edge_origins)
         except SchemaInvalid as error:
             # Only an omitted material with no current matches may still be
             # produced. Explicit wrong identities and ambiguous matches stand.
@@ -241,9 +325,16 @@ def validate_node(conn, run_id, spec, *, node_ids=(), limits=None, pending_bindi
         except ScopeDenied as error:
             if error.details.get("reason") != "binding_needs_materialization":
                 raise
-    if not bound_roles and not (provider and provider.bind) and len(ordered_roles) >= len(spec["inputs"]):
-        bound_roles = list(spec.get("input_role_order") or ordered_roles[:len(spec["inputs"])])
-        bound_refs = list(spec["inputs"])
+    if not bound_roles and not (provider and provider.bind) and (
+        len(ordered_roles) >= len(spec["inputs"]) or "{inputs.json}" in method["entry"]["argv_template"]
+    ):
+        spec_edges = spec.get("input_edges")
+        if isinstance(spec_edges, list) and len(spec_edges) == len(spec["inputs"]):
+            bound_roles = [e["role"] for e in spec_edges if (e.get("origin") or "explicit") == "explicit"]
+            bound_refs = [spec["inputs"][i] for i, e in enumerate(spec_edges) if (e.get("origin") or "explicit") == "explicit"]
+        else:
+            bound_roles = list(_roles(method, len(spec["inputs"]), spec.get("input_role_order")))
+            bound_refs = list(spec["inputs"])
         for role, ref in zip(bound_roles, bound_refs):
             if ref not in producers:
                 _check_bound_edge(conn, run_id, capability, _bound_edge(capability, method, ref, {
@@ -262,7 +353,8 @@ def validate_node(conn, run_id, spec, *, node_ids=(), limits=None, pending_bindi
         elif not deferred and not any(ref in producers for ref in spec["inputs"]) and not bound_roles:
             try:
                 bind_inputs(conn, run_id, capability, view, spec["inputs"], parameters, writable=False,
-                            module_binding=local, visible_refs=material_scope, input_role_order=spec.get("input_role_order"))
+                            module_binding=local, visible_refs=material_scope,
+                            input_role_order=spec.get("input_role_order"), input_edges=spec.get("input_edges"))
             except ScopeDenied as error:
                 if error.details.get("reason") != "binding_needs_materialization":
                     raise
@@ -390,6 +482,9 @@ def _ports(spec):
                 "input_index": index, "input_count": len(inputs),
                 "correction": "Number inputs from zero and bind at most one named output per position."})
         ports[index] = entry["output"]
+    roles = spec.get("input_role_order")
+    if isinstance(roles, list) and len(roles) == len(inputs) and len(set(roles)) == len(roles):
+        return ports
     if len({(ref, ports.get(i)) for i, ref in enumerate(inputs)}) != len(inputs):
         raise SchemaInvalid("Repeated graph input: select different outputs or supply distinct inputs")
     return ports
@@ -674,6 +769,7 @@ class InputEdge:
     candidate_input_indices: list | None = None
     candidate_input_edges: list | None = None
     projections: list | None = None
+    origin: str | None = None
 
     def record(self):
         """The edge as a request records it: the fields it states."""
@@ -740,16 +836,83 @@ def _check_bound_edge(conn, run_id, cap, edge, *, member_id):
 
 def bind_inputs(conn, run_id, cap, method, refs, parameters, *, writable, module_binding=None, visible_refs=(),
                 condition_inputs=None, science_contract=None, graph_inputs=None, bound_edges=None, input_role_order=None,
-                admission_binding=None):
+                input_edges=None, admission_binding=None):
+    from types import SimpleNamespace
+    from ..capabilities import contract as capability_contract
+
     declared = method["manifest"]
     params = manifest.effective_parameters(declared, parameters)
     provider = goal_plugins.method(conn, run_id, cap, module_binding=module_binding)
+    portable_sha = shipped.portable_digest(method["bundle"]) if isinstance(method, dict) and method.get("bundle") else None
+    mc = compiled_contract(
+        conn,
+        run_id,
+        cap,
+        declared,
+        portable_sha256=portable_sha,
+        module_binding=module_binding,
+        provider=provider,
+    )
     selected = {}
+    edge_origins: dict[str, str] = {}
+    caller_edges: tuple[capability_contract.NamedInputEdge, ...] | None = None
+    if isinstance(input_edges, list) and len(input_edges) == len(refs):
+        caller_edges = tuple(
+            capability_contract.NamedInputEdge(
+                role=str(e["role"]),
+                ref=str(refs[idx]),
+                output=e.get("output") if isinstance(e.get("output"), str) else None,
+                seq=int(e.get("seq", idx)),
+                origin=str(e.get("origin") or "explicit"),
+                source_ref=e.get("source_ref") if isinstance(e.get("source_ref"), str) else None,
+            )
+            for idx, e in enumerate(input_edges)
+            if isinstance(e, dict) and isinstance(e.get("role"), str)
+        )
+        if len(caller_edges) != len(refs):
+            caller_edges = None
+    elif input_role_order is not None and len(input_role_order) == len(refs):
+        caller_edges = tuple(
+            capability_contract.NamedInputEdge(role=str(role), ref=str(refs[idx]), seq=idx, origin="explicit")
+            for idx, role in enumerate(input_role_order)
+        )
+
     if provider and provider.bind:
         ctx = v6_method_context.MethodContext(conn, run_id, refs, writable=writable, visible_refs=visible_refs,
                                               method_reference=cap)
-        bound, params = v6_method_context.invoke(provider.bind, ctx, cap, list(ctx.inputs), params, _gx_stage="bind")
-        bound = {role: bound[role] for role in _in_declared_order(declared, bound)}
+        if caller_edges is not None:
+            raw_bound = {}
+
+            def _traced_bind(c, capability, r, p):
+                nonlocal raw_bound
+                b_map, b_params = v6_method_context.invoke(provider.bind, c, capability, r, p, _gx_stage="bind")
+                raw_bound = dict(b_map) if isinstance(b_map, dict) else {}
+                return b_map, b_params
+
+            wrapped = capability_contract.wrap_legacy_hooks(mc, SimpleNamespace(validate=None, bind=_traced_bind))
+            bound_named, params = wrapped(ctx, caller_edges, params, run_validate=False)
+            bound = {role: raw_bound.get(role, bound_named[role].ref) for role in _ordered_roles(declared, bound_named)}
+            edge_origins = {role: bound_named[role].origin for role in bound}
+        else:
+            bound, params = v6_method_context.invoke(provider.bind, ctx, cap, list(ctx.inputs), params, _gx_stage="bind")
+            bound = {role: bound[role] for role in _ordered_roles(declared, bound)}
+            orig_refs = {str(r) for r in refs}
+            for role, ref_val in bound.items():
+                ref_str = str(ref_val)
+                slot = mc.slot(role)
+                if (ref_str in ctx.matched_refs or ref_str in ctx.published_refs) and ref_str not in orig_refs:
+                    edge_origins[role] = "authorized_lookup"
+                elif (
+                    len(bound) > len(refs)
+                    and slot is not None
+                    and slot.default_from
+                    and slot.order >= len(refs)
+                    and slot.default_from in bound
+                    and ref_str == str(bound[slot.default_from])
+                ):
+                    edge_origins[role] = f"default_from:{slot.default_from}"
+                else:
+                    edge_origins[role] = "explicit"
         selected = ctx.selected_slots
         if condition_inputs is not None:
             condition_inputs.update({role: ctx.condition_inputs[ref] for role, ref in bound.items()
@@ -761,9 +924,17 @@ def bind_inputs(conn, run_id, cap, method, refs, parameters, *, writable, module
                 if ref in ctx.matched_refs and ref not in refs:
                     refs.append(ref)
     else:
-        bound = {role: v6_method_context.InputReference(refs[index], index)
-                 for index, role in enumerate(_roles(declared, len(refs), input_role_order))}
-    eff_roles, eff_refs = _effective_bound_ports(declared, bound, refs)
+        if caller_edges is not None:
+            bound = {
+                edge.role: v6_method_context.InputReference(refs[index], index)
+                for index, edge in enumerate(caller_edges)
+            }
+            edge_origins = {edge.role: edge.origin for edge in caller_edges}
+        else:
+            bound = {role: v6_method_context.InputReference(refs[index], index)
+                     for index, role in enumerate(_roles(declared, len(refs), input_role_order))}
+            edge_origins = {role: "explicit" for role in bound}
+    eff_roles, eff_refs = _explicit_bound_ports(declared, bound, edge_origins)
     if eff_roles:
         _forbid_derived_on_prediction_ports(conn, run_id, cap, declared, eff_roles, eff_refs, {})
         from . import prerequisites
@@ -771,7 +942,13 @@ def bind_inputs(conn, run_id, cap, method, refs, parameters, *, writable, module
     from . import consumption_gate
     origins = _selection_edges(bound, graph_inputs, condition_inputs or {}, selected)
     bound = {role: str(ref) for role, ref in bound.items()}
-    edges = {role: _bound_edge(cap, declared, ref, origins[role]) for role, ref in bound.items()}
+    edges = {
+        role: replace(
+            _bound_edge(cap, declared, ref, origins[role]),
+            origin=(edge_origins.get(role) if edge_origins.get(role) not in (None, "explicit") else None),
+        )
+        for role, ref in bound.items()
+    }
     # condition_inputs carries subscription / execution identity and may be
     # overwritten by a later view. Preserve each actual transition separately.
     for role, pin in (condition_inputs or {}).items():
@@ -1014,7 +1191,7 @@ def _compile(conn, node, refs, *, graph_inputs=None):
     inputs, params = bind_inputs(conn, node["run_id"], cap, method, refs, spec["parameters"], writable=True,
                                  module_binding=local, visible_refs=material_scope, condition_inputs=condition_inputs,
                                  admission_binding=binding, graph_inputs=graph_inputs, bound_edges=bound_edges,
-                                 input_role_order=spec.get("input_role_order"))
+                                 input_role_order=spec.get("input_role_order"), input_edges=spec.get("input_edges"))
 
     raw_req = fault_triage.requested_slots_for_node(conn, node["node_id"])
     resolved_req, conflicts = fault_triage.requested_deliveries(
@@ -1028,6 +1205,7 @@ def _compile(conn, node, refs, *, graph_inputs=None):
         bound_slots=inputs,
         resolved_requested=resolved_req,
         edge_conflicts=conflicts,
+        edge_origins={r: e.origin for r, e in bound_edges.items()},
         persist=True,
     )
     if mismatches and any(m.get("kind") == "requested_role_slot_mismatch" for m in mismatches):

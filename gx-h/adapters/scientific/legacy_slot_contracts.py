@@ -433,19 +433,8 @@ _PINNED_SEALED_RELEASES: dict[tuple[str, str, str, str], dict[str, SlotDefaultRu
         "a97ff4b6bc2a738e926c56dabea03fc21ce8ea2482a8b2c73005876102915748",
         "6d0cdfeebfcdb222277bf5c351daafaa4a943c628b97f5d9f9b93b6484f2cd15",
     ): _DEFAULT_FROM_TARGET_CRIT_MSA,
-    # Rosetta interface filter & macrocycle bridge
-    (
-        "rosetta-interface-filter@4",
-        "org.gx.biophys-filter@1.3.1",
-        "5c7dddd51a8c346857a74a8c0cfc392d672c3b4623d1818785ca94014d6a7458",
-        "70aee5ab9c433c4c97d62ac83db7d240493cd6fe92202cb08075dfaf9fa91c92",
-    ): _DEFAULT_FROM_TARGET_COHORT,
-    (
-        "rosetta-interface-filter@3",
-        "org.gx.biophys-filter@1.3.0",
-        "063431e2dc0ebdcdf4fecc760cbb336a41d211c8da1fa38b74396cadcbe66c52",
-        "92817160a86d79144aa1408e82be9e188c01e056b56e0a847a5279b755037f7e",
-    ): _DEFAULT_FROM_TARGET_COHORT,
+    # Rosetta interface filter (@2 fills candidate_cohort under default params; @3/@4 require 3 inputs
+    # under default scoring_role='derived_candidate' and reject target_spec substitution) & macrocycle bridge
     (
         "rosetta-interface-filter@2",
         "org.gx.biophys-filter@1.2.0",
@@ -498,3 +487,41 @@ def slot_rules_for(
     return _PINNED_SEALED_RELEASES.get(
         (capability_version, provider, portable_sha256, provider_sha256), {}
     )
+
+
+def slot_rules_for_method(
+    capability_version: str,
+    method_manifest: Mapping[str, object] | None = None,
+    *,
+    provider: str | None = None,
+    portable_sha256: str | None = None,
+    provider_sha256: str | None = None,
+    has_declared_science_contract: bool = False,
+    allow_compat_fallback: bool = True,
+) -> Mapping[str, SlotDefaultRule]:
+    """Resolve exact dual-digest sealed legacy rules, plus explicit legacy compatible_contract fallback outside gx_core."""
+    pinned = slot_rules_for(
+        capability_version,
+        provider=provider,
+        portable_sha256=portable_sha256,
+        provider_sha256=provider_sha256,
+    )
+    if pinned or not allow_compat_fallback or has_declared_science_contract or not isinstance(method_manifest, Mapping):
+        return pinned
+    from adapters.scientific import method_contracts
+    from gx_core.capabilities import manifest as manifest_mod
+
+    ordered = set(manifest_mod.ordered_input_roles(method_manifest))
+    compat = method_contracts.compatible_contract(capability_version)
+    if isinstance(compat, Mapping):
+        gap = compat.get("criteria_role")
+        source = compat.get("target_role")
+        if (
+            isinstance(gap, str)
+            and gap in ordered
+            and isinstance(source, str)
+            and source in ordered
+            and gap != source
+        ):
+            return {gap: SlotDefaultRule(default_from=source)}
+    return {}

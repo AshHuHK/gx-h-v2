@@ -3139,11 +3139,15 @@ class Wave25BrainAutonomyTests(unittest.TestCase):
             )
             return bound, ledger, mismatches
 
-        # 1a) macrocycle-stage1-filter@4: 3-input named, 2-input trailing omitted, AND legacy alphabetical positional repair
+        # 1a) macrocycle-stage1-filter@4: 3-input named, 2-input trailing omitted, AND arbitrary-order named list
+        # (silent alphabetical positional guessing via biology artifact-kind heuristics was deleted in Batch 2)
         for raw_in, expected in (
             ({"structure": struct_ref, "target_spec": ts_ref, "parent_cohort": pc_ref}, {"structure": struct_ref, "target_spec": ts_ref, "parent_cohort": pc_ref}),
             ({"structure": struct_ref, "target_spec": ts_ref}, {"structure": struct_ref, "target_spec": ts_ref}),
-            ([pc_ref, struct_ref, ts_ref], {"structure": struct_ref, "target_spec": ts_ref, "parent_cohort": pc_ref}),
+            (
+                [{"role": "parent_cohort", "ref": pc_ref}, {"role": "structure", "ref": struct_ref}, {"role": "target_spec", "ref": ts_ref}],
+                {"structure": struct_ref, "target_spec": ts_ref, "parent_cohort": pc_ref},
+            ),
         ):
             bound, ledger, mm = _bind_named("macrocycle-stage1-filter@4", raw_in)
             self.assertEqual(mm, [])

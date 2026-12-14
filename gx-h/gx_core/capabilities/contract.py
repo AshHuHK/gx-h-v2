@@ -156,9 +156,36 @@ class MethodContract:
         }
 
 
+METHOD_CONTRACT_KEY = "gx.method_contract/1"
+
+
+def manifest_contract_decl(method_manifest: Mapping[str, Any]) -> Mapping[str, Any]:
+    """Read signed manifest-level MethodContract options under applicable_domain['gx.method_contract/1']."""
+    domain = method_manifest.get("applicable_domain")
+    if isinstance(domain, Mapping):
+        block = domain.get(METHOD_CONTRACT_KEY)
+        if isinstance(block, Mapping):
+            return block
+    return {}
+
+
+def manifest_inputs_json_format(method_manifest: Mapping[str, Any]) -> str:
+    """Return 'ordered_array' if declared in signed manifest contract/entry, else legacy 'object'."""
+    decl = manifest_contract_decl(method_manifest)
+    fmt = decl.get("inputs_json_format")
+    if fmt is None:
+        entry = method_manifest.get("entry") or {}
+        if isinstance(entry, Mapping):
+            fmt = entry.get("inputs_json_format")
+    return "ordered_array" if fmt == "ordered_array" else "object"
+
+
 def _manifest_slot_rules(method_manifest: Mapping[str, Any]) -> dict[str, SlotDefaultRule]:
-    """Read native manifest-level slot defaults (if declared in signed manifest)."""
-    raw = method_manifest.get("input_slots")
+    """Read native manifest-level slot defaults (signed under applicable_domain['gx.method_contract/1'] or input_slots)."""
+    decl = manifest_contract_decl(method_manifest)
+    raw = decl.get("input_slots")
+    if not isinstance(raw, Mapping):
+        raw = method_manifest.get("input_slots")
     if not isinstance(raw, Mapping):
         return {}
     rules: dict[str, SlotDefaultRule] = {}
@@ -229,8 +256,7 @@ def compile_contract(
 
     grouped: GroupedInputSpec | None = None
     if "{inputs.json}" in argv_template:
-        entry = method_manifest.get("entry") or {}
-        ordered_array = bool(entry.get("inputs_json_format") == "ordered_array")
+        ordered_array = manifest_inputs_json_format(method_manifest) == "ordered_array"
         grouped = GroupedInputSpec(ordered_array=ordered_array)
 
     defaults = method_manifest.get("parameter_defaults") or {}
@@ -294,12 +320,19 @@ def resolve_named_inputs(
     *,
     field: str = "inputs",
     allow_positional: bool = True,
+    external_ports: Any = None,
+    port_field_prefix: str | None = None,
+    source_indices: Mapping[str, int] | None = None,
 ) -> tuple[NamedInputEdge, ...]:
     """Validate and resolve named or legacy positional inputs against a compiled MethodContract.
 
+    Single source of truth for ordered role-bound edges:
     - Explicit roles always take precedence.
-    - Missing slots with declared ``default_from`` fill from the source slot by role & source seq
-      with ``origin=f"default_from:{source}"`` (never by artifact value counting).
+    - Inline ``output`` selectors and numeric ``external_ports`` (``input_ports``) are merged
+      and conflict-checked BEFORE ``default_from`` inheritance and edge freezing, so every
+      derived view (``inputs``, ``input_ports``, ``input_role_order``, ``input_edges``) agrees.
+    - Missing slots with declared ``default_from`` inherit BOTH the source ``ref`` AND its
+      resolved ``output`` selector with ``origin=f"default_from:{source}"``.
     - Missing required slots without ``default_from`` or ``authorized_lookup`` raise SchemaInvalid.
     - Returns edges ordered by fixed contract order first, then grouped inputs in exact call order.
     """
@@ -430,20 +463,127 @@ def resolve_named_inputs(
             },
         )
 
-    # Apply explicit default_from rules only when the source role is bound (never cross-substitute
-    # arbitrary roles, and never overwrite an explicit supply).
+    # Determine which default_from slots will be populated so compact positions are known
+    # before merging numeric external_ports (input_ports) and propagating source selectors.
+    last_explicit_fixed = max(
+        (slot.order for slot in contract.fixed_slots if slot.role in fixed_edges),
+        default=-1,
+    )
+    default_slots: list[InputSlot] = []
     for slot in contract.fixed_slots:
         if slot.role in fixed_edges:
             continue
         if slot.default_from and slot.default_from in fixed_edges:
-            src = fixed_edges[slot.default_from]
-            fixed_edges[slot.role] = NamedInputEdge(
-                role=slot.role,
-                ref=src.ref,
-                output=src.output,
-                seq=src.seq,
-                origin=f"default_from:{slot.default_from}",
-            )
+            if (not contract.has_custom_bind) or (slot.order < last_explicit_fixed):
+                default_slots.append(slot)
+    default_role_set = {slot.role for slot in default_slots}
+
+    # Build provisional compact order (fixed slots in contract order, then grouped in call order)
+    # to merge numeric external_ports onto explicit slots and catch conflicts BEFORE freezing!
+    provisional_roles = [
+        slot.role
+        for slot in contract.fixed_slots
+        if slot.role in fixed_edges or slot.role in default_role_set
+    ]
+    provisional_roles.extend(edge.role for edge in grouped_edges)
+    role_to_pos = {role: pos for pos, role in enumerate(provisional_roles)}
+
+    if isinstance(external_ports, list):
+        pos_to_role = {pos: role for pos, role in enumerate(provisional_roles)}
+        by_grouped_role = {edge.role: idx for idx, edge in enumerate(grouped_edges)}
+        src_idx_map = dict(source_indices or {})
+        base_prefix = port_field_prefix or ""
+        for port_pos, port in enumerate(external_ports):
+            if not (isinstance(port, Mapping) and type(port.get("index")) is int):
+                continue
+            target_idx = port["index"]
+            target_role = pos_to_role.get(target_idx)
+            port_out = port.get("output")
+            if target_role is None or not isinstance(port_out, str) or not port_out:
+                continue
+            if target_role in fixed_edges:
+                cur = fixed_edges[target_role]
+                if cur.output is not None and cur.output != port_out:
+                    other_idx = src_idx_map.get(target_role, cur.seq)
+                    raise SchemaInvalid(
+                        "Conflicting output selectors for one input",
+                        details={
+                            "reason": "conflicting_input_output",
+                            "input_index": target_idx,
+                            "field": f"{base_prefix}input_ports[{port_pos}].output",
+                            "other_field": f"{field}[{other_idx}].output",
+                            "requested_output": port_out,
+                            "inline_output": cur.output,
+                        },
+                    )
+                if cur.output is None:
+                    fixed_edges[target_role] = NamedInputEdge(
+                        role=cur.role,
+                        ref=cur.ref,
+                        output=port_out,
+                        seq=cur.seq,
+                        origin=cur.origin,
+                        source_ref=cur.source_ref,
+                    )
+            elif target_role in by_grouped_role:
+                g_i = by_grouped_role[target_role]
+                cur = grouped_edges[g_i]
+                if cur.output is not None and cur.output != port_out:
+                    other_idx = src_idx_map.get(target_role, cur.seq)
+                    raise SchemaInvalid(
+                        "Conflicting output selectors for one input",
+                        details={
+                            "reason": "conflicting_input_output",
+                            "input_index": target_idx,
+                            "field": f"{base_prefix}input_ports[{port_pos}].output",
+                            "other_field": f"{field}[{other_idx}].output",
+                            "requested_output": port_out,
+                            "inline_output": cur.output,
+                        },
+                    )
+                if cur.output is None:
+                    grouped_edges[g_i] = NamedInputEdge(
+                        role=cur.role,
+                        ref=cur.ref,
+                        output=port_out,
+                        seq=cur.seq,
+                        origin=cur.origin,
+                        source_ref=cur.source_ref,
+                    )
+
+    # Now apply default_from inheritance so defaulted slots inherit BOTH source ref AND merged output!
+    for slot in default_slots:
+        src = fixed_edges[slot.default_from]
+        fixed_edges[slot.role] = NamedInputEdge(
+            role=slot.role,
+            ref=src.ref,
+            output=src.output,
+            seq=src.seq,
+            origin=f"default_from:{slot.default_from}",
+        )
+        # If an external_port explicitly targeted the defaulted slot itself, check for conflict
+        if isinstance(external_ports, list):
+            slot_pos = role_to_pos.get(slot.role)
+            for port_pos, port in enumerate(external_ports):
+                if isinstance(port, Mapping) and port.get("index") == slot_pos and isinstance(port.get("output"), str):
+                    p_out = port["output"]
+                    if fixed_edges[slot.role].output is not None and fixed_edges[slot.role].output != p_out:
+                        raise SchemaInvalid(
+                            "Conflicting output selectors for one input",
+                            details={
+                                "reason": "conflicting_input_output",
+                                "input_index": slot_pos,
+                                "field": f"{port_field_prefix or ''}input_ports[{port_pos}].output",
+                                "other_field": f"{field}[{src.seq}].output",
+                                "requested_output": p_out,
+                                "inline_output": fixed_edges[slot.role].output,
+                            },
+                        )
+                    if fixed_edges[slot.role].output is None:
+                        cur = fixed_edges[slot.role]
+                        fixed_edges[slot.role] = NamedInputEdge(
+                            role=cur.role, ref=cur.ref, output=p_out, seq=cur.seq, origin=cur.origin,
+                        )
 
     missing_required = [
         slot.role
@@ -542,6 +682,64 @@ def validate_staged_entries(
     return fixed_present + grouped_present
 
 
+def spec_input_edges(
+    spec: Mapping[str, Any],
+    *,
+    contract: MethodContract | None = None,
+) -> tuple[NamedInputEdge, ...]:
+    """Single canonical reader for a graph node spec's ordered named input edges.
+
+    Reads native ``spec["input_edges"]`` when present; transparently upcasts legacy
+    positional ``spec["inputs"]`` + ``input_ports`` + ``input_role_order`` in one place.
+    """
+    raw_edges = spec.get("input_edges")
+    if isinstance(raw_edges, Sequence) and not isinstance(raw_edges, (str, bytes)) and all(
+        isinstance(e, Mapping) and isinstance(e.get("role"), str) and isinstance(e.get("ref"), str)
+        for e in raw_edges
+    ):
+        return tuple(
+            NamedInputEdge(
+                role=str(e["role"]),
+                ref=str(e["ref"]),
+                output=e.get("output") if isinstance(e.get("output"), str) else None,
+                seq=int(e.get("seq", idx)),
+                origin=str(e.get("origin") or "explicit"),
+                source_ref=e.get("source_ref") if isinstance(e.get("source_ref"), str) else None,
+            )
+            for idx, e in enumerate(raw_edges)
+        )
+    raw_inputs = list(spec.get("inputs") or ())
+    ports = {
+        int(p["index"]): str(p["output"])
+        for p in (spec.get("input_ports") or ())
+        if isinstance(p, Mapping) and type(p.get("index")) is int and isinstance(p.get("output"), str)
+    }
+    role_order = list(spec.get("input_role_order") or ())
+    if len(role_order) != len(raw_inputs) and contract is not None:
+        fixed = list(contract.ordered_fixed_roles)
+        used = set(fixed)
+        role_order = []
+        for idx in range(len(raw_inputs)):
+            if idx < len(fixed):
+                role_order.append(fixed[idx])
+            elif contract.grouped_inputs is not None:
+                role_order.append(_next_grouped_role(used))
+            else:
+                role_order.append(f"arg_{idx}")
+    elif len(role_order) != len(raw_inputs):
+        role_order = [f"arg_{idx}" for idx in range(len(raw_inputs))]
+    return tuple(
+        NamedInputEdge(
+            role=role_order[idx],
+            ref=str(ref),
+            output=ports.get(idx),
+            seq=idx,
+            origin="explicit",
+        )
+        for idx, ref in enumerate(raw_inputs)
+    )
+
+
 def wrap_legacy_hooks(contract: MethodContract, hooks: Any) -> Callable[..., tuple[dict[str, NamedInputEdge], dict[str, Any]]]:
     """Wrap legacy positional (validate, bind) hooks once at the plugin boundary.
 
@@ -570,11 +768,16 @@ def wrap_legacy_hooks(contract: MethodContract, hooks: Any) -> Callable[..., tup
         ordered_edges = [by_role[s.role] for s in contract.fixed_slots if s.role in by_role]
         ordered_edges.extend(e for e in edges if e.role not in fixed_set)
         refs = [e.ref for e in ordered_edges]
+        ctx_inputs = getattr(ctx, "inputs", None)
+        if isinstance(ctx_inputs, Sequence) and not isinstance(ctx_inputs, (str, bytes)) and len(ctx_inputs) == len(refs) and [str(x) for x in ctx_inputs] == refs:
+            call_refs = list(ctx_inputs)
+        else:
+            call_refs = list(refs)
         params = dict(parameters)
         if run_validate and hooks and getattr(hooks, "validate", None):
-            hooks.validate(ctx, cap, list(refs), dict(params), producers=dict(producers or {}))
+            hooks.validate(ctx, cap, list(call_refs), dict(params), producers=dict(producers or {}))
         if hooks and getattr(hooks, "bind", None):
-            bound_map, bound_params = hooks.bind(ctx, cap, list(refs), dict(params))
+            bound_map, bound_params = hooks.bind(ctx, cap, list(call_refs), dict(params))
             if not isinstance(bound_map, Mapping):
                 raise SchemaInvalid(
                     f"Legacy bind hook for {cap} must return a role->ref mapping",
@@ -661,6 +864,21 @@ def wrap_legacy_hooks(contract: MethodContract, hooks: Any) -> Callable[..., tup
                         )
                     result[role] = NamedInputEdge(role=role, ref=ref_str, output=None, seq=-1, origin="authorized_lookup")
                 else:
+                    if (
+                        slot is not None
+                        and slot.default_from
+                        and slot.default_from in by_role
+                        and ref_str == by_role[slot.default_from].ref
+                    ):
+                        src_edge = by_role[slot.default_from]
+                        result[role] = NamedInputEdge(
+                            role=role,
+                            ref=ref_str,
+                            output=src_edge.output,
+                            seq=src_edge.seq,
+                            origin=f"default_from:{slot.default_from}",
+                        )
+                        continue
                     if slot is None or not slot.authorized_lookup:
                         raise SchemaInvalid(
                             f"Legacy bind hook injected unauthorized role {role!r} for {cap}",
@@ -693,7 +911,19 @@ def wrap_legacy_hooks(contract: MethodContract, hooks: Any) -> Callable[..., tup
                         "dropped_roles": dropped,
                     },
                 )
-            return result, dict(bound_params)
+            # Re-establish canonical order (fixed slots in contract order, then grouped roles in
+            # original caller edge order) even if a custom legacy bind() reversed dict insertion order.
+            ordered_result: dict[str, NamedInputEdge] = {}
+            for slot in contract.fixed_slots:
+                if slot.role in result:
+                    ordered_result[slot.role] = result[slot.role]
+            for edge in ordered_edges:
+                if edge.role in result and edge.role not in ordered_result:
+                    ordered_result[edge.role] = result[edge.role]
+            for role, edge in result.items():
+                if role not in ordered_result:
+                    ordered_result[role] = edge
+            return ordered_result, dict(bound_params)
         return dict(by_role), params
 
     return invoke_named

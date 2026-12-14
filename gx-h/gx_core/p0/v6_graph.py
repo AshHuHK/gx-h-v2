@@ -144,7 +144,7 @@ def _aliases(operations, request_key):
 
 
 def compile_graph(conn, request, previous, visible_refs, capabilities, *, module=None, module_jobs=None,
-                  pending_bindings=None, watch_citations=(), node_role_orders=None):
+                  pending_bindings=None, watch_citations=(), node_role_orders=None, node_input_edges=None):
     from . import v6_jobs
 
     scope, run_id = request["scope"], request["run_id"]
@@ -214,6 +214,11 @@ def compile_graph(conn, request, previous, visible_refs, capabilities, *, module
                     spec["module_method_event"] = bound
             if source["node"] in (node_role_orders or {}):
                 spec["input_role_order"] = node_role_orders[source["node"]]
+            if source["node"] in (node_input_edges or {}):
+                spec["input_edges"] = [
+                    {**edge, "ref": aliases.get(edge["ref"], edge["ref"])}
+                    for edge in node_input_edges[source["node"]]
+                ]
             nodes[node] = dict(spec, state="ACTIVE")
         elif op == "stop_branch":
             if branch not in branches or branches[branch]["state"] != "OPEN":

@@ -83,15 +83,13 @@ def _content(capability: Mapping[str, Any], artifacts: Any, input_manifest_ref: 
     found["adapter_unknown"] = None
     keep = True
     entries: dict[str, Any] = {}
+    needed: list[str] = []
     try:
         artifacts.verify_input_manifest(input_manifest_ref)          # re-hashes every entry
         document = artifacts.read_input_manifest(input_manifest_ref)
         listed = list(document.get("entries", []))
         entries = {entry["role"]: entry for entry in listed}
         needed = manifest_mod.staged_roles(manifest, listed)
-        if sorted(entries) != needed or len(entries) != len(listed):
-            found["input"].append(f"the capability takes input role(s) {needed}; the manifest supplies "
-                                  f"{sorted(entry['role'] for entry in listed)}")
     except GxError as exc:
         found["input"].append(f"{exc.code}: {exc.message}")
         keep = False                     # bytes that did not re-hash may be restored
@@ -100,7 +98,8 @@ def _content(capability: Mapping[str, Any], artifacts: Any, input_manifest_ref: 
     try:
         staged: dict[str, str] = {}
         if not found["input"]:
-            for role, entry in entries.items():
+            for role in needed:
+                entry = entries[role]
                 suffix = Path(entry.get("rel_path") or "").suffix[:16]
                 target = staging / f"{role}{suffix}"
                 target.write_bytes(artifacts.read_bytes(entry["artifact_ref"]))      # re-hashed read

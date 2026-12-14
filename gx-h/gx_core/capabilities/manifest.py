@@ -647,16 +647,15 @@ def optional_input_roles(manifest):
 
 
 def staged_roles(manifest, entries):
-    """A signed {inputs.json} entry may receive 1–8 extra named, bounded JSON artifacts."""
-    absent = optional_input_roles(manifest) - {e["role"] for e in entries}
-    fixed = [role for role in input_roles(manifest) if role not in absent]
-    if "{inputs.json}" not in manifest["entry"]["argv_template"]:
-        return fixed
-    extra = [e for e in entries if e["role"] not in fixed]
-    if (not 1 <= len(extra) <= 8 or any(not GROUPED_ROLE.fullmatch(e["role"]) for e in extra)
-            or sum(e["bytes"] for e in extra) > 1048576 or any(e["bytes"] > 16384 for e in entries if e["role"] in fixed)):
-        raise SchemaInvalid("Grouped inputs require 1–8 named artifacts (1 MiB total) and bounded specification files")
-    return sorted({*fixed, *(e["role"] for e in extra)})
+    """Validate staged input manifest entries via the single MethodContract compiler.
+
+    Preserves fixed slots in contract order followed by grouped slots in caller entry order
+    (never forcing alphabetical reordering).
+    """
+    from . import contract as capability_contract
+
+    compiled = capability_contract.compile_contract(manifest)
+    return capability_contract.validate_staged_entries(compiled, entries)
 
 
 def parameter_names(manifest: Mapping[str, Any]) -> list[str]:
@@ -957,7 +956,13 @@ def launch_plan(
     for index, item in enumerate(manifest["required_data"]):
         values[f"data.{index}"] = str(resolve_path(item, env=env))
     if inputs is not None:
-        values["inputs.json"] = ids.canonical_json(dict(inputs))
+        from . import contract as capability_contract
+
+        if capability_contract.manifest_inputs_json_format(manifest) == "ordered_array":
+            ordered_payload = [{"role": role, "path": str(path)} for role, path in dict(inputs).items()]
+            values["inputs.json"] = ids.canonical_json(ordered_payload)
+        else:
+            values["inputs.json"] = ids.canonical_json(dict(inputs))
     for role, path in dict(inputs or {}).items():
         values[f"in.{role}"] = values[f"in.{role}?"] = str(path)
 

@@ -971,8 +971,19 @@ def _selection_edges(
                 continue
         selection = selected.get(role, source)
         index = getattr(selection, "input_index", None)
-        if index is None and role in exp_idx_map:
-            cand_idx = exp_idx_map[role]
+        if index is None:
+            cand_idx = exp_idx_map.get(role)
+            if cand_idx is None:
+                cur_role, seen_roles = role, {role}
+                while cand_idx is None:
+                    role_origin = origins_map.get(cur_role) or ""
+                    if not role_origin.startswith("default_from:"):
+                        break
+                    cur_role = role_origin.split(":", 1)[1]
+                    if cur_role in seen_roles:
+                        break
+                    seen_roles.add(cur_role)
+                    cand_idx = exp_idx_map.get(cur_role)
             if cand_idx in by_index and by_index[cand_idx]["source_artifact_ref"] == str(source):
                 index = cand_idx
         if index in by_index and by_index[index]["source_artifact_ref"] == source and selection == source:

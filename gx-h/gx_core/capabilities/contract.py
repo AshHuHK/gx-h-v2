@@ -932,6 +932,26 @@ def wrap_legacy_hooks(contract: MethodContract, hooks: Any) -> Callable[..., tup
         run_validate: bool = True,
     ) -> tuple[dict[str, NamedInputEdge], dict[str, Any]]:
         by_role = {edge.role: edge for edge in edges}
+        # If a later fixed slot is already resolved, expand any omitted `default_from` slot
+        # strictly preceding it (reusing named-input inheritance semantics: ref, output, source seq,
+        # and `default_from:<source>` origin — never fabricating a new explicit seq) so legacy
+        # positional hooks receive the exact contract slot prefix. Trailing defaults stay omitted.
+        present_orders = [s.order for s in contract.fixed_slots if s.role in by_role]
+        max_present = max(present_orders, default=-1)
+        changed = True
+        while changed:
+            changed = False
+            for s in contract.fixed_slots:
+                if s.order < max_present and s.role not in by_role and s.default_from and s.default_from in by_role:
+                    src = by_role[s.default_from]
+                    by_role[s.role] = NamedInputEdge(
+                        role=s.role,
+                        ref=src.ref,
+                        output=src.output,
+                        seq=src.seq,
+                        origin=f"default_from:{s.default_from}",
+                    )
+                    changed = True
         # Legacy positional validate/bind expect refs in contract fixed order (explicit + resolved defaults),
         # followed by any grouped edges in call order.
         ordered_edges = [by_role[s.role] for s in contract.fixed_slots if s.role in by_role]

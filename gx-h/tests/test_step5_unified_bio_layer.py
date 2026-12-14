@@ -3863,6 +3863,92 @@ class Step5UnifiedBioLayerTests(unittest.TestCase):
         self.assertEqual(dual_comp_edges["inf1"].consumption_path, "sibling_job_output")
         self.assertEqual(dual_comp_edges["inf2"].consumption_path, "sibling_job_output")
 
+        # 20c-mid (Codex G-282 §1): Swapped slot order [anchor, inferred, supplied] where middle slot
+        # `inferred` is authorized_lookup and omitted in BOTH named & positional [A, B] calls:
+        # positional & named produce IDENTICAL synced specs and final binding edges (inferred carries
+        # A/J/out_b.json with input_index=None; supplied preserves seq=1, direct_artifact_ref, 0 conflicts).
+        mid_manifest = {
+            "capability_id": "neutral-mid",
+            "version": "1",
+            "entry": {"argv_template": [
+                "{env.python}", "run.py", "--a", "{in.anchor}", "--i", "{in.inferred}", "--s", "{in.supplied}",
+            ]},
+            "input_roles": {
+                "anchor": {"media_type": "application/json", "accepts": "a"},
+                "inferred": {"media_type": "application/json", "accepts": "i"},
+                "supplied": {"media_type": "application/json", "accepts": "s"},
+            },
+            "outputs": [{"name": "out.json", "kind": "json_artifact"}],
+            "method_card": {"method": {"summary": "mid"}, "limitations": []},
+            "applicable_domain": {"gx.method_contract/1": {"input_slots": {"inferred": {"authorized_lookup": True}}}},
+        }
+        mid_method = {"manifest": mid_manifest, "bundle": {"manifest": mid_manifest}}
+        def _bind_mid(c, cap, refs, params):
+            inf = refs[1] if len(refs) == 3 else c.sibling_job_output(refs[0], "out_b.json", role="inferred")
+            return {"anchor": refs[0], "inferred": inf, "supplied": refs[-1]}, params
+
+        mid_records = {}
+        for mode_name, base_mid in (
+            ("named", {
+                "inputs": [art_a.artifact_ref, art_b.artifact_ref],
+                "input_role_order": ["anchor", "supplied"],
+                "input_edges": [
+                    {"role": "anchor", "ref": art_a.artifact_ref, "seq": 0, "origin": "explicit"},
+                    {"role": "supplied", "ref": art_b.artifact_ref, "seq": 1, "origin": "explicit"},
+                ],
+            }),
+            ("positional", {"inputs": [art_a.artifact_ref, art_b.artifact_ref]}),
+        ):
+            spec_mid = copy.deepcopy(base_mid)
+            pf_mid: dict = {}
+            with mock.patch("gx_core.p0.v6_jobs.goal_plugins.method", return_value=SimpleNamespace(bind=_bind_mid, validate=None, science_contract=None)), \
+                 mock.patch("gx_core.p0.v6_jobs.goal_plugins.catalog", return_value=[]):
+                b_mpf, _ = v6_jobs.bind_inputs(
+                    conn, rid, "neutral-mid@1", mid_method,
+                    spec_mid["inputs"], {}, writable=False,
+                    visible_refs={art_a.artifact_ref, art_b.artifact_ref},
+                    bound_edges=pf_mid,
+                    input_role_order=spec_mid.get("input_role_order"),
+                    input_edges=spec_mid.get("input_edges"),
+                )
+            v6_jobs._sync_authorized_lookup_spec(
+                spec_mid, mid_manifest, b_mpf,
+                {r: (e.origin or "explicit") for r, e in pf_mid.items()},
+                bound_edges=pf_mid,
+            )
+            self.assertEqual(spec_mid["input_role_order"], ["anchor", "inferred", "supplied"], mode_name)
+            self.assertEqual([e["seq"] for e in spec_mid["input_edges"]], [0, -1, 1], mode_name)
+            g_mid = [
+                {"input_index": i, "source_artifact_ref": r, "upstream_node_id": None, "consumption_path": "direct_artifact_ref", "upstream_output_name": None}
+                for i, r in enumerate(spec_mid["inputs"])
+            ]
+            comp_mid: dict = {}
+            with mock.patch("gx_core.p0.v6_jobs.goal_plugins.method", return_value=SimpleNamespace(bind=_bind_mid, validate=None, science_contract=None)), \
+                 mock.patch("gx_core.p0.v6_jobs.goal_plugins.catalog", return_value=[]):
+                v6_jobs.bind_inputs(
+                    conn, rid, "neutral-mid@1", mid_method,
+                    spec_mid["inputs"], {}, writable=True,
+                    visible_refs={art_a.artifact_ref, art_b.artifact_ref},
+                    graph_inputs=g_mid, bound_edges=comp_mid,
+                    input_role_order=spec_mid["input_role_order"],
+                    input_edges=spec_mid["input_edges"],
+                )
+            self.assertEqual(comp_mid["inferred"].consumption_path, "sibling_job_output", mode_name)
+            self.assertEqual(comp_mid["inferred"].origin, "sibling_job_output", mode_name)
+            self.assertIsNone(comp_mid["inferred"].input_index, mode_name)
+            self.assertEqual(comp_mid["inferred"].sibling_anchor_ref, art_a.artifact_ref, mode_name)
+            self.assertEqual(comp_mid["inferred"].sibling_job_id, "gxj_g278_src", mode_name)
+            self.assertEqual(comp_mid["inferred"].upstream_output_name, "out_b.json", mode_name)
+            self.assertEqual(comp_mid["supplied"].consumption_path, "direct_artifact_ref", mode_name)
+            self.assertIsNone(comp_mid["supplied"].origin, mode_name)
+            _, mid_conflicts = fault_triage.requested_deliveries(
+                spec_mid, {"anchor": art_a.artifact_ref, "supplied": art_b.artifact_ref},
+                spec_mid["inputs"], v6_jobs._ports(spec_mid), g_mid, comp_mid,
+            )
+            self.assertEqual(mid_conflicts, [], mode_name)
+            mid_records[mode_name] = (spec_mid, {r: e.record() for r, e in comp_mid.items()})
+        self.assertEqual(mid_records["named"], mid_records["positional"])
+
         # 20d. P1 #3a & #3b: Default card real version_facts (`version_status="verified_default"`, NO
         #      `verified_default_version` field) computes consistent `differs_from_catalog_default`,
         #      and exact `(reference, provider)` lookup loads archived providers cleanly.
@@ -4118,6 +4204,103 @@ class Step5UnifiedBioLayerTests(unittest.TestCase):
         )
         self.assertIsNotNone(conf_mut)
         self.assertTrue(conf_mut.get("mutated_during_execution"))
+
+        # 20g (Codex G-282 §2): End-to-end signed manifest declaring ONLY `requirements` (no content_digest_packages,
+        # no callback, no `python` key) -> v6_method_context.dependencies() emits `python_pkg:jsonschema`,
+        # real JobService.submit() auto-writes `runtime_dependency_probe.requirements == ["jsonschema"]`,
+        # Runner observes matching version (0 conflict), and identical drifted version at launch & finish blocks reuse!
+        import importlib.metadata as _imeta
+        js_ver = _imeta.version("jsonschema")
+        req_only_manifest = {
+            "capability_id": "neutral-req-only",
+            "version": "1",
+            "kind": "SCIENTIFIC_TOOL",
+            "env_id": "neutral-budget-env",
+            "entry": {"argv_template": ["{env.python}", "-c", "import json, pathlib, sys; (pathlib.Path(sys.argv[1]) / 'out.json').write_text(json.dumps(dict(ok=True)))", "{out.dir}"]},
+            "parameter_defaults": {},
+            "resources": {"cpu_threads": 1, "wall_seconds": 60, "memory_mib": 512},
+            "outputs": [{"name": "out.json", "kind": "file:json_report", "required": True}],
+            "method_card": {
+                "family": "neutral", "objective": "test", "mechanism": "test", "estimator": "test",
+                "training_data_lineage": "none",
+                "applicable_domain": {"default": {"accepts": "none", "randomness": {"mode": "deterministic"}}},
+            },
+            "source": {"path": "{harness}/gx_core/__init__.py", "sha256": hashlib.sha256(src_probe.read_bytes()).hexdigest()},
+            "licence": "GX test",
+            "licence_basis": "GX test",
+            "limitations": "test",
+            "weights": [],
+            "required_data": [],
+            "applicable_domain": {
+                "gx.method_contract/1": {
+                    "runtime_dependencies": {"requirements": {"jsonschema": f"=={js_ver}"}},
+                }
+            },
+        }
+        with mock.patch.object(v6_method_context.goal, "method", return_value=None):
+            deps_ro = v6_method_context.dependencies(None, "r", "neutral-req-only@1", sys.executable, manifest=req_only_manifest)
+        self.assertEqual(deps_ro, {"python_pkg:jsonschema": js_ver})
+        # Arbitrary callback key stays outside python_pkg:* namespace
+        with mock.patch.object(v6_method_context.goal, "method", return_value=SimpleNamespace(dependencies=lambda cap, exe, probe: {"extra_fact": "v1"})):
+            deps_ro_cb = v6_method_context.dependencies(None, "r", "neutral-req-only@1", sys.executable, manifest=req_only_manifest)
+        self.assertEqual(deps_ro_cb, {"python_pkg:jsonschema": js_ver, "extra_fact": "v1"})
+
+        # Submit real job with requirements-only manifest on a standard run (no Goal-node fence)
+        from gx_core import budgets as budgets_mod
+        from gx_core.persistence import records as rec_mod
+        b_ro_ref = budgets_mod.create_root(conn_b, run_id=None, actor="test_20", profile_name="p0")
+        with store.transaction(conn_b, transaction_owner="test_20", operation="create_req_only_run"):
+            rid_ro = rec_mod.create_run(
+                conn_b,
+                objective="codex g282 requirements-only probe check",
+                project_ref="g282-req-only",
+                actor="test_20",
+                budget_ref=b_ro_ref,
+                inputs={},
+            )
+            for st_name in ("AUDITING", "PLANNING", "ACTIVE"):
+                store.transition(conn_b, machine="run", subject_id=rid_ro, to_state=st_name, actor="test_20")
+        registry.register_candidate(driver_context(conn_b), {"manifest": req_only_manifest})
+        with store.transaction(conn_b, transaction_owner="test_20", operation="activate_req_only", run_id=rid_ro):
+            conn_b.execute("UPDATE assets SET status='ACTIVE' WHERE kind='TOOL_ADAPTER' AND asset_id='neutral-req-only' AND version='1'")
+        man_ro_in = arts_b.make_input_manifest(namespace=f"{rid_ro}/in", run_id=rid_ro, entries=[])
+        with mock.patch.object(v6_method_context.goal, "method", return_value=SimpleNamespace(dependencies=lambda cap, exe, probe: {"extra_fact": "v1"})):
+            sub_ro = svc.submit(
+                run_id=rid_ro,
+                capability_version="neutral-req-only@1",
+                input_manifest_ref=man_ro_in.artifact_ref,
+                idempotency_key="idem_req_only_probe",
+                parameters={},
+                purpose="workflow_step",
+            )
+        job_ro_id = sub_ro["job_id"]
+        done_ro = svc.wait(job_ro_id)
+        while not done_ro["terminal"]:
+            done_ro = svc.wait(job_ro_id)
+        self.assertEqual(done_ro["status"], "SUCCEEDED", done_ro)
+        # Inspect real written job spec -> runtime_dependency_probe has ONLY ["jsonschema"] (never "extra_fact")!
+        from gx_core.jobs import executor as job_executor
+        spec_written = json.loads(job_executor.paths(store.data_root(conn_b) / "jobs", job_ro_id).spec.read_text(encoding="utf-8"))
+        self.assertIn("runtime_dependency_probe", spec_written)
+        self.assertEqual(spec_written["runtime_dependency_probe"]["requirements"], ["jsonschema"])
+        self.assertEqual(spec_written["runtime_dependency_probe"]["packages"], [])
+        # Inspect persisted admission + completion manifests from real Job run!
+        from gx_core.p0 import manifest as p0_manifest
+        man_ro = p0_manifest.read_manifest(conn_b, job_ro_id)
+        self.assertEqual(man_ro["admission"]["method_dependencies"], {"python_pkg:jsonschema": js_ver, "extra_fact": "v1"})
+        rt_ro = man_ro["completion"]["runtime_dependencies"]
+        self.assertEqual(rt_ro["at_launch"]["dists"].get("jsonschema"), js_ver)
+        self.assertEqual(rt_ro["at_finish"]["dists"].get("jsonschema"), js_ver)
+        # Matching version -> None conflict
+        self.assertIsNone(pkg_digest.runtime_dependency_conflict(man_ro["admission"], man_ro["completion"]))
+        # Identical drifted version at BOTH at_launch and at_finish -> explicit conflict (2 mismatches, blocks reuse)!
+        drifted_ro = {**rt_ro["at_launch"], "dists": {"jsonschema": "0.1"}}
+        conf_both_drifted = pkg_digest.runtime_dependency_conflict(
+            man_ro["admission"], {"runtime_dependencies": {"at_launch": drifted_ro, "at_finish": drifted_ro}}
+        )
+        self.assertIsNotNone(conf_both_drifted)
+        self.assertEqual(len(conf_both_drifted["mismatches"]), 2)
+        self.assertEqual({m["phase"] for m in conf_both_drifted["mismatches"]}, {"at_launch", "at_finish"})
 
 
 if __name__ == "__main__":

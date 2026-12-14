@@ -1110,39 +1110,48 @@ def bind_inputs(conn, run_id, cap, method, refs, parameters, *, writable, module
                 else manifest.ordered_input_roles(declared)[:len(refs)]
             )
             pos_index_by_role = {r: idx for idx, r in enumerate(pos_role_list)}
+            claimed_indices = {
+                getattr(val, "input_index", None)
+                for val in bound.values()
+                if getattr(val, "input_index", None) is not None
+            }
             for role, ref_val in bound.items():
                 ref_str = str(ref_val)
                 slot = mc.slot(role)
-                pos_idx = pos_index_by_role.get(role)
-                is_positional_explicit = (
-                    pos_idx is not None
-                    and (
-                        getattr(ref_val, "input_index", None) == pos_idx
-                        or (
-                            getattr(ref_val, "input_index", None) is None
-                            and pos_idx < len(refs)
-                            and ref_str == str(refs[pos_idx])
-                        )
-                    )
+                actual_idx = getattr(ref_val, "input_index", None)
+                has_real_index = (
+                    actual_idx is not None
+                    and 0 <= actual_idx < len(refs)
+                    and str(refs[actual_idx]) == ref_str
                 )
                 sib_rec = ctx.sibling_lookups_by_role.get(role)
-                if not is_positional_explicit and isinstance(sib_rec, dict) and sib_rec.get("target_ref") == ref_str:
-                    edge_origins[role] = "sibling_job_output"
-                elif not is_positional_explicit and not ctx.sibling_lookups_by_role and ref_str in ctx.sibling_lookups and ref_str not in orig_refs:
-                    edge_origins[role] = "sibling_job_output"
-                elif not is_positional_explicit and (ref_str in ctx.matched_refs or ref_str in ctx.published_refs) and ref_str not in orig_refs:
-                    edge_origins[role] = "authorized_lookup"
-                elif (
-                    len(bound) > len(refs)
-                    and slot is not None
-                    and slot.default_from
-                    and slot.order >= len(refs)
-                    and slot.default_from in bound
-                    and ref_str == str(bound[slot.default_from])
-                ):
-                    edge_origins[role] = f"default_from:{slot.default_from}"
-                else:
+                if has_real_index:
                     edge_origins[role] = "explicit"
+                elif isinstance(sib_rec, dict) and sib_rec.get("target_ref") == ref_str:
+                    edge_origins[role] = "sibling_job_output"
+                else:
+                    pos_idx = pos_index_by_role.get(role)
+                    is_positional_explicit = (
+                        pos_idx is not None
+                        and pos_idx not in claimed_indices
+                        and pos_idx < len(refs)
+                        and ref_str == str(refs[pos_idx])
+                    )
+                    if not is_positional_explicit and not ctx.sibling_lookups_by_role and ref_str in ctx.sibling_lookups and ref_str not in orig_refs:
+                        edge_origins[role] = "sibling_job_output"
+                    elif not is_positional_explicit and (ref_str in ctx.matched_refs or ref_str in ctx.published_refs) and ref_str not in orig_refs:
+                        edge_origins[role] = "authorized_lookup"
+                    elif (
+                        len(bound) > len(refs)
+                        and slot is not None
+                        and slot.default_from
+                        and slot.order >= len(refs)
+                        and slot.default_from in bound
+                        and ref_str == str(bound[slot.default_from])
+                    ):
+                        edge_origins[role] = f"default_from:{slot.default_from}"
+                    else:
+                        edge_origins[role] = "explicit"
         selected = ctx.selected_slots
         if condition_inputs is not None:
             condition_inputs.update({role: ctx.condition_inputs[ref] for role, ref in bound.items()

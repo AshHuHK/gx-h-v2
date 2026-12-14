@@ -373,6 +373,7 @@ def dependencies(conn, run, capability, executable, *, module_binding=None, mani
         return {}
 
     host_probed_digests: dict[str, str] = {}
+    host_probed_reqs: dict[str, str] = {}
     # abspath, never realpath: match environments.py so symlinked venv interpreters stay distinct!
     job_exe_norm = os.path.abspath(str(executable)) if executable else None
 
@@ -430,9 +431,15 @@ def dependencies(conn, run, capability, executable, *, module_binding=None, mani
         cdigs = contract_deps.get("content_digest_packages") or ()
         src_key = contract_deps.get("source_digest_key")
         if reqs or cdigs or src_key:
-            merged.update(
-                probe(executable, dict(reqs), source_digest_key=src_key, content_digest_packages=cdigs)
-            )
+            probed_contract = probe(executable, dict(reqs), source_digest_key=src_key, content_digest_packages=cdigs)
+            req_names = set(reqs)
+            for k, v in probed_contract.items():
+                if k in req_names:
+                    pkey = f"python_pkg:{k}"
+                    host_probed_reqs[pkey] = v
+                    merged[pkey] = v
+                else:
+                    merged[k] = v
     if method and method.dependencies:
         cb_vals = invoke(method.dependencies, capability, executable, probe=probe, _gx_stage="dependencies")
         if isinstance(cb_vals, dict):
@@ -448,6 +455,19 @@ def dependencies(conn, run, capability, executable, *, module_binding=None, mani
                             f"Host owns dependency digest key {k!r}; callback cannot fabricate, empty, or override probed values",
                             details={"capability": capability, "key": k},
                         )
+                if isinstance(k, str) and k.startswith("python_pkg:"):
+                    if k not in host_probed_reqs or host_probed_reqs[k] != v:
+                        raise SchemaInvalid(
+                            f"Host owns requirement version key {k!r}; callback cannot fabricate, empty, or override probed values",
+                            details={"capability": capability, "key": k},
+                        )
+                if isinstance(k, str) and f"python_pkg:{k}" in merged:
+                    if merged[f"python_pkg:{k}"] != v:
+                        raise SchemaInvalid(
+                            f"Conflicting dependency value for {k!r} between signed contract and callback",
+                            details={"capability": capability, "key": k, "declared": merged[f"python_pkg:{k}"], "callback": v},
+                        )
+                    continue
                 if k in merged:
                     if merged[k] != v:
                         raise SchemaInvalid(

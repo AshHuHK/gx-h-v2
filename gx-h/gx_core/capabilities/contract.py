@@ -29,14 +29,19 @@ CONTRACT_RESERVED_KEYS: frozenset[str] = frozenset({
 
 HOST_RESERVED_DEPENDENCY_KEYS = frozenset({"package_content_digest_spec"})
 HOST_CONTENT_DIGEST_PREFIX = "package_content_sha256:"
+HOST_PYTHON_PKG_PREFIX = "python_pkg:"
 
 
 def is_host_reserved_dependency_key(key: str) -> bool:
-    """Return True if `key` belongs exclusively to the GX host dependency digest namespace."""
+    """Return True if `key` belongs exclusively to the GX host dependency namespace."""
     if not isinstance(key, str):
         return False
     norm = key.strip()
-    return norm in HOST_RESERVED_DEPENDENCY_KEYS or norm.startswith(HOST_CONTENT_DIGEST_PREFIX)
+    return (
+        norm in HOST_RESERVED_DEPENDENCY_KEYS
+        or norm.startswith(HOST_CONTENT_DIGEST_PREFIX)
+        or norm.startswith(HOST_PYTHON_PKG_PREFIX)
+    )
 
 
 @dataclass(frozen=True, slots=True)

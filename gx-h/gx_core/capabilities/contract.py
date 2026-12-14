@@ -957,183 +957,255 @@ def wrap_legacy_hooks(contract: MethodContract, hooks: Any) -> Callable[..., tup
         ordered_edges = [by_role[s.role] for s in contract.fixed_slots if s.role in by_role]
         ordered_edges.extend(e for e in edges if e.role not in fixed_set)
         refs = [e.ref for e in ordered_edges]
-        ctx_inputs = getattr(ctx, "inputs", None)
-        if isinstance(ctx_inputs, Sequence) and not isinstance(ctx_inputs, (str, bytes)) and len(ctx_inputs) == len(refs) and [str(x) for x in ctx_inputs] == refs:
-            call_refs = list(ctx_inputs)
+        orig_idx_by_role = {edge.role: idx for idx, edge in enumerate(edges)}
+        cb_to_graph_idx: dict[int, int | None] = {}
+        for cb_idx, edge in enumerate(ordered_edges):
+            g_idx = orig_idx_by_role.get(edge.role)
+            if g_idx is None:
+                cur_role, seen_r = edge.role, {edge.role}
+                while g_idx is None:
+                    cur_edge = by_role.get(cur_role)
+                    if cur_edge is None or not cur_edge.origin.startswith("default_from:"):
+                        break
+                    cur_role = cur_edge.origin.split(":", 1)[1]
+                    if cur_role in seen_r:
+                        break
+                    seen_r.add(cur_role)
+                    g_idx = orig_idx_by_role.get(cur_role)
+            cb_to_graph_idx[cb_idx] = g_idx
+
+        orig_ctx_inputs = getattr(ctx, "inputs", None)
+        has_ctx_inputs = isinstance(orig_ctx_inputs, Sequence) and not isinstance(orig_ctx_inputs, (str, bytes))
+        view_changed = [e.role for e in ordered_edges] != [e.role for e in edges]
+        if has_ctx_inputs and not view_changed and len(orig_ctx_inputs) == len(refs) and [str(x) for x in orig_ctx_inputs] == refs:
+            call_refs = list(orig_ctx_inputs)
+            swapped_ctx_inputs = False
+        elif has_ctx_inputs and view_changed:
+            ref_cls = (
+                type(orig_ctx_inputs[0])
+                if orig_ctx_inputs and hasattr(orig_ctx_inputs[0], "input_index")
+                else None
+            )
+            call_inputs = (
+                tuple(ref_cls(e.ref, cb_idx) for cb_idx, e in enumerate(ordered_edges))
+                if ref_cls is not None
+                else tuple(refs)
+            )
+            call_refs = list(call_inputs)
+            ctx.inputs = call_inputs
+            swapped_ctx_inputs = True
         else:
             call_refs = list(refs)
+            swapped_ctx_inputs = False
         params = dict(parameters)
-        if run_validate and hooks and getattr(hooks, "validate", None):
-            hooks.validate(ctx, cap, list(call_refs), dict(params), producers=dict(producers or {}))
-        if hooks and getattr(hooks, "bind", None):
-            bound_map, bound_params = hooks.bind(ctx, cap, list(call_refs), dict(params))
-            if not isinstance(bound_map, Mapping):
-                raise SchemaInvalid(
-                    f"Legacy bind hook for {cap} must return a role->ref mapping",
-                    details={"reason": "invalid_bind_result", "capability": cap},
-                )
-            # Check if ctx exposes authorized lookup / synthesis provenance records.
-            has_ctx_tracking = any(
-                hasattr(ctx, attr) for attr in ("matched_refs", "published_refs", "_refs")
-            )
-            authorized_refs: set[str] = set()
-            if has_ctx_tracking:
-                for attr in ("matched_refs", "published_refs", "_refs"):
-                    vals = getattr(ctx, attr, None)
-                    if isinstance(vals, (set, frozenset, list, tuple)):
-                        authorized_refs.update(str(v) for v in vals)
-
-            expected_pos = {edge.role: idx for idx, edge in enumerate(ordered_edges)}
-            selected_slots = getattr(ctx, "selected_slots", None)
-            if not isinstance(selected_slots, Mapping):
-                selected_slots = {}
-            condition_inputs = getattr(ctx, "condition_inputs", None)
-            if not isinstance(condition_inputs, Mapping):
-                condition_inputs = {}
-
-            sibling_lookups_by_role = getattr(ctx, "sibling_lookups_by_role", None)
-            if not isinstance(sibling_lookups_by_role, Mapping):
-                sibling_lookups_by_role = {}
-            sibling_lookups = getattr(ctx, "sibling_lookups", None)
-            if not isinstance(sibling_lookups, Mapping):
-                sibling_lookups = {}
-            def _authorized_edge(role_name: str, r_str: str) -> NamedInputEdge:
-                sib = sibling_lookups_by_role.get(role_name)
-                if not (isinstance(sib, Mapping) and sib.get("target_ref") == r_str):
-                    sib = sibling_lookups.get(r_str) if not sibling_lookups_by_role else None
-                if isinstance(sib, Mapping):
-                    return NamedInputEdge(
-                        role=role_name,
-                        ref=r_str,
-                        output=sib.get("output_name"),
-                        seq=-1,
-                        origin="sibling_job_output",
-                        source_ref=sib.get("anchor_ref"),
+        try:
+            if run_validate and hooks and getattr(hooks, "validate", None):
+                hooks.validate(ctx, cap, list(call_refs), dict(params), producers=dict(producers or {}))
+            if hooks and getattr(hooks, "bind", None):
+                bound_map, bound_params = hooks.bind(ctx, cap, list(call_refs), dict(params))
+                if not isinstance(bound_map, Mapping):
+                    raise SchemaInvalid(
+                        f"Legacy bind hook for {cap} must return a role->ref mapping",
+                        details={"reason": "invalid_bind_result", "capability": cap},
                     )
-                return NamedInputEdge(role=role_name, ref=r_str, output=None, seq=-1, origin="authorized_lookup")
+            else:
+                return dict(by_role), params
+        finally:
+            if swapped_ctx_inputs:
+                ctx.inputs = orig_ctx_inputs
 
-            result: dict[str, NamedInputEdge] = {}
-            for role, ref in bound_map.items():
-                ref_str = str(ref)
-                prev = by_role.get(role)
-                slot = contract.slot(role)
-                selected_val = selected_slots.get(role, ref)
-                actual_idx = getattr(selected_val, "input_index", None)
-                if actual_idx is None:
-                    actual_idx = getattr(ref, "input_index", None)
-                if prev is not None:
-                    if actual_idx is not None and role in expected_pos and actual_idx != expected_pos[role]:
-                        raise SchemaInvalid(
-                            f"Legacy bind hook swapped input position for role {role!r} "
-                            f"(expected index {expected_pos[role]}, bound index {actual_idx}) for {cap}",
-                            details={
-                                "reason": "explicit_input_position_swapped",
-                                "capability": cap,
-                                "role": role,
-                                "expected_index": expected_pos[role],
-                                "actual_index": actual_idx,
-                            },
-                        )
-                    if prev.ref == ref_str:
-                        result[role] = prev
-                        continue
-                    cond_pin = condition_inputs.get(ref_str)
-                    if isinstance(cond_pin, Mapping) and cond_pin.get("source_ref") == prev.ref:
-                        result[role] = NamedInputEdge(
-                            role=role,
-                            ref=ref_str,
-                            output=prev.output,
-                            seq=prev.seq,
-                            origin=prev.origin,
-                            source_ref=prev.ref,
-                        )
-                        continue
-                    # Never allow a legacy hook to silently overwrite an explicit caller edge,
-                    # or rewrite a non-authorized_lookup slot without authorization.
-                    if prev.origin == "explicit" or slot is None or not slot.authorized_lookup:
-                        raise SchemaInvalid(
-                            f"Legacy bind hook replaced bound role {role!r} ({prev.ref!r} -> {ref_str!r}) for {cap}",
-                            details={
-                                "reason": "explicit_input_overwritten",
-                                "capability": cap,
-                                "role": role,
-                                "requested_ref": prev.ref,
-                                "bound_ref": ref_str,
-                                "origin": prev.origin,
-                            },
-                        )
-                    if has_ctx_tracking and ref_str not in authorized_refs:
-                        raise SchemaInvalid(
-                            f"Legacy bind hook bound role {role!r} to untracked ref {ref_str!r} for {cap}",
-                            details={
-                                "reason": "unauthorized_slot_binding",
-                                "capability": cap,
-                                "role": role,
-                                "bound_ref": ref_str,
-                            },
-                        )
-                    result[role] = _authorized_edge(role, ref_str)
-                else:
-                    if (
-                        slot is not None
-                        and slot.default_from
-                        and slot.default_from in by_role
-                        and ref_str == by_role[slot.default_from].ref
-                    ):
-                        src_edge = by_role[slot.default_from]
-                        result[role] = NamedInputEdge(
-                            role=role,
-                            ref=ref_str,
-                            output=src_edge.output,
-                            seq=src_edge.seq,
-                            origin=f"default_from:{slot.default_from}",
-                        )
-                        continue
-                    if slot is None or not slot.authorized_lookup:
-                        raise SchemaInvalid(
-                            f"Legacy bind hook injected unauthorized role {role!r} for {cap}",
-                            details={
-                                "reason": "unauthorized_slot_binding",
-                                "capability": cap,
-                                "role": role,
-                                "bound_ref": ref_str,
-                            },
-                        )
-                    if has_ctx_tracking and ref_str not in authorized_refs:
-                        raise SchemaInvalid(
-                            f"Legacy bind hook bound authorized_lookup role {role!r} to untracked ref {ref_str!r} for {cap}",
-                            details={
-                                "reason": "unauthorized_slot_binding",
-                                "capability": cap,
-                                "role": role,
-                                "bound_ref": ref_str,
-                            },
-                        )
-                    result[role] = _authorized_edge(role, ref_str)
+        # Check if ctx exposes authorized lookup / synthesis provenance records.
+        has_ctx_tracking = any(
+            hasattr(ctx, attr) for attr in ("matched_refs", "published_refs", "_refs")
+        )
+        authorized_refs: set[str] = set()
+        if has_ctx_tracking:
+            for attr in ("matched_refs", "published_refs", "_refs"):
+                vals = getattr(ctx, attr, None)
+                if isinstance(vals, (set, frozenset, list, tuple)):
+                    authorized_refs.update(str(v) for v in vals)
 
-            dropped = [role for role, edge in by_role.items() if edge.origin == "explicit" and role not in result]
-            if dropped:
-                raise SchemaInvalid(
-                    f"Legacy bind hook dropped explicit input role(s) {dropped} for {cap}",
-                    details={
-                        "reason": "explicit_input_dropped",
-                        "capability": cap,
-                        "dropped_roles": dropped,
-                    },
+        expected_pos = {edge.role: idx for idx, edge in enumerate(ordered_edges)}
+        selected_slots = getattr(ctx, "selected_slots", None)
+        if not isinstance(selected_slots, Mapping):
+            selected_slots = {}
+        condition_inputs = getattr(ctx, "condition_inputs", None)
+        if not isinstance(condition_inputs, Mapping):
+            condition_inputs = {}
+
+        sibling_lookups_by_role = getattr(ctx, "sibling_lookups_by_role", None)
+        if not isinstance(sibling_lookups_by_role, Mapping):
+            sibling_lookups_by_role = {}
+        sibling_lookups = getattr(ctx, "sibling_lookups", None)
+        if not isinstance(sibling_lookups, Mapping):
+            sibling_lookups = {}
+        def _authorized_edge(role_name: str, r_str: str) -> NamedInputEdge:
+            sib = sibling_lookups_by_role.get(role_name)
+            if not (isinstance(sib, Mapping) and sib.get("target_ref") == r_str):
+                sib = sibling_lookups.get(r_str) if not sibling_lookups_by_role else None
+            if isinstance(sib, Mapping):
+                return NamedInputEdge(
+                    role=role_name,
+                    ref=r_str,
+                    output=sib.get("output_name"),
+                    seq=-1,
+                    origin="sibling_job_output",
+                    source_ref=sib.get("anchor_ref"),
                 )
-            # Re-establish canonical order (fixed slots in contract order, then grouped roles in
-            # original caller edge order) even if a custom legacy bind() reversed dict insertion order.
-            ordered_result: dict[str, NamedInputEdge] = {}
-            for slot in contract.fixed_slots:
-                if slot.role in result:
-                    ordered_result[slot.role] = result[slot.role]
-            for edge in ordered_edges:
-                if edge.role in result and edge.role not in ordered_result:
-                    ordered_result[edge.role] = result[edge.role]
-            for role, edge in result.items():
-                if role not in ordered_result:
-                    ordered_result[role] = edge
-            return ordered_result, dict(bound_params)
-        return dict(by_role), params
+            return NamedInputEdge(role=role_name, ref=r_str, output=None, seq=-1, origin="authorized_lookup")
+
+        result: dict[str, NamedInputEdge] = {}
+        for role, ref in bound_map.items():
+            ref_str = str(ref)
+            prev = by_role.get(role)
+            slot = contract.slot(role)
+            selected_val = selected_slots.get(role, ref)
+            actual_idx = getattr(selected_val, "input_index", None)
+            if actual_idx is None:
+                actual_idx = getattr(ref, "input_index", None)
+            if prev is not None:
+                inherited_src_pos = (
+                    expected_pos.get(prev.origin.split(":", 1)[1])
+                    if prev.origin.startswith("default_from:")
+                    else None
+                )
+                if (
+                    actual_idx is not None
+                    and role in expected_pos
+                    and actual_idx != expected_pos[role]
+                    and (inherited_src_pos is None or actual_idx != inherited_src_pos)
+                ):
+                    raise SchemaInvalid(
+                        f"Legacy bind hook swapped input position for role {role!r} "
+                        f"(expected index {expected_pos[role]}, bound index {actual_idx}) for {cap}",
+                        details={
+                            "reason": "explicit_input_position_swapped",
+                            "capability": cap,
+                            "role": role,
+                            "expected_index": expected_pos[role],
+                            "actual_index": actual_idx,
+                        },
+                    )
+                if prev.ref == ref_str:
+                    result[role] = prev
+                    continue
+                cond_pin = condition_inputs.get(ref_str)
+                if isinstance(cond_pin, Mapping) and cond_pin.get("source_ref") == prev.ref:
+                    result[role] = NamedInputEdge(
+                        role=role,
+                        ref=ref_str,
+                        output=prev.output,
+                        seq=prev.seq,
+                        origin=prev.origin,
+                        source_ref=prev.ref,
+                    )
+                    continue
+                # Never allow a legacy hook to silently overwrite an explicit caller edge,
+                # or rewrite a non-authorized_lookup slot without authorization.
+                if prev.origin == "explicit" or slot is None or not slot.authorized_lookup:
+                    raise SchemaInvalid(
+                        f"Legacy bind hook replaced bound role {role!r} ({prev.ref!r} -> {ref_str!r}) for {cap}",
+                        details={
+                            "reason": "explicit_input_overwritten",
+                            "capability": cap,
+                            "role": role,
+                            "requested_ref": prev.ref,
+                            "bound_ref": ref_str,
+                            "origin": prev.origin,
+                        },
+                    )
+                if has_ctx_tracking and ref_str not in authorized_refs:
+                    raise SchemaInvalid(
+                        f"Legacy bind hook bound role {role!r} to untracked ref {ref_str!r} for {cap}",
+                        details={
+                            "reason": "unauthorized_slot_binding",
+                            "capability": cap,
+                            "role": role,
+                            "bound_ref": ref_str,
+                        },
+                    )
+                result[role] = _authorized_edge(role, ref_str)
+            else:
+                if (
+                    slot is not None
+                    and slot.default_from
+                    and slot.default_from in by_role
+                    and ref_str == by_role[slot.default_from].ref
+                ):
+                    src_edge = by_role[slot.default_from]
+                    result[role] = NamedInputEdge(
+                        role=role,
+                        ref=ref_str,
+                        output=src_edge.output,
+                        seq=src_edge.seq,
+                        origin=f"default_from:{slot.default_from}",
+                    )
+                    continue
+                if slot is None or not slot.authorized_lookup:
+                    raise SchemaInvalid(
+                        f"Legacy bind hook injected unauthorized role {role!r} for {cap}",
+                        details={
+                            "reason": "unauthorized_slot_binding",
+                            "capability": cap,
+                            "role": role,
+                            "bound_ref": ref_str,
+                        },
+                    )
+                if has_ctx_tracking and ref_str not in authorized_refs:
+                    raise SchemaInvalid(
+                        f"Legacy bind hook bound authorized_lookup role {role!r} to untracked ref {ref_str!r} for {cap}",
+                        details={
+                            "reason": "unauthorized_slot_binding",
+                            "capability": cap,
+                            "role": role,
+                            "bound_ref": ref_str,
+                        },
+                    )
+                result[role] = _authorized_edge(role, ref_str)
+
+        if swapped_ctx_inputs and isinstance(selected_slots, dict):
+            # Remap callback-view input indices back to the original graph input indices so
+            # downstream `_selection_edges` never mistakes an expanded callback slot index for a graph index.
+            for role, val in list(bound_map.items()):
+                sel_val = selected_slots.get(role, val)
+                cb_idx = getattr(sel_val, "input_index", None)
+                if cb_idx is None:
+                    cb_idx = getattr(val, "input_index", None)
+                if cb_idx is None:
+                    continue
+                g_idx = cb_to_graph_idx.get(cb_idx)
+                if (
+                    g_idx is not None
+                    and has_ctx_inputs
+                    and 0 <= g_idx < len(orig_ctx_inputs)
+                    and str(orig_ctx_inputs[g_idx]) == str(sel_val)
+                ):
+                    selected_slots[role] = orig_ctx_inputs[g_idx]
+                else:
+                    selected_slots[role] = str(sel_val)
+
+        dropped = [role for role, edge in by_role.items() if edge.origin == "explicit" and role not in result]
+        if dropped:
+            raise SchemaInvalid(
+                f"Legacy bind hook dropped explicit input role(s) {dropped} for {cap}",
+                details={
+                    "reason": "explicit_input_dropped",
+                    "capability": cap,
+                    "dropped_roles": dropped,
+                },
+            )
+        # Re-establish canonical order (fixed slots in contract order, then grouped roles in
+        # original caller edge order) even if a custom legacy bind() reversed dict insertion order.
+        ordered_result: dict[str, NamedInputEdge] = {}
+        for slot in contract.fixed_slots:
+            if slot.role in result:
+                ordered_result[slot.role] = result[slot.role]
+        for edge in ordered_edges:
+            if edge.role in result and edge.role not in ordered_result:
+                ordered_result[edge.role] = result[edge.role]
+        for role, edge in result.items():
+            if role not in ordered_result:
+                ordered_result[role] = edge
+        return ordered_result, dict(bound_params)
 
     return invoke_named

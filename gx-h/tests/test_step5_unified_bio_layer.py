@@ -3949,10 +3949,11 @@ class Step5UnifiedBioLayerTests(unittest.TestCase):
             mid_records[mode_name] = (spec_mid, {r: e.record() for r, e in comp_mid.items()})
         self.assertEqual(mid_records["named"], mid_records["positional"])
 
-        # 20c-def (Codex G-283 & G-284): Positional omitted `default_from` slot inheriting refs[0] MUST retain
-        # `default_from:<source_role>` (never fabricate a second explicit seq=1!), AND when placed BEFORE a
-        # resolved `authorized_lookup` slot (`[anchor, copy, inferred]`), compile-time legacy hook wrapping
-        # expands the preceding default slot so the positional binder receives `[A, A, B]` without shifting!
+        # 20c-def (Codex G-283, G-284, G-285): Parameterize over BOTH slot orders (`tail_default` &
+        # `mid_default`) AND BOTH binding styles (`direct_refs` & `ctx.bind_slots`), verifying `refs`
+        # AND `ctx.inputs` share the exact same callback view (`[A, A, B]` on `mid_default`, `[A, B]`
+        # on `tail_default`), explicit `seq` set == {0}, `copy` inherits `anchor` at graph index 0,
+        # `inferred` retains `A/J/out_b.json` with `input_index=None`, and full explicit preserves copy!
         for order_tag, slot_seq in (
             ("tail_default", ("anchor", "inferred", "copy")),
             ("mid_default", ("anchor", "copy", "inferred")),
@@ -3977,97 +3978,115 @@ class Step5UnifiedBioLayerTests(unittest.TestCase):
                 },
             }
             copy_method = {"manifest": copy_manifest, "bundle": {"manifest": copy_manifest}}
-            observed_compile_refs: list[list[str]] = []
 
-            def _make_bind_copy(tag: str, obs_list: list):
-                def _bc(c, cap, refs, params):
-                    obs_list.append([str(x) for x in refs])
-                    if tag == "tail_default":
-                        inf = refs[1] if len(refs) >= 2 else c.sibling_job_output(refs[0], "out_b.json", role="inferred")
-                        cpy = refs[2] if len(refs) == 3 else refs[0]
-                    else:
-                        cpy = refs[1] if len(refs) >= 2 else refs[0]
-                        inf = refs[2] if len(refs) == 3 else c.sibling_job_output(refs[0], "out_b.json", role="inferred")
-                    return {"anchor": refs[0], "inferred": inf, "copy": cpy}, params
-                return _bc
+            for style_tag in ("direct_refs", "bind_slots"):
+                observed_views: list[tuple[list[str], list[str]]] = []
 
-            _bind_copy = _make_bind_copy(order_tag, observed_compile_refs)
+                def _make_bind_copy(tag: str, style: str, obs_list: list):
+                    def _bc(c, cap, refs, params):
+                        obs_list.append(([str(x) for x in refs], [str(x) for x in c.inputs]))
+                        if style == "direct_refs":
+                            if tag == "tail_default":
+                                inf = refs[1] if len(refs) >= 2 else c.sibling_job_output(refs[0], "out_b.json", role="inferred")
+                                cpy = refs[2] if len(refs) == 3 else refs[0]
+                            else:
+                                cpy = refs[1] if len(refs) >= 2 else refs[0]
+                                inf = refs[2] if len(refs) == 3 else c.sibling_job_output(refs[0], "out_b.json", role="inferred")
+                            return {"anchor": refs[0], "inferred": inf, "copy": cpy}, params
+                        if tag == "tail_default":
+                            roles_by_len = {1: ("anchor",), 2: ("anchor", "inferred"), 3: ("anchor", "inferred", "copy")}[len(refs)]
+                        else:
+                            roles_by_len = {1: ("anchor",), 2: ("anchor", "inferred"), 3: ("anchor", "copy", "inferred")}[len(refs)]
+                        b = c.bind_slots({r: i for i, r in enumerate(roles_by_len)})
+                        if "copy" not in b:
+                            b["copy"] = b["anchor"]
+                        if "inferred" not in b:
+                            b["inferred"] = c.sibling_job_output(b["anchor"], "out_b.json", role="inferred")
+                        return b, params
+                    return _bc
 
-            # (a) Short call [A] with default_from + sibling_job_output -> sync keeps explicit seq={0}, inputs=[A, B]
-            spec_cp = {"inputs": [art_a.artifact_ref]}
-            pf_cp: dict = {}
-            with mock.patch("gx_core.p0.v6_jobs.goal_plugins.method", return_value=SimpleNamespace(bind=_bind_copy, validate=None, science_contract=None)), \
-                 mock.patch("gx_core.p0.v6_jobs.goal_plugins.catalog", return_value=[]):
-                b_cpf, _ = v6_jobs.bind_inputs(
-                    conn, rid, f"neutral-copy-{order_tag}@1", copy_method,
-                    spec_cp["inputs"], {}, writable=False,
-                    visible_refs={art_a.artifact_ref, art_b.artifact_ref},
+                _bind_copy = _make_bind_copy(order_tag, style_tag, observed_views)
+                case_lbl = f"{order_tag}:{style_tag}"
+
+                # (a) Short call [A] with default_from + sibling_job_output -> sync keeps explicit seq={0}, inputs=[A, B]
+                spec_cp = {"inputs": [art_a.artifact_ref]}
+                pf_cp: dict = {}
+                with mock.patch("gx_core.p0.v6_jobs.goal_plugins.method", return_value=SimpleNamespace(bind=_bind_copy, validate=None, science_contract=None)), \
+                     mock.patch("gx_core.p0.v6_jobs.goal_plugins.catalog", return_value=[]):
+                    b_cpf, _ = v6_jobs.bind_inputs(
+                        conn, rid, f"neutral-copy-{order_tag}@1", copy_method,
+                        spec_cp["inputs"], {}, writable=False,
+                        visible_refs={art_a.artifact_ref, art_b.artifact_ref},
+                        bound_edges=pf_cp,
+                    )
+                self.assertEqual(pf_cp["copy"].origin, "default_from:anchor", case_lbl)
+                self.assertEqual(pf_cp["inferred"].origin, "sibling_job_output", case_lbl)
+                v6_jobs._sync_authorized_lookup_spec(
+                    spec_cp, copy_manifest, b_cpf,
+                    {r: (e.origin or "explicit") for r, e in pf_cp.items()},
                     bound_edges=pf_cp,
                 )
-            self.assertEqual(pf_cp["copy"].origin, "default_from:anchor", order_tag)
-            self.assertEqual(pf_cp["inferred"].origin, "sibling_job_output", order_tag)
-            v6_jobs._sync_authorized_lookup_spec(
-                spec_cp, copy_manifest, b_cpf,
-                {r: (e.origin or "explicit") for r, e in pf_cp.items()},
-                bound_edges=pf_cp,
-            )
-            self.assertEqual(spec_cp["inputs"], [art_a.artifact_ref, art_b.artifact_ref], order_tag)
-            self.assertEqual(spec_cp["input_role_order"], ["anchor", "inferred"], order_tag)
-            self.assertEqual({e["seq"] for e in spec_cp["input_edges"] if e.get("origin", "explicit") == "explicit"}, {0}, order_tag)
-            g_cp = [
-                {"input_index": i, "source_artifact_ref": r, "upstream_node_id": None, "consumption_path": "direct_artifact_ref", "upstream_output_name": None}
-                for i, r in enumerate(spec_cp["inputs"])
-            ]
-            observed_compile_refs.clear()
-            comp_cp: dict = {}
-            with mock.patch("gx_core.p0.v6_jobs.goal_plugins.method", return_value=SimpleNamespace(bind=_bind_copy, validate=None, science_contract=None)), \
-                 mock.patch("gx_core.p0.v6_jobs.goal_plugins.catalog", return_value=[]):
-                v6_jobs.bind_inputs(
-                    conn, rid, f"neutral-copy-{order_tag}@1", copy_method,
-                    spec_cp["inputs"], {}, writable=True,
-                    visible_refs={art_a.artifact_ref, art_b.artifact_ref},
-                    graph_inputs=g_cp, bound_edges=comp_cp,
-                    input_role_order=spec_cp["input_role_order"],
-                    input_edges=spec_cp["input_edges"],
-                )
-            if order_tag == "mid_default":
-                self.assertEqual(observed_compile_refs[-1], [art_a.artifact_ref, art_a.artifact_ref, art_b.artifact_ref])
-            else:
-                self.assertEqual(observed_compile_refs[-1], [art_a.artifact_ref, art_b.artifact_ref])
-            self.assertEqual(comp_cp["copy"].origin, "default_from:anchor", order_tag)
-            self.assertEqual(comp_cp["copy"].input_index, 0, order_tag)
-            self.assertEqual(comp_cp["copy"].artifact_ref, art_a.artifact_ref, order_tag)
-            self.assertEqual(comp_cp["inferred"].origin, "sibling_job_output", order_tag)
-            self.assertEqual(comp_cp["inferred"].consumption_path, "sibling_job_output", order_tag)
-            self.assertIsNone(comp_cp["inferred"].input_index, order_tag)
-            self.assertEqual(comp_cp["inferred"].sibling_anchor_ref, art_a.artifact_ref, order_tag)
-            self.assertEqual(comp_cp["inferred"].sibling_job_id, "gxj_g278_src", order_tag)
-            self.assertEqual(comp_cp["inferred"].upstream_output_name, "out_b.json", order_tag)
-
-            # (c) Full explicit controls (both distinct C and same-value A at explicit copy position!)
-            for copy_ref in (art_a_alt.artifact_ref, art_a.artifact_ref):
-                full_refs = (
-                    [art_a.artifact_ref, art_b.artifact_ref, copy_ref]
-                    if order_tag == "tail_default"
-                    else [art_a.artifact_ref, copy_ref, art_b.artifact_ref]
-                )
-                expected_copy_idx = 2 if order_tag == "tail_default" else 1
-                g_full = [
+                self.assertEqual(spec_cp["inputs"], [art_a.artifact_ref, art_b.artifact_ref], case_lbl)
+                self.assertEqual(spec_cp["input_role_order"], ["anchor", "inferred"], case_lbl)
+                self.assertEqual({e["seq"] for e in spec_cp["input_edges"] if e.get("origin", "explicit") == "explicit"}, {0}, case_lbl)
+                g_cp = [
                     {"input_index": i, "source_artifact_ref": r, "upstream_node_id": None, "consumption_path": "direct_artifact_ref", "upstream_output_name": None}
-                    for i, r in enumerate(full_refs)
+                    for i, r in enumerate(spec_cp["inputs"])
                 ]
-                full_edges: dict = {}
+                observed_views.clear()
+                comp_cp: dict = {}
                 with mock.patch("gx_core.p0.v6_jobs.goal_plugins.method", return_value=SimpleNamespace(bind=_bind_copy, validate=None, science_contract=None)), \
                      mock.patch("gx_core.p0.v6_jobs.goal_plugins.catalog", return_value=[]):
                     v6_jobs.bind_inputs(
                         conn, rid, f"neutral-copy-{order_tag}@1", copy_method,
-                        full_refs, {}, writable=False,
-                        visible_refs={art_a.artifact_ref, art_b.artifact_ref, art_a_alt.artifact_ref},
-                        graph_inputs=g_full, bound_edges=full_edges,
+                        spec_cp["inputs"], {}, writable=True,
+                        visible_refs={art_a.artifact_ref, art_b.artifact_ref},
+                        graph_inputs=g_cp, bound_edges=comp_cp,
+                        input_role_order=spec_cp["input_role_order"],
+                        input_edges=spec_cp["input_edges"],
                     )
-                self.assertIsNone(full_edges["copy"].origin, order_tag)
-                self.assertEqual(full_edges["copy"].input_index, expected_copy_idx, order_tag)
-                self.assertEqual(full_edges["copy"].artifact_ref, copy_ref, order_tag)
+                seen_refs, seen_ctx_inputs = observed_views[-1]
+                expected_view = (
+                    [art_a.artifact_ref, art_a.artifact_ref, art_b.artifact_ref]
+                    if order_tag == "mid_default"
+                    else [art_a.artifact_ref, art_b.artifact_ref]
+                )
+                self.assertEqual(seen_refs, expected_view, case_lbl)
+                self.assertEqual(seen_ctx_inputs, expected_view, case_lbl)
+                self.assertEqual(comp_cp["copy"].origin, "default_from:anchor", case_lbl)
+                self.assertEqual(comp_cp["copy"].input_index, 0, case_lbl)
+                self.assertEqual(comp_cp["copy"].artifact_ref, art_a.artifact_ref, case_lbl)
+                self.assertEqual(comp_cp["inferred"].origin, "sibling_job_output", case_lbl)
+                self.assertEqual(comp_cp["inferred"].consumption_path, "sibling_job_output", case_lbl)
+                self.assertIsNone(comp_cp["inferred"].input_index, case_lbl)
+                self.assertEqual(comp_cp["inferred"].sibling_anchor_ref, art_a.artifact_ref, case_lbl)
+                self.assertEqual(comp_cp["inferred"].sibling_job_id, "gxj_g278_src", case_lbl)
+                self.assertEqual(comp_cp["inferred"].upstream_output_name, "out_b.json", case_lbl)
+
+                # (c) Full explicit controls (both distinct C and same-value A at explicit copy position!)
+                for copy_ref in (art_a_alt.artifact_ref, art_a.artifact_ref):
+                    full_refs = (
+                        [art_a.artifact_ref, art_b.artifact_ref, copy_ref]
+                        if order_tag == "tail_default"
+                        else [art_a.artifact_ref, copy_ref, art_b.artifact_ref]
+                    )
+                    expected_copy_idx = 2 if order_tag == "tail_default" else 1
+                    g_full = [
+                        {"input_index": i, "source_artifact_ref": r, "upstream_node_id": None, "consumption_path": "direct_artifact_ref", "upstream_output_name": None}
+                        for i, r in enumerate(full_refs)
+                    ]
+                    full_edges: dict = {}
+                    with mock.patch("gx_core.p0.v6_jobs.goal_plugins.method", return_value=SimpleNamespace(bind=_bind_copy, validate=None, science_contract=None)), \
+                         mock.patch("gx_core.p0.v6_jobs.goal_plugins.catalog", return_value=[]):
+                        v6_jobs.bind_inputs(
+                            conn, rid, f"neutral-copy-{order_tag}@1", copy_method,
+                            full_refs, {}, writable=False,
+                            visible_refs={art_a.artifact_ref, art_b.artifact_ref, art_a_alt.artifact_ref},
+                            graph_inputs=g_full, bound_edges=full_edges,
+                        )
+                    self.assertIsNone(full_edges["copy"].origin, case_lbl)
+                    self.assertEqual(full_edges["copy"].input_index, expected_copy_idx, case_lbl)
+                    self.assertEqual(full_edges["copy"].artifact_ref, copy_ref, case_lbl)
 
         # (b) default_from-only [A] (no sibling lookup)
         defonly_manifest = {
